@@ -66,7 +66,7 @@ listener_start() { # the address a fixture's container can reach the listener on
         address=$(fx_rt network inspect bridge --format '{{(index .IPAM.Config 0).Gateway}}')
         binds+=(--bind "$address")
         python3 "$HERE/listener.py" --out "$WORK/deliveries.jsonl" --port "$LISTEN_PORT" \
-            "${binds[@]}" >"$WORK/listener.log" 2>&1 &
+            --pid-file "$WORK/listener.pid" "${binds[@]}" >"$WORK/listener.log" 2>&1 &
     elif [ "$FX_RUNTIME" = podman ]; then
         # Rootless Podman's bridge lives in its rootless network namespace, not the host's. Run
         # the listener there too; it stays private to the fixture network instead of becoming a
@@ -76,10 +76,10 @@ listener_start() { # the address a fixture's container can reach the listener on
         [ -e "$netns" ] || { fx_err "rootless podman network namespace is missing"; return 1; }
         podman unshare nsenter --net="$netns" \
             python3 "$HERE/listener.py" --out "$WORK/deliveries.jsonl" --port "$LISTEN_PORT" \
-            --bind "$address" >"$WORK/listener.log" 2>&1 &
+            --pid-file "$WORK/listener.pid" --bind "$address" >"$WORK/listener.log" 2>&1 &
     else
         python3 "$HERE/listener.py" --out "$WORK/deliveries.jsonl" --port "$LISTEN_PORT" \
-            "${binds[@]}" >"$WORK/listener.log" 2>&1 &
+            --pid-file "$WORK/listener.pid" "${binds[@]}" >"$WORK/listener.log" 2>&1 &
     fi
     LISTENER_PID=$!
     local i=0
@@ -101,7 +101,14 @@ listener_start() { # the address a fixture's container can reach the listener on
 }
 
 listener_stop() {
+    # `podman unshare` keeps its own process around the listener, so the shell's $! is not the
+    # python process inside the rootless network namespace. Kill the recorded listener first;
+    # killing the wrapper too covers the direct-listener case and a pid-file never written.
+    if [ -n "${WORK:-}" ] && [ -s "$WORK/listener.pid" ]; then
+        kill "$(cat "$WORK/listener.pid")" 2>/dev/null || true
+    fi
     [ -n "${LISTENER_PID:-}" ] && kill "$LISTENER_PID" 2>/dev/null || true
+    [ -n "${LISTENER_PID:-}" ] && wait "$LISTENER_PID" 2>/dev/null || true
     LISTENER_PID=
 }
 
