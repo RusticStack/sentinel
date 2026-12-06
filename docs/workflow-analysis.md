@@ -2,7 +2,7 @@
 
 [`crates/sentinel-pipeline/src/workflow`](../crates/sentinel-pipeline/src/workflow) reads a repository's `.github/workflows/*.yml` at a pinned commit and builds the inventory guided migration works from ([plan 16.5](../plan.md#165-guided-github-actions-migration)). It is deterministic and bounded, involves no model, and decides every job and every construct: a job either runs on a Sentinel runner class or stays on GitHub's runners with a stated reason, and every construct is translatable, translatable with a stated change, or unsupported with its reason. The compiler remains the authority for anything the native path generates; this stage only classifies.
 
-Two tables are versioned contracts ([compatibility](compatibility.md)): the label table (version 1) and the native rule table (version 1). A table version is a promise that the same input classifies the same way with the same wording until the version moves.
+Two tables are versioned contracts ([compatibility](compatibility.md)): the label table (version 2) and the native rule table (version 1). A table version is a promise that the same input classifies the same way with the same wording until the version moves.
 
 ## Input and loading limits
 
@@ -48,13 +48,14 @@ A `runs-on:` label may reference `${{ matrix.<axis> }}`. The analyzer expands on
 
 Axis values must be scalars, `include` and `exclude` entries must be mappings of scalars, and `fail-fast` defaults to `true` as in GitHub. A non-scalar axis value is refused with the axis path.
 
-## The label table (version 1)
+## The label table (version 2)
 
-`LabelTable::V1::classify` resolves one job's declared `runs-on:` to a `RunnerClass` (`sentinel-<n>vcpu-<os>`, the same vocabulary runner mode accepts, [configuration](configuration.md#runner-classes)) or keeps the job. `change` is the stated difference when the class is not exactly what the label asked for; it is never silent.
+`LabelTable::V2::classify` resolves one job's declared `runs-on:` to a `RunnerClass` (`sentinel-<n>vcpu-<os>`, the same vocabulary runner mode accepts, [configuration](configuration.md#runner-classes)) or keeps the job. `change` is the stated difference when the class is not exactly what the label asked for; it is never silent. Version 2 adds `ubuntu-slim`; version 1 remains available as `LabelTable::V1` for compatibility tests and recorded inventories.
 
 | Label | Class | Stated change |
 |---|---|---|
 | `ubuntu-24.04`, `ubuntu-latest` | `sentinel-4vcpu-ubuntu-2404` | `ubuntu-latest` is pinned to Ubuntu 24.04 |
+| `ubuntu-slim` | `sentinel-1vcpu-ubuntu-2404` | — |
 | `ubuntu-22.04`, `ubuntu-20.04` | `sentinel-4vcpu-ubuntu-2404` | the class runs Ubuntu 24.04 |
 | `ubuntu-24.04-arm`, `ubuntu-24.04-arm64`, `ubuntu-22.04-arm` | `sentinel-4vcpu-ubuntu-2404-arm` | the class runs 24.04 |
 | `ubuntu-24.04-<n>core` (also `-arm`) | `sentinel-<n>vcpu-ubuntu-2404` (`-arm`) | — |
@@ -70,6 +71,8 @@ Axis values must be scalars, `include` and `exclude` entries must be mappings of
 | `macos-*` | kept, `macos` | Sentinel has no macOS class |
 | anything else (`self-hosted`, custom labels, unknown images) | kept, `no_class` | no Sentinel class matches |
 | a `${{ }}` label nothing resolves | kept, `expression` | not a label set the analyzer can resolve |
+
+`ubuntu-slim` is GitHub's 1-vCPU Ubuntu 24.04 container runner. A Sentinel class names vCPU count, operating system and architecture; the memory and disk behind it stay the deployment's class shape.
 
 Rules that settle the edge cases:
 

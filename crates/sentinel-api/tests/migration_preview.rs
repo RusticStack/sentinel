@@ -244,7 +244,7 @@ fn the_preview_answers_with_the_label_diff() {
     let body = &answer.body;
     assert_eq!(body["schema"], "sentinel.migration-preview/1");
     assert_eq!(body["revision"], COMMIT);
-    assert_eq!(body["label_table"], 1);
+    assert_eq!(body["label_table"], 2);
     assert_eq!(body["rule_table"], 1);
     // No worker is enrolled, so no class of this deployment can carry a Docker daemon.
     assert_eq!(body["docker"], "container_only");

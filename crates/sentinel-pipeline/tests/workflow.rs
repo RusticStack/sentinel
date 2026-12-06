@@ -272,7 +272,7 @@ fn no_fixture_label_is_left_unmapped_without_a_stated_reason() {
         if label.contains("${{") {
             continue;
         }
-        let destination = LabelTable::V1.classify(
+        let destination = LabelTable::V2.classify(
             &Declared {
                 labels: vec![label.clone()],
                 group: None,
@@ -299,9 +299,9 @@ fn no_fixture_label_is_left_unmapped_without_a_stated_reason() {
 }
 
 #[test]
-fn label_table_v1_maps_hosted_blacksmith_and_arm64_labels() {
+fn label_table_v2_maps_hosted_blacksmith_and_arm64_labels() {
     let class = |label: &str| {
-        LabelTable::V1.classify(
+        LabelTable::V2.classify(
             &Declared {
                 labels: vec![label.to_owned()],
                 group: None,
@@ -318,7 +318,9 @@ fn label_table_v1_maps_hosted_blacksmith_and_arm64_labels() {
 
     assert_eq!(served("ubuntu-latest"), "sentinel-4vcpu-ubuntu-2404");
     assert_eq!(served("ubuntu-24.04"), "sentinel-4vcpu-ubuntu-2404");
+    assert_eq!(served("ubuntu-slim"), "sentinel-1vcpu-ubuntu-2404");
     assert_eq!(served("ubuntu-22.04"), "sentinel-4vcpu-ubuntu-2404");
+    assert!(target("ubuntu-slim").change.is_none());
     assert!(target("ubuntu-latest").change.is_some());
     assert!(target("ubuntu-24.04").change.is_none());
     assert!(target("ubuntu-22.04").change.is_some());
@@ -367,7 +369,7 @@ fn label_table_v1_maps_hosted_blacksmith_and_arm64_labels() {
         Destination::Keep(KeepReason::Expression)
     );
     assert_eq!(
-        LabelTable::V1.classify(
+        LabelTable::V2.classify(
             &Declared {
                 labels: vec!["ubuntu-latest".to_owned(), "${{ vars.EXTRA }}".to_owned()],
                 group: None,
@@ -378,7 +380,7 @@ fn label_table_v1_maps_hosted_blacksmith_and_arm64_labels() {
         Destination::Keep(KeepReason::Expression)
     );
     assert_eq!(
-        LabelTable::V1.classify(
+        LabelTable::V2.classify(
             &Declared {
                 labels: vec!["ubuntu-latest".to_owned(), "windows-latest".to_owned()],
                 group: None,
@@ -389,7 +391,7 @@ fn label_table_v1_maps_hosted_blacksmith_and_arm64_labels() {
         Destination::Keep(KeepReason::NoClass)
     );
     assert_eq!(
-        LabelTable::V1.classify(
+        LabelTable::V2.classify(
             &Declared {
                 labels: Vec::new(),
                 group: Some("large-runners".to_owned()),
@@ -398,6 +400,21 @@ fn label_table_v1_maps_hosted_blacksmith_and_arm64_labels() {
             DockerHosts::MicrovmGuests
         ),
         Destination::Keep(KeepReason::NoClass)
+    );
+
+    assert_eq!(LabelTable::V1.version(), 1);
+    assert_eq!(LabelTable::V2.version(), LABEL_TABLE_VERSION);
+    assert_eq!(
+        LabelTable::V1.classify(
+            &Declared {
+                labels: vec!["ubuntu-slim".to_owned()],
+                group: None,
+            },
+            false,
+            DockerHosts::MicrovmGuests
+        ),
+        Destination::Keep(KeepReason::NoClass),
+        "version 1 keeps classifying ubuntu-slim as unknown"
     );
 }
 
@@ -791,7 +808,7 @@ fn rule_table_v1_classifies_every_construct() {
         }
     }
     assert_eq!(RuleTable::V1.version(), RULE_TABLE_VERSION);
-    assert_eq!(LabelTable::V1.version(), LABEL_TABLE_VERSION);
+    assert_eq!(LabelTable::V2.version(), LABEL_TABLE_VERSION);
 }
 
 #[test]
