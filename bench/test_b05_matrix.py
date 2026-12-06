@@ -169,7 +169,7 @@ class Matrix(unittest.TestCase):
             depth += 1 if kind == "start" else -1
             self.assertLessEqual(depth, 1, "two cells ran at the same time under the lock")
         try:
-            free = subprocess.run(["flock", "-n", self.lock, "true"])
+            free = subprocess.run(["flock", "-n", "-o", self.lock, "true"])
             self.assertEqual(free.returncode, 0, "a sleep a cell left behind kept the benchmark lock")
         finally:
             with open(pids) as f:
