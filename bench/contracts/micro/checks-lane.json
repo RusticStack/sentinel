@@ -8,7 +8,7 @@
   },
   "run": {
     "args": ["--runs", "16", "--rounds", "5", "--bursts", "1,8"],
-    "smoke_args": ["--runs", "4", "--rounds", "2", "--bursts", "1,8"],
+    "smoke_args": ["--runs", "4", "--rounds", "2", "--bursts", "1,4"],
     "dir": true
   },
   "ordering": {
