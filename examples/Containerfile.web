@@ -34,7 +34,7 @@ RUN groupadd --system --gid 10003 sentinel-web \
  && useradd --no-create-home --uid 10003 --gid sentinel-web --home-dir /nonexistent \
       --shell /usr/sbin/nologin sentinel-web
 # Root-owned and read-only to the service: the process cannot rewrite its code.
-COPY --from=build --chown=0:0 /src/.output /opt/sentinel/web/.output
+COPY --from=build --chown=0:0 /src/web/.output /opt/sentinel/web/.output
 ENV NODE_ENV=production HOST=0.0.0.0 PORT=3000
 USER sentinel-web
 WORKDIR /opt/sentinel/web
