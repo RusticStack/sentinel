@@ -41,6 +41,7 @@ revisions were not recorded by that run, so this page is a reading, not a pinned
 | a job naming a class beside an unresolved expression label was moved instead of kept | [#134](https://github.com/RusticStack/sentinel/pull/134) |
 | a matrix job whose cells all agree on one class was not shadowed | [#135](https://github.com/RusticStack/sentinel/pull/135) |
 | `ubuntu-slim` was not in the label table (cli's two generated `*.lock.yml` files, below) | label table version 2 maps it to `sentinel-1vcpu-ubuntu-2404` |
+| top-level `run-name`, `on.workflow_call.outputs` and expression-valued matrix axes were outside the closed vocabulary | the analyzer records their presence or names; expression matrices stay unevaluated and cannot produce a guessed placement |
 
 ## Still open
 
@@ -50,10 +51,10 @@ keeps the job on GitHub or refuses the file with its path.
 - **`runs-on: ${{ vars.NAME || 'ubuntu-24.04' }}`** (`private-rust`, all 20 jobs): a variable with a
   literal fallback is an `expression`. The analyzer holds variable names, never values, so resolving
   it needs the repository's variables or a stated assumption that the variable is unset.
-- **Refused files** (cli, 5 of 15): top-level `run-name` and `on.workflow_call.outputs` are outside
-  the closed vocabulary; a matrix axis given as `${{ fromJSON(…) }}` is `expected sequence`; and two
-  generated `*.lock.yml` files hold a scalar over the loader's 4,096-byte bound. The bound is the
-  loader's own and stays; the other three are vocabulary to add.
+- **Refused files** (cli, 2 of 15 after the vocabulary fix): the generated `*.lock.yml` files hold
+  a scalar over the loader's 4,096-byte bound. The bound is the loader's own and stays. In the
+  original run three further files refused on `run-name`, `on.workflow_call.outputs` or a matrix
+  axis given as `${{ fromJSON(…) }}`; those forms are now inventoried conservatively.
 
 ## AR11: the shadow run, prepared
 

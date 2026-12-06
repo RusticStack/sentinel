@@ -685,3 +685,24 @@ fn a_conditional_cancel_in_progress_moves_labels_and_refuses_the_native_pipeline
     let error = analyze(REVISION, &borrowed, DockerHosts::MicrovmGuests).unwrap_err();
     assert!(error.to_string().contains("expected boolean"), "{error}");
 }
+
+/// A matrix axis may be a `${{ fromJSON(...) }}` expression. The label move stays
+/// conservative, while the native plan refuses the axis rather than inventing its values.
+#[test]
+fn an_expression_matrix_moves_labels_conservatively_and_refuses_the_native_pipeline() {
+    let text = "on: [push]\njobs:\n  build:\n    runs-on: ubuntu-latest\n    strategy:\n      matrix:\n        os: ${{ fromJSON('[\"ubuntu-latest\"]') }}\n    steps:\n      - run: make\n";
+    let files = [(
+        format!("{}/expression.yml", workflow::WORKFLOW_DIRECTORY),
+        text.to_owned(),
+    )];
+    let plan = plan_of(&files, true);
+    assert_eq!(plan.workflows[0].changes.len(), 1);
+    assert!(plan.workflows[0].native.is_none());
+    assert!(
+        plan.workflows[0]
+            .native_refused
+            .is_some_and(|reason| reason.contains("matrix axis given by an expression")),
+        "{:?}",
+        plan.workflows[0].native_refused
+    );
+}
