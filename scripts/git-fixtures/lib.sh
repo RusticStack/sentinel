@@ -176,7 +176,10 @@ fx_add_host() {
         # Rootless Podman's default pasta network cannot reach a listener bound on the host's
         # loopback. The user-owned bridge can, through its gateway address.
         fx_rt network exists podman 2>/dev/null || fx_rt network create podman >/dev/null
-        FX_ADD_HOST=(--network podman)
+        local gateway
+        gateway=$(fx_rt network inspect podman --format '{{(index .Subnets 0).Gateway}}')
+        # Podman otherwise writes its pasta host address for this name even inside the bridge.
+        FX_ADD_HOST=(--network podman --add-host "host.containers.internal:$gateway")
     fi
 }
 
