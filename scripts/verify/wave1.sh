@@ -220,7 +220,7 @@ phase=list; stages; phase=run
 if [ -n "$only" ]; then
   for s in ${only//,/ }; do case " ${ids[*]} " in *" $s "*) ;; *) echo "unknown stage for $host: $s" >&2; exit 2 ;; esac; done
 fi
-command -v flock >/dev/null || { echo "flock is missing on this host" >&2; exit 2; }
+command -v flock >/dev/null || { echo "flock(1) is missing on this host" >&2; exit 2; }
 for tool in git python3 cargo nice ionice; do
   command -v $tool >/dev/null || { echo "$tool is missing on this host" >&2; exit 2; }
 done
