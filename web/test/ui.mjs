@@ -464,7 +464,41 @@ await scenario("artifacts", async () => {
   check("artifacts: sizes and an expiry are shown, never a zero or a dash", /\d/.test(reports?.[5] ?? "") && !(reports?.[5] ?? "").includes("—") && /\d/.test(reports?.[6] ?? ""), reports);
 
   await page.click('main table button[aria-label="Browse the files of reports"]');
-  await page.waitFor("!!document.querySelector('#artifact-files') && !!document.querySelector('#artifact-search')", 10000, "the file tree");
+  try {
+    await page.waitFor("!!document.querySelector('#artifact-files') && !!document.querySelector('#artifact-search')", 10000, "the file tree");
+  } catch (error) {
+    // Whether the click landed, what the answer did and whether the page said no: the difference between a covered
+    // button, a refused detail and a slow one is the cause, not noise to retry away.
+    const state = await page.eval(`(async () => {
+      const button = document.querySelector('main table button[aria-label="Browse the files of reports"]');
+      const rect = button?.getBoundingClientRect();
+      const hit = rect ? document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2) : null;
+      const resources = performance.getEntriesByType("resource")
+        .filter((e) => e.name.includes("/api/v1/runs/") && e.name.includes("/artifacts/"))
+        .map((e) => ({ name: e.name.replace(location.origin, ""), duration: Math.round(e.duration), responseEnd: Math.round(e.responseEnd) }));
+      let probe = null;
+      try {
+        const list = await fetch(${JSON.stringify(`/api/v1/runs/`)} + ${JSON.stringify(cfg.diamond)} + "/artifacts").then((r) => r.json());
+        const row = list.artifacts.find((a) => a.name === "reports");
+        const controller = new AbortController();
+        const timeout = setTimeout(() => controller.abort(), 5000);
+        const started = performance.now();
+        try {
+          const answer = await fetch("/api/v1/runs/" + ${JSON.stringify(cfg.diamond)} + "/artifacts/" + row.id, { signal: controller.signal });
+          probe = { status: answer.status, ms: Math.round(performance.now() - started), manifest: !!(await answer.json()).manifest };
+        } finally { clearTimeout(timeout); }
+      } catch (e) { probe = { error: String(e) }; }
+      return {
+        button: button ? { x: Math.round(rect.x), y: Math.round(rect.y), width: Math.round(rect.width), height: Math.round(rect.height), expanded: button.getAttribute("aria-expanded"), disabled: button.disabled } : null,
+        hit: hit ? { tag: hit.tagName, text: hit.textContent.trim().slice(0, 80), inside: button?.contains(hit) } : null,
+        resources,
+        probe,
+        toasts: [...document.querySelectorAll('[aria-live] [aria-live], [aria-live] div')].map((e) => e.textContent.replace(/\s+/g, " ").trim()).filter(Boolean).slice(-4),
+        alerts: [...document.querySelectorAll('[role=alert]')].map((e) => e.textContent.replace(/\s+/g, " ").trim()).slice(-4),
+      };
+    })()`);
+    throw new Error(`${error.message}; browse state ${JSON.stringify(state)}`);
+  }
   const paths = await page.eval(`[...document.querySelectorAll('#artifact-files [data-path]')].map((b) => b.getAttribute('data-path'))`);
   check("tree: every file, folders above them, each with a size and a digest",
     JSON.stringify(paths) === JSON.stringify(["bin/runner", "coverage/pass.png", "coverage/report.html", "logs/full.txt", "logs/unit.txt"]), paths);
