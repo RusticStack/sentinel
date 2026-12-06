@@ -37,6 +37,7 @@ libc = "0.2"
 sentinel-github = { path = "../sentinel-github", features = ["fake"] }
 sentinel-mail = { path = "../sentinel-mail", features = ["test-endpoint"] }
 tempfile = "3.20"
+totp-rs = { version = "6.0", default-features = false, features = ["alloc", "otpauth"] }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["std", "fmt"] }
 
 [lints]

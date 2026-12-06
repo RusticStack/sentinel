@@ -161,10 +161,18 @@ impl Api {
                         repo.as_bytes(),
                     ),
                 )?;
-                outcomes::enqueue(tx, attempt)
+                Ok(())
             })
             .unwrap();
         (run, job, attempt)
+    }
+
+    /// Queue the attempt only after its report exists, the order a real terminal write has.
+    fn enqueue(&self, attempt: AttemptId) {
+        self.store
+            .writer()
+            .write(move |tx| outcomes::enqueue(tx, attempt))
+            .unwrap();
     }
 
     /// The attempt's own JUnit report, published as a captured artifact exactly as a job's `junit.xml` is.
@@ -214,6 +222,7 @@ impl Api {
                 .map(|_| ())
             })
             .unwrap();
+        self.enqueue(attempt);
     }
 
     /// The attempt's stdout as `go test -json` states it, which is what a job that runs Go tests writes.
@@ -233,6 +242,7 @@ impl Api {
                 )
                 .unwrap();
         }
+        self.enqueue(attempt);
     }
 
     fn flakes(&self, query: &str) -> (u16, Value) {
