@@ -52,6 +52,16 @@ test("a body within the limit is relayed whole", async () => {
   });
 });
 
+test("a parked run poll is relayed whole", async () => {
+  await withController(async (seen) => {
+    const path = "/api/v1/runs/run_x/wait?since=0000000000000001&timeout_ms=25000";
+    const answer = await proxy(new Request("http://web.invalid" + path), path, verdict);
+    assert.equal(answer.status, 200);
+    assert.equal(await answer.text(), "got 0");
+    assert.deepEqual(seen, [path]);
+  });
+});
+
 test("an unreachable controller is a 502", async () => {
   const saved = process.env.SENTINEL_API;
   process.env.SENTINEL_API = "http://127.0.0.1:1";

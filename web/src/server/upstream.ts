@@ -76,7 +76,12 @@ export const sleep = (ms: number, signal: AbortSignal) =>
 // costs more CPU per request than the request itself (each log frame is one poll; U14 measures ten streams).
 const agents = { http: new http.Agent({ keepAlive: true, maxSockets: 64 }), https: new https.Agent({ keepAlive: true, maxSockets: 64 }) };
 
-export function upstream(request: Request, path: string, signal: AbortSignal): Promise<{ status: number; body: any }> {
+export function upstream(
+  request: Request,
+  path: string,
+  signal: AbortSignal,
+  withHeaders = false,
+): Promise<{ status: number; body: any; text: string; headers?: Headers }> {
   return new Promise((resolve, reject) => {
     const url = new URL(sentinelApi() + path);
     const secure = url.protocol === "https:";
@@ -87,7 +92,12 @@ export function upstream(request: Request, path: string, signal: AbortSignal): P
         const text = chunks.length === 1 ? chunks[0]!.toString("utf8") : Buffer.concat(chunks).toString("utf8");
         let body: any = null;
         try { body = text ? JSON.parse(text) : null; } catch { body = null; }
-        resolve({ status: res.statusCode ?? 0, body });
+        let headers: Headers | undefined;
+        if (withHeaders) {
+          headers = new Headers();
+          for (let i = 0; i + 1 < res.rawHeaders.length; i += 2) headers.append(res.rawHeaders[i]!, res.rawHeaders[i + 1]!);
+        }
+        resolve({ status: res.statusCode ?? 0, body, text, headers });
       });
       res.on("error", reject);
     });
