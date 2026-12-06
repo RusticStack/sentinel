@@ -766,11 +766,15 @@ await scenario("an open run page through a busy controller", async () => {
   const { body: quiet } = await root("GET", `/api/v1/runs/${cfg.pr_run}/wait`);
   const spellEnds = Date.now() + 20000;
   const parkUrl = (timeout) => `/api/v1/runs/${cfg.pr_run}/wait?since=${quiet.version}&timeout_ms=${timeout}`;
-  // A refused holder pauses briefly instead of spinning on the 429, and keeps asking until the spell ends.
+  // A refused holder follows the controller's stated retry delay instead of spinning on the 429,
+  // and keeps asking until the spell ends.
   const hold = async () => {
     while (Date.now() < spellEnds - 100) {
       const answer = await root("GET", parkUrl(Math.max(1, spellEnds - Date.now())));
-      if (answer.status === 429) await sleep(25);
+      if (answer.status === 429) {
+        const stated = Number(answer.body?.details?.retry_after_ms);
+        await sleep(Number.isFinite(stated) && stated > 0 ? Math.min(stated, 1000) : 250);
+      }
     }
   };
   const held = Array.from({ length: cfg.subscribers_per_user }, hold);
