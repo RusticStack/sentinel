@@ -144,6 +144,8 @@ const CONDITION: &str =
     "the `if` expression is not part of the inventory (it holds names, never values)";
 const MATRIX_ENTRIES: &str =
     "a matrix with include or exclude entries expands differently per cell";
+const MATRIX_EXPRESSION: &str =
+    "a matrix axis given by an expression cannot be expanded deterministically";
 const NO_IMAGE: &str = "no digest-pinned image was given for this job's platform";
 const NO_STEPS: &str =
     "no job is left: every job's steps or constructs need a path the native plan cannot take";
@@ -513,10 +515,17 @@ impl Planner<'_> {
                 return Err(PATH);
             }
         }
-        if let Some(matrix) = &job.matrix
-            && (!matrix.include.is_empty() || !matrix.exclude.is_empty())
-        {
-            return Err(MATRIX_ENTRIES);
+        if let Some(matrix) = &job.matrix {
+            if matrix
+                .axes
+                .iter()
+                .any(|axis| axis.values.iter().any(|value| value.contains("${{")))
+            {
+                return Err(MATRIX_EXPRESSION);
+            }
+            if !matrix.include.is_empty() || !matrix.exclude.is_empty() {
+                return Err(MATRIX_ENTRIES);
+            }
         }
         // A pipeline has no matrix: one job per cell, over every axis the job declares.
         let Some(cells) = expansion(job) else {

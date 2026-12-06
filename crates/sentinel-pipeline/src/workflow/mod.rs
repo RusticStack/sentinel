@@ -84,6 +84,8 @@ pub struct Inventory {
 pub struct Workflow {
     pub path: String,
     pub name: Option<String>,
+    /// Whether the workflow states `run-name`; its display text is not part of the inventory.
+    pub run_name: bool,
     pub triggers: Vec<Trigger>,
     pub permissions: Vec<(String, String)>,
     pub concurrency: Option<Concurrency>,
@@ -111,6 +113,8 @@ pub struct Trigger {
     pub crons: Vec<String>,
     /// `workflow_dispatch` input names.
     pub inputs: Vec<String>,
+    /// `workflow_call` output names.
+    pub outputs: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -510,6 +514,7 @@ fn decode_workflow(path: &str, root: &Node, docker: DockerHosts) -> Result<Workf
         entries,
         &[
             "name",
+            "run-name",
             "on",
             "permissions",
             "concurrency",
@@ -524,8 +529,14 @@ fn decode_workflow(path: &str, root: &Node, docker: DockerHosts) -> Result<Workf
         .transpose()?
         .map(str::to_owned);
     let mut references = References::default();
+    let mut run_name = false;
+    if let Some(node) = find(entries, "run-name") {
+        let value = text(&child(path, "run-name"), node, MAX_TEXT_BYTES)?;
+        references.scan(value, &child(path, "run-name"))?;
+        run_name = true;
+    }
     let triggers = match find(entries, "on") {
-        Some(node) => decode_triggers(&child(path, "on"), node, &mut constructs)?,
+        Some(node) => decode_triggers(&child(path, "on"), node, &mut constructs, &mut references)?,
         None => return Err(err(path, WorkflowErrorKind::Missing)),
     };
     let mut permissions = Vec::new();
@@ -570,6 +581,7 @@ fn decode_workflow(path: &str, root: &Node, docker: DockerHosts) -> Result<Workf
     Ok(Workflow {
         path: path.to_owned(),
         name,
+        run_name,
         triggers,
         permissions,
         concurrency,
@@ -594,7 +606,12 @@ fn child(path: &str, key: &str) -> String {
     }
 }
 
-fn decode_triggers(path: &str, node: &Node, constructs: &mut Classifieds) -> Result<Vec<Trigger>> {
+fn decode_triggers(
+    path: &str,
+    node: &Node,
+    constructs: &mut Classifieds,
+    references: &mut References,
+) -> Result<Vec<Trigger>> {
     match node {
         Node::Str(event) => {
             constructs.add(Construct::Trigger {
@@ -639,11 +656,17 @@ fn decode_triggers(path: &str, node: &Node, constructs: &mut Classifieds) -> Res
                 match config {
                     Node::Null => {}
                     Node::Map(_) => {
-                        decode_trigger_config(&event_path, event, config, &mut trigger)?
+                        decode_trigger_config(&event_path, event, config, &mut trigger, references)?
                     }
                     // `schedule` is the one event whose configuration is a sequence of crons.
                     Node::Seq(_) if event == "schedule" => {
-                        decode_trigger_config(&event_path, event, config, &mut trigger)?;
+                        decode_trigger_config(
+                            &event_path,
+                            event,
+                            config,
+                            &mut trigger,
+                            references,
+                        )?;
                     }
                     other => return wrong(&event_path, "mapping", other),
                 }
@@ -668,6 +691,7 @@ impl Trigger {
             types: Vec::new(),
             crons: Vec::new(),
             inputs: Vec::new(),
+            outputs: Vec::new(),
         }
     }
 }
@@ -677,6 +701,7 @@ fn decode_trigger_config(
     event: &str,
     node: &Node,
     trigger: &mut Trigger,
+    references: &mut References,
 ) -> Result<()> {
     if event == "schedule" {
         let items = sequence(path, node, MAX_TRIGGERS)?;
@@ -706,6 +731,7 @@ fn decode_trigger_config(
             "paths-ignore",
             "types",
             "inputs",
+            "outputs",
         ],
     )?;
     for (key, value) in entries {
@@ -727,6 +753,15 @@ fn decode_trigger_config(
             }
             "types" => trigger.types = text_list(&key_path, value, MAX_PATHS, MAX_TEXT_BYTES)?,
             "inputs" => trigger.inputs = decode_inputs(&key_path, value)?,
+            "outputs" => {
+                if event != "workflow_call" {
+                    return Err(err(
+                        &key_path,
+                        WorkflowErrorKind::UnknownKey("outputs".to_owned()),
+                    ));
+                }
+                trigger.outputs = decode_call_outputs(&key_path, value, references)?
+            }
             _ => unreachable!("keys() accepted a key this decoder does not handle"),
         }
     }
@@ -754,6 +789,48 @@ fn decode_inputs(path: &str, node: &Node) -> Result<Vec<String>> {
         if !matches!(definition, Node::Map(_)) {
             return wrong(&child(path, name), "mapping", definition);
         }
+        names.push(name.clone());
+    }
+    Ok(names)
+}
+
+fn decode_call_outputs(
+    path: &str,
+    node: &Node,
+    references: &mut References,
+) -> Result<Vec<String>> {
+    let entries = mapping(path, node)?;
+    if entries.len() > MAX_REFERENCES {
+        return Err(err(
+            path,
+            WorkflowErrorKind::TooMany {
+                limit: MAX_REFERENCES,
+            },
+        ));
+    }
+    let mut names = Vec::with_capacity(entries.len());
+    for (name, definition) in entries {
+        let output_path = child(path, name);
+        if !is_name(name) || name.len() > 128 {
+            return invalid(
+                &output_path,
+                "an output name is a letter or `_`, then letters, digits, `_` or `-`",
+            );
+        }
+        let fields = mapping(&output_path, definition)?;
+        keys(&output_path, fields, &["description", "value"])?;
+        if let Some(description) = find(fields, "description") {
+            scalar_text(
+                &child(&output_path, "description"),
+                description,
+                MAX_TEXT_BYTES,
+            )?;
+        }
+        let Some(value) = find(fields, "value") else {
+            return Err(err(&output_path, WorkflowErrorKind::Missing));
+        };
+        let value = scalar_text(&child(&output_path, "value"), value, MAX_TEXT_BYTES)?;
+        references.scan(&value, &child(&output_path, "value"))?;
         names.push(name.clone());
     }
     Ok(names)
@@ -1366,6 +1443,18 @@ fn decode_matrix(path: &str, node: &Node) -> Result<Matrix> {
                         &name_path,
                         "a matrix axis name is a letter or `_`, then letters, digits or `_`",
                     );
+                }
+                if let Node::Str(expression) = value
+                    && expression.contains("${{")
+                {
+                    if expression.len() > MAX_TEXT_BYTES {
+                        return invalid(&name_path, "longer than its limit");
+                    }
+                    matrix.axes.push(Axis {
+                        name: name.clone(),
+                        values: vec![expression.clone()],
+                    });
+                    continue;
                 }
                 let items = sequence(&name_path, value, MAX_MATRIX_VALUES)?;
                 if items.is_empty() {

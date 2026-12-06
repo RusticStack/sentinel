@@ -689,6 +689,79 @@ fn the_inventory_records_every_documented_construct() {
 }
 
 #[test]
+fn display_names_call_outputs_and_expression_matrices_are_inventoried() {
+    let text = concat!(
+        "run-name: deploy ${{ vars.ENVIRONMENT }}\n",
+        "on:\n",
+        "  workflow_call:\n",
+        "    outputs:\n",
+        "      digest:\n",
+        "        description: the image digest\n",
+        "        value: ${{ jobs.build.outputs.digest }}\n",
+        "jobs:\n",
+        "  build:\n",
+        "    runs-on: ${{ matrix.os }}\n",
+        "    strategy:\n",
+        "      matrix:\n",
+        "        os: ${{ fromJSON('[\"ubuntu-latest\"]') }}\n",
+        "    outputs:\n",
+        "      digest: ${{ steps.digest.outputs.value }}\n",
+        "    steps:\n",
+        "      - run: echo build\n",
+    );
+    let inventory = analyze_files(
+        &[(".github/workflows/call.yml".to_owned(), text.to_owned())],
+        DockerHosts::MicrovmGuests,
+    );
+    let workflow = &inventory.workflows[0];
+    assert!(workflow.run_name);
+    assert_eq!(workflow.variables, ["ENVIRONMENT"]);
+    let trigger = &workflow.triggers[0];
+    assert_eq!(trigger.event, "workflow_call");
+    assert_eq!(trigger.outputs, ["digest"]);
+
+    let job = &workflow.jobs[0];
+    let matrix = job.matrix.as_ref().unwrap();
+    assert_eq!(matrix.axes.len(), 1);
+    assert_eq!(
+        matrix.axes[0].values,
+        ["${{ fromJSON('[\"ubuntu-latest\"]') }}"]
+    );
+    assert_eq!(job.cells.len(), 1);
+    assert_eq!(job.cells[0].labels, matrix.axes[0].values);
+    assert_eq!(
+        job.cells[0].destination,
+        Destination::Keep(KeepReason::Expression),
+        "an expression matrix never becomes a guessed placement"
+    );
+}
+
+#[test]
+fn outputs_are_a_workflow_call_key_only() {
+    let text = concat!(
+        "on:\n",
+        "  push:\n",
+        "    outputs:\n",
+        "      digest:\n",
+        "        value: x\n",
+        "jobs:\n",
+        "  build:\n",
+        "    runs-on: ubuntu-latest\n",
+        "    steps:\n",
+        "      - run: echo build\n",
+    );
+    let error = try_analyze(
+        &[(".github/workflows/ci.yml".to_owned(), text.to_owned())],
+        DockerHosts::MicrovmGuests,
+    )
+    .unwrap_err();
+    assert!(matches!(
+        error.kind,
+        WorkflowErrorKind::UnknownKey(ref key) if key == "outputs"
+    ));
+}
+
+#[test]
 fn rule_table_v1_classifies_every_construct() {
     let trigger = |event: &str| {
         RuleTable::V1.classify(&Construct::Trigger {
