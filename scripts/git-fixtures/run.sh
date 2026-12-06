@@ -26,33 +26,6 @@ selected() { # the fixtures asked for, defaulting to the whole matrix
     if [ "$#" -gt 0 ]; then printf '%s\n' "$@"; else printf '%s\n' $FX_NAMES; fi
 }
 
-# A push needs the fixture's own client credential, not the binding's read token.
-fx_client() { # NAME
-    local state
-    state=$(fx_state "$1")
-    # shellcheck disable=SC1090
-    . "$state/bindings.sh"
-    FX_REMOTE=$FIXTURE_REMOTE
-    if [ -s "$state/push-token" ]; then
-        FX_CA_PEM=$FIXTURE_CA_PEM
-        FX_ASKPASS=$state/askpass
-        FX_GIT_USER=ci
-        FX_GIT_SECRET=$(cat "$state/push-token")
-    else
-        FX_SSH_KEY=$FIXTURE_SSH_KEY
-        FX_KNOWN_HOSTS=$FIXTURE_KNOWN_HOSTS
-    fi
-}
-
-push_once() { # NAME MARKER -> the pushed commit
-    local state rev
-    state=$(fx_state "$1")
-    fx_client "$1"
-    rev=$(fx_commit "$state/seed" "$2")
-    fx_git_push "$FX_REMOTE" "$state/seed"
-    printf '%s\n' "$rev"
-}
-
 listener_prepare() {
     WORK=$(fx_state .exercise)
     rm -rf "$WORK"
