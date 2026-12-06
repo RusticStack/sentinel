@@ -53,7 +53,9 @@ async function apiAs(auth, method, path, body) {
     body: body === undefined ? undefined : JSON.stringify(body),
   });
   const text = await r.text();
-  return { status: r.status, body: text ? JSON.parse(text) : null };
+  let parsed = null;
+  try { parsed = text ? JSON.parse(text) : null; } catch { /* metrics and other plain text */ }
+  return { status: r.status, body: parsed, text };
 }
 const root = (method, path, body) => apiAs(cfg.auth, method, path, body);
 
@@ -766,15 +768,23 @@ await scenario("an open run page through a busy controller", async () => {
   const { body: quiet } = await root("GET", `/api/v1/runs/${cfg.pr_run}/wait`);
   const spellEnds = Date.now() + 20000;
   const parkUrl = (timeout) => `/api/v1/runs/${cfg.pr_run}/wait?since=${quiet.version}&timeout_ms=${timeout}`;
+  const parkedGauge = async () => {
+    const metrics = await root("GET", "/api/v1/metrics");
+    return Number((metrics.text || "").match(/^sentinel_http_parked_polls(?:\{[^}]*\})?\s+(\d+)/m)?.[1]);
+  };
+  const before = await parkedGauge();
+  const counts = { parked: 0, refused: 0, other: 0 };
   // A refused holder follows the controller's stated retry delay instead of spinning on the 429,
   // and keeps asking until the spell ends.
   const hold = async () => {
     while (Date.now() < spellEnds - 100) {
       const answer = await root("GET", parkUrl(Math.max(1, spellEnds - Date.now())));
       if (answer.status === 429) {
+        counts.refused += 1;
         const stated = Number(answer.body?.details?.retry_after_ms);
         await sleep(Number.isFinite(stated) && stated > 0 ? Math.min(stated, 1000) : 250);
-      }
+      } else if (answer.status === 200) counts.parked += 1;
+      else counts.other += 1;
     }
   };
   const held = Array.from({ length: cfg.subscribers_per_user }, hold);
@@ -796,7 +806,7 @@ await scenario("an open run page through a busy controller", async () => {
   const noticeWait = Math.max(1000, spellEnds - Date.now() - 500);
   await page.waitFor("document.body.textContent.includes('Updates paused: controller busy')", noticeWait, "busy notice").catch(async (e) => {
     const shown = await page.eval("JSON.stringify({ stream: window.__stream, text: document.body.innerText.replace(/\s+/g, ' ').slice(0, 300) })").catch(() => "(page unreadable)");
-    throw new Error(`${e.message}; the page loaded after ${Date.now() - opened} ms of a ${spellEnds - opened} ms spell and showed ${shown}`);
+    throw new Error(`${e.message}; the page loaded after ${Date.now() - opened} ms of a ${spellEnds - opened} ms spell, subscribers before ${before}, holders ${JSON.stringify(counts)}, and showed ${shown}`);
   });
   await page.send("Page.removeScriptToEvaluateOnNewDocument", { identifier: watch.identifier });
   const alerts = await page.eval("[...document.querySelectorAll('[role=alert]')].map((a) => a.textContent.trim().slice(0, 120)).filter((t) => t)");
