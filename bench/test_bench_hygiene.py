@@ -120,6 +120,8 @@ def flock_offenders(text, python=False):
     out = []
     for n, line in enumerate(text.splitlines(), 1):
         code = line if python else line.split("#", 1)[0]
+        # `command -v flock` checks that the tool exists; it locks nothing.
+        code = re.sub(r"\bcommand\s+-v\s+[\"\x27]?flock[\"\x27]?(?=\s|$)", "command", code)
         m = re.search(r"(?<![\w./-])flock\s+(.*)", code)
         if not m:
             continue
@@ -162,6 +164,7 @@ class LockHandling(unittest.TestCase):
         self.assertEqual(flock_offenders("flock -x -o /var/tmp/l cargo test"), [])
         self.assertEqual(flock_offenders("flock -n 9"), [], "a descriptor the shell owns")
         self.assertEqual(flock_offenders("# flock -x /var/tmp/l true"), [])
+        self.assertEqual(flock_offenders("command -v flock >/dev/null"), [])
 
     def test_no_script_locks_a_file_in_the_production_tree(self):
         offenders = []
