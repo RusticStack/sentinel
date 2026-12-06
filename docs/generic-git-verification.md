@@ -104,27 +104,19 @@ scripts to the same fixture names and hook locations.
 - Refusals: another repository's hook secret and an invalid secret answer `401 unauthenticated`; an API token scoped to another tenant answers `401`; a manual dispatch naming a repository id instead of the bound remote answers `403` through `validate_source`.
 - A binding that carries another user's token ran its own repository.
 
-## Timings (pilot host, wall-clock deltas from the store and API)
+## Timings (reference-host, wall-clock deltas from the store)
 
-No record: observed once on 2026-09-15 on a pilot host; no raw timings or fixture scripts are committed. These figures are not a baseline for G08 re-verification.
+Measured again on 2026-12-07 (UTC clock on reference-host; the host date was 2026-12-06 local) with `scripts/git-fixtures/controller-run.sh`, rootless Podman fixtures, the release-shaped controller and worker, one passing busybox job per fixture, and hook posts forwarded across the rootless network boundary. `admission` is `received_ms → settled_ms`, `dispatch` is `queued_ms → leased_ms`, `execution` is `leased_ms → terminal_ms`, and `end to end` is intake receipt to job terminal. Hook detection is negative when the hook posts before the client-side push command returns, which is the intended `post-receive` behavior.
 
-- **Trigger detection** — hook deliveries reach intake inside the push's own
-  `post-receive` window (the push returns after the `202`). Poll detection is
-  bounded by the configured interval plus jitter: 18.4 s and 27 s observed
-  against a 30 s interval.
-- **Source resolution + admission** — `received_ms → settled_ms`: 4–5 ms for
-  hook deliveries (binding check, `file_at` pipeline read, dispatch); 173–233 ms
-  for poll deliveries (the `ls_remote` sits inside the same pass); 1 ms for a
-  deletion; 4 ms for a pipeline rejection. A dead credential costs
-  `254,662 ms` end to end — bounded retries, then a terminal explicit failure.
-- **Dispatch** — `queued_ms → leased_ms`: 1–311 ms; one outlier of 24.9 s is a
-  run dispatched while its only worker was restarting — it leased the moment
-  the link returned.
-- **Execution** — `leased → terminal`: ~0.75–0.98 s per job (busybox image,
-  warm cache).
-- **Polling overhead** — `git ls-remote --heads --tags` against the poll
-  remote: 72/91/120 ms per pass; steady cadence ~32 s on a 30 s interval
-  (interval + ≤¼ jitter).
+| Fixture | Push ms | Hook detection ms | Admission ms | Dispatch ms | Execution ms | End to end ms |
+|---|---:|---:|---:|---:|---:|---:|
+| Gitea HTTPS | 468 | -26 | 209 | 8 | 908 | 1125 |
+| Gitea SSH | 529 | -51 | 480 | 8 | 1026 | 1514 |
+| Forgejo HTTPS | 420 | -21 | 170 | 5 | 830 | 1005 |
+| GitLab SSH | 659 | -30 | 573 | 9 | 1110 | 1692 |
+| bare sshd | 190 | -20 | 196 | 7 | 984 | 1187 |
+
+All five runs finished `Passed` (`state_code` 16). The poll lane detected a moved ref, but its delivery then retried `source_unreachable` even though the same exact object could be fetched manually over the same SSH transport; that controller-side poll resolution failure is not yet root-caused, so no poll timing is claimed here.
 
 ## What is not covered
 
@@ -144,4 +136,4 @@ exercise bare-sshd gitea-https gitea-ssh forgejo-https`: four transport rows rai
 each delivered both of its pushes to its own intake route with the shipped hook's bearer secret. GitLab's row and
 the poll row were not raised on that run, and no timing on this page was re-measured.
 
-Not reproduced by the committed fixtures: every row of "What was exercised live" that needs a controller and a worker — admission, dispatch, execution, failure settlement, cancellation, rerun, the poll lane, credential revocation and rotation, controller and worker restarts, and the refusals — and the timings above, which remain the 2026-09-15 observation and were not measured again. The matrix's `ci/app2` (poll) and `other/foreign` (a second user's repository) rows are two further repositories on the Gitea HTTPS fixture, not separate fixtures: the scripts raise the transport rows, so those two are created on a running `gitea-https` fixture with `gitea admin user create` and the API.
+Not reproduced by the committed fixtures: failure settlement, cancellation, rerun, the poll lane, credential revocation and rotation, controller and worker restarts, and the refusals. Hook admission, dispatch, execution and the timings above were re-measured with `scripts/git-fixtures/controller-run.sh` on 2026-12-07 UTC. The matrix's `ci/app2` (poll) and `other/foreign` (a second user's repository) rows are two further repositories on the Gitea HTTPS fixture, not separate fixtures: the scripts raise the transport rows, so those two are created on a running `gitea-https` fixture with `gitea admin user create` and the API.
