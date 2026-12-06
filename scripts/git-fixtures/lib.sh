@@ -170,8 +170,9 @@ fx_intake() { printf '%s%s' "$FX_INTAKE_ORIGIN" "$(fx_intake_path "$1")"; }
 # host from inside a container.
 fx_add_host() {
     FX_ADD_HOST=()
-    [ "$FX_RUNTIME" = docker ] &&
+    if [ "$FX_RUNTIME" = docker ]; then
         FX_ADD_HOST=(--add-host host.containers.internal:host-gateway)
+    fi
 }
 
 fx_askpass() { # PATH: answers git's prompts from the environment, so no credential is an argument
