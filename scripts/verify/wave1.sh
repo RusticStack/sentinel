@@ -302,6 +302,8 @@ if pressure:
 with open(out + "/wave1.json", "w") as f:
     json.dump(rec, f, indent=1)
 PY
+# A root power-cut record is evidence for the later unprivileged run: traverse, never write.
+if [ "$(id -u)" = 0 ]; then chmod 0711 "$out"; chmod 0644 "$out/wave1.json"; fi
 rm -rf "$out/scratch"
 echo "$verdict $host passed=$n_ok failed=$n_fail skipped-or-pending=$n_skip record: $out/wave1.json" | tee "$out/verdict.txt"
 exit $code
