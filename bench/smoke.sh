@@ -38,7 +38,7 @@ if [ "${SMOKE_SKIP_PY:-0}" != 1 ]; then
     case " ${skip[*]:-} " in *" $base "*) echo "SKIP(--quick) $base"; continue ;; esac
     mods+=("bench.${base%.py}")
   done
-  if (cd "$repo" && python3 -m unittest "${mods[@]}") >"${TMPDIR:-/var/tmp}/smoke-unit.$$" 2>&1; then
+  if (cd "$repo" && python3 -u -m unittest "${mods[@]}") >"${TMPDIR:-/var/tmp}/smoke-unit.$$" 2>&1; then
     echo "PASS python unit tests (${#mods[@]} files)"; report PASS
   else
     tail -40 "${TMPDIR:-/var/tmp}/smoke-unit.$$"; echo "FAIL python unit tests"; report FAIL
