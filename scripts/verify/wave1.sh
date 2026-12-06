@@ -176,7 +176,7 @@ stages() {
       fi
       # The stage holds the verification lock, which the smoke would otherwise read as a measurement's.
       stage bench bincheck "python3" "" \
-        sh -c "cargo release-linux && SMOKE_COMPILE=1 SENTINEL_VERIFY_LOCK_HELD=1 bash bench/smoke.sh"
+        sh -c "cargo release-linux && cargo build --release --locked --workspace --examples && SMOKE_COMPILE=1 SENTINEL_VERIFY_LOCK_HELD=1 bash bench/smoke.sh"
       stage doc-links plain "" "" bash scripts/check-doc-links.sh
       ;;
     arm64-host)
