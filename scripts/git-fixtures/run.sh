@@ -53,27 +53,51 @@ push_once() { # NAME MARKER -> the pushed commit
     printf '%s\n' "$rev"
 }
 
-listener_start() { # the addresses a fixture's container can reach the listener on
+listener_prepare() {
+    WORK=$(fx_state .exercise)
+    rm -rf "$WORK"
+    mkdir -p "$WORK"
+}
+
+listener_start() { # the address a fixture's container can reach the listener on
+    [ -n "${LISTENER_PID:-}" ] && return 0
     local address binds=(--bind 127.0.0.1)
     if [ "$FX_RUNTIME" = docker ]; then
         address=$(fx_rt network inspect bridge --format '{{(index .IPAM.Config 0).Gateway}}')
         binds+=(--bind "$address")
+        python3 "$HERE/listener.py" --out "$WORK/deliveries.jsonl" --port "$LISTEN_PORT" \
+            "${binds[@]}" >"$WORK/listener.log" 2>&1 &
     elif [ "$FX_RUNTIME" = podman ]; then
+        # Rootless Podman's bridge lives in its rootless network namespace, not the host's. Run
+        # the listener there too; it stays private to the fixture network instead of becoming a
+        # host-facing port.
         address=$(fx_rt network inspect podman --format '{{(index .Subnets 0).Gateway}}')
-        binds+=(--bind "$address")
+        local netns=${XDG_RUNTIME_DIR:-/run/user/$EUID}/containers/networks/rootless-netns/rootless-netns
+        [ -e "$netns" ] || { fx_err "rootless podman network namespace is missing"; return 1; }
+        podman unshare nsenter --net="$netns" \
+            python3 "$HERE/listener.py" --out "$WORK/deliveries.jsonl" --port "$LISTEN_PORT" \
+            --bind "$address" >"$WORK/listener.log" 2>&1 &
+    else
+        python3 "$HERE/listener.py" --out "$WORK/deliveries.jsonl" --port "$LISTEN_PORT" \
+            "${binds[@]}" >"$WORK/listener.log" 2>&1 &
     fi
-    WORK=$(fx_state .exercise)
-    rm -rf "$WORK"
-    mkdir -p "$WORK"
-    python3 "$HERE/listener.py" --out "$WORK/deliveries.jsonl" --port "$LISTEN_PORT" \
-        "${binds[@]}" >"$WORK/listener.log" 2>&1 &
     LISTENER_PID=$!
     local i=0
     until [ -s "$WORK/listener.log" ]; do
+        kill -0 "$LISTENER_PID" 2>/dev/null || {
+            cat "$WORK/listener.log" >&2 2>/dev/null || true
+            fx_err "the listener never started"
+            return 1
+        }
         i=$((i + 1))
         [ "$i" -gt 40 ] && { fx_err "the listener never started"; return 1; }
         sleep 0.25
     done
+    kill -0 "$LISTENER_PID" 2>/dev/null || {
+        cat "$WORK/listener.log" >&2 2>/dev/null || true
+        fx_err "the listener never started"
+        return 1
+    }
 }
 
 listener_stop() {
@@ -139,6 +163,7 @@ exercise_one() { # NAME -> 0 delivered and verified
     if [ "${SENTINEL_FIXTURE_REUSE:-0}" != 1 ]; then
         "$(fixture_script "$name")" up >/dev/null || { echo "FAIL $name did not come up"; return 1; }
     fi
+    listener_start || { echo "FAIL $name has no delivery listener"; return 1; }
     # shellcheck disable=SC1090
     . "$state/bindings.sh"
     old1=$(git -C "$state/seed" rev-parse HEAD)
@@ -178,7 +203,7 @@ case "${1:-}" in
         fx_preflight exercise
         fx_add_host
         trap 'listener_stop; [ -n "$WORK" ] && rm -rf "$WORK"' EXIT
-        listener_start
+        listener_prepare
         failed=0
         for name in $(selected "$@"); do
             if ! exercise_one "$name"; then failed=$((failed + 1)); fi
