@@ -166,12 +166,17 @@ fx_gen_key() { # PATH
 fx_intake_path() { printf '/api/v1/intake/rep_fixture_%s' "${1//-/_}"; }
 fx_intake() { printf '%s%s' "$FX_INTAKE_ORIGIN" "$(fx_intake_path "$1")"; }
 
-# Podman already publishes host.containers.internal; a Docker bridge needs the alias to reach the
-# host from inside a container.
+# Containers reach the host as host.containers.internal. Docker needs the alias; rootless Podman
+# needs its user-owned bridge rather than the default pasta network.
 fx_add_host() {
     FX_ADD_HOST=()
     if [ "$FX_RUNTIME" = docker ]; then
         FX_ADD_HOST=(--add-host host.containers.internal:host-gateway)
+    elif [ "$FX_RUNTIME" = podman ]; then
+        # Rootless Podman's default pasta network cannot reach a listener bound on the host's
+        # loopback. The user-owned bridge can, through its gateway address.
+        fx_rt network exists podman 2>/dev/null || fx_rt network create podman >/dev/null
+        FX_ADD_HOST=(--network podman)
     fi
 }
 

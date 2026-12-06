@@ -58,6 +58,9 @@ listener_start() { # the addresses a fixture's container can reach the listener 
     if [ "$FX_RUNTIME" = docker ]; then
         address=$(fx_rt network inspect bridge --format '{{(index .IPAM.Config 0).Gateway}}')
         binds+=(--bind "$address")
+    elif [ "$FX_RUNTIME" = podman ]; then
+        address=$(fx_rt network inspect podman --format '{{(index .Subnets 0).Gateway}}')
+        binds+=(--bind "$address")
     fi
     WORK=$(fx_state .exercise)
     rm -rf "$WORK"

@@ -8,7 +8,7 @@ appended to one JSON object per line: method, path, headers and body. Nothing is
 
     python3 listener.py --out FILE --bind 127.0.0.1 [--bind ADDRESS ...] --port PORT
 
-A Docker bridge reaches the host only through its gateway address, so the caller binds that too.
+A container bridge reaches the host only through its gateway address, so the caller binds that too.
 """
 
 import argparse
