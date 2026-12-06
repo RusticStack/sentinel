@@ -413,6 +413,47 @@ pub fn log_targets(
     Ok(out)
 }
 
+/// The newest attempt of each job of each run in `runs`, aligned with that input order. One query walks the bounded
+/// window; the per-run shape it returns is the same as `log_targets`.
+pub fn log_targets_for_runs(
+    conn: &Connection,
+    tenant: TenantId,
+    runs: &[RunId],
+) -> Result<Vec<Vec<LogTarget>>> {
+    if runs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let marks = vec!["?"; runs.len()].join(",");
+    let sql = format!(
+        "SELECT job_id, name, spec_index, attempt_id, log_expired_ms, run_id FROM (
+            SELECT j.run_id AS run_id, j.id AS job_id, j.name AS name, j.spec_index AS spec_index,
+                a.id AS attempt_id, a.log_expired_ms AS log_expired_ms,
+                ROW_NUMBER() OVER (PARTITION BY a.job_id ORDER BY a.fence DESC) AS newest
+            FROM jobs j JOIN attempts a ON a.job_id = j.id
+            WHERE j.tenant_id = ?1 AND j.run_id IN ({marks})
+        ) WHERE newest = 1 ORDER BY run_id, spec_index"
+    );
+    let mut values = Vec::with_capacity(runs.len() + 1);
+    values.push(rusqlite::types::Value::Blob(tenant.as_bytes().to_vec()));
+    values.extend(
+        runs.iter()
+            .map(|run| rusqlite::types::Value::Blob(run.as_bytes().to_vec())),
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let mut rows = stmt.query(rusqlite::params_from_iter(values))?;
+    let mut grouped: HashMap<RunId, Vec<LogTarget>> = HashMap::with_capacity(runs.len());
+    while let Some(row) = rows.next()? {
+        grouped
+            .entry(RunId::from_bytes(row.get(5)?).map_err(|_| Error::Corrupt("run_id"))?)
+            .or_default()
+            .push(target(row)?);
+    }
+    Ok(runs
+        .iter()
+        .map(|run| grouped.remove(run).unwrap_or_default())
+        .collect())
+}
+
 /// One named attempt of `run`, which a continuation resumes in; `NotFound` for an attempt of another run.
 pub fn log_target(
     conn: &Connection,

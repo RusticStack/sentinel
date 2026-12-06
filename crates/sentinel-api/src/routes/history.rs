@@ -298,7 +298,7 @@ pub(super) fn log_search(
         ));
     }
     let (slug, name) = (slug.to_owned(), name.to_owned());
-    let (tenant, runs, first) = state
+    let (runs, first, target_runs) = state
         .store
         .read(|c| {
             let tenant = lookup::tenant_by_slug(c, &slug)?;
@@ -309,7 +309,8 @@ pub(super) fn log_search(
                 (Some(run), Some(attempt)) => Some(history::log_target(c, tenant, run, attempt)?),
                 _ => None,
             };
-            Ok((tenant, runs, first))
+            let target_runs = history::log_targets_for_runs(c, tenant, &runs)?;
+            Ok((runs, first, target_runs))
         })
         .map_err(store_error)?;
 
@@ -319,22 +320,21 @@ pub(super) fn log_search(
     let mut resumed = first;
     'runs: for (at, run) in runs.iter().enumerate() {
         let left = runs.len() - at;
-        let targets = match resumed.take() {
+        let combined;
+        let targets: &[history::LogTarget] = match resumed.take() {
             Some(first) if at == 0 => {
                 let spec_index = first.spec_index;
                 let mut targets = vec![first];
                 targets.extend(
-                    state
-                        .store
-                        .read(|c| history::log_targets(c, tenant, *run, Some(spec_index)))
-                        .map_err(store_error)?,
+                    target_runs[at]
+                        .iter()
+                        .filter(|target| target.spec_index > spec_index)
+                        .cloned(),
                 );
-                targets
+                combined = targets;
+                &combined
             }
-            _ => state
-                .store
-                .read(|c| history::log_targets(c, tenant, *run, None))
-                .map_err(store_error)?,
+            _ => &target_runs[at],
         };
         for (n, target) in targets.iter().enumerate() {
             if matches.len() >= limit
