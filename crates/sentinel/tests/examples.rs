@@ -671,8 +671,10 @@ fn check_containerfile_web(
     let node = arg("NODE").ok_or("no ARG NODE default")?;
     let pnpm = arg("PNPM").ok_or("no ARG PNPM default")?;
     let version = node
-        .rsplit_once(':')
-        .map(|(_, tag)| tag.split(['-', '@']).next().unwrap_or(""))
+        .split('@')
+        .next()
+        .and_then(|name| name.rsplit_once(':'))
+        .map(|(_, tag)| tag.split('-').next().unwrap_or(""))
         .ok_or("NODE has no tag")?;
     let numbers: Vec<u32> = version.split('.').filter_map(|n| n.parse().ok()).collect();
     if numbers.len() != 3 {
@@ -751,9 +753,9 @@ fn check_containerfile_web(
         return Err(format!("ENTRYPOINT does not run {script} like the unit"));
     }
     let ignored: Vec<&str> = dockerignore.lines().map(str::trim).collect();
-    for entry in ["node_modules", ".env", ".env.*"] {
+    for entry in ["**/node_modules", "**/.env", "**/.env.*"] {
         if !ignored.contains(&entry) {
-            return Err(format!("web/.dockerignore does not list {entry}"));
+            return Err(format!(".dockerignore does not list {entry}"));
         }
     }
     Ok(())
@@ -764,7 +766,7 @@ fn containerfile_web_inputs() -> (String, String, String, String) {
         read("Containerfile.web"),
         repo_file("web/package.json"),
         read("sentinel-web.service"),
-        repo_file("web/.dockerignore"),
+        repo_file(".dockerignore"),
     )
 }
 

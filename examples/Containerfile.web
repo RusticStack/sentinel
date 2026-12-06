@@ -2,17 +2,18 @@
 # build, so the runtime image holds the built `.output` and Node, not the
 # toolchain or the sources.
 #
-# The release packages carry no web sources, so the build context is the
-# repository's `web/` directory at the release tag, not an unpacked package:
+# The release packages carry no web sources, so the build context is the repository
+# root at the release tag (the pnpm lockfile and workspace live there), not an
+# unpacked package:
 #
 #   git clone --branch v<version> <repository> && cd sentinel
-#   podman build --format docker -f examples/Containerfile.web -t localhost/sentinel-web:<version> web/
+#   podman build --format docker -f examples/Containerfile.web -t localhost/sentinel-web:<version> .
 #
 # `pnpm install --frozen-lockfile` is what ties the dependencies to the tag
-# (pnpm-lock.yaml). NODE is an exact tag; pin its digest (`NODE=...@sha256:...`)
-# once resolved on the build host. PNPM is the version in web/package.json's
+# (pnpm-lock.yaml). NODE is an exact tag pinned to the multi-platform index digest
+# resolved on the verification host. PNPM is the version in web/package.json's
 # `packageManager`. See docs/deployment.md#container-examples.
-ARG NODE=docker.io/library/node:22.22.1-slim
+ARG NODE=docker.io/library/node:22.22.1-slim@sha256:4f77a690f2f8946ab16fe1e791a3ac0667ae1c3575c3e4d0d4589e9ed5bfaf3d
 ARG PNPM=12.15.0
 
 FROM ${NODE} AS build
@@ -20,9 +21,12 @@ ARG PNPM
 RUN npm install --global pnpm@${PNPM}
 WORKDIR /src
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
+COPY web/package.json web/package.json
+COPY ai/package.json ai/package.json
 RUN pnpm install --frozen-lockfile
-COPY tsconfig.json tsr.config.json vite.config.ts ./
-COPY src ./src
+COPY web/tsconfig.json web/tsr.config.json web/vite.config.ts web/
+COPY web/src web/src
+WORKDIR /src/web
 RUN pnpm exec tsr generate && pnpm build
 
 FROM ${NODE}

@@ -179,11 +179,11 @@ The image runs as `sentinel` (uid 10001) with `/var/lib/sentinel` as its only wr
 
 ### The web interface
 
-`sentinel-web` ([web interface](web-ui.md)) has its own image, so it can run in the same Compose project as the controller. Unlike the controller and worker images it is **not built from an unpacked release package**: the packages carry no web sources, so [`Containerfile.web`](../examples/Containerfile.web) builds from the repository's `web/` directory at the release tag. Its integrity rests on `pnpm-lock.yaml` with `pnpm install --frozen-lockfile` (and the pnpm `minimumReleaseAge` rule in `web/pnpm-workspace.yaml`), not on a verified artifact.
+`sentinel-web` ([web interface](web-ui.md)) has its own image, so it can run in the same Compose project as the controller. Unlike the controller and worker images it is **not built from an unpacked release package**: the packages carry no web sources, so [`Containerfile.web`](../examples/Containerfile.web) builds from the repository root at the release tag (the pnpm workspace lockfile lives there). Its integrity rests on `pnpm-lock.yaml` with `pnpm install --frozen-lockfile` (and the pnpm `minimumReleaseAge` rule in `web/pnpm-workspace.yaml`), not on a verified artifact.
 
 ```sh
 git clone --branch v<version> <repository> && cd sentinel
-podman build --format docker -f examples/Containerfile.web -t localhost/sentinel-web:<version> web/
+podman build --format docker -f examples/Containerfile.web -t localhost/sentinel-web:<version> .
 # in the unpacked server package, with the controller image built and the key created as above:
 SENTINEL_VERSION=<version> podman compose -f compose.server.yaml --profile web up -d
 ```
