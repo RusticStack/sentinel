@@ -882,7 +882,16 @@ fn a_locked_database_keeps_a_terminal_report_deferred_and_settles_it_once_the_lo
     // Another process's claim on the database: every write the controller attempts is refused `busy`.
     let blocker = rusqlite::Connection::open(dir.path().join("metadata.sqlite")).unwrap();
     blocker.busy_timeout(Duration::from_millis(0)).unwrap();
-    blocker.execute_batch("BEGIN EXCLUSIVE").unwrap();
+    // Heartbeats and the dispatcher still write before the drill takes its lock, and a begin can lose
+    // to one already open. Retry until the begin lands between two of those writes.
+    let lock_deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match blocker.execute_batch("BEGIN EXCLUSIVE") {
+            Ok(()) => break,
+            Err(_) if Instant::now() < lock_deadline => thread::sleep(Duration::from_millis(10)),
+            Err(error) => panic!("the drill never took the database lock: {error}"),
+        }
+    }
 
     rig.held.lock().unwrap().clear();
     for event in [
