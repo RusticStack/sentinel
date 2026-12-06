@@ -1,12 +1,13 @@
-//! Label table version 1: the `runs-on:` labels a Sentinel runner class serves, the class
+//! Label table version 2: the `runs-on:` labels a Sentinel runner class serves, the class
 //! each one becomes, and why every other label keeps its job on GitHub's runners.
 //!
 //! A table version is a promise: the same labels map to the same classes and the same
-//! stated changes until the version moves, which is a compatibility entry.
+//! stated changes until the version moves, which is a compatibility entry. Version 2 adds
+//! `ubuntu-slim`; version 1 remains readable as `LabelTable::V1`.
 
 use sentinel_core::runner::{RunnerClass, RunnerOs};
 
-pub const LABEL_TABLE_VERSION: u16 = 1;
+pub const LABEL_TABLE_VERSION: u16 = 2;
 
 /// GitHub's standard hosted runner size in vCPUs, which `ubuntu-latest` and `windows-latest`
 /// name when they say nothing more.
@@ -92,7 +93,8 @@ pub struct LabelTable {
 }
 
 impl LabelTable {
-    pub const V1: Self = Self {
+    pub const V1: Self = Self { version: 1 };
+    pub const V2: Self = Self {
         version: LABEL_TABLE_VERSION,
     };
 
@@ -120,7 +122,7 @@ impl LabelTable {
                 expression = true;
                 continue;
             } else {
-                entry(label)
+                entry(label, self.version >= 2)
             };
             match entry {
                 Entry::Class { vcpus, os, change } => {
@@ -187,7 +189,7 @@ fn class_of(vcpus: u16, os: RunnerOs, change: Option<&'static str>) -> Option<En
 }
 
 /// One label to its table entry. Ordered so a specific shape is read before a general one.
-fn entry(label: &str) -> Entry {
+fn entry(label: &str, slim: bool) -> Entry {
     if let Some(class) = RunnerClass::parse(label) {
         return Entry::Class {
             vcpus: class.vcpus,
@@ -202,7 +204,7 @@ fn entry(label: &str) -> Entry {
         return Entry::Keep(KeepReason::Gpu);
     }
     blacksmith(label)
-        .or_else(|| hosted(label))
+        .or_else(|| hosted(label, slim))
         .unwrap_or(Entry::Keep(KeepReason::NoClass))
 }
 
@@ -246,9 +248,13 @@ fn blacksmith(label: &str) -> Option<Entry> {
     }
 }
 
-/// `ubuntu-latest`, `ubuntu-24.04`, `ubuntu-24.04-arm`, `ubuntu-24.04-16core`,
-/// `windows-2025`, `windows-2022-8core`: GitHub's hosted and larger-runner labels.
-fn hosted(label: &str) -> Option<Entry> {
+/// `ubuntu-latest`, `ubuntu-24.04`, `ubuntu-slim`, `ubuntu-24.04-arm`,
+/// `ubuntu-24.04-16core`, `windows-2025`, `windows-2022-8core`: GitHub's hosted and
+/// larger-runner labels.
+fn hosted(label: &str, slim: bool) -> Option<Entry> {
+    if slim && label == "ubuntu-slim" {
+        return class_of(1, RunnerOs::Ubuntu2404, None);
+    }
     let (os, rest) = if let Some(rest) = label.strip_prefix("ubuntu-") {
         (RunnerOs::Ubuntu2404, rest)
     } else {

@@ -439,7 +439,7 @@ pub fn analyze(
             },
         ));
     }
-    let label_table = LabelTable::V1;
+    let label_table = LabelTable::V2;
     let mut workflows = Vec::with_capacity(files.len());
     for file in files {
         let rest = file
@@ -1696,7 +1696,7 @@ fn resolve_cells(
     needs_docker: bool,
     docker: DockerHosts,
 ) -> Result<Vec<Cell>> {
-    let table = LabelTable::V1;
+    let table = LabelTable::V2;
     let axes: Vec<&Axis> = match matrix {
         Some(matrix) => matrix
             .axes

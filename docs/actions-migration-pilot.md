@@ -40,15 +40,13 @@ revisions were not recorded by that run, so this page is a reading, not a pinned
 | the `runs-on:` cells of an include-only matrix were not resolved | [#127](https://github.com/RusticStack/sentinel/pull/127) |
 | a job naming a class beside an unresolved expression label was moved instead of kept | [#134](https://github.com/RusticStack/sentinel/pull/134) |
 | a matrix job whose cells all agree on one class was not shadowed | [#135](https://github.com/RusticStack/sentinel/pull/135) |
+| `ubuntu-slim` was not in the label table (cli's two generated `*.lock.yml` files, below) | label table version 2 maps it to `sentinel-1vcpu-ubuntu-2404` |
 
 ## Still open
 
 Each is a finding with no fix yet; none is a defect in the sense of a wrong plan, because every one
 keeps the job on GitHub or refuses the file with its path.
 
-- **`ubuntu-slim`** (cli's two generated `*.lock.yml` files, below): GitHub's 1-vCPU container
-  runner is not in label table version 1, so once those files load their jobs would be kept as
-  `no_class`. Adding it moves the table to version 2, a compatibility entry.
 - **`runs-on: ${{ vars.NAME || 'ubuntu-24.04' }}`** (`private-rust`, all 20 jobs): a variable with a
   literal fallback is an `expression`. The analyzer holds variable names, never values, so resolving
   it needs the repository's variables or a stated assumption that the variable is unset.
