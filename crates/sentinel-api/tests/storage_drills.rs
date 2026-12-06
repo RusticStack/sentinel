@@ -666,12 +666,13 @@ fn a_lowered_retention_frees_the_space_in_the_next_pass_and_the_pass_reports_wha
             Ok(())
         })
         .unwrap();
-    api.until("the pass reclaims the object", || api.used(api.acme) == 0);
+    // The artifact row leaving can already drop the tenant's counted usage to zero; the reclamation
+    // itself is what the pass must report.
+    api.until("the pass reclaims the object", || {
+        api.platform_storage()["removed"]["objects"].as_u64() >= Some(1)
+    });
+    assert_eq!(api.used(api.acme), 0);
     let removed = api.platform_storage()["removed"].clone();
-    assert!(
-        removed["objects"].as_u64().unwrap_or(0) >= 1,
-        "the reclamation is reported: {removed}"
-    );
     assert!(
         removed["bytes"].as_u64().unwrap_or(0) >= 300,
         "the bytes it freed are reported: {removed}"
