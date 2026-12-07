@@ -5877,7 +5877,7 @@ mod tests {
     #[test]
     #[ignore = "ordering cost: cargo test --release -p sentinel-link --lib ranking_cost -- --ignored --nocapture"]
     fn ranking_cost_stays_microseconds_for_a_hundred_and_a_thousand_workers() {
-        for (workers, bound_us) in [(100usize, 2_000u128), (1_000, 20_000)] {
+        for (workers, bound_us) in [(100usize, 40u128), (1_000, 500)] {
             let entries: Vec<(WorkerId, i32, Standing)> = (0..workers)
                 .map(|i| {
                     let n = i as i64;
