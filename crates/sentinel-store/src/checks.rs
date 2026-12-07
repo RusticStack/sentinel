@@ -901,19 +901,37 @@ pub fn published(
     check_run_id: i64,
     check_suite_id: Option<i64>,
     now: UnixMillis,
+    created_status: Status,
 ) -> Result<bool> {
+    let current: Option<String> = tx
+        .prepare_cached("SELECT status FROM check_publications WHERE id = ?1 AND seq = ?2")?
+        .query_row(params![id.as_bytes(), seq], |r| r.get(0))
+        .optional()?;
+    if current.is_some() {
+        tx.execute(
+            "UPDATE check_publications SET check_run_id = ?2,
+                check_suite_id = COALESCE(?4, check_suite_id), updated_ms = ?3 WHERE id = ?1",
+            params![id.as_bytes(), check_run_id, now.0, check_suite_id],
+        )?;
+        let changed = tx.execute(
+            "UPDATE check_publications SET published_seq = ?2, state = 1, reason = NULL,
+                next_attempt_ms = NULL, settled_ms = ?3, updated_ms = ?3
+             WHERE id = ?1 AND seq = ?2",
+            params![id.as_bytes(), seq, now.0],
+        )?;
+        return Ok(changed == 1);
+    }
+    // GitHub accepts a PATCH against a completed check run without reopening it, so that handle cannot carry a
+    // newer generation. A handle created before completion is still mutable and is kept for the newer update.
+    if created_status == Status::Completed {
+        return Ok(false);
+    }
     tx.execute(
         "UPDATE check_publications SET check_run_id = ?2,
             check_suite_id = COALESCE(?4, check_suite_id), updated_ms = ?3 WHERE id = ?1",
         params![id.as_bytes(), check_run_id, now.0, check_suite_id],
     )?;
-    let changed = tx.execute(
-        "UPDATE check_publications SET published_seq = ?2, state = 1, reason = NULL,
-            next_attempt_ms = NULL, settled_ms = ?3, updated_ms = ?3
-         WHERE id = ?1 AND seq = ?2",
-        params![id.as_bytes(), seq, now.0],
-    )?;
-    Ok(changed == 1)
+    Ok(false)
 }
 
 pub fn retry(
