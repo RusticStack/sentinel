@@ -51,6 +51,10 @@ class Profile(unittest.TestCase):
         self.assertFalse(p.observed_through(samples, "c:libpod-a.scope", S, 3 * S))
         self.assertEqual(p.cgroup_window(samples, "c:libpod-a.scope", S, 2 * S)["throttled_us"], 50)
 
+    def test_conmon_scopes_are_not_container_ids(self):
+        self.assertIsNone(p.libpod_container_id("libpod-conmon-" + "a" * 64 + ".scope"))
+        self.assertEqual(p.libpod_container_id("libpod-" + "a" * 64 + ".scope"), "a" * 64)
+
     def test_a_transient_container_is_measured_over_its_covered_window(self):
         samples = [sample(0)]
         for i in range(20, 100, 20):

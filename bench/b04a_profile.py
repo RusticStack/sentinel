@@ -167,6 +167,16 @@ def libpod_scopes(manager):
         return []
 
 
+def libpod_container_id(scope):
+    """The container id of a workload scope, skipping conmon's own libpod-conmon scopes."""
+    if not scope.startswith("libpod-") or not scope.endswith(".scope"):
+        return None
+    container_id = scope[len("libpod-"):-len(".scope")]
+    if len(container_id) != 64 or any(c not in "0123456789abcdef" for c in container_id):
+        return None
+    return container_id
+
+
 def podman_container_name(container_id):
     """The container's podman name, or None when it is already gone or podman cannot answer."""
     try:
@@ -228,6 +238,7 @@ def sample(args):
     samples = []
     quotas = {}
     names = {}
+    unnamed = set()
     next_tick = time.monotonic()
     while not stop:
         s = take(worker, manager, disk)
@@ -237,11 +248,17 @@ def sample(args):
             scope = name[2:]
             if name not in quotas:
                 quotas[name] = cpu_max_cpus(read(os.path.join(manager, scope, "cpu.max")))
-            if name not in names and scope.startswith("libpod-") and scope.endswith(".scope"):
-                container_id = scope[len("libpod-"):-len(".scope")]
-                container_name = podman_container_name(container_id)
-                if container_name:
-                    names[name] = container_name
+            if name in names or name in unnamed:
+                continue
+            container_id = libpod_container_id(scope)
+            if container_id is None:
+                unnamed.add(name)
+                continue
+            container_name = podman_container_name(container_id)
+            if container_name:
+                names[name] = container_name
+            else:
+                unnamed.add(name)
         samples.append(s)
         next_tick += args.interval
         pause = next_tick - time.monotonic()
