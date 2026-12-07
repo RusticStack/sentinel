@@ -950,7 +950,8 @@ fn an_allow_list_change_hands_tunnelled_sessions_to_the_new_helper() {
         let worker = NetnsWorker::start(&parked.pid, dir, rule);
         assert!(
             worker.first_after("connected", 0, READY * 2).is_some(),
-            "the worker never connected over the tunnel"
+            "the worker never connected over the tunnel; events {:?}",
+            worker.events()
         );
         let _ = std::fs::remove_file(dir.join("enrollment"));
         let label = format!(
