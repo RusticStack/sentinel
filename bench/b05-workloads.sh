@@ -121,7 +121,8 @@ locks() {
 
 prep() { # lang -> fresh project directory with committed sources and lockfiles
     local lang="$1" p="$W/$1"
-    rm -rf "$p"; mkdir -p "$p/src"
+    rmtree "$p" || { echo "b05: could not remove the previous $lang tree" >&2; exit 1; }
+    mkdir -p "$p/src"
     case "$lang" in
         go) cp "$FX"/go/*.go "$p/src/"; cp "$(fixture go go.mod)" "$(fixture go go.sum)" "$p/src/" ;;
         rust) cp -r "$FX/rust/." "$p/src/"; cp "$(fixture rust Cargo.lock)" "$p/src/" ;;
@@ -179,7 +180,7 @@ measure() { # lang rep position: one repetition of the cold / deps / warm sequen
     POS="$3"
     for state in cold deps warm; do
         [ "$lang" = custom ] && [ "$state" = deps ] && continue
-        reset "$lang" "$state"
+        reset "$lang" "$state" || { log "$lang $state rep$rep could not reset its tree; the measurement is incomplete"; exit 1; }
         tm "$lang" "$state" job "$rep" -- bash -c "$(job_cmd "$lang" "$state")" || { FAILED=$((FAILED + 1)); log "$lang $state rep$rep failed (see $W/logs)"; }
     done
 }
@@ -199,7 +200,7 @@ run() {
     local lang rep position
     stamped
     log "shuffle seed $SHUF_SEED"
-    for lang in "$@"; do prep "$lang"; done
+    for lang in "$@"; do prep "$lang" || exit 1; done
     # Repetitions are the outer loop and the languages are shuffled within each, so no language always runs first
     # (or right after the same neighbour) and a host that drifts over the run spreads over all of them.
     for rep in $(seq 1 "$REPS"); do
