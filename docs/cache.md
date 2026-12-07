@@ -160,6 +160,33 @@ Publication is finalization work. The verdict's *outcome* never depends on it, b
 
 **Skip vocabulary.** A commit that published nothing answers a stable reason: `busy` (a live writer holds the entry), `canceled` (cancel or deadline), `empty` (zero files across every target), `unchanged` (the staged listing is identical to the source generation's — the bytes are already published), `refused` (restore answered `invalid` or the key never rendered — nothing that could serve).
 
+## Measured usefulness
+
+The cache matrix in [`bench/b05-real.jsonl`](../bench/b05-real.jsonl) (release build `f5beba1`, quiet `reference-host`, 2026-12-07, ext4 byte-copy backend, every cell under the shared verification lock, cells shuffled from the recorded seed) restores and republishes the ten real workload trees of [benchmarking](benchmarking.md#b05-matrix-and-its-smoke-profile) exactly as a worker does, and [`bench/b05-rebuild.jsonl`](../bench/b05-rebuild.jsonl) measures what rebuilding those trees from nothing costs on the same host. The comparison the costly-hit rule encodes is therefore measured, not assumed.
+
+**Restore against rebuild.** Even with the cache's pages evicted (`fadvise` cold source), a restore is cheaper than the rebuild it replaces on every tree:
+
+| Tree | Restore p50 (evicted) | Rebuild it replaces | Restore is |
+|---|---|---|---|
+| python-wheelhouse | 0.05 s | 17.18 s (deps) | ~336× cheaper |
+| rust-cargo | 1.05 s | 22.17 s (deps) | ~21× cheaper |
+| js-npmcache | 0.20 s | 3.15 s (deps) | ~16× cheaper |
+| java-m2 | 0.43 s | 4.78 s (deps) | ~11× cheaper |
+| go-mod | 1.88 s | 15.23 s (deps) | ~8× cheaper |
+| rust-target | 0.93 s | 23.68 s (cold) | ~25× cheaper |
+| go-build | 1.09 s | 21.58 s (cold) | ~20× cheaper |
+| js-node_modules | 1.95 s | 4.65 s (cold) | ~2.4× cheaper |
+| python-site | 2.36 s | 19.39 s (cold) | ~8× cheaper |
+| custom-assets | 2.92 s | 16.84 s (cold) | ~6× cheaper |
+
+A page-cache-warm restore is 0.02–0.29 s on the same trees. The margin is smallest for `js-node_modules` — many small files make both directions syscall-bound — and even there the hit saves more than half the rebuild. A hit that costs *more* than its rebuild is therefore not the normal case on this hardware; it is exactly the anomaly the flag exists for, and none of the matrix's 60 records is flagged.
+
+**The `copied_all` guard is validated by construction.** Every record's copy backend is `copy` (ext4 has no reflink), so restoring a hit copies every byte — `copied_bytes == bytes` everywhere, read and write amplification both 1.0×. The `copied_all` reason keys on `Backend::Reflink`, so these full copies correctly raise no flag: on a copy backend a full copy is the design, not a failed clone. The false-positive the guard exists to suppress cannot fire here, and it does not.
+
+**Publication is not the bottleneck.** Cold publication of a tree costs 0.11–1.91 s wall; republication with nothing changed costs ~0 s because the reuse pass hardlinks instead of copying; a 10 % rewrite costs 0.01–0.28 s. Even the largest cold publish (custom-assets, 1.91 s) is small next to the 16.84 s rebuild it preserves, and the common incremental case is noise. Publication cost therefore never inverts the restore-versus-rebuild comparison above: the cache pays for itself on the first hit.
+
+**What this validates in the rule.** The measured comparison confirms the rule's premises on reference hardware: restores of healthy entries land far inside the 5 s default bound (worst evicted p95: 3.02 s), so the `COSTLY_HIT_NS` default flags only genuinely pathological restores; and the per-class rebuild estimates `CostBook` collects are the right units for the measured rule, because rebuild cost varies by two orders of magnitude across classes (0.2 s wheelhouse restore against a 17 s rebuild, versus node_modules at 2.4×) — a single fixed threshold cannot express both. What remains unmeasured is the false-positive rate on a reflink host with tenant workloads, which only a real CI fleet produces (F06).
+
 ## Measured availability and the costly hit
 
 Every declared entry's carrier (`attach::Attached`) accumulates what the attempt measured, and finalization stamps the commit's half back onto it: `commit_ns` plus a `Committed` answer — `Sealed { staged_bytes, reused_bytes }` (the dirty side is `staged − reused`: what the job's view rewrote versus the source generation), `Skipped(reason)`, or `Failed`. The terminal `AttemptSummary` (format 3, format 7 for a record that reports a hydration's cost) carries one bounded `CacheRecord` per entry in declaration order — at most `MAX_CACHE_RECORDS` (16; the schema caps declarations to 8) — with the class's wire code, the outcome as `"hit"` or the `Miss` reason, every restore/commit duration as `Option` (a phase that never ran is absent, never zero), file/byte/copied counts, the backend flag, the commit's staged/reused/dirty bytes and publish answer (`"sealed"`, a skip reason or `"failed"`, absent when the verdict left nothing to publish), the `costly_hit` flag below, and — since format 7 — the hydration's transfer time, delivered bytes and resume offset. `image_present` records whether the pinned image was already in the worker's store before the attempt's scoped registry authorization pull. The pull still runs for a resident digest; this flag distinguishes a warm local image from one absent before the pull.

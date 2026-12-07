@@ -97,7 +97,7 @@ What a session cannot supply. Ask early.
 
 **Closes:**
 - [ ] **F06** CI baseline on the real CI topology: the Docker/integration lane internals and a concurrent probe during live CI. Without access, it stays `Blocked by` that access ([CI baseline](docs/ci-baseline.md)).
-- [ ] **K03** cache generations, leases and promotion. Compare the costly-hit rule (`cost::CostBook`) with B05's rebuild and publication costs.
+- [x] **K03** cache generations, leases and promotion. Compare the costly-hit rule (`cost::CostBook`) with B05's rebuild and publication costs.
 - [x] **K08** cache and image metrics, costly-hit tracing.
 - [x] **B03** latency budgets on the final tree. Budgets: dispatch p95 < 100 ms, warm first process < 2 s, visible logs < 250 ms, failure query < 200 ms, cancel → termination < 2 s, failure body ≤ 8 KiB. All were met on 2026-10-22 (`df93bf0`); re-measure ([latency budgets](docs/latency-budgets.md)).
 - [x] **B03a** push → ready p95 < 250 ms and push → first process p95 < 1 s.
