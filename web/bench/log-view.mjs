@@ -1,6 +1,6 @@
 import { writeFileSync, readFileSync, appendFileSync, mkdtempSync } from "node:fs";
 import { gzipSync } from "node:zlib";
-import { tmpdir, cpus, totalmem, release, platform } from "node:os";
+import { tmpdir } from "node:os";
 import { join, dirname, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { execSync } from "node:child_process";
@@ -12,7 +12,8 @@ const web = resolve(here, "..");
 const repo = resolve(web, "..");
 const arg = (name, fallback) => { const i = process.argv.indexOf(name); return i > 0 ? process.argv[i + 1] : fallback; };
 const LINES = Number(arg("--lines", "200000"));
-const REPEATS = Number(arg("--repeats", "3"));
+const REPEATS = Number(arg("--repeats", "5"));
+const SEED = Number(arg("--seed", "1"));
 const JUMPS = 300;
 const preactDir = process.env.PREACT_DIR, htmDir = process.env.HTM_DIR, vueDir = process.env.VUE_DIR;
 if (!preactDir || !htmDir || !vueDir) { console.error("set PREACT_DIR, HTM_DIR and VUE_DIR to unpacked preact@10, htm@3 and vue@3 packages"); process.exit(2); }
@@ -60,10 +61,46 @@ const stackBytes = {
 };
 
 const median = (xs) => { const s = [...xs].sort((a, b) => a - b); return s[Math.floor(s.length / 2)]; };
+const distribution = (xs) => {
+  const s = [...xs].sort((a, b) => a - b);
+  const rank = (p) => s[Math.max(1, Math.ceil(p * s.length)) - 1];
+  return { count: s.length, min: s[0], median: median(xs), p95: rank(0.95), max: s[s.length - 1] };
+};
+const shuffle = (names, seed) => {
+  let state = seed >>> 0;
+  const rand = () => {
+    state ^= state << 13; state >>>= 0;
+    state ^= state >> 17;
+    state ^= state << 5; state >>>= 0;
+    return state / 2 ** 32;
+  };
+  const out = [...names];
+  for (let i = out.length - 1; i > 0; i--) {
+    const j = Math.floor(rand() * (i + 1));
+    [out[i], out[j]] = [out[j], out[i]];
+  }
+  return out;
+};
+const textOrNull = (path) => { try { return readFileSync(path, "utf8"); } catch { return null; } };
+const numberOrNull = (text) => text == null ? null : Number(text);
+const conditions = () => {
+  const load = textOrNull("/proc/loadavg");
+  const pressure = textOrNull("/proc/pressure/cpu");
+  const out = {};
+  const loadavg1 = numberOrNull(load?.split(" ")[0]);
+  const avg10 = numberOrNull((pressure?.match(/avg10=([0-9.]+)/) || [])[1]);
+  const avg60 = numberOrNull((pressure?.match(/avg60=([0-9.]+)/) || [])[1]);
+  if (loadavg1 != null && !Number.isNaN(loadavg1)) out.loadavg1 = loadavg1;
+  if (avg10 != null && !Number.isNaN(avg10)) out.cpu_pressure_avg10 = avg10;
+  if (avg60 != null && !Number.isNaN(avg60)) out.cpu_pressure_avg60 = avg60;
+  return out;
+};
+const conditionStart = conditions();
 const browser = await launch();
 const version = (await browser.send("Browser.getVersion")).product;
 const results = {};
-for (const name of ["naive", "preact", "vue", "sentinel"]) {
+const order = shuffle(["naive", "preact", "vue", "sentinel"], SEED);
+for (const name of order) {
   const runs = [];
   for (let r = 0; r < REPEATS; r++) {
     const page = await browser.newPage({ width: 1280, height: 900 });
@@ -100,6 +137,11 @@ for (const name of ["naive", "preact", "vue", "sentinel"]) {
     elements: median(runs.map((x) => x.elements)),
     jump_work_ms: +median(runs.map((x) => x.jump_work_ms)).toFixed(2),
     jump_wall_ms: +median(runs.map((x) => x.jump_wall_ms)).toFixed(1),
+    spread: {
+      load_ms: distribution(runs.map((x) => x.load_ms)),
+      jump_work_ms: distribution(runs.map((x) => x.jump_work_ms)),
+      jump_wall_ms: distribution(runs.map((x) => x.jump_wall_ms)),
+    },
   };
   console.error(name, JSON.stringify(results[name]));
 }
@@ -107,13 +149,17 @@ await browser.close();
 
 let commit = null;
 try { commit = execSync("git rev-parse --short HEAD", { cwd: repo }).toString().trim() + (execSync("git status --porcelain", { cwd: repo }).toString().trim() ? "+dirty" : ""); } catch (e) {}
+const stamp = JSON.parse(execSync("python3 bench/benchstamp.py --source .", { cwd: repo, env: process.env }).toString());
+const conditionEnd = conditions();
 const record = {
   record: "u01-log-view",
   date: new Date().toISOString().slice(0, 10),
-  host: `${cpus()[0].model.trim()}, ${cpus().length} threads, ${Math.round(totalmem() / 2 ** 30)} GiB, ${platform()} ${release()}`,
   browser: version,
   code: commit,
-  harness: `web/bench/log-view.mjs: ${LINES} lines of 127 characters in 32 KiB frames, ${REPEATS} fresh pages per candidate (medians), ${JUMPS} random scroll jumps each; work = script + layout + style time from Performance.getMetrics`,
+  ...stamp,
+  ordering: { scheme: "shuffled", seed: SEED, candidates: order },
+  conditions: { start: conditionStart, end: conditionEnd },
+  harness: `web/bench/log-view.mjs: ${LINES} lines of 127 characters in 32 KiB frames, ${REPEATS} fresh pages per candidate in seeded shuffled order, ${JUMPS} random scroll jumps each; work = script + layout + style time from Performance.getMetrics`,
   candidates: results,
 };
 console.log(JSON.stringify(record));
