@@ -91,6 +91,20 @@ fn free_port() -> u16 {
         .port()
 }
 
+fn resolve_address(binary: &Path, address: &Address) -> Address {
+    let output = Command::new(binary)
+        .args(["resolve", address.expose()])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "tailcat resolve failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Address::parse(std::str::from_utf8(&output.stdout).unwrap())
+        .expect("tailcat resolve printed no address")
+}
+
 fn config(binary: &Path, port: u16) -> TailcatConfig {
     TailcatConfig {
         enabled: true,
@@ -934,7 +948,11 @@ fn an_allow_list_change_hands_tunnelled_sessions_to_the_new_helper() {
         std::slice::from_ref(&key),
     )
     .unwrap();
-    write("address", server.wait_ready(READY).unwrap().expose());
+    // A bare network namespace keeps the host's /etc/resolv.conf, whose systemd-resolved
+    // loopback stub does not exist there. Resolve the region reference on the host first;
+    // the tunnel's rendezvous and data path are unchanged, but the worker need not do DNS.
+    let address = resolve_address(&helper.binary, &server.wait_ready(READY).unwrap());
+    write("address", address.expose());
 
     let parked = ParkedNetns::start("sentinel-live-netns");
 
