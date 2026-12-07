@@ -115,9 +115,18 @@ fn seal(root: &Path, scope: &Scope, files: u64, bytes: u64) -> String {
     generation
 }
 
-#[derive(Default)]
 struct Store {
     stream: Mutex<Vec<u8>>,
+    digest_at_end: bool,
+}
+
+impl Store {
+    fn new(digest_at_end: bool) -> Self {
+        Self {
+            stream: Mutex::new(Vec::new()),
+            digest_at_end,
+        }
+    }
 }
 
 impl Remote for Store {
@@ -173,9 +182,9 @@ impl Remote for Store {
         Ok(digest)
     }
 
-    /// Protocol 9 takes the digest at the end; the env var selects the older digest-first path.
+    /// Protocol 9 takes the digest at the end; a run can select the older digest-first path.
     fn digest_at_end(&self) -> bool {
-        std::env::var_os("SENTINEL_REMOTE_COST_DIGEST_FIRST").is_none()
+        self.digest_at_end
     }
 }
 
@@ -209,7 +218,31 @@ fn transfer_cost() {
     } else {
         Backend::Copy
     };
-    eprintln!("payload {files} x {bytes} B = {payload} B, backend {backend:?}");
+    let digest_seed = std::env::var("SENTINEL_REMOTE_COST_SEED").unwrap_or_else(|_| "1".to_owned());
+    assert!(
+        !digest_seed.is_empty()
+            && digest_seed.len() <= 64
+            && digest_seed.bytes().all(|b| b.is_ascii_hexdigit()),
+        "SENTINEL_REMOTE_COST_SEED must be up to 64 hex characters"
+    );
+    let mut seed_state = 0x2545_f491_4f6c_dd1du64;
+    for byte in digest_seed.bytes() {
+        seed_state ^= u64::from(byte);
+        seed_state = seed_state.wrapping_mul(0x1000_0000_01b3);
+    }
+    let mut digest_modes = vec![true; ((runs + 1) / 2) as usize];
+    digest_modes.resize(runs as usize, false);
+    for i in (1..digest_modes.len()).rev() {
+        seed_state ^= seed_state << 13;
+        seed_state ^= seed_state >> 7;
+        seed_state ^= seed_state << 17;
+        let j = (seed_state % (i as u64 + 1)) as usize;
+        digest_modes.swap(i, j);
+    }
+    eprintln!(
+        "payload {files} x {bytes} B = {payload} B, backend {backend:?}, digest seed {digest_seed}, order {:?}",
+        digest_modes
+    );
     for run in 0..runs {
         let temp = tempfile::tempdir_in(&base).unwrap();
         let publisher = temp.path().join("publisher");
@@ -223,7 +256,8 @@ fn transfer_cost() {
                 .unwrap()
                 .success()
         );
-        let store = Store::default();
+        let digest_at_end = digest_modes[run as usize];
+        let store = Store::new(digest_at_end);
 
         let (r0, w0) = io_counters();
         let started = Instant::now();
@@ -288,7 +322,7 @@ fn transfer_cost() {
         );
         // One JSON line per run on stdout, so bench/run-ignored.sh can stamp it; the human line above stays on stderr.
         println!(
-            "{{\"test\":\"sentinel-cache/tests/remote_cost.rs::transfer_cost\",\"run\":{run},\"files\":{files},\"bytes_per_file\":{bytes},\"payload_bytes\":{payload},\"backend\":\"{backend:?}\",\"digest_at_end\":{},\"offer_ns\":{offer_ns},\"offer_read_bytes\":{},\"offer_write_bytes\":{},\"hydrate_ns\":{hydrate_ns},\"syncfs_ns\":{sync_ns},\"hydrate_read_bytes\":{},\"hydrate_write_bytes\":{}}}",
+            "{{\"test\":\"sentinel-cache/tests/remote_cost.rs::transfer_cost\",\"run\":{run},\"files\":{files},\"bytes_per_file\":{bytes},\"payload_bytes\":{payload},\"backend\":\"{backend:?}\",\"digest_seed\":\"{digest_seed}\",\"digest_at_end\":{},\"offer_ns\":{offer_ns},\"offer_read_bytes\":{},\"offer_write_bytes\":{},\"hydrate_ns\":{hydrate_ns},\"syncfs_ns\":{sync_ns},\"hydrate_read_bytes\":{},\"hydrate_write_bytes\":{}}}",
             store.digest_at_end(),
             r1 - r0,
             w1 - w0,

@@ -1,7 +1,7 @@
 {
   "format": "sentinel.bench-micro-contract/1",
   "id": "remote-cost",
-  "revision": 1,
+  "revision": 2,
   "harness": {
     "script": "bench/run-ignored.sh",
     "build": "cargo test --release --locked -p sentinel-cache --test remote_cost --no-run"
@@ -11,8 +11,11 @@
     "smoke_args": ["--list-only", "sentinel-cache", "remote_cost", "transfer_cost"]
   },
   "ordering": {
-    "scheme": "single",
-    "seed": null
+    "scheme": "shuffle",
+    "seed": {
+      "env": "SENTINEL_REMOTE_COST_SEED",
+      "recorded_as": "digest_seed"
+    }
   },
   "quiet_start": {
     "max_cpu_pressure_avg60": 5.0
@@ -22,5 +25,5 @@
     "out": "bench/remote-cost.jsonl",
     "from_stdout": true
   },
-  "notes": "Offer and hydrate cost of a cache generation; SENTINEL_REMOTE_COST_DIR names the disk under test, SENTINEL_REMOTE_COST_RUNS the repeat count."
+  "notes": "Offer and hydrate cost of a cache generation; SENTINEL_REMOTE_COST_DIR names the disk under test, SENTINEL_REMOTE_COST_RUNS the repeat count; digest-at-end and digest-first offers are shuffled inside one run."
 }
