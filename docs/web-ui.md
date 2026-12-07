@@ -161,18 +161,16 @@ The reverse proxy terminates TLS and sends everything for the public origin to `
 
 ## Stack choice
 
-`web/bench/log-view.mjs` renders the same 200,000-line log (127-character lines in 32 KiB frames) four ways in a real browser, five fresh pages each (three in the earlier VPS record), and records medians in [`bench/u01-log-view.jsonl`](../bench/u01-log-view.jsonl) (Edge 154, i7-13700KF):
+`web/bench/log-view.mjs` renders the same 200,000-line log (127-character lines in 32 KiB frames) four ways in a real browser, five fresh pages each in seeded shuffled order, and records medians plus spread in [`bench/u01-log-view.jsonl`](../bench/u01-log-view.jsonl). The committed record is quiet `reference-host` evidence (HeadlessChrome 158, AMD EPYC 9645, 12 vCPUs, clean build `a1c2987`, preact 10.29.8 / htm 3.1.1 / vue 3.5.47):
 
-| Candidate | Shipped JS (gzip) | Ingest + first paint | Elements | Work per scroll jump |
-|---|---|---|---|---|
-| One element per line | — | 2,118 ms | 200,012 | frames dropped (39.5 ms/jump wall) |
-| Preact 10 + htm, windowed | 7.1 KB | 52 ms | 157 | 1.17 ms |
-| Vue 3, windowed | 61.4 KB (whole runtime) | 43 ms | 155 | 0.98 ms |
-| Shipped viewer (`logviewer.ts`), windowed | 6.7 KB | 56 ms | 181 | 1.11 ms |
+| Candidate | Shipped JS (gzip) | Ingest + first paint | Elements | Work per scroll jump, median / p95 | Wall per scroll jump, median / p95 |
+|---|---|---|---|---|---|
+| One element per line | — | 2,569 ms | 200,012 | 0.04 / 0.04 ms | 40.0 / 40.7 ms |
+| Preact 10 + htm, windowed | 7.1 KB | 100 ms | 157 | 1.81 / 1.87 ms | 33.3 / 33.3 ms |
+| Vue 3, windowed | 63.7 KB (whole runtime) | 100 ms | 155 | 1.80 / 1.88 ms | 33.3 / 33.3 ms |
+| Shipped viewer (`logviewer.ts`), windowed | 6.7 KB | 113 ms | 181 | 2.40 / 2.51 ms | 33.3 / 33.4 ms |
 
-Windowing is what matters: one element per line costs 200,000 elements and seconds per load. The windowed renderings are far under a frame's 16.7 ms, so the stack was chosen on what else it gives (at first Nuxt UI's accessible components, server rendering and typed code; since Part 20 TanStack Start and React, chosen for weight and measured in U14), and the viewer stays plain DOM to keep its state outside the framework's, not for speed. The record keeps no spread, so small differences between the windowed candidates cannot be called signal or noise.
-
-The file's second record is the verification VPS (headless Chrome 154, AMD EPYC 9645, 12 vCPU): one element per line 3,012 ms to load; Preact 1.96, Vue 1.92 and the shipped viewer 2.43 ms of work per jump, every windowed candidate at the same 33.3 ms wall per jump.
+Windowing is what matters: one element per line costs 200,000 elements and seconds per load. The windowed renderings are far under a frame's 16.7 ms of script/layout/style work, so the stack was chosen on what else it gives (at first Nuxt UI's accessible components, server rendering and typed code; since Part 20 TanStack Start and React, chosen for weight and measured in U14), and the viewer stays plain DOM to keep its state outside the framework's, not for speed. The spread is now recorded per candidate: jump work spans 1.789–1.875 ms for Preact, 1.686–1.876 ms for Vue and 2.349–2.507 ms for the shipped viewer across the five pages, so the small windowed differences are measurable rather than hidden by unrecorded noise; the wall time is still dominated by the browser's frame pacing.
 
 ## Verification
 

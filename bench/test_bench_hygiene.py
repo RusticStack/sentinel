@@ -59,7 +59,6 @@ LEGACY_UNSTAMPED = {
     "u08-web-baseline.jsonl": "web-bench.mjs record: a short `code` hash and a `host_label`, no build or host block",
     "u09-web-spikes.jsonl": "validator size spike: a short `code` hash and a `host_label`, no build or host block",
     "u14-web-start.jsonl": "web-bench.mjs record: a short `code` hash and a `host_label`, no build or host block",
-    "u01-log-view.jsonl": "taken before the stamp",
     "v01-release-profile.jsonl": "measure-profile.sh record: a `source` block with git_commit, no build or host block",
 }
 
