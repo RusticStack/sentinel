@@ -184,7 +184,7 @@ fn keys(n: usize) -> Vec<String> {
 
 #[test]
 fn delete_objects_reports_per_key_errors_in_order() {
-    let server = serve(Duration::ZERO, Some("objects/001".into()));
+    let server = serve(Duration::ZERO, Some("objects/0001".into()));
     let client = client(server.port);
     let out = client.delete_objects(&keys(3)).unwrap();
     assert_eq!(out.len(), 3);
