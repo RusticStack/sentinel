@@ -28,6 +28,9 @@ export async function launch({ browser = findBrowser(), headless = true } = {}) 
     headless ? "--headless=new" : null,
     "--remote-debugging-port=0",
     `--user-data-dir=${profile}`,
+    // Verification hosts disallow the browser's own unprivileged-user-namespace sandbox; the
+    // pages under test are local fixtures, so the browser process boundary is enough there.
+    "--no-sandbox",
     "--no-first-run", "--no-default-browser-check", "--disable-extensions",
     "--disable-background-networking", "--disable-component-update", "--disable-sync",
     "--enable-precise-memory-info", "--js-flags=--expose-gc",

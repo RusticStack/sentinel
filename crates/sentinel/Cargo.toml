@@ -10,7 +10,7 @@ publish.workspace = true
 
 [features]
 default = []
-server = ["dep:sentinel-core", "dep:sentinel-cache", "dep:sentinel-store", "dep:sentinel-s3", "dep:sentinel-link", "sentinel-link/controller", "dep:sentinel-api", "dep:sentinel-github", "dep:sentinel-intake", "dep:sentinel-checks", "dep:sentinel-mail", "dep:ctrlc", "dep:toml", "dep:tracing", "dep:tracing-subscriber", "dep:uuid"]
+server = ["dep:sentinel-core", "dep:sentinel-cache", "dep:sentinel-store", "dep:sentinel-s3", "dep:sentinel-link", "sentinel-link/controller", "dep:sentinel-api", "dep:sentinel-github", "dep:sentinel-intake", "dep:sentinel-checks", "dep:sentinel-mail", "dep:sentinel-registry", "dep:ctrlc", "dep:toml", "dep:tracing", "dep:tracing-subscriber", "dep:uuid"]
 worker = ["dep:sentinel-core", "dep:sentinel-cache", "dep:sentinel-link", "dep:sentinel-worker", "dep:sentinel-registry", "dep:ctrlc", "dep:toml", "dep:tracing", "dep:tracing-subscriber", "dep:uuid"]
 
 [dependencies]

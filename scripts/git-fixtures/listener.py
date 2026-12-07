@@ -8,12 +8,13 @@ appended to one JSON object per line: method, path, headers and body. Nothing is
 
     python3 listener.py --out FILE --bind 127.0.0.1 [--bind ADDRESS ...] --port PORT
 
-A Docker bridge reaches the host only through its gateway address, so the caller binds that too.
+A container bridge reaches the host only through its gateway address, so the caller binds that too.
 """
 
 import argparse
 import http.server
 import json
+import os
 import threading
 import time
 
@@ -54,7 +55,11 @@ def main():
     parser.add_argument("--out", required=True)
     parser.add_argument("--port", type=int, required=True)
     parser.add_argument("--bind", action="append", default=[])
+    parser.add_argument("--pid-file")
     args = parser.parse_args()
+    if args.pid_file:
+        with open(args.pid_file, "w", encoding="ascii") as f:
+            f.write(str(os.getpid()) + "\n")
     servers = []
     lock = threading.Lock()
     for address in args.bind or ["127.0.0.1"]:

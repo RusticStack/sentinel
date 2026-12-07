@@ -27,12 +27,23 @@ fn setup() -> Option<Setup> {
         return None;
     }
     let path = |name: &str| {
-        PathBuf::from(std::env::var_os(name).unwrap_or_else(|| panic!("{name} is required")))
+        let Some(path) = std::env::var_os(name) else {
+            eprintln!("skipped: {name} is required on a KVM host");
+            return None;
+        };
+        Some(PathBuf::from(path))
+    };
+    let (Some(firecracker), Some(kernel), Some(agent)) = (
+        path("SENTINEL_FIRECRACKER"),
+        path("SENTINEL_GUEST_KERNEL"),
+        path("SENTINEL_GUEST_AGENT"),
+    ) else {
+        return None;
     };
     let setup = Setup {
-        firecracker: path("SENTINEL_FIRECRACKER"),
-        kernel: path("SENTINEL_GUEST_KERNEL"),
-        agent: path("SENTINEL_GUEST_AGENT"),
+        firecracker,
+        kernel,
+        agent,
         snapshots: true,
         guard: Default::default(),
     };

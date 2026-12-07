@@ -42,7 +42,7 @@ class Smoke(unittest.TestCase):
         pressure = os.path.join(self.tmp, "pressure")
         with open(pressure, "w") as f:
             f.write("some avg10=0.00 avg60=0.00 avg300=0.00 total=0\n")
-        e = dict(os.environ, SMOKE_CONTRACTS=self.dir, SMOKE_SKIP_PY="1", TMPDIR=self.tmp,
+        e = dict(os.environ, SMOKE_COMPILE="0", SMOKE_CONTRACTS=self.dir, SMOKE_SKIP_PY="1", TMPDIR=self.tmp,
                  SENTINEL_VERIFY_LOCK=os.path.join(self.tmp, "verify.lock"), SENTINEL_PRESSURE_FILE=pressure, **env)
         return subprocess.run(["bash", os.path.join(HERE, "smoke.sh")], capture_output=True, text=True, env=e)
 

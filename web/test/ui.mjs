@@ -53,7 +53,9 @@ async function apiAs(auth, method, path, body) {
     body: body === undefined ? undefined : JSON.stringify(body),
   });
   const text = await r.text();
-  return { status: r.status, body: text ? JSON.parse(text) : null };
+  let parsed = null;
+  try { parsed = text ? JSON.parse(text) : null; } catch { /* metrics and other plain text */ }
+  return { status: r.status, body: parsed, text };
 }
 const root = (method, path, body) => apiAs(cfg.auth, method, path, body);
 
@@ -464,7 +466,41 @@ await scenario("artifacts", async () => {
   check("artifacts: sizes and an expiry are shown, never a zero or a dash", /\d/.test(reports?.[5] ?? "") && !(reports?.[5] ?? "").includes("—") && /\d/.test(reports?.[6] ?? ""), reports);
 
   await page.click('main table button[aria-label="Browse the files of reports"]');
-  await page.waitFor("!!document.querySelector('#artifact-files') && !!document.querySelector('#artifact-search')", 10000, "the file tree");
+  try {
+    await page.waitFor("!!document.querySelector('#artifact-files') && !!document.querySelector('#artifact-search')", 10000, "the file tree");
+  } catch (error) {
+    // Whether the click landed, what the answer did and whether the page said no: the difference between a covered
+    // button, a refused detail and a slow one is the cause, not noise to retry away.
+    const state = await page.eval(`(async () => {
+      const button = document.querySelector('main table button[aria-label="Browse the files of reports"]');
+      const rect = button?.getBoundingClientRect();
+      const hit = rect ? document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2) : null;
+      const resources = performance.getEntriesByType("resource")
+        .filter((e) => e.name.includes("/api/v1/runs/") && e.name.includes("/artifacts/"))
+        .map((e) => ({ name: e.name.replace(location.origin, ""), duration: Math.round(e.duration), responseEnd: Math.round(e.responseEnd) }));
+      let probe = null;
+      try {
+        const list = await fetch(${JSON.stringify(`/api/v1/runs/`)} + ${JSON.stringify(cfg.diamond)} + "/artifacts").then((r) => r.json());
+        const row = list.artifacts.find((a) => a.name === "reports");
+        const controller = new AbortController();
+        const timeout = setTimeout(() => controller.abort(), 5000);
+        const started = performance.now();
+        try {
+          const answer = await fetch("/api/v1/runs/" + ${JSON.stringify(cfg.diamond)} + "/artifacts/" + row.id, { signal: controller.signal });
+          probe = { status: answer.status, ms: Math.round(performance.now() - started), manifest: !!(await answer.json()).manifest };
+        } finally { clearTimeout(timeout); }
+      } catch (e) { probe = { error: String(e) }; }
+      return {
+        button: button ? { x: Math.round(rect.x), y: Math.round(rect.y), width: Math.round(rect.width), height: Math.round(rect.height), expanded: button.getAttribute("aria-expanded"), disabled: button.disabled } : null,
+        hit: hit ? { tag: hit.tagName, text: hit.textContent.trim().slice(0, 80), inside: button?.contains(hit) } : null,
+        resources,
+        probe,
+        toasts: [...document.querySelectorAll('[aria-live] [aria-live], [aria-live] div')].map((e) => e.textContent.replace(/\s+/g, " ").trim()).filter(Boolean).slice(-4),
+        alerts: [...document.querySelectorAll('[role=alert]')].map((e) => e.textContent.replace(/\s+/g, " ").trim()).slice(-4),
+      };
+    })()`);
+    throw new Error(`${error.message}; browse state ${JSON.stringify(state)}`);
+  }
   const paths = await page.eval(`[...document.querySelectorAll('#artifact-files [data-path]')].map((b) => b.getAttribute('data-path'))`);
   check("tree: every file, folders above them, each with a size and a digest",
     JSON.stringify(paths) === JSON.stringify(["bin/runner", "coverage/pass.png", "coverage/report.html", "logs/full.txt", "logs/unit.txt"]), paths);
@@ -729,14 +765,34 @@ await scenario("live log through a lost connection", async () => {
 });
 
 await scenario("an open run page through a busy controller", async () => {
+  const parkedGauge = async () => {
+    const metrics = await root("GET", "/api/v1/metrics");
+    return Number((metrics.text || "").match(/^sentinel_http_parked_polls(?:\{[^}]*\})?\s+(\d+)/m)?.[1]);
+  };
+  // The preceding live-log page still occupies one subscriber until navigation away is noticed. Close it before
+  // filling the share; otherwise its freed slot can be the one the run page parks in, making this scenario a race.
+  await page.goto("about:blank");
+  const quietSubscribers = Date.now() + 8000;
+  while ((await parkedGauge()) !== 0) {
+    if (Date.now() > quietSubscribers) throw new Error("the prior page's parked subscriber did not leave");
+    await sleep(50);
+  }
   const { body: quiet } = await root("GET", `/api/v1/runs/${cfg.pr_run}/wait`);
   const spellEnds = Date.now() + 20000;
   const parkUrl = (timeout) => `/api/v1/runs/${cfg.pr_run}/wait?since=${quiet.version}&timeout_ms=${timeout}`;
-  // A refused holder pauses briefly instead of spinning on the 429, and keeps asking until the spell ends.
+  const before = await parkedGauge();
+  const counts = { parked: 0, refused: 0, other: 0 };
+  // A refused holder follows the controller's stated retry delay instead of spinning on the 429,
+  // and keeps asking until the spell ends.
   const hold = async () => {
     while (Date.now() < spellEnds - 100) {
       const answer = await root("GET", parkUrl(Math.max(1, spellEnds - Date.now())));
-      if (answer.status === 429) await sleep(25);
+      if (answer.status === 429) {
+        counts.refused += 1;
+        const stated = Number(answer.body?.details?.retry_after_ms);
+        await sleep(Number.isFinite(stated) && stated > 0 ? Math.min(stated, 1000) : 250);
+      } else if (answer.status === 200) counts.parked += 1;
+      else counts.other += 1;
     }
   };
   const held = Array.from({ length: cfg.subscribers_per_user }, hold);
@@ -758,7 +814,7 @@ await scenario("an open run page through a busy controller", async () => {
   const noticeWait = Math.max(1000, spellEnds - Date.now() - 500);
   await page.waitFor("document.body.textContent.includes('Updates paused: controller busy')", noticeWait, "busy notice").catch(async (e) => {
     const shown = await page.eval("JSON.stringify({ stream: window.__stream, text: document.body.innerText.replace(/\s+/g, ' ').slice(0, 300) })").catch(() => "(page unreadable)");
-    throw new Error(`${e.message}; the page loaded after ${Date.now() - opened} ms of a ${spellEnds - opened} ms spell and showed ${shown}`);
+    throw new Error(`${e.message}; the page loaded after ${Date.now() - opened} ms of a ${spellEnds - opened} ms spell, subscribers before ${before}, holders ${JSON.stringify(counts)}, and showed ${shown}`);
   });
   await page.send("Page.removeScriptToEvaluateOnNewDocument", { identifier: watch.identifier });
   const alerts = await page.eval("[...document.querySelectorAll('[role=alert]')].map((a) => a.textContent.trim().slice(0, 120)).filter((t) => t)");

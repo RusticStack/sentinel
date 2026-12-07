@@ -176,7 +176,7 @@ stages() {
       fi
       # The stage holds the verification lock, which the smoke would otherwise read as a measurement's.
       stage bench bincheck "python3" "" \
-        sh -c "cargo release-linux && SMOKE_COMPILE=1 SENTINEL_VERIFY_LOCK_HELD=1 bash bench/smoke.sh"
+        sh -c "cargo release-linux && cargo build --release --locked --workspace --examples && SMOKE_COMPILE=1 SENTINEL_VERIFY_LOCK_HELD=1 bash bench/smoke.sh"
       stage doc-links plain "" "" bash scripts/check-doc-links.sh
       ;;
     arm64-host)
@@ -220,7 +220,8 @@ phase=list; stages; phase=run
 if [ -n "$only" ]; then
   for s in ${only//,/ }; do case " ${ids[*]} " in *" $s "*) ;; *) echo "unknown stage for $host: $s" >&2; exit 2 ;; esac; done
 fi
-for tool in git python3 cargo flock nice ionice; do
+command -v flock >/dev/null || { echo "flock(1) is missing on this host" >&2; exit 2; }
+for tool in git python3 cargo nice ionice; do
   command -v $tool >/dev/null || { echo "$tool is missing on this host" >&2; exit 2; }
 done
 cargo nextest --version >/dev/null 2>&1 || { echo "cargo-nextest is missing (bench/hosts/align-toolchain.sh)" >&2; exit 2; }
@@ -302,6 +303,8 @@ if pressure:
 with open(out + "/wave1.json", "w") as f:
     json.dump(rec, f, indent=1)
 PY
+# A root power-cut record is evidence for the later unprivileged run: traverse, never write.
+if [ "$(id -u)" = 0 ]; then chmod 0711 "$out"; chmod 0644 "$out/wave1.json"; fi
 rm -rf "$out/scratch"
 echo "$verdict $host passed=$n_ok failed=$n_fail skipped-or-pending=$n_skip record: $out/wave1.json" | tee "$out/verdict.txt"
 exit $code

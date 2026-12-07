@@ -1389,11 +1389,17 @@ fn a_tenant_eviction_takes_the_least_recently_served_first_and_only_its_own_repo
         "another repository's bundle is not this tenant's to give up"
     );
 
+    // Two entries remain, so a one-entry walk cannot prove the tenant's total whether the empty
+    // directories the first pass left are visited before or after the second bundle.
+    let extra = tenant_scope(tenant, repo, "extra");
+    receive(&store, &extra, &[5u8; 3000]);
+    served_ago(&entry_of(&store, &extra), Duration::from_secs(30));
     let partial = remote::evict_repos(&store, &[repo], 0, 1, UnixMillis::now().0);
     assert!(
         !partial.complete,
         "a walk that stopped at its bound does not pass for the whole tenant: {partial:?}"
     );
+    assert_eq!((partial.entries, partial.bytes), (1, 3000), "{partial:?}");
 }
 
 #[test]

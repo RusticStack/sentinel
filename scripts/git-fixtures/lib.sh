@@ -166,12 +166,21 @@ fx_gen_key() { # PATH
 fx_intake_path() { printf '/api/v1/intake/rep_fixture_%s' "${1//-/_}"; }
 fx_intake() { printf '%s%s' "$FX_INTAKE_ORIGIN" "$(fx_intake_path "$1")"; }
 
-# Podman already publishes host.containers.internal; a Docker bridge needs the alias to reach the
-# host from inside a container.
+# Containers reach the host as host.containers.internal. Docker needs the alias; rootless Podman
+# needs its user-owned bridge rather than the default pasta network.
 fx_add_host() {
     FX_ADD_HOST=()
-    [ "$FX_RUNTIME" = docker ] &&
+    if [ "$FX_RUNTIME" = docker ]; then
         FX_ADD_HOST=(--add-host host.containers.internal:host-gateway)
+    elif [ "$FX_RUNTIME" = podman ]; then
+        # Rootless Podman's default pasta network cannot reach a listener bound on the host's
+        # loopback. The user-owned bridge can, through its gateway address.
+        fx_rt network exists podman 2>/dev/null || fx_rt network create podman >/dev/null
+        local gateway
+        gateway=$(fx_rt network inspect podman --format '{{(index .Subnets 0).Gateway}}')
+        # Podman otherwise writes its pasta host address for this name even inside the bridge.
+        FX_ADD_HOST=(--network podman --add-host "host.containers.internal:$gateway")
+    fi
 }
 
 fx_askpass() { # PATH: answers git's prompts from the environment, so no credential is an argument
@@ -211,7 +220,7 @@ remote, trust_file, cred, out = sys.argv[1:5]
 kind, _, rest = cred.partition(":")
 if kind == "https":
     username, secret_file = rest.split(":", 1)
-    credential = {"Https": {"username": username, "secret": open(secret_file, encoding="utf8").read()}}
+    credential = {"Https": {"username": username, "secret": open(secret_file, encoding="utf8").read().strip()}}
 else:
     credential = {"Ssh": {"private_key": open(rest, encoding="utf8").read()}}
 doc = {"binding": {"remote": remote, "allowed_refs": ["refs/heads/main"],
@@ -240,13 +249,40 @@ fx_hook_env() { # PATH SECRET URL
     (umask 077 && printf 'SENTINEL_INTAKE_URL=%s\nSENTINEL_HOOK_SECRET=%s\n' "$3" "$2" >"$1")
 }
 
+# A push needs the fixture's own client credential, not the binding's read token.
+fx_client() { # NAME
+    local state
+    state=$(fx_state "$1")
+    # shellcheck disable=SC1090
+    . "$state/bindings.sh"
+    FX_REMOTE=$FIXTURE_REMOTE
+    if [ -s "$state/push-token" ]; then
+        FX_CA_PEM=$FIXTURE_CA_PEM
+        FX_ASKPASS=$state/askpass
+        FX_GIT_USER=ci
+        FX_GIT_SECRET=$(cat "$state/push-token")
+    else
+        FX_SSH_KEY=$FIXTURE_SSH_KEY
+        FX_KNOWN_HOSTS=$FIXTURE_KNOWN_HOSTS
+    fi
+}
+
+push_once() { # NAME MARKER -> the pushed commit
+    local state rev
+    state=$(fx_state "$1")
+    fx_client "$1"
+    rev=$(fx_commit "$state/seed" "$2")
+    fx_git_push "$FX_REMOTE" "$state/seed"
+    printf '%s\n' "$rev"
+}
+
 # A first commit with a real pipeline, so a push has a parent and a run has something to read.
 fx_seed_repo() { # DIR
     local dir=$1
     mkdir -p "$dir"
     cat >"$dir/.sentinel.yml" <<'YAML'
 schema: 1
-on: push
+on: [push]
 jobs:
   build:
     image: docker.io/library/busybox@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662

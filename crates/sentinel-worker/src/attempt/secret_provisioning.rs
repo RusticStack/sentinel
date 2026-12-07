@@ -106,6 +106,13 @@ fn tree_contains(root: &Path, needle: &[u8]) -> std::io::Result<bool> {
     Ok(false)
 }
 
+fn tree_contains_if_present(root: &Path, needle: &[u8]) -> std::io::Result<bool> {
+    match tree_contains(root, needle) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        result => result,
+    }
+}
+
 struct Deployment {
     dir: tempfile::TempDir,
     store: Store,
@@ -416,8 +423,9 @@ fn a_canary_binds_runs_redacts_and_is_cleaned_up_without_a_sandbox() {
         "the step never saw its secret"
     );
 
-    // The scan finds the value while it is staged, so an empty result later means something.
-    assert!(tree_contains(&data, CANARY.as_bytes()).unwrap());
+    // The scan finds the value while it is staged, so an empty result later means something. On a
+    // systemd host the private runtime is outside the data root by design.
+    assert!(tree_contains(&secret_root(&data), CANARY.as_bytes()).unwrap());
 
     // Every form of it, fed in chunks that split the values across reads, is redacted before the spool.
     for chunk in run.stdout.chunks(5) {
@@ -481,7 +489,12 @@ fn a_canary_binds_runs_redacts_and_is_cleaned_up_without_a_sandbox() {
     drop(directory);
     assert!(!secret_root(&data).join(attempt.to_string()).exists());
     assert!(!tree_contains(&data, CANARY.as_bytes()).unwrap());
+    assert!(!tree_contains_if_present(&secret_root(&data), CANARY.as_bytes()).unwrap());
     assert!(!tree_contains(&data, base64(CANARY.as_bytes()).as_bytes()).unwrap());
+    assert!(
+        !tree_contains_if_present(&secret_root(&data), base64(CANARY.as_bytes()).as_bytes())
+            .unwrap()
+    );
 
     // Nothing in the sealed database, its write-ahead log or the audit trail holds the value either.
     let database = deployment.dir.path().join("metadata.sqlite");

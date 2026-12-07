@@ -258,13 +258,8 @@ impl Api {
             .unwrap()
     }
 
-    /// An attempt of this tenant's repository that was released at `released`.
-    fn attempt(
-        &self,
-        tenant: TenantId,
-        repo: RepoId,
-        released: UnixMillis,
-    ) -> (RunId, JobId, AttemptId) {
+    /// An attempt of this tenant's repository.
+    fn attempt(&self, tenant: TenantId, repo: RepoId) -> (RunId, JobId, AttemptId) {
         let (run, pool) = (RunId::new(), self.pool);
         let spec = RunSpec::new(
             PinnedSource::new("https://github.com/o/r.git", SHA, Some("main")).unwrap(),
@@ -322,15 +317,6 @@ impl Api {
                     UnixMillis::now(),
                 )?
                 .expect("the queued job was placed");
-                // The lease is released at a stated instant so the drill chooses what retention sees,
-                // rather than waiting an hour for a log to become due.
-                tx.execute(
-                    &format!(
-                        "UPDATE attempts SET released_ms = {} WHERE id = ?1",
-                        released.0
-                    ),
-                    [offer.attempt.as_bytes().as_slice()],
-                )?;
                 Ok(offer.attempt)
             })
             .unwrap();
@@ -361,7 +347,7 @@ impl Api {
         repo: RepoId,
         released: UnixMillis,
     ) -> (RunId, JobId, AttemptId) {
-        let (run, job, attempt) = self.attempt(tenant, repo, released);
+        let (run, job, attempt) = self.attempt(tenant, repo);
         let frame = sentinel_protocol::logs::Frame {
             seq: 1,
             step: 0,
@@ -371,6 +357,18 @@ impl Api {
         self.logs.append(run, job, attempt, &frame).unwrap();
         self.logs.finish(run, job, attempt, 1, &[]).unwrap();
         self.logs.forget(attempt);
+        // Release only once the evidence is on disk, the order a terminal worker write has. A pass that
+        // stamps the attempt before its log exists would otherwise prove zero bytes forever.
+        self.store
+            .writer()
+            .write(move |tx| {
+                tx.execute(
+                    "UPDATE attempts SET released_ms = ?1 WHERE id = ?2",
+                    (released.0, attempt.as_bytes().as_slice()),
+                )?;
+                Ok(())
+            })
+            .unwrap();
         (run, job, attempt)
     }
 
@@ -385,7 +383,7 @@ impl Api {
         bytes: u64,
         created: UnixMillis,
     ) {
-        let (run, job, attempt) = self.attempt(tenant, repo, created);
+        let (run, job, attempt) = self.attempt(tenant, repo);
         let body: Vec<u8> = (0..bytes)
             .map(|i| (i.wrapping_mul(17).wrapping_add(bytes) % 251) as u8)
             .collect();
@@ -668,12 +666,13 @@ fn a_lowered_retention_frees_the_space_in_the_next_pass_and_the_pass_reports_wha
             Ok(())
         })
         .unwrap();
-    api.until("the pass reclaims the object", || api.used(api.acme) == 0);
+    // The artifact row leaving can already drop the tenant's counted usage to zero; the reclamation
+    // itself is what the pass must report.
+    api.until("the pass reclaims the object", || {
+        api.platform_storage()["removed"]["objects"].as_u64() >= Some(1)
+    });
+    assert_eq!(api.used(api.acme), 0);
     let removed = api.platform_storage()["removed"].clone();
-    assert!(
-        removed["objects"].as_u64().unwrap_or(0) >= 1,
-        "the reclamation is reported: {removed}"
-    );
     assert!(
         removed["bytes"].as_u64().unwrap_or(0) >= 300,
         "the bytes it freed are reported: {removed}"

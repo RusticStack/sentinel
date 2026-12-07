@@ -1,0 +1,14 @@
+# Container builds copy only the sources they name; keep host artifacts and VCS data out.
+.git
+target
+**/node_modules
+web/.output
+web/.tanstack
+web/.nitro
+web/dist
+web/bench
+web/test
+web/src/routeTree.gen.ts
+**/.env
+**/.env.*
+**/*.log
