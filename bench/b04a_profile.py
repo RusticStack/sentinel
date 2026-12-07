@@ -26,6 +26,7 @@ import json
 import math
 import os
 import signal
+import subprocess
 import sys
 import time
 
@@ -166,6 +167,21 @@ def libpod_scopes(manager):
         return []
 
 
+def podman_container_name(container_id):
+    """The container's podman name, or None when it is already gone or podman cannot answer."""
+    try:
+        out = subprocess.run(
+            ["podman", "inspect", "--format", "{{.Name}}", container_id],
+            capture_output=True, text=True, timeout=2,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if out.returncode != 0:
+        return None
+    name = out.stdout.strip()
+    return name or None
+
+
 def take(worker, manager, disk):
     w0, m0 = time.time_ns(), time.monotonic_ns()
     s = {"host": {}, "cg": {}}
@@ -211,12 +227,21 @@ def sample(args):
     signal.signal(signal.SIGINT, lambda *_: stop.append(1))
     samples = []
     quotas = {}
+    names = {}
     next_tick = time.monotonic()
     while not stop:
         s = take(worker, manager, disk)
         for name in s["cg"]:
-            if name.startswith("c:") and name not in quotas:
-                quotas[name] = cpu_max_cpus(read(os.path.join(manager, name[2:], "cpu.max")))
+            if not name.startswith("c:"):
+                continue
+            scope = name[2:]
+            if name not in quotas:
+                quotas[name] = cpu_max_cpus(read(os.path.join(manager, scope, "cpu.max")))
+            if name not in names and scope.startswith("libpod-") and scope.endswith(".scope"):
+                container_id = scope[len("libpod-"):-len(".scope")]
+                container_name = podman_container_name(container_id)
+                if container_name:
+                    names[name] = container_name
         samples.append(s)
         next_tick += args.interval
         pause = next_tick - time.monotonic()
@@ -225,6 +250,7 @@ def sample(args):
         else:
             next_tick = time.monotonic()
     meta["container_cpu_quota_cpus"] = {k: v for k, v in quotas.items() if v is not None}
+    meta["container_names"] = names
     with open(args.out, "w") as f:
         json.dump({"meta": meta, "samples": samples}, f, separators=(",", ":"))
 
@@ -299,9 +325,27 @@ def cgroup_window(samples, name, t0, t1):
 
 
 def observed_through(samples, name, t0, t1):
-    """True when the cgroup was seen at or before t0 and at or after t1: only then its deltas cover the window."""
+    """True when the cgroup's series brackets the whole window, so its deltas can be interpolated exactly."""
     seen = [s["t"] for s in samples if name in s["cg"]]
-    return bool(seen) and seen[0] <= t0 + 1 and seen[-1] >= t1 - 1
+    return bool(seen) and seen[0] <= t0 and seen[-1] >= t1
+
+
+def observed_window(samples, name, t0, t1, slack_ns):
+    """The part of [t0, t1] covered by a transient cgroup's samples.
+
+    A job container is usually created before the step window and removed just after it, so requiring
+    observations at the exact nanosecond of both endpoints makes the attribution impossible. The reducer
+    measures the covered part instead and records how much of the window that is. The first and last
+    sightings still have to lie within slack of the endpoints: a shorter series is a different lifetime,
+    not measurement noise.
+    """
+    seen = [s["t"] for s in samples if name in s["cg"]]
+    if not seen or seen[0] > t0 + slack_ns or seen[-1] < t1 - slack_ns:
+        return None
+    start, end = max(t0, seen[0]), min(t1, seen[-1])
+    if end <= start:
+        return None
+    return start, end
 
 
 def windows(ts, timings, dispatched_ns=None):
@@ -331,8 +375,8 @@ def windows(ts, timings, dispatched_ns=None):
     return out
 
 
-def reduce_run(raw, ts, timings):
-    """The profile of one run from a `sample` dump, the job's stamps and its attempt timings."""
+def reduce_run(raw, ts, timings, attempt=None):
+    """The profile of one run from a `sample` dump, the job's stamps, its attempt timings and its attempt id."""
     samples = raw["samples"]
     meta = raw["meta"]
     out = {"meta": meta, "samples": len(samples),
@@ -353,14 +397,31 @@ def reduce_run(raw, ts, timings):
     out["host_pressure"] = ends
     out["host_total"] = host_window(samples, first["t"], last["t"])
     containers = sorted({n for s in samples for n in s["cg"] if n.startswith("c:")})
+    container_names = meta.get("container_names") or {}
+    wanted = f"sentinel-{attempt}" if attempt else None
+    tagged = [c for c in containers if container_names.get(c) == wanted]
+    slack_ns = max(50_000_000, int(2 * float(meta.get("interval_s") or 0.02) * 1_000_000_000))
     phases = {}
     for name, (t0, t1) in windows(ts, timings).items():
         phase = {"duration_ns": t1 - t0, "host": host_window(samples, t0, t1)}
         if "worker" in first["cg"]:
             phase["worker_cgroup"] = cgroup_window(samples, "worker", t0, t1)
-        mine = [c for c in containers if observed_through(samples, c, t0, t1)]
-        if len(mine) == 1:
-            phase["container_cgroup"] = cgroup_window(samples, mine[0], t0, t1)
+        if tagged:
+            candidates = tagged
+        else:
+            exact = [c for c in containers if observed_through(samples, c, t0, t1)]
+            candidates = exact if len(exact) == 1 else (containers if len(containers) == 1 else [])
+        if len(candidates) == 1:
+            covered = observed_window(samples, candidates[0], t0, t1, slack_ns)
+            if covered:
+                start, end = covered
+                cg = cgroup_window(samples, candidates[0], start, end)
+                cg["coverage"] = round((end - start) / (t1 - t0), 4)
+                if start > t0:
+                    cg["start_unmeasured_ns"] = start - t0
+                if end < t1:
+                    cg["end_unmeasured_ns"] = t1 - end
+                phase["container_cgroup"] = cg
         phases[name] = phase
     out["phases"] = phases
     out["containers_seen"] = len(containers)

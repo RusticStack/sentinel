@@ -251,7 +251,8 @@ if raw and os.path.exists(raw):
     import b04a_profile
     lead = next((j for j in jobs if j.get("attempt")), {})
     profile = b04a_profile.reduce_run(json.load(open(raw)), lead.get("timestamps") or {},
-                                      steps.get(lead.get("attempt"), {}).get("timings_ns") or {})
+                                      steps.get(lead.get("attempt"), {}).get("timings_ns") or {},
+                                      lead.get("attempt"))
     os.remove(raw)
 print(json.dumps({
     **({"profile": profile} if profile else {}),

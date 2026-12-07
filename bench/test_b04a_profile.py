@@ -51,6 +51,33 @@ class Profile(unittest.TestCase):
         self.assertFalse(p.observed_through(samples, "c:libpod-a.scope", S, 3 * S))
         self.assertEqual(p.cgroup_window(samples, "c:libpod-a.scope", S, 2 * S)["throttled_us"], 50)
 
+    def test_a_transient_container_is_measured_over_its_covered_window(self):
+        samples = [sample(0)]
+        for i in range(20, 100, 20):
+            samples.append(sample(S + i * 1_000_000, container=i))
+        samples.append(sample(2 * S))
+        samples.append(sample(2 * S + 20 * 1_000_000, container=100))
+        samples.append(sample(2 * S + 40 * 1_000_000, container=120))
+        samples.append(sample(3 * S))
+        got = p.observed_window(samples, "c:libpod-a.scope", S, 2 * S, 50_000_000)
+        self.assertEqual(got, (S + 20_000_000, 2 * S))
+
+    def test_the_attempts_tagged_container_is_chosen_among_overlapping_containers(self):
+        samples = []
+        for i in range(5):
+            s = sample(i * S, container=i * 1000)
+            s["cg"]["c:libpod-b.scope"] = {"usage_usec": i * 9000, "nr_throttled": 0, "throttled_usec": 0}
+            samples.append(s)
+        raw = {"meta": {"container_names": {
+            "c:libpod-a.scope": "sentinel-att-one",
+            "c:libpod-b.scope": "sentinel-att-two",
+        }}, "samples": samples}
+        out = p.reduce_run(raw, {"running_ms": 1000, "finalizing_ms": 3000}, {}, "att-one")
+        cg = out["phases"]["steps"]["container_cgroup"]
+        self.assertEqual(cg["cpu_usage_us"], 2000)
+        self.assertEqual(cg["throttled_us"], 1000)
+        self.assertEqual(cg["coverage"], 1.0)
+
     def test_windows_follow_the_stamps_and_phase_durations(self):
         ts = {"preparing_ms": 1000, "running_ms": 5000, "finalizing_ms": 9000, "terminal_ms": 12000}
         w = p.windows(ts, {"checkout": 2 * S, "image_pull": S // 10, "container_start": S // 2, "finalize": 2 * S})
