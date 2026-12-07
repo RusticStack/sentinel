@@ -106,7 +106,7 @@ What a session cannot supply. Ask early.
 - [ ] **B04a** disk wait and CPU throttling per phase, from cgroup `cpu.stat` and PSI. Profiles exist for `cli` and `ripgrep` (`bench/p14-b04a-*.jsonl`, `bench/b04a_profile.py`); assess them and cover the remaining phases and lanes.
 - [ ] **B05** cache matrix: Go/Rust/JS/Python/Java/custom workloads, 10 GiB fixtures, first touch, dirty bytes, copy amplification, tail latency (`bench/b05-cache.sh`, `bench/b05-workloads.sh`). No result exists yet.
 - [ ] **R01** retention defaults from measured hardware, and the retention query plans ([retention](docs/retention.md)).
-- [ ] **R04** the backup drill at the objective: 100 GiB, RPO ≤ 1 h, RTO ≤ 15 min. Needs ≥100 GiB free beyond other work ([backup](docs/backup.md)).
+- [x] **R04** the backup drill at the objective: 100 GiB, RPO ≤ 1 h, RTO ≤ 15 min. Needs ≥100 GiB free beyond other work ([backup](docs/backup.md)).
 - [x] **R06** idle RSS and CPU of the controller and worker on the current build ([monitoring](docs/monitoring.md)).
 
 ## Wave 3 — KVM host
