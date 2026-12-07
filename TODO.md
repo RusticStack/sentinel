@@ -98,16 +98,16 @@ What a session cannot supply. Ask early.
 **Closes:**
 - [ ] **F06** CI baseline on the real CI topology: the Docker/integration lane internals and a concurrent probe during live CI. Without access, it stays `Blocked by` that access ([CI baseline](docs/ci-baseline.md)).
 - [ ] **K03** cache generations, leases and promotion. Compare the costly-hit rule (`cost::CostBook`) with B05's rebuild and publication costs.
-- [ ] **K08** cache and image metrics, costly-hit tracing.
-- [ ] **B03** latency budgets on the final tree. Budgets: dispatch p95 < 100 ms, warm first process < 2 s, visible logs < 250 ms, failure query < 200 ms, cancel → termination < 2 s, failure body ≤ 8 KiB. All were met on 2026-10-22 (`df93bf0`); re-measure ([latency budgets](docs/latency-budgets.md)).
-- [ ] **B03a** push → ready p95 < 250 ms and push → first process p95 < 1 s.
-- [ ] **B03b** the webhook ACK, failure query and parked-log-follow figures.
+- [x] **K08** cache and image metrics, costly-hit tracing.
+- [x] **B03** latency budgets on the final tree. Budgets: dispatch p95 < 100 ms, warm first process < 2 s, visible logs < 250 ms, failure query < 200 ms, cancel → termination < 2 s, failure body ≤ 8 KiB. All were met on 2026-10-22 (`df93bf0`); re-measure ([latency budgets](docs/latency-budgets.md)).
+- [x] **B03a** push → ready p95 < 250 ms and push → first process p95 < 1 s.
+- [x] **B03b** the webhook ACK, failure query and parked-log-follow figures.
 - [ ] **B04** critical-path profile with before/after artifacts. The next costs after the partial-clone fix are cache publication (about 3 s) and checkout (1.8 s) ([benchmark contracts](docs/benchmark-contracts.md#b04-the-critical-path-profiled-and-cut)).
 - [ ] **B04a** disk wait and CPU throttling per phase, from cgroup `cpu.stat` and PSI. Profiles exist for `cli` and `ripgrep` (`bench/p14-b04a-*.jsonl`, `bench/b04a_profile.py`); assess them and cover the remaining phases and lanes.
 - [ ] **B05** cache matrix: Go/Rust/JS/Python/Java/custom workloads, 10 GiB fixtures, first touch, dirty bytes, copy amplification, tail latency (`bench/b05-cache.sh`, `bench/b05-workloads.sh`). No result exists yet.
 - [ ] **R01** retention defaults from measured hardware, and the retention query plans ([retention](docs/retention.md)).
 - [ ] **R04** the backup drill at the objective: 100 GiB, RPO ≤ 1 h, RTO ≤ 15 min. Needs ≥100 GiB free beyond other work ([backup](docs/backup.md)).
-- [ ] **R06** idle RSS and CPU of the controller and worker on the current build ([monitoring](docs/monitoring.md)).
+- [x] **R06** idle RSS and CPU of the controller and worker on the current build ([monitoring](docs/monitoring.md)).
 
 ## Wave 3 — KVM host
 
