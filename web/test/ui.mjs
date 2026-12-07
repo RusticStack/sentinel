@@ -765,13 +765,21 @@ await scenario("live log through a lost connection", async () => {
 });
 
 await scenario("an open run page through a busy controller", async () => {
-  const { body: quiet } = await root("GET", `/api/v1/runs/${cfg.pr_run}/wait`);
-  const spellEnds = Date.now() + 20000;
-  const parkUrl = (timeout) => `/api/v1/runs/${cfg.pr_run}/wait?since=${quiet.version}&timeout_ms=${timeout}`;
   const parkedGauge = async () => {
     const metrics = await root("GET", "/api/v1/metrics");
     return Number((metrics.text || "").match(/^sentinel_http_parked_polls(?:\{[^}]*\})?\s+(\d+)/m)?.[1]);
   };
+  // The preceding live-log page still occupies one subscriber until navigation away is noticed. Close it before
+  // filling the share; otherwise its freed slot can be the one the run page parks in, making this scenario a race.
+  await page.goto("about:blank");
+  const quietSubscribers = Date.now() + 8000;
+  while ((await parkedGauge()) !== 0) {
+    if (Date.now() > quietSubscribers) throw new Error("the prior page's parked subscriber did not leave");
+    await sleep(50);
+  }
+  const { body: quiet } = await root("GET", `/api/v1/runs/${cfg.pr_run}/wait`);
+  const spellEnds = Date.now() + 20000;
+  const parkUrl = (timeout) => `/api/v1/runs/${cfg.pr_run}/wait?since=${quiet.version}&timeout_ms=${timeout}`;
   const before = await parkedGauge();
   const counts = { parked: 0, refused: 0, other: 0 };
   // A refused holder follows the controller's stated retry delay instead of spinning on the 429,
