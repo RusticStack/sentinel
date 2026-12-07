@@ -29,7 +29,7 @@ impl Drop for Server {
     }
 }
 
-fn read_head(stream: &mut TcpStream) -> Option<(String, String, usize)> {
+fn read_head(stream: &mut TcpStream) -> Option<(String, String, usize, bool)> {
     let mut head = Vec::new();
     let mut byte = [0u8; 1];
     while !head.ends_with(b"\r\n\r\n") {
@@ -43,15 +43,16 @@ fn read_head(stream: &mut TcpStream) -> Option<(String, String, usize)> {
     let mut first = lines.next()?.split_whitespace();
     let method = first.next()?.to_owned();
     let target = first.next()?.to_owned();
-    let len = lines
-        .find_map(|line| {
-            line.to_ascii_lowercase()
-                .strip_prefix("content-length:")
-                .map(str::trim)
-                .and_then(|v| v.parse().ok())
-        })
+    let headers: Vec<String> = lines.map(|line| line.to_ascii_lowercase()).collect();
+    let len = headers
+        .iter()
+        .find_map(|line| line.strip_prefix("content-length:")?.trim().parse().ok())
         .unwrap_or(0);
-    Some((method, target, len))
+    let chunked = headers.iter().any(|line| {
+        line.strip_prefix("transfer-encoding:")
+            .is_some_and(|v| v.contains("chunked"))
+    });
+    Some((method, target, len, chunked))
 }
 
 fn serve(latency: Duration, fail_key: Option<String>) -> Server {
@@ -68,12 +69,49 @@ fn serve(latency: Duration, fail_key: Option<String>) -> Server {
                     return;
                 }
                 let Ok(mut stream) = stream else { continue };
-                let Some((method, target, len)) = read_head(&mut stream) else {
+                let Some((method, target, len, chunked)) = read_head(&mut stream) else {
                     continue;
                 };
-                let mut body = vec![0u8; len];
-                if stream.read_exact(&mut body).is_err() {
-                    continue;
+                let mut body = Vec::new();
+                if chunked {
+                    loop {
+                        let mut line = Vec::new();
+                        let mut byte = [0u8; 1];
+                        while !line.ends_with(b"\r\n") {
+                            if stream.read(&mut byte).unwrap_or(0) == 0 || line.len() > 128 {
+                                break;
+                            }
+                            line.push(byte[0]);
+                        }
+                        let Ok(text) = std::str::from_utf8(&line) else {
+                            break;
+                        };
+                        let Some(size) = text
+                            .trim()
+                            .split(';')
+                            .next()
+                            .and_then(|v| usize::from_str_radix(v, 16).ok())
+                        else {
+                            break;
+                        };
+                        if size == 0 {
+                            let mut end = [0u8; 2];
+                            let _ = stream.read_exact(&mut end);
+                            break;
+                        }
+                        let at = body.len();
+                        body.resize(at + size, 0);
+                        if stream.read_exact(&mut body[at..]).is_err() {
+                            break;
+                        }
+                        let mut crlf = [0u8; 2];
+                        let _ = stream.read_exact(&mut crlf);
+                    }
+                } else {
+                    body.resize(len, 0);
+                    if stream.read_exact(&mut body).is_err() {
+                        continue;
+                    }
                 }
                 requests.fetch_add(1, Ordering::Relaxed);
                 std::thread::sleep(latency);
