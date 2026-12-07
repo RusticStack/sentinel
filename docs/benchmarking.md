@@ -100,6 +100,8 @@ Record: [`bench/f05-noop-vps.jsonl`](../bench/f05-noop-vps.jsonl), captured 2026
 - Limits again make no measurable difference to start cost.
 - An earlier attempt on 2026-09-27 started as the other CI burst (CPU pressure 68 %, load 14; warm median 1.36 s) and was discarded, not recorded: a contended host is not a baseline.
 
+Interleaved current-tree floor: [`bench/noop-interleave.jsonl`](../bench/noop-interleave.jsonl), captured 2026-12-07 on quiet `reference-host` at commit `47f98ef`, alternating direct, scoped and Podman starts in ABBA order. Median/p95 were **0.784 / 1.051 ms** direct, **11.585 / 21.090 ms** for a user systemd scope and **311.911 / 339.574 ms** for rootless Podman with the pinned busybox image. This supersedes separate back-to-back invocations for runtime comparison; it still measures start/teardown only, not checkout or user work.
+
 ## K09 before/after: the cache path's own cost
 
 Record: [`bench/k09-before-after.jsonl`](../bench/k09-before-after.jsonl) (first line carries host/kernel/filesystem provenance), driven by [`bench/k09-before-after.sh`](../bench/k09-before-after.sh). Every number is a real attempt through the worker's own path — fresh workspace, pinned local checkout, digest-pinned image, cache restore, rootless Podman steps, publication — not the `bench-noop` process-spawn floor.
@@ -187,27 +189,25 @@ The controller acknowledges log frames per burst: each frame is written with `Lo
 
 Record `sentinel-bench/log-ack/1`: `frames`, `frame_bytes`, `rounds`, `order` (the burst sizes in the order each round ran them) and `results[]`, one entry per burst size with `burst_frames`, `syncs_per_run`, `elapsed_ns` (one per round, monotonic), `median_elapsed_ns`, `min_elapsed_ns`, `max_elapsed_ns`, `median_ns_per_frame`, `frames_per_s_median` and `sync_ns {count, median, p95, p95_is_max, max}` over every sync of every round (`p95_is_max` is true when fewer than 20 syncs were pooled; the per-round `elapsed_ns` carries no percentile). The spread of the per-run figures is in `elapsed_ns`; the sync percentiles pool every sync call of every round. A record is a baseline only from a quiet host with the stamp's host block naming the filesystem under `--dir` (a smoke run on a shared host proves the harness, not the saving).
 
-Record: [`bench/log-ack.jsonl`](../bench/log-ack.jsonl), 20 samples per burst size in 5 rounds, captured 2026-11-20 on a host that exposes no `/proc/pressure/cpu`, so the run took the contract's frozen arguments through the runner with `--unproven-quiet-start` and the line reads `quiet_start: unverified`. It is not a baseline; [`docs/logs.md`](logs.md) keeps its figure unmeasured until a quiet verification host records one.
+Record: [`bench/log-ack.jsonl`](../bench/log-ack.jsonl), latest line captured 2026-12-07 on `reference-host` at commit `47f98ef` with start CPU pressure avg60 about 1.1 % and the shared verification lock held. This is the quiet-host baseline; the older `quiet_start: unverified` line stays in the file as history, not as the baseline.
 
-| Item | Value |
+|| Item | Value |
 |---|---|
-| Host | `capy-cloud-i13`, AMD EPYC, 4 vCPUs, 15 GiB RAM, kernel `6.1.158`, overlayfs on ext4, Ubuntu 24.04 container |
-| Build | `6ad1699`, release, `dirty: false` |
+| Host | `reference-host`, AMD EPYC 9645, 12 vCPUs, 31 GiB RAM, kernel `7.0.0-42-generic`, ext4 |
+| Build | `47f98ef`, release, `dirty: false` |
 | Workload | 4,096 frames of 256 bytes per run, fresh store per burst size, 5 rounds ABBA |
 
-| Frames per burst | Frames/s (median) | ns per frame | Median run | Min–max | Syncs per run | `fdatasync` median |
-|---|---|---|---|---|---|---|
-| 1 | 5,489 | 182,172 | 746 ms | 730–815 ms | 4,096 | 173 µs |
-| 8 | 35,633 | 28,063 | 115 ms | 105–140 ms | 512 | 198 µs |
-| 64 (the session's cadence) | 121,936 | 8,201 | 33.6 ms | 25.5–49.0 ms | 64 | 329 µs |
-| 256 | 218,594 | 4,574 | 18.7 ms | 15.6–21.5 ms | 16 | 456 µs |
+|| Frames per burst | Frames/s (median) | ns per frame | Median run | Min–max | Syncs per run | `fdatasync` median / p95 |
+|---|---:|---:|---:|---:|---:|---:|
+|| 1 | 1,220 | 819,435 | 3,356 ms | 3,185–3,425 ms | 4,096 | 745 / 1,343 µs |
+|| 8 | 9,438 | 105,960 | 434 ms | 377–476 ms | 512 | 779 / 1,307 µs |
+|| 64 (the session's cadence) | 62,673 | 15,955 | 65.4 ms | 53.5–72.0 ms | 64 | 878 / 1,488 µs |
+|| 256 | 174,763 | 5,722 | 23.4 ms | 18.0–29.4 ms | 16 | 1,087 / 1,628 µs |
 
-Interpretation, limited to what was measured:
+Interpretation, limited to this host:
 
-- **At the cadence the session actually uses, the sync is two thirds of the frame's cost.** A 64-frame batch pays one `fdatasync` of 329 µs, which is 5.1 µs of the 8.2 µs a frame costs there; the frame's own write and encode are the rest. The batching does what [logs](logs.md) says it does — 22 times the frames per second of an acknowledgement per frame — and the remaining cost is the durability boundary, not code that could be tightened.
-- **The per-frame figures below 64 frames/acknowledgement are the sync's, not the store's.** The 182 µs per frame at a burst of 1 is one 173 µs sync each; nothing in the write path changes with burst size.
-- **The spread is the container's.** The four burst sizes run at different absolute speeds on a shared 4-vCPU box, and the min–max gap at a burst of 64 (25.5–49.0 ms) is scheduler noise, not a distribution of the store. Read the medians and the sync figures, and take the ratios between burst sizes rather than any one absolute number on another machine.
-
+- **The durability boundary dominates the path.** At the 64-frame cadence one 878 µs sync amortizes to 13.7 µs of the 16.0 µs charged per frame; at one frame per acknowledgement the 745 µs sync is nearly all of the 819 µs per-frame cost. Batching is therefore the saving the design predicts, while the absolute sync cost is the reference host's disk and filesystem, not a portable constant.
+- **The spread is small beside the sync cost.** Burst 64 runs span 53.5–72.0 ms; the ordering reversed each round, so the spread is host/store noise rather than order effects.
 
 ## Checks lane delivery latency
 
@@ -215,19 +215,25 @@ Interpretation, limited to what was measured:
 
 What it measures and what it does not: the Sentinel side of the path (the commit notifier waking the lane, the guarded read, signing the App JWT and minting the token once, the HTTP request, the guarded write-back), on loopback with an endpoint that answers at once. It says nothing of GitHub's own latency or rate limits, and a TLS handshake is not in it (the endpoint is plain HTTP, as in the tests). Run it through `bench/checks-lane.sh`, which adds the `build` and `host` stamp (`SENTINEL_SRC`, `SENTINEL_BIN`, the example built from that checkout) and appends the line to `bench/checks-lane.jsonl`.
 
-Record `sentinel-bench/checks-lane/1`: `rounds`, `runs`, `checks_per_run`, `github_delay_ms`, `lane_idle_ms`, `order`, `p95_is_max` (true below 20 pooled runs) and `results[]`, one per burst size with `burst_runs`, `runs_per_round`, `cold_first_run_ns` (one per round), and `enqueue_to_first_check_ns`, `enqueue_to_all_checks_ns` and `enqueue_write_ns`, each `{count, min, median, p95, max}` over every run of every round. **No record is committed yet**: a run on the verification VPS proves the harness, and a baseline needs a quiet host.
+Record `sentinel-bench/checks-lane/1`: `rounds`, `runs`, `checks_per_run`, `github_delay_ms`, `lane_idle_ms`, `order`, `p95_is_max` (true below 20 pooled runs) and `results[]`, one per burst size with `burst_runs`, `runs_per_round`, `cold_first_run_ns` (one per round), and `enqueue_to_first_check_ns`, `enqueue_to_all_checks_ns` and `enqueue_write_ns`, each `{count, min, median, p95, max}` over every run of every round.
+
+Record: [`bench/checks-lane.jsonl`](../bench/checks-lane.jsonl), captured 2026-12-07 on quiet `reference-host` at commit `47f98ef`. With one run per burst, enqueue → first check was **42.1 ms median / 56.1 ms p95** and enqueue → all checks **84.2 / 98.1 ms**; with eight runs per burst the medians were **294.9 ms** and **384.2 ms** (p95s 627.9 and 669.7 ms). The enqueue write itself cost 823 µs median at burst 1 and 509 µs at burst 8; cold first runs cost about 90 ms per round. The endpoint is loopback and immediate, so these are Sentinel-side costs only.
 
 ## S3 hashing and signing
 
 `crates/sentinel-s3/examples/s3-hash-bench.rs` times what a put costs on the CPU before a byte leaves: `client::body_hashes` (the signed SHA-256 payload hash and `Content-MD5` from one 64 KiB-chunk walk, as `put_object` and `upload_part` call it), `sigv4::sha256_hex` and `client::content_md5` alone, the two-pass alternative (`sha256_then_md5`) the one-walk design replaced, and `sigv4::authorization` (Signature V4 signing of a PutObject's headers, independent of the payload). No network, no service, no allocation of the payload inside the timed region. Payload sizes default to 4 KiB, 64 KiB, 1 MiB and 16 MiB (`--sizes`, bytes); each case repeats until it has hashed `--sample-mib` MiB (default 64, at least one call), `--rounds` rounds (default 7) with the case order reversing every round (ABBA), and signing runs `--sign-iterations` (default 20,000) calls per round. Run it through `bench/s3-hash.sh` (stamp as above, `bench/s3-hash.jsonl`).
 
-Record `sentinel-bench/s3-hash/1`: `rounds`, `sample_mib`, `order`, `results[]` (`bytes`, `case`, `ns_per_call` one per round, `median_ns_per_call`, `min_ns_per_call`, `max_ns_per_call`, `mib_per_s_median`) and `sign {iterations_per_round, ns_per_call, median_ns_per_call, min_ns_per_call, max_ns_per_call}`. The figures are CPU and memory bandwidth of the host named in the stamp; they are not comparable across hosts. **No record is committed yet.**
+Record `sentinel-bench/s3-hash/1`: `rounds`, `sample_mib`, `order`, `results[]` (`bytes`, `case`, `ns_per_call` one per round, `median_ns_per_call`, `min_ns_per_call`, `max_ns_per_call`, `mib_per_s_median`) and `sign {iterations_per_round, ns_per_call, median_ns_per_call, min_ns_per_call, max_ns_per_call}`. The figures are CPU and memory bandwidth of the host named in the stamp; they are not comparable across hosts.
+
+Record: [`bench/s3-hash.jsonl`](../bench/s3-hash.jsonl), captured 2026-12-07 on quiet `reference-host` at commit `47f98ef`. For a 16 MiB payload, SHA-256 ran at 1,481 MiB/s (10.80 ms), MD5 at 533 MiB/s (29.99 ms), the one-walk pair at 394 MiB/s (40.64 ms) and the two-pass alternative at 387 MiB/s (41.34 ms); signing one PutObject header set cost 2.44 µs median. At 4 KiB the one-walk and two-pass forms are noise-level equals (10.2 µs and 10.1 µs), while at large payloads the one-walk form is ahead but memory-bandwidth-bound.
 
 ## Backup rehash cost
 
 `backup::verify` rehashes the snapshot and every object and manifest it names ([backup](backup.md#verifying)); `backup::create` does the same while it copies. `crates/sentinel-store/examples/backup-rehash-bench.rs` measures that cost at configurable object counts: for each of `--counts` (default 100 and 1000) it builds a real store with that many distinct objects of `--object-bytes` bytes (default 1 MiB), takes one backup, then times `backup::verify` over `--rounds` rounds (default 5) in an order that reverses every round (ABBA), and, in the same round, a bare BLAKE3 read of the same object files in the backup. The bare read is the floor the rehash cannot beat; the difference (`median_overhead_ns`) is the snapshot hash, SQLite's `integrity_check` and the per-row work. Every verification must pass and check exactly the expected number of objects, or the bench fails rather than report a time. Setup is not timed. The datasets exist twice on disk (objects and the backup copy) and all counts coexist, so the bench refuses a combination above `--max-gib` (default 8) before writing anything, and removes everything it created under `--dir`. Run it through `bench/backup-rehash.sh` (stamp as above, `bench/backup-rehash.jsonl`).
 
-Record `sentinel-bench/backup-rehash/1`: `object_bytes`, `rounds`, `order`, `cache` (always `warm-unless-dataset-exceeds-memory`: the bench does not drop the page cache, so a figure for a dataset smaller than memory is a warm-read figure; the cold-disk figure needs a dataset larger than memory) and `results[]` with `objects`, `dataset_bytes`, `verify_ns` and `floor_ns` (one per round), `median_verify_ns`, `min_verify_ns`, `max_verify_ns`, `median_floor_ns`, `median_verify_ns_per_object`, `median_overhead_ns` and `verify_mib_per_s_median`. The R04 drill's one-off verify figure (`bench/r04-backup-drill.jsonl`) is a different dataset and is not a series with this. **No record is committed yet.**
+Record `sentinel-bench/backup-rehash/1`: `object_bytes`, `rounds`, `order`, `cache` (always `warm-unless-dataset-exceeds-memory`: the bench does not drop the page cache, so a figure for a dataset smaller than memory is a warm-read figure; the cold-disk figure needs a dataset larger than memory) and `results[]` with `objects`, `dataset_bytes`, `verify_ns` and `floor_ns` (one per round), `median_verify_ns`, `min_verify_ns`, `max_verify_ns`, `median_floor_ns`, `median_verify_ns_per_object`, `median_overhead_ns` and `verify_mib_per_s_median`. The R04 drill's one-off verify figure (`bench/r04-backup-drill.jsonl`) is a different dataset and is not a series with this.
+
+Record: [`bench/backup-rehash.jsonl`](../bench/backup-rehash.jsonl), captured 2026-12-07 on quiet `reference-host` at commit `47f98ef`. Verifying 100 objects of 1 MiB cost **46.1 ms median** against a 33.2 ms bare-read floor (12.8 ms overhead, 2,171 MiB/s); 1,000 objects cost **268.1 ms** against a 238.8 ms floor (29.3 ms overhead, 3,730 MiB/s). Both datasets fit memory on that host, so these are warm-read figures.
 
 ## Digest-first artifact transfer
 
