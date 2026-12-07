@@ -32,5 +32,5 @@
     "schema": "f07-storage",
     "out": "bench/f07-storage.jsonl"
   },
-  "notes": "The script writes its own stamped records (build, host, shuffle_seed, round, position, caches_dropped). Needs PROBE (sentinel-probes), root for the loop mounts and cache drops. A measured run appends and refuses a non-empty OUT unless REPLACE=1."
+  "notes": "The script writes its own stamped records (build, host, shuffle_seed, round, position, caches_dropped). Needs PROBE (sentinel-probes), root for the loop mounts and cache drops. The contract supplies the lock-and-idle decision: it holds the shared verification lock and refuses a non-quiet start; direct runs do the same through bench/lock.sh. A measured run appends and refuses a non-empty OUT unless REPLACE=1."
 }

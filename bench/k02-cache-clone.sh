@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # Mode order must not decide the result: caches are dropped before each mode and modes are shuffled per round. Compare across rounds, not within one.
 set -uo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/lock.sh"
+bench_shared_lock "$@"
+bench_idle_check
 . "$(dirname "${BASH_SOURCE[0]}")/stamp.sh"
 stamp_init || exit 1
 shuffle_init

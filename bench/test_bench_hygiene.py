@@ -190,6 +190,8 @@ class LockHandling(unittest.TestCase):
             "k07-recipes.sh",
             "k09-before-after.sh",
             "r06-idle.sh",
+            "f07-storage.sh",
+            "k02-cache-clone.sh",
             "lock.sh",
         ):
             with open(os.path.join(HERE, name), encoding="utf-8") as f:

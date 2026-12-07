@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # Caches are dropped before each clone and modes are shuffled per round: the first mode to read the source would warm it.
 set -uo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/lock.sh"
+bench_shared_lock "$@"
+bench_idle_check
 . "$(dirname "${BASH_SOURCE[0]}")/stamp.sh"
 stamp_init || exit 1
 shuffle_init
