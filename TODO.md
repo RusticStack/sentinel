@@ -12,12 +12,11 @@
 
 ## Next wave
 
-**Wave 1 — verification gate.** Start a session with "Let's now fully implement Wave 1".
+**Wave 2 — measurements on reference-host.**
 
 | Wave | Needs | State |
 |---|---|---|
-| [1 Verification gate](#wave-1--verification-gate) | `reference-host` with the Podman account; `arm64-host` | **next** |
-| [2 Measurements](#wave-2--measurements-on-reference-host) | Wave 1; a quiet `reference-host` window | waiting |
+| [2 Measurements](#wave-2--measurements-on-reference-host) | a quiet `reference-host` window | **next** |
 | [3 KVM host](#wave-3--kvm-host) | Wave 1; a `kvm-host` window with nftables privileges | waiting |
 | [4 Real fleet](#wave-4--real-fleet) | Waves 1, 3; all three hosts; X4, X6 | waiting |
 | [5 Pilots and Blacksmith](#wave-5--pilots-and-blacksmith) | Waves 2, 3, 4; X1 for B11 | waiting |
@@ -42,6 +41,7 @@ What a session cannot supply. Ask early.
 
 | ID | Needed | Blocks | Fallback |
 |---|---|---|---|
+| 2026-12-07 | 1 Verification gate | branch `wave-1-verification` | reference-host gate PASS 13/13 at `1409661` (static, licenses, Linux/CLI suites, rootless Podman, bootstrap, Git fixtures, web, five browser repetitions in 914 s, pending suites, commit-matched dm-flakey power-cut, smoke bench and doc links); root power-cut PASS 57 s; arm64 `test-worker` PASS 2504 s and corrected arm64 Podman suite PASS 304 s at `1f63ea9` (the only delta was removing an impossible zero-stale-report timing assertion). V02 container/web compose, health, SIGTERM and Quadlet evidence passed; web bench passed (10 streams, 4.87% of one core, no busy events); generic-Git hook timings refreshed across five fixtures. Remaining named limits: X2/X3 checks and the G08 poll-lane resolution reproduction, now tracked as G08b. |
 | X1 | Blacksmith benchmark access | B11, so RW11, Part 24, V06 | none: B11 is a release gate |
 | X2 | A Windows verification host | V01's Windows CLI smoke test, O07's Windows leg | ship the CLI unsmoked, listed as a limit |
 | X3 | A registered GitHub App on a disposable account (the B10 pilot App works) | U17's real-page flow; whether `members:read` alone can read `/repos/{o}/{r}/collaborators/{login}/permission` (RW05) | record both as unverified limits |
@@ -50,61 +50,6 @@ What a session cannot supply. Ask early.
 | X6 | Approval and a separate disposable host for B09's destructive scenarios; an operator-owned DERP and a pinned Tailcat install for the relay scenario | Wave 4's destructive and relay scenarios | run the rest, record those as blocked |
 | X7 | Real MCP clients (X07), hosted S3 buckets (R03a), a GitLab TLS and a Forgejo SSH fixture (G08a), a desktop browser (O07, CLI login launch), a Resend key and domain, a registered GitHub OAuth app for real github.com sign-in, separate real networks for Tailcat NAT traversal | those checks only | list each as an unverified limit in V06 |
 | X8 | N00's order (Windows guests before the native executor); whether pre-rule evidence ("Parts 09–11 re-audit", WSL2 runs dated 2026-09-27) is re-run before Wave 1 | nothing in v0.1 | leave as recorded |
-
-## Wave 1 — verification gate
-
-**Goal:** one clean run of the full suites on the Wave 0 tree, which closes the tasks reopened only for current-tree verification.
-
-**Needs:**
-- Wave 0 merged.
-- `reference-host` with the rootless Podman account, and `arm64-host`.
-- `cargo-deny` installed.
-
-**Runs:**
-1. On `reference-host`, from a disposable checkout of the Wave 0 commit, detached with a log:
-   - `cargo fmt-check`, `lint`, `lint-linux` and `licenses`.
-   - `cargo test-linux` and `cargo test-cli`.
-
-   Fix each failure at its cause. A flaky test is fixed, never retried into green. Re-run only the affected binaries.
-2. The Podman suites, with `SENTINEL_PODMAN_TESTS=1`:
-   - `podman`, `end_to_end`, `images` (the K05 exists fast path), `executor_faults` (the never-renewed-lease test has only compiled), `prefetch`, the vertical slice and secret isolation.
-   - The ignored `worker_bootstrap_script` tests.
-   - The G08 Git fixtures: Gitea, Forgejo, GitLab and a bare repository.
-3. `arm64-host`: the arm64 worker tests and the worker end-to-end test.
-4. Web: run `bench/hosts/align-toolchain.sh` (pnpm 12.15), then `pnpm -C web install`, `typecheck`, `build` and `test:unit`. Run the browser test enough times to show the busy-controller scenario is fixed.
-5. Pending suites:
-   - Email identity, invitations and `sentinel-mail`.
-   - First-run setup and self-service organizations.
-   - Account security and GitHub linking.
-   - On a running controller: setup-token file mode 0600 and token voiding on restart.
-   - RW05's `members:read` check, if X3 is available.
-6. Carried from Wave 0, tests that could not run there:
-   - Worker, rootless Podman: `tests/podman.rs`, `end_to_end`, `a_panicking_attempt_is_torn_down_and_reported`, recovery and the image integration tests against real Podman, the container reaper (`podman container exists` answering 1 for a removed container), and the sealed-directory permission-denial paths as a non-root user (the Wave 0 host account is root). Also reproduce RW04's workspace trees that other in-namespace UIDs made unreadable or undeletable: the storage guard neither counts nor removes them (`crates/sentinel-worker/src/workspace.rs`). The slice test, the only caller of `permit_any_manual_source_for_tests`, was only compile-checked.
-   - `power_cut_on_dm_flakey` (`SENTINEL_POWER_LOSS_TESTS=1`, root and dm-flakey): the log index sidecar must be durable before a seal (0.9's `LineSeek.exact`).
-   - V02: build the container and web images (`--format docker`), `podman compose --profile web up`, `podman healthcheck run`, SIGTERM, and the Quadlet generator dry run. The web image ships JavaScript dependencies with no licence inventory: decide before release.
-   - Bench: the full Python suite, `bench/smoke.sh` with `SMOKE_COMPILE=1` against release binaries, and `web/bench/web-bench.mjs` once against a live `sentinel-web` (its record spread is only syntax-checked).
-   - Refresh the generic Git timings in `docs/generic-git-verification.md` on the G08 fixtures: they have no record.
-
-**Closes, each only if its own contract holds:**
-- [x] **C08** transitions and parser limits: malformed input, duplicates, rollback, conflicting update, crash-reopen ([compatibility](docs/compatibility.md))
-- [x] **A01** tenancy and authorization ([authorization](docs/authorization.md))
-- [x] **A05** admission and registration modes ([admission](docs/admission.md))
-- [x] **W01** worker enrollment and link, protocol 11 ([worker link](docs/worker-link.md))
-- [x] **W03** checkout and the rootless Podman executor ([executor](docs/executor.md)) — ran on rootless Podman 4.9.3 on 2026-11-21; the microVM arms stay with M04
-- [x] **W09** vertical slice fault cases ([vertical slice](docs/vertical-slice.md)) — the lease nobody renews is now a slice case; ran on rootless Podman 4.9.3 on 2026-11-21
-- [x] **G04** Checks outbox ([checks](docs/checks.md))
-- [ ] **G08** generic Git intake on the fixtures ([generic Git verification](docs/generic-git-verification.md)) — four transport rows re-verified on 2026-11-21; the rows that need a controller and a worker against a fixture still cannot be reproduced; Forgejo over SSH and GitLab over HTTPS are G08a (X7)
-- [x] **D01**, **D02** objects, uploads and reads ([storage](docs/storage.md))
-- [ ] **D04** segmented logs, indexes, replay and spool acknowledgement ([logs](docs/logs.md)); includes `power_cut_on_dm_flakey` (run 6) — every other suite ran on 2026-11-21, `posix_crash_states` included; that test needs root with `dm-flakey` and stays open
-- [x] **Q05** control and bulk priority, reconnect jitter, replay, restart reconciliation ([worker link](docs/worker-link.md#gate-reconciliation)) — every test the five rows name ran on 2026-11-21, the lease watchdog included
-- [x] **Q08** remote cache hydration
-- [x] **Q10** the fleet placement stall: `fleet.rs` stress-run clean
-- [x] **O02**, **O06** tokens, rotation, service grants, `doctor` ([OAuth](docs/oauth.md))
-- [ ] **O07** login, refresh races and logout on the Linux CLI; Windows leg is X2, real browser launch X7
-- [x] **S05**, **S06**, **S07** secret binding, redaction and cleanup, the end-to-end provisioning test ([auth and secrets](docs/auth-and-secrets.md))
-- [x] **R05** upgrades and skew ([upgrades](docs/upgrades.md)); the compatibility entries and the rollback matrix are in and checked against the code by `tests/compat_doc.rs`
-- [x] **R07** failure drills ([resilience](docs/resilience.md))
-- [ ] **U01–U07** Part 12, carried by Part 20's React port and its browser test; a real screen reader (U06) is a recorded limit
 
 ## Wave 2 — measurements on `reference-host`
 
