@@ -16,12 +16,28 @@ JOBS="${JOBS:-2000}"; BACKLOG="${BACKLOG:-100000}"; FILES="${FILES:-20000}"; BYT
 # FSLIST names the file systems to measure; the loop-mounted ones need their images (a smoke run measures ext4 only,
 # on the plain directory EXT4).
 FSLIST="${FSLIST:-ext4 xfs btrfs}"
+# Loop-mounted fixtures and scratch live under /var/tmp on a shared host: away from /root, /srv and /mnt.
+F07_HOME="${F07_HOME:-/var/tmp/f07}"
+XFS_IMG="${XFS_IMG:-$F07_HOME/xfs.img}"
+BTRFS_IMG="${BTRFS_IMG:-$F07_HOME/btrfs.img}"
+XFS_MNT="${XFS_MNT:-$F07_HOME/mnt-xfs}"
+BTRFS_MNT="${BTRFS_MNT:-$F07_HOME/mnt-btrfs}"
 case " $FSLIST " in *" xfs "*|*" btrfs "*)
-  # WSL drops loop mounts when the VM idles; remount the loop-mounted fixtures.
-  for fs in xfs btrfs; do case " $FSLIST " in *" $fs "*) mountpoint -q /mnt/f07-$fs || mount -o loop /srv/f07/$fs.img /mnt/f07-$fs || exit 1;; esac; done
-  df -T /root /mnt/f07-xfs /mnt/f07-btrfs | tail -3 ;;
+  mkdir -p "$F07_HOME"
+  for fs in xfs btrfs; do
+    case " $FSLIST " in *" $fs "*)
+      img=$XFS_IMG; mnt=$XFS_MNT
+      [ "$fs" = btrfs ] && img=$BTRFS_IMG && mnt=$BTRFS_MNT
+      mkdir -p "$mnt"
+      if ! mountpoint -q "$mnt"; then
+        [ -f "$img" ] || { truncate -s 8G "$img" && mkfs.$fs -f "$img" >/dev/null 2>&1; }
+        mount -o loop "$img" "$mnt" || exit 1
+      fi
+    ;; esac
+  done
+  df -T /root "$XFS_MNT" "$BTRFS_MNT" 2>/dev/null | tail -3 ;;
 esac
-declare -A FS=([ext4]="${EXT4:-/root/f07-ext4}" [xfs]=/mnt/f07-xfs/f07 [btrfs]=/mnt/f07-btrfs/f07)
+declare -A FS=([ext4]="${EXT4:-$F07_HOME/ext4}" [xfs]="$XFS_MNT/f07" [btrfs]="$BTRFS_MNT/f07")
 drop_caches() { sync; if echo 3 > /proc/sys/vm/drop_caches 2>/dev/null; then echo true; else echo false; fi; }
 
 for fs in $FSLIST; do
