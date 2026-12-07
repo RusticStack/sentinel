@@ -2106,7 +2106,7 @@ impl Inner {
 
     /// Runs one maintenance pass; `false` when a backup or the replicator holds the maintenance lock and nothing ran.
     fn storage_pass(&self, now: UnixMillis) -> bool {
-        // A backup holds this for its whole run: nothing it snapshotted may be deleted before it is copied.
+        // A backup holds this while it snapshots and copies unpinned manifests/logs; the objects it names stay pinned after that hold ends.
         let Some(_maintenance) = self.objects.try_maintenance() else {
             return false;
         };
