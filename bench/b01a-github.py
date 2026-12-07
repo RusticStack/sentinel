@@ -9,8 +9,9 @@ cli 1, ripgrep 1, gson 3) live on the reference host in the systemd slice
 sentinel-gh.slice (CPUQuota 1000 %, MemoryMax 26G, no swap): the contract's total
 allocation, on the CPUs the contract gives the baseline. `sample` brings them
 online only while it holds the baseline lock there (GH_DIR/sentinel-run-gh.sh) and
-takes them down after the last run. SENTINEL_GH_DIR (default /srv/sentinel/runs)
-is that directory and SENTINEL_SSH_CONFIG an optional ssh config file (from Git Bash,
+takes them down after the last run. SENTINEL_GH_DIR is that operator-created
+directory (there is no default: /srv/sentinel is the production tree); its wrapper takes the host's
+shared benchmark lock with flock -o. SENTINEL_SSH_CONFIG is an optional ssh config file (from Git Bash,
 export MSYS2_ENV_CONV_EXCL=SENTINEL_GH_DIR, or it arrives as a Windows path).
 CLONE is a local clone of the fork; samples commit in a worktree of it pinned to
 sentinel-bench/b01a, never on what CLONE has checked out, and only the lane's own
@@ -37,7 +38,7 @@ WORKFLOWS = {"cli": "go.yml", "ripgrep": "ci.yml", "gson": "build.yml"}
 VPS = os.environ.get("SENTINEL_VPS_HOST", "")
 if user := os.environ.get("SENTINEL_VPS_USER", ""):
     VPS = f"{user}@{VPS}"
-GH_DIR = os.environ.get("SENTINEL_GH_DIR", "/srv/sentinel/runs")
+GH_DIR = os.environ.get("SENTINEL_GH_DIR", "")
 CONTRACT = json.load(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "contracts", "pilots-ci.json")))
 
 
@@ -86,6 +87,8 @@ def sample(pilot, clone, count):
         raise SystemExit(f"set SENTINEL_PILOT_{pilot.upper()}_REPO to the private mirror's owner/repository")
     if not os.environ.get("SENTINEL_VPS_HOST"):
         raise SystemExit("set SENTINEL_VPS_HOST (and optionally SENTINEL_VPS_USER) to the benchmark host")
+    if not GH_DIR:
+        raise SystemExit("set SENTINEL_GH_DIR to the operator-created benchmark-runner directory; /srv/sentinel is production")
     tree = bench_tree(pilot, clone)
     # A transient system unit, so the holder never depends on this ssh session outliving it.
     ssh(f"systemd-run --quiet --collect --unit=sentinel-run-gh-{pilot}-$(date +%s) {GH_DIR}/sentinel-run-gh.sh {pilot}")
