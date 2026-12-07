@@ -45,7 +45,15 @@ import benchstamp  # noqa: E402
 def take_shared_lock():
     if os.environ.get("SENTINEL_MICRO_CONTRACT_LOCK"):
         return None
-    fd = os.open(os.environ.get("SENTINEL_VERIFY_LOCK") or "/var/tmp/sentinel-verify.lock", os.O_RDWR | os.O_CREAT, 0o666)
+    path = os.environ.get("SENTINEL_VERIFY_LOCK") or "/var/tmp/sentinel-verify.lock"
+    try:
+        fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o666)
+    except PermissionError as write_error:
+        # flock(2) does not need a writable descriptor; a lock file another account owns is often readable.
+        try:
+            fd = os.open(path, os.O_RDONLY)
+        except OSError:
+            raise write_error
     fcntl.flock(fd, fcntl.LOCK_EX)
     return fd
 
