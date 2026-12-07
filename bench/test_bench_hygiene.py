@@ -49,8 +49,6 @@ LEGACY_UNSTAMPED = {
     "f05-noop-baseline.jsonl": "taken before the stamp (host label present)",
     "f05-noop-vps.jsonl": "taken before the stamp (host label present)",
     "f06-legacy-go-ci-runs.jsonl": "legacy Go CI runs; no Sentinel build is measured",
-    "f07-storage.jsonl": "taken before the stamp",
-    "k02-cache-clone.jsonl": "taken before the stamp",
     "k07-recipes.jsonl": "taken before the stamp",
     "k07-recipes-microvm.jsonl": "recorded by the microVM recipe test: no commit, no host block",
     "k09-before-after.jsonl": "taken before the stamp",
