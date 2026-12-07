@@ -982,7 +982,7 @@ fn a_loosened_containerfile_web_is_refused() {
     refused(&change("--uid 10003", "--uid 10001"), &ignore, "10003");
     refused(
         &change(
-            "COPY --from=build --chown=0:0 /src/.output /opt/sentinel/web/.output",
+            "COPY --from=build --chown=0:0 /src/web/.output /opt/sentinel/web/.output",
             "COPY . .",
         ),
         &ignore,
