@@ -397,40 +397,40 @@ Record: [`bench/auth-cost.jsonl`](../bench/auth-cost.jsonl), one quiet `referenc
 
 ## Store cost
 
-`crates/sentinel-store/examples/store-cost-bench.rs` measures three maintenance paths on a real `Store` under `--dir`, one fresh store per mode. `reapply` runs `retention::reapply_step` to completion over `--rows` released attempts once per batch size of `--batches` and once unbatched (a batch of the whole table); each batch is a writer transaction, so the longest step is the longest the single writer is held, and the record carries the step count, the total, the longest step and the `EXPLAIN QUERY PLAN` text of the bound and update statements. `checkpoint` times `Store::checkpoint` after `--wal-rows` rows of writes, with no reader and with each count of `--readers` read transactions that began before the writes and stay open; a blocked checkpoint is `partial` after the store's own 200 ms budget, and the record counts both outcomes. `capacity` times `dispatch::free_capacity` for a worker with one live attempt beside each of `--history` released attempts, to show whether the read grows with history. The big tables are built by copying one real attempt row, whatever the schema's columns are, so a migration that adds a column does not break the bench. `--max-gib` refuses a combination whose estimated size is above it before anything is written. Record `sentinel-bench/store-cost/1`; run it through `bench/store-cost.sh` (contract `store-cost`).
+`crates/sentinel-store/examples/store-cost-bench.rs` measures three maintenance paths on a real `Store` under `--dir`, one fresh store per mode. `reapply` runs `retention::reapply_step` to completion over `--rows` released attempts and as many runner-mode artifacts once per batch size of `--batches` and once unbatched (a batch of the whole table); each batch is a writer transaction, so the longest step is the longest the single writer is held, and the record carries the step count, the total, the longest step and the `EXPLAIN QUERY PLAN` text of the bound and update statements. `checkpoint` times `Store::checkpoint` after `--wal-rows` rows of writes, with no reader and with each count of `--readers` read transactions that began before the writes and stay open; a blocked checkpoint is `partial` after the store's own 200 ms budget, and the record counts both outcomes. `capacity` times `dispatch::free_capacity` for a worker with one live attempt beside each of `--history` released attempts, to show whether the read grows with history. The big tables are built by copying one real attempt row and one real artifact row, whatever the schemas' columns are, so a migration that adds a column does not break the bench. `--max-gib` refuses a combination whose estimated size is above it before anything is written. Record `sentinel-bench/store-cost/1`; run it through `bench/store-cost.sh` (contract `store-cost`).
 
-Record: [`bench/store-cost.jsonl`](../bench/store-cost.jsonl), latest line in 5 rounds, captured 2026-12-07 on quiet `reference-host` at commit `eeb8047` with start CPU pressure avg60 1.09 % and the shared verification lock held. The older `quiet_start: unverified` line stays in the file as history, not as the baseline.
+Record: [`bench/store-cost.jsonl`](../bench/store-cost.jsonl), latest line in 5 rounds, captured 2026-12-07 on quiet `reference-host` at commit `158879c` with start CPU pressure avg60 1.35 % and the shared verification lock held. The older `quiet_start: unverified` line stays in the file as history, not as the baseline.
 
 || Item | Value |
 |---|---|
 | Host | `reference-host`, AMD EPYC 9645, 12 vCPUs, 31 GiB RAM, kernel `7.0.0-42-generic`, ext4 |
-| Build | `eeb8047`, release, `dirty: false` |
-| Workload | 100,000 rows, batches 64/512/8192 and unbatched, 2,000 WAL rows, history 1,000/10,000/100,000, seed 1 |
+| Build | `158879c`, release, `dirty: false` |
+| Workload | 100,000 attempts plus 100,000 artifacts, batches 64/512/8192 and unbatched, 2,000 WAL rows, history 1,000/10,000/100,000, seed 1 |
 
 || `reapply` batch | Steps | Total (median) | Longest step (median) |
 |---|---:|---:|---:|
-|| 64 | 1,564 | 3,443 ms | 12.2 ms |
-|| 512 | 197 | 1,198 ms | 25.0 ms |
-|| 8,192 | 14 | 618 ms | 65.5 ms |
-|| unbatched | 3 | 593 ms | 592.7 ms |
+|| 64 | 3,126 | 5,377 ms | 14.6 ms |
+|| 512 | 392 | 1,763 ms | 25.0 ms |
+|| 8,192 | 26 | 1,110 ms | 97.9 ms |
+|| unbatched | 4 | 864 ms | 631.2 ms |
 
 || `checkpoint` | Complete | Partial | Median |
 |---|---:|---:|---:|
-|| no open reader | 5 | 0 | 10.2 ms |
+|| no open reader | 5 | 0 | 11.9 ms |
 || 1 reader holding a snapshot | 0 | 5 | 201.6 ms (the budget) |
-|| 4 readers holding snapshots | 0 | 5 | 201.3 ms (the budget) |
+|| 4 readers holding snapshots | 0 | 5 | 201.6 ms (the budget) |
 
 || `capacity`, released attempts on the host | Median | p95 | Samples |
 |---|---:|---:|---:|
-|| 1,000 | 7.0 µs | 16.9 µs | 10,000 |
-|| 10,000 | 4.3 µs | 14.3 µs | 10,000 |
-|| 100,000 | 6.3 µs | 9.1 µs | 10,000 |
+|| 1,000 | 4.9 µs | 7.7 µs | 10,000 |
+|| 10,000 | 6.7 µs | 7.5 µs | 10,000 |
+|| 100,000 | 6.7 µs | 10.0 µs | 10,000 |
 
 Interpretation, limited to what was measured:
 
-- **Batching the re-apply buys writer hold time and spends wall time.** On this host 100,000 rows cost 3.44 s at 64 rows per transaction against 593 ms in one transaction; 8,192-row batches cost nearly the same wall time as unbatched (618 ms) while bounding a writer hold at 65.5 ms instead of 592.7 ms. The record carries the migration-49 index plans: both the cursor and update are keyed searches of `attempts_log_reapply` / `artifacts_reapply`, not table scans.
-- **A checkpoint behind a reader is the budget, not a slower checkpoint.** With no reader it completes in 10.2 ms; with one it is `partial` at the store's own 200 ms bound every time because the reader's snapshot pins WAL frames it still needs. Four readers do not change that outcome.
-- **No capacity-read growth with history is established.** The medians move within 4.3–7.0 µs and the 100,000-row p95 is lower than the smaller histories'. Read the query as a few-microsecond dispatch cost on this host; the earlier claim of mild growth came from the unverified record and is not carried forward.
+- **Batching the re-apply buys writer hold time and spends wall time.** On this host 100,000 attempts plus 100,000 artifacts cost 5.38 s at 64 rows per transaction against 864 ms in one transaction per phase; 8,192-row batches cost 1.11 s while bounding a writer hold at 97.9 ms instead of 631.2 ms. The record carries the migration-49 index plans: both the cursor and update are keyed searches of `attempts_log_reapply` / `artifacts_reapply`, not table scans.
+- **A checkpoint behind a reader is the budget, not a slower checkpoint.** With no reader it completes in 11.9 ms; with one it is `partial` at the store's own 200 ms bound every time because the reader's snapshot pins WAL frames it still needs. Four readers do not change that outcome.
+- **No capacity-read growth with history is established.** The medians move within 4.9–6.7 µs and the 100,000-row p95 is lower than the smaller histories'. Read the query as a few-microsecond dispatch cost on this host; the earlier claim of mild growth came from the unverified record and is not carried forward.
 
 ## Advanced I/O, allocator, snapshot and boot candidates: profiled, not taken
 
