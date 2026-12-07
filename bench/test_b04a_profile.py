@@ -73,6 +73,7 @@ class Profile(unittest.TestCase):
             "c:libpod-b.scope": "sentinel-att-two",
         }}, "samples": samples}
         out = p.reduce_run(raw, {"running_ms": 1000, "finalizing_ms": 3000}, {}, "att-one")
+        self.assertEqual(out["attempt"], "att-one")
         cg = out["phases"]["steps"]["container_cgroup"]
         self.assertEqual(cg["cpu_usage_us"], 2000)
         self.assertEqual(cg["throttled_us"], 1000)

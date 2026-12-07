@@ -246,16 +246,25 @@ host = {"hostname": os.environ.get("SENTINEL_BENCH_HOST_LABEL") or None,
         "loadavg": first("/proc/loadavg")}
 status = git("status", "--porcelain", "--untracked-files=no")
 profile = None
+profiles = None
 if raw and os.path.exists(raw):
     sys.path.insert(0, kit)
     import b04a_profile
+    dump = json.load(open(raw))
+    profiles = {}
+    for job in jobs:
+        attempt = job.get("attempt")
+        if not attempt:
+            continue
+        reduced = b04a_profile.reduce_run(dump, job.get("timestamps") or {},
+                                          steps.get(attempt, {}).get("timings_ns") or {}, attempt)
+        profiles[job.get("name") or attempt] = reduced
     lead = next((j for j in jobs if j.get("attempt")), {})
-    profile = b04a_profile.reduce_run(json.load(open(raw)), lead.get("timestamps") or {},
-                                      steps.get(lead.get("attempt"), {}).get("timings_ns") or {},
-                                      lead.get("attempt"))
+    profile = profiles.get(lead.get("name") or lead.get("attempt"))
     os.remove(raw)
 print(json.dumps({
     **({"profile": profile} if profile else {}),
+    **({"profiles": profiles} if profiles and len(profiles) > 1 else {}),
     "schema": "sentinel-bench/pilot-run/1",
     "build": {"commit": git("rev-parse", "HEAD"), "dirty": None if status is None else bool(status),
               "binary_sha256": hashlib.sha256(open(binary, "rb").read()).hexdigest()},

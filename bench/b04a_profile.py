@@ -381,6 +381,8 @@ def reduce_run(raw, ts, timings, attempt=None):
     meta = raw["meta"]
     out = {"meta": meta, "samples": len(samples),
            "max_read_span_ns": max((s["span_ns"] for s in samples), default=None)}
+    if attempt:
+        out["attempt"] = attempt
     if not samples:
         return out
     first, last = samples[0], samples[-1]
