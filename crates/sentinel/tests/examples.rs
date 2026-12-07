@@ -1002,5 +1002,6 @@ fn a_loosened_containerfile_web_is_refused() {
         &ignore,
         "ENTRYPOINT",
     );
-    refused(&file, "node_modules\n", ".env");
+    let without_env = ignore.replace("**/.env\n", "").replace("**/.env.*\n", "");
+    refused(&file, &without_env, ".env");
 }
