@@ -288,7 +288,8 @@ fn transfer_cost() {
         );
         // One JSON line per run on stdout, so bench/run-ignored.sh can stamp it; the human line above stays on stderr.
         println!(
-            "{{\"test\":\"sentinel-cache/tests/remote_cost.rs::transfer_cost\",\"run\":{run},\"files\":{files},\"bytes_per_file\":{bytes},\"payload_bytes\":{payload},\"backend\":\"{backend:?}\",\"offer_ns\":{offer_ns},\"offer_read_bytes\":{},\"offer_write_bytes\":{},\"hydrate_ns\":{hydrate_ns},\"syncfs_ns\":{sync_ns},\"hydrate_read_bytes\":{},\"hydrate_write_bytes\":{}}}",
+            "{{\"test\":\"sentinel-cache/tests/remote_cost.rs::transfer_cost\",\"run\":{run},\"files\":{files},\"bytes_per_file\":{bytes},\"payload_bytes\":{payload},\"backend\":\"{backend:?}\",\"digest_at_end\":{},\"offer_ns\":{offer_ns},\"offer_read_bytes\":{},\"offer_write_bytes\":{},\"hydrate_ns\":{hydrate_ns},\"syncfs_ns\":{sync_ns},\"hydrate_read_bytes\":{},\"hydrate_write_bytes\":{}}}",
+            store.digest_at_end(),
             r1 - r0,
             w1 - w0,
             r2 - r1,
