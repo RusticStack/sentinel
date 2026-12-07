@@ -4,7 +4,7 @@ bench_shared_lock() {
   [ -z "${SENTINEL_MICRO_CONTRACT_LOCK:-}" ] || return 0
   [ -z "${SENTINEL_BENCH_LOCK_CHILD:-}" ] || return 0
   export SENTINEL_BENCH_LOCK_CHILD=1
-  exec flock -x -o "${SENTINEL_VERIFY_LOCK:-/var/tmp/sentinel-verify.lock}" "$0" "$@"
+  exec flock -x -o "${SENTINEL_VERIFY_LOCK:-/var/tmp/sentinel-verify.lock}" bash "$0" "$@"
 }
 
 # Refuses to measure on a host whose one-minute CPU pressure is already at or above 5%.
