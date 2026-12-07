@@ -147,7 +147,10 @@ fn delete_objects_reports_per_key_errors_in_order() {
     let out = client.delete_objects(&keys(3)).unwrap();
     assert_eq!(out.len(), 3);
     assert!(out[0].is_ok());
-    assert!(matches!(out[1], Err(Error::Refused { status: 200, .. })));
+    assert!(
+        matches!(out[1], Err(Error::Refused { status: 200, .. })),
+        "unexpected per-key outcomes: {out:?}"
+    );
     assert!(out[2].is_ok());
     assert_eq!(server.requests.load(Ordering::Relaxed), 1);
     assert!(client.delete_objects(&[]).is_err());
