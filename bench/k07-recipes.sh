@@ -3,11 +3,13 @@
 set -uo pipefail
 . "$(dirname "${BASH_SOURCE[0]}")/stamp.sh"
 stamp_init || exit 1
+shuffle_init
+echo "shuffle seed $SHUF_SEED" >&2
 STAMP_SED="$(stamp_sed)"
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 FIX="$ROOT/fixtures/recipes"
-WORK="${WORK:-/srv/k07}"
+WORK="${WORK:-/var/tmp/k07}"
 # ISOLATION=container (default) runs rootless Podman; ISOLATION=microvm runs each attempt in a Firecracker VM
 # on a KVM host (SENTINEL_FIRECRACKER, SENTINEL_GUEST_KERNEL and SENTINEL_GUEST_AGENT name the setup). A microVM
 # run is functional only and never overwrites the committed container records.
@@ -18,20 +20,38 @@ case "$ISOLATION" in
     *) echo "k07 ISOLATION must be container or microvm" >&2; exit 2 ;;
 esac
 export SENTINEL_K07_ISOLATION="$ISOLATION"
-DRIVER="${DRIVER:-$ROOT/target/wsl/release/examples/k07-recipes}"
+DRIVER="${DRIVER:-$ROOT/target/release/examples/k07-recipes}"
 LOGS="$WORK/logs"
 RECIPES="${RECIPES:-custom-tool go rust npm pnpm bun python maven gradle}"
-
+ROUNDS="${ROUNDS:-3}"
+# Records are appended. A run never truncates an earlier record file: REPLACE=1 says the old file is meant to go.
+if [ -s "$OUT" ] && [ "${REPLACE:-}" != 1 ]; then echo "refusing to append to the non-empty $OUT: pick another OUT, or REPLACE=1 to discard it" >&2; exit 1; fi
+[ "${REPLACE:-}" = 1 ] && : > "$OUT"
 mkdir -p "$WORK/prov" "$WORK/src" "$WORK/repos" "$WORK/worker" "$LOGS"
 
 log() { printf 'k07 %s %s\n' "$(date +%T)" "$*" >&2; }
 
 jstr() { python3 -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$1"; }
 
-blocked() { # recipe case reason
-    printf '{%s,"recipe":%s,"case":%s,"status":"blocked","reason":%s}\n' \
-        "$STAMP_BODY" "$(jstr "$1")" "$(jstr "$2")" "$(jstr "$3")" >> "$OUT"
+blocked() { # recipe case reason [round]
+    local round_field=""
+    [ -n "${4:-}" ] && round_field=",\"round\":$4"
+    printf '{%s,"shuffle_seed":%s,"recipe":%s,"case":%s,"status":"blocked","reason":%s%s}\n' \
+        "$STAMP_BODY" "$(jstr "$SHUF_SEED")" "$(jstr "$1")" "$(jstr "$2")" "$(jstr "$3")" "$round_field" >> "$OUT"
     log "blocked $1/$2: $3"
+}
+
+emit_case() { # record round case-position recipe-position
+    ROUND="$2" CASE_POSITION="$3" RECIPE_POSITION="$4" SHUF_SEED="$SHUF_SEED" STAMP_JSON="$STAMP_JSON" \
+        python3 -c 'import json, os, sys
+rec = json.loads(sys.stdin.read())
+stamp = json.loads(os.environ["STAMP_JSON"])
+rec.update(stamp)
+rec["shuffle_seed"] = os.environ["SHUF_SEED"]
+rec["round"] = int(os.environ["ROUND"])
+rec["case_position"] = int(os.environ["CASE_POSITION"])
+rec["recipe_position"] = int(os.environ["RECIPE_POSITION"])
+print(json.dumps(rec, separators=(",", ":")))' >> "$OUT" <<< "$1"
 }
 
 repo_id() {
@@ -342,20 +362,21 @@ build_repo() { # recipe
     done | tr '\n' ' '
 }
 
-run_case() { # recipe case sha image
-    local r="$1" c="$2" sha="$3" img="$4" rec
+run_case() { # recipe case sha image round case-position recipe-position
+    local r="$1" c="$2" sha="$3" img="$4" round="$5" cpos="$6" rpos="$7" rec worker
+    worker="$WORK/worker/$r/round-$round"
     rec="$("$DRIVER" \
         --pipeline "$FIX/$r.yml" --job build \
         --repo "$WORK/repos/$r" --sha "$sha" \
-        --worker-dir "$WORK/worker/$r" \
+        --worker-dir "$worker" \
         --image "$img" --repo-id "$(repo_id "$r")" \
         --recipe "$r" --case "$c" \
-        --log-file "$LOGS/$r-$c.log" 2>"$LOGS/$r-$c.err")"
+        --log-file "$LOGS/$r-r$round-$c.log" 2>"$LOGS/$r-r$round-$c.err")"
     if [ -n "$rec" ]; then
-        printf '%s\n' "$rec" | sed "s/^{/{$STAMP_SED,/" >> "$OUT"
-        log "$r/$c: $(printf '%s' "$rec" | head -c 110)"
+        emit_case "$rec" "$round" "$cpos" "$rpos"
+        log "$r/$c round $round: $(printf '%s' "$rec" | head -c 110)"
     else
-        blocked "$r" "$c" "driver: $(tail -2 "$LOGS/$r-$c.err" 2>/dev/null | tr '\n' ' ' | head -c 140)"
+        blocked "$r" "$c" "driver: $(tail -2 "$LOGS/$r-r$round-$c.err" 2>/dev/null | tr '\n' ' ' | head -c 140)" "$round"
     fi
 }
 
@@ -380,27 +401,48 @@ for r in $RECIPES; do
     fi
 done
 
+declare -A SHA_BASES SHA_SRCS SHA_DEPS RECIPE_READY
 for r in $RECIPES; do
+    RECIPE_READY[$r]=0
     if [ ! -f "$WORK/prov/$r/.done" ]; then
-        for c in cold warm small-edit changed-dependency changed-toolchain; do
-            blocked "$r" "$c" "provisioning failed (see prov-$r.log)"
-        done
         continue
     fi
     SHAS="$(build_repo "$r")"
     read -r SHA_BASE SHA_SRC SHA_DEP <<< "$SHAS"
     if [ -z "${SHA_BASE:-}" ] || [ -z "${SHA_SRC:-}" ] || [ -z "${SHA_DEP:-}" ]; then
-        for c in cold warm small-edit changed-dependency changed-toolchain; do
-            blocked "$r" "$c" "repo materialization failed"
-        done
         continue
     fi
+    SHA_BASES[$r]="$SHA_BASE"
+    SHA_SRCS[$r]="$SHA_SRC"
+    SHA_DEPS[$r]="$SHA_DEP"
+    RECIPE_READY[$r]=1
     log "$r shas: base=${SHA_BASE:0:8} src=${SHA_SRC:0:8} dep=${SHA_DEP:0:8}"
-    rm -rf "$WORK/worker/$r"; mkdir -p "$WORK/worker/$r"
-    run_case "$r" cold               "$SHA_BASE" "${IMG_A[$r]}"
-    run_case "$r" warm               "$SHA_BASE" "${IMG_A[$r]}"
-    run_case "$r" small-edit         "$SHA_SRC"  "${IMG_A[$r]}"
-    run_case "$r" changed-dependency "$SHA_DEP"  "${IMG_A[$r]}"
-    run_case "$r" changed-toolchain  "$SHA_BASE" "${IMG_B[$r]}"
+done
+
+# A case chain is causal inside one round: cold publishes the caches that warm and the edit cases reuse.
+# The independent recipe order is shuffled each round instead; rounds use fresh worker data directories,
+# so every cold starts without worker-local cache state and each case still has repeated samples.
+for round in $(seq 1 "$ROUNDS"); do
+    rpos=0
+    for r in $(printf '%s
+' $RECIPES | shuffle_lines "$SHUF_SEED/recipes/$round"); do
+        rpos=$((rpos + 1))
+        if [ "${RECIPE_READY[$r]:-0}" != 1 ]; then
+            reason="provisioning failed (see prov-$r.log)"
+            [ -f "$WORK/prov/$r/.done" ] && reason="repo materialization failed"
+            for c in cold warm small-edit changed-dependency changed-toolchain; do
+                blocked "$r" "$c" "$reason" "$round"
+            done
+            continue
+        fi
+        worker_root="$WORK/worker/$r"
+        rm -rf "$worker_root/round-$round"; mkdir -p "$worker_root/round-$round"
+        run_case "$r" cold               "${SHA_BASES[$r]}" "${IMG_A[$r]}" "$round" 1 "$rpos"
+        run_case "$r" warm               "${SHA_BASES[$r]}" "${IMG_A[$r]}" "$round" 2 "$rpos"
+        run_case "$r" small-edit         "${SHA_SRCS[$r]}"  "${IMG_A[$r]}" "$round" 3 "$rpos"
+        run_case "$r" changed-dependency "${SHA_DEPS[$r]}"  "${IMG_A[$r]}" "$round" 4 "$rpos"
+        run_case "$r" changed-toolchain  "${SHA_BASES[$r]}" "${IMG_B[$r]}" "$round" 5 "$rpos"
+        rm -rf "$worker_root/round-$round"
+    done
 done
 log "records: $(wc -l < "$OUT") -> $OUT"

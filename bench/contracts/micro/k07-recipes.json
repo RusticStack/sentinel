@@ -1,0 +1,33 @@
+{
+  "format": "sentinel.bench-micro-contract/1",
+  "id": "k07-recipes",
+  "revision": 1,
+  "harness": {
+    "script": "bench/k07-recipes.sh",
+    "build": "cargo build --release --locked -p sentinel-worker --example k07-recipes"
+  },
+  "run": {
+    "args": [],
+    "smoke_args": [],
+    "smoke_env": {
+      "RECIPES": "custom-tool",
+      "ROUNDS": "1",
+      "WORK": "{scratch}/work"
+    }
+  },
+  "ordering": {
+    "scheme": "shuffle",
+    "seed": {
+      "env": "SHUF_SEED",
+      "recorded_as": "shuffle_seed"
+    }
+  },
+  "quiet_start": {
+    "max_cpu_pressure_avg60": 5.0
+  },
+  "record": {
+    "schema": "k07-recipes",
+    "out": "bench/k07-recipes.jsonl"
+  },
+  "notes": "The script writes its own stamped records. Case order inside a recipe round is causal (cold publishes what warm and the edit cases reuse); the independent recipe order is shuffled per round. Rounds use fresh worker data directories, so cold means no worker-local cache state, not a cold host image store. The default OUT is the committed record: a measured run refuses it unless REPLACE=1."
+}
