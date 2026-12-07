@@ -5,7 +5,7 @@
 
 It is the script harness of the q09-fleet-load, queue-explain, backup-drill, remote-cost and tailcat-live contracts
 (bench/contracts/micro/): `cargo test --release --locked -p PACKAGE --test TEST_TARGET -- --ignored --nocapture
---exact TEST_NAME`, run from SENTINEL_SRC (default: the checkout this script is in). The test's own stdout lines that
+--exact TEST_NAME`; TEST_TARGET may be `lib` for a unit test in the library, run from SENTINEL_SRC (default: the checkout this script is in). The test's own stdout lines that
 start with `{` are JSON reports; they come back inside one record
 
     {"schema": "sentinel-bench/ignored-test/1", "package": ..., "test_target": ..., "test": ..., "outcome": "ok",
@@ -37,7 +37,8 @@ def usage(msg):
 
 
 def cargo(src, package, target, tail, env):
-    cmd = ["cargo", "test", "--release", "--locked", "-p", package, "--test", target, "--", *tail]
+    target_args = ["--lib"] if target == "lib" else ["--test", target]
+    cmd = ["cargo", "test", "--release", "--locked", "-p", package, *target_args, "--", *tail]
     return subprocess.run(cmd, cwd=src, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
 
 

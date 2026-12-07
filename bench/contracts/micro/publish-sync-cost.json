@@ -1,0 +1,29 @@
+{
+  "format": "sentinel.bench-micro-contract/1",
+  "id": "publish-sync-cost",
+  "revision": 1,
+  "harness": {
+    "script": "bench/run-ignored.sh",
+    "build": "cargo test --release --locked -p sentinel-cache --lib --no-run"
+  },
+  "run": {
+    "args": ["sentinel-cache", "lib", "publish::tests::publish_sync_cost_compares_per_file_and_one_syncfs"],
+    "smoke_args": ["--list-only", "sentinel-cache", "lib", "publish::tests::publish_sync_cost_compares_per_file_and_one_syncfs"]
+  },
+  "ordering": {
+    "scheme": "shuffle",
+    "seed": {
+      "env": "SENTINEL_PUBLISH_SYNC_SEED",
+      "recorded_as": "sync_seed"
+    }
+  },
+  "quiet_start": {
+    "max_cpu_pressure_avg60": 5.0
+  },
+  "record": {
+    "schema": "sentinel-bench/ignored-test/1",
+    "out": "bench/publish-sync-cost.jsonl",
+    "from_stdout": true
+  },
+  "notes": "Publish durability cost over the same many-file generation; SENTINEL_PUBLISH_SYNC_DIR names the disk under test, FILES/FILE_BYTES/ROUNDS set the shape, and per-file/syncfs order is shuffled inside the run."
+}

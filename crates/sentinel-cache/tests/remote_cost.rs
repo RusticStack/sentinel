@@ -230,7 +230,7 @@ fn transfer_cost() {
         seed_state ^= u64::from(byte);
         seed_state = seed_state.wrapping_mul(0x1000_0000_01b3);
     }
-    let mut digest_modes = vec![true; ((runs + 1) / 2) as usize];
+    let mut digest_modes = vec![true; runs.div_ceil(2) as usize];
     digest_modes.resize(runs as usize, false);
     for i in (1..digest_modes.len()).rev() {
         seed_state ^= seed_state << 13;

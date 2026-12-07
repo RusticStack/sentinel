@@ -214,6 +214,31 @@ pub fn commit_profiled_with_budget(
     cancel: &dyn Fn() -> bool,
     phases: &mut Phases,
 ) -> Result<Published, PublishError> {
+    commit_profiled_sync(
+        cache_root,
+        budget_bytes,
+        attached,
+        trust,
+        now,
+        deadline,
+        cancel,
+        phases,
+        DurabilityMode::Automatic,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn commit_profiled_sync(
+    cache_root: &Path,
+    budget_bytes: u64,
+    attached: &Attached,
+    trust: Trust,
+    now: UnixMillis,
+    deadline: Instant,
+    cancel: &dyn Fn() -> bool,
+    phases: &mut Phases,
+    durability_mode: DurabilityMode,
+) -> Result<Published, PublishError> {
     if attached.scope.trust != trust {
         return Err(PublishError::TrustMismatch);
     }
@@ -261,6 +286,7 @@ pub fn commit_profiled_with_budget(
         cancel,
         phases,
         budget_bytes,
+        durability_mode,
     ) {
         Ok(done) => Ok(done),
         Err(Stop::Canceled) => Ok(Published::Skipped(SkipReason::Canceled)),
@@ -346,6 +372,7 @@ fn stage(
     cancel: &dyn Fn() -> bool,
     phases: &mut Phases,
     budget_bytes: u64,
+    durability_mode: DurabilityMode,
 ) -> Result<Published, Stop> {
     let planning = Instant::now();
     let source = attached
@@ -398,6 +425,7 @@ fn stage(
         deadline,
         cancel,
         phases,
+        durability_mode,
     )?;
     let sealing = Instant::now();
     if entries.is_empty() {
@@ -620,17 +648,25 @@ impl Plan<'_> {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DurabilityMode {
+    Automatic,
+    EveryFile,
+    WholeFilesystem,
+}
+
 struct Durability {
     pending: Vec<fs::File>,
     whole_fs: bool,
+    mode: DurabilityMode,
 }
 
 impl Durability {
     fn staged(&mut self, file: fs::File) -> std::io::Result<()> {
-        if cfg!(not(target_os = "linux")) {
+        if cfg!(not(target_os = "linux")) || self.mode == DurabilityMode::EveryFile {
             return file.sync_data();
         }
-        if self.whole_fs {
+        if self.mode == DurabilityMode::WholeFilesystem || self.whole_fs {
             return Ok(());
         }
         if self.pending.len() < SYNC_FDS {
@@ -643,7 +679,7 @@ impl Durability {
     }
 
     fn settle(self, staging: &Path) -> std::io::Result<()> {
-        if self.whole_fs {
+        if self.mode == DurabilityMode::WholeFilesystem || self.whole_fs {
             #[cfg(target_os = "linux")]
             rustix::fs::syncfs(fs::File::open(staging)?)?;
             #[cfg(not(target_os = "linux"))]
@@ -664,6 +700,7 @@ fn materialize(
     deadline: Instant,
     cancel: &dyn Fn() -> bool,
     phases: &mut Phases,
+    durability_mode: DurabilityMode,
 ) -> Result<(Vec<FileEntry>, u64, u64), Stop> {
     let started = Instant::now();
     let planned = std::mem::take(&mut plan.planned);
@@ -673,6 +710,7 @@ fn materialize(
     let mut durability = Durability {
         pending: Vec::new(),
         whole_fs: false,
+        mode: durability_mode,
     };
     let mut made: Option<PathBuf> = None;
     for planned in planned {
@@ -920,5 +958,170 @@ mod tests {
         assert!(named[0].contains("byte cap") && named[0].contains("quarter"));
         assert!(named[1].contains("file entry"));
         assert!(named[2].contains("listing"));
+    }
+
+    #[cfg(target_os = "linux")]
+    fn sync_scope() -> crate::scope::Scope {
+        use sentinel_core::{RepoId, TenantId};
+        use sentinel_protocol::{cache::Class, negotiate::Arch};
+
+        crate::scope::Scope::new(
+            TenantId::new(),
+            RepoId::new(),
+            Class::Dependencies,
+            Trust::Protected,
+            crate::scope::Platform {
+                os: crate::scope::Os::Linux,
+                arch: Arch::X86_64,
+            },
+            crate::scope::Scope::toolchain_digest(b"publish sync cost"),
+            "deps",
+        )
+        .unwrap()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn sync_attached(view: PathBuf) -> Attached {
+        use crate::attach::Stats;
+        use crate::manifest::Compat;
+
+        let scope = sync_scope();
+        Attached {
+            name: scope.name.clone(),
+            scope,
+            key: "deps-sync-cost".to_owned(),
+            compat: Compat::Dependencies {
+                lock: *blake3::hash(b"publish sync cost").as_bytes(),
+                installer: "measurement".to_owned(),
+                flags: String::new(),
+                abi: "test".to_owned(),
+            },
+            generation: None,
+            outcome: Outcome::Miss(Miss::Absent),
+            targets: vec![Target {
+                declared: view.to_string_lossy().into_owned(),
+                root: view.parent().unwrap().to_path_buf(),
+                dir: view,
+                container: "/workspace/cache".to_owned(),
+                mount: false,
+            }],
+            lease: None,
+            stats: Stats::default(),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn env_u64(name: &str, default: u64) -> u64 {
+        std::env::var(name)
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(default)
+    }
+
+    /// Measures the two durability policies over the same many-file publish. Ignored because it measures time:
+    /// `cargo test --release -p sentinel-cache --lib publish_sync_cost -- --ignored --nocapture`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "measurement; run explicitly in release"]
+    fn publish_sync_cost_compares_per_file_and_one_syncfs() {
+        let parent = std::env::var_os("SENTINEL_PUBLISH_SYNC_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        fs::create_dir_all(&parent).unwrap();
+        let temp = tempfile::tempdir_in(parent).unwrap();
+        let files = env_u64("SENTINEL_PUBLISH_SYNC_FILES", 20_000);
+        let bytes = env_u64("SENTINEL_PUBLISH_SYNC_FILE_BYTES", 1024);
+        let rounds = env_u64("SENTINEL_PUBLISH_SYNC_ROUNDS", 2);
+        let seed_text =
+            std::env::var("SENTINEL_PUBLISH_SYNC_SEED").unwrap_or_else(|_| "1".to_owned());
+        assert!(
+            !seed_text.is_empty()
+                && seed_text.len() <= 64
+                && seed_text.bytes().all(|b| b.is_ascii_hexdigit()),
+            "SENTINEL_PUBLISH_SYNC_SEED must be up to 64 hex characters"
+        );
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        for byte in seed_text.bytes() {
+            seed ^= u64::from(byte);
+            seed = seed.wrapping_mul(0x1000_0000_01b3);
+        }
+        let view = temp.path().join("view");
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let mut buf = vec![0u8; bytes as usize];
+        for chunk in buf.chunks_mut(8) {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            chunk.copy_from_slice(&state.to_le_bytes()[..chunk.len()]);
+        }
+        for i in 0..files {
+            let path = view.join(format!("d{:03}/f{i:05}", i % 100));
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, &buf).unwrap();
+        }
+        let payload = files * bytes;
+        for round in 0..rounds {
+            let mut modes = [DurabilityMode::EveryFile, DurabilityMode::WholeFilesystem];
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            if seed & 1 != 0 {
+                modes.swap(0, 1);
+            }
+            for mode in modes {
+                let attached = sync_attached(view.clone());
+                let mut phases = Phases::default();
+                let started = Instant::now();
+                let published = commit_profiled_sync(
+                    temp.path(),
+                    crate::gc::DEFAULT_BUDGET_BYTES,
+                    &attached,
+                    Trust::Protected,
+                    UnixMillis(1_700_000_000_000 + round as i64),
+                    Instant::now() + CACHE_PUBLISH_TIMEOUT,
+                    &|| false,
+                    &mut phases,
+                    mode,
+                )
+                .expect("publish");
+                let wall_ns = started.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
+                let Published::Sealed {
+                    files: sealed_files,
+                    bytes: sealed_bytes,
+                    ..
+                } = published
+                else {
+                    panic!("the measurement publish did not seal: {published:?}");
+                };
+                assert_eq!(sealed_files as u64, files);
+                assert_eq!(sealed_bytes, payload);
+                let mode_name = match mode {
+                    DurabilityMode::EveryFile => "per-file",
+                    DurabilityMode::WholeFilesystem => "syncfs",
+                    DurabilityMode::Automatic => "automatic",
+                };
+                println!(
+                    concat!(
+                        "{{\"test\":\"sentinel-cache/src/publish.rs::publish_sync_cost\",",
+                        "\"round\":{},\"mode\":\"{}\",\"files\":{},",
+                        "\"bytes_per_file\":{},\"payload_bytes\":{},\"sync_seed\":\"{}\",",
+                        "\"wall_ns\":{},\"lock_ns\":{},\"plan_ns\":{},",
+                        "\"materialize_ns\":{},\"settle_ns\":{},\"seal_ns\":{}}}"
+                    ),
+                    round,
+                    mode_name,
+                    files,
+                    bytes,
+                    payload,
+                    seed_text,
+                    wall_ns,
+                    phases.lock_ns,
+                    phases.plan_ns,
+                    phases.materialize_ns,
+                    phases.settle_ns,
+                    phases.seal_ns,
+                );
+            }
+        }
     }
 }
