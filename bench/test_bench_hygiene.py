@@ -53,7 +53,6 @@ LEGACY_UNSTAMPED = {
     "k09-before-after.jsonl": "taken before the stamp",
     "m01-detection.jsonl": "detection notes with a short `commit` and a `host` label, no build or host block",
     "m02-boot.jsonl": "taken before the stamp (host label present)",
-    "r04-backup-drill.jsonl": "taken before the stamp",
     "r06-idle.jsonl": "taken before the stamp",
     "u08-web-baseline.jsonl": "web-bench.mjs record: a short `code` hash and a `host_label`, no build or host block",
     "u09-web-spikes.jsonl": "validator size spike: a short `code` hash and a `host_label`, no build or host block",
