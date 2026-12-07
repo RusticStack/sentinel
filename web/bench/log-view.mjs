@@ -160,6 +160,11 @@ const record = {
   ordering: { scheme: "shuffled", seed: SEED, candidates: order },
   conditions: { start: conditionStart, end: conditionEnd },
   harness: `web/bench/log-view.mjs: ${LINES} lines of 127 characters in 32 KiB frames, ${REPEATS} fresh pages per candidate in seeded shuffled order, ${JUMPS} random scroll jumps each; work = script + layout + style time from Performance.getMetrics`,
+  dependency_versions: {
+    preact: JSON.parse(readFileSync(join(preactDir, "package.json"), "utf8")).version,
+    htm: JSON.parse(readFileSync(join(htmDir, "package.json"), "utf8")).version,
+    vue: JSON.parse(readFileSync(join(vueDir, "package.json"), "utf8")).version,
+  },
   candidates: results,
 };
 console.log(JSON.stringify(record));
