@@ -88,6 +88,7 @@ STAMPED_WRITERS = {
     "r06-idle.sh": "stamp.sh",
     "s3-hash.sh": "micro-run.sh",
     "../web/bench/log-view.mjs": "benchstamp.py --source",
+    "fleet-ordering-comparison.py": "benchstamp.stamp",
 }
 
 HOST_LABEL, IPV4 = benchstamp.HOST_LABEL, benchstamp.IPV4  # one definition, shared with the writers
