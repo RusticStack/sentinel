@@ -1069,8 +1069,8 @@ fn a_completed_create_does_not_attach_to_a_newer_generation() {
         create_run(&mut f, repo, true)
     };
     let job = jobs[0];
+    step(&mut f, job, Event::Leased(Fence(1)), NOW.0 + 1);
     for (event, at) in [
-        (Event::Leased(Fence(1)), 1),
         (Event::PreparationStarted, 2),
         (Event::StepsStarted, 3),
         (Event::FinalizationStarted, 4),
