@@ -16,6 +16,8 @@
 # pilots-ci-isolation.json), which keeps every revision-4 input and adds only that one stated field; one ROOT per
 # isolation, on the same host and caps, compared by bench/m08_overhead.py. Without one the records stay revision 4.
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/lock.sh"
+bench_shared_lock "$@"
 MODE=$1 KIT=$2 ROOT=$3
 BIN="$KIT/sentinel"
 C="$ROOT/controller" W="$ROOT/worker"

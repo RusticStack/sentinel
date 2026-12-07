@@ -27,6 +27,7 @@ Budgets (plan.md section 12):
   cache_prepare      lookup + lock wait + clone of a fixed 64 MiB fixture
 """
 import argparse
+import fcntl
 import json
 import math
 import os
@@ -39,6 +40,14 @@ import urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import benchstamp  # noqa: E402
+
+
+def take_shared_lock():
+    if os.environ.get("SENTINEL_MICRO_CONTRACT_LOCK"):
+        return None
+    fd = os.open(os.environ.get("SENTINEL_VERIFY_LOCK") or "/var/tmp/sentinel-verify.lock", os.O_RDWR | os.O_CREAT, 0o666)
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    return fd
 
 IDENT = ["-c", "user.name=sentinel-bench", "-c", "user.email=bench@sentinel.invalid"]
 
@@ -288,6 +297,7 @@ def cache(d, out, n):
 
 
 def main():
+    lock_fd = take_shared_lock()
     p = argparse.ArgumentParser()
     p.add_argument("root", nargs="?")
     p.add_argument("out", nargs="?")

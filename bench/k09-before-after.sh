@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 set -uo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/lock.sh"
+bench_shared_lock "$@"
 . "$(dirname "${BASH_SOURCE[0]}")/stamp.sh"
 stamp_init || exit 1
 STAMP_SED="$(stamp_sed)"

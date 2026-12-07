@@ -332,6 +332,7 @@ def run_contract(args):
             raise Refused(f"the host is not quiet: cpu pressure avg60={p60} is at or above {limit}", 3)
     try:
         env = dict(os.environ)
+        env["SENTINEL_MICRO_CONTRACT_LOCK"] = lp
         ordering = {"scheme": c["ordering"]["scheme"], "seed": None}
         sd = c["ordering"]["seed"]
         if sd:

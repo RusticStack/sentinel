@@ -181,9 +181,25 @@ class LockHandling(unittest.TestCase):
             self.assertIn("/var/tmp/sentinel-verify.lock", text, name)
 
     def test_the_known_lock_users_still_take_it(self):
-        for name in ("b05-cache.sh", "b05-workloads.sh"):
+        for name in (
+            "b05-cache.sh",
+            "b05-workloads.sh",
+            "p14-pilot.sh",
+            "b02-sentinel.sh",
+            "c02-engines.sh",
+            "k07-recipes.sh",
+            "k09-before-after.sh",
+            "r06-idle.sh",
+            "lock.sh",
+        ):
             with open(os.path.join(HERE, name), encoding="utf-8") as f:
-                self.assertRegex(f.read(), r"flock -x -o ", name)
+                text = f.read()
+            if name in {"b05-cache.sh", "b05-workloads.sh", "lock.sh"}:
+                self.assertRegex(text, r"flock -x -o ", name)
+            else:
+                self.assertIn("bench_shared_lock", text, name)
+        with open(os.path.join(HERE, "b03-latency.py"), encoding="utf-8") as f:
+            self.assertIn("/var/tmp/sentinel-verify.lock", f.read())
         with open(os.path.join(REPO, "scripts", "qualify", "qualify.sh"), encoding="utf-8") as f:
             self.assertRegex(f.read(), r"flock -x -o ", "qualify.sh")
 

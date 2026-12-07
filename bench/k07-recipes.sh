@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Measured steps run with --network none, so every dependency must come from a checked-in store.
 set -uo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/lock.sh"
+bench_shared_lock "$@"
 . "$(dirname "${BASH_SOURCE[0]}")/stamp.sh"
 stamp_init || exit 1
 shuffle_init
