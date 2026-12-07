@@ -719,6 +719,21 @@ fn expired_uploads_are_swept_and_cannot_be_resumed() {
 }
 
 #[test]
+fn bulk_pins_block_eviction_until_dropped() {
+    let mut fx = fixture();
+    let digest = fx.put(fx.tenant, b"bulk pinned");
+    let pins = fx.objects.pin_objects(vec![(fx.tenant, digest)]);
+    assert!(fx.objects.reader_active(fx.tenant, digest));
+    assert!(
+        fx.objects.evict_files(&[(fx.tenant, digest)]).is_empty(),
+        "a pinned object is not evicted"
+    );
+    drop(pins);
+    assert!(!fx.objects.reader_active(fx.tenant, digest));
+    assert_eq!(fx.objects.evict_files(&[(fx.tenant, digest)]).len(), 1);
+}
+
+#[test]
 fn readers_are_counted_and_released_on_drop() {
     let mut fx = fixture();
     let digest = fx.put(fx.tenant, b"reader payload");
