@@ -114,6 +114,10 @@ fn serve(latency: Duration, fail_key: Option<String>) -> Server {
                     }
                 }
                 requests.fetch_add(1, Ordering::Relaxed);
+                eprintln!(
+                    "request {method} {target} len={len} chunked={chunked} body={}",
+                    String::from_utf8_lossy(&body)
+                );
                 std::thread::sleep(latency);
                 let (status, answer) = if method == "POST" && target.contains("delete") {
                     let text = String::from_utf8_lossy(&body);
