@@ -393,39 +393,38 @@ Each round runs every operation once, `--iterations` calls for the cheap ones an
 
 `crates/sentinel-store/examples/store-cost-bench.rs` measures three maintenance paths on a real `Store` under `--dir`, one fresh store per mode. `reapply` runs `retention::reapply_step` to completion over `--rows` released attempts once per batch size of `--batches` and once unbatched (a batch of the whole table); each batch is a writer transaction, so the longest step is the longest the single writer is held, and the record carries the step count, the total, the longest step and the `EXPLAIN QUERY PLAN` text of the bound and update statements. `checkpoint` times `Store::checkpoint` after `--wal-rows` rows of writes, with no reader and with each count of `--readers` read transactions that began before the writes and stay open; a blocked checkpoint is `partial` after the store's own 200 ms budget, and the record counts both outcomes. `capacity` times `dispatch::free_capacity` for a worker with one live attempt beside each of `--history` released attempts, to show whether the read grows with history. The big tables are built by copying one real attempt row, whatever the schema's columns are, so a migration that adds a column does not break the bench. `--max-gib` refuses a combination whose estimated size is above it before anything is written. Record `sentinel-bench/store-cost/1`; run it through `bench/store-cost.sh` (contract `store-cost`).
 
-Record: [`bench/store-cost.jsonl`](../bench/store-cost.jsonl), one line in 5 rounds, captured 2026-11-20 on a host that exposes no `/proc/pressure/cpu`, so the run took the contract's frozen arguments through the runner with `--unproven-quiet-start` and the line reads `quiet_start: unverified`. Like the log-ack record above it is indicative, not a baseline.
+Record: [`bench/store-cost.jsonl`](../bench/store-cost.jsonl), latest line in 5 rounds, captured 2026-12-07 on quiet `reference-host` at commit `eeb8047` with start CPU pressure avg60 1.09 % and the shared verification lock held. The older `quiet_start: unverified` line stays in the file as history, not as the baseline.
 
-| Item | Value |
+|| Item | Value |
 |---|---|
-| Host | `capy-cloud-i13`, AMD EPYC, 4 vCPUs, 15 GiB RAM, kernel `6.1.158`, overlayfs on ext4, Ubuntu 24.04 container |
-| Build | `6ad1699`, release, `dirty: false` |
+| Host | `reference-host`, AMD EPYC 9645, 12 vCPUs, 31 GiB RAM, kernel `7.0.0-42-generic`, ext4 |
+| Build | `eeb8047`, release, `dirty: false` |
 | Workload | 100,000 rows, batches 64/512/8192 and unbatched, 2,000 WAL rows, history 1,000/10,000/100,000, seed 1 |
 
-| `reapply` batch | Steps | Total (median) | Longest step (median) |
-|---|---|---|---|
-| 64 | 1,564 | 1,143 ms | 5.9 ms |
-| 512 | 197 | 667 ms | 14.9 ms |
-| 8,192 | 14 | 514 ms | 51.5 ms |
-| unbatched | 3 | 511 ms | 511 ms |
+|| `reapply` batch | Steps | Total (median) | Longest step (median) |
+|---|---:|---:|---:|
+|| 64 | 1,564 | 3,443 ms | 12.2 ms |
+|| 512 | 197 | 1,198 ms | 25.0 ms |
+|| 8,192 | 14 | 618 ms | 65.5 ms |
+|| unbatched | 3 | 593 ms | 592.7 ms |
 
-| `checkpoint` | Complete | Partial | Median |
-|---|---|---|---|
-| no open reader | 5 | 0 | 12.9 ms |
-| 1 reader holding a snapshot | 0 | 5 | 201.2 ms (the budget) |
-| 4 readers holding snapshots | 0 | 5 | 201.2 ms (the budget) |
+|| `checkpoint` | Complete | Partial | Median |
+|---|---:|---:|---:|
+|| no open reader | 5 | 0 | 10.2 ms |
+|| 1 reader holding a snapshot | 0 | 5 | 201.6 ms (the budget) |
+|| 4 readers holding snapshots | 0 | 5 | 201.3 ms (the budget) |
 
-| `capacity`, released attempts on the host | Median | p95 | Samples |
-|---|---|---|---|
-| 1,000 | 6.4 µs | 16.5 µs | 10,000 |
-| 10,000 | 6.0 µs | 15.2 µs | 10,000 |
-| 100,000 | 9.8 µs | 34.1 µs | 10,000 |
+|| `capacity`, released attempts on the host | Median | p95 | Samples |
+|---|---:|---:|---:|
+|| 1,000 | 7.0 µs | 16.9 µs | 10,000 |
+|| 10,000 | 4.3 µs | 14.3 µs | 10,000 |
+|| 100,000 | 6.3 µs | 9.1 µs | 10,000 |
 
 Interpretation, limited to what was measured:
 
-- **Batching the re-apply buys wall time and spends writer hold.** 100,000 rows cost 2.2 times as long at 64 rows per transaction as in one, and the difference is the commits rather than the rows: 1,564 transactions at 64 rows against 14 at 8,192 pay roughly 0.6 s of `fdatasync` between them, while the update work itself is about 0.5 s either way (511 ms in one transaction). The single durable writer is held for the batch's whole duration, so the trade is exactly the one `retention::reapply_step`'s batch size states, and this record is its cost curve rather than an argument for either end of it.
-- **A checkpoint behind a reader is the budget, not a slower checkpoint.** With no reader it completes in 12.9 ms; with one it is `partial` at the store's own 200 ms bound every time, because the reader's snapshot pins the WAL frame it still needs. That is the designed outcome (`Checkpointed::Partial`), and more readers than one change nothing.
-- **The capacity read grows mildly with the host's history.** 10 times the released attempts moves the median from 6.0 µs to 9.8 µs and the p95 from 15.2 µs to 34.1 µs of the same live query. The join is written to hit `attempts_held_by_worker`, a partial index over this host's unreleased attempts, and the record carries no query plan for it, so whether the growth is index depth or a plan the planner only takes at this size is not established here. At 10 µs of a background dispatch pass it is not a bottleneck either way.
-
+- **Batching the re-apply buys writer hold time and spends wall time.** On this host 100,000 rows cost 3.44 s at 64 rows per transaction against 593 ms in one transaction; 8,192-row batches cost nearly the same wall time as unbatched (618 ms) while bounding a writer hold at 65.5 ms instead of 592.7 ms. The record carries the migration-49 index plans: both the cursor and update are keyed searches of `attempts_log_reapply` / `artifacts_reapply`, not table scans.
+- **A checkpoint behind a reader is the budget, not a slower checkpoint.** With no reader it completes in 10.2 ms; with one it is `partial` at the store's own 200 ms bound every time because the reader's snapshot pins WAL frames it still needs. Four readers do not change that outcome.
+- **No capacity-read growth with history is established.** The medians move within 4.3–7.0 µs and the 100,000-row p95 is lower than the smaller histories'. Read the query as a few-microsecond dispatch cost on this host; the earlier claim of mild growth came from the unverified record and is not carried forward.
 
 ## Advanced I/O, allocator, snapshot and boot candidates: profiled, not taken
 
@@ -460,12 +459,12 @@ Two figures from the probes, on the same box: `Spool::append` costs 2,510 ns a f
 
 ### What this host could not measure
 
-- **A quiet start.** No `/proc/pressure/cpu`, so both records say `quiet_start: unverified`; they are order-of-magnitude evidence, and a verification host's run of the same two contracts is what replaces them.
+- **A quiet start on that container.** It exposes no `/proc/pressure/cpu`, so its lines say `quiet_start: unverified`; they are order-of-magnitude evidence only. The quiet `reference-host` records above now supersede them for baseline use.
 - **Any end-to-end budget.** The [latency budgets](latency-budgets.md) need a deployed controller, a worker, a sealed credential and a bound repository. Nothing here says what any of these changes would do to a run's wall clock.
 - **A link that is not loopback,** so no figure says what digest-first or a batched write saves across a real network.
 - **Reflink or a filesystem with cheap snapshots,** and **microVM boot** (no KVM).
 - **Windows and macOS,** where the spool's platform split and any allocator build would have to be verified.
-- **The capacity query's plan,** which the store-cost record does not carry; the growth it shows with history is described, not explained.
+- **The capacity query's plan,** which the store-cost record does not carry. The reference-host record establishes no growth with history; the plan behind that result is still not explained.
 
 ## Compiler and build-tool remote-cache protocols: profiled, not taken
 
@@ -530,7 +529,7 @@ Both mechanisms the item pairs with the adapters are measurably working, so the 
 
 ## Ignored measurement tests
 
-Some measurements are `#[ignore]`d tests that print their own report: the 10k-job load (`q09-fleet-load`, `sentinel-store` `fleet_load`), the queue listing (`queue-explain`), the backup and restore drill (`backup-drill`, with `SENTINEL_DRILL_DIR` and `SENTINEL_DRILL_BIG`; the 100 GiB objective needs three times that in free disk), the cache transfer cost (`remote-cost`, with `SENTINEL_REMOTE_COST_DIR`) and the live Tailcat helper (`tailcat-live`, which needs a pinned Tailcat build in `SENTINEL_TAILCAT_LIVE` and rootful Podman). `bench/run-ignored.sh PACKAGE TEST_TARGET TEST_NAME`, the script harness of those contracts, runs one under `cargo test --release --locked -- --ignored --nocapture --exact`, keeps the stdout lines that start with `{` as `reports`, and prints one `sentinel-bench/ignored-test/1` record with the outcome and the monotonic time of the whole `cargo test`, which the runner then stamps and appends. It removes `SENTINEL_BENCH_OUT` from the test's environment, because the load tests append an unstamped line to that file. It prints nothing and exits non-zero when the test failed or did not run exactly once, and exits 75 (pending) when the test skipped itself, since a skipped test measured nothing. `--smoke` only checks that the test target lists the test as ignored. **No record is committed yet**; `tailcat-live` and the 100 GiB drill are contract-complete and run in Wave 2.
+Some measurements are `#[ignore]`d tests that print their own report: the 10k-job load (`q09-fleet-load`, `sentinel-store` `fleet_load`), the queue listing (`queue-explain`), the backup and restore drill (`backup-drill`, with `SENTINEL_DRILL_DIR` and `SENTINEL_DRILL_BIG`; the 100 GiB objective needs three times that in free disk), the cache transfer cost (`remote-cost`, with `SENTINEL_REMOTE_COST_DIR`) and the live Tailcat helper (`tailcat-live`, which needs a pinned Tailcat build in `SENTINEL_TAILCAT_LIVE` and rootful Podman). `bench/run-ignored.sh PACKAGE TEST_TARGET TEST_NAME`, the script harness of those contracts, runs one under `cargo test --release --locked -- --ignored --nocapture --exact`, keeps the stdout lines that start with `{` as `reports`, and prints one `sentinel-bench/ignored-test/1` record with the outcome and the monotonic time of the whole `cargo test`, which the runner then stamps and appends. It removes `SENTINEL_BENCH_OUT` from the test's environment, because the load tests append an unstamped line to that file. It prints nothing and exits non-zero when the test failed or did not run exactly once, and exits 75 (pending) when the test skipped itself, since a skipped test measured nothing. `--smoke` only checks that the test target lists the test as ignored. [`bench/queue-explain.jsonl`](../bench/queue-explain.jsonl) is committed; the fleet-load, remote-cost, backup-drill and `tailcat-live` records are still Wave 2 work.
 
 ## B05 matrix and its smoke profile
 
