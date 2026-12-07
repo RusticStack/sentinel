@@ -63,6 +63,7 @@ struct Fake {
     /// Every list answers a permanent refusal, as a key without `s3:ListBucket` does.
     refuse_list: AtomicBool,
     completes: AtomicU32,
+    delete_batches: AtomicU32,
     /// Runs once, after the first put of a key containing the text.
     on_put: Mutex<Option<(String, Hook)>>,
     /// Runs after each part is stored, with its number.
@@ -259,6 +260,10 @@ impl Bucket for Fake {
             hook();
         }
         Ok(())
+    }
+    fn delete_many(&self, keys: &[String]) -> BucketResult<Vec<BucketResult<()>>> {
+        self.delete_batches.fetch_add(1, Ordering::Relaxed);
+        Ok(keys.iter().map(|key| self.delete(key)).collect())
     }
     fn list(&self, prefix: &str) -> BucketResult<Vec<String>> {
         self.up()?;
@@ -1239,6 +1244,19 @@ fn a_parked_object_is_tried_again_after_its_delay_and_released_once_repaired() {
     );
     assert_eq!(r.status().local_faults.load(Ordering::Relaxed), 2);
     assert_eq!(r.status().parked_objects.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn queued_object_deletes_use_one_batch_call() {
+    let f = fixture();
+    let (first, second) = (f.put(b"first batch delete"), f.put(b"second batch delete"));
+    let r = f.replicator(SETTINGS);
+    r.pass().unwrap();
+    reclaim(&f, first);
+    reclaim(&f, second);
+    assert_eq!(r.pass().unwrap().deleted, 2);
+    assert_eq!(f.bucket.delete_batches.load(Ordering::Relaxed), 1);
+    assert!(f.bucket.keys().is_empty(), "{:?}", f.bucket.keys());
 }
 
 #[test]

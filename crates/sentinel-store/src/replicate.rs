@@ -41,7 +41,7 @@ const DELETES_PER_PASS: u32 = 64;
 const EVICT_PER_PASS: u32 = 256;
 const MAX_LOG_FILE: u64 = 64 << 20;
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct BucketError {
     pub transient: bool,
     pub message: String,
@@ -72,6 +72,10 @@ pub trait Bucket: Send + Sync {
     fn head(&self, key: &str) -> BucketResult<Option<(u64, Option<String>)>>;
     fn get(&self, key: &str, out: &mut dyn Write) -> BucketResult<u64>;
     fn delete(&self, key: &str) -> BucketResult<()>;
+    /// Deletes many keys, returning one outcome per key in input order. Implementations without a batch call use one delete each.
+    fn delete_many(&self, keys: &[String]) -> BucketResult<Vec<BucketResult<()>>> {
+        Ok(keys.iter().map(|key| self.delete(key)).collect())
+    }
     fn list(&self, prefix: &str) -> BucketResult<Vec<String>>;
     fn list_uploads(&self) -> BucketResult<Vec<(String, String, Option<i64>)>>;
 }
@@ -236,6 +240,9 @@ enum Class {
     /// A listing is judged by other listings: a key may be allowed to write and delete yet not to list.
     List,
 }
+
+type DeleteOutcome = std::result::Result<(), (Class, BucketError)>;
+type DeleteOutcomes = Vec<(usize, Delete, DeleteOutcome)>;
 
 struct Refusal {
     item: Item,
@@ -534,8 +541,10 @@ impl Replicator {
         };
         let full = due.len() >= DELETES_PER_PASS as usize;
         let mut progressed = false;
-        for delete in due.into_iter().take(DELETES_PER_PASS as usize) {
-            let result: std::result::Result<(), (Class, BucketError)> = match delete {
+        let mut outcomes: DeleteOutcomes = Vec::new();
+        let mut object_deletes: Vec<(usize, Delete, String)> = Vec::new();
+        for (position, delete) in due.into_iter().take(DELETES_PER_PASS as usize).enumerate() {
+            match delete {
                 Delete::Object { id, tenant, digest } => {
                     // A digest queued for deletion may be committed again meanwhile; the recheck and dropping the delete are one transaction.
                     let live = self
@@ -546,12 +555,9 @@ impl Replicator {
                     if live {
                         self.parking().items.remove(&Item::Delete(id));
                         progressed = true;
-                        continue;
+                    } else {
+                        object_deletes.push((position, delete, remote_key(tenant, &digest)));
                     }
-                    self.bucket
-                        .delete(&remote_key(tenant, &digest))
-                        .map(|()| run.delete_ok = true)
-                        .map_err(|e| (Class::Delete, e))
                 }
                 Delete::Log {
                     run: run_id,
@@ -560,21 +566,88 @@ impl Replicator {
                     ..
                 } => {
                     let prefix = offload::log_prefix(run_id, job, attempt);
-                    match self.bucket.list(&prefix) {
+                    let result = match self.bucket.list(&prefix) {
                         Err(e) => Err((Class::List, e)),
                         Ok(keys) => {
                             run.list_ok = true;
-                            keys.iter()
-                                .try_for_each(|k| {
-                                    self.bucket.delete(k)?;
-                                    run.delete_ok = true;
-                                    Ok::<(), BucketError>(())
-                                })
-                                .map_err(|e| (Class::Delete, e))
+                            let mut result = Ok(());
+                            for chunk in keys.chunks(1_000) {
+                                let batch = chunk.to_vec();
+                                match self.bucket.delete_many(&batch) {
+                                    Err(e) => {
+                                        result = Err((Class::Delete, e));
+                                        break;
+                                    }
+                                    Ok(results) => {
+                                        if results.len() != batch.len() {
+                                            result = Err((
+                                                Class::Delete,
+                                                BucketError {
+                                                    transient: false,
+                                                    not_found: false,
+                                                    message:
+                                                        "delete batch returned the wrong length"
+                                                            .into(),
+                                                },
+                                            ));
+                                            break;
+                                        }
+                                        if let Some(e) =
+                                            results.into_iter().find_map(std::result::Result::err)
+                                        {
+                                            result = Err((Class::Delete, e));
+                                            break;
+                                        }
+                                        run.delete_ok = true;
+                                    }
+                                }
+                            }
+                            result
                         }
+                    };
+                    outcomes.push((position, delete, result));
+                }
+            }
+        }
+        if !object_deletes.is_empty() {
+            let keys: Vec<String> = object_deletes
+                .iter()
+                .map(|(_, _, key)| key.clone())
+                .collect();
+            match self.bucket.delete_many(&keys) {
+                Err(e) => {
+                    for (position, delete, _) in object_deletes {
+                        outcomes.push((position, delete, Err((Class::Delete, e.clone()))));
                     }
                 }
-            };
+                Ok(results) if results.len() == object_deletes.len() => {
+                    let mut any_ok = false;
+                    for ((position, delete, _), result) in object_deletes.into_iter().zip(results) {
+                        any_ok |= result.is_ok();
+                        outcomes.push((position, delete, result.map_err(|e| (Class::Delete, e))));
+                    }
+                    run.delete_ok |= any_ok;
+                }
+                Ok(_) => {
+                    for (position, delete, _) in object_deletes {
+                        outcomes.push((
+                            position,
+                            delete,
+                            Err((
+                                Class::Delete,
+                                BucketError {
+                                    transient: false,
+                                    not_found: false,
+                                    message: "delete batch returned the wrong length".into(),
+                                },
+                            )),
+                        ));
+                    }
+                }
+            }
+        }
+        outcomes.sort_by_key(|(position, _, _)| *position);
+        for (_, delete, result) in outcomes {
             let id = delete.id();
             if let Err((class, e)) = result {
                 self.refused(run, "delete", class, Item::Delete(id), 0, e)?;

@@ -87,6 +87,24 @@ fn identifier(text: &str, max: usize) -> Option<String> {
     .then(|| text.to_owned())
 }
 
+fn xml_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            c if c.is_control() && !matches!(c, '\t' | '\n' | '\r') => {
+                out.push_str(&format!("&#x{:04x};", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 fn range_len(a: u64, b: u64) -> Option<u64> {
     b.checked_sub(a)?.checked_add(1)
 }
@@ -578,6 +596,59 @@ impl Client {
             Self::ok(self.send("DELETE", Some(key), &[], &[], &[])?).map(|_| ()),
             "NoSuchKey",
         )
+    }
+
+    /// Deletes up to 1,000 keys in one S3 `DeleteObjects` request. The outer error is transport or protocol;
+    /// each inner result is that key's outcome, in the same order as `keys`.
+    pub fn delete_objects(&self, keys: &[String]) -> Result<Vec<Result<()>>> {
+        if keys.is_empty() || keys.len() > 1_000 {
+            return Err(Error::Config("DeleteObjects takes 1..=1000 keys".into()));
+        }
+        let mut body = String::from(
+            r#"<?xml version="1.0" encoding="UTF-8"?><Delete xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Quiet>false</Quiet>"#,
+        );
+        for key in keys {
+            body.push_str("<Object><Key>");
+            body.push_str(&xml_text(key));
+            body.push_str("</Key></Object>");
+        }
+        body.push_str("</Delete>");
+        let body = body.into_bytes();
+        let (sha256, md5) = body_hashes(&body);
+        let extra = [
+            ("content-md5", md5.as_str()),
+            ("content-type", "application/xml"),
+        ];
+        let response =
+            Self::ok(self.send_hashed("POST", None, &[("delete", "")], &extra, &body, &sha256)?)?;
+        let answer = Self::body(response)?;
+        let mut errors = std::collections::HashMap::new();
+        for record in xml::records(&answer, "Error")? {
+            let key = xml::get(&record, "Key").unwrap_or_default().to_owned();
+            let code = xml::get(&record, "Code")
+                .and_then(|code| identifier(code, MAX_CODE))
+                .unwrap_or_else(|| "delete_error".into());
+            let error = if code == "NoSuchKey" {
+                None
+            } else if code.starts_with("SlowDown")
+                || code.starts_with("RequestTimeout")
+                || matches!(code.as_str(), "InternalError" | "ServiceUnavailable")
+            {
+                Some(Error::Transient(code))
+            } else {
+                Some(Error::Refused { status: 200, code })
+            };
+            if let Some(error) = error {
+                errors.insert(key, error);
+            }
+        }
+        Ok(keys
+            .iter()
+            .map(|key| match errors.remove(key.as_str()) {
+                Some(error) => Err(error),
+                None => Ok(()),
+            })
+            .collect())
     }
 
     /// Streams the object into `out` in ranged reads of at most `chunk` bytes, each with its own timeout budget.

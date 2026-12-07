@@ -144,6 +144,18 @@ impl Bucket for S3Bucket {
             .delete_object(&self.client.key(key))
             .map_err(map)
     }
+    fn delete_many(&self, keys: &[String]) -> BucketResult<Vec<BucketResult<()>>> {
+        let full: Vec<String> = keys.iter().map(|key| self.client.key(key)).collect();
+        self.client
+            .delete_objects(&full)
+            .map(|results| {
+                results
+                    .into_iter()
+                    .map(|result| result.map_err(map))
+                    .collect()
+            })
+            .map_err(map)
+    }
     fn list(&self, prefix: &str) -> BucketResult<Vec<String>> {
         let full = self.client.key(prefix);
         let mut keys = Vec::new();
