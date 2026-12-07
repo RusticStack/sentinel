@@ -1,8 +1,8 @@
 # Latency budgets
 
-The [plan's latency budgets](../plan.md#12-performance-targets-and-evidence), measured end to end on the reference host through a real controller, a real worker and real git pushes. These are historical distributions with their sample counts, not a fastest run. The 2026-10-22 results predate migration 54 and the current runtime-selection implementation; B03/B03a/B03b are reopened for current-tree verification and this page must not be read as a current-build pass. Record: [`bench/b03-latency.jsonl`](../bench/b03-latency.jsonl), taken 2026-09-29; [`bench/b03-before-fixes.jsonl`](../bench/b03-before-fixes.jsonl) is the same run on the binary before the two fixes described [below](#before-and-after-the-two-fixes).
+The [plan's latency budgets](../plan.md#12-performance-targets-and-evidence), measured end to end on the reference host through a real controller, a real worker and real git pushes. These are historical distributions with their sample counts, not a fastest run. The 2026-12-07 current-tree re-measurement is [`bench/b03-rerun-3.jsonl`](../bench/b03-rerun-3.jsonl). The older record: [`bench/b03-latency.jsonl`](../bench/b03-latency.jsonl), taken 2026-09-29; [`bench/b03-before-fixes.jsonl`](../bench/b03-before-fixes.jsonl) is the same run on the binary before the two fixes described [below](#before-and-after-the-two-fixes).
 
-**Provenance.** Both records carry no build commit, dirty flag or host block, because the harness did not stamp them; the only attribution is the commit that added each file and the host named in the text. `b03-latency.py` now requires `--source` (the checkout the deployed binary was built from) and puts that commit, its dirty flag, the binary's SHA-256 and a host block (kernel, CPU model, memory, governor) into every record. The [re-measurement of 2026-10-22](#re-measured-2026-10-22-every-budget-met) is stamped.
+**Provenance.** Both records carry no build commit, dirty flag or host block, because the harness did not stamp them; the only attribution is the commit that added each file and the host named in the text. `b03-latency.py` now requires `--source` (the checkout the deployed binary was built from) and puts that commit, its dirty flag, the binary's SHA-256 and a host block (kernel, CPU model, memory, governor) into every record. The [current-tree re-measurement](#re-measured-2026-12-07-every-budget-met-on-the-current-tree) is stamped.
 
 ## Method
 
@@ -27,24 +27,24 @@ The [plan's latency budgets](../plan.md#12-performance-targets-and-evidence), me
 | Cache preparation | a fixed fixture of 1,000 files of 64 KiB (64 MiB) in a `dependencies` cache: `lookup + lock_wait + clone` of each hit, seed run excluded |
 | Indexed failure query | a step writes 100 MiB of output and then a Go test failure as `go test -json`; `GET /attempts/{id}/failure` 50 times on each of 3 runs |
 
-## Re-measured 2026-10-22: every budget met
+## Re-measured 2026-12-07: every budget met on the current tree
 
-Two runs on the reference host with the current harness (every record stamped with its build commit, dirty flag, binary SHA-256 and host block): [`bench/b03-rerun.jsonl`](../bench/b03-rerun.jsonl) on `1b1a0eb` (the B03b log wake and the blocking accept), and [`bench/b03-rerun-2.jsonl`](../bench/b03-rerun-2.jsonl) on `df93bf0`, which adds the pushed cancel (worker protocol 11) and the default failure view bounded as a whole. Host load at the start and end of each run, and the push→ready figures, are in [`bench/b03a-summary.jsonl`](../bench/b03a-summary.jsonl); CPU pressure (avg60) was under 2 % before every sample. The table is the second run.
+The current-tree run is [`bench/b03-rerun-3.jsonl`](../bench/b03-rerun-3.jsonl), measured on quiet `reference-host` at `fe6bdea` (`dirty: false`, release build, pinned image resident, CPU pressure avg60 below 2 % before every sample; maximum 1.99 %). The earlier stamped runs are [`bench/b03-rerun.jsonl`](../bench/b03-rerun.jsonl) and [`bench/b03-rerun-2.jsonl`](../bench/b03-rerun-2.jsonl); host load and push→ready figures for those runs are in [`bench/b03a-summary.jsonl`](../bench/b03a-summary.jsonl).
 
 | Budget | n | p50 | p95 | p99 | max | Target | Met |
 |---|---|---|---|---|---|---|---|
-| Durable webhook ACK | 200 | 5.4 ms | 8.6 ms | 14.4 ms | 18.0 ms | p95 < 250 ms | yes |
-| Push → ready (intake POST to `queued_ms`) | 200 | 152 ms | 198 ms | 208 ms | 238 ms | p95 < 250 ms (new) | yes |
-| Ready → offer | 200 | 6 ms | 9 ms | 11 ms | 12 ms | p95 < 100 ms, p99 < 250 ms | yes |
-| Offer → ack | 200 | 4 ms | 7 ms | 10 ms | 12 ms | p95 < 100 ms | yes |
-| Ready → first user process | 200 | 555 ms | 664 ms | 705 ms | 729 ms | p95 < 2 s, p99 < 5 s | yes |
-| Push → first user process | 200 | 706 ms | 846 ms | 904 ms | 967 ms | p95 < 1 s (new) | yes |
-| Log capture → visible | 1,000 lines, 10 runs | 3.3 ms | 5.6 ms | 9.0 ms | 21.1 ms | p95 < 250 ms | yes |
-| Cache preparation, 64 MiB / 1,000 files, copy (ext4, no reflink) | 30 | 50.6 ms | 58.4 ms | 59.3 ms | 59.3 ms | p95 < 500 ms | yes |
-| Indexed failure query, 100 MiB log | 150 | 30.8 ms | 41.4 ms | 42.9 ms | 46.2 ms | p95 < 200 ms, ≤ 8 KiB | yes; every body ≤ 8,192 bytes and every one found the failing test |
-| Cancel → termination | 30 | 1.33 s | 1.37 s | 1.38 s | 1.38 s | p95 < 2 s, excluding grace | yes |
+| Durable webhook ACK | 200 | 5.4 ms | 8.4 ms | 10.3 ms | 25.0 ms | p95 < 250 ms | yes |
+| Push → ready (intake POST to `queued_ms`) | 200 | 173 ms | 246 ms | 265 ms | 292 ms | p95 < 250 ms (new) | yes |
+| Ready → offer | 200 | 6 ms | 9 ms | 12 ms | 19 ms | p95 < 100 ms, p99 < 250 ms | yes |
+| Offer → ack | 200 | 4 ms | 7 ms | 9 ms | 11 ms | p95 < 100 ms | yes |
+| Ready → first user process | 200 | 611 ms | 756 ms | 823 ms | 854 ms | p95 < 2 s, p99 < 5 s | yes |
+| Push → first user process | 200 | 787 ms | 992 ms | 1,083 ms | 1,109 ms | p95 < 1 s (new) | yes |
+| Log capture → visible | 1,000 lines, 10 runs | 3.9 ms | 6.0 ms | 8.9 ms | 24.9 ms | p95 < 250 ms | yes |
+| Cache preparation, 64 MiB / 1,000 files, copy (ext4, no reflink) | 30 | 52.8 ms | 58.9 ms | 79.4 ms | 79.4 ms | p95 < 500 ms | yes |
+| Indexed failure query, 100 MiB log | 150 | 24.0 ms | 31.6 ms | 35.5 ms | 35.6 ms | p95 < 200 ms, ≤ 8 KiB | yes; every body ≤ 8,192 bytes and every one found the failing test |
+| Cancel → termination | 30 | 1.37 s | 1.41 s | 1.42 s | 1.42 s | p95 < 2 s, excluding grace | yes |
 
-The first run (`1b1a0eb`, before the cancel push) agrees on every figure but cancel (3.0–3.5 s, heartbeat-bound) and failure size (10.2 KiB): push → ready p95 201 ms, push → first process p95 884 ms, failure query p95 about 41 ms. The two push budgets were chosen from these two runs: about 20 % above the worse p95 of the two, on a probe repository whose pipeline resolves through one partial fetch. A repository with a larger tree pays its own resolution time; the [pilot runs](benchmark-contracts.md) report it per lane.
+Push → first p95 is 992 ms against the 1 s budget, a margin of only 8 ms on this probe; the budget is met as measured, but this is the figure to watch when the pipeline-resolution cost changes. The 2026-10-22 runs remain useful as comparison points: push → ready p95 was then 198–201 ms and push → first p95 846–884 ms.
 
 **What changed and why.**
 
