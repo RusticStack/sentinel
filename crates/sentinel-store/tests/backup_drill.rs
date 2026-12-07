@@ -3,7 +3,7 @@
 use std::{
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -201,7 +201,7 @@ fn drill() {
         for seq in 1..=LOG_FRAMES {
             let mut text = line.clone();
             text.push(b'\n');
-            logs.append(
+            logs.append_deferred(
                 run,
                 offer.job,
                 offer.attempt,
@@ -217,17 +217,62 @@ fn drill() {
         logs.finish(run, offer.job, offer.attempt, LOG_FRAMES, &[])
             .unwrap();
     }
-    for i in 0..big + SMALL {
-        let body = bytes(u64::from(i) + 1, if i < big { 1 << 20 } else { 4 << 10 });
-        let staged = objects
-            .stage(tenant, body.as_slice(), u64::MAX, Expect::default())
-            .unwrap();
+    // The fixture's object payloads are immutable once written, so stage them beside one another and commit
+    // the rows in bounded batches. The drill measures backup and restore, not the one-object-at-a-time setup cost.
+    let setup_started = Instant::now();
+    let total = usize::try_from(big + SMALL).unwrap();
+    let workers = total
+        .min(8)
+        .min(
+            std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1),
+        )
+        .max(1);
+    let next = AtomicUsize::new(0);
+    let mut indexed = Vec::new();
+    std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for _ in 0..workers {
+            handles.push(scope.spawn(|| {
+                let mut local = Vec::new();
+                loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    if i >= total {
+                        break;
+                    }
+                    let body = bytes(
+                        i as u64 + 1,
+                        if (i as u32) < big { 1 << 20 } else { 4 << 10 },
+                    );
+                    let staged = objects
+                        .stage(tenant, body.as_slice(), u64::MAX, Expect::default())
+                        .unwrap();
+                    local.push((i, staged));
+                }
+                local
+            }));
+        }
+        for handle in handles {
+            indexed.extend(handle.join().unwrap());
+        }
+    });
+    indexed.sort_by_key(|(i, _)| *i);
+    let mut staged: Vec<_> = indexed.into_iter().map(|(_, staged)| staged).collect();
+    while !staged.is_empty() {
+        let chunk: Vec<_> = staged.drain(..staged.len().min(512)).collect();
         let o = Arc::clone(&objects);
         store
             .writer()
-            .write(move |tx| o.commit(tx, &staged))
+            .write(move |tx| {
+                for staged in chunk {
+                    o.commit(tx, &staged)?;
+                }
+                Ok(())
+            })
             .unwrap();
     }
+    let setup_ms = setup_started.elapsed().as_millis();
     std::thread::sleep(std::time::Duration::from_secs(5));
     let metadata_bytes = store.metadata_bytes();
 
@@ -293,6 +338,7 @@ fn drill() {
                 "metadata_mib": mib(metadata_bytes),
                 "snapshot_mib": mib(full.metadata_bytes),
             },
+            "setup_ms": setup_ms,
             "full_backup_ms": full_ms,
             "full_maintenance_blocked_ms": full_maintenance_blocked_ms,
             "incremental_backup_ms": incremental_ms,
