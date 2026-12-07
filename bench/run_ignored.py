@@ -60,7 +60,7 @@ def main(argv):
     if list_only:
         r = cargo(src, package, target, ["--list", "--ignored", "--format", "terse"], env)
         sys.stderr.write(r.stderr[-4000:])
-        listed = [line.split(":")[0] for line in r.stdout.splitlines() if line.endswith(": test")]
+        listed = [line.rsplit(":", 1)[0] for line in r.stdout.splitlines() if line.endswith(": test")]
         if r.returncode != 0:
             return r.returncode
         if listed.count(test) != 1:
