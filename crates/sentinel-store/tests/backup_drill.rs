@@ -1,6 +1,12 @@
 //! Ignored by default: run on the verification VPS with SENTINEL_DRILL_DIR on the disk under test.
 
-use std::{sync::Arc, time::Instant};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
 
 use sentinel_auth::secret::Secret;
 use sentinel_core::{
@@ -43,6 +49,37 @@ fn bytes(seed: u64, len: usize) -> Vec<u8> {
 
 fn mib(bytes: u64) -> f64 {
     (bytes as f64 / (1u64 << 20) as f64 * 10.0).round() / 10.0
+}
+
+fn maintenance_probe(objects: &Arc<Objects>) -> (Arc<AtomicBool>, std::thread::JoinHandle<u128>) {
+    let stop = Arc::new(AtomicBool::new(false));
+    let objects = Arc::clone(objects);
+    let stopped = Arc::clone(&stop);
+    let probe = std::thread::spawn(move || {
+        let mut blocked_since: Option<Instant> = None;
+        let mut blocked = 0u128;
+        while !stopped.load(Ordering::Relaxed) {
+            if let Some(guard) = objects.try_maintenance() {
+                drop(guard);
+                if let Some(start) = blocked_since.take() {
+                    blocked += start.elapsed().as_nanos();
+                }
+            } else if blocked_since.is_none() {
+                blocked_since = Some(Instant::now());
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        if let Some(start) = blocked_since.take() {
+            blocked += start.elapsed().as_nanos();
+        }
+        blocked
+    });
+    (stop, probe)
+}
+
+fn probe_ms(stop: Arc<AtomicBool>, probe: std::thread::JoinHandle<u128>) -> u128 {
+    stop.store(true, Ordering::Relaxed);
+    probe.join().unwrap() / 1_000_000
 }
 
 #[test]
@@ -195,13 +232,17 @@ fn drill() {
     let metadata_bytes = store.metadata_bytes();
 
     let target = temp.path().join("backups");
+    let (stop, probe) = maintenance_probe(&objects);
     let t = Instant::now();
     let full = backup::create(&store, &objects, &data, &target, "drill").unwrap();
     let full_ms = t.elapsed().as_millis();
+    let full_maintenance_blocked_ms = probe_ms(stop, probe);
     std::thread::sleep(std::time::Duration::from_millis(1_100));
+    let (stop, probe) = maintenance_probe(&objects);
     let t = Instant::now();
     let incremental = backup::create(&store, &objects, &data, &target, "drill").unwrap();
     let incremental_ms = t.elapsed().as_millis();
+    let incremental_maintenance_blocked_ms = probe_ms(stop, probe);
     let t = Instant::now();
     let check = backup::verify(&target, &full.id).unwrap();
     let verify_ms = t.elapsed().as_millis();
@@ -222,6 +263,13 @@ fn drill() {
     );
     assert_eq!(report.objects, u64::from(big + SMALL));
     assert!(report.log_files >= u64::from(LOGS) * 2);
+
+    // Keep only the incremental backup. Even when no shared object becomes collectable, prune must walk the kept
+    // snapshot's object, manifest and log sets once; this times that maintenance pass on the full-scale dataset.
+    let t = Instant::now();
+    let pruned = backup::prune(&target, 1).unwrap();
+    let prune_ms = t.elapsed().as_millis();
+    assert_eq!(pruned.backups.len(), 1, "{pruned:?}");
 
     // The restore is an I/O-bound copy, so its rate per GiB carries over to the objective's size.
     let gib = (u64::from(big) * (1 << 20) + u64::from(SMALL) * (4 << 10) + full.log_bytes_copied)
@@ -246,9 +294,12 @@ fn drill() {
                 "snapshot_mib": mib(full.metadata_bytes),
             },
             "full_backup_ms": full_ms,
+            "full_maintenance_blocked_ms": full_maintenance_blocked_ms,
             "incremental_backup_ms": incremental_ms,
+            "incremental_maintenance_blocked_ms": incremental_maintenance_blocked_ms,
             "incremental_objects_copied": incremental.objects_copied,
             "verify_ms": verify_ms,
+            "prune_ms": prune_ms,
             "restore_copy_ms": restore_ms,
             "restore_open_and_recover_ms": open_ms,
             "restore_total_ms": restore_ms + open_ms,
