@@ -64,9 +64,10 @@ def build(tree, name, test):
 
 
 def run_test(tree, name, test):
-    cmd = cargo_command(test) + [test["filter"], "--", "--nocapture"]
+    cmd = cargo_command(test) + [test["filter"], "--"]
     if test["ignored"]:
-        cmd.insert(-2, "--ignored")
+        cmd.append("--ignored")
+    cmd.append("--nocapture")
     start = time.monotonic_ns()
     done = subprocess.run(cmd, cwd=tree, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     wall_ns = time.monotonic_ns() - start
