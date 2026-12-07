@@ -123,11 +123,11 @@ Read the bundle before sending it: worker names are whatever the operator chose.
 
 | Process | Resident memory (max over the window) | CPU (share of one core) | Target |
 |---|---|---|---|
-| Controller | 21.2 MiB | 0.48 % | < 150 MiB |
-| Worker (executor ready) | 15.9 MiB | 0.02 % | < 75 MiB |
-| Both | 37.1 MiB | 0.50 % | < 1 % of a core |
+| Controller | 23.3 MiB | 0.45 % | < 150 MiB |
+| Worker (executor ready) | 13.9 MiB | 0.02 % | < 75 MiB |
+| Both | 37.2 MiB | 0.47 % | < 1 % of a core |
 
-Measured on 2026-09-28 on the verification VPS (AMD EPYC 9645, 12 vCPU, Ubuntu 26.04, kernel 7.0), release build, 600 s window. At the end, `/ready` answered ready with nothing degraded, and each process's metrics showed the other connected.
+The current-tree record is the stamped second line of `bench/r06-idle.jsonl`, measured on 2026-12-07 on `reference-host` (AMD EPYC 9645, 12 vCPU, kernel 7.0), release build at `1175f2d`, 600.8 s window. The stamp's dirty bit is true because the harness wrote its record into the tracked output file in the measurement checkout; the measured binary was built before that output existed. At the end, `/ready` answered ready with nothing degraded, and each process's metrics showed the other connected. The first line is the unstamped 2026-09-28 development measurement kept as history.
 
 ## Verification
 
