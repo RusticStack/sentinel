@@ -1,0 +1,26 @@
+{
+  "format": "sentinel.bench-micro-contract/1",
+  "id": "tailcat-handoff",
+  "revision": 1,
+  "harness": {
+    "script": "bench/tailcat-handoff.sh",
+    "build": "cargo test --release --locked -p sentinel-link --test tailcat_live --no-run"
+  },
+  "run": {
+    "args": ["sentinel-link", "tailcat_live", "an_allow_list_change_hands_tunnelled_sessions_to_the_new_helper"],
+    "smoke_args": ["--list-only", "sentinel-link", "tailcat_live", "an_allow_list_change_hands_tunnelled_sessions_to_the_new_helper"]
+  },
+  "ordering": {
+    "scheme": "single",
+    "seed": null
+  },
+  "quiet_start": {
+    "max_cpu_pressure_avg60": 5.0
+  },
+  "record": {
+    "schema": "sentinel-bench/ignored-test/1",
+    "out": "bench/tailcat-handoff.jsonl",
+    "from_stdout": true
+  },
+  "notes": "The live hand-off measurement against a pinned tailcat build (SENTINEL_TAILCAT_LIVE) and rootful Podman. bench/tailcat-handoff.sh bounds the default soak counts for a contract run; the test keeps its larger defaults outside the contract. A host without the prerequisites skips, which the runner reports as pending."
+}

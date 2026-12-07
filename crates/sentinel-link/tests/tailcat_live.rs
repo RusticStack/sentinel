@@ -431,6 +431,15 @@ fn the_helper_carries_the_link_port_and_reports_telemetry() {
     });
     assert_eq!(echo(port, b"after-restart"), b"after-restart");
 
+    let report = serde_json::json!({
+        "test": "sentinel-link/tests/tailcat_live.rs::helper",
+        "probe_path": format!("{:?}", measured.path),
+        "probe_rtt_ns": duration_ns(rtt),
+        "helper_restarts": forward.telemetry().restarts,
+        "echo_bytes": b"after-restart".len(),
+    });
+    println!("{report}");
+
     forward.shutdown();
     assert!(forward.telemetry().pid.is_none());
     server.stop();
@@ -1138,6 +1147,48 @@ fn an_allow_list_change_hands_tunnelled_sessions_to_the_new_helper() {
             );
         }
     }
+
+    let report = serde_json::json!({
+        "test": "sentinel-link/tests/tailcat_live.rs::handoff",
+        "handoff_bound_ns": duration_ns(HANDOFF_BOUND),
+        "handoff_resend_bound_ns": duration_ns(HANDOFF_RESEND_BOUND),
+        "session_settle_ns": duration_ns(tailcat::SESSION_SETTLE),
+        "results": results.iter().map(|(relay, kind, rounds)| {
+            let outages = rounds.iter().map(|round| duration_ns(round.outage)).collect::<Vec<_>>();
+            let losses = rounds.iter().filter_map(|round| round.lost.map(duration_ns)).collect::<Vec<_>>();
+            let waits = rounds.iter().filter_map(|round| round.handed.map(|handed| duration_ns(handed.waited))).collect::<Vec<_>>();
+            serde_json::json!({
+                "path": if *relay { "relay" } else { "direct" },
+                "kind": format!("{kind:?}"),
+                "changes": rounds.len(),
+                "outage_ns": distribution(outages),
+                "close_notice_ns": distribution(losses),
+                "handoff_wait_ns": distribution(waits),
+                "rounds": rounds.iter().map(|round| serde_json::json!({
+                    "outage_ns": duration_ns(round.outage),
+                    "close_notice_ns": round.lost.map(duration_ns),
+                    "handoff": round.handed.map(|handed| serde_json::json!({
+                        "tunnelled": handed.tunnelled,
+                        "closed": handed.closed,
+                        "arrivals": handed.arrivals,
+                        "ended": handed.ended,
+                        "waited_ns": duration_ns(handed.waited),
+                    })),
+                })).collect::<Vec<_>>(),
+            })
+        }).collect::<Vec<_>>(),
+        "removal": {
+            "handoff": {
+                "tunnelled": handed.tunnelled,
+                "closed": handed.closed,
+                "arrivals": handed.arrivals,
+                "ended": handed.ended,
+                "waited_ns": duration_ns(handed.waited),
+            },
+            "close_notice_ns": lost.map(|at| at - removed),
+        },
+    });
+    println!("{report}");
 }
 
 const HANDOFF_NOTICED: Duration = Duration::from_millis(500);
@@ -1199,6 +1250,25 @@ struct Round {
         Duration,
     )>,
     trail: Vec<String>,
+}
+
+fn duration_ns(duration: Duration) -> u64 {
+    duration.as_nanos().min(u64::MAX as u128) as u64
+}
+
+fn distribution(mut values: Vec<u64>) -> serde_json::Value {
+    if values.is_empty() {
+        return serde_json::Value::Null;
+    }
+    values.sort_unstable();
+    let rank = |p: f64| values[((p * values.len() as f64).ceil() as usize).max(1) - 1];
+    serde_json::json!({
+        "count": values.len(),
+        "min_ns": values[0],
+        "median_ns": rank(0.5),
+        "p95_ns": rank(0.95),
+        "max_ns": values[values.len() - 1],
+    })
 }
 
 struct ParkedNetns {
