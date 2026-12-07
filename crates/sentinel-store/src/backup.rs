@@ -121,6 +121,25 @@ fn copy_file_into(
     root: &Path,
     dirty: &mut BTreeSet<PathBuf>,
 ) -> Result<(Digest, u64)> {
+    copy_file_into_mode(src, dst, root, dirty, true)
+}
+
+fn copy_file_into_bulk(
+    src: &Path,
+    dst: &Path,
+    root: &Path,
+    dirty: &mut BTreeSet<PathBuf>,
+) -> Result<(Digest, u64)> {
+    copy_file_into_mode(src, dst, root, dirty, !cfg!(target_os = "linux"))
+}
+
+fn copy_file_into_mode(
+    src: &Path,
+    dst: &Path,
+    root: &Path,
+    dirty: &mut BTreeSet<PathBuf>,
+    sync_file: bool,
+) -> Result<(Digest, u64)> {
     let mut input = File::open(src).map_err(|e| io(&src.display().to_string(), e))?;
     if let Some(parent) = dst.parent() {
         private_dir_all(parent)?;
@@ -144,7 +163,9 @@ fn copy_file_into(
         out.write_all(&buf[..n])?;
         len += n as u64;
     }
-    out.sync_data()?;
+    if sync_file {
+        out.sync_data()?;
+    }
     drop(out);
     fs::rename(&tmp, dst)?;
     Ok((Digest::from_bytes(*hasher.finalize().as_bytes()), len))
@@ -754,6 +775,20 @@ pub struct Restored {
     pub data_dir_open_to_others: bool,
 }
 
+/// Flushes one bulk object-copy batch. Linux uses syncfs once for the batch rather than fdatasync once per file;
+/// elsewhere each copy already paid its own fdatasync. A backup or restore only becomes visible after later work that
+/// is itself durable, and a failed batch is never trusted, so the batch flush is the durability point the copies need.
+#[cfg(target_os = "linux")]
+fn sync_object_batch(root: &Path) -> Result<()> {
+    let dir = File::open(root)?;
+    rustix::fs::syncfs(&dir).map_err(|e| io("syncfs object batch", e.into()))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn sync_object_batch(_root: &Path) -> Result<()> {
+    Ok(())
+}
+
 #[derive(Default)]
 struct BackupObjectTotals {
     objects: u64,
@@ -815,8 +850,12 @@ fn backup_objects_parallel(
                     if length_matches {
                         local.recopied += 1;
                     }
-                    let copied =
-                        copy_file_into(&data_dir.join(&row.rel), &dst, target, &mut local.dirty);
+                    let copied = copy_file_into_bulk(
+                        &data_dir.join(&row.rel),
+                        &dst,
+                        target,
+                        &mut local.dirty,
+                    );
                     let (got, len) = match copied {
                         Ok(copied) => copied,
                         Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -870,6 +909,7 @@ fn backup_objects_parallel(
         if let Some(e) = first_error {
             return Err(e);
         }
+        sync_object_batch(target)?;
         total.corrupt.sort();
         total.missing.sort();
         Ok(total)
@@ -929,8 +969,12 @@ fn restore_objects_parallel(
                         local.unavailable.push(shown);
                         continue;
                     }
-                    let copied =
-                        copy_file_into(&src, &data_dir.join(&row.rel), data_dir, &mut local.dirty);
+                    let copied = copy_file_into_bulk(
+                        &src,
+                        &data_dir.join(&row.rel),
+                        data_dir,
+                        &mut local.dirty,
+                    );
                     match copied {
                         Ok((digest, len)) if digest == row.digest && len == row.len => {
                             local.objects += 1;
@@ -975,6 +1019,7 @@ fn restore_objects_parallel(
         if let Some(e) = first_error {
             return Err(e);
         }
+        sync_object_batch(data_dir)?;
         total.unavailable.sort();
         Ok(total)
     })
