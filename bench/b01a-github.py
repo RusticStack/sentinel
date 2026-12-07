@@ -11,7 +11,8 @@ allocation, on the CPUs the contract gives the baseline. `sample` brings them
 online only while it holds the baseline lock there (GH_DIR/sentinel-run-gh.sh) and
 takes them down after the last run. SENTINEL_GH_DIR is that operator-created
 directory (there is no default: /srv/sentinel is the production tree); its wrapper takes the host's
-shared benchmark lock with flock -o. SENTINEL_SSH_CONFIG is an optional ssh config file (from Git Bash,
+shared benchmark lock in the non-inheriting form docs/benchmarking.md describes.
+SENTINEL_SSH_CONFIG is an optional ssh config file (from Git Bash,
 export MSYS2_ENV_CONV_EXCL=SENTINEL_GH_DIR, or it arrives as a Windows path).
 CLONE is a local clone of the fork; samples commit in a worktree of it pinned to
 sentinel-bench/b01a, never on what CLONE has checked out, and only the lane's own
