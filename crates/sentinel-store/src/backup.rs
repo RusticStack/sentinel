@@ -230,15 +230,6 @@ fn each_object_row(
     Ok(())
 }
 
-fn object_rows(snapshot: &Connection) -> Result<Vec<ObjectRow>> {
-    let mut out = Vec::new();
-    each_object_row(snapshot, |row| {
-        out.push(row);
-        Ok(())
-    })?;
-    Ok(out)
-}
-
 fn each_manifest_row(
     snapshot: &Connection,
     mut row: impl FnMut(PathBuf, Digest) -> Result<()>,
@@ -720,10 +711,10 @@ pub fn verify(target: &Path, id: &str) -> Result<Verification> {
         // Its rows cannot be trusted to name the files to check.
         return Ok(out);
     }
-    for row in object_rows(&snapshot)? {
+    each_object_row(&snapshot, |row| {
         if row.remote_only {
             out.objects_remote += 1;
-            continue;
+            return Ok(());
         }
         out.objects_checked += 1;
         match hash_file(&target.join(&row.rel)) {
@@ -731,15 +722,17 @@ pub fn verify(target: &Path, id: &str) -> Result<Verification> {
             Ok(_) => out.corrupt.push(row.rel.display().to_string()),
             Err(_) => out.missing.push(row.rel.display().to_string()),
         }
-    }
-    for (rel, want) in manifest_rows(&snapshot)? {
+        Ok(())
+    })?;
+    each_manifest_row(&snapshot, |rel, want| {
         out.manifests_checked += 1;
         match hash_file(&target.join(&rel)) {
             Ok((d, _)) if d == want => {}
             Ok(_) => out.corrupt.push(rel.display().to_string()),
             Err(_) => out.missing.push(rel.display().to_string()),
         }
-    }
+        Ok(())
+    })?;
     for (name, want) in config_sums(&manifest) {
         out.config_checked += 1;
         let shown = format!("{CONFIG_DIR}/{name}");
@@ -823,24 +816,25 @@ pub fn restore(target: &Path, id: &str, data_dir: &Path, key: Option<&Path>) -> 
         .flat_map(|list| manifest["objects"][list].as_array().into_iter().flatten())
         .filter_map(Value::as_str)
         .collect();
-    for row in object_rows(&snapshot)? {
+    each_object_row(&snapshot, |row| {
         if row.remote_only {
             out.objects_remote += 1;
-            continue;
+            return Ok(());
         }
         let src = target.join(&row.rel);
         let shown = row.rel.display().to_string();
         if acknowledged.contains(shown.as_str()) && !src.exists() {
             out.objects_unavailable.push(shown);
-            continue;
+            return Ok(());
         }
         let (d, len) = copy_file_into(&src, &data_dir.join(&row.rel), data_dir, &mut dirty)?;
         if d != row.digest || len != row.len {
             return Err(Error::Corrupt("backup object content"));
         }
         out.objects += 1;
-    }
-    for (rel, want) in manifest_rows(&snapshot)? {
+        Ok(())
+    })?;
+    each_manifest_row(&snapshot, |rel, want| {
         let (d, _) = copy_file_into(
             &target.join(&rel),
             &data_dir.join(&rel),
@@ -851,7 +845,8 @@ pub fn restore(target: &Path, id: &str, data_dir: &Path, key: Option<&Path>) -> 
             return Err(Error::Corrupt("backup manifest content"));
         }
         out.manifests += 1;
-    }
+        Ok(())
+    })?;
     let kept = kept_logs(&snapshot)?;
     drop(snapshot);
     let logs = target.join(crate::logs::LOGS_DIR);
