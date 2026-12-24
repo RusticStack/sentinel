@@ -1,6 +1,12 @@
 //! Ignored by default: run on the verification VPS with SENTINEL_DRILL_DIR on the disk under test.
 
-use std::{sync::Arc, time::Instant};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    time::{Duration, Instant},
+};
 
 use sentinel_auth::secret::Secret;
 use sentinel_core::{
@@ -43,6 +49,37 @@ fn bytes(seed: u64, len: usize) -> Vec<u8> {
 
 fn mib(bytes: u64) -> f64 {
     (bytes as f64 / (1u64 << 20) as f64 * 10.0).round() / 10.0
+}
+
+fn maintenance_probe(objects: &Arc<Objects>) -> (Arc<AtomicBool>, std::thread::JoinHandle<u128>) {
+    let stop = Arc::new(AtomicBool::new(false));
+    let objects = Arc::clone(objects);
+    let stopped = Arc::clone(&stop);
+    let probe = std::thread::spawn(move || {
+        let mut blocked_since: Option<Instant> = None;
+        let mut blocked = 0u128;
+        while !stopped.load(Ordering::Relaxed) {
+            if let Some(guard) = objects.try_maintenance() {
+                drop(guard);
+                if let Some(start) = blocked_since.take() {
+                    blocked += start.elapsed().as_nanos();
+                }
+            } else if blocked_since.is_none() {
+                blocked_since = Some(Instant::now());
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        if let Some(start) = blocked_since.take() {
+            blocked += start.elapsed().as_nanos();
+        }
+        blocked
+    });
+    (stop, probe)
+}
+
+fn probe_ms(stop: Arc<AtomicBool>, probe: std::thread::JoinHandle<u128>) -> u128 {
+    stop.store(true, Ordering::Relaxed);
+    probe.join().unwrap() / 1_000_000
 }
 
 #[test]
@@ -164,7 +201,7 @@ fn drill() {
         for seq in 1..=LOG_FRAMES {
             let mut text = line.clone();
             text.push(b'\n');
-            logs.append(
+            logs.append_deferred(
                 run,
                 offer.job,
                 offer.attempt,
@@ -180,28 +217,77 @@ fn drill() {
         logs.finish(run, offer.job, offer.attempt, LOG_FRAMES, &[])
             .unwrap();
     }
-    for i in 0..big + SMALL {
-        let body = bytes(u64::from(i) + 1, if i < big { 1 << 20 } else { 4 << 10 });
-        let staged = objects
-            .stage(tenant, body.as_slice(), u64::MAX, Expect::default())
-            .unwrap();
+    // The fixture's object payloads are immutable once written, so stage them beside one another and commit
+    // the rows in bounded batches. The drill measures backup and restore, not the one-object-at-a-time setup cost.
+    let setup_started = Instant::now();
+    let total = usize::try_from(big + SMALL).unwrap();
+    let workers = total
+        .min(8)
+        .min(
+            std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1),
+        )
+        .max(1);
+    let next = AtomicUsize::new(0);
+    let mut indexed = Vec::new();
+    std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for _ in 0..workers {
+            handles.push(scope.spawn(|| {
+                let mut local = Vec::new();
+                loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    if i >= total {
+                        break;
+                    }
+                    let body = bytes(
+                        i as u64 + 1,
+                        if (i as u32) < big { 1 << 20 } else { 4 << 10 },
+                    );
+                    let staged = objects
+                        .stage(tenant, body.as_slice(), u64::MAX, Expect::default())
+                        .unwrap();
+                    local.push((i, staged));
+                }
+                local
+            }));
+        }
+        for handle in handles {
+            indexed.extend(handle.join().unwrap());
+        }
+    });
+    indexed.sort_by_key(|(i, _)| *i);
+    let mut staged: Vec<_> = indexed.into_iter().map(|(_, staged)| staged).collect();
+    while !staged.is_empty() {
+        let chunk: Vec<_> = staged.drain(..staged.len().min(512)).collect();
         let o = Arc::clone(&objects);
         store
             .writer()
-            .write(move |tx| o.commit(tx, &staged))
+            .write(move |tx| {
+                for staged in chunk {
+                    o.commit(tx, &staged)?;
+                }
+                Ok(())
+            })
             .unwrap();
     }
+    let setup_ms = setup_started.elapsed().as_millis();
     std::thread::sleep(std::time::Duration::from_secs(5));
     let metadata_bytes = store.metadata_bytes();
 
     let target = temp.path().join("backups");
+    let (stop, probe) = maintenance_probe(&objects);
     let t = Instant::now();
     let full = backup::create(&store, &objects, &data, &target, "drill").unwrap();
     let full_ms = t.elapsed().as_millis();
+    let full_maintenance_blocked_ms = probe_ms(stop, probe);
     std::thread::sleep(std::time::Duration::from_millis(1_100));
+    let (stop, probe) = maintenance_probe(&objects);
     let t = Instant::now();
     let incremental = backup::create(&store, &objects, &data, &target, "drill").unwrap();
     let incremental_ms = t.elapsed().as_millis();
+    let incremental_maintenance_blocked_ms = probe_ms(stop, probe);
     let t = Instant::now();
     let check = backup::verify(&target, &full.id).unwrap();
     let verify_ms = t.elapsed().as_millis();
@@ -222,6 +308,13 @@ fn drill() {
     );
     assert_eq!(report.objects, u64::from(big + SMALL));
     assert!(report.log_files >= u64::from(LOGS) * 2);
+
+    // Keep only the incremental backup. Even when no shared object becomes collectable, prune must walk the kept
+    // snapshot's object, manifest and log sets once; this times that maintenance pass on the full-scale dataset.
+    let t = Instant::now();
+    let pruned = backup::prune(&target, 1).unwrap();
+    let prune_ms = t.elapsed().as_millis();
+    assert_eq!(pruned.backups.len(), 1, "{pruned:?}");
 
     // The restore is an I/O-bound copy, so its rate per GiB carries over to the objective's size.
     let gib = (u64::from(big) * (1 << 20) + u64::from(SMALL) * (4 << 10) + full.log_bytes_copied)
@@ -245,10 +338,14 @@ fn drill() {
                 "metadata_mib": mib(metadata_bytes),
                 "snapshot_mib": mib(full.metadata_bytes),
             },
+            "setup_ms": setup_ms,
             "full_backup_ms": full_ms,
+            "full_maintenance_blocked_ms": full_maintenance_blocked_ms,
             "incremental_backup_ms": incremental_ms,
+            "incremental_maintenance_blocked_ms": incremental_maintenance_blocked_ms,
             "incremental_objects_copied": incremental.objects_copied,
             "verify_ms": verify_ms,
+            "prune_ms": prune_ms,
             "restore_copy_ms": restore_ms,
             "restore_open_and_recover_ms": open_ms,
             "restore_total_ms": restore_ms + open_ms,

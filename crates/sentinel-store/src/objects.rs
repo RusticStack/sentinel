@@ -99,6 +99,21 @@ fn unpin(pins: &mut HashMap<(TenantId, Digest), u64>, key: (TenantId, Digest)) {
     }
 }
 
+/// A counted pin over many objects. Eviction skips every key while the guard lives; dropping it releases the counts in one pass.
+pub struct ObjectPins {
+    pins: Pins,
+    keys: Vec<(TenantId, Digest)>,
+}
+
+impl Drop for ObjectPins {
+    fn drop(&mut self) {
+        let mut pins = lock_pins(&self.pins);
+        for key in self.keys.drain(..) {
+            unpin(&mut pins, key);
+        }
+    }
+}
+
 pub struct Staged {
     tenant: TenantId,
     digest: Digest,
@@ -1557,6 +1572,20 @@ impl Objects {
 
     pub fn reader_active(&self, tenant: TenantId, digest: Digest) -> bool {
         lock_pins(&self.pins).contains_key(&(tenant, digest))
+    }
+
+    /// Pins a set of live objects without opening every file. The caller uses this when it must know the files
+    /// cannot be evicted across a long checksum or copy pass; opening every object would cost a file descriptor each.
+    pub fn pin_objects(&self, keys: Vec<(TenantId, Digest)>) -> ObjectPins {
+        let mut pins = lock_pins(&self.pins);
+        for key in &keys {
+            *pins.entry(*key).or_insert(0) += 1;
+        }
+        drop(pins);
+        ObjectPins {
+            pins: Arc::clone(&self.pins),
+            keys,
+        }
     }
 
     pub fn begin_upload(

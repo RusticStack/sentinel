@@ -9,7 +9,8 @@
 //!
 //! Modes (`--modes`, comma separated, default all three):
 //!
-//! - `reapply`: `retention::reapply_step` over `--rows` released attempts, once per batch size in `--batches`
+//! - `reapply`: `retention::reapply_step` over `--rows` released attempts and as many runner-mode
+//!   artifacts, once per batch size in `--batches`
 //!   (the last one is the whole table: the unbatched case). Each batch is its own writer transaction, so the longest
 //!   step is the longest the single writer is held; the record carries the step count, the total, the longest step
 //!   and the `EXPLAIN QUERY PLAN` text of the two statements for each batch size.
@@ -41,7 +42,7 @@ use sentinel_core::{
 use sentinel_pipeline::{PinnedSource, RunSpec, compile_str};
 use sentinel_protocol::negotiate::{Arch, Capabilities, Negotiated, ProtocolVersion};
 use sentinel_store::{
-    Checkpointed, Durability, Store,
+    Checkpointed, Durability, Store, artifacts,
     auth::{self, Authority, NamespaceKind, provisioning},
     dispatch::{self, Capacity},
     jobs,
@@ -140,7 +141,9 @@ fn parse() -> Result<Args, String> {
     let biggest = args
         .rows
         .max(args.history.iter().copied().max().unwrap_or(0));
-    let estimate = biggest.saturating_mul(ROW_BYTES) as f64 / f64::from(1u32 << 30);
+    // The re-apply fixture carries one artifact row beside every attempt row.
+    let estimate =
+        biggest.saturating_mul(ROW_BYTES).saturating_mul(2) as f64 / f64::from(1u32 << 30);
     if estimate > args.max_gib {
         return Err(format!(
             "{biggest} rows are about {estimate:.2} GiB, above --max-gib {}",
@@ -167,6 +170,7 @@ fn err<E: std::fmt::Debug>(what: &'static str) -> impl FnOnce(E) -> String {
 struct World {
     store: Store,
     tenant: TenantId,
+    repo: RepoId,
     worker: WorkerId,
     /// A released attempt whose log expiry is stamped: the row `grow_history` multiplies.
     template: AttemptId,
@@ -281,6 +285,7 @@ fn world(path: &Path) -> Result<World, String> {
     Ok(World {
         store,
         tenant,
+        repo,
         worker,
         template,
     })
@@ -332,6 +337,83 @@ fn grow_history(w: &World, total: u64) -> Result<(), String> {
         .map_err(err("grow history"))
 }
 
+/// Grows runner-mode artifacts to `total` rows. One real insert establishes every trigger-owned column,
+/// then the row is copied like the attempt history; `github_job_id` advances so the runner-mode unique
+/// index sees distinct artifacts. Re-application scans and updates these rows whether or not their
+/// retention value changes, so repeated rounds need no reset.
+fn grow_artifacts(w: &World, total: u64) -> Result<(), String> {
+    let (tenant, repo) = (w.tenant, w.repo);
+    w.store
+        .writer()
+        .write(move |tx| {
+            let have: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM artifacts WHERE tenant_id = ?1 AND repo_id = ?2",
+                rusqlite::params![tenant.as_bytes().as_slice(), repo.as_bytes().as_slice()],
+                |r| r.get(0),
+            )?;
+            if have == 0 {
+                let charge = artifacts::charge(tx, None, 1)?;
+                artifacts::record_runner(
+                    tx,
+                    tenant,
+                    repo,
+                    1,
+                    1,
+                    "artifact",
+                    &charge,
+                    1,
+                    1,
+                    1,
+                    UnixMillis(NOW.0 + 86_400_000),
+                    NOW,
+                )?;
+            }
+            let have: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM artifacts WHERE tenant_id = ?1 AND repo_id = ?2",
+                rusqlite::params![tenant.as_bytes().as_slice(), repo.as_bytes().as_slice()],
+                |r| r.get(0),
+            )?;
+            let need = i64::try_from(total).unwrap_or(i64::MAX) - have;
+            if need <= 0 {
+                return Ok(());
+            }
+            let columns: Vec<String> = tx
+                .prepare("SELECT name FROM pragma_table_info('artifacts')")?
+                .query_map([], |r| r.get(0))?
+                .collect::<Result<_, _>>()?;
+            let target = columns
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .join(", ");
+            let source = columns
+                .iter()
+                .map(|c| match c.as_str() {
+                    "id" => "randomblob(16)".to_owned(),
+                    "github_job_id" => format!("a.github_job_id + n.i + {have}"),
+                    other => format!("a.{other}"),
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            tx.execute(
+                &format!(
+                    "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?1)
+                     INSERT INTO artifacts({target})
+                     SELECT {source} FROM (
+                         SELECT * FROM artifacts WHERE tenant_id = ?2 AND repo_id = ?3 LIMIT 1
+                     ) a, n"
+                ),
+                rusqlite::params![
+                    need,
+                    tenant.as_bytes().as_slice(),
+                    repo.as_bytes().as_slice()
+                ],
+            )?;
+            Ok(())
+        })
+        .map_err(err("grow artifacts"))
+}
+
 fn median(sorted: &[u64]) -> u64 {
     sorted[sorted.len() / 2]
 }
@@ -377,6 +459,7 @@ fn plans(conn: &Connection, batch: i64) -> Result<serde_json::Value, String> {
 
 fn reapply(args: &Args, w: &World) -> Result<serde_json::Value, String> {
     grow_history(w, args.rows)?;
+    grow_artifacts(w, args.rows)?;
     let d = Deployment::default();
     let whole = i64::try_from(args.rows).unwrap_or(i64::MAX);
     let mut cases: Vec<i64> = args.batches.clone();
@@ -431,7 +514,7 @@ fn reapply(args: &Args, w: &World) -> Result<serde_json::Value, String> {
     Ok(serde_json::json!({
         "rows": args.rows,
         "phases": ["logs", "artifacts"],
-        "artifact_rows": 0,
+        "artifact_rows": args.rows,
         "order": order_log,
         "results": results,
         "plans_batch_512": plan_text,

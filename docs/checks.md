@@ -245,9 +245,12 @@ settled ones, so their durable identities remain available.
 
 The row's guarded write names the sequence the publisher read. If the desired
 state moved while the request was on the wire, the newer generation stays
-pending and is published next; the older payload is never written over it. The
-check run's numeric handle is recorded **regardless**, so the follow-up is an
-update of the same check run.
+pending and is published next; the older payload is never written over it. A
+handle whose create was not itself completed is still recorded, so the
+follow-up is an update of the same mutable check run. A completed create's
+handle is not attached to the newer generation: GitHub accepts a PATCH against
+a completed check run without reopening it, so that handle is dead for a
+generation that needs the run to become live again.
 
 A create is ambiguous by nature: the request can land while its answer never
 does. The durable answer to that is `create_started_ms`, written **before** the

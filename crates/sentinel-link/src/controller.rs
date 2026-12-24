@@ -2106,7 +2106,7 @@ impl Inner {
 
     /// Runs one maintenance pass; `false` when a backup or the replicator holds the maintenance lock and nothing ran.
     fn storage_pass(&self, now: UnixMillis) -> bool {
-        // A backup holds this for its whole run: nothing it snapshotted may be deleted before it is copied.
+        // A backup holds this while it snapshots and copies unpinned manifests/logs; the objects it names stay pinned after that hold ends.
         let Some(_maintenance) = self.objects.try_maintenance() else {
             return false;
         };
@@ -5877,7 +5877,7 @@ mod tests {
     #[test]
     #[ignore = "ordering cost: cargo test --release -p sentinel-link --lib ranking_cost -- --ignored --nocapture"]
     fn ranking_cost_stays_microseconds_for_a_hundred_and_a_thousand_workers() {
-        for (workers, bound_us) in [(100usize, 2_000u128), (1_000, 20_000)] {
+        for (workers, bound_us) in [(100usize, 40u128), (1_000, 500)] {
             let entries: Vec<(WorkerId, i32, Standing)> = (0..workers)
                 .map(|i| {
                     let n = i as i64;

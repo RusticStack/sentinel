@@ -1,0 +1,29 @@
+{
+  "format": "sentinel.bench-micro-contract/1",
+  "id": "s3-delete-batch",
+  "revision": 1,
+  "harness": {
+    "script": "bench/run-ignored.sh",
+    "build": "cargo test --release --locked -p sentinel-s3 --test delete_batch --no-run"
+  },
+  "run": {
+    "args": ["sentinel-s3", "delete_batch", "delete_batch_cost_compares_single_and_batched"],
+    "smoke_args": ["--list-only", "sentinel-s3", "delete_batch", "delete_batch_cost_compares_single_and_batched"]
+  },
+  "ordering": {
+    "scheme": "shuffle",
+    "seed": {
+      "env": "SENTINEL_S3_DELETE_BATCH_SEED",
+      "recorded_as": "shuffle_seed"
+    }
+  },
+  "quiet_start": {
+    "max_cpu_pressure_avg60": 5.0
+  },
+  "record": {
+    "schema": "sentinel-bench/ignored-test/1",
+    "out": "bench/s3-delete-batch.jsonl",
+    "from_stdout": true
+  },
+  "notes": "Loopback DeleteObjects cost at a controlled per-request latency. SENTINEL_S3_DELETE_BATCH_KEYS, SENTINEL_S3_DELETE_BATCH_ROUNDS and SENTINEL_S3_DELETE_BATCH_LATENCY_MS set size, rounds and latency; the server delay stands in for endpoint round-trip time."
+}

@@ -1,4 +1,5 @@
-//! Objects and manifests are immutable and the maintenance lock is held until the last copy, so no named file can be reclaimed mid-backup.
+//! Objects and manifests are immutable. The object files the snapshot names are pinned before the maintenance lock is released,
+//! so no named file can be reclaimed mid-backup while long checksums and copies run outside that lock.
 //! ```text
 //! <target>/objects/…              committed objects, content-addressed (shared)
 //! <target>/manifests/…            manifest versions, immutable (shared)
@@ -13,6 +14,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{Read, Write},
     path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
 use rusqlite::{Connection, OpenFlags};
@@ -119,6 +121,25 @@ fn copy_file_into(
     root: &Path,
     dirty: &mut BTreeSet<PathBuf>,
 ) -> Result<(Digest, u64)> {
+    copy_file_into_mode(src, dst, root, dirty, true)
+}
+
+fn copy_file_into_bulk(
+    src: &Path,
+    dst: &Path,
+    root: &Path,
+    dirty: &mut BTreeSet<PathBuf>,
+) -> Result<(Digest, u64)> {
+    copy_file_into_mode(src, dst, root, dirty, !cfg!(target_os = "linux"))
+}
+
+fn copy_file_into_mode(
+    src: &Path,
+    dst: &Path,
+    root: &Path,
+    dirty: &mut BTreeSet<PathBuf>,
+    sync_file: bool,
+) -> Result<(Digest, u64)> {
     let mut input = File::open(src).map_err(|e| io(&src.display().to_string(), e))?;
     if let Some(parent) = dst.parent() {
         private_dir_all(parent)?;
@@ -142,7 +163,9 @@ fn copy_file_into(
         out.write_all(&buf[..n])?;
         len += n as u64;
     }
-    out.sync_data()?;
+    if sync_file {
+        out.sync_data()?;
+    }
     drop(out);
     fs::rename(&tmp, dst)?;
     Ok((Digest::from_bytes(*hasher.finalize().as_bytes()), len))
@@ -201,60 +224,82 @@ fn digest(bytes: Vec<u8>) -> Result<Digest> {
 }
 
 struct ObjectRow {
+    tenant: TenantId,
     rel: PathBuf,
     digest: Digest,
     len: u64,
     remote_only: bool,
 }
 
-fn object_rows(snapshot: &Connection) -> Result<Vec<ObjectRow>> {
+fn each_object_row(
+    snapshot: &Connection,
+    mut row: impl FnMut(ObjectRow) -> Result<()>,
+) -> Result<()> {
     let mut stmt =
         snapshot.prepare("SELECT tenant_id, digest, len, evicted_ms IS NOT NULL FROM objects")?;
     let mut rows = stmt.query([])?;
-    let mut out = Vec::new();
-    while let Some(row) = rows.next()? {
-        let t = tenant(row.get(0)?)?;
-        let d = digest(row.get(1)?)?;
-        out.push(ObjectRow {
+    while let Some(found) = rows.next()? {
+        let t = tenant(found.get(0)?)?;
+        let d = digest(found.get(1)?)?;
+        row(ObjectRow {
+            tenant: t,
             rel: object_relpath(t, &d),
             digest: d,
-            len: row.get::<_, i64>(2)?.max(0) as u64,
-            remote_only: row.get(3)?,
-        });
+            len: found.get::<_, i64>(2)?.max(0) as u64,
+            remote_only: found.get(3)?,
+        })?;
     }
-    Ok(out)
+    Ok(())
 }
 
-fn manifest_rows(snapshot: &Connection) -> Result<Vec<(PathBuf, Digest)>> {
+fn each_manifest_row(
+    snapshot: &Connection,
+    mut row: impl FnMut(PathBuf, Digest) -> Result<()>,
+) -> Result<()> {
     let mut stmt =
         snapshot.prepare("SELECT tenant_id, kind, name, version, digest FROM manifests")?;
     let mut rows = stmt.query([])?;
-    let mut out = Vec::new();
-    while let Some(row) = rows.next()? {
-        let t = tenant(row.get(0)?)?;
-        let kind: i64 = row.get(1)?;
-        let name: Vec<u8> = row.get(2)?;
-        let version: i64 = row.get(3)?;
-        out.push((
+    while let Some(found) = rows.next()? {
+        let t = tenant(found.get(0)?)?;
+        let kind: i64 = found.get(1)?;
+        let name: Vec<u8> = found.get(2)?;
+        let version: i64 = found.get(3)?;
+        row(
             manifest_relpath(t, kind as u8, &name, version.max(0) as u64),
-            digest(row.get(4)?)?,
-        ));
+            digest(found.get(4)?)?,
+        )?;
     }
+    Ok(())
+}
+
+fn manifest_rows(snapshot: &Connection) -> Result<Vec<(PathBuf, Digest)>> {
+    let mut out = Vec::new();
+    each_manifest_row(snapshot, |rel, digest| {
+        out.push((rel, digest));
+        Ok(())
+    })?;
     Ok(out)
 }
 
-fn kept_logs(snapshot: &Connection) -> Result<HashSet<AttemptId>> {
+fn each_kept_log(snapshot: &Connection, mut row: impl FnMut(AttemptId)) -> Result<()> {
     let mut stmt = snapshot.prepare("SELECT id FROM attempts WHERE log_expired_ms IS NULL")?;
     let mut rows = stmt.query([])?;
-    let mut out = HashSet::new();
-    while let Some(row) = rows.next()? {
-        let bytes: Vec<u8> = row.get(0)?;
+    while let Some(found) = rows.next()? {
+        let bytes: Vec<u8> = found.get(0)?;
         if let Ok(id) = <[u8; 16]>::try_from(bytes.as_slice())
             && let Ok(id) = AttemptId::from_bytes(id)
         {
-            out.insert(id);
+            row(id);
         }
     }
+    Ok(())
+}
+
+fn kept_logs(snapshot: &Connection) -> Result<HashSet<AttemptId>> {
+    let mut out = HashSet::new();
+    each_kept_log(snapshot, |id| {
+        out.insert(id);
+    })?;
     Ok(out)
 }
 
@@ -325,117 +370,126 @@ pub fn create(
         std::thread::sleep(std::time::Duration::from_millis(1_000));
         id = backup_id(UnixMillis::now());
     }
-    let _maintenance = objects.hold_maintenance();
     let partials_removed = remove_partials(target)?;
     let staging = target.join(format!(".{id}.partial"));
     private_dir_all(&staging)?;
 
+    // Objects the snapshot names are pinned before maintenance is released, so eviction and reclamation cannot
+    // remove them even while their long checksums and copies run. Manifests and logs have no pin set, so their
+    // smaller copies stay inside the maintenance hold.
     let snapshot_path = staging.join(METADATA);
-    store.snapshot_into(&snapshot_path)?;
-    // The staging directory is closed to others already; the file is restricted too in case the backup is ever moved out of it.
-    restrict(&snapshot_path)?;
-    File::open(&snapshot_path)?.sync_all()?;
-    let (metadata_digest, metadata_bytes) = hash_file(&snapshot_path)?;
-    let snapshot = open_snapshot(&snapshot_path)?;
-    let schema: i64 =
-        snapshot.query_row("SELECT MAX(version) FROM schema_migrations", [], |r| {
-            r.get(0)
+    let (snapshot, _pins, mut report, mut dirty, schema, metadata_digest) = {
+        let maintenance = objects.hold_maintenance();
+        store.snapshot_into(&snapshot_path)?;
+        // The staging directory is closed to others already; the file is restricted too in case the backup is ever moved out of it.
+        restrict(&snapshot_path)?;
+        File::open(&snapshot_path)?.sync_all()?;
+        let (metadata_digest, metadata_bytes) = hash_file(&snapshot_path)?;
+        let snapshot = open_snapshot(&snapshot_path)?;
+        let mut keys = Vec::new();
+        each_object_row(&snapshot, |row| {
+            if !row.remote_only {
+                keys.push((row.tenant, row.digest));
+            }
+            Ok(())
         })?;
-    let mut report = Report {
-        id: id.clone(),
-        metadata_bytes,
-        key_ids: crate::reseal::key_ids(&snapshot)?,
-        partials_removed,
-        target_open_to_others: open_to_others(target),
-        ..Report::default()
+        let pins = objects.pin_objects(keys);
+        let schema: i64 =
+            snapshot.query_row("SELECT MAX(version) FROM schema_migrations", [], |r| {
+                r.get(0)
+            })?;
+        let mut report = Report {
+            id: id.clone(),
+            metadata_bytes,
+            key_ids: crate::reseal::key_ids(&snapshot)?,
+            partials_removed,
+            target_open_to_others: open_to_others(target),
+            ..Report::default()
+        };
+        let mut dirty = BTreeSet::new();
+        for (rel, want) in manifest_rows(&snapshot)? {
+            report.manifests += 1;
+            let dst = target.join(&rel);
+            if dst.exists() {
+                if hash_file(&dst).is_ok_and(|(d, _)| d == want) {
+                    continue;
+                }
+                report.manifests_recopied += 1;
+            }
+            let (got, _) = copy_file_into(&data_dir.join(&rel), &dst, target, &mut dirty)?;
+            if got != want {
+                let _ = fs::remove_file(&dst);
+                return Err(Error::Corrupt("manifest content"));
+            }
+            report.manifests_copied += 1;
+        }
+        let logs = data_dir.join(crate::logs::LOGS_DIR);
+        if logs.exists() {
+            let mut stack = vec![logs.clone()];
+            while let Some(dir) = stack.pop() {
+                for entry in fs::read_dir(&dir)?.flatten() {
+                    let path = entry.path();
+                    let Ok(meta) = entry.metadata() else { continue };
+                    if meta.is_dir() {
+                        stack.push(path);
+                        continue;
+                    }
+                    let name = entry.file_name();
+                    if name.to_string_lossy().ends_with(".tmp") {
+                        continue;
+                    }
+                    let rel = path
+                        .strip_prefix(data_dir)
+                        .map_err(|_| Error::Corrupt("log path"))?;
+                    let dst = target.join(rel);
+                    let current = fs::metadata(&dst).ok();
+                    let changed = current.is_none_or(|d| {
+                        d.len() != meta.len() || d.modified().ok() < meta.modified().ok()
+                    });
+                    if !changed {
+                        continue;
+                    }
+                    match copy_file_into(&path, &dst, target, &mut dirty) {
+                        Ok((_, len)) => {
+                            report.log_files_copied += 1;
+                            report.log_bytes_copied += len;
+                        }
+                        Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(e) => return Err(e),
+                    }
+                }
+            }
+        }
+        drop(maintenance);
+        (snapshot, pins, report, dirty, schema, metadata_digest)
     };
 
-    let mut dirty = BTreeSet::new();
-    for row in object_rows(&snapshot)? {
-        report.objects += 1;
-        if row.remote_only {
-            report.objects_remote += 1;
-            continue;
+    // Copy in bounded batches: the row scan streams rather than materializing every object a large tenant has.
+    let mut batch = Vec::with_capacity(4_096);
+    let merge = |copied: BackupObjectTotals, report: &mut Report, dirty: &mut BTreeSet<PathBuf>| {
+        report.objects += copied.objects;
+        report.objects_remote += copied.remote;
+        report.objects_copied += copied.copied;
+        report.object_bytes_copied += copied.bytes_copied;
+        report.objects_recopied += copied.recopied;
+        report.objects_corrupt.extend(copied.corrupt);
+        report.objects_missing.extend(copied.missing);
+        dirty.extend(copied.dirty);
+    };
+    each_object_row(&snapshot, |row| {
+        batch.push(row);
+        if batch.len() == 4_096 {
+            let copied = backup_objects_parallel(std::mem::take(&mut batch), data_dir, target)?;
+            merge(copied, &mut report, &mut dirty);
+            batch = Vec::with_capacity(4_096);
         }
-        let dst = target.join(&row.rel);
-        // A length match proves nothing about rot, so a reused copy is rehashed.
-        if fs::metadata(&dst).is_ok_and(|m| m.len() == row.len) {
-            if hash_file(&dst).is_ok_and(|(d, len)| d == row.digest && len == row.len) {
-                continue;
-            }
-            report.objects_recopied += 1;
-        }
-        let (got, len) = match copy_file_into(&data_dir.join(&row.rel), &dst, target, &mut dirty) {
-            Ok(copied) => copied,
-            Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
-                report.objects_missing.push(row.rel.display().to_string());
-                continue;
-            }
-            Err(e) => return Err(e),
-        };
-        if got != row.digest || len != row.len {
-            let _ = fs::remove_file(&dst);
-            report.objects_corrupt.push(row.rel.display().to_string());
-            continue;
-        }
-        report.objects_copied += 1;
-        report.object_bytes_copied += len;
-    }
-    for (rel, want) in manifest_rows(&snapshot)? {
-        report.manifests += 1;
-        let dst = target.join(&rel);
-        if dst.exists() {
-            if hash_file(&dst).is_ok_and(|(d, _)| d == want) {
-                continue;
-            }
-            report.manifests_recopied += 1;
-        }
-        let (got, _) = copy_file_into(&data_dir.join(&rel), &dst, target, &mut dirty)?;
-        if got != want {
-            let _ = fs::remove_file(&dst);
-            return Err(Error::Corrupt("manifest content"));
-        }
-        report.manifests_copied += 1;
+        Ok(())
+    })?;
+    if !batch.is_empty() {
+        let copied = backup_objects_parallel(batch, data_dir, target)?;
+        merge(copied, &mut report, &mut dirty);
     }
     drop(snapshot);
-
-    let logs = data_dir.join(crate::logs::LOGS_DIR);
-    if logs.exists() {
-        let mut stack = vec![logs.clone()];
-        while let Some(dir) = stack.pop() {
-            for entry in fs::read_dir(&dir)?.flatten() {
-                let path = entry.path();
-                let Ok(meta) = entry.metadata() else { continue };
-                if meta.is_dir() {
-                    stack.push(path);
-                    continue;
-                }
-                let name = entry.file_name();
-                if name.to_string_lossy().ends_with(".tmp") {
-                    continue;
-                }
-                let rel = path
-                    .strip_prefix(data_dir)
-                    .map_err(|_| Error::Corrupt("log path"))?;
-                let dst = target.join(rel);
-                let current = fs::metadata(&dst).ok();
-                let changed = current.is_none_or(|d| {
-                    d.len() != meta.len() || d.modified().ok() < meta.modified().ok()
-                });
-                if !changed {
-                    continue;
-                }
-                match copy_file_into(&path, &dst, target, &mut dirty) {
-                    Ok((_, len)) => {
-                        report.log_files_copied += 1;
-                        report.log_bytes_copied += len;
-                    }
-                    Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(e) => return Err(e),
-                }
-            }
-        }
-    }
 
     sync_dirs(&dirty)?;
 
@@ -476,7 +530,7 @@ pub fn create(
         "schema": schema,
         "started_ms": started.0,
         "took_ms": report.took_ms,
-        "metadata": { "file": METADATA, "bytes": metadata_bytes, "blake3": metadata_digest.to_string() },
+        "metadata": { "file": METADATA, "bytes": report.metadata_bytes, "blake3": metadata_digest.to_string() },
         "objects": {
             "rows": report.objects,
             "remote_only": report.objects_remote,
@@ -673,10 +727,10 @@ pub fn verify(target: &Path, id: &str) -> Result<Verification> {
         // Its rows cannot be trusted to name the files to check.
         return Ok(out);
     }
-    for row in object_rows(&snapshot)? {
+    each_object_row(&snapshot, |row| {
         if row.remote_only {
             out.objects_remote += 1;
-            continue;
+            return Ok(());
         }
         out.objects_checked += 1;
         match hash_file(&target.join(&row.rel)) {
@@ -684,15 +738,17 @@ pub fn verify(target: &Path, id: &str) -> Result<Verification> {
             Ok(_) => out.corrupt.push(row.rel.display().to_string()),
             Err(_) => out.missing.push(row.rel.display().to_string()),
         }
-    }
-    for (rel, want) in manifest_rows(&snapshot)? {
+        Ok(())
+    })?;
+    each_manifest_row(&snapshot, |rel, want| {
         out.manifests_checked += 1;
         match hash_file(&target.join(&rel)) {
             Ok((d, _)) if d == want => {}
             Ok(_) => out.corrupt.push(rel.display().to_string()),
             Err(_) => out.missing.push(rel.display().to_string()),
         }
-    }
+        Ok(())
+    })?;
     for (name, want) in config_sums(&manifest) {
         out.config_checked += 1;
         let shown = format!("{CONFIG_DIR}/{name}");
@@ -717,6 +773,256 @@ pub struct Restored {
     pub objects_unavailable: Vec<String>,
     /// The data directory already existed and group or other accounts can open it: its mode is the operator's to tighten.
     pub data_dir_open_to_others: bool,
+}
+
+/// Flushes one bulk object-copy batch. Linux uses syncfs once for the batch rather than fdatasync once per file;
+/// elsewhere each copy already paid its own fdatasync. A backup or restore only becomes visible after later work that
+/// is itself durable, and a failed batch is never trusted, so the batch flush is the durability point the copies need.
+#[cfg(target_os = "linux")]
+fn sync_object_batch(root: &Path) -> Result<()> {
+    let dir = File::open(root)?;
+    rustix::fs::syncfs(&dir).map_err(|e| io("syncfs object batch", e.into()))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn sync_object_batch(_root: &Path) -> Result<()> {
+    Ok(())
+}
+
+#[derive(Default)]
+struct BackupObjectTotals {
+    objects: u64,
+    remote: u64,
+    copied: u64,
+    bytes_copied: u64,
+    recopied: u64,
+    corrupt: Vec<String>,
+    missing: Vec<String>,
+    dirty: BTreeSet<PathBuf>,
+}
+
+/// Copies one batch of snapshot objects beside one another. The source rows are immutable content-addressed
+/// files and the destination paths are distinct, so bounded workers can overlap the many small-file copies without
+/// changing the byte-for-byte validation each copy performs.
+fn backup_objects_parallel(
+    rows: Vec<ObjectRow>,
+    data_dir: &Path,
+    target: &Path,
+) -> Result<BackupObjectTotals> {
+    if rows.is_empty() {
+        return Ok(BackupObjectTotals::default());
+    }
+    let workers = rows
+        .len()
+        .min(4)
+        .min(
+            std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1),
+        )
+        .max(1);
+    let next = AtomicUsize::new(0);
+    let failed = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for _ in 0..workers {
+            handles.push(scope.spawn(|| {
+                let mut local = BackupObjectTotals::default();
+                loop {
+                    if failed.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let index = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(row) = rows.get(index) else { break };
+                    local.objects += 1;
+                    if row.remote_only {
+                        local.remote += 1;
+                        continue;
+                    }
+                    let dst = target.join(&row.rel);
+                    // A length match proves nothing about rot, so a reused copy is rehashed.
+                    let length_matches = fs::metadata(&dst).is_ok_and(|m| m.len() == row.len);
+                    if length_matches
+                        && hash_file(&dst).is_ok_and(|(d, len)| d == row.digest && len == row.len)
+                    {
+                        continue;
+                    }
+                    if length_matches {
+                        local.recopied += 1;
+                    }
+                    let copied = copy_file_into_bulk(
+                        &data_dir.join(&row.rel),
+                        &dst,
+                        target,
+                        &mut local.dirty,
+                    );
+                    let (got, len) = match copied {
+                        Ok(copied) => copied,
+                        Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+                            local.missing.push(row.rel.display().to_string());
+                            continue;
+                        }
+                        Err(e) => {
+                            failed.store(true, Ordering::Relaxed);
+                            return Err(e);
+                        }
+                    };
+                    if got != row.digest || len != row.len {
+                        let _ = fs::remove_file(&dst);
+                        local.corrupt.push(row.rel.display().to_string());
+                        continue;
+                    }
+                    local.copied += 1;
+                    local.bytes_copied += len;
+                }
+                Ok(local)
+            }));
+        }
+        let mut total = BackupObjectTotals::default();
+        let mut first_error = None;
+        let mut panicked = false;
+        for handle in handles {
+            match handle.join() {
+                Ok(Ok(local)) => {
+                    total.objects += local.objects;
+                    total.remote += local.remote;
+                    total.copied += local.copied;
+                    total.bytes_copied += local.bytes_copied;
+                    total.recopied += local.recopied;
+                    total.corrupt.extend(local.corrupt);
+                    total.missing.extend(local.missing);
+                    total.dirty.extend(local.dirty);
+                }
+                Ok(Err(e)) => {
+                    if first_error.is_none() {
+                        first_error = Some(e);
+                    }
+                }
+                Err(_) => panicked = true,
+            }
+        }
+        if panicked {
+            return Err(Error::Io(std::io::Error::other(
+                "backup copy worker panicked",
+            )));
+        }
+        if let Some(e) = first_error {
+            return Err(e);
+        }
+        sync_object_batch(target)?;
+        total.corrupt.sort();
+        total.missing.sort();
+        Ok(total)
+    })
+}
+
+#[derive(Default)]
+struct RestoreObjectTotals {
+    objects: u64,
+    remote: u64,
+    unavailable: Vec<String>,
+    dirty: BTreeSet<PathBuf>,
+}
+
+/// Copies the snapshot's objects beside one another. A restore is disaster recovery, so the bounded worker set
+/// exists to use the disk rather than to keep one file copy behind the next; object rows are independent and each
+/// worker fsyncs only the files it wrote. Four workers stay below the controller's ordinary cores on small hosts
+/// while enough to overlap the per-file open/copy/fsync/rename cost of many small objects.
+fn restore_objects_parallel(
+    rows: Vec<ObjectRow>,
+    target: &Path,
+    data_dir: &Path,
+    acknowledged: &HashSet<&str>,
+) -> Result<RestoreObjectTotals> {
+    if rows.is_empty() {
+        return Ok(RestoreObjectTotals::default());
+    }
+    let workers = rows
+        .len()
+        .min(4)
+        .min(
+            std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1),
+        )
+        .max(1);
+    let next = AtomicUsize::new(0);
+    let failed = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for _ in 0..workers {
+            handles.push(scope.spawn(|| {
+                let mut local = RestoreObjectTotals::default();
+                loop {
+                    if failed.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let index = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(row) = rows.get(index) else { break };
+                    if row.remote_only {
+                        local.remote += 1;
+                        continue;
+                    }
+                    let src = target.join(&row.rel);
+                    let shown = row.rel.display().to_string();
+                    if acknowledged.contains(shown.as_str()) && !src.exists() {
+                        local.unavailable.push(shown);
+                        continue;
+                    }
+                    let copied = copy_file_into_bulk(
+                        &src,
+                        &data_dir.join(&row.rel),
+                        data_dir,
+                        &mut local.dirty,
+                    );
+                    match copied {
+                        Ok((digest, len)) if digest == row.digest && len == row.len => {
+                            local.objects += 1;
+                        }
+                        Ok(_) => {
+                            failed.store(true, Ordering::Relaxed);
+                            return Err(Error::Corrupt("backup object content"));
+                        }
+                        Err(e) => {
+                            failed.store(true, Ordering::Relaxed);
+                            return Err(e);
+                        }
+                    }
+                }
+                Ok(local)
+            }));
+        }
+        let mut total = RestoreObjectTotals::default();
+        let mut first_error = None;
+        let mut panicked = false;
+        for handle in handles {
+            match handle.join() {
+                Ok(Ok(local)) => {
+                    total.objects += local.objects;
+                    total.remote += local.remote;
+                    total.unavailable.extend(local.unavailable);
+                    total.dirty.extend(local.dirty);
+                }
+                Ok(Err(e)) => {
+                    if first_error.is_none() {
+                        first_error = Some(e);
+                    }
+                }
+                Err(_) => panicked = true,
+            }
+        }
+        if panicked {
+            return Err(Error::Io(std::io::Error::other(
+                "backup restore worker panicked",
+            )));
+        }
+        if let Some(e) = first_error {
+            return Err(e);
+        }
+        sync_object_batch(data_dir)?;
+        total.unavailable.sort();
+        Ok(total)
+    })
 }
 
 pub fn restore(target: &Path, id: &str, data_dir: &Path, key: Option<&Path>) -> Result<Restored> {
@@ -776,24 +1082,33 @@ pub fn restore(target: &Path, id: &str, data_dir: &Path, key: Option<&Path>) -> 
         .flat_map(|list| manifest["objects"][list].as_array().into_iter().flatten())
         .filter_map(Value::as_str)
         .collect();
-    for row in object_rows(&snapshot)? {
-        if row.remote_only {
-            out.objects_remote += 1;
-            continue;
+    // Copy in bounded batches: the row scan streams rather than materializing every object a large tenant has.
+    let mut batch = Vec::with_capacity(4_096);
+    each_object_row(&snapshot, |row| {
+        batch.push(row);
+        if batch.len() == 4_096 {
+            let copied = restore_objects_parallel(
+                std::mem::take(&mut batch),
+                target,
+                data_dir,
+                &acknowledged,
+            )?;
+            out.objects += copied.objects;
+            out.objects_remote += copied.remote;
+            out.objects_unavailable.extend(copied.unavailable);
+            dirty.extend(copied.dirty);
+            batch = Vec::with_capacity(4_096);
         }
-        let src = target.join(&row.rel);
-        let shown = row.rel.display().to_string();
-        if acknowledged.contains(shown.as_str()) && !src.exists() {
-            out.objects_unavailable.push(shown);
-            continue;
-        }
-        let (d, len) = copy_file_into(&src, &data_dir.join(&row.rel), data_dir, &mut dirty)?;
-        if d != row.digest || len != row.len {
-            return Err(Error::Corrupt("backup object content"));
-        }
-        out.objects += 1;
+        Ok(())
+    })?;
+    if !batch.is_empty() {
+        let copied = restore_objects_parallel(batch, target, data_dir, &acknowledged)?;
+        out.objects += copied.objects;
+        out.objects_remote += copied.remote;
+        out.objects_unavailable.extend(copied.unavailable);
+        dirty.extend(copied.dirty);
     }
-    for (rel, want) in manifest_rows(&snapshot)? {
+    each_manifest_row(&snapshot, |rel, want| {
         let (d, _) = copy_file_into(
             &target.join(&rel),
             &data_dir.join(&rel),
@@ -804,7 +1119,8 @@ pub fn restore(target: &Path, id: &str, data_dir: &Path, key: Option<&Path>) -> 
             return Err(Error::Corrupt("backup manifest content"));
         }
         out.manifests += 1;
-    }
+        Ok(())
+    })?;
     let kept = kept_logs(&snapshot)?;
     drop(snapshot);
     let logs = target.join(crate::logs::LOGS_DIR);
@@ -904,9 +1220,17 @@ pub fn prune(target: &Path, keep: usize) -> Result<Pruned> {
     let mut attempts = HashSet::new();
     for id in kept {
         let snapshot = open_snapshot(&target.join(id).join(METADATA))?;
-        objects.extend(object_rows(&snapshot)?.into_iter().map(|r| r.rel));
-        manifests.extend(manifest_rows(&snapshot)?.into_iter().map(|(rel, _)| rel));
-        attempts.extend(kept_logs(&snapshot)?);
+        each_object_row(&snapshot, |row| {
+            objects.insert(row.rel);
+            Ok(())
+        })?;
+        each_manifest_row(&snapshot, |rel, _| {
+            manifests.insert(rel);
+            Ok(())
+        })?;
+        each_kept_log(&snapshot, |attempt| {
+            attempts.insert(attempt);
+        })?;
     }
     let mut stack = vec![
         target.join(crate::objects::OBJECTS_DIR),

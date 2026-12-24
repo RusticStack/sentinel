@@ -247,6 +247,21 @@ class Matrix(unittest.TestCase):
             tools = {l.split()[0] for l in f}
         self.assertTrue({"go", "cargo", "npm", "npx", "mvn", "pip"} <= tools, tools)
 
+
+    def test_prep_replaces_a_read_only_module_cache_tree(self):
+        w = self.run_workloads(["go"], REPS="1")
+        self.assertEqual(w.returncode, 0, w.stderr[-2000:])
+        stale_dir = os.path.join(self.d, "data", "wl", "go", "e", "mod", "stale", "pkg")
+        os.makedirs(stale_dir)
+        stale = os.path.join(stale_dir, "old.go")
+        with open(stale, "w") as f:
+            f.write("stale")
+        os.chmod(stale, 0o444)
+        os.chmod(stale_dir, 0o555)
+        w = self.workloads("run", "go", REPS="1")
+        self.assertEqual(w.returncode, 0, w.stderr[-2000:])
+        self.assertFalse(os.path.exists(stale), "prep kept a read-only cache tree")
+
     def test_the_language_order_replays_from_the_seed(self):
         def order(seed):
             if os.path.exists(self.out):

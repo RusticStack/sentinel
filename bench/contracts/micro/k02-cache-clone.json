@@ -32,5 +32,5 @@
     "schema": "k02-cache-clone",
     "out": "bench/k02-cache-clone.jsonl"
   },
-  "notes": "As f07-storage. The default OUT is the committed record: a measured run refuses it unless REPLACE=1."
+  "notes": "As f07-storage, including the shared-lock and quiet-start decision. The default OUT is the committed record: a measured run refuses it unless REPLACE=1."
 }

@@ -17,6 +17,7 @@ stamp_init() {
   : "${SENTINEL_SRC:?set SENTINEL_SRC to the checkout the measured build came from (and SENTINEL_BIN to its binary)}"
   local obj
   obj=$(python3 "$_stamp_dir/benchstamp.py" --source "$SENTINEL_SRC" ${SENTINEL_BIN:+--binary "$SENTINEL_BIN"}) || return 1
+  STAMP_JSON="$obj"
   STAMP_BODY="${obj#\{}"; STAMP_BODY="${STAMP_BODY%\}}"
 }
 

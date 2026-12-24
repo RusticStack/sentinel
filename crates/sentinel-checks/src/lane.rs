@@ -330,7 +330,12 @@ fn run(
             if stop.load(Ordering::Acquire) {
                 break;
             }
-            let (id, seq, name) = (publication.id, publication.seq, publication.name.clone());
+            let (id, seq, name, created_status) = (
+                publication.id,
+                publication.seq,
+                publication.name.clone(),
+                publication.status,
+            );
             if let Some(&until) = parked.get(&publisher.scope(&publication)) {
                 skipped.push((id, seq, until));
                 continue;
@@ -344,7 +349,15 @@ fn run(
                     store
                         .writer()
                         .write(move |tx| {
-                            checks::published(tx, id, seq, check_run_id, check_suite_id, now)
+                            checks::published(
+                                tx,
+                                id,
+                                seq,
+                                check_run_id,
+                                check_suite_id,
+                                now,
+                                created_status,
+                            )
                         })
                         .map(|current| {
                             batch.delivered += 1;

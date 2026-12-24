@@ -49,20 +49,14 @@ LEGACY_UNSTAMPED = {
     "f05-noop-baseline.jsonl": "taken before the stamp (host label present)",
     "f05-noop-vps.jsonl": "taken before the stamp (host label present)",
     "f06-legacy-go-ci-runs.jsonl": "legacy Go CI runs; no Sentinel build is measured",
-    "f07-storage.jsonl": "taken before the stamp",
-    "k02-cache-clone.jsonl": "taken before the stamp",
-    "k07-recipes.jsonl": "taken before the stamp",
     "k07-recipes-microvm.jsonl": "recorded by the microVM recipe test: no commit, no host block",
     "k09-before-after.jsonl": "taken before the stamp",
     "m01-detection.jsonl": "detection notes with a short `commit` and a `host` label, no build or host block",
     "m02-boot.jsonl": "taken before the stamp (host label present)",
-    "q09-fleet-load.jsonl": "taken before the stamp; a `code` field names the build in prose",
-    "r04-backup-drill.jsonl": "taken before the stamp",
     "r06-idle.jsonl": "taken before the stamp",
     "u08-web-baseline.jsonl": "web-bench.mjs record: a short `code` hash and a `host_label`, no build or host block",
     "u09-web-spikes.jsonl": "validator size spike: a short `code` hash and a `host_label`, no build or host block",
     "u14-web-start.jsonl": "web-bench.mjs record: a short `code` hash and a `host_label`, no build or host block",
-    "u01-log-view.jsonl": "taken before the stamp",
     "v01-release-profile.jsonl": "measure-profile.sh record: a `source` block with git_commit, no build or host block",
 }
 
@@ -91,6 +85,8 @@ STAMPED_WRITERS = {
     "q13-fleet.py": "benchstamp.stamp(",
     "r06-idle.sh": "stamp.sh",
     "s3-hash.sh": "micro-run.sh",
+    "../web/bench/log-view.mjs": "benchstamp.py --source",
+    "fleet-ordering-comparison.py": "benchstamp.stamp",
 }
 
 HOST_LABEL, IPV4 = benchstamp.HOST_LABEL, benchstamp.IPV4  # one definition, shared with the writers
@@ -185,9 +181,27 @@ class LockHandling(unittest.TestCase):
             self.assertIn("/var/tmp/sentinel-verify.lock", text, name)
 
     def test_the_known_lock_users_still_take_it(self):
-        for name in ("b05-cache.sh", "b05-workloads.sh"):
+        for name in (
+            "b05-cache.sh",
+            "b05-workloads.sh",
+            "p14-pilot.sh",
+            "b02-sentinel.sh",
+            "c02-engines.sh",
+            "k07-recipes.sh",
+            "k09-before-after.sh",
+            "r06-idle.sh",
+            "f07-storage.sh",
+            "k02-cache-clone.sh",
+            "lock.sh",
+        ):
             with open(os.path.join(HERE, name), encoding="utf-8") as f:
-                self.assertRegex(f.read(), r"flock -x -o ", name)
+                text = f.read()
+            if name in {"b05-cache.sh", "b05-workloads.sh", "lock.sh"}:
+                self.assertRegex(text, r"flock -x -o ", name)
+            else:
+                self.assertIn("bench_shared_lock", text, name)
+        with open(os.path.join(HERE, "b03-latency.py"), encoding="utf-8") as f:
+            self.assertIn("/var/tmp/sentinel-verify.lock", f.read())
         with open(os.path.join(REPO, "scripts", "qualify", "qualify.sh"), encoding="utf-8") as f:
             self.assertRegex(f.read(), r"flock -x -o ", "qualify.sh")
 
