@@ -311,33 +311,25 @@ pub(crate) fn body(request: &mut Request) -> Result<Vec<u8>, ApiError> {
 }
 
 pub(crate) fn body_limit(request: &mut Request, limit: usize) -> Result<Vec<u8>, ApiError> {
-    if request.body_length().is_some_and(|n| n > limit) {
-        return Err(
-            err(ErrorCode::PayloadTooLarge, "body too large").with_detail("limit_bytes", limit)
-        );
-    }
     let mut bytes = Vec::new();
     request
-        .as_reader()
-        .take(limit as u64 + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|_| err(ErrorCode::InvalidRequest, "unreadable body"))?;
-    if bytes.len() > limit {
-        return Err(
-            err(ErrorCode::PayloadTooLarge, "body too large").with_detail("limit_bytes", limit)
-        );
-    }
+        .body_into(limit, &mut bytes)
+        .map_err(|e| body_error(e, limit))?;
     Ok(bytes)
 }
 
 pub(crate) fn public_body_limit(request: &mut Request, limit: usize) -> Result<Vec<u8>, ApiError> {
-    request.public_body(limit).map_err(|e| match e {
+    request.public_body(limit).map_err(|e| body_error(e, limit))
+}
+
+pub(crate) fn body_error(e: BodyErr, limit: usize) -> ApiError {
+    match e {
         BodyErr::TooLarge => {
             err(ErrorCode::PayloadTooLarge, "body too large").with_detail("limit_bytes", limit)
         }
         BodyErr::Busy => err(ErrorCode::RateLimited, "busy; retry shortly"),
         BodyErr::Unreadable => err(ErrorCode::InvalidRequest, "unreadable body"),
-    })
+    }
 }
 
 pub(crate) fn parse<T: for<'de> Deserialize<'de>>(bytes: &[u8]) -> Result<T, ApiError> {
@@ -1966,7 +1958,9 @@ fn attempt_logs(state: &State, request: &mut Request, attempt: &str, query: &str
         frontier = moved;
         tail = read()?;
     }
-    drop(parked);
+    if parked.take().is_some() {
+        request.resume_handler();
+    }
     let position = tail
         .next_after
         .or_else(|| tail.frames.last().map(|f| f.seq))
@@ -2113,7 +2107,9 @@ fn run_wait(state: &State, request: &mut Request, run: &str, query: &str) -> Rou
         current = version()?;
         checked = std::time::Instant::now();
     }
-    drop(parked);
+    if parked.take().is_some() {
+        request.resume_handler();
+    }
     let (current, view) = state
         .store
         .read(|c| {
