@@ -50,6 +50,7 @@ use sentinel_protocol::{
 
 use crate::{
     Error, Result,
+    outputs::{Unread, Violation},
     podman::{Exit, Limits, Mount, Network, Store, Terminated, WORKSPACE_MOUNT},
     process,
 };
@@ -1040,6 +1041,24 @@ impl Client {
         })
     }
 
+    /// The bytes of the file `name` in the guest's `guest_root`, at most `max` of them, without a file of the host
+    /// in between; empty when the guest has no such file. The stream may be as long as `budget`, so that a file far
+    /// past `max` is read off and the connection stays usable.
+    fn get_file(
+        &self,
+        guest_root: &str,
+        name: &str,
+        max: usize,
+        budget: u64,
+    ) -> Result<std::result::Result<Vec<u8>, Violation>> {
+        self.get(guest_root, vec![name.to_owned()], |stream| {
+            let mut capped = Capped::new(stream, budget);
+            let file = read_file_entry(&mut capped, max);
+            io::copy(&mut capped, &mut io::sink())?;
+            file
+        })
+    }
+
     /// Asks for `paths` under `guest_root` and hands their archive to `read`.
     fn get<T>(
         &self,
@@ -1314,6 +1333,32 @@ fn unpack(source: impl Read, host: &Path) -> io::Result<()> {
         directory.unpack_in(&host)?;
     }
     Ok(())
+}
+
+/// The content of the archive's one regular file, read into memory. Raw entries: a header that only extends the
+/// next one is not a regular file, and is refused before its content is read.
+fn read_file_entry(
+    source: impl Read,
+    max: usize,
+) -> io::Result<std::result::Result<Vec<u8>, Violation>> {
+    let mut archive = tar::Archive::new(source);
+    let Some(entry) = archive.entries()?.raw(true).next() else {
+        return Ok(Ok(Vec::new()));
+    };
+    let entry = entry?;
+    if entry.header().entry_type() != tar::EntryType::Regular {
+        return Ok(Err(Violation::NotAFile));
+    }
+    let len = entry.size();
+    if len > max as u64 {
+        return Ok(Err(Violation::FileTooLarge));
+    }
+    let mut bytes = Vec::with_capacity(len as usize + 1);
+    entry.take(len).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 != len {
+        return Err(io::ErrorKind::UnexpectedEof.into());
+    }
+    Ok(Ok(bytes))
 }
 
 // ---------------------------------------------------------------- the VM
@@ -2148,23 +2193,39 @@ impl Vm {
         self.client.expect_done("put secret")
     }
 
-    /// Puts the host's output directory into the guest, at the path the container would mount it at.
-    pub fn deliver_outputs(&self, dir: &Path) -> Result<()> {
-        self.client
-            .put_dir(dir, &guest_path(crate::outputs::MOUNT), &[])?;
-        Ok(())
+    /// Puts an empty output file and, when there are any, the script of earlier values where the next step finds
+    /// them.
+    pub fn put_outputs(&self, values: &[u8]) -> Result<()> {
+        use crate::outputs::{FILE, MOUNT, VALUES, VALUES_MOUNT};
+        let mut files = vec![(MOUNT, FILE, 0o666, &[][..])];
+        if !values.is_empty() {
+            files.push((VALUES_MOUNT, VALUES, 0o644, values));
+        }
+        // Under the root both share, so that one exchange carries both.
+        self.client.put(JOB_ROOT, |builder| {
+            for (dir, name, mode, bytes) in files {
+                let mut header = tar::Header::new_gnu();
+                header.set_entry_type(tar::EntryType::Regular);
+                header.set_size(bytes.len() as u64);
+                header.set_mode(mode);
+                header.set_uid(0);
+                header.set_gid(0);
+                let path = format!("{}/{name}", dir.trim_start_matches('/'));
+                builder.append_data(&mut header, path, bytes)?;
+            }
+            Ok(())
+        })
     }
 
-    /// Brings the file the step wrote back into the host's output directory. A step that wrote none leaves the
-    /// host's empty file as it is: the file is skipped, not an error.
-    pub fn collect_outputs(&self, dir: &Path) -> Result<()> {
-        let mut budget = crate::outputs::MAX_FILE_BYTES as u64 + 4096;
-        self.client.get_into(
+    /// What the step wrote into its output file, read into memory; empty when it removed the file.
+    pub fn take_output(&self) -> std::result::Result<Vec<u8>, Unread> {
+        let file = self.client.get_file(
             &guest_path(crate::outputs::MOUNT),
-            vec![crate::outputs::FILE.to_owned()],
-            dir,
-            &mut budget,
-        )
+            crate::outputs::FILE,
+            crate::outputs::MAX_FILE_BYTES,
+            self.stream_budget,
+        )?;
+        Ok(file?)
     }
 
     /// Empties the guest's secret directories: nothing a step was given stays for the next one to read.
@@ -3848,6 +3909,51 @@ mod tests {
         header.set_cksum();
         builder.append(&header, content).unwrap();
         builder.into_inner().unwrap()
+    }
+
+    #[test]
+    fn an_output_file_is_read_from_the_stream_only_as_a_small_regular_file() {
+        let read = |bytes: Vec<u8>| read_file_entry(io::Cursor::new(bytes), 16);
+        let regular = tar::EntryType::Regular;
+        assert_eq!(
+            read(archive(regular, 9, &b"version=1"[..])).unwrap(),
+            Ok(b"version=1".to_vec())
+        );
+        // The guest had no such file: the archive is empty.
+        assert_eq!(
+            read(tar::Builder::new(Vec::new()).into_inner().unwrap()).unwrap(),
+            Ok(Vec::new())
+        );
+        assert_eq!(
+            read(archive(regular, 17, &[b'x'; 17][..])).unwrap(),
+            Err(Violation::FileTooLarge)
+        );
+        for kind in [
+            tar::EntryType::Symlink,
+            tar::EntryType::Fifo,
+            tar::EntryType::Directory,
+            tar::EntryType::Char,
+        ] {
+            assert_eq!(
+                read(archive(kind, 0, io::empty())).unwrap(),
+                Err(Violation::NotAFile),
+                "{kind:?}"
+            );
+        }
+        // A name record of any length is refused by its type, not read first.
+        assert_eq!(
+            read(archive(
+                tar::EntryType::GNULongName,
+                4096,
+                io::repeat(b'n').take(4096)
+            ))
+            .unwrap(),
+            Err(Violation::NotAFile)
+        );
+        // Cut short.
+        let mut cut = archive(regular, 9, &b"version=1"[..]);
+        cut.truncate(515);
+        assert!(read(cut).is_err());
     }
 
     #[test]

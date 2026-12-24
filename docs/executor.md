@@ -140,15 +140,19 @@ OOM is read from the host's view of the container's cgroup (`/sys/fs/cgroup<Cgro
 
 ## Declared outputs
 
-A job that declares an output — its own `outputs`, a step's `outputs`, or an output a job it `needs` published — gets
-one host directory for the attempt, mounted read-write at `/run/sentinel-output` in a container and put into a
-microVM's guest at the same path before each step ([pipeline schema](pipeline-schema.md#declared-outputs)). Before a
-step starts the worker writes `values.sh` (the values its earlier steps and its dependencies published, quoted so a
-value cannot run anything) and truncates `step.out`; `SENTINEL_OUTPUT` names `step.out` for the step, and the
-wrapper the worker already uses for a secret environment file also sources `values.sh` when there is one. A container
-writes the host's file directly; a microVM's file is brought back after the step (`get_into`, with the file's own
-bound as the transfer budget). The directory is charged to the job's declared disk in a container, as the workspace
-and `/tmp` are.
+A job that declares an output — its own `outputs`, a step's `outputs`, or an output a job it `needs` published —
+exchanges two files with the worker ([pipeline schema](pipeline-schema.md#declared-outputs)). `values.sh`, under
+`/run/sentinel-values`, holds the values its earlier steps and its dependencies published, quoted so a value cannot
+run anything; the wrapper the worker already uses for a secret environment file sources it when there is one.
+`step.out`, under `/run/sentinel-output`, is a new empty file before every step, and `SENTINEL_OUTPUT` names it.
+
+What the job can write, the worker never trusts to be a file. For a container both are directories beside the
+workspace (`<attempt>.outputs`), removed and reaped with it: the values directory is mounted read-only, and the
+worker holds the output directory open from before the container starts, creates `step.out` relative to that
+descriptor and opens it without following a link or waiting on a FIFO. The output directory is charged to the job's
+declared disk, as the workspace and `/tmp` are. For a microVM the files exist only in the guest: they are put there
+before the step, and the output comes back into the worker's memory, never into a file of the host. A link, FIFO,
+socket, device or directory in place of `step.out` fails the step; a missing one declares nothing.
 
 The file is read as soon as the step ends, bounded at `1 KiB × 16 + 4 KiB` so the worker never carries what a step
 wrote, and the values are parsed by name: one the step does not declare, a name written twice, a value past 1 KiB, a
@@ -220,7 +224,7 @@ Cancellation, graceful/forced termination, timeouts and lease expiry are in [can
 
 Tests of this area live in `crates/sentinel-worker`:
 
-- `src/attempt/output_provisioning.rs` (any Linux, no Podman, a real `/bin/sh`) is I04's sandbox-free canary: a step writes `version=1.4.0` into the file `SENTINEL_OUTPUT` names, the worker reads and parses it, and the next step sees `SENTINEL_OUTPUT_VERSION` through the wrapper's values file; a dependency's output reaches a step as `SENTINEL_OUTPUT_BUILD_VERSION`; an undeclared name, a value past 1 KiB, a file past `1 KiB × 16 + 4 KiB` and a value that repeats a delivered secret are each refused; a finalizer that hangs is stopped at its own 30 s bound with the annotation naming it and without what it printed; its timeout is clamped to what is left of the job's budget; a cancelled attempt runs none and records `skipped`; and a job without one records none. The container and microVM legs (the bind mount, and `get_into` for a guest's output file) are covered by `tests/end_to_end.rs` under `SENTINEL_PODMAN_TESTS=1`.
+- `src/attempt/output_provisioning.rs` (any Linux, no Podman, a real `/bin/sh`) is I04's sandbox-free canary: a step writes `version=1.4.0` into the file `SENTINEL_OUTPUT` names, the worker reads and parses it, and the next step sees `SENTINEL_OUTPUT_VERSION` through the wrapper's values file; a dependency's output reaches a step as `SENTINEL_OUTPUT_BUILD_VERSION`; an undeclared name, a value past 1 KiB, a file past `1 KiB × 16 + 4 KiB` and a value that repeats a delivered secret are each refused; a finalizer that hangs is stopped at its own 30 s bound with the annotation naming it and without what it printed; its timeout is clamped to what is left of the job's budget; a cancelled attempt runs none and records `skipped`; and a job without one records none. What a job may leave in place of its output file (a link, FIFO, socket, directory) is refused there too. The container and microVM legs are covered by `tests/step_results.rs` under `SENTINEL_PODMAN_TESTS=1` and `SENTINEL_MICROVM_TESTS=1`.
 
 - `tests/checkout.rs` (any Linux, needs `git`): the pinned commit is checked out even when it is not the branch head and only it is fetched; `shallow`, `{depth: N}` and `full` fetch 1, N and all of a three-commit history; an additional checkout's destination is created below the workspace and refused through a symlink, a file, an absolute path or a `..` segment; a recorded revision that cannot be fetched is reported as no longer fetchable and nothing is substituted, while the same failure without a recorded revision keeps Git's own excerpt; a workspace is never reused; an unknown revision is a `Preparation` failure; a transport Git refuses and an option-shaped repository are refused in bounded time; a bound source access for another repository or for a ref its binding excludes is `source access refused` before Git runs or a connection opens, while the bound repository and an allowed ref do reach the remote; a credential delivered through askpass leaves neither the helper nor the secret behind.
 - `tests/images.rs` (any Linux, needs `git`, no registry): the pull begins before the checkout finishes; a tag-only reference is refused on the shared path. A present digest-pinned image skips the pull and unpack, while a missing one, one `podman image exists` cannot confirm (damaged) and any credentialed pull do not (a `podman` shim stands in for the registry). The unit tests of `src/images.rs` cover single-flight pulls, followers' errors and retries, early cancel and the bounded held record.

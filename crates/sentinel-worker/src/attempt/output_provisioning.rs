@@ -2,9 +2,9 @@
 //! and its job declare, and a finalizer that is bounded and cannot decide a verdict.
 //!
 //! The output directory is staged at its real host path and bound into this process's file system by substituting
-//! [`crate::outputs::MOUNT`] with it — the substitution a container's bind mount makes, and the one
-//! `attempt::secret_provisioning` makes for the secret mounts. The container and microVM legs (the mount itself,
-//! `Sandbox::collect_outputs` for a guest) are covered by `tests/end_to_end.rs` under `SENTINEL_PODMAN_TESTS=1`.
+//! the mount paths with it — the substitution a container's bind mounts make, and the one
+//! `attempt::secret_provisioning` makes for the secret mounts. The container and microVM legs are covered by
+//! `tests/step_results.rs` under `SENTINEL_PODMAN_TESTS=1` and `SENTINEL_MICROVM_TESTS=1`.
 
 use std::{
     sync::{
@@ -20,11 +20,13 @@ use sentinel_pipeline::{PinnedSource, RunSpec, compile_str};
 use sentinel_protocol::cache::Trust;
 use sentinel_protocol::{logs::Stream, summary::StepOutcome};
 
-use super::{
-    Cancel, Job, Output, OutputDirectory, SECRET_ENV_MOUNT, StepOutputs, finalize_step,
-    wrap_with_env,
+use super::{Cancel, Job, Output, OutputDirectory, SECRET_ENV_MOUNT, finalize_step, wrap_with_env};
+use crate::{
+    images::Images,
+    outputs::{self, Unread, Violation},
+    podman,
+    workspace::Workspace,
 };
-use crate::{images::Images, outputs, podman};
 
 const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
 const DIGEST: &str = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -111,7 +113,9 @@ fn job(text: &str, outputs: Vec<(String, String, String)>) -> Job {
 
 fn output_dir(attempt: AttemptId) -> (tempfile::TempDir, OutputDirectory) {
     let temp = tempfile::tempdir().unwrap();
-    let dir = OutputDirectory::create(temp.path(), attempt).unwrap();
+    let workspace = Workspace::create(temp.path(), attempt).unwrap();
+    let dir = OutputDirectory::create(workspace.path()).unwrap();
+    dir.prepare(&[]).unwrap();
     (temp, dir)
 }
 
@@ -125,7 +129,10 @@ fn run_step(
     env: &[(String, String)],
 ) -> std::process::ExitStatus {
     let argv = wrap_with_env(command.argv.clone(), secret_env.then_some(0), values);
-    let script = argv[2].replace(outputs::MOUNT, &dir.dir().display().to_string());
+    let mut script = argv[2].clone();
+    for mount in dir.mounts() {
+        script = script.replace(&mount.container, &mount.host.display().to_string());
+    }
     let mut child = std::process::Command::new(&argv[0]);
     child.arg(&argv[1]).arg(script);
     for arg in &argv[3..] {
@@ -135,23 +142,24 @@ fn run_step(
         .env_clear()
         .env(
             outputs::FILE_VAR,
-            dir.dir().join(outputs::FILE).display().to_string(),
+            dir.steps_dir().join(outputs::FILE).display().to_string(),
         )
         .envs(env.iter().map(|(k, v)| (k.clone(), v.clone())))
-        .current_dir(dir.dir());
+        .current_dir(dir.steps_dir());
     child.status().unwrap()
 }
 
 fn read(
     dir: &OutputDirectory,
     declared: &[String],
-) -> std::result::Result<Vec<(String, String)>, StepOutputs> {
-    match dir.read().map_err(|e| StepOutputs::Runtime(e.to_string())) {
-        Ok(Some(bytes)) => outputs::parse(&bytes, declared).map_err(StepOutputs::Violation),
-        Ok(None) => Err(StepOutputs::Violation(outputs::Violation::TooLong(
-            declared.first().cloned().unwrap_or_default(),
-        ))),
-        Err(e) => Err(e),
+) -> std::result::Result<Vec<(String, String)>, Unread> {
+    Ok(outputs::parse(&dir.read()?, declared)?)
+}
+
+fn violation(read: std::result::Result<Vec<u8>, Unread>) -> Violation {
+    match read {
+        Err(Unread::Violation(violation)) => violation,
+        other => panic!("not a violation: {other:?}"),
     }
 }
 
@@ -192,7 +200,7 @@ fn the_output_file_is_named_before_the_step_runs_and_the_bounds_hold() {
     let text = "schema: 1\non: [push]\njobs:\n  build:\n    image: busybox\n    steps:\n      - {id: first, run: x, outputs: [version]}\n";
     let job = job(text, Vec::new());
     let (_temp, dir) = output_dir(job.attempt);
-    let path = dir.dir().join(outputs::FILE);
+    let path = dir.steps_dir().join(outputs::FILE);
     let declared = vec!["version".to_owned()];
     // The step's own command writes nothing here: this test drives the file and the reader directly.
 
@@ -212,12 +220,14 @@ fn the_output_file_is_named_before_the_step_runs_and_the_bounds_hold() {
     );
 
     // A whole file past the bound is not read at all: a step cannot make the worker carry what it wrote.
-    let huge = vec![b'a'; outputs::MAX_FILE_BYTES + 1];
-    std::fs::write(&path, &huge).unwrap();
-    assert!(
-        dir.read().unwrap().is_none(),
-        "a file past the bound is refused, not read"
-    );
+    std::fs::write(&path, vec![b'a'; outputs::MAX_FILE_BYTES]).unwrap();
+    assert_eq!(dir.read().unwrap().len(), outputs::MAX_FILE_BYTES);
+    std::fs::write(&path, vec![b'a'; outputs::MAX_FILE_BYTES + 1]).unwrap();
+    assert_eq!(violation(dir.read()), Violation::FileTooLarge);
+
+    // A step that removed its file declared nothing.
+    std::fs::remove_file(&path).unwrap();
+    assert!(dir.read().unwrap().is_empty());
 
     // A value that repeats a delivered secret is refused: an output is public within the tenant.
     std::fs::write(&path, b"version=token-6f1d2a9e\n").unwrap();
@@ -253,6 +263,71 @@ fn a_dependency_output_reaches_a_step_of_the_job_that_needs_it() {
     );
     assert!(run_step(&command, false, true, &dir, &[]).success());
     assert_eq!(std::fs::read_to_string(&seen).unwrap(), "2.0.0");
+}
+
+#[test]
+fn what_a_step_leaves_in_place_of_its_file_is_refused_and_never_carried_into_the_next_step() {
+    use std::os::unix::{
+        ffi::OsStrExt,
+        fs::{PermissionsExt, symlink},
+    };
+    let (temp, dir) = output_dir(AttemptId::new());
+    let path = dir.steps_dir().join(outputs::FILE);
+    let host = temp.path().join("host-file");
+    std::fs::write(&host, "version=host-only\n").unwrap();
+
+    std::fs::remove_file(&path).unwrap();
+    symlink(&host, &path).unwrap();
+    assert_eq!(violation(dir.read()), Violation::NotAFile);
+    dir.prepare(&[]).unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), b"");
+    assert_eq!(std::fs::read(&host).unwrap(), b"version=host-only\n");
+
+    // An earlier step's descriptor does not reach the next step's file.
+    let mut earlier = std::fs::File::options().append(true).open(&path).unwrap();
+    dir.prepare(&[]).unwrap();
+    std::io::Write::write_all(&mut earlier, b"version=late\n").unwrap();
+    assert!(dir.read().unwrap().is_empty());
+
+    let name = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+    for kind in [libc::S_IFIFO, libc::S_IFSOCK] {
+        std::fs::remove_file(&path).unwrap();
+        // SAFETY: `name` is NUL-terminated.
+        assert_eq!(unsafe { libc::mknod(name.as_ptr(), kind | 0o600, 0) }, 0);
+        assert_eq!(violation(dir.read()), Violation::NotAFile);
+        dir.prepare(&[]).unwrap();
+    }
+
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    assert_eq!(violation(dir.read()), Violation::NotAFile);
+    assert!(
+        dir.prepare(&[]).is_err(),
+        "a directory is not a file to replace"
+    );
+
+    // The directory itself, moved away and replaced by a link: the worker still works in the one it holds.
+    std::fs::remove_dir(&path).unwrap();
+    let steps = dir.steps_dir();
+    std::fs::rename(&steps, temp.path().join("moved")).unwrap();
+    std::fs::write(temp.path().join(outputs::FILE), "version=elsewhere\n").unwrap();
+    symlink(temp.path(), &steps).unwrap();
+    dir.prepare(&[]).unwrap();
+    assert!(dir.read().unwrap().is_empty());
+    assert_eq!(
+        std::fs::read(temp.path().join(outputs::FILE)).unwrap(),
+        b"version=elsewhere\n"
+    );
+
+    std::fs::set_permissions(
+        temp.path().join("moved").join(outputs::FILE),
+        std::fs::Permissions::from_mode(0o000),
+    )
+    .unwrap();
+    // The superuser reads it anyway.
+    if crate::euid() != 0 {
+        assert_eq!(violation(dir.read()), Violation::NotAFile);
+    }
 }
 
 const FINALIZER: &str = "schema: 1\non: [push]\njobs:\n  build:\n    image: busybox\n    steps:\n      - {id: first, run: x}\n    finalize: {run: echo done, timeout: 30s}\n";
@@ -391,11 +466,11 @@ fn a_failing_finalizer_is_an_annotation_and_a_verdict_is_unchanged() {
     );
 }
 
-impl StepOutputs {
+impl Unread {
     fn reason(&self) -> String {
         match self {
-            StepOutputs::Violation(violation) => violation.reason(),
-            StepOutputs::Runtime(error) => error.clone(),
+            Unread::Violation(violation) => violation.reason(),
+            Unread::Runtime(error) => error.to_string(),
         }
     }
 }
