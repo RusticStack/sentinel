@@ -66,19 +66,15 @@ if [ "${pressure:-0}" -ge 40 ] && [ "$force" = 0 ]; then
 fi
 export PATH=$HOME/.cargo/bin:$HOME/.local/bin:$PATH
 # Every name has its own Podman runtime and storage: rootless Podman keeps one namespace-holding
-# process per runtime directory, and it dies with the run that started it. Images already pulled by
-# the account stay visible, read-only.
+# process per runtime directory, and it dies with the run that started it.
 export DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$(id -u)/bus
 export XDG_RUNTIME_DIR=$root/run CONTAINERS_STORAGE_CONF=$root/storage.conf
 mkdir -p -m 700 "$XDG_RUNTIME_DIR" || exit 90
-mkdir -p "$HOME/.local/share/containers/storage"
 cat >"$CONTAINERS_STORAGE_CONF" <<CONF
 [storage]
 driver = "overlay"
 runroot = "$root/run/containers"
 graphroot = "$root/containers"
-[storage.options]
-additionalimagestores = ["$HOME/.local/share/containers/storage"]
 CONF
 # Tests with a store of their own pull their images anew, and Docker Hub's anonymous limit is per
 # address. The account's file, not the environment: the worker starts Podman with a clean one.
