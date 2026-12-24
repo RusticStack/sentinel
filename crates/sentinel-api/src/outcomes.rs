@@ -71,42 +71,66 @@ fn run(store: &Weak<Store>, logs: &LogStore, objects: &Objects, every: Duration)
 }
 
 fn pass(store: &Store, logs: &LogStore, objects: &Objects) -> sentinel_store::Result<()> {
+    let ingested = ingest(store, logs, objects);
+    // Expiry never depends on what the queue holds: it is what bounds the table.
+    ingested.and(expire(store, objects))
+}
+
+/// Takes the queue oldest first. An attempt that fails stays queued for the next pass and is stepped over in this
+/// one, so it delays no attempt behind it; the last such failure is returned.
+fn ingest(store: &Store, logs: &LogStore, objects: &Objects) -> sentinel_store::Result<()> {
+    let mut failed = Ok(());
+    let mut left = 0u32;
     for _ in 0..ROUNDS {
-        let due = store.read(|c| outcomes::queued(c, outcomes::MAX_QUEUE_BATCH))?;
-        if due.is_empty() {
-            break;
-        }
+        let due = store.read(|c| outcomes::queued(c, left, outcomes::MAX_QUEUE_BATCH))?;
         let full = due.len() as u32 >= outcomes::MAX_QUEUE_BATCH;
         for (queued, sha) in due {
-            let found = reports(store, logs, objects, &queued)?;
-            let at_ms = queued.at_ms;
-            store.writer().write(move |tx| {
-                let rows: Vec<outcomes::Outcome<'_>> = found
-                    .iter()
-                    .map(|outcome| outcomes::Outcome {
-                        identity: &outcome.identity,
-                        suite: outcome.suite.as_deref(),
-                        name: &outcome.name,
-                        status: status(outcome.status),
-                    })
-                    .collect();
-                outcomes::ingest(
-                    tx,
-                    &outcomes::Attempt {
-                        tenant: queued.tenant,
-                        repo: queued.repo,
-                        attempt: queued.attempt,
-                        sha: &sha,
-                    },
-                    at_ms,
-                    &rows,
-                )
-            })?;
+            if let Err(error) = ingest_one(store, logs, objects, queued, sha) {
+                left += 1;
+                failed = Err(error);
+            }
         }
         if !full {
             break;
         }
     }
+    failed
+}
+
+fn ingest_one(
+    store: &Store,
+    logs: &LogStore,
+    objects: &Objects,
+    queued: outcomes::Queued,
+    sha: String,
+) -> sentinel_store::Result<()> {
+    let found = reports(store, logs, objects, &queued)?;
+    store.writer().write(move |tx| {
+        let rows: Vec<outcomes::Outcome<'_>> = found
+            .iter()
+            .map(|outcome| outcomes::Outcome {
+                identity: &outcome.identity,
+                suite: outcome.suite.as_deref(),
+                name: &outcome.name,
+                status: status(outcome.status),
+            })
+            .collect();
+        outcomes::ingest(
+            tx,
+            &outcomes::Attempt {
+                tenant: queued.tenant,
+                repo: queued.repo,
+                attempt: queued.attempt,
+                sha: &sha,
+            },
+            queued.at_ms,
+            &rows,
+        )
+        .map(|_| ())
+    })
+}
+
+fn expire(store: &Store, objects: &Objects) -> sentinel_store::Result<()> {
     // A row lives exactly as long as the log the report was read beside, so a repository's history here is
     // the history its logs still cover.
     let before = UnixMillis::now()
@@ -132,8 +156,8 @@ const fn status(status: TestStatus) -> outcomes::Status {
 }
 
 /// Every test the attempt's own reports name, one entry per identity. A file that does not parse contributes
-/// nothing: the list is a record of what the reports stated, never a guess, and the attempt's queue row is
-/// taken either way so a report that will never parse cannot hold the pass. A store that cannot be read is
+/// nothing, and neither does an artifact whose manifest or bytes are damaged: the list is a record of what the
+/// reports stated, never a guess, and the attempt's queue row is taken either way. A store that cannot be read is
 /// the one thing that fails the attempt, so its queue row stays and the next pass tries again.
 fn reports(
     store: &Store,
@@ -228,7 +252,9 @@ fn artifact_reports(
                 Some(version),
             ) {
                 Ok(manifest) => manifest,
-                Err(sentinel_store::Error::NotFound) => continue,
+                Err(sentinel_store::Error::NotFound | sentinel_store::Error::Corrupt(_)) => {
+                    continue;
+                }
                 Err(error) => return Err(error),
             };
             for entry in &manifest.entries {

@@ -98,12 +98,12 @@ pub const QUEUED_SQL: &str =
     JOIN jobs j ON j.id = a.job_id
     JOIN runs r ON r.id = j.run_id
     ORDER BY q.queued_ms, q.attempt_id
-    LIMIT ?1";
+    LIMIT ?1 OFFSET ?2";
 
-/// The oldest queued attempts, with the run and commit each ran.
-pub fn queued(conn: &Connection, limit: u32) -> Result<Vec<(Queued, String)>> {
+/// The oldest queued attempts past the first `skip`, with the run and commit each ran.
+pub fn queued(conn: &Connection, skip: u32, limit: u32) -> Result<Vec<(Queued, String)>> {
     let mut stmt = conn.prepare_cached(QUEUED_SQL)?;
-    let mut rows = stmt.query([i64::from(limit.clamp(1, MAX_QUEUE_BATCH))])?;
+    let mut rows = stmt.query([i64::from(limit.clamp(1, MAX_QUEUE_BATCH)), i64::from(skip)])?;
     let mut out = Vec::new();
     while let Some(row) = rows.next()? {
         let attempt: [u8; 16] = row.get(0)?;

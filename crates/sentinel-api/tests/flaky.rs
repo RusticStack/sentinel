@@ -625,3 +625,116 @@ fn mcp_reads_the_same_list_as_untrusted_deterministic_counts() {
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["result"]["isError"], true, "{body}");
 }
+
+/// An attempt whose report manifest cannot be read, and what to put in the manifest file's place.
+fn unreadable_report(api: &Api, at_ms: i64, damage: impl Fn(&std::path::Path)) -> AttemptId {
+    let (run, job, attempt) = api.attempt(SHA_A, at_ms);
+    let name = artifacts::manifest_name(job, "reports");
+    let path = api
+        ._dir
+        .path()
+        .join(sentinel_store::objects::manifest_relpath(
+            api.tenant,
+            Kind::Artifact as u8,
+            name.as_bytes(),
+            1,
+        ));
+    // Damaged before the attempt is queued, so the pass never sees the sound file.
+    let staged = {
+        let xml = report(&[junit_case("com.acme.Calc", "lost", true)]);
+        api.objects
+            .stage(api.tenant, xml.as_bytes(), u64::MAX, Expect::default())
+            .unwrap()
+    };
+    let entry = Entry {
+        path: "junit.xml".into(),
+        digest: staged.digest(),
+        len: staged.len(),
+        mode: 0o644,
+    };
+    let (objects, tenant) = (Arc::clone(&api.objects), api.tenant);
+    api.store
+        .writer()
+        .write(move |tx| {
+            objects.commit(tx, &staged)?;
+            let version = objects.commit_manifest(tx, tenant, Kind::Artifact, &name, &[entry])?;
+            artifacts::record_class(
+                tx,
+                tenant,
+                run,
+                job,
+                attempt,
+                "reports",
+                None,
+                artifacts::State::Captured,
+                Some(version),
+                1,
+                1,
+                UnixMillis(UnixMillis::now().0 + 86_400_000),
+                UnixMillis::now(),
+            )
+            .map(|_| ())
+        })
+        .unwrap();
+    std::fs::remove_file(&path).unwrap();
+    damage(&path);
+    api.enqueue(attempt);
+    attempt
+}
+
+fn queued_attempts(api: &Api) -> i64 {
+    api.store
+        .read(|c| Ok(c.query_row("SELECT COUNT(*) FROM test_outcome_queue", [], |r| r.get(0))?))
+        .unwrap()
+}
+
+#[test]
+fn a_damaged_or_unreadable_manifest_delays_no_other_attempt_and_no_expiry() {
+    let api = Api::start();
+    let now = UnixMillis::now().0;
+    // Older than the retention window, so only expiry removes it.
+    let (run, job, attempt) = api.attempt(SHA_B, 1_000);
+    api.junit(
+        run,
+        job,
+        attempt,
+        &report(&[junit_case("com.acme.Calc", "ancient", false)]),
+    );
+    // Damaged for good: these contribute nothing and leave the queue.
+    unreadable_report(&api, now - 5_000, |path| {
+        std::fs::write(path, b"rot").unwrap()
+    });
+    // Failing to read is not damage: more of these than one round takes stay queued, and are stepped over.
+    let failing = outcomes::MAX_QUEUE_BATCH as i64 + 1;
+    for at in 0..failing {
+        unreadable_report(&api, now - 4_000 + at, |path| {
+            std::fs::create_dir(path).unwrap();
+        });
+    }
+    let (run, job, attempt) = api.attempt(SHA_A, now - 1_000);
+    api.junit(
+        run,
+        job,
+        attempt,
+        &report(&[junit_case("com.acme.Calc", "adds", true)]),
+    );
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let rows = |sql: &'static str| -> i64 {
+        api.store
+            .read(|c| Ok(c.query_row(sql, [], |r| r.get(0))?))
+            .unwrap()
+    };
+    loop {
+        let recent = rows("SELECT COUNT(*) FROM test_outcomes WHERE name = 'adds'");
+        let ancient = rows("SELECT COUNT(*) FROM test_outcomes WHERE name = 'ancient'");
+        if (recent, ancient, queued_attempts(&api)) == (1, 0, failing) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "recent {recent}, ancient {ancient}, queued {}",
+            queued_attempts(&api)
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
