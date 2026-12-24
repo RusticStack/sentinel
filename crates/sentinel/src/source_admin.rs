@@ -279,6 +279,16 @@ pub fn load_github(
     Ok(github)
 }
 
+/// Loads every policy and GitHub file under `root` that a start would load, and keeps none.
+pub fn check_files(root: &Path) -> Result<(), Error> {
+    load_destinations(root)?;
+    load_runner_policy(root)?;
+    load_app(root)?;
+    load_webhook_secret(root)?;
+    load_sign_in(root)?;
+    Ok(())
+}
+
 pub fn load_destinations(root: &Path) -> Result<Vec<String>, Error> {
     let path = root.join("source-destinations.json");
     if !path.exists() {
