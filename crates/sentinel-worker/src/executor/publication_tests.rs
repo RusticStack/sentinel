@@ -438,3 +438,46 @@ fn an_artifact_the_controller_never_answered_is_closed_there_before_the_next_beg
     assert_eq!(bed.publish(attempt, "docs"), Outcome::Published);
     assert_eq!(*bed.controller.absent.lock().unwrap(), ["dist"]);
 }
+
+/// A hand-off that crosses the wire while the worker is not ready is refused whatever capacity the session stated.
+#[test]
+fn a_worker_that_is_not_ready_refuses_attempts_and_runners() {
+    let bed = attach(Controller::storing());
+    let image = format!("example.test/runner@sha256:{}", "0".repeat(64));
+    bed.executor.set_runner_policy(crate::runner::Policy {
+        image: crate::runner::Image::parse(&image),
+        guard: crate::microvm::net::Guard { link: Vec::new() },
+        actions: Some("192.0.2.1".parse().unwrap()),
+        sandbox: crate::runner::Sandbox::Container,
+    });
+    let taken = || {
+        let offer = Offer {
+            attempt: AttemptId::new(),
+            tenant: TenantId::new(),
+            run: sentinel_core::RunId::new(),
+            job: sentinel_core::JobId::new(),
+            fence: Fence(1),
+            lease_until: UnixMillis(UnixMillis::now().0 + 30_000),
+            cpu_millis: 1_000,
+            memory_bytes: 1 << 30,
+            image_digest: String::new(),
+            image_platform: String::new(),
+            job_index: 0,
+        };
+        let runner = session::RunnerLeaseWire {
+            lease: lease(),
+            class: "sentinel-1cpu".into(),
+            lease_until_ms: UnixMillis::now().0 + 30_000,
+            cpu_millis: 1_000,
+            memory_bytes: 1 << 30,
+        };
+        (
+            bed.executor.offered(&offer),
+            bed.executor.runner_offered(&runner),
+        )
+    };
+    bed.executor.ready.store(false, Ordering::Release);
+    assert_eq!(taken(), (false, false));
+    bed.executor.ready.store(true, Ordering::Release);
+    assert_eq!(taken(), (true, true));
+}

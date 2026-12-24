@@ -45,6 +45,17 @@ pub enum Notice {
         attempt: AttemptId,
         log_delivered: bool,
     },
+    /// The runtime answers and nothing of a previous process is left running: the worker takes work from now on.
+    Ready {
+        runtime: podman::Runtime,
+        recovered: Recovered,
+    },
+    /// The runtime does not answer, or what a previous process left could not be removed. The worker takes no
+    /// work and tries again after `retry`.
+    NotReady {
+        error: String,
+        retry: Duration,
+    },
     MirrorsUnavailable(String),
     SpoolRefused {
         attempt: AttemptId,
@@ -188,6 +199,9 @@ pub const DEFAULT_CANCEL_GRACE: Duration = Duration::from_secs(30);
 pub const LEASE_GUARD: Duration = Duration::from_secs(5);
 const LEASE: Duration = Duration::from_millis(sentinel_protocol::limits::LEASE_MS as u64);
 const WATCHDOG_INTERVAL: Duration = Duration::from_secs(1);
+
+/// The wait before a leftover the controller could not be told of is tried again.
+const ABANDON_RETRY: Duration = Duration::from_secs(1);
 pub const SPEC_RETRY: Duration = Duration::from_secs(10);
 const REPORT_RESEND: Duration = Duration::from_secs(5);
 const REPORT_KEEP: Duration = Duration::from_secs(600);
@@ -440,6 +454,9 @@ struct State {
     /// Runner-mode leases this worker holds, with the configuration once the controller delivers it.
     /// AR03 starts the runner with it; nothing here writes it anywhere.
     runners: HashMap<[u8; 16], HeldRunner>,
+    /// Runner sandboxes started and not yet destroyed, held or not: a shutdown waits for them as it does for
+    /// attempts, and a leftover pass keeps away from them.
+    sandboxes: HashSet<[u8; 16]>,
 }
 
 /// One ephemeral runner this worker has been given capacity for: the class reservation its offer
@@ -659,14 +676,15 @@ impl std::ops::Deref for Executor {
 pub struct Inner {
     root: PathBuf,
     worker: sentinel_core::WorkerId,
-    runtime: podman::Runtime,
+    /// Set once the runtime answered and recovery cleared what a previous process left; no offer is taken before.
+    ready: AtomicBool,
+    /// The thread that gets the worker ready and then watches its leases. It ends only by a panic.
+    watchdog: std::sync::OnceLock<thread::JoinHandle<()>>,
     images: Images,
     prefetch: crate::prefetch::Prefetcher,
     mirrors: Option<crate::checkout::Mirrors>,
     spool: Arc<SpoolSpace>,
     admission_floor: std::sync::atomic::AtomicU64,
-    /// Runner sandboxes started and not yet destroyed; a shutdown waits for them as it does for attempts.
-    sandboxes: std::sync::atomic::AtomicUsize,
     measured_disk: std::sync::atomic::AtomicBool,
     refusal_noted: Mutex<Option<Instant>>,
     /// What this worker states about runner mode, set once at start (no image: no runners at all).
@@ -685,11 +703,14 @@ pub struct Inner {
     /// A sandbox removal failed since the last container pass, so a pass is worth its `podman ps`.
     sandbox_leak: std::sync::atomic::AtomicBool,
     notify: Box<dyn Fn(Notice) + Send + Sync>,
-    recovered: Recovered,
     costs: sentinel_cache::CostBook,
 }
 
 const REFUSAL_NOTICE_EVERY: Duration = Duration::from_secs(30);
+
+/// The first and the longest wait between two tries to get the worker ready.
+const READY_RETRY_MIN: Duration = Duration::from_secs(1);
+const READY_RETRY_MAX: Duration = Duration::from_secs(60);
 
 const IMAGE_SWEEP_EVERY: Duration = Duration::from_secs(60);
 
@@ -787,13 +808,14 @@ impl Default for StorageBudgets {
 }
 
 impl Executor {
+    /// Starts the executor. A runtime that does not answer, or a leftover that cannot be removed, does not fail
+    /// it: the executor then exists without being ready, takes no work and keeps trying.
     pub fn start(
         root: PathBuf,
         worker: sentinel_core::WorkerId,
         notify: impl Fn(Notice) + Send + Sync + 'static,
         git_mirrors: bool,
     ) -> Result<Executor> {
-        let runtime = podman::probe()?;
         for dir in [
             crate::workspace::WORKSPACES_DIR,
             crate::checkout::MIRRORS_DIR,
@@ -814,65 +836,56 @@ impl Executor {
         } else {
             None
         };
-        let (recovered, leftovers) = recovery::recover(&root, worker)?;
         let images = Images::for_worker_data_dir(&root)?;
         let prefetch = crate::prefetch::Prefetcher::new(
             images.clone(),
             crate::prefetch::Bounds::default(),
             crate::prefetch::PodmanProbe::new(),
         );
-        let executor = Executor::assemble(
-            root,
-            worker,
-            runtime,
-            images,
-            prefetch,
-            mirrors,
-            Box::new(notify),
-            recovered,
-            leftovers,
-        );
+        let executor =
+            Executor::assemble(root, worker, images, prefetch, mirrors, Box::new(notify));
+        // The first try is made here, so a healthy worker states its capacity in its first hello.
+        let first = Inner::get_ready(&executor.0, READY_RETRY_MIN);
         let watched = Arc::downgrade(&executor.0);
-        let _ = thread::Builder::new()
-            .name("sentinel-cache-gc".into())
-            .spawn(move || {
-                if let Some(inner) = watched.upgrade() {
-                    inner.sweep_caches();
-                }
-            });
-        let watched = Arc::downgrade(&executor.0);
-        thread::Builder::new()
+        let watchdog = thread::Builder::new()
             .name("sentinel-lease-watchdog".into())
             .spawn(move || {
-                while let Some(inner) = watched.upgrade() {
+                let mut retry = first;
+                let mut swept = false;
+                loop {
+                    thread::sleep(retry.unwrap_or(WATCHDOG_INTERVAL));
+                    let Some(inner) = watched.upgrade() else {
+                        return;
+                    };
+                    if let Some(waited) = retry {
+                        retry = Inner::get_ready(&inner, (waited * 2).min(READY_RETRY_MAX));
+                        continue;
+                    }
+                    swept = swept || Inner::first_sweep(&inner);
                     inner.watch_lease();
                     inner.watch_specs();
                     Inner::spawn_reaper(&inner);
-                    drop(inner);
-                    thread::sleep(WATCHDOG_INTERVAL);
                 }
             })?;
+        let _ = executor.watchdog.set(watchdog);
         Ok(executor)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn assemble(
         root: PathBuf,
         worker: sentinel_core::WorkerId,
-        runtime: podman::Runtime,
         images: Images,
         prefetch: crate::prefetch::Prefetcher,
         mirrors: Option<crate::checkout::Mirrors>,
         notify: Box<dyn Fn(Notice) + Send + Sync>,
-        recovered: Recovered,
-        leftovers: Vec<Leftover>,
     ) -> Executor {
         let spool = SpoolSpace::new(root.clone(), DEFAULT_SPOOL_RESERVE, DEFAULT_SPOOL_QUOTA);
         let floor = admission_floor(crate::spool::filesystem_bytes(&root).unwrap_or(0));
         Executor(Arc::new(Inner {
             root,
             worker,
-            runtime,
+            ready: AtomicBool::new(false),
+            watchdog: std::sync::OnceLock::new(),
             images,
             prefetch,
             mirrors,
@@ -889,15 +902,15 @@ impl Executor {
                 network: podman::Network::None,
                 runtime: attempt::Runtime::default(),
                 prepare_hold: Duration::ZERO,
-                leftovers,
+                leftovers: Vec::new(),
                 recovering: HashMap::new(),
                 artifact_waits: HashMap::new(),
                 runner_waits: HashMap::new(),
                 draining: false,
                 runners: HashMap::new(),
+                sandboxes: HashSet::new(),
             }),
             admission_floor: std::sync::atomic::AtomicU64::new(floor),
-            sandboxes: std::sync::atomic::AtomicUsize::new(0),
             measured_disk: std::sync::atomic::AtomicBool::new(false),
             refusal_noted: Mutex::new(None),
             runner_policy: std::sync::OnceLock::new(),
@@ -911,7 +924,6 @@ impl Executor {
             leftover_reaping: std::sync::atomic::AtomicBool::new(false),
             leftover_reported: Mutex::new(HashSet::new()),
             sandbox_leak: std::sync::atomic::AtomicBool::new(false),
-            recovered,
             costs: sentinel_cache::CostBook::new(),
         }))
     }
@@ -981,8 +993,10 @@ impl Executor {
         // guest or container left behind once the worker exits would have none.
         let until = Instant::now() + grace;
         let (left, sandboxes) = loop {
-            let left = self.state().live.len();
-            let sandboxes = self.sandboxes.load(Ordering::Acquire);
+            let (left, sandboxes) = {
+                let state = self.state();
+                (state.live.len(), state.sandboxes.len())
+            };
             if (left == 0 && sandboxes == 0) || Instant::now() >= until {
                 break (left, sandboxes);
             }
@@ -1282,6 +1296,54 @@ impl Executor {
 }
 
 impl Inner {
+    /// One try to get the worker ready: probe the runtime and clear what a previous process left. An attempt whose
+    /// container still runs must not be run again beside it, so nothing is accepted before this succeeds. Returns
+    /// `retry`, the wait before the next try, unless the worker is ready.
+    fn get_ready(inner: &Arc<Inner>, retry: Duration) -> Option<Duration> {
+        let settled = podman::probe().and_then(|runtime| {
+            let (recovered, leftovers) = recovery::recover(&inner.root, inner.worker)?;
+            Ok((runtime, recovered, leftovers))
+        });
+        let (runtime, recovered, leftovers) = match settled {
+            Ok(settled) => settled,
+            Err(error) => {
+                (inner.notify)(Notice::NotReady {
+                    error: error.to_string(),
+                    retry,
+                });
+                return Some(retry);
+            }
+        };
+        inner.state().leftovers = leftovers;
+        inner.ready.store(true, Ordering::Release);
+        (inner.notify)(Notice::Ready { runtime, recovered });
+        None
+    }
+
+    /// The first cache and image sweep, on a thread of its own. It waits for the settings that come after the start:
+    /// with the budgets not stated and the runner image not named, it would remove what the operator keeps.
+    fn first_sweep(inner: &Arc<Inner>) -> bool {
+        if inner.runner_policy.get().is_none() {
+            return false;
+        }
+        let watched = Arc::downgrade(inner);
+        let _ = thread::Builder::new()
+            .name("sentinel-cache-gc".into())
+            .spawn(move || {
+                if let Some(inner) = watched.upgrade() {
+                    inner.sweep_caches();
+                }
+            });
+        true
+    }
+
+    /// Whether the thread that watches this executor's leases still runs. Without it a lost lease is not noticed.
+    pub fn watched(&self) -> bool {
+        self.watchdog
+            .get()
+            .is_some_and(|watchdog| !watchdog.is_finished())
+    }
+
     /// Runs one runner sandbox to its end and removes it, whatever the outcome. The configuration
     /// is handed over on the runner's standard input and wiped before this returns; the sandbox
     /// goes whether the runner finished, was canceled or failed to start.
@@ -1300,21 +1362,28 @@ impl Inner {
         });
         wipe(&mut config);
         let removed = plan.destroy();
-        match (outcome, removed) {
-            (Ok(exit), _) => (self.notify)(Notice::RunnerEnded {
+        if removed.is_err() {
+            self.sandbox_leak.store(true, Ordering::Release);
+        }
+        (self.notify)(match (outcome, removed) {
+            (Ok(exit), Ok(())) => Notice::RunnerEnded {
                 lease,
                 code: exit.code,
                 canceled: exit.canceled,
-            }),
-            (Err(error), Err(remove)) => (self.notify)(Notice::RunnerFailed {
+            },
+            (Ok(_), Err(remove)) => Notice::RunnerFailed {
+                lease,
+                error: format!("the runner ended, but not its sandbox: {remove}"),
+            },
+            (Err(error), Err(remove)) => Notice::RunnerFailed {
                 lease,
                 error: format!("{error}; and its sandbox: {remove}"),
-            }),
-            (Err(error), Ok(())) => (self.notify)(Notice::RunnerFailed {
+            },
+            (Err(error), Ok(())) => Notice::RunnerFailed {
                 lease,
                 error: error.to_string(),
-            }),
-        }
+            },
+        });
         // The lease stays held until the controller stops it: the `completed` delivery ends it, and
         // the idle bound covers a runner nobody handed a job to.
     }
@@ -1322,10 +1391,6 @@ impl Inner {
     /// The measured cache costs the costly-hit rule reads; a cold-rebuild measurement is recorded here.
     pub fn costs(&self) -> &sentinel_cache::CostBook {
         &self.costs
-    }
-
-    pub fn runtime(&self) -> &podman::Runtime {
-        &self.runtime
     }
 
     /// The registry pull-through cache every pull from now on names. Set once at start, before any offer
@@ -1340,10 +1405,6 @@ impl Inner {
 
     pub fn prefetcher(&self) -> &crate::prefetch::Prefetcher {
         &self.prefetch
-    }
-
-    pub fn recovered(&self) -> &Recovered {
-        &self.recovered
     }
 
     pub fn spool_used(&self) -> u64 {
@@ -1368,8 +1429,20 @@ impl Inner {
         self.state().pending.len()
     }
 
-    fn abandon_leftovers(&self, leftovers: Vec<Leftover>, reporter: Reporter) {
-        for leftover in leftovers {
+    /// Hands what a previous process left to the controller, one at a time: whatever a lost session interrupts
+    /// stays in the state for the next one.
+    fn abandon_leftovers(&self) {
+        loop {
+            let (leftover, reporter) = {
+                let mut state = self.state();
+                let Some(reporter) = state.reporter.clone() else {
+                    return;
+                };
+                let Some(leftover) = state.leftovers.pop() else {
+                    return;
+                };
+                (leftover, reporter)
+            };
             let delivered = if leftover.spooled {
                 match LogPipe::recover(&self.spool, leftover.attempt, Some(reporter.clone())) {
                     Ok(pipe) => {
@@ -1391,7 +1464,9 @@ impl Inner {
             };
             if reporter.abandon(leftover.attempt, leftover.fence).is_err() {
                 self.state().leftovers.push(leftover);
-                return;
+                // The next session may be attached already, with its own pass over what was left then.
+                thread::sleep(ABANDON_RETRY);
+                continue;
             }
             recovery::unmark(&self.root, leftover.attempt);
             (self.notify)(Notice::Abandoned {
@@ -1529,6 +1604,17 @@ impl Inner {
             || state.starting.contains_key(&attempt)
     }
 
+    /// Whether the lease, in hex, may still have a sandbox or a directory in progress in this process.
+    fn is_runner_active(&self, lease: &str) -> bool {
+        let state = self.state();
+        state
+            .runners
+            .keys()
+            .chain(&state.sandboxes)
+            .filter_map(|lease| sentinel_core::RunnerLeaseId::from_bytes(*lease).ok())
+            .any(|held| crate::runner::hex16(held) == lease)
+    }
+
     /// Whether a leftover pass is due, and if so claims it: at most one pass at a time, and at most one per
     /// [`LEFTOVER_SWEEP_EVERY`]. The claim is released by [`ReapDone`].
     fn claim_leftover_pass(&self) -> bool {
@@ -1571,8 +1657,9 @@ impl Inner {
         }
     }
 
-    /// Removes the workspaces and job `/tmp` directories of attempts that are no longer running, and the
-    /// containers of such attempts after a failed removal. Notices name what could not be removed, once.
+    /// Removes the workspaces and job `/tmp` directories of attempts that are no longer running, the directories
+    /// of runners that are not either, and the containers of both after a failed removal. Notices name what of an
+    /// attempt could not be removed, once.
     fn reap_leftovers(&self) {
         let Ok(reaped) =
             crate::workspace::reap_leftovers(&self.root, |attempt| self.is_active(attempt))
@@ -1591,9 +1678,10 @@ impl Inner {
             .unwrap_or_else(|p| p.into_inner())
             .retain(|attempt| reaped.failed.iter().any(|(failed, _)| failed == attempt));
         self.reap_containers();
+        crate::runner::reap_dirs(&self.root, |lease| self.is_runner_active(lease));
     }
 
-    /// Removes the containers of finished attempts that an earlier removal failed to remove: an exited
+    /// Removes the containers of finished attempts and runners that an earlier removal failed to remove: an exited
     /// container pins its image, so image reclaim would skip it for good. Costs a `podman ps` only after such
     /// a failure.
     fn reap_containers(&self) {
@@ -1603,14 +1691,19 @@ impl Inner {
         }
         let mut clean = true;
         for store in podman::Store::all(&self.root) {
-            let Ok(owned) = podman::owned_in(self.worker, &store) else {
+            let Ok(names) = podman::names_in(self.worker, &store) else {
                 clean = false;
                 continue;
             };
-            for (attempt, name) in owned {
+            for name in names {
                 // Listed before asked about, as for workspaces: a container of an attempt that is not active
                 // when asked belongs to no step in progress.
-                if self.is_active(attempt) {
+                let active = match podman::attempt_of(&name) {
+                    Some(attempt) => self.is_active(attempt),
+                    None => crate::runner::lease_of(&name)
+                        .is_some_and(|lease| self.is_runner_active(lease)),
+                };
+                if active {
                     continue;
                 }
                 clean &= podman::remove_named(&name, &store).is_ok();
@@ -2195,6 +2288,10 @@ impl artifacts::Sink for Inner {
 }
 
 impl LinkExecutor for Executor {
+    fn ready(&self) -> bool {
+        self.ready.load(Ordering::Acquire)
+    }
+
     fn availability(&self) -> Option<(u64, sentinel_protocol::negotiate::Availability)> {
         let version = self.images.version().wrapping_add(
             self.cache_version
@@ -2233,7 +2330,7 @@ impl LinkExecutor for Executor {
         let Some(policy) = self.runner_policy.get() else {
             return false;
         };
-        if !policy.admits(lease.cpu_millis, lease.memory_bytes) {
+        if !self.ready() || !policy.admits(lease.cpu_millis, lease.memory_bytes) {
             return false;
         }
         let mut state = self.state();
@@ -2325,7 +2422,7 @@ impl LinkExecutor for Executor {
             disk_bytes: 0,
             lifetime_secs: 0,
         };
-        let dir = self.root.join("runners").join(crate::runner::hex16(id));
+        let dir = crate::runner::dir_of(&self.root, id);
         let publisher = Some(Arc::new(RunnerPublisher {
             inner: Arc::clone(&self.0),
             lease: *id.as_bytes(),
@@ -2390,15 +2487,15 @@ impl LinkExecutor for Executor {
             };
             held.running = Some(Arc::clone(&cancel));
             held.actions = Some(Arc::clone(&actions));
+            state.sandboxes.insert(lease);
         }
-        self.sandboxes.fetch_add(1, Ordering::AcqRel);
         let inner = Arc::clone(&self.0);
         let spawned = thread::Builder::new()
             .name(plan.name().to_owned())
             .spawn(move || {
                 let _endpoint = actions;
                 inner.run_sandbox(id, plan, config, cancel);
-                inner.sandboxes.fetch_sub(1, Ordering::AcqRel);
+                inner.state().sandboxes.remove(&lease);
             });
         if spawned.is_err() {
             // No thread, no runner: the configuration is wiped and the lease is dropped, so the
@@ -2407,8 +2504,9 @@ impl LinkExecutor for Executor {
                 lease: id,
                 error: "the worker could not start a thread for the runner".to_owned(),
             });
-            self.sandboxes.fetch_sub(1, Ordering::AcqRel);
-            self.state().runners.remove(&lease);
+            let mut state = self.state();
+            state.sandboxes.remove(&lease);
+            state.runners.remove(&lease);
         }
     }
 
@@ -2445,6 +2543,9 @@ impl LinkExecutor for Executor {
     }
 
     fn offered(&self, offer: &Offer) -> bool {
+        if !self.ready() {
+            return false;
+        }
         let state = self.state();
         if state.live.contains_key(&offer.attempt) || state.awaiting.contains_key(&offer.attempt) {
             return true;
@@ -2615,10 +2716,11 @@ impl LinkExecutor for Executor {
 
     fn attached(&self, reporter: Reporter) {
         self.report_actions();
-        let (pending, pipes) = {
+        let (leftovers, pending, pipes) = {
             let mut state = self.state();
             state.reporter = Some(reporter.clone());
             (
+                !state.leftovers.is_empty(),
                 std::mem::take(&mut state.pending),
                 state
                     .live
@@ -2630,27 +2732,12 @@ impl LinkExecutor for Executor {
         for pipe in pipes {
             pipe.attached(reporter.clone());
         }
-        let leftovers = std::mem::take(&mut self.state().leftovers);
-        if !leftovers.is_empty() {
-            let slot = Arc::new(Mutex::new(Some(leftovers)));
-            let hand = Arc::clone(&slot);
+        if leftovers {
             let executor = Arc::clone(&self.0);
-            let reporter = reporter.clone();
-            let spawned = thread::Builder::new()
+            // Without a thread they stay for the next session.
+            let _ = thread::Builder::new()
                 .name("sentinel-recovery".into())
-                .spawn(move || {
-                    let leftovers = hand
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .take()
-                        .unwrap_or_default();
-                    executor.abandon_leftovers(leftovers, reporter);
-                });
-            if spawned.is_err()
-                && let Some(leftovers) = slot.lock().unwrap_or_else(|p| p.into_inner()).take()
-            {
-                self.state().leftovers = leftovers;
-            }
+                .spawn(move || executor.abandon_leftovers());
         }
         for (attempt, fence, event, summary) in pending {
             let sent = match &summary {
@@ -3086,12 +3173,6 @@ mod bookkeeping_tests {
         let executor = Executor::assemble(
             root.to_path_buf(),
             sentinel_core::WorkerId::new(),
-            podman::Runtime {
-                version: String::new(),
-                oci_runtime: String::new(),
-                cgroup_version: String::new(),
-                cgroup_manager: String::new(),
-            },
             images,
             prefetch,
             None,
@@ -3105,9 +3186,8 @@ mod bookkeeping_tests {
                 };
                 seen.lock().unwrap().push(line);
             }),
-            Recovered::default(),
-            Vec::new(),
         );
+        executor.ready.store(true, Ordering::Release);
         (executor, notices)
     }
 
@@ -3128,6 +3208,33 @@ mod bookkeeping_tests {
     fn exists(root: &Path, attempt: AttemptId) -> bool {
         let parent = root.join(crate::workspace::WORKSPACES_DIR);
         parent.join(attempt.to_string()).exists() || parent.join(format!("{attempt}.tmp")).exists()
+    }
+
+    #[test]
+    fn a_directory_left_by_a_finished_runner_is_reaped_by_the_running_worker() {
+        let dir = tempfile::tempdir().unwrap();
+        let (executor, _) = executor(dir.path());
+        let [left, held, ending] = [(); 3].map(|()| sentinel_core::RunnerLeaseId::new());
+        let checkout = |lease| crate::runner::dir_of(dir.path(), lease).join("work");
+        for lease in [left, held, ending] {
+            crate::private_dir_all(&checkout(lease)).unwrap();
+        }
+        executor.state().runners.insert(
+            *held.as_bytes(),
+            HeldRunner {
+                cpu_millis: 1_000,
+                memory_bytes: 1 << 30,
+                running: None,
+                scope: None,
+                actions: None,
+            },
+        );
+        // Its lease is over, its sandbox is still being removed.
+        executor.state().sandboxes.insert(*ending.as_bytes());
+        reap_due_now(&executor);
+        assert!(!crate::runner::dir_of(dir.path(), left).exists());
+        assert!(checkout(held).exists());
+        assert!(checkout(ending).exists());
     }
 
     #[test]

@@ -3050,28 +3050,7 @@ fn start_replicator(
 #[cfg(feature = "worker")]
 mod worker_role {
     use super::*;
-    use sentinel_core::AttemptId;
-    use sentinel_link::session::{Capacity, Executor as LinkExecutor, Offer};
-
-    struct NoExecutor;
-    impl LinkExecutor for NoExecutor {
-        fn offered(&self, offer: &Offer) -> bool {
-            tracing::warn!(event = "offer_declined", attempt = %offer.attempt, job = %offer.job, "no executor: rootless Podman is unavailable");
-            false
-        }
-        fn stop(&self, _: AttemptId) {}
-        fn cancel(&self, _: AttemptId) {}
-        fn held(&self) -> Vec<AttemptId> {
-            Vec::new()
-        }
-        fn renewed(&self, _: sentinel_core::UnixMillis) {}
-        fn attached(&self, _: sentinel_link::session::Reporter) {}
-        fn detached(&self) {}
-        fn spec(&self, _: AttemptId, _: sentinel_link::session::JobContext, _: Vec<u8>) {}
-        fn no_spec(&self, _: AttemptId) {}
-        fn log_acked(&self, _: AttemptId, _: u64) {}
-        fn log_refused(&self, _: AttemptId) {}
-    }
+    use sentinel_link::session::Capacity;
 
     #[expect(
         clippy::too_many_arguments,
@@ -3089,7 +3068,7 @@ mod worker_role {
         runtime: sentinel_worker::attempt::Runtime,
         metrics: Arc<crate::worker_metrics::Metrics>,
         registry_cache: Option<RegistryCacheSetting>,
-    ) -> Box<dyn LinkExecutor> {
+    ) -> Result<sentinel_worker::executor::Executor, Error> {
         let dispatch = tracing::dispatcher::get_default(Clone::clone);
         let span = tracing::Span::current();
         let counted = Arc::clone(&metrics);
@@ -3097,6 +3076,20 @@ mod worker_role {
             counted.count(&notice);
             tracing::dispatcher::with_default(&dispatch, || {
                 span.in_scope(|| match notice {
+                    sentinel_worker::executor::Notice::Ready { runtime, recovered } => {
+                        tracing::info!(
+                            event = "executor_ready",
+                            podman = %runtime.version,
+                            oci_runtime = %runtime.oci_runtime,
+                            cgroup_manager = %runtime.cgroup_manager,
+                            leftovers = recovered.leftovers.len(),
+                            containers_removed = recovered.containers_removed,
+                            workspaces_removed = recovered.workspaces_removed
+                        );
+                    }
+                    sentinel_worker::executor::Notice::NotReady { error, retry } => {
+                        tracing::warn!(event = "executor_unavailable", error = %error, retry_ms = retry.as_millis() as u64, "this worker states no capacity and takes no work until this is resolved");
+                    }
                     sentinel_worker::executor::Notice::Started(attempt) => {
                         tracing::info!(event = "attempt_started", attempt = %attempt);
                     }
@@ -3177,102 +3170,85 @@ mod worker_role {
                 })
             })
         };
-        match sentinel_worker::executor::Executor::start(
+        let executor = sentinel_worker::executor::Executor::start(
             data_dir.to_path_buf(),
             worker,
             notify,
             git_mirrors,
-        ) {
-            Ok(executor) => {
-                executor.set_spool_limits(
-                    spool
-                        .0
-                        .unwrap_or(sentinel_worker::spool::DEFAULT_SPOOL_RESERVE),
-                    spool
-                        .1
-                        .unwrap_or(sentinel_worker::spool::DEFAULT_SPOOL_QUOTA),
+        )
+        .map_err(|error| Error::runtime(format!("cannot start the executor: {error}")))?;
+        executor.set_spool_limits(
+            spool
+                .0
+                .unwrap_or(sentinel_worker::spool::DEFAULT_SPOOL_RESERVE),
+            spool
+                .1
+                .unwrap_or(sentinel_worker::spool::DEFAULT_SPOOL_QUOTA),
+        );
+        let sized = sentinel_worker::executor::StorageBudgets::sized(
+            sentinel_worker::spool::filesystem_bytes(data_dir).unwrap_or(0),
+        );
+        let budgets = sentinel_worker::executor::StorageBudgets {
+            cache_bytes: budgets[0].unwrap_or(sized.cache_bytes),
+            mirror_bytes: budgets[1].unwrap_or(sized.mirror_bytes),
+            image_bytes: budgets[2].unwrap_or(sized.image_bytes),
+        };
+        tracing::info!(
+            event = "worker_budgets",
+            cache_bytes = budgets.cache_bytes,
+            mirror_bytes = budgets.mirror_bytes,
+            image_bytes = budgets.image_bytes
+        );
+        executor.set_storage_budgets(budgets);
+        executor.set_measured_disk(measured_disk);
+        executor.set_job_network(network);
+        if let Some(setting) = &registry_cache
+            && let Some(cache) = start_registry_cache(data_dir, setting)
+        {
+            executor.set_registry_cache(cache);
+        }
+        let runner_image = runner.image.as_ref().map(|image| image.as_str().to_owned());
+        let runner_sandbox = runner.sandbox;
+        if runner_image.is_some()
+            && runner_sandbox == sentinel_worker::runner::Sandbox::Microvm
+            && runtime.microvm.is_none()
+        {
+            tracing::warn!(
+                event = "runner_microvm_unavailable",
+                "runner.sandbox = \"microvm\" but the microVM setup is not ready: this worker declines every runner offer"
+            );
+        }
+        executor.set_runner_policy(runner);
+        let microvm_egress =
+            network == sentinel_worker::podman::Network::Egress && runtime.microvm.is_some();
+        executor.set_runtime(runtime);
+        if network == sentinel_worker::podman::Network::Egress {
+            tracing::warn!(
+                event = "job_egress_enabled",
+                "job containers on this worker have outbound network (job_network = \"egress\")"
+            );
+        }
+        if let Some(image) = runner_image {
+            tracing::info!(
+                event = "runner_mode_ready",
+                image,
+                sandbox = runner_sandbox.as_str(),
+                egress = network == sentinel_worker::podman::Network::Egress,
+                "this worker starts one ephemeral GitHub Actions runner per leased job"
+            );
+        }
+        if microvm_egress {
+            let missing = sentinel_worker::microvm::net::missing_prerequisites();
+            if !missing.is_empty() {
+                tracing::warn!(
+                    event = "microvm_egress_unavailable",
+                    missing = %missing.join(", "),
+                    "microVM jobs on this worker cannot get network until these are installed"
                 );
-                let sized = sentinel_worker::executor::StorageBudgets::sized(
-                    sentinel_worker::spool::filesystem_bytes(data_dir).unwrap_or(0),
-                );
-                let budgets = sentinel_worker::executor::StorageBudgets {
-                    cache_bytes: budgets[0].unwrap_or(sized.cache_bytes),
-                    mirror_bytes: budgets[1].unwrap_or(sized.mirror_bytes),
-                    image_bytes: budgets[2].unwrap_or(sized.image_bytes),
-                };
-                tracing::info!(
-                    event = "worker_budgets",
-                    cache_bytes = budgets.cache_bytes,
-                    mirror_bytes = budgets.mirror_bytes,
-                    image_bytes = budgets.image_bytes
-                );
-                executor.set_storage_budgets(budgets);
-                executor.set_measured_disk(measured_disk);
-                executor.set_job_network(network);
-                if let Some(setting) = &registry_cache
-                    && let Some(cache) = start_registry_cache(data_dir, setting)
-                {
-                    executor.set_registry_cache(cache);
-                }
-                let runner_image = runner.image.as_ref().map(|image| image.as_str().to_owned());
-                let runner_sandbox = runner.sandbox;
-                if runner_image.is_some()
-                    && runner_sandbox == sentinel_worker::runner::Sandbox::Microvm
-                    && runtime.microvm.is_none()
-                {
-                    tracing::warn!(
-                        event = "runner_microvm_unavailable",
-                        "runner.sandbox = \"microvm\" but the microVM setup is not ready: this worker declines every runner offer"
-                    );
-                }
-                executor.set_runner_policy(runner);
-                let microvm_egress = network == sentinel_worker::podman::Network::Egress
-                    && runtime.microvm.is_some();
-                executor.set_runtime(runtime);
-                if network == sentinel_worker::podman::Network::Egress {
-                    tracing::warn!(
-                        event = "job_egress_enabled",
-                        "job containers on this worker have outbound network (job_network = \"egress\")"
-                    );
-                }
-                if let Some(image) = runner_image {
-                    tracing::info!(
-                        event = "runner_mode_ready",
-                        image,
-                        sandbox = runner_sandbox.as_str(),
-                        egress = network == sentinel_worker::podman::Network::Egress,
-                        "this worker starts one ephemeral GitHub Actions runner per leased job"
-                    );
-                }
-                if microvm_egress {
-                    let missing = sentinel_worker::microvm::net::missing_prerequisites();
-                    if !missing.is_empty() {
-                        tracing::warn!(
-                            event = "microvm_egress_unavailable",
-                            missing = %missing.join(", "),
-                            "microVM jobs on this worker cannot get network until these are installed"
-                        );
-                    }
-                }
-                let runtime = executor.runtime();
-                let recovered = executor.recovered();
-                tracing::info!(
-                    event = "executor_ready",
-                    podman = %runtime.version,
-                    oci_runtime = %runtime.oci_runtime,
-                    cgroup_manager = %runtime.cgroup_manager,
-                    leftovers = recovered.leftovers.len(),
-                    containers_removed = recovered.containers_removed,
-                    workspaces_removed = recovered.workspaces_removed
-                );
-                let _ = metrics.executor.set(executor.clone());
-                Box::new(executor)
-            }
-            Err(error) => {
-                tracing::warn!(event = "executor_unavailable", error = %error, "offers will be declined");
-                Box::new(NoExecutor)
             }
         }
+        let _ = metrics.executor.set(executor.clone());
+        Ok(executor)
     }
 
     /// The isolation preference and microVM setup a worker configuration states (the default preference and
@@ -3743,7 +3719,7 @@ mod worker_role {
             runtime,
             Arc::clone(&metrics),
             link.registry_cache.clone(),
-        );
+        )?;
         if let Some(listen) = link.metrics_listen {
             let bound = crate::worker_metrics::serve(
                 listen,
@@ -3766,7 +3742,7 @@ mod worker_role {
                             settings,
                             identity,
                             enrollment,
-                            &*executor,
+                            &executor,
                             &grip,
                             &|event| match event {
                                 sentinel_link::worker::Event::Connected { worker, enrolled } => {
