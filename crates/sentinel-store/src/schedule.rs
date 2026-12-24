@@ -369,11 +369,12 @@ fn reclaim(tx: &Transaction<'_>, now: UnixMillis, limit: u32) -> Result<(Vec<Cla
             settle(tx, repo, at_ms, State::Overlap, None, now)?;
             return Ok(true);
         }
-        let changed = tx.execute(
-            "UPDATE schedule_occurrences SET claimed_ms = ?3
+        let changed = tx
+            .prepare_cached(
+                "UPDATE schedule_occurrences SET claimed_ms = ?3
              WHERE schedule_id = ?1 AND at_ms = ?2 AND state = 1",
-            params![repo.as_bytes(), at_ms, now.0],
-        )?;
+            )?
+            .execute(params![repo.as_bytes(), at_ms, now.0])?;
         if changed == 1 {
             claims.push(Claim {
                 schedule,
@@ -453,10 +454,14 @@ fn advance(tx: &Transaction<'_>, schedule: Schedule, now: UnixMillis) -> Result<
         )?;
     }
     // Monotone: a second controller's later pass cannot move the cursor back.
-    tx.execute(
+    tx.prepare_cached(
         "UPDATE schedules SET next_at_ms = MAX(next_at_ms, ?1), updated_ms = ?2 WHERE repo_id = ?3",
-        params![next.unwrap_or(i64::MAX), now.0, schedule.repo.as_bytes()],
-    )?;
+    )?
+    .execute(params![
+        next.unwrap_or(i64::MAX),
+        now.0,
+        schedule.repo.as_bytes()
+    ])?;
     Ok(claimed.then_some(Claim {
         schedule,
         at_ms: latest,
@@ -479,32 +484,34 @@ fn record(
     now: UnixMillis,
 ) -> Result<bool> {
     if let Some(first) = first_missed {
-        tx.execute(
+        tx.prepare_cached(
             "INSERT OR IGNORE INTO schedule_occurrences
                 (schedule_id, at_ms, tenant_id, state, claimed_ms, settled_ms, skipped, reason)
              VALUES(?1, ?2, ?3, ?4, ?5, ?5, ?6, ?7)",
-            params![
-                schedule.repo.as_bytes(),
-                first,
-                schedule.tenant.as_bytes(),
-                State::Missed as i64,
-                now.0,
-                skipped,
-                if truncated {
-                    Some("gap_over_scan")
-                } else {
-                    reason
-                }
-            ],
-        )?;
+        )?
+        .execute(params![
+            schedule.repo.as_bytes(),
+            first,
+            schedule.tenant.as_bytes(),
+            State::Missed as i64,
+            now.0,
+            skipped,
+            if truncated {
+                Some("gap_over_scan")
+            } else {
+                reason
+            }
+        ])?;
     }
     // The gap row above owns the count of instants this pass did not fire, so this row states only
     // its own instant.
-    let changed = tx.execute(
-        "INSERT OR IGNORE INTO schedule_occurrences
+    let changed = tx
+        .prepare_cached(
+            "INSERT OR IGNORE INTO schedule_occurrences
             (schedule_id, at_ms, tenant_id, state, claimed_ms, settled_ms, reason)
          VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-        params![
+        )?
+        .execute(params![
             schedule.repo.as_bytes(),
             at_ms,
             schedule.tenant.as_bytes(),
@@ -512,8 +519,7 @@ fn record(
             (state == State::Claimed).then_some(now.0),
             (state != State::Claimed).then_some(now.0),
             reason
-        ],
-    )?;
+        ])?;
     Ok(changed == 1)
 }
 
@@ -527,17 +533,17 @@ pub fn settle(
     now: UnixMillis,
 ) -> Result<()> {
     debug_assert!(state != State::Claimed && state != State::Dispatched);
-    tx.execute(
+    tx.prepare_cached(
         "UPDATE schedule_occurrences SET state = ?3, settled_ms = ?4, reason = ?5
          WHERE schedule_id = ?1 AND at_ms = ?2 AND state = 1",
-        params![
-            repo.as_bytes(),
-            at_ms,
-            state as i64,
-            now.0,
-            reason.map(|r| r.chars().take(64).collect::<String>())
-        ],
-    )?;
+    )?
+    .execute(params![
+        repo.as_bytes(),
+        at_ms,
+        state as i64,
+        now.0,
+        reason.map(|r| r.chars().take(64).collect::<String>())
+    ])?;
     Ok(())
 }
 
@@ -550,11 +556,12 @@ pub fn dispatch_all(
     parts: &[crate::intake::Part<'_>],
     now: UnixMillis,
 ) -> Result<RunId> {
-    let changed = tx.execute(
-        "UPDATE schedule_occurrences SET settled_ms = ?3
+    let changed = tx
+        .prepare_cached(
+            "UPDATE schedule_occurrences SET settled_ms = ?3
          WHERE schedule_id = ?1 AND at_ms = ?2 AND state = 1",
-        params![claim.schedule.repo.as_bytes(), claim.at_ms, now.0],
-    )?;
+        )?
+        .execute(params![claim.schedule.repo.as_bytes(), claim.at_ms, now.0])?;
     if changed != 1 {
         return Err(Error::Conflict);
     }
@@ -578,18 +585,20 @@ pub fn dispatch_all(
     let run = first.ok_or(Error::InvalidInput(
         "a scheduled occurrence runs a pipeline",
     ))?;
-    let changed = tx.execute(
-        "UPDATE schedule_occurrences SET state = 2, run_id = ?3
+    let changed = tx
+        .prepare_cached(
+            "UPDATE schedule_occurrences SET state = 2, run_id = ?3
          WHERE schedule_id = ?1 AND at_ms = ?2 AND state = 1",
-        params![repo.as_bytes(), claim.at_ms, run.as_bytes()],
-    )?;
+        )?
+        .execute(params![repo.as_bytes(), claim.at_ms, run.as_bytes()])?;
     if changed != 1 {
         return Err(Error::Conflict);
     }
-    tx.execute(
-        "UPDATE schedules SET last_at_ms = ?2, last_run_id = ?3, updated_ms = ?4 WHERE repo_id = ?1",
-        params![repo.as_bytes(), claim.at_ms, run.as_bytes(), now.0],
-    )?;
+    tx.prepare_cached(
+        "UPDATE schedules SET last_at_ms = ?2, last_run_id = ?3, updated_ms = ?4
+         WHERE repo_id = ?1",
+    )?
+    .execute(params![repo.as_bytes(), claim.at_ms, run.as_bytes(), now.0])?;
     Ok(run)
 }
 

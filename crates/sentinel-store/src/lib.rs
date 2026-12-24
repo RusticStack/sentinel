@@ -254,7 +254,13 @@ pub enum Durability {
 
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Prepared statements one connection keeps. One job's life with the passes beside it uses 50 distinct ones on the writer
+/// and 39 on a reader (`store-cost-bench --modes statements`), 5 to 10 KiB each; a cache they do not fit in compiles most of
+/// them again every time. The rest is room for what sign-in, intake, retention and the interface run on the same connections.
+const STATEMENT_CACHE: usize = 128;
+
 fn configure(conn: &Connection, durability: Durability) -> Result<()> {
+    conn.set_prepared_statement_cache_capacity(STATEMENT_CACHE);
     conn.busy_timeout(BUSY_TIMEOUT)?;
     let sync = match durability {
         Durability::Full => "FULL",

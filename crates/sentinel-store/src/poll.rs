@@ -178,10 +178,17 @@ pub fn schedule(
     last_error: Option<&str>,
     now: UnixMillis,
 ) -> Result<()> {
-    tx.execute(
-        "UPDATE poll_configs SET next_poll_ms=?2,failures=?3,last_error=?4,updated_ms=?5 WHERE repo_id=?1",
-        params![repo.as_bytes(), next_poll_ms, failures, last_error, now.0],
-    )?;
+    tx.prepare_cached(
+        "UPDATE poll_configs SET next_poll_ms=?2,failures=?3,last_error=?4,updated_ms=?5
+         WHERE repo_id=?1",
+    )?
+    .execute(params![
+        repo.as_bytes(),
+        next_poll_ms,
+        failures,
+        last_error,
+        now.0
+    ])?;
     Ok(())
 }
 
@@ -332,10 +339,10 @@ pub fn admit(
         ) {
             Ok(intake::Accepted::Fresh(_)) | Ok(intake::Accepted::Duplicate(_)) => {
                 out.deleted += 1;
-                tx.execute(
+                tx.prepare_cached(
                     "DELETE FROM poll_observations WHERE repo_id=?1 AND ref_name=?2",
-                    params![repo.as_bytes(), name],
-                )?;
+                )?
+                .execute(params![repo.as_bytes(), name])?;
             }
             Err(Error::Overloaded) => out.deferred += 1,
             Err(e) => return Err(e),
@@ -378,10 +385,10 @@ fn observe(
     delivery: Option<DeliveryId>,
     now: UnixMillis,
 ) -> Result<()> {
-    tx.execute(
-        "INSERT INTO poll_observations(repo_id,tenant_id,ref_name,oid,peeled,delivery_id,observed_ms) VALUES(?1,?2,?3,?4,?5,?6,?7)
-         ON CONFLICT(repo_id,ref_name) DO UPDATE SET oid=?4,peeled=?5,delivery_id=?6,observed_ms=?7",
-        params![
+    tx.prepare_cached("INSERT INTO poll_observations(
+             repo_id,tenant_id,ref_name,oid,peeled,delivery_id,observed_ms)
+         VALUES(?1,?2,?3,?4,?5,?6,?7)
+         ON CONFLICT(repo_id,ref_name) DO UPDATE SET oid=?4,peeled=?5,delivery_id=?6,observed_ms=?7")?.execute(params![
             repo.as_bytes(),
             tenant.as_bytes(),
             tip.name.as_str(),
@@ -403,10 +410,17 @@ fn audit(
     now: UnixMillis,
 ) -> Result<()> {
     let recorded = actor.map(|a| *a.as_bytes());
-    tx.execute(
-        "INSERT INTO source_audit(tenant_id,repo_id,version,actor,action,at_ms) VALUES(?1,?2,0,?3,?4,?5)",
-        params![tenant.as_bytes(), repo.as_bytes(), recorded, action, now.0],
-    )?;
+    tx.prepare_cached(
+        "INSERT INTO source_audit(tenant_id,repo_id,version,actor,action,at_ms)
+         VALUES(?1,?2,0,?3,?4,?5)",
+    )?
+    .execute(params![
+        tenant.as_bytes(),
+        repo.as_bytes(),
+        recorded,
+        action,
+        now.0
+    ])?;
     Ok(())
 }
 
