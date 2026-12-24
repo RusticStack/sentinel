@@ -487,7 +487,7 @@ pub(crate) fn route(
                     ))
                 })
                 .map_err(store_error)?;
-            ok(json!({
+            let mut reply = json!({
                 "user": who.user.to_string(),
                 "username": username,
                 "email": address.as_ref().map(|(email, _)| email),
@@ -505,7 +505,11 @@ pub(crate) fn route(
                 "expires_ms": who.expires.map(|t| t.0),
                 "stepped_up": who.stepped_up,
                 "mfa": admin::mfa_enrolled(state, who.user)?,
-            }))
+            });
+            if let Some(csrf) = session_csrf(request, &who) {
+                reply["csrf"] = csrf.into();
+            }
+            ok(reply)
         }
         ("GET", ["api", "v1", "tenants"]) => views::my_tenants(state, request),
         ("GET", ["api", "v1", "tenants", slug, "sync"]) => views::sync(state, request, slug, query),
@@ -1257,6 +1261,20 @@ fn login(state: &State, request: &mut Request) -> Route {
             Err(err(ErrorCode::Unauthenticated, "sign-in refused"))
         }
     }
+}
+
+/// The CSRF secret of the browser session that asked, so a page can act whichever page signed in.
+/// Absent for a session issued before the secret was derived from it.
+fn session_csrf(request: &Request, who: &auth::Identity) -> Option<String> {
+    let expected = who.csrf?;
+    let session = cookie::read(cookie::SESSION_COOKIE, header_value(request, "cookie")?)?;
+    let csrf = session.csrf();
+    if !sentinel_auth::secret::digest_eq(&csrf.digest(), &expected) {
+        return None;
+    }
+    let mut text = String::new();
+    csrf.expose(&mut text);
+    Some(text)
 }
 
 fn logout(state: &State, request: &mut Request) -> Route {

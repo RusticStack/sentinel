@@ -960,6 +960,22 @@ fn an_invitation_bound_to_a_github_account_admits_it_at_its_first_sign_in() {
 }
 
 #[test]
+fn a_session_begun_on_the_device_page_can_act_and_sign_out() {
+    let (d, octo) = deployment(true);
+    let (mut browser, done) = sign_in_from_the_device_page(&d, octo_github());
+    assert_eq!(done.status, 200, "{}", done.text);
+    let csrf = csrf_of(&d, &mut browser);
+    let logout = browser.request(
+        "POST",
+        &format!("{}/api/v1/logout", d.base),
+        Some(""),
+        &[("x-sentinel-csrf", &csrf)],
+    );
+    assert_eq!(logout.status, 200, "{}", logout.text);
+    assert_eq!(sessions_of(&d, octo), 0);
+}
+
+#[test]
 fn closed_registration_admits_no_invited_github_account() {
     let (d, _) = deployment(true);
     invite_identity(&d, "6161");
@@ -1051,9 +1067,7 @@ fn a_github_sign_in_replaces_the_browsers_previous_session() {
         Some(value.as_str())
     );
     assert_eq!(continue_target(&done), "/");
-    let needle = "localStorage.setItem(\"sentinel-csrf\", \"";
-    let at = done.text.find(needle).unwrap() + needle.len();
-    let csrf = done.text[at..at + 64].to_owned();
+    let csrf = csrf_of(&d, &mut browser);
     let logout = browser.request(
         "POST",
         &format!("{base}/api/v1/logout"),
@@ -1333,13 +1347,10 @@ fn a_link_completes_only_in_the_session_that_began_it() {
     );
 }
 
-fn csrf_from(page: &Reply) -> String {
-    let at = page
-        .text
-        .find("sentinel-csrf\", \"")
-        .expect("a CSRF secret")
-        + 17;
-    page.text[at..].split('"').next().unwrap().to_owned()
+/// The secret the web interface acts with, read as it reads it.
+fn csrf_of(d: &Deployment, browser: &mut Browser) -> String {
+    let me = browser.get(&format!("{}/api/v1/me", d.base)).json();
+    me["csrf"].as_str().expect("a CSRF secret").to_owned()
 }
 
 #[test]
@@ -1357,7 +1368,7 @@ fn a_github_only_account_enrolls_a_second_factor_and_can_then_step_up() {
             .to_owned();
         let done = browser.callback(&back);
         assert_eq!(done.status, 200, "{}", done.text);
-        let csrf = csrf_from(&done);
+        let csrf = csrf_of(d, &mut browser);
         (browser, csrf)
     };
     let (mut browser, csrf) = sign_in(&d);

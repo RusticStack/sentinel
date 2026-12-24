@@ -5,6 +5,7 @@ import { useSyncExternalStore } from "react";
 import { useLoaderData } from "@tanstack/react-router";
 import type { Me, TenantChoice } from "./types";
 import { api, ApiError, setCsrfToken } from "./api.ts";
+import { toast } from "./overlay.tsx";
 
 export interface SessionState { me: Me | null; tenants: TenantChoice[] }
 export type EndReason = "expired" | "password-changed";
@@ -12,11 +13,14 @@ export type EndReason = "expired" | "password-changed";
 const EMPTY: SessionState = { me: null, tenants: [] };
 let state: SessionState | null = null; // browser only
 const listeners = new Set<() => void>();
+// Kept only from a fresh answer: an older copy could replace the secret of a newer sign-in in another tab.
+const keepCsrf = (me: Me | null) => { if (typeof window !== "undefined" && me?.csrf) setCsrfToken(me.csrf); };
 const set = (next: SessionState) => { state = next; for (const l of listeners) l(); };
 
 export async function fetchSession(): Promise<SessionState> {
   try {
     const me = await api<Me>("/api/v1/me");
+    keepCsrf(me);
     const tenants = (await api<{ tenants: TenantChoice[] }>("/api/v1/tenants")).tenants;
     return { me, tenants };
   } catch (e) {
@@ -34,7 +38,7 @@ export async function loadSession(force = false): Promise<SessionState> {
 }
 
 export function seedSession(initial: SessionState) {
-  if (typeof window !== "undefined" && state === null) state = initial;
+  if (typeof window !== "undefined" && state === null) { state = initial; keepCsrf(initial.me); }
 }
 
 export async function refreshTenants() {
@@ -73,8 +77,16 @@ export async function ended(reason: EndReason = "expired") {
 }
 
 export async function signOut(next?: string) {
-  set(EMPTY); // a refused logout is not a session that "expired"
-  try { await api("/api/v1/logout", { method: "POST", body: {} }); } catch { /* gone already */ }
+  expectSessionEnd(true); // a refused logout is not a session that "expired"
+  try {
+    await api("/api/v1/logout", { method: "POST", body: {} });
+  } catch (e) {
+    if (!(e instanceof ApiError && e.status === 401)) {
+      toast({ title: "You are still signed in: signing out failed. Reload the page and try again.", color: "error", icon: "circle-alert" });
+      return;
+    }
+  } finally { expectSessionEnd(false); }
+  set(EMPTY);
   setCsrfToken(null);
   await go?.(next ? `/login?next=${encodeURIComponent(next)}` : "/login");
 }

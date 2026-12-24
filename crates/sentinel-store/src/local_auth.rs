@@ -746,7 +746,7 @@ pub fn issue_session(
     now: UnixMillis,
 ) -> Result<Issued> {
     let session = Secret::generate();
-    let csrf = Secret::generate();
+    let csrf = session.csrf();
     let absolute = now.0.saturating_add(policy.absolute_ms);
     tx.execute(
         "INSERT INTO sessions(token_digest, user_id, csrf_digest, created_ms,

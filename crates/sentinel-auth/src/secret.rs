@@ -33,6 +33,12 @@ impl Secret {
         Digest(*blake3::hash(&self.0).as_bytes())
     }
 
+    /// The CSRF secret of the session this secret names. One-way, so a page that reads it learns
+    /// nothing of the cookie, and the controller can hand it out again without having stored it.
+    pub fn csrf(&self) -> Secret {
+        Secret(blake3::derive_key("sentinel 2026-12 session csrf", &self.0))
+    }
+
     pub fn expose(&self, out: &mut String) {
         const HEX: &[u8; 16] = b"0123456789abcdef";
         out.reserve(Secret::TEXT_LEN);
@@ -115,6 +121,14 @@ mod tests {
         assert!(Secret::parse(&format!("{text}0")).is_none());
         assert!(Secret::parse(&text.to_uppercase()).is_none());
         assert!(Secret::parse(&format!("{}zz", &text[..Secret::TEXT_LEN - 2])).is_none());
+    }
+
+    #[test]
+    fn the_csrf_secret_follows_its_session_and_is_not_the_cookie() {
+        let (a, b) = (Secret::generate(), Secret::generate());
+        assert!(digest_eq(&a.csrf().digest(), &a.csrf().digest()));
+        assert!(!digest_eq(&a.csrf().digest(), &b.csrf().digest()));
+        assert!(!digest_eq(&a.csrf().digest(), &a.digest()));
     }
 
     #[test]

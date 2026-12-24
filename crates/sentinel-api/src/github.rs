@@ -476,13 +476,6 @@ fn finish(state: &State, github: &Github, request: &Request) -> Reply {
     target.push_str(&state.oauth.path);
     target.push_str(&destination);
     let mut body = String::with_capacity(512 + 2 * target.len());
-    if destination == "/" {
-        let mut csrf = String::with_capacity(Secret::TEXT_LEN);
-        issued.csrf.expose(&mut csrf);
-        body.push_str("<script>try { localStorage.setItem(\"sentinel-csrf\", \"");
-        body.push_str(&csrf);
-        body.push_str("\"); } catch (e) {}</script>\n");
-    }
     body.push_str("<meta http-equiv=\"refresh\" content=\"0; url=");
     html::escape_into(&mut body, &target);
     body.push_str("\">\n<p>Signed in with GitHub. <a href=\"");
