@@ -1384,14 +1384,23 @@ mod tests {
 
     #[test]
     fn a_lookup_that_ran_out_of_time_is_not_a_missing_file() {
+        use std::os::unix::ffi::OsStrExt;
         let work = tempfile::tempdir().unwrap();
         super::init(work.path(), soon()).unwrap();
-        let read = |deadline| {
-            let commit = "0".repeat(40);
-            super::read_path(work.path(), &commit, "ci.yml", 1024, deadline, &[])
+        let read = |commit: &str, deadline| {
+            super::read_path(work.path(), commit, "ci.yml", 1024, deadline, &[])
         };
-        assert!(matches!(read(soon()), Err(crate::Error::Missing)));
-        let expired = read(std::time::Instant::now());
+        let absent = read(&"a".repeat(40), soon());
+        assert!(matches!(absent, Err(crate::Error::Missing)), "{absent:?}");
+
+        // Git waits for good to open an object that is a pipe nobody writes to.
+        let dir = work.path().join(".git/objects/bb");
+        std::fs::create_dir(&dir).unwrap();
+        let pipe = std::ffi::CString::new(dir.join("b".repeat(38)).as_os_str().as_bytes()).unwrap();
+        // SAFETY: a valid NUL-terminated path that outlives the call.
+        assert_eq!(unsafe { libc::mkfifo(pipe.as_ptr(), 0o600) }, 0);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        let expired = read(&"b".repeat(40), deadline);
         assert!(
             matches!(expired, Err(crate::Error::Timeout(_))),
             "{expired:?}"
