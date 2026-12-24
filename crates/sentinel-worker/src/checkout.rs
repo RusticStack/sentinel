@@ -26,7 +26,9 @@ pub struct Outcome {
 
 fn map(error: sentinel_git::Error) -> Error {
     match error {
-        sentinel_git::Error::Preparation(what) => Error::Preparation(what),
+        sentinel_git::Error::Preparation(what) | sentinel_git::Error::Remote { what, .. } => {
+            Error::Preparation(what)
+        }
         sentinel_git::Error::Mirror(what) => Error::Preparation(format!("git mirror: {what}")),
         sentinel_git::Error::Missing => Error::Preparation("revision is not present".into()),
         sentinel_git::Error::Merge => {
@@ -248,16 +250,20 @@ pub fn checkout_extra(
             route,
             fallback_reason: None,
         }),
-        Err(sentinel_git::Error::Missing | sentinel_git::Error::Preparation(_)) if recorded => {
-            Err(Error::Preparation(format!(
-                "the run's recorded revision {} of {} is no longer fetchable from its remote",
-                source.sha,
-                source
-                    .ref_name
-                    .as_deref()
-                    .unwrap_or("the additional repository")
-            )))
-        }
+        Err(
+            sentinel_git::Error::Missing
+            | sentinel_git::Error::Remote {
+                cause: sentinel_git::Cause::RefMissing | sentinel_git::Cause::ObjectMissing,
+                ..
+            },
+        ) if recorded => Err(Error::Preparation(format!(
+            "the run's recorded revision {} of {} is no longer fetchable from its remote",
+            source.sha,
+            source
+                .ref_name
+                .as_deref()
+                .unwrap_or("the additional repository")
+        ))),
         Err(error) => Err(map(error)),
     }
 }

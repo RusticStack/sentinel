@@ -4541,10 +4541,17 @@ fn resolve_checkout(
         Ok(Some(tip)) => Ok(tip.peeled.unwrap_or(tip.oid)),
         // The ref the pipeline names no longer exists at its remote: nothing to substitute, so refuse.
         Ok(None) => Err(SpecFault::Refused),
-        Err(sentinel_git::Error::UnsupportedPlatform | sentinel_git::Error::Preparation(_)) => {
-            Err(SpecFault::Refused)
-        }
-        Err(_) => Err(SpecFault::Transient),
+        Err(error) => Err(checkout_fault(&error)),
+    }
+}
+
+/// A remote that cannot be reached is asked again; one that answered "no" would answer the same.
+fn checkout_fault(error: &sentinel_git::Error) -> SpecFault {
+    use sentinel_git::{Cause, Error as Git};
+    match error {
+        Git::UnsupportedPlatform | Git::Preparation(_) => SpecFault::Refused,
+        Git::Remote { cause, .. } if *cause != Cause::Network => SpecFault::Refused,
+        _ => SpecFault::Transient,
     }
 }
 
@@ -5563,6 +5570,30 @@ impl std::fmt::Debug for Controller {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_an_unreachable_remote_is_asked_again_for_a_checkout() {
+        use sentinel_git::{Cause, Error as Git};
+        let remote = |cause| Git::Remote {
+            cause,
+            what: String::new(),
+        };
+        for again in [
+            remote(Cause::Network),
+            Git::Timeout("git ls-remote"),
+            Git::Io(std::io::Error::other("disk")),
+        ] {
+            assert_eq!(checkout_fault(&again), SpecFault::Transient, "{again:?}");
+        }
+        for final_ in [
+            remote(Cause::Auth),
+            remote(Cause::RefMissing),
+            remote(Cause::Other),
+            Git::Preparation(String::new()),
+        ] {
+            assert_eq!(checkout_fault(&final_), SpecFault::Refused, "{final_:?}");
+        }
+    }
 
     fn size(cpu_millis: i64, memory_bytes: i64, disk_bytes: i64) -> dispatch::Capacity {
         dispatch::Capacity {

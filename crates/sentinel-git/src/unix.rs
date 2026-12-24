@@ -19,7 +19,7 @@ use sentinel_core::UnixMillis;
 use sentinel_pipeline::PinnedSource;
 use sentinel_protocol::source::{Access, Credential as SourceCredential};
 
-use crate::{Error, Merge, Result, destination};
+use crate::{Cause, Error, Merge, Result, destination};
 
 pub const CHECKOUT_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 pub const MAX_PATH_BYTES: usize = 1024;
@@ -380,6 +380,85 @@ pub(crate) fn step(
     }
 }
 
+/// Like `step`, for a command that talks to a remote.
+pub(crate) fn remote_step(
+    cmd: Command,
+    deadline: Instant,
+    what: &'static str,
+    secrets: &[String],
+) -> Result<Output> {
+    let output = run(cmd, deadline, what)?;
+    if output.success() {
+        Ok(output)
+    } else {
+        Err(remote_failure(&output, what, secrets))
+    }
+}
+
+fn remote_failure(output: &Output, what: &'static str, secrets: &[String]) -> Error {
+    Error::Remote {
+        cause: cause(&String::from_utf8_lossy(&output.stderr)),
+        what: format!("{what} failed: {}", output.stderr_excerpt_redacted(secrets)),
+    }
+}
+
+/// Git says why only in words, which `LC_ALL=C` keeps the same everywhere. What is missing is looked for first and
+/// the connection last, because a server that refuses something also hangs up.
+fn cause(stderr: &str) -> Cause {
+    const SIGNS: [(Cause, &[&str]); 4] = [
+        (
+            Cause::ObjectMissing,
+            &["not our ref", "unadvertised object", "not a valid object"],
+        ),
+        (
+            Cause::RefMissing,
+            &["couldn't find remote ref", "no such remote ref"],
+        ),
+        (
+            Cause::Auth,
+            &[
+                "authentication failed",
+                "could not read username",
+                "could not read password",
+                "permission denied",
+                "access denied",
+                "not found",
+                "returned error: 401",
+                "returned error: 403",
+                "host key verification failed",
+            ],
+        ),
+        (
+            Cause::Network,
+            &[
+                "could not resolve",
+                "temporary failure in name resolution",
+                "failed to connect",
+                "couldn't connect",
+                "connection refused",
+                "connection reset",
+                "connection timed out",
+                "operation timed out",
+                "no route to host",
+                "network is unreachable",
+                "returned error: 429",
+                "returned error: 5",
+                "ssl",
+                "tls",
+                "rpc failed",
+                "early eof",
+                "hung up unexpectedly",
+                "unexpected disconnect",
+            ],
+        ),
+    ];
+    let text = stderr.to_ascii_lowercase();
+    SIGNS
+        .iter()
+        .find(|(_, signs)| signs.iter().any(|sign| text.contains(sign)))
+        .map_or(Cause::Other, |(cause, _)| *cause)
+}
+
 pub(crate) fn trim(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).trim().to_owned()
 }
@@ -471,7 +550,7 @@ fn fetch_with(
             .env("SENTINEL_GIT_USERNAME", &askpass.username)
             .env("SENTINEL_GIT_SECRET", &askpass.secret);
     }
-    let fetched = step(fetch, deadline, "git fetch", &secrets);
+    let fetched = remote_step(fetch, deadline, "git fetch", &secrets);
     drop(askpass);
     fetched.map(|_| ())
 }
@@ -639,7 +718,7 @@ fn checkout_inner(
         depth,
         deadline,
     ) {
-        Err(Error::Preparation(_)) if manual => {
+        Err(Error::Preparation(_) | Error::Remote { .. }) if manual => {
             return Err(Error::Preparation(destination::UNREACHABLE.into()));
         }
         fetched => fetched?,
@@ -864,9 +943,10 @@ pub fn file_at_merge(
         };
         match fetched {
             Ok(()) => {}
-            Err(Error::Preparation(message)) if merge_ref_missing(&message) => {
-                return Err(Error::Merge);
-            }
+            Err(Error::Remote {
+                cause: Cause::RefMissing,
+                ..
+            }) => return Err(Error::Merge),
             Err(_) if partial => {
                 partial = false;
                 continue;
@@ -913,10 +993,6 @@ pub fn file_at_merge(
     drop(private);
     let bytes = read_path(work, &commit, path, max_bytes, deadline, &secrets)?;
     Ok(FetchedFile { commit, bytes })
-}
-
-fn merge_ref_missing(excerpt: &str) -> bool {
-    excerpt.contains("couldn't find remote ref")
 }
 
 /// `false` means not proven, not absent: a vanished tip answers `false`, an unreachable remote errors.
@@ -966,11 +1042,13 @@ pub fn is_ancestor(
     let output = run(fetch, deadline, "git fetch")?;
     drop(private);
     if !output.success() {
-        let excerpt = output.stderr_excerpt_redacted(&secrets);
-        if excerpt.contains("not our ref") || excerpt.contains("couldn't find remote ref") {
-            return Ok(false);
-        }
-        return Err(Error::Preparation(format!("git fetch failed: {excerpt}")));
+        return match remote_failure(&output, "git fetch", &secrets) {
+            Error::Remote {
+                cause: Cause::RefMissing | Cause::ObjectMissing,
+                ..
+            } => Ok(false),
+            error => Err(error),
+        };
     }
     let limit = (depth as usize).saturating_mul(8).min(1 << 16);
     let mut walk = git(work);
@@ -1046,10 +1124,7 @@ fn ls_remote_asking(
     let output = run_capped(cmd, deadline, "git ls-remote", Some(cap))?;
     drop(private);
     if !output.success() {
-        let excerpt = output.stderr_excerpt_redacted(&secrets);
-        return Err(Error::Preparation(format!(
-            "git ls-remote failed: {excerpt}"
-        )));
+        return Err(remote_failure(&output, "git ls-remote", &secrets));
     }
     parse_tips(&output.stdout, max_refs)
 }
@@ -1239,7 +1314,8 @@ impl Drop for Askpass {
 
 #[cfg(test)]
 mod tests {
-    use super::merge_ref_missing;
+    use super::cause;
+    use crate::Cause;
 
     #[test]
     fn a_committed_gitconfig_cannot_configure_git() {
@@ -1373,17 +1449,43 @@ mod tests {
     }
 
     #[test]
-    fn only_a_missing_ref_is_a_pending_merge() {
-        assert!(merge_ref_missing(
-            "fatal: couldn't find remote ref refs/pull/7/merge"
-        ));
-        for excerpt in [
-            "fatal: repository 'https://github.com/o/r.git/' not found",
-            "remote: Repository not found.",
-            "fatal: Authentication failed for 'https://github.com/o/r.git/'",
-            "fatal: unable to access 'https://github.com/o/r.git/': Could not resolve host",
+    fn a_remotes_failure_is_told_apart_by_what_git_printed() {
+        for (stderr, expected) in [
+            (
+                "fatal: couldn't find remote ref refs/pull/7/merge",
+                Cause::RefMissing,
+            ),
+            (
+                "fatal: remote error: upload-pack: not our ref 0123\nfatal: the remote end hung up unexpectedly",
+                Cause::ObjectMissing,
+            ),
+            (
+                "error: Server does not allow request for unadvertised object 0123",
+                Cause::ObjectMissing,
+            ),
+            (
+                "remote: Repository not found.\nfatal: repository 'https://github.com/o/r.git/' not found",
+                Cause::Auth,
+            ),
+            (
+                "fatal: Authentication failed for 'https://github.com/o/r.git/'",
+                Cause::Auth,
+            ),
+            (
+                "fatal: unable to access 'https://github.com/o/r.git/': The requested URL returned error: 403",
+                Cause::Auth,
+            ),
+            (
+                "fatal: unable to access 'https://github.com/o/r.git/': Could not resolve host: github.com",
+                Cause::Network,
+            ),
+            (
+                "fatal: unable to access 'https://github.com/o/r.git/': The requested URL returned error: 503",
+                Cause::Network,
+            ),
+            ("fatal: transport 'ssh' not allowed", Cause::Other),
         ] {
-            assert!(!merge_ref_missing(excerpt), "{excerpt}");
+            assert_eq!(cause(stderr), expected, "{stderr}");
         }
     }
 }
