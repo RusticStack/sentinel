@@ -102,6 +102,7 @@ impl Deployment {
 
 /// An executor that holds nothing and reports whatever disk room the test sets (`None`: a fixed statement).
 struct Measured {
+    load: Arc<AtomicU64>,
     room: AtomicU64,
     fixed: bool,
     held: Mutex<Vec<AttemptId>>,
@@ -110,6 +111,7 @@ struct Measured {
 impl Measured {
     fn new(room: u64, fixed: bool) -> Arc<Measured> {
         Arc::new(Measured {
+            load: Arc::new(AtomicU64::new(0)),
             room: AtomicU64::new(room),
             fixed,
             held: Mutex::new(Vec::new()),
@@ -145,6 +147,8 @@ struct WorkerProcess {
 
 fn start(d: &Deployment, executor: Arc<Measured>, connect_disk: u64) -> (WorkerProcess, WorkerId) {
     let handle = Arc::new(worker::Handle::new());
+    let load = Arc::clone(&executor.load);
+    handle.set_load_source(Arc::new(move || Some(load.load(Ordering::SeqCst))));
     let id = WorkerId::new();
     let config = worker::Config {
         controller: d.controller.local_addr(),
@@ -230,6 +234,34 @@ fn a_measured_disk_follows_the_host_as_its_caches_grow_and_shrink() {
     eventually("the recovered disk", Duration::from_secs(30), || {
         d.offered_disk(id) == Some((90 * GIB) as i64)
     });
+}
+
+/// Placement yields to work Sentinel did not offer, whenever that work comes and goes.
+#[test]
+fn a_hosts_load_is_restated_as_it_changes() {
+    let d = deployment();
+    let executor = Measured::new(100 * GIB, false);
+    let (_process, id) = start(&d, Arc::clone(&executor), 100 * GIB);
+    let stated = || {
+        d.store
+            .read(move |c| {
+                Ok(c.query_row(
+                    "SELECT load_ns FROM workers WHERE id = ?1",
+                    [id.as_bytes().as_slice()],
+                    |row| row.get::<_, i64>(0),
+                )?)
+            })
+            .unwrap_or(-1)
+    };
+    eventually("the connect-time profile", Duration::from_secs(20), || {
+        d.offered_disk(id) == Some((100 * GIB) as i64)
+    });
+    for cores in [3, 1] {
+        executor.load.store(cores * 100_000_000, Ordering::SeqCst);
+        eventually("the changed load", Duration::from_secs(20), || {
+            stated() == (cores * 100_000_000) as i64
+        });
+    }
 }
 
 #[test]

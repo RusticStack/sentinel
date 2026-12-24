@@ -20,7 +20,7 @@ use sentinel_store::{
     auth::{self, NamespaceKind, provisioning},
     dispatch::{self, Capacity},
     jobs,
-    logs::LogStore,
+    logs::{Appended, LogStore},
     objects::{self, Digest, Entry, Expect, Kind, Objects},
     runs,
     space::{Admission, Watermarks},
@@ -893,7 +893,7 @@ fn orphan_sweep_removes_only_unowned_files_past_the_grace() {
 }
 
 #[test]
-fn logs_refuse_frames_below_the_floor_but_keep_the_record_honest() {
+fn logs_drop_frames_below_the_floor_and_declare_them() {
     let temp = tempfile::tempdir().unwrap();
     let logs = LogStore::open(temp.path().join("logs")).unwrap();
     let free = Arc::new(AtomicU64::new(100));
@@ -907,24 +907,48 @@ fn logs_refuse_frames_below_the_floor_but_keep_the_record_honest() {
         },
     )));
     let (run, job, attempt) = (RunId::new(), JobId::new(), sentinel_core::AttemptId::new());
-    let frame = sentinel_protocol::logs::Frame {
-        seq: 1,
+    let frame = |seq| sentinel_protocol::logs::Frame {
+        seq,
         step: 0,
         stream: sentinel_protocol::logs::Stream::Stdout,
         bytes: b"line\n".to_vec(),
     };
-    assert!(matches!(
-        logs.append(run, job, attempt, &frame),
-        Err(Error::StorageFull)
-    ));
+    for seq in [1, 2] {
+        assert_eq!(
+            logs.append(run, job, attempt, &frame(seq)).unwrap(),
+            Appended::Dropped { through: seq }
+        );
+    }
     free.store(1 << 40, Ordering::Relaxed);
     refresh();
-    logs.append(run, job, attempt, &frame).unwrap();
-    logs.finish(run, job, attempt, 1, &[]).unwrap();
+    assert_eq!(
+        logs.append(run, job, attempt, &frame(3)).unwrap(),
+        Appended::Stored { through: 3 }
+    );
+    free.store(100, Ordering::Relaxed);
+    refresh();
+    assert_eq!(
+        logs.append(run, job, attempt, &frame(4)).unwrap(),
+        Appended::Dropped { through: 4 }
+    );
+    assert_eq!(
+        logs.tail(run, job, attempt, 0, 100, None).unwrap().gaps,
+        vec![(1, 2)],
+        "a reader of the live log sees the gap once output resumes"
+    );
+
+    // A restart forgets the open gap; the next frame or the end declares it again from its own sequence.
+    drop(logs);
+    let logs = LogStore::open(temp.path().join("logs")).unwrap();
+    logs.append(run, job, attempt, &frame(6)).unwrap();
+    logs.finish(run, job, attempt, 6, &[]).unwrap();
     let tail = logs.tail(run, job, attempt, 0, 100, None).unwrap();
-    assert_eq!(tail.frames.len(), 1);
+    assert_eq!(
+        tail.frames.iter().map(|f| f.seq).collect::<Vec<_>>(),
+        vec![3, 6]
+    );
     assert!(tail.complete);
-    assert!(tail.gaps.is_empty());
+    assert_eq!(tail.gaps, vec![(1, 2), (4, 5)]);
 }
 
 #[test]

@@ -18,7 +18,7 @@ use sentinel_protocol::logs::{Frame, Stream};
 use sentinel_store::{
     Error,
     auth::{self, NamespaceKind, provisioning},
-    logs::LogStore,
+    logs::{Appended, LogStore},
     objects::{self, Digest, Entry, Expect, Kind, Objects},
     space::{Admission, Watermarks},
 };
@@ -286,10 +286,11 @@ fn closed_admission_refuses_object_bytes_but_logs_keep_their_floor() {
         .unwrap();
     free.store(300, Ordering::Relaxed);
     refresh();
-    assert!(matches!(
-        logs.append(run, job, attempt, &frame(2, b"lost\n")),
-        Err(Error::StorageFull)
-    ));
+    assert_eq!(
+        logs.append(run, job, attempt, &frame(2, b"lost\n"))
+            .unwrap(),
+        Appended::Dropped { through: 2 }
+    );
     logs.finish(run, job, attempt, 2, &[]).unwrap();
     let tail = logs.tail(run, job, attempt, 0, 10, None).unwrap();
     assert!(tail.complete);
@@ -338,10 +339,11 @@ fn the_log_cap_refuses_and_the_refusal_is_a_declared_gap() {
         .unwrap();
     logs.append(run, job, attempt, &frame(2, &[b'b'; 30]))
         .unwrap();
-    assert!(matches!(
-        logs.append(run, job, attempt, &frame(3, &[b'c'; 30])),
-        Err(Error::InvalidInput("log size"))
-    ));
+    assert_eq!(
+        logs.append(run, job, attempt, &frame(3, &[b'c'; 30]))
+            .unwrap(),
+        Appended::Dropped { through: 3 }
+    );
     logs.finish(run, job, attempt, 3, &[]).unwrap();
     assert!(logs.has_end(run, job, attempt));
     let tail = logs.tail(run, job, attempt, 0, 10, None).unwrap();

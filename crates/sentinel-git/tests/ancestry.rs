@@ -114,7 +114,7 @@ fn a_tip_the_remote_no_longer_has_proves_nothing_and_an_unreachable_remote_is_an
         64,
         Duration::from_secs(30),
     );
-    assert!(matches!(outcome, Err(Error::Preparation(_))), "{outcome:?}");
+    assert!(matches!(outcome, Err(Error::Remote { .. })), "{outcome:?}");
     let outcome = is_ancestor(
         &work(&repo, "malformed"),
         repo.path.to_str().unwrap(),
@@ -149,7 +149,7 @@ fn an_unauthenticated_fetch_refuses_ambient_credential_and_plaintext_transports(
             1024,
             Duration::from_secs(30),
         );
-        let Err(Error::Preparation(why)) = outcome else {
+        let Err(Error::Remote { what: why, .. }) = outcome else {
             panic!("{remote}: {outcome:?}");
         };
         assert!(why.contains("not allowed"), "{remote}: {why}");
@@ -160,7 +160,7 @@ fn an_unauthenticated_fetch_refuses_ambient_credential_and_plaintext_transports(
             None,
             Duration::from_secs(30),
         );
-        let Err(Error::Preparation(why)) = outcome else {
+        let Err(Error::Remote { what: why, .. }) = outcome else {
             panic!("{remote}: {outcome:?}");
         };
         assert!(why.contains("not allowed"), "{remote}: {why}");
@@ -171,7 +171,7 @@ fn an_unauthenticated_fetch_refuses_ambient_credential_and_plaintext_transports(
             16,
             Duration::from_secs(30),
         );
-        let Err(Error::Preparation(why)) = outcome else {
+        let Err(Error::Remote { what: why, .. }) = outcome else {
             panic!("{remote}: {outcome:?}");
         };
         assert!(why.contains("not allowed"), "{remote}: {why}");

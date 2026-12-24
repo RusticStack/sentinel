@@ -7,7 +7,7 @@ use std::{
     time::Duration,
 };
 
-use sentinel_git::{Error, ls_remote, ls_remote_ref};
+use sentinel_git::{Cause, Error, ls_remote, ls_remote_ref};
 
 fn git(dir: &Path, args: &[&str]) -> String {
     let output = Command::new("git")
@@ -90,8 +90,26 @@ fn advertisement_budgets_and_failures_are_explicit() {
             64,
             Duration::from_secs(30)
         ),
-        Err(Error::Preparation(_))
+        Err(Error::Remote { .. })
     ));
+    // Nothing listens there: worth asking again, unlike everything a remote answers.
+    let unreachable = ls_remote(
+        repo.work.path(),
+        "https://127.0.0.1:1/x.git",
+        None,
+        64,
+        Duration::from_secs(30),
+    );
+    assert!(
+        matches!(
+            unreachable,
+            Err(Error::Remote {
+                cause: Cause::Network,
+                ..
+            })
+        ),
+        "{unreachable:?}"
+    );
     assert!(matches!(
         ls_remote(
             repo.work.path(),

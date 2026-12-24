@@ -17,9 +17,10 @@ use sentinel_pipeline::PinnedSource;
 use sentinel_protocol::source::Access;
 
 use crate::{
-    Checkout, Credential, Error, Result,
+    Cause, Checkout, Credential, Error, Result,
     unix::{
-        Askpass, Private, elapsed_ns, git, init, step, transport, trim, valid_ref_name, valid_sha,
+        Askpass, Private, elapsed_ns, git, init, remote_step, step, transport, trim,
+        valid_ref_name, valid_sha,
     },
 };
 
@@ -445,8 +446,11 @@ impl Mirrors {
             Ok(()) => return self.verify(dir, &source.sha, ctx.deadline),
             Err(e) if event_ref.is_none() => return Err(e),
             // Narrower wants help only when the server refused a want; auth or network failures would repeat.
-            Err(e) if !want_refused(&e) => return Err(e),
-            Err(_) => {}
+            Err(Error::Remote {
+                cause: Cause::RefMissing | Cause::ObjectMissing,
+                ..
+            }) => {}
+            Err(e) => return Err(e),
         }
         if let Some(r) = event_ref
             && self
@@ -481,7 +485,7 @@ impl Mirrors {
                 .env("SENTINEL_GIT_USERNAME", &askpass.username)
                 .env("SENTINEL_GIT_SECRET", &askpass.secret);
         }
-        let output = step(fetch, ctx.deadline, "git fetch", ctx.secrets);
+        let output = remote_step(fetch, ctx.deadline, "git fetch", ctx.secrets);
         drop(askpass);
         output.map(|_| ())
     }
@@ -495,9 +499,10 @@ impl Mirrors {
             &format!("{sha}^{{commit}}"),
         ]);
         let output = step(verify, deadline, "git rev-parse", &[]).map_err(|e| match e {
-            Error::Preparation(_) => Error::Preparation(format!(
-                "pinned revision {sha} is not a commit in the mirror"
-            )),
+            Error::Preparation(_) => Error::Remote {
+                cause: Cause::ObjectMissing,
+                what: format!("pinned revision {sha} is not a commit in the mirror"),
+            },
             other => other,
         })?;
         let commit = trim(&output.stdout);
@@ -789,22 +794,6 @@ impl Mirrors {
     }
 }
 
-fn want_refused(error: &Error) -> bool {
-    let Error::Preparation(text) = error else {
-        return false;
-    };
-    let text = text.to_ascii_lowercase();
-    [
-        "not our ref",
-        "unadvertised object",
-        "no such remote ref",
-        "couldn't find remote ref",
-        "not a valid object",
-    ]
-    .iter()
-    .any(|needle| text.contains(needle))
-}
-
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MirrorSweep {
     pub mirrors: u64,
@@ -985,27 +974,5 @@ mod tests {
         fs::write(&src, b"sentinel").unwrap();
         let real = Mirrors::reflink_file(&src, &dir.path().join("dst")).is_ok();
         assert_eq!(reflink_supported(dir.path()).unwrap(), real);
-    }
-
-    #[test]
-    fn only_a_refused_want_is_retried_narrower() {
-        for refused in [
-            "git fetch: fatal: remote error: upload-pack: not our ref 0123",
-            "git fetch: error: Server does not allow request for unadvertised object 0123",
-            "git fetch: fatal: couldn't find remote ref refs/heads/gone",
-        ] {
-            assert!(
-                want_refused(&Error::Preparation(refused.into())),
-                "{refused}"
-            );
-        }
-        for final_answer in [
-            "git fetch: fatal: Authentication failed for 'https://forge.example/r.git/'",
-            "git fetch: fatal: unable to access: Could not resolve host",
-        ] {
-            assert!(!want_refused(&Error::Preparation(final_answer.into())));
-        }
-        assert!(!want_refused(&Error::Timeout("git fetch")));
-        assert!(!want_refused(&Error::Mirror("not our ref".into())));
     }
 }

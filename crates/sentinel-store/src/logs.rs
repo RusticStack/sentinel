@@ -113,6 +113,8 @@ struct Open {
     since_index: u32,
     seg_checkpointed: bool,
     ended: Option<u64>,
+    /// A frame did not fit the byte cap: nothing more is stored, so the tail is one gap and not a gap per long line.
+    full: bool,
     scratch: Vec<u8>,
     dirty: bool,
 }
@@ -217,8 +219,17 @@ impl LogChanges {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Appended {
-    Stored { through: u64 },
-    Duplicate { through: u64 },
+    Stored {
+        through: u64,
+    },
+    Duplicate {
+        through: u64,
+    },
+    /// Past the byte cap, below the disk floor or beyond what the gap list can say: the frame is gone, and its
+    /// sequence is part of a gap the log declares.
+    Dropped {
+        through: u64,
+    },
 }
 
 impl LogStore {
@@ -556,6 +567,7 @@ impl LogStore {
             since_index: 0,
             seg_checkpointed: false,
             ended,
+            full: false,
             scratch: Vec::new(),
             dirty: false,
         };
@@ -619,10 +631,15 @@ impl LogStore {
                 }
                 continue;
             }
-            let mut decoder = seg_decoder(&w.dir, n, compressed)?;
+            let mut decoder = match seg_decoder(&w.dir, n, compressed) {
+                Err(Error::Corrupt(_)) => continue,
+                decoder => decoder?,
+            };
             let mut advanced = false;
             let mut ended = false;
-            while let Some(record) = decoder.next()? {
+            // Nothing past the first invalid record can be trusted: it is cut below, and the frames it held become a
+            // gap unless the worker sends them again.
+            while let Some(record) = decoder.next_sound()? {
                 match record {
                     Record::Frame(frame) => {
                         advanced |= fold_frame(&mut w, n, &frame, !advanced, &mut pending);
@@ -666,11 +683,16 @@ impl LogStore {
             && let Some(n) = top
             && covered == Some(n)
         {
-            let mut decoder = seg_decoder(&w.dir, n, segs[&n])?;
-            while let Some(record) = decoder.next()? {
-                if let Record::End { last_seq, gaps } = record {
-                    w.ended = Some(last_seq);
-                    merge_holes(&mut w.holes, &gaps);
+            match seg_decoder(&w.dir, n, segs[&n]) {
+                Err(Error::Corrupt(_)) => {}
+                decoder => {
+                    let mut decoder = decoder?;
+                    while let Some(record) = decoder.next_sound()? {
+                        if let Record::End { last_seq, gaps } = record {
+                            w.ended = Some(last_seq);
+                            merge_holes(&mut w.holes, &gaps);
+                        }
+                    }
                 }
             }
         }
@@ -749,20 +771,29 @@ impl LogStore {
         if w.ended.is_some() {
             return Err(Error::Conflict);
         }
-        persist_holes(w)?;
         if frame.seq <= w.last_seq && !in_hole(&w.holes, frame.seq) {
+            persist_holes(w)?;
             sync_dirty(w)?;
             return Ok(Appended::Duplicate {
                 through: w.last_seq,
             });
         }
-        if let Some(a) = self.admission.get()
-            && !a.headroom()
-        {
-            return Err(Error::StorageFull);
-        }
-        if frame.seq > w.last_seq + 1 && w.holes.len() >= MAX_HOLES {
-            return Err(Error::InvalidInput("log holes"));
+        let record_len = (FRAME_HEADER_BYTES + frame.bytes.len()) as u64;
+        w.full |= w.len + record_len > self.max_bytes;
+        if w.full || crowds(w, frame.seq) || self.admission.get().is_some_and(|a| !a.headroom()) {
+            if durable {
+                sync_dirty(w)?;
+            }
+            // Not persisted here: until a later frame or the end is stored, a reopen sees the log end before the
+            // gap, and whichever comes next declares it again from its own sequence.
+            if frame.seq > w.last_seq {
+                add_hole(&mut w.holes, w.last_seq + 1, frame.seq);
+                w.last_seq = frame.seq;
+                w.holes_dirty = true;
+            }
+            return Ok(Appended::Dropped {
+                through: w.last_seq,
+            });
         }
         w.scratch.clear();
         sentinel_protocol::logs::encode_frame(
@@ -773,18 +804,16 @@ impl LogStore {
             &mut w.scratch,
         )
         .map_err(|_| Error::InvalidInput("log frame"))?;
-        let record_len = w.scratch.len() as u64;
-        if w.len + record_len > self.max_bytes {
-            return Err(Error::InvalidInput("log size"));
-        }
         if w.seg_len > 0 && w.seg_len + record_len > SEGMENT_BYTES {
             self.seal(w)?;
         }
-        if frame.seq > w.last_seq + 1 && w.first_hole.is_none() {
-            // Once per log, before the jump is written: a filled hole leaves no other trace, so a reader that sees
-            // the frames behind it must already find the record. A refused jump leaves it conservative, never wrong.
-            write_first_hole(&w.dir, w.last_seq + 1)?;
-            w.first_hole = Some(w.last_seq + 1);
+        if w.first_hole.is_none() && (frame.seq > w.last_seq + 1 || !w.holes.is_empty()) {
+            // Once per log, before the first frame past a hole is written: a filled hole leaves no other trace, so a
+            // reader that sees the frames behind it must already find the record. A refused jump leaves it
+            // conservative, never wrong.
+            let first = w.holes.first().map_or(w.last_seq + 1, |hole| hole.0);
+            write_first_hole(&w.dir, first)?;
+            w.first_hole = Some(first);
         }
         let first_of_seg = w.file.is_none();
         if first_of_seg {
@@ -1717,7 +1746,8 @@ fn read_index(bytes: &[u8]) -> Result<Vec<Entry>> {
 
 fn index_write(w: &mut Open, bytes: &[u8]) -> Result<()> {
     if w.index_len == u64::MAX {
-        return Err(Error::Corrupt("log index"));
+        // Neither written nor cut back: only a reopen, which an I/O error causes, knows where it ends.
+        return Err(std::io::Error::other("log index").into());
     }
     match w.index.write_all(bytes) {
         Ok(()) => {
@@ -1807,6 +1837,17 @@ fn in_hole(holes: &[(u64, u64)], seq: u64) -> bool {
             }
         })
         .is_ok()
+}
+
+/// Whether storing `seq` could take the hole list past what the sidecar can hold. The last entry is kept for the
+/// open range that takes the rest of such a log.
+fn crowds(w: &Open, seq: u64) -> bool {
+    if w.holes.len() + 1 < MAX_HOLES {
+        return false;
+    }
+    w.holes.len() >= MAX_HOLES
+        || seq > w.last_seq + 1
+        || w.holes.iter().any(|(from, to)| *from < seq && seq < *to)
 }
 
 fn add_hole(holes: &mut Vec<(u64, u64)>, from: u64, to: u64) {
@@ -1908,6 +1949,21 @@ impl Decoder {
         }
     }
 
+    /// Like `next`, but damage ends the segment instead of failing the read.
+    fn next_sound(&mut self) -> Result<Option<Record>> {
+        use std::io::ErrorKind::{InvalidData, InvalidInput, UnexpectedEof};
+        match self.next() {
+            Err(Error::Corrupt(_)) => Ok(None),
+            Err(Error::Io(e))
+                if !self.plain
+                    && matches!(e.kind(), InvalidData | InvalidInput | UnexpectedEof) =>
+            {
+                Ok(None)
+            }
+            next => next,
+        }
+    }
+
     fn rest_is_zero(&mut self) -> Result<bool> {
         if self.buf.iter().any(|b| *b != 0) {
             return Ok(false);
@@ -1936,7 +1992,10 @@ fn seg_decoder(dir: &Path, seg: u32, compressed: bool) -> Result<Decoder> {
         });
     }
     let mut header = [0u8; 7];
-    file.read_exact(&mut header)?;
+    file.read_exact(&mut header).map_err(|e| match e.kind() {
+        std::io::ErrorKind::UnexpectedEof => Error::Corrupt("compressed log segment"),
+        _ => Error::Io(e),
+    })?;
     if header[..4] != *COMPRESSED_MAGIC
         || u16::from_le_bytes(header[4..6].try_into().expect("2")) != COMPRESSED_FORMAT
         || header[6] != CODEC_ZLIB

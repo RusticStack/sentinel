@@ -76,7 +76,11 @@ impl SessionHandler for Logs {
             .expect("store")
             .append(run, job, attempt, &frame)
         {
-            Ok(Appended::Stored { through } | Appended::Duplicate { through }) => {
+            Ok(
+                Appended::Stored { through }
+                | Appended::Duplicate { through }
+                | Appended::Dropped { through },
+            ) => {
                 self.seen.lock().unwrap().push(frame.seq);
                 LogVerdict::Acked(through)
             }

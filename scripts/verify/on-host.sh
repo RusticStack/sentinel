@@ -96,7 +96,10 @@ cd "$root/src" && git fetch -q "$root/bundle" "refs/verify/$1" && git checkout -
 # Read-only, because the lock file can belong to another account. The command does not inherit it.
 [ -e /var/tmp/sentinel-verify.lock ] || (umask 0; : >/var/tmp/sentinel-verify.lock)
 exec 9</var/tmp/sentinel-verify.lock && flock "$lock" 9 || exit 92
-bash -lc "$command" </dev/null 9<&-
+# Through a file: a container the command leaves behind would hold a pipe, and this connection, open.
+bash -lc "$command" </dev/null >"$root/log" 2>&1 9<&- &
+tail -n +1 -f --pid=$! "$root/log" 9<&-
+wait $!
 REMOTE
 )
 

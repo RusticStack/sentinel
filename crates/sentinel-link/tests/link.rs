@@ -1,7 +1,7 @@
 use std::{
     sync::{
         Arc, Mutex,
-        atomic::{AtomicI64, Ordering},
+        atomic::{AtomicI64, AtomicU64, Ordering},
         mpsc,
     },
     thread,
@@ -206,6 +206,7 @@ struct Recorder {
     log_acks: Mutex<Vec<(AttemptId, u64)>>,
     log_refusals: Mutex<Vec<AttemptId>>,
     log_ends: Mutex<Vec<AttemptId>>,
+    artifact_held: Mutex<Vec<(AttemptId, String, Vec<u32>)>>,
     artifact_grants: Mutex<Vec<(AttemptId, String)>>,
     artifact_verdicts: Mutex<Vec<(AttemptId, String, session::ArtifactCode)>>,
 }
@@ -226,6 +227,7 @@ impl Recorder {
                 log_acks: Mutex::new(Vec::new()),
                 log_refusals: Mutex::new(Vec::new()),
                 log_ends: Mutex::new(Vec::new()),
+                artifact_held: Mutex::new(Vec::new()),
                 artifact_grants: Mutex::new(Vec::new()),
                 artifact_verdicts: Mutex::new(Vec::new()),
             }),
@@ -300,6 +302,12 @@ impl Executor for Recorder {
             .lock()
             .unwrap()
             .push((attempt, name.to_owned()));
+    }
+    fn artifact_held(&self, attempt: AttemptId, name: &str, held: &[u32]) {
+        self.artifact_held
+            .lock()
+            .unwrap()
+            .push((attempt, name.to_owned(), held.to_vec()));
     }
     fn artifact_verdict(&self, attempt: AttemptId, name: &str, code: session::ArtifactCode) {
         self.artifact_verdicts
@@ -1370,6 +1378,7 @@ fn artifact_publication_commits_and_refusals_are_terminal() {
 /// Everything a test needs to drive one attempt of `ARTIFACT_PIPELINE` by hand.
 struct Publication {
     process: WorkerProcess,
+    offers: mpsc::Receiver<(Offer, Instant)>,
     recorder: Arc<Recorder>,
     reporter: session::Reporter,
     attempt: AttemptId,
@@ -1380,6 +1389,10 @@ struct Publication {
 
 /// A connected worker holding the one attempt of `ARTIFACT_PIPELINE`.
 fn artifact_session(d: &Deployment) -> Publication {
+    artifact_session_at(d, 4)
+}
+
+fn artifact_session_at(d: &Deployment, protocol: u16) -> Publication {
     let secret = d.enrollment(60_000);
     let (recorder, offers) = Recorder::new();
     let id = WorkerId::new();
@@ -1389,7 +1402,7 @@ fn artifact_session(d: &Deployment) -> Publication {
         id,
         Some(secret),
         Arc::clone(&recorder),
-        4,
+        protocol,
     );
     process.wait_for("Connected", 1);
     let (run, _) = d.run(ARTIFACT_PIPELINE);
@@ -1402,8 +1415,12 @@ fn artifact_session(d: &Deployment) -> Publication {
             .any(|h| h.attempt == offer.attempt && h.acknowledged)
     });
     let reporter = recorder.reporter.lock().unwrap().clone().unwrap();
+    if protocol >= sentinel_protocol::negotiate::PROFILE_MIN.0 {
+        eventually("the bulk connection", || reporter.route().attached == 1);
+    }
     Publication {
         process,
+        offers,
         recorder,
         reporter,
         attempt: offer.attempt,
@@ -1523,6 +1540,309 @@ fn the_run_budget_refuses_a_file_that_would_pass_it_and_releases_what_it_held() 
         .unwrap();
     assert_eq!(usage.artifact_bytes, 8);
     process.stop().unwrap();
+}
+
+#[test]
+fn an_offer_past_the_run_budget_is_refused_and_the_controller_keeps_placing_work() {
+    let d = deployment();
+    d.objects.set_deployment(limits(8));
+    let p = artifact_session_at(&d, 12);
+    let offered = |path: &str, body: &[u8]| session::Offered {
+        path: path.into(),
+        len: body.len() as u64,
+        mode: 0o644,
+        digest: *blake3::hash(body).as_bytes(),
+    };
+
+    p.reporter.artifact_begin(p.attempt, "dist").unwrap();
+    eventually("grant", || granted(&p.recorder, p.attempt, "dist"));
+    p.reporter
+        .artifact_offer(
+            p.attempt,
+            "dist",
+            &[offered("out/a.txt", b"123456789")],
+            true,
+        )
+        .unwrap();
+    eventually("budget verdict", || {
+        verdict_seen(
+            &p.recorder,
+            p.attempt,
+            "dist",
+            session::ArtifactCode::TooLarge,
+        )
+    });
+
+    // The refused offer charged nothing: a whole budget's worth is still accepted.
+    p.reporter.artifact_begin(p.attempt, "cov").unwrap();
+    eventually("second grant", || granted(&p.recorder, p.attempt, "cov"));
+    p.reporter
+        .artifact_offer(
+            p.attempt,
+            "cov",
+            &[offered("coverage/c.txt", b"12345678")],
+            true,
+        )
+        .unwrap();
+    eventually("the offer's answer", || {
+        p.recorder
+            .artifact_held
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(attempt, name, held)| *attempt == p.attempt && name == "cov" && held.is_empty())
+    });
+    let (_, next) = d.run(ARTIFACT_PIPELINE);
+    let (offer, _) = p.offers.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert_eq!(offer.job, next[0], "placement goes on");
+    p.process.stop().unwrap();
+}
+
+fn verdicts_of(recorder: &Recorder, name: &str) -> Vec<session::ArtifactCode> {
+    recorder
+        .artifact_verdicts
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|v| v.1 == name)
+        .map(|v| v.2)
+        .collect()
+}
+
+/// Publishes `cov` in one file of 8 bytes and waits for it to be stored.
+fn publish_cov(recorder: &Recorder, reporter: &session::Reporter, attempt: AttemptId) {
+    reporter.artifact_begin(attempt, "cov").unwrap();
+    eventually("the next artifact's grant", || {
+        granted(recorder, attempt, "cov")
+    });
+    reporter
+        .artifact_file(attempt, "coverage/c.txt", 8, 0o644)
+        .unwrap();
+    reporter.artifact_data(attempt, 0, b"12345678").unwrap();
+    reporter.artifact_end(attempt, "cov").unwrap();
+    eventually("the next artifact stored", || {
+        verdict_seen(recorder, attempt, "cov", session::ArtifactCode::Stored)
+    });
+}
+
+/// The worker learns of a refusal only after it has sent more: those frames belong to nobody, and must neither end
+/// the session nor be answered a second time.
+#[test]
+fn frames_behind_a_refused_artifact_are_dropped() {
+    let d = deployment();
+    d.objects.set_deployment(limits(8));
+    let (process, recorder, reporter, attempt, _) = artifact_attempt(&d);
+    reporter.artifact_begin(attempt, "dist").unwrap();
+    eventually("grant", || granted(&recorder, attempt, "dist"));
+    reporter
+        .artifact_file(attempt, "out/a.txt", 9, 0o644)
+        .unwrap();
+    reporter.artifact_data(attempt, 0, b"123456789").unwrap();
+    reporter
+        .artifact_file(attempt, "out/b.txt", 1, 0o644)
+        .unwrap();
+    reporter.artifact_data(attempt, 0, b"1").unwrap();
+    reporter.artifact_end(attempt, "dist").unwrap();
+
+    publish_cov(&recorder, &reporter, attempt);
+    assert_eq!(
+        verdicts_of(&recorder, "dist"),
+        [session::ArtifactCode::TooLarge]
+    );
+    assert_eq!(
+        d.controller().stats().sessions_ended.load(Ordering::SeqCst),
+        0
+    );
+    process.stop().unwrap();
+}
+
+/// A session lost mid-upload takes the upload with it: the attempt, still held after the reconnect, publishes its
+/// next artifact, against the whole budget.
+#[test]
+fn an_attempt_publishes_again_after_its_session_was_lost_mid_upload() {
+    let d = deployment();
+    d.objects.set_deployment(limits(8));
+    let (process, recorder, reporter, attempt, _) = artifact_attempt(&d);
+    reporter.artifact_begin(attempt, "dist").unwrap();
+    eventually("grant", || granted(&recorder, attempt, "dist"));
+    reporter
+        .artifact_file(attempt, "out/a.txt", 8, 0o644)
+        .unwrap();
+    reporter.artifact_data(attempt, 0, b"1234").unwrap();
+
+    let worker = d.controller().connected()[0];
+    assert!(d.controller().handle().disconnect(worker));
+    process.wait_for("Connected", 2);
+    eventually("the new session's reporter", || {
+        recorder.reporter.lock().unwrap().is_some()
+    });
+    let reporter = recorder.reporter.lock().unwrap().clone().unwrap();
+    publish_cov(&recorder, &reporter, attempt);
+    process.stop().unwrap();
+}
+
+struct StopOnDrop<'a>(&'a std::sync::atomic::AtomicBool);
+
+impl Drop for StopOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+#[test]
+fn an_artifact_ends_with_its_bulk_connection_and_the_session_goes_on() {
+    let d = deployment();
+    d.objects.set_deployment(limits(8));
+    let secret = d.enrollment(60_000);
+    let mut link = session::connect(
+        d.controller().local_addr(),
+        tls::client_config(
+            Identity::generate("w").unwrap(),
+            d.controller().fingerprint(),
+        )
+        .unwrap(),
+        WorkerId::new(),
+        "w",
+        Hello {
+            protocol_max: ProtocolVersion(12),
+            ..hello()
+        },
+        Some(&secret),
+        CAPACITY,
+    )
+    .unwrap();
+    link.send_profile(&sentinel_protocol::negotiate::Profile {
+        disk_bytes: 64 << 30,
+        ..Default::default()
+    })
+    .unwrap();
+    let mut bulk = link.bulk_dialer().unwrap().open().unwrap();
+    let carrier = bulk.sender();
+    let (recorder, offers) = Recorder::new();
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    thread::scope(|scope| {
+        // A failed assertion ends both loops too, or the scope would wait for them for good.
+        let _stop = StopOnDrop(&stop);
+        let control = scope.spawn(|| link.run(&*recorder, || stop.load(Ordering::SeqCst)));
+        let bulk = scope.spawn(|| bulk.run(&*recorder, || stop.load(Ordering::SeqCst)));
+        d.run(ARTIFACT_PIPELINE);
+        let attempt = offers
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap()
+            .0
+            .attempt;
+        eventually("acknowledgement", || {
+            d.controller().stats().acknowledged.load(Ordering::SeqCst) == 1
+        });
+        let reporter = recorder.reporter.lock().unwrap().clone().unwrap();
+        reporter.artifact_begin(attempt, "dist").unwrap();
+        eventually("grant", || granted(&recorder, attempt, "dist"));
+        reporter
+            .artifact_file(attempt, "out/a.txt", 8, 0o644)
+            .unwrap();
+        reporter.artifact_data(attempt, 0, b"1234").unwrap();
+
+        carrier.close();
+        assert!(bulk.join().unwrap().is_err());
+        assert_eq!(
+            verdicts_of(&recorder, "dist"),
+            [session::ArtifactCode::Store],
+            "the artifact failed with its connection, not at a reply timeout"
+        );
+        assert!(reporter.artifact_data(attempt, 1, b"5678").is_err());
+        publish_cov(&recorder, &reporter, attempt);
+        assert!(!control.is_finished(), "the session itself goes on");
+        stop.store(true, Ordering::SeqCst);
+        control.join().unwrap().unwrap();
+    });
+}
+
+/// The worker sends no body for what the tenant already holds, so the object has to outlast the offer even when
+/// nothing else references it any more.
+#[test]
+fn a_held_object_is_kept_until_the_artifact_that_was_told_so_is_settled() {
+    let d = deployment();
+    let body = b"already here";
+    let staged = d
+        .objects
+        .stage(
+            d.tenant,
+            &body[..],
+            u64::MAX,
+            sentinel_store::objects::Expect::default(),
+        )
+        .unwrap();
+    let objects = Arc::clone(&d.objects);
+    d.store
+        .writer()
+        .write(move |tx| {
+            objects.commit(tx, &staged)?;
+            tx.execute("UPDATE object_unreferenced SET created_ms = 1", [])?;
+            Ok(())
+        })
+        .unwrap();
+    let leases = || {
+        d.store
+            .read(|c| {
+                Ok(c.query_row("SELECT count(*) FROM object_leases", [], |r| {
+                    r.get::<_, i64>(0)
+                })?)
+            })
+            .unwrap()
+    };
+    let p = artifact_session_at(&d, 12);
+    let offer = |name: &str, path: &str| {
+        p.reporter.artifact_begin(p.attempt, name).unwrap();
+        eventually("grant", || granted(&p.recorder, p.attempt, name));
+        let entry = session::Offered {
+            path: path.into(),
+            len: body.len() as u64,
+            mode: 0o644,
+            digest: *blake3::hash(body).as_bytes(),
+        };
+        p.reporter
+            .artifact_offer(p.attempt, name, &[entry], true)
+            .unwrap();
+        eventually("held", || {
+            p.recorder
+                .artifact_held
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(_, held_for, held)| held_for == name && held == &[0])
+        });
+    };
+
+    offer("dist", "out/a.txt");
+    let objects = Arc::clone(&d.objects);
+    d.store
+        .writer()
+        .write(move |tx| objects.reclaim(tx, UnixMillis::now(), 16).map(|_| ()))
+        .unwrap();
+    p.reporter.artifact_end(p.attempt, "dist").unwrap();
+    eventually("stored", || {
+        verdict_seen(
+            &p.recorder,
+            p.attempt,
+            "dist",
+            session::ArtifactCode::Stored,
+        )
+    });
+    assert_eq!(leases(), 0, "the manifest references it now");
+
+    offer("cov", "coverage/c.txt");
+    assert_eq!(leases(), 1);
+    p.reporter.artifact_absent(p.attempt, "cov", 1).unwrap();
+    eventually("given up", || {
+        verdict_seen(
+            &p.recorder,
+            p.attempt,
+            "cov",
+            session::ArtifactCode::CaptureFailed,
+        )
+    });
+    assert_eq!(leases(), 0, "an artifact given up holds nothing");
+    p.process.stop().unwrap();
 }
 
 #[test]
@@ -1924,6 +2244,94 @@ fn protocol5_acknowledges_the_durable_log_end() {
         Some(dispatch::LogState::Complete)
     );
     process.stop().unwrap();
+}
+
+fn line(seq: u64) -> Frame {
+    Frame {
+        seq,
+        step: 0,
+        stream: Stream::Stdout,
+        bytes: b"line\n".to_vec(),
+    }
+}
+
+#[test]
+fn output_the_controller_has_no_room_for_is_a_declared_gap_and_the_log_still_closes() {
+    use sentinel_store::space::{Admission, Watermarks};
+    let d = deployment();
+    let marks = Watermarks {
+        reserve: 1_000,
+        low: 2_000,
+        high: 4_000,
+        floor: 500,
+    };
+    let free = Arc::new(AtomicU64::new(100));
+    let probe = Arc::clone(&free);
+    d.logs.set_admission(Arc::new(
+        Admission::with_probe(marks, move || Ok(probe.load(Ordering::SeqCst))).unwrap(),
+    ));
+    let p = artifact_session_at(&d, 5);
+    let acked = |through| {
+        p.recorder
+            .log_acks
+            .lock()
+            .unwrap()
+            .contains(&(p.attempt, through))
+    };
+    p.reporter.log(p.attempt, &line(1)).unwrap();
+    eventually("the dropped frame's answer", || acked(1));
+    free.store(1 << 40, Ordering::SeqCst);
+    // The probe's answer is cached for a second.
+    thread::sleep(Duration::from_millis(1_200));
+    p.reporter.log(p.attempt, &line(2)).unwrap();
+    eventually("the stored frame's answer", || acked(2));
+    p.reporter.log_end(p.attempt, 2, &[]).unwrap();
+    eventually("end acknowledged", || {
+        p.recorder.log_ends.lock().unwrap().contains(&p.attempt)
+    });
+    assert!(p.recorder.log_refusals.lock().unwrap().is_empty());
+    let tail = d.logs.tail(p.run, p.job, p.attempt, 0, 10, None).unwrap();
+    assert_eq!(
+        tail.frames.iter().map(|f| f.seq).collect::<Vec<_>>(),
+        vec![2]
+    );
+    assert_eq!(tail.gaps, vec![(1, 1)]);
+    p.process.stop().unwrap();
+}
+
+#[test]
+fn a_damaged_log_does_not_end_the_workers_session() {
+    let d = deployment();
+    let p = artifact_session_at(&d, 5);
+    let dir = d.logs.attempt_dir(p.run, p.job, p.attempt);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("seg-000000"), [7u8; 64]).unwrap();
+
+    p.reporter.log(p.attempt, &line(1)).unwrap();
+    eventually("the frame's answer", || {
+        p.recorder
+            .log_acks
+            .lock()
+            .unwrap()
+            .contains(&(p.attempt, 1))
+    });
+    p.reporter.log_end(p.attempt, 1, &[]).unwrap();
+    eventually("end acknowledged", || {
+        p.recorder.log_ends.lock().unwrap().contains(&p.attempt)
+    });
+    assert_eq!(
+        d.controller().stats().sessions_ended.load(Ordering::SeqCst),
+        0
+    );
+    assert_eq!(
+        d.logs
+            .tail(p.run, p.job, p.attempt, 0, 10, None)
+            .unwrap()
+            .frames
+            .len(),
+        1
+    );
+    p.process.stop().unwrap();
 }
 
 #[test]

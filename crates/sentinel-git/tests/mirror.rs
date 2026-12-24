@@ -12,7 +12,7 @@ use std::{
 };
 
 use sentinel_core::RepoId;
-use sentinel_git::{Error, mirror::Mirrors};
+use sentinel_git::{Cause, Error, mirror::Mirrors};
 use sentinel_pipeline::PinnedSource;
 use sentinel_protocol::source::{Access, Binding};
 
@@ -339,8 +339,11 @@ fn a_missing_commit_is_a_preparation_failure_naming_the_sha() {
         )
         .unwrap_err();
     match error {
-        Error::Preparation(what) => assert!(what.contains(missing), "{what}"),
-        other => panic!("expected Preparation, got {other:?}"),
+        Error::Remote {
+            cause: Cause::ObjectMissing,
+            what,
+        } => assert!(what.contains(missing), "{what}"),
+        other => panic!("expected a missing object, got {other:?}"),
     }
     mirrors
         .checkout(
