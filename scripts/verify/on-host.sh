@@ -80,9 +80,10 @@ graphroot = "$root/containers"
 [storage.options]
 additionalimagestores = ["$HOME/.local/share/containers/storage"]
 CONF
-# Tests with a store of their own pull their images anew; Docker Hub's anonymous limit is per address.
-export CONTAINERS_REGISTRIES_CONF=$root/registries.conf
-cat >"$CONTAINERS_REGISTRIES_CONF" <<CONF
+# Tests with a store of their own pull their images anew, and Docker Hub's anonymous limit is per
+# address. The account's file, not the environment: the worker starts Podman with a clean one.
+registries=$HOME/.config/containers/registries.conf
+[ -e "$registries" ] || { mkdir -p "${registries%/*}" && cat >"$registries" <<'CONF'; }
 [[registry]]
 location = "docker.io"
 [[registry.mirror]]
