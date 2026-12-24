@@ -5133,3 +5133,66 @@ fn mcp_suggests_a_verified_rewrite_and_refuses_one_that_does_not_verify() {
         "{body}"
     );
 }
+
+#[test]
+fn every_repository_of_a_large_tenant_is_reachable_by_paging() {
+    let d = deployment();
+    let auth = bearer(&d);
+    let (root, tenant) = (d.root, d.tenant);
+    d.store
+        .writer()
+        .write(move |tx| {
+            let admin = Principal::new(root, P::ALL, None, None);
+            for n in 0..120 {
+                sentinel_store::auth::create_repo(
+                    tx,
+                    admin,
+                    tenant,
+                    RepoId::new(),
+                    &format!("many-{n:03}"),
+                    UnixMillis::now(),
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let expected: i64 = d
+        .store
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT COUNT(*) FROM repos WHERE tenant_id = ?1",
+                [tenant.as_bytes()],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    for first in [
+        "/api/v1/tenants/acme/repos",
+        "/api/v1/tenants/acme/repos?limit=50",
+    ] {
+        let mut names = std::collections::BTreeSet::new();
+        let mut path = first.to_owned();
+        for _ in 0..10 {
+            let (status, page) = call(&d, "GET", &path, None, Some(&auth), &[]);
+            assert_eq!(status, 200, "{page}");
+            for repo in page["repos"].as_array().unwrap() {
+                assert!(names.insert(repo["name"].as_str().unwrap().to_owned()));
+            }
+            let Some(next) = page["next"].as_str() else {
+                break;
+            };
+            let join = if first.contains('?') { '&' } else { '?' };
+            path = format!("{first}{join}after={next}");
+        }
+        assert_eq!(names.len() as i64, expected);
+    }
+    let (status, _) = call(
+        &d,
+        "GET",
+        "/api/v1/tenants/acme/repos?after=nonsense",
+        None,
+        Some(&auth),
+        &[],
+    );
+    assert_eq!(status, 400);
+}

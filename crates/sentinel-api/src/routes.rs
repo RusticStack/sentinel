@@ -505,13 +505,18 @@ pub(crate) fn route(
         ("GET", ["api", "v1", "tenants", slug, "repos"]) => {
             let who = identify(state, request, false)?;
             auth::require_scope(&who, Scopes::RUNS_READ)?;
+            let after = query_param(query, "after")
+                .map(|v| id(v, "repository"))
+                .transpose()?;
+            let limit = page_size(query_param(query, "limit").and_then(|v| v.parse().ok()))
+                .min(sentinel_store::views::MAX_PAGE as usize) as u16;
             let slug = (*slug).to_owned();
             let now = UnixMillis::now();
             let (repos, stale) = state
                 .store
                 .read(|c| {
                     let tenant = authz::member_tenant_by_slug(c, who.principal, &slug)?;
-                    let repos = authz::list_repos(c, who.principal, tenant, None, 100)?;
+                    let repos = authz::list_repos(c, who.principal, tenant, after, limit)?;
                     let stale = sentinel_store::github_members::touch(
                         c,
                         tenant,
@@ -528,8 +533,12 @@ pub(crate) fn route(
                     .refresh
                     .request(who.principal.user, std::time::Instant::now());
             }
+            let next = (repos.len() == usize::from(limit))
+                .then(|| repos.last().map(|r| r.id.to_string()))
+                .flatten();
             ok(json!({
-                "repos": repos.iter().map(|r| json!({ "id": r.id.to_string(), "name": r.name })).collect::<Vec<_>>()
+                "repos": repos.iter().map(|r| json!({ "id": r.id.to_string(), "name": r.name })).collect::<Vec<_>>(),
+                "next": next,
             }))
         }
         ("GET", ["api", "v1", "tenants", slug, "repos", name, "runs"]) => {
