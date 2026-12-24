@@ -2,8 +2,7 @@
 //! hand out numbers nobody could trust. This runs it with tiny parameters and checks the record's shape and the
 //! outcomes it asserts about itself; it measures nothing and asserts nothing about speed.
 //!
-//! The example is built beside the test binaries (`cargo test` builds examples). When it is not there the tests
-//! print `skipped:` and pass, unless `SENTINEL_REQUIRE_BENCH_EXAMPLES=1`, which makes a missing example a failure.
+//! The example is built beside the test binaries (`cargo test` builds examples unless targets are selected).
 
 use std::{path::PathBuf, process::Command};
 
@@ -16,16 +15,9 @@ fn example() -> Option<PathBuf> {
     path.is_file().then_some(path)
 }
 
-fn available() -> Option<PathBuf> {
-    let found = example();
-    if found.is_none() {
-        assert!(
-            std::env::var_os("SENTINEL_REQUIRE_BENCH_EXAMPLES").is_none(),
-            "the auth-cost-bench example is not built"
-        );
-        println!("skipped: the auth-cost-bench example is not built beside the test binaries");
-    }
-    found
+fn built() -> PathBuf {
+    example()
+        .expect("build the example first: cargo build -p sentinel-store --example auth-cost-bench")
 }
 
 const TINY: [&str; 11] = [
@@ -76,7 +68,7 @@ fn result<'a>(record: &'a Value, op: &str) -> &'a Value {
 
 #[test]
 fn the_record_names_every_operation_with_its_samples_and_the_stored_argon2_parameters() {
-    let Some(bin) = available() else { return };
+    let bin = built();
     let dir = tempfile::tempdir().unwrap();
     let rec = record(&run(&bin, dir.path(), "7", &[]));
     assert_eq!(rec["schema"], "sentinel-bench/auth-cost/1");
@@ -123,7 +115,7 @@ fn the_record_names_every_operation_with_its_samples_and_the_stored_argon2_param
 
 #[test]
 fn the_operation_order_reverses_every_round() {
-    let Some(bin) = available() else { return };
+    let bin = built();
     let dir = tempfile::tempdir().unwrap();
     let rec = record(&run(&bin, dir.path(), "1", &[]));
     let order = rec["order"].as_array().unwrap();
@@ -135,7 +127,7 @@ fn the_operation_order_reverses_every_round() {
 
 #[test]
 fn unknown_and_locked_logins_coalesce_their_audit_rows_and_a_failed_login_writes_one() {
-    let Some(bin) = available() else { return };
+    let bin = built();
     let dir = tempfile::tempdir().unwrap();
     let rec = record(&run(
         &bin,
@@ -161,7 +153,7 @@ fn unknown_and_locked_logins_coalesce_their_audit_rows_and_a_failed_login_writes
 
 #[test]
 fn a_subset_runs_only_the_operations_asked_for_and_leaves_nothing_behind() {
-    let Some(bin) = available() else { return };
+    let bin = built();
     let dir = tempfile::tempdir().unwrap();
     let rec = record(&run(
         &bin,
@@ -179,7 +171,7 @@ fn a_subset_runs_only_the_operations_asked_for_and_leaves_nothing_behind() {
 
 #[test]
 fn a_bad_argument_is_refused_without_a_record() {
-    let Some(bin) = available() else { return };
+    let bin = built();
     let dir = tempfile::tempdir().unwrap();
     for extra in [&["--ops", "no_such_operation"][..], &["--bogus"][..]] {
         let out = run(&bin, dir.path(), "1", extra);

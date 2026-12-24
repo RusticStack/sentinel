@@ -9,13 +9,15 @@
 # means and what was measured: docs/deployment.md#a-worker).
 # A systemd unit on the host (examples/sentinel-worker.service) is the
 # better-isolated way to run a worker; use this where only containers are
-# allowed. BASE needs the glibc of the host the package was built on, or newer.
-ARG BASE=docker.io/library/ubuntu:26.04
+# allowed. BASE needs the glibc of the host the package was built on, or newer;
+# it is pinned to the multi-platform index digest of the tag. openssh-client is
+# git's transport for ssh:// checkouts.
+ARG BASE=docker.io/library/ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd
 FROM ${BASE}
 ARG DEBIAN_FRONTEND=noninteractive
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
-      ca-certificates git podman uidmap fuse-overlayfs passt crun dbus-user-session \
+      ca-certificates git openssh-client podman uidmap fuse-overlayfs passt crun dbus-user-session \
  && rm -rf /var/lib/apt/lists/* \
  && (userdel -r ubuntu 2>/dev/null || true) \
  && groupadd --system --gid 10002 sentinel-worker \

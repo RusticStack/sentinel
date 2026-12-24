@@ -39,13 +39,10 @@ impl Fixture {
     }
 
     fn code_for_after(&self, seed: &Seed, now: UnixMillis, last_step: u64) -> String {
-        let seconds = now.0 as u64 / 1000;
-        (0..1_000_000u32)
-            .map(|n| format!("{n:06}"))
-            .find(|code| {
-                sentinel_auth::mfa::check(seed, code, seconds).is_some_and(|step| step > last_step)
-            })
-            .expect("some six-digit code matches in a fresh step")
+        let step = now.0 as u64 / 30_000;
+        let fresh = step.max(last_step + 1);
+        assert!(fresh <= step + 1, "no accepted step is past {last_step}");
+        seed.code_at(fresh * 30).unwrap()
     }
 
     fn enroll(&self, now: UnixMillis) -> (Seed, Vec<String>) {

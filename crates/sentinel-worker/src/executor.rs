@@ -2933,7 +2933,7 @@ mod publication_tests;
 
 #[cfg(test)]
 mod tests {
-    use super::live::{DIGEST, IMAGE, Live, eventually, podman_enabled};
+    use super::live::{DIGEST, IMAGE, Live, eventually, require_podman};
     use super::*;
     use sentinel_core::{FailureClass, JobState, Outcome};
 
@@ -3001,10 +3001,9 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "needs rootless Podman: SENTINEL_PODMAN_TESTS=1"]
     fn a_panicking_attempt_is_torn_down_and_reported() {
-        if !podman_enabled() {
-            return;
-        }
+        require_podman();
         let (live, executor) = Live::start(|dir, worker| {
             Executor::start(dir.to_path_buf(), worker, |_| {}, false).unwrap()
         });
@@ -3058,10 +3057,9 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "needs rootless Podman: SENTINEL_PODMAN_TESTS=1"]
     fn a_shutdown_ends_the_running_attempt_without_reporting_it() {
-        if !podman_enabled() {
-            return;
-        }
+        require_podman();
         let (live, executor) = Live::start(|dir, worker| {
             Executor::start(dir.to_path_buf(), worker, |_| {}, false).unwrap()
         });

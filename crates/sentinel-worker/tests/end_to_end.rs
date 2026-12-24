@@ -50,10 +50,6 @@ use isolation::sandboxes;
 const IMAGE: &str = "docker.io/library/busybox";
 const DIGEST: &str = "sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662";
 
-fn enabled() -> bool {
-    isolation::enabled()
-}
-
 fn git(dir: &Path, args: &[&str]) -> String {
     let output = Command::new("git")
         .args(args)
@@ -136,10 +132,9 @@ fn notice_kinds(notices: &Mutex<Vec<String>>) -> Vec<String> {
 }
 
 #[test]
+#[ignore = "needs rootless Podman (SENTINEL_PODMAN_TESTS=1) or a KVM host (SENTINEL_MICROVM_TESTS=1)"]
 fn a_job_runs_in_a_rootless_container_and_its_verdict_reaches_the_controller() {
-    if !enabled() {
-        return;
-    }
+    isolation::require();
     let temp = tempfile::tempdir().unwrap();
     let repo = temp.path().join("origin");
     fs::create_dir(&repo).unwrap();

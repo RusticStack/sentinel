@@ -16,19 +16,17 @@ fn authfile(root: &std::path::Path) -> std::path::PathBuf {
     sentinel_worker::images::prepare_anonymous_authfile(root).unwrap()
 }
 
-fn enabled() -> bool {
-    if std::env::var_os("SENTINEL_PODMAN_TESTS").is_some() {
-        return true;
-    }
-    eprintln!("skipped: set SENTINEL_PODMAN_TESTS=1 as a rootless Podman account to run");
-    false
+fn require_podman() {
+    assert!(
+        std::env::var_os("SENTINEL_PODMAN_TESTS").is_some(),
+        "set SENTINEL_PODMAN_TESTS=1 as a rootless Podman account"
+    );
 }
 
 #[test]
+#[ignore = "needs rootless Podman: SENTINEL_PODMAN_TESTS=1"]
 fn a_present_image_still_checks_registry_authorization() {
-    if !enabled() {
-        return;
-    }
+    require_podman();
     let temp = tempfile::tempdir().unwrap();
     let authfile = authfile(temp.path());
     podman::pull(
@@ -63,10 +61,9 @@ fn sh(script: &str, timeout_secs: u64) -> StepCommand {
 }
 
 #[test]
+#[ignore = "needs rootless Podman: SENTINEL_PODMAN_TESTS=1"]
 fn a_container_is_limited_unprivileged_offline_read_only_and_owned() {
-    if !enabled() {
-        return;
-    }
+    require_podman();
     let runtime = podman::probe().unwrap();
     assert_eq!(runtime.cgroup_version, "v2");
     let temp = tempfile::tempdir().unwrap();
@@ -304,10 +301,9 @@ fn procs(cgroup: &std::path::Path) -> Vec<i32> {
 
 /// A runtime may nest an exec'd step in a child cgroup, so cancel must search the whole tree.
 #[test]
+#[ignore = "needs rootless Podman: SENTINEL_PODMAN_TESTS=1"]
 fn a_step_in_a_nested_cgroup_is_found_and_terminated() {
-    if !enabled() {
-        return;
-    }
+    require_podman();
     let temp = tempfile::tempdir().unwrap();
     let authfile = authfile(temp.path());
     podman::pull(
@@ -494,10 +490,9 @@ fn a_keepalive_of_a_dash_image_is_no_step_and_outlives_a_full_process_table() {
 }
 
 #[test]
+#[ignore = "needs rootless Podman: SENTINEL_PODMAN_TESTS=1"]
 fn an_image_a_container_holds_is_never_reclaimed() {
-    if !enabled() {
-        return;
-    }
+    require_podman();
     let temp = tempfile::tempdir().unwrap();
     let store = podman::Store::private(&temp.path().join("stores"), [0x5e; 16]).unwrap();
     let podman::Store::Private { graph, run } = &store else {
@@ -549,10 +544,9 @@ fn an_image_a_container_holds_is_never_reclaimed() {
 }
 
 #[test]
+#[ignore = "needs rootless Podman: SENTINEL_PODMAN_TESTS=1"]
 fn a_granted_egress_container_has_a_route_out_but_cannot_reach_the_hosts_loopback() {
-    if !enabled() {
-        return;
-    }
+    require_podman();
     let temp = tempfile::tempdir().unwrap();
     let authfile = authfile(temp.path());
     podman::pull(
@@ -606,10 +600,9 @@ fn a_granted_egress_container_has_a_route_out_but_cannot_reach_the_hosts_loopbac
 }
 
 #[test]
+#[ignore = "needs rootless Podman: SENTINEL_PODMAN_TESTS=1"]
 fn a_mounted_cache_is_seen_where_declared_and_never_under_the_workspace() {
-    if !enabled() {
-        return;
-    }
+    require_podman();
     let temp = tempfile::tempdir().unwrap();
     let authfile = authfile(temp.path());
     podman::pull(
@@ -740,10 +733,9 @@ fn start_with_tmp(
 }
 
 #[test]
+#[ignore = "needs rootless Podman: SENTINEL_PODMAN_TESTS=1"]
 fn a_workspace_that_passes_its_declared_disk_stops_the_container() {
-    if !enabled() {
-        return;
-    }
+    require_podman();
     let temp = tempfile::tempdir().unwrap();
     let limit: u64 = 64 << 20;
     let (sandbox, ws) = started_sandbox(temp.path(), limit);
@@ -779,10 +771,9 @@ fn a_workspace_that_passes_its_declared_disk_stops_the_container() {
 }
 
 #[test]
+#[ignore = "needs rootless Podman: SENTINEL_PODMAN_TESTS=1"]
 fn a_workspace_under_its_declared_disk_is_left_alone() {
-    if !enabled() {
-        return;
-    }
+    require_podman();
     let temp = tempfile::tempdir().unwrap();
     let limit: u64 = 256 << 20;
     let (sandbox, ws) = started_sandbox(temp.path(), limit);
@@ -804,10 +795,9 @@ fn a_workspace_under_its_declared_disk_is_left_alone() {
 }
 
 #[test]
+#[ignore = "needs rootless Podman: SENTINEL_PODMAN_TESTS=1"]
 fn a_job_tmp_outgrows_the_old_one_gib_tmpfs_on_the_workspace_disk() {
-    if !enabled() {
-        return;
-    }
+    require_podman();
     let temp = tempfile::tempdir().unwrap();
     let ws = Workspace::create(temp.path(), AttemptId::new()).unwrap();
     // 256 MiB of memory and a 3 GiB disk budget: a 1.1 GiB file in /tmp can only succeed if /tmp is disk, not a
@@ -843,10 +833,9 @@ fn a_job_tmp_outgrows_the_old_one_gib_tmpfs_on_the_workspace_disk() {
 }
 
 #[test]
+#[ignore = "needs rootless Podman: SENTINEL_PODMAN_TESTS=1"]
 fn a_file_in_tmp_is_bound_by_the_jobs_disk_budget() {
-    if !enabled() {
-        return;
-    }
+    require_podman();
     let temp = tempfile::tempdir().unwrap();
     let ws = Workspace::create(temp.path(), AttemptId::new()).unwrap();
     let (container, worker) = start_with_tmp(temp.path(), &ws, 256 << 20, 64 << 20);
@@ -864,10 +853,9 @@ fn a_file_in_tmp_is_bound_by_the_jobs_disk_budget() {
 }
 
 #[test]
+#[ignore = "needs rootless Podman: SENTINEL_PODMAN_TESTS=1"]
 fn a_job_tmp_counts_against_the_declared_disk_and_the_guard_stops_the_container() {
-    if !enabled() {
-        return;
-    }
+    require_podman();
     let temp = tempfile::tempdir().unwrap();
     let ws = Workspace::create(temp.path(), AttemptId::new()).unwrap();
     let limit: u64 = 64 << 20;
@@ -900,10 +888,9 @@ fn a_job_tmp_counts_against_the_declared_disk_and_the_guard_stops_the_container(
 }
 
 #[test]
+#[ignore = "needs rootless Podman: SENTINEL_PODMAN_TESTS=1"]
 fn a_tree_another_in_namespace_user_owns_is_counted_by_the_guard_and_removed_with_the_workspace() {
-    if !enabled() {
-        return;
-    }
+    require_podman();
     let temp = tempfile::tempdir().unwrap();
     let ws = Workspace::create(temp.path(), AttemptId::new()).unwrap();
     // What a job running as another in-namespace user leaves: owned by a subordinate id on the host, sealed so

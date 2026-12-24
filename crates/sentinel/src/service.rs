@@ -252,6 +252,17 @@ struct MailSettings {
     from: String,
 }
 
+#[cfg(feature = "server")]
+impl MailSettings {
+    fn resend(&self) -> Result<sentinel_mail::Resend, Error> {
+        let api_key = sentinel_mail::ApiKey::from_file(&self.api_key_file)
+            .map_err(|reason| Error::config(format!("[mail] {reason}")))?;
+        let from = sentinel_mail::Sender::parse(&self.from)
+            .map_err(|reason| Error::config(format!("[mail] {reason}")))?;
+        Ok(sentinel_mail::Resend::new(api_key, from))
+    }
+}
+
 impl MailFile {
     fn resolve(self, env: &dyn Fn(&str) -> Option<String>) -> Result<Option<MailSettings>, Error> {
         let set = |name: &str| env(name).filter(|value| !value.is_empty());
@@ -1493,6 +1504,8 @@ pub fn run(role: &str, args: ServiceArgs) -> Result<(), Error> {
     let config = Config::load(role, &args, &io, &cpu)?;
     let configuration_ns = elapsed_ns(configuration_started);
     if args.check {
+        #[cfg(feature = "server")]
+        check_server_files(&config)?;
         #[cfg_attr(not(feature = "worker"), allow(unused_mut))]
         let mut description = config.describe();
         #[cfg(feature = "worker")]
@@ -1718,6 +1731,46 @@ fn create_data_dir(path: &Path) -> std::io::Result<()> {
 }
 
 #[cfg(feature = "server")]
+fn load_master_key(path: &Path) -> Result<sentinel_auth::sealed::Key, Error> {
+    sentinel_auth::sealed::Key::load(path).map_err(|error| {
+        let reason = match error {
+            sentinel_auth::sealed::SealError::Key(reason) => reason,
+            sentinel_auth::sealed::SealError::Unsealable => "invalid key file",
+        };
+        Error::config(format!("cannot load {}: {reason}", path.display()))
+    })
+}
+
+/// Loads every file a server configuration names or the data directory may hold, and changes nothing.
+/// What needs the database (whether the key opens it, a stored GitHub App) is judged at start.
+#[cfg(feature = "server")]
+fn check_server_files(config: &Config) -> Result<(), Error> {
+    let Role::Server { tailcat, .. } = &config.role else {
+        return Ok(());
+    };
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    if !std::env::split_paths(&path).any(|dir| dir.join("git").is_file()) {
+        return Err(Error::config(
+            "git is not on PATH; the controller runs it to resolve sources",
+        ));
+    }
+    let key = config.data_dir.join(sentinel_store::MASTER_KEY_FILE);
+    if fs::symlink_metadata(&key).is_ok() {
+        load_master_key(&key)?;
+    }
+    crate::source_admin::check_files(&config.data_dir)
+        .map_err(|error| Error::config(error.message))?;
+    if let Some(mail) = &config.mail {
+        mail.resend()?;
+    }
+    if let Some(bootstrap) = &config.worker_bootstrap {
+        // The fingerprint only appears in what the section renders; the identity is made at start.
+        bootstrap.build(&config.data_dir, &"0".repeat(64), tailcat.as_ref())?;
+    }
+    Ok(())
+}
+
+#[cfg(feature = "server")]
 fn master_key(
     data_dir: &Path,
     store: &sentinel_store::Store,
@@ -1739,13 +1792,7 @@ fn master_key(
         }
         return Ok(None);
     }
-    let key = sentinel_auth::sealed::Key::load(&path).map_err(|error| {
-        let reason = match error {
-            sentinel_auth::sealed::SealError::Key(reason) => reason,
-            sentinel_auth::sealed::SealError::Unsealable => "invalid key file",
-        };
-        Error::config(format!("cannot load {}: {reason}", path.display()))
-    })?;
+    let key = load_master_key(&path)?;
     store
         .read(|conn| sentinel_store::reseal::verify_key(conn, &key))
         .map_err(|_| {
@@ -2457,6 +2504,8 @@ fn start_server(
     tailcat: Option<&TailcatFile>,
     (remote_cache, remote_cache_budget, priority_placement): (bool, Option<u64>, bool),
 ) -> Result<Running, Error> {
+    // Before the store opens: a refused file must not leave a migrated database behind.
+    check_server_files(config)?;
     let path = config.data_dir.join(sentinel_store::METADATA_FILE);
     let (store, snapshot) =
         sentinel_store::upgrade::open_upgrading(&path, sentinel_store::Durability::Full).map_err(
@@ -3026,11 +3075,7 @@ fn start_mail(
         );
         return Ok((None, None));
     };
-    let api_key = sentinel_mail::ApiKey::from_file(&mail.api_key_file)
-        .map_err(|reason| Error::config(format!("[mail] {reason}")))?;
-    let from = sentinel_mail::Sender::parse(&mail.from)
-        .map_err(|reason| Error::config(format!("[mail] {reason}")))?;
-    let resend = Arc::new(sentinel_mail::Resend::new(api_key, from));
+    let resend = Arc::new(mail.resend()?);
     let Some(key) = key else {
         record(false)?;
         tracing::warn!(

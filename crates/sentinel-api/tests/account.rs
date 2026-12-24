@@ -2,7 +2,7 @@
 mod fixture;
 
 use fixture::{Fixture, PASSWORD, call};
-use sentinel_auth::mfa::{Seed, check};
+use sentinel_auth::mfa::Seed;
 use serde_json::{Value, json};
 
 fn session_with(f: &Fixture, username: &str, password: &str) -> Option<(String, String)> {
@@ -49,7 +49,9 @@ fn post(f: &Fixture, path: &str, body: Value, s: &(String, String)) -> (u16, Val
     (status, body)
 }
 
-fn code_from(uri: &str) -> String {
+/// The code of the step `steps` after the current one. A code is accepted for one step on either side of its
+/// own, so `code_from(uri, 0)` holds for at least 30 s.
+fn code_from(uri: &str, steps: u64) -> String {
     let start = uri.find("secret=").unwrap() + "secret=".len();
     let end = uri[start..].find('&').map_or(uri.len(), |e| start + e);
     let seed = Seed::from_base32(&uri[start..end]).unwrap();
@@ -57,11 +59,12 @@ fn code_from(uri: &str) -> String {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_secs();
-    (0..1_000_000u32)
-        .map(|n| format!("{n:06}"))
-        // Only the current step: a previous-step code could lapse while a slow host searches.
-        .find(|code| check(&seed, code, seconds) == Some(seconds / 30))
-        .expect("some code matches")
+    seed.code_at(seconds + steps * 30).unwrap()
+}
+
+/// A code from an hour ahead: well formed, and not accepted while the test runs.
+fn wrong_code(uri: &str) -> String {
+    code_from(uri, 120)
 }
 
 fn enroll(f: &Fixture, s: &(String, String)) -> (String, Vec<String>) {
@@ -71,7 +74,7 @@ fn enroll(f: &Fixture, s: &(String, String)) -> (String, Vec<String>) {
     let (status, body) = post(
         f,
         "/api/v1/mfa/enroll/confirm",
-        json!({ "code": code_from(&uri) }),
+        json!({ "code": code_from(&uri, 0) }),
         s,
     );
     assert_eq!(status, 200, "{body}");
@@ -175,13 +178,7 @@ fn a_wrong_code_confirms_nothing_and_a_confirmed_code_cannot_step_up_again() {
         (s, b)
     };
     let uri = body["provisioning_uri"].as_str().unwrap().to_owned();
-    let right = code_from(&uri);
-    let wrong = if right == "000000" {
-        "000001"
-    } else {
-        "000000"
-    };
-    for bad in [wrong, "", "12345", "not a code"] {
+    for bad in [wrong_code(&uri).as_str(), "", "12345", "not a code"] {
         let (status, _) = post(
             &f,
             "/api/v1/mfa/enroll/confirm",
@@ -192,6 +189,7 @@ fn a_wrong_code_confirms_nothing_and_a_confirmed_code_cannot_step_up_again() {
     }
     assert_eq!(security(&f, &root)["mfa"]["enrolled"], false);
 
+    let right = code_from(&uri, 0);
     let (status, body) = post(
         &f,
         "/api/v1/mfa/enroll/confirm",
@@ -376,12 +374,7 @@ fn five_wrong_confirmation_codes_revoke_the_session_and_the_enrollment_survives(
         &s,
     );
     let uri = body["provisioning_uri"].as_str().unwrap().to_owned();
-    let right = code_from(&uri);
-    let wrong = if right == "000000" {
-        "000001"
-    } else {
-        "000000"
-    };
+    let wrong = wrong_code(&uri);
     for _ in 0..5 {
         let (status, _) = post(
             &f,
@@ -400,7 +393,7 @@ fn five_wrong_confirmation_codes_revoke_the_session_and_the_enrollment_survives(
     let (status, body) = post(
         &f,
         "/api/v1/mfa/enroll/confirm",
-        json!({ "code": right }),
+        json!({ "code": code_from(&uri, 0) }),
         &again,
     );
     assert_eq!(status, 200, "{body}");

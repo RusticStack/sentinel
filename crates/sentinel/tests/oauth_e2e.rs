@@ -841,8 +841,10 @@ fn mcp_stdio_reports_scope_denial_without_starting_an_oauth_redirect_flow() {
     assert!(grant_revoked(&d, grant));
 }
 
-#[test]
-fn a_delegated_cli_writer_can_provision_a_secret_for_a_job_without_disclosure() {
+const CLI_SECRET: &[u8] = b"cli-provisioned-secret-plaintext";
+
+/// A deployment whose CLI_TOKEN was set and bound to a job's step through the CLI by a delegated writer.
+fn deployment_with_a_cli_secret() -> Deployment {
     let d = deployment();
     let root = Principal::new(d.root, P::ALL, None, None);
     let repo = d.repo;
@@ -862,7 +864,7 @@ fn a_delegated_cli_writer_can_provision_a_secret_for_a_job_without_disclosure() 
     let machine = Machine::new();
     let reader_login = browser_login(&d, &machine, "dev", "reader");
     assert_eq!(reader_login.code, 0, "{reader_login:?}");
-    let value = b"cli-provisioned-secret-plaintext";
+    let value = CLI_SECRET;
     let input = machine.config().join("secret.txt");
     std::fs::write(&input, value).unwrap();
     #[cfg(unix)]
@@ -990,9 +992,24 @@ fn a_delegated_cli_writer_can_provision_a_secret_for_a_job_without_disclosure() 
     let listed: Value = serde_json::from_str(&listed.stdout).unwrap();
     assert_eq!(listed["bindings"][0]["name"], "CLI_TOKEN");
     assert!(!format!("{listed}").contains(std::str::from_utf8(value).unwrap()));
+    d
+}
 
-    #[cfg(target_os = "linux")]
-    secret_runtime::use_cli_secret_in_rootless_job(&d, value);
+#[test]
+fn a_delegated_cli_writer_can_provision_a_secret_for_a_job_without_disclosure() {
+    deployment_with_a_cli_secret();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "needs rootless Podman: SENTINEL_PODMAN_TESTS=1"]
+fn a_secret_provisioned_through_the_cli_reaches_a_rootless_job() {
+    assert!(
+        std::env::var_os("SENTINEL_PODMAN_TESTS").is_some(),
+        "set SENTINEL_PODMAN_TESTS=1 as a rootless Podman account"
+    );
+    let d = deployment_with_a_cli_secret();
+    secret_runtime::use_cli_secret_in_rootless_job(&d, CLI_SECRET);
 }
 
 #[test]
@@ -2047,10 +2064,6 @@ mod secret_runtime {
     }
 
     pub(super) fn use_cli_secret_in_rootless_job(d: &Deployment, value: &[u8]) {
-        if std::env::var_os("SENTINEL_PODMAN_TESTS").is_none() {
-            return;
-        }
-
         let admin = Principal::new(d.root, P::ALL, None, None);
         let repo_id = d.repo;
         let pool = PoolId::new();

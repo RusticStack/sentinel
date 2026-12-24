@@ -289,8 +289,8 @@ line nor any file under the lease directory. The configuration it hands over is 
 cannot use, so the runner ends instead of retrying a server that does not exist — the one thing a
 fake configuration cannot provoke is the exit a real one's single job produces. It also proves the
 refusal: an empty configuration and one past the worker's frame bound are rejected before anything is
-created. That suite is gated on `SENTINEL_PODMAN_TESTS`, so it skips where no runtime is available
-and is a gate where one is.
+created. That suite is `#[ignore]`d, so an ordinary run reports it as skipped; run with
+`--include-ignored` it fails unless a runtime and the image are there.
 
 What was proved on a container runtime for this release, by hand, on one x86_64 host (2026-11-20):
 

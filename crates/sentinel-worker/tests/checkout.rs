@@ -259,6 +259,7 @@ fn unknown_revisions_and_hung_fetches_are_preparation_failures() {
 }
 
 #[test]
+#[ignore = "needs root and sshd"]
 fn ssh_deploy_keys_use_pinned_host_trust_and_leave_no_private_files() {
     let sshd = std::env::var("SENTINEL_TEST_SSHD").unwrap_or_else(|_| {
         let local = concat!(
@@ -271,10 +272,14 @@ fn ssh_deploy_keys_use_pinned_host_trust_and_leave_no_private_files() {
             "/usr/sbin/sshd".to_owned()
         }
     });
-    if !Path::new(&sshd).exists() {
-        eprintln!("SSH checkout verification requires sshd; set SENTINEL_TEST_SSHD");
-        return;
-    }
+    assert!(
+        Path::new(&sshd).exists(),
+        "SSH checkout verification requires sshd; set SENTINEL_TEST_SSHD"
+    );
+    // sshd refuses to run as a non-root user; the controller host is expected
+    // to run the worker as a dedicated account in production.
+    // SAFETY: `geteuid` takes no arguments, has no preconditions and cannot fail.
+    assert_eq!(unsafe { libc::geteuid() }, 0, "the sshd fixture needs root");
     // The served path must be a real, visible directory: the source policy rejects hidden path segments, and temp dirs start with a dot.
     let root = std::path::PathBuf::from(format!("/tmp/sentinel-ssh-{}", std::process::id()));
     let _ = fs::remove_dir_all(&root);
@@ -307,19 +312,9 @@ fn ssh_deploy_keys_use_pinned_host_trust_and_leave_no_private_files() {
     };
     keygen(&host_key);
     keygen(&deploy_key);
-    // sshd refuses to run as a non-root user; the controller host is expected
-    // to run the worker as a dedicated account in production.
-    // SAFETY: `geteuid` takes no arguments, has no preconditions and cannot fail.
-    if unsafe { libc::geteuid() } != 0 {
-        eprintln!("SSH checkout verification requires root to run the sshd fixture");
-        let _ = fs::remove_dir_all(&root);
-        return;
-    }
     let privsep = std::path::Path::new("/run/sshd");
-    if !privsep.exists() && fs::create_dir(privsep).is_err() {
-        eprintln!("SSH checkout verification requires /run/sshd; skipping");
-        let _ = fs::remove_dir_all(&root);
-        return;
+    if !privsep.exists() {
+        fs::create_dir(privsep).unwrap();
     }
     fs::write(
         &forced,

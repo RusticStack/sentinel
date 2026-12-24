@@ -1,129 +1,127 @@
 name: ci
 
-# The checks of the repository's own command list (CLAUDE.md#commands): `cargo fmt-check`,
-# `cargo lint`, `cargo test-cli`, the Linux roles' `cargo lint-linux` / `cargo test-linux`
-# with a release build of what ships, and the dependency gate (`cargo licenses`, the inventory
-# and `cargo advisories`). A Windows leg is deliberately absent: the crate builds for
-# `x86_64-pc-windows-msvc`, but nothing runs on a Windows host yet (docs/backlog.md N01), so a leg
-# here would be red by default. Add it beside N01, not before.
+# What a merge must prove (docs/development.md#what-ci-proves): the static and dependency checks, one
+# run of the whole Rust suite with every role compiled in, and the web interface. It runs on pull
+# requests and again on main, because two green pull requests can still break each other.
+# There is no Windows leg: nothing runs the Windows build on a Windows host yet (docs/backlog.md N01).
 on:
-  push:
-    branches-ignore:
-      - main
   pull_request:
+  push:
+    branches:
+      - main
 
 permissions:
   contents: read
 
+# A newer push to a pull request replaces its older run; every commit on main finishes its own.
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    shell: bash
 
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
+  # Backtraces keep their file and line; full debug information only makes the cache larger.
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
 
 jobs:
-  format:
-    name: fmt --check
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v5
-      # The toolchain is rust-toolchain.toml's (1.97.0 with rustfmt and clippy), which rustup
-      # installs on the first cargo call.
-      - uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: format
-          cache-targets: false
-      - run: cargo fmt --all -- --check
-
-  lint:
-    name: lint (all targets)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v5
-      - uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: lint
-      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
-
-  # The dependency gate (docs/releasing.md#dependency-and-license-inventory): the license, source
-  # and wildcard policy of deny.toml, and THIRD-PARTY-LICENSES.md current with Cargo.lock. The tool
-  # versions are pinned because cargo-about's output is compared byte for byte.
-  dependencies:
-    name: licenses and inventory
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v5
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-deny@0.22.0,cargo-about@0.9.3
-      - run: scripts/release/check-inventory.sh
-
-  # Security advisories against Cargo.lock. The advisory database changes daily, so this can turn
-  # red with no change in the tree; advisories.yml runs the same check on main every day.
-  advisories:
-    name: advisories
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v5
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-deny@0.22.0
-      - run: cargo deny --locked check advisories
-
-  test:
-    name: test (portable)
-    runs-on: ubuntu-latest
+  checks:
+    name: checks
+    runs-on: ubuntu-24.04
     timeout-minutes: 40
     steps:
-      - uses: actions/checkout@v5
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          shared-key: test
-      - uses: taiki-e/install-action@nextest
-      # The fixtures build real repositories and commit to them, so the runner needs an identity;
-      # without one git refuses and every fixture fails with "Committer identity unknown".
-      - name: a git identity for the fixtures
-        run: |
-          git config --global user.name "sentinel ci"
-          git config --global user.email "ci@sentinel.invalid"
-          git config --global init.defaultBranch main
-      # The suites that need a rootless Podman account, a microVM host or live credentials gate
-      # themselves on their environment variables and skip; everything else runs here.
-      #
-      # Four tests are excluded because they depend on the host rather than on the tree: two drills
-      # wait for a maintenance tick inside a wall-clock window, one asserts a 200 ms p95 that a shared
-      # two-core runner cannot meet, and one scans a staged secret tree whose file contents a GitHub
-      # runner does not preserve the way a verification host does. They pass on `kvm-host` and
-      # `reference-host`, which is where CLAUDE.md puts the authoritative suite; the list and the
-      # evidence are in docs/development.md#what-ci-proves.
-      - run: cargo nextest run --locked --workspace --no-fail-fast --retries 2 -E "not test(/a_canary_binds_runs_redacts_and_is_cleaned_up_without_a_sandbox/) and not test(/the_history_routes_answer_within_200_ms_p95_on_ten_thousand_runs/) and not test(/an_override_changes_what_the_next_check_enforces/) and not test(/a_tenant_at_its_hard_threshold_stops_admitting_work/)"
+          persist-credentials: false
+      # The toolchain is rust-toolchain.toml's, which rustup installs on the first cargo call.
+      - run: cargo fmt --all -- --check
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: checks
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      # cargo-about is pinned because its output is compared byte for byte with the committed inventory.
+      - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
+        with:
+          tool: cargo-deny@0.22.0,cargo-about@0.9.3,shellcheck@0.12.0
+      - name: clippy (all features)
+        run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+      - name: clippy (the portable CLI's default features)
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: licences and the third-party inventory
+        run: scripts/release/check-inventory.sh
+      - name: documentation links
+        run: scripts/check-doc-links.sh
+      - name: shell scripts
+        run: git ls-files -z '*.sh' examples/hooks/post-receive | xargs -0 shellcheck --severity=error
+      - name: the release manifest verifier
+        run: scripts/release/test-verify-manifest.sh
+      - name: benchmark harnesses
+        if: hashFiles('bench/test_*.py') != ''
+        run: python3 -m unittest discover -s bench -p 'test_*.py'
+      # Last, because the advisory database can turn this red with no change in the tree;
+      # advisories.yml repeats it on main every day.
+      - name: advisories
+        run: cargo deny --locked check advisories
 
   linux:
-    name: linux roles
-    runs-on: ubuntu-latest
+    name: Linux tests
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v5
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: linux
-      - uses: taiki-e/install-action@nextest
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
+        with:
+          tool: cargo-nextest@0.9.149
+      # The fixtures commit to real repositories, and git refuses to without an identity.
       - name: a git identity for the fixtures
         run: |
           git config --global user.name "sentinel ci"
           git config --global user.email "ci@sentinel.invalid"
           git config --global init.defaultBranch main
-      - name: lint (all features)
-        run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+      # Tests that need Podman, KVM, a browser or a live service are `#[ignore]`d with their reason and
+      # are reported as skipped. The `ci` profile (.config/nextest.toml) names what else is left out.
       - name: test (all features)
-        run: cargo nextest run --locked --workspace --all-features --no-fail-fast --retries 2 -E "not test(/a_canary_binds_runs_redacts_and_is_cleaned_up_without_a_sandbox/) and not test(/the_history_routes_answer_within_200_ms_p95_on_ten_thousand_runs/) and not test(/an_override_changes_what_the_next_check_enforces/) and not test(/a_tenant_at_its_hard_threshold_stops_admitting_work/)"
-      # The smoke: the binaries a release ships link and start with every feature on.
-      - name: build the Linux roles
+        run: cargo nextest run --locked --workspace --all-features --profile ci
+      - name: the portable CLI refuses the roles it was built without
+        run: cargo test --locked -p sentinel --test cli unavailable_roles_fail_explicitly
+      - name: build the release binaries
         run: cargo build --locked --workspace --release --all-features
-      - name: the built binary starts with both roles compiled in
+      - name: the release binary starts with both roles compiled in
         run: |
           ./target/release/sentinel --help > /dev/null
           ./target/release/sentinel server --help > /dev/null
           ./target/release/sentinel worker --help > /dev/null
+
+  node:
+    name: Node
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          # The version examples/Containerfile.web builds and runs with.
+          node-version: 22.22.1
+          cache: pnpm
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        if: hashFiles('web/go.mod') != ''
+        with:
+          go-version-file: web/go.mod
+          cache-dependency-path: web/go.sum
+      - run: pnpm -C web install --frozen-lockfile
+      - run: pnpm -C web typecheck
+      - run: pnpm -C web test:unit
+      - run: pnpm -C web build

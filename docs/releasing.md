@@ -182,7 +182,7 @@ cargo advisories                            # RustSec advisories against Cargo.l
 
 An advisory that cannot be fixed by an upgrade yet is accepted only as an `ignore` entry in `deny.toml`'s `[advisories]`, with its reason and what removes it.
 
-CI enforces all three on every pull request ([what CI proves](development.md#what-ci-proves)): the `licenses and inventory` job runs `check-inventory.sh` with cargo-deny 0.22.0 and cargo-about 0.9.3 (pinned, because the inventory is compared byte for byte; regenerate it with the same cargo-about), and the `advisories` job runs the advisory check. `.github/workflows/advisories.yml` repeats the advisory check on `main` every day, so an advisory published after a merge still turns a check red.
+CI runs all three on every pull request and on `main` ([what CI proves](development.md#what-ci-proves)): the `checks` job runs `check-inventory.sh` with cargo-deny 0.22.0 and cargo-about 0.9.3 (pinned, because the inventory is compared byte for byte; regenerate it with the same cargo-about) and the advisory check. `.github/workflows/advisories.yml` repeats the advisory check on `main` every day, so an advisory published after a merge still turns a check red.
 
 ### Bundled binaries
 

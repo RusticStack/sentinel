@@ -23,7 +23,8 @@ Verify the release archive ([releasing](releasing.md)), then install it as [a sy
 
 ```sh
 runuser -u sentinel -- /opt/sentinel/bin/sentinel admin key create --data-dir /var/lib/sentinel
-sentinel server --config /etc/sentinel/server.toml --check    # validates, starts nothing
+# validates the configuration and every file it names, starts nothing; run it as the account that owns them
+runuser -u sentinel -- /opt/sentinel/bin/sentinel server --config /etc/sentinel/server.toml --data-dir /var/lib/sentinel --check
 systemctl enable --now sentinel-server
 ```
 

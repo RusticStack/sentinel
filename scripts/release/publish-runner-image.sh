@@ -30,7 +30,7 @@
 #
 #   podman pull <reference>
 #   SENTINEL_PODMAN_TESTS=1 SENTINEL_RUNNER_IMAGE=<reference> \
-#     cargo nextest run --locked -p sentinel-worker --all-features --test runner_sandbox
+#     cargo nextest run --locked -p sentinel-worker --all-features --test runner_sandbox --run-ignored all
 set -euo pipefail
 
 root=$(git -C "$(dirname "$0")" rev-parse --show-toplevel)

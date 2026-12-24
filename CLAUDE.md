@@ -41,7 +41,7 @@ Aliases live in `.cargo/config.toml`, all `--locked` (a dependency change commit
 | Web | `pnpm -C web install`, `typecheck`, `build`, `test:unit`; browser test `cargo test -p sentinel-api --test web_browser -- --ignored` |
 | pnpm workspace | `pnpm install` at the root (members `web` and `ai`), `pnpm typecheck`, `pnpm test:unit` |
 
-Podman suites need `SENTINEL_PODMAN_TESTS=1` as the rootless account; microVM suites need `SENTINEL_MICROVM_TESTS=1` on `kvm-host`.
+Suites that need more than the toolchain are `#[ignore]`d: ask for them with `--run-ignored all`. Podman suites need `SENTINEL_PODMAN_TESTS=1` as the rootless account; microVM suites need `SENTINEL_MICROVM_TESTS=1` on `kvm-host`.
 
 ## Layout
 

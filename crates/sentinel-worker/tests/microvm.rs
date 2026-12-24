@@ -19,27 +19,23 @@ use sentinel_worker::{
 
 const IMAGE: &str = "docker.io/library/busybox@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662";
 
-fn setup() -> Option<Setup> {
-    if std::env::var_os("SENTINEL_MICROVM_TESTS").is_none() {
-        eprintln!(
-            "skipped: set SENTINEL_MICROVM_TESTS=1 and the SENTINEL_FIRECRACKER, SENTINEL_GUEST_KERNEL, SENTINEL_GUEST_AGENT paths on a KVM host"
-        );
-        return None;
-    }
+fn require_kvm_host() {
+    assert!(
+        std::env::var_os("SENTINEL_MICROVM_TESTS").is_some(),
+        "set SENTINEL_MICROVM_TESTS=1 on a KVM host, as an account with rootless Podman and nft"
+    );
+}
+
+fn setup() -> Setup {
+    require_kvm_host();
     let path = |name: &str| {
-        let Some(path) = std::env::var_os(name) else {
-            eprintln!("skipped: {name} is required on a KVM host");
-            return None;
-        };
-        Some(PathBuf::from(path))
+        PathBuf::from(std::env::var_os(name).unwrap_or_else(|| panic!("{name} is required")))
     };
-    let (Some(firecracker), Some(kernel), Some(agent)) = (
+    let (firecracker, kernel, agent) = (
         path("SENTINEL_FIRECRACKER"),
         path("SENTINEL_GUEST_KERNEL"),
         path("SENTINEL_GUEST_AGENT"),
-    ) else {
-        return None;
-    };
+    );
     let setup = Setup {
         firecracker,
         kernel,
@@ -48,7 +44,7 @@ fn setup() -> Option<Setup> {
         guard: Default::default(),
     };
     setup.check().unwrap();
-    Some(setup)
+    setup
 }
 
 fn pull() {
@@ -131,8 +127,9 @@ fn text(bytes: &[u8]) -> String {
 }
 
 #[test]
+#[ignore = "needs a KVM host: SENTINEL_MICROVM_TESTS=1"]
 fn a_guest_runs_steps_with_the_workspace_and_brings_back_what_the_host_reads() {
-    let Some(setup) = setup() else { return };
+    let setup = setup();
     pull();
     let root = tempfile::tempdir().unwrap();
     let workspace = tempfile::tempdir().unwrap();
@@ -252,8 +249,9 @@ fn a_guest_runs_steps_with_the_workspace_and_brings_back_what_the_host_reads() {
 }
 
 #[test]
+#[ignore = "needs a KVM host: SENTINEL_MICROVM_TESTS=1"]
 fn strays_are_cleared_and_oom_kills_counted() {
-    let Some(setup) = setup() else { return };
+    let setup = setup();
     pull();
     let root = tempfile::tempdir().unwrap();
     let workspace = tempfile::tempdir().unwrap();
@@ -286,8 +284,9 @@ fn strays_are_cleared_and_oom_kills_counted() {
 }
 
 #[test]
+#[ignore = "needs a KVM host: SENTINEL_MICROVM_TESTS=1"]
 fn a_cancel_by_name_ends_the_running_step_and_removal_leaves_nothing() {
-    let Some(setup) = setup() else { return };
+    let setup = setup();
     pull();
     let root = tempfile::tempdir().unwrap();
     let workspace = tempfile::tempdir().unwrap();
@@ -325,8 +324,9 @@ fn a_cancel_by_name_ends_the_running_step_and_removal_leaves_nothing() {
 }
 
 #[test]
+#[ignore = "needs a KVM host: SENTINEL_MICROVM_TESTS=1"]
 fn a_step_that_ignores_the_polite_signal_is_killed_when_the_grace_period_ends() {
-    let Some(setup) = setup() else { return };
+    let setup = setup();
     pull();
     let root = tempfile::tempdir().unwrap();
     let workspace = tempfile::tempdir().unwrap();
@@ -370,8 +370,9 @@ const IMAGE_DIGEST: &str =
     "sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662";
 
 #[test]
+#[ignore = "needs a KVM host: SENTINEL_MICROVM_TESTS=1"]
 fn the_digest_a_guest_ran_is_the_pinned_one_and_its_image_is_reused() {
-    let Some(setup) = setup() else { return };
+    let setup = setup();
     pull();
     let root = tempfile::tempdir().unwrap();
     let workspace = tempfile::tempdir().unwrap();
@@ -394,8 +395,9 @@ fn the_digest_a_guest_ran_is_the_pinned_one_and_its_image_is_reused() {
 }
 
 #[test]
+#[ignore = "needs a KVM host: SENTINEL_MICROVM_TESTS=1"]
 fn the_guest_has_no_kvm() {
-    let Some(setup) = setup() else { return };
+    let setup = setup();
     pull();
     let root = tempfile::tempdir().unwrap();
     let workspace = tempfile::tempdir().unwrap();
@@ -414,8 +416,9 @@ fn the_guest_has_no_kvm() {
 }
 
 #[test]
+#[ignore = "needs a KVM host: SENTINEL_MICROVM_TESTS=1"]
 fn a_steps_secrets_live_in_guest_memory_and_are_gone_after_it() {
-    let Some(setup) = setup() else { return };
+    let setup = setup();
     pull();
     let root = tempfile::tempdir().unwrap();
     let workspace = tempfile::tempdir().unwrap();
@@ -461,8 +464,9 @@ fn a_steps_secrets_live_in_guest_memory_and_are_gone_after_it() {
 }
 
 #[test]
+#[ignore = "needs a KVM host: SENTINEL_MICROVM_TESTS=1"]
 fn reconciliation_removes_a_vm_a_crashed_worker_left_running() {
-    let Some(setup) = setup() else { return };
+    let setup = setup();
     pull();
     let root = tempfile::tempdir().unwrap();
     let workspace = tempfile::tempdir().unwrap();
@@ -487,8 +491,9 @@ fn reconciliation_removes_a_vm_a_crashed_worker_left_running() {
 }
 
 #[test]
+#[ignore = "needs a KVM host: SENTINEL_MICROVM_TESTS=1"]
 fn losing_the_lease_kills_the_vm_and_ends_the_running_step() {
-    let Some(setup) = setup() else { return };
+    let setup = setup();
     pull();
     let root = tempfile::tempdir().unwrap();
     let workspace = tempfile::tempdir().unwrap();
@@ -512,8 +517,9 @@ fn losing_the_lease_kills_the_vm_and_ends_the_running_step() {
 }
 
 #[test]
+#[ignore = "needs a KVM host: SENTINEL_MICROVM_TESTS=1"]
 fn a_cancel_during_the_start_leaves_no_vm() {
-    let Some(setup) = setup() else { return };
+    let setup = setup();
     pull();
     let root = tempfile::tempdir().unwrap();
     let workspace = tempfile::tempdir().unwrap();
@@ -693,8 +699,9 @@ fn cancel_to_gone(
 }
 
 #[test]
+#[ignore = "needs a KVM host: SENTINEL_MICROVM_TESTS=1"]
 fn a_polite_cancel_has_the_vm_gone_within_two_seconds() {
-    let Some(setup) = setup() else { return };
+    let setup = setup();
     for (name, network) in [("none", Network::None), ("egress", Network::Egress)] {
         let (outcome, gone) = cancel_to_gone(
             &setup,
@@ -715,8 +722,9 @@ fn a_polite_cancel_has_the_vm_gone_within_two_seconds() {
 }
 
 #[test]
+#[ignore = "needs a KVM host: SENTINEL_MICROVM_TESTS=1"]
 fn a_stubborn_step_costs_its_grace_period_and_then_under_two_seconds() {
-    let Some(setup) = setup() else { return };
+    let setup = setup();
     let grace = Duration::from_millis(700);
     let (outcome, gone) = cancel_to_gone(
         &setup,
@@ -733,8 +741,9 @@ fn a_stubborn_step_costs_its_grace_period_and_then_under_two_seconds() {
 }
 
 #[test]
+#[ignore = "needs a KVM host: SENTINEL_MICROVM_TESTS=1"]
 fn a_cancel_to_an_unresponsive_guest_still_has_the_vm_gone_within_two_seconds() {
-    let Some(setup) = setup() else { return };
+    let setup = setup();
     pull();
     let root = tempfile::tempdir().unwrap();
     let workspace = tempfile::tempdir().unwrap();
@@ -774,8 +783,9 @@ fn a_cancel_to_an_unresponsive_guest_still_has_the_vm_gone_within_two_seconds() 
 }
 
 #[test]
+#[ignore = "needs a KVM host: SENTINEL_MICROVM_TESTS=1"]
 fn losing_the_lease_has_the_vm_gone_within_two_seconds_with_or_without_a_network() {
-    let Some(setup) = setup() else { return };
+    let setup = setup();
     pull();
     for (name, network) in [("none", Network::None), ("egress", Network::Egress)] {
         let root = tempfile::tempdir().unwrap();
@@ -809,8 +819,9 @@ fn losing_the_lease_has_the_vm_gone_within_two_seconds_with_or_without_a_network
 }
 
 #[test]
+#[ignore = "needs a KVM host: SENTINEL_MICROVM_TESTS=1"]
 fn a_handle_dropped_without_destroy_takes_its_vm_with_it() {
-    let Some(setup) = setup() else { return };
+    let setup = setup();
     pull();
     for network in [Network::None, Network::Egress] {
         let root = tempfile::tempdir().unwrap();
@@ -838,7 +849,7 @@ fn run_as_victim(spec: &str) {
         Network::None
     };
     let ready = PathBuf::from(parts.next().unwrap());
-    let setup = setup().expect("the victim runs with the parent's environment");
+    let setup = setup();
     let workspace = tempfile::tempdir().unwrap();
     let attempt = AttemptId::new();
     let vm = Vm::start(
@@ -886,7 +897,13 @@ impl Victim {
             ready.display()
         );
         let child = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", test, "--nocapture", "--test-threads=1"])
+            .args([
+                "--exact",
+                test,
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
             .env("SENTINEL_M04_VICTIM", spec)
             .stdin(std::process::Stdio::null())
             .spawn()
@@ -923,13 +940,14 @@ impl Drop for Sweep<'_> {
 }
 
 #[test]
+#[ignore = "needs a KVM host: SENTINEL_MICROVM_TESTS=1"]
 fn a_worker_killed_with_sigkill_mid_attempt_leaves_only_what_recovery_removes() {
     const NAME: &str = "a_worker_killed_with_sigkill_mid_attempt_leaves_only_what_recovery_removes";
     if let Ok(spec) = std::env::var("SENTINEL_M04_VICTIM") {
         run_as_victim(&spec);
         return;
     }
-    let Some(_setup) = setup() else { return };
+    require_kvm_host();
     pull();
     for (name, network) in [("none", Network::None), ("egress", Network::Egress)] {
         let root = tempfile::tempdir().unwrap();
@@ -969,13 +987,14 @@ fn a_worker_killed_with_sigkill_mid_attempt_leaves_only_what_recovery_removes() 
 }
 
 #[test]
+#[ignore = "needs a KVM host: SENTINEL_MICROVM_TESTS=1"]
 fn a_worker_killed_at_any_point_of_a_vm_start_leaves_nothing_after_recovery() {
     const NAME: &str = "a_worker_killed_at_any_point_of_a_vm_start_leaves_nothing_after_recovery";
     if let Ok(spec) = std::env::var("SENTINEL_M04_VICTIM") {
         run_as_victim(&spec);
         return;
     }
-    let Some(setup) = setup() else { return };
+    let setup = setup();
     pull();
     let root = tempfile::tempdir().unwrap();
     let _sweep = Sweep(root.path());
@@ -1083,8 +1102,9 @@ fn nothing_left(root: &std::path::Path, attempts: &[AttemptId]) {
 }
 
 #[test]
+#[ignore = "needs a KVM host: SENTINEL_MICROVM_TESTS=1"]
 fn the_first_vm_of_a_shape_builds_a_snapshot_and_the_next_ones_restore_it_with_their_own_state() {
-    let Some(setup) = setup() else { return };
+    let setup = setup();
     pull();
     let root = tempfile::tempdir().unwrap();
     let workspace = tempfile::tempdir().unwrap();
@@ -1164,8 +1184,9 @@ fn the_first_vm_of_a_shape_builds_a_snapshot_and_the_next_ones_restore_it_with_t
 }
 
 #[test]
+#[ignore = "needs a KVM host: SENTINEL_MICROVM_TESTS=1"]
 fn with_snapshots_off_every_vm_boots_cold_and_makes_none() {
-    let Some(mut setup) = setup() else { return };
+    let mut setup = setup();
     setup.snapshots = false;
     pull();
     let root = tempfile::tempdir().unwrap();
@@ -1180,8 +1201,9 @@ fn with_snapshots_off_every_vm_boots_cold_and_makes_none() {
 }
 
 #[test]
+#[ignore = "needs a KVM host: SENTINEL_MICROVM_TESTS=1"]
 fn a_snapshot_that_cannot_be_restored_falls_back_to_a_cold_boot_and_is_rebuilt() {
-    let Some(setup) = setup() else { return };
+    let setup = setup();
     pull();
     let root = tempfile::tempdir().unwrap();
     let workspace = tempfile::tempdir().unwrap();
@@ -1219,8 +1241,9 @@ fn a_snapshot_that_cannot_be_restored_falls_back_to_a_cold_boot_and_is_rebuilt()
 }
 
 #[test]
+#[ignore = "needs a KVM host: SENTINEL_MICROVM_TESTS=1"]
 fn simultaneous_first_starts_of_a_shape_publish_one_snapshot_and_both_run() {
-    let Some(setup) = setup() else { return };
+    let setup = setup();
     pull();
     let root = tempfile::tempdir().unwrap();
     let workspace = tempfile::tempdir().unwrap();
@@ -1253,8 +1276,9 @@ fn simultaneous_first_starts_of_a_shape_publish_one_snapshot_and_both_run() {
 }
 
 #[test]
+#[ignore = "needs a KVM host: SENTINEL_MICROVM_TESTS=1"]
 fn removing_a_guest_image_removes_its_snapshots() {
-    let Some(setup) = setup() else { return };
+    let setup = setup();
     pull();
     let root = tempfile::tempdir().unwrap();
     let workspace = tempfile::tempdir().unwrap();
@@ -1337,9 +1361,10 @@ fn snapshot_digests(snapshot: &std::path::Path) -> Vec<(&'static str, String)> {
 }
 
 #[test]
+#[ignore = "needs a KVM host: SENTINEL_MICROVM_TESTS=1"]
 fn two_restored_attempts_share_no_writable_state_and_no_secrets() {
     use std::os::unix::fs::MetadataExt as _;
-    let Some(setup) = setup() else { return };
+    let setup = setup();
     pull();
     let root = tempfile::tempdir().unwrap();
     let (wa, wb) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
@@ -1464,8 +1489,9 @@ fn two_restored_attempts_share_no_writable_state_and_no_secrets() {
 }
 
 #[test]
+#[ignore = "needs a KVM host: SENTINEL_MICROVM_TESTS=1"]
 fn a_snapshot_restores_after_the_data_directory_moved() {
-    let Some(setup) = setup() else { return };
+    let setup = setup();
     pull();
     let parent = tempfile::tempdir().unwrap();
     let (before, after) = (parent.path().join("before"), parent.path().join("after"));
@@ -1495,8 +1521,9 @@ fn a_snapshot_restores_after_the_data_directory_moved() {
 }
 
 #[test]
+#[ignore = "needs a KVM host: SENTINEL_MICROVM_TESTS=1"]
 fn a_changed_agent_or_kernel_makes_a_new_snapshot_and_never_a_stale_hit() {
-    let Some(setup) = setup() else { return };
+    let setup = setup();
     pull();
     let root = tempfile::tempdir().unwrap();
     let scratch = tempfile::tempdir().unwrap();
@@ -1571,13 +1598,9 @@ fn egress_target() -> (String, u16) {
 }
 
 #[test]
+#[ignore = "needs a KVM host: SENTINEL_MICROVM_TESTS=1"]
 fn the_rules_are_accepted_by_nft() {
-    if std::env::var_os("SENTINEL_MICROVM_TESTS").is_none() {
-        eprintln!(
-            "skipped: set SENTINEL_MICROVM_TESTS=1 as an account with rootless Podman and nft"
-        );
-        return;
-    }
+    require_kvm_host();
     let dir = tempfile::tempdir().unwrap();
     let host = microvm::net::host_addresses().unwrap();
     let guard = microvm::net::Guard {
@@ -1602,8 +1625,9 @@ fn the_rules_are_accepted_by_nft() {
 }
 
 #[test]
+#[ignore = "needs a KVM host: SENTINEL_MICROVM_TESTS=1"]
 fn a_guest_without_egress_has_no_network_interface() {
-    let Some(setup) = setup() else { return };
+    let setup = setup();
     pull();
     let root = tempfile::tempdir().unwrap();
     let workspace = tempfile::tempdir().unwrap();
@@ -1616,8 +1640,9 @@ fn a_guest_without_egress_has_no_network_interface() {
 }
 
 #[test]
+#[ignore = "needs a KVM host: SENTINEL_MICROVM_TESTS=1"]
 fn a_granted_guest_reaches_out_but_not_the_host_the_link_or_metadata() {
-    let Some(mut setup) = setup() else { return };
+    let mut setup = setup();
     pull();
     // What the guest must not reach: a service on loopback, one on each non-loopback address of the host, and
     // the worker's own link endpoint (here a listener standing for the controller).
@@ -1683,8 +1708,9 @@ fn a_granted_guest_reaches_out_but_not_the_host_the_link_or_metadata() {
 }
 
 #[test]
+#[ignore = "needs a KVM host: SENTINEL_MICROVM_TESTS=1"]
 fn a_restored_guest_keeps_its_network_and_its_policy() {
-    let Some(mut setup) = setup() else { return };
+    let mut setup = setup();
     pull();
     let (link, link_addr) = listener("127.0.0.1");
     setup.guard.link = vec![link_addr];
@@ -1719,8 +1745,9 @@ fn netns_id(root: &std::path::Path, attempt: AttemptId) -> String {
 }
 
 #[test]
+#[ignore = "needs a KVM host: SENTINEL_MICROVM_TESTS=1"]
 fn two_granted_guests_share_no_network_and_cannot_reach_each_other() {
-    let Some(setup) = setup() else { return };
+    let setup = setup();
     pull();
     let root = tempfile::tempdir().unwrap();
     let (wa, wb) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
@@ -1792,8 +1819,9 @@ fn two_granted_guests_share_no_network_and_cannot_reach_each_other() {
 }
 
 #[test]
+#[ignore = "needs a KVM host: SENTINEL_MICROVM_TESTS=1"]
 fn a_granted_guest_reaches_no_controller_or_control_service_on_the_worker_host() {
-    let Some(mut setup) = setup() else { return };
+    let mut setup = setup();
     pull();
     // A controller on the worker's own host, listening on every address: the API, the link port and the
     // worker's admin socket's TCP stand-ins. The link endpoint is the one the worker would be configured with.
@@ -1881,8 +1909,9 @@ fn network_view(
 }
 
 #[test]
+#[ignore = "needs a KVM host: SENTINEL_MICROVM_TESTS=1"]
 fn the_container_and_the_microvm_job_networks_agree() {
-    let Some(setup) = setup() else { return };
+    let setup = setup();
     pull();
     let (loopback, loopback_addr) = listener("127.0.0.1");
     let port = loopback_addr.port();
@@ -2015,16 +2044,14 @@ fn start_samples(
 /// published against p95 < 2 s; this one attributes the time. The host label, load and binaries' digests are
 /// the caller's to add when the record is committed.
 #[test]
+#[ignore = "measurement: bench/m06-start.sh runs it"]
 fn the_cold_and_restored_start_to_first_process_distributions() {
-    let Some(setup) = setup() else { return };
-    let Some(n) = std::env::var("SENTINEL_MICROVM_BENCH")
+    let setup = setup();
+    let n = std::env::var("SENTINEL_MICROVM_BENCH")
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
         .filter(|n| *n > 0)
-    else {
-        eprintln!("skipped: set SENTINEL_MICROVM_BENCH=<samples per path> on a quiet KVM host");
-        return;
-    };
+        .expect("set SENTINEL_MICROVM_BENCH=<samples per path> on a quiet KVM host");
     pull();
     let cpu_pressure = fs::read_to_string("/proc/pressure/cpu").unwrap_or_default();
     let loadavg = fs::read_to_string("/proc/loadavg").unwrap_or_default();
@@ -2080,8 +2107,9 @@ fn the_cold_and_restored_start_to_first_process_distributions() {
 }
 
 #[test]
+#[ignore = "needs a KVM host: SENTINEL_MICROVM_TESTS=1"]
 fn a_guest_cannot_write_past_its_declared_scratch_disk() {
-    let Some(setup) = setup() else { return };
+    let setup = setup();
     pull();
     let root = tempfile::tempdir().unwrap();
     let workspace = tempfile::tempdir().unwrap();
@@ -2107,8 +2135,9 @@ fn a_guest_cannot_write_past_its_declared_scratch_disk() {
 }
 
 #[test]
+#[ignore = "needs a KVM host: SENTINEL_MICROVM_TESTS=1"]
 fn a_guest_tmp_is_sized_to_the_declared_disk_and_cannot_pass_it() {
-    let Some(setup) = setup() else { return };
+    let setup = setup();
     pull();
     let root = tempfile::tempdir().unwrap();
     let workspace = tempfile::tempdir().unwrap();

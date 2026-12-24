@@ -20,6 +20,21 @@ max-threads = 1
 filter = "binary(cli) or binary(history) or binary(digest_first) or binary(github_sign_in)"
 test-group = "timing"
 
+# These run real containers or guests and assert on disk budgets, stop deadlines and teardown order, which
+# a neighbour filling the same disk distorts: run together on a 24-core host, one or two of them fail.
+[test-groups.sandbox]
+max-threads = 1
+
+[[profile.default.overrides]]
+filter = "package(sentinel-worker) and (binary(podman) or binary(end_to_end) or binary(executor_faults) or binary(prefetch) or binary(slice) or binary(secret_isolation) or binary(compiler_cache) or binary(k09) or binary(reuse_run) or binary(runner_sandbox) or binary(microvm))"
+test-group = "sandbox"
+
+# What a hosted runner proves (.github/workflows/ci.yml). One test is left to the verification hosts:
+# a 200 ms p95 latency budget says something about them and nothing about a shared runner.
+[profile.ci]
+fail-fast = false
+default-filter = "not test(=the_history_routes_answer_within_200_ms_p95_on_ten_thousand_runs)"
+
 # The browser scenarios each start a controller, a web server and a Chromium, and one of them holds
 # a served fixture open for ten minutes. Run concurrently they starve each other into intermittent
 # failures that never reproduce alone, so they run one at a time as well.

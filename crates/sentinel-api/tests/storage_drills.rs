@@ -523,7 +523,8 @@ fn an_override_changes_what_the_next_check_enforces_and_the_next_pass_removes_wi
         api.count("SELECT COUNT(*) FROM attempts WHERE log_expired_ms IS NOT NULL") == 1
     });
     assert_eq!(api.used(api.acme), 600, "the log's bytes came back");
-    assert!(!dir.exists(), "the expired log's directory is gone");
+    // The pass commits the expiry before it removes the files.
+    api.until("the expired log's directory is gone", || !dir.exists());
 
     // Raising the hard line through the route admits work again on the next check, with no restart either.
     let (status, body) = api.put(
@@ -638,12 +639,10 @@ fn a_lowered_retention_frees_the_space_in_the_next_pass_and_the_pass_reports_wha
     api.until("the pass sweeps the artifact", || {
         api.count("SELECT COUNT(*) FROM artifacts") == 0
     });
-    // The pass names what it removed, on the platform's storage report.
-    let removed = api.platform_storage()["removed"].clone();
-    assert!(
-        removed["artifacts"].as_u64().unwrap_or(0) >= 1,
-        "the sweep is reported: {removed}"
-    );
+    // The pass names what it removed on the platform's storage report, once it has ended.
+    api.until("the sweep is reported", || {
+        api.platform_storage()["removed"]["artifacts"].as_u64() >= Some(1)
+    });
     // The artifact's class bytes came back and its charge left the repository.
     assert_eq!(
         api.storage("acme")["classes"]["artifacts"].as_u64(),

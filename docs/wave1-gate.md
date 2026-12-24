@@ -13,14 +13,14 @@ scripts/verify/wave1.sh --host reference-host --out /var/tmp/wave1-record --deta
 
 `--detach` puts the run in the background with its log in `<record-dir>.log` and its PID in `<record-dir>.pid`; stop it with `kill <pid>`, never by pattern. `--plan` prints every stage's command and what it needs without running anything, on any machine. `--list` prints the stage ids, and `--only a,b` runs a subset (the record is then `INCOMPLETE`).
 
-Root prepares the host once beforehand, outside this script: [`bench/hosts/align-toolchain.sh`](../bench/hosts/align-toolchain.sh) (Rust, nextest, Node, pnpm 12.15, Podman), `cargo-deny`, and a Chromium-family browser for the browser stage (`SENTINEL_BROWSER` names it when it is not on `PATH`).
+Root prepares the host once beforehand, outside this script: [`bench/hosts/align-toolchain.sh`](../bench/hosts/align-toolchain.sh) (Rust, nextest, Node, pnpm 12.15, Podman), `cargo-deny` and `cargo-about`, and a Chromium-family browser for the browser stage (`SENTINEL_BROWSER` names it when it is not on `PATH`).
 
 ## Stages
 
 | Host | Stage | What runs |
 |---|---|---|
 | `reference-host`, `kvm-host` | `static` | `cargo fmt-check`, `cargo lint`, `cargo lint-linux` |
-| | `licenses` | `cargo licenses` |
+| | `licenses` | `scripts/release/check-inventory.sh`: the dependency policy, and whether `THIRD-PARTY-LICENSES.md` is current |
 | | `test-linux`, `test-cli` | the two full suites |
 | `reference-host` | `podman` | the rootless-Podman worker suites with `SENTINEL_PODMAN_TESTS=1`: `podman`, `end_to_end`, `images`, `executor_faults`, `prefetch`, `slice`, `secret_isolation`, `recovery` |
 | | `bootstrap` | the ignored `worker_bootstrap_script` tests |
