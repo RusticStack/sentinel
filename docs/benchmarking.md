@@ -134,7 +134,7 @@ The warm cache path is small next to the bare job: the restore (lookup + lock + 
 
 Interpretation, limited to what was measured:
 
-- On this fixture the warm-vs-nocache wall-clock delta is inside noise — the per-input build is a `cp`, so reuse saves ~1 ms. What the records do prove is the *mechanism*: every warm run hits all three entries, rebuilds exactly the changed input, and re-seals the compiler namespace. For a real wall-clock delta the reference-host K07 record is the honest citation: across three shuffled rounds (seed `6e055e7762177018`) the `rust` recipe's median steps are cold 1,203.2 ms, warm 648.2 ms and small-edit 693.7 ms ([`bench/k07-recipes.jsonl`](../bench/k07-recipes.jsonl)).
+- On this fixture the warm-vs-nocache wall-clock delta is inside noise — the per-input build is a `cp`, so reuse saves ~1 ms. What the records do prove is the *mechanism*: every warm run hits all three entries, rebuilds exactly the changed input, and re-seals the compiler namespace. For a real wall-clock delta the reference-host K07 record is the honest citation: across three shuffled rounds (seed `6e055e7762177018`) the `rust` recipe's median steps are cold 1,203.2 ms and warm 648.2 ms ([`bench/k07-recipes.jsonl`](../bench/k07-recipes.jsonl)). **Its `small-edit` cases for Maven and Cargo are withdrawn:** when they ran, restored output was newer than the edited source, so the tools could skip the rebuild and the harness did not check what the program printed. No replacement has been measured.
 - The cold cache path is *slower* than no cache by ≈66 ms median — the cost of sealing three generations inside `finalize`. That is the honest price of publication on a job that does real work; it is paid once per generation, not per file restored.
 - Same caveat as the F05 baseline: a WSL2 development host, reference numbers only.
 
@@ -501,6 +501,8 @@ Item I07 in the tracker admits an optional adapter that lets a compiler or build
 | cli | 93.8 s (93.7–94.4) | 56.3 s (55.9–56.8) | 56.4 s (56.1–56.4) |
 | ripgrep | 20.5 s (20.3–20.9) | 17.7 s (17.5–17.7) | 17.8 s (17.6–18.1) |
 | gson | 190.8 s (184.8–197.8) | 112.2 s (111.2–114.4) | 112.0 s (111.8–112.7) |
+
+The ripgrep small-edit figure is **withdrawn**: its `target` entry was restored newer than the edited source, so Cargo could keep the output of the old one. The cli figure stands (Go compares content), and so does gson's (it keeps no build output).
 
 **What this says about each candidate.** The three pilots' upstream workflows use each tool's own local store — `GOCACHE`, the cargo target directory, the Maven local repository — and the committed pipelines hand those same directories to Sentinel as cache paths ([pilot workloads](pilot-repositories.md#conversion-contract)); none of them uses a remote-cache protocol at all. So the candidates below are proposals against a workload that has not shown a need for one.
 
