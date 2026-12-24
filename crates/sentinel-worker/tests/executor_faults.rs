@@ -16,7 +16,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use live::{DIGEST, IMAGE, Live, eventually, podman_enabled};
+use live::{DIGEST, IMAGE, Live, eventually, require_podman};
 use sentinel_core::{AttemptId, JobState, Outcome, UnixMillis};
 use sentinel_link::session::{ArtifactCode, Executor as LinkExecutor, JobContext, Offer, Reporter};
 use sentinel_store::dispatch;
@@ -248,10 +248,9 @@ fn one_job(steps: &str) -> String {
 
 /// Lease expiry is measured on the worker's monotonic clock, so a skewed wall clock cannot end live work.
 #[test]
+#[ignore = "needs rootless Podman: SENTINEL_PODMAN_TESTS=1"]
 fn a_worker_clock_a_minute_ahead_never_ends_live_work() {
-    if !podman_enabled() {
-        return;
-    }
+    require_podman();
     let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
     shim();
     let (live, probe) = Live::start(|dir, worker| Probe::start(dir, worker, 60_000));
@@ -275,10 +274,9 @@ fn a_worker_clock_a_minute_ahead_never_ends_live_work() {
 /// The other half of the lease rule: with no renewal, the worker ends its work before the controller could
 /// have expired it, and reports nothing (the controller settles the attempt by expiry).
 #[test]
+#[ignore = "needs rootless Podman: SENTINEL_PODMAN_TESTS=1"]
 fn a_lease_that_is_never_renewed_ends_the_work_and_reports_nothing() {
-    if !podman_enabled() {
-        return;
-    }
+    require_podman();
     let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
     shim();
     let (live, probe) = Live::start(|dir, worker| Probe::start(dir, worker, 0));
@@ -315,10 +313,9 @@ fn a_lease_that_is_never_renewed_ends_the_work_and_reports_nothing() {
 }
 
 #[test]
+#[ignore = "needs rootless Podman: SENTINEL_PODMAN_TESTS=1"]
 fn a_cancel_that_finds_the_step_still_starting_is_tried_again() {
-    if !podman_enabled() {
-        return;
-    }
+    require_podman();
     let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
     let dir = shim();
     let hold = dir.join("hold-exec");
@@ -363,10 +360,9 @@ fn a_cancel_that_finds_the_step_still_starting_is_tried_again() {
 }
 
 #[test]
+#[ignore = "needs rootless Podman: SENTINEL_PODMAN_TESTS=1"]
 fn a_stop_order_never_holds_the_heartbeat_thread() {
-    if !podman_enabled() {
-        return;
-    }
+    require_podman();
     let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
     let dir = shim();
     let slow = dir.join("slow-rm");
@@ -405,10 +401,9 @@ fn a_stop_order_never_holds_the_heartbeat_thread() {
 
 /// A duplicate offer must never start the attempt again: its workspace already exists.
 #[test]
+#[ignore = "needs rootless Podman: SENTINEL_PODMAN_TESTS=1"]
 fn a_repeated_offer_is_acknowledged_again_and_never_started_twice() {
-    if !podman_enabled() {
-        return;
-    }
+    require_podman();
     let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
     let creates = shim().join("creates");
     let _ = fs::remove_file(&creates);
@@ -467,10 +462,9 @@ fn a_repeated_offer_is_acknowledged_again_and_never_started_twice() {
 /// A cancel the controller sends while the worker still waits for the spec must not be lost: the attempt
 /// starts canceled and never runs its steps.
 #[test]
+#[ignore = "needs rootless Podman: SENTINEL_PODMAN_TESTS=1"]
 fn a_cancel_that_arrives_before_the_spec_cancels_the_attempt() {
-    if !podman_enabled() {
-        return;
-    }
+    require_podman();
     let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
     shim();
     let (live, probe) = Live::start(|dir, worker| Probe::start(dir, worker, 0));

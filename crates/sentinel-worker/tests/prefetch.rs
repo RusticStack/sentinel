@@ -18,12 +18,11 @@ const SMALL: &str = "docker.io/library/hello-world@sha256:5e23090353324d887c48ad
 /// Large enough that a pull is still running when a hint drops it.
 const LARGE: &str = "docker.io/library/python@sha256:2f17fc044b579bab302c2e8054d3a686e2cb9a83de48e70534b94cd8ebbe06a9";
 
-fn enabled() -> bool {
-    if std::env::var_os("SENTINEL_PODMAN_TESTS").is_some() {
-        return true;
-    }
-    eprintln!("skipped: set SENTINEL_PODMAN_TESTS=1 as a rootless Podman account to run");
-    false
+fn require_podman() {
+    assert!(
+        std::env::var_os("SENTINEL_PODMAN_TESTS").is_some(),
+        "set SENTINEL_PODMAN_TESTS=1 as a rootless Podman account"
+    );
 }
 
 fn digest(image: &str) -> &str {
@@ -71,10 +70,9 @@ fn new_images() -> (TempDir, Images) {
 }
 
 #[test]
+#[ignore = "needs rootless Podman: SENTINEL_PODMAN_TESTS=1"]
 fn a_hinted_image_is_prefetched_and_the_attempt_finds_it_held() {
-    if !enabled() {
-        return;
-    }
+    require_podman();
     remove(SMALL);
     let (_auth_root, images) = new_images();
     let prefetcher = Prefetcher::new(images.clone(), Bounds::default(), PodmanProbe::new());
@@ -101,10 +99,9 @@ fn a_hinted_image_is_prefetched_and_the_attempt_finds_it_held() {
 }
 
 #[test]
+#[ignore = "needs rootless Podman: SENTINEL_PODMAN_TESTS=1"]
 fn a_stale_prefetch_kills_the_real_pull() {
-    if !enabled() {
-        return;
-    }
+    require_podman();
     remove(LARGE);
     let (_auth_root, images) = new_images();
     let prefetcher = Prefetcher::new(images.clone(), Bounds::default(), PodmanProbe::new());
@@ -137,9 +134,7 @@ fn a_stale_prefetch_kills_the_real_pull() {
 #[test]
 #[ignore = "measurement; needs the registry"]
 fn prefetch_saves_the_attempt_pull() {
-    if !enabled() {
-        return;
-    }
+    require_podman();
     for round in 0..3 {
         remove(LARGE);
         let (_auth_root, images) = new_images();

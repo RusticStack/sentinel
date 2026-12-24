@@ -29,15 +29,12 @@ pub fn name() -> &'static str {
     if microvm() { "microvm" } else { "container" }
 }
 
-/// Whether the test may run: a rootless Podman account, or a KVM host for the microVM run.
-pub fn enabled() -> bool {
-    if std::env::var_os("SENTINEL_PODMAN_TESTS").is_some() || microvm() {
-        return true;
-    }
-    eprintln!(
-        "skipped: set SENTINEL_PODMAN_TESTS=1 as a rootless Podman account to run, or SENTINEL_MICROVM_TESTS=1 on a KVM host"
+/// Fails a test started without a sandbox to run in: a rootless Podman account, or a KVM host for the microVM run.
+pub fn require() {
+    assert!(
+        std::env::var_os("SENTINEL_PODMAN_TESTS").is_some() || microvm(),
+        "set SENTINEL_PODMAN_TESTS=1 as a rootless Podman account, or SENTINEL_MICROVM_TESTS=1 on a KVM host"
     );
-    false
 }
 
 fn setup() -> Option<Arc<Setup>> {

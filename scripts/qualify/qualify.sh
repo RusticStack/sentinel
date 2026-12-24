@@ -150,9 +150,11 @@ run_stage worker-loss plain $NX -p sentinel-store --test dispatch --test executi
 
 # --- secrets, caches, diagnostics ------------------------------------------------------------
 if [ $podman_ok = 1 ]; then
+  # Tests that need Podman are #[ignore]d, so these stages ask for them.
   export SENTINEL_PODMAN_TESTS=1
-  run_stage secrets skipcheck $NX --no-capture -p sentinel-store --test secrets --test secret_scopes --test secret_delivery -p sentinel-worker --test secret_isolation -p sentinel --test secrets_cli
-  run_stage caches skipcheck $NX --no-capture -p sentinel-cache -p sentinel-worker --test compiler_cache --test k09
+  run_stage secrets skipcheck $NX --run-ignored all --no-capture -p sentinel-store --test secrets --test secret_scopes --test secret_delivery -p sentinel-worker --test secret_isolation -p sentinel --test secrets_cli
+  run_stage caches skipcheck $NX --run-ignored all --no-capture -p sentinel-cache -p sentinel-worker --test compiler_cache --test k09 \
+    -E "not test(=a_full_filesystem_fails_the_publish_cleanly)" # needs mount(2), which this account may not call
 else
   skip secrets "needs rootless Podman: $podman_why"; skip caches "needs rootless Podman: $podman_why"
 fi
@@ -160,7 +162,7 @@ run_stage diagnostics plain $NX -p sentinel-store --test logs --test log_search 
 
 # --- egress ----------------------------------------------------------------------------------
 if [ $podman_ok = 1 ]; then
-  run_stage egress skipcheck $NX --no-capture -p sentinel-worker --test podman --test executor_faults --test runtime_failures
+  run_stage egress skipcheck $NX --run-ignored all --no-capture -p sentinel-worker --test podman --test executor_faults --test runtime_failures
 else skip egress "needs rootless Podman: $podman_why"; fi
 
 # --- compatibility ---------------------------------------------------------------------------

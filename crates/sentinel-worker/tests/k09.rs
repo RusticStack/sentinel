@@ -55,10 +55,6 @@ jobs:
         run: 'mkdir -p vendor && echo payload > vendor/lib'
 "#;
 
-fn enabled() -> bool {
-    isolation::enabled()
-}
-
 fn git(dir: &Path, args: &[&str]) -> String {
     let output = Command::new("git")
         .args(args)
@@ -188,10 +184,9 @@ fn run_attempt(worker_dir: &Path, job: &mut Job) -> (Verdict, AttemptSummary, Ve
 }
 
 #[test]
+#[ignore = "needs rootless Podman (SENTINEL_PODMAN_TESTS=1) or a KVM host (SENTINEL_MICROVM_TESTS=1)"]
 fn a_failing_publish_is_a_note_never_the_verdict() {
-    if !enabled() {
-        return;
-    }
+    isolation::require();
     let temp = tempfile::tempdir().unwrap();
     let repo_dir = temp.path().join("origin");
     let sha = make_repo(&repo_dir);
@@ -230,10 +225,9 @@ fn a_failing_publish_is_a_note_never_the_verdict() {
 }
 
 #[test]
+#[ignore = "needs rootless Podman (SENTINEL_PODMAN_TESTS=1) or a KVM host (SENTINEL_MICROVM_TESTS=1)"]
 fn a_pull_request_attempt_never_touches_protected_state() {
-    if !enabled() {
-        return;
-    }
+    isolation::require();
     let temp = tempfile::tempdir().unwrap();
     let repo_dir = temp.path().join("origin");
     let sha = make_repo(&repo_dir);
@@ -260,10 +254,9 @@ fn a_pull_request_attempt_never_touches_protected_state() {
 }
 
 #[test]
+#[ignore = "needs rootless Podman (SENTINEL_PODMAN_TESTS=1) or a KVM host (SENTINEL_MICROVM_TESTS=1)"]
 fn publish_runs_with_the_container_stopped() {
-    if !enabled() {
-        return;
-    }
+    isolation::require();
     struct Probe {
         worker: WorkerId,
         worker_dir: PathBuf,

@@ -56,7 +56,7 @@ A skip is never a pass. In the Podman stages, a test that returns early because 
 | `egress` | Does operator-granted egress reach out but never the host loopback, and do executor failures settle? | `sentinel-worker` `podman`, `executor_faults`, `runtime_failures` under rootless Podman ([executor](executor.md)) |
 | `compat` | Do the API, client, pipeline schema and protocol keep their contracts, and do the docs link? | `sentinel-api` `api`, `oauth_core`; `sentinel` `client`, `cli`, `commands`, `examples`; `sentinel-pipeline`; `scripts/check-doc-links.sh` ([compatibility](compatibility.md)) |
 
-The `secrets`, `caches`, `egress` and `local-mode` stages need rootless Podman and set `SENTINEL_PODMAN_TESTS=1` for their tests.
+The `secrets`, `caches`, `egress` and `local-mode` stages need rootless Podman, set `SENTINEL_PODMAN_TESTS=1` and ask nextest for the ignored tests that need it.
 
 ## What a PASS does not show
 

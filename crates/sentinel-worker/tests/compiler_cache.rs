@@ -29,12 +29,11 @@ const FAKECC: &str = concat!(
     "/../../fixtures/compiler/fakecc.sh"
 );
 
-fn enabled() -> bool {
-    if std::env::var_os("SENTINEL_PODMAN_TESTS").is_some() {
-        return true;
-    }
-    eprintln!("skipped: set SENTINEL_PODMAN_TESTS=1 as a rootless Podman account to run");
-    false
+fn require_podman() {
+    assert!(
+        std::env::var_os("SENTINEL_PODMAN_TESTS").is_some(),
+        "set SENTINEL_PODMAN_TESTS=1 as a rootless Podman account"
+    );
 }
 
 fn decl() -> Cache {
@@ -118,10 +117,9 @@ fn publish(root: &Path, a: &sentinel_cache::attach::Attached) -> Published {
 }
 
 #[test]
+#[ignore = "needs rootless Podman: SENTINEL_PODMAN_TESTS=1"]
 fn a_compiler_namespace_persists_across_attempts_and_the_tool_decides_staleness() {
-    if !enabled() {
-        return;
-    }
+    require_podman();
     let tmp = tempfile::tempdir().unwrap();
     let authfile = sentinel_worker::images::prepare_anonymous_authfile(tmp.path()).unwrap();
     podman::pull(

@@ -30,10 +30,6 @@ use sentinel_worker::{
 const IMAGE: &str = "docker.io/library/busybox";
 const DIGEST: &str = "sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662";
 
-fn enabled() -> bool {
-    isolation::enabled()
-}
-
 fn git(dir: &Path, args: &[&str]) -> String {
     let output = Command::new("git")
         .args(args)
@@ -183,10 +179,9 @@ fn run_captured(worker_dir: &Path, job: &mut Job) -> (Verdict, AttemptSummary, S
 }
 
 #[test]
+#[ignore = "needs rootless Podman (SENTINEL_PODMAN_TESTS=1) or a KVM host (SENTINEL_MICROVM_TESTS=1)"]
 fn a_passed_opted_in_task_is_served_without_running_again() {
-    if !enabled() {
-        return;
-    }
+    isolation::require();
     let temp = tempfile::tempdir().unwrap();
     let repo_dir = temp.path().join("origin");
     let sha = make_repo(&repo_dir);
@@ -230,10 +225,9 @@ fn a_passed_opted_in_task_is_served_without_running_again() {
 }
 
 #[test]
+#[ignore = "needs rootless Podman (SENTINEL_PODMAN_TESTS=1) or a KVM host (SENTINEL_MICROVM_TESTS=1)"]
 fn an_unopted_task_runs_every_time() {
-    if !enabled() {
-        return;
-    }
+    isolation::require();
     let temp = tempfile::tempdir().unwrap();
     let repo_dir = temp.path().join("origin");
     let sha = make_repo(&repo_dir);
@@ -254,10 +248,9 @@ fn an_unopted_task_runs_every_time() {
 }
 
 #[test]
+#[ignore = "needs rootless Podman (SENTINEL_PODMAN_TESTS=1) or a KVM host (SENTINEL_MICROVM_TESTS=1)"]
 fn a_forced_run_executes_a_task_it_would_have_served() {
-    if !enabled() {
-        return;
-    }
+    isolation::require();
     let temp = tempfile::tempdir().unwrap();
     let repo_dir = temp.path().join("origin");
     let sha = make_repo(&repo_dir);
