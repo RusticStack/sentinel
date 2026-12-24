@@ -4,7 +4,7 @@ use std::{
     net::{Shutdown, SocketAddr, TcpListener, TcpStream},
     path::PathBuf,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, MutexGuard,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         mpsc::{self, Receiver as Channel, RecvTimeoutError},
     },
@@ -1315,9 +1315,13 @@ pub struct HandoffPlan {
     pub open: EntryOpener,
 }
 
-/// Held only while bytes move between the connection and a buffer, never across a socket call.
 struct Shared {
+    /// Held only while bytes move between the connection and a buffer, never across a socket call: the reader
+    /// needs it for every read, so a writer blocked on a full socket must not have it.
     conn: Mutex<rustls::Connection>,
+    /// Held for a whole write, socket call included, so records leave in the order they were encrypted. It owns the
+    /// encrypted bytes of that write. Taken before `conn`; whoever holds `conn` may only try it.
+    writer: Mutex<Vec<u8>>,
     sock: TcpStream,
     out: AtomicU64,
     in_: AtomicU64,
@@ -1331,6 +1335,29 @@ impl Shared {
             self.in_.load(Ordering::Relaxed),
         )
     }
+
+    fn try_writer(&self) -> Option<MutexGuard<'_, Vec<u8>>> {
+        match self.writer.try_lock() {
+            Ok(writer) => Some(writer),
+            Err(std::sync::TryLockError::Poisoned(p)) => Some(p.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        }
+    }
+
+    /// Writes out what was encrypted and leaves the buffer empty for the next write.
+    fn flush(&self, encrypted: &mut Vec<u8>) -> std::io::Result<()> {
+        let written = (&self.sock).write_all(encrypted);
+        encrypted.clear();
+        written
+    }
+}
+
+/// Moves the records the connection has ready into `out`; no socket is involved.
+fn take_records(conn: &mut rustls::Connection, out: &mut Vec<u8>) -> std::io::Result<()> {
+    while conn.wants_write() {
+        conn.write_tls(out)?;
+    }
+    Ok(())
 }
 
 #[derive(Clone)]
@@ -1342,20 +1369,17 @@ thread_local! {
 
 impl Sender {
     pub(crate) fn send<M: Serialize>(&self, message: &M) -> Result<()> {
-        self.send_inner(message, false, None, false)
+        self.send_inner(message, false, None)
     }
 
+    /// `BUSY` at once when another write is in progress, otherwise a write bounded by `within`.
     pub(crate) fn send_bounded<M: Serialize>(&self, message: &M, within: Duration) -> Result<()> {
-        self.send_inner(message, false, Some(within), false)
-    }
-
-    fn send_waiting<M: Serialize>(&self, message: &M, within: Duration) -> Result<()> {
-        self.send_inner(message, false, Some(within), true)
+        self.send_inner(message, false, Some(within))
     }
 
     #[cfg(feature = "controller")]
     pub(crate) fn send_sensitive<M: Serialize>(&self, message: &M) -> Result<()> {
-        self.send_inner(message, true, None, false)
+        self.send_inner(message, true, None)
     }
 
     fn send_inner<M: Serialize>(
@@ -1363,7 +1387,6 @@ impl Sender {
         message: &M,
         sensitive: bool,
         bound: Option<Duration>,
-        wait: bool,
     ) -> Result<()> {
         ENCODE.with(|scratch| {
             let mut scratch = scratch.borrow_mut();
@@ -1381,7 +1404,7 @@ impl Sender {
                             Err(Error::Protocol("frame too large"))
                         } else {
                             buffer[..4].copy_from_slice(&(len as u32).to_be_bytes());
-                            self.write_frame(&buffer, bound, wait)
+                            self.write_frame(&buffer, bound)
                         }
                     }
                 }
@@ -1396,7 +1419,7 @@ impl Sender {
                     Err(Error::Protocol("frame too large"))
                 } else {
                     buffer[..4].copy_from_slice(&(len as u32).to_be_bytes());
-                    self.write_frame(&buffer, bound, wait)
+                    self.write_frame(&buffer, bound)
                 }
             };
             if sensitive {
@@ -1407,34 +1430,38 @@ impl Sender {
         })
     }
 
-    fn write_frame(&self, frame: &[u8], bound: Option<Duration>, wait: bool) -> Result<()> {
+    fn write_frame(&self, frame: &[u8], bound: Option<Duration>) -> Result<()> {
         if self.0.closing.load(Ordering::Acquire) {
             // A failed write here would reset the socket before the peer reads the close alert, so the frame is dropped.
             return Ok(());
         }
-        let mut conn = match (bound, wait) {
-            (None, _) | (Some(_), true) => self.0.conn.lock().unwrap_or_else(|p| p.into_inner()),
-            (Some(_), false) => match self.0.conn.try_lock() {
-                Ok(conn) => conn,
-                Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
-                Err(std::sync::TryLockError::WouldBlock) => return Err(Error::Internal(BUSY)),
-            },
+        let mut encrypted = match bound {
+            None => self.0.writer.lock().unwrap_or_else(|p| p.into_inner()),
+            Some(_) => self.0.try_writer().ok_or(Error::Internal(BUSY))?,
         };
         if let Some(within) = bound {
             let _ = self.0.sock.set_write_timeout(Some(within));
         }
         let written = (|| -> Result<()> {
-            conn.writer().write_all(frame)?;
-            let mut sock = &self.0.sock;
-            while conn.wants_write() {
-                conn.write_tls(&mut sock)?;
+            {
+                let mut conn = self.0.conn.lock().unwrap_or_else(|p| p.into_inner());
+                let mut rest = frame;
+                // The connection takes at most its own buffer at a time, which a frame's records can pass.
+                while !rest.is_empty() {
+                    let taken = conn.writer().write(rest)?;
+                    if taken == 0 {
+                        return Err(Error::Lost);
+                    }
+                    rest = &rest[taken..];
+                    take_records(&mut conn, &mut encrypted)?;
+                }
             }
-            Ok(())
+            Ok(self.0.flush(&mut encrypted)?)
         })();
         if bound.is_some() {
             let _ = self.0.sock.set_write_timeout(Some(HEARTBEAT_DEADLINE));
         }
-        drop(conn);
+        drop(encrypted);
         match written {
             Ok(()) => {
                 self.0.out.fetch_add(frame.len() as u64, Ordering::Relaxed);
@@ -1468,27 +1495,20 @@ impl Sender {
     pub fn close_notify(&self) {
         self.0.closing.store(true, Ordering::Release);
         let deadline = Instant::now() + CLOSE_WRITE_TIMEOUT;
-        let conn = loop {
-            match self.0.conn.try_lock() {
-                Ok(conn) => break Some(conn),
-                Err(std::sync::TryLockError::Poisoned(poisoned)) => {
-                    break Some(poisoned.into_inner());
-                }
-                Err(std::sync::TryLockError::WouldBlock) if Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(1));
-                }
-                Err(std::sync::TryLockError::WouldBlock) => break None,
+        let writer = loop {
+            match self.0.try_writer() {
+                None if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(1)),
+                writer => break writer,
             }
         };
-        if let Some(mut conn) = conn {
-            conn.send_close_notify();
+        if let Some(mut encrypted) = writer {
             let _ = self.0.sock.set_write_timeout(Some(CLOSE_WRITE_TIMEOUT));
-            let mut sock = &self.0.sock;
-            while conn.wants_write() {
-                if conn.write_tls(&mut sock).is_err() {
-                    break;
-                }
+            {
+                let mut conn = self.0.conn.lock().unwrap_or_else(|p| p.into_inner());
+                conn.send_close_notify();
+                let _ = take_records(&mut conn, &mut encrypted);
             }
+            let _ = self.0.flush(&mut encrypted);
         }
         let _ = self.0.sock.shutdown(Shutdown::Write);
     }
@@ -1577,56 +1597,86 @@ impl Receiver {
                     .set_read_timeout(Some(timeout.max(Duration::from_millis(1))))?;
                 self.timeout = Some(timeout);
             }
-            let n = match (&self.sock).read(&mut self.tls[..]) {
-                Ok(0) => return Err(Error::Lost),
-                Ok(n) => n,
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                    ) =>
-                {
-                    return Ok(None);
-                }
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        std::io::ErrorKind::ConnectionReset
-                            | std::io::ErrorKind::ConnectionAborted
-                            | std::io::ErrorKind::BrokenPipe
-                    ) =>
-                {
-                    return Err(Error::Lost);
-                }
-                Err(e) => return Err(e.into()),
-            };
-            let mut conn = self.shared.conn.lock().unwrap_or_else(|p| p.into_inner());
-            let mut slice = &self.tls[..n];
-            self.shared.in_.fetch_add(n as u64, Ordering::Relaxed);
-            while !slice.is_empty() {
-                let stalled = match conn.read_tls(&mut slice) {
-                    Ok(0) => true,
-                    Ok(_) => false,
-                    Err(e) if e.kind() == std::io::ErrorKind::InvalidData => true,
-                    Err(e) => return Err(e.into()),
-                };
-                if stalled {
-                    conn.process_new_packets()
-                        .map_err(|e| Error::Tls(e.to_string()))?;
-                    let before = self.plain.len();
-                    move_plaintext(&mut conn, &mut self.plain)?;
-                    if self.plain.len() == before && conn.read_tls(&mut slice).is_err() {
-                        return Err(Error::Protocol("tls buffer"));
-                    }
-                }
-            }
-            conn.process_new_packets()
-                .map_err(|e| Error::Tls(e.to_string()))?;
-            let mut sock = &self.shared.sock;
-            while conn.wants_write() {
-                conn.write_tls(&mut sock)?;
+            let read = (&self.sock).read(&mut self.tls[..]);
+            if !self.decrypt(read)? {
+                return Ok(None);
             }
         }
+    }
+
+    /// The next message whose bytes have already arrived, socket buffer included; `None` without waiting for more.
+    fn recv_ready<M: for<'de> Deserialize<'de> + SensitiveFrame>(&mut self) -> Result<Option<M>> {
+        loop {
+            if let Some(message) = self.take_frame()? {
+                return Ok(Some(message));
+            }
+            if self.drain_plaintext()? {
+                continue;
+            }
+            let read = read_now(&self.sock, &mut self.tls[..]);
+            if !self.decrypt(read)? {
+                return Ok(None);
+            }
+        }
+    }
+
+    /// Takes one socket read into the connection; `false` when the read found nothing.
+    fn decrypt(&mut self, read: std::io::Result<usize>) -> Result<bool> {
+        let n = match read {
+            Ok(0) => return Err(Error::Lost),
+            Ok(n) => n,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                return Ok(false);
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::ConnectionAborted
+                        | std::io::ErrorKind::BrokenPipe
+                ) =>
+            {
+                return Err(Error::Lost);
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let mut conn = self.shared.conn.lock().unwrap_or_else(|p| p.into_inner());
+        let mut slice = &self.tls[..n];
+        self.shared.in_.fetch_add(n as u64, Ordering::Relaxed);
+        while !slice.is_empty() {
+            let stalled = match conn.read_tls(&mut slice) {
+                Ok(0) => true,
+                Ok(_) => false,
+                Err(e) if e.kind() == std::io::ErrorKind::InvalidData => true,
+                Err(e) => return Err(e.into()),
+            };
+            if stalled {
+                conn.process_new_packets()
+                    .map_err(|e| Error::Tls(e.to_string()))?;
+                let before = self.plain.len();
+                move_plaintext(&mut conn, &mut self.plain)?;
+                if self.plain.len() == before && conn.read_tls(&mut slice).is_err() {
+                    return Err(Error::Protocol("tls buffer"));
+                }
+            }
+        }
+        conn.process_new_packets()
+            .map_err(|e| Error::Tls(e.to_string()))?;
+        // What reading made the connection owe the peer (a key update's answer) leaves now, or with the write in
+        // progress or the next one: waiting for the writer here would stop the reads the peer's own write waits for.
+        if conn.wants_write()
+            && let Some(mut encrypted) = self.shared.try_writer()
+        {
+            take_records(&mut conn, &mut encrypted)?;
+            drop(conn);
+            self.shared.flush(&mut encrypted)?;
+        }
+        Ok(true)
     }
 
     pub(crate) fn recv<M: for<'de> Deserialize<'de> + SensitiveFrame>(
@@ -1635,6 +1685,34 @@ impl Receiver {
     ) -> Result<M> {
         self.recv_timeout(deadline)?.ok_or(Error::Lost)
     }
+}
+
+/// One read of what the socket already holds. The descriptor is shared with the sender, so it cannot be switched
+/// to non-blocking for this.
+#[cfg(unix)]
+fn read_now(sock: &TcpStream, buf: &mut [u8]) -> std::io::Result<usize> {
+    use std::os::fd::AsRawFd;
+    // SAFETY: the descriptor is open for as long as `sock` is borrowed, and the pointer and length are those of
+    // `buf`, which the call only writes within.
+    let read = unsafe {
+        libc::recv(
+            sock.as_raw_fd(),
+            buf.as_mut_ptr().cast(),
+            buf.len(),
+            libc::MSG_DONTWAIT,
+        )
+    };
+    usize::try_from(read).map_err(|_| std::io::Error::last_os_error())
+}
+
+#[cfg(not(unix))]
+fn read_now(sock: &TcpStream, buf: &mut [u8]) -> std::io::Result<usize> {
+    let timeout = sock.read_timeout()?;
+    sock.set_read_timeout(Some(Duration::from_millis(1)))?;
+    let mut reader = sock;
+    let read = reader.read(buf);
+    sock.set_read_timeout(timeout)?;
+    read
 }
 
 fn move_plaintext(conn: &mut rustls::Connection, plain: &mut Vec<u8>) -> Result<()> {
@@ -1663,6 +1741,7 @@ fn split(conn: rustls::Connection, sock: TcpStream) -> Result<(Sender, Receiver)
     let reader = sock.try_clone()?;
     let shared = Arc::new(Shared {
         conn: Mutex::new(conn),
+        writer: Mutex::new(Vec::new()),
         sock,
         out: AtomicU64::new(0),
         in_: AtomicU64::new(0),
@@ -2592,7 +2671,7 @@ fn serve_connection(
         let received = if unsynced.is_empty() {
             rx.recv_timeout::<ClientMessage>(HEARTBEAT_DEADLINE)?
         } else {
-            match rx.recv_timeout::<ClientMessage>(Duration::ZERO)? {
+            match rx.recv_ready::<ClientMessage>()? {
                 Some(message) => Some(message),
                 None => {
                     flush_log_acks(handler, worker, tx, &mut unsynced, &mut unsynced_frames)?;
@@ -3414,27 +3493,20 @@ pub fn offer(sender: &Sender, offer: &Offer) -> Result<()> {
 }
 
 /// Write one control message that must not be dropped over a moment's contention — an offer of
-/// placed work, or the configuration a lease is waiting for. The reader holds the connection lock
-/// only for in-memory TLS processing, so a bounded retry is enough; socket backpressure stays
-/// bounded by the waiting write's own deadline.
+/// placed work, or the configuration a lease is waiting for. Another thread's write may be in
+/// progress, so it waits its turn; a turn that does not come within the bound is `BUSY`, because
+/// the caller serves the whole fleet and one worker's full socket must not hold it.
 pub fn push<M: serde::Serialize>(sender: &Sender, message: &M) -> Result<()> {
-    let give_up = Instant::now() + OFFER_BUSY_WAIT;
+    let give_up = Instant::now() + DISPATCH_WRITE_BOUND;
     loop {
         match sender.send_bounded(message, DISPATCH_WRITE_BOUND) {
             Err(error) if is_busy(&error) && Instant::now() < give_up => {
                 std::thread::sleep(Duration::from_millis(1));
             }
-            Err(error) if is_busy(&error) => {
-                // The reader holds this lock only for in-memory TLS processing. Waiting cannot
-                // strand a leased offer behind reader contention; socket backpressure stays bounded.
-                return sender.send_waiting(message, DISPATCH_WRITE_BOUND);
-            }
             outcome => return outcome,
         }
     }
 }
-
-pub const OFFER_BUSY_WAIT: Duration = Duration::from_millis(20);
 
 pub const DISPATCH_WRITE_BOUND: Duration = Duration::from_millis(250);
 
@@ -4808,6 +4880,12 @@ mod tests {
     }
 
     fn tls_pair() -> (Sender, Receiver) {
+        let ((client, _), (_, server)) = tls_ends();
+        (client, server)
+    }
+
+    /// Both ends of one connection, the client's first.
+    fn tls_ends() -> ((Sender, Receiver), (Sender, Receiver)) {
         let server_identity = crate::identity::Identity::generate("controller").unwrap();
         let pin = server_identity.fingerprint();
         let server = crate::tls::server_config(server_identity).unwrap();
@@ -4820,15 +4898,52 @@ mod tests {
             let (socket, _) = listener.accept().unwrap();
             let mut conn = rustls::Connection::Server(ServerConnection::new(server).unwrap());
             handshake(&mut conn, &socket, HEARTBEAT_DEADLINE, None).unwrap();
-            split(conn, socket).unwrap().1
+            split(conn, socket).unwrap()
         });
         let socket = TcpStream::connect(addr).unwrap();
         let mut conn = rustls::Connection::Client(
             ClientConnection::new(client, ServerName::try_from("sentinel").unwrap()).unwrap(),
         );
         handshake(&mut conn, &socket, HEARTBEAT_DEADLINE, None).unwrap();
-        let (tx, _) = split(conn, socket).unwrap();
-        (tx, accept.join().unwrap())
+        (split(conn, socket).unwrap(), accept.join().unwrap())
+    }
+
+    #[test]
+    fn both_directions_can_be_full_at_once() {
+        const FRAMES: u32 = 400;
+        let (client, server) = tls_ends();
+        let body = vec![7u8; 48 * 1024];
+        thread::scope(|scope| {
+            for (tx, mut rx) in [client, server] {
+                tx.0.sock
+                    .set_write_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                let body = &body;
+                scope.spawn(move || {
+                    for seq in 0..FRAMES {
+                        tx.send(&ServerMessage::Spec {
+                            attempt: [1; 16],
+                            seq,
+                            last: false,
+                            bytes: body.clone(),
+                        })
+                        .expect("the peer keeps reading");
+                    }
+                });
+                scope.spawn(move || {
+                    // By now both writers sit in a full socket, and only reading lets either go on.
+                    thread::sleep(Duration::from_millis(300));
+                    for expected in 0..FRAMES {
+                        let ServerMessage::Spec { seq, .. } =
+                            rx.recv(Duration::from_secs(5)).unwrap()
+                        else {
+                            panic!("only spec frames were sent");
+                        };
+                        assert_eq!(seq, expected);
+                    }
+                });
+            }
+        });
     }
 
     #[test]
@@ -5023,7 +5138,7 @@ mod tests {
     #[test]
     fn a_bounded_send_skips_a_busy_connection_without_closing_it() {
         let (tx, _rx) = tls_pair();
-        let held = tx.0.conn.lock().unwrap();
+        let held = tx.0.writer.lock().unwrap();
         let started = Instant::now();
         let refused = tx
             .send_bounded(
@@ -5042,7 +5157,7 @@ mod tests {
     }
 
     #[test]
-    fn an_offer_waits_out_reader_contention_instead_of_returning_busy() {
+    fn an_offer_waits_for_the_write_in_progress_instead_of_returning_busy() {
         let (tx, mut rx) = tls_pair();
         let expected = Offer {
             attempt: AttemptId::new(),
@@ -5058,7 +5173,7 @@ mod tests {
             job_index: 3,
         };
         let message = ServerMessage::Offer(expected.to_wire());
-        let held = tx.0.conn.lock().unwrap();
+        let held = tx.0.writer.lock().unwrap();
         let busy = tx.send_bounded(&message, DISPATCH_WRITE_BOUND).unwrap_err();
         assert!(is_busy(&busy), "{busy}");
 
@@ -5075,10 +5190,10 @@ mod tests {
         started_rx.recv().unwrap();
         assert!(
             matches!(
-                sent_rx.recv_timeout(OFFER_BUSY_WAIT * 2),
+                sent_rx.recv_timeout(Duration::from_millis(40)),
                 Err(mpsc::RecvTimeoutError::Timeout)
             ),
-            "the offer must wait for the reader rather than expire as BUSY"
+            "the offer must wait for the writer rather than expire as BUSY"
         );
         drop(held);
         sent_rx

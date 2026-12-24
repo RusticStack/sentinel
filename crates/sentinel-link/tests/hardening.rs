@@ -68,6 +68,7 @@ struct Scripted {
     logs: AtomicU64,
     syncs: AtomicU64,
     sync_fails: AtomicBool,
+    sync_ms: AtomicU64,
 }
 
 impl SessionHandler for Scripted {
@@ -95,6 +96,7 @@ impl SessionHandler for Scripted {
     }
     fn log_sync(&self, _: WorkerId, _: AttemptId) -> bool {
         self.syncs.fetch_add(1, Ordering::SeqCst);
+        thread::sleep(Duration::from_millis(self.sync_ms.load(Ordering::SeqCst)));
         !self.sync_fails.load(Ordering::SeqCst)
     }
     fn abandoned(&self, _: WorkerId, _: AttemptId, _: Fence) {}
@@ -789,6 +791,65 @@ fn deferred_log_frames_are_acknowledged_only_after_a_sync() {
     });
     let syncs = handler.syncs.load(Ordering::SeqCst);
     assert!((1..=8).contains(&syncs), "{syncs} syncs for 8 frames");
+}
+
+/// Output that arrives while one sync runs shares the next one, whatever the frame size: a frame of 32 KiB spans
+/// two socket reads, so a batch cut at the read boundary would sync every frame on its own.
+#[test]
+fn full_size_log_frames_share_their_syncs() {
+    const FRAMES: u64 = 128;
+    let handler = Arc::new(Scripted {
+        verdicts: Mutex::new((1..=FRAMES).map(LogVerdict::Stored).collect()),
+        sync_ms: AtomicU64::new(20),
+        ..Scripted::default()
+    });
+    let (addr, fingerprint, _) = stand_in(
+        Arc::new(ScriptedAdmission {
+            answers: Mutex::new(Vec::new()),
+            asked: AtomicUsize::new(0),
+        }),
+        Arc::clone(&handler),
+        Arc::new(AtomicBool::new(true)),
+    );
+    let client = tls::client_config(Identity::generate("w").unwrap(), fingerprint).unwrap();
+    let mut link = session::connect(
+        addr,
+        client,
+        WorkerId::new(),
+        "w",
+        hello(6),
+        None,
+        capacity(),
+    )
+    .unwrap();
+    let executor = Quiet::default();
+    let attempt = AttemptId::new();
+    let stop = AtomicBool::new(false);
+    thread::scope(|scope| {
+        let running = scope.spawn(|| link.run(&executor, || stop.load(Ordering::SeqCst)));
+        eventually("the session's reporter", Duration::from_secs(5), || {
+            executor.reporter.lock().unwrap().is_some()
+        });
+        let reporter = executor.reporter.lock().unwrap().clone().unwrap();
+        let mut frame = Frame {
+            seq: 0,
+            step: 0,
+            stream: Stream::Stdout,
+            bytes: vec![b'x'; sentinel_protocol::limits::MAX_LOG_FRAME_BYTES],
+        };
+        for seq in 1..=FRAMES {
+            frame.seq = seq;
+            reporter.log(attempt, &frame).unwrap();
+        }
+        eventually("the last acknowledgement", Duration::from_secs(20), || {
+            executor.acked.load(Ordering::SeqCst) == FRAMES
+        });
+        stop.store(true, Ordering::SeqCst);
+        let _ = running.join().unwrap();
+    });
+    let syncs = handler.syncs.load(Ordering::SeqCst);
+    println!("{syncs} syncs for {FRAMES} frames");
+    assert!(syncs <= FRAMES / 4, "{syncs} syncs for {FRAMES} frames");
 }
 
 /// A failed sync closes the connection: acknowledging frames that were never durable loses logs.
