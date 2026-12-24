@@ -442,8 +442,13 @@ impl Limits {
     }
 }
 
-const KEEPALIVE: &str =
-    "trap 'exit 0' TERM INT; n=$1; while [ \"$n\" -gt 0 ]; do sleep 1; n=$((n-1)); done";
+/// A container's main process: ends on `TERM`, or `$1` seconds after it started. It waits in one `sleep` for all of
+/// that time, because a shell that has to fork while the job holds every process slot exits, and takes the container
+/// with it. `Container::clear_strays` kills that `sleep` with the rest, so it is started again for what is left.
+pub(crate) const KEEPALIVE: &str = "trap 'exit 0' TERM INT; \
+    read -r now _ </proc/uptime; end=$((${now%%.*}+$1)); \
+    while read -r now _ </proc/uptime; left=$((end-${now%%.*})); [ \"$left\" -gt 0 ]; do \
+    sleep \"$left\" & wait; done";
 
 /// Where a job sees its scratch directory; a [`Mount`] at this path replaces the default tmpfs.
 pub const TMP_MOUNT: &str = "/tmp";
@@ -501,8 +506,22 @@ fn inspect_named(name: &str, store: &Store) -> Result<(Option<i32>, Option<std::
     Ok((pid, cgroup))
 }
 
+/// The container's processes without the keepalive and the `sleep` it waits in. A step cannot pass for that: the
+/// runtime starts it in a session of its own, and a process cannot join another's.
 fn step_pids(cgroup: &std::path::Path, init: Option<i32>) -> Vec<i32> {
-    cgroup_pids(cgroup, init).0
+    let mut pids = cgroup_pids(cgroup, init).0;
+    if !pids.is_empty()
+        && let Some(own) = init.and_then(session)
+    {
+        pids.retain(|pid| session(*pid) != Some(own));
+    }
+    pids
+}
+
+fn session(pid: i32) -> Option<i32> {
+    // SAFETY: `getsid` takes a plain pid and has no memory effects.
+    let sid = unsafe { libc::getsid(pid) };
+    (sid > 0).then_some(sid)
 }
 
 fn cgroup_pids(cgroup: &std::path::Path, init: Option<i32>) -> (Vec<i32>, bool) {

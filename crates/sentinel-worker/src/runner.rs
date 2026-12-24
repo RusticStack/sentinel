@@ -109,9 +109,6 @@ const STOP_TIMEOUT: Duration = Duration::from_secs(10);
 /// The largest configuration a runner is started with, the same bound the link's frame carries.
 pub const MAX_CONFIG_BYTES: usize = sentinel_link::session::MAX_RUNNER_CONFIG_BYTES;
 
-const KEEPALIVE: &str =
-    "trap 'exit 0' TERM INT; n=$1; while [ \"$n\" -gt 0 ]; do sleep 1; n=$((n-1)); done";
-
 /// The runner image, pinned by digest: what a worker states it starts runners from, and nothing a
 /// repository can influence. A tag alone is refused, because the same tag is a different image
 /// tomorrow and a runner image is the code the job's steps run under.
@@ -377,7 +374,7 @@ impl Plan {
         }
         text(&mut args, "--".to_owned());
         text(&mut args, image.as_str().to_owned());
-        for arg in ["-c", KEEPALIVE, "sentinel-runner-keepalive"] {
+        for arg in ["-c", crate::podman::KEEPALIVE, "sentinel-runner-keepalive"] {
             text(&mut args, arg.to_owned());
         }
         text(&mut args, lifetime_secs.to_string());

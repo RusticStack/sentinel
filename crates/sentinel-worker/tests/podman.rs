@@ -10,6 +10,7 @@ use sentinel_worker::{
 };
 
 pub const IMAGE: &str = "docker.io/library/busybox@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662";
+const DEBIAN: &str = "docker.io/library/debian@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0";
 
 fn authfile(root: &std::path::Path) -> std::path::PathBuf {
     sentinel_worker::images::prepare_anonymous_authfile(root).unwrap()
@@ -272,8 +273,19 @@ fn a_step_in_a_nested_cgroup_is_found_and_terminated() {
     .unwrap();
     let _outer = RemoveOnFailure(container.name().to_owned());
     let cgroup = host_cgroup(container.name());
-    let init = procs(&cgroup);
-    assert_eq!(init.len(), 1, "only the keepalive before the step");
+    // The keepalive's shell and the `sleep` it waits in, once the shell has started it.
+    let started = std::time::Instant::now();
+    let init = loop {
+        let init = procs(&cgroup);
+        if init.len() == 2 {
+            break init;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "only the keepalive before the step: {init:?}"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    };
 
     let exit = std::thread::scope(|scope| {
         let _inner = RemoveOnFailure(container.name().to_owned());
@@ -307,7 +319,7 @@ fn a_step_in_a_nested_cgroup_is_found_and_terminated() {
         assert_eq!(
             procs(&cgroup),
             init,
-            "the container's cgroup holds only init"
+            "the container's cgroup holds only the keepalive"
         );
         assert_eq!(procs(&nested), vec![pid]);
 
@@ -336,6 +348,82 @@ fn a_step_in_a_nested_cgroup_is_found_and_terminated() {
 
     container.destroy().unwrap();
     assert!(podman::owned(worker).unwrap().is_empty());
+    ws.destroy().unwrap();
+}
+
+/// Dash, unlike busybox's shell, forks for a `sleep` and exits when it cannot fork.
+#[test]
+fn a_keepalive_of_a_dash_image_is_no_step_and_outlives_a_full_process_table() {
+    if !enabled() {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    podman::pull(
+        DEBIAN,
+        &authfile(temp.path()),
+        &podman::Store::Shared,
+        Duration::from_secs(600),
+        &std::sync::atomic::AtomicBool::new(false),
+    )
+    .unwrap();
+    let attempt = AttemptId::new();
+    let ws = Workspace::create(temp.path(), attempt).unwrap();
+    let container = Container::start(
+        WorkerId::new(),
+        attempt,
+        DEBIAN,
+        Limits {
+            cpu_millis: 1000,
+            memory_bytes: 128 << 20,
+            pids: 32,
+            disk_bytes: 0,
+            lifetime_secs: 0,
+        },
+        ws.path(),
+        &[],
+        &podman::Store::Shared,
+        sentinel_worker::podman::Network::None,
+    )
+    .unwrap();
+    let _outer = RemoveOnFailure(container.name().to_owned());
+    // The keepalive has started its first `sleep`.
+    std::thread::sleep(Duration::from_secs(1));
+    let terminate = || {
+        podman::terminate_named(
+            container.name(),
+            &podman::Store::Shared,
+            Duration::from_secs(3),
+        )
+        .unwrap()
+    };
+    assert_eq!(terminate(), podman::Terminated::Gone, "no step runs");
+
+    // Takes every process slot the moment it is free, for longer than the keepalive goes without waking.
+    let exit = container
+        .exec(
+            &sh(
+                "exec perl -e '$end = time + 4; while (time < $end) { \
+                 $pid = fork; if (!defined $pid) { $full = 1 } elsif (!$pid) { sleep 5; exit } } \
+                 1 while wait > 0; exit !$full'",
+                60,
+            ),
+            &[],
+        )
+        .unwrap();
+    assert_eq!(exit.code, Some(0), "never reached its limit: {exit:?}");
+    let after = container.exec(&sh("echo alive", 30), &[]).unwrap();
+    assert_eq!(
+        (after.code, &after.stdout[..]),
+        (Some(0), &b"alive\n"[..]),
+        "{}",
+        String::from_utf8_lossy(&after.stderr)
+    );
+
+    // Clearing what steps left ends the keepalive's `sleep` too, not the container.
+    container.clear_strays().unwrap();
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(terminate(), podman::Terminated::Gone, "no step runs");
+    container.destroy().unwrap();
     ws.destroy().unwrap();
 }
 
