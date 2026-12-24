@@ -1908,13 +1908,20 @@ fn describe(error: &EvalError) -> String {
     }
 }
 
-fn cache_worthy(verdict: &Verdict, _: Class) -> bool {
+/// A failed job still seals what its tools check on their own before they trust it. Nothing checks a dependency
+/// tree, and the key that names it stands for a finished install.
+fn cache_worthy(verdict: &Verdict, class: Class) -> bool {
     match verdict {
         Verdict::Passed => true,
-        Verdict::Failed(class, _) => matches!(
-            class,
-            FailureClass::CommandFailed | FailureClass::CommandSignaled | FailureClass::OutOfMemory
-        ),
+        Verdict::Failed(failure, _) => {
+            matches!(class, Class::Downloads | Class::Compiler)
+                && matches!(
+                    failure,
+                    FailureClass::CommandFailed
+                        | FailureClass::CommandSignaled
+                        | FailureClass::OutOfMemory
+                )
+        }
     }
 }
 
@@ -2386,7 +2393,7 @@ mod tests {
             let failed = Verdict::Failed(class, String::new());
             assert_eq!(
                 all.map(|cache| cache_worthy(&failed, cache)),
-                [true; 4],
+                [true, true, false, false],
                 "{class:?}"
             );
         }
@@ -2946,6 +2953,28 @@ mod tests {
 
         let ws = run("reverted", "v1", false, &[]);
         assert!(time(&ws, "src") > time(&ws, "target/app"), "is built again");
+    }
+
+    #[test]
+    fn a_failed_job_seals_no_dependencies() {
+        let temp = tempfile::tempdir().unwrap();
+        let (root, ws) = (temp.path().join("worker"), temp.path().join("ws"));
+        fs::create_dir_all(&ws).unwrap();
+        fs::write(ws.join("f.lock"), b"locked").unwrap();
+        let mut job = job(spec());
+        let declared = job.spec.pipeline.jobs[0].spec.cache.clone();
+        let image = format!("example.test/i@{}", job.digest);
+        let now = SystemTime::now();
+        restore_caches(&root, &mut job, &declared, &ws, now, &image, None);
+        fs::write(ws.join("vendor/lib"), b"half an install").unwrap();
+        let (notes, flag) = (Notes::default(), Cancel::default());
+        let failed = Verdict::Failed(FailureClass::CommandFailed, String::new());
+        assert!(publish_caches(&root, &mut job, &failed, None, &notes, &flag).is_empty());
+        restore_caches(&root, &mut job, &declared, &ws, now, &image, None);
+        assert_eq!(
+            job.caches[0].outcome,
+            sentinel_cache::Outcome::Miss(sentinel_cache::Miss::Absent)
+        );
     }
 
     #[test]
