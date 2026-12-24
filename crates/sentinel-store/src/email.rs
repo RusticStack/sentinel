@@ -194,7 +194,7 @@ pub fn set_delivery(
     })
 }
 
-fn sealing_context(id: &MailId) -> [u8; 24] {
+pub(crate) fn sealing_context(id: &MailId) -> [u8; 24] {
     let mut out = [0u8; 24];
     out[..8].copy_from_slice(b"mail/v1:");
     out[8..].copy_from_slice(id.as_bytes());
