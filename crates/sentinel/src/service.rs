@@ -3441,40 +3441,85 @@ mod worker_role {
         }
     }
 
+    /// The span `Availability::load_ns` counts busy time over.
+    const LOAD_WINDOW: Duration = Duration::from_millis(100);
+
+    /// The CPU time this host has spent busy since it booted, all cores together.
     #[cfg(target_os = "linux")]
-    fn load_ns() -> u64 {
-        const WINDOW: Duration = Duration::from_millis(100);
-        const TICK_NS: u64 = 10_000_000;
-        fn busy_ticks() -> Option<u64> {
-            let text = fs::read_to_string("/proc/stat").ok()?;
-            let values: Vec<u64> = text
-                .lines()
-                .next()?
-                .strip_prefix("cpu")?
-                .split_whitespace()
-                .filter_map(|value| value.parse().ok())
-                .collect();
-            if values.len() < 8 {
-                return None;
-            }
-            Some(values[0] + values[1] + values[2] + values[5] + values[6] + values[7])
-        }
-        let Some(first) = busy_ticks() else {
-            return 0;
-        };
-        std::thread::sleep(WINDOW);
-        let Some(second) = busy_ticks() else {
-            return 0;
-        };
-        second.saturating_sub(first).saturating_mul(TICK_NS)
+    fn busy_time() -> Option<Duration> {
+        const TICK_MS: u64 = 10;
+        let text = fs::read_to_string("/proc/stat").ok()?;
+        let mut ticks = text
+            .lines()
+            .next()?
+            .strip_prefix("cpu")?
+            .split_whitespace()
+            .map_while(|value| value.parse::<u64>().ok());
+        let [user, nice, system, _idle, _iowait, irq, softirq, steal] =
+            std::array::from_fn(|_| ticks.next());
+        let busy = user? + nice? + system? + irq? + softirq? + steal?;
+        Some(Duration::from_millis(busy * TICK_MS))
     }
 
     #[cfg(not(target_os = "linux"))]
-    fn load_ns() -> u64 {
-        0
+    fn busy_time() -> Option<Duration> {
+        None
     }
 
-    fn profile(link: &WorkerLink, data_dir: &Path) -> sentinel_protocol::negotiate::Profile {
+    /// Measures the host's load between calls, so a worker states how busy its machine is now and not how busy it was
+    /// when the worker started.
+    fn load_source() -> sentinel_link::session::LoadSource {
+        let read = || busy_time().map(|busy| (Instant::now(), busy));
+        let last = std::sync::Mutex::new(read());
+        Arc::new(move || {
+            let now = read()?;
+            let mut last = last.lock().unwrap_or_else(|p| p.into_inner());
+            let since = *last.get_or_insert(now);
+            let elapsed = now.0.duration_since(since.0);
+            if elapsed < LOAD_WINDOW {
+                return None;
+            }
+            *last = Some(now);
+            Some(load_ns(now.1.saturating_sub(since.1), elapsed))
+        })
+    }
+
+    /// Zero on the wire is "not measured", so an idle host states the least above it.
+    fn load_ns(busy: Duration, elapsed: Duration) -> u64 {
+        let window = busy.as_nanos() * LOAD_WINDOW.as_nanos() / elapsed.as_nanos().max(1);
+        u64::try_from(window).unwrap_or(u64::MAX).max(1)
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    mod load_tests {
+        use super::*;
+
+        #[test]
+        fn a_reading_covers_the_time_since_the_last_one() {
+            let second = Duration::from_secs(1);
+            assert_eq!(
+                load_ns(second * 6, second * 2),
+                300_000_000,
+                "three busy cores"
+            );
+            assert_eq!(load_ns(Duration::ZERO, second), 1, "idle is not unmeasured");
+
+            let load = load_source();
+            assert_eq!(load(), None, "nothing to compare with yet");
+            let started = Instant::now();
+            while started.elapsed() < Duration::from_millis(400) {
+                std::hint::spin_loop();
+            }
+            assert!(load().unwrap() > 1);
+            assert_eq!(load(), None, "the next reading starts over");
+        }
+    }
+
+    fn profile(
+        link: &WorkerLink,
+        data_dir: &Path,
+        load_ns: u64,
+    ) -> sentinel_protocol::negotiate::Profile {
         sentinel_protocol::negotiate::Profile {
             labels: link.labels.clone(),
             host_id: sentinel_link::session::host_id(),
@@ -3482,7 +3527,7 @@ mod worker_role {
             availability: sentinel_protocol::negotiate::Availability {
                 images: Vec::new(),
                 cache_bytes: 0,
-                load_ns: load_ns(),
+                load_ns,
             },
         }
     }
@@ -3611,7 +3656,9 @@ mod worker_role {
             None => None,
         };
         let capacity = capacity(link);
-        let profile = profile(link, &config.data_dir);
+        let load = load_source();
+        std::thread::sleep(LOAD_WINDOW);
+        let profile = profile(link, &config.data_dir, load().unwrap_or(0));
         let (controller, transport, forward) = tailcat(link, &config.data_dir)?;
         let forward = forward.map(Arc::new);
         let mut capabilities = sentinel_protocol::negotiate::Capabilities::REQUIRED
@@ -3687,6 +3734,7 @@ mod worker_role {
             tailcat = forward.is_some()
         );
         let handle = Arc::new(sentinel_link::worker::Handle::new());
+        handle.set_load_source(load);
         if let Some(forward) = &forward {
             let forward = Arc::clone(forward);
             handle.set_transport_source(Arc::new(move || {

@@ -14,7 +14,9 @@ use sentinel_protocol::negotiate::{Hello, PROFILE_MIN, Profile};
 use crate::{
     Error, Result,
     identity::Identity,
-    session::{self, Capacity, Executor, Link, Sender, TransportSource, TransportStats},
+    session::{
+        self, Capacity, Executor, Link, LoadSource, Sender, TransportSource, TransportStats,
+    },
     tls,
 };
 
@@ -24,6 +26,7 @@ pub struct Handle {
     link: Mutex<Option<Sender>>,
     sessions: std::sync::atomic::AtomicU64,
     transport: Mutex<Option<TransportSource>>,
+    load: Mutex<Option<LoadSource>>,
 }
 
 impl Handle {
@@ -48,6 +51,15 @@ impl Handle {
 
     pub fn set_transport_source(&self, source: TransportSource) {
         *self.transport.lock().unwrap_or_else(|p| p.into_inner()) = Some(source);
+    }
+
+    /// Where the host's load comes from; without one the profile's figure stands for as long as the worker runs.
+    pub fn set_load_source(&self, source: LoadSource) {
+        *self.load.lock().unwrap_or_else(|p| p.into_inner()) = Some(source);
+    }
+
+    fn load_source(&self) -> Option<LoadSource> {
+        self.load.lock().unwrap_or_else(|p| p.into_inner()).clone()
     }
 
     fn transport_source(&self) -> Option<TransportSource> {
@@ -123,6 +135,12 @@ pub fn session(
             profile.availability.images = availability.images;
             profile.availability.cache_bytes = availability.cache_bytes;
             link.set_availability_sent(version);
+        }
+        if let Some(source) = handle.load_source() {
+            if let Some(load) = source() {
+                profile.availability.load_ns = load;
+            }
+            link.set_load_source(source);
         }
         link.send_profile(&profile)?;
         let source = handle.transport_source();

@@ -85,6 +85,10 @@ pub struct TransportStats {
 
 pub type TransportSource = Arc<dyn Fn() -> TransportStats + Send + Sync>;
 
+/// How busy the host has been since the last call, as `Availability::load_ns` counts it: busy CPU time per 100 ms.
+/// `None` when there is nothing to compare with yet.
+pub type LoadSource = Arc<dyn Fn() -> Option<u64> + Send + Sync>;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Capacity {
     pub cpu_millis: u64,
@@ -3980,6 +3984,7 @@ pub struct Link {
     remote: Arc<LinkRemote>,
     transport: Option<TransportStats>,
     transport_source: Option<TransportSource>,
+    load_source: Option<LoadSource>,
     beats: u64,
     ping_sent: Instant,
     remote_cache: bool,
@@ -4054,6 +4059,7 @@ pub fn connect(
             }),
             transport: None,
             transport_source: None,
+            load_source: None,
             beats: 0,
             ping_sent: Instant::now(),
             remote_cache: true,
@@ -4532,11 +4538,22 @@ impl Link {
         let availability = executor
             .availability()
             .filter(|(version, _)| *version != self.availability_sent);
-        let Some(sent) = self.profile.as_ref().map(|p| p.disk_bytes) else {
+        let Some(sent) = self
+            .profile
+            .as_ref()
+            .map(|p| (p.disk_bytes, p.availability.load_ns))
+        else {
             return Ok(());
         };
-        let disk = executor.disk_room().filter(|room| disk_moved(sent, *room));
-        if availability.is_none() && disk.is_none() {
+        let disk = executor
+            .disk_room()
+            .filter(|room| disk_moved(sent.0, *room));
+        let load = self
+            .load_source
+            .as_ref()
+            .and_then(|source| source())
+            .filter(|load| sent.1.abs_diff(*load) >= LOAD_REFRESH_NS);
+        if availability.is_none() && disk.is_none() && load.is_none() {
             return Ok(());
         }
         let Some(mut profile) = self.profile.clone() else {
@@ -4548,6 +4565,9 @@ impl Link {
         }
         if let Some(room) = disk {
             profile.disk_bytes = room;
+        }
+        if let Some(load) = load {
+            profile.availability.load_ns = load;
         }
         if profile.invalid().is_some() {
             return Ok(());
@@ -4570,6 +4590,10 @@ impl Link {
 
     pub fn set_transport_source(&mut self, source: TransportSource) {
         self.transport_source = Some(source);
+    }
+
+    pub fn set_load_source(&mut self, source: LoadSource) {
+        self.load_source = Some(source);
     }
 
     pub fn bytes(&self) -> (u64, u64) {
@@ -5255,6 +5279,9 @@ fn fence_held(
 /// A measured disk figure is re-sent only when it moved by this much or by a sixteenth, so a busy host's
 /// byte-by-byte churn is not a profile message per heartbeat.
 const DISK_REFRESH_MIN_BYTES: u64 = 256 << 20;
+
+/// The host's load is re-sent once it moved by half a core, the least that changes where a job should go.
+const LOAD_REFRESH_NS: u64 = 50_000_000;
 
 fn disk_moved(sent: u64, now: u64) -> bool {
     sent.abs_diff(now) >= DISK_REFRESH_MIN_BYTES.max(sent / 16)
