@@ -89,11 +89,9 @@ impl Lane {
         self.0.waker()
     }
 
-    /// Whether the lane's thread still runs. It ends before a shutdown only by a panic.
+    /// Whether the lane's threads still run.
     pub fn running(&self) -> bool {
-        self.thread
-            .as_ref()
-            .is_some_and(|thread| !thread.is_finished())
+        self.0.running()
     }
 }
 

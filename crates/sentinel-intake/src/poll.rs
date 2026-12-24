@@ -116,7 +116,7 @@ pub struct Notice {
 }
 
 pub struct Poll {
-    _pool: Pool,
+    pool: Pool,
 }
 
 struct Inner {
@@ -164,15 +164,13 @@ impl Poll {
             notice: Box::new(notice),
         };
         Ok(Poll {
-            _pool: Pool::start("sentinel-poll", inner, config.share, pace)?,
+            pool: Pool::start("sentinel-poll", inner, config.share, pace)?,
         })
     }
 
-    /// Whether the lane's thread still runs. It ends before a shutdown only by a panic.
+    /// Whether the lane's threads still run.
     pub fn running(&self) -> bool {
-        self.thread
-            .as_ref()
-            .is_some_and(|thread| !thread.is_finished())
+        self.pool.running()
     }
 }
 
