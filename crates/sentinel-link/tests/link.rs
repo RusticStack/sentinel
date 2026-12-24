@@ -1,7 +1,7 @@
 use std::{
     sync::{
         Arc, Mutex,
-        atomic::{AtomicI64, Ordering},
+        atomic::{AtomicI64, AtomicU64, Ordering},
         mpsc,
     },
     thread,
@@ -1997,6 +1997,94 @@ fn protocol5_acknowledges_the_durable_log_end() {
         Some(dispatch::LogState::Complete)
     );
     process.stop().unwrap();
+}
+
+fn line(seq: u64) -> Frame {
+    Frame {
+        seq,
+        step: 0,
+        stream: Stream::Stdout,
+        bytes: b"line\n".to_vec(),
+    }
+}
+
+#[test]
+fn output_the_controller_has_no_room_for_is_a_declared_gap_and_the_log_still_closes() {
+    use sentinel_store::space::{Admission, Watermarks};
+    let d = deployment();
+    let marks = Watermarks {
+        reserve: 1_000,
+        low: 2_000,
+        high: 4_000,
+        floor: 500,
+    };
+    let free = Arc::new(AtomicU64::new(100));
+    let probe = Arc::clone(&free);
+    d.logs.set_admission(Arc::new(
+        Admission::with_probe(marks, move || Ok(probe.load(Ordering::SeqCst))).unwrap(),
+    ));
+    let p = artifact_session_at(&d, 5);
+    let acked = |through| {
+        p.recorder
+            .log_acks
+            .lock()
+            .unwrap()
+            .contains(&(p.attempt, through))
+    };
+    p.reporter.log(p.attempt, &line(1)).unwrap();
+    eventually("the dropped frame's answer", || acked(1));
+    free.store(1 << 40, Ordering::SeqCst);
+    // The probe's answer is cached for a second.
+    thread::sleep(Duration::from_millis(1_200));
+    p.reporter.log(p.attempt, &line(2)).unwrap();
+    eventually("the stored frame's answer", || acked(2));
+    p.reporter.log_end(p.attempt, 2, &[]).unwrap();
+    eventually("end acknowledged", || {
+        p.recorder.log_ends.lock().unwrap().contains(&p.attempt)
+    });
+    assert!(p.recorder.log_refusals.lock().unwrap().is_empty());
+    let tail = d.logs.tail(p.run, p.job, p.attempt, 0, 10, None).unwrap();
+    assert_eq!(
+        tail.frames.iter().map(|f| f.seq).collect::<Vec<_>>(),
+        vec![2]
+    );
+    assert_eq!(tail.gaps, vec![(1, 1)]);
+    p.process.stop().unwrap();
+}
+
+#[test]
+fn a_damaged_log_does_not_end_the_workers_session() {
+    let d = deployment();
+    let p = artifact_session_at(&d, 5);
+    let dir = d.logs.attempt_dir(p.run, p.job, p.attempt);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("seg-000000"), [7u8; 64]).unwrap();
+
+    p.reporter.log(p.attempt, &line(1)).unwrap();
+    eventually("the frame's answer", || {
+        p.recorder
+            .log_acks
+            .lock()
+            .unwrap()
+            .contains(&(p.attempt, 1))
+    });
+    p.reporter.log_end(p.attempt, 1, &[]).unwrap();
+    eventually("end acknowledged", || {
+        p.recorder.log_ends.lock().unwrap().contains(&p.attempt)
+    });
+    assert_eq!(
+        d.controller().stats().sessions_ended.load(Ordering::SeqCst),
+        0
+    );
+    assert_eq!(
+        d.logs
+            .tail(p.run, p.job, p.attempt, 0, 10, None)
+            .unwrap()
+            .frames
+            .len(),
+        1
+    );
+    p.process.stop().unwrap();
 }
 
 #[test]

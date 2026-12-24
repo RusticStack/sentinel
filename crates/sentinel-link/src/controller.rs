@@ -3451,10 +3451,17 @@ impl SessionHandler for Inner {
                 self.stats.log_frames.fetch_add(1, Ordering::Relaxed);
                 LogVerdict::Acked(through)
             }
+            // Gone for good and declared as a gap: the worker must not send it again, nor fail its job for it.
+            Ok(sentinel_store::logs::Appended::Dropped { through }) => {
+                self.stats.log_refused.fetch_add(1, Ordering::Relaxed);
+                LogVerdict::Stored(through)
+            }
+            // A log no retry can repair refuses that one attempt; answering `Retry` would close the session, and
+            // every other job of the worker with it, each time the frame came back.
             Err(
                 sentinel_store::Error::Conflict
                 | sentinel_store::Error::InvalidInput(_)
-                | sentinel_store::Error::StorageFull,
+                | sentinel_store::Error::Corrupt(_),
             ) => {
                 self.stats.log_refused.fetch_add(1, Ordering::Relaxed);
                 LogVerdict::Refused
@@ -3498,7 +3505,11 @@ impl SessionHandler for Inner {
                 }
                 LogVerdict::Acked(last_seq)
             }
-            Err(sentinel_store::Error::Conflict | sentinel_store::Error::InvalidInput(_)) => {
+            Err(
+                sentinel_store::Error::Conflict
+                | sentinel_store::Error::InvalidInput(_)
+                | sentinel_store::Error::Corrupt(_),
+            ) => {
                 self.stats.log_refused.fetch_add(1, Ordering::Relaxed);
                 LogVerdict::Refused
             }
