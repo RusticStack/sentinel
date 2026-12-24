@@ -919,6 +919,30 @@ fn a_new_time_reseals_compiler_output_and_nothing_else() {
 
 #[cfg(unix)]
 #[test]
+fn a_task_result_with_an_entry_the_store_cannot_hold_is_not_sealed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("cache");
+    let view = tmp.path().join("view");
+    put(&view, "lib.so.1", b"library");
+    std::os::unix::fs::symlink("lib.so.1", view.join("lib.so")).unwrap();
+    let mut scope = test_scope(Trust::Protected);
+    let deps = attached(scope.clone(), vec![target(view.clone())]);
+    let Published::Sealed { skipped, .. } = commit(&root, &deps, 1_000).unwrap() else {
+        panic!("a cache is still useful without its links")
+    };
+    assert_eq!(skipped, 1);
+
+    scope.class = Class::Results;
+    let result = attached(scope, vec![target(view)]);
+    assert_eq!(
+        commit(&root, &result, 1_000).unwrap(),
+        Published::Skipped(SkipReason::Incomplete)
+    );
+    assert!(current_gen(&entry_of(&root, &result)).is_none());
+}
+
+#[cfg(unix)]
+#[test]
 fn a_file_where_a_target_was_a_directory_does_not_break_the_entry() {
     let tmp = tempfile::tempdir().unwrap();
     let scope = test_scope(Trust::PullRequest);

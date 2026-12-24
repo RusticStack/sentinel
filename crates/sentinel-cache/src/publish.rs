@@ -56,6 +56,8 @@ pub enum SkipReason {
     Empty,
     Unchanged,
     Refused,
+    /// A task result with an entry the store cannot hold: serving it would restore less than the run produced.
+    Incomplete,
 }
 
 impl SkipReason {
@@ -66,6 +68,7 @@ impl SkipReason {
             Self::Empty => "empty",
             Self::Unchanged => "unchanged",
             Self::Refused => "refused",
+            Self::Incomplete => "incomplete",
         }
     }
 }
@@ -383,6 +386,10 @@ fn stage(
     for (index, target) in attached.targets.iter().enumerate() {
         plan_target(&mut plan, index, target, deadline, cancel)?;
     }
+    let whole = attached.scope.class == Class::Results;
+    if whole && plan.skipped > 0 {
+        return Ok(Published::Skipped(SkipReason::Incomplete));
+    }
     if plan.planned.is_empty() {
         return Ok(Published::Skipped(SkipReason::Empty));
     }
@@ -407,6 +414,9 @@ fn stage(
         phases,
     )?;
     let sealing = Instant::now();
+    if whole && plan.skipped > 0 {
+        return Ok(Published::Skipped(SkipReason::Incomplete));
+    }
     if entries.is_empty() {
         return Ok(Published::Skipped(SkipReason::Empty));
     }
