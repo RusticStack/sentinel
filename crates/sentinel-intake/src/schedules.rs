@@ -8,8 +8,8 @@
 
 use std::{
     panic::{AssertUnwindSafe, catch_unwind},
-    sync::{Arc, atomic::AtomicBool},
-    time::Duration,
+    sync::{Arc, Mutex, atomic::AtomicBool},
+    time::{Duration, Instant},
 };
 
 use sentinel_core::{RepoId, TenantId, UnixMillis};
@@ -58,6 +58,25 @@ struct Schedules<N> {
     store: Arc<Store>,
     resolver: Arc<Resolver>,
     notice: N,
+    damage: Damage,
+}
+
+/// When a schedule that cannot be claimed was last told of. It stays due, so every pass meets it: the
+/// others keep their cadence and only the notice is spaced out.
+struct Damage {
+    every: Duration,
+    told: Mutex<Option<Instant>>,
+}
+
+impl Damage {
+    fn tell(&self) -> bool {
+        let mut told = self.told.lock().unwrap_or_else(|p| p.into_inner());
+        let due = told.is_none_or(|at| at.elapsed() >= self.every);
+        if due {
+            *told = Some(Instant::now());
+        }
+        due
+    }
 }
 
 impl Lane {
@@ -71,6 +90,10 @@ impl Lane {
             store,
             resolver,
             notice,
+            damage: Damage {
+                every: config.max_backoff,
+                told: Mutex::new(None),
+            },
         };
         let pace = Pace {
             idle: config.idle,
@@ -104,7 +127,7 @@ impl<N: Fn(&Notice) + Send + Sync + 'static> Work for Schedules<N> {
         let items = if free == 0 || !self.store.read(move |c| schedule::any_due(c, now))? {
             Vec::new()
         } else {
-            self.store.writer().write(move |tx| {
+            let (claims, swept) = self.store.writer().write(move |tx| {
                 schedule::claim_where(tx, now, free, |claims, tenant, repo| {
                     let mut busy = busy.clone();
                     for claim in claims {
@@ -112,7 +135,13 @@ impl<N: Fn(&Notice) + Send + Sync + 'static> Work for Schedules<N> {
                     }
                     busy.allows(tenant, repo)
                 })
-            })?
+            })?;
+            if let Some(error) = &swept.error
+                && self.damage.tell()
+            {
+                self.failed(error);
+            }
+            claims
         };
         Ok(Next {
             items,

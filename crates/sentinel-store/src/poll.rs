@@ -1,10 +1,10 @@
 //! The cursor advances in the same transaction as its delivery, so a crash never skips or replays a change.
 
-use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 use sentinel_core::{DeliveryId, RepoId, TenantId, UnixMillis, UserId};
 use sentinel_protocol::source::{self, ref_matches, valid_ref_pattern};
 
-use crate::{Error, Result, intake, registration::Authority, sources};
+use crate::{Error, Result, intake, registration::Authority, sources, sweep};
 
 pub const PROVIDER: &str = "poll";
 pub const MIN_INTERVAL_MS: i64 = 10_000;
@@ -147,70 +147,34 @@ pub fn due_where(
     let mut q = conn.prepare_cached(
         "SELECT repo_id,tenant_id,interval_ms,refs,next_poll_ms,failures,last_error,baseline_ms FROM poll_configs WHERE next_poll_ms<=?1 ORDER BY next_poll_ms",
     )?;
-    let mut rows = q.query([now.0])?;
-    let mut due = Vec::new();
-    while due.len() < limit
-        && let Some(r) = rows.next()?
-    {
-        let config = config_row(&(
-            r.get(0)?,
-            r.get(1)?,
-            r.get(2)?,
-            r.get(3)?,
-            r.get(4)?,
-            r.get(5)?,
-            r.get(6)?,
-            r.get(7)?,
-        ))?;
-        if take(config.tenant, config.repo) {
-            due.push(config);
-        }
-    }
-    Ok(due)
+    sweep::decoded_where(q.query([now.0])?, limit, "poll_configs", |row| {
+        let config = config(row)?;
+        Ok(take(config.tenant, config.repo).then_some(config))
+    })
 }
 
 pub fn of_repo(conn: &Connection, repo: RepoId) -> Result<Option<Config>> {
-    let row: Option<ConfigRow> = conn
-        .prepare_cached(
-            "SELECT repo_id,tenant_id,interval_ms,refs,next_poll_ms,failures,last_error,baseline_ms FROM poll_configs WHERE repo_id=?1",
-        )?
-        .query_row([repo.as_bytes()], |r| {
-            Ok((
-                r.get::<_, [u8; 16]>(0)?,
-                r.get::<_, [u8; 16]>(1)?,
-                r.get::<_, i64>(2)?,
-                r.get::<_, String>(3)?,
-                r.get::<_, i64>(4)?,
-                r.get::<_, i64>(5)?,
-                r.get::<_, Option<String>>(6)?,
-                r.get::<_, Option<i64>>(7)?,
-            ))
-        })
-        .optional()?;
-    row.map(|r| config_row(&r)).transpose()
+    let mut q = conn.prepare_cached(
+        "SELECT repo_id,tenant_id,interval_ms,refs,next_poll_ms,failures,last_error,baseline_ms FROM poll_configs WHERE repo_id=?1",
+    )?;
+    let mut rows = q.query([repo.as_bytes()])?;
+    rows.next()?.map(config).transpose()
 }
 
-type ConfigRow = (
-    [u8; 16],
-    [u8; 16],
-    i64,
-    String,
-    i64,
-    i64,
-    Option<String>,
-    Option<i64>,
-);
-
-fn config_row(row: &ConfigRow) -> Result<Config> {
+fn config(row: &Row<'_>) -> Result<Config> {
+    let refs = row
+        .get_ref(3)?
+        .as_str()
+        .map_err(|_| Error::Corrupt("poll refs"))?;
     Ok(Config {
-        repo: RepoId::from_bytes(row.0).map_err(|_| Error::Corrupt("poll repo"))?,
-        tenant: TenantId::from_bytes(row.1).map_err(|_| Error::Corrupt("poll tenant"))?,
-        interval_ms: row.2,
-        refs: serde_json::from_str(&row.3).map_err(|_| Error::Corrupt("poll refs"))?,
-        next_poll_ms: row.4,
-        failures: row.5,
-        last_error: row.6.clone(),
-        baselined: row.7.is_some(),
+        repo: RepoId::from_bytes(row.get(0)?).map_err(|_| Error::Corrupt("poll repo"))?,
+        tenant: TenantId::from_bytes(row.get(1)?).map_err(|_| Error::Corrupt("poll tenant"))?,
+        interval_ms: row.get(2)?,
+        refs: serde_json::from_str(refs).map_err(|_| Error::Corrupt("poll refs"))?,
+        next_poll_ms: row.get(4)?,
+        failures: row.get(5)?,
+        last_error: row.get(6)?,
+        baselined: row.get::<_, Option<i64>>(7)?.is_some(),
     })
 }
 
@@ -222,10 +186,17 @@ pub fn schedule(
     last_error: Option<&str>,
     now: UnixMillis,
 ) -> Result<()> {
-    tx.execute(
-        "UPDATE poll_configs SET next_poll_ms=?2,failures=?3,last_error=?4,updated_ms=?5 WHERE repo_id=?1",
-        params![repo.as_bytes(), next_poll_ms, failures, last_error, now.0],
-    )?;
+    tx.prepare_cached(
+        "UPDATE poll_configs SET next_poll_ms=?2,failures=?3,last_error=?4,updated_ms=?5
+         WHERE repo_id=?1",
+    )?
+    .execute(params![
+        repo.as_bytes(),
+        next_poll_ms,
+        failures,
+        last_error,
+        now.0
+    ])?;
     Ok(())
 }
 
@@ -376,10 +347,10 @@ pub fn admit(
         ) {
             Ok(intake::Accepted::Fresh(_)) | Ok(intake::Accepted::Duplicate(_)) => {
                 out.deleted += 1;
-                tx.execute(
+                tx.prepare_cached(
                     "DELETE FROM poll_observations WHERE repo_id=?1 AND ref_name=?2",
-                    params![repo.as_bytes(), name],
-                )?;
+                )?
+                .execute(params![repo.as_bytes(), name])?;
             }
             Err(Error::Overloaded) => out.deferred += 1,
             Err(e) => return Err(e),
@@ -422,10 +393,10 @@ fn observe(
     delivery: Option<DeliveryId>,
     now: UnixMillis,
 ) -> Result<()> {
-    tx.execute(
-        "INSERT INTO poll_observations(repo_id,tenant_id,ref_name,oid,peeled,delivery_id,observed_ms) VALUES(?1,?2,?3,?4,?5,?6,?7)
-         ON CONFLICT(repo_id,ref_name) DO UPDATE SET oid=?4,peeled=?5,delivery_id=?6,observed_ms=?7",
-        params![
+    tx.prepare_cached("INSERT INTO poll_observations(
+             repo_id,tenant_id,ref_name,oid,peeled,delivery_id,observed_ms)
+         VALUES(?1,?2,?3,?4,?5,?6,?7)
+         ON CONFLICT(repo_id,ref_name) DO UPDATE SET oid=?4,peeled=?5,delivery_id=?6,observed_ms=?7")?.execute(params![
             repo.as_bytes(),
             tenant.as_bytes(),
             tip.name.as_str(),
@@ -447,10 +418,17 @@ fn audit(
     now: UnixMillis,
 ) -> Result<()> {
     let recorded = actor.map(|a| *a.as_bytes());
-    tx.execute(
-        "INSERT INTO source_audit(tenant_id,repo_id,version,actor,action,at_ms) VALUES(?1,?2,0,?3,?4,?5)",
-        params![tenant.as_bytes(), repo.as_bytes(), recorded, action, now.0],
-    )?;
+    tx.prepare_cached(
+        "INSERT INTO source_audit(tenant_id,repo_id,version,actor,action,at_ms)
+         VALUES(?1,?2,0,?3,?4,?5)",
+    )?
+    .execute(params![
+        tenant.as_bytes(),
+        repo.as_bytes(),
+        recorded,
+        action,
+        now.0
+    ])?;
     Ok(())
 }
 

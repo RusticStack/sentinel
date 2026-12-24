@@ -128,8 +128,9 @@ fn configure(f: &mut Fixture, cron: &str, overlap: Overlap, now: i64) -> Result<
 
 fn claim(f: &mut Fixture, now: i64) -> Vec<Claim> {
     let tx = f.conn.transaction().unwrap();
-    let claims = schedule::claim(&tx, UnixMillis(now), schedule::MAX_PER_PASS).unwrap();
+    let (claims, swept) = schedule::claim(&tx, UnixMillis(now), schedule::MAX_PER_PASS).unwrap();
     tx.commit().unwrap();
+    assert_eq!(swept.failed, 0, "{:?}", swept.error);
     claims
 }
 
@@ -566,6 +567,34 @@ fn finish(f: &mut Fixture, run: RunId, now: i64) {
 }
 
 #[test]
+fn a_damaged_schedule_is_reported_and_the_others_still_fire() {
+    let mut f = fixture();
+    let damaged = f.repo;
+    configure(&mut f, "0 * * * *", Overlap::Skip, HOUR - 1).unwrap();
+    f.repo = RepoId::new();
+    let tx = f.conn.transaction().unwrap();
+    auth::create_repo(&tx, f.admin, f.tenant, f.repo, "second", UnixMillis(1)).unwrap();
+    tx.commit().unwrap();
+    bind(&mut f);
+    configure(&mut f, "0 * * * *", Overlap::Skip, HOUR - 1).unwrap();
+    // The damaged row is due first, so a pass meets it before the good one.
+    f.conn
+        .execute(
+            "UPDATE schedules SET cron = 'never', next_at_ms = next_at_ms - 1 WHERE repo_id = ?1",
+            [damaged.as_bytes()],
+        )
+        .unwrap();
+
+    let tx = f.conn.transaction().unwrap();
+    let (claims, swept) = schedule::claim(&tx, UnixMillis(HOUR), schedule::MAX_PER_PASS).unwrap();
+    tx.commit().unwrap();
+    assert_eq!(claims.len(), 1);
+    assert_eq!((claims[0].schedule.repo, claims[0].at_ms), (f.repo, HOUR));
+    assert_eq!((swept.done, swept.failed), (1, 1));
+    assert_eq!(swept.error.map(|e| e.kind()), Some("corrupt"));
+}
+
+#[test]
 fn an_occurrence_whose_controller_dies_every_time_is_given_up() {
     let mut f = fixture();
     configure(&mut f, "0 0 1 1 *", Overlap::Skip, 0).unwrap();
@@ -607,4 +636,71 @@ fn an_occurrence_waiting_for_another_attempt_gives_way_to_a_newer_one() {
     let first = &occurrences(&f)[0];
     assert_eq!((first.0, first.1), (HOUR, State::Failed as i64));
     assert_eq!(first.3.as_deref(), Some("superseded"));
+}
+
+#[test]
+fn a_filtered_pass_fires_what_it_may_around_a_refused_and_a_damaged_schedule() {
+    let mut f = fixture();
+    let mut repos = vec![f.repo];
+    configure(&mut f, "0 * * * *", Overlap::Skip, HOUR - 1).unwrap();
+    for name in ["second", "third"] {
+        f.repo = RepoId::new();
+        let tx = f.conn.transaction().unwrap();
+        auth::create_repo(&tx, f.admin, f.tenant, f.repo, name, UnixMillis(1)).unwrap();
+        tx.commit().unwrap();
+        bind(&mut f);
+        configure(&mut f, "0 * * * *", Overlap::Skip, HOUR - 1).unwrap();
+        repos.push(f.repo);
+    }
+    let (damaged, refused, good) = (repos[0], repos[1], repos[2]);
+    // Both stand ahead of the good one, and the pass has a single place.
+    for (repo, sql) in [
+        (
+            damaged,
+            "UPDATE schedules SET cron = 'never', next_at_ms = next_at_ms - 2 WHERE repo_id = ?1",
+        ),
+        (
+            refused,
+            "UPDATE schedules SET next_at_ms = next_at_ms - 1 WHERE repo_id = ?1",
+        ),
+    ] {
+        f.conn.execute(sql, [repo.as_bytes()]).unwrap();
+    }
+    let mut pass = |now: i64| {
+        let tx = f.conn.transaction().unwrap();
+        let (claims, swept) =
+            schedule::claim_where(&tx, UnixMillis(now), 1, |_, _, repo| repo != refused).unwrap();
+        tx.commit().unwrap();
+        assert_eq!((swept.done, swept.failed), (1, 1));
+        let claims: Vec<_> = claims
+            .iter()
+            .map(|c| (c.schedule.repo, c.attempt))
+            .collect();
+        claims
+    };
+    assert_eq!(pass(HOUR), [(good, 1)]);
+
+    // The same holds for a claim whose controller died, when one ahead of it cannot be written.
+    f.conn
+        .execute_batch(
+            "CREATE TRIGGER stuck BEFORE UPDATE ON schedule_occurrences WHEN OLD.skipped = 7
+             BEGIN SELECT RAISE(ABORT, 'stuck'); END;",
+        )
+        .unwrap();
+    f.conn
+        .execute(
+            "INSERT INTO schedule_occurrences(schedule_id, at_ms, tenant_id, state, claimed_ms, skipped)
+             SELECT ?1, at_ms, tenant_id, state, claimed_ms - 1, 7 FROM schedule_occurrences
+             WHERE schedule_id = ?2",
+            [damaged.as_bytes(), good.as_bytes()],
+        )
+        .unwrap();
+    let tx = f.conn.transaction().unwrap();
+    let later = UnixMillis(HOUR + schedule::CLAIM_TTL_MS);
+    let (claims, swept) =
+        schedule::claim_where(&tx, later, 1, |_, _, repo| repo != refused).unwrap();
+    tx.commit().unwrap();
+    assert_eq!(claims.len(), 1);
+    assert_eq!((claims[0].schedule.repo, claims[0].attempt), (good, 2));
+    assert_eq!((swept.done, swept.failed), (1, 1));
 }

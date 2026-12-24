@@ -6,7 +6,7 @@ use sentinel_auth::secret::Secret;
 use sentinel_core::{DeliveryId, RepoId, TenantId, UnixMillis, UserId};
 
 use crate::registration::Authority;
-use crate::{Error, Result, sources};
+use crate::{Error, Result, sources, sweep};
 
 pub const MAX_PENDING_PER_REPO: i64 = 1024;
 pub const MAX_ATTEMPTS: u32 = 8;
@@ -912,18 +912,15 @@ pub fn due_where(
            AND (next_attempt_ms IS NULL OR next_attempt_ms <= ?2)
          ORDER BY received_ms, id"
     ))?;
-    let mut rows = stmt.query(params![state.code(), now.0])?;
-    let mut due = Vec::new();
-    while due.len() < limit
-        && let Some(row) = rows.next()?
-    {
+    let rows = stmt.query(params![state.code(), now.0])?;
+    sweep::decoded_where(rows, limit, "webhook_deliveries", |row| {
         let tenant = TenantId::from_bytes(row.get(1)?).map_err(|_| Error::Corrupt("tenant_id"))?;
         let repo = RepoId::from_bytes(row.get(2)?).map_err(|_| Error::Corrupt("repo_id"))?;
-        if take(tenant, repo) {
-            due.push(decode(map_row(row)?)?);
+        if !take(tenant, repo) {
+            return Ok(None);
         }
-    }
-    Ok(due)
+        decode(map_row(row)?).map(Some)
+    })
 }
 
 pub fn any_due(conn: &Connection, state: State, now: UnixMillis) -> Result<bool> {
@@ -1203,37 +1200,23 @@ pub fn resolve_due(
     let due = due(tx, State::Pending, now, limit)?;
     let mut settled = Vec::with_capacity(due.len());
     for delivery in due {
-        tx.execute_batch("SAVEPOINT resolve_one")?;
-        let attempt = validate(tx, &delivery).and_then(|resolution| {
+        let attempt = sweep::isolated(tx, || {
+            let resolution = validate(tx, &delivery)?;
             settle(tx, delivery.id, resolution, now)?;
             Ok(resolution)
-        });
-        match attempt {
-            Ok(resolution) => {
-                tx.execute_batch("RELEASE resolve_one")?;
-                settled.push((delivery.id, resolution));
-            }
-            Err(Error::Sqlite(e)) if !is_row_fault(&e) => return Err(Error::Sqlite(e)),
-            Err(_) => {
-                tx.execute_batch("ROLLBACK TO resolve_one; RELEASE resolve_one")?;
-                let exhausted = Resolution::Failed("resolution_attempts");
-                if retry(tx, delivery.id, now, exhausted)? == Retry::Exhausted {
-                    settled.push((delivery.id, exhausted));
-                }
-            }
+        })?;
+        if let Ok(resolution) = attempt {
+            settled.push((delivery.id, resolution));
+            continue;
+        }
+        let exhausted = Resolution::Failed("resolution_attempts");
+        match sweep::isolated(tx, || retry(tx, delivery.id, now, exhausted))? {
+            Ok(Retry::Exhausted) => settled.push((delivery.id, exhausted)),
+            Ok(Retry::Scheduled { .. }) => {}
+            Err(_) => crate::skipped::note_blob("webhook_deliveries", delivery.id.as_bytes()),
         }
     }
     Ok(settled)
-}
-
-fn is_row_fault(error: &rusqlite::Error) -> bool {
-    match error {
-        rusqlite::Error::SqliteFailure(failure, _) => matches!(
-            failure.code,
-            rusqlite::ErrorCode::ConstraintViolation | rusqlite::ErrorCode::TypeMismatch
-        ),
-        _ => true,
-    }
 }
 
 /// One pipeline of a delivery that is about to run, with everything it needs pinned.

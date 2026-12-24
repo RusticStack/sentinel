@@ -192,6 +192,7 @@ fn claim(f: &Fixture, now: i64) -> Vec<Claim> {
         .writer()
         .write(move |tx| schedule::claim(tx, UnixMillis(now), schedule::MAX_PER_PASS))
         .unwrap()
+        .0
 }
 
 fn resolver(f: &Fixture, fetch: Arc<Pipelines>, lister: Arc<dyn Lister>) -> Resolver {
@@ -452,6 +453,55 @@ fn the_lane_dispatches_a_due_occurrence_and_reports_it() {
     );
 }
 
+#[test]
+fn the_lane_tells_of_a_damaged_schedule_once_and_keeps_firing_the_others() {
+    let f = fixture();
+    configure(&f);
+    let (tenant, damaged) = (f.tenant, RepoId::new());
+    f.store
+        .writer()
+        .write(move |tx| {
+            sentinel_store::jobs::insert_repo(tx, tenant, damaged, "damaged", UnixMillis(1))?;
+            tx.execute_batch("CREATE TEMP TABLE copied AS SELECT * FROM schedules")?;
+            tx.execute(
+                "UPDATE copied SET repo_id = ?1, cron = 'never', next_at_ms = next_at_ms - 1",
+                [damaged.as_bytes()],
+            )?;
+            tx.execute_batch("INSERT INTO schedules SELECT * FROM copied; DROP TABLE copied;")?;
+            Ok(())
+        })
+        .unwrap();
+    let sha = "e".repeat(40);
+    let pipelines = Arc::new(Pipelines(Mutex::new(HashMap::new())));
+    pipelines.set(&sha, "[schedule]");
+    let resolver = Arc::new(resolver(&f, pipelines, Arc::new(Tips(Mutex::new(sha)))));
+    let seen = Arc::new(Mutex::new(Vec::<Notice>::new()));
+    let collector = Arc::clone(&seen);
+    let lane = schedules::Lane::start(
+        Arc::clone(&f.store),
+        resolver,
+        Config {
+            idle: Duration::from_millis(5),
+            ..Config::default()
+        },
+        move |notice| collector.lock().unwrap().push(notice.clone()),
+    );
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while std::time::Instant::now() < deadline && runs(&f).is_empty() {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // Many more passes meet the damaged row, which is still due.
+    std::thread::sleep(Duration::from_millis(300));
+    drop(lane);
+    assert!(!runs(&f).is_empty(), "the good schedule fired");
+    let notices = seen.lock().unwrap();
+    let told = notices
+        .iter()
+        .filter(|n| n.outcome == "claim_failed")
+        .count();
+    assert_eq!(told, 1, "{notices:?}");
+}
+
 /// The remote is down for as long as the test says so.
 struct Outage(std::sync::atomic::AtomicBool, Tips);
 
@@ -508,6 +558,7 @@ fn an_occurrence_outlives_a_short_outage_and_gives_up_after_a_long_one() {
                 .writer()
                 .write(move |tx| schedule::claim(tx, UnixMillis(at), 1))
                 .unwrap()
+                .0
                 .remove(0);
             assert_eq!(claimed.at_ms, A);
         }

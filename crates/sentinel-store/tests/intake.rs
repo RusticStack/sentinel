@@ -1382,3 +1382,46 @@ fn the_controller_records_event_fact_provenance_in_the_transaction_that_creates_
     assert_eq!((facts.name.as_str(), facts.key.as_str()), ("push", "main"));
     assert_eq!(facts.ref_name, REF);
 }
+
+#[test]
+fn a_damaged_delivery_is_passed_over_and_does_not_use_up_the_batch() {
+    let mut f = fixture();
+    let damaged = accept(&mut f, "damaged", REF, SHA_A, SHA_B).id();
+    let healthy = accept(&mut f, "healthy", REF, SHA_B, SHA_C).id();
+    f.conn
+        .execute_batch("PRAGMA ignore_check_constraints=ON; DROP TRIGGER delivery_terms_immutable;")
+        .unwrap();
+    f.conn
+        .execute(
+            "UPDATE webhook_deliveries SET attempts = -1, received_ms = received_ms - 1 WHERE id = ?1",
+            [damaged.as_bytes()],
+        )
+        .unwrap();
+    let before = sentinel_store::skipped::total();
+    let tx = f.conn.transaction().unwrap();
+    let settled = intake::resolve_due(&tx, NOW, 1).unwrap();
+    tx.commit().unwrap();
+    assert_eq!(settled, [(healthy, Resolution::Ready)]);
+    let due = intake::due(&f.conn, State::Ready, NOW, 8).unwrap();
+    assert_eq!(due.iter().map(|d| d.id).collect::<Vec<_>>(), [healthy]);
+    assert!(sentinel_store::skipped::total() > before);
+}
+
+#[test]
+fn a_delivery_that_can_neither_settle_nor_retry_does_not_abort_the_batch() {
+    let mut f = fixture();
+    let stuck = accept(&mut f, "stuck", REF, SHA_A, SHA_B).id();
+    let healthy = accept(&mut f, "healthy", REF, SHA_B, SHA_C).id();
+    f.conn
+        .execute_batch(
+            "CREATE TRIGGER stuck_row BEFORE UPDATE ON webhook_deliveries
+             WHEN OLD.external_id = 'stuck'
+             BEGIN SELECT RAISE(ABORT, 'stuck'); END;",
+        )
+        .unwrap();
+    let tx = f.conn.transaction().unwrap();
+    let settled = intake::resolve_due(&tx, NOW, 10).unwrap();
+    tx.commit().unwrap();
+    assert_eq!(settled, [(healthy, Resolution::Ready)]);
+    assert_eq!(fetch(&f, stuck).state, State::Pending);
+}
