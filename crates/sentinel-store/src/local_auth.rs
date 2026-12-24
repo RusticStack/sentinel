@@ -971,6 +971,7 @@ pub fn provision_credential(
     insert_credential(tx, target, username(login_name)?, phc, now)
 }
 
+/// Only an active person can be made a super admin.
 pub fn set_super_admin(
     tx: &Transaction<'_>,
     authority: Authority,
@@ -980,7 +981,8 @@ pub fn set_super_admin(
 ) -> Result<()> {
     authority.require_privileged(tx)?;
     let changed = tx.execute(
-        "UPDATE users SET super_admin = ?2 WHERE id = ?1 AND kind = 0 AND super_admin != ?2",
+        "UPDATE users SET super_admin = ?2 WHERE id = ?1 AND kind = 0 AND super_admin != ?2
+         AND (?2 = 0 OR active = 1)",
         params![target.as_bytes(), super_admin],
     )?;
     if changed == 0 {
@@ -1002,6 +1004,7 @@ pub fn set_super_admin(
     )
 }
 
+/// Suspends or reactivates an approved account; a pending or rejected one is not found.
 pub fn set_active(
     tx: &Transaction<'_>,
     authority: Authority,
@@ -1011,7 +1014,7 @@ pub fn set_active(
 ) -> Result<()> {
     authority.require_privileged(tx)?;
     let changed = tx.execute(
-        "UPDATE users SET active = ?2 WHERE id = ?1 AND active != ?2",
+        "UPDATE users SET active = ?2 WHERE id = ?1 AND active != ?2 AND status = 1",
         params![target.as_bytes(), active],
     )?;
     if changed == 0 {

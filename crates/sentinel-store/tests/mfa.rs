@@ -443,28 +443,16 @@ fn recovery_codes_are_one_use_and_a_reissue_invalidates_the_old_set() {
 }
 
 #[test]
-fn removing_a_factor_needs_step_up_and_ends_every_session() {
+fn removing_a_factor_host_locally_ends_every_session() {
     let f = fixture();
     let now = at(T0 + 10);
-    let (seed, _codes) = f.enroll(now);
+    f.enroll(now);
     let later = at(T0 + 10 + 2 * Policy::default().step_up_ms);
     assert!(matches!(
-        mfa::disable(&f.store, &f.session(later), Policy::default(), later),
-        Err(Error::StepUpRequired)
+        mfa::disable_host_local(&f.store, UserId::new(), later),
+        Err(Error::NotFound)
     ));
-    let code = f.code_for(&seed, later);
-    assert!(
-        mfa::step_up(
-            &f.store,
-            &f.key,
-            &f.cookie,
-            &f.session(later),
-            Proof::Totp(&code),
-            later
-        )
-        .unwrap()
-    );
-    mfa::disable(&f.store, &f.session(later), Policy::default(), later).unwrap();
+    mfa::disable_host_local(&f.store, f.root, later).unwrap();
     assert!(!f.store.read(|c| mfa::enrolled(c, f.root)).unwrap());
     assert_eq!(
         f.store
@@ -478,32 +466,14 @@ fn removing_a_factor_needs_step_up_and_ends_every_session() {
         Err(Error::NotFound)
     ));
 
-    let issued = f
-        .store
-        .writer()
-        .write({
-            let root = f.root;
-            move |tx| local_auth::issue_session(tx, root, Policy::default(), later)
-        })
-        .unwrap();
-    let f2 = Fixture {
-        cookie: issued.session,
-        ..f
-    };
-    f2.enroll(later);
-    assert!(matches!(
-        mfa::disable_host_local(&f2.store, UserId::new(), later),
-        Err(Error::NotFound)
-    ));
-    mfa::disable_host_local(&f2.store, f2.root, later).unwrap();
-    let record = f2
+    let record = f
         .store
         .read(|c| local_auth::recent_audit(c, 100))
         .unwrap()
         .into_iter()
         .find(|r| r.event == Event::MfaDisabled && r.host_local)
         .expect("host-local removal is audited");
-    assert_eq!(record.subject, Some(f2.root));
+    assert_eq!(record.subject, Some(f.root));
 }
 
 #[test]

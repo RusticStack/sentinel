@@ -42,13 +42,18 @@ Everything above admits people. Admitting *work* onto a machine is a separate de
 
 `users.status` is pending (0), approved (1) or rejected (2), and a database trigger enforces that only an approved account can be `active`. That matters more than it sounds: `active` is the predicate every authorization query in [authorization](authorization.md) already joins on, so a pending account holds no session, no tenant data and no worker access **by construction**, not because each query remembered to ask.
 
-A pending account may *hold* the credential it registered with — otherwise approving it would leave it with no way to sign in — but holding is not using: every authentication path still requires an active account. A rejected account keeps its username and identity claimed, so a rejected applicant cannot simply reapply, and its sessions, API credentials and OAuth grants are revoked in the same transaction as the rejection. Rejection is permanent — a rejected account can be neither approved nor reactivated — so rejecting an account that was already **approved** requires a recent [step-up](step-up.md), exactly like suspending it with `set_active`; refusing a pending application needs platform administration only.
+A pending account may *hold* the credential it registered with — otherwise approving it would leave it with no way to sign in — but holding is not using: every authentication path still requires an active account. A rejected account keeps its username and identity claimed, so a rejected applicant cannot simply reapply, and its sessions, API credentials and OAuth grants are revoked in the same transaction as the rejection. Rejection is permanent — a rejected account can be neither approved nor reactivated — so rejecting an account that was already **approved** requires a recent [step-up](step-up.md), and suspending is the reversible alternative; refusing a pending application needs platform administration only.
 
 ```sh
 sentinel admin account pending --data-dir <PATH>
 sentinel admin account approve --data-dir <PATH> --user alice
 sentinel admin account reject  --data-dir <PATH> --user alice
+sentinel admin account suspend    --data-dir <PATH> --user alice   # ends sessions, API credentials and OAuth grants
+sentinel admin account reactivate --data-dir <PATH> --user alice
+sentinel admin account promote    --data-dir <PATH> --user bob     # platform administrator; demote withdraws it
 ```
+
+Suspension and platform administration change only on the host. The last active platform administrator can be neither suspended nor demoted, so a deployment promotes the second one first.
 
 ## Invitations
 
@@ -162,7 +167,7 @@ Platform administration has two legitimate sources, and the audit trail tells th
 
 Seeing an installation is not trusting it. `record_installation` is trusted intake for webhook handling and is idempotent, because deliveries repeat; the row it writes is **known, unbound and inactive**, resolving to no tenant. Installing the App on GitHub cannot create a tenant or allocate compute.
 
-`bind_installation` is the decision that makes it usable, and requires administration of *that* tenant (or platform administration) plus the deployment's binding policy. An installation already bound elsewhere must be explicitly unbound first, so a repository's owner never changes underneath running work. Unbinding returns it to the known-but-inactive state rather than deleting it.
+`bind_installation` is the decision that makes it usable, and requires administration of *that* tenant (or platform administration) plus the deployment's binding policy. An installation already bound elsewhere must be explicitly unbound first (`sentinel admin source unbind-installation`, host-local), so a repository's owner never changes underneath running work. Unbinding returns it to the known-but-inactive state rather than deleting it.
 
 ## Verification
 

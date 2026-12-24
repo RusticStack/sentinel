@@ -1,4 +1,4 @@
-use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use sentinel_auth::secret::Secret;
 use sentinel_core::{UnixMillis, UserId};
 
@@ -202,38 +202,6 @@ pub fn link(
             Some(&provider),
         )
     })
-}
-
-pub fn unlink(
-    tx: &Transaction<'_>,
-    authority: Authority,
-    user: UserId,
-    provider: &str,
-    now: UnixMillis,
-) -> Result<()> {
-    if authority.actor() != Some(user) {
-        authority
-            .require_platform(tx)
-            .map_err(|_| Error::NotFound)?;
-    }
-    let removed = tx.execute(
-        "DELETE FROM external_identities WHERE user_id = ?1 AND provider = ?2",
-        params![user.as_bytes(), provider],
-    )?;
-    if removed == 0 {
-        return Err(Error::NotFound);
-    }
-    if provider == crate::github_members::PROVIDER {
-        crate::github_members::identity_unlinked(tx, user, now)?;
-    }
-    audit(
-        tx,
-        Event::IdentityUnlinked,
-        authority.actor(),
-        Some(user),
-        authority.host_local(),
-        Some(provider),
-    )
 }
 
 pub fn unlink_host_local(

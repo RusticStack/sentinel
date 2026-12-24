@@ -592,6 +592,14 @@ pub fn run(args: &SourceArgs) -> Result<(), Error> {
                 .map_err(denied)?;
             sentinel::outln!("{}", serde_json::json!({"bound":true}));
         }
+        SourceCommand::UnbindInstallation { installation: i } => {
+            let id = installation(i)?;
+            store
+                .writer()
+                .write(move |tx| registration::unbind_installation_trusted(tx, id, now))
+                .map_err(denied)?;
+            sentinel::outln!("{}", serde_json::json!({"bound":false}));
+        }
         SourceCommand::GithubBacking { tenant: t, off } => {
             let tenant = tenant(t)?;
             let github = !*off;

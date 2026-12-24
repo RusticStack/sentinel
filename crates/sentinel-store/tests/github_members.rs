@@ -1034,21 +1034,7 @@ fn unlinking_github_removes_the_derived_access_and_only_that() {
     .unwrap();
     assert!(f.can_see_tenant(henry));
 
-    f.store
-        .writer()
-        .write(move |tx| {
-            sign_in::unlink(
-                tx,
-                Authority::Credential {
-                    principal: Principal::new(henry, P::ALL, None, None),
-                    stepped_up: true,
-                },
-                henry,
-                "github",
-                at(40),
-            )
-        })
-        .unwrap();
+    sign_in::unlink_host_local(&f.store, henry, "github", at(40)).unwrap();
     assert_eq!(
         f.membership(henry),
         None,
@@ -1318,7 +1304,7 @@ fn releasing_the_installation_returns_the_tenant_to_app_managed_membership() {
     .unwrap();
     f.store
         .writer()
-        .write(move |tx| registration::unbind_installation(tx, admin, installation, at(40)))
+        .write(move |tx| registration::unbind_installation_trusted(tx, installation, at(40)))
         .unwrap();
     assert_eq!(
         f.membership(lena),

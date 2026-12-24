@@ -9,13 +9,10 @@ A session proves who you are. **Step-up** proves you are still there, just now, 
 | Change | Entry point |
 |---|---|
 | Registration / tenant-creation / installation-binding policy | `registration::set_policy` |
-| Granting or revoking super admin | `local_auth::set_super_admin` |
-| Suspending or reactivating an account | `local_auth::set_active` |
 | Rejecting an account that was already approved (permanent: a rejected account can be neither approved nor reactivated) | `registration::reject` |
 | Suspending or reactivating a tenant | `tenancy::suspend`, `tenancy::reactivate` |
 | Linking an external identity to an account | `sign_in::link`, over `POST /identities/github/link` |
-| Provisioning a local password for an existing account | `local_auth::provision_credential` |
-| Removing your own second factor, reissuing recovery codes | `mfa::disable`, `mfa::reissue_recovery_codes`, over `POST /mfa/recovery-codes` |
+| Reissuing recovery codes | `mfa::reissue_recovery_codes`, over `POST /mfa/recovery-codes` |
 | Changing your password, **when a second factor is enrolled** (always with the current password) | `local_auth::change_password`, over `POST /password` |
 | Creating a service account, allowing it a repository **or withdrawing its access (`Permissions::NONE`, an empty `access` list)**, issuing it a grant — from **anyone**, tenant administrators included | `auth::create_service_account`, `oauth::service::allow_repo`, `oauth::service::issue_service_grant` |
 | Creating or revoking an email invitation, or changing a tenant's memberships or repository grants, as a platform administrator who is **not** an administrator of that tenant (also needs a reason) | `auth::set_membership_as`, `auth::remove_membership_as`, `auth::set_repo_grant_as` |
@@ -27,7 +24,9 @@ A session proves who you are. **Step-up** proves you are still there, just now, 
 
 Withdrawing an unspent worker enrollment and reading the enrollment lists, the worker lists and the bootstrap options are routine platform administration. The enrollment page ([web interface](web-ui.md#worker-enrollment)) asks for the step-up when issuing, authorizing a key, or requesting an uninstall, and sends nothing until the proof is confirmed.
 
-Routine administration — approving applications, rejecting a *pending* application, inviting, revoking credentials, binding installations, and a tenant administrator changing their own tenant's members and repository grants short of making another administrator — needs platform (or tenant) administration but not step-up. Rejecting reads the account's status in the same transaction: pending is platform administration, approved needs step-up as `set_active` does, so an unstepped credential cannot permanently do what it cannot do reversibly. `Authority::HostLocal` needs no step-up either: holding the database file is already stronger than any proof a session can offer, and every host-local action is audited as such.
+Routine administration — approving applications, rejecting a *pending* application, inviting, revoking credentials, binding installations, and a tenant administrator changing their own tenant's members and repository grants short of making another administrator — needs platform (or tenant) administration but not step-up. Rejecting reads the account's status in the same transaction: pending is platform administration, approved needs step-up.
+
+Some changes have no API route at all and are made on the controller host: suspending or reactivating an account and granting or revoking super admin (`sentinel admin account suspend|reactivate|promote|demote`), removing a second factor (`sentinel admin mfa disable`), unlinking an identity (`sentinel admin identity unlink`) and releasing a GitHub App installation (`sentinel admin source unbind-installation`). `Authority::HostLocal` needs no step-up either: holding the database file is already stronger than any proof a session can offer, and every host-local action is audited as such.
 
 A session that lacks a fresh stamp gets `Error::StepUpRequired`, distinct from `Forbidden`, so a client can prompt for a code rather than report a denial. **A bearer credential can never step up**: `Authority::credential` is always unstepped, so an API token or OAuth access token — even one carrying `platform-admin` or `tenant-admin` — cannot make any of these changes. Only a session with a recent proof, or the host-local operator, can. A caller without the administration the change needs still gets `Forbidden`, not a prompt, so a non-administrator learns nothing about proof.
 
@@ -65,7 +64,7 @@ A wrong proof returns `false` and an audited `StepUpFailed`, not an error: the c
 
 A TOTP seed is the one credential that must be recoverable to be useful, so it is the one value not stored as a digest. It is sealed with XChaCha20-Poly1305 (RustCrypto) under a 32-byte key that lives **outside the database** — `master.key`, created owner-only by `sentinel admin key create`, which refuses to overwrite. The associated data binds each ciphertext to its account, so a row copied onto another account cannot be opened. A stolen `metadata.sqlite` yields no seed and no ability to mint codes; losing the key loses every sealed value, which is the operator's trade to make and the command says so.
 
-Enrollment is two steps: `begin_enrollment` writes an unconfirmed seed, audits `mfa-enrollment-started` (event 75) without seed or URI detail, and returns the `otpauth://` URI once; a conflicting start writes no audit row. `confirm_enrollment` requires a code from the app, issues the recovery codes once, and stamps the session. Until confirmed, nothing about authentication changes — an abandoned enrollment cannot lock anybody out. A confirmed factor cannot be quietly re-enrolled by a live session; replacing it means `disable` under step-up, which also revokes every session of the account so no stepped-up window outlives the factor.
+Enrollment is two steps: `begin_enrollment` writes an unconfirmed seed, audits `mfa-enrollment-started` (event 75) without seed or URI detail, and returns the `otpauth://` URI once; a conflicting start writes no audit row. `confirm_enrollment` requires a code from the app, issues the recovery codes once, and stamps the session. Until confirmed, nothing about authentication changes — an abandoned enrollment cannot lock anybody out. A confirmed factor cannot be quietly re-enrolled by a live session; replacing it means removing it on the host (`sentinel admin mfa disable`), which also revokes every session of the account so no stepped-up window outlives the factor.
 
 ### Enrolling a second factor
 

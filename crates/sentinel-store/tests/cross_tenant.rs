@@ -435,11 +435,6 @@ fn unbound_installations_and_pending_accounts_hold_nothing_anywhere() {
             move |tx| registration::bind_installation(tx, dev, installation, acme, T)
         })
         .unwrap();
-    let refused = w.store.writer().write({
-        let sam = principal(w.sam);
-        move |tx| registration::unbind_installation(tx, sam, installation, T)
-    });
-    assert!(matches!(refused, Err(Error::NotFound)));
 }
 
 #[test]

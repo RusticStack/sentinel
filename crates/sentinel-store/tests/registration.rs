@@ -688,7 +688,7 @@ fn an_installation_is_known_but_inactive_until_an_authorized_binding_exists() {
     assert!(matches!(refused, Err(Error::Conflict)));
     f.store
         .writer()
-        .write(move |tx| registration::unbind_installation(tx, admin, installation, at(25)))
+        .write(move |tx| registration::unbind_installation_trusted(tx, installation, at(25)))
         .unwrap();
     assert_eq!(
         f.store
@@ -739,7 +739,7 @@ fn binding_requires_administering_that_tenant_and_the_policy_to_allow_it() {
         .unwrap();
     f.store
         .writer()
-        .write(move |tx| registration::unbind_installation(tx, theirs, installation, at(23)))
+        .write(move |tx| registration::unbind_installation_trusted(tx, installation, at(23)))
         .unwrap();
 
     let policy = DeploymentPolicy {

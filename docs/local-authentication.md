@@ -64,7 +64,7 @@ Opaque 256-bit secrets from the OS CSPRNG, stored only as their BLAKE3 digest. A
 - With a **second factor enrolled**, a fresh [step-up](step-up.md) is also required, asked for (`details.step_up`) before the password is judged: the password alone is the weaker proof.
 - On success the hash is replaced only if it is still the one that was verified (a concurrent change is `conflict`), the login lockout is cleared, and **every** session and OAuth grant of the account is revoked in the same transaction — this session included. The response clears the cookie; the person signs in again with the new password. API credentials do not depend on the password and stay live. `password-changed` is audited.
 - The request draws on the sign-in admission budget before any hash. A new password outside 12–256 bytes, or only spacing, is `invalid_request`.
-- Setting a first password for a GitHub-only account is `provision_credential`, a step-up change, not this route. Host-locally, `sentinel admin recover` is the password change: it resets the password, clears both lockouts and revokes sessions and grants.
+- A GitHub-only account has no password and this route does not give it one. Host-locally, `sentinel admin recover` is the password change: it resets the password, clears both lockouts and revokes sessions and grants.
 
 ## Recovery and the last super admin
 
@@ -72,7 +72,7 @@ Opaque 256-bit secrets from the OS CSPRNG, stored only as their BLAKE3 digest. A
 
 `auth_audit` is append-only: updates and deletes are refused by trigger, as are updates and deletes of the bootstrap latch. Records carry the event, actor, subject, host-local flag and at most 128 bytes of bounded detail (a login name) — never a password, hash, digest or cookie value. Successful MFA enrollment starts use stable event 75 `mfa-enrollment-started`, with the browser user as actor and subject or no actor and `host_local` for operator enrollment; the seed and provisioning URI are never recorded, and conflicts are unaudited.
 
-The deployment must keep one reachable super admin. `set_super_admin` and `set_active` take an `Authority`, require platform administration with a recent [step-up](step-up.md), and audit the change, and database triggers refuse any update or delete that would empty the active super-admin set — including a raw controller statement or a repair script. Demotion and suspension revoke the account's sessions in the same transaction, and suspension revokes its [API credentials](api-credentials.md) too.
+The deployment must keep one reachable super admin. Super admin is granted and withdrawn, and accounts are suspended, on the host with `sentinel admin account promote|demote|suspend|reactivate` ([admission](admission.md#pending-approved-rejected)); each change is audited, and database triggers refuse any update or delete that would empty the active super-admin set — including a raw controller statement or a repair script. Demotion and suspension revoke the account's sessions in the same transaction, and suspension revokes its [API credentials](api-credentials.md) too.
 
 ## Cost
 

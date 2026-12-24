@@ -1165,41 +1165,25 @@ pub fn bind_installation(
     )
 }
 
-pub fn unbind_installation(
+/// Host-local: returns the installation to known but unbound, so another tenant can bind it.
+pub fn unbind_installation_trusted(
     tx: &Transaction<'_>,
-    principal: Principal,
     installation: InstallationId,
     now: UnixMillis,
 ) -> Result<()> {
-    let _ = now;
     let tenant: Option<[u8; 16]> = tx
         .prepare_cached("SELECT tenant_id FROM installations WHERE id = ?1")?
         .query_row([installation.as_bytes()], |r| r.get(0))
         .optional()?
         .ok_or(Error::NotFound)?;
-    let tenant = tenant.ok_or(Error::NotFound)?;
-    if crate::auth::require_platform_admin(tx, principal).is_err() {
-        let tenant = TenantId::from_bytes(tenant).map_err(|_| Error::Corrupt("tenant_id"))?;
-        crate::auth::require_tenant_admin(tx, principal, tenant).map_err(|_| Error::NotFound)?;
-    }
+    let tenant = TenantId::from_bytes(tenant.ok_or(Error::NotFound)?)
+        .map_err(|_| Error::Corrupt("tenant_id"))?;
     tx.execute(
         "UPDATE installations SET tenant_id = NULL, bound_by = NULL, bound_ms = NULL WHERE id = ?1",
         [installation.as_bytes()],
     )?;
-    crate::github_members::installation_released(
-        tx,
-        TenantId::from_bytes(tenant).map_err(|_| Error::Corrupt("tenant_id"))?,
-        Some(principal.user),
-        now,
-    )?;
-    audit(
-        tx,
-        Event::InstallationUnbound,
-        Some(principal.user),
-        None,
-        false,
-        None,
-    )
+    crate::github_members::installation_released(tx, tenant, None, now)?;
+    audit(tx, Event::InstallationUnbound, None, None, true, None)
 }
 
 #[derive(Debug, PartialEq, Eq)]
