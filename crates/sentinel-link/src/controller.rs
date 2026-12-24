@@ -3025,7 +3025,19 @@ impl Inner {
                 request.protocol,
             ) {
                 Ok(spec) => {
-                    let _ = send_resolved(&request.sender, attempt, request.protocol, Some(spec));
+                    // What cannot be put on the wire never will be: the worker is told so at once, or it would ask
+                    // again until it hands the attempt back, and the job would be placed over and over.
+                    if let Err(Error::Protocol(what)) =
+                        send_resolved(&request.sender, attempt, request.protocol, Some(spec))
+                    {
+                        tracing::warn!(
+                            event = "spec_not_sent",
+                            attempt = %attempt,
+                            reason = what,
+                            "the job's specification does not fit the worker link"
+                        );
+                        Self::no_spec(request);
+                    }
                     return;
                 }
                 Err(SpecFault::Refused) => {
@@ -4803,7 +4815,7 @@ fn send_resolved(
     )>,
 ) -> Result<()> {
     use session::ServerMessage;
-    let Some((context, bytes, delivery)) = spec.filter(|(context, b, delivery)| {
+    let Some((mut context, bytes, delivery)) = spec.filter(|(context, b, delivery)| {
         protocol >= 3
             && b.len() <= session::MAX_SPEC_BYTES
             && (delivery.is_none() || protocol >= 10)
@@ -4814,7 +4826,7 @@ fn send_resolved(
             attempt: *attempt.as_bytes(),
         });
     };
-    sender.send(&session::context_message(protocol, &context, attempt))?;
+    session::send_context(sender, protocol, &mut context, attempt)?;
     if let Some(access) = context.source {
         sender.send(&ServerMessage::Source {
             attempt: *attempt.as_bytes(),

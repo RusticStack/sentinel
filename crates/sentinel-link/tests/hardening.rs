@@ -1,5 +1,5 @@
 use std::{
-    io::Write,
+    io::{Read, Write},
     net::TcpStream,
     sync::{
         Arc, Mutex,
@@ -11,7 +11,7 @@ use std::{
 
 use sentinel_auth::secret::Secret;
 use sentinel_core::{
-    AttemptId, Event, Fence, PoolId, RepoId, TenantId, UnixMillis, UserId, WorkerId,
+    AttemptId, Event, Fence, JobId, PoolId, RepoId, RunId, TenantId, UnixMillis, UserId, WorkerId,
     auth::{Namespace, Permissions as P, Principal},
 };
 use sentinel_link::{
@@ -19,11 +19,12 @@ use sentinel_link::{
     controller::Controller,
     identity::Identity,
     session::{
-        self, Accepted, Admission, Admitted, Beat, Capacity, Executor, JobContext, LogVerdict,
-        Offer, Rejection, Reporter, SessionHandler,
+        self, Accepted, Admission, Admitted, Beat, Capacity, Executor, HandoffError, HandoffPlan,
+        HandoffSink, JobContext, LogVerdict, Offer, Rejection, Reporter, SessionHandler,
     },
     tls, worker,
 };
+use sentinel_protocol::handoff::{Entry, Refusal};
 use sentinel_protocol::logs::{Frame, Stream};
 use sentinel_protocol::negotiate::{
     Arch, Capabilities, Hello, Negotiated, Profile, ProtocolVersion, negotiate,
@@ -69,7 +70,12 @@ struct Scripted {
     syncs: AtomicU64,
     sync_fails: AtomicBool,
     sync_ms: AtomicU64,
+    spec: Mutex<Option<JobContext>>,
+    /// What every handoff asked for is made of.
+    handoff: Mutex<Option<HandoffSource>>,
 }
+
+type HandoffSource = (Entry, Arc<dyn Fn() -> Box<dyn Read + Send> + Send + Sync>);
 
 impl SessionHandler for Scripted {
     fn ping(&self, _: WorkerId, _: &[AttemptId]) -> sentinel_link::Result<Beat> {
@@ -83,7 +89,22 @@ impl SessionHandler for Scripted {
     fn declined(&self, _: WorkerId, _: AttemptId, _: Fence) {}
     fn reported(&self, _: WorkerId, _: AttemptId, _: Fence, _: Event, _: Option<Vec<u8>>) {}
     fn spec(&self, _: WorkerId, _: AttemptId) -> Option<(JobContext, Vec<u8>)> {
-        None
+        let context = self.spec.lock().unwrap().clone()?;
+        Some((context, b"spec".to_vec()))
+    }
+    fn handoff_need(
+        &self,
+        _: WorkerId,
+        _: AttemptId,
+        _: &str,
+        _: &str,
+    ) -> Result<HandoffPlan, Refusal> {
+        let (entry, open) = self.handoff.lock().unwrap().clone().unwrap();
+        Ok(HandoffPlan {
+            bytes: entry.len,
+            entries: vec![entry],
+            open: Box::new(move |_| Ok(open())),
+        })
     }
     fn log(&self, _: WorkerId, _: AttemptId, frame: Frame) -> LogVerdict {
         self.logs.fetch_add(1, Ordering::SeqCst);
@@ -140,6 +161,7 @@ impl Admission for ScriptedAdmission {
 
 #[derive(Default)]
 struct Quiet {
+    specs: Mutex<Vec<JobContext>>,
     reporter: Mutex<Option<Reporter>>,
     refused: AtomicU64,
     acked: AtomicU64,
@@ -161,7 +183,9 @@ impl Executor for Quiet {
     fn detached(&self) {
         self.reporter.lock().unwrap().take();
     }
-    fn spec(&self, _: AttemptId, _: JobContext, _: Vec<u8>) {}
+    fn spec(&self, _: AttemptId, context: JobContext, _: Vec<u8>) {
+        self.specs.lock().unwrap().push(context);
+    }
     fn no_spec(&self, _: AttemptId) {}
     fn log_acked(&self, _: AttemptId, through: u64) {
         self.acked.fetch_max(through, Ordering::SeqCst);
@@ -203,7 +227,11 @@ fn stand_in(
                     control.sender().close();
                 }
                 Ok(Accepted::Bulk(mut bulk)) => {
-                    let _ = bulk.serve(&*handler, 7, &|| alive.load(Ordering::SeqCst));
+                    let _ = bulk.serve(
+                        &*handler,
+                        sentinel_protocol::negotiate::SUPPORTED_MAX.0,
+                        &|| alive.load(Ordering::SeqCst),
+                    );
                     ended.fetch_add(1, Ordering::SeqCst);
                 }
                 Err(_) => {}
@@ -211,6 +239,295 @@ fn stand_in(
         }
     });
     (addr, fingerprint, bulk_ended)
+}
+
+struct StopOnDrop<'a>(&'a AtomicBool);
+
+impl Drop for StopOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+/// Runs `body` beside a live session of the current protocol; it gets the session's reporter, its executor and
+/// the sender of its bulk connection.
+fn with_session(handler: Arc<Scripted>, body: impl FnOnce(&Reporter, &Quiet, &session::Sender)) {
+    let (addr, fingerprint, _) = stand_in(
+        Arc::new(ScriptedAdmission {
+            answers: Mutex::new(Vec::new()),
+            asked: AtomicUsize::new(0),
+        }),
+        handler,
+        Arc::new(AtomicBool::new(true)),
+    );
+    let mut link = session::connect(
+        addr,
+        tls::client_config(Identity::generate("w").unwrap(), fingerprint).unwrap(),
+        WorkerId::new(),
+        "w",
+        hello(sentinel_protocol::negotiate::SUPPORTED_MAX.0),
+        None,
+        capacity(),
+    )
+    .unwrap();
+    let mut bulk = link.bulk_dialer().unwrap().open().unwrap();
+    let carrier = bulk.sender();
+    let executor = Quiet::default();
+    let stop = AtomicBool::new(false);
+    thread::scope(|scope| {
+        let _stop = StopOnDrop(&stop);
+        scope.spawn(|| link.run(&executor, || stop.load(Ordering::SeqCst)));
+        scope.spawn(|| bulk.run(&executor, || stop.load(Ordering::SeqCst)));
+        eventually("the session's reporter", Duration::from_secs(5), || {
+            executor.reporter.lock().unwrap().is_some()
+        });
+        let reporter = executor.reporter.lock().unwrap().clone().unwrap();
+        body(&reporter, &executor, &carrier);
+    });
+}
+
+/// Counts what it is given, and fails at the first body when told to.
+#[derive(Default)]
+struct Sunk {
+    entries: Arc<AtomicUsize>,
+    bytes: u64,
+    refuse: bool,
+    /// How long the first body takes to write.
+    pause: Duration,
+}
+
+impl HandoffSink for Sunk {
+    fn begin(&mut self, _: u32, _: u64) -> bool {
+        true
+    }
+    fn entry(&mut self, _: &Entry) -> bool {
+        self.entries.fetch_add(1, Ordering::SeqCst);
+        true
+    }
+    fn body(&mut self, _: u32, bytes: &[u8]) -> bool {
+        if self.bytes == 0 {
+            thread::sleep(self.pause);
+        }
+        self.bytes += bytes.len() as u64;
+        !self.refuse
+    }
+    fn end(&mut self) -> bool {
+        true
+    }
+}
+
+fn entry_of(len: u64) -> Entry {
+    Entry {
+        path: "app".into(),
+        digest: [0; 32],
+        len,
+        mode: 0o644,
+    }
+}
+
+fn soon() -> Instant {
+    Instant::now() + Duration::from_secs(20)
+}
+
+/// Reads as zeros, counting what was read.
+struct Counted(Arc<AtomicU64>);
+
+impl Read for Counted {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.0.fetch_add(buf.len() as u64, Ordering::SeqCst);
+        buf.fill(0);
+        Ok(buf.len())
+    }
+}
+
+#[test]
+fn a_handoff_its_worker_gave_up_stops_at_the_controller() {
+    let read = Arc::new(AtomicU64::new(0));
+    let counted = Arc::clone(&read);
+    let handler = Arc::new(Scripted {
+        handoff: Mutex::new(Some((
+            entry_of(256 << 20),
+            Arc::new(move || Box::new(Counted(Arc::clone(&counted)))),
+        ))),
+        ..Scripted::default()
+    });
+    with_session(handler, |reporter, _, _| {
+        let attempt = AttemptId::new();
+        let mut sink = Sunk {
+            refuse: true,
+            ..Sunk::default()
+        };
+        assert_eq!(
+            reporter.fetch_handoff(attempt, "build", "dist", soon(), &mut sink),
+            Err(HandoffError::Sink)
+        );
+        // What was granted before is still read; then nothing is.
+        thread::sleep(Duration::from_millis(500));
+        let read_so_far = read.load(Ordering::SeqCst);
+        thread::sleep(Duration::from_millis(500));
+        assert_eq!(read.load(Ordering::SeqCst), read_so_far);
+    });
+}
+
+/// The controller reads faster than the workspace is written: the stream waits for the disk and is not cut off.
+#[test]
+fn a_handoff_waits_for_a_slow_workspace() {
+    const BYTES: u64 = 32 << 20;
+    let handler = Arc::new(Scripted {
+        handoff: Mutex::new(Some((
+            entry_of(BYTES),
+            Arc::new(|| Box::new(Counted(Arc::default()))),
+        ))),
+        ..Scripted::default()
+    });
+    with_session(handler, |reporter, _, _| {
+        let mut sink = Sunk {
+            pause: Duration::from_millis(500),
+            ..Sunk::default()
+        };
+        assert_eq!(
+            reporter.fetch_handoff(AttemptId::new(), "build", "dist", soon(), &mut sink),
+            Ok(())
+        );
+        assert_eq!(sink.bytes, BYTES);
+    });
+}
+
+#[test]
+fn a_handoff_ends_with_the_connection_it_was_asked_for_on() {
+    struct Stalled;
+    impl Read for Stalled {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            thread::sleep(Duration::from_secs(30));
+            Ok(0)
+        }
+    }
+    let handler = Arc::new(Scripted {
+        handoff: Mutex::new(Some((entry_of(4), Arc::new(|| Box::new(Stalled))))),
+        ..Scripted::default()
+    });
+    with_session(handler, |reporter, _, carrier| {
+        let mut sink = Sunk::default();
+        let begun = Arc::clone(&sink.entries);
+        thread::scope(|scope| {
+            let fetch = scope.spawn(|| {
+                reporter.fetch_handoff(AttemptId::new(), "build", "dist", soon(), &mut sink)
+            });
+            eventually("the stream", Duration::from_secs(5), || {
+                begun.load(Ordering::SeqCst) == 1
+            });
+            let lost = Instant::now();
+            carrier.close();
+            assert_eq!(fetch.join().unwrap(), Err(HandoffError::Aborted));
+            assert!(
+                lost.elapsed() < Duration::from_secs(5),
+                "{:?}",
+                lost.elapsed()
+            );
+        });
+    });
+}
+
+#[test]
+fn many_handoffs_share_a_bounded_number_of_streams_and_all_arrive() {
+    const JOBS: usize = 40;
+    struct Slow(Arc<AtomicUsize>);
+    impl Read for Slow {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            thread::sleep(Duration::from_millis(20));
+            buf.fill(1);
+            Ok(buf.len())
+        }
+    }
+    impl Drop for Slow {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+    let (open, most) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let (gauge, peak) = (Arc::clone(&open), Arc::clone(&most));
+    let handler = Arc::new(Scripted {
+        handoff: Mutex::new(Some((
+            entry_of(100_000),
+            Arc::new(move || {
+                let now = gauge.fetch_add(1, Ordering::SeqCst) + 1;
+                peak.fetch_max(now, Ordering::SeqCst);
+                Box::new(Slow(Arc::clone(&gauge)))
+            }),
+        ))),
+        ..Scripted::default()
+    });
+    with_session(handler, |reporter, _, _| {
+        thread::scope(|scope| {
+            for _ in 0..JOBS {
+                scope.spawn(|| {
+                    let mut sink = Sunk::default();
+                    assert_eq!(
+                        reporter.fetch_handoff(
+                            AttemptId::new(),
+                            "build",
+                            "dist",
+                            soon(),
+                            &mut sink
+                        ),
+                        Ok(())
+                    );
+                    assert_eq!(sink.bytes, 100_000);
+                });
+            }
+        });
+    });
+    let most = most.load(Ordering::SeqCst);
+    assert!(most <= 8, "{most} streams at once");
+}
+
+/// The most a job may depend on: 32 jobs, each with every output it may declare, each as long as it may be.
+#[test]
+fn a_context_reaches_the_worker_whatever_its_dependencies_declared() {
+    use sentinel_protocol::summary::{MAX_OUTPUT_RECORD_BYTES, MAX_OUTPUT_RECORDS};
+    let mut outputs = Vec::new();
+    for job in 0..32 {
+        for name in 0..MAX_OUTPUT_RECORDS {
+            let (job, name) = (format!("job-{job}"), format!("name-{name}"));
+            let value = "v".repeat(MAX_OUTPUT_RECORD_BYTES - job.len() - name.len());
+            outputs.push((job, name, value));
+        }
+    }
+    let context = JobContext {
+        source: None,
+        source_valid_until: None,
+        checkouts: Vec::new(),
+        run: RunId::new(),
+        repo: RepoId::new(),
+        repo_name: "app".into(),
+        job: JobId::new(),
+        job_name: "fan-in".into(),
+        sha: "0".repeat(40),
+        event: session::EventContext {
+            name: "push".into(),
+            ref_name: "refs/heads/main".into(),
+            base_ref: None,
+            pr_number: None,
+            key: "main".into(),
+        },
+        cancelled: false,
+        needs: Vec::new(),
+        tenant: Some(TenantId::new()),
+        trust: sentinel_protocol::cache::Trust::Protected,
+        outputs,
+        reuse_fresh: true,
+    };
+    let handler = Arc::new(Scripted {
+        spec: Mutex::new(Some(context.clone())),
+        ..Scripted::default()
+    });
+    with_session(handler, |reporter, executor, _| {
+        reporter.need_spec(AttemptId::new()).unwrap();
+        eventually("the spec", Duration::from_secs(5), || {
+            !executor.specs.lock().unwrap().is_empty()
+        });
+        assert_eq!(*executor.specs.lock().unwrap(), [context]);
+    });
 }
 
 #[test]

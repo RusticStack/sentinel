@@ -1,10 +1,10 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     io::{Read, Write},
     net::{Shutdown, SocketAddr, TcpListener, TcpStream},
     path::PathBuf,
     sync::{
-        Arc, Mutex, MutexGuard,
+        Arc, Condvar, Mutex, MutexGuard,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         mpsc::{self, Receiver as Channel, RecvTimeoutError},
     },
@@ -30,9 +30,10 @@ use sentinel_protocol::{
     },
     logs::{Frame, MAX_GAPS, Stream},
     negotiate::{
-        ACTIONS_MIN, CACHE_CANCEL_MIN, CANCEL_PUSH_MIN, DIGEST_AT_END_MIN, DIGEST_FIRST_MIN, Hello,
-        MAX_CANCEL_PUSH, MAX_PREFETCH_IMAGES, MAX_PREFETCH_REFERENCE_BYTES, Negotiated,
-        PREFETCH_MIN, PROFILE_MIN, Profile, RUNNER_MIN, Rejected,
+        ACTIONS_MIN, CACHE_CANCEL_MIN, CANCEL_PUSH_MIN, CONTEXT_OUTPUTS_MIN, DIGEST_AT_END_MIN,
+        DIGEST_FIRST_MIN, HANDOFF_CREDIT_MIN, Hello, MAX_CANCEL_PUSH, MAX_PREFETCH_IMAGES,
+        MAX_PREFETCH_REFERENCE_BYTES, Negotiated, PREFETCH_MIN, PROFILE_MIN, Profile, RUNNER_MIN,
+        Rejected,
     },
     summary::MAX_SUMMARY_BYTES,
 };
@@ -220,6 +221,12 @@ pub enum ClientMessage {
     /// bytes belong to stands at its hard threshold.
     ActionsCache {
         repos: Vec<([u8; 16], u64)>,
+    },
+    /// Protocol 20, appended last so every earlier variant keeps its index: how many more frames of the attempt's
+    /// handoff the worker has room for, beyond `HANDOFF_WINDOW` at the start. Zero ends the stream.
+    HandoffCredit {
+        attempt: [u8; 16],
+        frames: u32,
     },
 }
 
@@ -482,6 +489,12 @@ pub enum ServerMessage {
     /// refused, and the worker answers a later `ActionsCache` report with the bytes it now holds.
     ActionsEvict {
         repos: Vec<[u8; 16]>,
+    },
+    /// Protocol 20, appended last so every earlier variant keeps its index: some of the outputs that belong to the
+    /// context sent just before, by producing job and name.
+    ContextOutputs {
+        attempt: [u8; 16],
+        outputs: Vec<(String, String, String)>,
     },
 }
 
@@ -997,6 +1010,41 @@ pub(crate) fn context_message(
         ServerMessage::Context(context.to_wire(attempt))
     }
 }
+
+/// Sends a job's context, its outputs in as many frames as they need: a job that depends on many others can be owed
+/// more of them than one frame holds.
+pub(crate) fn send_context(
+    sender: &Sender,
+    protocol: u16,
+    context: &mut JobContext,
+    attempt: AttemptId,
+) -> Result<()> {
+    let outputs = if protocol >= CONTEXT_OUTPUTS_MIN.0 {
+        std::mem::take(&mut context.outputs)
+    } else {
+        Vec::new()
+    };
+    sender.send(&context_message(protocol, context, attempt))?;
+    let mut outputs = outputs.into_iter().peekable();
+    while outputs.peek().is_some() {
+        let mut batch = Vec::new();
+        let mut bytes = 0;
+        while let Some(output) = outputs.next_if(|(job, name, value)| {
+            bytes += job.len() + name.len() + value.len() + OUTPUT_FRAMING_BYTES;
+            batch.is_empty() || bytes <= SPEC_CHUNK_BYTES
+        }) {
+            batch.push(output);
+        }
+        sender.send(&ServerMessage::ContextOutputs {
+            attempt: *attempt.as_bytes(),
+            outputs: batch,
+        })?;
+    }
+    Ok(())
+}
+
+/// What the encoding adds to one output: a length before each of its three strings.
+const OUTPUT_FRAMING_BYTES: usize = 9;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Offer {
@@ -1781,67 +1829,115 @@ enum CacheAnswer {
     Refused(Refused),
 }
 
-impl CacheAnswer {
+/// One frame of a transfer the controller answers a worker with.
+trait Answer {
+    /// The transfer's last frame.
+    fn terminal(&self) -> bool;
+}
+
+impl Answer for CacheAnswer {
     fn terminal(&self) -> bool {
         matches!(self, Self::End | Self::Refused(_))
     }
 }
 
+impl Answer for sentinel_protocol::handoff::Part {
+    fn terminal(&self) -> bool {
+        matches!(self, Self::End { .. } | Self::Refused(_))
+    }
+}
+
 const ANSWER_QUEUE: usize = 64;
 
-enum Slot {
-    Live(mpsc::SyncSender<CacheAnswer>),
-    Draining,
+/// The transfers in flight, one per attempt, each on the connection it was asked for on.
+struct Router<A>(Mutex<Transfers<A>>);
+
+struct Transfers<A> {
+    waiting: HashMap<AttemptId, Transfer<A>>,
+    next: u64,
 }
 
-#[derive(Default)]
-pub struct CacheRouter {
-    waiting: Mutex<HashMap<AttemptId, Slot>>,
+struct Transfer<A> {
+    id: u64,
+    via: Sender,
+    /// Gone once the caller has left or fallen behind. The entry stays until the transfer's last frame, so none of
+    /// its frames reaches the attempt's next transfer.
+    answers: Option<mpsc::SyncSender<A>>,
 }
 
-impl CacheRouter {
-    fn register(&self, attempt: AttemptId) -> std::result::Result<Channel<CacheAnswer>, Refusal> {
-        let (tx, rx) = mpsc::sync_channel(ANSWER_QUEUE);
-        let mut waiting = self.waiting.lock().unwrap_or_else(|p| p.into_inner());
-        if waiting.contains_key(&attempt) {
-            return Err(Refusal::Busy);
-        }
-        waiting.insert(attempt, Slot::Live(tx));
-        Ok(rx)
+impl<A> Default for Router<A> {
+    fn default() -> Self {
+        Self(Mutex::new(Transfers {
+            waiting: HashMap::new(),
+            next: 0,
+        }))
+    }
+}
+
+impl<A: Answer> Router<A> {
+    fn transfers(&self) -> MutexGuard<'_, Transfers<A>> {
+        self.0.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    fn finish(&self, attempt: AttemptId, terminal: bool) {
-        let mut waiting = self.waiting.lock().unwrap_or_else(|p| p.into_inner());
-        if terminal {
-            waiting.remove(&attempt);
-        } else if let Some(slot) = waiting.get_mut(&attempt) {
-            *slot = Slot::Draining;
+    /// `None` while an earlier transfer of the attempt is still in flight.
+    fn register(
+        &self,
+        attempt: AttemptId,
+        via: &Sender,
+        depth: usize,
+    ) -> Option<(u64, Channel<A>)> {
+        let mut transfers = self.transfers();
+        if transfers.waiting.contains_key(&attempt) {
+            return None;
         }
-    }
-
-    fn route(&self, attempt: AttemptId, answer: CacheAnswer) {
-        let mut waiting = self.waiting.lock().unwrap_or_else(|p| p.into_inner());
-        let terminal = answer.terminal();
-        let drop_slot = match waiting.get_mut(&attempt) {
-            None => false,
-            Some(Slot::Draining) => terminal,
-            Some(Slot::Live(tx)) => match tx.try_send(answer) {
-                Ok(()) => false,
-                Err(mpsc::TrySendError::Full(_)) => {
-                    waiting.insert(attempt, Slot::Draining);
-                    false
-                }
-                Err(mpsc::TrySendError::Disconnected(_)) => {
-                    if !terminal {
-                        waiting.insert(attempt, Slot::Draining);
-                    }
-                    terminal
-                }
+        let (tx, rx) = mpsc::sync_channel(depth);
+        transfers.next += 1;
+        let id = transfers.next;
+        transfers.waiting.insert(
+            attempt,
+            Transfer {
+                id,
+                via: via.clone(),
+                answers: Some(tx),
             },
-        };
-        if drop_slot {
-            waiting.remove(&attempt);
+        );
+        Some((id, rx))
+    }
+
+    /// The caller of transfer `id` is done with it; `terminal` when it saw the last frame.
+    fn finish(&self, attempt: AttemptId, id: u64, terminal: bool) {
+        let mut transfers = self.transfers();
+        match transfers.waiting.get_mut(&attempt) {
+            Some(transfer) if transfer.id == id => transfer.answers = None,
+            _ => return,
         }
+        if terminal {
+            transfers.waiting.remove(&attempt);
+        }
+    }
+
+    fn route(&self, attempt: AttemptId, answer: A) {
+        let mut transfers = self.transfers();
+        let Some(transfer) = transfers.waiting.get_mut(&attempt) else {
+            return;
+        };
+        let terminal = answer.terminal();
+        if let Some(answers) = &transfer.answers
+            && answers.try_send(answer).is_err()
+        {
+            transfer.answers = None;
+        }
+        // The last frame, taken or not, ends the entry; a caller still reading keeps what is queued.
+        if terminal {
+            transfers.waiting.remove(&attempt);
+        }
+    }
+
+    /// Ends the transfers of a connection that ended, every one when `via` is `None`: their callers stop waiting.
+    fn fail(&self, via: Option<&Sender>) {
+        self.transfers()
+            .waiting
+            .retain(|_, t| via.is_some_and(|via| !Arc::ptr_eq(&t.via.0, &via.0)));
     }
 }
 
@@ -1849,8 +1945,8 @@ pub struct LinkRemote {
     control: Sender,
     bulk: Mutex<BulkSlot>,
     fences: Mutex<HashMap<AttemptId, Fence>>,
-    router: Arc<CacheRouter>,
-    handoffs: Arc<HandoffRouter>,
+    router: Router<CacheAnswer>,
+    handoffs: Router<sentinel_protocol::handoff::Part>,
     artifacts: Mutex<Pins>,
     protocol: u16,
 }
@@ -1923,14 +2019,6 @@ impl LinkRemote {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .retain(|attempt, _| held.contains(attempt));
-    }
-
-    fn cancel(&self, attempt: AttemptId) {
-        if self.protocol >= CACHE_CANCEL_MIN.0 {
-            let _ = self.send(&ClientMessage::CacheCancel {
-                attempt: *attempt.as_bytes(),
-            });
-        }
     }
 
     fn send(&self, message: &impl Serialize) -> Result<Route> {
@@ -2030,62 +2118,10 @@ impl LinkRemote {
     }
 }
 
-/// The handoff router: one fetch at a time per attempt, its frames on a bounded channel so a controller that
-/// streams faster than the workspace is written waits in the framing rather than in memory.
-#[derive(Default)]
-pub struct HandoffRouter {
-    waiting: Mutex<HashMap<AttemptId, HandoffSlot>>,
-}
-
-#[derive(Default)]
-struct HandoffSlot {
-    sender: Option<mpsc::SyncSender<sentinel_protocol::handoff::Part>>,
-}
-
-impl HandoffRouter {
-    fn register(
-        &self,
-        attempt: AttemptId,
-    ) -> Result<mpsc::Receiver<sentinel_protocol::handoff::Part>> {
-        let mut waiting = self.waiting.lock().unwrap_or_else(|p| p.into_inner());
-        if waiting.contains_key(&attempt) {
-            return Err(Error::Protocol("handoff already in flight"));
-        }
-        let (tx, rx) = mpsc::sync_channel(HANDOFF_QUEUE);
-        waiting.insert(attempt, HandoffSlot { sender: Some(tx) });
-        Ok(rx)
-    }
-
-    fn route(&self, attempt: AttemptId, part: sentinel_protocol::handoff::Part) {
-        let mut waiting = self.waiting.lock().unwrap_or_else(|p| p.into_inner());
-        let drop_slot = match waiting.get_mut(&attempt) {
-            None => false,
-            Some(slot) => match slot.sender.as_ref() {
-                None => true,
-                Some(sender) => match sender.try_send(part) {
-                    Ok(()) => false,
-                    Err(_) => {
-                        slot.sender = None;
-                        false
-                    }
-                },
-            },
-        };
-        if drop_slot {
-            waiting.remove(&attempt);
-        }
-    }
-
-    fn forget(&self, attempt: AttemptId) {
-        self.waiting
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .remove(&attempt);
-    }
-}
-
-/// A handoff frame queue deep enough to keep a stream moving and shallow enough that a stalled workspace stops it.
-const HANDOFF_QUEUE: usize = 8;
+/// The handoff frames a worker holds room for: the controller sends this many before the first credit arrives, and
+/// each half that was written to the workspace is granted again. At 48 KiB a frame it is 3 MiB, so a workspace that
+/// stalls stops its own stream instead of losing it, and a round trip does not.
+const HANDOFF_WINDOW: u32 = 64;
 
 /// Where a handoff artifact's verified entries are written as the controller streams them. The consumer's worker
 /// writes them straight into the job's workspace, verifying each entry against the digest the publication recorded.
@@ -2093,6 +2129,7 @@ pub trait HandoffSink {
     /// The artifact's shape: how many entries and how many bytes follow.
     fn begin(&mut self, entries: u32, bytes: u64) -> bool;
     fn entry(&mut self, entry: &sentinel_protocol::handoff::Entry) -> bool;
+    /// Every entry has at least one, an empty file an empty one.
     fn body(&mut self, seq: u32, bytes: &[u8]) -> bool;
     /// The artifact is complete and every entry verified.
     fn end(&mut self) -> bool;
@@ -2130,60 +2167,94 @@ impl LinkRemote {
         deadline: Instant,
         sink: &mut dyn HandoffSink,
     ) -> std::result::Result<(), HandoffError> {
-        let frames = self
+        let via = self.carrier();
+        // One past the window: a refusal is sent without credit.
+        let (id, frames) = self
             .handoffs
-            .register(attempt)
-            .map_err(|_| HandoffError::Aborted)?;
-        let send = self.send(&ClientMessage::HandoffNeed {
-            attempt: *attempt.as_bytes(),
-            from: from.to_owned(),
-            artifact: artifact.to_owned(),
-        });
-        if send.is_err() {
-            self.handoffs.forget(attempt);
-            return Err(HandoffError::Aborted);
+            .register(attempt, &via, HANDOFF_WINDOW as usize + 1)
+            .ok_or(HandoffError::Aborted)?;
+        let mut terminal = false;
+        let outcome = via
+            .send(&ClientMessage::HandoffNeed {
+                attempt: *attempt.as_bytes(),
+                from: from.to_owned(),
+                artifact: artifact.to_owned(),
+            })
+            .map_err(|_| HandoffError::Aborted)
+            .and_then(|()| {
+                self.receive_handoff(attempt, &via, &frames, deadline, sink, &mut terminal)
+            });
+        if !terminal {
+            self.credit(&via, attempt, 0);
         }
-        let outcome = loop {
+        self.handoffs.finish(attempt, id, terminal);
+        outcome
+    }
+
+    /// Tells the controller of room for `frames` more, or with none that the stream is over.
+    fn credit(&self, via: &Sender, attempt: AttemptId, frames: u32) {
+        if self.protocol >= HANDOFF_CREDIT_MIN.0 {
+            let _ = via.send(&ClientMessage::HandoffCredit {
+                attempt: *attempt.as_bytes(),
+                frames,
+            });
+        }
+    }
+
+    fn receive_handoff(
+        &self,
+        attempt: AttemptId,
+        via: &Sender,
+        frames: &Channel<sentinel_protocol::handoff::Part>,
+        deadline: Instant,
+        sink: &mut dyn HandoffSink,
+        terminal: &mut bool,
+    ) -> std::result::Result<(), HandoffError> {
+        let mut taken = 0;
+        loop {
             let wait = deadline.saturating_duration_since(Instant::now());
             if wait.is_zero() {
-                break Err(HandoffError::Aborted);
+                return Err(HandoffError::Aborted);
             }
-            let part = match frames.recv_timeout(wait) {
-                Ok(part) => part,
-                Err(_) => break Err(HandoffError::Aborted),
-            };
+            let part = frames
+                .recv_timeout(wait)
+                .map_err(|_| HandoffError::Aborted)?;
+            *terminal = part.terminal();
             match part {
                 sentinel_protocol::handoff::Part::Begin { entries, bytes } => {
                     if !sink.begin(entries, bytes) {
-                        break Err(HandoffError::Sink);
+                        return Err(HandoffError::Sink);
                     }
                 }
                 sentinel_protocol::handoff::Part::Entry(entry) => {
                     if !sink.entry(&entry) {
-                        break Err(HandoffError::Sink);
+                        return Err(HandoffError::Sink);
                     }
                 }
                 sentinel_protocol::handoff::Part::Body { seq, bytes, .. } => {
-                    if !bytes.is_empty() && !sink.body(seq, &bytes) {
-                        break Err(HandoffError::Sink);
+                    if !sink.body(seq, &bytes) {
+                        return Err(HandoffError::Sink);
                     }
                 }
                 sentinel_protocol::handoff::Part::End { .. } => {
-                    break match sink.end() {
+                    return match sink.end() {
                         true => Ok(()),
                         false => Err(HandoffError::Sink),
                     };
                 }
                 sentinel_protocol::handoff::Part::Refused(code) => {
-                    break match sentinel_protocol::handoff::Refusal::from_code(code) {
+                    return match sentinel_protocol::handoff::Refusal::from_code(code) {
                         Some(refusal) => Err(HandoffError::Refused(refusal)),
                         None => Err(HandoffError::Aborted),
                     };
                 }
             }
-        };
-        self.handoffs.forget(attempt);
-        outcome
+            taken += 1;
+            if taken == HANDOFF_WINDOW / 2 {
+                self.credit(via, attempt, taken);
+                taken = 0;
+            }
+        }
     }
 }
 
@@ -2195,13 +2266,10 @@ impl sentinel_cache::remote::Remote for LinkRemote {
         sink: &mut dyn sentinel_cache::remote::Sink,
     ) -> std::result::Result<(), Refusal> {
         let attempt = AttemptId::from_bytes(need.attempt).map_err(|_| Refusal::Denied)?;
-        let answers = self.router.register(attempt)?;
-        let mut claim = Claim {
-            remote: self,
-            attempt,
-            terminal: false,
-        };
-        self.send(&ClientMessage::CacheNeed(need.clone()))
+        let (mut claim, answers) = Claim::register(self, attempt)?;
+        claim
+            .via
+            .send(&ClientMessage::CacheNeed(need.clone()))
             .map_err(|_| Refusal::Aborted)?;
         let mut planned = false;
         loop {
@@ -2249,13 +2317,10 @@ impl sentinel_cache::remote::Remote for LinkRemote {
             return Err(Refusal::Store);
         }
         let attempt = AttemptId::from_bytes(upload.attempt).map_err(|_| Refusal::Denied)?;
-        let answers = self.router.register(attempt)?;
-        let mut claim = Claim {
-            remote: self,
-            attempt,
-            terminal: false,
-        };
-        self.send(&ClientMessage::CacheOffer(upload.clone()))
+        let (mut claim, answers) = Claim::register(self, attempt)?;
+        claim
+            .via
+            .send(&ClientMessage::CacheOffer(upload.clone()))
             .map_err(|_| Refusal::Aborted)?;
         let start = match wait_answer(&answers, deadline)? {
             CacheAnswer::Refused(refused) => {
@@ -2294,12 +2359,14 @@ impl sentinel_cache::remote::Remote for LinkRemote {
             if piece.is_empty() {
                 continue;
             }
-            self.send(&PushRef {
-                attempt: &upload.attempt,
-                offset,
-                bytes: piece,
-            })
-            .map_err(|_| Refusal::Aborted)?;
+            claim
+                .via
+                .send(&PushRef {
+                    attempt: &upload.attempt,
+                    offset,
+                    bytes: piece,
+                })
+                .map_err(|_| Refusal::Aborted)?;
             offset += piece.len() as u64;
             sent += piece.len() as u64;
             if sent > upload.total {
@@ -2313,11 +2380,13 @@ impl sentinel_cache::remote::Remote for LinkRemote {
             Some(hasher) => *hasher.finalize().as_bytes(),
             None => upload.digest,
         };
-        self.send(&ClientMessage::CachePushEnd(End {
-            attempt: upload.attempt,
-            digest,
-        }))
-        .map_err(|_| Refusal::Aborted)?;
+        claim
+            .via
+            .send(&ClientMessage::CachePushEnd(End {
+                attempt: upload.attempt,
+                digest,
+            }))
+            .map_err(|_| Refusal::Aborted)?;
         let answer = wait_answer(&answers, deadline)?;
         claim.terminal = answer.terminal();
         match answer {
@@ -2348,18 +2417,46 @@ fn wait_answer(
     }
 }
 
+/// One cache transfer, on the connection it was asked for on: the controller knows it only there.
 struct Claim<'a> {
     remote: &'a LinkRemote,
     attempt: AttemptId,
+    id: u64,
+    via: Sender,
     terminal: bool,
+}
+
+impl<'a> Claim<'a> {
+    fn register(
+        remote: &'a LinkRemote,
+        attempt: AttemptId,
+    ) -> std::result::Result<(Claim<'a>, Channel<CacheAnswer>), Refusal> {
+        let via = remote.carrier();
+        let (id, answers) = remote
+            .router
+            .register(attempt, &via, ANSWER_QUEUE)
+            .ok_or(Refusal::Busy)?;
+        let claim = Claim {
+            remote,
+            attempt,
+            id,
+            via,
+            terminal: false,
+        };
+        Ok((claim, answers))
+    }
 }
 
 impl Drop for Claim<'_> {
     fn drop(&mut self) {
-        if !self.terminal {
-            self.remote.cancel(self.attempt);
+        if !self.terminal && self.remote.protocol >= CACHE_CANCEL_MIN.0 {
+            let _ = self.via.send(&ClientMessage::CacheCancel {
+                attempt: *self.attempt.as_bytes(),
+            });
         }
-        self.remote.router.finish(self.attempt, self.terminal);
+        self.remote
+            .router
+            .finish(self.attempt, self.id, self.terminal);
     }
 }
 
@@ -2827,6 +2924,7 @@ fn serve_connection(
         attempts: HashMap::new(),
         leases: HashMap::new(),
     };
+    let mut handoffs = Handoffs::new(tx.clone(), protocol);
     let mut uploads: HashMap<AttemptId, (sentinel_cache::remote::Receiving, Instant)> =
         HashMap::new();
     let transfers = Arc::new(AtomicUsize::new(0));
@@ -2922,7 +3020,7 @@ fn serve_connection(
                     continue;
                 }
                 match handler.spec(worker, id) {
-                    Some((context, bytes)) if bytes.len() <= MAX_SPEC_BYTES => {
+                    Some((mut context, bytes)) if bytes.len() <= MAX_SPEC_BYTES => {
                         let requires_secrets = sentinel_pipeline::RunSpec::decode(&bytes)
                             .ok()
                             .is_some_and(|spec| {
@@ -2936,7 +3034,7 @@ fn serve_connection(
                             tx.send(&ServerMessage::NoSpec { attempt })?;
                             continue;
                         }
-                        tx.send(&context_message(protocol, &context, id))?;
+                        send_context(tx, protocol, &mut context, id)?;
                         if let Some(access) = context.source {
                             tx.send(&ServerMessage::Source { attempt, access })?;
                         }
@@ -3363,19 +3461,14 @@ fn serve_connection(
                     continue;
                 }
                 let plan = handler.handoff_need(worker, attempt, &from, &artifact);
-                let sender = tx.clone();
-                let spawned = thread::Builder::new()
-                    .name("sentinel-handoff-serve".into())
-                    .spawn(move || {
-                        let _ = serve_handoff(&sender, attempt, plan);
-                    });
-                if spawned.is_err() {
-                    let _ = tx.send(&ServerMessage::Handoff {
-                        attempt: *attempt.as_bytes(),
-                        part: sentinel_protocol::handoff::Part::Refused(
-                            sentinel_protocol::handoff::Refusal::Unavailable.code(),
-                        ),
-                    });
+                handoffs.start(attempt, plan);
+            }
+            ClientMessage::HandoffCredit { attempt, frames } => {
+                if protocol < HANDOFF_CREDIT_MIN.0 {
+                    return Err(Error::Protocol("handoff credit needs protocol 20"));
+                }
+                if let Some(attempt) = well_formed_attempt(&attempt) {
+                    handoffs.credit(attempt, frames);
                 }
             }
             ClientMessage::CacheOffer(upload) => {
@@ -3498,38 +3591,215 @@ impl Drop for TransferPermit {
     }
 }
 
-/// Streams one handoff artifact: its shape, then each entry with its bodies, then its end. Every bound is checked
-/// before a byte moves, so a receiver never holds more than the publication itself may.
-fn serve_handoff(
+/// Handoffs one connection streams at once; the rest wait their turn, so many jobs preparing together cost the
+/// controller a bounded number of threads and none of them its artifact.
+const MAX_HANDOFF_STREAMS: usize = 8;
+
+/// How long a stream waits for its worker to make room before the thread is given to another.
+const HANDOFF_STALL: Duration = Duration::from_secs(60);
+
+/// The room one handoff's worker has left.
+struct Flow {
+    credit: Mutex<Credit>,
+    granted: Condvar,
+}
+
+struct Credit {
+    frames: u32,
+    ended: bool,
+}
+
+impl Flow {
+    fn credit(&self) -> MutexGuard<'_, Credit> {
+        self.credit.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn grant(&self, frames: u32) {
+        let mut credit = self.credit();
+        credit.frames = credit.frames.saturating_add(frames);
+        credit.ended |= frames == 0;
+        self.granted.notify_one();
+    }
+
+    /// Waits for room for one frame; `false` when the stream is over.
+    fn take(&self) -> bool {
+        let (mut credit, _) = self
+            .granted
+            .wait_timeout_while(self.credit(), HANDOFF_STALL, |credit| {
+                credit.frames == 0 && !credit.ended
+            })
+            .unwrap_or_else(|p| p.into_inner());
+        if credit.ended || credit.frames == 0 {
+            return false;
+        }
+        credit.frames -= 1;
+        true
+    }
+}
+
+type PlannedHandoff = std::result::Result<HandoffPlan, sentinel_protocol::handoff::Refusal>;
+
+struct HandoffWork {
+    attempt: AttemptId,
+    flow: Arc<Flow>,
+    plan: PlannedHandoff,
+}
+
+#[derive(Default)]
+struct HandoffQueue {
+    waiting: VecDeque<HandoffWork>,
+    running: usize,
+}
+
+/// The handoffs one connection streams; they end with it.
+struct Handoffs {
+    sender: Sender,
+    window: u32,
+    live: HashMap<AttemptId, Arc<Flow>>,
+    queue: Arc<Mutex<HandoffQueue>>,
+}
+
+impl Handoffs {
+    fn new(sender: Sender, protocol: u16) -> Self {
+        Self {
+            sender,
+            // A session without credit is sent the whole artifact at once.
+            window: if protocol >= HANDOFF_CREDIT_MIN.0 {
+                HANDOFF_WINDOW
+            } else {
+                u32::MAX
+            },
+            live: HashMap::new(),
+            queue: Arc::default(),
+        }
+    }
+
+    fn start(&mut self, attempt: AttemptId, plan: PlannedHandoff) {
+        let flow = Arc::new(Flow {
+            credit: Mutex::new(Credit {
+                frames: self.window,
+                ended: false,
+            }),
+            granted: Condvar::new(),
+        });
+        self.live.retain(|_, flow| Arc::strong_count(flow) > 1);
+        // An attempt takes one handoff at a time: asking for the next ends whatever is left of the last.
+        if let Some(last) = self.live.insert(attempt, Arc::clone(&flow)) {
+            last.grant(0);
+        }
+        let mut queue = self.queue.lock().unwrap_or_else(|p| p.into_inner());
+        queue.waiting.push_back(HandoffWork {
+            attempt,
+            flow,
+            plan,
+        });
+        if queue.running == MAX_HANDOFF_STREAMS {
+            return;
+        }
+        let (sender, work) = (self.sender.clone(), Arc::clone(&self.queue));
+        let spawned = thread::Builder::new()
+            .name("sentinel-handoff-serve".into())
+            .spawn(move || serve_handoffs(&sender, &work));
+        if spawned.is_ok() {
+            queue.running += 1;
+        } else if queue.running == 0
+            && let Some(work) = queue.waiting.pop_back()
+        {
+            drop(queue);
+            refuse_handoff(
+                &self.sender,
+                work.attempt,
+                sentinel_protocol::handoff::Refusal::Unavailable,
+            );
+        }
+    }
+
+    fn credit(&self, attempt: AttemptId, frames: u32) {
+        if let Some(flow) = self.live.get(&attempt) {
+            flow.grant(frames);
+        }
+    }
+}
+
+impl Drop for Handoffs {
+    fn drop(&mut self) {
+        self.queue
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .waiting
+            .clear();
+        for flow in self.live.values() {
+            flow.grant(0);
+        }
+    }
+}
+
+fn serve_handoffs(sender: &Sender, queue: &Mutex<HandoffQueue>) {
+    loop {
+        let work = {
+            let mut queue = queue.lock().unwrap_or_else(|p| p.into_inner());
+            let Some(work) = queue.waiting.pop_front() else {
+                queue.running -= 1;
+                return;
+            };
+            work
+        };
+        if let Err(HandoffStop::Refused(refusal)) =
+            stream_handoff(sender, work.attempt, &work.flow, work.plan)
+        {
+            refuse_handoff(sender, work.attempt, refusal);
+        }
+    }
+}
+
+fn refuse_handoff(
     sender: &Sender,
     attempt: AttemptId,
-    plan: std::result::Result<HandoffPlan, sentinel_protocol::handoff::Refusal>,
-) -> Result<()> {
-    use sentinel_protocol::handoff::{self, Part};
-    let plan = match plan {
-        Ok(plan) => plan,
-        Err(refusal) => {
-            return sender.send(&ServerMessage::Handoff {
-                attempt: *attempt.as_bytes(),
-                part: Part::Refused(refusal.code()),
-            });
-        }
-    };
+    refusal: sentinel_protocol::handoff::Refusal,
+) {
+    let _ = sender.send(&ServerMessage::Handoff {
+        attempt: *attempt.as_bytes(),
+        part: sentinel_protocol::handoff::Part::Refused(refusal.code()),
+    });
+}
+
+enum HandoffStop {
+    /// Said to the worker as the stream's last frame.
+    Refused(sentinel_protocol::handoff::Refusal),
+    Lost,
+}
+
+/// Streams one handoff artifact: its shape, then each entry with its bodies, then its end. Every bound is checked
+/// before a byte moves, so a receiver never holds more than the publication itself may.
+fn stream_handoff(
+    sender: &Sender,
+    attempt: AttemptId,
+    flow: &Flow,
+    plan: PlannedHandoff,
+) -> std::result::Result<(), HandoffStop> {
+    use sentinel_protocol::handoff::{self, Part, Refusal};
+    const UNAVAILABLE: HandoffStop = HandoffStop::Refused(Refusal::Unavailable);
+    let plan = plan.map_err(HandoffStop::Refused)?;
     if plan.entries.len() > handoff::MAX_ENTRIES
         || plan.bytes > handoff::MAX_BYTES
         || plan.entries.iter().any(|entry| !entry.well_formed())
     {
-        return sender.send(&ServerMessage::Handoff {
-            attempt: *attempt.as_bytes(),
-            part: Part::Refused(handoff::Refusal::Unavailable.code()),
-        });
+        return Err(UNAVAILABLE);
     }
-    sender.send(&ServerMessage::Handoff {
-        attempt: *attempt.as_bytes(),
-        part: Part::Begin {
-            entries: plan.entries.len() as u32,
-            bytes: plan.bytes,
-        },
+    let send = |part: Part| {
+        if !flow.take() {
+            return Err(UNAVAILABLE);
+        }
+        sender
+            .send(&ServerMessage::Handoff {
+                attempt: *attempt.as_bytes(),
+                part,
+            })
+            .map_err(|_| HandoffStop::Lost)
+    };
+    send(Part::Begin {
+        entries: plan.entries.len() as u32,
+        bytes: plan.bytes,
     })?;
     let mut manifest = blake3::Hasher::new();
     let mut buf = vec![0u8; handoff::CHUNK_BYTES];
@@ -3539,23 +3809,11 @@ fn serve_handoff(
         manifest.update(entry.digest.as_slice());
         manifest.update(&entry.len.to_le_bytes());
         manifest.update(entry.path.as_bytes());
-        sender.send(&ServerMessage::Handoff {
-            attempt: *attempt.as_bytes(),
-            part: Part::Entry(entry.clone()),
-        })?;
-        let mut file = match (plan.open)(entry) {
-            Ok(file) => file,
-            Err(_) => {
-                return sender.send(&ServerMessage::Handoff {
-                    attempt: *attempt.as_bytes(),
-                    part: Part::Refused(handoff::Refusal::Unavailable.code()),
-                });
-            }
-        };
+        send(Part::Entry(entry.clone()))?;
+        let mut file = (plan.open)(entry).map_err(|_| UNAVAILABLE)?;
         let mut left = entry.len;
         let mut seq = 0u32;
         while left > 0 {
-            use std::io::Read;
             let take = left.min(buf.len() as u64) as usize;
             let read = match file.read(&mut buf[..take]) {
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
@@ -3564,41 +3822,29 @@ fn serve_handoff(
             };
             if read == 0 {
                 // The object is shorter than its manifest states: a damaged publication is never delivered as one.
-                return sender.send(&ServerMessage::Handoff {
-                    attempt: *attempt.as_bytes(),
-                    part: Part::Refused(handoff::Refusal::Unavailable.code()),
-                });
+                return Err(UNAVAILABLE);
             }
             seq += 1;
             left -= read as u64;
             bytes += read as u64;
-            sender.send(&ServerMessage::Handoff {
-                attempt: *attempt.as_bytes(),
-                part: Part::Body {
-                    seq: seq - 1,
-                    last: left == 0,
-                    bytes: buf[..read].to_vec(),
-                },
+            send(Part::Body {
+                seq: seq - 1,
+                last: left == 0,
+                bytes: buf[..read].to_vec(),
             })?;
         }
         if entry.len == 0 {
-            sender.send(&ServerMessage::Handoff {
-                attempt: *attempt.as_bytes(),
-                part: Part::Body {
-                    seq: 0,
-                    last: true,
-                    bytes: Vec::new(),
-                },
+            send(Part::Body {
+                seq: 0,
+                last: true,
+                bytes: Vec::new(),
             })?;
         }
     }
-    sender.send(&ServerMessage::Handoff {
-        attempt: *attempt.as_bytes(),
-        part: Part::End {
-            entries: plan.entries.len() as u32,
-            bytes,
-            manifest: *manifest.finalize().as_bytes(),
-        },
+    send(Part::End {
+        entries: plan.entries.len() as u32,
+        bytes,
+        manifest: *manifest.finalize().as_bytes(),
     })
 }
 
@@ -3801,8 +4047,8 @@ pub fn connect(
                 control: tx,
                 bulk: Mutex::new(BulkSlot::default()),
                 fences: Mutex::new(HashMap::new()),
-                router: Arc::new(CacheRouter::default()),
-                handoffs: Arc::new(HandoffRouter::default()),
+                router: Router::default(),
+                handoffs: Router::default(),
                 artifacts: Mutex::default(),
                 protocol: negotiated.protocol.0,
             }),
@@ -3845,6 +4091,7 @@ pub fn connect(
         | ServerMessage::Handoff { .. }
         | ServerMessage::Cancel { .. }
         | ServerMessage::Context4(_)
+        | ServerMessage::ContextOutputs { .. }
         | ServerMessage::RunnerScope { .. } => Err(Error::Protocol("message before welcome")),
     }
 }
@@ -4544,6 +4791,11 @@ impl Link {
             protocol: self.negotiated.protocol.0,
         });
         let outcome = self.serve(executor, &mut until);
+        if outcome.is_err() {
+            self.tx.close();
+        }
+        self.remote.router.fail(None);
+        self.remote.handoffs.fail(None);
         executor.detached();
         outcome
     }
@@ -4727,6 +4979,15 @@ fn handle_bulk_message(
         ServerMessage::Context4(wire) => {
             let (attempt, context) = JobContext::from_wire4(wire)?;
             state.contexts.insert(attempt, context);
+        }
+        ServerMessage::ContextOutputs { attempt, outputs } => {
+            let attempt = AttemptId::from_bytes(attempt).map_err(|_| Error::Protocol("id"))?;
+            let context = state
+                .contexts
+                .get_mut(&attempt)
+                .ok_or(Error::Protocol("outputs without context"))?;
+            context.outputs.extend(outputs);
+            context.outputs = decode_outputs(std::mem::take(&mut context.outputs))?;
         }
         ServerMessage::Handoff { attempt, part } => {
             let attempt = AttemptId::from_bytes(attempt).map_err(|_| Error::Protocol("id"))?;
@@ -4953,6 +5214,8 @@ impl BulkLink {
         // Closed first: a frame that finds this connection until it is detached must fail, not vanish into it.
         self.tx.close();
         self.remote.detach_bulk();
+        self.remote.router.fail(Some(&self.tx));
+        self.remote.handoffs.fail(Some(&self.tx));
         for (attempt, name) in self.remote.stranded(&self.tx) {
             executor.artifact_verdict(attempt, &name, ArtifactCode::Store);
         }
@@ -5169,8 +5432,8 @@ mod tests {
             control,
             bulk: Mutex::new(BulkSlot::default()),
             fences: Mutex::new(HashMap::new()),
-            router: Arc::new(CacheRouter::default()),
-            handoffs: Arc::new(HandoffRouter::default()),
+            router: Router::default(),
+            handoffs: Router::default(),
             artifacts: Mutex::default(),
             protocol: CACHE_CANCEL_MIN.0,
         };
@@ -5689,8 +5952,8 @@ mod tests {
             control,
             bulk: Mutex::new(BulkSlot::default()),
             fences: Mutex::new(HashMap::new()),
-            router: Arc::new(CacheRouter::default()),
-            handoffs: Arc::new(HandoffRouter::default()),
+            router: Router::default(),
+            handoffs: Router::default(),
             artifacts: Mutex::default(),
             protocol: 10,
         };

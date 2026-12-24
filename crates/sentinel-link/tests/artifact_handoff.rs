@@ -141,31 +141,37 @@ impl Deployment {
     }
 
     /// Publishes `dist` the way a finished build attempt does: the object, the manifest, and the row that names it.
-    fn publish(&self, run: RunId, job: JobId, attempt: AttemptId) {
+    fn publish(&self, run: RunId, job: JobId, attempt: AttemptId, files: &[(&str, &[u8])]) {
         let tenant = self.tenant;
-        let staged = self
-            .objects
-            .stage(tenant, BODY, u64::MAX, objects::Expect::default())
-            .unwrap();
-        let (digest, len) = (staged.digest(), staged.len());
+        let staged: Vec<objects::Staged> = files
+            .iter()
+            .map(|(_, body)| {
+                self.objects
+                    .stage(tenant, *body, u64::MAX, objects::Expect::default())
+                    .unwrap()
+            })
+            .collect();
+        let entries: Vec<objects::Entry> = files
+            .iter()
+            .zip(&staged)
+            .map(|((path, _), staged)| objects::Entry {
+                path: (*path).into(),
+                digest: staged.digest(),
+                len: staged.len(),
+                mode: 0o644,
+            })
+            .collect();
+        let bytes = entries.iter().map(|e| e.len).sum();
         let manifest = artifacts::manifest_name(job, "dist");
         let objects = Arc::clone(&self.objects);
         self.store
             .writer()
             .write(move |tx| {
-                objects.commit(tx, &staged)?;
-                let version = objects.commit_manifest(
-                    tx,
-                    tenant,
-                    Kind::Artifact,
-                    &manifest,
-                    &[objects::Entry {
-                        path: "bin/app".into(),
-                        digest,
-                        len,
-                        mode: 0o644,
-                    }],
-                )?;
+                for staged in &staged {
+                    objects.commit(tx, staged)?;
+                }
+                let version =
+                    objects.commit_manifest(tx, tenant, Kind::Artifact, &manifest, &entries)?;
                 artifacts::record(
                     tx,
                     tenant,
@@ -175,8 +181,8 @@ impl Deployment {
                     "dist",
                     State::Captured,
                     Some(version),
-                    1,
-                    len,
+                    entries.len() as u64,
+                    bytes,
                     UnixMillis(UnixMillis::now().0 + 86_400_000),
                     UnixMillis::now(),
                 )
@@ -235,9 +241,27 @@ impl Holder {
 /// A sink that keeps what arrived, keyed by the entry path, so the test can compare it with the publication.
 struct Collect {
     files: Files,
-    current: Option<(String, Vec<u8>, [u8; 32])>,
+    /// The open entry; its bytes are absent until its first body, which even an empty file has.
+    current: Option<(String, Option<Vec<u8>>, [u8; 32])>,
     entries: u32,
     declared: u32,
+}
+
+impl Collect {
+    fn close(&mut self) -> bool {
+        let Some((path, held, digest)) = self.current.take() else {
+            return true;
+        };
+        let Some(held) = held else {
+            return false;
+        };
+        if *blake3::hash(&held).as_bytes() != digest {
+            return false;
+        }
+        self.entries += 1;
+        self.files.lock().unwrap().push((path, held));
+        true
+    }
 }
 
 impl HandoffSink for Collect {
@@ -246,25 +270,19 @@ impl HandoffSink for Collect {
         true
     }
     fn entry(&mut self, entry: &Entry) -> bool {
-        self.current = Some((entry.path.clone(), Vec::new(), entry.digest));
-        true
+        let closed = self.close();
+        self.current = Some((entry.path.clone(), None, entry.digest));
+        closed
     }
     fn body(&mut self, _seq: u32, bytes: &[u8]) -> bool {
         let Some((_, held, _)) = &mut self.current else {
             return false;
         };
-        held.extend_from_slice(bytes);
+        held.get_or_insert_default().extend_from_slice(bytes);
         true
     }
     fn end(&mut self) -> bool {
-        if let Some((path, held, digest)) = self.current.take() {
-            if *blake3::hash(&held).as_bytes() != digest {
-                return false;
-            }
-            self.entries += 1;
-            self.files.lock().unwrap().push((path, held));
-        }
-        self.entries == self.declared
+        self.close() && self.entries == self.declared
     }
 }
 
@@ -434,7 +452,9 @@ fn a_consuming_job_takes_the_producers_published_artifact_over_the_link() {
     let (jobs, run) = d.run(PIPELINE);
     let offer = accept(&d, &offers);
     assert_eq!(offer.job, jobs[0], "the build job is offered first");
-    d.publish(run, jobs[0], offer.attempt);
+    // An empty file travels as an entry like any other.
+    let published: &[(&str, &[u8])] = &[("bin/app", BODY), ("bin/empty", b""), ("notes", b"n")];
+    d.publish(run, jobs[0], offer.attempt, published);
     pass(&holder, &offer);
 
     // The consumer is offered next; its spec makes the worker ask for `build/dist`.
@@ -459,8 +479,11 @@ fn a_consuming_job_takes_the_producers_published_artifact_over_the_link() {
     let files = holder.files.lock().unwrap().clone();
     assert_eq!(
         files,
-        vec![("bin/app".to_owned(), BODY.to_vec())],
-        "the entry is the producer's own path and bytes"
+        published
+            .iter()
+            .map(|(path, body)| ((*path).to_owned(), body.to_vec()))
+            .collect::<Vec<_>>(),
+        "each entry is the producer's own path and bytes"
     );
 }
 
@@ -472,7 +495,7 @@ fn an_artifact_the_consuming_job_never_declared_is_refused() {
     let (jobs, run) = d.run(UNDECLARED);
     let offer = accept(&d, &offers);
     assert_eq!(offer.job, jobs[0]);
-    d.publish(run, jobs[0], offer.attempt);
+    d.publish(run, jobs[0], offer.attempt, &[("bin/app", BODY)]);
     pass(&holder, &offer);
 
     let deadline = Instant::now() + Duration::from_secs(15);

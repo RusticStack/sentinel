@@ -107,6 +107,10 @@ fingerprint and serves it at the protocol that control session negotiated.
   write fails on the bulk route stops rather than dropping its reporter — that
   reporter still carries the control connection the fallback needs — and
   resumes from the last acknowledgement when the route moves.
+- An artifact, a cache transfer and a handoff stay on the connection they began on, because the controller keeps
+  their state with it. When that connection ends they end on both sides at once: the worker fails that one artifact
+  or transfer, the controller gives back what it staged, and the next one begins on whatever route is attached. A
+  frame of an artifact the controller has already refused is dropped, never answered twice or as a violation.
 
 The point of the split is that neither direction of bulk traffic can delay a
 beat. Each connection owns its own rustls state behind its own mutex, so a
@@ -316,6 +320,8 @@ same bulk connection its cache transfers use.
   by the worker at `MAX_LIST_ITEMS × MAX_OUTPUT_RECORDS` entries and 1088 bytes per triple, so a frame past either
   bound ends the session rather than filling an attempt's environment with it. They are plain text, never secrets:
   nothing redacts them because nothing may be one, and the worker refuses an output that repeats a delivered secret.
+  At protocol 20 (`CONTEXT_OUTPUTS_MIN`) they follow the context in `ContextOutputs` frames instead of travelling in
+  it, because the most a job may depend on does not fit one frame.
 - **Handoff.** When an attempt's job declares a `handoff`, its worker asks for one artifact at a time with
   `HandoffNeed { attempt, from, artifact }`. The controller checks that the worker holds the attempt under a live
   lease, that the job's own spec declares that `(from, artifact)` pair, that the producing job is one it `needs`, and
@@ -330,6 +336,11 @@ same bulk connection its cache transfers use.
   both sides: a session below it is never offered a job that declares a handoff and never sees these frames, and a
   handoff frame on such a session is a protocol error. A fetch is one at a time per attempt, and the attempt's
   preparation waits for it inside the job's own handoff budget.
+- **Flow control (protocol 20).** The controller sends `HANDOFF_WINDOW` (64) frames and then only what the worker
+  grants: `HandoffCredit { attempt, frames }` returns each half window once it is written, so a slow workspace slows
+  its own stream and no other traffic, and `frames: 0` ends a stream the worker gave up. A stream that is granted
+  nothing for 60 s ends as `unavailable`. A connection streams 8 handoffs at once and the rest wait their turn; all
+  of them end with it.
 
 Its tests are `crates/sentinel-link/tests/artifact_handoff.rs` (over a real controller session: a consumer takes the
 producer's entry with its own path and bytes, and a job that never declared the artifact is refused `denied`) and the
