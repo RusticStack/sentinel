@@ -86,7 +86,14 @@ fn approval<'a>(user: UserId, scopes: Scopes, challenge: &'a str) -> Approval<'a
         client_id: CLI_CLIENT_ID,
         redirect_uri: REDIRECT,
         code_challenge: challenge,
-        user,
+        authority: sentinel_store::auth::Authority::credential(
+            sentinel_core::auth::Principal::new(
+                user,
+                sentinel_core::auth::Permissions::ALL,
+                None,
+                None,
+            ),
+        ),
         scopes,
         tenant: None,
         repo: None,
@@ -445,7 +452,20 @@ fn approval_only_narrows_what_the_account_and_client_may_hold() {
     );
     // The widest the client allows: the CLI's cap, which is every scope but `ai:context`.
     let widest = Scopes::ALL.difference(Scopes::AI_CONTEXT);
-    assert!(code::approve(&store, &approval(i.root, widest, &challenge), NOW).is_ok());
+    let mut request = approval(i.root, widest, &challenge);
+    for scopes in [widest, Scopes::TENANT_ADMIN, Scopes::PLATFORM_ADMIN] {
+        request.scopes = scopes;
+        assert!(
+            matches!(
+                code::approve(&store, &request, NOW),
+                Err(Error::StepUpRequired)
+            ),
+            "a session that has not stepped up grants no administration"
+        );
+    }
+    request.scopes = widest;
+    request.authority = privileged(i);
+    assert!(code::approve(&store, &request, NOW).is_ok());
 }
 
 #[test]

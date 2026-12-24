@@ -1246,7 +1246,10 @@ pub fn call(
             for (k, v) in headers {
                 r = r.header(*k, *v);
             }
-            r.call()
+            match &bytes {
+                Some(bytes) => r.force_send_body().send(bytes.as_slice()),
+                None => r.call(),
+            }
         }
         _ => {
             let mut r = match method {

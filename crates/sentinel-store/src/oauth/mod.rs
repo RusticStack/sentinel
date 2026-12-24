@@ -38,6 +38,18 @@ pub const SERVICE_MAX_MS: i64 = GRANT_MAX_MS;
 pub const MAX_PENDING_DEVICE: usize = 1024;
 pub const ROTATED_RETENTION_MS: i64 = DAY_MS;
 
+/// Scopes a person approves only with a fresh step-up: a login grant holding one lasts 90 days and can
+/// make further administrators, so a session alone must not turn into it.
+pub const PROVED_SCOPES: Scopes = Scopes::TENANT_ADMIN.union(Scopes::PLATFORM_ADMIN);
+
+fn require_consent_proof(conn: &Connection, authority: Authority, scopes: Scopes) -> Result<()> {
+    if scopes.intersect(PROVED_SCOPES).is_empty() {
+        Ok(())
+    } else {
+        authority.require_fresh(conn)
+    }
+}
+
 pub mod reason {
     pub const LOGOUT: u8 = 1;
     pub const REFRESH_REPLAY: u8 = 2;

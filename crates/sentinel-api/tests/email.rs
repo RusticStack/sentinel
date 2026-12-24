@@ -501,6 +501,16 @@ fn an_organization_administrator_invites_by_email_and_a_member_cannot() {
     );
     assert!(!listing.to_string().contains("sntl_"));
 
+    // An invited administrator can make more of them, so a bearer credential cannot create one.
+    let (status, body) = as_root(
+        &f,
+        "POST",
+        "/api/v1/tenants/acme/invitations",
+        Some(json!({ "email": "boss@example.com", "role": "admin" })),
+    );
+    assert_eq!(status, 403, "{body}");
+    assert_eq!(body["details"]["step_up"], true);
+
     let dana = session(&f, "dana");
     let (status, _) = send(
         &f,

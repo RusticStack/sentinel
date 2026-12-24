@@ -395,7 +395,8 @@ fn invite(state: &State, request: &mut Request, slug: &str) -> Route {
         .writer()
         .write(move |tx| {
             let tenant = authz::member_tenant_by_slug(tx, principal, &slug)?;
-            authority.require_tenant_access_change(tx, tenant, false, reason.as_deref())?;
+            let strict = role == Role::TenantAdmin;
+            authority.require_tenant_access_change(tx, tenant, strict, reason.as_deref())?;
             registration::invite_by_email(
                 tx,
                 authority,

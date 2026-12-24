@@ -14,7 +14,7 @@ use sentinel_store::oauth::{
     code::{self as codes, Approval, CodeError},
 };
 
-use super::{Form, client, html};
+use super::{Form, client, html, proof};
 use crate::{
     State,
     auth::Identity,
@@ -134,7 +134,7 @@ fn decide(state: &State, request: &mut Request) -> Reply {
         return reply;
     }
     match form.get("decision") {
-        Some("approve") => approve(state, &form, &params, &who),
+        Some("approve") => approve(state, request, &form, &params, &who),
         Some("deny") => match codes::deny(&state.store, &params.client.id, who.user) {
             Ok(()) => refuse(
                 state,
@@ -148,16 +148,23 @@ fn decide(state: &State, request: &mut Request) -> Reply {
     }
 }
 
-fn approve(state: &State, form: &Form, params: &Params<'_>, who: &Identity) -> Reply {
+fn approve(
+    state: &State,
+    request: &Request,
+    form: &Form,
+    params: &Params<'_>,
+    who: &Identity,
+) -> Reply {
     let tenant = match form.get("tenant").map(str::parse::<TenantId>) {
         None => None,
         Some(Ok(tenant)) => Some(tenant),
         Some(Err(_)) => return html::error_page(400, "The selected tenant is malformed."),
     };
-    let again = |notice: &str| {
+    let page = |notice: &str, status: u16| {
         let token = form.get("form_token").unwrap_or_default();
-        consent::page_status(state, params, who, token, Some(notice), 400)
+        consent::page_status(state, params, who, token, Some(notice), status)
     };
+    let again = |notice: &str| page(notice, 400);
     let repo = match (form.get("repo"), tenant) {
         (None, _) => None,
         (Some(_), None) => return again("Choose a tenant to limit access to one repository."),
@@ -178,13 +185,17 @@ fn approve(state: &State, form: &Form, params: &Params<'_>, who: &Identity) -> R
         client_id: &params.client.id,
         redirect_uri: params.redirect_uri,
         code_challenge: params.code_challenge,
-        user: who.user,
+        authority: who.authority(),
         scopes: params.scopes,
         tenant,
         repo,
         audience: params.audience,
     };
+    if let Err(notice) = proof::present(state, request, form, who, params.scopes) {
+        return page(notice, 403);
+    }
     match codes::approve(&state.store, &approval, UnixMillis::now()) {
+        Err(sentinel_store::Error::StepUpRequired) => page(proof::NEEDED, 403),
         Ok(code) => {
             let code = forms::format(Kind::Code, &code);
             back(

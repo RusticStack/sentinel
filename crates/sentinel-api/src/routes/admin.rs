@@ -164,14 +164,12 @@ struct StepUpBody {
     code: String,
 }
 
-fn step_up(state: &State, request: &mut Request) -> Route {
-    let who = identify(state, request, true)?;
-    if who.via != auth::Via::Session {
-        return Err(err(
-            ErrorCode::InvalidRequest,
-            "only a browser session steps up",
-        ));
-    }
+/// Judges a proof against the request's browser session and, when it holds, stamps that session.
+pub(crate) fn prove(
+    state: &State,
+    request: &Request,
+    proof: mfa::Proof<'_>,
+) -> Result<bool, ApiError> {
     let Some(key) = state.secret_key.as_deref() else {
         return Err(err(
             ErrorCode::Forbidden,
@@ -181,6 +179,22 @@ fn step_up(state: &State, request: &mut Request) -> Route {
     let presented = super::header_value(request, "cookie")
         .and_then(|h| sentinel_auth::cookie::read(sentinel_auth::cookie::SESSION_COOKIE, h))
         .ok_or_else(|| err(ErrorCode::Unauthenticated, "sign in"))?;
+    let now = UnixMillis::now();
+    let session = state
+        .store
+        .read(|c| local_auth::authenticate(c, &presented, now))
+        .map_err(|_| err(ErrorCode::Unauthenticated, "sign in"))?;
+    mfa::step_up(&state.store, key, &presented, &session, proof, now).map_err(store_error)
+}
+
+fn step_up(state: &State, request: &mut Request) -> Route {
+    let who = identify(state, request, true)?;
+    if who.via != auth::Via::Session {
+        return Err(err(
+            ErrorCode::InvalidRequest,
+            "only a browser session steps up",
+        ));
+    }
     let bytes = body(request)?;
     let proof: StepUpBody = parse(&bytes)?;
     if proof.code.is_empty() || proof.code.len() > 1024 {
@@ -198,13 +212,7 @@ fn step_up(state: &State, request: &mut Request) -> Route {
         }
     };
     let now = UnixMillis::now();
-    let session = state
-        .store
-        .read(|c| local_auth::authenticate(c, &presented, now))
-        .map_err(|_| err(ErrorCode::Unauthenticated, "sign in"))?;
-    let accepted = mfa::step_up(&state.store, key, &presented, &session, proof_kind, now)
-        .map_err(store_error)?;
-    if !accepted {
+    if !prove(state, request, proof_kind)? {
         return Err(err(ErrorCode::Forbidden, "step-up refused").with_detail("step_up", true));
     }
     ok(json!({
@@ -1136,13 +1144,25 @@ struct MemberBody {
     reason: Option<String>,
 }
 
+#[derive(Deserialize)]
+struct ReasonBody {
+    #[serde(default)]
+    reason: Option<String>,
+}
+
 fn set_member(state: &State, request: &mut Request, slug: &str, user: &str, put: bool) -> Route {
     let who = tenant_admin(state, request, true)?;
     let (role, reason) = if put {
         let body: MemberBody = parse(&body(request)?)?;
         (Some(parse_role(&body.role)?), body.reason)
     } else {
-        (None, None)
+        let bytes = body(request)?;
+        let reason = if bytes.is_empty() {
+            None
+        } else {
+            parse::<ReasonBody>(&bytes)?.reason
+        };
+        (None, reason)
     };
     let (slug, user) = (slug.to_owned(), user.to_owned());
     let (principal, authority) = (who.principal, who.authority());
@@ -1158,7 +1178,14 @@ fn set_member(state: &State, request: &mut Request, slug: &str, user: &str, put:
                 Some(role) => {
                     authz::set_membership_as(tx, authority, tenant, user, role, reason.as_deref())?
                 }
-                None => authz::remove_membership(tx, principal, tenant, user, UnixMillis::now())?,
+                None => authz::remove_membership_as(
+                    tx,
+                    authority,
+                    tenant,
+                    user,
+                    reason.as_deref(),
+                    UnixMillis::now(),
+                )?,
             }
             Ok(user)
         })

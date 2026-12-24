@@ -75,7 +75,14 @@ fn approval<'a>(user: UserId, scopes: Scopes, challenge: &'a str) -> Approval<'a
         client_id: CLI_CLIENT_ID,
         redirect_uri: REDIRECT,
         code_challenge: challenge,
-        user,
+        authority: sentinel_store::auth::Authority::credential(
+            sentinel_core::auth::Principal::new(
+                user,
+                sentinel_core::auth::Permissions::ALL,
+                None,
+                None,
+            ),
+        ),
         scopes,
         tenant: None,
         repo: None,
@@ -160,7 +167,12 @@ fn a_device_authorization_carries_artifacts_write_from_start_to_access_token() {
     device::decide(
         &store,
         &start.user_code,
-        i.dev,
+        sentinel_store::auth::Authority::credential(sentinel_core::auth::Principal::new(
+            i.dev,
+            sentinel_core::auth::Permissions::ALL,
+            None,
+            None,
+        )),
         Decision::Approve {
             scopes: wanted,
             tenant: None,

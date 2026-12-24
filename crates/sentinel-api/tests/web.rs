@@ -411,14 +411,27 @@ fn tenant_members_are_administered_and_the_last_admin_keeps_the_role() {
         &f.auth,
     );
     assert_eq!(status, 409);
-    let (status, _) = send(
+    let promote = Some(json!({ "role": "admin" }));
+    let path = format!("{members}/dana");
+    let (status, body) = send(&f, "PUT", &path, promote.clone().unwrap(), &f.auth);
+    assert_eq!(
+        (status, body["details"]["step_up"].as_bool()),
+        (403, Some(true)),
+        "a bearer credential makes no administrator: {body}"
+    );
+    let admin = session(&f, "root");
+    let (status, _) = with_session(&f, "PUT", &path, promote.clone(), &admin);
+    assert_eq!(status, 403);
+    let (status, _) = with_session(
         &f,
-        "PUT",
-        &format!("{members}/dana"),
-        json!({ "role": "admin" }),
-        &f.auth,
+        "POST",
+        "/api/v1/step-up",
+        Some(json!({ "method": "password", "code": PASSWORD })),
+        &admin,
     );
     assert_eq!(status, 200);
+    let (status, body) = with_session(&f, "PUT", &path, promote, &admin);
+    assert_eq!(status, 200, "{body}");
     let (status, _) = send(
         &f,
         "PUT",
@@ -432,7 +445,22 @@ fn tenant_members_are_administered_and_the_last_admin_keeps_the_role() {
     );
     let rui = f.member(f.rui);
     assert_eq!(get(&f, "/api/v1/tenants/acme/repos", &rui).0, 200);
-    let (status, _) = send(&f, "DELETE", &format!("{members}/rui"), json!({}), &f.auth);
+    let path = format!("{members}/rui");
+    let (status, body) = send(&f, "DELETE", &path, json!({}), &f.auth);
+    assert_eq!(
+        (status, body["details"]["step_up"].as_bool()),
+        (403, Some(true)),
+        "a platform administrator who is no member proves it to remove one: {body}"
+    );
+    let (status, _) = with_session(&f, "DELETE", &path, Some(json!({})), &admin);
+    assert_eq!(status, 400, "and says why");
+    let (status, _) = with_session(
+        &f,
+        "DELETE",
+        &path,
+        Some(json!({ "reason": "left the team" })),
+        &admin,
+    );
     assert_eq!(status, 200);
     assert_eq!(get(&f, "/api/v1/tenants/acme/repos", &rui).0, 404);
 }

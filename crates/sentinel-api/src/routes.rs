@@ -48,6 +48,8 @@ mod history;
 mod setup;
 mod views;
 mod worker_enrollment;
+
+pub(crate) use admin::prove;
 use failure::attempt_failure;
 
 pub(crate) enum Reply {

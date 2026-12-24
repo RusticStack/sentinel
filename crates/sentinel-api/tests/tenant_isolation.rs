@@ -1175,7 +1175,12 @@ fn a_sign_in_name_is_never_resolved_outside_the_tenant() {
         Some(&d.colleague.bearer),
         &[],
     );
-    assert_eq!(status, 200, "{body}");
+    // The name resolves for a member: what is refused is making an administrator without a proof.
+    assert_eq!(
+        (status, body["details"]["step_up"].as_bool()),
+        (403, Some(true)),
+        "{body}"
+    );
 }
 
 fn session(d: &Deployment, username: &str) -> (String, String) {
