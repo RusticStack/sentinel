@@ -796,15 +796,45 @@ fn admission_decisions_are_audited_and_spent_invitations_are_purged() {
     assert_eq!(refused.detail.as_deref(), Some("InvitationUnusable"));
 
     let live = f.invite(Terms::default());
-    assert_eq!(
-        registration::purge_expired_invitations(&f.store, at(100), 10).unwrap(),
-        1,
-        "only the spent invitation is removed"
-    );
+    let purge = |now: i64| registration::purge_expired_invitations(&f.store, at(now), 10).unwrap();
+    let forgotten = 3 + registration::DEFAULT_INVITATION_MS + registration::INVITATION_RETAIN_MS;
+    assert_eq!(purge(forgotten - 1), 0);
     assert!(matches!(
         f.apply_local("second", Some(&live.secret)),
         Admission::Admitted(_)
     ));
+    assert_eq!(purge(forgotten), 2, "nothing about either one is kept");
+}
+
+#[test]
+fn a_stranger_refused_by_policy_costs_no_hash_and_cannot_grow_the_audit_trail() {
+    let f = fixture();
+    let refused = || {
+        // Too short to be hashed: only a refusal that comes first answers with the policy.
+        registration::register(
+            &f.store,
+            Applicant::Local {
+                display_name: "Stranger",
+                username: "stranger",
+                password: b"short",
+            },
+            None,
+            at(10),
+        )
+        .unwrap()
+    };
+    for _ in 0..40 {
+        assert!(matches!(
+            refused(),
+            Admission::Refused(Refusal::InvitationRequired)
+        ));
+    }
+    let rows = f
+        .events()
+        .iter()
+        .filter(|event| **event == Event::RegistrationRefused)
+        .count();
+    assert!((1..=10).contains(&rows), "{rows} rows for 40 attempts");
 }
 
 fn delegated_invitation(f: &Fixture) -> (UserId, Principal, registration::Invitation) {

@@ -1,7 +1,10 @@
 //! Pending and rejected accounts are not `active`, the predicate every authorization query joins on, so they hold no session or tenant data.
 
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
-use sentinel_auth::{password, secret::Secret};
+use sentinel_auth::{
+    password,
+    secret::{Digest, Secret},
+};
 use sentinel_core::{
     InstallationId, InvitationId, TenantId, UnixMillis, UserId,
     auth::{Namespace, Principal, Role},
@@ -9,12 +12,13 @@ use sentinel_core::{
 
 use crate::{
     Error, Result, Store,
-    local_auth::{Event, audit},
+    local_auth::{Event, audit, audit_flood, record_flood},
 };
 
 const DAY_MS: i64 = 24 * 60 * 60 * 1000;
 pub const DEFAULT_INVITATION_MS: i64 = 7 * DAY_MS;
 pub const MAX_INVITATION_MS: i64 = 30 * DAY_MS;
+pub const INVITATION_RETAIN_MS: i64 = 7 * DAY_MS;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -753,6 +757,63 @@ pub(crate) fn generated_username(user: UserId) -> String {
     name
 }
 
+struct Admissible {
+    /// Spent when the account is created.
+    redeemed: Option<Usable>,
+    /// Rides on the verification link and is spent when the invited mailbox is proved.
+    deferred: Option<InvitationId>,
+}
+
+/// What the registration policy and the presented invitation say about an applicant, before anything
+/// is looked up about the applicant itself.
+fn admissible(
+    conn: &Connection,
+    presented: Option<Digest>,
+    identity: Option<(&str, &str)>,
+    email: Option<&str>,
+    now: UnixMillis,
+) -> Result<std::result::Result<Admissible, Refusal>> {
+    let registration = policy(conn)?.registration;
+    if registration == Registration::Closed {
+        return Ok(Err(Refusal::RegistrationClosed));
+    }
+    let Some(digest) = presented else {
+        return Ok(if registration == Registration::InviteOnly {
+            Err(Refusal::InvitationRequired)
+        } else {
+            Ok(Admissible {
+                redeemed: None,
+                deferred: None,
+            })
+        });
+    };
+    let Some(found) = usable_invitation(conn, Select::Digest(digest.0), now)? else {
+        return Ok(Err(Refusal::InvitationUnusable));
+    };
+    if let Some((provider, subject)) = &found.identity
+        && identity != Some((provider, subject))
+    {
+        return Ok(Err(Refusal::InvitationUnusable));
+    }
+    let Some(invited) = found.email.as_deref() else {
+        return Ok(Ok(Admissible {
+            redeemed: Some(found),
+            deferred: None,
+        }));
+    };
+    let open = match found.tenant {
+        Some(tenant) => tenant_is_open(conn, tenant)?,
+        None => true,
+    };
+    if email != Some(invited) || !open {
+        return Ok(Err(Refusal::InvitationUnusable));
+    }
+    Ok(Ok(Admissible {
+        redeemed: None,
+        deferred: Some(found.id),
+    }))
+}
+
 pub fn register_with(
     store: &Store,
     applicant: Applicant<'_>,
@@ -761,6 +822,27 @@ pub fn register_with(
     now: UnixMillis,
 ) -> Result<Admission> {
     let display_name = applicant.display_name().to_owned();
+    let presented = invitation.map(Secret::digest);
+    let (provider, subject, address) = match applicant {
+        Applicant::Local { .. } => (None, None, None),
+        Applicant::Email { email, .. } => (None, None, Some(crate::email::normalize(email)?)),
+        Applicant::External {
+            provider, subject, ..
+        } => (Some(provider.to_owned()), Some(subject.to_owned()), None),
+    };
+    let identity = provider.as_deref().zip(subject.as_deref());
+    // Asked before the password is hashed, so a refused stranger costs neither a hash nor the writer.
+    if let Err(refusal) =
+        store.read(|conn| admissible(conn, presented, identity, address.as_deref(), now))?
+    {
+        record_flood(
+            store,
+            Event::RegistrationRefused,
+            None,
+            Some(format!("{refusal:?}")),
+        )?;
+        return Ok(Admission::Refused(refusal));
+    }
     let (username, phc, provider, subject, email) = match applicant {
         Applicant::Local {
             username, password, ..
@@ -769,73 +851,19 @@ pub fn register_with(
             let phc = password::hash(password).map_err(|_| Error::InvalidInput("password"))?;
             (Some(username), Some(phc), None, None, None)
         }
-        Applicant::Email {
-            email, password, ..
-        } => {
-            let email = crate::email::normalize(email)?;
+        Applicant::Email { password, .. } => {
             let phc = password::hash(password).map_err(|_| Error::InvalidInput("password"))?;
-            (None, Some(phc), None, None, Some(email))
+            (None, Some(phc), None, None, address)
         }
-        Applicant::External {
-            provider, subject, ..
-        } => (
-            None,
-            None,
-            Some(provider.to_owned()),
-            Some(subject.to_owned()),
-            None,
-        ),
+        Applicant::External { .. } => (None, None, provider, subject, None),
     };
-    let presented = invitation.map(Secret::digest);
     let outcome = store.writer().write(move |tx| {
-        // Read inside the writer so a policy change committed in flight decides this application.
-        let policy = policy(tx)?;
-        if policy.registration == Registration::Closed {
-            return refuse(tx, Refusal::RegistrationClosed);
-        }
-
-        let (redeemed, deferred) = match presented {
-            Some(digest) => {
-                let Some(found) = usable_invitation(tx, Select::Digest(digest.0), now)? else {
-                    return refuse(tx, Refusal::InvitationUnusable);
-                };
-                if let Some((bound_provider, bound_subject)) = &found.identity
-                    && (provider.as_ref() != Some(bound_provider)
-                        || subject.as_ref() != Some(bound_subject))
-                {
-                    return refuse(tx, Refusal::InvitationUnusable);
-                }
-                enum Addressed {
-                    No,
-                    ToApplicant,
-                    ToSomeoneElse,
-                }
-                let addressed = match (found.email.as_deref(), email.as_deref()) {
-                    (None, _) => Addressed::No,
-                    (Some(to), Some(applied)) if to == applied => Addressed::ToApplicant,
-                    _ => Addressed::ToSomeoneElse,
-                };
-                match addressed {
-                    Addressed::No => (Some(found), None),
-                    Addressed::ToApplicant => {
-                        if let Some(tenant) = found.tenant
-                            && !tenant_is_open(tx, tenant)?
-                        {
-                            return refuse(tx, Refusal::InvitationUnusable);
-                        }
-                        (None, Some(found.id))
-                    }
-                    Addressed::ToSomeoneElse => {
-                        return refuse(tx, Refusal::InvitationUnusable);
-                    }
-                }
-            }
-            None => {
-                if policy.registration == Registration::InviteOnly {
-                    return refuse(tx, Refusal::InvitationRequired);
-                }
-                (None, None)
-            }
+        // Judged again inside the writer so a policy change committed in flight decides this application.
+        let identity = provider.as_deref().zip(subject.as_deref());
+        let (redeemed, deferred) = match admissible(tx, presented, identity, email.as_deref(), now)?
+        {
+            Ok(Admissible { redeemed, deferred }) => (redeemed, deferred),
+            Err(refusal) => return refuse(tx, refusal),
         };
 
         let taken: bool = match (&username, &provider, &subject, &email) {
@@ -928,12 +956,10 @@ pub fn register_with(
 }
 
 fn refuse(tx: &Transaction<'_>, reason: Refusal) -> Result<Admission> {
-    audit(
+    audit_flood(
         tx,
         Event::RegistrationRefused,
         None,
-        None,
-        false,
         Some(&format!("{reason:?}")),
     )?;
     Ok(Admission::Refused(reason))
@@ -1269,14 +1295,14 @@ pub fn installations(
     .collect()
 }
 
+/// Removes invitations, with the addresses they name, `INVITATION_RETAIN_MS` after they expired. A spent
+/// or revoked one goes at the same time, so an administrator's list keeps showing what became of it.
 pub fn purge_expired_invitations(store: &Store, now: UnixMillis, limit: u32) -> Result<usize> {
     store.writer().write(move |tx| {
         let removed = tx.execute(
             "DELETE FROM invitations WHERE token_digest IN
-             (SELECT token_digest FROM invitations
-              WHERE expires_ms <= ?1 OR redeemed_ms IS NOT NULL OR revoked_ms IS NOT NULL
-              LIMIT ?2)",
-            params![now.0, limit],
+             (SELECT token_digest FROM invitations WHERE expires_ms <= ?1 LIMIT ?2)",
+            params![now.0.saturating_sub(INVITATION_RETAIN_MS), limit],
         )?;
         Ok(removed)
     })

@@ -414,7 +414,8 @@ pub(crate) fn audit(
 const FLOOD_ROWS: i64 = 5;
 const FLOOD_WINDOW_MS: i64 = 10_000;
 
-fn audit_flood(
+/// Audits an event a stranger can cause at will: past a few rows a window, further ones are dropped.
+pub(crate) fn audit_flood(
     tx: &Transaction<'_>,
     event: Event,
     subject: Option<UserId>,
@@ -438,7 +439,8 @@ fn audit_flood(
     Ok(())
 }
 
-fn record_flood(
+/// `audit_flood` for a caller holding no transaction: once the window is full it does not wake the writer.
+pub(crate) fn record_flood(
     store: &Store,
     event: Event,
     subject: Option<UserId>,
