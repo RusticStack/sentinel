@@ -1982,6 +1982,7 @@ fn job(path: &str, node: &Node, policy: &ResourcePolicy, inputs: &Inputs) -> Res
                     condition: &condition,
                     outputs: &outputs,
                     handoff: &handoff,
+                    checkouts: &checkouts,
                     finalize: &finalize,
                     steps: &steps,
                     artifacts: &artifacts,
@@ -2033,6 +2034,7 @@ struct Shapes<'a> {
     condition: &'a Option<Expr>,
     outputs: &'a [String],
     handoff: &'a [Handoff],
+    checkouts: &'a [Checkout],
     finalize: &'a Option<Finalize>,
     steps: &'a [Step],
     artifacts: &'a [Artifact],
@@ -2143,6 +2145,16 @@ fn reuse(path: &str, node: &Node, shapes: &Shapes<'_>) -> Result<Reuse> {
             SchemaErrorKind::Invalid(format!(
                 "a job that opts into reuse cannot take a handoff, found `{}` of `{}`; the bytes it brings are not in the key",
                 handoff.artifact, handoff.from
+            )),
+        ));
+    }
+    // An additional checkout names a branch, and the commit it resolves to for a run is not in the key.
+    if let Some(extra) = shapes.checkouts.first() {
+        return Err(err(
+            path,
+            SchemaErrorKind::Invalid(format!(
+                "a job that opts into reuse cannot check out another repository, found one at `{}`; the commit it brings is not in the key",
+                extra.path
             )),
         ));
     }

@@ -105,7 +105,7 @@ A **task result** is a job's success plus the workspace trees it declared as its
 
 **Nothing is reused by default.** A job without `reuse:` never touches the store: no lookup, no entry, no seal. There is no class, no key shape and no flag that makes an arbitrary shell command's success reusable. The boundary is the document's own declaration, so a pipeline that says nothing always executes, and the only way to opt in is to name the inputs the task has and the outputs it produces.
 
-**The key is the whole declared identity.** `sentinel_pipeline::reuse::key` hashes one length-prefixed record (`sentinel.task-result/1`) over:
+**The key is the whole declared identity.** `sentinel_pipeline::reuse::key` hashes one length-prefixed record (`sentinel.task-result/2`) over:
 
 | Component | What it is |
 |---|---|
@@ -116,6 +116,7 @@ A **task result** is a job's success plus the workspace trees it declared as its
 | Toolchain identity | `Scope::toolchain_digest` of `name@digest` — the same 32 bytes the cache scope carries, so the two stores cannot disagree about "the toolchain" |
 | Command | per step: its id, its shell, its workdir, its timeout and the exact `run` text |
 | Declared environment | per step: the job's `env` with the step's `env` overriding by name, sorted, so the merged environment a step sees is exactly what the key covers |
+| Checkout history | how much of the past the checkout carries, because a step can read it |
 | Captured paths | each `reuse.paths` entry, in declaration order: a different capture set restores different trees |
 | Declared inputs | each `reuse.inputs` pattern with the digest `hash_files` resolved it to in the fresh checkout, in declaration order |
 
@@ -127,6 +128,7 @@ Everything the key cannot cover is refused by the loader rather than guessed at,
 - a job or step **`if`** — nothing of a served job runs, so no condition could be re-decided;
 - step or job **`outputs`** — the [declared output values](pipeline-schema.md#declared-outputs) are text a dependent job reads, and no step of a served job runs to write one;
 - **`handoff`** — another job's artifact bytes are an input the key cannot name, so a result sealed with one could be served for different bytes;
+- **`checkout.repositories`** — an additional repository's branch resolves to a commit the key does not name;
 - **`finalize`** — a finalizer runs when the job's steps end, and a served job runs none;
 - a step-triggered artifact (**`when: step:<id>`**) — it publishes at a completion a served result never reaches.
 
