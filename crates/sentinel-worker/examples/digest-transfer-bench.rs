@@ -179,14 +179,14 @@ impl Sink for Publisher {
         self.reporter()
             .is_some_and(|r| r.artifact_offer(attempt, name, entries, last).is_ok())
     }
-    fn held(&self, attempt: AttemptId, _name: &str) -> Option<Vec<u32>> {
+    fn held(&self, attempt: AttemptId, _name: &str) -> Result<Vec<u32>, ArtifactCode> {
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             if let Some(held) = self.state.lock().unwrap().held.get(&attempt).cloned() {
-                return Some(held);
+                return Ok(held);
             }
             if Instant::now() > deadline {
-                return None;
+                return Err(ArtifactCode::Store);
             }
             thread::sleep(Duration::from_millis(1));
         }

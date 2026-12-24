@@ -433,8 +433,8 @@ struct State {
     leftovers: Vec<Leftover>,
     recovering: HashMap<AttemptId, Arc<LogPipe>>,
     artifact_waits: HashMap<AttemptId, Arc<Watch>>,
-    /// Runner-mode artifact publications in flight, one per lease: the sandbox's `upload-artifact` waits on
-    /// the controller's answer through its own watch.
+    /// Runner-mode artifact publications the controller may still hold open, one per lease, from the begin to
+    /// the verdict or the end of the session: the sandbox's `upload-artifact` waits on its own watch.
     runner_waits: HashMap<[u8; 16], Arc<Watch>>,
     draining: bool,
     /// Runner-mode leases this worker holds, with the configuration once the controller delivers it.
@@ -547,15 +547,23 @@ fn wipe(bytes: &mut Vec<u8>) {
     bytes.clear();
 }
 
-/// The gate makes each frame's check-and-send atomic against a verdict closing the artifact.
-#[derive(Default)]
+/// One artifact publication and the controller's answers to it. The gate makes each frame's check-and-send atomic
+/// against a verdict closing the artifact.
 struct Watch {
-    reply: Mutex<Option<Reply>>,
+    /// Answers carry the artifact's name: one that arrives late belongs to a publication already given up.
+    name: String,
+    slot: Mutex<Slot>,
     cv: std::sync::Condvar,
     gate: Mutex<()>,
 }
 
-#[derive(Clone)]
+#[derive(Default)]
+struct Slot {
+    granted: bool,
+    reply: Option<Reply>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
 enum Reply {
     Granted,
     Done(ArtifactCode),
@@ -563,46 +571,78 @@ enum Reply {
     Held(Vec<u32>),
 }
 
+impl Slot {
+    fn done(&self) -> Option<ArtifactCode> {
+        match self.reply {
+            Some(Reply::Done(code)) => Some(code),
+            _ => None,
+        }
+    }
+
+    /// A verdict is final: nothing that arrives after it is an answer to this publication.
+    fn put(&mut self, reply: Reply) {
+        if self.done().is_some() {
+            return;
+        }
+        if reply == Reply::Granted {
+            self.granted = true;
+        }
+        self.reply = Some(reply);
+    }
+}
+
 impl Watch {
+    fn new(name: &str) -> Arc<Watch> {
+        Arc::new(Watch {
+            name: name.to_owned(),
+            slot: Mutex::default(),
+            cv: std::sync::Condvar::new(),
+            gate: Mutex::default(),
+        })
+    }
+    fn slot(&self) -> std::sync::MutexGuard<'_, Slot> {
+        self.slot.lock().unwrap_or_else(|p| p.into_inner())
+    }
     fn resolve(&self, reply: Reply) {
-        *self.reply.lock().unwrap_or_else(|p| p.into_inner()) = Some(reply);
+        self.slot().put(reply);
         self.cv.notify_all();
     }
-    /// Drop the answer heard so far, so the next phase of one publication waits for its own.
-    fn clear(&self) {
-        *self.reply.lock().unwrap_or_else(|p| p.into_inner()) = None;
+    /// The runner frames answer a begin and an end with the same code: the first `Stored` is the grant, and
+    /// every other answer closes the publication. Returns whether it is closed.
+    fn answer_runner(&self, code: ArtifactCode) -> bool {
+        let mut slot = self.slot();
+        let grant = code == ArtifactCode::Stored && !slot.granted;
+        slot.put(if grant {
+            Reply::Granted
+        } else {
+            Reply::Done(code)
+        });
+        let closed = slot.done().is_some();
+        drop(slot);
+        self.cv.notify_all();
+        closed
     }
-    fn peek(&self) -> Option<Reply> {
-        self.reply.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    fn done(&self) -> Option<ArtifactCode> {
+        self.slot().done()
     }
+    /// The next answer. A grant and a held list belong to one phase of the publication and are taken with the
+    /// lock held, so the phase after it waits for its own answer; a verdict stays for whoever asks next.
     fn wait_reply(&self, timeout: Duration) -> Option<Reply> {
-        let slot = self.reply.lock().unwrap_or_else(|p| p.into_inner());
-        let (slot, waited) = self
+        let (mut slot, _) = self
             .cv
-            .wait_timeout_while(slot, timeout, |r| r.is_none())
+            .wait_timeout_while(self.slot(), timeout, |slot| slot.reply.is_none())
             .unwrap_or_else(|p| p.into_inner());
-        if waited.timed_out() {
-            return None;
+        match slot.done() {
+            Some(code) => Some(Reply::Done(code)),
+            None => slot.reply.take(),
         }
-        slot.clone()
     }
     fn wait_done(&self, timeout: Duration) -> Option<ArtifactCode> {
-        let deadline = Instant::now() + timeout;
-        let mut slot = self.reply.lock().unwrap_or_else(|p| p.into_inner());
-        loop {
-            if let Some(Reply::Done(code)) = &*slot {
-                return Some(*code);
-            }
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return None;
-            }
-            let (s, _) = self
-                .cv
-                .wait_timeout(slot, remaining)
-                .unwrap_or_else(|p| p.into_inner());
-            slot = s;
-        }
+        self.cv
+            .wait_timeout_while(self.slot(), timeout, |slot| slot.done().is_none())
+            .unwrap_or_else(|p| p.into_inner())
+            .0
+            .done()
     }
 }
 
@@ -1690,7 +1730,7 @@ impl Inner {
             return false;
         };
         let _gate = watch.gate.lock().unwrap_or_else(|p| p.into_inner());
-        if matches!(watch.peek(), Some(Reply::Done(_))) {
+        if watch.done().is_some() {
             return false;
         }
         let Some(reporter) = self.state().reporter.clone() else {
@@ -1782,104 +1822,91 @@ impl Inner {
         sealed: &sentinel_actions::Sealed<'_>,
     ) -> sentinel_actions::Published {
         use sentinel_actions::Published;
-        let watch = Arc::new(Watch::default());
+        use std::io::Read as _;
+        let watch = Watch::new(sealed.name);
         let reporter = {
             let mut state = self.state();
             let Some(reporter) = state.reporter.clone() else {
                 return Published::Refused("store");
             };
-            state.runner_waits.insert(lease, Arc::clone(&watch));
+            // The controller ends the whole session on a second begin for a lease, so an artifact it may
+            // still hold open refuses this one here.
+            let std::collections::hash_map::Entry::Vacant(open) = state.runner_waits.entry(lease)
+            else {
+                return Published::Refused("store");
+            };
             if reporter
                 .runner_artifact_begin(lease, sealed.name, sealed.len, sealed.digest)
                 .is_err()
             {
-                state.runner_waits.remove(&lease);
                 return Published::Refused("store");
             }
+            open.insert(Arc::clone(&watch));
             reporter
         };
         match watch.wait_reply(REPLY_TIMEOUT) {
-            Some(Reply::Granted) => watch.clear(),
-            Some(Reply::Done(code)) => {
-                self.state().runner_waits.remove(&lease);
-                return published(code);
-            }
-            _ => {
-                self.state().runner_waits.remove(&lease);
-                return Published::Refused("store");
-            }
+            Some(Reply::Granted) => {}
+            Some(Reply::Done(code)) => return published(code),
+            _ => return Published::Refused("store"),
         }
-        use std::io::Read as _;
-        let mut file = match std::fs::File::open(sealed.path) {
-            Ok(file) => file,
-            Err(_) => {
-                self.fail_runner(&watch, lease, false);
-                return Published::Refused("store");
-            }
-        };
-        let mut buf = vec![0u8; sentinel_protocol::limits::MAX_ARTIFACT_CHUNK_BYTES];
-        let mut seq = 0u32;
-        let mut sent = 0u64;
-        loop {
-            if let Some(Reply::Done(code)) = watch.peek() {
-                self.state().runner_waits.remove(&lease);
-                return published(code);
-            }
-            let got = match file.read(&mut buf) {
-                Ok(0) => break,
-                Ok(got) => got,
-                Err(_) => {
-                    self.fail_runner(&watch, lease, true);
+        // A body that cannot be read to its end is closed short: the controller checks its length and digest,
+        // refuses it and drops the stage, so the verdict covers a local fault too.
+        if let Ok(mut file) = std::fs::File::open(sealed.path) {
+            let mut buf = vec![0u8; sentinel_protocol::limits::MAX_ARTIFACT_CHUNK_BYTES];
+            let mut seq = 0u32;
+            loop {
+                let got = match file.read(&mut buf) {
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Ok(0) | Err(_) => break,
+                    Ok(got) => got,
+                };
+                if let Some(code) = watch.done() {
+                    return published(code);
+                }
+                if reporter
+                    .runner_artifact_data(lease, seq, &buf[..got])
+                    .is_err()
+                {
                     return Published::Refused("store");
                 }
-            };
-            if reporter
-                .runner_artifact_data(lease, seq, &buf[..got])
-                .is_err()
-            {
-                watch.resolve(Reply::Done(ArtifactCode::Store));
-                let code = watch.wait_done(REPLY_TIMEOUT);
-                self.state().runner_waits.remove(&lease);
-                return published(code.unwrap_or(ArtifactCode::Store));
+                seq += 1;
             }
-            seq += 1;
-            sent += got as u64;
         }
-        if sent != sealed.len {
-            self.fail_runner(&watch, lease, true);
+        if let Some(code) = watch.done() {
+            return published(code);
+        }
+        if reporter.runner_artifact_end(lease, sealed.name).is_err() {
             return Published::Refused("store");
         }
-        {
-            let _gate = watch.gate.lock().unwrap_or_else(|p| p.into_inner());
-            if let Some(Reply::Done(code)) = watch.peek() {
-                self.state().runner_waits.remove(&lease);
-                return published(code);
-            }
-            if reporter.runner_artifact_end(lease, sealed.name).is_err() {
-                watch.resolve(Reply::Done(ArtifactCode::Store));
-            }
-        }
-        let code = watch
-            .wait_done(REPLY_TIMEOUT)
-            .unwrap_or(ArtifactCode::Store);
-        self.state().runner_waits.remove(&lease);
-        published(code)
+        published(
+            watch
+                .wait_done(REPLY_TIMEOUT)
+                .unwrap_or(ArtifactCode::Store),
+        )
     }
 
-    /// Fail a publication whose body could not be sent. The controller holds a stage for it, so the link is
-    /// told the artifact ended rather than left open; `abort` sends no body, which the controller reads as a
-    /// short artifact and discards.
-    fn fail_runner(&self, watch: &Arc<Watch>, lease: [u8; 16], abort: bool) {
-        if abort {
-            let reporter = self.state().reporter.clone();
-            if let Some(reporter) = reporter {
-                let _ = reporter.runner_artifact_end(lease, "");
-            }
+    /// Ends a publication the controller never answered. It is closed there too: the controller admits one artifact
+    /// per attempt, and a begin that finds this one still open ends the session.
+    fn give_up(&self, attempt: AttemptId, name: &str) {
+        let reporter = {
+            let mut state = self.state();
+            state.artifact_waits.remove(&attempt);
+            state.reporter.clone()
+        };
+        if let Some(reporter) = reporter {
+            let _ = reporter.artifact_absent(attempt, name, 1);
         }
-        watch.resolve(Reply::Done(ArtifactCode::Store));
-        let _ = watch.wait_done(REPLY_TIMEOUT);
-        self.state().runner_waits.remove(&lease);
     }
+
+    /// The watch an answer about `name` belongs to.
+    fn artifact_watch(&self, attempt: AttemptId, name: &str) -> Option<Arc<Watch>> {
+        self.state()
+            .artifact_waits
+            .get(&attempt)
+            .filter(|watch| watch.name == name)
+            .cloned()
+    }
+
     /// What this worker's runner-mode cache tree holds, per repository: the sum of every file under
     /// `actions/cache/<repo>`, which is the figure the tenant's `actions_cache` class is charged.
     fn actions_bytes(&self) -> Vec<(sentinel_core::RepoId, u64)> {
@@ -1998,7 +2025,7 @@ impl artifacts::Sink for Inner {
     }
 
     fn begin(&self, attempt: AttemptId, name: &str) -> Option<ArtifactCode> {
-        let watch = Arc::new(Watch::default());
+        let watch = Watch::new(name);
         let reporter = {
             let mut state = self.state();
             let reporter = state.reporter.clone();
@@ -2020,12 +2047,13 @@ impl artifacts::Sink for Inner {
         }
         match watch.wait_reply(REPLY_TIMEOUT) {
             Some(Reply::Granted) => None,
-            answer => {
+            Some(Reply::Done(code)) => {
                 self.state().artifact_waits.remove(&attempt);
-                match answer {
-                    Some(Reply::Done(code)) => Some(code),
-                    _ => Some(ArtifactCode::Store),
-                }
+                Some(code)
+            }
+            _ => {
+                self.give_up(attempt, name);
+                Some(ArtifactCode::Store)
             }
         }
     }
@@ -2043,20 +2071,19 @@ impl artifacts::Sink for Inner {
         })
     }
 
-    fn held(&self, attempt: AttemptId, _name: &str) -> Option<Vec<u32>> {
-        let watch = self.state().artifact_waits.get(&attempt).cloned()?;
+    fn held(&self, attempt: AttemptId, name: &str) -> std::result::Result<Vec<u32>, ArtifactCode> {
+        let Some(watch) = self.state().artifact_waits.get(&attempt).cloned() else {
+            return Err(ArtifactCode::Stale);
+        };
         match watch.wait_reply(REPLY_TIMEOUT) {
-            Some(Reply::Held(held)) => Some(held),
-            Some(Reply::Done(_)) => {
+            Some(Reply::Held(held)) => Ok(held),
+            Some(Reply::Done(code)) => {
                 self.state().artifact_waits.remove(&attempt);
-                None
+                Err(code)
             }
-            Some(Reply::Granted) | None => {
-                if watch.peek().is_none() {
-                    // No answer inside the reply window: the artifact is settled as a store fault.
-                    watch.resolve(Reply::Done(ArtifactCode::Store));
-                }
-                None
+            _ => {
+                self.give_up(attempt, name);
+                Err(ArtifactCode::Store)
             }
         }
     }
@@ -2079,7 +2106,7 @@ impl artifacts::Sink for Inner {
         };
         {
             let _gate = watch.gate.lock().unwrap_or_else(|p| p.into_inner());
-            if let Some(Reply::Done(code)) = watch.peek() {
+            if let Some(code) = watch.done() {
                 self.state().artifact_waits.remove(&attempt);
                 return code;
             }
@@ -2108,7 +2135,7 @@ impl artifacts::Sink for Inner {
                     if state.reporter.is_none() {
                         return ArtifactCode::Stale;
                     }
-                    let watch = Arc::new(Watch::default());
+                    let watch = Watch::new(name);
                     state.artifact_waits.insert(attempt, Arc::clone(&watch));
                     watch
                 }
@@ -2116,7 +2143,7 @@ impl artifacts::Sink for Inner {
         };
         {
             let _gate = watch.gate.lock().unwrap_or_else(|p| p.into_inner());
-            if let Some(Reply::Done(code)) = watch.peek() {
+            if let Some(code) = watch.done() {
                 self.state().artifact_waits.remove(&attempt);
                 return code;
             }
@@ -2655,7 +2682,10 @@ impl LinkExecutor for Executor {
             state.reporter = None;
             (
                 state.live.values().map(|l| Arc::clone(&l.logs)).collect(),
-                state.artifact_waits.drain().map(|(_, w)| w).collect(),
+                std::mem::take(&mut state.artifact_waits)
+                    .into_values()
+                    .chain(std::mem::take(&mut state.runner_waits).into_values())
+                    .collect(),
             )
         };
         for pipe in pipes {
@@ -2666,42 +2696,33 @@ impl LinkExecutor for Executor {
         }
     }
 
-    fn artifact_granted(&self, attempt: AttemptId, _name: &str) {
-        let watch = self.state().artifact_waits.get(&attempt).cloned();
-        if let Some(watch) = watch {
+    fn artifact_granted(&self, attempt: AttemptId, name: &str) {
+        if let Some(watch) = self.artifact_watch(attempt, name) {
             let _gate = watch.gate.lock().unwrap_or_else(|p| p.into_inner());
             watch.resolve(Reply::Granted);
         }
     }
 
-    fn artifact_held(&self, attempt: AttemptId, _name: &str, held: &[u32]) {
-        let watch = self.state().artifact_waits.get(&attempt).cloned();
-        if let Some(watch) = watch {
+    fn artifact_held(&self, attempt: AttemptId, name: &str, held: &[u32]) {
+        if let Some(watch) = self.artifact_watch(attempt, name) {
             watch.resolve(Reply::Held(held.to_vec()));
         }
     }
 
-    fn artifact_verdict(&self, attempt: AttemptId, _name: &str, code: ArtifactCode) {
-        let watch = self.state().artifact_waits.get(&attempt).cloned();
-        if let Some(watch) = watch {
+    fn artifact_verdict(&self, attempt: AttemptId, name: &str, code: ArtifactCode) {
+        if let Some(watch) = self.artifact_watch(attempt, name) {
             let _gate = watch.gate.lock().unwrap_or_else(|p| p.into_inner());
             watch.resolve(Reply::Done(code));
         }
     }
 
-    fn runner_artifact_answered(&self, lease: [u8; 16], _name: &str, code: ArtifactCode) {
-        let watch = self.state().runner_waits.get(&lease).cloned();
-        let Some(watch) = watch else {
-            return;
-        };
-        let done = matches!(watch.peek(), Some(Reply::Done(_)));
-        let _gate = watch.gate.lock().unwrap_or_else(|p| p.into_inner());
-        // The begin's grant is `Stored`, and the artifact is still open after it: that resolves the grant
-        // rather than closing the publication, so the body that follows is accepted.
-        if code == ArtifactCode::Stored && !done {
-            watch.resolve(Reply::Granted);
-        } else {
-            watch.resolve(Reply::Done(code));
+    fn runner_artifact_answered(&self, lease: [u8; 16], name: &str, code: ArtifactCode) {
+        let mut state = self.state();
+        if let std::collections::hash_map::Entry::Occupied(open) = state.runner_waits.entry(lease)
+            && open.get().name == name
+            && open.get().answer_runner(code)
+        {
+            open.remove();
         }
     }
 
@@ -2800,6 +2821,9 @@ impl Drop for Inner {
 #[cfg(test)]
 #[path = "../tests/support/live.rs"]
 mod live;
+
+#[cfg(test)]
+mod publication_tests;
 
 #[cfg(test)]
 mod tests {
@@ -3024,7 +3048,7 @@ mod bookkeeping_tests {
         secrets::{DeliveryBundle, DeliveryTarget, DeliveryValue, TargetKind},
     };
 
-    fn executor(root: &Path) -> (Executor, Arc<Mutex<Vec<String>>>) {
+    pub(super) fn executor(root: &Path) -> (Executor, Arc<Mutex<Vec<String>>>) {
         for dir in [
             crate::workspace::WORKSPACES_DIR,
             crate::spool::SPOOL_DIR,
