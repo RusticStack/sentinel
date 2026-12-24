@@ -280,9 +280,19 @@ class RecordStamps(unittest.TestCase):
             self.assertIn(marker, code, name)
 
 
+def setUpModule():
+    # The helpers below start real harnesses. The host's own lock may be held by whatever started these tests,
+    # and a harness waiting for it would never end.
+    global LOCK
+    scratch = tempfile.mkdtemp(prefix="bench-hygiene-")
+    unittest.addModuleCleanup(shutil.rmtree, scratch, ignore_errors=True)
+    LOCK = os.path.join(scratch, "verify.lock")
+
+
 def run_bash(script, *args, **env):
     """Runs `script` with SENTINEL_SRC, SENTINEL_BIN, SENTINEL_BENCH_HOST_LABEL and SHUF_SEED removed from the environment unless given."""
     base = {k: v for k, v in os.environ.items() if k not in ("SENTINEL_SRC", "SENTINEL_BIN", "SENTINEL_BENCH_HOST_LABEL", "SHUF_SEED")}
+    base["SENTINEL_VERIFY_LOCK"] = LOCK
     return subprocess.run(["bash", "-c", script, "bash", *args], capture_output=True, text=True, env={**base, **env})
 
 
@@ -364,6 +374,7 @@ def run_py(*args, **env):
     """Runs a bench script with the build and host variables removed from the environment unless given."""
     base = {k: v for k, v in os.environ.items()
             if k not in ("SENTINEL_SRC", "SENTINEL_BIN", "SENTINEL_BENCH_HOST_LABEL", "B05_STAMP")}
+    base["SENTINEL_VERIFY_LOCK"] = LOCK
     return subprocess.run([sys.executable, *args], capture_output=True, text=True, env={**base, **env})
 
 
