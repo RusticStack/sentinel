@@ -13,11 +13,16 @@ pub mod publish;
 pub mod remote;
 pub mod restore;
 pub mod scope;
+mod settled;
+mod times;
 
 pub use attach::{Attached, Committed, Costly, Stats, Target};
 pub use clone::Backend;
 pub use cost::{ClassFigures, CostBook, Estimate};
-pub use manifest::{Boundary, Compat, FileEntry, FilesBlob, Manifest, Request};
+pub use manifest::{
+    Basis, Beside, Boundary, Compat, DirEntry, FileEntry, FilesBlob, Manifest, Request, Source,
+    Sources,
+};
 pub use outcome::{Hit, Miss, Outcome};
 pub use scope::{Os, Platform, Scope};
 

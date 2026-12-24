@@ -6,13 +6,15 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
+use sentinel_cache::Beside;
 use sentinel_core::{AttemptId, Event, FailureClass, Fence, WorkerId};
 use sentinel_link::session::JobContext;
 use sentinel_pipeline::{RunSpec, compile::CompiledJob, expr::EvalError};
 use sentinel_protocol::{
+    cache::Class,
     logs::Stream,
     negotiate::Arch,
     summary::{AttemptSummary, CacheRecord, MAX_CACHE_RECORDS, StepOutcome, StepRecord},
@@ -28,6 +30,7 @@ use crate::{
     podman::{self, Container, DEFAULT_PIDS_LIMIT, Limits},
     recovery,
     sandbox::Sandbox,
+    sources::Checkout,
     workspace::Workspace,
 };
 
@@ -639,6 +642,7 @@ pub fn run(
             report.event(job.attempt, job.fence, Event::StepsStarted);
             let started = Instant::now();
             let mut publications = artifacts::StepPublications::default();
+            let mut sources = None;
             let (verdict, workspace, sandbox, secret_directory, outputs, served) = match prepared {
                 // A served result runs nothing: no step, no container, no cache restore. The declared trees
                 // are already in the workspace, so finalization publishes artifacts from them.
@@ -667,7 +671,9 @@ pub fn run(
                         sandbox,
                         secret_directory,
                         outputs,
+                        checkout,
                     } = executed;
+                    sources = checkout;
                     (
                         verdict,
                         workspace,
@@ -742,6 +748,7 @@ pub fn run(
                 sandbox,
                 secret_directory,
                 outputs,
+                sources,
                 served,
                 cancel,
             );
@@ -868,6 +875,7 @@ fn prepare(
         false => None,
     };
     let mut served: Option<sentinel_protocol::summary::ReuseRecord> = None;
+    let mut checkout: Option<Checkout> = None;
     let outcome: Result<Option<Sandbox>> = (|| {
         // Everything that can fail on a plain error happens before the checkout thread exists: a return after
         // the spawn would destroy the workspace under a git process still writing into it.
@@ -896,6 +904,7 @@ fn prepare(
             }
             None => (job.images.anonymous_authfile().to_path_buf(), [0; 32]),
         };
+        let checkout_began = SystemTime::now();
         let spawned = std::thread::Builder::new()
             .name(format!("sentinel-checkout-{}", job.attempt))
             .spawn({
@@ -1036,7 +1045,18 @@ fn prepare(
             }
         }
         let store = job.store.clone();
-        let mut mounts = restore_caches(root, job, &declared, workspace.path(), &image, remote);
+        let mut mounts = restore_caches(
+            root,
+            job,
+            &declared,
+            workspace.path(),
+            checkout_began,
+            &image,
+            remote,
+        );
+        if matches!(isolation, Isolation::Container) {
+            checkout = date_sources(&job.caches, workspace.path());
+        }
         let (mut files, mut env) = (false, false);
         for target in &job.secret_bundle.targets {
             match target.target {
@@ -1134,6 +1154,7 @@ fn prepare(
             sandbox,
             secret_directory,
             outputs,
+            checkout,
         })),
         Ok(None) => {
             drop(outputs);
@@ -1177,6 +1198,7 @@ fn restore_caches(
     job: &mut Job,
     declared: &[sentinel_pipeline::schema::Cache],
     workspace: &Path,
+    checkout_began: SystemTime,
     image: &str,
     remote: Option<&dyn sentinel_cache::remote::Remote>,
 ) -> Vec<podman::Mount> {
@@ -1203,6 +1225,8 @@ fn restore_caches(
         workspace,
         workspace_mount: podman::WORKSPACE_MOUNT,
         backend: sentinel_cache::clone::detect(&cache_root),
+        checkout_began,
+        compiled: &[],
     };
     let tenant = job
         .context
@@ -1218,28 +1242,52 @@ fn restore_caches(
     };
     let toolchain = sentinel_cache::Scope::toolchain_digest(image.as_bytes());
     let owner = job.attempt.to_string();
-    job.caches = declared
-        .iter()
-        .filter_map(|decl| {
-            let scope = sentinel_cache::Scope::new(
-                tenant,
-                job.context.repo,
-                decl.class,
-                job.context.trust,
-                platform,
-                toolchain,
-                &decl.name,
-            )
-            .ok()?;
-            let key = decl
-                .key
-                .render(&context, sentinel_cache::attach::MAX_KEY_BYTES)
-                .ok();
-            Some(sentinel_cache::restore::restore_remote(
-                &env, decl, key, scope, &owner, remote,
-            ))
-        })
-        .collect();
+    let restore = |env: &sentinel_cache::restore::Context<'_>,
+                   decl: &sentinel_pipeline::schema::Cache| {
+        let scope = sentinel_cache::Scope::new(
+            tenant,
+            job.context.repo,
+            decl.class,
+            job.context.trust,
+            platform,
+            toolchain,
+            &decl.name,
+        )
+        .ok()?;
+        let key = decl
+            .key
+            .render(&context, sentinel_cache::attach::MAX_KEY_BYTES)
+            .ok();
+        Some(sentinel_cache::restore::restore_remote(
+            env, decl, key, scope, &owner, remote,
+        ))
+    };
+    // Compiler output first: it decides which times the dependencies beside it get.
+    let of = |compiler: bool| {
+        declared
+            .iter()
+            .filter(move |decl| (decl.class == Class::Compiler) == compiler)
+    };
+    let mut compiled = of(true)
+        .filter_map(|decl| restore(&env, decl))
+        .collect::<Vec<_>>();
+    let mut others = {
+        let env = sentinel_cache::restore::Context {
+            compiled: &compiled,
+            ..env
+        };
+        of(false)
+            .filter_map(|decl| restore(&env, decl))
+            .collect::<Vec<_>>()
+    };
+    let caches = if others.is_empty() {
+        compiled
+    } else {
+        others.append(&mut compiled);
+        others.sort_by_key(|attached| declared.iter().position(|d| d.name == attached.name));
+        others
+    };
+    job.caches = caches;
     job.caches
         .iter()
         .flat_map(|a| a.targets.iter())
@@ -1250,6 +1298,34 @@ fn restore_caches(
             read_only: false,
         })
         .collect()
+}
+
+/// Gives the sources that the restored compiler output was built from the times they had then, so that only what
+/// changed is built again. Restored dependencies that were not beside that output leave every source new: such a
+/// tree may hold outputs of its own, built from who knows which sources.
+fn date_sources(caches: &[sentinel_cache::attach::Attached], workspace: &Path) -> Option<Checkout> {
+    if !caches.iter().any(|c| c.scope.class == Class::Compiler) {
+        return None;
+    }
+    let mut checkout = Checkout::read(workspace)?;
+    let hits = |compiler: bool| {
+        caches.iter().filter_map(move |c| match &c.outcome {
+            sentinel_cache::Outcome::Hit(hit) if (c.scope.class == Class::Compiler) == compiler => {
+                Some((c, &hit.manifest))
+            }
+            _ => None,
+        })
+    };
+    let built: Option<Vec<_>> = hits(true)
+        .map(|(compiled, _)| {
+            hits(false)
+                .all(|(_, manifest)| compiled.basis.with(&manifest.files_digest).is_some())
+                .then_some(compiled.basis.sources.as_ref())
+                .flatten()
+        })
+        .collect();
+    checkout.date(workspace, &built.unwrap_or_default());
+    Some(checkout)
 }
 
 /// Exit codes 125-127 also come from the shell, so the runtime's `Error:` line decides.
@@ -1832,7 +1908,7 @@ fn describe(error: &EvalError) -> String {
     }
 }
 
-fn cache_worthy(verdict: &Verdict) -> bool {
+fn cache_worthy(verdict: &Verdict, _: Class) -> bool {
     match verdict {
         Verdict::Passed => true,
         Verdict::Failed(class, _) => matches!(
@@ -1890,6 +1966,8 @@ fn cache_record(attached: &sentinel_cache::attach::Attached, costly_hit: bool) -
 fn publish_caches(
     root: &Path,
     job: &mut Job,
+    verdict: &Verdict,
+    sources: Option<sentinel_cache::Sources>,
     report: &dyn Report,
     cancel: &Cancel,
 ) -> Vec<SealedCache> {
@@ -1900,7 +1978,22 @@ fn publish_caches(
     let cache_root = root.join(sentinel_cache::CACHE_DIR);
     let deadline = Instant::now() + sentinel_cache::publish::CACHE_PUBLISH_TIMEOUT;
     let canceled = || cancel.load(Ordering::Acquire);
-    for (index, attached) in job.caches.iter_mut().enumerate() {
+    let mut basis = sentinel_cache::Basis {
+        sources,
+        beside: Vec::new(),
+    };
+    // Compiler output last: its record names what it was built beside.
+    let mut order: Vec<usize> = (0..job.caches.len()).collect();
+    order.sort_by_key(|index| job.caches[*index].scope.class == Class::Compiler);
+    for index in order {
+        let attached = &mut job.caches[index];
+        if !cache_worthy(verdict, attached.scope.class) {
+            continue;
+        }
+        let compiler = attached.scope.class == Class::Compiler;
+        if compiler {
+            attached.basis = basis.clone();
+        }
         let started = Instant::now();
         let committed = sentinel_cache::publish::commit_with_budget(
             &cache_root,
@@ -1917,8 +2010,12 @@ fn publish_caches(
                 generation,
                 bytes,
                 reused_bytes,
+                listing,
                 ..
             }) => {
+                if !compiler {
+                    basis.beside.push(Beside { listing, at: None });
+                }
                 attached.stats.committed = Some(sentinel_cache::Committed::Sealed {
                     staged_bytes: bytes,
                     reused_bytes,
@@ -1934,6 +2031,15 @@ fn publish_caches(
                 }
             }
             Ok(sentinel_cache::publish::Published::Skipped(why)) => {
+                if !compiler
+                    && why == sentinel_cache::publish::SkipReason::Unchanged
+                    && let sentinel_cache::Outcome::Hit(hit) = &attached.outcome
+                {
+                    basis.beside.push(Beside {
+                        listing: hit.manifest.files_digest,
+                        at: attached.at,
+                    });
+                }
                 attached.stats.committed = Some(sentinel_cache::Committed::Skipped(why));
                 CacheOutcome::Skipped(why.as_str())
             }
@@ -1958,6 +2064,8 @@ struct PreparedExecution {
     sandbox: Sandbox,
     secret_directory: Option<SecretDirectory>,
     outputs: Option<OutputDirectory>,
+    /// Kept when the job declares a compiler cache and builds in this very checkout.
+    checkout: Option<Checkout>,
 }
 
 /// What preparation produced: a sandbox to run in, or a result already served into the workspace.
@@ -1980,6 +2088,7 @@ fn finalize(
     sandbox: Option<Sandbox>,
     secret_directory: Option<SecretDirectory>,
     outputs: Option<OutputDirectory>,
+    sources: Option<Checkout>,
     served: bool,
     cancel: &Cancel,
 ) -> Vec<SealedCache> {
@@ -1992,20 +2101,23 @@ fn finalize(
         report.cleanup_failed(job.attempt, "sandbox", &error.to_string());
     }
     drop(secret_directory);
-    let sealed = if synced && cache_worthy(verdict) {
-        let sealed = publish_caches(root, job, report, cancel);
-        // A served result is already sealed; re-sealing it would walk the trees it just restored to learn
-        // nothing. A result that ran is sealed here, over the same declared trees, for the next run.
-        if !served {
-            publish_result(root, job, report, cancel);
-        }
-        sealed
+    let sealed = if synced {
+        let sources = sources
+            .filter(|_| cache_worthy(verdict, Class::Compiler))
+            .map(|checkout| checkout.finish(workspace.path()));
+        publish_caches(root, job, verdict, sources, report, cancel)
+    } else {
+        Vec::new()
+    };
+    // A served result is already sealed; re-sealing it would walk the trees it just restored to learn
+    // nothing. A result that ran is sealed here, over the same declared trees, for the next run.
+    if synced && !served && cache_worthy(verdict, Class::Results) {
+        publish_result(root, job, report, cancel);
     } else {
         // A failed attempt seals no result: the entry it may have served is untouched, and a job that ran
         // and failed leaves nothing a later run could mistake for a passing result.
         job.reuse_seal = None;
-        Vec::new()
-    };
+    }
     discard_workspace(report, job.attempt, workspace);
     sealed
 }
@@ -2257,14 +2369,24 @@ mod tests {
 
     #[test]
     fn publication_follows_whether_the_commands_ran() {
-        assert!(cache_worthy(&Verdict::Passed));
+        let all = [
+            Class::Downloads,
+            Class::Compiler,
+            Class::Dependencies,
+            Class::Results,
+        ];
+        for class in all {
+            assert!(cache_worthy(&Verdict::Passed, class), "{class:?}");
+        }
         for class in [
             FailureClass::CommandFailed,
             FailureClass::CommandSignaled,
             FailureClass::OutOfMemory,
         ] {
-            assert!(
-                cache_worthy(&Verdict::Failed(class, String::new())),
+            let failed = Verdict::Failed(class, String::new());
+            assert_eq!(
+                all.map(|cache| cache_worthy(&failed, cache)),
+                [true; 4],
                 "{class:?}"
             );
         }
@@ -2279,8 +2401,10 @@ mod tests {
             FailureClass::Reconciled,
             FailureClass::QueueTimeout,
         ] {
-            assert!(
-                !cache_worthy(&Verdict::Failed(class, String::new())),
+            let failed = Verdict::Failed(class, String::new());
+            assert_eq!(
+                all.map(|cache| cache_worthy(&failed, cache)),
+                [false; 4],
                 "{class:?}"
             );
         }
@@ -2351,7 +2475,15 @@ mod tests {
         let mut job = job(spec());
         let declared = job.spec.pipeline.jobs[0].spec.cache.clone();
         let image = format!("example.test/i@{}", job.digest);
-        let mounts = restore_caches(&root, &mut job, &declared, &ws, &image, None);
+        let mounts = restore_caches(
+            &root,
+            &mut job,
+            &declared,
+            &ws,
+            SystemTime::now(),
+            &image,
+            None,
+        );
 
         assert_eq!(job.caches.len(), 1);
         let attached = &job.caches[0];
@@ -2536,11 +2668,19 @@ mod tests {
         let mut job = job(spec());
         let declared = job.spec.pipeline.jobs[0].spec.cache.clone();
         let image = format!("example.test/i@{}", job.digest);
-        restore_caches(&root, &mut job, &declared, &ws, &image, None);
+        restore_caches(
+            &root,
+            &mut job,
+            &declared,
+            &ws,
+            SystemTime::now(),
+            &image,
+            None,
+        );
         fs::write(ws.join("vendor/lib"), b"new").unwrap();
         let notes = Notes::default();
         let flag: Cancel = Arc::new(AtomicBool::new(false));
-        let sealed = publish_caches(&root, &mut job, &notes, &flag);
+        let sealed = publish_caches(&root, &mut job, &Verdict::Passed, None, &notes, &flag);
         assert_eq!(sealed.len(), 1, "one sealed generation is one offer");
         assert_eq!(sealed[0].index, 0);
         assert!(sealed[0].generation.starts_with("gen-"));
@@ -2580,12 +2720,20 @@ mod tests {
         job.cache_budget_bytes = BUDGET;
         let declared = job.spec.pipeline.jobs[0].spec.cache.clone();
         let image = format!("example.test/i@{}", job.digest);
-        restore_caches(&root, &mut job, &declared, &ws, &image, None);
+        restore_caches(
+            &root,
+            &mut job,
+            &declared,
+            &ws,
+            SystemTime::now(),
+            &image,
+            None,
+        );
         let huge = fs::File::create(ws.join("vendor/lib")).unwrap();
         huge.set_len(BUDGET / 4 + 1).unwrap();
         let notes = Notes::default();
         let flag: Cancel = Arc::new(AtomicBool::new(false));
-        let sealed = publish_caches(&root, &mut job, &notes, &flag);
+        let sealed = publish_caches(&root, &mut job, &Verdict::Passed, None, &notes, &flag);
 
         assert!(sealed.is_empty());
         assert!(matches!(
@@ -2653,7 +2801,15 @@ mod tests {
             let declared = job.spec.pipeline.jobs[0].spec.cache.clone();
             let image = format!("example.test/i@{}", job.digest);
             let source = Granting(offered);
-            restore_caches(&root, &mut job, &declared, &ws, &image, Some(&source));
+            restore_caches(
+                &root,
+                &mut job,
+                &declared,
+                &ws,
+                SystemTime::now(),
+                &image,
+                Some(&source),
+            );
             assert_eq!(job.caches[0].outcome, want, "budget {budget}");
         }
     }
@@ -2667,11 +2823,19 @@ mod tests {
         let mut job = job(spec());
         let declared = job.spec.pipeline.jobs[0].spec.cache.clone();
         let image = format!("example.test/i@{}", job.digest);
-        restore_caches(&root, &mut job, &declared, &ws, &image, None);
+        restore_caches(
+            &root,
+            &mut job,
+            &declared,
+            &ws,
+            SystemTime::now(),
+            &image,
+            None,
+        );
         fs::write(ws.join("vendor/lib"), b"new").unwrap();
         let notes = Notes::default();
         let flag: Cancel = Arc::new(AtomicBool::new(false));
-        let sealed = publish_caches(&root, &mut job, &notes, &flag);
+        let sealed = publish_caches(&root, &mut job, &Verdict::Passed, None, &notes, &flag);
         let generation = sealed[0].generation.clone();
 
         offer_caches(&root, &job, &sealed, None, &flag);
@@ -2705,6 +2869,85 @@ mod tests {
         assert_eq!(offered_len, expected);
     }
 
+    /// A checkout of `body` committed as `src`, and a job that keeps `vendor` and `target` for it.
+    fn built(temp: &Path, ws: &str, body: &str) -> PathBuf {
+        let git = |dir: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(dir)
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.test"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{args:?}: {out:?}");
+        };
+        let origin = temp.join("origin");
+        if !origin.exists() {
+            fs::create_dir(&origin).unwrap();
+            git(&origin, &["init", "-q", "."]);
+            fs::write(origin.join("f.lock"), b"locked").unwrap();
+        }
+        fs::write(origin.join("src"), body).unwrap();
+        git(&origin, &["add", "-A"]);
+        git(&origin, &["commit", "-q", "--allow-empty", "-m", "x"]);
+        git(temp, &["clone", "-q", "origin", ws]);
+        temp.join(ws)
+    }
+
+    #[test]
+    fn a_changed_source_is_newer_than_every_restored_output_and_an_unchanged_one_is_not() {
+        const TICK: Duration = Duration::from_millis(50);
+        let yaml = "schema: 1\non: [push]\njobs:\n  main:\n    image: example.test/i:1\n    cache:\n      - {name: out, class: compiler, key: \"out-${{ hash_files('f.lock') }}\", paths: [target]}\n      - {name: deps, key: \"deps-${{ hash_files('f.lock') }}\", paths: [vendor]}\n    steps: [{id: build, run: make}]\n";
+        let spec = RunSpec::new(
+            PinnedSource::new("file:///nowhere", &"a".repeat(40), Some("main")).unwrap(),
+            compile_str(yaml).unwrap(),
+        )
+        .unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("worker");
+        let mut job = job(spec);
+        let declared = job.spec.pipeline.jobs[0].spec.cache.clone();
+        let image = format!("example.test/i@{}", job.digest);
+        let (notes, flag) = (Notes::default(), Cancel::default());
+        let time = |ws: &Path, rel: &str| fs::metadata(ws.join(rel)).unwrap().modified().unwrap();
+        let mut run = |ws: &str, body: &str, build: bool, publish: &[Class]| {
+            let began = SystemTime::now();
+            let ws = built(temp.path(), ws, body);
+            restore_caches(&root, &mut job, &declared, &ws, began, &image, None);
+            let names: Vec<_> = job.caches.iter().map(|c| c.name.as_str()).collect();
+            assert_eq!(names, ["out", "deps"], "declaration order is kept");
+            let checkout = date_sources(&job.caches, &ws).unwrap();
+            std::thread::sleep(TICK);
+            if build {
+                fs::write(ws.join("vendor/lib"), body).unwrap();
+                fs::write(ws.join("target/app"), body).unwrap();
+            }
+            job.caches.retain(|c| publish.contains(&c.scope.class));
+            let sources = Some(checkout.finish(&ws));
+            publish_caches(&root, &mut job, &Verdict::Passed, sources, &notes, &flag);
+            std::thread::sleep(TICK);
+            ws
+        };
+        let both = [Class::Compiler, Class::Dependencies];
+
+        run("cold", "v1", true, &both);
+        let ws = run("unchanged", "v1", false, &both);
+        assert!(time(&ws, "src") < time(&ws, "target/app"), "stays warm");
+        assert!(time(&ws, "vendor/lib") <= time(&ws, "target/app"));
+
+        let ws = run("edited", "v2", true, &[Class::Compiler]);
+        assert!(time(&ws, "src") < time(&ws, "target/app"), "just rebuilt");
+        assert_eq!(fs::read(ws.join("target/app")).unwrap(), b"v2");
+
+        // The dependencies of that build were never sealed, so what is restored is not what it was built with.
+        let ws = run("other-dependencies", "v2", false, &[]);
+        assert_eq!(fs::read(ws.join("vendor/lib")).unwrap(), b"v1");
+        assert!(time(&ws, "vendor/lib") > time(&ws, "target/app"));
+        assert!(time(&ws, "src") > time(&ws, "vendor/lib"));
+
+        let ws = run("reverted", "v1", false, &[]);
+        assert!(time(&ws, "src") > time(&ws, "target/app"), "is built again");
+    }
+
     #[test]
     fn a_hit_that_paid_full_copy_records_the_flag() {
         let temp = tempfile::tempdir().unwrap();
@@ -2714,13 +2957,22 @@ mod tests {
         let mut job = job(spec());
         let declared = job.spec.pipeline.jobs[0].spec.cache.clone();
         let image = format!("example.test/i@{}", job.digest);
-        restore_caches(&root, &mut job, &declared, &ws, &image, None);
+        restore_caches(
+            &root,
+            &mut job,
+            &declared,
+            &ws,
+            SystemTime::now(),
+            &image,
+            None,
+        );
         let attached = &mut job.caches[0];
         attached.outcome = sentinel_cache::Outcome::Hit(Box::new(sentinel_cache::Hit {
             manifest: sentinel_cache::Manifest::writing(
                 &attached.scope,
                 &attached.key,
                 attached.compat.clone(),
+                attached.paths(),
             ),
             bytes: 100,
         }));
@@ -2753,7 +3005,7 @@ mod tests {
         files: &[(&str, &[u8])],
     ) {
         use sentinel_cache::{
-            manifest::{FileEntry, FilesBlob, Manifest},
+            manifest::{DirEntry, FileEntry, FilesBlob, Manifest},
             scope::{self, Os, Platform, Scope},
         };
         let platform = Platform {
@@ -2799,13 +3051,27 @@ mod tests {
                 size: body.len() as u64,
                 digest: Scope::toolchain_digest(body),
                 mode: 0o644,
+                mtime: 0,
             });
             total += body.len() as u64;
         }
         entries.sort_by(|a, b| a.path.cmp(&b.path));
-        let blob = FilesBlob { entries };
+        let dirs = ["payload/0", "payload/0/obj"].map(|path| DirEntry {
+            path: path.to_owned(),
+            mtime: 0,
+        });
+        let blob = FilesBlob {
+            entries,
+            dirs: dirs.into(),
+            ..FilesBlob::default()
+        };
         fs::write(gdir.join(scope::FILES_NAME), blob.encode()).unwrap();
-        let mut manifest = Manifest::writing(&scope, &key, compat);
+        let mut manifest = Manifest::writing(
+            &scope,
+            &key,
+            compat,
+            sentinel_cache::attach::paths_digest(decl.paths.iter().map(String::as_str)),
+        );
         manifest.bytes = total;
         manifest.files = blob.entries.len() as u32;
         manifest.files_digest = blob.digest();
@@ -2848,6 +3114,9 @@ mod tests {
             key: "cc-normal-ab".to_owned(),
             generation: None,
             outcome,
+            refused: false,
+            basis: Default::default(),
+            at: None,
             targets: Vec::new(),
             lease: None,
             scope,
@@ -2920,7 +3189,15 @@ mod tests {
         let image = format!("example.test/i@{}", job.digest);
         seal_compiler(&root, &job, &ws, &declared[0], &[("obj/a.o", b"object")]);
 
-        let mounts = restore_caches(&root, &mut job, &declared, &ws, &image, None);
+        let mounts = restore_caches(
+            &root,
+            &mut job,
+            &declared,
+            &ws,
+            SystemTime::now(),
+            &image,
+            None,
+        );
 
         assert_eq!(job.caches.len(), 1);
         let attached = &job.caches[0];

@@ -60,6 +60,7 @@ fn make_gen(entry: &Path, scope: &Scope, key: &str, name: &str, bytes: u64) -> P
             flags: String::new(),
             abi: "test".to_owned(),
         },
+        [0; 32],
     );
     manifest.bytes = bytes;
     manifest.files = 0;

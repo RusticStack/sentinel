@@ -9,9 +9,9 @@ Sentinel carries several independently versioned contracts. Each has one owner, 
 | Pipeline schema | `schema: N` in `.sentinel.yml` (currently 1) | `sentinel-pipeline` | repositories |
 | Run spec blob | leading format byte (currently 14, written only for a spec whose jobs state `reuse`, otherwise 13 for a spec whose job states a checkout history or an additional checkout, otherwise 12 for a spec whose steps, jobs or finalizer declare outputs or a handoff, otherwise 11 for a spec whose pipeline is named or whose run states input values, otherwise 10 for a spec whose pipeline states `on.schedule`, otherwise 9 for a spec whose artifacts state a `when: step:<id>` trigger, otherwise 8 for a spec whose artifacts state a `class`, otherwise 7 for a spec whose job states `runs_on.os` or `runs_on.isolation`, otherwise 6 byte for byte; reads 3–14) | `sentinel-pipeline::run`, `run_specs.format` | store, workers |
 | Attempt summary blob | leading format byte (currently 7; reads 1-7) | `sentinel-protocol::summary`, `attempts.summary` | store, API, workers |
-| Cache manifest | `sentinel.cache` magic + format `u8` (currently 1); its `Compat` payload now includes the `results` variant (task results) | `sentinel-cache::manifest` | workers |
+| Cache manifest | `sentinel.cache` magic + format `u8` (currently 2, which adds the digest of the declared paths; a generation of format 1 is a miss and is replaced) | `sentinel-cache::manifest` | workers |
 | Actions archive manifest | `sntlcach`/`sntlartf` magic + format `u8` (currently 1) | `sentinel-actions::store` | the worker that wrote it |
-| Cache file listing | `sentinel.files` magic + format `u8` (currently 1) | `sentinel-cache::manifest` | workers |
+| Cache file listing | `sentinel.files` magic + format `u8` (currently 2, which adds file and directory times) | `sentinel-cache::manifest` | workers |
 | Cache miss reasons | `Miss::as_str` vocabulary | `sentinel-cache::outcome` | workers, reports |
 | Metadata database | `schema_migrations.version` (currently 90) | `sentinel-store` | controller |
 | Sealed ciphertext | leading format byte (writes 2; reads 1–2) | `sentinel-auth::sealed` | controller, host-local admin |

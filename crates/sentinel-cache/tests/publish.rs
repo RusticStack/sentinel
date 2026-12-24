@@ -59,6 +59,9 @@ fn attached(scope: Scope, targets: Vec<Target>) -> Attached {
         compat: compat(),
         generation: None,
         outcome: Outcome::Miss(Miss::Absent),
+        refused: false,
+        basis: Default::default(),
+        at: None,
         targets,
         lease: None,
         stats: Stats::default(),
@@ -540,6 +543,11 @@ fn sealed_payload_files_carry_the_recorded_mode() {
 
 #[cfg(unix)]
 fn restored(root: &Path, ws: &Path, paths: &[&str], key: &str) -> Attached {
+    restored_in(test_scope(Trust::PullRequest), root, ws, paths, key)
+}
+
+#[cfg(unix)]
+fn restored_in(scope: Scope, root: &Path, ws: &Path, paths: &[&str], key: &str) -> Attached {
     let decl = sentinel_pipeline::schema::Cache {
         name: "deps".into(),
         class: Class::Dependencies,
@@ -551,14 +559,10 @@ fn restored(root: &Path, ws: &Path, paths: &[&str], key: &str) -> Attached {
         workspace: ws,
         workspace_mount: "/workspace",
         backend: sentinel_cache::clone::Backend::Copy,
+        checkout_began: std::time::SystemTime::now(),
+        compiled: &[],
     };
-    sentinel_cache::restore::restore(
-        &env,
-        &decl,
-        Some(key.to_owned()),
-        test_scope(Trust::PullRequest),
-        "attempt-1",
-    )
+    sentinel_cache::restore::restore(&env, &decl, Some(key.to_owned()), scope, "attempt-1")
 }
 
 #[cfg(unix)]
@@ -630,7 +634,7 @@ fn an_unrendered_key_publishes_nothing() {
         Published::Skipped(SkipReason::Refused)
     );
     a.key = "deps-deadbeef".into();
-    a.outcome = Outcome::Miss(Miss::Invalid);
+    a.refused = true;
     assert_eq!(
         commit(&root, &a, 1_000).unwrap(),
         Published::Skipped(SkipReason::Refused)
@@ -853,4 +857,117 @@ fn sparse_file_does_not_amplify() {
     }
     hasher.update(b"tail");
     assert_eq!(blob.entries[0].digest, *hasher.finalize().as_bytes());
+}
+
+#[cfg(unix)]
+fn touch(path: &Path, seconds: u64) {
+    let time = std::time::UNIX_EPOCH + Duration::new(seconds, 123_456_789);
+    fs::File::open(path).unwrap().set_modified(time).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_restored_tree_has_the_times_and_empty_directories_it_was_sealed_with() {
+    let tmp = tempfile::tempdir().unwrap();
+    let scope = test_scope(Trust::PullRequest);
+    let root = tmp.path().join("cache");
+    let (first, second) = (tmp.path().join("first"), tmp.path().join("second"));
+    fs::create_dir_all(&first).unwrap();
+    fs::create_dir_all(&second).unwrap();
+    let a = restored_in(scope.clone(), &root, &first, &["deps"], "deps-times");
+    put(&first, "deps/pkg/index.js", b"code");
+    fs::create_dir(first.join("deps/empty")).unwrap();
+    let paths = ["deps/pkg/index.js", "deps/pkg", "deps/empty", "deps"];
+    for (index, rel) in paths.iter().enumerate() {
+        touch(&first.join(rel), 1_600_000_000 + index as u64);
+    }
+    commit(&root, &a, 1_000).unwrap();
+
+    let b = restored_in(scope.clone(), &root, &second, &["deps"], "deps-times");
+    assert!(b.outcome.is_hit(), "{:?}", b.outcome);
+    for rel in paths {
+        let time = |ws: &Path| fs::metadata(ws.join(rel)).unwrap().modified().unwrap();
+        assert_eq!(time(&second), time(&first), "{rel}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_new_time_reseals_compiler_output_and_nothing_else() {
+    for (class, resealed) in [(Class::Compiler, true), (Class::Dependencies, false)] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("cache");
+        let view = tmp.path().join("view");
+        put(&view, "app.o", b"object");
+        let mut scope = test_scope(Trust::Protected);
+        scope.class = class;
+        let mut a = attached(scope, vec![target(view.clone())]);
+        let Published::Sealed { generation, .. } = commit(&root, &a, 1_000).unwrap() else {
+            panic!("expected sealed")
+        };
+        a.generation = Some(generation);
+        touch(&view.join("app.o"), 1_600_000_000);
+        match commit(&root, &a, 2_000).unwrap() {
+            Published::Sealed { reused_bytes, .. } => assert!(resealed && reused_bytes == 6),
+            other => assert_eq!(
+                (resealed, other),
+                (false, Published::Skipped(SkipReason::Unchanged))
+            ),
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_file_where_a_target_was_a_directory_does_not_break_the_entry() {
+    let tmp = tempfile::tempdir().unwrap();
+    let scope = test_scope(Trust::PullRequest);
+    let root = tmp.path().join("cache");
+    let (first, second) = (tmp.path().join("first"), tmp.path().join("second"));
+    fs::create_dir_all(&first).unwrap();
+    fs::create_dir_all(&second).unwrap();
+    let a = restored_in(scope.clone(), &root, &first, &["one", "two"], "deps-shape");
+    put(&first, "one/kept", b"kept");
+    fs::remove_dir(first.join("two")).unwrap();
+    fs::write(first.join("two"), b"a file now").unwrap();
+    let Published::Sealed { skipped, .. } = commit(&root, &a, 1_000).unwrap() else {
+        panic!("expected sealed")
+    };
+    assert_eq!(skipped, 1);
+    let b = restored_in(scope.clone(), &root, &second, &["one", "two"], "deps-shape");
+    assert!(b.outcome.is_hit(), "{:?}", b.outcome);
+    assert_eq!(fs::read(second.join("one/kept")).unwrap(), b"kept");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_generation_that_cannot_be_read_is_replaced_by_the_next_publication() {
+    let tmp = tempfile::tempdir().unwrap();
+    let scope = test_scope(Trust::PullRequest);
+    let root = tmp.path().join("cache");
+    let ws = tmp.path().join("ws");
+    fs::create_dir_all(&ws).unwrap();
+    let a = restored_in(scope.clone(), &root, &ws, &["deps"], "deps-heal");
+    put(&ws, "deps/lib", b"library");
+    let Published::Sealed { generation, .. } = commit(&root, &a, 1_000).unwrap() else {
+        panic!("expected sealed")
+    };
+    let dir = entry_of(&root, &a).join(generation);
+    let mut manifest = match sentinel_cache::manifest::read(&dir) {
+        Outcome::Hit(hit) => hit.manifest,
+        other => panic!("{other:?}"),
+    };
+    let mut blob = read_files(&dir).unwrap();
+    blob.entries[0].path = "payload/7/lib".into();
+    manifest.files_digest = blob.digest();
+    fs::write(dir.join(scope::FILES_NAME), blob.encode()).unwrap();
+    fs::write(dir.join(scope::MANIFEST_NAME), manifest.encode()).unwrap();
+
+    let broken = restored_in(scope.clone(), &root, &ws, &["deps"], "deps-heal");
+    assert_eq!(broken.outcome, Outcome::Miss(Miss::Invalid));
+    put(&ws, "deps/lib", b"library");
+    let out = commit(&root, &broken, 2_000).unwrap();
+    assert!(matches!(out, Published::Sealed { .. }), "{out:?}");
+    let healed = restored_in(scope.clone(), &root, &ws, &["deps"], "deps-heal");
+    assert!(healed.outcome.is_hit(), "{:?}", healed.outcome);
 }

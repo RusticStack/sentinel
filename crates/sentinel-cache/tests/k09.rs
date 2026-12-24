@@ -62,7 +62,7 @@ fn decl(paths: &[&str]) -> Cache {
 
 fn target(dir: PathBuf) -> Target {
     Target {
-        declared: dir.to_string_lossy().into_owned(),
+        declared: "view".to_owned(),
         root: dir.parent().unwrap().to_path_buf(),
         dir,
         container: "/workspace/view".to_owned(),
@@ -78,6 +78,9 @@ fn attached(scope: Scope, d: &Cache, targets: Vec<Target>) -> Attached {
         key: KEY.to_owned(),
         generation: None,
         outcome: Outcome::Miss(Miss::Absent),
+        refused: false,
+        basis: Default::default(),
+        at: None,
         targets,
         lease: None,
         stats: Stats::default(),
@@ -90,6 +93,8 @@ fn env<'a>(root: &'a Path, ws: &'a Path) -> Context<'a> {
         workspace: ws,
         workspace_mount: "/workspace",
         backend: clone::detect(root),
+        checkout_began: std::time::SystemTime::now(),
+        compiled: &[],
     }
 }
 
