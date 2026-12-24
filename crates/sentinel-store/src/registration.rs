@@ -1,10 +1,7 @@
 //! Pending and rejected accounts are not `active`, the predicate every authorization query joins on, so they hold no session or tenant data.
 
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
-use sentinel_auth::{
-    password,
-    secret::{Digest, Secret},
-};
+use sentinel_auth::{password, secret::Secret};
 use sentinel_core::{
     InstallationId, InvitationId, TenantId, UnixMillis, UserId,
     auth::{Namespace, Principal, Role},
@@ -415,6 +412,7 @@ pub(crate) struct Usable {
     pub host_local: bool,
 }
 
+#[derive(Clone, Copy)]
 pub(crate) enum Select {
     Digest([u8; 32]),
     Id(InvitationId),
@@ -501,6 +499,22 @@ pub(crate) fn usable_invitation(
         email,
         host_local,
     }))
+}
+
+fn invitation_for_identity(
+    conn: &Connection,
+    provider: &str,
+    subject: &str,
+    now: UnixMillis,
+) -> Result<Option<InvitationId>> {
+    conn.prepare_cached(concat!(
+        usable_sql!("i.provider = ?1 AND i.subject = ?3 AND i.email IS NULL"),
+        " ORDER BY i.created_ms, i.id LIMIT 1"
+    ))?
+    .query_row(params![provider, now.0, subject], |r| r.get(0))
+    .optional()?
+    .map(|id| InvitationId::from_bytes(id).map_err(|_| Error::Corrupt("invitation id")))
+    .transpose()
 }
 
 pub fn tenant_is_github_backed(conn: &Connection, tenant: TenantId) -> Result<bool> {
@@ -768,7 +782,7 @@ struct Admissible {
 /// is looked up about the applicant itself.
 fn admissible(
     conn: &Connection,
-    presented: Option<Digest>,
+    presented: Option<Select>,
     identity: Option<(&str, &str)>,
     email: Option<&str>,
     now: UnixMillis,
@@ -777,7 +791,7 @@ fn admissible(
     if registration == Registration::Closed {
         return Ok(Err(Refusal::RegistrationClosed));
     }
-    let Some(digest) = presented else {
+    let Some(selected) = presented else {
         return Ok(if registration == Registration::InviteOnly {
             Err(Refusal::InvitationRequired)
         } else {
@@ -787,7 +801,7 @@ fn admissible(
             })
         });
     };
-    let Some(found) = usable_invitation(conn, Select::Digest(digest.0), now)? else {
+    let Some(found) = usable_invitation(conn, selected, now)? else {
         return Ok(Err(Refusal::InvitationUnusable));
     };
     if let Some((provider, subject)) = &found.identity
@@ -821,8 +835,43 @@ pub fn register_with(
     key: Option<std::sync::Arc<sentinel_auth::sealed::Key>>,
     now: UnixMillis,
 ) -> Result<Admission> {
+    let presented = invitation.map(|secret| Select::Digest(secret.digest().0));
+    apply(store, applicant, presented, key, now)
+}
+
+/// Admits the holder of a provider account the caller has just verified, when an unspent invitation
+/// names that account. The verified identity stands in for the invitation's secret, which binds to it.
+pub(crate) fn admit_identity(
+    store: &Store,
+    provider: &str,
+    subject: &str,
+    display_name: &str,
+    now: UnixMillis,
+) -> Result<Option<UserId>> {
+    let Some(invitation) =
+        store.read(|conn| invitation_for_identity(conn, provider, subject, now))?
+    else {
+        return Ok(None);
+    };
+    let applicant = Applicant::External {
+        display_name,
+        provider,
+        subject,
+    };
+    match apply(store, applicant, Some(Select::Id(invitation)), None, now)? {
+        Admission::Admitted(user) => Ok(Some(user)),
+        Admission::Pending(_) | Admission::Refused(_) => Ok(None),
+    }
+}
+
+fn apply(
+    store: &Store,
+    applicant: Applicant<'_>,
+    presented: Option<Select>,
+    key: Option<std::sync::Arc<sentinel_auth::sealed::Key>>,
+    now: UnixMillis,
+) -> Result<Admission> {
     let display_name = applicant.display_name().to_owned();
-    let presented = invitation.map(Secret::digest);
     let (provider, subject, address) = match applicant {
         Applicant::Local { .. } => (None, None, None),
         Applicant::Email { email, .. } => (None, None, Some(crate::email::normalize(email)?)),

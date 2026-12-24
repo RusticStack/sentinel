@@ -13,6 +13,7 @@ use sentinel_store::{
     auth::{self, Authority, NamespaceKind, provisioning},
     local_auth,
     logs::LogStore,
+    lookup,
     objects::Objects,
     registration::{self, Admission, Applicant, DeploymentPolicy, Registration, Terms},
 };
@@ -897,6 +898,94 @@ fn pending_and_merely_matching_accounts_get_no_session_and_no_link() {
         links_before
     );
     assert_eq!(count(&d, "SELECT count(*) FROM sessions"), 0);
+}
+
+fn invite_identity(d: &Deployment, subject: &str) {
+    let subject = subject.to_owned();
+    d.store
+        .writer()
+        .write(move |tx| {
+            let tenant = lookup::tenant_by_slug(tx, "acme")?;
+            registration::invite(
+                tx,
+                Authority::HostLocal,
+                Terms {
+                    tenant: Some(tenant),
+                    role: Some(Role::Operator),
+                    identity: Some(("github", &subject)),
+                    ..Terms::default()
+                },
+                UnixMillis::now(),
+            )
+        })
+        .unwrap();
+}
+
+fn sign_in_from_the_device_page(d: &Deployment, account: Account) -> (Browser, Reply) {
+    d.github.sign_in_as(Some(account));
+    let mut browser = Browser::new(d);
+    let page = browser.get(&format!("{}/device", d.base));
+    let done = through_github(d, &mut browser, &page);
+    (browser, done)
+}
+
+#[test]
+fn an_invitation_bound_to_a_github_account_admits_it_at_its_first_sign_in() {
+    let (d, _) = deployment(true);
+    let hana = || Account {
+        id: 6161,
+        login: "hana".into(),
+        email: "hana@example.com".into(),
+    };
+    invite_identity(&d, "6161");
+    let mallory = Account {
+        id: 6162,
+        login: "hana".into(),
+        email: "hana@example.com".into(),
+    };
+    let (_, refused) = sign_in_from_the_device_page(&d, mallory);
+    assert_eq!(refused.status, 403, "the invitation names another account");
+
+    let (mut browser, done) = sign_in_from_the_device_page(&d, hana());
+    assert_eq!(done.status, 200, "{}", done.text);
+    let me = browser.get(&format!("{}/api/v1/me", d.base)).json();
+    let tenants = browser.get(&format!("{}/api/v1/tenants", d.base)).json();
+    assert_eq!(tenants["tenants"][0]["slug"], "acme", "{tenants}");
+    assert_eq!(tenants["tenants"][0]["role"], "operator", "{tenants}");
+
+    let (mut again, done) = sign_in_from_the_device_page(&d, hana());
+    assert_eq!(done.status, 200, "{}", done.text);
+    let same = again.get(&format!("{}/api/v1/me", d.base)).json();
+    assert_eq!(same["user"], me["user"], "one account, not one per sign-in");
+}
+
+#[test]
+fn closed_registration_admits_no_invited_github_account() {
+    let (d, _) = deployment(true);
+    invite_identity(&d, "6161");
+    d.store
+        .writer()
+        .write(|tx| {
+            registration::set_policy(
+                tx,
+                Authority::HostLocal,
+                DeploymentPolicy {
+                    registration: Registration::Closed,
+                    ..registration::policy(tx)?
+                },
+                UnixMillis::now(),
+            )
+        })
+        .unwrap();
+    let before = count(&d, "SELECT count(*) FROM users");
+    let account = Account {
+        id: 6161,
+        login: "hana".into(),
+        email: "hana@example.com".into(),
+    };
+    let (_, refused) = sign_in_from_the_device_page(&d, account);
+    assert_eq!(refused.status, 403, "{}", refused.text);
+    assert_eq!(count(&d, "SELECT count(*) FROM users"), before);
 }
 
 #[test]

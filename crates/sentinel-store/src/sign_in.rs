@@ -97,26 +97,49 @@ pub fn complete(
     policy: Policy,
     now: UnixMillis,
 ) -> Result<Outcome> {
-    match resolve(store, provider, subject)? {
+    match linked(store, provider, subject)? {
         Some(user) => finish(store, provider, user, None, policy, now),
-        None => Ok(Outcome::NoAccount),
+        None => {
+            reject(store, provider)?;
+            Ok(Outcome::NoAccount)
+        }
     }
 }
 
-pub fn resolve(store: &Store, provider: &str, subject: &str) -> Result<Option<UserId>> {
-    let user = store
-        .read(|conn| crate::auth::provisioning::resolve_verified_identity(conn, provider, subject));
-    match user {
+fn linked(store: &Store, provider: &str, subject: &str) -> Result<Option<UserId>> {
+    match store
+        .read(|conn| crate::auth::provisioning::resolve_verified_identity(conn, provider, subject))
+    {
         Ok(user) => Ok(Some(user)),
-        Err(Error::NotFound) => {
-            let provider = provider.to_owned();
-            store.writer().write(move |tx| {
-                audit(tx, Event::LoginRejected, None, None, false, Some(&provider))
-            })?;
-            Ok(None)
-        }
+        Err(Error::NotFound) => Ok(None),
         Err(other) => Err(other),
     }
+}
+
+fn reject(store: &Store, provider: &str) -> Result<()> {
+    let provider = provider.to_owned();
+    store
+        .writer()
+        .write(move |tx| audit(tx, Event::LoginRejected, None, None, false, Some(&provider)))
+}
+
+/// The active account a verified identity signs in to. An identity nobody linked is admitted when an
+/// invitation names it; any other gets none, and the attempt is audited.
+pub fn resolve(
+    store: &Store,
+    provider: &str,
+    subject: &str,
+    display_name: &str,
+    now: UnixMillis,
+) -> Result<Option<UserId>> {
+    let user = match linked(store, provider, subject)? {
+        Some(user) => Some(user),
+        None => crate::registration::admit_identity(store, provider, subject, display_name, now)?,
+    };
+    if user.is_none() {
+        reject(store, provider)?;
+    }
+    Ok(user)
 }
 
 // The browser's previous session is revoked in the same transaction, so it cannot outlive the switch.

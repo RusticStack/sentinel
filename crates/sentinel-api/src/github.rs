@@ -388,7 +388,13 @@ fn callback(state: &State, github: &Github, request: &Request, query: &str) -> R
                 session: link.session,
             },
         ),
-        None => match sign_in::resolve(&state.store, PROVIDER, &identity.subject) {
+        None => match sign_in::resolve(
+            &state.store,
+            PROVIDER,
+            &identity.subject,
+            display_name(&identity),
+            UnixMillis::now(),
+        ) {
             Ok(Some(user)) => (user, Purpose::SignIn),
             // One answer for never linked, pending, rejected and suspended: no account enumeration.
             Ok(None) => return ended(403, NO_ACCOUNT),
@@ -419,6 +425,16 @@ fn callback(state: &State, github: &Github, request: &Request, query: &str) -> R
 }
 
 const NO_ACCOUNT: &str = "No active Sentinel account is linked to this GitHub account. Ask an administrator for an invitation, or sign in with a password and link GitHub from your account.";
+
+/// The name an invited account starts with; the client has bounded both and stripped control characters.
+fn display_name(identity: &oauth::VerifiedIdentity) -> &str {
+    identity
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .unwrap_or(&identity.login)
+}
 
 fn finish(state: &State, github: &Github, request: &Request) -> Reply {
     // Only the same-origin hop carries the old session's cookie; a cross-site request must not complete the hand-off.
