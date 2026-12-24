@@ -1420,6 +1420,9 @@ mod tests {
 
     #[test]
     fn head_accepts_origin_and_absolute_forms() {
+    #[cfg(target_os = "linux")]
+    use std::net::Ipv4Addr;
+
         let got = parse(b"GET /a?b=c HTTP/1.1\r\nhost: h\r\nx-a: 1\r\n\r\n", tune()).unwrap();
         assert_eq!(got.method, "GET");
         assert_eq!(got.url, "/a?b=c");
@@ -2004,14 +2007,15 @@ mod tests {
         conns.close();
     }
 
-    // The listener is dual-stack. Only ::1 is the proxy; a client that connects to 127.0.0.1 arrives as the
-    // untrusted ::ffff:127.0.0.1. (A connection to 127.0.0.2 would not do: Linux picks 127.0.0.1 as its
-    // source, which would make every "direct" client the proxy.)
-    const PROXY_HOST: &str = "::1";
-    const DIRECT_HOST: &str = "127.0.0.1";
+    // 127.0.0.1 is the proxy and 127.0.0.2 a direct client. Both are IPv4: a host with IPv6 turned off drops a
+    // connection to ::1 instead of refusing it.
+    #[cfg(target_os = "linux")]
+    const PROXY: Ipv4Addr = Ipv4Addr::LOCALHOST;
+    #[cfg(target_os = "linux")]
+    const DIRECT: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 2);
 
     fn proxy_listener(proxy_time: Duration) -> (Conns, u16) {
-        let listener = TcpListener::bind("[::]:0").unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let conns = listen(
             listener,
@@ -2033,20 +2037,20 @@ mod tests {
                 proxy_body_time: proxy_time,
                 ..tune()
             },
-            vec![TrustedProxy::parse(PROXY_HOST).unwrap()],
+            vec![TrustedProxy::parse(&PROXY.to_string()).unwrap()],
         )
         .unwrap();
         (conns, port)
     }
 
     fn post_via(
-        host: &str,
+        source: Ipv4Addr,
         port: u16,
         client: Option<&str>,
         body: &str,
         declared: usize,
     ) -> TcpStream {
-        let mut stream = TcpStream::connect((host, port)).unwrap();
+        let mut stream = connect_from(source, port);
         let forwarded = client.map_or(String::new(), |c| format!("x-forwarded-for: {c}\r\n"));
         stream
             .write_all(
@@ -2069,11 +2073,11 @@ mod tests {
     #[test]
     fn forwarded_clients_cannot_take_the_slot_direct_clients_need() {
         let (conns, port) = proxy_listener(Duration::from_millis(1500));
-        let _slow = post_via(PROXY_HOST, port, Some("198.51.100.1"), "x", 100);
+        let _slow = post_via(PROXY, port, Some("198.51.100.1"), "x", 100);
         thread::sleep(Duration::from_millis(150));
 
         // A direct client still gets the remaining slot while a forwarded reader is held.
-        let mut direct = post_via(DIRECT_HOST, port, None, "o", 2);
+        let mut direct = post_via(DIRECT, port, None, "o", 2);
         thread::sleep(Duration::from_millis(100));
         direct.write_all(b"k").unwrap();
         let direct = reply_of(direct, Duration::from_millis(400));
@@ -2081,7 +2085,7 @@ mod tests {
 
         // Another forwarded address waits for the proxy share although a slot is free, and is served
         // once the first reader's shorter hold ends.
-        let mut other = post_via(PROXY_HOST, port, Some("198.51.100.2"), "o", 2);
+        let mut other = post_via(PROXY, port, Some("198.51.100.2"), "o", 2);
         thread::sleep(Duration::from_millis(100));
         other.write_all(b"k").unwrap();
         other
@@ -2098,13 +2102,42 @@ mod tests {
     fn a_forwarded_reader_holds_its_slot_for_less_than_a_direct_one() {
         let (conns, port) = proxy_listener(Duration::from_millis(500));
         let started = Instant::now();
-        let forwarded = post_via(PROXY_HOST, port, Some("198.51.100.1"), "x", 100);
+        let forwarded = post_via(PROXY, port, Some("198.51.100.1"), "x", 100);
         let reply = reply_of(forwarded, Duration::from_millis(2500));
         assert!(reply.starts_with(b"HTTP/1.1 400"), "got {reply:?}");
         assert!(started.elapsed() < Duration::from_millis(2000));
 
         // The same trickle from a direct client is still being waited on after the forwarded limit.
-        let mut direct = post_via(DIRECT_HOST, port, None, "x", 100);
+    /// A connection whose source address is `source`; std connects before a source can be chosen.
+    #[cfg(target_os = "linux")]
+    fn connect_from(source: Ipv4Addr, port: u16) -> TcpStream {
+        use std::os::fd::FromRawFd;
+        let address = |ip: Ipv4Addr, port: u16| libc::sockaddr_in {
+            sin_family: libc::AF_INET as libc::sa_family_t,
+            sin_port: port.to_be(),
+            sin_addr: libc::in_addr {
+                s_addr: u32::from(ip).to_be(),
+            },
+            sin_zero: [0; 8],
+        };
+        let len = size_of::<libc::sockaddr_in>() as libc::socklen_t;
+        // SAFETY: socket takes no pointers.
+        let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+        assert!(fd >= 0, "{}", io::Error::last_os_error());
+        // SAFETY: fd is a socket this function just opened and nothing else owns.
+        let stream = unsafe { TcpStream::from_raw_fd(fd) };
+        let (from, to) = (address(source, 0), address(PROXY, port));
+        // SAFETY: from outlives the call and len is its size.
+        let bound = unsafe { libc::bind(fd, (&raw const from).cast(), len) };
+        assert_eq!(bound, 0, "{}", io::Error::last_os_error());
+        // SAFETY: to outlives the call and len is its size.
+        let connected = unsafe { libc::connect(fd, (&raw const to).cast(), len) };
+        assert_eq!(connected, 0, "{}", io::Error::last_os_error());
+        stream
+    }
+
+    #[cfg(target_os = "linux")]
+        let mut direct = post_via(DIRECT, port, None, "x", 100);
         direct
             .set_read_timeout(Some(Duration::from_millis(1200)))
             .unwrap();
@@ -2133,6 +2166,7 @@ mod tests {
                     head_time: Duration::from_secs(5),
                     ..tune()
                 },
+    #[cfg(target_os = "linux")]
                 exempt,
             )
             .unwrap();
@@ -2153,6 +2187,7 @@ mod tests {
     #[test]
     fn close_wakes_parked_connections() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    #[cfg(target_os = "linux")]
         let addr = listener.local_addr().unwrap();
         let stop = Arc::new(AtomicBool::new(false));
         let conns = listen(
@@ -2160,6 +2195,7 @@ mod tests {
             Arc::new(|request: &mut Request| {
                 let _ = request.respond(Response::from_string("ok"));
             }),
+    #[cfg(target_os = "linux")]
             stop,
             Tune {
                 head_time: Duration::from_secs(30),
@@ -2178,3 +2214,4 @@ mod tests {
         assert!(idle.read(&mut buf).unwrap_or(0) == 0);
     }
 }
+    #[cfg(target_os = "linux")]
