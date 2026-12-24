@@ -600,10 +600,17 @@ pub fn record_job(
     Ok(())
 }
 
+/// The bound the table puts on a summary, in characters.
+const MAX_SUMMARY_CHARS: usize = 1024;
+
+/// The check a delivery owes when it, or a pipeline it matched, did not run. `name` is the aggregate
+/// check of that pipeline; without one the outcome is the whole delivery's.
 pub fn record_delivery(
     tx: &Transaction<'_>,
     delivery: DeliveryId,
+    name: Option<&str>,
     reason: &str,
+    detail: Option<&str>,
     now: UnixMillis,
 ) -> Result<()> {
     type Row = (
@@ -677,16 +684,28 @@ pub fn record_delivery(
         ),
         "pipeline_invalid" => ("Not run", "the pipeline did not compile"),
         "image_unpinned" => ("Not run", "a job image is not pinned by digest"),
+        "artifact_class_unknown" => (
+            "Not run",
+            "an artifact names a retention class this deployment does not define",
+        ),
+        "pipeline_too_large" => ("Not run", "the pipeline file is over the size limit"),
         "source_unavailable" => ("Not run", "no usable source credential exists"),
         "no_forge_association" => ("Not run", "the pull request has no forge association"),
         "pr_metadata" => ("Not run", "the pull request metadata is incomplete"),
         "resolution_attempts" => ("Not run", "source resolution failed repeatedly"),
         _ => ("Not run", "the event did not produce a run"),
     };
-    let summary = match ref_name.as_deref() {
+    let mut summary = match ref_name.as_deref() {
         Some(reference) => format!("{why} ({reason}): {reference}"),
         None => format!("{why} ({reason})"),
     };
+    if let Some(detail) = detail {
+        summary.push_str("\n\n");
+        summary.extend(detail.chars().filter(|c| *c == '\n' || !c.is_control()));
+    }
+    if let Some((end, _)) = summary.char_indices().nth(MAX_SUMMARY_CHARS) {
+        summary.truncate(end);
+    }
     upsert(
         tx,
         Draft {
@@ -695,7 +714,7 @@ pub fn record_delivery(
             run: None,
             delivery: Some(delivery),
             scope: AGGREGATE_SCOPE,
-            name: AGGREGATE_NAME,
+            name: name.unwrap_or(AGGREGATE_NAME),
             head_sha: &new_sha,
             external: format!("{EXTERNAL_PREFIX}dlv:{delivery}"),
             status: Status::Completed,

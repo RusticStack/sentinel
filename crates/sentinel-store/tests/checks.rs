@@ -1264,3 +1264,61 @@ fn a_final_status_that_exhausts_again_is_not_rearmed_beyond_the_window_of_its_ru
         checks::State::Refused
     );
 }
+
+#[test]
+fn a_refused_delivery_says_what_is_wrong_within_the_summary_bound() {
+    let mut f = fixture();
+    let repo = f.repo;
+    let refused = accept(&mut f, repo, "broken", REF);
+    let long = accept(&mut f, repo, "long", REF);
+    let tx = f.conn.transaction().unwrap();
+    let failed = intake::Resolution::Failed("pipeline_invalid");
+    let detail = "line 40: jobs.build: unknown key `stpes`";
+    intake::settle_with(&tx, refused, failed, Some(detail), NOW).unwrap();
+    let endless = "é\u{1b}".repeat(4_000);
+    intake::settle_with(&tx, long, failed, Some(&endless), NOW).unwrap();
+    tx.commit().unwrap();
+    let row = checks::of_delivery(&f.conn, refused).unwrap().unwrap();
+    assert_eq!(row.name, "sentinel / ci");
+    assert_eq!(row.conclusion, Some(Conclusion::Failure));
+    assert!(row.summary.contains("did not compile"), "{}", row.summary);
+    assert!(row.summary.ends_with(detail), "{}", row.summary);
+    let row = checks::of_delivery(&f.conn, long).unwrap().unwrap();
+    assert_eq!(row.summary.chars().count(), 1024);
+    assert!(!row.summary.contains('\u{1b}'));
+}
+
+#[test]
+fn a_refused_pipeline_publishes_its_own_check_beside_the_runs() {
+    let mut f = fixture();
+    let repo = f.repo;
+    let delivery = accept(&mut f, repo, "partial", REF);
+    settle(&mut f, delivery, intake::Resolution::Ready);
+    let (run, _) = create_run(&mut f, repo, true);
+    let tx = f.conn.transaction().unwrap();
+    intake::settle_dispatched(&tx, delivery, run, NOW).unwrap();
+    let refusal = intake::Refusal {
+        pipeline: Some("release".into()),
+        reason: "image_unpinned",
+        detail: "jobs.publish.image: not pinned by digest".into(),
+    };
+    intake::refuse_pipelines(&tx, delivery, &[refusal], NOW).unwrap();
+    tx.commit().unwrap();
+    let row = checks::of_delivery(&f.conn, delivery).unwrap().unwrap();
+    assert_eq!(row.name, "sentinel / release");
+    assert_eq!(row.conclusion, Some(Conclusion::Failure));
+    assert!(
+        row.summary
+            .contains("pipelines.release: jobs.publish.image: not pinned"),
+        "{}",
+        row.summary
+    );
+    assert_eq!(
+        publication(&f, run, checks::AGGREGATE_SCOPE).name,
+        "sentinel / ci",
+        "the run's own check is untouched"
+    );
+    let stored = intake::get(&f.conn, delivery).unwrap();
+    assert_eq!(stored.state, intake::State::Dispatched);
+    assert_eq!(stored.reason.as_deref(), Some(intake::PIPELINES_REFUSED));
+}

@@ -890,6 +890,18 @@ pub fn last_dispatched(
 }
 
 pub fn due(conn: &Connection, state: State, now: UnixMillis, limit: u16) -> Result<Vec<Delivery>> {
+    due_where(conn, state, now, usize::from(limit), |_, _| true)
+}
+
+/// Up to `limit` due deliveries `take` accepts, oldest first. A tenant or repository it refuses costs a walk
+/// over its rows, never a place in the answer, so one backlog cannot hide another tenant's work.
+pub fn due_where(
+    conn: &Connection,
+    state: State,
+    now: UnixMillis,
+    limit: usize,
+    mut take: impl FnMut(TenantId, RepoId) -> bool,
+) -> Result<Vec<Delivery>> {
     if !state.is_open() {
         return Ok(Vec::new());
     }
@@ -898,10 +910,20 @@ pub fn due(conn: &Connection, state: State, now: UnixMillis, limit: u16) -> Resu
         "SELECT {COLUMNS} FROM webhook_deliveries
          WHERE state IN (0, 1) AND state = ?1
            AND (next_attempt_ms IS NULL OR next_attempt_ms <= ?2)
-         ORDER BY received_ms, id LIMIT ?3"
+         ORDER BY received_ms, id"
     ))?;
-    let rows = stmt.query_map(params![state.code(), now.0, limit], map_row)?;
-    rows.map(|row| decode(row?)).collect()
+    let mut rows = stmt.query(params![state.code(), now.0])?;
+    let mut due = Vec::new();
+    while due.len() < limit
+        && let Some(row) = rows.next()?
+    {
+        let tenant = TenantId::from_bytes(row.get(1)?).map_err(|_| Error::Corrupt("tenant_id"))?;
+        let repo = RepoId::from_bytes(row.get(2)?).map_err(|_| Error::Corrupt("repo_id"))?;
+        if take(tenant, repo) {
+            due.push(decode(map_row(row)?)?);
+        }
+    }
+    Ok(due)
 }
 
 pub fn any_due(conn: &Connection, state: State, now: UnixMillis) -> Result<bool> {
@@ -976,6 +998,18 @@ pub fn settle(
     resolution: Resolution,
     now: UnixMillis,
 ) -> Result<()> {
+    settle_with(tx, id, resolution, None, now)
+}
+
+/// Settle with what is wrong beyond the reason, for the check the outcome owes: text the controller
+/// composed, never a copy of the pipeline file.
+pub fn settle_with(
+    tx: &Transaction<'_>,
+    id: DeliveryId,
+    resolution: Resolution,
+    detail: Option<&str>,
+    now: UnixMillis,
+) -> Result<()> {
     let (state, reason) = match resolution {
         Resolution::Ready => (State::Ready, None),
         Resolution::Ignored(reason) => (State::Ignored, Some(reason)),
@@ -990,9 +1024,56 @@ pub fn settle(
         return Err(Error::Conflict);
     }
     if let Some(reason) = reason {
-        crate::checks::record_delivery(tx, id, reason, now)?;
+        crate::checks::record_delivery(tx, id, None, reason, detail, now)?;
     }
     Ok(())
+}
+
+/// A pipeline the delivery matched that cannot run, beside others of the same document that can.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Refusal {
+    pub pipeline: Option<String>,
+    pub reason: &'static str,
+    pub detail: String,
+}
+
+/// The reason of a dispatched delivery whose document also has pipelines that were refused.
+pub const PIPELINES_REFUSED: &str = "pipelines_refused";
+
+/// Record the pipelines a dispatched delivery could not run, in the transaction that ran the others.
+/// A delivery publishes one check of its own, so it carries the first one's name and every detail.
+pub fn refuse_pipelines(
+    tx: &Transaction<'_>,
+    id: DeliveryId,
+    refused: &[Refusal],
+    now: UnixMillis,
+) -> Result<()> {
+    let Some(first) = refused.first() else {
+        return Ok(());
+    };
+    tx.execute(
+        "UPDATE webhook_deliveries SET reason = ?2 WHERE id = ?1 AND state = 4",
+        params![id.as_bytes(), PIPELINES_REFUSED],
+    )?;
+    let name = crate::checks::aggregate_name(first.pipeline.as_deref());
+    let detail = describe_refusals(refused);
+    crate::checks::record_delivery(tx, id, Some(&name), first.reason, Some(&detail), now)
+}
+
+pub fn describe_refusals(refused: &[Refusal]) -> String {
+    let mut out = String::new();
+    for refusal in refused {
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        if let Some(name) = &refusal.pipeline {
+            out.push_str("pipelines.");
+            out.push_str(name);
+            out.push_str(": ");
+        }
+        out.push_str(&refusal.detail);
+    }
+    out
 }
 
 pub fn settle_dispatched(
@@ -1032,10 +1113,6 @@ pub fn retry(
     now: UnixMillis,
     exhausted: Resolution,
 ) -> Result<Retry> {
-    debug_assert!(
-        !matches!(exhausted, Resolution::Ready),
-        "an exhausted retry must settle"
-    );
     let attempts: i64 = tx
         .prepare_cached(
             "SELECT attempts FROM webhook_deliveries WHERE id = ?1 AND state IN (0, 1)",
@@ -1044,21 +1121,70 @@ pub fn retry(
         .optional()?
         .ok_or(Error::Conflict)?;
     let next = u32::try_from(attempts.saturating_add(1)).unwrap_or(u32::MAX);
-    if next >= MAX_ATTEMPTS {
+    reschedule(tx, id, next, now, exhausted)
+}
+
+/// Record that an attempt at `delivery` is about to do work that may not come back: if the process
+/// dies in it, the delivery is due again after this attempt's back-off, and one that kills the process
+/// every time is settled once the budget is spent. `defer` counts the same attempt, not another.
+pub fn begin(tx: &Transaction<'_>, delivery: &Delivery, now: UnixMillis) -> Result<Retry> {
+    if delivery.attempts >= MAX_ATTEMPTS {
+        settle(
+            tx,
+            delivery.id,
+            Resolution::Failed("resolution_attempts"),
+            now,
+        )?;
+        return Ok(Retry::Exhausted);
+    }
+    schedule_attempt(tx, delivery.id, delivery.attempts + 1, now)
+}
+
+/// The attempt at `delivery`, as it was read, failed in a way another one may not.
+pub fn defer(
+    tx: &Transaction<'_>,
+    delivery: &Delivery,
+    now: UnixMillis,
+    exhausted: Resolution,
+) -> Result<Retry> {
+    reschedule(tx, delivery.id, delivery.attempts + 1, now, exhausted)
+}
+
+fn reschedule(
+    tx: &Transaction<'_>,
+    id: DeliveryId,
+    attempt: u32,
+    now: UnixMillis,
+    exhausted: Resolution,
+) -> Result<Retry> {
+    debug_assert!(
+        !matches!(exhausted, Resolution::Ready),
+        "an exhausted retry must settle"
+    );
+    if attempt >= MAX_ATTEMPTS {
         settle(tx, id, exhausted, now)?;
         return Ok(Retry::Exhausted);
     }
-    let next_attempt_ms = now.0.saturating_add(backoff_ms(next));
+    schedule_attempt(tx, id, attempt, now)
+}
+
+fn schedule_attempt(
+    tx: &Transaction<'_>,
+    id: DeliveryId,
+    attempt: u32,
+    now: UnixMillis,
+) -> Result<Retry> {
+    let next_attempt_ms = now.0.saturating_add(backoff_ms(attempt));
     let changed = tx.execute(
         "UPDATE webhook_deliveries SET attempts = ?2, next_attempt_ms = ?3
          WHERE id = ?1 AND state IN (0, 1)",
-        params![id.as_bytes(), next as i64, next_attempt_ms],
+        params![id.as_bytes(), attempt, next_attempt_ms],
     )?;
     if changed != 1 {
         return Err(Error::Conflict);
     }
     Ok(Retry::Scheduled {
-        attempts: next,
+        attempts: attempt,
         next_attempt_ms,
     })
 }
