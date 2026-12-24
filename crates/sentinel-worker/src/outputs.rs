@@ -7,12 +7,16 @@
 pub use sentinel_pipeline::schema::MAX_OUTPUT_BYTES;
 use sentinel_pipeline::schema::MAX_OUTPUT_NAME_BYTES;
 
-/// The file a step writes its declared outputs into, relative to the mounted output directory.
+/// The file a step writes its declared outputs into, relative to [`MOUNT`].
 pub const FILE: &str = "step.out";
-/// The script the worker writes before a step: the outputs its earlier steps produced, exported into the step.
+/// The script the worker writes before a step, relative to [`VALUES_MOUNT`]: the outputs of earlier steps and of
+/// the jobs this one needs, exported into the step.
 pub const VALUES: &str = "values.sh";
-/// The container path the output directory is mounted at, and the guest path it is delivered to.
+/// Where a step sees the directory it writes into. The job controls everything in it.
 pub const MOUNT: &str = "/run/sentinel-output";
+/// Where a step sees the values. A directory of its own, which a container is given read-only: nothing the worker
+/// writes shares a directory with what the job writes.
+pub const VALUES_MOUNT: &str = "/run/sentinel-values";
 /// The most a step's output file may hold: every declared output at its own bound, plus room for the names and
 /// newlines. A file past this is not read into memory, and the step fails rather than grow with what it wrote.
 pub const MAX_FILE_BYTES: usize =
@@ -26,6 +30,13 @@ pub const ENV_PREFIX: &str = "SENTINEL_OUTPUT_";
 pub enum Violation {
     /// A line that is not `name=value`.
     Malformed,
+    /// A link, FIFO, directory or anything else in place of the output file.
+    NotAFile,
+    /// A file past [`MAX_FILE_BYTES`].
+    FileTooLarge,
+    /// A name past the schema's bound. It is not echoed: a cut one could show part of a secret the redactor only
+    /// knows whole.
+    NameTooLong,
     /// A name this step does not declare.
     Undeclared(String),
     /// A name this step wrote twice.
@@ -43,6 +54,13 @@ impl Violation {
     pub fn reason(&self) -> String {
         match self {
             Violation::Malformed => "its output file holds a line that is not `name=value`".into(),
+            Violation::NotAFile => "its output file is not a regular file".into(),
+            Violation::FileTooLarge => format!(
+                "its output file is larger than the {MAX_FILE_BYTES} bytes a step's outputs may take"
+            ),
+            Violation::NameTooLong => format!(
+                "its output file writes a name longer than {MAX_OUTPUT_NAME_BYTES} bytes, which no step can declare"
+            ),
             Violation::Undeclared(name) => {
                 format!("its output file writes `{name}`, which the step does not declare")
             }
@@ -62,6 +80,31 @@ impl Violation {
     }
 }
 
+/// Why a step's output file gave no outputs: what the job left there, or the worker's or the guest's own failure.
+#[derive(Debug)]
+pub enum Unread {
+    Violation(Violation),
+    Runtime(crate::Error),
+}
+
+impl From<Violation> for Unread {
+    fn from(violation: Violation) -> Self {
+        Unread::Violation(violation)
+    }
+}
+
+impl From<crate::Error> for Unread {
+    fn from(error: crate::Error) -> Self {
+        Unread::Runtime(error)
+    }
+}
+
+impl From<std::io::Error> for Unread {
+    fn from(error: std::io::Error) -> Self {
+        Unread::Runtime(error.into())
+    }
+}
+
 /// The outputs `bytes` declares, in the order the step wrote them. `declared` is the step's own list, so a name no
 /// step declares is a violation rather than a silently dropped line. An empty file is no output at all; a declared
 /// output the step never wrote is absent, not empty.
@@ -78,7 +121,10 @@ pub fn parse(bytes: &[u8], declared: &[String]) -> Result<Vec<(String, String)>,
         let Some((name, value)) = line.split_once('=') else {
             return Err(Violation::Malformed);
         };
-        if name.len() > MAX_OUTPUT_NAME_BYTES || !declared.iter().any(|d| d == name) {
+        if name.len() > MAX_OUTPUT_NAME_BYTES {
+            return Err(Violation::NameTooLong);
+        }
+        if !declared.iter().any(|d| d == name) {
             return Err(Violation::Undeclared(name.to_owned()));
         }
         if value.len() > MAX_OUTPUT_BYTES {
@@ -174,6 +220,13 @@ mod tests {
         assert_eq!(
             parse(b"not a line\n", &declared(&["version"])),
             Err(Violation::Malformed)
+        );
+        let long = format!("{}=1\n", "n".repeat(MAX_OUTPUT_NAME_BYTES + 1));
+        let refused = parse(long.as_bytes(), &declared(&["version"])).unwrap_err();
+        assert_eq!(refused, Violation::NameTooLong);
+        assert!(
+            !refused.reason().contains("nnnn"),
+            "a long name is not echoed"
         );
         assert_eq!(
             parse(b"version=1\nversion=2\n", &declared(&["version"])),
