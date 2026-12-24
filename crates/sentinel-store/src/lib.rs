@@ -609,7 +609,12 @@ impl Store {
     }
 
     fn open_through(path: &Path, durability: Durability, vfs: Option<&str>) -> Result<Store> {
-        let path = path.to_path_buf();
+        Self::open_owned(path, durability, vfs, Self::own(path)?)
+    }
+
+    /// Takes the lock that makes this process the database's only owner. Whatever changes the database or the files beside
+    /// it holds the lock first.
+    fn own(path: &Path) -> Result<std::fs::File> {
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -620,13 +625,22 @@ impl Store {
             .write(true)
             .create(true)
             .truncate(false)
-            .open(lock_path(&path))
+            .open(lock_path(path))
             .map_err(Error::Io)?;
         match owner.try_lock() {
-            Ok(()) => {}
-            Err(std::fs::TryLockError::WouldBlock) => return Err(Error::AlreadyOwned),
-            Err(std::fs::TryLockError::Error(e)) => return Err(Error::Io(e)),
+            Ok(()) => Ok(owner),
+            Err(std::fs::TryLockError::WouldBlock) => Err(Error::AlreadyOwned),
+            Err(std::fs::TryLockError::Error(e)) => Err(Error::Io(e)),
         }
+    }
+
+    fn open_owned(
+        path: &Path,
+        durability: Durability,
+        vfs: Option<&str>,
+        owner: std::fs::File,
+    ) -> Result<Store> {
+        let path = path.to_path_buf();
         let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
             | OpenFlags::SQLITE_OPEN_CREATE
             | OpenFlags::SQLITE_OPEN_NO_MUTEX;

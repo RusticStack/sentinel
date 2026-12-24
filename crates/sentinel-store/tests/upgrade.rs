@@ -104,6 +104,60 @@ fn an_upgrade_keeps_a_copy_of_the_database_from_before_it() {
 }
 
 #[test]
+fn a_database_another_process_owns_is_neither_copied_nor_pruned() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("metadata.sqlite");
+    let from = schema::LATEST - 1;
+    drop(database_at(&path, from));
+    let kept: Vec<_> = [from - 2, from - 1, from]
+        .into_iter()
+        .map(|v| upgrade::snapshot_path(&path, v))
+        .collect();
+    for copy in &kept {
+        std::fs::write(copy, b"an earlier copy").unwrap();
+    }
+    let owner = std::fs::File::create(dir.path().join("metadata.sqlite.lock")).unwrap();
+    owner.try_lock().unwrap();
+
+    assert!(matches!(
+        upgrade::open_upgrading(&path, Durability::Full),
+        Err(Error::AlreadyOwned)
+    ));
+    for copy in &kept {
+        assert_eq!(std::fs::read(copy).unwrap(), b"an earlier copy");
+    }
+    assert_eq!(version(&path), from);
+}
+
+#[test]
+fn a_copy_that_fails_leaves_the_earlier_copy_of_the_same_schema() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("metadata.sqlite");
+    let from = schema::LATEST - 1;
+    let conn = database_at(&path, from);
+    // An index over a function only this connection knows: the copy cannot be written, as on a full disk.
+    conn.create_scalar_function(
+        "only_here",
+        1,
+        rusqlite::functions::FunctionFlags::SQLITE_UTF8
+            | rusqlite::functions::FunctionFlags::SQLITE_DETERMINISTIC,
+        |_| Ok(1),
+    )
+    .unwrap();
+    conn.execute_batch(
+        "CREATE TABLE uncopyable(a INTEGER); INSERT INTO uncopyable VALUES (1);
+         CREATE INDEX uncopyable_by_a ON uncopyable(only_here(a));",
+    )
+    .unwrap();
+    drop(conn);
+    let earlier = upgrade::snapshot_path(&path, from);
+    std::fs::write(&earlier, b"an earlier copy").unwrap();
+
+    assert!(upgrade::open_upgrading(&path, Durability::Full).is_err());
+    assert_eq!(std::fs::read(&earlier).unwrap(), b"an earlier copy");
+}
+
+#[test]
 fn session_grant_provenance_migration_preserves_legacy_rows() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("metadata.sqlite");
