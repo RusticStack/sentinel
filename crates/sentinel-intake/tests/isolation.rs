@@ -1,7 +1,7 @@
 use std::{
     collections::HashMap,
     sync::{
-        Arc, Mutex,
+        Arc, Condvar, Mutex,
         atomic::{AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
@@ -261,6 +261,10 @@ fn everything() -> Arc<[String]> {
 
 impl Fixture {
     fn resolver(&self, destinations: Arc<[String]>, fetch: Arc<CountingFetch>) -> Resolver {
+        self.resolver_with(destinations, fetch)
+    }
+
+    fn resolver_with(&self, destinations: Arc<[String]>, fetch: Arc<dyn Fetch>) -> Resolver {
         Resolver::new(
             Arc::clone(&self.store),
             Some(Arc::clone(&self.key)),
@@ -590,12 +594,20 @@ fn due_now(f: &Fixture, repo: &Repo) {
 }
 
 fn start_poll(f: &Fixture, destinations: Arc<[String]>, lister: &Arc<RoutedLister>) -> poll::Poll {
+    start_poll_with(f, destinations, Arc::clone(lister) as Arc<dyn Lister>)
+}
+
+fn start_poll_with(
+    f: &Fixture,
+    destinations: Arc<[String]>,
+    lister: Arc<dyn Lister>,
+) -> poll::Poll {
     sentinel_intake::Poll::start(
         Arc::clone(&f.store),
         Some(Arc::clone(&f.key)),
         None,
         destinations,
-        Arc::clone(lister) as Arc<dyn Lister>,
+        lister,
         f.dir.path().join(format!("poll-{}", DeliveryId::new())),
         poll::Config {
             idle: Duration::from_millis(10),
@@ -680,4 +692,219 @@ fn a_multibyte_failure_reason_is_bounded_and_the_lane_survives() {
             .is_empty()
     });
     drop(poller);
+}
+
+/// A remote that accepts the connection and never answers, until the test lets go of it.
+#[derive(Default)]
+struct Silence {
+    released: Mutex<bool>,
+    changed: Condvar,
+}
+
+impl Silence {
+    fn wait(&self) {
+        let released = self.released.lock().unwrap();
+        let _ = self
+            .changed
+            .wait_timeout_while(released, Duration::from_secs(30), |released| !*released)
+            .unwrap();
+    }
+
+    fn release(&self) {
+        *self.released.lock().unwrap() = true;
+        self.changed.notify_all();
+    }
+}
+
+/// Runs `before` for tenant one's remotes and answers like any other for the rest.
+struct Troubled<F> {
+    before: F,
+    others: CountingFetch,
+    lists: RoutedLister,
+}
+
+impl<F: Fn()> Troubled<F> {
+    fn new(before: F) -> Arc<Self> {
+        Arc::new(Self {
+            before,
+            others: CountingFetch::default(),
+            lists: RoutedLister::default(),
+        })
+    }
+
+    fn meet(&self, remote: &str) {
+        if remote.contains("/one/") {
+            (self.before)();
+        }
+    }
+}
+
+impl<F: Fn() + Send + Sync> Fetch for Troubled<F> {
+    fn file_at(
+        &self,
+        request: resolve::FileRequest<'_>,
+    ) -> Result<sentinel_git::FetchedFile, sentinel_git::Error> {
+        self.meet(request.remote);
+        self.others.file_at(request)
+    }
+
+    fn merge_at(
+        &self,
+        request: resolve::MergeRequest<'_>,
+    ) -> Result<sentinel_git::FetchedFile, sentinel_git::Error> {
+        self.others.merge_at(request)
+    }
+
+    fn is_ancestor(
+        &self,
+        request: resolve::AncestryRequest<'_>,
+    ) -> Result<bool, sentinel_git::Error> {
+        self.others.is_ancestor(request)
+    }
+}
+
+impl<F: Fn() + Send + Sync> Lister for Troubled<F> {
+    fn refs(
+        &self,
+        request: &sentinel_intake::ListRequest<'_>,
+    ) -> Result<Vec<sentinel_git::RefTip>, sentinel_git::Error> {
+        self.meet(request.remote);
+        self.lists.refs(request)
+    }
+
+    fn tip(
+        &self,
+        request: &sentinel_intake::poll::TipRequest<'_>,
+    ) -> Result<Option<sentinel_git::RefTip>, sentinel_git::Error> {
+        self.lists.tip(request)
+    }
+}
+
+#[test]
+fn a_remote_that_never_answers_holds_only_its_own_tenant() {
+    let f = fixture();
+    let silence = Arc::new(Silence::default());
+    let held = Arc::clone(&silence);
+    let fetch = Troubled::new(move || held.wait());
+    let waiting = f.accept(&f.one, "one-1", 'a', 'b');
+    f.validate_all();
+    let other = f.accept(&f.two, "two-1", 'a', 'b');
+    let lane = start_lane(&f, f.resolver_with(everything(), fetch));
+    wait_for("the other tenant's dispatch", || {
+        f.delivery(other).state == State::Dispatched
+    });
+    assert_eq!(f.delivery(waiting).state, State::Ready);
+    silence.release();
+    wait_for("the slow tenant's own dispatch", || {
+        f.delivery(waiting).state == State::Dispatched
+    });
+    drop(lane);
+}
+
+#[test]
+fn a_panic_in_one_resolution_parks_that_delivery_and_nothing_else() {
+    let f = fixture();
+    let fetch = Troubled::new(|| panic!("a file the resolver cannot survive"));
+    let poison = f.accept(&f.one, "one-1", 'a', 'b');
+    f.validate_all();
+    let lane = start_lane(&f, f.resolver_with(everything(), fetch));
+    wait_for("the poison delivery's attempt", || {
+        f.delivery(poison).attempts > 0
+    });
+    let other = f.accept(&f.two, "two-1", 'a', 'b');
+    lane.waker().wake();
+    wait_for("the other tenant's dispatch", || {
+        f.delivery(other).state == State::Dispatched
+    });
+    drop(lane);
+    let row = f.delivery(poison);
+    assert!(row.state.is_open(), "{row:?}");
+    assert_eq!(row.attempts, 1, "one try is one attempt: {row:?}");
+}
+
+#[test]
+fn an_attempt_is_on_record_before_the_remote_is_asked() {
+    let f = fixture();
+    let delivery = f.accept(&f.one, "one-1", 'a', 'b');
+    f.validate_all();
+    let (store, seen) = (Arc::clone(&f.store), Arc::new(AtomicUsize::new(usize::MAX)));
+    let during = Arc::clone(&seen);
+    let fetch = Troubled::new(move || {
+        let row = store.read(move |c| intake::get(c, delivery)).unwrap();
+        during.store(row.attempts as usize, Ordering::SeqCst);
+    });
+    let outcome = f
+        .resolver_with(everything(), fetch)
+        .resolve(&f.delivery(delivery), UnixMillis::now())
+        .unwrap();
+    assert!(
+        matches!(outcome, sentinel_intake::Outcome::Dispatched { .. }),
+        "{outcome:?}"
+    );
+    assert_eq!(seen.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn a_delivery_whose_attempts_never_end_is_settled_without_another() {
+    let f = fixture();
+    let delivery = f.accept(&f.one, "one-1", 'a', 'b');
+    f.validate_all();
+    for attempt in 1..=intake::MAX_ATTEMPTS {
+        // An attempt that takes the process with it records that it began and nothing after.
+        let row = f.delivery(delivery);
+        let began = f
+            .store
+            .writer()
+            .write(move |tx| intake::begin(tx, &row, UnixMillis::now()))
+            .unwrap();
+        assert!(
+            matches!(began, intake::Retry::Scheduled { attempts, .. } if attempts == attempt),
+            "{began:?}"
+        );
+    }
+    let fetch = Arc::new(CountingFetch::default());
+    let outcome = f
+        .resolver(everything(), Arc::clone(&fetch))
+        .resolve(&f.delivery(delivery), UnixMillis::now())
+        .unwrap();
+    assert!(
+        matches!(
+            outcome,
+            sentinel_intake::Outcome::Failed {
+                reason: "resolution_attempts",
+                ..
+            }
+        ),
+        "{outcome:?}"
+    );
+    assert_eq!(f.delivery(delivery).state, State::Failed);
+    assert_eq!(fetch.calls.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn a_poll_that_never_answers_or_panics_holds_only_its_own_tenant() {
+    for panics in [false, true] {
+        let f = fixture();
+        let silence = Arc::new(Silence::default());
+        let held = Arc::clone(&silence);
+        let lister = Troubled::new(move || {
+            assert!(!panics, "an advertisement the poll cannot survive");
+            held.wait();
+        });
+        lister.lists.set(&f.two.remote, Ok(vec![tip('a')]));
+        configure(&f, &f.one);
+        due_now(&f, &f.one);
+        configure(&f, &f.two);
+        let poller = start_poll_with(&f, everything(), lister);
+        wait_for("the other repository's baseline", || {
+            poll_config(&f, &f.two).is_some_and(|c| c.baselined)
+        });
+        if panics {
+            wait_for("the panicking poll's back-off", || {
+                poll_config(&f, &f.one).is_some_and(|c| c.failures > 0)
+            });
+        }
+        silence.release();
+        drop(poller);
+    }
 }

@@ -19,7 +19,6 @@ sentinel-protocol = { path = "../sentinel-protocol", features = ["archive"] }
 sentinel-registry = { path = "../sentinel-registry" }
 serde_json = "1.0"
 blake3 = "1.8"
-tar = { version = "0.4", default-features = false }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
@@ -31,6 +30,7 @@ sentinel-auth = { path = "../sentinel-auth" }
 sentinel-link = { path = "../sentinel-link", features = ["controller"] }
 sentinel-store = { path = "../sentinel-store", features = ["test-support"] }
 rusqlite = { version = "0.40", features = ["bundled"] }
+tar = { version = "0.4", default-features = false }
 tempfile = "3.20"
 ureq = { version = "3.4", default-features = false, features = ["rustls"] }
 

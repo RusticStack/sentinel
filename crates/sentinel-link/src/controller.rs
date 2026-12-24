@@ -25,7 +25,9 @@ use sentinel_store::{
     Store, artifacts, classes, dispatch, locks,
     logs::LogStore,
     objects::{self, Objects},
-    retention, runner_provision as runner_store, skipped, workers,
+    retention, runner_provision as runner_store, skipped,
+    sweep::Swept,
+    workers,
 };
 
 use crate::{
@@ -1166,18 +1168,20 @@ impl Inner {
             Err(e) => self.failed(false, "expire", &e),
         }
         match self.write_store(move |tx| dispatch::sweep_queue_timeouts(tx, now)) {
-            Ok(count) => {
+            Ok(swept) => {
                 self.stats
                     .queue_timeouts
-                    .fetch_add(count as u64, Ordering::Relaxed);
+                    .fetch_add(swept.done as u64, Ordering::Relaxed);
+                self.swept("queue_timeout", swept);
             }
             Err(e) => self.failed(false, "queue_timeout", &e),
         }
         match self.write_store(move |tx| locks::sweep_waits(tx, now)) {
-            Ok(count) => {
+            Ok(swept) => {
                 self.stats
                     .lock_timeouts
-                    .fetch_add(count as u64, Ordering::Relaxed);
+                    .fetch_add(swept.done as u64, Ordering::Relaxed);
+                self.swept("lock_wait", swept);
             }
             Err(e) => self.failed(false, "lock_wait", &e),
         }
@@ -1274,7 +1278,7 @@ impl Inner {
         }
     }
 
-    fn swept(&self, what: &'static str, swept: dispatch::Swept) {
+    fn swept(&self, what: &'static str, swept: Swept) {
         if let Some(error) = &swept.error {
             self.stats
                 .sweep_errors
@@ -1331,14 +1335,19 @@ impl Inner {
         for _ in 0..16 {
             let logs = Arc::clone(&self.logs);
             match self.write_store(move |tx| dispatch::reconcile_revoked(tx, now, Some(&logs))) {
-                Ok(0) => {
-                    *self.revocations.lock().unwrap_or_else(|p| p.into_inner()) = stamp;
-                    return;
-                }
-                Ok(settled) => {
+                Ok(swept) => {
+                    let (done, failed) = (swept.done, swept.failed);
                     self.stats
                         .abandoned
-                        .fetch_add(settled as u64, Ordering::Relaxed);
+                        .fetch_add(done as u64, Ordering::Relaxed);
+                    self.swept("revocation", swept);
+                    if done == 0 {
+                        // An attempt that could not be settled keeps the stamp stale, so the next pass tries it again.
+                        if failed == 0 {
+                            *self.revocations.lock().unwrap_or_else(|p| p.into_inner()) = stamp;
+                        }
+                        return;
+                    }
                 }
                 Err(e) => return self.failed(false, "revocation", &e),
             }
@@ -4914,6 +4923,14 @@ impl Controller {
                 dispatch::reconcile_startup(tx, UnixMillis::steady(), Some(&reconcile_logs))
             })
             .map_err(|_| Error::Internal("startup reconciliation"))?;
+        if let Some(kind) = reconciled.error {
+            tracing::warn!(
+                event = "startup_reconciliation_incomplete",
+                failed = reconciled.failed,
+                kind,
+                "some attempts could not be settled at start; the dispatcher keeps trying them"
+            );
+        }
         let listener = TcpListener::bind(listen)?;
         let addr = listener.local_addr()?;
         let pending = admission::Pending::default();
@@ -5056,6 +5073,14 @@ impl Controller {
 
     pub fn stats(&self) -> &Stats {
         &self.inner.stats
+    }
+
+    /// Whether the threads that accept workers, place attempts and maintain storage still run. They end before a
+    /// shutdown only by a panic.
+    pub fn running(&self) -> bool {
+        [&self.acceptor, &self.dispatcher, &self.maintainer]
+            .into_iter()
+            .all(|thread| thread.as_ref().is_some_and(|thread| !thread.is_finished()))
     }
 
     pub fn shutdown(mut self, timeout: Duration) -> bool {

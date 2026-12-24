@@ -401,9 +401,9 @@ call — no prompts, no host configuration, a process group with a deadline
 (20 s by default), credential helper files that exist only for the call, and
 bounded, redacted diagnostics. Its output is byte- and count-capped (4,096
 refs); a remote answering more is a bounded refusal, not a truncation. The
-lane polls at most 8 due repositories per pass on a 250 ms tick — one thread,
-no fan-out per ref — so a slow or hostile remote consumes only its own
-schedule. Intervals run 10 s–24 h; a stable per-repository jitter of up to a
+lane polls at most 8 due repositories at once on a 250 ms tick, two of one
+tenant and with no fan-out per ref, so a slow or hostile remote consumes only
+its own schedule. Intervals run 10 s–24 h; a stable per-repository jitter of up to a
 quarter of the interval, derived from the repository ID, keeps same-interval
 repositories from synchronizing, including after a restart, since the
 schedule is durable. A failed poll records `failures` and `last_error` (at
@@ -415,7 +415,7 @@ same back-off parks a repository whose tenant is suspended
 (`destination_refused`) — its configuration is kept for when that changes —
 and a repository whose poll hits a store fault. No repository can stay first
 in every pass: a pass never fails on one configuration, and a panic in a
-pass costs a back-off, not the thread.
+poll costs that repository a back-off, not the lane.
 
 **Lifecycle.** `admin source show` reports the configuration and schedule;
 `admin source poll --repo rep_… --disable` removes it. Rebinding (a possibly
@@ -435,15 +435,20 @@ independently of the intake lane.
 
 ## Resolution
 
-The lane is one thread in the controller. It drains due deliveries in batches
-of 64, woken immediately by an accepted delivery and otherwise by a 250 ms
-tick. An idle tick is two index-backed reads (the `deliveries_open` index,
+The lane is one thread that validates and hands out due deliveries, oldest
+first, to eight workers that resolve them. A tenant holds at most two workers
+and a repository one, so a remote that never answers keeps its own tenant's
+deliveries waiting and nobody else's, and a stream is resolved in order. The
+lane is woken immediately by an accepted delivery or a finished one and
+otherwise by a 250 ms tick. An idle tick is two index-backed reads (the `deliveries_open` index,
 migration 33) and no write: the writer — and the commit that wakes every
 parked run watch — is taken only when a pending delivery is due. Faults are
 isolated per delivery: one whose resolution hits a store fault is parked
 under its own retry schedule (`retried:store_fault`, same attempt budget) and
 the pass continues, so one delivery can never hold every other tenant's work
-behind it. Each validation runs under its own savepoint, so a constraint or
+behind it. A panic is contained the same way (`retried:resolver_panicked`), and
+an attempt is counted before its remote work begins, so a delivery that ends the
+process is retried on the same schedule and settled with its budget. Each validation runs under its own savepoint, so a constraint or
 decode failure from SQLite while resolving or settling one delivery undoes only
 that delivery's writes and parks it the same way; a busy, full or failing
 database still fails the pass. Only a store that cannot even record that backs
@@ -488,8 +493,8 @@ The compiled `on:` policy decides whether the event is one this pipeline wants
 | `ignored:fork_pr`, `ignored:merge_unavailable` | Pull-request trust refusals (above). |
 | `failed:merge_group_terms` | A `merge_group` delivery arrived without its recorded terms — it cannot be resolved and is refused rather than run. |
 | `failed:no_pipeline` | The bound pipeline path does not exist at the revision. |
-| `failed:pipeline_invalid` | It exists but does not load, decode or compile; the reason is logged. |
-| `failed:image_unpinned` | A job's image is not digest-pinned; execution admission does not resolve tags. |
+| `failed:pipeline_invalid` | It exists but does not load, decode or compile; the error, with its line where it has one, is in the check's summary and the `intake_settled` log line. |
+| `failed:image_unpinned` | A job's image is not digest-pinned; execution admission does not resolve tags. Of several matching pipelines only the refused ones do not run: the delivery is dispatched with reason `pipelines_refused`, and one failed check names them. |
 | `failed:no_forge_association`, `failed:pr_metadata` | A pull request arrived without the association or terms that prove it. |
 | `failed:source_unavailable` | No usable credential exists for the binding. |
 | `retried:source_unreachable`, `retried:github_unavailable` | A transient fetch or provider fault; the delivery stays open and the same attempt budget applies. |

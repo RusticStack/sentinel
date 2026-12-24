@@ -14,5 +14,8 @@ sentinel-protocol = { path = "../sentinel-protocol", features = ["archive"] }
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
 
+[dev-dependencies]
+tar = { version = "0.4", default-features = false }
+
 [lints]
 workspace = true

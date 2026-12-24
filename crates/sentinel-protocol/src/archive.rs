@@ -3,6 +3,7 @@
 //! standard PAX `mtime` record.
 
 use std::{
+    cell::Cell,
     fs,
     io::{self, Read, Write},
     path::{Component, Path, PathBuf},
@@ -13,6 +14,13 @@ use filetime::FileTime;
 
 /// The most a `mtime` record adds to one entry: its header and its one block of data.
 pub const TIME_RECORD_BYTES: u64 = 1024;
+
+/// What the reader may take in to reach the next entry: headers, long names, records and the map of a sparse file, all
+/// of which it holds in memory. A map this long describes some 700,000 pieces.
+pub const MAX_ENTRY_METADATA: u64 = 16 << 20;
+/// Directories one stream may hold. Their entries are kept until the files are in place, so that a read-only one does
+/// not refuse its own contents.
+const MAX_STREAM_DIRS: usize = 1 << 18;
 
 pub struct Packer<W: Write> {
     builder: tar::Builder<W>,
@@ -39,9 +47,19 @@ impl<W: Write> Packer<W> {
         Ok(())
     }
 
-    /// Adds `path` alone as `name` and says whether it is a directory.
+    /// Adds `path` alone as `name` and says whether it is a directory. A FIFO, socket or device becomes a FIFO
+    /// entry, so the reader learns that something without content is there.
     pub fn append(&mut self, name: &Path, path: &Path) -> io::Result<bool> {
         let meta = fs::symlink_metadata(path)?;
+        let kind = meta.file_type();
+        if !(kind.is_file() || kind.is_dir() || kind.is_symlink()) {
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(tar::EntryType::Fifo);
+            header.set_size(0);
+            header.set_mode(0o600);
+            self.builder.append_data(&mut header, name, io::empty())?;
+            return Ok(false);
+        }
         if let Ok(since) = meta.modified()?.duration_since(UNIX_EPOCH)
             && since.subsec_nanos() != 0
         {
@@ -50,34 +68,86 @@ impl<W: Write> Packer<W> {
                 .append_pax_extensions([("mtime", time.as_bytes())])?;
         }
         self.builder.append_path_with_name(path, name)?;
-        Ok(meta.is_dir())
+        Ok(kind.is_dir())
     }
 
-    pub fn finish(mut self) -> io::Result<()> {
-        self.builder.finish()
+    /// Adds a file of root's with these bytes.
+    pub fn append_bytes(&mut self, name: &Path, bytes: &[u8], mode: u32) -> io::Result<()> {
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(tar::EntryType::Regular);
+        header.set_size(bytes.len() as u64);
+        header.set_mode(mode);
+        header.set_uid(0);
+        header.set_gid(0);
+        self.builder.append_data(&mut header, name, bytes)
+    }
+
+    /// Ends the archive and gives back what it was written to.
+    pub fn finish(self) -> io::Result<W> {
+        self.builder.into_inner()
+    }
+}
+
+/// A reader that fails once more than `allowance` bytes came through it while it is set.
+struct Metered<'a, R> {
+    inner: R,
+    allowance: &'a Cell<Option<u64>>,
+}
+
+impl<R: Read> Read for Metered<'_, R> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(out)?;
+        if let Some(left) = self.allowance.get() {
+            let left = left
+                .checked_sub(n as u64)
+                .ok_or_else(|| io::Error::other("the archive describes an entry without end"))?;
+            self.allowance.set(Some(left));
+        }
+        Ok(n)
     }
 }
 
 /// Unpacks a stream into `root`. Nothing is written outside it: an entry that names a parent directory is skipped and
-/// one that lies behind a link is refused.
+/// one that lies behind a link is refused. A stream may be as long as a guest's disk, so what it can make this hold in
+/// memory has bounds of its own.
 pub fn unpack(stream: impl Read, root: &Path) -> io::Result<()> {
     fs::create_dir_all(root)?;
     let root = &root.canonicalize()?;
-    let mut archive = tar::Archive::new(stream);
+    let allowance = Cell::new(None);
+    let mut archive = tar::Archive::new(Metered {
+        inner: stream,
+        allowance: &allowance,
+    });
     archive.set_preserve_permissions(true);
     archive.set_preserve_mtime(false);
     archive.set_overwrite(true);
     let mut directories = Vec::new();
-    for entry in archive.entries()? {
+    let mut entries = archive.entries()?;
+    loop {
+        allowance.set(Some(MAX_ENTRY_METADATA));
+        let Some(entry) = entries.next() else { break };
+        allowance.set(None);
         let mut entry = entry?;
+        let kind = entry.header().entry_type();
+        // The crate would leave an empty regular file in its place, which could pass for the job's.
+        if matches!(
+            kind,
+            tar::EntryType::Fifo | tar::EntryType::Char | tar::EntryType::Block
+        ) {
+            continue;
+        }
         let time = time_of(&mut entry)?;
         let Some(path) = destination(root, &entry.path()?) else {
             continue;
         };
-        if entry.header().entry_type().is_dir() {
+        if !kind.is_dir() {
+            if entry.unpack_in(root)? {
+                filetime::set_symlink_file_times(&path, time, time)?;
+            }
+        } else if directories.len() < MAX_STREAM_DIRS {
             directories.push((path, time, entry));
-        } else if entry.unpack_in(root)? {
-            filetime::set_symlink_file_times(&path, time, time)?;
+        } else {
+            return Err(io::Error::other("the archive holds too many directories"));
         }
     }
     // Children first: writing into a directory renews its time, and its mode may forbid it.
@@ -88,6 +158,46 @@ pub fn unpack(stream: impl Read, root: &Path) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+/// What a stream that should carry one small file carried.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Single {
+    Missing,
+    File(Vec<u8>),
+    NotAFile,
+    TooLarge,
+}
+
+/// Reads the archive's one regular file into memory, at most `max` bytes of it. The entries are raw: of the headers
+/// that only extend the next one, a [`Packer`]'s time record is passed over and any other is refused unread.
+pub fn read_file(stream: impl Read, max: usize) -> io::Result<Single> {
+    let mut archive = tar::Archive::new(stream);
+    let mut entries = archive.entries()?.raw(true);
+    let mut next = entries.next();
+    if let Some(Ok(record)) = &next
+        && record.header().entry_type() == tar::EntryType::XHeader
+        && record.size() <= TIME_RECORD_BYTES / 2
+    {
+        next = entries.next();
+    }
+    let Some(entry) = next else {
+        return Ok(Single::Missing);
+    };
+    let entry = entry?;
+    if entry.header().entry_type() != tar::EntryType::Regular {
+        return Ok(Single::NotAFile);
+    }
+    let len = entry.size();
+    if len > max as u64 {
+        return Ok(Single::TooLarge);
+    }
+    let mut bytes = Vec::with_capacity(len as usize + 1);
+    entry.take(len).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 != len {
+        return Err(io::ErrorKind::UnexpectedEof.into());
+    }
+    Ok(Single::File(bytes))
 }
 
 /// Where `tar` puts an entry of this name; `None` for one it skips.
@@ -144,6 +254,76 @@ mod tests {
 
     fn time(path: &Path) -> FileTime {
         FileTime::from_last_modification_time(&fs::symlink_metadata(path).unwrap())
+    }
+
+    fn entry(kind: tar::EntryType, size: u64, content: impl Read) -> Vec<u8> {
+        let mut builder = tar::Builder::new(Vec::new());
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(kind);
+        header.set_path("step.out").unwrap();
+        if kind == tar::EntryType::Symlink {
+            header.set_link_name("/etc/passwd").unwrap();
+        }
+        header.set_size(size);
+        header.set_mode(0o644);
+        header.set_cksum();
+        builder.append(&header, content).unwrap();
+        builder.into_inner().unwrap()
+    }
+
+    #[test]
+    fn an_output_file_is_read_from_the_stream_only_as_a_small_regular_file() {
+        let read = |bytes: Vec<u8>| read_file(io::Cursor::new(bytes), 16);
+        let regular = tar::EntryType::Regular;
+        assert_eq!(
+            read(entry(regular, 9, &b"version=1"[..])).unwrap(),
+            Single::File(b"version=1".to_vec())
+        );
+        // The guest had no such file: the archive is empty.
+        assert_eq!(
+            read(tar::Builder::new(Vec::new()).into_inner().unwrap()).unwrap(),
+            Single::Missing
+        );
+        assert_eq!(
+            read(entry(regular, 17, &[b'x'; 17][..])).unwrap(),
+            Single::TooLarge
+        );
+        for kind in [
+            tar::EntryType::Symlink,
+            tar::EntryType::Fifo,
+            tar::EntryType::Directory,
+            tar::EntryType::Char,
+        ] {
+            assert_eq!(
+                read(entry(kind, 0, io::empty())).unwrap(),
+                Single::NotAFile,
+                "{kind:?}"
+            );
+        }
+        // A name record of any length is refused by its type, not read first.
+        assert_eq!(
+            read(entry(
+                tar::EntryType::GNULongName,
+                4096,
+                io::repeat(b'n').take(4096)
+            ))
+            .unwrap(),
+            Single::NotAFile
+        );
+        // The record the packer puts before a file with a fraction in its time is not the file.
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("step.out");
+        fs::write(&path, b"version=1").unwrap();
+        let at = FileTime::from_unix_time(1_600_000_000, 1);
+        filetime::set_file_mtime(&path, at).unwrap();
+        assert_eq!(
+            read(packed(Path::new("step.out"), &path)).unwrap(),
+            Single::File(b"version=1".to_vec())
+        );
+        // Cut short.
+        let mut cut = entry(regular, 9, &b"version=1"[..]);
+        cut.truncate(515);
+        assert!(read(cut).is_err());
     }
 
     #[test]

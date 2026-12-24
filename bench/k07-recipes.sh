@@ -26,8 +26,8 @@ DRIVER="${DRIVER:-$ROOT/target/release/examples/k07-recipes}"
 LOGS="$WORK/logs"
 RECIPES="${RECIPES:-custom-tool go rust npm pnpm bun python maven gradle}"
 ROUNDS="${ROUNDS:-3}"
-# Records are appended. A run never truncates an earlier record file: REPLACE=1 says the old file is meant to go.
-if [ -s "$OUT" ] && [ "${REPLACE:-}" != 1 ]; then echo "refusing to append to the non-empty $OUT: pick another OUT, or REPLACE=1 to discard it" >&2; exit 1; fi
+# A run writes a file of its own: a non-empty OUT is refused, and REPLACE=1 says the old file is meant to go.
+if [ -s "$OUT" ] && [ "${REPLACE:-}" != 1 ]; then echo "$OUT already holds records: pick another OUT, or REPLACE=1 to discard them" >&2; exit 1; fi
 [ "${REPLACE:-}" = 1 ] && : > "$OUT"
 mkdir -p "$WORK/prov" "$WORK/src" "$WORK/repos" "$WORK/worker" "$LOGS"
 

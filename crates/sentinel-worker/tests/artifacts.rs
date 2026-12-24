@@ -44,7 +44,8 @@ struct Scripted {
     /// `None` keeps the bodies-only path every protocol below 12 uses.
     digest_first: Option<Vec<u32>>,
     offer_refused: bool,
-    held_missing: bool,
+    file_refused: bool,
+    held_refused: Option<ArtifactCode>,
     calls: Mutex<Vec<Call>>,
 }
 
@@ -57,7 +58,8 @@ impl Scripted {
             data_fail_at: None,
             digest_first: None,
             offer_refused: false,
-            held_missing: false,
+            file_refused: false,
+            held_refused: None,
             calls: Mutex::new(Vec::new()),
         }
     }
@@ -96,12 +98,12 @@ impl Sink for Scripted {
         });
         !self.offer_refused
     }
-    fn held(&self, _a: AttemptId, _name: &str) -> Option<Vec<u32>> {
+    fn held(&self, _a: AttemptId, _name: &str) -> Result<Vec<u32>, ArtifactCode> {
         self.calls.lock().unwrap().push(Call::Held);
-        if self.held_missing {
-            return None;
+        match self.held_refused {
+            Some(code) => Err(code),
+            None => Ok(self.digest_first.clone().unwrap_or_default()),
         }
-        self.digest_first.clone()
     }
     fn file(&self, _a: AttemptId, path: &str, len: u64, mode: u32) -> bool {
         self.calls.lock().unwrap().push(Call::File {
@@ -109,7 +111,7 @@ impl Sink for Scripted {
             len,
             mode,
         });
-        true
+        !self.file_refused
     }
     fn data(&self, _a: AttemptId, seq: u32, bytes: &[u8]) -> bool {
         if self.data_fail_at == Some(seq) {
@@ -456,6 +458,62 @@ fn a_failed_frame_settles_instead_of_streaming_on() {
 }
 
 #[test]
+fn a_quota_verdict_that_interrupts_a_publication_is_the_outcome() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("a"), "x").unwrap();
+    let quota = || Scripted {
+        verdict: ArtifactCode::QuotaExceeded,
+        ..Scripted::stored()
+    };
+    let digests = || Scripted {
+        digest_first: Some(Vec::new()),
+        ..quota()
+    };
+    let interrupted = [
+        (
+            "offer",
+            Scripted {
+                offer_refused: true,
+                ..digests()
+            },
+        ),
+        (
+            "held",
+            Scripted {
+                held_refused: Some(ArtifactCode::QuotaExceeded),
+                ..digests()
+            },
+        ),
+        (
+            "file",
+            Scripted {
+                file_refused: true,
+                ..quota()
+            },
+        ),
+        (
+            "data",
+            Scripted {
+                data_fail_at: Some(0),
+                ..quota()
+            },
+        ),
+    ];
+    for (phase, sink) in interrupted {
+        assert_eq!(
+            artifacts::capture(
+                dir.path(),
+                &decl("a", &["a"], ArtifactWhen::Success, false),
+                &sink,
+                attempt_id(),
+            ),
+            Outcome::QuotaExceeded,
+            "at {phase}"
+        );
+    }
+}
+
+#[test]
 fn incapable_sink_fails_without_walking() {
     let dir = tempfile::tempdir().unwrap();
     fs::write(dir.path().join("a"), "x").unwrap();
@@ -599,7 +657,7 @@ fn capture_fails_when_the_offer_or_its_answer_does_not_come() {
     assert!(matches!(refused.calls().last(), Some(Call::Settle(_))));
 
     let silent = Scripted {
-        held_missing: true,
+        held_refused: Some(ArtifactCode::Store),
         ..Scripted::digests(Vec::new())
     };
     assert_eq!(

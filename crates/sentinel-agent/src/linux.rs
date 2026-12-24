@@ -9,7 +9,11 @@ use std::{
     },
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::{Arc, Mutex, OnceLock, mpsc},
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -972,46 +976,22 @@ fn start(exec: Exec, writer: &Writer, children: &Arc<Mutex<Children>>) -> io::Re
     table.pid_of.insert(exec.id, pid);
     drop(table);
     let (eof_tx, eof_rx) = mpsc::channel::<()>();
-    let pumps = [
-        (
-            child
-                .stdout
-                .take()
-                .map(|p| Box::new(p) as Box<dyn Read + Send>),
-            Stream::Stdout,
-        ),
-        (
-            child
-                .stderr
-                .take()
-                .map(|p| Box::new(p) as Box<dyn Read + Send>),
-            Stream::Stderr,
-        ),
+    let pipes = [
+        (child.stdout.take().map(OwnedFd::from), Stream::Stdout),
+        (child.stderr.take().map(OwnedFd::from), Stream::Stderr),
     ];
     // The Child is never waited on here: the reaper owns waitpid.
     drop(child);
-    for (pipe, stream) in pumps {
-        let Some(mut pipe) = pipe else { continue };
-        let (writer, eof, id) = (Arc::clone(writer), eof_tx.clone(), exec.id);
-        thread::spawn(move || {
-            let mut buf = vec![0u8; 64 << 10];
-            loop {
-                match pipe.read(&mut buf) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => {
-                        let reply = Reply::Output {
-                            id,
-                            stream,
-                            bytes: buf[..n].to_vec(),
-                        };
-                        if send(&writer, &reply).is_err() {
-                            break;
-                        }
-                    }
-                }
-            }
-            let _ = eof.send(());
-        });
+    let mut pumps = Vec::with_capacity(pipes.len());
+    for (pipe, stream) in pipes {
+        let Some(pipe) = pipe else { continue };
+        pumps.push(Pump::start(
+            File::from(pipe),
+            Arc::clone(writer),
+            exec.id,
+            stream,
+            eof_tx.clone(),
+        ));
     }
     drop(eof_tx);
     let (writer, children, id) = (Arc::clone(writer), Arc::clone(children), exec.id);
@@ -1025,12 +1005,101 @@ fn start(exec: Exec, writer: &Writer, children: &Arc<Mutex<Children>>) -> io::Re
                 break;
             }
         }
+        for pump in &pumps {
+            pump.settle();
+        }
         if let Ok(mut c) = children.lock() {
             c.pid_of.remove(&id);
         }
         let _ = send(&writer, &Reply::Exited { id, code, signal });
     });
     Ok(())
+}
+
+/// Bytes one read of an output pipe takes.
+const PUMP_CHUNK: usize = 64 << 10;
+
+/// The thread that forwards one output pipe of a step, as the step's end sees it. The worker reads only as fast as
+/// it can store, so what a step printed last may still be here when the step is gone.
+struct Pump {
+    pipe: Arc<File>,
+    progress: Arc<Progress>,
+}
+
+#[derive(Default)]
+struct Progress {
+    /// Set before bytes are taken off the pipe, cleared once they are sent: a pipe seen empty while this is clear
+    /// has nothing on its way.
+    busy: AtomicBool,
+    /// Bytes sent; `u64::MAX` once the thread is done.
+    sent: AtomicU64,
+}
+
+impl Pump {
+    fn start(pipe: File, writer: Writer, id: u32, stream: Stream, eof: mpsc::Sender<()>) -> Pump {
+        let pump = Pump {
+            pipe: Arc::new(pipe),
+            progress: Arc::default(),
+        };
+        let (pipe, progress) = (Arc::clone(&pump.pipe), Arc::clone(&pump.progress));
+        thread::spawn(move || {
+            let mut buf = vec![0u8; PUMP_CHUNK];
+            loop {
+                wait_readable(&pipe);
+                progress.busy.store(true, Ordering::SeqCst);
+                let n = match (&*pipe).read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => n,
+                };
+                let reply = Reply::Output {
+                    id,
+                    stream,
+                    bytes: buf[..n].to_vec(),
+                };
+                if send(&writer, &reply).is_err() {
+                    break;
+                }
+                progress.sent.fetch_add(n as u64, Ordering::SeqCst);
+                progress.busy.store(false, Ordering::SeqCst);
+            }
+            progress.sent.store(u64::MAX, Ordering::SeqCst);
+            let _ = eof.send(());
+        });
+        pump
+    }
+
+    /// Returns once everything that was in the pipe when this was called has been sent. What a background child
+    /// that still holds the pipe writes afterwards is not waited for.
+    fn settle(&self) {
+        let sent = || self.progress.sent.load(Ordering::SeqCst);
+        // One chunk more than the pipe holds: the one the thread may have in hand.
+        let enough = sent().saturating_add(self.pending() + PUMP_CHUNK as u64);
+        while (self.pending() > 0 || self.progress.busy.load(Ordering::SeqCst)) && sent() < enough {
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// Bytes waiting in the pipe.
+    fn pending(&self) -> u64 {
+        let mut waiting: libc::c_int = 0;
+        // SAFETY: `pipe` is open and `waiting` is the int FIONREAD writes.
+        let rc = unsafe { libc::ioctl(self.pipe.as_raw_fd(), libc::FIONREAD as _, &mut waiting) };
+        if rc < 0 {
+            return 0;
+        }
+        u64::try_from(waiting).unwrap_or(0)
+    }
+}
+
+/// Blocks until a read of `pipe` would return at once, with bytes, its end or an error.
+fn wait_readable(pipe: &File) {
+    let mut poll = libc::pollfd {
+        fd: pipe.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: `poll` is one valid pollfd for the call. A failure leaves the wait to the read itself.
+    unsafe { libc::poll(&mut poll, 1, -1) };
 }
 
 /// PID 1's reaper: every child and orphan ends here; a step's end goes to its waiter.
@@ -1064,6 +1133,103 @@ mod tests {
 
     const MIB: u64 = 1 << 20;
     const GIB: u64 = 1 << 30;
+
+    /// A pipe a background child still holds, whose bytes a slow worker has not taken yet: the step's end waits for
+    /// them, and for nothing written after it.
+    #[test]
+    fn the_end_of_a_step_waits_for_what_it_printed_and_not_for_a_background_child() {
+        use std::os::unix::net::UnixStream;
+        // Every pipe holds this much, however many pages the account has left for them.
+        const HALF: usize = 4096;
+        let (mut worker, guest) = UnixStream::pair().unwrap();
+        let writer: Writer = Arc::new(Mutex::new(File::from(OwnedFd::from(guest))));
+        let (read, mut held) = io::pipe().unwrap();
+        let (eof, _eof) = mpsc::channel();
+        let pump = Pump::start(
+            File::from(OwnedFd::from(read)),
+            Arc::clone(&writer),
+            1,
+            Stream::Stdout,
+            eof,
+        );
+        // Nobody reads the worker's end yet and another reply is being written: nothing can be sent.
+        let other = writer.lock().unwrap();
+        // The first half ends up in the thread's hand, the second stays in the pipe.
+        held.write_all(&[7u8; HALF]).unwrap();
+        held.write_all(&[7u8; HALF]).unwrap();
+        let (ended_tx, ended) = mpsc::channel();
+        thread::spawn(move || {
+            pump.settle();
+            let _ = ended_tx.send(pump);
+        });
+        assert!(
+            ended.recv_timeout(Duration::from_millis(300)).is_err(),
+            "the step ended before its output was sent"
+        );
+        drop(other);
+        let mut got = 0;
+        while got < 2 * HALF {
+            match agent::read::<Reply>(&mut worker).unwrap() {
+                Some(Reply::Output { bytes, .. }) => got += bytes.len(),
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        // The pipe is still open: only its emptiness ends the wait.
+        let pump = ended.recv_timeout(Duration::from_secs(10)).unwrap();
+        pump.settle();
+        drop(held);
+    }
+
+    #[test]
+    fn a_socket_or_fifo_is_named_in_the_archive_and_does_not_end_it() {
+        use std::os::unix::net::UnixStream;
+        let dir = std::env::temp_dir().join(format!("sentinel-agent-get-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("dist")).unwrap();
+        std::fs::write(dir.join("dist/report"), "fresh").unwrap();
+        for (name, kind) in [("socket", libc::S_IFSOCK), ("fifo", libc::S_IFIFO)] {
+            let path =
+                std::ffi::CString::new(dir.join("dist").join(name).to_str().unwrap()).unwrap();
+            // SAFETY: `path` is NUL-terminated.
+            assert_eq!(unsafe { libc::mknod(path.as_ptr(), kind | 0o600, 0) }, 0);
+        }
+        let (mut worker, guest) = UnixStream::pair().unwrap();
+        let writer: Writer = Arc::new(Mutex::new(File::from(OwnedFd::from(guest))));
+        let sent = get(
+            &writer,
+            dir.to_str().unwrap(),
+            &["dist".into(), "dist/socket".into()],
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+        sent.unwrap();
+        let mut bytes = Vec::new();
+        loop {
+            match agent::read::<Reply>(&mut worker).unwrap() {
+                Some(Reply::Data(data)) => bytes.extend(data),
+                Some(Reply::End) => break,
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        let mut entries: Vec<_> = tar::Archive::new(&bytes[..])
+            .entries()
+            .unwrap()
+            .map(|entry| {
+                let entry = entry.unwrap();
+                let name = entry.path().unwrap().display().to_string();
+                (name, entry.header().entry_type())
+            })
+            .collect();
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(
+            entries,
+            [
+                ("dist".to_owned(), tar::EntryType::Directory),
+                ("dist/fifo".to_owned(), tar::EntryType::Fifo),
+                ("dist/report".to_owned(), tar::EntryType::Regular),
+                ("dist/socket".to_owned(), tar::EntryType::Fifo),
+                ("dist/socket".to_owned(), tar::EntryType::Fifo),
+            ]
+        );
+    }
 
     #[test]
     fn tmp_follows_the_scratch_disk_not_a_fixed_figure() {

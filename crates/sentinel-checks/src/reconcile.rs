@@ -88,6 +88,13 @@ impl Reconcile {
             thread: Some(thread),
         }
     }
+
+    /// Whether the lane's thread still runs. It ends before a shutdown only by a panic.
+    pub fn running(&self) -> bool {
+        self.thread
+            .as_ref()
+            .is_some_and(|thread| !thread.is_finished())
+    }
 }
 
 impl Drop for Reconcile {

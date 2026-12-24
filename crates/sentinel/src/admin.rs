@@ -1489,7 +1489,8 @@ fn reseal(data: &DataDir, retire: bool, backup: Option<&std::path::Path>) -> Res
         .map_err(|error| fail(format!("cannot check sealed values: {error}")))?;
     if stale != 0 {
         return Err(fail(format!(
-            "{stale} sealed values still need a retired key; nothing was retired"
+            "{stale} sealed values still need an older key; nothing was retired. The configuration of a runner that is \
+             starting cannot be resealed: run the controller until it is handed over or lapses, then try again"
         )));
     }
     let retired = sentinel_auth::sealed::Key::retire(&path, backup)

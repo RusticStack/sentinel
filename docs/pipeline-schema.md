@@ -352,8 +352,9 @@ pipelines:                   # 1–16 names, [a-z0-9][a-z0-9_-]{0,63}
   in the document's order (the unnamed pipeline first, then the named ones by name), and each run is
   created with its own spec, its own jobs and its own provenance naming the delivery. A pipeline no
   trigger of which matches is not run; a delivery none of them matches settles `ignored:no_trigger`
-  as before. The whole set is created in one transaction, so a delivery produces either all of its
-  runs or none, and every run's provenance names the delivery it came from
+  as before. A pipeline that cannot run (an image without a digest, an artifact class the deployment
+  does not define) is refused alone and publishes a failed check; the others run. Their runs are
+  created in one transaction, so a crash leaves all of them or none, and every run's provenance names the delivery it came from
   ([intake](intake.md#resolution)).
 - **One schedule, one run per schedule-enabled pipeline.** An occurrence runs every pipeline that
   states `on.schedule: true` the same way ([schedules](schedules.md)).

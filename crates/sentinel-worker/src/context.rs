@@ -6,8 +6,9 @@ use sentinel_pipeline::{
     expr::{Context, DependencySummary, HashFilesError, Lookup, Phase, Value},
 };
 
-/// Brings the files `hash_files` is about to read up to date with what the steps did.
-pub type Refresh<'a> = &'a dyn Fn(&[&str]);
+/// Brings the files `hash_files` is about to read up to date with what the steps did. On an error the host's copy
+/// may be older than the steps, or cut short.
+pub type Refresh<'a> = &'a dyn Fn(&[&str]) -> crate::Result<()>;
 
 pub struct WorkerContext<'a> {
     pub job: &'a JobContext,
@@ -88,7 +89,9 @@ impl Context for WorkerContext<'_> {
 
     fn hash_files(&self, patterns: &[&str]) -> Result<String, HashFilesError> {
         if let Some(refresh) = self.refresh {
-            refresh(patterns);
+            refresh(patterns).map_err(|_| {
+                HashFilesError::Io("the steps' files could not be copied out of the sandbox".into())
+            })?;
         }
         sentinel_pipeline::hash_files(&self.workspace, patterns)
     }

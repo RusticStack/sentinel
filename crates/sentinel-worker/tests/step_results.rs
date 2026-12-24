@@ -1,0 +1,457 @@
+#![cfg(target_os = "linux")]
+
+//! What the worker takes from a job's sandbox while the attempt runs: the outputs its steps declare and the
+//! artifacts it publishes. The job writes all of it, so nothing it plants may reach a file of the host, hold the
+//! attempt up, or pass for a result. Runs under the isolation of the run: rootless containers, or Firecracker
+//! microVMs with `SENTINEL_MICROVM_TESTS=1` (see `support/isolation.rs`).
+
+#[path = "support/isolation.rs"]
+mod isolation;
+
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::Path,
+    process::Command,
+    sync::{Arc, Mutex, atomic::AtomicBool, mpsc},
+    thread,
+    time::Duration,
+};
+
+use sentinel_core::{AttemptId, Event, FailureClass, Fence, JobId, RepoId, RunId, WorkerId};
+use sentinel_link::session::{ArtifactCode, EventContext, JobContext};
+use sentinel_pipeline::{PinnedSource, RunSpec, compile_str};
+use sentinel_protocol::{
+    cache::Trust,
+    summary::{AttemptSummary, StepOutcome},
+};
+use sentinel_worker::{
+    artifacts::Sink,
+    attempt::{self, Job, NoOutput, Report, Verdict},
+    images::Images,
+};
+
+const IMAGE: &str = "docker.io/library/busybox";
+const DIGEST: &str = "sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662";
+/// No attempt here has more than a few seconds of work: one that is still going after this is stuck.
+const STUCK: Duration = Duration::from_secs(180);
+
+struct Silent;
+impl Report for Silent {
+    fn event(&self, _: AttemptId, _: Fence, _: Event) {}
+    fn finish(&self, _: AttemptId, _: Fence, _: Event, _: Vec<u8>) {}
+}
+
+/// Accepts every publication and keeps what it was sent.
+#[derive(Default)]
+struct Published {
+    open: Mutex<Vec<(String, Vec<u8>)>>,
+    stored: Mutex<BTreeMap<String, BTreeMap<String, Vec<u8>>>>,
+    absent: Mutex<Vec<(String, u8)>>,
+}
+
+impl Sink for Published {
+    fn capable(&self) -> bool {
+        true
+    }
+    fn begin(&self, _: AttemptId, _: &str) -> Option<ArtifactCode> {
+        self.open.lock().unwrap().clear();
+        None
+    }
+    fn file(&self, _: AttemptId, path: &str, _: u64, _: u32) -> bool {
+        self.open
+            .lock()
+            .unwrap()
+            .push((path.to_owned(), Vec::new()));
+        true
+    }
+    fn data(&self, _: AttemptId, _: u32, bytes: &[u8]) -> bool {
+        let mut open = self.open.lock().unwrap();
+        // The first bytes tell the files apart; a large one is not kept whole.
+        let kept = &mut open.last_mut().unwrap().1;
+        let room = 64usize.saturating_sub(kept.len());
+        kept.extend_from_slice(&bytes[..bytes.len().min(room)]);
+        true
+    }
+    fn end(&self, _: AttemptId, name: &str) -> ArtifactCode {
+        let files = self.open.lock().unwrap().drain(..).collect();
+        self.stored.lock().unwrap().insert(name.to_owned(), files);
+        ArtifactCode::Stored
+    }
+    fn absent(&self, _: AttemptId, name: &str, reason: u8) -> ArtifactCode {
+        self.absent.lock().unwrap().push((name.to_owned(), reason));
+        ArtifactCode::Absent
+    }
+    fn settle(&self, _: AttemptId, _: &str) -> ArtifactCode {
+        ArtifactCode::Store
+    }
+}
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let output = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .env("GIT_AUTHOR_NAME", "t")
+        .env("GIT_AUTHOR_EMAIL", "t@example.com")
+        .env("GIT_COMMITTER_NAME", "t")
+        .env("GIT_COMMITTER_EMAIL", "t@example.com")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    String::from_utf8(output.stdout).unwrap().trim().to_owned()
+}
+
+/// A one-commit local repository the attempt checks out; `dist/stale.txt` is what an artifact must not publish.
+fn make_repo(dir: &Path) -> String {
+    fs::create_dir_all(dir.join("dist")).unwrap();
+    git(dir, &["init", "-q", "--initial-branch=main"]);
+    fs::write(dir.join("dist/stale.txt"), "stale\n").unwrap();
+    git(dir, &["add", "."]);
+    git(dir, &["commit", "-q", "-m", "one"]);
+    git(dir, &["rev-parse", "HEAD"])
+}
+
+fn yaml(image: &str, job: &str) -> String {
+    format!(
+        "schema: 1\non: [push]\njobs:\n  build:\n    image: {image}\n    resources: {{ cpu: 1, memory: 256MiB, disk: 1GiB }}\n{job}"
+    )
+}
+
+struct Ran {
+    verdict: Verdict,
+    summary: AttemptSummary,
+    sink: Arc<Published>,
+}
+
+impl Ran {
+    fn failure(&self) -> (FailureClass, &str) {
+        match &self.verdict {
+            Verdict::Failed(class, why) => (*class, why),
+            Verdict::Passed => panic!("the job passed"),
+        }
+    }
+}
+
+/// Runs one attempt to its end, on its own thread so that a stuck one fails the test instead of hanging it.
+fn run(temp: &Path, yaml: &str, digest: &str, images: Option<Images>) -> Ran {
+    let repo = temp.join("origin");
+    let sha = make_repo(&repo);
+    let worker_dir = temp.join("worker");
+    fs::create_dir_all(&worker_dir).unwrap();
+    let source = PinnedSource::new(repo.to_str().unwrap(), &sha, Some("main")).unwrap();
+    let mut job = Job {
+        worker: WorkerId::new(),
+        attempt: AttemptId::new(),
+        fence: Fence(1),
+        job_index: 0,
+        digest: digest.to_owned(),
+        spec: RunSpec::new(source, compile_str(yaml).unwrap()).unwrap(),
+        context: JobContext {
+            outputs: Vec::new(),
+            source: None,
+            source_valid_until: None,
+            checkouts: Vec::new(),
+            run: RunId::new(),
+            repo: RepoId::new(),
+            repo_name: "step-results".into(),
+            job: JobId::new(),
+            job_name: "build".into(),
+            sha,
+            event: EventContext {
+                name: "push".into(),
+                ref_name: "refs/heads/main".into(),
+                base_ref: None,
+                pr_number: None,
+                key: "results".into(),
+            },
+            cancelled: false,
+            needs: Vec::new(),
+            tenant: None,
+            trust: Trust::Protected,
+            reuse_fresh: false,
+        },
+        images: images.unwrap_or_else(|| Images::for_worker_data_dir(&worker_dir).unwrap()),
+        secret_bundle: sentinel_protocol::secrets::DeliveryBundle::empty(),
+        caches: Vec::new(),
+        reuse_seal: None,
+        reuse_fresh: false,
+        cache_budget_bytes: sentinel_cache::gc::DEFAULT_BUDGET_BYTES,
+        mirrors: None,
+        prepare_hold: Duration::ZERO,
+        network: sentinel_worker::podman::Network::None,
+        runtime: isolation::runtime().unwrap_or_default(),
+        store: sentinel_worker::podman::Store::Shared,
+    };
+    let sink = Arc::new(Published::default());
+    let (tx, rx) = mpsc::channel();
+    let (dir, publish) = (worker_dir.clone(), Arc::clone(&sink) as Arc<dyn Sink>);
+    let (attempt, store) = (job.attempt, job.store.clone());
+    thread::spawn(move || {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let ended = attempt::run(
+            &dir,
+            &mut job,
+            &Silent,
+            Arc::new(NoOutput),
+            publish,
+            &cancel,
+        );
+        let _ = tx.send(ended);
+    });
+    let Ok((verdict, summary)) = rx.recv_timeout(STUCK) else {
+        let _ = sentinel_worker::sandbox::remove(&worker_dir, attempt, &store);
+        panic!("the attempt did not end: the worker is stuck on what the job left");
+    };
+    assert_eq!(
+        fs::read_dir(worker_dir.join("workspaces")).unwrap().count(),
+        0,
+        "the attempt left a directory behind"
+    );
+    Ran {
+        verdict,
+        summary,
+        sink,
+    }
+}
+
+fn run_steps(temp: &Path, job: &str) -> Ran {
+    run(temp, &yaml(&format!("{IMAGE}:1.36"), job), DIGEST, None)
+}
+
+#[test]
+fn a_later_step_and_the_job_see_what_a_step_declared() {
+    if !isolation::enabled() {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let ran = run_steps(
+        temp.path(),
+        r#"    outputs: [release-tag]
+    steps:
+      - {id: write, run: 'echo "release-tag=1.4.0 it''s" > "$SENTINEL_OUTPUT"', outputs: [release-tag]}
+      - {id: read, run: 'test "$SENTINEL_OUTPUT_RELEASE_TAG" = "1.4.0 it''s" && test ! -s "$SENTINEL_OUTPUT"'}
+"#,
+    );
+    assert_eq!(ran.verdict, Verdict::Passed, "{:?}", ran.summary);
+    assert_eq!(
+        ran.summary.outputs,
+        [("release-tag".to_owned(), "1.4.0 it's".to_owned())]
+    );
+}
+
+#[test]
+fn a_link_in_place_of_the_output_file_reaches_no_host_file() {
+    if !isolation::enabled() {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    // Shaped like an output, so that a worker that follows the link takes it for one and goes on to the next step.
+    let host = temp.path().join("host-file");
+    fs::write(&host, "version=host-only\n").unwrap();
+    let ran = run_steps(
+        temp.path(),
+        &format!(
+            r#"    outputs: [version]
+    steps:
+      - {{id: link, run: 'rm -f "$SENTINEL_OUTPUT"; ln -s {host} "$SENTINEL_OUTPUT"', outputs: [version]}}
+      - {{id: after, run: 'true'}}
+"#,
+            host = host.display()
+        ),
+    );
+    assert_eq!(fs::read_to_string(&host).unwrap(), "version=host-only\n");
+    let (class, why) = ran.failure();
+    assert_eq!(class, FailureClass::CommandFailed, "{why}");
+    assert!(why.contains("not a regular file"), "{why}");
+    assert!(!why.contains("host-only"), "{why}");
+    assert!(ran.summary.outputs.is_empty());
+    assert_eq!(ran.summary.steps[1].outcome, StepOutcome::NotRun);
+}
+
+#[test]
+fn a_link_beside_the_output_file_reaches_no_host_file() {
+    if !isolation::enabled() {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let host = temp.path().join("host-file");
+    fs::write(&host, "untouched").unwrap();
+    let ran = run_steps(
+        temp.path(),
+        &format!(
+            r#"    steps:
+      - id: link
+        run: 'echo version=1 > "$SENTINEL_OUTPUT"; cd "$(dirname "$SENTINEL_OUTPUT")"; rm -f values.sh; ln -s {host} values.sh'
+        outputs: [version]
+      - {{id: after, run: 'test "$SENTINEL_OUTPUT_VERSION" = 1'}}
+"#,
+            host = host.display()
+        ),
+    );
+    assert_eq!(fs::read_to_string(&host).unwrap(), "untouched");
+    assert_eq!(ran.verdict, Verdict::Passed, "{:?}", ran.summary);
+}
+
+#[test]
+fn an_output_that_is_no_regular_file_fails_its_step_and_holds_nothing_up() {
+    if !isolation::enabled() {
+        return;
+    }
+    for make in ["mkfifo", "mkdir"] {
+        let temp = tempfile::tempdir().unwrap();
+        let ran = run_steps(
+            temp.path(),
+            &format!(
+                r#"    steps:
+      - {{id: swap, run: 'rm -f "$SENTINEL_OUTPUT"; {make} "$SENTINEL_OUTPUT"', outputs: [version]}}
+"#
+            ),
+        );
+        let (class, why) = ran.failure();
+        assert_eq!(class, FailureClass::CommandFailed, "{make}: {why}");
+        assert!(why.contains("not a regular file"), "{make}: {why}");
+    }
+}
+
+#[test]
+fn an_oversized_output_file_fails_its_step_and_the_rest_of_the_job_is_still_reported() {
+    if !isolation::enabled() {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let ran = run_steps(
+        temp.path(),
+        r#"    artifacts:
+      - {name: report, paths: [report.txt], when: always}
+    steps:
+      - {id: big, run: 'echo kept > report.txt; yes version=1 | head -c 8000000 > "$SENTINEL_OUTPUT"', outputs: [version]}
+"#,
+    );
+    let (class, why) = ran.failure();
+    assert_eq!(class, FailureClass::CommandFailed, "{why}");
+    assert!(why.contains("larger than"), "{why}");
+    let stored = ran.sink.stored.lock().unwrap();
+    assert_eq!(stored["report"]["report.txt"], b"kept\n");
+}
+
+/// The image's user owns neither the output directory nor the mount, and still writes its outputs.
+#[test]
+fn a_step_of_an_image_with_its_own_user_writes_its_outputs() {
+    if !isolation::enabled() {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let name = "localhost/sentinel-test-output-user";
+    let file = temp.path().join("Containerfile");
+    fs::write(&file, format!("FROM {IMAGE}@{DIGEST}\nUSER 1000:1000\n")).unwrap();
+    let built = Command::new("podman")
+        .args(["build", "-q", "-t", name, "-f"])
+        .arg(&file)
+        .arg(temp.path())
+        .output()
+        .unwrap();
+    assert!(
+        built.status.success(),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let digest = Command::new("podman")
+        .args(["image", "inspect", "--format", "{{.Digest}}", name])
+        .output()
+        .unwrap();
+    let digest = String::from_utf8(digest.stdout).unwrap().trim().to_owned();
+    let ran = run(
+        temp.path(),
+        &yaml(
+            &format!("{name}:latest"),
+            r#"    outputs: [version]
+    steps:
+      - {id: write, run: 'test "$(id -u)" = 1000 && echo version=2 > "$SENTINEL_OUTPUT"', outputs: [version]}
+      - {id: read, run: 'test "$SENTINEL_OUTPUT_VERSION" = 2 && echo channel=3 > "$SENTINEL_OUTPUT"', outputs: [channel]}
+"#,
+        ),
+        &digest,
+        Some(Images::with_download(|_, _, _, _, _, _| Ok(true))),
+    );
+    assert_eq!(ran.verdict, Verdict::Passed, "{:?}", ran.summary);
+}
+
+/// A step that ran out of time is when a report matters most: what it wrote is published, not the checkout's copy.
+#[test]
+fn a_timed_out_step_still_publishes_what_the_job_wrote() {
+    if !isolation::enabled() {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let ran = run_steps(
+        temp.path(),
+        r#"    artifacts:
+      - {name: report, paths: ['dist/*'], when: always}
+    steps:
+      - {id: slow, run: 'echo fresh > dist/stale.txt; sleep 60', timeout: 15s}
+"#,
+    );
+    assert_eq!(ran.failure().0, FailureClass::ExecutionTimeout);
+    let stored = ran.sink.stored.lock().unwrap();
+    assert_eq!(stored["report"]["dist/stale.txt"], b"fresh\n");
+}
+
+/// More to send than the guest's disk could hold, so the copy out of it fails.
+const FILL: &str = "dd if=/dev/urandom of=dist/a bs=1M count=200 2>/dev/null; for i in 1 2 3 4 5 6 7 8 9; do ln dist/a dist/a$i; done";
+
+/// A guest that has more to send than its disk could hold fails the copy; the host's older tree is not its result.
+#[test]
+fn an_artifact_that_could_not_be_copied_out_is_not_published_from_the_checkout() {
+    if !isolation::microvm() {
+        eprintln!("skipped: a container shares the host's workspace, so nothing is copied");
+        return;
+    }
+    for (when, id) in [("success", "final"), ("step:fill", "step")] {
+        let temp = tempfile::tempdir().unwrap();
+        let ran = run_steps(
+            temp.path(),
+            &format!(
+                r#"    artifacts:
+      - {{name: {id}, paths: ['dist/*'], when: '{when}', required: true}}
+    steps:
+      - {{id: fill, run: '{FILL}'}}
+"#
+            ),
+        );
+        assert!(
+            ran.sink.stored.lock().unwrap().is_empty(),
+            "{when}: a partial or stale tree was published"
+        );
+        assert_eq!(
+            *ran.sink.absent.lock().unwrap(),
+            [(id.to_owned(), 1)],
+            "{when}"
+        );
+        let (class, why) = ran.failure();
+        assert_eq!(class, FailureClass::Publication, "{when}: {why}");
+        assert!(why.contains("was not published"), "{when}: {why}");
+    }
+}
+
+/// A condition over files that could not be copied out is an error, not a decision about the checkout's files.
+#[test]
+fn a_condition_does_not_hash_the_checkout_when_the_copy_failed() {
+    if !isolation::microvm() {
+        eprintln!("skipped: a container shares the host's workspace, so nothing is copied");
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let ran = run_steps(
+        temp.path(),
+        &format!(
+            r#"    steps:
+      - {{id: fill, run: '{FILL}'}}
+      - {{id: after, if: "${{{{ hash_files('dist/s*') != '' }}}}", run: 'true'}}
+"#
+        ),
+    );
+    let (class, why) = ran.failure();
+    assert_eq!(class, FailureClass::Preparation, "{why}");
+    assert!(why.contains("could not be copied out"), "{why}");
+}

@@ -20,6 +20,10 @@ use sentinel_protocol::{
     summary::{AttemptSummary, CacheRecord, MAX_CACHE_RECORDS, StepOutcome, StepRecord},
 };
 
+#[path = "attempt/output_exchange.rs"]
+mod output_exchange;
+use output_exchange::{OutputDirectory, OutputExchange};
+
 use crate::{
     Error, Result, artifacts,
     checkout::{self, CHECKOUT_TIMEOUT},
@@ -27,6 +31,7 @@ use crate::{
     host::Isolation,
     images::Images,
     microvm,
+    outputs::Unread,
     podman::{self, Container, DEFAULT_PIDS_LIMIT, Limits},
     recovery,
     sandbox::Sandbox,
@@ -156,69 +161,6 @@ impl Drop for SecretDirectory {
     fn drop(&mut self) {
         wipe_file(&self.attempt_dir.join("registry-auth.json"));
         let _ = fs::remove_dir_all(&self.attempt_dir);
-    }
-}
-
-/// One attempt's output directory: the file a step writes its declared outputs into, and the script that exports
-/// what its earlier steps wrote. The controller stores what the worker accepts as plain text, so nothing here is
-/// secret; the directory is bounded by the schema's own output bound and by the job's declared disk.
-pub(crate) struct OutputDirectory {
-    dir: PathBuf,
-}
-
-impl OutputDirectory {
-    fn create(root: &Path, attempt: AttemptId) -> Result<Self> {
-        let base = crate::runtime_dir(root).join("attempt-output");
-        if let Some(runtime) = base.parent() {
-            create_private_dir(runtime, true)?;
-        }
-        create_private_dir(&base, true)?;
-        let dir = base.join(attempt.to_string());
-        create_private_dir(&dir, false)?;
-        Ok(Self { dir })
-    }
-
-    pub(crate) fn dir(&self) -> &Path {
-        &self.dir
-    }
-
-    /// Writes the values a step sees and empties the file it writes, so a step never reads the previous step's
-    /// outputs as its own and one that appends starts from nothing.
-    fn prepare(&self, values: &[(String, String)]) -> Result<()> {
-        let script = crate::outputs::script(values);
-        std::fs::write(self.dir.join(crate::outputs::VALUES), &script)?;
-        std::fs::write(self.dir.join(crate::outputs::FILE), b"")?;
-        Ok(())
-    }
-
-    /// What the step wrote, or `None` when it wrote past the file's own bound: every declared output at its bound,
-    /// plus the room for their names and newlines.
-    fn read(&self) -> Result<Option<Vec<u8>>> {
-        use std::io::Read;
-        let path = self.dir.join(crate::outputs::FILE);
-        let mut file = std::fs::File::open(&path)?;
-        let mut buf = Vec::with_capacity(4096);
-        let mut chunk = [0u8; 4096];
-        loop {
-            let read = match file.read(&mut chunk) {
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Ok(0) => break,
-                Ok(n) => n,
-                Err(e) => return Err(e.into()),
-            };
-            if buf.len() + read > crate::outputs::MAX_FILE_BYTES {
-                // Past the bound: stop reading rather than grow with what the step wrote.
-                return Ok(None);
-            }
-            buf.extend_from_slice(&chunk[..read]);
-        }
-        Ok(Some(buf))
-    }
-}
-
-impl Drop for OutputDirectory {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
 
@@ -389,7 +331,7 @@ fn wrap_with_env(argv: Vec<String>, step: Option<usize>, values: bool) -> Vec<St
     }
     if values {
         script.push_str(". ");
-        script.push_str(crate::outputs::MOUNT);
+        script.push_str(crate::outputs::VALUES_MOUNT);
         script.push('/');
         script.push_str(crate::outputs::VALUES);
         script.push_str(" && ");
@@ -643,13 +585,13 @@ pub fn run(
             let started = Instant::now();
             let mut publications = artifacts::StepPublications::default();
             let mut sources = None;
-            let (verdict, workspace, sandbox, secret_directory, outputs, served) = match prepared {
+            let (verdict, workspace, sandbox, secret_directory, served) = match prepared {
                 // A served result runs nothing: no step, no container, no cache restore. The declared trees
                 // are already in the workspace, so finalization publishes artifacts from them.
                 Prepared::Served { workspace, record } => {
                     summary.reuse = Some(record);
                     summary.steps_ns = ns(started);
-                    (Verdict::Passed, workspace, None, None, None, true)
+                    (Verdict::Passed, workspace, None, None, true)
                 }
                 Prepared::Executed(executed) => {
                     let verdict = execute(
@@ -670,18 +612,11 @@ pub fn run(
                         workspace,
                         sandbox,
                         secret_directory,
-                        outputs,
+                        outputs: _,
                         checkout,
                     } = executed;
                     sources = checkout;
-                    (
-                        verdict,
-                        workspace,
-                        Some(sandbox),
-                        secret_directory,
-                        outputs,
-                        false,
-                    )
+                    (verdict, workspace, Some(sandbox), secret_directory, false)
                 }
             };
             report.event(job.attempt, job.fence, Event::FinalizationStarted);
@@ -730,13 +665,14 @@ pub fn run(
             };
             // Both run: a step-triggered publication that failed says nothing about the declarations the verdict
             // decides, and they publish here whether or not it did.
-            let captured = capture_artifacts(
-                job.attempt,
-                workspace.path(),
-                declared,
-                matches!(verdict, Verdict::Passed),
-                &*sink,
-            );
+            let passed = matches!(verdict, Verdict::Passed);
+            let captured = if synced {
+                capture_artifacts(job.attempt, workspace.path(), declared, passed, &*sink)
+            } else {
+                settle_artifacts(declared, passed, |decl| {
+                    artifacts::withhold(decl, &*sink, job.attempt)
+                })
+            };
             let artifact_failure = step_failure.or(captured);
             sealed = finalize(
                 root,
@@ -747,7 +683,6 @@ pub fn run(
                 workspace,
                 sandbox,
                 secret_directory,
-                outputs,
                 sources,
                 served,
                 cancel,
@@ -862,21 +797,10 @@ fn prepare(
             }
         }
     };
-    // The output directory holds what a step declares for the steps after it, and what the jobs this job needs
-    // published. It is created only when the job reads or writes one, and removed with the attempt.
-    let outputs = match declares_outputs(compiled, !job.context.outputs.is_empty()) {
-        true => match OutputDirectory::create(root, job.attempt) {
-            Ok(directory) => Some(directory),
-            Err(error) => {
-                discard_workspace(report, job.attempt, workspace);
-                return Err(error);
-            }
-        },
-        false => None,
-    };
+    let exchanges_outputs = declares_outputs(compiled, !job.context.outputs.is_empty());
     let mut served: Option<sentinel_protocol::summary::ReuseRecord> = None;
     let mut checkout: Option<Checkout> = None;
-    let outcome: Result<Option<Sandbox>> = (|| {
+    let outcome: Result<Option<(Sandbox, Option<OutputExchange>)>> = (|| {
         // Everything that can fail on a plain error happens before the checkout thread exists: a return after
         // the spawn would destroy the workspace under a git process still writing into it.
         let registry_auth = job.secret_bundle.targets.iter().find(|target| {
@@ -1084,15 +1008,15 @@ fn prepare(
                 });
             }
         }
-        if let Some(outputs) = &outputs
-            && matches!(isolation, Isolation::Container)
-        {
-            mounts.push(podman::Mount {
-                host: outputs.dir().to_path_buf(),
-                container: crate::outputs::MOUNT.into(),
-                read_only: false,
-            });
-        }
+        let outputs = match isolation {
+            _ if !exchanges_outputs => None,
+            Isolation::Container => {
+                let directory = OutputDirectory::create(workspace.path())?;
+                mounts.extend(directory.mounts());
+                Some(OutputExchange::Host(directory))
+            }
+            Isolation::Microvm => Some(OutputExchange::Guest),
+        };
         if matches!(isolation, Isolation::Container) {
             // The job's `/tmp` lives on the workspace disk, under the same disk budget, not in memory.
             mounts.push(podman::Mount {
@@ -1146,26 +1070,23 @@ fn prepare(
             }
         };
         summary.container_start_ns = ns(started);
-        Ok(Some(sandbox))
+        Ok(Some((sandbox, outputs)))
     })();
     match outcome {
-        Ok(Some(sandbox)) => Ok(Prepared::Executed(PreparedExecution {
+        Ok(Some((sandbox, outputs))) => Ok(Prepared::Executed(PreparedExecution {
             workspace,
             sandbox,
             secret_directory,
             outputs,
             checkout,
         })),
-        Ok(None) => {
-            drop(outputs);
-            match served {
-                Some(record) => Ok(Prepared::Served { workspace, record }),
-                None => {
-                    discard_workspace(report, job.attempt, workspace);
-                    Err(Error::Preparation("result decision".into()))
-                }
+        Ok(None) => match served {
+            Some(record) => Ok(Prepared::Served { workspace, record }),
+            None => {
+                discard_workspace(report, job.attempt, workspace);
+                Err(Error::Preparation("result decision".into()))
             }
-        }
+        },
         Err(e) => {
             discard_workspace(report, job.attempt, workspace);
             Err(e)
@@ -1346,22 +1267,23 @@ fn execute(
     container: &Sandbox,
     workspace: &Path,
     secret_directory: Option<&SecretDirectory>,
-    outputs_dir: Option<&OutputDirectory>,
+    exchange: Option<&OutputExchange>,
     output: &Arc<dyn Output>,
     sink: &Arc<dyn artifacts::Sink>,
     publications: &mut artifacts::StepPublications,
     cancel: &Cancel,
     summary: &mut AttemptSummary,
 ) -> Verdict {
-    // The outputs this job's own steps wrote, in declaration order, and what the jobs it needs published: both are
-    // exported into every later step through the output directory's script.
-    let outputs: Vec<(String, String)> = job
+    // What every later step is given, by environment variable: the outputs of the jobs this one needs, then those
+    // of its own steps as they pass.
+    let mut exported: Vec<(String, String)> = job
         .context
         .outputs
         .iter()
         .map(|(from, name, value)| (crate::outputs::env_name(Some(from), name), value.clone()))
         .collect();
-    let mut own: Vec<(String, String)> = Vec::with_capacity(4);
+    // What this job's own steps wrote, by the name they declared.
+    let mut own: Vec<(String, String)> = Vec::new();
     let mut extra = vec![
         ("SENTINEL_RUN".to_owned(), job.context.run.to_string()),
         ("SENTINEL_JOB".to_owned(), job.context.job.to_string()),
@@ -1373,7 +1295,7 @@ fn execute(
         ),
         ("CI".to_owned(), "true".to_owned()),
     ];
-    if outputs_dir.is_some() {
+    if exchange.is_some() {
         extra.push((
             crate::outputs::FILE_VAR.to_owned(),
             format!("{}/{}", crate::outputs::MOUNT, crate::outputs::FILE),
@@ -1386,7 +1308,9 @@ fn execute(
     let ran = AtomicBool::new(false);
     let refresh = |patterns: &[&str]| {
         if ran.load(Ordering::Acquire) {
-            let _ = container.pull_workspace(workspace, patterns);
+            container.pull_workspace(workspace, patterns)
+        } else {
+            Ok(())
         }
     };
     let context = WorkerContext::new(&job.context, &job.spec, workspace).with_refresh(&refresh);
@@ -1394,7 +1318,13 @@ fn execute(
     let mut failure: Option<(FailureClass, String)> = None;
     // A container's workspace has no kernel quota: the guard measures it and stops the container once it passes
     // the declared disk (docs/executor.md#disk). A microVM's scratch disk is the bound there.
-    let guard = container.guard_storage_with(workspace, compiled.resources.disk_bytes, outputs_dir);
+    let guard = container.guard_storage_with(
+        workspace,
+        compiled.resources.disk_bytes,
+        exchange
+            .and_then(OutputExchange::host)
+            .map(OutputDirectory::steps_dir),
+    );
     let over_disk = |index: usize| {
         guard.as_ref().and_then(|g| {
             g.exceeded().map(|used| {
@@ -1473,19 +1403,15 @@ fn execute(
         };
         // The values the step reads and the file it writes are put in place before it starts, so a step never sees
         // what a step that has not run wrote.
-        if let Some(dir) = outputs_dir {
-            let values: Vec<(String, String)> = outputs.iter().chain(&own).cloned().collect();
-            if let Err(e) = dir
-                .prepare(&values)
-                .and_then(|()| container.deliver_outputs(dir.dir()))
-            {
-                summary.steps.push(record);
-                failure = Some((
-                    FailureClass::Preparation,
-                    format!("step {index} output directory: {e}"),
-                ));
-                continue;
-            }
+        if let Some(exchange) = exchange
+            && let Err(e) = exchange.prepare(container, &exported)
+        {
+            summary.steps.push(record);
+            failure = Some((
+                FailureClass::Preparation,
+                format!("step {index} output directory: {e}"),
+            ));
+            continue;
         }
         let remaining = job_deadline.saturating_duration_since(Instant::now());
         command.timeout_secs = command.timeout_secs.min(remaining.as_secs().max(1));
@@ -1537,7 +1463,7 @@ fn execute(
             }
         };
         let secret_env = step_secrets.as_ref().is_some_and(|s| s.env_file.is_some());
-        let values = outputs_dir.is_some_and(|_| !outputs.is_empty() || !own.is_empty());
+        let values = exchange.is_some() && !exported.is_empty();
         if secret_env || values {
             command.argv = wrap_with_env(
                 std::mem::take(&mut command.argv),
@@ -1655,21 +1581,12 @@ fn execute(
         // plain text and public within the tenant, so one that repeats a delivered secret fails the step instead.
         if outcome == StepOutcome::Passed
             && !cancel.load(Ordering::Acquire)
-            && let Some(dir) = outputs_dir
+            && let Some(exchange) = exchange
         {
             let declared = &compiled.steps[index].outputs;
-            let read = container
-                .collect_outputs(dir.dir())
-                .map_err(|e| StepOutputs::Runtime(e.to_string()))
-                .and_then(|()| dir.read().map_err(|e| StepOutputs::Runtime(e.to_string())))
-                .and_then(|bytes| match bytes {
-                    Some(bytes) => {
-                        crate::outputs::parse(&bytes, declared).map_err(StepOutputs::Violation)
-                    }
-                    None => Err(StepOutputs::Violation(crate::outputs::Violation::TooLong(
-                        declared.first().cloned().unwrap_or_default(),
-                    ))),
-                });
+            let read = exchange
+                .read(container)
+                .and_then(|bytes| Ok(crate::outputs::parse(&bytes, declared)?));
             match read {
                 Ok(values) => {
                     for (name, value) in values {
@@ -1682,17 +1599,18 @@ fn execute(
                             ));
                             break;
                         }
+                        exported.push((crate::outputs::env_name(None, &name), value.clone()));
                         own.push((name, value));
                     }
                 }
-                Err(StepOutputs::Violation(violation)) => {
+                Err(Unread::Violation(violation)) => {
                     outcome = StepOutcome::Failed { code: -1 };
                     why = Some((
                         FailureClass::CommandFailed,
                         format!("step {index} {}", violation.reason()),
                     ));
                 }
-                Err(StepOutputs::Runtime(error)) => {
+                Err(Unread::Runtime(error)) => {
                     outcome = StepOutcome::Runtime;
                     why = Some((FailureClass::Runtime, format!("step {index}: {error}")));
                 }
@@ -1705,7 +1623,7 @@ fn execute(
             && !cancel.load(Ordering::Acquire)
             && let Ok(step) = u8::try_from(index)
         {
-            publish_step_artifacts(
+            let published = publish_step_artifacts(
                 job.attempt,
                 compiled,
                 step,
@@ -1714,6 +1632,9 @@ fn execute(
                 publications,
                 &refresh,
             );
+            if let Err(e) = published {
+                summary.detail = format!("copying step {index}'s results out of the microVM: {e}");
+            }
         }
     }
     if let Some(g) = &guard
@@ -1741,13 +1662,6 @@ fn execute(
         None => Verdict::Passed,
         Some((class, why)) => Verdict::Failed(class, why),
     }
-}
-
-/// What reading a step's declared outputs can fail with: a value the schema refuses, or the sandbox's own error.
-#[derive(Debug)]
-enum StepOutputs {
-    Violation(crate::outputs::Violation),
-    Runtime(String),
 }
 
 /// Runs the job's bounded finalizer, and answers only what it did: it never decides the verdict, never fences,
@@ -1830,7 +1744,8 @@ fn finalize_step(
 }
 
 /// Publishes the artifacts declared behind `step` now that it completed, so the steps after it run during the
-/// upload. A microVM's workspace is pulled out first: the publication reads the host's copy.
+/// upload. A microVM's workspace is pulled out first: the publication reads the host's copy, so when that fails
+/// the artifacts fail with it, and the error says why.
 fn publish_step_artifacts(
     attempt: AttemptId,
     compiled: &sentinel_pipeline::schema::Job,
@@ -1838,8 +1753,8 @@ fn publish_step_artifacts(
     workspace: &Path,
     sink: &Arc<dyn artifacts::Sink>,
     publications: &mut artifacts::StepPublications,
-    pull: &dyn Fn(&[&str]),
-) {
+    pull: &dyn Fn(&[&str]) -> Result<()>,
+) -> Result<()> {
     // Two passes over at most `MAX_ARTIFACTS` declarations: the pull needs every path first, because one upload
     // at a time is what the controller admits.
     let mut patterns: Vec<&str> = Vec::new();
@@ -1849,14 +1764,18 @@ fn publish_step_artifacts(
         }
     }
     if patterns.is_empty() {
-        return;
+        return Ok(());
     }
-    pull(&patterns);
+    let pulled = pull(&patterns);
     for (index, decl) in compiled.artifacts.iter().enumerate() {
         if decl.when.step() == Some(step) {
-            publications.publish(index, decl, workspace, sink, attempt);
+            match &pulled {
+                Ok(()) => publications.publish(index, decl, workspace, sink, attempt),
+                Err(_) => publications.withhold(index, decl, &**sink, attempt),
+            }
         }
     }
+    pulled
 }
 
 pub fn capture_artifacts(
@@ -1866,12 +1785,24 @@ pub fn capture_artifacts(
     passed: bool,
     sink: &dyn artifacts::Sink,
 ) -> Option<String> {
+    settle_artifacts(declared, passed, |decl| {
+        artifacts::capture(workspace, decl, sink, attempt)
+    })
+}
+
+/// Settles every declaration the verdict decides, and answers what the attempt must report when a required one
+/// did not publish.
+fn settle_artifacts(
+    declared: &[sentinel_pipeline::schema::Artifact],
+    passed: bool,
+    settle: impl Fn(&sentinel_pipeline::schema::Artifact) -> artifacts::Outcome,
+) -> Option<String> {
     let mut failed = None;
     for decl in declared {
         if !artifacts::due(decl, passed) {
             continue;
         }
-        let outcome = artifacts::capture(workspace, decl, sink, attempt);
+        let outcome = settle(decl);
         if decl.required && outcome != artifacts::Outcome::Published {
             failed.get_or_insert_with(|| artifacts::required_missing(decl, outcome));
         }
@@ -2070,7 +2001,7 @@ struct PreparedExecution {
     workspace: Workspace,
     sandbox: Sandbox,
     secret_directory: Option<SecretDirectory>,
-    outputs: Option<OutputDirectory>,
+    outputs: Option<OutputExchange>,
     /// Kept when the job declares a compiler cache and builds in this very checkout.
     checkout: Option<Checkout>,
 }
@@ -2094,13 +2025,10 @@ fn finalize(
     workspace: Workspace,
     sandbox: Option<Sandbox>,
     secret_directory: Option<SecretDirectory>,
-    outputs: Option<OutputDirectory>,
     sources: Option<Checkout>,
     served: bool,
     cancel: &Cancel,
 ) -> Vec<SealedCache> {
-    // What the steps wrote is already reported; the file the last step wrote is not read again.
-    drop(outputs);
     // Stop the sandbox first: no job process may rewrite the views publication reads.
     if let Some(sandbox) = sandbox
         && let Err(error) = sandbox.destroy()
@@ -2165,7 +2093,7 @@ fn publish_result(root: &Path, job: &mut Job, report: &dyn Report, cancel: &Canc
     );
 }
 
-/// Removes an attempt's workspace and job `/tmp`; what stays behind is reported, and the executor retries it.
+/// Removes an attempt's workspace and the directories beside it; what stays behind is reported, and the executor retries it.
 fn discard_workspace(report: &dyn Report, attempt: AttemptId, workspace: Workspace) {
     if let Err(error) = workspace.destroy() {
         report.cleanup_failed(attempt, "workspace", &error.to_string());

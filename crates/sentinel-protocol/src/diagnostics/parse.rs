@@ -12,11 +12,14 @@ use quick_xml::{
     events::{BytesStart, Event},
     reader::Reader,
 };
-use serde::Deserialize;
-use serde_json::value::RawValue;
+use serde::{
+    Deserialize, Deserializer,
+    de::{IgnoredAny, MapAccess, SeqAccess, Visitor, value::MapAccessDeserializer},
+};
 use std::{
     borrow::Cow,
     collections::{HashMap, hash_map::DefaultHasher},
+    fmt,
     hash::{Hash, Hasher},
     ops::Range,
 };
@@ -319,37 +322,41 @@ pub fn parse_rust_compiler_json(input: &[u8], step: StepReference) -> ParseResul
         if line.bytes.iter().all(u8::is_ascii_whitespace) {
             continue;
         }
-        let outer: RustEvent<'_> = match serde_json::from_slice(line.bytes) {
+        let outer: RustEvent<'_, RustMessage<'_>> = match serde_json::from_slice(line.bytes) {
             Ok(record) => record,
             Err(_) => {
                 result.malformed();
                 continue;
             }
         };
-        let record = match outer.reason.as_deref() {
-            None => outer,
-            Some("compiler-message") => {
-                match outer
-                    .message
-                    .map(|raw| serde_json::from_str::<RustEvent<'_>>(raw.get()))
-                {
-                    Some(Ok(inner)) if inner.reason.is_none() => inner,
-                    _ => {
-                        result.malformed();
-                        continue;
-                    }
-                }
+        let record = match (outer.reason.as_deref(), outer.message) {
+            (None, message) => RustEvent {
+                reason: None,
+                message_type: outer.message_type,
+                message: match message {
+                    Some(RustMessage::Text(text)) => Some(Text(text)),
+                    _ => None,
+                },
+                level: outer.level,
+                code: outer.code,
+                spans: outer.spans,
+            },
+            (Some("compiler-message"), Some(RustMessage::Record(inner)))
+                if inner.reason.is_none() =>
+            {
+                *inner
             }
-            Some(_) => continue,
+            (Some("compiler-message"), _) => {
+                result.malformed();
+                continue;
+            }
+            (Some(_), _) => continue,
         };
         if record.message_type.as_deref() != Some("diagnostic") {
             continue;
         }
-        let message = match record
-            .message
-            .map(|raw| serde_json::from_str::<Cow<'_, str>>(raw.get()))
-        {
-            Some(Ok(message)) if !message.trim().is_empty() => message,
+        let message = match record.message {
+            Some(Text(message)) if !message.trim().is_empty() => message,
             _ => {
                 result.malformed();
                 continue;
@@ -613,19 +620,78 @@ struct GoEvent<'a> {
     output: Option<Cow<'a, str>>,
 }
 
+/// One line of the compiler's JSON, or of Cargo's, which wraps the compiler's in `message`.
 #[derive(Deserialize)]
-struct RustEvent<'a> {
+struct RustEvent<'a, M> {
     #[serde(borrow)]
     reason: Option<Cow<'a, str>>,
     #[serde(rename = "$message_type", borrow)]
     message_type: Option<Cow<'a, str>>,
-    #[serde(borrow)]
-    message: Option<&'a RawValue>,
+    message: Option<M>,
     #[serde(borrow)]
     level: Option<Cow<'a, str>>,
     code: Option<RustCode<'a>>,
     #[serde(default, borrow)]
     spans: Vec<RustSpan<'a>>,
+}
+
+#[derive(Deserialize)]
+struct Text<'a>(#[serde(borrow)] Cow<'a, str>);
+
+enum RustMessage<'a> {
+    Text(Cow<'a, str>),
+    Record(Box<RustEvent<'a, Text<'a>>>),
+    Other,
+}
+
+impl<'de: 'a, 'a> Deserialize<'de> for RustMessage<'a> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Shape;
+
+        impl<'de> Visitor<'de> for Shape {
+            type Value = RustMessage<'de>;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a compiler message")
+            }
+
+            fn visit_borrowed_str<E>(self, text: &'de str) -> Result<Self::Value, E> {
+                Ok(RustMessage::Text(Cow::Borrowed(text)))
+            }
+
+            fn visit_str<E>(self, text: &str) -> Result<Self::Value, E> {
+                Ok(RustMessage::Text(Cow::Owned(text.to_owned())))
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+                let record = RustEvent::deserialize(MapAccessDeserializer::new(map))?;
+                Ok(RustMessage::Record(Box::new(record)))
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(RustMessage::Other)
+            }
+
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(RustMessage::Other)
+            }
+
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(RustMessage::Other)
+            }
+
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(RustMessage::Other)
+            }
+
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(RustMessage::Other)
+            }
+        }
+
+        deserializer.deserialize_any(Shape)
+    }
 }
 
 #[derive(Deserialize)]

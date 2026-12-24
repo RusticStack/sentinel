@@ -46,17 +46,18 @@ pub fn insert_run(
     source_sha: &str,
     now: UnixMillis,
 ) -> Result<()> {
-    let n = tx.execute(
-        "INSERT INTO runs(id, tenant_id, repo_id, source_sha, created_ms)
+    let n = tx
+        .prepare_cached(
+            "INSERT INTO runs(id, tenant_id, repo_id, source_sha, created_ms)
          SELECT ?1, ?2, id, ?4, ?5 FROM repos WHERE id = ?3 AND tenant_id = ?2",
-        params![
+        )?
+        .execute(params![
             id.as_bytes(),
             tenant.as_bytes(),
             repo.as_bytes(),
             source_sha,
             now.0
-        ],
-    )?;
+        ])?;
     if n == 0 {
         return Err(Error::NotFound);
     }
@@ -72,10 +73,13 @@ pub fn insert_job(
     priority: u8,
     created_seq: i64,
 ) -> Result<()> {
-    let n = tx.execute(
-        "INSERT INTO jobs(id, tenant_id, run_id, name, state_code, priority, created_seq, repo_id)
+    let n = tx
+        .prepare_cached(
+            "INSERT INTO jobs(
+             id, tenant_id, run_id, name, state_code, priority, created_seq, repo_id)
          SELECT ?1, ?2, id, ?4, ?5, ?6, ?7, repo_id FROM runs WHERE id = ?3 AND tenant_id = ?2",
-        params![
+        )?
+        .execute(params![
             id.as_bytes(),
             tenant.as_bytes(),
             run.as_bytes(),
@@ -83,8 +87,7 @@ pub fn insert_job(
             encode_state(JobState::Blocked),
             priority as i64,
             created_seq
-        ],
-    )?;
+        ])?;
     if n == 0 {
         return Err(Error::NotFound);
     }
@@ -261,10 +264,9 @@ const UPDATE_FINALIZING: &str = update_sql!("finalizing_ms");
 const UPDATE_TERMINAL: &str = update_sql!("terminal_ms");
 
 pub fn request_cancel(tx: &Transaction<'_>, tenant: TenantId, job: JobId) -> Result<bool> {
-    let n = tx.execute(
-        "UPDATE jobs SET cancel_requested = 1 WHERE id = ?1 AND tenant_id = ?2",
-        params![job.as_bytes(), tenant.as_bytes()],
-    )?;
+    let n = tx
+        .prepare_cached("UPDATE jobs SET cancel_requested = 1 WHERE id = ?1 AND tenant_id = ?2")?
+        .execute(params![job.as_bytes(), tenant.as_bytes()])?;
     if n == 0 {
         return Err(Error::NotFound);
     }

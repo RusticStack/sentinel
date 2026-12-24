@@ -9,11 +9,14 @@ pub struct Figures {
 pub fn figures() -> Figures {
     #[cfg(target_os = "linux")]
     {
-        // statm counts pages; Sentinel's Linux targets all use 4 KiB pages.
-        let resident_bytes = std::fs::read_to_string("/proc/self/statm")
+        // status states KiB; statm counts pages, whose size depends on the kernel (arm64 has 4, 16 and 64 KiB).
+        let resident_bytes = std::fs::read_to_string("/proc/self/status")
             .ok()
-            .and_then(|s| s.split_whitespace().nth(1)?.parse::<u64>().ok())
-            .map(|pages| pages * 4096);
+            .and_then(|s| {
+                let line = s.lines().find_map(|l| l.strip_prefix("VmRSS:"))?;
+                line.trim().strip_suffix("kB")?.trim().parse::<u64>().ok()
+            })
+            .map(|kib| kib * 1024);
         let stat = std::fs::read_to_string("/proc/self/stat").ok();
         // proc(5) field n sits at index n - 3 after the command name; clock ticks are 100 Hz.
         let fields: Vec<&str> = stat

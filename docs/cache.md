@@ -172,30 +172,30 @@ Publication is finalization work. The verdict's *outcome* never depends on it, b
 
 ## Measured usefulness
 
-The cache matrix in [`bench/b05-real.jsonl`](../bench/b05-real.jsonl) (release build `f5beba1`, quiet `reference-host`, 2026-12-07, ext4 byte-copy backend, every cell under the shared verification lock, cells shuffled from the recorded seed) restores and republishes the ten real workload trees of [benchmarking](benchmarking.md#b05-matrix-and-its-smoke-profile) exactly as a worker does, and [`bench/b05-rebuild.jsonl`](../bench/b05-rebuild.jsonl) measures what rebuilding those trees from nothing costs on the same host. The comparison the costly-hit rule encodes is therefore measured, not assumed.
+The cache matrix in [`bench/b05-real.jsonl`](../bench/b05-real.jsonl) (release build `f5beba1`, quiet `reference-host`, 2026-12-07, ext4 byte-copy backend, every cell under the shared verification lock, cells shuffled from the recorded seed) restores and republishes the ten real workload trees of [benchmarking](benchmarking.md#b05-matrix-and-its-smoke-profile) exactly as a worker does. [`bench/b05-rebuild.jsonl`](../bench/b05-rebuild.jsonl) times the same jobs on the same host with no cache (`cold`), with only the download caches (`deps`) and with every cache (`warm`), three times each. Those rebuild samples are not from a quiet host: 36 of the 51 started at a CPU pressure avg60 above 4, up to 14.14, and the `cold` ones also carry the network's variance.
 
-**Restore against rebuild.** Even with the cache's pages evicted (`fadvise` cold source), a restore is cheaper than the rebuild it replaces on every tree:
+**Restore against what the entry saves.** An entry saves the difference between the job without it and the job with it: `cold − deps` for a download cache, `deps − warm` for an output built from the downloads, `cold − warm` for the assets. Restores are from evicted pages (`fadvise` cold source), three samples per cell; the saving is the median of the three repetitions, with their range.
 
-| Tree | Restore p50 (evicted) | Rebuild it replaces | Restore is |
+| Tree | Restore p50 / p95 (evicted) | Saves, median (range) | Saves / restore p50 |
 |---|---|---|---|
-| python-wheelhouse | 0.05 s | 17.18 s (deps) | ~336× cheaper |
-| rust-cargo | 1.05 s | 22.17 s (deps) | ~21× cheaper |
-| js-npmcache | 0.20 s | 3.15 s (deps) | ~16× cheaper |
-| java-m2 | 0.43 s | 4.78 s (deps) | ~11× cheaper |
-| go-mod | 1.88 s | 15.23 s (deps) | ~8× cheaper |
-| rust-target | 0.93 s | 23.68 s (cold) | ~25× cheaper |
-| go-build | 1.09 s | 21.58 s (cold) | ~20× cheaper |
-| js-node_modules | 1.95 s | 4.65 s (cold) | ~2.4× cheaper |
-| python-site | 2.36 s | 19.39 s (cold) | ~8× cheaper |
-| custom-assets | 2.92 s | 16.84 s (cold) | ~6× cheaper |
+| python-wheelhouse | 0.05 / 0.06 s | 3.84 s (2.21–4.59) | ~75× |
+| java-m2 | 0.43 / 0.49 s | 11.03 s (9.38–13.46) | ~26× |
+| js-npmcache | 0.20 / 0.21 s | 1.50 s (1.20–1.78) | ~7× |
+| go-mod | 1.88 / 2.00 s | 6.35 s (4.83–9.18) | ~3.4× |
+| rust-cargo | 1.05 / 1.33 s | 1.56 s (−1.14–2.87) | ~1.5×, inside the noise |
+| rust-target | 0.93 / 1.07 s | 21.99 s (19.24–24.60) | ~24× |
+| go-build | 1.09 / 1.36 s | 14.98 s (14.60–16.14) | ~14× |
+| python-site | 2.36 / 2.59 s | 16.45 s (14.35–17.95) | ~7× |
+| custom-assets | 2.92 / 3.02 s | 16.83 s (16.61–18.16) | ~6× |
+| js-node_modules | 1.95 / 2.67 s | 1.70 s (1.58–1.99) | ~0.9×: costs more than it saves |
 
-A page-cache-warm restore is 0.02–0.29 s on the same trees. The margin is smallest for `js-node_modules` — many small files make both directions syscall-bound — and even there the hit saves more than half the rebuild. A hit that costs *more* than its rebuild is therefore not the normal case on this hardware; it is exactly the anomaly the flag exists for, and none of the matrix's 60 records is flagged.
+A page-cache-warm restore is 0.02–0.29 s on the same trees, so every entry pays for itself while its pages are resident. From a cold disk two do not clearly do so: `js-node_modules` beside a restored npm cache is a costly hit (6,430 small files make the restore as slow as `npm ci` from that cache), and three samples cannot tell whether `rust-cargo` saves anything. None of the matrix's 60 records is flagged, because the bench has only the fixed 5 s bound to compare with, not the job's own rebuild time.
 
 **The `copied_all` guard is validated by construction.** Every record's copy backend is `copy` (ext4 has no reflink), so restoring a hit copies every byte — `copied_bytes == bytes` everywhere, read and write amplification both 1.0×. The `copied_all` reason keys on `Backend::Reflink`, so these full copies correctly raise no flag: on a copy backend a full copy is the design, not a failed clone. The false-positive the guard exists to suppress cannot fire here, and it does not.
 
-**Publication is not the bottleneck.** Cold publication of a tree costs 0.11–1.91 s wall; republication with nothing changed costs ~0 s because the reuse pass hardlinks instead of copying; a 10 % rewrite costs 0.01–0.28 s. Even the largest cold publish (custom-assets, 1.91 s) is small next to the 16.84 s rebuild it preserves, and the common incremental case is noise. Publication cost therefore never inverts the restore-versus-rebuild comparison above: the cache pays for itself on the first hit.
+**What a publication costs.** Median wall time: a cold publication 0.11–1.91 s, one with nothing changed 0.02–0.18 s, one with 10 % of the bytes rewritten 0.04–0.56 s. The write side is cheap because unchanged files are hardlinked, the read side is not: the whole tree is read once to find that nothing changed (read amplification 1.0×) and twice when anything did (2.0×, at 1 % as at 10 %).
 
-**What this validates in the rule.** The measured comparison confirms the rule's premises on reference hardware: restores of healthy entries land far inside the 5 s default bound (worst evicted p95: 3.02 s), so the `COSTLY_HIT_NS` default flags only genuinely pathological restores; and the per-class rebuild estimates `CostBook` collects are the right units for the measured rule, because rebuild cost varies by two orders of magnitude across classes (0.2 s wheelhouse restore against a 17 s rebuild, versus node_modules at 2.4×) — a single fixed threshold cannot express both. What remains unmeasured is the false-positive rate on a reflink host with tenant workloads, which only a real CI fleet produces (F06).
+**What this says about the rule.** A restore of a healthy entry lands inside the 5 s default bound (worst evicted p95: 3.02 s), so `COSTLY_HIT_NS` alone flags only pathological restores, and it misses the one tree here whose restore costs more than it saves. What an entry saves varies from under 2 s to 22 s across these trees, so only a comparison with the job's own rebuild time, which is what `CostBook` collects, can tell. The rebuild side needs a repeat with more samples and a settled host before the rule is called confirmed, and the false-positive rate on a reflink host with tenant workloads is unmeasured (F06).
 
 ## Measured availability and the costly hit
 
@@ -244,7 +244,7 @@ A worker's warm path stays local: **a local hit never traverses the controller o
 
 **Install and promotion.** The head is checked as soon as it is whole, before a payload byte is written: the manifest must decode, be sealed and pass the *same* `Manifest::compatible` boundary check the local lookup runs (wrong tenant, repo, class, trust, platform, toolchain, name, key or compat is the same typed miss a local generation would answer, and the transfer stops there instead of after the whole payload crossed the link); the `files` blob's digest must match the manifest's pin; the listing may only name `payload/<i>/…` for a declared path, and its sizes must add up to the stream. Every payload file is hashed against the listing entry that names it as it lands. Then the targets are materialized from the staging generation through the same `restore::materialize` a local hit uses — reflink or bounded copy — and the generation is promoted with the same two renames a publication uses: the directory lands inside the entry, then `current` is swapped atomically. Until that swap, nothing of the transfer is visible to a reader; a bundle that fails any check never serves, and no staging of it survives.
 
-The reference-host measurement is [`bench/remote-cost.jsonl`](../bench/remote-cost.jsonl): release build `bbf1ced`, quiet `reference-host`, 2026-12-07, 256 MiB payload of 64 files, in-memory controller, ext4 byte-copy backend, 7 runs under the shared verification lock with digest-at-end and digest-first offers shuffled from recorded seed `0d4ddb52baa8b2f6`. No cache-usefulness record (B05) is committed (the matrix, its smoke profile and the stub toolchains that test it are in [benchmarking](benchmarking.md#b05-matrix-and-its-smoke-profile)).
+The reference-host measurement is [`bench/remote-cost.jsonl`](../bench/remote-cost.jsonl): release build `bbf1ced`, quiet `reference-host`, 2026-12-07, 256 MiB payload of 64 files, in-memory controller, ext4 byte-copy backend, 7 runs under the shared verification lock with digest-at-end and digest-first offers shuffled from recorded seed `0d4ddb52baa8b2f6`. The B05 matrix ([above](#measured-usefulness)) has no hydration cell.
 
 Measured with `tests/remote_cost.rs`: a hydration reads the payload once and writes it twice (staging, then the job's view). Across the seven runs it costs 382.6 ms median / 405.4 ms p95 before write-back; the following `syncfs` costs 383.2/461.6 ms, for 779.6/844.1 ms end to end. The older WSL2 separate-partial and XFS/reflink figures remain only as unstamped development history in [`bench/b04-transfer-copies.jsonl`](../bench/b04-transfer-copies.jsonl); no reference-host reflink hydration record is committed yet.
 

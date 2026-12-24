@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use rusqlite::{Connection, OptionalExtension, params};
 use sentinel_auth::sealed::{Key, key_id, secret_context};
-use sentinel_core::{RepoId, TenantId, UserId};
+use sentinel_core::{MailId, RepoId, TenantId, UserId};
 
 use crate::{Error, Result, Store};
 
@@ -28,6 +28,8 @@ pub fn key_ids(conn: &Connection) -> Result<std::collections::BTreeSet<u32>> {
         "SELECT sealed_key FROM github_app",
         "SELECT sealed_client_secret FROM github_app",
         "SELECT sealed_webhook_secret FROM github_app",
+        "SELECT body FROM mail_outbox WHERE state = 0",
+        "SELECT sealed_jit FROM runner_leases WHERE released_ms IS NULL",
     ] {
         let mut stmt = conn.prepare(sql)?;
         let mut rows = stmt.query([])?;
@@ -173,6 +175,8 @@ fn opens(key: &Key, context: &[u8], sealed: &[u8], what: &'static str) -> Result
     Ok(())
 }
 
+/// Sealed values that still need a key other than the active one. The configuration of a runner that is starting can only
+/// be handed over or lapse, never resealed, so [`reseal_all`] does not bring this to zero while one is waiting.
 pub fn stale(conn: &Connection, key: &Key) -> Result<u64> {
     let active = key.active_id().to_be_bytes();
     let count = |sql: &str| -> Result<u64> {
@@ -194,6 +198,13 @@ pub fn stale(conn: &Connection, key: &Key) -> Result<u64> {
               + COALESCE(substr(sealed_webhook_secret,1,1)!=x'02'
                          OR substr(sealed_webhook_secret,2,4)!=?1, 0)
              FROM github_app WHERE id = 1), 0)",
+    )? + count(
+        "SELECT count(*) FROM mail_outbox
+         WHERE state = 0 AND (substr(body,1,1)!=x'02' OR substr(body,2,4)!=?1)",
+    )? + count(
+        "SELECT count(*) FROM runner_leases
+         WHERE released_ms IS NULL AND sealed_jit IS NOT NULL
+           AND (substr(sealed_jit,1,1)!=x'02' OR substr(sealed_jit,2,4)!=?1)",
     )?)
 }
 
@@ -207,51 +218,42 @@ pub struct Progress {
 /// A row that does not open stops the run, since retiring its key would lose it.
 pub fn reseal_all(store: &Store, key: Arc<Key>) -> Result<Progress> {
     let mut progress = Progress::default();
-    let mut after = ([0u8; 16], 0i64);
-    loop {
-        let key = Arc::clone(&key);
-        let (step, next) = store
-            .writer()
-            .write(move |tx| reseal_secrets(tx, &key, after))?;
-        progress.examined += step.examined;
-        progress.resealed += step.resealed;
-        match next {
-            Some(cursor) => after = cursor,
-            None => break,
-        }
-    }
-    let mut after = [0u8; 16];
-    loop {
-        let key = Arc::clone(&key);
-        let (step, next) = store
-            .writer()
-            .write(move |tx| reseal_seeds(tx, &key, after))?;
-        progress.examined += step.examined;
-        progress.resealed += step.resealed;
-        match next {
-            Some(cursor) => after = cursor,
-            None => break,
-        }
-    }
-    let mut after = [0u8; 16];
-    loop {
-        let key = Arc::clone(&key);
-        let (step, next) = store
-            .writer()
-            .write(move |tx| reseal_sources(tx, &key, after))?;
-        progress.examined += step.examined;
-        progress.resealed += step.resealed;
-        match next {
-            Some(cursor) => after = cursor,
-            None => break,
-        }
-    }
+    in_batches(
+        store,
+        &key,
+        ([0u8; 16], 0i64),
+        reseal_secrets,
+        &mut progress,
+    )?;
+    in_batches(store, &key, [0u8; 16], reseal_seeds, &mut progress)?;
+    in_batches(store, &key, [0u8; 16], reseal_sources, &mut progress)?;
+    in_batches(store, &key, [0u8; 16], reseal_mail, &mut progress)?;
     let step = store
         .writer()
         .write(move |tx| reseal_github_app(tx, &key))?;
     progress.examined += step.examined;
     progress.resealed += step.resealed;
     Ok(progress)
+}
+
+/// One writer transaction per batch, so the writer is never held for a whole table.
+fn in_batches<C: Send + 'static>(
+    store: &Store,
+    key: &Arc<Key>,
+    mut after: C,
+    batch: fn(&rusqlite::Transaction<'_>, &Key, C) -> Result<Step<C>>,
+    progress: &mut Progress,
+) -> Result<()> {
+    loop {
+        let key = Arc::clone(key);
+        let (step, next) = store.writer().write(move |tx| batch(tx, &key, after))?;
+        progress.examined += step.examined;
+        progress.resealed += step.resealed;
+        match next {
+            Some(cursor) => after = cursor,
+            None => return Ok(()),
+        }
+    }
 }
 
 type Row = ([u8; 16], i64, Vec<u8>, [u8; 16], Option<[u8; 16]>, String);
@@ -386,6 +388,40 @@ fn reseal_sources(
                 "UPDATE source_bindings SET credential=?2 WHERE repo_id=?1 AND credential=?3",
             )?
             .execute(params![repo, fresh, sealed])?;
+            step.resealed += 1;
+        }
+    }
+    let next = (rows.len() == BATCH as usize).then(|| rows.last().expect("a full batch").0);
+    Ok((step, next))
+}
+
+/// Undelivered messages: a settled one has no body left.
+fn reseal_mail(
+    tx: &rusqlite::Transaction<'_>,
+    key: &Key,
+    after: [u8; 16],
+) -> Result<Step<[u8; 16]>> {
+    let rows = tx
+        .prepare_cached(
+            "SELECT id,body FROM mail_outbox WHERE state=0 AND id>?1 ORDER BY id LIMIT ?2",
+        )?
+        .query_map(params![after, BATCH], |r| {
+            Ok((r.get::<_, [u8; 16]>(0)?, r.get::<_, Vec<u8>>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut step = Progress::default();
+    for (id, sealed) in &rows {
+        step.examined += 1;
+        if current(key, sealed) {
+            continue;
+        }
+        let mail = MailId::from_bytes(*id).map_err(|_| Error::Corrupt("mail_outbox.id"))?;
+        let fresh = key
+            .reseal(&crate::email::sealing_context(&mail), sealed)
+            .map_err(|_| Error::Corrupt("mail_outbox.body"))?;
+        if let Some(fresh) = fresh {
+            tx.prepare_cached("UPDATE mail_outbox SET body=?2 WHERE id=?1 AND body=?3")?
+                .execute(params![id, fresh, sealed])?;
             step.resealed += 1;
         }
     }

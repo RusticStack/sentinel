@@ -527,12 +527,12 @@ fn read_path(
     deadline: Instant,
     secrets: &[String],
 ) -> Result<Vec<u8>> {
+    let object = format!("{commit}:{path}");
     let mut size = git(work);
-    size.args(["cat-file", "-s", &format!("{commit}:{path}")]);
-    let output = match step(size, deadline, "git cat-file", secrets) {
-        Ok(output) => output,
-        Err(_) => return Err(Error::Missing),
-    };
+    // Whatever the path names was fetched above; only Git's own refusal may mean it does not exist.
+    size.env("GIT_NO_LAZY_FETCH", "1");
+    size.args(["cat-file", "-s", &object]);
+    let output = answered(run(size, deadline, "git cat-file")?, secrets)?;
     let bytes: usize = match trim(&output.stdout).parse() {
         Ok(bytes) => bytes,
         Err(_) => return Err(Error::Missing),
@@ -542,12 +542,23 @@ fn read_path(
     }
 
     let mut cat = git(work);
-    cat.args(["cat-file", "blob", &format!("{commit}:{path}")]);
+    cat.env("GIT_NO_LAZY_FETCH", "1");
+    cat.args(["cat-file", "blob", &object]);
     let output = run_capped(cat, deadline, "git cat-file", Some(max_bytes))?;
-    if !output.success() {
-        return Err(Error::Missing);
+    Ok(answered(output, secrets)?.stdout)
+}
+
+/// What a lookup of one object said: a Git that exited non-zero has no such object, and a Git that
+/// was killed answered nothing.
+fn answered(output: Output, secrets: &[String]) -> Result<Output> {
+    match output.code {
+        Some(0) => Ok(output),
+        Some(_) => Err(Error::Missing),
+        None => Err(Error::Preparation(format!(
+            "git cat-file was killed: {}",
+            output.stderr_excerpt_redacted(secrets)
+        ))),
     }
-    Ok(output.stdout)
 }
 
 pub fn checkout(
@@ -1000,8 +1011,8 @@ pub fn ls_remote(
     ls_remote_asking(dir, remote, access, max_refs, None, timeout)
 }
 
-/// One ref's tip. `git ls-remote` takes the ref as an argument, so this asks for that ref alone
-/// instead of listing every head and tag, and the answer is bounded by one line.
+/// One ref's tip. Git lists the peeled commit of an annotated tag only when it is asked for by name,
+/// and matches each name against the tail of a ref, so both are asked for and only exact ones kept.
 pub fn ls_remote_ref(
     dir: &Path,
     remote: &str,
@@ -1009,12 +1020,22 @@ pub fn ls_remote_ref(
     ref_name: &str,
     timeout: Duration,
 ) -> Result<Option<crate::RefTip>> {
-    if !advertised(ref_name) || ref_name.contains(',') || ref_name.contains('*') {
+    if !advertised(ref_name) || ref_name.contains(['*', '?', '[', '\\', ',']) {
         return Err(Error::Preparation("ref name looks like an option".into()));
     }
-    let tips = ls_remote_asking(dir, remote, access, 1, Some(ref_name), timeout)?;
+    let tips = ls_remote_asking(
+        dir,
+        remote,
+        access,
+        MAX_TAIL_MATCHES,
+        Some(ref_name),
+        timeout,
+    )?;
     Ok(tips.into_iter().next())
 }
+
+/// Refs of one repository that end in another ref's whole name; none do unless someone made them.
+const MAX_TAIL_MATCHES: usize = 64;
 
 fn ls_remote_asking(
     dir: &Path,
@@ -1039,7 +1060,13 @@ fn ls_remote_asking(
     let mut cmd = git(dir);
     transport(&mut cmd, private.as_ref());
     match ref_name {
-        Some(ref_name) => cmd.args(["ls-remote", "--", remote, ref_name]),
+        Some(ref_name) => cmd.args([
+            "ls-remote",
+            "--",
+            remote,
+            ref_name,
+            &format!("{ref_name}^{{}}"),
+        ]),
         None => cmd.args(["ls-remote", "--heads", "--tags", "--", remote]),
     };
     let cap = max_refs.min(65_536).saturating_mul(1_200);
@@ -1051,10 +1078,10 @@ fn ls_remote_asking(
             "git ls-remote failed: {excerpt}"
         )));
     }
-    parse_tips(&output.stdout, max_refs)
+    parse_tips(&output.stdout, max_refs, ref_name)
 }
 
-fn parse_tips(out: &[u8], max_refs: usize) -> Result<Vec<crate::RefTip>> {
+fn parse_tips(out: &[u8], max_refs: usize, only: Option<&str>) -> Result<Vec<crate::RefTip>> {
     let mut tips: Vec<crate::RefTip> = Vec::new();
     let mut peeled: Vec<crate::RefTip> = Vec::new();
     for line in out.split(|&b| b == b'\n') {
@@ -1069,6 +1096,9 @@ fn parse_tips(out: &[u8], max_refs: usize) -> Result<Vec<crate::RefTip>> {
         };
         if !valid_sha(oid) {
             return Err(Error::Preparation("unexpected ls-remote output".into()));
+        }
+        if only.is_some_and(|only| name.strip_suffix("^{}").unwrap_or(name) != only) {
+            continue;
         }
         let tip = if let Some(base) = name.strip_suffix("^{}") {
             crate::RefTip {
@@ -1350,6 +1380,31 @@ mod tests {
         let err = super::step(sh(script), soon(), "git probe", &[secret.to_owned()])
             .expect_err("the command fails");
         err.to_string()
+    }
+
+    #[test]
+    fn a_lookup_that_ran_out_of_time_is_not_a_missing_file() {
+        use std::os::unix::ffi::OsStrExt;
+        let work = tempfile::tempdir().unwrap();
+        super::init(work.path(), soon()).unwrap();
+        let read = |commit: &str, deadline| {
+            super::read_path(work.path(), commit, "ci.yml", 1024, deadline, &[])
+        };
+        let absent = read(&"a".repeat(40), soon());
+        assert!(matches!(absent, Err(crate::Error::Missing)), "{absent:?}");
+
+        // Git waits for good to open an object that is a pipe nobody writes to.
+        let dir = work.path().join(".git/objects/bb");
+        std::fs::create_dir(&dir).unwrap();
+        let pipe = std::ffi::CString::new(dir.join("b".repeat(38)).as_os_str().as_bytes()).unwrap();
+        // SAFETY: a valid NUL-terminated path that outlives the call.
+        assert_eq!(unsafe { libc::mkfifo(pipe.as_ptr(), 0o600) }, 0);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        let expired = read(&"b".repeat(40), deadline);
+        assert!(
+            matches!(expired, Err(crate::Error::Timeout(_))),
+            "{expired:?}"
+        );
     }
 
     #[test]

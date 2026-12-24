@@ -72,6 +72,7 @@ fn fixture() -> Fixture {
     fs::write(data.join("controller.crt"), b"certificate").unwrap();
     fs::write(data.join("controller.key"), b"private").unwrap();
     fs::write(data.join("source-destinations.json"), b"[]").unwrap();
+    fs::write(data.join("runner-classes.json"), b"{\"classes\":[]}").unwrap();
     Fixture {
         dir,
         data,
@@ -294,6 +295,10 @@ fn an_online_backup_verifies_and_restores_byte_for_byte_with_its_key() {
     assert_eq!((restored.objects, restored.manifests), (1, 1));
     assert!(restored.config_files.contains(&"controller.crt".to_owned()));
     assert_eq!(fs::read(fresh.join("controller.key")).unwrap(), b"private");
+    assert_eq!(
+        fs::read(fresh.join("runner-classes.json")).unwrap(),
+        b"{\"classes\":[]}"
+    );
 
     let store = Store::open(fresh.join("metadata.sqlite"), Durability::Normal).unwrap();
     let objects = Objects::open(&fresh).unwrap();
@@ -680,6 +685,84 @@ fn a_backup_taken_during_commits_never_splits_a_transaction() {
     let (rows, distinct) = pairs(&fresh.join("metadata.sqlite"));
     assert_eq!(rows, distinct * 2);
     assert!(distinct <= committed.load(Ordering::Acquire));
+}
+
+// The controller keeps writing: segments are added, named by the index, and replaced by their compressed form.
+#[test]
+fn a_log_that_moves_during_a_backup_keeps_every_segment_its_index_names() {
+    const FINISHED: usize = 300;
+    let f = fixture();
+    let (_, _, attempt) = f.log();
+    let live = find_dir(&f.data.join("logs"), &attempt.to_string());
+    let index = move |dir: &std::path::Path, segments: usize| {
+        fs::write(dir.join("index.tmp"), segments.to_string()).unwrap();
+        fs::rename(dir.join("index.tmp"), dir.join("index")).unwrap();
+    };
+    let plain = |dir: &std::path::Path, n: usize| dir.join(format!("seg-{n:06}"));
+    for n in 1..=FINISHED {
+        fs::write(plain(&live, n), format!("segment {n}")).unwrap();
+    }
+    index(&live, FINISHED);
+
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mirrored = f.target().join(live.strip_prefix(&f.data).unwrap());
+    let controller = {
+        let (live, done, mirrored) = (live.clone(), Arc::clone(&done), mirrored.clone());
+        std::thread::spawn(move || {
+            while !mirrored.exists() {
+                std::thread::yield_now();
+            }
+            for n in 1.. {
+                if done.load(std::sync::atomic::Ordering::Relaxed) {
+                    return n;
+                }
+                fs::write(plain(&live, FINISHED + n), "a new segment").unwrap();
+                index(&live, FINISHED + n);
+                let old = plain(&live, n);
+                fs::write(old.with_extension("z.tmp"), "compressed").unwrap();
+                fs::rename(old.with_extension("z.tmp"), old.with_extension("z")).unwrap();
+                fs::remove_file(old).unwrap();
+            }
+            unreachable!()
+        })
+    };
+    f.backup();
+    done.store(true, std::sync::atomic::Ordering::Relaxed);
+    assert!(
+        controller.join().unwrap() > 10,
+        "the log moved during the backup"
+    );
+    let named: usize = fs::read_to_string(mirrored.join("index"))
+        .unwrap()
+        .parse()
+        .unwrap();
+    let lost: Vec<usize> = (1..=named)
+        .filter(|n| {
+            let copy = plain(&mirrored, *n);
+            !copy.exists() && !copy.with_extension("z").exists()
+        })
+        .collect();
+    assert!(
+        lost.is_empty(),
+        "{} of {named} segments, first {:?}",
+        lost.len(),
+        lost.first()
+    );
+}
+
+fn find_dir(root: &std::path::Path, name: &str) -> std::path::PathBuf {
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in fs::read_dir(&dir).unwrap().flatten() {
+            if entry.file_type().unwrap().is_dir() {
+                if entry.file_name() == name {
+                    return entry.path();
+                }
+                stack.push(entry.path());
+            }
+        }
+    }
+    panic!("no directory {name} under {}", root.display());
 }
 
 // A backup that completed with losses recorded must still bring everything else back.
