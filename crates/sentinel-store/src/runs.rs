@@ -288,6 +288,20 @@ pub fn apply_concurrency(
     Ok(())
 }
 
+/// The unfinished older runs of one concurrency group. A job that has not ended is either waiting or held by a live attempt,
+/// and both have an index of live rows only, so the cost follows the work in flight and never the repository's history.
+/// `INDEXED BY` keeps the planner off `jobs_conc`, which lists every run the group ever had.
+const SUPERSEDED_SQL: &str = "SELECT r.id FROM (
+         SELECT j.run_id FROM jobs j INDEXED BY jobs_waiting
+          WHERE j.tenant_id = ?1 AND j.state_code IN (0, 1) AND j.repo_id = ?2
+            AND j.concurrency_group = ?4
+         UNION
+         SELECT j.run_id FROM attempts a JOIN jobs j ON j.id = a.job_id
+          WHERE a.tenant_id = ?1 AND a.repo_id = ?2 AND a.released_ms IS NULL
+            AND j.concurrency_group = ?4 AND j.state_code < ?5
+     ) live JOIN runs r ON r.id = live.run_id
+     WHERE r.id <> ?3 AND r.created_ms <= (SELECT created_ms FROM runs WHERE id = ?3)";
+
 // `<=`, not `<`: runs created in the same millisecond must still supersede one another.
 fn supersede(
     tx: &Transaction<'_>,
@@ -298,12 +312,7 @@ fn supersede(
     now: UnixMillis,
 ) -> Result<usize> {
     let live: Vec<[u8; 16]> = tx
-        .prepare_cached(
-            "SELECT DISTINCT r.id FROM runs r JOIN jobs j ON j.run_id = r.id
-             WHERE r.tenant_id = ?1 AND r.repo_id = ?2 AND r.id <> ?3
-               AND r.created_ms <= (SELECT created_ms FROM runs WHERE id = ?3)
-               AND j.concurrency_group = ?4 AND j.state_code < ?5",
-        )?
+        .prepare_cached(SUPERSEDED_SQL)?
         .query_map(
             params![
                 tenant.as_bytes(),
@@ -601,6 +610,27 @@ mod tests {
         .unwrap();
         tx.commit().unwrap();
         (conn, tenant, job)
+    }
+
+    #[test]
+    fn superseding_reads_live_work_and_never_the_history_of_the_repository() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        crate::migrate(&mut conn).unwrap();
+        let mut stmt = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {SUPERSEDED_SQL}"))
+            .unwrap();
+        let unbound = vec![rusqlite::types::Value::Null; stmt.parameter_count()];
+        let plan: Vec<String> = stmt
+            .query_map(rusqlite::params_from_iter(unbound), |r| r.get(3))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        for index in ["jobs_waiting", "attempts_held_by_repo"] {
+            assert!(plan.iter().any(|p| p.contains(index)), "{plan:?}");
+        }
+        for history in ["runs_by_repo", "jobs_conc", "SCAN r", "SCAN j", "SCAN a"] {
+            assert!(plan.iter().all(|p| !p.contains(history)), "{plan:?}");
+        }
     }
 
     #[test]
