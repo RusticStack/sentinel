@@ -21,6 +21,11 @@ pub const MAX_CRON_BYTES: usize = cron::MAX_CRON_BYTES;
 /// A claim older than this is the residue of a controller that died between claiming an occurrence
 /// and recording what became of it, so the next pass claims it again rather than losing it.
 pub const CLAIM_TTL_MS: i64 = 120_000;
+/// Times one occurrence is claimed before it is given up. The count is taken with the claim, before
+/// the work, so an occurrence that kills the controller is counted like one that fails.
+pub const MAX_ATTEMPTS: u32 = 8;
+/// What a claimed occurrence's `reason` holds while it is being retried.
+const ATTEMPT_PREFIX: &str = "attempt:";
 /// Schedules one pass claims. The rest stay due and are claimed by the next pass.
 pub const MAX_PER_PASS: u32 = 64;
 /// Instants one pass records for a single schedule. Beyond it the row still records the gap, and
@@ -100,6 +105,14 @@ pub struct Claim {
     pub schedule: Schedule,
     pub at_ms: i64,
     pub skipped: i64,
+    /// Which attempt at this occurrence the claim is, from 1.
+    pub attempt: u32,
+}
+
+impl Claim {
+    pub fn is_last(&self) -> bool {
+        self.attempt >= MAX_ATTEMPTS
+    }
 }
 
 /// Whether a schedule's last run is still going: any job of it in a state below terminal.
@@ -309,47 +322,113 @@ pub fn all(conn: &Connection) -> Result<Vec<Schedule>> {
     Ok(out)
 }
 
+/// Whether a pass has anything to claim, so that an idle one takes no writer.
+pub fn any_due(conn: &Connection, now: UnixMillis) -> Result<bool> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM schedules WHERE enabled = 1 AND next_at_ms <= ?1)
+                 OR EXISTS(SELECT 1 FROM schedule_occurrences WHERE state = 1 AND claimed_ms <= ?2)",
+        )?
+        .query_row(params![now.0, now.0 - CLAIM_TTL_MS], |r| r.get(0))?)
+}
+
 /// One pass: claim every occurrence that is due, and re-claim the ones a dead controller left
 /// claimed. Occurrences that are not dispatched are recorded here, in the same transaction that
 /// moves the cursor past them, so no later pass can fire them again.
 pub fn claim(tx: &Transaction<'_>, now: UnixMillis, limit: u32) -> Result<Vec<Claim>> {
-    let mut claims = reclaim(tx, now)?;
-    let due: Vec<[u8; 16]> = tx
+    claim_where(tx, now, limit as usize, |_, _, _| true)
+}
+
+/// `claim` for the schedules `take` accepts, given the claims already taken. One it refuses is left
+/// exactly as it was, for a later pass.
+pub fn claim_where(
+    tx: &Transaction<'_>,
+    now: UnixMillis,
+    limit: usize,
+    take: impl Fn(&[Claim], TenantId, RepoId) -> bool,
+) -> Result<Vec<Claim>> {
+    let mut claims = reclaim(tx, now, limit, &take)?;
+    let due: Vec<([u8; 16], [u8; 16])> = tx
         .prepare_cached(
-            "SELECT repo_id FROM schedules WHERE enabled = 1 AND next_at_ms <= ?1
-             ORDER BY next_at_ms LIMIT ?2",
+            "SELECT repo_id, tenant_id FROM schedules WHERE enabled = 1 AND next_at_ms <= ?1
+             ORDER BY next_at_ms",
         )?
-        .query_map(params![now.0, i64::from(limit)], |r| r.get(0))?
+        .query_map([now.0], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<std::result::Result<_, _>>()?;
-    for bytes in due {
-        let repo = RepoId::from_bytes(bytes).map_err(|_| Error::Corrupt("repo_id"))?;
+    for (repo, tenant) in due {
+        if claims.len() >= limit {
+            break;
+        }
+        let repo = RepoId::from_bytes(repo).map_err(|_| Error::Corrupt("repo_id"))?;
+        let tenant = TenantId::from_bytes(tenant).map_err(|_| Error::Corrupt("tenant_id"))?;
+        if !take(&claims, tenant, repo) {
+            continue;
+        }
         let Some(schedule) = of_repo(tx, repo)? else {
             continue;
         };
-        if claims.len() as u32 >= limit {
-            break;
-        }
         advance(tx, &schedule, now, &mut claims)?;
     }
     Ok(claims)
 }
 
-/// Occurrences a pass left claimed and never settled: the controller died mid-resolution.
-fn reclaim(tx: &Transaction<'_>, now: UnixMillis) -> Result<Vec<Claim>> {
-    let stale: Vec<([u8; 16], i64, [u8; 16], i64)> = tx
+/// Occurrences a pass left claimed and never settled: the controller died mid-resolution, or the
+/// attempt met a fault worth another.
+fn reclaim(
+    tx: &Transaction<'_>,
+    now: UnixMillis,
+    limit: usize,
+    take: &impl Fn(&[Claim], TenantId, RepoId) -> bool,
+) -> Result<Vec<Claim>> {
+    type Row = ([u8; 16], i64, [u8; 16], i64, Option<String>);
+    let stale: Vec<Row> = tx
         .prepare_cached(
-            "SELECT o.schedule_id, o.at_ms, o.tenant_id, o.skipped FROM schedule_occurrences o
+            "SELECT o.schedule_id, o.at_ms, o.tenant_id, o.skipped, o.reason
+             FROM schedule_occurrences o
              JOIN schedules s ON s.repo_id = o.schedule_id
              WHERE o.state = 1 AND o.claimed_ms <= ?1 AND s.enabled = 1",
         )?
         .query_map([now.0 - CLAIM_TTL_MS], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
         })?
         .collect::<std::result::Result<_, _>>()?;
-    let mut claims = Vec::with_capacity(stale.len());
-    for (repo, at_ms, tenant, skipped) in stale {
+    let mut claims = Vec::new();
+    for (repo, at_ms, tenant, skipped, reason) in stale {
+        if claims.len() >= limit {
+            break;
+        }
         let repo = RepoId::from_bytes(repo).map_err(|_| Error::Corrupt("repo_id"))?;
         let tenant = TenantId::from_bytes(tenant).map_err(|_| Error::Corrupt("tenant_id"))?;
+        if !take(&claims, tenant, repo) {
+            continue;
+        }
+        let attempts: u32 = reason
+            .as_deref()
+            .and_then(|r| r.strip_prefix(ATTEMPT_PREFIX)?.parse().ok())
+            .unwrap_or(1);
+        if attempts >= MAX_ATTEMPTS {
+            settle(
+                tx,
+                repo,
+                at_ms,
+                State::Failed,
+                Some("resolution_attempts"),
+                now,
+            )?;
+            continue;
+        }
+        let attempt = attempts + 1;
+        // One catch-up run is enough: a newer occurrence has had its turn while this one waited.
+        let superseded: bool = tx
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM schedule_occurrences
+                   WHERE schedule_id = ?1 AND at_ms > ?2)",
+            )?
+            .query_row(params![repo.as_bytes(), at_ms], |r| r.get(0))?;
+        if superseded {
+            settle(tx, repo, at_ms, State::Failed, Some("superseded"), now)?;
+            continue;
+        }
         let Some(schedule) = of_repo(tx, repo)? else {
             continue;
         };
@@ -362,15 +441,21 @@ fn reclaim(tx: &Transaction<'_>, now: UnixMillis) -> Result<Vec<Claim>> {
             continue;
         }
         let changed = tx.execute(
-            "UPDATE schedule_occurrences SET claimed_ms = ?3
+            "UPDATE schedule_occurrences SET claimed_ms = ?3, reason = ?4
              WHERE schedule_id = ?1 AND at_ms = ?2 AND state = 1",
-            params![repo.as_bytes(), at_ms, now.0],
+            params![
+                repo.as_bytes(),
+                at_ms,
+                now.0,
+                format!("{ATTEMPT_PREFIX}{attempt}")
+            ],
         )?;
         if changed == 1 {
             claims.push(Claim {
                 schedule,
                 at_ms,
                 skipped,
+                attempt,
             });
         }
     }
@@ -450,6 +535,7 @@ fn advance(
                 schedule: schedule.clone(),
                 at_ms: latest,
                 skipped,
+                attempt: 1,
             });
         }
     }
@@ -576,7 +662,7 @@ pub fn dispatch_all(
         "a scheduled occurrence runs a pipeline",
     ))?;
     let changed = tx.execute(
-        "UPDATE schedule_occurrences SET state = 2, run_id = ?3
+        "UPDATE schedule_occurrences SET state = 2, run_id = ?3, reason = NULL
          WHERE schedule_id = ?1 AND at_ms = ?2 AND state = 1",
         params![repo.as_bytes(), claim.at_ms, run.as_bytes()],
     )?;

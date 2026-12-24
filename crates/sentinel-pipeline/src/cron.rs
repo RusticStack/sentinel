@@ -47,10 +47,9 @@ pub struct Cron {
     dom: u64,
     month: u64,
     dow: u64,
-    /// `*` in the day-of-month field: with both day fields starred every day matches, and with one
-    /// starred the other decides.
-    dom_any: bool,
-    dow_any: bool,
+    /// The day field starts with `*`, a step after it or not.
+    dom_star: bool,
+    dow_star: bool,
 }
 
 impl Cron {
@@ -83,8 +82,8 @@ impl Cron {
             month: field(month, "month", 1, 12)?,
             // 7 is a second spelling of Sunday, so it folds into bit 0.
             dow: (dow_mask & 0x7f) | (dow_mask >> 7),
-            dom_any: dom == "*",
-            dow_any: dow == "*",
+            dom_star: dom.starts_with('*'),
+            dow_star: dow.starts_with('*'),
         })
     }
 
@@ -147,14 +146,10 @@ impl Cron {
         }
         let dom_ok = self.dom & (1 << dom) != 0;
         let dow_ok = self.dow & (1 << weekday(day)) != 0;
-        // Vixie's rule: a restricted day-of-month and day-of-week match either way; a starred one
-        // does not constrain the other.
-        if self.dom_any && self.dow_any {
-            true
-        } else if self.dom_any {
-            dow_ok
-        } else if self.dow_any {
-            dom_ok
+        // Vixie's rule: two restricted day fields match either way; beside a starred one both must,
+        // which for a plain `*` leaves the other to decide.
+        if self.dom_star || self.dow_star {
+            dom_ok && dow_ok
         } else {
             dom_ok || dow_ok
         }
@@ -167,7 +162,11 @@ impl Cron {
             if hours == 0 {
                 return None;
             }
-            hour = hours.trailing_zeros();
+            let next = hours.trailing_zeros();
+            if next != hour {
+                hour = next;
+                minute = 0;
+            }
             let minutes = self.minute & (!0 << minute);
             if minutes != 0 {
                 return Some(hour * 60 + minutes.trailing_zeros());
@@ -187,7 +186,11 @@ impl Cron {
             if hours == 0 {
                 return None;
             }
-            hour = 63 - hours.leading_zeros();
+            let previous = 63 - hours.leading_zeros();
+            if previous != hour {
+                hour = previous;
+                minute = 59;
+            }
             let minutes = self.minute & ((2u64 << minute) - 1);
             if minutes != 0 {
                 return Some(hour * 60 + (63 - minutes.leading_zeros()));
@@ -204,11 +207,11 @@ impl Cron {
 fn field(text: &str, name: &'static str, min: u64, max: u64) -> Result<u64, Error> {
     let mut mask = 0u64;
     for part in text.split(',') {
-        let (range, step) = match part.split_once('/') {
+        let (range, stepped) = match part.split_once('/') {
             Some((range, step)) => (range, Some(step)),
             None => (part, None),
         };
-        let step = match step {
+        let step = match stepped {
             Some(step) => step.parse::<u64>().map_err(|_| Error::Step(name))?,
             None => 1,
         };
@@ -222,7 +225,7 @@ fn field(text: &str, name: &'static str, min: u64, max: u64) -> Result<u64, Erro
         } else {
             let at = value(range, name, min, max)?;
             // `5/15` starts at 5 and steps to the field's end; a bare `5` is 5 alone.
-            (at, if step > 1 { max } else { at })
+            (at, if stepped.is_some() { max } else { at })
         };
         if low > high {
             return Err(Error::Range(name));
@@ -428,6 +431,70 @@ mod tests {
             fmt(cron.prev_at_or_before(at("2026-11-20T00:00")).unwrap()),
             "2026-01-01T00:00"
         );
+    }
+
+    #[test]
+    fn a_stepped_star_restricts_the_day_beside_the_other_field() {
+        // Odd days that are also Mondays: 2026-11-23, then 2026-12-07, never 2026-11-30.
+        let cron = Cron::parse("0 0 */2 * 1").unwrap();
+        let first = cron.next_after(at("2026-11-20T00:00")).unwrap();
+        assert_eq!(fmt(first), "2026-11-23T00:00");
+        assert_eq!(fmt(cron.next_after(first).unwrap()), "2026-12-07T00:00");
+    }
+
+    #[test]
+    fn a_step_of_one_runs_to_the_end_of_the_field() {
+        assert_eq!(
+            Cron::parse("50/1 * * * *").unwrap(),
+            Cron::parse("50-59 * * * *").unwrap()
+        );
+    }
+
+    #[test]
+    fn every_minute_finds_the_occurrences_a_scan_of_the_calendar_finds() {
+        const DAYS: i64 = 21;
+        let start = at("2026-11-20T00:00");
+        for text in [
+            "0 3 * * *",
+            "30 9,17 * * *",
+            "30 3 * * *",
+            "59 0 * * *",
+            "0 23 * * *",
+            "10-20/5 */7 * * *",
+            "*/15 8-18 * * 1-5",
+            "45 6 1,15 * 3",
+            "7 13 */2 * 5",
+        ] {
+            let cron = Cron::parse(text).unwrap();
+            let fires = |minute: i64| {
+                let in_day = minute.rem_euclid(MINUTES_PER_DAY);
+                cron.day_matches(minute.div_euclid(MINUTES_PER_DAY))
+                    && cron.hour & (1 << (in_day / 60)) != 0
+                    && cron.minute & (1 << (in_day % 60)) != 0
+            };
+            let from = start / MINUTE;
+            let minutes: Vec<i64> = (from..from + DAYS * MINUTES_PER_DAY).collect();
+            let mut previous = None;
+            for &minute in &minutes {
+                if fires(minute) {
+                    previous = Some(minute * MINUTE);
+                }
+                if previous.is_some() {
+                    let found = cron.prev_at_or_before(minute * MINUTE);
+                    assert_eq!(found, previous, "{text} at {}", fmt(minute * MINUTE));
+                }
+            }
+            let mut next = None;
+            for &minute in minutes.iter().rev() {
+                if next.is_some() {
+                    let found = cron.next_after(minute * MINUTE);
+                    assert_eq!(found, next, "{text} after {}", fmt(minute * MINUTE));
+                }
+                if fires(minute) {
+                    next = Some(minute * MINUTE);
+                }
+            }
+        }
     }
 
     #[test]

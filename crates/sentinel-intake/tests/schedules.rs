@@ -194,7 +194,7 @@ fn claim(f: &Fixture, now: i64) -> Vec<Claim> {
         .unwrap()
 }
 
-fn resolver(f: &Fixture, fetch: Arc<Pipelines>, lister: Arc<Tips>) -> Resolver {
+fn resolver(f: &Fixture, fetch: Arc<Pipelines>, lister: Arc<dyn Lister>) -> Resolver {
     Resolver::new(
         Arc::clone(&f.store),
         Some(Arc::clone(&f.key)),
@@ -293,12 +293,12 @@ fn each_occurrence_pins_the_commit_its_ref_held_then() {
     let second = "b".repeat(40);
     pipelines.set(&first, "[schedule]");
     pipelines.set(&second, "[schedule]");
-    let resolver = resolver(&f, Arc::clone(&pipelines), Arc::clone(&tips));
+    let resolver = resolver(&f, Arc::clone(&pipelines), tips.clone());
 
     let claims = claim(&f, A);
     assert_eq!(claims.len(), 1);
     assert_eq!(claims[0].at_ms, A);
-    let sentinel_intake::Outcome::Dispatched { run } = resolver
+    let sentinel_intake::Outcome::Dispatched { run, .. } = resolver
         .resolve_scheduled(&claims[0], UnixMillis(A))
         .unwrap()
     else {
@@ -450,4 +450,84 @@ fn the_lane_dispatches_a_due_occurrence_and_reports_it() {
         notices.iter().any(|n| n.outcome.starts_with("dispatched:")),
         "{notices:?}"
     );
+}
+
+/// The remote is down for as long as the test says so.
+struct Outage(std::sync::atomic::AtomicBool, Tips);
+
+impl Lister for Outage {
+    fn refs(
+        &self,
+        request: &ListRequest<'_>,
+    ) -> Result<Vec<sentinel_git::RefTip>, sentinel_git::Error> {
+        self.1.refs(request)
+    }
+
+    fn tip(
+        &self,
+        request: &TipRequest<'_>,
+    ) -> Result<Option<sentinel_git::RefTip>, sentinel_git::Error> {
+        if self.0.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(sentinel_git::Error::Timeout("git ls-remote"));
+        }
+        self.1.tip(request)
+    }
+}
+
+#[test]
+fn an_occurrence_outlives_a_short_outage_and_gives_up_after_a_long_one() {
+    let sha = "f".repeat(40);
+    for recovers in [true, false] {
+        let f = fixture();
+        configure(&f);
+        let remote = Arc::new(Outage(true.into(), Tips(Mutex::new(sha.clone()))));
+        let pipelines = Arc::new(Pipelines(Mutex::new(HashMap::new())));
+        pipelines.set(&sha, "[schedule]");
+        let resolver = resolver(&f, pipelines, Arc::clone(&remote) as Arc<dyn Lister>);
+        let mut claimed = claim(&f, A).remove(0);
+        let mut now = A;
+        while !claimed.is_last() {
+            let outcome = resolver
+                .resolve_scheduled(&claimed, UnixMillis(now))
+                .unwrap();
+            assert!(
+                matches!(
+                    outcome,
+                    sentinel_intake::Outcome::Retried {
+                        reason: "source_unreachable",
+                        ..
+                    }
+                ),
+                "{outcome:?}"
+            );
+            // Only the outstanding occurrence: a newer one would take its place.
+            now += schedule::CLAIM_TTL_MS;
+            let at = now;
+            claimed = f
+                .store
+                .writer()
+                .write(move |tx| schedule::claim(tx, UnixMillis(at), 1))
+                .unwrap()
+                .remove(0);
+            assert_eq!(claimed.at_ms, A);
+        }
+        remote
+            .0
+            .store(!recovers, std::sync::atomic::Ordering::SeqCst);
+        let outcome = resolver
+            .resolve_scheduled(&claimed, UnixMillis(now))
+            .unwrap();
+        if recovers {
+            assert!(
+                matches!(outcome, sentinel_intake::Outcome::Dispatched { .. }),
+                "{outcome:?}"
+            );
+            assert_eq!(occurrences(&f), vec![(A, State::Dispatched as i64, None)]);
+        } else {
+            assert_eq!(
+                occurrences(&f),
+                vec![(A, State::Failed as i64, Some("source_unreachable".into()))]
+            );
+        }
+    }
 }

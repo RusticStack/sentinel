@@ -564,3 +564,47 @@ fn finish(f: &mut Fixture, run: RunId, now: i64) {
     }
     tx.commit().unwrap();
 }
+
+#[test]
+fn an_occurrence_whose_controller_dies_every_time_is_given_up() {
+    let mut f = fixture();
+    configure(&mut f, "0 0 1 1 *", Overlap::Skip, 0).unwrap();
+    let at = next_at(&f);
+    let mut now = at;
+    for attempt in 1..=schedule::MAX_ATTEMPTS {
+        let claims = claim(&mut f, now);
+        assert_eq!(claims.len(), 1, "attempt {attempt}");
+        assert_eq!(claims[0].attempt, attempt);
+        assert_eq!(claims[0].is_last(), attempt == schedule::MAX_ATTEMPTS);
+        now += schedule::CLAIM_TTL_MS;
+    }
+    assert!(claim(&mut f, now).is_empty());
+    let recorded = occurrences(&f);
+    assert_eq!(recorded.last().unwrap().1, State::Failed as i64);
+    assert_eq!(
+        recorded.last().unwrap().3.as_deref(),
+        Some("resolution_attempts")
+    );
+}
+
+#[test]
+fn an_occurrence_waiting_for_another_attempt_gives_way_to_a_newer_one() {
+    let mut f = fixture();
+    configure(&mut f, "0 * * * *", Overlap::Skip, HOUR - 1).unwrap();
+    assert_eq!(claim(&mut f, HOUR)[0].at_ms, HOUR);
+    // The controller comes back for the next hour's occurrence before the old claim is stale.
+    let tx = f.conn.transaction().unwrap();
+    tx.execute(
+        "UPDATE schedule_occurrences SET claimed_ms = ?1",
+        [2 * HOUR],
+    )
+    .unwrap();
+    tx.commit().unwrap();
+    assert_eq!(claim(&mut f, 2 * HOUR)[0].at_ms, 2 * HOUR);
+    let claims = claim(&mut f, 2 * HOUR + schedule::CLAIM_TTL_MS);
+    assert_eq!(claims.len(), 1);
+    assert_eq!(claims[0].at_ms, 2 * HOUR);
+    let first = &occurrences(&f)[0];
+    assert_eq!((first.0, first.1), (HOUR, State::Failed as i64));
+    assert_eq!(first.3.as_deref(), Some("superseded"));
+}

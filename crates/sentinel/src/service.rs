@@ -2602,7 +2602,8 @@ fn start_server(
                     tracing::info!(
                         event = "intake_settled",
                         delivery = %settled.id,
-                        outcome = %settled.outcome
+                        outcome = %settled.outcome,
+                        detail = settled.detail.as_deref()
                     );
                 }
             });

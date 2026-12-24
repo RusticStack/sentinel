@@ -134,24 +134,39 @@ pub fn drop_config(tx: &Transaction, repo: RepoId) -> Result<()> {
 }
 
 pub fn due(conn: &Connection, now: UnixMillis, limit: u16) -> Result<Vec<Config>> {
+    due_where(conn, now, usize::from(limit), |_, _| true)
+}
+
+/// Up to `limit` due configurations `take` accepts, the longest due first.
+pub fn due_where(
+    conn: &Connection,
+    now: UnixMillis,
+    limit: usize,
+    mut take: impl FnMut(TenantId, RepoId) -> bool,
+) -> Result<Vec<Config>> {
     let mut q = conn.prepare_cached(
-        "SELECT repo_id,tenant_id,interval_ms,refs,next_poll_ms,failures,last_error,baseline_ms FROM poll_configs WHERE next_poll_ms<=?1 ORDER BY next_poll_ms LIMIT ?2",
+        "SELECT repo_id,tenant_id,interval_ms,refs,next_poll_ms,failures,last_error,baseline_ms FROM poll_configs WHERE next_poll_ms<=?1 ORDER BY next_poll_ms",
     )?;
-    let rows = q
-        .query_map(params![now.0, limit], |r| {
-            Ok((
-                r.get::<_, [u8; 16]>(0)?,
-                r.get::<_, [u8; 16]>(1)?,
-                r.get::<_, i64>(2)?,
-                r.get::<_, String>(3)?,
-                r.get::<_, i64>(4)?,
-                r.get::<_, i64>(5)?,
-                r.get::<_, Option<String>>(6)?,
-                r.get::<_, Option<i64>>(7)?,
-            ))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    rows.iter().map(config_row).collect()
+    let mut rows = q.query([now.0])?;
+    let mut due = Vec::new();
+    while due.len() < limit
+        && let Some(r) = rows.next()?
+    {
+        let config = config_row(&(
+            r.get(0)?,
+            r.get(1)?,
+            r.get(2)?,
+            r.get(3)?,
+            r.get(4)?,
+            r.get(5)?,
+            r.get(6)?,
+            r.get(7)?,
+        ))?;
+        if take(config.tenant, config.repo) {
+            due.push(config);
+        }
+    }
+    Ok(due)
 }
 
 pub fn of_repo(conn: &Connection, repo: RepoId) -> Result<Option<Config>> {
