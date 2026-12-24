@@ -205,6 +205,15 @@ class LockHandling(unittest.TestCase):
         with open(os.path.join(REPO, "scripts", "qualify", "qualify.sh"), encoding="utf-8") as f:
             self.assertRegex(f.read(), r"flock -x -o ", "qualify.sh")
 
+    @unittest.skipUnless(shutil.which("flock"), "needs flock")
+    def test_a_script_that_only_explains_itself_does_not_wait_for_the_lock(self):
+        with tempfile.TemporaryDirectory() as d:
+            lock = os.path.join(d, "lock")
+            for name in ("b03-latency.py", "fleet-ordering-comparison.py"):
+                shown = subprocess.run(["flock", "-x", "-o", lock, sys.executable, os.path.join(HERE, name), "--help"],
+                                       env={**os.environ, "SENTINEL_VERIFY_LOCK": lock}, capture_output=True, text=True, timeout=30)
+                self.assertEqual(shown.returncode, 0, shown.stderr)
+
     @unittest.skipUnless(shutil.which("flock") and shutil.which("sh"), "needs flock")
     def test_a_process_a_locked_command_leaves_behind_does_not_keep_the_lock(self):
         with tempfile.TemporaryDirectory() as d:

@@ -305,7 +305,6 @@ def cache(d, out, n):
 
 
 def main():
-    lock_fd = take_shared_lock()
     p = argparse.ArgumentParser()
     p.add_argument("root", nargs="?")
     p.add_argument("out", nargs="?")
@@ -327,6 +326,7 @@ def main():
         return
     if not a.root or not a.out:
         p.error("root and out are required")
+    lock_fd = take_shared_lock()  # held until the process exits
     try:  # written by b03-setup.sh: the isolation the fixture's pipelines state, empty for the worker's default
         STAMP["isolation"] = open(os.path.join(a.root, "isolation")).read().strip() or "default"
     except OSError:
