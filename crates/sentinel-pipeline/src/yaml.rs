@@ -3,7 +3,7 @@
 use std::fmt;
 
 use yaml_rust2::{
-    parser::{Event, MarkedEventReceiver, Parser, Tag},
+    parser::{Event, Parser, Tag},
     scanner::{Marker, TScalarStyle},
 };
 
@@ -103,42 +103,37 @@ struct Receiver {
     root: Option<Node>,
     nodes: usize,
     documents: usize,
-    error: Option<YamlError>,
+}
+
+fn refuse<T>(mark: Marker, kind: YamlErrorKind) -> Result<T, YamlError> {
+    Err(YamlError {
+        line: mark.line(),
+        col: mark.col() + 1,
+        kind,
+    })
 }
 
 impl Receiver {
-    fn fail(&mut self, mark: Marker, kind: YamlErrorKind) {
-        if self.error.is_none() {
-            self.error = Some(YamlError {
-                line: mark.line(),
-                col: mark.col() + 1,
-                kind,
-            });
-        }
-    }
-
-    fn count(&mut self, mark: Marker) -> bool {
+    fn count(&mut self, mark: Marker) -> Result<(), YamlError> {
         self.nodes += 1;
         if self.nodes > MAX_NODES {
-            self.fail(mark, YamlErrorKind::TooManyNodes { limit: MAX_NODES });
-            return false;
+            return refuse(mark, YamlErrorKind::TooManyNodes { limit: MAX_NODES });
         }
-        true
+        Ok(())
     }
 
-    fn push_value(&mut self, node: Node, mark: Marker) {
+    fn push_value(&mut self, node: Node, mark: Marker) -> Result<(), YamlError> {
         match self.stack.last_mut() {
             None => self.root = Some(node),
             Some(Frame::Seq(items)) => items.push(node),
             Some(Frame::Map(entries, pending)) => match pending.take() {
                 Some(key) => entries.push((key, node)),
                 None => {
-                    let key = match node {
-                        Node::Str(s) => s,
-                        _ => return self.fail(mark, YamlErrorKind::NonStringKey),
+                    let Node::Str(key) = node else {
+                        return refuse(mark, YamlErrorKind::NonStringKey);
                     };
                     if key.len() > MAX_KEY_BYTES {
-                        return self.fail(
+                        return refuse(
                             mark,
                             YamlErrorKind::KeyTooLong {
                                 limit: MAX_KEY_BYTES,
@@ -146,78 +141,78 @@ impl Receiver {
                         );
                     }
                     if entries.iter().any(|(k, _)| *k == key) {
-                        return self.fail(mark, YamlErrorKind::DuplicateKey);
+                        return refuse(mark, YamlErrorKind::DuplicateKey);
                     }
                     *pending = Some(key);
                 }
             },
         }
+        Ok(())
     }
 
-    fn open(&mut self, frame: Frame, anchor: usize, tag: Option<Tag>, mark: Marker) {
+    fn open(
+        &mut self,
+        frame: Frame,
+        anchor: usize,
+        tag: Option<Tag>,
+        mark: Marker,
+    ) -> Result<(), YamlError> {
         if anchor != 0 {
-            return self.fail(mark, YamlErrorKind::Anchor);
+            return refuse(mark, YamlErrorKind::Anchor);
         }
         if tag.is_some() {
-            return self.fail(mark, YamlErrorKind::Tag);
+            return refuse(mark, YamlErrorKind::Tag);
         }
         if self.stack.len() >= MAX_DEPTH {
-            return self.fail(mark, YamlErrorKind::TooDeep { limit: MAX_DEPTH });
+            return refuse(mark, YamlErrorKind::TooDeep { limit: MAX_DEPTH });
         }
-        if !self.count(mark) {
-            return;
-        }
+        self.count(mark)?;
         self.stack.push(frame);
+        Ok(())
     }
 
-    fn close(&mut self, mark: Marker) {
+    fn close(&mut self, mark: Marker) -> Result<(), YamlError> {
         let node = match self.stack.pop() {
             Some(Frame::Seq(items)) => Node::Seq(items),
             Some(Frame::Map(entries, _)) => Node::Map(entries),
-            None => return,
+            None => return Ok(()),
         };
-        self.push_value(node, mark);
+        self.push_value(node, mark)
     }
-}
 
-impl MarkedEventReceiver for Receiver {
-    fn on_event(&mut self, ev: Event, mark: Marker) {
-        if self.error.is_some() {
-            return;
-        }
-        match ev {
-            Event::Nothing | Event::StreamStart | Event::StreamEnd | Event::DocumentEnd => {}
+    fn on_event(&mut self, event: Event, mark: Marker) -> Result<(), YamlError> {
+        match event {
+            Event::Nothing | Event::StreamStart | Event::StreamEnd | Event::DocumentEnd => Ok(()),
             Event::DocumentStart => {
                 self.documents += 1;
                 if self.documents > 1 {
-                    self.fail(mark, YamlErrorKind::MultipleDocuments);
+                    return refuse(mark, YamlErrorKind::MultipleDocuments);
                 }
+                Ok(())
             }
-            Event::Alias(_) => self.fail(mark, YamlErrorKind::Alias),
+            Event::Alias(_) => refuse(mark, YamlErrorKind::Alias),
             Event::Scalar(value, style, anchor, tag) => {
                 if anchor != 0 {
-                    return self.fail(mark, YamlErrorKind::Anchor);
+                    return refuse(mark, YamlErrorKind::Anchor);
                 }
                 if tag.is_some() {
-                    return self.fail(mark, YamlErrorKind::Tag);
+                    return refuse(mark, YamlErrorKind::Tag);
                 }
                 if value.len() > MAX_SCALAR_BYTES {
-                    return self.fail(
+                    return refuse(
                         mark,
                         YamlErrorKind::ScalarTooLong {
                             limit: MAX_SCALAR_BYTES,
                         },
                     );
                 }
-                if !self.count(mark) {
-                    return;
-                }
+                self.count(mark)?;
                 let node = if style == TScalarStyle::Plain {
                     resolve_plain(value)
                 } else {
                     Node::Str(value)
                 };
-                self.push_value(node, mark);
+                self.push_value(node, mark)
             }
             Event::SequenceStart(anchor, tag) => {
                 self.open(Frame::Seq(Vec::new()), anchor, tag, mark)
@@ -227,6 +222,29 @@ impl MarkedEventReceiver for Receiver {
             }
             Event::SequenceEnd | Event::MappingEnd => self.close(mark),
         }
+    }
+}
+
+/// Hands every event of `text` to `on_event`, stopping at the first one it refuses.
+///
+/// The library's own `Parser::load` recurses once per nested collection, so a file that is nothing
+/// but nesting overflows the stack of the thread reading it. Pulled one at a time, the open
+/// collections live in the parser's heap and `on_event` decides how deep they may go.
+fn events(
+    text: &str,
+    mut on_event: impl FnMut(Event, Marker) -> Result<(), YamlError>,
+) -> Result<(), YamlError> {
+    let mut parser = Parser::new_from_str(text);
+    loop {
+        let (event, mark) = parser.next_token().map_err(|scan| YamlError {
+            line: scan.marker().line(),
+            col: scan.marker().col() + 1,
+            kind: YamlErrorKind::Syntax(scan.info().to_owned()),
+        })?;
+        if event == Event::StreamEnd {
+            return Ok(());
+        }
+        on_event(event, mark)?;
     }
 }
 
@@ -267,22 +285,8 @@ pub fn load(text: &str) -> Result<Node, YamlError> {
         root: None,
         nodes: 0,
         documents: 0,
-        error: None,
     };
-    let mut parser = Parser::new_from_str(text);
-    if let Err(scan) = parser.load(&mut receiver, true) {
-        if let Some(e) = receiver.error {
-            return Err(e);
-        }
-        return Err(YamlError {
-            line: scan.marker().line(),
-            col: scan.marker().col() + 1,
-            kind: YamlErrorKind::Syntax(scan.info().to_owned()),
-        });
-    }
-    if let Some(e) = receiver.error {
-        return Err(e);
-    }
+    events(text, |event, mark| receiver.on_event(event, mark))?;
     match receiver.root {
         Some(Node::Null) | None => Err(YamlError {
             line: 1,
@@ -330,6 +334,8 @@ enum LocateFrame {
 
 struct Locator<'a> {
     text: &'a str,
+    /// The byte offset of every character, for a text where the two differ.
+    chars: Option<Vec<usize>>,
     stack: Vec<LocateFrame>,
     /// The key each open collection is the value of, for the span it produces when it closes.
     keys: Vec<Option<usize>>,
@@ -337,6 +343,16 @@ struct Locator<'a> {
 }
 
 impl Locator<'_> {
+    /// The parser counts characters; every span is in bytes.
+    fn byte(&self, mark: Marker) -> usize {
+        match &self.chars {
+            Some(chars) => chars.get(mark.index()).copied(),
+            None => Some(mark.index()),
+        }
+        .unwrap_or(self.text.len())
+        .min(self.text.len())
+    }
+
     /// The segment a value takes in its container, consuming a mapping's pending key or a
     /// sequence's next index.
     fn segment(&mut self) -> Option<(String, Option<usize>)> {
@@ -394,15 +410,16 @@ fn line_indent(text: &str, at: usize) -> usize {
         .count()
 }
 
-impl MarkedEventReceiver for Locator<'_> {
+impl Locator<'_> {
     fn on_event(&mut self, event: Event, mark: Marker) {
+        let at = self.byte(mark);
         match event {
             Event::Scalar(value, style, _, _) => {
                 // A scalar in a mapping is its next key, until a value takes that slot.
                 if let Some(LocateFrame::Map { pending, .. }) = self.stack.last_mut()
                     && pending.is_none()
                 {
-                    *pending = Some((value, mark.index()));
+                    *pending = Some((value, at));
                     return;
                 }
                 let indent = self.key_indent();
@@ -410,7 +427,7 @@ impl MarkedEventReceiver for Locator<'_> {
                     Some((segment, key)) => (join(self.parent(), &segment), key),
                     None => (String::new(), None),
                 };
-                let start = mark.index();
+                let start = at;
                 let end = scalar_end(self.text, start, style, indent);
                 self.spans.push(ValueSpan {
                     path,
@@ -420,7 +437,7 @@ impl MarkedEventReceiver for Locator<'_> {
                 });
             }
             Event::SequenceStart(..) | Event::MappingStart(..) => {
-                let start = mark.index();
+                let start = at;
                 let (path, key) = match self.segment() {
                     Some((segment, key)) => (join(self.parent(), &segment), key),
                     None => (String::new(), None),
@@ -449,7 +466,7 @@ impl MarkedEventReceiver for Locator<'_> {
                     LocateFrame::Seq { path, start, .. } => (path, start),
                     LocateFrame::Map { path, start, .. } => (path, start),
                 };
-                let end = collection_end(self.text, start, mark.index());
+                let end = collection_end(self.text, start, at);
                 self.spans.push(ValueSpan {
                     path,
                     start,
@@ -562,19 +579,34 @@ pub fn spans(text: &str) -> Result<Vec<ValueSpan>, YamlError> {
     }
     let mut locator = Locator {
         text,
+        chars: (!text.is_ascii()).then(|| text.char_indices().map(|(at, _)| at).collect()),
         stack: Vec::with_capacity(8),
         keys: Vec::with_capacity(8),
         spans: Vec::new(),
     };
-    let mut parser = Parser::new_from_str(text);
-    if let Err(scan) = parser.load(&mut locator, true) {
-        return Err(YamlError {
-            line: scan.marker().line(),
-            col: scan.marker().col() + 1,
-            kind: YamlErrorKind::Syntax(scan.info().to_owned()),
-        });
-    }
+    events(text, |event, mark| {
+        locator.on_event(event, mark);
+        if locator.stack.len() > MAX_DEPTH {
+            return refuse(mark, YamlErrorKind::TooDeep { limit: MAX_DEPTH });
+        }
+        Ok(())
+    })?;
     Ok(locator.spans)
+}
+
+/// The line of the value at `path`, written as a schema or compile error writes it
+/// (`jobs.build.steps[0].run`), or of the nearest enclosing value the document has.
+pub(crate) fn line_of(text: &str, path: &str) -> Option<usize> {
+    let spans = spans(text).ok()?;
+    let path = path.replace('[', ".").replace(']', "");
+    let mut at = path.as_str();
+    loop {
+        if let Some(span) = spans.iter().find(|span| span.path == at) {
+            let start = span.key.unwrap_or(span.start);
+            return Some(1 + text[..start].bytes().filter(|b| *b == b'\n').count());
+        }
+        at = at.rsplit_once('.')?.0;
+    }
 }
 
 #[cfg(test)]
@@ -603,6 +635,35 @@ mod tests {
         assert_eq!(&text[d.start..d.end], "'q, uoted'");
         let e = span(&spans, "e");
         assert_eq!(&text[e.start..e.end], "\"dq \\\" x\"");
+    }
+
+    #[test]
+    fn spans_count_bytes_past_characters_wider_than_one() {
+        let text = "a: naïve 🚀\nb: ubuntu-latest\nc: [é, x]\nd:\n  - ü\n  - y\ne: 'ö, z'\n";
+        let spans = spans(text).unwrap();
+        for (path, value) in [
+            ("a", "naïve 🚀"),
+            ("b", "ubuntu-latest"),
+            ("c", "[é, x]"),
+            ("d.1", "y"),
+            ("e", "'ö, z'"),
+        ] {
+            let found = span(&spans, path);
+            assert_eq!(&text[found.start..found.end], value, "{path}");
+            if let Some(key) = found.key {
+                assert_eq!(&text[key..key + 1], &path[..1]);
+            }
+        }
+    }
+
+    #[test]
+    fn an_error_path_finds_the_line_of_its_nearest_value() {
+        let text = "on: [push]\njobs:\n  build:\n    steps:\n      - id: a\n        run: x\n";
+        assert_eq!(line_of(text, "jobs.build"), Some(3));
+        assert_eq!(line_of(text, "jobs.build.steps[0].run"), Some(6));
+        assert_eq!(line_of(text, "jobs.build.steps[0].absent"), Some(5));
+        assert_eq!(line_of(text, "jobs.build.image"), Some(3));
+        assert_eq!(line_of(text, "nowhere"), None);
     }
 
     #[test]
