@@ -351,7 +351,7 @@ fn the_window_scan_is_keyed_and_expiry_takes_the_rows_with_the_queue() {
         .write(move |tx| outcomes::expire(tx, before, 100))
         .unwrap();
     assert_eq!(removed, 2, "the row and the unread queue entry");
-    let queued = f.store.read(|c| outcomes::queued(c, 8)).unwrap();
+    let queued = f.store.read(|c| outcomes::queued(c, 0, 8)).unwrap();
     assert!(queued.is_empty());
 }
 
@@ -395,7 +395,7 @@ fn a_finished_attempt_is_queued_once_with_the_run_and_commit_it_names() {
             Ok(())
         })
         .unwrap();
-    let queued = f.store.read(|c| outcomes::queued(c, 8)).unwrap();
+    let queued = f.store.read(|c| outcomes::queued(c, 0, 8)).unwrap();
     assert_eq!(queued.len(), 1, "a repeated enqueue is one row");
     assert_eq!(queued[0].0.attempt, attempt);
     assert_eq!(

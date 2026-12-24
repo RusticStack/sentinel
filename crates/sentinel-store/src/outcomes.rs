@@ -96,13 +96,13 @@ pub const QUEUED_SQL: &str = "SELECT q.attempt_id, j.tenant_id, r.repo_id, r.id,
     JOIN attempts a ON a.id = q.attempt_id
     JOIN jobs j ON j.id = a.job_id
     JOIN runs r ON r.id = j.run_id
-    ORDER BY q.queued_ms, q.attempt_id";
+    ORDER BY q.queued_ms, q.attempt_id LIMIT -1 OFFSET ?1";
 
-/// The oldest queued attempts, with the run and commit each ran.
-pub fn queued(conn: &Connection, limit: u32) -> Result<Vec<(Queued, String)>> {
+/// The oldest queued attempts past the first `skip`, with the run and commit each ran.
+pub fn queued(conn: &Connection, skip: u32, limit: u32) -> Result<Vec<(Queued, String)>> {
     let mut stmt = conn.prepare_cached(QUEUED_SQL)?;
     let limit = limit.clamp(1, MAX_QUEUE_BATCH) as usize;
-    sweep::decoded(stmt.query([])?, limit, "test_outcome_queue", |row| {
+    sweep::decoded(stmt.query([skip])?, limit, "test_outcome_queue", |row| {
         let corrupt = |what| move |_| Error::Corrupt(what);
         Ok((
             Queued {

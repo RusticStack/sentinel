@@ -996,13 +996,13 @@ fn junit_tag(
     active_failure: &mut bool,
     step: Option<&StepReference>,
 ) {
-    if tag.as_ref().len() > MAX_RECORD_BYTES {
-        result.malformed();
-        return;
-    }
     let name = tag.name();
     match name.as_ref() {
         "testcase" => {
+            if tag.as_ref().len() > MAX_RECORD_BYTES {
+                result.malformed();
+                return;
+            }
             if current.is_some() {
                 result.malformed();
                 return;
@@ -1017,29 +1017,26 @@ fn junit_tag(
         }
         "failure" | "error" if current.is_some() => {
             let is_error = name.as_ref() == "error";
-            match junit_failure_attrs(tag) {
-                Ok((message, code)) => {
-                    *active_failure = false;
-                    if let Some(case) = current {
-                        if case.failure.is_none() {
-                            *active_failure = !empty;
-                            case.failure = Some(JunitFailure {
-                                severity: if is_error {
-                                    Severity::Error
-                                } else {
-                                    Severity::Failure
-                                },
-                                message,
-                                code,
-                                end,
-                                body_started: false,
-                            });
+            *active_failure = false;
+            if let Some(case) = current {
+                if case.failure.is_none() {
+                    // The element alone says the test failed; what its attributes hold only describes how.
+                    let (message, code) = junit_failure_attrs(result, tag);
+                    *active_failure = !empty;
+                    case.failure = Some(JunitFailure {
+                        severity: if is_error {
+                            Severity::Error
                         } else {
-                            case.omitted_failures = case.omitted_failures.saturating_add(1);
-                        }
-                    }
+                            Severity::Failure
+                        },
+                        message,
+                        code,
+                        end,
+                        body_started: false,
+                    });
+                } else {
+                    case.omitted_failures = case.omitted_failures.saturating_add(1);
                 }
-                Err(()) => result.malformed(),
             }
         }
         "skipped" if current.is_some() => {
@@ -1051,33 +1048,40 @@ fn junit_tag(
     }
 }
 
-fn junit_failure_attrs(tag: &BytesStart<'_>) -> Result<(String, Option<String>), ()> {
+/// A failure element's message and type: a long message is cut, and an attribute that cannot be read is left out.
+fn junit_failure_attrs(result: &mut ParseResult, tag: &BytesStart<'_>) -> (String, Option<String>) {
     let mut message = String::new();
     let mut code = None;
+    if tag.as_ref().len() > MAX_RECORD_BYTES {
+        result.malformed();
+        return (message, code);
+    }
     for attribute in tag.attributes().with_checks(true) {
-        let attribute = attribute.map_err(|_| ())?;
-        let value = attribute
-            .normalized_value(XmlVersion::Implicit1_0)
-            .map_err(|_| ())?;
+        let Ok(attribute) = attribute else {
+            result.malformed();
+            break;
+        };
+        let Ok(value) = attribute.normalized_value(XmlVersion::Implicit1_0) else {
+            result.malformed();
+            continue;
+        };
         match attribute.key.as_ref() {
             "message" => {
-                if value.len() > MAX_DIAGNOSTIC_MESSAGE_BYTES {
-                    return Err(());
+                if append_bounded(&mut message, &value) {
+                    result.complete = false;
                 }
-                message = value.into_owned();
             }
             "type" => {
                 if value.len() > MAX_DIAGNOSTIC_LABEL_BYTES || value.chars().any(char::is_control) {
-                    return Err(());
-                }
-                if !value.is_empty() {
+                    result.malformed();
+                } else if !value.is_empty() {
                     code = Some(value.into_owned());
                 }
             }
             _ => {}
         }
     }
-    Ok((message, code))
+    (message, code)
 }
 
 fn push_junit_case(
@@ -1516,6 +1520,40 @@ mod tests {
 
         let balanced = br#"<testsuites><testsuite><testcase name="a"/></testsuite></testsuites>"#;
         assert!(parse_junit_xml(balanced, None).complete);
+    }
+
+    #[test]
+    fn junit_failures_whose_attributes_cannot_be_kept_still_count_as_failures() {
+        let one = |attributes: &str| {
+            let xml = format!(
+                "<testsuite><testcase name=\"t\"><failure {attributes}/></testcase></testsuite>"
+            );
+            let parsed = parse_junit_xml(xml.as_bytes(), None);
+            let counts = parsed.tests.unwrap();
+            assert_eq!((counts.total, counts.failed), (1, 1), "{}", &xml[..80]);
+            assert_eq!(parsed.outcomes[0].status, TestStatus::Failed);
+            assert!(!parsed.complete, "{}", &xml[..80]);
+            parsed.diagnostics[0].diagnostic.clone()
+        };
+        let long = one(&format!("message=\"first line {}\"", "d".repeat(20 << 10)));
+        assert!(long.message.starts_with("first line"));
+        assert_eq!(long.message.len(), MAX_DIAGNOSTIC_MESSAGE_BYTES);
+        let typed = one(&format!(
+            "type=\"{}\" message=\"expected 1\"",
+            "T".repeat(MAX_DIAGNOSTIC_LABEL_BYTES + 1)
+        ));
+        assert_eq!((typed.message.as_str(), typed.code), ("expected 1", None));
+        let unreadable = one("message=\"&undefined;\" type=\"AssertionError\"");
+        assert_eq!(unreadable.code.as_deref(), Some("AssertionError"));
+        assert_eq!(unreadable.message, "test failed: t");
+        let huge = one(&format!("message=\"{}\"", "d".repeat(MAX_RECORD_BYTES)));
+        assert_eq!(huge.message, "test failed: t");
+        let skipped = format!(
+            "<testsuite><testcase name=\"t\"><skipped message=\"{}\"/></testcase></testsuite>",
+            "d".repeat(MAX_RECORD_BYTES)
+        );
+        let parsed = parse_junit_xml(skipped.as_bytes(), None);
+        assert_eq!(parsed.outcomes[0].status, TestStatus::Skipped);
     }
 
     #[test]

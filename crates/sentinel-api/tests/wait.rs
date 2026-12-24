@@ -1777,3 +1777,137 @@ fn artifact_reports_are_advisory_evidence_and_never_change_the_verdict() {
     assert_eq!(view["artifact_reports"]["status"], "scope_required");
     assert!(view["reports"].as_array().unwrap().is_empty());
 }
+
+/// More clients than there are handler permits, every one of them waiting on something other than the controller.
+const SLOW: usize = sentinel_api::WORKERS + 2;
+
+/// A health check and a sign-in, each well inside the time any slow client in these tests keeps going.
+fn assert_still_answers(d: &Deployment) {
+    let agent = ureq::Agent::new_with_config(
+        ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .timeout_global(Some(Duration::from_secs(5)))
+            .build(),
+    );
+    let health = agent
+        .get(format!("{}/api/v1/health", d.base))
+        .call()
+        .expect("a health check answers while clients are slow");
+    assert_eq!(health.status().as_u16(), 200);
+    let login = agent
+        .post(format!("{}/api/v1/login", d.base))
+        .header("content-type", "application/json")
+        .send(
+            json!({ "username": "root", "password": "correct horse battery" })
+                .to_string()
+                .as_bytes(),
+        )
+        .expect("a sign-in answers while clients are slow");
+    assert_eq!(login.status().as_u16(), 200);
+}
+
+fn open(d: &Deployment, head_and_body: &str) -> std::net::TcpStream {
+    use std::io::Write as _;
+    let mut socket = std::net::TcpStream::connect(d.base.strip_prefix("http://").unwrap()).unwrap();
+    socket.write_all(head_and_body.as_bytes()).unwrap();
+    socket
+}
+
+#[test]
+fn parked_mcp_waits_leave_the_handlers_to_other_requests() {
+    let d = deployment();
+    let (run, job) = dispatch(&d);
+    let version = version_of(&get(&d, &format!("/api/v1/runs/{run}/wait")).1);
+    let session = mcp_session(&d, "parked-waits", Scopes::RUNS_READ);
+    let (d, session) = (&d, &session);
+    thread::scope(|scope| {
+        let waits: Vec<_> = (0..sentinel_api::SUBSCRIBERS_PER_USER)
+            .map(|_| {
+                let version = version.clone();
+                scope.spawn(move || {
+                    mcp_tool(
+                        d,
+                        session,
+                        "wait_run",
+                        json!({"run": run.to_string(), "since": version, "timeout_ms": 20_000}),
+                    )
+                })
+            })
+            .collect();
+        thread::sleep(Duration::from_millis(500));
+        assert_still_answers(d);
+        assert!(waits.iter().all(|wait| !wait.is_finished()));
+        let tenant = d.tenant;
+        d.store
+            .writer()
+            .write(move |tx| dispatch::cancel(tx, tenant, job, UnixMillis::now()).map(|_| ()))
+            .unwrap();
+        for wait in waits {
+            assert_eq!(wait.join().unwrap()["finished"], true);
+        }
+    });
+}
+
+#[test]
+fn trickled_authenticated_bodies_leave_the_handlers_to_other_requests() {
+    let d = deployment();
+    let slow: Vec<_> = (0..SLOW)
+        .map(|_| {
+            open(
+                &d,
+                &format!(
+                    "POST /api/v1/tenants/acme/repos/app/runs HTTP/1.1\r\nhost: sentinel\r\nauthorization: {}\r\ncontent-type: application/json\r\ncontent-length: 1000\r\n\r\n{{",
+                    d.auth
+                ),
+            )
+        })
+        .collect();
+    thread::sleep(Duration::from_millis(500));
+    assert_still_answers(&d);
+    drop(slow);
+}
+
+#[test]
+fn clients_that_do_not_read_their_answer_leave_the_handlers_to_other_requests() {
+    let d = deployment();
+    let (run, job) = dispatch(&d);
+    let (_, attempt, _) = lease(&d, job);
+    // Control characters: each takes six bytes in a JSON string, so a page outgrows the socket buffers.
+    for seq in 1..=32 {
+        d.logs
+            .append(
+                run,
+                job,
+                attempt,
+                &Frame {
+                    seq,
+                    step: 0,
+                    stream: Stream::Stdout,
+                    bytes: vec![1; sentinel_protocol::limits::MAX_LOG_FRAME_BYTES],
+                },
+            )
+            .unwrap();
+    }
+    let path = format!("/api/v1/attempts/{attempt}/logs?limit=500");
+    let (status, page) = get(&d, &path);
+    assert_eq!(status, 200);
+    assert!(
+        page.to_string().len() > 5 << 20,
+        "{}",
+        page.to_string().len()
+    );
+    let slow: Vec<_> = (0..SLOW)
+        .map(|_| {
+            open(
+                &d,
+                &format!(
+                    "GET {path} HTTP/1.1\r\nhost: sentinel\r\nauthorization: {}\r\n\r\n",
+                    d.auth
+                ),
+            )
+        })
+        .collect();
+    thread::sleep(Duration::from_millis(1_500));
+    assert_still_answers(&d);
+    drop(slow);
+}

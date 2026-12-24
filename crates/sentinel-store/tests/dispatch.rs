@@ -1643,7 +1643,7 @@ jobs:
         .unwrap();
     assert!(
         f.store
-            .read(|c| sentinel_store::outcomes::queued(c, 8))
+            .read(|c| sentinel_store::outcomes::queued(c, 0, 8))
             .unwrap()
             .is_empty(),
         "an attempt still running has no outcome rows to read"
@@ -1665,7 +1665,7 @@ jobs:
         .unwrap();
     let queued = f
         .store
-        .read(|c| sentinel_store::outcomes::queued(c, 8))
+        .read(|c| sentinel_store::outcomes::queued(c, 0, 8))
         .unwrap();
     assert_eq!(queued.len(), 1);
     assert_eq!(queued[0].0.attempt, attempt);

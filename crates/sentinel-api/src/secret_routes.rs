@@ -67,24 +67,11 @@ impl Drop for WipeRecords {
 
 /// Sized from Content-Length up front: a reallocation would free an unwiped partial copy.
 fn secret_body(request: &mut Request, limit: usize) -> Result<WipeBytes, ApiError> {
-    use std::io::Read;
     let declared = request.body_length();
-    if declared.is_some_and(|n| n > limit) {
-        return Err(
-            err(ErrorCode::PayloadTooLarge, "body too large").with_detail("limit_bytes", limit)
-        );
-    }
     let mut bytes = WipeBytes(Vec::with_capacity(declared.unwrap_or(0).min(limit) + 1));
     request
-        .as_reader()
-        .take(limit as u64 + 1)
-        .read_to_end(&mut bytes.0)
-        .map_err(|_| err(ErrorCode::InvalidRequest, "unreadable body"))?;
-    if bytes.0.len() > limit {
-        return Err(
-            err(ErrorCode::PayloadTooLarge, "body too large").with_detail("limit_bytes", limit)
-        );
-    }
+        .body_into(limit, &mut bytes.0)
+        .map_err(|e| crate::routes::body_error(e, limit))?;
     Ok(bytes)
 }
 
