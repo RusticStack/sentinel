@@ -516,6 +516,34 @@ pub struct RunVersion {
     pub finished: bool,
 }
 
+/// Jobs no worker holds yet, across every tenant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Waiting {
+    /// Ready for a worker.
+    pub queued: i64,
+    /// Waiting for the jobs they need.
+    pub blocked: i64,
+    /// When the longest-waiting queued job became ready, on the steady clock.
+    pub oldest_queued_ms: Option<i64>,
+}
+
+/// Counted from the two indexes that hold waiting jobs only, so a scrape does not grow with the jobs that have ended.
+const WAITING_SQL: &str = "SELECT
+    (SELECT COUNT(*) FROM jobs INDEXED BY jobs_queued_since WHERE state_code = 1),
+    (SELECT COUNT(*) FROM jobs INDEXED BY jobs_waiting WHERE state_code IN (0, 1)),
+    (SELECT MIN(queued_ms) FROM jobs INDEXED BY jobs_queued_since WHERE state_code = 1)";
+
+pub fn waiting(conn: &Connection) -> Result<Waiting> {
+    Ok(conn.prepare_cached(WAITING_SQL)?.query_row([], |r| {
+        let queued: i64 = r.get(0)?;
+        Ok(Waiting {
+            queued,
+            blocked: r.get::<_, i64>(1)? - queued,
+            oldest_queued_ms: r.get(2)?,
+        })
+    })?)
+}
+
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
 
@@ -565,4 +593,30 @@ pub fn run_version(conn: &Connection, tenant: TenantId, run: RunId) -> Result<Ru
         version: hash,
         finished: finished && any,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn counting_waiting_jobs_reads_no_job_that_has_ended() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        crate::migrate(&mut conn).unwrap();
+        let plan: Vec<String> = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {WAITING_SQL}"))
+            .unwrap()
+            .query_map([], |r| r.get(3))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        let reads: Vec<_> = plan.iter().filter(|p| p.contains(" jobs ")).collect();
+        assert_eq!(reads.len(), 3, "{plan:?}");
+        for read in reads {
+            assert!(
+                read.contains("INDEX jobs_queued_since") || read.contains("INDEX jobs_waiting"),
+                "{plan:?}"
+            );
+        }
+    }
 }

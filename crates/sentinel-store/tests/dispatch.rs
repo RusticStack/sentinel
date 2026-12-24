@@ -1999,3 +1999,29 @@ jobs:
     assert_eq!(context.needs, vec![("build".to_owned(), Outcome::Passed)]);
     assert!(context.outputs.is_empty(), "{:?}", context.outputs);
 }
+
+#[test]
+fn waiting_jobs_are_counted_by_what_they_wait_for() {
+    let f = fixture();
+    let waiting = || f.store.read(sentinel_store::status::waiting).unwrap();
+    assert_eq!(
+        waiting(),
+        sentinel_store::status::Waiting {
+            queued: 0,
+            blocked: 0,
+            oldest_queued_ms: None,
+        }
+    );
+    run(&f, NEEDS, at(2_000));
+    run(&f, NEEDS, at(3_000));
+    run(&f, ONE_JOB, at(4_000));
+    let seen = waiting();
+    assert_eq!((seen.queued, seen.blocked), (3, 2));
+    assert_eq!(seen.oldest_queued_ms, Some(at(2_000).0));
+    // A held job waits for nothing.
+    let w = worker(&f, f.pool, ROOMY);
+    place(&f, w, f.pool, at(5_000)).unwrap();
+    let seen = waiting();
+    assert_eq!((seen.queued, seen.blocked), (2, 2));
+    assert_eq!(seen.oldest_queued_ms, Some(at(3_000).0));
+}
