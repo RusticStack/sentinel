@@ -259,12 +259,8 @@ fn recovery_removes_the_job_and_the_runner_container_of_a_dead_worker() {
         .arg(&runner)
         .arg("--label")
         .arg(format!("{}={worker}", podman::LABEL_WORKER))
-        .args([
-            IMAGE,
-            "sh",
-            "-c",
-            "trap 'exit 0' TERM; while sleep 1; do :; done",
-        ])
+        // Ignores `TERM`, as every first process of a container does until it has a handler for it.
+        .args([IMAGE, "sleep", "300"])
         .output()
         .unwrap();
     assert!(started.status.success(), "{started:?}");
