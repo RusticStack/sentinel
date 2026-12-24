@@ -1668,7 +1668,10 @@ fn upstream(error: sentinel_github::Error) -> ApiError {
         Github::Config(_) | Github::Callback(_) => {
             err(ErrorCode::Internal, "the migration write was built wrong")
         }
-        Github::Denied(_) | Github::Response(_) | Github::Transport(_) => err(
+        Github::Denied(_)
+        | Github::Response(_)
+        | Github::Transport(_)
+        | Github::RateLimited { .. } => err(
             ErrorCode::UpstreamFailed,
             "GitHub did not answer the migration write; retry shortly",
         ),

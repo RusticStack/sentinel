@@ -29,6 +29,20 @@ impl Swept {
             self.error = other.error;
         }
     }
+
+    /// Counts one row's own result, for a pass that chooses its rows as it goes.
+    pub(crate) fn count<T>(&mut self, outcome: Result<T>) -> Option<T> {
+        match outcome {
+            Ok(value) => {
+                self.done += 1;
+                Some(value)
+            }
+            Err(e) => {
+                self.fail(e);
+                None
+            }
+        }
+    }
 }
 
 /// Whether the error names the database rather than the row being handled.
@@ -77,17 +91,27 @@ pub(crate) fn each<R>(
 /// Decodes up to `limit` rows of `table`. A row whose content does not decode is counted in [`skipped`] and does not use up
 /// the limit, so damaged rows at the head of a queue cannot starve it. The query's first column is the row's key.
 pub(crate) fn decoded<T>(
-    mut rows: Rows<'_>,
+    rows: Rows<'_>,
     limit: usize,
     table: &'static str,
     mut decode: impl FnMut(&rusqlite::Row<'_>) -> Result<T>,
+) -> Result<Vec<T>> {
+    decoded_where(rows, limit, table, |row| decode(row).map(Some))
+}
+
+/// [`decoded`] for the rows `decode` accepts: one it answers `None` for is passed over and does not use up the limit either.
+pub(crate) fn decoded_where<T>(
+    mut rows: Rows<'_>,
+    limit: usize,
+    table: &'static str,
+    mut decode: impl FnMut(&rusqlite::Row<'_>) -> Result<Option<T>>,
 ) -> Result<Vec<T>> {
     let mut out = Vec::new();
     while out.len() < limit
         && let Some(row) = rows.next()?
     {
         match decode(row) {
-            Ok(value) => out.push(value),
+            Ok(value) => out.extend(value),
             Err(e) if e.is_row_specific() => skipped::note_blob(
                 table,
                 row.get_ref(0)?
@@ -100,4 +124,27 @@ pub(crate) fn decoded<T>(
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_damaged_and_a_refused_row_leave_the_place_to_the_rows_behind_them() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE q(k BLOB, v); INSERT INTO q VALUES (x'01', 'text'), (x'02', 2), (x'03', 3), (x'04', 4)",
+        )
+        .unwrap();
+        let mut stmt = conn.prepare("SELECT k, v FROM q ORDER BY k").unwrap();
+        let before = skipped::total();
+        let taken = decoded_where(stmt.query([]).unwrap(), 1, "q", |row| {
+            let value: i64 = row.get(1)?;
+            Ok((value != 2).then_some(value))
+        })
+        .unwrap();
+        assert_eq!(taken, [3]);
+        assert!(skipped::total() > before);
+    }
 }

@@ -95,18 +95,23 @@ fn suite_id(body: &Value) -> Option<i64> {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Refusal {
-    RateLimited { retry_after_ms: i64 },
+    /// `None` when GitHub named no time to wait.
+    RateLimited {
+        retry_after_ms: Option<i64>,
+    },
     Unauthorized,
-    Refused { reason: String },
-    Unavailable { reason: String },
+    Refused {
+        reason: String,
+    },
+    Unavailable {
+        reason: String,
+    },
 }
 
 impl std::fmt::Display for Refusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::RateLimited { retry_after_ms } => {
-                write!(f, "rate limited for {retry_after_ms} ms")
-            }
+            Self::RateLimited { .. } => f.write_str("rate limited"),
             Self::Unauthorized => f.write_str("token refused"),
             Self::Refused { reason } => write!(f, "refused: {reason}"),
             Self::Unavailable { reason } => write!(f, "unavailable: {reason}"),
@@ -345,18 +350,8 @@ pub fn repository_path(remote: &str) -> Option<(String, String)> {
 }
 
 fn github_refusal(reply: &crate::http::Reply) -> Refusal {
-    let now_ms = crate::now_ms();
-    let retry_after_ms = reply
-        .retry_after_s
-        .map(|s| s.clamp(1, 3600).saturating_mul(1000));
-    let reset_ms = reply
-        .rate_limit_reset_s
-        .map(|epoch| epoch.saturating_mul(1000).saturating_sub(now_ms).max(0));
-    match retry_after_ms.or(reset_ms) {
+    match reply.rate_limit() {
         Some(retry_after_ms) => Refusal::RateLimited { retry_after_ms },
-        None if reply.status == 429 => Refusal::RateLimited {
-            retry_after_ms: 60_000,
-        },
         None => Refusal::Refused {
             reason: "forbidden".into(),
         },

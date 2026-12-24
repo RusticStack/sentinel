@@ -12,6 +12,7 @@ use sentinel_store::{
     email::{self, Confirmation, Requested},
     local_auth::{self, Event, Login, Policy},
     registration::{self, Accepted, Admission, Applicant, Authority, Refusal, Terms},
+    reseal,
 };
 
 const PASSWORD: &[u8] = b"an acceptable member password";
@@ -471,6 +472,31 @@ fn a_queued_message_is_sealed_delivered_once_and_its_body_deleted() {
         .writer()
         .write(move |tx| email::delivered(tx, id, at(13)));
     assert!(matches!(again, Err(Error::Conflict)));
+}
+
+#[test]
+fn a_queued_message_is_sent_after_the_key_it_was_sealed_under_is_retired() {
+    let f = fixture();
+    let key = f.key();
+    email::set_delivery(&f.store, true, Some("https://ci.example.com"), at(1)).unwrap();
+    f.sign_up("queued@example.com", &f.admission(), Some(key));
+    let (path, backup) = (f.dir.path().join("master.key"), |name: &str| {
+        f.dir.path().join(name)
+    });
+    Key::rotate(&path, &backup("pre-rotate.key")).unwrap();
+    let key = f.key();
+    assert_eq!(f.store.read(reseal::key_ids).unwrap(), [1].into());
+    assert_eq!(f.store.read(|c| reseal::stale(c, &key)).unwrap(), 1);
+
+    let moved = reseal::reseal_all(&f.store, Arc::clone(&key)).unwrap();
+    assert_eq!((moved.examined, moved.resealed), (1, 1));
+    assert_eq!(f.store.read(|c| reseal::stale(c, &key)).unwrap(), 0);
+    Key::retire(&path, &backup("pre-retire.key")).unwrap();
+    let due = f.store.read(|c| email::due(c, at(10), 10)).unwrap();
+    let message = due[0]
+        .open(&f.key())
+        .expect("the retired key is not needed");
+    assert!(message.body().contains("/verify-email#token="));
 }
 
 #[test]

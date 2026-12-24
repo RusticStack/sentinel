@@ -134,15 +134,23 @@ pub fn drop_config(tx: &Transaction, repo: RepoId) -> Result<()> {
 }
 
 pub fn due(conn: &Connection, now: UnixMillis, limit: u16) -> Result<Vec<Config>> {
+    due_where(conn, now, usize::from(limit), |_, _| true)
+}
+
+/// Up to `limit` due configurations `take` accepts, the longest due first.
+pub fn due_where(
+    conn: &Connection,
+    now: UnixMillis,
+    limit: usize,
+    mut take: impl FnMut(TenantId, RepoId) -> bool,
+) -> Result<Vec<Config>> {
     let mut q = conn.prepare_cached(
         "SELECT repo_id,tenant_id,interval_ms,refs,next_poll_ms,failures,last_error,baseline_ms FROM poll_configs WHERE next_poll_ms<=?1 ORDER BY next_poll_ms",
     )?;
-    sweep::decoded(
-        q.query([now.0])?,
-        usize::from(limit),
-        "poll_configs",
-        config,
-    )
+    sweep::decoded_where(q.query([now.0])?, limit, "poll_configs", |row| {
+        let config = config(row)?;
+        Ok(take(config.tenant, config.repo).then_some(config))
+    })
 }
 
 pub fn of_repo(conn: &Connection, repo: RepoId) -> Result<Option<Config>> {

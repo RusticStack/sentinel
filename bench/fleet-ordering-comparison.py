@@ -7,7 +7,6 @@ was measured. The pre-ordering tree has no `PlacementOrder` implementation, so i
 absence rather than a fabricated zero.
 """
 import argparse
-import fcntl
 import json
 import os
 import random
@@ -21,6 +20,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import benchstamp  # noqa: E402
+import micro_contract  # noqa: E402
 
 SCHEMA = "sentinel-bench/fleet-ordering-comparison/1"
 RANKING_RE = re.compile(r"ranking_cost workers=(\d+) order=(\w+) per_round_ns=(\d+)")
@@ -120,13 +120,6 @@ def pressure():
     return out
 
 
-def take_lock(path):
-    fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC)
-    started = time.monotonic_ns()
-    fcntl.flock(fd, fcntl.LOCK_EX)
-    return fd, time.monotonic_ns() - started
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--base-tree", required=True)
@@ -134,7 +127,7 @@ def main():
     parser.add_argument("--out", required=True)
     parser.add_argument("--iterations", type=int, default=3)
     parser.add_argument("--seed", default=None)
-    parser.add_argument("--lock", default=os.environ.get("SENTINEL_VERIFY_LOCK", "/var/tmp/sentinel-verify-shared/lock"))
+    parser.add_argument("--lock", default=micro_contract.lock_path())
     args = parser.parse_args()
     if args.iterations <= 0:
         parser.error("--iterations must be positive")
@@ -146,7 +139,7 @@ def main():
     start_conditions = pressure()
     if start_conditions.get("cpu_pressure_avg60", 0) >= 5.0:
         raise SystemExit(f"the host is not quiet: {start_conditions}")
-    lock_fd, lock_waited_ns = take_lock(args.lock)
+    lock_fd, lock_waited_ns = micro_contract.take_lock(args.lock)
     try:
         stamps = {label: benchstamp.stamp(str(tree)) for label, tree in trees.items()}
         for label, tree in trees.items():
