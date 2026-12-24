@@ -545,7 +545,7 @@ fn a_push_resolves_through_the_policy_and_dispatches_with_exact_provenance() {
     let delivery = f.validate(accepted);
     assert_eq!(delivery.state, State::Ready);
     let (outcome, delivery) = f.resolve(accepted);
-    let Outcome::Dispatched { run } = outcome else {
+    let Outcome::Dispatched { run, .. } = outcome else {
         panic!("expected a dispatch, got {outcome:?}");
     };
     assert_eq!(delivery.state, State::Dispatched);
@@ -607,7 +607,7 @@ fn out_of_order_pushes_never_dispatch_behind_or_cancel_the_tip() {
     let tip = f.accept_push("push-d", REF, &c, &d);
     let _ = f.validate(tip);
     let (outcome, _) = f.resolve(tip);
-    let Outcome::Dispatched { run: tip_run } = outcome else {
+    let Outcome::Dispatched { run: tip_run, .. } = outcome else {
         panic!("the tip dispatches: {outcome:?}");
     };
     let stale = f.accept_push("push-b", REF, &a, &b);
@@ -681,7 +681,7 @@ pipelines:
     let delivery = f.accept_push("push-many", REF, &base, &head);
     let _ = f.validate(delivery);
     let (outcome, row) = f.resolve(delivery);
-    let Outcome::Dispatched { run: named_run } = outcome else {
+    let Outcome::Dispatched { run: named_run, .. } = outcome else {
         panic!("a push the document declares dispatches: {outcome:?}");
     };
     assert_eq!(row.state, State::Dispatched);
@@ -739,6 +739,51 @@ pipelines:
     assert_eq!(runs[0].0, named_run);
 }
 
+#[test]
+fn a_pipeline_that_cannot_run_does_not_stop_the_others_of_its_document() {
+    if !prerequisites() {
+        return;
+    }
+    let f = fixture();
+    let repo_git = Repo {
+        git: f.dir.path().join("repo"),
+    };
+    let named = |name: &str, image: &str| {
+        format!(
+            "  {name}:\n    on: [push]\n    jobs:\n      work:\n        image: {image}\n        steps: [{{ id: s, run: 'true' }}]\n"
+        )
+    };
+    let document = format!(
+        "schema: 1\npipelines:\n{}{}",
+        named("check", IMAGE),
+        named("release", "busybox:latest"),
+    );
+    let base = repo_git.rev("HEAD");
+    let head = repo_git.commit("partial", &[(".sentinel.yml", &document)]);
+    let delivery = f.accept_push("push-partial", REF, &base, &head);
+    let _ = f.validate(delivery);
+    let (outcome, row) = f.resolve(delivery);
+    let Outcome::Dispatched { run, refused } = outcome else {
+        panic!("the pipeline that can run does: {outcome:?}");
+    };
+    let refused = refused.expect("the other one is named");
+    assert!(
+        refused.starts_with("pipelines.release: jobs.work.image: "),
+        "{refused}"
+    );
+    assert_eq!(row.run, Some(run));
+    assert_eq!(row.reason.as_deref(), Some(intake::PIPELINES_REFUSED));
+    let ran: Vec<Option<String>> = f
+        .store
+        .read(|c| {
+            Ok(c.prepare("SELECT pipeline FROM runs")?
+                .query_map([], |r| r.get(0))?
+                .collect::<Result<_, _>>()?)
+        })
+        .unwrap();
+    assert_eq!(ran, [Some("check".to_owned())]);
+}
+
 /// A wildcard-admitted push is unprotected: anyone with push rights to any branch could produce it.
 #[test]
 fn a_push_is_protected_only_for_a_ref_the_binding_names_exactly() {
@@ -750,7 +795,7 @@ fn a_push_is_protected_only_for_a_ref_the_binding_names_exactly() {
     let accepted = f.accept_push("push-trust", REF, &f.commits[0], &f.commits[1]);
     let _ = f.validate(accepted);
     let (outcome, _) = f.resolve(accepted);
-    let Outcome::Dispatched { run } = outcome else {
+    let Outcome::Dispatched { run, .. } = outcome else {
         panic!("expected a dispatch, got {outcome:?}");
     };
     let repo = f.repo;
@@ -813,7 +858,7 @@ fn tags_are_peeled_to_their_commit_for_checkout() {
     let accepted = f.accept_push("tag-1", "refs/tags/v1", &"0".repeat(40), &f.tag_object);
     let _ = f.validate(accepted);
     let (outcome, _) = f.resolve(accepted);
-    let Outcome::Dispatched { run } = outcome else {
+    let Outcome::Dispatched { run, .. } = outcome else {
         panic!("expected a tag dispatch, got {outcome:?}");
     };
     let spec = f.spec_of(run);
@@ -850,6 +895,16 @@ fn missing_invalid_and_unpinned_sources_settle_explicitly() {
             ),
             "{id}: {outcome:?}"
         );
+        let detail = outcome.into_detail();
+        let expected = match reason {
+            "pipeline_invalid" => Some("on: required"),
+            "image_unpinned" => Some("jobs.build.image: "),
+            _ => None,
+        };
+        assert_eq!(detail.is_some(), expected.is_some(), "{id}: {detail:?}");
+        if let (Some(detail), Some(expected)) = (&detail, expected) {
+            assert!(detail.starts_with(expected), "{id}: {detail}");
+        }
         assert_eq!(row.state, State::Failed);
         assert_eq!(row.reason.as_deref(), Some(reason));
         let runs: i64 = f
@@ -1173,7 +1228,7 @@ fn a_same_repository_pull_request_dispatches_at_the_tested_merge() {
     let accepted = f.accept_pr("pr-1", GITHUB_REPO_ID, None);
     let _ = f.validate(accepted);
     let (outcome, _) = f.resolve_with(&resolver, accepted);
-    let Outcome::Dispatched { run } = outcome else {
+    let Outcome::Dispatched { run, .. } = outcome else {
         panic!("expected a pull-request dispatch, got {outcome:?}");
     };
     let spec = f.spec_of(run);
@@ -1310,7 +1365,7 @@ fn a_checks_requested_merge_group_dispatches_one_run_at_the_stated_commit() {
     let accepted = f.accept_merge_group("mg-1", "checks_requested", &head, &base);
     let _ = f.validate(accepted);
     let (outcome, row) = f.resolve_with(&resolver, accepted);
-    let Outcome::Dispatched { run } = outcome else {
+    let Outcome::Dispatched { run, .. } = outcome else {
         panic!("expected a merge-group dispatch, got {outcome:?}");
     };
     assert_eq!(
@@ -1424,13 +1479,13 @@ fn a_destroyed_merge_group_cancels_its_run_and_nothing_else() {
     let kept = f.accept_merge_group("mg-keep", "checks_requested", &other_head, &base);
     let _ = f.validate(kept);
     let (kept_outcome, _) = f.resolve_with(&resolver, kept);
-    let Outcome::Dispatched { run: kept_run } = kept_outcome else {
+    let Outcome::Dispatched { run: kept_run, .. } = kept_outcome else {
         panic!("{kept_outcome:?}");
     };
     let gone = f.accept_merge_group("mg-gone", "checks_requested", &head, &base);
     let _ = f.validate(gone);
     let (gone_outcome, _) = f.resolve_with(&resolver, gone);
-    let Outcome::Dispatched { run: gone_run } = gone_outcome else {
+    let Outcome::Dispatched { run: gone_run, .. } = gone_outcome else {
         panic!("{gone_outcome:?}");
     };
     // A delivery of the group still waiting when the destroy lands is closed with
@@ -1739,7 +1794,7 @@ fn a_polled_ref_observation_becomes_a_real_dispatch() {
     let delivery = f.validate(delivery.id);
     assert_eq!(delivery.state, State::Ready);
     let (outcome, delivery) = f.resolve(delivery.id);
-    let Outcome::Dispatched { run } = outcome else {
+    let Outcome::Dispatched { run, .. } = outcome else {
         panic!("expected a dispatch, got {outcome:?}");
     };
     assert_eq!(delivery.state, State::Dispatched);
@@ -1766,7 +1821,7 @@ fn a_dispatched_job_is_ready_from_its_creation_not_from_resolution_start() {
         .resolver
         .resolve(&delivery, UnixMillis(before.0 - 5_000))
         .unwrap();
-    let Outcome::Dispatched { run } = outcome else {
+    let Outcome::Dispatched { run, .. } = outcome else {
         panic!("expected a dispatch, got {outcome:?}");
     };
     let (queued, created): (i64, i64) = f
