@@ -103,6 +103,7 @@ impl SessionHandler for Scripted {
 struct ScriptedAdmission {
     answers: Mutex<Vec<Result<Option<Negotiated>, Rejection>>>,
     asked: AtomicUsize,
+    stated: Mutex<Vec<Capacity>>,
 }
 
 impl Admission for ScriptedAdmission {
@@ -113,8 +114,9 @@ impl Admission for ScriptedAdmission {
         _: &str,
         hello: &Hello,
         _: Option<&Secret>,
-        _: Capacity,
+        capacity: Capacity,
     ) -> Result<Admitted, Rejection> {
+        self.stated.lock().unwrap().push(capacity);
         self.asked.fetch_add(1, Ordering::SeqCst);
         let next = {
             let mut answers = self.answers.lock().unwrap();
@@ -211,14 +213,39 @@ fn stand_in(
     (addr, fingerprint, bulk_ended)
 }
 
+fn config(
+    controller: std::net::SocketAddr,
+    server: sentinel_auth::secret::Digest,
+    name: &str,
+) -> worker::Config {
+    worker::Config {
+        controller,
+        server,
+        also_pinned: Vec::new(),
+        worker: WorkerId::new(),
+        name: name.into(),
+        hello: hello(6),
+        capacity: capacity(),
+        profile: Profile::default(),
+        transport: session::TransportStats::default(),
+        remote_cache: false,
+    }
+}
+
 #[test]
-fn an_unavailable_refusal_is_retried_and_the_worker_connects() {
+fn a_refusal_that_can_pass_is_retried_and_the_worker_connects() {
     let admission = Arc::new(ScriptedAdmission {
         answers: Mutex::new(vec![
             Err(Rejection::Unavailable),
-            Err(Rejection::Unavailable),
+            Err(Rejection::UnsupportedVersion {
+                supported_min: 1,
+                supported_max: 5,
+                upgrade_worker: false,
+            }),
+            Err(Rejection::MissingCapabilities(1)),
         ]),
         asked: AtomicUsize::new(0),
+        stated: Mutex::default(),
     });
     let (addr, fingerprint, _) = stand_in(
         Arc::clone(&admission),
@@ -228,21 +255,9 @@ fn an_unavailable_refusal_is_retried_and_the_worker_connects() {
     let handle = Arc::new(worker::Handle::new());
     let events = Arc::new(Mutex::new(Vec::<String>::new()));
     let (grip, log) = (Arc::clone(&handle), Arc::clone(&events));
-    let config = worker::Config {
-        controller: addr,
-        server: fingerprint,
-        also_pinned: Vec::new(),
-        worker: WorkerId::new(),
-        name: "retrying".into(),
-        hello: hello(6),
-        capacity: capacity(),
-        profile: Profile::default(),
-        transport: session::TransportStats::default(),
-        remote_cache: false,
-    };
     let running = thread::spawn(move || {
         worker::run(
-            config,
+            config(addr, fingerprint, "retrying"),
             Identity::generate("worker").unwrap(),
             None,
             &Quiet::default(),
@@ -251,7 +266,7 @@ fn an_unavailable_refusal_is_retried_and_the_worker_connects() {
         )
     });
     eventually(
-        "a session after two refusals",
+        "a session after three refusals",
         Duration::from_secs(20),
         || {
             events
@@ -261,49 +276,121 @@ fn an_unavailable_refusal_is_retried_and_the_worker_connects() {
                 .any(|e| e.starts_with("Connected"))
         },
     );
-    assert_eq!(admission.asked.load(Ordering::SeqCst), 3);
+    assert_eq!(admission.asked.load(Ordering::SeqCst), 4);
     let seen = events.lock().unwrap().clone();
     assert_eq!(
-        seen.iter().filter(|e| e.contains("Unavailable")).count(),
-        2,
+        seen.iter().filter(|e| e.contains("Rejected")).count(),
+        3,
         "{seen:?}"
     );
-    assert_eq!(seen.iter().filter(|e| e.starts_with("Backoff")).count(), 2);
+    assert_eq!(seen.iter().filter(|e| e.starts_with("Backoff")).count(), 3);
     handle.stop();
     assert!(running.join().unwrap().is_ok());
+}
 
+#[test]
+fn a_refusal_the_operator_has_to_resolve_is_returned_at_once() {
+    for refusal in [
+        Rejection::NotEnrolled,
+        Rejection::Enrollment,
+        Rejection::Identity,
+        Rejection::Revoked,
+    ] {
+        let expected = format!("{refusal:?}");
+        let (addr, fingerprint, _) = stand_in(
+            Arc::new(ScriptedAdmission {
+                answers: Mutex::new(vec![Err(refusal)]),
+                asked: AtomicUsize::new(0),
+                stated: Mutex::default(),
+            }),
+            Arc::new(Scripted::default()),
+            Arc::new(AtomicBool::new(true)),
+        );
+        let outcome = worker::run(
+            config(addr, fingerprint, "final"),
+            Identity::generate("worker").unwrap(),
+            None,
+            &Quiet::default(),
+            &worker::Handle::new(),
+            &|_| {},
+        );
+        assert!(
+            matches!(&outcome, Err(Error::Rejected(why)) if format!("{why:?}") == expected),
+            "{expected}: {outcome:?}"
+        );
+    }
+}
+
+/// A worker that cannot run anything yet: `offered` is only the second line, because a controller that is told the
+/// full capacity keeps placing jobs here for the worker to give back.
+#[derive(Default)]
+struct Preparing {
+    ready: AtomicBool,
+    quiet: Quiet,
+}
+
+impl Executor for Preparing {
+    fn ready(&self) -> bool {
+        self.ready.load(Ordering::SeqCst)
+    }
+    fn offered(&self, offer: &Offer) -> bool {
+        self.quiet.offered(offer)
+    }
+    fn stop(&self, _: AttemptId) {}
+    fn cancel(&self, _: AttemptId) {}
+    fn held(&self) -> Vec<AttemptId> {
+        Vec::new()
+    }
+    fn renewed(&self, _: UnixMillis) {}
+    fn attached(&self, _: Reporter) {}
+    fn detached(&self) {}
+    fn spec(&self, _: AttemptId, _: JobContext, _: Vec<u8>) {}
+    fn no_spec(&self, _: AttemptId) {}
+    fn log_acked(&self, _: AttemptId, _: u64) {}
+    fn log_refused(&self, _: AttemptId) {}
+}
+
+#[test]
+fn a_worker_states_no_capacity_until_it_can_run_and_then_all_of_it() {
     let admission = Arc::new(ScriptedAdmission {
-        answers: Mutex::new(vec![Err(Rejection::NotEnrolled)]),
+        answers: Mutex::default(),
         asked: AtomicUsize::new(0),
+        stated: Mutex::default(),
     });
     let (addr, fingerprint, _) = stand_in(
-        admission,
+        Arc::clone(&admission),
         Arc::new(Scripted::default()),
         Arc::new(AtomicBool::new(true)),
     );
-    let outcome = worker::run(
-        worker::Config {
-            controller: addr,
-            server: fingerprint,
-            also_pinned: Vec::new(),
-            worker: WorkerId::new(),
-            name: "final".into(),
-            hello: hello(6),
-            capacity: capacity(),
-            profile: Profile::default(),
-            transport: session::TransportStats::default(),
-            remote_cache: false,
-        },
-        Identity::generate("worker").unwrap(),
-        None,
-        &Quiet::default(),
-        &worker::Handle::new(),
-        &|_| {},
+    let handle = Arc::new(worker::Handle::new());
+    let executor = Arc::new(Preparing::default());
+    let (grip, runner) = (Arc::clone(&handle), Arc::clone(&executor));
+    let running = thread::spawn(move || {
+        worker::run(
+            config(addr, fingerprint, "preparing"),
+            Identity::generate("worker").unwrap(),
+            None,
+            &*runner,
+            &grip,
+            &|_| {},
+        )
+    });
+    eventually("the first session", Duration::from_secs(20), || {
+        !admission.stated.lock().unwrap().is_empty()
+    });
+    assert_eq!(
+        *admission.stated.lock().unwrap(),
+        [Capacity::default()],
+        "a worker that cannot run stated capacity"
     );
-    assert!(matches!(
-        outcome,
-        Err(Error::Rejected(Rejection::NotEnrolled))
-    ));
+    executor.ready.store(true, Ordering::SeqCst);
+    eventually(
+        "a session with the capacity",
+        Duration::from_secs(20),
+        || *admission.stated.lock().unwrap() == [Capacity::default(), capacity()],
+    );
+    handle.stop();
+    assert!(running.join().unwrap().is_ok());
 }
 
 #[test]
@@ -317,6 +404,7 @@ fn a_welcome_outside_the_hellos_range_is_refused() {
         Arc::new(ScriptedAdmission {
             answers: Mutex::new(vec![Ok(Some(forced))]),
             asked: AtomicUsize::new(0),
+            stated: Mutex::default(),
         }),
         Arc::new(Scripted::default()),
         Arc::new(AtomicBool::new(true)),
@@ -344,6 +432,7 @@ fn a_transient_log_fault_closes_the_connection_instead_of_refusing() {
         Arc::new(ScriptedAdmission {
             answers: Mutex::new(Vec::new()),
             asked: AtomicUsize::new(0),
+            stated: Mutex::default(),
         }),
         Arc::clone(&handler),
         Arc::new(AtomicBool::new(true)),
@@ -392,6 +481,7 @@ fn an_idle_bulk_connection_lives_as_long_as_its_session() {
         Arc::new(ScriptedAdmission {
             answers: Mutex::new(Vec::new()),
             asked: AtomicUsize::new(0),
+            stated: Mutex::default(),
         }),
         Arc::new(Scripted::default()),
         Arc::clone(&alive),
@@ -740,6 +830,7 @@ fn deferred_log_frames_are_acknowledged_only_after_a_sync() {
         Arc::new(ScriptedAdmission {
             answers: Mutex::new(Vec::new()),
             asked: AtomicUsize::new(0),
+            stated: Mutex::default(),
         }),
         Arc::clone(&handler),
         Arc::new(AtomicBool::new(true)),
@@ -803,6 +894,7 @@ fn a_failed_log_sync_closes_the_connection_without_an_acknowledgement() {
         Arc::new(ScriptedAdmission {
             answers: Mutex::new(Vec::new()),
             asked: AtomicUsize::new(0),
+            stated: Mutex::default(),
         }),
         Arc::clone(&handler),
         Arc::new(AtomicBool::new(true)),
