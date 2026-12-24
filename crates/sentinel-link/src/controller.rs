@@ -389,13 +389,15 @@ struct Planned {
 enum Captured {
     /// Offered, body not arrived yet.
     Pending,
-    /// The tenant already held these bytes: no body travelled and nothing was staged.
+    /// The tenant already held these bytes: no body travelled and nothing was staged. A lease keeps the object
+    /// from being reclaimed until the publication ends.
     Held,
     /// Staged here from the body the worker sent.
     Sent(objects::Staged),
 }
 
 struct InFlight {
+    grant: u64,
     tenant: TenantId,
     run: RunId,
     job: sentinel_core::JobId,
@@ -410,8 +412,6 @@ struct InFlight {
     sending: usize,
     last_path: String,
     file: Option<OpenFile>,
-    /// The offered entries the tenant already holds, accumulated across batches: the worker is answered once.
-    held: Vec<u32>,
     /// The offer's last batch has been seen; a later batch is refused rather than merged into a settled answer.
     offer_closed: bool,
     settled: bool,
@@ -435,17 +435,20 @@ type Publication = Arc<Mutex<InFlight>>;
 mod publications {
     use std::{
         collections::{HashMap, hash_map::Entry},
-        sync::{Mutex, MutexGuard},
+        sync::{Arc, Mutex, MutexGuard},
     };
 
     use sentinel_core::{AttemptId, RunId};
 
-    use super::Publication;
+    use super::{InFlight, Publication};
 
     #[derive(Default)]
     struct State {
-        in_flight: HashMap<AttemptId, Publication>,
+        in_flight: HashMap<AttemptId, (u64, Publication)>,
         runs: HashMap<RunId, u64>,
+        /// The last grant given out: no two publications share one, so a frame or a connection that outlived its
+        /// publication cannot touch the attempt's next.
+        grants: u64,
     }
 
     #[derive(Default)]
@@ -456,12 +459,30 @@ mod publications {
             self.0.lock().unwrap_or_else(|p| p.into_inner())
         }
 
-        pub(super) fn get(&self, attempt: AttemptId) -> Option<Publication> {
-            self.state().in_flight.get(&attempt).cloned()
+        pub(super) fn get(&self, attempt: AttemptId, grant: u64) -> Option<Publication> {
+            let state = self.state();
+            let (current, publication) = state.in_flight.get(&attempt)?;
+            (*current == grant).then(|| Arc::clone(publication))
         }
 
-        pub(super) fn open(&self, attempt: AttemptId, publication: Publication) {
-            self.state().in_flight.insert(attempt, publication);
+        /// Whatever the attempt is publishing now.
+        pub(super) fn current(&self, attempt: AttemptId) -> Option<Publication> {
+            let state = self.state();
+            state.in_flight.get(&attempt).map(|(_, p)| Arc::clone(p))
+        }
+
+        pub(super) fn open(&self, attempt: AttemptId, publication: InFlight) -> u64 {
+            let mut state = self.state();
+            state.grants += 1;
+            let grant = state.grants;
+            let publication = InFlight {
+                grant,
+                ..publication
+            };
+            state
+                .in_flight
+                .insert(attempt, (grant, Arc::new(Mutex::new(publication))));
+            grant
         }
 
         /// What the publications in flight hold of the run's budget.
@@ -485,9 +506,13 @@ mod publications {
             fits
         }
 
-        pub(super) fn close(&self, attempt: AttemptId, run: RunId, charged: u64) {
+        pub(super) fn close(&self, attempt: AttemptId, grant: u64, run: RunId, charged: u64) {
             let mut state = self.state();
-            state.in_flight.remove(&attempt);
+            if let Entry::Occupied(open) = state.in_flight.entry(attempt)
+                && open.get().0 == grant
+            {
+                open.remove();
+            }
             if let Entry::Occupied(mut held) = state.runs.entry(run) {
                 *held.get_mut() = held.get().saturating_sub(charged);
                 if *held.get() == 0 {
@@ -2676,26 +2701,27 @@ impl Inner {
             return;
         }
         f.settled = true;
-        self.publications.close(attempt, f.run, f.accounted);
+        self.publications
+            .close(attempt, f.grant, f.run, f.accounted);
     }
 
     /// An attempt that ends or lapses takes its in-flight publication with it. A worker that dies mid-upload never
     /// sends the `ArtifactEnd` that would have settled it, so the staging file, its space charge and the run budget
     /// it held have to go with the attempt: they are nobody's artifact once it is over.
     fn cancel_publication(&self, attempt: AttemptId) {
-        let Some(publication) = self.publications.get(attempt) else {
-            return;
-        };
+        if let Some(publication) = self.publications.current(attempt) {
+            self.cancel(attempt, &publication);
+        }
+    }
+
+    fn cancel(&self, attempt: AttemptId, publication: &Publication) {
         let mut guard = publication.lock().unwrap_or_else(|p| p.into_inner());
         let f = &mut *guard;
         if f.settled {
             return;
         }
         self.settle(attempt, f);
-        f.file = None;
-        let done = std::mem::take(&mut f.done);
-        drop(guard);
-        self.discard(done);
+        self.discard(attempt, f);
     }
 
     fn artifact_fail(
@@ -2711,8 +2737,7 @@ impl Inner {
         if code != ArtifactCode::Stale {
             self.record_artifact(f, attempt, artifacts::State::Failed, None);
         }
-        f.file = None;
-        self.discard(std::mem::take(&mut f.done));
+        self.discard(attempt, f);
         code
     }
 
@@ -2800,20 +2825,72 @@ impl Inner {
         });
     }
 
-    fn discard(&self, done: Vec<Planned>) {
-        if done.is_empty() {
+    /// The offered entries whose bytes the tenant already holds, each leased to this publication: the worker sends no
+    /// body for them, so nothing may reclaim them before the manifest that references them is written.
+    fn lease_held(&self, f: &InFlight, attempt: AttemptId) -> sentinel_store::Result<Vec<u32>> {
+        let tenant = f.tenant;
+        let found = self.store.read(|c| {
+            let mut found = Vec::new();
+            for (index, planned) in f.done.iter().enumerate() {
+                if let Some(digest) = planned.digest
+                    && Objects::holds(c, tenant, digest, planned.len)?
+                {
+                    found.push((index as u32, digest, planned.len));
+                }
+            }
+            Ok(found)
+        })?;
+        if found.is_empty() {
+            return Ok(Vec::new());
+        }
+        let objects = Arc::clone(&self.objects);
+        let holder = lease_holder(attempt, f.grant);
+        self.write_store(move |tx| {
+            let now = UnixMillis::now();
+            let mut leased = Vec::with_capacity(found.len());
+            for (index, digest, len) in found {
+                if Objects::holds(tx, tenant, digest, len)? {
+                    objects.lease(tx, tenant, digest, &holder, HELD_LEASE_MS, now)?;
+                    leased.push(index);
+                }
+            }
+            Ok(leased)
+        })
+    }
+
+    /// Gives back what a settled publication holds in the store: its stages, and the leases on what the tenant
+    /// already had.
+    fn discard(&self, attempt: AttemptId, f: &mut InFlight) {
+        f.file = None;
+        let done = std::mem::take(&mut f.done);
+        if done.iter().all(|p| matches!(p.body, Captured::Pending)) {
             return;
         }
         let objects = Arc::clone(&self.objects);
+        let (tenant, holder) = (f.tenant, lease_holder(attempt, f.grant));
         let _ = self.write(move |tx| {
             for planned in done {
-                if let Captured::Sent(staged) = planned.body {
-                    objects.discard(tx, staged)?;
+                match planned.body {
+                    Captured::Sent(staged) => {
+                        objects.discard(tx, staged)?;
+                    }
+                    Captured::Held => {
+                        let digest = planned.digest.expect("a held entry was offered");
+                        objects.release_lease(tx, tenant, digest, &holder)?;
+                    }
+                    Captured::Pending => {}
                 }
             }
             Ok(())
         });
     }
+}
+
+/// How long a held object outlives a controller that died with the publication; a live one releases it sooner.
+const HELD_LEASE_MS: i64 = 24 * 3_600_000;
+
+fn lease_holder(attempt: AttemptId, grant: u64) -> String {
+    format!("artifact:{attempt}:{grant}")
 }
 
 fn spec_backoff(try_no: u32, attempt: AttemptId) -> Duration {
@@ -3580,18 +3657,19 @@ impl SessionHandler for Inner {
         let Some(decl) = declared else {
             return Verdict(ArtifactCode::NotDeclared);
         };
-        if self.publications.get(attempt).is_some() {
-            return Verdict(ArtifactCode::Invalid);
-        }
+        // One at a time per attempt: a worker that begins the next has given up on the one before it, which it may
+        // have lost with a connection this side has not yet seen end.
+        self.cancel_publication(attempt);
         if committed.saturating_add(self.publications.charged(run)) >= deployment.run_artifact_bytes
             || repo_full
             || self.objects.admission().is_some_and(|a| !a.is_open())
         {
             return Verdict(ArtifactCode::TooLarge);
         }
-        self.publications.open(
+        ArtifactReply::Grant(self.publications.open(
             attempt,
-            Arc::new(Mutex::new(InFlight {
+            InFlight {
+                grant: 0,
                 tenant,
                 run,
                 job,
@@ -3601,27 +3679,32 @@ impl SessionHandler for Inner {
                 done: Vec::new(),
                 accounted: 0,
                 offered_bytes: 0,
-                held: Vec::new(),
                 sending: 0,
                 last_path: String::new(),
                 file: None,
                 offer_closed: false,
                 settled: false,
-            })),
-        );
-        ArtifactReply::Grant
+            },
+        ))
+    }
+
+    fn artifact_dropped(&self, _worker: WorkerId, attempt: AttemptId, grant: u64) {
+        if let Some(publication) = self.publications.get(attempt, grant) {
+            self.cancel(attempt, &publication);
+        }
     }
 
     fn artifact_offer(
         &self,
         _worker: WorkerId,
         attempt: AttemptId,
+        grant: u64,
         name: &str,
         entries: &[session::Offered],
         last: bool,
     ) -> session::ArtifactOfferReply {
         use session::ArtifactOfferReply::{Held, Verdict};
-        let Some(publication) = self.publications.get(attempt) else {
+        let Some(publication) = self.publications.get(attempt, grant) else {
             return Verdict(ArtifactCode::Stale);
         };
         let mut guard = publication.lock().unwrap_or_else(|p| p.into_inner());
@@ -3643,51 +3726,34 @@ impl SessionHandler for Inner {
         if offered > MAX_ARTIFACT_BYTES {
             return Verdict(self.artifact_fail(f, attempt, ArtifactCode::TooLarge));
         }
-        // Tenant-scoped on purpose: another tenant's copy of these bytes is not this artifact's, so its body
-        // travels and the answer says nothing about it.
-        let tenant = f.tenant;
-        let held = self.store.read(|c| {
-            let mut held = Vec::new();
-            for (index, entry) in entries.iter().enumerate() {
-                let digest = objects::Digest::from_bytes(entry.digest);
-                if objects::Objects::holds(c, tenant, digest, entry.len)? {
-                    held.push(index as u32);
-                }
-            }
-            Ok(held)
-        });
-        let Ok(held) = held else {
-            return Verdict(self.artifact_fail(f, attempt, ArtifactCode::Store));
-        };
-        let base = f.done.len() as u32;
-        let missing: u64 = entries
-            .iter()
-            .enumerate()
-            .filter(|(index, _)| held.binary_search(&(*index as u32)).is_err())
-            .map(|(_, entry)| entry.len)
-            .sum();
-        for (index, entry) in entries.iter().enumerate() {
-            let body = if held.binary_search(&(index as u32)).is_ok() {
-                Captured::Held
-            } else {
-                Captured::Pending
-            };
-            f.done.push(Planned {
-                path: entry.path.clone(),
-                mode: entry.mode & crate::session::ARTIFACT_MODE_BITS,
-                len: entry.len,
-                digest: Some(objects::Digest::from_bytes(entry.digest)),
-                body,
-            });
+        f.done.extend(entries.iter().map(|entry| Planned {
+            path: entry.path.clone(),
+            mode: entry.mode & crate::session::ARTIFACT_MODE_BITS,
+            len: entry.len,
+            digest: Some(objects::Digest::from_bytes(entry.digest)),
+            body: Captured::Pending,
+        }));
+        if let Some(entry) = entries.last() {
+            f.last_path.clone_from(&entry.path);
         }
-        f.last_path = entries.last().map(|e| e.path.clone()).unwrap_or_default();
         f.offered_bytes = offered;
-        f.held.extend(held.iter().map(|index| base + index));
         if !last {
             return Held(Vec::new());
         }
         f.offer_closed = true;
+        let Ok(held) = self.lease_held(f, attempt) else {
+            return Verdict(self.artifact_fail(f, attempt, ArtifactCode::Store));
+        };
+        for index in &held {
+            f.done[*index as usize].body = Captured::Held;
+        }
         f.next_pending();
+        let missing: u64 = f
+            .done
+            .iter()
+            .filter(|p| matches!(p.body, Captured::Pending))
+            .map(|p| p.len)
+            .sum();
         // The run budget is the artifact's logical size; only the bytes that will actually be staged need room.
         let fits = missing == 0
             || self
@@ -3708,18 +3774,19 @@ impl SessionHandler for Inner {
             return Verdict(self.artifact_fail(f, attempt, ArtifactCode::TooLarge));
         }
         f.accounted += charged;
-        Held(std::mem::take(&mut f.held))
+        Held(held)
     }
 
     fn artifact_file(
         &self,
         _worker: WorkerId,
         attempt: AttemptId,
+        grant: u64,
         path: &str,
         len: u64,
         mode: u32,
     ) -> Option<ArtifactCode> {
-        let Some(publication) = self.publications.get(attempt) else {
+        let Some(publication) = self.publications.get(attempt, grant) else {
             return Some(ArtifactCode::Stale);
         };
         let mut guard = publication.lock().unwrap_or_else(|p| p.into_inner());
@@ -3804,10 +3871,11 @@ impl SessionHandler for Inner {
         &self,
         _worker: WorkerId,
         attempt: AttemptId,
+        grant: u64,
         seq: u32,
         bytes: &[u8],
     ) -> Option<ArtifactCode> {
-        let Some(publication) = self.publications.get(attempt) else {
+        let Some(publication) = self.publications.get(attempt, grant) else {
             return Some(ArtifactCode::Stale);
         };
         let mut guard = publication.lock().unwrap_or_else(|p| p.into_inner());
@@ -3852,8 +3920,14 @@ impl SessionHandler for Inner {
         None
     }
 
-    fn artifact_end(&self, worker: WorkerId, attempt: AttemptId, name: &str) -> ArtifactCode {
-        let Some(publication) = self.publications.get(attempt) else {
+    fn artifact_end(
+        &self,
+        worker: WorkerId,
+        attempt: AttemptId,
+        grant: u64,
+        name: &str,
+    ) -> ArtifactCode {
+        let Some(publication) = self.publications.get(attempt, grant) else {
             return ArtifactCode::Stale;
         };
         // Checked once, at the commit, rather than on every chunk: an upload may begin within its attempt's lease
@@ -3876,6 +3950,7 @@ impl SessionHandler for Inner {
             return self.artifact_fail(f, attempt, ArtifactCode::Invalid);
         }
         self.settle(attempt, f);
+        let holder = lease_holder(attempt, f.grant);
         let done = std::mem::take(&mut f.done);
         let (tenant, run, job, retain_secs) = (f.tenant, f.run, f.job, f.retain_secs);
         let class = f.class.clone();
@@ -3901,13 +3976,14 @@ impl SessionHandler for Inner {
                 .0
                 .saturating_add(retain_secs.saturating_mul(1000) as i64),
         );
-        let staged: Vec<objects::Staged> = done
-            .into_iter()
-            .filter_map(|planned| match planned.body {
-                Captured::Sent(staged) => Some(staged),
-                _ => None,
-            })
-            .collect();
+        let mut staged: Vec<objects::Staged> = Vec::new();
+        let mut leased: Vec<objects::Digest> = Vec::new();
+        for planned in done {
+            match planned.body {
+                Captured::Sent(stage) => staged.push(stage),
+                _ => leased.extend(planned.digest),
+            }
+        }
         let objects = Arc::clone(&self.objects);
         let bytes = entries.iter().map(|e| e.len).sum::<u64>();
         let count = entries.len() as u64;
@@ -3924,6 +4000,9 @@ impl SessionHandler for Inner {
         }
         // One transaction: a crash mid-commit leaves only adoptable orphans; the stages stay pinned until it ends.
         self.write(move |tx| {
+            for digest in &leased {
+                objects.release_lease(tx, tenant, *digest, &holder)?;
+            }
             // The repository quota binds at commit, not only when the artifact begins: the
             // begin check cannot know the size, and the single writer makes this one exact.
             let standing = retention::standing(tx, &deployment, tenant)?;
@@ -4009,9 +4088,11 @@ impl SessionHandler for Inner {
         &self,
         worker: WorkerId,
         attempt: AttemptId,
+        grant: Option<u64>,
         name: &str,
         reason: u8,
     ) -> ArtifactCode {
+        let publication = grant.and_then(|grant| self.publications.get(attempt, grant));
         let outcome = if reason == 0 {
             artifacts::State::Absent
         } else {
@@ -4020,20 +4101,19 @@ impl SessionHandler for Inner {
         // A row is a row: an attempt released since its publication began records neither an absent nor a failed
         // artifact, and what it staged is discarded.
         if !self.holds(worker, attempt) {
-            if let Some(publication) = self.publications.get(attempt) {
+            if let Some(publication) = publication {
                 let mut guard = publication.lock().unwrap_or_else(|p| p.into_inner());
                 return self.artifact_fail(&mut guard, attempt, ArtifactCode::Stale);
             }
             return ArtifactCode::Stale;
         }
-        if let Some(publication) = self.publications.get(attempt) {
+        if let Some(publication) = publication {
             let mut guard = publication.lock().unwrap_or_else(|p| p.into_inner());
             let f = &mut *guard;
             if !f.settled {
                 self.settle(attempt, f);
                 self.record_artifact(f, attempt, outcome, None);
-                f.file = None;
-                self.discard(std::mem::take(&mut f.done));
+                self.discard(attempt, f);
                 return if reason == 0 {
                     ArtifactCode::Absent
                 } else {
@@ -4214,7 +4294,8 @@ impl SessionHandler for Inner {
                 staging: Some(staging),
             },
         );
-        ArtifactReply::Grant
+        // A lease publishes one at a time, so the lease itself names the publication.
+        ArtifactReply::Grant(0)
     }
 
     fn runner_artifact_data(

@@ -1598,6 +1598,253 @@ fn an_offer_past_the_run_budget_is_refused_and_the_controller_keeps_placing_work
     p.process.stop().unwrap();
 }
 
+fn verdicts_of(recorder: &Recorder, name: &str) -> Vec<session::ArtifactCode> {
+    recorder
+        .artifact_verdicts
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|v| v.1 == name)
+        .map(|v| v.2)
+        .collect()
+}
+
+/// Publishes `cov` in one file of 8 bytes and waits for it to be stored.
+fn publish_cov(recorder: &Recorder, reporter: &session::Reporter, attempt: AttemptId) {
+    reporter.artifact_begin(attempt, "cov").unwrap();
+    eventually("the next artifact's grant", || {
+        granted(recorder, attempt, "cov")
+    });
+    reporter
+        .artifact_file(attempt, "coverage/c.txt", 8, 0o644)
+        .unwrap();
+    reporter.artifact_data(attempt, 0, b"12345678").unwrap();
+    reporter.artifact_end(attempt, "cov").unwrap();
+    eventually("the next artifact stored", || {
+        verdict_seen(recorder, attempt, "cov", session::ArtifactCode::Stored)
+    });
+}
+
+/// The worker learns of a refusal only after it has sent more: those frames belong to nobody, and must neither end
+/// the session nor be answered a second time.
+#[test]
+fn frames_behind_a_refused_artifact_are_dropped() {
+    let d = deployment();
+    d.objects.set_deployment(limits(8));
+    let (process, recorder, reporter, attempt, _) = artifact_attempt(&d);
+    reporter.artifact_begin(attempt, "dist").unwrap();
+    eventually("grant", || granted(&recorder, attempt, "dist"));
+    reporter
+        .artifact_file(attempt, "out/a.txt", 9, 0o644)
+        .unwrap();
+    reporter.artifact_data(attempt, 0, b"123456789").unwrap();
+    reporter
+        .artifact_file(attempt, "out/b.txt", 1, 0o644)
+        .unwrap();
+    reporter.artifact_data(attempt, 0, b"1").unwrap();
+    reporter.artifact_end(attempt, "dist").unwrap();
+
+    publish_cov(&recorder, &reporter, attempt);
+    assert_eq!(
+        verdicts_of(&recorder, "dist"),
+        [session::ArtifactCode::TooLarge]
+    );
+    assert_eq!(
+        d.controller().stats().sessions_ended.load(Ordering::SeqCst),
+        0
+    );
+    process.stop().unwrap();
+}
+
+/// A session lost mid-upload takes the upload with it: the attempt, still held after the reconnect, publishes its
+/// next artifact, against the whole budget.
+#[test]
+fn an_attempt_publishes_again_after_its_session_was_lost_mid_upload() {
+    let d = deployment();
+    d.objects.set_deployment(limits(8));
+    let (process, recorder, reporter, attempt, _) = artifact_attempt(&d);
+    reporter.artifact_begin(attempt, "dist").unwrap();
+    eventually("grant", || granted(&recorder, attempt, "dist"));
+    reporter
+        .artifact_file(attempt, "out/a.txt", 8, 0o644)
+        .unwrap();
+    reporter.artifact_data(attempt, 0, b"1234").unwrap();
+
+    let worker = d.controller().connected()[0];
+    assert!(d.controller().handle().disconnect(worker));
+    process.wait_for("Connected", 2);
+    eventually("the new session's reporter", || {
+        recorder.reporter.lock().unwrap().is_some()
+    });
+    let reporter = recorder.reporter.lock().unwrap().clone().unwrap();
+    publish_cov(&recorder, &reporter, attempt);
+    process.stop().unwrap();
+}
+
+struct StopOnDrop<'a>(&'a std::sync::atomic::AtomicBool);
+
+impl Drop for StopOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+#[test]
+fn an_artifact_ends_with_its_bulk_connection_and_the_session_goes_on() {
+    let d = deployment();
+    d.objects.set_deployment(limits(8));
+    let secret = d.enrollment(60_000);
+    let mut link = session::connect(
+        d.controller().local_addr(),
+        tls::client_config(
+            Identity::generate("w").unwrap(),
+            d.controller().fingerprint(),
+        )
+        .unwrap(),
+        WorkerId::new(),
+        "w",
+        Hello {
+            protocol_max: ProtocolVersion(12),
+            ..hello()
+        },
+        Some(&secret),
+        CAPACITY,
+    )
+    .unwrap();
+    link.send_profile(&sentinel_protocol::negotiate::Profile {
+        disk_bytes: 64 << 30,
+        ..Default::default()
+    })
+    .unwrap();
+    let mut bulk = link.bulk_dialer().unwrap().open().unwrap();
+    let carrier = bulk.sender();
+    let (recorder, offers) = Recorder::new();
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    thread::scope(|scope| {
+        // A failed assertion ends both loops too, or the scope would wait for them for good.
+        let _stop = StopOnDrop(&stop);
+        let control = scope.spawn(|| link.run(&*recorder, || stop.load(Ordering::SeqCst)));
+        let bulk = scope.spawn(|| bulk.run(&*recorder, || stop.load(Ordering::SeqCst)));
+        d.run(ARTIFACT_PIPELINE);
+        let attempt = offers
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap()
+            .0
+            .attempt;
+        eventually("acknowledgement", || {
+            d.controller().stats().acknowledged.load(Ordering::SeqCst) == 1
+        });
+        let reporter = recorder.reporter.lock().unwrap().clone().unwrap();
+        reporter.artifact_begin(attempt, "dist").unwrap();
+        eventually("grant", || granted(&recorder, attempt, "dist"));
+        reporter
+            .artifact_file(attempt, "out/a.txt", 8, 0o644)
+            .unwrap();
+        reporter.artifact_data(attempt, 0, b"1234").unwrap();
+
+        carrier.close();
+        assert!(bulk.join().unwrap().is_err());
+        assert_eq!(
+            verdicts_of(&recorder, "dist"),
+            [session::ArtifactCode::Store],
+            "the artifact failed with its connection, not at a reply timeout"
+        );
+        assert!(reporter.artifact_data(attempt, 1, b"5678").is_err());
+        publish_cov(&recorder, &reporter, attempt);
+        assert!(!control.is_finished(), "the session itself goes on");
+        stop.store(true, Ordering::SeqCst);
+        control.join().unwrap().unwrap();
+    });
+}
+
+/// The worker sends no body for what the tenant already holds, so the object has to outlast the offer even when
+/// nothing else references it any more.
+#[test]
+fn a_held_object_is_kept_until_the_artifact_that_was_told_so_is_settled() {
+    let d = deployment();
+    let body = b"already here";
+    let staged = d
+        .objects
+        .stage(
+            d.tenant,
+            &body[..],
+            u64::MAX,
+            sentinel_store::objects::Expect::default(),
+        )
+        .unwrap();
+    let objects = Arc::clone(&d.objects);
+    d.store
+        .writer()
+        .write(move |tx| {
+            objects.commit(tx, &staged)?;
+            tx.execute("UPDATE object_unreferenced SET created_ms = 1", [])?;
+            Ok(())
+        })
+        .unwrap();
+    let leases = || {
+        d.store
+            .read(|c| {
+                Ok(c.query_row("SELECT count(*) FROM object_leases", [], |r| {
+                    r.get::<_, i64>(0)
+                })?)
+            })
+            .unwrap()
+    };
+    let p = artifact_session_at(&d, 12);
+    let offer = |name: &str, path: &str| {
+        p.reporter.artifact_begin(p.attempt, name).unwrap();
+        eventually("grant", || granted(&p.recorder, p.attempt, name));
+        let entry = session::Offered {
+            path: path.into(),
+            len: body.len() as u64,
+            mode: 0o644,
+            digest: *blake3::hash(body).as_bytes(),
+        };
+        p.reporter
+            .artifact_offer(p.attempt, name, &[entry], true)
+            .unwrap();
+        eventually("held", || {
+            p.recorder
+                .artifact_held
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(_, held_for, held)| held_for == name && held == &[0])
+        });
+    };
+
+    offer("dist", "out/a.txt");
+    let objects = Arc::clone(&d.objects);
+    d.store
+        .writer()
+        .write(move |tx| objects.reclaim(tx, UnixMillis::now(), 16).map(|_| ()))
+        .unwrap();
+    p.reporter.artifact_end(p.attempt, "dist").unwrap();
+    eventually("stored", || {
+        verdict_seen(
+            &p.recorder,
+            p.attempt,
+            "dist",
+            session::ArtifactCode::Stored,
+        )
+    });
+    assert_eq!(leases(), 0, "the manifest references it now");
+
+    offer("cov", "coverage/c.txt");
+    assert_eq!(leases(), 1);
+    p.reporter.artifact_absent(p.attempt, "cov", 1).unwrap();
+    eventually("given up", || {
+        verdict_seen(
+            &p.recorder,
+            p.attempt,
+            "cov",
+            session::ArtifactCode::CaptureFailed,
+        )
+    });
+    assert_eq!(leases(), 0, "an artifact given up holds nothing");
+    p.process.stop().unwrap();
+}
+
 #[test]
 fn a_committed_run_budget_refuses_the_next_artifact_at_begin() {
     let d = deployment();

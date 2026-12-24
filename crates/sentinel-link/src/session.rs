@@ -593,7 +593,9 @@ impl ArtifactCode {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ArtifactReply {
-    Grant,
+    /// Accepted. The number names this publication: the connection hands it back with every later frame, so a frame
+    /// of a publication that is over never reaches the attempt's next one.
+    Grant(u64),
     Verdict(ArtifactCode),
 }
 
@@ -1201,6 +1203,7 @@ pub trait SessionHandler: Send + Sync {
         &self,
         _worker: WorkerId,
         _attempt: AttemptId,
+        _grant: u64,
         _name: &str,
         _entries: &[Offered],
         _last: bool,
@@ -1211,6 +1214,7 @@ pub trait SessionHandler: Send + Sync {
         &self,
         _worker: WorkerId,
         _attempt: AttemptId,
+        _grant: u64,
         _path: &str,
         _len: u64,
         _mode: u32,
@@ -1221,18 +1225,29 @@ pub trait SessionHandler: Send + Sync {
         &self,
         _worker: WorkerId,
         _attempt: AttemptId,
+        _grant: u64,
         _seq: u32,
         _bytes: &[u8],
     ) -> Option<ArtifactCode> {
         Some(ArtifactCode::Stale)
     }
-    fn artifact_end(&self, _worker: WorkerId, _attempt: AttemptId, _name: &str) -> ArtifactCode {
+    fn artifact_end(
+        &self,
+        _worker: WorkerId,
+        _attempt: AttemptId,
+        _grant: u64,
+        _name: &str,
+    ) -> ArtifactCode {
         ArtifactCode::Stale
     }
+    /// The publication's connection ended, or its worker moved on, before it was settled.
+    fn artifact_dropped(&self, _worker: WorkerId, _attempt: AttemptId, _grant: u64) {}
+    /// `grant` is the publication being given up, `None` for an artifact that was never begun.
     fn artifact_absent(
         &self,
         _worker: WorkerId,
         _attempt: AttemptId,
+        _grant: Option<u64>,
         _name: &str,
         _reason: u8,
     ) -> ArtifactCode {
@@ -1836,7 +1851,22 @@ pub struct LinkRemote {
     fences: Mutex<HashMap<AttemptId, Fence>>,
     router: Arc<CacheRouter>,
     handoffs: Arc<HandoffRouter>,
+    artifacts: Mutex<Pins>,
     protocol: u16,
+}
+
+/// The connection each artifact in flight was begun on. The controller keeps an artifact's state with its
+/// connection, so every frame of it takes that one; when it ends, the artifact ends with it.
+#[derive(Default)]
+struct Pins {
+    open: HashMap<AttemptId, Pin>,
+    next: u64,
+}
+
+struct Pin {
+    id: u64,
+    name: String,
+    via: Sender,
 }
 
 #[derive(Default)]
@@ -1917,6 +1947,62 @@ impl LinkRemote {
 
     fn route(&self) -> Route {
         self.bulk.lock().unwrap_or_else(|p| p.into_inner()).route
+    }
+
+    /// The connection a transfer that starts now belongs to.
+    fn carrier(&self) -> Sender {
+        let slot = self.bulk.lock().unwrap_or_else(|p| p.into_inner());
+        slot.sender.as_ref().unwrap_or(&self.control).clone()
+    }
+
+    fn pins(&self) -> MutexGuard<'_, Pins> {
+        self.artifacts.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Sends the first frame of an artifact, on the connection the rest of it will take.
+    fn begin_artifact(
+        &self,
+        attempt: AttemptId,
+        name: &str,
+        message: &ClientMessage,
+    ) -> Result<()> {
+        let via = self.carrier();
+        {
+            let mut pins = self.pins();
+            pins.next += 1;
+            let pin = Pin {
+                id: pins.next,
+                name: name.to_owned(),
+                via: via.clone(),
+            };
+            pins.open.insert(attempt, pin);
+        }
+        via.send(message)
+    }
+
+    fn send_artifact(&self, attempt: AttemptId, message: &ClientMessage) -> Result<()> {
+        let via = self.pins().open.get(&attempt).map(|pin| pin.via.clone());
+        via.ok_or(Error::Lost)?.send(message)
+    }
+
+    fn pinned(&self, attempt: AttemptId) -> Option<u64> {
+        self.pins().open.get(&attempt).map(|pin| pin.id)
+    }
+
+    fn unpin(&self, attempt: AttemptId, id: u64) {
+        let mut pins = self.pins();
+        if pins.open.get(&attempt).is_some_and(|pin| pin.id == id) {
+            pins.open.remove(&attempt);
+        }
+    }
+
+    /// The artifacts that were travelling a connection that ended.
+    fn stranded(&self, via: &Sender) -> Vec<(AttemptId, String)> {
+        self.pins()
+            .open
+            .extract_if(|_, pin| Arc::ptr_eq(&pin.via.0, &via.0))
+            .map(|(attempt, pin)| (attempt, pin.name))
+            .collect()
     }
 
     fn attach_bulk(&self, bulk: Sender) {
@@ -2647,6 +2733,82 @@ fn flush_log_acks(
     Ok(())
 }
 
+/// One artifact this connection has begun. The grant is gone once a verdict answered it: what the worker had
+/// already sent by then is dropped unanswered.
+struct OpenArtifact {
+    name: String,
+    grant: Option<u64>,
+}
+
+/// What one connection is publishing. An artifact's frames all travel one connection, so what is still open when
+/// it ends can never complete and is given up with it.
+struct OpenArtifacts<'a> {
+    handler: &'a dyn SessionHandler,
+    worker: WorkerId,
+    attempts: HashMap<AttemptId, OpenArtifact>,
+    leases: HashMap<RunnerLeaseId, OpenArtifact>,
+}
+
+impl OpenArtifacts<'_> {
+    fn drop_attempt(&self, attempt: AttemptId, open: OpenArtifact) {
+        if let Some(grant) = open.grant {
+            self.handler.artifact_dropped(self.worker, attempt, grant);
+        }
+    }
+
+    fn drop_lease(&self, lease: RunnerLeaseId, open: OpenArtifact) {
+        if open.grant.is_some() {
+            // An end that names nothing settles the artifact as invalid.
+            self.handler.runner_artifact_end(self.worker, lease, "");
+        }
+    }
+}
+
+impl Drop for OpenArtifacts<'_> {
+    fn drop(&mut self) {
+        for (attempt, open) in std::mem::take(&mut self.attempts) {
+            self.drop_attempt(attempt, open);
+        }
+        for (lease, open) in std::mem::take(&mut self.leases) {
+            self.drop_lease(lease, open);
+        }
+    }
+}
+
+/// A refused artifact is remembered until its worker begins another; an attempt that never does must not stay for
+/// the life of the connection.
+fn forget_refused<K: Eq + std::hash::Hash>(open: &mut HashMap<K, OpenArtifact>) {
+    if open.len() >= MAX_LIST_ITEMS {
+        open.retain(|_, artifact| artifact.grant.is_some());
+    }
+}
+
+fn send_artifact_verdict(
+    sender: &Sender,
+    attempt: [u8; 16],
+    name: String,
+    code: ArtifactCode,
+) -> Result<()> {
+    sender.send(&ServerMessage::ArtifactVerdict {
+        attempt,
+        name,
+        code: code.to_u8(),
+    })
+}
+
+fn send_runner_verdict(
+    sender: &Sender,
+    lease: RunnerLeaseId,
+    name: String,
+    code: ArtifactCode,
+) -> Result<()> {
+    sender.send(&ServerMessage::RunnerArtifactVerdict {
+        lease: *lease.as_bytes(),
+        name,
+        code: code.to_u8(),
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn serve_connection(
     handler: &dyn SessionHandler,
@@ -2659,8 +2821,12 @@ fn serve_connection(
     tx: &Sender,
 ) -> Result<()> {
     let control = bulk.is_none();
-    let mut artifacts: HashMap<AttemptId, String> = HashMap::new();
-    let mut runner_artifacts: HashMap<[u8; 16], String> = HashMap::new();
+    let mut artifacts = OpenArtifacts {
+        handler,
+        worker,
+        attempts: HashMap::new(),
+        leases: HashMap::new(),
+    };
     let mut uploads: HashMap<AttemptId, (sentinel_cache::remote::Receiving, Instant)> =
         HashMap::new();
     let transfers = Arc::new(AtomicUsize::new(0));
@@ -2879,20 +3045,23 @@ fn serve_connection(
                     return Err(Error::Protocol("artifact name"));
                 }
                 let id = AttemptId::from_bytes(attempt).map_err(|_| Error::Protocol("id"))?;
-                if artifacts.contains_key(&id) {
-                    return Err(Error::Protocol("artifact in flight"));
+                if let Some(open) = artifacts.attempts.remove(&id) {
+                    artifacts.drop_attempt(id, open);
                 }
                 match handler.artifact_begin(worker, id, &name) {
-                    ArtifactReply::Grant => {
-                        artifacts.insert(id, name.clone());
+                    ArtifactReply::Grant(grant) => {
+                        forget_refused(&mut artifacts.attempts);
+                        artifacts.attempts.insert(
+                            id,
+                            OpenArtifact {
+                                name: name.clone(),
+                                grant: Some(grant),
+                            },
+                        );
                         tx.send(&ServerMessage::ArtifactGrant { attempt, name })?;
                     }
                     ArtifactReply::Verdict(code) => {
-                        tx.send(&ServerMessage::ArtifactVerdict {
-                            attempt,
-                            name,
-                            code: code.to_u8(),
-                        })?;
+                        send_artifact_verdict(tx, attempt, name, code)?;
                     }
                 }
             }
@@ -2909,17 +3078,12 @@ fn serve_connection(
                     return Err(Error::Protocol("artifact file"));
                 }
                 let id = AttemptId::from_bytes(attempt).map_err(|_| Error::Protocol("id"))?;
-                let name = artifacts
-                    .get(&id)
-                    .cloned()
-                    .ok_or(Error::Protocol("artifact file without begin"))?;
-                if let Some(code) = handler.artifact_file(worker, id, &path, len, mode) {
-                    artifacts.remove(&id);
-                    tx.send(&ServerMessage::ArtifactVerdict {
-                        attempt,
-                        name,
-                        code: code.to_u8(),
-                    })?;
+                if let Some(open) = artifacts.attempts.get_mut(&id)
+                    && let Some(grant) = open.grant
+                    && let Some(code) = handler.artifact_file(worker, id, grant, &path, len, mode)
+                {
+                    open.grant = None;
+                    send_artifact_verdict(tx, attempt, open.name.clone(), code)?;
                 }
             }
             ClientMessage::ArtifactData {
@@ -2931,31 +3095,26 @@ fn serve_connection(
                     return Err(Error::Protocol("artifact chunk"));
                 }
                 let id = AttemptId::from_bytes(attempt).map_err(|_| Error::Protocol("id"))?;
-                let name = artifacts
-                    .get(&id)
-                    .cloned()
-                    .ok_or(Error::Protocol("artifact data without begin"))?;
-                if let Some(code) = handler.artifact_data(worker, id, seq, &bytes) {
-                    artifacts.remove(&id);
-                    tx.send(&ServerMessage::ArtifactVerdict {
-                        attempt,
-                        name,
-                        code: code.to_u8(),
-                    })?;
+                if let Some(open) = artifacts.attempts.get_mut(&id)
+                    && let Some(grant) = open.grant
+                    && let Some(code) = handler.artifact_data(worker, id, grant, seq, &bytes)
+                {
+                    open.grant = None;
+                    send_artifact_verdict(tx, attempt, open.name.clone(), code)?;
                 }
             }
             ClientMessage::ArtifactEnd { attempt, name } => {
                 let id = AttemptId::from_bytes(attempt).map_err(|_| Error::Protocol("id"))?;
-                if artifacts.get(&id) != Some(&name) {
-                    return Err(Error::Protocol("artifact end without begin"));
-                }
-                artifacts.remove(&id);
-                let code = handler.artifact_end(worker, id, &name);
-                tx.send(&ServerMessage::ArtifactVerdict {
-                    attempt,
-                    name,
-                    code: code.to_u8(),
-                })?;
+                let code = match artifacts.attempts.get(&id) {
+                    Some(open) if open.name == name => {
+                        let grant = open.grant;
+                        artifacts.attempts.remove(&id);
+                        let Some(grant) = grant else { continue };
+                        handler.artifact_end(worker, id, grant, &name)
+                    }
+                    _ => ArtifactCode::Stale,
+                };
+                send_artifact_verdict(tx, attempt, name, code)?;
             }
             ClientMessage::ArtifactAbsent {
                 attempt,
@@ -2966,18 +3125,21 @@ fn serve_connection(
                     return Err(Error::Protocol("artifact name"));
                 }
                 let id = AttemptId::from_bytes(attempt).map_err(|_| Error::Protocol("id"))?;
-                if let Some(open) = artifacts.get(&id)
-                    && open != &name
-                {
-                    return Err(Error::Protocol("artifact absent of another"));
-                }
-                artifacts.remove(&id);
-                let code = handler.artifact_absent(worker, id, &name, reason);
-                tx.send(&ServerMessage::ArtifactVerdict {
-                    attempt,
-                    name,
-                    code: code.to_u8(),
-                })?;
+                let grant = match artifacts.attempts.remove(&id) {
+                    Some(open) if open.name == name => {
+                        if open.grant.is_none() {
+                            continue;
+                        }
+                        open.grant
+                    }
+                    Some(open) => {
+                        artifacts.drop_attempt(id, open);
+                        None
+                    }
+                    None => None,
+                };
+                let code = handler.artifact_absent(worker, id, grant, &name, reason);
+                send_artifact_verdict(tx, attempt, name, code)?;
             }
             ClientMessage::ArtifactOffer {
                 attempt,
@@ -2989,20 +3151,23 @@ fn serve_connection(
                     return Err(Error::Protocol("artifact offer needs protocol 12"));
                 }
                 let id = attempt_id(attempt)?;
-                if artifacts.get(&id) != Some(&name) {
-                    return Err(Error::Protocol("artifact offer of another"));
-                }
                 if let Some(what) = Offered::invalid(&entries, "") {
                     return Err(Error::Protocol(what));
                 }
-                match handler.artifact_offer(worker, id, &name, &entries, last) {
+                let open = match artifacts.attempts.get_mut(&id) {
+                    Some(open) if open.name == name => open,
+                    _ => {
+                        if last {
+                            send_artifact_verdict(tx, attempt, name, ArtifactCode::Stale)?;
+                        }
+                        continue;
+                    }
+                };
+                let Some(grant) = open.grant else { continue };
+                match handler.artifact_offer(worker, id, grant, &name, &entries, last) {
                     ArtifactOfferReply::Verdict(code) => {
-                        artifacts.remove(&id);
-                        tx.send(&ServerMessage::ArtifactVerdict {
-                            attempt,
-                            name,
-                            code: code.to_u8(),
-                        })?;
+                        open.grant = None;
+                        send_artifact_verdict(tx, attempt, name, code)?;
                     }
                     ArtifactOfferReply::Held(held) if last => {
                         tx.send(&ServerMessage::ArtifactHeld {
@@ -3031,21 +3196,24 @@ fn serve_connection(
                     return Err(Error::Protocol("artifact size"));
                 }
                 let id = RunnerLeaseId::from_bytes(lease).map_err(|_| Error::Protocol("id"))?;
-                if runner_artifacts.contains_key(id.as_bytes()) {
-                    return Err(Error::Protocol("runner artifact in flight"));
+                if let Some(open) = artifacts.leases.remove(&id) {
+                    artifacts.drop_lease(id, open);
                 }
                 let answer = match handler.runner_artifact_begin(worker, id, &name, bytes, digest) {
-                    ArtifactReply::Grant => {
-                        runner_artifacts.insert(*id.as_bytes(), name.clone());
+                    ArtifactReply::Grant(grant) => {
+                        forget_refused(&mut artifacts.leases);
+                        artifacts.leases.insert(
+                            id,
+                            OpenArtifact {
+                                name: name.clone(),
+                                grant: Some(grant),
+                            },
+                        );
                         ArtifactCode::Stored
                     }
                     ArtifactReply::Verdict(code) => code,
                 };
-                tx.send(&ServerMessage::RunnerArtifactVerdict {
-                    lease: *id.as_bytes(),
-                    name,
-                    code: answer.to_u8(),
-                })?;
+                send_runner_verdict(tx, id, name, answer)?;
             }
             ClientMessage::RunnerArtifactData { lease, seq, bytes } => {
                 if protocol < sentinel_protocol::negotiate::RUNNER_ARTIFACTS_MIN.0 {
@@ -3055,17 +3223,12 @@ fn serve_connection(
                     return Err(Error::Protocol("artifact chunk"));
                 }
                 let id = RunnerLeaseId::from_bytes(lease).map_err(|_| Error::Protocol("id"))?;
-                let name = runner_artifacts
-                    .get(id.as_bytes())
-                    .cloned()
-                    .ok_or(Error::Protocol("runner artifact data without begin"))?;
-                if let Some(code) = handler.runner_artifact_data(worker, id, seq, &bytes) {
-                    runner_artifacts.remove(id.as_bytes());
-                    tx.send(&ServerMessage::RunnerArtifactVerdict {
-                        lease: *id.as_bytes(),
-                        name,
-                        code: code.to_u8(),
-                    })?;
+                if let Some(open) = artifacts.leases.get_mut(&id)
+                    && open.grant.is_some()
+                    && let Some(code) = handler.runner_artifact_data(worker, id, seq, &bytes)
+                {
+                    open.grant = None;
+                    send_runner_verdict(tx, id, open.name.clone(), code)?;
                 }
             }
             ClientMessage::RunnerArtifactEnd { lease, name } => {
@@ -3073,16 +3236,17 @@ fn serve_connection(
                     return Err(Error::Protocol("runner artifact needs protocol 18"));
                 }
                 let id = RunnerLeaseId::from_bytes(lease).map_err(|_| Error::Protocol("id"))?;
-                if runner_artifacts.get(id.as_bytes()) != Some(&name) {
-                    return Err(Error::Protocol("runner artifact end without begin"));
+                match artifacts.leases.remove(&id) {
+                    Some(open) => {
+                        // An end naming another artifact, or none, is how a worker gives up a body it could not read.
+                        if open.grant.is_some() {
+                            let code = handler.runner_artifact_end(worker, id, &name);
+                            send_runner_verdict(tx, id, open.name, code)?;
+                        }
+                    }
+                    None if name.is_empty() => {}
+                    None => send_runner_verdict(tx, id, name, ArtifactCode::Stale)?,
                 }
-                runner_artifacts.remove(id.as_bytes());
-                let code = handler.runner_artifact_end(worker, id, &name);
-                tx.send(&ServerMessage::RunnerArtifactVerdict {
-                    lease: *id.as_bytes(),
-                    name,
-                    code: code.to_u8(),
-                })?;
             }
             ClientMessage::ActionsCache { repos } => {
                 if !control {
@@ -3639,6 +3803,7 @@ pub fn connect(
                 fences: Mutex::new(HashMap::new()),
                 router: Arc::new(CacheRouter::default()),
                 handoffs: Arc::new(HandoffRouter::default()),
+                artifacts: Mutex::default(),
                 protocol: negotiated.protocol.0,
             }),
             transport: None,
@@ -3701,6 +3866,25 @@ impl Reporter {
         match &self.bulk {
             Some(remote) => remote.send(message),
             None => self.control.send(message).map(|()| Route::default()),
+        }
+    }
+
+    fn begin_artifact(
+        &self,
+        attempt: AttemptId,
+        name: &str,
+        message: &ClientMessage,
+    ) -> Result<()> {
+        match &self.bulk {
+            Some(remote) => remote.begin_artifact(attempt, name, message),
+            None => self.control.send(message),
+        }
+    }
+
+    fn send_artifact(&self, attempt: AttemptId, message: &ClientMessage) -> Result<()> {
+        match &self.bulk {
+            Some(remote) => remote.send_artifact(attempt, message),
+            None => self.control.send(message),
         }
     }
 
@@ -3837,10 +4021,14 @@ impl Reporter {
         if name.is_empty() || name.len() > MAX_ARTIFACT_NAME_BYTES {
             return Err(Error::Protocol("artifact name"));
         }
-        self.bulk_class(&ClientMessage::ArtifactBegin {
-            attempt: *attempt.as_bytes(),
-            name: name.to_string(),
-        })
+        self.begin_artifact(
+            attempt,
+            name,
+            &ClientMessage::ArtifactBegin {
+                attempt: *attempt.as_bytes(),
+                name: name.to_string(),
+            },
+        )
     }
 
     /// One batch of an artifact's offer; `last` closes it and prompts the answer. Callers send the entries in
@@ -3861,42 +4049,54 @@ impl Reporter {
         if let Some(what) = Offered::invalid(entries, "") {
             return Err(Error::Protocol(what));
         }
-        self.bulk_class(&ClientMessage::ArtifactOffer {
-            attempt: *attempt.as_bytes(),
-            name: name.to_string(),
-            entries: entries.to_vec(),
-            last,
-        })
+        self.send_artifact(
+            attempt,
+            &ClientMessage::ArtifactOffer {
+                attempt: *attempt.as_bytes(),
+                name: name.to_string(),
+                entries: entries.to_vec(),
+                last,
+            },
+        )
     }
 
     pub fn artifact_file(&self, attempt: AttemptId, path: &str, len: u64, mode: u32) -> Result<()> {
         if path.is_empty() || path.len() > MAX_ARTIFACT_PATH_BYTES || len > MAX_ARTIFACT_BYTES {
             return Err(Error::Protocol("artifact file"));
         }
-        self.bulk_class(&ClientMessage::ArtifactFile {
-            attempt: *attempt.as_bytes(),
-            path: path.to_string(),
-            len,
-            mode,
-        })
+        self.send_artifact(
+            attempt,
+            &ClientMessage::ArtifactFile {
+                attempt: *attempt.as_bytes(),
+                path: path.to_string(),
+                len,
+                mode,
+            },
+        )
     }
 
     pub fn artifact_data(&self, attempt: AttemptId, seq: u32, bytes: &[u8]) -> Result<()> {
         if bytes.len() > MAX_ARTIFACT_CHUNK_BYTES {
             return Err(Error::Protocol("artifact chunk"));
         }
-        self.bulk_class(&ClientMessage::ArtifactData {
-            attempt: *attempt.as_bytes(),
-            seq,
-            bytes: bytes.to_vec(),
-        })
+        self.send_artifact(
+            attempt,
+            &ClientMessage::ArtifactData {
+                attempt: *attempt.as_bytes(),
+                seq,
+                bytes: bytes.to_vec(),
+            },
+        )
     }
 
     pub fn artifact_end(&self, attempt: AttemptId, name: &str) -> Result<()> {
-        self.bulk_class(&ClientMessage::ArtifactEnd {
-            attempt: *attempt.as_bytes(),
-            name: name.to_string(),
-        })
+        self.send_artifact(
+            attempt,
+            &ClientMessage::ArtifactEnd {
+                attempt: *attempt.as_bytes(),
+                name: name.to_string(),
+            },
+        )
     }
 
     /// Offer one sealed runner-mode artifact of `lease` to the controller: its name, its body's length and
@@ -3972,11 +4172,17 @@ impl Reporter {
         if self.protocol < 4 {
             return Err(Error::Protocol("artifact needs protocol 4"));
         }
-        self.bulk_class(&ClientMessage::ArtifactAbsent {
+        let message = ClientMessage::ArtifactAbsent {
             attempt: *attempt.as_bytes(),
             name: name.to_string(),
             reason,
-        })
+        };
+        match &self.bulk {
+            Some(remote) if remote.pinned(attempt).is_none() => {
+                remote.begin_artifact(attempt, name, &message)
+            }
+            _ => self.send_artifact(attempt, &message),
+        }
     }
 }
 
@@ -4595,7 +4801,12 @@ fn handle_bulk_message(
             code,
         } => {
             let attempt = AttemptId::from_bytes(attempt).map_err(|_| Error::Protocol("id"))?;
+            // Unpinned after the executor has the verdict, or a frame sent in between would fail as a lost connection.
+            let pin = remote.pinned(attempt);
             executor.artifact_verdict(attempt, &name, ArtifactCode::from_u8(code));
+            if let Some(pin) = pin {
+                remote.unpin(attempt, pin);
+            }
         }
         ServerMessage::ArtifactHeld {
             attempt,
@@ -4739,7 +4950,12 @@ impl BulkLink {
                 Err(error) => break Err(error),
             }
         };
+        // Closed first: a frame that finds this connection until it is detached must fail, not vanish into it.
+        self.tx.close();
         self.remote.detach_bulk();
+        for (attempt, name) in self.remote.stranded(&self.tx) {
+            executor.artifact_verdict(attempt, &name, ArtifactCode::Store);
+        }
         executor.bulk_detached();
         outcome
     }
@@ -4955,6 +5171,7 @@ mod tests {
             fences: Mutex::new(HashMap::new()),
             router: Arc::new(CacheRouter::default()),
             handoffs: Arc::new(HandoffRouter::default()),
+            artifacts: Mutex::default(),
             protocol: CACHE_CANCEL_MIN.0,
         };
         let cancel = ClientMessage::CacheCancel { attempt: [3; 16] };
@@ -5474,6 +5691,7 @@ mod tests {
             fences: Mutex::new(HashMap::new()),
             router: Arc::new(CacheRouter::default()),
             handoffs: Arc::new(HandoffRouter::default()),
+            artifacts: Mutex::default(),
             protocol: 10,
         };
         let attempt = AttemptId::new();
