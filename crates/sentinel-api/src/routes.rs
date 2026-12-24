@@ -2363,14 +2363,20 @@ fn upload_begin(state: &State, request: &mut Request, slug: &str) -> Route {
         .ttl_ms
         .unwrap_or(sentinel_store::objects::MAX_UPLOAD_TTL_MS);
     let (name, principal, len) = (slug.to_owned(), who.principal, body.len);
+    let scope = move |c: &sentinel_store::Connection| {
+        let tenant = lookup::tenant_by_slug(c, &name)?;
+        authz::require_tenant_member(c, principal, tenant, true)?;
+        Ok(tenant)
+    };
+    state.store.read(&scope).map_err(store_error)?;
+    let staged = state.objects.stage_upload(len).map_err(store_error)?;
     let objects = Arc::clone(&state.objects);
     let upload = state
         .store
         .writer()
         .write(move |tx| {
-            let tenant = lookup::tenant_by_slug(tx, &name)?;
-            authz::require_tenant_member(tx, principal, tenant, true)?;
-            objects.begin_upload(tx, tenant, len, digest, ttl, UnixMillis::now())
+            let tenant = scope(tx)?;
+            objects.open_upload(tx, staged, tenant, digest, ttl, UnixMillis::now())
         })
         .map_err(|e| {
             // The tenant's caches give way before an upload is refused for good: the eviction runs outside the
@@ -2417,13 +2423,13 @@ fn upload_chunk(state: &State, request: &mut Request, upload: &str, query: &str)
     if bytes.is_empty() {
         return Err(err(ErrorCode::InvalidRequest, "empty chunk"));
     }
-    let now = UnixMillis::now();
     let written = state
         .store
-        .read(|c| {
+        .read(|c| state.objects.upload_session(c, tenant, upload))
+        .and_then(|session| {
             state
                 .objects
-                .write_chunk(c, tenant, upload, offset, &bytes, now)
+                .write_chunk(session, offset, &bytes, UnixMillis::now())
         })
         .map_err(store_error)?;
     let chunk = match written {
@@ -2458,10 +2464,10 @@ fn upload_commit(state: &State, request: &mut Request, upload: &str) -> Route {
     let upload: UploadId = id(upload, "upload")?;
     let tenant = upload_tenant(state, who.principal, upload, true)?;
     let _slot = slot(state)?;
-    let now = UnixMillis::now();
     let prepared = state
         .store
-        .read(|c| state.objects.prepare_seal(c, tenant, upload, now))
+        .read(|c| state.objects.upload_session(c, tenant, upload))
+        .and_then(|session| state.objects.prepare_seal(session, UnixMillis::now()))
         .map_err(store_error)?;
     let plan = match prepared {
         Touch::Ready(plan) => plan,
@@ -2558,6 +2564,50 @@ fn attach_entries(
     Ok(out)
 }
 
+/// Where an attached artifact goes, for a caller who may put it there: its tenant, its repository and the name
+/// its manifest takes. A name the run or the GitHub job already holds is a conflict.
+fn attach_scope(
+    c: &sentinel_store::Connection,
+    principal: Principal,
+    target: &Attach,
+    name: &str,
+) -> sentinel_store::Result<(sentinel_core::TenantId, RepoId, String)> {
+    let (tenant, repo, manifest, duplicate) = match target {
+        Attach::Run(run) => {
+            let repo = lookup::run_repo(c, *run)?;
+            let tenant = authz::require_repo(c, principal, repo, Permissions::RUN)?;
+            let duplicate = artifacts::run_upload_exists(c, *run, name)?;
+            (
+                tenant,
+                repo,
+                artifacts::run_manifest_name(*run, name),
+                duplicate,
+            )
+        }
+        Attach::Runner {
+            slug,
+            repo,
+            run,
+            job,
+        } => {
+            let tenant = lookup::tenant_by_slug(c, slug)?;
+            let repo = lookup::repo_by_name(c, tenant, repo)?;
+            authz::require_repo(c, principal, repo, Permissions::RUN)?;
+            let duplicate = artifacts::runner_exists(c, tenant, repo, *run, *job, name)?;
+            (
+                tenant,
+                repo,
+                artifacts::runner_manifest_name(repo, *run, *job, name),
+                duplicate,
+            )
+        }
+    };
+    if duplicate {
+        return Err(StoreError::Conflict);
+    }
+    Ok((tenant, repo, manifest))
+}
+
 /// Records one artifact from objects the tenant already holds — bytes that went through the
 /// existing upload sessions — and answers the row it wrote. A run-level artifact names its run and
 /// its uploader; a runner-mode one names the GitHub run and job. Neither carries an attempt, so
@@ -2589,50 +2639,35 @@ fn attach(state: &State, request: &mut Request, target: Attach) -> Route {
     let name = body.name;
     let class = body.class;
     let requested = body.retain_secs;
+    let (tenant, _, manifest) = state
+        .store
+        .read(|c| attach_scope(c, principal, &target, &name))
+        .map_err(store_error)?;
+    // Written and synced before the transaction, so no other write waits for this one's disk.
+    let staged = state
+        .objects
+        .stage_manifest(
+            tenant,
+            sentinel_store::objects::Kind::Artifact,
+            &manifest,
+            &entries,
+        )
+        .map_err(store_error)?;
+    let count = entries.len() as u64;
     let (slug, row) = state
         .store
         .writer()
         .write(move |tx| {
             let now = UnixMillis::now();
-            let (tenant, repo, manifest, run_id) = match &target {
-                Attach::Run(run) => {
-                    let repo = lookup::run_repo(tx, *run)?;
-                    let tenant = authz::require_repo(tx, principal, repo, Permissions::RUN)?;
-                    (
-                        tenant,
-                        repo,
-                        artifacts::run_manifest_name(*run, &name),
-                        Some(*run),
-                    )
-                }
-                Attach::Runner {
-                    slug,
-                    repo,
-                    run,
-                    job,
-                } => {
-                    let tenant = lookup::tenant_by_slug(tx, slug)?;
-                    let repo = lookup::repo_by_name(tx, tenant, repo)?;
-                    authz::require_repo(tx, principal, repo, Permissions::RUN)?;
-                    (
-                        tenant,
-                        repo,
-                        artifacts::runner_manifest_name(repo, *run, *job, &name),
-                        None,
-                    )
-                }
-            };
-            // A repeated attach is a conflict before any manifest is written, so a name the run or
-            // the GitHub job already holds never leaves a manifest no row names.
-            let duplicate = match &target {
-                Attach::Run(run) => artifacts::run_upload_exists(tx, *run, &name)?,
-                Attach::Runner { run, job, .. } => {
-                    artifacts::runner_exists(tx, tenant, repo, *run, *job, &name)?
-                }
-            };
-            if duplicate {
+            // Everything the read decided is decided again here: a grant, a name or a slug may have moved since.
+            let (tenant, repo, manifest) = attach_scope(tx, principal, &target, &name)?;
+            if !staged.is_for(tenant, &manifest) {
                 return Err(StoreError::Conflict);
             }
+            let run_id = match &target {
+                Attach::Run(run) => Some(*run),
+                Attach::Runner { .. } => None,
+            };
             let charge = artifacts::charge(tx, class.as_deref(), bytes)?;
             sentinel_store::retention::check_repo(tx, &deployment, tenant, repo, charge.charged)?;
             if let Some(run) = run_id
@@ -2655,14 +2690,8 @@ fn attach(state: &State, request: &mut Request, target: Attach) -> Route {
             // The manifest commits in the row's own transaction, so a captured row always names one
             // committed manifest; a row the insert refuses leaves only that manifest's file behind,
             // which the orphan sweep collects once its grace has passed.
-            let version = objects.commit_manifest(
-                tx,
-                tenant,
-                sentinel_store::objects::Kind::Artifact,
-                &manifest,
-                &entries,
-            )?;
-            let (count, len) = (entries.len() as u64, bytes);
+            let version = objects.commit_staged_manifest(tx, staged)?;
+            let len = bytes;
             let row = match target {
                 Attach::Run(run) => {
                     let id = artifacts::record_upload(

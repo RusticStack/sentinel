@@ -2245,22 +2245,16 @@ fn objects(args: &ObjectsArgs) -> Result<(), Error> {
             let (objects_reclaimed, bytes_reclaimed) = (reclaimed.objects, reclaimed.bytes);
             let mut doomed = manifests;
             doomed.extend(reclaimed.doomed);
-            {
-                let objects = std::sync::Arc::clone(&objects);
-                store
-                    .writer()
-                    .write(move |tx| objects.unlink(tx, &doomed))
-                    .map_err(|error| fail(format!("unlink failed: {error}")))?;
-            }
+            objects
+                .unlink_all(store.writer(), doomed)
+                .map_err(|error| fail(format!("unlink failed: {error}")))?;
             let mut orphans = 0u32;
             loop {
                 let (found, done) = store
                     .read(|conn| objects.orphans(conn, 4096, u32::MAX))
                     .map_err(|error| fail(format!("orphan sweep failed: {error}")))?;
-                let objects = std::sync::Arc::clone(&objects);
-                orphans += store
-                    .writer()
-                    .write(move |tx| objects.unlink(tx, &found))
+                orphans += objects
+                    .unlink_all(store.writer(), found)
                     .map_err(|error| fail(format!("orphan sweep failed: {error}")))?;
                 if done {
                     break;

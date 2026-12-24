@@ -2145,8 +2145,7 @@ impl Inner {
             };
             removed += done;
             if !doomed.is_empty() {
-                let objects = Arc::clone(&self.objects);
-                let _ = self.write(move |tx| objects.unlink(tx, &doomed));
+                let _ = self.objects.unlink_all(self.store.writer(), doomed);
             }
             if !more {
                 break;
@@ -2158,8 +2157,7 @@ impl Inner {
             .read(move |c| objects.orphans(c, STORAGE_BATCH as u32, ORPHAN_SCAN_BUDGET))
             && !doomed.is_empty()
         {
-            let objects = Arc::clone(&self.objects);
-            let _ = self.write(move |tx| objects.unlink(tx, &doomed));
+            let _ = self.objects.unlink_all(self.store.writer(), doomed);
         }
         self.logs.close_idle(sentinel_store::logs::WRITER_IDLE);
         removed.logs = self.log_retention(now);
@@ -3873,6 +3871,12 @@ impl SessionHandler for Inner {
         ) {
             self.evict_tenant_cache(tenant);
         }
+        let Ok(manifest) =
+            self.objects
+                .stage_manifest(tenant, objects::Kind::Artifact, &manifest, &entries)
+        else {
+            return ArtifactCode::Store;
+        };
         // One transaction: a crash mid-commit leaves only adoptable orphans; the stages stay pinned until it ends.
         self.write(move |tx| {
             // The repository quota binds at commit, not only when the artifact begins: the
@@ -3924,13 +3928,7 @@ impl SessionHandler for Inner {
             for s in &staged {
                 objects.commit(tx, s)?;
             }
-            let version = objects.commit_manifest(
-                tx,
-                tenant,
-                objects::Kind::Artifact,
-                &manifest,
-                &entries,
-            )?;
+            let version = objects.commit_staged_manifest(tx, manifest)?;
             artifacts::record_class(
                 tx,
                 tenant,
@@ -4254,6 +4252,12 @@ impl SessionHandler for Inner {
             mode: 0o644,
         };
         let manifest = artifacts::runner_manifest_name(scope.repo, scope.run, scope.job, name);
+        let Ok(manifest) =
+            self.objects
+                .stage_manifest(scope.tenant, objects::Kind::Artifact, &manifest, &[entry])
+        else {
+            return ArtifactCode::Store;
+        };
         let deployment = self.objects.deployment();
         let objects = Arc::clone(&self.objects);
         let artifact_name = name.to_owned();
@@ -4285,13 +4289,7 @@ impl SessionHandler for Inner {
                     return Ok(ArtifactCode::TooLarge);
                 }
                 objects.commit(tx, &staged)?;
-                let version = objects.commit_manifest(
-                    tx,
-                    scope.tenant,
-                    objects::Kind::Artifact,
-                    &manifest,
-                    &[entry],
-                )?;
+                let version = objects.commit_staged_manifest(tx, manifest)?;
                 artifacts::record_runner(
                     tx,
                     scope.tenant,

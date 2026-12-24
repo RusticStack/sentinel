@@ -14,7 +14,7 @@ use std::{
     io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex, OnceLock,
+        Arc, Condvar, Mutex, OnceLock,
         atomic::{AtomicU64, Ordering},
     },
 };
@@ -392,7 +392,8 @@ pub const MAX_LEASE_TTL_MS: i64 = 30 * 24 * 3_600_000;
 const RECLAIM_BATCH: i64 = 256;
 
 pub const MAX_UPLOAD_BYTES: u64 = sentinel_protocol::limits::MAX_ARTIFACT_BYTES;
-const UPLOAD_STRIPES: usize = 64;
+/// Files one writer transaction removes: it holds the only writer, so a long sweep yields between batches.
+const UNLINK_BATCH: usize = 32;
 
 #[derive(Debug, Default)]
 pub struct Reclaimed {
@@ -406,7 +407,7 @@ pub struct Objects {
     durable_dirs: Mutex<HashSet<PathBuf>>,
     tmp_seq: AtomicU64,
     pins: Pins,
-    upload_io: [Mutex<()>; UPLOAD_STRIPES],
+    in_flight: InFlight,
     sweep_cursor: Mutex<Option<String>>,
     admission: OnceLock<Arc<Admission>>,
     deployment: Mutex<crate::retention::Deployment>,
@@ -501,7 +502,7 @@ impl Objects {
             durable_dirs: Mutex::new(HashSet::new()),
             tmp_seq: AtomicU64::new(0),
             pins: Arc::new(Mutex::new(HashMap::new())),
-            upload_io: std::array::from_fn(|_| Mutex::new(())),
+            in_flight: InFlight::default(),
             sweep_cursor: Mutex::new(None),
             admission: OnceLock::new(),
             deployment: Mutex::new(crate::retention::Deployment::default()),
@@ -559,9 +560,7 @@ impl Objects {
         let Some(remote) = self.remote.get() else {
             return Err(Error::Corrupt("object missing"));
         };
-        let _stripe = self.upload_io[digest.as_bytes()[0] as usize % UPLOAD_STRIPES]
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
+        let _alone = self.in_flight.enter(Work::Fetch(tenant, digest));
         if let Ok(file) = File::open(&path) {
             return Ok(file);
         }
@@ -1005,11 +1004,27 @@ impl Objects {
 
     pub fn unlink(&self, tx: &Transaction<'_>, doomed: &[Doomed]) -> Result<u32> {
         let mut removed = 0u32;
-        let pins = lock_pins(&self.pins);
         for d in doomed {
+            // Taken per file: every reader that opens or closes an object waits for this lock.
+            let pins = lock_pins(&self.pins);
             if self.remove_unowned(tx, &pins, &d.owner, &d.path, d.aged)? {
                 removed += 1;
             }
+        }
+        Ok(removed)
+    }
+
+    /// [`Objects::unlink`] for a list of any length, in writer transactions of [`UNLINK_BATCH`] files.
+    pub fn unlink_all(
+        self: &Arc<Self>,
+        writer: &crate::Writer,
+        mut doomed: Vec<Doomed>,
+    ) -> Result<u32> {
+        let mut removed = 0u32;
+        while !doomed.is_empty() {
+            let batch = doomed.split_off(doomed.len().saturating_sub(UNLINK_BATCH));
+            let objects = Arc::clone(self);
+            removed += writer.write(move |tx| objects.unlink(tx, &batch))?;
         }
         Ok(removed)
     }
@@ -1157,6 +1172,8 @@ impl Objects {
         Ok(len)
     }
 
+    /// [`Objects::stage_manifest`] and [`Objects::commit_staged_manifest`] in one call, for a caller whose
+    /// transaction may wait for the disk.
     pub fn commit_manifest(
         &self,
         tx: &Transaction<'_>,
@@ -1165,13 +1182,25 @@ impl Objects {
         name: &str,
         entries: &[Entry],
     ) -> Result<u64> {
+        let staged = self.stage_manifest(tenant, kind, name, entries)?;
+        self.commit_staged_manifest(tx, staged)
+    }
+
+    /// Validates a manifest and writes and syncs its file, all before the transaction that records it, so the
+    /// store's only writer never waits for that I/O. The file is removed again if the manifest is never committed.
+    pub fn stage_manifest(
+        &self,
+        tenant: TenantId,
+        kind: Kind,
+        name: &str,
+        entries: &[Entry],
+    ) -> Result<StagedManifest> {
         if name.is_empty() || name.len() > MAX_MANIFEST_NAME {
             return Err(Error::InvalidInput("manifest name"));
         }
         if entries.len() > MAX_MANIFEST_ENTRIES {
             return Err(Error::InvalidInput("manifest entries"));
         }
-        let mut payload_len = 0u64;
         let mut seen: HashSet<&str> = HashSet::with_capacity(entries.len());
         for entry in entries {
             if !valid_entry_path(&entry.path) {
@@ -1191,94 +1220,112 @@ impl Objects {
                 end += 1;
             }
         }
-        for entry in entries {
-            let committed: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM objects
-                    WHERE tenant_id = ?1 AND digest = ?2 AND len = ?3)",
+        let body = encode_manifest(kind, name, entries);
+        let _charge = match self.admission.get() {
+            Some(admission) => {
+                admission.admit(tenant, body.len() as u64)?;
+                Some(Charge {
+                    admission: Arc::clone(admission),
+                    tenant,
+                    bytes: body.len() as u64,
+                })
+            }
+            None => None,
+        };
+        let first = self.manifest_path(tenant, kind, name.as_bytes(), 1);
+        let dir = first.parent().expect("manifest path has a parent");
+        self.ensure_dir(dir)?;
+        let mut version = newest_version(dir)? + 1;
+        let (mut file, path) = loop {
+            let path = dir.join(version.to_string());
+            match OpenOptions::new().create_new(true).write(true).open(&path) {
+                Ok(file) => break (file, path),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => version += 1,
+                Err(e) => return Err(Error::Io(e)),
+            }
+        };
+        let staged = StagedManifest {
+            tenant,
+            kind,
+            name: name.to_owned(),
+            version,
+            digest: Digest(*blake3::hash(&body).as_bytes()),
+            refs: entries.iter().map(|e| (e.digest, e.len)).collect(),
+            path,
+            committed: false,
+        };
+        file.write_all(&body).and_then(|()| file.sync_data())?;
+        sync_dir(dir)?;
+        Ok(staged)
+    }
+
+    /// Records a staged manifest under the next version of its name; every object it lists must be committed.
+    pub fn commit_staged_manifest(
+        &self,
+        tx: &Transaction<'_>,
+        mut staged: StagedManifest,
+    ) -> Result<u64> {
+        let (tenant, kind) = (staged.tenant, staged.kind.code() as i64);
+        let mut payload_len = 0u64;
+        let mut stored = tx.prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM objects
+                WHERE tenant_id = ?1 AND digest = ?2 AND len = ?3)",
+        )?;
+        for (digest, len) in &staged.refs {
+            let committed: bool = stored.query_row(
                 (
                     tenant.as_bytes().as_slice(),
-                    entry.digest.as_bytes().as_slice(),
-                    entry.len as i64,
+                    digest.as_bytes().as_slice(),
+                    *len as i64,
                 ),
                 |row| row.get(0),
             )?;
             if !committed {
                 return Err(Error::InvalidInput("uncommitted object"));
             }
-            payload_len = payload_len.saturating_add(entry.len);
+            payload_len = payload_len.saturating_add(*len);
         }
-        let version: u64 = tx.query_row(
-            "SELECT COALESCE(MAX(version), 0) + 1 FROM manifests
+        let newest = tx.query_row(
+            "SELECT COALESCE(MAX(version), 0) FROM manifests
              WHERE tenant_id = ?1 AND kind = ?2 AND name = ?3",
-            (
-                tenant.as_bytes().as_slice(),
-                kind.code() as i64,
-                name.as_bytes(),
-            ),
+            (tenant.as_bytes().as_slice(), kind, staged.name.as_bytes()),
             |row| row.get::<_, i64>(0),
         )? as u64;
-        let body = encode_manifest(kind, name, entries);
-        let digest = Digest(*blake3::hash(&body).as_bytes());
-        let path = self.manifest_path(tenant, kind, name.as_bytes(), version);
-        let tmp = self.tmp();
-        let admission = self.admission.get().cloned();
-        if let Some(a) = &admission {
-            a.admit(tenant, body.len() as u64)?;
+        if staged.version <= newest {
+            staged.renumber(newest + 1)?;
+        } else if !staged.path.try_exists()? {
+            return Err(Error::Corrupt("manifest missing"));
         }
-        let landed = (|| -> Result<()> {
-            self.ensure_dir(path.parent().expect("manifest path has a parent"))?;
-            {
-                let mut file = OpenOptions::new().create_new(true).write(true).open(&tmp)?;
-                file.write_all(&body).and_then(|()| file.sync_data())?;
-            }
-            fs::rename(&tmp, &path)?;
-            if let Some(dir) = path.parent() {
-                sync_dir(dir)?;
-            }
-            Ok(())
-        })();
-        if let Err(e) = landed {
-            let _ = fs::remove_file(&tmp);
-            if let Some(a) = &admission {
-                a.release(tenant, body.len() as u64);
-            }
-            return Err(e);
-        }
-        if let Some(a) = &admission {
-            a.release(tenant, body.len() as u64);
-        }
-        let written = tx.execute(
+        let version = staged.version as i64;
+        tx.execute(
             "INSERT INTO manifests(tenant_id, kind, name, version, digest, entries, payload_len, created_ms, refs_indexed)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1)",
             (
                 tenant.as_bytes().as_slice(),
-                kind.code() as i64,
-                name.as_bytes(),
-                version as i64,
-                digest.as_bytes().as_slice(),
-                entries.len() as i64,
+                kind,
+                staged.name.as_bytes(),
+                version,
+                staged.digest.as_bytes().as_slice(),
+                staged.refs.len() as i64,
                 payload_len as i64,
                 UnixMillis::now().0,
             ),
-        );
-        if written.is_err() {
-            let _ = fs::remove_file(&path);
-        }
-        written?;
-        let mut ref_stmt = tx.prepare(
+        )?;
+        let mut ref_stmt = tx.prepare_cached(
             "INSERT OR IGNORE INTO manifest_refs(tenant_id, kind, name, version, digest)
              VALUES (?1, ?2, ?3, ?4, ?5)",
         )?;
-        for entry in entries {
+        for (digest, _) in &staged.refs {
             ref_stmt.execute(params![
                 tenant.as_bytes().as_slice(),
-                kind.code() as i64,
-                name.as_bytes(),
-                version as i64,
-                entry.digest.as_bytes().as_slice(),
+                kind,
+                staged.name.as_bytes(),
+                version,
+                digest.as_bytes().as_slice(),
             ])?;
         }
-        Ok(version)
+        staged.committed = true;
+        Ok(staged.version)
     }
 
     pub fn manifest(
@@ -1597,32 +1644,52 @@ impl Objects {
         ttl_ms: i64,
         now: UnixMillis,
     ) -> Result<UploadId> {
-        if ttl_ms <= 0 || ttl_ms > MAX_UPLOAD_TTL_MS {
-            return Err(Error::InvalidInput("upload ttl"));
-        }
+        let staged = self.stage_upload(declared_len)?;
+        self.open_upload(tx, staged, tenant, digest, ttl_ms, now)
+    }
+
+    /// Creates and syncs the file of an upload before the transaction that opens it; it is removed again if the
+    /// upload is never opened.
+    pub fn stage_upload(&self, declared_len: u64) -> Result<StagedUpload> {
         if declared_len > MAX_UPLOAD_BYTES {
             return Err(Error::InvalidInput("upload length"));
         }
+        self.ensure_dir(&self.root.join(INCOMING_DIR))?;
+        let id = UploadId::new();
+        let path = self.upload_path(id);
+        let file = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&path)?;
+        let staged = StagedUpload {
+            id,
+            declared_len,
+            path,
+            opened: false,
+        };
+        file.set_len(declared_len).and_then(|()| file.sync_data())?;
+        Ok(staged)
+    }
+
+    pub fn open_upload(
+        &self,
+        tx: &Transaction<'_>,
+        mut staged: StagedUpload,
+        tenant: TenantId,
+        digest: Option<Digest>,
+        ttl_ms: i64,
+        now: UnixMillis,
+    ) -> Result<UploadId> {
+        if ttl_ms <= 0 || ttl_ms > MAX_UPLOAD_TTL_MS {
+            return Err(Error::InvalidInput("upload ttl"));
+        }
+        let (id, declared_len) = (staged.id, staged.declared_len);
         let owed = self.owed(tx, tenant)?;
         crate::retention::check_tenant(tx, &self.deployment(), tenant, owed, declared_len)?;
         if let Some(a) = self.admission.get() {
             a.check(declared_len)?;
         }
-        self.ensure_dir(&self.root.join(INCOMING_DIR))?;
-        let id = UploadId::new();
-        let path = self.upload_path(id);
-        {
-            let file = OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .open(&path)?;
-            let result = file.set_len(declared_len).and_then(|()| file.sync_data());
-            if result.is_err() {
-                let _ = fs::remove_file(&path);
-            }
-            result?;
-        }
-        let written = tx.execute(
+        tx.execute(
             "INSERT INTO uploads(id, tenant_id, declared_len, digest, ranges, expires_ms, created_ms)
              VALUES (?1, ?2, ?3, ?4, X'', ?5, ?6)",
             params![
@@ -1633,11 +1700,8 @@ impl Objects {
                 now.0 + ttl_ms,
                 now.0,
             ],
-        );
-        if written.is_err() {
-            let _ = fs::remove_file(&path);
-        }
-        written?;
+        )?;
+        staged.opened = true;
         Ok(id)
     }
 
@@ -1669,25 +1733,26 @@ impl Objects {
         })
     }
 
-    fn upload_lock(&self, id: UploadId) -> std::sync::MutexGuard<'_, ()> {
-        let bytes = id.as_bytes();
-        let stripe =
-            (u64::from_le_bytes(bytes[8..16].try_into().expect("8")) as usize) % UPLOAD_STRIPES;
-        self.upload_io[stripe]
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-    }
-
-    pub fn write_chunk(
+    /// What the file work of a chunk or a seal needs of the session, read before that work so it runs with no
+    /// database connection held. [`Objects::record_chunk`] and [`Objects::finish_seal`] read the row again.
+    pub fn upload_session(
         &self,
         conn: &Connection,
         tenant: TenantId,
         id: UploadId,
+    ) -> Result<UploadSession> {
+        let row = upload_row(conn, tenant, id)?.ok_or(Error::NotFound)?;
+        Ok(UploadSession { tenant, id, row })
+    }
+
+    pub fn write_chunk(
+        &self,
+        session: UploadSession,
         offset: u64,
         bytes: &[u8],
         now: UnixMillis,
     ) -> Result<Touch<ChunkWritten>> {
-        let row = upload_row(conn, tenant, id)?.ok_or(Error::NotFound)?;
+        let UploadSession { tenant, id, row } = session;
         if row.state != UploadState::Open {
             return Err(Error::Conflict);
         }
@@ -1715,7 +1780,7 @@ impl Objects {
             admission,
         };
         {
-            let _io = self.upload_lock(id);
+            let _io = self.in_flight.enter(Work::Upload(id));
             let mut file = OpenOptions::new().write(true).open(self.upload_path(id))?;
             file.seek(SeekFrom::Start(offset))?;
             file.write_all(bytes)?;
@@ -1759,7 +1824,8 @@ impl Objects {
         bytes: &[u8],
         now: UnixMillis,
     ) -> Result<u64> {
-        match self.write_chunk(tx, tenant, id, offset, bytes, now)? {
+        let session = self.upload_session(tx, tenant, id)?;
+        match self.write_chunk(session, offset, bytes, now)? {
             Touch::Ready(chunk) => self.record_chunk(tx, chunk),
             Touch::Expired => Err(Error::InvalidInput("upload expired")),
         }
@@ -1790,14 +1856,8 @@ impl Objects {
         let _ = fs::remove_file(self.upload_path(id));
     }
 
-    pub fn prepare_seal(
-        &self,
-        conn: &Connection,
-        tenant: TenantId,
-        id: UploadId,
-        now: UnixMillis,
-    ) -> Result<Touch<SealPlan>> {
-        let row = upload_row(conn, tenant, id)?.ok_or(Error::NotFound)?;
+    pub fn prepare_seal(&self, session: UploadSession, now: UnixMillis) -> Result<Touch<SealPlan>> {
+        let UploadSession { tenant, id, row } = session;
         if row.state == UploadState::Committed {
             let digest = row.object_digest.ok_or(Error::Corrupt("upload digest"))?;
             return Ok(Touch::Ready(SealPlan {
@@ -1822,7 +1882,7 @@ impl Objects {
             return Err(Error::InvalidInput("upload incomplete"));
         }
         let path = self.upload_path(id);
-        let _io = self.upload_lock(id);
+        let _io = self.in_flight.enter(Work::Upload(id));
         let recovered = !path.exists();
         let digest = if recovered {
             row.digest.ok_or(Error::Corrupt("upload file"))?
@@ -1931,7 +1991,8 @@ impl Objects {
         id: UploadId,
         now: UnixMillis,
     ) -> Result<Digest> {
-        match self.prepare_seal(tx, tenant, id, now)? {
+        let session = self.upload_session(tx, tenant, id)?;
+        match self.prepare_seal(session, now)? {
             Touch::Ready(plan) => self.finish_seal(tx, plan),
             Touch::Expired => Err(Error::InvalidInput("upload expired")),
         }
@@ -2534,6 +2595,136 @@ impl Drop for Reader {
     fn drop(&mut self) {
         unpin(&mut lock_pins(&self.pins), self.key);
     }
+}
+
+/// A manifest whose file is on disk and whose row is not yet written.
+pub struct StagedManifest {
+    tenant: TenantId,
+    kind: Kind,
+    name: String,
+    version: u64,
+    digest: Digest,
+    refs: Vec<(Digest, u64)>,
+    path: PathBuf,
+    committed: bool,
+}
+
+impl StagedManifest {
+    pub fn is_for(&self, tenant: TenantId, name: &str) -> bool {
+        self.tenant == tenant && self.name == name
+    }
+
+    /// Another manifest of this name committed since the file was written: moves it to the first free version
+    /// from `version` on, never over a file that is there.
+    fn renumber(&mut self, mut version: u64) -> Result<()> {
+        let dir = self.path.parent().expect("manifest path has a parent");
+        let path = loop {
+            let path = dir.join(version.to_string());
+            match fs::hard_link(&self.path, &path) {
+                Ok(()) => break path,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => version += 1,
+                Err(e) => return Err(Error::Io(e)),
+            }
+        };
+        let synced = sync_dir(dir);
+        let _ = fs::remove_file(std::mem::replace(&mut self.path, path));
+        self.version = version;
+        synced
+    }
+}
+
+impl Drop for StagedManifest {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// The highest version with a file in one manifest's directory, or 0.
+fn newest_version(dir: &Path) -> Result<u64> {
+    let mut newest = 0;
+    for entry in fs::read_dir(dir)? {
+        if let Some(version) = entry?.file_name().to_str().and_then(|n| n.parse().ok()) {
+            newest = newest.max(version);
+        }
+    }
+    Ok(newest)
+}
+
+/// An upload whose file is on disk and whose row is not yet written.
+pub struct StagedUpload {
+    id: UploadId,
+    declared_len: u64,
+    path: PathBuf,
+    opened: bool,
+}
+
+impl Drop for StagedUpload {
+    fn drop(&mut self) {
+        if !self.opened {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+struct Charge {
+    admission: Arc<Admission>,
+    tenant: TenantId,
+    bytes: u64,
+}
+
+impl Drop for Charge {
+    fn drop(&mut self) {
+        self.admission.release(self.tenant, self.bytes);
+    }
+}
+
+/// File work that must not run twice at once.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Work {
+    Upload(UploadId),
+    Fetch(TenantId, Digest),
+}
+
+/// The work running now. Work on one key waits for that key alone, however long another upload takes to hash.
+#[derive(Default)]
+struct InFlight {
+    keys: Mutex<HashSet<Work>>,
+    done: Condvar,
+}
+
+impl InFlight {
+    fn enter(&self, work: Work) -> Entered<'_> {
+        let mut keys = self.keys.lock().unwrap_or_else(|p| p.into_inner());
+        while !keys.insert(work) {
+            keys = self.done.wait(keys).unwrap_or_else(|p| p.into_inner());
+        }
+        Entered { all: self, work }
+    }
+}
+
+struct Entered<'a> {
+    all: &'a InFlight,
+    work: Work,
+}
+
+impl Drop for Entered<'_> {
+    fn drop(&mut self) {
+        self.all
+            .keys
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&self.work);
+        self.all.done.notify_all();
+    }
+}
+
+/// One upload's row as read before its file work.
+pub struct UploadSession {
+    tenant: TenantId,
+    id: UploadId,
+    row: UploadRow,
 }
 
 struct UploadRow {
