@@ -692,14 +692,6 @@ fn queued_attempts(api: &Api) -> i64 {
 fn a_damaged_or_unreadable_manifest_delays_no_other_attempt_and_no_expiry() {
     let api = Api::start();
     let now = UnixMillis::now().0;
-    // Older than the retention window, so only expiry removes it.
-    let (run, job, attempt) = api.attempt(SHA_B, 1_000);
-    api.junit(
-        run,
-        job,
-        attempt,
-        &report(&[junit_case("com.acme.Calc", "ancient", false)]),
-    );
     // Damaged for good: these contribute nothing and leave the queue.
     unreadable_report(&api, now - 5_000, |path| {
         std::fs::write(path, b"rot").unwrap()
@@ -711,6 +703,30 @@ fn a_damaged_or_unreadable_manifest_delays_no_other_attempt_and_no_expiry() {
             std::fs::create_dir(path).unwrap();
         });
     }
+    // Older than the retention window, and written while the queue holds attempts that fail.
+    let (_, _, ancient) = api.attempt(SHA_B, 1_000);
+    let (tenant, repo) = (api.tenant, api.repo);
+    api.store
+        .writer()
+        .write(move |tx| {
+            outcomes::ingest(
+                tx,
+                &outcomes::Attempt {
+                    tenant,
+                    repo,
+                    attempt: ancient,
+                    sha: SHA_B,
+                },
+                1_000,
+                &[outcomes::Outcome {
+                    identity: "com.acme.Calc::ancient",
+                    suite: Some("com.acme.Calc"),
+                    name: "ancient",
+                    status: outcomes::Status::Passed,
+                }],
+            )
+        })
+        .unwrap();
     let (run, job, attempt) = api.attempt(SHA_A, now - 1_000);
     api.junit(
         run,
