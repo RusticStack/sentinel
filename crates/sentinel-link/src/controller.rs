@@ -5075,6 +5075,14 @@ impl Controller {
         &self.inner.stats
     }
 
+    /// Whether the threads that accept workers, place attempts and maintain storage still run. They end before a
+    /// shutdown only by a panic.
+    pub fn running(&self) -> bool {
+        [&self.acceptor, &self.dispatcher, &self.maintainer]
+            .into_iter()
+            .all(|thread| thread.as_ref().is_some_and(|thread| !thread.is_finished()))
+    }
+
     pub fn shutdown(mut self, timeout: Duration) -> bool {
         self.inner.stop.store(true, Ordering::Release);
         self.inner.wake();

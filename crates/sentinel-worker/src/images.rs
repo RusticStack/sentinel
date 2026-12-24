@@ -576,11 +576,21 @@ impl Images {
         state.version += 1;
     }
 
-    pub fn reclaimable(&self, images: &[podman::StoredImage], budget: u64) -> Vec<String> {
+    /// Images of a Podman store to remove to bring it back under `budget`: least recently used first, never one a
+    /// container uses, one used within `IMAGE_KEEP`, one being pulled, or `pinned`, the id of the image this
+    /// worker is configured to run (asked for only when something has to go: no job names it, so its last use is
+    /// not known here, and pulling it again costs the next runner a minute).
+    pub fn reclaimable(
+        &self,
+        images: &[podman::StoredImage],
+        budget: u64,
+        pinned: impl FnOnce() -> Option<String>,
+    ) -> Vec<String> {
         let total: u64 = images.iter().map(|i| i.bytes).sum();
         if total <= budget {
             return Vec::new();
         }
+        let pinned = pinned();
         let state = self.state();
         let now = Instant::now();
         let pulling: HashSet<&str> = state
@@ -591,6 +601,7 @@ impl Images {
         let mut candidates: Vec<(&podman::StoredImage, Option<Instant>)> = images
             .iter()
             .filter(|i| i.containers == 0 && !pulling.contains(i.digest.as_str()))
+            .filter(|i| pinned.as_ref() != Some(&i.id))
             .map(|i| (i, state.used.get(i.digest.as_str()).copied()))
             .filter(|(_, used)| used.is_none_or(|t| now.duration_since(t) >= IMAGE_KEEP))
             .collect();
@@ -609,16 +620,22 @@ impl Images {
 
     /// Cached microVM root file systems to remove to bring the guest images back under their share of the
     /// image budget (`over` bytes, see [`guest_overage`]): least recently used first, never one a live attempt
-    /// holds (`in_use`), one used within `IMAGE_KEEP` (an attempt may be about to boot from it) or one whose
-    /// digest is being pulled.
-    pub fn reclaimable_guests(&self, guests: &[GuestEntry], over: u64) -> Vec<String> {
+    /// holds (`in_use`), one used within `IMAGE_KEEP` (an attempt may be about to boot from it), one whose
+    /// digest is being pulled or the `pinned` digest, the image this worker's runners boot from.
+    pub fn reclaimable_guests(
+        &self,
+        guests: &[GuestEntry],
+        over: u64,
+        pinned: Option<&str>,
+    ) -> Vec<String> {
         let state = self.state();
-        let pulling: HashSet<&str> = state
+        let kept: HashSet<&str> = state
             .pulling
             .keys()
             .filter_map(|k| k.image.split_once('@').map(|(_, d)| d))
+            .chain(pinned)
             .collect();
-        plan_guest_reclaim(guests, &pulling, over, SystemTime::now())
+        plan_guest_reclaim(guests, &kept, over, SystemTime::now())
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -637,7 +654,7 @@ pub fn guest_overage(guest_total: u64, podman_total: u64, budget: u64) -> u64 {
 
 fn plan_guest_reclaim(
     guests: &[GuestEntry],
-    pulling: &HashSet<&str>,
+    kept: &HashSet<&str>,
     over: u64,
     now: SystemTime,
 ) -> Vec<String> {
@@ -646,7 +663,7 @@ fn plan_guest_reclaim(
     }
     let mut candidates: Vec<&GuestEntry> = guests
         .iter()
-        .filter(|g| !g.in_use && !pulling.contains(g.digest.as_str()))
+        .filter(|g| !g.in_use && !kept.contains(g.digest.as_str()))
         .filter(|g| {
             now.duration_since(g.used)
                 .is_ok_and(|age| age >= IMAGE_KEEP)
@@ -750,11 +767,35 @@ mod tests {
             stored("cc", 300, 0, "sha256:recent"),
             stored("dd", 400, 0, "sha256:unknown"),
         ];
-        assert!(images.reclaimable(&store, 1_000).is_empty());
-        assert_eq!(images.reclaimable(&store, 300), ["dd", "aa"]);
-        assert_eq!(images.reclaimable(&store, 950), ["dd"]);
+        assert!(images.reclaimable(&store, 1_000, || None).is_empty());
+        assert_eq!(images.reclaimable(&store, 300, || None), ["dd", "aa"]);
+        assert_eq!(images.reclaimable(&store, 950, || None), ["dd"]);
         images.record("r@sha256:old");
-        assert_eq!(images.reclaimable(&store, 300), ["dd"]);
+        assert_eq!(images.reclaimable(&store, 300, || None), ["dd"]);
+    }
+
+    /// The store lists an image by its manifest's digest, which is not always the digest the configuration names, so
+    /// the configured image is recognized by its id.
+    #[test]
+    fn the_image_the_worker_is_configured_to_run_is_never_reclaimed() {
+        let images = Images::new(PathBuf::new());
+        let store = [
+            stored("runner", 400, 0, "sha256:another-digest-of-it"),
+            stored("job", 100, 0, "sha256:job"),
+        ];
+        assert_eq!(
+            images.reclaimable(&store, 50, || Some("runner".into())),
+            ["job"]
+        );
+        let hours = Duration::from_secs(24 * 3_600);
+        let guests = [
+            guest("runner", "sha256:runner", 400, hours),
+            guest("job", "sha256:job", 100, hours / 2),
+        ];
+        assert_eq!(
+            images.reclaimable_guests(&guests, u64::MAX, Some("sha256:runner")),
+            ["job"]
+        );
     }
 
     fn waiters(images: &Images, image: &str) -> usize {
@@ -1307,13 +1348,16 @@ mod tests {
             guest("recent", "sha256:recent", 400, Duration::from_secs(5)),
             guest("middle", "sha256:middle", 300, hour * 2),
         ];
-        assert!(images.reclaimable_guests(&guests, 0).is_empty());
+        assert!(images.reclaimable_guests(&guests, 0, None).is_empty());
         // Least recently used first, stopping once enough is freed.
-        assert_eq!(images.reclaimable_guests(&guests, 250), ["older", "old"]);
-        assert_eq!(images.reclaimable_guests(&guests, 200), ["older"]);
+        assert_eq!(
+            images.reclaimable_guests(&guests, 250, None),
+            ["older", "old"]
+        );
+        assert_eq!(images.reclaimable_guests(&guests, 200, None), ["older"]);
         // Asking for more than there is takes every idle one and still spares the recent one.
         assert_eq!(
-            images.reclaimable_guests(&guests, u64::MAX),
+            images.reclaimable_guests(&guests, u64::MAX, None),
             ["older", "old", "middle"]
         );
         // An image whose digest is being pulled right now may be about to boot.
@@ -1321,7 +1365,10 @@ mod tests {
             PullKey::anonymous("example.test/i@sha256:older"),
             Arc::new(Pull::default()),
         );
-        assert_eq!(images.reclaimable_guests(&guests, 200), ["old", "middle"]);
+        assert_eq!(
+            images.reclaimable_guests(&guests, 200, None),
+            ["old", "middle"]
+        );
     }
 
     #[test]
@@ -1334,8 +1381,12 @@ mod tests {
         };
         let guests = [busy, guest("idle", "sha256:idle", 100, hour * 2)];
         // The busy image is the least recently used by far, and still not offered.
-        assert_eq!(images.reclaimable_guests(&guests, u64::MAX), ["idle"]);
-        assert!(images.reclaimable_guests(&guests[..1], u64::MAX).is_empty());
+        assert_eq!(images.reclaimable_guests(&guests, u64::MAX, None), ["idle"]);
+        assert!(
+            images
+                .reclaimable_guests(&guests[..1], u64::MAX, None)
+                .is_empty()
+        );
     }
 
     #[test]

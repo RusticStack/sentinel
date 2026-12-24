@@ -80,6 +80,14 @@ graphroot = "$root/containers"
 [storage.options]
 additionalimagestores = ["$HOME/.local/share/containers/storage"]
 CONF
+# Tests with a store of their own pull their images anew; Docker Hub's anonymous limit is per address.
+export CONTAINERS_REGISTRIES_CONF=$root/registries.conf
+cat >"$CONTAINERS_REGISTRIES_CONF" <<CONF
+[[registry]]
+location = "docker.io"
+[[registry.mirror]]
+location = "mirror.gcr.io"
+CONF
 export CARGO_TARGET_DIR=$root/target TMPDIR=$root/tmp CARGO_TERM_COLOR=never
 export CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-$(( ($(nproc) + 2) / 3 ))}
 export GIT_CONFIG_COUNT=3

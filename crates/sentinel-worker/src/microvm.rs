@@ -3073,7 +3073,7 @@ mod tests {
         // A 12 000 byte budget with nothing else in the store: 3 000 bytes must go.
         let over = crate::images::guest_overage(total, 0, 12_000);
         assert_eq!(over, 3_000);
-        let victims = images.reclaimable_guests(&guests, over);
+        let victims = images.reclaimable_guests(&guests, over, None);
         // The held image is skipped; of the rest the 9 h one (2 000 bytes) goes first, then the 3 h one
         // (1 000 bytes), which is enough. The 1 h image is untouched.
         assert_eq!(victims, [keys[1].clone(), keys[0].clone()]);

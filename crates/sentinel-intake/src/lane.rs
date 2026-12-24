@@ -88,6 +88,11 @@ impl Lane {
     pub fn waker(&self) -> Waker {
         self.0.waker()
     }
+
+    /// Whether the lane's threads still run.
+    pub fn running(&self) -> bool {
+        self.0.running()
+    }
 }
 
 impl<N: Fn(&Batch) + Send + Sync + 'static> Work for Intake<N> {

@@ -1805,10 +1805,91 @@ enum Running {
     #[cfg(feature = "worker")]
     Worker {
         handle: Arc<sentinel_link::worker::Handle>,
-        thread: std::thread::JoinHandle<()>,
+        thread: std::thread::JoinHandle<sentinel_link::Result<()>>,
         tailcat: Option<Arc<sentinel_link::tailcat::Forward>>,
         metrics: Arc<crate::worker_metrics::Metrics>,
     },
+}
+
+/// How often the main thread, while it waits for a signal, checks that the role's threads still run.
+const SUPERVISE_INTERVAL: Duration = Duration::from_secs(1);
+
+impl Running {
+    /// The first of the role's long-lived threads that has ended. None of them ends while the service runs, except
+    /// by a panic or, for the worker's link, a refusal it must not retry; the process then has to end too, so that
+    /// the service manager starts it again or shows the operator why it cannot.
+    fn ended(&self) -> Option<&'static str> {
+        match self {
+            Running::Idle => None,
+            #[cfg(feature = "server")]
+            Running::Server {
+                controller,
+                api,
+                maintenance,
+                store: _,
+                lane,
+                poll,
+                schedules,
+                github_lanes,
+                mail,
+                tailcat,
+                replicator,
+                backups,
+            } => [
+                ("controller", controller.running()),
+                ("api", api.running()),
+                ("maintenance", !maintenance.thread.is_finished()),
+                ("intake", lane.running()),
+                ("poll", poll.running()),
+                ("schedules", schedules.running()),
+                (
+                    "github",
+                    github_lanes
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .as_ref()
+                        .is_none_or(GithubLanes::running),
+                ),
+                ("mail", mail.as_ref().is_none_or(|mail| mail.running())),
+                (
+                    "tailcat",
+                    tailcat
+                        .as_ref()
+                        .is_none_or(|tailcat| !tailcat.refresher.is_finished()),
+                ),
+                (
+                    "replication",
+                    replicator
+                        .as_ref()
+                        .is_none_or(|replicator| replicator.running()),
+                ),
+                (
+                    "backup",
+                    backups
+                        .as_ref()
+                        .is_none_or(|(_, thread)| !thread.is_finished()),
+                ),
+            ]
+            .into_iter()
+            .find_map(|(name, running)| (!running).then_some(name)),
+            #[cfg(feature = "worker")]
+            Running::Worker {
+                thread, metrics, ..
+            } => {
+                if thread.is_finished() {
+                    Some("link")
+                } else if metrics
+                    .executor
+                    .get()
+                    .is_some_and(|executor| !executor.watched())
+                {
+                    Some("lease watchdog")
+                } else {
+                    None
+                }
+            }
+        }
+    }
 }
 
 /// The lanes that act as the GitHub App: started at boot when an App is configured, or when a
@@ -1816,9 +1897,16 @@ enum Running {
 /// then the check publisher.
 #[cfg(feature = "server")]
 struct GithubLanes {
-    _members: Box<sentinel_checks::Members>,
-    _reconcile: Box<sentinel_checks::Reconcile>,
-    _checks: Box<sentinel_checks::Lane>,
+    members: Box<sentinel_checks::Members>,
+    reconcile: Box<sentinel_checks::Reconcile>,
+    checks: Box<sentinel_checks::Lane>,
+}
+
+#[cfg(feature = "server")]
+impl GithubLanes {
+    fn running(&self) -> bool {
+        self.members.running() && self.reconcile.running() && self.checks.running()
+    }
 }
 
 /// What runs when one-click setup puts a GitHub App in force: source resolution takes the App, the check lanes start
@@ -1965,9 +2053,9 @@ impl GithubLanes {
             },
         ));
         GithubLanes {
-            _members: members,
-            _reconcile: reconcile,
-            _checks: checks,
+            members,
+            reconcile,
+            checks,
         }
     }
 }
@@ -3051,28 +3139,7 @@ fn start_replicator(
 #[cfg(feature = "worker")]
 mod worker_role {
     use super::*;
-    use sentinel_core::AttemptId;
-    use sentinel_link::session::{Capacity, Executor as LinkExecutor, Offer};
-
-    struct NoExecutor;
-    impl LinkExecutor for NoExecutor {
-        fn offered(&self, offer: &Offer) -> bool {
-            tracing::warn!(event = "offer_declined", attempt = %offer.attempt, job = %offer.job, "no executor: rootless Podman is unavailable");
-            false
-        }
-        fn stop(&self, _: AttemptId) {}
-        fn cancel(&self, _: AttemptId) {}
-        fn held(&self) -> Vec<AttemptId> {
-            Vec::new()
-        }
-        fn renewed(&self, _: sentinel_core::UnixMillis) {}
-        fn attached(&self, _: sentinel_link::session::Reporter) {}
-        fn detached(&self) {}
-        fn spec(&self, _: AttemptId, _: sentinel_link::session::JobContext, _: Vec<u8>) {}
-        fn no_spec(&self, _: AttemptId) {}
-        fn log_acked(&self, _: AttemptId, _: u64) {}
-        fn log_refused(&self, _: AttemptId) {}
-    }
+    use sentinel_link::session::Capacity;
 
     #[expect(
         clippy::too_many_arguments,
@@ -3090,7 +3157,7 @@ mod worker_role {
         runtime: sentinel_worker::attempt::Runtime,
         metrics: Arc<crate::worker_metrics::Metrics>,
         registry_cache: Option<RegistryCacheSetting>,
-    ) -> Box<dyn LinkExecutor> {
+    ) -> Result<sentinel_worker::executor::Executor, Error> {
         let dispatch = tracing::dispatcher::get_default(Clone::clone);
         let span = tracing::Span::current();
         let counted = Arc::clone(&metrics);
@@ -3098,6 +3165,20 @@ mod worker_role {
             counted.count(&notice);
             tracing::dispatcher::with_default(&dispatch, || {
                 span.in_scope(|| match notice {
+                    sentinel_worker::executor::Notice::Ready { runtime, recovered } => {
+                        tracing::info!(
+                            event = "executor_ready",
+                            podman = %runtime.version,
+                            oci_runtime = %runtime.oci_runtime,
+                            cgroup_manager = %runtime.cgroup_manager,
+                            leftovers = recovered.leftovers.len(),
+                            containers_removed = recovered.containers_removed,
+                            workspaces_removed = recovered.workspaces_removed
+                        );
+                    }
+                    sentinel_worker::executor::Notice::NotReady { error, retry } => {
+                        tracing::warn!(event = "executor_unavailable", error = %error, retry_ms = retry.as_millis() as u64, "this worker states no capacity and takes no work until this is resolved");
+                    }
                     sentinel_worker::executor::Notice::Started(attempt) => {
                         tracing::info!(event = "attempt_started", attempt = %attempt);
                     }
@@ -3178,102 +3259,85 @@ mod worker_role {
                 })
             })
         };
-        match sentinel_worker::executor::Executor::start(
+        let executor = sentinel_worker::executor::Executor::start(
             data_dir.to_path_buf(),
             worker,
             notify,
             git_mirrors,
-        ) {
-            Ok(executor) => {
-                executor.set_spool_limits(
-                    spool
-                        .0
-                        .unwrap_or(sentinel_worker::spool::DEFAULT_SPOOL_RESERVE),
-                    spool
-                        .1
-                        .unwrap_or(sentinel_worker::spool::DEFAULT_SPOOL_QUOTA),
+        )
+        .map_err(|error| Error::runtime(format!("cannot start the executor: {error}")))?;
+        executor.set_spool_limits(
+            spool
+                .0
+                .unwrap_or(sentinel_worker::spool::DEFAULT_SPOOL_RESERVE),
+            spool
+                .1
+                .unwrap_or(sentinel_worker::spool::DEFAULT_SPOOL_QUOTA),
+        );
+        let sized = sentinel_worker::executor::StorageBudgets::sized(
+            sentinel_worker::spool::filesystem_bytes(data_dir).unwrap_or(0),
+        );
+        let budgets = sentinel_worker::executor::StorageBudgets {
+            cache_bytes: budgets[0].unwrap_or(sized.cache_bytes),
+            mirror_bytes: budgets[1].unwrap_or(sized.mirror_bytes),
+            image_bytes: budgets[2].unwrap_or(sized.image_bytes),
+        };
+        tracing::info!(
+            event = "worker_budgets",
+            cache_bytes = budgets.cache_bytes,
+            mirror_bytes = budgets.mirror_bytes,
+            image_bytes = budgets.image_bytes
+        );
+        executor.set_storage_budgets(budgets);
+        executor.set_measured_disk(measured_disk);
+        executor.set_job_network(network);
+        if let Some(setting) = &registry_cache
+            && let Some(cache) = start_registry_cache(data_dir, setting)
+        {
+            executor.set_registry_cache(cache);
+        }
+        let runner_image = runner.image.as_ref().map(|image| image.as_str().to_owned());
+        let runner_sandbox = runner.sandbox;
+        if runner_image.is_some()
+            && runner_sandbox == sentinel_worker::runner::Sandbox::Microvm
+            && runtime.microvm.is_none()
+        {
+            tracing::warn!(
+                event = "runner_microvm_unavailable",
+                "runner.sandbox = \"microvm\" but the microVM setup is not ready: this worker declines every runner offer"
+            );
+        }
+        executor.set_runner_policy(runner);
+        let microvm_egress =
+            network == sentinel_worker::podman::Network::Egress && runtime.microvm.is_some();
+        executor.set_runtime(runtime);
+        if network == sentinel_worker::podman::Network::Egress {
+            tracing::warn!(
+                event = "job_egress_enabled",
+                "job containers on this worker have outbound network (job_network = \"egress\")"
+            );
+        }
+        if let Some(image) = runner_image {
+            tracing::info!(
+                event = "runner_mode_ready",
+                image,
+                sandbox = runner_sandbox.as_str(),
+                egress = network == sentinel_worker::podman::Network::Egress,
+                "this worker starts one ephemeral GitHub Actions runner per leased job"
+            );
+        }
+        if microvm_egress {
+            let missing = sentinel_worker::microvm::net::missing_prerequisites();
+            if !missing.is_empty() {
+                tracing::warn!(
+                    event = "microvm_egress_unavailable",
+                    missing = %missing.join(", "),
+                    "microVM jobs on this worker cannot get network until these are installed"
                 );
-                let sized = sentinel_worker::executor::StorageBudgets::sized(
-                    sentinel_worker::spool::filesystem_bytes(data_dir).unwrap_or(0),
-                );
-                let budgets = sentinel_worker::executor::StorageBudgets {
-                    cache_bytes: budgets[0].unwrap_or(sized.cache_bytes),
-                    mirror_bytes: budgets[1].unwrap_or(sized.mirror_bytes),
-                    image_bytes: budgets[2].unwrap_or(sized.image_bytes),
-                };
-                tracing::info!(
-                    event = "worker_budgets",
-                    cache_bytes = budgets.cache_bytes,
-                    mirror_bytes = budgets.mirror_bytes,
-                    image_bytes = budgets.image_bytes
-                );
-                executor.set_storage_budgets(budgets);
-                executor.set_measured_disk(measured_disk);
-                executor.set_job_network(network);
-                if let Some(setting) = &registry_cache
-                    && let Some(cache) = start_registry_cache(data_dir, setting)
-                {
-                    executor.set_registry_cache(cache);
-                }
-                let runner_image = runner.image.as_ref().map(|image| image.as_str().to_owned());
-                let runner_sandbox = runner.sandbox;
-                if runner_image.is_some()
-                    && runner_sandbox == sentinel_worker::runner::Sandbox::Microvm
-                    && runtime.microvm.is_none()
-                {
-                    tracing::warn!(
-                        event = "runner_microvm_unavailable",
-                        "runner.sandbox = \"microvm\" but the microVM setup is not ready: this worker declines every runner offer"
-                    );
-                }
-                executor.set_runner_policy(runner);
-                let microvm_egress = network == sentinel_worker::podman::Network::Egress
-                    && runtime.microvm.is_some();
-                executor.set_runtime(runtime);
-                if network == sentinel_worker::podman::Network::Egress {
-                    tracing::warn!(
-                        event = "job_egress_enabled",
-                        "job containers on this worker have outbound network (job_network = \"egress\")"
-                    );
-                }
-                if let Some(image) = runner_image {
-                    tracing::info!(
-                        event = "runner_mode_ready",
-                        image,
-                        sandbox = runner_sandbox.as_str(),
-                        egress = network == sentinel_worker::podman::Network::Egress,
-                        "this worker starts one ephemeral GitHub Actions runner per leased job"
-                    );
-                }
-                if microvm_egress {
-                    let missing = sentinel_worker::microvm::net::missing_prerequisites();
-                    if !missing.is_empty() {
-                        tracing::warn!(
-                            event = "microvm_egress_unavailable",
-                            missing = %missing.join(", "),
-                            "microVM jobs on this worker cannot get network until these are installed"
-                        );
-                    }
-                }
-                let runtime = executor.runtime();
-                let recovered = executor.recovered();
-                tracing::info!(
-                    event = "executor_ready",
-                    podman = %runtime.version,
-                    oci_runtime = %runtime.oci_runtime,
-                    cgroup_manager = %runtime.cgroup_manager,
-                    leftovers = recovered.leftovers.len(),
-                    containers_removed = recovered.containers_removed,
-                    workspaces_removed = recovered.workspaces_removed
-                );
-                let _ = metrics.executor.set(executor.clone());
-                Box::new(executor)
-            }
-            Err(error) => {
-                tracing::warn!(event = "executor_unavailable", error = %error, "offers will be declined");
-                Box::new(NoExecutor)
             }
         }
+        let _ = metrics.executor.set(executor.clone());
+        Ok(executor)
     }
 
     /// The isolation preference and microVM setup a worker configuration states (the default preference and
@@ -3744,7 +3808,7 @@ mod worker_role {
             runtime,
             Arc::clone(&metrics),
             link.registry_cache.clone(),
-        );
+        )?;
         if let Some(listen) = link.metrics_listen {
             let bound = crate::worker_metrics::serve(
                 listen,
@@ -3767,7 +3831,7 @@ mod worker_role {
                             settings,
                             identity,
                             enrollment,
-                            &*executor,
+                            &executor,
                             &grip,
                             &|event| match event {
                                 sentinel_link::worker::Event::Connected { worker, enrolled } => {
@@ -3802,9 +3866,10 @@ mod worker_role {
                                 }
                             },
                         );
-                        if let Err(error) = outcome {
+                        if let Err(error) = &outcome {
                             tracing::error!(event = "link_failed", error = %error, "the worker will not retry an unchanged hello; fix the configuration and restart");
                         }
+                        outcome
                     })
                 })
             })
@@ -3925,10 +3990,47 @@ fn initialize_and_wait(
     tracing::info!(event = "service_initialized", data_dir = %config.data_dir.display(), service_startup_ns = elapsed_ns(service_started),
         "{role} initialized"
     );
-    receiver
-        .recv()
-        .map_err(|_| Error::runtime("shutdown channel disconnected"))?;
-    tracing::info!(event = "shutdown_requested", "{role} shutdown requested");
+    let ended = supervise(&receiver, &running)?;
+    match ended {
+        None => tracing::info!(event = "shutdown_requested", "{role} shutdown requested"),
+        Some(thread) => {
+            tracing::error!(
+                event = "thread_ended",
+                thread,
+                "a thread the {role} cannot run without has ended; the process stops"
+            );
+        }
+    }
+    let stopped = stop(running);
+    match ended {
+        Some(thread) if stopped.is_ok() => Err(Error::runtime(format!(
+            "the {thread} thread ended while the {role} was running"
+        ))),
+        _ => stopped,
+    }
+}
+
+/// Waits for a signal, or for the end of a thread the role cannot run without, which it names.
+fn supervise(
+    signals: &mpsc::Receiver<()>,
+    running: &Running,
+) -> Result<Option<&'static str>, Error> {
+    loop {
+        match signals.recv_timeout(SUPERVISE_INTERVAL) {
+            Ok(()) => return Ok(None),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if let Some(thread) = running.ended() {
+                    return Ok(Some(thread));
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(Error::runtime("shutdown channel disconnected"));
+            }
+        }
+    }
+}
+
+fn stop(running: Running) -> Result<(), Error> {
     match running {
         Running::Idle => Ok(()),
         #[cfg(feature = "server")]
@@ -3994,12 +4096,20 @@ fn initialize_and_wait(
                 executor.shutdown(WORKER_SHUTDOWN);
             }
             handle.stop();
-            let joined = thread.join().is_ok();
+            let link = thread.join();
             if let Some(forward) = tailcat {
                 forward.shutdown();
             }
-            tracing::info!(event = "link_stopped", joined);
-            Ok(())
+            tracing::info!(event = "link_stopped", joined = link.is_ok());
+            match link {
+                // The configuration error's exit status: a service manager does not start the worker again to be
+                // refused again.
+                Ok(Err(error @ sentinel_link::Error::Rejected(_))) => {
+                    Err(Error::config(error.to_string()))
+                }
+                Ok(Err(error)) => Err(Error::runtime(format!("the worker link failed: {error}"))),
+                Ok(Ok(())) | Err(_) => Ok(()),
+            }
         }
     }
 }
@@ -4562,6 +4672,33 @@ credentials_file = '/etc/sentinel/s3'
             assert!(refused.message.contains(key), "{key}: {}", refused.message);
             assert!(at(key, MIN_BUDGET_BYTES).is_ok(), "{key}");
         }
+    }
+
+    /// The process must not outlive its link thread: an active unit that takes no work is a failure nobody sees.
+    #[cfg(feature = "worker")]
+    #[test]
+    fn the_end_of_the_link_thread_ends_the_wait_for_a_signal() {
+        let running = |link: fn() -> sentinel_link::Result<()>| Running::Worker {
+            handle: Arc::new(sentinel_link::worker::Handle::new()),
+            thread: std::thread::spawn(link),
+            tailcat: None,
+            metrics: Arc::new(crate::worker_metrics::Metrics::default()),
+        };
+        let (_signal, signals) = mpsc::sync_channel(1);
+
+        let panicked = running(|| panic!("a defect in the link"));
+        assert_eq!(supervise(&signals, &panicked).ok(), Some(Some("link")));
+        assert!(stop(panicked).is_ok());
+
+        let refused = running(|| {
+            Err(sentinel_link::Error::Rejected(
+                sentinel_link::session::Rejection::Revoked,
+            ))
+        });
+        assert_eq!(supervise(&signals, &refused).ok(), Some(Some("link")));
+        let error = stop(refused).expect_err("a refusal is an error");
+        assert_eq!(error.code, 2);
+        assert!(error.message.contains("Revoked"), "{}", error.message);
     }
 
     #[test]

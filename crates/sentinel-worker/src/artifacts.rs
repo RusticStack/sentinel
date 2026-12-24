@@ -22,10 +22,10 @@ pub trait Sink: Send + Sync {
     fn offer(&self, _attempt: AttemptId, _name: &str, _entries: &[Offered], _last: bool) -> bool {
         false
     }
-    /// The entries of the closed offer the tenant already holds; `None` when the artifact was refused or the
-    /// answer never came.
-    fn held(&self, _attempt: AttemptId, _name: &str) -> Option<Vec<u32>> {
-        Some(Vec::new())
+    /// The entries of the closed offer the tenant already holds. An error settles the artifact: the code it was
+    /// refused with, or `Store` when the answer never came.
+    fn held(&self, _attempt: AttemptId, _name: &str) -> Result<Vec<u32>, ArtifactCode> {
+        Ok(Vec::new())
     }
     fn file(&self, attempt: AttemptId, path: &str, len: u64, mode: u32) -> bool;
     fn data(&self, attempt: AttemptId, seq: u32, bytes: &[u8]) -> bool;
@@ -277,8 +277,7 @@ pub fn capture(workspace: &Path, decl: &Artifact, sink: &dyn Sink, attempt: Atte
                 &offered[from..to],
                 batch + 1 == batches,
             ) {
-                sink.settle(attempt, &decl.name);
-                return Outcome::Failed;
+                return refused(sink.settle(attempt, &decl.name));
             }
         }
         Some(offered)
@@ -288,15 +287,12 @@ pub fn capture(workspace: &Path, decl: &Artifact, sink: &dyn Sink, attempt: Atte
     // The answer arrives once, for the whole offer, and holds indexes in path order.
     let mut held = match (&offered, sink.digests()) {
         (Some(_), true) => match sink.held(attempt, &decl.name) {
-            Some(mut held) => {
+            Ok(mut held) => {
                 held.sort_unstable();
                 held.dedup();
                 held
             }
-            None => {
-                sink.settle(attempt, &decl.name);
-                return Outcome::Failed;
-            }
+            Err(code) => return refused(code),
         },
         _ => Vec::new(),
     };
@@ -319,8 +315,7 @@ pub fn capture(workspace: &Path, decl: &Artifact, sink: &dyn Sink, attempt: Atte
         let len = meta.len();
         let mode = meta.mode() & 0o777;
         if !sink.file(attempt, path, len, mode) {
-            sink.settle(attempt, &decl.name);
-            return Outcome::Failed;
+            return refused(sink.settle(attempt, &decl.name));
         }
         let mut file = match resolved.readable(&pinned) {
             Ok(file) => file,
@@ -343,8 +338,7 @@ pub fn capture(workspace: &Path, decl: &Artifact, sink: &dyn Sink, attempt: Atte
                 Ok(n) => n,
             };
             if !sink.data(attempt, seq, &buf[..read]) {
-                sink.settle(attempt, &decl.name);
-                return Outcome::Failed;
+                return refused(sink.settle(attempt, &decl.name));
             }
             seq += 1;
             left -= read as u64;

@@ -104,11 +104,17 @@ pub fn leftovers(root: &Path) -> Result<Vec<Marker>> {
 // Reaping must not be best-effort: abandoning an attempt whose container still runs would let unobserved steps continue.
 pub fn recover(root: &Path, worker: WorkerId) -> Result<(Recovered, Vec<Leftover>)> {
     let mut done = Recovered::default();
+    let mut stuck = None;
     for store in podman::Store::all(root) {
-        for (_, name) in podman::owned_in(worker, &store)? {
-            podman::remove_named(&name, &store)?;
-            done.containers_removed += 1;
+        for name in podman::names_in(worker, &store)? {
+            match podman::remove_named(&name, &store) {
+                Ok(()) => done.containers_removed += 1,
+                Err(error) => stuck = Some(error),
+            }
         }
+    }
+    if let Some(error) = stuck {
+        return Err(error);
     }
     // A microVM's scope and directory, as strictly as a container: its guest may still be running steps.
     done.containers_removed += crate::microvm::reconcile(root)?;
@@ -122,6 +128,7 @@ pub fn recover(root: &Path, worker: WorkerId) -> Result<(Recovered, Vec<Leftover
         }
         let _ = fs::remove_dir_all(path.with_extension("askpass"));
     }
+    crate::runner::reap_dirs(root, |_| false);
     reap_secret_directories(root)?;
     if let Ok(entries) = fs::read_dir(root.join(sentinel_git::mirror::MIRRORS_DIR)) {
         for entry in entries.flatten() {
@@ -174,13 +181,8 @@ fn reap_secret_dir(dir: &Path) -> Result<()> {
             "secret recovery directory".into(),
         ));
     }
-    let mut count = 0usize;
     for entry in fs::read_dir(&dir)? {
         let entry = entry?;
-        count += 1;
-        if count > sentinel_protocol::limits::MAX_LIST_ITEMS {
-            return Err(crate::Error::Preparation("secret recovery bound".into()));
-        }
         let path = entry.path();
         if entry.file_type()?.is_dir() {
             fs::remove_dir_all(path)?;
@@ -207,6 +209,11 @@ mod tests {
         let staged = crate::attempt::secret_root(&root).join("live-attempt");
         fs::create_dir_all(staged.join("env")).unwrap();
         fs::write(staged.join("env/step-0.sh"), b"export T='v'\n").unwrap();
+
+        // However many there are: a worker that once left many must still start.
+        for n in 0..100 {
+            fs::create_dir(root.join(SECRET_DELIVERY_DIR).join(format!("many-{n}"))).unwrap();
+        }
 
         reap_secret_directories(&root).unwrap();
         assert!(!staged.exists());

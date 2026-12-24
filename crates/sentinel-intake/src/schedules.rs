@@ -51,7 +51,7 @@ pub struct Notice {
 }
 
 pub struct Lane {
-    _pool: Pool,
+    pool: Pool,
 }
 
 struct Schedules<N> {
@@ -101,9 +101,14 @@ impl Lane {
             max_backoff: config.max_backoff,
         };
         Lane {
-            _pool: Pool::start("sentinel-schedule", work, config.share, pace)
+            pool: Pool::start("sentinel-schedule", work, config.share, pace)
                 .expect("spawn schedule lane"),
         }
+    }
+
+    /// Whether the lane's threads still run.
+    pub fn running(&self) -> bool {
+        self.pool.running()
     }
 }
 

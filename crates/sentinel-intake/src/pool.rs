@@ -185,6 +185,11 @@ impl Pool {
     pub fn waker(&self) -> Waker {
         self.waker.clone()
     }
+
+    /// Whether every thread still runs. One ends before a shutdown only by a panic outside its items.
+    pub fn running(&self) -> bool {
+        self.threads.iter().all(|thread| !thread.is_finished())
+    }
 }
 
 impl Drop for Pool {

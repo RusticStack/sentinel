@@ -168,8 +168,8 @@ impl Sink for Publisher {
             .is_ok()
     }
 
-    fn held(&self, attempt: AttemptId, _name: &str) -> Option<Vec<u32>> {
-        Some(self.held(attempt))
+    fn held(&self, attempt: AttemptId, _name: &str) -> Result<Vec<u32>, ArtifactCode> {
+        Ok(self.held(attempt))
     }
 
     fn file(&self, attempt: AttemptId, path: &str, len: u64, mode: u32) -> bool {

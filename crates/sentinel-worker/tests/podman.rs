@@ -207,6 +207,76 @@ fn a_container_is_limited_unprivileged_offline_read_only_and_owned() {
     ws.destroy().unwrap();
 }
 
+/// Against the installed runtime: a crashed worker's job container and its runner container, which has no attempt.
+#[test]
+fn recovery_removes_the_job_and_the_runner_container_of_a_dead_worker() {
+    if !enabled() {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let authfile = authfile(temp.path());
+    podman::pull(
+        IMAGE,
+        &authfile,
+        &podman::Store::Shared,
+        Duration::from_secs(600),
+        &std::sync::atomic::AtomicBool::new(false),
+    )
+    .unwrap();
+    let id = podman::image_id(&podman::Store::Shared, IMAGE).expect("the image is held");
+    assert!(
+        podman::list_images(&podman::Store::Shared)
+            .unwrap()
+            .iter()
+            .any(|image| image.id == id)
+    );
+
+    let (worker, attempt) = (WorkerId::new(), AttemptId::new());
+    let ws = Workspace::create(temp.path(), attempt).unwrap();
+    let job = Container::start(
+        worker,
+        attempt,
+        IMAGE,
+        Limits {
+            cpu_millis: 500,
+            memory_bytes: 64 << 20,
+            pids: 32,
+            disk_bytes: 0,
+            lifetime_secs: 0,
+        },
+        ws.path(),
+        &[],
+        &podman::Store::Shared,
+        sentinel_worker::podman::Network::None,
+    )
+    .unwrap();
+    let _job = RemoveOnFailure(job.name().to_owned());
+    let runner = format!("sentinel-runner-{}", attempt.to_string().replace('_', "-"));
+    let _runner = RemoveOnFailure(runner.clone());
+    let started = std::process::Command::new("podman")
+        .args(["run", "--detach", "--rm", "--network", "none", "--name"])
+        .arg(&runner)
+        .arg("--label")
+        .arg(format!("{}={worker}", podman::LABEL_WORKER))
+        .args([
+            IMAGE,
+            "sh",
+            "-c",
+            "trap 'exit 0' TERM; while sleep 1; do :; done",
+        ])
+        .output()
+        .unwrap();
+    assert!(started.status.success(), "{started:?}");
+
+    let (recovered, _) = sentinel_worker::recovery::recover(temp.path(), worker).unwrap();
+    assert_eq!(recovered.containers_removed, 2);
+    assert!(
+        podman::names_in(worker, &podman::Store::Shared)
+            .unwrap()
+            .is_empty()
+    );
+}
+
 fn host_cgroup(name: &str) -> std::path::PathBuf {
     let output = std::process::Command::new("podman")
         .args(["inspect", "--format", "{{.State.CgroupPath}}", "--", name])
