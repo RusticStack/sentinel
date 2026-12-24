@@ -20,6 +20,7 @@ pub mod net;
 mod snapshot;
 
 use std::{
+    cell::Cell,
     collections::HashSet,
     ffi::{OsStr, OsString},
     fs,
@@ -838,7 +839,14 @@ pub fn sweep_guest_orphans(root: &Path) -> usize {
 
 // ---------------------------------------------------------------- agent client
 
+/// Replies the reader holds for whoever asked, each at most [`agent::MAX_FRAME`]. Past them it stops reading, so
+/// a guest that prints faster than the worker keeps up waits, as a container does behind its pipe.
+const REPLY_FRAMES: usize = 8;
+
 /// One agent connection: requests go out under a lock, replies come back on a channel fed by a reader.
+///
+/// Replies carry no name of the request they answer, so an exchange either reads its whole answer or ends the
+/// connection: the next one would otherwise take the rest of it for its own.
 struct Client {
     writer: Mutex<UnixStream>,
     replies: Mutex<mpsc::Receiver<Reply>>,
@@ -871,7 +879,7 @@ fn connect(socket: &Path, deadline: Instant, alive: &mut dyn FnMut() -> bool) ->
                 other => return Err(io::Error::other(format!("agent answered {other:?}"))),
             }
             stream.set_read_timeout(None)?;
-            let (tx, rx) = mpsc::channel();
+            let (tx, rx) = mpsc::sync_channel(REPLY_FRAMES);
             let mut reader = BufReader::with_capacity(agent::CHUNK, stream.try_clone()?);
             thread::Builder::new()
                 .name("sentinel-vm-agent".into())
@@ -928,11 +936,11 @@ impl Client {
             .map_err(|_| Error::Runtime("agent reader".into()))?;
         let deadline = Instant::now() + timeout;
         loop {
-            let left = deadline.saturating_duration_since(Instant::now());
-            match replies.recv_timeout(left) {
+            match recv_before(&replies, deadline) {
                 Ok(Reply::Output { .. } | Reply::Exited { .. }) => continue,
                 Ok(reply) => return Ok(reply),
                 Err(mpsc::RecvTimeoutError::Timeout) => {
+                    self.close();
                     return Err(Error::Timeout("guest agent"));
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
@@ -942,6 +950,12 @@ impl Client {
                 }
             }
         }
+    }
+
+    /// Ends the connection over a reply that answers something else than what was asked.
+    fn unexpected(&self, what: &str, reply: &Reply) -> Error {
+        self.close();
+        Error::Runtime(format!("{what}: unexpected {}", reply_kind(reply)))
     }
 
     /// Ends the connection from the host side, so the guest agent's end of it ends too.
@@ -959,12 +973,37 @@ impl Client {
         match self.control(timeout)? {
             Reply::Done => Ok(()),
             Reply::Failed { message } => Err(Error::Runtime(format!("{what}: {message}"))),
-            other => Err(Error::Runtime(format!("{what}: unexpected {other:?}"))),
+            other => Err(self.unexpected(what, &other)),
         }
     }
 
     /// Streams a host directory into the guest as a tar archive under `guest_root`.
     fn put_dir(&self, host: &Path, guest_root: &str, skip: &[&str]) -> Result<()> {
+        self.put(guest_root, |builder| {
+            builder.follow_symlinks(false);
+            for entry in fs::read_dir(host)? {
+                let entry = entry?;
+                let name = entry.file_name();
+                let Some(text) = name.to_str() else { continue };
+                if skip.contains(&text) {
+                    continue;
+                }
+                if entry.file_type()?.is_dir() {
+                    builder.append_dir_all(text, entry.path())?;
+                } else {
+                    builder.append_path_with_name(entry.path(), text)?;
+                }
+            }
+            Ok(())
+        })
+    }
+
+    /// Streams the archive `pack` builds into the guest, to be unpacked under `guest_root`.
+    fn put(
+        &self,
+        guest_root: &str,
+        pack: impl FnOnce(&mut tar::Builder<&mut DataOut<'_>>) -> io::Result<()>,
+    ) -> Result<()> {
         self.send(&Request::Put {
             root: guest_root.to_owned(),
         })?;
@@ -973,24 +1012,10 @@ impl Client {
                 client: self,
                 buf: Vec::with_capacity(agent::CHUNK),
             };
-            {
-                let mut builder = tar::Builder::new(&mut out);
-                builder.follow_symlinks(false);
-                for entry in fs::read_dir(host)? {
-                    let entry = entry?;
-                    let name = entry.file_name();
-                    let Some(text) = name.to_str() else { continue };
-                    if skip.contains(&text) {
-                        continue;
-                    }
-                    if entry.file_type()?.is_dir() {
-                        builder.append_dir_all(text, entry.path())?;
-                    } else {
-                        builder.append_path_with_name(entry.path(), text)?;
-                    }
-                }
-                builder.finish()?;
-            }
+            let mut builder = tar::Builder::new(&mut out);
+            pack(&mut builder)?;
+            builder.finish()?;
+            drop(builder);
             out.flush()
         })();
         // End the stream even after a packing error, so the agent's next frame is a request.
@@ -1010,6 +1035,18 @@ impl Client {
         host: &Path,
         budget: &mut u64,
     ) -> Result<()> {
+        self.get(guest_root, paths, |stream| {
+            unpack_bounded(stream, host, budget)
+        })
+    }
+
+    /// Asks for `paths` under `guest_root` and hands their archive to `read`.
+    fn get<T>(
+        &self,
+        guest_root: &str,
+        paths: Vec<String>,
+        read: impl FnOnce(&mut DataIn<'_>) -> io::Result<T>,
+    ) -> Result<T> {
         self.send(&Request::Get {
             root: guest_root.to_owned(),
             paths,
@@ -1025,17 +1062,42 @@ impl Client {
             ended: false,
             failed: None,
         };
-        let outcome = unpack_bounded(&mut input, host, budget);
-        if outcome
-            .as_ref()
-            .is_err_and(|e| e.kind() == io::ErrorKind::FileTooLarge)
-        {
+        let outcome = read(&mut input);
+        if !input.ended {
             self.close();
         }
         if let Some(message) = input.failed {
             return Err(Error::Runtime(format!("get {guest_root}: {message}")));
         }
         outcome.map_err(Error::Io)
+    }
+}
+
+/// The next reply, or `Timeout` once `deadline` has passed even if more are waiting: a guest that never stops
+/// printing must not carry a wait past its end.
+fn recv_before(
+    replies: &mpsc::Receiver<Reply>,
+    deadline: Instant,
+) -> std::result::Result<Reply, mpsc::RecvTimeoutError> {
+    let left = deadline.saturating_duration_since(Instant::now());
+    if left.is_zero() {
+        return Err(mpsc::RecvTimeoutError::Timeout);
+    }
+    replies.recv_timeout(left)
+}
+
+/// A reply's name for a diagnostic: its bytes are the job's.
+fn reply_kind(reply: &Reply) -> &'static str {
+    match reply {
+        Reply::Ready { .. } => "Ready",
+        Reply::Done => "Done",
+        Reply::Failed { .. } => "Failed",
+        Reply::Data(_) => "Data",
+        Reply::End => "End",
+        Reply::Output { .. } => "Output",
+        Reply::Exited { .. } => "Exited",
+        Reply::OomKills(_) => "OomKills",
+        Reply::Idle(_) => "Idle",
     }
 }
 
@@ -1074,11 +1136,15 @@ struct DataIn<'a> {
 
 impl Read for DataIn<'_> {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if self.pos < self.buf.len() {
+            return Ok(self.copy(out));
+        }
+        let deadline = Instant::now() + CONTROL_TIMEOUT;
         while self.pos == self.buf.len() {
             if self.ended {
                 return Ok(0);
             }
-            match self.replies.recv_timeout(CONTROL_TIMEOUT) {
+            match recv_before(self.replies, deadline) {
                 Ok(Reply::Data(bytes)) => {
                     self.buf = bytes;
                     self.pos = 0;
@@ -1089,14 +1155,25 @@ impl Read for DataIn<'_> {
                     self.ended = true;
                 }
                 Ok(Reply::Output { .. } | Reply::Exited { .. }) => continue,
-                Ok(other) => return Err(io::Error::other(format!("expected Data, got {other:?}"))),
+                Ok(other) => {
+                    return Err(io::Error::other(format!(
+                        "expected Data, got {}",
+                        reply_kind(&other)
+                    )));
+                }
                 Err(_) => return Err(io::Error::other("the guest agent stopped sending")),
             }
         }
+        Ok(self.copy(out))
+    }
+}
+
+impl DataIn<'_> {
+    fn copy(&mut self, out: &mut [u8]) -> usize {
         let n = out.len().min(self.buf.len() - self.pos);
         out[..n].copy_from_slice(&self.buf[self.pos..self.pos + n]);
         self.pos += n;
-        Ok(n)
+        n
     }
 }
 
@@ -1123,6 +1200,16 @@ struct Capped<R> {
     exceeded: bool,
 }
 
+impl<R> Capped<R> {
+    fn new(inner: R, left: u64) -> Self {
+        Capped {
+            inner,
+            left,
+            exceeded: false,
+        }
+    }
+}
+
 impl<R: Read> Read for Capped<R> {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
         if self.left == 0 {
@@ -1144,23 +1231,39 @@ impl<R: Read> Read for Capped<R> {
     }
 }
 
+/// What the archive reader may take in to reach the next entry: headers, long names and the map of a sparse file,
+/// all of which it holds in memory. A map this long describes some 700,000 pieces.
+const MAX_ENTRY_METADATA: u64 = 16 << 20;
+/// Directories one stream may hold. Their entries are kept until the files are in place, so that a read-only one
+/// does not refuse its own contents.
+const MAX_STREAM_DIRS: usize = 1 << 18;
+
+/// A reader that fails once more than `allowance` bytes came through it while it is set.
+struct Metered<'a, R> {
+    inner: R,
+    allowance: &'a Cell<Option<u64>>,
+}
+
+impl<R: Read> Read for Metered<'_, R> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(out)?;
+        if let Some(left) = self.allowance.get() {
+            let left = left.checked_sub(n as u64).ok_or_else(|| {
+                io::Error::other("the guest's archive describes an entry without end")
+            })?;
+            self.allowance.set(Some(left));
+        }
+        Ok(n)
+    }
+}
+
 /// Unpacks a tar stream into `host` and reads the stream to its end so the next request starts on a frame
 /// boundary, taking at most `*budget` bytes from it; the bytes taken are subtracted. Every entry costs at least
 /// its 512-byte header, so the budget bounds the entry count and the length of the names as well as the data
 /// written. Past the budget the result is `ErrorKind::FileTooLarge` whatever the unpacker made of the cut stream.
 fn unpack_bounded(source: impl Read, host: &Path, budget: &mut u64) -> io::Result<()> {
-    let mut capped = Capped {
-        inner: source,
-        left: *budget,
-        exceeded: false,
-    };
-    let unpacked = {
-        let mut archive = tar::Archive::new(&mut capped);
-        archive.set_preserve_permissions(true);
-        archive.set_preserve_mtime(true);
-        archive.set_overwrite(true);
-        archive.unpack(host)
-    };
+    let mut capped = Capped::new(source, *budget);
+    let unpacked = unpack(&mut capped, host);
     let drained = io::copy(&mut capped, &mut io::sink());
     *budget = capped.left;
     if capped.exceeded {
@@ -1168,6 +1271,49 @@ fn unpack_bounded(source: impl Read, host: &Path, budget: &mut u64) -> io::Resul
     }
     drained?;
     unpacked
+}
+
+/// `tar::Archive::unpack` with a bound on what the archive can make the worker hold in memory: the stream's
+/// budget is the guest's disk, which is many times that.
+fn unpack(source: impl Read, host: &Path) -> io::Result<()> {
+    let host = host.canonicalize()?;
+    let allowance = Cell::new(None);
+    let mut archive = tar::Archive::new(Metered {
+        inner: source,
+        allowance: &allowance,
+    });
+    archive.set_preserve_permissions(true);
+    archive.set_preserve_mtime(true);
+    archive.set_overwrite(true);
+    let mut directories = Vec::new();
+    let mut entries = archive.entries()?;
+    loop {
+        allowance.set(Some(MAX_ENTRY_METADATA));
+        let Some(entry) = entries.next() else { break };
+        allowance.set(None);
+        let mut entry = entry?;
+        let kind = entry.header().entry_type();
+        // The crate would leave an empty regular file in its place, which could pass for the job's.
+        if matches!(
+            kind,
+            tar::EntryType::Fifo | tar::EntryType::Char | tar::EntryType::Block
+        ) {
+            continue;
+        }
+        if kind != tar::EntryType::Directory {
+            entry.unpack_in(&host)?;
+        } else if directories.len() < MAX_STREAM_DIRS {
+            directories.push(entry);
+        } else {
+            return Err(io::Error::other("the guest sent too many directories"));
+        }
+    }
+    // Deepest first, so a directory's own mode and time are set after everything in it.
+    directories.sort_by(|a, b| b.path_bytes().cmp(&a.path_bytes()));
+    for mut directory in directories {
+        directory.unpack_in(&host)?;
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------- the VM
@@ -1877,8 +2023,7 @@ impl Vm {
             .lock()
             .map_err(|_| Error::Runtime("agent reader".into()))?;
         loop {
-            let left = deadline.saturating_duration_since(Instant::now());
-            match replies.recv_timeout(left) {
+            match recv_before(&replies, deadline) {
                 Ok(Reply::Output {
                     id: of,
                     stream,
@@ -1915,9 +2060,14 @@ impl Vm {
                 Ok(_) => continue,
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     drop(replies);
-                    let _ = self.client.send(&Request::SignalAll {
-                        signal: libc::SIGKILL,
-                    });
+                    // The answer is read here, where it belongs. Without one the connection is over, and what
+                    // comes next says so.
+                    let _ = self
+                        .client
+                        .send(&Request::SignalAll {
+                            signal: libc::SIGKILL,
+                        })
+                        .and_then(|()| self.client.expect_done("stop the step"));
                     return Ok(Exit {
                         code: None,
                         signal: None,
@@ -1940,7 +2090,7 @@ impl Vm {
         self.client.send(&Request::OomKills)?;
         match self.client.control(CONTROL_TIMEOUT)? {
             Reply::OomKills(n) => Ok(n),
-            other => Err(Error::Runtime(format!("oom count: unexpected {other:?}"))),
+            other => Err(self.client.unexpected("oom count", &other)),
         }
     }
 
@@ -2418,7 +2568,7 @@ fn terminate_named_with(
             Reply::Failed { message } => {
                 return Err(Error::Runtime(format!("terminate: {message}")));
             }
-            other => return Err(Error::Runtime(format!("terminate: unexpected {other:?}"))),
+            other => return Err(client.unexpected("terminate", &other)),
         }
         client.send(&Request::SignalAll {
             signal: libc::SIGKILL,
@@ -3563,15 +3713,11 @@ mod tests {
 
     // ------------------------------------------------------------ cancel and lease loss, without a KVM host
 
-    /// A guest agent that records the signals it is sent, with the time each arrived; `answer` says whether
-    /// it confirms them. Serves one connection, then returns once it has seen `expect` signals.
-    /// A guest agent that records the signals sent to it. `answer` is whether it confirms them; `idle` whether
-    /// the steps have ended by the time it is asked to wait for them.
-    fn fake_agent(
+    /// Accepts one connection, answers the greeting of both sides and hands the stream to `serve`.
+    fn serve_agent<T: Send + 'static>(
         socket: &Path,
-        answer: bool,
-        idle: bool,
-    ) -> thread::JoinHandle<Vec<(i32, Instant)>> {
+        serve: impl FnOnce(UnixStream) -> T + Send + 'static,
+    ) -> thread::JoinHandle<T> {
         let listener = std::os::unix::net::UnixListener::bind(socket).unwrap();
         thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
@@ -3595,6 +3741,146 @@ mod tests {
                 },
             )
             .unwrap();
+            serve(stream)
+        })
+    }
+
+    fn client_of(socket: &Path) -> Client {
+        connect(socket, Instant::now() + Duration::from_secs(5), &mut || {
+            true
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn a_guest_that_floods_output_is_held_back_and_cannot_stretch_a_wait() {
+        const FRAME: usize = 64 << 10;
+        const FLOOD: usize = 256 << 20;
+        let temp = tempfile::tempdir().unwrap();
+        let socket = temp.path().join("a.sock");
+        let sent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let agent = serve_agent(&socket, {
+            let sent = Arc::clone(&sent);
+            move |mut stream| {
+                let frame = agent::encode(&Reply::Output {
+                    id: 1,
+                    stream: agent::Stream::Stdout,
+                    bytes: vec![b'x'; FRAME],
+                })
+                .unwrap();
+                while sent.load(Ordering::Relaxed) < FLOOD && stream.write_all(&frame).is_ok() {
+                    sent.fetch_add(FRAME, Ordering::Relaxed);
+                }
+            }
+        });
+        let client = client_of(&socket);
+        // Nobody asks for a reply: the guest gets as far as the frames in hand and the socket's own buffer.
+        let mut before = usize::MAX;
+        while before != sent.load(Ordering::Relaxed) {
+            before = sent.load(Ordering::Relaxed);
+            thread::sleep(Duration::from_millis(300));
+        }
+        assert!(
+            before < 8 << 20,
+            "the worker took {before} bytes nobody read"
+        );
+
+        let started = Instant::now();
+        assert!(matches!(
+            client.control(Duration::from_millis(50)),
+            Err(Error::Timeout(_))
+        ));
+        assert!(started.elapsed() < Duration::from_secs(5));
+        drop(client);
+        agent.join().unwrap();
+        assert!(sent.load(Ordering::Relaxed) < FLOOD);
+    }
+
+    #[test]
+    fn a_reply_that_is_waiting_does_not_carry_a_wait_past_its_deadline() {
+        let (tx, rx) = mpsc::sync_channel(1);
+        tx.send(Reply::Done).unwrap();
+        assert!(matches!(
+            recv_before(&rx, Instant::now()),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ));
+    }
+
+    #[test]
+    fn an_answer_that_comes_too_late_is_not_taken_for_the_next_one() {
+        let temp = tempfile::tempdir().unwrap();
+        let socket = temp.path().join("a.sock");
+        let (go, late) = mpsc::channel::<()>();
+        let agent = serve_agent(&socket, move |mut stream| {
+            let _ = agent::read::<Request>(&mut stream);
+            late.recv().unwrap();
+            let _ = agent::write(&mut stream, &Reply::Done);
+            // Stays connected, and never answers the second request.
+            let _ = late.recv();
+        });
+        let client = client_of(&socket);
+        client.send(&Request::KillStrays).unwrap();
+        assert!(
+            client
+                .expect_done_within("kill", Duration::from_millis(50))
+                .is_err()
+        );
+        go.send(()).unwrap();
+        // The late `Done` answers the first request, and must not pass for the second one's.
+        let next = client
+            .send(&Request::KillStrays)
+            .and_then(|()| client.expect_done_within("kill", Duration::from_secs(5)));
+        assert!(next.is_err(), "the connection answers one request behind");
+        drop(go);
+        agent.join().unwrap();
+    }
+
+    fn archive(kind: tar::EntryType, size: u64, content: impl Read) -> Vec<u8> {
+        let mut builder = tar::Builder::new(Vec::new());
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(kind);
+        header.set_path("step.out").unwrap();
+        if kind == tar::EntryType::Symlink {
+            header.set_link_name("/etc/passwd").unwrap();
+        }
+        header.set_size(size);
+        header.set_mode(0o644);
+        header.set_cksum();
+        builder.append(&header, content).unwrap();
+        builder.into_inner().unwrap()
+    }
+
+    #[test]
+    fn a_fifo_of_the_guest_does_not_become_a_file_of_the_host() {
+        let host = tempfile::tempdir().unwrap();
+        let fifo = archive(tar::EntryType::Fifo, 0, io::empty());
+        unpack_bounded(io::Cursor::new(fifo), host.path(), &mut (1 << 20)).unwrap();
+        assert_eq!(fs::read_dir(host.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn an_archive_cannot_make_the_worker_hold_an_endless_name() {
+        let host = tempfile::tempdir().unwrap();
+        let size = MAX_ENTRY_METADATA + 1;
+        let name = archive(
+            tar::EntryType::GNULongName,
+            size,
+            io::repeat(b'n').take(size),
+        );
+        let mut budget = 1 << 30;
+        let error = unpack_bounded(io::Cursor::new(name), host.path(), &mut budget).unwrap_err();
+        assert!(error.to_string().contains("without end"), "{error}");
+        assert_eq!(fs::read_dir(host.path()).unwrap().count(), 0);
+    }
+
+    /// A guest agent that records the signals sent to it. `answer` is whether it confirms them; `idle` whether
+    /// the steps have ended by the time it is asked to wait for them.
+    fn fake_agent(
+        socket: &Path,
+        answer: bool,
+        idle: bool,
+    ) -> thread::JoinHandle<Vec<(i32, Instant)>> {
+        serve_agent(socket, move |mut stream| {
             let mut seen = Vec::new();
             // Until the host hangs up.
             while let Ok(Some(request)) = agent::read::<Request>(&mut stream) {
