@@ -932,7 +932,9 @@ impl Container {
 
     fn remove(&self) -> Result<()> {
         let mut cmd = podman_in(&self.store);
-        cmd.args(["rm", "-f", "--", &self.name]);
+        // Killed at once: Podman's own wait for a process that does not end on `TERM` is as long as this call's
+        // deadline, and one that has only just started has no handler for it yet. Who wants grace stops it first.
+        cmd.args(["rm", "-f", "--time=0", "--", &self.name]);
         let output = process::run(cmd, deadline(STOP_TIMEOUT), "podman rm")?;
         if output.success() {
             Ok(())

@@ -53,7 +53,7 @@ case "$1" in
     if [ -e "$dir/gone-$name" ]; then exit 1; fi
     exit 0 ;;
   rm)
-    name="$4"
+    name="$5"
     if [ -e "$dir/gone-$name" ]; then echo "Error: no container with name or ID $name found: no such container" >&2; exit 1; fi
     if [ -e "$dir/fail-rm-$name" ]; then echo "Error: cannot remove" >&2; exit 1; fi
     echo "$name" >> "$dir/removed"

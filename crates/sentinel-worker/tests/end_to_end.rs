@@ -251,14 +251,14 @@ fn a_job_runs_in_a_rootless_container_and_its_verdict_reaches_the_controller() {
     let log = Arc::clone(&notices);
     let worker_id = WorkerId::new();
     // Registered before each attempt, so redaction covers its first output.
-    let registrar: Arc<std::sync::OnceLock<Executor>> = Arc::new(std::sync::OnceLock::new());
+    let registrar: Arc<Mutex<Option<Executor>>> = Arc::new(Mutex::new(None));
     let hook = Arc::clone(&registrar);
     let executor = Executor::start(
         worker_dir.clone(),
         worker_id,
         move |notice: Notice| {
             if let Notice::Started(attempt) = &notice
-                && let Some(executor) = hook.get()
+                && let Some(executor) = &*hook.lock().unwrap()
             {
                 assert!(executor.register_secret(*attempt, b"hunter2-super-secret"));
             }
@@ -267,7 +267,7 @@ fn a_job_runs_in_a_rootless_container_and_its_verdict_reaches_the_controller() {
         true,
     )
     .unwrap();
-    let _ = registrar.set(executor.clone());
+    *registrar.lock().unwrap() = Some(executor.clone());
     executor.set_cancel_grace(Duration::from_secs(2));
     isolation::apply(&executor);
     let handle = Arc::new(Handle::new());
@@ -823,6 +823,14 @@ jobs:
 
     handle.stop();
     link_thread.join().unwrap().unwrap();
+    // The orphan below is a dead worker's. While this executor lives, its own leftover pass (every 30 s) takes the
+    // orphan's workspace for one of its finished attempts and removes it before the next worker's recovery does.
+    registrar.lock().unwrap().take();
+    drop(executor);
+    eventually("the first executor is gone", || {
+        // Its notice callback holds the only other reference.
+        Arc::strong_count(&notices) == 1
+    });
 
     let orphan_yaml = format!(
         "schema: 1\non: [push]\njobs:\n  orphan:\n    image: {IMAGE}@{DIGEST}\n    steps: [{{ id: s, run: 'true' }}]\n"
