@@ -153,7 +153,9 @@ Each check row has a stable id `sentinel:<run id>:<aggregate|job id>` (or
 `sentinel:dlv:<delivery id>`), and every create sends it suffixed with the
 generation that performed the create — `sentinel:<run id>:<scope>:<seq>`,
 recorded as `create_seq` (migration 33) — so each create names exactly one
-GitHub run. Updates keep sending the identity the run was created with. That
+GitHub run. Updates keep sending the identity the run was created with, except
+the one that completes it: that update moves the run to its own generation's
+identity and `create_seq` with it ([below](#stale-writes-never-win)). That
 identity is what rerequests resolve back to a run (a bare legacy id still
 matches rows created before migration 33), and what reconciles a create
 GitHub accepted that we never recorded. The
@@ -189,8 +191,9 @@ Retries, refusals and rate limits are explicit:
   `attempts`. A **completed** check is the final status a required check gates
   on, so it gets a longer budget: forty attempts with the ceiling raised to
   fifteen minutes, which rides out an outage of about seven and a half hours;
-- **exhausted final status**: a completed check refused with `attempts` is put
-  back in the queue with a fresh budget at lane start and then once per
+- **exhausted final status**: a completed check refused with `attempts`, or with
+  the `forbidden` of a permission the App can be given back, is put back in the
+  queue with a fresh budget at lane start and then once per
   `Config::rearm_interval` (one hour by default). Each pass is bounded to 1000
   rows created within the last seven days (`REARM_WINDOW_MS`, measured from the
   row's immutable `created_ms`: a row that exhausts again is refused again and
@@ -199,11 +202,13 @@ Retries, refusals and rate limits are explicit:
   the window is not re-armed either) and schedules its next monotonic deadline
   even if the store write fails, so publisher recovery needs no restart and a
   re-arm failure cannot hot-loop;
-- **rate limit** (403/429 with `Retry-After`, or `X-RateLimit-Remaining: 0`
-  with a reset): GitHub limits per installation, so only that installation is
-  parked. Its rows are deferred until the reset (at most one hour) **without
-  spending an attempt**, and every other installation keeps publishing; a 429
-  without timing headers parks for one minute. A repository whose installation
+- **rate limit** (a 429, or a 403 with `Retry-After`, with
+  `X-RateLimit-Remaining: 0` and a reset, or whose message names a rate limit;
+  the answer to a token request counts like any other): GitHub limits per
+  installation, so only that installation is parked. Its rows are deferred until the reset (at most one hour) **without
+  spending an attempt**, and every other installation keeps publishing; a limit
+  without timing headers parks for one minute, doubling up to an hour until a
+  delivery succeeds. A repository whose installation
   is not known yet carries the scope `u64::MAX`, which never equals a real
   installation id, so it is never held back by another installation's limit
   (a scope of 0 would throttle unrelated installations);
@@ -245,12 +250,22 @@ settled ones, so their durable identities remain available.
 
 The row's guarded write names the sequence the publisher read. If the desired
 state moved while the request was on the wire, the newer generation stays
-pending and is published next; the older payload is never written over it. A
-handle whose create was not itself completed is still recorded, so the
-follow-up is an update of the same mutable check run. A completed create's
-handle is not attached to the newer generation: GitHub accepts a PATCH against
-a completed check run without reopening it, so that handle is dead for a
-generation that needs the run to become live again.
+pending and is published next; the older payload is never written over it. The
+handle of a run that was not sent as completed is still recorded, so the
+follow-up is an update of the same mutable check run.
+
+GitHub accepts a PATCH against a completed check run without reopening it, so a
+run that **may** have been sent as completed is never updated by a newer
+generation: that generation creates a new run. "May" is durable: before a
+completed payload goes out, as a create or as an update, the row records the
+generation in `create_seq`. When the next generation is recorded over a
+completed one that was marked so or delivered (a rerun, a rerequest, a retried
+check), the handle and the create mark are cleared with it, whether the answer
+has arrived, is still on the wire or was lost. The new run's in-progress phase
+is then visible on GitHub. A completed generation that was never sent (still
+pending behind others, or superseded before its mark) leaves the remote run
+live, so its handle is kept and the next attempt updates that run; dropping it
+would orphan an in-progress run and create a duplicate.
 
 A create is ambiguous by nature: the request can land while its answer never
 does. The durable answer to that is `create_started_ms`, written **before** the
@@ -271,22 +286,8 @@ page. A check run that has vanished during the lookup is reported as refused
 (`lookup: …`), never recreated under the same name, because recreating it would
 publish a duplicate on the forge. A crash between the
 mark and the request costs one harmless lookup; a crash after the request is
-what the mark exists for. An update is idempotent, so an ambiguous *update*
-needs no mark: the next attempt updates the same run again.
-
-A completed remote run being immutable shapes new generations too: when a
-desired generation follows a publication whose last delivered status was
-`completed` — a rerun, a rerequest, a retried check — the stored
-`check_run_id` is cleared on the upsert — together with the create mark —
-so the publisher *creates* a fresh check run, under the new generation's
-identity, instead of PATCHing or adopting a dead one. The run's in-progress
-phase is then visible on GitHub.
-
-"Delivered" is what the store recorded, not what the previous desired state
-was. A completed generation that never reached GitHub (it is still pending or
-backing off) leaves the remote run live, so the handle and create mark are
-kept and the next attempt updates that run; dropping them would orphan an
-in-progress run and create a duplicate.
+what the mark exists for. Within one generation an update is idempotent: after a
+lost answer the next attempt sends the same update to the same run again.
 
 Recording the desired state is idempotent: a draft whose status, conclusion,
 title and summary equal the stored ones changes nothing — the generation, the
@@ -447,11 +448,14 @@ holds at most 1024 repository tokens, evicting the earliest expiry at capacity.
   lane): creation with `details_url` and one cached token, updates ending in
   the right conclusions, adoption after an ambiguous create, a create whose
   remote effect landed while its answer was dropped — reconciled by external
-  ID with the durable `create_started` mark — a lost answer to a create made
+  ID with the durable `create_started` mark — a rerun recorded while a completed
+  create or update is on the wire, or after its answer was lost, always getting
+  a new run, a lost answer to a create made
   already `completed` adopted with exactly one POST, adoption past a first
   page larger than 64 KiB, a rate-limit
-  pause and successful retry for both 403 and 429, a 429 with no timing headers parking the
-  installation for a minute without spending an attempt, an unreadable adoption lookup refused as
+  pause and successful retry for both 403 and 429, a 403 or 429 with no timing headers parking the
+  installation for a minute, then two, without spending an attempt, a rate-limited
+  token request doing the same for as long as GitHub asks, an unreadable adoption lookup refused as
   `lookup: …` instead of a second create, a 401 token refresh, a permanent 422 refusal
   (recorded and not retried), a revoked binding refusing without a request, a
   settled delivery's completed check, and a prompt lane stop.
