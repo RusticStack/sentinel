@@ -1,3 +1,4 @@
+//! A revoked secret version holds no ciphertext, so every statement here passes it over.
 //! Each row's context is derived from its own columns, exactly as the writer that sealed it derived it.
 
 use std::sync::Arc;
@@ -12,7 +13,7 @@ pub const BATCH: u32 = 256;
 
 pub fn sealed_rows_exist(conn: &Connection) -> Result<bool> {
     Ok(conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM secret_versions) OR EXISTS(SELECT 1 FROM mfa_totp)
+        "SELECT EXISTS(SELECT 1 FROM secret_versions WHERE revoked=0) OR EXISTS(SELECT 1 FROM mfa_totp)
              OR EXISTS(SELECT 1 FROM source_bindings) OR EXISTS(SELECT 1 FROM github_app)",
         [],
         |r| r.get(0),
@@ -22,7 +23,7 @@ pub fn sealed_rows_exist(conn: &Connection) -> Result<bool> {
 pub fn key_ids(conn: &Connection) -> Result<std::collections::BTreeSet<u32>> {
     let mut ids = std::collections::BTreeSet::new();
     for sql in [
-        "SELECT sealed FROM secret_versions",
+        "SELECT sealed FROM secret_versions WHERE revoked=0",
         "SELECT sealed_seed FROM mfa_totp",
         "SELECT credential FROM source_bindings",
         "SELECT sealed_key FROM github_app",
@@ -49,7 +50,7 @@ pub fn verify_key(conn: &Connection, key: &Key) -> Result<()> {
         .query_row(
             "SELECT v.secret_id,v.version,v.sealed,s.tenant_id,s.scope_repo_id,s.name
              FROM secret_versions v JOIN secrets s ON s.id=v.secret_id
-             ORDER BY v.created_ms DESC LIMIT 1",
+             WHERE v.revoked=0 ORDER BY v.created_ms DESC LIMIT 1",
             [],
             secret_row,
         )
@@ -180,7 +181,7 @@ pub fn stale(conn: &Connection, key: &Key) -> Result<u64> {
     };
     Ok(count(
         "SELECT count(*) FROM secret_versions
-         WHERE substr(sealed,1,1)!=x'02' OR substr(sealed,2,4)!=?1",
+         WHERE revoked=0 AND (substr(sealed,1,1)!=x'02' OR substr(sealed,2,4)!=?1)",
     )? + count(
         "SELECT count(*) FROM mfa_totp
          WHERE substr(sealed_seed,1,1)!=x'02' OR substr(sealed_seed,2,4)!=?1",
@@ -295,7 +296,7 @@ fn reseal_secrets(
         .prepare_cached(
             "SELECT v.secret_id,v.version,v.sealed,s.tenant_id,s.scope_repo_id,s.name
              FROM secret_versions v JOIN secrets s ON s.id=v.secret_id
-             WHERE (v.secret_id,v.version)>(?1,?2) ORDER BY v.secret_id,v.version LIMIT ?3",
+             WHERE (v.secret_id,v.version)>(?1,?2) AND v.revoked=0 ORDER BY v.secret_id,v.version LIMIT ?3",
         )?
         .query_map(params![after.0, after.1, BATCH], secret_row)?
         .collect::<rusqlite::Result<Vec<Row>>>()?;

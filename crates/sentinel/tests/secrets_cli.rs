@@ -242,12 +242,23 @@ fn stdin_values_rotate_and_delete_with_stable_exit_codes() {
         None,
     );
     assert_eq!(code(&missing), 4);
+    let gone = cli(
+        &d,
+        &[
+            &["secret", "rotate", "TOKEN", "--stdin", "--if-version", "3"][..],
+            &scope,
+        ]
+        .concat(),
+        Some(b"rotated"),
+    );
+    assert_eq!(code(&gone), 5, "a deleted secret is not rotated");
     let reuse = cli(
         &d,
         &[&["secret", "set", "TOKEN", "--stdin"][..], &scope].concat(),
         Some(b"again"),
     );
-    assert_eq!(code(&reuse), 5);
+    assert_eq!(code(&reuse), 0, "{}", err(&reuse));
+    assert_eq!(stored(&d, Some(d.repo), "TOKEN", 4), b"again");
 }
 
 #[test]

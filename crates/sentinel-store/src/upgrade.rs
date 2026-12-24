@@ -588,8 +588,11 @@ mod tests {
         // Migration 85 rebuilds the provenance table to drop its per-delivery uniqueness, so it
         // visits every provenance row; the newest migrations add columns and tables and visit none.
         assert_eq!(rewritten(sql(85)), ["run_provenance_084", "run_provenance"]);
-        assert_eq!(rewritten(sql(schema::LATEST - 1)), Vec::<&str>::new());
-        assert_eq!(rewritten(sql(schema::LATEST)), Vec::<&str>::new());
+        for version in [89, 90, 91] {
+            assert_eq!(rewritten(sql(version)), Vec::<&str>::new());
+        }
+        // Migration 92 overwrites the values of the secret versions revoked before it.
+        assert_eq!(rewritten(sql(92)), ["secret_versions"]);
         // The OAuth scope rebuild copies every row into a `_v73` table and drops the original.
         let oauth = rewritten(sql(73));
         for table in ["oauth_clients", "oauth_grants", "oauth_access_tokens"] {

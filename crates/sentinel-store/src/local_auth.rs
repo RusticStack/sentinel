@@ -1144,17 +1144,16 @@ pub fn revoke_all_host_local(store: &Store, user: UserId, now: UnixMillis) -> Re
     })
 }
 
+/// The idle deadline is never past the absolute one, so it alone says a session is over.
+const PURGE_SESSIONS: &str = "DELETE FROM sessions WHERE token_digest IN
+     (SELECT token_digest FROM sessions
+      WHERE idle_deadline_ms <= ?1
+      UNION ALL SELECT token_digest FROM sessions WHERE revoked_ms IS NOT NULL LIMIT ?2)";
+
 pub fn purge_expired(store: &Store, now: UnixMillis, limit: u32) -> Result<usize> {
-    store.writer().write(move |tx| {
-        let removed = tx.execute(
-            "DELETE FROM sessions WHERE token_digest IN
-             (SELECT token_digest FROM sessions
-              WHERE absolute_deadline_ms <= ?1 OR idle_deadline_ms <= ?1 OR revoked_ms IS NOT NULL
-              LIMIT ?2)",
-            params![now.0, limit],
-        )?;
-        Ok(removed)
-    })
+    store
+        .writer()
+        .write(move |tx| Ok(tx.execute(PURGE_SESSIONS, params![now.0, limit])?))
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1233,6 +1232,29 @@ mod tests {
         // `from_code` too.
         assert_eq!(known, 62 + 8 + 14, "an event is missing from from_code");
         assert!(Event::from_code(0).is_none() && Event::from_code(63).is_none());
+    }
+
+    #[test]
+    fn purges_find_their_rows_by_index() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        crate::migrate(&mut conn).unwrap();
+        for sql in [
+            super::PURGE_SESSIONS,
+            crate::tokens::PURGE_TOKENS,
+            crate::sign_in::PURGE_STATES,
+        ] {
+            let plans: Vec<String> = conn
+                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .unwrap()
+                .query_map([0, 1], |r| r.get(3))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect();
+            assert!(
+                plans.iter().all(|p| !p.starts_with("SCAN ")),
+                "{sql}: {plans:?}"
+            );
+        }
     }
 
     #[test]

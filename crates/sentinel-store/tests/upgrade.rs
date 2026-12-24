@@ -135,6 +135,91 @@ fn session_grant_provenance_migration_preserves_legacy_rows() {
     assert_eq!(provenance, None);
 }
 
+#[test]
+fn the_upgrade_erases_the_values_of_secrets_revoked_before_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("metadata.sqlite");
+    let conn = database_at(&path, 91);
+    let (tenant, secret) = (TenantId::new(), [0x01_u8; 16]);
+    conn.execute(
+        "INSERT INTO tenants(id, slug, created_ms) VALUES(?1, 'acme', 1)",
+        [tenant.as_bytes()],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO secrets(id, tenant_id, name, current_version, created_ms, updated_ms)
+         VALUES(?1, ?2, 'TOKEN', 2, 1, 1)",
+        params![secret, tenant.as_bytes()],
+    )
+    .unwrap();
+    let sealed = |fill: u8| {
+        let mut bytes = vec![fill; 9_000];
+        bytes[0] = 2;
+        bytes
+    };
+    for (version, fill) in [(1, 0xa7), (2, 0xb8)] {
+        conn.execute(
+            "INSERT INTO secret_versions(secret_id, version, sealed, revoked, created_ms)
+             VALUES(?1, ?2, ?3, ?2 = 1, 1)",
+            params![secret, version, sealed(fill)],
+        )
+        .unwrap();
+    }
+    drop(conn);
+    let (store, _) = upgrade::open_upgrading(&path, Durability::Full).unwrap();
+    drop(store);
+    let conn = Connection::open(&path).unwrap();
+    conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+        .unwrap();
+    let kept: Vec<u8> = conn
+        .query_row(
+            "SELECT sealed FROM secret_versions WHERE version = 2",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(kept, sealed(0xb8), "a live value is untouched");
+    let bytes = std::fs::read(&path).unwrap();
+    assert!(!bytes.windows(64).any(|w| w == [0xa7; 64]));
+}
+
+#[test]
+fn a_grant_from_before_refresh_families_joins_one_when_it_rotates() {
+    use sentinel_auth::secret::Secret;
+    use sentinel_store::oauth::{self, RefreshError};
+
+    const DAY: i64 = 24 * 60 * 60 * 1000;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("metadata.sqlite");
+    let mut conn = database_at(&path, 91);
+    let (user, grant, held) = (UserId::new(), GrantId::new(), Secret::generate());
+    let tx = conn.transaction().unwrap();
+    provisioning::insert_human(&tx, user, "Root", true, NOW).unwrap();
+    tx.execute(
+        "INSERT INTO oauth_grants(id, user_id, client_id, kind, scopes, audience, created_ms, expires_ms)
+         VALUES (?1, ?2, 'sentinel-cli', 1, 1, 1, ?3, ?4)",
+        params![grant.as_bytes(), user.as_bytes(), NOW.0, NOW.0 + 80 * DAY],
+    )
+    .unwrap();
+    tx.execute(
+        "INSERT INTO oauth_refresh_tokens(token_digest, grant_id, generation, created_ms, idle_expires_ms)
+         VALUES (?1, ?2, 1, ?3, ?4)",
+        params![held.digest().0, grant.as_bytes(), NOW.0, NOW.0 + 30 * DAY],
+    )
+    .unwrap();
+    tx.commit().unwrap();
+    drop(conn);
+
+    let (store, _) = upgrade::open_upgrading(&path, Durability::Full).unwrap();
+    let refresh =
+        |token: &Secret, now| oauth::refresh(&store, "sentinel-cli", token, None, None, now);
+    let next = refresh(&held, NOW).unwrap();
+    refresh(&next.refresh, UnixMillis(NOW.0 + DAY)).unwrap();
+    let later = UnixMillis(NOW.0 + 3 * DAY);
+    oauth::purge_expired(&store, later, 100).unwrap();
+    assert!(matches!(refresh(&held, later), Err(RefreshError::Replay)));
+}
+
 /// Part 22 Y01: the migration adds a policy nobody has set, so an upgraded deployment is
 /// exactly as off as a fresh one, and a tenant administrator cannot switch it on by themselves.
 #[test]
@@ -442,7 +527,7 @@ fn the_preflight_on_a_populated_database_names_the_copy_and_the_rows_it_rewrites
     assert_eq!(
         report.inspection.pending,
         vec![
-            73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90
+            73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92
         ]
     );
     assert!(report.inspection.openable() && report.inspection.integrity == "ok");
@@ -466,7 +551,7 @@ fn the_preflight_on_a_populated_database_names_the_copy_and_the_rows_it_rewrites
             .map(|step| step.version)
             .collect::<Vec<_>>(),
         vec![
-            73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90
+            73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92
         ]
     );
     let rewrites = |step: usize| -> Vec<(String, u64)> {
@@ -618,7 +703,7 @@ fn the_copy_restores_the_database_the_matrix_says_no_release_can_read_after_the_
     assert_eq!(
         report.inspection.pending,
         vec![
-            71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90
+            71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92
         ]
     );
     assert_eq!(
@@ -628,7 +713,7 @@ fn the_copy_restores_the_database_the_matrix_says_no_release_can_read_after_the_
     assert_eq!(
         report.steps.iter().map(|s| s.version).collect::<Vec<_>>(),
         vec![
-            71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90
+            71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92
         ]
     );
     assert!(report.blocking.is_empty(), "{:?}", report.blocking);
@@ -718,12 +803,18 @@ fn the_copy_restores_the_database_the_matrix_says_no_release_can_read_after_the_
          only loses the ability to serve a job that opted into reuse and to ask for a fresh run"
     );
     assert_eq!(
-        schema::readable_by(schema::LATEST),
-        schema::LATEST - 1,
+        schema::readable_by(90),
+        89,
         "migration 90 adds one table no older statement names, so the release before it runs on the \
          result and only charges no runner-mode cache"
     );
-    for release in [69, schema::LATEST - 2] {
+    assert_eq!(
+        schema::readable_by(92),
+        92,
+        "migration 92 refuses a revocation that keeps the secret's value, which is what every older \
+         release writes"
+    );
+    for release in [69, schema::LATEST - 1] {
         assert!(
             needs(&path, release) > release,
             "release {release} cannot run on the upgraded database"
@@ -768,13 +859,13 @@ fn the_copy_restores_the_database_the_matrix_says_no_release_can_read_after_the_
     assert_eq!(
         again.inspection.pending,
         vec![
-            71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90
+            71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92
         ]
     );
     assert_eq!(
         again.steps.iter().map(|s| s.version).collect::<Vec<_>>(),
         vec![
-            71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90
+            71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92
         ]
     );
 }
@@ -927,14 +1018,14 @@ fn every_readable_by_release_upgrades_and_runs_on_the_databases_the_matrix_expec
     };
     assert_eq!(
         schema::LATEST,
-        90,
+        92,
         "extend the matrix in docs/upgrades.md for the new migration"
     );
     let sources = upgrade_sources();
     assert_eq!(
         sources,
         vec![
-            44, 47, 48, 51, 56, 57, 63, 64, 66, 69, 76, 79, 81, 82, 85, 88, 89
+            44, 47, 48, 51, 56, 57, 63, 64, 66, 69, 76, 79, 81, 82, 85, 88, 89, 90, 91
         ]
     );
     for from in sources {
@@ -1054,7 +1145,7 @@ fn every_readable_by_release_upgrades_and_runs_on_the_databases_the_matrix_expec
                 false, false,
             ],
             // The newest releases in the list run on every column they are listed against.
-            75..=89 => [
+            75..=91 => [
                 true, true, true, true, true, true, true, true, true, true, true, true, true, true,
                 true,
             ],
@@ -1630,7 +1721,7 @@ fn the_upgrade_reports_the_tenants_the_new_default_caps_and_keeps_the_precedence
     let report = upgrade::preflight(dir.path()).unwrap();
     assert_eq!(
         report.inspection.pending,
-        vec![81, 82, 83, 84, 85, 86, 87, 88, 89, schema::LATEST]
+        vec![81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, schema::LATEST]
     );
     assert_eq!(
         report.steps[0].rewrites,

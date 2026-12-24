@@ -39,6 +39,19 @@ impl Secret {
         Secret(blake3::derive_key("sentinel 2026-12 session csrf", &self.0))
     }
 
+    /// A fresh secret that begins with this one's first half and so belongs to the same family. The
+    /// other half alone carries 128 random bits, so holding one member says nothing about another.
+    pub fn sibling(&self) -> Secret {
+        let mut bytes = self.0;
+        getrandom::fill(&mut bytes[Secret::LEN / 2..]).expect("operating system entropy");
+        Secret(bytes)
+    }
+
+    /// What every sibling shares, as a digest that can be stored.
+    pub fn family(&self) -> Digest {
+        Digest(*blake3::hash(&self.0[..Secret::LEN / 2]).as_bytes())
+    }
+
     pub fn expose(&self, out: &mut String) {
         const HEX: &[u8; 16] = b"0123456789abcdef";
         out.reserve(Secret::TEXT_LEN);
@@ -129,6 +142,17 @@ mod tests {
         assert!(digest_eq(&a.csrf().digest(), &a.csrf().digest()));
         assert!(!digest_eq(&a.csrf().digest(), &b.csrf().digest()));
         assert!(!digest_eq(&a.csrf().digest(), &a.digest()));
+    }
+
+    #[test]
+    fn siblings_share_a_family_and_nothing_else() {
+        let first = Secret::generate();
+        let (a, b) = (first.sibling(), first.sibling());
+        assert!(digest_eq(&a.family(), &first.family()));
+        assert!(digest_eq(&b.sibling().family(), &first.family()));
+        assert!(!digest_eq(&a.digest(), &b.digest()));
+        assert!(!digest_eq(&a.digest(), &first.digest()));
+        assert!(!digest_eq(&Secret::generate().family(), &first.family()));
     }
 
     #[test]

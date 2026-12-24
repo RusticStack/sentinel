@@ -117,7 +117,7 @@ Every `/api/v1` route requires a scope ([API](api.md#routes)); a missing one is 
 3. **Lost response.** A token rotated at most 60 s ago (`ROTATION_GRACE_MS`) whose one and only successor was never used and never superseded recovers once: the successor is superseded and its access token deleted, and a new successor is minted.
 4. **Replay.** Any other reuse — after the grace window, after the successor was used, of a superseded token, or a third presentation of the same token (its first successor is now superseded, so it has already been recovered) — revokes the whole grant (reason 2), audits `OAuthRefreshReplay`, and answers `invalid_grant`.
 
-Two machines sharing one profile will therefore revoke it; the CLI serializes refresh across processes on one machine with a lock ([CLI](cli.md)). A rotated token is kept a day (`ROTATED_RETENTION_MS`) so a replay is recognized; after that it is merely unknown.
+Two machines sharing one profile will therefore revoke it; the CLI serializes refresh across processes on one machine with a lock ([CLI](cli.md)). A rotated token's row is kept a day (`ROTATED_RETENTION_MS`). After that a replay is still recognized for the life of the grant: every refresh token of a grant begins with the same random half, whose digest the grant keeps (`refresh_family`, migration 92), so a token without a row but with a live family revokes the grant and is audited like any replay. The halves that differ carry 128 random bits, so one token says nothing about its successor. `POST /oauth/revoke` finds the grant the same way.
 
 The answer is `{access_token, token_type: "Bearer", expires_in, refresh_token, scope, sentinel_grant: "grt_…", sentinel_refresh_expires_in}` (`TokenResponse`, whose `Debug` redacts both tokens).
 

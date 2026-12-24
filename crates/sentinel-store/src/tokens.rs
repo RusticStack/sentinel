@@ -380,16 +380,15 @@ pub fn list(
     .collect()
 }
 
+pub(crate) const PURGE_TOKENS: &str = "DELETE FROM api_tokens WHERE token_digest IN
+     (SELECT token_digest FROM api_tokens
+      WHERE expires_ms <= ?1
+      UNION ALL SELECT token_digest FROM api_tokens WHERE revoked_ms IS NOT NULL LIMIT ?2)";
+
 pub fn purge_expired(store: &Store, now: UnixMillis, limit: u32) -> Result<usize> {
-    store.writer().write(move |tx| {
-        let removed = tx.execute(
-            "DELETE FROM api_tokens WHERE token_digest IN
-             (SELECT token_digest FROM api_tokens
-              WHERE expires_ms <= ?1 OR revoked_ms IS NOT NULL LIMIT ?2)",
-            params![now.0, limit],
-        )?;
-        Ok(removed)
-    })
+    store
+        .writer()
+        .write(move |tx| Ok(tx.execute(PURGE_TOKENS, params![now.0, limit])?))
 }
 
 #[cfg(test)]

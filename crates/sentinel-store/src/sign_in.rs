@@ -283,14 +283,13 @@ pub fn identities(conn: &Connection, authority: Authority, user: UserId) -> Resu
     rows.map(|row| row.map_err(Error::from)).collect()
 }
 
+pub(crate) const PURGE_STATES: &str = "DELETE FROM sign_in_states WHERE state_digest IN
+     (SELECT state_digest FROM sign_in_states
+      WHERE expires_ms <= ?1
+      UNION ALL SELECT state_digest FROM sign_in_states WHERE consumed_ms IS NOT NULL LIMIT ?2)";
+
 pub fn purge_expired(store: &Store, now: UnixMillis, limit: u32) -> Result<usize> {
-    store.writer().write(move |tx| {
-        let removed = tx.execute(
-            "DELETE FROM sign_in_states WHERE state_digest IN
-             (SELECT state_digest FROM sign_in_states
-              WHERE expires_ms <= ?1 OR consumed_ms IS NOT NULL LIMIT ?2)",
-            params![now.0, limit],
-        )?;
-        Ok(removed)
-    })
+    store
+        .writer()
+        .write(move |tx| Ok(tx.execute(PURGE_STATES, params![now.0, limit])?))
 }
