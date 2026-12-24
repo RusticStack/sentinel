@@ -49,7 +49,7 @@ export function Secrets({ slug, initial }: { slug: string; initial: SecretsLoad 
     void refresh(next);
   }
   async function remove(s: SecretMeta) {
-    const sure = await confirmChange({ title: `Delete ${s.name}?`, description: "Every version is revoked and the name is reserved.", action: "Delete" });
+    const sure = await confirmChange({ title: `Delete ${s.name}?`, description: "Every version is revoked and its value destroyed. Jobs bound to it stop receiving it.", action: "Delete" });
     if (!sure) return;
     const q = scope ? `?repo=${encodeURIComponent(scope)}` : "";
     if (await act(me, `Delete ${s.name}`, () => api(`/api/v1/tenants/${encodeURIComponent(slug)}/secrets/${encodeURIComponent(s.name)}${q}`, {
