@@ -730,9 +730,7 @@ pipelines:
 
 #[test]
 fn a_pipeline_that_cannot_run_does_not_stop_the_others_of_its_document() {
-    if !prerequisites() {
-        return;
-    }
+    prerequisites();
     let f = fixture();
     let repo_git = Repo {
         git: f.dir.path().join("repo"),

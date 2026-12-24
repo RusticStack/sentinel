@@ -220,10 +220,9 @@ fn run_steps(temp: &Path, job: &str) -> Ran {
 }
 
 #[test]
+#[ignore = "needs rootless Podman (SENTINEL_PODMAN_TESTS=1) or a KVM host (SENTINEL_MICROVM_TESTS=1)"]
 fn a_later_step_and_the_job_see_what_a_step_declared() {
-    if !isolation::enabled() {
-        return;
-    }
+    isolation::require();
     let temp = tempfile::tempdir().unwrap();
     let ran = run_steps(
         temp.path(),
@@ -241,10 +240,9 @@ fn a_later_step_and_the_job_see_what_a_step_declared() {
 }
 
 #[test]
+#[ignore = "needs rootless Podman (SENTINEL_PODMAN_TESTS=1) or a KVM host (SENTINEL_MICROVM_TESTS=1)"]
 fn a_link_in_place_of_the_output_file_reaches_no_host_file() {
-    if !isolation::enabled() {
-        return;
-    }
+    isolation::require();
     let temp = tempfile::tempdir().unwrap();
     // Shaped like an output, so that a worker that follows the link takes it for one and goes on to the next step.
     let host = temp.path().join("host-file");
@@ -270,10 +268,9 @@ fn a_link_in_place_of_the_output_file_reaches_no_host_file() {
 }
 
 #[test]
+#[ignore = "needs rootless Podman (SENTINEL_PODMAN_TESTS=1) or a KVM host (SENTINEL_MICROVM_TESTS=1)"]
 fn a_link_beside_the_output_file_reaches_no_host_file() {
-    if !isolation::enabled() {
-        return;
-    }
+    isolation::require();
     let temp = tempfile::tempdir().unwrap();
     let host = temp.path().join("host-file");
     fs::write(&host, "untouched").unwrap();
@@ -294,10 +291,9 @@ fn a_link_beside_the_output_file_reaches_no_host_file() {
 }
 
 #[test]
+#[ignore = "needs rootless Podman (SENTINEL_PODMAN_TESTS=1) or a KVM host (SENTINEL_MICROVM_TESTS=1)"]
 fn an_output_that_is_no_regular_file_fails_its_step_and_holds_nothing_up() {
-    if !isolation::enabled() {
-        return;
-    }
+    isolation::require();
     for make in ["mkfifo", "mkdir"] {
         let temp = tempfile::tempdir().unwrap();
         let ran = run_steps(
@@ -315,10 +311,9 @@ fn an_output_that_is_no_regular_file_fails_its_step_and_holds_nothing_up() {
 }
 
 #[test]
+#[ignore = "needs rootless Podman (SENTINEL_PODMAN_TESTS=1) or a KVM host (SENTINEL_MICROVM_TESTS=1)"]
 fn an_oversized_output_file_fails_its_step_and_the_rest_of_the_job_is_still_reported() {
-    if !isolation::enabled() {
-        return;
-    }
+    isolation::require();
     let temp = tempfile::tempdir().unwrap();
     let ran = run_steps(
         temp.path(),
@@ -337,10 +332,9 @@ fn an_oversized_output_file_fails_its_step_and_the_rest_of_the_job_is_still_repo
 
 /// The image's user owns neither the output directory nor the mount, and still writes its outputs.
 #[test]
+#[ignore = "needs rootless Podman (SENTINEL_PODMAN_TESTS=1) or a KVM host (SENTINEL_MICROVM_TESTS=1)"]
 fn a_step_of_an_image_with_its_own_user_writes_its_outputs() {
-    if !isolation::enabled() {
-        return;
-    }
+    isolation::require();
     let temp = tempfile::tempdir().unwrap();
     let name = "localhost/sentinel-test-output-user";
     let file = temp.path().join("Containerfile");
@@ -379,10 +373,9 @@ fn a_step_of_an_image_with_its_own_user_writes_its_outputs() {
 
 /// A step that ran out of time is when a report matters most: what it wrote is published, not the checkout's copy.
 #[test]
+#[ignore = "needs rootless Podman (SENTINEL_PODMAN_TESTS=1) or a KVM host (SENTINEL_MICROVM_TESTS=1)"]
 fn a_timed_out_step_still_publishes_what_the_job_wrote() {
-    if !isolation::enabled() {
-        return;
-    }
+    isolation::require();
     let temp = tempfile::tempdir().unwrap();
     let ran = run_steps(
         temp.path(),
@@ -402,11 +395,12 @@ const FILL: &str = "dd if=/dev/urandom of=dist/a bs=1M count=200 2>/dev/null; fo
 
 /// A guest that has more to send than its disk could hold fails the copy; the host's older tree is not its result.
 #[test]
+#[ignore = "needs a KVM host: SENTINEL_MICROVM_TESTS=1"]
 fn an_artifact_that_could_not_be_copied_out_is_not_published_from_the_checkout() {
-    if !isolation::microvm() {
-        eprintln!("skipped: a container shares the host's workspace, so nothing is copied");
-        return;
-    }
+    assert!(
+        isolation::microvm(),
+        "set SENTINEL_MICROVM_TESTS=1 on a KVM host"
+    );
     for (when, id) in [("success", "final"), ("step:fill", "step")] {
         let temp = tempfile::tempdir().unwrap();
         let ran = run_steps(
@@ -436,11 +430,12 @@ fn an_artifact_that_could_not_be_copied_out_is_not_published_from_the_checkout()
 
 /// A condition over files that could not be copied out is an error, not a decision about the checkout's files.
 #[test]
+#[ignore = "needs a KVM host: SENTINEL_MICROVM_TESTS=1"]
 fn a_condition_does_not_hash_the_checkout_when_the_copy_failed() {
-    if !isolation::microvm() {
-        eprintln!("skipped: a container shares the host's workspace, so nothing is copied");
-        return;
-    }
+    assert!(
+        isolation::microvm(),
+        "set SENTINEL_MICROVM_TESTS=1 on a KVM host"
+    );
     let temp = tempfile::tempdir().unwrap();
     let ran = run_steps(
         temp.path(),

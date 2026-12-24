@@ -154,10 +154,9 @@ fn build(worker_dir: &Path, repo_dir: &Path, sha: &str, repo: RepoId) -> String 
 }
 
 #[test]
+#[ignore = "needs rootless Podman (SENTINEL_PODMAN_TESTS=1) or a KVM host (SENTINEL_MICROVM_TESTS=1)"]
 fn a_cached_cargo_build_runs_the_program_the_sources_say() {
-    if !isolation::enabled() {
-        return;
-    }
+    isolation::require();
     let temp = tempfile::tempdir().unwrap();
     let origin = temp.path().join("origin");
     let worker = temp.path().join("worker");

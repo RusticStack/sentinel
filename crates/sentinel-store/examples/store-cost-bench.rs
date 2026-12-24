@@ -798,7 +798,7 @@ fn reader_cycle(
     black_box(dispatch::cache_scope(conn, worker, attempt, Some(UnixMillis(0))).is_ok());
     black_box(dispatch::job_context(conn, worker, attempt).is_ok());
     black_box(dispatch::spec_bytes(conn, worker, attempt).is_ok());
-    black_box(outcomes::queued(conn, 16)?);
+    black_box(outcomes::queued(conn, 0, 16)?);
     black_box(outcomes::flakes(conn, tenant, repo, NOW.0 + 1, 16)?);
     black_box(poll::due(conn, NOW, 16)?);
     black_box(intake::due(conn, intake::State::Pending, NOW, 16)?);

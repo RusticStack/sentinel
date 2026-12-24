@@ -66,11 +66,11 @@ struct Controller {
 impl Controller {
     fn storing() -> Controller {
         Controller {
-            begin: Box::new(|| ArtifactReply::Grant),
+            begin: Box::new(|| ArtifactReply::Grant(1)),
             offer: Box::new(|| ArtifactOfferReply::Held(Vec::new())),
             file: Box::new(|| None),
             data: Box::new(|| None),
-            runner_begin: Box::new(|| ArtifactReply::Grant),
+            runner_begin: Box::new(|| ArtifactReply::Grant(1)),
             runner_body: Mutex::default(),
             absent: Mutex::default(),
         }
@@ -102,6 +102,7 @@ impl SessionHandler for Controller {
         &self,
         _: WorkerId,
         _: AttemptId,
+        _: u64,
         _: &str,
         _: &[Offered],
         _: bool,
@@ -112,19 +113,34 @@ impl SessionHandler for Controller {
         &self,
         _: WorkerId,
         _: AttemptId,
+        _: u64,
         _: &str,
         _: u64,
         _: u32,
     ) -> Option<ArtifactCode> {
         (self.file)()
     }
-    fn artifact_data(&self, _: WorkerId, _: AttemptId, _: u32, _: &[u8]) -> Option<ArtifactCode> {
+    fn artifact_data(
+        &self,
+        _: WorkerId,
+        _: AttemptId,
+        _: u64,
+        _: u32,
+        _: &[u8],
+    ) -> Option<ArtifactCode> {
         (self.data)()
     }
-    fn artifact_end(&self, _: WorkerId, _: AttemptId, _: &str) -> ArtifactCode {
+    fn artifact_end(&self, _: WorkerId, _: AttemptId, _: u64, _: &str) -> ArtifactCode {
         ArtifactCode::Stored
     }
-    fn artifact_absent(&self, _: WorkerId, _: AttemptId, name: &str, _: u8) -> ArtifactCode {
+    fn artifact_absent(
+        &self,
+        _: WorkerId,
+        _: AttemptId,
+        _: Option<u64>,
+        name: &str,
+        _: u8,
+    ) -> ArtifactCode {
         self.absent.lock().unwrap().push(name.to_owned());
         ArtifactCode::CaptureFailed
     }
@@ -334,7 +350,7 @@ fn an_answer_about_another_artifact_is_not_taken_for_this_one() {
     let bed = attach(Controller {
         begin: Box::new(|| {
             thread::sleep(LATER);
-            ArtifactReply::Grant
+            ArtifactReply::Grant(1)
         }),
         ..Controller::storing()
     });
@@ -382,7 +398,7 @@ fn a_second_runner_artifact_is_refused_while_the_first_is_open_and_keeps_the_ses
     let bed = attach(Controller {
         runner_begin: Box::new(move || {
             let _ = held.lock().unwrap().recv_timeout(PROMPT);
-            ArtifactReply::Grant
+            ArtifactReply::Grant(1)
         }),
         ..Controller::storing()
     });
@@ -409,7 +425,7 @@ fn a_lost_session_fails_a_waiting_runner_upload_at_once() {
     let bed = attach(Controller {
         runner_begin: Box::new(move || {
             let _ = held.lock().unwrap().recv_timeout(REPLY_TIMEOUT);
-            ArtifactReply::Grant
+            ArtifactReply::Grant(1)
         }),
         ..Controller::storing()
     });

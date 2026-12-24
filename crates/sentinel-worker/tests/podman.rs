@@ -207,10 +207,9 @@ fn a_container_is_limited_unprivileged_offline_read_only_and_owned() {
 
 /// Against the installed runtime: a crashed worker's job container and its runner container, which has no attempt.
 #[test]
+#[ignore = "needs rootless Podman: SENTINEL_PODMAN_TESTS=1"]
 fn recovery_removes_the_job_and_the_runner_container_of_a_dead_worker() {
-    if !enabled() {
-        return;
-    }
+    require_podman();
     let temp = tempfile::tempdir().unwrap();
     let authfile = authfile(temp.path());
     podman::pull(
@@ -415,10 +414,9 @@ fn a_step_in_a_nested_cgroup_is_found_and_terminated() {
 
 /// Dash, unlike busybox's shell, forks for a `sleep` and exits when it cannot fork.
 #[test]
+#[ignore = "needs rootless Podman: SENTINEL_PODMAN_TESTS=1"]
 fn a_keepalive_of_a_dash_image_is_no_step_and_outlives_a_full_process_table() {
-    if !enabled() {
-        return;
-    }
+    require_podman();
     let temp = tempfile::tempdir().unwrap();
     podman::pull(
         DEBIAN,
