@@ -403,4 +403,121 @@ fn a_finished_attempt_is_queued_once_with_the_run_and_commit_it_names() {
         (run, job, f.app)
     );
     assert_eq!(queued[0].1, sha);
+    assert!(
+        queued[0].0.at_ms > NOW.0,
+        "an attempt is ordered by when it finished, not by when its run was created"
+    );
+}
+
+/// One attempt of a named job: `id` fixes how the row sorts, `fence` which attempt of the job it was.
+struct Ran<'a> {
+    id: u8,
+    job: JobId,
+    name: &'a str,
+    fence: i64,
+    at_ms: i64,
+    status: Status,
+}
+
+/// Attempts of one run of one commit, all stating the outcome of the same test.
+fn one_run(f: &Fixture, sha: &str, ran: &[Ran<'_>]) {
+    let (tenant, repo, run) = (f.tenant, f.app, RunId::new());
+    let sha = sha.to_owned();
+    let ran: Vec<_> = ran
+        .iter()
+        .map(|r| (r.id, r.job, r.name.to_owned(), r.fence, r.at_ms, r.status))
+        .collect();
+    f.store
+        .writer()
+        .write(move |tx| {
+            tx.execute(
+                "INSERT INTO runs(id, tenant_id, repo_id, source_sha, created_ms) VALUES (?1, ?2, ?3, ?4, ?5)",
+                rusqlite::params![run.as_bytes(), tenant.as_bytes(), repo.as_bytes(), sha, NOW.0],
+            )?;
+            for (id, job, name, fence, at_ms, status) in ran {
+                tx.execute(
+                    "INSERT OR IGNORE INTO jobs(id, tenant_id, run_id, name, state_code, priority, created_seq, repo_id, spec_index)
+                     VALUES (?1, ?2, ?3, ?4, 3, 5, 0, ?5, 0)",
+                    rusqlite::params![job.as_bytes(), tenant.as_bytes(), run.as_bytes(), name, repo.as_bytes()],
+                )?;
+                let mut bytes = *AttemptId::new().as_bytes();
+                bytes[0] = id;
+                let attempt = AttemptId::from_bytes(bytes).unwrap();
+                tx.execute(
+                    "INSERT INTO attempts(id, tenant_id, job_id, fence, worker_id, lease_until_ms, repo_id)
+                     VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6)",
+                    rusqlite::params![attempt.as_bytes(), tenant.as_bytes(), job.as_bytes(), fence, [7u8; 16], repo.as_bytes()],
+                )?;
+                outcomes::ingest(
+                    tx,
+                    &Attempt { tenant, repo, attempt, sha: &sha },
+                    at_ms,
+                    &[Outcome { identity: "pkg::TestA", suite: Some("pkg"), name: "TestA", status }],
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn the_attempts_of_one_job_are_judged_in_the_order_they_ran() {
+    // Both orders of the row key, so the answer cannot come from how two random identifiers happen to sort.
+    for (first, second) in [(1, 2), (2, 1)] {
+        for (before, after, flakes_expected) in [
+            (Status::Failed, Status::Passed, 1),
+            (Status::Passed, Status::Failed, 0),
+        ] {
+            let f = fixture();
+            let job = JobId::new();
+            let ran = |id, fence, status| Ran {
+                id,
+                job,
+                name: "test",
+                fence,
+                at_ms: NOW.0,
+                status,
+            };
+            one_run(
+                &f,
+                &"a".repeat(40),
+                &[ran(first, 1, before), ran(second, 2, after)],
+            );
+            let listed = flakes(&f, f.app, 0).tests.len();
+            assert_eq!(
+                listed, flakes_expected,
+                "{before:?} then {after:?}, keys {first} and {second}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_test_that_fails_on_one_matrix_leg_and_passes_on_another_is_not_a_flake() {
+    let f = fixture();
+    let leg = |id, name, at_ms, status| Ran {
+        id,
+        job: JobId::new(),
+        name,
+        fence: 1,
+        at_ms,
+        status,
+    };
+    one_run(
+        &f,
+        &"a".repeat(40),
+        &[
+            leg(1, "test (arm64)", NOW.0, Status::Failed),
+            leg(2, "test (amd64)", NOW.0 + 1, Status::Passed),
+        ],
+    );
+    let report = flakes(&f, f.app, 0);
+    assert!(report.tests.is_empty(), "{report:?}");
+    // The failing leg passes when the commit runs again: that is a rerun of the same job.
+    one_run(
+        &f,
+        &"a".repeat(40),
+        &[leg(3, "test (arm64)", NOW.0 + 2, Status::Passed)],
+    );
+    assert_eq!(flakes(&f, f.app, 0).tests[0].flakes, 1);
 }
