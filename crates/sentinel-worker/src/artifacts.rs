@@ -134,6 +134,14 @@ impl StepPublications {
         }
     }
 
+    /// Records `decl` as failed: its step completed, but the files could not be brought out of the sandbox.
+    pub fn withhold(&mut self, index: usize, decl: &Artifact, sink: &dyn Sink, attempt: AttemptId) {
+        self.join();
+        self.started |= 1 << index;
+        let outcome = withhold(decl, sink, attempt);
+        self.record(decl, outcome);
+    }
+
     /// Joins the publication still running and answers what the attempt must report: a required step-triggered
     /// artifact that failed to publish, or one whose step never reached its end. `passed` gates the second — a job
     /// already failing on a step is not failed again for the artifact that step never reached.
@@ -202,6 +210,15 @@ fn hash_file(file: &mut std::fs::File, len: u64, buf: &mut [u8]) -> std::io::Res
             Ok(_) | Err(_) => return Err(std::io::ErrorKind::InvalidData.into()),
         }
     }
+}
+
+/// Publishes nothing for `decl` and says so: the workspace does not hold what the job left, so what it does hold
+/// must not pass for the job's result.
+pub fn withhold(decl: &Artifact, sink: &dyn Sink, attempt: AttemptId) -> Outcome {
+    if sink.capable() {
+        let _ = sink.absent(attempt, &decl.name, 1);
+    }
+    Outcome::Failed
 }
 
 pub fn capture(workspace: &Path, decl: &Artifact, sink: &dyn Sink, attempt: AttemptId) -> Outcome {

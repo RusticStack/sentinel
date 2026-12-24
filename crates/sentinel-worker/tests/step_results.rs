@@ -396,3 +396,62 @@ fn a_timed_out_step_still_publishes_what_the_job_wrote() {
     let stored = ran.sink.stored.lock().unwrap();
     assert_eq!(stored["report"]["dist/stale.txt"], b"fresh\n");
 }
+
+/// More to send than the guest's disk could hold, so the copy out of it fails.
+const FILL: &str = "dd if=/dev/urandom of=dist/a bs=1M count=200 2>/dev/null; for i in 1 2 3 4 5 6 7 8 9; do ln dist/a dist/a$i; done";
+
+/// A guest that has more to send than its disk could hold fails the copy; the host's older tree is not its result.
+#[test]
+fn an_artifact_that_could_not_be_copied_out_is_not_published_from_the_checkout() {
+    if !isolation::microvm() {
+        eprintln!("skipped: a container shares the host's workspace, so nothing is copied");
+        return;
+    }
+    for (when, id) in [("success", "final"), ("step:fill", "step")] {
+        let temp = tempfile::tempdir().unwrap();
+        let ran = run_steps(
+            temp.path(),
+            &format!(
+                r#"    artifacts:
+      - {{name: {id}, paths: ['dist/*'], when: '{when}', required: true}}
+    steps:
+      - {{id: fill, run: '{FILL}'}}
+"#
+            ),
+        );
+        assert!(
+            ran.sink.stored.lock().unwrap().is_empty(),
+            "{when}: a partial or stale tree was published"
+        );
+        assert_eq!(
+            *ran.sink.absent.lock().unwrap(),
+            [(id.to_owned(), 1)],
+            "{when}"
+        );
+        let (class, why) = ran.failure();
+        assert_eq!(class, FailureClass::Publication, "{when}: {why}");
+        assert!(why.contains("was not published"), "{when}: {why}");
+    }
+}
+
+/// A condition over files that could not be copied out is an error, not a decision about the checkout's files.
+#[test]
+fn a_condition_does_not_hash_the_checkout_when_the_copy_failed() {
+    if !isolation::microvm() {
+        eprintln!("skipped: a container shares the host's workspace, so nothing is copied");
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let ran = run_steps(
+        temp.path(),
+        &format!(
+            r#"    steps:
+      - {{id: fill, run: '{FILL}'}}
+      - {{id: after, if: "${{{{ hash_files('dist/s*') != '' }}}}", run: 'true'}}
+"#
+        ),
+    );
+    let (class, why) = ran.failure();
+    assert_eq!(class, FailureClass::Preparation, "{why}");
+    assert!(why.contains("could not be copied out"), "{why}");
+}

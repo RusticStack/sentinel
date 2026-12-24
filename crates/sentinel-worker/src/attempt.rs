@@ -659,13 +659,14 @@ pub fn run(
             };
             // Both run: a step-triggered publication that failed says nothing about the declarations the verdict
             // decides, and they publish here whether or not it did.
-            let captured = capture_artifacts(
-                job.attempt,
-                workspace.path(),
-                declared,
-                matches!(verdict, Verdict::Passed),
-                &*sink,
-            );
+            let passed = matches!(verdict, Verdict::Passed);
+            let captured = if synced {
+                capture_artifacts(job.attempt, workspace.path(), declared, passed, &*sink)
+            } else {
+                settle_artifacts(declared, passed, |decl| {
+                    artifacts::withhold(decl, &*sink, job.attempt)
+                })
+            };
             let artifact_failure = step_failure.or(captured);
             sealed = finalize(
                 root,
@@ -1231,7 +1232,9 @@ fn execute(
     let ran = AtomicBool::new(false);
     let refresh = |patterns: &[&str]| {
         if ran.load(Ordering::Acquire) {
-            let _ = container.pull_workspace(workspace, patterns);
+            container.pull_workspace(workspace, patterns)
+        } else {
+            Ok(())
         }
     };
     let context = WorkerContext::new(&job.context, &job.spec, workspace).with_refresh(&refresh);
@@ -1544,7 +1547,7 @@ fn execute(
             && !cancel.load(Ordering::Acquire)
             && let Ok(step) = u8::try_from(index)
         {
-            publish_step_artifacts(
+            let published = publish_step_artifacts(
                 job.attempt,
                 compiled,
                 step,
@@ -1553,6 +1556,9 @@ fn execute(
                 publications,
                 &refresh,
             );
+            if let Err(e) = published {
+                summary.detail = format!("copying step {index}'s results out of the microVM: {e}");
+            }
         }
     }
     if let Some(g) = &guard
@@ -1662,7 +1668,8 @@ fn finalize_step(
 }
 
 /// Publishes the artifacts declared behind `step` now that it completed, so the steps after it run during the
-/// upload. A microVM's workspace is pulled out first: the publication reads the host's copy.
+/// upload. A microVM's workspace is pulled out first: the publication reads the host's copy, so when that fails
+/// the artifacts fail with it, and the error says why.
 fn publish_step_artifacts(
     attempt: AttemptId,
     compiled: &sentinel_pipeline::schema::Job,
@@ -1670,8 +1677,8 @@ fn publish_step_artifacts(
     workspace: &Path,
     sink: &Arc<dyn artifacts::Sink>,
     publications: &mut artifacts::StepPublications,
-    pull: &dyn Fn(&[&str]),
-) {
+    pull: &dyn Fn(&[&str]) -> Result<()>,
+) -> Result<()> {
     // Two passes over at most `MAX_ARTIFACTS` declarations: the pull needs every path first, because one upload
     // at a time is what the controller admits.
     let mut patterns: Vec<&str> = Vec::new();
@@ -1681,14 +1688,18 @@ fn publish_step_artifacts(
         }
     }
     if patterns.is_empty() {
-        return;
+        return Ok(());
     }
-    pull(&patterns);
+    let pulled = pull(&patterns);
     for (index, decl) in compiled.artifacts.iter().enumerate() {
         if decl.when.step() == Some(step) {
-            publications.publish(index, decl, workspace, sink, attempt);
+            match &pulled {
+                Ok(()) => publications.publish(index, decl, workspace, sink, attempt),
+                Err(_) => publications.withhold(index, decl, &**sink, attempt),
+            }
         }
     }
+    pulled
 }
 
 pub fn capture_artifacts(
@@ -1698,12 +1709,24 @@ pub fn capture_artifacts(
     passed: bool,
     sink: &dyn artifacts::Sink,
 ) -> Option<String> {
+    settle_artifacts(declared, passed, |decl| {
+        artifacts::capture(workspace, decl, sink, attempt)
+    })
+}
+
+/// Settles every declaration the verdict decides, and answers what the attempt must report when a required one
+/// did not publish.
+fn settle_artifacts(
+    declared: &[sentinel_pipeline::schema::Artifact],
+    passed: bool,
+    settle: impl Fn(&sentinel_pipeline::schema::Artifact) -> artifacts::Outcome,
+) -> Option<String> {
     let mut failed = None;
     for decl in declared {
         if !artifacts::due(decl, passed) {
             continue;
         }
-        let outcome = artifacts::capture(workspace, decl, sink, attempt);
+        let outcome = settle(decl);
         if decl.required && outcome != artifacts::Outcome::Published {
             failed.get_or_insert_with(|| artifacts::required_missing(decl, outcome));
         }
