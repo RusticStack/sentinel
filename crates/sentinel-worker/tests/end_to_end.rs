@@ -894,17 +894,20 @@ jobs:
 
     let notices2 = Arc::new(Mutex::new(Vec::<String>::new()));
     let log2 = Arc::clone(&notices2);
+    let settled = Arc::new(Mutex::new(None));
+    let settling = Arc::clone(&settled);
     let executor2 = Executor::start(
         worker_dir.clone(),
         worker_id,
-        move |notice: Notice| {
-            log2.lock().unwrap().push(format!("{notice:?}"));
+        move |notice: Notice| match notice {
+            Notice::Ready { recovered, .. } => *settling.lock().unwrap() = Some(recovered),
+            notice => log2.lock().unwrap().push(format!("{notice:?}")),
         },
         true,
     )
     .unwrap();
     isolation::apply(&executor2);
-    let recovered = executor2.recovered();
+    let recovered = settled.lock().unwrap().take().expect("the worker is ready");
     assert_eq!(recovered.leftovers, vec![(attempt, fence)]);
     assert_eq!(recovered.containers_removed, 1);
     assert_eq!(recovered.workspaces_removed, 1);

@@ -18,6 +18,7 @@ pub const KEEPALIVE_MAX_SECS: u64 = 24 * 60 * 60 + KEEPALIVE_SLACK_SECS;
 pub const WORKSPACE_MOUNT: &str = "/workspace";
 pub const LABEL_WORKER: &str = "io.sentinel.worker";
 pub const LABEL_ATTEMPT: &str = "io.sentinel.attempt";
+const NAME_PREFIX: &str = "sentinel-";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Runtime {
@@ -323,6 +324,20 @@ pub fn list_images(store: &Store) -> Result<Vec<StoredImage>> {
         )));
     }
     Ok(parse_images(&output.stdout))
+}
+
+/// The id of the image `reference` names in `store`, as [`list_images`] lists it.
+pub fn image_id(store: &Store, reference: &str) -> Option<String> {
+    let mut cmd = podman_in(store);
+    cmd.args(["image", "inspect", "--format", "{{.Id}}", "--", reference]);
+    let output = process::run(
+        cmd,
+        deadline(Duration::from_secs(30)),
+        "podman image inspect",
+    )
+    .ok()
+    .filter(process::Output::success)?;
+    Some(String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }
 
 fn parse_images(stdout: &[u8]) -> Vec<StoredImage> {
@@ -671,7 +686,7 @@ impl Container {
         if cancel.load(std::sync::atomic::Ordering::Acquire) {
             return Err(Error::Preparation("container create canceled".into()));
         }
-        let name = format!("sentinel-{attempt}");
+        let name = format!("{NAME_PREFIX}{attempt}");
         let mut cmd = podman_in(store);
         cmd.args(["create", "--name", &name])
             .arg("--label")
@@ -1000,18 +1015,27 @@ fn freeze(cgroup: &Path, on: bool, until: Instant) -> bool {
     }
 }
 
+/// The attempts whose containers this worker has in the shared store.
 pub fn owned(worker: WorkerId) -> Result<Vec<(AttemptId, String)>> {
-    owned_in(worker, &Store::Shared)
+    Ok(names_in(worker, &Store::Shared)?
+        .into_iter()
+        .filter_map(|name| Some((attempt_of(&name)?, name)))
+        .collect())
 }
 
-pub fn owned_in(worker: WorkerId, store: &Store) -> Result<Vec<(AttemptId, String)>> {
+/// The attempt a job container is named for; a runner's container is named for its lease and has none.
+pub fn attempt_of(name: &str) -> Option<AttemptId> {
+    name.strip_prefix(NAME_PREFIX)?.parse().ok()
+}
+
+/// Every container this worker created in `store`, running or not, by name. The name says whose it is, and
+/// `{{.Names}}` is the one field of a `ps` template every supported Podman accepts: the label accessor is
+/// missing in 4.9 and `.Labels` stopped being a map in 6.
+pub fn names_in(worker: WorkerId, store: &Store) -> Result<Vec<String>> {
     let mut cmd = podman_in(store);
     cmd.args(["ps", "-a", "--filter"])
         .arg(format!("label={LABEL_WORKER}={worker}"))
-        .args([
-            "--format",
-            r#"{{.Names}} {{index .Labels "io.sentinel.attempt"}}"#,
-        ]);
+        .args(["--format", "{{.Names}}"]);
     let output = process::run(cmd, deadline(Duration::from_secs(30)), "podman ps")?;
     if !output.success() {
         return Err(Error::Runtime(format!(
@@ -1019,25 +1043,27 @@ pub fn owned_in(worker: WorkerId, store: &Store) -> Result<Vec<(AttemptId, Strin
             output.stderr_excerpt()
         )));
     }
-    let text = String::from_utf8_lossy(&output.stdout);
-    Ok(text
+    Ok(String::from_utf8_lossy(&output.stdout)
         .lines()
-        .filter_map(|line| {
-            let (name, attempt) = line.split_once(' ')?;
-            Some((attempt.trim().parse().ok()?, name.to_owned()))
-        })
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned)
         .collect())
 }
 
+/// Removes a container by name. One that is gone when asked is the outcome wanted, whoever removed it.
 pub fn remove_named(name: &str, store: &Store) -> Result<()> {
-    Container {
+    let container = Container {
         name: name.to_owned(),
         attempt: AttemptId::new(),
         cgroup: None,
         init_pid: None,
         store: store.clone(),
+    };
+    match container.remove() {
+        Err(_) if container.is_gone() => Ok(()),
+        removed => removed,
     }
-    .remove()
 }
 
 #[cfg(test)]

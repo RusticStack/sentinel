@@ -85,6 +85,7 @@ A worker exposes its own figures only when `metrics_listen` names a loopback add
 |---|---|
 | `sentinel_worker_build_info{version}`, `sentinel_process_*` | version and the process's own figures |
 | `sentinel_worker_connected`, `_connects_total`, `_disconnects_total` | the control session |
+| `sentinel_worker_ready` | 1 while the worker can take work, 0 while its container runtime does not answer or a previous process's containers are not removed |
 | `sentinel_worker_attempts_live`, `_attempts_started_total`, `_finished_total`, `_canceled_total`, `_handed_back_total`, `_abandoned_total`, `_leases_lost_total` | attempts |
 | `sentinel_worker_spool_bytes`, `_spool_refusals_total`, `_reports_pending` | log spools: bytes held now, and attempts whose output was partly declared as gaps ([logs](logs.md)) |
 | `sentinel_worker_cache_bytes`, `_cache_entries`, `_cache_sweeps_total` | the local cache, as its last sweep saw it |

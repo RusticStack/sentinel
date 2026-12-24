@@ -1033,6 +1033,12 @@ pub(crate) struct Conns {
 const WAKE_BY_CONNECT: Duration = Duration::from_secs(2);
 
 impl Conns {
+    pub(crate) fn running(&self) -> bool {
+        self.acceptor
+            .as_ref()
+            .is_some_and(|acceptor| !acceptor.is_finished())
+    }
+
     pub(crate) fn close(mut self) {
         self.shutdown();
     }

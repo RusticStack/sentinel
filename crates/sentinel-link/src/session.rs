@@ -1066,6 +1066,15 @@ pub enum Rejection {
 }
 
 impl Rejection {
+    /// Whether the same hello can never be admitted: the operator has to act on this worker. Every other refusal
+    /// can pass without that, when the controller is upgraded, reconfigured or free again.
+    pub fn permanent(&self) -> bool {
+        matches!(
+            self,
+            Self::NotEnrolled | Self::Enrollment | Self::Identity | Self::Revoked
+        )
+    }
+
     /// What an operator reads on the worker when the controller refuses its hello.
     pub fn reason(&self) -> &'static str {
         match self {
@@ -3909,6 +3918,11 @@ impl Reporter {
 }
 
 pub trait Executor: Send + Sync {
+    /// Whether this worker can run anything now. While it cannot, its session states no capacity, so the
+    /// controller places nothing here; a change of the answer ends the session and the next one states it.
+    fn ready(&self) -> bool {
+        true
+    }
     fn accepted(&self, _attempt: AttemptId) {}
     fn offered(&self, offer: &Offer) -> bool;
     fn stop(&self, attempt: AttemptId);

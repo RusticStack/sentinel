@@ -104,6 +104,7 @@ pub fn session(
     welcomed: &AtomicBool,
     on_event: &dyn Fn(Event),
 ) -> Result<()> {
+    let ready = executor.ready();
     let mut link: Link = session::connect(
         config.controller,
         client,
@@ -111,7 +112,11 @@ pub fn session(
         &config.name,
         config.hello.clone(),
         enrollment,
-        config.capacity,
+        if ready {
+            config.capacity
+        } else {
+            Capacity::default()
+        },
     )?;
     handle
         .sessions
@@ -156,7 +161,7 @@ pub fn session(
                 ^ u64::from_le_bytes(config.worker.as_bytes()[8..].try_into().expect("8 bytes"));
             scope.spawn(move || serve_bulk(&dialer, bulk, executor, &gate, seed));
         }
-        let outcome = link.run(executor, || handle.stopped());
+        let outcome = link.run(executor, || handle.stopped() || executor.ready() != ready);
         stop_bulk.store(true, Ordering::Release);
         if let Some(closer) = bulk_close {
             closer.close();
@@ -219,6 +224,9 @@ fn serve_bulk(
     }
 }
 
+/// Keeps a session with the controller until the handle is stopped. A lost, refused or unreachable controller is
+/// dialed again with back-off; only a refusal the operator has to resolve ([`session::Rejection::permanent`])
+/// is returned.
 pub fn run(
     config: Config,
     identity: Identity,
@@ -250,17 +258,13 @@ pub fn run(
             enrollment = None;
         }
         // close_notify is trusted as deliberate: it is encrypted under the handshake
-        // the pinned certificate authenticated, so it cannot be forged on the path.
-        let closed = matches!(outcome, Err(Error::Closed));
+        // the pinned certificate authenticated, so it cannot be forged on the path. A session this
+        // side ended while it is not stopping is redialed for the new capacity.
+        let closed = matches!(outcome, Ok(()) | Err(Error::Closed));
         match outcome {
-            Ok(()) => return Ok(()),
-            Err(Error::Rejected(session::Rejection::Unavailable)) if !handle.stopped() => {
-                on_event(Event::Disconnected(Error::Rejected(
-                    session::Rejection::Unavailable,
-                )));
-            }
-            Err(Error::Rejected(why)) => return Err(Error::Rejected(why)),
-            Err(_) if handle.stopped() => return Ok(()),
+            Err(Error::Rejected(why)) if why.permanent() => return Err(Error::Rejected(why)),
+            _ if handle.stopped() => return Ok(()),
+            Ok(()) => {}
             Err(error) => on_event(Event::Disconnected(error)),
         }
         if started.elapsed() >= STABLE_SESSION || closed {
