@@ -640,36 +640,9 @@ pub fn login(
     let verified = candidate.phc;
 
     if verdict != Verdict::Accepted {
-        store.writer().write(move |tx| {
-            let locked: Option<i64> = tx
-                .prepare_cached(
-                    "UPDATE local_credentials SET
-                     failures = CASE WHEN locked_until_ms != 0 AND locked_until_ms <= ?5
-                         THEN 1 ELSE failures + 1 END,
-                     locked_until_ms = CASE
-                         WHEN (CASE WHEN locked_until_ms != 0 AND locked_until_ms <= ?5
-                               THEN 1 ELSE failures + 1 END) >= ?3 THEN ?4
-                         WHEN locked_until_ms <= ?5 THEN 0
-                         ELSE locked_until_ms END
-                     WHERE user_id = ?1 AND phc = ?2 RETURNING locked_until_ms",
-                )?
-                .query_row(
-                    params![
-                        user.as_bytes(),
-                        verified,
-                        policy.max_failures,
-                        now.0.saturating_add(policy.lockout_ms),
-                        now.0
-                    ],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            let event = match locked {
-                Some(until) if until > now.0 => Event::LoginLocked,
-                _ => Event::LoginRejected,
-            };
-            audit(tx, event, None, Some(user), false, None)
-        })?;
+        store
+            .writer()
+            .write(move |tx| refuse_login(tx, user, &verified, policy, now))?;
         return Ok(Login::Rejected);
     }
 
@@ -709,6 +682,59 @@ pub fn login(
         Err(Error::Conflict) => Ok(Login::Rejected),
         Err(error) => Err(error),
     }
+}
+
+/// Counts one wrong password against the account, locking it at the policy's limit, and audits it.
+pub(crate) fn refuse_login(
+    tx: &Transaction<'_>,
+    user: UserId,
+    phc: &str,
+    policy: Policy,
+    now: UnixMillis,
+) -> Result<()> {
+    let locked: Option<i64> = tx
+        .prepare_cached(
+            "UPDATE local_credentials SET
+             failures = CASE WHEN locked_until_ms != 0 AND locked_until_ms <= ?5
+                 THEN 1 ELSE failures + 1 END,
+             locked_until_ms = CASE
+                 WHEN (CASE WHEN locked_until_ms != 0 AND locked_until_ms <= ?5
+                       THEN 1 ELSE failures + 1 END) >= ?3 THEN ?4
+                 WHEN locked_until_ms <= ?5 THEN 0
+                 ELSE locked_until_ms END
+             WHERE user_id = ?1 AND phc = ?2 RETURNING locked_until_ms",
+        )?
+        .query_row(
+            params![
+                user.as_bytes(),
+                phc,
+                policy.max_failures,
+                now.0.saturating_add(policy.lockout_ms),
+                now.0
+            ],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let event = match locked {
+        Some(until) if until > now.0 => Event::LoginLocked,
+        _ => Event::LoginRejected,
+    };
+    audit(tx, event, None, Some(user), false, None)
+}
+
+/// Whether the password verified against `phc` outside the writer is still the account's and unlocked.
+pub(crate) fn password_stands(
+    conn: &Connection,
+    user: UserId,
+    phc: &str,
+    now: UnixMillis,
+) -> Result<bool> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM local_credentials
+             WHERE user_id = ?1 AND phc = ?2 AND locked_until_ms <= ?3)",
+        )?
+        .query_row(params![user.as_bytes(), phc, now.0], |r| r.get(0))?)
 }
 
 pub fn issue_session(

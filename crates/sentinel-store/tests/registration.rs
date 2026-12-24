@@ -322,6 +322,7 @@ fn approval_required_creates_a_pending_account_that_holds_nothing() {
     assert_eq!(pending.len(), 1);
     assert_eq!(pending[0].user, user);
     assert_eq!(pending[0].display_name, "A Member");
+    assert_eq!(pending[0].email, None);
 
     let admin = f.admin;
     f.store

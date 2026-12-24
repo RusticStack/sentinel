@@ -1169,6 +1169,17 @@ struct LoginBody {
     password: String,
 }
 
+/// The account-wide lock sits above the per-client one, so one client alone cannot lock an account out.
+fn account_policy(state: &State) -> local_auth::Policy {
+    local_auth::Policy {
+        max_failures: state
+            .sessions
+            .max_failures
+            .saturating_mul(crate::login_guard::ACCOUNT_LOCK_FACTOR),
+        ..state.sessions
+    }
+}
+
 fn login(state: &State, request: &mut Request) -> Route {
     // Login CSRF: a cross-site form cannot send application/json without a CORS preflight.
     let json_body = header_value(request, "content-type").is_some_and(|value| {
@@ -1212,18 +1223,11 @@ fn login(state: &State, request: &mut Request) -> Route {
     if !state.logins.allowed(client, &creds.username, now) {
         return Err(err(ErrorCode::Unauthenticated, "sign-in refused"));
     }
-    let account_policy = local_auth::Policy {
-        max_failures: state
-            .sessions
-            .max_failures
-            .saturating_mul(crate::login_guard::ACCOUNT_LOCK_FACTOR),
-        ..state.sessions
-    };
     let outcome = local_auth::login(
         &state.store,
         &creds.username,
         creds.password.as_bytes(),
-        account_policy,
+        account_policy(state),
         UnixMillis::now(),
     )
     .map_err(store_error)?;

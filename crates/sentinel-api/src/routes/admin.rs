@@ -842,6 +842,8 @@ fn registrations(state: &State, request: &Request, query: &str) -> Route {
         "pending": pending.iter().map(|a| json!({
             "user": a.user.to_string(),
             "display_name": a.display_name,
+            "email": a.email.as_ref().map(|(address, _)| address),
+            "email_verified": a.email.as_ref().is_some_and(|(_, verified)| *verified),
             "applied_ms": a.applied.0,
         })).collect::<Vec<_>>(),
     }))

@@ -1005,6 +1005,8 @@ pub fn reject(
 pub struct Application {
     pub user: UserId,
     pub display_name: String,
+    /// The address the applicant claims, and whether they proved it.
+    pub email: Option<(String, bool)>,
     pub applied: UnixMillis,
 }
 
@@ -1014,7 +1016,7 @@ pub fn pending(conn: &Connection, authority: Authority, limit: u16) -> Result<Ve
     }
     authority.require_platform(conn)?;
     let mut stmt = conn.prepare_cached(
-        "SELECT id, display_name, created_ms FROM users
+        "SELECT id, display_name, created_ms, email, email_verified_ms IS NOT NULL FROM users
          WHERE kind = 0 AND status = 0 ORDER BY created_ms, id LIMIT ?1",
     )?;
     let rows = stmt.query_map([limit], |r| {
@@ -1022,6 +1024,8 @@ pub fn pending(conn: &Connection, authority: Authority, limit: u16) -> Result<Ve
             r.get::<_, [u8; 16]>(0)?,
             r.get::<_, String>(1)?,
             r.get::<_, i64>(2)?,
+            r.get::<_, Option<String>>(3)?,
+            r.get::<_, bool>(4)?,
         ))
     })?;
     rows.map(|row| {
@@ -1029,6 +1033,7 @@ pub fn pending(conn: &Connection, authority: Authority, limit: u16) -> Result<Ve
         Ok(Application {
             user: UserId::from_bytes(row.0).map_err(|_| Error::Corrupt("user_id"))?,
             display_name: row.1,
+            email: row.3.map(|email| (email, row.4)),
             applied: UnixMillis(row.2),
         })
     })

@@ -1319,8 +1319,13 @@ fn account(args: &AccountArgs, now: UnixMillis) -> Result<(), Error> {
                 .read(|conn| registration::pending(conn, Authority::HostLocal, 100))
                 .map_err(|error| fail(format!("cannot list applications: {error}")))?;
             for application in applications {
+                let (address, state) = match &application.email {
+                    Some((address, true)) => (address.as_str(), "verified"),
+                    Some((address, false)) => (address.as_str(), "unverified"),
+                    None => ("-", "none"),
+                };
                 sentinel::outln!(
-                    "{} applied={} {}",
+                    "{} applied={} email={address} ({state}) {}",
                     application.user,
                     application.applied.0,
                     application.display_name
