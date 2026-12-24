@@ -15,6 +15,8 @@ use crate::lane::Publish;
 const TOKEN_MARGIN_MS: i64 = 120_000;
 const MAX_CACHED_TOKENS: usize = 1024;
 const MAX_PAUSE_MS: i64 = 60 * 60 * 1000;
+/// The first pause after a rate limit that names no time; it doubles while the limit lasts, as GitHub asks.
+const UNTIMED_PAUSE_MS: i64 = 60 * 1000;
 
 struct CachedToken {
     secret: String,
@@ -65,6 +67,8 @@ pub struct GithubChecks {
     tokens: HashMap<RepoId, CachedToken>,
     // GitHub rate-limits per installation, which is the lane's throttle scope.
     installations: HashMap<RepoId, u64>,
+    /// Rate limits in a row that named no time, per installation.
+    untimed: HashMap<u64, u32>,
 }
 
 impl GithubChecks {
@@ -76,6 +80,24 @@ impl GithubChecks {
             details: Details::new(public_url),
             tokens: HashMap::new(),
             installations: HashMap::new(),
+            untimed: HashMap::new(),
+        }
+    }
+
+    fn throttled(&mut self, installation: u64, retry_after_ms: Option<i64>) -> Publish {
+        let pause = retry_after_ms.unwrap_or_else(|| {
+            if self.untimed.len() >= MAX_CACHED_TOKENS && !self.untimed.contains_key(&installation)
+            {
+                self.untimed.clear();
+            }
+            let seen = self.untimed.entry(installation).or_default();
+            let pause = UNTIMED_PAUSE_MS << (*seen).min(6);
+            *seen = seen.saturating_add(1);
+            pause
+        });
+        Publish::Throttled {
+            until_ms: UnixMillis::now().0 + pause.clamp(1_000, MAX_PAUSE_MS),
+            scope: installation,
         }
     }
 
@@ -108,6 +130,9 @@ impl GithubChecks {
                 sentinel_github::Error::Config(_) => Publish::Refused {
                     reason: "app_config".into(),
                 },
+                sentinel_github::Error::RateLimited { retry_after_ms } => {
+                    self.throttled(installation, retry_after_ms)
+                }
                 other => Publish::Retry {
                     after_ms: 0,
                     detail: format!("token: {other}"),
@@ -264,59 +289,52 @@ impl crate::lane::Publisher for GithubChecks {
                 },
             ) {
                 Ok(found) => found.map(|found| found.check_run_id),
-                Err(refusal) => return self.refusal(publication, refusal, true),
+                Err(refusal) => {
+                    return self.refusal(publication.repo, source.installation, refusal, true);
+                }
             },
             None => None,
         };
-        let outcome = match existing {
-            Some(id) => api::update(
-                &self.client,
-                self.app.endpoint(),
-                &token,
-                &owner,
-                &name,
-                id,
-                &check,
-            ),
-            None => {
-                let (id, seq) = (publication.id, publication.seq);
-                match self
-                    .store
-                    .writer()
-                    .write(move |tx| checks::create_started(tx, id, seq, UnixMillis::now()))
-                {
-                    Ok(()) => {
-                        check.external_id = checks::create_identity(&publication.external_id, seq);
-                        api::create(
-                            &self.client,
-                            self.app.endpoint(),
-                            &token,
-                            &owner,
-                            &name,
-                            &check,
-                        )
-                    }
-                    Err(StoreError::Conflict) => {
-                        return Publish::Retry {
-                            after_ms: 0,
-                            detail: "generation moved".into(),
-                        };
-                    }
-                    Err(_) => {
-                        return Publish::Retry {
-                            after_ms: 0,
-                            detail: "store".into(),
-                        };
-                    }
+        // A create, and an update that completes the run, are marked before they are sent: whatever happens to the
+        // answer, the store knows the run may exist, or may be completed and thus closed to a later generation.
+        let mark = existing.is_none()
+            || (check.status == api::Status::Completed
+                && publication.create_seq != Some(publication.seq));
+        if mark {
+            let (id, seq) = (publication.id, publication.seq);
+            let marked = self.store.writer().write(move |tx| {
+                let now = UnixMillis::now();
+                match existing {
+                    Some(run) => checks::completion_started(tx, id, seq, run, now),
+                    None => checks::create_started(tx, id, seq, now),
                 }
+            });
+            if let Err(error) = marked {
+                let detail = match error {
+                    StoreError::Conflict => "generation moved",
+                    _ => "store",
+                };
+                return Publish::Retry {
+                    after_ms: 0,
+                    detail: detail.into(),
+                };
             }
+            check.external_id = checks::create_identity(&publication.external_id, seq);
+        }
+        let endpoint = self.app.endpoint();
+        let outcome = match existing {
+            Some(id) => api::update(&self.client, endpoint, &token, &owner, &name, id, &check),
+            None => api::create(&self.client, endpoint, &token, &owner, &name, &check),
         };
         match outcome {
-            Ok(published) => Publish::Published {
-                check_run_id: published.check_run_id,
-                check_suite_id: published.check_suite_id,
-            },
-            Err(refusal) => self.refusal(publication, refusal, false),
+            Ok(published) => {
+                self.untimed.remove(&source.installation);
+                Publish::Published {
+                    check_run_id: published.check_run_id,
+                    check_suite_id: published.check_suite_id,
+                }
+            }
+            Err(refusal) => self.refusal(publication.repo, source.installation, refusal, false),
         }
     }
 }
@@ -324,23 +342,15 @@ impl crate::lane::Publisher for GithubChecks {
 impl GithubChecks {
     fn refusal(
         &mut self,
-        publication: &checks::Publication,
+        repo: RepoId,
+        installation: u64,
         refusal: Refusal,
         during_find: bool,
     ) -> Publish {
         match refusal {
-            Refusal::RateLimited { retry_after_ms } => Publish::Throttled {
-                until_ms: UnixMillis::now()
-                    .0
-                    .saturating_add(retry_after_ms.clamp(1_000, MAX_PAUSE_MS)),
-                scope: self
-                    .installations
-                    .get(&publication.repo)
-                    .copied()
-                    .unwrap_or(UNKNOWN_SCOPE),
-            },
+            Refusal::RateLimited { retry_after_ms } => self.throttled(installation, retry_after_ms),
             Refusal::Unauthorized => {
-                self.tokens.remove(&publication.repo);
+                self.tokens.remove(&repo);
                 Publish::Retry {
                     after_ms: 0,
                     detail: "token refused".into(),

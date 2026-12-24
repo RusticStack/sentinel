@@ -341,7 +341,7 @@ impl App {
         match reply.status {
             200 => parse_installation(&reply.body, self.id, id).map(Some),
             404 => Ok(None),
-            _ => Err(Error::Transport(format!("status {}", reply.status))),
+            _ => Err(reply.failure()),
         }
     }
 

@@ -1162,7 +1162,13 @@ fn a_deferred_row_keeps_its_attempts_and_a_final_status_outlasts_a_long_outage()
 }
 
 #[test]
-fn an_exhausted_final_status_is_rearmed_only_within_the_window() {
+fn a_final_status_refused_for_a_passing_reason_is_rearmed_only_within_the_window() {
+    for reason in ["attempts", "forbidden", "lookup: forbidden"] {
+        rearmed_within_the_window(reason);
+    }
+}
+
+fn rearmed_within_the_window(reason: &str) {
     let mut f = fixture();
     let (run, jobs) = {
         let repo = f.repo;
@@ -1178,8 +1184,8 @@ fn an_exhausted_final_status_is_rearmed_only_within_the_window() {
     f.conn
         .execute(
             "UPDATE check_publications SET status = 'completed', conclusion = 'failure',
-                reason = 'attempts', attempts = 39 WHERE id = ?1",
-            [build.id.as_bytes()],
+                reason = ?2, attempts = 39 WHERE id = ?1",
+            rusqlite::params![build.id.as_bytes(), reason],
         )
         .unwrap();
     let tx = f.conn.transaction().unwrap();
@@ -1192,7 +1198,7 @@ fn an_exhausted_final_status_is_rearmed_only_within_the_window() {
     assert_eq!(
         checks::rearm_exhausted(&tx, NOW, checks::REARM_LIMIT).unwrap(),
         1,
-        "only the exhausted completed check returns"
+        "only the completed check returns: {reason}"
     );
     tx.commit().unwrap();
     let row = publication(&f, run, &jobs[0].to_string());

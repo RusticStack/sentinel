@@ -677,6 +677,22 @@ fn rate_limits_server_errors_and_a_missing_permission_keep_access_and_grant_noth
 }
 
 #[test]
+fn a_rate_limited_token_request_pauses_the_installation() {
+    let f = fixture();
+    f.stub.with(|w| w.fail_tokens = Some(429));
+    let _lane = f.start();
+    f.pass();
+    f.pass();
+    let minted = f
+        .stub
+        .requests()
+        .iter()
+        .filter(|r| r.contains("/access_tokens"))
+        .count();
+    assert_eq!(minted, 1, "GitHub is not asked again while it is limiting");
+}
+
+#[test]
 fn an_app_without_the_members_permission_admits_nobody_and_asks_nothing_about_them() {
     let f = fixture();
     f.stub.with(|w| w.fail_tokens = Some(422));

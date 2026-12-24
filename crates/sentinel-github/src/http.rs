@@ -217,6 +217,42 @@ pub struct Reply {
     pub body: serde_json::Value,
 }
 
+impl Reply {
+    /// The error for a status the caller has no use for.
+    pub(crate) fn failure(&self) -> Error {
+        match self.rate_limit() {
+            Some(retry_after_ms) => Error::RateLimited { retry_after_ms },
+            None => Error::Transport(format!("status {}", self.status)),
+        }
+    }
+
+    /// Whether this answer is a rate limit, and the pause it asks for when it names one. GitHub also sends a
+    /// secondary limit as a `403` without any timing header, which only its message tells from a missing permission.
+    pub(crate) fn rate_limit(&self) -> Option<Option<i64>> {
+        if !matches!(self.status, 403 | 429) {
+            return None;
+        }
+        let pause = self
+            .retry_after_s
+            .map(|s| s.clamp(1, 3600) * 1000)
+            .or_else(|| {
+                self.rate_limit_reset_s.map(|epoch| {
+                    epoch
+                        .saturating_mul(1000)
+                        .saturating_sub(crate::now_ms())
+                        .max(0)
+                })
+            });
+        let limited = pause.is_some()
+            || self.status == 429
+            || self.body["message"].as_str().is_some_and(|message| {
+                let message = message.to_ascii_lowercase();
+                message.contains("rate limit") || message.contains("abuse detection")
+            });
+        limited.then_some(pause)
+    }
+}
+
 fn reply(mut response: ureq::http::Response<ureq::Body>, max_body: u64) -> Result<Reply> {
     let status = response.status().as_u16();
     let header = |name: &str| -> Option<String> {
@@ -248,18 +284,15 @@ fn reply(mut response: ureq::http::Response<ureq::Body>, max_body: u64) -> Resul
     })
 }
 
-fn json(mut response: ureq::http::Response<ureq::Body>) -> Result<serde_json::Value> {
-    let status = response.status().as_u16();
-    let body = response
-        .body_mut()
-        .with_config()
-        .limit(MAX_BODY)
-        .read_to_string()
-        .map_err(transport)?;
-    if !(200..300).contains(&status) {
-        return Err(Error::Transport(format!("status {status}")));
+fn json(response: ureq::http::Response<ureq::Body>) -> Result<serde_json::Value> {
+    let reply = reply(response, MAX_BODY)?;
+    if (200..300).contains(&reply.status) {
+        return match reply.body {
+            serde_json::Value::Null => Err(Error::Response("body is not JSON")),
+            body => Ok(body),
+        };
     }
-    serde_json::from_str(&body).map_err(|_| Error::Response("body is not JSON"))
+    Err(reply.failure())
 }
 
 /// Summarized by kind: ureq messages can include the URL, which may carry a credential.

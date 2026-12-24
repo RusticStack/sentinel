@@ -1,5 +1,5 @@
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     io::{Read, Write},
     net::{SocketAddr, TcpListener, TcpStream},
     sync::{
@@ -85,6 +85,42 @@ struct Data {
     scripted: VecDeque<(String, String, Reply)>,
     existing: Vec<serde_json::Value>,
     next_id: i64,
+    /// Runs once, when the first completed check run arrives and before it is answered; `true` loses the answer.
+    on_completed: Option<(Box<dyn FnOnce() + Send>, bool)>,
+    /// The identity each completed run was completed under.
+    completed: HashMap<i64, serde_json::Value>,
+    /// Updates GitHub would ignore: a completed run sent anything but the same completion.
+    reopened: Vec<Record>,
+}
+
+impl Data {
+    /// Follows what a delivered create or update does to the check run on GitHub, whether or not its answer arrives.
+    fn apply(&mut self, record: &Record, reply: &Reply) {
+        let id = match record.method.as_str() {
+            "POST" if record.path.ends_with("/check-runs") => reply.body["id"].as_i64(),
+            "PATCH" => record
+                .path
+                .rsplit('/')
+                .next()
+                .and_then(|id| id.parse().ok()),
+            _ => None,
+        };
+        let Some(id) = id.filter(|_| reply.lost || (200..300).contains(&reply.status)) else {
+            return;
+        };
+        let identity = &record.body["external_id"];
+        let completes = record.body["status"] == "completed";
+        match self.completed.get(&id) {
+            Some(at) if !completes || at != identity => self.reopened.push(record.clone()),
+            None if completes => {
+                self.completed.insert(id, identity.clone());
+                self.existing.push(serde_json::json!({
+                    "id": id, "external_id": identity, "status": "completed",
+                }));
+            }
+            _ => {}
+        }
+    }
 }
 
 struct Stub {
@@ -230,14 +266,16 @@ fn serve(mut stream: TcpStream, data: &Arc<Mutex<Data>>) {
             return;
         };
         let parsed = serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
-        let reply = {
+        let completes = parsed["status"] == "completed";
+        let record = Record {
+            method: method.clone(),
+            path: path.clone(),
+            body: parsed,
+            authorization,
+        };
+        let (reply, hook) = {
             let mut data = data.lock().unwrap();
-            data.records.push(Record {
-                method: method.clone(),
-                path: path.clone(),
-                body: parsed,
-                authorization,
-            });
+            data.records.push(record.clone());
             let scripted = data
                 .scripted
                 .iter()
@@ -246,11 +284,19 @@ fn serve(mut stream: TcpStream, data: &Arc<Mutex<Data>>) {
                         && (wanted_path.is_empty() || path.contains(wanted_path))
                 })
                 .map(|index| data.scripted.remove(index).unwrap().2);
-            match scripted {
+            let reply = match scripted {
                 Some(reply) => reply,
                 None => default_reply(&mut data, &method, &path),
-            }
+            };
+            data.apply(&record, &reply);
+            (reply, completes.then(|| data.on_completed.take()).flatten())
         };
+        if let Some((hook, lost)) = hook {
+            hook();
+            if lost {
+                return;
+            }
+        }
         if reply.lost {
             let request: serde_json::Value =
                 serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
@@ -564,6 +610,18 @@ fn step(f: &mut Fixture, job: JobId, actor: Actor, event: Event) {
             sentinel_store::jobs::transition(tx, tenant, job, actor, event, UnixMillis::now())
         })
         .unwrap();
+}
+
+fn pass_job(f: &mut Fixture, job: JobId) {
+    step(f, job, Actor::Controller, Event::Leased(Fence(1)));
+    for event in [
+        Event::PreparationStarted,
+        Event::StepsStarted,
+        Event::FinalizationStarted,
+        Event::Passed,
+    ] {
+        step(f, job, Actor::Worker(Fence(1)), event);
+    }
 }
 
 fn start_lane(f: &Fixture, publisher: GithubChecks) -> Lane {
@@ -896,21 +954,7 @@ fn a_rerun_creates_fresh_check_runs_because_completed_ones_are_immutable() {
     f.stub.wait("the queued creates", |records| {
         posts(records, "/check-runs").len() == 2
     });
-    step(&mut f, build, Actor::Controller, Event::Leased(Fence(1)));
-    step(
-        &mut f,
-        build,
-        Actor::Worker(Fence(1)),
-        Event::PreparationStarted,
-    );
-    step(&mut f, build, Actor::Worker(Fence(1)), Event::StepsStarted);
-    step(
-        &mut f,
-        build,
-        Actor::Worker(Fence(1)),
-        Event::FinalizationStarted,
-    );
-    step(&mut f, build, Actor::Worker(Fence(1)), Event::Passed);
+    pass_job(&mut f, build);
     f.stub.wait("the completed checks", |records| {
         records
             .iter()
@@ -952,6 +996,62 @@ fn a_rerun_creates_fresh_check_runs_because_completed_ones_are_immutable() {
         "{rows:?}"
     );
     drop(lane);
+}
+
+/// The rerun is written while the completed state is on the wire, so the lane learns of the newer generation only
+/// after GitHub closed the run.
+#[test]
+fn a_run_that_may_have_been_sent_completed_is_never_updated_by_a_newer_generation() {
+    for (created_completed, answer_lost) in
+        [(true, false), (true, true), (false, false), (false, true)]
+    {
+        let case = format!("created completed: {created_completed}, answer lost: {answer_lost}");
+        let mut f = fixture(None);
+        let (run, build) = event_run(&mut f);
+        let mut lane = None;
+        if !created_completed {
+            lane = Some(start_lane(&f, publisher(&f)));
+            wait_settled_run(&f, run, "the queued checks");
+        }
+        let (store, tenant) = (Arc::clone(&f.store), f.tenant);
+        let rerun = move || {
+            store
+                .writer()
+                .write(move |tx| runs::rerun_job(tx, tenant, build, UnixMillis::now()))
+                .unwrap();
+        };
+        f.stub.data.lock().unwrap().on_completed = Some((Box::new(rerun), answer_lost));
+        pass_job(&mut f, build);
+        let lane = lane.unwrap_or_else(|| start_lane(&f, publisher(&f)));
+
+        let records = f.stub.wait(&case, |records| {
+            posts(records, "/check-runs").len() >= 3
+                || !f.stub.data.lock().unwrap().reopened.is_empty()
+        });
+        wait_settled_run(&f, run, &case);
+        let (completed, reopened) = {
+            let data = f.stub.data.lock().unwrap();
+            (data.completed.clone(), data.reopened.clone())
+        };
+        assert!(reopened.is_empty(), "{case}: {reopened:#?}");
+        assert_eq!(completed.len(), 1, "{case}: {records:#?}");
+        assert_eq!(
+            posts(&f.stub.records(), "/check-runs").len(),
+            3,
+            "{case}: only the completed run is replaced: {records:#?}"
+        );
+        let rows = f.store.read(|c| checks::of_run(c, f.tenant, run)).unwrap();
+        for row in &rows {
+            assert_eq!(row.status.as_str(), "queued", "{case}: {row:?}");
+            assert_eq!(row.published_seq, row.seq, "{case}: {row:?}");
+            assert!(
+                row.check_run_id
+                    .is_some_and(|id| !completed.contains_key(&id)),
+                "{case}: {row:?}"
+            );
+        }
+        drop(lane);
+    }
 }
 
 #[test]
@@ -1272,75 +1372,116 @@ fn an_unreadable_adoption_lookup_is_refused_rather_than_creating_a_duplicate() {
     drop(lane);
 }
 
-#[test]
-fn a_429_without_timing_headers_parks_the_installation_without_spending_an_attempt() {
-    let mut f = fixture(None);
-    let (run, _) = event_run(&mut f);
-    f.stub.script(
-        "POST",
-        "/check-runs",
-        429,
-        serde_json::json!({"message": "You have exceeded a secondary rate limit"}),
-    );
-    let before = UnixMillis::now().0;
-    let lane = start_lane(&f, publisher(&f));
+/// Waits until both checks of `run` are deferred, and answers their attempt counts and the times they are due.
+fn wait_deferred(f: &Fixture, run: RunId) -> (Vec<i64>, Vec<i64>) {
     let deadline = Instant::now() + Duration::from_secs(20);
-    let (attempts, deferred): (i64, Vec<i64>) = loop {
-        let parked = f
+    loop {
+        let rows: Vec<(i64, i64, Option<i64>)> = f
             .store
             .read(|c| {
                 let mut stmt = c.prepare(
-                    "SELECT attempts, next_attempt_ms FROM check_publications
-                     WHERE run_id = ?1 AND state = 0",
+                    "SELECT state, attempts, next_attempt_ms FROM check_publications WHERE run_id = ?1",
                 )?;
-                let rows: Vec<(i64, Option<i64>)> = stmt
-                    .query_map([run.as_bytes()], |r| Ok((r.get(0)?, r.get(1)?)))?
-                    .collect::<std::result::Result<_, _>>()?;
-                Ok(rows)
+                Ok(stmt
+                    .query_map([run.as_bytes()], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                    .collect::<std::result::Result<_, _>>()?)
             })
             .unwrap();
-        if parked.len() == 2 && parked.iter().all(|(_, until)| until.is_some()) {
-            break (
-                parked.iter().map(|(attempts, _)| *attempts).max().unwrap(),
-                parked
-                    .iter()
-                    .map(|(_, until)| until.unwrap())
-                    .collect::<Vec<_>>(),
-            );
+        if rows.len() == 2
+            && rows
+                .iter()
+                .all(|(state, _, due)| *state == 0 && due.is_some())
+        {
+            return rows
+                .iter()
+                .map(|(_, attempts, due)| (*attempts, due.unwrap()))
+                .unzip();
         }
         assert!(
             Instant::now() < deadline,
-            "timed out waiting for the parked rows: {parked:?}"
+            "timed out waiting for the parked rows: {rows:?}"
         );
         thread::sleep(Duration::from_millis(20));
-    };
-    assert_eq!(attempts, 0, "a throttle spends no attempt");
+    }
+}
+
+#[test]
+fn a_rate_limit_without_timing_headers_parks_the_installation_without_spending_an_attempt() {
+    for status in [403, 429] {
+        let mut f = fixture(None);
+        let (run, _) = event_run(&mut f);
+        f.stub.script(
+            "POST",
+            "/check-runs",
+            status,
+            serde_json::json!({"message": "You have exceeded a secondary rate limit"}),
+        );
+        let before = UnixMillis::now().0;
+        let lane = start_lane(&f, publisher(&f));
+        let (attempts, due) = wait_deferred(&f, run);
+        let after = UnixMillis::now().0;
+        assert_eq!(attempts, [0, 0], "a throttle spends no attempt");
+        assert!(
+            due.iter()
+                .all(|at| (before + 60_000..=after + 60_000).contains(at)),
+            "{status} parks for a minute: {due:?}, from {before} to {after}"
+        );
+        assert_eq!(
+            posts(&f.stub.records(), "/check-runs").len(),
+            1,
+            "the installation is parked after the first answer"
+        );
+        drop(lane);
+    }
+}
+
+#[test]
+fn a_rate_limited_token_request_parks_the_installation_without_spending_an_attempt() {
+    let mut f = fixture(None);
+    let (run, _) = event_run(&mut f);
+    f.stub.script_headers(
+        "POST",
+        "/access_tokens",
+        403,
+        serde_json::json!({"message": "You have exceeded a secondary rate limit"}),
+        &[("retry-after", "600")],
+    );
+    let before = UnixMillis::now().0;
+    let lane = start_lane(&f, publisher(&f));
+    let (attempts, due) = wait_deferred(&f, run);
+    assert_eq!(attempts, [0, 0], "a throttle spends no attempt");
     assert!(
-        deferred.iter().all(|until| *until >= before + 59_000),
-        "a headerless 429 parks for a minute: {deferred:?}"
+        due.iter().all(|at| *at >= before + 600_000),
+        "the pause GitHub asked for: {due:?}, from {before}"
     );
-    assert!(
-        deferred.iter().all(|until| *until <= before + 61_000),
-        "and no longer: {deferred:?}"
-    );
-    let early = f
-        .store
-        .read(|c| checks::due(c, UnixMillis(before + 30_000), 10))
-        .unwrap();
-    assert!(early.is_empty(), "{early:?}");
-    let late = f
-        .store
-        .read(|c| checks::due(c, UnixMillis(before + 61_000), 10))
-        .unwrap();
-    assert_eq!(
-        late.publications.len(),
-        2,
-        "both rows come back after the pause"
-    );
-    assert_eq!(
-        posts(&f.stub.records(), "/check-runs").len(),
-        1,
-        "the installation is parked after the first answer"
-    );
+    let records = f.stub.records();
+    assert_eq!(posts(&records, "/access_tokens").len(), 1, "{records:#?}");
+    assert!(posts(&records, "/check-runs").is_empty(), "{records:#?}");
     drop(lane);
+}
+
+#[test]
+fn the_pause_after_an_untimed_rate_limit_doubles_until_a_delivery_succeeds() {
+    let mut f = fixture(None);
+    let (run, _) = event_run(&mut f);
+    let row = f.store.read(|c| checks::of_run(c, f.tenant, run)).unwrap()[0].clone();
+    let mut publisher = publisher(&f);
+    let mut pause = |limited: bool| {
+        if limited {
+            f.stub.script(
+                "POST",
+                "/check-runs",
+                403,
+                serde_json::json!({"message": "You have exceeded a secondary rate limit"}),
+            );
+        }
+        let now = UnixMillis::now().0;
+        match publisher.publish(&row) {
+            Publish::Throttled { until_ms, .. } => Some((until_ms - now + 30_000) / 60_000),
+            Publish::Published { .. } => None,
+            other => panic!("{other:?}"),
+        }
+    };
+    let minutes: Vec<Option<i64>> = [true, true, true, false, true].map(&mut pause).into();
+    assert_eq!(minutes, [Some(1), Some(2), Some(4), None, Some(1)]);
 }
