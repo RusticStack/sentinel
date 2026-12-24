@@ -26,46 +26,68 @@ on:
 permissions:
   contents: read
 
+# A newer push to a pull request replaces its older build; a run on main always finishes.
 concurrency:
   group: runner-image-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    shell: bash
 
 jobs:
   subset:
     name: the published subset matches the manifest
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - run: scripts/release/check-runner-toolset.sh
 
   ubuntu-2404:
     name: ubuntu-24.04 (amd64)
     runs-on: ubuntu-24.04
     timeout-minutes: 45
-    permissions:
-      contents: read
-      packages: write
-    env:
-      REPOSITORY: ${{ vars.RUNNER_IMAGE_REPOSITORY }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: build, and check the toolset
         run: RUNNER_IMAGE=ubuntu-2404 PUBLISH=0 scripts/release/publish-runner-image.sh localhost/sentinel-runner-ubuntu-2404
       - name: a command the image leaves out is refused by name
         run: |
           version=$(sed -n 's/^ARG RUNNER_VERSION=\(.*\)$/\1/p' examples/Containerfile.runner)
           image="localhost/sentinel-runner-ubuntu-2404:$version"
-          set +e
-          out=$(podman run --rm --entrypoint docker "$image" version 2>&1)
-          code=$?
-          set -e
+          code=0
+          out=$(podman run --rm --entrypoint docker "$image" version 2>&1) || code=$?
           echo "$out"
           [ "$code" -eq 127 ]
           case $out in *"Not in the Sentinel runner image"*"'docker'"*) ;; *) exit 1 ;; esac
           podman run --rm --entrypoint sentinel-toolset "$image" list
-      - name: publish
-        if: env.REPOSITORY != '' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+
+  # The only job that can write packages, and it never runs a pull request's code. It builds again
+  # rather than moving a multi-gigabyte image between jobs.
+  publish:
+    name: publish
+    needs: [subset, ubuntu-2404]
+    if: vars.RUNNER_IMAGE_REPOSITORY != '' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: build and push
+        env:
+          REPOSITORY: ${{ vars.RUNNER_IMAGE_REPOSITORY }}
+          REGISTRY_USER: ${{ github.actor }}
+          REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          set -o pipefail
-          podman login ghcr.io -u "${{ github.actor }}" -p "${{ secrets.GITHUB_TOKEN }}"
+          printf '%s' "$REGISTRY_TOKEN" | podman login ghcr.io --username "$REGISTRY_USER" --password-stdin
+          unset REGISTRY_TOKEN
           RUNNER_IMAGE=ubuntu-2404 scripts/release/publish-runner-image.sh "$REPOSITORY" | tee -a "$GITHUB_STEP_SUMMARY"

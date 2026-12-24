@@ -29,6 +29,12 @@ max-threads = 1
 filter = "package(sentinel-worker) and (binary(podman) or binary(end_to_end) or binary(executor_faults) or binary(prefetch) or binary(slice) or binary(secret_isolation) or binary(compiler_cache) or binary(k09) or binary(reuse_run) or binary(runner_sandbox) or binary(microvm))"
 test-group = "sandbox"
 
+# What a hosted runner proves (.github/workflows/ci.yml). One test is left to the verification hosts:
+# a 200 ms p95 latency budget says something about them and nothing about a shared runner.
+[profile.ci]
+fail-fast = false
+default-filter = "not test(=the_history_routes_answer_within_200_ms_p95_on_ten_thousand_runs)"
+
 # The browser scenarios each start a controller, a web server and a Chromium, and one of them holds
 # a served fixture open for ten minutes. Run concurrently they starve each other into intermittent
 # failures that never reproduce alone, so they run one at a time as well.

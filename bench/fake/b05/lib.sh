@@ -1,3 +1,4 @@
+# shellcheck shell=bash
 # Shared by the stub toolchains of the B05 smoke profile. They create the directories a real toolchain would leave
 # (so file counts and sizes exist), log every call to FAKE_LOG, and fail where the real one would: offline or
 # GOPROXY=off with an empty cache. FAKE_FAIL=<tool> makes that tool exit 1. They measure nothing.
