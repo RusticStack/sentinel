@@ -10,7 +10,7 @@
 use crate::schema::{Isolation, Job, Shell};
 
 /// Versioned: a change to what the key covers moves this tag, so no entry sealed under the old rule is served.
-pub const KEY_DOMAIN: &[u8] = b"sentinel.task-result/1\0";
+pub const KEY_DOMAIN: &[u8] = b"sentinel.task-result/2\0";
 
 /// Every declared input of one job, in the order the loader fixed.
 pub struct Declared<'a> {
@@ -93,19 +93,10 @@ pub fn key(declared: &Declared<'_>) -> Key {
             &step.timeout_secs.map(|s| s.to_le_bytes()).unwrap_or([0; 8]),
         );
         text(&mut hasher, &step.run);
-        // The environment the step actually sees: the job's variables, the step's overriding by name.
-        let mut env: Vec<(&str, &str)> = declared
-            .job
-            .env
-            .iter()
-            .chain(step.env.iter())
-            .map(|(name, value)| (name.as_str(), value.as_str()))
-            .collect();
-        env.sort_unstable_by(|a, b| a.0.cmp(b.0).then(b.1.cmp(a.1)));
-        env.dedup_by(|a, b| a.0 == b.0);
-        env.sort_unstable_by(|a, b| a.0.cmp(b.0));
+        let mut env = crate::run::merged_env(&declared.job.env, &step.env);
+        env.sort_unstable();
         field(&mut hasher, &(env.len() as u64).to_le_bytes());
-        for (name, value) in env {
+        for (name, value) in &env {
             text(&mut hasher, name);
             text(&mut hasher, value);
         }
@@ -113,6 +104,8 @@ pub fn key(declared: &Declared<'_>) -> Key {
     }
     // The job's working directory and its declared variables apply to every step that states none of its own.
     text(&mut hasher, declared.job.workdir.as_deref().unwrap_or(""));
+    // How much history the checkout carries decides what a step can read of it.
+    text(&mut hasher, &declared.job.history.label());
     // What the result consists of: a served result restores exactly these trees, so a different capture set
     // is a different result even when the command that produced it is the same.
     if let Some(reuse) = &declared.job.reuse {
@@ -236,6 +229,11 @@ mod tests {
                 });
                 key_of(&j, &lock())
             }),
+            ("checkout history", {
+                let mut j = job();
+                j.history = crate::schema::History::Full;
+                key_of(&j, &lock())
+            }),
             ("image reference", {
                 let mut j = job();
                 j.image = "rust:1.99-bookworm".into();
@@ -307,6 +305,17 @@ mod tests {
         // A step variable overriding the job's is the same environment as the job declaring it outright.
         assert_eq!(key_of(&overridden, &lock()), key_of(&job_level, &lock()));
         assert_ne!(key_of(&job(), &lock()), key_of(&job_level, &lock()));
+    }
+
+    #[test]
+    fn a_step_override_is_in_the_key_whatever_the_value_it_replaces() {
+        let with = |value: &str| {
+            let mut j = job();
+            j.env.push(("MODE".into(), "z".into()));
+            j.steps[0].env.push(("MODE".into(), value.into()));
+            key_of(&j, &lock())
+        };
+        assert_ne!(with("a"), with("b"));
     }
 
     #[test]

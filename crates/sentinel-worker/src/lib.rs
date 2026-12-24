@@ -40,6 +40,8 @@ pub use sentinel_protocol::redact;
 pub mod runner;
 #[cfg(target_os = "linux")]
 pub mod sandbox;
+#[cfg(target_os = "linux")]
+mod sources;
 pub mod spool;
 #[cfg(target_os = "linux")]
 pub mod workspace;

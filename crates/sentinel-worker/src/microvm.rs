@@ -20,7 +20,6 @@ pub mod net;
 mod snapshot;
 
 use std::{
-    cell::Cell,
     collections::HashSet,
     ffi::{OsStr, OsString},
     fs,
@@ -45,6 +44,7 @@ use sentinel_core::{AttemptId, WorkerId};
 use sentinel_pipeline::run::StepCommand;
 use sentinel_protocol::{
     agent::{self, Reply, Request},
+    archive,
     summary::GuestImageRecord,
 };
 
@@ -980,8 +980,8 @@ impl Client {
 
     /// Streams a host directory into the guest as a tar archive under `guest_root`.
     fn put_dir(&self, host: &Path, guest_root: &str, skip: &[&str]) -> Result<()> {
-        self.put(guest_root, |builder| {
-            builder.follow_symlinks(false);
+        self.put(guest_root, |packer| {
+            packer.append(Path::new("."), host)?;
             for entry in fs::read_dir(host)? {
                 let entry = entry?;
                 let name = entry.file_name();
@@ -989,11 +989,7 @@ impl Client {
                 if skip.contains(&text) {
                     continue;
                 }
-                if entry.file_type()?.is_dir() {
-                    builder.append_dir_all(text, entry.path())?;
-                } else {
-                    builder.append_path_with_name(entry.path(), text)?;
-                }
+                packer.append_all(Path::new(text), &entry.path())?;
             }
             Ok(())
         })
@@ -1003,7 +999,7 @@ impl Client {
     fn put(
         &self,
         guest_root: &str,
-        pack: impl FnOnce(&mut tar::Builder<&mut DataOut<'_>>) -> io::Result<()>,
+        pack: impl FnOnce(&mut archive::Packer<&mut DataOut<'_>>) -> io::Result<()>,
     ) -> Result<()> {
         self.send(&Request::Put {
             root: guest_root.to_owned(),
@@ -1013,10 +1009,9 @@ impl Client {
                 client: self,
                 buf: Vec::with_capacity(agent::CHUNK),
             };
-            let mut builder = tar::Builder::new(&mut out);
-            pack(&mut builder)?;
-            builder.finish()?;
-            drop(builder);
+            let mut packer = archive::Packer::new(&mut out);
+            pack(&mut packer)?;
+            packer.finish()?;
             out.flush()
         })();
         // End the stream even after a packing error, so the agent's next frame is a request.
@@ -1053,9 +1048,14 @@ impl Client {
     ) -> Result<std::result::Result<Vec<u8>, Violation>> {
         self.get(guest_root, vec![name.to_owned()], |stream| {
             let mut capped = Capped::new(stream, budget);
-            let file = read_file_entry(&mut capped, max);
+            let file = archive::read_file(&mut capped, max);
             io::copy(&mut capped, &mut io::sink())?;
-            file
+            Ok(match file? {
+                archive::Single::Missing => Ok(Vec::new()),
+                archive::Single::File(bytes) => Ok(bytes),
+                archive::Single::NotAFile => Err(Violation::NotAFile),
+                archive::Single::TooLarge => Err(Violation::FileTooLarge),
+            })
         })
     }
 
@@ -1201,12 +1201,12 @@ const MAX_SECRET_FILE_BYTES: usize = agent::CHUNK - 4096;
 /// Bytes the guest may stream beyond its declared disk: tar headers and padding, and the end of the archive.
 const STREAM_SLACK: u64 = 64 << 20;
 
-/// What a guest may stream in one sync: what fits on its scratch disk (a tar of it carries the same bytes plus
-/// headers) and the slack. A sparse file, a hard-linked file archived once per link, or a stream that never ends
-/// all pass the disk but not this.
+/// What a guest may stream in one sync: what fits on its scratch disk, the headers of the smallest files that can
+/// fill it (512 bytes, and [`archive::TIME_RECORD_BYTES`] for the time, per 4 KiB block) and the slack. A sparse
+/// file, a hard-linked file archived once per link, or a stream that never ends all pass the disk but not this.
 fn stream_budget(scratch_bytes: u64) -> u64 {
     scratch_bytes
-        .saturating_add(scratch_bytes / 8)
+        .saturating_add(scratch_bytes / 8 * 3)
         .saturating_add(STREAM_SLACK)
 }
 
@@ -1250,39 +1250,13 @@ impl<R: Read> Read for Capped<R> {
     }
 }
 
-/// What the archive reader may take in to reach the next entry: headers, long names and the map of a sparse file,
-/// all of which it holds in memory. A map this long describes some 700,000 pieces.
-const MAX_ENTRY_METADATA: u64 = 16 << 20;
-/// Directories one stream may hold. Their entries are kept until the files are in place, so that a read-only one
-/// does not refuse its own contents.
-const MAX_STREAM_DIRS: usize = 1 << 18;
-
-/// A reader that fails once more than `allowance` bytes came through it while it is set.
-struct Metered<'a, R> {
-    inner: R,
-    allowance: &'a Cell<Option<u64>>,
-}
-
-impl<R: Read> Read for Metered<'_, R> {
-    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
-        let n = self.inner.read(out)?;
-        if let Some(left) = self.allowance.get() {
-            let left = left.checked_sub(n as u64).ok_or_else(|| {
-                io::Error::other("the guest's archive describes an entry without end")
-            })?;
-            self.allowance.set(Some(left));
-        }
-        Ok(n)
-    }
-}
-
 /// Unpacks a tar stream into `host` and reads the stream to its end so the next request starts on a frame
 /// boundary, taking at most `*budget` bytes from it; the bytes taken are subtracted. Every entry costs at least
 /// its 512-byte header, so the budget bounds the entry count and the length of the names as well as the data
 /// written. Past the budget the result is `ErrorKind::FileTooLarge` whatever the unpacker made of the cut stream.
 fn unpack_bounded(source: impl Read, host: &Path, budget: &mut u64) -> io::Result<()> {
     let mut capped = Capped::new(source, *budget);
-    let unpacked = unpack(&mut capped, host);
+    let unpacked = archive::unpack(&mut capped, host);
     let drained = io::copy(&mut capped, &mut io::sink());
     *budget = capped.left;
     if capped.exceeded {
@@ -1290,75 +1264,6 @@ fn unpack_bounded(source: impl Read, host: &Path, budget: &mut u64) -> io::Resul
     }
     drained?;
     unpacked
-}
-
-/// `tar::Archive::unpack` with a bound on what the archive can make the worker hold in memory: the stream's
-/// budget is the guest's disk, which is many times that.
-fn unpack(source: impl Read, host: &Path) -> io::Result<()> {
-    let host = host.canonicalize()?;
-    let allowance = Cell::new(None);
-    let mut archive = tar::Archive::new(Metered {
-        inner: source,
-        allowance: &allowance,
-    });
-    archive.set_preserve_permissions(true);
-    archive.set_preserve_mtime(true);
-    archive.set_overwrite(true);
-    let mut directories = Vec::new();
-    let mut entries = archive.entries()?;
-    loop {
-        allowance.set(Some(MAX_ENTRY_METADATA));
-        let Some(entry) = entries.next() else { break };
-        allowance.set(None);
-        let mut entry = entry?;
-        let kind = entry.header().entry_type();
-        // The crate would leave an empty regular file in its place, which could pass for the job's.
-        if matches!(
-            kind,
-            tar::EntryType::Fifo | tar::EntryType::Char | tar::EntryType::Block
-        ) {
-            continue;
-        }
-        if kind != tar::EntryType::Directory {
-            entry.unpack_in(&host)?;
-        } else if directories.len() < MAX_STREAM_DIRS {
-            directories.push(entry);
-        } else {
-            return Err(io::Error::other("the guest sent too many directories"));
-        }
-    }
-    // Deepest first, so a directory's own mode and time are set after everything in it.
-    directories.sort_by(|a, b| b.path_bytes().cmp(&a.path_bytes()));
-    for mut directory in directories {
-        directory.unpack_in(&host)?;
-    }
-    Ok(())
-}
-
-/// The content of the archive's one regular file, read into memory. Raw entries: a header that only extends the
-/// next one is not a regular file, and is refused before its content is read.
-fn read_file_entry(
-    source: impl Read,
-    max: usize,
-) -> io::Result<std::result::Result<Vec<u8>, Violation>> {
-    let mut archive = tar::Archive::new(source);
-    let Some(entry) = archive.entries()?.raw(true).next() else {
-        return Ok(Ok(Vec::new()));
-    };
-    let entry = entry?;
-    if entry.header().entry_type() != tar::EntryType::Regular {
-        return Ok(Err(Violation::NotAFile));
-    }
-    let len = entry.size();
-    if len > max as u64 {
-        return Ok(Err(Violation::FileTooLarge));
-    }
-    let mut bytes = Vec::with_capacity(len as usize + 1);
-    entry.take(len).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 != len {
-        return Err(io::ErrorKind::UnexpectedEof.into());
-    }
-    Ok(Ok(bytes))
 }
 
 // ---------------------------------------------------------------- the VM
@@ -2166,16 +2071,10 @@ impl Vm {
                 "a secret file too large to deliver".into(),
             ));
         }
-        let mut header = tar::Header::new_gnu();
-        header.set_size(bytes.len() as u64);
-        header.set_mode(0o400);
-        header.set_uid(0);
-        header.set_gid(0);
-        header.set_entry_type(tar::EntryType::Regular);
-        let mut builder = tar::Builder::new(Vec::with_capacity(bytes.len() + 2048));
-        let archive = builder
-            .append_data(&mut header, name, bytes)
-            .and_then(|()| builder.into_inner());
+        let mut packer = archive::Packer::new(Vec::with_capacity(bytes.len() + 2048));
+        let archive = packer
+            .append_bytes(Path::new(name), bytes, 0o400)
+            .and_then(|()| packer.finish());
         let mut frame = match archive {
             Ok(archive) => Request::Data(archive),
             Err(e) => return Err(Error::Io(e)),
@@ -2202,16 +2101,10 @@ impl Vm {
             files.push((VALUES_MOUNT, VALUES, 0o644, values));
         }
         // Under the root both share, so that one exchange carries both.
-        self.client.put(JOB_ROOT, |builder| {
+        self.client.put(JOB_ROOT, |packer| {
             for (dir, name, mode, bytes) in files {
-                let mut header = tar::Header::new_gnu();
-                header.set_entry_type(tar::EntryType::Regular);
-                header.set_size(bytes.len() as u64);
-                header.set_mode(mode);
-                header.set_uid(0);
-                header.set_gid(0);
-                let path = format!("{}/{name}", dir.trim_start_matches('/'));
-                builder.append_data(&mut header, path, bytes)?;
+                let path = Path::new(dir.trim_start_matches('/')).join(name);
+                packer.append_bytes(&path, bytes, mode)?;
             }
             Ok(())
         })
@@ -3912,51 +3805,6 @@ mod tests {
     }
 
     #[test]
-    fn an_output_file_is_read_from_the_stream_only_as_a_small_regular_file() {
-        let read = |bytes: Vec<u8>| read_file_entry(io::Cursor::new(bytes), 16);
-        let regular = tar::EntryType::Regular;
-        assert_eq!(
-            read(archive(regular, 9, &b"version=1"[..])).unwrap(),
-            Ok(b"version=1".to_vec())
-        );
-        // The guest had no such file: the archive is empty.
-        assert_eq!(
-            read(tar::Builder::new(Vec::new()).into_inner().unwrap()).unwrap(),
-            Ok(Vec::new())
-        );
-        assert_eq!(
-            read(archive(regular, 17, &[b'x'; 17][..])).unwrap(),
-            Err(Violation::FileTooLarge)
-        );
-        for kind in [
-            tar::EntryType::Symlink,
-            tar::EntryType::Fifo,
-            tar::EntryType::Directory,
-            tar::EntryType::Char,
-        ] {
-            assert_eq!(
-                read(archive(kind, 0, io::empty())).unwrap(),
-                Err(Violation::NotAFile),
-                "{kind:?}"
-            );
-        }
-        // A name record of any length is refused by its type, not read first.
-        assert_eq!(
-            read(archive(
-                tar::EntryType::GNULongName,
-                4096,
-                io::repeat(b'n').take(4096)
-            ))
-            .unwrap(),
-            Err(Violation::NotAFile)
-        );
-        // Cut short.
-        let mut cut = archive(regular, 9, &b"version=1"[..]);
-        cut.truncate(515);
-        assert!(read(cut).is_err());
-    }
-
-    #[test]
     fn a_fifo_of_the_guest_does_not_become_a_file_of_the_host() {
         let host = tempfile::tempdir().unwrap();
         let fifo = archive(tar::EntryType::Fifo, 0, io::empty());
@@ -3967,7 +3815,7 @@ mod tests {
     #[test]
     fn an_archive_cannot_make_the_worker_hold_an_endless_name() {
         let host = tempfile::tempdir().unwrap();
-        let size = MAX_ENTRY_METADATA + 1;
+        let size = archive::MAX_ENTRY_METADATA + 1;
         let name = archive(
             tar::EntryType::GNULongName,
             size,
@@ -4379,7 +4227,7 @@ mod tests {
     #[test]
     fn the_stream_budget_is_the_declared_disk_plus_slack() {
         assert_eq!(stream_budget(0), STREAM_SLACK);
-        assert_eq!(stream_budget(8 << 30), (8 << 30) + (1 << 30) + STREAM_SLACK);
+        assert_eq!(stream_budget(8 << 30), (8 << 30) + (3 << 30) + STREAM_SLACK);
         assert_eq!(stream_budget(u64::MAX), u64::MAX);
     }
 }

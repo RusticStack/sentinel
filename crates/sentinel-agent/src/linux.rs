@@ -1,7 +1,7 @@
 use std::{
     collections::HashMap,
     ffi::CString,
-    fs::{File, FileType},
+    fs::File,
     io::{self, BufReader, Read, Write},
     os::{
         fd::{AsRawFd, FromRawFd, OwnedFd},
@@ -18,7 +18,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use sentinel_protocol::agent::{self, Exec, Reply, Request, Stream};
+use sentinel_protocol::{
+    agent::{self, Exec, Reply, Request, Stream},
+    archive,
+};
 
 /// The job's root: the image under the overlay. Steps are chrooted here.
 const JOB_ROOT: &str = "/job";
@@ -723,12 +726,7 @@ fn put(reader: &mut impl Read, root: &str) -> io::Result<()> {
         if !root.starts_with('/') {
             return Err(io::Error::other("root must be absolute"));
         }
-        std::fs::create_dir_all(root)?;
-        let mut archive = tar::Archive::new(&mut data);
-        archive.set_preserve_permissions(true);
-        archive.set_preserve_mtime(true);
-        archive.set_overwrite(true);
-        archive.unpack(root)
+        archive::unpack(&mut data, Path::new(root))
     })();
     // Read through `End` even after a failure, so the next request starts on a frame boundary.
     data.finish()?;
@@ -766,56 +764,21 @@ fn get(writer: &Writer, root: &str, paths: &[String]) -> io::Result<()> {
         buf: Vec::with_capacity(agent::CHUNK),
     };
     {
-        let mut builder = tar::Builder::new(&mut out);
-        builder.follow_symlinks(false);
+        let mut packer = archive::Packer::new(&mut out);
         for rel in paths {
             let rel = rel.trim_start_matches('/');
             if rel.split('/').any(|c| c == "..") {
                 return Err(io::Error::other(format!("{rel}: escapes the root")));
             }
             let full = root.join(rel);
-            let Ok(meta) = std::fs::symlink_metadata(&full) else {
-                continue;
-            };
-            append_tree(&mut builder, rel.into(), full, meta.file_type())?;
+            if std::fs::symlink_metadata(&full).is_ok() {
+                packer.append_all(Path::new(rel), &full)?;
+            }
         }
-        builder.finish()?;
+        packer.finish()?;
     }
     out.flush()?;
     send(writer, &Reply::End)
-}
-
-/// Appends `path` and everything below it as `name`. A FIFO, socket or device becomes a FIFO entry, so the worker
-/// learns that something unreadable is there; `tar`'s own walk gives up on a socket and loses the rest of the tree.
-fn append_tree(
-    builder: &mut tar::Builder<impl Write>,
-    name: PathBuf,
-    path: PathBuf,
-    kind: FileType,
-) -> io::Result<()> {
-    let mut stack = vec![(name, path, kind)];
-    while let Some((name, path, kind)) = stack.pop() {
-        if kind.is_dir() {
-            for entry in std::fs::read_dir(&path)? {
-                let entry = entry?;
-                stack.push((
-                    name.join(entry.file_name()),
-                    entry.path(),
-                    entry.file_type()?,
-                ));
-            }
-            builder.append_dir(&name, &path)?;
-        } else if kind.is_file() || kind.is_symlink() {
-            builder.append_path_with_name(&path, &name)?;
-        } else {
-            let mut header = tar::Header::new_gnu();
-            header.set_entry_type(tar::EntryType::Fifo);
-            header.set_size(0);
-            header.set_mode(0o600);
-            builder.append_data(&mut header, &name, io::empty())?;
-        }
-    }
-    Ok(())
 }
 
 /// Resolves `argv[0]` inside the job root, as the shell there would through `PATH`.

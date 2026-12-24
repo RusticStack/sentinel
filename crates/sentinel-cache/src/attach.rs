@@ -9,7 +9,7 @@ pub use crate::CACHE_DIR as ROOT_DIR;
 use crate::{
     cost::CostBook,
     lease::Lease,
-    manifest::{Compat, key_stem},
+    manifest::{Basis, Compat, key_stem},
     outcome::Outcome,
     publish::SkipReason,
     scope::{Platform, Scope},
@@ -47,6 +47,16 @@ pub fn declared_compat(decl: &Cache, key: &str, platform: Platform) -> Compat {
     }
 }
 
+/// Length-prefixed, so two lists that differ only in where one path ends differ.
+pub fn paths_digest<'a>(paths: impl IntoIterator<Item = &'a str>) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    for path in paths {
+        hasher.update(&(path.len() as u64).to_le_bytes());
+        hasher.update(path.as_bytes());
+    }
+    *hasher.finalize().as_bytes()
+}
+
 /// The `cache:` class a task result is stored under: it is a result, never a declared build artifact.
 pub fn results_class() -> Class {
     Class::Results
@@ -66,6 +76,12 @@ pub struct Attached {
     pub compat: Compat,
     pub generation: Option<String>,
     pub outcome: Outcome,
+    /// The declaration itself cannot be used (no key, or a path that cannot be a target): nothing is published.
+    pub refused: bool,
+    /// Of a compiler entry: what the restored generation was built from, then what this job's is.
+    pub basis: Basis,
+    /// The one time every restored file was given, when that is not the time its listing records.
+    pub at: Option<i64>,
     pub targets: Vec<Target>,
     pub lease: Option<Lease>,
     pub stats: Stats,
@@ -99,6 +115,10 @@ pub enum Committed {
 }
 
 impl Attached {
+    pub fn paths(&self) -> [u8; 32] {
+        paths_digest(self.targets.iter().map(|t| t.declared.as_str()))
+    }
+
     /// What the restore paid before the job could start: waiting for the entry plus the clone.
     pub fn restore_ns(&self) -> u64 {
         self.stats
@@ -201,6 +221,9 @@ mod tests {
             compat: Compat::Downloads { tool: "t".into() },
             generation: None,
             outcome,
+            refused: false,
+            basis: Basis::default(),
+            at: None,
             targets: Vec::new(),
             lease: None,
             stats: Stats::default(),
@@ -222,7 +245,12 @@ mod tests {
         )
         .unwrap();
         Outcome::Hit(Box::new(Hit {
-            manifest: Manifest::writing(&scope, "k", Compat::Downloads { tool: "t".into() }),
+            manifest: Manifest::writing(
+                &scope,
+                "k",
+                Compat::Downloads { tool: "t".into() },
+                [0; 32],
+            ),
             bytes: 0,
         }))
     }

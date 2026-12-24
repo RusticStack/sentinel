@@ -111,6 +111,13 @@ fn every_refusal_names_the_shape_it_cannot_key() {
         )
         .contains("cannot take a handoff"),
     );
+    // An additional checkout follows a branch, and the commit it resolves to is not in the key.
+    assert!(
+        refused(
+            "schema: 1\non: [push]\njobs:\n  a:\n    image: busybox\n    checkout: {repositories: [{repo: shared, path: vendor/shared, ref: refs/heads/main}]}\n    steps: [{id: s, run: x}]\n    reuse: {inputs: [src/**], paths: [out]}\n"
+        )
+        .contains("cannot check out another repository"),
+    );
     // A finalizer runs when the job ends, and a served job runs no steps at all.
     assert!(
         refused(

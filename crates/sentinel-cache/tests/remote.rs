@@ -1,3 +1,5 @@
+mod support;
+
 use std::{
     collections::HashMap,
     fs,
@@ -13,7 +15,7 @@ use std::{
 use sentinel_cache::{
     attach::{self, Attached, Stats},
     clone::Backend,
-    manifest::{Compat, FileEntry, FilesBlob, Manifest},
+    manifest::{Compat, FileEntry, Manifest},
     outcome::{Miss, Outcome},
     remote::{self, Chunk, Grant, Need, Refusal, Remote, Sink, Upload},
     restore::{self, Context},
@@ -60,6 +62,8 @@ fn env<'a>(root: &'a Path, ws: &'a Path) -> Context<'a> {
         workspace: ws,
         workspace_mount: "/workspace",
         backend: Backend::Copy,
+        checkout_began: std::time::SystemTime::now(),
+        compiled: &[],
     }
 }
 
@@ -87,12 +91,13 @@ fn seal_generation(
             size: bytes.len() as u64,
             digest: *blake3::hash(bytes).as_bytes(),
             mode: 0o644,
+            mtime: 0,
         });
     }
-    entries.sort_by(|a, b| a.path.cmp(&b.path));
-    let blob = FilesBlob { entries };
+    let blob = support::listing(entries);
     let encoded = blob.encode();
-    let mut manifest = Manifest::writing(scope, KEY, compat(scope));
+    let mut manifest =
+        Manifest::writing(scope, KEY, compat(scope), attach::paths_digest(["vendor"]));
     manifest.bytes = blob.entries.iter().map(|e| e.size).sum();
     manifest.files = blob.entries.len() as u32;
     manifest.files_digest = blob.digest();
@@ -114,6 +119,9 @@ fn attached_for(scope: &Scope) -> Attached {
         compat: compat(scope),
         generation: None,
         outcome: Outcome::Miss(Miss::Absent),
+        refused: false,
+        basis: Default::default(),
+        at: None,
         targets: Vec::new(),
         lease: None,
         stats: Stats::default(),
@@ -404,6 +412,7 @@ fn cold_hydration_serves_the_job_and_installs_a_local_copy() {
             scope: &scope,
             key: KEY,
             compat: &compat(&scope),
+            paths: attach::paths_digest(["vendor"]),
         },
     );
     assert!(matches!(stored, Outcome::Hit(_)), "{stored:?}");

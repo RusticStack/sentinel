@@ -157,6 +157,8 @@ pub fn prepare(
         workspace,
         workspace_mount: crate::podman::WORKSPACE_MOUNT,
         backend: sentinel_cache::clone::detect(&cache_root),
+        checkout_began: std::time::SystemTime::now(),
+        compiled: &[],
     };
     let started = std::time::Instant::now();
     let attached = restore::restore(
@@ -183,8 +185,7 @@ pub fn prepare(
                 _attached: Box::new(attached),
             })))
         }
-        // Every miss reason is a reason to run: `invalid` and `wrong_*` mean the entry is not this job's,
-        // and the job's own result is sealed over it once it passes, which heals the entry.
+        // Every miss reason is a reason to run, and a passing run seals its own result over whatever the entry held.
         Outcome::Miss(_) => Ok(Decision::Execute {
             seal: Some(Box::new(attached)),
             note: Note::Miss,
