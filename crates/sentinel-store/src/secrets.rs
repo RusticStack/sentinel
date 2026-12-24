@@ -339,6 +339,33 @@ pub fn put_all<'a>(
     Ok(out)
 }
 
+/// What a destroyed value is overwritten with; migration 92's triggers hold every revoked version to it.
+const DESTROYED: [u8; 46] = {
+    let mut marker = [0; 46];
+    marker[0] = 2;
+    marker
+};
+
+/// Revokes one version of a secret, or all of them, and overwrites the ciphertext, freed pages included.
+/// The write-ahead log keeps the old pages until its next checkpoint, and backups keep what they hold.
+fn destroy(tx: &Transaction<'_>, secret: SecretId, version: Option<u64>) -> Result<usize> {
+    tx.execute_batch("PRAGMA secure_delete = ON")?;
+    let destroyed = tx
+        .prepare_cached(
+            "UPDATE secret_versions SET revoked=1,sealed=?3
+             WHERE secret_id=?1 AND (?2 IS NULL OR version=?2) AND revoked=0",
+        )
+        .and_then(|mut statement| {
+            statement.execute(params![
+                secret.as_bytes(),
+                version.map(|v| v as i64),
+                DESTROYED
+            ])
+        });
+    tx.execute_batch("PRAGMA secure_delete = OFF")?;
+    Ok(destroyed?)
+}
+
 fn put_owned(
     tx: &Transaction<'_>,
     actor: UserId,
@@ -356,19 +383,19 @@ fn put_owned(
     if !name_valid(name) || !(1..=MAX_VALUE).contains(&value.len()) || expected >= i64::MAX as u64 {
         return Err(Error::InvalidInput("secret name, value or version"));
     }
-    let version = expected + 1;
-    let (id, created_ms) = if expected == 0 {
-        (SecretId::new(), now.0)
-    } else {
-        let current = lookup(tx, tenant, repo, name)
-            .map(Some)
-            .or_else(|e| match e {
-                Error::NotFound => Ok(None),
-                e => Err(e),
-            })?
-            .filter(|meta| meta.active && meta.version == expected)
-            .ok_or(Error::Conflict)?;
-        (current.id, current.created_ms)
+    let current = match lookup(tx, tenant, repo, name) {
+        Ok(meta) => Some(meta),
+        Err(Error::NotFound) => None,
+        Err(e) => return Err(e),
+    };
+    // A deleted name is free again, but its versions go on counting: the version is sealed into the value.
+    let (id, created_ms, version) = match &current {
+        None if expected == 0 => (SecretId::new(), now.0, 1),
+        Some(meta) if meta.active && meta.version == expected => {
+            (meta.id, meta.created_ms, expected + 1)
+        }
+        Some(meta) if !meta.active && expected == 0 => (meta.id, meta.created_ms, meta.version + 1),
+        _ => return Err(Error::Conflict),
     };
     let context = secret_context(
         tenant.as_bytes(),
@@ -377,11 +404,11 @@ fn put_owned(
         version,
     );
     let sealed = key.seal(&context, value);
-    if expected == 0 {
-        let inserted = tx
-            .prepare_cached(
+    match &current {
+        None => {
+            tx.prepare_cached(
                 "INSERT INTO secrets(id,tenant_id,scope_repo_id,name,current_version,created_ms,updated_ms)
-                 VALUES(?1,?2,?3,?4,?5,?6,?6) ON CONFLICT DO NOTHING",
+                 VALUES(?1,?2,?3,?4,?5,?6,?6)",
             )?
             .execute(params![
                 id.as_bytes(),
@@ -391,23 +418,22 @@ fn put_owned(
                 version as i64,
                 now.0
             ])?;
-        if inserted == 0 {
-            return Err(Error::Conflict);
         }
-    } else if tx
-        .prepare_cached(
-            "UPDATE secrets SET current_version=?2,updated_ms=?3
-             WHERE id=?1 AND current_version=?4 AND active=1",
-        )?
-        .execute(params![
-            id.as_bytes(),
-            version as i64,
-            now.0,
-            expected as i64
-        ])?
-        != 1
-    {
-        return Err(Error::Conflict);
+        Some(meta) => {
+            if !meta.active {
+                // Who could use the deleted secret says nothing about who may use this one.
+                for sql in [
+                    "DELETE FROM secret_bindings WHERE secret_id=?1",
+                    "DELETE FROM secret_repo_allow WHERE secret_id=?1",
+                ] {
+                    tx.prepare_cached(sql)?.execute([id.as_bytes()])?;
+                }
+            }
+            tx.prepare_cached(
+                "UPDATE secrets SET current_version=?2,updated_ms=?3,active=1 WHERE id=?1",
+            )?
+            .execute(params![id.as_bytes(), version as i64, now.0])?;
+        }
     }
     tx.prepare_cached(
         "INSERT INTO secret_versions(secret_id,version,sealed,created_ms) VALUES(?1,?2,?3,?4)",
@@ -620,10 +646,7 @@ pub fn delete(
         "UPDATE secrets SET active=0,updated_ms=?2 WHERE id=?1 AND current_version=?3 AND active=1",
         params![meta.id.as_bytes(), now.0, expected as i64],
     )?;
-    tx.execute(
-        "UPDATE secret_versions SET revoked=1 WHERE secret_id=?1",
-        [meta.id.as_bytes()],
-    )?;
+    destroy(tx, meta.id, None)?;
     audit(
         tx,
         &meta,
@@ -657,13 +680,7 @@ pub fn revoke_version(
     if !meta.active || version > meta.version {
         return Err(Error::NotFound);
     }
-    if tx
-        .prepare_cached(
-            "UPDATE secret_versions SET revoked=1 WHERE secret_id=?1 AND version=?2 AND revoked=0",
-        )?
-        .execute(params![meta.id.as_bytes(), version as i64])?
-        != 1
-    {
+    if destroy(tx, meta.id, Some(version))? != 1 {
         return Ok(());
     }
     meta.version = version;
@@ -1499,8 +1516,7 @@ pub fn refuse_delivery(
 /// log: it restores the same guarantee over what the bundle assembles, where a value the attempt
 /// used can still meet text from a later request. The set is what the attempt's delivery recorded
 /// using, which is the only record of which versions that attempt actually held: a version rotated
-/// or revoked since is still that attempt's evidence and is read, and a version no longer stored is
-/// skipped.
+/// since is still that attempt's evidence and is read, and one revoked since no longer exists to read.
 pub struct Values(Vec<Vec<u8>>);
 
 impl Values {
@@ -1544,7 +1560,7 @@ pub fn attempt_values(conn: &Connection, key: &Key, attempt: AttemptId) -> Resul
         "SELECT s.tenant_id,s.scope_repo_id,s.name,v.version,v.sealed
          FROM secret_audit a
          JOIN secrets s ON s.id=a.secret_id
-         JOIN secret_versions v ON v.secret_id=a.secret_id AND v.version=a.version
+         JOIN secret_versions v ON v.secret_id=a.secret_id AND v.version=a.version AND v.revoked=0
          WHERE a.attempt_id=?1 AND a.action='use' AND a.result='ok'
          GROUP BY a.secret_id,a.version
          ORDER BY a.secret_id,a.version

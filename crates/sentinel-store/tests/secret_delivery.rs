@@ -742,13 +742,15 @@ fn an_attempt_keeps_the_values_it_was_delivered_across_a_rotation_and_a_revocati
         .store
         .read(|c| secrets::attempt_values(c, &f.key, first.attempt))
         .unwrap();
-    assert_eq!(values.len(), delivered.values.len());
+    // The rotated value is still this attempt's; the revoked one no longer exists to be read.
+    assert_eq!(values.len(), delivered.values.len() - 1);
     let mut found: Vec<Vec<u8>> = values.iter().map(<[u8]>::to_vec).collect();
     found.sort_unstable();
     let mut expected: Vec<Vec<u8>> = delivered
         .values
         .iter()
         .map(|value| value.expose().to_vec())
+        .filter(|value| value != b"certificate-v1")
         .collect();
     expected.sort_unstable();
     assert_eq!(found, expected);

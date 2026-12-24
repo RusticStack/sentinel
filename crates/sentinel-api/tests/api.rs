@@ -4252,7 +4252,14 @@ fn mcp_session(
             client_id,
             redirect_uri: "http://127.0.0.1:49152/callback",
             code_challenge: &challenge,
-            user: d.root,
+            authority: sentinel_store::auth::Authority::credential(
+                sentinel_core::auth::Principal::new(
+                    d.root,
+                    sentinel_core::auth::Permissions::ALL,
+                    None,
+                    None,
+                ),
+            ),
             scopes,
             tenant: None,
             repo: None,

@@ -204,6 +204,8 @@ pub const MIGRATIONS: &[(u32, &str)] = &[
     (88, include_str!("migrations/088_resource_locks.sql")),
     (89, include_str!("migrations/089_task_result_reuse.sql")),
     (90, include_str!("migrations/090_worker_actions_cache.sql")),
+    (91, include_str!("migrations/091_reserved.sql")),
+    (92, include_str!("migrations/092_secret_destruction.sql")),
 ];
 
 pub const LATEST: u32 = MIGRATIONS[MIGRATIONS.len() - 1].0;
@@ -232,6 +234,8 @@ pub const READABLE_BY: &[(u32, u32)] = &[
     // A new table nothing else references: an older binary never reads it, and a report written by a
     // newer worker is charged by the newer controller's fold alone, so its own totals stay untouched.
     (90, 89),
+    // No statement.
+    (91, 90),
 ];
 
 pub fn readable_by(version: u32) -> u32 {
@@ -371,6 +375,10 @@ mod tests {
         (
             88,
             "an older controller never takes a hold on a named external resource, so two jobs it places could run against one staging database, host or device at once; it also cannot decode the failure class `resource_lock` or run spec format 14",
+        ),
+        (
+            92,
+            "an older controller revokes a secret version without destroying it, which the new triggers refuse, its key reseal stops at a destroyed one, and it rotates refresh tokens out of the family their replay is recognized by",
         ),
     ];
 

@@ -8,7 +8,10 @@ use super::{Params, unavailable};
 use crate::{
     State,
     auth::Identity,
-    oauth::html::{self, escape_into},
+    oauth::{
+        html::{self, escape_into},
+        proof,
+    },
     routes::Reply,
 };
 
@@ -116,8 +119,13 @@ pub(super) fn page_status(
     body.push_str(
         "</select></label>\n\
          <label>Only this repository (optional) \
-         <input name=\"repo\" maxlength=\"128\" autocomplete=\"off\"></label>\n\
-         <div class=\"row\">\
+         <input name=\"repo\" maxlength=\"128\" autocomplete=\"off\"></label>\n",
+    );
+    if let Err(e) = proof::field_into(state, who, params.scopes, &mut body) {
+        return unavailable(&e);
+    }
+    body.push_str(
+        "<div class=\"row\">\
          <button name=\"decision\" value=\"approve\">Approve</button>\
          <button name=\"decision\" value=\"deny\">Deny</button></div>\n</form>",
     );

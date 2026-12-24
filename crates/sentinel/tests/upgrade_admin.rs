@@ -118,12 +118,15 @@ fn the_check_reports_the_upgrade_without_migrating_and_exits_two_when_it_blocks(
         report["blocking"].as_array().unwrap().is_empty(),
         "{report}"
     );
-    // The newest migration only adds a column with a default, so it rewrites no table and visits no row,
-    // which is why the report names it with an empty rewrite list.
+    // The newest migration destroys the values of revoked secrets, of which this database holds none.
     let steps = report["steps"].as_array().unwrap();
     assert_eq!(steps.len(), 1, "{report}");
     assert_eq!(steps[0]["migration"], schema::LATEST);
-    assert_eq!(steps[0]["rewrites"], serde_json::json!([]), "{report}");
+    assert_eq!(
+        steps[0]["rewrites"],
+        serde_json::json!([{ "table": "secret_versions", "rows": 0 }]),
+        "{report}"
+    );
     // The per-tenant defaults the upgrade applies are sized from the data file system and reported, and
     // this tenant is under them, so nothing is capped.
     let defaults = &report["tenant_defaults"];

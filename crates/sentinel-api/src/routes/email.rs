@@ -12,8 +12,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::{
-    JSON, Reply, Route, account::browser_session, err, header_value, id, identify, ok, parse,
-    public_body_limit, store_error,
+    JSON, Reply, Route, account::browser_session, account_policy, err, header_value, id, identify,
+    ok, parse, public_body_limit, store_error,
 };
 use crate::{State, auth, http::Request, oauth::Budget};
 
@@ -156,9 +156,24 @@ struct TokenBody {
     token: String,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VerifyBody {
+    token: String,
+    #[serde(default)]
+    password: Option<String>,
+}
+
 fn verify(state: &State, request: &mut Request) -> Route {
     let bytes = public_json(state, request, Budget::Mail)?;
-    let body: TokenBody = parse(&bytes)?;
+    let body: VerifyBody = parse(&bytes)?;
+    if body
+        .password
+        .as_ref()
+        .is_some_and(|p| p.len() > MAX_PASSWORD_BYTES)
+    {
+        return Err(err(ErrorCode::InvalidRequest, "invalid password"));
+    }
     let refused = || {
         err(
             ErrorCode::InvalidRequest,
@@ -166,11 +181,29 @@ fn verify(state: &State, request: &mut Request) -> Route {
         )
     };
     let secret = Secret::parse(body.token.trim()).ok_or_else(refused)?;
-    match email::confirm(&state.store, &secret, UnixMillis::now()).map_err(store_error)? {
+    let claimant = email::Claimant {
+        signed_in: browser_session(state, request, true)
+            .ok()
+            .map(|(_, session, _)| session.user),
+        password: body.password.as_deref().map(str::as_bytes),
+    };
+    let now = UnixMillis::now();
+    match email::confirm(&state.store, &secret, claimant, account_policy(state), now)
+        .map_err(store_error)?
+    {
         email::Confirmation::Verified { joined, .. } => {
             ok(json!({ "verified": true, "joined": joined.is_some() }))
         }
         email::Confirmation::Refused => Err(refused()),
+        email::Confirmation::NotOwner => Err(err(
+            ErrorCode::Forbidden,
+            "enter the password of the account this link belongs to",
+        )),
+        email::Confirmation::Locked { until } => Err(err(
+            ErrorCode::RateLimited,
+            "too many wrong passwords; retry later",
+        )
+        .with_detail("retry_after_ms", until.0.saturating_sub(now.0))),
     }
 }
 
@@ -180,17 +213,27 @@ struct EmailBody {
     email: String,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ResendBody {
+    email: String,
+    password: String,
+}
+
 fn resend_public(state: &State, request: &mut Request) -> Route {
     let bytes = public_json(state, request, Budget::Mail)?;
-    let body: EmailBody = parse(&bytes)?;
-    let address = email::normalize(&body.email).map_err(store_error)?;
-    let key = state.secret_key.clone();
-    let now = UnixMillis::now();
-    state
-        .store
-        .writer()
-        .write(move |tx| email::resend_for_address(tx, key.as_deref(), &address, now))
-        .map_err(store_error)?;
+    let body: ResendBody = parse(&bytes)?;
+    if body.password.is_empty() || body.password.len() > MAX_PASSWORD_BYTES {
+        return Err(err(ErrorCode::InvalidRequest, "invalid password"));
+    }
+    email::resend_for_address(
+        &state.store,
+        state.secret_key.clone(),
+        &body.email,
+        body.password.as_bytes(),
+        UnixMillis::now(),
+    )
+    .map_err(store_error)?;
     accepted(state)
 }
 
@@ -352,7 +395,8 @@ fn invite(state: &State, request: &mut Request, slug: &str) -> Route {
         .writer()
         .write(move |tx| {
             let tenant = authz::member_tenant_by_slug(tx, principal, &slug)?;
-            authority.require_tenant_access_change(tx, tenant, false, reason.as_deref())?;
+            let strict = role == Role::TenantAdmin;
+            authority.require_tenant_access_change(tx, tenant, strict, reason.as_deref())?;
             registration::invite_by_email(
                 tx,
                 authority,

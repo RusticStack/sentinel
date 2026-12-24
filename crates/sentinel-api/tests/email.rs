@@ -88,7 +88,17 @@ fn verify_address(f: &Fixture, user: UserId, address: &'static str) {
         })
         .unwrap();
     assert!(matches!(
-        email::confirm(&f.store, &issued.secret, UnixMillis::now()).unwrap(),
+        email::confirm(
+            &f.store,
+            &issued.secret,
+            email::Claimant {
+                signed_in: Some(user),
+                password: None
+            },
+            sentinel_store::local_auth::Policy::default(),
+            UnixMillis::now()
+        )
+        .unwrap(),
         Confirmation::Verified { .. }
     ));
 }
@@ -227,7 +237,21 @@ fn a_verification_link_works_once_and_a_bad_one_is_one_answer() {
     );
     let link = operator_link(&f, f.rui, None);
 
-    let (status, body) = public(&f, "/api/v1/email/verify", json!({ "token": link }));
+    // The mailbox alone is not the account: the link stays good, and gives nothing yet.
+    for body in [
+        json!({ "token": link }),
+        json!({ "token": link, "password": "wrong password" }),
+    ] {
+        let (status, body) = public(&f, "/api/v1/email/verify", body);
+        assert_eq!(status, 403, "{body}");
+    }
+    let (_, me) = send(&f, "GET", "/api/v1/me", None, &rui);
+    assert_eq!(me["email_verified"], false);
+    let (status, body) = public(
+        &f,
+        "/api/v1/email/verify",
+        json!({ "token": link, "password": PASSWORD }),
+    );
     assert_eq!((status, &body["verified"]), (200, &json!(true)), "{body}");
     let (_, me) = send(&f, "GET", "/api/v1/me", None, &rui);
     assert_eq!(me["email_verified"], true);
@@ -246,6 +270,58 @@ fn a_verification_link_works_once_and_a_bad_one_is_one_answer() {
 }
 
 #[test]
+fn a_link_mailed_for_a_strangers_sign_up_does_not_give_them_the_address() {
+    let f = Fixture::new(1);
+    let (status, body) = public(
+        &f,
+        "/api/v1/register",
+        json!({ "email": "victim@example.com", "password": "a password only the stranger knows" }),
+    );
+    assert_eq!(status, 202, "{body}");
+    let stranger = f
+        .store
+        .read(|c| email::user_by_address(c, "victim@example.com"))
+        .unwrap()
+        .unwrap();
+    let link = operator_link(&f, stranger, None);
+
+    // The mailbox owner opens it: anonymous, with their own password, and signed in as themselves.
+    let rui = session(&f, "rui");
+    let (anonymous, _) = public(&f, "/api/v1/email/verify", json!({ "token": link }));
+    let (own_password, _) = public(
+        &f,
+        "/api/v1/email/verify",
+        json!({ "token": link, "password": PASSWORD }),
+    );
+    let (signed_in, _) = send(
+        &f,
+        "POST",
+        "/api/v1/email/verify",
+        Some(json!({ "token": link })),
+        &rui,
+    );
+    assert_eq!((anonymous, own_password, signed_in), (403, 403, 403));
+    let held = f
+        .store
+        .read(move |c| email::account_email(c, stranger))
+        .unwrap();
+    assert_eq!(held, Some(("victim@example.com".to_owned(), false)));
+
+    let applications = as_root(&f, "GET", "/api/v1/admin/registrations", None).1;
+    let row = applications["pending"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["user"] == stranger.to_string())
+        .expect("the application is listed");
+    assert_eq!(
+        (row["email"].as_str(), row["email_verified"].as_bool()),
+        (Some("victim@example.com"), Some(false)),
+        "the approver sees the claimed address"
+    );
+}
+
+#[test]
 fn the_public_mail_routes_refuse_a_foreign_origin() {
     let f = Fixture::new(1);
     for (path, body) in [
@@ -253,7 +329,10 @@ fn the_public_mail_routes_refuse_a_foreign_origin() {
             "/api/v1/register",
             json!({ "email": "x@example.com", "password": PASSWORD }),
         ),
-        ("/api/v1/email/resend", json!({ "email": "x@example.com" })),
+        (
+            "/api/v1/email/resend",
+            json!({ "email": "x@example.com", "password": PASSWORD }),
+        ),
         ("/api/v1/email/verify", json!({ "token": "abc" })),
     ] {
         let (status, _, _) = call(
@@ -282,12 +361,12 @@ fn resend_answers_the_same_for_a_pending_and_an_unknown_address() {
     let pending = public(
         &f,
         "/api/v1/email/resend",
-        json!({ "email": "rui@example.com" }),
+        json!({ "email": "rui@example.com", "password": PASSWORD }),
     );
     let unknown = public(
         &f,
         "/api/v1/email/resend",
-        json!({ "email": "ghost@example.com" }),
+        json!({ "email": "ghost@example.com", "password": PASSWORD }),
     );
     assert_eq!(pending.0, 202);
     assert_eq!(pending, unknown);
@@ -383,7 +462,13 @@ fn changing_a_verified_address_leaves_the_old_one_in_force_until_the_new_one_is_
     );
 
     let link = operator_link(&f, f.dana, None);
-    let (status, _) = public(&f, "/api/v1/email/verify", json!({ "token": link }));
+    let (status, _) = send(
+        &f,
+        "POST",
+        "/api/v1/email/verify",
+        Some(json!({ "token": link })),
+        &dana,
+    );
     assert_eq!(status, 200);
     assert_eq!(login("dana.new@example.com"), 200);
     assert_eq!(login("dana@example.com"), 401);
@@ -415,6 +500,16 @@ fn an_organization_administrator_invites_by_email_and_a_member_cannot() {
         (Some("guest@example.com"), Some("pending"))
     );
     assert!(!listing.to_string().contains("sntl_"));
+
+    // An invited administrator can make more of them, so a bearer credential cannot create one.
+    let (status, body) = as_root(
+        &f,
+        "POST",
+        "/api/v1/tenants/acme/invitations",
+        Some(json!({ "email": "boss@example.com", "role": "admin" })),
+    );
+    assert_eq!(status, 403, "{body}");
+    assert_eq!(body["details"]["step_up"], true);
 
     let dana = session(&f, "dana");
     let (status, _) = send(
@@ -580,7 +675,13 @@ fn an_email_invitation_joins_when_its_mailbox_is_proved() {
     );
 
     let link = operator_link(&f, f.rui, None);
-    let (status, body) = public(&f, "/api/v1/email/verify", json!({ "token": link }));
+    let (status, body) = send(
+        &f,
+        "POST",
+        "/api/v1/email/verify",
+        Some(json!({ "token": link })),
+        &rui,
+    );
     assert_eq!((status, &body["joined"]), (200, &json!(true)), "{body}");
     let (_, tenants) = send(&f, "GET", "/api/v1/tenants", None, &rui);
     assert!(tenants.to_string().contains("beta"));

@@ -521,7 +521,14 @@ fn mcp_session(api: &Api, client: &'static str, scopes: Scopes) -> (String, Stri
             client_id: client,
             redirect_uri: "http://127.0.0.1:49152/callback",
             code_challenge: &challenge,
-            user: api.root,
+            authority: sentinel_store::auth::Authority::credential(
+                sentinel_core::auth::Principal::new(
+                    api.root,
+                    sentinel_core::auth::Permissions::ALL,
+                    None,
+                    None,
+                ),
+            ),
             scopes,
             tenant: None,
             repo: None,

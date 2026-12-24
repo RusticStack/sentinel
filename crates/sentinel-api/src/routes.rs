@@ -48,6 +48,8 @@ mod history;
 mod setup;
 mod views;
 mod worker_enrollment;
+
+pub(crate) use admin::prove;
 use failure::attempt_failure;
 
 pub(crate) enum Reply {
@@ -477,7 +479,7 @@ pub(crate) fn route(
                     ))
                 })
                 .map_err(store_error)?;
-            ok(json!({
+            let mut reply = json!({
                 "user": who.user.to_string(),
                 "username": username,
                 "email": address.as_ref().map(|(email, _)| email),
@@ -495,7 +497,11 @@ pub(crate) fn route(
                 "expires_ms": who.expires.map(|t| t.0),
                 "stepped_up": who.stepped_up,
                 "mfa": admin::mfa_enrolled(state, who.user)?,
-            }))
+            });
+            if let Some(csrf) = session_csrf(request, &who) {
+                reply["csrf"] = csrf.into();
+            }
+            ok(reply)
         }
         ("GET", ["api", "v1", "tenants"]) => views::my_tenants(state, request),
         ("GET", ["api", "v1", "tenants", slug, "sync"]) => views::sync(state, request, slug, query),
@@ -1170,6 +1176,17 @@ struct LoginBody {
     password: String,
 }
 
+/// The account-wide lock sits above the per-client one, so one client alone cannot lock an account out.
+fn account_policy(state: &State) -> local_auth::Policy {
+    local_auth::Policy {
+        max_failures: state
+            .sessions
+            .max_failures
+            .saturating_mul(crate::login_guard::ACCOUNT_LOCK_FACTOR),
+        ..state.sessions
+    }
+}
+
 fn login(state: &State, request: &mut Request) -> Route {
     // Login CSRF: a cross-site form cannot send application/json without a CORS preflight.
     let json_body = header_value(request, "content-type").is_some_and(|value| {
@@ -1213,18 +1230,11 @@ fn login(state: &State, request: &mut Request) -> Route {
     if !state.logins.allowed(client, &creds.username, now) {
         return Err(err(ErrorCode::Unauthenticated, "sign-in refused"));
     }
-    let account_policy = local_auth::Policy {
-        max_failures: state
-            .sessions
-            .max_failures
-            .saturating_mul(crate::login_guard::ACCOUNT_LOCK_FACTOR),
-        ..state.sessions
-    };
     let outcome = local_auth::login(
         &state.store,
         &creds.username,
         creds.password.as_bytes(),
-        account_policy,
+        account_policy(state),
         UnixMillis::now(),
     )
     .map_err(store_error)?;
@@ -1252,6 +1262,20 @@ fn login(state: &State, request: &mut Request) -> Route {
             Err(err(ErrorCode::Unauthenticated, "sign-in refused"))
         }
     }
+}
+
+/// The CSRF secret of the browser session that asked, so a page can act whichever page signed in.
+/// Absent for a session issued before the secret was derived from it.
+fn session_csrf(request: &Request, who: &auth::Identity) -> Option<String> {
+    let expected = who.csrf?;
+    let session = cookie::read(cookie::SESSION_COOKIE, header_value(request, "cookie")?)?;
+    let csrf = session.csrf();
+    if !sentinel_auth::secret::digest_eq(&csrf.digest(), &expected) {
+        return None;
+    }
+    let mut text = String::new();
+    csrf.expose(&mut text);
+    Some(text)
 }
 
 fn logout(state: &State, request: &mut Request) -> Route {

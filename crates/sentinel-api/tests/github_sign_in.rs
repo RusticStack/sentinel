@@ -13,6 +13,7 @@ use sentinel_store::{
     auth::{self, Authority, NamespaceKind, provisioning},
     local_auth,
     logs::LogStore,
+    lookup,
     objects::Objects,
     registration::{self, Admission, Applicant, DeploymentPolicy, Registration, Terms},
 };
@@ -899,6 +900,110 @@ fn pending_and_merely_matching_accounts_get_no_session_and_no_link() {
     assert_eq!(count(&d, "SELECT count(*) FROM sessions"), 0);
 }
 
+fn invite_identity(d: &Deployment, subject: &str) {
+    let subject = subject.to_owned();
+    d.store
+        .writer()
+        .write(move |tx| {
+            let tenant = lookup::tenant_by_slug(tx, "acme")?;
+            registration::invite(
+                tx,
+                Authority::HostLocal,
+                Terms {
+                    tenant: Some(tenant),
+                    role: Some(Role::Operator),
+                    identity: Some(("github", &subject)),
+                    ..Terms::default()
+                },
+                UnixMillis::now(),
+            )
+        })
+        .unwrap();
+}
+
+fn sign_in_from_the_device_page(d: &Deployment, account: Account) -> (Browser, Reply) {
+    d.github.sign_in_as(Some(account));
+    let mut browser = Browser::new(d);
+    let page = browser.get(&format!("{}/device", d.base));
+    let done = through_github(d, &mut browser, &page);
+    (browser, done)
+}
+
+#[test]
+fn an_invitation_bound_to_a_github_account_admits_it_at_its_first_sign_in() {
+    let (d, _) = deployment(true);
+    let hana = || Account {
+        id: 6161,
+        login: "hana".into(),
+        email: "hana@example.com".into(),
+    };
+    invite_identity(&d, "6161");
+    let mallory = Account {
+        id: 6162,
+        login: "hana".into(),
+        email: "hana@example.com".into(),
+    };
+    let (_, refused) = sign_in_from_the_device_page(&d, mallory);
+    assert_eq!(refused.status, 403, "the invitation names another account");
+
+    let (mut browser, done) = sign_in_from_the_device_page(&d, hana());
+    assert_eq!(done.status, 200, "{}", done.text);
+    let me = browser.get(&format!("{}/api/v1/me", d.base)).json();
+    let tenants = browser.get(&format!("{}/api/v1/tenants", d.base)).json();
+    assert_eq!(tenants["tenants"][0]["slug"], "acme", "{tenants}");
+    assert_eq!(tenants["tenants"][0]["role"], "operator", "{tenants}");
+
+    let (mut again, done) = sign_in_from_the_device_page(&d, hana());
+    assert_eq!(done.status, 200, "{}", done.text);
+    let same = again.get(&format!("{}/api/v1/me", d.base)).json();
+    assert_eq!(same["user"], me["user"], "one account, not one per sign-in");
+}
+
+#[test]
+fn a_session_begun_on_the_device_page_can_act_and_sign_out() {
+    let (d, octo) = deployment(true);
+    let (mut browser, done) = sign_in_from_the_device_page(&d, octo_github());
+    assert_eq!(done.status, 200, "{}", done.text);
+    let csrf = csrf_of(&d, &mut browser);
+    let logout = browser.request(
+        "POST",
+        &format!("{}/api/v1/logout", d.base),
+        Some(""),
+        &[("x-sentinel-csrf", &csrf)],
+    );
+    assert_eq!(logout.status, 200, "{}", logout.text);
+    assert_eq!(sessions_of(&d, octo), 0);
+}
+
+#[test]
+fn closed_registration_admits_no_invited_github_account() {
+    let (d, _) = deployment(true);
+    invite_identity(&d, "6161");
+    d.store
+        .writer()
+        .write(|tx| {
+            registration::set_policy(
+                tx,
+                Authority::HostLocal,
+                DeploymentPolicy {
+                    registration: Registration::Closed,
+                    ..registration::policy(tx)?
+                },
+                UnixMillis::now(),
+            )
+        })
+        .unwrap();
+    let before = count(&d, "SELECT count(*) FROM users");
+    let account = Account {
+        id: 6161,
+        login: "hana".into(),
+        email: "hana@example.com".into(),
+    };
+    let (_, refused) = sign_in_from_the_device_page(&d, account);
+    assert_eq!(refused.status, 403, "{}", refused.text);
+    assert_eq!(count(&d, "SELECT count(*) FROM users"), before);
+}
+
 #[test]
 fn a_github_sign_in_replaces_the_browsers_previous_session() {
     let (d, octo) = deployment(true);
@@ -962,9 +1067,7 @@ fn a_github_sign_in_replaces_the_browsers_previous_session() {
         Some(value.as_str())
     );
     assert_eq!(continue_target(&done), "/");
-    let needle = "localStorage.setItem(\"sentinel-csrf\", \"";
-    let at = done.text.find(needle).unwrap() + needle.len();
-    let csrf = done.text[at..at + 64].to_owned();
+    let csrf = csrf_of(&d, &mut browser);
     let logout = browser.request(
         "POST",
         &format!("{base}/api/v1/logout"),
@@ -1244,13 +1347,10 @@ fn a_link_completes_only_in_the_session_that_began_it() {
     );
 }
 
-fn csrf_from(page: &Reply) -> String {
-    let at = page
-        .text
-        .find("sentinel-csrf\", \"")
-        .expect("a CSRF secret")
-        + 17;
-    page.text[at..].split('"').next().unwrap().to_owned()
+/// The secret the web interface acts with, read as it reads it.
+fn csrf_of(d: &Deployment, browser: &mut Browser) -> String {
+    let me = browser.get(&format!("{}/api/v1/me", d.base)).json();
+    me["csrf"].as_str().expect("a CSRF secret").to_owned()
 }
 
 #[test]
@@ -1268,7 +1368,7 @@ fn a_github_only_account_enrolls_a_second_factor_and_can_then_step_up() {
             .to_owned();
         let done = browser.callback(&back);
         assert_eq!(done.status, 200, "{}", done.text);
-        let csrf = csrf_from(&done);
+        let csrf = csrf_of(d, &mut browser);
         (browser, csrf)
     };
     let (mut browser, csrf) = sign_in(&d);

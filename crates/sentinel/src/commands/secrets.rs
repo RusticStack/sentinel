@@ -321,17 +321,11 @@ fn write_secret(client: &Client, output: Output, input: WriteInput<'_>) -> Resul
     let expected = match requested_version {
         Some(version) => version,
         None => match client.get(&endpoint) {
-            Ok(answer) => {
-                if answer["secret"]["active"] != true {
-                    return Err(Error::new(
-                        Exit::Conflict,
-                        "deleted secret names cannot be reused",
-                    ));
-                }
-                answer["secret"]["version"]
-                    .as_u64()
-                    .ok_or_else(|| Error::remote("controller returned invalid secret version"))?
-            }
+            // A deleted name is written like one that never existed; its versions go on counting.
+            Ok(answer) if answer["secret"]["active"] == false => 0,
+            Ok(answer) => answer["secret"]["version"]
+                .as_u64()
+                .ok_or_else(|| Error::remote("controller returned invalid secret version"))?,
             Err(error) if error.exit == Exit::NotFound && !rotation_only => 0,
             Err(error) => return Err(error),
         },
@@ -435,10 +429,14 @@ fn import(
             let observed: HashMap<String, (u64, bool)> = all_metadata(client, scope, until)?
                 .into_iter()
                 .filter_map(|secret| {
-                    Some((
-                        secret["name"].as_str()?.to_owned(),
-                        (secret["version"].as_u64()?, secret["active"] == true),
-                    ))
+                    let active = secret["active"] == true;
+                    // A deleted name is written like one that never existed.
+                    let version = if active {
+                        secret["version"].as_u64()?
+                    } else {
+                        0
+                    };
+                    Some((secret["name"].as_str()?.to_owned(), (version, active)))
                 })
                 .collect();
             let mut versions = Vec::with_capacity(names.len());
@@ -451,12 +449,6 @@ fn import(
             }
             if options.preview {
                 return preview(output, &document);
-            }
-            if let Some((name, ..)) = document.iter().find(|entry| !entry.2) {
-                return Err(Error::new(
-                    Exit::Conflict,
-                    format!("{name} was deleted; deleted secret names cannot be reused"),
-                ));
             }
             versions
         }
@@ -526,7 +518,7 @@ fn preview(output: Output, entries: &[(&str, u64, bool, bool, bool)]) -> Result<
         for (name, version, active, quoted, padded) in entries {
             text.push_str(&format!("{name} expected_version={version}"));
             if !active {
-                text.push_str(" deleted (import will refuse it)");
+                text.push_str(" deleted (import sets it again, without its old bindings)");
             }
             if *quoted {
                 text.push_str(" warning: value is wrapped in quotes, which are stored literally");

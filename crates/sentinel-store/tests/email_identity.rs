@@ -9,7 +9,7 @@ use sentinel_core::{
 use sentinel_store::{
     Durability, Error, Store,
     auth::{self, NamespaceKind},
-    email::{self, Confirmation, Requested},
+    email::{self, Claimant, Confirmation, Requested},
     local_auth::{self, Event, Login, Policy},
     registration::{self, Accepted, Admission, Applicant, Authority, Refusal, Terms},
     reseal,
@@ -108,7 +108,15 @@ impl Fixture {
     }
 
     fn confirm(&self, secret: &Secret, now: i64) -> Confirmation {
-        email::confirm(&self.store, secret, at(now)).unwrap()
+        self.confirm_with(secret, PASSWORD, now)
+    }
+
+    fn confirm_with(&self, secret: &Secret, password: &[u8], now: i64) -> Confirmation {
+        let claimant = Claimant {
+            password: Some(password),
+            ..Claimant::default()
+        };
+        email::confirm(&self.store, secret, claimant, Policy::default(), at(now)).unwrap()
     }
 
     fn sign_in(&self, identifier: &str) -> bool {
@@ -335,6 +343,154 @@ fn the_first_account_to_verify_an_address_owns_it_and_a_claim_alone_blocks_nobod
     assert!(matches!(refused, Err(Error::Conflict)));
 }
 
+impl Fixture {
+    fn sign_up_with(
+        &self,
+        address: &str,
+        password: &[u8],
+        key: Option<Arc<Key>>,
+        now: i64,
+    ) -> UserId {
+        let admission = registration::register_with(
+            &self.store,
+            Applicant::Email {
+                display_name: "New Person",
+                email: address,
+                password,
+            },
+            Some(&self.admission()),
+            key,
+            at(now),
+        )
+        .unwrap();
+        self.user_of(admission)
+    }
+}
+
+const STRANGERS: &[u8] = b"a password only the stranger knows";
+
+#[test]
+fn a_link_for_a_strangers_account_gives_it_nothing_when_the_mailbox_owner_opens_it() {
+    let f = fixture();
+    let owner = f.user_of(f.sign_up("victim@example.com", &f.admission(), None));
+    let stranger = f.sign_up_with("victim@example.com", STRANGERS, None, 11);
+    let strangers_link = f.link(stranger, None, 20);
+    let owners_link = f.link(owner, None, 20);
+
+    let open = |claimant: Claimant<'_>| {
+        email::confirm(
+            &f.store,
+            &strangers_link,
+            claimant,
+            Policy::default(),
+            at(21),
+        )
+        .unwrap()
+    };
+    assert_eq!(open(Claimant::default()), Confirmation::NotOwner);
+    assert_eq!(
+        open(Claimant {
+            password: Some(PASSWORD),
+            signed_in: None
+        }),
+        Confirmation::NotOwner
+    );
+    assert_eq!(
+        open(Claimant {
+            password: None,
+            signed_in: Some(owner)
+        }),
+        Confirmation::NotOwner
+    );
+    assert_eq!(
+        f.address_of(stranger),
+        Some(("victim@example.com".to_owned(), false))
+    );
+
+    assert!(matches!(
+        f.confirm(&owners_link, 22),
+        Confirmation::Verified { user, .. } if user == owner
+    ));
+    assert_eq!(
+        f.address_of(owner),
+        Some(("victim@example.com".to_owned(), true))
+    );
+    assert_eq!(
+        f.confirm_with(&strangers_link, STRANGERS, 23),
+        Confirmation::Refused
+    );
+}
+
+#[test]
+fn a_signed_in_account_confirms_its_own_link_without_a_password() {
+    let f = fixture();
+    let user = f.user_of(f.sign_up("own@example.com", &f.admission(), None));
+    let link = f.link(user, None, 20);
+    let claimant = Claimant {
+        signed_in: Some(user),
+        password: None,
+    };
+    assert!(matches!(
+        email::confirm(&f.store, &link, claimant, Policy::default(), at(21)).unwrap(),
+        Confirmation::Verified { .. }
+    ));
+}
+
+#[test]
+fn wrong_passwords_on_a_link_count_towards_the_accounts_lock() {
+    let f = fixture();
+    let user = f.user_of(f.sign_up("guess@example.com", &f.admission(), None));
+    let link = f.link(user, None, 20);
+    let policy = Policy::default();
+    for _ in 0..policy.max_failures {
+        assert_eq!(
+            f.confirm_with(&link, b"not the password", 21),
+            Confirmation::NotOwner
+        );
+    }
+    assert!(matches!(
+        f.confirm(&link, 22),
+        Confirmation::Locked { until } if until == at(21 + policy.lockout_ms)
+    ));
+    assert!(matches!(
+        f.confirm(&link, 21 + policy.lockout_ms),
+        Confirmation::Verified { .. }
+    ));
+}
+
+#[test]
+fn a_resend_reaches_the_claimant_whose_password_it_carries() {
+    let f = fixture();
+    let key = f.key();
+    email::set_delivery(&f.store, true, Some("https://ci.example.com"), at(1)).unwrap();
+    let owner = f.user_of(f.sign_up("shared@example.com", &f.admission(), Some(Arc::clone(&key))));
+    f.sign_up_with(
+        "shared@example.com",
+        STRANGERS,
+        Some(Arc::clone(&key)),
+        20 + email::RECIPIENT_COOLDOWN_MS,
+    );
+    let later = 30 + 2 * email::RECIPIENT_COOLDOWN_MS;
+    let resend = |password: &[u8]| {
+        email::resend_for_address(
+            &f.store,
+            Some(Arc::clone(&key)),
+            "Shared@example.com",
+            password,
+            at(later),
+        )
+        .unwrap()
+    };
+    assert_eq!(resend(b"nobody's password"), Requested::Suppressed);
+    assert_eq!(resend(PASSWORD), Requested::Queued);
+    let due = f.store.read(|c| email::due(c, at(later), 10)).unwrap();
+    let newest = due.last().expect("the resent message");
+    assert!(matches!(
+        f.confirm(&link_in(newest, &key), later),
+        Confirmation::Verified { user, .. } if user == owner
+    ));
+}
+
 #[test]
 fn changing_an_address_keeps_the_old_one_until_the_new_one_is_proved() {
     let f = fixture();
@@ -389,16 +545,9 @@ fn resends_are_throttled_per_account_and_never_tell_an_address_apart() {
 
     // The store never refuses on the address, so the API answers the same way for every address.
     for address in ["busy@example.com", "ghost@example.com", "Ghost@Example.COM"] {
-        f.store
-            .writer()
-            .write(move |tx| email::resend_for_address(tx, None, address, at(10_000_000)))
-            .unwrap();
+        email::resend_for_address(&f.store, None, address, PASSWORD, at(10_000_000)).unwrap();
     }
-    let error = f
-        .store
-        .writer()
-        .write(|tx| email::resend_for_address(tx, None, "not an address", at(1)))
-        .map(|_| ());
+    let error = email::resend_for_address(&f.store, None, "not an address", PASSWORD, at(1));
     assert!(matches!(error, Err(Error::InvalidInput(_))));
 }
 

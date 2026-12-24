@@ -84,6 +84,18 @@ fn poll(store: &Store, device: &Secret, now: UnixMillis) -> Result<Poll, Error> 
     device::poll(store, CLI_CLIENT_ID, device, None, now)
 }
 
+/// Decides as a session of `user` that has not stepped up.
+fn decide(
+    store: &Store,
+    user_code: &str,
+    user: UserId,
+    decision: Decision,
+    now: UnixMillis,
+) -> Result<(), Error> {
+    let session = Authority::credential(Principal::new(user, P::ALL, None, None));
+    device::decide(store, user_code, session, decision, now)
+}
+
 fn approve(scopes: Scopes) -> Decision {
     Decision::Approve {
         scopes,
@@ -133,13 +145,13 @@ fn an_approved_request_redeems_exactly_once() {
     assert_eq!(view.expires, start.expires);
 
     let narrowed = Scopes::RUNS_READ.union(Scopes::LOGS_READ);
-    device::decide(&store, &start.user_code, i.dev, approve(narrowed), at(3)).unwrap();
+    decide(&store, &start.user_code, i.dev, approve(narrowed), at(3)).unwrap();
     assert!(matches!(
         store.read(|c| device::view(c, &start.user_code, at(4))),
         Err(Error::NotFound)
     ));
     assert!(matches!(
-        device::decide(&store, &start.user_code, i.dev, Decision::Deny, at(4)),
+        decide(&store, &start.user_code, i.dev, Decision::Deny, at(4)),
         Err(Error::NotFound)
     ));
 
@@ -239,7 +251,7 @@ fn clients_must_be_device_capable_and_scopes_within_their_ceiling() {
 fn denial_and_expiry_are_final_answers() {
     let (_dir, store, i) = fixture();
     let denied = begin(&store, Scopes::CLI_DEFAULT, NOW);
-    device::decide(&store, &denied.user_code, i.dev, Decision::Deny, at(1)).unwrap();
+    decide(&store, &denied.user_code, i.dev, Decision::Deny, at(1)).unwrap();
     assert!(matches!(
         poll(&store, &denied.device, at(2)),
         Ok(Poll::Denied)
@@ -257,7 +269,7 @@ fn denial_and_expiry_are_final_answers() {
         Ok(Poll::Expired)
     ));
     assert!(matches!(
-        device::decide(
+        decide(
             &store,
             &lapsed.user_code,
             i.dev,
@@ -267,7 +279,7 @@ fn denial_and_expiry_are_final_answers() {
         Err(Error::NotFound)
     ));
     let unredeemed = begin(&store, Scopes::CLI_DEFAULT, NOW);
-    device::decide(
+    decide(
         &store,
         &unredeemed.user_code,
         i.dev,
@@ -308,7 +320,7 @@ fn the_pending_cap_refuses_new_requests_until_old_ones_expire() {
         Err(Error::QuotaExceeded)
     ));
     let first = first.unwrap();
-    device::decide(&store, &first.user_code, i.dev, Decision::Deny, at(1)).unwrap();
+    decide(&store, &first.user_code, i.dev, Decision::Deny, at(1)).unwrap();
     begin(&store, Scopes::RUNS_READ, at(2));
     assert!(matches!(
         device::begin(
@@ -388,7 +400,7 @@ fn only_an_admitted_active_person_can_decide() {
     let start = begin(&store, Scopes::RUNS_READ, NOW);
     for user in [pending, rejected, suspended, bot] {
         assert!(matches!(
-            device::decide(
+            decide(
                 &store,
                 &start.user_code,
                 user,
@@ -398,7 +410,7 @@ fn only_an_admitted_active_person_can_decide() {
             Err(Error::Forbidden)
         ));
         assert!(matches!(
-            device::decide(&store, &start.user_code, user, Decision::Deny, at(1)),
+            decide(&store, &start.user_code, user, Decision::Deny, at(1)),
             Err(Error::Forbidden)
         ));
     }
@@ -412,7 +424,7 @@ fn only_an_admitted_active_person_can_decide() {
 fn suspension_between_approval_and_poll_issues_nothing() {
     let (_dir, store, i) = fixture();
     let start = begin(&store, Scopes::CLI_DEFAULT, NOW);
-    device::decide(
+    decide(
         &store,
         &start.user_code,
         i.dev,
@@ -455,7 +467,7 @@ fn approval_only_narrows_within_the_approvers_reach() {
         NOW,
     );
     let code = start.user_code.clone();
-    let decide = |user: UserId, d: Decision| device::decide(&store, &code, user, d, at(1));
+    let decide = |user: UserId, d: Decision| decide(&store, &code, user, d, at(1));
     assert!(matches!(
         decide(
             i.dev,
@@ -501,14 +513,18 @@ fn approval_only_narrows_within_the_approvers_reach() {
     assert_eq!(who.principal.permissions, P::READ);
 
     let admin = begin(&store, Scopes::PLATFORM_ADMIN, at(4));
-    device::decide(
-        &store,
-        &admin.user_code,
-        i.root,
-        approve(Scopes::PLATFORM_ADMIN),
-        at(5),
-    )
-    .unwrap();
+    let approve_admin = |authority: Authority| {
+        device::decide(
+            &store,
+            &admin.user_code,
+            authority,
+            approve(Scopes::PLATFORM_ADMIN),
+            at(5),
+        )
+    };
+    let cold = Authority::credential(Principal::new(i.root, P::ALL, None, None));
+    assert!(matches!(approve_admin(cold), Err(Error::StepUpRequired)));
+    approve_admin(privileged(i)).unwrap();
     assert!(matches!(
         poll(&store, &admin.device, at(6)),
         Ok(Poll::Issued(_))

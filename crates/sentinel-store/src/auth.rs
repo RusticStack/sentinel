@@ -745,7 +745,9 @@ pub fn set_membership_as(
     role: Role,
     reason: Option<&str>,
 ) -> Result<()> {
-    let principal = authority.require_tenant_access_change(tx, tenant, false, reason)?;
+    // An administrator can create more administrators, so making one is as strong as a service grant.
+    let strict = role == Role::TenantAdmin;
+    let principal = authority.require_tenant_access_change(tx, tenant, strict, reason)?;
     apply_membership(tx, principal, tenant, user, role)
 }
 
@@ -809,6 +811,28 @@ pub fn remove_membership(
     now: UnixMillis,
 ) -> Result<()> {
     require_tenant_admin(tx, principal, tenant)?;
+    delete_membership(tx, principal, tenant, user, now)
+}
+
+pub fn remove_membership_as(
+    tx: &Transaction<'_>,
+    authority: Authority,
+    tenant: TenantId,
+    user: UserId,
+    reason: Option<&str>,
+    now: UnixMillis,
+) -> Result<()> {
+    let principal = authority.require_tenant_access_change(tx, tenant, false, reason)?;
+    delete_membership(tx, principal, tenant, user, now)
+}
+
+fn delete_membership(
+    tx: &Transaction<'_>,
+    principal: Principal,
+    tenant: TenantId,
+    user: UserId,
+    now: UnixMillis,
+) -> Result<()> {
     crate::github_members::require_app_managed(tx, tenant, Some(user))?;
     keep_an_admin(tx, tenant, user)?;
     keep_the_owner(tx, tenant, user)?;

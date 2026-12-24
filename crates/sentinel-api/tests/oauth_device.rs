@@ -90,7 +90,11 @@ pub fn deployment() -> Deployment {
         logs,
         objects,
         controller: controller.handle(),
-        secret_key: None,
+        secret_key: Some({
+            let path = dir.path().join("master.key");
+            sentinel_auth::sealed::Key::create(&path).unwrap();
+            Arc::new(sentinel_auth::sealed::Key::load(&path).unwrap())
+        }),
         sessions: local_auth::Policy::default(),
         github_webhook_secret: None,
         intake: None,
@@ -410,6 +414,38 @@ fn a_device_login_is_approved_on_the_page_and_redeemed_once() {
     );
     assert_eq!(gone.status, 404);
     assert_no_device_code(&[&entry, &page, &done, &gone], &device_code);
+}
+
+#[test]
+fn a_device_gets_administrative_scopes_only_with_a_fresh_proof() {
+    let d = deployment();
+    let reply = start(
+        &d,
+        &format!("client_id={CLI_CLIENT_ID}&scope=runs%3Aread+tenant%3Aadmin"),
+    );
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    let device_code = reply.body["device_code"].as_str().unwrap().to_owned();
+    let display = reply.body["user_code"].as_str().unwrap();
+    let user_code = forms::normalize_user_code(display).unwrap();
+    let cookie = sign_in(&d);
+    let (page, token) = approval_page(&d, &cookie, &user_code);
+    assert!(html(&page).contains("name=\"proof\""));
+    let form = format!(
+        "user_code={user_code}&form_token={token}&action=approve&scope_tenant%3Aadmin=1&proof="
+    );
+    for proof in ["", "wrong"] {
+        let refused = decide(&d, &cookie, &format!("{form}{proof}"));
+        assert_eq!(refused.status, 403, "{}", html(&refused));
+        assert!(html(&refused).contains("name=\"proof\""), "it asks again");
+    }
+    assert_eq!(
+        oauth_error(&poll(&d, &device_code)),
+        "authorization_pending",
+        "a refused approval leaves the request waiting"
+    );
+    let password = PASSWORD.replace(' ', "+");
+    let done = decide(&d, &cookie, &format!("{form}{password}"));
+    assert_eq!(done.status, 200, "{}", html(&done));
 }
 
 #[test]

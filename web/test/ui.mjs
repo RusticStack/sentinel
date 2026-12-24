@@ -238,10 +238,12 @@ await scenario("public pages", async () => {
 
   await go(page, `/verify-email#token=${"ab".repeat(32)}`, "[...document.querySelectorAll('button')].some((b) => b.textContent.includes('Confirm my address'))");
   check("a verification link's secret is removed from the address bar", (await page.eval("location.hash")) === "");
+  await page.fill("#verify-password", "a long enough passphrase");
   await page.clickText("button", "Confirm my address");
   await page.waitFor("[...document.querySelectorAll('[role=alert]')].some((a) => a.textContent.includes('invalid or has expired')) && !!document.querySelector('#resend-email')", 8000, "invalid link");
   check("an unusable verification link is said, with a way to get a new one", true);
   await page.fill("#resend-email", "nobody-here@example.com");
+  await page.fill("#resend-password", "a long enough passphrase");
   await page.key("Enter");
   await page.waitFor("[...document.querySelectorAll('[role=status]')].some((s) => s.textContent.includes('can be used here'))", 8000, "resend answer");
   check("asking for a new link answers the same whether or not the address exists", true);

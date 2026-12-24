@@ -90,7 +90,11 @@ pub fn deployment() -> Deployment {
         logs,
         objects,
         controller: controller.handle(),
-        secret_key: None,
+        secret_key: Some({
+            let path = dir.path().join("master.key");
+            sentinel_auth::sealed::Key::create(&path).unwrap();
+            Arc::new(sentinel_auth::sealed::Key::load(&path).unwrap())
+        }),
         sessions: local_auth::Policy::default(),
         github_webhook_secret: None,
         intake: None,
@@ -269,7 +273,14 @@ fn mint_api_access(d: &Deployment) -> Secret {
             client_id: CLI_CLIENT_ID,
             redirect_uri: REDIRECT,
             code_challenge: &challenge,
-            user: d.dev,
+            authority: sentinel_store::auth::Authority::credential(
+                sentinel_core::auth::Principal::new(
+                    d.dev,
+                    sentinel_core::auth::Permissions::ALL,
+                    None,
+                    None,
+                ),
+            ),
             scopes: sentinel_core::auth::Scopes::RUNS_READ,
             tenant: None,
             repo: None,
@@ -1484,6 +1495,41 @@ fn approval_returns_a_code_that_exchanges_exactly_once() {
 }
 
 #[test]
+fn administrative_scopes_are_approved_only_with_a_fresh_proof() {
+    let d = deployment();
+    let cookie = sign_in(&d, "root");
+    let verifier = pkce::verifier();
+    let pairs = with(
+        request_pairs(&pkce::challenge(&verifier)),
+        "scope",
+        Some("runs:read tenant:admin"),
+    );
+    let page = send(
+        &d,
+        "GET",
+        &authorize_path(&pairs),
+        Body::None,
+        &[("cookie", &cookie)],
+    );
+    assert!(page.text().contains("name=\"proof\""), "{}", page.text());
+    let fields = consent(&d, &cookie, &pairs);
+    let approve = |extra: &[(&str, &str)]| {
+        let mut all = vec![("decision", "approve")];
+        all.extend_from_slice(extra);
+        post_consent(&d, Some(&cookie), Some(&d.base), &fields, &all)
+    };
+    for extra in [&[][..], &[("proof", "not the password")][..]] {
+        let refused = approve(extra);
+        assert_eq!(refused.status, 403, "{:?}", refused.body);
+        assert!(refused.header("location").is_none(), "no code is issued");
+        assert!(refused.text().contains("name=\"proof\""), "it asks again");
+    }
+    let back = returned(&approve(&[("proof", PASSWORD)]));
+    let first = exchange(&d, param(&back, "code").unwrap(), &verifier);
+    assert_eq!(first.body["scope"], "runs:read tenant:admin");
+}
+
+#[test]
 fn the_token_endpoint_refuses_wrong_verifiers_and_missing_parameters() {
     let d = deployment();
     let cookie = sign_in(&d, "root");
@@ -1906,7 +1952,14 @@ fn an_expired_mcp_token_gets_the_invalid_token_challenge() {
             client_id: &client_id,
             redirect_uri: MCP_TEST_REDIRECT,
             code_challenge: &challenge,
-            user: d.dev,
+            authority: sentinel_store::auth::Authority::credential(
+                sentinel_core::auth::Principal::new(
+                    d.dev,
+                    sentinel_core::auth::Permissions::ALL,
+                    None,
+                    None,
+                ),
+            ),
             scopes: sentinel_core::auth::Scopes::RUNS_READ,
             tenant: None,
             repo: None,
