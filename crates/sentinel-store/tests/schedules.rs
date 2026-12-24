@@ -128,8 +128,9 @@ fn configure(f: &mut Fixture, cron: &str, overlap: Overlap, now: i64) -> Result<
 
 fn claim(f: &mut Fixture, now: i64) -> Vec<Claim> {
     let tx = f.conn.transaction().unwrap();
-    let claims = schedule::claim(&tx, UnixMillis(now), schedule::MAX_PER_PASS).unwrap();
+    let (claims, swept) = schedule::claim(&tx, UnixMillis(now), schedule::MAX_PER_PASS).unwrap();
     tx.commit().unwrap();
+    assert_eq!(swept.failed, 0, "{:?}", swept.error);
     claims
 }
 
@@ -563,4 +564,32 @@ fn finish(f: &mut Fixture, run: RunId, now: i64) {
         .unwrap_or_else(|e| panic!("job {job} is not fail-settable: {e:?}"));
     }
     tx.commit().unwrap();
+}
+
+#[test]
+fn a_damaged_schedule_is_reported_and_the_others_still_fire() {
+    let mut f = fixture();
+    let damaged = f.repo;
+    configure(&mut f, "0 * * * *", Overlap::Skip, HOUR - 1).unwrap();
+    f.repo = RepoId::new();
+    let tx = f.conn.transaction().unwrap();
+    auth::create_repo(&tx, f.admin, f.tenant, f.repo, "second", UnixMillis(1)).unwrap();
+    tx.commit().unwrap();
+    bind(&mut f);
+    configure(&mut f, "0 * * * *", Overlap::Skip, HOUR - 1).unwrap();
+    // The damaged row is due first, so a pass meets it before the good one.
+    f.conn
+        .execute(
+            "UPDATE schedules SET cron = 'never', next_at_ms = next_at_ms - 1 WHERE repo_id = ?1",
+            [damaged.as_bytes()],
+        )
+        .unwrap();
+
+    let tx = f.conn.transaction().unwrap();
+    let (claims, swept) = schedule::claim(&tx, UnixMillis(HOUR), schedule::MAX_PER_PASS).unwrap();
+    tx.commit().unwrap();
+    assert_eq!(claims.len(), 1);
+    assert_eq!((claims[0].schedule.repo, claims[0].at_ms), (f.repo, HOUR));
+    assert_eq!((swept.done, swept.failed), (1, 1));
+    assert_eq!(swept.error.map(|e| e.kind()), Some("corrupt"));
 }

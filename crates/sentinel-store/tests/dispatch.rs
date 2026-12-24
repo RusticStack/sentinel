@@ -1141,7 +1141,8 @@ jobs:
         dispatch::Reconciled {
             expired: 2,
             lapsed: 1,
-            orphaned: 0
+            orphaned: 0,
+            ..dispatch::Reconciled::default()
         }
     );
     assert_eq!(state(&f, ids[0]), JobState::Terminal(Outcome::InfraFailed));
@@ -1191,7 +1192,8 @@ jobs:
         dispatch::Reconciled {
             expired: 0,
             lapsed: 1,
-            orphaned: 1
+            orphaned: 1,
+            ..dispatch::Reconciled::default()
         }
     );
     assert_eq!(state(&f, ids2[0]), JobState::Terminal(Outcome::InfraFailed));
@@ -1284,7 +1286,8 @@ jobs:
         f.store
             .writer()
             .write(move |tx| dispatch::sweep_queue_timeouts(tx, early))
-            .unwrap(),
+            .unwrap()
+            .done,
         0
     );
     let late = at(2_000 + dispatch::QUEUE_TIMEOUT_MS);
@@ -1292,7 +1295,8 @@ jobs:
         f.store
             .writer()
             .write(move |tx| dispatch::sweep_queue_timeouts(tx, late))
-            .unwrap(),
+            .unwrap()
+            .done,
         1
     );
     assert_eq!(state(&f, build), JobState::Terminal(Outcome::TimedOut));
@@ -1308,7 +1312,8 @@ jobs:
         f.store
             .writer()
             .write(move |tx| dispatch::sweep_queue_timeouts(tx, late))
-            .unwrap(),
+            .unwrap()
+            .done,
         0
     );
 }
@@ -1550,7 +1555,7 @@ fn a_lapsed_attempt_never_inherits_the_queued_jobs_later_verdict() {
         .writer()
         .write(|tx| dispatch::sweep_queue_timeouts(tx, at(2_000 + dispatch::QUEUE_TIMEOUT_MS)))
         .unwrap();
-    assert_eq!(swept, 1);
+    assert_eq!(swept.done, 1);
     assert_eq!(state(&f, job), JobState::Terminal(Outcome::TimedOut));
     let lapsed = status(attempt);
     assert!(!lapsed.current);
@@ -1767,4 +1772,138 @@ jobs:
             .reuse_fresh,
         "a rerun never serves a result sealed by an earlier attempt"
     );
+}
+
+const ONE_JOB: &str = "schema: 1
+on: [push]
+jobs:
+  build:
+    image: alpine:3
+    steps: [{ id: s, run: 'true' }]
+";
+
+const NEEDS: &str = "schema: 1
+on: [push]
+jobs:
+  build:
+    image: alpine:3
+    steps: [{ id: s, run: 'true' }]
+  test:
+    image: alpine:3
+    needs: [build]
+    steps: [{ id: s, run: 'true' }]
+";
+
+/// Damages the stored specification of `run`, which every decision about the run's end reads.
+fn damage(f: &Fixture, run: RunId) {
+    f.store
+        .writer()
+        .write(move |tx| {
+            tx.execute_batch("DROP TRIGGER IF EXISTS run_spec_immutable")?;
+            tx.execute(
+                "UPDATE run_specs SET spec = x'ff' WHERE run_id = ?1",
+                [run.as_bytes()],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+}
+
+const ROOMY: Capacity = Capacity {
+    cpu_millis: 8_000,
+    memory_bytes: 16 << 30,
+    disk_bytes: 0,
+};
+
+/// Places the only waiting job and acknowledges it at once.
+fn hold(f: &Fixture, w: WorkerId, now: UnixMillis) -> dispatch::Offer {
+    let offer = place(f, w, f.pool, now).unwrap();
+    let (attempt, fence) = (offer.attempt, offer.fence);
+    f.store
+        .writer()
+        .write(move |tx| dispatch::acknowledge(tx, w, attempt, fence, now))
+        .unwrap();
+    offer
+}
+
+#[test]
+fn a_damaged_run_neither_stops_the_controller_starting_nor_holds_the_others() {
+    let f = fixture();
+    let w = worker(&f, f.pool, ROOMY);
+    let (bad_run, bad) = run(&f, ONE_JOB, at(2_000));
+    hold(&f, w, at(2_100));
+    let (_, good) = run(&f, ONE_JOB, at(2_200));
+    hold(&f, w, at(2_300));
+    let (_, offered) = run(&f, ONE_JOB, at(2_400));
+    place(&f, w, f.pool, at(2_500)).unwrap();
+    damage(&f, bad_run);
+
+    let restart = at(2_300 + dispatch::DEFAULT_LEASE_MS + 1);
+    let settled = f
+        .store
+        .writer()
+        .write(move |tx| dispatch::reconcile_startup(tx, restart, None))
+        .expect("one unreadable run does not fail the start");
+    assert_eq!(
+        settled,
+        dispatch::Reconciled {
+            expired: 1,
+            lapsed: 1,
+            orphaned: 0,
+            failed: 1,
+            error: Some("corrupt"),
+        }
+    );
+    assert_eq!(state(&f, good[0]), JobState::Terminal(Outcome::InfraFailed));
+    assert_eq!(state(&f, offered[0]), JobState::Queued);
+    assert_eq!(
+        state(&f, bad[0]),
+        JobState::Leased,
+        "the attempt that could not be settled is left as it was"
+    );
+}
+
+#[test]
+fn a_damaged_run_does_not_hold_the_queue_timeout_of_the_others() {
+    let f = fixture();
+    let (bad_run, bad) = run(&f, NEEDS, at(2_000));
+    let (_, good) = run(&f, NEEDS, at(2_001));
+    damage(&f, bad_run);
+    let late = at(2_001 + dispatch::QUEUE_TIMEOUT_MS);
+    let swept = f
+        .store
+        .writer()
+        .write(move |tx| dispatch::sweep_queue_timeouts(tx, late))
+        .unwrap();
+    assert_eq!((swept.done, swept.failed), (1, 1));
+    assert_eq!(swept.error.map(|e| e.kind()), Some("corrupt"));
+    assert_eq!(state(&f, good[0]), JobState::Terminal(Outcome::TimedOut));
+    assert_eq!(state(&f, good[1]), JobState::Terminal(Outcome::Skipped));
+    assert_eq!(
+        state(&f, bad[0]),
+        JobState::Queued,
+        "a job whose dependents cannot be decided is not half ended"
+    );
+}
+
+#[test]
+fn a_damaged_run_does_not_hold_the_other_attempts_of_a_revoked_worker() {
+    let f = fixture();
+    let w = worker(&f, f.pool, ROOMY);
+    let (bad_run, bad) = run(&f, ONE_JOB, at(2_000));
+    hold(&f, w, at(2_100));
+    let (_, good) = run(&f, ONE_JOB, at(2_200));
+    hold(&f, w, at(2_300));
+    damage(&f, bad_run);
+    let swept = f
+        .store
+        .writer()
+        .write(move |tx| {
+            workers::revoke(tx, Authority::HostLocal, w, at(2_400))?;
+            dispatch::reconcile_revoked(tx, at(2_500), None)
+        })
+        .unwrap();
+    assert_eq!((swept.done, swept.failed), (1, 1));
+    assert_eq!(state(&f, good[0]), JobState::Terminal(Outcome::InfraFailed));
+    assert_eq!(state(&f, bad[0]), JobState::Leased);
 }

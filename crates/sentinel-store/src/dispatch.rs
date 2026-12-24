@@ -22,6 +22,7 @@ use crate::{
     jobs,
     logs::LogStore,
     runs::{self, ResolvedImage},
+    sweep::{self, Swept},
 };
 
 /// Workers time their own lease from their heartbeat, never by comparing wall clocks.
@@ -31,7 +32,6 @@ pub const MAX_HELD_ATTEMPTS: usize = MAX_LIST_ITEMS;
 pub const QUEUE_TIMEOUT_MS: i64 = 6 * 60 * 60 * 1000;
 pub const EXECUTION_GRACE_MS: i64 = 10 * 60 * 1000;
 const SWEEP_BATCH: usize = 256;
-const SWEEP_LIMIT: usize = 256;
 
 pub const LARGE_JOB_CPU: i64 = 8_000;
 pub const PR_RESERVE_DIVISOR: i64 = 4;
@@ -1399,7 +1399,7 @@ pub fn reconcile_revoked(
     tx: &Transaction<'_>,
     now: UnixMillis,
     logs: Option<&LogStore>,
-) -> Result<usize> {
+) -> Result<Swept> {
     let held: Vec<([u8; 16], bool)> = tx
         .prepare_cached(
             "SELECT a.id, a.acked_ms IS NOT NULL FROM workers w
@@ -1409,16 +1409,15 @@ pub fn reconcile_revoked(
         )?
         .query_map([SWEEP_BATCH as i64], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<std::result::Result<_, _>>()?;
-    let settled = held.len();
-    for (attempt, acked) in held {
+    sweep::each(tx, held, |(attempt, acked)| {
         let attempt = AttemptId::from_bytes(attempt).map_err(|_| Error::Corrupt("attempt_id"))?;
         if acked {
             finish(tx, attempt, Actor::Reconciler, Event::Reconciled, now, logs)?;
         } else {
             lapse(tx, attempt, now)?;
         }
-    }
-    Ok(settled)
+        Ok(true)
+    })
 }
 
 pub fn acknowledge(
@@ -1569,13 +1568,12 @@ pub fn unacknowledged(conn: &Connection, now: UnixMillis) -> Result<Vec<AttemptI
     let before = UnixMillis(now.0.saturating_sub(OFFER_ACK_MS));
     let mut stmt = conn.prepare_cached(
         "SELECT id FROM attempts WHERE acked_ms IS NULL AND released_ms IS NULL
-         AND offered_ms <= ?1 ORDER BY offered_ms LIMIT ?2",
+         AND offered_ms <= ?1 ORDER BY offered_ms",
     )?;
-    let rows = stmt.query_map(params![before.0, SWEEP_LIMIT as i64], |r| {
-        r.get::<_, [u8; 16]>(0)
-    })?;
-    rows.map(|row| AttemptId::from_bytes(row?).map_err(|_| Error::Corrupt("attempt_id")))
-        .collect()
+    let rows = stmt.query([before.0])?;
+    sweep::decoded(rows, SWEEP_BATCH, "attempts", |r| {
+        AttemptId::from_bytes(r.get(0)?).map_err(|_| Error::Corrupt("attempt_id"))
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1923,36 +1921,27 @@ pub fn expired_scoped(
     conn: &Connection,
     now: UnixMillis,
 ) -> Result<Vec<(AttemptId, RunId, JobId)>> {
-    let decode = |r: &rusqlite::Row<'_>| -> rusqlite::Result<([u8; 16], [u8; 16], [u8; 16])> {
-        Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-    };
-    let typed = |(a, r, j): ([u8; 16], [u8; 16], [u8; 16])| -> Result<(AttemptId, RunId, JobId)> {
+    let decode = |r: &rusqlite::Row<'_>| -> Result<(AttemptId, RunId, JobId)> {
         Ok((
-            AttemptId::from_bytes(a).map_err(|_| Error::Corrupt("attempt_id"))?,
-            RunId::from_bytes(r).map_err(|_| Error::Corrupt("run_id"))?,
-            JobId::from_bytes(j).map_err(|_| Error::Corrupt("job_id"))?,
+            AttemptId::from_bytes(r.get(0)?).map_err(|_| Error::Corrupt("attempt_id"))?,
+            RunId::from_bytes(r.get(1)?).map_err(|_| Error::Corrupt("run_id"))?,
+            JobId::from_bytes(r.get(2)?).map_err(|_| Error::Corrupt("job_id"))?,
         ))
     };
     let mut stmt = conn.prepare_cached(
         "SELECT a.id, j.run_id, j.id FROM attempts a JOIN jobs j ON j.id = a.job_id
          WHERE a.released_ms IS NULL AND a.acked_ms IS NOT NULL AND a.lease_until_ms < ?1
-         ORDER BY a.lease_until_ms LIMIT ?2",
+         ORDER BY a.lease_until_ms",
     )?;
-    let mut out = Vec::new();
-    for row in stmt.query_map(params![now.0, SWEEP_BATCH as i64], decode)? {
-        out.push(typed(row?)?);
-    }
+    let rows = stmt.query([now.0])?;
+    let mut out = sweep::decoded(rows, SWEEP_BATCH, "attempts", decode)?;
     let mut overrun = conn.prepare_cached(
         "SELECT a.id, j.run_id, j.id FROM attempts a JOIN jobs j ON j.id = a.job_id
          WHERE a.released_ms IS NULL AND a.acked_ms IS NOT NULL
-           AND a.acked_ms + j.timeout_ms + ?2 < ?1
-         LIMIT ?3",
+           AND a.acked_ms + j.timeout_ms + ?2 < ?1",
     )?;
-    for row in overrun.query_map(
-        params![now.0, EXECUTION_GRACE_MS, SWEEP_BATCH as i64],
-        decode,
-    )? {
-        let row = typed(row?)?;
+    let rows = overrun.query(params![now.0, EXECUTION_GRACE_MS])?;
+    for row in sweep::decoded(rows, SWEEP_BATCH, "attempts", decode)? {
         if !out.iter().any(|(a, _, _)| *a == row.0) {
             out.push(row);
         }
@@ -1968,17 +1957,7 @@ pub fn expire(
     now: UnixMillis,
     logs: Option<&LogStore>,
 ) -> Result<JobState> {
-    let due: bool = tx
-        .prepare_cached(
-            "SELECT EXISTS(SELECT 1 FROM attempts a JOIN jobs j ON j.id = a.job_id
-             WHERE a.id = ?1 AND a.released_ms IS NULL AND a.acked_ms IS NOT NULL
-               AND (a.lease_until_ms < ?2 OR a.acked_ms + j.timeout_ms + ?3 < ?2))",
-        )?
-        .query_row(
-            params![attempt.as_bytes(), now.0, EXECUTION_GRACE_MS],
-            |r| r.get(0),
-        )?;
-    if !due {
+    if !lease_over(tx, attempt, now)? {
         return Err(Error::Conflict);
     }
     finish(
@@ -1991,38 +1970,17 @@ pub fn expire(
     )
 }
 
-fn isolated<T>(tx: &Transaction<'_>, f: impl FnOnce() -> Result<T>) -> Result<T> {
-    tx.execute_batch("SAVEPOINT one")?;
-    match f() {
-        Ok(value) => {
-            tx.execute_batch("RELEASE one")?;
-            Ok(value)
-        }
-        Err(e) => {
-            tx.execute_batch("ROLLBACK TO one; RELEASE one")?;
-            Err(e)
-        }
-    }
-}
-
-#[derive(Debug, Default)]
-pub struct Swept {
-    pub done: usize,
-    pub failed: usize,
-    pub error: Option<Error>,
-}
-
-impl Swept {
-    fn record<T>(&mut self, outcome: Result<T>) {
-        match outcome {
-            Ok(_) => self.done += 1,
-            Err(Error::Conflict | Error::NotFound) => {}
-            Err(e) => {
-                self.failed += 1;
-                self.error.get_or_insert(e);
-            }
-        }
-    }
+fn lease_over(conn: &Connection, attempt: AttemptId, now: UnixMillis) -> Result<bool> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM attempts a JOIN jobs j ON j.id = a.job_id
+             WHERE a.id = ?1 AND a.released_ms IS NULL AND a.acked_ms IS NOT NULL
+               AND (a.lease_until_ms < ?2 OR a.acked_ms + j.timeout_ms + ?3 < ?2))",
+        )?
+        .query_row(
+            params![attempt.as_bytes(), now.0, EXECUTION_GRACE_MS],
+            |r| r.get(0),
+        )?)
 }
 
 pub fn expire_batch(
@@ -2030,17 +1988,24 @@ pub fn expire_batch(
     due: &[(AttemptId, bool)],
     now: UnixMillis,
 ) -> Result<Swept> {
-    let mut swept = Swept::default();
-    for &(attempt, ended) in due {
-        swept.record(isolated(tx, || {
-            let state = expire(tx, attempt, now, None)?;
-            if ended {
-                log_ended(tx, attempt)?;
-            }
-            Ok(state)
-        }));
-    }
-    Ok(swept)
+    sweep::each(tx, due, |&(attempt, ended)| {
+        // `due` was read before this transaction: an attempt renewed or finished since is no longer this pass's.
+        if !lease_over(tx, attempt, now)? {
+            return Ok(false);
+        }
+        finish(
+            tx,
+            attempt,
+            Actor::Controller,
+            Event::LeaseExpired,
+            now,
+            None,
+        )?;
+        if ended {
+            log_ended(tx, attempt)?;
+        }
+        Ok(true)
+    })
 }
 
 pub fn lapse_due(
@@ -2048,13 +2013,10 @@ pub fn lapse_due(
     now: UnixMillis,
     deferred: impl Fn(AttemptId) -> bool,
 ) -> Result<Swept> {
-    let mut swept = Swept::default();
-    for attempt in unacknowledged(tx, now)? {
-        if !deferred(attempt) {
-            swept.record(isolated(tx, || lapse(tx, attempt, now)));
-        }
-    }
-    Ok(swept)
+    let due = unacknowledged(tx, now)?;
+    sweep::each(tx, due.into_iter().filter(|a| !deferred(*a)), |attempt| {
+        lapse(tx, attempt, now).map(|()| true)
+    })
 }
 
 pub fn abandon(
@@ -2097,6 +2059,10 @@ pub struct Reconciled {
     pub expired: usize,
     pub lapsed: usize,
     pub orphaned: usize,
+    /// Attempts left held because settling them failed, and the kind of the first failure; the running
+    /// controller's own passes meet them again.
+    pub failed: usize,
+    pub error: Option<&'static str>,
 }
 
 pub fn reconcile_startup(
@@ -2104,20 +2070,23 @@ pub fn reconcile_startup(
     now: UnixMillis,
     logs: Option<&LogStore>,
 ) -> Result<Reconciled> {
-    let mut done = Reconciled::default();
-    for attempt in expired(tx, now)? {
-        expire(tx, attempt, now, logs)?;
-        done.expired += 1;
-    }
-    for attempt in unacknowledged(tx, now)? {
-        lapse(tx, attempt, now)?;
-        done.lapsed += 1;
-    }
-    done.orphaned = reconcile_revoked(tx, now, logs)?;
-    Ok(done)
+    let mut total = sweep::each(tx, expired(tx, now)?, |attempt| {
+        expire(tx, attempt, now, logs).map(|_| true)
+    })?;
+    let expired = total.done;
+    total.merge(lapse_due(tx, now, |_| false)?);
+    let lapsed = total.done - expired;
+    total.merge(reconcile_revoked(tx, now, logs)?);
+    Ok(Reconciled {
+        expired,
+        lapsed,
+        orphaned: total.done - expired - lapsed,
+        failed: total.failed,
+        error: total.error.as_ref().map(Error::kind),
+    })
 }
 
-pub fn sweep_queue_timeouts(tx: &Transaction<'_>, now: UnixMillis) -> Result<usize> {
+pub fn sweep_queue_timeouts(tx: &Transaction<'_>, now: UnixMillis) -> Result<Swept> {
     let cutoff = now.0.saturating_sub(QUEUE_TIMEOUT_MS);
     let rows: Vec<([u8; 16], [u8; 16])> = tx
         .prepare_cached(
@@ -2128,8 +2097,7 @@ pub fn sweep_queue_timeouts(tx: &Transaction<'_>, now: UnixMillis) -> Result<usi
             Ok((r.get(0)?, r.get(1)?))
         })?
         .collect::<std::result::Result<_, _>>()?;
-    let mut count = 0;
-    for (tenant, job) in rows {
+    sweep::each(tx, rows, |(tenant, job)| {
         let tenant = TenantId::from_bytes(tenant).map_err(|_| Error::Corrupt("tenant_id"))?;
         let job = JobId::from_bytes(job).map_err(|_| Error::Corrupt("job_id"))?;
         jobs::transition(
@@ -2141,9 +2109,8 @@ pub fn sweep_queue_timeouts(tx: &Transaction<'_>, now: UnixMillis) -> Result<usi
             now,
         )?;
         release_after(tx, tenant, job, now)?;
-        count += 1;
-    }
-    Ok(count)
+        Ok(true)
+    })
 }
 
 /// Releases a job's run once the job itself has ended, for the sweeps that end a waiting job directly.

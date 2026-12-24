@@ -1,10 +1,10 @@
 //! The cursor advances in the same transaction as its delivery, so a crash never skips or replays a change.
 
-use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 use sentinel_core::{DeliveryId, RepoId, TenantId, UnixMillis, UserId};
 use sentinel_protocol::source::{self, ref_matches, valid_ref_pattern};
 
-use crate::{Error, Result, intake, registration::Authority, sources};
+use crate::{Error, Result, intake, registration::Authority, sources, sweep};
 
 pub const PROVIDER: &str = "poll";
 pub const MIN_INTERVAL_MS: i64 = 10_000;
@@ -135,67 +135,38 @@ pub fn drop_config(tx: &Transaction, repo: RepoId) -> Result<()> {
 
 pub fn due(conn: &Connection, now: UnixMillis, limit: u16) -> Result<Vec<Config>> {
     let mut q = conn.prepare_cached(
-        "SELECT repo_id,tenant_id,interval_ms,refs,next_poll_ms,failures,last_error,baseline_ms FROM poll_configs WHERE next_poll_ms<=?1 ORDER BY next_poll_ms LIMIT ?2",
+        "SELECT repo_id,tenant_id,interval_ms,refs,next_poll_ms,failures,last_error,baseline_ms FROM poll_configs WHERE next_poll_ms<=?1 ORDER BY next_poll_ms",
     )?;
-    let rows = q
-        .query_map(params![now.0, limit], |r| {
-            Ok((
-                r.get::<_, [u8; 16]>(0)?,
-                r.get::<_, [u8; 16]>(1)?,
-                r.get::<_, i64>(2)?,
-                r.get::<_, String>(3)?,
-                r.get::<_, i64>(4)?,
-                r.get::<_, i64>(5)?,
-                r.get::<_, Option<String>>(6)?,
-                r.get::<_, Option<i64>>(7)?,
-            ))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    rows.iter().map(config_row).collect()
+    sweep::decoded(
+        q.query([now.0])?,
+        usize::from(limit),
+        "poll_configs",
+        config,
+    )
 }
 
 pub fn of_repo(conn: &Connection, repo: RepoId) -> Result<Option<Config>> {
-    let row: Option<ConfigRow> = conn
-        .prepare_cached(
-            "SELECT repo_id,tenant_id,interval_ms,refs,next_poll_ms,failures,last_error,baseline_ms FROM poll_configs WHERE repo_id=?1",
-        )?
-        .query_row([repo.as_bytes()], |r| {
-            Ok((
-                r.get::<_, [u8; 16]>(0)?,
-                r.get::<_, [u8; 16]>(1)?,
-                r.get::<_, i64>(2)?,
-                r.get::<_, String>(3)?,
-                r.get::<_, i64>(4)?,
-                r.get::<_, i64>(5)?,
-                r.get::<_, Option<String>>(6)?,
-                r.get::<_, Option<i64>>(7)?,
-            ))
-        })
-        .optional()?;
-    row.map(|r| config_row(&r)).transpose()
+    let mut q = conn.prepare_cached(
+        "SELECT repo_id,tenant_id,interval_ms,refs,next_poll_ms,failures,last_error,baseline_ms FROM poll_configs WHERE repo_id=?1",
+    )?;
+    let mut rows = q.query([repo.as_bytes()])?;
+    rows.next()?.map(config).transpose()
 }
 
-type ConfigRow = (
-    [u8; 16],
-    [u8; 16],
-    i64,
-    String,
-    i64,
-    i64,
-    Option<String>,
-    Option<i64>,
-);
-
-fn config_row(row: &ConfigRow) -> Result<Config> {
+fn config(row: &Row<'_>) -> Result<Config> {
+    let refs = row
+        .get_ref(3)?
+        .as_str()
+        .map_err(|_| Error::Corrupt("poll refs"))?;
     Ok(Config {
-        repo: RepoId::from_bytes(row.0).map_err(|_| Error::Corrupt("poll repo"))?,
-        tenant: TenantId::from_bytes(row.1).map_err(|_| Error::Corrupt("poll tenant"))?,
-        interval_ms: row.2,
-        refs: serde_json::from_str(&row.3).map_err(|_| Error::Corrupt("poll refs"))?,
-        next_poll_ms: row.4,
-        failures: row.5,
-        last_error: row.6.clone(),
-        baselined: row.7.is_some(),
+        repo: RepoId::from_bytes(row.get(0)?).map_err(|_| Error::Corrupt("poll repo"))?,
+        tenant: TenantId::from_bytes(row.get(1)?).map_err(|_| Error::Corrupt("poll tenant"))?,
+        interval_ms: row.get(2)?,
+        refs: serde_json::from_str(refs).map_err(|_| Error::Corrupt("poll refs"))?,
+        next_poll_ms: row.get(4)?,
+        failures: row.get(5)?,
+        last_error: row.get(6)?,
+        baselined: row.get::<_, Option<i64>>(7)?.is_some(),
     })
 }
 

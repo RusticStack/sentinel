@@ -12,7 +12,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use sentinel_core::{RepoId, UnixMillis};
@@ -71,6 +71,7 @@ impl Lane {
                 .name("sentinel-schedule".into())
                 .spawn(move || {
                     let mut failures: u32 = 0;
+                    let mut reported: Option<Instant> = None;
                     while !stop.load(Ordering::Acquire) {
                         // A schedule is wall-clock work: its occurrences are UTC instants, not offsets
                         // from a process that started at an arbitrary moment.
@@ -80,12 +81,22 @@ impl Lane {
                             .writer()
                             .write(move |tx| schedule::claim(tx, now, batch))
                         {
-                            Ok(claims) if claims.is_empty() => {
+                            Ok((claims, swept)) => {
                                 failures = 0;
-                                thread::sleep(config.idle);
-                            }
-                            Ok(claims) => {
-                                failures = 0;
+                                let idle = claims.is_empty();
+                                // A schedule that cannot be claimed stays due, so every pass meets it: the others
+                                // keep their cadence and only the notice is spaced out.
+                                if let Some(e) = &swept.error
+                                    && reported.is_none_or(|at| at.elapsed() >= config.max_backoff)
+                                {
+                                    reported = Some(Instant::now());
+                                    notice(&Notice {
+                                        repo: None,
+                                        at_ms: 0,
+                                        outcome: "claim_failed".into(),
+                                        error: Some(e.to_string()),
+                                    });
+                                }
                                 for claim in claims {
                                     match resolver.resolve_scheduled(&claim, UnixMillis::now()) {
                                         Ok(outcome) => notice(&Notice {
@@ -110,6 +121,9 @@ impl Lane {
                                             error: Some(e.to_string()),
                                         }),
                                     }
+                                }
+                                if idle {
+                                    thread::sleep(config.idle);
                                 }
                             }
                             Err(e) => {

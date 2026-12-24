@@ -192,6 +192,7 @@ fn claim(f: &Fixture, now: i64) -> Vec<Claim> {
         .writer()
         .write(move |tx| schedule::claim(tx, UnixMillis(now), schedule::MAX_PER_PASS))
         .unwrap()
+        .0
 }
 
 fn resolver(f: &Fixture, fetch: Arc<Pipelines>, lister: Arc<Tips>) -> Resolver {

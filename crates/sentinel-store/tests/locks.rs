@@ -405,6 +405,7 @@ fn a_job_waits_no_longer_than_the_bound_it_declared_and_names_the_resource() {
             .writer()
             .write(move |tx| locks::sweep_waits(tx, at))
             .unwrap()
+            .done
     };
     assert_eq!(
         sweep(UnixMillis(now.0 + 30_000)),
@@ -447,4 +448,36 @@ fn a_job_waits_no_longer_than_the_bound_it_declared_and_names_the_resource() {
     let (_, free) = run(&f, None, "[{name: db/other, wait: 1s}]");
     assert_eq!(sweep(UnixMillis(now.0 + 10 * HOUR_MS)), 0);
     assert_eq!(state(&f, free), JobState::Queued);
+}
+
+#[test]
+fn a_job_waiting_on_two_held_resources_ends_once_and_holds_no_other_jobs_bound() {
+    let f = fixture();
+    let now = UnixMillis::now();
+    run(&f, None, "[\"db/staging\"]");
+    run(&f, None, "[\"gpu/rig-1\"]");
+    place(&f, now, HOUR_MS).expect("the first resource is taken");
+    place(&f, now, HOUR_MS).expect("the second resource is taken");
+    let (both_run, both) = run(
+        &f,
+        None,
+        "[{name: gpu/rig-1, wait: 60s}, {name: db/staging, wait: 60s}]",
+    );
+    let (_, one) = run(&f, None, "[{name: gpu/rig-1, wait: 60s}]");
+
+    let late = UnixMillis(now.0 + 120_000);
+    let swept = f
+        .store
+        .writer()
+        .write(move |tx| locks::sweep_waits(tx, late))
+        .expect("two overdue names on one job are one timeout");
+    assert_eq!((swept.done, swept.failed), (2, 0));
+    assert_eq!(state(&f, both), JobState::Terminal(Outcome::TimedOut));
+    assert_eq!(state(&f, one), JobState::Terminal(Outcome::TimedOut));
+    let tenant = f.tenant;
+    let view = f
+        .store
+        .read(move |c| status::run(c, tenant, both_run))
+        .unwrap();
+    assert_eq!(view.jobs[0].lock_wait.as_deref(), Some("db/staging"));
 }

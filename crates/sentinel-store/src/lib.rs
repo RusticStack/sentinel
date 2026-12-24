@@ -52,6 +52,7 @@ pub mod sources;
 pub mod sources_forge;
 pub mod space;
 pub mod status;
+pub mod sweep;
 pub mod switch;
 pub mod tenancy;
 pub mod tokens;
