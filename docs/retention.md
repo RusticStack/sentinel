@@ -190,6 +190,7 @@ A worker's images live in its shared rootless store and one private store per te
 
 - only images no container uses (`podman images` reports the count; removal is never forced, so podman itself refuses one in use — `tests/podman.rs::an_image_a_container_holds_is_never_reclaimed` proves it against the real runtime);
 - never a digest pulled for use in the last ten minutes (an attempt pulls, then creates its container) or one being pulled;
+- never the image the worker's runners start from (`[runner] image`), which a runner does not pull again;
 - at most 16 per store per pass.
 
 The size is podman's per-image figure; layers shared between images count for each, so a store's sum errs high and it is trimmed early rather than late.

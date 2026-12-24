@@ -325,6 +325,20 @@ pub fn list_images(store: &Store) -> Result<Vec<StoredImage>> {
     Ok(parse_images(&output.stdout))
 }
 
+/// The id of the image `reference` names in `store`, as [`list_images`] lists it.
+pub fn image_id(store: &Store, reference: &str) -> Option<String> {
+    let mut cmd = podman_in(store);
+    cmd.args(["image", "inspect", "--format", "{{.Id}}", "--", reference]);
+    let output = process::run(
+        cmd,
+        deadline(Duration::from_secs(30)),
+        "podman image inspect",
+    )
+    .ok()
+    .filter(process::Output::success)?;
+    Some(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+}
+
 fn parse_images(stdout: &[u8]) -> Vec<StoredImage> {
     String::from_utf8_lossy(stdout)
         .lines()

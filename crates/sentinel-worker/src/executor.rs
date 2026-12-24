@@ -1417,12 +1417,27 @@ impl Inner {
         let guest_total: u64 = guests.iter().map(|g| g.bytes).sum();
         let podman_budget = budget.saturating_sub(guest_total);
         let mut podman_left = 0u64;
+        // The runner image stays: in the store its containers start from, or as the disk its guests boot from.
+        let runner = self
+            .runner_policy
+            .get()
+            .and_then(|policy| Some((policy.sandbox, policy.image.as_ref()?.as_str())));
         for store in podman::Store::all(&self.root) {
             let Ok(images) = podman::list_images(&store) else {
                 continue;
             };
             let mut left: u64 = images.iter().map(|i| i.bytes).sum();
-            for id in self.images.reclaimable(&images, podman_budget) {
+            for id in self
+                .images
+                .reclaimable(&images, podman_budget, || match runner {
+                    Some((crate::runner::Sandbox::Container, image))
+                        if store == podman::Store::Shared =>
+                    {
+                        podman::image_id(&store, image)
+                    }
+                    _ => None,
+                })
+            {
                 if podman::remove_image(&store, &id) {
                     removed += 1;
                     left = left
@@ -1432,7 +1447,11 @@ impl Inner {
             podman_left = podman_left.max(left);
         }
         let over = crate::images::guest_overage(guest_total, podman_left, budget);
-        for key in self.images.reclaimable_guests(&guests, over) {
+        let pinned = runner
+            .filter(|(sandbox, _)| *sandbox == crate::runner::Sandbox::Microvm)
+            .and_then(|(_, image)| image.split_once('@'))
+            .map(|(_, digest)| digest);
+        for key in self.images.reclaimable_guests(&guests, over, pinned) {
             removed += usize::from(crate::microvm::remove_guest_image(&self.root, &key));
         }
         crate::microvm::sweep_guest_orphans(&self.root);
