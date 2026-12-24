@@ -487,8 +487,8 @@ pub(crate) fn reset_terminal_job(
         return Err(Error::InvalidInput("terminal job reset"));
     }
     let changed = tx.execute(
-        "UPDATE jobs SET state_code = ?1, failure_class = NULL, lock_wait = NULL, queued_ms = ?2,
-            leased_ms = NULL, preparing_ms = NULL, running_ms = NULL, finalizing_ms = NULL,
+        "UPDATE jobs SET state_code = ?1, failure_class = NULL, lock_wait = NULL, outputs = NULL,
+            queued_ms = ?2, leased_ms = NULL, preparing_ms = NULL, running_ms = NULL, finalizing_ms = NULL,
             terminal_ms = NULL, cancel_requested = ?3
          WHERE id = ?4 AND tenant_id = ?5 AND state_code = ?6 AND fence = ?7
            AND cancel_requested = ?8",

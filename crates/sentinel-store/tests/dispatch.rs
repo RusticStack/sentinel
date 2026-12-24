@@ -1907,3 +1907,95 @@ fn a_damaged_run_does_not_hold_the_other_attempts_of_a_revoked_worker() {
     assert_eq!(state(&f, good[0]), JobState::Terminal(Outcome::InfraFailed));
     assert_eq!(state(&f, bad[0]), JobState::Leased);
 }
+
+#[test]
+fn a_rerun_that_writes_no_output_does_not_serve_the_earlier_attempts() {
+    let f = fixture();
+    let w = worker(&f, f.pool, ROOMY);
+    let (_, ids) = run(
+        &f,
+        "schema: 1
+on: [push]
+jobs:
+  build:
+    image: alpine:3
+    steps: [{ id: version, run: 'true', outputs: [version] }]
+    outputs: [version]
+  deploy:
+    image: alpine:3
+    needs: [build]
+    steps: [{ id: s, run: 'true' }]
+",
+        at(2_000),
+    );
+    let (tenant, build) = (f.tenant, ids[0]);
+    let pass = |now: i64, outputs: Vec<(String, String)>| {
+        let offer = hold(&f, w, at(now));
+        assert_eq!(offer.job, build);
+        let (attempt, fence) = (offer.attempt, offer.fence);
+        let summary = AttemptSummary {
+            outputs,
+            ..AttemptSummary::default()
+        }
+        .encode()
+        .unwrap();
+        f.store
+            .writer()
+            .write(move |tx| {
+                for event in [Event::StepsStarted, Event::FinalizationStarted] {
+                    dispatch::report(tx, w, attempt, fence, event, None, at(now + 1), None)?;
+                }
+                dispatch::report(
+                    tx,
+                    w,
+                    attempt,
+                    fence,
+                    Event::Passed,
+                    Some(&summary),
+                    at(now + 2),
+                    None,
+                )
+            })
+            .unwrap();
+    };
+    let published = || {
+        f.store
+            .read(|c| sentinel_store::outputs::of_job(c, tenant, build))
+            .unwrap()
+    };
+    let wrote = vec![("version".to_owned(), "1.4.0".to_owned())];
+    pass(2_100, wrote.clone());
+    assert_eq!(published(), wrote);
+
+    f.store
+        .writer()
+        .write(move |tx| runs::rerun_job(tx, tenant, build, at(3_000)))
+        .unwrap();
+    assert!(
+        published().is_empty(),
+        "a job that is to run again has published nothing yet"
+    );
+    // The dependent became ready behind the first pass and would be placed first: it waits for the rerun here.
+    let deploy = ids[1];
+    f.store
+        .writer()
+        .write(move |tx| {
+            tx.execute(
+                "UPDATE jobs SET created_seq = 99, queued_ms = 9000 WHERE id = ?1",
+                [deploy.as_bytes()],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    pass(3_100, Vec::new());
+    assert!(published().is_empty(), "the second attempt wrote no output");
+    let context = {
+        let offer = hold(&f, w, at(9_100));
+        assert_eq!(offer.job, deploy);
+        f.store
+            .read(|c| dispatch::job_context(c, w, offer.attempt))
+            .unwrap()
+    };
+    assert_eq!(context.needs, vec![("build".to_owned(), Outcome::Passed)]);
+    assert!(context.outputs.is_empty(), "{:?}", context.outputs);
+}
