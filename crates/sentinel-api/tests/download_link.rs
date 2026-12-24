@@ -547,11 +547,14 @@ fn another_tenants_member_is_refused_at_the_same_shape_as_a_forged_token() {
 fn expiry_is_exclusive_and_a_token_past_it_is_refused_like_a_forgery() {
     let d = deployment();
     let published = publish(&d, "logs", &bodies(), 7 * DAY_MS);
+    let (url, _) = minted(&d, &published, json!({ "expires_secs": 3_600 }));
+    assert_eq!(fetch(&url).status, 200, "valid before its expiry");
     let (url, expires) = minted(&d, &published, json!({ "expires_secs": 1 }));
     assert!(expires <= UnixMillis::now().0 + 1_000);
-    assert_eq!(fetch(&url).status, 200, "valid before its expiry");
     let forged = refusal(&format!("{}/dl/forged-token", d.base));
-    std::thread::sleep(Duration::from_millis(1_100));
+    while UnixMillis::now().0 < expires {
+        std::thread::sleep(Duration::from_millis(50));
+    }
     let expired = refusal(&url);
     assert_eq!(expired, forged);
 
@@ -582,10 +585,21 @@ fn a_token_naming_an_artifact_past_its_retention_is_refused() {
     let (status, answer) = mint(&d, &retired, json!({ "format": "tar" }), Some(&d.token));
     assert_eq!(status, 404, "{answer}");
 
-    let short = publish(&d, "short", &bodies(), 300);
+    let short = publish(&d, "short", &bodies(), 7 * DAY_MS);
     let (url, _) = minted(&d, &short, json!({ "format": "tar" }));
     assert_eq!(fetch(&url).status, 200);
-    std::thread::sleep(Duration::from_millis(400));
+    let artifact = short.artifact;
+    d.store
+        .writer()
+        .write(move |tx| {
+            let aged = tx.execute(
+                "UPDATE artifacts SET retain_until_ms = ?1 WHERE id = ?2",
+                (UnixMillis::now().0, artifact.as_bytes().as_slice()),
+            )?;
+            assert_eq!(aged, 1);
+            Ok(())
+        })
+        .unwrap();
     let forged = refusal(&format!("{}/dl/forged-token", d.base));
     assert_eq!(refusal(&url), forged);
 }
