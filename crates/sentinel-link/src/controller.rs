@@ -430,11 +430,75 @@ impl InFlight {
 
 type Publication = Arc<Mutex<InFlight>>;
 
-#[derive(Default)]
-struct ArtifactState {
-    in_flight: HashMap<AttemptId, Publication>,
-    runs: HashMap<RunId, u64>,
+/// The publications in flight, and what they hold of each run's artifact budget. The lock never leaves this
+/// module: settling a publication takes it, so a caller that could keep the guard could deadlock on itself.
+mod publications {
+    use std::{
+        collections::{HashMap, hash_map::Entry},
+        sync::{Mutex, MutexGuard},
+    };
+
+    use sentinel_core::{AttemptId, RunId};
+
+    use super::Publication;
+
+    #[derive(Default)]
+    struct State {
+        in_flight: HashMap<AttemptId, Publication>,
+        runs: HashMap<RunId, u64>,
+    }
+
+    #[derive(Default)]
+    pub(super) struct Publications(Mutex<State>);
+
+    impl Publications {
+        fn state(&self) -> MutexGuard<'_, State> {
+            self.0.lock().unwrap_or_else(|p| p.into_inner())
+        }
+
+        pub(super) fn get(&self, attempt: AttemptId) -> Option<Publication> {
+            self.state().in_flight.get(&attempt).cloned()
+        }
+
+        pub(super) fn open(&self, attempt: AttemptId, publication: Publication) {
+            self.state().in_flight.insert(attempt, publication);
+        }
+
+        /// What the publications in flight hold of the run's budget.
+        pub(super) fn charged(&self, run: RunId) -> u64 {
+            self.state().runs.get(&run).copied().unwrap_or(0)
+        }
+
+        /// Charges `bytes` to the run unless they would take it past `limit`, `committed` included.
+        pub(super) fn charge(&self, run: RunId, bytes: u64, committed: u64, limit: u64) -> bool {
+            let mut state = self.state();
+            let held = state
+                .runs
+                .get(&run)
+                .copied()
+                .unwrap_or(0)
+                .saturating_add(bytes);
+            let fits = committed.saturating_add(held) <= limit;
+            if fits && bytes > 0 {
+                state.runs.insert(run, held);
+            }
+            fits
+        }
+
+        pub(super) fn close(&self, attempt: AttemptId, run: RunId, charged: u64) {
+            let mut state = self.state();
+            state.in_flight.remove(&attempt);
+            if let Entry::Occupied(mut held) = state.runs.entry(run) {
+                *held.get_mut() = held.get().saturating_sub(charged);
+                if *held.get() == 0 {
+                    held.remove();
+                }
+            }
+        }
+    }
 }
+
+use publications::Publications;
 
 /// One runner-mode artifact streaming from a sandbox: the boundary its lease named, its name, the body's
 /// declared length and digest, and the stage it is being written into. One per lease at a time, because one
@@ -548,7 +612,7 @@ struct Inner {
     store: Arc<Store>,
     logs: Arc<LogStore>,
     objects: Arc<Objects>,
-    artifacts: Mutex<ArtifactState>,
+    publications: Publications,
     /// What each runner lease is publishing right now: a sandbox's sealed artifact, streaming into the
     /// tenant's object store under the GitHub job its lease took.
     runner_artifacts: Mutex<HashMap<RunnerLeaseId, RunnerPublication>>,
@@ -2607,32 +2671,19 @@ impl Inner {
         });
     }
 
-    fn publication(&self, attempt: AttemptId) -> Option<Publication> {
-        self.artifacts
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .in_flight
-            .get(&attempt)
-            .cloned()
-    }
-
     fn settle(&self, attempt: AttemptId, f: &mut InFlight) {
         if f.settled {
             return;
         }
         f.settled = true;
-        let mut state = self.artifacts.lock().unwrap_or_else(|p| p.into_inner());
-        state.in_flight.remove(&attempt);
-        if let Some(r) = state.runs.get_mut(&f.run) {
-            *r = r.saturating_sub(f.accounted);
-        }
+        self.publications.close(attempt, f.run, f.accounted);
     }
 
     /// An attempt that ends or lapses takes its in-flight publication with it. A worker that dies mid-upload never
     /// sends the `ArtifactEnd` that would have settled it, so the staging file, its space charge and the run budget
     /// it held have to go with the attempt: they are nobody's artifact once it is over.
     fn cancel_publication(&self, attempt: AttemptId) {
-        let Some(publication) = self.publication(attempt) else {
+        let Some(publication) = self.publications.get(attempt) else {
             return;
         };
         let mut guard = publication.lock().unwrap_or_else(|p| p.into_inner());
@@ -3518,18 +3569,16 @@ impl SessionHandler for Inner {
         let Some(decl) = declared else {
             return Verdict(ArtifactCode::NotDeclared);
         };
-        let mut state = self.artifacts.lock().unwrap_or_else(|p| p.into_inner());
-        if state.in_flight.contains_key(&attempt) {
+        if self.publications.get(attempt).is_some() {
             return Verdict(ArtifactCode::Invalid);
         }
-        if committed.saturating_add(*state.runs.get(&run).unwrap_or(&0))
-            >= deployment.run_artifact_bytes
+        if committed.saturating_add(self.publications.charged(run)) >= deployment.run_artifact_bytes
             || repo_full
             || self.objects.admission().is_some_and(|a| !a.is_open())
         {
             return Verdict(ArtifactCode::TooLarge);
         }
-        state.in_flight.insert(
+        self.publications.open(
             attempt,
             Arc::new(Mutex::new(InFlight {
                 tenant,
@@ -3561,7 +3610,7 @@ impl SessionHandler for Inner {
         last: bool,
     ) -> session::ArtifactOfferReply {
         use session::ArtifactOfferReply::{Held, Verdict};
-        let Some(publication) = self.publication(attempt) else {
+        let Some(publication) = self.publications.get(attempt) else {
             return Verdict(ArtifactCode::Stale);
         };
         let mut guard = publication.lock().unwrap_or_else(|p| p.into_inner());
@@ -3643,16 +3692,9 @@ impl SessionHandler for Inner {
             .store
             .read(|c| artifacts::run_bytes(c, f.tenant, run))
             .unwrap_or(u64::MAX);
-        {
-            let mut state = self.artifacts.lock().unwrap_or_else(|p| p.into_inner());
-            let held_for_run = state.runs.entry(run).or_default();
-            let total = committed
-                .saturating_add(*held_for_run)
-                .saturating_add(charged);
-            if total > self.objects.deployment().run_artifact_bytes {
-                return Verdict(self.artifact_fail(f, attempt, ArtifactCode::TooLarge));
-            }
-            *held_for_run += charged;
+        let limit = self.objects.deployment().run_artifact_bytes;
+        if !self.publications.charge(run, charged, committed, limit) {
+            return Verdict(self.artifact_fail(f, attempt, ArtifactCode::TooLarge));
         }
         f.accounted += charged;
         Held(std::mem::take(&mut f.held))
@@ -3666,7 +3708,7 @@ impl SessionHandler for Inner {
         len: u64,
         mode: u32,
     ) -> Option<ArtifactCode> {
-        let Some(publication) = self.publication(attempt) else {
+        let Some(publication) = self.publications.get(attempt) else {
             return Some(ArtifactCode::Stale);
         };
         let mut guard = publication.lock().unwrap_or_else(|p| p.into_inner());
@@ -3704,16 +3746,12 @@ impl SessionHandler for Inner {
                     .objects
                     .admission()
                     .is_none_or(|a| a.check(len).is_ok())
-                && {
-                    let mut state = self.artifacts.lock().unwrap_or_else(|p| p.into_inner());
-                    let charged = state.runs.entry(f.run).or_default();
-                    let fits = committed.saturating_add(*charged).saturating_add(len)
-                        <= self.objects.deployment().run_artifact_bytes;
-                    if fits {
-                        *charged += len;
-                    }
-                    fits
-                };
+                && self.publications.charge(
+                    f.run,
+                    len,
+                    committed,
+                    self.objects.deployment().run_artifact_bytes,
+                );
             if !fits {
                 return Some(self.artifact_fail(f, attempt, ArtifactCode::TooLarge));
             }
@@ -3758,7 +3796,7 @@ impl SessionHandler for Inner {
         seq: u32,
         bytes: &[u8],
     ) -> Option<ArtifactCode> {
-        let Some(publication) = self.publication(attempt) else {
+        let Some(publication) = self.publications.get(attempt) else {
             return Some(ArtifactCode::Stale);
         };
         let mut guard = publication.lock().unwrap_or_else(|p| p.into_inner());
@@ -3804,7 +3842,7 @@ impl SessionHandler for Inner {
     }
 
     fn artifact_end(&self, worker: WorkerId, attempt: AttemptId, name: &str) -> ArtifactCode {
-        let Some(publication) = self.publication(attempt) else {
+        let Some(publication) = self.publications.get(attempt) else {
             return ArtifactCode::Stale;
         };
         // Checked once, at the commit, rather than on every chunk: an upload may begin within its attempt's lease
@@ -3971,13 +4009,13 @@ impl SessionHandler for Inner {
         // A row is a row: an attempt released since its publication began records neither an absent nor a failed
         // artifact, and what it staged is discarded.
         if !self.holds(worker, attempt) {
-            if let Some(publication) = self.publication(attempt) {
+            if let Some(publication) = self.publications.get(attempt) {
                 let mut guard = publication.lock().unwrap_or_else(|p| p.into_inner());
                 return self.artifact_fail(&mut guard, attempt, ArtifactCode::Stale);
             }
             return ArtifactCode::Stale;
         }
-        if let Some(publication) = self.publication(attempt) {
+        if let Some(publication) = self.publications.get(attempt) {
             let mut guard = publication.lock().unwrap_or_else(|p| p.into_inner());
             let f = &mut *guard;
             if !f.settled {
@@ -4943,7 +4981,7 @@ impl Controller {
             store,
             logs,
             objects,
-            artifacts: Mutex::new(ArtifactState::default()),
+            publications: Publications::default(),
             runner_artifacts: Mutex::new(HashMap::new()),
             storage: Mutex::new(None),
             remote_budget: AtomicU64::new(sentinel_cache::remote::STORE_BUDGET_BYTES),

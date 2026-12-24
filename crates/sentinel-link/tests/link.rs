@@ -206,6 +206,7 @@ struct Recorder {
     log_acks: Mutex<Vec<(AttemptId, u64)>>,
     log_refusals: Mutex<Vec<AttemptId>>,
     log_ends: Mutex<Vec<AttemptId>>,
+    artifact_held: Mutex<Vec<(AttemptId, String, Vec<u32>)>>,
     artifact_grants: Mutex<Vec<(AttemptId, String)>>,
     artifact_verdicts: Mutex<Vec<(AttemptId, String, session::ArtifactCode)>>,
 }
@@ -226,6 +227,7 @@ impl Recorder {
                 log_acks: Mutex::new(Vec::new()),
                 log_refusals: Mutex::new(Vec::new()),
                 log_ends: Mutex::new(Vec::new()),
+                artifact_held: Mutex::new(Vec::new()),
                 artifact_grants: Mutex::new(Vec::new()),
                 artifact_verdicts: Mutex::new(Vec::new()),
             }),
@@ -300,6 +302,12 @@ impl Executor for Recorder {
             .lock()
             .unwrap()
             .push((attempt, name.to_owned()));
+    }
+    fn artifact_held(&self, attempt: AttemptId, name: &str, held: &[u32]) {
+        self.artifact_held
+            .lock()
+            .unwrap()
+            .push((attempt, name.to_owned(), held.to_vec()));
     }
     fn artifact_verdict(&self, attempt: AttemptId, name: &str, code: session::ArtifactCode) {
         self.artifact_verdicts
@@ -1370,6 +1378,7 @@ fn artifact_publication_commits_and_refusals_are_terminal() {
 /// Everything a test needs to drive one attempt of `ARTIFACT_PIPELINE` by hand.
 struct Publication {
     process: WorkerProcess,
+    offers: mpsc::Receiver<(Offer, Instant)>,
     recorder: Arc<Recorder>,
     reporter: session::Reporter,
     attempt: AttemptId,
@@ -1380,6 +1389,10 @@ struct Publication {
 
 /// A connected worker holding the one attempt of `ARTIFACT_PIPELINE`.
 fn artifact_session(d: &Deployment) -> Publication {
+    artifact_session_at(d, 4)
+}
+
+fn artifact_session_at(d: &Deployment, protocol: u16) -> Publication {
     let secret = d.enrollment(60_000);
     let (recorder, offers) = Recorder::new();
     let id = WorkerId::new();
@@ -1389,7 +1402,7 @@ fn artifact_session(d: &Deployment) -> Publication {
         id,
         Some(secret),
         Arc::clone(&recorder),
-        4,
+        protocol,
     );
     process.wait_for("Connected", 1);
     let (run, _) = d.run(ARTIFACT_PIPELINE);
@@ -1402,8 +1415,12 @@ fn artifact_session(d: &Deployment) -> Publication {
             .any(|h| h.attempt == offer.attempt && h.acknowledged)
     });
     let reporter = recorder.reporter.lock().unwrap().clone().unwrap();
+    if protocol >= sentinel_protocol::negotiate::PROFILE_MIN.0 {
+        eventually("the bulk connection", || reporter.route().attached == 1);
+    }
     Publication {
         process,
+        offers,
         recorder,
         reporter,
         attempt: offer.attempt,
@@ -1523,6 +1540,62 @@ fn the_run_budget_refuses_a_file_that_would_pass_it_and_releases_what_it_held() 
         .unwrap();
     assert_eq!(usage.artifact_bytes, 8);
     process.stop().unwrap();
+}
+
+#[test]
+fn an_offer_past_the_run_budget_is_refused_and_the_controller_keeps_placing_work() {
+    let d = deployment();
+    d.objects.set_deployment(limits(8));
+    let p = artifact_session_at(&d, 12);
+    let offered = |path: &str, body: &[u8]| session::Offered {
+        path: path.into(),
+        len: body.len() as u64,
+        mode: 0o644,
+        digest: *blake3::hash(body).as_bytes(),
+    };
+
+    p.reporter.artifact_begin(p.attempt, "dist").unwrap();
+    eventually("grant", || granted(&p.recorder, p.attempt, "dist"));
+    p.reporter
+        .artifact_offer(
+            p.attempt,
+            "dist",
+            &[offered("out/a.txt", b"123456789")],
+            true,
+        )
+        .unwrap();
+    eventually("budget verdict", || {
+        verdict_seen(
+            &p.recorder,
+            p.attempt,
+            "dist",
+            session::ArtifactCode::TooLarge,
+        )
+    });
+
+    // The refused offer charged nothing: a whole budget's worth is still accepted.
+    p.reporter.artifact_begin(p.attempt, "cov").unwrap();
+    eventually("second grant", || granted(&p.recorder, p.attempt, "cov"));
+    p.reporter
+        .artifact_offer(
+            p.attempt,
+            "cov",
+            &[offered("coverage/c.txt", b"12345678")],
+            true,
+        )
+        .unwrap();
+    eventually("the offer's answer", || {
+        p.recorder
+            .artifact_held
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(attempt, name, held)| *attempt == p.attempt && name == "cov" && held.is_empty())
+    });
+    let (_, next) = d.run(ARTIFACT_PIPELINE);
+    let (offer, _) = p.offers.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert_eq!(offer.job, next[0], "placement goes on");
+    p.process.stop().unwrap();
 }
 
 #[test]
