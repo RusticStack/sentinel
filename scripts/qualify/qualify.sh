@@ -127,7 +127,7 @@ echo "qualifying $(git -C "$src" rev-parse --short=12 HEAD 2>/dev/null) at $(dat
 
 # --- install ---------------------------------------------------------------------------------
 if [ -n "$dist" ]; then
-  run_stage manifest plain sh -c "scripts/release/test-verify-manifest.sh && python3 scripts/release/verify-manifest.py '$dist'"
+  run_stage manifest plain sh -c "scripts/release/test-verify-manifest.sh && python3 -I scripts/release/verify-manifest.py '$dist/release-manifest.json' --dir '$dist' --pins scripts/release/pins.env"
 else skip manifest "no --dist (the package.sh assemble output)"; fi
 
 if [ -n "$server_pkg" ] && [ -n "$worker_pkg" ] && [ "$(id -u)" != 0 ]; then
