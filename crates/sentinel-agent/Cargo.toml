@@ -9,8 +9,7 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
-sentinel-protocol = { path = "../sentinel-protocol" }
-tar = { version = "0.4", default-features = false }
+sentinel-protocol = { path = "../sentinel-protocol", features = ["archive"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"

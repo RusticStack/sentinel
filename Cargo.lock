@@ -1234,7 +1234,6 @@ version = "0.1.0-dev"
 dependencies = [
  "libc",
  "sentinel-protocol",
- "tar",
 ]
 
 [[package]]
@@ -1449,12 +1448,15 @@ dependencies = [
 name = "sentinel-protocol"
 version = "0.1.0-dev"
 dependencies = [
+ "filetime",
  "form_urlencoded",
  "postcard",
  "quick-xml",
  "sentinel-core",
  "serde",
  "serde_json",
+ "tar",
+ "tempfile",
 ]
 
 [[package]]

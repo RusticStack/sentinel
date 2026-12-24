@@ -14,7 +14,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use sentinel_protocol::agent::{self, Exec, Reply, Request, Stream};
+use sentinel_protocol::{
+    agent::{self, Exec, Reply, Request, Stream},
+    archive,
+};
 
 /// The job's root: the image under the overlay. Steps are chrooted here.
 const JOB_ROOT: &str = "/job";
@@ -719,12 +722,7 @@ fn put(reader: &mut impl Read, root: &str) -> io::Result<()> {
         if !root.starts_with('/') {
             return Err(io::Error::other("root must be absolute"));
         }
-        std::fs::create_dir_all(root)?;
-        let mut archive = tar::Archive::new(&mut data);
-        archive.set_preserve_permissions(true);
-        archive.set_preserve_mtime(true);
-        archive.set_overwrite(true);
-        archive.unpack(root)
+        archive::unpack(&mut data, Path::new(root))
     })();
     // Read through `End` even after a failure, so the next request starts on a frame boundary.
     data.finish()?;
@@ -762,24 +760,18 @@ fn get(writer: &Writer, root: &str, paths: &[String]) -> io::Result<()> {
         buf: Vec::with_capacity(agent::CHUNK),
     };
     {
-        let mut builder = tar::Builder::new(&mut out);
-        builder.follow_symlinks(false);
+        let mut packer = archive::Packer::new(&mut out);
         for rel in paths {
             let rel = rel.trim_start_matches('/');
             if rel.split('/').any(|c| c == "..") {
                 return Err(io::Error::other(format!("{rel}: escapes the root")));
             }
             let full = root.join(rel);
-            let Ok(meta) = std::fs::symlink_metadata(&full) else {
-                continue;
-            };
-            if meta.is_dir() {
-                builder.append_dir_all(rel, &full)?;
-            } else {
-                builder.append_path_with_name(&full, rel)?;
+            if std::fs::symlink_metadata(&full).is_ok() {
+                packer.append_all(Path::new(rel), &full)?;
             }
         }
-        builder.finish()?;
+        packer.finish()?;
     }
     out.flush()?;
     send(writer, &Reply::End)

@@ -44,6 +44,7 @@ use sentinel_core::{AttemptId, WorkerId};
 use sentinel_pipeline::run::StepCommand;
 use sentinel_protocol::{
     agent::{self, Reply, Request},
+    archive,
     summary::GuestImageRecord,
 };
 
@@ -974,8 +975,8 @@ impl Client {
                 buf: Vec::with_capacity(agent::CHUNK),
             };
             {
-                let mut builder = tar::Builder::new(&mut out);
-                builder.follow_symlinks(false);
+                let mut packer = archive::Packer::new(&mut out);
+                packer.append(Path::new("."), host)?;
                 for entry in fs::read_dir(host)? {
                     let entry = entry?;
                     let name = entry.file_name();
@@ -983,13 +984,9 @@ impl Client {
                     if skip.contains(&text) {
                         continue;
                     }
-                    if entry.file_type()?.is_dir() {
-                        builder.append_dir_all(text, entry.path())?;
-                    } else {
-                        builder.append_path_with_name(entry.path(), text)?;
-                    }
+                    packer.append_all(Path::new(text), &entry.path())?;
                 }
-                builder.finish()?;
+                packer.finish()?;
             }
             out.flush()
         })();
@@ -1105,12 +1102,12 @@ const MAX_SECRET_FILE_BYTES: usize = agent::CHUNK - 4096;
 /// Bytes the guest may stream beyond its declared disk: tar headers and padding, and the end of the archive.
 const STREAM_SLACK: u64 = 64 << 20;
 
-/// What a guest may stream in one sync: what fits on its scratch disk (a tar of it carries the same bytes plus
-/// headers) and the slack. A sparse file, a hard-linked file archived once per link, or a stream that never ends
-/// all pass the disk but not this.
+/// What a guest may stream in one sync: what fits on its scratch disk, the headers of the smallest files that can
+/// fill it (512 bytes, and [`archive::TIME_RECORD_BYTES`] for the time, per 4 KiB block) and the slack. A sparse
+/// file, a hard-linked file archived once per link, or a stream that never ends all pass the disk but not this.
 fn stream_budget(scratch_bytes: u64) -> u64 {
     scratch_bytes
-        .saturating_add(scratch_bytes / 8)
+        .saturating_add(scratch_bytes / 8 * 3)
         .saturating_add(STREAM_SLACK)
 }
 
@@ -1154,13 +1151,7 @@ fn unpack_bounded(source: impl Read, host: &Path, budget: &mut u64) -> io::Resul
         left: *budget,
         exceeded: false,
     };
-    let unpacked = {
-        let mut archive = tar::Archive::new(&mut capped);
-        archive.set_preserve_permissions(true);
-        archive.set_preserve_mtime(true);
-        archive.set_overwrite(true);
-        archive.unpack(host)
-    };
+    let unpacked = archive::unpack(&mut capped, host);
     let drained = io::copy(&mut capped, &mut io::sink());
     *budget = capped.left;
     if capped.exceeded {
@@ -3987,7 +3978,7 @@ mod tests {
     #[test]
     fn the_stream_budget_is_the_declared_disk_plus_slack() {
         assert_eq!(stream_budget(0), STREAM_SLACK);
-        assert_eq!(stream_budget(8 << 30), (8 << 30) + (1 << 30) + STREAM_SLACK);
+        assert_eq!(stream_budget(8 << 30), (8 << 30) + (3 << 30) + STREAM_SLACK);
         assert_eq!(stream_budget(u64::MAX), u64::MAX);
     }
 }

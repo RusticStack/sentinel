@@ -1,5 +1,7 @@
 pub mod agent;
 pub mod analysis;
+#[cfg(feature = "archive")]
+pub mod archive;
 pub mod cache;
 pub mod cursor;
 pub mod diagnostics;
