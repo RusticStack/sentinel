@@ -2961,7 +2961,8 @@ impl<'c> Explainer<'c> {
             conn,
             tenant,
             connected,
-            now: UnixMillis::now(),
+            // Leases and queue times are on the steady clock, and placement judges them on it.
+            now: UnixMillis::steady(),
             workers: None,
             free: HashMap::new(),
             fairness: HashMap::new(),
