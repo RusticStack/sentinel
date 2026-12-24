@@ -367,6 +367,11 @@ impl Server {
         &self.issuer
     }
 
+    /// Whether connections are still accepted. The acceptor ends before a shutdown only by a panic.
+    pub fn running(&self) -> bool {
+        self.conns.running()
+    }
+
     pub fn shutdown(self) {
         self.conns.close();
     }
