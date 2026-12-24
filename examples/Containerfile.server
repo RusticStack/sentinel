@@ -7,12 +7,14 @@
 # The build context is the unpacked package (bin/sentinel). The binary is
 # dynamically linked against glibc: BASE must carry the glibc of the host the
 # package was built on, or newer (the Ubuntu 26.04 default matches the release
-# builders). See docs/deployment.md#container-examples.
-ARG BASE=docker.io/library/ubuntu:26.04
+# builders). It is pinned to the multi-platform index digest of the tag.
+# git resolves sources, and openssh-client is its transport for ssh:// remotes.
+# See docs/deployment.md#container-examples.
+ARG BASE=docker.io/library/ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd
 FROM ${BASE}
 ARG DEBIAN_FRONTEND=noninteractive
 RUN apt-get update \
- && apt-get install -y --no-install-recommends ca-certificates \
+ && apt-get install -y --no-install-recommends ca-certificates git openssh-client \
  && rm -rf /var/lib/apt/lists/* \
  && (userdel -r ubuntu 2>/dev/null || true) \
  && groupadd --system --gid 10001 sentinel \
