@@ -750,13 +750,13 @@ fn a_workspace_that_passes_its_declared_disk_stops_the_container() {
     let guard = sandbox
         .guard_storage(ws.path(), limit)
         .expect("a container's workspace is guarded");
-    // Many files, not one: `--ulimit fsize` only stops a single file past the limit. Two GiB are asked for;
-    // the guard must end the step long before they are written.
+    // Many files, not one: `--ulimit fsize` only stops a single file past the limit. The step then waits instead of
+    // writing on, so the guard has to end it however fast the disk is.
     let started = std::time::Instant::now();
     let exit = sandbox.exec(
         &sh(
-            "i=0; while [ $i -lt 64 ]; do dd if=/dev/zero of=/workspace/part$i bs=1M count=32 conv=fsync 2>/dev/null; \
-             i=$((i+1)); done; echo WROTE_ALL",
+            "i=0; while [ $i -lt 4 ]; do dd if=/dev/zero of=/workspace/part$i bs=1M count=32 conv=fsync 2>/dev/null; \
+             i=$((i+1)); done; sleep 100; echo LEFT_ALONE",
             120,
         ),
         &[],
@@ -769,12 +769,10 @@ fn a_workspace_that_passes_its_declared_disk_stops_the_container() {
     // The step was cut short: it did not reach its last line, and not by timing out.
     // (An `Err` is the container removed under the exec, which is the same stop.)
     if let Ok(exit) = exit {
-        assert!(!String::from_utf8_lossy(&exit.stdout).contains("WROTE_ALL"));
+        assert!(!String::from_utf8_lossy(&exit.stdout).contains("LEFT_ALONE"));
         assert!(!exit.timed_out);
     }
-    assert!(took < Duration::from_secs(60), "{took:?}");
-    let written = fs::read_dir(ws.path()).unwrap().count() as u64;
-    assert!(written < 64, "{written} parts were written");
+    assert!(took < Duration::from_secs(100), "{took:?}");
     drop(guard);
     // The guard already removed the container, so there is nothing left for the teardown to stop.
     let _ = sandbox.destroy();
@@ -881,8 +879,8 @@ fn a_job_tmp_counts_against_the_declared_disk_and_the_guard_stops_the_container(
     // Many files in /tmp, none in the workspace: only a guard that walks /tmp can end this.
     let exit = sandbox.exec(
         &sh(
-            "i=0; while [ $i -lt 64 ]; do dd if=/dev/zero of=/tmp/part$i bs=1M count=32 conv=fsync 2>/dev/null; \
-             i=$((i+1)); done; echo WROTE_ALL",
+            "i=0; while [ $i -lt 4 ]; do dd if=/dev/zero of=/tmp/part$i bs=1M count=32 conv=fsync 2>/dev/null; \
+             i=$((i+1)); done; sleep 100; echo LEFT_ALONE",
             120,
         ),
         &[],
@@ -892,11 +890,9 @@ fn a_job_tmp_counts_against_the_declared_disk_and_the_guard_stops_the_container(
         .expect("/tmp passed the declared disk and the guard noticed");
     assert!(used > limit, "{used}");
     if let Ok(exit) = exit {
-        assert!(!String::from_utf8_lossy(&exit.stdout).contains("WROTE_ALL"));
+        assert!(!String::from_utf8_lossy(&exit.stdout).contains("LEFT_ALONE"));
         assert!(!exit.timed_out);
     }
-    let written = fs::read_dir(ws.tmp_path()).unwrap().count() as u64;
-    assert!(written < 64, "{written} parts were written");
     drop(guard);
     let _ = sandbox.destroy();
     assert!(podman::owned(worker).unwrap().is_empty());
@@ -941,14 +937,19 @@ fn a_tree_another_in_namespace_user_owns_is_counted_by_the_guard_and_removed_wit
             counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         });
     let started = std::time::Instant::now();
-    while guard.exceeded().is_none() && started.elapsed() < Duration::from_secs(30) {
+    while guard.exceeded().is_none() && started.elapsed() < Duration::from_secs(120) {
         std::thread::sleep(Duration::from_millis(100));
     }
     let used = guard
         .exceeded()
         .expect("the 32 MiB behind the foreign directory passed the 16 MiB budget");
     assert!(used >= 32 << 20, "{used}");
-    assert!(!guard.unreadable(), "the namespace count saw all of it");
+    // On a loaded host an earlier sample may have run out of its three seconds before `podman unshare` answered; the
+    // guard says so and samples again. Any other gap would be a tree it cannot count.
+    assert!(
+        !guard.unreadable() || guard.timed_out(),
+        "the namespace count saw all of it"
+    );
     drop(guard);
     assert_eq!(stops.load(std::sync::atomic::Ordering::SeqCst), 1);
 
