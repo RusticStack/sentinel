@@ -20,4 +20,7 @@ release-linux = "build --locked --workspace --release --all-features"
 dev-server = "run --locked --package sentinel --features server -- server"
 dev-worker = "run --locked --package sentinel --features worker -- worker"
 
-
+# A new or updated dependency must have been public for a week, so that a hijacked release is found and
+# yanked before it is taken. An urgent fix overrides it: CARGO_REGISTRY_GLOBAL_MIN_PUBLISH_AGE=0.
+[registry]
+global-min-publish-age = "7 days"

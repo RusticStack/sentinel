@@ -5,7 +5,7 @@ resolver = "3"
 [workspace.package]
 version = "0.1.0-dev"
 edition = "2024"
-rust-version = "1.97"
+rust-version = "1.101"
 license = "MIT"
 repository = "https://github.com/RusticStack/sentinel"
 publish = false
@@ -54,6 +54,10 @@ zeroize = "1.8"
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
 
+[workspace.lints.cargo]
+unused_dependencies = "deny"
+unused_workspace_dependencies = "deny"
+
 # Only releases are built this way, so the slow build buys smaller binaries and faster code.
 # `panic` stays "unwind": the API acceptor, the worker executor and the work lanes contain a
 # panic with `catch_unwind`.
@@ -62,3 +66,5 @@ lto = "fat"
 codegen-units = 1
 panic = "unwind"
 strip = "debuginfo"
+# No build directory or account name in a shipped binary, and the same bytes from another checkout.
+trim-paths = "object"

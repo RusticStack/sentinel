@@ -18,8 +18,8 @@ The package is `0.1.0-dev`, MIT, and not published to crates.io.
 
 ## Toolchain and build policy
 
-- Pin **Rust 1.97.0**, including Cargo, with the minimal rustup profile plus rustfmt and Clippy. 
-- Use edition **2024** and workspace resolver **3**. Declare `rust-version = "1.97"`; an older compiler is not qualified. Keep the manifest floor and the exact toolchain pin consistent when upgrading.
+- Pin **Rust 1.101.0**, including Cargo, with the minimal rustup profile plus rustfmt and Clippy. 
+- Use edition **2024** and workspace resolver **3**. Declare `rust-version = "1.101"`; an older compiler is not qualified. Keep the manifest floor and the exact toolchain pin consistent when upgrading.
 - Commit `Cargo.lock` because Sentinel is an application; use `--locked` for reproducible dependency resolution. Compiler/lockfile pins do not alone guarantee bit-for-bit builds across different host SDKs/linkers.
 - Do not set a global compilation target or `target-cpu=native`: developers build on their host by default, and portable release artifacts must not accidentally require the build machine's CPU features.
 - Keep Cargo's standard development/release profiles initially. LTO, allocator, panic strategy, codegen and CPU tuning need benchmark evidence.
@@ -64,8 +64,8 @@ Run `sentinel --help` or `sentinel --version` to inspect the build; see [configu
 Install only the cross-target standard libraries needed for your work; cloning the repository must not automatically download every platform:
 
 ```sh
-rustup target add --toolchain 1.97.0 x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu
-rustup target add --toolchain 1.97.0 x86_64-pc-windows-msvc aarch64-pc-windows-msvc
+rustup target add --toolchain 1.101.0 x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu
+rustup target add --toolchain 1.101.0 x86_64-pc-windows-msvc aarch64-pc-windows-msvc
 ```
 
 Validate the target/role combinations without requiring cross-linkers:
