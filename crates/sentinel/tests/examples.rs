@@ -20,9 +20,10 @@ fn sentinel(args: &[&str]) -> std::process::Output {
 }
 
 fn enabled(role: &str) -> bool {
-    match role {
-        "server" => cfg!(feature = "server"),
-        _ => cfg!(feature = "worker"),
+    if role == "server" {
+        cfg!(feature = "server")
+    } else {
+        cfg!(feature = "worker")
     }
 }
 
@@ -753,11 +754,14 @@ fn check_containerfile_web(
     }
     let script = unit
         .lines()
-        .find_map(|line| line.strip_prefix("ExecStart=/usr/bin/node "))
-        .ok_or("the unit has no ExecStart through node")?;
-    if last("ENTRYPOINT ")
-        != Some(format!("ENTRYPOINT [\"/usr/local/bin/node\", \"{script}\"]").as_str())
-    {
+        .find_map(|line| {
+            line.strip_prefix(
+                "ExecStart=/opt/sentinel/current/web/bin/node /opt/sentinel/current/web/",
+            )
+        })
+        .ok_or("the unit has no ExecStart through the release's node")?;
+    let entry = format!("ENTRYPOINT [\"/usr/local/bin/node\", \"/opt/sentinel/web/{script}\"]");
+    if last("ENTRYPOINT ") != Some(entry.as_str()) {
         return Err(format!("ENTRYPOINT does not run {script} like the unit"));
     }
     let ignored: Vec<&str> = dockerignore.lines().map(str::trim).collect();
@@ -790,7 +794,7 @@ fn the_server_package_ships_every_web_example() {
     let script = repo_file("scripts/release/package.sh");
     let expected = script
         .lines()
-        .find(|line| line.trim_start().starts_with("server) echo"))
+        .find(|line| line.contains("echo") && line.contains("examples/server.toml"))
         .expect("the expected-entries line of the server package");
     let call = script
         .lines()

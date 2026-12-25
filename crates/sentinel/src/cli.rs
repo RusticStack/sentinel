@@ -12,8 +12,8 @@ pub struct Cli {
 
 #[derive(Subcommand)]
 pub enum Command {
-    /// Start the Linux controller: metadata store, worker link and dispatcher
-    Server(ServiceArgs),
+    /// Run the Linux controller, or install, upgrade, roll back or remove it on this machine
+    Server(ServerRoleArgs),
     /// Start the separate Linux worker (connects to its controller and executes assigned jobs), or enroll,
     /// uninstall or roll back the worker this host runs
     Worker(WorkerRoleArgs),
@@ -919,6 +919,69 @@ pub struct ServiceArgs {
     /// Internal diagnostic verbosity; defaults to info
     #[arg(long, value_enum)]
     pub log_level: Option<LogLevel>,
+}
+
+/// `sentinel server`: the service itself, or one of the commands that manage it on this machine.
+#[derive(Args)]
+#[command(args_conflicts_with_subcommands = true)]
+pub struct ServerRoleArgs {
+    #[command(flatten)]
+    pub service: ServiceArgs,
+
+    #[command(subcommand)]
+    pub command: Option<ServerHostCommand>,
+}
+
+#[derive(Subcommand)]
+pub enum ServerHostCommand {
+    /// Make this machine a controller: accounts, key, configuration, and the services of the controller and the web
+    /// interface. Run it from the unpacked server package
+    Install(ServerInstallArgs),
+    /// Switch to the release this program came with. Run it from the unpacked new package
+    Upgrade,
+    /// Switch back to the release before the last upgrade
+    Rollback(RollbackArgs),
+    /// Remove the services, files and accounts from this machine
+    Uninstall(ServerUninstallArgs),
+}
+
+#[derive(Args)]
+pub struct ServerInstallArgs {
+    /// The address people and machines will use, such as https://ci.example.com
+    #[arg(long, value_name = "URL")]
+    pub public_url: String,
+
+    /// Where workers connect: an IP address and port. One address of a private network keeps the port off the internet
+    #[arg(long, value_name = "ADDRESS", default_value = "0.0.0.0:7443")]
+    pub listen: std::net::SocketAddr,
+
+    /// Set Caddy up in front, with a certificate it obtains by itself
+    #[arg(long)]
+    pub caddy: bool,
+
+    /// Install what is missing with the distribution's package manager
+    #[arg(long)]
+    pub with_packages: bool,
+}
+
+#[derive(Args)]
+pub struct RollbackArgs {
+    /// When the release before cannot read the database any more: put back the copy from before the upgrade, and lose
+    /// everything that happened since
+    #[arg(long)]
+    pub discard_changes: bool,
+}
+
+#[derive(Args)]
+#[group(required = true)]
+pub struct ServerUninstallArgs {
+    /// Keep the data directory: database, key, logs and artifacts. A later installation takes it over
+    #[arg(long, conflicts_with = "delete_data")]
+    pub keep_data: bool,
+
+    /// Delete the data directory too, for good
+    #[arg(long)]
+    pub delete_data: bool,
 }
 
 /// `sentinel worker`: the service itself, or one of the commands that manage it on this machine.

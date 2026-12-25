@@ -113,6 +113,7 @@ pub use server::{ServerConfig, load as server};
 #[cfg(feature = "worker")]
 pub use worker::{WorkerConfig, load as worker};
 
+#[cfg(feature = "server")]
 fn address(text: &str, name: &str, like: &str) -> Result<SocketAddr, Error> {
     text.parse().map_err(|_| {
         Error::config(format!(

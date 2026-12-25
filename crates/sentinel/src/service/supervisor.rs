@@ -54,6 +54,7 @@ impl Part {
     }
 
     /// A part that stops when it is dropped.
+    #[cfg(feature = "server")]
     pub fn held(name: &'static str, part: impl Send + 'static) -> Part {
         Part::new(name, move || drop(part))
     }

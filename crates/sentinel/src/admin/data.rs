@@ -1,9 +1,6 @@
 //! The data directory: backups, restoring, upgrades, the key and the stored objects.
 
-use std::{
-    os::unix::fs::{MetadataExt, lchown},
-    path::Path,
-};
+use std::{os::unix::fs::MetadataExt, path::Path};
 
 use sentinel_store::{MASTER_KEY_FILE, backup};
 
@@ -248,7 +245,14 @@ pub fn restore(
     }
     drop(store);
     if let Some(owner) = owner {
-        hand_over(data_dir, owner.uid(), owner.gid()).map_err(|error| {
+        crate::host::hand_over(
+            data_dir,
+            crate::host::Account {
+                uid: owner.uid(),
+                gid: owner.gid(),
+            },
+        )
+        .map_err(|error| {
             fail(format!(
                 "restored, but {} cannot be given back to its owner: {error}",
                 data_dir.display()
@@ -256,16 +260,6 @@ pub fn restore(
         })?;
     }
     Ok(())
-}
-
-/// Gives what root restored to the account that owned the empty directory.
-fn hand_over(path: &Path, uid: u32, gid: u32) -> std::io::Result<()> {
-    if std::fs::symlink_metadata(path)?.is_dir() {
-        for entry in std::fs::read_dir(path)? {
-            hand_over(&entry?.path(), uid, gid)?;
-        }
-    }
-    lchown(path, Some(uid), Some(gid))
 }
 
 pub fn key(host: &Host, args: &KeyArgs) -> Result<(), Error> {

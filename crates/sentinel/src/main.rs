@@ -9,11 +9,17 @@ mod api;
 mod cli;
 #[cfg(all(target_os = "linux", feature = "server"))]
 mod github_files;
+#[cfg(all(target_os = "linux", any(feature = "server", feature = "worker")))]
+// Each role installs itself with its own part of it.
+#[cfg_attr(not(all(feature = "server", feature = "worker")), allow(dead_code))]
+mod host;
 #[cfg(all(target_os = "linux", feature = "server"))]
 mod master_key;
 #[cfg(all(target_os = "linux", any(feature = "server", feature = "worker")))]
 mod notify;
 mod pipeline;
+#[cfg(all(target_os = "linux", feature = "server"))]
+mod server_host;
 #[cfg(all(target_os = "linux", any(feature = "server", feature = "worker")))]
 mod service;
 #[cfg(all(target_os = "linux", feature = "worker"))]
@@ -51,7 +57,12 @@ fn run_admin(_args: cli::AdminArgs) -> ExitCode {
 
 #[cfg(all(target_os = "linux", feature = "worker"))]
 fn run_worker_command(command: cli::WorkerHostCommand) -> ExitCode {
-    match worker_host::run(command) {
+    installed(worker_host::run(command))
+}
+
+#[cfg(all(target_os = "linux", any(feature = "server", feature = "worker")))]
+fn installed(outcome: host::Result<()>) -> ExitCode {
+    match outcome {
         Ok(()) => ExitCode::SUCCESS,
         Err(failure) => {
             // Without a message, the program it ran has said why.
@@ -74,6 +85,16 @@ fn run_worker_command(_command: cli::WorkerHostCommand) -> ExitCode {
         "error: installing and managing a worker needs a Linux binary built with --features worker"
     );
     ExitCode::from(2)
+}
+
+#[cfg(all(target_os = "linux", feature = "server"))]
+fn run_server_command(command: cli::ServerHostCommand) -> ExitCode {
+    installed(server_host::run(command))
+}
+
+#[cfg(not(all(target_os = "linux", feature = "server")))]
+fn run_server_command(_command: cli::ServerHostCommand) -> ExitCode {
+    unavailable("server")
 }
 
 #[cfg(all(target_os = "linux", feature = "server"))]
@@ -192,7 +213,10 @@ fn main() -> ExitCode {
         Err(code) => return code,
     };
     match cli.command {
-        Command::Server(args) => run_server(args),
+        Command::Server(args) => match args.command {
+            Some(command) => run_server_command(command),
+            None => run_server(args.service),
+        },
         Command::Worker(args) => match args.command {
             Some(command) => run_worker_command(command),
             None => run_worker(args.service),

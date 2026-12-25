@@ -1,8 +1,60 @@
 # Deployment
 
-How the controller and a worker run: under systemd, as containers, behind TLS, with GitHub ingress, or fully local. The tasks are V01 ([release packages](releasing.md)) and V02 (the units, the container examples and this guide). Configuration is in [configuration](configuration.md), upgrades in [upgrades](upgrades.md), the web process in [web interface](web-ui.md).
+How the controller runs on a machine, and what is around it. [Onboarding](onboarding.md) is the shortest way to a first run; [workers](workers.md) is about the machines that run jobs.
 
-The order an operator follows from an empty host to a first run is in [onboarding](onboarding.md); what is not supported or not verified is in [support limits](support-limits.md).
+## Install the controller
+
+The server package has everything: the controller, the web interface with the Node that runs it, and the packages of the workers it hands out. Unpack it and run the program in it:
+
+```sh
+sudo sentinel-*/bin/sentinel server install --public-url https://ci.example.com
+```
+
+It needs Linux on x86_64 or arm64 with systemd and glibc 2.39 or newer, `git` and an SSH client. It checks all of that, and that ports 7080, 3000 and 7443 are free, before it changes anything. Then it makes two accounts without a login, places the release, writes the configuration and two services, starts them, and says what is left to do. If any of it fails, everything it made is removed again. Exit status 0 is done, 1 failed and undone, 2 refused with nothing changed.
+
+| Option | |
+|---|---|
+| `--public-url URL` | The address people and machines will use, without a path |
+| `--listen ADDRESS` | Where workers connect; `0.0.0.0:7443` by default. One address of a private network keeps the port off the internet ([workers](workers.md#only-on-a-private-network)) |
+| `--caddy` | Sets Caddy up in front. It gets the certificate by itself, once the name leads to the machine and ports 80 and 443 are open. What Caddy serves already stays |
+| `--with-packages` | Installs what is missing, Caddy included, with the distribution's package manager |
+
+### What is on the machine
+
+| Path | Contents |
+|---|---|
+| `/opt/sentinel` | Releases (`current`, `previous`), and the record of what the installer made |
+| `/etc/sentinel/server.toml` | The [configuration](configuration.md) |
+| `/etc/sentinel/proxy/` | The configuration of a reverse proxy for this site, for Caddy and for nginx |
+| `/var/lib/sentinel` | Database, `master.key`, logs, artifacts; readable to the account `sentinel` alone |
+| `/usr/local/bin/sentinel` | The command, for [administration](cli.md#host-administration) |
+| `sentinel-server.service`, `sentinel-web.service` | The controller and the web interface; change them with `systemctl edit` |
+
+The web interface parses what strangers send, so it has an account of its own, `sentinel-web`, which can read neither the database nor the key. Both services run without privileges, with a read-only file system and a filter on system calls; `MemoryMax=` and `TasksMax=` in them are starting points, not measurements. `systemctl status sentinel-server` shows whether the controller serves, or what it is doing before that.
+
+### Upgrade
+
+Unpack the new package and run the program in it:
+
+```sh
+sudo sentinel-*/bin/sentinel server upgrade
+```
+
+It asks the new release whether it can work with the configuration and the database, switches, and waits until both services answer. The controller copies the database before it migrates it. A release that does not come up is taken back by itself, with the database as it was. Upgrade the workers afterwards ([workers](workers.md#upgrade)); [upgrades](upgrades.md) has the details.
+
+`sudo sentinel server rollback` returns to the release before. If that one cannot read the database any more, it says so; `--discard-changes` then puts the copy from before the upgrade back, and what happened since is lost.
+
+### Remove
+
+```sh
+sudo sentinel server uninstall --keep-data     # or --delete-data
+```
+
+This removes the services, the accounts, the files and what `--caddy` added. With `--keep-data` the data directory stays, readable to root, and a later installation takes it over. That is also how a controller moves: restore a [backup](backup.md) into an empty `/var/lib/sentinel` on the new machine, then install.
+
+### By hand
+
+[`examples/sentinel-server.service`](../examples/sentinel-server.service) and [`sentinel-web.service`](../examples/sentinel-web.service) are the units the installer writes; their headers have the commands that make the accounts. `scripts/release/check-server-unit.sh` checks the first one: systemd accepts it, `systemd-analyze security` scores it no worse than 1.5, and a copy of it starts and stops cleanly in the calling user's systemd.
 
 ## The shipped examples
 
@@ -10,7 +62,7 @@ Every file is in [`examples/`](../examples/). "Not run" means the file is checke
 
 | Shape | Files | Section | Recorded check |
 |---|---|---|---|
-| Controller under systemd | `sentinel-server.service`, `server.toml` | [controller unit](#the-controller-as-a-systemd-service) | `scripts/release/check-server-unit.sh` |
+| Controller under systemd | `sentinel-server.service`, `server.toml` | [installation](#install-the-controller) | `crates/sentinel/tests/server_install`, in containers with a stand-in for systemd; `scripts/release/check-server-unit.sh` for the unit |
 | Worker under systemd (system or user unit) | `sentinel-worker.service`, `worker.toml` | [worker unit](#a-worker-as-a-systemd-service) | `scripts/release/check-worker-unit.sh` |
 | Web interface under systemd | `sentinel-web.service` | [web interface](web-ui.md#running-it) | `systemd-analyze verify` and a start in a user instance on `kvm-host`, where it served pages from a live controller; the start as its own account not run |
 | Controller container (Compose or Quadlet) | `Containerfile.server`, `server-container.toml`, `compose.server.yaml`, `sentinel-server.container`, `sentinel-data.volume` | [controller container](#the-controller) | Image built and started with rootless Podman; Compose rendered offline; Quadlet generated, not started ([details](#what-was-verified)) |
@@ -21,64 +73,7 @@ Every file is in [`examples/`](../examples/). "Not run" means the file is checke
 
 ## Release packages
 
-What a release contains, how to build it on each architecture, how to verify a download, the digest manifest, reproducibility and the dependency and license inventory are in [releasing](releasing.md). This page covers running the packages: the units and the release profile.
-
-### Release profile
-
-`[profile.release]` in the workspace `Cargo.toml` was chosen by measurement ([`scripts/release/measure-profile.sh`](../scripts/release/measure-profile.sh), records in [`bench/v01-release-profile.jsonl`](../bench/v01-release-profile.jsonl)), not guessed. The script builds the server-role binary under each candidate and times, interleaved across the candidates, the commands an operator waits on: `pipeline validate` and `pipeline explain --json` on a full pipeline, and the controller's start to a listening API on a fresh data directory.
-
-Record of 2026-10-28 on the reference host (AMD EPYC 9645, 12 vCPUs, kernel 7.0), commit `3c8b8e5`, `CARGO_BUILD_JOBS=6` at `nice -n 19`; 60 interleaved rounds per command (reversed every round) and 15 start-ups per variant. CPU pressure was 8.4 % at the start and 4.0 % at the end of the timing window, so the timings are a comparison between variants in one window, not absolute figures; build times were taken while other verification jobs shared the host.
-
-| Variant | Build | Binary | Stripped | `pipeline validate` median / p95 | Controller start to API, median / p95 |
-|---|---|---|---|---|---|
-| `lto = false`, 16 units (Cargo's default) | 148 s | 22.5 MB | 18.0 MB | 3.34 / 4.46 ms | 198 / 251 ms |
-| `lto = "thin"`, 16 units | 144 s | 22.5 MB | 18.1 MB | 3.31 / 4.44 ms | 200 / 265 ms |
-| `lto = "thin"`, 1 unit | 181 s | 18.9 MB | 16.5 MB | 3.30 / 4.78 ms | 191 / 240 ms |
-| **`lto = "fat"`, 1 unit** | 292 s | 17.5 MB | 15.6 MB | 3.37 / 4.58 ms | 190 / 247 ms |
-
-`pipeline explain --json` behaves like `validate` (3.27 to 3.37 ms medians). Process start dominates the two pipeline commands, so they cannot tell the variants apart; the controller start is the only command where the single-unit builds are ahead (about 4 % at the median, with overlapping p95s). The chosen profile is **`lto = "fat"`, `codegen-units = 1`**: it is the smallest binary (22 % under the default), no slower than the others beyond the noise of the pipeline columns, and its cost is a doubled release build time, paid once per release rather than per run. `strip = "debuginfo"` is kept: stripping symbols as well saves another 1.9 MB but leaves panics and crash reports without function names. What this does not show is a hot-path effect (dispatch, store, log ingestion): none of those has a standalone workload yet, so the profile is to be re-measured under the B-series benchmark contracts when they run on release builds.
-
-`panic` stays `unwind` regardless of the numbers: the API acceptor, the worker's executor and the CPU/IO work lanes contain a panic with `catch_unwind` and keep serving, which `abort` would turn into a dead process. The agent is built with the same profile.
-
-## The controller as a systemd service
-
-[`examples/sentinel-server.service`](../examples/sentinel-server.service) runs `sentinel server` under a dedicated `sentinel` account. Install:
-
-```sh
-useradd --system --home-dir /var/lib/sentinel --shell /usr/sbin/nologin sentinel
-tar -xzf sentinel-<version>-<arch>-linux-server.tar.gz
-install -D -m 0755 sentinel-*/bin/sentinel /opt/sentinel/bin/sentinel
-cp -r --no-preserve=mode sentinel-*/workers /opt/sentinel/   # what the controller installs on machines that join
-install -d -o root -g sentinel -m 0750 /etc/sentinel
-install -o root -g sentinel -m 0640 sentinel-*/examples/server.toml /etc/sentinel/server.toml
-install -m 0644 sentinel-*/examples/sentinel-server.service /etc/systemd/system/
-install -d -o sentinel -g sentinel -m 0700 /var/lib/sentinel
-systemctl daemon-reload
-```
-
-Edit `/etc/sentinel/server.toml` ([configuration](configuration.md)); then create the master key once, as the service account, before the first start, and start the unit:
-
-```sh
-runuser -u sentinel -- /opt/sentinel/bin/sentinel admin key create --data-dir /var/lib/sentinel
-systemctl enable --now sentinel-server
-```
-
-`/var/lib/sentinel` is the unit's `StateDirectory=sentinel`: systemd keeps it owner-only, and it survives removing the unit. It is the controller's directory only: the worker runs under its own account and its own `/var/lib/sentinel-worker`, so a compromised worker host account never reaches the database or the master key. The unit:
-
-- **Secrets.** The master key is `<data_dir>/master.key` because the controller reads it from that path only. The files the configuration names (GitHub App key, sign-in client secret, Resend credentials) must be owned by `sentinel` with mode `0600`; the controller refuses others. Under `ProtectSystem=strict` the service can read them but not rewrite them from `/etc`. The configuration file itself holds no credentials ([configuration](configuration.md)) and is root-owned, group-readable.
-- **Restart.** `Restart=on-failure` after two seconds; exit status 2 (configuration error) is not retried, and more than five starts in five minutes stop the unit. `TimeoutStopSec=30s` covers the controller's own bounds (links 2 s, store drain 5 s).
-- **Limits.** `MemoryMax=4G`, `TasksMax=4096`, `LimitNOFILE=65536`, `LimitCORE=0`. These are starting points for one host, not measured ceilings (an idle controller measures about 21 MiB, [`bench/r06-idle.jsonl`](../bench/r06-idle.jsonl)); change them with `systemctl edit`.
-- **Sandbox.** No capabilities, `NoNewPrivileges`, `ProtectSystem=strict` with only the state directory writable, `ProtectHome`, private `/tmp` and `/dev`, kernel tunables, modules, logs, control groups, clock and hostname protected, `RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK`, namespaces and realtime restricted, `MemoryDenyWriteExecute`, and `@system-service` minus `@privileged @resources` system calls. `AF_NETLINK` is for listing the machine's addresses. A `[backup] dir` or any other location outside the data directory needs `ReadWritePaths=` (the unit carries the line commented out).
-
-The web unit, [`examples/sentinel-web.service`](../examples/sentinel-web.service), orders itself after this one and runs as its own account, `sentinel-web` (`useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin sentinel-web`). It parses requests from the Internet, so it never shares the controller's account, and its sandbox hides the controller's and the worker's directories.
-
-### Checking the unit
-
-```sh
-scripts/release/check-server-unit.sh <path to a --features server binary>
-```
-
-as an unprivileged user with a user systemd instance (SQLite calls `fchown` when it runs as root, which the unit's system call filter forbids; the `sentinel` account never makes that call), it runs `systemd-analyze verify` on the unit, requires `systemd-analyze security --offline=true` to score the unit no worse than 1.5 overall, starts a copy in the calling user's systemd instance with every sandbox directive kept (only the account, the unit name, the paths, `ProtectHome=read-only` because a user instance keeps its state under the home directory, and the directives that work by dropping capabilities — the capability sets, `PrivateDevices`, `ProtectClock`, `ProtectKernelModules`, `ProtectKernelLogs` — which an unprivileged user instance cannot apply, differ; `systemd-analyze security` covers those on the shipped unit), and requires `GET /api/v1/health` to answer from a temporary data directory and a `SIGTERM` stop to be a clean exit. It writes only below `~/.local/state/sentinel-unit-check` and removes it.
+What a release contains, how to build it on each architecture, how to verify a download, the digest manifest, reproducibility and the dependency and license inventory are in [releasing](releasing.md).
 
 ## A worker as a systemd service
 
@@ -97,7 +92,7 @@ What the unit sets:
 - **Ordering.** After `network-online.target` and the account's user manager; a worker redials with back-off until the controller answers. On the controller's own machine add `After=sentinel-server.service` in a drop-in.
 - **Readiness.** `Type=notify`: the unit is started when the worker can run jobs, whether or not its controller answers, and `systemctl status` shows how the link stands.
 - **Restart.** As the controller: `Restart=on-failure` after two seconds, status 2 (a configuration error) and 3 (the controller no longer knows this worker) not retried, five starts in five minutes stop the unit. `TimeoutStopSec=60s` covers a drain (attempts handed back, sessions closed in 2 s, store drained in 5 s).
-- **Limits.** `MemoryMax=2G`, `TasksMax=4096`, `LimitNOFILE=65536`, `LimitCORE=0`: starting points for the worker process, and its `git` and `podman` clients. **Jobs are not in this cgroup**: each runs in a user scope under `user@<uid>.service`, limited by its own job resources and by the worker's `cpu_millis` and `memory_bytes`. To cap the account as a whole, set `CPUQuota=`, `MemoryMax=` and `TasksMax=` on `user-<uid>.slice` with `systemctl set-property`.
+- **Limits.** `MemoryMax=2G`, `TasksMax=4096`, `LimitNOFILE=65536`, `LimitCORE=0`: starting points for the worker process, and its `git` and `podman` clients. **Jobs are not in this cgroup**: each runs in a user scope under `user@<uid>.service`, limited by its own job resources and by the limits set for the worker on the controller. To cap the account as a whole, set `CPUQuota=`, `MemoryMax=` and `TasksMax=` on `user-<uid>.slice` with `systemctl set-property`.
 - **Sandbox.** Weaker than the controller's, on purpose. Left on: `ProtectSystem=strict` (state directory and `/run/user/<uid>` writable), `ProtectHome=read-only` (`yes` would hide `/run/user`), private `/tmp`, private mounts, `RemoveIPC`, `DevicePolicy=closed` allowing only `/dev/fuse` (fuse-overlayfs), `/dev/net/tun` (pasta, `job_network = "egress"`) and `/dev/kvm`, and a capability bounding set of `CAP_SETUID CAP_SETGID CAP_DAC_OVERRIDE CAP_SYS_ADMIN`. Left out: `NoNewPrivileges` (it disables the setuid helpers), `PrivateDevices`, the `Protect*` kernel switches and `RestrictNamespaces` (rootless Podman is built on user and mount namespaces), and every seccomp-based directive (`SystemCallFilter`, `MemoryDenyWriteExecute`, `RestrictAddressFamilies`): the filter would be inherited by every job process through conmon. `TMPDIR` is `/var/lib/sentinel-worker/tmp`, so image layers are staged on the data disk. `scripts/release/check-worker-unit.sh` fails if `systemd-analyze security` scores the unit worse than 7.0.
 
 The unit has been checked by `systemd-analyze verify` and `security` only; they have not been installed and started on a host. The sandbox itself was exercised as a transient system service with the unit's account switch, capability bounding set, `ProtectSystem=strict`, `ProtectHome=read-only`, private `/tmp` and mounts, `RemoveIPC`, device policy and caps and the user manager's `XDG_RUNTIME_DIR` and bus: rootless Podman 5.7.0 on systemd 259 started a container with `--memory` and `--cpus` limits through the account's user scope and exited 0. One thing the probe taught: `PrivateTmp=yes` hides `/var/tmp`, so a `ReadWritePaths=` or data directory under `/tmp` or `/var/tmp` fails with status 226/NAMESPACE; keep the data directory elsewhere (the default `/var/lib/sentinel-worker` is).
@@ -134,17 +129,16 @@ tar -xzf sentinel-<version>-<arch>-linux-server.tar.gz && cd sentinel-*/
 podman build --format docker -f examples/Containerfile.server -t localhost/sentinel-server:<version> .
 cp examples/server-container.toml examples/compose.server.yaml .
 export SENTINEL_VERSION=<version>
-podman compose -f compose.server.yaml run --rm --no-deps server admin key create --data-dir /var/lib/sentinel
 podman compose -f compose.server.yaml up -d
 ```
 
-The image runs as `sentinel` (uid 10001) with `/var/lib/sentinel` as its only writable path: a volume holding the database and `master.key`, which must be backed up separately from the database ([backup](backup.md)). The Compose file adds a read-only root, a 64 MiB `/tmp`, no capabilities, `no-new-privileges`, `pids_limit` 4096 and `mem_limit` 4 GiB, publishes the API (7080) and the worker link (7443) on the **host's loopback only**, and mounts `server-container.toml` read-only. That configuration binds both listeners on `0.0.0.0` because a published port arrives on the container's interface; what protects them is the published address. Change `127.0.0.1:` in `ports` to a private address only when workers on other machines must reach 7443, and never publish 7080 beyond the reverse proxy ([TLS](#tls-and-a-reverse-proxy)).
+The image runs as `sentinel` (uid 10001) with `/var/lib/sentinel` as its only writable path: a volume holding the database and `master.key`, which the first start makes and which must be backed up separately from the database ([backup](backup.md)). `podman compose -f compose.server.yaml exec server sentinel admin …` administers it while it runs. The Compose file adds a read-only root, a 64 MiB `/tmp`, no capabilities, `no-new-privileges`, `pids_limit` 4096 and `mem_limit` 4 GiB, publishes the API (7080) and the worker link (7443) on the **host's loopback only**, and mounts `server-container.toml` read-only. That configuration binds both listeners on `0.0.0.0` because a published port arrives on the container's interface; what protects them is the published address. Change `127.0.0.1:` in `ports` to a private address only when workers on other machines must reach 7443, and never publish 7080 beyond the reverse proxy ([TLS](#tls-and-a-reverse-proxy)).
 
 - **Secrets.** Files the controller reads as secrets (GitHub App key, sign-in client secret, mail credentials, `github-webhook.json`) must be owned by uid 10001 with mode `0600`, which a bind mount from a rootless host cannot give. Keep them on the data volume, write them through a throwaway container of the same image (`podman run --rm --entrypoint /bin/sh -v <volume>:/var/lib/sentinel:U …`, `umask 077`; `:U` hands the volume to the image's user) and name them in the configuration by their in-container path.
 - **Health.** The image's `HEALTHCHECK` asks `GET /api/v1/health` over loopback with bash's `/dev/tcp` (the image has no `curl`); `podman healthcheck run <container>` runs it by hand.
-- **Stopping.** `SIGTERM` is the stop signal and `stop_grace_period` is 30 s, the controller's drain bounds ([the unit](#the-controller-as-a-systemd-service)).
+- **Stopping.** `SIGTERM` is the stop signal and `stop_grace_period` is 30 s, longer than a stop of the controller takes.
 - **`trusted_proxies`.** The controller sees the peer address of the container network, not the proxy's host address. With a proxy on the host list the network's gateway (`podman network inspect`); with a proxy container list its network. The shipped `server-container.toml` lists the fixed address of the [web container](#the-web-interface). At the default (loopback only) every client behind the container network shares one rate-limit allowance.
-- **Quadlet.** [`examples/sentinel-server.container`](../examples/sentinel-server.container) and [`sentinel-data.volume`](../examples/sentinel-data.volume) run the same image and settings as a systemd service managed by Podman (copy them to `~/.config/containers/systemd/` for a rootless account, `/etc/containers/systemd/` for system scope, copy `sentinel.network` with them (the controller joins it so that the web container can reach it, [below](#the-web-interface)), put `server-container.toml` at `~/.config/sentinel/`, then `systemctl --user daemon-reload` and start `sentinel-server.service`). The unit restarts on failure and stops with `SIGTERM`; the image tag in `Image=` is the version you built. Use the Quadlet where a unit file is preferred over Compose, the hardened [unit](#the-controller-as-a-systemd-service) where no container is needed.
+- **Quadlet.** [`examples/sentinel-server.container`](../examples/sentinel-server.container) and [`sentinel-data.volume`](../examples/sentinel-data.volume) run the same image and settings as a systemd service managed by Podman (copy them to `~/.config/containers/systemd/` for a rootless account, `/etc/containers/systemd/` for system scope, copy `sentinel.network` with them (the controller joins it so that the web container can reach it, [below](#the-web-interface)), put `server-container.toml` at `~/.config/sentinel/`, then `systemctl --user daemon-reload` and start `sentinel-server.service`). The unit restarts on failure and stops with `SIGTERM`; the image tag in `Image=` is the version you built. Use the Quadlet where a unit file is preferred over Compose, the [installation](#install-the-controller) where no container is needed.
 - **Workers stay on the host.** The controller needs nothing from the host kernel, so it fits a container. A worker runs jobs in rootless Podman containers or Firecracker microVMs, which need user namespaces with subordinate ids, delegated cgroups and, for microVMs, `/dev/kvm`; inside a container that means [`privileged`](#a-worker) and no egress jobs or microVMs. The [worker container](#a-worker) is a measured fallback, not the recommended deployment: install workers with [the unit](#a-worker-as-a-systemd-service).
 - **The web interface** has its own image and Compose service: [below](#the-web-interface).
 
@@ -155,7 +149,7 @@ The image runs as `sentinel` (uid 10001) with `/var/lib/sentinel` as its only wr
 ```sh
 git clone --branch v<version> <repository> && cd sentinel
 podman build --format docker -f examples/Containerfile.web -t localhost/sentinel-web:<version> .
-# in the unpacked server package, with the controller image built and the key created as above:
+# in the unpacked server package, with the controller image built as above:
 SENTINEL_VERSION=<version> podman compose -f compose.server.yaml --profile web up -d
 ```
 
@@ -188,7 +182,9 @@ podman compose -f compose.worker.yaml up -d
 
 ### What was verified
 
-On the reference host with the **release packages** built from this commit (`package.sh build` and `verify` clean): the unpacked server package started with a temporary data directory and a loopback port, answered `GET /api/v1/health` with 200 and stopped on `SIGTERM` with exit 0; `Containerfile.server` built from that package with rootless Podman 5.7.0, created `master.key` on a fresh volume as uid 10001, answered the health route through a published loopback port with the read-only, no-capability settings, passed `podman healthcheck run` and stopped with exit 0; Podman's Quadlet generator turned `sentinel-server.container` and `sentinel-data.volume` into services (a dry run; the unit was not started). Earlier, with images built from the **debug** binaries of the previous commit (Podman 5.7.0 rootless, Ubuntu 26.04 base): both images build. The controller image creates `master.key` as uid 10001, starts with the Compose file's read-only, capability and memory settings, answers `GET /api/v1/health` with 200 through the published loopback port, passes `podman healthcheck run`, and stops on `SIGTERM` with exit 0. `docker compose config` renders both Compose files (an offline check; no compose provider was started, so the Compose start is exercised through the equivalent `podman run` flags). The worker image passes `worker --check`, reports `executor_ready` (`cgroup_manager: cgroupfs`) under `--privileged`, stops with exit 0, and a nested `podman run --network none --memory 64m --cpus 0.5 --pids-limit 100` runs. Not run: a worker enrolled to a real controller executing a job, an arm64 image build, and a build from a real release package (`scripts/release/package.sh` now lists these files in each package; its `build` was not re-run, only `bash -n`).
+A server package built by `scripts/release/package.sh`, web interface and bundled Node included, was installed in an Ubuntu 24.04 container on `kvm-host` with `--caddy` and a stand-in for systemd: both services answered, the setup page was served, and uninstalling left nothing. The same under a real systemd, and Caddy obtaining a certificate, were not run.
+
+On the reference host with the **release packages** built from this commit (`package.sh build` and `verify` clean): the unpacked server package started with a temporary data directory and a loopback port, answered `GET /api/v1/health` with 200 and stopped on `SIGTERM` with exit 0; `Containerfile.server` built from that package with rootless Podman 5.7.0, answered the health route through a published loopback port with the read-only, no-capability settings, passed `podman healthcheck run` and stopped with exit 0; Podman's Quadlet generator turned `sentinel-server.container` and `sentinel-data.volume` into services (a dry run; the unit was not started). Earlier, with images built from the **debug** binaries of the previous commit (Podman 5.7.0 rootless, Ubuntu 26.04 base): both images build. The controller image starts with the Compose file's read-only, capability and memory settings, answers `GET /api/v1/health` with 200 through the published loopback port, passes `podman healthcheck run`, and stops on `SIGTERM` with exit 0. `docker compose config` renders both Compose files (an offline check; no compose provider was started, so the Compose start is exercised through the equivalent `podman run` flags). The worker image passes `worker --check`, reports `executor_ready` (`cgroup_manager: cgroupfs`) under `--privileged`, stops with exit 0, and a nested `podman run --network none --memory 64m --cpus 0.5 --pids-limit 100` runs. Not run: a worker enrolled to a real controller executing a job, an arm64 image build, and a build from a real release package (`scripts/release/package.sh` now lists these files in each package; its `build` was not re-run, only `bash -n`).
 
 The web interface's image was built on the KVM verification host with rootless Podman 5.7.0 and run read-only, without capabilities, as uid 10003 beside a fake controller and nginx with the shipped `sentinel.nginx.conf`: `podman healthcheck run` passed, pages, the Go routes and the controller's paths answered 200 over HTTPS, 4,753 pages in 20 s left the server at 322 MB, and `SIGTERM` stopped it within a second. Its memory and process limits, Compose and the Quadlet were not run with it. The evidence below is of the **previous** web interface, on reference-host in Wave 1 at commit `699d06de8d93` with rootless Podman 5.7.0: `Containerfile.web` built from the repository root with the pinned Node base image digest, `podman compose --profile web up` brought up controller and web containers, `/login` answered 200 after its redirect and `/api/v1/health` answered 200 through the web hop, `podman healthcheck run` passed, the hardened container shape matched the Compose file, `SIGTERM` stopped the web process both with and without `init`, the controller stopped on `SIGTERM`, and the Quadlet dry run generated the server and web services. Caveat: Docker Compose against the rootless Podman socket hit a first-start `conmon` race twice; starting the created containers manually succeeded, so the compose-provider ordering race is recorded but not yet root-caused. Not run: per-client rate limiting through nginx, live Quadlet services, and a public reverse-proxy deployment.
 ## TLS and a reverse proxy
@@ -248,13 +244,13 @@ Repositories that are not on GitHub, or a controller GitHub cannot reach, use th
 
 ## Fully local operation
 
-Everything except GitHub works with no public name, no certificate and no outbound call. The steps below are the order that worked on the verification host; the admin commands open the database directly, so they run **before** the controller starts (or beside a stopped one) ([configuration](configuration.md#first-run-setup-without-a-shell)).
+Everything except GitHub works with no public name, no certificate and no outbound call. The steps below are the order that worked on the verification host; the admin commands work before the controller starts and while it runs ([configuration](configuration.md#host-local-administration)).
 
 1. **Bind loopback** (the defaults: `api_listen = "127.0.0.1:7080"`, `listen = "127.0.0.1:7443"`) and leave `public_url` unset; the controller then builds its URLs from the bound address. The session cookie works from `http://localhost:7080` (a `localhost` origin is a secure context); any other hostname needs HTTPS, which is what the [proxy](#tls-and-a-reverse-proxy) is for. Leave the GitHub App, GitHub sign-in and mail files out: absent means disabled.
-2. **Identity and namespace, on the host:** `sentinel admin bootstrap --data-dir D --username root` (password on standard input), `sentinel admin key create --data-dir D` (the master key that seals source credentials), `sentinel admin tenant create --data-dir D --slug acme` (prints the `tnt_` id), `sentinel admin pool create --data-dir D --name local --tenant acme`. `sentinel admin status` names the administrator's `usr_` id for `--actor`. `sentinel admin token issue …` makes CLI credentials; a super administrator is not a member of the tenant, so API reads under `/tenants/acme/…` answer `not_found` until the account is added to it (the host-local `admin` commands and the controller log are the view meanwhile).
-3. **A source that needs no GitHub.** A binding's remote is `https://` or `ssh://` only: a local path or a `file://` URL is **not** accepted, so a repository on the same host is served over SSH (or HTTPS with your own CA). Approve the authority in `<D>/source-destinations.json` (`["ssh://git@127.0.0.1:2222"]`), then `sentinel admin source create --actor usr_… --data-dir D --tenant tnt_… --name app` and `… bind --repo rep_… --expected 0` with the binding JSON on standard input (`remote`, `allowed_refs`, `pipeline_path`, `trust` as the `known_hosts` line of the host key, `[127.0.0.1]:2222 ssh-ed25519 …` for a non-default port, and `{"Ssh":{"private_key":"…"}}`), then `… hook-token --repo rep_…` for the repository's intake secret ([sources](sources.md#commands)).
+2. **Identity and namespace, on the host:** `sentinel admin bootstrap --data-dir D --username root` (password on standard input), `sentinel admin tenant create --data-dir D --slug acme` (prints the `tnt_` id), `sentinel admin pool create --data-dir D --name local --tenant acme`. `sentinel admin token issue …` makes CLI credentials; a super administrator is not a member of the tenant, so API reads under `/tenants/acme/…` answer `not_found` until the account is added to it (the host-local `admin` commands and the controller log are the view meanwhile).
+3. **A source that needs no GitHub.** A binding's remote is `https://` or `ssh://` only: a local path or a `file://` URL is **not** accepted, so a repository on the same host is served over SSH (or HTTPS with your own CA). Approve the authority with `sentinel admin settings set source_destinations '["ssh://git@127.0.0.1:2222"]' --data-dir D`, then `sentinel admin source create --data-dir D --tenant tnt_… --name app` and `… bind --repo rep_… --expected 0` with the binding JSON on standard input (`remote`, `allowed_refs`, `pipeline_path`, `trust` as the `known_hosts` line of the host key, `[127.0.0.1]:2222 ssh-ed25519 …` for a non-default port, and `{"Ssh":{"private_key":"…"}}`), then `… hook-token --repo rep_…` for the repository's intake secret ([sources](sources.md#commands)).
 4. **Events.** Install [`examples/hooks/post-receive`](../examples/hooks/post-receive) in the bare repository with a `sentinel-hook.env` beside it whose `SENTINEL_INTAKE_URL` is `http://127.0.0.1:7080/api/v1/intake/rep_…` (plain HTTP is acceptable on loopback; the hook secret is a bearer credential, so use HTTPS anywhere else). A push then reaches intake inside the push's own `post-receive` window. Bounded `git ls-remote` polling (`sentinel admin source poll`) is the alternative. There is no webhook and no public address.
-5. **A worker** on the same machine: `sentinel admin worker enroll --data-dir D --pool local > secret-file` before the controller starts, then, with it running, `sentinel worker enroll --controller-url http://127.0.0.1:7080 --config worker.toml --data-dir W < secret-file` as the worker's account and `sentinel worker --config worker.toml`. A worker on another machine needs `public_url` over HTTPS ([workers](workers.md)).
+5. **A worker** on the same machine: `sentinel admin worker enroll --data-dir D --pool local > secret-file`, then `sentinel worker enroll --controller-url http://127.0.0.1:7080 --config worker.toml --data-dir W < secret-file` as the worker's account and `sentinel worker --config worker.toml`. A worker on another machine needs `public_url` over HTTPS ([workers](workers.md)).
 6. **Images.** Jobs run pinned `name@sha256:…` images and the worker asks `podman image exists` before pulling ([executor](executor.md#the-image-pull)); an anonymous pull of a resident digest does not contact the registry. On a host with no outbound network, pull the images into the worker account's Podman store beforehand (or `podman load` them). Job containers have no network anyway unless the worker sets `job_network = "egress"`.
 
 Unavailable locally by design: GitHub sign-in, the GitHub webhook and GitHub Checks (GitHub must reach you and you must reach GitHub), email delivery (`sentinel admin invite` and `account` mint links instead).
@@ -266,6 +262,6 @@ Unavailable locally by design: GitHub sign-in, the GitHub webhook and GitHub Che
 Findings, 2026-10-29, on the reference host (x86_64, no nested KVM; kernel 7.0; Podman 5.7.0; the 0.1.0-dev release packages of this branch; an unprivileged account with private Podman storage; `unshare --net` with only `lo`):
 
 - **No network was used.** In the namespace `ip route` was empty and both `curl https://github.com` (name resolution failed) and `curl https://1.1.1.1` (no route: the connection failed at once) failed. The controller logged `mail_disabled` and `checks_disabled` and made no attempt to leave the host.
-- **A run completed.** The bootstrap, key, tenant, pool, source, hook-token and enrollment commands succeeded in that order; the worker connected (`link_connected`, `executor_ready`); a push over SSH ran the hook; intake settled the delivery `dispatched:run_…`; the worker's attempt started and finished `Passed` in about 0.9 s (image resident, `--network none`: `/proc/net/dev` inside the job listed `lo` only); `sentinel admin logs --attempt` printed the step's output; the worker and then the controller stopped on `SIGTERM` with exit 0.
+- **A run completed.** The bootstrap, tenant, pool, source, hook-token and enrollment commands succeeded in that order; the worker connected (`link_connected`, `executor_ready`); a push over SSH ran the hook; intake settled the delivery `dispatched:run_…`; the worker's attempt started and finished `Passed` in about 0.9 s (image resident, `--network none`: `/proc/net/dev` inside the job listed `lo` only); the worker and then the controller stopped on `SIGTERM` with exit 0.
 - **Rough edges found.** (a) Rootless Podman fell back to the `cgroupfs` cgroup manager because the account had no systemd user session in that shell (a warning, not a failure). (b) A super administrator cannot read tenant runs through the API without membership (above); the first draft of this guide assumed it could. (c) A `file://` or local-path source does not exist, contrary to what an earlier version of this section said; the SSH source is the supported local one.
 - **Not covered:** a second machine, polling instead of the hook, an `https://` source, and a restart of either process mid-run.
