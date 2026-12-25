@@ -175,6 +175,19 @@ pub struct Target {
     pub dir: PathBuf,
     pub container: String,
     pub mount: bool,
+    /// Set when `dir` holds only what the job changes, over a sealed tree it reads.
+    pub overlay: Option<Overlay>,
+}
+
+/// The two directories an overlay mount needs beside the target's own, which is its upper layer. The kernel copies a
+/// file up before the first write to it, so the sealed tree is shared by every job that restores it and changed by
+/// none, and what a job changed is exactly what the upper layer holds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Overlay {
+    /// The payload of the restored generation, whose files and directories carry the times its listing records.
+    pub lower: PathBuf,
+    /// The kernel's scratch space, on the file system of the upper layer and outside it.
+    pub work: PathBuf,
 }
 
 #[derive(Clone, Copy, Debug, Default)]

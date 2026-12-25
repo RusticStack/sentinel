@@ -259,6 +259,42 @@ pub fn probe() -> Result<Runtime> {
     })
 }
 
+/// Whether a container here can be shown a directory below `dir` through an overlay that the kernel mounts and whose
+/// upper layer this account can read: tried once in the user namespace Podman gives containers. A store that mounts
+/// with a program of its own would do the same for these mounts, and such a program may mark removals its own way.
+pub fn mounts_overlays(dir: &Path) -> bool {
+    let mut info = podman();
+    info.args(["info", "--format", "{{json .Store.GraphOptions}}"]);
+    let native =
+        process::run(info, deadline(Duration::from_secs(30)), "podman info").is_ok_and(|out| {
+            out.success() && !String::from_utf8_lossy(&out.stdout).contains("mount_program")
+        });
+    native && try_overlay(&dir.join(".overlay-probe")).unwrap_or(false)
+}
+
+fn try_overlay(probe: &Path) -> Result<bool> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    crate::workspace::remove_tree(probe)?;
+    for layer in ["lower", "upper", "work", "shown"] {
+        std::fs::create_dir_all(probe.join(layer))?;
+    }
+    std::fs::write(probe.join("lower/removed"), "")?;
+    let mut cmd = unshare_command();
+    cmd.args([
+        "sh",
+        "-c",
+        "cd \"$1\" && mount -t overlay overlay -o userxattr,lowerdir=lower,upperdir=upper,workdir=work shown && rm shown/removed && : > shown/made",
+        "overlay-probe",
+    ])
+    .arg(probe);
+    let ran = process::run(cmd, deadline(Duration::from_secs(30)), "overlay probe")?;
+    let whiteout = std::fs::symlink_metadata(probe.join("upper/removed"))
+        .is_ok_and(|meta| meta.file_type().is_char_device() && meta.rdev() == 0);
+    let works = ran.success() && whiteout && probe.join("upper/made").is_file();
+    crate::workspace::remove_tree(probe)?;
+    Ok(works)
+}
+
 pub fn graph_root() -> Result<std::path::PathBuf> {
     let mut cmd = podman();
     cmd.args(["info", "--format", "{{.Store.GraphRoot}}"]);
@@ -462,6 +498,24 @@ pub struct Mount {
     pub host: std::path::PathBuf,
     pub container: String,
     pub read_only: bool,
+    /// Shows a sealed tree with `host` as the layer that takes the job's changes.
+    pub overlay: Option<sentinel_cache::attach::Overlay>,
+}
+
+impl Mount {
+    fn volume(&self) -> String {
+        let (host, container) = (self.host.display(), &self.container);
+        if let Some(overlay) = &self.overlay {
+            let (lower, work) = (overlay.lower.display(), overlay.work.display());
+            return format!("{lower}:{container}:O,upperdir={host},workdir={work}");
+        }
+        let options = match (self.read_only, self.container == TMP_MOUNT) {
+            (true, _) => "ro",
+            (false, true) => "rw,nosuid,nodev",
+            (false, false) => "rw",
+        };
+        format!("{host}:{container}:{options}")
+    }
 }
 
 #[derive(Debug)]
@@ -755,16 +809,7 @@ impl Container {
                 .arg(format!("fsize={0}:{0}", limits.disk_bytes));
         }
         for mount in mounts {
-            let options = match (mount.read_only, mount.container == TMP_MOUNT) {
-                (true, _) => "ro",
-                (false, true) => "rw,nosuid,nodev",
-                (false, false) => "rw",
-            };
-            cmd.arg("--volume").arg(format!(
-                "{}:{}:{options}",
-                mount.host.display(),
-                mount.container
-            ));
+            cmd.arg("--volume").arg(mount.volume());
         }
         cmd.arg("--")
             .arg(image)

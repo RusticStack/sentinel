@@ -75,6 +75,8 @@ pub struct Job {
 pub struct Runtime {
     pub default: Option<Isolation>,
     pub microvm: Option<Arc<microvm::Setup>>,
+    /// Whether containers here can be shown a sealed cache through an overlay ([`podman::mounts_overlays`]).
+    pub overlays: bool,
 }
 
 impl Runtime {
@@ -1041,6 +1043,7 @@ fn prepare(
             &image,
             remote,
             report.seals(),
+            job.runtime.overlays && matches!(isolation, Isolation::Container),
             cancel,
         );
         if matches!(isolation, Isolation::Container) {
@@ -1063,6 +1066,7 @@ fn prepare(
                     host: directory.files_dir.clone(),
                     container: SECRET_FILES_MOUNT.into(),
                     read_only: true,
+                    overlay: None,
                 });
             }
             if env {
@@ -1070,6 +1074,7 @@ fn prepare(
                     host: directory.env_dir.clone(),
                     container: SECRET_ENV_MOUNT.into(),
                     read_only: true,
+                    overlay: None,
                 });
             }
         }
@@ -1088,6 +1093,7 @@ fn prepare(
                 host: workspace.create_tmp()?,
                 container: podman::TMP_MOUNT.into(),
                 read_only: false,
+                overlay: None,
             });
         }
         let started = Instant::now();
@@ -1189,6 +1195,7 @@ fn restore_caches(
     image: &str,
     remote: Option<&dyn sentinel_cache::remote::Remote>,
     seals: Option<&Seals>,
+    overlays: bool,
     cancel: &Cancel,
 ) -> Vec<podman::Mount> {
     if declared.is_empty() {
@@ -1209,6 +1216,7 @@ fn restore_caches(
     });
     let context = WorkerContext::new(&job.context, &job.spec, workspace);
     let cache_root = root.join(sentinel_cache::attach::ROOT_DIR);
+    let overlay = overlays.then(|| crate::workspace::overlays_beside(workspace));
     let env = sentinel_cache::restore::Context {
         cache_root: &cache_root,
         workspace,
@@ -1216,6 +1224,7 @@ fn restore_caches(
         backend: sentinel_cache::clone::detect(&cache_root),
         checkout_began,
         compiled: &[],
+        overlay: overlay.as_deref(),
     };
     let tenant = job
         .context
@@ -1294,6 +1303,7 @@ fn restore_caches(
             host: t.dir.clone(),
             container: t.container.clone(),
             read_only: false,
+            overlay: t.overlay.clone(),
         })
         .collect()
 }
@@ -2530,6 +2540,7 @@ mod tests {
             &image,
             None,
             None,
+            false,
             &Cancel::default(),
         );
 
@@ -2725,6 +2736,7 @@ mod tests {
             &image,
             None,
             None,
+            false,
             &Cancel::default(),
         );
         fs::write(ws.join("vendor/lib"), b"new").unwrap();
@@ -2779,6 +2791,7 @@ mod tests {
             &image,
             None,
             None,
+            false,
             &Cancel::default(),
         );
         let huge = fs::File::create(ws.join("vendor/lib")).unwrap();
@@ -2862,6 +2875,7 @@ mod tests {
                 &image,
                 Some(&source),
                 None,
+                false,
                 &Cancel::default(),
             );
             assert_eq!(job.caches[0].outcome, want, "budget {budget}");
@@ -2886,6 +2900,7 @@ mod tests {
             &image,
             None,
             None,
+            false,
             &Cancel::default(),
         );
         fs::write(ws.join("vendor/lib"), b"new").unwrap();
@@ -2977,6 +2992,7 @@ mod tests {
                 &image,
                 None,
                 None,
+                false,
                 &Cancel::default(),
             );
             let names: Vec<_> = job.caches.iter().map(|c| c.name.as_str()).collect();
@@ -3033,6 +3049,7 @@ mod tests {
             &image,
             None,
             None,
+            false,
             &Cancel::default(),
         );
         fs::write(ws.join("vendor/lib"), b"half an install").unwrap();
@@ -3048,6 +3065,7 @@ mod tests {
             &image,
             None,
             None,
+            false,
             &Cancel::default(),
         );
         assert_eq!(
@@ -3074,6 +3092,7 @@ mod tests {
             &image,
             None,
             None,
+            false,
             &Cancel::default(),
         );
         let attached = &mut job.caches[0];
@@ -3308,6 +3327,7 @@ mod tests {
             &image,
             None,
             None,
+            false,
             &Cancel::default(),
         );
 

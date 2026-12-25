@@ -108,11 +108,13 @@ impl OutputDirectory {
                 host: self.steps_dir(),
                 container: outputs::MOUNT.into(),
                 read_only: false,
+                overlay: None,
             },
             Mount {
                 host: self.base.join("values"),
                 container: outputs::VALUES_MOUNT.into(),
                 read_only: true,
+                overlay: None,
             },
         ]
     }

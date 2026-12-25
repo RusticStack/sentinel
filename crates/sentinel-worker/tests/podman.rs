@@ -636,6 +636,7 @@ fn a_mounted_cache_is_seen_where_declared_and_never_under_the_workspace() {
             host: cache.clone(),
             container: "/cache/gomod".into(),
             read_only: false,
+            overlay: None,
         }],
         &podman::Store::Shared,
         podman::Network::None,
@@ -709,6 +710,7 @@ fn start_with_tmp(
         host: ws.create_tmp().unwrap(),
         container: podman::TMP_MOUNT.into(),
         read_only: false,
+        overlay: None,
     };
     let container = Container::start(
         worker,

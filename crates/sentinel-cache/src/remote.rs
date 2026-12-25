@@ -400,6 +400,11 @@ pub(crate) fn hydrate(
     attached.stats.reflink = env.backend == crate::clone::Backend::Reflink;
     // Every byte was checked against its digest as it arrived.
     crate::settled::mark(&stage);
+    // A copy, because the stage moves to its place only after the job has what it asked for.
+    let env = &Context {
+        overlay: None,
+        ..*env
+    };
     let blob = match restore::materialize(env, &stage, &layout.manifest, attached) {
         Ok(blob) => blob,
         Err(miss) => {
@@ -409,11 +414,12 @@ pub(crate) fn hydrate(
     };
     attached.stats.first_touch_ns = restore::first_touch(&blob, &attached.targets);
     let generation = scope::gen_name(layout.manifest.sealed_ms as i64, lease::rand_u32());
-    attached.basis = blob.basis;
     let installed = [scope::MANIFEST_NAME, scope::FILES_NAME]
         .iter()
         .try_for_each(|name| fs::File::open(stage.join(name))?.sync_data())
+        .and_then(|()| crate::settled::date(&stage, &blob))
         .and_then(|()| publish::install(&entry, &stage, &generation));
+    attached.basis = blob.basis;
     if installed.is_err() {
         drop_stage();
     }

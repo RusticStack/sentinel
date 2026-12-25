@@ -640,6 +640,8 @@ pub struct Inner {
     notify: Box<dyn Fn(Notice) + Send + Sync>,
     costs: sentinel_cache::CostBook,
     seals: Seals,
+    /// Set before the worker is ready.
+    overlays: std::sync::atomic::AtomicBool,
 }
 
 const REFUSAL_NOTICE_EVERY: Duration = Duration::from_secs(30);
@@ -863,6 +865,7 @@ impl Executor {
             sandbox_leak: std::sync::atomic::AtomicBool::new(false),
             costs: sentinel_cache::CostBook::new(),
             seals: Seals::default(),
+            overlays: std::sync::atomic::AtomicBool::new(false),
         }))
     }
 
@@ -1138,10 +1141,11 @@ impl Executor {
         let executor = Arc::clone(&self.0);
         // One guard: a second `self.state()` inside the literal would wait on the first, which lives to the end of
         // the statement.
-        let (prepare_hold, network, runtime) = {
+        let (prepare_hold, network, mut runtime) = {
             let state = self.state();
             (state.prepare_hold, state.network, state.runtime.clone())
         };
+        runtime.overlays = self.overlays.load(Ordering::Acquire);
         let cache_budget_bytes = self
             .budgets
             .lock()
@@ -1298,6 +1302,9 @@ impl Inner {
                 return Some(retry);
             }
         };
+        inner
+            .overlays
+            .store(podman::mounts_overlays(&inner.root), Ordering::Release);
         inner.state().leftovers = leftovers;
         inner.ready.store(true, Ordering::Release);
         (inner.notify)(Notice::Ready { runtime, recovered });

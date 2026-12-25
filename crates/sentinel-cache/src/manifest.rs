@@ -11,7 +11,7 @@ use crate::{
     scope::{Platform, Scope},
 };
 
-pub const FORMAT: u8 = 2;
+pub const FORMAT: u8 = 3;
 pub const FILES_FORMAT: u8 = 2;
 const MAGIC: &[u8; 14] = b"sentinel.cache";
 const FILES_MAGIC: &[u8; 14] = b"sentinel.files";
@@ -70,8 +70,7 @@ pub struct FileEntry {
     pub size: u64,
     pub digest: [u8; 32],
     pub mode: u32,
-    /// Modification time in nanoseconds since the epoch. The listing is its only record: generations share
-    /// payload files by hard link, so the payload's own times belong to no one generation.
+    /// Modification time in nanoseconds since the epoch, which the payload file carries too.
     pub mtime: i64,
 }
 

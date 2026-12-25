@@ -19,6 +19,9 @@ pub const TMP_EXTENSION: &str = "tmp";
 /// Extension of the directory an attempt's step outputs are exchanged through (`<attempt>.outputs`).
 pub const OUTPUTS_EXTENSION: &str = "outputs";
 
+/// Extension of the directory with the kernel's scratch space of an attempt's overlay mounts (`<attempt>.overlays`).
+pub const OVERLAYS_EXTENSION: &str = "overlays";
+
 /// The job `/tmp` directory that belongs to the workspace at `workspace`.
 pub fn tmp_beside(workspace: &Path) -> PathBuf {
     workspace.with_extension(TMP_EXTENSION)
@@ -28,6 +31,11 @@ pub fn tmp_beside(workspace: &Path) -> PathBuf {
 /// step writes there is bounded like the workspace, and removed and recovered with it.
 pub fn outputs_beside(workspace: &Path) -> PathBuf {
     workspace.with_extension(OUTPUTS_EXTENSION)
+}
+
+/// Beside the workspace, because the kernel wants it on the file system of the layer it serves and outside that layer.
+pub fn overlays_beside(workspace: &Path) -> PathBuf {
+    workspace.with_extension(OVERLAYS_EXTENSION)
 }
 
 pub struct Workspace {
@@ -94,7 +102,9 @@ impl Workspace {
             // A directory beside the workspace survives it only when removal half-failed; it is a leftover too.
             if let Some(id) = entry.file_name().to_str().and_then(|name| {
                 let attempt = match name.split_once('.') {
-                    Some((attempt, TMP_EXTENSION | OUTPUTS_EXTENSION)) => attempt,
+                    Some((attempt, TMP_EXTENSION | OUTPUTS_EXTENSION | OVERLAYS_EXTENSION)) => {
+                        attempt
+                    }
                     _ => name,
                 };
                 attempt.parse::<AttemptId>().ok()
@@ -107,14 +117,15 @@ impl Workspace {
     }
 }
 
-/// Removes the workspace at `workspace` and what lies beside it: the job `/tmp` and the step outputs. All are
-/// attempted whatever the others do; the workspace's error is returned in preference to theirs. Finalization, the
+/// Removes the workspace at `workspace` and what lies beside it: the job `/tmp`, the step outputs and the scratch
+/// space of overlay mounts. All are attempted whatever the others do; the workspace's error is returned in preference to theirs. Finalization, the
 /// panic path and recovery all use this one function so that none of them can forget a tree.
 pub fn remove_attempt_dirs(workspace: &Path) -> Result<()> {
     let tmp = remove_tree(&tmp_beside(workspace));
     let outputs = remove_tree(&outputs_beside(workspace));
+    let overlays = remove_tree(&overlays_beside(workspace));
     remove_tree(workspace)?;
-    tmp.and(outputs)
+    tmp.and(outputs).and(overlays)
 }
 
 /// What one pass over the leftovers did.

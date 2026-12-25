@@ -12,6 +12,8 @@ use std::{
 pub(crate) enum Kind {
     Dir,
     File,
+    /// What the upper layer of an overlay holds where the job removed something of the lower one.
+    Whiteout,
     Other,
 }
 
@@ -83,6 +85,7 @@ mod imp {
         match FileType::from_raw_mode(stat.st_mode) {
             FileType::Directory => Kind::Dir,
             FileType::RegularFile => Kind::File,
+            FileType::CharacterDevice if stat.st_rdev == 0 => Kind::Whiteout,
             _ => Kind::Other,
         }
     }
@@ -104,6 +107,17 @@ mod imp {
 
         pub(crate) fn mtime(&self) -> io::Result<i64> {
             Ok(mtime(&rustix::fs::fstat(&self.fd)?))
+        }
+
+        /// Whether this directory of an upper layer hides the lower one of its name instead of adding to it. No job
+        /// can set the attribute: an overlay refuses its own names, and the layer itself is masked from the job.
+        pub(crate) fn opaque(&self) -> io::Result<bool> {
+            let mut value = [0u8; 1];
+            match rustix::fs::fgetxattr(&self.fd, "user.overlay.opaque", &mut value[..]) {
+                Ok(read) => Ok(read == 1 && value == *b"y"),
+                Err(Errno::NODATA | Errno::OPNOTSUPP | Errno::RANGE) => Ok(false),
+                Err(e) => Err(e.into()),
+            }
         }
 
         pub(crate) fn resolve(&self, rel: &Path) -> io::Result<Node> {
@@ -133,7 +147,7 @@ mod imp {
                     Err(e) if refused(e) => Node::Other,
                     Err(e) => return Err(e.into()),
                 },
-                Kind::File | Kind::Other => Node::Other,
+                Kind::File | Kind::Whiteout | Kind::Other => Node::Other,
             })
         }
 
@@ -148,7 +162,7 @@ mod imp {
                 let kind = match entry.file_type() {
                     FileType::Directory => Kind::Dir,
                     FileType::RegularFile => Kind::File,
-                    FileType::Unknown => {
+                    FileType::Unknown | FileType::CharacterDevice => {
                         match rustix::fs::statat(
                             &self.fd,
                             entry.file_name(),
@@ -272,6 +286,10 @@ mod imp {
             fs::metadata(&self.path)?
                 .modified()
                 .map(crate::times::to_ns)
+        }
+
+        pub(crate) fn opaque(&self) -> io::Result<bool> {
+            Ok(false)
         }
 
         pub(crate) fn resolve(&self, rel: &Path) -> io::Result<Node> {

@@ -3012,6 +3012,7 @@ mod worker_role {
         let runtime = sentinel_worker::attempt::Runtime {
             default: Some(selection.default),
             microvm: setup.filter(|_| selection.microvm).map(Arc::new),
+            overlays: false,
         };
         let settings = sentinel_link::worker::Config {
             controller: link.controller.clone(),

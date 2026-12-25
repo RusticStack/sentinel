@@ -145,6 +145,7 @@ fn a_guest_runs_steps_with_the_workspace_and_brings_back_what_the_host_reads() {
         host: cache.path().to_path_buf(),
         container: "/cache/c".into(),
         read_only: false,
+        overlay: None,
     }];
     let started = Instant::now();
     let (attempt, vm) = start(root.path(), &setup, workspace.path(), &mounts);
