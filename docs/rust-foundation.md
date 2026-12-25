@@ -94,7 +94,7 @@ Also check `server` and `worker` individually on Linux, and verify each is rejec
 | OS/runtime prerequisites | Native linker/SDK for linking | Git is a runtime tool of the server and the worker (with an SSH client for `ssh://` remotes), rootless Podman of the worker; the CLI needs neither |
 | UI | Next.js server in `web/` ([web UI](web-ui.md)) | A separate `sentinel-web` process; not part of the Rust build |
 
-There is no `[workspace.dependencies]` catalog. Exact versions, including proc-macro and platform transitive dependencies, are committed in `Cargo.lock`. Only `crates/sentinel-bench` has a build script; maintained dependencies may use build scripts and proc macros. Inspect `cargo tree --locked --edges normal,build` with the selected target/features to distinguish the production tree from dev-only and inactive lockfile packages. Work lanes and bounded queue plumbing use the standard library.
+There is no `[workspace.dependencies]` catalog. Exact versions, including proc-macro and platform transitive dependencies, are committed in `Cargo.lock`. No workspace crate has a build script; maintained dependencies may use build scripts and proc macros. Inspect `cargo tree --locked --edges normal,build` with the selected target/features to distinguish the production tree from dev-only and inactive lockfile packages. Work lanes and bounded queue plumbing use the standard library.
 
 ## Foundation verification
 

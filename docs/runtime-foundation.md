@@ -107,7 +107,7 @@ User-feedback measurements are overlapping views, not additive phases:
 | `first_failure` | Same trigger → first actionable failing diagnostic visible |
 | `acceptance` | Same trigger → declared long acceptance/audit lane complete |
 
-Each benchmark record must identify observer/clock domain, source/tool/image revisions, resource allocation, warm state, sample count and relevant correlation IDs. Unmeasured fields are absent, not zero. Export numeric nanosecond durations with wall-clock provenance separately. Persisted UTC timestamps may support approximate cross-restart chronology but cannot reconstruct a precise monotonic interval after a restart. Do not sum overlapping jobs/phases into wall time, equate cache attachment with first-touch cost, or subtract clocks on different hosts. The [benchmark runner](benchmarking.md) produces machine-readable runs.
+Each benchmark record must identify observer/clock domain, source/tool/image revisions, resource allocation, warm state, sample count and relevant correlation IDs. Unmeasured fields are absent, not zero. Export numeric nanosecond durations with wall-clock provenance separately. Persisted UTC timestamps may support approximate cross-restart chronology but cannot reconstruct a precise monotonic interval after a restart. Do not sum overlapping jobs/phases into wall time, equate cache attachment with first-touch cost, or subtract clocks on different hosts. The harnesses in `bench/` write one JSON record per run ([performance](performance.md)).
 
 ## Blocking I/O and CPU lanes
 
