@@ -2,16 +2,16 @@
  * Pictures of every page in both themes at three widths, for looking at: `node test/shots.ts <directory> [name pattern]`
  * after `pnpm build`. The browser tests judge behaviour; how it looks takes eyes.
  */
-import { spawn } from "node:child_process";
 import { mkdir } from "node:fs/promises";
 import path from "node:path";
 import { chromium, type Page } from "@playwright/test";
 import { FAILED, FAILED_ATTEMPT, LIVE, LIVE_ATTEMPT } from "./fake/data.ts";
 import { officeShots } from "./shots-office.ts";
 import { accountShots } from "./shots-account.ts";
+import { serving } from "./serving.ts";
 
 const [out = "shots", only = ""] = process.argv.slice(2);
-const origin = "http://127.0.0.1:4395";
+const { origin, stop } = await serving(4395);
 const fake = (what: string, body: object = {}) => fetch(`${origin}/__fake/${what}`, { method: "POST", body: JSON.stringify(body) });
 
 export interface Shot {
@@ -68,14 +68,9 @@ const SHOTS: Record<string, Shot> = {
   ...accountShots(fake),
 };
 
-const server = spawn(process.execPath, [path.join(import.meta.dirname, "serve.ts")], {
-  stdio: ["ignore", "ignore", "inherit"],
-  env: { ...process.env, PORT: "4395" },
-});
 await mkdir(out, { recursive: true });
 const browser = await chromium.launch();
 try {
-  while (!(await fetch(`${origin}/healthz`).then((r) => r.ok, () => false))) await new Promise((r) => setTimeout(r, 200));
   for (const [name, shot] of Object.entries(SHOTS)) {
     if (only && !new RegExp(only).test(name)) continue;
     for (const theme of ["light", "dark"] as const) {
@@ -101,5 +96,5 @@ try {
   }
 } finally {
   await browser.close();
-  server.kill();
+  stop();
 }

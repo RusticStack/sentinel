@@ -345,7 +345,7 @@ async function judge(answers: Answer[]) {
   await mkdir(into, { recursive: true });
   await writeFile(path.join(into, "responses.ts"), `export {};\n${source}\n`);
   await writeFile(path.join(into, "tsconfig.json"), JSON.stringify({ extends: "../../tsconfig.json", include: ["responses.ts"], exclude: [], compilerOptions: { incremental: false, plugins: [] } }));
-  const checked = spawnSync(process.execPath, [path.join(web, "node_modules/typescript/bin/tsc"), "-p", into], { encoding: "utf8" });
+  const checked = spawnSync(process.execPath, [path.join(web, "node_modules/typescript/bin/tsc"), "-p", into], { encoding: "utf8", timeout: 120_000 });
   if (checked.status !== 0) throw new Error(`a response does not match its type:\n${checked.stdout}${checked.stderr}`);
 }
 

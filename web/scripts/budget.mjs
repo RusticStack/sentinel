@@ -3,26 +3,22 @@
  * for a page as served, compressed like a proxy would (gzip -9), and leaves out the `nomodule` file for browsers
  * that cannot run the rest.
  */
-import { spawn } from "node:child_process";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { gzipSync } from "node:zlib";
+import { serving } from "../test/serving.ts";
 
 const LIMIT = 178_823;
 const web = path.join(import.meta.dirname, "..");
-const origin = "http://127.0.0.1:4390";
-
-const server = spawn(process.execPath, [path.join(web, "test/serve.ts")], {
-  stdio: ["ignore", "ignore", "inherit"],
-  env: { ...process.env, PORT: "4390", SENTINEL_API: "" },
-});
+const { origin, stop } = await serving(4390, { SENTINEL_API: "" });
+/** @param {RequestInit} [init] */
+const ask = (/** @type {string} */ address, init) => fetch(origin + address, { signal: AbortSignal.timeout(30_000), ...init });
 try {
-  while (!(await fetch(`${origin}/healthz`).then((r) => r.ok, () => false))) await new Promise((r) => setTimeout(r, 200));
   const cookie = "__Host-sentinel_session=fake";
   const run = "run_019b4c7e-0002-7000-8000-000000015838";
   const attempt = "att_019b4c7e-0022-7000-8000-000000174218";
   // Everything that a platform administrator who also administers the organization is sent.
-  await fetch(`${origin}/__fake/office`, { method: "POST", body: JSON.stringify({ admin: true, platform: true }) });
+  await ask(`/__fake/office`, { method: "POST", body: JSON.stringify({ admin: true, platform: true }) });
   const org = "/organizations/acme";
   const office = {
     queue: "/queue",
@@ -42,8 +38,8 @@ try {
   let over = false;
   for (const [name, address] of Object.entries(pages)) {
     // Setup is the last page here: while it is open, sign-in leads to it.
-    if (name === "setup") await fetch(`${origin}/__fake/account`, { method: "POST", body: JSON.stringify({ setup: { open: true, mail_configured: true } }) });
-    const response = await fetch(origin + address, { headers: signedOut.includes(name) ? {} : { cookie } });
+    if (name === "setup") await ask(`/__fake/account`, { method: "POST", body: JSON.stringify({ setup: { open: true, mail_configured: true } }) });
+    const response = await ask(address, { headers: signedOut.includes(name) ? {} : { cookie } });
     if (!response.ok) throw new Error(`${name}: status ${response.status}`);
     const html = await response.text();
     const files = new Set();
@@ -65,5 +61,5 @@ try {
     process.exitCode = 1;
   }
 } finally {
-  server.kill();
+  stop();
 }

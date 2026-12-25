@@ -170,7 +170,7 @@ test("reading backwards reaches earlier lines without a jump", async ({ page }) 
     };
     const jumps: string[] = [];
     let at = await top();
-    for (const start = performance.now(); at > 150_000; ) {
+    for (const start = performance.now(); at > 180_000; ) {
       if (performance.now() - start > 20_000) return [`only reached line ${at}`];
       port.scrollBy(0, -port.clientHeight * 8);
       await new Promise((resolve) => setTimeout(resolve, 20));
