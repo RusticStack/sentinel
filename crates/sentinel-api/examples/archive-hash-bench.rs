@@ -1,7 +1,7 @@
 //! What verifying an archive entry costs while it streams, against the two-pass alternative.
 //!
-//! The archive route hashes every entry with BLAKE3 as its bytes pass into the response, so a local file and an
-//! object fetched back from the external copy are both verified by the same single pass that sends them. The
+//! The archive route hashes every entry with BLAKE3 as its bytes pass into the response, so an entry
+//! is verified by the same single pass that sends it. The
 //! alternative — reading an entry to verify it and then reading it again to send it — costs one extra pass over
 //! every byte. This bench times both, beside the plain copy they both contain, with no network and no server in
 //! the loop, and prints one `sentinel-bench/archive-hash/1` JSON line.

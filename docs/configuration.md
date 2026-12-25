@@ -99,19 +99,6 @@ listen_port = 7443                 # server: must match `listen`; worker: the lo
 enabled = true                     # default; the controller holds offered objects, the worker fetches/offers them
 budget_bytes = 53687091200         # server only: what the controller's store may hold (≥ 64 MiB); one bundle may be at most a quarter of it plus its listing, see [cache](cache.md); default a tenth of the data file system, 1-50 GiB
 
-# server only: the optional external S3 copy of objects and finished logs ([s3](s3.md)); absent keeps everything on the local disk only
-[s3]
-endpoint = "https://s3.eu-central-1.amazonaws.com"  # http(s)://host[:port], no path
-region = "eu-central-1"
-bucket = "sentinel-ci"
-prefix = "prod/"                   # optional; ends in '/'
-path_style = false                 # true for most self-hosted services
-ca_file = "/etc/sentinel/s3-ca.pem"  # optional, absolute: trust these CAs instead of the Mozilla roots
-credentials_file = "/etc/sentinel/s3.credentials"  # absolute, owner-only: access_key_id, secret_access_key[, session_token]
-part_bytes = 16777216              # 5-512 MiB (default 16 MiB)
-local_bytes = 0                    # replicated objects kept locally up to this; 0 (default) keeps all
-backlog_bytes = 67549713920        # unreplicated bytes past which new artifacts and uploads wait (default a sixteenth of the data file system, 1-64 GiB)
-
 # server only: scheduled online backups ([backup](backup.md)); absent takes none (use `admin backup create` beside a stopped controller)
 [backup]
 dir = "/mnt/backup/sentinel"       # absolute, outside data_dir: another disk or a mounted volume
@@ -150,7 +137,7 @@ max_age_secs = 7776000
 weight = 2
 ```
 
-The three common fields are optional in the file; `listen`, `api_listen`, `public_url`, `placement_order` and `[storage]` are refused for the worker and the worker keys (`controller`, `controller_fingerprint`, `controller_fingerprint_also`, `worker_name`, `enrollment_file`, `cpu_millis`, `memory_bytes`, `git_mirrors`, `labels`, `job_network`, `isolation`, `disk_bytes`, `spool_reserve_bytes`, `spool_quota_bytes`, `cache_budget_bytes`, `mirror_budget_bytes`, `image_budget_bytes`, `tailcat_address`, `metrics_listen`), and `[microvm]` and `[registry_cache]` for the server, as are `[remote_cache] budget_bytes`, `[s3]` and `[backup]` for the worker; `[tailcat]` is accepted by both roles; `controller` and `controller_fingerprint` are set together or not at all, and the other worker keys (including `controller_fingerprint_also`) need them. A worker without a controller configured idles as a lifecycle-only process. Empty files use the logging defaults above and the role data path:
+The three common fields are optional in the file; `listen`, `api_listen`, `public_url`, `placement_order` and `[storage]` are refused for the worker and the worker keys (`controller`, `controller_fingerprint`, `controller_fingerprint_also`, `worker_name`, `enrollment_file`, `cpu_millis`, `memory_bytes`, `git_mirrors`, `labels`, `job_network`, `isolation`, `disk_bytes`, `spool_reserve_bytes`, `spool_quota_bytes`, `cache_budget_bytes`, `mirror_budget_bytes`, `image_budget_bytes`, `tailcat_address`, `metrics_listen`), and `[microvm]` and `[registry_cache]` for the server, as are `[remote_cache] budget_bytes` and `[backup]` for the worker; `[tailcat]` is accepted by both roles; `controller` and `controller_fingerprint` are set together or not at all, and the other worker keys (including `controller_fingerprint_also`) need them. A worker without a controller configured idles as a lifecycle-only process. Empty files use the logging defaults above and the role data path:
 
 - Server: `/var/lib/sentinel`
 - Worker: `/var/lib/sentinel-worker`
@@ -177,7 +164,7 @@ Optional on-disk controller state configures sources ([sources](sources.md)), ev
 
 Source credentials themselves are sealed with `<data_dir>/master.key` (`admin key create`), the same key-outside-database file second factors use. Repository hook secrets are digests and need no key. Resolution also uses `<data_dir>/intake-work/` as per-delivery scratch space for the repository fetches it makes; it is emptied at startup and never reused.
 
-`--check` validates syntax, effective path shape and currently inspectable filesystem metadata. It does not prove future write access, reserve the directory or validate networking. For the server role it also requires `git` on `PATH` and loads every file the configuration names or the data directory holds (the master key, source destinations, runner policy, the GitHub App, webhook and sign-in files, the mail key, the worker bootstrap section), because a start refuses the same files before it opens the database; run it as the service account, which must own them. S3 files and what only the database can settle are judged at start. The worker role ends its `--check` line with a `runtime:` record of what the host would state (`kvm`, `nested`, the default executor and the capability bits such as `isolation.microvm`, plus the reason KVM is absent when it is); it opens `/dev/kvm` and creates and closes a throwaway VM to do so, starts nothing else and writes nothing. With no controller configured it describes the host with `isolation = "auto"` and no `[microvm]` section, so `isolation.microvm` appears only when a controller link and a usable `[microvm]` setup are configured. An `isolation = "microvm"` that cannot be met fails `--check` with the same error as startup. Actual startup creates missing directories and reports initialization failures.
+`--check` validates syntax, effective path shape and currently inspectable filesystem metadata. It does not prove future write access, reserve the directory or validate networking. For the server role it also requires `git` on `PATH` and loads every file the configuration names or the data directory holds (the master key, source destinations, runner policy, the GitHub App, webhook and sign-in files, the mail key, the worker bootstrap section), because a start refuses the same files before it opens the database; run it as the service account, which must own them. What only the database can settle is judged at start. The worker role ends its `--check` line with a `runtime:` record of what the host would state (`kvm`, `nested`, the default executor and the capability bits such as `isolation.microvm`, plus the reason KVM is absent when it is); it opens `/dev/kvm` and creates and closes a throwaway VM to do so, starts nothing else and writes nothing. With no controller configured it describes the host with `isolation = "auto"` and no `[microvm]` section, so `isolation.microvm` appears only when a controller link and a usable `[microvm]` setup are configured. An `isolation = "microvm"` that cannot be met fails `--check` with the same error as startup. Actual startup creates missing directories and reports initialization failures.
 
 ### Optional Tailcat transport
 

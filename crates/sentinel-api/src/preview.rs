@@ -236,7 +236,7 @@ pub(crate) fn entry(state: &State, request: &Request, run: &str, art: &str, quer
     };
     let mut reader = state
         .objects
-        .open_entry(tenant, entry.digest, entry.len)
+        .open_entry(tenant, entry.digest)
         .map_err(store_error)?;
     let mut headers = vec![
         header("content-type", kind.content_type(&entry.path)),

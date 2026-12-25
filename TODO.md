@@ -47,7 +47,7 @@ What a session cannot supply. Ask early.
 | X4 | Where the pinned Tailcat v0.6.0 helper comes from: the controller, an upstream fetch or the operator, and its licence | the final enrollment flow (Q11, V01) | operator-supplied helper, direct TLS default |
 | X5 | Fork-PR secret policy. Today `pull_request` runs get bound secrets, manual runs never do, and fork PRs are refused (`fork_pr`, `crates/sentinel-intake/src/resolve.rs`). Options and a recommendation: [fork pull requests](docs/fork-pull-requests.md#the-owner-decision-x5) | RW05's closure | keep `fork_pr` refused as the v0.1 limit |
 | X6 | Approval and a separate disposable host for B09's destructive scenarios; an operator-owned DERP and a pinned Tailcat install for the relay scenario | Wave 4's destructive and relay scenarios | run the rest, record those as blocked |
-| X7 | Real MCP clients (X07), hosted S3 buckets (R03a), a GitLab TLS and a Forgejo SSH fixture (G08a), a desktop browser (O07, CLI login launch), a Resend key and domain, a registered GitHub OAuth app for real github.com sign-in, separate real networks for Tailcat NAT traversal | those checks only | list each as an unverified limit in V06 |
+| X7 | Real MCP clients (X07), a GitLab TLS and a Forgejo SSH fixture (G08a), a desktop browser (O07, CLI login launch), a Resend key and domain, a registered GitHub OAuth app for real github.com sign-in, separate real networks for Tailcat NAT traversal | those checks only | list each as an unverified limit in V06 |
 | X8 | N00's order (Windows guests before the native executor); whether pre-rule evidence ("Parts 09–11 re-audit", WSL2 runs dated 2026-09-27) is re-run before Wave 1 | nothing in v0.1 | leave as recorded |
 
 ## Wave 2 — measurements on `reference-host`
@@ -68,7 +68,7 @@ What a session cannot supply. Ask early.
 1. **Benches with only smoke records:**
    - log-ack (one `fdatasync` per burst).
    - The checks lane (the commit-notifier wake).
-   - S3 hashing and backup rehash.
+   - Backup rehash.
    - `bench-noop --interleave`, scoped and Podman.
    - The shuffled `bench/f07-storage.sh` and `bench/k02-cache-clone.sh` re-runs.
 2. **Store:**

@@ -79,9 +79,3 @@ tests were **broken** and therefore not listed, and whether the scan stopped at 
 The web interface shows the same figures at **History → Flaky tests**
 ([web interface](web-ui.md#views)), and the read-only MCP tool
 `list_flaky_tests` serves them as untrusted, deterministic counts ([MCP](mcp.md)).
-
-## What is not here
-
-Nothing on this path asks a model anything and no answer of this list is an inference. An AI
-analysis of a flaky test is a summary of messages beside it, labelled as such, and never changes
-what this list says ([AI](ai.md)).

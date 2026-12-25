@@ -1509,10 +1509,9 @@ pub fn refuse_delivery(
     Ok(None)
 }
 
-/// The values an attempt was registered, for the evidence bundle's second redaction pass (Y02).
+/// The values an attempt was registered, for the evidence bundle's second redaction pass.
 ///
-/// The first pass ran in the worker before any byte reached the spool
-/// ([redaction](../docs/ai.md#the-guarantees)), so this is not what keeps a value out of a stored
+/// The first pass ran in the worker before any byte reached the spool, so this is not what keeps a value out of a stored
 /// log: it restores the same guarantee over what the bundle assembles, where a value the attempt
 /// used can still meet text from a later request. The set is what the attempt's delivery recorded
 /// using, which is the only record of which versions that attempt actually held: a version rotated

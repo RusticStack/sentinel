@@ -1,9 +1,9 @@
 //! Redaction runs before any byte reaches the spool, so a stored log never holds a registered value.
 //! It lives here because two holders apply the same one: the worker before a byte reaches the spool,
-//! and the controller again over an AI evidence bundle (Y02), which must redact the way the log was
-//! redacted or not at all.
+//! and the controller again over an evidence bundle, which must redact the way the log was redacted
+//! or not at all.
 
-use std::borrow::Cow;
+use std::{borrow::Cow, ops::Range};
 
 use crate::logs::Stream;
 
@@ -227,7 +227,13 @@ impl Redactor {
         let mut buf = std::mem::take(&mut self.carry[stream as usize]);
         buf.extend_from_slice(chunk);
         let mut out = Vec::with_capacity(buf.len());
-        let at = self.scan(&buf, true, &mut out);
+        let mut plain = 0;
+        let at = self.scan(&buf, true, |value| {
+            out.extend_from_slice(&buf[plain..value.start]);
+            out.extend_from_slice(REPLACEMENT);
+            plain = value.end;
+        });
+        out.extend_from_slice(&buf[plain..at]);
         buf[..at].fill(0);
         buf.drain(..at);
         self.carry[stream as usize] = buf;
@@ -235,14 +241,17 @@ impl Redactor {
     }
 
     pub fn redact_all(&mut self, bytes: &[u8]) -> Vec<u8> {
-        let mut out = Vec::with_capacity(bytes.len());
-        if self.secrets.is_empty() {
-            out.extend_from_slice(bytes);
-            return out;
+        let spans = self.spans(bytes);
+        mask(bytes, 0..bytes.len(), &spans).into_owned()
+    }
+
+    /// Where the registered values stand in `bytes`, in order and disjoint: what [`mask`] takes.
+    pub fn spans(&mut self, bytes: &[u8]) -> Vec<Range<usize>> {
+        let mut spans = Vec::new();
+        if !self.secrets.is_empty() {
+            self.scan(bytes, false, |value| spans.push(value));
         }
-        let at = self.scan(bytes, false, &mut out);
-        out.extend_from_slice(&bytes[at..]);
-        out
+        spans
     }
 
     pub fn excerpt(&self, tail: &[u8], wrapped: bool) -> String {
@@ -270,7 +279,9 @@ impl Redactor {
         text
     }
 
-    fn scan(&mut self, buf: &[u8], hold: bool, out: &mut Vec<u8>) -> usize {
+    /// Reports each value in `buf` and returns where the scan stopped: at the end, or with `hold` where
+    /// a value the next chunk may complete begins.
+    fn scan(&mut self, buf: &[u8], hold: bool, mut found: impl FnMut(Range<usize>)) -> usize {
         let longest = self.longest;
         let mut starts = std::mem::take(&mut self.starts);
         let matcher = self.matcher();
@@ -317,7 +328,6 @@ impl Redactor {
                 next_hold = candidate();
             }
             let stop = next_hold.unwrap_or(buf.len());
-            let mut plain = at;
             loop {
                 while next > 0 && (starts[next - 1].0 as usize) < at {
                     next -= 1;
@@ -328,16 +338,13 @@ impl Redactor {
                 }
                 let (pos, len) = starts[next - 1];
                 next -= 1;
-                out.extend_from_slice(&buf[plain..pos as usize]);
-                out.extend_from_slice(REPLACEMENT);
                 at = pos as usize + len as usize;
-                plain = at;
+                found(pos as usize..at);
                 if at > stop {
                     break;
                 }
             }
             if at == stop {
-                out.extend_from_slice(&buf[plain..at]);
                 break;
             }
         }
@@ -348,6 +355,25 @@ impl Redactor {
     pub fn flush(&mut self, stream: Stream) -> Vec<u8> {
         std::mem::take(&mut self.carry[stream as usize])
     }
+}
+
+/// `bytes[window]` with each span that touches it written as [`REPLACEMENT`]. `spans` are in order and
+/// disjoint; one that crosses the window's edge is replaced on both sides of it.
+pub fn mask<'a>(bytes: &'a [u8], window: Range<usize>, spans: &[Range<usize>]) -> Cow<'a, [u8]> {
+    let first = spans.partition_point(|span| span.end <= window.start);
+    let last = spans.partition_point(|span| span.start < window.end);
+    if first >= last {
+        return Cow::Borrowed(&bytes[window]);
+    }
+    let mut out = Vec::with_capacity(window.len());
+    let mut plain = window.start;
+    for span in &spans[first..last] {
+        out.extend_from_slice(&bytes[plain..span.start.max(plain)]);
+        out.extend_from_slice(REPLACEMENT);
+        plain = span.end.min(window.end);
+    }
+    out.extend_from_slice(&bytes[plain..window.end]);
+    Cow::Owned(out)
 }
 
 pub fn excerpt(bytes: &[u8]) -> String {
@@ -794,6 +820,20 @@ mod tests {
         }
         out.extend(r.flush(Stream::Stdout));
         assert_eq!(out, REPLACEMENT);
+    }
+
+    #[test]
+    fn a_span_across_windows_is_masked_in_each() {
+        let text = b"one SECRET two KEY";
+        let spans = [4..10, 15..18];
+        let masked = |window| mask(text, window, &spans).into_owned();
+        assert_eq!(masked(0..18), b"one *** two ***");
+        assert_eq!(masked(0..6), b"one ***");
+        assert_eq!(masked(5..8), b"***");
+        assert_eq!(masked(8..14), b"*** two");
+        assert_eq!(masked(8..16), b"*** two ***");
+        assert!(matches!(mask(text, 0..4, &spans), Cow::Borrowed(b"one ")));
+        assert!(matches!(mask(text, 10..14, &spans), Cow::Borrowed(b" two")));
     }
 
     #[test]

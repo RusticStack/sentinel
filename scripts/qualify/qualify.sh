@@ -142,7 +142,7 @@ else skip local-mode "needs --server-pkg, --worker-pkg, rootless Podman (${podma
 
 # --- state and recovery ----------------------------------------------------------------------
 run_stage upgrade plain $NX -p sentinel-store --test upgrade --test authorization --test storage
-run_stage recovery plain $NX -p sentinel-store --test backup --test backup_drill --test replicate -p sentinel-worker --test recovery --test crash_consistency
+run_stage recovery plain $NX -p sentinel-store --test backup --test backup_drill -p sentinel-worker --test recovery --test crash_consistency
 
 # --- tenancy and loss ------------------------------------------------------------------------
 run_stage revocation plain $NX -p sentinel-store --test tenancy --test tenant_access --test tenancy_isolation --test cross_tenant --test local_auth --test oauth_service --test oauth_tokens -p sentinel-api --test tenant_isolation -p sentinel --test tenant_isolation -p sentinel-link --test fleet

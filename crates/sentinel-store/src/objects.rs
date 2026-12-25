@@ -99,7 +99,7 @@ fn unpin(pins: &mut HashMap<(TenantId, Digest), u64>, key: (TenantId, Digest)) {
     }
 }
 
-/// A counted pin over many objects. Eviction skips every key while the guard lives; dropping it releases the counts in one pass.
+/// A counted pin over many objects. Reclamation skips every key while the guard lives; dropping it releases the counts in one pass.
 pub struct ObjectPins {
     pins: Pins,
     keys: Vec<(TenantId, Digest)>,
@@ -371,9 +371,6 @@ pub struct Manifest {
 #[derive(Debug, Default)]
 pub struct Recovery {
     pub staged: u32,
-    /// Local files of objects marked evicted, left by an eviction that stopped between its mark and its unlink.
-    /// The external copy is verified, so they were removed.
-    pub evicted_leftovers: u32,
     pub orphans: Vec<PathBuf>,
     pub corrupt: Vec<PathBuf>,
     pub missing: Vec<PathBuf>,
@@ -411,22 +408,9 @@ pub struct Objects {
     sweep_cursor: Mutex<Option<String>>,
     admission: OnceLock<Arc<Admission>>,
     deployment: Mutex<crate::retention::Deployment>,
-    remote: OnceLock<Arc<dyn Remote>>,
-    rehydrated: Mutex<Vec<(TenantId, Digest)>>,
-    replication: OnceLock<Arc<crate::replicate::Status>>,
     maintenance: Mutex<()>,
     backups: OnceLock<Arc<dyn crate::backup::Control>>,
 }
-
-pub trait Remote: Send + Sync {
-    fn fetch(&self, key: &str, out: &mut dyn Write) -> Result<u64>;
-    /// One ranged read: a body of exactly `len` bytes starting at `offset` (`len` is at least 1), streamed from
-    /// the service. Nothing is buffered here and a body that ends short is the caller's read error.
-    fn read_range(&self, key: &str, offset: u64, len: u64) -> Result<Box<dyn Read + Send>>;
-}
-
-/// The span of one ranged request when an evicted object streams back (each gets its own timeout budget).
-pub const REMOTE_RANGE_BYTES: u64 = 32 << 20;
 
 pub fn manifest_relpath(tenant: TenantId, kind: u8, name: &[u8], version: u64) -> PathBuf {
     PathBuf::from(MANIFESTS_DIR)
@@ -442,11 +426,6 @@ pub fn object_relpath(tenant: TenantId, digest: &Digest) -> PathBuf {
         .join(tenant.to_string())
         .join(&hex[..2])
         .join(hex)
-}
-
-pub fn remote_key(tenant: TenantId, digest: &Digest) -> String {
-    let hex = digest.to_string();
-    format!("objects/{tenant}/{}/{hex}", &hex[..2])
 }
 
 fn content_matches(path: &Path, len: u64, digest: Digest, buf: &mut [u8]) -> bool {
@@ -468,28 +447,6 @@ fn content_matches(path: &Path, len: u64, digest: Digest, buf: &mut [u8]) -> boo
     got_total == len && Digest(*hasher.finalize().as_bytes()) == digest
 }
 
-struct Hashing<'a> {
-    file: &'a mut File,
-    hasher: blake3::Hasher,
-    len: u64,
-    limit: u64,
-}
-
-impl Write for Hashing<'_> {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        if self.len + buf.len() as u64 > self.limit {
-            return Err(std::io::Error::other("remote object longer than its row"));
-        }
-        let n = self.file.write(buf)?;
-        self.hasher.update(&buf[..n]);
-        self.len += n as u64;
-        Ok(n)
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        self.file.flush()
-    }
-}
-
 impl Objects {
     pub fn open(root: impl Into<PathBuf>) -> Result<Objects> {
         let root = root.into();
@@ -506,9 +463,6 @@ impl Objects {
             sweep_cursor: Mutex::new(None),
             admission: OnceLock::new(),
             deployment: Mutex::new(crate::retention::Deployment::default()),
-            remote: OnceLock::new(),
-            rehydrated: Mutex::new(Vec::new()),
-            replication: OnceLock::new(),
             maintenance: Mutex::new(()),
             backups: OnceLock::new(),
         })
@@ -538,89 +492,24 @@ impl Objects {
         self.backups.get()
     }
 
-    pub fn set_replication(&self, status: Arc<crate::replicate::Status>) {
-        let _ = self.replication.set(status);
+    fn open_file(&self, tenant: TenantId, digest: Digest) -> Result<File> {
+        File::open(self.object_path(tenant, &digest)).map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => Error::Corrupt("object missing"),
+            _ => Error::Io(e),
+        })
     }
 
-    pub fn replication(&self) -> Option<&Arc<crate::replicate::Status>> {
-        self.replication.get()
-    }
-
-    pub fn set_remote(&self, remote: Arc<dyn Remote>) {
-        let _ = self.remote.set(remote);
-    }
-
-    fn open_local(&self, tenant: TenantId, digest: Digest, len: u64) -> Result<File> {
-        let path = self.object_path(tenant, &digest);
-        match File::open(&path) {
-            Ok(file) => return Ok(file),
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(Error::Io(e)),
-            Err(_) => {}
-        }
-        let Some(remote) = self.remote.get() else {
-            return Err(Error::Corrupt("object missing"));
-        };
-        let _alone = self.in_flight.enter(Work::Fetch(tenant, digest));
-        if let Ok(file) = File::open(&path) {
-            return Ok(file);
-        }
-        let tmp = self.tmp();
-        let mut staged = OpenOptions::new().create_new(true).write(true).open(&tmp)?;
-        let fetched = {
-            let mut out = Hashing {
-                file: &mut staged,
-                hasher: blake3::Hasher::new(),
-                len: 0,
-                limit: len,
-            };
-            let got = remote.fetch(&remote_key(tenant, &digest), &mut out);
-            got.map(|_| (out.len, Digest(*out.hasher.finalize().as_bytes())))
-        };
-        let placed = match fetched {
-            Ok((got, hashed)) if got == len && hashed == digest => (|| {
-                staged.sync_data()?;
-                drop(staged);
-                if let Some(parent) = path.parent() {
-                    self.ensure_dir(parent)?;
-                }
-                fs::rename(&tmp, &path)?;
-                if let Some(parent) = path.parent() {
-                    sync_dir(parent)?;
-                }
-                Ok(())
-            })(),
-            Ok(_) => Err(Error::Corrupt("remote object content")),
-            Err(e) => Err(e),
-        };
-        if placed.is_err() {
-            let _ = fs::remove_file(&tmp);
-        }
-        placed?;
-        self.rehydrated
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .push((tenant, digest));
-        Ok(File::open(&path)?)
-    }
-
-    pub fn take_rehydrated(&self) -> Vec<(TenantId, Digest)> {
-        std::mem::take(&mut *self.rehydrated.lock().unwrap_or_else(|p| p.into_inner()))
-    }
-
-    pub fn evict_files(&self, victims: &[(TenantId, Digest)]) -> Vec<(TenantId, Digest)> {
-        let pins = lock_pins(&self.pins);
-        victims
-            .iter()
-            .filter(|key| !pins.contains_key(key))
-            .filter(|(tenant, digest)| {
-                let path = self.object_path(*tenant, digest);
-                match fs::remove_file(&path) {
-                    Ok(()) => true,
-                    Err(e) => e.kind() == std::io::ErrorKind::NotFound,
-                }
-            })
-            .copied()
-            .collect()
+    /// Opens one manifest entry for streaming without a metadata round trip: the manifest already names the
+    /// object's digest and length. The file is pinned while the reader lives. The caller verifies the bytes;
+    /// nothing here does.
+    pub fn open_entry(&self, tenant: TenantId, digest: Digest) -> Result<Reader> {
+        let file = self.open_file(tenant, digest)?;
+        *lock_pins(&self.pins).entry((tenant, digest)).or_insert(0) += 1;
+        Ok(Reader {
+            file,
+            key: (tenant, digest),
+            pins: Arc::clone(&self.pins),
+        })
     }
 
     pub fn set_admission(&self, admission: Arc<Admission>) {
@@ -1134,14 +1023,6 @@ impl Objects {
             )?)
     }
 
-    pub fn open_object(&self, conn: &Connection, tenant: TenantId, digest: Digest) -> Result<File> {
-        self.meta(conn, tenant, digest)?;
-        File::open(self.object_path(tenant, &digest)).map_err(|e| match e.kind() {
-            std::io::ErrorKind::NotFound => Error::Corrupt("object missing"),
-            _ => Error::Io(e),
-        })
-    }
-
     pub fn read(
         &self,
         conn: &Connection,
@@ -1150,7 +1031,7 @@ impl Objects {
         out: &mut impl Write,
     ) -> Result<u64> {
         let meta = self.meta(conn, tenant, digest)?;
-        let mut file = self.open_local(tenant, digest, meta.len)?;
+        let mut file = self.open_file(tenant, digest)?;
         let mut hasher = blake3::Hasher::new();
         let mut buf = vec![0u8; CHUNK];
         let mut len = 0u64;
@@ -1397,9 +1278,8 @@ impl Objects {
                 report.staged += 1;
             }
         }
-        let mut committed: HashMap<(TenantId, Digest), (u64, bool)> = HashMap::new();
-        let mut rows =
-            conn.prepare("SELECT tenant_id, digest, len, evicted_ms IS NOT NULL FROM objects")?;
+        let mut committed: HashMap<(TenantId, Digest), u64> = HashMap::new();
+        let mut rows = conn.prepare("SELECT tenant_id, digest, len FROM objects")?;
         let mut query = rows.query([])?;
         while let Some(row) = query.next()? {
             let tenant = tenant_from(row.get::<_, Vec<u8>>(0)?)?;
@@ -1407,10 +1287,7 @@ impl Objects {
                 <[u8; 32]>::try_from(row.get::<_, Vec<u8>>(1)?.as_slice())
                     .map_err(|_| Error::Corrupt("object digest"))?,
             );
-            committed.insert(
-                (tenant, digest),
-                (row.get::<_, i64>(2)? as u64, row.get(3)?),
-            );
+            committed.insert((tenant, digest), row.get::<_, i64>(2)? as u64);
         }
         drop(query);
         drop(rows);
@@ -1428,10 +1305,8 @@ impl Objects {
             };
             self.walk_objects(&entry.path(), tenant, &mut committed, &mut report, &mut buf)?;
         }
-        for ((tenant, digest), (_, evicted)) in committed {
-            if !evicted {
-                report.missing.push(self.object_path(tenant, &digest));
-            }
+        for (tenant, digest) in committed.into_keys() {
+            report.missing.push(self.object_path(tenant, &digest));
         }
         self.recover_manifests(conn, &mut report)?;
         let mut open = HashSet::new();
@@ -1460,7 +1335,7 @@ impl Objects {
         &self,
         dir: &Path,
         tenant: TenantId,
-        committed: &mut HashMap<(TenantId, Digest), (u64, bool)>,
+        committed: &mut HashMap<(TenantId, Digest), u64>,
         report: &mut Recovery,
         buf: &mut [u8],
     ) -> Result<()> {
@@ -1481,13 +1356,7 @@ impl Objects {
                 let digest = Digest::parse(&name.to_string_lossy());
                 match (valid_name, digest) {
                     (true, Ok(digest)) => match committed.remove(&(tenant, digest)) {
-                        Some((_, true)) => {
-                            // Evicted rows are committed only after the external copy is verified, and nothing reads the file
-                            // while the row says so; at startup no fetch is placing one either.
-                            fs::remove_file(&path)?;
-                            report.evicted_leftovers += 1;
-                        }
-                        Some((len, false)) if entry.metadata()?.len() == len => {
+                        Some(len) if entry.metadata()?.len() == len => {
                             if !content_matches(&path, len, digest, buf) {
                                 report.corrupt.push(path);
                             }
@@ -1538,8 +1407,7 @@ impl Objects {
     }
 
     pub fn verify(&self, conn: &Connection) -> Result<Vec<Corrupt>> {
-        let mut rows =
-            conn.prepare("SELECT tenant_id, digest, len FROM objects WHERE evicted_ms IS NULL")?;
+        let mut rows = conn.prepare("SELECT tenant_id, digest, len FROM objects")?;
         let mut query = rows.query([])?;
         let mut listed = Vec::new();
         while let Some(row) = query.next()? {
@@ -1576,45 +1444,7 @@ impl Objects {
         digest: Digest,
     ) -> Result<(Reader, u64)> {
         let meta = self.meta(conn, tenant, digest)?;
-        let file = self.open_local(tenant, digest, meta.len)?;
-        *lock_pins(&self.pins).entry((tenant, digest)).or_insert(0) += 1;
-        Ok((
-            Reader {
-                file,
-                key: (tenant, digest),
-                pins: Arc::clone(&self.pins),
-            },
-            meta.len,
-        ))
-    }
-
-    /// Opens one manifest entry for streaming without a metadata round trip: the manifest already names the
-    /// object's digest and length. A local file is pinned like [`Objects::open_read`]'s; an object eviction
-    /// removed streams from the external copy in ranged reads instead of being placed back on disk first, so no
-    /// file is created and the first byte waits for one request, not for the whole object. The caller verifies the
-    /// bytes against `digest` and `len`; nothing here does.
-    pub fn open_entry(&self, tenant: TenantId, digest: Digest, len: u64) -> Result<EntryReader> {
-        match File::open(self.object_path(tenant, &digest)) {
-            Ok(file) => {
-                *lock_pins(&self.pins).entry((tenant, digest)).or_insert(0) += 1;
-                Ok(EntryReader::Local(Reader {
-                    file,
-                    key: (tenant, digest),
-                    pins: Arc::clone(&self.pins),
-                }))
-            }
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(Error::Io(e)),
-            Err(_) => {
-                let remote = self.remote.get().ok_or(Error::Corrupt("object missing"))?;
-                Ok(EntryReader::Remote(RemoteReader {
-                    remote: Arc::clone(remote),
-                    key: remote_key(tenant, &digest),
-                    offset: 0,
-                    len,
-                    body: None,
-                }))
-            }
-        }
+        Ok((self.open_entry(tenant, digest)?, meta.len))
     }
 
     pub fn reader_active(&self, tenant: TenantId, digest: Digest) -> bool {
@@ -1622,7 +1452,7 @@ impl Objects {
     }
 
     /// Pins a set of live objects without opening every file. The caller uses this when it must know the files
-    /// cannot be evicted across a long checksum or copy pass; opening every object would cost a file descriptor each.
+    /// cannot be removed across a long checksum or copy pass; opening every object would cost a file descriptor each.
     pub fn pin_objects(&self, keys: Vec<(TenantId, Digest)>) -> ObjectPins {
         let mut pins = lock_pins(&self.pins);
         for key in &keys {
@@ -1780,7 +1610,7 @@ impl Objects {
             admission,
         };
         {
-            let _io = self.in_flight.enter(Work::Upload(id));
+            let _io = self.in_flight.enter(id);
             let mut file = OpenOptions::new().write(true).open(self.upload_path(id))?;
             file.seek(SeekFrom::Start(offset))?;
             file.write_all(bytes)?;
@@ -1882,7 +1712,7 @@ impl Objects {
             return Err(Error::InvalidInput("upload incomplete"));
         }
         let path = self.upload_path(id);
-        let _io = self.in_flight.enter(Work::Upload(id));
+        let _io = self.in_flight.enter(id);
         let recovered = !path.exists();
         let digest = if recovered {
             row.digest.ok_or(Error::Corrupt("upload file"))?
@@ -2522,69 +2352,6 @@ impl Read for Reader {
     }
 }
 
-/// An entry's bytes: the pinned local file, or the external copy of an object eviction removed.
-pub enum EntryReader {
-    Local(Reader),
-    Remote(RemoteReader),
-}
-
-impl EntryReader {
-    pub fn is_remote(&self) -> bool {
-        matches!(self, EntryReader::Remote(_))
-    }
-}
-
-impl Read for EntryReader {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        match self {
-            EntryReader::Local(reader) => reader.read(buf),
-            EntryReader::Remote(reader) => reader.read(buf),
-        }
-    }
-}
-
-pub struct RemoteReader {
-    remote: Arc<dyn Remote>,
-    key: String,
-    offset: u64,
-    len: u64,
-    /// The current range's body and the bytes it still owes.
-    body: Option<(Box<dyn Read + Send>, u64)>,
-}
-
-impl Read for RemoteReader {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        loop {
-            if self.offset >= self.len || buf.is_empty() {
-                return Ok(0);
-            }
-            let Some((body, left)) = self.body.as_mut() else {
-                let span = (self.len - self.offset).min(REMOTE_RANGE_BYTES);
-                let body = self
-                    .remote
-                    .read_range(&self.key, self.offset, span)
-                    .map_err(|_| std::io::Error::other("external copy unavailable"))?;
-                self.body = Some((body, span));
-                continue;
-            };
-            let want = buf.len().min(usize::try_from(*left).unwrap_or(usize::MAX));
-            let got = body.read(&mut buf[..want])?;
-            if got == 0 {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::UnexpectedEof,
-                    "external copy ended short",
-                ));
-            }
-            *left -= got as u64;
-            self.offset += got as u64;
-            if *left == 0 {
-                self.body = None;
-            }
-            return Ok(got);
-        }
-    }
-}
-
 impl Seek for Reader {
     fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
         self.file.seek(pos)
@@ -2680,42 +2447,36 @@ impl Drop for Charge {
     }
 }
 
-/// File work that must not run twice at once.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-enum Work {
-    Upload(UploadId),
-    Fetch(TenantId, Digest),
-}
-
-/// The work running now. Work on one key waits for that key alone, however long another upload takes to hash.
+/// The uploads whose file work runs now, which must not run twice at once. Work on one waits for that one
+/// alone, however long another takes to hash.
 #[derive(Default)]
 struct InFlight {
-    keys: Mutex<HashSet<Work>>,
+    uploads: Mutex<HashSet<UploadId>>,
     done: Condvar,
 }
 
 impl InFlight {
-    fn enter(&self, work: Work) -> Entered<'_> {
-        let mut keys = self.keys.lock().unwrap_or_else(|p| p.into_inner());
-        while !keys.insert(work) {
-            keys = self.done.wait(keys).unwrap_or_else(|p| p.into_inner());
+    fn enter(&self, upload: UploadId) -> Entered<'_> {
+        let mut uploads = self.uploads.lock().unwrap_or_else(|p| p.into_inner());
+        while !uploads.insert(upload) {
+            uploads = self.done.wait(uploads).unwrap_or_else(|p| p.into_inner());
         }
-        Entered { all: self, work }
+        Entered { all: self, upload }
     }
 }
 
 struct Entered<'a> {
     all: &'a InFlight,
-    work: Work,
+    upload: UploadId,
 }
 
 impl Drop for Entered<'_> {
     fn drop(&mut self) {
         self.all
-            .keys
+            .uploads
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .remove(&self.work);
+            .remove(&self.upload);
         self.all.done.notify_all();
     }
 }

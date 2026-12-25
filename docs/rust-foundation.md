@@ -9,7 +9,7 @@ Cargo.toml                    workspace, shared package metadata and lint policy
 Cargo.lock                    committed dependency resolution
 rust-toolchain.toml           exact compiler/tooling pin
 crates/sentinel/              the executable: CLI, role lifecycles, role features
-crates/sentinel-*/            libraries by boundary (store, api, link, worker, s3, ...)
+crates/sentinel-*/            libraries by boundary (store, api, link, worker, ...)
 ```
 
 The executable includes feature-gated server and worker lifecycles on Linux, with each role running as a separate process. Add crates only when an implemented boundary justifies them; avoid empty crates.
@@ -89,11 +89,11 @@ Also check `server` and `worker` individually on Linux, and verify each is rejec
 | Linux role configuration | Optional `serde` derive and `toml` with only std/parse/serde | Compiled only with server or worker on Linux; strict bounded file input |
 | Linux signal handling | Optional `ctrlc` with termination feature | SIGINT/SIGTERM/SIGHUP delivered to a bounded main-thread notification channel |
 | Linux diagnostics/IDs | Optional `tracing` (std only), `tracing-subscriber` (std/fmt/json/registry, defaults off), `uuid` v4 | Structured events, explicit context propagation, bounded stderr queue; no network exporter or tracing environment filter |
-| Storage, TLS, HTTP | `rusqlite` (bundled SQLite), `rustls` with `ring`, `ureq` with rustls | Used by the store, link, S3 and API crates; no async runtime |
+| Storage, TLS, HTTP | `rusqlite` (bundled SQLite), `rustls` with `ring`, `ureq` with rustls | Used by the store, link and API crates; no async runtime |
 | Development tooling | Pinned Cargo, rustfmt, Clippy | Toolchain components, not production services |
 | OS/runtime prerequisites | Native linker/SDK for linking | Git is a runtime tool of the server and the worker (with an SSH client for `ssh://` remotes), rootless Podman of the worker; the CLI needs neither |
 | UI | Next.js server in `web/` ([web UI](web-ui.md)) | A separate `sentinel-web` process; not part of the Rust build |
-| S3 / Tailcat | `sentinel-s3` client; Tailcat helper | Optional; no mandatory external service |
+| Tailcat | Tailcat helper | Optional; no mandatory external service |
 
 There is no `[workspace.dependencies]` catalog. Exact versions, including proc-macro and platform transitive dependencies, are committed in `Cargo.lock`. Only `crates/sentinel-bench` has a build script; maintained dependencies may use build scripts and proc macros. Inspect `cargo tree --locked --edges normal,build` with the selected target/features to distinguish the production tree from dev-only and inactive lockfile packages. Work lanes and bounded queue plumbing use the standard library.
 

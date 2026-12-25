@@ -433,7 +433,6 @@ fn backup(args: &crate::cli::BackupArgs) -> Result<(), Error> {
                     "objects": report.objects,
                     "objects_copied": report.objects_copied,
                     "object_bytes_copied": report.object_bytes_copied,
-                    "objects_remote_only": report.objects_remote,
                     "objects_corrupt": report.objects_corrupt,
                     "objects_missing": report.objects_missing,
                     "partials_removed": report.partials_removed,
@@ -489,7 +488,6 @@ fn backup(args: &crate::cli::BackupArgs) -> Result<(), Error> {
                     "integrity": check.integrity,
                     "metadata_matches": check.metadata_matches,
                     "objects_checked": check.objects_checked,
-                    "objects_remote_only": check.objects_remote,
                     "manifests_checked": check.manifests_checked,
                     "config_checked": check.config_checked,
                     "missing": check.missing,
@@ -575,7 +573,6 @@ fn restore(
             "id": id,
             "data_dir": data_dir.display().to_string(),
             "objects": restored.objects,
-            "objects_remote_only": restored.objects_remote,
             "manifests": restored.manifests,
             "log_files": restored.log_files,
             "config_files": restored.config_files,
@@ -586,7 +583,6 @@ fn restore(
             "total_ms": started.elapsed().as_millis() as u64,
             "recovery": {
                 "orphans": recovery.orphans.len(),
-                "evicted_leftovers": recovery.evicted_leftovers,
                 "corrupt": recovery.corrupt.len(),
                 "missing": recovery.missing.len(),
             },
@@ -601,12 +597,6 @@ fn restore(
         eprintln!(
             "{} objects were already missing or corrupt when the backup was taken and are not restored; recovery names them",
             restored.objects_unavailable.len()
-        );
-    }
-    if restored.objects_remote > 0 {
-        eprintln!(
-            "{} objects live only in the external S3 copy: configure the same [s3] section to read them",
-            restored.objects_remote
         );
     }
     Ok(())
@@ -2247,7 +2237,6 @@ fn objects(args: &ObjectsArgs) -> Result<(), Error> {
                 "{}",
                 serde_json::json!({
                     "staged": report.staged,
-                    "evicted_leftovers": report.evicted_leftovers,
                     "orphans": report.orphans.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
                     "corrupt": report.corrupt.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
                     "missing": report.missing.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),

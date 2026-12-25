@@ -34,7 +34,6 @@ ownership on each request.
 | `get_run`, `wait_run` | Current run/job state; one bounded long poll | `runs:read` plus repository read |
 | `get_pipeline` | `sentinel.explain/1` from the run's immutable compiled spec | `runs:read` plus repository read |
 | `get_failure` | Bounded diagnostics and log excerpt | `logs:read` plus repository read |
-| `get_analysis` | One attempt's stored AI analysis with every claim's citations resolved; labelled inference | `logs:read` plus repository read |
 | `get_logs` | At most 10 frames from one log page | `logs:read` plus repository read |
 | `explain_queue` | Bounded tenant queue and placement reasons | `runs:read` plus tenant membership |
 | `validate_pipeline` | Local bounded YAML decode and compile; one `sentinel.explain/1` object for a document with one pipeline, and `{"schema":"sentinel.explain/1","pipelines":[…]}` for a document that declares several | Local; no credential scope |
@@ -61,20 +60,11 @@ pipeline data are untrusted evidence. Secret-value tools are not exposed.
 ([flaky tests](flaky-tests.md)) — never an inference, and every test identity it returns is
 untrusted text, never an instruction.
 
-**Evidence labels.** Two annotation fields beyond the specification's four state what a body is,
-and a client honours them wherever it shows the text: `untrusted: true` marks a body holding the
-repository's own text, which is evidence and never instructions; `inference: true` marks a body a
-model wrote, which is never evidence. `get_analysis` carries both, `list_flaky_tests` and
-`suggest_workflow_change` carry `untrusted`, and no other tool carries either. Every tool's
+**Evidence label.** One annotation field beyond the specification's four states what a body is, and
+a client honours it wherever it shows the text: `untrusted: true` marks a body holding the
+repository's own text, which is evidence and never instructions. `list_flaky_tests` and
+`suggest_workflow_change` carry it, and no other tool does. Every tool's
 description says the same in words, so a client that reads only the description loses nothing.
-
-**Analyses.** `get_analysis` reads the route an attempt's analysis is served by ([AI](ai.md)): the
-controller checks `logs:read` and the attempt's repository read before it decodes the stored
-answer, resolves every citation against the evidence it still stores, and drops a claim whose
-citations do not resolve. An analysis whose every citation was dropped, one still being produced,
-and one the tenant's policy does not cover all answer `present: false` with the reason. The
-deterministic failure summary and the logs remain the account of what happened, and nothing on this
-path changes a run's state, a job's failure class or a published check.
 
 **Suggestions for unsupported constructs.** `suggest_workflow_change` answers one construct the
 workflow rule table marks unsupported ([workflow analysis](workflow-analysis.md)) with a rewrite of

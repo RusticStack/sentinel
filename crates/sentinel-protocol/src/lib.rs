@@ -1,5 +1,4 @@
 pub mod agent;
-pub mod analysis;
 #[cfg(feature = "archive")]
 pub mod archive;
 pub mod cache;
@@ -15,7 +14,6 @@ pub mod mcp;
 pub mod negotiate;
 pub mod oauth;
 pub mod patterns;
-pub mod plan;
 pub mod redact;
 pub mod secrets;
 pub mod source;

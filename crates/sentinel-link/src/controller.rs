@@ -2202,7 +2202,7 @@ impl Inner {
             .clone()
     }
 
-    /// Runs one maintenance pass; `false` when a backup or the replicator holds the maintenance lock and nothing ran.
+    /// Runs one maintenance pass; `false` when a backup holds the maintenance lock and nothing ran.
     fn storage_pass(&self, now: UnixMillis) -> bool {
         // A backup holds this while it snapshots and copies unpinned manifests/logs; the objects it names stay pinned after that hold ends.
         let Some(_maintenance) = self.objects.try_maintenance() else {
@@ -3498,7 +3498,6 @@ impl SessionHandler for Inner {
                     .open_entry(
                         tenant,
                         sentinel_store::objects::Digest::from_bytes(entry.digest),
-                        entry.len,
                     )
                     .map(|reader| Box::new(reader) as Box<dyn std::io::Read + Send>)
                     .map_err(|_| std::io::Error::other("entry unavailable"))
