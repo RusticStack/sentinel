@@ -21,7 +21,7 @@ test.describe("signed out", () => {
     const name = page.getByLabel("User name");
     await expect(name).toBeFocused();
     await expect(name).toHaveAttribute("aria-invalid", "true");
-    await expect(name).toHaveAccessibleDescription("Enter your user name.");
+    await expect(name).toHaveAccessibleDescription("Enter your user name or email address.");
 
     await name.fill("dana");
     await page.getByLabel("Password").fill("wrong");

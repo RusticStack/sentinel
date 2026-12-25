@@ -1,5 +1,5 @@
 /**
- * Pictures of every page in both themes at three widths, for looking at: `node test/shots.ts <directory> [name part]`
+ * Pictures of every page in both themes at three widths, for looking at: `node test/shots.ts <directory> [name pattern]`
  * after `pnpm build`. The browser tests judge behaviour; how it looks takes eyes.
  */
 import { spawn } from "node:child_process";
@@ -7,16 +7,18 @@ import { mkdir } from "node:fs/promises";
 import path from "node:path";
 import { chromium, type Page } from "@playwright/test";
 import { FAILED, FAILED_ATTEMPT, LIVE, LIVE_ATTEMPT } from "./fake/data.ts";
+import { accountShots } from "./shots-account.ts";
 
 const [out = "shots", only = ""] = process.argv.slice(2);
 const origin = "http://127.0.0.1:4395";
 const fake = (what: string, body: object = {}) => fetch(`${origin}/__fake/${what}`, { method: "POST", body: JSON.stringify(body) });
 
-interface Shot {
+export interface Shot {
   path: string;
   before?: () => Promise<unknown>;
   then?: (page: Page) => Promise<unknown>;
   signedOut?: boolean;
+  cookies?: Record<string, string>;
   /** The whole page rather than the first screen. */
   whole?: boolean;
 }
@@ -61,6 +63,7 @@ const SHOTS: Record<string, Shot> = {
     },
   },
   "not-found": { path: "/runs/run_00000000-0000-0000-0000-000000000000" },
+  ...accountShots(fake),
 };
 
 const server = spawn(process.execPath, [path.join(import.meta.dirname, "serve.ts")], {
@@ -72,13 +75,14 @@ const browser = await chromium.launch();
 try {
   while (!(await fetch(`${origin}/healthz`).then((r) => r.ok, () => false))) await new Promise((r) => setTimeout(r, 200));
   for (const [name, shot] of Object.entries(SHOTS)) {
-    if (!name.includes(only)) continue;
+    if (only && !new RegExp(only).test(name)) continue;
     for (const theme of ["light", "dark"] as const) {
       for (const width of [360, 768, 1440]) {
         await fake("reset");
         await shot.before?.();
         const context = await browser.newContext({ viewport: { width, height: width === 360 ? 740 : 900 }, colorScheme: theme });
         if (!shot.signedOut) await context.addCookies([{ name: "__Host-sentinel_session", value: "fake", url: "https://127.0.0.1", secure: true }]);
+        for (const [name, value] of Object.entries(shot.cookies ?? {})) await context.addCookies([{ name, value: encodeURIComponent(value), url: origin }]);
         const page = await context.newPage();
         page.on("console", (message) => message.type() === "error" && console.log(name, theme, width, message.text()));
         page.on("pageerror", (error) => console.log(name, theme, width, error.message));

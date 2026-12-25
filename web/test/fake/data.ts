@@ -15,6 +15,7 @@ import type {
   RunSummary,
   Tenant,
 } from "../../src/api/types.ts";
+import { type AccountWorld, accountWorld } from "./account.ts";
 import { bulkLog, type FakeLog, GrowingLog } from "./log.ts";
 
 const uuid = (n: number) => `019b4c7e-${String(n).padStart(4, "0")}-7000-8000-${String(n * 7919).padStart(12, "0")}`;
@@ -45,6 +46,7 @@ export interface World {
   caches: Map<string, AttemptCaches>;
   failures: Map<string, Failure>;
   logs: Map<string, FakeLog>;
+  account: AccountWorld;
 }
 
 const NO_TIMES: JobTimes = { queued_ms: null, leased_ms: null, preparing_ms: null, running_ms: null, finalizing_ms: null, terminal_ms: null };
@@ -257,6 +259,7 @@ export function world(now = Date.now()): World {
   });
   const main = "refs/heads/main";
   return {
+    account: accountWorld(now),
     me: {
       user: "usr_1",
       username: "dana",

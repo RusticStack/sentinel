@@ -1,0 +1,215 @@
+import { CODE, PASSWORD } from "../fake/account.ts";
+import { audit } from "./audit.ts";
+import { expect, test } from "./base.ts";
+
+const FRESH = "twelve unrelated otters";
+const enrolled = { password: true, mfa: { enrolled: true, pending: false, recovery_codes_remaining: 3 }, identities: [], github_link: true };
+
+test.beforeEach(({ page }) => page.goto("/account"));
+
+test("the menu leads to the account", async ({ page }) => {
+  await page.goto("/");
+  await page.getByRole("button", { name: "dana" }).click();
+  await page.getByRole("link", { name: "Account" }).click();
+  await expect(page.getByRole("heading", { level: 1, name: "Account" })).toBeVisible();
+  await expect(page.getByText("usr_1")).toBeVisible();
+});
+
+test("a wrong current password keeps the form, and a right one signs out everywhere", async ({ page }) => {
+  const form = page.getByRole("region", { name: "Password" });
+  await form.getByLabel("Current password").fill("wrong");
+  await form.getByLabel("New password").fill(FRESH);
+  await form.getByRole("button", { name: "Change password" }).click();
+  await expect(form.getByLabel("Current password")).toBeFocused();
+  await expect(form.getByLabel("Current password")).toHaveAccessibleDescription(/not your current password/);
+  await expect(form.getByLabel("New password")).toHaveValue(FRESH);
+  await form.getByLabel("Current password").fill(PASSWORD);
+  await form.getByRole("button", { name: "Change password" }).click();
+  await expect(page).toHaveURL(/\/login/);
+  await expect(page.getByText("Your password is changed")).toBeVisible();
+});
+
+test("a change that needs a proof asks once, and goes on when it is given", async ({ page, fake }) => {
+  await fake("account", { security: enrolled });
+  await page.reload();
+  const form = page.getByRole("region", { name: "Password" });
+  await form.getByLabel("Current password").fill(PASSWORD);
+  await form.getByLabel("New password").fill(FRESH);
+  await form.getByRole("button", { name: "Change password" }).click();
+
+  const dialog = page.getByRole("dialog", { name: "Confirm that it is you" });
+  const code = dialog.getByLabel("Code from your authenticator app");
+  await expect(code).toBeFocused();
+  await code.fill("000000");
+  await page.keyboard.press("Enter");
+  await expect(code).toHaveAccessibleDescription(/not accepted/);
+
+  await page.keyboard.press("Escape");
+  await expect(dialog).toBeHidden();
+  await expect(form.getByRole("alert")).toHaveText(/Nothing was changed/);
+  await expect(form.getByLabel("New password")).toHaveValue(FRESH);
+
+  await form.getByRole("button", { name: "Change password" }).click();
+  await code.fill("123 456");
+  await page.keyboard.press("Enter");
+  await expect(page).toHaveURL(/\/login/);
+});
+
+test("a recovery code confirms as well, and the proof lasts", async ({ page, fake }) => {
+  await fake("account", { security: enrolled });
+  await page.reload();
+  await expect(page.getByText("3 recovery codes left.")).toBeVisible();
+  await page.getByRole("button", { name: "Replace the codes" }).click();
+  await page.getByRole("button", { name: "Use a recovery code instead" }).click();
+  await expect(page.getByLabel("Recovery code")).toBeFocused();
+  await page.getByLabel("Recovery code").fill("K7WM0-9QXT0");
+  await page.getByRole("button", { name: "Confirm", exact: true }).click();
+
+  const codes = page.getByRole("dialog", { name: "Your new recovery codes" });
+  await expect(codes.getByRole("listitem")).toHaveCount(10);
+  for (let i = 0; i < 3; i++) await page.keyboard.press("Escape");
+  await expect(codes).toBeVisible();
+  await codes.getByRole("button", { name: "Done" }).click();
+  await expect(codes.getByText("Save them first.")).toBeVisible();
+  const download = page.waitForEvent("download");
+  await codes.getByRole("button", { name: "Download" }).click();
+  expect((await download).suggestedFilename()).toBe("sentinel-recovery-codes.txt");
+  await codes.getByLabel("I have saved them").check();
+  await codes.getByRole("button", { name: "Done" }).click();
+  await expect(codes).toBeHidden();
+  await expect(page.getByText("10 recovery codes left.")).toBeVisible();
+
+  await page.getByRole("button", { name: "Link a GitHub account" }).click();
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+});
+
+test("an authenticator app is set up with its key and a first code", async ({ page }) => {
+  const section = page.getByRole("region", { name: "Authenticator app" });
+  await section.getByLabel("Your password").fill("wrong");
+  await section.getByRole("button", { name: "Set up an app" }).click();
+  await expect(section.getByLabel("Your password")).toHaveAccessibleDescription(/not accepted/);
+  await section.getByLabel("Your password").fill(PASSWORD);
+  await section.getByRole("button", { name: "Set up an app" }).click();
+  await expect(section.getByRole("img", { name: /QR code/ })).toBeVisible();
+  await expect(section.getByText("JBSW Y3DP EHPK 3PXP JBSW Y3DP EHPK 3PXP")).toBeVisible();
+  const code = section.getByLabel("Code from the app");
+  await expect(code).toBeFocused();
+  await code.fill("999999");
+  await page.keyboard.press("Enter");
+  await expect(code).toHaveAccessibleDescription(/not accepted/);
+  await code.fill(CODE);
+  await page.keyboard.press("Enter");
+  const codes = page.getByRole("dialog", { name: "Save your recovery codes" });
+  await codes.getByLabel("I have saved them").check();
+  await codes.getByRole("button", { name: "Done" }).click();
+  await expect(section.getByText("10 recovery codes left.")).toBeVisible();
+});
+
+test("an account without a password signs in again to set up an app", async ({ page, fake }) => {
+  await fake("account", { security: { ...enrolled, password: false, mfa: { enrolled: false, pending: true, recovery_codes_remaining: 0 } } });
+  await page.reload();
+  await expect(page.getByText("Your account has no password.")).toBeVisible();
+  await page.getByRole("button", { name: "Set up an app" }).click();
+  await page.getByRole("button", { name: "Sign in again" }).click();
+  await expect(page).toHaveURL(/\/login\?next=\/account$/);
+});
+
+test("somebody with neither password nor app is sent to set one up", async ({ page, fake }) => {
+  await fake("account", { security: { ...enrolled, password: false, mfa: { enrolled: false, pending: false, recovery_codes_remaining: 0 } } });
+  await page.reload();
+  await page.getByRole("button", { name: "Link a GitHub account" }).click();
+  await expect(page.getByRole("dialog").getByRole("link", { name: "Set up the app" })).toBeVisible();
+});
+
+test("a new address waits for its link, and the old one stays", async ({ page }) => {
+  const section = page.getByRole("region", { name: "Email address" });
+  await section.getByLabel("New address").fill("dana");
+  await section.getByRole("button", { name: "Change address" }).click();
+  await expect(section.getByLabel("New address")).toHaveAccessibleDescription(/whole address/);
+  await section.getByLabel("New address").fill("dana@new.test");
+  await section.getByRole("button", { name: "Change address" }).click();
+  await page.getByRole("dialog").getByLabel("Your password").fill(PASSWORD);
+  await page.keyboard.press("Enter");
+  await expect(section.getByText("If dana@new.test can be used here")).toBeVisible();
+  await expect(section.getByText("dana@example.test")).toBeVisible();
+  await expect(section.getByLabel("New address")).toHaveValue("");
+});
+
+test("an unconfirmed address can have its link again", async ({ page, fake }) => {
+  await fake("me", { email_verified: false });
+  await page.reload();
+  await fake("break", { match: "/me/email/resend", status: 429, body: { code: "rate_limited", message: "x", details: { retry_after_ms: 60_000 } } });
+  await page.getByRole("button", { name: "Send the link again" }).click();
+  await expect(page.getByText("Too many attempts.")).toBeVisible();
+  await page.getByRole("button", { name: "Send the link again" }).click();
+  await expect(page.getByText("a link is on its way")).toBeVisible();
+  await expect(page.getByText("Too many attempts.")).toBeHidden();
+});
+
+test("linking GitHub leaves with a proof, and the return says how it ended", async ({ page, context, fake, baseURL }) => {
+  await page.route("https://github.com/**", (route) => route.fulfill({ contentType: "text/html", body: "<h1>GitHub</h1>" }));
+  await page.getByRole("button", { name: "Link a GitHub account" }).click();
+  await page.getByRole("dialog").getByLabel("Your password").fill(PASSWORD);
+  await page.keyboard.press("Enter");
+  await page.waitForURL("https://github.com/**");
+  await page.goto("/");
+  await expect(page).toHaveURL(/\/account\?github=linked$/);
+  await expect(page.getByText("Your GitHub account was not linked")).toBeVisible();
+
+  await fake("account", { security: { ...enrolled, identities: [{ provider: "github", linked_ms: Date.now() }] } });
+  await context.addCookies([{ name: "sentinel-return", value: encodeURIComponent("/account?github=linked"), url: baseURL! }]);
+  await page.goto("/");
+  await expect(page.getByText("Your GitHub account is linked.")).toBeVisible();
+});
+
+test("an app is signed out after a word on what that ends", async ({ page }) => {
+  const apps = page.getByRole("region", { name: "Sessions and apps" });
+  await expect(apps.getByRole("listitem")).toHaveCount(2);
+  await expect(apps.getByRole("heading", { name: "assistant.example" })).toBeVisible();
+  await apps.getByRole("button", { name: "Sign out assistant.example" }).click();
+  const dialog = page.getByRole("dialog");
+  await expect(dialog).toContainText("loses access at once");
+  await dialog.getByRole("button", { name: "Sign out", exact: true }).click();
+  await expect(apps.getByRole("listitem")).toHaveCount(1);
+});
+
+test("what cannot be read is not shown as absent", async ({ page, fake }) => {
+  await fake("break", { match: "/me/security", times: 1 });
+  await fake("break", { match: "/grants", times: 1 });
+  await page.reload();
+  await expect(page.getByText("Could not read how your account is protected.")).toBeVisible();
+  await expect(page.getByText("Could not read the apps that act as you.")).toBeVisible();
+  await expect(page.getByText("No app is signed in as you.")).toHaveCount(0);
+  await expect(page.getByRole("region", { name: "Email address" }).getByText("dana@example.test")).toBeVisible();
+  await page.getByRole("button", { name: "Try again" }).first().click();
+  await expect(page.getByRole("region", { name: "Password" })).toBeVisible();
+});
+
+for (const theme of ["light", "dark"] as const) {
+  test(`the account passes the accessibility rules in the ${theme} theme`, async ({ page, fake }) => {
+    test.setTimeout(90_000);
+    await page.emulateMedia({ colorScheme: theme });
+    const found: string[] = [];
+    for (const width of [360, 1440]) {
+      await fake("reset");
+      await page.setViewportSize({ width, height: 900 });
+      await page.goto("/account");
+      await page.getByRole("button", { name: "Change password" }).click();
+      found.push(...(await audit(page, "account with errors")));
+      await page.getByLabel("Your password").fill(PASSWORD);
+      await page.getByRole("button", { name: "Set up an app" }).click();
+      await expect(page.getByLabel("Code from the app")).toBeVisible();
+      found.push(...(await audit(page, "key")));
+      await page.getByLabel("Code from the app").fill(CODE);
+      await page.getByRole("button", { name: "Turn it on" }).click();
+      await expect(page.getByRole("dialog")).toBeVisible();
+      found.push(...(await audit(page, "recovery codes")));
+      await fake("me", { stepped_up: false });
+      await page.reload();
+      await page.getByRole("button", { name: "Replace the codes" }).click();
+      await expect(page.getByLabel("Code from your authenticator app")).toBeVisible();
+      found.push(...(await audit(page, "step-up")));
+    }
+    expect(found).toEqual([]);
+  });
+}
