@@ -596,12 +596,11 @@ fn exited(pid: i32) -> bool {
 pub const CLEAR_TIMEOUT: Duration = Duration::from_secs(5);
 
 impl Container {
-    /// A handle that force-removes this container from another thread: the storage guard's stop.
-    pub fn stopper(&self) -> impl FnOnce() + Send + 'static {
+    /// A handle that force-removes this container from another thread, and says whether it is gone: the storage
+    /// guard's stop.
+    pub fn stopper(&self) -> impl FnMut() -> bool + Send + 'static {
         let (name, store) = (self.name.clone(), self.store.clone());
-        move || {
-            let _ = remove_named(&name, &store);
-        }
+        move || remove_named(&name, &store).is_ok()
     }
 }
 
