@@ -432,11 +432,11 @@ fn credential_for(auth: &[u8], place: &Place) -> Option<String> {
         .iter()
         .filter_map(|(name, entry)| {
             let name = name
-                .trim_start_matches("https://")
-                .trim_start_matches("http://")
-                .trim_end_matches('/')
-                .trim_end_matches("/v1")
-                .trim_end_matches("/v2");
+                .trim_prefix("https://")
+                .trim_prefix("http://")
+                .trim_suffix("/")
+                .trim_suffix("/v1")
+                .trim_suffix("/v2");
             let name = match name.split_once('/') {
                 Some(("docker.io" | "index.docker.io", path)) => {
                     format!("registry-1.docker.io/{path}")

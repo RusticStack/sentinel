@@ -1,0 +1,50 @@
+.FFF.FE                                                                  [100%]
+==================================== ERRORS ====================================
+________________________ ERROR at setup of test_fixture ________________________
+E   ValueError: fixture broke
+=================================== FAILURES ===================================
+E   AssertionError: claimed twice
+    assert 2 == 1
+     +  where 2 = claim(1)
+/workspace/tests/test_claims.py:13: AssertionError: claimed twice
+E   AssertionError: assert {'state': 'qu... 'attempt': 1} == {'state': 'le... 'attempt': 1}
+      
+      Omitting 1 identical items, use -vv to show
+      Differing items:
+      {'state': 'queued'} != {'state': 'leased'}
+      
+      Full diff: (-: missing in left side, +: extra in left side)
+        {
+      -     'state': 'leased',
+      ?               ^ ^^
+      +     'state': 'queued',
+      ?               ^^ ^
+            'attempt': 1,
+        }
+/workspace/tests/test_claims.py:17: AssertionError: assert {'state': 'qu... 'attempt': 1} == {'state': 'le... 'attempt': 1}
+E   RuntimeError: no lease
+/workspace/tests/test_claims.py:21: RuntimeError: no lease
+E   assert 2 == 1
+/workspace/tests/test_claims.py:26: assert 2 == 1
+=========================== short test summary info ============================
+FAILED tests/test_claims.py::test_claims_once - AssertionError: claimed twice
+assert 2 == 1
+ +  where 2 = claim(1)
+FAILED tests/test_claims.py::test_dicts - AssertionError: assert {'state': 'qu... 'attempt': 1} == {'state': 'le... 'attempt': 1}
+  
+  Omitting 1 identical items, use -vv to show
+  Differing items:
+  {'state': 'queued'} != {'state': 'leased'}
+  
+  Full diff: (-: missing in left side, +: extra in left side)
+    {
+  -     'state': 'leased',
+  ?               ^ ^^
+  +     'state': 'queued',
+  ?               ^^ ^
+        'attempt': 1,
+    }
+FAILED tests/test_claims.py::test_raises - RuntimeError: no lease
+FAILED tests/test_claims.py::test_param[2] - assert 2 == 1
+ERROR tests/test_claims.py::test_fixture - ValueError: fixture broke
+4 failed, 2 passed, 1 error in 0.01s

@@ -4,6 +4,7 @@ mod archive;
 pub mod auth;
 mod download_link;
 mod evidence;
+mod excerpt;
 mod first_pipeline;
 mod github;
 mod github_app;
@@ -16,6 +17,7 @@ mod notices;
 mod oauth;
 mod outcomes;
 mod preview;
+mod reason;
 mod refresh;
 mod repositories;
 mod routes;
@@ -152,7 +154,7 @@ pub struct Options {
     pub notices_every: Option<std::time::Duration>,
     /// How often the test-outcome pass reads finished attempts' reports (default 60 s); a test shortens it.
     pub outcomes_every: Option<std::time::Duration>,
-    /// Reads repositories; without it there is nothing to say of a repository's files.
+    /// Reads repositories; without it there are no excerpts and nothing to say of a repository's files.
     pub sources: Option<Sources>,
 }
 
@@ -167,26 +169,7 @@ impl std::fmt::Debug for Sources {
 }
 
 /// Requests that wait for a Git server, GitHub or a registry at once. They hold no handler permit while they wait.
-const LOOKUPS: usize = 4;
-
-pub(crate) struct Lookup(Arc<AtomicUsize>);
-
-impl Lookup {
-    pub(crate) fn take(held: &Arc<AtomicUsize>) -> Option<Lookup> {
-        use std::sync::atomic::Ordering;
-        held.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
-            (n < LOOKUPS).then_some(n + 1)
-        })
-        .ok()?;
-        Some(Lookup(Arc::clone(held)))
-    }
-}
-
-impl Drop for Lookup {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
-    }
-}
+pub(crate) const LOOKUPS: usize = 4;
 
 pub(crate) struct State {
     pub auto_join: Vec<AutoJoinRule>,
@@ -221,6 +204,7 @@ pub(crate) struct State {
     pub exchanges: Outbound,
     pub requests: metrics::Requests,
     pub refresh: refresh::Refresh,
+    pub excerpts: excerpt::Excerpts,
     pub lookups: Arc<AtomicUsize>,
     pub sources: Option<Sources>,
     /// Shared with the intake, so a tag means one image to both.
@@ -408,6 +392,7 @@ impl Server {
                 .sources
                 .as_ref()
                 .map_or_else(Arc::default, |sources| Arc::clone(sources.0.images())),
+            excerpts: excerpt::Excerpts::new(options.sources.clone()),
             sources: options.sources,
         });
         let conns = http::listen(

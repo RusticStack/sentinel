@@ -6,6 +6,7 @@
 mod registry;
 
 use std::{
+    assert_matches,
     collections::HashMap,
     path::Path,
     sync::{Arc, Mutex},
@@ -559,13 +560,13 @@ fn a_compile_error_is_read_with_its_line_in_the_interface() {
             .contains("timeuot")
     );
 
-    assert!(matches!(
+    assert_matches!(
         d.push(91, LATER),
         Outcome::Failed {
             reason: "pipeline_invalid",
             ..
         }
-    ));
+    );
     let (status, body) = d.get(&who, &format!("{TENANT}/repos/widget/deliveries"));
     let row = &body["deliveries"][0];
     assert_eq!((status, &row["reason"]), (200, &json!("pipeline_invalid")));

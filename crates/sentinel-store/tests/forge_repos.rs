@@ -1,5 +1,7 @@
 //! A tenant's repositories follow what GitHub lists for its installation, and only what a person asked for is added.
 
+use std::assert_matches;
+
 use rusqlite::Connection;
 use sentinel_core::{
     InstallationId, MigrationPermissions, RepoId, RunnerPermissions, TenantId, UnixMillis, UserId,
@@ -76,6 +78,7 @@ fn seen(id: u64, name: &str) -> Seen {
         id,
         name: name.into(),
         remote: format!("https://github.com/acme-inc/{name}.git"),
+        default_branch: Some("trunk".into()),
         archived: false,
     }
 }
@@ -208,6 +211,15 @@ fn only_chosen_repositories_are_added_until_the_installation_is_followed() {
     assert_eq!(f.names(), ["api", "docs", "new", "web"]);
 
     let target = intake::github_target(&f.conn, "42", 5).unwrap();
+    let branch: String = f
+        .conn
+        .query_row(
+            "SELECT default_branch FROM repos WHERE id = ?1",
+            [target.1.as_bytes()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(branch, "trunk", "known before the first webhook");
     let meta = sources::load_metadata(&f.conn, target.1).unwrap();
     assert_eq!(meta.binding.pipeline_path, ".sentinel.yml");
     assert!(meta.binding.allows("refs/heads/any") && meta.binding.allows("refs/tags/v1"));
@@ -246,10 +258,7 @@ fn an_incomplete_list_proves_no_absence() {
     let mut f = fixture();
     f.add(&[seen(1, "api"), seen(2, "web")]).unwrap();
     assert!(f.plan(&[seen(1, "api")], false).is_empty());
-    assert!(matches!(
-        f.plan(&[seen(1, "api")], true)[..],
-        [Change::Lose { .. }]
-    ));
+    assert_matches!(f.plan(&[seen(1, "api")], true)[..], [Change::Lose { .. }]);
 }
 
 #[test]
@@ -265,10 +274,10 @@ fn a_run_from_before_a_rename_is_still_a_run_of_the_repository() {
     for known in ["service", "api"] {
         sources::validate_source(&f.conn, repo, &source(known)).unwrap();
     }
-    assert!(matches!(
+    assert_matches!(
         sources::validate_source(&f.conn, repo, &source("other")),
         Err(Error::Forbidden)
-    ));
+    );
 
     // A name a person gave stays, and so does one whose new name is taken.
     f.conn
@@ -330,20 +339,20 @@ fn a_released_installation_can_serve_another_tenant_and_returns_what_it_had() {
     let release = |tx: &rusqlite::Transaction<'_>, authority| {
         forge_repos::release(tx, authority, tenant, installation, NOW)
     };
-    assert!(matches!(
+    assert_matches!(
         f.write(|tx| release(tx, Authority::credential(who))),
         Err(Error::StepUpRequired)
-    ));
+    );
     let fresh = Authority::Credential {
         principal: who,
         stepped_up: true,
     };
     f.write(|tx| release(tx, fresh)).unwrap();
     assert!(sources::load_metadata(&f.conn, repo).unwrap().lost);
-    assert!(matches!(
+    assert_matches!(
         intake::github_target(&f.conn, "42", 1),
         Err(Error::NotFound)
-    ));
+    );
 
     let (other, theirs) = f
         .write(|tx| {
@@ -393,7 +402,7 @@ fn a_repository_that_moves_to_the_tenant_s_other_account_stays_the_same_one() {
     let tenant = f.tenant;
     f.installation = f.write(|tx| Ok(installed(tx, 43, tenant))).unwrap();
     let changes = f.plan(&[seen(1, "api")], true);
-    assert!(matches!(changes[..], [Change::Restore { repo: known, .. }] if known == repo));
+    assert_matches!(changes[..], [Change::Restore { repo: known, .. }] if known == repo);
 }
 
 #[test]
@@ -416,6 +425,31 @@ fn nobody_but_an_administrator_adds_follows_or_releases() {
         f.write(|tx| forge_repos::release(tx, authority, tenant, installation, NOW))
             .err(),
     ] {
-        assert!(matches!(refused, Some(Error::Forbidden)), "{refused:?}");
+        assert_matches!(refused, Some(Error::Forbidden), "{refused:?}");
+    }
+}
+
+#[test]
+fn what_the_pages_read_is_an_index_range() {
+    let f = fixture();
+    for (sql, index) in [
+        (forge_repos::HELD_SQL, "source_bindings_by_forge"),
+        (&*intake::records_sql(), "deliveries_by_repo"),
+    ] {
+        let mut stmt = f
+            .conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .unwrap();
+        let unbound = vec![rusqlite::types::Value::Null; stmt.parameter_count()];
+        let plan: Vec<String> = stmt
+            .query_map(rusqlite::params_from_iter(unbound), |r| r.get(3))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert!(plan.iter().any(|step| step.contains(index)), "{plan:?}");
+        assert!(
+            !plan.iter().any(|step| step.starts_with("SCAN")),
+            "{plan:?}"
+        );
     }
 }

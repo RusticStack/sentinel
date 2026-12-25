@@ -1,0 +1,3 @@
+/usr/bin/ld: /workspace/tmp/ccWP1qGp.o: in function `main':
+link.c:(.text+0x9): undefined reference to `nowhere'
+collect2: error: ld returned 1 exit status

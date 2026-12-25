@@ -1,0 +1,27 @@
+   Compiling bad v0.1.0 (/workspace)
+error[E0425]: cannot find value `missing` in this scope
+ --> src/main.rs:5:20
+  |
+5 |     println!("{}", missing);
+  |                    ^^^^^^^ not found in this scope
+
+warning: unused import: `std::collections::HashMap`
+ --> src/main.rs:1:5
+  |
+1 | use std::collections::HashMap;
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^
+  |
+  = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+error[E0308]: mismatched types
+ --> src/main.rs:4:22
+  |
+4 |     let count: u32 = "three";
+  |                ---   ^^^^^^^ expected `u32`, found `&str`
+  |                |
+  |                expected due to this
+
+Some errors have detailed explanations: E0308, E0425.
+For more information about an error, try `rustc --explain E0308`.
+warning: `bad` (bin "bad") generated 1 warning
+error: could not compile `bad` (bin "bad") due to 2 previous errors; 1 warning emitted

@@ -1,0 +1,9 @@
+
+/workspace/src/lint.js
+  2:7   error    'once' is never reassigned. Use 'const' instead  prefer-const
+  3:9   warning  'never' is assigned a value but never used       no-unused-vars
+  4:17  error    'missing' is not defined                         no-undef
+
+✖ 3 problems (2 errors, 1 warning)
+  1 error and 0 warnings potentially fixable with the `--fix` option.
+

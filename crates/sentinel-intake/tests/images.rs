@@ -2,6 +2,8 @@
 
 mod registry;
 
+use std::assert_matches;
+
 use registry::Registry;
 use sentinel_intake::images::{Error, Images, Wanted};
 use sentinel_pipeline::ImageRef;
@@ -60,19 +62,17 @@ fn an_absent_tag_is_a_refusal_and_a_silent_registry_is_not() {
     );
     for status in [429, 500, 503] {
         registry.down(Some(status));
-        assert!(
-            matches!(
-                images.digest(&wanted("ghcr.io/acme/ci:v1")),
-                Err(Error::Unavailable(_))
-            ),
+        assert_matches!(
+            images.digest(&wanted("ghcr.io/acme/ci:v1")),
+            Err(Error::Unavailable(_)),
             "{status}"
         );
     }
     let nobody = Images::of_origin("http://127.0.0.1:9");
-    assert!(matches!(
+    assert_matches!(
         nobody.digest(&wanted("ghcr.io/acme/ci")),
         Err(Error::Unavailable(_))
-    ));
+    );
 }
 
 #[test]
@@ -160,7 +160,7 @@ fn the_public_registries_answer() {
         assert!(found.is_ok(), "{image}: {found:?}");
     }
     let absent = images.digest(&wanted("rust:no-such-tag"));
-    assert!(matches!(absent, Err(Error::Refused(_))), "{absent:?}");
+    assert_matches!(absent, Err(Error::Refused(_)), "{absent:?}");
     let private = images.digest(&wanted("ghcr.io/sentinel-no-such-owner/x"));
-    assert!(matches!(private, Err(Error::Refused(_))), "{private:?}");
+    assert_matches!(private, Err(Error::Refused(_)), "{private:?}");
 }

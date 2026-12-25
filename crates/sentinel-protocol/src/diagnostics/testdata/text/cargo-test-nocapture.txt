@@ -1,0 +1,25 @@
+
+running 7 tests
+test tests::claims_once ... FAILED
+test tests::names_differ ... FAILED
+test tests::never_panics - should panic ... FAILED
+test tests::panics_as_it_should - should panic ... ok
+test tests::retry_after_failed_claim_works ... error: this line belongs to a passing test
+ok
+test tests::returns_an_error ... FAILED
+test tests::unwraps ... FAILED
+
+failures:
+
+---- tests::never_panics stdout ----
+note: test did not panic as expected at src/lib.rs:38:8
+
+failures:
+    tests::claims_once
+    tests::names_differ
+    tests::never_panics
+    tests::returns_an_error
+    tests::unwraps
+
+test result: FAILED. 2 passed; 5 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+

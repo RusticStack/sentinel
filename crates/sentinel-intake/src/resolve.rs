@@ -268,12 +268,57 @@ impl Resolver {
         })
     }
 
+    /// One file at a commit, as [`Fetch::file_at`] reads the pipeline file: over the network, in `budget` at most.
+    pub fn source_file(
+        &self,
+        binding: &source::Binding,
+        sha: &str,
+        path: &str,
+        max_bytes: usize,
+        budget: Duration,
+    ) -> Result<Vec<u8>, sentinel_git::Error> {
+        self.reading(binding, |work, access| {
+            let request = FileRequest {
+                work,
+                remote: &binding.metadata.binding.remote,
+                access: Some(access),
+                sha,
+                path,
+                max_bytes,
+                budget,
+            };
+            Ok(self.fetch.file_at(request)?.bytes)
+        })
+    }
+
     /// The default branch as it is now, with its pipeline file: over the network, in `budget` at most.
     pub fn overview(
         &self,
         binding: &source::Binding,
         budget: Duration,
     ) -> Result<Option<sentinel_git::Overview>, sentinel_git::Error> {
+        self.reading(binding, |work, access| {
+            self.fetch.overview(FileRequest {
+                work,
+                remote: &binding.metadata.binding.remote,
+                access: Some(access),
+                sha: "",
+                path: &binding.metadata.binding.pipeline_path,
+                max_bytes: self.config.max_pipeline_bytes,
+                budget,
+            })
+        })
+    }
+
+    /// Reads a source with its own credential, in a directory that goes afterwards.
+    fn reading<T>(
+        &self,
+        binding: &source::Binding,
+        read: impl FnOnce(
+            &std::path::Path,
+            &sentinel_protocol::source::Access,
+        ) -> Result<T, sentinel_git::Error>,
+    ) -> Result<T, sentinel_git::Error> {
         let access = source::issue(
             &self.store,
             self.key.as_deref(),
@@ -285,18 +330,10 @@ impl Resolver {
             cause: sentinel_git::Cause::Auth,
             what: e.to_string(),
         })?;
-        let work = self.work_root.join(format!("overview-{}", RunId::new()));
+        let work = self.work_root.join(format!("read-{}", RunId::new()));
         let _scratch = Scratch(work.clone());
         fs::create_dir(&work).map_err(sentinel_git::Error::Io)?;
-        self.fetch.overview(FileRequest {
-            work: &work,
-            remote: &binding.metadata.binding.remote,
-            access: Some(&access),
-            sha: "",
-            path: &binding.metadata.binding.pipeline_path,
-            max_bytes: self.config.max_pipeline_bytes,
-            budget,
-        })
+        read(&work, &access)
     }
 
     pub fn images(&self) -> &Arc<Images> {

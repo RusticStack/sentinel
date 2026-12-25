@@ -24,6 +24,7 @@ pub struct Seen {
     pub id: u64,
     pub name: String,
     pub remote: String,
+    pub default_branch: Option<String>,
     pub archived: bool,
 }
 
@@ -40,15 +41,16 @@ pub struct Held {
     pub lost: bool,
 }
 
+pub const HELD_SQL: &str =
+    "SELECT b.forge_repo_id, b.repo_id, r.name, b.installation_id, b.binding, b.version, b.revoked, b.lost
+     FROM source_bindings b JOIN repos r ON r.id = b.repo_id
+     WHERE b.tenant_id = ?1 AND b.forge_repo_id IS NOT NULL
+     ORDER BY b.revoked, b.lost DESC, b.updated_ms DESC";
+
 /// Every GitHub repository the tenant has or had, by GitHub's id. Of several rows for one, the live one counts, then the
 /// one GitHub took away.
 pub fn held(conn: &Connection, tenant: TenantId) -> Result<HashMap<u64, Held>> {
-    let mut stmt = conn.prepare_cached(
-        "SELECT b.forge_repo_id, b.repo_id, r.name, b.installation_id, b.binding, b.version, b.revoked, b.lost
-         FROM source_bindings b JOIN repos r ON r.id = b.repo_id
-         WHERE b.tenant_id = ?1 AND b.forge_repo_id IS NOT NULL
-         ORDER BY b.revoked, b.lost DESC, b.updated_ms DESC",
-    )?;
+    let mut stmt = conn.prepare_cached(HELD_SQL)?;
     let mut rows = stmt.query([tenant.as_bytes()])?;
     let mut held = HashMap::new();
     while let Some(row) = rows.next()? {
@@ -317,6 +319,7 @@ fn rebind(
         installation,
         now.0,
     ])?;
+    name_branch(tx, repo, seen)?;
     audit(tx, repo, version + 1, actor, "follow", now)?;
     Ok(true)
 }
@@ -363,8 +366,19 @@ fn create(
         i64::try_from(seen.id).map_err(|_| Error::InvalidInput("repository"))?,
         now.0,
     ])?;
+    name_branch(tx, repo, seen)?;
     audit(tx, repo, 1, actor, "bind", now)?;
     Ok(repo)
+}
+
+/// Webhooks keep the default branch up to date; until the first one it is what the list said.
+fn name_branch(tx: &Transaction<'_>, repo: RepoId, seen: &Seen) -> Result<()> {
+    let branch = seen.default_branch.as_deref();
+    if let Some(branch) = branch.filter(|branch| (1..=512).contains(&branch.len())) {
+        tx.prepare_cached("UPDATE repos SET default_branch = ?2 WHERE id = ?1")?
+            .execute(params![repo.as_bytes(), branch])?;
+    }
+    Ok(())
 }
 
 fn free_name(tx: &Transaction<'_>, tenant: TenantId, name: &str) -> Result<String> {

@@ -481,27 +481,134 @@ pub fn rerun_job(
     job: JobId,
     now: UnixMillis,
 ) -> Result<JobState> {
-    let row = jobs::get_job(tx, tenant, job)?;
-    let mut control = JobControl {
-        state: row.state,
-        fence: row.fence,
-        cancel_requested: row.cancel_requested,
-    };
-    let next = control.apply(Actor::Controller, Event::Rerun)?;
-    reset_terminal_job(tx, tenant, job, &row, next, now, false)?;
-    crate::checks::record_job(tx, tenant, job, now)?;
-    revive_skipped_dependents(tx, tenant, job, now)?;
-    // A rerun exists to execute again: it never serves a result sealed by an earlier attempt of the same task.
-    let run: Option<RunId> = tx
-        .prepare_cached("SELECT run_id FROM jobs WHERE id = ?1 AND tenant_id = ?2")?
-        .query_row(params![job.as_bytes(), tenant.as_bytes()], |r| {
-            RunId::from_bytes(r.get::<_, [u8; 16]>(0)?).map_err(|_| rusqlite::Error::InvalidQuery)
-        })
-        .optional()?;
-    if let Some(run) = run {
-        force_fresh(tx, tenant, run)?;
+    let run = dispatch::run_of(tx, tenant, job)?;
+    let states = run_jobs(tx, tenant, run)?;
+    let index = states
+        .iter()
+        .position(|(id, _)| *id == job)
+        .ok_or(Error::Corrupt("run jobs"))?;
+    let mut again = rerun(tx, tenant, run, &states, &[index], now)?;
+    Ok(again.pop().ok_or(Error::Corrupt("run jobs"))?.1)
+}
+
+/// Puts every job of a run that failed, timed out or was lost to its worker back to work, and what was skipped because of
+/// them behind them. A job whose cancellation was asked for stays as it is. `Conflict` when that leaves no job.
+pub fn rerun_failed(
+    tx: &Transaction<'_>,
+    tenant: TenantId,
+    run: RunId,
+    now: UnixMillis,
+) -> Result<Vec<(JobId, JobState)>> {
+    use sentinel_core::Outcome as O;
+    let mut failed = Vec::new();
+    for (index, (_, row)) in jobs::for_run(tx, tenant, run)?.iter().enumerate() {
+        if matches!(
+            row.state,
+            JobState::Terminal(O::Failed | O::TimedOut | O::InfraFailed)
+        ) && !row.cancel_requested
+        {
+            failed.push(index);
+        }
     }
-    Ok(next)
+    if failed.is_empty() {
+        return Err(Error::Conflict);
+    }
+    let states = run_jobs(tx, tenant, run)?;
+    rerun(tx, tenant, run, &states, &failed, now)
+}
+
+/// Resets the `chosen` jobs, ascending indexes into `states`, and returns the state of each.
+fn rerun(
+    tx: &Transaction<'_>,
+    tenant: TenantId,
+    run: RunId,
+    states: &[(JobId, JobState)],
+    chosen: &[usize],
+    now: UnixMillis,
+) -> Result<Vec<(JobId, JobState)>> {
+    begin_again(tx, tenant, run, now)?;
+    let skipped = JobState::Terminal(sentinel_core::Outcome::Skipped);
+    let first = *chosen.first().ok_or(Error::InvalidInput("jobs"))?;
+    // Only a job behind another one needs the pipeline to say so.
+    let spec = if chosen.len() > 1 || states[first + 1..].iter().any(|(_, s)| *s == skipped) {
+        Some(get_run_spec(tx, tenant, run)?)
+    } else {
+        None
+    };
+    let mut revive = tx.prepare_cached(
+        "UPDATE jobs SET state_code = ?1, failure_class = NULL, queued_ms = NULL,
+            leased_ms = NULL, preparing_ms = NULL, running_ms = NULL, finalizing_ms = NULL,
+            terminal_ms = NULL
+         WHERE id = ?2 AND tenant_id = ?3 AND state_code = ?4 AND cancel_requested = 0",
+    )?;
+    let mut again = vec![false; states.len()];
+    let mut out = Vec::with_capacity(chosen.len());
+    for (index, &(job, state)) in states.iter().enumerate().skip(first) {
+        let behind = match &spec {
+            None => false,
+            Some(spec) => spec
+                .pipeline
+                .jobs
+                .get(index)
+                .ok_or(Error::Corrupt("run_specs.spec"))?
+                .needs
+                .iter()
+                .any(|need| again.get(usize::from(*need)).copied().unwrap_or(false)),
+        };
+        if chosen.binary_search(&index).is_ok() {
+            let row = jobs::get_job(tx, tenant, job)?;
+            let mut control = JobControl {
+                state: row.state,
+                fence: row.fence,
+                cancel_requested: row.cancel_requested,
+            };
+            let mut next = control.apply(Actor::Controller, Event::Rerun)?;
+            if behind {
+                next = JobState::Blocked;
+            }
+            reset_terminal_job(tx, tenant, job, &row, next, now, false)?;
+            out.push((job, next));
+        } else if state != skipped
+            || !behind
+            || revive.execute(params![
+                encode_state(JobState::Blocked),
+                job.as_bytes(),
+                tenant.as_bytes(),
+                encode_state(skipped),
+            ])? != 1
+        {
+            continue;
+        }
+        again[index] = true;
+        crate::checks::record_job(tx, tenant, job, now)?;
+    }
+    tx.prepare_cached(
+        "UPDATE runs SET cancel_requested = 0
+         WHERE id = ?1 AND tenant_id = ?2 AND cancel_requested = 1",
+    )?
+    .execute(params![run.as_bytes(), tenant.as_bytes()])?;
+    // A rerun exists to execute again: it never serves a result sealed by an earlier attempt of the same task.
+    force_fresh(tx, tenant, run)?;
+    Ok(out)
+}
+
+/// Before a job of a finished run is reset: the run's length counts from now on.
+pub(crate) fn begin_again(
+    tx: &Transaction<'_>,
+    tenant: TenantId,
+    run: RunId,
+    now: UnixMillis,
+) -> Result<()> {
+    tx.prepare_cached(
+        "UPDATE runs SET rerun_ms = ?3 WHERE id = ?1 AND tenant_id = ?2 AND state >= ?4",
+    )?
+    .execute(params![
+        run.as_bytes(),
+        tenant.as_bytes(),
+        now.0,
+        TERMINAL_BASE
+    ])?;
+    Ok(())
 }
 
 /// Marks a run as asking for fresh execution of every task it carries. Idempotent, and scoped to the run:
@@ -547,68 +654,6 @@ pub(crate) fn reset_terminal_job(
         ])?;
     if changed != 1 {
         return Err(Error::Conflict);
-    }
-    Ok(())
-}
-
-fn revive_skipped_dependents(
-    tx: &Transaction<'_>,
-    tenant: TenantId,
-    job: JobId,
-    now: UnixMillis,
-) -> Result<()> {
-    let run: [u8; 16] = tx
-        .prepare_cached("SELECT run_id FROM jobs WHERE id = ?1 AND tenant_id = ?2")?
-        .query_row(params![job.as_bytes(), tenant.as_bytes()], |r| r.get(0))?;
-    let run = RunId::from_bytes(run).map_err(|_| Error::Corrupt("run_id"))?;
-    tx.prepare_cached(
-        "UPDATE runs SET cancel_requested = 0
-         WHERE id = ?1 AND tenant_id = ?2 AND cancel_requested = 1",
-    )?
-    .execute(params![run.as_bytes(), tenant.as_bytes()])?;
-    let states = run_jobs(tx, tenant, run)?;
-    let Some(origin) = states.iter().position(|(id, _)| *id == job) else {
-        return Err(Error::Corrupt("run jobs"));
-    };
-    let skipped = JobState::Terminal(sentinel_core::Outcome::Skipped);
-    if !states[origin + 1..].iter().any(|(_, s)| *s == skipped) {
-        return Ok(());
-    }
-    let spec = get_run_spec(tx, tenant, run)?;
-    let mut reached = vec![false; states.len()];
-    reached[origin] = true;
-    let mut revive = tx.prepare_cached(
-        "UPDATE jobs SET state_code = ?1, failure_class = NULL, queued_ms = NULL,
-            leased_ms = NULL, preparing_ms = NULL, running_ms = NULL, finalizing_ms = NULL,
-            terminal_ms = NULL
-         WHERE id = ?2 AND tenant_id = ?3 AND state_code = ?4 AND cancel_requested = 0",
-    )?;
-    for index in origin + 1..states.len() {
-        if states[index].1 != skipped {
-            continue;
-        }
-        let compiled = spec
-            .pipeline
-            .jobs
-            .get(index)
-            .ok_or(Error::Corrupt("run_specs.spec"))?;
-        if !compiled
-            .needs
-            .iter()
-            .any(|need| reached.get(usize::from(*need)).copied().unwrap_or(false))
-        {
-            continue;
-        }
-        let changed = revive.execute(params![
-            encode_state(JobState::Blocked),
-            states[index].0.as_bytes(),
-            tenant.as_bytes(),
-            encode_state(skipped),
-        ])?;
-        if changed == 1 {
-            reached[index] = true;
-            crate::checks::record_job(tx, tenant, states[index].0, now)?;
-        }
     }
     Ok(())
 }

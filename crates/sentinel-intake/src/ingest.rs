@@ -512,7 +512,17 @@ fn accept(
             now,
         )?;
         if let intake::Accepted::Fresh(id) = accepted {
-            intake::describe(tx, id, about.subject.as_deref(), about.author.as_deref())?;
+            intake::describe(
+                tx,
+                repo,
+                id,
+                &intake::Said {
+                    subject: about.subject.as_deref(),
+                    author: about.author.as_deref(),
+                    sender: about.sender,
+                    default_branch: about.default_branch.as_deref(),
+                },
+            )?;
         }
         Ok(accepted)
     })?;

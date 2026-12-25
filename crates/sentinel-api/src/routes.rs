@@ -46,6 +46,7 @@ mod email;
 mod evidence;
 mod failure;
 mod history;
+mod overview;
 mod setup;
 mod views;
 mod worker_enrollment;
@@ -53,6 +54,7 @@ mod worker_enrollment;
 pub(crate) use admin::prove;
 use evidence::attempt_evidence;
 use failure::attempt_failure;
+use views::decoded;
 
 pub(crate) enum Reply {
     Json(u16, Value, Vec<Header>),
@@ -635,6 +637,20 @@ pub(crate) fn route(
             ],
         ) => crate::workflows::pull_request(state, request, slug, name),
         ("GET", ["api", "v1", "runs"]) => views::feed(state, request, query),
+        ("GET", ["api", "v1", "runs", "histogram"]) => overview::histogram(state, request, query),
+        ("GET", ["api", "v1", "repositories", "summary"]) => {
+            overview::repositories(state, request, query)
+        }
+        ("POST", ["api", "v1", "runs", run, "rerun"]) => overview::rerun(state, request, run),
+        ("GET", ["api", "v1", "workers", worker, "jobs"]) => {
+            overview::worker_jobs(state, request, worker, query)
+        }
+        ("GET", ["api", "v1", "attempts", attempt, "logs", "outline"]) => {
+            overview::log_outline(state, request, attempt, query)
+        }
+        ("GET", ["api", "v1", "attempts", attempt, "source"]) => {
+            crate::excerpt::read(state, request, attempt)
+        }
         ("GET", ["api", "v1", "runs", run, "wait"]) => run_wait(state, request, run, query),
         ("GET", ["api", "v1", "runs", run, "events"]) => run_events(state, request, run, query),
         ("GET", ["api", "v1", "runs", run, "pipeline"]) => {
@@ -729,7 +745,10 @@ pub(crate) fn route(
                 .map_err(store_error)?;
             let tag = vec![header("etag", &tag)];
             Ok(match view {
-                Some(view) => Reply::Json(200, run_json(&view), tag),
+                Some(view) => {
+                    let logs = who.scopes.contains(Scopes::LOGS_READ);
+                    Reply::Json(200, run_json(&view, logs), tag)
+                }
                 None => Reply::Empty(304, tag),
             })
         }
@@ -1100,7 +1119,8 @@ fn parse_run_state(name: &str) -> Option<RunState> {
         .find(|state| run_state(*state) == name)
 }
 
-pub(crate) fn run_json(view: &status::RunStatus) -> Value {
+/// `logs`: the reader may read logs, and with them why a job failed.
+pub(crate) fn run_json(view: &status::RunStatus, logs: bool) -> Value {
     let mut run = json!({
         "id": view.id.to_string(),
         "tenant": view.tenant.to_string(),
@@ -1108,15 +1128,21 @@ pub(crate) fn run_json(view: &status::RunStatus) -> Value {
         "repository": { "tenant": view.tenant_slug, "name": view.repo_name },
         "sha": view.sha,
         "ref": view.ref_name,
+        "head_ref": view.head_ref,
         "pr": view.pr_number,
         "subject": view.subject,
         "author": view.author,
         "created_ms": view.created.0,
+        "queued_ms": view.queued.0,
+        "started_ms": view.started.map(|at| at.0),
+        "finished_ms": view.finished.map(|at| at.0),
+        "usual_ms": view.usual_ms,
         "cancel_requested": view.cancel_requested,
         "state": run_state(view.state),
         "trigger": view.trigger,
         "pipeline": view.pipeline,
-        "jobs": view.jobs.iter().map(|j| json!({
+        "jobs": view.jobs.iter().map(|j| {
+            let mut job = json!({
             "id": j.id.to_string(),
             "name": j.name,
             "state": j.state.as_str(),
@@ -1139,7 +1165,18 @@ pub(crate) fn run_json(view: &status::RunStatus) -> Value {
                 "finalizing_ms": j.timestamps.finalizing.map(|t| t.0),
                 "terminal_ms": j.timestamps.terminal.map(|t| t.0),
             },
-        })).collect::<Vec<_>>(),
+            "worker": j.worker.as_ref()
+                .map(|(id, name)| json!({ "id": id.to_string(), "name": name })),
+            "usual_ms": j.usual_ms,
+            "failure_pending": j.failure_pending,
+        });
+            if logs {
+                job["failure"] = j.failure.as_deref()
+                    .and_then(overview::body_json)
+                    .unwrap_or(Value::Null);
+            }
+            job
+        }).collect::<Vec<_>>(),
     });
     if let Some(actor) = &view.actor {
         run["actor"] = json!({
@@ -1319,6 +1356,7 @@ fn transport_json(t: &sentinel_link::session::TransportStats) -> Value {
 fn queued_json(row: &dispatch::QueuedJob) -> Value {
     json!({
         "job": row.job.to_string(),
+        "name": row.name,
         "run": row.run.to_string(),
         "repo": row.repo.to_string(),
         "age_ms": row.age_ms,
@@ -1583,6 +1621,7 @@ fn resolve_tags(
 fn dispatch_run(state: &State, request: &mut Request, slug: &str, name: &str) -> Route {
     let who = identify(state, request, true)?;
     auth::require_scope(&who, Scopes::RUNS_WRITE)?;
+    let logs = who.scopes.contains(Scopes::LOGS_READ);
     let key = header_value(request, "idempotency-key")
         .map(|raw| {
             IdempotencyKey::parse(raw)
@@ -1718,7 +1757,7 @@ fn dispatch_run(state: &State, request: &mut Request, slug: &str, name: &str) ->
                 .store
                 .read(|c| status::run(c, tenant, run))
                 .map_err(store_error)?;
-            Ok(Reply::Json(201, run_json(&view), Vec::new()))
+            Ok(Reply::Json(201, run_json(&view, logs), Vec::new()))
         }
         Err(Some(run)) => {
             let view = state
@@ -1729,7 +1768,7 @@ fn dispatch_run(state: &State, request: &mut Request, slug: &str, name: &str) ->
                     status::run(c, tenant, run)
                 })
                 .map_err(store_error)?;
-            Ok(Reply::Json(200, run_json(&view), Vec::new()))
+            Ok(Reply::Json(200, run_json(&view, logs), Vec::new()))
         }
         Err(None) => Err(err(
             ErrorCode::IdempotencyMismatch,
@@ -2173,7 +2212,11 @@ fn run_events(state: &State, request: &Request, run: &str, query: &str) -> Route
             Ok((tenant, repo))
         })
         .map_err(store_error)?;
-    let subject = Subject::Run { run, version };
+    let subject = Subject::Run {
+        run,
+        version,
+        logs: who.scopes.contains(Scopes::LOGS_READ),
+    };
     events(state, request, &who, Scopes::RUNS_READ, place, subject)
 }
 
@@ -2300,7 +2343,7 @@ fn run_wait(state: &State, request: &mut Request, run: &str, query: &str) -> Rou
         "version": format!("{:016x}", current.version),
         "changed": since != Some(current.version),
         "finished": current.finished,
-        "run": run_json(&view),
+        "run": run_json(&view, who.scopes.contains(Scopes::LOGS_READ)),
     }))
 }
 

@@ -448,3 +448,34 @@ fn the_default_branch_is_shown_with_its_pipeline_and_the_names_beside_it() {
     let found = overview(&dir, remote, None, "x", 1, Duration::from_secs(30));
     assert!(matches!(found, Ok(None)), "{found:?}");
 }
+
+#[test]
+fn a_link_is_never_followed_inside_the_repository_or_out_of_it() {
+    use std::os::unix::fs::symlink;
+    let repo = repository();
+    fs::create_dir(repo.path.join("src")).unwrap();
+    fs::write(repo.path.join("src/kept.rs"), "kept\n").unwrap();
+    symlink("/etc", repo.path.join("host")).unwrap();
+    symlink("src", repo.path.join("inside")).unwrap();
+    symlink("/etc/passwd", repo.path.join("passwd")).unwrap();
+    git(&repo.path, &["add", "."]);
+    git(&repo.path, &["commit", "-qm", "links"]);
+    let commit = git(&repo.path, &["rev-parse", "HEAD"]);
+    let read = |name: &str, path: &str| {
+        file_at(
+            &work(&repo, name),
+            repo.path.to_str().unwrap(),
+            None,
+            &commit,
+            path,
+            64 * 1024,
+            Duration::from_secs(30),
+        )
+    };
+    assert_eq!(read("file", "src/kept.rs").unwrap().bytes, b"kept\n");
+    for (name, path) in [("host", "host/passwd"), ("inside", "inside/kept.rs")] {
+        assert!(matches!(read(name, path), Err(Error::Missing)), "{path}");
+    }
+    // The link itself is a file whose text is where it points.
+    assert_eq!(read("link", "passwd").unwrap().bytes, b"/etc/passwd");
+}

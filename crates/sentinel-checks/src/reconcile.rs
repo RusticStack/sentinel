@@ -312,6 +312,7 @@ pub fn seen(list: &InstallationRepos, account: u64) -> Vec<Seen> {
             id: repo.id,
             name: repo.name.clone(),
             remote: repo.clone_url.clone(),
+            default_branch: repo.default_branch.clone(),
             archived: repo.archived,
         })
         .collect()
