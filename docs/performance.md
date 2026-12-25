@@ -2,17 +2,139 @@
 
 What Sentinel measures about itself, how to run it, and the current numbers. A number appears here only with the record it came from; everything else is under [Not measured](#not-measured).
 
-A record is one line of JSON in [`bench/records/`](../bench/records). It names the commit the measured binary was built from, the binary's SHA-256, the host by an anonymised label and its processor, the parameters and every sample or percentile. A harness refuses to start when it cannot say them, and a test refuses a committed record made from an uncommitted change. Percentiles are nearest rank, so each is a value that was measured. Records of different hosts are never combined.
+A record is one line of JSON in [`bench/records/`](../bench/records). It names the commit the measured binary was built from, the binary's SHA-256, the host by an anonymised label and its processor, the parameters, and the samples or their percentiles. A harness refuses to start when it cannot say them, and a test refuses a committed record made from an uncommitted change. Percentiles are nearest rank, so each is a value that was measured. Records of different hosts are never combined.
 
-## Release gates
+## Current numbers
+
+All of these were taken on 2026-12-25 on `kvm-host` (AMD Ryzen 9 7900, 24 threads, 125 GiB, ext4, Podman 5.7.0) at commit `8267fbe5`, with the host's verification lock held and CPU pressure under 2 % at the start of each sample. The host also runs production services, and everything measured ran at idle CPU and I/O priority beside them, so a busy moment there is in the tails.
+
+### Release gates
 
 v0.1 is released when all four pass on hardware the project owns. The thresholds live in [`bench/pilots.json`](../bench/pilots.json) and do not move to fit a result.
 
 | Gate | Passes when | State |
 |---|---|---|
-| G1 engine overhead | wall time less the job's own steps is at most 4 s at p95 on every pilot lane, 20 samples each | not measured on this tree |
-| G2 against a GitHub runner | every pilot lane takes at most 0.75x the time of a self-hosted GitHub Actions runner on the same host at the same commit, fresh tests forced on both sides | not measured on this tree |
-| G3 right verdicts | 500 jobs on three workers, while workers and the controller are killed and links are cut, end with no wrong verdict | not measured on this tree |
-| G4 first run | a fresh install reaches its first green run in 30 minutes by [the guide](onboarding.md) | not measured |
+| G1 engine overhead | wall time less the job's own steps is at most 4 s at p95 on every pilot lane, 20 samples each | **Fails.** gson 2.66 s; ripgrep 5.68 s; cli 8.66 s |
+| G2 against a GitHub runner | every pilot lane takes at most 0.75x the time of a self-hosted GitHub Actions runner on the same host at the same commit, fresh tests forced on both sides | **No result.** The only GitHub series is two months older and has five samples; against it the lanes stand at 0.45, 0.48 and 0.63 |
+| G3 right verdicts | 500 jobs on three workers, while workers and the controller are killed and links are cut, end with no wrong verdict | **No result.** A rehearsal with three worker processes on one host had none wrong in 500 |
+| G4 first run | a fresh install reaches its first green run in 30 minutes by [the guide](onboarding.md) | Not measured |
 
 Blacksmith is a comparison to publish when access exists, never a gate.
+
+### Pilot lanes
+
+Warm: an unchanged tree and the caches of the run before, every test executed. The worker and its jobs were held to one six-core complex (`0-5,12-17`). Seconds, 20 samples a lane, from [`pilots.jsonl`](../bench/records/pilots.jsonl):
+
+| Lane | Wall p50 | Wall p95 | Steps p50 | Overhead p50 | Overhead p95 |
+|---|---|---|---|---|---|
+| cli (Go) | 65.8 | 69.6 | 58.2 | 7.27 | 8.66 |
+| ripgrep (Rust) | 12.6 | 14.7 | 8.5 | 3.81 | 5.68 |
+| gson (Maven, three JDKs at once) | 38.9 | 39.5 | 36.6 | 2.15 | 2.66 |
+
+Where the overhead goes, median seconds along the job that finished last:
+
+| Lane | Push to queued | Placement | Prepare | of which cache restore | After the last step | Report |
+|---|---|---|---|---|---|---|
+| cli | 0.52 | 0.08 | 3.08 | 2.08 | 3.58 | 0.01 |
+| ripgrep | 0.21 | 0.07 | 1.30 | 0.83 | 2.20 | 0.01 |
+| gson | 0.21 | 0.10 | 1.03 | 0.21 | 0.78 | 0.01 |
+
+Overhead follows the size of the caches (cli 1.85 GB in 40,000 files, ripgrep 1.49 GB, gson 0.17 to 0.19 GB a job): they are copied in before the first step, and the verdict waits until they are sealed again and the workspace is deleted.
+
+**The unflattering case.** Those figures force every test to run. The cli project's own workflow lets Go keep its test cache, and then a GitHub runner on this host finished in 59 s at the median (October, five samples, [`github.jsonl`](../bench/records/github.jsonl)): less than Sentinel needs with fresh tests. With its test cache on, Sentinel takes 60.2 s (ten samples): the test step still runs for 50 s, against 2 s on the GitHub runner, so Go's cached results do not carry over from one Sentinel job to the next. The cause has not been traced.
+
+### Latency
+
+End to end on one host, from [`latency.jsonl`](../bench/records/latency.jsonl). Milliseconds.
+
+| What | n | p50 | p95 | p99 | Budget (p95) |
+|---|---|---|---|---|---|
+| Push event to its acknowledgement | 273 | 9.5 | 10.1 | 19.7 | 250 |
+| Push event to the job being queued | 200 | 154 | 163 | 189 | 250 |
+| Queued to offered to an idle worker | 200 | 10 | 12 | 20 | 100 |
+| Offer to the worker's acknowledgement | 200 | 9 | 11 | 29 | 100 |
+| Push event to the first line of the job's process | 200 | 686 | 734 | 871 | 1,000 |
+| Job's last line to the client holding the verdict | 200 | 723 | 776 | 832 | none |
+| Log line printed to received by a follower | 1,000 | 9.6 | 10.2 | 19.1 | 250 |
+| Cancel to the job having ended | 30 | 688 | 714 | 794 | 2,000 |
+| Restoring a 64 MiB cache of 1,000 files | 30 | 73 | 76 | 76 | 500 |
+| Failure summary of a 100 MiB log | 150 | 14.8 | 15.7 | 16.5 | 200 |
+
+One `fdatasync` takes 9 ms on this host's disk (below), which is most of every single-digit figure.
+
+### Micro benches
+
+From [`micro.jsonl`](../bench/records/micro.jsonl).
+
+| Bench | What | p50 | p95 |
+|---|---|---|---|
+| `store` | one job's writes from run to outcome with the passes beside it, commits left out | 0.80 ms | 1.27 ms |
+| | the reads of that job by the passes, the link and the interface | 0.34 ms | 0.40 ms |
+| | a worker's free capacity beside 1,000 attempts | 3.8 µs | 3.9 µs |
+| | the same beside 100,000 attempts | 3.9 µs | 4.0 µs |
+| | one batch of 512 when a retention change is applied to 100,000 attempts | 11.2 ms | 12.5 ms |
+| `logs` | sync of a log segment | 8.8 ms | 9.4 ms |
+| | cost of a 256-byte frame acknowledged alone | 8.9 ms | 9.1 ms |
+| | the same in a burst of 64 | 0.15 ms | 0.15 ms |
+| `cache` | restore of 20,008 files, 875 MB, by copying | 873 ms | 888 ms |
+| | publishing it for the first time | 1,049 ms | 1,099 ms |
+| | publishing it again unchanged | 341 ms | 361 ms |
+| | publishing it again with one file in a hundred rewritten | 815 ms | 827 ms |
+| `fleet` | one placement, 10,000 queued jobs and 100 workers | 0.20 ms | 0.48 ms |
+
+The whole burst was placed in 4.6 s over seven waves.
+
+### Verdicts under faults
+
+The rehearsal in [`gates.jsonl`](../bench/records/gates.jsonl) ran 500 jobs in 462 s on three worker processes of one host, through three kills of a worker, three of the controller, and nine cut links, three of which outlasted the 30-second lease. No verdict was wrong, no log had a missing or repeated line, and no push made two runs. 47 jobs ended `infra_failed`, each with a fault on its worker or the controller to explain it; nothing runs such a job again by itself.
+
+## How to run it
+
+The harnesses need Linux, Python 3.12, rootless Podman, `openssl` and Git, and they bring up their own controller, workers and Git server in a scratch directory. On a verification host, [`scripts/verify/on-host.sh`](../scripts/verify/on-host.sh) `-x` ships the tree and holds the lock. Commit first: a record from a changed tree says so and cannot be committed.
+
+```sh
+cargo build --release --locked --all-features -p sentinel -p sentinel-bench
+export SENTINEL_BENCH_HOST_LABEL=kvm-host
+B=target/release
+
+python3 bench/latency.py --binary $B/sentinel
+python3 bench/micro.py --binary $B/sentinel-bench
+python3 bench/pilot.py cli --clone "$FORK_URL" --binary $B/sentinel       # also ripgrep, gson
+python3 bench/gates.py g1
+```
+
+Each measurement prints its record as the one line on standard output that starts with `{`; `--out FILE` also appends it to a file. `--help` lists the rest, such as the `small-edit` and `cold` conditions of a lane. `FORK_URL` is a fork you control that has the lane's commit; nothing is pushed to it.
+
+**G2** needs GitHub's side, which an operator prepares once per lane:
+
+1. In the fork, a branch `sentinel-bench` at the lane's commit whose copy of the lane's workflow (`workflow` in `bench/pilots.json`) runs on pushes to that branch, keeps only the lane's matrix rows, and says `runs-on: [self-hosted, bench-LANE]`. For cli it also sets `GOFLAGS: -count=1`. Delete the other workflows on the branch.
+2. On the host, GitHub's `actions/runner` registered to the fork with the label `bench-LANE` and names that start with `bench-LANE-`: one runner for cli and ripgrep, three for gson. Start them in one unit with `AllowedCPUs=6-11,18-23`, `CPUQuota=1000%`, `MemoryMax=26G` and `MemorySwapMax=0`.
+3. On that host, `gh` signed in to an account that can push to the fork and read its Actions runs.
+
+```sh
+python3 bench/github.py sample cli OWNER/REPO /path/to/clone
+python3 bench/github.py collect cli OWNER/REPO --since 2026-12-26T00:00:00Z --runner-prefix bench-cli- --cpus 6-11,18-23 --out bench/records/github.jsonl
+python3 bench/gates.py g2
+```
+
+Take both sides on the same day, one lane at a time. For the unflattering case, take a second cli series with `GOFLAGS` left out and collect it with `--test-cache`; the gate prints it and never judges it. The gate compares medians and passes a lane only when the 95 % upper bound of the ratio, from resampling both series, is within the threshold.
+
+**G3** with real machines runs on the controller's host and takes a file that names the workers:
+
+```json
+[{"name": "w1", "ssh": ["ssh", "worker-1"], "binary": "/var/tmp/bench/sentinel", "root": "/var/tmp/bench", "arch": "amd64"}]
+```
+
+```sh
+python3 bench/gates.py g3 --binary $B/sentinel --fleet fleet.json
+```
+
+The `ssh` command must open a shell without a prompt, as an account with rootless Podman, and the binary must be the same commit built for that machine. Link and Git traffic come back through the ssh session, so no port is opened. The gate kills only the processes it started. Without `--fleet` it runs three local workers, which is a rehearsal and never passes the gate. The fleet path has not been run yet.
+
+## Not measured
+
+- G2 with a current GitHub series, G3 on three machines, G4.
+- The pilot lanes cold and after a small edit, and in microVMs instead of containers.
+- A cache volume that can clone files (XFS, btrfs), where restore and publish would not copy.
+- `reference-host` and `arm64-host`; every number above is one host's.
+- Idle memory and CPU, sign-in and token checks, backup and restore times, microVM start, transfer between workers and the controller, and anything on Blacksmith.

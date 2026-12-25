@@ -207,23 +207,18 @@ fn grow_history(w: &World, total: u64) -> Result<(), String> {
         .map_err(err("grow history"))
 }
 
-/// The statements `conn` holds prepared and the bytes they use. Between cycles nothing is running, so they are what its
-/// cache kept.
-fn prepared(conn: &Connection) -> (u64, u64) {
-    use rusqlite::ffi;
-    let (mut held, mut bytes) = (0, 0);
+/// How many statements `conn` holds prepared. Between cycles nothing is running, so it is what its cache kept.
+fn prepared(conn: &Connection) -> u64 {
+    let mut held = 0;
     let mut stmt = std::ptr::null_mut();
     loop {
         // SAFETY: the handle is open for as long as `conn` is borrowed, and `stmt` is null or a statement this loop just
         // got from it; nothing finalizes one in between, as no other thread uses the connection.
-        stmt = unsafe { ffi::sqlite3_next_stmt(conn.handle(), stmt) };
+        stmt = unsafe { rusqlite::ffi::sqlite3_next_stmt(conn.handle(), stmt) };
         if stmt.is_null() {
-            return (held, bytes);
+            return held;
         }
         held += 1;
-        // SAFETY: `stmt` is a live statement of this connection, as above.
-        let used = unsafe { ffi::sqlite3_stmt_status(stmt, ffi::SQLITE_STMTSTATUS_MEMUSED, 0) };
-        bytes += used.max(0) as u64;
     }
 }
 
@@ -366,12 +361,12 @@ fn cycle(w: &World, jobs: usize) -> Result<serde_json::Value, String> {
     let ran = (0..jobs)
         .map(|_| write())
         .collect::<Result<Vec<_>, String>>()?;
-    let (write_statements, _) = w
+    let write_statements = w
         .store
         .writer()
         .raw(|conn| Ok(prepared(conn)))
         .map_err(err("writer statements"))?;
-    let (reads, (read_statements, _)) = w
+    let (reads, read_statements) = w
         .store
         .read(|conn| {
             reader_cycle(conn, w, ran[0].0, ran[0].1)?;
