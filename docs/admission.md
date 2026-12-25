@@ -117,7 +117,7 @@ Accepting needs the **mailbox proved**, in one of two ways, and never grants any
 
 Redemption is one-use and race-safe: the invitation is spent in the same transaction that verifies the address and writes the membership, and an existing membership keeps its role. A link-form invitation (no address) is accepted by an existing account with the secret alone and still admits a new account at registration. Every step is audited: `invitation-created` (detail `email`), `email-verification-requested`, `email-verified`, `invitation-redeemed`.
 
-The emailed links are `<public_url>/verify-email#token=<secret>` and `<public_url>/invitations/accept#token=<secret>` (the secret in the fragment, so it reaches no server log or `Referer`). The web interface serves both pages: each reads the secret from the fragment once, removes it from the address bar and posts it to the routes above only when the person confirms ([web interface](web-ui.md#sign-up-and-email-links)).
+The emailed links are `<public_url>/verify-email#token=<secret>` and `<public_url>/invitations/accept#token=<secret>` (the secret in the fragment, so it reaches no server log or `Referer`). The web interface serves both pages: each reads the secret from the fragment once, removes it from the address bar and posts it to the routes above only when the person confirms ([web interface](web-ui.md#pages-not-yet-moved-to-this-interface)).
 
 ## First-run setup
 
