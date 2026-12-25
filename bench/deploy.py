@@ -123,7 +123,6 @@ class Link:
 class Worker:
     name: str
     config: dict = field(default_factory=dict)  # further worker.toml keys
-    terms: list = field(default_factory=list)  # further `admin worker enroll` arguments
     cpus: str = ""  # a CPU list as taskset takes it; the worker's containers inherit it
     ssh: list = field(default_factory=list)
     binary: str = ""  # on that machine; default the deployment's
@@ -275,7 +274,7 @@ class Deployment:
             worker.root = worker.root or self.path(worker.name)
             worker.binary = worker.binary or self.binary
             if worker.shell(f"test -d {shlex.quote(worker.root)}/data && echo y || true").strip() != "y":
-                worker.put("enrollment", self.admin("worker", "enroll", "--pool", "bench", "--expires-in", "1d", *worker.terms))
+                worker.put("enrollment", self.admin("worker", "enroll", "--pool", "bench", "--expires-in", "1d"))
         self.start_server()
         if fresh:
             self._join_tenant()

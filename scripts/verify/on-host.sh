@@ -113,7 +113,8 @@ wait $!
 REMOTE
 )
 
-ssh_command=(ssh)
+# Without the keepalive a connection that died under a long run is waited for until someone notices.
+ssh_command=(ssh -o ServerAliveInterval=30 -o ServerAliveCountMax=4)
 [ -z "${SENTINEL_SSH_CONFIG:-}" ] || ssh_command+=(-F "$SENTINEL_SSH_CONFIG")
 encoded=$(printf %s "$command" | base64 | tr -d '\n')
 script=$(printf %s "$remote" | base64 | tr -d '\n')

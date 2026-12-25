@@ -109,27 +109,29 @@ def g2(pilots, github):
 
 
 # G3. Each run is these ten jobs. The right verdict of every one is fixed, whatever happens to the machines under it.
+# The digit pins a job to a worker, so that each of them always holds work when a fault strikes.
 
 IMAGE = "docker.io/library/busybox@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662"
 LINES = 3000
-JOBS = {  # name: (right verdict, extra job keys, steps)
-    "pass-short": ("passed", "", ["sleep 2"]),
-    "pass-long": ("passed", "", ["sleep 25"]),
-    "pass-steps": ("passed", "", ["sleep 3", "sleep 3", "sleep 3"]),
-    "pass-chatty": ("passed", "", [f"for i in $(seq {LINES}); do echo line $i; done; sleep 5"]),
-    "pass-after": ("passed", "    needs: [pass-short]\n", ["sleep 5"]),
-    "fail-short": ("failed", "", ["sleep 2; exit 3"]),
-    "fail-long": ("failed", "", ["sleep 20; exit 1"]),
-    "fail-second": ("failed", "", ["sleep 4", "exit 1", "echo must not run"]),
-    "time-out": ("timed_out", "    timeout: 10s\n", ["sleep 600"]),
-    "skip-after": ("skipped", "    needs: [fail-short]\n", ["echo must not run"]),
+JOBS = {  # name: (right verdict, worker or None, extra job keys, steps)
+    "pass-short": ("passed", 0, "", ["sleep 2"]),
+    "pass-long": ("passed", 1, "", ["sleep 25"]),
+    "pass-steps": ("passed", 2, "", ["sleep 3", "sleep 3", "sleep 3"]),
+    "pass-chatty": ("passed", 1, "", [f"for i in $(seq {LINES}); do echo line $i; done; sleep 5"]),
+    "pass-after": ("passed", None, "    needs: [pass-short]\n", ["sleep 5"]),
+    "fail-short": ("failed", 2, "", ["sleep 2; exit 3"]),
+    "fail-long": ("failed", 0, "", ["sleep 20; exit 1"]),
+    "fail-second": ("failed", 1, "", ["sleep 4", "exit 1", "echo must not run"]),
+    "time-out": ("timed_out", None, "    timeout: 10s\n", ["sleep 600"]),
+    "skip-after": ("skipped", None, "    needs: [fail-short]\n", ["echo must not run"]),
 }
 
 
-def g3_pipeline():
+def g3_pipeline(archs):
     text = "schema: 1\non: [push]\njobs:\n"
-    for name, (_, extra, steps) in JOBS.items():
-        text += (f"  {name}:\n    image: {IMAGE}\n    runs_on: {{ isolation: container }}\n"
+    for name, (_, pin, extra, steps) in JOBS.items():
+        where = "" if pin is None else f", labels: [bench-{pin % len(archs)}], arch: {archs[pin % len(archs)]}"
+        text += (f"  {name}:\n    image: {IMAGE}\n    runs_on: {{ isolation: container{where} }}\n"
                  f"    resources: {{ cpu: \"0.5\", memory: 128MiB, disk: 1GiB }}\n{extra}    steps:\n")
         for i, step in enumerate(steps):
             text += f"      - id: s{i}\n        run: {json.dumps(f'echo begin {name} {i}; {step}; echo end {name} {i}' if 'exit' not in step else f'echo begin {name} {i}; {step}')}\n"
@@ -140,7 +142,7 @@ def judge(job, worker, log, faults):
     """(kind, why) of one finished job: right, infra (Sentinel said it could not run it, and a fault on the controller or
     on that job's worker explains it) or wrong."""
     name = job["name"]
-    right, _, steps = JOBS[name]
+    right, _, _, steps = JOBS[name]
     state = job["state"]
     if state == "infra_failed":
         at = job.get("timestamps") or {}
@@ -222,15 +224,20 @@ def g3(a):
     stamped = stamp(a.source, a.binary)
     # Every run starts from nothing, so a verdict can only come from this run.
     fresh = f"g3-{int(time.time())}"
-    # Eight half-CPU jobs a worker, so that all of them hold some when a fault strikes.
-    terms = ["--cpu-millis", "4000", "--memory-bytes", str(8 << 30)]
+    # Two dozen half-CPU jobs at once. Workers on one host share what it has, whatever each of them states.
+    size = {"cpu_millis": 12_000, "memory_bytes": 16 << 30}
     if a.fleet:
-        workers = [Worker(w["name"], w.get("config", {}), terms, ssh=w["ssh"], binary=w["binary"], root=f"{w['root']}/{fresh}") for w in json.load(open(a.fleet))]
+        fleet = json.load(open(a.fleet))
+        workers = [Worker(w["name"], {**size, **w.get("config", {})}, ssh=w["ssh"], binary=w["binary"], root=f"{w['root']}/{fresh}") for w in fleet]
+        archs = [w.get("arch", "amd64") for w in fleet]
     else:
-        workers = [Worker(f"w{i + 1}", {"disk_bytes": 64 << 30}, terms) for i in range(a.workers)]
+        workers = [Worker(f"w{i + 1}", {**size, "disk_bytes": 64 << 30}) for i in range(a.workers)]
+        archs = ["amd64"] * a.workers
+    for i, worker in enumerate(workers):
+        worker.config["labels"] = [f"bench-{i}"]
     d = Deployment(os.path.join(a.root, fresh), a.binary, workers)
     d.seed()
-    d.publish({"main": g3_pipeline()})
+    d.publish({"main": g3_pipeline(archs)})
     runs, want = {}, -(-a.jobs // len(JOBS))
     with d:
         faults = Faults(d, a.fault_every, a.seed)
@@ -316,7 +323,7 @@ def main():
     two.add_argument("github", nargs="?", default=os.path.join(records, "github.jsonl"))
     three.add_argument("--binary", required=True)
     three.add_argument("--source", default=os.path.join(HERE, ".."), help="the checkout it was built from")
-    three.add_argument("--fleet", help="JSON: [{name, ssh: [argv that runs a command there], binary, root}]")
+    three.add_argument("--fleet", help="JSON: [{name, ssh: [argv that runs a command there], binary, root, arch}]")
     three.add_argument("--workers", type=int, default=GATES["g3"]["workers"], help="local worker processes, without --fleet")
     three.add_argument("--jobs", type=int, default=GATES["g3"]["jobs"])
     three.add_argument("--at-once", type=int, default=6, help="runs in flight")
