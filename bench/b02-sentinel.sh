@@ -107,8 +107,10 @@ PY
   echo $! > server.pgid
   link=$(event server.log link_listening); api=$(event server.log api_listening)
   field "$api" addr > api.addr
-  printf 'controller = "%s"\ncontroller_fingerprint = "%s"\nworker_name = "b02"\nenrollment_file = "%s/enrollment"\n' \
-    "$(field "$link" addr)" "$(field "$link" fingerprint)" "$ROOT" > worker.toml
+  [ -s "$W/worker.id" ] || "$BIN" worker enroll --controller-url "http://$(cat api.addr)" --name b02 \
+    --config enrolled.toml --data-dir "$W" < enrollment
+  printf 'controller = "%s"\ncontroller_fingerprint = "%s"\n' \
+    "$(field "$link" addr)" "$(field "$link" fingerprint)" > worker.toml
   start_worker
   curl -fsS -X PUT -H "authorization: Bearer $(cat token)" -H 'content-type: application/json' \
     -d '{"role":"admin"}' "http://$(cat api.addr)/api/v1/tenants/acme/members/root" >/dev/null

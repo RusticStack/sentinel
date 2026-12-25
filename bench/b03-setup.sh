@@ -121,8 +121,10 @@ PY
   echo $! > server.pgid
   link=$(event server.log link_listening); api=$(event server.log api_listening)
   field "$api" addr > api.addr
-  printf 'controller = "%s"\ncontroller_fingerprint = "%s"\nworker_name = "b03"\nenrollment_file = "%s/enrollment"\n' \
-    "$(field "$link" addr)" "$(field "$link" fingerprint)" "$ROOT" > worker.toml
+  [ -s "$W/worker.id" ] || "$BIN" worker enroll --controller-url "http://$(cat api.addr)" --name b03 \
+    --config enrolled.toml --data-dir "$W" < enrollment
+  printf 'controller = "%s"\ncontroller_fingerprint = "%s"\n' \
+    "$(field "$link" addr)" "$(field "$link" fingerprint)" > worker.toml
   setsid "$BIN" worker --config worker.toml --data-dir "$W" --log-format json > worker.log 2>&1 < /dev/null &
   echo $! > worker.pgid
   event worker.log link_connected >/dev/null

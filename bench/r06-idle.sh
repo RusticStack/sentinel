@@ -42,11 +42,10 @@ API=$(event "$D/server.log" api_listening)
 field() { python3 -c "import json,sys; print(json.loads(sys.argv[1])['fields'][sys.argv[2]])" "$1" "$2"; }
 ADDR=$(field "$LINK" addr) FP=$(field "$LINK" fingerprint) API=$(field "$API" addr)
 
+"$BIN" worker enroll --controller-url "http://$API" --name r06-idle --config "$D/enrolled.toml" --data-dir "$W" <"$D/enrollment" >/dev/null
 cat >"$D/worker.toml" <<EOF
 controller = '$ADDR'
 controller_fingerprint = '$FP'
-worker_name = 'r06-idle'
-enrollment_file = '$D/enrollment'
 log_format = 'json'
 metrics_listen = '127.0.0.1:0'
 EOF

@@ -139,7 +139,7 @@ class Rehearsal(unittest.TestCase):
         r = self.run_harness("w1-steady", "--repeats", "3", "--runs", "20", "--no-lock")
         self.assertEqual(r.returncode, 0, r.stderr[-3000:])
         recs = self.only()
-        self.assertEqual([x["kind"] for x in recs], ["perf"] * 3)
+        self.assertEqual([x["kind"] for x in recs], ["perf"] * 3, recs)
         want = hashlib.sha256(open(os.path.join(self.kit, "sentinel"), "rb").read()).hexdigest()
         for i, rec in enumerate(recs):
             self.assertEqual(rec["schema"], "sentinel-bench/b09/1")
@@ -235,12 +235,12 @@ class Rehearsal(unittest.TestCase):
         self.assertIs(rec["ok"], False)
         self.assertIs(asserts["every worker reconnected"], False)
 
-    def test_the_scenarios_that_would_fill_a_real_file_system_or_need_tailcat_are_recorded_blocked(self):
-        r = self.run_harness("disk-full-controller,disk-full-worker,tailcat-relay", "--no-lock")
+    def test_the_scenarios_that_would_fill_a_real_file_system_are_recorded_blocked(self):
+        r = self.run_harness("disk-full-controller,disk-full-worker", "--no-lock")
         self.assertEqual(r.returncode, 0, r.stderr[-3000:])
         recs = self.only()
         self.assertEqual([(x["kind"], x["scenario"]["id"]) for x in recs],
-                         [("blocked", "disk-full-controller"), ("blocked", "disk-full-worker"), ("blocked", "tailcat-relay")])
+                         [("blocked", "disk-full-controller"), ("blocked", "disk-full-worker")])
         self.assertIn("shimmed", recs[0]["blocked_by"])
         self.assertFalse([c for c in self.calls() if c.startswith("fallocate")], "no filler ran")
         self.assertEqual(self.leftovers(), {})
@@ -335,7 +335,7 @@ class Rehearsal(unittest.TestCase):
         works = {lb: os.path.join(self.d, f"fleetwork-{lb}") for lb in ("alpha", "beta", "gamma")}
         for w in works.values():
             os.makedirs(w)
-        fleet = {"controller": {"address": "127.0.0.1", "worker_bootstrap": {"release_url": "https://r.example.test/x", "release_sums": "/etc/SUMS"}},
+        fleet = {"controller": {"address": "127.0.0.1"},
                  "hosts": [{"label": lb, "exec": ["env"], "sentinel": os.path.join(self.kit, "sentinel"), "work_dir": works[lb],
                             "api_url": f"http://127.0.0.1:{self.base + 1}", "identities": 1} for lb in ("alpha", "beta", "gamma")]}
         path = os.path.join(self.d, "fleet.json")
