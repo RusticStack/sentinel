@@ -404,7 +404,7 @@ impl LogStore {
                         else {
                             continue;
                         };
-                        if !held.contains(&id) && gone(id) && fs::remove_dir_all(&dir).is_ok() {
+                        if !held.contains(&id) && gone(id) && remove_log(&dir) {
                             swept += 1;
                         }
                     }
@@ -1572,6 +1572,12 @@ fn segs(dir: &Path) -> Result<BTreeMap<u32, bool>> {
         }
     }
     Ok(out)
+}
+
+/// Removes the directory of a released log. The compressor may still be replacing a segment in it, and a file that
+/// appears while the directory is emptied keeps it: it is emptied again, and left to the next pass after that.
+fn remove_log(dir: &Path) -> bool {
+    (0..3).any(|_| fs::remove_dir_all(dir).is_ok())
 }
 
 fn sweep_tmp(dir: &Path) {
