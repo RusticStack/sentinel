@@ -19,6 +19,10 @@ use std::{
 
 use crate::oauth::{Endpoints, decode};
 
+mod git;
+
+pub use git::Published;
+
 /// A client that sends nothing (a browser's speculative connection) holds a thread this long, no longer.
 const IDLE: Duration = Duration::from_secs(5);
 /// The ceiling on one request's body, as GitHub bounds a manifest form.
@@ -92,34 +96,16 @@ struct Inner {
     pending: HashMap<String, Pending>,
     /// Where the install confirm returns to: the setup URL of the last confirmed manifest.
     setup_url: Option<String>,
+    /// What that manifest asks for, and so what installing its App grants.
+    asked: serde_json::Value,
     next_installation: u64,
     /// `GET /repositories/{id}` bodies, the repository an installation token is scoped to.
     repositories: HashMap<u64, String>,
-    /// The default branch of each `owner/repo`, which a migration proposes into.
-    defaults: HashMap<String, String>,
-    /// Workflow files per `owner/repo@commit`, by name.
-    workflows: HashMap<String, Vec<(String, String)>>,
-    /// The tree each commit the fake holds was made from.
-    commits: HashMap<String, String>,
-    /// Branch refs: `refs/heads/<branch>` to the commit it holds.
-    refs: HashMap<String, String>,
-    /// Refs a test set that no write of its own moved: `refs/heads/<branch>` to its commit.
-    branches: HashMap<String, String>,
-    /// Branches whose protection declines a create or an update.
-    protected: Vec<String>,
-    /// A branch's required status checks, per `owner/repo@branch`, as GitHub states them.
-    protection: HashMap<String, String>,
-    /// Repository rulesets, in the order a test set them.
-    rulesets: Vec<Ruleset>,
-    /// A body the branch-rules read answers exactly, when a test states one.
-    rules_json: Option<String>,
     /// What each installation token was minted to carry, by token.
     installation_tokens: HashMap<String, serde_json::Value>,
-    /// Pull requests, oldest first.
-    pulls: Vec<Pull>,
-    /// The files every commit posted to the fake wrote, oldest first.
-    written: Vec<(String, String)>,
-    next_pull: u64,
+    git: git::Git,
+    /// Bodies a `GET` of exactly this path and query answers instead of the fake's own.
+    recorded: HashMap<String, String>,
     /// Every manifest text posted to a create page.
     posted: Vec<String>,
     /// `METHOD /path` of each web request, never a query or body.
@@ -141,7 +127,6 @@ impl FakeGithub {
         let inner = Arc::new(Mutex::new(Inner {
             serial: 1,
             next_installation: 9001,
-            next_pull: 1,
             ..Inner::default()
         }));
         let stop = Arc::new(AtomicBool::new(false));
@@ -263,136 +248,70 @@ impl FakeGithub {
         self.lock().repositories.insert(id, body.to_owned());
     }
 
-    /// A repository a migration may propose into: its default branch and the workflows it holds at
-    /// one commit. The commit exists from then on, with a tree the fake names itself.
-    pub fn set_workflows(&self, owner: &str, repo: &str, commit: &str, files: &[(&str, &str)]) {
-        let mut state = self.lock();
-        state
-            .defaults
-            .entry(format!("{owner}/{repo}"))
-            .or_insert_with(|| "main".to_owned());
-        let key = format!("{owner}/{repo}@{commit}");
-        let tree = sha(&format!("tree:{key}"));
-        state.commits.insert(commit.to_owned(), tree);
-        state.workflows.insert(
-            key,
-            files
-                .iter()
-                .map(|(name, text)| ((*name).to_owned(), (*text).to_owned()))
-                .collect(),
-        );
+    /// Answers a `GET` of this path and query with a recorded body.
+    pub fn replay(&self, target: &str, body: &str) {
+        self.lock()
+            .recorded
+            .insert(target.to_owned(), body.to_owned());
     }
 
-    /// The commit one branch holds before any write of the test's own moves it: the default
-    /// branch's head is what a rollback builds its commit on.
-    pub fn set_branch(&self, owner: &str, repo: &str, branch: &str, commit: &str) {
-        let mut state = self.lock();
-        state
-            .defaults
-            .entry(format!("{owner}/{repo}"))
-            .or_insert_with(|| branch.to_owned());
-        state
-            .branches
-            .insert(format!("refs/heads/{branch}"), commit.to_owned());
+    /// A commit of `owner/repo` with these workflow files, on no branch yet.
+    pub fn commit_workflows(&self, owner: &str, repo: &str, commit: &str, files: &[(&str, &str)]) {
+        let files: Vec<(&str, &str, &[u8])> = files
+            .iter()
+            .map(|(name, text)| (*name, "100644", text.as_bytes()))
+            .collect();
+        self.commit_files(owner, repo, commit, &files);
     }
 
-    /// A branch's required status checks, as `GET .../protection` states them: the
-    /// `required_status_checks` document, or `null` for a protection that waits for nothing. A
-    /// branch with no entry here has no protection rule and answers `404`.
-    pub fn set_protection(
+    /// The same with each file's mode, and content that need not be text.
+    pub fn commit_files(
         &self,
         owner: &str,
         repo: &str,
-        branch: &str,
-        required: &serde_json::Value,
+        commit: &str,
+        files: &[(&str, &str, &[u8])],
     ) {
         self.lock()
-            .protection
-            .insert(format!("{owner}/{repo}@{branch}"), required.to_string());
+            .git
+            .commit(&format!("{owner}/{repo}"), commit, files);
     }
 
-    /// A branch's required status checks as the fake holds them now, after whatever a test wrote.
-    pub fn protection(&self, owner: &str, repo: &str, branch: &str) -> Option<serde_json::Value> {
+    /// Points a branch at a commit, as a person's push does.
+    pub fn push(&self, owner: &str, repo: &str, branch: &str, commit: &str) {
         self.lock()
-            .protection
-            .get(&format!("{owner}/{repo}@{branch}"))
-            .and_then(|required| serde_json::from_str(required).ok())
+            .git
+            .push(&format!("{owner}/{repo}"), branch, commit);
     }
 
-    /// One active repository ruleset requiring these contexts on every branch it covers.
-    pub fn set_ruleset(&self, id: u64, name: &str, contexts: &[&str]) {
-        self.lock().rulesets.push(Ruleset {
-            id,
-            name: name.to_owned(),
-            target: "branch".to_owned(),
-            enforcement: "active".to_owned(),
-            contexts: contexts
-                .iter()
-                .map(|context| (*context).to_owned())
-                .collect(),
-        });
-    }
-
-    /// The target and enforcement one ruleset states: a ruleset that is not an active branch rule
-    /// applies to no branch.
-    pub fn set_ruleset_state(&self, id: u64, target: &str, enforcement: &str) {
-        let mut state = self.lock();
-        let Some(ruleset) = state.rulesets.iter_mut().find(|ruleset| ruleset.id == id) else {
-            return;
-        };
-        target.clone_into(&mut ruleset.target);
-        enforcement.clone_into(&mut ruleset.enforcement);
-    }
-
-    /// Answer the branch-rules read with exactly this body, for an answer GitHub must never send.
-    pub fn set_rules_json(&self, body: &str) {
-        self.lock().rules_json = Some(body.to_owned());
-    }
-
-    /// The default branch a repository proposes into.
-    pub fn set_default_branch(&self, owner: &str, repo: &str, branch: &str) {
-        self.lock()
-            .defaults
-            .insert(format!("{owner}/{repo}"), branch.to_owned());
-    }
-
-    /// Protect a branch: GitHub declines a create or an update of it, as a protection rule does.
+    /// A branch no App may create or update.
     pub fn protect(&self, branch: &str) {
-        self.lock().protected.push(branch.to_owned());
+        self.lock().git.protect(branch);
     }
 
-    /// Every branch ref the fake holds after the calls a test made.
-    pub fn refs(&self) -> Vec<(String, String)> {
-        let mut refs: Vec<(String, String)> = self
-            .lock()
-            .refs
-            .iter()
-            .map(|(name, sha)| (name.clone(), sha.clone()))
-            .collect();
-        refs.sort();
-        refs
+    /// The commit a branch holds.
+    pub fn branch(&self, owner: &str, repo: &str, branch: &str) -> Option<String> {
+        self.lock().git.branch(&format!("{owner}/{repo}"), branch)
     }
 
-    /// The files a migration's commits wrote, oldest first.
-    pub fn written(&self) -> Vec<(String, String)> {
-        self.lock().written.clone()
+    /// The path, mode and text of every file a commit holds.
+    pub fn files(&self, commit: &str) -> Vec<(String, String, String)> {
+        self.lock().git.files(commit)
+    }
+
+    /// The commits a commit was made from, and its message.
+    pub fn commit_facts(&self, commit: &str) -> (Vec<String>, String) {
+        self.lock().git.facts(commit)
     }
 
     /// The pull requests the fake holds, oldest first.
     pub fn pull_requests(&self) -> Vec<Published> {
-        self.lock()
-            .pulls
-            .iter()
-            .map(|pull| Published {
-                number: pull.number,
-                state: pull.state.clone(),
-                branch: pull.branch.clone(),
-                base: pull.base.clone(),
-                head: pull.head.clone(),
-                title: pull.title.clone(),
-                body: pull.body.clone(),
-            })
-            .collect()
+        self.lock().git.pull_requests()
+    }
+
+    /// Closes or merges a pull request, as a person does.
+    pub fn close_pull_request(&self, number: u64) {
+        self.lock().git.close(number);
     }
 
     /// Each manifest text a create page received, oldest first.
@@ -445,49 +364,6 @@ fn encode(value: &str) -> String {
         } else {
             out.push_str(&format!("%{byte:02X}"));
         }
-    }
-    out
-}
-
-/// A pull request the fake holds: what a migration opened or updated.
-struct Pull {
-    number: u64,
-    state: String,
-    branch: String,
-    base: String,
-    head: String,
-    title: String,
-    body: String,
-    url: String,
-}
-
-/// A pull request as a test reads it back.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Published {
-    pub number: u64,
-    pub state: String,
-    pub branch: String,
-    pub base: String,
-    pub head: String,
-    pub title: String,
-    pub body: String,
-}
-
-/// A repository ruleset: what the listing names, and the contexts its branch rule requires.
-struct Ruleset {
-    id: u64,
-    name: String,
-    target: String,
-    enforcement: String,
-    contexts: Vec<String>,
-}
-
-/// A Git object id the fake mints: hex of the same input is the same id, as Git's own is.
-fn sha(of: &str) -> String {
-    let digest = ring::digest::digest(&ring::digest::SHA256, of.as_bytes());
-    let mut out = String::with_capacity(40);
-    for byte in &digest.as_ref()[..20] {
-        out.push_str(&format!("{byte:02x}"));
     }
     out
 }
@@ -553,28 +429,37 @@ fn app_route(
                 .format(&time::format_description::well_known::Rfc3339)
                 .expect("format expiry");
             let token = format!("ghs_{:016x}{:016x}", rand_u64(), rand_u64());
-            // GitHub mints a token carrying what the installation grants, so a token asked for
-            // repository administration is minted without it when the installation never listed
-            // that permission — the client's own scope check then refuses it, as it does live.
-            let mut permissions = asked["permissions"].clone();
-            if permissions.get("administration").is_some() {
-                let installation: serde_json::Value = serde_json::from_str(
-                    state
-                        .installations
-                        .get(&id.parse().unwrap_or_default())
-                        .map(String::as_str)
-                        .unwrap_or_default(),
-                )
+            let installation: serde_json::Value = id
+                .parse()
+                .ok()
+                .and_then(|id: u64| state.installations.get(&id))
+                .and_then(|body| serde_json::from_str(body).ok())
                 .unwrap_or_default();
-                let granted = installation
-                    .get("permissions")
-                    .and_then(|list| list.get("administration"))
-                    .and_then(serde_json::Value::as_str);
-                if granted != Some("write")
-                    && let Some(asked_for) = permissions.as_object_mut()
-                {
-                    asked_for.remove("administration");
-                }
+            let mut permissions = asked["permissions"].clone();
+            let level = |access: Option<&str>| match access {
+                Some("admin") => 3,
+                Some("write") => 2,
+                Some("read") => 1,
+                _ => 0,
+            };
+            let exceeds = permissions.as_object().is_some_and(|asked| {
+                asked.iter().any(|(name, access)| {
+                    let granted = match name.as_str() {
+                        "metadata" => Some("read"),
+                        name => installation["permissions"][name].as_str(),
+                    };
+                    level(access.as_str()) > level(granted)
+                })
+            });
+            if exceeds {
+                return Some(git::refusal(
+                    422,
+                    "The permissions requested are not granted to this installation.",
+                ));
+            }
+            // Every installation token can read metadata.
+            if let Some(permissions) = permissions.as_object_mut() {
+                permissions.insert("metadata".to_owned(), "read".into());
             }
             state
                 .installation_tokens
@@ -605,42 +490,6 @@ fn app_route(
                 None => not_found(),
             }
         }
-        _ => {
-            return migration_route(
-                state,
-                method,
-                &parts,
-                query,
-                body,
-                authorization.as_deref(),
-                port,
-            );
-        }
-    })
-}
-
-/// Guided migration's GitHub calls: the repository a token is scoped to, the workflows a commit
-/// holds, the git objects a migration commits, and its pull request. The rules the client relies
-/// on are the fake's too: a protected branch declines a create and an update, and a branch that
-/// already has an open pull request gets an update instead of a second one.
-#[allow(clippy::too_many_arguments)]
-fn migration_route(
-    state: &mut Inner,
-    method: &str,
-    parts: &[&str],
-    query: &str,
-    body: &str,
-    authorization: Option<&str>,
-    port: u16,
-) -> Option<Answer> {
-    let get = method == "GET";
-    let post = method == "POST";
-    let patch = method == "PATCH";
-    let sent: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
-    let text = |value: &serde_json::Value, key: &str| {
-        value[key].as_str().map(str::to_owned).unwrap_or_default()
-    };
-    Some(match parts {
         ["repositories", id] if get => {
             match id
                 .parse()
@@ -651,402 +500,22 @@ fn migration_route(
                 None => not_found(),
             }
         }
-        ["repos", owner, repo] if get => match state.defaults.get(&format!("{owner}/{repo}")) {
-            Some(branch) => (
-                200,
-                None,
-                serde_json::json!({"id": 1, "full_name": format!("{owner}/{repo}"),
-                                   "default_branch": branch})
-                .to_string(),
-            ),
-            None => not_found(),
-        },
-        ["repos", owner, repo, "rules", "branches", branch] if get => {
-            debug_assert!(!owner.is_empty() && !repo.is_empty() && !branch.is_empty());
-            if let Some(body) = &state.rules_json {
-                return Some((200, None, body.clone()));
-            }
-            let rules: Vec<serde_json::Value> = state
-                .rulesets
-                .iter()
-                .filter(|ruleset| {
-                    ruleset.target == "branch"
-                        && ruleset.enforcement == "active"
-                        && !ruleset.contexts.is_empty()
-                })
-                .map(|ruleset| {
-                    serde_json::json!({
-                        "type": "required_status_checks",
-                        "ruleset_id": ruleset.id,
-                        "ruleset_source": "Repository",
-                        "parameters": {
-                            "required_status_checks": ruleset
-                                .contexts
-                                .iter()
-                                .map(|context| serde_json::json!({"context": context}))
-                                .collect::<Vec<_>>(),
-                            "strict_required_status_checks_policy": false,
-                        },
-                    })
-                })
-                .collect();
-            (200, None, serde_json::Value::Array(rules).to_string())
-        }
-        ["repos", owner, repo, "rulesets"] if get => {
-            debug_assert!(!owner.is_empty() && !repo.is_empty());
-            let listed: Vec<serde_json::Value> = state
-                .rulesets
-                .iter()
-                .map(|ruleset| {
-                    serde_json::json!({
-                        "id": ruleset.id,
-                        "name": ruleset.name,
-                        "target": ruleset.target,
-                        "enforcement": ruleset.enforcement,
-                    })
-                })
-                .collect();
-            (200, None, serde_json::Value::Array(listed).to_string())
-        }
-        ["repos", owner, repo, "contents", directory, workflows] if get => {
-            debug_assert_eq!((*directory, *workflows), (".github", "workflows"));
-            let commit = params(query).get("ref").cloned().unwrap_or_default();
-            let key = format!("{owner}/{repo}@{commit}");
-            match state.workflows.get(&key) {
-                Some(files) => {
-                    let listing: Vec<serde_json::Value> = files
-                        .iter()
-                        .map(|(name, text)| {
-                            serde_json::json!({
-                                "type": "file",
-                                "name": name,
-                                "path": format!(".github/workflows/{name}"),
-                                "size": text.len(),
-                            })
-                        })
-                        .collect();
-                    (200, None, serde_json::Value::Array(listing).to_string())
-                }
-                None => not_found(),
-            }
-        }
-        ["repos", owner, repo, "contents", directory, workflows, name] if get => {
-            debug_assert_eq!((*directory, *workflows), (".github", "workflows"));
-            let commit = params(query).get("ref").cloned().unwrap_or_default();
-            let key = format!("{owner}/{repo}@{commit}");
-            let found = state.workflows.get(&key).and_then(|files| {
-                files
-                    .iter()
-                    .find(|(file, _)| file == name)
-                    .map(|(_, text)| text)
+        ["repos", owner, repo, rest @ ..] => {
+            let permissions = authorization
+                .as_deref()
+                .and_then(|token| state.installation_tokens.get(token));
+            return state.git.route(&git::Request {
+                method,
+                repository: format!("{owner}/{repo}"),
+                parts: rest,
+                query: params(query),
+                body: serde_json::from_str(body).unwrap_or_default(),
+                permissions: permissions.unwrap_or(&serde_json::Value::Null),
+                port,
             });
-            match found {
-                Some(text) => (
-                    200,
-                    None,
-                    serde_json::json!({
-                        "type": "file",
-                        "name": name,
-                        "path": format!(".github/workflows/{name}"),
-                        "size": text.len(),
-                        "encoding": "base64",
-                        "content": base64::Engine::encode(
-                            &base64::engine::general_purpose::STANDARD, text.as_bytes()),
-                    })
-                    .to_string(),
-                ),
-                None => not_found(),
-            }
-        }
-        ["repos", owner, repo, "git", "commits", commit] if get => {
-            debug_assert!(!owner.is_empty() && !repo.is_empty());
-            match state.commits.get(*commit) {
-                Some(tree) => (
-                    200,
-                    None,
-                    serde_json::json!({"sha": commit, "tree": {"sha": tree}}).to_string(),
-                ),
-                None => not_found(),
-            }
-        }
-        ["repos", owner, repo, "git", "trees"] if post => {
-            let base = text(&sent, "base_tree");
-            let mut identity = format!("{owner}/{repo}:{base}");
-            for entry in sent["tree"]
-                .as_array()
-                .map(Vec::as_slice)
-                .unwrap_or_default()
-            {
-                let path = text(entry, "path");
-                let content = text(entry, "content");
-                identity.push('\0');
-                identity.push_str(&path);
-                identity.push('\0');
-                identity.push_str(&content);
-                state.written.push((path, content));
-            }
-            let tree = sha(&identity);
-            (
-                201,
-                None,
-                serde_json::json!({"sha": tree, "tree": []}).to_string(),
-            )
-        }
-        ["repos", owner, repo, "git", "commits"] if post => {
-            let tree = text(&sent, "tree");
-            let mut identity = format!("{owner}/{repo}:{tree}");
-            for parent in sent["parents"]
-                .as_array()
-                .map(Vec::as_slice)
-                .unwrap_or_default()
-            {
-                identity.push('\0');
-                identity.push_str(parent.as_str().unwrap_or_default());
-            }
-            let commit = sha(&format!("{identity}\0{}", text(&sent, "message")));
-            state.commits.insert(commit.clone(), tree.clone());
-            (
-                201,
-                None,
-                serde_json::json!({"sha": commit, "tree": {"sha": tree}}).to_string(),
-            )
-        }
-        ["repos", owner, repo, "git", "ref", "heads", rest @ ..] if get => {
-            debug_assert!(!owner.is_empty() && !repo.is_empty());
-            let reference = format!("refs/heads/{}", rest.join("/"));
-            match state
-                .refs
-                .get(&reference)
-                .or_else(|| state.branches.get(&reference))
-            {
-                Some(commit) => (
-                    200,
-                    None,
-                    serde_json::json!({"ref": reference, "object": {"sha": commit}}).to_string(),
-                ),
-                None => not_found(),
-            }
-        }
-        ["repos", owner, repo, "git", "refs"] if post => {
-            let reference = text(&sent, "ref");
-            let branch = reference.trim_start_matches("refs/heads/").to_owned();
-            if state.protected.contains(&branch) {
-                return Some(protection_declined());
-            }
-            if state.refs.contains_key(&reference) {
-                return Some((
-                    422,
-                    None,
-                    r#"{"message":"Reference already exists"}"#.to_owned(),
-                ));
-            }
-            state.refs.insert(reference.clone(), text(&sent, "sha"));
-            (
-                201,
-                None,
-                serde_json::json!({"ref": reference, "object": {"sha": text(&sent, "sha")}})
-                    .to_string(),
-            )
-        }
-        ["repos", owner, repo, "git", "refs", "heads", rest @ ..] if patch => {
-            debug_assert!(!owner.is_empty() && !repo.is_empty());
-            let branch = rest.join("/");
-            if state.protected.contains(&branch) {
-                return Some(protection_declined());
-            }
-            let reference = format!("refs/heads/{branch}");
-            if !state.refs.contains_key(&reference) {
-                return Some(not_found());
-            }
-            state.refs.insert(reference.clone(), text(&sent, "sha"));
-            (
-                200,
-                None,
-                serde_json::json!({"ref": reference, "object": {"sha": text(&sent, "sha")}})
-                    .to_string(),
-            )
-        }
-        ["repos", owner, repo, "branches", branch, "protection"] if get => {
-            debug_assert!(!owner.is_empty() && !repo.is_empty());
-            // Reading protection is repository administration, as it is on GitHub.
-            if !carries(state, authorization, "administration") {
-                return Some((
-                    403,
-                    None,
-                    r#"{"message":"Resource not accessible by integration"}"#.to_owned(),
-                ));
-            }
-            match state.protection.get(&format!("{owner}/{repo}@{branch}")) {
-                Some(required) => (
-                    200,
-                    None,
-                    serde_json::json!({
-                        "required_status_checks": serde_json::from_str::<serde_json::Value>(required)
-                            .unwrap_or(serde_json::Value::Null),
-                    })
-                    .to_string(),
-                ),
-                None => not_found(),
-            }
-        }
-        [
-            "repos",
-            owner,
-            repo,
-            "branches",
-            branch,
-            "protection",
-            "required_status_checks",
-        ] if patch => {
-            debug_assert!(!owner.is_empty() && !repo.is_empty());
-            if !carries(state, authorization, "administration") {
-                return Some((
-                    403,
-                    None,
-                    r#"{"message":"Resource not accessible by integration"}"#.to_owned(),
-                ));
-            }
-            let key = format!("{owner}/{repo}@{branch}");
-            if !state.protection.contains_key(&key) {
-                return Some(not_found());
-            }
-            let mut required = serde_json::json!({
-                "strict": sent["strict"].as_bool().unwrap_or(false),
-                "checks": sent["checks"].clone(),
-            });
-            // GitHub states a context with no App as `app_id: null`.
-            if let Some(checks) = required["checks"].as_array_mut() {
-                for check in checks {
-                    if check.get("app_id").is_none() {
-                        check["app_id"] = serde_json::Value::Null;
-                    }
-                }
-            }
-            state.protection.insert(key, required.to_string());
-            (
-                200,
-                None,
-                serde_json::json!({"required_status_checks": required}).to_string(),
-            )
-        }
-        ["repos", owner, repo, "pulls"] if get => {
-            debug_assert!(!owner.is_empty() && !repo.is_empty());
-            let asked = params(query);
-            // GitHub's `head` filter is `owner:branch`; the branch alone is what a pull names.
-            let head = asked.get("head").cloned().unwrap_or_default();
-            let head = head
-                .split_once(':')
-                .map_or(head.clone(), |(_owner, branch)| branch.to_owned());
-            let state_filter = asked.get("state").cloned().unwrap_or_default();
-            let matching: Vec<serde_json::Value> = state
-                .pulls
-                .iter()
-                .filter(|pull| {
-                    (head.is_empty() || pull.branch == head)
-                        && (state_filter.is_empty() || pull.state == state_filter)
-                })
-                .map(pull_json)
-                .collect();
-            (200, None, serde_json::Value::Array(matching).to_string())
-        }
-        ["repos", owner, repo, "pulls"] if post => {
-            let branch = text(&sent, "head");
-            let base = text(&sent, "base");
-            if !state.defaults.contains_key(&format!("{owner}/{repo}")) || base == branch {
-                return Some((422, None, r#"{"message":"Validation Failed"}"#.to_owned()));
-            }
-            if state
-                .pulls
-                .iter()
-                .any(|pull| pull.branch == branch && pull.state == "open")
-            {
-                return Some((
-                    422,
-                    None,
-                    r#"{"message":"A pull request already exists"}"#.to_owned(),
-                ));
-            }
-            let number = state.next_pull;
-            state.next_pull += 1;
-            let head = state
-                .refs
-                .get(&format!("refs/heads/{branch}"))
-                .cloned()
-                .unwrap_or_default();
-            let pull = Pull {
-                number,
-                state: "open".to_owned(),
-                branch,
-                base,
-                head,
-                title: text(&sent, "title"),
-                body: text(&sent, "body"),
-                url: format!("http://127.0.0.1:{port}/repos/{owner}/{repo}/pull/{number}"),
-            };
-            let answered = pull_json(&pull).to_string();
-            state.pulls.push(pull);
-            (201, None, answered)
-        }
-        ["repos", owner, repo, "pulls", number] if patch => {
-            debug_assert!(!owner.is_empty() && !repo.is_empty());
-            let Ok(number) = number.parse::<u64>() else {
-                return Some(not_found());
-            };
-            let Some(index) = state.pulls.iter().position(|pull| pull.number == number) else {
-                return Some(not_found());
-            };
-            let head = state
-                .refs
-                .get(&format!("refs/heads/{}", state.pulls[index].branch))
-                .cloned()
-                .unwrap_or_default();
-            let pull = &mut state.pulls[index];
-            pull.head = head;
-            for (key, field) in [
-                ("title", &mut pull.title),
-                ("body", &mut pull.body),
-                ("base", &mut pull.base),
-                ("state", &mut pull.state),
-            ] {
-                if let Some(value) = sent[key].as_str() {
-                    *field = value.to_owned();
-                }
-            }
-            let answered = pull_json(&state.pulls[index]).to_string();
-            (200, None, answered)
         }
         _ => return None,
     })
-}
-
-/// A pull request as the API states it: the number, the page, and the head commit it proposes.
-fn pull_json(pull: &Pull) -> serde_json::Value {
-    serde_json::json!({
-        "number": pull.number,
-        "html_url": pull.url,
-        "state": pull.state,
-        "title": pull.title,
-        "body": pull.body,
-        "head": {"ref": pull.branch, "sha": pull.head},
-        "base": {"ref": pull.base},
-    })
-}
-
-/// Whether the token a request carried was minted to include `permission`: GitHub scopes an
-/// installation token to what it was asked for and refuses the protected resources it lacks, so a
-/// token minted without repository administration cannot read or write branch protection.
-fn carries(state: &Inner, authorization: Option<&str>, permission: &str) -> bool {
-    authorization
-        .and_then(|token| state.installation_tokens.get(token))
-        .is_some_and(|permissions| permissions.get(permission).is_some())
-}
-
-fn protection_declined() -> Answer {
-    (
-        422,
-        None,
-        r#"{"message":"protected branch hook declined"}"#.to_owned(),
-    )
 }
 
 /// One answer: status, `Location`, content type, body.
@@ -1284,6 +753,7 @@ fn confirm_create(state: &mut Inner, body: &str, port: u16) -> Reply {
     let location = with_query(redirect, &[("code", &code), ("state", &pending.state)]);
     let setup = setup.to_owned();
     state.setup_url = Some(setup);
+    state.asked = pending.manifest["default_permissions"].clone();
     state.manifests.insert(code, conversion);
     Reply::redirect(location)
 }
@@ -1351,12 +821,7 @@ fn confirm_install(state: &mut Inner, body: &str) -> Reply {
                     "type": if offer.personal { "User" } else { "Organization" },
                 },
                 "suspended_at": null,
-                "permissions": {
-                    "actions": "read", "administration": "write", "checks": "write",
-                    "contents": "write", "metadata": "read",
-                    "organization_self_hosted_runners": "write",
-                    "pull_requests": "write", "members": "read", "workflows": "write",
-                },
+                "permissions": state.asked,
             })
             .to_string();
             state.next_installation += 1;
@@ -1479,6 +944,10 @@ fn serve(
                 None => (401, None, r#"{"message":"Bad credentials"}"#.to_owned()),
             },
         )
+    } else if let Some(body) = state.recorded.get(target)
+        && request_line.starts_with("GET ")
+    {
+        Reply::json((200, None, body.clone()))
     } else if let Some(reply) = web_route(
         &mut state,
         &request_line,

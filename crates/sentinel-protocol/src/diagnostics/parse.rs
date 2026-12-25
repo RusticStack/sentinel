@@ -3,8 +3,8 @@
 use super::{
     Diagnostic, EvidenceReference, FailureClass, MAX_DIAGNOSTIC_LABEL_BYTES,
     MAX_DIAGNOSTIC_MESSAGE_BYTES, MAX_PARSER_TEST_OUTCOMES, MAX_REPORT_DIAGNOSTICS, ReportFormat,
-    ReportInput, Severity, SourceReference, StepReference, TestCounts, TestOutcome, TestReference,
-    TestStatus, go_test_name, normalise_test_name, test_identity,
+    ReportInput, Severity, SourceReference, StepReference, TestOutcome, TestReference, TestStatus,
+    go_test_name, normalise_test_name, test_identity,
 };
 use quick_xml::{
     XmlVersion,
@@ -39,10 +39,6 @@ pub struct ParseResult {
     pub malformed_records: u64,
     pub omitted_diagnostics: u64,
     pub bytes_scanned: u64,
-    /// What the report stated about the tests it ran, for the formats that say so. `None` is a report
-    /// that carries no test results at all (a compiler's output), never zero tests: a report that ran
-    /// none says `Some(TestCounts::default())`.
-    pub tests: Option<TestCounts>,
     /// One entry per named test identity, at most [`MAX_PARSER_TEST_OUTCOMES`]: what flaky tracking
     /// persists. A report of totals alone leaves this empty.
     pub outcomes: Vec<TestOutcome>,
@@ -74,7 +70,6 @@ impl ParseResult {
             malformed_records: 0,
             omitted_diagnostics: 0,
             bytes_scanned: 0,
-            tests: None,
             outcomes: Vec::new(),
             omitted_tests: 0,
             identities: HashMap::new(),
@@ -104,17 +99,6 @@ impl ParseResult {
     fn malformed(&mut self) {
         self.malformed_records = self.malformed_records.saturating_add(1);
         self.complete = false;
-    }
-
-    /// One test record: the terminal outcome a report states for a test, counted once.
-    fn count_test(&mut self, failed: bool, skipped: bool) {
-        let counts = self.tests.get_or_insert_with(TestCounts::default);
-        counts.total = counts.total.saturating_add(1);
-        if failed {
-            counts.failed = counts.failed.saturating_add(1);
-        } else if skipped {
-            counts.skipped = counts.skipped.saturating_add(1);
-        }
     }
 
     /// One named outcome. A report may state the same identity more than once (a Go parent test and its
@@ -156,7 +140,6 @@ const fn severity(status: TestStatus) -> u8 {
 
 pub fn parse_go_test_json(input: &[u8], step: StepReference) -> ParseResult {
     let mut result = ParseResult::new(ReportFormat::GoTestJson, input.len());
-    result.tests = Some(TestCounts::default());
     let mut lines = JsonLines::new(input);
     let mut output_by_test: HashMap<u64, TestOutput> = HashMap::new();
     let mut failed_packages: HashMap<u64, String> = HashMap::new();
@@ -210,7 +193,6 @@ pub fn parse_go_test_json(input: &[u8], step: StepReference) -> ParseResult {
             }
             "fail" => {
                 if !test.is_empty() {
-                    result.count_test(true, false);
                     result.record_test(
                         (!package.is_empty()).then_some(package),
                         go_test_name(test),
@@ -288,7 +270,6 @@ pub fn parse_go_test_json(input: &[u8], step: StepReference) -> ParseResult {
             }
             "pass" | "skip" => {
                 if !test.is_empty() {
-                    result.count_test(false, action == "skip");
                     result.record_test(
                         (!package.is_empty()).then_some(package),
                         go_test_name(test),
@@ -419,7 +400,6 @@ pub fn parse_rust_compiler_json(input: &[u8], step: StepReference) -> ParseResul
 
 pub fn parse_junit_xml(input: &[u8], step: Option<StepReference>) -> ParseResult {
     let mut result = ParseResult::new(ReportFormat::JunitXml, input.len());
-    result.tests = Some(TestCounts::default());
     let bounded = &input[..input.len().min(MAX_PARSER_INPUT_BYTES)];
     let mut reader = Reader::from_reader(bounded);
     reader.config_mut().check_end_names = true;
@@ -1090,7 +1070,6 @@ fn push_junit_case(
     end: u64,
     step: Option<&StepReference>,
 ) {
-    result.count_test(case.failure.is_some(), case.skipped);
     result.record_test(
         case.class_name.as_deref(),
         &case.name,
@@ -1278,47 +1257,6 @@ mod tests {
     }
 
     #[test]
-    fn a_report_states_the_tests_it_ran_and_one_that_ran_none_states_zero() {
-        let xml = br#"<testsuite><testcase name="Pass"/><testcase name="Fail"><failure message="broken"/></testcase><testcase name="Skip"><skipped/></testcase><testcase name="Empty"/></testsuite>"#;
-        let parsed = parse_junit_xml(xml, None);
-        assert_eq!(
-            parsed.tests,
-            Some(TestCounts {
-                total: 4,
-                failed: 1,
-                skipped: 1
-            })
-        );
-        // A suite with no test cases states zero tests; it is not a report that says nothing.
-        let empty = parse_junit_xml(b"<testsuite></testsuite>", None);
-        assert_eq!(empty.tests, Some(TestCounts::default()));
-        // A compiler's output carries no test results at all.
-        assert_eq!(
-            parse_rust_compiler_json(b"", step()).tests,
-            None,
-            "a report with no test records is not a report of zero tests"
-        );
-
-        let go = concat!(
-            "{\"Action\":\"run\",\"Package\":\"p\",\"Test\":\"TestA\"}\n",
-            "{\"Action\":\"pass\",\"Package\":\"p\",\"Test\":\"TestA\"}\n",
-            "{\"Action\":\"run\",\"Package\":\"p\",\"Test\":\"TestB\"}\n",
-            "{\"Action\":\"fail\",\"Package\":\"p\",\"Test\":\"TestB\"}\n",
-            "{\"Action\":\"skip\",\"Package\":\"p\",\"Test\":\"TestC\"}\n",
-            // A package-level failure is the package's own verdict, not another test.
-            "{\"Action\":\"fail\",\"Package\":\"p\"}\n"
-        );
-        assert_eq!(
-            parse_go_test_json(go.as_bytes(), step()).tests,
-            Some(TestCounts {
-                total: 3,
-                failed: 1,
-                skipped: 1
-            })
-        );
-    }
-
-    #[test]
     fn one_test_is_one_identity_however_its_report_spells_it() {
         // The same test, run twice: once passing, once failing. Nothing about the run changes its identity.
         let passing = parse_go_test_json(
@@ -1399,11 +1337,6 @@ mod tests {
         let parsed = parse_go_test_json(go.as_bytes(), step());
         assert_eq!(parsed.outcomes.len(), MAX_PARSER_TEST_OUTCOMES);
         assert_eq!(parsed.omitted_tests, 3);
-        assert_eq!(
-            parsed.tests.map(|counts| counts.total),
-            Some(MAX_PARSER_TEST_OUTCOMES as u32 + 3),
-            "the counts still state what the report ran"
-        );
     }
 
     fn validates(parsed: &ParseResult) {
@@ -1529,8 +1462,6 @@ mod tests {
                 "<testsuite><testcase name=\"t\"><failure {attributes}/></testcase></testsuite>"
             );
             let parsed = parse_junit_xml(xml.as_bytes(), None);
-            let counts = parsed.tests.unwrap();
-            assert_eq!((counts.total, counts.failed), (1, 1), "{}", &xml[..80]);
             assert_eq!(parsed.outcomes[0].status, TestStatus::Failed);
             assert!(!parsed.complete, "{}", &xml[..80]);
             parsed.diagnostics[0].diagnostic.clone()

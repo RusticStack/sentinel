@@ -1,5 +1,4 @@
-//! A tenant's feature switch: what turning one on or off did. Runner mode and guided migration
-//! answer the same four ways, and the routes that set them answer the same errors.
+//! A tenant's feature switch: what turning one on or off did.
 
 /// What turning a tenant's switch asked for did.
 #[derive(Clone, Debug, PartialEq, Eq)]

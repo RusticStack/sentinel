@@ -20,6 +20,7 @@ A session proves who you are. **Step-up** proves you are still there, just now, 
 | Approving `tenant:admin` or `platform:admin` on the OAuth consent or device page, which take the proof in the form itself | `oauth::code::approve`, `oauth::device::decide` |
 | Issuing a worker enrollment: its secret admits a machine to the fleet | `workers::issue_enrollment_with`, over `POST /admin/worker-enrollments` |
 | Naming the worker identifier and Tailcat node key a pending enrollment's machine will present, which admits that key to the Tailcat network (`sentinel admin tailcat authorize` is the host-local equivalent) | `workers::authorize_node_key`, over `POST /admin/worker-enrollments/{tok}/node-key` |
+| Opening or updating the runner label pull request, the one write to a tenant's repository — from **anyone**, tenant administrators included | `sentinel-api::workflows`, over `POST /tenants/{slug}/repos/{name}/workflows/pull-request` |
 | Replacing a worker's approved ceilings and priority, and requesting its uninstall | `workers::set_policy`, `workers::request_uninstall`, over `PUT /admin/workers/{wrk}/policy` and `POST /admin/workers/{wrk}/uninstall` |
 
 Withdrawing an unspent worker enrollment and reading the enrollment lists, the worker lists and the bootstrap options are routine platform administration. The enrollment page ([web interface](web-ui.md#worker-enrollment)) asks for the step-up when issuing, authorizing a key, or requesting an uninstall, and sends nothing until the proof is confirmed.

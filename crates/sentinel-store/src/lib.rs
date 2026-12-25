@@ -22,7 +22,6 @@ pub mod locks;
 pub mod logs;
 pub mod lookup;
 pub mod mfa;
-pub mod migration;
 pub mod notices;
 pub mod oauth;
 pub mod objects;
@@ -31,14 +30,12 @@ pub mod operations;
 pub mod organizations;
 pub mod outcomes;
 pub mod outputs;
-pub mod parity;
 pub mod poll;
 pub mod provenance;
 pub mod registration;
 pub mod replicate;
 pub mod reseal;
 pub mod retention;
-pub mod rollback;
 pub mod runner;
 pub mod runner_provision;
 pub mod runs;
@@ -59,6 +56,7 @@ pub mod tokens;
 pub mod upgrade;
 pub mod views;
 pub mod workers;
+pub mod workflows;
 
 use std::{
     fmt,

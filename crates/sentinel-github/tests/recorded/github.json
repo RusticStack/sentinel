@@ -1,0 +1,193 @@
+{
+  "/repos/account/widget/git/ref/heads/main": {
+    "ref": "refs/heads/main",
+    "node_id": "MDM6UmVmMTk3ODE0NjI5OnJlZnMvaGVhZHMvbWFpbg==",
+    "url": "https://api.github.com/repos/account/widget/git/refs/heads/main",
+    "object": {
+      "sha": "f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a",
+      "type": "commit",
+      "url": "https://api.github.com/repos/account/widget/git/commits/f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a"
+    }
+  },
+  "/repos/account/widget/git/commits/f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a": {
+    "sha": "f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a",
+    "node_id": "C_kwDOC8ppZdoAKGY1NDhlNTdlNTQ0ZTFmZjVhNGM0NmJmMWUxYjg2ODVmOGU0YTM0OGE",
+    "url": "https://api.github.com/repos/account/widget/git/commits/f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a",
+    "html_url": "https://github.com/account/widget/commit/f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a",
+    "author": {
+      "name": "A Person",
+      "email": "person@example.com",
+      "date": "2026-07-20T16:20:47Z"
+    },
+    "committer": {
+      "name": "GitHub",
+      "email": "noreply@github.com",
+      "date": "2026-07-20T16:20:47Z"
+    },
+    "tree": {
+      "sha": "a5f6513df313ae8fa975ea4554fae589ee6390c7",
+      "url": "https://api.github.com/repos/account/widget/git/trees/a5f6513df313ae8fa975ea4554fae589ee6390c7"
+    },
+    "message": "Consolidate dependency updates in CHANGELOG (#2537)\n\n* Fix capitalization in v7.0.1 changelog entries",
+    "parents": [
+      {
+        "sha": "3d3c42e5aac5ba805825da76410c181273ba90b1",
+        "url": "https://api.github.com/repos/account/widget/git/commits/3d3c42e5aac5ba805825da76410c181273ba90b1",
+        "html_url": "https://github.com/account/widget/commit/3d3c42e5aac5ba805825da76410c181273ba90b1"
+      }
+    ],
+    "verification": {
+      "verified": true,
+      "reason": "valid",
+      "signature": "-----BEGIN PGP SIGNATURE-----\n\n-----END PGP SIGNATURE-----\n",
+      "payload": "",
+      "verified_at": "2026-07-20T16:20:48Z"
+    }
+  },
+  "/repos/account/widget/git/trees/a5f6513df313ae8fa975ea4554fae589ee6390c7": {
+    "sha": "a5f6513df313ae8fa975ea4554fae589ee6390c7",
+    "url": "https://api.github.com/repos/account/widget/git/trees/a5f6513df313ae8fa975ea4554fae589ee6390c7",
+    "tree": [
+      {
+        "path": ".gitattributes",
+        "mode": "100644",
+        "type": "blob",
+        "sha": "541fd55ed6ef70904b3b1f6cd24d0c5c13c53c3e",
+        "size": 42,
+        "url": "https://api.github.com/repos/account/widget/git/blobs/541fd55ed6ef70904b3b1f6cd24d0c5c13c53c3e"
+      },
+      {
+        "path": ".github",
+        "mode": "040000",
+        "type": "tree",
+        "sha": "ad232ee628207e0ed58a98e5c00777e5664457f3",
+        "url": "https://api.github.com/repos/account/widget/git/trees/ad232ee628207e0ed58a98e5c00777e5664457f3"
+      },
+      {
+        "path": "README.md",
+        "mode": "100644",
+        "type": "blob",
+        "sha": "5509e7d17642d051e38cac68c6ffa675d6e834e3",
+        "size": 14138,
+        "url": "https://api.github.com/repos/account/widget/git/blobs/5509e7d17642d051e38cac68c6ffa675d6e834e3"
+      },
+      {
+        "path": "src",
+        "mode": "040000",
+        "type": "tree",
+        "sha": "2d004fe56be4924b89b03ec78b5d0e9639bcb1ce",
+        "url": "https://api.github.com/repos/account/widget/git/trees/2d004fe56be4924b89b03ec78b5d0e9639bcb1ce"
+      }
+    ],
+    "truncated": false
+  },
+  "/repos/account/widget/git/trees/ad232ee628207e0ed58a98e5c00777e5664457f3": {
+    "sha": "ad232ee628207e0ed58a98e5c00777e5664457f3",
+    "url": "https://api.github.com/repos/account/widget/git/trees/ad232ee628207e0ed58a98e5c00777e5664457f3",
+    "tree": [
+      {
+        "path": "dependabot.yml",
+        "mode": "100644",
+        "type": "blob",
+        "sha": "4f6427b937726142b0a723649314c5f496e4926e",
+        "size": 539,
+        "url": "https://api.github.com/repos/account/widget/git/blobs/4f6427b937726142b0a723649314c5f496e4926e"
+      },
+      {
+        "path": "workflows",
+        "mode": "040000",
+        "type": "tree",
+        "sha": "ca267dfb2117e6f86f74293d4170531a62562adc",
+        "url": "https://api.github.com/repos/account/widget/git/trees/ca267dfb2117e6f86f74293d4170531a62562adc"
+      }
+    ],
+    "truncated": false
+  },
+  "/repos/account/widget/git/trees/ca267dfb2117e6f86f74293d4170531a62562adc": {
+    "sha": "ca267dfb2117e6f86f74293d4170531a62562adc",
+    "url": "https://api.github.com/repos/account/widget/git/trees/ca267dfb2117e6f86f74293d4170531a62562adc",
+    "tree": [
+      {
+        "path": "check-dist.yml",
+        "mode": "100644",
+        "type": "blob",
+        "sha": "cba4de0d06879202c9f40784154de7477b3aba8d",
+        "size": 1370,
+        "url": "https://api.github.com/repos/account/widget/git/blobs/cba4de0d06879202c9f40784154de7477b3aba8d"
+      },
+      {
+        "path": "licensed.yml",
+        "mode": "100644",
+        "type": "blob",
+        "sha": "3d55d03addc31734281618814f14a1c7b1de3697",
+        "size": 245,
+        "url": "https://api.github.com/repos/account/widget/git/blobs/3d55d03addc31734281618814f14a1c7b1de3697"
+      }
+    ],
+    "truncated": false
+  },
+  "/repos/account/widget/git/blobs/cba4de0d06879202c9f40784154de7477b3aba8d": {
+    "sha": "cba4de0d06879202c9f40784154de7477b3aba8d",
+    "node_id": "MDQ6QmxvYjE5NzgxNDYyOTpjYmE0ZGUwZDA2ODc5MjAyYzlmNDA3ODQxNTRkZTc0NzdiM2FiYThk",
+    "size": 1370,
+    "url": "https://api.github.com/repos/account/widget/git/blobs/cba4de0d06879202c9f40784154de7477b3aba8d",
+    "content": "IyBgZGlzdC9pbmRleC5qc2AgaXMgYSBzcGVjaWFsIGZpbGUgaW4gQWN0aW9u\ncy4KIyBXaGVuIHlvdSByZWZlcmVuY2UgYW4gYWN0aW9uIHdpdGggYHVzZXM6\nYCBpbiBhIHdvcmtmbG93LAojIGBpbmRleC5qc2AgaXMgdGhlIGNvZGUgdGhh\ndCB3aWxsIHJ1bi4KIyBGb3Igb3VyIHByb2plY3QsIHdlIGdlbmVyYXRlIHRo\naXMgZmlsZSB0aHJvdWdoIGEgYnVpbGQgcHJvY2VzcwojIGZyb20gb3RoZXIg\nc291cmNlIGZpbGVzLgojIFdlIG5lZWQgdG8gbWFrZSBzdXJlIHRoZSBjaGVj\na2VkLWluIGBpbmRleC5qc2AgYWN0dWFsbHkgbWF0Y2hlcyB3aGF0IHdlIGV4\ncGVjdCBpdCB0byBiZS4KbmFtZTogQ2hlY2sgZGlzdAoKb246CiAgcHVzaDoK\nICAgIGJyYW5jaGVzOgogICAgICAtIG1haW4KICAgIHBhdGhzLWlnbm9yZToK\nICAgICAgLSAnKioubWQnCiAgcHVsbF9yZXF1ZXN0OgogICAgcGF0aHMtaWdu\nb3JlOgogICAgICAtICcqKi5tZCcKICB3b3JrZmxvd19kaXNwYXRjaDoKCmpv\nYnM6CiAgY2hlY2stZGlzdDoKICAgIHJ1bnMtb246IHVidW50dS1sYXRlc3QK\nCiAgICBzdGVwczoKICAgICAgLSB1c2VzOiBhY3Rpb25zL2NoZWNrb3V0QHY3\nCgogICAgICAtIG5hbWU6IFNldCBOb2RlLmpzIDI0LngKICAgICAgICB1c2Vz\nOiBhY3Rpb25zL3NldHVwLW5vZGVAdjYKICAgICAgICB3aXRoOgogICAgICAg\nICAgbm9kZS12ZXJzaW9uOiAyNC54CgogICAgICAtIG5hbWU6IEluc3RhbGwg\nZGVwZW5kZW5jaWVzCiAgICAgICAgcnVuOiBucG0gY2kKCiAgICAgIC0gbmFt\nZTogUmVidWlsZCB0aGUgaW5kZXguanMgZmlsZQogICAgICAgIHJ1bjogbnBt\nIHJ1biBidWlsZAoKICAgICAgLSBuYW1lOiBDb21wYXJlIHRoZSBleHBlY3Rl\nZCBhbmQgYWN0dWFsIGRpc3QvIGRpcmVjdG9yaWVzCiAgICAgICAgcnVuOiB8\nCiAgICAgICAgICBpZiBbICIkKGdpdCBkaWZmIC0taWdub3JlLXNwYWNlLWF0\nLWVvbCBkaXN0LyB8IHdjIC1sKSIgLWd0ICIwIiBdOyB0aGVuCiAgICAgICAg\nICAgIGVjaG8gIkRldGVjdGVkIHVuY29tbWl0dGVkIGNoYW5nZXMgYWZ0ZXIg\nYnVpbGQuICBTZWUgc3RhdHVzIGJlbG93OiIKICAgICAgICAgICAgZ2l0IGRp\nZmYKICAgICAgICAgICAgZXhpdCAxCiAgICAgICAgICBmaQoKICAgICAgIyBJ\nZiBkaXN0LyB3YXMgZGlmZmVyZW50IHRoYW4gZXhwZWN0ZWQsIHVwbG9hZCB0\naGUgZXhwZWN0ZWQgdmVyc2lvbiBhcyBhbiBhcnRpZmFjdAogICAgICAtIHVz\nZXM6IGFjdGlvbnMvdXBsb2FkLWFydGlmYWN0QHY3CiAgICAgICAgaWY6ICR7\neyBmYWlsdXJlKCkgJiYgc3RlcHMuZGlmZi5jb25jbHVzaW9uID09ICdmYWls\ndXJlJyB9fQogICAgICAgIHdpdGg6CiAgICAgICAgICBuYW1lOiBkaXN0CiAg\nICAgICAgICBwYXRoOiBkaXN0Lwo=\n",
+    "encoding": "base64"
+  },
+  "/repos/account/widget/git/blobs/3d55d03addc31734281618814f14a1c7b1de3697": {
+    "sha": "3d55d03addc31734281618814f14a1c7b1de3697",
+    "node_id": "MDQ6QmxvYjE5NzgxNDYyOTozZDU1ZDAzYWRkYzMxNzM0MjgxNjE4ODE0ZjE0YTFjN2IxZGUzNjk3",
+    "size": 245,
+    "url": "https://api.github.com/repos/account/widget/git/blobs/3d55d03addc31734281618814f14a1c7b1de3697",
+    "content": "bmFtZTogTGljZW5zZWQKCm9uOgogIHB1c2g6IHticmFuY2hlczogbWFpbn0K\nICBwdWxsX3JlcXVlc3Q6IHticmFuY2hlczogbWFpbn0KCmpvYnM6CiAgdGVz\ndDoKICAgIHJ1bnMtb246IHVidW50dS1sYXRlc3QKICAgIG5hbWU6IENoZWNr\nIGxpY2Vuc2VzCiAgICBzdGVwczoKICAgICAgLSB1c2VzOiBhY3Rpb25zL2No\nZWNrb3V0QHY3CiAgICAgIC0gcnVuOiBucG0gY2kKICAgICAgLSBydW46IG5w\nbSBydW4gbGljZW5zZWQtY2hlY2s=\n",
+    "encoding": "base64"
+  },
+  "/repos/account/widget/pulls?state=open&per_page=1&head=account:sentinel/runner-labels": [
+    {
+      "url": "https://api.github.com/repos/account/widget/pulls/2630",
+      "id": 5913700861,
+      "node_id": "PR_kwDOC8ppZc8AAAABYHvp_Q",
+      "html_url": "https://github.com/account/widget/pull/2630",
+      "number": 2630,
+      "state": "open",
+      "locked": false,
+      "title": "A change",
+      "body": "What it does",
+      "created_at": "2026-12-18T19:33:01Z",
+      "updated_at": "2026-12-22T04:18:49Z",
+      "closed_at": null,
+      "merged_at": null,
+      "draft": false,
+      "head": {
+        "label": "account:change",
+        "ref": "change",
+        "sha": "cd65d193f36ec87919b80a2db727372d637f2955"
+      },
+      "base": {
+        "label": "account:main",
+        "ref": "main",
+        "sha": "f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a"
+      }
+    }
+  ],
+  "/repositories/197814629": {
+    "id": 197814629,
+    "node_id": "MDEwOlJlcG9zaXRvcnkxOTc4MTQ2Mjk=",
+    "name": "widget",
+    "full_name": "account/widget",
+    "private": false,
+    "html_url": "https://github.com/account/widget",
+    "clone_url": "https://github.com/account/widget.git",
+    "default_branch": "main",
+    "archived": false,
+    "disabled": false,
+    "visibility": "public",
+    "size": 7271,
+    "fork": false,
+    "owner": {
+      "login": "account",
+      "id": 44036562,
+      "type": "Organization"
+    }
+  }
+}

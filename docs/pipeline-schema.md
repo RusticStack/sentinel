@@ -499,7 +499,7 @@ cannot derive that id and executes the cell instead of serving a result — the 
 
 ## GitHub Actions workflows
 
-A repository's GitHub Actions workflows are read by a separate, bounded analyzer in the same crate: [`sentinel-pipeline::workflow`](workflow-analysis.md) inventories `.github/workflows/*.yml` at a pinned commit through the loading limits above, and its two versioned tables decide which jobs move to a Sentinel runner class and which constructs translate to this schema. Nothing in this schema version changes for it.
+A repository's GitHub Actions workflows are read by a separate, bounded analyzer in the same crate, [`sentinel-pipeline::workflow`](workflow-analysis.md), which says what each job uses and whether it can run on a Sentinel runner. It does not translate a workflow to this schema.
 
 ## Verification
 
@@ -518,8 +518,7 @@ it; a `.sentinel.yml` that writes `services:`, `uses:` or `environment:` fails a
   a job that needs a database beside it runs one inside the job. A second container needs a Docker
   daemon, which only a microVM sandbox serves ([executor](executor.md), [16.8](../plan.md#168-microvm-execution-on-kvm-hosts)),
   so a declarative `services:` entry would have to publish ports into a job's network namespace and be
-  part of the sandbox contract. Build it when a pilot lane declares one
-  ([workflow analysis](workflow-analysis.md) lists `services` as unsupported for the same reason).
+  part of the sandbox contract. Build it when a pilot lane declares one.
 - **Reusable pipelines.** A job already runs another repository's code at a pinned revision:
   `checkout.repositories` places it in the workspace ([sources](sources.md#additional-checkouts)). Calling
   another repository's *pipeline* is a second authority — its inputs, secrets and cache scopes checked on

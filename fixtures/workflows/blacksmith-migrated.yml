@@ -1,6 +1,5 @@
-# A workflow already pointing at a Blacksmith runner, the shape guided migration reads:
-# exact labels, an older Ubuntu image, an arm64 label, a GPU label, macOS, a container job
-# with a Docker step, a service, a cache, and the two triggers no native path serves yet.
+# A workflow already pointing at a Blacksmith runner: exact labels, an older Ubuntu image, an
+# arm64 label, a GPU label, macOS, a container job with a Docker step, and a cache.
 name: ci
 on:
   push:

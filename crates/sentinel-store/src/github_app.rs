@@ -428,7 +428,7 @@ pub struct Observed<'a> {
     pub permissions_valid: bool,
     /// What runner mode needs, as this snapshot states it.
     pub runner: sentinel_core::RunnerPermissions,
-    /// What a migration writes with, as this snapshot states it.
+    /// Which write permissions of the runner label pull request it grants.
     pub migration: sentinel_core::MigrationPermissions,
 }
 
