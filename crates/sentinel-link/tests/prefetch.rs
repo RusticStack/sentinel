@@ -373,20 +373,3 @@ fn a_protocol_8_worker_is_never_hinted() {
         "only the warm protocol-9 worker's opening (empty) set"
     );
 }
-
-#[test]
-#[ignore = "measurement: waits out a locality hold"]
-fn prefetch_placement_latency() {
-    for protocol in [PREFETCH_MIN.0, 8] {
-        let d = deployment();
-        let (cold, target, queued, _processes) = held_for_locality(&d, protocol);
-        eventually("the offer", Duration::from_secs(60), || {
-            cold.offered_job(target).is_some()
-        });
-        let waited = cold.offered_job(target).unwrap() - queued;
-        eprintln!(
-            "protocol {protocol}: target offered to the cold worker after {} ms",
-            waited.as_millis()
-        );
-    }
-}
