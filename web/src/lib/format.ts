@@ -46,6 +46,12 @@ export function ago(ms: number, now: number): string {
   return `${d.getUTCDate()} ${MONTHS[d.getUTCMonth()]} ${d.getUTCFullYear()}`;
 }
 
+/** For a refusal that says when to come back. */
+export function tooMany({ retry_after_ms = 5000 }: { retry_after_ms?: number }): string {
+  const seconds = Math.max(1, Math.ceil(retry_after_ms / 1000));
+  return `Too many attempts. Try again in ${seconds < 100 ? count(seconds, "second") : count(Math.ceil(seconds / 60), "minute")}.`;
+}
+
 export const count = (n: number, one: string, many = `${one}s`) => `${n.toLocaleString("en")} ${n === 1 ? one : many}`;
 export const words = (s: string) => s.replaceAll("_", " ");
 export const shortSha = (sha: string) => sha.slice(0, 10);

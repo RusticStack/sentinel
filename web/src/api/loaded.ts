@@ -1,3 +1,5 @@
+import type { ApiErrorBody } from "./types.ts";
+
 /** A read that may have failed. A failure is a value the page must show, so it can never pass for "nothing here". */
 export type Loaded<T> = { ok: true; value: T } | { ok: false; error: Fault };
 
@@ -8,6 +10,8 @@ export interface Fault {
   message: string;
   /** The controller's own wish for when to ask again. */
   retry_after_ms?: number;
+  /** What else the controller said about the refusal. */
+  details?: ApiErrorBody["details"];
 }
 
 export const loaded = <T>(value: T): Loaded<T> => ({ ok: true, value });
@@ -29,6 +33,7 @@ export async function faultOf(response: Response): Promise<Fault> {
         code: body.code,
         message: body.message,
         ...(typeof wait === "number" ? { retry_after_ms: wait } : null),
+        ...(body.details ? { details: body.details } : null),
       };
     }
   } catch {
