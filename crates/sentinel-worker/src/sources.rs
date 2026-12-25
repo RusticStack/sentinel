@@ -1,14 +1,17 @@
 //! Which files of a checkout are the ones a restored compiler output was built from. Git writes every file at checkout
 //! time, so to a tool that compares times a fresh checkout has changed completely. A file whose content is the one the
 //! output was built from gets the time it had then; every other file stays as new as the checkout, which is newer than
-//! anything restored. Only container jobs can use this: a microVM changes its own copy of the files.
+//! anything restored. A directory counts as one more thing a tool may have looked at: it gets its old time only when
+//! what the checkout put in it is the same, file for file, and nothing else had touched it by the end of the job that
+//! recorded it. Only container jobs can use this: a microVM changes its own copy of the files.
 
 use std::{
+    collections::HashMap,
     fs,
     ops::Range,
-    os::unix::fs::MetadataExt,
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::Path,
-    time::{Duration, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use sentinel_cache::{Source, Sources, manifest::MAX_FILE_ENTRIES};
@@ -44,12 +47,22 @@ struct Tracked {
     path: Range<usize>,
     id: [u8; 20],
     stamp: Stamp,
+    /// Where its directory is in `Checkout::dirs`.
+    dir: usize,
 }
 
-/// The regular files of a workspace's checkout as Git left them.
+struct Directory {
+    path: Range<usize>,
+    /// Taken just before the job starts; `None` when it could not be.
+    stamp: Option<Stamp>,
+}
+
+/// The regular files of a workspace's checkout as Git left them, and the directories that hold tracked entries, the
+/// root first.
 pub(crate) struct Checkout {
     index: Vec<u8>,
     files: Vec<Tracked>,
+    dirs: Vec<Directory>,
     tree: [u8; 32],
 }
 
@@ -75,6 +88,8 @@ impl Checkout {
             return None;
         }
         let mut files = Vec::with_capacity((count as usize).min(index.len() / FIXED));
+        let mut dirs: Vec<Range<usize>> = Vec::from([0..0]);
+        let mut seen: HashMap<&[u8], usize> = HashMap::from([(&[][..], 0)]);
         let mut tree = blake3::Hasher::new();
         let mut at = 12;
         for _ in 0..count {
@@ -98,10 +113,19 @@ impl Checkout {
             {
                 tree.update(&id);
             }
+            // Every directory above it, outermost first, so that the order depends on the tracked paths alone.
+            let mut dir = 0;
+            for (end, _) in name.iter().enumerate().filter(|(_, b)| **b == b'/') {
+                dir = *seen.entry(&name[..end]).or_insert_with(|| {
+                    dirs.push(start..start + end);
+                    dirs.len() - 1
+                });
+            }
             if regular {
                 files.push(Tracked {
                     path,
                     id,
+                    dir,
                     stamp: Stamp {
                         ctime: (word(at)?.into(), word(at + 4)?.into()),
                         mtime: (word(at + 8)?.into(), word(at + 12)?.into()),
@@ -112,77 +136,125 @@ impl Checkout {
             // Entries are padded with one to eight NUL bytes to a multiple of eight.
             at += (start - at + len + 8) & !7;
         }
+        drop(seen);
+        let directory = |path| Directory { path, stamp: None };
         Some(Self {
             tree: *tree.finalize().as_bytes(),
-            index,
             files,
+            dirs: dirs.into_iter().map(directory).collect(),
+            index,
         })
     }
 
-    fn path(&self, file: &Tracked) -> &std::ffi::OsStr {
-        std::os::unix::ffi::OsStrExt::from_bytes(&self.index[file.path.clone()])
+    fn path(&self, path: &Range<usize>) -> &std::ffi::OsStr {
+        std::os::unix::ffi::OsStrExt::from_bytes(&self.index[path.clone()])
     }
 
-    /// Gives every file that each of `built` was built from the latest time it had there. A file added, removed or
-    /// renamed since leaves the whole checkout new.
+    /// Gives every file that each of `built` was built from the latest time it had there, then the directories none of
+    /// whose files changed. A file added, removed or renamed since leaves the whole checkout new. Call it when nothing
+    /// but the job writes to the workspace any more.
     pub(crate) fn date(&mut self, workspace: &Path, built: &[&Sources]) {
-        if built.is_empty()
-            || built
-                .iter()
-                .any(|s| s.tree != self.tree || s.files.len() != self.files.len())
-        {
-            return;
+        let same = !built.is_empty()
+            && built.iter().all(|s| {
+                s.tree == self.tree
+                    && s.files.len() == self.files.len()
+                    && s.dirs.len() == self.dirs.len()
+            });
+        let mut unchanged = vec![same; self.dirs.len()];
+        if same {
+            for at in 0..self.files.len() {
+                let id = self.files[at].id;
+                let then = built
+                    .iter()
+                    .map(|s| (s.files[at].id == id).then_some(s.files[at].mtime));
+                if !self.date_file(workspace, at, latest(then)) {
+                    unchanged[self.files[at].dir] = false;
+                }
+            }
         }
-        for at in 0..self.files.len() {
-            let file = &self.files[at];
-            let mut latest = i64::MIN;
-            if !built.iter().all(|sources| {
-                let source = &sources.files[at];
-                latest = latest.max(source.mtime);
-                source.id == file.id
-            }) {
-                continue;
-            }
-            let Ok(nanos) = u64::try_from(latest) else {
-                continue;
-            };
-            let Ok(open) = fs::File::open(workspace.join(self.path(file))) else {
-                continue;
-            };
-            // A cache or a handoff may have replaced it since the checkout.
-            if open.metadata().map(|m| Stamp::of(&m)).ok() != Some(file.stamp) {
-                continue;
-            }
-            if open
-                .set_modified(UNIX_EPOCH + Duration::from_nanos(nanos))
-                .is_ok()
-                && let Ok(meta) = open.metadata()
-            {
-                self.files[at].stamp = Stamp::of(&meta);
-            }
+        for (at, unchanged) in unchanged.into_iter().enumerate() {
+            let then = built.iter().map(|s| s.dirs.get(at).copied().flatten());
+            let time = if unchanged { latest(then) } else { None };
+            let open = open_dir(&workspace.join(self.path(&self.dirs[at].path)));
+            self.dirs[at].stamp = open.and_then(|open| {
+                if let Some(time) = time {
+                    open.set_modified(time).ok()?;
+                }
+                open.metadata().map(|m| Stamp::of(&m)).ok()
+            });
         }
     }
 
-    /// What the job's outputs were built from. A file written since matches no later checkout.
+    /// Whether the file is the one it was, and has the time it had then.
+    fn date_file(&mut self, workspace: &Path, at: usize, time: Option<SystemTime>) -> bool {
+        let file = &self.files[at];
+        let Some(time) = time else {
+            return false;
+        };
+        let Ok(open) = fs::File::open(workspace.join(self.path(&file.path))) else {
+            return false;
+        };
+        // A cache or a handoff may have replaced it since the checkout.
+        if open.metadata().map(|m| Stamp::of(&m)).ok() != Some(file.stamp)
+            || open.set_modified(time).is_err()
+        {
+            return false;
+        }
+        let Ok(meta) = open.metadata() else {
+            return false;
+        };
+        self.files[at].stamp = Stamp::of(&meta);
+        true
+    }
+
+    /// What the job's outputs were built from. What was written since matches no later checkout.
     pub(crate) fn finish(self, workspace: &Path) -> Sources {
+        let now = |path| {
+            fs::symlink_metadata(workspace.join(self.path(path)))
+                .map(|meta| Stamp::of(&meta))
+                .ok()
+        };
         let files = self
             .files
             .iter()
-            .map(
-                |file| match fs::symlink_metadata(workspace.join(self.path(file))) {
-                    Ok(meta) if Stamp::of(&meta) == file.stamp => Source {
-                        id: file.id,
-                        mtime: file.stamp.mtime_ns(),
-                    },
-                    _ => Source::default(),
+            .map(|file| match now(&file.path) {
+                Some(stamp) if stamp == file.stamp => Source {
+                    id: file.id,
+                    mtime: stamp.mtime_ns(),
                 },
-            )
+                _ => Source::default(),
+            })
+            .collect();
+        let dirs = self
+            .dirs
+            .iter()
+            .map(|dir| {
+                dir.stamp
+                    .filter(|then| now(&dir.path) == Some(*then))
+                    .map(|then| then.mtime_ns())
+            })
             .collect();
         Sources {
             tree: self.tree,
             files,
+            dirs,
         }
     }
+}
+
+/// The latest of the times, when there is one in every record.
+fn latest(times: impl Iterator<Item = Option<i64>>) -> Option<SystemTime> {
+    let latest = times.reduce(|a, b| Some(a?.max(b?)))??;
+    Some(UNIX_EPOCH + Duration::from_nanos(u64::try_from(latest).ok()?))
+}
+
+/// The checkout wrote these directories, but a tracked link could still have been put where one was.
+fn open_dir(path: &Path) -> Option<fs::File> {
+    fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(path)
+        .ok()
 }
 
 #[cfg(test)]
@@ -308,5 +380,48 @@ mod tests {
         assert!(Checkout::parse(b"DIRC\0\0\0\x04\0\0\0\0".to_vec()).is_none());
         assert!(Checkout::parse(b"DIRC\0\0\0\x02\0\0\0\x01".to_vec()).is_none());
         assert!(Checkout::read(repo.0.path()).is_none());
+    }
+
+    #[test]
+    fn a_directory_is_as_old_as_what_the_checkout_put_in_it() {
+        let repo = Repo::new();
+        repo.commit(&[("lib/a", "a"), ("lib/deep/b", "b"), ("gen/in", "in")]);
+        let first = repo.checkout("first");
+        let mut built = Checkout::read(&first).unwrap();
+        built.date(&first, &[]);
+        fs::write(first.join("gen/out"), "made by the job").unwrap();
+        let built = built.finish(&first);
+
+        repo.commit(&[("lib/deep/b", "B")]);
+        let second = repo.checkout("second");
+        Checkout::read(&second).unwrap().date(&second, &[&built]);
+        for same in ["", "lib", "src"] {
+            assert_eq!(mtime(&second, same), mtime(&first, same), "{same:?}");
+        }
+        let checked_out = mtime(&second, "lib/deep/b");
+        for (changed, why) in [
+            ("lib/deep", "a file in it changed"),
+            ("gen", "the job wrote in it"),
+        ] {
+            assert!(mtime(&second, changed) > mtime(&first, "src"), "{why}");
+        }
+        assert!(checked_out > mtime(&first, "lib"));
+    }
+
+    #[test]
+    fn a_directory_written_to_and_dated_back_is_not_taken_for_untouched() {
+        let repo = Repo::new();
+        let first = repo.checkout("first");
+        let mut built = Checkout::read(&first).unwrap();
+        built.date(&first, &[]);
+        let src = fs::File::open(first.join("src")).unwrap();
+        let before = src.metadata().unwrap().modified().unwrap();
+        fs::write(first.join("src/generated.rs"), "x").unwrap();
+        src.set_modified(before).unwrap();
+        let built = built.finish(&first);
+        let second = repo.checkout("second");
+        Checkout::read(&second).unwrap().date(&second, &[&built]);
+        assert!(mtime(&second, "src") > mtime(&first, "src"));
+        assert_eq!(mtime(&second, "src/lib.rs"), mtime(&first, "src/lib.rs"));
     }
 }

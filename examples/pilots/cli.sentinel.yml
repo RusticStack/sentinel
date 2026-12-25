@@ -1,9 +1,9 @@
 # The cli pilot's Sentinel pipeline (B06/B10): go.yml's `build` job, ubuntu-latest
 # row, same go commands. Modules come from proxy.golang.org through an egress
 # worker; the module store and build cache are Sentinel caches. GOFLAGS=-count=1
-# keeps every test fresh; TMPDIR is on the workspace disk because a job's /tmp
-# is a 1 GiB tmpfs. The integration-tests job stays on Actions (it needs a
-# GitHub token).
+# keeps every test fresh. Temporary files stay out of the checkout: Go runs a
+# test again when a directory of its module that it looked at has a new time.
+# The integration-tests job stays on Actions (it needs a GitHub token).
 schema: 1
 on:
   push: {branches: [trunk]}
@@ -21,7 +21,6 @@ jobs:
       GOCACHE: /cache/gocache
       GOPATH: /tmp/gopath
       HOME: /tmp
-      TMPDIR: /workspace/.bench-tmp
     cache:
       - name: gomod
         class: downloads
@@ -33,7 +32,7 @@ jobs:
         paths: [/cache/gocache]
     steps:
       - id: download
-        run: mkdir -p "$TMPDIR" && go mod download
+        run: go mod download
       - id: test
         run: go test -race -tags=integration ./...
       - id: build
