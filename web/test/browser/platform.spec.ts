@@ -53,7 +53,7 @@ test("applications are approved at once and rejected after a warning", async ({ 
 });
 
 test("the registration policy is saved after a proof", async ({ page, fake }) => {
-  await fake("office", { set: { proven: false } });
+  await fake("office", { proven: false });
   await page.goto("/platform/registration");
   await page.getByRole("radio", { name: /^Anybody may apply/ }).check();
   await page.getByRole("button", { name: "Save policy" }).click();

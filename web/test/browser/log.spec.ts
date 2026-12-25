@@ -1,5 +1,5 @@
 import type { Page } from "@playwright/test";
-import { attemptId, BULK_ATTEMPT, EARLIER_ATTEMPT, FAILED, FAILED_ATTEMPT, LIVE, LIVE_ATTEMPT, PASSED } from "../fake/data.ts";
+import { attemptId, BULK_ATTEMPT, EARLIER_ATTEMPT, FAILED, FAILED_ATTEMPT, LIVE, LIVE_ATTEMPT, PASSED, runId } from "../fake/data.ts";
 import { bulkLine } from "../fake/log.ts";
 import { expect, test } from "./base.ts";
 
@@ -58,9 +58,10 @@ test("outages neither repeat nor lose a line", async ({ page, fake }) => {
   await fake("log", { attempt: LIVE_ATTEMPT, lines: lines(1, 20) });
   await expect(log(page).getByText("live line 0020")).toBeVisible();
   // The connection dies, then the controller answers with errors, then it asks for patience.
-  await fake("break", { match: "/logs?after", status: 0, times: 2 });
-  await fake("break", { match: "/logs?after", status: 502, times: 1 });
-  await fake("break", { match: "/logs?after", status: 429, times: 2, body: { code: "rate_limited", message: "busy", details: { retry_after_ms: 1200 } } });
+  await fake("break", { match: "/logs/stream", status: 0, times: 2 });
+  await fake("break", { match: "/logs/stream", status: 502, times: 1 });
+  await fake("break", { match: "/logs/stream", status: 429, times: 2, body: { code: "rate_limited", message: "busy", details: { retry_after_ms: 1200 } } });
+  await fake("cut");
   await fake("log", { attempt: LIVE_ATTEMPT, lines: lines(21, 40) });
   await expect(page.getByText("The controller does not answer.")).toBeVisible();
   await fake("log", { attempt: LIVE_ATTEMPT, lines: lines(41, 60) });
@@ -74,9 +75,42 @@ test("outages neither repeat nor lose a line", async ({ page, fake }) => {
 test("a log that has not begun is waited for", async ({ page, fake }) => {
   await page.goto(`/runs/${LIVE}/logs/${attemptId(13)}`);
   await expect(page.getByRole("heading", { level: 1 })).toContainText("Log of build");
-  await page.waitForTimeout(500);
+  await expect(page.getByText("The job has not printed anything yet.")).toBeVisible();
   await fake("log", { attempt: attemptId(13), step: 0, lines: ["first words"] });
   await expect(log(page).getByText("first words")).toBeVisible();
+  await expect(page.getByText("Live. New lines appear at the end.")).toBeVisible();
+});
+
+test("a log without its end, with a gap, or past its time says which", async ({ page }) => {
+  await page.goto(`/runs/${runId(5)}/logs/${attemptId(51)}`);
+  await expect(log(page).getByText("store::case_009")).toBeVisible();
+  await expect(page.getByText("its worker was lost before the end of the log arrived")).toBeVisible();
+  await page.goto(`/runs/${runId(8)}/logs/${attemptId(81)}`);
+  await expect(page.getByText("Some output was never stored.")).toBeVisible();
+  await expect(log(page).getByText("Frames 10 to 13 were never stored")).toBeVisible();
+  await page.goto(`/runs/${runId(63)}/logs/${attemptId(631)}`);
+  await expect(page.getByText("This log was removed because its storage time is over.")).toBeVisible();
+});
+
+test("a hidden log lets go of the controller and goes on when it is seen again", async ({ page, fake }) => {
+  test.setTimeout(60_000);
+  await page.goto(`/runs/${LIVE}/logs/${LIVE_ATTEMPT}`);
+  await expect(log(page).getByText("case_030")).toBeVisible();
+  const turn = (state: string) =>
+    page.evaluate((state) => {
+      Object.defineProperty(document, "visibilityState", { value: state, configurable: true });
+      document.dispatchEvent(new Event("visibilitychange"));
+    }, state);
+  const opened = async () => (await fake("seen")).filter((each: string) => each.includes("/logs/stream")).length;
+  await turn("hidden");
+  await page.waitForTimeout(6000);
+  await fake("log", { attempt: LIVE_ATTEMPT, lines: ["while nobody looked"] });
+  await page.waitForTimeout(500);
+  await expect(log(page).getByText("while nobody looked")).toHaveCount(0);
+  expect(await opened()).toBe(1);
+  await turn("visible");
+  await expect(log(page).getByText("while nobody looked")).toBeVisible();
+  expect(await opened()).toBe(2);
 });
 
 test("256 MiB of log are read end to end in bounded memory", async ({ page }) => {

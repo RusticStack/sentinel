@@ -21,7 +21,7 @@ test("an organization is created, and a refused name is told at the field", asyn
   await name.fill("My Team");
   await create.click();
   await expect(name).toBeFocused();
-  await expect(name).toHaveAccessibleDescription(/Use only lowercase letters/);
+  await expect(name).toHaveAccessibleDescription(/^Use lowercase letters, digits and hyphens/);
   await name.fill("my-team");
   await create.click();
   await expect(page.getByText("You may not create organizations here.")).toBeVisible();
@@ -80,7 +80,7 @@ test.describe("as an administrator", () => {
   });
 
   test("making an administrator asks for a proof, and declining changes nothing", async ({ page, fake }) => {
-    await fake("office", { set: { proven: false } });
+    await fake("office", { proven: false });
     await page.goto(org("/members"));
     await page.getByLabel("Role of rui").selectOption("Administrator");
     await page.getByRole("button", { name: "Save the role of rui" }).click();
@@ -98,7 +98,7 @@ test.describe("as an administrator", () => {
   });
 
   test("a second factor can be proved with a recovery code or an app", async ({ page, fake }) => {
-    await fake("office", { set: { proven: false, mfa: true } });
+    await fake("office", { proven: false, mfa: true });
     await page.goto(org("/service-accounts"));
     await page.getByLabel("Name").fill("deploy-bot");
     await page.getByRole("button", { name: "Create service account" }).click();
@@ -143,7 +143,7 @@ test.describe("as an administrator", () => {
     await page.keyboard.press("Escape");
     await expect(link).toBeVisible();
     await link.getByRole("button", { name: "Done" }).click();
-    await expect(link.getByRole("alert")).toContainText("Save them first.");
+    await expect(link.getByText("Save them first.")).toBeVisible();
     await link.getByRole("checkbox").check();
     await link.getByRole("button", { name: "Done" }).click();
     await expect(link).toBeHidden();
@@ -318,7 +318,7 @@ test.describe("as an administrator", () => {
 });
 
 test("a platform administrator from outside gives a reason first", async ({ page, fake }) => {
-  await fake("office", { platform: true, outside: true, set: { proven: false } });
+  await fake("office", { platform: true, outside: true, proven: false });
   await page.goto(org("/members"));
   await page.getByRole("button", { name: "Remove rui" }).click();
   const dialog = page.getByRole("dialog", { name: "Remove rui from acme?" });

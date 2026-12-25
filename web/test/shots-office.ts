@@ -79,7 +79,7 @@ export function officeShots(fake: (what: string, body?: object) => Promise<unkno
     "org-broken": org("/members", async () => (await admin(), fake("break", { match: "/members", times: 9 }))),
     "step-up": {
       path: "/platform/registration",
-      before: async () => (await platform(), fake("office", { set: { proven: false } })),
+      before: async () => (await platform(), fake("office", { proven: false })),
       then: async (page) => {
         await press("Save policy")(page);
         await page.getByLabel("Your password").waitFor();

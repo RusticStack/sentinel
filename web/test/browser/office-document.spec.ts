@@ -48,7 +48,7 @@ for (const theme of ["light", "dark"] as const) {
 }
 
 test("so do their dialogs", async ({ page, fake }) => {
-  await fake("office", { admin: true, platform: true, set: { proven: false } });
+  await fake("office", { admin: true, platform: true, proven: false });
   const found: string[] = [];
   for (const [address, opener] of [
     [`/workers/${REMOTE_WORKER}`, "Remove build-1"],

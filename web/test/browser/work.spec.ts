@@ -174,7 +174,7 @@ test.describe("as a platform administrator", () => {
   });
 
   test("a machine is added with one command and followed until it is ready", async ({ page, fake }) => {
-    await fake("office", { set: { proven: false } });
+    await fake("office", { proven: false });
     await page.goto("/workers");
     await page.getByRole("link", { name: "Add worker" }).click();
     await page.getByLabel("Name").fill("build-9");
@@ -232,4 +232,18 @@ test.describe("as a platform administrator", () => {
 test("adding workers is not there for anybody else", async ({ page }) => {
   expect((await page.goto("/workers/add"))!.status()).toBe(404);
   expect((await page.goto("/platform"))!.status()).toBe(404);
+});
+
+test("every reason to wait and every state of a worker has words", async ({ page, fake }) => {
+  await fake("office", { platform: true, everything: true });
+  await page.goto("/queue");
+  for (const words of ["is large enough", "enough scratch disk", "are offline", "processor architecture", "labels it asks for", "Linux in a microVM", "held back by policy", "staging-database", "short of disk space", "its concurrency group is full", "next to start"]) {
+    await expect(page.getByRole("main").getByText(words).first()).toBeVisible();
+  }
+  await page.goto("/workers");
+  for (const name of ["unfit-1", "leaving-1", "capped-1", "older-1", "silent-1"]) {
+    await page.getByRole("link", { name, exact: true }).click();
+    await expect(page.getByRole("heading", { name, level: 1 })).toBeVisible();
+    await page.goBack();
+  }
 });

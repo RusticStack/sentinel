@@ -1,5 +1,5 @@
 import type { Metadata } from "next";
-import type { PlatformStorage, Storage, StorageItem, StorageLimits } from "@/api/administration";
+import type { PlatformStorage, Storage, StorageClasses, StorageItem, StorageLimits } from "@/api/administration";
 import { LimitsForm } from "@/features/storage/limits-form";
 import { Trend } from "@/features/storage/trend";
 import { days } from "@/lib/amounts";
@@ -16,7 +16,7 @@ import { Actions, Cell, Name, Row, Table } from "@/ui/table";
 
 export const metadata: Metadata = { title: "Storage" };
 
-const CLASSES: Record<string, { label: string; hint: string }> = {
+const CLASSES: Record<Exclude<keyof StorageClasses, "counted">, { label: string; hint: string }> = {
   artifacts: { label: "Artifacts", hint: "Files that runs stored." },
   uploads: { label: "Uploads", hint: "Files that belong to no artifact yet." },
   logs: { label: "Logs", hint: "What jobs printed." },
@@ -118,22 +118,18 @@ function Used({ storage }: { storage: Storage }) {
           <Fact label="Artifacts are kept">at most {days(effective.artifact_retention_ms)}</Fact>
         </Facts>
         <Table caption="Stored by kind" columns={["Kind", "What it is", { label: "Stored", number: true }]}>
-          {Object.entries(CLASSES).flatMap(([key, { label, hint }]) => {
-            const size = classes[key];
-            if (typeof size !== "number") return [];
-            return [
-              <Row key={key}>
-                <Name>{label}</Name>
-                <Cell label="What it is">
-                  {hint}
-                  {classes.counted.includes(key) ? null : <span className="text-quiet"> Not counted against the quota.</span>}
-                </Cell>
-                <Cell label="Stored" number>
-                  {bytes(size)}
-                </Cell>
-              </Row>,
-            ];
-          })}
+          {(Object.keys(CLASSES) as (keyof typeof CLASSES)[]).map((key) => (
+            <Row key={key}>
+              <Name>{CLASSES[key].label}</Name>
+              <Cell label="What it is">
+                {CLASSES[key].hint}
+                {(classes.counted as string[]).includes(key) ? null : <span className="text-quiet"> Not counted against the quota.</span>}
+              </Cell>
+              <Cell label="Stored" number>
+                {bytes(classes[key])}
+              </Cell>
+            </Row>
+          ))}
         </Table>
       </div>
     </Part>

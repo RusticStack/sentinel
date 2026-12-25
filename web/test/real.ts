@@ -66,6 +66,15 @@ try {
     const before = await last.textContent();
     await expect(last).not.toHaveText(before!);
   });
+  await step("a cut connection loses and repeats nothing", async () => {
+    await context.setOffline(true);
+    await expect(page.getByText("The controller does not answer.")).toBeVisible({ timeout: 60_000 });
+    await context.setOffline(false);
+    await expect(page.getByText("Live. New lines appear at the end.")).toBeVisible({ timeout: 30_000 });
+    const shown = await page.locator(".log-row", { hasText: /^\d*live line \d+$/ }).locator(".log-text").allTextContents();
+    const numbers = shown.map((text) => Number(text.match(/\d+$/)![0])).sort((a, b) => a - b);
+    expect(numbers.every((number, i) => !i || number === numbers[i - 1]! + 1)).toBe(true);
+  });
   await step("a gap is marked", async () => {
     await page.goto(`/runs/${run}/logs/${config.failed_attempt}`);
     await page.getByRole("button", { name: "First line" }).click();
@@ -232,6 +241,7 @@ async function contract() {
     ["SetupStatus", "/setup"],
     ["GithubApp", "/github/app"],
     ["Repositories", "/tenants/acme/repos"],
+    ["RunPage", "/runs?limit=2"],
     ["RunPage", "/tenants/acme/repos/app/runs?limit=2"],
     ["Run", `/runs/${run}`],
     ["RunSnapshot", `/runs/${run}/wait`],
@@ -280,15 +290,20 @@ async function contract() {
   const names = (list: [string, string][]) => [...new Set(list.map(([type]) => type))].join(", ");
   const literals = await Promise.all([...reads, ...work, ...administration].map(async ([type, at]) => `// ${at}\n(${JSON.stringify(await json(`/api/v1${at}`), null, 1)}) satisfies ${type};`));
   const details = await json(`/aggregate/run/${run}`);
-  const feed = await json("/aggregate/feed");
+  const told = [
+    ...(await events(`/runs/${run}/events`, "run")),
+    ...(await events(`/runs/${config.bulk}/events`, "finished")),
+    ...(await events(`/attempts/${config.failed_attempt}/logs/stream`, "complete")),
+  ];
   const source = [
     `import type { ${names(reads)} } from "../../src/api/types.ts";`,
     `import type { ${names(work)} } from "../../src/api/work.ts";`,
     `import type { ${names(administration)} } from "../../src/api/administration.ts";`,
-    'import type { Feed, RunDetails } from "../../src/api/aggregate.ts";',
+    'import type { CompleteEvent, FramesEvent, RunEvent, StatusEvent } from "../../src/api/types.ts";',
+    'import type { RunDetails } from "../../src/api/aggregate.ts";',
     ...literals,
     `(${JSON.stringify(details, null, 1)}) satisfies RunDetails;`,
-    `(${JSON.stringify(feed, null, 1)}) satisfies Feed;`,
+    ...told.map(([name, data]) => `(${data}) satisfies ${EVENTS[name]};`),
   ].join("\n");
   const into = path.join(web, ".next/contract");
   await mkdir(into, { recursive: true });
@@ -296,6 +311,23 @@ async function contract() {
   await writeFile(path.join(into, "tsconfig.json"), JSON.stringify({ extends: "../../tsconfig.json", include: ["responses.ts"], exclude: [], compilerOptions: { incremental: false, plugins: [] } }));
   const checked = spawnSync(process.execPath, [path.join(web, "node_modules/typescript/bin/tsc"), "-p", into], { encoding: "utf8" });
   if (checked.status !== 0) throw new Error(`a response does not match its type:\n${checked.stdout}${checked.stderr}`);
+}
+
+const EVENTS: Record<string, string> = { status: "StatusEvent", run: "RunEvent", finished: "RunEvent", frames: "FramesEvent", complete: "CompleteEvent" };
+
+/** The first events of a stream, up to one called `last`. */
+async function events(at: string, last: string): Promise<[name: string, data: string][]> {
+  const cookie = (await context.cookies()).map(({ name, value }) => `${name}=${value}`).join("; ");
+  const response = await fetch(`${origin}/api/v1${at}`, { headers: { cookie }, signal: AbortSignal.timeout(20_000) });
+  if (response.headers.get("content-type") !== "text/event-stream") throw new Error(`${at}: status ${response.status}`);
+  let text = "";
+  for await (const piece of response.body!.pipeThrough(new TextDecoderStream())) {
+    text += piece;
+    const found = [...text.matchAll(/event: (.+)\n(?:id: .+\n)?data: (.+)\n\n/g)].map(([, name, data]): [string, string] => [name!, data!]);
+    const end = found.findIndex(([name]) => name === last);
+    if (end >= 0) return found.slice(0, end + 1);
+  }
+  throw new Error(`${at}: no ${last} event came`);
 }
 
 async function json(at: string): Promise<unknown> {

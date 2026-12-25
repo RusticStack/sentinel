@@ -1,6 +1,6 @@
 import type { Metadata } from "next";
 import { notFound } from "next/navigation";
-import type { Grants } from "@/api/administration";
+import type { Grants } from "@/api/types";
 import { ReasonField } from "@/features/organization/reason";
 import { IssueToken, Tokens } from "@/features/organization/service-accounts";
 import { roleName } from "@/features/organization/words";

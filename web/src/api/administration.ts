@@ -100,25 +100,6 @@ export interface SecretBindings {
   next: string | null;
 }
 
-export interface Grant {
-  id: string;
-  user: string;
-  client_id: string;
-  kind: string;
-  scope: string;
-  tenant: string | null;
-  repo: string | null;
-  name: string | null;
-  created_ms: number;
-  expires_ms: number;
-  last_used_ms: number | null;
-  revoked: boolean;
-}
-
-export interface Grants {
-  grants: Grant[];
-}
-
 /** Limits as somebody set them. Null inherits; a quota of 0 is "no limit", which is not the same. */
 export interface StoragePolicy {
   quota_bytes: number | null;
@@ -142,9 +123,10 @@ export interface StorageClasses {
   artifacts: number;
   uploads: number;
   logs: number;
+  remote_cache: number;
+  worker_cache: number;
   /** The classes the quota counts. */
-  counted: string[];
-  [other: string]: number | string[];
+  counted: ("artifacts" | "uploads" | "logs")[];
 }
 
 export interface StorageItem {
@@ -184,7 +166,13 @@ export interface RunnerMode {
   classes: string[];
   /** GitHub App permissions its installations still lack. */
   missing: string[];
-  [other: string]: unknown;
+}
+
+/** The answer to turning runner mode on or off. */
+export interface RunnerSwitched {
+  enabled: boolean;
+  /** Remotes whose jobs are not served, because GitHub does not call the repository private. */
+  refused: string[];
 }
 
 export interface OrganizationAudit {
@@ -264,7 +252,7 @@ export interface PlatformStorage {
   log_retention_ms: number;
   artifact_retention_ms: number;
   run_artifact_bytes: number;
-  [other: string]: unknown;
+  artifact_classes: { default_class: string; classes: { name: string; max_age_ms: number; weight: number }[] };
 }
 
 export interface Backups {
@@ -275,19 +263,34 @@ export interface Backups {
     keep: number;
     running: boolean;
     last_success_ms: number | null;
+    last_backup: {
+      id: string;
+      took_ms: number;
+      metadata_bytes: number;
+      objects: number;
+      objects_copied: number;
+      object_bytes_copied: number;
+      /** Objects that were damaged or gone on the controller, so this backup lacks them. */
+      objects_corrupt: number;
+      objects_missing: number;
+      log_bytes_copied: number;
+      /** Other accounts of that machine can read the directory. */
+      target_open_to_others: boolean;
+    } | null;
     last_failure_ms: number | null;
     last_failure: string | null;
-    [other: string]: unknown;
   };
   backups: {
     id: string;
     started_ms: number;
     took_ms: number;
+    schema: number;
     version: string;
     metadata_bytes: number;
     objects: number;
+    /** It holds sealed values, which only the master key named by one of `key_ids` opens. */
     key_required: boolean;
-    [other: string]: unknown;
+    key_ids: number[];
   }[];
 }
 

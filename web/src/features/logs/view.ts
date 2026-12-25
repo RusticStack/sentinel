@@ -3,11 +3,11 @@
  * otherwise reconcile them on every scroll frame.
  */
 import { get } from "@/api/browser.ts";
-import { type Link, LOG_PAGE_FRAMES, logPages, Refused } from "@/api/live.ts";
+import { type Link, type LogChunk, logChunks, Refused } from "@/api/live.ts";
 import type { Fault } from "@/api/loaded.ts";
-import type { AttemptId, LogFrame, LogPage } from "@/api/types.ts";
+import type { AttemptId, LogPage } from "@/api/types.ts";
 import { plain, settled, spans } from "./ansi.ts";
-import { type Line, LogWindow, visibleText } from "./window.ts";
+import { type Line, LogWindow, type Stretch, visibleText } from "./window.ts";
 
 export type Start = "start" | "end" | { seq: number; row: number };
 
@@ -29,9 +29,9 @@ export interface Status {
 
 export interface ViewOptions {
   attempt: AttemptId;
-  /** The attempt is unfinished, so a log that does not exist yet will. */
-  unfinished: boolean;
   start: Start;
+  /** The attempt goes on, so there is a newest line to follow. The end of the log says when that is over. */
+  growing: boolean;
   stepName: (step: number) => string;
   hrefOf: (line: Line) => string;
   onStatus: (status: Status) => void;
@@ -43,7 +43,9 @@ export interface ViewOptions {
 
 const OVERSCAN = 20;
 /** Rows between the screen and the end of the window at which more is read. */
-const MARGIN = 400;
+const MARGIN = 2000;
+/** Frames per backward read, the most the controller gives. */
+const PAGE_FRAMES = 500;
 const CONTEXT_FRAMES = 100;
 const TAIL_FRAMES = 300;
 const SHOWN_CHARS = 2000;
@@ -70,8 +72,8 @@ export class LogView {
   #rowHeight = 18;
   #window = new LogWindow();
   #gaps: [number, number][] = [];
-  /** The log has its end marker, so nothing can be followed. */
-  #complete = false;
+  /** Nothing will be added to the log, so there is nothing to follow. */
+  #complete: boolean;
   #needle = "";
   #selected: { seq: number; row: number } | null = null;
   /** Raised when what a row shows may change without its line changing. */
@@ -83,7 +85,7 @@ export class LogView {
 
   /** Reads of an abandoned window are recognised by its number and dropped. */
   #epoch = 0;
-  #feed: { pages: AsyncGenerator<LogPage>; stop: AbortController } | null = null;
+  #feed: { chunks: AsyncGenerator<LogChunk>; stop: AbortController } | null = null;
   #forward = false;
   #backward = false;
 
@@ -91,6 +93,7 @@ export class LogView {
 
   constructor(host: HTMLElement, options: ViewOptions) {
     this.#o = options;
+    this.#complete = !options.growing;
     this.#space = document.createElement("div");
     this.#space.className = "log-space";
     this.#port = host;
@@ -123,8 +126,6 @@ export class LogView {
   async toEnd() {
     if (this.#status.ended) return this.#pin();
     this.#set({ following: true });
-    // Close to the end already: reading on is cheaper than starting over.
-    if (this.#window.lines.length && this.#forward && this.#nearEnd()) return this.#pin();
     const tail = await this.#seek(`line=${BEYOND}&limit=1`);
     if (tail === null) return;
     this.#complete = tail.complete;
@@ -196,6 +197,8 @@ export class LogView {
     this.#abandon();
     this.#window = new LogWindow(after);
     this.#layout();
+    // The empty space takes the scroll position with it, which must not pass for the reader scrolling away.
+    this.#scrollTo(0);
   }
 
   /** Drops the reads in flight; the next one starts where the window now ends. */
@@ -216,7 +219,10 @@ export class LogView {
     try {
       const result = await get<LogPage>(`/api/v1/attempts/${this.#o.attempt}/logs?${query}`, this.#life.signal);
       if (epoch !== this.#epoch) return null;
-      if (result.ok) page = result.value;
+      if (result.ok) {
+        page = result.value;
+        this.#gaps = page.gaps;
+      }
       else if (result.error.status === 401 || result.error.status === 403) this.#o.onRefused(result.error);
       // A log that has not been begun has no lines to look up; the ordinary read below waits for its first.
       else if (result.error.status !== 400 && result.error.status !== 404) this.#o.say(result.error.message);
@@ -228,7 +234,7 @@ export class LogView {
     return page;
   }
 
-  /** Reads one page past the end of the window. Resolves when it is in. */
+  /** Reads one stretch past the end of the window. Resolves when it is in. */
   async #read(): Promise<void> {
     if (this.#forward || this.#status.ended) return;
     this.#forward = true;
@@ -236,13 +242,13 @@ export class LogView {
     if (!this.#feed) {
       const stop = new AbortController();
       const onLink = (link: Link) => epoch === this.#epoch && this.#set({ link });
-      this.#feed = { stop, pages: logPages(this.#o.attempt, this.#window.to, { signal: stop.signal, onLink, unbegun: this.#o.unfinished }) };
+      this.#feed = { stop, chunks: logChunks(this.#o.attempt, this.#window.to, { signal: stop.signal, onLink }) };
     }
     try {
-      const { value: page } = await this.#feed.pages.next();
-      if (epoch !== this.#epoch || !page) return;
+      const { value: chunk } = await this.#feed.chunks.next();
+      if (epoch !== this.#epoch || !chunk) return;
       this.#forward = false;
-      this.#take(page);
+      this.#take(chunk);
     } catch (error) {
       if (epoch !== this.#epoch) return;
       this.#set({ ended: true, following: false });
@@ -251,20 +257,21 @@ export class LogView {
     }
   }
 
-  #take(page: LogPage) {
-    this.#gaps = page.gaps;
-    this.#complete = page.complete;
-    this.#window.append(page.frames, page.gaps);
+  #take(chunk: LogChunk) {
+    // A stretch names the gaps it passes; the end names them all.
+    this.#gaps = chunk.complete ? chunk.gaps : this.#gaps.concat(chunk.gaps.filter(([from]) => !this.#gaps.some(([known]) => known === from)));
+    const ended = chunk.complete;
+    this.#complete ||= ended;
+    this.#window.append(chunk, this.#gaps);
     const gone = this.#window.trimStart();
-    const ended = page.complete && page.next_after === null;
     const { following } = this.#status;
     this.#layout(-gone);
     if (following) this.#pin();
     this.#set({
       ended,
       following: following && !ended,
-      gaps: page.gaps.length,
-      expired: page.expired_ms !== undefined,
+      gaps: this.#gaps.length,
+      expired: chunk.expired_ms !== undefined,
       empty: ended && this.#window.from === 0 && this.#window.lines.length === 0,
     });
   }
@@ -275,13 +282,13 @@ export class LogView {
     const epoch = this.#epoch;
     const until = this.#window.from;
     const hole = this.#gaps.find(([from, to]) => from <= until && to >= until);
-    let after = Math.max(0, (hole ? hole[0] - 1 : until) - LOG_PAGE_FRAMES);
-    let frames: LogFrame[] = [];
+    let after = Math.max(0, (hole ? hole[0] - 1 : until) - PAGE_FRAMES);
+    let pages: Stretch[] = [];
     let chars = 0;
     try {
       for (let at = after; at < until; ) {
         const result = await get<LogPage>(
-          `/api/v1/attempts/${this.#o.attempt}/logs?after=${at}&limit=${LOG_PAGE_FRAMES}`,
+          `/api/v1/attempts/${this.#o.attempt}/logs?after=${at}&limit=${PAGE_FRAMES}`,
           this.#life.signal,
         );
         if (epoch !== this.#epoch) return;
@@ -289,15 +296,16 @@ export class LogView {
         if (!result.ok) return this.#o.say(`Earlier lines could not be read: ${result.error.message}`);
         const page = result.value;
         if (chars > BACKWARD_CHARS) {
-          frames = [];
+          pages = [];
           chars = 0;
           after = at;
         }
         for (const frame of page.frames) chars += frame.text.length;
-        frames.push(...page.frames);
+        pages.push(page);
+        this.#gaps = page.gaps;
         at = page.next_after ?? until;
       }
-      const gained = this.#window.prepend(frames, this.#gaps, after);
+      const gained = this.#window.prepend(pages, this.#gaps, after);
       const gone = this.#window.trimEnd();
       if (gone) this.#abandon();
       this.#layout(gained);
@@ -321,8 +329,10 @@ export class LogView {
 
   /** Fits the scroll range to the window; `shift` lines were added above what is on screen. */
   #layout(shift = 0) {
+    // Read first: a shorter space moves the scroll position by itself.
+    const top = this.#port.scrollTop + shift * this.#rowHeight;
     this.#space.style.height = `${this.#window.lines.length * this.#rowHeight}px`;
-    if (shift) this.#scrollTo(Math.max(0, this.#port.scrollTop + shift * this.#rowHeight));
+    if (shift) this.#scrollTo(Math.max(0, top));
     this.#draw();
   }
 
@@ -410,7 +420,7 @@ export class LogView {
       return;
     }
     row.gutter.href = this.#o.hrefOf(line);
-    row.gutter.textContent = line.number ? String(line.number) : "·";
+    row.gutter.textContent = String(line.number);
     this.#fill(row.text, line);
   }
 
@@ -466,7 +476,7 @@ export class LogView {
     this.#version++;
     this.#draw();
     this.#o.onSelect(line);
-    if (line) this.#o.say(`${line.number ? `Line ${line.number}` : "Line"}: ${visibleText(line).slice(0, 300)}`);
+    if (line) this.#o.say(`Line ${line.number}: ${visibleText(line).slice(0, 300)}`);
   }
 
   #click(event: MouseEvent) {

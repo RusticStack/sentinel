@@ -1,3 +1,5 @@
+"use client";
+// Because of its SVG: see `state.tsx`.
 /** A share of a whole as a bar, beside words that say the same. Its size is an attribute, so it needs no style. */
 export function Meter({ value, of, label, tone = "text-ink" }: { value: number; of: number; label: string; tone?: string }) {
   const share = of > 0 ? Math.min(100, (100 * value) / of) : 0;

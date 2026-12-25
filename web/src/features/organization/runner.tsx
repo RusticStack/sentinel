@@ -1,5 +1,6 @@
 "use client";
 import { lazy, Suspense, useState } from "react";
+import type { RunnerSwitched } from "@/api/administration";
 import type { Fault } from "@/api/loaded";
 import { Button } from "@/ui/button";
 import { Callout } from "@/ui/callout";
@@ -31,8 +32,8 @@ export function RunnerSwitch({ slug, enabled, missing }: { slug: string; enabled
 
   async function start() {
     setError(null);
-    const result = await send<{ refused?: string[] }>("start", path, { body: { enabled: true } }, "Jobs with the labels below come to your workers from now on.");
-    if (result.ok) setLeft(result.value.refused ?? []);
+    const result = await send<RunnerSwitched>("start", path, { body: { enabled: true } }, "Jobs with the labels below come to your workers from now on.");
+    if (result.ok) setLeft(result.value.refused);
     else setError(refusal(result.error));
   }
 

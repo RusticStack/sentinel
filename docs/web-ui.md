@@ -14,7 +14,7 @@ A reverse proxy serves one public origin and splits it by path ([nginx](../examp
 | Work | Path it takes |
 |---|---|
 | A page's data | A server component reads the controller with the reader's own session cookie |
-| The run feed; a run's failures, artifacts, caches and origin | A Go route (`/aggregate/…`) combines several controller reads into one answer |
+| A run's plan, failures, artifacts and caches | A Go route (`/aggregate/run/…`) combines several controller reads into one answer |
 | Every change, every live update, every log page | The browser calls the controller directly |
 
 No upload, stream or change passes through Next.js, so its limits on bodies and its buffering do not apply to them. The controller authorizes every read and every change; `src/proxy.ts` only sets the script nonce and brings a reader back to the page they wanted after GitHub sign-in.
@@ -23,7 +23,7 @@ No upload, stream or change passes through Next.js, so its limits on bodies and 
 
 | Address | Shows |
 |---|---|
-| `/` | The newest runs across the reader's repositories; with `?repo=org/name`, one repository's runs, searchable by branch, pull request or commit |
+| `/` | The newest runs of every repository the reader may read, by repository (`?repo=org/name`), state and branch; within one repository also by pull request or commit |
 | `/runs/{run}` | State, origin, why jobs failed, all jobs on one time axis, artifacts with file previews, caches; canceling and running again |
 | `/runs/{run}/logs/{attempt}` | The log of any attempt; `?seq=N&row=K` names line K of frame N |
 | `/queue` | The waiting jobs of the reader's organizations by run, each with why it waits, and whether waiting will end it |
@@ -56,23 +56,23 @@ While `GET /setup` says that setup is open, sign-in leads to the wizard: the [se
 
 ### Live updates
 
-`src/api/live.ts` is the only module that knows how updates arrive. It offers two async generators, the versions of a run and the pages of a log, over the controller's long polls (`/runs/{id}/wait`, `/attempts/{id}/logs?wait=1`). Asking for the next value makes the next request, so a slow reader slows the source down. The run version and the frame number are the resume tokens: a reconnect repeats and loses nothing.
+`src/api/live.ts` is the only module that knows how updates arrive. It offers two async generators, the versions of a run and the stretches of a log, over the controller's [event streams](api.md#live-updates). Asking for the next value is what reads on, so a slow reader slows the source down. The run version and the frame number are the resume tokens: a reconnect repeats and loses nothing.
+
+- **A cut** is mended without a word. When the controller does not answer or asks to wait, the page says so and goes on trying, at most 15 s apart. 40 s without a sign of life count as a cut.
+- **A refusal**, before or during a stream, ends it: the page says why and asks for nothing more.
+- **A log in a hidden tab** lets go of its connection after 5 s and goes on from the same frame when it is seen. A run keeps its stream, because the tab's title shows its state.
 
 ### The log
 
-The browser holds one contiguous window of the log, at most 100,000 lines or 16 Mi characters, and draws only the rows on screen. It grows at the end the reader approaches and gives up lines at the other. Line numbers are known when the window reaches back to the first line; after a jump into the middle they are not, and the row links still name each line exactly.
+The browser holds one contiguous window of the log, at most 100,000 lines or 16 Mi characters, and draws only the rows on screen. It grows at the end the reader approaches and gives up lines at the other. Lines are numbered by the newlines before them in the whole log, whichever stream wrote them, so a number is right after a jump into the middle too; two streams that write into one line share its number.
 
 ### Changes
 
 A page is rendered on the server; a form or a button on it sends its change straight to the controller (`useChange` in `src/ui/use-change.ts`) and has the page read again. A refusal stands at the field it is about, or in the form or dialog it came from, and what was typed stays. What cannot be undone is asked first, with what it ends.
 
-- **Proof.** When the controller answers `details.step_up`, one shared dialog (`src/ui/step-up.tsx`) asks for the [step-up](step-up.md) and the change is made once more. Pages do not decide what needs one.
 - **Reason.** A platform administrator who changes people or access of an organization they do not administer gives a reason, once per visit to it (`src/features/organization/reason.tsx`).
 - **Secrets.** A secret's value is sent and never read. A command, an invitation link or a token that the controller tells once is only in the page that asked for it: not in the address, a cookie or the browser's storage.
 - **Limits.** An empty field inherits. "No limit" is a choice of its own, stored as 0, and a typed 0 is refused ([retention](retention.md)).
-
-### Pages not yet moved to this interface
-
 
 #### Worker enrollment
 
@@ -112,7 +112,7 @@ The controller limits sign-in attempts per client address, so both ways to it mu
 
 ## Go routes
 
-Two routes are written in Go, Next.js's experimental `goRoutes`: `src/app/aggregate/**/route.go`, thin wrappers around `internal/aggregate`. They exist only where one page needs several reads. If the experiment changes or ends, see [replacing them](../web/internal/aggregate/README.md).
+One route is written in Go, Next.js's experimental `goRoutes`: `src/app/aggregate/run/[id]/route.go`, a thin wrapper around `internal/aggregate`. It exists because the run page needs several reads whose number depends on the run. If the experiment changes or ends, see [replacing it](../web/internal/aggregate/README.md).
 
 ## Stack choice
 
@@ -130,8 +130,8 @@ There is no component library, state library, fetch wrapper or icon set.
 
 | Command | Checks |
 |---|---|
-| `pnpm -C web typecheck`, `test:unit` | Types; formats, timeline, log window, colour contrast, path split |
-| `go -C web test ./internal/...` | The aggregates against a fake controller |
+| `pnpm -C web typecheck`, `test:unit` | Types; formats, timeline, log window, event streams, colour contrast, path split |
+| `go -C web test ./internal/...` | The aggregate against a fake controller |
 | `pnpm -C web build && pnpm -C web test:browser` | Flows in Chromium against the fake controller in `web/test/fake` |
 | `pnpm -C web budget` | Client script of every page; the limit for each is 178,823 bytes gzip |
 | `cargo test -p sentinel-api --test web_browser -- --ignored` | The built interface against a real controller, and every response it reads against `src/api/types.ts` |
@@ -140,11 +140,8 @@ There is no component library, state library, fetch wrapper or icon set.
 
 ## Known limits
 
-- The feed reads at most 40 repositories and says how many it left out. A feed endpoint in the controller would remove that.
 - The queue names runs, not jobs: the controller's queue does not carry job names.
 - The access a member has to a repository can be replaced but not shown: the controller has no read for it.
 - A worker that none of a platform administrator's own organizations may use shows no jobs, labels or drain state, for the same reason.
-- A run shows no commit subject or author: the controller does not record them.
-- Line numbers are unknown after a jump into the middle of a log.
 - The account page lists apps but not the sessions in other browsers, and does not change the display name: the controller has no route for either.
 - The sign-up page learns that sign-up is closed only when the form is sent.

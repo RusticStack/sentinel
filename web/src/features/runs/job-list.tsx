@@ -1,11 +1,12 @@
 import { Link } from "@/ui/link";
 import { useState } from "react";
 import type { Loaded } from "@/api/loaded";
-import type { Job, Pipeline, RunSnapshot } from "@/api/types";
+import type { Job, Pipeline, RunEvent } from "@/api/types";
 import { bytes, duration, NONE, words } from "@/lib/format";
 import { logHref } from "@/lib/routes";
 import { Button, buttonLook } from "@/ui/button";
-import { StateMark, stateLabel } from "@/ui/state";
+import { stateLabel } from "@/lib/states";
+import { StateMark } from "@/ui/state";
 import { useSeconds } from "@/ui/time";
 import { busyFor, describe, segments, span, ticks, waitsFor } from "./timeline";
 import { TimelineBar } from "./timeline-bar";
@@ -18,7 +19,7 @@ interface Actions {
 const COLUMNS = "md:grid md:grid-cols-[minmax(0,14rem)_minmax(0,1fr)_5.5rem_10.5rem] md:gap-x-4";
 
 /** Every job on one shared clock, so what ran together, what waited and what held the run up are one look away. */
-export function JobList({ snapshot, pipeline, ...actions }: Actions & { snapshot: RunSnapshot; pipeline: Loaded<Pipeline> | null }) {
+export function JobList({ snapshot, pipeline, ...actions }: Actions & { snapshot: RunEvent; pipeline: Loaded<Pipeline> | null }) {
   const { run, finished } = snapshot;
   const now = useSeconds(!finished);
   const window = span(run, finished, now);
@@ -55,7 +56,7 @@ function JobRow({
   now,
   onRerun,
   onStop,
-}: Actions & { job: Job; snapshot: RunSnapshot; pipeline: Loaded<Pipeline> | null; window: { from: number; to: number }; now: number }) {
+}: Actions & { job: Job; snapshot: RunEvent; pipeline: Loaded<Pipeline> | null; window: { from: number; to: number }; now: number }) {
   const [starting, setStarting] = useState(false);
   const parts = segments(job.timestamps, now);
   const plan = pipeline?.ok ? pipeline.value : null;

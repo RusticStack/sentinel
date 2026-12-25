@@ -1,3 +1,5 @@
+"use client";
+// Because of its SVG: see `ui/state.tsx`.
 import type { Storage } from "@/api/administration";
 import { bytes } from "@/lib/format";
 import { Cell, Name, Row, Table } from "@/ui/table";

@@ -7,7 +7,6 @@ import type {
   Applications,
   Backups,
   Enrollment,
-  Grant,
   Host,
   Invitation,
   Member,
@@ -21,10 +20,12 @@ import type {
   SecretBinding,
   Source,
   Storage,
+  StorageClasses,
   StorageLimits,
   StoragePolicy,
   WorkerSetup,
 } from "../../src/api/administration.ts";
+import type { Grant } from "../../src/api/types.ts";
 import type { Comparison, Durations, FlakyTests, JobDurations, QueuedJob, RepositoryMatch, RepositorySync, Sample, Worker } from "../../src/api/work.ts";
 import { attemptId, FAILED, FAILED_ATTEMPT, LIVE, PASSED, runId, type World } from "./data.ts";
 
@@ -40,10 +41,6 @@ export const BOT = id("usr", 7);
 export const NEWCOMER = id("usr", 42);
 
 export interface Office {
-  /** Whether changes that need it find a fresh proof. */
-  proven: boolean;
-  mfa: boolean;
-  password: boolean;
   queue: Record<string, { jobs: QueuedJob[]; total: number; paused: string | null }>;
   pools: Pool[];
   workers: (Worker & { pool: string })[];
@@ -189,7 +186,7 @@ export function office(now = Date.now()): Office {
     samples,
   });
 
-  const classes = { artifacts: 61 * GIB, uploads: 0.4 * GIB, logs: 9.2 * GIB, remote_cache: 12 * GIB, worker_cache: 61 * GIB, counted: ["artifacts", "uploads", "logs"] };
+  const classes: StorageClasses = { artifacts: 61 * GIB, uploads: 0.4 * GIB, logs: 9.2 * GIB, remote_cache: 12 * GIB, worker_cache: 61 * GIB, counted: ["artifacts", "uploads", "logs"] };
   const tenant = (slug: string, kind: PlatformTenant["kind"], members: number, used: number, extra: Partial<PlatformTenant> = {}): PlatformTenant => ({
     id: `ten_${slug}`,
     slug,
@@ -210,9 +207,6 @@ export function office(now = Date.now()): Office {
   });
 
   return {
-    proven: true,
-    mfa: false,
-    password: true,
     queue: {
       acme: {
         jobs: [
@@ -339,11 +333,12 @@ export function office(now = Date.now()): Office {
       log_retention_ms: 14 * DAY,
       artifact_retention_ms: 90 * DAY,
       run_artifact_bytes: 4 * GIB,
+      artifact_classes: { default_class: "standard", classes: [{ name: "long", max_age_ms: 90 * DAY, weight: 1 }, { name: "standard", max_age_ms: 30 * DAY, weight: 1 }] },
     },
     backups: {
       configured: true,
-      scheduler: { target: "/mnt/backup/sentinel", interval_secs: 21_600, keep: 14, running: false, last_success_ms: now - 3 * HOUR, last_failure_ms: null, last_failure: null },
-      backups: [0, 1, 2].map((n) => ({ id: `2026-12-2${4 - n}T0600Z`, started_ms: now - (3 + n * 6) * HOUR, took_ms: 41_000 + n * 900, version: "0.2.0", metadata_bytes: 1.4 * GIB, objects: 48_112 - n * 400, key_required: true })),
+      scheduler: { target: "/mnt/backup/sentinel", interval_secs: 21_600, keep: 14, running: false, last_success_ms: now - 3 * HOUR, last_backup: { id: "2026-12-24T0600Z", took_ms: 41_000, metadata_bytes: 1.4 * GIB, objects: 48_112, objects_copied: 611, object_bytes_copied: 3.1 * GIB, objects_corrupt: 0, objects_missing: 0, log_bytes_copied: 0.2 * GIB, target_open_to_others: false }, last_failure_ms: null, last_failure: null },
+      backups: [0, 1, 2].map((n) => ({ id: `2026-12-2${4 - n}T0600Z`, started_ms: now - (3 + n * 6) * HOUR, took_ms: 41_000 + n * 900, schema: 1, version: "0.2.0", metadata_bytes: 1.4 * GIB, objects: 48_112 - n * 400, key_required: true, key_ids: [1] })),
     },
     audit: Array.from({ length: 70 }, (_, i) => ({
       seq: 70 - i,
@@ -414,16 +409,6 @@ export function handle(state: World, it: Office, { method, parts, query, body, h
   const ok = (value: unknown = { ok: true }, status = 200) => (send(status, value), true);
   const invalid = (message: string) => (refuse(400, "invalid_request", message), true);
 
-  if (path === "/step-up" && method === "POST") {
-    if (body.method === (it.mfa ? "totp" : "password") && body.code === (it.mfa ? "123456" : "correct horse")) {
-      it.proven = true;
-      return ok({ stepped_up: true, until_ms: now + 600_000 });
-    }
-    refuse(403, "forbidden", "step-up refused", { step_up: true });
-    return true;
-  }
-  if (path === "/me/security") return ok({ password: it.password, mfa: { enrolled: it.mfa, pending: false, recovery_codes_remaining: 10 }, identities: [], github_link: true });
-
   const change = method !== "GET";
   if (change) it.changes.push({ method, path, body, headers: { "if-match": headers["if-match"], "idempotency-key": headers["idempotency-key"] } });
   const needsProof = change && (PRIVILEGED.some((each) => each.test(path)) || body?.role === "admin" || (area === "tenants" && state.me.super_admin && roleIn(a) !== "admin" && ["members", "invitations"].includes(b)));
@@ -464,7 +449,7 @@ export function handle(state: World, it: Office, { method, parts, query, body, h
 
   if (area === "admin") {
     if (!state.me.super_admin) return denied();
-    if (needsProof && !it.proven) return refuse(403, "forbidden", "step-up required", { step_up: true }), true;
+    if (needsProof && !state.me.stepped_up) return refuse(403, "forbidden", "step-up required", { step_up: true }), true;
     return platform();
   }
   if (area !== "tenants") return false;
@@ -473,7 +458,7 @@ export function handle(state: World, it: Office, { method, parts, query, body, h
   const settings = it.settings[a];
   if (!settings || !(roleIn(a) || state.me.super_admin)) return missing();
   const admin = roleIn(a) === "admin" || state.me.super_admin;
-  if (needsProof && !it.proven) return refuse(403, "forbidden", "step-up required", { step_up: true }), true;
+  if (needsProof && !state.me.stepped_up) return refuse(403, "forbidden", "step-up required", { step_up: true }), true;
   if (needsProof && state.me.super_admin && roleIn(a) !== "admin" && !body?.reason) return invalid("invalid reason");
   return organization();
 
@@ -716,13 +701,34 @@ const policyOf = (body: any): StoragePolicy => ({
   hard_percent: body.hard_percent ?? null,
 });
 
-/** `POST /__fake/office`: changes what the office holds. `enroll` moves the newest enrollment on. */
-export function arrange(state: World, it: Office, input: { platform?: boolean; admin?: boolean; outside?: boolean; enroll?: Enrollment["state"]; set?: Partial<Office> }) {
+interface Arrangement {
+  /** The reader administers the platform, or acme. Both have proved that it is them, unless `proven` says otherwise. */
+  platform?: boolean;
+  admin?: boolean;
+  proven?: boolean;
+  mfa?: boolean;
+  /** The reader is no member of acme. */
+  outside?: boolean;
+  /** Every reason a job can wait for and every state a worker can be in. */
+  everything?: boolean;
+  /** Moves the newest enrollment on. */
+  enroll?: Enrollment["state"];
+  set?: Partial<Office>;
+}
+
+/** `POST /__fake/office`: changes what the office holds. */
+export function arrange(state: World, it: Office, input: Arrangement) {
   if (input.platform !== undefined) state.me.super_admin = input.platform;
   if (input.admin) state.tenants.find(({ slug }) => slug === "acme")!.role = "admin";
+  if (input.platform || input.admin) state.me.stepped_up = true;
+  if (input.proven !== undefined) state.me.stepped_up = input.proven;
+  if (input.mfa !== undefined) {
+    state.me.mfa = input.mfa;
+    state.account.security.mfa = { enrolled: input.mfa, pending: false, recovery_codes_remaining: input.mfa ? 10 : 0 };
+  }
   if (input.outside) state.tenants = state.tenants.filter(({ slug }) => slug !== "acme");
+  if (input.everything) everything(it);
   if (input.set) Object.assign(it, input.set);
-  if (input.set?.mfa !== undefined) state.me.mfa = input.set.mfa;
   if (input.enroll) {
     const enrollment = it.enrollments[0]!;
     enrollment.state = input.enroll;
@@ -734,4 +740,44 @@ export function arrange(state: World, it: Office, input: { platform?: boolean; a
       it.hosts.at(-1)!.connected = it.hosts.at(-1)!.ready = input.enroll === "connected";
     }
   }
+}
+
+function everything(it: Office, now = Date.now()) {
+  const reasons: QueuedJob["reason"][] = [
+    { code: "no_matching_worker", cpu_short: 16_000, memory_short: 32 * GIB },
+    { code: "disk_short", disk_short: 80 * GIB },
+    { code: "worker_offline" },
+    { code: "arch_mismatch" },
+    { code: "label_missing" },
+    { code: "runtime_missing", os: "linux", isolation: "microvm" },
+    { code: "policy", detail: "unapproved image" },
+    { code: "resource_lock", resource: "staging-database" },
+    { code: "storage", detail: "disk_below_watermark" },
+    { code: "dependency" },
+    { code: "capacity" },
+    { code: "drain" },
+    { code: "concurrency_limit" },
+    { code: "fairness_hold" },
+    { code: "locality_wait" },
+    { code: "ready" },
+  ];
+  const jobs = reasons.map((reason, i): QueuedJob => ({ job: id("job", 100 + i), run: runId(i < 9 ? 4 : 1), repo: i < 9 ? "repo_web" : "repo_app", age_ms: (reasons.length - i) * 61_000, reason }));
+  it.queue.acme = { jobs, total: 340, paused: "disk_below_watermark" };
+
+  const [worker, host] = [it.workers[0]!, it.hosts[0]!];
+  const add = (n: number, name: string, seen: Partial<Worker>, record: Partial<Host> = {}) => {
+    const machine = { ...structuredClone(worker), ...seen, id: id("wrk", n), name };
+    const { arch, connected, last_seen_ms, software } = machine;
+    it.workers.push(machine);
+    it.hosts.push({ ...structuredClone(host), id: machine.id, name, arch, connected, last_seen_ms, software, ...record });
+  };
+  const capped = structuredClone(host.host);
+  capped.approved = { cpu_millis: 8000, memory_bytes: 32 * GIB, disk_bytes: 100 * GIB, priority: 10 };
+  capped.effective = { cpu_millis: 8000, memory_bytes: 32 * GIB, disk_bytes: 100 * GIB };
+  capped.over_cap = { over: true, cpu_millis: 4000, memory_bytes: 0, disk_bytes: 0 };
+  add(20, "unfit-1", { held_attempts: 0 }, { ready: false, isolation: [] });
+  add(21, "leaving-1", { draining: true, draining_since_ms: now - HOUR }, { uninstall_requested_ms: now - 5 * 60_000 });
+  add(22, "capped-1", {}, { host: capped });
+  add(23, "older-1", { software: "sentinel 0.1.7" }, { outdated: true });
+  add(24, "silent-1", { connected: false, last_seen_ms: null, transport: null, capacity: undefined, cache_bytes: undefined, held_attempts: 0 }, { ready: false, source: null });
 }
