@@ -2,15 +2,15 @@ import type { Metadata } from "next";
 import { Link } from "@/ui/link";
 import { type ReactNode, Suspense } from "react";
 import { FEED_PATH, type Feed as FeedData, type FeedRun } from "@/api/aggregate";
-import type { Loaded } from "@/api/loaded";
-import type { Repositories, RunPage } from "@/api/types";
+import type { RunPage } from "@/api/types";
 import { FeedFilterForm } from "@/features/feed/filter";
 import { KeepCurrent } from "@/features/feed/keep-current";
 import { RunTable } from "@/features/feed/run-table";
 import { type FeedQuery, parseFeedQuery } from "@/features/feed/query";
 import { count } from "@/lib/format";
 import { feedHref } from "@/lib/routes";
-import { read, readAggregate, required, session } from "@/server/controller";
+import { read, readAggregate, required } from "@/server/controller";
+import { allRepositories } from "@/server/organizations";
 import { Load, Skeleton } from "@/ui/load";
 import { Retry } from "@/ui/retry";
 
@@ -117,29 +117,6 @@ async function RepositoryRuns({ repo, query }: { repo: string; query: FeedQuery 
       </Load>
     </>
   );
-}
-
-/** Pages of 100 repositories read per organization, for the choice in the filter. */
-const MAX_PAGES = 20;
-
-async function repositoriesOf(slug: string): Promise<{ names: string[]; complete: boolean }> {
-  const names: string[] = [];
-  let after: string | null = null;
-  for (let i = 0; i < MAX_PAGES; i++) {
-    const page: Loaded<Repositories> = await read(`/api/v1/tenants/${encodeURIComponent(slug)}/repos${after ? `?after=${after}` : ""}`);
-    if (!page.ok) return { names, complete: false };
-    for (const { name } of page.value.repos) names.push(`${slug}/${name}`);
-    after = page.value.next;
-    if (!after) return { names, complete: true };
-  }
-  return { names, complete: false };
-}
-
-async function allRepositories(): Promise<{ names: string[]; complete: boolean }> {
-  const current = await session();
-  if (!current.ok) return { names: [], complete: false };
-  const lists = await Promise.all(current.value.tenants.map(({ slug }) => repositoriesOf(slug)));
-  return { names: lists.flatMap(({ names }) => names).sort(), complete: lists.every(({ complete }) => complete) };
 }
 
 function Footer({ runs, children }: { runs: FeedRun[]; children: ReactNode }) {
