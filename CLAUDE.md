@@ -1,59 +1,56 @@
-# Sentinel
+# CLAUDE.md
 
-Self-hosted CI engine in Rust, built so that a team's own machines beat hosted CI. One binary: `sentinel server` (the
-controller: HTTP API, scheduler, SQLite store) and `sentinel worker` (runs jobs in rootless Podman or Firecracker) are
-Linux-only roles; the CLI runs everywhere. `web/` is the interface (Next.js, a few Go route handlers).
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
-## Priorities, in this order
+Sentinel is a self-hosted CI engine in Rust. Its selling point is speed on machines the user owns. When this file or a page in `docs/` disagrees with the code, follow the code and correct the text in the same change.
 
-1. **A wrong green is the worst bug this project can have.** Never trade correctness, durability or tenant isolation for anything.
-2. **Speed is the product.** On hot paths (dispatch, worker link, logs, cache, store) avoid every allocation, copy, syscall, lock and database round trip the work does not need.
-3. **Light and clean.** Little memory, no work at rest, small binaries, few dependencies, and interfaces that are small, consistent and hard to misuse. One implementation per concept; delete before adding; no option, trait or table for a future user.
+## What decides
 
-Dependencies stay current across major versions, security first. Replace one when an alternative is faster, safer, lighter or has a clearly better API; measure what can be measured.
+1. **Never report green for something that was not green.** Correctness, durability and tenant isolation are not traded for anything.
+2. **Speed is the product.** Dispatch, the worker link, logs, caches and the store are hot paths: no allocation, copy, syscall, lock or round trip the work does not need. Back a performance claim with a measurement (`bench/`, `docs/performance.md`), and call anything unmeasured unmeasured.
+3. **Light and clean.** Little memory, no work at rest, few dependencies, one implementation per concept. Replace a dependency when another is faster, safer, lighter or has a clearly better API.
 
-Everything has a bound: memory, queues, disk, rows, retries, time. One tenant, one bad row or one slow peer must never stop the others.
-
-Until the first release tag, no stored or wire format needs compatibility: change the format and the baseline, not a migration path.
+There is no release yet, so nothing stored or sent needs compatibility: change the format itself and drop the old one, even where a comment or a doc still says to keep it.
 
 ## Checking work
 
-On the owner's Windows machine only `cargo fmt` and `pnpm -C web typecheck` tell the truth. `cargo lint` there skips
-everything behind `cfg(target_os = "linux")`, which includes the whole worker. Builds and tests run on a Linux host:
-
 ```sh
-scripts/verify/on-host.sh <name> 'cargo clippy --locked --workspace --all-targets --all-features -- -D warnings'
-scripts/verify/on-host.sh <name> 'cargo nextest run --locked --all-features -p sentinel-store --test dispatch'
+scripts/verify/on-host.sh NAME 'cargo lint-linux'
+scripts/verify/on-host.sh NAME 'cargo nextest run --locked --all-features -p sentinel-store --test dispatch part_of_a_test_name'
+scripts/verify/on-host.sh NAME 'cargo test-linux'     # the whole suite: once, at the end
 ```
 
-It ships uncommitted work, builds incrementally per `<name>`, and enforces the rules for those machines, which also run
-production services. Do not ssh to them any other way, and never start, stop or change anything there. `-H reference` and
-`-H arm64` pick the other hosts; `-x` takes the machine for a measurement.
+`on-host.sh` runs the command on a Linux verification host against this checkout, uncommitted changes included, and returns its output and exit code. Each NAME keeps its own incremental build. `-H reference` and `-H arm64` pick another host, `-x` waits for the machine to itself for a measurement. Those hosts also run production services: this script is the only way to use them, and nothing on them is to be started, stopped or changed outside it. On a Linux machine the quoted commands also run directly.
 
-- Run the tests that cover the change; the whole suite once at the end. Use nextest, never `cargo test`: `.config/nextest.toml` keeps timing-sensitive suites apart.
-- Suites that need Podman or KVM are `#[ignore]`d. A default run says nothing about the executor. Ask for them: `SENTINEL_PODMAN_TESTS=1 cargo nextest run ... --run-ignored only`.
-- A fix needs a test that failed before it, for the right reason.
-- A test double proves nothing about the real service. GitHub's, Podman's and the registries' behaviour comes from their documentation or a recorded response; say which.
-- Never write a number you did not measure, anywhere. Say it is unmeasured.
+- A green build elsewhere proves little: off Linux most of the worker is compiled out, and without `--all-features` only the portable CLI is built.
+- Tests that need Podman, KVM or a browser are `#[ignore]`d, so a green suite says nothing about running jobs. `crates/sentinel-worker/CLAUDE.md` says how to run the first two, `docs/development.md` the browser ones.
+- Use nextest, not `cargo test`: `.config/nextest.toml` keeps the timing-sensitive suites apart.
+- Web: `pnpm -C web typecheck` and `test:unit` run anywhere; `build`, `test:browser` and `budget` belong in `on-host.sh`.
+- After changing dependencies run `scripts/release/check-inventory.sh --write` (needs cargo-deny and cargo-about). After editing `docs/` run `scripts/check-doc-links.sh`; `pipeline-schema.md`, `recipes.md` and `hash-files.md` are also compiled into the MCP server.
 
-## Invariants
+## How a job travels
 
-- The controller never executes repository code and never holds a handler permit, a database reader or a lock while it waits for a peer.
-- One process owns the database, with one writer. No file or network work inside a write transaction.
-- Every query for tenant data is scoped by tenant, in SQL.
-- An attempt's state changes only under its fence, in one transaction with everything that follows from it.
-- The worker treats every path a job could write as hostile: open through a held directory descriptor, without following links, bounded.
-- Secrets, tokens and configuration contents never reach logs, errors, process arguments or URLs.
+- `sentinel-intake` records a webhook, poll or schedule before it does any work, then reads and compiles the pipeline at that exact commit. `sentinel-store` turns it into a run, its jobs and an immutable run spec.
+- The dispatcher in `sentinel-link` places jobs with `store::dispatch` and offers them over a connection the worker opened. An offer carries a lease and a fence. Every message that changes the attempt's state names the fence, and a stale one changes nothing. Logs and artifacts name the attempt and are checked against the worker that holds it.
+- `sentinel-worker` runs the attempt and reports it. The controller applies each report in one transaction, with everything that follows from it: dependent jobs, concurrency locks, GitHub checks, outcomes.
+- Commits wake whoever waits. Event streams, long polls and the GitHub outbox in `sentinel-checks` listen to `Store::changes`, log followers also to the log store's own; do not add polling beside them.
 
-## Writing
+Something a job can newly declare or report crosses all of these: `sentinel-pipeline` (schema, compiler, run spec), `sentinel-protocol` (attempt summary), `sentinel-link` (message), `sentinel-store`, `sentinel-api`, then `web/src/api`. A field that stops halfway is a bug nobody sees.
 
-- A comment gives a reason, an invariant or a trap. No history, dates, task or finding IDs, and nothing the code already says.
-- Docs describe current behaviour for one named reader. Evidence and history belong in the pull request.
-- Some docs are compiled into the MCP server or checked by tests: after editing `docs/`, run `scripts/check-doc-links.sh` and the tests that name the file.
+## Rules the code depends on
 
-## Git
+- The controller never runs repository code. While it waits for a peer it holds no handler permit, database reader or lock.
+- Queues, rows, retries, memory, disk and time all have a bound. One tenant, one bad row or one slow peer must not stop the others.
+- Text from a repository or a job is hostile, and so is every path a job could write.
+- Secrets, tokens and configuration contents stay out of logs, errors, process arguments and URLs.
+- Durations and deadlines use the steady clock (`UnixMillis::steady`). Wall-clock time is for display, schedules, retention and credential expiry. A value that was not measured is absent, never zero.
 
-- Branch from `main`, open a pull request, merge when CI is green. Leave no merged branch behind.
-- Subjects start with `feat:`, `fix:`, `perf:`, `refactor:`, `build:`, `docs:` or `test:` and say what changes for a user or operator.
-- No AI attribution or co-author trailers in commits; say it in the pull request.
-- The repository is public. No real host names, addresses, account names or private repository names, and no exploitation steps for a fixed vulnerability.
+## Working here
+
+- The fakes for GitHub, registries and Podman encode our own assumptions, and bugs have hidden behind that. Take their behaviour from the real documentation or a recorded response, and say which in the test.
+- A fix comes with a test that failed before it.
+- Comments state a reason, an invariant or a trap. Leave out history, dates, task numbers and what the code already says.
+- Docs describe present behaviour for one kind of reader. Evidence and history go into the pull request.
+- Commit subjects start with `feat:`, `fix:`, `perf:`, `refactor:`, `build:`, `docs:` or `test:` and say what changes for a user or operator. Commits carry no AI attribution; the pull request says it instead.
+- Until the first release, merge once the suite has passed on a verification host, without waiting for CI. A red `main` comes before new work. Delete the branch after merging.
+- The repository is public: no real host names, addresses, account names or private repository names, and no steps to exploit something just fixed.
