@@ -26,6 +26,12 @@ No upload, stream or change passes through Next.js, so its limits on bodies and 
 | `/` | The newest runs across the reader's repositories; with `?repo=org/name`, one repository's runs, searchable by branch, pull request or commit |
 | `/runs/{run}` | State, origin, why jobs failed, all jobs on one time axis, artifacts with file previews, caches; canceling and running again |
 | `/runs/{run}/logs/{attempt}` | The log of any attempt; `?seq=N&row=K` names line K of frame N |
+| `/queue` | The waiting jobs of the reader's organizations by run, each with why it waits, and whether waiting will end it |
+| `/history`, `/history/compare`, `/history/flaky`, `/history/search` | A repository's job durations by phase, two attempts side by side, its [flaky tests](flaky-tests.md), and a text search over the logs of its newest runs |
+| `/workers`, `/workers/{worker}` | Every worker the reader's organizations may use: state, load, version; for a platform administrator all of them, with isolation, limits, draining and removal |
+| `/workers/add` | One command that adds a machine, and its progress until the worker is connected |
+| `/organizations`, `/organizations/{name}` | The reader's organizations; for one: overview, repositories with their source and access, GitHub sync, members, invitations, service accounts, secrets, storage and its limits, runners for GitHub Actions, activity |
+| `/platform` | For platform administrators: organizations, applications, registration, worker pools, storage and backups, audit |
 | `/login` | Password and GitHub sign-in |
 
 A read that failed is shown as a failure with a way to try again, never as an empty list (`Loaded<T>` in `src/api/loaded.ts`; `Load` in `src/ui/load.tsx` cannot render a value without its failure).
@@ -38,15 +44,24 @@ A read that failed is shown as a failure with a way to try again, never as an em
 
 The browser holds one contiguous window of the log, at most 100,000 lines or 16 Mi characters, and draws only the rows on screen. It grows at the end the reader approaches and gives up lines at the other. Line numbers are known when the window reaches back to the first line; after a jump into the middle they are not, and the row links still name each line exactly.
 
+### Changes
+
+A page is rendered on the server; a form or a button on it sends its change straight to the controller (`useChange` in `src/ui/use-change.ts`) and has the page read again. A refusal stands at the field it is about, or in the form or dialog it came from, and what was typed stays. What cannot be undone is asked first, with what it ends.
+
+- **Proof.** When the controller answers `details.step_up`, one shared dialog (`src/ui/step-up.tsx`) asks for the [step-up](step-up.md) and the change is made once more. Pages do not decide what needs one.
+- **Reason.** A platform administrator who changes people or access of an organization they do not administer gives a reason, once per visit to it (`src/features/organization/reason.tsx`).
+- **Secrets.** A secret's value is sent and never read. A command, an invitation link or a token that the controller tells once is only in the page that asked for it: not in the address, a cookie or the browser's storage.
+- **Limits.** An empty field inherits. "No limit" is a choice of its own, stored as 0, and a typed 0 is refused ([retention](retention.md)).
+
 ### Pages not yet moved to this interface
 
-The previous interface had pages for the following. Until they return, use the command line or the [API](api.md): account and two-factor settings, [step-up](step-up.md), registration, email verification, password reset, invitations, organization settings and administration, queue, workers, publication state, history and [flaky tests](flaky-tests.md), platform administration and the [GitHub App](github-app.md) setup.
+The previous interface had pages for the following. Until they return, use the command line or the [API](api.md): account and two-factor settings, registration, email verification, password reset, accepting an invitation and the [GitHub App](github-app.md) setup.
 
-What the controller asks of the pages that will bring them back: confirming an email address, or asking for a new link, takes the account's password unless its own session is open; granting or inviting an administrator, and approving `tenant:admin` or `platform:admin` on the consent page, takes a fresh [step-up](step-up.md); lists page with `after`, `limit` and `next`; removing a member takes an optional `reason`; deleting a secret destroys its value.
+What the controller asks of the pages that will bring them back: confirming an email address, or asking for a new link, takes the account's password unless its own session is open; approving `tenant:admin` or `platform:admin` on the consent page takes a fresh [step-up](step-up.md).
 
 #### Worker enrollment
 
-By command line: [worker enrollment](worker-enrollment.md).
+`/workers/add`, or by command line: [worker enrollment](worker-enrollment.md). Only a platform administrator can add a worker, after a fresh step-up.
 
 #### First-run setup
 
@@ -106,7 +121,7 @@ There is no component library, state library, fetch wrapper or icon set.
 | `pnpm -C web typecheck`, `test:unit` | Types; formats, timeline, log window, colour contrast, path split |
 | `go -C web test ./internal/...` | The aggregates against a fake controller |
 | `pnpm -C web build && pnpm -C web test:browser` | Flows in Chromium against the fake controller in `web/test/fake` |
-| `pnpm -C web budget` | Client script per page; the limit is 178,823 bytes gzip |
+| `pnpm -C web budget` | Client script of every page; the limit for each is 178,823 bytes gzip |
 | `cargo test -p sentinel-api --test web_browser -- --ignored` | The built interface against a real controller, and every response it reads against `src/api/types.ts` |
 
 `node web/test/serve.ts` serves the built interface with the fake controller for a look around, and `node web/test/shots.ts <directory>` takes pictures of every page.
@@ -114,5 +129,8 @@ There is no component library, state library, fetch wrapper or icon set.
 ## Known limits
 
 - The feed reads at most 40 repositories and says how many it left out. A feed endpoint in the controller would remove that.
+- The queue names runs, not jobs: the controller's queue does not carry job names.
+- The access a member has to a repository can be replaced but not shown: the controller has no read for it.
+- A worker that none of a platform administrator's own organizations may use shows no jobs, labels or drain state, for the same reason.
 - A run shows no commit subject or author: the controller does not record them.
 - Line numbers are unknown after a jump into the middle of a log.
