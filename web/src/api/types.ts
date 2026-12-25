@@ -82,21 +82,31 @@ export type JobState =
   | "finalizing"
   | Outcome;
 
-/** One row of a repository's run list. */
+/** A repository by the names people know it by. */
+export interface Place {
+  tenant: string;
+  name: string;
+}
+
+/** One row of a run list. */
 export interface RunSummary {
   id: RunId;
+  repository: Place;
   sha: string;
+  ref: string | null;
+  pr: number | null;
+  /** What the change calls itself and who made it, where the trigger said so. Anybody may have written them. */
+  subject: string | null;
+  author: string | null;
   created_ms: number;
   state: RunState;
   trigger: string | null;
-  ref: string | null;
-  pr: number | null;
 }
 
 export interface RunPage {
   runs: RunSummary[];
-  /** Pass back as `before` for the next older page. */
-  next: RunId | null;
+  /** Pass back as `after` for the next older page. */
+  next: string | null;
 }
 
 export interface JobTimes {
@@ -126,9 +136,15 @@ export interface Job {
 
 export interface Run {
   id: RunId;
+  /** The ids; `repository` has the names. */
   tenant: string;
   repo: string;
+  repository: Place;
   sha: string;
+  ref: string | null;
+  pr: number | null;
+  subject: string | null;
+  author: string | null;
   created_ms: number;
   cancel_requested: boolean;
   state: RunState;
@@ -139,12 +155,16 @@ export interface Run {
   jobs: Job[];
 }
 
-/** A run with the version a later wait resumes from. */
-export interface RunSnapshot {
+/** A state of a run, with the version that updates go on from. */
+export interface RunEvent {
   version: string;
-  changed: boolean;
   finished: boolean;
   run: Run;
+}
+
+/** The same as a plain read answers it. */
+export interface RunSnapshot extends RunEvent {
+  changed: boolean;
 }
 
 /** The compiled pipeline (`sentinel.explain/1`), of which these are the parts the interface shows. */
@@ -163,14 +183,12 @@ export interface Pipeline {
 
 export interface Artifact {
   id: string;
-  origin: string;
-  run: RunId | null;
+  /** Stored by a job, or attached to the run by somebody. */
+  origin: "job" | "run";
+  run: RunId;
   job: JobId | null;
   job_name: string | null;
   attempt: AttemptId | null;
-  repo: string | null;
-  github_run: number | null;
-  github_job: string | null;
   name: string;
   state: string;
   manifest_version: number | null;
@@ -300,6 +318,8 @@ export interface LogFrame {
 
 export interface LogPage {
   attempt: AttemptId;
+  /** The line of the whole log, from 1, on which the first frame starts; null without frames. */
+  first_line: number | null;
   frames: LogFrame[];
   /** The log has its end marker: nothing will be added. */
   complete: boolean;
@@ -312,6 +332,27 @@ export interface LogPage {
   seek?: { line?: number; at_ms?: number; after: number; found?: boolean; exact?: boolean; until?: number | null; complete: boolean } | null;
   /** Set once retention removed the log. */
   expired_ms?: number;
+}
+
+/** What the log stream sends: several frames at a time. */
+export interface FramesEvent {
+  first_line: number;
+  frames: LogFrame[];
+  /** Frames never stored that these pass over. */
+  gaps: [number, number][];
+}
+
+/** What it ends with. */
+export interface CompleteEvent {
+  attempt: AttemptId;
+  /** Every range that was never stored. */
+  gaps: [number, number][];
+  expired_ms?: number;
+}
+
+/** What both streams say about themselves. */
+export interface StatusEvent {
+  state: "live" | "waiting" | "overdue" | "stopping";
 }
 
 export interface LogMatches {

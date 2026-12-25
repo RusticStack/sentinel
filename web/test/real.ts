@@ -25,6 +25,9 @@ const config: Config = JSON.parse(await readFile(process.argv[2]!, "utf8"));
 const { origin, run } = config;
 const web = path.join(import.meta.dirname, "..");
 
+/** The type of each stream event's data. */
+const EVENTS: Record<string, string> = { status: "StatusEvent", run: "RunEvent", finished: "RunEvent", frames: "FramesEvent", complete: "CompleteEvent" };
+
 const browser = await chromium.launch();
 const context = await browser.newContext({ baseURL: origin });
 const page = await context.newPage();
@@ -66,6 +69,25 @@ try {
     const before = await last.textContent();
     await expect(last).not.toHaveText(before!);
   });
+  await step("a log that was let go of goes on where it stopped", async () => {
+    const turn = (state: string) =>
+      page.evaluate((state) => {
+        Object.defineProperty(document, "visibilityState", { value: state, configurable: true });
+        document.dispatchEvent(new Event("visibilitychange"));
+      }, state);
+    const again = page.waitForRequest((request) => request.url().endsWith("/logs/stream"), { timeout: 30_000 });
+    await turn("hidden");
+    await page.waitForTimeout(6000);
+    const newest = async () => Number((await page.locator(".log-row .log-text").allTextContents()).map((text) => text.match(/^live line (\d+)$/)?.[1] ?? 0).sort((a, b) => Number(a) - Number(b)).at(-1));
+    const before = await newest();
+    await page.waitForTimeout(1000);
+    expect(await newest()).toBe(before);
+    await turn("visible");
+    expect(Number((await (await again).allHeaders())["last-event-id"])).toBeGreaterThan(0);
+    await expect.poll(newest).toBeGreaterThan(before);
+    const held = (await page.locator(".log-row .log-text").allTextContents()).flatMap((text) => text.match(/^live line (\d+)$/)?.[1] ?? []).map(Number).sort((a, b) => a - b);
+    expect(held.every((number, i) => !i || number === held[i - 1]! + 1)).toBe(true);
+  });
   await step("a gap is marked", async () => {
     await page.goto(`/runs/${run}/logs/${config.failed_attempt}`);
     await page.getByRole("button", { name: "First line" }).click();
@@ -92,6 +114,74 @@ try {
     await page.getByRole("button", { name: "Run again beta" }).click();
     await expect(page.getByText("beta is running again.")).toBeVisible();
     await expect(page.getByRole("button", { name: "Cancel beta" })).toBeVisible();
+  });
+  await step("the pages for working and administering open", async () => {
+    for (const [address, heading] of [
+      ["/queue", "Queue"],
+      ["/workers", "Workers"],
+      ["/history?repo=acme/app", "Job durations"],
+      ["/history/flaky?repo=acme/app", "Flaky tests"],
+      ["/history/search?repo=acme/app&q=line", "Log search"],
+      ...["members", "invitations", "repositories", "repositories/app", "secrets", "secrets?repo=app", "service-accounts", "storage", "runner", "sync", "activity"].map((section) => [`/organizations/acme/${section}`, "acme"]),
+      ...["", "/applications", "/registration", "/pools", "/storage", "/audit"].map((section) => [`/platform${section}`, "Platform"]),
+    ] as [string, string][]) {
+      await page.goto(address);
+      await expect(page.getByRole("heading", { name: heading, level: 1 })).toBeVisible();
+      await expect(page.getByRole("status").filter({ hasText: /^Reading/ })).toHaveCount(0);
+      await expect(page.getByText(/Could not read/)).toHaveCount(0);
+    }
+  });
+  await step("a change asks for a proof and is made", async () => {
+    await page.goto("/platform/registration");
+    await page.getByRole("radio", { name: "Nobody new" }).check();
+    await page.getByRole("button", { name: "Save policy" }).click();
+    const proof = page.getByRole("dialog", { name: "Confirm that it is you" });
+    await proof.getByLabel("Your password").fill(config.password);
+    await proof.getByRole("button", { name: "Confirm" }).click();
+    await expect(page.getByText("The policy is saved.")).toBeVisible();
+  });
+  await step("a machine's command is given out, followed and withdrawn", async () => {
+    await page.goto("/workers/add");
+    await page.getByLabel("Name").fill("build-9");
+    const [answer] = await Promise.all([
+      page.waitForResponse((response) => response.request().method() === "POST" && response.url().endsWith("/admin/worker-enrollments")),
+      page.getByRole("button", { name: "Create the command" }).click(),
+    ]);
+    expect(answer.status()).toBe(201);
+    const issued = (await answer.json()) as { id: string };
+    await expect(page.getByRole("region", { name: "Command that adds the worker" })).toContainText("--name build-9");
+    await expect(page.getByText("Waiting for you to run the command")).toBeVisible();
+    await judge([
+      ["administration", "IssuedEnrollment", issued],
+      ["administration", "EnrollmentDetail", await json(`/api/v1/admin/worker-enrollments/${issued.id}`)],
+      ["administration", "Enrollments", await json("/api/v1/admin/worker-enrollments")],
+    ]);
+    await page.getByRole("button", { name: /^Withdraw/ }).click();
+    await expect(page.getByText("The command was withdrawn. No machine was added.")).toBeVisible();
+  });
+  await step("a secret is set, connected and deleted", async () => {
+    await page.goto("/organizations/acme/secrets?repo=app");
+    await page.getByLabel("Name", { exact: true }).fill("WEB_TEST");
+    await page.getByLabel("Value", { exact: true }).fill("not a real secret");
+    await page.getByRole("button", { name: "Set secret" }).click();
+    await expect(page.getByText("WEB_TEST is set.")).toBeVisible();
+    await page.getByLabel("Secret", { exact: true }).selectOption("WEB_TEST");
+    await page.getByRole("button", { name: "Connect", exact: true }).click();
+    await expect(page.getByText("WEB_TEST is connected.")).toBeVisible();
+    await page.getByRole("button", { name: "Delete WEB_TEST" }).click();
+    await page.getByRole("dialog").getByRole("button", { name: "Delete secret" }).click();
+    await expect(page.getByText("Deleted. Its value is destroyed.")).toBeVisible();
+  });
+  await step("a repository's limits are set and taken back", async () => {
+    await page.goto("/organizations/acme/storage?edit=app");
+    await page.getByLabel("Keep logs, days").fill("0.5");
+    await page.getByRole("button", { name: "Save limits" }).click();
+    await expect(page.getByText("The limits of app are saved.")).toBeVisible();
+    await page.reload();
+    await expect(page.getByLabel("Keep logs, days")).toHaveValue("0.5");
+    await page.getByLabel("Keep logs, days").fill("");
+    await page.getByRole("button", { name: "Save limits" }).click();
+    await expect(page.getByText("The limits of app are saved.")).toBeVisible();
   });
   await step("a password change is refused for what it is, and a new address waits for its link", async () => {
     await page.goto("/account");
@@ -183,6 +273,7 @@ async function contract() {
     ["SetupStatus", "/setup"],
     ["GithubApp", "/github/app"],
     ["Repositories", "/tenants/acme/repos"],
+    ["RunPage", "/runs?limit=2"],
     ["RunPage", "/tenants/acme/repos/app/runs?limit=2"],
     ["Run", `/runs/${run}`],
     ["RunSnapshot", `/runs/${run}/wait`],
@@ -198,22 +289,79 @@ async function contract() {
     ["LogPage", `/attempts/${config.failed_attempt}/logs?line=9007199254740991&limit=1`],
     ["LogMatches", `/attempts/${config.failed_attempt}/logs/search?q=TestNoise1&limit=2`],
   ];
-  const literals = await Promise.all(reads.map(async ([type, at]) => `// ${at}\n(${JSON.stringify(await json(`/api/v1${at}`), null, 1)}) satisfies ${type};`));
-  const details = await json(`/aggregate/run/${run}`);
-  const feed = await json("/aggregate/feed");
-  const source = [
-    `import type { ${[...new Set(reads.map(([type]) => type))].join(", ")} } from "../../src/api/types.ts";`,
-    'import type { Feed, RunDetails } from "../../src/api/aggregate.ts";',
-    ...literals,
-    `(${JSON.stringify(details, null, 1)}) satisfies RunDetails;`,
-    `(${JSON.stringify(feed, null, 1)}) satisfies Feed;`,
-  ].join("\n");
+  // The shapes of `work.ts` and `administration.ts`.
+  const repo = "/tenants/acme/repos/app";
+  const work: [type: string, path: string][] = [
+    ["Queue", "/queue?tenant=acme"],
+    ["Workers", "/workers?tenant=acme"],
+    ["Sync", "/tenants/acme/sync"],
+    ["Durations", `${repo}/durations?runs=25`],
+    ["Durations", `${repo}/durations?runs=25&job=beta`],
+    ["Comparison", `${repo}/compare?base=${config.failed_attempt}&head=${config.failed_attempt}`],
+    ["FlakyTests", `${repo}/flakes?days=14`],
+    ["RepositoryMatches", `${repo}/logs/search?q=line&limit=2`],
+  ];
+  const administration: [type: string, path: string][] = [
+    ["Organization", "/tenants/acme/settings"],
+    ["Members", "/tenants/acme/members"],
+    ["Invitations", "/tenants/acme/invitations"],
+    ["Source", `${repo}/source`],
+    ["Secrets", "/tenants/acme/secrets"],
+    ["SecretBindings", "/tenants/acme/secret-bindings?repo=app"],
+    ["Storage", "/tenants/acme/storage"],
+    ["RunnerMode", "/tenants/acme/runner-mode"],
+    ["OrganizationAudit", "/tenants/acme/audit"],
+    ["PlatformTenants", "/admin/tenants"],
+    ["Applications", "/admin/registrations"],
+    ["AdmissionPolicy", "/admin/policy"],
+    ["Pools", "/admin/pools"],
+    ["Hosts", "/admin/workers"],
+    ["WorkerSetup", "/admin/worker-setup"],
+    ["Enrollments", "/admin/worker-enrollments"],
+    ["PlatformStorage", "/admin/storage"],
+    ["Backups", "/admin/backups"],
+    ["PlatformAudit", "/admin/audit?limit=5"],
+  ];
+  const read = (module: string, list: [string, string][]) => Promise.all(list.map(async ([type, at]): Promise<Answer> => [module, type, await json(`/api/v1${at}`)]));
+  const told = [
+    ...(await events(`/runs/${run}/events`, "run")),
+    ...(await events(`/runs/${config.bulk}/events`, "finished")),
+    ...(await events(`/attempts/${config.failed_attempt}/logs/stream`, "complete")),
+  ];
+  await judge([
+    ...(await read("types", reads)),
+    ...(await read("work", work)),
+    ...(await read("administration", administration)),
+    ["aggregate", "RunDetails", await json(`/aggregate/run/${run}`)],
+    ...told.map(([name, data]): Answer => ["types", EVENTS[name]!, JSON.parse(data)]),
+  ]);
+}
+
+type Answer = [module: string, type: string, value: unknown];
+
+async function judge(answers: Answer[]) {
+  const source = answers.map(([module, type, value]) => `(${JSON.stringify(value, null, 1)}) satisfies import("../../src/api/${module}.ts").${type};`).join("\n");
   const into = path.join(web, ".next/contract");
   await mkdir(into, { recursive: true });
-  await writeFile(path.join(into, "responses.ts"), source);
+  await writeFile(path.join(into, "responses.ts"), `export {};\n${source}\n`);
   await writeFile(path.join(into, "tsconfig.json"), JSON.stringify({ extends: "../../tsconfig.json", include: ["responses.ts"], exclude: [], compilerOptions: { incremental: false, plugins: [] } }));
   const checked = spawnSync(process.execPath, [path.join(web, "node_modules/typescript/bin/tsc"), "-p", into], { encoding: "utf8" });
   if (checked.status !== 0) throw new Error(`a response does not match its type:\n${checked.stdout}${checked.stderr}`);
+}
+
+/** The first events of a stream, up to one called `last`. */
+async function events(at: string, last: string): Promise<[name: string, data: string][]> {
+  const cookie = (await context.cookies()).map(({ name, value }) => `${name}=${value}`).join("; ");
+  const response = await fetch(`${origin}/api/v1${at}`, { headers: { cookie }, signal: AbortSignal.timeout(20_000) });
+  if (response.headers.get("content-type") !== "text/event-stream") throw new Error(`${at}: status ${response.status}`);
+  let text = "";
+  for await (const piece of response.body!.pipeThrough(new TextDecoderStream())) {
+    text += piece;
+    const found = [...text.matchAll(/event: (.+)\n(?:id: .+\n)?data: (.+)\n\n/g)].map(([, name, data]): [string, string] => [name!, data!]);
+    const end = found.findIndex(([name]) => name === last);
+    if (end >= 0) return found.slice(0, end + 1);
+  }
+  throw new Error(`${at}: no ${last} event came`);
 }
 
 async function json(at: string): Promise<unknown> {

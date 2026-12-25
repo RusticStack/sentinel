@@ -11,6 +11,7 @@ import { Toaster } from "@/ui/toast";
 
 export default async function AppLayout({ children }: { children: ReactNode }) {
   const [current, jar] = await Promise.all([session().then(required), cookies()]);
+  const admin = current.ok && current.value.me.super_admin;
   return (
     <>
       <a
@@ -27,13 +28,14 @@ export default async function AppLayout({ children }: { children: ReactNode }) {
             </svg>
             Sentinel
           </Link>
-          <MainNav className="hidden gap-1 md:flex" />
+          <MainNav className="hidden gap-1 md:flex" admin={admin} />
           <div className="ml-auto flex min-w-0 items-center gap-2">
-            <Shortcuts />
+            <Shortcuts admin={admin} />
             {current.ok ? (
               <Menu
                 name={current.value.me.username ?? "Account"}
                 email={current.value.me.email}
+                admin={admin}
                 github={current.value.me.super_admin || current.value.tenants.some(({ role }) => role === "admin")}
                 theme={themeOf(jar.get(THEME_COOKIE)?.value)}
               />

@@ -7,7 +7,8 @@ import type { StepOutcome } from "@/api/types";
 import { duration, shortId } from "@/lib/format";
 import { logHref, runHref } from "@/lib/routes";
 import { Button } from "@/ui/button";
-import { StateMark, stateLabel } from "@/ui/state";
+import { stateLabel } from "@/lib/states";
+import { StateMark } from "@/ui/state";
 import { useShortcut } from "@/ui/shortcuts";
 import { say, toast } from "@/ui/toast";
 import { LogSearch } from "./log-search";
@@ -47,7 +48,7 @@ export function LogPage({ run, attempt, job, state, unfinished, steps, start, se
   const stepName = useCallback((index: number) => names.current.find((step) => step.index === index)?.id ?? `Step ${index}`, []);
 
   // One view per attempt; the page is keyed by it.
-  const first = useRef({ start, unfinished });
+  const first = useRef({ start, growing: unfinished });
   useEffect(() => {
     const made = new LogView(port.current!, {
       attempt,
@@ -196,7 +197,11 @@ function StatusLine({ status, refused, unfinished }: { status: Status | null; re
           ? "This attempt has no stored log."
           : `Reading has stopped: ${refused.message}.`;
   } else if (status?.expired) text = "This log was removed because its storage time is over. The run and its results stay.";
-  else if (status && status.link !== "live") {
+  else if (status?.link === "waiting") text = "The job has not printed anything yet.";
+  else if (status?.link === "overdue") {
+    warn = true;
+    text = "The job is over, but its worker was lost before the end of the log arrived. The rest appears if the worker returns.";
+  } else if (status && status.link !== "live") {
     warn = true;
     text = status.link === "busy" ? "The controller is busy. New lines continue on their own." : "The controller does not answer. Retrying; no line will be lost or repeated.";
   } else if (status?.empty) text = "The job printed nothing.";

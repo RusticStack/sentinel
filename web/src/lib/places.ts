@@ -1,0 +1,38 @@
+/** The addresses of the pages about work, machines, history, organizations and the platform. */
+import type { Route } from "next";
+
+const address = (path: string, query: Record<string, string | null | undefined> = {}) => {
+  const search = new URLSearchParams();
+  for (const [name, value] of Object.entries(query)) if (value) search.set(name, value);
+  return (search.size ? `${path}?${search}` : path) as Route;
+};
+
+export const queueHref = (org?: string) => address("/queue", { org });
+export const workersHref = (org?: string) => address("/workers", { org });
+export const workerHref = (id: string) => address(`/workers/${id}`);
+
+type Query = Record<string, string | null | undefined>;
+export const durationsHref = (query: Query = {}) => address("/history", query);
+export const flakyHref = (query: Query = {}) => address("/history/flaky", query);
+export const searchLogsHref = (query: Query = {}) => address("/history/search", query);
+export const compareHref = (query: Query) => address("/history/compare", query);
+
+export type OrganizationSection =
+  | ""
+  | "members"
+  | "invitations"
+  | "repositories"
+  | "secrets"
+  | "service-accounts"
+  | "storage"
+  | "runner"
+  | "sync"
+  | "activity";
+export const organizationHref = (slug: string, section: OrganizationSection = "", query?: Query) =>
+  address(`/organizations/${slug}${section && `/${section}`}`, query);
+export const repositoryHref = (slug: string, name: string) => address(`/organizations/${slug}/repositories/${encodeURIComponent(name)}`);
+
+export const serviceAccountHref = (slug: string, user: string) => address(`/organizations/${slug}/service-accounts/${user}`);
+
+export type PlatformSection = "" | "applications" | "pools" | "storage" | "registration" | "audit";
+export const platformHref = (section: PlatformSection = "", query?: Query) => address(`/platform${section && `/${section}`}`, query);

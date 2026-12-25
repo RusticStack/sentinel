@@ -65,20 +65,60 @@ test("canceling asks first, reports a refusal in place and gives focus back", as
 test("an outage is said and mends itself", async ({ page, fake }) => {
   await page.goto(`/runs/${LIVE}`);
   await expect(page.getByRole("heading", { name: "Caches" })).toBeVisible();
-  await fake("break", { match: "/wait?since", status: 503, times: 3 });
-  // Ends the wait in progress, so that the next one meets the outage.
-  await fake("settle", { run: LIVE, jobs: { build: "running" } });
+  await fake("break", { match: "/events", status: 503, times: 3 });
+  await fake("cut");
   await expect(page.getByText("The controller does not answer.")).toBeVisible();
+  // What happens meanwhile is not lost.
+  await fake("settle", { run: LIVE, jobs: { test: "passed" } });
   await expect(page.getByText("The controller does not answer.")).toHaveCount(0, { timeout: 15_000 });
-  await fake("settle", { run: LIVE, jobs: { test: "passed", build: "passed" }, state: "passed" });
+  await expect(page.getByText("Waiting for other jobs: build")).toBeVisible();
+  await fake("settle", { run: LIVE, jobs: { build: "passed" }, state: "passed" });
   await expect(page.getByRole("heading", { level: 1 })).toContainText("Passed after");
+});
+
+test("a controller that restarts is followed again without a word", async ({ page, fake }) => {
+  await page.goto(`/runs/${LIVE}`);
+  await expect(page.getByRole("heading", { name: "Caches" })).toBeVisible();
+  const opened = async () => (await fake("seen")).filter((each: string) => each.includes("/events")).length;
+  await expect.poll(opened).toBe(1);
+  await fake("stop");
+  await expect.poll(opened).toBe(2);
+  await expect(page.getByText("The controller does not answer.")).toHaveCount(0);
+  await fake("settle", { run: LIVE, jobs: { test: "passed" } });
+  await expect(page.getByText("Waiting for other jobs: build")).toBeVisible();
+});
+
+test("access that is taken away ends the updates for good", async ({ page, fake }) => {
+  await page.goto(`/runs/${LIVE}`);
+  const opened = async () => (await fake("seen")).filter((each: string) => each.includes("/events")).length;
+  await expect.poll(opened).toBe(1);
+  await fake("revoke");
+  await expect(page.getByText("Updates have stopped")).toBeVisible();
+  await page.waitForTimeout(1500);
+  expect(await opened()).toBe(1);
+});
+
+test("a run in every state can be opened, and says where it came from", async ({ page }) => {
+  for (const [n, title] of [
+    [4, /Waiting/],
+    [5, /Infrastructure/i],
+    [6, /Passed after/],
+    [7, /Canceled/],
+    [8, /Timed out/],
+    [10, /Skipped/],
+  ] as const) {
+    await page.goto(`/runs/${runId(n)}`);
+    await expect(page.getByRole("heading", { level: 1 })).toContainText(title);
+  }
+  await expect(page.getByRole("link", { name: "acme/storefront-web" })).toBeVisible();
+  await expect(page.getByText("Describe the release process")).toBeVisible();
+  await expect(page.getByText("mina-h")).toBeVisible();
 });
 
 test("an ended session stops the updates and says so", async ({ page, fake }) => {
   await page.goto(`/runs/${LIVE}`);
   await expect(page.getByRole("heading", { name: "Caches" })).toBeVisible();
   await fake("session", { signedIn: false });
-  await fake("settle", { run: LIVE, jobs: { build: "running" } });
   await expect(page.getByText("your session has ended")).toBeVisible();
 });
 
@@ -88,7 +128,6 @@ test("details that could not be read are a failure, not an empty run", async ({ 
   const problem = page.getByText("Could not read the artifacts.");
   await expect(problem).toBeVisible();
   await expect(page.getByText("This run stored no artifacts.")).toHaveCount(0);
-  await expect(page.getByText("Could not be read", { exact: true })).toBeVisible();
   await page.getByRole("button", { name: "Try again" }).click();
   await expect(page.getByRole("heading", { name: "test-report" })).toBeVisible();
   await expect(page.getByRole("link", { name: "acme/app" })).toBeVisible();

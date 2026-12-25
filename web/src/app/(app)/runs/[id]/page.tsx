@@ -6,7 +6,7 @@ import type { RunSnapshot } from "@/api/types";
 import { RunView } from "@/features/runs/run-view";
 import { read, readAggregate, required } from "@/server/controller";
 import { Problem } from "@/ui/load";
-import { stateLabel } from "@/ui/state";
+import { stateLabel } from "@/lib/states";
 import { shortId } from "@/lib/format";
 
 /** Without `since` the controller answers at once, and with the version the browser goes on from. */

@@ -5,15 +5,15 @@ import { usePathname } from "next/navigation";
 import { useRef, useState } from "react";
 import { explain, post } from "@/api/browser";
 import { Button } from "./button";
-import { NAV } from "./nav";
+import { placesFor } from "./nav";
 import { THEME_COOKIE, type Theme } from "./theme";
 import { toast } from "./toast";
 
-export function MainNav({ className, onGo }: { className: string; onGo?: () => void }) {
+export function MainNav({ className, admin, onGo }: { className: string; admin: boolean; onGo?: () => void }) {
   const path = usePathname();
   return (
     <nav aria-label="Main" className={className}>
-      {NAV.map(({ label, href, covers }) => (
+      {placesFor(admin).map(({ label, href, covers }) => (
         <Link
           key={href}
           href={href}
@@ -29,7 +29,7 @@ export function MainNav({ className, onGo }: { className: string; onGo?: () => v
 }
 
 /** The account, the theme and, on a narrow screen, the navigation. */
-export function Menu({ name, email, github, theme }: { name: string; email: string | null; /** May set up or install the GitHub App. */ github: boolean; theme: Theme }) {
+export function Menu({ name, email, admin, github, theme }: { name: string; email: string | null; admin: boolean; /** May set up or install the GitHub App. */ github: boolean; theme: Theme }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const [leaving, setLeaving] = useState(false);
   const close = () => dialog.current?.close();
@@ -76,7 +76,7 @@ export function Menu({ name, email, github, theme }: { name: string; email: stri
             </p>
             <Button onClick={close}>Close</Button>
           </div>
-          <MainNav className="md:hidden" onGo={close} />
+          <MainNav className="md:hidden" admin={admin} onGo={close} />
           <ul className="-mx-3">
             <MenuLink href="/account" onGo={close}>
               Account

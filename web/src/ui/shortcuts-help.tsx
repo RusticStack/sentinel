@@ -1,22 +1,24 @@
 import { useEffect, useRef } from "react";
 import { Button } from "./button";
-import { NAV } from "./nav";
+import { placesFor } from "./nav";
 
 export default function ShortcutsHelp({
   keys,
+  admin,
   on,
   onChange,
   onClose,
 }: {
   /** The keys of the page underneath, with what they do. */
   keys: [string, string][];
+  admin: boolean;
   on: boolean;
   onChange: (on: boolean) => void;
   onClose: () => void;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
   useEffect(() => dialog.current?.showModal(), []);
-  const all = [...NAV.map(({ key, label }) => [`g ${key}`, `Go to ${label.toLowerCase()}`]), ...keys, ["?", "Show this list"]] as [string, string][];
+  const all = [...placesFor(admin).map(({ key, label }) => [`g ${key}`, `Go to ${label.toLowerCase()}`]), ...keys, ["?", "Show this list"]] as [string, string][];
   return (
     <dialog
       ref={dialog}
