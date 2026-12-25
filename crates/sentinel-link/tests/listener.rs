@@ -379,19 +379,29 @@ fn unknown_and_revoked_certificates_are_refused_in_the_handshake_with_their_own_
 }
 
 #[test]
-fn an_enrolled_certificate_is_refused_without_the_post_quantum_key_exchange() {
+fn an_enrolled_certificate_gets_no_session_without_the_post_quantum_key_exchange() {
     let d = deployment();
     let worker = d.enrolled("worker");
+    let handshake = |config: ClientConfig| {
+        let mut conn = ClientConnection::new(Arc::new(config), d.knock()).unwrap();
+        let mut socket = TcpStream::connect(d.controller.local_addr()).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        while conn.is_handshaking() && conn.complete_io(&mut socket).is_ok() {}
+        conn.negotiated_key_exchange_group()
+            .map(|group| group.name())
+    };
     let classical = vec![
         aws_lc_rs::kx_group::X25519,
         aws_lc_rs::kx_group::SECP256R1,
         aws_lc_rs::kx_group::SECP384R1,
     ];
+    assert_eq!(handshake(offering(Some(&worker), classical)), None);
     assert_eq!(
-        verdict(&d, offering(Some(&worker), classical)),
-        rustls::Error::AlertReceived(AlertDescription::HandshakeFailure)
+        handshake(scanner(Some(&worker))),
+        Some(rustls::NamedGroup::X25519MLKEM768)
     );
-    d.connect(&worker).expect("a worker offers it");
 }
 
 #[derive(Debug, Default)]
