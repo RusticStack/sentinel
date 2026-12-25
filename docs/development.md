@@ -36,7 +36,7 @@ On a KVM verification host the same job suites (`end_to_end`, `slice`, `k09`, `s
 
 The log path's crash-consistency checks (`tests/crash_consistency.rs`, [logs](logs.md#bounds)) are `#[ignore]`d too. With `--ignored`, `SENTINEL_CRASH_TESTS=1` runs the POSIX-strict crash model; it needs `strace` and nothing else (about a minute in a debug build, with scratch in `/dev/shm`). `SENTINEL_POWER_LOSS_TESTS=1` runs the power cuts on ext4 and XFS; it needs root, the `dm-flakey` target (`modprobe dm-flakey`), `losetup`, `dmsetup`, `mkfs.ext4` and `mkfs.xfs`, and takes a few minutes: `sudo env SENTINEL_POWER_LOSS_TESTS=1 cargo test -p sentinel-worker --test crash_consistency -- --ignored power_cut_on_dm_flakey --nocapture`.
 
-The benchmark runner records runtime/kernel/filesystem/cgroup details automatically; see [Benchmarking](benchmarking.md) for the baseline. Podman is a worker execution prerequisite, not a dependency for the controller lifecycle or portable CLI.
+Podman is a worker execution prerequisite, not a dependency for the controller lifecycle or portable CLI.
 
 ## Daily checks
 
@@ -61,7 +61,7 @@ cargo test-linux
 cargo release-linux
 ```
 
-`cargo run -p sentinel -- pipeline validate <file>` and `pipeline explain <file> [--json]` check a `.sentinel.yml` offline on any platform (see [pipeline schema](pipeline-schema.md#bindings-and-offline-validation)). `cargo bench-noop --help` runs the benchmark runner in release mode; see [Benchmarking](benchmarking.md). `cargo probe --help` runs the feasibility probes; see [feasibility probes](feasibility-probes.md).
+`cargo run -p sentinel -- pipeline validate <file>` and `pipeline explain <file> [--json]` check a `.sentinel.yml` offline on any platform (see [pipeline schema](pipeline-schema.md#bindings-and-offline-validation)).
 
 After renaming a heading or moving a file under `docs/`, run `scripts/check-doc-links.sh` (no build needed): it fails on any Markdown link to a missing file or heading anchor in `README.md`, `CLAUDE.md`, `plan.md`, `TODO.md` and `docs/*.md`. Name headings for what they describe, not for the tracker item that introduced them; anchors are public.
 
@@ -160,13 +160,11 @@ Use an unprivileged test account with subuid/subgid allocation, systemd user lin
 
 Run from a disposable checkout on the verification host. Do not use a production checkout or alter production data and services. On a shared host, run under `nice -n 19 ionice -c3`, limit `CARGO_BUILD_JOBS`, check `/proc/pressure/cpu` first and postpone the run when the host is busy. Fault injection must stay inside Sentinel's own processes, network namespaces and loop devices. Stop test processes by PID, never by a command-line pattern.
 
-Benchmarks run only on the host class pinned by their contract. Set `SENTINEL_BENCH_HOST_LABEL` and, when an account label is needed, `SENTINEL_BENCH_USER_LABEL` to stable anonymized values for public records; the harnesses do not capture machine or account names. Record load and CPU pressure with every sample, and never combine measurements from different hosts into one series. A contended host is not a baseline.
+How to measure, and what has been measured, is in [performance](performance.md). Set `SENTINEL_BENCH_HOST_LABEL` to a stable anonymized value for public records; the harnesses do not capture machine or account names. Record load and CPU pressure with every sample, and never combine measurements from different hosts into one series. A contended host is not a baseline.
 
 The `test-*` aliases use cargo-nextest with `--no-fail-fast`, running every test of every binary in parallel and in separate processes. The workspace has no doctests. `tests/browser.rs` supplies its own libtest-compatible entry point for nextest discovery and filtering. The `sentinel-link` fleet binaries are the exception: they drive real controller and worker sessions and several of them assert on placement order and throughput, which a shared CPU distorts, so `.config/nextest.toml` runs `fleet` and `fleet_sessions` one test at a time.
 
-`bench/q10-fleet-stress.sh` repeats just those two binaries and records every run, with the assertion of every test that failed, to `bench/q10-fleet-stress.jsonl`: `SENTINEL_SRC=/checkout SENTINEL_BENCH_HOST_LABEL=<label> SPIN=2 ITER=20 bench/q10-fleet-stress.sh` runs twenty of them beside two busy loops, which deschedules the session threads the way a machine running another suite does, and stamps the build and host of each run. A change to placement, admission or the wake path is stress-run this way before it is called fixed; a clean run under that load is the evidence, not a clean run on an idle host.
-
-`bench/smoke.sh [--quick]` runs the benchmark harnesses once at tiny parameters (every Python unit test under `bench/`, the Q13 self-test, and `bench/micro-run.sh --smoke` for each contract whose binary is built) and counts passes, pending runs and missing binaries apart; it belongs on the Linux verification host, like every other test ([benchmarking](benchmarking.md#harness-smoke)).
+The benchmark harnesses' own tests need only Python: `python3 -m unittest discover -s bench -p 'test_*.py'`.
 
 The Wave 1 verification gate is scripted: [`scripts/verify/wave1.sh`](../scripts/verify/wave1.sh) runs each host's share of it under these rules and leaves a record ([the Wave 1 gate](wave1-gate.md)).
 
@@ -189,4 +187,4 @@ The repository ignores:
 
 Sentinel does not load dotenv files. Keep actual credentials in an OS credential store or protected files outside the checkout; `.local/` is ignored, not encrypted. Current TOML examples contain only paths. Commit sanitized examples and the lockfile, not generated state or tokens. Use `git status --short` and `git diff --cached --check` before committing; review the staged content as well.
 
-Command verification is recorded in [TODO.md](../TODO.md). See [runtime foundations](runtime-foundation.md) for tracing, IDs, the timing contract and bounded work lanes, [Benchmarking](benchmarking.md) for the no-op runner and its baseline, and the [CI baseline](ci-baseline.md) and [feasibility probes](feasibility-probes.md) for the measured reference.
+Command verification is recorded in [TODO.md](../TODO.md). See [runtime foundations](runtime-foundation.md) for tracing, IDs, the timing contract and bounded work lanes.

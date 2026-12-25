@@ -114,18 +114,6 @@ To get it:
 
 Read the bundle before sending it: worker names are whatever the operator chose.
 
-## Idle footprint
-
-`bench/r06-idle.sh` starts a controller and one enrolled worker from scratch and lets them settle for a minute. It then measures, over ten idle minutes, each process's resident memory (sampled every 10 s) and the CPU time it and its reaped children used. Last, one scrape of each endpoint confirms both are live. The worker runs as an account with rootless Podman, so its executor, availability sweeps and heartbeats are all running. Results are in `bench/r06-idle.jsonl`:
-
-| Process | Resident memory (max over the window) | CPU (share of one core) | Target |
-|---|---|---|---|
-| Controller | 23.3 MiB | 0.45 % | < 150 MiB |
-| Worker (executor ready) | 13.9 MiB | 0.02 % | < 75 MiB |
-| Both | 37.2 MiB | 0.47 % | < 1 % of a core |
-
-The current-tree record is the stamped second line of `bench/r06-idle.jsonl`, measured on 2026-12-07 on `reference-host` (AMD EPYC 9645, 12 vCPU, kernel 7.0), release build at `1175f2d`, 600.8 s window. The stamp's dirty bit is true because the harness wrote its record into the tracked output file in the measurement checkout; the measured binary was built before that output existed. At the end, `/ready` answered ready with nothing degraded, and each process's metrics showed the other connected. The first line is the unstamped 2026-09-28 development measurement kept as history.
-
 ## Verification
 
 `crates/sentinel-api/tests/web.rs` (`metrics_readiness_and_the_diagnostic_bundle`) covers the following:

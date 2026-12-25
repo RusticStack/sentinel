@@ -23,7 +23,7 @@ built in Rust for teams that want control of their hardware and their data.
 
 Sentinel is a purpose-built CI engine, not a dashboard around another runner. It combines the controller, worker protocol, pipeline compiler, cache and log storage in one auditable system, with performance measured against real CI workloads on the same hardware.
 
-The primary target is **trigger-to-required-check p95 in at most half of Blacksmith's time for the same checks and conditions**. The independent absolute target remains **sub-minute warm pull-request checks on hardware where the equivalent CI previously took five minutes or more**. Both are unmet targets, not published results: current pilot records have no qualifying five-minute baseline and no Blacksmith comparison. Measurements and their exact conditions live in the [benchmark records](bench/) and [benchmark contracts](docs/benchmark-contracts.md).
+A release has to meet four gates on hardware the project owns: at most **4 seconds of engine overhead** at p95 on top of a job's own steps, at most **0.75x the time of a self-hosted GitHub Actions runner** on the same host for the same fresh tests, **no wrong verdict in 500 jobs** while workers, controller and links fail, and **a first green run within 30 minutes** of a fresh install. What has been measured, and what has not, is in [performance](docs/performance.md).
 
 ## What you get
 
@@ -115,8 +115,7 @@ Then follow [operator first run](docs/development.md#operator-first-run) to crea
 | Logs, artifacts, caches, recovery and retention | Implemented; durability and cache rework open |
 | Web interface, CLI, MCP and GitHub Checks | Implemented; current verification open |
 | UI worker enrollment, host caps and host priority | Enrollment API, install script, authorized Tailcat node keys and authoritative ceilings/priority (API and CLI) built ([worker bootstrap](docs/worker-bootstrap.md)); web page, priority-aware placement and Q13 open |
-| Same-hardware optimization and pilot measurements | Revision-4 records exist; B08 unmet |
-| 2× Blacksmith comparison | B11 blocked by benchmark access |
+| Release gates on owned hosts | Not met yet; current numbers in [performance](docs/performance.md) |
 | Firecracker microVMs for Linux jobs | Implemented; networking, snapshots and verification open |
 | GitHub Actions runner mode and Windows jobs | Planned after v0.1 unless separately promoted |
 
@@ -130,7 +129,7 @@ Start with the task you want to accomplish:
 - **Write pipelines:** [schema](docs/pipeline-schema.md), [schedules](docs/schedules.md), [cache recipes](docs/recipes.md) and [examples](examples/).
 - **Understand the system:** [architecture and product plan](plan.md), [runtime foundations](docs/runtime-foundation.md), [storage](docs/storage.md), [executor](docs/executor.md) and [worker link](docs/worker-link.md).
 - **Integrate:** [HTTP API](docs/api.md), [MCP](docs/mcp.md), [sources and intake](docs/intake.md) and [compatibility policy](docs/compatibility.md).
-- **Evaluate performance:** [benchmarking](docs/benchmarking.md), [benchmark contracts](docs/benchmark-contracts.md) and [performance research](docs/performance-research.md).
+- **Evaluate performance:** [measurements, release gates and how to run them](docs/performance.md).
 
 ## Contributing
 

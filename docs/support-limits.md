@@ -38,7 +38,7 @@ These are the owner prerequisites of [TODO.md](../TODO.md#owner-prerequisites) t
 
 | Capability | What exists | Blocked by |
 |---|---|---|
-| Comparison with Blacksmith (B11) | The gate's definition and harness, no data | X1: Blacksmith benchmark access. No Blacksmith execution has been measured |
+| Comparison with Blacksmith | A published comparison, never a gate; no data | X1: Blacksmith benchmark access. No Blacksmith execution has been measured |
 | Windows CLI | The packaged `sentinel.exe` | X2: a Windows verification host |
 | One-click GitHub App setup on the real GitHub pages | The flow against a loopback GitHub double | X3: a registered App on a disposable account |
 | Reading a collaborator's permission with `members:read` alone | Not determined | X3 |
@@ -59,12 +59,12 @@ The figures below do not exist. They are gaps, to be filled from committed recor
 | Wave | What is missing | Needs |
 |---|---|---|
 | 1 Verification gate | The full suites on the final tree on x86_64 and arm64 | `reference-host`, `arm64-host` |
-| 2 Measurements | Latency budgets re-measured on the final tree (B03, B03a, B03b); the critical-path profile (B04, B04a); the cache matrix (B05: **no result exists**); retention defaults (R01); the backup drill at 100 GiB (R04); idle RSS and CPU (R06); the CI baseline on the real topology (F06) | A quiet `reference-host` |
-| 3 KVM host | Everything about microVMs: detection, capacity, the end-to-end suite, network gate, snapshot restore, and overhead against rootless Podman (M01 to M06, M08); the completed same-hardware baseline (B01a) | `kvm-host` with nftables privileges |
-| 4 Real fleet | Host management across three hosts (Q11 to Q13); placement by expected finish (Q03); Tailcat telemetry (Q06, Q07); the three-worker fleet and the reliability matrix (Q09, B09) | All three hosts; X4, X6 |
-| 5 Pilots and Blacksmith | Pilot workflow confirmation and parity (B06, B07, B10); the sub-minute target (B08, **unmet** on the recorded baselines); the Blacksmith ratio (B11, **blocked by X1**) | Waves 2 to 4; X1 |
+| 2 Measurements | What [performance](performance.md#not-measured) lists; the CI baseline on the real topology (F06) | A quiet `reference-host` |
+| 3 KVM host | Everything about microVMs: detection, capacity, the end-to-end suite, network gate, snapshot restore, and overhead against rootless Podman (M01 to M06, M08) | `kvm-host` with nftables privileges |
+| 4 Real fleet | Host management across three hosts (Q11 to Q13); placement by expected finish (Q03); Tailcat telemetry (Q06, Q07); the three-worker fleet and its behavior under faults (Q09, G3) | All three hosts; X4, X6 |
+| 5 Pilots and Blacksmith | Pilot workflow confirmation and parity (B06, B07, B10); the release gates on the final tree; the Blacksmith comparison (**blocked by X1**) | Waves 2 to 4; X1 for the comparison |
 
-The pilot figures that do exist, with their sample counts and their limits, are in the [release notes](release-notes.md#measured-performance).
+The figures that do exist, with their conditions, are in [performance](performance.md).
 
 ## Verification
 
