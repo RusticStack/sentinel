@@ -1,17 +1,9 @@
 import type { Metadata, Viewport } from "next";
-import localFont from "next/font/local";
-import { cookies } from "next/headers";
+import { cookies, headers } from "next/headers";
 import type { ReactNode } from "react";
 import { THEME_COOKIE, themeOf } from "@/ui/theme";
+import { FONTS } from "./fonts";
 import "./globals.css";
-
-/** Made for telling similar characters apart (0 and O, 1, l and I), which is most of what reading identifiers is. */
-const atkinson = localFont({
-  src: "../fonts/atkinson-hyperlegible-next-latin-wght-normal.woff2",
-  weight: "200 800",
-  variable: "--font-atkinson",
-  display: "swap",
-});
 
 export const metadata: Metadata = {
   title: { default: "Sentinel", template: "%s | Sentinel" },
@@ -19,19 +11,25 @@ export const metadata: Metadata = {
   robots: { index: false },
 };
 
+/** `--background`, for the bars a browser draws around the page. */
 export const viewport: Viewport = {
   width: "device-width",
   initialScale: 1,
   themeColor: [
-    { media: "(prefers-color-scheme: light)", color: "#ffffff" },
-    { media: "(prefers-color-scheme: dark)", color: "#161616" },
+    { media: "(prefers-color-scheme: light)", color: "#fdfdfe" },
+    { media: "(prefers-color-scheme: dark)", color: "#101113" },
   ],
 };
 
 export default async function RootLayout({ children }: { children: ReactNode }) {
-  const theme = themeOf((await cookies()).get(THEME_COOKIE)?.value);
+  const [jar, sent] = await Promise.all([cookies(), headers()]);
+  const theme = themeOf(jar.get(THEME_COOKIE)?.value);
   return (
-    <html lang="en" className={`${atkinson.variable} ${theme === "system" ? "" : theme}`} suppressHydrationWarning>
+    <html lang="en" className={`${FONTS} ${theme === "system" ? "" : theme}`} suppressHydrationWarning>
+      <head>
+        {/* UI SDK reads it for the few style rules it adds. A browser hides the value from React, which would complain. */}
+        <meta property="csp-nonce" nonce={sent.get("x-nonce") ?? undefined} suppressHydrationWarning />
+      </head>
       <body>{children}</body>
     </html>
   );

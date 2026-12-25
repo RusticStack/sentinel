@@ -49,7 +49,8 @@ test("a page is one reader's own and is never kept", async ({ page, request }) =
   expect(policies.size).toBe(2);
   for (const policy of policies) {
     expect(policy).toMatch(/script-src 'self' 'nonce-[^']+' 'strict-dynamic';/);
-    expect(policy).not.toContain("unsafe-");
+    // Style attributes, and nothing else.
+    expect(policy.replace("; style-src-attr 'unsafe-inline';", ";")).not.toContain("unsafe-");
   }
   const aggregate = await request.get(`/aggregate/run/${FAILED}`, { headers: { cookie: "__Host-sentinel_session=fake" } });
   expect(aggregate.headers()["cache-control"]).toBe("private, no-store");

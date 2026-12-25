@@ -105,7 +105,7 @@ The controller limits sign-in attempts per client address, so both ways to it mu
 ## Security
 
 - **Session.** `__Host-sentinel_session` is `HttpOnly`; this process forwards that one cookie and nothing else from the browser. For a change the browser asks the controller (`GET /me`) for the session's CSRF secret and keeps it only as long as the page, so a session begun on the consent or device page can act here too.
-- **Scripts.** Each page has its own nonce; `script-src` has no `unsafe-inline` and no `unsafe-eval`, and `style-src` allows no inline style. A nonce needs a page rendered per request, and pages are personal anyway, so `cacheComponents` stays off and every page is `private, no-store`.
+- **Scripts.** Each page has its own nonce; `script-src` has no `unsafe-inline` and no `unsafe-eval`. A style element needs the nonce too; only style attributes are open (`style-src-attr`), because a bar on a time axis stands where its attribute puts it. Such an attribute can move things, but neither run a script nor reach another address. A nonce needs a page rendered per request, and pages are personal anyway, so `cacheComponents` stays off and every page is `private, no-store`.
 - **Job output.** Logs are drawn as text nodes. Artifact previews are fetched as downloads, never opened as documents.
 - **Return addresses** are paths on this origin, or `/`.
 - **Forms** may go to this origin and to `https://github.com`, where creating the GitHub App ends. The two pages GitHub returns to are answered with a reload when the visit starts on another site, because the session cookie is `SameSite=Strict`.
@@ -122,9 +122,11 @@ One route is written in Go, Next.js's experimental `goRoutes`: `src/app/aggregat
 | `tailwindcss`, `@tailwindcss/postcss` (build) | Styles from one token set, `src/app/globals.css` |
 | `typescript`, `@types/*` (build) | Strict types, also for the API contract |
 | `@playwright/test`, `@axe-core/playwright` (tests) | Browser flows and accessibility rules |
-| Atkinson Hyperlegible Next (one 34 KB file, OFL) | Tells apart the characters that identifiers mix: 0 O, 1 l I |
+| `@ui-sdk/react`, `@ui-sdk/core` (a beta, pinned to one exact version) | Focus, keyboard and placement of menus, dialogs, lists and the timeline |
+| `class-variance-authority` | The variants of a part |
+| Inter and Geist Mono (OFL, 32 and 23 KB; extended Latin apart) | Text, and what a machine wrote. `web/scripts/fonts.py` cuts Inter so that it keeps the forms that tell l, 1 and I apart |
 
-There is no component library, state library, fetch wrapper or icon set.
+The parts in `web/src/components/ui` come from shadcn/ui and are ours since: a button, a field or a table is a native element that needs no script. The icons are Lucide's, copied into `icons.tsx`. There is no state library, fetch wrapper or library that merges class names.
 
 ## Verification
 
@@ -136,7 +138,7 @@ There is no component library, state library, fetch wrapper or icon set.
 | `pnpm -C web budget` | Client script of every page; the limit for each is 178,823 bytes gzip |
 | `cargo test -p sentinel-api --test web_browser -- --ignored` | The built interface against a real controller, and every response it reads against `src/api/types.ts` |
 
-`node web/test/serve.ts` serves the built interface with the fake controller for a look around, and `node web/test/shots.ts <directory>` takes pictures of every page.
+`node web/test/serve.ts` serves the built interface with the fake controller for a look around, `node web/test/dev.ts` does so with `next dev`, `UGLY=1` gives either of them the data that pages break on, and `node web/test/shots.ts <directory>` takes pictures of every page.
 
 ## Known limits
 
