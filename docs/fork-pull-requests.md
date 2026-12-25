@@ -86,7 +86,7 @@ One test per boundary, each failing when the boundary is removed:
 6. From inside the guest: no interface, no `/dev/kvm`, `ENOSPC` at the disk ceiling, termination at the time ceiling with nothing of the VM left.
 7. A trusted run cannot download a fork run's artifact.
 
-The microVM tests run only on `kvm-host` ([CLAUDE.md](../CLAUDE.md#where-tests-run)).
+The microVM tests run only on `kvm-host` ([CLAUDE.md](../CLAUDE.md#checking-work)).
 
 ## Needs before implementation
 

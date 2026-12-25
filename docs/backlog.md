@@ -36,7 +36,7 @@ Design: [plan 16.10](../plan.md#1610-github-actions-runner-mode). Owner decision
 
 ## Part 21 — GitHub Actions workflows on Sentinel runners
 
-Design: [plan 16.5](../plan.md#165-github-actions-workflows-on-sentinel-runners), cut to the inventory and the label change on 2026-12-25: native pipeline generation, shadow copies, parity reports, the required-check switch, the rollback route and the wizard are deleted.
+Design: [plan 16.5](../plan.md#165-guided-github-actions-migration), cut to the inventory and the label change on 2026-12-25: native pipeline generation, shadow copies, parity reports, the required-check switch, the rollback route and the wizard are deleted.
 
 - [x] **H02** Workflow inventory: per job, what it uses, where it can run and what blocks it ([workflow analysis](workflow-analysis.md)).
 - [x] **H03** The `runs-on` change as a diff, editing the bytes of the label alone.

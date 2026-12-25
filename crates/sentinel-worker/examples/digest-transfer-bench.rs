@@ -416,11 +416,11 @@ impl Fleet {
             let config = worker::Config {
                 // The pinned fingerprint is the controller's and the address is the relay's: TLS runs end to end
                 // and the relay only counts.
-                controller: at,
+                controller: at.into(),
+                dialed: Default::default(),
                 server: self.controller().fingerprint(),
                 also_pinned: Vec::new(),
                 worker: WorkerId::new(),
-                name: format!("bench-{protocol}"),
                 hello: Hello {
                     protocol_min: ProtocolVersion(1),
                     protocol_max: ProtocolVersion(protocol),
@@ -437,21 +437,14 @@ impl Fleet {
                     disk_bytes: 1 << 40,
                     ..sentinel_protocol::negotiate::Profile::default()
                 },
-                transport: session::TransportStats::default(),
                 remote_cache: false,
             };
             let executor = Arc::clone(&publisher);
             let stopper = Arc::clone(&handle);
-            thread::spawn(move || {
-                worker::run(
-                    config,
-                    Identity::generate("bench").unwrap(),
-                    Some(enrollment),
-                    &*executor,
-                    &stopper,
-                    &|_| {},
-                )
-            });
+            let identity = Identity::generate("bench").unwrap();
+            sentinel_link::testing::enroll(&self.store, &enrollment, config.worker, &identity)
+                .unwrap();
+            thread::spawn(move || worker::run(config, identity, &*executor, &stopper, &|_| {}));
             self.workers.push(publisher);
             self.handles.push(handle);
         }

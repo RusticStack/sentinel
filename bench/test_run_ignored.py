@@ -21,7 +21,7 @@ esac
 case "${FAKE_MODE:-ok}" in
   ok) echo 'running 1 test' >&2; echo '{"test":"t","value":7}'; echo 'plain line'; echo '{"test":"t","value":8}'
       echo 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out' ;;
-  skip) echo 'SENTINEL_TAILCAT_LIVE unset; skipping live tailcat test' >&2
+  skip) echo 'SENTINEL_REMOTE_COST_DIR unset; skipping the transfer cost test' >&2
         echo 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out' ;;
   fail) echo 'test result: FAILED. 0 passed; 1 failed' ; exit 101 ;;
   none) echo 'test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out' ;;

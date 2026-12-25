@@ -24,7 +24,6 @@ mkdir -p "$base"
   && tar -czf "$base/sentinel-0.0.0-x86_64-linux-cli.tar.gz" sentinel-0.0.0-x86_64-linux-cli)
 fc=$(sha "$work/src/sentinel-0.0.0-x86_64-linux-worker/microvm/firecracker")
 kn=$(sha "$work/src/sentinel-0.0.0-x86_64-linux-worker/microvm/vmlinux")
-tc=$(printf 'tailcat' | sha256sum | cut -d' ' -f1)
 w=sentinel-0.0.0-x86_64-linux-worker.tar.gz
 c=sentinel-0.0.0-x86_64-linux-cli.tar.gz
 cat >"$base/release-manifest.json" <<EOF
@@ -38,15 +37,13 @@ cat >"$base/release-manifest.json" <<EOF
   ],
   "helpers": [
     {"name": "firecracker", "version": "v0", "arch": "x86_64", "sha256": "$fc", "license": "Apache-2.0", "package": "worker", "path": "microvm/firecracker"},
-    {"name": "kernel", "version": "0", "arch": "x86_64", "sha256": "$kn", "license": "GPL-2.0-only", "package": "worker", "path": "microvm/vmlinux"},
-    {"name": "tailcat", "version": "v0", "arch": "x86_64", "sha256": "$tc", "license": "BSD-3-Clause"}
+    {"name": "kernel", "version": "0", "arch": "x86_64", "sha256": "$kn", "license": "GPL-2.0-only", "package": "worker", "path": "microvm/vmlinux"}
   ]
 }
 EOF
 cat >"$work/pins.env" <<EOF
 FIRECRACKER_X86_64_SHA256=$fc
 KERNEL_SHA256=$kn
-TAILCAT_X86_64_SHA256=$tc
 EOF
 
 run() { python3 -I "$verifier" "$1/release-manifest.json" --dir "$1" --pins "${2:-$work/pins.env}"; }
@@ -99,7 +96,7 @@ p=sys.argv[1]; m=json.load(open(p)); m['helpers'][1]['path']='microvm/nothing'; 
 " "$work/nomember/release-manifest.json"
 expect_reject "$work/nomember" "a helper missing from its package" "missing from"
 
-sed 's/^TAILCAT_X86_64_SHA256=.*/TAILCAT_X86_64_SHA256=deadbeef/' "$work/pins.env" >"$work/pins-other.env"
+sed 's/^KERNEL_SHA256=.*/KERNEL_SHA256=deadbeef/' "$work/pins.env" >"$work/pins-other.env"
 expect_reject "$base" "a helper digest that is not the pinned one" "is not the pinned" "$work/pins-other.env"
 
 printf '{' >"$work/digest/release-manifest.json"

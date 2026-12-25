@@ -77,7 +77,7 @@ RestrictSUIDSGID=yes
 LockPersonality=yes
 MemoryDenyWriteExecute=yes
 RemoveIPC=yes
-# AF_NETLINK is for the optional Tailcat helper's interface lookup.
+# AF_NETLINK is for listing this machine's addresses (GET /api/v1/admin/worker-setup).
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
 SystemCallArchitectures=native
 SystemCallFilter=@system-service

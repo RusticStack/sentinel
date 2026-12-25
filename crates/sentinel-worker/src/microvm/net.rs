@@ -24,6 +24,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use sentinel_link::address::Dialed;
+
 /// The tap device inside the VM's network namespace.
 pub const TAP: &str = "vmtap";
 /// The namespace's side of the tap: the guest's gateway.
@@ -79,7 +81,8 @@ pub(crate) fn denied_nets(
 pub(crate) fn denied_endpoints(guard: &Guard) -> BTreeSet<(u32, u16)> {
     guard
         .link
-        .iter()
+        .get()
+        .into_iter()
         .filter_map(|endpoint| match endpoint {
             SocketAddr::V4(v4) => Some((u32::from(*v4.ip()), v4.port())),
             SocketAddr::V6(_) => None,
@@ -88,12 +91,11 @@ pub(crate) fn denied_endpoints(guard: &Guard) -> BTreeSet<(u32, u16)> {
 }
 
 /// The worker's own endpoints a guest must not reach, supplied by the operator's configuration.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default)]
 pub struct Guard {
-    /// Where the worker dials the controller (its configured address, and the local forward when the link goes
-    /// through the Tailcat helper). The IPv4 ones are refused by address and port; an IPv6 endpoint needs no
-    /// rule because a guest has no IPv6.
-    pub link: Vec<SocketAddr>,
+    /// Where the worker found the controller when it last dialled. The IPv4 addresses are refused by address and
+    /// port; an IPv6 one needs no rule because a guest has no IPv6.
+    pub link: Dialed,
 }
 
 /// The destinations a granted guest is refused, as an nftables rule set.
@@ -411,7 +413,8 @@ mod tests {
                     "198.51.100.9:7443".parse().unwrap(),
                     "[2001:db8::1]:7443".parse().unwrap(),
                     "127.0.0.1:9001".parse().unwrap(),
-                ],
+                ]
+                .into(),
             },
         )
     }

@@ -134,8 +134,10 @@ PY
   # (session, step-up, reason) is the supported path, so the membership is made over the running API.
   printf 'correct horse battery staple' | python3 "$KIT/seed-membership.py" --api "http://$(cat api.addr)/api/v1" \
     --username root --tenant acme --reason "benchmark seed"
-  printf 'controller = "%s"\ncontroller_fingerprint = "%s"\nworker_name = "p14"\nenrollment_file = "%s/enrollment"\njob_network = "egress"\n' \
-    "$(field "$link" addr)" "$(field "$link" fingerprint)" "$ROOT" > worker.toml
+  [ -s "$W/worker.id" ] || "$BIN" worker enroll --controller-url "http://$(cat api.addr)" --name p14 \
+    --config enrolled.toml --data-dir "$W" < enrollment
+  printf 'controller = "%s"\ncontroller_fingerprint = "%s"\njob_network = "egress"\n' \
+    "$(field "$link" addr)" "$(field "$link" fingerprint)" > worker.toml
   start_worker
   echo "started: git on $port, api on $(cat api.addr)"
   ;;

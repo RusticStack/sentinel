@@ -35,7 +35,7 @@ def host(label, **over):
 
 
 def write_fleet(tmp, hosts, **controller):
-    c = {"address": "192.0.2.10", "worker_bootstrap": {"release_url": "https://r.example.test/x", "release_sums": "/etc/SUMS"}}
+    c = {"address": "192.0.2.10"}
     c.update(controller)
     path = os.path.join(tmp, "fleet.json")
     with open(path, "w") as f:
@@ -70,8 +70,7 @@ class FleetFile(unittest.TestCase):
         self.refused([host("a", ceilings={"cpu_millis": 0})], "ceilings")
         self.refused([host("a", ceilings={"gpu": 1})], "ceilings")
         self.refused([host("a", priority=101)], "priority")
-        self.refused([host("a"), host("b", api_url="https://other.example.test")], "same api_url")
-        self.refused([host("a")], "worker_bootstrap", worker_bootstrap={})
+        self.refused([host("a", api_url="http://ci.example.test")], "api_url")
         self.refused([], "at least one")
 
 

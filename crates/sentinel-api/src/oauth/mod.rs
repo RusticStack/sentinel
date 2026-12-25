@@ -47,7 +47,7 @@ pub(crate) enum Budget {
     SetupStatus,
     Organization,
     Enrollment,
-    Bootstrap,
+    Download,
     HostPolicy,
     Redeem,
 }
@@ -75,13 +75,14 @@ const ORGANIZATION_CEILING: Rate = Rate::per_sec(2, 10);
 // Per platform administrator, not per address: one enrollment per 6 s sustained, 5 in a burst; 1 a second overall.
 const ENROLLMENT_ACTOR: Rate = Rate::new(std::time::Duration::from_secs(6), 5);
 const ENROLLMENT_CEILING: Rate = Rate::per_sec(1, 5);
-const BOOTSTRAP_ACTOR: Rate = Rate::new(std::time::Duration::from_secs(2), 10);
-const BOOTSTRAP_CEILING: Rate = Rate::per_sec(2, 10);
+// Worker archives, tens of megabytes each, to anyone: a rack behind one address gets 10 at once, then one every 30 s.
+const DOWNLOAD_CLIENT: Rate = Rate::new(std::time::Duration::from_secs(30), 10);
+const DOWNLOAD_CEILING: Rate = Rate::per_sec(2, 10);
 // Host policy and uninstall requests, per platform administrator: 10 in a burst, then one a second.
 const HOST_POLICY_ACTOR: Rate = Rate::new(std::time::Duration::from_secs(1), 10);
 const HOST_POLICY_CEILING: Rate = Rate::per_sec(2, 10);
-// An unauthenticated enrollment redemption: 5 attempts per address then one every 12 s, and 20 then one every 3 s
-// overall, the same bounds as the link's own enrollment attempts. Each wrong secret may write an audit row.
+// Enrollment secrets that open nothing: 5 per address then one every 12 s, and 20 then one every 3 s overall. Each may
+// write an audit row.
 const REDEEM_CLIENT: Rate = Rate::new(std::time::Duration::from_secs(12), 5);
 const REDEEM_CEILING: Rate = Rate::new(std::time::Duration::from_secs(3), 20);
 
@@ -108,7 +109,7 @@ pub(crate) struct OAuthState {
     pub setup_status_budget: Mutex<Limiter>,
     pub organization_budget: Mutex<Limiter>,
     pub enrollment_budget: Mutex<Limiter>,
-    pub bootstrap_budget: Mutex<Limiter>,
+    pub download_budget: Mutex<Limiter>,
     pub host_policy_budget: Mutex<Limiter>,
     pub redeem_budget: Mutex<Limiter>,
     pub client_metadata: client::MetadataCache,
@@ -170,11 +171,7 @@ impl OAuthState {
                 Some(ENROLLMENT_CEILING),
                 now,
             )),
-            bootstrap_budget: Mutex::new(Limiter::new(
-                BOOTSTRAP_ACTOR,
-                Some(BOOTSTRAP_CEILING),
-                now,
-            )),
+            download_budget: Mutex::new(Limiter::new(DOWNLOAD_CLIENT, Some(DOWNLOAD_CEILING), now)),
             host_policy_budget: Mutex::new(Limiter::new(
                 HOST_POLICY_ACTOR,
                 Some(HOST_POLICY_CEILING),
@@ -375,7 +372,7 @@ pub(crate) fn admitted_as(state: &State, client: u128, budget: Budget) -> bool {
         Budget::SetupStatus => take(&oauth.setup_status_budget),
         Budget::Organization => take(&oauth.organization_budget),
         Budget::Enrollment => take(&oauth.enrollment_budget),
-        Budget::Bootstrap => take(&oauth.bootstrap_budget),
+        Budget::Download => take(&oauth.download_budget),
         Budget::HostPolicy => take(&oauth.host_policy_budget),
         Budget::Redeem => take(&oauth.redeem_budget),
     }

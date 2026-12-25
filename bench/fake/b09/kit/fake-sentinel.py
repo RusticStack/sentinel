@@ -12,7 +12,7 @@ machine with no root, no namespaces and no containers:
                                        link the workers connect to; JSON log lines the harness parses
   sentinel worker --config C --data-dir D --log-format json
                                        connects to the link, "runs" the job by sleeping, reconnects after a loss
-  sentinel worker enroll ...           fleet mode: writes the worker's configuration and identity
+  sentinel worker enroll ...           writes the worker's configuration and identity
 
 It proves orchestration, never performance: durations are the job's sleep scaled by FAKE_TIME_SCALE, and the only
 number the API reports (steps) is the controller's own monotonic measurement of that sleep. Knobs (environment):
@@ -49,8 +49,8 @@ EVERY_429 = int(os.environ.get("FAKE_429_EVERY", "0"))
 HEARTBEAT_DEADLINE_S = 15.0  # the real link's deadline (sentinel-link HEARTBEAT_DEADLINE)
 HEARTBEAT_EVERY_S = 0.5
 VALUE_FLAGS = {"--data-dir", "--actor", "--username", "--slug", "--name", "--pool", "--tenant", "--user", "--scope",
-               "--expires-in", "--transport", "--priority", "--cpu-millis", "--memory-bytes", "--disk-bytes", "--repo",
-               "--expected", "--config", "--log-format", "--api-url"}
+               "--expires-in", "--priority", "--cpu-millis", "--memory-bytes", "--disk-bytes", "--repo",
+               "--expected", "--config", "--log-format", "--controller-url"}
 TERMINAL = ("passed", "failed", "infra_failed", "canceled")
 
 
@@ -472,10 +472,8 @@ def worker(argv):
         return worker_enroll(fl)
     conf = read_toml(fl["--config"])
     host, port = split_addr(conf["controller"])
-    name = conf.get("worker_name", "w")
-    with open(conf["enrollment_file"]) as f:
-        secret = f.read().strip()
-    os.makedirs(fl["--data-dir"], exist_ok=True)
+    with open(os.path.join(fl["--data-dir"], "enrolled.json")) as f:
+        name, secret = json.load(f)
     signal.signal(signal.SIGTERM, lambda *_: os._exit(0))
     while True:
         try:
@@ -544,21 +542,19 @@ def session(sock, rf, wid, name, data_dir):
 
 
 def worker_enroll(fl):
-    """Fleet mode: `sentinel worker enroll --api-url U --config C --data-dir D --name N --secret-stdin`."""
+    """`sentinel worker enroll --controller-url U --config C --data-dir D --name N`, the secret on standard input."""
     secret = sys.stdin.readline().strip()
     if not secret:
         sys.exit("worker enroll: the secret is read from standard input")
-    api = urllib.parse.urlparse(fl["--api-url"])
+    api = urllib.parse.urlparse(fl["--controller-url"])
     cfg, data = fl["--config"], fl["--data-dir"]
     os.makedirs(data, exist_ok=True)
-    enroll_file = os.path.join(data, "enroll")
-    with open(enroll_file, "w") as f:
-        f.write(secret)
-    os.chmod(enroll_file, 0o600)
+    with open(os.path.join(data, "enrolled.json"), "w") as f:
+        json.dump([fl["--name"], secret], f)
     # The real command learns the link address from the controller's API; the rehearsal puts the link on the port
     # just below the API's (bench/b09-harness.py: API_PORT = LINK_PORT + 1).
     with open(cfg, "w") as f:
-        f.write(f'controller = "{api.hostname}:{api.port - 1}"\nworker_name = "{fl["--name"]}"\nenrollment_file = "{enroll_file}"\n')
+        f.write(f'controller = "{api.hostname}:{api.port - 1}"\n')
     with open(os.path.join(data, "worker.id"), "w") as f:
         f.write("wrk_" + hashlib.sha256(secret.encode()).hexdigest()[:32])
 

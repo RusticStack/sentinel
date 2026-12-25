@@ -4,8 +4,8 @@
 # calling user's systemd instance, with every sandbox directive the instance can
 # apply kept, runs `sentinel worker --check` to success, and, where rootless
 # Podman answers, the worker started from a copy without the mount-namespace
-# directives (a user instance cannot run Podman under them) reports
-# `executor_ready` and stops cleanly on SIGTERM.
+# directives (a user instance cannot run Podman under them) becomes
+# ready and stops cleanly on SIGTERM.
 #
 #   scripts/release/check-worker-unit.sh <path to a sentinel binary built with --features worker>
 #
@@ -52,7 +52,8 @@ trap cleanup EXIT
 
 # 1. The shipped unit, with the binary where this machine has it. Diagnostics
 # about other units on the host are not this unit's.
-sed "s|/opt/sentinel/bin/sentinel|$bin|" "$unit" >"$work/sentinel-worker.service"
+# The installer puts the account's id in place of @UID@.
+sed "s|/opt/sentinel-worker/current/sentinel|$bin|; s|@UID@|$(id -u)|g" "$unit" >"$work/sentinel-worker.service"
 verify_output=$(systemd-analyze verify "$work/sentinel-worker.service" 2>&1 | grep -F "sentinel-worker" || true)
 if [ -n "$verify_output" ]; then
   echo "$verify_output" >&2
@@ -61,7 +62,7 @@ fi
 echo "ok  systemd-analyze verify is clean"
 
 # 2. The sandbox score.
-exposure=$(systemd-analyze security --offline=true --no-pager "$unit" 2>/dev/null \
+exposure=$(systemd-analyze security --offline=true --no-pager "$work/sentinel-worker.service" 2>/dev/null \
   | sed -n 's/.*Overall exposure level for [^:]*: \([0-9.]*\).*/\1/p')
 [ -n "$exposure" ] || die "systemd-analyze security gave no overall exposure level"
 awk -v e="$exposure" -v m="$max_exposure" 'BEGIN { exit !(e <= m) }' \
@@ -77,7 +78,6 @@ data=%S/$name/data
 cat >"$state/worker.toml" <<EOF
 controller = '127.0.0.1:1'
 controller_fingerprint = '0000000000000000000000000000000000000000000000000000000000000000'
-worker_name = 'unit-check'
 log_format = 'json'
 EOF
 # Podman's own directories, kept inside the state directory.
@@ -113,7 +113,8 @@ make_copy() {
     -e "s|^StateDirectory=.*|StateDirectory=$name $name/tmp|" \
     -e "s|^Environment=TMPDIR=.*|Environment=TMPDIR=%S/$name/tmp\nEnvironment=CONTAINERS_STORAGE_CONF=%S/$name/containers/storage.conf\nEnvironment=CONTAINERS_CONF=%S/$name/containers/containers.conf|" \
     -e "s|^WorkingDirectory=.*|WorkingDirectory=%S/$name|" \
-    -e "s|^Type=simple|Type=$2|" \
+    -e "s|@UID@|$(id -u)|g" \
+    -e "s|^Type=notify|Type=$2|" -e "s|^After=network-online.*|After=basic.target|" -e '/^Wants=/d' \
     -e "s|^ExecStart=.*|ExecStart=%S/$name/sentinel worker --config %S/$name/worker.toml --data-dir $data $1|" \
     -e "s|^WantedBy=.*|WantedBy=default.target|" \
     -e "/^\[Service\]/a StandardError=file:%S/$name/stderr.log\nStandardOutput=file:%S/$name/stdout.log$rw" \
@@ -134,21 +135,12 @@ if [ "$(podman info --format '{{.Host.Security.Rootless}}' 2>/dev/null || true)"
   exit 0
 fi
 systemctl --user reset-failed "$name.service" >/dev/null 2>&1 || true
-make_copy "" simple
-systemctl --user start "$name.service" || { cat "$state/stderr.log" >&2 || true; systemctl --user status --no-pager "$name.service" >&2 || true; die "the unit did not start"; }
-ready=
-for _ in $(seq 1 300); do
-  grep -q '"event":"executor_ready"' "$state/stderr.log" 2>/dev/null && { ready=1; break; }
-  grep -q '"event":"executor_unavailable"' "$state/stderr.log" 2>/dev/null && break
-  systemctl --user is-active --quiet "$name.service" || break
-  sleep 0.1
-done
-if [ -z "$ready" ]; then
-  cat "$state/stderr.log" >&2 || true
-  systemctl --user status --no-pager "$name.service" >&2 || true
-  die "the worker did not report executor_ready"
-fi
-echo "ok  started in the user instance; the worker reported executor_ready"
+make_copy "" notify
+# With Type=notify the start succeeds only when the worker says that it can run jobs.
+timeout 60 systemctl --user start "$name.service" || { cat "$state/stderr.log" >&2 || true; systemctl --user status --no-pager "$name.service" >&2 || true; die "the unit did not become ready"; }
+status=$(systemctl --user show -p StatusText --value "$name.service")
+case $status in "retrying 127.0.0.1:1"*) ;; *) die "the unit's status line does not say how the link stands: $status" ;; esac
+echo "ok  started in the user instance; the worker is ready and says: $status"
 
 systemctl --user stop "$name.service"
 result=$(systemctl --user show -p Result --value "$name.service")

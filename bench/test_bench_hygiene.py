@@ -82,7 +82,6 @@ STAMPED_WRITERS = {
     "b05-timed.sh": "B05_STAMP",
     "microvm/m02_boot.py": "benchstamp.build(",
     "p14-pilot.sh": '"build"',
-    "q13-fleet.py": "benchstamp.stamp(",
     "r06-idle.sh": "stamp.sh",
     "fleet-ordering-comparison.py": "benchstamp.stamp",
 }
@@ -465,22 +464,6 @@ class WriterRefusals(unittest.TestCase):
         address = run_py(*self.vmm_args(), SENTINEL_SRC=self.dir.name, SENTINEL_BENCH_HOST_LABEL="192.0.2.9")
         self.assertNotEqual(address.returncode, 0)
         self.assertIn("anonymized label", address.stderr)
-
-    def test_q13_run_needs_a_source_and_a_label_and_its_selftest_still_passes(self):
-        q13 = os.path.join(HERE, "q13-fleet.py")
-        fleet = os.path.join(self.dir.name, "fleet.json")
-        with open(fleet, "w") as f:
-            f.write("{}")
-        out = os.path.join(self.dir.name, "q13.jsonl")
-        no_source = run_py(q13, "run", "--fleet", fleet, "--out", out, SENTINEL_BENCH_HOST_LABEL="kvm-host")
-        self.assertNotEqual(no_source.returncode, 0)
-        self.assertIn("--source", no_source.stderr)
-        no_label = run_py(q13, "run", "--fleet", fleet, "--out", out, SENTINEL_SRC=self.dir.name)
-        self.assertNotEqual(no_label.returncode, 0)
-        self.assertIn("SENTINEL_BENCH_HOST_LABEL", no_label.stderr)
-        self.assertFalse(os.path.exists(out), "nothing is written before the stamp is known")
-        selftest = run_py(q13, "selftest")
-        self.assertEqual(selftest.returncode, 0, selftest.stdout + selftest.stderr)
 
     def test_b03_refuses_a_run_without_a_label(self):
         b03 = os.path.join(HERE, "b03-latency.py")

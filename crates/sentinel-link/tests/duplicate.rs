@@ -5,7 +5,7 @@ use std::{
     time::Duration,
 };
 
-use sentinel_auth::secret::{Digest, Secret};
+use sentinel_auth::secret::Digest;
 use sentinel_core::{
     AttemptId, Event, Fence, JobId, PoolId, RunId, TenantId, UnixMillis, WorkerId,
 };
@@ -31,9 +31,7 @@ impl Admission for FakeController {
         &self,
         _: &Digest,
         worker: WorkerId,
-        _: &str,
         hello: &Hello,
-        _: Option<&Secret>,
         _: Capacity,
     ) -> Result<Admitted, Rejection> {
         let negotiated = sentinel_protocol::negotiate::negotiate(hello).map_err(Rejection::from)?;
@@ -100,7 +98,7 @@ fn a_repeated_offer_is_acknowledged_twice_and_executed_once() {
     });
     let identity = Identity::generate("controller").unwrap();
     let fingerprint = identity.fingerprint();
-    let config = tls::server_config(identity).unwrap();
+    let config = tls::server(identity, sentinel_link::testing::everyone()).unwrap();
     let listener = session::listen("127.0.0.1:0".parse().unwrap()).unwrap();
     let addr = listener.local_addr().unwrap();
     let offer = Offer {
@@ -121,7 +119,7 @@ fn a_repeated_offer_is_acknowledged_twice_and_executed_once() {
         thread::spawn(move || {
             let (socket, _) = listener.accept().unwrap();
             let session::Accepted::Control(mut s) =
-                session::accept(socket, config, &*controller).unwrap()
+                session::accept(socket, &config, &*controller).unwrap()
             else {
                 panic!("the control hello must be admitted");
             };
@@ -132,12 +130,12 @@ fn a_repeated_offer_is_acknowledged_twice_and_executed_once() {
         })
     };
     let worker = WorkerId::new();
-    let client = tls::client_config(Identity::generate("worker").unwrap(), fingerprint).unwrap();
+    let client = tls::client(Identity::generate("worker").unwrap(), fingerprint).unwrap();
     let mut link = session::connect(
-        addr,
-        client,
+        &addr.into(),
+        &Default::default(),
+        &client,
         worker,
-        "w",
         Hello {
             protocol_min: ProtocolVersion(1),
             protocol_max: ProtocolVersion(1),
@@ -145,7 +143,6 @@ fn a_repeated_offer_is_acknowledged_twice_and_executed_once() {
             arch: Arch::X86_64,
             software: "test".into(),
         },
-        None,
         Capacity {
             cpu_millis: 4000,
             memory_bytes: 4 << 30,

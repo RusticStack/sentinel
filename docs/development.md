@@ -105,7 +105,7 @@ commit, tools by version, the toolchain by `rust-toolchain.toml`, and every carg
 
 **CI does not replace the verification hosts.** The suites that need rootless Podman, KVM, a browser, root or a
 live service are `#[ignore]`d with the prerequisite as the reason, and nextest counts them as skipped; [where tests
-run](../CLAUDE.md#where-tests-run) says which host runs them. The `ci` profile in `.config/nextest.toml` leaves out one
+run](../CLAUDE.md#checking-work) says which host runs them. The `ci` profile in `.config/nextest.toml` leaves out one
 more, `the_history_routes_answer_within_200_ms_p95_on_ten_thousand_runs`: a latency budget measured on a shared runner
 says nothing about the code. Nothing is retried, so a test that depends on timing fails instead of passing on a second
 try.

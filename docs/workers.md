@@ -1,0 +1,137 @@
+# Workers
+
+A worker is a machine that runs jobs. It dials out to its controller, so it needs no open port, no public address and no VPN: a machine at home behind carrier-grade NAT works like one in a data centre. The controller needs one TCP port that workers can reach.
+
+Both ends prove who they are with a pinned certificate (TLS 1.3, no certificate authority). The controller's port is silent: whoever connects without already knowing the controller's certificate gets no byte back, so a scan sees an open port and nothing else. Only enrolled machines get past the TLS handshake.
+
+## Prepare the controller
+
+Two settings in `server.toml`, then restart the server:
+
+```toml
+public_url = "https://ci.example.com"   # machines enroll here, so it must be https
+listen = "0.0.0.0:7443"                 # workers connect here
+```
+
+Open TCP 7443 on the controller's firewall. Workers dial the host of `public_url` on the port of `listen`; they look the name up at every attempt and try each of its addresses, so moving the controller is a DNS change. Do not put an HTTP proxy in front of this port: it would end the encryption at the proxy. Forwarding the TCP port is fine; then name the address workers dial:
+
+```toml
+[workers]
+address = "link.example.com:443"
+```
+
+The server package carries the worker packages it hands out, in `/opt/sentinel/workers`, so the two always have the same version. `[workers] releases` names another directory with the archives and their `SHA256SUMS`, and `mirror` a URL that machines download them from instead.
+
+### Only on a private network
+
+To keep the port off the internet, let the controller listen on one address of a network the workers share, such as Tailscale, WireGuard or a LAN:
+
+```toml
+listen = "100.101.7.2:7443"
+```
+
+It listens nowhere else. The address may appear after the server started, for example when the VPN comes up late in a boot. Workers have to join that network first; the installer says so when they have not.
+
+## Add a machine
+
+It needs Linux on x86_64 or arm64 with systemd and cgroup v2, root for the installation, and Podman 4 or newer with `newuidmap` and a D-Bus user session. The installer checks all of it before it changes anything and prints the package command for what is missing.
+
+1. On the Workers page choose **Add worker**, a pool and a name. Limits (CPU, memory, disk) and a priority are optional.
+2. Paste the command on the machine. It downloads a script from your controller, checks it, and runs it with `sudo`.
+3. The page shows the machine as soon as it is connected.
+
+```text
+download  sentinel worker 0.2.0, digest verified
+checked   Ubuntu 24.04, x86_64, Podman 4.9.3, cgroup v2, KVM available
+reach     ci.example.com:7443 answered with the expected identity (31 ms)
+enrolled  wrk_01J... in pool "default" as "build-1"
+started   sentinel-worker.service
+connected build-1 is ready for jobs (microVM and container isolation)
+```
+
+The secret in the command works once and expires after an hour, so it may stay in the shell history. It is sent to `public_url` over HTTPS and appears in no URL, process argument, file or log. If you would rather not paste it, save it to a file and run the script yourself: `sudo sh install.sh install --name build-1 < secret-file`. `--with-packages` lets the installer install what is missing; it never replaces an installed package, such as Docker's.
+
+A new cloud machine can join on its first boot: use the same command as its user data. Without the page, `sentinel admin worker enroll --pool NAME` on the controller prints a secret, and `https://ci.example.com/api/v1/worker/install.sh` is the script.
+
+"Ready" means that the worker can run a job, not that a process started. The exit status says the same: 0 ready, 1 failed and undone, 2 refused with nothing changed, 4 installed but not ready.
+
+| It says | What to do |
+|---|---|
+| did not answer from this machine | Open the port on the controller's firewall (and in the cloud provider's) |
+| answered, but it is not this controller | Another program has the port, or a proxy ends the connection |
+| only on a private network | Join this machine to that network, then run the command again |
+| took the connection and then said nothing | A middlebox holds the traffic back; try another port |
+| refused the enrollment secret | It was used, withdrawn, mistyped or is too old: make a new one |
+| installed here already | `sudo sentinel-worker upgrade`, or uninstall first |
+| cannot run jobs | The reason follows; it is also in `systemctl status sentinel-worker`, and the worker tries again by itself |
+
+Until the machine is enrolled a failure costs nothing: the same command works again. After that, the message names the worker to remove on the page.
+
+## What is on the machine
+
+| Path | Contents |
+|---|---|
+| `/opt/sentinel-worker` | releases (`current`, `previous`), the files for microVMs, the record of what the installer made |
+| `/etc/sentinel-worker/worker.toml` | the [configuration](configuration.md) |
+| `/var/lib/sentinel-worker` | the machine's private key, caches, images and workspaces |
+| `/etc/systemd/system/sentinel-worker.service` | the service; change it with `systemctl edit` |
+
+It runs as the account `sentinel-worker`, which has no login, its own range of subordinate ids and, on a machine with `/dev/kvm`, that group. Firewalls, sysctls, Docker, sshd and other services are not touched.
+
+`systemctl status sentinel-worker` shows where it stands: `connected to ...`, `retrying ...` with the reason, or `cannot run jobs: ...`. A worker that loses its controller keeps trying, at most 30 seconds apart. One that was removed on the controller stops for good with status 3.
+
+## Limits and priority
+
+The controller decides how much of a machine it uses. A machine reports its size; the limits you set cap it, and it is never offered more than the smaller of the two. Change them on the Workers page, with `PUT /api/v1/admin/workers/{id}/policy` or on the controller:
+
+```sh
+sentinel admin worker policy --data-dir DIR --id wrk_... --cpu-millis 4000 --memory-bytes 8589934592 --priority 10
+```
+
+A lower limit never stops running work: the machine gets nothing new until what it holds fits. By default the machine expected to finish first gets the job. With `placement_order = "priority"` in `server.toml` a higher priority goes first. Neither gives a job to a machine that lacks its architecture, isolation, labels, pool or room. `GET /api/v1/admin/placement` shows the order and what decided it.
+
+## Upgrade
+
+Upgrade the controller first. The page marks workers of another release; on each one run:
+
+```sh
+sudo sentinel-worker upgrade
+```
+
+It downloads the controller's release over HTTPS, which also works when the two no longer understand each other on the link. A release that cannot run jobs is taken back by itself. `sudo sentinel-worker rollback` returns to the previous one.
+
+## Remove
+
+Choose **Remove** on the page: the worker takes no new jobs, finishes what it has, and is then refused for good. `sentinel admin worker revoke --id wrk_...` cuts it off at once and gives up its running jobs. Then, on the machine:
+
+```sh
+sudo sentinel-worker uninstall
+```
+
+This removes the service, the account with its subordinate ids, and all files; `--keep-data` keeps the data directory. Packages the installer added stay and are listed.
+
+## Run a worker in a container
+
+There is no service to install, so enroll once and keep the data directory. The secret comes on standard input:
+
+```sh
+sentinel worker enroll --controller-url https://ci.example.com --name build-1 \
+  --config /var/lib/sentinel-worker/worker.toml --data-dir /var/lib/sentinel-worker < secret-file
+sentinel worker --config /var/lib/sentinel-worker/worker.toml
+```
+
+[`examples/compose.worker.yaml`](../examples/compose.worker.yaml) does this with Podman.
+
+## Replace the controller's certificate
+
+Workers trust exactly the certificates they are told to, so the new one has to reach them first:
+
+1. Make the new `controller.crt` and `controller.key` aside, and add the new fingerprint to every `worker.toml` as `controller_fingerprint_also`. Restart the workers.
+2. Put the new files in the controller's data directory and restart it. Workers find it within a few attempts.
+3. Make the new fingerprint `controller_fingerprint` and remove the old one.
+
+The fingerprint is in the server's log line `link_listening`. Losing the old key before step 1 means enrolling every worker again; it is part of the [backup](backup.md).
+
+## Bounds
+
+At most 1,024 sessions, fewer when the open-files limit is lower (the server logs `session_cap_lowered`). 256 connections may be in their handshake, each for at most 10 seconds; an unknown address holds at most 8 of them, and a quarter is kept for addresses that workers came from in the last day. A connection that says nothing for 15 seconds is dead: the worker dials again, and its jobs survive as long as their lease of 30 seconds does. Refused enrollments write at most 20 audit rows an hour. The counters are in [monitoring](monitoring.md); the protocol's messages and versions are in [protocol](protocol.md), and how each part works is documented in the crate `sentinel-link`.

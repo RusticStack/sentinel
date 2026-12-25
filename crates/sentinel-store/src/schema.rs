@@ -309,11 +309,11 @@ mod tests {
         ),
         (
             62,
-            "an older controller would redeem enrollments without binding the node key or copying the approved host policy, and would report capacity without the ceilings",
+            "an older controller would redeem enrollments without copying the approved host policy, and would report capacity without the ceilings",
         ),
         (
             63,
-            "an older controller would write a capacity report without the reported-host columns and would redeem a Tailcat enrollment without the authorized node key",
+            "an older controller would write a capacity report without the reported-host columns",
         ),
         (
             66,

@@ -3,7 +3,7 @@
 
     python3 bench/run_ignored.py [--list-only] PACKAGE TEST_TARGET TEST_NAME
 
-It is the script harness of the q09-fleet-load, queue-explain, backup-drill, remote-cost and tailcat-live contracts
+It is the script harness of the q09-fleet-load, queue-explain, backup-drill and remote-cost contracts
 (bench/contracts/micro/): `cargo test --release --locked -p PACKAGE --test TEST_TARGET -- --ignored --nocapture
 --exact TEST_NAME`; TEST_TARGET may be `lib` for a unit test in the library, run from SENTINEL_SRC (default: the checkout this script is in). The test's own stdout lines that
 start with `{` are JSON reports; they come back inside one record

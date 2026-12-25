@@ -1628,7 +1628,8 @@ fn the_rules_are_accepted_by_nft() {
         link: vec![
             "198.51.100.9:7443".parse().unwrap(),
             "127.0.0.1:9000".parse().unwrap(),
-        ],
+        ]
+        .into(),
     };
     let rules = microvm::net::Policy::new(&host, &guard).rules();
     let file = dir.path().join("egress.nft");
@@ -1669,7 +1670,7 @@ fn a_granted_guest_reaches_out_but_not_the_host_the_link_or_metadata() {
     // the worker's own link endpoint (here a listener standing for the controller).
     let (loopback, loopback_addr) = listener("127.0.0.1");
     let (link, link_addr) = listener("127.0.0.1");
-    setup.guard.link = vec![link_addr];
+    setup.guard.link = vec![link_addr].into();
     let mut watched = vec![loopback, link];
     let mut targets = vec![
         ("127.0.0.1".to_owned(), loopback_addr.port()),
@@ -1734,7 +1735,7 @@ fn a_restored_guest_keeps_its_network_and_its_policy() {
     let mut setup = setup();
     pull();
     let (link, link_addr) = listener("127.0.0.1");
-    setup.guard.link = vec![link_addr];
+    setup.guard.link = vec![link_addr].into();
     let root = tempfile::tempdir().unwrap();
     let workspace = tempfile::tempdir().unwrap();
     let (a_id, a) = start_net(root.path(), &setup, workspace.path(), Network::Egress);
@@ -1855,7 +1856,7 @@ fn a_granted_guest_reaches_no_controller_or_control_service_on_the_worker_host()
         .find(|a| !a.is_loopback())
         .copied()
         .unwrap_or(std::net::Ipv4Addr::LOCALHOST);
-    setup.guard.link = vec![std::net::SocketAddr::from((link, port))];
+    setup.guard.link = vec![std::net::SocketAddr::from((link, port))].into();
     let control6 = std::net::TcpListener::bind("[::1]:0").ok();
     if let Some(listener) = &control6 {
         listener.set_nonblocking(true).unwrap();

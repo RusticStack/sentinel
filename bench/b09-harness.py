@@ -22,9 +22,9 @@ state is registered for removal and removed on exit, on a signal and by the
 `cleanup` command, which is idempotent and touches only b09-named objects.
 
 Fleet mode (`run --fleet FLEET.json`, scenarios `fleet-w{1,3,10}-{steady,burst}`): the controller and the
-Git fixture stay on this host, but every worker runs on a real host of the fleet file, enrolled through the
-Q11 flow (`sentinel admin worker enroll` with the host's Q12 ceilings and priority, then `sentinel worker
-enroll` on the host over the controller's API URL). Ten workers are several identities per host, each with
+Git fixture stay on this host, but every worker runs on a real host of the fleet file, enrolled with
+`sentinel admin worker enroll` (the host's ceilings and priority) and then `sentinel worker enroll` on the host
+over the controller's web address. Ten workers are several identities per host, each with
 its share of the host's ceiling. Records carry the host label of every run. Faults stay confined to this
 host's namespaces, loop devices and Sentinel's own processes, so fleet mode runs the performance scenarios
 only. The fleet file format is in docs/benchmarking.md.
@@ -119,7 +119,6 @@ SCENARIOS["restart-controller-term"] = dict(kind="reliability", workers=3)
 SCENARIOS["restart-worker-kill"] = dict(kind="reliability", workers=3)
 SCENARIOS["noisy-tenant"] = dict(kind="reliability", workers=3, tenants=["acme", "noisy"])
 SCENARIOS["noisy-tenant-control"] = dict(kind="reliability", workers=3, tenants=["acme", "noisy"])
-SCENARIOS["tailcat-relay"] = dict(kind="blocked", workers=1)
 # Fleet scenarios: the same measurements with workers on the fleet file's real hosts (see load_fleet).
 FLEET_SCENARIOS = {}
 for n in (1, 3, 10):
@@ -231,10 +230,6 @@ def load_fleet(path):
         raise SystemExit("fleet file: controller.address must be the IP address the worker hosts dial")
     if (ip.is_loopback and not REHEARSAL) or ip.is_unspecified:
         raise SystemExit("fleet file: controller.address must be reachable from the worker hosts, not loopback")
-    wb = c.get("worker_bootstrap")
-    if not isinstance(wb, dict) or not all(isinstance(wb.get(k), str) and wb[k] for k in ("release_url", "release_sums")):
-        raise SystemExit("fleet file: controller.worker_bootstrap needs release_url and release_sums "
-                         "(the controller serves enrollments only with a [worker_bootstrap] section)")
     hosts = raw.get("hosts")
     if not isinstance(hosts, list) or not hosts:
         raise SystemExit("fleet file: \"hosts\" must list at least one worker host")
@@ -250,8 +245,8 @@ def load_fleet(path):
         for k in ("sentinel", "work_dir"):
             if not (isinstance(h.get(k), str) and h[k].startswith("/")):
                 raise SystemExit(f"fleet file: host {label}: {k} must be an absolute path on that host")
-        if not (isinstance(h.get("api_url"), str) and re.match(r"^https?://", h["api_url"])):
-            raise SystemExit(f"fleet file: host {label}: api_url must be the controller API URL as that host reaches it")
+        if not (isinstance(h.get("api_url"), str) and re.match(r"^https://" if not REHEARSAL else r"^https?://", h["api_url"])):
+            raise SystemExit(f"fleet file: host {label}: api_url must be the controller's https:// URL as that host reaches it")
         ids = h.get("identities", 1)
         if not (isinstance(ids, int) and 1 <= ids <= MAX_IDENTITIES_PER_HOST):
             raise SystemExit(f"fleet file: host {label}: identities must be 1..{MAX_IDENTITIES_PER_HOST}")
@@ -266,9 +261,7 @@ def load_fleet(path):
         out.append({"label": label, "exec": ex, "sentinel": h["sentinel"], "work_dir": h["work_dir"].rstrip("/"),
                     "api_url": h["api_url"], "identities": ids, "ceilings": ceil, "priority": prio,
                     "arch": h.get("arch")})
-    if len({h["api_url"] for h in out}) != 1:
-        raise SystemExit("fleet file: every host must redeem at the same api_url (the controller has one [worker_bootstrap] api_url)")
-    return {"controller": {"address": str(ip), "worker_bootstrap": wb}, "hosts": out}
+    return {"controller": {"address": str(ip)}, "hosts": out}
 
 
 def plan_fleet(fleet, n):
@@ -832,11 +825,6 @@ class Deploy:
                        "high_watermark_bytes = 201326592\n")
         with open(os.path.join(base, "server.toml"), "w") as f:
             f.write(f'listen = "{self.addr}:{LINK_PORT}"\napi_listen = "127.0.0.1:{API_PORT}"\n{storage}')
-            if self.fleet:
-                wb = self.fleet["controller"]["worker_bootstrap"]
-                f.write(f'\n[worker_bootstrap]\ncontroller = "{self.addr}:{LINK_PORT}"\n'
-                        f'release_url = {json.dumps(wb["release_url"])}\nrelease_sums = {json.dumps(wb["release_sums"])}\n'
-                        f'api_url = {json.dumps(self.fleet["hosts"][0]["api_url"])}\n')
         sh(["chown", BENCH_USER, os.path.join(base, "server.toml")])
 
     def start_git(self):
@@ -892,10 +880,9 @@ class Deploy:
     def start_worker(self, i):
         w = self.wk(i)
         if not os.path.exists(w["cfg"]):
-            with open(w["cfg"], "w") as f:
-                f.write(f'controller = "{self.addr}:{LINK_PORT}"\ncontroller_fingerprint = "{self.fingerprint}"\n'
-                        f'worker_name = "b09-w{i}"\nenrollment_file = "{w["enroll"]}"\n')
-            sh(["chown", BENCH_USER, w["cfg"]])
+            with open(w["enroll"]) as f:
+                sh(as_bench([self.bin, "worker", "enroll", "--controller-url", f"http://127.0.0.1:{API_PORT}", "--name", f"b09-w{i}",
+                             "--config", w["cfg"], "--data-dir", w["data"]]), input=f.read())
         self.workers[i - 1]["offset"] = os.path.getsize(w["log"]) if os.path.exists(w["log"]) else 0
         w["proc"] = Proc(self.root, f"worker{i}", [self.bin, "worker", "--config", w["cfg"], "--data-dir", w["data"],
                                                    "--log-format", "json"], w["log"], netns=Net.ns(i)).start()
@@ -939,10 +926,10 @@ class Deploy:
             self.host_facts[h["label"]] = dict(facts, sentinel_sha256=want)
 
     def issue_fleet_enrollments(self):
-        """Q11 + Q12: one enrollment per identity with its approved ceilings and priority, issued before the
+        """One enrollment per identity with its approved ceilings and priority, issued before the
         controller starts (host-local admin needs the database to itself). Secrets stay in memory."""
         for p in self.plan:
-            args = ["worker", "enroll", "--pool", "shared", "--transport", "direct", "--expires-in", "1h",
+            args = ["worker", "enroll", "--pool", "shared", "--expires-in", "1h",
                     "--priority", str(p["priority"])]
             for key, flag in (("cpu_millis", "--cpu-millis"), ("memory_bytes", "--memory-bytes"), ("disk_bytes", "--disk-bytes")):
                 if p["ceilings"] and key in p["ceilings"]:
@@ -965,8 +952,8 @@ class Deploy:
                 json.dump(rec, f)
             on_exit(lambda r=rec_path: fleet_release(r))
             remote_sh(h, f"mkdir -p -- {q(parent)}\n")
-            remote(h, [h["sentinel"], "worker", "enroll", "--api-url", h["api_url"], "--config", cfg, "--data-dir", data,
-                       "--name", p["name"], "--secret-stdin"], stdin=self.secrets.pop(p["index"]) + "\n")
+            remote(h, [h["sentinel"], "worker", "enroll", "--controller-url", h["api_url"], "--config", cfg, "--data-dir", data,
+                       "--name", p["name"]], stdin=self.secrets.pop(p["index"]) + "\n")
             wid = remote(h, ["cat", f"{data}/worker.id"]).stdout.strip()
             rec["worker_id"] = wid
             with open(rec_path, "w") as f:
@@ -1476,17 +1463,9 @@ def r_noisy(d, a, name, spec, chk, obs):
         chk.check("the quiet tenant's p95 queue wait stays under 10 s beside a 40-job backlog", qw is not None and qw < 10_000, qw)
 
 
-def r_blocked(d, a, name, spec, chk, obs):
-    raise Blocked("pinned tailcat v0.6.0 (sha256 d46582137d21f03d...) is not installed on the verification VPS or the workstation, "
-                  "and no download source is recorded in the repository; with it, add [tailcat] enabled=true, binary=<path> to the "
-                  "server and worker TOML (docs/configuration.md) and rerun: "
-                  "python3 bench/b09-harness.py run --scenarios w1-steady --tailcat BINARY")
-
-
 RELIABILITY = {"restart-controller-kill": r_restart_controller, "restart-controller-term": r_restart_controller,
                "restart-worker-kill": r_restart_worker, "partition": r_partition, "partition-long": r_partition, "disk-full-worker": r_disk_full_worker,
-               "disk-full-controller": r_disk_full_controller, "noisy-tenant": r_noisy, "noisy-tenant-control": r_noisy,
-               "tailcat-relay": r_blocked}
+               "disk-full-controller": r_disk_full_controller, "noisy-tenant": r_noisy, "noisy-tenant-control": r_noisy}
 
 
 def take_lock(path):

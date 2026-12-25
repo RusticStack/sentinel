@@ -44,11 +44,6 @@ if [ "${SMOKE_SKIP_PY:-0}" != 1 ]; then
     tail -40 "${TMPDIR:-/var/tmp}/smoke-unit.$$"; echo "FAIL python unit tests"; report FAIL
   fi
   rm -f "${TMPDIR:-/var/tmp}/smoke-unit.$$"
-  if (cd "$repo" && python3 bench/q13-fleet.py selftest) >/dev/null 2>&1; then
-    echo "PASS q13 fleet self-test"; report PASS
-  else
-    echo "FAIL q13 fleet self-test"; report FAIL
-  fi
 fi
 
 for c in "$contracts"/*.json; do

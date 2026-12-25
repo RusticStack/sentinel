@@ -11,12 +11,10 @@ A controller's state is its data directory: the metadata database, the object an
 <dir>/<id>/metadata.sqlite   the database at one instant
 <dir>/<id>/config/…          controller.crt/.key, github-app.json, github-webhook.json,
                              github-sign-in.json, runner-classes.json, source-destinations.json,
-                             tailcat-allow, tailcat/
 <dir>/<id>/backup.json       format sentinel.backup/1: schema, counts, checksums, key ids,
                              started_ms and took_ms
 ```
 
-The empty `tailcat-allow.lock` beside `tailcat-allow` serializes edits of that file; it holds no data, is not backed up and is recreated on first use.
 
 `<id>` is the UTC time the backup started (`20260928T170000Z`), so ids sort by age. Objects and manifests are stored once however many backups name them, so a backup after the first copies only what is new — and every object is **rehashed while it is copied**: a file that no longer matches its digest is reported and not stored, so a backup never preserves rot. A copy an earlier backup left is **reused only after it is rehashed** against the digest the snapshot names (a matching length alone proves nothing): one that rotted in place is replaced from the data directory and counted (`objects.recopied`, `manifests.recopied` in `backup.json`, `objects_recopied` in the report). The cost is one read of the shared store per backup, in exchange for no backup naming a rotted file. A manifest version that does not match its digest at the source fails the backup with `corrupt`, since a backup cannot stand in for it. The controller's own files (`controller.key` and `controller.crt` decide whether workers reconnect) are checksummed too: `backup.json`'s `config_blake3` maps each to its BLAKE3, so rot in a backup's copy is caught by `verify` and refused by `restore` instead of surfacing as workers that will not reconnect.
 

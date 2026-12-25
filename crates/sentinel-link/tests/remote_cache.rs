@@ -197,11 +197,11 @@ impl WorkerProcess {
     fn start(d: &Deployment, id: WorkerId, executor: Arc<Holder>) -> WorkerProcess {
         let handle = Arc::new(worker::Handle::new());
         let config = worker::Config {
-            controller: d.controller.local_addr(),
+            controller: d.controller.local_addr().into(),
+            dialed: Default::default(),
             server: d.controller.fingerprint(),
             also_pinned: Vec::new(),
             worker: id,
-            name: "builder".into(),
             hello: Hello {
                 protocol_min: ProtocolVersion(1),
                 protocol_max: sentinel_protocol::negotiate::SUPPORTED_MAX,
@@ -219,21 +219,14 @@ impl WorkerProcess {
                 disk_bytes: 64 << 30,
                 ..sentinel_protocol::negotiate::Profile::default()
             },
-            transport: sentinel_link::session::TransportStats::default(),
             remote_cache: true,
         };
-        let enrollment = Some(d.enrollment());
+        let enrollment = d.enrollment();
         let grip = Arc::clone(&handle);
-        let thread = thread::spawn(move || {
-            worker::run(
-                config,
-                Identity::generate("w").unwrap(),
-                enrollment,
-                &*executor,
-                &grip,
-                &|_| {},
-            )
-        });
+        let identity = Identity::generate("w").unwrap();
+        sentinel_link::testing::enroll(&d.store, &enrollment, config.worker, &identity).unwrap();
+        let thread =
+            thread::spawn(move || worker::run(config, identity, &*executor, &grip, &|_| {}));
         WorkerProcess {
             handle,
             thread: Some(thread),

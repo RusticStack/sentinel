@@ -1,5 +1,5 @@
-//! Redeeming an enrollment over HTTPS (Q11): the secret authorizes the TLS fingerprint and the Tailcat
-//! node key the machine presents, both bound to the pool in the one transaction that spends it.
+//! Redeeming an enrollment: the secret authorizes the TLS fingerprint the machine presents, bound to the pool in
+//! the one transaction that spends it.
 
 use sentinel_auth::secret::{Digest, Secret};
 use sentinel_core::{PoolId, UnixMillis, WorkerId};
@@ -9,7 +9,7 @@ use sentinel_store::{
     auth::Authority,
     local_auth,
     tenancy::{self, PoolKind},
-    workers::{self, EnrollmentTerms, HostPolicy, NodeKey, Presentation},
+    workers::{self, EnrollmentTerms, HostPolicy, Presentation},
 };
 
 const NOW: UnixMillis = UnixMillis(1_000);
@@ -29,10 +29,6 @@ fn negotiated() -> Negotiated {
 
 fn fingerprint() -> Digest {
     Secret::generate().digest()
-}
-
-fn key(byte: u8) -> NodeKey {
-    [byte; 32]
 }
 
 struct Fixture {
@@ -59,7 +55,7 @@ fn fixture() -> Fixture {
     Fixture { dir, store, pool }
 }
 
-fn issue(store: &Store, pool: PoolId, tailcat: bool) -> workers::Enrollment {
+fn issue(store: &Store, pool: PoolId) -> workers::Enrollment {
     let terms = EnrollmentTerms {
         pool,
         lifetime_ms: LIFETIME_MS,
@@ -69,7 +65,6 @@ fn issue(store: &Store, pool: PoolId, tailcat: bool) -> workers::Enrollment {
             disk_bytes: None,
             priority: 3,
         },
-        tailcat,
     };
     store
         .writer()
@@ -88,11 +83,10 @@ fn present(
     secret: Secret,
     worker: WorkerId,
     fp: Digest,
-    node_key: Option<NodeKey>,
     now: i64,
 ) -> Result<Option<workers::Worker>, Error> {
     store.writer().write(move |tx| {
-        workers::redeem_presented(
+        workers::redeem(
             tx,
             &secret,
             Presentation {
@@ -101,8 +95,8 @@ fn present(
                 name: "builder",
                 negotiated: negotiated(),
             },
-            node_key,
             at(now),
+            workers::UNATTRIBUTED,
         )
     })
 }
@@ -125,42 +119,21 @@ fn status(f: &Fixture, enrollment: &workers::Enrollment) -> workers::EnrollmentS
 }
 
 #[test]
-fn one_redemption_binds_the_fingerprint_and_the_node_key_to_the_enrollments_pool() {
+fn one_redemption_binds_the_fingerprint_to_the_enrollments_pool() {
     let f = fixture();
     let other = create_pool(&f.store, "elsewhere");
-    let enrollment = issue(&f.store, f.pool, true);
+    let enrollment = issue(&f.store, f.pool);
     let (worker, fp) = (WorkerId::new(), fingerprint());
 
-    let enrolled = present(
-        &f.store,
-        secret_of(&enrollment),
-        worker,
-        fp,
-        Some(key(7)),
-        2_000,
-    )
-    .unwrap()
-    .unwrap();
+    let enrolled = present(&f.store, secret_of(&enrollment), worker, fp, 2_000)
+        .unwrap()
+        .unwrap();
     assert_eq!((enrolled.id, enrolled.pool), (worker, f.pool));
     assert_eq!(enrolled.policy.cpu_millis, Some(4_000));
     assert_eq!(enrolled.policy.priority, 3);
 
-    let known = f
-        .store
-        .read(|c| workers::authenticate_bound(c, &fp, &key(7)))
-        .unwrap();
+    let known = f.store.read(|c| workers::authenticate(c, &fp)).unwrap();
     assert_eq!((known.id, known.pool), (worker, f.pool));
-    assert_eq!(
-        f.store.read(workers::admitted_node_keys).unwrap(),
-        vec![(worker, key(7))]
-    );
-    assert!(
-        f.store
-            .read(|c| workers::pending_node_keys(c, at(2_000)))
-            .unwrap()
-            .is_empty(),
-        "a spent enrollment no longer holds a key"
-    );
     assert_eq!(status(&f, &enrollment), workers::EnrollmentState::Redeemed);
     // The worker belongs to the enrollment's pool only.
     let in_pool = |pool| {
@@ -175,22 +148,21 @@ fn one_redemption_binds_the_fingerprint_and_the_node_key_to_the_enrollments_pool
 #[test]
 fn a_secret_is_single_use_for_every_other_machine() {
     let f = fixture();
-    let enrollment = issue(&f.store, f.pool, true);
+    let enrollment = issue(&f.store, f.pool);
     let secret = || secret_of(&enrollment);
     let (worker, fp) = (WorkerId::new(), fingerprint());
-    present(&f.store, secret(), worker, fp, Some(key(1)), 2_000)
+    present(&f.store, secret(), worker, fp, 2_000)
         .unwrap()
         .unwrap();
 
-    // A second machine, a second key on the same identity, and a second identity on the same key.
-    for (id, print, node) in [
-        (WorkerId::new(), fingerprint(), key(2)),
-        (worker, fp, key(2)),
-        (worker, fingerprint(), key(1)),
-        (WorkerId::new(), fp, key(1)),
+    // A second machine, the same identifier with another certificate, and the reverse.
+    for (id, print) in [
+        (WorkerId::new(), fingerprint()),
+        (worker, fingerprint()),
+        (WorkerId::new(), fp),
     ] {
         assert!(
-            present(&f.store, secret(), id, print, Some(node), 2_500)
+            present(&f.store, secret(), id, print, 2_500)
                 .unwrap()
                 .is_none()
         );
@@ -207,20 +179,17 @@ fn a_secret_is_single_use_for_every_other_machine() {
 #[test]
 fn the_same_machine_may_repeat_the_call_whose_answer_was_lost_but_only_for_a_while() {
     let f = fixture();
-    let enrollment = issue(&f.store, f.pool, true);
+    let enrollment = issue(&f.store, f.pool);
     let secret = || secret_of(&enrollment);
     let (worker, fp) = (WorkerId::new(), fingerprint());
-    let first = present(&f.store, secret(), worker, fp, Some(key(5)), 2_000)
+    let first = present(&f.store, secret(), worker, fp, 2_000)
         .unwrap()
         .unwrap();
 
-    let again = present(&f.store, secret(), worker, fp, Some(key(5)), 3_000)
+    let again = present(&f.store, secret(), worker, fp, 3_000)
         .unwrap()
         .unwrap();
-    assert_eq!(
-        (again.id, again.pool, again.node_key),
-        (first.id, first.pool, first.node_key)
-    );
+    assert_eq!((again.id, again.pool), (first.id, first.pool));
     assert_eq!(
         f.store
             .read(|c| workers::in_pool(c, Authority::HostLocal, f.pool))
@@ -232,7 +201,7 @@ fn the_same_machine_may_repeat_the_call_whose_answer_was_lost_but_only_for_a_whi
 
     let late = 2_000 + workers::REPLAY_WINDOW_MS + 1;
     assert!(
-        present(&f.store, secret(), worker, fp, Some(key(5)), late)
+        present(&f.store, secret(), worker, fp, late)
             .unwrap()
             .is_none()
     );
@@ -243,7 +212,7 @@ fn the_same_machine_may_repeat_the_call_whose_answer_was_lost_but_only_for_a_whi
         .write(move |tx| workers::revoke(tx, Authority::HostLocal, worker, at(3_500)))
         .unwrap();
     assert!(
-        present(&f.store, secret(), worker, fp, Some(key(5)), 4_000)
+        present(&f.store, secret(), worker, fp, 4_000)
             .unwrap()
             .is_none()
     );
@@ -252,8 +221,8 @@ fn the_same_machine_may_repeat_the_call_whose_answer_was_lost_but_only_for_a_whi
 #[test]
 fn an_expired_withdrawn_or_wrong_secret_is_refused_and_leaves_nothing_behind() {
     let f = fixture();
-    let expired = issue(&f.store, f.pool, false);
-    let withdrawn = issue(&f.store, f.pool, false);
+    let expired = issue(&f.store, f.pool);
+    let withdrawn = issue(&f.store, f.pool);
     let id = withdrawn.id;
     f.store
         .writer()
@@ -267,7 +236,7 @@ fn an_expired_withdrawn_or_wrong_secret_is_refused_and_leaves_nothing_behind() {
         (Secret::generate(), 2_000),
     ] {
         assert!(
-            present(&f.store, secret, WorkerId::new(), fingerprint(), None, when)
+            present(&f.store, secret, WorkerId::new(), fingerprint(), when)
                 .unwrap()
                 .is_none()
         );
@@ -278,7 +247,6 @@ fn an_expired_withdrawn_or_wrong_secret_is_refused_and_leaves_nothing_behind() {
             secret_of(&expired),
             WorkerId::new(),
             fingerprint(),
-            None,
             after_expiry - 1
         )
         .unwrap()
@@ -291,7 +259,7 @@ fn an_expired_withdrawn_or_wrong_secret_is_refused_and_leaves_nothing_behind() {
 #[test]
 fn an_enrollment_of_a_deactivated_pool_is_refused() {
     let f = fixture();
-    let enrollment = issue(&f.store, f.pool, false);
+    let enrollment = issue(&f.store, f.pool);
     let pool = f.pool;
     f.store
         .writer()
@@ -309,7 +277,6 @@ fn an_enrollment_of_a_deactivated_pool_is_refused() {
             secret_of(&enrollment),
             WorkerId::new(),
             fingerprint(),
-            None,
             2_000
         )
         .unwrap()
@@ -319,58 +286,19 @@ fn an_enrollment_of_a_deactivated_pool_is_refused() {
 }
 
 #[test]
-fn the_transport_must_match_what_the_enrollment_was_issued_for() {
+fn a_taken_identity_leaves_the_enrollment_for_the_real_machine() {
     let f = fixture();
-    let tailcat = issue(&f.store, f.pool, true);
-    let direct = issue(&f.store, f.pool, false);
-    assert!(
-        present(
-            &f.store,
-            secret_of(&tailcat),
-            WorkerId::new(),
-            fingerprint(),
-            None,
-            2_000
-        )
-        .unwrap()
-        .is_none(),
-        "a Tailcat enrollment needs the node key"
-    );
-    assert!(
-        present(
-            &f.store,
-            secret_of(&direct),
-            WorkerId::new(),
-            fingerprint(),
-            Some(key(1)),
-            2_000
-        )
-        .unwrap()
-        .is_none(),
-        "a direct enrollment takes none"
-    );
-    assert_eq!(status(&f, &tailcat), workers::EnrollmentState::Pending);
-    assert_eq!(status(&f, &direct), workers::EnrollmentState::Pending);
-}
-
-#[test]
-fn a_taken_identity_or_key_leaves_the_enrollment_for_the_real_machine() {
-    let f = fixture();
-    let first = issue(&f.store, f.pool, true);
+    let first = issue(&f.store, f.pool);
     let (worker, fp) = (WorkerId::new(), fingerprint());
-    present(&f.store, secret_of(&first), worker, fp, Some(key(1)), 2_000)
+    present(&f.store, secret_of(&first), worker, fp, 2_000)
         .unwrap()
         .unwrap();
 
-    let second = issue(&f.store, f.pool, true);
-    // The fingerprint, the worker identifier and the node key of a bound machine are each taken.
-    for (id, print, node) in [
-        (WorkerId::new(), fp, key(2)),
-        (worker, fingerprint(), key(2)),
-        (WorkerId::new(), fingerprint(), key(1)),
-    ] {
+    let second = issue(&f.store, f.pool);
+    // The fingerprint and the worker identifier of a bound machine are each taken.
+    for (id, print) in [(WorkerId::new(), fp), (worker, fingerprint())] {
         assert!(matches!(
-            present(&f.store, secret_of(&second), id, print, Some(node), 2_500),
+            present(&f.store, secret_of(&second), id, print, 2_500),
             Err(Error::Conflict)
         ));
         assert_eq!(status(&f, &second), workers::EnrollmentState::Pending);
@@ -381,7 +309,6 @@ fn a_taken_identity_or_key_leaves_the_enrollment_for_the_real_machine() {
             secret_of(&second),
             WorkerId::new(),
             fingerprint(),
-            Some(key(2)),
             2_600
         )
         .unwrap()
@@ -390,77 +317,15 @@ fn a_taken_identity_or_key_leaves_the_enrollment_for_the_real_machine() {
 }
 
 #[test]
-fn a_key_an_administrator_authorized_is_redeemed_by_that_identifier_and_key_only() {
-    let f = fixture();
-    let enrollment = issue(&f.store, f.pool, true);
-    let (worker, fp) = (WorkerId::new(), fingerprint());
-    let id = enrollment.id;
-    f.store
-        .writer()
-        .write(move |tx| {
-            workers::authorize_node_key(tx, Authority::HostLocal, id, worker, key(4), at(1_500))
-        })
-        .unwrap();
-
-    for (who, node) in [(WorkerId::new(), key(4)), (worker, key(5))] {
-        assert!(
-            present(
-                &f.store,
-                secret_of(&enrollment),
-                who,
-                fingerprint(),
-                Some(node),
-                2_000
-            )
-            .unwrap()
-            .is_none()
-        );
-    }
-    assert_eq!(status(&f, &enrollment), workers::EnrollmentState::Pending);
-    present(
-        &f.store,
-        secret_of(&enrollment),
-        worker,
-        fp,
-        Some(key(4)),
-        2_100,
-    )
-    .unwrap()
-    .unwrap();
-
-    // A key reserved for another pending enrollment is not claimable through this one.
-    let reserved = issue(&f.store, f.pool, true);
-    let free = issue(&f.store, f.pool, true);
-    let (holder, rid) = (WorkerId::new(), reserved.id);
-    f.store
-        .writer()
-        .write(move |tx| {
-            workers::authorize_node_key(tx, Authority::HostLocal, rid, holder, key(6), at(2_200))
-        })
-        .unwrap();
-    assert!(matches!(
-        present(
-            &f.store,
-            secret_of(&free),
-            WorkerId::new(),
-            fingerprint(),
-            Some(key(6)),
-            2_300
-        ),
-        Err(Error::Conflict)
-    ));
-}
-
-#[test]
 fn a_failure_between_the_steps_spends_nothing_and_survives_a_restart() {
     let f = fixture();
-    let enrollment = issue(&f.store, f.pool, true);
+    let enrollment = issue(&f.store, f.pool);
     let (worker, fp) = (WorkerId::new(), fingerprint());
     let secret = secret_of(&enrollment);
 
     // The redemption is applied and then the transaction fails before it commits, as a crash would.
     let attempt = f.store.writer().write(move |tx| {
-        let enrolled = workers::redeem_presented(
+        let enrolled = workers::redeem(
             tx,
             &secret,
             Presentation {
@@ -469,20 +334,14 @@ fn a_failure_between_the_steps_spends_nothing_and_survives_a_restart() {
                 name: "builder",
                 negotiated: negotiated(),
             },
-            Some(key(1)),
             at(2_000),
+            workers::UNATTRIBUTED,
         )?;
         assert!(enrolled.is_some());
         Err::<(), _>(Error::Conflict)
     });
     assert!(attempt.is_err());
     assert_eq!(status(&f, &enrollment), workers::EnrollmentState::Pending);
-    assert!(
-        f.store
-            .read(workers::admitted_node_keys)
-            .unwrap()
-            .is_empty()
-    );
     assert!(matches!(
         f.store.read(|c| workers::authenticate(c, &fp)),
         Err(Error::NotFound)
@@ -493,16 +352,9 @@ fn a_failure_between_the_steps_spends_nothing_and_survives_a_restart() {
     drop(store);
     let store = Store::open(dir.path().join("metadata.sqlite"), Durability::Normal).unwrap();
     assert!(
-        present(
-            &store,
-            secret_of(&enrollment),
-            worker,
-            fp,
-            Some(key(1)),
-            3_000
-        )
-        .unwrap()
-        .is_some()
+        present(&store, secret_of(&enrollment), worker, fp, 3_000)
+            .unwrap()
+            .is_some()
     );
     drop(store);
     let store = Store::open(dir.path().join("metadata.sqlite"), Durability::Normal).unwrap();
@@ -513,17 +365,12 @@ fn a_failure_between_the_steps_spends_nothing_and_survives_a_restart() {
             .len(),
         1
     );
-    assert_eq!(
-        store.read(workers::admitted_node_keys).unwrap(),
-        vec![(worker, key(1))]
-    );
     assert!(
         present(
             &store,
             secret_of(&enrollment),
             WorkerId::new(),
             fingerprint(),
-            Some(key(2)),
             3_100
         )
         .unwrap()
@@ -541,7 +388,6 @@ fn refused_secrets_write_a_bounded_number_of_audit_rows() {
                 Secret::generate(),
                 WorkerId::new(),
                 fingerprint(),
-                None,
                 2_000
             )
             .unwrap()
@@ -551,13 +397,12 @@ fn refused_secrets_write_a_bounded_number_of_audit_rows() {
     assert_eq!(refusals(&f.store), workers::REFUSAL_ROWS_PER_PEER as usize);
 
     // A legitimate redemption still audits itself after the flood.
-    let enrollment = issue(&f.store, f.pool, false);
+    let enrollment = issue(&f.store, f.pool);
     present(
         &f.store,
         secret_of(&enrollment),
         WorkerId::new(),
         fingerprint(),
-        None,
         2_100,
     )
     .unwrap()
