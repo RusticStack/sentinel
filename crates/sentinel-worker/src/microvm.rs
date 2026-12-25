@@ -857,7 +857,7 @@ struct Client {
 fn connect(socket: &Path, deadline: Instant, alive: &mut dyn FnMut() -> bool) -> Result<Client> {
     loop {
         let attempt = (|| -> io::Result<Client> {
-            let mut stream = UnixStream::connect(socket)?;
+            let mut stream = fcapi::dial(socket)?;
             // The handshake never outlives the caller's deadline: a cancel to a frozen VMM must not wait out 5 s.
             let left = deadline.saturating_duration_since(Instant::now());
             stream.set_read_timeout(Some(
@@ -1693,7 +1693,7 @@ impl Plan<'_> {
         let api = self.dir.join("api.sock");
         let deadline = Instant::now() + RESTORE_TIMEOUT;
         loop {
-            if UnixStream::connect(&api).is_ok() {
+            if fcapi::dial(&api).is_ok() {
                 return Ok(());
             }
             if self.cancel.load(Ordering::Acquire) {
