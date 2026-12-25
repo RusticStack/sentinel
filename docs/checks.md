@@ -72,16 +72,16 @@ operator's diagnostic, and a manual focused run must never satisfy the full
 acceptance aggregate.
 
 A **settled delivery** still owes an answer when the event was a real trigger
-but nothing could run: `failed:no_pipeline`, `failed:pipeline_invalid`,
-`failed:image_unpinned`, `failed:source_unavailable` and the other permanent
+but nothing could run: `failed:pipeline_invalid`, `failed:image_unresolved`,
+`failed:source_unavailable` and the other permanent
 outcomes publish a **completed** `sentinel / ci` so a required check does not
 stay pending forever. `ignored:no_trigger`, `ignored:fork_pr`,
 `ignored:merge_unavailable`, `ignored:merge_group_merged`,
 `ignored:merge_group_destroyed` and `ignored:merge_group_repository` publish a
 completed check with the **neutral** conclusion ("not executed", with the
-reason). `ignored:duplicate`, `ignored:superseded`, `ignored:ref_deleted` and
-`ignored:merge_group_duplicate` publish nothing: the transition already has a
-check (or no commit exists), and a second one would impersonate it.
+reason). `ignored:no_pipeline`, `ignored:duplicate`, `ignored:superseded`, `ignored:ref_deleted` and
+`ignored:merge_group_duplicate` publish nothing: the repository did not ask for a check, the
+transition already has one (or no commit exists), and a second one would impersonate it.
 
 Tag pushes publish from the peeled commit once a run exists; a tag *resolution
 failure* publishes nothing, because a tag object is not a commit a check can
@@ -334,35 +334,29 @@ outcome and replayed identically. Damage (an unreadable run, a job set that does
 not match its run) and a stale snapshot still fail the event.
 
 **Lifecycle events** disable first and verify after. A deletion or suspension
-event disables issuance immediately; an access removal, rename, transfer,
-deletion or archival revokes the binding in the receipt transaction —
-credential destroyed, version bumped. The reconcile lane
+event disables issuance immediately; an access removal, transfer, deletion or
+archival ends the binding in the receipt transaction. A rename ends nothing. The reconcile lane
 (`sentinel-checks::reconcile`) then drains `github_refresh`, a durable queue
-of installation (kind 0) and repository (kind 1) passes seeded at startup,
+of installation passes seeded at startup,
 scheduled by control events and re-due every five minutes. Each pass reads its
 target, calls the GitHub API **outside** the writer, and commits the answer
 fenced on the row's sequence — a stale pass can never overwrite a newer
 schedule.
 
-- Kind 0 applies an authenticated installation snapshot through the same
-  `sources_forge::refresh` a binding flow uses (lifecycle-version fenced), then
-  reconciles the bound repository set against the installation's actual list:
-  a repository no longer granted, renamed, transferred or archived loses its
-  binding. The list is paged to a bound of ten pages; a truncated list proves
-  membership, never absence.
-- Kind 1 verifies one binding's repository ID, owner account and exact clone
-  URL; anything but an exact match revokes.
-- A verified installation 404 disables it and revokes every binding that
-  trusted it — a reinstalled App is a new identity. Every other failure is
+- A pass applies an authenticated installation snapshot through the same
+  `sources_forge::refresh` a binding flow uses (lifecycle-version fenced), and
+  brings the tenant's repositories in step with the installation's list
+  (`forge_repos`, [sources](sources.md#repositories-of-a-github-installation)).
+  The list is paged to a bound of 5,000 repositories; a truncated list proves
+  presence, never absence. At most 200 changes are written at once, and the
+  rest follow in the next pass, which comes immediately.
+- A verified installation 404 disables it and ends every binding that
+  trusted it. A reinstalled App is a new installation; bound to the same tenant, it gives the repositories back. Every other failure is
   transport-class: retried under bounded back-off, never a revocation.
-- **Revocations are fenced on the binding's version.** The pass reads the bound
-  set with each binding's version *before* it asks GitHub, and the revocation
-  applies only while the binding still has that version: a repository rebound
-  between the read and the write keeps its new binding, and the next periodic
-  pass judges it afresh.
+- **Changes are fenced on the binding's version.** A repository that changed between the read and the write keeps what it
+  has, and the next pass judges it afresh.
 - **A poison row cannot spin the lane.** Every pass outcome moves the row's
-  `next_ms` into the future. A target the store cannot decode (a corrupt
-  binding blob) is parked under the retry back-off like any failed pass, and
+  `next_ms` into the future. A target the store cannot decode is parked under the retry back-off like any failed pass, and
   after twelve failures the row waits an hour between attempts; a pass that
   could not record its outcome at all backs the lane off instead of picking the
   same row again at once. The same holds for a row whose stored content cannot

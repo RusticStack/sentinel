@@ -51,9 +51,9 @@ A super administrator is **not** a member of a tenant: API reads under `/tenants
 
 ## 4. GitHub App and repositories
 
-**GitHub.** With `public_url` set, the master key present and none of `github-app.json`, `github-webhook.json` or `github-sign-in.json` in `D`, a platform administrator with a recent [step-up](step-up.md) creates the App from the web interface: GitHub registers it from a manifest, the controller seals its key, client secret and webhook secret, and the installation is bound to the tenant ([one-click GitHub App setup](github-app.md#the-flow)). The file-based alternative, and the only one for GitHub Enterprise Server, is [GitHub ingress](deployment.md#github-ingress). Repositories of a bound installation are then bound to sources ([sources](sources.md)).
+**GitHub.** With `public_url` set, the master key present and none of `github-app.json`, `github-webhook.json` or `github-sign-in.json` in `D`, a platform administrator with a recent [step-up](step-up.md) creates the App from the web interface: GitHub registers it from a manifest, the controller seals its key, client secret and webhook secret, and the installation is bound to the tenant ([one-click GitHub App setup](github-app.md#the-flow)). The file-based alternative, and the only one for GitHub Enterprise Server, is [GitHub ingress](deployment.md#github-ingress). On the repositories page, add one, several or all of the installation's repositories; each then says whether it has a pipeline that compiles, and offers one that fits ([sources](sources.md#repositories-of-a-github-installation)).
 
-**Any other Git remote.** A source is created and bound on the host, and its events arrive through the `post-receive` hook or bounded polling:
+**Any other Git remote** is added on the same page, with a read-only deploy token or key; a platform administrator allows its server once. Its events arrive through the `post-receive` hook or bounded polling. On the host, with the controller stopped:
 
 ```sh
 sentinel admin source create --data-dir D --actor usr_… --tenant tnt_… --name app
@@ -120,7 +120,7 @@ sentinel run dispatch --repo app --pipeline .sentinel.yml --source https://git.e
 sentinel wait RUN          # exit 0 passed, 8 finished otherwise, 7 deadline
 ```
 
-Images are pinned `name@sha256:…`; a host without outbound network needs them in the worker account's Podman store beforehand ([fully local operation](deployment.md#fully-local-operation)).
+An image is named by tag or by digest ([images](pipeline-schema.md#images)); a host without outbound network needs `name@sha256:…` and the image in the worker account's Podman store beforehand ([fully local operation](deployment.md#fully-local-operation)).
 
 ## 9. Inspect a failure
 

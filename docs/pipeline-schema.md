@@ -201,11 +201,27 @@ The compiler validates cross-job references and produces a canonical form:
 - Jobs are sorted by name, then ordered by Kahn's algorithm with a name-ordered ready set, so the execution order is a pure function of the DAG and does not change when unrelated jobs are edited. `needs` become ascending indices into that order, every one smaller than the job's own index.
 - A 128-bit digest over the canonical form identifies the compiled pipeline. Reordering job declarations or `needs` lists yields the same digest; any semantic change yields a different one. The digest is FNV-1a, for equality only, never for trust.
 
+## Images
+
+An image is named as Docker names one: `rust:1` is `docker.io/library/rust:1`, and a name without a tag means `latest`. When a run
+is created, the controller asks the registry which digest the tag names at that moment and records it, so every job of the
+run that names the same image, every attempt and every rerun uses the same bytes. A new run asks again. `GET
+/runs/{id}/sources` shows what each name meant. An image named by digest is not asked about.
+
+- An answer stands for 60 seconds. When a registry is down or limits requests, the last answer of the past 24 hours is used;
+  without one, the push is tried again for about a minute, and then the pipelines that need the image are refused by name.
+- A private image needs the job's `registry_auth` ([secrets](secrets.md)). The controller sends it only to the sign-in service that
+  the registry it is for names, and only for events that may use secrets. A run started by hand carries no secrets, so its
+  images are public ones.
+- Registries are asked over HTTPS and only at public addresses. An internal registry has to be listed in
+  [`manual_destinations`](configuration.md) on the controller; without that, name its images by digest.
+- A pipeline that has to be reproducible across runs names the image by digest.
+
 ## Run specification
 
-> Execution admission: a job's image digest **and** platform must be durably recorded on the job (`runs::resolve_image`, migration 12) before `jobs::lease` will hand it to a worker; a tag-only or digest-only reference is not executable.
+> Execution admission: a job's image digest **and** platform must be durably recorded on the job (`runs::resolve_image`, migration 12) before `jobs::lease` will hand it to a worker.
 
-`RunSpec` binds one compiled pipeline to one exact source and is written once per run, never edited. It holds a `PinnedSource` (repository, full lowercase hex SHA-1 or SHA-256, optional ref name kept as provenance only), the `CompiledPipeline`, and one `ImageRef` per job. An image reference is parsed into name, tag and digest; it is *pinned* when it carries a `sha256` digest. Tag-only references are resolved by the first worker to pull them and the digest is recorded on the run, so every later attempt uses the same bytes; a pin can be set once and never changed.
+`RunSpec` binds one compiled pipeline to one exact source and is written once per run, never edited. It holds a `PinnedSource` (repository, full lowercase hex SHA-1 or SHA-256, optional ref name kept as provenance only), the `CompiledPipeline`, and one `ImageRef` per job. An image reference is parsed into name, tag and digest; it is *pinned* when it carries a `sha256` digest. The controller resolves a tag when it creates the run ([images](#images)); a pin can be set once and never changed.
 
 The spec is persisted as one format byte plus a postcard-encoded blob in the store's `run_specs` table alongside the run, in the same transaction that creates the job rows. Jobs with no dependencies and no `if` are created `Queued`, the rest `Blocked` (a job with an `if` waits even with nothing to depend on, because its condition reads the run's event, which is recorded after the run row); dependency indices are read from the spec, not duplicated in rows. `get_run_spec` returns exactly what was written and rejects blobs with an unknown format byte instead of misreading them.
 
@@ -324,7 +340,7 @@ jobs:
 - A run may ask for fresh execution of all its tasks (`fresh: true` on a manual dispatch, and every rerun — [API](api.md#routes)), which bypasses the store and seals nothing.
 - A spec whose jobs state `reuse` is stored as run spec format 14 ([compatibility](compatibility.md)), so a worker that predates it refuses the spec instead of running a job it cannot tell is reusable.
 
-`sentinel pipeline validate <file>` runs the same loader, decoder and compiler as the server on any platform, prints nothing on success, and on failure prints `<file>: <stage>: <path>: <message>` and exits 1. `sentinel pipeline explain <file> [--json]` prints the compiled view: digest, triggers (with their ref filters), concurrency, every job in execution order with its dependencies, image and pin status, condition, budgets, steps, caches, artifacts, secrets and any `reuse` declaration; a **requires** section (repository read, secret names to grant, cache scopes, artifact storage, registry access for unpinned images); and an **unresolved until runtime** list naming each expression with the phase that resolves it. Nothing unresolved is given a value: `hash_files` keys are shown as their template, secrets as names, and unpinned images as needing resolution at first pull. `--json` emits the `sentinel.explain/1` shape for tools and agents; `trigger_filters` lists each declared kind's patterns (empty for an unfiltered kind).
+`sentinel pipeline validate <file>` runs the same loader, decoder and compiler as the server on any platform, prints nothing on success, and on failure prints `<file>: <stage>: <path>: <message>` and exits 1. `sentinel pipeline explain <file> [--json]` prints the compiled view: digest, triggers (with their ref filters), concurrency, every job in execution order with its dependencies, image and pin status, condition, budgets, steps, caches, artifacts, secrets and any `reuse` declaration; a **requires** section (repository read, secret names to grant, cache scopes, artifact storage, registry access for unpinned images); and an **unresolved until runtime** list naming each expression with the phase that resolves it. Nothing unresolved is given a value: `hash_files` keys are shown as their template, secrets as names, and images named by tag as needing resolution when a run is created. `--json` emits the `sentinel.explain/1` shape for tools and agents; `trigger_filters` lists each declared kind's patterns (empty for an unfiltered kind).
 
 ## Named pipelines
 
@@ -352,7 +368,7 @@ pipelines:                   # 1–16 names, [a-z0-9][a-z0-9_-]{0,63}
   in the document's order (the unnamed pipeline first, then the named ones by name), and each run is
   created with its own spec, its own jobs and its own provenance naming the delivery. A pipeline no
   trigger of which matches is not run; a delivery none of them matches settles `ignored:no_trigger`
-  as before. A pipeline that cannot run (an image without a digest, an artifact class the deployment
+  as before. A pipeline that cannot run (an image its registry does not have, an artifact class the deployment
   does not define) is refused alone and publishes a failed check; the others run. Their runs are
   created in one transaction, so a crash leaves all of them or none, and every run's provenance names the delivery it came from
   ([intake](intake.md#resolution)).

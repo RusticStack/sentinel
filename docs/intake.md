@@ -410,17 +410,17 @@ The compiled `on:` policy decides whether the event is one this pipeline wants
 | `ignored:merge_group_destroyed`, `ignored:merge_group_merged` | The group was destroyed: its run was cancelled, or it never ran. The destroyed delivery settles with the first and the deliveries it overtook with the second. |
 | `ignored:merge_group_repository` | The group's head repository is no longer the bound one. |
 | `ignored:superseded` | The repository already moved past this push: the newest dispatched transition starts where it ended, or (for a branch) its revision is in the newest dispatched revision's history. |
-| `failed:tenant_suspended`, `failed:binding_revoked`, `failed:access_removed` | The binding authorizes nothing any more: the tenant is suspended, the binding revoked (including a `repository` rename revoking an App binding), or the App installation suspended, deleted or without the permissions it needs. |
-| `failed:destination_refused` | The deployment's `source-destinations.json` no longer approves the binding's remote; nothing was fetched. |
+| `failed:tenant_suspended`, `failed:binding_revoked`, `failed:access_removed` | The binding authorizes nothing any more: the tenant is suspended, the repository removed, or access to it lost: withdrawn on GitHub, or the App installation suspended, deleted or without the permissions it needs. |
+| `failed:destination_refused` | The deployment no longer approves the binding's server; nothing was fetched. |
 | `ignored:no_trigger` | The pipeline at that revision does not declare this event or ref. |
 | `ignored:fork_pr`, `ignored:merge_unavailable` | Pull-request trust refusals (above). |
 | `failed:merge_group_terms` | A `merge_group` delivery arrived without its recorded terms — it cannot be resolved and is refused rather than run. |
-| `failed:no_pipeline` | The bound pipeline path does not exist at the revision. |
-| `failed:pipeline_invalid` | It exists but does not load, decode or compile; the error, with its line where it has one, is in the check's summary and the `intake_settled` log line. |
-| `failed:image_unpinned` | A job's image is not digest-pinned; execution admission does not resolve tags. Of several matching pipelines only the refused ones do not run: the delivery is dispatched with reason `pipelines_refused`, and one failed check names them. |
+| `ignored:no_pipeline` | The repository has no pipeline file at the revision. |
+| `failed:pipeline_invalid` | It exists but does not load, decode or compile; the error, with its line where it has one, is kept with the delivery (`GET /tenants/{slug}/repos/{name}/deliveries`), in the check's summary and in the `intake_settled` log line. |
+| `failed:image_unresolved` | A job's image is not in its registry, or its registry gave no answer for about a minute ([images](pipeline-schema.md#images)). Of several matching pipelines only the refused ones do not run: the delivery is dispatched with reason `pipelines_refused`, and one failed check names them. |
 | `failed:no_forge_association`, `failed:pr_metadata` | A pull request arrived without the association or terms that prove it. |
 | `failed:source_unavailable` | No usable credential exists for the binding. |
-| `retried:source_unreachable`, `retried:github_unavailable` | A transient fetch or provider fault; the delivery stays open and the same attempt budget applies. |
+| `retried:source_unreachable`, `retried:github_unavailable`, `retried:registry_unreachable` | A transient fault of the Git server, GitHub or an image registry; the delivery stays open and the same attempt budget applies. |
 | `retried:source_changed`, `retried:store_unavailable`, `retried:store_fault` | The binding was rotated or changed between lookup and issuance, or the store was busy or faulted; the next attempt looks the binding up again. |
 | `retried:merge_pending` | The pull request's merge ref is absent or still names a merge for an older head; GitHub may simply not have recomputed it yet, so the delivery stays open under the same budget. |
 | `failed:resolution_attempts` | Repeated transient faults spent the attempt budget. |
@@ -559,7 +559,7 @@ above, which supersedes a push the branch already moved past.
   `openssl`): resolution over a real repository served on loopback HTTPS — a
   push dispatching with exact provenance, duplicate and superseded refusals,
   the policy refusing a branch, annotated-tag peeling, the explicit
-  `no_pipeline`/`pipeline_invalid`/`image_unpinned` outcomes, an unreachable
+  `no_pipeline`/`pipeline_invalid`/`image_unresolved` outcomes, an unreachable
   remote retrying to the attempt budget, a same-repository pull request
   dispatching at the tested merge through a stubbed App token flow, fork and
   unmergeable refusals, a generic binding refusing PR metadata, and a revoked

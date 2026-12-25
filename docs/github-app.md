@@ -107,7 +107,7 @@ An unreachable controller can still create the App: everything outbound works â€
 The App is one App, as the plan decided (16.10): runner mode's permissions are in its manifest, so a
 deployment stays one click and one binding, and they are verified only for a tenant that turns it on
 ([runner mode](#runner-mode-permissions)). Nothing in the manifest can write to a repository's
-files; the one feature that does is [the runner label pull request](#the-runner-label-pull-request).
+files; the features that do are [the runner label pull request](#the-runner-label-pull-request) and the [first pipeline's](sources.md#the-first-pipeline), and the change of both can be committed by hand instead.
 
 | Permission | Access | Why |
 |---|---|---|
@@ -208,7 +208,7 @@ They are repository permissions, the same for an organization and a personal nam
 add them in the App's settings on GitHub (Permissions & events, Repository permissions); GitHub then
 asks the owner of every installation to accept, and an installation that has not accepted keeps
 working as it did. Without them the inventory and the preview still work, and the previewed diff can
-be committed by hand.
+be committed by hand. A repository's [first pipeline](sources.md#the-first-pipeline) is opened as a pull request with the first two.
 
 What an installation grants is read from its last snapshot (`installations.migration_permissions`),
 which a permission change on GitHub refreshes through the `installation` event, so a permission

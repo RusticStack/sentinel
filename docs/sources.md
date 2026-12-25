@@ -63,9 +63,9 @@ the API could not reach `ssh`, `git://` or plain HTTP.
 | Trust | PEM roots (HTTPS) or `known_hosts` lines (SSH) | GitHub's public CA |
 | Lifecycle | explicit bind/rotate/revoke with compare-and-set versions | App + installation lifecycle, checked live |
 
-Both paths are approved by the same deployment destination allowlist
-(`<data_dir>/source-destinations.json`): transport, host and explicit port,
-with no userinfo, query or fragment. A run's spec can never substitute a
+A generic remote's server must be approved by the deployment: transport, host and explicit port, with no userinfo, query
+or fragment, named in `<data_dir>/source-destinations.json` or allowed by a platform administrator in the interface
+(`POST /admin/source-destinations`, in force at once). A repository of the deployment's own GitHub App needs no entry. A run's spec can never substitute a
 remote that is not the binding's exact URL, so neither pipeline YAML nor an
 event can point a job at somebody else's server.
 
@@ -226,8 +226,8 @@ SQLite. For an associated repository, the controller:
    immutable numeric ID) and `permissions: {contents: read}` — explicitly
    narrowed, never inherited from the App.
 3. `GET /repositories/{id}` **with that token** and requires the ID, the
-   owner's account ID and the exact clone URL to match what was bound. A
-   rename is a mismatch, not a silent rebind.
+   owner's account ID and the exact clone URL to match what was bound. After
+   a rename that fails until the installation's refresh has followed it.
 
 Only then is the spec released. Installation lifecycle is a local snapshot
 refreshed from GitHub's API (`admin source refresh-installation`) and
@@ -256,6 +256,39 @@ the issuance is retried under a fresh lookup (`retried:source_changed`), and
 a store fault while issuing is transient (`retried:store_unavailable`);
 only a sealed credential that cannot be opened is a permanent
 `failed:source_unavailable`. Version and ciphertext are read in one statement.
+
+## Repositories of a GitHub installation
+
+A tenant administrator sees every repository GitHub shows the App and adds one, several, or all of them. An added
+repository is a repository of the tenant with the name it has on GitHub (with a number after it when that name is taken),
+every branch and tag allowed, and `.sentinel.yml` as its pipeline; the refs and the path can be changed. Nothing is
+sealed for it: tokens are minted per use.
+
+`follow` on the installation adds every repository, present and future, archived ones excepted. A repository without a
+pipeline costs nothing but the look at each push, and gets no check.
+
+One refresh per installation keeps its repositories in step, at once after a webhook and every five minutes without one.
+GitHub's numeric id is the identity, so:
+
+| On GitHub | Here |
+|---|---|
+| renamed | followed: new remote, and the new name unless a person chose another one or it is taken. Runs recorded before still run again |
+| deleted, transferred, archived, or taken from the App | stops building at once; runs, secrets and settings stay |
+| given back, unarchived, or moved to another installation of the same tenant | builds again, as the same repository |
+| installation suspended | nothing of it builds until it is resumed |
+
+A repository that a person removed here stays removed, also under `follow`, until a person adds it again. A tenant can
+release an installation: its repositories stop building, another tenant may bind it, and they return if the first one binds
+it again.
+
+## The first pipeline
+
+`GET /tenants/{slug}/repos/{name}/pipeline` reads the default branch and says whether the pipeline file is there and
+compiles, with the line and the message if not. When it is missing it offers pipelines that fit the files in the root
+directory, the last one any project. They name images by tag and ask for a worker with the `egress` label, since fetching
+dependencies needs the network. Each is text to commit by hand, with a link to GitHub's page for the new file, and on
+GitHub also a pull request, if the installation grants `contents` and `pull_requests` write
+([GitHub App](github-app.md#the-runner-label-pull-request)).
 
 ## Merge groups
 
@@ -316,10 +349,12 @@ what makes its jobs attributable, and workers with
 `job_network = "egress"` and a runner image serve them, because a runner talks to GitHub
 ([intake](intake.md#runner-mode-jobs)).
 
-## The one write to a repository
+## What Sentinel writes to a repository
 
-The [runner label pull request](workflow-analysis.md#the-pull-request) is the one thing Sentinel
-writes to a tenant's repository. The binding authorizes it as it authorizes reading: the repository
+Two pull requests, each asked for by a tenant administrator and each on a branch of its own: the
+[runner label change](workflow-analysis.md#the-pull-request) on `sentinel/runner-labels` and the
+[first pipeline](#the-first-pipeline) on `sentinel/first-pipeline`. A branch that holds someone else's commit is refused, not
+overwritten. The binding authorizes it as it authorizes reading: the repository
 must be bound through a live installation, and what that installation grants is read from its last
 snapshot in the transaction that records the write
 ([GitHub App](github-app.md#the-runner-label-pull-request)). The tokens this page's read paths mint
@@ -327,7 +362,7 @@ stay narrowed to `contents: read`.
 
 ## Commands
 
-These host-local commands are authorized by holding the database file, not by `--actor`, which is only the attribution recorded in the audit trail; adding an actor check expecting it to gate access would not change who can run them. The authenticated tenant-administrator path is the API route `POST /tenants/{slug}/repos`.
+These host-local commands are authorized by holding the database file, not by `--actor`, which is only the attribution recorded in the audit trail; adding an actor check expecting it to gate access would not change who can run them. Tenant administrators do all of this through the [API](api.md#routes) and the interface, with the controller running.
 
 ```sh
 # A tenant-owned repository row, then its binding

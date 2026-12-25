@@ -101,8 +101,8 @@ meant to carry (`PNPM_HOME`) goes to the job's `/tmp` (a directory on the worksp
 3. Split compiler modes into distinct stems (`cc-race-`, `cc-coverage-`)
    the moment outputs must not interleave — one stem means one `current`
    pointer.
-4. Pin the image by digest at dispatch time (the controller resolves
-   tags to digests); a toolchain upgrade then gets a clean scope
+4. The controller records the digest a tag names when it creates the run,
+   and the digest is part of the cache scope; a toolchain upgrade then gets a clean scope
    automatically instead of inheriting a foreign toolchain's state.
 5. Point every store the tool owns at the mount through its env var, and
    keep anything it scribbles besides the store on `/tmp` or in the
