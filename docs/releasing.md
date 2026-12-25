@@ -91,8 +91,8 @@ With the repository, `scripts/release/package.sh verify --out <dir>` checks more
     {"file": "sentinel-0.1.0-dev-x86_64-linux-worker.tar.gz", "kind": "worker", "os": "linux", "arch": "x86_64", "sha256": "<64 hex digits>", "bytes": 12345678}
   ],
   "helpers": [
-    {"name": "firecracker", "version": "v1.17.0", "arch": "x86_64", "sha256": "<executable>", "license": "Apache-2.0", "source": "<url>", "archive_sha256": "<upstream archive>", "package": "worker", "path": "microvm/firecracker"},
-    {"name": "kernel", "version": "6.18.52", "arch": "x86_64", "sha256": "<vmlinux>", "license": "GPL-2.0-only", "source": "<url>", "package": "worker", "path": "microvm/vmlinux"}
+    {"name": "firecracker", "version": "v1.19.0", "arch": "x86_64", "sha256": "<executable>", "license": "Apache-2.0", "source": "<url>", "archive_sha256": "<upstream archive>", "package": "worker", "path": "microvm/firecracker"},
+    {"name": "kernel", "version": "6.18.71", "arch": "x86_64", "sha256": "<vmlinux>", "license": "GPL-2.0-only", "source": "<url>", "package": "worker", "path": "microvm/vmlinux"}
   ]
 }
 ```
@@ -130,9 +130,9 @@ The x86_64 worker package carries everything the Firecracker executor needs, in 
 
 | File in the package | `[microvm]` key |
 |---|---|
-| `microvm/firecracker` (v1.17.0, unmodified upstream executable) | `firecracker` |
+| `microvm/firecracker` (v1.19.0, unmodified upstream executable) | `firecracker` |
 | `microvm/sentinel-agent` (the static musl guest agent, the same build as the agent archive) | `agent` |
-| `microvm/vmlinux` (Linux 6.18.52 guest kernel) | `kernel` |
+| `microvm/vmlinux` (Linux 6.18.71 guest kernel) | `kernel` |
 
 Also in `microvm/`: `SHA256SUMS` (the three files and `vmlinux.config`), `SOURCES.md` (licences and the kernel source offer), `vmlinux.config` and `vmlinux.build` (the kernel configuration and the compiler it was built with), `build-kernel.sh` (the script that built it) and `licenses/` (Firecracker's `LICENSE`, `NOTICE` and `THIRD-PARTY`). The arm64 worker has no `microvm/`: the guest kernel configuration is x86_64 only.
 
@@ -143,12 +143,12 @@ Also in `microvm/`: `SHA256SUMS` (the three files and `vmlinux.config`), `SOURCE
 `build` takes Firecracker and the kernel from `--assets DIR` (default `<target dir>/release-assets`) and refuses any file whose SHA-256 is not the one in `scripts/release/pins.env`:
 
 ```sh
-scripts/release/package.sh fetch-assets --assets assets            # downloads firecracker-v1.17.0-x86_64.tgz, checks it
-bench/microvm/build-kernel.sh assets                                # writes vmlinux-6.18.52, .config and .build (needs podman)
+scripts/release/package.sh fetch-assets --assets assets            # downloads firecracker-v1.19.0-x86_64.tgz, checks it
+bench/microvm/build-kernel.sh assets                                # writes vmlinux-6.18.71, .config and .build (needs podman)
 scripts/release/package.sh build --out dist --assets assets
 ```
 
-The Firecracker pin is the checksum Firecracker publishes beside its release archive (`firecracker-v1.17.0-x86_64.tgz.sha256.txt`); `fetch-assets` fails on any other bytes, and `build` checks the extracted executable against its own pin too. `build-kernel.sh` downloads the kernel tarball, verifies it against kernel.org's `sha256sums.asc`, applies Firecracker's CI guest configuration for that tag and builds in a throwaway container with a fixed build stamp (`KBUILD_BUILD_USER`, `KBUILD_BUILD_HOST`, `KBUILD_BUILD_TIMESTAMP`), so the same source, configuration and compiler version give the same bytes. The compiler comes from the builder image's package manager, so its version is recorded in `vmlinux-6.18.52.build` and a different compiler can produce a different digest; the pin names the build that was measured and shipped. Changing the kernel, Firecracker or the configuration means rebuilding, then updating `pins.env` in the same commit (the `KERNEL_SHA256` and `KERNEL_CONFIG_SHA256` lines are what `build-kernel.sh` printed and wrote).
+The Firecracker pin is the checksum Firecracker publishes beside its release archive (`firecracker-v1.19.0-x86_64.tgz.sha256.txt`); `fetch-assets` fails on any other bytes, and `build` checks the extracted executable against its own pin too. `build-kernel.sh` downloads the kernel tarball, verifies it against kernel.org's `sha256sums.asc`, applies Firecracker's CI guest configuration for that tag and builds in a throwaway container with a fixed build stamp (`KBUILD_BUILD_USER`, `KBUILD_BUILD_HOST`, `KBUILD_BUILD_TIMESTAMP`), so the same source, configuration and compiler version give the same bytes. The compiler comes from the builder image's package manager, so its version is recorded in `vmlinux-6.18.71.build` and a different compiler can produce a different digest; the pin names the build that was measured and shipped. Changing the kernel, Firecracker or the configuration means rebuilding, then updating `pins.env` in the same commit (the `KERNEL_SHA256` and `KERNEL_CONFIG_SHA256` lines are what `build-kernel.sh` printed and wrote).
 
 ### Kernel source offer
 
@@ -158,7 +158,7 @@ The kernel is GPL-2.0-only. Its corresponding source is the upstream tarball (UR
 
 `THIRD-PARTY-LICENSES.md` lists every crate in the dependency graph of the release targets (Linux x86_64 and arm64, static musl, Windows x86_64; development-only dependencies excluded) with its license, followed by every distinct license text. It ships in every archive. [`cargo about`](https://github.com/EmbarkStudios/cargo-about) generates it from `about.toml` and `about.hbs`; do not edit it by hand.
 
-The policy is `deny.toml`, for [`cargo deny`](https://github.com/EmbarkStudios/cargo-deny): permissive licenses only (MIT, Apache-2.0, BSD, ISC, Zlib, Unicode, CC0, MPL-2.0, CDLA-Permissive-2.0), no wildcard version requirements, and crates only from crates.io. A dependency under another license, or from a git source, fails the check until a person decides it is acceptable and adds it, with the reason, to both `deny.toml` and `about.toml`.
+The policy is `deny.toml`, for [`cargo deny`](https://github.com/EmbarkStudios/cargo-deny): permissive licenses only (MIT, Apache-2.0, BSD, ISC, Zlib, Unicode, CC0, MPL-2.0, CDLA-Permissive-2.0), no wildcard version requirements, no crate in two versions, and crates only from crates.io. A dependency under another license, or from a git source, fails the check until a person decides it is acceptable and adds it, with the reason, to both `deny.toml` and `about.toml`.
 
 ```sh
 cargo licenses                              # the policy: bans, licenses, sources (needs cargo-deny)
@@ -172,9 +172,9 @@ Run `check-inventory.sh` whenever `Cargo.lock` changes. Security advisories are 
 cargo advisories                            # RustSec advisories against Cargo.lock (needs cargo-deny and the network)
 ```
 
-An advisory that cannot be fixed by an upgrade yet is accepted only as an `ignore` entry in `deny.toml`'s `[advisories]`, with its reason and what removes it.
+An advisory that cannot be fixed by an upgrade yet is accepted only as an `ignore` entry in `deny.toml`'s `[advisories]`, with its reason and what removes it; it fails the check again 90 days after the advisory was published.
 
-CI runs all three on every pull request and on `main` ([what CI proves](development.md#what-ci-proves)): the `checks` job runs `check-inventory.sh` with cargo-deny 0.22.0 and cargo-about 0.9.3 (pinned, because the inventory is compared byte for byte; regenerate it with the same cargo-about) and the advisory check. `.github/workflows/advisories.yml` repeats the advisory check on `main` every day, so an advisory published after a merge still turns a check red.
+CI runs all three on every pull request and on `main` ([what CI proves](development.md#what-ci-proves)): the `checks` job runs `check-inventory.sh` with cargo-deny 0.22.3 and cargo-about 0.9.3 (pinned, because the inventory is compared byte for byte; regenerate it with the same cargo-about) and the advisory check. `.github/workflows/advisories.yml` repeats the advisory check on `main` every day, so an advisory published after a merge still turns a check red.
 
 ### Bundled binaries
 
@@ -182,10 +182,10 @@ The crate inventory above covers Rust code. The release also carries, or names f
 
 | Program | Where | Licence | Pinned by | Source |
 |---|---|---|---|---|
-| Firecracker v1.17.0 | x86_64 worker, `microvm/firecracker` | Apache-2.0 (`LICENSE`, `NOTICE` and `THIRD-PARTY` shipped in `microvm/licenses/`) | the upstream published checksum of the release archive and the digest of the executable | https://github.com/firecracker-microvm/firecracker/tree/v1.17.0 |
-| Linux 6.18.52 guest kernel | x86_64 worker, `microvm/vmlinux` | GPL-2.0-only; source offer in [above](#kernel-source-offer) and `microvm/SOURCES.md` | digest of the built `vmlinux` and of its `.config` | https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.18.52.tar.xz |
+| Firecracker v1.19.0 | x86_64 worker, `microvm/firecracker` | Apache-2.0 (`LICENSE`, `NOTICE` and `THIRD-PARTY` shipped in `microvm/licenses/`) | the upstream published checksum of the release archive and the digest of the executable | https://github.com/firecracker-microvm/firecracker/tree/v1.19.0 |
+| Linux 6.18.71 guest kernel | x86_64 worker, `microvm/vmlinux` | GPL-2.0-only; source offer in [above](#kernel-source-offer) and `microvm/SOURCES.md` | digest of the built `vmlinux` and of its `.config` | https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.18.71.tar.xz |
 | Sentinel guest agent (musl, static) | x86_64 worker `microvm/sentinel-agent`, and the agent archive | Sentinel's licence; Rust dependencies in `THIRD-PARTY-LICENSES.md` | the release build | this repository |
 
-Produced by a documented command that fails on a disallowed licence: `cargo licenses` (policy) and `scripts/release/check-inventory.sh` (policy and current `THIRD-PARTY-LICENSES.md`), both runnable on the verification hosts with `cargo-deny` and `cargo-about` installed; `cargo advisories` adds the security advisories, on every pull request and daily on `main`. Duplicate crate versions are reported as warnings by the `bans` check. The web (pnpm) inventory belongs to the web interface and is not part of this one.
+Produced by a documented command that fails on a disallowed licence: `cargo licenses` (policy) and `scripts/release/check-inventory.sh` (policy and current `THIRD-PARTY-LICENSES.md`), both runnable on the verification hosts with `cargo-deny` and `cargo-about` installed; `cargo advisories` adds the security advisories, on every pull request and daily on `main`. The `bans` check refuses a second version of a crate, and a second TLS or crypto stack. The web (pnpm) inventory belongs to the web interface and is not part of this one.
 
 Qualifying a release as a whole (install, upgrade, recovery, revocation, worker loss, secrets, caches, diagnostics, egress, compatibility) is `scripts/qualify/qualify.sh`; see [qualification](qualification.md).
