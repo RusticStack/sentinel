@@ -64,10 +64,12 @@ if [ "${pressure:-0}" -ge 40 ] && [ "$force" = 0 ]; then
   echo "host is busy (CPU pressure ${pressure}%); try later or pass -f" >&2
   exit 75
 fi
-export PATH=$HOME/.cargo/bin:$HOME/.local/bin:$PATH
-# Every name has its own Podman runtime and storage: rootless Podman keeps one namespace-holding
-# process per runtime directory, and it dies with the run that started it.
-export DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$(id -u)/bus
+# Every name has its own Podman storage, and every run a fresh runtime directory, like a reboot. With
+# the unit's private /dev/shm, where Podman keeps one lock table per account, no run can block another.
+rm -rf "${root:?}/run"
+# microVMs run in scopes of the account's own service manager, when it is up. Nothing here starts it: a
+# login session would, along with whatever else that account has enabled.
+[ ! -S "/run/user/$(id -u)/bus" ] || export DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$(id -u)/bus
 export XDG_RUNTIME_DIR=$root/run CONTAINERS_STORAGE_CONF=$root/storage.conf
 mkdir -p -m 700 "$XDG_RUNTIME_DIR" || exit 90
 cat >"$CONTAINERS_STORAGE_CONF" <<CONF
@@ -97,7 +99,7 @@ cd "$root/src" && git fetch -q "$root/bundle" "refs/verify/$1" && git checkout -
 [ -e /var/tmp/sentinel-verify.lock ] || (umask 0; : >/var/tmp/sentinel-verify.lock)
 exec 9</var/tmp/sentinel-verify.lock && flock "$lock" 9 || exit 92
 # Through a file: a container the command leaves behind would hold a pipe, and this connection, open.
-bash -lc "$command" </dev/null >"$root/log" 2>&1 9<&- &
+bash -lc 'PATH=$HOME/.cargo/bin:$HOME/.local/bin:$PATH; eval "$1"' command "$command" </dev/null >"$root/log" 2>&1 9<&- &
 tail -n +1 -f --pid=$! "$root/log" 9<&-
 wait $!
 REMOTE
@@ -108,6 +110,6 @@ ssh_command=(ssh)
 encoded=$(printf %s "$command" | base64 | tr -d '\n')
 script=$(printf %s "$remote" | base64 | tr -d '\n')
 "${ssh_command[@]}" "$dest" "\$([ \"\$(id -u)\" = 0 ] || echo sudo -n) systemd-run -q --pipe --wait --collect \
-  -p User=$user -p PAMName=login -p WorkingDirectory=/var/tmp \
+  -p User=$user -p Delegate=yes -p DelegateSubgroup=command -p TemporaryFileSystem=/dev/shm:mode=1777 -p WorkingDirectory=/var/tmp \
   -p Nice=19 -p CPUWeight=10 -p IOSchedulingClass=idle -p MemoryMax=40% -p TasksMax=16384 -p LimitNOFILE=65536 -p TimeoutStopSec=5 \
   /bin/bash -c 'eval \"\$(printf %s $script | base64 -d)\"' on-host $name $lock $force $encoded" <"$work/bundle"
