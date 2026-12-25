@@ -1,143 +1,63 @@
-<div align="center">
-
 # Sentinel
 
-**Fast, self-hosted CI that treats every second as a budget.**
+Sentinel is a self-hosted CI engine built for speed on machines you own. One controller takes in pushes and pull requests, schedules jobs, and keeps logs and artifacts in SQLite and on local disk. Workers run each job in a fresh rootless container or a Firecracker microVM. Pipelines live in the repository as `.sentinel.yml`.
 
-Native pipelines, durable distributed execution and local-first caching,<br>
-built in Rust for teams that want control of their hardware and their data.
+It needs no database server, message broker or hosted account. It works with GitHub (App, pull requests, checks) and with any Git server reachable over HTTPS or SSH.
 
-<p>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-2563eb?style=flat-square" alt="MIT license"></a>
-  <a href="rust-toolchain.toml"><img src="https://img.shields.io/badge/rust-1.101.0-b7410e?style=flat-square&logo=rust&logoColor=white" alt="Rust 1.101.0"></a>
-  <a href="TODO.md"><img src="https://img.shields.io/badge/status-pre--release-d97706?style=flat-square" alt="Pre-release status"></a>
-  <a href="docs/rust-foundation.md#platform-and-feature-matrix"><img src="https://img.shields.io/badge/server_%26_worker-Linux-334155?style=flat-square&logo=linux&logoColor=white" alt="Linux server and worker"></a>
-</p>
+> **Status: pre-release.** There is no tagged version yet, and configuration, APIs and stored data can change without an upgrade path. Do not run it for work you cannot afford to lose.
 
-</div>
+## What it does
 
-> [!WARNING]
-> Sentinel is under active development and does not have a stable release yet. The first release will provide native `.sentinel.yml` pipelines on Linux workers. Configuration, APIs and on-disk formats may change before then.
+| | |
+|---|---|
+| **Pipelines** | Job graphs, conditions, matrices, typed inputs, schedules, caches, artifacts, secrets, concurrency groups |
+| **Triggers** | GitHub webhooks, a `post-receive` hook, polling, schedules, manual runs |
+| **Execution** | Rootless Podman on Linux x86_64 and arm64, or a microVM per job on hosts with KVM. A job has no network unless the worker's operator allows it |
+| **Workers** | Added with one pasted command. They dial out to the controller, so they work behind NAT without a VPN or an open port |
+| **Interfaces** | Web, CLI, HTTP API with live event streams, an MCP server for coding agents, GitHub checks |
+| **Accounts** | Organizations, invitations, second factors, GitHub sign-in, scoped tokens |
 
-## Why Sentinel?
+Built, but not proven outside its tests: the worker installer on real machines, and [running GitHub Actions jobs](docs/runner-mode.md) of private repositories on Sentinel workers.
 
-Sentinel is a purpose-built CI engine, not a dashboard around another runner. It combines the controller, worker protocol, pipeline compiler, cache and log storage in one auditable system, with performance measured against real CI workloads on the same hardware.
+Not available: jobs on Windows or macOS, runs for pull requests from forks, more than one active controller. [Support limits](docs/support-limits.md) has the details.
 
-The primary target is **trigger-to-required-check p95 in at most half of Blacksmith's time for the same checks and conditions**. The independent absolute target remains **sub-minute warm pull-request checks on hardware where the equivalent CI previously took five minutes or more**. Both are unmet targets, not published results: current pilot records have no qualifying five-minute baseline and no Blacksmith comparison. Measurements and their exact conditions live in the [benchmark records](bench/) and [benchmark contracts](docs/benchmark-contracts.md).
+## How fast it is
 
-## What you get
+[Performance](docs/performance.md) lists every measured number, how to repeat it, and the four gates the first release has to pass. Not all of them pass today, and the page says which.
 
-- **Native pipelines.** A strict, versioned `.sentinel.yml` schema with job dependencies, conditions, resources, caches, artifacts, secrets and concurrency controls.
-- **Fast, isolated execution.** Fresh rootless Podman workspaces on Linux, no job network by default and exact-revision checkouts. Firecracker microVM execution is in development for KVM hosts.
-- **Local-first caching.** Separate download, dependency and compiler caches, content-addressed Git mirrors and reusable runtime images, with explainable hit and miss reasons.
-- **Durable by design.** SQLite metadata, fenced worker leases, restart recovery, resumable log spooling and explicit partial-data states instead of silent loss.
-- **A real multi-tenant control plane.** Organizations and personal namespaces, scoped credentials, local and GitHub sign-in, MFA, OAuth, CLI/MCP access and tenant-owned workers.
-- **Useful feedback everywhere.** A web interface, human- and machine-readable CLI output, structured diagnostics, live logs and native GitHub Checks.
-- **Your repositories, your infrastructure.** Generic Git works with Gitea, Forgejo, GitLab and bare repositories; GitHub App integration adds native pull-request checks.
-
-## How it works
-
-```text
- Git push, pull request or manual run
-                  |
-                  v
-        +-------------------+
-        | Sentinel controller|
-        | API, auth, queue,  |
-        | SQLite and storage |
-        +---------+---------+
-                  | authenticated worker link
-          +-------+-------+
-          |               |
-          v               v
-   +-------------+ +-------------+
-   | Linux worker| | Linux worker|
-   | containers  | | containers  |
-   | or microVMs | | or microVMs |
-   +-------------+ +-------------+
-```
-
-The controller never executes jobs. Workers run as separate processes, receive only work they are authorized and equipped to run, and report logs and outcomes through durable, fenced attempts. A worker dials out to the controller over pinned mutual TLS, so it can sit behind any NAT; one pasted command makes a machine a worker, within the CPU, memory and disk limits the controller sets ([workers](docs/workers.md)).
-
-## A pipeline looks like this
+## A pipeline
 
 ```yaml
 schema: 1
-on: [push]
+on: [push, pull_request]
 
 jobs:
   test:
-    image: docker.io/library/rust:1-alpine
-    resources: { cpu: 2, memory: 1GiB }
+    image: docker.io/library/rust@sha256:<digest>
+    resources: { cpu: 2, memory: 2GiB }
     timeout: 10m
     steps:
-      - id: build
-        run: cargo build --locked
       - id: test
         run: cargo test --locked
 ```
 
-Explore [valid pipeline fixtures](fixtures/pipelines/valid/), ready-to-adapt [cache recipes](fixtures/recipes/) and the complete [pipeline schema](docs/pipeline-schema.md).
-
-## Quick start
-
-### Validate a pipeline
-
-Sentinel's CLI builds on Linux and Windows. The pinned toolchain is selected automatically by `rustup`.
+The [pipeline reference](docs/pipeline-schema.md) covers the rest, and [recipes](docs/recipes.md) has caches for common languages. The CLI checks a file without a server, on Linux and Windows:
 
 ```sh
-git clone https://github.com/RusticStack/sentinel.git
-cd sentinel
 cargo run -p sentinel -- pipeline validate fixtures/pipelines/valid/minimal.yml
 ```
 
-### Start a development deployment
-
-The controller and worker require Linux. From the repository root, use separate terminals:
-
-```sh
-cargo dev-server --data-dir "$PWD/data/controller"
-```
-
-```sh
-cargo dev-worker --data-dir "$PWD/data/worker"
-```
-
-Then follow [operator first run](docs/development.md#operator-first-run) to create the first administrator and [configuration](docs/configuration.md) to enroll and connect a worker. The example commands start the processes; they do not bypass authentication or worker enrollment.
-
-## Project status
-
-| Area | State |
-|---|---|
-| Native pipeline compiler and validation | Implemented; current-tree revalidation open |
-| Linux controller and rootless-Podman workers | Implemented; correctness revalidation open |
-| Multi-tenancy, authentication, OAuth and secrets | Implemented; authorization/admission rework open |
-| Logs, artifacts, caches, recovery and retention | Implemented; durability and cache rework open |
-| Web interface, CLI, MCP and GitHub Checks | Implemented; current verification open |
-| Worker enrollment, host limits and priority | Implemented (install command, API, CLI); runs on real hosts open ([workers](docs/workers.md)) |
-| Same-hardware optimization and pilot measurements | Revision-4 records exist; B08 unmet |
-| 2× Blacksmith comparison | B11 blocked by benchmark access |
-| Firecracker microVMs for Linux jobs | Implemented; networking, snapshots and verification open |
-| GitHub Actions runner mode and Windows jobs | Planned after v0.1 unless separately promoted |
-
-The remaining v0.1 work is organized in waves in [TODO.md](TODO.md), the authoritative task tracker; [plan.md](plan.md) explains the architecture and longer-term direction.
-
 ## Documentation
 
-Start with the task you want to accomplish:
-
-- **Run Sentinel:** [development setup](docs/development.md), [configuration](docs/configuration.md), [CLI reference](docs/cli.md), [onboarding](docs/onboarding.md), [deployment](docs/deployment.md), [support limits](docs/support-limits.md) and [building and verifying a release](docs/releasing.md) and [release qualification](docs/qualification.md); the [v0.1 release notes](docs/release-notes.md) are a draft.
-- **Write pipelines:** [schema](docs/pipeline-schema.md), [schedules](docs/schedules.md), [cache recipes](docs/recipes.md) and [examples](examples/).
-- **Understand the system:** [architecture and product plan](plan.md), [runtime foundations](docs/runtime-foundation.md), [storage](docs/storage.md), [executor](docs/executor.md) and [workers](docs/workers.md).
-- **Integrate:** [HTTP API](docs/api.md), [MCP](docs/mcp.md), [sources and intake](docs/intake.md) and [compatibility policy](docs/compatibility.md).
-- **Evaluate performance:** [benchmarking](docs/benchmarking.md), [benchmark contracts](docs/benchmark-contracts.md) and [performance research](docs/performance-research.md).
+- **Run it:** [onboarding](docs/onboarding.md), [deployment](docs/deployment.md), [configuration](docs/configuration.md), [workers](docs/workers.md), [GitHub App](docs/github-app.md), [backup](docs/backup.md)
+- **Write pipelines:** [reference](docs/pipeline-schema.md), [recipes](docs/recipes.md), [secrets](docs/secrets.md), [schedules](docs/schedules.md)
+- **Integrate:** [CLI](docs/cli.md), [HTTP API](docs/api.md), [MCP](docs/mcp.md)
+- **Contribute:** [development](docs/development.md), [open work](TODO.md)
 
 ## Contributing
 
-Bug reports and focused pull requests are welcome. Please read [the development guide](docs/development.md) and [CLAUDE.md](CLAUDE.md) before making changes, and discuss substantial features or architectural changes first.
-
-Keep pull requests focused, include behavior and failure-path tests where appropriate, and never commit credentials or production data. Commit messages and code must stay free of AI attribution; disclose AI-assisted work in the pull-request description instead.
+Bug reports and focused pull requests are welcome. Please open an issue before a large feature or an architecture change, and say in the pull request when AI helped to write it.
 
 ## License
 
-Sentinel is free and open-source software under the [MIT License](LICENSE).
+[MIT](LICENSE)
