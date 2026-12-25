@@ -1145,7 +1145,7 @@ fn every_readable_by_release_upgrades_and_runs_on_the_databases_the_matrix_expec
                 false, false,
             ],
             // The newest releases in the list run on every column they are listed against.
-            75..=92 => [
+            75..=93 => [
                 true, true, true, true, true, true, true, true, true, true, true, true, true, true,
                 true,
             ],

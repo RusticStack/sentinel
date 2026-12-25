@@ -1,11 +1,11 @@
 use rusqlite::{ToSql, types::Null};
-use sentinel_core::{AttemptId, JobId, JobState, PoolId, UserId, WorkerId, auth::Role};
+use sentinel_core::{AttemptId, DeliveryId, JobId, JobState, PoolId, UserId, WorkerId, auth::Role};
 use sentinel_pipeline::{PinnedSource, RunSpec, compile_str};
 
 use super::*;
 use crate::{
     auth::{self, provisioning},
-    failures, feed, jobs, provenance,
+    failures, feed, intake, jobs, provenance,
     provenance::Provenance,
     runs, status, usual, views,
 };
@@ -133,6 +133,33 @@ fn spec(sha: &str) -> RunSpec {
     .unwrap()
 }
 
+fn provenance_of(
+    tenant: TenantId,
+    repo: RepoId,
+    trigger: &str,
+    ref_name: &str,
+    sha: &str,
+) -> Provenance {
+    Provenance {
+        tenant,
+        repo,
+        trigger: trigger.into(),
+        delivery: None,
+        provider: None,
+        ref_name: Some(ref_name.into()),
+        old_sha: None,
+        new_sha: None,
+        head_sha: None,
+        base_sha: None,
+        merge_sha: None,
+        pipeline_sha: sha.into(),
+        pipeline_path: None,
+        pipeline_digest: [0; 16],
+        pr_number: None,
+        group_ref: None,
+    }
+}
+
 /// How a run came to be.
 struct Made<'a> {
     at: i64,
@@ -170,24 +197,13 @@ impl World {
         let jobs = runs::create_run(&tx, tenant, repo, run, &spec, at).unwrap();
         provenance::insert_with_actor(
             &tx,
-            &Provenance {
+            &provenance_of(
                 tenant,
                 repo,
-                trigger: made.trigger.into(),
-                delivery: None,
-                provider: None,
-                ref_name: Some(format!("refs/heads/{}", made.branch)),
-                old_sha: None,
-                new_sha: None,
-                head_sha: None,
-                base_sha: None,
-                merge_sha: None,
-                pipeline_sha: made.sha.into(),
-                pipeline_path: None,
-                pipeline_digest: [0; 16],
-                pr_number: None,
-                group_ref: None,
-            },
+                made.trigger,
+                &format!("refs/heads/{}", made.branch),
+                made.sha,
+            ),
             run,
             at,
             actor,
@@ -200,6 +216,58 @@ impl World {
             jobs[at.unwrap()]
         };
         (run, ["build", "test", "deploy", "lint"].map(of).to_vec())
+    }
+
+    /// A run of a pull request from the branch `faster`, whose webhook names its sender.
+    fn pull_request(&mut self, at: i64, sender: u64) -> RunId {
+        let (tenant, repo) = (self.tenant, self.repo);
+        let (run, delivery) = (RunId::new(), DeliveryId::new());
+        let spec = spec(SHA);
+        let tx = self.conn.transaction().unwrap();
+        tx.execute(
+            "INSERT INTO webhook_deliveries(id, tenant_id, repo_id, provider, external_id, event, received_ms)
+             VALUES (?1, ?2, ?3, 'github', ?4, 'pull_request', ?5)",
+            params![
+                delivery.as_bytes(),
+                tenant.as_bytes(),
+                repo.as_bytes(),
+                delivery.to_string(),
+                at
+            ],
+        )
+        .unwrap();
+        tx.execute(
+            "INSERT INTO pr_deliveries(delivery_id, tenant_id, repo_id, number, action, head_ref, head_sha,
+                head_repo_id, base_ref, base_sha) VALUES (?1, ?2, ?3, 7, 'opened', 'faster', ?4, 1, 'main', ?4)",
+            params![
+                delivery.as_bytes(),
+                tenant.as_bytes(),
+                repo.as_bytes(),
+                SHA
+            ],
+        )
+        .unwrap();
+        intake::describe(
+            &tx,
+            repo,
+            delivery,
+            &intake::Said {
+                sender: Some(sender),
+                default_branch: Some("main"),
+                ..intake::Said::default()
+            },
+        )
+        .unwrap();
+        runs::create_run(&tx, tenant, repo, run, &spec, UnixMillis(at)).unwrap();
+        let provenance = Provenance {
+            delivery: Some(delivery),
+            provider: Some("github".into()),
+            pr_number: Some(7),
+            ..provenance_of(tenant, repo, "pull_request", "refs/heads/main", SHA)
+        };
+        provenance::insert(&tx, &provenance, run, UnixMillis(at)).unwrap();
+        tx.commit().unwrap();
+        run
     }
 
     fn job(&self, run: RunId, id: JobId) -> status::JobStatus {
@@ -457,20 +525,7 @@ fn my_runs_are_those_i_started_or_pushed_and_nobody_elses() {
     };
     let (by_hand, _) = w.create_in(tenant, repo, &made(10), Some(me));
     let (_theirs, _) = w.create_in(tenant, repo, &made(11), Some(w.stranger.user));
-    let sent = |w: &mut World, at, sender: i64| {
-        let (run, _) = w.create(&made(at));
-        // Provenance is written once, so the row a webhook would have made is put in its place.
-        w.conn
-            .execute_batch("DROP TRIGGER IF EXISTS provenance_immutable")
-            .unwrap();
-        w.conn
-            .execute(
-                "UPDATE run_provenance SET sender_id = ?2 WHERE run_id = ?1",
-                params![run.as_bytes(), sender],
-            )
-            .unwrap();
-        run
-    };
+    let sent = |w: &mut World, at, sender| w.pull_request(at, sender);
     let pushed = sent(&mut w, 12, 4242);
     let _other = sent(&mut w, 13, 4243);
     let again = sent(&mut w, 14, 4242);
@@ -481,6 +536,18 @@ fn my_runs_are_those_i_started_or_pushed_and_nobody_elses() {
         .unwrap();
     tx.commit().unwrap();
     assert_eq!(mine(&w, w.admin, None), [again, pushed, by_hand]);
+    let all = feed::page(&w.conn, w.admin, &feed::Filter::default(), None, 50).unwrap();
+    let newest = &all.runs[0];
+    assert_eq!(
+        (
+            newest.id,
+            newest.head_ref.as_deref(),
+            newest.ref_name.as_deref()
+        ),
+        (again, Some("faster"), Some("refs/heads/main"))
+    );
+    assert_eq!(w.status(again).head_ref.as_deref(), Some("faster"));
+    assert_eq!(w.status(by_hand).head_ref, None);
     let passed = Some(RunState::Terminal(Outcome::Passed));
     assert!(mine(&w, w.admin, passed).is_empty());
     assert!(
@@ -725,7 +792,8 @@ fn a_histogram_counts_readable_runs_by_state() {
         [
             vec![(passed, 1), (failed, 2)],
             vec![],
-            vec![(RunState::Pending, 1)]
+            // Newer than the last part, and in it all the same.
+            vec![(RunState::Pending, 1), (passed, 1)]
         ]
     );
     assert_eq!(read(&w, w.admin, Some(w.repo)), read(&w, w.admin, None));

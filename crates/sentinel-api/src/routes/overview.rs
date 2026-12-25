@@ -178,7 +178,7 @@ pub(super) fn histogram(state: &State, request: &Request, query: &str) -> Route 
         now - 1,
     )?;
     let buckets = number(query, "buckets", DEFAULT_BUCKETS, 1, MAX_BUCKETS)?;
-    let bucket_ms = (now - since).div_euclid(buckets as i64) + 1;
+    let bucket_ms = (now - since - 1).div_euclid(buckets as i64) + 1;
     let repository = super::views::repository(query)?;
     let counts = state
         .store

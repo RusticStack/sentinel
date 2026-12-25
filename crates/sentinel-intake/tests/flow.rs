@@ -171,7 +171,8 @@ fn signed_push(repository: i64, delivery: Option<&str>) -> (Vec<u8>, String, Opt
         "deleted": false,
         "forced": false,
         "installation": {"id": 42},
-        "repository": {"id": repository, "full_name": "account/widget"},
+        "repository": {"id": repository, "full_name": "account/widget", "default_branch": "trunk"},
+        "sender": {"login": "ada", "id": 4242},
         "head_commit": {
             "id": SHA_B,
             "message": "Fix the build\n\nIt was broken.",
@@ -186,7 +187,8 @@ fn signed_pr(action: &str, delivery: &str) -> (Vec<u8>, String) {
         "action": action,
         "number": 7,
         "installation": {"id": 42},
-        "repository": {"id": GITHUB_REPO_ID, "full_name": "account/widget"},
+        "repository": {"id": GITHUB_REPO_ID, "full_name": "account/widget", "default_branch": "main"},
+        "sender": {"login": "grace", "id": 4343},
         "pull_request": {
             "draft": false,
             "head": {"ref": "feature", "sha": "c".repeat(40), "repo": {"id": GITHUB_REPO_ID}},
@@ -211,14 +213,14 @@ fn a_delivery_keeps_what_its_event_says_of_the_change() {
             "about-1",
             push,
             push_signature,
-            ("Fix the build", "Ada L."),
+            ("Fix the build", "Ada L.", 4242, "trunk"),
         ),
         (
             "pull_request",
             "about-2",
             pull,
             pull_signature,
-            ("Make it faster", "grace"),
+            ("Make it faster", "grace", 4343, "main"),
         ),
     ] {
         ingest::github(
@@ -231,17 +233,22 @@ fn a_delivery_keeps_what_its_event_says_of_the_change() {
             UnixMillis::now(),
         )
         .unwrap();
-        let stored: (String, String) = f
+        let stored: (String, String, i64, String) = f
             .store
             .read(|c| {
                 Ok(c.query_row(
-                    "SELECT subject, author FROM webhook_deliveries WHERE external_id = ?1",
+                    "SELECT d.subject, d.author, d.sender_id, r.default_branch
+                     FROM webhook_deliveries d JOIN repos r ON r.id = d.repo_id WHERE d.external_id = ?1",
                     [id],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
                 )?)
             })
             .unwrap();
-        assert_eq!((stored.0.as_str(), stored.1.as_str()), expected, "{event}");
+        assert_eq!(
+            (&*stored.0, &*stored.1, stored.2, &*stored.3),
+            expected,
+            "{event}"
+        );
     }
 }
 

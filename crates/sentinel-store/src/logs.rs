@@ -2833,3 +2833,64 @@ mod windows_tests {
         assert!(!plain.exists());
     }
 }
+
+#[cfg(test)]
+mod outline_tests {
+    use super::*;
+
+    fn index(entries: impl Iterator<Item = (u64, i64)>) -> (tempfile::TempDir, usize) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut bytes = INDEX_MAGIC.to_vec();
+        bytes.extend_from_slice(&INDEX_FORMAT.to_le_bytes());
+        let mut n = 0;
+        for (seq, ms) in entries {
+            let entry = Entry {
+                kind: KIND_CHECKPOINT,
+                seq,
+                seg: 0,
+                step: 0,
+                line: seq,
+                bytes: seq * 100,
+                ms,
+            };
+            bytes.extend_from_slice(&entry.bytes());
+            n += 1;
+        }
+        fs::write(dir.path().join("index"), bytes).unwrap();
+        (dir, n)
+    }
+
+    #[test]
+    fn an_outline_is_short_and_keeps_the_ends_and_the_silences() {
+        // A checkpoint a millisecond, ten minutes of nothing, and as many again.
+        let silence = 600_000;
+        let (dir, n) = index((1..=40_000u64).map(|seq| {
+            let ms = seq as i64 + if seq > 20_000 { silence } else { 0 };
+            (seq, ms)
+        }));
+        assert_eq!(n, 40_000);
+        for limit in [16, 512] {
+            let points = outline(dir.path(), limit).unwrap().points;
+            assert!(points.len() <= limit, "{} of {limit}", points.len());
+            assert_eq!((points[0].seq, points[points.len() - 1].seq), (1, 40_000));
+            assert!(points.windows(2).all(|p| p[0].seq < p[1].seq));
+            let widest = points
+                .windows(2)
+                .max_by_key(|p| p[1].at.0 - p[0].at.0)
+                .unwrap();
+            assert_eq!((widest[0].seq, widest[1].seq), (20_000, 20_001));
+        }
+        let (dir, _) = index((1..=10u64).map(|seq| (seq, 7)));
+        assert_eq!(outline(dir.path(), 16).unwrap().points.len(), 10);
+    }
+
+    #[test]
+    fn a_clock_that_steps_back_does_not_lengthen_an_outline() {
+        let (dir, _) = index((1..=10_000u64).map(|seq| (seq, (seq as i64 % 2) * 1_000_000)));
+        let points = outline(dir.path(), 64).unwrap().points;
+        assert!(points.len() <= 64);
+        assert_eq!(points[points.len() - 1].seq, 10_000);
+        let empty = tempfile::tempdir().unwrap();
+        assert!(matches!(outline(empty.path(), 64), Err(Error::NotFound)));
+    }
+}

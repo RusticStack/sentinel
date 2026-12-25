@@ -424,16 +424,16 @@ const HISTOGRAM_SQL: &str = concat!(
     "WITH visible(tenant_id, repo_id) AS MATERIALIZED (",
     repo_query!("r.tenant_id, r.id", "AND (?5 IS NULL OR r.id = ?5)"),
     "), states(state) AS (VALUES (0), (1), (16), (17), (18), (19), (20), (21))
-     SELECT (x.created_ms - ?6) / ?8, x.state, COUNT(*)
+     SELECT MIN((x.created_ms - ?6) / ?7, ?8 - 1), x.state, COUNT(*)
      FROM visible v CROSS JOIN states s
      CROSS JOIN runs x INDEXED BY runs_by_state
      WHERE x.tenant_id = v.tenant_id AND x.repo_id = v.repo_id AND x.state = s.state
-       AND x.created_ms >= ?6 AND x.created_ms < ?7
+       AND x.created_ms >= ?6
      GROUP BY 1, 2"
 );
 
 /// How many runs of each state were created in each of `buckets` equal parts of the time from `since`, by the part.
-/// Reads one index entry per run in that time, and no run.
+/// The last one holds everything newer too. Reads one index entry per run in that time, and no run.
 pub fn histogram(
     conn: &Connection,
     principal: Principal,
@@ -443,12 +443,9 @@ pub fn histogram(
     buckets: usize,
 ) -> Result<Vec<Vec<(RunState, u32)>>> {
     let mut out = vec![Vec::new(); buckets];
-    let until = i64::try_from(buckets)
-        .ok()
-        .filter(|_| bucket_ms > 0)
-        .and_then(|n| n.checked_mul(bucket_ms))
-        .and_then(|span| span.checked_add(since.0))
-        .ok_or(Error::InvalidInput("buckets"))?;
+    if bucket_ms <= 0 || buckets == 0 {
+        return Err(Error::InvalidInput("buckets"));
+    }
     if repo_scope(principal, Permissions::READ).is_err() {
         return Ok(out);
     }
@@ -460,8 +457,8 @@ pub fn histogram(
         principal.repo.as_ref().map(RepoId::as_bytes),
         repo.as_ref().map(RepoId::as_bytes),
         since.0,
-        until,
-        bucket_ms
+        bucket_ms,
+        buckets as i64
     ])?;
     while let Some(r) = rows.next()? {
         let state = decode_run_state(r.get(1)?).ok_or(Error::Corrupt("run state"))?;
