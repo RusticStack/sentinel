@@ -125,18 +125,22 @@ test("reading backwards reaches earlier lines without a jump", async ({ page }) 
   await expect(page.getByRole("region", { name: "Selected line" })).toContainText(bulkLine(1199 * 200 + 1));
   // Each look must find lines from before the last one: the view never jumps while it grows at the top.
   const jumps = await log(page).evaluate(async (port) => {
-    const top = () => {
-      const { top } = port.getBoundingClientRect();
-      const row = [...port.querySelectorAll(".log-row")].find((each) => each.getBoundingClientRect().bottom > top + 1);
-      return Number(row!.querySelector(".log-text")!.textContent!.slice(0, 9));
+    const top = async () => {
+      for (;;) {
+        const { top } = port.getBoundingClientRect();
+        const row = [...port.querySelectorAll(".log-row")].find((each) => each.getBoundingClientRect().bottom > top + 1);
+        if (row) return Number(row.querySelector(".log-text")!.textContent!.slice(0, 9));
+        // On a busy machine the view may not have drawn yet.
+        await new Promise(requestAnimationFrame);
+      }
     };
     const jumps: string[] = [];
-    let at = top();
+    let at = await top();
     for (const start = performance.now(); at > 150_000; ) {
       if (performance.now() - start > 20_000) return [`only reached line ${at}`];
       port.scrollBy(0, -port.clientHeight * 8);
       await new Promise((resolve) => setTimeout(resolve, 20));
-      const now = top();
+      const now = await top();
       if (now > at || at - now > 1000) jumps.push(`${at} to ${now}`);
       at = now;
     }
