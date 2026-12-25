@@ -247,8 +247,8 @@ fn a_delivery_keeps_what_its_event_says_of_the_change() {
 
 fn sign(payload: serde_json::Value, delivery: Option<&str>) -> (Vec<u8>, String, Option<String>) {
     let body = serde_json::to_vec(&payload).unwrap();
-    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, WEBHOOK_SECRET);
-    let tag = ring::hmac::sign(&key, &body);
+    let key = aws_lc_rs::hmac::Key::new(aws_lc_rs::hmac::HMAC_SHA256, WEBHOOK_SECRET);
+    let tag = aws_lc_rs::hmac::sign(&key, &body);
     let mut signature = String::from("sha256=");
     for byte in tag.as_ref() {
         signature.push_str(&format!("{byte:02x}"));

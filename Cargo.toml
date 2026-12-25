@@ -5,13 +5,54 @@ resolver = "3"
 [workspace.package]
 version = "0.1.0-dev"
 edition = "2024"
-rust-version = "1.97"
+rust-version = "1.101"
 license = "MIT"
 repository = "https://github.com/RusticStack/sentinel"
 publish = false
 
+# Every version once. A crate adds the features only it needs.
+[workspace.dependencies]
+argon2 = { version = "0.6", default-features = false, features = ["alloc", "password-hash", "zeroize"] }
+aws-lc-rs = { version = "1.20", default-features = false, features = ["alloc", "aws-lc-sys"] }
+base64 = "0.23"
+blake3 = "1.8"
+chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc", "rand_core", "zeroize"] }
+clap = { version = "4.6", default-features = false, features = ["derive", "env", "error-context", "help", "std", "usage"] }
+crc32fast = "1.5"
+ctrlc = { version = "3.5", features = ["termination"] }
+form_urlencoded = "1.2"
+getrandom = "0.4"
+idna = "1.1"
+libc = "0.2"
+memchr = "2.8"
+postcard = { version = "1.2", default-features = false, features = ["alloc"] }
+quick-xml = { version = "0.42", default-features = false }
+rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs", "crypto"] }
+rusqlite = { version = "0.44", default-features = false, features = ["bundled", "cache", "functions"] }
+rustix = { version = "1.1", features = ["fs"] }
+rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0.157"
+tar = { version = "0.4", default-features = false }
+tempfile = "3.27"
+time = "0.3"
+toml = { version = "1.2", default-features = false, features = ["parse", "serde", "std"] }
+tracing = { version = "0.1", default-features = false, features = ["std"] }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std"] }
+ureq = { version = "3.6", default-features = false, features = ["rustls"] }
+url = "2.5"
+uuid = { version = "1.29", default-features = false, features = ["std", "v4"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation"] }
+yaml-rust2 = { version = "0.13", default-features = false }
+zeroize = "1.9"
+zstd = { version = "0.14", default-features = false }
+
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.cargo]
+unused_dependencies = "deny"
+unused_workspace_dependencies = "deny"
 
 # Only releases are built this way, so the slow build buys smaller binaries and faster code.
 # `panic` stays "unwind": the API acceptor, the worker executor and the work lanes contain a
@@ -21,3 +62,5 @@ lto = "fat"
 codegen-units = 1
 panic = "unwind"
 strip = "debuginfo"
+# No build directory or account name in a shipped binary, and the same bytes from another checkout.
+trim-paths = "object"
