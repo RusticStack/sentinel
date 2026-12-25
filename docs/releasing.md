@@ -1,12 +1,12 @@
 # Releasing and verifying Sentinel
 
-How a Sentinel release is built, what it contains, and how anyone holding the archives checks them. This is task V01 in [TODO](../TODO.md). The systemd units shipped in the server and worker packages, and the release profile, are in [deployment](deployment.md).
+How a Sentinel release is built, what it contains, and how anyone holding the archives checks them. Installing one is in [deployment](deployment.md).
 
 ## What a release contains
 
 | Archive | Contents | Built as |
 |---|---|---|
-| `sentinel-<version>-<arch>-linux-server.tar.gz` | `bin/sentinel`, the server unit, the web unit, `server.toml`, the worker packages of both architectures in `workers/` (the controller installs its [workers](workers.md) from them), the container examples (the web image example, `Containerfile.web`, builds from the `web/` directory of the source tag, not from the package: [deployment](deployment.md#the-web-interface)) | `-p sentinel --features server` |
+| `sentinel-<version>-<arch>-linux-server.tar.gz` | `bin/sentinel`, which [installs itself](deployment.md#install-the-controller); in `web/` the web interface with the Node that runs it; in `workers/` the worker packages of both architectures (the controller installs its [workers](workers.md) from them); the units, `server.toml` and the container examples (the web image example, `Containerfile.web`, builds from the `web/` directory of the source tag, not from the package: [deployment](deployment.md#the-web-interface)) | `-p sentinel --features server` |
 | `sentinel-<version>-<arch>-linux-worker.tar.gz` | `bin/sentinel`, the worker unit, `worker.toml`; on x86_64 also `microvm/` (Firecracker, the guest kernel, the agent: [below](#microvm-assets)) | `-p sentinel --features worker` |
 | `sentinel-<version>-<arch>-linux-cli.tar.gz` | `bin/sentinel` (`pipeline`, `api`, `auth`, `mcp`; no role) | `-p sentinel`, default features |
 | `sentinel-agent-<version>-<arch>-linux-musl.tar.gz` | `bin/sentinel-agent`, the static guest `/init` of microVM jobs | `-p sentinel-agent --target <arch>-unknown-linux-musl` |
@@ -27,7 +27,7 @@ rustup target add "$(uname -m)-unknown-linux-musl"   # once, for the guest agent
 scripts/release/package.sh build --out dist
 ```
 
-`build` refuses a working tree with uncommitted changes to tracked files (`--allow-dirty` marks the package `dirty: true` in `BUILD-INFO`, for development), writes the four Linux archives, `SHA256SUMS` and `release-manifest.json`, and runs `verify` as its last step. `--skip-agent` leaves the agent out when the musl target is not installed (and with it the x86_64 worker's `microvm/`). On x86_64 `build` also needs the microVM inputs, see [microVM assets](#microvm-assets); `--skip-microvm` builds the worker without them, for development.
+`build` refuses a working tree with uncommitted changes to tracked files (`--allow-dirty` marks the package `dirty: true` in `BUILD-INFO`, for development), writes the four Linux archives, `SHA256SUMS` and `release-manifest.json`, and runs `verify` as its last step. `--skip-agent` leaves the agent out when the musl target is not installed (and with it the x86_64 worker's `microvm/`). The web interface is built with pnpm (the version in `web/package.json`) and Go; `scripts/release/package.sh fetch-assets` downloads the pinned Node that runs it. `--skip-web` leaves both out, for development; `sentinel server install` refuses such a package. On x86_64 `build` also needs the microVM inputs, see [microVM assets](#microvm-assets); `--skip-microvm` builds the worker without them, for development.
 
 On Windows x86_64, from PowerShell:
 
@@ -143,7 +143,7 @@ Also in `microvm/`: `SHA256SUMS` (the three files and `vmlinux.config`), `SOURCE
 `build` takes Firecracker and the kernel from `--assets DIR` (default `<target dir>/release-assets`) and refuses any file whose SHA-256 is not the one in `scripts/release/pins.env`:
 
 ```sh
-scripts/release/package.sh fetch-assets --assets assets            # downloads firecracker-v1.17.0-x86_64.tgz, checks it
+scripts/release/package.sh fetch-assets --assets assets            # downloads Node and firecracker-v1.17.0-x86_64.tgz, checks them
 bench/microvm/build-kernel.sh assets                                # writes vmlinux-6.18.52, .config and .build (needs podman)
 scripts/release/package.sh build --out dist --assets assets
 ```
@@ -183,6 +183,7 @@ The crate inventory above covers Rust code. The release also carries, or names f
 | Program | Where | Licence | Pinned by | Source |
 |---|---|---|---|---|
 | Firecracker v1.17.0 | x86_64 worker, `microvm/firecracker` | Apache-2.0 (`LICENSE`, `NOTICE` and `THIRD-PARTY` shipped in `microvm/licenses/`) | the upstream published checksum of the release archive and the digest of the executable | https://github.com/firecracker-microvm/firecracker/tree/v1.17.0 |
+| Node v22.22.1 | server, `web/bin/node` | MIT and those of its parts (`web/NODE-LICENSE`) | the checksum in the release's `SHASUMS256.txt` and the digest of the executable | https://nodejs.org/dist/v22.22.1/ |
 | Linux 6.18.52 guest kernel | x86_64 worker, `microvm/vmlinux` | GPL-2.0-only; source offer in [above](#kernel-source-offer) and `microvm/SOURCES.md` | digest of the built `vmlinux` and of its `.config` | https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.18.52.tar.xz |
 | Sentinel guest agent (musl, static) | x86_64 worker `microvm/sentinel-agent`, and the agent archive | Sentinel's licence; Rust dependencies in `THIRD-PARTY-LICENSES.md` | the release build | this repository |
 
