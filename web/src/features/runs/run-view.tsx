@@ -4,12 +4,13 @@ import { type ComponentProps, lazy, type ReactNode, Suspense, use, useEffect, us
 import type { RunDetails } from "@/api/aggregate";
 import { explain, post } from "@/api/browser";
 import type { Fault, Loaded } from "@/api/loaded";
-import type { Job, RunSnapshot } from "@/api/types";
+import type { Job, RunEvent } from "@/api/types";
 import { duration, refName, shortId, shortSha, words } from "@/lib/format";
 import { feedHref } from "@/lib/routes";
 import { Button } from "@/ui/button";
 import { Problem, Skeleton } from "@/ui/load";
-import { StateMark, stateLabel } from "@/ui/state";
+import { stateLabel } from "@/lib/states";
+import { StateMark } from "@/ui/state";
 import { Ago, useSeconds } from "@/ui/time";
 import { say, toast } from "@/ui/toast";
 import { Artifacts } from "./artifacts";
@@ -21,7 +22,7 @@ import { type RunLink, useFreshDetails, useRun } from "./use-run";
 
 const Confirm = lazy(() => import("@/ui/confirm"));
 
-export function RunView({ initial, details }: { initial: RunSnapshot; details: Promise<Loaded<RunDetails>> }) {
+export function RunView({ initial, details }: { initial: RunEvent; details: Promise<Loaded<RunDetails>> }) {
   const { snapshot, link, reopen } = useRun(initial);
   const { run, finished } = snapshot;
   const { fresh, reread } = useFreshDetails(run);
@@ -67,18 +68,10 @@ export function RunView({ initial, details }: { initial: RunSnapshot; details: P
           <Link href="/" className="underline">
             Runs
           </Link>
-          {part(null, ({ origin }) =>
-            origin.ok ? (
-              <>
-                <span aria-hidden="true"> / </span>
-                <Link href={feedHref({ repo: `${origin.value.tenant}/${origin.value.repository}` })} className="underline">
-                  {origin.value.tenant}/{origin.value.repository}
-                </Link>
-              </>
-            ) : (
-              <span> (the repository's name could not be read)</span>
-            ),
-          )}
+          <span aria-hidden="true"> / </span>
+          <Link href={feedHref({ repo: `${run.repository.tenant}/${run.repository.name}` })} className="underline">
+            {run.repository.tenant}/{run.repository.name}
+          </Link>
         </nav>
         <div className="mt-2 flex flex-wrap items-center gap-x-6 gap-y-3">
           <h1 className="flex min-w-0 items-center gap-3 text-title">
@@ -92,15 +85,9 @@ export function RunView({ initial, details }: { initial: RunSnapshot; details: P
           )}
         </div>
         <dl className="mt-4 flex flex-wrap gap-x-8 gap-y-3">
-          {part(<Fact label="Branch">…</Fact>, ({ source }) =>
-            !source.ok ? (
-              <Fact label="Branch">Could not be read</Fact>
-            ) : source.value.pr !== null ? (
-              <Fact label="Pull request">#{source.value.pr}</Fact>
-            ) : (
-              <Fact label="Branch">{source.value.ref === null ? "Unknown" : refName(source.value.ref)}</Fact>
-            ),
-          )}
+          {run.subject ? <Fact label="Change">{run.subject}</Fact> : null}
+          {run.author ? <Fact label="Author">{run.author}</Fact> : null}
+          {run.pr !== null ? <Fact label="Pull request">#{run.pr}</Fact> : <Fact label="Branch">{run.ref === null ? "Unknown" : refName(run.ref)}</Fact>}
           <Fact label="Commit">
             <code title={run.sha} className="font-mono text-small">
               {shortSha(run.sha)}
@@ -199,7 +186,7 @@ function Part({
   return failed?.(details.error) ?? null;
 }
 
-function Headline({ snapshot: { run, finished } }: { snapshot: RunSnapshot }) {
+function Headline({ snapshot: { run, finished } }: { snapshot: RunEvent }) {
   const now = useSeconds(!finished);
   const { from, to } = span(run, finished, now);
   const began = run.jobs.some(({ timestamps }) => timestamps.leased_ms !== null);

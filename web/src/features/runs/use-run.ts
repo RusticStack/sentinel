@@ -4,7 +4,7 @@ import { runDetailsPath } from "@/api/aggregate";
 import { get } from "@/api/browser";
 import type { Link } from "@/api/live";
 import type { Fault, Loaded } from "@/api/loaded";
-import type { Run, RunSnapshot } from "@/api/types";
+import type { Run, RunEvent } from "@/api/types";
 
 export type RunLink = Link | { refused: Fault };
 
@@ -12,7 +12,7 @@ export type RunLink = Link | { refused: Fault };
  * A run that keeps itself current. `reopen` follows it again after a re-run: a finished run ends its stream, and the
  * new attempt would otherwise never show.
  */
-export function useRun(initial: RunSnapshot) {
+export function useRun(initial: RunEvent) {
   const [snapshot, setSnapshot] = useState(initial);
   const [link, setLink] = useState<RunLink>("live");
   const [generation, setGeneration] = useState(0);

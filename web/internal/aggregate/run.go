@@ -12,14 +12,9 @@ const (
 	maxCaches   = 24
 )
 
-var (
-	runID = regexp.MustCompile(`^run_[0-9a-f-]{36}$`)
-	sha   = regexp.MustCompile(`^[0-9a-f]{7,64}$`)
-)
+var runID = regexp.MustCompile(`^run_[0-9a-f-]{36}$`)
 
 type runDocument struct {
-	Repo string
-	Sha  string
 	Jobs []struct {
 		ID       string
 		Name     string
@@ -30,8 +25,6 @@ type runDocument struct {
 }
 
 type runDetails struct {
-	Origin    Part         `json:"origin"`
-	Source    Part         `json:"source"`
 	Pipeline  Part         `json:"pipeline"`
 	Artifacts Part         `json:"artifacts"`
 	Failures  []jobFailure `json:"failures"`
@@ -91,7 +84,7 @@ func (r *reader) run(id string) (any, *Fault) {
 
 	var group sync.WaitGroup
 	group.Go(func() { out.Pipeline = r.part("/api/v1/runs/" + id + "/pipeline") })
-	group.Go(func() { r.placeAndArtifacts(id, run, &out) })
+	group.Go(func() { out.Artifacts = r.part("/api/v1/runs/" + id + "/artifacts") })
 	for i := range out.Failures {
 		job := &out.Failures[i]
 		group.Go(func() {
@@ -104,50 +97,4 @@ func (r *reader) run(id string) (any, *Fault) {
 	}
 	group.Wait()
 	return out, nil
-}
-
-// placeAndArtifacts reads the artifacts and, from the organization they name, where the run came from: the run
-// document holds only the repository's id, and neither its branch nor its pull request.
-func (r *reader) placeAndArtifacts(id string, run runDocument, out *runDetails) {
-	body, fault := r.get("/api/v1/runs/" + id + "/artifacts")
-	if fault != nil {
-		out.Artifacts, out.Origin, out.Source = Part{Error: fault}, Part{Error: fault}, Part{Error: fault}
-		return
-	}
-	out.Artifacts = Part{Value: body}
-	var artifacts struct{ Tenant string }
-	if fault := unmarshal(body, &artifacts); fault != nil {
-		out.Origin, out.Source = Part{Error: fault}, Part{Error: fault}
-		return
-	}
-
-	its := func(repo repository) bool { return repo.ID == run.Repo }
-	list, fault := r.repositories(artifacts.Tenant, func(page []repository) bool { return slices.ContainsFunc(page, its) })
-	at := slices.IndexFunc(list, its)
-	if at < 0 {
-		if fault == nil {
-			fault = &Fault{http.StatusNotFound, "not_found", "The controller did not list this run's repository."}
-		}
-		out.Origin, out.Source = Part{Error: fault}, Part{Error: fault}
-		return
-	}
-	name := list[at].Name
-	out.Origin = Part{Value: map[string]string{"tenant": artifacts.Tenant, "repository": name}}
-
-	if !sha.MatchString(run.Sha) {
-		out.Source = Part{Error: &Fault{http.StatusNotFound, "not_found", "The run's commit cannot be looked up."}}
-		return
-	}
-	page, fault := decode[runPage](r, "/api/v1/tenants/"+segment(artifacts.Tenant)+"/repos/"+segment(name)+"/runs?limit=100&sha="+run.Sha)
-	if fault != nil {
-		out.Source = Part{Error: fault}
-		return
-	}
-	for _, listed := range page.Runs {
-		if listed.ID == id {
-			out.Source = Part{Value: map[string]any{"ref": listed.Ref, "pr": listed.PR}}
-			return
-		}
-	}
-	out.Source = Part{Error: &Fault{http.StatusNotFound, "not_found", "The controller did not list this run under its commit."}}
 }

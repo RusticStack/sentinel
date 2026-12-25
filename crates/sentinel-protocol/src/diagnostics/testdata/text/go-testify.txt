@@ -1,0 +1,34 @@
+go: downloading go.yaml.in/yaml/v3 v3.0.5
+--- FAIL: TestAssert (0.00s)
+    a_test.go:11: 
+        	Error Trace:	/workspace/a_test.go:11
+        	Error:      	Not equal: 
+        	            	expected: 1
+        	            	actual  : 2
+        	Test:       	TestAssert
+        	Messages:   	claimed twice
+--- FAIL: TestRequire (0.00s)
+    a_test.go:15: 
+        	Error Trace:	/workspace/a_test.go:15
+        	Error:      	Received unexpected error:
+        	            	assert.AnError general error for testing
+        	Test:       	TestRequire
+--- FAIL: TestShape (0.00s)
+    a_test.go:19: 
+        	Error Trace:	/workspace/a_test.go:19
+        	Error:      	Not equal: 
+        	            	expected: []string{"a", "b"}
+        	            	actual  : []string{"a", "c"}
+        	            	
+        	            	Diff:
+        	            	--- Expected
+        	            	+++ Actual
+        	            	@@ -2,3 +2,3 @@
+        	            	  (string) (len=1) "a",
+        	            	- (string) (len=1) "b"
+        	            	+ (string) (len=1) "c"
+        	            	 }
+        	Test:       	TestShape
+FAIL
+FAIL	example.com/t	0.003s
+FAIL

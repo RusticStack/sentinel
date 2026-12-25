@@ -2,6 +2,7 @@
 //! an entry one of its needs is still sealing here waits for that seal, so it finds what its need left.
 
 use std::{
+    mem::DropGuard,
     path::{Path, PathBuf},
     sync::{
         Condvar, Mutex, MutexGuard,
@@ -28,34 +29,29 @@ struct Held {
     entry: PathBuf,
 }
 
-/// The entries one attempt is sealing, until it is dropped.
-pub struct Sealing<'a> {
-    seals: &'a Seals,
-    attempt: AttemptId,
-}
-
 impl Seals {
     fn held(&self) -> MutexGuard<'_, Vec<Held>> {
         self.held.lock().unwrap_or_else(|p| p.into_inner())
     }
 
+    /// The entries one attempt is sealing, until what this returns is dropped.
     pub fn announce(
         &self,
         attempt: AttemptId,
         run: RunId,
         job: &str,
         entries: Vec<PathBuf>,
-    ) -> Sealing<'_> {
+    ) -> impl Drop + '_ {
         self.held().extend(entries.into_iter().map(|entry| Held {
             attempt,
             run,
             job: job.to_owned(),
             entry,
         }));
-        Sealing {
-            seals: self,
-            attempt,
-        }
+        DropGuard::new(attempt, |attempt| {
+            self.held().retain(|h| h.attempt != attempt);
+            self.changed.notify_all();
+        })
     }
 
     /// Returns when none of `needs`, jobs of `run`, is sealing `entry` any more, or at `until`, or when `cancel` is set.
@@ -80,14 +76,6 @@ impl Seals {
                 .unwrap_or_else(|p| p.into_inner())
                 .0;
         }
-    }
-}
-
-impl Drop for Sealing<'_> {
-    fn drop(&mut self) {
-        let mut held = self.seals.held();
-        held.retain(|h| h.attempt != self.attempt);
-        self.seals.changed.notify_all();
     }
 }
 

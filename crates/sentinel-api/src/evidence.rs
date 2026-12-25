@@ -136,83 +136,103 @@ pub(crate) fn log_reports(out: &mut Reports, frames: &[Frame], after: u64, scope
             seq: frame.seq,
         });
     }
-    for input in inputs {
-        if input.bytes.is_empty() {
-            continue;
-        }
-        let Some(format) = detect_diagnostic_format(&input.bytes) else {
-            continue;
-        };
-        let mut step = scope.step_reference.clone().unwrap_or(StepReference {
+    let step = scope.step_reference.as_ref().map_or(
+        StepReference {
             index: record_step,
             key: None,
-        });
-        step.index = record_step;
-        let (mut parsed, producer) = match format {
-            ReportFormat::GoTestJson => (
+        },
+        |step| StepReference {
+            index: record_step,
+            key: step.key.clone(),
+        },
+    );
+    let mut plain = [true, true];
+    for (input, plain) in inputs.iter().zip(&mut plain) {
+        let (parsed, producer) = match detect_diagnostic_format(&input.bytes) {
+            Some(ReportFormat::GoTestJson) => (
                 diag::parse_go_test_json(&input.bytes, step.clone()),
                 "go test",
             ),
-            ReportFormat::RustCompilerJson => (
+            Some(ReportFormat::RustCompilerJson) => (
                 diag::parse_rust_compiler_json(&input.bytes, step.clone()),
                 "rustc",
             ),
             _ => continue,
         };
-        let stream = match input.stream {
-            Stream::Stdout => EvidenceStream::Stdout,
-            Stream::Stderr => EvidenceStream::Stderr,
-        };
-        let diagnostics = parsed
-            .diagnostics
-            .drain(..)
-            .map(|parsed| {
-                let mut diagnostic = parsed.diagnostic;
-                if let Some(range) = parsed.input_range.as_ref()
-                    && let (Some(start), Some(end)) = (
-                        frame_position(&input.chunks, range.start as usize),
-                        frame_position(&input.chunks, range.end as usize),
-                    )
-                {
-                    diagnostic.evidence.push(EvidenceReference {
-                        step_index: record_step,
-                        stream,
-                        start,
-                        end,
-                    });
-                }
-                diagnostic
-            })
-            .collect();
-        let window = input
-            .chunks
-            .first()
-            .zip(input.chunks.last())
-            .map(|(first, last)| (first.seq, last.seq));
-        let provenance = Provenance {
-            producer: Producer {
-                name: producer.into(),
-                version: None,
-            },
-            format,
-            collected_from: match input.stream {
-                Stream::Stdout => CollectionSource::Stdout,
-                Stream::Stderr => CollectionSource::Stderr,
-            },
-            run_id: scope.run.to_string(),
-            job_id: scope.job.to_string(),
-            attempt_id: scope.attempt.to_string(),
-            step: Some(step),
-            input_sha256: sha256_hex(&input.bytes),
-            parser_version: "1".into(),
-        };
-        let fresh = if scope.complete {
-            EvidenceFreshness::Fresh
-        } else {
-            EvidenceFreshness::Incomplete
-        };
-        out.push(parsed, diagnostics, provenance, fresh, window, None);
+        *plain = false;
+        push_log_report(out, input, parsed, producer, &scope, &step);
     }
+    // Text is a guess at what a tool meant, so only a step that failed is asked for it.
+    if scope.step_reference.is_some() {
+        let texts = [0, 1].map(|i| if plain[i] { &inputs[i].bytes[..] } else { &[] });
+        for report in diag::parse_text(&texts, &step) {
+            let input = &inputs[report.input];
+            push_log_report(out, input, report.parsed, report.producer, &scope, &step);
+        }
+    }
+}
+
+fn push_log_report(
+    out: &mut Reports,
+    input: &LogInput,
+    mut parsed: ParseResult,
+    producer: &str,
+    scope: &LogScope,
+    step: &StepReference,
+) {
+    let stream = match input.stream {
+        Stream::Stdout => EvidenceStream::Stdout,
+        Stream::Stderr => EvidenceStream::Stderr,
+    };
+    let diagnostics = parsed
+        .diagnostics
+        .drain(..)
+        .map(|parsed| {
+            let mut diagnostic = parsed.diagnostic;
+            if let Some(range) = parsed.input_range.as_ref()
+                && let (Some(start), Some(end)) = (
+                    first_position(&input.chunks, range.start as usize),
+                    frame_position(&input.chunks, range.end as usize),
+                )
+            {
+                diagnostic.evidence.push(EvidenceReference {
+                    step_index: step.index,
+                    stream,
+                    start,
+                    end,
+                });
+            }
+            diagnostic
+        })
+        .collect();
+    let window = input
+        .chunks
+        .first()
+        .zip(input.chunks.last())
+        .map(|(first, last)| (first.seq, last.seq));
+    let provenance = Provenance {
+        producer: Producer {
+            name: producer.into(),
+            version: None,
+        },
+        format: parsed.format,
+        collected_from: match input.stream {
+            Stream::Stdout => CollectionSource::Stdout,
+            Stream::Stderr => CollectionSource::Stderr,
+        },
+        run_id: scope.run.to_string(),
+        job_id: scope.job.to_string(),
+        attempt_id: scope.attempt.to_string(),
+        step: Some(step.clone()),
+        input_sha256: sha256_hex(&input.bytes),
+        parser_version: "1".into(),
+    };
+    let fresh = if scope.complete {
+        EvidenceFreshness::Fresh
+    } else {
+        EvidenceFreshness::Incomplete
+    };
+    out.push(parsed, diagnostics, provenance, fresh, window, None);
 }
 
 pub(crate) fn detect_diagnostic_format(input: &[u8]) -> Option<ReportFormat> {
@@ -271,8 +291,20 @@ pub(crate) fn frame_position(chunks: &[Chunk], offset: usize) -> Option<FramePos
     })
 }
 
+/// Where the byte at `offset` is: at the end of one frame it is the first of the next.
+fn first_position(chunks: &[Chunk], offset: usize) -> Option<FramePosition> {
+    let next = chunks.partition_point(|chunk| chunk.end <= offset);
+    match chunks.get(next) {
+        Some(chunk) if chunk.start <= offset => Some(FramePosition {
+            sequence: chunk.seq,
+            payload_offset: u32::try_from(offset - chunk.start).ok()?,
+        }),
+        _ => frame_position(chunks, offset),
+    }
+}
+
 pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
-    let digest = ring::digest::digest(&ring::digest::SHA256, bytes);
+    let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, bytes);
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut output = String::with_capacity(64);
     for byte in digest.as_ref() {

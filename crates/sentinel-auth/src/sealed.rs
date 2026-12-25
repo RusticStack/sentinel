@@ -150,7 +150,7 @@ impl Key {
             return Err(SealError::Key("invalid key file"));
         }
         let mut keys: Vec<(u32, chacha20poly1305::Key)> = Vec::with_capacity(count);
-        for entry in bytes[13..].chunks_exact(36) {
+        for entry in bytes[13..].as_chunks::<36>().0 {
             let id = u32::from_be_bytes(entry[..4].try_into().unwrap());
             if keys.last().is_some_and(|(previous, _)| id <= *previous) {
                 for (_, key) in &mut keys {

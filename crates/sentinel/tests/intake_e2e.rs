@@ -640,8 +640,8 @@ fn github_reply(
 }
 
 fn webhook_signature(secret: &[u8], body: &[u8]) -> String {
-    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, secret);
-    let tag = ring::hmac::sign(&key, body);
+    let key = aws_lc_rs::hmac::Key::new(aws_lc_rs::hmac::HMAC_SHA256, secret);
+    let tag = aws_lc_rs::hmac::sign(&key, body);
     let mut out = String::from("sha256=");
     for byte in tag.as_ref() {
         out.push_str(&format!("{byte:02x}"));

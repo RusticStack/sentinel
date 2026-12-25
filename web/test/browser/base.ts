@@ -34,7 +34,7 @@ export const test = base.extend<Fixtures>({
       page.on("pageerror", (error) => errors.push(error.message));
       page.on("console", (message) => {
         // Refused requests are part of the scenarios; a policy violation or a broken render never is.
-        if (message.type() === "error" && !message.text().startsWith("Failed to load resource")) errors.push(message.text());
+        if (message.type() === "error" && !message.text().startsWith("Failed to load resource")) errors.push(`${page.url()}: ${message.text()}`);
       });
       await use(errors);
       base.expect(errors).toEqual([]);

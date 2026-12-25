@@ -123,7 +123,7 @@ impl SpoolSpace {
         let quota = self.quota.load(Ordering::Relaxed);
         if self
             .used
-            .fetch_update(Ordering::AcqRel, Ordering::Relaxed, |used| {
+            .try_update(Ordering::AcqRel, Ordering::Relaxed, |used| {
                 used.checked_add(n).filter(|total| *total <= quota)
             })
             .is_err()
@@ -139,7 +139,7 @@ impl SpoolSpace {
 
     fn take(&self, n: u64) -> bool {
         self.grant
-            .fetch_update(Ordering::AcqRel, Ordering::Relaxed, |left| {
+            .try_update(Ordering::AcqRel, Ordering::Relaxed, |left| {
                 left.checked_sub(n)
             })
             .is_ok()
@@ -175,7 +175,7 @@ impl SpoolSpace {
     fn release(&self, n: u64) {
         let _ = self
             .used
-            .fetch_update(Ordering::AcqRel, Ordering::Relaxed, |used| {
+            .try_update(Ordering::AcqRel, Ordering::Relaxed, |used| {
                 Some(used.saturating_sub(n))
             });
     }

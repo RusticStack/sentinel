@@ -346,18 +346,40 @@ pub fn accept_with_terms(
     Ok(Accepted::Fresh(id))
 }
 
-/// Keeps what the event says its change is and who made it, for display beside the runs it starts.
+/// What a signed event says of its change, its sender and its repository.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Said<'a> {
+    pub subject: Option<&'a str>,
+    pub author: Option<&'a str>,
+    /// The sender's account number at the provider.
+    pub sender: Option<u64>,
+    pub default_branch: Option<&'a str>,
+}
+
+/// Keeps what the event says, for display beside the runs it starts.
 pub fn describe(
     tx: &Transaction<'_>,
+    repo: RepoId,
     delivery: DeliveryId,
-    subject: Option<&str>,
-    author: Option<&str>,
+    said: &Said<'_>,
 ) -> Result<()> {
-    if subject.is_none() && author.is_none() {
-        return Ok(());
+    if said.subject.is_some() || said.author.is_some() || said.sender.is_some() {
+        tx.prepare_cached(
+            "UPDATE webhook_deliveries SET subject = ?2, author = ?3, sender_id = ?4 WHERE id = ?1",
+        )?
+        .execute(params![
+            delivery.as_bytes(),
+            said.subject,
+            said.author,
+            said.sender.and_then(|id| i64::try_from(id).ok())
+        ])?;
     }
-    tx.prepare_cached("UPDATE webhook_deliveries SET subject = ?2, author = ?3 WHERE id = ?1")?
-        .execute(params![delivery.as_bytes(), subject, author])?;
+    if let Some(branch) = said.default_branch {
+        tx.prepare_cached(
+            "UPDATE repos SET default_branch = ?2 WHERE id = ?1 AND default_branch IS NOT ?2",
+        )?
+        .execute(params![repo.as_bytes(), branch])?;
+    }
     Ok(())
 }
 

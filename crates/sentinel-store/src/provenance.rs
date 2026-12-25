@@ -84,8 +84,9 @@ pub fn insert_with_actor(
     tx.execute(
         "INSERT INTO run_provenance(run_id, tenant_id, repo_id, trigger, delivery_id, provider,
             ref_name, old_sha, new_sha, head_sha, base_sha, merge_sha, pipeline_sha,
-            pipeline_path, pipeline_digest, pr_number, created_ms, actor_user_id, group_ref)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
+            pipeline_path, pipeline_digest, pr_number, created_ms, actor_user_id, group_ref, sender_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19,
+            (SELECT sender_id FROM webhook_deliveries WHERE id = ?5))",
         params![
             run.as_bytes(),
             provenance.tenant.as_bytes(),
@@ -108,7 +109,7 @@ pub fn insert_with_actor(
             provenance.group_ref
         ],
     )?;
-    Ok(())
+    crate::usual::fix(tx, run, &provenance.trigger)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -382,6 +383,8 @@ pub struct RunActor {
 pub struct Origin {
     pub trigger: Option<String>,
     pub ref_name: Option<String>,
+    /// The branch a pull request asks to merge, in whichever repository it lives.
+    pub head_ref: Option<String>,
     pub pr_number: Option<u64>,
     pub subject: Option<String>,
     pub author: Option<String>,
@@ -394,9 +397,11 @@ pub struct Origin {
 pub fn origin(conn: &Connection, tenant: TenantId, run: RunId) -> Result<Option<Origin>> {
     let row = conn
         .prepare_cached(
-            "SELECT p.trigger, p.actor_user_id, u.display_name, p.ref_name, p.pr_number, d.subject, d.author
+            "SELECT p.trigger, p.actor_user_id, u.display_name, p.ref_name, p.pr_number, d.subject, d.author,
+                    q.head_ref
              FROM run_provenance p
              LEFT JOIN webhook_deliveries d ON d.id = p.delivery_id
+             LEFT JOIN pr_deliveries q ON q.delivery_id = p.delivery_id
              LEFT JOIN memberships m ON m.tenant_id = p.tenant_id AND m.user_id = p.actor_user_id
              LEFT JOIN users u ON u.id = m.user_id
              WHERE p.run_id = ?1 AND p.tenant_id = ?2",
@@ -409,6 +414,7 @@ pub fn origin(conn: &Connection, tenant: TenantId, run: RunId) -> Result<Option<
                 pr_number: r.get::<_, Option<i64>>(4)?.map(i64::unsigned_abs),
                 subject: r.get(5)?,
                 author: r.get(6)?,
+                head_ref: r.get(7)?,
             };
             Ok((origin, r.get(1)?, r.get(2)?))
         })

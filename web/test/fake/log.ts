@@ -1,51 +1,48 @@
-import type { LogFrame, LogPage, LogMatches } from "../../src/api/types.ts";
+import type { FramesEvent, LogFrame, LogMatches, LogPage } from "../../src/api/types.ts";
 
 /** A log the fake serves: held in memory, or computed frame by frame so that a huge one costs nothing. */
 export interface FakeLog {
   /** The last frame's number. */
   last(): number;
   frame(seq: number): LogFrame | null;
+  /** The line of the whole log on which a frame starts. */
+  lineAt(seq: number): number;
   complete: boolean;
   gaps: [number, number][];
+  /** The attempt is over, but the worker was lost before it sent the end. */
+  overdue?: boolean;
+  /** When retention removed it. */
+  expired_ms?: number;
 }
+
+const newlines = (text: string) => text.split("\n").length - 1;
 
 export class GrowingLog implements FakeLog {
   frames: LogFrame[] = [];
   complete = false;
   gaps: [number, number][] = [];
-  #waiting = new Set<() => void>();
+  overdue = false;
+  expired_ms?: number;
+  #last = 0;
 
-  last = () => this.frames.at(-1)?.seq ?? 0;
+  last = () => this.#last;
   frame = (seq: number) => this.frames.find((frame) => frame.seq === seq) ?? null;
+  lineAt = (seq: number) => this.frames.reduce((line, frame) => line + (frame.seq < seq ? newlines(frame.text) : 0), 1);
 
   add(step: number, text: string, stream: LogFrame["stream"] = "stdout") {
-    this.frames.push({ seq: this.last() + 1, step, stream, text });
-    this.#wake();
+    this.frames.push({ seq: ++this.#last, step, stream, text });
+    return this;
+  }
+
+  /** The next frames never reached the controller. */
+  lose(frames: number) {
+    this.gaps.push([this.#last + 1, (this.#last += frames)]);
     return this;
   }
 
   finish() {
     this.complete = true;
-    this.#wake();
     return this;
-  }
-
-  #wake() {
-    for (const wake of this.#waiting) wake();
-    this.#waiting.clear();
-  }
-
-  changed(ms: number, signal: AbortSignal): Promise<void> {
-    return new Promise((resolve) => {
-      const done = () => {
-        clearTimeout(timer);
-        this.#waiting.delete(done);
-        resolve();
-      };
-      const timer = setTimeout(done, ms);
-      this.#waiting.add(done);
-      signal.addEventListener("abort", done, { once: true });
-    });
   }
 }
 
@@ -60,6 +57,7 @@ export function bulkLog(bytes: number): FakeLog & { lines: number } {
   return {
     lines: last * LINES_PER_FRAME,
     last: () => last,
+    lineAt: (seq) => (seq - 1) * LINES_PER_FRAME + 1,
     complete: true,
     gaps: [],
     frame(seq) {
@@ -75,6 +73,7 @@ const PAGE_BYTES = 1 << 20;
 
 /** One page as the controller cuts it: at the frame limit or at 1 MiB, whichever comes first. */
 export function page(log: FakeLog, attempt: string, query: URLSearchParams): LogPage {
+  if (log.expired_ms) return { attempt, first_line: null, frames: [], complete: true, gaps: [], next_after: null, step_done: true, seek: null, expired_ms: log.expired_ms };
   const limit = Math.min(500, Number(query.get("limit") ?? 100));
   const step = query.has("step") ? Number(query.get("step")) : null;
   const line = query.get("line");
@@ -95,6 +94,7 @@ export function page(log: FakeLog, attempt: string, query: URLSearchParams): Log
   }
   return {
     attempt,
+    first_line: frames[0] ? log.lineAt(frames[0].seq) : null,
     frames,
     complete: log.complete,
     gaps: log.gaps,
@@ -105,9 +105,28 @@ export function page(log: FakeLog, attempt: string, query: URLSearchParams): Log
   };
 }
 
+const EVENT_BYTES = 64 << 10;
+
+/** What the stream sends next after frame `after`, cut as the controller cuts it; null when it has caught up. */
+export function stretch(log: FakeLog, after: number): (FramesEvent & { last: number }) | null {
+  const frames: LogFrame[] = [];
+  let size = 0;
+  for (let seq = after + 1; seq <= log.last() && frames.length < 500; seq++) {
+    const frame = log.frame(seq);
+    if (!frame) continue;
+    if (frames.length && size + frame.text.length > EVENT_BYTES) break;
+    size += frame.text.length;
+    frames.push(frame);
+  }
+  if (!frames.length) return null;
+  const last = frames.at(-1)!.seq;
+  return { first_line: log.lineAt(frames[0]!.seq), frames, gaps: log.gaps.filter(([from, to]) => from > after && to < last), last };
+}
+
 const SCAN_BYTES = 4 << 20;
 
 export function search(log: FakeLog, attempt: string, query: URLSearchParams): LogMatches {
+  if (log.expired_ms) return { attempt, matches: [], next_after: null, next_carry: null, complete: true, expired_ms: log.expired_ms };
   const needle = query.get("q")!;
   const limit = Number(query.get("limit") ?? 100);
   const matches: LogFrame[] = [];

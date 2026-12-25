@@ -8,9 +8,10 @@ export type Problems = Record<string, ReactNode>;
 
 /**
  * A form that keeps what was typed when it is refused and takes the person to the first control to change. `submit`
- * resolves to the problems it found, or to nothing when the work is done.
+ * resolves to the problems it found, or to nothing when the work is done; it also gets the form, to empty it or to read a
+ * control with several values.
  */
-export function useForm(submit: (values: Record<string, string>) => Promise<Problems | void> | Problems | void) {
+export function useForm(submit: (values: Record<string, string>, form: HTMLFormElement) => Promise<Problems | void> | Problems | void) {
   const element = useRef<HTMLFormElement>(null);
   const working = useRef(false);
   const [busy, setBusy] = useState(false);
@@ -35,7 +36,8 @@ export function useForm(submit: (values: Record<string, string>) => Promise<Prob
         if (working.current) return;
         working.current = true;
         setBusy(true);
-        const found = await submit(Object.fromEntries(new FormData(event.currentTarget)) as Record<string, string>);
+        const target = event.currentTarget;
+        const found = await submit(Object.fromEntries(new FormData(target)) as Record<string, string>, target);
         working.current = false;
         setBusy(false);
         setProblems(found ?? {});

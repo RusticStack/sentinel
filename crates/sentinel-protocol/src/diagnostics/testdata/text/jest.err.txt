@@ -1,0 +1,86 @@
+FAIL jest/broken.test.js
+  ● Test suite failed to run
+
+    Cannot find module '../src/nowhere.js' from 'broken.test.js'
+
+      at Resolver._throwModNotFoundError (../node_modules/jest-resolve/build/index.js:1031:11)
+
+(node:3158076) ExperimentalWarning: VM Modules is an experimental feature and might change at any time
+(Use `node --trace-warnings ...` to show where the warning was created)
+(node:3158075) ExperimentalWarning: VM Modules is an experimental feature and might change at any time
+(Use `node --trace-warnings ...` to show where the warning was created)
+FAIL jest/claim.test.js
+  ● Console
+
+    console.error
+      ● printed by a passing test
+
+    [0m [90m 3 |[39m describe([32m"claim"[39m[33m,[39m () [33m=>[39m {
+     [90m 4 |[39m   test([32m"retries after a failed claim"[39m[33m,[39m () [33m=>[39m {
+    [31m[1m>[22m[39m[90m 5 |[39m     console[33m.[39merror([32m"● printed by a passing test"[39m)[33m;[39m
+     [90m   |[39m             [31m[1m^[22m[39m
+     [90m 6 |[39m     expect(claim([35m1[39m))[33m.[39mtoBe([35m2[39m)[33m;[39m
+     [90m 7 |[39m   })[33m;[39m
+     [90m 8 |[39m   test([32m"claims once"[39m[33m,[39m () [33m=>[39m {[0m
+
+      at Object.error (claim.test.js:5:13)
+
+  ● claim › claims once
+
+    expect(received).toBe(expected) // Object.is equality
+
+    Expected: 1
+    Received: 2
+
+    [0m [90m  7 |[39m   })[33m;[39m
+     [90m  8 |[39m   test([32m"claims once"[39m[33m,[39m () [33m=>[39m {
+    [31m[1m>[22m[39m[90m  9 |[39m     expect(claim([35m1[39m))[33m.[39mtoBe([35m1[39m)[33m;[39m
+     [90m    |[39m                      [31m[1m^[22m[39m
+     [90m 10 |[39m   })[33m;[39m
+     [90m 11 |[39m   test([32m"keeps the shape"[39m[33m,[39m () [33m=>[39m {
+     [90m 12 |[39m     expect({ state[33m:[39m [32m"queued"[39m[33m,[39m attempt[33m:[39m [35m1[39m })[33m.[39mtoEqual({ state[33m:[39m [32m"leased"[39m[33m,[39m attempt[33m:[39m [35m1[39m })[33m;[39m[0m
+
+      at Object.toBe (claim.test.js:9:22)
+
+  ● claim › keeps the shape
+
+    expect(received).toEqual(expected) // deep equality
+
+    - Expected  - 1
+    + Received  + 1
+
+      Object {
+        "attempt": 1,
+    -   "state": "leased",
+    +   "state": "queued",
+      }
+
+    [0m [90m 10 |[39m   })[33m;[39m
+     [90m 11 |[39m   test([32m"keeps the shape"[39m[33m,[39m () [33m=>[39m {
+    [31m[1m>[22m[39m[90m 12 |[39m     expect({ state[33m:[39m [32m"queued"[39m[33m,[39m attempt[33m:[39m [35m1[39m })[33m.[39mtoEqual({ state[33m:[39m [32m"leased"[39m[33m,[39m attempt[33m:[39m [35m1[39m })[33m;[39m
+     [90m    |[39m                                             [31m[1m^[22m[39m
+     [90m 13 |[39m   })[33m;[39m
+     [90m 14 |[39m   test([32m"throws"[39m[33m,[39m () [33m=>[39m {
+     [90m 15 |[39m     claim([35m10[39m)[33m;[39m[0m
+
+      at Object.toEqual (claim.test.js:12:45)
+
+  ● claim › throws
+
+    no lease
+
+    [0m [90m 1 |[39m [36mexport[39m [36mfunction[39m claim(attempt) {
+    [31m[1m>[22m[39m[90m 2 |[39m   [36mif[39m (attempt [33m>[39m [35m9[39m) [36mthrow[39m [36mnew[39m [33mError[39m([32m"no lease"[39m)[33m;[39m
+     [90m   |[39m                          [31m[1m^[22m[39m
+     [90m 3 |[39m   [36mreturn[39m attempt [33m+[39m [35m1[39m[33m;[39m
+     [90m 4 |[39m }
+     [90m 5 |[39m[0m
+
+      at claim (../src/claim.js:2:26)
+      at Object.claim (claim.test.js:15:5)
+
+Test Suites: 2 failed, 2 total
+Tests:       3 failed, 1 passed, 4 total
+Snapshots:   0 total
+Time:        0.328 s
+Ran all test suites.

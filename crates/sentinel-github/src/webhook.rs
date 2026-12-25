@@ -19,8 +19,8 @@ pub fn verify_signature(secret: &[u8], body: &[u8], signature: &str) -> bool {
     let Some(expected) = decode_hex32(hex) else {
         return false;
     };
-    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, secret);
-    ring::hmac::verify(&key, body, &expected).is_ok()
+    let key = aws_lc_rs::hmac::Key::new(aws_lc_rs::hmac::HMAC_SHA256, secret);
+    aws_lc_rs::hmac::verify(&key, body, &expected).is_ok()
 }
 
 /// What an event says its change is and who made it: text for display, whose author chose it.
@@ -29,6 +29,10 @@ pub struct About {
     /// The commit's subject line, or the pull request's title.
     pub subject: Option<String>,
     pub author: Option<String>,
+    /// The account that caused the event.
+    pub sender: Option<u64>,
+    /// The repository's default branch, a bare name.
+    pub default_branch: Option<String>,
 }
 
 pub const MAX_SUBJECT_CHARS: usize = 256;
@@ -40,7 +44,24 @@ impl About {
         About {
             subject: line(commit.and_then(|c| c.get("message")), MAX_SUBJECT_CHARS),
             author: line(author.and_then(|a| a.get("name")), MAX_AUTHOR_CHARS),
+            ..About::default()
         }
+    }
+
+    /// What every event's payload carries beside its subject.
+    fn of(mut self, payload: &serde_json::Map<String, Value>) -> About {
+        self.sender = payload
+            .get("sender")
+            .and_then(|v| v.get("id"))
+            .and_then(Value::as_u64)
+            .filter(|id| *id > 0 && i64::try_from(*id).is_ok());
+        self.default_branch = payload
+            .get("repository")
+            .and_then(|v| v.get("default_branch"))
+            .and_then(Value::as_str)
+            .filter(|b| (1..=512).contains(&b.len()) && !b.contains(char::is_control))
+            .map(str::to_owned);
+        self
     }
 }
 
@@ -111,7 +132,7 @@ pub fn parse_push(body: &[u8]) -> Result<Push> {
         created: flag("created"),
         deleted: flag("deleted"),
         forced: flag("forced"),
-        about: About::commit(object.get("head_commit")),
+        about: About::commit(object.get("head_commit")).of(object),
     })
 }
 
@@ -212,7 +233,9 @@ pub fn parse_pull_request(body: &[u8]) -> Result<PullRequest> {
                 pull.get("user").and_then(|u| u.get("login")),
                 MAX_AUTHOR_CHARS,
             ),
-        },
+            ..About::default()
+        }
+        .of(object),
     })
 }
 
@@ -300,7 +323,7 @@ pub fn parse_merge_group(body: &[u8]) -> Result<MergeGroup> {
         base_ref: text(group, "base_ref", 512)?,
         base_sha: text(group, "base_sha", 64)?,
         reason,
-        about: About::commit(group.get("head_commit")),
+        about: About::commit(group.get("head_commit")).of(object),
     })
 }
 
@@ -431,7 +454,7 @@ fn decode_hex32(hex: &str) -> Option<[u8; 32]> {
         return None;
     }
     let mut out = [0u8; 32];
-    for (byte, pair) in out.iter_mut().zip(hex.as_bytes().chunks_exact(2)) {
+    for (byte, pair) in out.iter_mut().zip(hex.as_bytes().as_chunks::<2>().0) {
         *byte = (nibble(pair[0])? << 4) | nibble(pair[1])?;
     }
     Some(out)
@@ -584,7 +607,7 @@ pub fn parse_control(event: &str, body: &[u8]) -> Result<Option<Control>> {
 
 /// The event kind is hashed in, so a replay under another event header is a different receipt.
 pub fn control_digest(event: &str, body: &[u8]) -> [u8; 32] {
-    let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
+    let mut digest = aws_lc_rs::digest::Context::new(&aws_lc_rs::digest::SHA256);
     digest.update(event.as_bytes());
     digest.update(&[0]);
     digest.update(body);
@@ -604,8 +627,8 @@ mod tests {
     use super::*;
 
     fn sign(secret: &[u8], body: &[u8]) -> String {
-        let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, secret);
-        let tag = ring::hmac::sign(&key, body);
+        let key = aws_lc_rs::hmac::Key::new(aws_lc_rs::hmac::HMAC_SHA256, secret);
+        let tag = aws_lc_rs::hmac::sign(&key, body);
         let mut out = String::from("sha256=");
         for byte in tag.as_ref() {
             out.push_str(&format!("{byte:02x}"));

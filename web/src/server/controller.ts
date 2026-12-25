@@ -84,7 +84,7 @@ export async function required<T>(result: Loaded<T>): Promise<Loaded<T>> {
 
 async function leave(fault: Fault) {
   if (fault.status === 401) redirect(loginPath(await currentPath()) as "/login");
-  if (fault.status === 404 || fault.code === "invalid_request") notFound();
+  if (fault.status === 404 || fault.code === "invalid_request" || fault.code === "invalid_cursor") notFound();
 }
 
 export interface Session {

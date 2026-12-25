@@ -663,7 +663,7 @@ fn parse_hex32(text: &str) -> Option<[u8; 32]> {
         _ => None,
     };
     let mut out = [0u8; 32];
-    for (byte, pair) in out.iter_mut().zip(text.chunks_exact(2)) {
+    for (byte, pair) in out.iter_mut().zip(text.as_chunks::<2>().0) {
         *byte = (nibble(pair[0])? << 4) | nibble(pair[1])?;
     }
     Some(out)
@@ -2114,7 +2114,7 @@ fn start_server(
     let schedule_dispatch = tracing::dispatcher::get_default(Clone::clone);
     let schedules = sentinel_intake::ScheduleLane::start(
         Arc::clone(&store),
-        resolver,
+        Arc::clone(&resolver),
         sentinel_intake::schedules::Config::default(),
         move |notice| {
             tracing::dispatcher::with_default(&schedule_dispatch, || {
@@ -2228,6 +2228,7 @@ fn start_server(
         runner_classes,
         notices_every: None,
         outcomes_every: None,
+        sources: Some(sentinel_api::Sources(Arc::clone(&resolver))),
     };
     let api = sentinel_api::Server::start_with(
         sentinel_api::Config {

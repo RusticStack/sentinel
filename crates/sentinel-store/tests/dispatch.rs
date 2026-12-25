@@ -1,3 +1,5 @@
+use std::assert_matches;
+
 use sentinel_auth::secret::Secret;
 use sentinel_core::{
     Actor, AttemptId, Event, FailureClass, Fence, JobId, JobState, Outcome, PoolId, RepoId, RunId,
@@ -2153,12 +2155,12 @@ fn nothing_after_a_verdict_changes_it() {
             s.f.store
                 .writer()
                 .write(move |tx| dispatch::verdict(tx, w, attempt, fence, again, None, at(1_500)));
-        assert!(matches!(refused, Err(Error::NotFound)), "{again:?}");
+        assert_matches!(refused, Err(Error::NotFound), "{again:?}");
         let refused =
             s.f.store.writer().write(move |tx| {
                 dispatch::report(tx, w, attempt, fence, again, None, at(1_500), None)
             });
-        assert!(matches!(refused, Err(Error::NotFound)), "{again:?}");
+        assert_matches!(refused, Err(Error::NotFound), "{again:?}");
     }
     let (tenant, job) = (s.f.tenant, s.jobs[0]);
     let cancelled =

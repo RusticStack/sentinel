@@ -1,6 +1,6 @@
 use sentinel_core::{
-    AttemptId, UnixMillis,
-    auth::{Permissions, Scopes},
+    AttemptId, RepoId, UnixMillis,
+    auth::{Permissions, Principal, Scopes},
 };
 use sentinel_protocol::{
     PROFILE_MIN,
@@ -14,7 +14,7 @@ use sentinel_store::{
 };
 use serde_json::{Value, json};
 
-use super::{Route, err, id, identify, ok, query_param, store_error};
+use super::{Route, err, id, identify, ok, overview::Include, query_param, store_error};
 use crate::{State, auth};
 
 pub(super) fn decoded(
@@ -98,22 +98,71 @@ fn paging(query: &str) -> Result<(Option<feed::After>, u16), sentinel_protocol::
     Ok((after, limit))
 }
 
-fn page_json(page: &feed::Page) -> Value {
-    json!({
-        "runs": page.runs.iter().map(|r| json!({
+/// The page as the answer states it, with what `include` adds to each run.
+fn page_json(
+    conn: &sentinel_store::Connection,
+    page: &feed::Page,
+    include: Include,
+) -> sentinel_store::Result<Value> {
+    let mut runs = Vec::with_capacity(page.runs.len());
+    for r in &page.runs {
+        let mut run = json!({
             "id": r.id.to_string(),
             "repository": { "tenant": r.tenant, "name": r.repository },
             "sha": r.sha,
             "ref": r.ref_name,
+            "head_ref": r.head_ref,
             "pr": r.pr_number,
+            "pipeline": r.pipeline,
             "subject": r.subject,
             "author": r.author,
             "created_ms": r.created.0,
+            "queued_ms": r.queued.0,
+            "started_ms": r.started.map(|at| at.0),
+            "finished_ms": r.finished.map(|at| at.0),
+            "usual_ms": r.usual_ms,
             "state": super::run_state(r.state),
             "trigger": r.trigger,
-        })).collect::<Vec<_>>(),
+        });
+        include.read(conn, r, &mut run)?;
+        runs.push(run);
+    }
+    Ok(json!({
+        "runs": runs,
         "next": page.next.map(|next| next.to_string()),
-    })
+    }))
+}
+
+/// The `repository=organization/name` of a query.
+pub(super) fn repository(
+    query: &str,
+) -> Result<Option<(String, String)>, sentinel_protocol::error::ApiError> {
+    decoded(query, "repository")?
+        .map(|text| match text.split_once('/') {
+            Some((tenant, name)) if !tenant.is_empty() && !name.is_empty() => {
+                Ok((tenant.to_owned(), name.to_owned()))
+            }
+            _ => Err(err(
+                ErrorCode::InvalidRequest,
+                "repository is organization/name",
+            )),
+        })
+        .transpose()
+}
+
+/// That repository, for a principal who may read it.
+pub(super) fn readable(
+    conn: &sentinel_store::Connection,
+    principal: Principal,
+    repository: Option<&(String, String)>,
+) -> sentinel_store::Result<Option<RepoId>> {
+    let Some((slug, name)) = repository else {
+        return Ok(None);
+    };
+    let tenant = authz::member_tenant_by_slug(conn, principal, slug)?;
+    let repo = lookup::repo_by_name(conn, tenant, name)?;
+    authz::require_repo(conn, principal, repo, Permissions::READ)?;
+    Ok(Some(repo))
 }
 
 /// The newest runs of every repository the caller may read.
@@ -127,39 +176,33 @@ pub(super) fn feed(state: &State, request: &crate::http::Request, query: &str) -
                 .ok_or_else(|| err(ErrorCode::InvalidRequest, "no such run state"))
         })
         .transpose()?;
-    let repository = decoded(query, "repository")?
-        .map(|text| match text.split_once('/') {
-            Some((tenant, name)) if !tenant.is_empty() && !name.is_empty() => {
-                Ok((tenant.to_owned(), name.to_owned()))
-            }
-            _ => Err(err(
-                ErrorCode::InvalidRequest,
-                "repository is organization/name",
-            )),
-        })
-        .transpose()?;
+    let repository = repository(query)?;
+    let include = Include::of(query, &who)?;
     let branch = decoded(query, "branch")?.map(full_ref);
+    let by = match (&branch, decoded(query, "mine")?.as_deref()) {
+        (branch, None | Some("0")) => branch.as_deref().map(feed::By::Ref),
+        (None, Some("1")) => Some(feed::By::Mine),
+        (Some(_), Some("1")) => {
+            return Err(err(
+                ErrorCode::InvalidRequest,
+                "mine and branch are exclusive",
+            ));
+        }
+        (_, Some(_)) => return Err(err(ErrorCode::InvalidRequest, "mine is 1 or 0")),
+    };
     let page = state
         .store
         .read(|c| {
-            let repo = match &repository {
-                None => None,
-                Some((slug, name)) => {
-                    let tenant = authz::member_tenant_by_slug(c, who.principal, slug)?;
-                    let repo = lookup::repo_by_name(c, tenant, name)?;
-                    authz::require_repo(c, who.principal, repo, Permissions::READ)?;
-                    Some(repo)
-                }
-            };
             let filter = feed::Filter {
-                repo,
+                repo: readable(c, who.principal, repository.as_ref())?,
                 state: run_state,
-                by: branch.as_deref().map(feed::By::Ref),
+                by,
             };
-            feed::page(c, who.principal, &filter, after, limit)
+            let page = feed::page(c, who.principal, &filter, after, limit)?;
+            page_json(c, &page, include)
         })
         .map_err(store_error)?;
-    ok(page_json(&page))
+    ok(page)
 }
 
 pub(super) fn runs(
@@ -172,6 +215,7 @@ pub(super) fn runs(
     let who = identify(state, request, false)?;
     auth::require_scope(&who, Scopes::RUNS_READ)?;
     let (after, limit) = paging(query)?;
+    let include = Include::of(query, &who)?;
     let ref_name = decoded(query, "ref")?.map(full_ref);
     let pr = decoded(query, "pr")?
         .map(|v| number(&v, "pr"))
@@ -208,10 +252,11 @@ pub(super) fn runs(
                 state: None,
                 by,
             };
-            feed::page(c, who.principal, &filter, after, limit)
+            let page = feed::page(c, who.principal, &filter, after, limit)?;
+            page_json(c, &page, include)
         })
         .map_err(store_error)?;
-    ok(page_json(&page))
+    ok(page)
 }
 
 pub(super) fn step_outcome_name(outcome: StepOutcome) -> &'static str {

@@ -88,7 +88,8 @@ impl Checkout {
             return None;
         }
         let mut files = Vec::with_capacity((count as usize).min(index.len() / FIXED));
-        let mut dirs: Vec<Range<usize>> = Vec::from([0..0]);
+        let root = 0..0;
+        let mut dirs = vec![root];
         let mut seen: HashMap<&[u8], usize> = HashMap::from([(&[][..], 0)]);
         let mut tree = blake3::Hasher::new();
         let mut at = 12;

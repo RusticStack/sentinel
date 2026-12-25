@@ -1,8 +1,9 @@
 import { Link } from "@/ui/link";
-import type { FeedRun } from "@/api/aggregate";
+import type { RunSummary } from "@/api/types";
 import { refName, shortSha, words } from "@/lib/format";
 import { runHref } from "@/lib/routes";
-import { StateMark, stateLabel } from "@/ui/state";
+import { stateLabel } from "@/lib/states";
+import { StateMark } from "@/ui/state";
 import { Ago } from "@/ui/time";
 import { Opening } from "./opening";
 
@@ -10,7 +11,7 @@ export const sourceText = ({ ref, pr }: { ref: string | null; pr: number | null 
   pr !== null ? `Pull request #${pr}` : ref !== null ? refName(ref) : "Unknown branch";
 
 /** `single`: every run is of one repository, so the rows lead with the branch. */
-export function RunTable({ runs, caption, single = false }: { runs: FeedRun[]; caption: string; single?: boolean }) {
+export function RunTable({ runs, caption, single = false }: { runs: RunSummary[]; caption: string; single?: boolean }) {
   return (
     <table className="mt-4 w-full border-collapse text-left">
       <caption className="sr-only">{caption}</caption>
@@ -38,9 +39,15 @@ export function RunTable({ runs, caption, single = false }: { runs: FeedRun[]; c
               <td className="py-1.75 pr-4 align-top">
                 {/* The link's box is the whole row, so the row is one large target with one tab stop. */}
                 <Link href={runHref(run.id)} className="font-semibold break-words after:absolute after:inset-0">
-                  {single ? source : `${run.tenant}/${run.repository}`}
+                  {single ? source : `${run.repository.tenant}/${run.repository.name}`}
                   <Opening />
                 </Link>
+                {run.subject ? (
+                  <span className="block text-small break-words text-quiet">
+                    {run.subject}
+                    {run.author ? `, by ${run.author}` : ""}
+                  </span>
+                ) : null}
                 {single ? null : <span className="block text-small break-words text-quiet md:hidden">{source}</span>}
                 <span className="block font-mono text-small text-quiet sm:hidden">{shortSha(run.sha)}</span>
               </td>

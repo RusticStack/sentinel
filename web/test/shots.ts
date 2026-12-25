@@ -7,6 +7,7 @@ import { mkdir } from "node:fs/promises";
 import path from "node:path";
 import { chromium, type Page } from "@playwright/test";
 import { FAILED, FAILED_ATTEMPT, LIVE, LIVE_ATTEMPT } from "./fake/data.ts";
+import { officeShots } from "./shots-office.ts";
 import { accountShots } from "./shots-account.ts";
 
 const [out = "shots", only = ""] = process.argv.slice(2);
@@ -63,6 +64,7 @@ const SHOTS: Record<string, Shot> = {
     },
   },
   "not-found": { path: "/runs/run_00000000-0000-0000-0000-000000000000" },
+  ...officeShots(fake),
   ...accountShots(fake),
 };
 

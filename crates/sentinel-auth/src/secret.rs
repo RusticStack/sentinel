@@ -23,7 +23,7 @@ impl Secret {
             return None;
         }
         let mut bytes = [0u8; Secret::LEN];
-        for (byte, pair) in bytes.iter_mut().zip(text.chunks_exact(2)) {
+        for (byte, pair) in bytes.iter_mut().zip(text.as_chunks::<2>().0) {
             *byte = (nibble(pair[0])? << 4) | nibble(pair[1])?;
         }
         Some(Secret(bytes))
