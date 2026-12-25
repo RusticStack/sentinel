@@ -450,3 +450,51 @@ fn a_condition_does_not_hash_the_checkout_when_the_copy_failed() {
     assert_eq!(class, FailureClass::Preparation, "{why}");
     assert!(why.contains("could not be copied out"), "{why}");
 }
+
+/// Outgrows the job's memory in a child, whose death the shell survives.
+const OUTGROW: &str = "head -c 1000000000 /dev/zero | tail > /dev/null || true";
+
+/// A step that went on after the kernel killed its child passed, but the job says so, and a later failure of another
+/// kind is not taken for that one.
+#[test]
+#[ignore = "needs rootless Podman (SENTINEL_PODMAN_TESTS=1) or a KVM host (SENTINEL_MICROVM_TESTS=1)"]
+fn a_kill_for_memory_that_a_step_survived_is_reported_and_belongs_to_that_step() {
+    isolation::require();
+    let temp = tempfile::tempdir().unwrap();
+    let ran = run_steps(
+        temp.path(),
+        &format!(
+            r#"    steps:
+      - {{id: outgrow, run: '{OUTGROW}'}}
+      - {{id: after, run: 'exit 3'}}
+"#
+        ),
+    );
+    assert_eq!(
+        ran.failure(),
+        (FailureClass::CommandFailed, "step 1 exited with 3")
+    );
+    let detail = &ran.summary.detail;
+    assert!(
+        detail.contains("killed a process of step 0 for memory"),
+        "{detail}"
+    );
+}
+
+#[test]
+#[ignore = "needs rootless Podman (SENTINEL_PODMAN_TESTS=1) or a KVM host (SENTINEL_MICROVM_TESTS=1)"]
+fn a_step_that_hangs_after_a_kill_for_memory_says_so_when_it_times_out() {
+    isolation::require();
+    let temp = tempfile::tempdir().unwrap();
+    let ran = run_steps(
+        temp.path(),
+        &format!(
+            r#"    steps:
+      - {{id: outgrow, run: '{OUTGROW}; sleep 60', timeout: 15s}}
+"#
+        ),
+    );
+    let (class, why) = ran.failure();
+    assert_eq!(class, FailureClass::ExecutionTimeout, "{why}");
+    assert!(why.contains("for memory"), "{why}");
+}

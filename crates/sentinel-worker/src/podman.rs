@@ -1,6 +1,7 @@
 use std::{
     path::Path,
     process::Command,
+    sync::OnceLock,
     time::{Duration, Instant},
 };
 
@@ -482,6 +483,8 @@ pub struct Container {
     cgroup: Option<std::path::PathBuf>,
     init_pid: Option<i32>,
     store: Store,
+    /// The OOM kills counted when a timeout stopped the container, whose cgroup goes with it.
+    oom_at_stop: OnceLock<u64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -806,6 +809,7 @@ impl Container {
             cgroup: None,
             init_pid: None,
             store: store.clone(),
+            oom_at_stop: OnceLock::new(),
         };
         if cancel.load(std::sync::atomic::Ordering::Acquire) {
             let _ = container.remove();
@@ -872,6 +876,9 @@ impl Container {
                 stderr: std::mem::take(&mut output.stderr),
             }),
             Err(Error::Timeout(_)) => {
+                if let Ok(kills) = self.oom_kills() {
+                    let _ = self.oom_at_stop.set(kills);
+                }
                 let _ = self.stop(Duration::ZERO);
                 Ok(Exit {
                     code: None,
@@ -886,6 +893,9 @@ impl Container {
     }
 
     pub fn oom_kills(&self) -> Result<u64> {
+        if let Some(kills) = self.oom_at_stop.get() {
+            return Ok(*kills);
+        }
         let text = match &self.cgroup {
             Some(dir) => std::fs::read_to_string(dir.join("memory.events"))?,
             None => {
@@ -1080,6 +1090,7 @@ pub fn remove_named(name: &str, store: &Store) -> Result<()> {
         cgroup: None,
         init_pid: None,
         store: store.clone(),
+        oom_at_stop: OnceLock::new(),
     };
     match container.remove() {
         Err(_) if container.is_gone() => Ok(()),
