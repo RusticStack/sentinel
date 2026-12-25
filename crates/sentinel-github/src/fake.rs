@@ -341,7 +341,7 @@ impl Drop for FakeGithub {
 
 fn rand_u64() -> u64 {
     let mut bytes = [0u8; 8];
-    ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut bytes)
+    aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut bytes)
         .expect("operating system entropy");
     u64::from_le_bytes(bytes)
 }

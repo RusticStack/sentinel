@@ -113,9 +113,12 @@ pub fn complete(
     Ok(())
 }
 
-const PURGE_SQL: &str = "DELETE FROM idempotency_keys WHERE (tenant_id, principal, route, key) IN
-     (SELECT tenant_id, principal, route, key FROM idempotency_keys
-      WHERE created_ms < ?1 ORDER BY created_ms LIMIT ?2)";
+// Materialized, here and in every purge of a table with a composite key: SQLite otherwise reads the whole table and
+// tests each row against the list.
+pub(crate) const PURGE_SQL: &str = "WITH due AS MATERIALIZED (
+        SELECT tenant_id, principal, route, key FROM idempotency_keys
+        WHERE created_ms < ?1 ORDER BY created_ms LIMIT ?2)
+    DELETE FROM idempotency_keys WHERE (tenant_id, principal, route, key) IN (SELECT * FROM due)";
 
 pub fn purge_expired(store: &crate::Store, now: UnixMillis, limit: u32) -> Result<usize> {
     let cutoff = now.0 - sentinel_protocol::idempotency::IDEMPOTENCY_TTL_MS;
@@ -129,20 +132,30 @@ mod tests {
     use rusqlite::Connection;
 
     #[test]
-    fn the_purge_is_an_index_range() {
+    fn a_purge_reads_what_it_removes_and_not_its_table() {
         let mut conn = Connection::open_in_memory().unwrap();
         crate::migrate(&mut conn).unwrap();
-        let mut stmt = conn
-            .prepare(&format!("EXPLAIN QUERY PLAN {}", super::PURGE_SQL))
-            .unwrap();
-        let plan: Vec<String> = stmt
-            .query_map((0i64, 10i64), |r| r.get(3))
-            .unwrap()
-            .collect::<Result<_, _>>()
-            .unwrap();
-        let plan = plan.join(" | ");
-        assert!(plan.contains("idempotency_by_age"), "{plan}");
-        assert!(!plan.contains("TEMP B-TREE"), "{plan}");
-        assert!(!plan.contains("SCAN idempotency_keys"), "{plan}");
+        for sql in [
+            super::PURGE_SQL,
+            crate::secrets::PURGE_IDEMPOTENCY_SQL,
+            crate::schedule::PURGE_SETTLED_SQL,
+            crate::outcomes::EVICT_SQL,
+            crate::outcomes::EXPIRE_SQL,
+            crate::github_members::UNPARK_SQL,
+        ] {
+            let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            let mut rows = stmt.raw_query();
+            let mut plan = Vec::new();
+            while let Some(row) = rows.next().unwrap() {
+                plan.push(row.get::<_, String>(3).unwrap());
+            }
+            for step in &plan {
+                assert!(
+                    step.starts_with("SEARCH ") || !step.contains("SCAN ") || step == "SCAN due",
+                    "{sql}\n{plan:?}"
+                );
+                assert!(!step.contains("TEMP B-TREE"), "{sql}\n{plan:?}");
+            }
+        }
     }
 }

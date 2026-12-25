@@ -28,11 +28,9 @@ max-threads = 1
 filter = "package(sentinel-worker) and binary(microvm)"
 test-group = "guests"
 
-# What a hosted runner proves (.github/workflows/ci.yml). One test is left to the verification hosts:
-# a 200 ms p95 latency budget says something about them and nothing about a shared runner.
+# What a hosted runner proves (.github/workflows/ci.yml).
 [profile.ci]
 fail-fast = false
-default-filter = "not test(=the_history_routes_answer_within_200_ms_p95_on_ten_thousand_runs)"
 
 # The browser scenarios each start a controller, a web server and a Chromium, and one of them holds
 # a served fixture open for ten minutes. Run concurrently they starve each other into intermittent

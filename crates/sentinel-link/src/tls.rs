@@ -12,13 +12,18 @@
 //! No session tickets are issued. A resumed session would carry the client certificate over from the ticket
 //! without asking for its standing again, so a revoked worker would get past the handshake.
 
-use std::{io::Read, net::TcpStream, sync::Arc, time::Instant};
+use std::{
+    io::Read,
+    net::TcpStream,
+    sync::{Arc, LazyLock},
+    time::Instant,
+};
 
 use rustls::{
-    AlertDescription, CertificateError, ClientConfig, DigitallySignedStruct, ServerConfig,
-    ServerConnection, SignatureScheme,
+    AlertDescription, CertificateError, ClientConfig, DigitallySignedStruct, PeerIncompatible,
+    ServerConfig, ServerConnection, SignatureScheme,
     client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
-    crypto::{CryptoProvider, WebPkiSupportedAlgorithms, ring},
+    crypto::{CryptoProvider, aws_lc_rs},
     pki_types::{CertificateDer, ServerName, UnixTime},
     server::{
         Acceptor, NoServerSessionStorage,
@@ -34,12 +39,22 @@ use crate::{
     session::Rejection,
 };
 
+/// Both ends are ours, so there is one key exchange and nothing to negotiate down to: X25519 with ML-KEM-768, whose
+/// recorded sessions a later quantum computer cannot open.
+static PROVIDER: LazyLock<Arc<CryptoProvider>> = LazyLock::new(|| {
+    Arc::new(CryptoProvider {
+        kx_groups: vec![aws_lc_rs::kx_group::X25519MLKEM768],
+        ..aws_lc_rs::default_provider()
+    })
+});
+
 fn provider() -> Arc<CryptoProvider> {
-    Arc::new(ring::default_provider())
+    Arc::clone(&PROVIDER)
 }
 
-fn algorithms() -> WebPkiSupportedAlgorithms {
-    ring::default_provider().signature_verification_algorithms
+/// Unreachable: both ends offer TLS 1.3 alone.
+fn no_tls12() -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+    Err(PeerIncompatible::Tls12NotOffered.into())
 }
 
 /// What the controller knows about a client certificate.
@@ -90,11 +105,11 @@ impl ClientCertVerifier for EnrolledClient {
     }
     fn verify_tls12_signature(
         &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &DigitallySignedStruct,
     ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls12_signature(message, cert, dss, &algorithms())
+        no_tls12()
     }
     fn verify_tls13_signature(
         &self,
@@ -102,10 +117,17 @@ impl ClientCertVerifier for EnrolledClient {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls13_signature(message, cert, dss, &algorithms())
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &PROVIDER.signature_verification_algorithms,
+        )
     }
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        algorithms().supported_schemes()
+        PROVIDER
+            .signature_verification_algorithms
+            .supported_schemes()
     }
 }
 
@@ -131,11 +153,11 @@ impl ServerCertVerifier for PinnedServer {
     }
     fn verify_tls12_signature(
         &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &DigitallySignedStruct,
     ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls12_signature(message, cert, dss, &algorithms())
+        no_tls12()
     }
     fn verify_tls13_signature(
         &self,
@@ -143,10 +165,17 @@ impl ServerCertVerifier for PinnedServer {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls13_signature(message, cert, dss, &algorithms())
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &PROVIDER.signature_verification_algorithms,
+        )
     }
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        algorithms().supported_schemes()
+        PROVIDER
+            .signature_verification_algorithms
+            .supported_schemes()
     }
 }
 
@@ -211,7 +240,7 @@ pub fn server(identity: Identity, roster: Arc<dyn Roster>) -> Result<Server> {
     })
 }
 
-/// The most a peer may send before its ClientHello is complete. A worker's is under 400 bytes.
+/// The most a peer may send before its ClientHello is complete. The key share is 1,216 bytes of a worker's.
 const MAX_CLIENT_HELLO: usize = 4096;
 
 impl Server {
@@ -220,7 +249,7 @@ impl Server {
     pub(crate) fn greet(&self, socket: &TcpStream, deadline: Instant) -> Result<ServerConnection> {
         let silent = || Error::Protocol("the peer did not knock");
         let mut acceptor = Acceptor::default();
-        let mut buf = [0u8; 1024];
+        let mut buf = [0u8; 2048];
         let mut total = 0;
         loop {
             let left = deadline.saturating_duration_since(Instant::now());

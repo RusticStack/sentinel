@@ -179,6 +179,7 @@ pub struct Chunk {
 pub struct Push {
     pub attempt: [u8; 16],
     pub offset: u64,
+    #[serde(with = "sentinel_protocol::bytes")]
     pub bytes: Vec<u8>,
 }
 

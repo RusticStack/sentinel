@@ -6,7 +6,7 @@ Run the commands below from the **repository root**. The shared shortcuts live i
 
 ### All contributors
 
-- Git and rustup. The repository pins Rust 1.97.0 and requests rustfmt/Clippy in `rust-toolchain.toml`; rustup installs missing components when a Cargo command runs.
+- Git and rustup. The repository pins Rust 1.101.0 and requests rustfmt/Clippy in `rust-toolchain.toml`; rustup installs missing components when a Cargo command runs.
 - A native linker/toolchain: Linux C toolchain and libc development files; Windows Visual Studio Build Tools with the C++ workload and matching Windows SDK.
 - Network access for initial toolchain and locked dependency downloads. No GitHub App, cloud account, database service, Node/Deno process, or container engine is required for the Rust lifecycle tests.
 - For the web interface only: Node 22.18+, pnpm, Go 1.25+ and Playwright's Chromium for its browser tests ([web interface](web-ui.md)).

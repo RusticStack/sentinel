@@ -199,8 +199,8 @@ impl Fixture {
         payload: &serde_json::Value,
     ) -> Result<Github, IngestError> {
         let body = serde_json::to_vec(payload).unwrap();
-        let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, SECRET);
-        let tag = ring::hmac::sign(&key, &body);
+        let key = aws_lc_rs::hmac::Key::new(aws_lc_rs::hmac::HMAC_SHA256, SECRET);
+        let tag = aws_lc_rs::hmac::sign(&key, &body);
         let mut signature = String::from("sha256=");
         for byte in tag.as_ref() {
             signature.push_str(&format!("{byte:02x}"));
