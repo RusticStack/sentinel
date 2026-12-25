@@ -20,7 +20,7 @@ Every test, of any size, runs on a Linux verification host, never on a workstati
 
 | Host | Role |
 |---|---|
-| `kvm-host` (x86_64, KVM) | default verification, microVM tests, multi-host controller, `pilots-ci` benchmarks |
+| `kvm-host` (x86_64, KVM) | default verification, microVM tests, multi-host controller, pilot lanes |
 | `reference-host` (x86_64, no KVM) | reference benchmarks, rootless-Podman workers |
 | `arm64-host` (arm64, no KVM) | arm64 rootless-Podman worker tests |
 
@@ -37,7 +37,7 @@ Aliases live in `.cargo/config.toml`, all `--locked` (a dependency change commit
 |---|---|
 | Portable checks | `cargo fmt-check`, `cargo lint`, `cargo test-cli`, `cargo release-cli`, `cargo licenses`, `cargo advisories` (cargo-deny) |
 | Linux roles | `cargo lint-linux`, `cargo test-server`, `cargo test-worker`, `cargo test-linux`, `cargo release-linux` |
-| Benchmarks | `cargo bench-noop --runtime direct --warm-state warm`; `sentinel-bench --contract <file> --lane <id> --condition <c>` |
+| Benchmarks and release gates | `python3 bench/{latency,pilot,micro,gates}.py --help` ([performance](docs/performance.md)); harness tests `python3 -m unittest discover -s bench -p 'test_*.py'` |
 | Web | `pnpm -C web install`, `typecheck`, `build`, `test:unit`; browser test `cargo test -p sentinel-api --test web_browser -- --ignored` |
 | pnpm workspace | `pnpm install` at the root (member `web`), `pnpm typecheck`, `pnpm test:unit` |
 
@@ -58,9 +58,9 @@ Suites that need more than the toolchain are `#[ignore]`d: ask for them with `--
 | `crates/sentinel-agent` | static guest agent for microVMs |
 | `crates/sentinel-git`, `-intake`, `-github`, `-checks`, `-mail`, `-cache`, `-registry` | Git, run intake, GitHub sign-in, Checks outbox, email, worker cache, registry pull-through cache |
 | `crates/sentinel` | CLI, host-local `admin`, Linux `server`/`worker` roles |
-| `crates/sentinel-bench`, `-probes` | benchmark runner and B11 harness, feasibility probes |
+| `crates/sentinel-bench` | micro benches of the hot paths: store, log acknowledgement, cache, placement |
 | `web/` | `sentinel-web` (TanStack Start, React, Tailwind v4, pnpm), its own Node process |
-| `bench/` | benchmark records, frozen contracts, harnesses, host setup |
+| `bench/` | latency and pilot harnesses, release gates, committed records, host setup |
 | `examples/` | sanitized configs, deployment examples, pilot pipelines |
 
 ## Conventions

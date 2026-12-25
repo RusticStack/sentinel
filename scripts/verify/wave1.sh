@@ -109,7 +109,6 @@ PY
 # NEEDS says what the stage requires beyond the toolchain; WHY is empty when this host has it, and
 # otherwise the reason the stage is skipped. `skipcheck` fails a stage whose log holds a `skipped:`
 # line: a test that returns early because its environment is incomplete must not count as a pass.
-# `bincheck` fails a stage whose log holds a `SKIP(no binary)` line: a smoke with nothing built tested nothing.
 stage() {
   local id=$1 mode=$2 needs=$3 why=$4; shift 4
   case $phase in
@@ -131,9 +130,6 @@ stage() {
   if [ $rc -eq 0 ] && [ "$mode" = skipcheck ] && grep -q 'skipped:' "$log"; then
     rc=99; echo "a test reported 'skipped:'; its environment was incomplete" >>"$log"
   fi
-  if [ $rc -eq 0 ] && [ "$mode" = bincheck ] && grep -q 'SKIP(no binary)' "$log"; then
-    rc=99; echo "a contract's binary was not built; the smoke tested nothing for it" >>"$log"
-  fi
   if [ $rc -eq 0 ]; then echo "PASS  $id ($((t1 - t0)) s)"; record "$id" passed $((t1 - t0)) ""; n_ok=$((n_ok + 1))
   else echo "FAIL  $id (exit $rc, $((t1 - t0)) s) log: $log"; record "$id" failed $((t1 - t0)) "exit $rc"; n_fail=$((n_fail + 1)); fi
 }
@@ -150,7 +146,7 @@ stages() {
   case $host in
     reference-host)
       # Run 2, and the Podman part of run 6.
-      stage podman skipcheck "$podman" "$podman_why" env SENTINEL_PODMAN_TESTS=1 $NX --no-capture $PODMAN_SUITES -E "not test(=prefetch_saves_the_attempt_pull)"
+      stage podman skipcheck "$podman" "$podman_why" env SENTINEL_PODMAN_TESTS=1 $NX --no-capture $PODMAN_SUITES
       stage bootstrap skipcheck "$podman, the base images pulled" "$podman_why" \
         env SENTINEL_PODMAN_TESTS=1 cargo test --locked --all-features -p sentinel-api --test worker_bootstrap_script -- --ignored
       stage git-fixtures plain "$podman" "$podman_why" \
@@ -174,21 +170,18 @@ stages() {
         stage power-cut skipcheck "--power-loss, root and dm-flakey" "$power_why" \
           env SENTINEL_POWER_LOSS_TESTS=1 $NX --run-ignored all --no-capture -p sentinel-worker --test crash_consistency -E "test(power_cut_on_dm_flakey)"
       fi
-      # The stage holds the verification lock, which the smoke would otherwise read as a measurement's.
-      stage bench bincheck "python3" "" \
-        sh -c "cargo release-linux && cargo build --release --locked --workspace --examples && SMOKE_COMPILE=1 SENTINEL_VERIFY_LOCK_HELD=1 bash bench/smoke.sh"
+      stage bench plain "python3" "" python3 -m unittest discover -s bench -p 'test_*.py'
       stage doc-links plain "" "" bash scripts/check-doc-links.sh
       ;;
     arm64-host)
       # Run 3.
       stage test-worker plain "" "" cargo test-worker
-      stage podman skipcheck "$podman" "$podman_why" env SENTINEL_PODMAN_TESTS=1 $NX --no-capture $PODMAN_SUITES -E "not test(=prefetch_saves_the_attempt_pull)"
+      stage podman skipcheck "$podman" "$podman_why" env SENTINEL_PODMAN_TESTS=1 $NX --no-capture $PODMAN_SUITES
       ;;
     kvm-host)
       # Not in Wave 1's Needs: the job suites once more under Firecracker, on the host that has KVM.
       stage microvm skipcheck "$podman, /dev/kvm, SENTINEL_FIRECRACKER, SENTINEL_GUEST_KERNEL and SENTINEL_GUEST_AGENT" "$microvm_why" \
-        env SENTINEL_MICROVM_TESTS=1 SENTINEL_PODMAN_TESTS=1 $NX --run-ignored all --no-capture -p sentinel-worker --test microvm --test end_to_end --test slice --test k09 --test secret_isolation \
-        -E "not test(the_cold_and_restored_start_to_first_process_distributions)"
+        env SENTINEL_MICROVM_TESTS=1 SENTINEL_PODMAN_TESTS=1 $NX --run-ignored all --no-capture -p sentinel-worker --test microvm --test end_to_end --test slice --test k09 --test secret_isolation
       ;;
   esac
 }

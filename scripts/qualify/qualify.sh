@@ -158,7 +158,7 @@ if [ $podman_ok = 1 ]; then
 else
   skip secrets "needs rootless Podman: $podman_why"; skip caches "needs rootless Podman: $podman_why"
 fi
-run_stage diagnostics plain $NX -p sentinel-store --test logs --test log_search --test bounds --test retention --test store -p sentinel-worker --test log_throughput --test log_write_faults --test spool_space
+run_stage diagnostics plain $NX -p sentinel-store --test logs --test log_search --test bounds --test retention --test store -p sentinel-worker --test log_write_faults --test spool_space
 
 # --- egress ----------------------------------------------------------------------------------
 if [ $podman_ok = 1 ]; then
