@@ -1,13 +1,12 @@
-//! Artifact publications of the real executor against a scripted controller, over a real link.
+//! Artifact publications and runner leases of the real executor against a scripted controller, over a real link.
 
 use std::{
+    fs,
     net::TcpListener,
-    sync::mpsc,
     time::{Duration, Instant},
 };
 
-use sentinel_actions::{Published, Scope, Sealed};
-use sentinel_core::{PoolId, RepoId, RunnerLeaseId, TenantId, WorkerId};
+use sentinel_core::{PoolId, RunnerLeaseId, TenantId, WorkerId};
 use sentinel_link::{
     identity::Identity,
     session::{
@@ -17,9 +16,8 @@ use sentinel_link::{
     tls,
 };
 use sentinel_pipeline::schema::{Artifact, ArtifactWhen};
-use sentinel_protocol::{
-    cache::Trust,
-    negotiate::{Arch, Capabilities, Hello, ProtocolVersion, SUPPORTED_MAX, negotiate},
+use sentinel_protocol::negotiate::{
+    Arch, Capabilities, Hello, ProtocolVersion, SUPPORTED_MAX, negotiate,
 };
 
 use super::{bookkeeping_tests::executor, *};
@@ -57,10 +55,9 @@ struct Controller {
     offer: Answer<ArtifactOfferReply>,
     file: Answer<Option<ArtifactCode>>,
     data: Answer<Option<ArtifactCode>>,
-    runner_begin: Answer<ArtifactReply>,
-    /// The runner artifact open here: its declared length and what arrived of it.
-    runner_body: Mutex<(u64, u64)>,
     absent: Mutex<Vec<String>>,
+    /// The runner leases reported over.
+    ended: Mutex<Vec<RunnerLeaseId>>,
 }
 
 impl Controller {
@@ -70,9 +67,8 @@ impl Controller {
             offer: Box::new(|| ArtifactOfferReply::Held(Vec::new())),
             file: Box::new(|| None),
             data: Box::new(|| None),
-            runner_begin: Box::new(|| ArtifactReply::Grant(1)),
-            runner_body: Mutex::default(),
             absent: Mutex::default(),
+            ended: Mutex::default(),
         }
     }
 }
@@ -144,34 +140,8 @@ impl SessionHandler for Controller {
         self.absent.lock().unwrap().push(name.to_owned());
         ArtifactCode::CaptureFailed
     }
-    fn runner_artifact_begin(
-        &self,
-        _: WorkerId,
-        _: RunnerLeaseId,
-        _: &str,
-        bytes: u64,
-        _: [u8; 32],
-    ) -> ArtifactReply {
-        *self.runner_body.lock().unwrap() = (bytes, 0);
-        (self.runner_begin)()
-    }
-    fn runner_artifact_data(
-        &self,
-        _: WorkerId,
-        _: RunnerLeaseId,
-        _: u32,
-        bytes: &[u8],
-    ) -> Option<ArtifactCode> {
-        self.runner_body.lock().unwrap().1 += bytes.len() as u64;
-        None
-    }
-    fn runner_artifact_end(&self, _: WorkerId, _: RunnerLeaseId, _: &str) -> ArtifactCode {
-        let (declared, received) = *self.runner_body.lock().unwrap();
-        if declared == received {
-            ArtifactCode::Stored
-        } else {
-            ArtifactCode::Invalid
-        }
+    fn runner_ended(&self, _: WorkerId, lease: RunnerLeaseId) {
+        self.ended.lock().unwrap().push(lease);
     }
 }
 
@@ -179,7 +149,6 @@ struct Bed {
     dir: tempfile::TempDir,
     executor: Executor,
     controller: Arc<Controller>,
-    session: thread::JoinHandle<()>,
 }
 
 fn attach(controller: Controller) -> Bed {
@@ -223,7 +192,7 @@ fn attach(controller: Controller) -> Bed {
     link.send_profile(&sentinel_protocol::negotiate::Profile::default())
         .unwrap();
     let attached = executor.clone();
-    let session = thread::spawn(move || {
+    thread::spawn(move || {
         let _ = link.run(&attached, || false);
     });
     let deadline = Instant::now() + PROMPT;
@@ -235,7 +204,6 @@ fn attach(controller: Controller) -> Bed {
         dir,
         executor,
         controller,
-        session,
     }
 }
 
@@ -264,37 +232,37 @@ impl Bed {
         outcome
     }
 
-    fn publish_runner(&self, lease: [u8; 16], name: &str, path: &Path) -> Published {
-        let body = b"runner artifact body";
-        let started = Instant::now();
-        let published = self.executor.publish_runner(
-            lease,
-            &Sealed {
-                scope: &Scope::new(
-                    TenantId::new(),
-                    RepoId::new(),
-                    Trust::Protected,
-                    Arch::X86_64,
-                ),
-                name,
-                path,
-                len: body.len() as u64,
-                digest: *blake3::hash(body).as_bytes(),
-            },
-        );
-        assert!(started.elapsed() < PROMPT, "waited out a reply window");
-        published
+    fn serve_runners(&self) {
+        let image = format!("example.test/runner@sha256:{}", "0".repeat(64));
+        self.executor.set_runner_policy(crate::runner::Policy {
+            image: crate::runner::Image::parse(&image),
+            guard: crate::microvm::net::Guard { link: Vec::new() },
+            sandbox: crate::runner::Sandbox::Container,
+        });
+        self.executor.ready.store(true, Ordering::Release);
     }
 
-    fn blob(&self) -> PathBuf {
-        let path = self.dir.path().join("blob");
-        fs::write(&path, b"runner artifact body").unwrap();
-        path
+    /// Waits until the controller heard that nothing of the lease is left.
+    fn reported_over(&self, lease: RunnerLeaseId) {
+        let deadline = Instant::now() + 6 * PROMPT;
+        while !self.controller.ended.lock().unwrap().contains(&lease) {
+            assert!(
+                Instant::now() < deadline,
+                "the lease was never reported over"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
     }
 }
 
-fn lease() -> [u8; 16] {
-    *RunnerLeaseId::new().as_bytes()
+fn runner_offer(lease: RunnerLeaseId) -> session::RunnerLeaseWire {
+    session::RunnerLeaseWire {
+        lease: *lease.as_bytes(),
+        class: "sentinel-1vcpu-ubuntu-2404".into(),
+        lifetime_secs: 60,
+        cpu_millis: 1_000,
+        memory_bytes: 1 << 30,
+    }
 }
 
 #[test]
@@ -367,81 +335,6 @@ fn an_answer_about_another_artifact_is_not_taken_for_this_one() {
 }
 
 #[test]
-fn a_runner_artifact_is_published_and_the_lease_may_publish_the_next() {
-    let bed = attach(Controller::storing());
-    let (lease, blob) = (lease(), bed.blob());
-    assert_eq!(bed.publish_runner(lease, "one", &blob), Published::Stored);
-    assert_eq!(bed.publish_runner(lease, "two", &blob), Published::Stored);
-    assert!(bed.executor.state().runner_waits.is_empty());
-}
-
-#[test]
-fn a_runner_body_that_cannot_be_read_is_refused_and_costs_neither_the_lease_nor_the_session() {
-    let bed = attach(Controller::storing());
-    let lease = lease();
-    let missing = bed.dir.path().join("missing");
-    assert_eq!(
-        bed.publish_runner(lease, "one", &missing),
-        Published::Refused("invalid")
-    );
-    assert_eq!(
-        bed.publish_runner(lease, "two", &bed.blob()),
-        Published::Stored
-    );
-    assert!(!bed.session.is_finished(), "the session ended");
-}
-
-#[test]
-fn a_second_runner_artifact_is_refused_while_the_first_is_open_and_keeps_the_session() {
-    let (release, held) = mpsc::channel::<()>();
-    let held = Mutex::new(held);
-    let bed = attach(Controller {
-        runner_begin: Box::new(move || {
-            let _ = held.lock().unwrap().recv_timeout(PROMPT);
-            ArtifactReply::Grant(1)
-        }),
-        ..Controller::storing()
-    });
-    let (lease, blob) = (lease(), bed.blob());
-    thread::scope(|scope| {
-        let first = scope.spawn(|| bed.publish_runner(lease, "one", &blob));
-        while !bed.executor.state().runner_waits.contains_key(&lease) {
-            thread::sleep(Duration::from_millis(1));
-        }
-        assert_eq!(
-            bed.publish_runner(lease, "two", &blob),
-            Published::Refused("store")
-        );
-        release.send(()).unwrap();
-        assert_eq!(first.join().unwrap(), Published::Stored);
-    });
-    assert!(!bed.session.is_finished(), "the session ended");
-}
-
-#[test]
-fn a_lost_session_fails_a_waiting_runner_upload_at_once() {
-    let (_release, held) = mpsc::channel::<()>();
-    let held = Mutex::new(held);
-    let bed = attach(Controller {
-        runner_begin: Box::new(move || {
-            let _ = held.lock().unwrap().recv_timeout(REPLY_TIMEOUT);
-            ArtifactReply::Grant(1)
-        }),
-        ..Controller::storing()
-    });
-    let (lease, blob) = (lease(), bed.blob());
-    thread::scope(|scope| {
-        let waiting = scope.spawn(|| bed.publish_runner(lease, "one", &blob));
-        while !bed.executor.state().runner_waits.contains_key(&lease) {
-            thread::sleep(Duration::from_millis(1));
-        }
-        LinkExecutor::detached(&bed.executor);
-        assert_eq!(waiting.join().unwrap(), Published::Refused("store"));
-    });
-    assert!(bed.executor.state().runner_waits.is_empty());
-}
-
-#[test]
 fn an_artifact_the_controller_never_answered_is_closed_there_before_the_next_begins() {
     let bed = attach(Controller::storing());
     let attempt = AttemptId::new();
@@ -459,13 +352,7 @@ fn an_artifact_the_controller_never_answered_is_closed_there_before_the_next_beg
 #[test]
 fn a_worker_that_is_not_ready_refuses_attempts_and_runners() {
     let bed = attach(Controller::storing());
-    let image = format!("example.test/runner@sha256:{}", "0".repeat(64));
-    bed.executor.set_runner_policy(crate::runner::Policy {
-        image: crate::runner::Image::parse(&image),
-        guard: crate::microvm::net::Guard { link: Vec::new() },
-        actions: Some("192.0.2.1".parse().unwrap()),
-        sandbox: crate::runner::Sandbox::Container,
-    });
+    bed.serve_runners();
     let taken = || {
         let offer = Offer {
             attempt: AttemptId::new(),
@@ -480,13 +367,7 @@ fn a_worker_that_is_not_ready_refuses_attempts_and_runners() {
             image_platform: String::new(),
             job_index: 0,
         };
-        let runner = session::RunnerLeaseWire {
-            lease: lease(),
-            class: "sentinel-1cpu".into(),
-            lease_until_ms: UnixMillis::now().0 + 30_000,
-            cpu_millis: 1_000,
-            memory_bytes: 1 << 30,
-        };
+        let runner = runner_offer(RunnerLeaseId::new());
         (
             bed.executor.offered(&offer),
             bed.executor.runner_offered(&runner),
@@ -496,4 +377,58 @@ fn a_worker_that_is_not_ready_refuses_attempts_and_runners() {
     assert_eq!(taken(), (false, false));
     bed.executor.ready.store(true, Ordering::Release);
     assert_eq!(taken(), (true, true));
+}
+
+#[test]
+fn a_runner_that_cannot_start_ends_its_lease_at_once() {
+    let bed = attach(Controller::storing());
+    bed.serve_runners();
+    let lease = RunnerLeaseId::new();
+    assert!(bed.executor.runner_offered(&runner_offer(lease)));
+    // No store holds the image, and a runner image is never pulled.
+    bed.executor
+        .runner_config(*lease.as_bytes(), b"configuration".to_vec());
+    bed.reported_over(lease);
+    assert_eq!(bed.executor.runner_held(), Some(Vec::new()));
+}
+
+#[test]
+fn a_lease_that_never_got_its_configuration_is_over_as_soon_as_it_is_stopped() {
+    let bed = attach(Controller::storing());
+    bed.serve_runners();
+    let [stopped, kept] = [(); 2].map(|()| RunnerLeaseId::new());
+    for lease in [stopped, kept] {
+        assert!(bed.executor.runner_offered(&runner_offer(lease)));
+    }
+    bed.executor.runner_stopped(*stopped.as_bytes());
+    bed.reported_over(stopped);
+    assert_eq!(
+        bed.executor.runner_held(),
+        Some(vec![*kept.as_bytes()]),
+        "a lost link or another lease's end drops nothing"
+    );
+    LinkExecutor::detached(&bed.executor);
+    assert_eq!(bed.executor.runner_held(), Some(vec![*kept.as_bytes()]));
+}
+
+#[test]
+fn a_running_sandbox_keeps_its_lease_until_it_is_gone() {
+    let bed = attach(Controller::storing());
+    bed.serve_runners();
+    let lease = RunnerLeaseId::new();
+    assert!(bed.executor.runner_offered(&runner_offer(lease)));
+    let cancel = Arc::new(AtomicBool::new(false));
+    bed.executor
+        .state()
+        .runners
+        .get_mut(lease.as_bytes())
+        .unwrap()
+        .running = Some(Arc::clone(&cancel));
+    bed.executor.runner_stopped(*lease.as_bytes());
+    assert!(
+        cancel.load(Ordering::Acquire),
+        "the sandbox was not stopped"
+    );
+    assert_eq!(bed.executor.runner_held(), Some(vec![*lease.as_bytes()]));
+    assert!(bed.controller.ended.lock().unwrap().is_empty());
 }

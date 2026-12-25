@@ -410,7 +410,7 @@ placement_order = '{order}'",
     }
 
     #[test]
-    fn runner_mode_config_needs_a_pinned_image_an_endpoint_and_the_network() {
+    fn runner_mode_config_needs_a_pinned_image_and_the_network() {
         let temp = tempdir().unwrap();
         let file = temp.path().join("config.toml");
         let data = temp.path().join("data");
@@ -456,17 +456,12 @@ placement_order = '{order}'",
                 );
             }
             let (code, stderr) = check(&format!(
-                "job_network = 'egress'\n[runner]\nimage = '{pinned}'\nactions_address = 'not-an-address'"
-            ));
-            assert_eq!(code, Some(2));
-            assert!(stderr.contains("must be an IPv4 address"), "{stderr}");
-            let (code, stderr) = check(&format!(
-                "job_network = 'egress'\n[runner]\nimage = '{pinned}'\nactions_address = '10.0.2.2'"
+                "job_network = 'egress'\n[runner]\nimage = '{pinned}'"
             ));
             assert_eq!(code, Some(0), "{stderr}");
             // A runner's sandbox is one of two words, and a guest needs the kernel and agent it boots.
             let (code, stderr) = check(&format!(
-                "job_network = 'egress'\n[runner]\nimage = '{pinned}'\nactions_address = '10.0.2.2'\nsandbox = 'firecracker'"
+                "job_network = 'egress'\n[runner]\nimage = '{pinned}'\nsandbox = 'firecracker'"
             ));
             assert_eq!(code, Some(2));
             assert!(
@@ -474,12 +469,12 @@ placement_order = '{order}'",
                 "{stderr}"
             );
             let (code, stderr) = check(&format!(
-                "job_network = 'egress'\n[runner]\nimage = '{pinned}'\nactions_address = '10.0.2.2'\nsandbox = 'microvm'"
+                "job_network = 'egress'\n[runner]\nimage = '{pinned}'\nsandbox = 'microvm'"
             ));
             assert_eq!(code, Some(2));
             assert!(stderr.contains("needs the [microvm] section"), "{stderr}");
             let (code, stderr) = check(&format!(
-                "job_network = 'egress'\n[runner]\nimage = '{pinned}'\nactions_address = '10.0.2.2'\nsandbox = 'container'"
+                "job_network = 'egress'\n[runner]\nimage = '{pinned}'\nsandbox = 'container'"
             ));
             assert_eq!(code, Some(0), "{stderr}");
         }

@@ -12,20 +12,20 @@ use std::{
 use sentinel_auth::secret::{Digest, Secret};
 use sentinel_cache::remote::{Need, Upload};
 use sentinel_core::{
-    AttemptId, Event, Fence, JobId, Labelled, PoolId, RepoId, RunId, RunnerClass, RunnerLeaseId,
-    TenantId, UnixMillis, WorkerId,
+    AttemptId, Event, Fence, JobId, PoolId, RepoId, RunId, RunnerLeaseId, TenantId, UnixMillis,
+    WorkerId,
 };
 use sentinel_protocol::limits::{MAX_ARTIFACT_BYTES, MAX_ARTIFACT_ENTRIES};
 use sentinel_protocol::logs::Frame;
 use sentinel_protocol::negotiate::{
-    ACTIONS_ACCOUNTING_MIN, ACTIONS_MIN, CANCEL_PUSH_MIN, Capabilities, Hello, MAX_ACTIONS_REPOS,
-    MAX_CANCEL_PUSH, MAX_PREFETCH_IMAGES, PREFETCH_MIN, PROFILE_MIN, Profile, RUNNER_MIN,
+    CANCEL_PUSH_MIN, Capabilities, Hello, MAX_CANCEL_PUSH, MAX_PREFETCH_IMAGES, PREFETCH_MIN,
+    PROFILE_MIN, Profile,
 };
 use sentinel_store::{
     Store, artifacts, classes, dispatch, locks,
     logs::LogStore,
     objects::{self, Objects},
-    retention, runner_provision as runner_store, skipped,
+    retention, skipped,
     sweep::Swept,
     workers,
 };
@@ -167,15 +167,13 @@ pub struct Stats {
     pub revoked_refused: AtomicU64,
     pub deferred_worker_messages: AtomicU64,
     pub deferred_dropped: AtomicU64,
-    /// Runner-mode leases placed, configurations issued, leases stopped, registrations removed and
-    /// queued jobs a reconciliation pass recovered.
+    /// Runner-mode leases placed, runners registered, leases ended by their worker, registrations removed and
+    /// GitHub jobs a reconciliation pass recovered.
     pub runner_placed: AtomicU64,
     pub runner_configured: AtomicU64,
-    pub runner_stopped: AtomicU64,
+    pub runner_ended: AtomicU64,
     pub runner_unregistered: AtomicU64,
     pub runner_recovered: AtomicU64,
-    /// Boundaries stated to runner sandboxes (AR06).
-    pub runner_scoped: AtomicU64,
 }
 
 #[derive(Clone)]
@@ -527,19 +525,7 @@ mod publications {
 
 use publications::Publications;
 
-/// One runner-mode artifact streaming from a sandbox: the boundary its lease named, its name, the body's
-/// declared length and digest, and the stage it is being written into. One per lease at a time, because one
-/// listener serves one boundary.
-struct RunnerPublication {
-    worker: WorkerId,
-    scope: runner_store::BoundScope,
-    name: String,
-    declared: u64,
-    digest: [u8; 32],
-    written: u64,
-    next_seq: u32,
-    staging: Option<objects::Staging>,
-}
+mod runners;
 
 struct SpecRequest {
     worker: WorkerId,
@@ -640,9 +626,6 @@ struct Inner {
     logs: Arc<LogStore>,
     objects: Arc<Objects>,
     publications: Publications,
-    /// What each runner lease is publishing right now: a sandbox's sealed artifact, streaming into the
-    /// tenant's object store under the GitHub job its lease took.
-    runner_artifacts: Mutex<HashMap<RunnerLeaseId, RunnerPublication>>,
     storage: Mutex<Option<StoragePolicy>>,
     remote_budget: AtomicU64,
     order: AtomicU8,
@@ -672,12 +655,8 @@ struct Inner {
     cancel_hint: AtomicBool,
     deferred: Mutex<DeferredQueue>,
     next_deferred: AtomicU64,
-    /// Runner mode's policy while the deployment serves one, and nothing when it serves none: the
-    /// provisioning loop runs either way and does no store work when there is no policy.
-    runner: Mutex<Option<crate::runner::Policy>>,
-    runner_at: AtomicI64,
-    runner_after: Mutex<Option<(sentinel_core::TenantId, sentinel_core::RepoId)>>,
-    runner_warned: AtomicI64,
+    /// Wakes the runner-mode thread, once the deployment serves runner mode.
+    runners: std::sync::OnceLock<runners::Desk>,
 }
 
 const WARN_INTERVAL_MS: i64 = 60_000;
@@ -1125,24 +1104,6 @@ impl Inner {
         self.wake();
         let _ = session.serve(&**self);
         self.unregister(worker, generation);
-        // A session that ended cannot be sent a configuration or a stop, so what it held is over:
-        // the runner goes, and the sweep removes its registration.
-        if self
-            .runner
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .is_some()
-            && let Err(e) = self.write_store(move |tx| {
-                runner_store::release_worker(
-                    tx,
-                    worker,
-                    runner_store::SESSION_LOST,
-                    UnixMillis::steady(),
-                )
-            })
-        {
-            self.failed(false, "runner_session", &e);
-        }
         peer.sender.close();
         if let Some(bulk) = peer.bulk.lock().unwrap_or_else(|p| p.into_inner()).take() {
             bulk.close();
@@ -1289,7 +1250,6 @@ impl Inner {
         self.uninstall_pass();
         self.revocation_pass(now);
         self.placement_pass();
-        self.runner_pass();
         self.prefetch_pass();
     }
 
@@ -1694,509 +1654,8 @@ impl Inner {
         }
     }
 
-    /// Runner mode's provisioning pass: end what is over, renew what is held, issue and deliver the
-    /// configurations leases asked for, remove the registrations of finished runners, place fresh
-    /// demand, and — on its own interval — read GitHub's queue for the deliveries that never came.
-    ///
-    /// The pass is bounded at every step: at most [`runner::PROVISION_BATCH`] configurations are
-    /// asked for, [`runner::UNREGISTER_BATCH`] registrations removed, [`runner::PLACES_PER_WORKER`]
-    /// leases placed on one worker and [`runner::RECONCILE_REPOS`] repositories reconciled. What it
-    /// did not reach is the next pass's.
-    fn runner_pass(&self) {
-        let policy = self
-            .runner
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone();
-        let Some(policy) = policy else {
-            return;
-        };
-        let now = UnixMillis::steady();
-
-        // What is over: an offer nobody answered, a runner nobody handed a job before its idle
-        // bound, and a lease this controller stopped renewing. The worker is told to stop each one,
-        // and any registration it made is removed by the sweep below.
-        let idle_ms = policy.idle_ms;
-        let ended = self.write_store(move |tx| {
-            let mut ended = runner_store::lapsed(tx, now)?;
-            ended.extend(runner_store::idle(tx, now, idle_ms)?);
-            ended.extend(runner_store::expired(tx, now)?);
-            Ok(ended)
-        });
-        match ended {
-            Ok(ended) => self.runner_stops(&ended),
-            Err(e) => self.failed(false, "runner_sweep", &e),
-        }
-
-        // A live session keeps its leases: renewal is per pass, so a worker that is gone is caught by
-        // the session ending (which releases its leases) and not by a missed beat of its own.
-        let until = UnixMillis(now.0 + runner_store::LEASE_MS);
-        let workers: Vec<WorkerId> = self
-            .fleet
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .keys()
-            .copied()
-            .collect();
-        if !workers.is_empty()
-            && let Err(e) = self.write_store(move |tx| {
-                for worker in workers {
-                    runner_store::renew(tx, worker, until)?;
-                }
-                Ok(())
-            })
-        {
-            self.failed(false, "runner_renew", &e);
-        }
-
-        self.runner_provision(&policy, now);
-        self.runner_deliver(&policy, now);
-        self.runner_unregister(now);
-        self.runner_place(&policy, now);
-        self.runner_scope();
-        if now.0.saturating_sub(self.runner_at.load(Ordering::Relaxed)) >= policy.reconcile_ms {
-            self.runner_at.store(now.0, Ordering::Relaxed);
-            self.runner_reconcile(&policy, now);
-        }
-    }
-
-    fn runner_stops(&self, ended: &[(RunnerLeaseId, WorkerId)]) {
-        if ended.is_empty() {
-            return;
-        }
-        let mut by_worker: HashMap<WorkerId, Vec<RunnerLeaseId>> = HashMap::new();
-        for &(lease, worker) in ended {
-            by_worker.entry(worker).or_default().push(lease);
-        }
-        for (worker, leases) in by_worker {
-            let Some(peer) = self.peer(worker) else {
-                continue;
-            };
-            match crate::runner::stop(&peer.sender, &leases) {
-                Ok(()) => {
-                    self.stats
-                        .runner_stopped
-                        .fetch_add(leases.len() as u64, Ordering::Relaxed);
-                }
-                Err(_) => peer.sender.close(),
-            }
-        }
-    }
-
-    /// Ask GitHub for the configuration of every lease that has none yet, seal it, and record the
-    /// registration. A lease whose repository, installation or App cannot reach GitHub is released
-    /// at once with `register_failed`, so its capacity returns and the next pass tries again.
-    fn runner_provision(&self, policy: &crate::runner::Policy, now: UnixMillis) {
-        let due = match self
-            .store
-            .read(|c| runner_store::awaiting_config(c, crate::runner::PROVISION_BATCH))
-        {
-            Ok(due) => due,
-            Err(e) => return self.failed(false, "runner_provision", &e),
-        };
-        if due.is_empty() {
-            return;
-        }
-        let (Some(app), Some(key)) = (self.source_app(), self.source_key()) else {
-            self.runner_warn("runner_app_missing");
-            return;
-        };
-        let wall = UnixMillis::now().0;
-        for lease in due {
-            let binding = match self
-                .store
-                .read(move |c| runner_store::provision_binding(c, lease.tenant, lease.repo))
-            {
-                Ok(Some(binding)) => binding,
-                Ok(None) => {
-                    self.runner_release(lease.id, runner_store::REGISTER_FAILED, now);
-                    continue;
-                }
-                Err(e) => {
-                    self.failed(false, "runner_binding", &e);
-                    continue;
-                }
-            };
-            let Some(scope) =
-                crate::runner::scope(&binding.remote, &binding.login, binding.personal)
-            else {
-                self.runner_release(lease.id, runner_store::REGISTER_FAILED, now);
-                continue;
-            };
-            let token = match app.runner_token(
-                binding.installation,
-                binding.account,
-                binding.repo_id,
-                &binding.remote,
-                &scope,
-                wall,
-            ) {
-                Ok(token) => token,
-                Err(_) => {
-                    self.runner_release(lease.id, runner_store::REGISTER_FAILED, now);
-                    continue;
-                }
-            };
-            let labels = [lease.class.clone()];
-            let mut issued = match app.generate_jitconfig(
-                &token,
-                &scope,
-                &lease.runner_name,
-                policy.runner_group,
-                &labels,
-            ) {
-                Ok(issued) => issued,
-                Err(_) => {
-                    // The answer may carry the reason; it never carries the configuration.
-                    tracing::warn!(event = "runner_register_failed", job = lease.runner_name);
-                    self.runner_release(lease.id, runner_store::REGISTER_FAILED, now);
-                    continue;
-                }
-            };
-            let context = crate::runner::seal_context(lease.tenant, lease.repo, lease.id);
-            let sealed = key.seal(&context, &issued.encoded);
-            sentinel_auth::secret::wipe(&mut issued.encoded);
-            let (id, worker) = (lease.id, lease.worker);
-            let runner_id = issued.runner_id;
-            match self.write_store(move |tx| {
-                runner_store::set_config(tx, id, worker, runner_id, &sealed, now)
-            }) {
-                Ok(true) => {
-                    self.stats.runner_configured.fetch_add(1, Ordering::Relaxed);
-                }
-                Ok(false) => {}
-                Err(e) => self.failed(false, "runner_config", &e),
-            }
-        }
-    }
-
-    /// Send the configuration of each accepted lease to the worker that holds it, once. The sealed
-    /// bytes stay in the row until the frame is written, so a lost connection is a retry and never a
-    /// second registration.
-    fn runner_deliver(&self, _policy: &crate::runner::Policy, now: UnixMillis) {
-        let pending = match self
-            .store
-            .read(|c| runner_store::pending_delivery(c, crate::runner::PROVISION_BATCH))
-        {
-            Ok(pending) => pending,
-            Err(e) => return self.failed(false, "runner_delivery", &e),
-        };
-        if pending.is_empty() {
-            return;
-        }
-        let Some(key) = self.source_key() else {
-            self.runner_warn("runner_app_missing");
-            return;
-        };
-        for delivery in pending {
-            let Some(peer) = self.peer(delivery.worker) else {
-                continue;
-            };
-            let Some(sealed) = self
-                .store
-                .read(move |c| runner_store::sealed_config(c, delivery.lease, delivery.worker))
-                .unwrap_or(None)
-            else {
-                continue;
-            };
-            let context =
-                crate::runner::seal_context(delivery.tenant, delivery.repo, delivery.lease);
-            let Ok(plain) = key.open(&context, &sealed) else {
-                self.runner_release(delivery.lease, runner_store::REGISTER_FAILED, now);
-                continue;
-            };
-            match crate::runner::deliver(&peer.sender, delivery.lease, plain) {
-                Ok(()) => {
-                    let (lease, worker) = (delivery.lease, delivery.worker);
-                    match self.write_store(move |tx| {
-                        runner_store::take_config(tx, lease, worker, now).map(|_| ())
-                    }) {
-                        Ok(()) => {}
-                        Err(e) => self.failed(false, "runner_delivered", &e),
-                    }
-                }
-                // The frame did not reach the worker: the sealed row stays and the next pass retries
-                // with the same registration.
-                Err(_) => peer.sender.close(),
-            }
-        }
-    }
-
-    /// Remove the registrations of runners that are over. An ephemeral runner de-registers itself
-    /// when its job ends, so "already gone" is the state this wanted.
-    fn runner_unregister(&self, now: UnixMillis) {
-        let due = match self
-            .store
-            .read(|c| runner_store::to_unregister(c, crate::runner::UNREGISTER_BATCH))
-        {
-            Ok(due) => due,
-            Err(e) => return self.failed(false, "runner_unregister", &e),
-        };
-        if due.is_empty() {
-            return;
-        }
-        let Some(app) = self.source_app() else {
-            self.runner_warn("runner_app_missing");
-            return;
-        };
-        let wall = UnixMillis::now().0;
-        for registration in due {
-            let binding = match self.store.read(move |c| {
-                runner_store::provision_binding(c, registration.tenant, registration.repo)
-            }) {
-                Ok(binding) => binding,
-                Err(e) => {
-                    self.failed(false, "runner_binding", &e);
-                    continue;
-                }
-            };
-            let Some(binding) = binding else {
-                // Nothing can address this registration any more: the binding or the installation is
-                // gone, and the runner was removed with it at GitHub.
-                self.runner_unregistered(registration.lease, now);
-                continue;
-            };
-            let Some(scope) =
-                crate::runner::scope(&binding.remote, &binding.login, binding.personal)
-            else {
-                self.runner_unregistered(registration.lease, now);
-                continue;
-            };
-            let Ok(token) = app.runner_token(
-                binding.installation,
-                binding.account,
-                binding.repo_id,
-                &binding.remote,
-                &scope,
-                wall,
-            ) else {
-                continue;
-            };
-            match app.remove_runner(&token, &scope, registration.runner_id) {
-                Ok(_) => self.runner_unregistered(registration.lease, now),
-                Err(_) => self.runner_warn("runner_unregister_failed"),
-            }
-        }
-    }
-
-    fn runner_unregistered(&self, lease: RunnerLeaseId, now: UnixMillis) {
-        match self.write_store(move |tx| runner_store::unregistered(tx, lease, now)) {
-            Ok(_) => {
-                self.stats
-                    .runner_unregistered
-                    .fetch_add(1, Ordering::Relaxed);
-            }
-            Err(e) => self.failed(false, "runner_unregistered", &e),
-        }
-    }
-
-    /// Offer the freshest demand of this pool to every worker that can host it. A worker serves a
-    /// class only by naming its label, so a machine without the runtime is never offered one.
-    fn runner_place(&self, _policy: &crate::runner::Policy, now: UnixMillis) {
-        let mut peers: Vec<(WorkerId, Arc<Peer>)> = self
-            .fleet
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .iter()
-            .filter(|(_, peer)| peer.protocol >= RUNNER_MIN.0 && peer.ranked())
-            .map(|(worker, peer)| (*worker, Arc::clone(peer)))
-            .collect();
-        if peers.is_empty() {
-            return;
-        }
-        // Rounds, not one worker at a time: a burst spreads over the fleet before any machine takes
-        // a second runner, and a fleet of one still fills its room within the same pass.
-        for _ in 0..crate::runner::PLACES_PER_WORKER {
-            let mut placed_any = false;
-            let round = std::mem::take(&mut peers);
-            for (worker, peer) in round {
-                let placed = self.write_store(move |tx| {
-                    runner_store::place(tx, worker, runner_store::LEASE_MS, now)
-                });
-                let lease = match placed {
-                    Ok(Some(lease)) => lease,
-                    Ok(None) => continue,
-                    Err(e) => {
-                        self.failed(true, "runner_place", &e);
-                        continue;
-                    }
-                };
-                let until = UnixMillis(now.0 + runner_store::LEASE_MS);
-                if crate::runner::offer(&peer.sender, &lease, until).is_err() {
-                    self.runner_release(lease.id, runner_store::SESSION_LOST, now);
-                    continue;
-                }
-                self.stats.runner_placed.fetch_add(1, Ordering::Relaxed);
-                peers.push((worker, peer));
-                placed_any = true;
-            }
-            if !placed_any {
-                return;
-            }
-        }
-    }
-
-    /// State the boundary of every lease a job has taken. It is a pulse rather than a queue: the
-    /// query answers the bound leases of each live worker, the frame is idempotent, and a worker that
-    /// missed one binds the same boundary on the next pass. Until it arrives the sandbox refuses every
-    /// cache and artifact call, so a missing pulse costs a rebuild, never a write into a guessed scope.
-    fn runner_scope(&self) {
-        let workers: Vec<(WorkerId, Arc<Peer>)> = self
-            .fleet
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .iter()
-            .filter(|(_, peer)| peer.protocol >= ACTIONS_MIN.0 && peer.ranked())
-            .map(|(worker, peer)| (*worker, Arc::clone(peer)))
-            .collect();
-        for (worker, peer) in workers {
-            let scopes = match self
-                .store
-                .read(move |c| runner_store::bound_scopes(c, worker))
-            {
-                Ok(scopes) => scopes,
-                Err(e) => {
-                    self.failed(false, "runner_scope", &e);
-                    continue;
-                }
-            };
-            for scope in scopes {
-                if crate::runner::scope_lease(
-                    &peer.sender,
-                    scope.lease,
-                    scope.tenant,
-                    scope.repo,
-                    scope.trust,
-                    scope.run,
-                    scope.job,
-                )
-                .is_ok()
-                {
-                    self.stats.runner_scoped.fetch_add(1, Ordering::Relaxed);
-                }
-            }
-        }
-    }
-
-    /// Read GitHub's own queue for the repositories whose deliveries may have been lost, and record
-    /// the queued jobs no delivery announced. The pass is bounded per repository and per run, and a
-    /// pass that filled its bound resumes after the last repository it read.
-    fn runner_reconcile(&self, policy: &crate::runner::Policy, now: UnixMillis) {
-        let after = *self.runner_after.lock().unwrap_or_else(|p| p.into_inner());
-        let targets = match self.store.read(move |c| {
-            runner_store::reconcile_targets(c, after, crate::runner::RECONCILE_REPOS)
-        }) {
-            Ok(targets) => targets,
-            Err(e) => return self.failed(false, "runner_reconcile", &e),
-        };
-        *self.runner_after.lock().unwrap_or_else(|p| p.into_inner()) = match targets.len() {
-            len if len as u32 == crate::runner::RECONCILE_REPOS => {
-                targets.last().map(|t| (t.tenant, t.repo))
-            }
-            _ => None,
-        };
-        if targets.is_empty() {
-            return;
-        }
-        let Some(app) = self.source_app() else {
-            self.runner_warn("runner_app_missing");
-            return;
-        };
-        let wall = UnixMillis::now().0;
-        for target in targets {
-            let binding = match self
-                .store
-                .read(move |c| runner_store::provision_binding(c, target.tenant, target.repo))
-            {
-                Ok(Some(binding)) => binding,
-                Ok(None) => continue,
-                Err(e) => {
-                    self.failed(false, "runner_binding", &e);
-                    continue;
-                }
-            };
-            let Some((owner, repo)) = crate::runner::github_owner_repo(&binding.remote) else {
-                continue;
-            };
-            let Ok(token) = app.runner_token(
-                binding.installation,
-                binding.account,
-                binding.repo_id,
-                &binding.remote,
-                &crate::runner::scope(&binding.remote, &binding.login, binding.personal)
-                    .unwrap_or(sentinel_github::runner::Scope::Repository { owner, repo }),
-                wall,
-            ) else {
-                continue;
-            };
-            let jobs = match app.queued_jobs(
-                &token,
-                owner,
-                repo,
-                crate::runner::RECONCILE_RUNS,
-                crate::runner::RECONCILE_JOBS,
-            ) {
-                Ok(jobs) => jobs,
-                Err(_) => {
-                    self.runner_warn("runner_reconcile_unavailable");
-                    continue;
-                }
-            };
-            for job in jobs {
-                let class = match RunnerClass::of_labels(job.labels.iter().map(String::as_str)) {
-                    Labelled::Class(class) => class,
-                    _ => continue,
-                };
-                let label = class.to_string();
-                if policy.serves(&label).is_none() {
-                    continue;
-                }
-                let (tenant, repo_id) = (target.tenant, target.repo);
-                match self.write_store(move |tx| {
-                    runner_store::observe(tx, tenant, repo_id, job.job, job.run, &label, now)
-                }) {
-                    Ok(true) => {
-                        self.stats.runner_recovered.fetch_add(1, Ordering::Relaxed);
-                    }
-                    Ok(false) => {}
-                    Err(e) => self.failed(false, "runner_observe", &e),
-                }
-            }
-        }
-    }
-
-    fn runner_release(&self, lease: RunnerLeaseId, reason: &'static str, now: UnixMillis) {
-        match self.write_store(move |tx| runner_store::release(tx, lease, reason, now)) {
-            Ok(_) => {}
-            Err(e) => self.failed(false, "runner_release", &e),
-        }
-    }
-
-    fn runner_warn(&self, what: &'static str) {
-        let now = UnixMillis::steady().0;
-        let last = self.runner_warned.load(Ordering::Relaxed);
-        if now.saturating_sub(last) >= WARN_INTERVAL_MS
-            && self
-                .runner_warned
-                .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
-                .is_ok()
-        {
-            tracing::warn!(
-                event = what,
-                "runner mode cannot reach GitHub or the sealed key yet"
-            );
-        }
-    }
-
     fn source_app(&self) -> Option<Arc<sentinel_github::app::App>> {
         self.source_app
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone()
-    }
-
-    fn source_key(&self) -> Option<Arc<sentinel_auth::sealed::Key>> {
-        self.source_key
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clone()
@@ -2751,39 +2210,6 @@ impl Inner {
     /// The tenant's caches give way before its artifacts do. Every bundle of the tenant's repositories leaves the
     /// controller's store, least recently served first — the order the store's own byte-budget pass evicts in, so
     /// one policy governs both — and an entry a transfer is uploading survives it. Returns the bytes freed.
-    /// The tenant's caches give way: every worker's runner-mode tree of its repositories and its remote-cache
-    /// bundles. Returns the remote-cache bytes freed here; a worker's own removal arrives with its next report.
-    fn evict_tenant_cache(&self, tenant: TenantId) -> u64 {
-        self.ask_actions_holders(tenant, None);
-        self.evict_remote_cache(tenant)
-    }
-
-    /// Ask every connected worker still charged with the tenant's runner-mode caches to give them up, idle
-    /// hosts included: a worker reports only after its own runner stopped or its own eviction removed
-    /// something, so waiting for its report would leave its bytes charged. `answered` is the worker whose
-    /// report is being answered in its own session.
-    fn ask_actions_holders(&self, tenant: TenantId, answered: Option<WorkerId>) {
-        let Ok(holders) = self.store.read(|c| classes::actions_holders(c, tenant)) else {
-            return;
-        };
-        for (worker, repos) in holders {
-            if answered == Some(worker) {
-                continue;
-            }
-            let Some(peer) = self.peer(worker) else {
-                continue;
-            };
-            if peer.protocol < ACTIONS_ACCOUNTING_MIN.0 {
-                continue;
-            }
-            for chunk in repos.chunks(MAX_ACTIONS_REPOS) {
-                if session::actions_evict(&peer.sender, chunk).is_err() {
-                    break;
-                }
-            }
-        }
-    }
-
     fn evict_remote_cache(&self, tenant: TenantId) -> u64 {
         let root = self
             .remote_cache
@@ -2820,16 +2246,6 @@ impl Inner {
             );
         }
         evicted.bytes
-    }
-
-    /// Discard a sealed runner stage, in the writer: what a refused or failed artifact staged is nobody's
-    /// artifact, so it leaves no object behind.
-    fn discard_staged(&self, staged: objects::Staged) {
-        let objects = Arc::clone(&self.objects);
-        let _ = self.write(move |tx| {
-            objects.discard(tx, staged)?;
-            Ok(())
-        });
     }
 
     /// The offered entries whose bytes the tenant already holds, each leased to this publication: the worker sends no
@@ -3350,26 +2766,15 @@ impl SessionHandler for Inner {
     }
 
     fn runner_acked(&self, worker: WorkerId, lease: RunnerLeaseId, accepted: bool) {
-        let now = UnixMillis::steady();
-        let answered = self.write_store(move |tx| {
-            if accepted {
-                let taken = runner_store::accept(tx, worker, lease, now)?;
-                if !taken {
-                    // The offer lapsed between the frame and this write: the worker holds a lease
-                    // nothing counts, and the next pass tells it to stop.
-                    runner_store::release(tx, lease, runner_store::LAPSED, now)?;
-                }
-                Ok(taken)
-            } else {
-                runner_store::decline(tx, worker, lease, now)?;
-                Ok(false)
-            }
-        });
-        match answered {
-            Ok(true) => self.wake(),
-            Ok(false) => {}
-            Err(e) => self.failed(false, "runner_ack", &e),
-        }
+        Inner::runner_acked(self, worker, lease, accepted);
+    }
+
+    fn runner_ended(&self, worker: WorkerId, lease: RunnerLeaseId) {
+        Inner::runner_ended(self, worker, lease);
+    }
+
+    fn runner_held(&self, worker: WorkerId, leases: &[RunnerLeaseId]) {
+        Inner::runner_held(self, worker, leases);
     }
 
     fn spec(&self, _worker: WorkerId, _attempt: AttemptId) -> Option<(JobContext, Vec<u8>)> {
@@ -3663,7 +3068,7 @@ impl SessionHandler for Inner {
             return Verdict(ArtifactCode::Stale);
         };
         if tenant_full {
-            self.evict_tenant_cache(tenant);
+            self.evict_remote_cache(tenant);
             return Verdict(ArtifactCode::QuotaExceeded);
         }
         if duplicate {
@@ -4015,7 +3420,7 @@ impl SessionHandler for Inner {
                 .read(|c| Ok(retention::standing(c, &deployment, tenant)?.state)),
             Ok(retention::State::Hard)
         ) {
-            self.evict_tenant_cache(tenant);
+            self.evict_remote_cache(tenant);
         }
         let Ok(manifest) =
             self.objects
@@ -4193,295 +3598,6 @@ impl SessionHandler for Inner {
             Err(_) => ArtifactCode::Store,
         }
     }
-
-    /// What one worker's runner-mode cache tree holds, per repository. The bytes become those tenants'
-    /// `actions_cache` class, which the quota counts, and a tenant that lands at its hard threshold is
-    /// answered with its repositories so its caches give way before any artifact of it is refused —
-    /// exactly the order the remote-cache store takes ([retention](../../../docs/retention.md)).
-    fn actions_cache_reported(&self, worker: WorkerId, repos: &[(RepoId, u64)]) -> Vec<RepoId> {
-        let deployment = self.objects.deployment();
-        let reported: Vec<(RepoId, u64)> = repos.to_vec();
-        let moved = match classes::report_actions_cache(
-            &self.store,
-            worker,
-            &reported,
-            UnixMillis::now(),
-        ) {
-            Ok(moved) => moved,
-            Err(_) => return Vec::new(),
-        };
-        let mut evict = Vec::new();
-        for (tenant, held) in moved {
-            let standing = self
-                .store
-                .read(|c| retention::standing(c, &deployment, tenant));
-            let Ok(standing) = standing else {
-                continue;
-            };
-            if standing.state != retention::State::Hard {
-                continue;
-            }
-            self.ask_actions_holders(tenant, Some(worker));
-            self.evict_remote_cache(tenant);
-            evict.extend(held);
-        }
-        evict
-    }
-
-    /// A runner-mode sandbox offers what its `upload-artifact` sealed. The lease names the boundary, so nothing
-    /// in the offer can file an artifact under another tenant, repository or GitHub job; the answer is the one
-    /// grant or the reason it is refused, and a refusal is the client's upload failing rather than a copy left
-    /// on the worker's disk that the tenant's evidence does not hold.
-    fn runner_artifact_begin(
-        &self,
-        worker: WorkerId,
-        lease: RunnerLeaseId,
-        name: &str,
-        bytes: u64,
-        digest: [u8; 32],
-    ) -> ArtifactReply {
-        use crate::session::ArtifactReply::Verdict;
-        if name.is_empty()
-            || name.len() > sentinel_protocol::limits::MAX_ARTIFACT_NAME_BYTES
-            || bytes > MAX_ARTIFACT_BYTES
-        {
-            return Verdict(ArtifactCode::Invalid);
-        }
-        let deployment = self.objects.deployment();
-        let checked = self.store.read(|c| {
-            let Some(scope) = runner_store::bound_scope(c, worker, lease)? else {
-                return Ok(None);
-            };
-            let tx = c.unchecked_transaction()?;
-            let charge = artifacts::charge(&tx, None, bytes)?;
-            let duplicate = artifacts::runner_exists(
-                &tx,
-                scope.tenant,
-                scope.repo,
-                scope.run,
-                scope.job,
-                name,
-            )?;
-            let repo_full = matches!(
-                retention::check_repo(&tx, &deployment, scope.tenant, scope.repo, charge.charged),
-                Err(sentinel_store::Error::QuotaExceeded)
-            );
-            let standing = retention::standing(&tx, &deployment, scope.tenant)?;
-            Ok(Some((scope, duplicate, repo_full, standing)))
-        });
-        let Some((scope, duplicate, repo_full, standing)) = checked.ok().flatten() else {
-            return Verdict(ArtifactCode::Stale);
-        };
-        // The tenant's caches give way before its artifacts are refused, exactly as a declared artifact's are.
-        if standing.state == retention::State::Hard {
-            self.evict_tenant_cache(scope.tenant);
-            return Verdict(ArtifactCode::QuotaExceeded);
-        }
-        if duplicate {
-            return Verdict(ArtifactCode::Duplicate);
-        }
-        if repo_full
-            || (standing.hard_bytes > 0
-                && standing.used.saturating_add(bytes) > standing.hard_bytes)
-            || self.objects.admission().is_some_and(|a| !a.is_open())
-        {
-            return Verdict(ArtifactCode::QuotaExceeded);
-        }
-        let staging = match self.objects.stage_begin(scope.tenant, bytes) {
-            Ok(staging) => staging,
-            Err(_) => return Verdict(ArtifactCode::Store),
-        };
-        let mut open = self
-            .runner_artifacts
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        if open.contains_key(&lease) {
-            drop(open);
-            drop(staging);
-            return Verdict(ArtifactCode::Invalid);
-        }
-        open.insert(
-            lease,
-            RunnerPublication {
-                worker,
-                scope,
-                name: name.to_owned(),
-                declared: bytes,
-                digest,
-                written: 0,
-                next_seq: 0,
-                staging: Some(staging),
-            },
-        );
-        // A lease publishes one at a time, so the lease itself names the publication.
-        ArtifactReply::Grant(0)
-    }
-
-    fn runner_artifact_data(
-        &self,
-        worker: WorkerId,
-        lease: RunnerLeaseId,
-        seq: u32,
-        bytes: &[u8],
-    ) -> Option<ArtifactCode> {
-        let mut open = self
-            .runner_artifacts
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        let Some(publication) = open.get_mut(&lease) else {
-            return Some(ArtifactCode::Stale);
-        };
-        if publication.worker != worker {
-            return Some(ArtifactCode::Stale);
-        }
-        let fits = publication.next_seq == seq
-            && publication.written.saturating_add(bytes.len() as u64) <= publication.declared;
-        if !fits {
-            let dropped = open.remove(&lease);
-            drop(open);
-            drop(dropped);
-            return Some(ArtifactCode::Invalid);
-        }
-        let Some(staging) = publication.staging.as_mut() else {
-            return Some(ArtifactCode::Invalid);
-        };
-        if self.objects.stage_write(staging, bytes).is_err() {
-            let dropped = open.remove(&lease);
-            drop(open);
-            drop(dropped);
-            return Some(ArtifactCode::Store);
-        }
-        publication.written += bytes.len() as u64;
-        publication.next_seq += 1;
-        None
-    }
-
-    fn runner_artifact_end(
-        &self,
-        worker: WorkerId,
-        lease: RunnerLeaseId,
-        name: &str,
-    ) -> ArtifactCode {
-        let Some(publication) = self
-            .runner_artifacts
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .remove(&lease)
-        else {
-            return ArtifactCode::Stale;
-        };
-        let RunnerPublication {
-            scope,
-            name: published,
-            declared,
-            digest,
-            written,
-            staging,
-            worker: owner,
-            ..
-        } = publication;
-        if owner != worker || published != name || written != declared {
-            drop(staging);
-            return ArtifactCode::Invalid;
-        }
-        let Some(staging) = staging else {
-            return ArtifactCode::Invalid;
-        };
-        // A body that is not what the offer promised is refused before any manifest can reference it.
-        let staged = match self.objects.stage_seal(scope.tenant, staging, declared) {
-            Ok(staged) => staged,
-            Err(_) => return ArtifactCode::Store,
-        };
-        if staged.digest().as_bytes() != &digest {
-            self.discard_staged(staged);
-            return ArtifactCode::Invalid;
-        }
-        let entry = objects::Entry {
-            path: runner_entry_path(name),
-            digest: staged.digest(),
-            len: declared,
-            mode: 0o644,
-        };
-        let manifest = artifacts::runner_manifest_name(scope.repo, scope.run, scope.job, name);
-        let Ok(manifest) =
-            self.objects
-                .stage_manifest(scope.tenant, objects::Kind::Artifact, &manifest, &[entry])
-        else {
-            return ArtifactCode::Store;
-        };
-        let deployment = self.objects.deployment();
-        let objects = Arc::clone(&self.objects);
-        let artifact_name = name.to_owned();
-        let code = self
-            .write(move |tx| {
-                let charge = artifacts::charge(tx, None, declared)?;
-                let effective =
-                    retention::effective(tx, &deployment, scope.tenant, Some(scope.repo))?;
-                let retain_until =
-                    UnixMillis(UnixMillis::now().0 + effective.artifact_retention_ms);
-                let standing = retention::standing(tx, &deployment, scope.tenant)?;
-                if standing.hard_bytes > 0
-                    && standing.used.saturating_add(declared) > standing.hard_bytes
-                {
-                    objects.discard(tx, staged)?;
-                    return Ok(ArtifactCode::QuotaExceeded);
-                }
-                if matches!(
-                    retention::check_repo(
-                        tx,
-                        &deployment,
-                        scope.tenant,
-                        scope.repo,
-                        charge.charged
-                    ),
-                    Err(sentinel_store::Error::QuotaExceeded)
-                ) {
-                    objects.discard(tx, staged)?;
-                    return Ok(ArtifactCode::TooLarge);
-                }
-                objects.commit(tx, &staged)?;
-                let version = objects.commit_staged_manifest(tx, manifest)?;
-                artifacts::record_runner(
-                    tx,
-                    scope.tenant,
-                    scope.repo,
-                    scope.run,
-                    scope.job,
-                    &artifact_name,
-                    &charge,
-                    version,
-                    1,
-                    declared,
-                    retain_until,
-                    UnixMillis::now(),
-                )?;
-                Ok(ArtifactCode::Stored)
-            })
-            .unwrap_or(ArtifactCode::Store);
-        if code == ArtifactCode::Stored {
-            self.stats.artifacts.fetch_add(1, Ordering::Relaxed);
-        }
-        code
-    }
-}
-
-/// The one entry a runner-mode artifact's manifest carries: the archive the client's blocks were assembled into,
-/// named after the artifact so a person reading a manifest knows what it is. A name that is not a plain path
-/// segment is sanitized, because the manifest's paths are what a download writes to.
-fn runner_entry_path(name: &str) -> String {
-    let mut path: String = name
-        .chars()
-        .map(|c| match c {
-            'a'..='z' | 'A'..='Z' | '0'..='9' | '.' | '-' | '_' => c,
-            _ => '_',
-        })
-        .collect();
-    path.truncate(200);
-    if path.is_empty() {
-        path.push_str("artifact");
-    }
-    path.push_str(".zip");
-    path
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -4924,33 +4040,6 @@ impl Controller {
             .lock()
             .unwrap_or_else(|p| p.into_inner()) = Arc::new(destinations);
     }
-    /// State what this deployment serves of runner mode and start its provisioning loop. Called once
-    /// at start; a later call replaces the policy the next pass reads.
-    pub fn set_runner_policy(&self, policy: crate::runner::Policy) {
-        let first = self
-            .inner
-            .runner
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .replace(policy)
-            .is_none();
-        if !first {
-            return;
-        }
-        let watched = Arc::downgrade(&self.inner);
-        let _ = thread::Builder::new()
-            .name("sentinel-runner".into())
-            .spawn(move || {
-                while let Some(inner) = watched.upgrade() {
-                    thread::sleep(crate::runner::PASS_INTERVAL);
-                    if inner.stop.load(Ordering::Acquire) {
-                        return;
-                    }
-                    inner.runner_pass();
-                }
-            });
-    }
-
     pub fn set_source_app(&self, app: Arc<sentinel_github::app::App>) {
         *self
             .inner
@@ -5108,7 +4197,6 @@ impl Controller {
             logs,
             objects,
             publications: Publications::default(),
-            runner_artifacts: Mutex::new(HashMap::new()),
             storage: Mutex::new(None),
             remote_budget: AtomicU64::new(sentinel_cache::remote::STORE_BUDGET_BYTES),
             order: AtomicU8::new(PlacementOrder::Fastest as u8),
@@ -5137,10 +4225,7 @@ impl Controller {
             cancel_hint: AtomicBool::new(false),
             deferred: Mutex::new(DeferredQueue::default()),
             next_deferred: AtomicU64::new(0),
-            runner: Mutex::new(None),
-            runner_at: AtomicI64::new(i64::MIN),
-            runner_after: Mutex::new(None),
-            runner_warned: AtomicI64::new(i64::MIN),
+            runners: std::sync::OnceLock::new(),
         });
         let _ = inner.me.set(Arc::downgrade(&inner));
         let acceptor = {
@@ -5233,6 +4318,7 @@ impl Controller {
     pub fn shutdown(mut self, timeout: Duration) -> bool {
         self.inner.stop.store(true, Ordering::Release);
         self.inner.wake();
+        self.inner.wake_runners();
         let _ = TcpStream::connect_timeout(&self.addr, Duration::from_secs(1));
         if let Some(handle) = self.acceptor.take() {
             let _ = handle.join();
@@ -5343,7 +4429,7 @@ impl Handle {
             return;
         };
         if standing.hard_bytes > 0 && standing.used.saturating_add(extra) > standing.hard_bytes {
-            self.0.evict_tenant_cache(tenant);
+            self.0.evict_remote_cache(tenant);
         }
     }
 

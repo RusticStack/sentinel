@@ -394,7 +394,7 @@ pub(crate) fn render(state: &State) -> String {
         out.family(
             "sentinel_storage_class_bytes",
             "gauge",
-            "Bytes every tenant stores, by class: artifacts, uploads and logs count toward quotas; remote_cache and worker_cache are reported; actions_cache is zero until runner mode.",
+            "Bytes every tenant stores, by class: artifacts, uploads and logs count toward quotas; remote_cache and worker_cache are reported.",
         );
         for (class, bytes) in classes.by_name() {
             out.value(

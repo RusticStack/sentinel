@@ -841,7 +841,7 @@ pub(crate) fn route(
                             c,
                             tenant,
                             sentinel_store::objects::Kind::Artifact,
-                            &row.manifest()?,
+                            &row.manifest(),
                             Some(version),
                         )?),
                         None => None,
@@ -870,51 +870,6 @@ pub(crate) fn route(
         ("POST", ["api", "v1", "runs", run, "artifacts"]) => {
             run_artifact_attach(state, request, run)
         }
-        (
-            "GET",
-            [
-                "api",
-                "v1",
-                "tenants",
-                slug,
-                "repos",
-                name,
-                "runner-runs",
-                run,
-                "artifacts",
-            ],
-        ) => runner_artifacts(state, request, slug, name, run),
-        (
-            "GET",
-            [
-                "api",
-                "v1",
-                "tenants",
-                slug,
-                "repos",
-                name,
-                "runner-runs",
-                run,
-                "artifacts",
-                art,
-            ],
-        ) => runner_artifact(state, request, slug, name, run, art),
-        (
-            "POST",
-            [
-                "api",
-                "v1",
-                "tenants",
-                slug,
-                "repos",
-                name,
-                "runner-runs",
-                run,
-                "jobs",
-                job,
-                "artifacts",
-            ],
-        ) => runner_artifact_attach(state, request, slug, name, run, job),
         ("GET", ["api", "v1", "runs", run, "artifacts", art, "archive"]) => {
             artifact_archive(state, request, run, art, query)
         }
@@ -2299,13 +2254,10 @@ fn artifact_json(row: &artifacts::Row) -> Value {
     let mut body = json!({
         "id": row.id.to_string(),
         "origin": row.origin.as_str(),
-        "run": row.run.map(|run| run.to_string()),
+        "run": row.run.to_string(),
         "job": row.job.map(|job| job.to_string()),
         "job_name": row.job_name,
         "attempt": row.attempt.map(|attempt| attempt.to_string()),
-        "repo": row.repo.map(|repo| repo.to_string()),
-        "github_run": row.github_run,
-        "github_job": row.github_job,
         "name": row.name,
         "state": row.state.as_str(),
         "manifest_version": row.manifest_version,
@@ -2543,19 +2495,6 @@ struct AttachBody {
     retain_secs: Option<u64>,
 }
 
-/// What a recorded artifact is attached to.
-enum Attach {
-    /// A run the caller may operate on: the files belong to the run itself.
-    Run(RunId),
-    /// The GitHub run and job a runner-mode job produced it under, in one of a tenant's repositories.
-    Runner {
-        slug: String,
-        repo: String,
-        run: u64,
-        job: u64,
-    },
-}
-
 /// The entries of an attach request, validated before the manifest is written: a path the manifest
 /// would refuse, an unparsable digest, an entry count or size past the artifact bounds are all
 /// `invalid_request`, so a malformed request never stages a manifest.
@@ -2588,56 +2527,28 @@ fn attach_entries(
     Ok(out)
 }
 
-/// Where an attached artifact goes, for a caller who may put it there: its tenant, its repository and the name
-/// its manifest takes. A name the run or the GitHub job already holds is a conflict.
+/// The tenant and repository of the run an artifact is attached to, for a caller who may put it there. A name the
+/// run already holds is a conflict.
 fn attach_scope(
     c: &sentinel_store::Connection,
     principal: Principal,
-    target: &Attach,
+    run: RunId,
     name: &str,
-) -> sentinel_store::Result<(sentinel_core::TenantId, RepoId, String)> {
-    let (tenant, repo, manifest, duplicate) = match target {
-        Attach::Run(run) => {
-            let repo = lookup::run_repo(c, *run)?;
-            let tenant = authz::require_repo(c, principal, repo, Permissions::RUN)?;
-            let duplicate = artifacts::run_upload_exists(c, *run, name)?;
-            (
-                tenant,
-                repo,
-                artifacts::run_manifest_name(*run, name),
-                duplicate,
-            )
-        }
-        Attach::Runner {
-            slug,
-            repo,
-            run,
-            job,
-        } => {
-            let tenant = lookup::tenant_by_slug(c, slug)?;
-            let repo = lookup::repo_by_name(c, tenant, repo)?;
-            authz::require_repo(c, principal, repo, Permissions::RUN)?;
-            let duplicate = artifacts::runner_exists(c, tenant, repo, *run, *job, name)?;
-            (
-                tenant,
-                repo,
-                artifacts::runner_manifest_name(repo, *run, *job, name),
-                duplicate,
-            )
-        }
-    };
-    if duplicate {
+) -> sentinel_store::Result<(sentinel_core::TenantId, RepoId)> {
+    let repo = lookup::run_repo(c, run)?;
+    let tenant = authz::require_repo(c, principal, repo, Permissions::RUN)?;
+    if artifacts::run_upload_exists(c, run, name)? {
         return Err(StoreError::Conflict);
     }
-    Ok((tenant, repo, manifest))
+    Ok((tenant, repo))
 }
 
 /// Records one artifact from objects the tenant already holds — bytes that went through the
-/// existing upload sessions — and answers the row it wrote. A run-level artifact names its run and
-/// its uploader; a runner-mode one names the GitHub run and job. Neither carries an attempt, so
-/// neither can stand in for a job's declared required artifact. The repository quota counts the
-/// class's charge and a run-level artifact its run's budget.
-fn attach(state: &State, request: &mut Request, target: Attach) -> Route {
+/// existing upload sessions — and answers the row it wrote. It names its run and its uploader and carries
+/// no attempt, so it cannot stand in for a job's declared required artifact. The repository quota counts the
+/// class's charge and the run's budget its bytes.
+fn run_artifact_attach(state: &State, request: &mut Request, run: &str) -> Route {
+    let run: RunId = id(run, "run")?;
     let who = identify(state, request, true)?;
     auth::require_scope(&who, Scopes::ARTIFACTS_WRITE)?;
     let body: AttachBody = parse(&body(request)?)?;
@@ -2663,10 +2574,11 @@ fn attach(state: &State, request: &mut Request, target: Attach) -> Route {
     let name = body.name;
     let class = body.class;
     let requested = body.retain_secs;
-    let (tenant, _, manifest) = state
+    let (tenant, _) = state
         .store
-        .read(|c| attach_scope(c, principal, &target, &name))
+        .read(|c| attach_scope(c, principal, run, &name))
         .map_err(store_error)?;
+    let manifest = artifacts::run_manifest_name(run, &name);
     // Written and synced before the transaction, so no other write waits for this one's disk.
     let staged = state
         .objects
@@ -2684,19 +2596,14 @@ fn attach(state: &State, request: &mut Request, target: Attach) -> Route {
         .write(move |tx| {
             let now = UnixMillis::now();
             // Everything the read decided is decided again here: a grant, a name or a slug may have moved since.
-            let (tenant, repo, manifest) = attach_scope(tx, principal, &target, &name)?;
+            let (tenant, repo) = attach_scope(tx, principal, run, &name)?;
             if !staged.is_for(tenant, &manifest) {
                 return Err(StoreError::Conflict);
             }
-            let run_id = match &target {
-                Attach::Run(run) => Some(*run),
-                Attach::Runner { .. } => None,
-            };
             let charge = artifacts::charge(tx, class.as_deref(), bytes)?;
             sentinel_store::retention::check_repo(tx, &deployment, tenant, repo, charge.charged)?;
-            if let Some(run) = run_id
-                && artifacts::run_bytes(tx, tenant, run)?.saturating_add(bytes)
-                    > deployment.run_artifact_bytes
+            if artifacts::run_bytes(tx, tenant, run)?.saturating_add(bytes)
+                > deployment.run_artifact_bytes
             {
                 // The run budget is the artifact's logical size, charged before the row commits.
                 return Err(StoreError::QuotaExceeded);
@@ -2715,42 +2622,20 @@ fn attach(state: &State, request: &mut Request, target: Attach) -> Route {
             // committed manifest; a row the insert refuses leaves only that manifest's file behind,
             // which the orphan sweep collects once its grace has passed.
             let version = objects.commit_staged_manifest(tx, staged)?;
-            let len = bytes;
-            let row = match target {
-                Attach::Run(run) => {
-                    let id = artifacts::record_upload(
-                        tx,
-                        tenant,
-                        run,
-                        &name,
-                        &charge,
-                        version,
-                        count,
-                        len,
-                        retain_until,
-                        uploader,
-                        now,
-                    )?;
-                    artifacts::get(tx, tenant, run, id)?
-                }
-                Attach::Runner { run, job, .. } => {
-                    let id = artifacts::record_runner(
-                        tx,
-                        tenant,
-                        repo,
-                        run,
-                        job,
-                        &name,
-                        &charge,
-                        version,
-                        count,
-                        len,
-                        retain_until,
-                        now,
-                    )?;
-                    artifacts::runner_get(tx, tenant, repo, run, id)?
-                }
-            };
+            let id = artifacts::record_upload(
+                tx,
+                tenant,
+                run,
+                &name,
+                &charge,
+                version,
+                count,
+                bytes,
+                retain_until,
+                uploader,
+                now,
+            )?;
+            let row = artifacts::get(tx, tenant, run, id)?;
             let slug = lookup::tenant_slug(tx, tenant)?;
             Ok((slug, row))
         })
@@ -2758,115 +2643,6 @@ fn attach(state: &State, request: &mut Request, target: Attach) -> Route {
     let mut body = artifact_json(&row);
     body["tenant"] = Value::String(slug);
     Ok(Reply::Json(201, body, Vec::new()))
-}
-
-fn run_artifact_attach(state: &State, request: &mut Request, run: &str) -> Route {
-    let run: RunId = id(run, "run")?;
-    attach(state, request, Attach::Run(run))
-}
-
-fn runner_artifact_attach(
-    state: &State,
-    request: &mut Request,
-    slug: &str,
-    repo: &str,
-    run: &str,
-    job: &str,
-) -> Route {
-    let run: u64 = id(run, "github run")?;
-    let job: u64 = id(job, "github job")?;
-    attach(
-        state,
-        request,
-        Attach::Runner {
-            slug: slug.to_owned(),
-            repo: repo.to_owned(),
-            run,
-            job,
-        },
-    )
-}
-
-/// Every artifact one GitHub run's jobs produced, in job order, so a later job of that run reads
-/// what an earlier one uploaded without asking GitHub.
-fn runner_artifacts(
-    state: &State,
-    request: &mut Request,
-    slug: &str,
-    name: &str,
-    run: &str,
-) -> Route {
-    let who = identify(state, request, false)?;
-    auth::require_scope(&who, Scopes::ARTIFACTS_READ)?;
-    let run: u64 = id(run, "github run")?;
-    let (slug, rows) = state
-        .store
-        .read(|c| {
-            let tenant = lookup::tenant_by_slug(c, slug)?;
-            let repo = lookup::repo_by_name(c, tenant, name)?;
-            authz::require_repo(c, who.principal, repo, Permissions::READ)?;
-            Ok((
-                slug.to_owned(),
-                artifacts::for_runner_run(c, tenant, repo, run)?,
-            ))
-        })
-        .map_err(store_error)?;
-    ok(json!({
-        "tenant": slug,
-        "github_run": run,
-        "artifacts": rows.iter().map(artifact_json).collect::<Vec<_>>()
-    }))
-}
-
-/// One artifact of a GitHub run with its manifest, so its entries download through the objects route.
-fn runner_artifact(
-    state: &State,
-    request: &mut Request,
-    slug: &str,
-    name: &str,
-    run: &str,
-    art: &str,
-) -> Route {
-    let who = identify(state, request, false)?;
-    auth::require_scope(&who, Scopes::ARTIFACTS_READ)?;
-    let run: u64 = id(run, "github run")?;
-    let art: ArtifactId = id(art, "artifact")?;
-    let (slug, row, manifest) = state
-        .store
-        .read(|c| {
-            let tenant = lookup::tenant_by_slug(c, slug)?;
-            let repo = lookup::repo_by_name(c, tenant, name)?;
-            authz::require_repo(c, who.principal, repo, Permissions::READ)?;
-            let row = artifacts::runner_get(c, tenant, repo, run, art)?;
-            let manifest = match row.manifest_version {
-                Some(version) => Some(state.objects.manifest(
-                    c,
-                    tenant,
-                    sentinel_store::objects::Kind::Artifact,
-                    &row.manifest()?,
-                    Some(version),
-                )?),
-                None => None,
-            };
-            Ok((slug.to_owned(), row, manifest))
-        })
-        .map_err(store_error)?;
-    let mut body = artifact_json(&row);
-    body["tenant"] = Value::String(slug);
-    if let Some(manifest) = manifest {
-        body["manifest"] = json!({
-            "version": manifest.version,
-            "digest": manifest.digest.to_string(),
-            "payload_len": manifest.payload_len,
-            "entries": manifest.entries.iter().map(|e| json!({
-                "path": e.path,
-                "digest": e.digest.to_string(),
-                "len": e.len,
-                "mode": e.mode,
-            })).collect::<Vec<_>>(),
-        });
-    }
-    ok(body)
 }
 
 fn byte_range(spec: &str, len: u64) -> Result<(u64, u64), ApiError> {
@@ -2939,7 +2715,7 @@ fn artifact_archive(
                 c,
                 tenant,
                 sentinel_store::objects::Kind::Artifact,
-                &row.manifest()?,
+                &row.manifest(),
                 Some(version),
             )?;
             Ok((tenant, row, manifest))
@@ -3085,7 +2861,7 @@ fn artifact_link(state: &State, request: &mut Request, run: &str, art: &str) -> 
                     c,
                     tenant,
                     sentinel_store::objects::Kind::Artifact,
-                    &row.manifest()?,
+                    &row.manifest(),
                     Some(version),
                 )?;
                 if !manifest.entries.iter().any(|entry| entry.path == *path) {
@@ -3135,7 +2911,7 @@ fn redeem_link(state: &State, token: &str) -> Route {
             c,
             link.tenant,
             sentinel_store::objects::Kind::Artifact,
-            &row.manifest()?,
+            &row.manifest(),
             Some(version),
         )?;
         Ok((row, manifest))

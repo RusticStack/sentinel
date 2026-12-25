@@ -119,17 +119,13 @@ fn pinned_image(_: &str) -> bool {
     false
 }
 
-/// The runners this worker starts (plan 16.10, AR09): the image they run, pinned by digest.
+/// The runners this worker starts: the image they run, pinned by digest.
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RunnerFile {
     /// `registry/repository@sha256:<64 hex>`: a tag is refused, because the same tag is another
     /// image tomorrow and this one runs the code a job's steps were written against.
     image: String,
-    /// The address a runner sandbox reaches this worker's cache and artifact endpoint on, as the
-    /// sandbox network spells it (the host's own address in the sandbox). Required: a worker that
-    /// states none serves no runner, because its runners' caches and artifacts would go to GitHub.
-    actions_address: Option<String>,
     /// `container` (the default) or `microvm`: a Firecracker guest per runner, which needs `[microvm]`.
     sandbox: Option<String>,
 }
@@ -745,8 +741,6 @@ struct WorkerLink {
     microvm: Option<MicrovmSetup>,
     /// The runner image this worker starts from, pinned by digest; absent, it serves no runner.
     runner_image: Option<String>,
-    /// The address a runner sandbox reaches this worker's cache and artifact endpoint on (AR06).
-    runner_actions: Option<std::net::Ipv4Addr>,
     /// Whether runners run in a Firecracker guest (`[runner] sandbox = "microvm"`) rather than a container.
     runner_microvm: bool,
     disk_bytes: Option<u64>,
@@ -1125,20 +1119,6 @@ impl Config {
                             }
                         })
                         .transpose()?;
-                    let runner_actions = file
-                        .runner
-                        .as_ref()
-                        .map(|runner| match runner.actions_address.as_deref() {
-                            Some(text) => text.parse::<std::net::Ipv4Addr>().map(Some).map_err(|_| {
-                                Error::config(
-                                    "runner.actions_address must be an IPv4 address, as in 10.0.2.2",
-                                )
-                            }),
-                            // No address is no runner: the sandbox would cache and archive at GitHub.
-                            None => Ok(None),
-                        })
-                        .transpose()?
-                        .flatten();
                     // A runner registers with GitHub and fetches its job from it, so a sandbox with no
                     // network can never come online: the registration is spent before anything could
                     // run. Refused here rather than accepted and failed, so no lease is burnt on it.
@@ -1227,7 +1207,6 @@ impl Config {
                         job_network,
                         isolation,
                         runner_image,
-                        runner_actions,
                         runner_microvm,
                         microvm: file.microvm.map(|m| MicrovmSetup {
                             firecracker: m.firecracker,
@@ -3229,7 +3208,7 @@ mod worker_role {
                         tracing::info!(event = "runner_ended", lease = %lease, code = ?code, canceled);
                     }
                     sentinel_worker::executor::Notice::RunnerFailed { lease, error } => {
-                        tracing::warn!(event = "runner_failed", lease = %lease, error = %error, "a runner sandbox did not run to a clean end; the controller's idle bound ends its lease");
+                        tracing::warn!(event = "runner_failed", lease = %lease, error = %error, "a runner sandbox did not run to a clean end; its lease ends once nothing of it is left");
                     }
                     sentinel_worker::executor::Notice::WorkspacesReaped(removed) => {
                         tracing::info!(event = "workspaces_reaped", removed);
@@ -3780,7 +3759,6 @@ mod worker_role {
                         vec![controller, link.controller]
                     },
                 },
-                actions: link.runner_actions,
                 sandbox: if link.runner_microvm {
                     sentinel_worker::runner::Sandbox::Microvm
                 } else {

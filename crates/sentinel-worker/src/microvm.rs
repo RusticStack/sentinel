@@ -24,7 +24,6 @@ use std::{
     ffi::{OsStr, OsString},
     fs,
     io::{self, BufRead, BufReader, Read, Write},
-    net::Ipv4Addr,
     os::unix::{
         fs::{OpenOptionsExt, PermissionsExt},
         net::UnixStream,
@@ -1355,8 +1354,6 @@ struct Plan<'a> {
     dir: &'a Path,
     unit: &'a str,
     cancel: &'a AtomicBool,
-    /// The one endpoint of the worker a guest granted egress is served on ([`Vm::start_serving`]).
-    serve: Option<(Ipv4Addr, u16)>,
 }
 
 impl Plan<'_> {
@@ -1367,11 +1364,7 @@ impl Plan<'_> {
         }
         let host = net::host_addresses()
             .map_err(|e| Error::Preparation(format!("the host's addresses: {e}")))?;
-        let policy = net::Policy::new(&host, &self.setup.guard);
-        Ok(Some(match self.serve {
-            Some((address, port)) => policy.serving(address, port).rules(),
-            None => policy.rules(),
-        }))
+        Ok(Some(net::Policy::new(&host, &self.setup.guard).rules()))
     }
 
     /// Starts the VMM in its scope, in a chroot that is `dir` with the kernel, the initramfs, the guest image and
@@ -1765,28 +1758,6 @@ impl Vm {
         network: Network,
         cancel: &AtomicBool,
     ) -> Result<Vm> {
-        Vm::start_serving(
-            root, setup, attempt, image, limits, workspace, mounts, store, network, None, cancel,
-        )
-    }
-
-    /// [`Vm::start_canceled`] for a guest the worker itself serves: with egress, `serve` is the one address
-    /// and TCP port of the host the guest may reach (a runner guest's cache and artifact endpoint), admitted
-    /// ahead of the refusal of every host address. Without egress it changes nothing.
-    #[allow(clippy::too_many_arguments)]
-    pub fn start_serving(
-        root: &Path,
-        setup: &Setup,
-        attempt: AttemptId,
-        image: &str,
-        limits: Limits,
-        workspace: &Path,
-        mounts: &[Mount],
-        store: &Store,
-        network: Network,
-        serve: Option<(Ipv4Addr, u16)>,
-        cancel: &AtomicBool,
-    ) -> Result<Vm> {
         if cancel.load(Ordering::Acquire) {
             return Err(canceled_start());
         }
@@ -1796,8 +1767,7 @@ impl Vm {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir)?;
         let started = Vm::boot(
-            root, setup, attempt, image, limits, workspace, mounts, store, network, serve, cancel,
-            &dir,
+            root, setup, attempt, image, limits, workspace, mounts, store, network, cancel, &dir,
         );
         if started.is_err() {
             let _ = fs::remove_dir_all(&dir);
@@ -1816,7 +1786,6 @@ impl Vm {
         mounts: &[Mount],
         store: &Store,
         network: Network,
-        serve: Option<(Ipv4Addr, u16)>,
         cancel: &AtomicBool,
         dir: &Path,
     ) -> Result<Vm> {
@@ -1841,7 +1810,6 @@ impl Vm {
             dir,
             unit: &unit,
             cancel,
-            serve,
         };
         let began = Instant::now();
         let mut report = StartReport {

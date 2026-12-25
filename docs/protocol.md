@@ -139,19 +139,12 @@ Protocol 12 appends `ArtifactOffer { attempt, name, entries, last }` (worker →
 
 ## Protocol 13 runner leases
 
-Protocol 13 appends three server variants and one client variant for runner mode
-([intake](intake.md#demand-provisioning-and-reconciliation),
-[worker link](worker-link.md#protocol-13-runner-leases)): `RunnerOffer` carries
-one lease — its id, its class label, its deadline and what the sandbox may take;
-`RunnerConfig` carries that lease's encoded just-in-time configuration, once;
-`RunnerStop` names the leases a worker no longer holds; `RunnerAck` is the
-worker's answer to an offer. A session below 13 is never offered a runner, and
-none of the four is sent to it — `RUNNER_MIN` is the promise, so an offer on an
-older session is a protocol error on both sides rather than a message that is
-quietly skipped. The configuration frame is the worker protocol's second
-sensitive frame (`SecretChunk` is the first): its encode buffer is wiped after
-the write. `MAX_RUNNER_CONFIG_BYTES` (65,536) bounds it, beside the control
-message bound in [size limits](#size-limits).
+Runner mode's messages ([worker link](worker-link.md#protocol-13-runner-leases)): `RunnerOffer` carries one lease — its id,
+its class label, how long the sandbox may run and what it may take; `RunnerConfig` carries that lease's encoded
+just-in-time configuration, once; `RunnerStop` names leases to end. The worker answers an offer with `RunnerAck`,
+reports a lease of which nothing is left with `RunnerEnded`, and names every lease it holds with `RunnerHeld` when it
+attaches and with each heartbeat. A session below `RUNNER_MIN` (13) is never offered a runner. The configuration frame's
+encode buffer is wiped after the write, and `MAX_RUNNER_CONFIG_BYTES` (65,536) bounds it.
 
 ## Protocol 14 declared outputs and artifact handoff
 

@@ -290,10 +290,11 @@ SENTINEL_AUTO_JOIN_DOMAINS="example.com=engineering, example.org, bücher.exampl
 - The classes are read at start and reported by `GET /tenants/{slug}/runner-mode`, which is where a
   tenant reads what its workflows may name ([API](api.md#routes)).
 - `runner_group_id` is the runner group an organization's runners register in (GitHub's default
-  group is `1`); a repository registration, which is what a personal namespace uses, has none.
+  group is `1`). One that admits public repositories gets no runner
+  ([runner mode](runner-mode.md#private-repositories-only)).
   `idle_ms` is how long a runner may sit without a job before it is de-registered and its sandbox
-  destroyed (1 s to 24 h), and `reconcile_ms` is how often the pass reads GitHub's own queue for
-  lost `queued` deliveries (5 s to 24 h). All three are optional and default to the values above, so
+  destroyed (1 s to 24 h), and `reconcile_ms` is how often repositories are compared with GitHub for
+  deliveries that never came (5 s to 24 h). All three are optional and default to the values above, so
   a file written before they existed loads unchanged.
 - **A worker serves a class only by naming its label** among its profile labels (`labels` in the
   worker's configuration, e.g. `sentinel-4vcpu-ubuntu-2404`). The deployment states what it can
@@ -312,7 +313,6 @@ its own configuration:
 ```toml
 [runner]
 image = "ghcr.io/rusticstack/sentinel-runner@sha256:0f2c…"
-actions_address = "10.0.2.2"
 ```
 
 - **The reference must be pinned by digest.** A tag — even one that looks immutable — is refused with
@@ -334,12 +334,6 @@ actions_address = "10.0.2.2"
   sandbox and nowhere on the worker's side — never an environment value, never a file the worker
   writes, never a log — and the settings the runner derives from it stay in the container's own layer
   ([runner mode](runner-mode.md#the-configuration-is-a-credential)).
-- **`actions_address` is where a sandbox reaches this worker's cache and artifact endpoint**
-  ([cache and artifacts](actions-cache.md#operating-it)): the host address as the sandbox's network
-  spells it, an IPv4 address, refused as `runner.actions_address must be an IPv4 address, as in
-  10.0.2.2` otherwise. It is required for a worker to serve a runner: a worker that states the image
-  and no address declines every lease, because its runners' `actions/cache` and `upload-artifact`
-  traffic would otherwise land in GitHub's storage.
 - **`sandbox` is what a runner runs in**: `"container"` (the default) is the rootless container above;
   `"microvm"` is one Firecracker guest per lease, booted from a runner guest image
   ([runner mode](runner-mode.md#a-runner-in-a-microvm)), so `container:` jobs, `services:` and Docker

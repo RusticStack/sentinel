@@ -1,5 +1,6 @@
 //! The tenant's runner-mode switch over the API: reading what the deployment serves and what the
-//! App's installations still lack, and turning it on only when nothing is missing.
+//! App's installations still lack, and turning it on only when nothing is missing and GitHub calls a repository
+//! of the tenant private.
 
 use std::sync::Arc;
 
@@ -7,6 +8,7 @@ use sentinel_core::{
     RepoId, RunnerClass, RunnerPermissions, TenantId, UnixMillis, UserId,
     auth::{Namespace, Permissions, Principal},
 };
+use sentinel_github::fake::FakeGithub;
 use sentinel_link::{controller::Controller, identity::Identity};
 use sentinel_protocol::source::{Binding, Credential};
 use sentinel_store::{
@@ -22,6 +24,7 @@ const CLASS: &str = "sentinel-2vcpu-ubuntu-2404";
 
 struct Deployment {
     _dir: tempfile::TempDir,
+    github: FakeGithub,
     store: Arc<Store>,
     _controller: Controller,
     server: Option<sentinel_api::Server>,
@@ -39,7 +42,45 @@ impl Drop for Deployment {
     }
 }
 
-/// A deployment with one installation bound to one repository, in the state `runner` says.
+fn test_key() -> String {
+    let out = std::process::Command::new("openssl")
+        .args([
+            "genpkey",
+            "-algorithm",
+            "RSA",
+            "-pkeyopt",
+            "rsa_keygen_bits:2048",
+        ])
+        .output()
+        .expect("the openssl CLI must be installed to generate the test-only App key");
+    assert!(out.status.success(), "openssl genpkey failed");
+    String::from_utf8(out.stdout).unwrap()
+}
+
+impl Deployment {
+    /// What GitHub says of the bound repository from now on.
+    fn repository_is(&self, visibility: &str) {
+        self.github.add_repository(
+            91,
+            &serde_json::json!({
+                "id": 91,
+                "full_name": "account/widget",
+                "private": visibility != "public",
+                "visibility": visibility,
+            })
+            .to_string(),
+        );
+    }
+
+    fn enabled(&self) -> bool {
+        let tenant = self.tenant;
+        self.store
+            .read(move |c| sentinel_store::runner::mode(c, tenant))
+            .unwrap()
+    }
+}
+
+/// A deployment with one installation bound to one private repository, in the state `runner` says.
 fn deployment(runner: RunnerPermissions) -> Deployment {
     let dir = tempfile::tempdir().unwrap();
     let store =
@@ -138,6 +179,27 @@ fn deployment(runner: RunnerPermissions) -> Deployment {
         "127.0.0.1:0".parse().unwrap(),
     )
     .unwrap();
+    let github = FakeGithub::start("client-secret");
+    github.add_installation(
+        42,
+        &serde_json::json!({
+            "id": 42,
+            "app_id": 1,
+            "suspended_at": null,
+            "account": {"id": 73, "login": "account", "type": "Organization"},
+            "permissions": {
+                "contents": "read",
+                "checks": "write",
+                "actions": "read",
+                "organization_self_hosted_runners": "write",
+            },
+        })
+        .to_string(),
+    );
+    let app = sentinel_github::app::App::new(1, &test_key())
+        .unwrap()
+        .with_endpoint(&github.base())
+        .unwrap();
     let server = sentinel_api::Server::start_with(
         sentinel_api::Config {
             listen: "127.0.0.1:0".parse().unwrap(),
@@ -157,13 +219,18 @@ fn deployment(runner: RunnerPermissions) -> Deployment {
         },
         sentinel_api::Options {
             runner_classes: Arc::from(vec![RunnerClass::parse(CLASS).unwrap()]),
+            github_app: sentinel_api::GithubAppSetup {
+                current: Some(Arc::new(app)).into(),
+                ..sentinel_api::GithubAppSetup::default()
+            },
             ..sentinel_api::Options::default()
         },
     )
     .unwrap();
     let base = format!("http://{}", server.local_addr());
-    Deployment {
+    let d = Deployment {
         _dir: dir,
+        github,
         store,
         _controller: controller,
         server: Some(server),
@@ -171,7 +238,9 @@ fn deployment(runner: RunnerPermissions) -> Deployment {
         token: sentinel_auth::token::format(&granted.secret),
         tenant,
         root,
-    }
+    };
+    d.repository_is("private");
+    d
 }
 
 fn call(
@@ -233,10 +302,6 @@ fn the_switch_reports_what_the_deployment_serves_and_what_is_missing() {
     let (status, body) = call(&d, "GET", "/api/v1/tenants/acme/runner-mode", None);
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["enabled"], false);
-    assert_eq!(
-        body["fork_prs"], false,
-        "a tenant serves no fork pull request until it says so"
-    );
     assert_eq!(body["classes"], serde_json::json!([CLASS]));
     assert_eq!(
         body["missing"],
@@ -244,18 +309,13 @@ fn the_switch_reports_what_the_deployment_serves_and_what_is_missing() {
     );
 
     // Refused naming exactly what is missing, and the switch stays off.
-    let tenant = d.tenant;
     let (status, body) = switch(&d, true);
     assert_eq!(status, 409, "{body}");
     assert_eq!(
         body["details"]["missing"],
         serde_json::json!(["organization_self_hosted_runners"])
     );
-    let enabled = d
-        .store
-        .read(move |c| sentinel_store::runner::mode(c, tenant))
-        .unwrap();
-    assert!(!enabled);
+    assert!(!d.enabled());
 
     // A fresh snapshot grants it and the switch is accepted, audited, and idempotent.
     d.store
@@ -283,7 +343,7 @@ fn the_switch_reports_what_the_deployment_serves_and_what_is_missing() {
     assert_eq!(body["enabled"], true);
     assert_eq!(
         switch(&d, true),
-        (200, serde_json::json!({"enabled": true}))
+        (200, serde_json::json!({"enabled": true, "refused": []}))
     );
     let (status, body) = call(&d, "GET", "/api/v1/tenants/acme/runner-mode", None);
     assert_eq!(status, 200);
@@ -300,11 +360,11 @@ fn the_switch_reports_what_the_deployment_serves_and_what_is_missing() {
 
     assert_eq!(
         switch(&d, false),
-        (200, serde_json::json!({"enabled": false}))
+        (200, serde_json::json!({"enabled": false, "refused": []}))
     );
     assert_eq!(
         switch(&d, false),
-        (200, serde_json::json!({"enabled": false}))
+        (200, serde_json::json!({"enabled": false, "refused": []}))
     );
     assert_eq!(
         audit_events(&d)
@@ -326,8 +386,39 @@ fn a_deployment_serving_no_class_says_so_and_a_missing_installation_is_named() {
     // class: a queued job of a class it does not serve is refused, visibly, per delivery.
     assert_eq!(
         switch(&d, true),
-        (200, serde_json::json!({"enabled": true}))
+        (200, serde_json::json!({"enabled": true, "refused": []}))
     );
+}
+
+#[test]
+fn a_tenant_whose_repositories_are_not_private_cannot_turn_runner_mode_on() {
+    let d = deployment(RunnerPermissions::ALL);
+    for visibility in ["public", "internal"] {
+        d.repository_is(visibility);
+        let (status, body) = switch(&d, true);
+        assert_eq!(status, 409, "{body}");
+        assert_eq!(body["details"]["reason"], "no_private_repository");
+        assert_eq!(
+            body["details"]["refused"],
+            serde_json::json!(["https://github.com/account/widget.git"])
+        );
+        assert!(!d.enabled());
+    }
+    d.repository_is("private");
+    assert_eq!(switch(&d, true).0, 200);
+    // Turning it off asks GitHub nothing.
+    let asked = d.github.received().len();
+    assert_eq!(switch(&d, false).0, 200);
+    assert_eq!(d.github.received().len(), asked);
+}
+
+#[test]
+fn runner_mode_stays_off_while_github_does_not_answer() {
+    let d = deployment(RunnerPermissions::ALL);
+    d.github.add_installation(42, "{}");
+    let (status, body) = switch(&d, true);
+    assert!(status >= 500, "{status} {body}");
+    assert!(!d.enabled());
 }
 
 #[test]

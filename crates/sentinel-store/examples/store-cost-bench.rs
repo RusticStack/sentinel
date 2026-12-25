@@ -184,6 +184,8 @@ struct World {
     pool: PoolId,
     tenant: TenantId,
     repo: RepoId,
+    run: RunId,
+    user: UserId,
     worker: WorkerId,
     /// A released attempt whose log expiry is stamped: the row `grow_history` multiplies.
     template: AttemptId,
@@ -300,6 +302,8 @@ fn world(path: &Path) -> Result<World, String> {
         pool,
         tenant,
         repo,
+        run: released_run,
+        user: root,
         worker,
         template,
     })
@@ -351,40 +355,38 @@ fn grow_history(w: &World, total: u64) -> Result<(), String> {
         .map_err(err("grow history"))
 }
 
-/// Grows runner-mode artifacts to `total` rows. One real insert establishes every trigger-owned column,
-/// then the row is copied like the attempt history; `github_job_id` advances so the runner-mode unique
-/// index sees distinct artifacts. Re-application scans and updates these rows whether or not their
+/// Grows run-level artifacts to `total` rows. One real insert establishes every trigger-owned column,
+/// then the row is copied like the attempt history under names of its own. Re-application scans and updates these rows whether or not their
 /// retention value changes, so repeated rounds need no reset.
 fn grow_artifacts(w: &World, total: u64) -> Result<(), String> {
-    let (tenant, repo) = (w.tenant, w.repo);
+    let (tenant, run, user) = (w.tenant, w.run, w.user);
     w.store
         .writer()
         .write(move |tx| {
             let have: i64 = tx.query_row(
-                "SELECT COUNT(*) FROM artifacts WHERE tenant_id = ?1 AND repo_id = ?2",
-                rusqlite::params![tenant.as_bytes().as_slice(), repo.as_bytes().as_slice()],
+                "SELECT COUNT(*) FROM artifacts WHERE tenant_id = ?1 AND run_id = ?2",
+                rusqlite::params![tenant.as_bytes().as_slice(), run.as_bytes().as_slice()],
                 |r| r.get(0),
             )?;
             if have == 0 {
                 let charge = artifacts::charge(tx, None, 1)?;
-                artifacts::record_runner(
+                artifacts::record_upload(
                     tx,
                     tenant,
-                    repo,
-                    1,
-                    1,
+                    run,
                     "artifact",
                     &charge,
                     1,
                     1,
                     1,
                     UnixMillis(NOW.0 + 86_400_000),
+                    user,
                     NOW,
                 )?;
             }
             let have: i64 = tx.query_row(
-                "SELECT COUNT(*) FROM artifacts WHERE tenant_id = ?1 AND repo_id = ?2",
-                rusqlite::params![tenant.as_bytes().as_slice(), repo.as_bytes().as_slice()],
+                "SELECT COUNT(*) FROM artifacts WHERE tenant_id = ?1 AND run_id = ?2",
+                rusqlite::params![tenant.as_bytes().as_slice(), run.as_bytes().as_slice()],
                 |r| r.get(0),
             )?;
             let need = i64::try_from(total).unwrap_or(i64::MAX) - have;
@@ -404,7 +406,7 @@ fn grow_artifacts(w: &World, total: u64) -> Result<(), String> {
                 .iter()
                 .map(|c| match c.as_str() {
                     "id" => "randomblob(16)".to_owned(),
-                    "github_job_id" => format!("a.github_job_id + n.i + {have}"),
+                    "name" => format!("a.name || '-' || (n.i + {have})"),
                     other => format!("a.{other}"),
                 })
                 .collect::<Vec<_>>()
@@ -414,13 +416,13 @@ fn grow_artifacts(w: &World, total: u64) -> Result<(), String> {
                     "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?1)
                      INSERT INTO artifacts({target})
                      SELECT {source} FROM (
-                         SELECT * FROM artifacts WHERE tenant_id = ?2 AND repo_id = ?3 LIMIT 1
+                         SELECT * FROM artifacts WHERE tenant_id = ?2 AND run_id = ?3 AND name = 'artifact'
                      ) a, n"
                 ),
                 rusqlite::params![
                     need,
                     tenant.as_bytes().as_slice(),
-                    repo.as_bytes().as_slice()
+                    run.as_bytes().as_slice()
                 ],
             )?;
             Ok(())

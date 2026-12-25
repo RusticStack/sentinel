@@ -40,7 +40,7 @@ pub mod reseal;
 pub mod retention;
 pub mod rollback;
 pub mod runner;
-pub mod runner_provision;
+pub mod runner_lease;
 pub mod runs;
 pub mod schedule;
 pub mod schema;
