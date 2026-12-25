@@ -1,4 +1,5 @@
 use std::{
+    os::unix::process::CommandExt,
     path::Path,
     process::Command,
     sync::OnceLock,
@@ -454,6 +455,41 @@ pub(crate) const KEEPALIVE: &str = "trap 'exit 0' TERM INT; \
     while read -r now _ </proc/uptime; left=$((end-${now%%.*})); [ \"$left\" -gt 0 ]; do \
     sleep \"$left\" & wait; done";
 
+/// How much of the memory limit, in thousandths, counts against a step beside what it uses when the kernel picks a
+/// process to kill (`oom_score_adj`). One kill does not always free enough for the kernel, and the keepalive is as
+/// small as a step's shell: the next one could be the container.
+const STEP_OOM_SCORE: i32 = 200;
+
+/// Makes what `exec` starts in a container go before the keepalive when memory runs out. The runtime hands the
+/// score of the `podman exec` process down. Best effort: without it a step still runs.
+pub(crate) fn kill_before_keepalive(exec: &mut Command) {
+    static SCORE: OnceLock<String> = OnceLock::new();
+    // On top of the worker's own, which its service manager may have set and the keepalive has inherited.
+    let score = SCORE
+        .get_or_init(|| {
+            let own = std::fs::read_to_string("/proc/self/oom_score_adj")
+                .ok()
+                .and_then(|text| text.trim().parse::<i32>().ok())
+                .unwrap_or(0);
+            (own + STEP_OOM_SCORE).min(1000).to_string()
+        })
+        .as_bytes();
+    // SAFETY: only async-signal-safe calls between fork and exec, on a static path and a static buffer.
+    unsafe {
+        exec.pre_exec(move || {
+            let fd = libc::open(
+                c"/proc/self/oom_score_adj".as_ptr(),
+                libc::O_WRONLY | libc::O_CLOEXEC,
+            );
+            if fd >= 0 {
+                libc::write(fd, score.as_ptr().cast(), score.len());
+                libc::close(fd);
+            }
+            Ok(())
+        });
+    }
+}
+
 /// Where a job sees its scratch directory; a [`Mount`] at this path replaces the default tmpfs.
 pub const TMP_MOUNT: &str = "/tmp";
 
@@ -853,6 +889,7 @@ impl Container {
             cmd.arg("--env").arg(format!("{k}={v}"));
         }
         cmd.arg("--").arg(&self.name).args(&step.argv);
+        kill_before_keepalive(&mut cmd);
         let timeout = Duration::from_secs(step.timeout_secs.max(1));
         match process::run_with(cmd, deadline(timeout), "step", sink) {
             Ok(mut output) => Ok(Exit {
@@ -879,12 +916,19 @@ impl Container {
         }
     }
 
+    /// How many processes the kernel killed for memory so far. A container that ended with one of them has no count
+    /// left: it answers more than any earlier count.
     pub fn oom_kills(&self) -> Result<u64> {
         if let Some(kills) = self.oom_at_stop.get() {
             return Ok(*kills);
         }
         let text = match &self.cgroup {
-            Some(dir) => std::fs::read_to_string(dir.join("memory.events"))?,
+            Some(dir) => match std::fs::read_to_string(dir.join("memory.events")) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound && self.ended_by_oom() => {
+                    return Ok(u64::MAX);
+                }
+                read => read?,
+            },
             None => {
                 let mut cmd = podman_in(&self.store);
                 cmd.args([
@@ -909,6 +953,19 @@ impl Container {
             .find_map(|line| line.strip_prefix("oom_kill "))
             .and_then(|n| n.trim().parse().ok())
             .unwrap_or(0))
+    }
+
+    fn ended_by_oom(&self) -> bool {
+        let mut inspect = podman_in(&self.store);
+        inspect.args([
+            "inspect",
+            "--format",
+            "{{.State.OOMKilled}}",
+            "--",
+            &self.name,
+        ]);
+        process::run(inspect, deadline(Duration::from_secs(30)), "podman inspect")
+            .is_ok_and(|output| output.success() && output.stdout.trim_ascii() == b"true")
     }
 
     pub fn stop(&self, grace: Duration) -> Result<()> {

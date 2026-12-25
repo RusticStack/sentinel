@@ -488,6 +488,7 @@ impl Plan {
         });
         let mut exec = podman::podman_in(&store);
         exec.args(["exec", "--interactive", "--", &self.name, START]);
+        podman::kill_before_keepalive(&mut exec);
         let outcome = process::run_canceled_input(
             exec,
             deadline(Duration::from_secs(self.lifetime_secs)),
