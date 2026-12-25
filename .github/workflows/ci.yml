@@ -59,8 +59,7 @@ jobs:
         run: git ls-files -z '*.sh' examples/hooks/post-receive | xargs -0 shellcheck --severity=error
       - name: the release manifest verifier
         run: scripts/release/test-verify-manifest.sh
-      - name: benchmark harnesses
-        if: hashFiles('bench/test_*.py') != ''
+      - name: benchmark harnesses and committed records
         run: python3 -m unittest discover -s bench -p 'test_*.py'
       # Last, because the advisory database can turn this red with no change in the tree;
       # advisories.yml repeats it on main every day.

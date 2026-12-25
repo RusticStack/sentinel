@@ -30,7 +30,7 @@ No figure on this page is an estimate. A measurement that does not exist is writ
 | Job network | Off by default | A job has no network unless the worker sets `job_network = "egress"` |
 | Release signing | Not built | Archives carry SHA-256 sums and a manifest, no signature ([releasing](releasing.md#verifying-a-download)) |
 | Web interface | Optional | The controller, CLI and MCP work without it. Its own limits are listed in [web interface](web-ui.md#known-limits) |
-| Release qualification | Single host | A PASS does not cover multi-host enrollment, Tailcat, runner mode, microVM or Windows paths ([qualification](qualification.md#what-a-pass-does-not-show)) |
+| Release qualification | Single host | A PASS does not cover multi-host enrollment, runner mode, microVM or Windows paths ([qualification](qualification.md#what-a-pass-does-not-show)) |
 
 ## Unverified against the real counterpart
 
@@ -42,7 +42,6 @@ These are the owner prerequisites of [TODO.md](../TODO.md#owner-prerequisites) t
 | Windows CLI | The packaged `sentinel.exe` | X2: a Windows verification host |
 | One-click GitHub App setup on the real GitHub pages | The flow against a loopback GitHub double | X3: a registered App on a disposable account |
 | Reading a collaborator's permission with `members:read` alone | Not determined | X3 |
-| Where the pinned Tailcat helper comes from in the final enrollment flow | Operator-supplied helper; direct TLS is the default transport | X4: an owner decision on source and licence |
 | Secrets for fork pull requests | Fork pull requests stay refused | X5: an owner decision on the policy |
 | Destructive reliability scenarios and the relay link | Harness rehearsed against a fake only, which is not evidence | X6: approval, a disposable host, an operator-owned DERP |
 | MCP with real clients | The stdio and HTTP transports ([MCP](mcp.md)) | X7: real MCP clients |
@@ -50,7 +49,6 @@ These are the owner prerequisites of [TODO.md](../TODO.md#owner-prerequisites) t
 | CLI browser sign-in launching a desktop browser | The loopback flow with `--no-browser` and the device flow ([CLI](cli.md#authentication-and-profiles)) | X7: a desktop browser |
 | Email delivery | The durable mail outbox ([admission](admission.md#email-identity-and-email-invitations)) | X7: a Resend key and domain |
 | GitHub sign-in on real github.com | The sign-in flow and its tests ([GitHub sign-in](github-sign-in.md#verification)) | X7: a registered GitHub OAuth app |
-| Tailcat NAT traversal | The pinned-helper integration ([worker link](worker-link.md#verification)) | X7: separate real networks |
 
 ## Not measured yet
 
@@ -61,7 +59,7 @@ The figures below do not exist. They are gaps, to be filled from committed recor
 | 1 Verification gate | The full suites on the final tree on x86_64 and arm64 | `reference-host`, `arm64-host` |
 | 2 Measurements | Latency budgets re-measured on the final tree (B03, B03a, B03b); the critical-path profile (B04, B04a); the cache matrix (B05: **no result exists**); retention defaults (R01); the backup drill at 100 GiB (R04); idle RSS and CPU (R06); the CI baseline on the real topology (F06) | A quiet `reference-host` |
 | 3 KVM host | Everything about microVMs: detection, capacity, the end-to-end suite, network gate, snapshot restore, and overhead against rootless Podman (M01 to M06, M08); the completed same-hardware baseline (B01a) | `kvm-host` with nftables privileges |
-| 4 Real fleet | Host management across three hosts (Q11 to Q13); placement by expected finish (Q03); Tailcat telemetry (Q06, Q07); the three-worker fleet and the reliability matrix (Q09, B09) | All three hosts; X4, X6 |
+| 4 Real fleet | Host management across three hosts (Q11 to Q13); placement by expected finish (Q03); the three-worker fleet and the reliability matrix (Q09, B09) | All three hosts; X6 |
 | 5 Pilots and Blacksmith | Pilot workflow confirmation and parity (B06, B07, B10); the sub-minute target (B08, **unmet** on the recorded baselines); the Blacksmith ratio (B11, **blocked by X1**) | Waves 2 to 4; X1 |
 
 The pilot figures that do exist, with their sample counts and their limits, are in the [release notes](release-notes.md#measured-performance).

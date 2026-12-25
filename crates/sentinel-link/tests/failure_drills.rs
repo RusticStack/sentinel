@@ -21,7 +21,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-use sentinel_auth::secret::Secret;
 use sentinel_core::{
     AttemptId, Event, JobId, JobState, Outcome, PoolId, RepoId, RunId, TenantId, UnixMillis,
     UserId, WorkerId,
@@ -89,12 +88,11 @@ struct Seed {
     pool: PoolId,
     run: RunId,
     job: JobId,
-    enrollment: Secret,
     worker: WorkerId,
     worker_identity: (PathBuf, PathBuf),
 }
 
-/// A tenant, a pool, one run of one job and an enrollment for one worker, committed before any controller runs.
+/// A tenant, a pool, one run of one job and one enrolled worker, committed before any controller runs.
 fn seed(dir: &Path) -> Seed {
     let (store, _, _) = open(dir);
     let (root, tenant, repo, pool) = (UserId::new(), TenantId::new(), RepoId::new(), PoolId::new());
@@ -149,12 +147,12 @@ fn seed(dir: &Path) -> Seed {
     worker_identity
         .save(&worker_files.0, &worker_files.1)
         .unwrap();
+    sentinel_link::testing::enroll(&store, &enrollment, worker, &worker_identity).unwrap();
     Seed {
         tenant,
         pool,
         run,
         job,
-        enrollment,
         worker,
         worker_identity: worker_files,
     }
@@ -233,12 +231,6 @@ fn server_of(dir: &Path) -> sentinel_auth::secret::Digest {
     Identity::load(&dir.join("controller.crt"), &dir.join("controller.key"))
         .unwrap()
         .fingerprint()
-}
-
-fn exposed(secret: &Secret) -> String {
-    let mut text = String::new();
-    secret.expose(&mut text);
-    text
 }
 
 /// The executor for a drill: it takes every offer, keeps the reporter the session hands it, and records what the
@@ -332,29 +324,27 @@ impl Runner {
         server: sentinel_auth::secret::Digest,
         identity: Identity,
         worker: WorkerId,
-        enrollment: Secret,
         rig: Arc<Rig>,
     ) -> Runner {
         let handle = Arc::new(worker::Handle::new());
         let events = Arc::new(Mutex::new(Vec::new()));
         let config = worker::Config {
-            controller: addr,
+            controller: addr.into(),
+            dialed: Default::default(),
             server,
             also_pinned: Vec::new(),
             worker,
-            name: "builder-1".into(),
             hello: hello(),
             capacity: CAPACITY,
             profile: sentinel_protocol::negotiate::Profile {
                 disk_bytes: 64 << 30,
                 ..sentinel_protocol::negotiate::Profile::default()
             },
-            transport: session::TransportStats::default(),
             remote_cache: false,
         };
         let (grip, log) = (Arc::clone(&handle), Arc::clone(&events));
         let thread = thread::spawn(move || {
-            worker::run(config, identity, Some(enrollment), &*rig, &grip, &|event| {
+            worker::run(config, identity, &*rig, &grip, &|event| {
                 log.lock().unwrap().push(format!("{event:?}"));
             })
         });
@@ -474,7 +464,6 @@ fn a_controller_killed_mid_run_restarts_and_settles_the_attempt_once_without_los
         server_of(dir.path()),
         Identity::load(&seed.worker_identity.0, &seed.worker_identity.1).unwrap(),
         seed.worker,
-        Secret::parse(&exposed(&seed.enrollment)).unwrap(),
         Arc::clone(&rig),
     );
     runner.wait_for("Connected", 1);
@@ -594,7 +583,6 @@ fn a_worker_killed_mid_attempt_is_settled_once_by_its_lease_and_never_replayed()
         .env("SENTINEL_R07_ADDR", addr.to_string())
         .env("SENTINEL_R07_SERVER", hex_of(&fingerprint))
         .env("SENTINEL_R07_WORKER", seed.worker.to_string())
-        .env("SENTINEL_R07_SECRET", exposed(&seed.enrollment))
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
@@ -633,14 +621,9 @@ fn a_worker_killed_mid_attempt_is_settled_once_by_its_lease_and_never_replayed()
             .unwrap()
             .secret
     };
-    let runner = Runner::start(
-        addr,
-        fingerprint,
-        Identity::generate("second").unwrap(),
-        WorkerId::new(),
-        second,
-        Arc::clone(&rig),
-    );
+    let (identity, id) = (Identity::generate("second").unwrap(), WorkerId::new());
+    sentinel_link::testing::enroll(&fixture.store, &second, id, &identity).unwrap();
+    let runner = Runner::start(addr, fingerprint, identity, id, Arc::clone(&rig));
     runner.wait_for("Connected", 1);
     thread::sleep(Duration::from_millis(1_500));
     assert!(rig.offers.lock().unwrap().is_empty(), "nothing re-offered");
@@ -706,26 +689,24 @@ fn serve_as_worker(dir: &Path) {
     let addr: SocketAddr = env::var("SENTINEL_R07_ADDR").unwrap().parse().unwrap();
     let server = digest_of(&env::var("SENTINEL_R07_SERVER").unwrap());
     let worker: WorkerId = env::var("SENTINEL_R07_WORKER").unwrap().parse().unwrap();
-    let secret = Secret::parse(&env::var("SENTINEL_R07_SECRET").unwrap()).unwrap();
     let identity = Identity::load(&dir.join("worker.crt"), &dir.join("worker.key")).unwrap();
     let rig = Rig::new();
     let handle = Arc::new(worker::Handle::new());
     let config = worker::Config {
-        controller: addr,
+        controller: addr.into(),
+        dialed: Default::default(),
         server,
         also_pinned: Vec::new(),
         worker,
-        name: "builder-1".into(),
         hello: hello(),
         capacity: CAPACITY,
         profile: sentinel_protocol::negotiate::Profile {
             disk_bytes: 64 << 30,
             ..sentinel_protocol::negotiate::Profile::default()
         },
-        transport: session::TransportStats::default(),
         remote_cache: false,
     };
-    let _ = worker::run(config, identity, Some(secret), &*rig, &handle, &|_| {});
+    let _ = worker::run(config, identity, &*rig, &handle, &|_| {});
 }
 
 /// A transparent relay the worker dials instead of the controller, so a drill can cut the link without touching
@@ -790,7 +771,6 @@ fn a_link_dropped_mid_attempt_is_redialled_and_the_log_resumes_past_its_cursor()
         fixture.controller().fingerprint(),
         identity,
         seed.worker,
-        Secret::parse(&exposed(&seed.enrollment)).unwrap(),
         Arc::clone(&rig),
     );
     runner.wait_for("Connected", 1);
@@ -866,7 +846,6 @@ fn a_locked_database_keeps_a_terminal_report_deferred_and_settles_it_once_the_lo
         fixture.controller().fingerprint(),
         identity,
         seed.worker,
-        Secret::parse(&exposed(&seed.enrollment)).unwrap(),
         Arc::clone(&rig),
     );
     runner.wait_for("Connected", 1);

@@ -103,7 +103,7 @@ const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(120);
 const RESTORE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The operator's `[microvm]` setup: Firecracker, the pinned guest kernel and the static agent binary.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct Setup {
     pub firecracker: PathBuf,
     pub kernel: PathBuf,

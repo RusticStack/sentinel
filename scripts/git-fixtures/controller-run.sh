@@ -105,8 +105,7 @@ TENANT=$(adm "tenant create" --slug acme | tr -d '\n')
 ACTOR=$(adm status | sed -n 's/.*subject=\([^ ]*\).*/\1/p' | head -1)
 [ -n "$TENANT" ] && [ -n "$ACTOR" ] || fx_die "admin setup did not produce a tenant and actor"
 adm "pool create" --name local --tenant acme >/dev/null
-adm "worker enroll" --pool local >"$WDATA/enrollment" 2>"$WDATA/enrollment.log"
-chmod 600 "$WDATA/enrollment" "$WDATA/enrollment.log"
+(umask 077; adm "worker enroll" --pool local >"$WORK/enrollment" 2>"$WORK/enrollment.log")
 printf 'tenant=%s actor=%s\n' "$TENANT" "$ACTOR"
 
 write_hook_env() { # NAME REPO SECRET
@@ -165,8 +164,7 @@ for n in $(seq 1 150); do
     kill -0 "$SERVER_PID" 2>/dev/null || { cat "$WORK/server.log"; fx_die "controller exited"; }
     sleep 0.2
 done
-FP=$(sed -n 's/.*"event":"link_listening".*"fingerprint":"\([0-9a-f]*\)".*/\1/p' "$WORK/server.log" | head -1)
-[ -n "$FP" ] || { cat "$WORK/server.log"; fx_die "controller did not listen"; }
+grep -q link_listening "$WORK/server.log" || { cat "$WORK/server.log"; fx_die "controller did not listen"; }
 curl -fsS -m 5 "http://127.0.0.1:$API/api/v1/health" >"$WORK/controller-health.json"
 cat "$WORK/controller-health.json"; echo
 
@@ -194,15 +192,9 @@ done
 echo "hook forwarder $GATEWAY:$API -> 127.0.0.1:$API"
 
 step "start worker"
-cat >"$WORK/worker.toml" <<EOF_CONFIG
-data_dir = "$WDATA"
-log_format = "json"
-controller = "127.0.0.1:$LINK"
-controller_fingerprint = "$FP"
-worker_name = "fixture-1"
-enrollment_file = "$WDATA/enrollment"
-EOF_CONFIG
-"$W" worker --config "$WORK/worker.toml" >"$WORK/worker.log" 2>&1 &
+"$W" worker enroll --controller-url "http://127.0.0.1:$API" --name fixture-1 --config "$WORK/worker.toml" \
+    --data-dir "$WDATA" <"$WORK/enrollment" || fx_die "the worker was not enrolled"
+"$W" worker --config "$WORK/worker.toml" --log-format json >"$WORK/worker.log" 2>&1 &
 WORKER_PID=$!
 for n in $(seq 1 240); do
     grep -q executor_ready "$WORK/worker.log" && break

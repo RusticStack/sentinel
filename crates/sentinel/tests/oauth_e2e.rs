@@ -2162,11 +2162,11 @@ mod secret_runtime {
         let executor = Executor::start(worker_dir.clone(), worker_id, |_| {}, true).unwrap();
         let handle = Arc::new(Handle::new());
         let config = worker::Config {
-            controller: d._controller.local_addr(),
+            controller: d._controller.local_addr().into(),
+            dialed: Default::default(),
             server: d._controller.fingerprint(),
             also_pinned: Vec::new(),
             worker: worker_id,
-            name: "secret-cli-worker".into(),
             hello: Hello {
                 protocol_min: ProtocolVersion(1),
                 protocol_max: ProtocolVersion(10),
@@ -2184,22 +2184,14 @@ mod secret_runtime {
                 disk_bytes: 64 << 30,
                 ..Profile::default()
             },
-            transport: sentinel_link::session::TransportStats::default(),
             remote_cache: false,
         };
         let identity = Identity::generate("secret-cli-worker").unwrap();
         let worker_thread = {
             let (executor, handle) = (executor.clone(), Arc::clone(&handle));
-            thread::spawn(move || {
-                worker::run(
-                    config,
-                    identity,
-                    Some(enrollment),
-                    &executor,
-                    &handle,
-                    &|_| {},
-                )
-            })
+            sentinel_link::testing::enroll(&d.store, &enrollment, config.worker, &identity)
+                .unwrap();
+            thread::spawn(move || worker::run(config, identity, &executor, &handle, &|_| {}))
         };
         let connect_deadline = Instant::now() + Duration::from_secs(120);
         while !d._controller.connected().contains(&worker_id) {

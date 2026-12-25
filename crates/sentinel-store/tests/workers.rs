@@ -333,7 +333,7 @@ fn refuse(f: &Fixture, peer: workers::Peer, now: UnixMillis) {
         .store
         .writer()
         .write(move |tx| {
-            workers::redeem_from(
+            workers::redeem(
                 tx,
                 &Secret::generate(),
                 Presentation {
@@ -467,20 +467,23 @@ fn a_secret_that_would_redeem_is_visible_without_recording_anything() {
         .writer()
         .write(move |tx| workers::issue_enrollment(tx, Authority::HostLocal, pool, 60_000, NOW))
         .unwrap();
-    assert!(
+    assert_eq!(
         f.store
             .read(|c| workers::redeemable(c, &issued.secret, at(2_000)))
-            .unwrap()
+            .unwrap(),
+        Some((issued.id, issued.expires))
     );
     assert!(
-        !f.store
+        f.store
             .read(|c| workers::redeemable(c, &Secret::generate(), at(2_000)))
             .unwrap()
+            .is_none()
     );
     assert!(
-        !f.store
+        f.store
             .read(|c| workers::redeemable(c, &issued.secret, at(NOW.0 + 61_000)))
             .unwrap()
+            .is_none()
     );
     assert_eq!(refusal_rows(&f), 0);
     enroll(
@@ -492,9 +495,10 @@ fn a_secret_that_would_redeem_is_visible_without_recording_anything() {
     )
     .unwrap();
     assert!(
-        !f.store
+        f.store
             .read(|c| workers::redeemable(c, &issued.secret, at(4_000)))
-            .unwrap(),
+            .unwrap()
+            .is_none(),
         "a spent secret no longer redeems"
     );
 }

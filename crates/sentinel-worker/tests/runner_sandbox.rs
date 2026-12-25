@@ -336,7 +336,12 @@ fn the_generated_rules_are_accepted_by_nft() {
             "[2001:db8::1]:7443".parse().unwrap(),
         ],
     ] {
-        let plan = planned(temp.path(), &image, Network::Egress, &net::Guard { link });
+        let plan = planned(
+            temp.path(),
+            &image,
+            Network::Egress,
+            &net::Guard { link: link.into() },
+        );
         plan.stage().unwrap();
         let rules = plan.dir().join("egress.nft");
         let out = Command::new("podman")
@@ -388,7 +393,7 @@ fn a_granted_sandbox_reaches_github_and_nothing_of_the_host() {
     let temp = tempfile::tempdir().unwrap();
     // A public address stands in for the controller's link: refused by address and port, and only that port.
     let guard = net::Guard {
-        link: vec!["1.1.1.1:443".parse().unwrap()],
+        link: vec!["1.1.1.1:443".parse().unwrap()].into(),
     };
     let found = results(&planned(temp.path(), &image.image, Network::Egress, &guard));
     let is = |what: &str| found.get(what).map(String::as_str);

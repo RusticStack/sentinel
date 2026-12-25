@@ -134,9 +134,7 @@ impl Admission for ScriptedAdmission {
         &self,
         _: &sentinel_auth::secret::Digest,
         worker: WorkerId,
-        _: &str,
         hello: &Hello,
-        _: Option<&Secret>,
         capacity: Capacity,
     ) -> Result<Admitted, Rejection> {
         self.stated.lock().unwrap().push(capacity);
@@ -208,7 +206,7 @@ fn stand_in(
 ) {
     let identity = Identity::generate("stand-in").unwrap();
     let fingerprint = identity.fingerprint();
-    let server = tls::server_config(identity).unwrap();
+    let server = tls::server(identity, sentinel_link::testing::everyone()).unwrap();
     let listener = session::listen("127.0.0.1:0".parse().unwrap()).unwrap();
     let addr = listener.local_addr().unwrap();
     let bulk_ended = Arc::new(AtomicUsize::new(0));
@@ -217,27 +215,29 @@ fn stand_in(
         for socket in listener.incoming() {
             let Ok(socket) = socket else { continue };
             let (server, admission, handler, alive, ended) = (
-                Arc::clone(&server),
+                server.clone(),
                 Arc::clone(&admission),
                 Arc::clone(&handler),
                 Arc::clone(&alive),
                 Arc::clone(&ended),
             );
-            thread::spawn(move || match session::accept(socket, server, &*admission) {
-                Ok(Accepted::Control(mut control)) => {
-                    let _ = control.serve(&*handler);
-                    control.sender().close();
-                }
-                Ok(Accepted::Bulk(mut bulk)) => {
-                    let _ = bulk.serve(
-                        &*handler,
-                        sentinel_protocol::negotiate::SUPPORTED_MAX.0,
-                        &|| alive.load(Ordering::SeqCst),
-                    );
-                    ended.fetch_add(1, Ordering::SeqCst);
-                }
-                Err(_) => {}
-            });
+            thread::spawn(
+                move || match session::accept(socket, &server, &*admission) {
+                    Ok(Accepted::Control(mut control)) => {
+                        let _ = control.serve(&*handler);
+                        control.sender().close();
+                    }
+                    Ok(Accepted::Bulk(mut bulk)) => {
+                        let _ = bulk.serve(
+                            &*handler,
+                            sentinel_protocol::negotiate::SUPPORTED_MAX.0,
+                            &|| alive.load(Ordering::SeqCst),
+                        );
+                        ended.fetch_add(1, Ordering::SeqCst);
+                    }
+                    Err(_) => {}
+                },
+            );
         }
     });
     (addr, fingerprint, bulk_ended)
@@ -246,18 +246,16 @@ fn stand_in(
 fn config(
     controller: std::net::SocketAddr,
     server: sentinel_auth::secret::Digest,
-    name: &str,
 ) -> worker::Config {
     worker::Config {
-        controller,
+        controller: controller.into(),
+        dialed: Default::default(),
         server,
         also_pinned: Vec::new(),
         worker: WorkerId::new(),
-        name: name.into(),
         hello: hello(6),
         capacity: capacity(),
         profile: Profile::default(),
-        transport: session::TransportStats::default(),
         remote_cache: false,
     }
 }
@@ -283,12 +281,11 @@ fn with_session(handler: Arc<Scripted>, body: impl FnOnce(&Reporter, &Quiet, &se
         Arc::new(AtomicBool::new(true)),
     );
     let mut link = session::connect(
-        addr,
-        tls::client_config(Identity::generate("w").unwrap(), fingerprint).unwrap(),
+        &addr.into(),
+        &Default::default(),
+        &tls::client(Identity::generate("w").unwrap(), fingerprint).unwrap(),
         WorkerId::new(),
-        "w",
         hello(sentinel_protocol::negotiate::SUPPORTED_MAX.0),
-        None,
         capacity(),
     )
     .unwrap();
@@ -557,12 +554,8 @@ fn a_refusal_that_can_pass_is_retried_and_the_worker_connects() {
     let admission = Arc::new(ScriptedAdmission {
         answers: Mutex::new(vec![
             Err(Rejection::Unavailable),
-            Err(Rejection::UnsupportedVersion {
-                supported_min: 1,
-                supported_max: 5,
-                upgrade_worker: false,
-            }),
-            Err(Rejection::MissingCapabilities(1)),
+            Err(Rejection::Unavailable),
+            Err(Rejection::Unavailable),
         ]),
         asked: AtomicUsize::new(0),
         stated: Mutex::default(),
@@ -577,9 +570,8 @@ fn a_refusal_that_can_pass_is_retried_and_the_worker_connects() {
     let (grip, log) = (Arc::clone(&handle), Arc::clone(&events));
     let running = thread::spawn(move || {
         worker::run(
-            config(addr, fingerprint, "retrying"),
+            config(addr, fingerprint),
             Identity::generate("worker").unwrap(),
-            None,
             &Quiet::default(),
             &grip,
             &|event| log.lock().unwrap().push(format!("{event:?}")),
@@ -608,11 +600,49 @@ fn a_refusal_that_can_pass_is_retried_and_the_worker_connects() {
     assert!(running.join().unwrap().is_ok());
 }
 
+/// Only an upgrade helps, so the worker stays up for it but asks seldom.
+#[test]
+fn a_worker_of_another_release_waits_minutes_and_does_not_give_up() {
+    for refusal in [
+        Rejection::UnsupportedVersion {
+            supported_min: 1,
+            supported_max: 5,
+            upgrade_worker: true,
+        },
+        Rejection::MissingCapabilities(1),
+    ] {
+        let (addr, fingerprint, _) = stand_in(
+            Arc::new(ScriptedAdmission {
+                answers: Mutex::new(vec![Err(refusal)]),
+                asked: AtomicUsize::new(0),
+                stated: Mutex::default(),
+            }),
+            Arc::new(Scripted::default()),
+            Arc::new(AtomicBool::new(true)),
+        );
+        let handle = worker::Handle::new();
+        let waits = Mutex::new(Vec::new());
+        let outcome = worker::run(
+            config(addr, fingerprint),
+            Identity::generate("worker").unwrap(),
+            &Quiet::default(),
+            &handle,
+            &|event| {
+                if let worker::Event::Backoff(wait) = event {
+                    waits.lock().unwrap().push(wait);
+                    handle.stop();
+                }
+            },
+        );
+        assert!(outcome.is_ok(), "{outcome:?}");
+        assert!(waits.lock().unwrap()[0] >= worker::MISMATCH_RETRY / 2);
+    }
+}
+
 #[test]
 fn a_refusal_the_operator_has_to_resolve_is_returned_at_once() {
     for refusal in [
         Rejection::NotEnrolled,
-        Rejection::Enrollment,
         Rejection::Identity,
         Rejection::Revoked,
     ] {
@@ -627,9 +657,8 @@ fn a_refusal_the_operator_has_to_resolve_is_returned_at_once() {
             Arc::new(AtomicBool::new(true)),
         );
         let outcome = worker::run(
-            config(addr, fingerprint, "final"),
+            config(addr, fingerprint),
             Identity::generate("worker").unwrap(),
-            None,
             &Quiet::default(),
             &worker::Handle::new(),
             &|_| {},
@@ -687,9 +716,8 @@ fn a_worker_states_no_capacity_until_it_can_run_and_then_all_of_it() {
     let (grip, runner) = (Arc::clone(&handle), Arc::clone(&executor));
     let running = thread::spawn(move || {
         worker::run(
-            config(addr, fingerprint, "preparing"),
+            config(addr, fingerprint),
             Identity::generate("worker").unwrap(),
-            None,
             &*runner,
             &grip,
             &|_| {},
@@ -730,12 +758,11 @@ fn a_welcome_outside_the_hellos_range_is_refused() {
         Arc::new(AtomicBool::new(true)),
     );
     let refused = session::connect(
-        addr,
-        tls::client_config(Identity::generate("w").unwrap(), fingerprint).unwrap(),
+        &addr.into(),
+        &Default::default(),
+        &tls::client(Identity::generate("w").unwrap(), fingerprint).unwrap(),
         WorkerId::new(),
-        "w",
         hello(6),
-        None,
         capacity(),
     )
     .unwrap_err();
@@ -757,14 +784,13 @@ fn a_transient_log_fault_closes_the_connection_instead_of_refusing() {
         Arc::clone(&handler),
         Arc::new(AtomicBool::new(true)),
     );
-    let client = tls::client_config(Identity::generate("w").unwrap(), fingerprint).unwrap();
+    let client = tls::client(Identity::generate("w").unwrap(), fingerprint).unwrap();
     let mut link = session::connect(
-        addr,
-        Arc::clone(&client),
+        &addr.into(),
+        &Default::default(),
+        &client,
         WorkerId::new(),
-        "w",
         hello(6),
-        None,
         capacity(),
     )
     .unwrap();
@@ -806,14 +832,13 @@ fn an_idle_bulk_connection_lives_as_long_as_its_session() {
         Arc::new(Scripted::default()),
         Arc::clone(&alive),
     );
-    let client = tls::client_config(Identity::generate("w").unwrap(), fingerprint).unwrap();
+    let client = tls::client(Identity::generate("w").unwrap(), fingerprint).unwrap();
     let link = session::connect(
-        addr,
-        client,
+        &addr.into(),
+        &Default::default(),
+        &client,
         WorkerId::new(),
-        "w",
         hello(7),
-        None,
         capacity(),
     )
     .unwrap();
@@ -902,13 +927,15 @@ impl Deployment {
         enrollment: Option<&Secret>,
         max: u16,
     ) -> Result<session::Link, Error> {
+        if let Some(secret) = enrollment {
+            sentinel_link::testing::enroll(&self.store, secret, worker, &identity).unwrap();
+        }
         session::connect(
-            self.controller.local_addr(),
-            tls::client_config(identity, self.controller.fingerprint()).unwrap(),
+            &self.controller.local_addr().into(),
+            &Default::default(),
+            &tls::client(identity, self.controller.fingerprint()).unwrap(),
             worker,
-            "w",
             hello(max),
-            enrollment,
             capacity(),
         )
     }
@@ -964,7 +991,11 @@ fn stalled_handshakes_are_cut_at_their_deadline_and_cannot_lock_workers_out() {
     let d = deployment();
     d.controller
         .set_admission_limits(2, Duration::from_millis(500));
-    let secret = d.enrollment();
+    let (worker, identity) = (WorkerId::new(), Identity::generate("w").unwrap());
+    let (cert, key) = (d._dir.path().join("w.crt"), d._dir.path().join("w.key"));
+    identity.save(&cert, &key).unwrap();
+    let load = || Identity::load(&cert, &key).unwrap();
+    sentinel_link::testing::enroll(&d.store, &d.enrollment(), worker, &identity).unwrap();
     let addr = d.controller.local_addr();
     let idle = TcpStream::connect(addr).unwrap();
     let mut drip = TcpStream::connect(addr).unwrap();
@@ -976,168 +1007,14 @@ fn stalled_handshakes_are_cut_at_their_deadline_and_cannot_lock_workers_out() {
         started.elapsed()
     });
     thread::sleep(Duration::from_millis(100));
-    assert!(
-        d.connect(
-            Identity::generate("w").unwrap(),
-            WorkerId::new(),
-            Some(&secret),
-            6
-        )
-        .is_err()
-    );
+    assert!(d.connect(load(), worker, None, 6).is_err());
     assert!(d.controller.stats().shed.load(Ordering::SeqCst) >= 1);
     let cut = dripping.join().unwrap();
     assert!(cut < Duration::from_secs(3), "drip survived {cut:?}");
     drop(idle);
     eventually("a worker admitted", Duration::from_secs(5), || {
-        d.connect(
-            Identity::generate("w").unwrap(),
-            WorkerId::new(),
-            Some(&secret),
-            6,
-        )
-        .is_ok()
+        d.connect(load(), worker, None, 6).is_ok()
     });
-}
-
-#[test]
-fn enrollment_guessing_is_rate_limited_and_never_touches_enrolled_workers() {
-    let d = deployment();
-    let (worker, identity) = (WorkerId::new(), Identity::generate("w").unwrap());
-    let (cert, key) = (d._dir.path().join("w.crt"), d._dir.path().join("w.key"));
-    identity.save(&cert, &key).unwrap();
-    let load = || Identity::load(&cert, &key).unwrap();
-    let secret = d.enrollment();
-    drop(d.connect(load(), worker, Some(&secret), 6).unwrap());
-
-    let mut wrong = 0;
-    let mut deferred = 0;
-    for _ in 0..12 {
-        let guess = Secret::generate();
-        match d
-            .connect(
-                Identity::generate("guesser").unwrap(),
-                WorkerId::new(),
-                Some(&guess),
-                6,
-            )
-            .unwrap_err()
-        {
-            Error::Rejected(Rejection::Enrollment) => wrong += 1,
-            Error::Rejected(Rejection::Unavailable) => deferred += 1,
-            other => panic!("unexpected {other}"),
-        }
-    }
-    assert!(
-        (1..=5).contains(&wrong),
-        "{wrong} guesses reached the writer"
-    );
-    assert_eq!(wrong + deferred, 12);
-    assert!(
-        d.controller
-            .stats()
-            .enrollment_limited
-            .load(Ordering::SeqCst)
-            >= 7
-    );
-    assert!(d.connect(load(), worker, None, 6).is_ok());
-}
-
-#[test]
-fn one_peer_burning_the_guess_budget_cannot_keep_a_real_enrollment_out() {
-    let d = deployment();
-    let secret = d.enrollment();
-    // Every peer here is loopback, as every peer behind a Tailcat helper is: they all share one budget.
-    let mut limited = 0;
-    for _ in 0..40 {
-        match d
-            .connect(
-                Identity::generate("guesser").unwrap(),
-                WorkerId::new(),
-                Some(&Secret::generate()),
-                6,
-            )
-            .unwrap_err()
-        {
-            Error::Rejected(Rejection::Unavailable) => limited += 1,
-            Error::Rejected(Rejection::Enrollment) => {}
-            other => panic!("unexpected {other}"),
-        }
-    }
-    assert!(limited >= 30, "{limited} guesses were deferred");
-    let enrolled = WorkerId::new();
-    let link = d
-        .connect(
-            Identity::generate("real").unwrap(),
-            enrolled,
-            Some(&secret),
-            6,
-        )
-        .expect("a valid secret is not held behind the guessing budget");
-    drop(link);
-
-    // The refusals that reached the writer left a bounded number of audit rows.
-    let (recorded, suppressed) = d.store.read(workers::refusal_counts).unwrap();
-    assert!(
-        (1..=workers::REFUSAL_ROWS_PER_PEER).contains(&recorded),
-        "{recorded} audit rows"
-    );
-    assert_eq!(suppressed, 0);
-}
-
-#[test]
-fn a_stranger_through_a_busy_tunnel_is_shed_at_the_hello_but_a_known_worker_is_not() {
-    let d = deployment();
-    let (worker, identity) = (WorkerId::new(), Identity::generate("w").unwrap());
-    let (cert, key) = (d._dir.path().join("w.crt"), d._dir.path().join("w.key"));
-    identity.save(&cert, &key).unwrap();
-    let load = || Identity::load(&cert, &key).unwrap();
-    let secret = d.enrollment();
-    drop(d.connect(load(), worker, Some(&secret), 6).unwrap());
-    let fresh = d.enrollment();
-
-    // Eight slots: six are the unreserved part. Six idle handshakes fill it, and the loopback address
-    // alone would still let the seventh in.
-    d.controller
-        .set_admission_limits(8, Duration::from_secs(20));
-    let idle: Vec<TcpStream> = (0..6)
-        .map(|_| TcpStream::connect(d.controller.local_addr()).unwrap())
-        .collect();
-    thread::sleep(Duration::from_millis(300));
-    let shed = d.controller.stats().shed.load(Ordering::SeqCst);
-
-    match d
-        .connect(
-            Identity::generate("stranger").unwrap(),
-            WorkerId::new(),
-            Some(&fresh),
-            6,
-        )
-        .unwrap_err()
-    {
-        Error::Rejected(Rejection::Unavailable) => {}
-        other => panic!("unexpected {other}"),
-    }
-    assert!(d.controller.stats().shed.load(Ordering::SeqCst) > shed);
-    assert!(
-        d.connect(load(), worker, None, 6).is_ok(),
-        "an authenticated worker still gets the reserve"
-    );
-
-    drop(idle);
-    eventually(
-        "the stranger enrolls once the pool drains",
-        Duration::from_secs(10),
-        || {
-            d.connect(
-                Identity::generate("stranger").unwrap(),
-                WorkerId::new(),
-                Some(&fresh),
-                6,
-            )
-            .is_ok()
-        },
-    );
 }
 
 #[test]
@@ -1155,14 +1032,13 @@ fn deferred_log_frames_are_acknowledged_only_after_a_sync() {
         Arc::clone(&handler),
         Arc::new(AtomicBool::new(true)),
     );
-    let client = tls::client_config(Identity::generate("w").unwrap(), fingerprint).unwrap();
+    let client = tls::client(Identity::generate("w").unwrap(), fingerprint).unwrap();
     let mut link = session::connect(
-        addr,
-        client,
+        &addr.into(),
+        &Default::default(),
+        &client,
         WorkerId::new(),
-        "w",
         hello(6),
-        None,
         capacity(),
     )
     .unwrap();
@@ -1221,14 +1097,13 @@ fn full_size_log_frames_share_their_syncs() {
         Arc::clone(&handler),
         Arc::new(AtomicBool::new(true)),
     );
-    let client = tls::client_config(Identity::generate("w").unwrap(), fingerprint).unwrap();
+    let client = tls::client(Identity::generate("w").unwrap(), fingerprint).unwrap();
     let mut link = session::connect(
-        addr,
-        client,
+        &addr.into(),
+        &Default::default(),
+        &client,
         WorkerId::new(),
-        "w",
         hello(6),
-        None,
         capacity(),
     )
     .unwrap();
@@ -1279,14 +1154,13 @@ fn a_failed_log_sync_closes_the_connection_without_an_acknowledgement() {
         Arc::clone(&handler),
         Arc::new(AtomicBool::new(true)),
     );
-    let client = tls::client_config(Identity::generate("w").unwrap(), fingerprint).unwrap();
+    let client = tls::client(Identity::generate("w").unwrap(), fingerprint).unwrap();
     let mut link = session::connect(
-        addr,
-        client,
+        &addr.into(),
+        &Default::default(),
+        &client,
         WorkerId::new(),
-        "w",
         hello(6),
-        None,
         capacity(),
     )
     .unwrap();

@@ -57,7 +57,7 @@ The primary target is **trigger-to-required-check p95 in at most half of Blacksm
    +-------------+ +-------------+
 ```
 
-The controller never executes jobs. Workers run as separate processes, receive only work they are authorized and equipped to run, and report logs and outcomes through durable, fenced attempts. The intended Q11/Q12 host model adds UI-generated worker-only Tailcat enrollment, controller-approved host CPU/RAM/storage ceilings and fastest-eligible placement with an explicit operator priority override; the enrollment API and the generated worker-only install script exist ([worker bootstrap](docs/worker-bootstrap.md)); the web page, controller-side Tailcat admission and their fleet verification are still open.
+The controller never executes jobs. Workers run as separate processes, receive only work they are authorized and equipped to run, and report logs and outcomes through durable, fenced attempts. A worker dials out to the controller over pinned mutual TLS, so it can sit behind any NAT; one pasted command makes a machine a worker, within the CPU, memory and disk limits the controller sets ([workers](docs/workers.md)).
 
 ## A pipeline looks like this
 
@@ -114,7 +114,7 @@ Then follow [operator first run](docs/development.md#operator-first-run) to crea
 | Multi-tenancy, authentication, OAuth and secrets | Implemented; authorization/admission rework open |
 | Logs, artifacts, caches, recovery and retention | Implemented; durability and cache rework open |
 | Web interface, CLI, MCP and GitHub Checks | Implemented; current verification open |
-| UI worker enrollment, host caps and host priority | Enrollment API, install script, authorized Tailcat node keys and authoritative ceilings/priority (API and CLI) built ([worker bootstrap](docs/worker-bootstrap.md)); web page, priority-aware placement and Q13 open |
+| Worker enrollment, host limits and priority | Implemented (install command, API, CLI); runs on real hosts open ([workers](docs/workers.md)) |
 | Same-hardware optimization and pilot measurements | Revision-4 records exist; B08 unmet |
 | 2× Blacksmith comparison | B11 blocked by benchmark access |
 | Firecracker microVMs for Linux jobs | Implemented; networking, snapshots and verification open |
@@ -128,7 +128,7 @@ Start with the task you want to accomplish:
 
 - **Run Sentinel:** [development setup](docs/development.md), [configuration](docs/configuration.md), [CLI reference](docs/cli.md), [onboarding](docs/onboarding.md), [deployment](docs/deployment.md), [support limits](docs/support-limits.md) and [building and verifying a release](docs/releasing.md) and [release qualification](docs/qualification.md); the [v0.1 release notes](docs/release-notes.md) are a draft.
 - **Write pipelines:** [schema](docs/pipeline-schema.md), [schedules](docs/schedules.md), [cache recipes](docs/recipes.md) and [examples](examples/).
-- **Understand the system:** [architecture and product plan](plan.md), [runtime foundations](docs/runtime-foundation.md), [storage](docs/storage.md), [executor](docs/executor.md) and [worker link](docs/worker-link.md).
+- **Understand the system:** [architecture and product plan](plan.md), [runtime foundations](docs/runtime-foundation.md), [storage](docs/storage.md), [executor](docs/executor.md) and [workers](docs/workers.md).
 - **Integrate:** [HTTP API](docs/api.md), [MCP](docs/mcp.md), [sources and intake](docs/intake.md) and [compatibility policy](docs/compatibility.md).
 - **Evaluate performance:** [benchmarking](docs/benchmarking.md), [benchmark contracts](docs/benchmark-contracts.md) and [performance research](docs/performance-research.md).
 

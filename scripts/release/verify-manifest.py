@@ -128,8 +128,6 @@ def verify(manifest_path, directory, pins_path):
             if pins.get(key) != sha:
                 fail(f"{label}: sha256 {sha} is not the pinned {key} {pins.get(key)!r}")
         package, inner = helper.get("package"), helper.get("path")
-        if package is None:
-            continue  # named, not bundled (Tailcat): the digest is what an installer checks
         found = by_package.get((package, "linux", arch))
         if found is None:
             fail(f"{label}: package {package}/{arch} is not among the verified artifacts")

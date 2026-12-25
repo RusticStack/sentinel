@@ -93,7 +93,7 @@ PY
 $S admin source --actor $ACTOR --data-dir $DATA bind --repo $REPOID --expected 0 < $R/bind.json || exit 1
 HOOK=$($S admin source --actor $ACTOR --data-dir $DATA hook-token --repo $REPOID | tr -d '\n')
 echo "hook token issued: ${HOOK:0:14}..."
-adm "worker enroll" --pool local > $WDATA/enrollment; chmod 600 $WDATA/enrollment
+(umask 077; adm "worker enroll" --pool local > $R/enrollment)
 
 step "start controller"
 cat > $R/server.toml <<C
@@ -105,20 +105,11 @@ C
 $S server --config $R/server.toml > $R/server.log 2>&1 &
 SP=$!; PIDS="$PIDS $SP"
 for i in $(seq 1 100); do grep -q link_listening $R/server.log && grep -q api_listening $R/server.log && break; sleep 0.2; done
-FP=$(sed -n 's/.*"event":"link_listening".*"fingerprint":"\([0-9a-f]*\)".*/\1/p' $R/server.log | head -1)
-echo "fingerprint=${FP:0:12}..."
 curl -sS -m 5 http://127.0.0.1:47080/api/v1/health; echo
 
 step "start worker"
-cat > $R/worker.toml <<C
-data_dir = "$WDATA"
-log_format = "json"
-controller = "127.0.0.1:47443"
-controller_fingerprint = "$FP"
-worker_name = "local-1"
-enrollment_file = "$WDATA/enrollment"
-C
-$W worker --config $R/worker.toml > $R/worker.log 2>&1 &
+$W worker enroll --controller-url http://127.0.0.1:47080 --name local-1 --config $R/worker.toml --data-dir $WDATA < $R/enrollment || exit 1
+$W worker --config $R/worker.toml --log-format json > $R/worker.log 2>&1 &
 WP=$!; PIDS="$PIDS $WP"
 for i in $(seq 1 100); do grep -q executor_ready $R/worker.log && break; sleep 0.2; done
 grep -o '"event":"[a-z_]*"' $R/worker.log | sort | uniq -c

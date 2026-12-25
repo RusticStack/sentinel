@@ -280,11 +280,11 @@ fn the_vertical_slice_survives_cancel_network_loss_and_controller_restart() {
     let link_thread = {
         let (executor, handle) = (executor.clone(), Arc::clone(&handle));
         let config = worker::Config {
-            controller: link_addr,
+            controller: link_addr.into(),
+            dialed: Default::default(),
             server: fingerprint,
             also_pinned: Vec::new(),
             worker: worker_id,
-            name: "builder-1".into(),
             hello: Hello {
                 protocol_min: ProtocolVersion(1),
                 protocol_max: ProtocolVersion(4),
@@ -301,19 +301,11 @@ fn the_vertical_slice_survives_cancel_network_loss_and_controller_restart() {
                 disk_bytes: 64 << 30,
                 ..sentinel_protocol::negotiate::Profile::default()
             },
-            transport: sentinel_link::session::TransportStats::default(),
             remote_cache: false,
         };
-        thread::spawn(move || {
-            worker::run(
-                config,
-                Identity::generate("worker").unwrap(),
-                Some(enrollment),
-                &executor,
-                &handle,
-                &|_| {},
-            )
-        })
+        let identity = Identity::generate("worker").unwrap();
+        sentinel_link::testing::enroll(&store, &enrollment, config.worker, &identity).unwrap();
+        thread::spawn(move || worker::run(config, identity, &executor, &handle, &|_| {}))
     };
     let connected = |controller: &Option<Controller>| {
         controller.as_ref().unwrap().connected() == vec![worker_id]

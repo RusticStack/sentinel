@@ -10,7 +10,7 @@
 # `build` runs `cargo build --locked --release` for each package from the
 # checkout it is in and writes, for <arch> in x86_64|aarch64:
 #
-#   sentinel-<version>-<arch>-linux-server.tar.gz       sentinel with the server role
+#   sentinel-<version>-<arch>-linux-server.tar.gz       sentinel with the server role, and in workers/ the worker packages it hands out
 #   sentinel-<version>-<arch>-linux-worker.tar.gz       sentinel with the worker role
 #   sentinel-<version>-<arch>-linux-cli.tar.gz          sentinel with default features
 #   sentinel-agent-<version>-<arch>-linux-musl.tar.gz   the static microVM guest agent
@@ -31,7 +31,8 @@
 # The Windows CLI is built by scripts/release/package.ps1 on a Windows host
 # (sentinel-<version>-x86_64-windows-cli.zip). Copy the archives of every host
 # into one directory and run `assemble` in the checkout of the release commit:
-# it rewrites SHA256SUMS and release-manifest.json over everything in there.
+# it puts the worker packages of both architectures into every server package and
+# rewrites SHA256SUMS and release-manifest.json over everything in there.
 #
 # The tarballs are deterministic for a given set of binaries (sorted entries,
 # the commit's timestamp, root ownership, `gzip -n`); the binaries themselves
@@ -82,10 +83,10 @@ version=$(sed -n '/^\[workspace.package\]/,/^\[/{s/^version *= *"\(.*\)"/\1/p}' 
 # Entries a package must contain, as paths relative to the archive's top directory.
 expected() {
   case "$1" in
-    server) echo "bin/sentinel BUILD-INFO LICENSE THIRD-PARTY-LICENSES.md examples/server.toml examples/sentinel-server.service examples/sentinel-web.service examples/server-container.toml examples/Containerfile.server examples/Containerfile.web examples/compose.server.yaml examples/sentinel.nginx.conf examples/Caddyfile examples/sentinel-server.container examples/sentinel-web.container examples/sentinel.network examples/sentinel-data.volume" ;;
+    server) echo "bin/sentinel BUILD-INFO LICENSE THIRD-PARTY-LICENSES.md examples/server.toml examples/sentinel-server.service examples/sentinel-web.service examples/server-container.toml examples/Containerfile.server examples/Containerfile.web examples/compose.server.yaml examples/sentinel.nginx.conf examples/Caddyfile examples/sentinel-server.container examples/sentinel-web.container examples/sentinel.network examples/sentinel-data.volume workers/SHA256SUMS workers/$(archive_name worker).tar.gz" ;;
     worker)
       echo "bin/sentinel BUILD-INFO LICENSE THIRD-PARTY-LICENSES.md examples/worker.toml examples/sentinel-worker.service examples/Containerfile.worker examples/compose.worker.yaml"
-      if [ $with_microvm = 1 ]; then echo "microvm/firecracker microvm/vmlinux microvm/vmlinux.config microvm/vmlinux.build microvm/sentinel-agent microvm/install.sh microvm/build-kernel.sh microvm/SOURCES.md microvm/SHA256SUMS microvm/licenses/firecracker-LICENSE microvm/licenses/firecracker-NOTICE microvm/licenses/firecracker-THIRD-PARTY"; fi
+      if [ $with_microvm = 1 ]; then echo "microvm/firecracker microvm/vmlinux microvm/vmlinux.config microvm/vmlinux.build microvm/sentinel-agent microvm/build-kernel.sh microvm/SOURCES.md microvm/SHA256SUMS microvm/licenses/firecracker-LICENSE microvm/licenses/firecracker-NOTICE microvm/licenses/firecracker-THIRD-PARTY"; fi
       ;;
     cli) echo "bin/sentinel BUILD-INFO LICENSE THIRD-PARTY-LICENSES.md" ;;
     agent) echo "bin/sentinel-agent BUILD-INFO LICENSE THIRD-PARTY-LICENSES.md" ;;
@@ -96,19 +97,17 @@ archive_name() {
   else echo "sentinel-$version-$arch-linux-$1"; fi
 }
 
-# helper <name> <version> <arch> <sha256> <license> <source> [<archive sha256> <package> <path in package>]:
-# one entry of the manifest's helpers array. A helper with a package is inside that package
-# (verify-manifest.py hashes it there); one without is only named, for an installer to download and check.
+# helper <name> <version> <arch> <sha256> <license> <source> <archive sha256 or ""> <package> <path in package>:
+# one entry of the manifest's helpers array, for an executable inside a package (verify-manifest.py hashes it there).
 helper_sep=
 helper() {
   printf '%s\n    {"name": "%s", "version": "%s", "arch": "%s", "sha256": "%s", "license": "%s", "source": "%s"' \
     "$helper_sep" "$1" "$2" "$3" "$4" "$5" "$6"
-  [ -z "${7:-}" ] || printf ', "archive_sha256": "%s"' "$7"
-  [ -z "${8:-}" ] || printf ', "package": "%s", "path": "%s"' "$8" "$9"
-  printf '}'
+  [ -z "$7" ] || printf ', "archive_sha256": "%s"' "$7"
+  printf ', "package": "%s", "path": "%s"}' "$8" "$9"
   helper_sep=,
 }
-# helpers_json: Tailcat is always named; Firecracker and the kernel only when the x86_64 worker in $out carries them.
+# helpers_json: Firecracker and the kernel, when the x86_64 worker in $out carries them.
 helpers_json() {
   local worker=$out/$(archive_name worker).tar.gz
   helper_sep=
@@ -120,15 +119,40 @@ helpers_json() {
       "https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-$KERNEL_VERSION.tar.xz" \
       "" worker microvm/vmlinux
   fi
-  helper tailcat "$TAILCAT_VERSION" x86_64 "$TAILCAT_X86_64_SHA256" BSD-3-Clause \
-    "https://github.com/tailscale/tailcat/releases/tag/$TAILCAT_VERSION" "$TAILCAT_X86_64_TGZ_SHA256"
-  helper tailcat "$TAILCAT_VERSION" aarch64 "$TAILCAT_AARCH64_SHA256" BSD-3-Clause \
-    "https://github.com/tailscale/tailcat/releases/tag/$TAILCAT_VERSION" "$TAILCAT_AARCH64_TGZ_SHA256"
 }
 
-# assemble: SHA256SUMS and release-manifest.json over every release archive in $out.
+# pack <directory> <name>: write $out/<name>.tar.gz from <directory>/<name>, the same bytes for the same files.
+pack() {
+  (cd "$1" && find "$2" -type d -exec chmod 0755 {} + \
+    && tar --sort=name --mtime="@$(git -C "$root" log -1 --format=%ct)" --owner=0 --group=0 --numeric-owner -cf - "$2" \
+      | gzip -n -9 >"$out/$2.tar.gz")
+}
+
+# embed_workers: put every Linux worker package in $out into every server package there. A controller installs its
+# workers from these files, so the two are always of one version.
+embed_workers() {
+  local work server name file
+  work=$(mktemp -d)
+  for server in "$out"/sentinel-"$version"-*-linux-server.tar.gz; do
+    [ -f "$server" ] || continue
+    name=$(basename "$server" .tar.gz)
+    tar -xzf "$server" -C "$work"
+    rm -rf "${work:?}/$name/workers"
+    mkdir "$work/$name/workers"
+    for file in "$out"/sentinel-"$version"-*-linux-worker.tar.gz; do
+      [ -f "$file" ] || die "$out has no worker package for the server package to hand out"
+      install -m 0644 "$file" "$work/$name/workers/"
+    done
+    (cd "$work/$name/workers" && sha256sum -- *.tar.gz >SHA256SUMS && chmod 0644 SHA256SUMS)
+    pack "$work" "$name"
+  done
+  rm -rf "$work"
+}
+
+# assemble: the workers in the server packages, then SHA256SUMS and release-manifest.json over every archive in $out.
 assemble() {
   [ -d "$out" ] || die "$out does not exist"
+  embed_workers
   local commit file base rest first=1 sha bytes kind os a
   commit=$(git -C "$root" rev-parse HEAD)
   (cd "$out" && ls -1 | grep -E '^sentinel(-agent)?-.*\.(tar\.gz|zip)$' | LC_ALL=C sort | xargs sha256sum -- >SHA256SUMS) \
@@ -213,7 +237,6 @@ stage_microvm() {
   install -m 0644 "$kernel.config" "$top/microvm/vmlinux.config"
   install -m 0644 "$kernel.build" "$top/microvm/vmlinux.build"
   install -m 0755 "$agent" "$top/microvm/sentinel-agent"
-  install -m 0755 scripts/release/microvm-install.sh "$top/microvm/install.sh"
   install -m 0755 bench/microvm/build-kernel.sh "$top/microvm/build-kernel.sh"
   install -m 0644 scripts/release/microvm-SOURCES.md "$top/microvm/SOURCES.md"
   for f in LICENSE NOTICE THIRD-PARTY; do
@@ -263,6 +286,10 @@ verify() {
       (cd "$top/microvm" && sha256sum --check --strict --quiet SHA256SUMS) \
         || { echo "error: $name.tar.gz: microvm/SHA256SUMS does not match its files" >&2; status=1; }
     fi
+    if [ $kind = server ]; then
+      (cd "$top/workers" && sha256sum --check --strict --quiet SHA256SUMS) \
+        || { echo "error: $name.tar.gz: workers/SHA256SUMS does not match its files" >&2; status=1; }
+    fi
     echo "ok  $name.tar.gz"
   done
   # Windows CLI archives from package.ps1: checked by content only; they cannot run here.
@@ -295,7 +322,6 @@ if [ $allow_dirty = 0 ] && [ -n "$(git status --porcelain --untracked-files=no)"
 fi
 dirty=false
 [ -n "$(git status --porcelain --untracked-files=no)" ] && dirty=true
-epoch=$(git log -1 --format=%ct)
 
 rm -rf "$out"
 mkdir -p "$out"
@@ -326,9 +352,7 @@ package() {
     echo "rustc: $(rustc --version)"
   } >"$top/BUILD-INFO"
   chmod 0644 "$top/BUILD-INFO"
-  (cd "$stage" && find "$name" -type d -exec chmod 0755 {} + \
-    && tar --sort=name --mtime="@$epoch" --owner=0 --group=0 --numeric-owner -cf - "$name" \
-      | gzip -n -9 >"$out/$name.tar.gz")
+  pack "$stage" "$name"
   echo "packaged $name.tar.gz"
 }
 

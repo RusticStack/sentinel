@@ -70,9 +70,7 @@ impl Capabilities {
     pub const CGROUP_PIDS: Capabilities = Capabilities(1 << 3);
     pub const CGROUP_IO: Capabilities = Capabilities(1 << 4);
     pub const REFLINK: Capabilities = Capabilities(1 << 5);
-    pub const TAILCAT: Capabilities = Capabilities(1 << 6);
     pub const NETWORK_NONE: Capabilities = Capabilities(1 << 7);
-    pub const HANDOFF_ANSWER: Capabilities = Capabilities(1 << 8);
     pub const SECRET_DELIVERY: Capabilities = Capabilities(1 << 9);
     /// `/dev/kvm` opened by the worker account and a throwaway VM created.
     pub const KVM: Capabilities = Capabilities(1 << 10);

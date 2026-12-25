@@ -64,7 +64,7 @@ What the controller asks of the pages that will bring them back: granting or inv
 
 #### Worker enrollment
 
-By command line: [worker enrollment](worker-enrollment.md).
+By command line: [workers](workers.md).
 
 ## Running it
 

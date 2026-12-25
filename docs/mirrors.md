@@ -97,7 +97,7 @@ reader's copy only ever sees a superset of the verified store.
 A workspace's `.git/objects` is always its own — never `clone --local`
 hardlinks, never an `alternates` pointer into shared storage — so a job
 that `chmod`s or rewrites its own `.git` cannot touch the mirror's bytes.
-It is built the cheapest measured way:
+It is built the cheapest way the file system and the store's size allow:
 
 - **Reflink** the whole store (`FICLONE`: shared extents, separate inode)
   where the data directory's filesystem supports it, probed once at worker
@@ -114,13 +114,7 @@ It is built the cheapest measured way:
 `tmp_*` files and `info/alternates` are never copied. After
 `checkout --detach <sha>`, `HEAD` is verified against the pin.
 
-Measured with `tests/mirror_cost.rs` (release, WSL2 ext4, 8 MiB tree,
-materialization plus the `syncfs` its write-back costs, median of 5): a
-262 MiB store took 337–725 ms and wrote 262 MiB into every job by byte copy,
-against 142–157 ms and 8.5 MiB with the fetch; a 76 MiB store took 493 ms
-against 145 ms. Below the threshold the copy is faster: 70–132 ms for 9–42 MiB
-stores, against 145–205 ms for the fetch. On a reflink XFS the 262 MiB store
-clones in 78.5 ms. Raw records: [`bench/b04-transfer-copies.jsonl`](../bench/b04-transfer-copies.jsonl). A materialization failure marks the mirror
+A materialization failure marks the mirror
 `suspect` only when the store itself is damaged (the health probe below
 fails): a deadline, a full workspace or a checkout error on a healthy store
 never forces a full refetch.

@@ -190,11 +190,11 @@ impl Live {
         let link = {
             let (executor, handle) = (Arc::clone(&executor), Arc::clone(&handle));
             let config = worker::Config {
-                controller: controller.local_addr(),
+                controller: controller.local_addr().into(),
+                dialed: Default::default(),
                 server: controller.fingerprint(),
                 also_pinned: Vec::new(),
                 worker: worker_id,
-                name: "builder-1".into(),
                 hello: Hello {
                     protocol_min: ProtocolVersion(1),
                     protocol_max: ProtocolVersion(protocol_max),
@@ -211,20 +211,11 @@ impl Live {
                     disk_bytes: 64 << 30,
                     ..sentinel_protocol::negotiate::Profile::default()
                 },
-                transport: sentinel_link::session::TransportStats::default(),
                 remote_cache: false,
             };
             let identity = Identity::generate("worker").unwrap();
-            thread::spawn(move || {
-                worker::run(
-                    config,
-                    identity,
-                    Some(enrollment),
-                    &*executor,
-                    &handle,
-                    &|_| {},
-                )
-            })
+            sentinel_link::testing::enroll(&store, &enrollment, config.worker, &identity).unwrap();
+            thread::spawn(move || worker::run(config, identity, &*executor, &handle, &|_| {}))
         };
         eventually("worker connected", Duration::from_secs(60), || {
             controller.connected() == vec![worker_id]

@@ -1,12 +1,12 @@
 # Pilot workloads
 
-Sentinel's CI contracts, benchmarks and parity checks use three open-source workload families: GitHub CLI (`cli/cli`) for Go, ripgrep (`BurntSushi/ripgrep`) for Rust and gson (`google/gson`) for Java/Maven. Maintainer-selected mirrors or forks supply the exact revisions and Sentinel pipeline files. Their repository names, namespaces, installation IDs and deployment details stay in private runner configuration; the source labels in public contracts and records are anonymized.
+Sentinel's benchmarks and parity checks use three open-source workload families: GitHub CLI (`cli/cli`) for Go, ripgrep (`BurntSushi/ripgrep`) for Rust and gson (`google/gson`) for Java/Maven. Maintainer-selected mirrors or forks supply the exact revisions and Sentinel pipeline files. Their repository names, namespaces, installation IDs and deployment details stay in private runner configuration; the source labels in public records are anonymized.
 
 The committed pipelines in [`examples/pilots/`](../examples/pilots/) describe the measured Linux lanes. They are workload definitions, not instructions to modify the upstream projects. Changes required for a pilot belong only in an operator-controlled mirror or fork.
 
 ## Workflow inventory
 
-The workflow inventory is the parity reference, not a list of engine features to build. Each benchmark contract pins the revision whose workflows were read.
+The workflow inventory is the parity reference, not a list of engine features to build. [`bench/pilots.json`](../bench/pilots.json) pins one revision of each project.
 
 ### cli (Go)
 
@@ -39,9 +39,7 @@ The workflow inventory is the parity reference, not a list of engine features to
 
 ### Confirming the inventory at the pinned commits
 
-The tables above name `go.yml`, `lint.yml` and `acceptance.yml` (cli), `ci.yml` (ripgrep) and `build.yml` (gson) from reading their files; every other workflow is listed from its file name only (`govulncheck.yml`, `codeql.yml`, `release.yml` and the release, triage, Android, API-compatibility, OSS-Fuzz and Scorecard families). [`bench/b06_inventory.py`](../bench/b06_inventory.py) confirms them: for each pilot it fetches the pinned commit of [`pilots-ci.json`](../bench/contracts/pilots-ci.json) from the operator mirror named by `SENTINEL_PILOT_CLI_URL`, `SENTINEL_PILOT_RIPGREP_URL` or `SENTINEL_PILOT_GSON_URL` (a blob-less shallow fetch; it never contacts the upstream address), and prints one JSON line with every file under `.github/workflows/`, its blob id, its `name:` and its job ids. The line carries no mirror URL or host. A missing variable, a mirror lacking the commit, or a failed fetch exits with status 1 and a reason; an empty inventory is never printed. Tests: [`bench/test_b06_inventory.py`](../bench/test_b06_inventory.py).
-
-Status (2026-10-28): **not yet confirmed.** The mirror URLs are private runner configuration and were not available to the session that wrote the script, so no inventory line has been produced. The operator runs the script where the variables are set, compares the file names and job ids with the tables above, corrects any row that differs, and commits the output (it holds no private data) as the inventory record.
+The tables above name `go.yml`, `lint.yml` and `acceptance.yml` (cli), `ci.yml` (ripgrep) and `build.yml` (gson) from reading their files; every other workflow is listed from its file name only (`govulncheck.yml`, `codeql.yml`, `release.yml` and the release, triage, Android, API-compatibility, OSS-Fuzz and Scorecard families). The tables are not yet confirmed against the pinned commits.
 
 ## Conversion contract
 
@@ -57,15 +55,15 @@ Status (2026-10-28): **not yet confirmed.** The mirror URLs are private runner c
 
 Unsupported requirements remain external in the parity matrix rather than being emulated. Pilot needs must be met through images, commands and general contracts, never pilot-specific engine behavior.
 
-## Check contracts and benchmarks
+## Lanes and gates
 
-[`bench/contracts/pilots-ci.json`](../bench/contracts/pilots-ci.json) fixes one Linux lane per workload: cli's Ubuntu `build` row, ripgrep's stable `test` row and gson's JDK 17, 21 and 25 `build` rows. It also pins image digests, resource allocation, source revisions, freshness rules and the `cold`, `warm` and `small-edit` procedures. The harness is [`bench/p14-pilot.sh`](../bench/p14-pilot.sh).
+[`bench/pilots.json`](../bench/pilots.json) fixes one Linux lane per workload: cli's Ubuntu `build` row, ripgrep's stable `test` row and gson's JDK 17, 21 and 25 `build` rows. It pins the revision, the pipeline, the CPU and memory allocation and the small edit of each lane, and it holds the thresholds of the release gates.
 
-The public contract is an anonymized publication snapshot. Its source URLs and host labels are not live runner configuration, and sanitizing its bytes means its digest is not the digest recorded by historical samples. To reproduce a lane, create a private contract with equivalent inputs and the actual mirror URLs and host configuration; do not compare its records with a different contract revision or digest. The harness reads `SENTINEL_PILOT_CLI_URL`, `SENTINEL_PILOT_RIPGREP_URL` and `SENTINEL_PILOT_GSON_URL`; the GitHub baseline collector reads the corresponding `SENTINEL_PILOT_*_REPO` values as `owner/repository`.
+[`bench/pilot.py`](../bench/pilot.py) runs a lane through Sentinel under the `cold`, `warm` or `small-edit` condition, and [`bench/github.py`](../bench/github.py) runs the same lane on a self-hosted GitHub Actions runner on the same host. Both take a fork you control that has the lane's commit. How to run them, the gates and the results are in [performance](performance.md).
 
 Every required test runs on every sample. The cli lane sets `GOFLAGS=-count=1`; Cargo and Maven tests always execute. A sample counts only when every declared job passes. Cold samples include network dependency downloads and must be interpreted with that condition.
 
-The ≥300-second same-hardware B08 baseline target remains a target, not an assumed result. Revision-4 records have no qualifying lane, so B08 is unmet; do not change the workload to fit it. B11 separately requires trigger-to-required-check p95 at most half of actual Blacksmith's p95 under its [paired contract](benchmark-contracts.md#b11-the-2-blacksmith-gate). GitHub self-hosted baselines and shadow observations are not Blacksmith evidence.
+Blacksmith is a published comparison, never a gate. GitHub self-hosted baselines and shadow observations are not Blacksmith evidence.
 
 ## Performance and parity gates
 

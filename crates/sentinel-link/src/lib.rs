@@ -1,5 +1,11 @@
-//! There is no certificate authority: each side pins the other's certificate fingerprint.
+//! The link between a worker and its controller.
+//!
+//! A worker needs no inbound port: it dials one TCP port of the controller ([`address`]) and both ends prove
+//! themselves by certificate fingerprint, without a certificate authority ([`tls`]). One connection carries
+//! control messages and a second one bulk data ([`session`]); [`worker::run`] keeps them up. An identity gets on
+//! the controller's list by redeeming an enrollment over HTTPS, never over this link.
 
+pub mod address;
 #[cfg(feature = "controller")]
 mod admission;
 #[cfg(feature = "controller")]
@@ -8,7 +14,8 @@ pub mod identity;
 #[cfg(feature = "controller")]
 pub mod runner;
 pub mod session;
-pub mod tailcat;
+#[cfg(feature = "testing")]
+pub mod testing;
 pub mod tls;
 pub mod worker;
 
@@ -20,8 +27,10 @@ pub enum Error {
     Tls(String),
     Protocol(&'static str),
     Lost,
-    /// A deliberate peer `close_notify`, not a failure: the worker reconnects on its shortest back-off.
-    Closed,
+    /// The peer closed the connection before it said anything.
+    NoAnswer,
+    /// The peer answered with a certificate other than the pinned one.
+    WrongController,
     Rejected(session::Rejection),
     Internal(&'static str),
     /// The process's open-files limit cannot hold the minimum number of worker sessions.
@@ -36,7 +45,12 @@ impl fmt::Display for Error {
             Self::Tls(what) => write!(f, "tls: {what}"),
             Self::Protocol(what) => write!(f, "protocol violation: {what}"),
             Self::Lost => f.write_str("peer stopped answering"),
-            Self::Closed => f.write_str("peer closed the session"),
+            Self::NoAnswer => f.write_str(
+                "the peer closed the connection without an answer: it is not the pinned controller, or it is overloaded",
+            ),
+            Self::WrongController => {
+                f.write_str("the peer answered, but it is not the pinned controller")
+            }
             Self::Rejected(why) => write!(f, "rejected ({why:?}): {}", why.reason()),
             Self::Internal(what) => write!(f, "controller: {what}"),
             Self::Descriptors(what) => write!(f, "descriptor limit: {what}"),

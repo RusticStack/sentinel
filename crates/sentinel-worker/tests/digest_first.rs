@@ -359,11 +359,11 @@ impl Fixture {
         });
         let handle = Arc::new(Handle::new());
         let config = worker::Config {
-            controller: controller.local_addr(),
+            controller: controller.local_addr().into(),
+            dialed: Default::default(),
             server: controller.fingerprint(),
             also_pinned: Vec::new(),
             worker: worker_id,
-            name: "builder-1".into(),
             hello: Hello {
                 protocol_min: ProtocolVersion(1),
                 protocol_max: ProtocolVersion(protocol_max),
@@ -379,20 +379,12 @@ impl Fixture {
                 disk_bytes: 64 << 30,
                 ..sentinel_protocol::negotiate::Profile::default()
             },
-            transport: session::TransportStats::default(),
             remote_cache: false,
         };
         let executor = Arc::clone(&publisher);
-        thread::spawn(move || {
-            worker::run(
-                config,
-                Identity::generate("worker").unwrap(),
-                Some(enrollment),
-                &*executor,
-                &handle,
-                &|_| {},
-            )
-        });
+        let identity = Identity::generate("worker").unwrap();
+        sentinel_link::testing::enroll(&store, &enrollment, config.worker, &identity).unwrap();
+        thread::spawn(move || worker::run(config, identity, &*executor, &handle, &|_| {}));
         Fixture {
             _dir: dir,
             store,

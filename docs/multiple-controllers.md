@@ -34,7 +34,7 @@ What would have to change:
 Failure modes:
 
 - **A slow leader, not a dead one.** If renewal pauses past the deadline the standby takes over while the first process still believes it leads. The fence on the write is the only thing that saves this; without it both would place. With it, the old leader's writes fail and it exits, which is the correct outcome and a visible one.
-- **Placement under a stale view.** During the handover an attempt may be expired while its worker is still running it. Today's rule already covers the consequence: the worker's renewal is refused and the attempt ends `infra_failed`, and a worker with a stale attempt is told to stop ([worker link](worker-link.md)). It is a lost job, not a corrupt one, and that is the trade a failover makes.
+- **Placement under a stale view.** During the handover an attempt may be expired while its worker is still running it. Today's rule already covers the consequence: the worker's renewal is refused and the attempt ends `infra_failed`, and a worker with a stale attempt is told to stop ([workers](workers.md)). It is a lost job, not a corrupt one, and that is the trade a failover makes.
 - **A split backup directory.** Two hosts appending to one backup target is the failure `backup`'s lock exists to prevent; the lease must be the same authority.
 - **It is still not HA of the data.** The database is a single file on one host; "failover" here means minutes, not seconds, and RPO is whatever the newest backup is (the measured objective is one hour, [backup](backup.md#recovery-objectives)).
 

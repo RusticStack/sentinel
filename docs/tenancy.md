@@ -41,7 +41,7 @@ A namespace name is first come, first served, so a self-service organization cou
 
 Worker pools are capacity, and capacity is the platform's to allocate. A pool is either **dedicated** to one tenant — no grant needed, and the database refuses to grant it to anybody else — or **shared**, platform-managed, admitting only tenants with an explicit grant. Approval of one tenant never makes its code trusted on another's machines: ownership and the grants table are the only two ways in.
 
-`tenancy::require_pool_access` is one statement — tenant active, pool active, and owner-or-granted — and the scheduler asks it per placement. A suspended tenant loses even its own dedicated pool. Withdrawing a grant stops new placement at once; work already leased on the pool's workers finishes or is canceled by its own tenant's policy. Worker enrollment into a pool is in [worker link](worker-link.md).
+`tenancy::require_pool_access` is one statement — tenant active, pool active, and owner-or-granted — and the scheduler asks it per placement. A suspended tenant loses even its own dedicated pool. Withdrawing a grant stops new placement at once; work already leased on the pool's workers finishes or is canceled by its own tenant's policy. Worker enrollment into a pool is in [workers](workers.md).
 
 ```sh
 sentinel admin pool create  --data-dir <PATH> --name shared-linux

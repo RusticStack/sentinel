@@ -20,4 +20,4 @@ Written offer: for at least three years after a release, anyone who received `vm
 
 ## Checking the files
 
-`SHA256SUMS` lists the files that `install.sh` installs. The release manifest (`release-manifest.json`) carries the same digests under `helpers`; `scripts/release/verify-manifest.py` checks them.
+`SHA256SUMS` lists the files a microVM needs and the kernel's configuration. The release manifest (`release-manifest.json`) carries the same digests under `helpers`; `scripts/release/verify-manifest.py` checks them.

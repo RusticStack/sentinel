@@ -270,11 +270,11 @@ fn a_job_runs_in_a_rootless_container_and_its_verdict_reaches_the_controller() {
     let link_thread = {
         let (executor, handle) = (executor.clone(), Arc::clone(&handle));
         let config = worker::Config {
-            controller: controller.local_addr(),
+            controller: controller.local_addr().into(),
+            dialed: Default::default(),
             server: controller.fingerprint(),
             also_pinned: Vec::new(),
             worker: worker_id,
-            name: "builder-1".into(),
             hello: Hello {
                 protocol_min: ProtocolVersion(1),
                 protocol_max: ProtocolVersion(10),
@@ -292,21 +292,12 @@ fn a_job_runs_in_a_rootless_container_and_its_verdict_reaches_the_controller() {
                 disk_bytes: 64 << 30,
                 ..sentinel_protocol::negotiate::Profile::default()
             },
-            transport: sentinel_link::session::TransportStats::default(),
             remote_cache: false,
         };
         let identity = Identity::generate("worker").unwrap();
         identity.save(&worker_cert, &worker_key).unwrap();
-        thread::spawn(move || {
-            worker::run(
-                config,
-                identity,
-                Some(enrollment),
-                &executor,
-                &handle,
-                &|_| {},
-            )
-        })
+        sentinel_link::testing::enroll(&store, &enrollment, config.worker, &identity).unwrap();
+        thread::spawn(move || worker::run(config, identity, &executor, &handle, &|_| {}))
     };
     eventually("worker connected", || {
         controller.connected() == vec![worker_id]
@@ -922,11 +913,11 @@ jobs:
     let link2 = {
         let (executor, handle) = (executor2.clone(), Arc::clone(&handle2));
         let config = worker::Config {
-            controller: controller.local_addr(),
+            controller: controller.local_addr().into(),
+            dialed: Default::default(),
             server: controller.fingerprint(),
             also_pinned: Vec::new(),
             worker: worker_id,
-            name: "builder-1".into(),
             hello: Hello {
                 protocol_min: ProtocolVersion(1),
                 protocol_max: ProtocolVersion(3),
@@ -942,11 +933,10 @@ jobs:
                 disk_bytes: 64 << 30,
                 ..sentinel_protocol::negotiate::Profile::default()
             },
-            transport: sentinel_link::session::TransportStats::default(),
             remote_cache: false,
         };
         let identity = Identity::load(&worker_cert, &worker_key).unwrap();
-        thread::spawn(move || worker::run(config, identity, None, &executor, &handle, &|_| {}))
+        thread::spawn(move || worker::run(config, identity, &executor, &handle, &|_| {}))
     };
     eventually("orphan reconciled", || {
         state(orphan).state == JobState::Terminal(Outcome::InfraFailed)

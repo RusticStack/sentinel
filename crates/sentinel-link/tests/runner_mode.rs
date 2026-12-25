@@ -849,11 +849,11 @@ impl Machine {
         let wire = Wire::to(d.controller.local_addr());
         let handle = Arc::new(worker::Handle::new());
         let config = worker::Config {
-            controller: wire.addr,
+            controller: wire.addr.into(),
+            dialed: Default::default(),
             server: d.controller.fingerprint(),
             also_pinned: Vec::new(),
             worker: id,
-            name: "builder".into(),
             hello: Hello {
                 protocol_min: ProtocolVersion(1),
                 protocol_max: SUPPORTED_MAX,
@@ -869,26 +869,20 @@ impl Machine {
                 labels: labels.iter().map(|l| (*l).to_owned()).collect(),
                 ..Profile::default()
             },
-            transport: Default::default(),
             remote_cache: false,
         };
+        let identity = Identity::generate("builder").unwrap();
+        sentinel_link::testing::enroll(&d.store, &enrollment, id, &identity).unwrap();
         let connected = Arc::new(Mutex::new(0));
         let thread = thread::spawn({
             let (grip, seen) = (Arc::clone(&handle), Arc::clone(&connected));
             let executor = Arc::clone(&runners);
             move || {
-                worker::run(
-                    config,
-                    Identity::generate("builder").unwrap(),
-                    Some(enrollment),
-                    &*executor,
-                    &grip,
-                    &|event| {
-                        if format!("{event:?}").starts_with("Connected") {
-                            *seen.lock().unwrap() += 1;
-                        }
-                    },
-                )
+                worker::run(config, identity, &*executor, &grip, &|event| {
+                    if format!("{event:?}").starts_with("Connected") {
+                        *seen.lock().unwrap() += 1;
+                    }
+                })
             }
         });
         let machine = Machine {
@@ -1274,8 +1268,14 @@ fn a_github_that_does_not_answer_holds_up_neither_dispatch_nor_a_runner() {
     d.github.model().delay = Duration::from_secs(8);
     d.queued(2);
     thread::sleep(Duration::from_secs(2));
-    // Ending a revoked worker's session is the dispatcher's work.
+    // Ending a revoked worker's session is the dispatcher's work, unless the worker still dials: the handshake would
+    // tell it first.
+    let bulk = &d.controller.stats().bulk_attached;
+    let before = bulk.load(Ordering::Relaxed);
     let other = Machine::start(&d, &["egress"]);
+    eventually("its second connection", || {
+        bulk.load(Ordering::Relaxed) > before
+    });
     let (id, revoked) = (other.id, &d.controller.stats().revoked_sessions);
     d.store
         .writer()

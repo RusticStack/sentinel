@@ -23,13 +23,12 @@ Root prepares the host once beforehand, outside this script: [`bench/hosts/align
 | | `licenses` | `scripts/release/check-inventory.sh`: the dependency policy, and whether `THIRD-PARTY-LICENSES.md` is current |
 | | `test-linux`, `test-cli` | the two full suites |
 | `reference-host` | `podman` | the rootless-Podman worker suites with `SENTINEL_PODMAN_TESTS=1`: `podman`, `end_to_end`, `images`, `executor_faults`, `prefetch`, `slice`, `secret_isolation`, `recovery` |
-| | `bootstrap` | the ignored `worker_bootstrap_script` tests |
 | | `git-fixtures` | `scripts/git-fixtures/run.sh exercise` over the whole fixture matrix, then the `git_fixtures` binary |
 | | `web` | `pnpm -C web install`, `typecheck`, `build`, `test:unit` |
 | | `browser` | the browser suite, `--browser-runs` times in a row (default 5) |
 | | `pending-suites` | email identity and `sentinel-mail`, first-run setup, account security, GitHub linking, the setup token |
 | | `power-cut` | `power_cut_on_dm_flakey`, only with `--power-loss` and as root (dm-flakey on a loop device). Root and rootless Podman cannot share a run, so the root run is `--power-loss --only power-cut`, and the unprivileged run passes its `wave1.json` as `--power-record`: the stage then passes only when that record is from this host and commit, clean, with `power-cut` passed |
-| | `bench` | `SMOKE_COMPILE=1 bench/smoke.sh` |
+| | `bench` | `python3 -m unittest discover -s bench -p 'test_*.py'` |
 | | `doc-links` | `scripts/check-doc-links.sh` |
 | `arm64-host` | `test-worker` | `cargo test-worker` |
 | | `podman` | the same rootless-Podman worker suites |
@@ -59,6 +58,6 @@ A usage error or a refused path exits 2 before anything runs.
 The record's `not_automated` list repeats these, so a `PASS` never implies them:
 
 - V02: building the container and web images, `podman compose --profile web up`, `podman healthcheck run`, `SIGTERM`, the Quadlet dry run and the web image's licence-inventory decision.
-- `web/bench/web-bench.mjs` against a live `sentinel-web`, and refreshing the generic Git timings on the fixtures.
+- Refreshing the generic Git timings on the fixtures.
 - The checks behind owner prerequisites (RW05's `members:read`, Forgejo over SSH and GitLab over HTTPS).
 - Fixing a failure at its cause and ticking a `Closes` entry: those stay with whoever reads the record.

@@ -1,3 +1,11 @@
+//! The controller's end: the listener, the live sessions, and the loop that places work on them.
+//!
+//! Every accepted connection passes, in this order, a limit per address, the knock and the
+//! certificate check of [`crate::tls`], and the hello. Nothing is written to a peer that fails the first two.
+//!
+//! The dispatcher wakes for new work, free capacity and cancels, and every [`RECONCILE_INTERVAL`] regardless. That pass
+//! also closes the sessions of workers that were revoked, by whatever process, and settles what they held.
+
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     net::{IpAddr, SocketAddr, TcpListener, TcpStream},
@@ -9,7 +17,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use sentinel_auth::secret::{Digest, Secret};
+use sentinel_auth::secret::Digest;
 use sentinel_cache::remote::{Need, Upload};
 use sentinel_core::{
     AttemptId, Event, Fence, JobId, PoolId, RepoId, RunId, RunnerLeaseId, TenantId, UnixMillis,
@@ -18,8 +26,8 @@ use sentinel_core::{
 use sentinel_protocol::limits::{MAX_ARTIFACT_BYTES, MAX_ARTIFACT_ENTRIES};
 use sentinel_protocol::logs::Frame;
 use sentinel_protocol::negotiate::{
-    CANCEL_PUSH_MIN, Capabilities, Hello, MAX_CANCEL_PUSH, MAX_PREFETCH_IMAGES, PREFETCH_MIN,
-    PROFILE_MIN, Profile,
+    CANCEL_PUSH_MIN, Hello, MAX_CANCEL_PUSH, MAX_PREFETCH_IMAGES, PREFETCH_MIN, PROFILE_MIN,
+    Profile,
 };
 use sentinel_store::{
     Store, artifacts, classes, dispatch, locks,
@@ -31,14 +39,13 @@ use sentinel_store::{
 };
 
 use crate::{
-    Error, Result, admission,
+    Error, Result, address, admission,
     identity::Identity,
     session::{
         self, Accepted, Admission, Admitted, ArtifactCode, ArtifactReply, Beat, BulkSession,
         Capacity, JobContext, LogVerdict, Offer, Rejection, Sender, SessionHandler, TransportStats,
     },
-    tailcat::{NodeKey, Server, canonical},
-    tls,
+    tls::{self, Membership, Roster},
 };
 
 pub const RECONCILE_INTERVAL: Duration = Duration::from_secs(2);
@@ -150,7 +157,6 @@ pub struct Stats {
     pub remote_cache_freed: AtomicU64,
     pub remote_cache_bytes: AtomicU64,
     pub shed: AtomicU64,
-    pub enrollment_limited: AtomicU64,
     pub handed_back: AtomicU64,
     pub placement_errors: AtomicU64,
     pub sweep_errors: AtomicU64,
@@ -348,7 +354,6 @@ fn shield_stop(stop: &mut Vec<AttemptId>, waiting: &HashSet<AttemptId>) {
 struct Peer {
     sender: Sender,
     addr: SocketAddr,
-    answers_handoff: bool,
     pool: PoolId,
     generation: u64,
     cpu_millis: i64,
@@ -635,7 +640,7 @@ struct Inner {
     snapshot_resume: Mutex<Option<(i64, [u8; 16])>>,
     maintenance: (Mutex<bool>, Condvar),
     remote_cache: Mutex<Option<std::path::PathBuf>>,
-    config: Arc<rustls::ServerConfig>,
+    tls: tls::Server,
     fleet: Mutex<HashMap<WorkerId, Arc<Peer>>>,
     generation: AtomicU64,
     wake: (Mutex<bool>, Condvar),
@@ -643,9 +648,6 @@ struct Inner {
     sessions: AtomicUsize,
     session_cap: usize,
     pending: admission::Pending,
-    enrollments: admission::Enrollments,
-    arrivals: Mutex<Vec<(SocketAddr, Arc<session::Arrival>)>>,
-    arrived: AtomicU64,
     max_pending: AtomicUsize,
     handshake_ms: AtomicU64,
     stats: Stats,
@@ -1003,17 +1005,6 @@ impl Inner {
         }
     }
 
-    fn leave(&self, arrival: Option<&Arc<session::Arrival>>) {
-        let Some(arrival) = arrival else {
-            return;
-        };
-        arrival.leave();
-        let mut arrivals = self.arrivals.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(index) = arrivals.iter().position(|(_, a)| Arc::ptr_eq(a, arrival)) {
-            arrivals.swap_remove(index);
-        }
-    }
-
     fn unregister(&self, worker: WorkerId, generation: u64) {
         let mut fleet = self.fleet.lock().unwrap_or_else(|p| p.into_inner());
         if fleet
@@ -1026,27 +1017,8 @@ impl Inner {
 
     fn serve(self: &Arc<Self>, socket: TcpStream, addr: SocketAddr) {
         let deadline = Duration::from_millis(self.handshake_ms.load(Ordering::Relaxed));
-        let addr = canonical(addr);
-        let arrival = addr.ip().is_loopback().then(|| {
-            let arrival = Arc::new(session::Arrival::default());
-            self.arrivals
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .push((addr, Arc::clone(&arrival)));
-            self.arrived.fetch_add(1, Ordering::AcqRel);
-            arrival
-        });
-        let outcome = match &arrival {
-            Some(arrival) => session::accept_arriving(
-                socket,
-                Arc::clone(&self.config),
-                &**self,
-                deadline,
-                arrival,
-                HANDOFF_BOUND,
-            ),
-            None => session::accept_within(socket, Arc::clone(&self.config), &**self, deadline),
-        };
+        let addr = SocketAddr::new(address::canonical(addr.ip()), addr.port());
+        let outcome = session::accept_within(socket, &self.tls, &**self, deadline);
         self.pending.leave(addr.ip());
         let mut session = match outcome {
             Ok(Accepted::Control(session)) => {
@@ -1055,17 +1027,14 @@ impl Inner {
             }
             Ok(Accepted::Bulk(bulk)) => {
                 self.vouch(addr.ip());
-                self.leave(arrival.as_ref());
                 self.serve_bulk(bulk);
                 return;
             }
-            Err(Error::Closed) if arrival.as_ref().is_some_and(|a| a.answered().is_some()) => {
-                self.leave(arrival.as_ref());
-                return;
-            }
-            Err(_) => {
-                self.leave(arrival.as_ref());
+            Err(error) => {
                 self.stats.rejected.fetch_add(1, Ordering::Relaxed);
+                if matches!(error, Error::Rejected(Rejection::Revoked)) {
+                    self.stats.revoked_refused.fetch_add(1, Ordering::Relaxed);
+                }
                 return;
             }
         };
@@ -1076,11 +1045,6 @@ impl Inner {
         let peer = Arc::new(Peer {
             sender: session.sender(),
             addr,
-            answers_handoff: session
-                .admitted
-                .negotiated
-                .capabilities
-                .contains(Capabilities::HANDOFF_ANSWER),
             pool,
             generation,
             cpu_millis: i64::try_from(capacity.cpu_millis).unwrap_or(i64::MAX),
@@ -1100,7 +1064,6 @@ impl Inner {
             prefetch_sent: Mutex::new(None),
         });
         self.register(worker, Arc::clone(&peer));
-        self.leave(arrival.as_ref());
         self.wake();
         let _ = session.serve(&**self);
         self.unregister(worker, generation);
@@ -2486,28 +2449,30 @@ impl Inner {
     }
 }
 
+/// Worker certificates are judged against the store itself: a redemption or a revocation counts from the moment
+/// its transaction commits, for one indexed read per handshake of a peer that knocked.
+struct Enrolled(Arc<Store>);
+
+impl Roster for Enrolled {
+    fn membership(&self, fingerprint: &Digest) -> Option<Membership> {
+        let revoked = self
+            .0
+            .read(|c| workers::certificate_revoked(c, fingerprint))
+            .ok()?;
+        Some(match revoked {
+            Some(false) => Membership::Enrolled,
+            Some(true) => Membership::Revoked,
+            None => Membership::Unknown,
+        })
+    }
+}
+
 impl Admission for Inner {
     fn admit(
         &self,
         fingerprint: &Digest,
         worker: WorkerId,
-        name: &str,
         hello: &Hello,
-        enrollment: Option<&Secret>,
-        capacity: Capacity,
-    ) -> std::result::Result<Admitted, Rejection> {
-        self.admit_from(None, fingerprint, worker, name, hello, enrollment, capacity)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn admit_from(
-        &self,
-        source: Option<IpAddr>,
-        fingerprint: &Digest,
-        worker: WorkerId,
-        name: &str,
-        hello: &Hello,
-        enrollment: Option<&Secret>,
         capacity: Capacity,
     ) -> std::result::Result<Admitted, Rejection> {
         let negotiated = sentinel_protocol::negotiate::negotiate(hello).map_err(Rejection::from)?;
@@ -2517,135 +2482,50 @@ impl Admission for Inner {
             memory_bytes: i64::try_from(capacity.memory_bytes).map_err(|_| Rejection::Capacity)?,
             disk_bytes: 0,
         };
-        match self.store.read(|c| workers::authenticate(c, fingerprint)) {
-            Ok(known) => {
-                // A certificate belongs to one worker. A hello that carries it under another worker
-                // identifier is a copy of the identity (or a confused host), not a reconnect.
-                if known.id != worker || known.negotiated.arch != negotiated.arch {
-                    return Err(Rejection::Identity);
-                }
-                let id = known.id;
-                let renegotiated = (known.negotiated != negotiated).then_some(negotiated);
-                let immediate = (!deferred).then_some(capacity);
-                let software = workers::software_label(&hello.software)
-                    .filter(|s| known.software.as_deref() != Some(s.as_str()));
-                if renegotiated.is_some() || immediate.is_some() || software.is_some() {
-                    self.write(move |tx| {
-                        if let Some(negotiated) = renegotiated {
-                            workers::renegotiate(tx, id, negotiated)?;
-                        }
-                        if let Some(capacity) = immediate {
-                            dispatch::report_capacity(tx, id, capacity)?;
-                        }
-                        if let Some(software) = &software {
-                            workers::record_software(tx, id, software)?;
-                        }
-                        Ok(())
-                    })
-                    .map_err(|_| Rejection::Unavailable)?;
-                }
-                return Ok(Admitted {
-                    worker: known.id,
-                    pool: known.pool,
-                    negotiated,
-                });
-            }
+        let known = match self.store.read(|c| workers::authenticate(c, fingerprint)) {
+            Ok(known) => known,
+            // The handshake found this certificate enrolled: it was revoked since, or its pool is not active.
             Err(sentinel_store::Error::NotFound) => {
-                // A revoked identity is told so, with or without a new enrollment: a fresh secret
-                // never revives a certificate the controller has revoked.
-                match self
-                    .store
-                    .read(|c| workers::revoked_fingerprint(c, fingerprint))
-                {
-                    Ok(false) => {}
-                    Ok(true) => {
-                        self.stats.revoked_refused.fetch_add(1, Ordering::Relaxed);
-                        return Err(Rejection::Revoked);
-                    }
-                    Err(_) => return Err(Rejection::Unavailable),
-                }
+                return Err(
+                    match Enrolled(Arc::clone(&self.store)).membership(fingerprint) {
+                        Some(Membership::Revoked) => Rejection::Revoked,
+                        Some(Membership::Unknown) => Rejection::NotEnrolled,
+                        Some(Membership::Enrolled) | None => Rejection::Unavailable,
+                    },
+                );
             }
             Err(_) => return Err(Rejection::Unavailable),
-        }
-        // Behind a Tailcat helper every peer is loopback, so the address cannot say who is asking; the
-        // identity can, and an unknown one does not get the reserved part of the pool.
-        if source.is_some_and(admission::is_loopback)
-            && !self
-                .pending
-                .stranger_room(self.max_pending.load(Ordering::Relaxed))
-        {
-            self.stats.shed.fetch_add(1, Ordering::Relaxed);
-            return Err(Rejection::Unavailable);
-        }
-        let Some(secret) = enrollment else {
-            return Err(Rejection::NotEnrolled);
         };
-        let (secret, fingerprint, name) = (
-            Secret::parse(&{
-                let mut t = String::new();
-                secret.expose(&mut t);
-                t
-            })
-            .ok_or(Rejection::Enrollment)?,
-            *fingerprint,
-            name.to_owned(),
-        );
-        // A secret that would redeem is never charged to the guessing budget, so a peer that burns the
-        // budget (or the audit allowance) cannot keep the real machine from enrolling.
-        let redeemable = self
-            .store
-            .read(|c| workers::redeemable(c, &secret, UnixMillis::now()))
-            .map_err(|_| Rejection::Unavailable)?;
-        if !redeemable
-            && let Some(source) = source
-            && !self.enrollments.allow(source, Instant::now())
-        {
-            self.stats
-                .enrollment_limited
-                .fetch_add(1, Ordering::Relaxed);
-            return Err(Rejection::Unavailable);
+        // A certificate belongs to one worker. A hello that carries it under another worker identifier is a
+        // copy of the identity (or a confused host), not a reconnect.
+        if known.id != worker || known.negotiated.arch != negotiated.arch {
+            return Err(Rejection::Identity);
         }
-        let peer = source.map_or(workers::UNATTRIBUTED, admission::peer_key);
-        let immediate_capacity = (!deferred).then_some(capacity);
-        let enrolled_software = workers::software_label(&hello.software);
-        self.store
-            .writer()
-            .write(move |tx| {
-                let Some(enrolled) = workers::redeem_authorized_from(
-                    tx,
-                    &secret,
-                    workers::Presentation {
-                        worker,
-                        fingerprint,
-                        name: &name,
-                        negotiated,
-                    },
-                    UnixMillis::now(),
-                    peer,
-                )?
-                else {
-                    return Ok(None);
-                };
-                if let Some(capacity) = immediate_capacity {
-                    dispatch::report_capacity(tx, enrolled.id, capacity)?;
+        let id = known.id;
+        let renegotiated = (known.negotiated != negotiated).then_some(negotiated);
+        let immediate = (!deferred).then_some(capacity);
+        let software = workers::software_label(&hello.software)
+            .filter(|s| known.software.as_deref() != Some(s.as_str()));
+        if renegotiated.is_some() || immediate.is_some() || software.is_some() {
+            self.write(move |tx| {
+                if let Some(negotiated) = renegotiated {
+                    workers::renegotiate(tx, id, negotiated)?;
                 }
-                if let Some(software) = &enrolled_software {
-                    workers::record_software(tx, enrolled.id, software)?;
+                if let Some(capacity) = immediate {
+                    dispatch::report_capacity(tx, id, capacity)?;
                 }
-                Ok(Some(Admitted {
-                    worker: enrolled.id,
-                    pool: enrolled.pool,
-                    negotiated: enrolled.negotiated,
-                }))
+                if let Some(software) = &software {
+                    workers::record_software(tx, id, software)?;
+                }
+                Ok(())
             })
-            .map_err(|e| match e {
-                sentinel_store::Error::Conflict | sentinel_store::Error::InvalidInput(_) => {
-                    Rejection::Identity
-                }
-                sentinel_store::Error::NotFound => Rejection::Enrollment,
-                _ => Rejection::Unavailable,
-            })?
-            .ok_or(Rejection::Enrollment)
+            .map_err(|_| Rejection::Unavailable)?;
+        }
+        Ok(Admitted {
+            worker: known.id,
+            pool: known.pool,
+            negotiated,
+        })
     }
 }
 
@@ -4024,6 +3904,8 @@ fn send_resolved(
 pub struct Controller {
     inner: Arc<Inner>,
     addr: SocketAddr,
+    /// A second handle on the listening socket, to wake the acceptor at shutdown.
+    listener: TcpListener,
     fingerprint: Digest,
     reconciled: dispatch::Reconciled,
     acceptor: Option<thread::JoinHandle<()>>,
@@ -4150,7 +4032,7 @@ impl Controller {
             );
         }
         let fingerprint = identity.fingerprint();
-        let config = tls::server_config(identity)?;
+        let tls = tls::server(identity, Arc::new(Enrolled(Arc::clone(&store))))?;
         let reconcile_logs = Arc::clone(&logs);
         let reconciled = store
             .writer()
@@ -4166,8 +4048,9 @@ impl Controller {
                 "some attempts could not be settled at start; the dispatcher keeps trying them"
             );
         }
-        let listener = TcpListener::bind(listen)?;
+        let listener = bind(listen)?;
         let addr = listener.local_addr()?;
+        let waker = listener.try_clone()?;
         let pending = admission::Pending::default();
         let wall = UnixMillis::now().0;
         // A failed read leaves every source a stranger until it connects, as before a restart was survivable.
@@ -4204,7 +4087,7 @@ impl Controller {
             snapshot_resume: Mutex::new(None),
             maintenance: (Mutex::new(false), Condvar::new()),
             remote_cache: Mutex::new(None),
-            config,
+            tls,
             fleet: Mutex::new(HashMap::new()),
             generation: AtomicU64::new(1),
             wake: (Mutex::new(false), Condvar::new()),
@@ -4212,9 +4095,6 @@ impl Controller {
             sessions: AtomicUsize::new(0),
             session_cap,
             pending,
-            enrollments: admission::Enrollments::new(Instant::now()),
-            arrivals: Mutex::new(Vec::new()),
-            arrived: AtomicU64::new(0),
             max_pending: AtomicUsize::new(MAX_PENDING),
             handshake_ms: AtomicU64::new(session::HANDSHAKE_DEADLINE.as_millis() as u64),
             stats: Stats::default(),
@@ -4248,6 +4128,7 @@ impl Controller {
         Ok(Controller {
             inner,
             addr,
+            listener: waker,
             fingerprint,
             reconciled,
             acceptor: Some(acceptor),
@@ -4318,7 +4199,7 @@ impl Controller {
         self.inner.stop.store(true, Ordering::Release);
         self.inner.wake();
         self.inner.wake_runners();
-        let _ = TcpStream::connect_timeout(&self.addr, Duration::from_secs(1));
+        wake_acceptor(&self.listener, self.addr);
         if let Some(handle) = self.acceptor.take() {
             let _ = handle.join();
         }
@@ -4355,6 +4236,113 @@ impl Controller {
     }
 }
 
+/// Listens on `listen`. An address this host does not have yet, such as a VPN's before its interface is up at
+/// boot, is listened on all the same: the kernel serves it from the moment it exists.
+fn bind(listen: SocketAddr) -> std::io::Result<TcpListener> {
+    match TcpListener::bind(listen) {
+        #[cfg(target_os = "linux")]
+        Err(error) if error.kind() == std::io::ErrorKind::AddrNotAvailable => {
+            tracing::warn!(
+                event = "link_address_absent",
+                addr = %listen,
+                "no interface of this host has the link's address yet; workers can connect once one does"
+            );
+            bind_absent(listen)
+        }
+        bound => bound,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn bind_absent(listen: SocketAddr) -> std::io::Result<TcpListener> {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    const BACKLOG: libc::c_int = 1024;
+    let check = |code: libc::c_int| {
+        (code == 0)
+            .then_some(())
+            .ok_or_else(std::io::Error::last_os_error)
+    };
+    let (family, level, freebind) = match listen {
+        SocketAddr::V4(_) => (libc::AF_INET, libc::IPPROTO_IP, libc::IP_FREEBIND),
+        SocketAddr::V6(_) => (libc::AF_INET6, libc::IPPROTO_IPV6, libc::IPV6_FREEBIND),
+    };
+    // SAFETY: a plain system call without pointers.
+    let fd = unsafe { libc::socket(family, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `fd` was just opened and nothing else owns it.
+    let socket = unsafe { OwnedFd::from_raw_fd(fd) };
+    let on: libc::c_int = 1;
+    for (level, name) in [(libc::SOL_SOCKET, libc::SO_REUSEADDR), (level, freebind)] {
+        // SAFETY: the option value is a live `c_int` and its size is passed with it.
+        check(unsafe {
+            libc::setsockopt(
+                socket.as_raw_fd(),
+                level,
+                name,
+                (&raw const on).cast(),
+                size_of_val(&on) as libc::socklen_t,
+            )
+        })?;
+    }
+    check(match listen {
+        SocketAddr::V4(v4) => {
+            let addr = libc::sockaddr_in {
+                sin_family: libc::AF_INET as libc::sa_family_t,
+                sin_port: v4.port().to_be(),
+                sin_addr: libc::in_addr {
+                    s_addr: u32::from(*v4.ip()).to_be(),
+                },
+                sin_zero: [0; 8],
+            };
+            // SAFETY: `addr` is a live, fully set address of the length passed.
+            unsafe {
+                libc::bind(
+                    socket.as_raw_fd(),
+                    (&raw const addr).cast(),
+                    size_of_val(&addr) as libc::socklen_t,
+                )
+            }
+        }
+        SocketAddr::V6(v6) => {
+            let addr = libc::sockaddr_in6 {
+                sin6_family: libc::AF_INET6 as libc::sa_family_t,
+                sin6_port: v6.port().to_be(),
+                sin6_flowinfo: v6.flowinfo(),
+                sin6_addr: libc::in6_addr {
+                    s6_addr: v6.ip().octets(),
+                },
+                sin6_scope_id: v6.scope_id(),
+            };
+            // SAFETY: `addr` is a live, fully set address of the length passed.
+            unsafe {
+                libc::bind(
+                    socket.as_raw_fd(),
+                    (&raw const addr).cast(),
+                    size_of_val(&addr) as libc::socklen_t,
+                )
+            }
+        }
+    })?;
+    // SAFETY: a plain system call on a descriptor this function owns.
+    check(unsafe { libc::listen(socket.as_raw_fd(), BACKLOG) })?;
+    Ok(TcpListener::from(socket))
+}
+
+/// Ends a blocked `accept`. Connecting would not do on Linux: the address may be one this host does not have yet.
+#[cfg(target_os = "linux")]
+fn wake_acceptor(listener: &TcpListener, _: SocketAddr) {
+    use std::os::fd::AsRawFd;
+    // SAFETY: a plain system call on a descriptor that `listener` keeps open.
+    unsafe { libc::shutdown(listener.as_raw_fd(), libc::SHUT_RDWR) };
+}
+
+#[cfg(not(target_os = "linux"))]
+fn wake_acceptor(_: &TcpListener, addr: SocketAddr) {
+    let _ = TcpStream::connect_timeout(&addr, Duration::from_secs(1));
+}
+
 fn accept_loop(inner: &Arc<Inner>, listener: &TcpListener) {
     let mut failures = 0u32;
     loop {
@@ -4375,7 +4363,7 @@ fn accept_loop(inner: &Arc<Inner>, listener: &TcpListener) {
                 continue;
             }
         };
-        let ip = canonical(addr).ip();
+        let ip = address::canonical(addr.ip());
         if inner.sessions.load(Ordering::Acquire) >= inner.session_cap
             || !inner.pending.enter(
                 ip,
@@ -4495,175 +4483,29 @@ impl Handle {
         }
     }
 
-    /// Closes the carried sessions cleanly rather than cutting them: a killed helper leaves workers to notice after about 20 s.
-    pub fn hand_off(&self, server: &Server, allow: &[NodeKey]) -> Option<Handoff> {
-        let started = Instant::now();
-        let mut handoff = Handoff::default();
-        let changed = server.set_allow_draining(allow, |carried| {
-            handoff = self.drain(carried, HANDOFF_BOUND, HANDOFF_RESEND_BOUND);
-        });
-        changed.then(|| {
-            handoff.waited = started.elapsed();
-            handoff
-        })
-    }
-
-    fn drain(
-        &self,
-        carried: &dyn Fn() -> Vec<SocketAddr>,
-        within: Duration,
-        patiently: Duration,
-    ) -> Handoff {
-        let started = Instant::now();
-        let (short, long) = (started + within, started + patiently.max(within));
-        let mut seen = self.0.arrived.load(Ordering::Acquire);
-        let mut from = carried();
-        let mut handoff = Handoff {
-            tunnelled: from.len(),
-            ..Handoff::default()
-        };
-        if from.is_empty() {
-            return handoff;
-        }
-        let mut claimed = Vec::new();
-        let mut admitting = Vec::new();
-        let mut closed: Vec<Closed> = Vec::new();
-        let mut patient = None;
-        self.claim(&from, &mut claimed, &mut admitting);
-        self.close_carried(&from, &mut closed);
-        loop {
-            let arrived = self.0.arrived.load(Ordering::Acquire);
-            if arrived != seen {
-                seen = arrived;
-                from = carried();
-                self.claim(&from, &mut claimed, &mut admitting);
-                self.close_carried(&from, &mut closed);
-            }
-            let admitted = admitting.len();
-            admitting.retain(|arrival| arrival.admitting());
-            if admitting.len() < admitted {
-                self.close_carried(&from, &mut closed);
-            }
-            let open = {
-                let fleet = self.0.fleet.lock().unwrap_or_else(|p| p.into_inner());
-                closed
-                    .iter()
-                    .filter(|closed| {
-                        fleet
-                            .get(&closed.worker)
-                            .is_some_and(|peer| peer.generation == closed.generation)
-                    })
-                    .count()
-            };
-            let (mut concluded, mut answered) = (0, 0);
-            for arrival in &claimed {
-                if let Some(yes) = arrival.answered() {
-                    concluded += 1;
-                    answered += usize::from(yes);
-                }
-            }
-            handoff.closed = closed.len();
-            handoff.arrivals = claimed.len();
-            handoff.ended = closed.len() - open + answered;
-            let now = Instant::now();
-            if open == 0 && concluded == claimed.len() && admitting.is_empty() {
-                if handoff.closed + handoff.arrivals > 0 {
-                    let bound = if patient == Some(true) { long } else { short };
-                    thread::sleep(HANDOFF_SETTLE.min(bound.saturating_duration_since(now)));
-                }
-                return handoff;
-            }
-            let deadline = if now < short {
-                short
-            } else if *patient.get_or_insert_with(|| {
-                claimed.is_empty()
-                    && admitting.is_empty()
-                    && closed.iter().all(|closed| closed.answers)
-            }) {
-                long
-            } else {
-                short
-            };
-            if now >= deadline {
-                return handoff;
-            }
-            thread::sleep(HANDOFF_POLL.min(deadline - now));
-        }
-    }
-
-    fn claim(
-        &self,
-        from: &[SocketAddr],
-        claimed: &mut Vec<Arc<session::Arrival>>,
-        admitting: &mut Vec<Arc<session::Arrival>>,
-    ) {
-        for (addr, arrival) in self
-            .0
-            .arrivals
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .iter()
-        {
-            if from.binary_search(addr).is_err() {
-                continue;
-            }
-            if arrival.hand_off() {
-                claimed.push(Arc::clone(arrival));
-            } else if arrival.admitting() && !admitting.iter().any(|a| Arc::ptr_eq(a, arrival)) {
-                admitting.push(Arc::clone(arrival));
-            }
-        }
-    }
-
-    fn close_carried(&self, from: &[SocketAddr], closed: &mut Vec<Closed>) {
-        let peers: Vec<(WorkerId, Arc<Peer>)> = self
+    /// The live session of `worker`, if it has one.
+    pub fn session(&self, worker: WorkerId) -> Option<Session> {
+        let peer = self
             .0
             .fleet
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .iter()
-            .filter(|(_, peer)| from.binary_search(&peer.addr).is_ok())
-            .map(|(worker, peer)| (*worker, Arc::clone(peer)))
-            .collect();
-        for (worker, peer) in peers {
-            if closed
-                .iter()
-                .any(|closed| closed.worker == worker && closed.generation == peer.generation)
-            {
-                continue;
-            }
-            if let Some(bulk) = peer.bulk.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
-                bulk.close_notify();
-            }
-            peer.sender.close_notify();
-            closed.push(Closed {
-                worker,
-                generation: peer.generation,
-                answers: peer.answers_handoff,
-            });
-        }
+            .get(&worker)
+            .cloned()?;
+        Some(Session {
+            source: peer.addr.ip(),
+            ready: peer.cpu_millis > 0,
+        })
     }
 }
 
-struct Closed {
-    worker: WorkerId,
-    generation: u64,
-    answers: bool,
-}
-
-/// Kept below the shortest worker reconnect back-off, so no worker redials into the old helper first.
-pub const HANDOFF_BOUND: Duration = Duration::from_millis(600);
-pub const HANDOFF_RESEND_BOUND: Duration = Duration::from_millis(3_000);
-pub const HANDOFF_SETTLE: Duration = Duration::from_millis(100);
-const HANDOFF_POLL: Duration = Duration::from_millis(5);
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Handoff {
-    pub tunnelled: usize,
-    pub closed: usize,
-    pub arrivals: usize,
-    pub ended: usize,
-    pub waited: Duration,
+/// What the controller sees of one connected worker.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Session {
+    /// The address it connects from.
+    pub source: IpAddr,
+    /// Whether it can run jobs: a worker whose runtime does not work states no capacity.
+    pub ready: bool,
 }
 
 impl std::fmt::Debug for Controller {

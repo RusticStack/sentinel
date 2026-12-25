@@ -1,5 +1,11 @@
+//! The worker's end: it dials, serves the session and dials again, for as long as the process runs.
+//!
+//! The wait between attempts doubles from [`BACKOFF_MIN`] to [`BACKOFF_MAX`] with jitter and starts over after a session
+//! that lasted [`STABLE_SESSION`]. A controller of another release is asked every [`MISMATCH_RETRY`], because only an
+//! upgrade helps. [`run`] ends with an error only when the controller says that it does not know this worker or has revoked
+//! it: no retry changes that.
+
 use std::{
-    net::SocketAddr,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -7,16 +13,15 @@ use std::{
     time::{Duration, Instant},
 };
 
-use sentinel_auth::secret::{Digest, Secret};
+use sentinel_auth::secret::Digest;
 use sentinel_core::WorkerId;
 use sentinel_protocol::negotiate::{Hello, PROFILE_MIN, Profile};
 
 use crate::{
     Error, Result,
+    address::{Dialed, Endpoint},
     identity::Identity,
-    session::{
-        self, Capacity, Executor, Link, LoadSource, Sender, TransportSource, TransportStats,
-    },
+    session::{self, Capacity, Executor, Link, LoadSource, Sender, TransportStats},
     tls,
 };
 
@@ -25,7 +30,6 @@ pub struct Handle {
     stop: AtomicBool,
     link: Mutex<Option<Sender>>,
     sessions: std::sync::atomic::AtomicU64,
-    transport: Mutex<Option<TransportSource>>,
     load: Mutex<Option<LoadSource>>,
 }
 
@@ -49,10 +53,6 @@ impl Handle {
         self.sessions.load(Ordering::Acquire)
     }
 
-    pub fn set_transport_source(&self, source: TransportSource) {
-        *self.transport.lock().unwrap_or_else(|p| p.into_inner()) = Some(source);
-    }
-
     /// Where the host's load comes from; without one the profile's figure stands for as long as the worker runs.
     pub fn set_load_source(&self, source: LoadSource) {
         *self.load.lock().unwrap_or_else(|p| p.into_inner()) = Some(source);
@@ -61,35 +61,31 @@ impl Handle {
     fn load_source(&self) -> Option<LoadSource> {
         self.load.lock().unwrap_or_else(|p| p.into_inner()).clone()
     }
-
-    fn transport_source(&self) -> Option<TransportSource> {
-        self.transport
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone()
-    }
 }
 
 pub const BACKOFF_MIN: Duration = Duration::from_secs(1);
 pub const BACKOFF_MAX: Duration = Duration::from_secs(30);
 pub const STABLE_SESSION: Duration = Duration::from_secs(30);
+/// The wait after a refusal that only an upgrade or a changed configuration ends.
+pub const MISMATCH_RETRY: Duration = Duration::from_secs(180);
 
 pub struct Config {
-    pub controller: SocketAddr,
+    pub controller: Endpoint,
+    /// Where the last dial found the controller; whoever holds a clone sees it change.
+    pub dialed: Dialed,
     pub server: Digest,
+    /// Further certificates the controller may show, tried in turn when it does not answer to `server`.
     pub also_pinned: Vec<Digest>,
     pub worker: WorkerId,
-    pub name: String,
     pub hello: Hello,
     pub capacity: Capacity,
     pub profile: Profile,
-    pub transport: TransportStats,
     pub remote_cache: bool,
 }
 
 #[derive(Debug)]
 pub enum Event {
-    Connected { worker: WorkerId, enrolled: bool },
+    Connected { worker: WorkerId },
     Disconnected(Error),
     Backoff(Duration),
 }
@@ -109,8 +105,7 @@ fn jitter(base: Duration, seed: &mut u64) -> Duration {
 
 pub fn session(
     config: &Config,
-    client: Arc<rustls::ClientConfig>,
-    enrollment: Option<&Secret>,
+    client: &tls::Client,
     executor: &dyn Executor,
     handle: &Handle,
     welcomed: &AtomicBool,
@@ -118,12 +113,11 @@ pub fn session(
 ) -> Result<()> {
     let ready = executor.ready();
     let mut link: Link = session::connect(
-        config.controller,
+        &config.controller,
+        &config.dialed,
         client,
         config.worker,
-        &config.name,
         config.hello.clone(),
-        enrollment,
         if ready {
             config.capacity
         } else {
@@ -148,16 +142,10 @@ pub fn session(
             link.set_load_source(source);
         }
         link.send_profile(&profile)?;
-        let source = handle.transport_source();
-        let mut transport = match &source {
-            Some(source) => source(),
-            None => config.transport.clone(),
-        };
-        if let Some(source) = source {
-            link.set_transport_source(source);
-        }
-        transport.reconnects = handle.sessions().saturating_sub(1);
-        link.report_transport(&transport)?;
+        link.report_transport(&TransportStats {
+            reconnects: handle.sessions().saturating_sub(1),
+            ..TransportStats::default()
+        })?;
     }
     welcomed.store(true, Ordering::Release);
     *handle.link.lock().unwrap_or_else(|p| p.into_inner()) = Some(link.sender());
@@ -166,7 +154,6 @@ pub fn session(
     }
     on_event(Event::Connected {
         worker: link.worker,
-        enrolled: enrollment.is_some(),
     });
     let dialer = link.bulk_dialer();
     let bulk = dialer.as_ref().and_then(|dialer| dialer.open().ok());
@@ -248,7 +235,6 @@ fn serve_bulk(
 pub fn run(
     config: Config,
     identity: Identity,
-    mut enrollment: Option<Secret>,
     executor: &dyn Executor,
     handle: &Handle,
     on_event: &dyn Fn(Event),
@@ -256,7 +242,9 @@ pub fn run(
     let pins: Vec<Digest> = std::iter::once(config.server)
         .chain(config.also_pinned.iter().copied())
         .collect();
-    let client = tls::client_config_pinned(identity, &pins)?;
+    let client = tls::client_pinned(identity, &pins)?;
+    // Which pin the next dial knocks with: the one that worked, or the next one after each dial that did not.
+    let mut pin = 0;
     let mut backoff = BACKOFF_MIN;
     let mut seed = 0x9E37_79B9_7F4A_7C15
         ^ u64::from_le_bytes(config.worker.as_bytes()[..8].try_into().expect("8 bytes"));
@@ -265,30 +253,28 @@ pub fn run(
         let welcomed = AtomicBool::new(false);
         let outcome = session(
             &config,
-            Arc::clone(&client),
-            enrollment.as_ref(),
+            &client.pick(pin),
             executor,
             handle,
             &welcomed,
             on_event,
         );
-        if welcomed.load(Ordering::Acquire) {
-            enrollment = None;
+        if matches!(outcome, Err(Error::NoAnswer | Error::WrongController)) {
+            pin = pin.wrapping_add(1);
         }
-        // close_notify is trusted as deliberate: it is encrypted under the handshake
-        // the pinned certificate authenticated, so it cannot be forged on the path. A session this
-        // side ended while it is not stopping is redialed for the new capacity.
-        let closed = matches!(outcome, Ok(()) | Err(Error::Closed));
+        // A session this side ended while it is not stopping is redialed for the new capacity.
+        let ended = outcome.is_ok();
+        let mismatch = matches!(&outcome, Err(Error::Rejected(why)) if why.mismatch());
         match outcome {
             Err(Error::Rejected(why)) if why.permanent() => return Err(Error::Rejected(why)),
             _ if handle.stopped() => return Ok(()),
             Ok(()) => {}
             Err(error) => on_event(Event::Disconnected(error)),
         }
-        if started.elapsed() >= STABLE_SESSION || closed {
+        if started.elapsed() >= STABLE_SESSION || ended {
             backoff = BACKOFF_MIN;
         }
-        let wait = jitter(backoff, &mut seed);
+        let wait = jitter(if mismatch { MISMATCH_RETRY } else { backoff }, &mut seed);
         on_event(Event::Backoff(wait));
         if !wait_unless_stopped(&handle.stop, wait) {
             break;

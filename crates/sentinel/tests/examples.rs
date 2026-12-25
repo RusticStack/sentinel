@@ -81,9 +81,8 @@ fn example_configurations_load_through_the_real_parser() {
 
 #[test]
 fn every_commented_setting_in_the_examples_is_a_known_key() {
-    // Uncommenting a setting must not hit an unknown key or a type error. Settings that exclude
-    // each other (Tailcat versus direct TLS) are not combined by the examples, so a semantic
-    // refusal is the only failure tolerated, and it must not be the generic parse error.
+    // Uncommenting a setting must not hit an unknown key or a type error. A setting may still be refused for what
+    // it says, which is not the generic parse error.
     for (file, role) in [("server.toml", "server"), ("worker.toml", "worker")] {
         if !enabled(role) {
             continue;

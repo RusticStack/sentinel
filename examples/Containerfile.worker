@@ -38,4 +38,4 @@ ENV HOME=/var/lib/sentinel-worker \
 VOLUME /var/lib/sentinel-worker
 STOPSIGNAL SIGTERM
 ENTRYPOINT ["/usr/local/bin/sentinel"]
-CMD ["worker", "--config", "/etc/sentinel/worker.toml", "--data-dir", "/var/lib/sentinel-worker"]
+CMD ["worker", "--config", "/var/lib/sentinel-worker/worker.toml"]

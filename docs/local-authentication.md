@@ -76,24 +76,7 @@ The deployment must keep one reachable super admin. Super admin is granted and w
 
 ## Cost
 
-Measured in [`bench/auth-cost.jsonl`](../bench/auth-cost.jsonl) on quiet `reference-host` (AMD EPYC 9645, 12 vCPUs, ext4), release build `79674e6`, database at `synchronous=FULL`, 5 ABBA rounds with the shared verification lock held:
-
-| Operation | Median | p95 |
-|---|---:|---:|
-| Session validation (`authenticate`) on a held connection | 1.90 µs | 2.91 µs |
-| Session validation through `Store::read` | 2.06 µs | 2.92 µs |
-| Session validation, unknown token | 1.56 µs | 2.16 µs |
-| Argon2id hash | 20.98 ms | 26.36 ms |
-| Argon2id verify, accepted | 20.17 ms | 24.95 ms |
-| Argon2id verify, rejected | 21.34 ms | 24.65 ms |
-| Accepted login (Argon2id + durable commit) | 23.75 ms | 28.44 ms |
-| Rejected login | 22.49 ms | 30.23 ms |
-| Locked login | 20.19 ms | 25.49 ms |
-| Unknown username | 20.35 ms | 25.31 ms |
-
-Verification dominates by design, and the login outcomes cost the same order of magnitude, which is the point of the placeholder record. Session validation is what every authenticated request pays: one primary-key probe and one key join, guarded by a query-plan test that rejects table scans and temporary sort trees. Sliding an idle deadline is the only write a read-only request can trigger, and only after five minutes.
-
-The harness is [`bench/auth-cost.sh`](../bench/auth-cost.sh) (contract [`auth-cost`](../bench/contracts/micro/auth-cost.json), example `crates/sentinel-store/examples/auth-cost-bench.rs`). It times Argon2id hash and verify, session validation on a held connection and through `Store::read`, the four login outcomes and API-credential validation and issuance, with a recorded seed, the operation order, the Argon2 parameters read from the stored hash, a sample count and the spread ([benchmarking](benchmarking.md#auth-and-credential-cost)).
+Argon2id verification dominates a login by design, and every login outcome runs one, which is the point of the placeholder record. Session validation is what every authenticated request pays: one primary-key probe and one key join, guarded by a query-plan test that rejects table scans and temporary sort trees. Sliding an idle deadline is the only write a read-only request can trigger, and only after five minutes.
 
 ## Verification
 

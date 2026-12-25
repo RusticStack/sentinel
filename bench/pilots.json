@@ -1,0 +1,67 @@
+{
+  "purpose": "The pilot lanes and the release gates. A lane is one required Linux check of an open-source project, run at a pinned commit; its pipeline runs the commands of the GitHub workflow row it stands for.",
+  "allocation": {
+    "cpus": 10,
+    "memory": "26GiB",
+    "sentinel_cpus": "0-5,12-17",
+    "github_cpus": "6-11,18-23",
+    "note": "kvm-host has two core complexes of six cores each; each side gets one, so neither has the larger cache."
+  },
+  "lanes": {
+    "cli": {
+      "upstream": "cli/cli",
+      "commit": "4f2cfe92e3499f8581bf39db77e0a1431fa7b55c",
+      "branch": "trunk",
+      "pipeline": "examples/pilots/cli.sentinel.yml",
+      "workflow": "go.yml",
+      "row": "build (ubuntu-latest)",
+      "test_cache_off": "GOFLAGS: -count=1",
+      "edit": [
+        "internal/ghcmd/cmd.go",
+        "\nvar _ = {n} // bench\n"
+      ]
+    },
+    "ripgrep": {
+      "upstream": "BurntSushi/ripgrep",
+      "commit": "3fce3b5bb0236da2df6d99672afb8a719642eca7",
+      "branch": "master",
+      "pipeline": "examples/pilots/ripgrep.sentinel.yml",
+      "workflow": "ci.yml",
+      "row": "test (stable)",
+      "edit": [
+        "crates/searcher/src/lib.rs",
+        "\n// bench {n}\n"
+      ]
+    },
+    "gson": {
+      "upstream": "google/gson",
+      "commit": "e2292f9c9f2e07a4791827e8eea34aa7d80545d6",
+      "branch": "main",
+      "pipeline": "examples/pilots/gson.sentinel.yml",
+      "workflow": "build.yml",
+      "row": "build (JDK 17, 21, 25)",
+      "edit": [
+        "gson/src/main/java/com/google/gson/JsonNull.java",
+        "\n// bench {n}\n"
+      ]
+    }
+  },
+  "gates": {
+    "g1": {
+      "overhead_p95_s": 4,
+      "samples": 20
+    },
+    "g2": {
+      "ratio": 0.75,
+      "samples": 20,
+      "max_age_days": 30
+    },
+    "g3": {
+      "jobs": 500,
+      "workers": 3
+    },
+    "g4": {
+      "minutes": 30
+    }
+  }
+}

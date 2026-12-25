@@ -6,7 +6,7 @@ How a Sentinel release is built, what it contains, and how anyone holding the ar
 
 | Archive | Contents | Built as |
 |---|---|---|
-| `sentinel-<version>-<arch>-linux-server.tar.gz` | `bin/sentinel`, the server unit, the web unit, `server.toml`, the container examples (the web image example, `Containerfile.web`, builds from the `web/` directory of the source tag, not from the package: [deployment](deployment.md#the-web-interface)) | `-p sentinel --features server` |
+| `sentinel-<version>-<arch>-linux-server.tar.gz` | `bin/sentinel`, the server unit, the web unit, `server.toml`, the worker packages of both architectures in `workers/` (the controller installs its [workers](workers.md) from them), the container examples (the web image example, `Containerfile.web`, builds from the `web/` directory of the source tag, not from the package: [deployment](deployment.md#the-web-interface)) | `-p sentinel --features server` |
 | `sentinel-<version>-<arch>-linux-worker.tar.gz` | `bin/sentinel`, the worker unit, `worker.toml`; on x86_64 also `microvm/` (Firecracker, the guest kernel, the agent: [below](#microvm-assets)) | `-p sentinel --features worker` |
 | `sentinel-<version>-<arch>-linux-cli.tar.gz` | `bin/sentinel` (`pipeline`, `api`, `auth`, `mcp`; no role) | `-p sentinel`, default features |
 | `sentinel-agent-<version>-<arch>-linux-musl.tar.gz` | `bin/sentinel-agent`, the static guest `/init` of microVM jobs | `-p sentinel-agent --target <arch>-unknown-linux-musl` |
@@ -38,7 +38,7 @@ scripts\release\package.ps1 -Out dist
 It builds the CLI and writes the zip. Copy every host's archives into one directory, then in the checkout of the same commit:
 
 ```sh
-scripts/release/package.sh assemble --out dist   # rewrites SHA256SUMS and release-manifest.json over everything in dist
+scripts/release/package.sh assemble --out dist   # puts the worker packages into the server packages, then rewrites SHA256SUMS and release-manifest.json
 scripts/release/package.sh verify --out dist
 ```
 
@@ -46,7 +46,7 @@ scripts/release/package.sh verify --out dist
 
 ## Verification record
 
-`package.sh build` and `verify` ran clean from a clean checkout of the same commit on both Linux hosts: x86_64 (12 cores, with the pinned microVM inputs; the worker package carries `microvm/`) and aarch64 (2 vCPU). On aarch64 the worker package holds a `AArch64` binary, no `microvm/` and no Firecracker or kernel file, `worker --check` accepts a configuration, and the manifest lists `tailcat` for both architectures. `worker --check` on the x86_64 host reports `microvm=unavailable: no usable /dev/kvm` because that host has no KVM; a microVM run needs a KVM host. Digests of that build (the digests change with every commit, so re-run it for a release):
+`package.sh build` and `verify` ran clean from a clean checkout of the same commit on both Linux hosts: x86_64 (12 cores, with the pinned microVM inputs; the worker package carries `microvm/`) and aarch64 (2 vCPU). On aarch64 the worker package holds a `AArch64` binary, no `microvm/` and no Firecracker or kernel file, `worker --check` accepts a configuration. `worker --check` on the x86_64 host reports `microvm=unavailable: no usable /dev/kvm` because that host has no KVM; a microVM run needs a KVM host. Digests of that build (the digests change with every commit, so re-run it for a release):
 
 ```
 x86_64  cli     a6ba30e0f7fe4579590257d89347b4bc77cf6933fc231a75f04b3f5ee54f5241
@@ -92,13 +92,12 @@ With the repository, `scripts/release/package.sh verify --out <dir>` checks more
   ],
   "helpers": [
     {"name": "firecracker", "version": "v1.17.0", "arch": "x86_64", "sha256": "<executable>", "license": "Apache-2.0", "source": "<url>", "archive_sha256": "<upstream archive>", "package": "worker", "path": "microvm/firecracker"},
-    {"name": "kernel", "version": "6.18.52", "arch": "x86_64", "sha256": "<vmlinux>", "license": "GPL-2.0-only", "source": "<url>", "package": "worker", "path": "microvm/vmlinux"},
-    {"name": "tailcat", "version": "v0.6.0", "arch": "x86_64", "sha256": "<executable>", "license": "BSD-3-Clause", "source": "<url>", "archive_sha256": "<upstream archive>"}
+    {"name": "kernel", "version": "6.18.52", "arch": "x86_64", "sha256": "<vmlinux>", "license": "GPL-2.0-only", "source": "<url>", "package": "worker", "path": "microvm/vmlinux"}
   ]
 }
 ```
 
-`artifacts`: `kind` is `server`, `worker`, `cli` or `agent`; `os` is `linux` or `windows`; `arch` is `x86_64` or `aarch64`. `helpers` are the pinned third-party programs ([bundled binaries](#bundled-binaries)): `sha256` is the digest of the executable itself. A helper with `package` and `path` is inside that package (`path` is relative to the archive's top directory), so a consumer can check it after unpacking; one without them is only named, and an installer downloads it from `source` and compares the executable with `sha256` (Tailcat, for Q11's script). The Firecracker and kernel entries are present only when the x86_64 worker in the set carries `microvm/`; Tailcat is always listed, for both architectures. A consumer ignores fields it does not know. The version string changes only when a field is removed or changes meaning ([compatibility](compatibility.md)); a consumer refuses a version it does not know rather than guessing. The manifest carries digests, not trust: it is as trustworthy as the channel it came from, so a consumer fetches it over the same authenticated channel as the controller itself, or checks a signature on `SHA256SUMS`.
+`artifacts`: `kind` is `server`, `worker`, `cli` or `agent`; `os` is `linux` or `windows`; `arch` is `x86_64` or `aarch64`. `helpers` are the pinned third-party programs ([bundled binaries](#bundled-binaries)): `sha256` is the digest of the executable itself. Each is inside its `package` at `path` (relative to the archive's top directory), so a consumer can check it after unpacking. The Firecracker and kernel entries are present only when the x86_64 worker in the set carries `microvm/`. A consumer ignores fields it does not know. The version string changes only when a field is removed or changes meaning ([compatibility](compatibility.md)); a consumer refuses a version it does not know rather than guessing. The manifest carries digests, not trust: it is as trustworthy as the channel it came from, so a consumer fetches it over the same authenticated channel as the controller itself, or checks a signature on `SHA256SUMS`.
 
 `scripts/release/verify-manifest.py` is the reference verifier (Python 3, standard library only; `package.sh verify` runs it):
 
@@ -127,24 +126,17 @@ The binaries are not claimed to be reproducible. They are built with the pinned 
 
 ## microVM assets
 
-The x86_64 worker package carries everything the Firecracker executor needs, in `microvm/`, laid out for the `[microvm]` keys of `examples/worker.toml`:
+The x86_64 worker package carries everything the Firecracker executor needs, in `microvm/`, named by the `[microvm]` keys of the worker's configuration. The [installer](workers.md) puts it beside the worker and writes those keys on a machine with `/dev/kvm`:
 
-| File in the package | Installed to (`install.sh`) | `[microvm]` key |
-|---|---|---|
-| `microvm/firecracker` (v1.17.0, unmodified upstream executable) | `/usr/local/bin/firecracker` | `firecracker` |
-| `microvm/sentinel-agent` (the static musl guest agent, the same build as the agent archive) | `/usr/local/bin/sentinel-agent` | `agent` |
-| `microvm/vmlinux` (Linux 6.18.52 guest kernel) | `/var/lib/sentinel-microvm/vmlinux` | `kernel` |
+| File in the package | `[microvm]` key |
+|---|---|
+| `microvm/firecracker` (v1.17.0, unmodified upstream executable) | `firecracker` |
+| `microvm/sentinel-agent` (the static musl guest agent, the same build as the agent archive) | `agent` |
+| `microvm/vmlinux` (Linux 6.18.52 guest kernel) | `kernel` |
 
-Also in `microvm/`: `install.sh`, `SHA256SUMS` (the three files and `vmlinux.config`), `SOURCES.md` (licences and the kernel source offer), `vmlinux.config` and `vmlinux.build` (the kernel configuration and the compiler it was built with), `build-kernel.sh` (the script that built it) and `licenses/` (Firecracker's `LICENSE`, `NOTICE` and `THIRD-PARTY`). The arm64 worker has no `microvm/`: the guest kernel configuration is x86_64 only.
+Also in `microvm/`: `SHA256SUMS` (the three files and `vmlinux.config`), `SOURCES.md` (licences and the kernel source offer), `vmlinux.config` and `vmlinux.build` (the kernel configuration and the compiler it was built with), `build-kernel.sh` (the script that built it) and `licenses/` (Firecracker's `LICENSE`, `NOTICE` and `THIRD-PARTY`). The arm64 worker has no `microvm/`: the guest kernel configuration is x86_64 only.
 
-On a KVM host, after unpacking the worker archive:
-
-```sh
-sudo sentinel-0.1.0-x86_64-linux-worker/microvm/install.sh     # checks SHA256SUMS first, then installs the three files
-sentinel worker --config /etc/sentinel/worker.toml --check      # prints "microvm=ready"
-```
-
-`install.sh` prints the `[microvm]` section to add; it never edits the configuration. `worker --check` appends `microvm=ready` when the section is present and everything works, or `microvm=unavailable: <every problem>`: each missing or non-executable file by path (`firecracker …: not an executable file; /var/lib/sentinel-microvm/vmlinux: no guest kernel; agent …`) and, when the files are fine, why `/dev/kvm` is not usable. Without a `[microvm]` section the message is absent and the worker runs containers only. The worker itself logs the same text as `runtime_selected` at start.
+`worker --check` appends `microvm=ready` when the section is present and everything works, or `microvm=unavailable: <every problem>`: each missing or non-executable file by path (`firecracker …: not an executable file; /opt/sentinel-worker/current/microvm/vmlinux: no guest kernel; agent …`) and, when the files are fine, why `/dev/kvm` is not usable. Without a `[microvm]` section the message is absent and the worker runs containers only. The worker itself logs the same text as `runtime_selected` at start.
 
 ### Building the inputs
 
@@ -193,7 +185,6 @@ The crate inventory above covers Rust code. The release also carries, or names f
 | Firecracker v1.17.0 | x86_64 worker, `microvm/firecracker` | Apache-2.0 (`LICENSE`, `NOTICE` and `THIRD-PARTY` shipped in `microvm/licenses/`) | the upstream published checksum of the release archive and the digest of the executable | https://github.com/firecracker-microvm/firecracker/tree/v1.17.0 |
 | Linux 6.18.52 guest kernel | x86_64 worker, `microvm/vmlinux` | GPL-2.0-only; source offer in [above](#kernel-source-offer) and `microvm/SOURCES.md` | digest of the built `vmlinux` and of its `.config` | https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.18.52.tar.xz |
 | Sentinel guest agent (musl, static) | x86_64 worker `microvm/sentinel-agent`, and the agent archive | Sentinel's licence; Rust dependencies in `THIRD-PARTY-LICENSES.md` | the release build | this repository |
-| Tailcat v0.6.0 | not packaged and not fetched from upstream: the operator unpacks the executable from the upstream archive and hosts it, and the worker enrollment script (Q11) downloads it from that `[worker_bootstrap.tailcat]` URL and checks the pinned digest | BSD-3-Clause | digest of the executable and of the upstream archive, both architectures | https://github.com/tailscale/tailcat/releases/tag/v0.6.0 |
 
 Produced by a documented command that fails on a disallowed licence: `cargo licenses` (policy) and `scripts/release/check-inventory.sh` (policy and current `THIRD-PARTY-LICENSES.md`), both runnable on the verification hosts with `cargo-deny` and `cargo-about` installed; `cargo advisories` adds the security advisories, on every pull request and daily on `main`. Duplicate crate versions are reported as warnings by the `bans` check. The web (pnpm) inventory belongs to the web interface and is not part of this one.
 

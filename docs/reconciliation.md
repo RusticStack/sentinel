@@ -1,6 +1,6 @@
 # Crash and restart reconciliation
 
-Implemented in `sentinel-store::dispatch` (`reconcile_startup`, `abandon`), `Controller::start` (which runs the former before admitting anyone), `sentinel-worker::recovery` with the attempt markers the executor keeps, and the `Abandon` message of the [worker link](worker-link.md).
+Implemented in `sentinel-store::dispatch` (`reconcile_startup`, `abandon`), `Controller::start` (which runs the former before admitting anyone), `sentinel-worker::recovery` with the attempt markers the executor keeps, and the `Abandon` message of the [workers](workers.md).
 
 ## The rows are the truth
 

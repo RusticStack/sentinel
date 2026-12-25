@@ -83,7 +83,7 @@ Invariants between limits are compile-time assertions. Raise a limit only with a
 
 ## Worker negotiation
 
-A session opens with `Hello { protocol_min, protocol_max, capabilities, arch, software }`. The controller supports protocol versions in an inclusive range (currently 1 to 12) and answers with the highest version both sides share and the worker's capability bits it recognises. Capabilities are a `u64` bit set so storing, comparing and intersecting is one instruction; bits the controller does not know are masked, never rejected, so newer workers stay compatible.
+A session opens with `Hello { protocol_min, protocol_max, capabilities, arch, software }` and the worker's identifier. Only a machine whose certificate the controller knows gets that far: an unknown one ends the TLS handshake with the alert `unknown_ca` and a revoked one with `certificate_revoked` (`sentinel_link::tls`). The controller supports protocol versions in an inclusive range (currently 1 to 12) and answers with the highest version both sides share and the worker's capability bits it recognises. Capabilities are a `u64` bit set so storing, comparing and intersecting is one instruction; bits the controller does not know are masked, never rejected, so newer workers stay compatible.
 
 | Bit | Capability |
 |---|---|
@@ -91,12 +91,10 @@ A session opens with `Hello { protocol_min, protocol_max, capabilities, arch, so
 | 1–3 | `CGROUP_CPU`, `CGROUP_MEMORY`, `CGROUP_PIDS` |
 | 4 | `CGROUP_IO` |
 | 5 | `REFLINK` on the cache volume |
-| 6 | `TAILCAT` helper available |
 | 7 | `NETWORK_NONE` supported |
-| 8 | `HANDOFF_ANSWER`: the worker answers a Tailcat hand-off close before it replaces its forward, and replaces it on every clean close ([worker link](worker-link.md)) |
 | 9 | `SECRET_DELIVERY`: the worker accepts bounded secret bundles for acknowledged, fenced attempts |
 
-Bits 0 to 3 are required (the set the feasibility probe proved enforceable); a hello without them is rejected. Rejections are typed and final for that hello: `unsupported_version` names the supported range and whether the worker is the side that must upgrade, `missing_capabilities` names the missing bits, `invalid_range` flags `protocol_min > protocol_max`. A worker must not retry an unchanged rejected hello. `software` is a diagnostic string only and never a compatibility input.
+Bits 0 to 3 are required (the set the feasibility probe proved enforceable); a hello without them is rejected. Rejections are typed: `unsupported_version` names the supported range and whether the worker is the side that must upgrade, `missing_capabilities` names the missing bits, `invalid_range` flags `protocol_min > protocol_max`. A worker asks again after about three minutes, since only an upgrade of one side helps. `software` is a diagnostic string only and never a compatibility input.
 
 ## Protocol 7 additions
 
@@ -107,7 +105,7 @@ index, and a session that negotiates 6 exchanges the same messages as before.
 |---|---|---|
 | `Profile` | worker → controller | The scheduling profile (labels ≤ 16, `host_id`, `disk_bytes`, `availability { images, cache_bytes, load_ns }`), sent immediately after `Welcome` when the session negotiated 7 |
 | `BulkHello { worker }` | worker → controller | Opens the second (bulk) connection of a session; attached only when a live control session presents the same certificate |
-| `Transport` | worker → controller | Telemetry: path, RTT, reconnects, helper version, byte counters; sent after `Profile` and refreshed every 12 beats |
+| `Transport` | worker → controller | Telemetry: RTT, reconnects, byte counters; sent after `Profile` and refreshed every 12 beats |
 | `CacheNeed(Need)`, `CacheOffer(Upload)`, `CachePush(Push)`, `CachePushEnd(End)` | worker → controller | Remote-cache fetch (with resume offset and prefix digest) and offer/push |
 | `CacheGrant(Grant)`, `CacheChunk(Chunk)`, `CacheEnd(End)`, `CacheRefused(Refused)` | controller → worker | Transfer answers; `End` is terminal both ways |
 
@@ -123,7 +121,7 @@ Bulk classes (logs, specs, artifacts, cache) travel on the worker's second
 connection when it is up and are still accepted on the control connection as
 a fallback; control classes (heartbeat, offers, reports) are refused there.
 Each connection has its own rustls state behind its own lock, so bulk traffic
-cannot delay a beat. See [worker link](worker-link.md#control-and-bulk-protocol-7).
+cannot delay a beat. See `sentinel_link::session`.
 
 ## Protocol 10 secret delivery
 
@@ -135,15 +133,18 @@ Protocol 11 appends `Cancel { attempts }`, at most 1,024 attempt ids (`MAX_CANCE
 
 ## Protocol 12 digest-first artifact transfer
 
-Protocol 12 appends `ArtifactOffer { attempt, name, entries, last }` (worker → controller) and `ArtifactHeld { attempt, name, held }` (controller → worker). The offer states each file's path, BLAKE3 digest, length and mode before a body travels; the answer names the indexes of the entries this tenant already holds. Bodies for the rest follow as protocol 4's `ArtifactFile`/`ArtifactData`, and the controller verifies each sealed body against the digest its offer promised. `DIGEST_FIRST_MIN` is 12, so a session that negotiated 11 has no offer at all and publishes bodies exactly as it did: the version, not a capability bit, is the promise that both sides understand the messages. An offer on a below-12 session is a protocol error on either side, never a message that is dropped in silence. See [worker link](worker-link.md#dispatch) and [storage](storage.md#digest-first-publication).
+Protocol 12 appends `ArtifactOffer { attempt, name, entries, last }` (worker → controller) and `ArtifactHeld { attempt, name, held }` (controller → worker). The offer states each file's path, BLAKE3 digest, length and mode before a body travels; the answer names the indexes of the entries this tenant already holds. Bodies for the rest follow as protocol 4's `ArtifactFile`/`ArtifactData`, and the controller verifies each sealed body against the digest its offer promised. `DIGEST_FIRST_MIN` is 12, so a session that negotiated 11 has no offer at all and publishes bodies exactly as it did: the version, not a capability bit, is the promise that both sides understand the messages. An offer on a below-12 session is a protocol error on either side, never a message that is dropped in silence. See [storage](storage.md#digest-first-publication).
 
 ## Protocol 13 runner leases
 
-Runner mode's messages ([worker link](worker-link.md#protocol-13-runner-leases)): `RunnerOffer` carries one lease — its id,
+Runner mode's messages ([runner mode](runner-mode.md#a-runners-life)): `RunnerOffer` carries one lease — its id,
 its class label, how long the sandbox may run and what it may take; `RunnerConfig` carries that lease's encoded
 just-in-time configuration, once; `RunnerStop` names leases to end. The worker answers an offer with `RunnerAck`,
 reports a lease of which nothing is left with `RunnerEnded`, and names every lease it holds with `RunnerHeld` when it
-attaches and with each heartbeat. A session below `RUNNER_MIN` (13) is never offered a runner. The configuration frame's
+attaches and with each heartbeat. A session below `RUNNER_MIN` (13) is never offered a runner. An offer nobody
+answers within five seconds is taken back, and a worker that declined is left alone for 30 seconds. Nothing is registered
+at GitHub until the worker accepted. Only `RunnerEnded`, a `RunnerHeld` that no longer names the lease, or the worker's
+revocation frees its capacity, so `RunnerHeld` also repairs whatever a lost link swallowed. The configuration frame's
 encode buffer is wiped after the write, and `MAX_RUNNER_CONFIG_BYTES` (65,536) bounds it.
 
 ## Protocol 14 declared outputs and artifact handoff
@@ -151,7 +152,7 @@ encode buffer is wiped after the write, and `MAX_RUNNER_CONFIG_BYTES` (65,536) b
 Protocol 14 appends `Context3` (the protocol-6 context plus the declared outputs of the jobs this job needs),
 `HandoffNeed` (worker → controller: the producing job and the artifact name) and `Handoff` (controller → worker: one
 frame of an artifact's stream — its shape, an entry's header, that entry's bodies, or the end)
-([worker link](worker-link.md#protocol-14-declared-outputs-and-artifact-handoff)). It changes no earlier message: a
+(`sentinel_link::session`). It changes no earlier message: a
 session below 14 is sent `Context2` and never offered a job whose context carries outputs or whose job declares a
 handoff, and no handoff frame is sent to it, so its sessions behave exactly as before.
 
@@ -177,7 +178,7 @@ frame class, since each carries a credential. See [sources](sources.md#additiona
 
 Protocol 16 appends one server variant, `Context4`: `Context3` plus `reuse_fresh`, the run's
 forced-refresh flag for task-result reuse ([cache](cache.md#task-results),
-[worker link](worker-link.md#protocol-16-task-result-reuse)). It is a new variant rather
+`sentinel_link::session`). It is a new variant rather
 than a field because postcard decodes exactly the field list its reader knows (see
 [Protocol 7 additions](#protocol-7-additions)). `REUSE_MIN` is 16: a session below it is sent
 `Context3`, which cannot state the flag, so a worker more than one release behind is never told a run

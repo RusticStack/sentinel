@@ -291,8 +291,22 @@ fn one_hundred_sessions_connect_and_take_their_share_of_the_burst() {
         sims.push(Arc::clone(&sim));
         let stop = Arc::clone(&stop);
         threads.push(thread::spawn(move || -> Result<(), Error> {
-            let config = tls::client_config(identity, fingerprint).unwrap();
-            let mut link = session::connect(addr, config, id, "fleet", hello(), None, capacity())?;
+            let config = tls::client(identity, fingerprint).unwrap();
+            // The controller holds the handshakes of one address to a share of its pool and sheds the rest, which
+            // dial again, as a worker does.
+            let mut link = loop {
+                match session::connect(
+                    &addr.into(),
+                    &Default::default(),
+                    &config,
+                    id,
+                    hello(),
+                    capacity(),
+                ) {
+                    Err(Error::NoAnswer) => thread::sleep(Duration::from_millis(50)),
+                    connected => break connected?,
+                }
+            };
             link.send_profile(&profile(index))?;
             link.run(&*sim, || stop.load(Ordering::Relaxed))
         }));

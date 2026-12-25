@@ -3,7 +3,7 @@
 //! A hit is only worth having while restoring it costs less than rebuilding what it holds. The book keeps one
 //! bounded estimate of each, per class, as an exponentially weighted mean: restore samples come from the attempts'
 //! own restore stats ([`CostBook::observe`]), rebuild samples from whoever measured a cold rebuild of the same
-//! class on this worker ([`CostBook::record_rebuild`]), such as the B05 harness, or inferred from the attempts
+//! class on this worker ([`CostBook::record_rebuild`]), or inferred from the attempts
 //! themselves ([`CostBook::observe_run`]). An estimate is withheld until
 //! [`MIN_SAMPLES`] samples exist, so one outlier never decides a class, and a class without a settled rebuild
 //! estimate falls back to the fixed default in [`crate::attach`].

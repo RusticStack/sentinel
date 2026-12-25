@@ -1,4 +1,4 @@
-//! Controller-owned enrollment policy (Q11): ceilings, priority, the bound node key and uninstall.
+//! Controller-owned enrollment policy: ceilings, priority and uninstall.
 
 use sentinel_auth::secret::{Digest, Secret};
 use sentinel_core::{
@@ -13,7 +13,7 @@ use sentinel_store::{
     dispatch::{self, Capacity},
     runs,
     tenancy::{self, PoolKind},
-    workers::{self, EnrollmentTerms, HostPolicy, NodeKey, Presentation},
+    workers::{self, EnrollmentTerms, HostPolicy, Presentation},
 };
 
 const NOW: UnixMillis = UnixMillis(1_000);
@@ -34,10 +34,6 @@ fn negotiated() -> Negotiated {
 
 fn fingerprint() -> Digest {
     Secret::generate().digest()
-}
-
-fn key(byte: u8) -> NodeKey {
-    [byte; 32]
 }
 
 struct Fixture {
@@ -84,17 +80,16 @@ fn fixture() -> Fixture {
     }
 }
 
-fn terms(f: &Fixture, policy: HostPolicy, tailcat: bool) -> EnrollmentTerms {
+fn terms(f: &Fixture, policy: HostPolicy) -> EnrollmentTerms {
     EnrollmentTerms {
         pool: f.pool,
         lifetime_ms: 60_000,
         policy,
-        tailcat,
     }
 }
 
-fn issue(f: &Fixture, policy: HostPolicy, tailcat: bool) -> workers::Enrollment {
-    let terms = terms(f, policy, tailcat);
+fn issue(f: &Fixture, policy: HostPolicy) -> workers::Enrollment {
+    let terms = terms(f, policy);
     f.store
         .writer()
         .write(move |tx| workers::issue_enrollment_with(tx, Authority::HostLocal, terms, NOW))
@@ -106,13 +101,12 @@ fn redeem(
     enrollment: &workers::Enrollment,
     worker: WorkerId,
     fp: Digest,
-    node_key: Option<NodeKey>,
 ) -> Result<Option<workers::Worker>, Error> {
     let mut text = String::new();
     enrollment.secret.expose(&mut text);
     let secret = Secret::parse(&text).unwrap();
     f.store.writer().write(move |tx| {
-        workers::redeem_bound(
+        workers::redeem(
             tx,
             &secret,
             Presentation {
@@ -121,8 +115,8 @@ fn redeem(
                 name: "builder",
                 negotiated: negotiated(),
             },
-            node_key,
             at(2_000),
+            workers::UNATTRIBUTED,
         )
     })
 }
@@ -162,24 +156,29 @@ fn capacity(f: &Fixture, worker: WorkerId) -> Capacity {
 #[test]
 fn an_enrollment_carries_its_ceilings_and_priority_onto_the_worker() {
     let f = fixture();
-    let enrollment = issue(&f, policy(), false);
+    let enrollment = issue(&f, policy());
     assert_eq!(enrollment.policy, policy());
     let (worker, fp) = (WorkerId::new(), fingerprint());
-    let enrolled = redeem(&f, &enrollment, worker, fp, None).unwrap().unwrap();
+    let enrolled = redeem(&f, &enrollment, worker, fp).unwrap().unwrap();
     assert_eq!(enrolled.policy, policy());
     let known = f.store.read(|c| workers::authenticate(c, &fp)).unwrap();
     assert_eq!(known.policy, policy());
-    assert_eq!(known.node_key, None);
 
-    // The legacy issue call is the neutral policy: no ceilings, priority zero, no node key.
+    // The plain issue call is the neutral policy: no ceilings, priority zero.
     let pool = f.pool;
-    let legacy = f
+    let plain = f
         .store
         .writer()
         .write(move |tx| workers::issue_enrollment(tx, Authority::HostLocal, pool, 60_000, NOW))
         .unwrap();
-    assert_eq!(legacy.policy, HostPolicy::default());
-    assert!(!legacy.tailcat);
+    assert_eq!(plain.policy, HostPolicy::default());
+
+    // The terms cannot be rewritten through raw SQL either.
+    let raw = f.store.writer().write(move |tx| {
+        tx.execute("UPDATE worker_enrollments SET priority = 100", [])?;
+        Ok(())
+    });
+    assert!(matches!(raw, Err(Error::Sqlite(_))));
 }
 
 #[test]
@@ -207,7 +206,7 @@ fn ceilings_and_priority_are_validated_and_platform_only() {
             ..HostPolicy::default()
         },
     ] {
-        let terms = terms(&f, bad, false);
+        let terms = terms(&f, bad);
         let refused = f
             .store
             .writer()
@@ -219,7 +218,7 @@ fn ceilings_and_priority_are_validated_and_platform_only() {
         ));
     }
     let member = Principal::new(UserId::new(), P::ALL, None, None);
-    let terms = terms(&f, policy(), false);
+    let terms = terms(&f, policy());
     let refused = f
         .store
         .writer()
@@ -231,135 +230,11 @@ fn ceilings_and_priority_are_validated_and_platform_only() {
 }
 
 #[test]
-fn a_tailcat_enrollment_binds_the_fingerprint_and_the_node_key_together() {
-    let f = fixture();
-    let enrollment = issue(&f, HostPolicy::default(), true);
-    let (worker, fp) = (WorkerId::new(), fingerprint());
-
-    // Without the node key the enrollment is refused and stays redeemable by the real machine.
-    assert!(redeem(&f, &enrollment, worker, fp, None).unwrap().is_none());
-    let enrolled = redeem(&f, &enrollment, worker, fp, Some(key(7)))
-        .unwrap()
-        .unwrap();
-    assert_eq!(enrolled.node_key, Some(key(7)));
-
-    let known = f
-        .store
-        .read(|c| workers::authenticate_bound(c, &fp, &key(7)))
-        .unwrap();
-    assert_eq!(known.id, worker);
-    // The right fingerprint with another worker's key, and the reverse, is no worker at all.
-    assert!(matches!(
-        f.store
-            .read(|c| workers::authenticate_bound(c, &fp, &key(8))),
-        Err(Error::NotFound)
-    ));
-    assert!(matches!(
-        f.store
-            .read(|c| workers::authenticate_bound(c, &fingerprint(), &key(7))),
-        Err(Error::NotFound)
-    ));
-    assert_eq!(
-        f.store.read(workers::admitted_node_keys).unwrap(),
-        vec![(worker, key(7))]
-    );
-
-    // Single use: a spent enrollment admits nothing else.
-    assert!(
-        redeem(
-            &f,
-            &enrollment,
-            WorkerId::new(),
-            fingerprint(),
-            Some(key(9))
-        )
-        .unwrap()
-        .is_none()
-    );
-}
-
-#[test]
-fn a_direct_tls_enrollment_refuses_a_node_key_and_the_reverse() {
-    let f = fixture();
-    let direct = issue(&f, HostPolicy::default(), false);
-    assert!(
-        redeem(&f, &direct, WorkerId::new(), fingerprint(), Some(key(1)))
-            .unwrap()
-            .is_none()
-    );
-    let fp = fingerprint();
-    let enrolled = redeem(&f, &direct, WorkerId::new(), fp, None)
-        .unwrap()
-        .unwrap();
-    assert_eq!(enrolled.node_key, None);
-    // No key was bound, so the bound lookup never matches this worker.
-    assert!(matches!(
-        f.store
-            .read(|c| workers::authenticate_bound(c, &fp, &key(1))),
-        Err(Error::NotFound)
-    ));
-    assert!(
-        f.store
-            .read(workers::admitted_node_keys)
-            .unwrap()
-            .is_empty()
-    );
-}
-
-#[test]
-fn a_node_key_belongs_to_one_identity_for_good() {
-    let f = fixture();
-    let first = issue(&f, HostPolicy::default(), true);
-    let worker = WorkerId::new();
-    redeem(&f, &first, worker, fingerprint(), Some(key(3)))
-        .unwrap()
-        .unwrap();
-
-    // A second enrollment cannot claim the key; it stays unspent for the real machine.
-    let second = issue(&f, HostPolicy::default(), true);
-    assert!(matches!(
-        redeem(&f, &second, WorkerId::new(), fingerprint(), Some(key(3))),
-        Err(Error::Conflict)
-    ));
-    // Not even after the first worker is revoked: a retired key is never admitted again.
-    f.store
-        .writer()
-        .write(move |tx| workers::revoke(tx, Authority::HostLocal, worker, at(3_000)))
-        .unwrap();
-    assert!(
-        f.store
-            .read(workers::admitted_node_keys)
-            .unwrap()
-            .is_empty(),
-        "a revoked worker's key leaves the allow list"
-    );
-    assert!(matches!(
-        redeem(&f, &second, WorkerId::new(), fingerprint(), Some(key(3))),
-        Err(Error::Conflict)
-    ));
-    redeem(&f, &second, WorkerId::new(), fingerprint(), Some(key(4)))
-        .unwrap()
-        .unwrap();
-
-    // The key and the enrollment terms cannot be rewritten through raw SQL either.
-    let raw = f.store.writer().write(move |tx| {
-        tx.execute("UPDATE workers SET node_key = X'00'", [])?;
-        Ok(())
-    });
-    assert!(matches!(raw, Err(Error::Sqlite(_))));
-    let raw = f.store.writer().write(move |tx| {
-        tx.execute("UPDATE worker_enrollments SET priority = 100", [])?;
-        Ok(())
-    });
-    assert!(matches!(raw, Err(Error::Sqlite(_))));
-}
-
-#[test]
 fn reported_capacity_never_exceeds_the_approved_ceilings() {
     let f = fixture();
-    let enrollment = issue(&f, policy(), false);
+    let enrollment = issue(&f, policy());
     let worker = WorkerId::new();
-    redeem(&f, &enrollment, worker, fingerprint(), None)
+    redeem(&f, &enrollment, worker, fingerprint())
         .unwrap()
         .unwrap();
 
@@ -388,9 +263,9 @@ fn reported_capacity_never_exceeds_the_approved_ceilings() {
 #[test]
 fn a_ceiling_reduction_applies_at_once_and_never_to_accepted_work() {
     let f = fixture();
-    let enrollment = issue(&f, HostPolicy::default(), false);
+    let enrollment = issue(&f, HostPolicy::default());
     let worker = WorkerId::new();
-    redeem(&f, &enrollment, worker, fingerprint(), None)
+    redeem(&f, &enrollment, worker, fingerprint())
         .unwrap()
         .unwrap();
     report(&f, worker, 8_000, 16 << 30, 100 << 30);
@@ -489,11 +364,9 @@ jobs:
 #[test]
 fn an_uninstall_drains_now_and_revokes_once_accepted_work_has_settled() {
     let f = fixture();
-    let enrollment = issue(&f, HostPolicy::default(), true);
+    let enrollment = issue(&f, HostPolicy::default());
     let (worker, fp) = (WorkerId::new(), fingerprint());
-    redeem(&f, &enrollment, worker, fp, Some(key(5)))
-        .unwrap()
-        .unwrap();
+    redeem(&f, &enrollment, worker, fp).unwrap().unwrap();
     report(&f, worker, 4_000, 8 << 30, 10 << 30);
 
     let (tenant, repo, pool) = (f.tenant, f.repo, f.pool);
@@ -589,7 +462,7 @@ jobs:
         .unwrap();
     assert!(none.is_none(), "an uninstalling worker is drained");
 
-    // Once the attempt is released the next pass revokes the identity and its node key.
+    // Once the attempt is released the next pass revokes the identity.
     let attempt = offer.attempt;
     f.store
         .writer()
@@ -605,12 +478,6 @@ jobs:
         f.store.read(|c| workers::authenticate(c, &fp)),
         Err(Error::NotFound)
     ));
-    assert!(
-        f.store
-            .read(workers::admitted_node_keys)
-            .unwrap()
-            .is_empty()
-    );
     assert!(!f.store.read(workers::uninstalling).unwrap());
     assert!(f.store.read(|c| workers::revoked(c, worker)).unwrap());
     // An uninstall request cannot be withdrawn, even through raw SQL.
@@ -619,27 +486,4 @@ jobs:
         Ok(())
     });
     assert!(matches!(raw, Err(Error::Sqlite(_))));
-}
-
-#[test]
-fn node_keys_parse_from_the_helper_spelling_only() {
-    let hex = "ab".repeat(32);
-    assert_eq!(
-        workers::parse_node_key(&format!("nodekey:{hex}")),
-        Some([0xab; 32])
-    );
-    assert_eq!(
-        workers::parse_node_key(&format!(" nodekey:{} \n", hex.to_uppercase())),
-        Some([0xab; 32])
-    );
-    for bad in [
-        "",
-        "nodekey:",
-        &format!("nodekey:{}", "ab".repeat(31)),
-        &format!("nodekey:{}z", "ab".repeat(31)),
-        &format!("key:{hex}"),
-        &format!("nodekey:{}é", "ab".repeat(31)),
-    ] {
-        assert_eq!(workers::parse_node_key(bad), None, "{bad}");
-    }
 }

@@ -180,7 +180,7 @@ fn entry(label: &str) -> Entry {
         .unwrap_or(Entry::Keep(KeepReason::NoClass))
 }
 
-/// `blacksmith-<n>vcpu-<os>-<version>`, the labels the B11 reference runner names.
+/// `blacksmith-<n>vcpu-<os>-<version>`, the labels of Blacksmith's hosted runners.
 fn blacksmith(label: &str) -> Option<Entry> {
     let rest = label.strip_prefix("blacksmith-")?;
     let (vcpus, rest) = digits_vcpu(rest)?;
