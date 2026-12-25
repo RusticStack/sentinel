@@ -1511,10 +1511,9 @@ fn run_listing_pages_with_a_next_cursor() {
         .as_str()
         .expect("a third run exists")
         .to_owned();
-    assert_eq!(first["runs"][1]["id"], next.as_str());
     let (status, second) = get(
         &d,
-        &format!("/api/v1/tenants/acme/repos/app/runs?limit=2&before={next}"),
+        &format!("/api/v1/tenants/acme/repos/app/runs?limit=2&after={next}"),
     );
     assert_eq!(status, 200, "{second}");
     assert_eq!(second["runs"].as_array().unwrap().len(), 1);
@@ -1530,16 +1529,14 @@ fn run_listing_pages_with_a_next_cursor() {
     let mut expected: Vec<String> = ids.iter().map(ToString::to_string).collect();
     expected.sort();
     assert_eq!(listed, expected);
-    let (status, _) = get(&d, "/api/v1/tenants/acme/repos/app/runs?before=nope");
-    assert_eq!(status, 400);
-    let (status, _) = get(
-        &d,
-        &format!(
-            "/api/v1/tenants/acme/repos/app/runs?before={}",
-            RunId::new()
-        ),
-    );
-    assert_eq!(status, 404);
+    for bad in ["nope", "1", "x.run_1"] {
+        let path = format!("/api/v1/tenants/acme/repos/app/runs?after={bad}");
+        let (status, body) = get(&d, &path);
+        assert_eq!(
+            (status, body["code"].as_str()),
+            (400, Some("invalid_cursor"))
+        );
+    }
 }
 
 #[test]

@@ -664,6 +664,7 @@ pub(crate) fn route(
                 "rollback",
             ],
         ) => crate::rollback::rollback(state, request, slug, name),
+        ("GET", ["api", "v1", "runs"]) => views::feed(state, request, query),
         ("GET", ["api", "v1", "runs", run, "wait"]) => run_wait(state, request, run, query),
         ("GET", ["api", "v1", "runs", run, "pipeline"]) => {
             let who = identify(state, request, false)?;
@@ -722,15 +723,29 @@ pub(crate) fn route(
             let who = identify(state, request, false)?;
             auth::require_scope(&who, Scopes::RUNS_READ)?;
             let run: RunId = id(run, "run")?;
-            let view = state
+            let known = header_value(request, "if-none-match");
+            let (tag, view) = state
                 .store
                 .read(|c| {
-                    let repo = lookup::run_repo(c, run)?;
-                    let tenant = authz::require_repo(c, who.principal, repo, Permissions::READ)?;
-                    status::run(c, tenant, run)
+                    let snapshot = c.unchecked_transaction()?;
+                    let repo = lookup::run_repo(&snapshot, run)?;
+                    let tenant =
+                        authz::require_repo(&snapshot, who.principal, repo, Permissions::READ)?;
+                    // Weak: the version covers what a job does, not a renamed account beside it.
+                    let version = status::run_version(&snapshot, tenant, run)?.version;
+                    let tag = format!("W/\"{version:016x}\"");
+                    let unchanged = known.is_some_and(|k| k.split(',').any(|t| t.trim() == tag));
+                    let view = (!unchanged)
+                        .then(|| status::run(&snapshot, tenant, run))
+                        .transpose()?;
+                    Ok((tag, view))
                 })
                 .map_err(store_error)?;
-            ok(run_json(&view))
+            let tag = vec![header("etag", &tag)];
+            Ok(match view {
+                Some(view) => Reply::Json(200, run_json(&view), tag),
+                None => Reply::Empty(304, tag),
+            })
         }
         ("POST", ["api", "v1", "runs", run, "cancel"]) => {
             let who = identify(state, request, true)?;
@@ -1125,12 +1140,35 @@ fn run_state(state: RunState) -> &'static str {
     }
 }
 
+fn parse_run_state(name: &str) -> Option<RunState> {
+    use sentinel_core::Outcome as O;
+    [RunState::Pending, RunState::Active]
+        .into_iter()
+        .chain(
+            [
+                O::Passed,
+                O::Skipped,
+                O::Canceled,
+                O::TimedOut,
+                O::Failed,
+                O::InfraFailed,
+            ]
+            .map(RunState::Terminal),
+        )
+        .find(|state| run_state(*state) == name)
+}
+
 fn run_json(view: &status::RunStatus) -> Value {
     let mut run = json!({
         "id": view.id.to_string(),
         "tenant": view.tenant.to_string(),
         "repo": view.repo.to_string(),
+        "repository": { "tenant": view.tenant_slug, "name": view.repo_name },
         "sha": view.sha,
+        "ref": view.ref_name,
+        "pr": view.pr_number,
+        "subject": view.subject,
+        "author": view.author,
         "created_ms": view.created.0,
         "cancel_requested": view.cancel_requested,
         "state": run_state(view.state),
@@ -1867,6 +1905,7 @@ fn attempt_logs(state: &State, request: &mut Request, attempt: &str, query: &str
             "gaps": [],
             "next_after": null,
             "step_done": false,
+            "first_line": null,
             "frames": [],
             "expired_ms": expired.0,
         }));
@@ -1949,6 +1988,19 @@ fn attempt_logs(state: &State, request: &mut Request, attempt: &str, query: &str
                 StoreError::NotFound => state.logs.tail_legacy_page(attempt, after, page, step),
                 e => Err(e),
             })
+            .or_else(|e| match e {
+                // A log that has not begun is waited for like the next line of one that has. Once its attempt is
+                // over there is nothing to wait for.
+                StoreError::NotFound if wait && log_may_begin(state, attempt)? => Ok(logs::Tail {
+                    frames: Vec::new(),
+                    first_line: None,
+                    complete: false,
+                    gaps: Vec::new(),
+                    next_after: None,
+                    step_done: false,
+                }),
+                e => Err(e),
+            })
             .map_err(store_error)
     };
     let changes = state.logs.changes();
@@ -1985,7 +2037,8 @@ fn attempt_logs(state: &State, request: &mut Request, attempt: &str, query: &str
         }
         seen = next;
         let moved = state.logs.frontier(attempt);
-        if moved == frontier {
+        // Without an open writer the log may have begun and ended since: only its files know.
+        if moved == frontier && moved.is_some() {
             continue;
         }
         frontier = moved;
@@ -2012,6 +2065,7 @@ fn attempt_logs(state: &State, request: &mut Request, attempt: &str, query: &str
         "next_after": tail.next_after,
         "next": next.to_string(),
         "step_done": tail.step_done,
+        "first_line": tail.first_line,
         "frames": tail.frames.iter().map(|f| json!({
             "seq": f.seq, "step": f.step,
             "stream": stream_name(f.stream),
@@ -2072,18 +2126,26 @@ fn ready(state: &State) -> Route {
     ))
 }
 
+fn log_may_begin(state: &State, attempt: AttemptId) -> Result<bool, StoreError> {
+    let standing = state
+        .store
+        .read(|c| sentinel_store::retention::log_standing(c, attempt))?;
+    Ok(standing.released.is_none())
+}
+
+/// A run's version as its answers write it.
+fn run_version(text: &str) -> Result<u64, ApiError> {
+    (text.len() == 16)
+        .then(|| u64::from_str_radix(text, 16).ok())
+        .flatten()
+        .ok_or_else(|| err(ErrorCode::InvalidRequest, "a run version is 16 hex digits"))
+}
+
 fn run_wait(state: &State, request: &mut Request, run: &str, query: &str) -> Route {
     let who = identify(state, request, false)?;
     auth::require_scope(&who, Scopes::RUNS_READ)?;
     let run: RunId = id(run, "run")?;
-    let since = query_param(query, "since")
-        .map(|v| {
-            (v.len() == 16)
-                .then(|| u64::from_str_radix(v, 16).ok())
-                .flatten()
-                .ok_or_else(|| err(ErrorCode::InvalidRequest, "since must be 16 hex digits"))
-        })
-        .transpose()?;
+    let since = query_param(query, "since").map(run_version).transpose()?;
     let timeout_ms = match query_param(query, "timeout_ms") {
         None => MAX_WAIT_MS,
         Some(v) => v

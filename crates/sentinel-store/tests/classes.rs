@@ -814,6 +814,11 @@ fn database_at_latest_without_classes(path: &Path) {
          ALTER TABLE jobs DROP COLUMN locks;
          ALTER TABLE jobs DROP COLUMN lock_wait;
          ALTER TABLE runs DROP COLUMN reuse_fresh;
+         DROP TRIGGER run_state_started; DROP TRIGGER run_state_settled; DROP TRIGGER run_state_added;
+         DROP INDEX runs_by_state;
+         ALTER TABLE runs DROP COLUMN state;
+         ALTER TABLE webhook_deliveries DROP COLUMN subject;
+         ALTER TABLE webhook_deliveries DROP COLUMN author;
          DROP TRIGGER secret_version_destroyed;
          DROP TRIGGER oauth_grant_family;
          DROP INDEX oauth_grants_by_family;

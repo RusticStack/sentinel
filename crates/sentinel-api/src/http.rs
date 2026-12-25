@@ -275,6 +275,7 @@ fn reason(status: u16) -> &'static str {
         206 => "Partial Content",
         302 => "Found",
         303 => "See Other",
+        304 => "Not Modified",
         400 => "Bad Request",
         401 => "Unauthorized",
         403 => "Forbidden",
@@ -1002,7 +1003,10 @@ impl Request<'_> {
         for h in &response.headers {
             let _ = write!(head, "{}: {}\r\n", h.field.0, h.value.0);
         }
-        if let Some(len) = response.len {
+        // A 304 has no body, and a length on it would claim to be the document's.
+        if let Some(len) = response.len
+            && response.status != 304
+        {
             let _ = write!(head, "content-length: {len}\r\n");
         }
         if close {

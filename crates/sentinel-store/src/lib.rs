@@ -9,6 +9,7 @@ pub mod classes;
 pub mod codec;
 pub mod dispatch;
 pub mod email;
+pub mod feed;
 pub mod github_app;
 pub mod github_events;
 pub mod github_members;

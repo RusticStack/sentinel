@@ -101,13 +101,13 @@ pub fn prepare_tool(
     };
     let result = match name {
         "list_runs" => {
-            let a = checked_args(args, &["tenant", "repo", "limit", "before"])?;
+            let a = checked_args(args, &["tenant", "repo", "limit", "after"])?;
             let tenant = tenant(a, default_tenant)?;
             let repo = required_string(a, "repo", 128)?;
             safe_segment("repository", repo)?;
             let limit = optional_u64(a, "limit", 1, 100)?.unwrap_or(20);
-            let before = optional_string(a, "before", 64)?;
-            if let Some(value) = before {
+            let after = optional_string(a, "after", 64)?;
+            if let Some(value) = after {
                 safe_segment("cursor", value)?;
             }
             api(
@@ -116,7 +116,7 @@ pub fn prepare_tool(
                     &format!("/api/v1/tenants/{tenant}/repos/{repo}/runs"),
                     &[
                         ("limit", Some(limit.to_string())),
-                        ("before", before.map(str::to_owned)),
+                        ("after", after.map(str::to_owned)),
                     ],
                 ),
                 Value::Null,
@@ -659,7 +659,7 @@ pub fn tool_definitions() -> Vec<Value> {
         tool(
             "list_runs",
             "List repository runs newest first. Repository authorization is checked by the controller.",
-            json!({"tenant":tenant,"repo":text,"limit":{"type":"integer","minimum":1,"maximum":100},"before":{"type":"string","maxLength":64}}),
+            json!({"tenant":tenant,"repo":text,"limit":{"type":"integer","minimum":1,"maximum":100},"after":{"type":"string","maxLength":64}}),
             &["repo"],
             READ,
         ),

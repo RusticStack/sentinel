@@ -23,6 +23,44 @@ pub fn verify_signature(secret: &[u8], body: &[u8], signature: &str) -> bool {
     ring::hmac::verify(&key, body, &expected).is_ok()
 }
 
+/// What an event says its change is and who made it: text for display, whose author chose it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct About {
+    /// The commit's subject line, or the pull request's title.
+    pub subject: Option<String>,
+    pub author: Option<String>,
+}
+
+pub const MAX_SUBJECT_CHARS: usize = 256;
+pub const MAX_AUTHOR_CHARS: usize = 128;
+
+impl About {
+    fn commit(commit: Option<&Value>) -> About {
+        let author = commit.and_then(|c| c.get("author"));
+        About {
+            subject: line(commit.and_then(|c| c.get("message")), MAX_SUBJECT_CHARS),
+            author: line(author.and_then(|a| a.get("name")), MAX_AUTHOR_CHARS),
+        }
+    }
+}
+
+/// The first line of a text, cut to length, without the characters that would move or reorder what is shown around it.
+fn line(value: Option<&Value>, max_chars: usize) -> Option<String> {
+    let text: String = value?
+        .as_str()?
+        .trim_start()
+        .lines()
+        .next()?
+        .trim_end()
+        .chars()
+        .filter(|c| {
+            !c.is_control() && !matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        })
+        .take(max_chars)
+        .collect();
+    (!text.is_empty()).then_some(text)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Push {
     pub installation: u64,
@@ -33,6 +71,7 @@ pub struct Push {
     pub created: bool,
     pub deleted: bool,
     pub forced: bool,
+    pub about: About,
 }
 
 pub fn parse_push(body: &[u8]) -> Result<Push> {
@@ -72,6 +111,7 @@ pub fn parse_push(body: &[u8]) -> Result<Push> {
         created: flag("created"),
         deleted: flag("deleted"),
         forced: flag("forced"),
+        about: About::commit(object.get("head_commit")),
     })
 }
 
@@ -88,6 +128,7 @@ pub struct PullRequest {
     pub base_ref: String,
     pub base_sha: String,
     pub merge_sha: Option<String>,
+    pub about: About,
 }
 
 pub fn parse_pull_request(body: &[u8]) -> Result<PullRequest> {
@@ -165,6 +206,13 @@ pub fn parse_pull_request(body: &[u8]) -> Result<PullRequest> {
         base_ref: text(base, "ref", 512)?,
         base_sha: text(base, "sha", 64)?,
         merge_sha,
+        about: About {
+            subject: line(pull.get("title"), MAX_SUBJECT_CHARS),
+            author: line(
+                pull.get("user").and_then(|u| u.get("login")),
+                MAX_AUTHOR_CHARS,
+            ),
+        },
     })
 }
 
@@ -182,6 +230,7 @@ pub struct MergeGroup {
     pub base_sha: String,
     /// Why GitHub destroyed the group (`merged`, `dequeued`, `invalidated`), if it said.
     pub reason: Option<String>,
+    pub about: About,
 }
 
 pub fn parse_merge_group(body: &[u8]) -> Result<MergeGroup> {
@@ -251,6 +300,7 @@ pub fn parse_merge_group(body: &[u8]) -> Result<MergeGroup> {
         base_ref: text(group, "base_ref", 512)?,
         base_sha: text(group, "base_sha", 64)?,
         reason,
+        about: About::commit(group.get("head_commit")),
     })
 }
 
@@ -677,6 +727,26 @@ mod tests {
             parse_pull_request(&serde_json::to_vec(&bad_sha).unwrap()).is_ok(),
             "bounds are the ingest's job"
         );
+    }
+
+    #[test]
+    fn a_change_is_described_by_one_bounded_line_and_never_refused_for_it() {
+        let commit = |message: Value, author: Value| {
+            About::commit(Some(
+                &serde_json::json!({"message": message, "author": {"name": author}}),
+            ))
+        };
+        let about = commit(
+            "Fix the\u{202e} \u{7}bell\r\n\nLong body".into(),
+            "Ada L.".into(),
+        );
+        assert_eq!(about.subject.as_deref(), Some("Fix the bell"));
+        assert_eq!(about.author.as_deref(), Some("Ada L."));
+        let about = commit("é".repeat(5_000).into(), "x".repeat(5_000).into());
+        assert_eq!(about.subject.unwrap().chars().count(), MAX_SUBJECT_CHARS);
+        assert_eq!(about.author.unwrap().len(), MAX_AUTHOR_CHARS);
+        assert_eq!(commit("\n\n".into(), 7.into()), About::default());
+        assert_eq!(About::commit(None), About::default());
     }
 
     #[test]
