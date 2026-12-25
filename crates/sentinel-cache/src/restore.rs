@@ -1,26 +1,31 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs,
     io::{self, Read},
     path::{Path, PathBuf},
-    time::Instant,
+    time::{Duration, Instant, SystemTime},
 };
 
-use sentinel_pipeline::schema::{Cache, valid_cache_path, valid_relative_path};
+use sentinel_pipeline::schema::{Cache, valid_cache_path};
+use sentinel_protocol::cache::Class;
 
 use crate::{
     attach::{self, Attached, Stats, Target, entry_key},
-    clone::{self, Backend},
+    clone::{self, Backend, Times, Tree},
     lease::{self, Lease},
-    manifest::{self, FileEntry, FilesBlob, Request},
+    manifest::{self, Basis, FilesBlob, Request},
     outcome::{Miss, Outcome},
     publish::MAX_WALK_DEPTH,
     scope::{self, Scope},
+    settled, times,
 };
 
 const MAX_CURRENT_BYTES: u64 = 128;
 
 const FIRST_TOUCH_BYTES: usize = 4 * 1024;
+
+/// How far behind the clock a file's time may be: file systems stamp from the kernel's last tick.
+const TIME_TICK: Duration = Duration::from_millis(20);
 
 fn ns(started: Instant) -> u64 {
     started.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64
@@ -32,6 +37,12 @@ pub struct Context<'a> {
     pub workspace: &'a Path,
     pub workspace_mount: &'a str,
     pub backend: Backend,
+    /// When the checkout of this workspace began. No file it wrote is older, and nothing restored may be as new:
+    /// a tool that compares times would take it for newer than a source that changed.
+    pub checkout_began: SystemTime,
+    /// The compiler entries already restored into this workspace. Restore those first: what they were built beside
+    /// decides which times every other entry's files get.
+    pub compiled: &'a [Attached],
 }
 
 pub fn restore(
@@ -61,6 +72,9 @@ pub fn restore_remote(
         compat,
         generation: None,
         outcome: Outcome::Miss(Miss::Absent),
+        refused: false,
+        basis: Basis::default(),
+        at: None,
         targets: Vec::with_capacity(decl.paths.len()),
         lease: None,
         stats: Stats::default(),
@@ -73,6 +87,7 @@ pub fn restore_remote(
         usable &= miss.is_none();
     }
     if !usable {
+        attached.refused = true;
         attached.outcome = Outcome::Miss(Miss::Invalid);
         return attached;
     }
@@ -109,6 +124,7 @@ pub fn restore_remote(
                 scope: &attached.scope,
                 key: &attached.key,
                 compat: &attached.compat,
+                paths: attached.paths(),
             };
             current(&entry_dir)
                 .map(|(name, dir)| (name, dir.clone(), manifest::lookup(&dir, &want)))
@@ -141,17 +157,12 @@ pub fn restore_remote(
 
     let started = Instant::now();
     attached.stats.reflink = env.backend == Backend::Reflink;
-    match materialize(
-        &gen_dir,
-        &hit.manifest,
-        &attached.targets,
-        env.backend,
-        &mut attached.stats,
-    ) {
+    match materialize(env, &gen_dir, &hit.manifest, &mut attached) {
         Ok(blob) => {
             attached.stats.clone_ns = Some(ns(started));
             attached.stats.first_touch_ns = first_touch(&blob, &attached.targets);
             crate::gc::touch(&entry_dir);
+            attached.basis = blob.basis;
             attached.generation = Some(name);
             attached.lease = Some(lease);
             attached.outcome = Outcome::Hit(hit);
@@ -218,21 +229,24 @@ pub(crate) fn files_blob(gen_dir: &Path, manifest: &manifest::Manifest) -> Resul
     FilesBlob::decode(&raw)
 }
 
+/// The target a payload path belongs to and the path below it, which is empty for the target itself.
 fn payload_parts(path: &str) -> Option<(usize, &str)> {
     let rest = path.strip_prefix("payload/")?;
-    let (index, rel) = rest.split_once('/')?;
-    if rel.is_empty() {
-        return None;
-    }
+    let (index, rel) = rest.split_once('/').unwrap_or((rest, ""));
     Some((index.parse().ok()?, rel))
 }
 
-fn check_payload_tree(src: &Path, listed: &HashMap<&str, &FileEntry>) -> Result<(), Miss> {
+fn check_payload_tree(src: &Path, listed: &Tree<'_>) -> Result<(), Miss> {
+    let files: HashMap<&str, u64> = listed.files.iter().map(|(p, e)| (*p, e.size)).collect();
+    let dirs: HashSet<&str> = listed.dirs.iter().map(|(p, _)| *p).collect();
+    if files.len() != listed.files.len() || dirs.len() != listed.dirs.len() {
+        return Err(Miss::Invalid);
+    }
     let mut stack = vec![(src.to_path_buf(), String::new(), 0usize)];
     let mut seen = 0usize;
     let mut key = String::new();
     while let Some((dir, rel, depth)) = stack.pop() {
-        if depth >= MAX_WALK_DEPTH {
+        if depth >= MAX_WALK_DEPTH || !dirs.contains(rel.as_str()) {
             return Err(Miss::Corrupt);
         }
         let entries = match fs::read_dir(&dir) {
@@ -258,68 +272,84 @@ fn check_payload_tree(src: &Path, listed: &HashMap<&str, &FileEntry>) -> Result<
             key.push_str(name);
             if meta.is_dir() {
                 stack.push((child.path(), key.clone(), depth + 1));
-            } else if meta.is_file() {
-                match listed.get(key.as_str()) {
-                    Some(entry) if entry.size == meta.len() => seen += 1,
-                    _ => return Err(Miss::Corrupt),
-                }
+            } else if meta.is_file() && files.get(key.as_str()) == Some(&meta.len()) {
+                seen += 1;
             } else {
                 return Err(Miss::Corrupt);
             }
         }
     }
-    if seen != listed.len() {
+    if seen != files.len() {
         return Err(Miss::Corrupt);
     }
     Ok(())
 }
 
+fn trees(blob: &FilesBlob, targets: usize) -> Option<Vec<Tree<'_>>> {
+    let mut trees: Vec<Tree<'_>> = (0..targets).map(|_| Tree::default()).collect();
+    for dir in &blob.dirs {
+        let (index, rel) = payload_parts(&dir.path)?;
+        trees.get_mut(index)?.dirs.push((rel, dir.mtime));
+    }
+    for entry in &blob.entries {
+        let (index, rel) = payload_parts(&entry.path).filter(|(_, rel)| !rel.is_empty())?;
+        trees.get_mut(index)?.files.push((rel, entry));
+    }
+    Some(trees)
+}
+
+/// The times a generation's files get. A dependency that a restored compiler output was not built with has to look
+/// newer than that output, however old it is, and still older than every source.
+fn times_for(env: &Context<'_>, manifest: &manifest::Manifest, before: SystemTime) -> Times {
+    if manifest.boundary.class == Class::Compiler {
+        return Times::Listed;
+    }
+    let mut times = Times::Listed;
+    for compiled in env.compiled.iter().filter(|c| c.outcome.is_hit()) {
+        times = match (compiled.basis.with(&manifest.files_digest), times) {
+            (None, _) => return Times::At(times::to_ns(before)),
+            (Some(b), Times::At(at)) => Times::At(b.at.map_or(at, |own| own.max(at))),
+            (Some(b), times) => b.at.map_or(times, Times::At),
+        };
+    }
+    times
+}
+
 pub(crate) fn materialize(
+    env: &Context<'_>,
     gen_dir: &Path,
     manifest: &manifest::Manifest,
-    targets: &[Target],
-    backend: Backend,
-    stats: &mut Stats,
+    attached: &mut Attached,
 ) -> Result<FilesBlob, Miss> {
+    let targets = &attached.targets;
     let blob = files_blob(gen_dir, manifest)?;
-    let mut listed: Vec<HashMap<&str, &FileEntry>> =
-        targets.iter().map(|_| HashMap::new()).collect();
-    for entry in &blob.entries {
-        let ok = valid_relative_path(&entry.path)
-            && payload_parts(&entry.path).is_some_and(|(i, rel)| {
-                i < targets.len() && listed[i].insert(rel, entry).is_none()
-            });
-        if !ok {
-            return Err(Miss::Invalid);
-        }
-    }
-    let mut sources = Vec::with_capacity(targets.len());
-    for (index, listed) in listed.iter().enumerate() {
+    let trees = trees(&blob, targets.len()).ok_or(Miss::Invalid)?;
+    for (index, tree) in trees.iter().enumerate() {
         let src = gen_dir.join("payload").join(index.to_string());
         match fs::symlink_metadata(&src) {
-            Ok(meta) if meta.is_dir() => {
-                check_payload_tree(&src, listed)?;
-                sources.push(Some(src));
-            }
+            Ok(meta) if meta.is_dir() => check_payload_tree(&src, tree)?,
             Ok(_) => return Err(Miss::Corrupt),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                if !listed.is_empty() {
-                    return Err(Miss::Corrupt);
-                }
-                sources.push(None);
-            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound && tree.files.is_empty() => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(Miss::Corrupt),
             Err(_) => return Err(Miss::Unavailable),
         }
     }
-    for (src, target) in sources.iter().zip(targets) {
-        let Some(src) = src else {
-            continue;
-        };
-        match clone::tree(src, &target.dir, backend) {
+    let before = env.checkout_began - TIME_TICK;
+    if manifest.boundary.class == Class::Compiler
+        && let Some(newest) = blob.entries.iter().map(|e| e.mtime).max()
+        && times::from_ns(newest) >= before
+    {
+        return Err(Miss::Unavailable);
+    }
+    settled::ensure(gen_dir, &blob)?;
+    let times = times_for(env, manifest, before);
+    for (index, (tree, target)) in trees.iter().zip(targets).enumerate() {
+        let src = gen_dir.join("payload").join(index.to_string());
+        match clone::tree(tree, &src, &target.dir, times, env.backend) {
             Ok(cloned) => {
-                stats.files += cloned.files;
-                stats.bytes += cloned.bytes;
-                stats.copied_bytes += cloned.copied_bytes;
+                attached.stats.files += cloned.files;
+                attached.stats.bytes += cloned.bytes;
+                attached.stats.copied_bytes += cloned.copied_bytes;
             }
             Err(e) => {
                 for target in targets {
@@ -332,6 +362,10 @@ pub(crate) fn materialize(
             }
         }
     }
+    attached.at = match times {
+        Times::Listed => None,
+        Times::At(at) => Some(at),
+    };
     Ok(blob)
 }
 
@@ -478,13 +512,14 @@ mod tests {
     use super::*;
     use crate::{
         attach,
-        manifest::{Compat, FileEntry, Manifest},
+        manifest::{Beside, DirEntry, FileEntry, Manifest},
         outcome::Hit,
         scope::{Os, Platform},
     };
 
     const KEY: &str = "deps-aa00bb11";
     const MOUNT: &str = "/workspace";
+    const LISTED: i64 = 1_600_000_000_123_456_789;
 
     fn scope() -> Scope {
         Scope::new(
@@ -516,8 +551,9 @@ mod tests {
         entry_key: &'a str,
         recorded: &'a Scope,
         recorded_key: &'a str,
-        compat: &'a Compat,
+        decl: &'a Cache,
         sealed: bool,
+        basis: Basis,
         payloads: &'a [&'a [(&'a str, &'a [u8])]],
     }
 
@@ -525,7 +561,7 @@ mod tests {
         fn at(
             recorded: &'a Scope,
             key: &'a str,
-            compat: &'a Compat,
+            decl: &'a Cache,
             payloads: &'a [&'a [(&'a str, &'a [u8])]],
         ) -> Seal<'a> {
             Seal {
@@ -533,8 +569,9 @@ mod tests {
                 entry_key: key,
                 recorded,
                 recorded_key: key,
-                compat,
+                decl,
                 sealed: true,
+                basis: Basis::default(),
                 payloads,
             }
         }
@@ -559,14 +596,37 @@ mod tests {
                     size: body.len() as u64,
                     digest: *blake3::hash(body).as_bytes(),
                     mode: 0o644,
+                    mtime: LISTED,
                 });
                 total += body.len() as u64;
             }
         }
         entries.sort_by(|a, b| a.path.cmp(&b.path));
-        let blob = FilesBlob { entries };
+        let dirs: std::collections::BTreeSet<&str> = entries
+            .iter()
+            .flat_map(|e| {
+                e.path
+                    .match_indices('/')
+                    .skip(1)
+                    .map(|(at, _)| &e.path[..at])
+            })
+            .collect();
+        let dirs = dirs.into_iter().map(|path| DirEntry {
+            path: path.to_owned(),
+            mtime: LISTED,
+        });
+        let blob = FilesBlob {
+            dirs: dirs.collect(),
+            entries,
+            basis: s.basis.clone(),
+        };
         fs::write(gdir.join(scope::FILES_NAME), blob.encode()).unwrap();
-        let mut manifest = Manifest::writing(s.recorded, s.recorded_key, s.compat.clone());
+        let mut manifest = Manifest::writing(
+            s.recorded,
+            s.recorded_key,
+            attach::declared_compat(s.decl, s.recorded_key, s.recorded.platform),
+            attach::paths_digest(s.decl.paths.iter().map(String::as_str)),
+        );
         manifest.bytes = total;
         manifest.files = s.payloads.iter().map(|p| p.len() as u32).sum();
         manifest.files_digest = blob.digest();
@@ -584,6 +644,8 @@ mod tests {
             workspace: ws,
             workspace_mount: MOUNT,
             backend: Backend::Copy,
+            checkout_began: SystemTime::now(),
+            compiled: &[],
         }
     }
 
@@ -618,13 +680,12 @@ mod tests {
         fs::create_dir(&ws).unwrap();
         let s = scope();
         let d = decl(&["vendor", "cache/locked"]);
-        let compat = attach::declared_compat(&d, KEY, s.platform);
         seal(
             &root,
             &Seal::at(
                 &s,
                 KEY,
-                &compat,
+                &d,
                 &[&[("a/lib", b"lib"), ("b", b"bb")], &[("only", b"o")]],
             ),
         );
@@ -677,8 +738,7 @@ mod tests {
         fs::create_dir(&ws).unwrap();
         let s = scope();
         let d = decl(&["vendor"]);
-        let compat = attach::declared_compat(&d, KEY, s.platform);
-        seal(&root, &Seal::at(&s, KEY, &compat, &[&[]]));
+        seal(&root, &Seal::at(&s, KEY, &d, &[&[]]));
         let a = restore_one(&root, &ws, &d, s);
         assert!(a.outcome.is_hit());
         assert_eq!(a.stats.files, 0);
@@ -693,12 +753,11 @@ mod tests {
         fs::create_dir(&ws).unwrap();
         let s = scope();
         let d = decl(&["v"]);
-        let compat = attach::declared_compat(&d, KEY, s.platform);
         let (entry, _) = seal(
             &root,
             &Seal {
                 sealed: false,
-                ..Seal::at(&s, KEY, &compat, &[&[("x", b"x")]])
+                ..Seal::at(&s, KEY, &d, &[&[("x", b"x")]])
             },
         );
         let a = restore_one(&root, &ws, &d, s.clone());
@@ -718,8 +777,7 @@ mod tests {
         fs::create_dir(&ws).unwrap();
         let s = scope();
         let d = decl(&["v"]);
-        let compat = attach::declared_compat(&d, KEY, s.platform);
-        let (_, gdir) = seal(&root, &Seal::at(&s, KEY, &compat, &[&[("x", b"x")]]));
+        let (_, gdir) = seal(&root, &Seal::at(&s, KEY, &d, &[&[("x", b"x")]]));
         fs::write(gdir.join(scope::FILES_NAME), FilesBlob::default().encode()).unwrap();
         let a = restore_one(&root, &ws, &d, s);
         assert_eq!(miss(&a), Miss::Corrupt);
@@ -733,18 +791,24 @@ mod tests {
         fs::create_dir(&ws).unwrap();
         let s = scope();
         let d = decl(&["v"]);
-        let compat = attach::declared_compat(&d, KEY, s.platform);
-        let (_, gdir) = seal(&root, &Seal::at(&s, KEY, &compat, &[&[("x", b"x")]]));
+        let (_, gdir) = seal(&root, &Seal::at(&s, KEY, &d, &[&[("x", b"x")]]));
         let blob = FilesBlob {
             entries: vec![FileEntry {
                 path: "payload/9/elsewhere".into(),
                 size: 1,
                 digest: *blake3::hash(b"x").as_bytes(),
                 mode: 0o644,
+                mtime: 0,
             }],
+            ..FilesBlob::default()
         };
         fs::write(gdir.join(scope::FILES_NAME), blob.encode()).unwrap();
-        let mut m = Manifest::writing(&s, KEY, compat);
+        let mut m = Manifest::writing(
+            &s,
+            KEY,
+            attach::declared_compat(&d, KEY, s.platform),
+            attach::paths_digest(["v"]),
+        );
         m.bytes = 1;
         m.files = 1;
         m.files_digest = blob.digest();
@@ -761,8 +825,7 @@ mod tests {
         fs::create_dir(&ws).unwrap();
         let s = scope();
         let d = decl(&["v"]);
-        let compat = attach::declared_compat(&d, KEY, s.platform);
-        let (entry, _) = seal(&root, &Seal::at(&s, KEY, &compat, &[&[("x", b"x")]]));
+        let (entry, _) = seal(&root, &Seal::at(&s, KEY, &d, &[&[("x", b"x")]]));
         fs::write(entry.join(scope::LEASE_NAME), b"not a dir").unwrap();
         let a = restore_one(&root, &ws, &d, s);
         assert_eq!(miss(&a), Miss::Unavailable);
@@ -779,12 +842,11 @@ mod tests {
         let d = decl(&["v"]);
         let mut pr = s.clone();
         pr.trust = Trust::PullRequest;
-        let compat = attach::declared_compat(&d, KEY, s.platform);
         seal(
             &root,
             &Seal {
                 entry_of: &pr,
-                ..Seal::at(&s, KEY, &compat, &[&[("x", b"x")]])
+                ..Seal::at(&s, KEY, &d, &[&[("x", b"x")]])
             },
         );
         let a = restore_one(&root, &ws, &d, pr);
@@ -795,7 +857,7 @@ mod tests {
             &root,
             &Seal {
                 entry_of: &other_tool,
-                ..Seal::at(&s, KEY, &compat, &[&[("x", b"x")]])
+                ..Seal::at(&s, KEY, &d, &[&[("x", b"x")]])
             },
         );
         let a = restore_one(&root, &ws, &d, other_tool);
@@ -804,7 +866,7 @@ mod tests {
             &root,
             &Seal {
                 recorded_key: "deps-ff00",
-                ..Seal::at(&s, KEY, &compat, &[&[("x", b"x")]])
+                ..Seal::at(&s, KEY, &d, &[&[("x", b"x")]])
             },
         );
         let a = restore_one(&root, &ws, &d, s);
@@ -818,8 +880,7 @@ mod tests {
         fs::create_dir(&ws).unwrap();
         let s = scope();
         let d = decl(&["/opt/ccache"]);
-        let compat = attach::declared_compat(&d, KEY, s.platform);
-        seal(&root, &Seal::at(&s, KEY, &compat, &[&[("bin", b"b")]]));
+        seal(&root, &Seal::at(&s, KEY, &d, &[&[("bin", b"b")]]));
         let a = restore_one(&root, &ws, &d, s);
         hit(&a);
         let t = &a.targets[0];
@@ -878,15 +939,9 @@ mod tests {
         fs::create_dir(&ws).unwrap();
         let s = scope();
         let d = decl(&["one", "two"]);
-        let compat = attach::declared_compat(&d, KEY, s.platform);
         let (_, gdir) = seal(
             &root,
-            &Seal::at(
-                &s,
-                KEY,
-                &compat,
-                &[&[("lib.so", &[1u8; 4096])], &[("x", b"x")]],
-            ),
+            &Seal::at(&s, KEY, &d, &[&[("lib.so", &[1u8; 4096])], &[("x", b"x")]]),
         );
         fs::remove_file(gdir.join("payload/1/x")).unwrap();
         let a = restore_one(&root, &ws, &d, s);
@@ -916,6 +971,127 @@ mod tests {
         let a = restore_one(&root, &ws, &decl(&["/workspace/evil"]), scope());
         assert_eq!(miss(&a), Miss::Invalid);
         assert!(!a.targets[0].mount);
+    }
+
+    #[test]
+    fn paths_in_another_order_are_another_payload() {
+        let temp = tempfile::tempdir().unwrap();
+        let (root, ws) = (temp.path().join("cache"), temp.path().join("ws"));
+        fs::create_dir(&ws).unwrap();
+        let s = scope();
+        let d = decl(&["one", "two"]);
+        seal(
+            &root,
+            &Seal::at(&s, KEY, &d, &[&[("a", b"first")], &[("b", b"second")]]),
+        );
+        for paths in [&["two", "one"][..], &["one"][..], &["one", "three"][..]] {
+            let a = restore_one(&root, &ws, &decl(paths), s.clone());
+            assert_eq!(miss(&a), Miss::Incompatible, "{paths:?}");
+            assert!(!ws.join(paths[0]).join("a").exists() || paths[0] == "one");
+        }
+        assert!(restore_one(&root, &ws, &d, s).outcome.is_hit());
+        assert_eq!(fs::read(ws.join("one/a")).unwrap(), b"first");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_payload_from_another_boot_is_read_before_it_is_served() {
+        let temp = tempfile::tempdir().unwrap();
+        let (root, ws) = (temp.path().join("cache"), temp.path().join("ws"));
+        fs::create_dir(&ws).unwrap();
+        let s = scope();
+        let d = decl(&["v"]);
+        let (_, gdir) = seal(&root, &Seal::at(&s, KEY, &d, &[&[("x", b"good")]]));
+        let marker = gdir.join(settled::BOOT_NAME);
+
+        fs::write(&marker, b"another boot\n").unwrap();
+        assert!(restore_one(&root, &ws, &d, s.clone()).outcome.is_hit());
+        assert_ne!(fs::read(&marker).unwrap(), b"another boot\n");
+
+        fs::write(&marker, b"another boot\n").unwrap();
+        fs::write(gdir.join("payload/0/x"), b"torn").unwrap();
+        assert_eq!(miss(&restore_one(&root, &ws, &d, s)), Miss::Corrupt);
+    }
+
+    fn compiler() -> (Scope, Cache) {
+        let mut s = scope();
+        s.class = Class::Compiler;
+        let mut d = decl(&["target"]);
+        d.class = Class::Compiler;
+        (s, d)
+    }
+
+    #[test]
+    fn compiler_output_as_new_as_the_checkout_is_not_served() {
+        let temp = tempfile::tempdir().unwrap();
+        let (root, ws) = (temp.path().join("cache"), temp.path().join("ws"));
+        fs::create_dir(&ws).unwrap();
+        let (s, d) = compiler();
+        seal(&root, &Seal::at(&s, KEY, &d, &[&[("app", b"built")]]));
+        let at = |began: i64| {
+            let env = Context {
+                checkout_began: times::from_ns(began),
+                ..env(&root, &ws)
+            };
+            restore(&env, &d, Some(KEY.to_owned()), s.clone(), "attempt-1")
+        };
+        assert_eq!(miss(&at(LISTED)), Miss::Unavailable);
+        assert!(at(LISTED + 1_000_000_000).outcome.is_hit());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dependencies_keep_their_times_only_beside_output_built_with_them() {
+        let temp = tempfile::tempdir().unwrap();
+        let (root, ws) = (temp.path().join("cache"), temp.path().join("ws"));
+        fs::create_dir(&ws).unwrap();
+        let (cs, cd) = compiler();
+        let (ds, dd) = (scope(), decl(&["vendor"]));
+        let (_, gdir) = seal(&root, &Seal::at(&ds, KEY, &dd, &[&[("lib", b"lib")]]));
+        let listing = manifest::read_files(&gdir).unwrap().digest();
+        let time = || {
+            let meta = fs::metadata(ws.join("vendor/lib")).unwrap();
+            times::to_ns(meta.modified().unwrap())
+        };
+
+        let alone = restore_one(&root, &ws, &dd, ds.clone());
+        assert_eq!((alone.at, time()), (None, LISTED));
+
+        let other = Beside {
+            listing: [9; 32],
+            at: None,
+        };
+        let with = |at| Beside { listing, at };
+        for (beside, expected) in [
+            (vec![other], None),
+            (vec![other, with(None)], Some(LISTED)),
+            (vec![with(Some(LISTED + 5))], Some(LISTED + 5)),
+        ] {
+            seal(
+                &root,
+                &Seal {
+                    basis: Basis {
+                        sources: None,
+                        beside,
+                    },
+                    ..Seal::at(&cs, KEY, &cd, &[&[("app", b"built")]])
+                },
+            );
+            let built = [restore_one(&root, &ws, &cd, cs.clone())];
+            let env = Context {
+                compiled: &built,
+                ..env(&root, &ws)
+            };
+            let a = restore(&env, &dd, Some(KEY.to_owned()), ds.clone(), "attempt-1");
+            assert!(a.outcome.is_hit());
+            match expected {
+                Some(at) => assert_eq!(time(), at),
+                None => {
+                    assert_eq!(a.at, Some(time()));
+                    assert!(time() > LISTED && time() < times::to_ns(env.checkout_began));
+                }
+            }
+        }
     }
 
     #[test]

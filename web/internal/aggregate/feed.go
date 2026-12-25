@@ -3,6 +3,7 @@ package aggregate
 import (
 	"cmp"
 	"net/http"
+	"net/url"
 	"slices"
 	"sync"
 )
@@ -17,7 +18,33 @@ type repository struct {
 	Name string `json:"name"`
 }
 
-type repositories struct{ Repos []repository }
+type repositories struct {
+	Repos []repository
+	Next  string
+}
+
+// Pages of 100 repositories read per organization.
+const maxPages = 20
+
+// repositories reads an organization's repositories page by page until enough says to stop. What was read before a
+// failure is returned with it.
+func (r *reader) repositories(tenant string, enough func([]repository) bool) ([]repository, *Fault) {
+	path := "/api/v1/tenants/" + segment(tenant) + "/repos"
+	var all []repository
+	after := ""
+	for range maxPages {
+		page, fault := decode[repositories](r, path+after)
+		if fault != nil {
+			return all, fault
+		}
+		all = append(all, page.Repos...)
+		if page.Next == "" || enough(page.Repos) {
+			return all, nil
+		}
+		after = "?after=" + url.QueryEscape(page.Next)
+	}
+	return all, &Fault{http.StatusBadGateway, "too_large", "There are more repositories than can be listed here."}
+}
 
 type listedRun struct {
 	ID      string  `json:"id"`
@@ -67,11 +94,13 @@ func (r *reader) feed() (any, *Fault) {
 	}
 	out := feed{Runs: []feedRun{}, Repositories: []place{}, Failed: []unread{}}
 	var group sync.WaitGroup
-	found := make([]repositories, len(list.Tenants))
+	found := make([][]repository, len(list.Tenants))
 	faults := make([]*Fault, len(list.Tenants))
 	for i, tenant := range list.Tenants {
 		group.Go(func() {
-			found[i], faults[i] = decode[repositories](r, "/api/v1/tenants/"+segment(tenant.Slug)+"/repos")
+			found[i], faults[i] = r.repositories(tenant.Slug, func([]repository) bool { return false })
+			// The controller lists them by id; which ones are read may not depend on that.
+			slices.SortFunc(found[i], func(a, b repository) int { return cmp.Compare(a.Name, b.Name) })
 		})
 	}
 	group.Wait()
@@ -79,7 +108,7 @@ func (r *reader) feed() (any, *Fault) {
 		if faults[i] != nil {
 			out.Failed = append(out.Failed, unread{Tenant: tenant.Slug, Error: faults[i]})
 		}
-		for _, repo := range found[i].Repos {
+		for _, repo := range found[i] {
 			out.Repositories = append(out.Repositories, place{tenant.Slug, repo.Name})
 		}
 	}

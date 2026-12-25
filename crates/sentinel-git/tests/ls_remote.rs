@@ -7,7 +7,7 @@ use std::{
     time::Duration,
 };
 
-use sentinel_git::{Error, ls_remote};
+use sentinel_git::{Cause, Error, ls_remote, ls_remote_ref};
 
 fn git(dir: &Path, args: &[&str]) -> String {
     let output = Command::new("git")
@@ -90,8 +90,26 @@ fn advertisement_budgets_and_failures_are_explicit() {
             64,
             Duration::from_secs(30)
         ),
-        Err(Error::Preparation(_))
+        Err(Error::Remote { .. })
     ));
+    // Nothing listens there: worth asking again, unlike everything a remote answers.
+    let unreachable = ls_remote(
+        repo.work.path(),
+        "https://127.0.0.1:1/x.git",
+        None,
+        64,
+        Duration::from_secs(30),
+    );
+    assert!(
+        matches!(
+            unreachable,
+            Err(Error::Remote {
+                cause: Cause::Network,
+                ..
+            })
+        ),
+        "{unreachable:?}"
+    );
     assert!(matches!(
         ls_remote(
             repo.work.path(),
@@ -111,4 +129,33 @@ fn advertisement_budgets_and_failures_are_explicit() {
         Duration::from_millis(500),
     );
     assert!(started.elapsed() < Duration::from_secs(10));
+}
+
+#[test]
+fn one_ref_is_answered_exactly_and_an_annotated_tag_with_its_commit() {
+    let repo = repository();
+    let remote = repo.path.to_str().unwrap();
+    // Git matches a name against the tail of a ref, so this branch answers to the tag's name too.
+    git(
+        &repo.path,
+        &["update-ref", "refs/heads/refs/tags/v1", &repo.main],
+    );
+    let ask = |name: &str| {
+        ls_remote_ref(
+            repo.work.path(),
+            remote,
+            None,
+            name,
+            Duration::from_secs(30),
+        )
+        .unwrap()
+    };
+    let v1 = ask("refs/tags/v1").unwrap();
+    assert_eq!(v1.name, "refs/tags/v1");
+    assert_eq!(v1.oid, repo.tag_object);
+    assert_eq!(v1.peeled.as_deref(), Some(repo.tag_commit.as_str()));
+    let light = ask("refs/tags/light").unwrap();
+    assert_eq!((light.oid, light.peeled), (repo.main.clone(), None));
+    assert_eq!(ask("refs/heads/main").unwrap().oid, repo.main);
+    assert_eq!(ask("refs/tags/absent"), None);
 }

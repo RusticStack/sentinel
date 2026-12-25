@@ -437,6 +437,8 @@ mod imp {
                 workspace: ws,
                 workspace_mount: MOUNT,
                 backend: self.backend,
+                checkout_began: std::time::SystemTime::now(),
+                compiled: &[],
             }
         }
 
@@ -515,7 +517,6 @@ mod imp {
         d.add("lock_ns", ph.lock_ns);
         d.add("plan_ns", ph.plan_ns);
         d.add("materialize_ns", ph.materialize_ns);
-        d.add("settle_ns", ph.settle_ns);
         d.add("seal_ns", ph.seal_ns);
     }
 
@@ -527,6 +528,9 @@ mod imp {
             compat: attach::declared_compat(&ctx.decl, key, from.scope.platform),
             generation: None,
             outcome: Outcome::Miss(sentinel_cache::Miss::Absent),
+            refused: false,
+            basis: Default::default(),
+            at: None,
             targets: from
                 .targets
                 .iter()
@@ -787,7 +791,6 @@ mod imp {
                                     d.add("commit_sealed_ns", commit_ns);
                                     d.add("sealed_plan_ns", ph.plan_ns);
                                     d.add("sealed_materialize_ns", ph.materialize_ns);
-                                    d.add("sealed_settle_ns", ph.settle_ns);
                                 }
                                 drop(d);
                                 *outcomes

@@ -3,22 +3,25 @@
 use std::{
     collections::HashSet,
     fs,
+    panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    thread,
     time::Duration,
 };
 
 use sentinel_auth::sealed::Key;
-use sentinel_core::{RepoId, UnixMillis};
+use sentinel_core::{RepoId, TenantId, UnixMillis};
 use sentinel_github::app::Current;
 use sentinel_protocol::source::{Access, ref_matches};
 use sentinel_store::{Error as StoreError, Store, poll};
 
-use crate::source;
+use crate::{
+    pool::{Busy, Next, Pace, Pool, Share, Work},
+    source,
+};
 
 pub trait Lister: Send + Sync {
     fn refs(
@@ -82,7 +85,7 @@ impl Lister for GitLister {
 
 #[derive(Clone, Copy, Debug)]
 pub struct Config {
-    pub batch: u16,
+    pub share: Share,
     pub idle: Duration,
     pub min_backoff: Duration,
     pub max_backoff: Duration,
@@ -94,7 +97,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            batch: 8,
+            share: Share::default(),
             idle: Duration::from_millis(250),
             min_backoff: Duration::from_secs(1),
             max_backoff: Duration::from_secs(30),
@@ -113,8 +116,7 @@ pub struct Notice {
 }
 
 pub struct Poll {
-    stop: Arc<AtomicBool>,
-    thread: Option<thread::JoinHandle<()>>,
+    pool: Pool,
 }
 
 struct Inner {
@@ -146,7 +148,12 @@ impl Poll {
                 let _ = fs::remove_dir_all(entry.path());
             }
         }
-        let inner = Arc::new(Inner {
+        let pace = Pace {
+            idle: config.idle,
+            min_backoff: config.min_backoff,
+            max_backoff: config.max_backoff,
+        };
+        let inner = Inner {
             store,
             key,
             app: app.into(),
@@ -155,77 +162,65 @@ impl Poll {
             work_root,
             config,
             notice: Box::new(notice),
-        });
-        let stop = Arc::new(AtomicBool::new(false));
-        let flag = Arc::clone(&stop);
-        let thread = thread::Builder::new()
-            .name("sentinel-poll".into())
-            .spawn(move || inner.run(&flag))?;
+        };
         Ok(Poll {
-            stop,
-            thread: Some(thread),
+            pool: Pool::start("sentinel-poll", inner, config.share, pace)?,
         })
+    }
+
+    /// Whether the lane's threads still run.
+    pub fn running(&self) -> bool {
+        self.pool.running()
     }
 }
 
-impl Drop for Poll {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
+impl Work for Inner {
+    type Item = poll::Config;
+
+    fn key(config: &poll::Config) -> (TenantId, RepoId) {
+        (config.tenant, config.repo)
     }
+
+    fn next(&self, mut busy: Busy) -> Result<Next<poll::Config>, StoreError> {
+        let free = busy.free();
+        let items = if free == 0 {
+            Vec::new()
+        } else {
+            self.store.read(|conn| {
+                poll::due_where(conn, UnixMillis::now(), free, |tenant, repo| {
+                    busy.admit(tenant, repo)
+                })
+            })?
+        };
+        Ok(Next {
+            items,
+            again: false,
+        })
+    }
+
+    fn run(&self, config: poll::Config, stop: &AtomicBool) -> Result<(), StoreError> {
+        let polled = catch_unwind(AssertUnwindSafe(|| self.poll_one(&config, stop)));
+        let notice = match polled {
+            Ok(Ok(notice)) => notice,
+            Ok(Err(error)) => Some(self.fail(&config, &format!("store: {error}"))?),
+            Err(_) => Some(self.fail(&config, "the poll panicked")?),
+        };
+        if let Some(notice) = notice {
+            (self.notice)(&notice);
+        }
+        Ok(())
+    }
+
+    fn failed(&self, _: &StoreError) {}
 }
 
 impl Inner {
-    fn run(&self, stop: &AtomicBool) {
-        let mut backoff = self.config.min_backoff;
-        while !stop.load(Ordering::Acquire) {
-            let pass = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.pass()))
-                .unwrap_or(Err(StoreError::WriterPanicked));
-            match pass {
-                Ok(worked) => {
-                    backoff = self.config.min_backoff;
-                    if !worked {
-                        self.wait(stop, self.config.idle);
-                    }
-                }
-                Err(_) => {
-                    self.wait(stop, backoff);
-                    backoff = (backoff * 2).min(self.config.max_backoff);
-                }
-            }
-        }
-    }
-
-    fn wait(&self, stop: &AtomicBool, duration: Duration) {
-        let deadline = std::time::Instant::now() + duration;
-        loop {
-            let left = deadline.saturating_duration_since(std::time::Instant::now());
-            if left.is_zero() || stop.load(Ordering::Acquire) {
-                return;
-            }
-            thread::sleep(left.min(Duration::from_millis(50)));
-        }
-    }
-
-    fn pass(&self) -> Result<bool, StoreError> {
-        let now = UnixMillis::now();
-        let due = self
-            .store
-            .read(|conn| poll::due(conn, now, self.config.batch))?;
-        let worked = !due.is_empty();
-        for config in &due {
-            let notice = match self.poll_one(config) {
-                Ok(notice) => notice,
-                Err(error) => self.fail(config, &format!("store: {error}"))?,
-            };
-            (self.notice)(&notice);
-        }
-        Ok(worked)
-    }
-
-    fn poll_one(&self, config: &poll::Config) -> Result<Notice, StoreError> {
+    /// One poll and what it found, or nothing when a stop cut it short: the row stays due.
+    fn poll_one(
+        &self,
+        config: &poll::Config,
+        stop: &AtomicBool,
+    ) -> Result<Option<Notice>, StoreError> {
         let repo = config.repo;
         // Revoked bindings drop their config; suspended ones back off because they may return.
         let binding = match source::classify(&self.store, repo)? {
@@ -234,16 +229,16 @@ impl Inner {
                 self.store
                     .writer()
                     .write(move |tx| poll::drop_config(tx, repo))?;
-                return Ok(Notice {
+                return Ok(Some(Notice {
                     repo,
                     outcome: "unbound".into(),
                     failed: false,
-                });
+                }));
             }
-            source::Lookup::Unusable(reason) => return self.fail(config, reason),
+            source::Lookup::Unusable(reason) => return self.fail(config, reason).map(Some),
         };
         if !source::destination_allowed(&self.destinations, &binding.metadata.binding.remote) {
-            return self.fail(config, "destination_refused");
+            return self.fail(config, "destination_refused").map(Some);
         }
 
         let now = UnixMillis::now();
@@ -255,7 +250,7 @@ impl Inner {
             now,
         ) {
             Ok(access) => access,
-            Err(error) => return self.fail(config, &error.to_string()),
+            Err(error) => return self.fail(config, &error.to_string()).map(Some),
         };
 
         let dir = self.work_root.join(repo.to_string());
@@ -268,7 +263,8 @@ impl Inner {
         });
         let tips = match tips {
             Ok(tips) => tips,
-            Err(error) => return self.fail(config, &error.to_string()),
+            Err(_) if stop.load(Ordering::Acquire) => return Ok(None),
+            Err(error) => return self.fail(config, &error.to_string()).map(Some),
         };
 
         let mut seen = HashSet::with_capacity(tips.len());
@@ -315,11 +311,11 @@ impl Inner {
                 }
             }
         };
-        Ok(Notice {
+        Ok(Some(Notice {
             repo,
             outcome,
             failed: false,
-        })
+        }))
     }
 
     fn fail(&self, config: &poll::Config, reason: &str) -> Result<Notice, StoreError> {

@@ -28,6 +28,8 @@ export interface Me {
   expires_ms: number | null;
   stepped_up: boolean;
   mfa: boolean;
+  /** What a browser session must send with every change. Absent for other credentials and for older sessions. */
+  csrf?: string;
 }
 
 export interface Tenant {
@@ -54,6 +56,8 @@ export interface Repository {
 
 export interface Repositories {
   repos: Repository[];
+  /** Pass back as `after` for the next page. */
+  next: string | null;
 }
 
 export type Outcome = "passed" | "failed" | "infra_failed" | "timed_out" | "canceled" | "skipped";

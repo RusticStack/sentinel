@@ -22,10 +22,10 @@ pub trait Sink: Send + Sync {
     fn offer(&self, _attempt: AttemptId, _name: &str, _entries: &[Offered], _last: bool) -> bool {
         false
     }
-    /// The entries of the closed offer the tenant already holds; `None` when the artifact was refused or the
-    /// answer never came.
-    fn held(&self, _attempt: AttemptId, _name: &str) -> Option<Vec<u32>> {
-        Some(Vec::new())
+    /// The entries of the closed offer the tenant already holds. An error settles the artifact: the code it was
+    /// refused with, or `Store` when the answer never came.
+    fn held(&self, _attempt: AttemptId, _name: &str) -> Result<Vec<u32>, ArtifactCode> {
+        Ok(Vec::new())
     }
     fn file(&self, attempt: AttemptId, path: &str, len: u64, mode: u32) -> bool;
     fn data(&self, attempt: AttemptId, seq: u32, bytes: &[u8]) -> bool;
@@ -134,6 +134,14 @@ impl StepPublications {
         }
     }
 
+    /// Records `decl` as failed: its step completed, but the files could not be brought out of the sandbox.
+    pub fn withhold(&mut self, index: usize, decl: &Artifact, sink: &dyn Sink, attempt: AttemptId) {
+        self.join();
+        self.started |= 1 << index;
+        let outcome = withhold(decl, sink, attempt);
+        self.record(decl, outcome);
+    }
+
     /// Joins the publication still running and answers what the attempt must report: a required step-triggered
     /// artifact that failed to publish, or one whose step never reached its end. `passed` gates the second — a job
     /// already failing on a step is not failed again for the artifact that step never reached.
@@ -202,6 +210,15 @@ fn hash_file(file: &mut std::fs::File, len: u64, buf: &mut [u8]) -> std::io::Res
             Ok(_) | Err(_) => return Err(std::io::ErrorKind::InvalidData.into()),
         }
     }
+}
+
+/// Publishes nothing for `decl` and says so: the workspace does not hold what the job left, so what it does hold
+/// must not pass for the job's result.
+pub fn withhold(decl: &Artifact, sink: &dyn Sink, attempt: AttemptId) -> Outcome {
+    if sink.capable() {
+        let _ = sink.absent(attempt, &decl.name, 1);
+    }
+    Outcome::Failed
 }
 
 pub fn capture(workspace: &Path, decl: &Artifact, sink: &dyn Sink, attempt: AttemptId) -> Outcome {
@@ -277,8 +294,7 @@ pub fn capture(workspace: &Path, decl: &Artifact, sink: &dyn Sink, attempt: Atte
                 &offered[from..to],
                 batch + 1 == batches,
             ) {
-                sink.settle(attempt, &decl.name);
-                return Outcome::Failed;
+                return refused(sink.settle(attempt, &decl.name));
             }
         }
         Some(offered)
@@ -288,15 +304,12 @@ pub fn capture(workspace: &Path, decl: &Artifact, sink: &dyn Sink, attempt: Atte
     // The answer arrives once, for the whole offer, and holds indexes in path order.
     let mut held = match (&offered, sink.digests()) {
         (Some(_), true) => match sink.held(attempt, &decl.name) {
-            Some(mut held) => {
+            Ok(mut held) => {
                 held.sort_unstable();
                 held.dedup();
                 held
             }
-            None => {
-                sink.settle(attempt, &decl.name);
-                return Outcome::Failed;
-            }
+            Err(code) => return refused(code),
         },
         _ => Vec::new(),
     };
@@ -319,8 +332,7 @@ pub fn capture(workspace: &Path, decl: &Artifact, sink: &dyn Sink, attempt: Atte
         let len = meta.len();
         let mode = meta.mode() & 0o777;
         if !sink.file(attempt, path, len, mode) {
-            sink.settle(attempt, &decl.name);
-            return Outcome::Failed;
+            return refused(sink.settle(attempt, &decl.name));
         }
         let mut file = match resolved.readable(&pinned) {
             Ok(file) => file,
@@ -343,8 +355,7 @@ pub fn capture(workspace: &Path, decl: &Artifact, sink: &dyn Sink, attempt: Atte
                 Ok(n) => n,
             };
             if !sink.data(attempt, seq, &buf[..read]) {
-                sink.settle(attempt, &decl.name);
-                return Outcome::Failed;
+                return refused(sink.settle(attempt, &decl.name));
             }
             seq += 1;
             left -= read as u64;

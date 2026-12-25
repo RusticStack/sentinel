@@ -814,6 +814,16 @@ fn database_at_latest_without_classes(path: &Path) {
          ALTER TABLE jobs DROP COLUMN locks;
          ALTER TABLE jobs DROP COLUMN lock_wait;
          ALTER TABLE runs DROP COLUMN reuse_fresh;
+         DROP TRIGGER secret_version_destroyed;
+         DROP TRIGGER oauth_grant_family;
+         DROP INDEX oauth_grants_by_family;
+         ALTER TABLE oauth_grants DROP COLUMN refresh_family;
+         DROP INDEX sessions_by_idle_deadline;
+         CREATE INDEX sessions_by_deadline ON sessions(absolute_deadline_ms);
+         DROP INDEX sessions_revoked;
+         DROP INDEX tokens_revoked;
+         DROP INDEX sign_in_states_consumed;
+         DROP INDEX invitations_by_identity;
          DELETE FROM schema_migrations WHERE version >= 65;",
     )
     .unwrap();

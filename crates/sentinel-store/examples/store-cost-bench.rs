@@ -1,5 +1,6 @@
 //! Cost of three store maintenance paths the design leans on: the batched retention re-apply, the WAL
-//! checkpoint under readers that hold snapshots, and the free-capacity read beside a long attempt history.
+//! checkpoint under readers that hold snapshots, and the free-capacity read beside a long attempt history. A fourth
+//! mode sizes the prepared-statement cache.
 //!
 //! Every mode goes through the real `sentinel_store` code on a real `Store` under `--dir`, and the bench prints
 //! one `sentinel-bench/store-cost/1` JSON line (`docs/benchmarking.md#store-cost`). `bench/store-cost.sh` adds the
@@ -7,7 +8,7 @@
 //!
 //!     cargo run --release -p sentinel-store --example store-cost-bench -- --dir /var/tmp/store-cost --modes reapply
 //!
-//! Modes (`--modes`, comma separated, default all three):
+//! Modes (`--modes`, comma separated, default the first three):
 //!
 //! - `reapply`: `retention::reapply_step` over `--rows` released attempts and as many runner-mode
 //!   artifacts, once per batch size in `--batches`
@@ -19,6 +20,10 @@
 //!   the store's own budget; the record counts the outcomes and times each call.
 //! - `capacity`: `dispatch::free_capacity` for a worker with one live attempt, beside each of `--history` released
 //!   attempts on the same host, to show whether the read grows with history.
+//! - `statements`: one job from the creation of its run to its recorded outcome with the passes the controller makes
+//!   beside it, on the writer connection, and the matching reads on a reader, once per statement-cache size in
+//!   `--caches` (the last one must hold them all). The record carries how many distinct statements each connection
+//!   keeps, what they weigh and the time of a cycle, commits left out.
 //!
 //! The table sizes are built from one real attempt per table by copying its row, so the bench stays right when a
 //! migration adds a column. A round runs every case once; the case order reverses every round (ABBA). `--max-gib`
@@ -30,13 +35,14 @@ use std::{
     hint::black_box,
     path::{Path, PathBuf},
     process::ExitCode,
+    sync::Arc,
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
-use rusqlite::{Connection, params_from_iter, types::Null};
+use rusqlite::{Connection, Transaction, params_from_iter, types::Null};
 use sentinel_auth::secret::Secret;
 use sentinel_core::{
-    AttemptId, PoolId, RepoId, RunId, TenantId, UnixMillis, UserId, WorkerId,
+    AttemptId, Event, PoolId, RepoId, RunId, TenantId, UnixMillis, UserId, WorkerId,
     auth::{Namespace, Permissions as P, Principal},
 };
 use sentinel_pipeline::{PinnedSource, RunSpec, compile_str};
@@ -44,11 +50,13 @@ use sentinel_protocol::negotiate::{Arch, Capabilities, Negotiated, ProtocolVersi
 use sentinel_store::{
     Checkpointed, Durability, Store, artifacts,
     auth::{self, Authority, NamespaceKind, provisioning},
+    checks,
     dispatch::{self, Capacity},
-    jobs,
+    history, intake, jobs, locks, outcomes, poll, provenance,
     retention::{self, Deployment, Reapply},
-    runs,
+    runs, schedule, status,
     tenancy::{self, PoolKind},
+    views,
     workers::{self, Presentation},
 };
 
@@ -57,7 +65,7 @@ const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
 const DIGEST: &str = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 /// What one copied attempt row costs in the database and its indexes, rounded up: the size estimate behind `--max-gib`.
 const ROW_BYTES: u64 = 512;
-const MODES: [&str; 3] = ["reapply", "checkpoint", "capacity"];
+const MODES: [&str; 4] = ["reapply", "checkpoint", "capacity", "statements"];
 
 struct Args {
     dir: PathBuf,
@@ -69,6 +77,7 @@ struct Args {
     wal_rows: u64,
     history: Vec<u64>,
     calls: usize,
+    caches: Vec<usize>,
     seed: u64,
     max_gib: f64,
 }
@@ -76,7 +85,7 @@ struct Args {
 fn parse() -> Result<Args, String> {
     let mut args = Args {
         dir: PathBuf::new(),
-        modes: MODES.to_vec(),
+        modes: MODES[..3].to_vec(),
         rounds: 5,
         rows: 100_000,
         batches: vec![64, 512, 8192],
@@ -84,6 +93,7 @@ fn parse() -> Result<Args, String> {
         wal_rows: 2_000,
         history: vec![1_000, 10_000, 100_000],
         calls: 2_000,
+        caches: vec![16, 32, 64, 128, 256, 1024],
         seed: 1,
         max_gib: 4.0,
     };
@@ -116,6 +126,7 @@ fn parse() -> Result<Args, String> {
             "--readers" => args.readers = list(&value("--readers")?)?,
             "--wal-rows" => args.wal_rows = number(&value("--wal-rows")?)?,
             "--history" => args.history = list(&value("--history")?)?,
+            "--caches" => args.caches = list(&value("--caches")?)?,
             "--calls" => args.calls = number(&value("--calls")?)?,
             "--seed" => args.seed = number(&value("--seed")?)?,
             "--max-gib" => args.max_gib = number(&value("--max-gib")?)?,
@@ -134,9 +145,10 @@ fn parse() -> Result<Args, String> {
         || args.history.is_empty()
         || args.history.contains(&0)
         || args.calls == 0
+        || args.caches.is_empty()
         || args.wal_rows == 0
     {
-        return Err("--modes, --rounds, --rows, --batches, --readers, --history, --calls and --wal-rows must be positive".into());
+        return Err("--modes, --rounds, --rows, --batches, --readers, --history, --calls, --caches and --wal-rows must be positive".into());
     }
     let biggest = args
         .rows
@@ -169,6 +181,7 @@ fn err<E: std::fmt::Debug>(what: &'static str) -> impl FnOnce(E) -> String {
 
 struct World {
     store: Store,
+    pool: PoolId,
     tenant: TenantId,
     repo: RepoId,
     worker: WorkerId,
@@ -284,6 +297,7 @@ fn world(path: &Path) -> Result<World, String> {
         .map_err(err("stamp"))?;
     Ok(World {
         store,
+        pool,
         tenant,
         repo,
         worker,
@@ -663,6 +677,228 @@ fn capacity(args: &Args, w: &World) -> Result<serde_json::Value, String> {
     }))
 }
 
+/// The statements `conn` holds prepared and the bytes they use. Between cycles nothing is running, so they are what its
+/// cache kept.
+fn prepared(conn: &Connection) -> (u64, u64) {
+    use rusqlite::ffi;
+    let (mut held, mut bytes) = (0, 0);
+    let mut stmt = std::ptr::null_mut();
+    loop {
+        // SAFETY: the handle is open for as long as `conn` is borrowed, and `stmt` is null or a statement this loop just
+        // got from it; nothing finalizes one in between, as no other thread uses the connection.
+        stmt = unsafe { ffi::sqlite3_next_stmt(conn.handle(), stmt) };
+        if stmt.is_null() {
+            return (held, bytes);
+        }
+        held += 1;
+        // SAFETY: `stmt` is a live statement of this connection, as above.
+        let used = unsafe { ffi::sqlite3_stmt_status(stmt, ffi::SQLITE_STMTSTATUS_MEMUSED, 0) };
+        bytes += used.max(0) as u64;
+    }
+}
+
+/// One job from the creation of its run to its recorded outcome, with the passes beside it. Returns the attempt and
+/// the time spent outside the commits.
+fn writer_cycle(
+    conn: &mut Connection,
+    ids: (TenantId, RepoId, PoolId, WorkerId),
+    spec: &RunSpec,
+) -> sentinel_store::Result<(RunId, AttemptId, u64)> {
+    let (tenant, repo, pool, worker) = ids;
+    let run = RunId::new();
+    let mut spent = 0;
+    let mut step = |f: &mut dyn FnMut(&Transaction<'_>) -> sentinel_store::Result<()>| {
+        let started = Instant::now();
+        let tx = conn.transaction()?;
+        f(&tx)?;
+        spent += started.elapsed().as_nanos() as u64;
+        tx.commit()?;
+        sentinel_store::Result::Ok(())
+    };
+    let mut job = None;
+    step(&mut |tx| {
+        let ids = runs::create_run(tx, tenant, repo, run, spec, NOW)?;
+        runs::resolve_image(tx, tenant, ids[0], DIGEST, "linux/amd64")?;
+        checks::record_run(tx, tenant, run, NOW)?;
+        job = ids.first().copied();
+        Ok(())
+    })?;
+    let job = job.ok_or(sentinel_store::Error::NotFound)?;
+    let mut offer = None;
+    step(&mut |tx| {
+        dispatch::expire_batch(tx, &[], NOW)?;
+        dispatch::sweep_queue_timeouts(tx, NOW)?;
+        locks::sweep_waits(tx, NOW)?;
+        dispatch::lapse_due(tx, NOW, |_| false)?;
+        dispatch::reconcile_revoked(tx, NOW, None)?;
+        workers::settle_uninstalls(tx, NOW)?;
+        intake::resolve_due(tx, NOW, 16)?;
+        schedule::claim(tx, NOW, schedule::MAX_PER_PASS)?;
+        offer = dispatch::place(tx, worker, pool, dispatch::DEFAULT_LEASE_MS, NOW)?;
+        Ok(())
+    })?;
+    let offer = offer.ok_or(sentinel_store::Error::NotFound)?;
+    let (attempt, fence) = (offer.attempt, offer.fence);
+    step(&mut |tx| dispatch::acknowledge(tx, worker, attempt, fence, NOW).map(|_| ()))?;
+    for event in [
+        Event::StepsStarted,
+        Event::FinalizationStarted,
+        Event::Passed,
+    ] {
+        step(&mut |tx| {
+            workers::seen(tx, worker, NOW)?;
+            dispatch::renew(tx, worker, &[attempt], dispatch::DEFAULT_LEASE_MS, NOW)?;
+            dispatch::report(tx, worker, attempt, fence, event, None, NOW, None)?;
+            checks::record_job(tx, tenant, job, NOW)
+        })?;
+    }
+    step(&mut |tx| {
+        dispatch::log_ended(tx, attempt)?;
+        let told = outcomes::Attempt {
+            tenant,
+            repo,
+            attempt,
+            sha: SHA,
+        };
+        let seen = [outcomes::Outcome {
+            identity: "pkg::Test",
+            suite: Some("pkg"),
+            name: "Test",
+            status: outcomes::Status::Passed,
+        }];
+        outcomes::ingest(tx, &told, NOW.0, &seen)?;
+        let rows: Vec<_> = retention::unstamped(tx, 16)?
+            .into_iter()
+            .map(|r| (r, 1_024u64))
+            .collect();
+        retention::stamp(tx, &Deployment::default(), &rows)?;
+        Ok(())
+    })?;
+    Ok((run, attempt, spent))
+}
+
+/// What the passes, the worker link and the interface read for that job.
+fn reader_cycle(
+    conn: &Connection,
+    w: &World,
+    run: RunId,
+    attempt: AttemptId,
+) -> sentinel_store::Result<u64> {
+    let (tenant, repo, worker) = (w.tenant, w.repo, w.worker);
+    let started = Instant::now();
+    black_box(dispatch::expired_scoped(conn, NOW)?);
+    black_box(dispatch::unacknowledged(conn, NOW)?);
+    black_box(dispatch::cancel_pending(conn, worker)?);
+    black_box(dispatch::prefetch_hints(conn, &[worker])?);
+    black_box(dispatch::revoked_among(conn, &[worker])?);
+    black_box(dispatch::cancel_requested(conn, worker, &[attempt])?);
+    black_box(dispatch::is_held(conn, worker, attempt)?);
+    black_box(dispatch::spec_gate(conn, worker, attempt)?);
+    black_box(dispatch::free_capacity(conn, worker)?);
+    black_box(dispatch::cache_scope(conn, worker, attempt, Some(UnixMillis(0))).is_ok());
+    black_box(dispatch::job_context(conn, worker, attempt).is_ok());
+    black_box(dispatch::spec_bytes(conn, worker, attempt).is_ok());
+    black_box(outcomes::queued(conn, 0, 16)?);
+    black_box(outcomes::flakes(conn, tenant, repo, NOW.0 + 1, 16)?);
+    black_box(poll::due(conn, NOW, 16)?);
+    black_box(intake::due(conn, intake::State::Pending, NOW, 16)?);
+    black_box(intake::any_due(conn, intake::State::Ready, NOW)?);
+    black_box(checks::due(conn, NOW, 16)?);
+    black_box(checks::next_due_ms(conn)?);
+    black_box(checks::of_run(conn, tenant, run)?);
+    black_box(retention::unstamped(conn, 16)?);
+    black_box(retention::expiring(conn, NOW, 16)?);
+    black_box(retention::standing(conn, &Deployment::default(), tenant)?);
+    black_box(status::waiting(conn)?);
+    black_box(status::run_version(conn, tenant, run)?);
+    black_box(status::run(conn, tenant, run)?);
+    black_box(status::runs_page(conn, tenant, repo, None, 16)?);
+    black_box(history::search_runs(conn, tenant, repo, None, 16)?);
+    black_box(provenance::of_run(conn, run)?);
+    black_box(schedule::of_repo(conn, repo)?);
+    black_box(poll::of_repo(conn, repo)?);
+    black_box(views::worker_load(conn, worker)?);
+    Ok(started.elapsed().as_nanos() as u64)
+}
+
+fn statements(args: &Args, w: &World) -> Result<serde_json::Value, String> {
+    let ids = (w.tenant, w.repo, w.pool, w.worker);
+    let mut writes: Vec<Vec<u64>> = args.caches.iter().map(|_| Vec::new()).collect();
+    let mut reads = writes.clone();
+    let mut held = vec![((0, 0), (0, 0)); args.caches.len()];
+    let cases: Vec<usize> = (0..args.caches.len()).collect();
+    for round in 0..args.rounds {
+        for case in abba(round, &cases) {
+            let size = args.caches[case];
+            let spec = Arc::new(spec()?);
+            let cycle = || {
+                let spec = Arc::clone(&spec);
+                w.store
+                    .writer()
+                    .raw(move |conn| writer_cycle(conn, ids, &spec))
+                    .map_err(err("writer cycle"))
+            };
+            w.store
+                .writer()
+                .raw(move |conn| {
+                    conn.flush_prepared_statement_cache();
+                    conn.set_prepared_statement_cache_capacity(size);
+                    Ok(())
+                })
+                .map_err(err("writer cache"))?;
+            // The first cycle fills the cache.
+            cycle()?;
+            let ran = (0..args.calls)
+                .map(|_| cycle())
+                .collect::<Result<Vec<_>, String>>()?;
+            held[case].0 = w
+                .store
+                .writer()
+                .raw(|conn| Ok(prepared(conn)))
+                .map_err(err("writer statements"))?;
+            writes[case].extend(ran.iter().map(|(.., ns)| *ns));
+            held[case].1 = w
+                .store
+                .read(|conn| {
+                    conn.flush_prepared_statement_cache();
+                    conn.set_prepared_statement_cache_capacity(size);
+                    reader_cycle(conn, w, ran[0].0, ran[0].1)?;
+                    for (run, attempt, _) in &ran {
+                        reads[case].push(reader_cycle(conn, w, *run, *attempt)?);
+                    }
+                    Ok(prepared(conn))
+                })
+                .map_err(err("reader cycle"))?;
+        }
+    }
+    let side = |samples: &[u64], (statements, bytes): (u64, u64)| {
+        let mut ns = samples.to_vec();
+        ns.sort_unstable();
+        serde_json::json!({
+            "statements_held": statements,
+            "statement_bytes": bytes,
+            "samples": ns.len(),
+            "median_ns": median(&ns),
+            "p95_ns": percentile(&ns, 0.95),
+        })
+    };
+    let results: Vec<serde_json::Value> = (0..args.caches.len())
+        .map(|i| {
+            serde_json::json!({
+                "cache": args.caches[i],
+                "writer": side(&writes[i], held[i].0),
+                "reader": side(&reads[i], held[i].1),
+            })
+        })
+        .collect();
+    Ok(serde_json::json!({
+        "cycles_per_round": args.calls,
+        "rounds": args.rounds,
+        "order": "ABBA over the cache sizes",
+        "results": results,
+    }))
+}
+
 fn run() -> Result<(), String> {
     let args = parse()?;
     fs::create_dir_all(&args.dir).map_err(|e| format!("--dir: {e}"))?;
@@ -682,6 +918,7 @@ fn run() -> Result<(), String> {
             let result = match *mode {
                 "reapply" => reapply(&args, &w)?,
                 "checkpoint" => checkpoint(&args, &w, &dir)?,
+                "statements" => statements(&args, &w)?,
                 _ => capacity(&args, &w)?,
             };
             drop(w);

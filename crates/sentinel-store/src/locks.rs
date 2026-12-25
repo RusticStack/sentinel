@@ -19,9 +19,14 @@
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use sentinel_core::{Actor, AttemptId, Event, Fence, JobId, RunId, TenantId, UnixMillis};
 
-use crate::{Error, Result, codec::READY, dispatch, jobs};
+use crate::{
+    Error, Result,
+    codec::READY,
+    dispatch, jobs,
+    sweep::{self, Swept},
+};
 
-/// How many waiting jobs one sweep of the bounds visits, matching the other sweeps.
+/// How many overdue waits one sweep of the bounds visits, matching the other sweeps.
 const SWEEP_BATCH: usize = 256;
 
 /// A resource one job holds: the lease that runs it, and the fence it was taken at.
@@ -170,8 +175,8 @@ pub fn waiting_for(
 /// Fails every job that has waited out the bound it declared for a resource somebody else still holds,
 /// naming that resource on the job. The bound is measured from the moment the job became ready, as the
 /// queue timeout is, so a job cannot wait longer than its declaration however many dispatch passes run.
-pub fn sweep_waits(tx: &Transaction<'_>, now: UnixMillis) -> Result<usize> {
-    let due: Vec<([u8; 16], [u8; 16], String)> = {
+pub fn sweep_waits(tx: &Transaction<'_>, now: UnixMillis) -> Result<Swept> {
+    let mut due: Vec<([u8; 16], [u8; 16], String)> = {
         let mut stmt = tx.prepare_cached(
             "SELECT l.tenant_id, l.job_id, l.name FROM job_locks l
              JOIN jobs j ON j.id = l.job_id AND j.tenant_id = l.tenant_id
@@ -180,22 +185,22 @@ pub fn sweep_waits(tx: &Transaction<'_>, now: UnixMillis) -> Result<usize> {
              WHERE j.state_code = ?1 AND j.cancel_requested = 0 AND j.queued_ms IS NOT NULL
                AND j.queued_ms <= ?2 - l.wait_ms AND r.job_id <> l.job_id
                AND a.released_ms IS NULL AND a.lease_until_ms >= ?2
-             ORDER BY j.queued_ms LIMIT ?3",
+             ORDER BY j.queued_ms, l.job_id, l.name LIMIT ?3",
         )?;
         stmt.query_map(params![READY, now.0, SWEEP_BATCH as i64], |r| {
             Ok((r.get(0)?, r.get(1)?, r.get(2)?))
         })?
         .collect::<std::result::Result<_, _>>()?
     };
-    let mut failed = 0;
-    for (tenant, job, name) in due {
+    // One row per overdue name, but a job ends once: its first name is the one it reports.
+    due.dedup_by_key(|(_, job, _)| *job);
+    sweep::each(tx, due, |(tenant, job, name)| {
         let tenant = TenantId::from_bytes(tenant).map_err(|_| Error::Corrupt("tenant_id"))?;
         let job = JobId::from_bytes(job).map_err(|_| Error::Corrupt("job_id"))?;
         jobs::transition(tx, tenant, job, Actor::Controller, Event::LockTimedOut, now)?;
         tx.prepare_cached("UPDATE jobs SET lock_wait = ?1 WHERE id = ?2 AND tenant_id = ?3")?
             .execute(params![name, job.as_bytes(), tenant.as_bytes()])?;
         dispatch::release_after(tx, tenant, job, now)?;
-        failed += 1;
-    }
-    Ok(failed)
+        Ok(true)
+    })
 }

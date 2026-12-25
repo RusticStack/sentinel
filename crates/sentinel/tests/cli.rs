@@ -179,6 +179,7 @@ mod linux {
     use std::{
         fs,
         io::{BufRead, BufReader},
+        os::unix::fs::PermissionsExt,
         process::{Child, Stdio},
         sync::mpsc,
         thread,
@@ -228,6 +229,70 @@ mod linux {
         }
         assert!(!from_file.exists());
         assert!(!from_flag.exists());
+    }
+
+    #[cfg(feature = "server")]
+    #[test]
+    fn a_server_file_that_would_stop_the_start_fails_check_and_never_touches_the_database() {
+        let temp = tempdir().unwrap();
+        let file = temp.path().join("config.toml");
+        let data = temp.path().join("data");
+        fs::create_dir(&data).unwrap();
+        let config = format!(
+            "data_dir = '{}'\nlisten = '127.0.0.1:0'\napi_listen = '127.0.0.1:0'\n",
+            data.display()
+        );
+        let absent = temp.path().join("absent");
+        let refused = |body: &str, path: Option<&str>, expected: &str| {
+            fs::write(&file, format!("{config}{body}")).unwrap();
+            for check in [&["--check"][..], &[]] {
+                let mut command = Command::new(env!("CARGO_BIN_EXE_sentinel"));
+                command
+                    .args(["server", "--config", file.to_str().unwrap()])
+                    .args(check);
+                if let Some(path) = path {
+                    command.env("PATH", path);
+                }
+                let output = command.output().unwrap();
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                assert_eq!(output.status.code(), Some(2), "{check:?} {stderr}");
+                assert!(stderr.contains(expected), "{check:?} {stderr}");
+                assert!(!data.join("metadata.sqlite").exists(), "{expected}");
+            }
+        };
+        refused(
+            "",
+            Some(temp.path().to_str().unwrap()),
+            "git is not on PATH",
+        );
+        refused(
+            &format!(
+                "public_url = 'https://ci.example.com'\n[mail]\napi_key_file = '{}'\nfrom = 'ci@example.com'\n",
+                absent.display()
+            ),
+            None,
+            "[mail]",
+        );
+        refused(
+            &format!(
+                "[worker_bootstrap]\ncontroller = '203.0.113.5:7443'\nrelease_url = 'https://releases.example.com/1'\nrelease_sums = '{}'\n",
+                absent.display()
+            ),
+            None,
+            "release_sums",
+        );
+        for (name, expected) in [
+            ("master.key", "master.key"),
+            ("runner-classes.json", "runner class policy"),
+            ("source-destinations.json", "source destination policy"),
+            ("github-app.json", "GitHub App configuration"),
+        ] {
+            let path = data.join(name);
+            fs::write(&path, "not valid").unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+            refused("", None, expected);
+            fs::remove_file(&path).unwrap();
+        }
     }
 
     #[test]

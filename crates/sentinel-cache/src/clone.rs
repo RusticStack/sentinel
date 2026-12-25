@@ -6,7 +6,10 @@ use std::{
     io::{self, Read, Write},
     path::{Path, PathBuf},
     sync::{Mutex, OnceLock},
+    time::SystemTime,
 };
+
+use crate::{manifest::FileEntry, publish::stamp_file_mode, times};
 
 const COPY_BUFFER: usize = 256 << 10;
 
@@ -22,8 +25,31 @@ pub struct Stats {
     pub bytes: u64,
     pub copied_bytes: u64,
     pub reflinks: u64,
-    pub symlinks: u64,
-    pub skipped: u64,
+}
+
+/// What one target holds, by path below it; parents before their children.
+#[derive(Default)]
+pub(crate) struct Tree<'a> {
+    pub dirs: Vec<(&'a str, i64)>,
+    pub files: Vec<(&'a str, &'a FileEntry)>,
+}
+
+/// Which modification times a restored tree gets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Times {
+    /// What the listing records.
+    Listed,
+    /// One time for everything.
+    At(i64),
+}
+
+impl Times {
+    fn of(self, listed: i64) -> SystemTime {
+        match self {
+            Self::Listed => times::from_ns(listed),
+            Self::At(at) => times::from_ns(at),
+        }
+    }
 }
 
 static PROBES: OnceLock<Mutex<BTreeMap<PathBuf, Backend>>> = OnceLock::new();
@@ -60,87 +86,98 @@ fn probe(cache_root: &Path) -> Option<Backend> {
     let (src, dst) = (cache_root.join(&tag), cache_root.join(format!("{tag}-b")));
     let backend = fs::write(&src, b"p")
         .ok()
-        .and_then(|_| reflink(&src, &dst).ok().map(|_| Backend::Reflink));
+        .and_then(|()| {
+            let (input, output) = (fs::File::open(&src).ok()?, fs::File::create(&dst).ok()?);
+            reflink(&input, &output).ok()
+        })
+        .map(|()| Backend::Reflink);
     let _ = fs::remove_file(&src);
     let _ = fs::remove_file(&dst);
     Some(backend.unwrap_or(Backend::Copy))
 }
 
-/// Payload digests are not re-verified: reading every byte would defeat the reflink path.
-pub fn tree(src: &Path, dst: &Path, backend: Backend) -> io::Result<Stats> {
-    if !fs::symlink_metadata(src)?.is_dir() {
-        return Err(io::Error::new(
-            io::ErrorKind::NotADirectory,
-            "generation payload is not a directory",
-        ));
-    }
+/// Payload digests are not re-verified: reading every byte would defeat the reflink path. The caller has checked that
+/// `src` holds exactly the regular files `tree` lists.
+pub(crate) fn tree(
+    tree: &Tree<'_>,
+    src: &Path,
+    dst: &Path,
+    times: Times,
+    backend: Backend,
+) -> io::Result<Stats> {
     let mut stats = Stats::default();
     let mut buf = Vec::new();
-    fill(src, dst, backend, &mut stats, &mut buf)?;
+    let mut dated = Vec::with_capacity(tree.dirs.len());
+    for (rel, mtime) in &tree.dirs {
+        let dir = if rel.is_empty() {
+            dst.to_path_buf()
+        } else {
+            dst.join(rel)
+        };
+        // A directory the checkout already put files in is as new as they are.
+        if ensure_dir(&dir)? {
+            dated.push((dir, times.of(*mtime)));
+        }
+    }
+    for (rel, entry) in &tree.files {
+        file(
+            &src.join(rel),
+            &dst.join(rel),
+            entry,
+            times,
+            backend,
+            &mut stats,
+            &mut buf,
+        )?;
+    }
+    // Creating an entry renews its directory, so these come last.
+    for (dir, time) in dated {
+        date_dir(&dir, time)?;
+    }
     Ok(stats)
 }
 
-fn fill(
-    src: &Path,
-    dst: &Path,
-    backend: Backend,
-    stats: &mut Stats,
-    buf: &mut Vec<u8>,
-) -> io::Result<()> {
-    ensure_dir(dst)?;
-    for entry in fs::read_dir(src)? {
-        let entry = entry?;
-        let from = entry.path();
-        let to = dst.join(entry.file_name());
-        let meta = entry.metadata()?;
-        let kind = meta.file_type();
-        if kind.is_dir() {
-            fill(&from, &to, backend, stats, buf)?;
-        } else if kind.is_symlink() {
-            let target = fs::read_link(&from)?;
-            clear(&to)?;
-            link(&target, &to)?;
-            stats.symlinks += 1;
-        } else if kind.is_file() {
-            file(&from, &to, &meta, backend, stats, buf)?;
-        } else {
-            stats.skipped += 1;
-        }
-    }
-    Ok(())
-}
-
-/// `FICLONE` shares extents, not mode bits, so the mode is set explicitly.
+/// `FICLONE` shares extents, neither mode bits nor times, so both are set on the open file.
 fn file(
     from: &Path,
     to: &Path,
-    meta: &fs::Metadata,
+    entry: &FileEntry,
+    times: Times,
     backend: Backend,
     stats: &mut Stats,
     buf: &mut Vec<u8>,
 ) -> io::Result<()> {
-    clear(to)?;
-    let reflinked = match backend {
-        Backend::Reflink => reflink(from, to).is_ok(),
-        Backend::Copy => false,
-    };
-    if reflinked {
+    let mut input = fs::File::open(from)?;
+    let mut output = create(to)?;
+    if backend == Backend::Reflink && reflink(&input, &output).is_ok() {
         stats.reflinks += 1;
     } else {
-        stats.copied_bytes += copy(from, to, buf)?;
+        stats.copied_bytes += copy(&mut input, &mut output, buf)?;
     }
-    set_mode(to, mode_of(meta))?;
+    stamp_file_mode(&output, entry.mode)?;
+    output.set_modified(times.of(entry.mtime))?;
     stats.files += 1;
-    stats.bytes += meta.len();
+    stats.bytes += entry.size;
     Ok(())
 }
 
-fn copy(from: &Path, to: &Path, buf: &mut Vec<u8>) -> io::Result<u64> {
+/// Never opens what is already there: a link in its place would lead the write elsewhere.
+fn create(path: &Path) -> io::Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    match options.open(path) {
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            clear(path)?;
+            options.open(path)
+        }
+        opened => opened,
+    }
+}
+
+fn copy(input: &mut fs::File, output: &mut fs::File, buf: &mut Vec<u8>) -> io::Result<u64> {
     if buf.len() < COPY_BUFFER {
         buf.resize(COPY_BUFFER, 0);
     }
-    let mut input = fs::File::open(from)?;
-    let mut output = fs::File::create(to)?;
     let mut total = 0u64;
     loop {
         let n = input.read(buf)?;
@@ -153,15 +190,27 @@ fn copy(from: &Path, to: &Path, buf: &mut Vec<u8>) -> io::Result<u64> {
     Ok(total)
 }
 
-fn ensure_dir(dst: &Path) -> io::Result<()> {
+/// Whether the directory is new or was empty, so that it holds nothing but what is restored into it.
+fn ensure_dir(dst: &Path) -> io::Result<bool> {
     match fs::symlink_metadata(dst) {
-        Ok(meta) if meta.is_dir() => return Ok(()),
+        Ok(meta) if meta.is_dir() => return Ok(fs::read_dir(dst)?.next().is_none()),
         Ok(_) => clear(dst)?,
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(e),
     }
     fs::create_dir(dst)?;
-    set_mode(dst, 0o755)
+    set_mode(dst, 0o755)?;
+    Ok(true)
+}
+
+#[cfg(unix)]
+fn date_dir(dir: &Path, time: SystemTime) -> io::Result<()> {
+    fs::File::open(dir)?.set_modified(time)
+}
+
+#[cfg(not(unix))]
+fn date_dir(_dir: &Path, _time: SystemTime) -> io::Result<()> {
+    Ok(())
 }
 
 pub(crate) fn empty(dir: &Path) -> io::Result<()> {
@@ -181,11 +230,9 @@ fn clear(path: &Path) -> io::Result<()> {
 }
 
 #[cfg(target_os = "linux")]
-fn reflink(from: &Path, to: &Path) -> io::Result<()> {
+fn reflink(input: &fs::File, output: &fs::File) -> io::Result<()> {
     use std::os::fd::AsRawFd;
-    let input = fs::File::open(from)?;
-    let output = fs::File::create(to)?;
-    // SAFETY: `input` and `output` are open, owned file descriptors that
+    // SAFETY: `input` and `output` are open file descriptors that
     // outlive the call, and `FICLONE`'s third argument is the source
     // descriptor passed as an integer.
     if unsafe { libc::ioctl(output.as_raw_fd(), libc::FICLONE, input.as_raw_fd()) } != 0 {
@@ -195,35 +242,11 @@ fn reflink(from: &Path, to: &Path) -> io::Result<()> {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn reflink(_from: &Path, _to: &Path) -> io::Result<()> {
+fn reflink(_input: &fs::File, _output: &fs::File) -> io::Result<()> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
         "reflink is Linux-only",
     ))
-}
-
-#[cfg(unix)]
-fn link(original: &Path, link: &Path) -> io::Result<()> {
-    std::os::unix::fs::symlink(original, link)
-}
-
-#[cfg(not(unix))]
-fn link(_original: &Path, _link: &Path) -> io::Result<()> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "symlinks are unix-only",
-    ))
-}
-
-#[cfg(unix)]
-fn mode_of(meta: &fs::Metadata) -> u32 {
-    use std::os::unix::fs::MetadataExt;
-    meta.mode() & 0o777
-}
-
-#[cfg(not(unix))]
-fn mode_of(_meta: &fs::Metadata) -> u32 {
-    0o644
 }
 
 #[cfg(unix)]
@@ -241,79 +264,136 @@ fn set_mode(_path: &Path, _mode: u32) -> io::Result<()> {
 mod tests {
     use super::*;
 
-    fn contents(dir: &Path) -> Vec<(String, Vec<u8>)> {
-        let mut out = Vec::new();
-        let mut stack = vec![dir.to_path_buf()];
-        while let Some(d) = stack.pop() {
-            for entry in fs::read_dir(&d).unwrap() {
-                let path = entry.unwrap().path();
-                if path.is_dir() {
-                    stack.push(path);
-                } else if path.is_file() {
-                    out.push((
-                        path.strip_prefix(dir)
-                            .unwrap()
-                            .to_str()
-                            .unwrap()
-                            .replace('\\', "/"),
-                        fs::read(&path).unwrap(),
-                    ));
-                }
-            }
-        }
-        out.sort();
-        out
+    const HOUR: i64 = 3_600_000_000_000;
+
+    struct Sealed {
+        _temp: tempfile::TempDir,
+        src: PathBuf,
+        dst: PathBuf,
+        dirs: Vec<(&'static str, i64)>,
+        files: Vec<(&'static str, FileEntry)>,
     }
 
-    fn generation() -> (tempfile::TempDir, PathBuf) {
+    fn sealed() -> Sealed {
         let temp = tempfile::tempdir().unwrap();
         let src = temp.path().join("gen");
         fs::create_dir_all(src.join("a/b")).unwrap();
-        fs::write(src.join("a/b/one"), b"one").unwrap();
-        fs::write(src.join("two"), vec![7u8; 300_000]).unwrap();
-        #[cfg(unix)]
+        let mut files = Vec::new();
+        for (index, (rel, body, mode)) in [
+            ("a/b/one", b"one".to_vec(), 0o644),
+            ("tool", b"#!/bin/sh\n".to_vec(), 0o750),
+            ("two", vec![7u8; 300_000], 0o644),
+        ]
+        .into_iter()
+        .enumerate()
         {
-            use std::os::unix::fs::{PermissionsExt, symlink};
-            fs::write(src.join("tool"), b"#!/bin/sh\n").unwrap();
-            fs::set_permissions(src.join("tool"), fs::Permissions::from_mode(0o750)).unwrap();
-            symlink("../outside", src.join("escape")).unwrap();
-            symlink("missing", src.join("dangling")).unwrap();
+            fs::write(src.join(rel), &body).unwrap();
+            let entry = FileEntry {
+                path: format!("payload/0/{rel}"),
+                size: body.len() as u64,
+                digest: *blake3::hash(&body).as_bytes(),
+                mode,
+                mtime: 400_000 * HOUR + index as i64 + 1,
+            };
+            files.push((rel, entry));
         }
-        (temp, src)
+        Sealed {
+            dst: temp.path().join("dst"),
+            _temp: temp,
+            src,
+            dirs: vec![
+                ("", 400_001 * HOUR + 7),
+                ("a", 400_002 * HOUR + 8),
+                ("a/b", 400_003 * HOUR + 9),
+                ("empty", 400_004 * HOUR),
+            ],
+            files,
+        }
+    }
+
+    impl Sealed {
+        fn restore(&self, times: Times, backend: Backend) -> Stats {
+            let listed = Tree {
+                dirs: self.dirs.clone(),
+                files: self.files.iter().map(|(rel, e)| (*rel, e)).collect(),
+            };
+            tree(&listed, &self.src, &self.dst, times, backend).unwrap()
+        }
+
+        fn same_contents(&self) {
+            for (rel, _) in &self.files {
+                let (a, b) = (fs::read(self.src.join(rel)), fs::read(self.dst.join(rel)));
+                assert_eq!(a.unwrap(), b.unwrap(), "{rel}");
+            }
+        }
+
+        fn time(&self, rel: &str) -> i64 {
+            let meta = fs::symlink_metadata(self.dst.join(rel)).unwrap();
+            times::to_ns(meta.modified().unwrap())
+        }
     }
 
     #[test]
-    fn a_copy_clone_round_trips_contents_and_modes() {
-        let (temp, src) = generation();
-        let dst = temp.path().join("dst");
-        let stats = tree(&src, &dst, Backend::Copy).unwrap();
-        assert_eq!(contents(&src), contents(&dst));
-        assert_eq!(stats.files, if cfg!(unix) { 3 } else { 2 });
-        assert_eq!(stats.reflinks, 0);
-        assert!(stats.copied_bytes > 0);
+    fn a_copy_clone_round_trips_contents_modes_and_empty_directories() {
+        let s = sealed();
+        let stats = s.restore(Times::Listed, Backend::Copy);
+        s.same_contents();
+        assert_eq!((stats.files, stats.reflinks), (3, 0));
+        assert_eq!(stats.copied_bytes, stats.bytes);
+        assert!(s.dst.join("empty").is_dir());
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            assert_eq!(
-                fs::metadata(dst.join("tool")).unwrap().permissions().mode() & 0o777,
-                0o750
-            );
-            assert_eq!(stats.symlinks, 2);
+            let mode = fs::metadata(s.dst.join("tool")).unwrap().permissions();
+            assert_eq!(mode.mode() & 0o777, 0o750);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn files_and_directories_get_their_listed_times_to_the_nanosecond() {
+        for backend in [Backend::Copy, Backend::Reflink] {
+            let s = sealed();
+            s.restore(Times::Listed, backend);
+            for (rel, entry) in &s.files {
+                assert_eq!(s.time(rel), entry.mtime, "{rel}");
+            }
+            for (rel, mtime) in &s.dirs {
+                assert_eq!(s.time(rel), *mtime, "{rel:?}");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_tree_can_get_one_time() {
+        let s = sealed();
+        s.restore(Times::At(400_009 * HOUR), Backend::Copy);
+        assert_eq!(s.time("a/b/one"), 400_009 * HOUR);
+        assert_eq!(s.time("a/b"), 400_009 * HOUR);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_that_held_files_keeps_being_as_new_as_they_are() {
+        let s = sealed();
+        fs::create_dir_all(s.dst.join("a")).unwrap();
+        fs::write(s.dst.join("a/tracked"), b"from the checkout").unwrap();
+        s.restore(Times::Listed, Backend::Copy);
+        assert!(s.time("a") > 400_002 * HOUR + 8);
+        assert_eq!(s.time("a/b"), 400_003 * HOUR + 9);
+        assert!(s.dst.join("a/tracked").is_file());
     }
 
     #[test]
     fn a_reflink_clone_is_identical_and_writes_never_reach_the_source() {
-        let (temp, src) = generation();
-        let dst = temp.path().join("dst");
-        let stats = tree(&src, &dst, Backend::Reflink).unwrap();
-        assert_eq!(contents(&src), contents(&dst));
-        assert_eq!(stats.files + stats.symlinks, if cfg!(unix) { 5 } else { 2 });
-
-        fs::write(dst.join("two"), b"job wrote here").unwrap();
-        assert_eq!(fs::read(src.join("two")).unwrap(), vec![7u8; 300_000]);
-        fs::write(src.join("two"), b"new seal").unwrap();
-        assert_eq!(fs::read(dst.join("two")).unwrap(), b"job wrote here");
+        let s = sealed();
+        s.restore(Times::Listed, Backend::Reflink);
+        s.same_contents();
+        fs::write(s.dst.join("two"), b"job wrote here").unwrap();
+        assert_eq!(fs::read(s.src.join("two")).unwrap(), vec![7u8; 300_000]);
+        fs::write(s.src.join("two"), b"new seal").unwrap();
+        assert_eq!(fs::read(s.dst.join("two")).unwrap(), b"job wrote here");
     }
 
     #[test]
@@ -328,67 +408,22 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn symlinks_are_recreated_never_followed() {
-        use std::os::unix::fs::symlink;
-        let (temp, src) = generation();
-        let outside = temp.path().join("outside");
-        fs::write(&outside, b"outside").unwrap();
-        let dst = temp.path().join("dst");
-        tree(&src, &dst, Backend::Copy).unwrap();
-        let meta = fs::symlink_metadata(dst.join("escape")).unwrap();
-        assert!(meta.file_type().is_symlink());
-        assert_eq!(
-            fs::read_link(dst.join("escape")).unwrap(),
-            Path::new("../outside")
-        );
-        assert!(
-            fs::symlink_metadata(dst.join("dangling"))
-                .unwrap()
-                .file_type()
-                .is_symlink()
-        );
-        symlink("a/b/one", src.join("inside")).unwrap();
-        tree(&src, &temp.path().join("dst2"), Backend::Copy).unwrap();
-        assert!(
-            fs::symlink_metadata(temp.path().join("dst2/inside"))
-                .unwrap()
-                .file_type()
-                .is_symlink()
-        );
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn special_files_are_skipped() {
-        use std::{ffi::CString, os::unix::ffi::OsStrExt};
-        let (temp, src) = generation();
-        let fifo = CString::new(src.join("pipe").as_os_str().as_bytes()).unwrap();
-        // SAFETY: `fifo` is a valid path; mode 0644, no device.
-        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o644) }, 0);
-        let dst = temp.path().join("dst");
-        let stats = tree(&src, &dst, Backend::Copy).unwrap();
-        assert_eq!(stats.skipped, 1);
-        assert!(!dst.join("pipe").exists());
-    }
-
-    #[cfg(unix)]
-    #[test]
     fn occupied_slots_are_cleared_never_followed() {
         use std::os::unix::fs::symlink;
-        let (temp, src) = generation();
-        let dst = temp.path().join("dst");
-        let elsewhere = temp.path().join("elsewhere");
+        let s = sealed();
+        let elsewhere = s.dst.with_file_name("elsewhere");
         fs::create_dir(&elsewhere).unwrap();
-        fs::create_dir(&dst).unwrap();
-        symlink(&elsewhere, dst.join("a")).unwrap();
-        tree(&src, &dst, Backend::Copy).unwrap();
-        assert!(dst.join("a/b/one").is_file());
-        assert!(fs::read_dir(&elsewhere).unwrap().next().is_none());
-        assert!(
-            !fs::symlink_metadata(dst.join("a"))
-                .unwrap()
-                .file_type()
-                .is_symlink()
-        );
+        fs::write(elsewhere.join("kept"), b"kept").unwrap();
+        fs::create_dir(&s.dst).unwrap();
+        symlink(&elsewhere, s.dst.join("a")).unwrap();
+        symlink(elsewhere.join("kept"), s.dst.join("two")).unwrap();
+        s.restore(Times::Listed, Backend::Copy);
+        s.same_contents();
+        assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 1);
+        assert_eq!(fs::read(elsewhere.join("kept")).unwrap(), b"kept");
+        for rel in ["a", "two"] {
+            let meta = fs::symlink_metadata(s.dst.join(rel)).unwrap();
+            assert!(!meta.file_type().is_symlink(), "{rel}");
+        }
     }
 }

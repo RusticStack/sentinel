@@ -1173,18 +1173,27 @@ fn shell_argv(shell: Shell) -> Vec<String> {
     }
 }
 
+/// The environment a command runs with: the job's variables, each replaced by the command's own of that name.
+pub(crate) fn merged_env(
+    job: &[(String, String)],
+    own: &[(String, String)],
+) -> Vec<(String, String)> {
+    let mut env = job.to_vec();
+    for (k, v) in own {
+        match env.iter_mut().find(|(name, _)| name == k) {
+            Some(slot) => slot.1 = v.clone(),
+            None => env.push((k.clone(), v.clone())),
+        }
+    }
+    env
+}
+
 impl StepCommand {
     /// The finalizer's command: the job's environment and workdir, no secrets, no output file.
     fn finalize(job: &Job, finalize: &crate::schema::Finalize) -> Self {
         let mut argv = shell_argv(finalize.shell);
         argv.push(finalize.run.clone());
-        let mut env: Vec<(String, String)> = job.env.clone();
-        for (k, v) in &finalize.env {
-            match env.iter_mut().find(|(name, _)| name == k) {
-                Some(slot) => slot.1 = v.clone(),
-                None => env.push((k.clone(), v.clone())),
-            }
-        }
+        let env = merged_env(&job.env, &finalize.env);
         let workdir = match (&job.workdir, &finalize.workdir) {
             (None, None) => None,
             (Some(j), None) => Some(j.clone()),
@@ -1204,13 +1213,7 @@ impl StepCommand {
     fn new(job: &Job, step: &Step) -> Self {
         let mut argv = shell_argv(step.shell);
         argv.push(step.run.clone());
-        let mut env: Vec<(String, String)> = job.env.clone();
-        for (k, v) in &step.env {
-            match env.iter_mut().find(|(name, _)| name == k) {
-                Some(slot) => slot.1 = v.clone(),
-                None => env.push((k.clone(), v.clone())),
-            }
-        }
+        let env = merged_env(&job.env, &step.env);
         // Both workdirs are validated as normalised relative paths, so joining cannot escape.
         let workdir = match (&job.workdir, &step.workdir) {
             (None, None) => None,

@@ -78,7 +78,7 @@ pub fn issue_service_grant(
         now,
     )?;
     let expires = now.0.saturating_add(lifetime_ms);
-    let refresh = Secret::generate();
+    let refresh = super::first_refresh(tx, grant)?;
     tx.prepare_cached(
         "INSERT INTO oauth_refresh_tokens(token_digest, grant_id, generation, parent,
             created_ms, idle_expires_ms) VALUES (?1, ?2, 1, NULL, ?3, ?4)",

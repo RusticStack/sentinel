@@ -1,6 +1,6 @@
 "use client";
 import { type SubmitEvent, useRef, useState } from "react";
-import { keepCsrf, post } from "@/api/browser";
+import { signIn } from "@/api/browser";
 import type { Fault } from "@/api/loaded";
 import { returnCookie } from "@/lib/path";
 import { Button, buttonLook } from "@/ui/button";
@@ -34,17 +34,9 @@ export function SignIn({ next, github }: { next: string; github: boolean }) {
     const first = Object.keys(empty)[0];
     if (first) return (form.current?.elements.namedItem(first) as HTMLInputElement | null)?.focus();
     setBusy(true);
-    const result = await post<{ csrf: string }>("/api/v1/login", { username, password });
-    if (result.ok) {
-      try {
-        keepCsrf(result.value.csrf);
-      } catch {
-        setBusy(false);
-        return setError("Sentinel needs this browser's local storage to protect your changes. Allow it for this site, then sign in again.");
-      }
-      // A whole new document: nothing rendered for the signed-out reader may stay.
-      return location.assign(next);
-    }
+    const result = await signIn(username, password);
+    // A whole new document: nothing rendered for the signed-out reader may stay.
+    if (result.ok) return location.assign(next);
     setBusy(false);
     setError(refusal(result.error));
   }

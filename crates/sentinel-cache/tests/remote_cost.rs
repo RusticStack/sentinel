@@ -4,6 +4,8 @@
 //! ```
 #![cfg(target_os = "linux")]
 
+mod support;
+
 use std::{
     fs,
     io::Read,
@@ -15,7 +17,7 @@ use std::{
 use sentinel_cache::{
     attach::{self, Attached, Stats},
     clone::Backend,
-    manifest::{Compat, FileEntry, FilesBlob, Manifest},
+    manifest::{Compat, FileEntry, Manifest},
     outcome::{Miss, Outcome},
     remote::{self, Chunk, Grant, Need, Refusal, Remote, Sink, Upload},
     restore::{self, Context},
@@ -101,11 +103,12 @@ fn seal(root: &Path, scope: &Scope, files: u64, bytes: u64) -> String {
             size: bytes,
             digest: *blake3::hash(&buf).as_bytes(),
             mode: 0o644,
+            mtime: 0,
         });
     }
-    entries.sort_by(|a, b| a.path.cmp(&b.path));
-    let blob = FilesBlob { entries };
-    let mut manifest = Manifest::writing(scope, KEY, compat(scope));
+    let blob = support::listing(entries);
+    let mut manifest =
+        Manifest::writing(scope, KEY, compat(scope), attach::paths_digest(["vendor"]));
     manifest.bytes = blob.entries.iter().map(|e| e.size).sum();
     manifest.files = blob.entries.len() as u32;
     manifest.files_digest = blob.digest();
@@ -196,6 +199,9 @@ fn attached_for(scope: &Scope) -> Attached {
         compat: compat(scope),
         generation: None,
         outcome: Outcome::Miss(Miss::Absent),
+        refused: false,
+        basis: Default::default(),
+        at: None,
         targets: Vec::new(),
         lease: None,
         stats: Stats::default(),
@@ -282,6 +288,8 @@ fn transfer_cost() {
             workspace: &ws,
             workspace_mount: "/workspace",
             backend,
+            checkout_began: std::time::SystemTime::now(),
+            compiled: &[],
         };
         let started = Instant::now();
         let attached = restore::restore_remote(

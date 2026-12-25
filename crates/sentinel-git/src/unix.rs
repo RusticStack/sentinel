@@ -19,7 +19,7 @@ use sentinel_core::UnixMillis;
 use sentinel_pipeline::PinnedSource;
 use sentinel_protocol::source::{Access, Credential as SourceCredential};
 
-use crate::{Error, Merge, Result, destination};
+use crate::{Cause, Error, Merge, Result, destination};
 
 pub const CHECKOUT_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 pub const MAX_PATH_BYTES: usize = 1024;
@@ -380,6 +380,85 @@ pub(crate) fn step(
     }
 }
 
+/// Like `step`, for a command that talks to a remote.
+pub(crate) fn remote_step(
+    cmd: Command,
+    deadline: Instant,
+    what: &'static str,
+    secrets: &[String],
+) -> Result<Output> {
+    let output = run(cmd, deadline, what)?;
+    if output.success() {
+        Ok(output)
+    } else {
+        Err(remote_failure(&output, what, secrets))
+    }
+}
+
+fn remote_failure(output: &Output, what: &'static str, secrets: &[String]) -> Error {
+    Error::Remote {
+        cause: cause(&String::from_utf8_lossy(&output.stderr)),
+        what: format!("{what} failed: {}", output.stderr_excerpt_redacted(secrets)),
+    }
+}
+
+/// Git says why only in words, which `LC_ALL=C` keeps the same everywhere. What is missing is looked for first and
+/// the connection last, because a server that refuses something also hangs up.
+fn cause(stderr: &str) -> Cause {
+    const SIGNS: [(Cause, &[&str]); 4] = [
+        (
+            Cause::ObjectMissing,
+            &["not our ref", "unadvertised object", "not a valid object"],
+        ),
+        (
+            Cause::RefMissing,
+            &["couldn't find remote ref", "no such remote ref"],
+        ),
+        (
+            Cause::Auth,
+            &[
+                "authentication failed",
+                "could not read username",
+                "could not read password",
+                "permission denied",
+                "access denied",
+                "not found",
+                "returned error: 401",
+                "returned error: 403",
+                "host key verification failed",
+            ],
+        ),
+        (
+            Cause::Network,
+            &[
+                "could not resolve",
+                "temporary failure in name resolution",
+                "failed to connect",
+                "couldn't connect",
+                "connection refused",
+                "connection reset",
+                "connection timed out",
+                "operation timed out",
+                "no route to host",
+                "network is unreachable",
+                "returned error: 429",
+                "returned error: 5",
+                "ssl",
+                "tls",
+                "rpc failed",
+                "early eof",
+                "hung up unexpectedly",
+                "unexpected disconnect",
+            ],
+        ),
+    ];
+    let text = stderr.to_ascii_lowercase();
+    SIGNS
+        .iter()
+        .find(|(_, signs)| signs.iter().any(|sign| text.contains(sign)))
+        .map_or(Cause::Other, |(cause, _)| *cause)
+}
+
 pub(crate) fn trim(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).trim().to_owned()
 }
@@ -471,7 +550,7 @@ fn fetch_with(
             .env("SENTINEL_GIT_USERNAME", &askpass.username)
             .env("SENTINEL_GIT_SECRET", &askpass.secret);
     }
-    let fetched = step(fetch, deadline, "git fetch", &secrets);
+    let fetched = remote_step(fetch, deadline, "git fetch", &secrets);
     drop(askpass);
     fetched.map(|_| ())
 }
@@ -527,12 +606,12 @@ fn read_path(
     deadline: Instant,
     secrets: &[String],
 ) -> Result<Vec<u8>> {
+    let object = format!("{commit}:{path}");
     let mut size = git(work);
-    size.args(["cat-file", "-s", &format!("{commit}:{path}")]);
-    let output = match step(size, deadline, "git cat-file", secrets) {
-        Ok(output) => output,
-        Err(_) => return Err(Error::Missing),
-    };
+    // Whatever the path names was fetched above; only Git's own refusal may mean it does not exist.
+    size.env("GIT_NO_LAZY_FETCH", "1");
+    size.args(["cat-file", "-s", &object]);
+    let output = answered(run(size, deadline, "git cat-file")?, secrets)?;
     let bytes: usize = match trim(&output.stdout).parse() {
         Ok(bytes) => bytes,
         Err(_) => return Err(Error::Missing),
@@ -542,12 +621,23 @@ fn read_path(
     }
 
     let mut cat = git(work);
-    cat.args(["cat-file", "blob", &format!("{commit}:{path}")]);
+    cat.env("GIT_NO_LAZY_FETCH", "1");
+    cat.args(["cat-file", "blob", &object]);
     let output = run_capped(cat, deadline, "git cat-file", Some(max_bytes))?;
-    if !output.success() {
-        return Err(Error::Missing);
+    Ok(answered(output, secrets)?.stdout)
+}
+
+/// What a lookup of one object said: a Git that exited non-zero has no such object, and a Git that
+/// was killed answered nothing.
+fn answered(output: Output, secrets: &[String]) -> Result<Output> {
+    match output.code {
+        Some(0) => Ok(output),
+        Some(_) => Err(Error::Missing),
+        None => Err(Error::Preparation(format!(
+            "git cat-file was killed: {}",
+            output.stderr_excerpt_redacted(secrets)
+        ))),
     }
-    Ok(output.stdout)
 }
 
 pub fn checkout(
@@ -639,7 +729,7 @@ fn checkout_inner(
         depth,
         deadline,
     ) {
-        Err(Error::Preparation(_)) if manual => {
+        Err(Error::Preparation(_) | Error::Remote { .. }) if manual => {
             return Err(Error::Preparation(destination::UNREACHABLE.into()));
         }
         fetched => fetched?,
@@ -864,9 +954,10 @@ pub fn file_at_merge(
         };
         match fetched {
             Ok(()) => {}
-            Err(Error::Preparation(message)) if merge_ref_missing(&message) => {
-                return Err(Error::Merge);
-            }
+            Err(Error::Remote {
+                cause: Cause::RefMissing,
+                ..
+            }) => return Err(Error::Merge),
             Err(_) if partial => {
                 partial = false;
                 continue;
@@ -913,10 +1004,6 @@ pub fn file_at_merge(
     drop(private);
     let bytes = read_path(work, &commit, path, max_bytes, deadline, &secrets)?;
     Ok(FetchedFile { commit, bytes })
-}
-
-fn merge_ref_missing(excerpt: &str) -> bool {
-    excerpt.contains("couldn't find remote ref")
 }
 
 /// `false` means not proven, not absent: a vanished tip answers `false`, an unreachable remote errors.
@@ -966,11 +1053,13 @@ pub fn is_ancestor(
     let output = run(fetch, deadline, "git fetch")?;
     drop(private);
     if !output.success() {
-        let excerpt = output.stderr_excerpt_redacted(&secrets);
-        if excerpt.contains("not our ref") || excerpt.contains("couldn't find remote ref") {
-            return Ok(false);
-        }
-        return Err(Error::Preparation(format!("git fetch failed: {excerpt}")));
+        return match remote_failure(&output, "git fetch", &secrets) {
+            Error::Remote {
+                cause: Cause::RefMissing | Cause::ObjectMissing,
+                ..
+            } => Ok(false),
+            error => Err(error),
+        };
     }
     let limit = (depth as usize).saturating_mul(8).min(1 << 16);
     let mut walk = git(work);
@@ -1000,8 +1089,8 @@ pub fn ls_remote(
     ls_remote_asking(dir, remote, access, max_refs, None, timeout)
 }
 
-/// One ref's tip. `git ls-remote` takes the ref as an argument, so this asks for that ref alone
-/// instead of listing every head and tag, and the answer is bounded by one line.
+/// One ref's tip. Git lists the peeled commit of an annotated tag only when it is asked for by name,
+/// and matches each name against the tail of a ref, so both are asked for and only exact ones kept.
 pub fn ls_remote_ref(
     dir: &Path,
     remote: &str,
@@ -1009,12 +1098,22 @@ pub fn ls_remote_ref(
     ref_name: &str,
     timeout: Duration,
 ) -> Result<Option<crate::RefTip>> {
-    if !advertised(ref_name) || ref_name.contains(',') || ref_name.contains('*') {
+    if !advertised(ref_name) || ref_name.contains(['*', '?', '[', '\\', ',']) {
         return Err(Error::Preparation("ref name looks like an option".into()));
     }
-    let tips = ls_remote_asking(dir, remote, access, 1, Some(ref_name), timeout)?;
+    let tips = ls_remote_asking(
+        dir,
+        remote,
+        access,
+        MAX_TAIL_MATCHES,
+        Some(ref_name),
+        timeout,
+    )?;
     Ok(tips.into_iter().next())
 }
+
+/// Refs of one repository that end in another ref's whole name; none do unless someone made them.
+const MAX_TAIL_MATCHES: usize = 64;
 
 fn ls_remote_asking(
     dir: &Path,
@@ -1039,22 +1138,25 @@ fn ls_remote_asking(
     let mut cmd = git(dir);
     transport(&mut cmd, private.as_ref());
     match ref_name {
-        Some(ref_name) => cmd.args(["ls-remote", "--", remote, ref_name]),
+        Some(ref_name) => cmd.args([
+            "ls-remote",
+            "--",
+            remote,
+            ref_name,
+            &format!("{ref_name}^{{}}"),
+        ]),
         None => cmd.args(["ls-remote", "--heads", "--tags", "--", remote]),
     };
     let cap = max_refs.min(65_536).saturating_mul(1_200);
     let output = run_capped(cmd, deadline, "git ls-remote", Some(cap))?;
     drop(private);
     if !output.success() {
-        let excerpt = output.stderr_excerpt_redacted(&secrets);
-        return Err(Error::Preparation(format!(
-            "git ls-remote failed: {excerpt}"
-        )));
+        return Err(remote_failure(&output, "git ls-remote", &secrets));
     }
-    parse_tips(&output.stdout, max_refs)
+    parse_tips(&output.stdout, max_refs, ref_name)
 }
 
-fn parse_tips(out: &[u8], max_refs: usize) -> Result<Vec<crate::RefTip>> {
+fn parse_tips(out: &[u8], max_refs: usize, only: Option<&str>) -> Result<Vec<crate::RefTip>> {
     let mut tips: Vec<crate::RefTip> = Vec::new();
     let mut peeled: Vec<crate::RefTip> = Vec::new();
     for line in out.split(|&b| b == b'\n') {
@@ -1069,6 +1171,9 @@ fn parse_tips(out: &[u8], max_refs: usize) -> Result<Vec<crate::RefTip>> {
         };
         if !valid_sha(oid) {
             return Err(Error::Preparation("unexpected ls-remote output".into()));
+        }
+        if only.is_some_and(|only| name.strip_suffix("^{}").unwrap_or(name) != only) {
+            continue;
         }
         let tip = if let Some(base) = name.strip_suffix("^{}") {
             crate::RefTip {
@@ -1239,7 +1344,8 @@ impl Drop for Askpass {
 
 #[cfg(test)]
 mod tests {
-    use super::merge_ref_missing;
+    use super::cause;
+    use crate::Cause;
 
     #[test]
     fn a_committed_gitconfig_cannot_configure_git() {
@@ -1353,6 +1459,31 @@ mod tests {
     }
 
     #[test]
+    fn a_lookup_that_ran_out_of_time_is_not_a_missing_file() {
+        use std::os::unix::ffi::OsStrExt;
+        let work = tempfile::tempdir().unwrap();
+        super::init(work.path(), soon()).unwrap();
+        let read = |commit: &str, deadline| {
+            super::read_path(work.path(), commit, "ci.yml", 1024, deadline, &[])
+        };
+        let absent = read(&"a".repeat(40), soon());
+        assert!(matches!(absent, Err(crate::Error::Missing)), "{absent:?}");
+
+        // Git waits for good to open an object that is a pipe nobody writes to.
+        let dir = work.path().join(".git/objects/bb");
+        std::fs::create_dir(&dir).unwrap();
+        let pipe = std::ffi::CString::new(dir.join("b".repeat(38)).as_os_str().as_bytes()).unwrap();
+        // SAFETY: a valid NUL-terminated path that outlives the call.
+        assert_eq!(unsafe { libc::mkfifo(pipe.as_ptr(), 0o600) }, 0);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        let expired = read(&"b".repeat(40), deadline);
+        assert!(
+            matches!(expired, Err(crate::Error::Timeout(_))),
+            "{expired:?}"
+        );
+    }
+
+    #[test]
     fn a_secret_straddling_the_excerpt_cut_is_redacted_whole() {
         let text = failure_text(
             "{ printf '%190s' '' | tr ' ' x; echo SECRETTOKEN123; } >&2; exit 1",
@@ -1373,17 +1504,43 @@ mod tests {
     }
 
     #[test]
-    fn only_a_missing_ref_is_a_pending_merge() {
-        assert!(merge_ref_missing(
-            "fatal: couldn't find remote ref refs/pull/7/merge"
-        ));
-        for excerpt in [
-            "fatal: repository 'https://github.com/o/r.git/' not found",
-            "remote: Repository not found.",
-            "fatal: Authentication failed for 'https://github.com/o/r.git/'",
-            "fatal: unable to access 'https://github.com/o/r.git/': Could not resolve host",
+    fn a_remotes_failure_is_told_apart_by_what_git_printed() {
+        for (stderr, expected) in [
+            (
+                "fatal: couldn't find remote ref refs/pull/7/merge",
+                Cause::RefMissing,
+            ),
+            (
+                "fatal: remote error: upload-pack: not our ref 0123\nfatal: the remote end hung up unexpectedly",
+                Cause::ObjectMissing,
+            ),
+            (
+                "error: Server does not allow request for unadvertised object 0123",
+                Cause::ObjectMissing,
+            ),
+            (
+                "remote: Repository not found.\nfatal: repository 'https://github.com/o/r.git/' not found",
+                Cause::Auth,
+            ),
+            (
+                "fatal: Authentication failed for 'https://github.com/o/r.git/'",
+                Cause::Auth,
+            ),
+            (
+                "fatal: unable to access 'https://github.com/o/r.git/': The requested URL returned error: 403",
+                Cause::Auth,
+            ),
+            (
+                "fatal: unable to access 'https://github.com/o/r.git/': Could not resolve host: github.com",
+                Cause::Network,
+            ),
+            (
+                "fatal: unable to access 'https://github.com/o/r.git/': The requested URL returned error: 503",
+                Cause::Network,
+            ),
+            ("fatal: transport 'ssh' not allowed", Cause::Other),
         ] {
-            assert!(!merge_ref_missing(excerpt), "{excerpt}");
+            assert_eq!(cause(stderr), expected, "{stderr}");
         }
     }
 }

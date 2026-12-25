@@ -33,6 +33,25 @@ impl Secret {
         Digest(*blake3::hash(&self.0).as_bytes())
     }
 
+    /// The CSRF secret of the session this secret names. One-way, so a page that reads it learns
+    /// nothing of the cookie, and the controller can hand it out again without having stored it.
+    pub fn csrf(&self) -> Secret {
+        Secret(blake3::derive_key("sentinel 2026-12 session csrf", &self.0))
+    }
+
+    /// A fresh secret that begins with this one's first half and so belongs to the same family. The
+    /// other half alone carries 128 random bits, so holding one member says nothing about another.
+    pub fn sibling(&self) -> Secret {
+        let mut bytes = self.0;
+        getrandom::fill(&mut bytes[Secret::LEN / 2..]).expect("operating system entropy");
+        Secret(bytes)
+    }
+
+    /// What every sibling shares, as a digest that can be stored.
+    pub fn family(&self) -> Digest {
+        Digest(*blake3::hash(&self.0[..Secret::LEN / 2]).as_bytes())
+    }
+
     pub fn expose(&self, out: &mut String) {
         const HEX: &[u8; 16] = b"0123456789abcdef";
         out.reserve(Secret::TEXT_LEN);
@@ -115,6 +134,25 @@ mod tests {
         assert!(Secret::parse(&format!("{text}0")).is_none());
         assert!(Secret::parse(&text.to_uppercase()).is_none());
         assert!(Secret::parse(&format!("{}zz", &text[..Secret::TEXT_LEN - 2])).is_none());
+    }
+
+    #[test]
+    fn the_csrf_secret_follows_its_session_and_is_not_the_cookie() {
+        let (a, b) = (Secret::generate(), Secret::generate());
+        assert!(digest_eq(&a.csrf().digest(), &a.csrf().digest()));
+        assert!(!digest_eq(&a.csrf().digest(), &b.csrf().digest()));
+        assert!(!digest_eq(&a.csrf().digest(), &a.digest()));
+    }
+
+    #[test]
+    fn siblings_share_a_family_and_nothing_else() {
+        let first = Secret::generate();
+        let (a, b) = (first.sibling(), first.sibling());
+        assert!(digest_eq(&a.family(), &first.family()));
+        assert!(digest_eq(&b.sibling().family(), &first.family()));
+        assert!(!digest_eq(&a.digest(), &b.digest()));
+        assert!(!digest_eq(&a.digest(), &first.digest()));
+        assert!(!digest_eq(&Secret::generate().family(), &first.family()));
     }
 
     #[test]

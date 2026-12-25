@@ -513,6 +513,75 @@ fn a_replay_after_grace_or_after_the_successor_was_used_revokes_and_audits() {
 }
 
 #[test]
+fn a_token_rotated_long_ago_is_still_a_replay_while_its_successor_lives() {
+    const DAY: i64 = 24 * 60 * 60 * 1000;
+    let (_dir, store, i) = fixture();
+    let first = issue(&store, login_grant(i.dev, Scopes::CLI_DEFAULT));
+    let other = issue(&store, login_grant(i.dev, Scopes::CLI_DEFAULT));
+    let second = refresh(&store, &first.refresh, None, at(1_000)).unwrap();
+    let third = refresh(&store, &second.refresh, None, at(2 * DAY)).unwrap();
+    oauth::purge_expired(&store, at(2 * DAY), 1_000).unwrap();
+    let kept: i64 = store
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT COUNT(*) FROM oauth_refresh_tokens WHERE grant_id = ?1",
+                [first.grant.as_bytes()],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(kept, 2, "the first token's row is gone");
+    assert!(matches!(
+        oauth::refresh(
+            &store,
+            "other-client",
+            &first.refresh,
+            None,
+            None,
+            at(2 * DAY + 1)
+        ),
+        Err(RefreshError::Invalid)
+    ));
+    assert!(!revoked(&store, first.grant, i.dev));
+    assert!(matches!(
+        refresh(&store, &first.refresh, None, at(2 * DAY + 2)),
+        Err(RefreshError::Replay)
+    ));
+    assert!(revoked(&store, first.grant, i.dev));
+    assert!(authenticate(&store, &third.access, at(2 * DAY + 3)).is_err());
+    let audit = store.read(|c| local_auth::recent_audit(c, 1)).unwrap();
+    assert_eq!(audit[0].event, Event::OAuthRefreshReplay);
+    assert!(!revoked(&store, other.grant, i.dev));
+}
+
+#[test]
+fn a_token_that_idled_out_is_merely_invalid() {
+    let (_dir, store, i) = fixture();
+    let only = issue(&store, login_grant(i.dev, Scopes::CLI_DEFAULT));
+    let late = at(oauth::REFRESH_IDLE_MS + 1);
+    oauth::purge_expired(&store, late, 1_000).unwrap();
+    assert!(matches!(
+        refresh(&store, &only.refresh, None, late),
+        Err(RefreshError::Invalid)
+    ));
+    assert!(!revoked(&store, only.grant, i.dev));
+}
+
+#[test]
+fn signing_out_with_a_token_rotated_long_ago_ends_the_grant() {
+    let (_dir, store, i) = fixture();
+    let first = issue(&store, login_grant(i.dev, Scopes::CLI_DEFAULT));
+    refresh(&store, &first.refresh, None, at(1_000)).unwrap();
+    let later = at(1_000 + oauth::ROTATED_RETENTION_MS);
+    oauth::purge_expired(&store, later, 1_000).unwrap();
+    let presented = text(Kind::Refresh, &first.refresh);
+    oauth::revoke_presented(&store, "other", &presented, later).unwrap();
+    assert!(!revoked(&store, first.grant, i.dev));
+    oauth::revoke_presented(&store, CLI_CLIENT_ID, &presented, later).unwrap();
+    assert!(revoked(&store, first.grant, i.dev));
+}
+
+#[test]
 fn refresh_narrows_scopes_and_never_widens_them() {
     let (_dir, store, i) = fixture();
     let first = issue(&store, login_grant(i.dev, Scopes::CLI_DEFAULT));

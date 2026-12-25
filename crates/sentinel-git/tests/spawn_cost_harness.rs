@@ -1,6 +1,6 @@
 //! The spawn-cost bench example is a harness, not a test. This runs it with tiny parameters and checks the record's
 //! shape; it asserts nothing about speed. The example is built beside the test binaries (`cargo test` builds
-//! examples). When it is not there the tests print `skipped:` and pass, unless `SENTINEL_REQUIRE_BENCH_EXAMPLES=1`.
+//! examples unless targets are selected).
 #![cfg(unix)]
 
 use std::{path::PathBuf, process::Command};
@@ -15,21 +15,14 @@ fn example() -> Option<PathBuf> {
     path.is_file().then_some(path)
 }
 
-fn available() -> Option<PathBuf> {
-    let found = example();
-    if found.is_none() {
-        assert!(
-            std::env::var_os("SENTINEL_REQUIRE_BENCH_EXAMPLES").is_none(),
-            "the spawn-cost-bench example is not built"
-        );
-        println!("skipped: the spawn-cost-bench example is not built beside the test binaries");
-    }
-    found
+fn built() -> PathBuf {
+    example()
+        .expect("build the example first: cargo build -p sentinel-git --example spawn-cost-bench")
 }
 
 #[test]
 fn the_record_has_every_resident_size_and_variant_and_the_order_reverses() {
-    let Some(bin) = available() else { return };
+    let bin = built();
     let out = Command::new(bin)
         .args(["--rounds", "2", "--spawns", "5", "--resident-mib", "0,4"])
         .output()
@@ -62,7 +55,7 @@ fn the_record_has_every_resident_size_and_variant_and_the_order_reverses() {
 
 #[test]
 fn a_bad_argument_is_refused_without_a_record() {
-    let Some(bin) = available() else { return };
+    let bin = built();
     for args in [
         &["--bogus"][..],
         &["--rounds", "0"][..],

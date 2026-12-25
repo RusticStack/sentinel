@@ -12,7 +12,7 @@ use std::{
 };
 
 use sentinel_core::RepoId;
-use sentinel_git::{Error, mirror::Mirrors};
+use sentinel_git::{Cause, Error, mirror::Mirrors};
 use sentinel_pipeline::PinnedSource;
 use sentinel_protocol::source::{Access, Binding};
 
@@ -339,8 +339,11 @@ fn a_missing_commit_is_a_preparation_failure_naming_the_sha() {
         )
         .unwrap_err();
     match error {
-        Error::Preparation(what) => assert!(what.contains(missing), "{what}"),
-        other => panic!("expected Preparation, got {other:?}"),
+        Error::Remote {
+            cause: Cause::ObjectMissing,
+            what,
+        } => assert!(what.contains(missing), "{what}"),
+        other => panic!("expected a missing object, got {other:?}"),
     }
     mirrors
         .checkout(
@@ -674,4 +677,52 @@ fn a_large_store_is_materialized_by_fetching_the_pinned_commit_alone() {
         assert_eq!(after.get(path), Some(hash), "{} moved", path.display());
     }
     assert!(git_ok(&mirror, &["fsck", "--strict"]));
+}
+
+#[test]
+fn a_first_fetch_that_ran_out_of_time_is_not_repeated_by_the_next_job() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = repository(temp.path());
+    let mirrors = Mirrors::open(&temp.path().join("mirrors")).unwrap();
+    let repo_id = RepoId::new();
+    // Accepts at the kernel and never answers.
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    silent.set_nonblocking(true).unwrap();
+    let remote = format!("https://{}/r.git", silent.local_addr().unwrap());
+    let hanging = PinnedSource::new(&remote, &repo.first, None).unwrap();
+    let mut jobs = 0;
+    let mut checkout = |source: &PinnedSource, timeout| {
+        jobs += 1;
+        let name = format!("job-{jobs}");
+        mirrors.checkout(
+            &work(temp.path(), &name),
+            &repo_id,
+            source,
+            None,
+            &name,
+            timeout,
+        )
+    };
+
+    let first = checkout(&hanging, Duration::from_secs(1));
+    assert!(matches!(first, Err(Error::Timeout(_))), "{first:?}");
+    while silent.accept().is_ok() {}
+
+    let started = Instant::now();
+    let second = checkout(&hanging, Duration::from_secs(20));
+    assert!(matches!(second, Err(Error::Mirror(_))), "{second:?}");
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert!(silent.accept().is_err(), "the remote was asked again");
+
+    // The record is about one remote: another one seeds at once, and its store then stays in use
+    // however slow a later fetch is.
+    let good = source(&repo, &repo.first, None);
+    assert_eq!(
+        checkout(&good, Duration::from_secs(60)).unwrap().sha,
+        repo.first
+    );
+    assert_eq!(
+        checkout(&good, Duration::from_secs(60)).unwrap().sha,
+        repo.first
+    );
 }

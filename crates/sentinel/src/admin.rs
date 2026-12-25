@@ -7,7 +7,7 @@ use sentinel_core::{
     auth::{Permissions, Role},
 };
 use sentinel_store::{
-    Durability, MASTER_KEY_FILE, METADATA_FILE, Store, email,
+    Durability, MASTER_KEY_FILE, METADATA_FILE, Store, Transaction, email,
     local_auth::{self, Event},
     lookup, mfa, oauth, operations,
     registration::{
@@ -1311,6 +1311,24 @@ fn mail(args: &MailArgs) -> Result<(), Error> {
     Ok(())
 }
 
+fn decide(
+    data: &DataDir,
+    user: &str,
+    missing: &'static str,
+    change: impl FnOnce(&Transaction<'_>, UserId) -> sentinel_store::Result<()> + Send + 'static,
+) -> Result<UserId, Error> {
+    let store = open(data, true)?;
+    let user = resolve_user(&store, user)?;
+    store
+        .writer()
+        .write(move |tx| change(tx, user))
+        .map_err(|error| match error {
+            sentinel_store::Error::NotFound => fail(missing),
+            other => fail(format!("the change failed: {other}")),
+        })?;
+    Ok(user)
+}
+
 fn account(args: &AccountArgs, now: UnixMillis) -> Result<(), Error> {
     match &args.command {
         AccountCommand::Pending { data } => {
@@ -1319,8 +1337,13 @@ fn account(args: &AccountArgs, now: UnixMillis) -> Result<(), Error> {
                 .read(|conn| registration::pending(conn, Authority::HostLocal, 100))
                 .map_err(|error| fail(format!("cannot list applications: {error}")))?;
             for application in applications {
+                let (address, state) = match &application.email {
+                    Some((address, true)) => (address.as_str(), "verified"),
+                    Some((address, false)) => (address.as_str(), "unverified"),
+                    None => ("-", "none"),
+                };
                 sentinel::outln!(
-                    "{} applied={} {}",
+                    "{} applied={} email={address} ({state}) {}",
                     application.user,
                     application.applied.0,
                     application.display_name
@@ -1348,6 +1371,46 @@ fn account(args: &AccountArgs, now: UnixMillis) -> Result<(), Error> {
                     other => fail(format!("the decision failed: {other}")),
                 })?;
             eprintln!("{} {user}", if approve { "approved" } else { "rejected" });
+        }
+        AccountCommand::Suspend { data, user } => {
+            let user = decide(
+                data,
+                user,
+                "no active account with that identifier",
+                move |tx, user| local_auth::set_active(tx, Authority::HostLocal, user, false, now),
+            )?;
+            eprintln!("suspended {user}");
+        }
+        AccountCommand::Reactivate { data, user } => {
+            let user = decide(
+                data,
+                user,
+                "no suspended account with that identifier",
+                move |tx, user| local_auth::set_active(tx, Authority::HostLocal, user, true, now),
+            )?;
+            eprintln!("reactivated {user}");
+        }
+        AccountCommand::Promote { data, user } => {
+            let user = decide(
+                data,
+                user,
+                "no active account with that identifier that is not a platform administrator",
+                move |tx, user| {
+                    local_auth::set_super_admin(tx, Authority::HostLocal, user, true, now)
+                },
+            )?;
+            eprintln!("promoted {user} to platform administrator");
+        }
+        AccountCommand::Demote { data, user } => {
+            let user = decide(
+                data,
+                user,
+                "no platform administrator with that identifier",
+                move |tx, user| {
+                    local_auth::set_super_admin(tx, Authority::HostLocal, user, false, now)
+                },
+            )?;
+            eprintln!("demoted {user}");
         }
         AccountCommand::EmailLink {
             data,
@@ -1489,7 +1552,8 @@ fn reseal(data: &DataDir, retire: bool, backup: Option<&std::path::Path>) -> Res
         .map_err(|error| fail(format!("cannot check sealed values: {error}")))?;
     if stale != 0 {
         return Err(fail(format!(
-            "{stale} sealed values still need a retired key; nothing was retired"
+            "{stale} sealed values still need an older key; nothing was retired. The configuration of a runner that is \
+             starting cannot be resealed: run the controller until it is handed over or lapses, then try again"
         )));
     }
     let retired = sentinel_auth::sealed::Key::retire(&path, backup)
@@ -2245,22 +2309,16 @@ fn objects(args: &ObjectsArgs) -> Result<(), Error> {
             let (objects_reclaimed, bytes_reclaimed) = (reclaimed.objects, reclaimed.bytes);
             let mut doomed = manifests;
             doomed.extend(reclaimed.doomed);
-            {
-                let objects = std::sync::Arc::clone(&objects);
-                store
-                    .writer()
-                    .write(move |tx| objects.unlink(tx, &doomed))
-                    .map_err(|error| fail(format!("unlink failed: {error}")))?;
-            }
+            objects
+                .unlink_all(store.writer(), doomed)
+                .map_err(|error| fail(format!("unlink failed: {error}")))?;
             let mut orphans = 0u32;
             loop {
                 let (found, done) = store
                     .read(|conn| objects.orphans(conn, 4096, u32::MAX))
                     .map_err(|error| fail(format!("orphan sweep failed: {error}")))?;
-                let objects = std::sync::Arc::clone(&objects);
-                orphans += store
-                    .writer()
-                    .write(move |tx| objects.unlink(tx, &found))
+                orphans += objects
+                    .unlink_all(store.writer(), found)
                     .map_err(|error| fail(format!("orphan sweep failed: {error}")))?;
                 if done {
                     break;

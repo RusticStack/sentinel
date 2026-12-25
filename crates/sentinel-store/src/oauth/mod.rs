@@ -38,6 +38,18 @@ pub const SERVICE_MAX_MS: i64 = GRANT_MAX_MS;
 pub const MAX_PENDING_DEVICE: usize = 1024;
 pub const ROTATED_RETENTION_MS: i64 = DAY_MS;
 
+/// Scopes a person approves only with a fresh step-up: a login grant holding one lasts 90 days and can
+/// make further administrators, so a session alone must not turn into it.
+pub const PROVED_SCOPES: Scopes = Scopes::TENANT_ADMIN.union(Scopes::PLATFORM_ADMIN);
+
+fn require_consent_proof(conn: &Connection, authority: Authority, scopes: Scopes) -> Result<()> {
+    if scopes.intersect(PROVED_SCOPES).is_empty() {
+        Ok(())
+    } else {
+        authority.require_fresh(conn)
+    }
+}
+
 pub mod reason {
     pub const LOGOUT: u8 = 1;
     pub const REFRESH_REPLAY: u8 = 2;
@@ -725,16 +737,24 @@ fn live_terms(tx: &Transaction<'_>, grant: GrantId, now: UnixMillis) -> Result<G
     })
 }
 
+/// The first refresh token of a grant; it founds the family its successors carry.
+pub(crate) fn first_refresh(tx: &Transaction<'_>, grant: GrantId) -> Result<Secret> {
+    let refresh = Secret::generate();
+    tx.prepare_cached("UPDATE oauth_grants SET refresh_family = ?2 WHERE id = ?1")?
+        .execute(params![grant.as_bytes(), refresh.family().0])?;
+    Ok(refresh)
+}
+
 fn issue_pair(
     tx: &Transaction<'_>,
     grant: &GrantTerms,
+    refresh: Secret,
     generation: i64,
     parent: Option<i64>,
     scopes: Scopes,
     now: UnixMillis,
 ) -> Result<Minted> {
     let access = Secret::generate();
-    let refresh = Secret::generate();
     let access_expires = now.0.saturating_add(ACCESS_LIFETIME_MS).min(grant.expires);
     let refresh_expires = match grant.kind {
         GrantKind::Service => grant.expires,
@@ -784,7 +804,7 @@ pub(crate) fn mint(
     if scopes.is_empty() || !terms.scopes.contains(scopes) {
         return Err(Error::InvalidInput("scope"));
     }
-    issue_pair(tx, &terms, 1, None, scopes, now)
+    issue_pair(tx, &terms, first_refresh(tx, grant)?, 1, None, scopes, now)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -878,11 +898,15 @@ pub fn refresh(
     resource: Option<Audience>,
     now: UnixMillis,
 ) -> std::result::Result<Minted, RefreshError> {
-    let digest = presented.digest();
+    let presented = Presented {
+        digest: presented.digest(),
+        family: presented.family(),
+        successor: presented.sibling(),
+    };
     let client_id = client_id.to_owned();
     let outcome = store
         .writer()
-        .write(move |tx| rotate(tx, &client_id, digest, narrow, resource, now))
+        .write(move |tx| rotate(tx, &client_id, presented, narrow, resource, now))
         .map_err(RefreshError::Store)?;
     match outcome {
         Refreshed::Minted(minted) => Ok(minted),
@@ -892,10 +916,21 @@ pub fn refresh(
     }
 }
 
+struct Presented {
+    digest: Digest,
+    family: Digest,
+    /// What takes its place if it is accepted.
+    successor: Secret,
+}
+
 fn rotate(
     tx: &Transaction<'_>,
     client_id: &str,
-    digest: Digest,
+    Presented {
+        digest,
+        family,
+        successor,
+    }: Presented,
     narrow: Option<Scopes>,
     resource: Option<Audience>,
     now: UnixMillis,
@@ -945,7 +980,7 @@ fn rotate(
         grant_resource,
     )) = row
     else {
-        return Ok(Refreshed::Invalid);
+        return forgotten(tx, client_id, family, now);
     };
     let grant_resource =
         Audience::from_code(grant_resource).ok_or(Error::Corrupt("oauth_grants.resource"))?;
@@ -1014,11 +1049,41 @@ fn rotate(
     let next: i64 = tx
         .prepare_cached("SELECT MAX(generation) + 1 FROM oauth_refresh_tokens WHERE grant_id = ?1")?
         .query_row([grant], |r| r.get(0))?;
-    let minted = issue_pair(tx, &terms, next, Some(generation), scopes, now)?;
-    tx.prepare_cached("UPDATE oauth_grants SET last_used_ms = ?2 WHERE id = ?1")?
-        .execute(params![grant, now.0])?;
+    let minted = issue_pair(tx, &terms, successor, next, Some(generation), scopes, now)?;
+    // A grant from before families were kept gets its own from the token it rotates.
+    tx.prepare_cached(
+        "UPDATE oauth_grants SET last_used_ms = ?2, refresh_family = COALESCE(refresh_family, ?3)
+         WHERE id = ?1",
+    )?
+    .execute(params![grant, now.0, family.0])?;
     Ok(Refreshed::Minted(minted))
 }
+
+/// A token no row names. A rotated one is purged after a day, but if its family still has a live
+/// successor then two parties hold the grant, however long ago they parted.
+fn forgotten(
+    tx: &Transaction<'_>,
+    client_id: &str,
+    family: Digest,
+    now: UnixMillis,
+) -> Result<Refreshed> {
+    let found: Option<([u8; 16], [u8; 16])> = tx
+        .prepare_cached(FORGOTTEN_REFRESH)?
+        .query_row(params![family.0, now.0, client_id], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .optional()?;
+    match found {
+        Some((grant, user)) => replay(tx, grant_of(grant)?, user_of(user)?, now),
+        None => Ok(Refreshed::Invalid),
+    }
+}
+
+const FORGOTTEN_REFRESH: &str = "SELECT g.id, g.user_id FROM oauth_grants g
+     WHERE g.refresh_family = ?1 AND g.revoked_ms IS NULL AND g.expires_ms > ?2
+     AND g.client_id = ?3 AND EXISTS(SELECT 1 FROM oauth_refresh_tokens r
+         WHERE r.grant_id = g.id AND r.rotated_ms IS NULL AND r.superseded = 0
+         AND r.idle_expires_ms > ?2)";
 
 const RECOVERY_CHILDREN: &str = "SELECT generation, rotated_ms, superseded
      FROM oauth_refresh_tokens WHERE grant_id = ?1 AND parent = ?2";
@@ -1056,17 +1121,21 @@ pub fn revoke_presented(
     token_text: &str,
     now: UnixMillis,
 ) -> Result<()> {
-    let (sql, digest) = if let Some(secret) = forms::parse(Kind::Refresh, token_text) {
+    let (sql, digest, family) = if let Some(secret) = forms::parse(Kind::Refresh, token_text) {
+        // By family too, so signing out with a token rotated days ago still ends the grant.
         (
-            "SELECT g.id, g.user_id, g.client_id FROM oauth_refresh_tokens t
-             JOIN oauth_grants g ON g.id = t.grant_id WHERE t.token_digest = ?1",
+            "SELECT g.id, g.user_id, g.client_id FROM oauth_grants g
+             WHERE g.id = (SELECT grant_id FROM oauth_refresh_tokens WHERE token_digest = ?1)
+                OR g.refresh_family = ?2",
             secret.digest(),
+            Some(secret.family().0),
         )
     } else if let Some(secret) = forms::parse(Kind::Access, token_text) {
         (
             "SELECT g.id, g.user_id, g.client_id FROM oauth_access_tokens t
-             JOIN oauth_grants g ON g.id = t.grant_id WHERE t.token_digest = ?1",
+             JOIN oauth_grants g ON g.id = t.grant_id WHERE t.token_digest = ?1 AND ?2 IS NULL",
             secret.digest(),
+            None,
         )
     } else {
         return Ok(());
@@ -1075,7 +1144,7 @@ pub fn revoke_presented(
     store.writer().write(move |tx| {
         let row = tx
             .prepare_cached(sql)?
-            .query_row([digest.0], |r| {
+            .query_row(params![digest.0, family], |r| {
                 Ok((
                     r.get::<_, [u8; 16]>(0)?,
                     r.get::<_, [u8; 16]>(1)?,
@@ -1540,6 +1609,7 @@ mod tests {
         crate::migrate(&mut conn).unwrap();
         for sql in [
             super::RECOVERY_CHILDREN,
+            super::FORGOTTEN_REFRESH,
             "SELECT MAX(generation) + 1 FROM oauth_refresh_tokens WHERE grant_id = ?1",
             "UPDATE oauth_grants SET revoked_ms = ?2 WHERE user_id = ?1 AND revoked_ms IS NULL",
             "UPDATE oauth_grants SET revoked_ms = ?2 WHERE tenant_id = ?1 AND revoked_ms IS NULL",

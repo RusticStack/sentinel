@@ -5,12 +5,19 @@ use serde::{Deserialize, Serialize};
 pub struct ProtocolVersion(pub u16);
 
 pub const SUPPORTED_MIN: ProtocolVersion = ProtocolVersion(1);
-pub const SUPPORTED_MAX: ProtocolVersion = ProtocolVersion(19);
+pub const SUPPORTED_MAX: ProtocolVersion = ProtocolVersion(20);
 
 /// Declared outputs in the job context, and artifact handoff between jobs: a worker below this version is never
 /// offered a job whose context holds outputs or whose job declares a handoff, so its sessions behave as before.
 pub const OUTPUTS_MIN: ProtocolVersion = ProtocolVersion(14);
 pub const HANDOFF_MIN: ProtocolVersion = ProtocolVersion(14);
+
+/// The job context's outputs travel in frames of their own (`ContextOutputs`), because the largest set a job may
+/// depend on does not fit one.
+pub const CONTEXT_OUTPUTS_MIN: ProtocolVersion = ProtocolVersion(20);
+
+/// A handoff is sent only as fast as its worker takes it: `HandoffCredit` grants frames, or ends the stream.
+pub const HANDOFF_CREDIT_MIN: ProtocolVersion = ProtocolVersion(20);
 
 /// Digest-first artifact transfer: the worker offers every file's digest and length before a body travels and
 /// the controller answers the ones the tenant already holds. A session below this version has no offer at all.

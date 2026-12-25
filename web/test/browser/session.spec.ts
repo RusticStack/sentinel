@@ -1,4 +1,4 @@
-import { FAILED } from "../fake/data.ts";
+import { FAILED, LIVE } from "../fake/data.ts";
 import { expect, test } from "./base.ts";
 
 test.describe("signed out", () => {
@@ -64,6 +64,20 @@ test("a sign-out that failed does not look like one that worked", async ({ page,
   await page.getByRole("button", { name: "Sign out" }).click();
   await expect(page).toHaveURL(/\/login/);
   await expect(page.getByText("You are signed out.")).toBeVisible();
+});
+
+test("a sign-in in another tab does not break the changes of this one", async ({ page, fake }) => {
+  await page.goto(`/runs/${LIVE}`);
+  const cancel = async (name: string) => {
+    await page.getByRole("button", { name }).click();
+    await page.getByRole("dialog").getByRole("button", { name: "Cancel job" }).click();
+    await expect(page.getByRole("dialog")).toBeHidden();
+  };
+  await expect(page.getByRole("heading", { name: "Caches" })).toBeVisible();
+  await cancel("Cancel test");
+  await fake("session", { csrf: "another-secret" });
+  await cancel("Cancel build");
+  await expect(page.getByRole("button", { name: "Cancel build" })).toBeDisabled();
 });
 
 test("the theme is chosen once and is there from the first byte", async ({ page }) => {

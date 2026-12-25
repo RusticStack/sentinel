@@ -204,6 +204,15 @@ class LockHandling(unittest.TestCase):
         with open(os.path.join(REPO, "scripts", "qualify", "qualify.sh"), encoding="utf-8") as f:
             self.assertRegex(f.read(), r"flock -x -o ", "qualify.sh")
 
+    @unittest.skipUnless(shutil.which("flock"), "needs flock")
+    def test_a_script_that_only_explains_itself_does_not_wait_for_the_lock(self):
+        with tempfile.TemporaryDirectory() as d:
+            lock = os.path.join(d, "lock")
+            for name in ("b03-latency.py", "fleet-ordering-comparison.py"):
+                shown = subprocess.run(["flock", "-x", "-o", lock, sys.executable, os.path.join(HERE, name), "--help"],
+                                       env={**os.environ, "SENTINEL_VERIFY_LOCK": lock}, capture_output=True, text=True, timeout=30)
+                self.assertEqual(shown.returncode, 0, shown.stderr)
+
     @unittest.skipUnless(shutil.which("flock") and shutil.which("sh"), "needs flock")
     def test_a_process_a_locked_command_leaves_behind_does_not_keep_the_lock(self):
         with tempfile.TemporaryDirectory() as d:
@@ -279,9 +288,19 @@ class RecordStamps(unittest.TestCase):
             self.assertIn(marker, code, name)
 
 
+def setUpModule():
+    # The helpers below start real harnesses. The host's own lock may be held by whatever started these tests,
+    # and a harness waiting for it would never end.
+    global LOCK
+    scratch = tempfile.mkdtemp(prefix="bench-hygiene-")
+    unittest.addModuleCleanup(shutil.rmtree, scratch, ignore_errors=True)
+    LOCK = os.path.join(scratch, "verify.lock")
+
+
 def run_bash(script, *args, **env):
     """Runs `script` with SENTINEL_SRC, SENTINEL_BIN, SENTINEL_BENCH_HOST_LABEL and SHUF_SEED removed from the environment unless given."""
     base = {k: v for k, v in os.environ.items() if k not in ("SENTINEL_SRC", "SENTINEL_BIN", "SENTINEL_BENCH_HOST_LABEL", "SHUF_SEED")}
+    base["SENTINEL_VERIFY_LOCK"] = LOCK
     return subprocess.run(["bash", "-c", script, "bash", *args], capture_output=True, text=True, env={**base, **env})
 
 
@@ -363,6 +382,7 @@ def run_py(*args, **env):
     """Runs a bench script with the build and host variables removed from the environment unless given."""
     base = {k: v for k, v in os.environ.items()
             if k not in ("SENTINEL_SRC", "SENTINEL_BIN", "SENTINEL_BENCH_HOST_LABEL", "B05_STAMP")}
+    base["SENTINEL_VERIFY_LOCK"] = LOCK
     return subprocess.run([sys.executable, *args], capture_output=True, text=True, env={**base, **env})
 
 

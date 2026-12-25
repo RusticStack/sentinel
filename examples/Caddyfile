@@ -23,7 +23,8 @@
 ci.example.com {
 	encode zstd gzip
 
-	# The largest body the controller accepts is an 8 MiB upload chunk.
+	# An 8 MiB artifact upload chunk is the largest body the controller accepts;
+	# it enforces its own per-route limits, this one only bounds the proxy.
 	request_body {
 		max_size 8MiB
 	}

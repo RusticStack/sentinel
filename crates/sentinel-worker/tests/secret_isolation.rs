@@ -264,10 +264,9 @@ fn settled(live: &Live, job: sentinel_core::JobId) -> sentinel_store::jobs::JobR
 }
 
 #[test]
+#[ignore = "needs rootless Podman (SENTINEL_PODMAN_TESTS=1) or a KVM host (SENTINEL_MICROVM_TESTS=1)"]
 fn secret_delivery_holds_its_boundaries_in_rootless_podman() {
-    if !isolation::enabled() {
-        return;
-    }
+    isolation::require();
     let scratch = tempfile::tempdir().unwrap();
     let replay = Replay::start();
     let registry = start_registry(&scratch.path().join("registry"));

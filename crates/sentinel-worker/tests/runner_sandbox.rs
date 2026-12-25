@@ -4,8 +4,8 @@
 //! runner's only interface to its configuration is its standard input, and nothing of that
 //! configuration reaches a host path the worker manages.
 //!
-//! Skipped unless `SENTINEL_PODMAN_TESTS` is set (as the other sandbox suites are) and
-//! `SENTINEL_RUNNER_IMAGE` names a digest-pinned runner image the runtime already holds, because
+//! Ignored by default: a run needs `SENTINEL_PODMAN_TESTS=1` (as the other sandbox suites do) and
+//! `SENTINEL_RUNNER_IMAGE` naming a digest-pinned runner image the runtime already holds, because
 //! [`Plan`] pulls never: what a worker runs is the digest its operator recorded.
 
 use std::{
@@ -27,38 +27,32 @@ use sentinel_worker::{
 /// configuration is still a credential-shaped value, so how far it travels is the question.
 const MARKER: &str = "SENTINEL-AR03-CANARY-marker-9137";
 
-fn enabled() -> bool {
-    if std::env::var_os("SENTINEL_PODMAN_TESTS").is_some() {
-        return true;
-    }
-    eprintln!("skipped: set SENTINEL_PODMAN_TESTS=1 as a container-runtime account to run");
-    false
+fn require_podman() {
+    assert!(
+        std::env::var_os("SENTINEL_PODMAN_TESTS").is_some(),
+        "set SENTINEL_PODMAN_TESTS=1 as a rootless Podman account"
+    );
 }
 
 /// The image the operator pinned, and only a pinned one: a tag is refused before anything is created.
-fn image() -> Option<Image> {
-    let Some(reference) = std::env::var_os("SENTINEL_RUNNER_IMAGE") else {
-        eprintln!("skipped: set SENTINEL_RUNNER_IMAGE to a digest-pinned runner image to run");
-        return None;
-    };
+fn image() -> Image {
+    let reference = std::env::var_os("SENTINEL_RUNNER_IMAGE")
+        .expect("set SENTINEL_RUNNER_IMAGE to a digest-pinned runner image");
     let reference = reference.to_string_lossy();
     let image = Image::parse(&reference)
         .unwrap_or_else(|| panic!("SENTINEL_RUNNER_IMAGE is not pinned by digest: {reference}"));
     // `--pull never` is the plan's: a worker runs an image it already holds, so a suite that would
     // have to pull is not running the sandbox a worker runs.
-    if !Command::new("podman")
-        .args(["image", "exists"])
-        .arg(image.as_str())
-        .status()
-        .is_ok_and(|status| status.success())
-    {
-        eprintln!(
-            "skipped: the runtime does not hold {}; pull it first",
-            image.as_str()
-        );
-        return None;
-    }
-    Some(image)
+    assert!(
+        Command::new("podman")
+            .args(["image", "exists"])
+            .arg(image.as_str())
+            .status()
+            .is_ok_and(|status| status.success()),
+        "the runtime does not hold {}; pull it first",
+        image.as_str()
+    );
+    image
 }
 
 fn plan(root: &Path, image: &Image) -> Plan {
@@ -175,13 +169,10 @@ impl Drop for Lease {
 }
 
 #[test]
+#[ignore = "needs rootless Podman and a pulled runner image: SENTINEL_PODMAN_TESTS=1, SENTINEL_RUNNER_IMAGE"]
 fn a_runner_sandbox_runs_once_and_leaves_nothing_behind() {
-    if !enabled() {
-        return;
-    }
-    let Some(image) = image() else {
-        return;
-    };
+    require_podman();
+    let image = image();
     let temp = tempfile::tempdir().unwrap();
     let plan = plan(temp.path(), &image);
     let _lease = Lease(plan.name().to_owned(), plan.dir().to_path_buf());
@@ -233,13 +224,10 @@ fn a_runner_sandbox_runs_once_and_leaves_nothing_behind() {
 }
 
 #[test]
+#[ignore = "needs rootless Podman and a pulled runner image: SENTINEL_PODMAN_TESTS=1, SENTINEL_RUNNER_IMAGE"]
 fn a_configuration_over_the_workers_bound_is_refused_before_anything_exists() {
-    if !enabled() {
-        return;
-    }
-    let Some(image) = image() else {
-        return;
-    };
+    require_podman();
+    let image = image();
     let temp = tempfile::tempdir().unwrap();
     let plan = plan(temp.path(), &image);
     let cancel = AtomicBool::new(false);

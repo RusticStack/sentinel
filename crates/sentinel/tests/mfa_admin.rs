@@ -2,7 +2,7 @@
 
 use std::process::{Command, Output, Stdio};
 
-use sentinel_auth::mfa::{Seed, check};
+use sentinel_auth::mfa::Seed;
 
 const PASSWORD: &str = "correct horse battery staple";
 
@@ -63,10 +63,7 @@ fn current_code(uri: &str) -> String {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_secs();
-    (0..1_000_000u32)
-        .map(|n| format!("{n:06}"))
-        .find(|code| check(&seed, code, seconds).is_some())
-        .unwrap()
+    seed.code_at(seconds).unwrap()
 }
 
 #[test]

@@ -357,18 +357,7 @@ fn linking_and_unlinking_are_audited_and_authorized() {
         store.read(|conn| sign_in::identities(conn, Authority::credential(theirs), root)),
         Err(Error::NotFound)
     ));
-    let refused = store
-        .writer()
-        .write(move |tx| sign_in::unlink(tx, Authority::credential(theirs), root, GITHUB, at(22)));
-    assert!(matches!(refused, Err(Error::NotFound)));
-
-    let principal = session.principal();
-    store
-        .writer()
-        .write(move |tx| {
-            sign_in::unlink(tx, Authority::credential(principal), root, GITHUB, at(23))
-        })
-        .unwrap();
+    sign_in::unlink_host_local(&store, root, GITHUB, at(23)).unwrap();
     assert!(matches!(
         sign_in::complete(&store, GITHUB, SUBJECT, Policy::default(), at(24)).unwrap(),
         Outcome::NoAccount

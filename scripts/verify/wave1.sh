@@ -57,7 +57,8 @@ case $browser_runs in ''|*[!0-9]*|0) echo "--browser-runs must be a positive num
 
 # Words, not functions: a stage's command runs under flock and nice, which exec a program.
 NX="cargo nextest run --locked --all-features --no-fail-fast"
-PODMAN_SUITES="-p sentinel-worker --test podman --test end_to_end --test images --test executor_faults --test prefetch --test slice --test secret_isolation --test recovery"
+# Tests that need more than the toolchain are #[ignore]d, so the stages that provide it ask for them.
+PODMAN_SUITES="--run-ignored all -p sentinel-worker --test podman --test end_to_end --test images --test executor_faults --test prefetch --test slice --test secret_isolation --test recovery"
 BROWSER="cargo test --locked --all-features -p sentinel-api --test web_browser -- --ignored --test-threads=1 --skip serve_the_fixture"
 
 # A power-cut record stands in only for the same host and commit, clean, with the stage passed.
@@ -142,14 +143,14 @@ stages() {
   if [ "$host" != arm64-host ]; then
     # Run 1: the static checks and the full suites.
     stage static plain "" "" sh -c "cargo fmt-check && cargo lint && cargo lint-linux"
-    stage licenses plain "cargo-deny" "$deny_why" cargo licenses
+    stage licenses plain "cargo-deny and cargo-about" "$deny_why" scripts/release/check-inventory.sh
     stage test-linux plain "" "" cargo test-linux
     stage test-cli plain "" "" cargo test-cli
   fi
   case $host in
     reference-host)
       # Run 2, and the Podman part of run 6.
-      stage podman skipcheck "$podman" "$podman_why" env SENTINEL_PODMAN_TESTS=1 $NX --no-capture $PODMAN_SUITES
+      stage podman skipcheck "$podman" "$podman_why" env SENTINEL_PODMAN_TESTS=1 $NX --no-capture $PODMAN_SUITES -E "not test(=prefetch_saves_the_attempt_pull)"
       stage bootstrap skipcheck "$podman, the base images pulled" "$podman_why" \
         env SENTINEL_PODMAN_TESTS=1 cargo test --locked --all-features -p sentinel-api --test worker_bootstrap_script -- --ignored
       stage git-fixtures plain "$podman" "$podman_why" \
@@ -171,7 +172,7 @@ stages() {
           python3 -c "$POWER_RECORD_CHECK" "$power_record" "$host"
       else
         stage power-cut skipcheck "--power-loss, root and dm-flakey" "$power_why" \
-          env SENTINEL_POWER_LOSS_TESTS=1 $NX --no-capture -p sentinel-worker --test crash_consistency -E "test(power_cut_on_dm_flakey)"
+          env SENTINEL_POWER_LOSS_TESTS=1 $NX --run-ignored all --no-capture -p sentinel-worker --test crash_consistency -E "test(power_cut_on_dm_flakey)"
       fi
       # The stage holds the verification lock, which the smoke would otherwise read as a measurement's.
       stage bench bincheck "python3" "" \
@@ -181,12 +182,12 @@ stages() {
     arm64-host)
       # Run 3.
       stage test-worker plain "" "" cargo test-worker
-      stage podman skipcheck "$podman" "$podman_why" env SENTINEL_PODMAN_TESTS=1 $NX --no-capture $PODMAN_SUITES
+      stage podman skipcheck "$podman" "$podman_why" env SENTINEL_PODMAN_TESTS=1 $NX --no-capture $PODMAN_SUITES -E "not test(=prefetch_saves_the_attempt_pull)"
       ;;
     kvm-host)
       # Not in Wave 1's Needs: the job suites once more under Firecracker, on the host that has KVM.
       stage microvm skipcheck "$podman, /dev/kvm, SENTINEL_FIRECRACKER, SENTINEL_GUEST_KERNEL and SENTINEL_GUEST_AGENT" "$microvm_why" \
-        env SENTINEL_MICROVM_TESTS=1 SENTINEL_PODMAN_TESTS=1 $NX --no-capture -p sentinel-worker --test microvm --test end_to_end --test slice --test k09 --test secret_isolation \
+        env SENTINEL_MICROVM_TESTS=1 SENTINEL_PODMAN_TESTS=1 $NX --run-ignored all --no-capture -p sentinel-worker --test microvm --test end_to_end --test slice --test k09 --test secret_isolation \
         -E "not test(the_cold_and_restored_start_to_first_process_distributions)"
       ;;
   esac
@@ -246,7 +247,7 @@ polite="nice -n 19 ionice -c3"
 # lock descriptor and keep the host locked after the stage returns.
 locked="flock -x -o ${SENTINEL_VERIFY_LOCK:-/var/tmp/sentinel-verify.lock}"
 
-cargo deny --version >/dev/null 2>&1 || deny_why="cargo-deny is not installed"
+cargo deny --version >/dev/null 2>&1 && cargo about --version >/dev/null 2>&1 || deny_why="cargo-deny and cargo-about are not both installed"
 if [ "$(id -u)" = 0 ]; then podman_why="running as root; rootless Podman needs an unprivileged account"
 elif ! command -v podman >/dev/null; then podman_why="podman is not installed"
 elif ! podman info >/dev/null 2>&1; then podman_why="podman info fails for this account (subordinate ids or runtime directory)"; fi

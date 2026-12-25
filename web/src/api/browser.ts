@@ -1,28 +1,37 @@
 import { type Fault, faultOf, type Loaded, loaded, UNREACHABLE } from "./loaded.ts";
-
-/** The controller's own GitHub sign-in page writes this key too, so the name is a contract. */
-const CSRF = "sentinel-csrf";
-
-export const keepCsrf = (token: string) => localStorage.setItem(CSRF, token);
+import type { Me } from "./types.ts";
 
 /** A read straight from the controller (or an aggregate) on this origin. Aborting rejects; every failure resolves. */
 export async function get<T>(path: string, signal?: AbortSignal): Promise<Loaded<T>> {
   return request<T>(path, { signal });
 }
 
-/** A change, which the controller accepts only with this browser's CSRF token. */
+const send = <T>(path: string, body: unknown, headers?: Record<string, string>) =>
+  request<T>(path, { method: "POST", headers: { "content-type": "application/json", ...headers }, body: JSON.stringify(body) });
+
+/** Signing in is the one change that needs no session. */
+export const signIn = (username: string, password: string) => send<{ user: string }>("/api/v1/login", { username, password });
+
+/** The session's CSRF secret, asked for with the first change and kept only as long as this page. */
+let secret: string | null = null;
+
+async function readSecret(): Promise<Loaded<string>> {
+  const me = await get<Me>("/api/v1/me");
+  if (!me.ok) return me;
+  if (me.value.csrf) return loaded((secret = me.value.csrf));
+  return { ok: false, error: { status: 403, code: "forbidden", message: "this session is from before an update. Sign in again" } };
+}
+
+/** A change, made with the session's CSRF secret whichever page the person signed in on. */
 export async function post<T>(path: string, body: unknown = {}): Promise<Loaded<T>> {
-  let token = "";
-  try {
-    token = localStorage.getItem(CSRF) ?? "";
-  } catch {
-    // Storage is off: the controller refuses the change and the refusal is shown.
-  }
-  return request<T>(path, {
-    method: "POST",
-    headers: { "content-type": "application/json", ...(token ? { "x-sentinel-csrf": token } : null) },
-    body: JSON.stringify(body),
-  });
+  const known = secret;
+  const token = known === null ? await readSecret() : loaded(known);
+  if (!token.ok) return token;
+  const result = await send<T>(path, body, { "x-sentinel-csrf": token.value });
+  if (result.ok || result.error.status !== 403 || known === null) return result;
+  // Another tab may have signed in anew since. The refusal stands unless that changed the secret.
+  const fresh = await readSecret();
+  return fresh.ok && fresh.value !== known ? send<T>(path, body, { "x-sentinel-csrf": fresh.value }) : result;
 }
 
 async function request<T>(path: string, init: RequestInit): Promise<Loaded<T>> {

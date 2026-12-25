@@ -161,6 +161,12 @@ impl Metrics {
         );
         if let Some(executor) = self.executor.get() {
             one(
+                "sentinel_worker_ready",
+                "gauge",
+                "1 while the worker can take work, 0 while its container runtime does not answer or a previous process's containers are not removed.",
+                u8::from(sentinel_link::session::Executor::ready(executor)).to_string(),
+            );
+            one(
                 "sentinel_worker_attempts_live",
                 "gauge",
                 "Attempts running or waiting for their spec.",

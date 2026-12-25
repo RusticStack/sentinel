@@ -10,14 +10,16 @@ use std::{
     os::unix::fs::PermissionsExt,
     path::PathBuf,
     sync::{
-        Arc, OnceLock,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
 };
 
 use sentinel_core::{AttemptId, Fence, WorkerId};
+use sentinel_link::session::Executor as LinkExecutor;
 use sentinel_worker::{
+    executor::{Executor, Notice},
     podman::{self, Container, Limits},
     recovery,
 };
@@ -38,14 +40,20 @@ case "$1" in
   ps)
     id="${4##*=}"
     if [ -e "$dir/fail-ps-$id" ]; then echo "Error: cannot list containers" >&2; exit 1; fi
-    cat "$dir/owned-$id" 2>/dev/null
+    # What each release does with a template: 4.9 has no Label function, and 6 renders Labels as one string.
+    case "$(cat "$dir/version-$id" 2>/dev/null)|$6" in
+      "4.9|"*"{{.Label "*) echo "Error: template: ps:1:12: can't evaluate field Label in type containers.psReporter" >&2; exit 125 ;;
+      "6|"*"index .Labels"*) echo "Error: template: ps:1:14: error calling index: cannot index slice/array with type string" >&2; exit 125 ;;
+      *"|{{.Names}}") cat "$dir/owned-$id" 2>/dev/null ;;
+      *) sed -e 's/^sentinel-\(att_.*\)$/& \1/' -e 's/^sentinel-runner-.*$/& /' "$dir/owned-$id" 2>/dev/null ;;
+    esac
     exit 0 ;;
   container)
     name="$4"
     if [ -e "$dir/gone-$name" ]; then exit 1; fi
     exit 0 ;;
   rm)
-    name="$4"
+    name="$5"
     if [ -e "$dir/gone-$name" ]; then echo "Error: no container with name or ID $name found: no such container" >&2; exit 1; fi
     if [ -e "$dir/fail-rm-$name" ]; then echo "Error: cannot remove" >&2; exit 1; fi
     echo "$name" >> "$dir/removed"
@@ -247,21 +255,119 @@ fn recovery_fails_when_a_leftover_container_cannot_be_removed() {
     let root = tempfile::tempdir().unwrap();
     let (worker, attempt) = (WorkerId::new(), AttemptId::new());
     let name = format!("sentinel-{attempt}");
+    let other = format!("sentinel-{}", AttemptId::new());
     fs::write(
         dir.join(format!("owned-{worker}")),
-        format!("{name} {attempt}\n"),
+        format!("{name}\n{other}\n"),
     )
     .unwrap();
     fs::write(dir.join(format!("fail-rm-{name}")), "").unwrap();
     assert!(recovery::recover(root.path(), worker).is_err());
+    // One that is stuck does not keep the job in the other running.
+    assert!(removed().contains(&other), "{:?}", removed());
     fs::remove_file(dir.join(format!("fail-rm-{name}"))).unwrap();
     let (recovered, _) = recovery::recover(root.path(), worker).unwrap();
-    assert_eq!(recovered.containers_removed, 1);
+    assert_eq!(recovered.containers_removed, 2);
     assert!(removed().contains(&name));
 }
 
+#[test]
+fn a_leftover_that_ends_by_itself_while_it_is_removed_does_not_fail_recovery() {
+    let dir = shim();
+    let root = tempfile::tempdir().unwrap();
+    let worker = WorkerId::new();
+    let name = format!("sentinel-{}", AttemptId::new());
+    fs::write(dir.join(format!("owned-{worker}")), format!("{name}\n")).unwrap();
+    fs::write(dir.join(format!("gone-{name}")), "").unwrap();
+    recovery::recover(root.path(), worker).unwrap();
+}
+
+/// A crashed worker leaves job containers, named for their attempt, and runner containers, named for their lease
+/// and with no attempt at all. Both are found and removed whatever the release makes of a label template.
+#[test]
+fn recovery_removes_job_and_runner_containers_on_every_supported_podman() {
+    let dir = shim();
+    for version in ["4.9", "5", "6"] {
+        let root = tempfile::tempdir().unwrap();
+        let worker = WorkerId::new();
+        let attempt = AttemptId::new();
+        let job = format!("sentinel-{attempt}");
+        let runner = format!("sentinel-runner-{}", attempt.to_string().replace('_', "-"));
+        fs::write(dir.join(format!("version-{worker}")), version).unwrap();
+        fs::write(
+            dir.join(format!("owned-{worker}")),
+            format!("{job}\n{runner}\n"),
+        )
+        .unwrap();
+        let checkout = root.path().join("runners").join("abandoned").join("work");
+        fs::create_dir_all(&checkout).unwrap();
+        fs::write(checkout.join("source.rs"), "a job's checkout").unwrap();
+
+        assert_eq!(podman::owned(worker).unwrap(), [(attempt, job.clone())]);
+        let (recovered, _) = recovery::recover(root.path(), worker)
+            .unwrap_or_else(|error| panic!("Podman {version}: {error}"));
+        assert_eq!(recovered.containers_removed, 2, "Podman {version}");
+        let removed = removed();
+        assert!(
+            removed.contains(&job) && removed.contains(&runner),
+            "Podman {version}: {removed:?}"
+        );
+        assert!(!root.path().join("runners").join("abandoned").exists());
+    }
+}
+
+/// An orphan container that cannot be removed keeps the worker from taking work, with the cause stated, and only for
+/// as long as it is there.
+#[test]
+fn a_worker_whose_recovery_failed_takes_no_work_until_a_retry_succeeds() {
+    let _turn = INFO.lock().unwrap_or_else(|p| p.into_inner());
+    let dir = shim();
+    let info = dir.join("info");
+    fs::write(&info, "true v2 crun cgroupfs 5.1.0").unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let (worker, orphan) = (WorkerId::new(), AttemptId::new());
+    recovery::mark(root.path(), orphan, Fence(4)).unwrap();
+    let name = format!("sentinel-{orphan}");
+    fs::write(dir.join(format!("owned-{worker}")), format!("{name}\n")).unwrap();
+    fs::write(dir.join(format!("fail-rm-{name}")), "").unwrap();
+
+    let notices = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&notices);
+    let executor = Executor::start(
+        root.path().to_path_buf(),
+        worker,
+        move |notice| seen.lock().unwrap().push(notice),
+        false,
+    )
+    .unwrap();
+    assert!(!LinkExecutor::ready(&executor));
+    assert_eq!(executor.leftovers_pending(), 0);
+    assert!(
+        matches!(&notices.lock().unwrap()[..], [Notice::NotReady { error, .. }] if error.contains("cannot remove")),
+        "{:?}",
+        notices.lock().unwrap()
+    );
+
+    fs::remove_file(dir.join(format!("fail-rm-{name}"))).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !LinkExecutor::ready(&executor) {
+        assert!(Instant::now() < deadline, "the worker never became ready");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(removed().contains(&name), "{:?}", removed());
+    assert_eq!(executor.leftovers_pending(), 1);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !notices.lock().unwrap().iter().any(|notice| {
+        matches!(notice, Notice::Ready { recovered, .. } if recovered.leftovers == [(orphan, Fence(4))])
+    }) {
+        assert!(Instant::now() < deadline, "{:?}", notices.lock().unwrap());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let _ = fs::remove_file(&info);
+}
+
 /// One `podman info` answer at a time: the shim reads a single file, so the probe tests take turns.
-static INFO: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static INFO: Mutex<()> = Mutex::new(());
 
 /// What the shim answers for `podman info`: the five fields the probe reads, or `None` for a runtime that
 /// cannot be reached at all.

@@ -91,7 +91,7 @@ Also check `server` and `worker` individually on Linux, and verify each is rejec
 | Linux diagnostics/IDs | Optional `tracing` (std only), `tracing-subscriber` (std/fmt/json/registry, defaults off), `uuid` v4 | Structured events, explicit context propagation, bounded stderr queue; no network exporter or tracing environment filter |
 | Storage, TLS, HTTP | `rusqlite` (bundled SQLite), `rustls` with `ring`, `ureq` with rustls | Used by the store, link, S3 and API crates; no async runtime |
 | Development tooling | Pinned Cargo, rustfmt, Clippy | Toolchain components, not production services |
-| OS/runtime prerequisites | Native linker/SDK for linking | Git and rootless Podman are Linux worker runtime tools, not server/CLI dependencies |
+| OS/runtime prerequisites | Native linker/SDK for linking | Git is a runtime tool of the server and the worker (with an SSH client for `ssh://` remotes), rootless Podman of the worker; the CLI needs neither |
 | UI | Next.js server in `web/` ([web UI](web-ui.md)) | A separate `sentinel-web` process; not part of the Rust build |
 | S3 / Tailcat | `sentinel-s3` client; Tailcat helper | Optional; no mandatory external service |
 

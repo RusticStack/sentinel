@@ -20,7 +20,7 @@ use sentinel_store::{
     auth::{self, NamespaceKind, provisioning},
     dispatch::{self, Capacity},
     jobs,
-    logs::LogStore,
+    logs::{Appended, LogStore},
     objects::{self, Digest, Entry, Expect, Kind, Objects},
     runs,
     space::{Admission, Watermarks},
@@ -893,7 +893,7 @@ fn orphan_sweep_removes_only_unowned_files_past_the_grace() {
 }
 
 #[test]
-fn logs_refuse_frames_below_the_floor_but_keep_the_record_honest() {
+fn logs_drop_frames_below_the_floor_and_declare_them() {
     let temp = tempfile::tempdir().unwrap();
     let logs = LogStore::open(temp.path().join("logs")).unwrap();
     let free = Arc::new(AtomicU64::new(100));
@@ -907,24 +907,48 @@ fn logs_refuse_frames_below_the_floor_but_keep_the_record_honest() {
         },
     )));
     let (run, job, attempt) = (RunId::new(), JobId::new(), sentinel_core::AttemptId::new());
-    let frame = sentinel_protocol::logs::Frame {
-        seq: 1,
+    let frame = |seq| sentinel_protocol::logs::Frame {
+        seq,
         step: 0,
         stream: sentinel_protocol::logs::Stream::Stdout,
         bytes: b"line\n".to_vec(),
     };
-    assert!(matches!(
-        logs.append(run, job, attempt, &frame),
-        Err(Error::StorageFull)
-    ));
+    for seq in [1, 2] {
+        assert_eq!(
+            logs.append(run, job, attempt, &frame(seq)).unwrap(),
+            Appended::Dropped { through: seq }
+        );
+    }
     free.store(1 << 40, Ordering::Relaxed);
     refresh();
-    logs.append(run, job, attempt, &frame).unwrap();
-    logs.finish(run, job, attempt, 1, &[]).unwrap();
+    assert_eq!(
+        logs.append(run, job, attempt, &frame(3)).unwrap(),
+        Appended::Stored { through: 3 }
+    );
+    free.store(100, Ordering::Relaxed);
+    refresh();
+    assert_eq!(
+        logs.append(run, job, attempt, &frame(4)).unwrap(),
+        Appended::Dropped { through: 4 }
+    );
+    assert_eq!(
+        logs.tail(run, job, attempt, 0, 100, None).unwrap().gaps,
+        vec![(1, 2)],
+        "a reader of the live log sees the gap once output resumes"
+    );
+
+    // A restart forgets the open gap; the next frame or the end declares it again from its own sequence.
+    drop(logs);
+    let logs = LogStore::open(temp.path().join("logs")).unwrap();
+    logs.append(run, job, attempt, &frame(6)).unwrap();
+    logs.finish(run, job, attempt, 6, &[]).unwrap();
     let tail = logs.tail(run, job, attempt, 0, 100, None).unwrap();
-    assert_eq!(tail.frames.len(), 1);
+    assert_eq!(
+        tail.frames.iter().map(|f| f.seq).collect::<Vec<_>>(),
+        vec![3, 6]
+    );
     assert!(tail.complete);
-    assert!(tail.gaps.is_empty());
+    assert_eq!(tail.gaps, vec![(1, 2), (4, 5)]);
 }
 
 #[test]
@@ -1257,7 +1281,8 @@ fn a_large_seal_does_not_hold_the_writer() {
         let now = UnixMillis::now();
         let written = f
             .store
-            .read(|c| objects.write_chunk(c, tenant, id, offset, &chunk, now))
+            .read(|c| objects.upload_session(c, tenant, id))
+            .and_then(|session| objects.write_chunk(session, offset, &chunk, now))
             .unwrap();
         let objects::Touch::Ready(written) = written else {
             panic!("expired")
@@ -1279,7 +1304,8 @@ fn a_large_seal_does_not_hold_the_writer() {
         std::thread::spawn(move || {
             let started = std::time::Instant::now();
             let plan = store
-                .read(|c| objects.prepare_seal(c, tenant, id, UnixMillis::now()))
+                .read(|c| objects.upload_session(c, tenant, id))
+                .and_then(|session| objects.prepare_seal(session, UnixMillis::now()))
                 .unwrap();
             let hashed = started.elapsed();
             sealing.store(false, Ordering::Release);
@@ -1524,4 +1550,66 @@ fn a_reclaimed_row_whose_file_was_left_behind_is_swept_as_an_orphan_after_the_gr
     );
     assert_eq!(fx.objects.sweep_orphans(&mut fx.conn, 256).unwrap(), 1);
     assert!(!path.exists());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_slow_seal_holds_up_no_other_upload() {
+    let f = store_fixture();
+    let (tenant, objects) = (f.tenant, &f.objects);
+    let begin = || {
+        let objects = Arc::clone(objects);
+        f.store
+            .writer()
+            .write(move |tx| objects.begin_upload(tx, tenant, 1, None, 60_000, UnixMillis::now()))
+            .unwrap()
+    };
+    let write = |id| {
+        let session = f
+            .store
+            .read(|c| objects.upload_session(c, tenant, id))
+            .unwrap();
+        let written = objects
+            .write_chunk(session, 0, b"x", UnixMillis::now())
+            .unwrap();
+        let objects::Touch::Ready(written) = written else {
+            panic!("expired")
+        };
+        let objects = Arc::clone(objects);
+        f.store
+            .writer()
+            .write(move |tx| objects.record_chunk(tx, written))
+            .unwrap();
+    };
+    let slow = begin();
+    write(slow);
+    // A pipe nobody writes to yet: opening it to hash it waits, as reading a large file on a busy disk would.
+    let file = objects.root().join("incoming").join(slow.to_string());
+    std::fs::remove_file(&file).unwrap();
+    let made = std::process::Command::new("mkfifo")
+        .arg(&file)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    std::thread::scope(|scope| {
+        let session = f
+            .store
+            .read(|c| objects.upload_session(c, tenant, slow))
+            .unwrap();
+        let sealing = scope.spawn(move || objects.prepare_seal(session, UnixMillis::now()).is_ok());
+        std::thread::sleep(Duration::from_millis(200));
+        let (done, finished) = std::sync::mpsc::channel();
+        let (begin, write) = (&begin, &write);
+        scope.spawn(move || {
+            for _ in 0..200 {
+                write(begin());
+            }
+            done.send(()).unwrap();
+        });
+        let others = finished.recv_timeout(Duration::from_secs(20));
+        assert!(!sealing.is_finished());
+        std::fs::write(&file, b"x").unwrap();
+        sealing.join().unwrap();
+        others.expect("uploads that share nothing with the slow one finish");
+    });
 }

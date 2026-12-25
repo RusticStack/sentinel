@@ -22,6 +22,8 @@ separately as `checkout_materialize_ns`; the mirror update is
     <rep_id>.leases/     reader leases, one file per materializing attempt
     <rep_id>.suspect     mark left by store damage → rebuild
     <rep_id>/sentinel-remote  the remote that filled the store; another remote → rebuild
+    <rep_id>/sentinel-seeded  the first fetch finished
+    <rep_id>.unseeded    a first fetch that ran out of time: how often, and when to try again
     <rep_id>.askpass/    credential helper, only for the fetch in flight
 ```
 
@@ -144,7 +146,10 @@ is rebuilt once under the lock (after any live readers drain) and retried
 once; still broken reports `Mirror` and falls back. The fallback runs within
 what is left of the checkout's one deadline: the mirror gets half of it,
 and a mirror that ran out of its half (a cold full-history fetch of a large
-repository) falls back too.
+repository) falls back too. A *first* fetch that runs out is not repeated by the
+next job: the repository's checkouts run direct for ten minutes, doubling per
+failure up to a day, before the mirror is tried again. An additional checkout
+falls back the same way.
 
 **Disk bound.** After every attempt (with the cache sweep) `Mirrors::sweep`
 removes `tmp_*` leftovers of killed fetches older than an hour, removes

@@ -166,57 +166,126 @@ fn torn_tails_are_cut_on_reopen() {
     );
 }
 
-/// A zeroed tail from a power cut is cut like a torn record; other garbage is corrupt.
+/// A damaged tail never fails the log: it is cut at the last record that decodes, whatever follows it.
 #[test]
-fn a_zeroed_tail_from_a_power_cut_is_cut_but_garbage_is_corrupt() {
+fn a_damaged_tail_is_cut_and_the_log_goes_on() {
     let temp = tempfile::tempdir().unwrap();
-    let logs = LogStore::open(temp.path().join("logs")).unwrap();
-    let (zeroed, garbled) = (AttemptId::new(), AttemptId::new());
-    for attempt in [zeroed, garbled] {
-        logs.append(run(), job(), attempt, &frame(1, "a")).unwrap();
-        logs.append(run(), job(), attempt, &frame(2, "b")).unwrap();
-    }
-    drop(logs);
-    let append = |attempt: AttemptId, bytes: &[u8]| {
+    let zeroed: &[u8] = &[0; 4096];
+    let garbled: &[u8] = &[7; 64];
+    let page_then_data = [&[0u8; 512][..], b"unsynced"].concat();
+    for damage in [zeroed, garbled, &page_then_data] {
         use std::io::Write;
+        let attempt = AttemptId::new();
+        let dir = {
+            let logs = LogStore::open(temp.path().join("logs")).unwrap();
+            logs.append(run(), job(), attempt, &frame(1, "a")).unwrap();
+            logs.append(run(), job(), attempt, &frame(2, "b")).unwrap();
+            logs.attempt_dir(run(), job(), attempt)
+        };
         std::fs::OpenOptions::new()
             .append(true)
-            .open(
-                temp.path()
-                    .join("logs")
-                    .join(run().to_string())
-                    .join(job().to_string())
-                    .join(attempt.to_string())
-                    .join("seg-000000"),
-            )
+            .open(dir.join("seg-000000"))
             .unwrap()
-            .write_all(bytes)
+            .write_all(damage)
             .unwrap();
+        let logs = LogStore::open(temp.path().join("logs")).unwrap();
+        assert_eq!(
+            logs.append(run(), job(), attempt, &frame(3, "c")).unwrap(),
+            Appended::Stored { through: 3 }
+        );
+        logs.finish(run(), job(), attempt, 3, &[]).unwrap();
+        let tail = read_dir(&dir, 0, 10, None).unwrap();
+        assert_eq!(
+            tail.frames.iter().map(|f| f.seq).collect::<Vec<_>>(),
+            vec![1, 2, 3]
+        );
+        assert!(tail.gaps.is_empty(), "{:?}", tail.gaps);
+    }
+}
+
+/// Damage in front of acknowledged frames takes them with it: the worker resends what it still holds, and the
+/// rest is declared.
+#[test]
+fn frames_lost_behind_damage_are_stored_again_or_declared() {
+    let temp = tempfile::tempdir().unwrap();
+    let attempt = AttemptId::new();
+    let dir = {
+        let logs = LogStore::open(temp.path().join("logs")).unwrap();
+        for seq in 1..=4 {
+            logs.append(run(), job(), attempt, &frame(seq, "x\n"))
+                .unwrap();
+        }
+        logs.attempt_dir(run(), job(), attempt)
     };
-    append(zeroed, &[0; 4096]);
-    append(garbled, &[7; 64]);
-    let reopened = LogStore::open(temp.path().join("logs")).unwrap();
-    let dir = reopened.attempt_dir(run(), job(), zeroed);
-    assert_eq!(read_dir(&dir, 0, 10, None).unwrap().frames.len(), 2);
+    let segment = dir.join("seg-000000");
+    let mut bytes = std::fs::read(&segment).unwrap();
+    let second = bytes.len() / 4;
+    bytes[second] = 0xff;
+    std::fs::write(&segment, &bytes).unwrap();
+
+    let logs = LogStore::open(temp.path().join("logs")).unwrap();
+    for (seq, through) in [(5, 5), (4, 5)] {
+        assert_eq!(
+            logs.append(run(), job(), attempt, &frame(seq, "x\n"))
+                .unwrap(),
+            Appended::Stored { through }
+        );
+    }
+    logs.finish(run(), job(), attempt, 5, &[]).unwrap();
+    let tail = read_dir(&dir, 0, 10, None).unwrap();
     assert_eq!(
-        reopened
-            .append(run(), job(), zeroed, &frame(3, "c"))
-            .unwrap(),
-        Appended::Stored { through: 3 }
+        tail.frames.iter().map(|f| f.seq).collect::<Vec<_>>(),
+        vec![1, 5, 4]
     );
+    assert_eq!(tail.gaps, vec![(2, 3)]);
+}
+
+/// The gap list is bounded; the last range it can hold stays open and takes the rest of the log.
+#[test]
+fn a_log_with_more_holes_than_the_list_holds_ends_in_one_open_gap() {
+    let temp = tempfile::tempdir().unwrap();
+    let attempt = AttemptId::new();
+    let last = 4 * sentinel_store::logs::MAX_HOLES as u64;
+    let dir = {
+        let logs = LogStore::open(temp.path().join("logs")).unwrap();
+        logs.append(run(), job(), attempt, &frame(1, "a")).unwrap();
+        logs.append(run(), job(), attempt, &frame(last, "z"))
+            .unwrap();
+        logs.attempt_dir(run(), job(), attempt)
+    };
+    let holes: Vec<u64> = (0..sentinel_store::logs::MAX_HOLES as u64 - 1)
+        .map(|i| 2 + 2 * i)
+        .collect();
+    let mut sidecar = std::fs::read(dir.join("holes")).unwrap()[..6].to_vec();
+    sidecar.extend_from_slice(&(holes.len() as u32).to_le_bytes());
+    for at in &holes {
+        sidecar.extend_from_slice(&at.to_le_bytes());
+        sidecar.extend_from_slice(&at.to_le_bytes());
+    }
+    std::fs::write(dir.join("holes"), &sidecar).unwrap();
+    // Only the sidecar still says which frames are missing once the segment is sealed.
+    let index = std::fs::read(dir.join("index")).unwrap();
+    let mut seal = index[index.len() - 41..].to_vec();
+    seal[0] = 2;
+    seal[1..9].copy_from_slice(&last.to_le_bytes());
+    std::fs::write(dir.join("index"), [index, seal].concat()).unwrap();
+
+    let logs = LogStore::open(temp.path().join("logs")).unwrap();
+    for seq in [last + 2, last + 3, last + 9] {
+        assert_eq!(
+            logs.append(run(), job(), attempt, &frame(seq, "late"))
+                .unwrap(),
+            Appended::Dropped { through: seq }
+        );
+    }
     assert_eq!(
-        read_dir(&dir, 0, 10, None)
-            .unwrap()
-            .frames
-            .iter()
-            .map(|f| f.seq)
-            .collect::<Vec<_>>(),
-        vec![1, 2, 3]
+        logs.append(run(), job(), attempt, &frame(2, "b")).unwrap(),
+        Appended::Dropped { through: last + 9 }
     );
-    assert!(matches!(
-        reopened.append(run(), job(), garbled, &frame(3, "c")),
-        Err(Error::Corrupt(_))
-    ));
+    logs.finish(run(), job(), attempt, last + 9, &[]).unwrap();
+    let tail = read_dir(&dir, 0, 10, None).unwrap();
+    assert!(tail.complete);
+    assert_eq!(tail.gaps.last(), Some(&(last + 1, last + 9)));
 }
 
 #[test]
@@ -344,15 +413,21 @@ fn an_attempt_log_is_capped() {
     }
     let mut f = big.clone();
     f.seq = fits + 1;
-    assert!(matches!(
-        logs.append(run(), job(), attempt, &f),
-        Err(Error::InvalidInput("log size"))
-    ));
-    logs.finish(run(), job(), attempt, fits + 1, &[]).unwrap();
+    assert_eq!(
+        logs.append(run(), job(), attempt, &f).unwrap(),
+        Appended::Dropped { through: fits + 1 }
+    );
+    // A short line that would still fit is not stored either: the cap ends the log in one gap.
+    assert_eq!(
+        logs.append(run(), job(), attempt, &frame(fits + 2, "short"))
+            .unwrap(),
+        Appended::Dropped { through: fits + 2 }
+    );
+    logs.finish(run(), job(), attempt, fits + 2, &[]).unwrap();
     let dir = logs.attempt_dir(run(), job(), attempt);
     let tail = read_dir(&dir, 0, 1, None).unwrap();
     assert!(tail.complete);
-    assert_eq!(tail.gaps, vec![(fits + 1, fits + 1)]);
+    assert_eq!(tail.gaps, vec![(fits + 1, fits + 2)]);
 }
 
 #[test]

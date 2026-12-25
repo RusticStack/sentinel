@@ -14,6 +14,7 @@ use super::{
 };
 use crate::{
     Error, Result, Store,
+    auth::Authority,
     local_auth::{Event, audit},
 };
 
@@ -87,7 +88,8 @@ pub struct Approval<'a> {
     pub client_id: &'a str,
     pub redirect_uri: &'a str,
     pub code_challenge: &'a str,
-    pub user: UserId,
+    /// The signed-in session that consents.
+    pub authority: Authority,
     pub scopes: Scopes,
     pub tenant: Option<TenantId>,
     pub repo: Option<RepoId>,
@@ -123,7 +125,9 @@ pub fn approve(store: &Store, a: &Approval<'_>, now: UnixMillis) -> Result<Secre
     text.push_str(a.client_id);
     text.push_str(a.redirect_uri);
     text.push_str(a.code_challenge);
-    let (user, scopes, tenant, repo, audience) = (a.user, a.scopes, a.tenant, a.repo, a.audience);
+    let user = a.authority.actor().ok_or(Error::Forbidden)?;
+    let (authority, scopes, tenant, repo, audience) =
+        (a.authority, a.scopes, a.tenant, a.repo, a.audience);
     let code = Secret::generate();
     let digest = code.digest();
     store.writer().write(move |tx| {
@@ -169,6 +173,7 @@ pub fn approve(store: &Store, a: &Approval<'_>, now: UnixMillis) -> Result<Secre
         if !redirect {
             return Err(Error::InvalidInput("redirect_uri"));
         }
+        super::require_consent_proof(tx, authority, scopes)?;
         tx.prepare_cached(
             "INSERT INTO oauth_codes(code_digest, client_id, redirect_uri, code_challenge,
                 user_id, scopes, tenant_id, repo_id, audience, created_ms, expires_ms, resource)

@@ -1,7 +1,7 @@
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use sentinel_auth::{oauth as forms, secret::Secret};
 use sentinel_core::{
-    RepoId, TenantId, UnixMillis, UserId,
+    RepoId, TenantId, UnixMillis,
     auth::{Audience, Scopes},
 };
 
@@ -11,6 +11,7 @@ use super::{
 };
 use crate::{
     Error, Result, Store,
+    auth::Authority,
     local_auth::{Event, audit},
 };
 
@@ -129,23 +130,24 @@ pub enum Decision {
 pub fn decide(
     store: &Store,
     user_code: &str,
-    user: UserId,
+    authority: Authority,
     d: Decision,
     now: UnixMillis,
 ) -> Result<()> {
     let user_code = user_code.to_owned();
     store
         .writer()
-        .write(move |tx| decide_in(tx, &user_code, user, d, now))
+        .write(move |tx| decide_in(tx, &user_code, authority, d, now))
 }
 
 fn decide_in(
     tx: &Transaction<'_>,
     user_code: &str,
-    user: UserId,
+    authority: Authority,
     d: Decision,
     now: UnixMillis,
 ) -> Result<()> {
+    let user = authority.actor().ok_or(Error::Forbidden)?;
     let (digest, requested) = tx
         .prepare_cached(
             "SELECT device_digest, scopes FROM oauth_device_codes
@@ -202,6 +204,7 @@ fn decide_in(
                     }
                 }
             }
+            super::require_consent_proof(tx, authority, scopes)?;
             (
                 APPROVED,
                 i64::from(scopes.bits()),

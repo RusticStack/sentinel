@@ -15,7 +15,7 @@ use crate::{
     State,
     auth::Identity,
     http::Request,
-    oauth::{Form, html, session},
+    oauth::{Form, html, proof, session},
     routes::{self, Reply, Route},
 };
 
@@ -167,13 +167,28 @@ fn show(state: &State, who: &Identity, csrf: &Digest, query: &str) -> Reply {
         wrong_code(state, who.user, clock);
         return entry(state, 400, Some("That is not a device code."));
     };
+    review(state, who, csrf, &code, None)
+}
+
+/// The approval page of a pending request; a notice says why an approval was not taken.
+fn review(state: &State, who: &Identity, csrf: &Digest, code: &str, notice: Option<&str>) -> Reply {
+    let clock = Instant::now();
     let now = UnixMillis::now();
     let found = state.store.read(|c| {
-        let view = device::view(c, &code, now)?;
+        let view = device::view(c, code, now)?;
         Ok((view, local_auth::username_of(c, who.user)?))
     });
     match found {
-        Ok((view, username)) => approval(state, who, csrf, &code, &view, username.as_deref(), now),
+        Ok((view, username)) => approval(
+            state,
+            who,
+            csrf,
+            code,
+            &view,
+            username.as_deref(),
+            notice,
+            now,
+        ),
         Err(StoreError::NotFound) => {
             wrong_code(state, who.user, clock);
             entry(
@@ -186,6 +201,7 @@ fn show(state: &State, who: &Identity, csrf: &Digest, query: &str) -> Reply {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn approval(
     state: &State,
     who: &Identity,
@@ -193,9 +209,15 @@ fn approval(
     code: &str,
     view: &DeviceView,
     username: Option<&str>,
+    notice: Option<&str>,
     now: UnixMillis,
 ) -> Reply {
     let mut body = String::with_capacity(2048);
+    if let Some(notice) = notice {
+        body.push_str("<p class=\"warn\">");
+        html::escape_into(&mut body, notice);
+        body.push_str("</p>\n");
+    }
     body.push_str("<p><strong>");
     html::escape_into(&mut body, &view.client_name);
     body.push_str("</strong> asks to sign in to <code>");
@@ -233,12 +255,17 @@ fn approval(
     body.push_str(
         "</fieldset>\n\
          <label>Tenant <input name=\"tenant\" placeholder=\"every tenant\" autocomplete=\"off\"></label>\n\
-         <label>Repository <input name=\"repo\" placeholder=\"every repository (needs a tenant)\" autocomplete=\"off\"></label>\n\
-         <div class=\"row\"><button name=\"action\" value=\"approve\">Approve</button>\
+         <label>Repository <input name=\"repo\" placeholder=\"every repository (needs a tenant)\" autocomplete=\"off\"></label>\n",
+    );
+    if proof::field_into(state, who, view.scopes, &mut body).is_err() {
+        return html::error_page(503, "The server is busy. Try again.");
+    }
+    body.push_str(
+        "<div class=\"row\"><button name=\"action\" value=\"approve\">Approve</button>\
          <button name=\"action\" value=\"deny\">Deny</button></div>\n</form>\n\
          <p class=\"muted\">Only approve a request you started yourself.</p>",
     );
-    html::page(200, TITLE, &body)
+    html::page(if notice.is_some() { 403 } else { 200 }, TITLE, &body)
 }
 
 fn ticked(form: &Form) -> Scopes {
@@ -294,15 +321,21 @@ fn submit(state: &State, request: &mut Request, who: &Identity, csrf: &Digest) -
                 }
                 Err(Narrowing::Page(reply)) => return reply,
             };
+            let scopes = ticked(&form);
+            if let Err(notice) = proof::present(state, request, &form, who, scopes) {
+                return review(state, who, csrf, &code, Some(notice));
+            }
             Decision::Approve {
-                scopes: ticked(&form),
+                scopes,
                 tenant,
                 repo,
             }
         }
         _ => return html::error_page(400, "Choose approve or deny."),
     };
-    match device::decide(&state.store, &code, who.user, decision, UnixMillis::now()) {
+    let authority = who.authority();
+    match device::decide(&state.store, &code, authority, decision, UnixMillis::now()) {
+        Err(StoreError::StepUpRequired) => review(state, who, csrf, &code, Some(proof::NEEDED)),
         Ok(()) => match decision {
             Decision::Deny => html::page(
                 200,

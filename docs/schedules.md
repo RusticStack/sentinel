@@ -140,9 +140,13 @@ A ref that has vanished (`ref_missing`), a commit with no pipeline
 (`no_pipeline`), a pipeline that does not compile (`pipeline_invalid`), a class
 the deployment does not define (`artifact_class_unknown`) or a binding that no
 longer allows the ref (`ref_not_allowed`) settles the occurrence `failed` with
-that reason in `schedule_occurrences.reason`. Schedules are not retried: the
+that reason in `schedule_occurrences.reason`. Those are not retried: the
 next occurrence fires on its own, and the failed row is the record of the one
-that did not.
+that did not. A transient fault — an unreachable remote (`source_unreachable`) or
+GitHub (`github_unavailable`), or a binding that changed meanwhile — leaves the
+occurrence claimed for another attempt every two minutes, eight in all, and is
+its reason only when the last one meets it too. An occurrence still waiting when
+a newer one has had its turn settles `failed` with reason `superseded`.
 
 ## Suspension
 
@@ -164,7 +168,8 @@ reference tips a schedule names are asked for (`git ls-remote <remote> <ref>`),
 never a repository's whole ref listing.
 
 A claim a pass cannot finish because the store was busy, overloaded or
-unreachable is left claimed for the reclaim to retry; a store refusal that
+unreachable is left claimed for the reclaim to retry, within the same eight
+attempts (`resolution_attempts` when they are spent); a store refusal that
 would fail the same way every pass (a pipeline the store will not encode, for
 instance) settles the occurrence `failed` with reason `store_rejected` rather
 than retrying it unseen. Settled occurrence rows are kept 90 days and purged like any other

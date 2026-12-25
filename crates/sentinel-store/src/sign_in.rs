@@ -1,4 +1,4 @@
-use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use sentinel_auth::secret::Secret;
 use sentinel_core::{UnixMillis, UserId};
 
@@ -97,26 +97,49 @@ pub fn complete(
     policy: Policy,
     now: UnixMillis,
 ) -> Result<Outcome> {
-    match resolve(store, provider, subject)? {
+    match linked(store, provider, subject)? {
         Some(user) => finish(store, provider, user, None, policy, now),
-        None => Ok(Outcome::NoAccount),
+        None => {
+            reject(store, provider)?;
+            Ok(Outcome::NoAccount)
+        }
     }
 }
 
-pub fn resolve(store: &Store, provider: &str, subject: &str) -> Result<Option<UserId>> {
-    let user = store
-        .read(|conn| crate::auth::provisioning::resolve_verified_identity(conn, provider, subject));
-    match user {
+fn linked(store: &Store, provider: &str, subject: &str) -> Result<Option<UserId>> {
+    match store
+        .read(|conn| crate::auth::provisioning::resolve_verified_identity(conn, provider, subject))
+    {
         Ok(user) => Ok(Some(user)),
-        Err(Error::NotFound) => {
-            let provider = provider.to_owned();
-            store.writer().write(move |tx| {
-                audit(tx, Event::LoginRejected, None, None, false, Some(&provider))
-            })?;
-            Ok(None)
-        }
+        Err(Error::NotFound) => Ok(None),
         Err(other) => Err(other),
     }
+}
+
+fn reject(store: &Store, provider: &str) -> Result<()> {
+    let provider = provider.to_owned();
+    store
+        .writer()
+        .write(move |tx| audit(tx, Event::LoginRejected, None, None, false, Some(&provider)))
+}
+
+/// The active account a verified identity signs in to. An identity nobody linked is admitted when an
+/// invitation names it; any other gets none, and the attempt is audited.
+pub fn resolve(
+    store: &Store,
+    provider: &str,
+    subject: &str,
+    display_name: &str,
+    now: UnixMillis,
+) -> Result<Option<UserId>> {
+    let user = match linked(store, provider, subject)? {
+        Some(user) => Some(user),
+        None => crate::registration::admit_identity(store, provider, subject, display_name, now)?,
+    };
+    if user.is_none() {
+        reject(store, provider)?;
+    }
+    Ok(user)
 }
 
 // The browser's previous session is revoked in the same transaction, so it cannot outlive the switch.
@@ -204,38 +227,6 @@ pub fn link(
     })
 }
 
-pub fn unlink(
-    tx: &Transaction<'_>,
-    authority: Authority,
-    user: UserId,
-    provider: &str,
-    now: UnixMillis,
-) -> Result<()> {
-    if authority.actor() != Some(user) {
-        authority
-            .require_platform(tx)
-            .map_err(|_| Error::NotFound)?;
-    }
-    let removed = tx.execute(
-        "DELETE FROM external_identities WHERE user_id = ?1 AND provider = ?2",
-        params![user.as_bytes(), provider],
-    )?;
-    if removed == 0 {
-        return Err(Error::NotFound);
-    }
-    if provider == crate::github_members::PROVIDER {
-        crate::github_members::identity_unlinked(tx, user, now)?;
-    }
-    audit(
-        tx,
-        Event::IdentityUnlinked,
-        authority.actor(),
-        Some(user),
-        authority.host_local(),
-        Some(provider),
-    )
-}
-
 pub fn unlink_host_local(
     store: &Store,
     user: UserId,
@@ -292,14 +283,13 @@ pub fn identities(conn: &Connection, authority: Authority, user: UserId) -> Resu
     rows.map(|row| row.map_err(Error::from)).collect()
 }
 
+pub(crate) const PURGE_STATES: &str = "DELETE FROM sign_in_states WHERE state_digest IN
+     (SELECT state_digest FROM sign_in_states
+      WHERE expires_ms <= ?1
+      UNION ALL SELECT state_digest FROM sign_in_states WHERE consumed_ms IS NOT NULL LIMIT ?2)";
+
 pub fn purge_expired(store: &Store, now: UnixMillis, limit: u32) -> Result<usize> {
-    store.writer().write(move |tx| {
-        let removed = tx.execute(
-            "DELETE FROM sign_in_states WHERE state_digest IN
-             (SELECT state_digest FROM sign_in_states
-              WHERE expires_ms <= ?1 OR consumed_ms IS NOT NULL LIMIT ?2)",
-            params![now.0, limit],
-        )?;
-        Ok(removed)
-    })
+    store
+        .writer()
+        .write(move |tx| Ok(tx.execute(PURGE_STATES, params![now.0, limit])?))
 }

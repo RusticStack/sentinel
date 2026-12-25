@@ -1191,13 +1191,7 @@ impl Fixture {
         // The oldest code still accepted: the code the browser computes later is always from a newer step, so the
         // replay guard (a step is accepted once) never refuses it.
         let seconds = now.0 as u64 / 1000;
-        let (_, code) = (0..1_000_000u32)
-            .filter_map(|n| {
-                let code = format!("{n:06}");
-                sentinel_auth::mfa::check(&seed, &code, seconds).map(|step| (step, code))
-            })
-            .min()
-            .expect("some six-digit code matches the current step");
+        let code = seed.code_at(seconds - 30).unwrap();
         let recovery = mfa::confirm_enrollment_host_local(&self.store, &key, mia, &code, now)
             .unwrap()
             .iter()
@@ -1246,7 +1240,10 @@ pub fn call(
             for (k, v) in headers {
                 r = r.header(*k, *v);
             }
-            r.call()
+            match &bytes {
+                Some(bytes) => r.force_send_body().send(bytes.as_slice()),
+                None => r.call(),
+            }
         }
         _ => {
             let mut r = match method {

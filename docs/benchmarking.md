@@ -134,7 +134,7 @@ The warm cache path is small next to the bare job: the restore (lookup + lock + 
 
 Interpretation, limited to what was measured:
 
-- On this fixture the warm-vs-nocache wall-clock delta is inside noise — the per-input build is a `cp`, so reuse saves ~1 ms. What the records do prove is the *mechanism*: every warm run hits all three entries, rebuilds exactly the changed input, and re-seals the compiler namespace. For a real wall-clock delta the reference-host K07 record is the honest citation: across three shuffled rounds (seed `6e055e7762177018`) the `rust` recipe's median steps are cold 1,203.2 ms, warm 648.2 ms and small-edit 693.7 ms ([`bench/k07-recipes.jsonl`](../bench/k07-recipes.jsonl)).
+- On this fixture the warm-vs-nocache wall-clock delta is inside noise — the per-input build is a `cp`, so reuse saves ~1 ms. What the records do prove is the *mechanism*: every warm run hits all three entries, rebuilds exactly the changed input, and re-seals the compiler namespace. For a real wall-clock delta the reference-host K07 record is the honest citation: across three shuffled rounds (seed `6e055e7762177018`) the `rust` recipe's median steps are cold 1,203.2 ms and warm 648.2 ms ([`bench/k07-recipes.jsonl`](../bench/k07-recipes.jsonl)). **Its `small-edit` cases for Maven and Cargo are withdrawn:** when they ran, restored output was newer than the edited source, so the tools could skip the rebuild and the harness did not check what the program printed. No replacement has been measured.
 - The cold cache path is *slower* than no cache by ≈66 ms median — the cost of sealing three generations inside `finalize`. That is the honest price of publication on a job that does real work; it is paid once per generation, not per file restored.
 - Same caveat as the F05 baseline: a WSL2 development host, reference numbers only.
 
@@ -191,18 +191,18 @@ Record `sentinel-bench/log-ack/1`: `frames`, `frame_bytes`, `rounds`, `order` (t
 
 Record: [`bench/log-ack.jsonl`](../bench/log-ack.jsonl), latest line captured 2026-12-07 on `reference-host` at commit `47f98ef` with start CPU pressure avg60 about 1.1 % and the shared verification lock held. This is the quiet-host baseline; the older `quiet_start: unverified` line stays in the file as history, not as the baseline.
 
-|| Item | Value |
+| Item | Value |
 |---|---|
 | Host | `reference-host`, AMD EPYC 9645, 12 vCPUs, 31 GiB RAM, kernel `7.0.0-42-generic`, ext4 |
 | Build | `47f98ef`, release, `dirty: false` |
 | Workload | 4,096 frames of 256 bytes per run, fresh store per burst size, 5 rounds ABBA |
 
-|| Frames per burst | Frames/s (median) | ns per frame | Median run | Min–max | Syncs per run | `fdatasync` median / p95 |
+| Frames per burst | Frames/s (median) | ns per frame | Median run | Min–max | Syncs per run | `fdatasync` median / p95 |
 |---|---:|---:|---:|---:|---:|---:|
-|| 1 | 1,220 | 819,435 | 3,356 ms | 3,185–3,425 ms | 4,096 | 745 / 1,343 µs |
-|| 8 | 9,438 | 105,960 | 434 ms | 377–476 ms | 512 | 779 / 1,307 µs |
-|| 64 (the session's cadence) | 62,673 | 15,955 | 65.4 ms | 53.5–72.0 ms | 64 | 878 / 1,488 µs |
-|| 256 | 174,763 | 5,722 | 23.4 ms | 18.0–29.4 ms | 16 | 1,087 / 1,628 µs |
+| 1 | 1,220 | 819,435 | 3,356 ms | 3,185–3,425 ms | 4,096 | 745 / 1,343 µs |
+| 8 | 9,438 | 105,960 | 434 ms | 377–476 ms | 512 | 779 / 1,307 µs |
+| 64 (the session's cadence) | 62,673 | 15,955 | 65.4 ms | 53.5–72.0 ms | 64 | 878 / 1,488 µs |
+| 256 | 174,763 | 5,722 | 23.4 ms | 18.0–29.4 ms | 16 | 1,087 / 1,628 µs |
 
 Interpretation, limited to this host:
 
@@ -217,7 +217,7 @@ What it measures and what it does not: the Sentinel side of the path (the commit
 
 Record `sentinel-bench/checks-lane/1`: `rounds`, `runs`, `checks_per_run`, `github_delay_ms`, `lane_idle_ms`, `order`, `p95_is_max` (true below 20 pooled runs) and `results[]`, one per burst size with `burst_runs`, `runs_per_round`, `cold_first_run_ns` (one per round), and `enqueue_to_first_check_ns`, `enqueue_to_all_checks_ns` and `enqueue_write_ns`, each `{count, min, median, p95, max}` over every run of every round.
 
-Record: [`bench/checks-lane.jsonl`](../bench/checks-lane.jsonl), captured 2026-12-07 on quiet `reference-host` at commit `47f98ef`. With one run per burst, enqueue → first check was **42.1 ms median / 56.1 ms p95** and enqueue → all checks **84.2 / 98.1 ms**; with eight runs per burst the medians were **294.9 ms** and **384.2 ms** (p95s 627.9 and 669.7 ms). The enqueue write itself cost 823 µs median at burst 1 and 509 µs at burst 8; cold first runs cost about 90 ms per round. The endpoint is loopback and immediate, so these are Sentinel-side costs only.
+Record: [`bench/checks-lane.jsonl`](../bench/checks-lane.jsonl), captured 2026-12-07 on quiet `reference-host` at commit `47f98ef` with uncommitted changes to tracked files (`dirty: true`), so the exact build cannot be reproduced. With one run per burst, enqueue → first check was **42.1 ms median / 56.1 ms p95** and enqueue → all checks **84.2 / 98.1 ms**; with eight runs per burst the medians were **294.9 ms** and **384.2 ms** (p95s 627.9 and 669.7 ms). The enqueue write itself cost 823 µs median at burst 1 and 509 µs at burst 8; cold first runs cost about 90 ms per round. The endpoint is loopback and immediate, so these are Sentinel-side costs only.
 
 ## S3 hashing and signing
 
@@ -225,7 +225,7 @@ Record: [`bench/checks-lane.jsonl`](../bench/checks-lane.jsonl), captured 2026-1
 
 Record `sentinel-bench/s3-hash/1`: `rounds`, `sample_mib`, `order`, `results[]` (`bytes`, `case`, `ns_per_call` one per round, `median_ns_per_call`, `min_ns_per_call`, `max_ns_per_call`, `mib_per_s_median`) and `sign {iterations_per_round, ns_per_call, median_ns_per_call, min_ns_per_call, max_ns_per_call}`. The figures are CPU and memory bandwidth of the host named in the stamp; they are not comparable across hosts.
 
-Record: [`bench/s3-hash.jsonl`](../bench/s3-hash.jsonl), captured 2026-12-07 on quiet `reference-host` at commit `47f98ef`. For a 16 MiB payload, SHA-256 ran at 1,481 MiB/s (10.80 ms), MD5 at 533 MiB/s (29.99 ms), the one-walk pair at 394 MiB/s (40.64 ms) and the two-pass alternative at 387 MiB/s (41.34 ms); signing one PutObject header set cost 2.44 µs median. At 4 KiB the one-walk and two-pass forms are noise-level equals (10.2 µs and 10.1 µs), while at large payloads the one-walk form is ahead but memory-bandwidth-bound.
+Record: [`bench/s3-hash.jsonl`](../bench/s3-hash.jsonl), captured 2026-12-07 on quiet `reference-host` at commit `47f98ef` with uncommitted changes to tracked files (`dirty: true`), so the exact build cannot be reproduced. For a 16 MiB payload, SHA-256 ran at 1,481 MiB/s (10.80 ms), MD5 at 533 MiB/s (29.99 ms), the one-walk pair at 394 MiB/s (40.64 ms) and the two-pass alternative at 387 MiB/s (41.34 ms); signing one PutObject header set cost 2.44 µs median. At 4 KiB the one-walk and two-pass forms are noise-level equals (10.2 µs and 10.1 µs), while at large payloads the one-walk form is ahead but memory-bandwidth-bound.
 
 ## S3 delete batching
 
@@ -237,7 +237,7 @@ Record: [`bench/s3-hash.jsonl`](../bench/s3-hash.jsonl), captured 2026-12-07 on 
 
 Record `sentinel-bench/backup-rehash/1`: `object_bytes`, `rounds`, `order`, `cache` (always `warm-unless-dataset-exceeds-memory`: the bench does not drop the page cache, so a figure for a dataset smaller than memory is a warm-read figure; the cold-disk figure needs a dataset larger than memory) and `results[]` with `objects`, `dataset_bytes`, `verify_ns` and `floor_ns` (one per round), `median_verify_ns`, `min_verify_ns`, `max_verify_ns`, `median_floor_ns`, `median_verify_ns_per_object`, `median_overhead_ns` and `verify_mib_per_s_median`. The R04 drill's one-off verify figure (`bench/r04-backup-drill.jsonl`) is a different dataset and is not a series with this.
 
-Record: [`bench/backup-rehash.jsonl`](../bench/backup-rehash.jsonl), captured 2026-12-07 on quiet `reference-host` at commit `47f98ef`. Verifying 100 objects of 1 MiB cost **46.1 ms median** against a 33.2 ms bare-read floor (12.8 ms overhead, 2,171 MiB/s); 1,000 objects cost **268.1 ms** against a 238.8 ms floor (29.3 ms overhead, 3,730 MiB/s). Both datasets fit memory on that host, so these are warm-read figures.
+Record: [`bench/backup-rehash.jsonl`](../bench/backup-rehash.jsonl), captured 2026-12-07 on quiet `reference-host` at commit `47f98ef` with uncommitted changes to tracked files (`dirty: true`), so the exact build cannot be reproduced. Verifying 100 objects of 1 MiB cost **46.1 ms median** against a 33.2 ms bare-read floor (12.8 ms overhead, 2,171 MiB/s); 1,000 objects cost **268.1 ms** against a 238.8 ms floor (29.3 ms overhead, 3,730 MiB/s). Both datasets fit memory on that host, so these are warm-read figures.
 
 ## Digest-first artifact transfer
 
@@ -397,34 +397,34 @@ Record: [`bench/auth-cost.jsonl`](../bench/auth-cost.jsonl), one quiet `referenc
 
 ## Store cost
 
-`crates/sentinel-store/examples/store-cost-bench.rs` measures three maintenance paths on a real `Store` under `--dir`, one fresh store per mode. `reapply` runs `retention::reapply_step` to completion over `--rows` released attempts and as many runner-mode artifacts once per batch size of `--batches` and once unbatched (a batch of the whole table); each batch is a writer transaction, so the longest step is the longest the single writer is held, and the record carries the step count, the total, the longest step and the `EXPLAIN QUERY PLAN` text of the bound and update statements. `checkpoint` times `Store::checkpoint` after `--wal-rows` rows of writes, with no reader and with each count of `--readers` read transactions that began before the writes and stay open; a blocked checkpoint is `partial` after the store's own 200 ms budget, and the record counts both outcomes. `capacity` times `dispatch::free_capacity` for a worker with one live attempt beside each of `--history` released attempts, to show whether the read grows with history. The big tables are built by copying one real attempt row and one real artifact row, whatever the schemas' columns are, so a migration that adds a column does not break the bench. `--max-gib` refuses a combination whose estimated size is above it before anything is written. Record `sentinel-bench/store-cost/1`; run it through `bench/store-cost.sh` (contract `store-cost`).
+`crates/sentinel-store/examples/store-cost-bench.rs` measures three maintenance paths on a real `Store` under `--dir`, one fresh store per mode, and on request (`--modes statements`, not part of the contract) the prepared-statement cache: one job's life with the passes beside it on the writer and the matching reads on a reader, once per cache size in `--caches`, with the distinct statements each connection keeps, their bytes and the time of a cycle without its commits. `reapply` runs `retention::reapply_step` to completion over `--rows` released attempts and as many runner-mode artifacts once per batch size of `--batches` and once unbatched (a batch of the whole table); each batch is a writer transaction, so the longest step is the longest the single writer is held, and the record carries the step count, the total, the longest step and the `EXPLAIN QUERY PLAN` text of the bound and update statements. `checkpoint` times `Store::checkpoint` after `--wal-rows` rows of writes, with no reader and with each count of `--readers` read transactions that began before the writes and stay open; a blocked checkpoint is `partial` after the store's own 200 ms budget, and the record counts both outcomes. `capacity` times `dispatch::free_capacity` for a worker with one live attempt beside each of `--history` released attempts, to show whether the read grows with history. The big tables are built by copying one real attempt row and one real artifact row, whatever the schemas' columns are, so a migration that adds a column does not break the bench. `--max-gib` refuses a combination whose estimated size is above it before anything is written. Record `sentinel-bench/store-cost/1`; run it through `bench/store-cost.sh` (contract `store-cost`).
 
 Record: [`bench/store-cost.jsonl`](../bench/store-cost.jsonl), latest line in 5 rounds, captured 2026-12-07 on quiet `reference-host` at commit `158879c` with start CPU pressure avg60 1.35 % and the shared verification lock held. The older `quiet_start: unverified` line stays in the file as history, not as the baseline.
 
-|| Item | Value |
+| Item | Value |
 |---|---|
 | Host | `reference-host`, AMD EPYC 9645, 12 vCPUs, 31 GiB RAM, kernel `7.0.0-42-generic`, ext4 |
 | Build | `158879c`, release, `dirty: false` |
 | Workload | 100,000 attempts plus 100,000 artifacts, batches 64/512/8192 and unbatched, 2,000 WAL rows, history 1,000/10,000/100,000, seed 1 |
 
-|| `reapply` batch | Steps | Total (median) | Longest step (median) |
+| `reapply` batch | Steps | Total (median) | Longest step (median) |
 |---|---:|---:|---:|
-|| 64 | 3,126 | 5,377 ms | 14.6 ms |
-|| 512 | 392 | 1,763 ms | 25.0 ms |
-|| 8,192 | 26 | 1,110 ms | 97.9 ms |
-|| unbatched | 4 | 864 ms | 631.2 ms |
+| 64 | 3,126 | 5,377 ms | 14.6 ms |
+| 512 | 392 | 1,763 ms | 25.0 ms |
+| 8,192 | 26 | 1,110 ms | 97.9 ms |
+| unbatched | 4 | 864 ms | 631.2 ms |
 
-|| `checkpoint` | Complete | Partial | Median |
+| `checkpoint` | Complete | Partial | Median |
 |---|---:|---:|---:|
-|| no open reader | 5 | 0 | 11.9 ms |
-|| 1 reader holding a snapshot | 0 | 5 | 201.6 ms (the budget) |
-|| 4 readers holding snapshots | 0 | 5 | 201.6 ms (the budget) |
+| no open reader | 5 | 0 | 11.9 ms |
+| 1 reader holding a snapshot | 0 | 5 | 201.6 ms (the budget) |
+| 4 readers holding snapshots | 0 | 5 | 201.6 ms (the budget) |
 
-|| `capacity`, released attempts on the host | Median | p95 | Samples |
+| `capacity`, released attempts on the host | Median | p95 | Samples |
 |---|---:|---:|---:|
-|| 1,000 | 4.9 µs | 7.7 µs | 10,000 |
-|| 10,000 | 6.7 µs | 7.5 µs | 10,000 |
-|| 100,000 | 6.7 µs | 10.0 µs | 10,000 |
+| 1,000 | 4.9 µs | 7.7 µs | 10,000 |
+| 10,000 | 6.7 µs | 7.5 µs | 10,000 |
+| 100,000 | 6.7 µs | 10.0 µs | 10,000 |
 
 Interpretation, limited to what was measured:
 
@@ -502,6 +502,8 @@ Item I07 in the tracker admits an optional adapter that lets a compiler or build
 | ripgrep | 20.5 s (20.3–20.9) | 17.7 s (17.5–17.7) | 17.8 s (17.6–18.1) |
 | gson | 190.8 s (184.8–197.8) | 112.2 s (111.2–114.4) | 112.0 s (111.8–112.7) |
 
+The ripgrep small-edit figure is **withdrawn**: its `target` entry was restored newer than the edited source, so Cargo could keep the output of the old one. The cli figure stands (Go compares content), and so does gson's (it keeps no build output).
+
 **What this says about each candidate.** The three pilots' upstream workflows use each tool's own local store — `GOCACHE`, the cargo target directory, the Maven local repository — and the committed pipelines hand those same directories to Sentinel as cache paths ([pilot workloads](pilot-repositories.md#conversion-contract)); none of them uses a remote-cache protocol at all. So the candidates below are proposals against a workload that has not shown a need for one.
 
 - **`GOCACHEPROG`.** Structurally the best-fitting candidate: it is a local program protocol on the tool's own standard streams, so it needs no endpoint reachable from the sandbox. Against the record above it loses on both counted branches. On a local hit it replaces a 1.26 s restore of 19,908 files with one program round trip per object lookup, for the thousands of objects a `go test -race ./...` of this lane resolves. On a cold worker it would fetch the same objects over the link that the generation bundle already carries, one at a time, so it can only be slower than the one bundled transfer whose bytes are the entry's own 1.50 GB.
@@ -519,12 +521,12 @@ Both mechanisms the item pairs with the adapters are measurably working, so the 
 - **The restore is a byte copy on every recorded hit.** `reflink` is `false` throughout, so each hit copies 1.4–1.9 GB (ripgrep's 1,438.0 MB in 831 files at 1.9 GB/s, cli's 1.50 GB in 19,908 files at 1.2 GB/s). A reflink filesystem would make those restores near-free, which is the [I13 candidate](#advanced-io-allocator-snapshot-and-boot-candidates-profiled-not-taken) already declined on the ground that no host here offers one; it is a storage-backend question, not a protocol one.
 - **The pilots' compiler namespaces are already at the scale where hydration is bounded by its budget, not by the link.** [Remote hydration](cache.md#remote-hydration) spends at most `min(5 s, job timeout / 4)` (`remote::BUDGET_MAX`). The only hydration figure in the tree is 256 MiB in 367 and 430 ms medians on the staging-write path, and 792 and 1,229 ms including the write-back ([`bench/b04-transfer-copies.jsonl`](../bench/b04-transfer-copies.jsonl), a WSL2 development machine over loopback). Scaling those rates — an extrapolation, not a measurement — 1.50 GB would take 2.2–2.5 s without the write-back and 4.6–7.2 s with it, so a cold worker's first attempt on the cli lane's `gocache` entry is at or past the budget. That is a fact about the budget and the entry size, and it is the one open question this profile found; no adapter answers it, because the same bytes have to cross the link either way.
 
-**The pilots do attempt hydrations, and no committed record says what they spent.** Of the 21 cold cache entries in these records, 12 answer `absent` and 9 answer `unavailable`. An entry with no local generation answers `absent`; the other path to `unavailable` there is a [remote hydration](cache.md#remote-hydration) that did not complete — `Hydro::Refused` and a transfer past its deadline both answer it (`remote.rs`'s `TRANSFER_MISS`) — so the pilots do reach for the controller's store, and nine recorded attempts did not finish. What each cost is absent because the field did not exist when they ran: attempt summary format 7 appends `remote_ns`, `remote_bytes` and `remote_from` to the cache record ([compatibility](compatibility.md)), and the records above are format 6 or earlier and are not back-filled. So branch 2 of the criteria is answerable from here on — the pilot harness stores the cache array verbatim, so one re-run of a lane reports what every transfer of that run spent — and it is unanswered in every number on this page. The hit and cross-worker miss rates are the other half, and they still need the B05 cache-usefulness matrix: scripts, fixtures and tests exist, and rebuild costs are committed, but **no cache-cell record is committed**.
+**The pilots do attempt hydrations, and no committed record says what they spent.** Of the 21 cold cache entries in these records, 12 answer `absent` and 9 answer `unavailable`. An entry with no local generation answers `absent`; the other path to `unavailable` there is a [remote hydration](cache.md#remote-hydration) that did not complete — `Hydro::Refused` and a transfer past its deadline both answer it (`remote.rs`'s `TRANSFER_MISS`) — so the pilots do reach for the controller's store, and nine recorded attempts did not finish. What each cost is absent because the field did not exist when they ran: attempt summary format 7 appends `remote_ns`, `remote_bytes` and `remote_from` to the cache record ([compatibility](compatibility.md)), and the records above are format 6 or earlier and are not back-filled. So branch 2 of the criteria is answerable from here on — the pilot harness stores the cache array verbatim, so one re-run of a lane reports what every transfer of that run spent — and it is unanswered in every number on this page. The hit and cross-worker miss rates are the other half, and the committed B05 cells ([`bench/b05-real.jsonl`](../bench/b05-real.jsonl)) do not answer them: they time restores and publications on one host and hold no hydration.
 
 ### What this profile could not establish
 
 - **A cold-worker hydration at pilot scale.** No record hydrates a 1.4–1.5 GB entry over any link, loopback or real, so the extrapolation above is arithmetic on a 256 MiB synthetic payload.
-- **Cache-usefulness rates.** No B05 cache-cell record is committed, so nothing here says how often a pilot job lands on a worker without the generation it needs — the frequency that decides whether branch 2 of the criteria is ever taken.
+- **Cache-usefulness rates.** The B05 cells say what a hit costs, not how often one happens, so nothing here says how often a pilot job lands on a worker without the generation it needs — the frequency that decides whether branch 2 of the criteria is ever taken.
 - **A protocol the pilots' tools would actually call.** None of the three upstream workflows uses a remote-cache protocol; the evidence that one would be used is absent rather than negative.
 - **A hydration's cost in the records already committed.** Attempt summary format 7 carries it now, but the committed pilot records predate the field and are not back-filled, so their nine aborted transfers are known only to have happened. Measuring them needs a re-run of a lane against a worker and controller at this release, which this box cannot do: the lanes need egress, the pilots' mirrors and the reference host.
 - **A reflink host,** and this machine's own figures: the tables are recomputed from `kvm-host` records, and nothing was measured on the host that wrote this section.
@@ -541,7 +543,7 @@ Some measurements are `#[ignore]`d tests that print their own report: the 10k-jo
 
 ## B05 matrix and its smoke profile
 
-`bench/b05-cache.sh` runs the B05 cache-usefulness matrix and `bench/b05-workloads.sh` the real-toolchain workloads (see [cache](cache.md)). The rebuild half is committed at [`bench/b05-rebuild.jsonl`](../bench/b05-rebuild.jsonl): 51 timed records and 10 tree records on quiet `reference-host` at commit `6483fba` (clean), seed `1796646719544074440-2614720`, three shuffled repetitions of each language. Median cold/downloads-only/warm job times are Go 21.58/15.23/0.25 s, Rust 23.68/22.17/0.21 s, JavaScript 4.65/3.15/1.45 s, Python 19.39/17.18/0.73 s, Java 15.81/4.78/4.05 s, and the custom 1 GiB tree 16.84 s cold against 0.01 s warm (custom has no separate dependency state). These are rebuild costs for the costly-hit comparison, not cache-cell measurements. Both scripts stamp every record with `bench/stamp.sh`, take the shared lock, shuffle the order of their cells from `SHUF_SEED` (recorded as `shuffle_seed`, with the cell's `position` and `pass`; `PASSES` repeats the matrix), and count a failed cell: the matrix exits 1 and names the failed shapes instead of ending on the cleanup command's status. The **smoke profile** (`--profile smoke`) runs the same cells at tiny sizes, in a scratch tree, with no lock and no quiet host (it exits 75 when the host is busy), refuses an `OUT` inside `bench/`, leaves out `reflink-up` and `reflink-down`, and marks every record `"smoke": true`. `B05_DATA` moves the workload data directory and `B05_TOOLS` names a directory of toolchain stand-ins whose `bin/` is put first on `PATH`; `bench/fake/b05/` holds stubs for `go`, `cargo`, `rustc`, `node`, `npm`, `npx`, `mvn`, `java` and `pip` that log their calls, create the directories a real run would, and fail the way a real one does offline with an empty cache. `bench/test_b05_matrix.py` runs the matrix and the workloads end to end against them and asserts the cells and languages that ran, the shuffle seed and positions, the smoke marking, that the offline step really is offline, that a failing cell and a failing toolchain turn the run red (`FAKE_FAIL`, `FAKE_FAIL_SHAPE`), and that nothing is left behind. The stand-ins prove the harness, never a result; real B05 numbers need real toolchains and a quiet host.
+`bench/b05-cache.sh` runs the B05 cache-usefulness matrix and `bench/b05-workloads.sh` the real-toolchain workloads (see [cache](cache.md)). The rebuild half is committed at [`bench/b05-rebuild.jsonl`](../bench/b05-rebuild.jsonl): 51 timed records and 10 tree records on `reference-host` at commit `6483fba` (clean), which was not quiet (36 of the 51 started at a CPU pressure avg60 above 4), seed `1796646719544074440-2614720`, three shuffled repetitions of each language. Median cold/downloads-only/warm job times are Go 21.58/15.23/0.25 s, Rust 23.68/22.17/0.21 s, JavaScript 4.65/3.15/1.45 s, Python 19.39/17.18/0.73 s, Java 15.81/4.78/4.05 s, and the custom 628 MB tree 16.84 s cold against 0.01 s warm (custom has no separate dependency state). These are rebuild costs for the [costly-hit comparison](cache.md#measured-usefulness), not cache-cell measurements. Both scripts stamp every record with `bench/stamp.sh`, take the shared lock, shuffle the order of their cells from `SHUF_SEED` (recorded as `shuffle_seed`, with the cell's `position` and `pass`; `PASSES` repeats the matrix), and count a failed cell: the matrix exits 1 and names the failed shapes instead of ending on the cleanup command's status. The **smoke profile** (`--profile smoke`) runs the same cells at tiny sizes, in a scratch tree, with no lock and no quiet host (it exits 75 when the host is busy), refuses an `OUT` inside `bench/`, leaves out `reflink-up` and `reflink-down`, and marks every record `"smoke": true`. `B05_DATA` moves the workload data directory and `B05_TOOLS` names a directory of toolchain stand-ins whose `bin/` is put first on `PATH`; `bench/fake/b05/` holds stubs for `go`, `cargo`, `rustc`, `node`, `npm`, `npx`, `mvn`, `java` and `pip` that log their calls, create the directories a real run would, and fail the way a real one does offline with an empty cache. `bench/test_b05_matrix.py` runs the matrix and the workloads end to end against them and asserts the cells and languages that ran, the shuffle seed and positions, the smoke marking, that the offline step really is offline, that a failing cell and a failing toolchain turn the run red (`FAKE_FAIL`, `FAKE_FAIL_SHAPE`), and that nothing is left behind. The stand-ins prove the harness, never a result; real B05 numbers need real toolchains and a quiet host.
 
 ## B09 rehearsal
 

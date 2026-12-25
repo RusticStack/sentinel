@@ -30,11 +30,11 @@ podman info --debug
 podman unshare cat /proc/self/uid_map /proc/self/gid_map
 ```
 
-The executor's own tests (`crates/sentinel-worker/tests/podman.rs`, `tests/end_to_end.rs`) run real containers and therefore only as such an account: build them as usual, then run the binaries with `SENTINEL_PODMAN_TESTS=1` from a login shell of the worker account (for example `sudo -iu benchmark env SENTINEL_PODMAN_TESTS=1 <target>/debug/deps/podman-<hash>`); without the variable they print `skipped` and pass nothing. The same holds for every other test file that reads the variable (`grep -rl SENTINEL_PODMAN_TESTS crates`) and for the executor's unit test `executor::tests::a_panicking_attempt_is_torn_down_and_reported` (run the lib's test binary with that filter). `tests/prefetch.rs` also needs the registry: it pulls `hello-world` and `python:3.12-slim` from Docker Hub by digest and removes only those two images, so it can share the account's store with the other suites. The checkout tests need only `git`. The live-controller support (`crates/sentinel-worker/tests/support/live.rs`) force-removes every container carrying its worker's label when it is dropped: a failing test can end while its attempts' threads still run and the process can exit before they tear their containers down, and no later worker start reconciles a test's one-off worker id, so without that cleanup failed runs leave containers behind.
+The executor's own tests (`crates/sentinel-worker/tests/podman.rs`, `tests/end_to_end.rs`) run real containers and therefore only as such an account: they are `#[ignore]`d with the reason, so an ordinary run reports them as skipped and never as passed. Build them as usual, then ask for them with `SENTINEL_PODMAN_TESTS=1` from a login shell of the worker account (for example `sudo -iu benchmark env SENTINEL_PODMAN_TESTS=1 <target>/debug/deps/podman-<hash> --include-ignored`, or `cargo nextest run --run-ignored all`); asked for without the variable, they fail. The same holds for every other test file that reads the variable (`grep -rl SENTINEL_PODMAN_TESTS crates`) and for the executor's unit test `executor::tests::a_panicking_attempt_is_torn_down_and_reported` (run the lib's test binary with that filter). `tests/prefetch.rs` also needs the registry: it pulls `hello-world` and `python:3.12-slim` from Docker Hub by digest and removes only those two images, so it can share the account's store with the other suites. The checkout tests need only `git`. The live-controller support (`crates/sentinel-worker/tests/support/live.rs`) force-removes every container carrying its worker's label when it is dropped: a failing test can end while its attempts' threads still run and the process can exit before they tear their containers down, and no later worker start reconciles a test's one-off worker id, so without that cleanup failed runs leave containers behind.
 
-On a KVM verification host the same job suites (`end_to_end`, `slice`, `k09`, `secret_isolation`) run under Firecracker microVMs when `SENTINEL_MICROVM_TESTS=1` is set together with `SENTINEL_FIRECRACKER`, `SENTINEL_GUEST_KERNEL` and `SENTINEL_GUEST_AGENT` (the account still needs rootless Podman, which pulls the image the guest root file system is built from); run each binary once per executor ([executor](executor.md#microvms)). Run them on the verification host as the worker account with `nice -n 19 ionice -c3` and a bounded `taskset` under `flock -o /tmp/sentinel-verify.lock` (`-o` keeps a leaked Firecracker from holding the lock), with `CARGO_TARGET_DIR` and `TMPDIR` on the host's scratch and `XDG_RUNTIME_DIR`/`DBUS_SESSION_BUS_ADDRESS` of the account's user session set (`systemd-run --user` scopes need them); build the agent with `cargo build --release -p sentinel-agent --target x86_64-unknown-linux-musl` and point `SENTINEL_GUEST_AGENT` at it.
+On a KVM verification host the same job suites (`end_to_end`, `slice`, `k09`, `secret_isolation`) run under Firecracker microVMs when `SENTINEL_MICROVM_TESTS=1` is set together with `SENTINEL_FIRECRACKER`, `SENTINEL_GUEST_KERNEL` and `SENTINEL_GUEST_AGENT` (the account still needs rootless Podman, which pulls the image the guest root file system is built from); run each binary once per executor, with `--include-ignored` ([executor](executor.md#microvms)). Run them on the verification host as the worker account with `nice -n 19 ionice -c3` and a bounded `taskset` under `flock -o /tmp/sentinel-verify.lock` (`-o` keeps a leaked Firecracker from holding the lock), with `CARGO_TARGET_DIR` and `TMPDIR` on the host's scratch and `XDG_RUNTIME_DIR`/`DBUS_SESSION_BUS_ADDRESS` of the account's user session set (`systemd-run --user` scopes need them); build the agent with `cargo build --release -p sentinel-agent --target x86_64-unknown-linux-musl` and point `SENTINEL_GUEST_AGENT` at it.
 
-The log path's crash-consistency checks (`tests/crash_consistency.rs`, [logs](logs.md#bounds)) are opt-in too. `SENTINEL_CRASH_TESTS=1` runs the POSIX-strict crash model; it needs `strace` and nothing else (about a minute in a debug build, with scratch in `/dev/shm`). `SENTINEL_POWER_LOSS_TESTS=1` runs the power cuts on ext4 and XFS; it needs root, the `dm-flakey` target (`modprobe dm-flakey`), `losetup`, `dmsetup`, `mkfs.ext4` and `mkfs.xfs`, and takes a few minutes: `sudo env SENTINEL_POWER_LOSS_TESTS=1 cargo test -p sentinel-worker --test crash_consistency -- power_cut_on_dm_flakey --nocapture`.
+The log path's crash-consistency checks (`tests/crash_consistency.rs`, [logs](logs.md#bounds)) are `#[ignore]`d too. With `--ignored`, `SENTINEL_CRASH_TESTS=1` runs the POSIX-strict crash model; it needs `strace` and nothing else (about a minute in a debug build, with scratch in `/dev/shm`). `SENTINEL_POWER_LOSS_TESTS=1` runs the power cuts on ext4 and XFS; it needs root, the `dm-flakey` target (`modprobe dm-flakey`), `losetup`, `dmsetup`, `mkfs.ext4` and `mkfs.xfs`, and takes a few minutes: `sudo env SENTINEL_POWER_LOSS_TESTS=1 cargo test -p sentinel-worker --test crash_consistency -- --ignored power_cut_on_dm_flakey --nocapture`.
 
 The benchmark runner records runtime/kernel/filesystem/cgroup details automatically; see [Benchmarking](benchmarking.md) for the baseline. Podman is a worker execution prerequisite, not a dependency for the controller lifecycle or portable CLI.
 
@@ -104,36 +104,25 @@ Release output is `target/release/sentinel` (`sentinel.exe` on Windows). CLI and
 
 ## What CI proves
 
-`.github/workflows/ci.yml` runs on every pull request and on every push to a branch that is not `main`,
-on `ubuntu-latest`: `cargo fmt --all -- --check`, `cargo clippy --locked --workspace --all-targets -- -D
-warnings`, the workspace test suite with cargo-nextest, and the Linux roles' all-feature lint, all-feature
-suite, release build and a start of the built binary, and the [dependency gate](releasing.md#dependency-and-license-inventory)
-(`scripts/release/check-inventory.sh` and `cargo deny check advisories`). The cargo registry and target directory are cached
-per job and every cargo command is `--locked`; the toolchain is `rust-toolchain.toml`'s, which rustup
-installs on the first call. There is no Windows leg: the crate cross-compiles for
-`x86_64-pc-windows-msvc`, but no Windows host runs it yet ([backlog](backlog.md) N01), so a leg here would
-be red by default and prove nothing.
+`.github/workflows/ci.yml` runs on every pull request and on every push to `main`, as three jobs:
 
-**CI is a smoke, not the gate.** [Where tests run](../CLAUDE.md#where-tests-run) makes `kvm-host` and
-`reference-host` authoritative, and four tests depend on the host rather than on the tree, so both CI
-suites exclude them by name (`-E "not test(…) and …"` in the workflow):
-
-| Test | Why it needs a host |
+| Job | What it runs |
 |---|---|
-| `sentinel-worker` `attempt::secret_provisioning::a_canary_binds_runs_redacts_and_is_cleaned_up_without_a_sandbox` | scans a staged secret tree for a canary; the file contents after the wrapper runs differ on a GitHub runner from a verification host (fails there, passes here) |
-| `sentinel-api` `history::the_history_routes_answer_within_200_ms_p95_on_ten_thousand_runs` | a latency budget; a shared two-core runner beside three thousand other tests cannot meet 200 ms p95, and the number would be a claim about the runner, not the code |
-| `sentinel-api` `storage_drills::an_override_changes_what_the_next_check_enforces_and_the_next_pass_removes_without_a_restart` | waits for a maintenance tick inside a wall-clock window |
-| `sentinel-api` `storage_drills::a_tenant_at_its_hard_threshold_stops_admitting_work_and_the_reason_is_where_an_operator_reads_it` | the same maintenance-tick window |
+| `checks` | `cargo fmt`, clippy with all features and with the default ones, the [dependency gate](releasing.md#dependency-and-license-inventory) (`scripts/release/check-inventory.sh` and `cargo deny check advisories`), `scripts/check-doc-links.sh`, shellcheck, the release manifest verifier's own test and the benchmark harnesses' Python tests |
+| `Linux tests` | the workspace suite once, with every role compiled in, under nextest's `ci` profile; then the release build and a start of the built binary |
+| `Node` | `pnpm -C web` `typecheck`, `test:unit`, `build` and `budget`, and the Go tests in `web/internal` |
 
-Every one of them passes in this repository's own container and is part of `cargo test-linux` on the
-verification hosts; the list is here so a green CI never stands in for that run, and so a failure that
-joins the list is a decision with a reason rather than a quiet skip.
+A newer push to a pull request cancels its older run; a run on `main` always finishes. Actions are pinned by
+commit, tools by version, the toolchain by `rust-toolchain.toml`, and every cargo command is `--locked`.
+[Dependabot](../.github/dependabot.yml) proposes updates weekly. There is no Windows leg: no Windows host runs the
+`x86_64-pc-windows-msvc` build yet ([backlog](backlog.md) N01), so a leg here would prove nothing.
 
-Both suites run with `--retries 2`. Several tests are timing-sensitive by design — a TOTP window, a
-maintenance tick, a lease deadline — and a two-core runner beside three thousand concurrent tests moves
-those windows in ways a verification host does not. A retry that passes is still reported as retried in
-nextest's summary, so a test that needs the retry repeatedly shows up as a flake to fix rather than
-silently succeeding; nothing here weakens an assertion.
+**CI does not replace the verification hosts.** The suites that need rootless Podman, KVM, a browser, root or a
+live service are `#[ignore]`d with the prerequisite as the reason, and nextest counts them as skipped; [where tests
+run](../CLAUDE.md#where-tests-run) says which host runs them. The `ci` profile in `.config/nextest.toml` leaves out one
+more, `the_history_routes_answer_within_200_ms_p95_on_ten_thousand_runs`: a latency budget measured on a shared runner
+says nothing about the code. Nothing is retried, so a test that depends on timing fails instead of passing on a second
+try.
 
 ## Local two-process workflow
 

@@ -34,6 +34,7 @@ export const BULK_BYTES = 256 << 20;
 export interface World {
   me: Me;
   signedIn: boolean;
+  csrf: string;
   tenants: Tenant[];
   repositories: Record<string, { id: string; name: string }[]>;
   listed: (RunSummary & { repo: string })[];
@@ -272,6 +273,7 @@ export function world(now = Date.now()): World {
       mfa: false,
     },
     signedIn: true,
+    csrf: "fake-csrf",
     tenants: [
       { slug: "acme", role: "operator", kind: "organization", membership: "app" },
       { slug: "dana", role: "admin", kind: "personal", membership: "app" },

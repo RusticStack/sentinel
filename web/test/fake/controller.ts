@@ -8,7 +8,6 @@ import { type World, world } from "./data.ts";
 import { GrowingLog, page, search } from "./log.ts";
 
 const SESSION = "__Host-sentinel_session";
-const CSRF = "fake-csrf";
 const OUTCOMES = ["passed", "failed", "infra_failed", "timed_out", "canceled", "skipped"];
 
 interface Break {
@@ -62,15 +61,15 @@ export function fakeController(): Fake {
       const { username, password } = (await body(request)) as { username: string; password: string };
       if (username !== "dana" || password !== "correct horse") return refuse(401, "unauthenticated", "sign-in refused");
       state.signedIn = true;
-      return send(200, { user: "usr_1", csrf: CSRF }, { "set-cookie": `${SESSION}=fake; Secure; HttpOnly; SameSite=Strict; Path=/` });
+      return send(200, { user: "usr_1", csrf: state.csrf }, { "set-cookie": `${SESSION}=fake; Secure; HttpOnly; SameSite=Strict; Path=/` });
     }
     if (!state.signedIn || !request.headers.cookie?.includes(`${SESSION}=fake`)) return refuse(401, "unauthenticated", "sign in first");
-    if (request.method === "POST" && request.headers["x-sentinel-csrf"] !== CSRF) return refuse(403, "forbidden", "missing or stale CSRF token");
+    if (request.method === "POST" && request.headers["x-sentinel-csrf"] !== state.csrf) return refuse(403, "forbidden", "missing or wrong CSRF header");
     if (path === "/api/v1/logout") {
       state.signedIn = false;
       return send(200, { ok: true });
     }
-    if (path === "/api/v1/me") return send(200, state.me);
+    if (path === "/api/v1/me") return send(200, { ...state.me, csrf: state.csrf });
     if (path === "/api/v1/tenants") return send(200, { tenants: state.tenants, super_admin: false });
 
     const [, , , kind, id = "", rest = "", name = "", last = ""] = path.split("/").map(decodeURIComponent);
@@ -88,7 +87,12 @@ export function fakeController(): Fake {
     const repos = state.repositories[slug];
     if (!repos) return refuse(404, "not_found", "not found");
     if (what === "objects") return void response.writeHead(200, { "content-disposition": "attachment" }).end("object bytes");
-    if (!name) return send(200, { repos });
+    if (!name) {
+      const from = query.has("after") ? repos.findIndex((repo) => repo.id === query.get("after")) + 1 : 0;
+      // Two to a page, so that every list here takes more than one.
+      const page = repos.slice(from, from + 2);
+      return send(200, { repos: page, next: page.length === 2 ? page[1]!.id : null });
+    }
     if (last !== "runs" || !repos.some((repo) => repo.name === name)) return refuse(404, "not_found", "not found");
     const [ref, pr, sha] = [query.get("ref"), query.get("pr"), query.get("sha")];
     let runs = state.listed.filter(
@@ -197,7 +201,7 @@ export function fakeController(): Fake {
       wake();
     } else if (what === "break") breaks.push({ times: 1, status: 500, ...input });
     else if (what === "mend") breaks = [];
-    else if (what === "session") state.signedIn = input.signedIn;
+    else if (what === "session") Object.assign(state, input);
     else if (what === "seen") return send(200, seen);
     else if (what === "empty") {
       state.listed = [];

@@ -33,6 +33,9 @@ func (c *controller) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	c.mu.Lock()
 	c.requests = append(c.requests, r)
 	body, ok := c.answers[r.URL.Path]
+	if after := r.URL.Query().Get("after"); after != "" {
+		body, ok = c.answers[r.URL.Path+"?after="+after]
+	}
 	status := c.broken[r.URL.Path]
 	c.mu.Unlock()
 	switch {
@@ -229,6 +232,26 @@ func TestFeedMergesRepositoriesAndNamesTheUnreadable(t *testing.T) {
 	equal(t, "repository", dig(t, body, "runs", 1, "repository"), "web")
 	equal(t, "failed organization", dig(t, body, "failed", 0, "tenant"), "gone")
 	equal(t, "failed repository", dig(t, body, "failed", 1, "repository"), "bad")
+}
+
+func TestRepositoriesAreReadPageByPage(t *testing.T) {
+	c := aRun()
+	path := "/api/v1/tenants/acme/repos"
+	c.answers[path] = `{"repos":[{"id":"repo_0","name":"x"}],"next":"repo_0"}`
+	c.answers[path+"?after=repo_0"] = `{"repos":[{"id":"repo_1","name":"app"}],"next":"repo_1"}`
+	_, body, _ := ask(t, serve(t, c, "").URL+"/run/"+runName, nil)
+	equal(t, "found on the second page", dig(t, body, "origin", "value", "repository"), "app")
+
+	// The feed needs them all, and says so when a later page fails.
+	c.answers["/api/v1/tenants"] = `{"tenants":[{"slug":"acme"}]}`
+	_, body, _ = ask(t, serve(t, c, "").URL+"/feed", nil)
+	equal(t, "repositories", len(body["repositories"].([]any)), 2)
+	equal(t, "failed", dig(t, body, "failed", 0, "tenant"), "acme")
+
+	c.answers[path] = `{"repos":[],"next":"again"}`
+	c.answers[path+"?after=again"] = `{"repos":[],"next":"again"}`
+	_, body, _ = ask(t, serve(t, c, "").URL+"/run/"+runName, nil)
+	equal(t, "a list without end", dig(t, body, "origin", "error", "code"), "too_large")
 }
 
 func TestFeedIsBounded(t *testing.T) {

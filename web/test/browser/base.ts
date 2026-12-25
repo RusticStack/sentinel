@@ -23,7 +23,6 @@ export const test = base.extend<Fixtures>({
       await fake("reset");
       if (signedIn) {
         await context.addCookies([{ name: "__Host-sentinel_session", value: "fake", url: baseURL!.replace("http:", "https:"), secure: true, httpOnly: true, sameSite: "Strict" }]);
-        await context.addInitScript(() => localStorage.setItem("sentinel-csrf", "fake-csrf"));
       }
       await use(fake);
     },

@@ -26,7 +26,9 @@ pub struct Outcome {
 
 fn map(error: sentinel_git::Error) -> Error {
     match error {
-        sentinel_git::Error::Preparation(what) => Error::Preparation(what),
+        sentinel_git::Error::Preparation(what) | sentinel_git::Error::Remote { what, .. } => {
+            Error::Preparation(what)
+        }
         sentinel_git::Error::Mirror(what) => Error::Preparation(format!("git mirror: {what}")),
         sentinel_git::Error::Missing => Error::Preparation("revision is not present".into()),
         sentinel_git::Error::Merge => {
@@ -46,13 +48,13 @@ fn map(error: sentinel_git::Error) -> Error {
 /// Caps `timeout` by the access's remaining monotonic validity and refuses an expired one, before anything
 /// reads the credential or opens a connection. `None` is an access with no monotonic bound (the controller's
 /// wall-clock check in `sentinel-git` still applies).
-fn bounded(valid_until: Option<Instant>, timeout: Duration) -> Result<Duration> {
+fn bounded(valid_until: Option<Instant>, timeout: Duration) -> sentinel_git::Result<Duration> {
     let Some(until) = valid_until else {
         return Ok(timeout);
     };
     let left = until.saturating_duration_since(Instant::now());
     if left.is_zero() {
-        return Err(Error::Preparation(EXPIRED.into()));
+        return Err(sentinel_git::Error::Preparation(EXPIRED.into()));
     }
     Ok(timeout.min(left))
 }
@@ -86,7 +88,7 @@ pub fn checkout_authorized(
     valid_until: Option<Instant>,
     timeout: Duration,
 ) -> Result<Checkout> {
-    let timeout = bounded(valid_until, timeout)?;
+    let timeout = bounded(valid_until, timeout).map_err(map)?;
     sentinel_git::checkout_authorized(workspace, source, access, timeout).map_err(map)
 }
 
@@ -102,15 +104,42 @@ pub fn checkout_mirrored(
     lease: &str,
     timeout: Duration,
 ) -> Result<Outcome> {
+    fetched(
+        workspace,
+        mirrors,
+        repo,
+        source,
+        access,
+        valid_until,
+        history,
+        lease,
+        timeout,
+    )
+    .map_err(map)
+}
+
+/// Through the mirror when there is one that can answer this checkout, directly otherwise.
+#[allow(clippy::too_many_arguments)]
+fn fetched(
+    workspace: &Path,
+    mirrors: Option<&Mirrors>,
+    repo: &RepoId,
+    source: &PinnedSource,
+    access: Option<&Access>,
+    valid_until: Option<Instant>,
+    history: History,
+    lease: &str,
+    timeout: Duration,
+) -> sentinel_git::Result<Outcome> {
     // Only a bound repository has a mirror, and only a checkout that asks for nothing but its commit uses
     // it: a deeper one would get whatever history the mirror happens to hold.
     match (mirrors, access, history) {
-        (Some(mirrors), Some(access), History::Shallow) => through_mirror(
+        (Some(mirrors), Some(_), History::Shallow) => mirror_or_direct(
             workspace,
             mirrors,
             repo,
             source,
-            Some(access),
+            access,
             valid_until,
             lease,
             timeout,
@@ -137,6 +166,30 @@ pub fn through_mirror(
     lease: &str,
     timeout: Duration,
 ) -> Result<Outcome> {
+    mirror_or_direct(
+        workspace,
+        mirrors,
+        repo,
+        source,
+        access,
+        valid_until,
+        lease,
+        timeout,
+    )
+    .map_err(map)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn mirror_or_direct(
+    workspace: &Path,
+    mirrors: &Mirrors,
+    repo: &RepoId,
+    source: &PinnedSource,
+    access: Option<&Access>,
+    valid_until: Option<Instant>,
+    lease: &str,
+    timeout: Duration,
+) -> sentinel_git::Result<Outcome> {
     let timeout = match access {
         Some(_) => bounded(valid_until, timeout)?,
         None => timeout,
@@ -161,7 +214,7 @@ pub fn through_mirror(
             let reason: String = e.to_string().chars().take(300).collect();
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
-                return Err(map(e));
+                return Err(e);
             }
             clear(workspace)?;
             let checkout = direct(
@@ -178,7 +231,7 @@ pub fn through_mirror(
                 fallback_reason: Some(reason),
             })
         }
-        Err(e) => Err(map(e)),
+        Err(e) => Err(e),
     }
 }
 
@@ -189,7 +242,7 @@ fn direct(
     valid_until: Option<Instant>,
     history: History,
     timeout: Duration,
-) -> Result<Checkout> {
+) -> sentinel_git::Result<Checkout> {
     match access {
         Some(access) => {
             let timeout = bounded(valid_until, timeout)?;
@@ -200,9 +253,8 @@ fn direct(
                 history.depth(),
                 timeout,
             )
-            .map_err(map)
         }
-        None => checkout_at(workspace, source, None, history, timeout),
+        None => sentinel_git::checkout_at(workspace, source, None, history.depth(), timeout),
     }
 }
 
@@ -223,50 +275,44 @@ pub fn checkout_extra(
     lease: &str,
     timeout: Duration,
 ) -> Result<Outcome> {
-    let timeout = bounded(valid_until, timeout)?;
-    // A shallow checkout of a bound repository is the mirror's own case; a deeper one would get whatever
-    // history the mirror happens to hold, so it fetches from the remote itself.
-    let (outcome, route) = match (mirrors, history) {
-        (Some(mirrors), History::Shallow) => (
-            mirrors.checkout_authorized(workspace, repo, source, access, lease, timeout),
-            CheckoutRoute::Mirror,
-        ),
-        _ => (
-            sentinel_git::checkout_authorized_at(
-                workspace,
-                source,
-                access,
-                history.depth(),
-                timeout,
-            ),
-            CheckoutRoute::Direct,
-        ),
-    };
-    match outcome {
-        Ok(checkout) => Ok(Outcome {
-            checkout,
-            route,
-            fallback_reason: None,
-        }),
-        Err(sentinel_git::Error::Missing | sentinel_git::Error::Preparation(_)) if recorded => {
-            Err(Error::Preparation(format!(
-                "the run's recorded revision {} of {} is no longer fetchable from its remote",
-                source.sha,
-                source
-                    .ref_name
-                    .as_deref()
-                    .unwrap_or("the additional repository")
-            )))
-        }
+    // Refused here first: an expired access says nothing about whether the revision still exists.
+    let timeout = bounded(valid_until, timeout).map_err(map)?;
+    match fetched(
+        workspace,
+        mirrors,
+        repo,
+        source,
+        Some(access),
+        valid_until,
+        history,
+        lease,
+        timeout,
+    ) {
+        Ok(outcome) => Ok(outcome),
+        Err(
+            sentinel_git::Error::Missing
+            | sentinel_git::Error::Remote {
+                cause: sentinel_git::Cause::RefMissing | sentinel_git::Cause::ObjectMissing,
+                ..
+            },
+        ) if recorded => Err(Error::Preparation(format!(
+            "the run's recorded revision {} of {} is no longer fetchable from its remote",
+            source.sha,
+            source
+                .ref_name
+                .as_deref()
+                .unwrap_or("the additional repository")
+        ))),
         Err(error) => Err(map(error)),
     }
 }
 
-fn clear(workspace: &Path) -> Result<()> {
+fn clear(workspace: &Path) -> sentinel_git::Result<()> {
     for entry in fs::read_dir(workspace)? {
         let entry = entry?;
         if entry.file_type()?.is_dir() {
-            crate::workspace::remove_tree(&entry.path())?;
+            crate::workspace::remove_tree(&entry.path())
+                .map_err(|error| std::io::Error::other(error.to_string()))?;
         } else {
             fs::remove_file(entry.path())?;
         }

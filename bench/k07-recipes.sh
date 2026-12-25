@@ -26,8 +26,8 @@ DRIVER="${DRIVER:-$ROOT/target/release/examples/k07-recipes}"
 LOGS="$WORK/logs"
 RECIPES="${RECIPES:-custom-tool go rust npm pnpm bun python maven gradle}"
 ROUNDS="${ROUNDS:-3}"
-# Records are appended. A run never truncates an earlier record file: REPLACE=1 says the old file is meant to go.
-if [ -s "$OUT" ] && [ "${REPLACE:-}" != 1 ]; then echo "refusing to append to the non-empty $OUT: pick another OUT, or REPLACE=1 to discard it" >&2; exit 1; fi
+# A run writes a file of its own: a non-empty OUT is refused, and REPLACE=1 says the old file is meant to go.
+if [ -s "$OUT" ] && [ "${REPLACE:-}" != 1 ]; then echo "$OUT already holds records: pick another OUT, or REPLACE=1 to discard them" >&2; exit 1; fi
 [ "${REPLACE:-}" = 1 ] && : > "$OUT"
 mkdir -p "$WORK/prov" "$WORK/src" "$WORK/repos" "$WORK/worker" "$LOGS"
 
@@ -364,6 +364,18 @@ build_repo() { # recipe
     done | tr '\n' ' '
 }
 
+# What the small-edit commit makes a recipe print, so a run that kept the old program is not recorded as a warm one.
+declare -A EDITED
+EDITED[custom-tool]="built lib.c"
+EDITED[go]="app v2 "
+EDITED[rust]="helper_is_two"
+EDITED[npm]="built b.js"
+EDITED[pnpm]="built b.js"
+EDITED[bun]="built b.js"
+EDITED[python]="built helper.py"
+EDITED[maven]="app v2 "
+EDITED[gradle]="app v2 "
+
 run_case() { # recipe case sha image round case-position recipe-position
     local r="$1" c="$2" sha="$3" img="$4" round="$5" cpos="$6" rpos="$7" rec worker
     worker="$WORK/worker/$r/round-$round"
@@ -374,7 +386,9 @@ run_case() { # recipe case sha image round case-position recipe-position
         --image "$img" --repo-id "$(repo_id "$r")" \
         --recipe "$r" --case "$c" \
         --log-file "$LOGS/$r-r$round-$c.log" 2>"$LOGS/$r-r$round-$c.err")"
-    if [ -n "$rec" ]; then
+    if [ -n "$rec" ] && [ "$c" = small-edit ] && ! grep -qF -- "${EDITED[$r]}" "$LOGS/$r-r$round-$c.log"; then
+        blocked "$r" "$c" "the edited source did not reach the output (see $r-r$round-$c.log)" "$round"
+    elif [ -n "$rec" ]; then
         emit_case "$rec" "$round" "$cpos" "$rpos"
         log "$r/$c round $round: $(printf '%s' "$rec" | head -c 110)"
     else

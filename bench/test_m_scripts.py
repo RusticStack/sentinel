@@ -19,7 +19,6 @@ case "${FAKE_MODE:-ok}" in
   ok)
     printf '%s\n' '{"schema":"sentinel-bench/m06/1","mode":"cold","samples":3}' '{"schema":"sentinel-bench/m06/1","mode":"restore","samples":3}' > "$SENTINEL_MICROVM_BENCH_OUT"
     echo 'test result: ok. 1 passed; 0 failed; 0 ignored' ;;
-  skip) echo 'skipped: set SENTINEL_MICROVM_BENCH=<samples per path> on a quiet KVM host' >&2; echo 'test result: ok. 1 passed; 0 failed; 0 ignored' ;;
   fail) echo 'test result: FAILED. 0 passed; 1 failed'; exit 101 ;;
   one) printf '%s\n' '{"schema":"sentinel-bench/m06/1","mode":"cold"}' > "$SENTINEL_MICROVM_BENCH_OUT"; echo 'test result: ok. 1 passed; 0 failed' ;;
 esac
@@ -52,10 +51,12 @@ class Scripts(unittest.TestCase):
         self.sentinel = os.path.join(self.bin, "sentinel")
         script(self.sentinel, FAKE_SENTINEL)
         self.log = os.path.join(self.tmp, "log")
+        self.setup = {v: self.sentinel for v in ("SENTINEL_FIRECRACKER", "SENTINEL_GUEST_KERNEL", "SENTINEL_GUEST_AGENT")}
 
     def run_script(self, name, *argv, mode="ok"):
         env = dict(os.environ, PATH=self.bin + os.pathsep + os.environ["PATH"], FAKE_LOG=self.log, FAKE_MODE=mode,
-                   TMPDIR=self.tmp, SENTINEL_SRC=REPO, SENTINEL_BIN=self.sentinel, SENTINEL_BENCH_HOST_LABEL="test-host")
+                   TMPDIR=self.tmp, SENTINEL_SRC=REPO, SENTINEL_BIN=self.sentinel, SENTINEL_BENCH_HOST_LABEL="test-host",
+                   **self.setup)
         return subprocess.run(["bash", os.path.join(HERE, name), *argv], capture_output=True, text=True, env=env)
 
     def calls(self):
@@ -67,14 +68,16 @@ class Scripts(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual([json.loads(l)["mode"] for l in r.stdout.splitlines()], ["cold", "restore"])
         self.assertIn("tests=1 bench=3", self.calls())
-        self.assertIn("--exact", self.calls())
+        self.assertIn("--ignored --exact", self.calls(), "the measurement is an ignored test")
         self.assertEqual(os.listdir(self.tmp).count("m06-start"), 0)
         self.assertFalse([d for d in os.listdir(self.tmp) if d.startswith("m06-start.")], "the scratch directory is removed")
 
-    def test_m06_is_pending_when_the_test_skipped_itself(self):
-        r = self.run_script("m06-start.sh", mode="skip")
-        self.assertEqual(r.returncode, 75)
-        self.assertEqual(r.stdout, "")
+    def test_m06_is_pending_without_the_microvm_setup_and_runs_nothing(self):
+        self.setup["SENTINEL_GUEST_KERNEL"] = os.path.join(self.tmp, "absent")
+        r = self.run_script("m06-start.sh")
+        self.assertEqual((r.returncode, r.stdout), (75, ""))
+        self.assertIn("SENTINEL_GUEST_KERNEL", r.stderr)
+        self.assertFalse(os.path.exists(self.log))
 
     def test_m06_keeps_the_failure_status_and_refuses_a_partial_result(self):
         r = self.run_script("m06-start.sh", mode="fail")

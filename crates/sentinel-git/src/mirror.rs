@@ -17,9 +17,10 @@ use sentinel_pipeline::PinnedSource;
 use sentinel_protocol::source::Access;
 
 use crate::{
-    Checkout, Credential, Error, Result,
+    Cause, Checkout, Credential, Error, Result,
     unix::{
-        Askpass, Private, elapsed_ns, git, init, step, transport, trim, valid_ref_name, valid_sha,
+        Askpass, Private, elapsed_ns, git, init, remote_step, step, transport, trim,
+        valid_ref_name, valid_sha,
     },
 };
 
@@ -33,6 +34,10 @@ const COPY_MAX_BYTES: u64 = 48 << 20;
 const WAIT_POLL: Duration = Duration::from_millis(25);
 const LEASE_MARGIN: Duration = Duration::from_secs(60);
 const REMOTE_FILE: &str = "sentinel-remote";
+/// Present in a store whose first fetch finished; until then every fetch asks for all history.
+const SEEDED_FILE: &str = "sentinel-seeded";
+const SEED_RETRY: Duration = Duration::from_secs(10 * 60);
+const SEED_RETRY_MAX: Duration = Duration::from_secs(24 * 60 * 60);
 pub const MIRRORS_BUDGET_BYTES: u64 = 50 << 30;
 pub const MIRROR_IDLE: Duration = Duration::from_secs(14 * 24 * 60 * 60);
 const STALE_TMP: Duration = Duration::from_secs(60 * 60);
@@ -50,6 +55,50 @@ struct Lease(PathBuf);
 
 impl Drop for Lease {
     fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+/// The record of a first fetch that ran out of time. A repository whose whole history does not fit a
+/// checkout's share of time would otherwise cost every job that share, under the writer lock, before
+/// its direct checkout starts.
+struct Unseeded(PathBuf);
+
+impl Unseeded {
+    /// Failures so far and when the next attempt may start, for this remote only.
+    fn read(&self, remote: &str) -> Option<(u32, i64)> {
+        let text = fs::read_to_string(&self.0).ok()?;
+        let (state, recorded) = text.split_once('\n')?;
+        let (failures, until) = state.split_once(' ')?;
+        (recorded == remote).then_some((failures.parse().ok()?, until.parse().ok()?))
+    }
+
+    fn check(&self, remote: &str) -> Result<()> {
+        let Some((failures, until)) = self.read(remote) else {
+            return Ok(());
+        };
+        let left = until - UnixMillis::now().0;
+        // Longer than any wait is a clock that was set back, not a wait to honour.
+        if left <= 0 || left > SEED_RETRY_MAX.as_millis() as i64 {
+            return Ok(());
+        }
+        Err(Error::Mirror(format!(
+            "the first fetch ran out of time {failures} times; next attempt in {} s",
+            left / 1_000
+        )))
+    }
+
+    fn record(&self, remote: &str) -> Result<()> {
+        let failures = self.read(remote).map_or(0, |(n, _)| n).saturating_add(1);
+        let wait = SEED_RETRY
+            .saturating_mul(1 << (failures - 1).min(16))
+            .min(SEED_RETRY_MAX);
+        let until = UnixMillis::now().0 + wait.as_millis() as i64;
+        fs::write(&self.0, format!("{failures} {until}\n{remote}"))?;
+        Ok(())
+    }
+
+    fn clear(&self) {
         let _ = fs::remove_file(&self.0);
     }
 }
@@ -169,8 +218,13 @@ impl Mirrors {
         let leases = self.root.join(format!("{repo}.leases"));
         let suspect = self.root.join(format!("{repo}.suspect"));
 
+        let unseeded = Unseeded(self.root.join(format!("{repo}.unseeded")));
+        unseeded.check(&source.repo)?;
+
         let lock_deadline = Instant::now() + LOCK_WAIT.min(timeout);
         let lock = Self::lock(&self.root.join(format!("{repo}.lock")), lock_deadline)?;
+        // Again under the lock: the writer this one waited for may have been the seed that ran out.
+        unseeded.check(&source.repo)?;
         let fetch_started = Instant::now();
         self.ensure(&dir, &suspect, &leases, &source.repo, deadline)?;
         let private = access.map(|a| Private::install(&dir, a)).transpose()?;
@@ -186,8 +240,24 @@ impl Mirrors {
             secrets: &secrets,
             deadline,
         };
-        let commit = self.fetch_and_verify(&dir, source, event_ref, &ctx, &suspect, &leases)?;
+        let fetched = self.fetch_and_verify(&dir, source, event_ref, &ctx, &suspect, &leases);
         drop(private);
+        let seeded = dir.join(SEEDED_FILE);
+        let commit = match fetched {
+            Ok(commit) => {
+                if !seeded.exists() {
+                    File::create(&seeded)?;
+                    unseeded.clear();
+                }
+                commit
+            }
+            Err(e) => {
+                if matches!(e, Error::Timeout(_)) && !seeded.exists() {
+                    unseeded.record(&source.repo)?;
+                }
+                return Err(e);
+            }
+        };
         let mut pin = git(&dir);
         pin.args(["update-ref", "refs/sentinel/pin", &commit]);
         step(pin, deadline, "git update-ref", &secrets).map_err(|e| match e {
@@ -376,8 +446,11 @@ impl Mirrors {
             Ok(()) => return self.verify(dir, &source.sha, ctx.deadline),
             Err(e) if event_ref.is_none() => return Err(e),
             // Narrower wants help only when the server refused a want; auth or network failures would repeat.
-            Err(e) if !want_refused(&e) => return Err(e),
-            Err(_) => {}
+            Err(Error::Remote {
+                cause: Cause::RefMissing | Cause::ObjectMissing,
+                ..
+            }) => {}
+            Err(e) => return Err(e),
         }
         if let Some(r) = event_ref
             && self
@@ -412,7 +485,7 @@ impl Mirrors {
                 .env("SENTINEL_GIT_USERNAME", &askpass.username)
                 .env("SENTINEL_GIT_SECRET", &askpass.secret);
         }
-        let output = step(fetch, ctx.deadline, "git fetch", ctx.secrets);
+        let output = remote_step(fetch, ctx.deadline, "git fetch", ctx.secrets);
         drop(askpass);
         output.map(|_| ())
     }
@@ -426,9 +499,10 @@ impl Mirrors {
             &format!("{sha}^{{commit}}"),
         ]);
         let output = step(verify, deadline, "git rev-parse", &[]).map_err(|e| match e {
-            Error::Preparation(_) => Error::Preparation(format!(
-                "pinned revision {sha} is not a commit in the mirror"
-            )),
+            Error::Preparation(_) => Error::Remote {
+                cause: Cause::ObjectMissing,
+                what: format!("pinned revision {sha} is not a commit in the mirror"),
+            },
             other => other,
         })?;
         let commit = trim(&output.stdout);
@@ -720,22 +794,6 @@ impl Mirrors {
     }
 }
 
-fn want_refused(error: &Error) -> bool {
-    let Error::Preparation(text) = error else {
-        return false;
-    };
-    let text = text.to_ascii_lowercase();
-    [
-        "not our ref",
-        "unadvertised object",
-        "no such remote ref",
-        "couldn't find remote ref",
-        "not a valid object",
-    ]
-    .iter()
-    .any(|needle| text.contains(needle))
-}
-
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MirrorSweep {
     pub mirrors: u64,
@@ -916,27 +974,5 @@ mod tests {
         fs::write(&src, b"sentinel").unwrap();
         let real = Mirrors::reflink_file(&src, &dir.path().join("dst")).is_ok();
         assert_eq!(reflink_supported(dir.path()).unwrap(), real);
-    }
-
-    #[test]
-    fn only_a_refused_want_is_retried_narrower() {
-        for refused in [
-            "git fetch: fatal: remote error: upload-pack: not our ref 0123",
-            "git fetch: error: Server does not allow request for unadvertised object 0123",
-            "git fetch: fatal: couldn't find remote ref refs/heads/gone",
-        ] {
-            assert!(
-                want_refused(&Error::Preparation(refused.into())),
-                "{refused}"
-            );
-        }
-        for final_answer in [
-            "git fetch: fatal: Authentication failed for 'https://forge.example/r.git/'",
-            "git fetch: fatal: unable to access: Could not resolve host",
-        ] {
-            assert!(!want_refused(&Error::Preparation(final_answer.into())));
-        }
-        assert!(!want_refused(&Error::Timeout("git fetch")));
-        assert!(!want_refused(&Error::Mirror("not our ref".into())));
     }
 }

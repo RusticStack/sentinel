@@ -121,18 +121,17 @@ func (r *reader) placeAndArtifacts(id string, run runDocument, out *runDetails) 
 		return
 	}
 
-	list, fault := decode[repositories](r, "/api/v1/tenants/"+segment(artifacts.Tenant)+"/repos")
-	if fault != nil {
-		out.Origin, out.Source = Part{Error: fault}, Part{Error: fault}
-		return
-	}
-	at := slices.IndexFunc(list.Repos, func(repo repository) bool { return repo.ID == run.Repo })
+	its := func(repo repository) bool { return repo.ID == run.Repo }
+	list, fault := r.repositories(artifacts.Tenant, func(page []repository) bool { return slices.ContainsFunc(page, its) })
+	at := slices.IndexFunc(list, its)
 	if at < 0 {
-		fault := &Fault{http.StatusNotFound, "not_found", "The controller did not list this run's repository."}
+		if fault == nil {
+			fault = &Fault{http.StatusNotFound, "not_found", "The controller did not list this run's repository."}
+		}
 		out.Origin, out.Source = Part{Error: fault}, Part{Error: fault}
 		return
 	}
-	name := list.Repos[at].Name
+	name := list[at].Name
 	out.Origin = Part{Value: map[string]string{"tenant": artifacts.Tenant, "repository": name}}
 
 	if !sha.MatchString(run.Sha) {

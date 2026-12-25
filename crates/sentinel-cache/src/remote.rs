@@ -324,6 +324,7 @@ pub(crate) fn hydrate(
         scope: attached.scope.clone(),
         key: attached.key.clone(),
         compat: attached.compat.clone(),
+        paths: attached.paths(),
         targets: attached.targets.len(),
     };
     let copies = env.backend == crate::clone::Backend::Copy;
@@ -397,13 +398,9 @@ pub(crate) fn hydrate(
         return Hydro::Refused(TRANSFER_MISS);
     }
     attached.stats.reflink = env.backend == crate::clone::Backend::Reflink;
-    let blob = match restore::materialize(
-        &stage,
-        &layout.manifest,
-        &attached.targets,
-        env.backend,
-        &mut attached.stats,
-    ) {
+    // Every byte was checked against its digest as it arrived.
+    crate::settled::mark(&stage);
+    let blob = match restore::materialize(env, &stage, &layout.manifest, attached) {
         Ok(blob) => blob,
         Err(miss) => {
             drop_stage();
@@ -412,7 +409,12 @@ pub(crate) fn hydrate(
     };
     attached.stats.first_touch_ns = restore::first_touch(&blob, &attached.targets);
     let generation = scope::gen_name(layout.manifest.sealed_ms as i64, lease::rand_u32());
-    if promote(&entry, &stage, &generation).is_err() {
+    attached.basis = blob.basis;
+    let installed = [scope::MANIFEST_NAME, scope::FILES_NAME]
+        .iter()
+        .try_for_each(|name| fs::File::open(stage.join(name))?.sync_data())
+        .and_then(|()| publish::install(&entry, &stage, &generation));
+    if installed.is_err() {
         drop_stage();
     }
     let bytes = layout.bytes;
@@ -490,6 +492,7 @@ struct Req {
     scope: Scope,
     key: String,
     compat: crate::manifest::Compat,
+    paths: [u8; 32],
     targets: usize,
 }
 
@@ -684,6 +687,7 @@ impl Stager {
             scope: &self.request.scope,
             key: &self.request.key,
             compat: &self.request.compat,
+            paths: self.request.paths,
         })?;
         if blake3::hash(files_raw).as_bytes() != &manifest.files_digest {
             return Err(Miss::Corrupt);
@@ -982,17 +986,6 @@ impl Sink for Stager {
         }
         Ok(())
     }
-}
-
-/// `current` is swapped only after the generation is in place, so readers see the old or the new one.
-fn promote(entry: &Path, staging: &Path, generation: &str) -> io::Result<()> {
-    fs::rename(staging, entry.join(generation))?;
-    publish::sync_dir(entry)?;
-    let tmp = entry.join(publish::CURRENT_TMP);
-    publish::write_synced(&tmp, generation.as_bytes())?;
-    fs::rename(&tmp, entry.join(scope::CURRENT_NAME))?;
-    publish::sync_dir(entry)?;
-    Ok(())
 }
 
 fn payload_index(path: &str) -> Option<usize> {

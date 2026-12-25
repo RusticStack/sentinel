@@ -10,17 +10,17 @@ use std::{
 
 use sentinel_core::UnixMillis;
 use sentinel_pipeline::schema::valid_relative_path;
-use sentinel_protocol::cache::Trust;
+use sentinel_protocol::cache::{Class, Trust};
 
 use crate::{
     attach::{Attached, Target, entry_key},
     confined::{Base, Kind, Meta, Node},
     lease::{Lease, LeaseError, WriteLock, rand_u32},
     manifest::{
-        FileEntry, FilesBlob, MAX_FILE_ENTRIES, MAX_FILES_BLOB_BYTES, Manifest, read_files,
+        Basis, DirEntry, FileEntry, FilesBlob, MAX_FILE_ENTRIES, MAX_FILES_BLOB_BYTES, Manifest,
+        read_files,
     },
-    outcome::{Miss, Outcome},
-    scope,
+    scope, settled,
 };
 
 pub const CACHE_PUBLISH_TIMEOUT: Duration = Duration::from_secs(3 * 60);
@@ -28,8 +28,7 @@ pub const MAX_GENERATION_BYTES: u64 = max_generation_bytes(crate::gc::DEFAULT_BU
 pub const FREE_SPACE_RESERVE: u64 = 1 << 30;
 const CHECK_EVERY: u32 = 256;
 pub(crate) const MAX_WALK_DEPTH: usize = 64;
-const COPY_BYTES: usize = 1 << 20;
-const SYNC_FDS: usize = 64;
+pub(crate) const COPY_BYTES: usize = 1 << 20;
 pub(crate) const CURRENT_TMP: &str = "current.tmp";
 
 pub(crate) const fn max_generation_bytes(budget_bytes: u64) -> u64 {
@@ -44,6 +43,8 @@ pub enum Published {
         bytes: u64,
         reused_bytes: u64,
         skipped: u64,
+        /// The manifest's `files_digest`.
+        listing: [u8; 32],
     },
     Skipped(SkipReason),
 }
@@ -55,6 +56,8 @@ pub enum SkipReason {
     Empty,
     Unchanged,
     Refused,
+    /// A task result with an entry the store cannot hold: serving it would restore less than the run produced.
+    Incomplete,
 }
 
 impl SkipReason {
@@ -65,6 +68,7 @@ impl SkipReason {
             Self::Empty => "empty",
             Self::Unchanged => "unchanged",
             Self::Refused => "refused",
+            Self::Incomplete => "incomplete",
         }
     }
 }
@@ -133,7 +137,6 @@ pub struct Phases {
     pub lock_ns: u64,
     pub plan_ns: u64,
     pub materialize_ns: u64,
-    pub settle_ns: u64,
     pub seal_ns: u64,
 }
 
@@ -214,35 +217,10 @@ pub fn commit_profiled_with_budget(
     cancel: &dyn Fn() -> bool,
     phases: &mut Phases,
 ) -> Result<Published, PublishError> {
-    commit_profiled_sync(
-        cache_root,
-        budget_bytes,
-        attached,
-        trust,
-        now,
-        deadline,
-        cancel,
-        phases,
-        DurabilityMode::Automatic,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn commit_profiled_sync(
-    cache_root: &Path,
-    budget_bytes: u64,
-    attached: &Attached,
-    trust: Trust,
-    now: UnixMillis,
-    deadline: Instant,
-    cancel: &dyn Fn() -> bool,
-    phases: &mut Phases,
-    durability_mode: DurabilityMode,
-) -> Result<Published, PublishError> {
     if attached.scope.trust != trust {
         return Err(PublishError::TrustMismatch);
     }
-    if attached.key.is_empty() || attached.outcome == Outcome::Miss(Miss::Invalid) {
+    if attached.key.is_empty() || attached.refused {
         return Ok(Published::Skipped(SkipReason::Refused));
     }
     if cancel() || Instant::now() >= deadline {
@@ -286,7 +264,6 @@ fn commit_profiled_sync(
         cancel,
         phases,
         budget_bytes,
-        durability_mode,
     ) {
         Ok(done) => Ok(done),
         Err(Stop::Canceled) => Ok(Published::Skipped(SkipReason::Canceled)),
@@ -304,6 +281,7 @@ struct Planned {
     entry: String,
     size: u64,
     mode: u32,
+    mtime: i64,
     sparse: bool,
     digest: Option<[u8; 32]>,
 }
@@ -311,11 +289,15 @@ struct Planned {
 struct Plan<'a> {
     listed: HashMap<&'a str, &'a FileEntry>,
     planned: Vec<Planned>,
+    dirs: Vec<DirEntry>,
     bases: Vec<Base>,
     bytes: u64,
     max_bytes: u64,
     skipped: u64,
     since_check: u32,
+    /// Whether a new time alone makes a file a change. It does for compiler output: the tool looked at the file
+    /// again, and the next job is spared the same work only if the new time is what it restores.
+    timed: bool,
     unchanged: bool,
     buf: Vec<u8>,
 }
@@ -372,7 +354,6 @@ fn stage(
     cancel: &dyn Fn() -> bool,
     phases: &mut Phases,
     budget_bytes: u64,
-    durability_mode: DurabilityMode,
 ) -> Result<Published, Stop> {
     let planning = Instant::now();
     let source = attached
@@ -392,16 +373,22 @@ fn stage(
     let mut plan = Plan {
         listed,
         planned: Vec::new(),
+        dirs: Vec::new(),
         bases: Vec::with_capacity(attached.targets.len()),
         bytes: 0,
         max_bytes: max_generation_bytes(budget_bytes),
         skipped: 0,
         since_check: 0,
+        timed: attached.scope.class == Class::Compiler,
         unchanged: true,
         buf: Vec::new(),
     };
     for (index, target) in attached.targets.iter().enumerate() {
         plan_target(&mut plan, index, target, deadline, cancel)?;
+    }
+    let whole = attached.scope.class == Class::Results;
+    if whole && plan.skipped > 0 {
+        return Ok(Published::Skipped(SkipReason::Incomplete));
     }
     if plan.planned.is_empty() {
         return Ok(Published::Skipped(SkipReason::Empty));
@@ -425,32 +412,47 @@ fn stage(
         deadline,
         cancel,
         phases,
-        durability_mode,
     )?;
     let sealing = Instant::now();
+    if whole && plan.skipped > 0 {
+        return Ok(Published::Skipped(SkipReason::Incomplete));
+    }
     if entries.is_empty() {
         return Ok(Published::Skipped(SkipReason::Empty));
     }
-    let mut blob = FilesBlob { entries };
+    let mut blob = FilesBlob {
+        entries,
+        dirs: std::mem::take(&mut plan.dirs),
+        basis: if plan.timed {
+            attached.basis.clone()
+        } else {
+            Basis::default()
+        },
+    };
     blob.entries.sort_by(|a, b| a.path.cmp(&b.path));
-    let encoded = blob.encode();
+    blob.dirs.sort_by(|a, b| a.path.cmp(&b.path));
+    let mut encoded = blob.encode();
+    // Without its sources a generation still serves: every checked-out file then counts as new.
+    if encoded.len() as u64 > MAX_FILES_BLOB_BYTES && blob.basis.sources.take().is_some() {
+        encoded = blob.encode();
+    }
     if encoded.len() as u64 > MAX_FILES_BLOB_BYTES {
         return Err(PublishError::FileListTooLarge.into());
     }
     write_synced(&staging.join(scope::FILES_NAME), &encoded)?;
-    let mut manifest = Manifest::writing(&attached.scope, &attached.key, attached.compat.clone());
+    let mut manifest = Manifest::writing(
+        &attached.scope,
+        &attached.key,
+        attached.compat.clone(),
+        attached.paths(),
+    );
     manifest.bytes = bytes;
     manifest.files = entries_len(&blob)?;
     manifest.files_digest = *blake3::hash(&encoded).as_bytes();
     manifest.seal(now);
     write_synced(&staging.join(scope::MANIFEST_NAME), &manifest.encode())?;
-    sync_dir(staging)?;
-    fs::rename(staging, entry.join(generation))?;
-    sync_dir(entry)?;
-    let tmp = entry.join(CURRENT_TMP);
-    write_synced(&tmp, generation.as_bytes())?;
-    fs::rename(&tmp, entry.join(scope::CURRENT_NAME))?;
-    sync_dir(entry)?;
+    settled::mark(staging);
+    install(entry, staging, generation)?;
     phases.seal_ns = ns_since(sealing);
     Ok(Published::Sealed {
         generation: generation.to_owned(),
@@ -458,7 +460,19 @@ fn stage(
         bytes,
         reused_bytes,
         skipped: plan.skipped,
+        listing: manifest.files_digest,
     })
+}
+
+/// Puts a staged generation in place. `current` is swapped only after that, so readers see the old or the new one.
+pub(crate) fn install(entry: &Path, staging: &Path, generation: &str) -> std::io::Result<()> {
+    sync_dir(staging)?;
+    fs::rename(staging, entry.join(generation))?;
+    sync_dir(entry)?;
+    let tmp = entry.join(CURRENT_TMP);
+    write_synced(&tmp, generation.as_bytes())?;
+    fs::rename(&tmp, entry.join(scope::CURRENT_NAME))?;
+    sync_dir(entry)
 }
 
 fn slash_path(rel: &Path) -> Option<String> {
@@ -503,20 +517,6 @@ fn plan_target(
             plan.bases.push(dir);
             out
         }
-        Node::File(meta) => {
-            let base = plan.bases.len();
-            let out = plan.plan_file(
-                base,
-                rel.clone(),
-                prefix,
-                meta,
-                || anchor.open(&rel),
-                deadline,
-                cancel,
-            );
-            plan.bases.push(anchor);
-            out
-        }
         Node::Other => {
             plan.skipped += 1;
             Ok(())
@@ -540,6 +540,19 @@ impl Plan<'_> {
             self.skipped += 1;
             return Ok(());
         }
+        let path = if rel.is_empty() {
+            prefix.to_owned()
+        } else {
+            format!("{prefix}/{rel}")
+        };
+        if !valid_relative_path(&path) {
+            self.skipped += 1;
+            return Ok(());
+        }
+        self.dirs.push(DirEntry {
+            path,
+            mtime: dir.mtime()?,
+        });
         let children = dir.entries()?;
         for (name, kind) in children {
             self.tick(deadline, cancel)?;
@@ -602,7 +615,7 @@ impl Plan<'_> {
         deadline: Instant,
         cancel: &dyn Fn() -> bool,
     ) -> Result<(), Stop> {
-        if self.planned.len() as u32 >= MAX_FILE_ENTRIES {
+        if self.planned.len() + self.dirs.len() >= MAX_FILE_ENTRIES as usize {
             return Err(PublishError::TooManyFiles.into());
         }
         if !valid_relative_path(&entry) {
@@ -629,7 +642,11 @@ impl Plan<'_> {
             _ => None,
         };
         let same = match (self.listed.get(entry.as_str()), digest) {
-            (Some(listed), Some(digest)) => listed.digest == digest && listed.mode == mode,
+            (Some(listed), Some(digest)) => {
+                listed.digest == digest
+                    && listed.mode == mode
+                    && (!self.timed || listed.mtime == meta.mtime)
+            }
             _ => false,
         };
         if !same {
@@ -641,55 +658,11 @@ impl Plan<'_> {
             entry,
             size,
             mode,
+            mtime: meta.mtime,
             sparse: meta.sparse(),
             digest,
         });
         self.tick(deadline, cancel)
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum DurabilityMode {
-    Automatic,
-    EveryFile,
-    WholeFilesystem,
-}
-
-struct Durability {
-    pending: Vec<fs::File>,
-    whole_fs: bool,
-    mode: DurabilityMode,
-}
-
-impl Durability {
-    fn staged(&mut self, file: fs::File) -> std::io::Result<()> {
-        if cfg!(not(target_os = "linux")) || self.mode == DurabilityMode::EveryFile {
-            return file.sync_data();
-        }
-        if self.mode == DurabilityMode::WholeFilesystem || self.whole_fs {
-            return Ok(());
-        }
-        if self.pending.len() < SYNC_FDS {
-            self.pending.push(file);
-        } else {
-            self.pending.clear();
-            self.whole_fs = true;
-        }
-        Ok(())
-    }
-
-    fn settle(self, staging: &Path) -> std::io::Result<()> {
-        if self.mode == DurabilityMode::WholeFilesystem || self.whole_fs {
-            #[cfg(target_os = "linux")]
-            rustix::fs::syncfs(fs::File::open(staging)?)?;
-            #[cfg(not(target_os = "linux"))]
-            let _ = staging;
-            return Ok(());
-        }
-        for file in self.pending {
-            file.sync_data()?;
-        }
-        Ok(())
     }
 }
 
@@ -700,18 +673,12 @@ fn materialize(
     deadline: Instant,
     cancel: &dyn Fn() -> bool,
     phases: &mut Phases,
-    durability_mode: DurabilityMode,
 ) -> Result<(Vec<FileEntry>, u64, u64), Stop> {
     let started = Instant::now();
     let planned = std::mem::take(&mut plan.planned);
     let mut entries = Vec::with_capacity(planned.len());
     let mut bytes = 0u64;
     let mut reused = 0u64;
-    let mut durability = Durability {
-        pending: Vec::new(),
-        whole_fs: false,
-        mode: durability_mode,
-    };
     let mut made: Option<PathBuf> = None;
     for planned in planned {
         plan.tick(deadline, cancel)?;
@@ -723,7 +690,7 @@ fn materialize(
             made = Some(parent.to_path_buf());
         }
         let listed = plan.listed.get(planned.entry.as_str()).copied();
-        let mut staged: Option<([u8; 32], u64, u32)> = None;
+        let mut staged: Option<([u8; 32], u64, u32, i64)> = None;
         if let (Some(source_dir), Some(proof), Some(listed)) = (source_dir, planned.digest, listed)
             && proof == listed.digest
             && listed.mode == planned.mode
@@ -734,7 +701,7 @@ fn materialize(
                 .and_then(|mut f| hash_reader(&mut f, planned.size, plan.buf()));
             match verified {
                 Ok(digest) if digest == proof => {
-                    staged = Some((proof, planned.size, planned.mode));
+                    staged = Some((proof, planned.size, planned.mode, planned.mtime));
                     reused += planned.size;
                 }
                 _ => {
@@ -742,7 +709,7 @@ fn materialize(
                 }
             }
         }
-        let (digest, size, mode) = match staged {
+        let (digest, size, mode, mtime) = match staged {
             Some(staged) => staged,
             None => match plan.bases[planned.base].open(&planned.rel)? {
                 Some((file, opened)) => {
@@ -750,8 +717,7 @@ fn materialize(
                     let (digest, written, out) =
                         copy_hashed(file, &dst, planned.size, sparse, plan.buf())?;
                     stamp_file_mode(&out, opened.mode)?;
-                    durability.staged(out)?;
-                    (digest, written, opened.mode)
+                    (digest, written, opened.mode, opened.mtime)
                 }
                 None => {
                     plan.skipped += 1;
@@ -765,16 +731,18 @@ fn materialize(
             size,
             digest,
             mode,
+            mtime,
         });
     }
-    let settling = Instant::now();
     phases.materialize_ns = ns_since(started);
-    durability.settle(staging)?;
-    phases.settle_ns = ns_since(settling);
     Ok((entries, bytes, reused))
 }
 
-fn hash_reader(reader: &mut impl Read, limit: u64, buf: &mut [u8]) -> std::io::Result<[u8; 32]> {
+pub(crate) fn hash_reader(
+    reader: &mut impl Read,
+    limit: u64,
+    buf: &mut [u8],
+) -> std::io::Result<[u8; 32]> {
     let mut hasher = blake3::Hasher::new();
     let mut left = limit;
     while left > 0 {
@@ -880,7 +848,7 @@ pub(crate) fn stamp_mode(path: &Path, mode: u32) -> std::io::Result<()> {
     }
 }
 
-fn stamp_file_mode(file: &fs::File, mode: u32) -> std::io::Result<()> {
+pub(crate) fn stamp_file_mode(file: &fs::File, mode: u32) -> std::io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -958,170 +926,5 @@ mod tests {
         assert!(named[0].contains("byte cap") && named[0].contains("quarter"));
         assert!(named[1].contains("file entry"));
         assert!(named[2].contains("listing"));
-    }
-
-    #[cfg(target_os = "linux")]
-    fn sync_scope() -> crate::scope::Scope {
-        use sentinel_core::{RepoId, TenantId};
-        use sentinel_protocol::{cache::Class, negotiate::Arch};
-
-        crate::scope::Scope::new(
-            TenantId::new(),
-            RepoId::new(),
-            Class::Dependencies,
-            Trust::Protected,
-            crate::scope::Platform {
-                os: crate::scope::Os::Linux,
-                arch: Arch::X86_64,
-            },
-            crate::scope::Scope::toolchain_digest(b"publish sync cost"),
-            "deps",
-        )
-        .unwrap()
-    }
-
-    #[cfg(target_os = "linux")]
-    fn sync_attached(view: PathBuf) -> Attached {
-        use crate::attach::Stats;
-        use crate::manifest::Compat;
-
-        let scope = sync_scope();
-        Attached {
-            name: scope.name.clone(),
-            scope,
-            key: "deps-sync-cost".to_owned(),
-            compat: Compat::Dependencies {
-                lock: *blake3::hash(b"publish sync cost").as_bytes(),
-                installer: "measurement".to_owned(),
-                flags: String::new(),
-                abi: "test".to_owned(),
-            },
-            generation: None,
-            outcome: Outcome::Miss(Miss::Absent),
-            targets: vec![Target {
-                declared: view.to_string_lossy().into_owned(),
-                root: view.parent().unwrap().to_path_buf(),
-                dir: view,
-                container: "/workspace/cache".to_owned(),
-                mount: false,
-            }],
-            lease: None,
-            stats: Stats::default(),
-        }
-    }
-
-    #[cfg(target_os = "linux")]
-    fn env_u64(name: &str, default: u64) -> u64 {
-        std::env::var(name)
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(default)
-    }
-
-    /// Measures the two durability policies over the same many-file publish. Ignored because it measures time:
-    /// `cargo test --release -p sentinel-cache --lib publish_sync_cost -- --ignored --nocapture`.
-    #[cfg(target_os = "linux")]
-    #[test]
-    #[ignore = "measurement; run explicitly in release"]
-    fn publish_sync_cost_compares_per_file_and_one_syncfs() {
-        let parent = std::env::var_os("SENTINEL_PUBLISH_SYNC_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir);
-        fs::create_dir_all(&parent).unwrap();
-        let temp = tempfile::tempdir_in(parent).unwrap();
-        let files = env_u64("SENTINEL_PUBLISH_SYNC_FILES", 20_000);
-        let bytes = env_u64("SENTINEL_PUBLISH_SYNC_FILE_BYTES", 1024);
-        let rounds = env_u64("SENTINEL_PUBLISH_SYNC_ROUNDS", 2);
-        let seed_text =
-            std::env::var("SENTINEL_PUBLISH_SYNC_SEED").unwrap_or_else(|_| "1".to_owned());
-        assert!(
-            !seed_text.is_empty()
-                && seed_text.len() <= 64
-                && seed_text.bytes().all(|b| b.is_ascii_hexdigit()),
-            "SENTINEL_PUBLISH_SYNC_SEED must be up to 64 hex characters"
-        );
-        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
-        for byte in seed_text.bytes() {
-            seed ^= u64::from(byte);
-            seed = seed.wrapping_mul(0x1000_0000_01b3);
-        }
-        let view = temp.path().join("view");
-        let mut state = 0x2545_f491_4f6c_dd1du64;
-        let mut buf = vec![0u8; bytes as usize];
-        for chunk in buf.chunks_mut(8) {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            chunk.copy_from_slice(&state.to_le_bytes()[..chunk.len()]);
-        }
-        for i in 0..files {
-            let path = view.join(format!("d{:03}/f{i:05}", i % 100));
-            fs::create_dir_all(path.parent().unwrap()).unwrap();
-            fs::write(path, &buf).unwrap();
-        }
-        let payload = files * bytes;
-        for round in 0..rounds {
-            let mut modes = [DurabilityMode::EveryFile, DurabilityMode::WholeFilesystem];
-            seed ^= seed << 13;
-            seed ^= seed >> 7;
-            seed ^= seed << 17;
-            if seed & 1 != 0 {
-                modes.swap(0, 1);
-            }
-            for mode in modes {
-                let attached = sync_attached(view.clone());
-                let mut phases = Phases::default();
-                let started = Instant::now();
-                let published = commit_profiled_sync(
-                    temp.path(),
-                    crate::gc::DEFAULT_BUDGET_BYTES,
-                    &attached,
-                    Trust::Protected,
-                    UnixMillis(1_700_000_000_000 + round as i64),
-                    Instant::now() + CACHE_PUBLISH_TIMEOUT,
-                    &|| false,
-                    &mut phases,
-                    mode,
-                )
-                .expect("publish");
-                let wall_ns = started.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
-                let Published::Sealed {
-                    files: sealed_files,
-                    bytes: sealed_bytes,
-                    ..
-                } = published
-                else {
-                    panic!("the measurement publish did not seal: {published:?}");
-                };
-                assert_eq!(sealed_files as u64, files);
-                assert_eq!(sealed_bytes, payload);
-                let mode_name = match mode {
-                    DurabilityMode::EveryFile => "per-file",
-                    DurabilityMode::WholeFilesystem => "syncfs",
-                    DurabilityMode::Automatic => "automatic",
-                };
-                println!(
-                    concat!(
-                        "{{\"test\":\"sentinel-cache/src/publish.rs::publish_sync_cost\",",
-                        "\"round\":{},\"mode\":\"{}\",\"files\":{},",
-                        "\"bytes_per_file\":{},\"payload_bytes\":{},\"sync_seed\":\"{}\",",
-                        "\"wall_ns\":{},\"lock_ns\":{},\"plan_ns\":{},",
-                        "\"materialize_ns\":{},\"settle_ns\":{},\"seal_ns\":{}}}"
-                    ),
-                    round,
-                    mode_name,
-                    files,
-                    bytes,
-                    payload,
-                    seed_text,
-                    wall_ns,
-                    phases.lock_ns,
-                    phases.plan_ns,
-                    phases.materialize_ns,
-                    phases.settle_ns,
-                    phases.seal_ns,
-                );
-            }
-        }
     }
 }

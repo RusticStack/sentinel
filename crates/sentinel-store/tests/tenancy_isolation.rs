@@ -49,6 +49,22 @@ fn stepped(user: UserId) -> Authority {
     }
 }
 
+/// Opens a link as the person who signed up with `PASSWORD`.
+fn confirm(store: &Store, secret: &Secret, now: i64) -> Confirmation {
+    let claimant = email::Claimant {
+        password: Some(PASSWORD),
+        ..Default::default()
+    };
+    email::confirm(
+        store,
+        secret,
+        claimant,
+        local_auth::Policy::default(),
+        at(now),
+    )
+    .unwrap()
+}
+
 struct World {
     dir: tempfile::TempDir,
     store: Store,
@@ -109,9 +125,9 @@ impl World {
     fn verified(&self, address: &str) -> UserId {
         let user = self.claim(address);
         let secret = self.link(user);
-        match email::confirm(&self.store, &secret, at(20)).unwrap() {
+        match confirm(&self.store, &secret, 20) {
             Confirmation::Verified { user: got, .. } => assert_eq!(got, user),
-            Confirmation::Refused => panic!("verification refused"),
+            other => panic!("verification refused: {other:?}"),
         }
         user
     }
@@ -714,7 +730,7 @@ fn an_invitation_to_one_organization_joins_nothing_else_even_beside_a_domain_mat
     let carla = w.claim("carla@beta.test");
     let link = w.link(carla);
     assert_eq!(
-        email::confirm(&w.store, &link, at(81)).unwrap(),
+        confirm(&w.store, &link, 81),
         Confirmation::Verified {
             user: carla,
             joined: None
@@ -821,7 +837,7 @@ fn domain_joins_racing_a_rule_change_leave_one_administrator_or_no_organization(
     thread::scope(|scope| {
         for (n, (_, secret)) in users.iter().enumerate() {
             scope.spawn(move || {
-                email::confirm(store, secret, at(100 + n as i64)).unwrap();
+                confirm(store, secret, 100 + n as i64);
             });
         }
         scope.spawn(|| {

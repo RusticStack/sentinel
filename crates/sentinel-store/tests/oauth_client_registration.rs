@@ -221,7 +221,14 @@ fn grant_for(store: &Store, user: UserId, client: &str, now: UnixMillis) {
             client_id: client,
             redirect_uri: redirect,
             code_challenge: &challenge,
-            user,
+            authority: sentinel_store::auth::Authority::credential(
+                sentinel_core::auth::Principal::new(
+                    user,
+                    sentinel_core::auth::Permissions::ALL,
+                    None,
+                    None,
+                ),
+            ),
             scopes: Scopes::RUNS_READ,
             tenant: None,
             repo: None,

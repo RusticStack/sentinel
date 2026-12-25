@@ -1,4 +1,5 @@
 use std::{
+    cell::Cell,
     collections::{BTreeMap, HashMap, HashSet},
     fmt::Write as _,
     io::{self, BufRead, BufReader, Cursor, Read, Write},
@@ -28,6 +29,8 @@ pub(crate) struct Tune {
     pub proxy_body_time: Duration,
     pub per_peer: usize,
     pub write_stall: Duration,
+    /// Bytes per second a client must keep taking, averaged over the response, past one `write_stall` of grace.
+    pub write_rate: u64,
     pub poll: Duration,
 }
 
@@ -44,6 +47,7 @@ impl Tune {
         proxy_body_time: crate::PROXY_BODY_TIME,
         per_peer: crate::CONNECTIONS_PER_PEER,
         write_stall: Duration::from_secs(60),
+        write_rate: 16 << 10,
         poll: Duration::from_millis(100),
     };
 }
@@ -722,27 +726,38 @@ fn parse_digits(text: &str, radix: u32) -> Option<u64> {
     u64::from_str_radix(text, radix).ok()
 }
 
+/// Bounds how long a client may take over a response: no single write waits past `stall`, and all of them
+/// together wait at most `stall` plus the time `rate` allows for the bytes already taken. Only time spent
+/// waiting for the client counts, never the time the response's source needs to produce its bytes.
 struct Stall<'a> {
     w: &'a TcpStream,
     stop: &'a AtomicBool,
     poll: Duration,
     stall: Duration,
-    progress: Instant,
+    rate: u64,
+    waited: Duration,
+    written: u64,
 }
 
 impl Write for Stall<'_> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let earned = Duration::from_millis(self.written.saturating_mul(1_000) / self.rate.max(1));
+        let allowed = (self.stall + earned)
+            .saturating_sub(self.waited)
+            .min(self.stall);
+        let entered = Instant::now();
         loop {
-            let stalled = self.progress.elapsed();
-            if stalled >= self.stall {
+            let waited = entered.elapsed();
+            if waited >= allowed {
                 return Err(io::Error::new(io::ErrorKind::TimedOut, "write stall"));
             }
             self.w
-                .set_write_timeout(Some((self.stall - stalled).min(self.poll)))?;
+                .set_write_timeout(Some((allowed - waited).min(self.poll)))?;
             match self.w.write(buf) {
                 Ok(0) => return Err(io::Error::new(io::ErrorKind::WriteZero, "write")),
                 Ok(n) => {
-                    self.progress = Instant::now();
+                    self.waited += entered.elapsed();
+                    self.written += n as u64;
                     return Ok(n);
                 }
                 Err(e) if timed_out(&e) => {
@@ -770,11 +785,13 @@ pub(crate) struct Request<'a> {
     stop: &'a AtomicBool,
     poll: Duration,
     stall: Duration,
+    rate: u64,
     close: bool,
     responded: bool,
     /// Set only on a child request made after the outer MCP bearer was checked; network requests never set it.
     trusted_identity: Option<crate::auth::Identity>,
-    handler: Option<Permit>,
+    /// Shared with every child request, so a wait inside a tool call gives back the one permit the call holds.
+    handler: &'a Cell<Option<Permit>>,
     gate: Option<&'a Gate>,
     ready: bool,
 }
@@ -821,8 +838,50 @@ impl Request<'_> {
         gone
     }
 
-    pub(crate) fn yield_handler(&mut self) {
-        self.handler = None;
+    /// Gives the handler permit back before a wait on a client, an external service or a change to the store.
+    pub(crate) fn yield_handler(&self) {
+        self.handler.set(None);
+    }
+
+    /// Takes a handler permit again after [`Request::yield_handler`]. False only when the server is stopping.
+    pub(crate) fn resume_handler(&self) -> bool {
+        let Some(gate) = self.gate else {
+            return true;
+        };
+        let permit = self
+            .handler
+            .take()
+            .or_else(|| gate.handlers.acquire(self.stop, self.poll));
+        let held = permit.is_some();
+        self.handler.set(permit);
+        held
+    }
+
+    /// The body of a request whose sender already presented a credential, appended to `bytes`. What is still on
+    /// the wire is read without a handler permit, so a slow sender costs its own connection and nothing else.
+    pub(crate) fn body_into(&mut self, limit: usize, bytes: &mut Vec<u8>) -> Result<(), BodyErr> {
+        if self.length.is_some_and(|n| n > limit as u64) {
+            return Err(BodyErr::TooLarge);
+        }
+        if !self.ready {
+            self.yield_handler();
+        }
+        let read = self.drain_body(limit, bytes);
+        if !self.resume_handler() {
+            return Err(BodyErr::Unreadable);
+        }
+        read
+    }
+
+    fn drain_body(&mut self, limit: usize, bytes: &mut Vec<u8>) -> Result<(), BodyErr> {
+        (&mut self.body)
+            .take(limit as u64 + 1)
+            .read_to_end(bytes)
+            .map_err(|_| BodyErr::Unreadable)?;
+        if bytes.len() > limit {
+            return Err(BodyErr::TooLarge);
+        }
+        Ok(())
     }
 
     pub(crate) fn public_body(&mut self, limit: usize) -> Result<Vec<u8>, BodyErr> {
@@ -842,7 +901,7 @@ impl Request<'_> {
                 gate.body_time
             };
             let deadline = Instant::now() + hold;
-            self.handler = None;
+            self.yield_handler();
             let forwarded = self
                 .headers
                 .iter()
@@ -850,15 +909,13 @@ impl Request<'_> {
                 .map(|h| h.value.as_str());
             let key = connection_key(self.peer_addr(), forwarded, &gate.trusted);
             let Some(reader) = ReaderKey::take(&gate.readers, key) else {
-                self.restore_handler(gate)?;
-                return Err(BodyErr::Busy);
+                return Err(self.turned_away());
             };
             let share = if via_proxy {
                 let Some(share) = gate.forwarded.acquire_until(self.stop, self.poll, deadline)
                 else {
                     drop(reader);
-                    self.restore_handler(gate)?;
-                    return Err(BodyErr::Busy);
+                    return Err(self.turned_away());
                 };
                 Some(share)
             } else {
@@ -866,36 +923,26 @@ impl Request<'_> {
             };
             let Some(permit) = gate.bodies.acquire_until(self.stop, self.poll, deadline) else {
                 drop((share, reader));
-                self.restore_handler(gate)?;
-                return Err(BodyErr::Busy);
+                return Err(self.turned_away());
             };
             slot = Some((permit, share, reader));
             self.body.cap_deadline(deadline);
         }
         let mut bytes = Vec::new();
-        let read = (&mut self.body)
-            .take(limit as u64 + 1)
-            .read_to_end(&mut bytes);
+        let read = self.drain_body(limit, &mut bytes);
         drop(slot);
-        if let Some(gate) = self.gate {
-            self.restore_handler(gate)?;
+        if !self.resume_handler() {
+            return Err(BodyErr::Unreadable);
         }
-        read.map_err(|_| BodyErr::Unreadable)?;
-        if bytes.len() > limit {
-            return Err(BodyErr::TooLarge);
-        }
-        Ok(bytes)
+        read.map(|()| bytes)
     }
 
-    fn restore_handler(&mut self, gate: &Gate) -> Result<(), BodyErr> {
-        if self.handler.is_none() {
-            self.handler = Some(
-                gate.handlers
-                    .acquire(self.stop, self.poll)
-                    .ok_or(BodyErr::Unreadable)?,
-            );
+    fn turned_away(&self) -> BodyErr {
+        if self.resume_handler() {
+            BodyErr::Busy
+        } else {
+            BodyErr::Unreadable
         }
-        Ok(())
     }
 
     pub(crate) fn body_length(&self) -> Option<usize> {
@@ -926,24 +973,24 @@ impl Request<'_> {
             stop: self.stop,
             poll: self.poll,
             stall: self.stall,
+            rate: self.rate,
             close: true,
             responded: false,
             trusted_identity: Some(identity),
-            handler: None,
-            gate: None,
+            handler: self.handler,
+            gate: self.gate,
             ready: true,
         }
     }
 
-    pub(crate) fn as_reader(&mut self) -> &mut dyn Read {
-        &mut self.body
-    }
-
+    /// Writes the answer. The work is done once there is one, so the handler permit goes back first: a client that
+    /// reads slowly holds its connection, and a streamed file or archive its transfer slot.
     pub(crate) fn respond(&mut self, response: Response) -> io::Result<()> {
         if self.responded {
             return Err(io::Error::other("responded twice"));
         }
         self.responded = true;
+        self.yield_handler();
         let close = self.must_close() || response.len.is_none();
         let mut head = String::with_capacity(256);
         let _ = write!(
@@ -967,7 +1014,9 @@ impl Request<'_> {
             stop: self.stop,
             poll: self.poll,
             stall: self.stall,
-            progress: Instant::now(),
+            rate: self.rate,
+            waited: Duration::ZERO,
+            written: 0,
         };
         writer.write_all(head.as_bytes())?;
         if self.method != "HEAD" {
@@ -1033,6 +1082,12 @@ pub(crate) struct Conns {
 const WAKE_BY_CONNECT: Duration = Duration::from_secs(2);
 
 impl Conns {
+    pub(crate) fn running(&self) -> bool {
+        self.acceptor
+            .as_ref()
+            .is_some_and(|acceptor| !acceptor.is_finished())
+    }
+
     pub(crate) fn close(mut self) {
         self.shutdown();
     }
@@ -1293,7 +1348,9 @@ fn connection(
                 stop,
                 poll: tune.poll,
                 stall: tune.write_stall,
-                progress: Instant::now(),
+                rate: tune.write_rate,
+                waited: Duration::ZERO,
+                written: 0,
             })
             .write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
             .is_err()
@@ -1335,6 +1392,7 @@ fn connection(
                 }),
             }
         };
+        let handler = Cell::new(Some(handler));
         let mut request = Request {
             method: head.method,
             url: head.url,
@@ -1345,10 +1403,11 @@ fn connection(
             stop,
             poll: tune.poll,
             stall: tune.write_stall,
+            rate: tune.write_rate,
             close: head.close,
             responded: false,
             trusted_identity: None,
-            handler: Some(handler),
+            handler: &handler,
             gate: Some(gate),
             ready,
         };
@@ -1367,6 +1426,9 @@ fn connection(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "linux")]
+    use std::net::Ipv4Addr;
+
     use super::*;
     use std::sync::mpsc;
 
@@ -1390,6 +1452,7 @@ mod tests {
             proxy_body_time: Duration::from_secs(60),
             per_peer: 16,
             write_stall: Duration::from_secs(1),
+            write_rate: 16 << 10,
             poll: Duration::from_millis(10),
         }
     }
@@ -1577,6 +1640,7 @@ mod tests {
     fn respond_sets_length_and_closes_on_undrained_body() {
         let (client, server) = pair();
         let stop = AtomicBool::new(false);
+        let handler = Cell::new(None);
         let mut request = Request {
             method: "GET".into(),
             url: "/".into(),
@@ -1587,10 +1651,11 @@ mod tests {
             stop: &stop,
             poll: Duration::from_millis(10),
             stall: Duration::from_secs(1),
+            rate: 16 << 10,
             close: false,
             responded: false,
             trusted_identity: None,
-            handler: None,
+            handler: &handler,
             gate: None,
             ready: true,
         };
@@ -1616,10 +1681,11 @@ mod tests {
             stop: &stop,
             poll: Duration::from_millis(10),
             stall: Duration::from_secs(1),
+            rate: 16 << 10,
             close: false,
             responded: false,
             trusted_identity: None,
-            handler: None,
+            handler: &handler,
             gate: None,
             ready: false,
         };
@@ -1812,7 +1878,7 @@ mod tests {
                         .unwrap_or_else(|e| e.into_inner())
                         .recv_timeout(Duration::from_secs(5));
                 } else {
-                    let _ = io::copy(request.as_reader(), &mut io::sink());
+                    let _ = request.body_into(1 << 10, &mut Vec::new());
                 }
                 let _ = request.respond(Response::from_string("ok"));
             }),
@@ -1843,6 +1909,43 @@ mod tests {
         let mut all = Vec::new();
         two.read_to_end(&mut all).unwrap();
         assert!(all.starts_with(b"HTTP/1.1 200"), "got {all:?}");
+        conns.close();
+    }
+
+    #[test]
+    fn a_client_that_keeps_reading_below_the_floor_is_cut_off() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        const LEN: usize = 64 << 20;
+        let conns = listen(
+            listener,
+            Arc::new(|request: &mut Request| {
+                let _ = request.respond(Response::from_string("x".repeat(LEN)));
+            }),
+            Arc::new(AtomicBool::new(false)),
+            Tune {
+                write_stall: Duration::from_millis(500),
+                write_rate: 32 << 20,
+                ..tune()
+            },
+            Vec::new(),
+        )
+        .unwrap();
+        let mut client = TcpStream::connect(addr).unwrap();
+        client
+            .write_all(b"GET / HTTP/1.1\r\nhost: h\r\n\r\n")
+            .unwrap();
+        // A read every 20 ms, so no single write ever stalls for the whole write_stall.
+        let (started, mut taken, mut buf) = (Instant::now(), 0, vec![0u8; 32 << 10]);
+        while started.elapsed() < Duration::from_secs(10) {
+            match client.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => taken += n,
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(started.elapsed() < Duration::from_secs(10), "never cut off");
+        assert!(taken < LEN, "{taken} bytes");
         conns.close();
     }
 
@@ -2004,14 +2107,44 @@ mod tests {
         conns.close();
     }
 
-    // The listener is dual-stack. Only ::1 is the proxy; a client that connects to 127.0.0.1 arrives as the
-    // untrusted ::ffff:127.0.0.1. (A connection to 127.0.0.2 would not do: Linux picks 127.0.0.1 as its
-    // source, which would make every "direct" client the proxy.)
-    const PROXY_HOST: &str = "::1";
-    const DIRECT_HOST: &str = "127.0.0.1";
+    // 127.0.0.1 is the proxy and 127.0.0.2 a direct client. Both are IPv4: a host with IPv6 turned off drops a
+    // connection to ::1 instead of refusing it.
+    #[cfg(target_os = "linux")]
+    const PROXY: Ipv4Addr = Ipv4Addr::LOCALHOST;
+    #[cfg(target_os = "linux")]
+    const DIRECT: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 2);
 
+    /// A connection whose source address is `source`; std connects before a source can be chosen.
+    #[cfg(target_os = "linux")]
+    fn connect_from(source: Ipv4Addr, port: u16) -> TcpStream {
+        use std::os::fd::FromRawFd;
+        let address = |ip: Ipv4Addr, port: u16| libc::sockaddr_in {
+            sin_family: libc::AF_INET as libc::sa_family_t,
+            sin_port: port.to_be(),
+            sin_addr: libc::in_addr {
+                s_addr: u32::from(ip).to_be(),
+            },
+            sin_zero: [0; 8],
+        };
+        let len = size_of::<libc::sockaddr_in>() as libc::socklen_t;
+        // SAFETY: socket takes no pointers.
+        let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+        assert!(fd >= 0, "{}", io::Error::last_os_error());
+        // SAFETY: fd is a socket this function just opened and nothing else owns.
+        let stream = unsafe { TcpStream::from_raw_fd(fd) };
+        let (from, to) = (address(source, 0), address(PROXY, port));
+        // SAFETY: from outlives the call and len is its size.
+        let bound = unsafe { libc::bind(fd, (&raw const from).cast(), len) };
+        assert_eq!(bound, 0, "{}", io::Error::last_os_error());
+        // SAFETY: to outlives the call and len is its size.
+        let connected = unsafe { libc::connect(fd, (&raw const to).cast(), len) };
+        assert_eq!(connected, 0, "{}", io::Error::last_os_error());
+        stream
+    }
+
+    #[cfg(target_os = "linux")]
     fn proxy_listener(proxy_time: Duration) -> (Conns, u16) {
-        let listener = TcpListener::bind("[::]:0").unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let conns = listen(
             listener,
@@ -2033,20 +2166,21 @@ mod tests {
                 proxy_body_time: proxy_time,
                 ..tune()
             },
-            vec![TrustedProxy::parse(PROXY_HOST).unwrap()],
+            vec![TrustedProxy::parse(&PROXY.to_string()).unwrap()],
         )
         .unwrap();
         (conns, port)
     }
 
+    #[cfg(target_os = "linux")]
     fn post_via(
-        host: &str,
+        source: Ipv4Addr,
         port: u16,
         client: Option<&str>,
         body: &str,
         declared: usize,
     ) -> TcpStream {
-        let mut stream = TcpStream::connect((host, port)).unwrap();
+        let mut stream = connect_from(source, port);
         let forwarded = client.map_or(String::new(), |c| format!("x-forwarded-for: {c}\r\n"));
         stream
             .write_all(
@@ -2059,6 +2193,7 @@ mod tests {
         stream
     }
 
+    #[cfg(target_os = "linux")]
     fn reply_of(mut stream: TcpStream, within: Duration) -> Vec<u8> {
         stream.set_read_timeout(Some(within)).unwrap();
         let mut buf = [0u8; 16];
@@ -2066,14 +2201,15 @@ mod tests {
         buf[..n].to_vec()
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn forwarded_clients_cannot_take_the_slot_direct_clients_need() {
         let (conns, port) = proxy_listener(Duration::from_millis(1500));
-        let _slow = post_via(PROXY_HOST, port, Some("198.51.100.1"), "x", 100);
+        let _slow = post_via(PROXY, port, Some("198.51.100.1"), "x", 100);
         thread::sleep(Duration::from_millis(150));
 
         // A direct client still gets the remaining slot while a forwarded reader is held.
-        let mut direct = post_via(DIRECT_HOST, port, None, "o", 2);
+        let mut direct = post_via(DIRECT, port, None, "o", 2);
         thread::sleep(Duration::from_millis(100));
         direct.write_all(b"k").unwrap();
         let direct = reply_of(direct, Duration::from_millis(400));
@@ -2081,7 +2217,7 @@ mod tests {
 
         // Another forwarded address waits for the proxy share although a slot is free, and is served
         // once the first reader's shorter hold ends.
-        let mut other = post_via(PROXY_HOST, port, Some("198.51.100.2"), "o", 2);
+        let mut other = post_via(PROXY, port, Some("198.51.100.2"), "o", 2);
         thread::sleep(Duration::from_millis(100));
         other.write_all(b"k").unwrap();
         other
@@ -2094,17 +2230,18 @@ mod tests {
         conns.close();
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_forwarded_reader_holds_its_slot_for_less_than_a_direct_one() {
         let (conns, port) = proxy_listener(Duration::from_millis(500));
         let started = Instant::now();
-        let forwarded = post_via(PROXY_HOST, port, Some("198.51.100.1"), "x", 100);
+        let forwarded = post_via(PROXY, port, Some("198.51.100.1"), "x", 100);
         let reply = reply_of(forwarded, Duration::from_millis(2500));
         assert!(reply.starts_with(b"HTTP/1.1 400"), "got {reply:?}");
         assert!(started.elapsed() < Duration::from_millis(2000));
 
         // The same trickle from a direct client is still being waited on after the forwarded limit.
-        let mut direct = post_via(DIRECT_HOST, port, None, "x", 100);
+        let mut direct = post_via(DIRECT, port, None, "x", 100);
         direct
             .set_read_timeout(Some(Duration::from_millis(1200)))
             .unwrap();

@@ -38,11 +38,6 @@ export function Menu({ name, email, theme }: { name: string; email: string | nul
     const result = await post("/api/v1/logout");
     // Only an answer that there is no session left counts as signed out; anything else must not look like it.
     if (result.ok || result.error.status === 401) {
-      try {
-        localStorage.removeItem("sentinel-csrf");
-      } catch {
-        // Storage is off, so there is nothing to clear.
-      }
       location.assign("/login?reason=signed-out");
       return;
     }

@@ -42,6 +42,8 @@ The browser holds one contiguous window of the log, at most 100,000 lines or 16 
 
 The previous interface had pages for the following. Until they return, use the command line or the [API](api.md): account and two-factor settings, [step-up](step-up.md), registration, email verification, password reset, invitations, organization settings and administration, queue, workers, publication state, history and [flaky tests](flaky-tests.md), platform administration and the [GitHub App](github-app.md) setup.
 
+What the controller asks of the pages that will bring them back: confirming an email address, or asking for a new link, takes the account's password unless its own session is open; granting or inviting an administrator, and approving `tenant:admin` or `platform:admin` on the consent page, takes a fresh [step-up](step-up.md); lists page with `after`, `limit` and `next`; removing a member takes an optional `reason`; deleting a secret destroys its value.
+
 #### Worker enrollment
 
 By command line: [worker enrollment](worker-enrollment.md).
@@ -76,7 +78,7 @@ The controller limits sign-in attempts per client address, so both ways to it mu
 
 ## Security
 
-- **Session.** `__Host-sentinel_session` is `HttpOnly`; this process forwards that one cookie and nothing else from the browser. Changes carry the CSRF token from the browser's storage, straight to the controller.
+- **Session.** `__Host-sentinel_session` is `HttpOnly`; this process forwards that one cookie and nothing else from the browser. For a change the browser asks the controller (`GET /me`) for the session's CSRF secret and keeps it only as long as the page, so a session begun on the consent or device page can act here too.
 - **Scripts.** Each page has its own nonce; `script-src` has no `unsafe-inline` and no `unsafe-eval`, and `style-src` allows no inline style. A nonce needs a page rendered per request, and pages are personal anyway, so `cacheComponents` stays off and every page is `private, no-store`.
 - **Job output.** Logs are drawn as text nodes. Artifact previews are fetched as downloads, never opened as documents.
 - **Return addresses** are paths on this origin, or `/`.
@@ -111,6 +113,6 @@ There is no component library, state library, fetch wrapper or icon set.
 
 ## Known limits
 
-- The feed reads at most 40 repositories and says how many it left out; the controller lists at most 100 per organization. A feed endpoint in the controller would remove both.
+- The feed reads at most 40 repositories and says how many it left out. A feed endpoint in the controller would remove that.
 - A run shows no commit subject or author: the controller does not record them.
 - Line numbers are unknown after a jump into the middle of a log.

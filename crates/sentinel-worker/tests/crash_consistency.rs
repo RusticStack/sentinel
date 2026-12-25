@@ -1200,19 +1200,14 @@ fn traced_syscalls() -> &'static str {
      fallocate,copy_file_range,sendfile"
 }
 
-fn enabled(var: &str) -> bool {
-    if std::env::var_os(var).is_some() {
-        return true;
-    }
-    eprintln!("skipped: set {var}=1 to run");
-    false
+fn require(var: &str) {
+    assert!(std::env::var_os(var).is_some(), "set {var}=1");
 }
 
 #[test]
+#[ignore = "needs strace: SENTINEL_CRASH_TESTS=1"]
 fn posix_crash_states() {
-    if !enabled("SENTINEL_CRASH_TESTS") {
-        return;
-    }
+    require("SENTINEL_CRASH_TESTS");
     let temp = tempfile::tempdir().unwrap();
     let base = fs::canonicalize(temp.path()).unwrap();
     let root = base.join("root");
@@ -1408,10 +1403,9 @@ impl Drop for Flakey {
 }
 
 #[test]
+#[ignore = "needs root and dm-flakey: SENTINEL_POWER_LOSS_TESTS=1"]
 fn power_cut_on_dm_flakey() {
-    if !enabled("SENTINEL_POWER_LOSS_TESTS") {
-        return;
-    }
+    require("SENTINEL_POWER_LOSS_TESTS");
     let golden = golden();
     let total = golden.ops.len();
     let big_start = golden

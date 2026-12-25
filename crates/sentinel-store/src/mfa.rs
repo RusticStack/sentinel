@@ -488,42 +488,20 @@ fn reissue(
     Ok(codes)
 }
 
-pub fn disable(store: &Store, session: &Session, policy: Policy, now: UnixMillis) -> Result<()> {
-    session.require_step_up(policy, now)?;
-    let user = session.user;
-    store.writer().write(move |tx| remove(tx, user, None, now))
-}
-
 pub fn disable_host_local(store: &Store, user: UserId, now: UnixMillis) -> Result<()> {
-    store
-        .writer()
-        .write(move |tx| remove(tx, user, Some(true), now))
-}
-
-fn remove(
-    tx: &rusqlite::Transaction<'_>,
-    user: UserId,
-    host_local: Option<bool>,
-    now: UnixMillis,
-) -> Result<()> {
-    let removed = tx.execute("DELETE FROM mfa_totp WHERE user_id = ?1", [user.as_bytes()])?;
-    if removed == 0 {
-        return Err(Error::NotFound);
-    }
-    tx.execute(
-        "DELETE FROM mfa_recovery_codes WHERE user_id = ?1",
-        [user.as_bytes()],
-    )?;
-    tx.execute(
-        "UPDATE sessions SET revoked_ms = ?2 WHERE user_id = ?1 AND revoked_ms IS NULL",
-        params![user.as_bytes(), now.0],
-    )?;
-    audit(
-        tx,
-        Event::MfaDisabled,
-        host_local.is_none().then_some(user),
-        Some(user),
-        host_local.unwrap_or(false),
-        None,
-    )
+    store.writer().write(move |tx| {
+        let removed = tx.execute("DELETE FROM mfa_totp WHERE user_id = ?1", [user.as_bytes()])?;
+        if removed == 0 {
+            return Err(Error::NotFound);
+        }
+        tx.execute(
+            "DELETE FROM mfa_recovery_codes WHERE user_id = ?1",
+            [user.as_bytes()],
+        )?;
+        tx.execute(
+            "UPDATE sessions SET revoked_ms = ?2 WHERE user_id = ?1 AND revoked_ms IS NULL",
+            params![user.as_bytes(), now.0],
+        )?;
+        audit(tx, Event::MfaDisabled, None, Some(user), true, None)
+    })
 }

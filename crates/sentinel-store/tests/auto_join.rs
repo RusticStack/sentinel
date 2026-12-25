@@ -33,6 +33,15 @@ fn at(ms: i64) -> UnixMillis {
     UnixMillis(ms)
 }
 
+/// Opens a link as the person who signed up with `PASSWORD`.
+fn confirm(store: &Store, secret: &Secret, now: i64) -> Confirmation {
+    let claimant = email::Claimant {
+        password: Some(PASSWORD),
+        ..Default::default()
+    };
+    email::confirm(store, secret, claimant, Policy::default(), at(now)).unwrap()
+}
+
 struct Fixture {
     dir: tempfile::TempDir,
     store: Store,
@@ -98,9 +107,9 @@ impl Fixture {
     fn verified(&self, address: &str) -> UserId {
         let user = self.claim(address);
         let secret = self.link(user);
-        match email::confirm(&self.store, &secret, at(20)).unwrap() {
+        match confirm(&self.store, &secret, 20) {
             Confirmation::Verified { user: got, .. } => assert_eq!(got, user),
-            Confirmation::Refused => panic!("verification refused"),
+            other => panic!("verification refused: {other:?}"),
         }
         user
     }
@@ -408,7 +417,7 @@ fn an_account_waiting_for_approval_joins_only_once_admitted() {
     // A proven mailbox plus a domain match is not an approval; the operator must still admit the account.
     let secret = f.link(pending);
     assert!(matches!(
-        email::confirm(&f.store, &secret, at(20)).unwrap(),
+        confirm(&f.store, &secret, 20),
         Confirmation::Verified { .. }
     ));
     assert_eq!(f.memberships_of(pending), 0);
@@ -432,10 +441,7 @@ fn a_suspended_account_cannot_confirm_an_address_or_auto_join() {
         .writer()
         .write(move |tx| local_auth::set_active(tx, Authority::HostLocal, user, false, at(12)))
         .unwrap();
-    assert_eq!(
-        email::confirm(&f.store, &secret, at(20)).unwrap(),
-        Confirmation::Refused
-    );
+    assert_eq!(confirm(&f.store, &secret, 20), Confirmation::Refused);
     assert_eq!(f.memberships_of(user), 0);
     assert_eq!(f.tenants_named(SLUG), 0);
     assert_eq!(f.count(Event::EmailVerified), 0);
@@ -552,7 +558,7 @@ fn simultaneous_verifications_create_the_organization_once() {
         for (_, secret) in &users {
             scope.spawn(move || {
                 assert!(matches!(
-                    email::confirm(store, secret, at(20)).unwrap(),
+                    confirm(store, secret, 20),
                     Confirmation::Verified { .. }
                 ));
             });
@@ -895,7 +901,7 @@ fn an_unverified_account_is_looked_at_again_until_it_can_join() {
     assert_eq!(marked(&f), 0, "not eligible, so not checked");
     let secret = f.link(user);
     assert!(matches!(
-        email::confirm(&f.store, &secret, at(70)).unwrap(),
+        confirm(&f.store, &secret, 70),
         Confirmation::Verified { .. }
     ));
     assert_eq!(f.role_in(SLUG, user), 3);
@@ -923,7 +929,7 @@ fn a_platform_administrator_is_never_joined_by_domain_and_is_checked_again_once_
     set_flag(1);
     let secret = f.link(user);
     assert!(matches!(
-        email::confirm(&f.store, &secret, at(20)).unwrap(),
+        confirm(&f.store, &secret, 20),
         Confirmation::Verified { .. }
     ));
     f.sign_in("ana@example.com");

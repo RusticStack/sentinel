@@ -2,6 +2,12 @@
 # behind the reverse proxy that terminates TLS for the public origin (the
 # controller's `public_url`). Built with `pnpm -C web build` on the same
 # architecture; install the contents of web/.next/standalone as /opt/sentinel/web.
+#
+#   useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin sentinel-web
+#
+# Its own account, never the controller's: this process parses requests from the
+# Internet and needs nothing on the host but its own code, so a flaw in it must
+# not reach the controller's database, master key or credentials.
 [Unit]
 Description=Sentinel web interface
 After=network.target sentinel-server.service
@@ -9,7 +15,8 @@ Wants=sentinel-server.service
 
 [Service]
 Type=simple
-User=sentinel
+User=sentinel-web
+Group=sentinel-web
 Environment=NODE_ENV=production
 Environment=HOST=127.0.0.1
 Environment=PORT=3000
@@ -21,11 +28,41 @@ Environment=SENTINEL_API=http://127.0.0.1:7080
 # Environment=SENTINEL_CLIENT_IP_HEADER=x-forwarded-for
 ExecStart=/usr/bin/node /opt/sentinel/web/server.mjs
 Restart=on-failure
-NoNewPrivileges=true
-ProtectSystem=strict
-ProtectHome=true
-PrivateTmp=true
+RestartSec=2s
+UMask=0077
+
+# Resource limits: starting points, not measured ceilings.
 MemoryMax=512M
+TasksMax=256
+LimitCORE=0
+
+# Sandbox. MemoryDenyWriteExecute is absent because V8 compiles code at run time.
+InaccessiblePaths=-/var/lib/sentinel -/var/lib/sentinel-worker -/etc/sentinel
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateMounts=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RemoveIPC=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
 
 [Install]
 WantedBy=multi-user.target

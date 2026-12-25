@@ -53,6 +53,14 @@ impl Seed {
         Seed::from_bytes(secret.as_ref())
     }
 
+    /// The code an authenticator holding this seed shows at `unix_seconds`.
+    pub fn code_at(&self, unix_seconds: u64) -> Result<String, MfaError> {
+        Ok(self
+            .totp("sentinel", "check")?
+            .generate(unix_seconds)
+            .to_string())
+    }
+
     /// Contains the seed, so it is shown exactly once, at enrollment.
     pub fn provisioning_uri(&self, issuer: &str, account: &str) -> Result<String, MfaError> {
         self.totp(issuer, account)?
@@ -161,10 +169,7 @@ mod tests {
     fn drift_is_one_step_either_side_and_the_step_is_reported() {
         let seed = Seed::generate();
         let now = 1_700_000_000u64;
-        let code = {
-            let totp = seed.totp("sentinel", "check").unwrap();
-            totp.generate(now).to_string()
-        };
+        let code = seed.code_at(now).unwrap();
         assert_eq!(check(&seed, &code, now), Some(now / STEP_SECONDS));
         assert!(check(&seed, &code, now + STEP_SECONDS).is_some());
         assert!(check(&seed, &code, now - STEP_SECONDS).is_some());

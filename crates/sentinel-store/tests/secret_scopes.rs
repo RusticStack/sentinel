@@ -431,9 +431,10 @@ fn every_sealed_row_is_resealed_so_old_keys_can_be_retired() {
         b"n",
     )
     .unwrap();
-    assert_eq!(s.store.read(|c| reseal::stale(c, &rotated)).unwrap(), 4);
+    // The revoked version holds nothing to reseal.
+    assert_eq!(s.store.read(|c| reseal::stale(c, &rotated)).unwrap(), 3);
     let progress = reseal::reseal_all(&s.store, rotated.clone()).unwrap();
-    assert_eq!((progress.examined, progress.resealed), (5, 4));
+    assert_eq!((progress.examined, progress.resealed), (4, 3));
     assert_eq!(s.store.read(|c| reseal::stale(c, &rotated)).unwrap(), 0);
     assert_eq!(
         reseal::reseal_all(&s.store, rotated.clone())
@@ -455,7 +456,7 @@ fn every_sealed_row_is_resealed_so_old_keys_can_be_retired() {
     let rows: Vec<Vec<u8>> = s
         .store
         .read(|c| {
-            let mut stmt = c.prepare("SELECT sealed FROM secret_versions")?;
+            let mut stmt = c.prepare("SELECT sealed FROM secret_versions WHERE revoked=0")?;
             Ok(stmt
                 .query_map([], |r| r.get(0))?
                 .collect::<rusqlite::Result<Vec<_>>>()?)
@@ -464,6 +465,8 @@ fn every_sealed_row_is_resealed_so_old_keys_can_be_retired() {
     assert!(rows.iter().all(|r| key_id(r) == Some(retired.active_id())));
     for sql in [
         "UPDATE secret_versions SET sealed=sealed||x'00'",
+        "UPDATE secret_versions SET revoked=1",
+        "UPDATE secrets SET active=0,current_version=current_version-1",
         "UPDATE secret_versions SET sealed=x'02'||x'00000001'||substr(sealed,6)",
         "UPDATE mfa_totp SET sealed_seed=x'02'||x'00000001'||substr(sealed_seed,6)",
     ] {
@@ -475,4 +478,129 @@ fn every_sealed_row_is_resealed_so_old_keys_can_be_retired() {
             "{sql}"
         );
     }
+}
+
+fn revoked_values(store: &Store) -> Vec<Vec<u8>> {
+    store
+        .read(|c| {
+            let mut stmt = c.prepare("SELECT sealed FROM secret_versions WHERE revoked=1")?;
+            Ok(stmt
+                .query_map([], |r| r.get(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+        .unwrap()
+}
+
+#[test]
+fn revoking_or_deleting_a_secret_erases_its_ciphertext_from_the_database_file() {
+    let s = scoped();
+    let admin = principal(s.admin, P::ALL);
+    let scope = Scope::Repo(s.repo_a);
+    // One value that fits a page and one that spills over many.
+    for (name, value) in [("SMALL", &b"small value"[..]), ("LARGE", &[b'x'; 40_000])] {
+        for expected in [0, 1] {
+            put_with(&s.store, s.key.clone(), admin, scope, name, expected, value).unwrap();
+        }
+    }
+    let ciphertexts: Vec<Vec<u8>> = s
+        .store
+        .read(|c| {
+            let mut stmt = c.prepare("SELECT sealed FROM secret_versions")?;
+            Ok(stmt
+                .query_map([], |r| r.get(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+        .unwrap();
+    assert_eq!(ciphertexts.len(), 4);
+    for name in ["SMALL", "LARGE"] {
+        s.store
+            .writer()
+            .write(move |tx| secrets::revoke_version(tx, admin, scope, name, 1, NOW))
+            .unwrap();
+        s.store
+            .writer()
+            .write(move |tx| secrets::delete(tx, admin, scope, name, 2, NOW))
+            .unwrap();
+    }
+    assert_eq!(revoked_values(&s.store).len(), 4);
+    let path = s.dir.path().to_owned();
+    let Scoped { store, dir, .. } = s;
+    drop(store);
+    let database = std::fs::read_dir(&path)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|p| p.extension().is_some_and(|e| e == "sqlite"))
+        .unwrap();
+    let conn = rusqlite::Connection::open(&database).unwrap();
+    conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+        .unwrap();
+    let bytes = std::fs::read(&database).unwrap();
+    for sealed in &ciphertexts {
+        // A long value is stored in page-sized pieces, so look for pieces well inside one.
+        for piece in sealed[5..].chunks_exact(16).step_by(16) {
+            assert!(
+                !bytes.windows(piece.len()).any(|w| w == piece),
+                "ciphertext is left in the database file"
+            );
+        }
+    }
+    drop(dir);
+}
+
+#[test]
+fn a_deleted_name_is_set_again_with_the_next_version_and_no_old_access() {
+    let s = scoped();
+    let admin = principal(s.admin, P::ALL);
+    let (tenant, repo) = (s.tenant, s.repo_a);
+    let scope = Scope::Tenant(tenant);
+    put_as(&s, admin, scope, "TOKEN").unwrap();
+    s.store
+        .writer()
+        .write(move |tx| {
+            secrets::allow_repo(tx, admin, tenant, "TOKEN", repo, true, NOW)?;
+            secrets::bind_named(tx, admin, repo, "", "", "TOKEN", true, false, NOW)
+        })
+        .unwrap();
+    s.store
+        .writer()
+        .write(move |tx| secrets::delete(tx, admin, scope, "TOKEN", 1, NOW))
+        .unwrap();
+    // A writer that last saw version 1 must not undo the deletion.
+    let set = |expected| {
+        put_with(
+            &s.store,
+            s.key.clone(),
+            admin,
+            scope,
+            "TOKEN",
+            expected,
+            b"new value",
+        )
+    };
+    assert!(matches!(set(1), Err(Error::Conflict)));
+    let again = set(0).unwrap();
+    assert_eq!((again.version, again.active), (2, true));
+    assert!(matches!(set(0), Err(Error::Conflict)));
+    let allowed = s
+        .store
+        .read(|c| secrets::list_allowed(c, admin, tenant, "TOKEN", None, 10))
+        .unwrap();
+    assert!(allowed.is_empty());
+    assert!(matches!(
+        s.store
+            .read(|c| secrets::resolve(c, repo, "build", "test", "TOKEN")),
+        Err(Error::NotFound)
+    ));
+    s.store
+        .writer()
+        .write(move |tx| {
+            secrets::allow_repo(tx, admin, tenant, "TOKEN", repo, true, NOW)?;
+            secrets::bind_named(tx, admin, repo, "", "", "TOKEN", true, false, NOW)
+        })
+        .unwrap();
+    let resolved = s
+        .store
+        .read(|c| secrets::resolve(c, repo, "build", "test", "TOKEN"))
+        .unwrap();
+    assert_eq!(resolved.version, 2);
 }
