@@ -132,6 +132,47 @@ pub fn identify(
     })
 }
 
+/// The credential an open stream was admitted with, kept to ask again whether it still stands. Asking neither counts as
+/// use nor extends a session: a page left open does not keep its reader signed in.
+pub(crate) enum Presented {
+    Token(Secret),
+    Access(Secret),
+    Session(Secret),
+}
+
+impl Presented {
+    pub(crate) fn of(
+        authorization: Option<&str>,
+        cookie_header: Option<&str>,
+    ) -> Option<Presented> {
+        match authorization {
+            Some(header) => Some(match oauth::bearer(header)? {
+                Bearer::Credential(secret) => Presented::Token(secret),
+                Bearer::Access(secret) => Presented::Access(secret),
+            }),
+            None => cookie::read(cookie::SESSION_COOKIE, cookie_header?).map(Presented::Session),
+        }
+    }
+
+    /// Who the credential names and what it may do now; `NotFound` once it no longer stands.
+    pub(crate) fn principal(
+        &self,
+        conn: &sentinel_store::Connection,
+        now: UnixMillis,
+    ) -> Result<(Principal, Scopes), StoreError> {
+        let principal = match self {
+            Presented::Token(secret) => tokens::authenticate(conn, secret, now)?.principal,
+            Presented::Session(secret) => local_auth::authenticate(conn, secret, now)?.principal(),
+            Presented::Access(secret) => {
+                let found =
+                    sentinel_store::oauth::authenticate_access(conn, secret, Audience::Api, now)?;
+                return Ok((found.principal, found.scopes));
+            }
+        };
+        Ok((principal, Scopes::from_permissions(principal.permissions)))
+    }
+}
+
 pub(crate) fn identify_mcp(
     store: &Store,
     authorization: Option<&str>,

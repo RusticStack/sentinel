@@ -597,6 +597,15 @@ fn probes(t: &Target) -> Vec<Probe> {
     let mut failure = get(v1(&format!("/attempts/{}/failure", t.attempt)));
     failure.owner_reads = false;
     list.push(failure);
+    // Not read as the owner here: a stream of a live run does not end.
+    for path in [
+        format!("/runs/{}/events", t.run),
+        format!("/attempts/{}/logs/stream", t.attempt),
+    ] {
+        let mut stream = get(v1(&path));
+        stream.owner_reads = false;
+        list.push(stream);
+    }
     list.push(get(v1(&format!("/runs?repository={org}/{repo}"))));
     let mut secret_headers = vec![("if-match", "1"), ("idempotency-key", "isolation")];
     let mut put = change(

@@ -1247,6 +1247,7 @@ dependencies = [
  "form_urlencoded",
  "libc",
  "ring",
+ "rustix",
  "sentinel-auth",
  "sentinel-core",
  "sentinel-github",
