@@ -10,7 +10,6 @@ use std::fmt;
 pub enum RunnerOs {
     Ubuntu2404,
     Ubuntu2404Arm,
-    Windows2025,
 }
 
 impl RunnerOs {
@@ -18,12 +17,7 @@ impl RunnerOs {
         match self {
             Self::Ubuntu2404 => "ubuntu-2404",
             Self::Ubuntu2404Arm => "ubuntu-2404-arm",
-            Self::Windows2025 => "windows-2025",
         }
-    }
-
-    pub const fn is_windows(self) -> bool {
-        matches!(self, Self::Windows2025)
     }
 
     pub const fn is_arm(self) -> bool {
@@ -68,7 +62,6 @@ impl RunnerClass {
         let os = match os {
             "ubuntu-2404" => RunnerOs::Ubuntu2404,
             "ubuntu-2404-arm" => RunnerOs::Ubuntu2404Arm,
-            "windows-2025" => RunnerOs::Windows2025,
             _ => return None,
         };
         Some(Self { vcpus: n, os })
@@ -191,13 +184,6 @@ mod tests {
             })
         );
         assert_eq!(
-            RunnerClass::parse("sentinel-16vcpu-windows-2025"),
-            Some(RunnerClass {
-                vcpus: 16,
-                os: RunnerOs::Windows2025
-            })
-        );
-        assert_eq!(
             RunnerClass::parse("sentinel-2vcpu-ubuntu-2404-arm").map(|c| c.os),
             Some(RunnerOs::Ubuntu2404Arm)
         );
@@ -208,7 +194,6 @@ mod tests {
             "blacksmith-4vcpu-ubuntu-2404",
             "4vcpu-ubuntu-2404",
             "sentinel-ubuntu-2404",
-            "sentinel-windows-2025",
             "sentinel-0vcpu-ubuntu-2404",
             "sentinel-04vcpu-ubuntu-2404",
             "sentinel-129vcpu-ubuntu-2404",
@@ -216,7 +201,7 @@ mod tests {
             "sentinel-2vcpu-ubuntu-2204",
             "sentinel-2vcpu-ubuntu-2404-extra",
             "sentinel-+2vcpu-ubuntu-2404",
-            "sentinel-2vcpu-Windows-2025",
+            "sentinel-2vcpu-windows-2025",
             "SENTINEL-2vcpu-ubuntu-2404",
         ] {
             assert_eq!(RunnerClass::parse(other), None, "{other}");
@@ -245,7 +230,7 @@ mod tests {
         );
         assert_eq!(RunnerClass::of_labels(Vec::<&str>::new()), Labelled::None);
         assert_eq!(
-            RunnerClass::of_labels(["sentinel-2vcpu-ubuntu-2404", "sentinel-8vcpu-windows-2025"]),
+            RunnerClass::of_labels(["sentinel-2vcpu-ubuntu-2404", "sentinel-8vcpu-ubuntu-2404"]),
             Labelled::Conflict
         );
     }
@@ -254,7 +239,7 @@ mod tests {
     fn a_class_renders_as_the_label_it_came_from() {
         for label in [
             "sentinel-2vcpu-ubuntu-2404",
-            "sentinel-64vcpu-windows-2025",
+            "sentinel-64vcpu-ubuntu-2404",
             "sentinel-1vcpu-ubuntu-2404-arm",
         ] {
             assert_eq!(RunnerClass::parse(label).unwrap().to_string(), label);

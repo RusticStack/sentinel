@@ -250,6 +250,27 @@ fn a_guest_runs_steps_with_the_workspace_and_brings_back_what_the_host_reads() {
 
 #[test]
 #[ignore = "needs a KVM host: SENTINEL_MICROVM_TESTS=1"]
+fn a_program_that_does_not_exist_is_an_error_and_the_guest_goes_on() {
+    let setup = setup();
+    pull();
+    let root = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let (_, vm) = start(root.path(), &setup, workspace.path(), &[]);
+    let missing = StepCommand {
+        argv: vec!["/no/such/program".into()],
+        ..sh("", 60)
+    };
+    for _ in 0..200 {
+        let error = vm.exec(&missing, &[]).unwrap_err().to_string();
+        assert!(error.contains("No such file"), "{error}");
+    }
+    let after = vm.exec(&sh("echo alive", 60), &[]).unwrap();
+    assert_eq!(text(&after.stdout), "alive");
+    vm.destroy().unwrap();
+}
+
+#[test]
+#[ignore = "needs a KVM host: SENTINEL_MICROVM_TESTS=1"]
 fn strays_are_cleared_and_oom_kills_counted() {
     let setup = setup();
     pull();

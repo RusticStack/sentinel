@@ -264,8 +264,7 @@ SENTINEL_AUTO_JOIN_DOMAINS="example.com=engineering, example.org, bücher.exampl
 ```
 
 - Each entry is a **label**, exactly as a workflow's `runs-on:` names it:
-  `sentinel-<n>vcpu-ubuntu-2404`, `sentinel-<n>vcpu-windows-2025` or
-  `sentinel-<n>vcpu-ubuntu-2404-arm`, with `n` from 1 to 128 and no leading zero. The memory and
+  `sentinel-<n>vcpu-ubuntu-2404` or `sentinel-<n>vcpu-ubuntu-2404-arm`, with `n` from 1 to 128 and no leading zero. The memory and
   disk behind a class are the ones the worker that serves it runs, not a setting.
 - At most 32 classes; a duplicate or a malformed entry refuses the whole file, and the controller
   does not start (`cannot load runner class policy`). The file names no host, no credential and no
