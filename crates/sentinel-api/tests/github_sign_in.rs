@@ -885,6 +885,7 @@ fn pending_and_merely_matching_accounts_get_no_session_and_no_link() {
         let done = browser.callback(&back);
         assert_eq!(done.status, 403, "{}", done.text);
         assert!(done.text.contains("No active Sentinel account"));
+        assert!(done.text.contains(r#"<a href="/">"#), "a way on");
         assert!(
             done.set_cookies()
                 .iter()

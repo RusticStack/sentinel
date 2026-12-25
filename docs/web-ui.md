@@ -26,9 +26,27 @@ No upload, stream or change passes through Next.js, so its limits on bodies and 
 | `/` | The newest runs across the reader's repositories; with `?repo=org/name`, one repository's runs, searchable by branch, pull request or commit |
 | `/runs/{run}` | State, origin, why jobs failed, all jobs on one time axis, artifacts with file previews, caches; canceling and running again |
 | `/runs/{run}/logs/{attempt}` | The log of any attempt; `?seq=N&row=K` names line K of frame N |
-| `/login` | Password and GitHub sign-in |
+| `/account` | The account's address, password, authenticator app and recovery codes, GitHub link, and the apps signed in as it |
+| `/setup/github` | The deployment's [GitHub App](github-app.md): creating it, and installing it for the organizations the reader administers. GitHub returns to `/setup/github/created` and `/setup/github/installed` |
+| `/login`, `/register`, `/forgot-password` | Password and GitHub sign-in; sign-up as the [registration policy](admission.md#registration-policy) allows; who can set a new password |
+| `/verify-email`, `/invitations/accept` | The pages the mailed links open |
+| `/setup` | [First-run setup](#first-run-setup) |
 
 A read that failed is shown as a failure with a way to try again, never as an empty list (`Loaded<T>` in `src/api/loaded.ts`; `Load` in `src/ui/load.tsx` cannot render a value without its failure).
+
+### Accounts and links
+
+- **One-time links** carry their secret behind the `#`. The page takes it out of the address bar and spends it only when the person presses the button. Confirming an address takes the account's password, or a session of that account in this browser.
+- **An invitation** waits in the tab's session storage, for at most ten minutes, while the person signs in by password or on GitHub.
+- **Step-up** is one dialog for every page: a change goes through `withStepUp` (`src/ui/step-up.tsx`), which asks for the [proof](step-up.md) only when the controller refuses for want of one, and then makes the change once more.
+- **Secrets shown once** stay in a dialog that closes only when the person says they are saved.
+- **Refusals** are told apart by `details.reason` ([API](api.md#refusal-reasons)), never by the message.
+- **GitHub sign-in** that fails ends on a page of the controller. Its link leads to `/login`, which says what to do and keeps the page that was wanted.
+- **The controller's own pages**, `/device` and `/oauth/authorize`, share the session both ways: a sign-in on either side holds on the other, and `/login?next=` may name them.
+
+#### First-run setup
+
+While `GET /setup` says that setup is open, sign-in leads to the wizard: the [setup token](configuration.md#first-run-setup-without-a-shell), the administrator, who gets accounts, the deployment and its first organization, a test message, a review. Everything is created in one request at the end. The answers survive a reload in the tab's session storage; the token and the password are never stored. Afterwards the wizard offers to set up an authenticator app.
 
 ### Live updates
 
@@ -40,17 +58,13 @@ The browser holds one contiguous window of the log, at most 100,000 lines or 16 
 
 ### Pages not yet moved to this interface
 
-The previous interface had pages for the following. Until they return, use the command line or the [API](api.md): account and two-factor settings, [step-up](step-up.md), registration, email verification, password reset, invitations, organization settings and administration, queue, workers, publication state, history and [flaky tests](flaky-tests.md), platform administration and the [GitHub App](github-app.md) setup.
+The previous interface had pages for the following. Until they return, use the command line or the [API](api.md): organization settings and administration, queue, workers, publication state, history and [flaky tests](flaky-tests.md), and platform administration.
 
-What the controller asks of the pages that will bring them back: confirming an email address, or asking for a new link, takes the account's password unless its own session is open; granting or inviting an administrator, and approving `tenant:admin` or `platform:admin` on the consent page, takes a fresh [step-up](step-up.md); lists page with `after`, `limit` and `next`; removing a member takes an optional `reason`; deleting a secret destroys its value.
+What the controller asks of the pages that will bring them back: granting or inviting an administrator takes a fresh [step-up](step-up.md); lists page with `after`, `limit` and `next`; removing a member takes an optional `reason`; deleting a secret destroys its value.
 
 #### Worker enrollment
 
 By command line: [worker enrollment](worker-enrollment.md).
-
-#### First-run setup
-
-By command line: `sentinel admin` on the controller's host ([onboarding](onboarding.md)).
 
 ## Running it
 
@@ -82,6 +96,7 @@ The controller limits sign-in attempts per client address, so both ways to it mu
 - **Scripts.** Each page has its own nonce; `script-src` has no `unsafe-inline` and no `unsafe-eval`, and `style-src` allows no inline style. A nonce needs a page rendered per request, and pages are personal anyway, so `cacheComponents` stays off and every page is `private, no-store`.
 - **Job output.** Logs are drawn as text nodes. Artifact previews are fetched as downloads, never opened as documents.
 - **Return addresses** are paths on this origin, or `/`.
+- **Forms** may go to this origin and to `https://github.com`, where creating the GitHub App ends. The two pages GitHub returns to are answered with a reload when the visit starts on another site, because the session cookie is `SameSite=Strict`.
 
 ## Go routes
 
@@ -116,3 +131,5 @@ There is no component library, state library, fetch wrapper or icon set.
 - The feed reads at most 40 repositories and says how many it left out. A feed endpoint in the controller would remove that.
 - A run shows no commit subject or author: the controller does not record them.
 - Line numbers are unknown after a jump into the middle of a log.
+- The account page lists apps but not the sessions in other browsers, and does not change the display name: the controller has no route for either.
+- The sign-up page learns that sign-up is closed only when the form is sent.

@@ -281,6 +281,21 @@ Quotas that reconnecting must not mint are still keyed on the proxy's address al
 
 Every message the controller queues (an address verification, an email invitation, or a storage threshold notice) is bounded per **recipient address**, whoever asked for it, on top of the per-account and per-client limits: at most **5 messages to one address per hour** and **at least 60 seconds between two messages of the same kind** to it. A request refused by this allowance sends nothing and leaves the link already mailed valid (the link is minted only when the message can be queued). The bounds are shared by every requester, so they cap the mail a stranger can make the deployment send to a victim, but they also mean a stranger can spend a victim's allowance: while it is spent, the holder's own resend waits (at most until the oldest message leaves the hour; `POST /me/email/resend` answers `429`, every unauthenticated or address-taking route still answers `202`), and an operator can still mint a link on the host with `sentinel admin account email-link` ([admission](admission.md#email-identity-and-email-invitations)). An invitation is not delayed by a verification message, or the reverse, and a storage threshold notice is a third kind of its own; all three count toward the hourly 5. Delivered messages keep counting for seven days of outbox retention, so delivery does not reset the allowance. Email-registered accounts that never verify their address are retired after seven days ([admission](admission.md#email-identity-and-email-invitations)).
 
+## Refusal reasons
+
+Where one route refuses with the same code for different causes, `details.reason` tells them apart. The value is part of the contract; the message is for people and may change.
+
+| Routes | Code | `details.reason` |
+|---|---|---|
+| `POST /register` | `forbidden` | `registration_closed`, `invitation_required`, `invitation_unusable` |
+| `POST /email/verify` | `forbidden` | `not_owner`: the link needs the password, or a session, of the account it belongs to |
+| `POST /setup`, `POST /setup/mail-test` | `forbidden` | `setup_token` |
+| `POST /mfa/enroll`, `POST /password` | `forbidden` | `wrong_password` |
+| `POST /mfa/enroll/confirm` | `forbidden` | `wrong_code` |
+| `POST /register`, `POST /email/verify`, `POST /email/resend`, `POST /setup`, `POST /setup/mail-test` | `forbidden` | `wrong_origin`: the request came from a page at another address than `public_url` |
+
+The GitHub App and tenant settings routes name theirs in the table above.
+
 ## Body limits
 
 A body longer than its limit is `413 payload_too_large` (`details.limit_bytes`; the OAuth endpoints answer `413 invalid_request` in their own error shape). A declared `Content-Length` over the limit is refused from the request head alone; a body without a length is cut off while it is read, one byte past the limit.

@@ -21,10 +21,13 @@ try {
   const cookie = "__Host-sentinel_session=fake";
   const run = "run_019b4c7e-0002-7000-8000-000000015838";
   const attempt = "att_019b4c7e-0022-7000-8000-000000174218";
-  const pages = { "run page": `/runs/${run}`, "log page": `/runs/${run}/logs/${attempt}`, "run feed": "/", "sign-in": "/login" };
+  const pages = { "run page": `/runs/${run}`, "log page": `/runs/${run}/logs/${attempt}`, "run feed": "/", "sign-in": "/login", "sign-up": "/register", "confirm address": "/verify-email", invitation: "/invitations/accept", account: "/account", "GitHub App": "/setup/github", "from GitHub": "/setup/github/created", setup: "/setup" };
+  const signedOut = ["sign-in", "sign-up", "confirm address", "invitation", "setup"];
   let over = false;
   for (const [name, address] of Object.entries(pages)) {
-    const response = await fetch(origin + address, { headers: name === "sign-in" ? {} : { cookie } });
+    // Setup is the last page here: while it is open, sign-in leads to it.
+    if (name === "setup") await fetch(`${origin}/__fake/account`, { method: "POST", body: JSON.stringify({ setup: { open: true, mail_configured: true } }) });
+    const response = await fetch(origin + address, { headers: signedOut.includes(name) ? {} : { cookie } });
     if (!response.ok) throw new Error(`${name}: status ${response.status}`);
     const html = await response.text();
     const files = new Set();

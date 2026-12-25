@@ -4,6 +4,7 @@
  * interface reads has the shape `src/api/types.ts` says, and that the main pages work on them.
  */
 import { spawnSync } from "node:child_process";
+import { createHmac } from "node:crypto";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { chromium, expect } from "@playwright/test";
@@ -92,6 +93,60 @@ try {
     await expect(page.getByText("beta is running again.")).toBeVisible();
     await expect(page.getByRole("button", { name: "Cancel beta" })).toBeVisible();
   });
+  await step("a password change is refused for what it is, and a new address waits for its link", async () => {
+    await page.goto("/account");
+    const password = page.getByRole("region", { name: "Password" });
+    await password.getByLabel("Current password").fill("not the password");
+    await password.getByLabel("New password").fill("twelve unrelated otters");
+    await password.getByRole("button", { name: "Change password" }).click();
+    await expect(password.getByText("That is not your current password.")).toBeVisible();
+    const email = page.getByRole("region", { name: "Email address" });
+    await email.getByRole("textbox").fill("root@example.com");
+    await email.getByRole("button", { name: /address$/ }).click();
+    await expect(email.getByText("root@example.com").first()).toBeVisible();
+    await expect(email.getByText("not confirmed")).toBeVisible();
+  });
+  await step("an authenticator app is set up, and a cold change asks for it", async () => {
+    const section = page.getByRole("region", { name: "Authenticator app" });
+    await section.getByLabel("Your password").fill(config.password);
+    await section.getByRole("button", { name: "Set up an app" }).click();
+    const key = (await section.getByText(/^([A-Z2-7]{4} )+[A-Z2-7]{1,4}$/).textContent())!.replaceAll(" ", "");
+    await section.getByLabel("Code from the app").fill(totp(key));
+    await section.getByRole("button", { name: "Turn it on" }).click();
+    const codes = page.getByRole("dialog", { name: "Save your recovery codes" });
+    const recovery = (await codes.getByRole("listitem").first().textContent())!;
+    await codes.getByLabel("I have saved them").check();
+    await codes.getByRole("button", { name: "Done" }).click();
+    await expect(section.getByText("10 recovery codes left.")).toBeVisible();
+
+    // A session that has just begun has proved nothing beyond the password.
+    await context.clearCookies();
+    await page.goto("/account");
+    await page.getByLabel("User name").fill(config.username);
+    await page.getByLabel("Password").fill(config.password);
+    await page.getByRole("button", { name: "Sign in", exact: true }).click();
+    await section.getByRole("button", { name: "Replace the codes" }).click();
+    await page.getByRole("button", { name: "Use a recovery code instead" }).click();
+    await page.getByLabel("Recovery code").fill(recovery);
+    await page.getByRole("button", { name: "Confirm", exact: true }).click();
+    const fresh = page.getByRole("dialog", { name: "Your new recovery codes" });
+    await expect(fresh.getByRole("listitem")).toHaveCount(10);
+    await fresh.getByLabel("I have saved them").check();
+    await fresh.getByRole("button", { name: "Done" }).click();
+  });
+  await step("the links' pages say what a wrong link is", async () => {
+    await page.goto(`/verify-email#token=${"0a".repeat(32)}`);
+    await page.getByRole("button", { name: "Confirm my address" }).click();
+    await expect(page.getByRole("heading", { name: "This link cannot be used" })).toBeVisible();
+    await page.goto(`/invitations/accept#token=sntl_${"0a".repeat(32)}`);
+    await page.getByRole("button", { name: "Accept the invitation" }).click();
+    await expect(page.getByRole("heading", { name: "This invitation cannot be used" })).toBeVisible();
+    await page.goto("/setup/github");
+    await expect(page.getByRole("heading", { name: "GitHub App", level: 1 })).toBeVisible();
+    await page.goto("/setup");
+    await expect(page.getByRole("heading", { name: "Sentinel is set up" })).toBeVisible();
+    await page.goto("/");
+  });
   await step("signing out ends the session", async () => {
     await page.getByRole("button", { name: config.username }).click();
     await page.getByRole("button", { name: "Sign out" }).click();
@@ -104,6 +159,15 @@ try {
   await browser.close();
 }
 
+/** The code an authenticator app shows for `key` now (RFC 6238: SHA-1, 30 s, 6 digits). */
+function totp(key: string): string {
+  const bits = [...key].map((letter) => "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567".indexOf(letter).toString(2).padStart(5, "0")).join("");
+  const counter = Buffer.alloc(8);
+  counter.writeBigUInt64BE(BigInt(Math.floor(Date.now() / 30_000)));
+  const mac = createHmac("sha1", Buffer.from(bits.match(/.{8}/g)!.map((byte) => Number.parseInt(byte, 2)))).update(counter).digest();
+  return String((mac.readUInt32BE(mac.at(-1)! & 15) & 0x7fffffff) % 1_000_000).padStart(6, "0");
+}
+
 /**
  * Writes the real responses down as literals that must satisfy their types, and lets the compiler judge. A literal is
  * checked in both directions: a field the type lacks is as much an error as one the response lacks.
@@ -114,6 +178,10 @@ async function contract() {
     ["Me", "/me"],
     ["Tenants", "/tenants"],
     ["Health", "/health"],
+    ["Security", "/me/security"],
+    ["Grants", "/grants"],
+    ["SetupStatus", "/setup"],
+    ["GithubApp", "/github/app"],
     ["Repositories", "/tenants/acme/repos"],
     ["RunPage", "/tenants/acme/repos/app/runs?limit=2"],
     ["Run", `/runs/${run}`],

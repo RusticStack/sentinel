@@ -1,0 +1,112 @@
+import { APP, GITHUB_STATE, PASSWORD } from "../fake/account.ts";
+import { audit } from "./audit.ts";
+import { expect, test } from "./base.ts";
+
+const MAY_CREATE = { ...APP, configured: false, app: null, source: null, can_create: true, create_refusal: null };
+const linked = { password: true, mfa: { enrolled: false, pending: false, recovery_codes_remaining: 0 }, identities: [{ provider: "github", linked_ms: 1 }], github_link: true };
+
+test("an administrator creates the App on GitHub and finishes it here", async ({ page, fake }) => {
+  await fake("me", { super_admin: true });
+  await fake("account", { app: MAY_CREATE });
+  let posted = "";
+  await page.route("https://github.com/**", async (route) => {
+    posted = `${route.request().method()} ${route.request().url()} ${new URLSearchParams(route.request().postData() ?? "").get("manifest")}`;
+    await route.fulfill({ contentType: "text/html", body: "<h1>GitHub</h1>" });
+  });
+  // Reached by a link: the policy that lets the form out is then the one of the first page.
+  await page.goto("/");
+  await page.getByRole("button", { name: "dana" }).click();
+  await page.getByRole("link", { name: "GitHub App" }).click();
+  await page.getByRole("button", { name: "Create on GitHub" }).click();
+  await expect(page.getByLabel("Organization on GitHub")).toBeFocused();
+  await page.getByLabel("Organization on GitHub").fill("acme-inc");
+  await page.getByRole("button", { name: "Create on GitHub" }).click();
+  await page.getByRole("dialog").getByLabel("Your password").fill(PASSWORD);
+  await page.keyboard.press("Enter");
+  await expect(page.getByRole("heading", { name: "GitHub", exact: true })).toBeVisible();
+  expect(posted).toBe(`POST https://github.com/organizations/acme-inc/settings/apps/new?state=${GITHUB_STATE} {"name":"Acme CI 7f3a","public":false}`);
+
+  await page.goto(`/setup/github/created?code=abc&state=${GITHUB_STATE}`);
+  await expect(page.getByRole("heading", { name: "Acme CI 7f3a is ready" })).toBeFocused();
+  await expect(page).toHaveURL(/\/setup\/github\/created$/);
+  await page.getByRole("link", { name: "Connect an organization" }).click();
+  await expect(page.getByRole("heading", { name: "The App of this deployment" })).toBeVisible();
+});
+
+test("the App is not created twice, and a used answer is refused", async ({ page, fake }) => {
+  await page.goto(`/setup/github/created?code=abc&state=${"x".repeat(43)}`);
+  await expect(page.getByRole("heading", { name: "The App is not set up" })).toBeVisible();
+  await page.reload();
+  await expect(page.getByText("GitHub's answer is missing")).toBeVisible();
+  const spent = ((await fake("seen")) as string[]).filter((each) => each.includes("/conversion"));
+  expect(spent).toHaveLength(1);
+});
+
+test("an organization is connected, once GitHub knows the person", async ({ page, fake }) => {
+  await fake("account", { app: APP });
+  await page.route("https://github.com/**", (route) => route.fulfill({ contentType: "text/html", body: "<h1>GitHub</h1>" }));
+  await page.goto("/setup/github");
+  await expect(page.getByRole("button", { name: "Install on GitHub for acme" })).toHaveCount(0);
+  await page.getByRole("button", { name: "Install on GitHub for dana" }).click();
+  await expect(page).toHaveURL(/^https:\/\/github\.com\/apps\/acme-ci-7f3a\/installations\/new\?state=/);
+
+  const back = `/setup/github/installed?installation_id=7&setup_action=install&state=${GITHUB_STATE}`;
+  await page.goto(back);
+  await expect(page.getByRole("link", { name: "Link it on your account page" })).toBeVisible();
+  await fake("account", { security: linked });
+  await page.goto(back);
+  await expect(page.getByRole("heading", { name: "acme-inc is connected" })).toBeVisible();
+  await page.goto("/setup/github/installed?setup_action=request");
+  await expect(page.getByRole("heading", { name: "Waiting for an owner on GitHub" })).toBeVisible();
+});
+
+test("the visit from github.com is started again from here, where the session cookie is sent", async ({ request }) => {
+  const get = (path: string, site: string) => request.get(path, { headers: { "sec-fetch-site": site, "sec-fetch-dest": "document" }, maxRedirects: 0 });
+  const query = `code=abc&state=${GITHUB_STATE}`;
+  const first = await get(`/setup/github/created?${query}&x="><script>alert(1)</script>`, "cross-site");
+  expect(first.status()).toBe(200);
+  const html = await first.text();
+  expect(html).toContain(`content="0;url=/setup/github/created?${query.replace("&", "&amp;")}"`);
+  expect(html).not.toContain("script");
+  expect(first.headers()["cache-control"]).toContain("no-store");
+  // The second visit, still without a session, asks for sign-in and does not take GitHub's answer along.
+  const second = await get(`/setup/github/created?${query}`, "same-origin");
+  const to = second.headers().location ?? (await second.text());
+  expect(to).toContain("/login?next=%2Fsetup%2Fgithub");
+  expect(to).not.toContain("code%3Dabc");
+});
+
+test("what is missing is said, and what cannot be read is not called missing", async ({ page, fake }) => {
+  await page.goto("/setup/github");
+  await expect(page.getByText("A platform administrator creates it.")).toBeVisible();
+  await fake("me", { super_admin: true });
+  await fake("account", { app: { ...MAY_CREATE, can_create: false, create_refusal: "no_master_key", webhook_reachable: false, reason: "not_https" } });
+  await page.reload();
+  await expect(page.getByText("sentinel admin key create")).toBeVisible();
+  await expect(page.getByText("GitHub cannot reach this controller")).toBeVisible();
+  await fake("break", { match: "/github/app", times: 1 });
+  await page.reload();
+  await expect(page.getByText("Could not read the GitHub App.")).toBeVisible();
+  await expect(page.getByText("no GitHub App yet")).toHaveCount(0);
+});
+
+for (const theme of ["light", "dark"] as const) {
+  test(`the GitHub App pages pass the accessibility rules in the ${theme} theme`, async ({ page, fake }) => {
+    await page.emulateMedia({ colorScheme: theme });
+    const found: string[] = [];
+    await fake("me", { super_admin: true });
+    for (const width of [360, 1440]) {
+      await page.setViewportSize({ width, height: 900 });
+      await fake("account", { app: { ...MAY_CREATE, webhook_reachable: false, reason: "private_address" } });
+      await page.goto("/setup/github");
+      found.push(...(await audit(page, "create")));
+      await fake("account", { app: APP });
+      await page.goto("/setup/github");
+      found.push(...(await audit(page, "configured")));
+      await page.goto("/setup/github/installed?setup_action=request");
+      await expect(page.getByRole("heading", { name: "Waiting for an owner" })).toBeVisible();
+      found.push(...(await audit(page, "installed")));
+    }
+    expect(found).toEqual([]);
+  });
+}

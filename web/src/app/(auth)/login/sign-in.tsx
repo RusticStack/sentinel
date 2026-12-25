@@ -1,19 +1,19 @@
 "use client";
 import { type SubmitEvent, useRef, useState } from "react";
-import { signIn } from "@/api/browser";
+import { explain, signIn } from "@/api/browser";
 import type { Fault } from "@/api/loaded";
+import { tooMany } from "@/lib/format";
 import { returnCookie } from "@/lib/path";
 import { Button, buttonLook } from "@/ui/button";
 import { Field } from "@/ui/field";
 
 function refusal(fault: Fault): string {
-  if (fault.status === 401) return "That name and password do not match an account.";
-  if (fault.status === 429) return "Too many attempts. Wait a few seconds, then try again.";
-  if (fault.status === 403) return "The controller expects this page at another address. Open Sentinel at its public URL.";
-  return fault.message;
+  if (fault.status === 401) return "That name and password do not match an account. An email address works once it is confirmed.";
+  if (fault.status === 429) return tooMany(fault);
+  return explain(fault);
 }
 
-export function SignIn({ next, github }: { next: string; github: boolean }) {
+export function SignIn({ next, github, onLeave }: { next: string; github: boolean; /** Called just before the browser leaves the page. */ onLeave?: () => void }) {
   const [busy, setBusy] = useState(false);
   const [missing, setMissing] = useState<{ username?: string; password?: string }>({});
   const [error, setError] = useState<string | null>(null);
@@ -26,7 +26,7 @@ export function SignIn({ next, github }: { next: string; github: boolean }) {
     const username = String(data.get("username")).trim();
     const password = String(data.get("password"));
     const empty = {
-      ...(username ? null : { username: "Enter your user name." }),
+      ...(username ? null : { username: "Enter your user name or email address." }),
       ...(password ? null : { password: "Enter your password." }),
     };
     setMissing(empty);
@@ -36,7 +36,10 @@ export function SignIn({ next, github }: { next: string; github: boolean }) {
     setBusy(true);
     const result = await signIn(username, password);
     // A whole new document: nothing rendered for the signed-out reader may stay.
-    if (result.ok) return location.assign(next);
+    if (result.ok) {
+      onLeave?.();
+      return location.assign(next);
+    }
     setBusy(false);
     setError(refusal(result.error));
   }
@@ -44,7 +47,7 @@ export function SignIn({ next, github }: { next: string; github: boolean }) {
   return (
     <>
       <form ref={form} onSubmit={submit} noValidate className="space-y-4">
-        <Field label="User name" error={missing.username}>
+        <Field label="User name or email address" error={missing.username}>
           {(wiring) => <input {...wiring} name="username" autoComplete="username" autoCapitalize="none" spellCheck={false} className="field" />}
         </Field>
         <Field label="Password" error={missing.password}>
@@ -62,7 +65,8 @@ export function SignIn({ next, github }: { next: string; github: boolean }) {
           href="/auth/github/start"
           className={buttonLook("plain", "mt-3 w-full")}
           onClick={() => {
-            document.cookie = returnCookie(next === "/" ? null : next, location.protocol === "https:");
+            onLeave?.();
+            document.cookie = returnCookie(next, location.protocol === "https:");
           }}
         >
           Sign in with GitHub
