@@ -19,7 +19,7 @@ sentinel-store = { path = "../sentinel-store" }
 serde_json.workspace = true
 
 [dev-dependencies]
-ring.workspace = true
+aws-lc-rs.workspace = true
 rusqlite.workspace = true
 tempfile.workspace = true
 time = { workspace = true, features = ["formatting"] }

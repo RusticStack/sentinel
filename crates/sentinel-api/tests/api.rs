@@ -1652,8 +1652,8 @@ fn pr_payload(action: &str, head_repo: u64, merge: Option<&str>) -> serde_json::
 }
 
 fn webhook_signature(body: &[u8]) -> String {
-    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, WEBHOOK_SECRET);
-    let tag = ring::hmac::sign(&key, body);
+    let key = aws_lc_rs::hmac::Key::new(aws_lc_rs::hmac::HMAC_SHA256, WEBHOOK_SECRET);
+    let tag = aws_lc_rs::hmac::sign(&key, body);
     let mut out = String::from("sha256=");
     for byte in tag.as_ref() {
         out.push_str(&format!("{byte:02x}"));

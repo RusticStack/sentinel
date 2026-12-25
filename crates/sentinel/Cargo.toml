@@ -11,7 +11,7 @@ publish.workspace = true
 [features]
 default = []
 server = ["dep:sentinel-core", "dep:sentinel-cache", "dep:sentinel-store", "dep:sentinel-link", "sentinel-link/controller", "dep:sentinel-api", "dep:sentinel-github", "dep:sentinel-intake", "dep:sentinel-checks", "dep:sentinel-mail", "dep:ctrlc", "dep:toml", "dep:tracing", "dep:tracing-subscriber", "dep:uuid"]
-worker = ["dep:ring", "dep:sentinel-core", "dep:sentinel-cache", "dep:sentinel-link", "dep:sentinel-worker", "dep:ctrlc", "dep:toml", "dep:tracing", "dep:tracing-subscriber", "dep:uuid"]
+worker = ["dep:aws-lc-rs", "dep:sentinel-core", "dep:sentinel-cache", "dep:sentinel-link", "dep:sentinel-worker", "dep:ctrlc", "dep:toml", "dep:tracing", "dep:tracing-subscriber", "dep:uuid"]
 
 [dependencies]
 blake3.workspace = true
@@ -32,8 +32,8 @@ rustix = { workspace = true, features = ["process"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc.workspace = true
-# ring: the digest of a downloaded worker release.
-ring = { workspace = true, optional = true }
+# aws-lc-rs: the digest of a downloaded worker release.
+aws-lc-rs = { workspace = true, optional = true }
 sentinel-github = { path = "../sentinel-github", optional = true }
 sentinel-intake = { path = "../sentinel-intake", optional = true }
 sentinel-checks = { path = "../sentinel-checks", optional = true }
@@ -51,7 +51,7 @@ tracing-subscriber = { workspace = true, optional = true, features = ["json", "r
 uuid = { workspace = true, optional = true }
 
 [dev-dependencies]
-ring.workspace = true
+aws-lc-rs.workspace = true
 rusqlite.workspace = true
 sentinel-api = { path = "../sentinel-api" }
 sentinel-core = { path = "../sentinel-core" }

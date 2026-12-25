@@ -1,7 +1,7 @@
 //! Prefixes make each token kind refused wherever another is expected, before any database work.
 
+use aws_lc_rs::{constant_time::verify_slices_are_equal, digest};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use sha2::{Digest as _, Sha256};
 
 use crate::{secret::Secret, token};
 
@@ -128,9 +128,9 @@ pub mod pkce {
     }
 
     fn encode_challenge(verifier: &str, out: &mut [u8; CHALLENGE_LEN]) {
-        let digest = Sha256::digest(verifier.as_bytes());
+        let digest = digest::digest(&digest::SHA256, verifier.as_bytes());
         let written = URL_SAFE_NO_PAD
-            .encode_slice(digest.as_slice(), out)
+            .encode_slice(digest.as_ref(), out)
             .expect("43 bytes hold a base64url SHA-256");
         debug_assert_eq!(written, CHALLENGE_LEN);
     }
@@ -165,11 +165,7 @@ pub mod pkce {
         }
         let mut expected = [0u8; CHALLENGE_LEN];
         encode_challenge(verifier, &mut expected);
-        let mut diff = 0u8;
-        for (a, b) in expected.iter().zip(challenge.as_bytes()) {
-            diff |= a ^ b;
-        }
-        core::hint::black_box(diff) == 0
+        verify_slices_are_equal(&expected, challenge.as_bytes()).is_ok()
     }
 }
 

@@ -13,6 +13,7 @@ publish = false
 # Every version once. A crate adds the features only it needs.
 [workspace.dependencies]
 argon2 = { version = "0.6", default-features = false, features = ["alloc", "password-hash", "zeroize"] }
+aws-lc-rs = { version = "1.20", default-features = false, features = ["alloc", "aws-lc-sys"] }
 base64 = "0.23"
 blake3 = "1.8"
 chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc", "rand_core", "zeroize"] }
@@ -27,15 +28,12 @@ libc = "0.2"
 memchr = "2.7"
 postcard = { version = "1.1", default-features = false, features = ["alloc"] }
 quick-xml = { version = "0.42", default-features = false }
-rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
-ring = "0.17"
+rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs", "crypto"] }
 rusqlite = { version = "0.44", default-features = false, features = ["bundled", "cache", "functions"] }
 rustix = { version = "1.1", features = ["fs"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
-rustls-pki-types = "1.15"
+rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0.157"
-sha2 = "0.11"
 tar = { version = "0.4", default-features = false }
 tempfile = "3.20"
 time = "0.3"
@@ -43,7 +41,7 @@ toml = { version = "1.0", default-features = false, features = ["parse", "serde"
 totp-rs = { version = "6.0", default-features = false, features = ["alloc", "otpauth"] }
 tracing = { version = "0.1", default-features = false, features = ["std"] }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std"] }
-ureq = { version = "3.4", default-features = false, features = ["rustls"] }
+ureq = { version = "3.6", default-features = false, features = ["rustls"] }
 url = "2.5"
 uuid = { version = "1.24", default-features = false, features = ["std", "v4"] }
 windows-sys = { version = "0.61", features = ["Win32_Foundation"] }

@@ -365,7 +365,7 @@ fn script(url: &str, archives: &[Archive]) -> Script {
         );
     }
     text.push_str(&TEMPLATE[end..]);
-    let digest = ring::digest::digest(&ring::digest::SHA256, text.as_bytes());
+    let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, text.as_bytes());
     Script {
         sha256: hex(digest.as_ref()),
         url: format!("{url}{SCRIPT_PATH}"),
@@ -504,7 +504,7 @@ mod tests {
         assert!(!text.contains(sentinel_link::tls::Knock::of(&Digest([0x44; 32])).label()));
         assert_eq!(
             script.sha256(),
-            hex(ring::digest::digest(&ring::digest::SHA256, text.as_bytes()).as_ref())
+            hex(aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, text.as_bytes()).as_ref())
         );
     }
 

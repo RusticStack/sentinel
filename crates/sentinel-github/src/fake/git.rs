@@ -94,7 +94,7 @@ fn ok(status: u16, body: &Value) -> Answer {
 
 /// An object id: hex, and the same for the same input, as Git's own is.
 fn sha(of: &str) -> String {
-    let digest = ring::digest::digest(&ring::digest::SHA256, of.as_bytes());
+    let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, of.as_bytes());
     digest.as_ref()[..20]
         .iter()
         .map(|byte| format!("{byte:02x}"))

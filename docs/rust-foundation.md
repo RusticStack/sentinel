@@ -89,7 +89,7 @@ Also check `server` and `worker` individually on Linux, and verify each is rejec
 | Linux role configuration | Optional `serde` derive and `toml` with only std/parse/serde | Compiled only with server or worker on Linux; strict bounded file input |
 | Linux signal handling | Optional `ctrlc` with termination feature | SIGINT/SIGTERM/SIGHUP delivered to a bounded main-thread notification channel |
 | Linux diagnostics/IDs | Optional `tracing` (std only), `tracing-subscriber` (std/fmt/json/registry, defaults off), `uuid` v4 | Structured events, explicit context propagation, bounded stderr queue; no network exporter or tracing environment filter |
-| Storage, TLS, HTTP | `rusqlite` (bundled SQLite), `rustls` with `ring`, `ureq` with rustls | Used by the store, link and API crates; no async runtime |
+| Storage, TLS, HTTP | `rusqlite` (bundled SQLite), `rustls` with `aws-lc-rs`, `ureq` with rustls | Used by the store, link and API crates; no async runtime |
 | Development tooling | Pinned Cargo, rustfmt, Clippy | Toolchain components, not production services |
 | OS/runtime prerequisites | Native linker/SDK for linking | Git is a runtime tool of the server and the worker (with an SSH client for `ssh://` remotes), rootless Podman of the worker; the CLI needs neither |
 | UI | Next.js server in `web/` ([web UI](web-ui.md)) | A separate `sentinel-web` process; not part of the Rust build |

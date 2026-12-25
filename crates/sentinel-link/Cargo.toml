@@ -19,7 +19,6 @@ blake3.workspace = true
 postcard.workspace = true
 rcgen.workspace = true
 rustls.workspace = true
-rustls-pki-types.workspace = true
 sentinel-auth = { path = "../sentinel-auth" }
 sentinel-cache = { path = "../sentinel-cache" }
 sentinel-core = { path = "../sentinel-core" }

@@ -18,7 +18,7 @@ use rustls::{
         ClientSessionStore, Resumption, Tls12ClientSessionValue, Tls13ClientSessionValue,
         danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
     },
-    crypto::ring,
+    crypto::{CryptoProvider, SupportedKxGroup, aws_lc_rs},
     pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime, pem::PemObject},
 };
 use sentinel_core::{PoolId, UnixMillis, UserId, WorkerId};
@@ -185,14 +185,25 @@ impl ServerCertVerifier for Anyone {
         Ok(HandshakeSignatureValid::assertion())
     }
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        ring::default_provider()
+        aws_lc_rs::default_provider()
             .signature_verification_algorithms
             .supported_schemes()
     }
 }
 
 fn scanner(machine: Option<&Machine>) -> ClientConfig {
-    let builder = ClientConfig::builder_with_provider(Arc::new(ring::default_provider()))
+    offering(machine, aws_lc_rs::default_provider().kx_groups)
+}
+
+fn offering(
+    machine: Option<&Machine>,
+    kx_groups: Vec<&'static dyn SupportedKxGroup>,
+) -> ClientConfig {
+    let provider = CryptoProvider {
+        kx_groups,
+        ..aws_lc_rs::default_provider()
+    };
+    let builder = ClientConfig::builder_with_provider(Arc::new(provider))
         .with_protocol_versions(&[&rustls::version::TLS13])
         .unwrap()
         .dangerous()
@@ -365,6 +376,22 @@ fn unknown_and_revoked_certificates_are_refused_in_the_handshake_with_their_own_
         "{refused}"
     );
     drop(link);
+}
+
+#[test]
+fn an_enrolled_certificate_is_refused_without_the_post_quantum_key_exchange() {
+    let d = deployment();
+    let worker = d.enrolled("worker");
+    let classical = vec![
+        aws_lc_rs::kx_group::X25519,
+        aws_lc_rs::kx_group::SECP256R1,
+        aws_lc_rs::kx_group::SECP384R1,
+    ];
+    assert_eq!(
+        verdict(&d, offering(Some(&worker), classical)),
+        rustls::Error::AlertReceived(AlertDescription::HandshakeFailure)
+    );
+    d.connect(&worker).expect("a worker offers it");
 }
 
 #[derive(Debug, Default)]
