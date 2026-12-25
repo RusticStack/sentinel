@@ -58,7 +58,7 @@ case $browser_runs in ''|*[!0-9]*|0) echo "--browser-runs must be a positive num
 # Words, not functions: a stage's command runs under flock and nice, which exec a program.
 NX="cargo nextest run --locked --all-features --no-fail-fast"
 PODMAN_SUITES="-p sentinel-worker --test podman --test end_to_end --test images --test executor_faults --test prefetch --test slice --test secret_isolation --test recovery"
-BROWSER="cargo test --locked --all-features -p sentinel-api --test web_browser -- --ignored --test-threads=1 --skip measure_the_web_interface --skip serve_the_fixture"
+BROWSER="cargo test --locked --all-features -p sentinel-api --test web_browser -- --ignored --test-threads=1 --skip serve_the_fixture"
 
 # A power-cut record stands in only for the same host and commit, clean, with the stage passed.
 POWER_RECORD_CHECK='
@@ -79,7 +79,6 @@ sys.exit(1 if problems else 0)
 # What Wave 1 lists that no script can settle; the record carries it so a PASS never implies it.
 NOT_AUTOMATED=(
   "V02: build the container and web images, podman compose --profile web up, podman healthcheck run, SIGTERM, the Quadlet dry run, and the web image's licence-inventory decision"
-  "web/bench/web-bench.mjs once against a live sentinel-web"
   "refresh the generic Git timings in docs/generic-git-verification.md on the G08 fixtures"
   "RW05's members:read check (owner prerequisite X3)"
   "Forgejo over SSH and GitLab over HTTPS (G08a, owner prerequisite X7)"
@@ -156,10 +155,10 @@ stages() {
       stage git-fixtures plain "$podman" "$podman_why" \
         sh -c "bash scripts/git-fixtures/run.sh exercise && $NX -p sentinel --test git_fixtures"
       # Run 4. The toolchain is aligned by root beforehand (bench/hosts/align-toolchain.sh); this run installs nothing.
-      stage web plain "pnpm 12.15 (bench/hosts/align-toolchain.sh)" "$pnpm_why" \
-        sh -c "pnpm -C web install && pnpm -C web typecheck && pnpm -C web build && pnpm -C web test:unit"
-      stage browser plain "the web stage's build and a Chromium-family browser (SENTINEL_BROWSER when it is not on PATH)" "$pnpm_why" \
-        sh -c "n=1; while [ \$n -le $browser_runs ]; do echo \"== browser run \$n of $browser_runs\"; $BROWSER || exit 1; n=\$((n + 1)); done"
+      stage web plain "pnpm 12.15 (bench/hosts/align-toolchain.sh) and Go 1.25 or newer" "$pnpm_why" \
+        sh -c "pnpm -C web install && pnpm -C web typecheck && pnpm -C web test:unit && go -C web test ./internal/... && pnpm -C web build && pnpm -C web budget"
+      stage browser plain "the web stage's build and Playwright's Chromium (pnpm -C web exec playwright install chromium-headless-shell)" "$pnpm_why" \
+        sh -c "pnpm -C web test:browser || exit 1; n=1; while [ \$n -le $browser_runs ]; do echo \"== browser run \$n of $browser_runs\"; $BROWSER || exit 1; n=\$((n + 1)); done"
       # Run 5.
       stage pending-suites plain "" "" $NX -p sentinel-mail --test lane --test resend \
         -p sentinel-store --test email_identity --test setup --test mfa --test sign_in \
