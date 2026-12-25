@@ -9,16 +9,16 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "@effect/ai-anthropic": "4.1.4",
-    "@effect/ai-openai": "4.1.4",
-    "@effect/ai-openai-compat": "4.1.4",
-    "@effect/ai-openrouter": "4.1.4",
-    "effect": "4.1.4"
+    "@effect/ai-anthropic": "4.2.1",
+    "@effect/ai-openai": "4.2.1",
+    "@effect/ai-openai-compat": "4.2.1",
+    "@effect/ai-openrouter": "4.2.1",
+    "effect": "4.2.1"
   },
   "devDependencies": {
     "@types/node": "22.19.1",
     "esbuild": "0.28.2",
-    "typescript": "7.0.2"
+    "typescript": "7.1.2"
   },
   "packageManager": "pnpm@12.15.0"
 }
