@@ -97,6 +97,19 @@ The plans are part of the test, not only the time: `crates/sentinel-store/tests/
 
 Measured on the 2-vCPU cloud machine this was written on (not the reference host), from the test's own output: with the unoptimized `test` profile the slowest p95 was 107 ms (the search that spends the 4 MiB), against 12.6 ms for durations at 100 runs, 56.9 ms at 500 runs and 2.1 ms for a comparison; with `cargo nextest run --release --locked -p sentinel-api --test history --no-capture the_history_routes` (LTO off and 16 codegen units only to build faster here) the slowest p95 was 28.0 ms (durations at 500 runs), the 4 MiB search 14.6 ms and the comparison 0.3 ms. The gate was not loosened to pass; the margin in the unoptimized profile is about 1.9 times, so a slower host should run it in release if it fails there.
 
+## The evidence bundle
+
+`GET /attempts/{id}/evidence` ([API](api.md#routes)) serves one attempt's failure as one bounded document, `sentinel.evidence/1`, to any reader of the log. It is built on request from what the controller already stored: the attempt's terminal summary, the job's state and failure class while the attempt still owns the job, the diagnostics its frames parse into ([diagnostics](diagnostics.md)), and the newest frames of the failed step. No artifact, cache or credential is opened.
+
+At most 20 diagnostics (1,024 bytes of each message) and 8 steps (the failed one first) are served, the rest counted. A bundle that would exceed its `budget` is truncated, never oversized, and says so: `bounds.truncated` is set, the oldest frames go first and are counted in `omitted_log_frames`, and a frame that lost bytes carries `cut` with the newest of its text.
+
+Every text field is scanned again before it is served, and `redaction` states what was replaced:
+
+1. **The attempt's registered values**, unsealed from the versions its secret delivery recorded using, through the redactor the worker runs before its spool.
+2. **Credential shapes** (`sentinel_protocol::patterns`), because a token can reach a log through a path no registered value covers: Sentinel and GitHub tokens, private keys, AWS access key IDs, Google API keys, Azure `AccountKey` values and JWTs. A private key is recognised by its markers whatever ends its lines (LF, CRLF, an escaped newline, another format's records), and one the log cut on either side by the key text that is left.
+
+Each stream of a step is scanned joined, over the whole window read, so a credential written one line per frame is replaced in every frame that carries a part of it. The log itself keeps the bytes: only registered values are redacted from what is stored, and `GET /attempts/{id}/logs` and the failure view do not apply the shapes.
+
 ## Writers, pages and retention
 
 - **Writers.** An attempt's open writer (two descriptors and a frame of scratch) sits behind its own lock; the store-wide map lock only finds it, so one attempt's `fdatasync` never delays another's frame, and `has_end` from inside a writer transaction never waits on a flush. A finished log's writer closes at once. Attempts that never send `LogEnd` — a lost worker, a lapsed lease, a flush timeout — cannot hold theirs forever: at most `MAX_OPEN_WRITERS` (1,024) are open, the least recently used idle one closing first, and the maintenance pass closes writers idle for `WRITER_IDLE` (10 min). A later frame or end reopens the log from disk, which folds its state back exactly (holes included).

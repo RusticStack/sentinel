@@ -39,7 +39,7 @@ Aliases live in `.cargo/config.toml`, all `--locked` (a dependency change commit
 | Linux roles | `cargo lint-linux`, `cargo test-server`, `cargo test-worker`, `cargo test-linux`, `cargo release-linux` |
 | Benchmarks | `cargo bench-noop --runtime direct --warm-state warm`; `sentinel-bench --contract <file> --lane <id> --condition <c>` |
 | Web | `pnpm -C web install`, `typecheck`, `build`, `test:unit`; browser test `cargo test -p sentinel-api --test web_browser -- --ignored` |
-| pnpm workspace | `pnpm install` at the root (members `web` and `ai`), `pnpm typecheck`, `pnpm test:unit` |
+| pnpm workspace | `pnpm install` at the root (member `web`), `pnpm typecheck`, `pnpm test:unit` |
 
 Suites that need more than the toolchain are `#[ignore]`d: ask for them with `--run-ignored all`. Podman suites need `SENTINEL_PODMAN_TESTS=1` as the rootless account; microVM suites need `SENTINEL_MICROVM_TESTS=1` on `kvm-host`.
 
@@ -56,11 +56,10 @@ Suites that need more than the toolchain are `#[ignore]`d: ask for them with `--
 | `crates/sentinel-link` | worker link (mutual TLS, framing, controller dispatch loop, worker reconnect, Tailcat) |
 | `crates/sentinel-worker` | Linux executor: workspaces, checkout, rootless Podman, Firecracker microVMs, log spool |
 | `crates/sentinel-agent` | static guest agent for microVMs |
-| `crates/sentinel-git`, `-intake`, `-github`, `-checks`, `-mail`, `-s3`, `-cache`, `-registry` | Git, run intake, GitHub sign-in, Checks outbox, email, S3, worker cache, registry pull-through cache |
+| `crates/sentinel-git`, `-intake`, `-github`, `-checks`, `-mail`, `-cache`, `-registry` | Git, run intake, GitHub sign-in, Checks outbox, email, worker cache, registry pull-through cache |
 | `crates/sentinel` | CLI, host-local `admin`, Linux `server`/`worker` roles |
 | `crates/sentinel-bench`, `-probes` | benchmark runner and B11 harness, feasibility probes |
 | `web/` | `sentinel-web` (TanStack Start, React, Tailwind v4, pnpm), its own Node process |
-| `ai/` | `sentinel-ai` (Effect 4, exact pins), its own Node process: consumes AI requests and speaks to a provider |
 | `bench/` | benchmark records, frozen contracts, harnesses, host setup |
 | `examples/` | sanitized configs, deployment examples, pilot pipelines |
 

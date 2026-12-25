@@ -46,7 +46,6 @@ These are the owner prerequisites of [TODO.md](../TODO.md#owner-prerequisites) t
 | Secrets for fork pull requests | Fork pull requests stay refused | X5: an owner decision on the policy |
 | Destructive reliability scenarios and the relay link | Harness rehearsed against a fake only, which is not evidence | X6: approval, a disposable host, an operator-owned DERP |
 | MCP with real clients | The stdio and HTTP transports ([MCP](mcp.md)) | X7: real MCP clients |
-| Hosted S3 providers | Tests against S3-compatible services started locally ([S3](s3.md#verification)) | X7: hosted buckets |
 | GitLab over TLS and Forgejo over SSH as generic Git sources | The generic Git path ([generic Git verification](generic-git-verification.md)) | X7: the two fixtures |
 | CLI browser sign-in launching a desktop browser | The loopback flow with `--no-browser` and the device flow ([CLI](cli.md#authentication-and-profiles)) | X7: a desktop browser |
 | Email delivery | The durable mail outbox ([admission](admission.md#email-identity-and-email-invitations)) | X7: a Resend key and domain |

@@ -1,6 +1,6 @@
 # Sentinel — implementation plan
 
-Status (2026-10-24): design reference and acceptance criteria, rebaselined against the current tree. [TODO.md](TODO.md) is the execution tracker: it records current task states, historical evidence and open work. **v0.1** is Parts 00–15 and 24, including Q11–Q13 host enrollment/placement and the B11 Blacksmith gate. Part 24 starts now; it closes after the remaining correctness work, Part 14, Q13, B09 and B11. Part 15's V01/V02 packaging baseline happens earlier, while V05/V06 release qualification waits for Part 24. The already-landed Linux microVM/runtime-routing code is reconciled in Part 23 rather than treated as absent. **After v0.1** (M6), unless separately promoted: GitHub Actions runner mode (Part 25), Windows jobs (Part 17), artifacts (Part 18), tenant storage limits (Part 19), the TanStack Start interface (Part 20), guided migration (Part 21) and AI assistance (Part 22). Repository: `RusticStack/sentinel`.
+Status (2026-10-24): design reference and acceptance criteria, rebaselined against the current tree. [TODO.md](TODO.md) is the execution tracker: it records current task states, historical evidence and open work. **v0.1** is Parts 00–15 and 24, including Q11–Q13 host enrollment/placement and the B11 Blacksmith gate. Part 24 starts now; it closes after the remaining correctness work, Part 14, Q13, B09 and B11. Part 15's V01/V02 packaging baseline happens earlier, while V05/V06 release qualification waits for Part 24. The already-landed Linux microVM/runtime-routing code is reconciled in Part 23 rather than treated as absent. **After v0.1** (M6), unless separately promoted: GitHub Actions runner mode (Part 25), Windows jobs (Part 17), artifacts (Part 18), tenant storage limits (Part 19), the TanStack Start interface (Part 20) and guided migration (Part 21). Repository: `RusticStack/sentinel`.
 
 Statements below are decisions, constraints and targets; where the code or a topical document under [`docs/`](docs/) differs, that document is the contract and this plan is stale.
 
@@ -13,7 +13,7 @@ Build a fully open-source, self-hosted CI engine optimized for fast feedback on 
 - One deployment supports multiple organizations and personal namespaces, with authenticated users, deployment super admins, controlled registrations, and tenant-scoped resources from v1.
 - Three open-source workload families — GitHub CLI (Go), ripgrep (Rust) and gson (Java/Maven) — are the representative performance/migration workloads, not the architecture specification. Maintainer-controlled mirrors or forks adapt their orchestration to Sentinel; requirements that fundamentally change Sentinel remain repository-side adaptations or external lanes. Full workflow parity is not a release gate. See [pilot workloads](docs/pilot-repositories.md).
 - Primary relative performance objective (B11): trigger-to-required-check **p95 at most half of Blacksmith's p95 for the same checks and conditions**, preserving every assertion and freshness rule. Keep the independent absolute objective (B08): take a representative warm PR workload from five minutes or more to **under one minute on the same hardware**. Optimize useful end-to-end feedback, not queue latency or startup alone. See [performance research and engineering strategy](docs/performance-research.md).
-- No Sentinel execution-minute pricing, license server, mandatory cloud account, or paid feature gates. Hardware, electricity, bandwidth, optional S3, and GitHub service limits still exist. Capacity and retention limits prevent unattended machines from filling up.
+- No Sentinel execution-minute pricing, license server, mandatory cloud account, or paid feature gates. Hardware, electricity, bandwidth, and GitHub service limits still exist. Capacity and retention limits prevent unattended machines from filling up.
 - Near-immediate dispatch when an eligible worker has capacity; explicit explanations when it cannot start. Controller-approved CPU/RAM/storage ceilings apply once per physical host; placement is fastest-eligible by default, with a deterministic operator host-priority override after hard admission.
 - Two ways in: native `.sentinel.yml` pipelines, the full-speed mode with Sentinel's own scheduling, caches, logs, diagnostics and Checks; and, after v0.1, a GitHub Actions runner mode in which GitHub orchestrates and a repository migrates by changing `runs-on:` ([16.10](#1610-github-actions-runner-mode)).
 - Human-readable web UI and bounded, structured, evidence-linked responses for coding agents.
@@ -36,7 +36,7 @@ Build a fully open-source, self-hosted CI engine optimized for fast feedback on 
 | Lockfile-only cache keys | Include trust scope, architecture, image/toolchain identity, and format version |
 | Tailed logs are sufficient for AI | Structured diagnostics, contextual excerpts, budgets, cursors, evidence links |
 | Concurrency/cancellation/isolation come last | Required before running real repository code |
-| SQLite/Postgres/store service undecided | Embedded SQLite metadata; Sentinel-owned file store; optional S3 adapter |
+| SQLite/Postgres/store service undecided | Embedded SQLite metadata; Sentinel-owned file store |
 | Fixed week estimates | Evidence-based milestones and release gates |
 
 ### Legacy dashboard
@@ -47,7 +47,7 @@ The `legacy` branch holds a Deno 2 / Fresh monitoring dashboard (GitHub OAuth, o
 
 v0.1 (V1): Linux x86_64/arm64 controller/workers; provider-independent Git repository connections with manual/generic hook/opt-in polling intake; multiple org/personal GitHub App installations and native PR Checks; authentication and super-admin registrations; OAuth CLI/HTTP MCP; CLI-managed secrets; own YAML and job DAGs; verified trusted-code sandboxes (no network by default, operator-granted egress per worker); local/remote workers through Q11's UI-generated Tailcat enrollment with direct-TLS fallback; Q12 host ceilings/priority and Q13 fleet verification; first-class caches/artifacts; UI/CLI/MCP only on the main deployment; backup/restore; quotas and operating limits; B09 and B11 evidence. The Linux microVM path is included only to the extent M01–M06/M08 verify it. Gitea/Forgejo/GitLab native webhooks, PR/MR metadata, sign-in and status adapters are deferred; generic Git operation needs no GitHub account. This is a purpose-built CI engine with specialized scheduling, storage, caching and diagnostics, not a general automation platform. Different project toolchains run through images/commands without repository-specific scheduler rules.
 
-Incremental general features: named pipelines, schedules/typed inputs, multi-repository checkout, outputs/finalizers, and conservative declared-input result reuse. Add only with a small general contract and measured value. Planned after v0.1, in section 16: runner mode, Windows jobs, artifact and storage-limit breadth, the TanStack Start interface, guided migration and AI assistance. The Linux microVM implementation landed early and has its required verification pulled into v0.1; it remains the boundary hostile forks need. Optional, by measured need: Docker/Compose compatibility environment, generic matrix expansion, declarative service containers, reusable pipelines, deployment environments/OIDC, multi-controller HA and cloud autoscaling. Image builds and registry publishing can be repository commands on compatible authorized workers; no mandatory built-in release engine or VM fleet.
+Incremental general features: named pipelines, schedules/typed inputs, multi-repository checkout, outputs/finalizers, and conservative declared-input result reuse. Add only with a small general contract and measured value. Planned after v0.1, in section 16: runner mode, Windows jobs, artifact and storage-limit breadth, the TanStack Start interface and guided migration. The Linux microVM implementation landed early and has its required verification pulled into v0.1; it remains the boundary hostile forks need. Optional, by measured need: Docker/Compose compatibility environment, generic matrix expansion, declarative service containers, reusable pipelines, deployment environments/OIDC, multi-controller HA and cloud autoscaling. Image builds and registry publishing can be repository commands on compatible authorized workers; no mandatory built-in release engine or VM fleet.
 
 Sentinel never interprets Actions YAML: in runner mode the official `actions/runner` does, inside Sentinel's sandboxes; native Actions-syntax execution and a marketplace/plugin runtime are not in scope. Inventory current workflows before migration; unsupported requirements block migration of that repository rather than being silently ignored. “Any machine” means supported Linux hardware or a suitable Linux VM (Windows hosts after v0.1); capabilities and performance depend on filesystem, kernel, architecture, and virtualization.
 
@@ -61,15 +61,14 @@ GitHub workflow_job --/    |      |                 |
                         CLI/MCP             worker A / B / N
                            |                        |
                     local object store      sandbox per attempt: rootless Podman,
-                           |                or Firecracker / Cloud Hypervisor microVM
-                      optional S3           local cache + artifact store + log spool
+                                            or Firecracker / Cloud Hypervisor microVM
+                                            local cache + artifact store + log spool
 ```
 
 One Rust workspace, initially one `sentinel` binary with subcommands:
 
 - `server`: API, generic Git and forge event intake (after v0.1 also GitHub `workflow_job` demand for runner mode), bounded source/pipeline resolution and opt-in ref polling, scheduler, GitHub synchronization, metadata/storage maintenance.
 - `sentinel-web` (optional, Node): the human web interface in front of the API ([web interface](docs/web-ui.md)).
-- `sentinel-ai` (after v0.1, optional, Node): advisory AI analyses through the API on Effect 4, OpenRouter by default, never on a check's path ([16.6](#166-ai-assistance)).
 - `worker`: executor and local store; connects to the one active controller even on the same host. It detects its host's sandbox and advertises it. Q11 installs only this role through a UI-generated bootstrap; workers do not run the controller, UI, MCP or other main-host extras. It applies controller-approved host ceilings and cannot raise its own priority. In runner mode it starts the official GitHub runner inside that sandbox and serves the runner's cache and artifact traffic from its local stores.
 - Developer, operator and agent CLI commands.
 - `mcp`: stdio adapter using the same API. Authenticated Streamable HTTP is served by the server.
@@ -83,9 +82,9 @@ Crates are split by boundary and created when useful, not as empty scaffolding; 
 - Use maintained Rust libraries for async networking, TLS, serialization, hashing, compression, and embedded SQLite. Pin and justify dependencies.
 - Required worker tooling: Git and a rootless OCI runtime. **Podman first**; Docker only after runtime conformance tests. On a KVM host, after v0.1, a VMM: Firecracker for Linux guests and Cloud Hypervisor for Windows guests ([16.8](#168-microvm-execution-on-kvm-hosts)). Do not implement containers, cryptography, TLS, or Git transport ourselves.
 - Project tools (Go, Rust, Python, Java, Node, Bun, pnpm, Gradle, Bazel, compilers, browsers, builders) belong in project-selected versioned images/scripts. Cookbook profiles expose cache paths and diagnostics, not privileged plugins. Optional runtime capabilities must be justified across workloads; one repository's Docker or emulation harness does not mandate VM lifecycle support in Sentinel.
-- No required Redis, Postgres, MinIO, Elasticsearch, Kubernetes, Deno, or message broker. The web interface is an optional Node process (`sentinel-web`; TanStack Start since Part 20, Nuxt 4 before): the owner chose a full-stack interface over build-time-only assets for its components, server rendering and maintainability; the controller, CLI and MCP never need it. It holds no credential and no state. `sentinel-ai` is the same kind of optional Node process.
+- No required Redis, Postgres, MinIO, Elasticsearch, Kubernetes, Deno, or message broker. The web interface is an optional Node process (`sentinel-web`; TanStack Start since Part 20, Nuxt 4 before): the owner chose a full-stack interface over build-time-only assets for its components, server rendering and maintainability; the controller, CLI and MCP never need it. It holds no credential and no state.
 - Build the application-specific storage layer ourselves; embed SQLite instead of inventing a database engine. Reconsider a custom engine only after profiling demonstrates a real bottleneck and a separate durability/recovery design exists.
-- Optional Tailcat helper/self-hosted DERP and optional S3 are explicit dependencies, not hidden cloud requirements.
+- The optional Tailcat helper/self-hosted DERP is an explicit dependency, not a hidden cloud requirement.
 
 ### Metadata
 
@@ -251,7 +250,7 @@ Rust storage module and local worker data paths, not a mandatory storage service
 - Immutable checksummed objects and versioned manifests. Authorize logical IDs; never expose arbitrary filesystem paths.
 - Stream to temp, verify length/digest, flush file, same-filesystem atomic rename, flush directory, then commit reference. A crash may leave an orphan, never a published incomplete object.
 - Idempotent resumable uploads, bounded chunks/concurrency, committed-only reads, orphan cleanup, and integrity reconciliation. Defend traversal/symlink escapes during export/extraction.
-- Controller disk is default durable log/artifact destination. Workers retain spools until acknowledged. Local caches are disposable; remote replication optional. In runner mode the same stores receive `actions/cache` and `upload-artifact` traffic, served transparently on the worker host (16.10), so a runner-mode job's caches and artifacts are never stored at GitHub and count against the same tenant quotas.
+- Controller disk is default durable log/artifact destination. Workers retain spools until acknowledged. Local caches are disposable. In runner mode the same stores receive `actions/cache` and `upload-artifact` traffic, served transparently on the worker host (16.10), so a runner-mode job's caches and artifacts are never stored at GitHub and count against the same tenant quotas.
 - Persist log completeness/finalization. Worker-disk loss may lose unacknowledged bytes; report gaps. Document/test the exact durability acknowledgement boundary.
 - Quotas per installation/repo/run plus global high/low watermarks and reserved metadata/spool space. Stop admission before disk exhaustion.
 - Retention and byte caps are configurable policy with defaults of 14 days for logs and 90 days for artifacts (a pipeline's own `retain` can only shorten it), and byte-capped LRU caches ([retention](docs/retention.md)).
@@ -280,12 +279,6 @@ Cache **toolchains, source objects, dependencies, compiler intermediates, extrac
 - Reuse test/task outcomes only for explicitly opted-in deterministic declared-input tasks with sufficient isolation; default arbitrary shell/network/secret/time-sensitive tests always execute. Reuse is visible with producing run/input digest, never relabeled fresh execution. A pilot's fresh-execution flags (Go `-count=1` where used) stay until its check contract is explicitly changed.
 - Required pass publication waits for required results/artifacts and durable completion, not optional cache replication/GC. Local publication is atomic; background upload has bounded backlog and quota.
 
-### External S3 option
-
-Adapter for immutable artifacts/log segments and optional portable cache exports; SQLite metadata stays local. Configurable endpoint/region/bucket/prefix, TLS, scoped credentials, streaming/multipart, checksums, retries/abort cleanup, range reads, and named compatibility tests.
-
-On S3 outage retain bounded spool and expose degraded durability; enforce admission/finalization policy when full. Cache upload may degrade to a miss; required artifact persistence cannot silently disappear. No MinIO dependency and no goal of implementing an S3 server.
-
 ## 9. Logs and agent diagnostics
 
 ### Capture once, present two ways
@@ -302,7 +295,7 @@ On S3 outage retain bounded spool and expose degraded durability; enforce admiss
 
 Default budget **8 KiB for the whole response / 20 diagnostics**, configurable hard ceiling **64 KiB**. At the default the view is cut to fit as a whole: the fallback tail is trimmed first, then long diagnostic messages are shortened, and diagnostics are dropped last. Responses include schema version, `truncated`, `next_cursor` where applicable, `log_complete`, and omitted counts when known. Bytes are enforceable; token estimates are advisory.
 
-Log queries: step/attempt, cursors, literal search, context, line/byte budget, incremental `since`. Regex later only with bounded non-backtracking execution. Deterministic summaries require no model API or token bill. Optional model summaries ([16.6](#166-ai-assistance)) cite evidence and cannot replace logs or determine outcomes.
+Log queries: step/attempt, cursors, literal search, context, line/byte budget, incremental `since`. Regex later only with bounded non-backtracking execution. Deterministic summaries require no model API or token bill.
 
 MCP labels logs/repository content as untrusted data, never agent instructions. Inferred root causes are labeled as inference. Runner-mode jobs keep their logs on GitHub; Sentinel's diagnostics cover native jobs and runner-mode lifecycle only.
 
@@ -425,7 +418,7 @@ Benchmark matrix:
 - Same-host direct runtime, healthy GitHub self-hosted runner, Woodpecker, Sentinel. Equal resources, commands, image/source, isolation, warm state. Runner mode against GitHub-hosted runners and the Blacksmith probe's queue → job reference ([16.10](#1610-github-actions-runner-mode)); microVMs against rootless Podman on the same KVM host.
 - Actual Blacksmith executions for B11 once access exists; disclose hosted hardware/network differences and never call them same-hardware evidence. Vendor multipliers and the one-run startup probe are not Sentinel evidence.
 - Fleet 1/3/10, bursts 1/10/100; correctness/load target 100 workers and 10,000 queued jobs. Report p50/p95/p99/max wait/throughput/CPU/RSS/I/O/failure rate. Saturated queue wait is not subject to idle-capacity SLO.
-- LAN, Tailcat direct/relay, injected latency/loss, slow/full disk, controller/worker restart, stale lease, missed webhook, S3 outage.
+- LAN, Tailcat direct/relay, injected latency/loss, slow/full disk, controller/worker restart, stale lease, missed webhook.
 - Repeated trials with sample counts/variance and raw results. Fixed-hardware regression gate initially 10% p95 overhead regression, accounting for noise.
 
 ### B11 acceptance contract
@@ -460,7 +453,7 @@ Gate: Q13 proves real enrollment, revocation, host-cap changes and placement acr
 ### M3 — Locality and storage
 
 - Immutable caches/safe copy/optimized backend; artifacts and DAG handoff; segmented indexes; quotas/retention/GC/restore.
-- Portable remote hydration and optional S3 tested for interruption/corruption.
+- Portable remote hydration tested for interruption/corruption.
 - Toolchain cache recipes for Go/Rust/Node/Python/Java and a custom-tool fixture; specialized image/source/compiler locality, invalidation, concurrent publication, remote-restore cost bounds, and required-result versus optional-cache finalization. No repository-specific executor.
 
 Gate: measured warm improvement; no concurrent cache corruption or lower-trust poisoning; disk-pressure/restore drills pass; log/artifact completeness is truthful.
@@ -485,13 +478,13 @@ Gate: migrated repos run entirely under Sentinel; org/personal installs and remo
 
 ### M6 — Breadth after v0.1
 
-- In order: GitHub Actions runner mode on rootless Podman (Part 25), Windows jobs (Part 17: guests on KVM hosts first, the native executor when a Windows host is designated), first-class artifacts and default tenant storage limits serving both modes (Parts 18–19), the TanStack Start interface (Part 20), guided migration by label swap (Part 21) and opt-in AI assistance (Part 22) ([section 16](#16-planned-scope-after-v01)). Part 23's Linux host detection/runtime routing/Firecracker implementation landed early and its M01–M06/M08 verification is pulled into the current release; Windows guests remain here unless separately promoted.
+- In order: GitHub Actions runner mode on rootless Podman (Part 25), Windows jobs (Part 17: guests on KVM hosts first, the native executor when a Windows host is designated), first-class artifacts and default tenant storage limits serving both modes (Parts 18–19), the TanStack Start interface (Part 20) and guided migration by label swap (Part 21) ([section 16](#16-planned-scope-after-v01)). Part 23's Linux host detection/runtime routing/Firecracker implementation landed early and its M01–M06/M08 verification is pulled into the current release; Windows guests remain here unless separately promoted.
 
-Gate: each part's own measured gates in section 16; no regression of the B03 budgets or the B09 regression gate; a pilot migrates by changing `runs-on:` alone; the pilots' Windows lanes run on Sentinel; microVM overhead against rootless Podman published per lane; AI disabled or failing changes no run outcome or timing.
+Gate: each part's own measured gates in section 16; no regression of the B03 budgets or the B09 regression gate; a pilot migrates by changing `runs-on:` alone; the pilots' Windows lanes run on Sentinel; microVM overhead against rootless Podman published per lane.
 
 ## 14. Decisions and open questions
 
-Adopted: purpose-built performance-first Rust CI engine; strict native pipelines plus a GitHub Actions runner mode for migration by `runs-on:` (one GitHub App, permissions per enabled feature); preserved legacy/new UI (TanStack Start since Part 20); multi-org auth/super-admin registrations; OAuth CLI/MCP and scoped secret management; one active controller with UI-generated worker-only Tailcat enrollment, controller-owned host ceilings/priority and fastest-eligible placement; Linux-first fleet with the sandbox chosen by host (rootless Podman; Firecracker/Cloud Hypervisor microVMs with KVM; no QEMU) and operator-granted egress; durable push scheduling with pushed cancellation; first-class local/compiler/image caches and artifacts on Sentinel's own disks for both modes; SQLite/owned file storage; optional S3; pinned Tailcat/direct TLS; shared API; bounded diagnostics (an 8 KiB default failure view); advisory AI on Effect 4 and OpenRouter, off by default; B11's 2× Blacksmith objective plus B08's same-hardware sub-minute ambition measured on the pilots; Part 24 starting before further optimization and closing before release; MIT/no usage gate. Supporting many project tools does not mean a generic automation framework. Repository adaptation must not dictate fundamental runtime changes.
+Adopted: purpose-built performance-first Rust CI engine; strict native pipelines plus a GitHub Actions runner mode for migration by `runs-on:` (one GitHub App, permissions per enabled feature); preserved legacy/new UI (TanStack Start since Part 20); multi-org auth/super-admin registrations; OAuth CLI/MCP and scoped secret management; one active controller with UI-generated worker-only Tailcat enrollment, controller-owned host ceilings/priority and fastest-eligible placement; Linux-first fleet with the sandbox chosen by host (rootless Podman; Firecracker/Cloud Hypervisor microVMs with KVM; no QEMU) and operator-granted egress; durable push scheduling with pushed cancellation; first-class local/compiler/image caches and artifacts on Sentinel's own disks for both modes; SQLite/owned file storage; optional S3; pinned Tailcat/direct TLS; shared API; bounded diagnostics (an 8 KiB default failure view); B11's 2× Blacksmith objective plus B08's same-hardware sub-minute ambition measured on the pilots; Part 24 starting before further optimization and closing before release; MIT/no usage gate. Supporting many project tools does not mean a generic automation framework. Repository adaptation must not dictate fundamental runtime changes.
 
 Open questions, to resolve through hardware and workflow evidence:
 
@@ -500,10 +493,10 @@ Open questions, to resolve through hardware and workflow evidence:
 3. The optimized cache backend (btrfs/ZFS snapshots against reflinks and safe copies).
 4. Tailcat pin and upgrade policy, wire framing and bulk concurrency.
 5. The Windows isolation runtime (job object with slot accounts, AppContainer, or Windows containers), from the N02 measurements ([16.1](#161-windows-workers)).
-6. The default tenant storage limit's value and the AI data-policy default for hosted deployments ([16.3](#163-default-tenant-storage-limits), [16.6](#166-ai-assistance)).
+6. The default tenant storage limit's value ([16.3](#163-default-tenant-storage-limits)).
 7. Whether Windows guests on KVM hosts come before the native Windows executor (`TODO.md` N00 assumes so; the owner confirms), and whether one VMM (Cloud Hypervisor) serves Linux guests too, only if M02 measures it matching Firecracker within noise ([16.8](#168-microvm-execution-on-kvm-hosts)).
 
-Decided with evidence: retention and byte defaults ([retention](docs/retention.md)); windowing as what makes the live-log view fast ([web interface](docs/web-ui.md#stack-choice)); backup recovery goals of RPO <= 1 hour and RTO <= 15 minutes for up to 100 GiB ([backup](docs/backup.md)); the S3-outage policy of a bounded backlog on the controller's disk, then closed admission for new artifacts and uploads ([s3](docs/s3.md#degraded-durability-and-admission)).
+Decided with evidence: retention and byte defaults ([retention](docs/retention.md)); windowing as what makes the live-log view fast ([web interface](docs/web-ui.md#stack-choice)); backup recovery goals of RPO <= 1 hour and RTO <= 15 minutes for up to 100 GiB ([backup](docs/backup.md)).
 
 These gates do not defer scheduling correctness or multi-host design until after v1.
 
@@ -556,7 +549,7 @@ Default proposal: the native job-object executor with per-slot accounts is the f
 
 ### 16.2 Artifact storage
 
-**What exists.** Declared artifacts are captured at finalization (D03) into tenant-scoped, BLAKE3-addressed objects deduplicated within the tenant, listed by versioned manifests (D01), uploadable in resumable 8 MiB chunks (D02), retained by the pipeline's `retain` shortened to the effective retention (R01), counted against run, repository and tenant quotas, optionally copied to S3 (R02/R03), listed and downloaded per entry through API, CLI and UI ([storage](docs/storage.md#artifact-records), [retention](docs/retention.md), [s3](docs/s3.md)).
+**What exists.** Declared artifacts are captured at finalization (D03) into tenant-scoped, BLAKE3-addressed objects deduplicated within the tenant, listed by versioned manifests (D01), uploadable in resumable 8 MiB chunks (D02), retained by the pipeline's `retain` shortened to the effective retention (R01), counted against run, repository and tenant quotas, listed and downloaded per entry through API, CLI and UI ([storage](docs/storage.md#artifact-records), [retention](docs/retention.md)).
 
 **What is added.**
 
@@ -566,11 +559,11 @@ Default proposal: the native job-object executor with per-slot accounts is the f
 - **Runner-mode artifacts.** `actions/upload-artifact` and `download-artifact` in a runner-mode job are served by the worker host's endpoint (16.10) into the same tenant-scoped objects and manifests, recorded against the GitHub run and job that produced them, retained under the same classes and quotas, and listed and downloaded through the same API, CLI, MCP and UI; nothing is stored at GitHub. A later job of the same GitHub run reads them from the local store, or through the controller when it runs on another worker.
 - **Retention classes.** Deployment-defined named classes (`debug`, `standard`, `evidence`, `release` by default) each with a maximum age and a quota weight; a pipeline names a class, a tenant administrator may pin an artifact (kept until unpinned, still counted). Classes narrow, never extend, the tenant's retention (R01's rule).
 - **Downloads.** Whole-artifact archives (`tar` or `zip`) streamed from the manifest with bounded buffers and no temporary file; per-entry range reads; whole-object reads rehashed while streaming as today. Range verification uses BLAKE3's verified streaming only if measured cost allows; otherwise ranges stay unverified and say so.
-- **Signed short-lived download URLs.** `GET /dl/<token>`: an HMAC token over `(tenant, artifact, entry or archive, expiry, key epoch)`, minted only for a caller who may read the artifact, valid at most 5 minutes by default (1 hour ceiling), keyed by a sealed secret rotated with the key epoch. Redemption re-checks that the artifact is still retained and the tenant active; it does not re-check the minting session, which is why the life is short. Tokens appear only in URLs handed to the requester, never in logs (the access log records a token digest). Objects evicted to S3 are streamed back through the controller; presigned S3 URLs are an opt-in that exposes the bucket host.
+- **Signed short-lived download URLs.** `GET /dl/<token>`: an HMAC token over `(tenant, artifact, entry or archive, expiry, key epoch)`, minted only for a caller who may read the artifact, valid at most 5 minutes by default (1 hour ceiling), keyed by a sealed secret rotated with the key epoch. Redemption re-checks that the artifact is still retained and the tenant active; it does not re-check the minting session, which is why the life is short. Tokens appear only in URLs handed to the requester, never in logs (the access log records a token digest).
 - **Browsing.** The run view lists artifacts by job with class, size and expiry; an artifact opens as a file tree with path search, sizes and digests; text up to 1 MiB and images preview in the page, served as `Content-Disposition: attachment` with `X-Content-Type-Options: nosniff` and a sandboxing CSP, everything else downloads.
 - **Access.** API: archive, signed-link minting, pin/unpin, run-level upload. CLI: `artifact download --all --out DIR`, `artifact upload`, `artifact link`. MCP: `list_artifacts`, `get_artifact`, `read_artifact_file` (bounded text, labelled untrusted), `get_artifact_link`; all behind `artifacts:read` and repository authorization.
 
-**Gates.** A 4 GiB archive download holds bounded memory (target ≤ 64 MiB RSS growth in the controller); time to first byte for a local entry p95 < 100 ms on the reference host; a forged, expired, cross-tenant, retired-artifact or old-epoch token is refused with the same `not_found`; digest-first transfer never uploads a body the tenant holds and never reveals another tenant's; S3-evicted downloads verify.
+**Gates.** A 4 GiB archive download holds bounded memory (target ≤ 64 MiB RSS growth in the controller); time to first byte for a local entry p95 < 100 ms on the reference host; a forged, expired, cross-tenant, retired-artifact or old-epoch token is refused with the same `not_found`; digest-first transfer never uploads a body the tenant holds and never reveals another tenant's.
 
 ### 16.3 Default tenant storage limits
 
@@ -626,42 +619,6 @@ R01 stays the mechanism: this adds a default, cache classes, thresholds and noti
 8. **Rollback.** One action opens the revert PR (labels back, or workflows re-enabled) and, on the native path, shows or applies the required-check change back; shadow mode can be re-entered at any time. Every step is audited.
 
 **Gates.** On the three pilots: every job of the inventoried workflows classified with no "unknown"; the runner-mode PR changes only `runs-on:` lines; the pilots' unchanged workflows pass on Sentinel labels; shadow parity reports exist for at least one week of pushes per pilot; switch and rollback each complete and leave GitHub settings exactly as the preview said; native pipelines, where generated, validate. Time from "Connect" to the first shadow run is measured and published.
-
-### 16.6 AI assistance
-
-**Reference.** Blacksmith's documented AI and agent features are [code]smith (a cloud coding agent that reads failed GitHub Actions logs, pushes fixes until checks pass and supports external MCP servers), Testboxes for agents running CI commands, an agent-oriented CLI, and Proof (private beta); its Test Analytics parses JUnit and posts failed tests on the PR. AI root-cause summaries, an AI log assistant and flaky-test detection were **not found** in its documentation as of 2026-10-22 ([16.7](#167-sources-for-section-16)). Sentinel's deterministic diagnostics (X01–X03) remain the authority; AI adds advisory text on top.
-
-**Stack.** A separate optional TypeScript process, `sentinel-ai`, in the same pnpm workspace as the web interface, written with Effect 4. Effect 4.0.0 is stable (npm `latest` 4.0.5 when checked); its AI modules are `effect/ai/*` (the `effect/unstable/ai` path of the 4.0 betas was removed) and are tagged `@stability unstable`, which permits breaking changes in minor releases; the provider packages `@effect/ai-openrouter`, `@effect/ai-openai` and `@effect/ai-anthropic` are at 4.0.5 and count as unstable too, and `@effect/ai-openai-compat` is listed in the Effect README (its version was not checked). Consequences: exact version pins (no ranges), and Sentinel's own `Assistant` interface in front of `LanguageModel`, so an upstream minor change touches one module.
-
-**Providers.** Behind one provider interface:
-
-| Provider | Data leaves the host | Notes |
-|---|---|---|
-| OpenAI-compatible local endpoint (Ollama, vLLM, or a LiteLLM gateway) | no, when on loopback or a private network | Ollama's compatibility layer lacks `tool_choice` and logprobs; vLLM's API key protects only its `/v1` routes, so it belongs behind a proxy |
-| OpenRouter (default hosted provider) | yes | one key for many models; Sentinel always sends `provider.zdr: true` and `data_collection: deny` and enforces them, not the request author; no inference markup, a 5.5 % fee on purchased credits (standard tier) |
-| Direct provider APIs (Anthropic, OpenAI) | yes | for an organization with its own contract and data terms |
-
-Recommendation: the deployment default is **off**. For fully local operation, an OpenAI-compatible local endpoint (vLLM for throughput, Ollama for a single host). For hosted models, OpenRouter as the default as requested, with zero data retention enforced; direct provider APIs when an organization has its own agreement. LiteLLM is optional: Sentinel enforces its own budgets, so a gateway is needed only for an operator's own reasons.
-
-**Policy.**
-
-- **Opt-in.** A platform administrator allows AI and the providers per deployment; a tenant administrator enables it per tenant and chooses a data policy: `local_only` (only allowlisted private endpoints), `zero_retention` (providers that honor ZDR), or `provider_terms`. Disabled is the default and takes effect at once: queued requests are dropped.
-- **Redaction before any prompt.** The controller, not `sentinel-ai`, builds a bounded evidence bundle (default 32 KiB) from already-redacted stored logs and diagnostics, applies the attempt's registered secret values again and pattern scanners (Sentinel and GitHub token prefixes, PEM blocks, cloud key formats, JWTs), and serves it to `sentinel-ai` through `GET /attempts/{id}/ai-context`. `sentinel-ai` never holds a secret value, a source credential or a whole log.
-- **Budgets.** A per-tenant monthly token and cost budget in a controller ledger: each request reserves its maximum (input bytes plus `max_tokens`) before the call and settles from the provider's reported usage after; a request that does not fit is refused, not queued. Per-request input and output caps; a per-tenant concurrency limit.
-- **Caching.** An analysis is keyed by evidence digest, prompt template version and model; a rerun with the same failure fingerprint (normalized failed step, test identity and error lines) reuses it, marked reused.
-- **Failure isolation.** AI never blocks a check, a run, a dispatch or a log: requests are durable rows with a deadline, processed asynchronously; timeouts, provider errors and budget refusals end as `unavailable`; a circuit breaker per provider; outputs never change outcomes or check conclusions.
-- **Output contract.** Responses are decoded against a schema; every claim cites evidence IDs from the bundle, and citations that do not exist are dropped; text is labelled inference; analyses expire with the attempt's logs.
-
-**Features.**
-
-1. **Failure analysis** on request or automatically for failed required jobs (per-tenant setting): a short root-cause summary under the deterministic failure summary, with citations.
-2. **Flaky tests**, deterministic first: per-test outcomes persisted from JUnit and Go JSON reports (bounded per repository, retained like logs); a test that failed and then passed on a rerun of the same SHA is a flaky signal; flake rates per test over a window, listed in the UI and API. AI only summarizes a flaky test's failure messages.
-3. **Log search assistant**: a natural-language question becomes a bounded plan of existing indexed literal searches and failure-context reads; the model sees only those bounded results; every answer links real lines.
-4. **Migration suggestions** (16.5): proposed translations for constructs the rule table marks unsupported, always validated by the compiler and shown as suggestions.
-
-**Authorization and MCP.** User-initiated requests carry the requester's identity: `sentinel-ai` calls the API with a request-scoped delegated token the controller mints (the requester's scopes intersected with read-only, ten minutes, bound to the request), so it can read nothing the requester cannot. External agents keep using MCP ([MCP](docs/mcp.md)); analyses and flaky-test lists are added as read-only MCP tools labelled inference. Sentinel never forwards a Sentinel or upstream token to a model provider, and model output is untrusted data wherever it appears, including when an MCP client reads it.
-
-**Evaluation and gates.** An evaluation set from seeded failures on the three pilots and the X08 100 MiB noisy fixture: the share of analyses citing the line with the actual error; citation validity (100 %, enforced by the schema); a canary-secret test asserting at a recording fake provider that no registered secret, token prefix or PEM block ever reaches a prompt; cost and latency p95 per analysis; a regression gate per model and prompt version. A provider outage changes no run's timing (measured against the B03 budgets with AI enabled and its provider failing).
 
 ### 16.8 MicroVM execution on KVM hosts
 
@@ -772,6 +729,4 @@ Inspected 2026-10-22; recheck before implementation.
 - MicroVMs and hosts: [Blacksmith runners](https://docs.blacksmith.sh/blacksmith-runners/overview.md) (Linux and Windows jobs in Firecracker microVMs) and [Firecracker design](https://github.com/firecracker-microvm/firecracker/blob/main/docs/design.md) (Linux hosts and guests). Verification-host capabilities come from read-only local probes recorded above.
 
 - Blacksmith: [quickstart](https://docs.blacksmith.sh/introduction/quickstart) (GitHub organizations only; Migration Wizard or manual `runs-on:` edits), [GitHub App permissions](https://docs.blacksmith.sh/blacksmith-administration/github-app) (Contents, Workflows and Pull requests write for the Migration Wizard and [code]smith), an example [wizard pull request](https://github.com/supabase/realtime/pull/1569), [run history](https://docs.blacksmith.sh/blacksmith-observability/history), [logs](https://docs.blacksmith.sh/blacksmith-observability/logs), [CI analytics](https://docs.blacksmith.sh/blacksmith-observability/dashboard), [test analytics](https://docs.blacksmith.sh/blacksmith-observability/test-analytics), [SSH access](https://docs.blacksmith.sh/blacksmith-observability/ssh-access), [monitors](https://docs.blacksmith.sh/blacksmith-observability/monitors), [[code]smith](https://docs.blacksmith.sh/codesmith/why) and its [integrations](https://docs.blacksmith.sh/codesmith/integrations), [Testbox](https://docs.blacksmith.sh/blacksmith-testbox/overview), [CLI](https://docs.blacksmith.sh/blacksmith-cli/overview), [Proof](https://docs.blacksmith.sh/proof/overview), [Series B post](https://www.blacksmith.sh/blog/announcing-blacksmiths-series-b-led-by-peak-xv-partners). The wizard's own screens were not seen; that it lets a person select workflows is inferred from the PR text.
-- Effect: [4.0.0 release](https://github.com/Effect-TS/effect/releases/tag/effect%404.0.0), [migration guide](https://raw.githubusercontent.com/Effect-TS/effect/main/MIGRATION.md) (stability tiers, `effect/unstable/*` paths dropped), [repository README](https://github.com/Effect-TS/effect), npm registry entries for [`effect`](https://registry.npmjs.org/effect), [`@effect/ai-openrouter`](https://registry.npmjs.org/@effect/ai-openrouter), [`@effect/ai-openai`](https://registry.npmjs.org/@effect/ai-openai/latest), [`@effect/ai-anthropic`](https://registry.npmjs.org/@effect/ai-anthropic/latest). The 4.0.0 release year is inferred from the page.
 - TanStack Start: [1.0 announcement](https://tanstack.com/blog/tanstack-start-1-0), [selective SSR](https://tanstack.com/start/latest/docs/framework/react/guide/selective-ssr), [server functions](https://tanstack.com/start/latest/docs/framework/react/guide/server-functions), [streaming from server functions](https://tanstack.com/start/latest/docs/framework/react/guide/streaming-data-from-server-functions), [execution model](https://tanstack.com/start/latest/docs/framework/react/guide/execution-model), [hosting](https://tanstack.com/start/latest/docs/framework/react/guide/hosting), [search params](https://tanstack.com/router/latest/docs/framework/react/guide/search-params), [SSR](https://tanstack.com/router/latest/docs/framework/react/guide/ssr). The server-function validator method name (`.validator` in the current docs) is to be checked against the pinned version.
-- OpenRouter and alternatives: [quickstart](https://openrouter.ai/docs/quickstart), [FAQ](https://openrouter.ai/docs/faq), [pricing](https://openrouter.ai/pricing), [zero data retention](https://openrouter.ai/docs/features/zdr), [provider routing](https://openrouter.ai/docs/features/provider-routing), [Ollama OpenAI compatibility](https://docs.ollama.com/api/openai-compatibility), [vLLM OpenAI-compatible server](https://docs.vllm.ai/en/latest/serving/online_serving/openai_compatible_server/), [LiteLLM proxy](https://docs.litellm.ai/docs/simple_proxy).
