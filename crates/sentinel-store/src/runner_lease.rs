@@ -200,6 +200,16 @@ pub fn release(
         == 1)
 }
 
+/// Whether the lease is live and no job is known to have taken its runner.
+pub fn waits(conn: &Connection, lease: RunnerLeaseId) -> Result<bool> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM runner_leases
+                           WHERE id = ?1 AND reason IS NULL AND job_id IS NULL)",
+        )?
+        .query_row([lease.as_bytes()], |r| r.get(0))?)
+}
+
 /// Every lease of a worker that will not be heard from again.
 pub fn release_worker(
     tx: &Transaction<'_>,

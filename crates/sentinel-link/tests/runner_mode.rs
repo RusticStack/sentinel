@@ -997,6 +997,22 @@ fn a_runner_that_exits_by_itself_ends_its_lease() {
 }
 
 #[test]
+fn a_worker_whose_runner_dies_before_its_job_is_not_asked_again_at_once() {
+    let d = deployment();
+    d.serve(NEVER, NEVER);
+    let machine = Machine::start(&d, &[CLASS]);
+    d.queued(1);
+    eventually("a runner", || machine.runners.configs() == 1);
+    machine.runners.exit(d.leases()[0].id);
+    eventually("the end of the lease", || d.leases()[0].released);
+    settle();
+    assert_eq!(d.github.registered(), 1);
+    // The job is still wanted, and another machine gets it.
+    let other = Machine::start(&d, &[CLASS]);
+    eventually("a runner elsewhere", || other.runners.configs() == 1);
+}
+
+#[test]
 fn an_idle_runner_is_let_go_by_github_before_it_is_stopped() {
     let d = deployment();
     d.serve(1_500, NEVER);

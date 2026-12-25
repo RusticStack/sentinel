@@ -45,8 +45,8 @@ const RECONCILE_JOBS: u32 = 64;
 /// A repository whose GitHub calls fail is left alone this long, doubling up to the most.
 const BACKOFF_MS: i64 = 5_000;
 const MAX_BACKOFF_MS: i64 = 300_000;
-/// How long a worker that declined an offer gets no other.
-const DECLINED_MS: i64 = 30_000;
+/// How long a worker that declined an offer, or whose runner ended before it had a job, gets no other.
+const REST_MS: i64 = 30_000;
 /// How long an accepted lease waits for its worker's link before the job is served elsewhere.
 const ABSENT_MS: i64 = 60_000;
 /// Left of a token's life when it is replaced.
@@ -58,8 +58,8 @@ const WORKER_ABSENT: &str = "worker_absent";
 /// What the sessions share with the runner thread.
 pub(super) struct Desk {
     thread: thread::Thread,
-    /// Workers that declined an offer, and until when they get none.
-    declined: Mutex<HashMap<WorkerId, i64>>,
+    /// Workers that declined an offer or lost a runner before its job, and until when they get none.
+    resting: Mutex<HashMap<WorkerId, i64>>,
 }
 
 impl Controller {
@@ -73,7 +73,7 @@ impl Controller {
             Ok(handle) => {
                 let _ = self.inner.runners.set(Desk {
                     thread: handle.thread().clone(),
-                    declined: Mutex::default(),
+                    resting: Mutex::default(),
                 });
             }
             Err(e) => tracing::error!(event = "runner_mode_unavailable", error = %e),
@@ -125,26 +125,39 @@ impl Inner {
         if let Err(e) = written {
             self.failed(false, "runner_ack", &e);
         }
-        if !accepted && let Some(desk) = self.runners.get() {
-            desk.declined
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .insert(worker, now.0 + DECLINED_MS);
+        if !accepted {
+            self.rest(worker, now);
         }
         self.wake_runners();
     }
 
+    fn rest(&self, worker: WorkerId, now: UnixMillis) {
+        if let Some(desk) = self.runners.get() {
+            desk.resting
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(worker, now.0 + REST_MS);
+        }
+    }
+
     pub(super) fn runner_ended(&self, worker: WorkerId, lease: RunnerLeaseId) {
         let now = UnixMillis::steady();
-        match self
-            .write_store(move |tx| leases::release(tx, worker, lease, leases::SANDBOX_GONE, now))
-        {
-            Ok(true) => {
+        let ended = self.write_store(move |tx| {
+            let waited = leases::waits(tx, lease)?;
+            let released = leases::release(tx, worker, lease, leases::SANDBOX_GONE, now)?;
+            Ok((released, waited))
+        });
+        match ended {
+            Ok((true, waited)) => {
+                // Nobody stopped it and it had no job: a machine that cannot run it would fail the next one too.
+                if waited {
+                    self.rest(worker, now);
+                }
                 self.stats.runner_ended.fetch_add(1, Ordering::Relaxed);
                 self.wake();
                 self.wake_runners();
             }
-            Ok(false) => {}
+            Ok((false, _)) => {}
             Err(e) => self.failed(false, "runner_ended", &e),
         }
     }
@@ -775,9 +788,9 @@ impl Inner {
     /// The connected workers an offer may go to.
     fn runner_hosts(&self, now: UnixMillis) -> Vec<(WorkerId, Arc<Peer>)> {
         let resting = self.runners.get().map(|desk| {
-            let mut declined = desk.declined.lock().unwrap_or_else(|p| p.into_inner());
-            declined.retain(|_, until| *until > now.0);
-            declined.keys().copied().collect::<HashSet<_>>()
+            let mut resting = desk.resting.lock().unwrap_or_else(|p| p.into_inner());
+            resting.retain(|_, until| *until > now.0);
+            resting.keys().copied().collect::<HashSet<_>>()
         });
         self.fleet
             .lock()
