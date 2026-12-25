@@ -1381,7 +1381,7 @@ impl<'n> Scanner<'n> {
         }
         let mut raw = [0u8; CARRY_MAX_BYTES];
         let raw = &mut raw[..text.len() / 2];
-        for (byte, pair) in raw.iter_mut().zip(text.chunks_exact(2)) {
+        for (byte, pair) in raw.iter_mut().zip(text.as_chunks::<2>().0) {
             *byte = (hex_digit(pair[0])? << 4) | hex_digit(pair[1])?;
         }
         let (&format, rest) = raw.split_first()?;
@@ -1670,7 +1670,7 @@ fn read_holes(dir: &Path) -> Vec<(u64, u64)> {
         return Vec::new();
     }
     let mut holes = Vec::with_capacity(count);
-    for pair in bytes[10..].chunks_exact(16) {
+    for pair in bytes[10..].as_chunks::<16>().0 {
         let from = u64::from_le_bytes(pair[..8].try_into().expect("8"));
         let to = u64::from_le_bytes(pair[8..].try_into().expect("8"));
         add_hole(&mut holes, from, to);

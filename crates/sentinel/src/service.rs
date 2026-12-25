@@ -663,7 +663,7 @@ fn parse_hex32(text: &str) -> Option<[u8; 32]> {
         _ => None,
     };
     let mut out = [0u8; 32];
-    for (byte, pair) in out.iter_mut().zip(text.chunks_exact(2)) {
+    for (byte, pair) in out.iter_mut().zip(text.as_chunks::<2>().0) {
         *byte = (nibble(pair[0])? << 4) | nibble(pair[1])?;
     }
     Some(out)

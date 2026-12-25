@@ -15,12 +15,11 @@ quick-xml.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 form_urlencoded.workspace = true
-filetime = { workspace = true, optional = true }
 tar = { workspace = true, optional = true }
 
 [features]
 # The tar streams the worker and the guest agent exchange directories in.
-archive = ["dep:filetime", "dep:tar"]
+archive = ["dep:tar"]
 
 [dev-dependencies]
 tempfile.workspace = true

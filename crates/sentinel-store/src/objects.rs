@@ -54,7 +54,7 @@ impl Digest {
             return Err(Error::InvalidInput("digest"));
         }
         let mut bytes = [0u8; 32];
-        for (i, pair) in hex.as_bytes().chunks_exact(2).enumerate() {
+        for (i, pair) in hex.as_bytes().as_chunks::<2>().0.iter().enumerate() {
             let hi = (pair[0] as char)
                 .to_digit(16)
                 .ok_or(Error::InvalidInput("digest"))?;
@@ -2562,7 +2562,9 @@ fn decode_ranges(bytes: &[u8]) -> Result<Vec<(u64, u64)>> {
         return Err(Error::Corrupt("upload ranges"));
     }
     Ok(bytes
-        .chunks_exact(16)
+        .as_chunks::<16>()
+        .0
+        .iter()
         .map(|pair| {
             (
                 u64::from_le_bytes(pair[..8].try_into().unwrap()),
