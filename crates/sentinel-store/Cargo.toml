@@ -10,7 +10,6 @@ publish.workspace = true
 
 [dependencies]
 blake3.workspace = true
-flate2.workspace = true
 idna.workspace = true
 memchr.workspace = true
 postcard.workspace = true
@@ -20,6 +19,7 @@ sentinel-auth = { path = "../sentinel-auth" }
 sentinel-core = { path = "../sentinel-core" }
 sentinel-pipeline = { path = "../sentinel-pipeline" }
 sentinel-protocol = { path = "../sentinel-protocol" }
+zstd.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 rustix.workspace = true

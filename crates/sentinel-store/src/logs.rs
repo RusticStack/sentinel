@@ -13,7 +13,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-use flate2::{Compression, read::ZlibDecoder, write::ZlibEncoder};
 use sentinel_core::{AttemptId, JobId, RunId, UnixMillis};
 use sentinel_protocol::logs::{FRAME_HEADER_BYTES, Frame, Record, RecordError};
 
@@ -33,7 +32,9 @@ const KIND_SEAL: u8 = 2;
 
 const COMPRESSED_MAGIC: &[u8; 4] = b"SNLZ";
 const COMPRESSED_FORMAT: u16 = 1;
-const CODEC_ZLIB: u8 = 1;
+const CODEC_ZSTD: u8 = 1;
+/// Higher levels cost more time than they save space on build output.
+const ZSTD_LEVEL: i32 = 1;
 
 const END_MAGIC: &[u8; 4] = b"SNLE";
 const END_FORMAT: u16 = 1;
@@ -1990,12 +1991,12 @@ fn seg_decoder(dir: &Path, seg: u32, compressed: bool) -> Result<Decoder> {
     })?;
     if header[..4] != *COMPRESSED_MAGIC
         || u16::from_le_bytes(header[4..6].try_into().expect("2")) != COMPRESSED_FORMAT
-        || header[6] != CODEC_ZLIB
+        || header[6] != CODEC_ZSTD
     {
         return Err(Error::Corrupt("compressed log segment"));
     }
     Ok(Decoder {
-        reader: Box::new(ZlibDecoder::new(file)),
+        reader: Box::new(zstd::Decoder::new(file)?),
         buf: Vec::new(),
         at: 0,
         complete: 0,
@@ -2039,8 +2040,9 @@ fn compress(path: &Path) -> Result<()> {
         let mut out = File::create(&tmp)?;
         out.write_all(COMPRESSED_MAGIC)?;
         out.write_all(&COMPRESSED_FORMAT.to_le_bytes())?;
-        out.write_all(&[CODEC_ZLIB])?;
-        let mut encoder = ZlibEncoder::new(out, Compression::fast());
+        out.write_all(&[CODEC_ZSTD])?;
+        let mut encoder = zstd::Encoder::new(out, ZSTD_LEVEL)?;
+        encoder.include_checksum(true)?;
         let mut chunk = [0u8; 64 << 10];
         loop {
             let read = input.read(&mut chunk)?;
