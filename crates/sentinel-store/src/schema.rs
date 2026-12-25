@@ -207,6 +207,7 @@ pub const MIGRATIONS: &[(u32, &str)] = &[
     (91, include_str!("migrations/091_reserved.sql")),
     (92, include_str!("migrations/092_secret_destruction.sql")),
     (93, include_str!("migrations/093_run_feed.sql")),
+    (94, include_str!("migrations/094_ui.sql")),
 ];
 
 pub const LATEST: u32 = MIGRATIONS[MIGRATIONS.len() - 1].0;
@@ -239,6 +240,8 @@ pub const READABLE_BY: &[(u32, u32)] = &[
     (91, 90),
     // New columns with defaults, which no older statement reads; triggers keep the run's state for an older writer.
     (93, 92),
+    // New nullable columns, tables and indexes no older statement names; the triggers keep the run's times for an older writer.
+    (94, 93),
 ];
 
 pub fn readable_by(version: u32) -> u32 {

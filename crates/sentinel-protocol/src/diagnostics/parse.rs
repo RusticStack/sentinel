@@ -24,6 +24,9 @@ use std::{
     ops::Range,
 };
 
+mod text;
+pub use text::{TextReport, parse_text};
+
 pub const MAX_PARSER_INPUT_BYTES: usize = 256 << 20;
 pub const MAX_PARSER_RECORD_BYTES: usize = 64 << 10;
 const MAX_RECORD_BYTES: usize = MAX_PARSER_RECORD_BYTES;
@@ -264,6 +267,7 @@ pub fn parse_go_test_json(input: &[u8], step: StepReference) -> ParseResult {
                         }),
                         step: Some(step.clone()),
                         evidence: Vec::<EvidenceReference>::new(),
+                        values: Vec::new(),
                     },
                     start..line.end as u64,
                 );
@@ -387,6 +391,7 @@ pub fn parse_rust_compiler_json(input: &[u8], step: StepReference) -> ParseResul
                 test: None,
                 step: Some(step.clone()),
                 evidence: Vec::new(),
+                values: Vec::new(),
             },
             line.start as u64..line.end as u64,
         );
@@ -1099,6 +1104,7 @@ fn push_junit_case(
                 }),
                 step: step.cloned(),
                 evidence: Vec::new(),
+                values: Vec::new(),
             },
             case.start..end.max(failure.end),
         );
@@ -1117,6 +1123,7 @@ fn push_junit_case(
                 }),
                 step: step.cloned(),
                 evidence: Vec::new(),
+                values: Vec::new(),
             },
             case.start..end,
         );

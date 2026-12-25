@@ -1,0 +1,2 @@
+# example.com/claims/bad
+bad/bad.go:4:9: undefined: missing
