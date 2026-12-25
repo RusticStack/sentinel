@@ -88,6 +88,8 @@ location = "docker.io"
 location = "mirror.gcr.io"
 CONF
 export CARGO_TARGET_DIR=$root/target TMPDIR=$root/tmp CARGO_TERM_COLOR=never
+# Backtraces need line tables; full debug information makes a target directory of this workspace 100 GB.
+export CARGO_PROFILE_DEV_DEBUG=line-tables-only
 export CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-$(( ($(nproc) + 2) / 3 ))}
 export GIT_CONFIG_COUNT=3
 export GIT_CONFIG_KEY_0=user.name GIT_CONFIG_VALUE_0=verify
