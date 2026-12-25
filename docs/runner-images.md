@@ -21,17 +21,17 @@ disagree in either direction, so this page cannot list a version an image does n
 
 | Tool | Version | Checksum taken from |
 |---|---|---|
-| `node` | `24.22.3` | nodejs.org `SHASUMS256.txt` |
-| `node` | `22.23.5` | nodejs.org `SHASUMS256.txt` |
-| `go` | `1.27.4` | go.dev's download index |
-| `go` | `1.26.11` | go.dev's download index |
+| `node` | `24.24.0` | nodejs.org `SHASUMS256.txt` |
+| `node` | `22.24.0` | nodejs.org `SHASUMS256.txt` |
+| `go` | `1.27.5` | go.dev's download index |
+| `go` | `1.26.12` | go.dev's download index |
 | `python` | `3.13.18` | `actions/python-versions` release archive |
 | `python` | `3.12.16` | `actions/python-versions` release archive |
 | `temurin` | `17.0.21+100000002` | Adoptium's release API |
 | `temurin` | `21.0.13+100000002.0.LTS` | Adoptium's release API |
 | `temurin` | `25.0.5+100000002.0.LTS` | Adoptium's release API |
 | `maven` | `3.9.16` | Apache's `.sha512` beside the archive |
-| `rust` | `1.99.1` | rustup's `rustup-init.sha256` (the version is the toolchain rustup then installs) |
+| `rust` | `1.101.0` | rustup's `rustup-init.sha256` (the version is the toolchain rustup then installs) |
 
 The image also carries, outside the manifest, everything the runner image has (`bash`, `ca-certificates`,
 `curl`, `git`, `gzip`, `jq`, `tar`, `unzip`) plus `build-essential` (gcc, g++, make), `file`, `libssl-dev`, `openssh-client`,

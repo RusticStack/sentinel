@@ -4,14 +4,14 @@
 # install refuses an archive that does not match it. A version moves only in a commit that also moves its
 # checksum and its row in docs/runner-images.md. `rust` rows pin rustup-init; the version is the
 # toolchain rustup then installs, which rustup checks against the channel manifest itself.
-node	24.22.3	linux	x64	4f2b175a6d53a5c617a80dba2676238a0688cef28c6da4eba35c7d844e66fcfb	https://nodejs.org/dist/v24.22.3/node-v24.22.3-linux-x64.tar.xz
-node	24.22.3	linux	arm64	6e51a2ada00f0011cc266f65d98922b403d7ad88f809ca2aa615a5fe1ce6e86c	https://nodejs.org/dist/v24.22.3/node-v24.22.3-linux-arm64.tar.xz
-node	22.23.5	linux	x64	cdeb8670a0c81f51b4dc4ac61919f9b1ad917b304bf8221eb939570663d240f8	https://nodejs.org/dist/v22.23.5/node-v22.23.5-linux-x64.tar.xz
-node	22.23.5	linux	arm64	2babb9eb5264860d540849f4b064a6fbdebcdc323657d9d382ce23d313fd5e09	https://nodejs.org/dist/v22.23.5/node-v22.23.5-linux-arm64.tar.xz
-go	1.27.4	linux	x64	7226736c2339719cda28fbf3a54d71aa63bcefe376e98cef00034268dab24840	https://go.dev/dl/go1.27.4.linux-amd64.tar.gz
-go	1.27.4	linux	arm64	3392582988a273a87ab5043ee1b2c9c17a2c3c00580bf9326c47a2e0aaaeac92	https://go.dev/dl/go1.27.4.linux-arm64.tar.gz
-go	1.26.11	linux	x64	9849f4e04ee35303714e34fbc3ac8ab44ea3e448a95aa182f91e3b9b79c710ec	https://go.dev/dl/go1.26.11.linux-amd64.tar.gz
-go	1.26.11	linux	arm64	6c2f29b458b5add0835f18b776f69c8881a6d88428f1484a6da55755e620757e	https://go.dev/dl/go1.26.11.linux-arm64.tar.gz
+node	24.24.0	linux	x64	e18f625c59096773a08eabc889e41a9b44a265478ca3ad36441b66f8216dde17	https://nodejs.org/dist/v24.24.0/node-v24.24.0-linux-x64.tar.xz
+node	24.24.0	linux	arm64	1d72b6c0f94bed300f455af7a57c373b1b899cf6768c51176b336a200db5de31	https://nodejs.org/dist/v24.24.0/node-v24.24.0-linux-arm64.tar.xz
+node	22.24.0	linux	x64	d97f6cf3dcda8aac8401ffc168b0e6b6debb387a10816752e40e4bc88de33fa2	https://nodejs.org/dist/v22.24.0/node-v22.24.0-linux-x64.tar.xz
+node	22.24.0	linux	arm64	2c80687029b236cb3db838be270e061391b6cee0bf32ac9aa303a3f15c405152	https://nodejs.org/dist/v22.24.0/node-v22.24.0-linux-arm64.tar.xz
+go	1.27.5	linux	x64	174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91	https://go.dev/dl/go1.27.5.linux-amd64.tar.gz
+go	1.27.5	linux	arm64	6646f0fca41f88090aef3ebbfc2b93a80b33c329f16f8a140302809eea0ebbdb	https://go.dev/dl/go1.27.5.linux-arm64.tar.gz
+go	1.26.12	linux	x64	625e6b3f7170876645a980a9c5813c1bba8b3182ba2d06f002b8dcbb599b9f1f	https://go.dev/dl/go1.26.12.linux-amd64.tar.gz
+go	1.26.12	linux	arm64	f9d17b1a3568a74cf5ff519f43de64dd6b90460fb0fc875324b3df8aba991428	https://go.dev/dl/go1.26.12.linux-arm64.tar.gz
 python	3.13.18	linux	x64	683005a1465d94d40045f6a1a6eb316885b5f08d3360f7922b44ef58a14a9eed	https://github.com/actions/python-versions/releases/download/3.13.18-40336726450/python-3.13.18-linux-24.04-x64.tar.gz
 python	3.13.18	linux	arm64	8336b5b058474b8967155a24a5dd164cd6fa14866c009cce599f751e878dfc71	https://github.com/actions/python-versions/releases/download/3.13.18-40336726450/python-3.13.18-linux-24.04-arm64.tar.gz
 python	3.12.16	linux	x64	dec61ed20cd3e71143f1642ef9966945dea8ae4f3e96b306205a710da4f2191a	https://github.com/actions/python-versions/releases/download/3.12.16-40260402378/python-3.12.16-linux-24.04-x64.tar.gz
@@ -24,5 +24,5 @@ temurin	25.0.5+100000002.0.LTS	linux	x64	760f91b22c3efc9bd1b64ff950598231be82928
 temurin	25.0.5+100000002.0.LTS	linux	arm64	c37879e0d08eeb1baa69fcbb7758cd455b7b1c0ceab1e2a136ccb1713c530984	https://github.com/adoptium/temurin25-binaries/releases/download/jdk-25.0.5.1%2B2/OpenJDK25U-jdk_aarch64_linux_hotspot_25.0.5.1_2.tar.gz
 maven	3.9.16	linux	x64	831a8591fe20c8243b1dbe7d71e3244f31d1665b0804b2e825e38cbbe5ce0cafb8338851f90780735568773e0a6cd07bbec107cda0b896b008b861075358b6f6	https://archive.apache.org/dist/maven/maven-3/3.9.16/binaries/apache-maven-3.9.16-bin.tar.gz
 maven	3.9.16	linux	arm64	831a8591fe20c8243b1dbe7d71e3244f31d1665b0804b2e825e38cbbe5ce0cafb8338851f90780735568773e0a6cd07bbec107cda0b896b008b861075358b6f6	https://archive.apache.org/dist/maven/maven-3/3.9.16/binaries/apache-maven-3.9.16-bin.tar.gz
-rust	1.99.1	linux	x64	b1c8cb14e30889e7e2999e6b69e62d9e9b9ffc0f4df8180564d306d9680e6c55	https://static.rust-lang.org/rustup/archive/1.29.3/x86_64-unknown-linux-gnu/rustup-init
-rust	1.99.1	linux	arm64	9f608c142e0e38a78957d0661ba1dfaf0b6fb37184cfaa4b9a0aa57af6184282	https://static.rust-lang.org/rustup/archive/1.29.3/aarch64-unknown-linux-gnu/rustup-init
+rust	1.101.0	linux	x64	b1c8cb14e30889e7e2999e6b69e62d9e9b9ffc0f4df8180564d306d9680e6c55	https://static.rust-lang.org/rustup/archive/1.29.3/x86_64-unknown-linux-gnu/rustup-init
+rust	1.101.0	linux	arm64	9f608c142e0e38a78957d0661ba1dfaf0b6fb37184cfaa4b9a0aa57af6184282	https://static.rust-lang.org/rustup/archive/1.29.3/aarch64-unknown-linux-gnu/rustup-init
