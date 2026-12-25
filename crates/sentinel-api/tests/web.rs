@@ -1189,23 +1189,8 @@ fn the_maintenance_pass_stamps_expires_and_deletes_finished_logs() {
 }
 
 #[test]
-fn a_full_external_copy_backlog_is_what_the_queue_and_the_storage_report_say() {
+fn a_disk_below_its_watermark_is_what_the_queue_and_the_storage_report_say() {
     let f = Fixture::new(1);
-    let admission = std::sync::Arc::new(
-        sentinel_store::space::Admission::with_probe(
-            sentinel_store::space::Watermarks {
-                reserve: 1 << 20,
-                low: 1 << 20,
-                high: 2 << 20,
-                floor: 1 << 17,
-            },
-            || Ok(1 << 40),
-        )
-        .unwrap(),
-    );
-    f.objects.set_admission(std::sync::Arc::clone(&admission));
-    let status = std::sync::Arc::new(sentinel_store::replicate::Status::default());
-    f.objects.set_replication(std::sync::Arc::clone(&status));
     let reasons = || {
         let (status, body) = get(&f, "/api/v1/queue?tenant=acme", &f.auth);
         assert_eq!(status, 200, "{body}");
@@ -1219,51 +1204,33 @@ fn a_full_external_copy_backlog_is_what_the_queue_and_the_storage_report_say() {
     let before = reasons();
     assert!(!before.is_empty(), "the fixture has waiting jobs");
     assert!(!before.iter().any(|r| r["code"] == "storage"));
+    let (_, queue) = get(&f, "/api/v1/queue?tenant=acme", &f.auth);
+    assert_eq!(queue["placement_paused"], Value::Null);
 
-    admission.set_backlog_full(true);
-    status
-        .backlog_full
-        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let full = sentinel_store::space::Admission::with_probe(
+        sentinel_store::space::Watermarks {
+            reserve: 1 << 20,
+            low: 1 << 20,
+            high: 2 << 20,
+            floor: 1 << 17,
+        },
+        || Ok(1 << 20),
+    )
+    .unwrap();
+    f.objects.set_admission(std::sync::Arc::new(full));
     let during = reasons();
     for (b, d) in before.iter().zip(&during) {
         if b["code"] == "ready" || b["code"] == "capacity" {
             assert_eq!(d["code"], "storage", "{b} -> {d}");
-            assert_eq!(d["detail"], "external_copy_backlog");
+            assert_eq!(d["detail"], "disk_below_watermark");
         } else {
             assert_eq!(b, d);
         }
     }
     let (_, queue) = get(&f, "/api/v1/queue?tenant=acme", &f.auth);
-    assert_eq!(queue["placement_paused"], "external_copy_backlog");
+    assert_eq!(queue["placement_paused"], "disk_below_watermark");
     let (_, body) = get(&f, "/api/v1/admin/storage", &f.auth);
     assert_eq!(body["admission_open"], false);
-    assert_eq!(body["s3"]["state"], "degraded");
-    assert_eq!(body["s3"]["backlog_full"], true);
-    // Skipped objects are visible beside a healthy-looking copy: in the status and as metrics.
-    status
-        .local_faults
-        .store(3, std::sync::atomic::Ordering::Relaxed);
-    status
-        .parked_items
-        .store(2, std::sync::atomic::Ordering::Relaxed);
-    let (_, body) = get(&f, "/api/v1/admin/storage", &f.auth);
-    assert_eq!(body["s3"]["local_faults"], 3);
-    assert_eq!(body["s3"]["parked_items"], 2);
-    let (_, _, text) = call(
-        &f.base,
-        "GET",
-        "/metrics",
-        None,
-        &[("authorization", &f.auth)],
-    );
-    let text = text.as_str().expect("text exposition");
-    assert!(text.contains("sentinel_s3_local_faults_total 3"), "{text}");
-    assert!(text.contains("sentinel_s3_parked_items 2"), "{text}");
-
-    admission.set_backlog_full(false);
-    assert_eq!(reasons(), before);
-    let (_, queue) = get(&f, "/api/v1/queue?tenant=acme", &f.auth);
-    assert_eq!(queue["placement_paused"], Value::Null);
 }
 
 #[test]

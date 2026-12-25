@@ -100,7 +100,6 @@ struct FileConfig {
     storage: Option<StorageFile>,
     tailcat: Option<TailcatFile>,
     remote_cache: Option<RemoteCacheFile>,
-    s3: Option<S3File>,
     backup: Option<BackupFile>,
     mail: Option<MailFile>,
     worker_bootstrap: Option<WorkerBootstrapFile>,
@@ -189,53 +188,6 @@ const MAX_CACHE_REGISTRIES: usize = 8;
 impl RemoteCacheFile {
     fn on(&self) -> bool {
         self.enabled.unwrap_or(true)
-    }
-}
-
-#[cfg_attr(not(feature = "server"), allow(dead_code))]
-#[derive(Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct S3File {
-    endpoint: String,
-    region: String,
-    bucket: String,
-    #[serde(default)]
-    prefix: String,
-    #[serde(default)]
-    path_style: bool,
-    ca_file: Option<PathBuf>,
-    credentials_file: PathBuf,
-    part_bytes: Option<u64>,
-    local_bytes: Option<u64>,
-    backlog_bytes: Option<u64>,
-}
-
-impl S3File {
-    const MIB: u64 = 1 << 20;
-
-    fn check(&self) -> Result<(), Error> {
-        if !self.credentials_file.is_absolute()
-            || self.ca_file.as_ref().is_some_and(|p| !p.is_absolute())
-        {
-            return Err(Error::config(
-                "[s3] credentials_file and ca_file must be absolute paths",
-            ));
-        }
-        if self
-            .part_bytes
-            .is_some_and(|p| !(5 * Self::MIB..=512 * Self::MIB).contains(&p))
-        {
-            return Err(Error::config("[s3] part_bytes must be 5 MiB..=512 MiB"));
-        }
-        if self.backlog_bytes == Some(0) {
-            return Err(Error::config(
-                "[s3] backlog_bytes must be positive when set: 0 would refuse every artifact",
-            ));
-        }
-        if self.endpoint.is_empty() || self.region.is_empty() || self.bucket.is_empty() {
-            return Err(Error::config("[s3] needs endpoint, region and bucket"));
-        }
-        Ok(())
     }
 }
 
@@ -810,7 +762,6 @@ struct Config {
     #[cfg(feature = "server")]
     storage: Storage,
     #[cfg(feature = "server")]
-    s3: Option<S3File>,
     #[cfg(feature = "server")]
     backup: Option<BackupFile>,
     #[cfg(feature = "server")]
@@ -1337,12 +1288,6 @@ impl Config {
         if file.storage.is_some() {
             return Err(Error::config("[storage] applies to the server role only"));
         }
-        if let Some(s3) = &file.s3 {
-            if matches!(role, Role::Worker(_)) {
-                return Err(Error::config("[s3] applies to the server role only"));
-            }
-            s3.check()?;
-        }
         if let Some(backup) = &file.backup {
             if matches!(role, Role::Worker(_)) {
                 return Err(Error::config("[backup] applies to the server role only"));
@@ -1402,7 +1347,6 @@ impl Config {
             #[cfg(feature = "server")]
             storage,
             #[cfg(feature = "server")]
-            s3: file.s3,
             #[cfg(feature = "server")]
             backup: file.backup,
             #[cfg(feature = "server")]
@@ -1843,7 +1787,6 @@ enum Running {
         github_lanes: Arc<std::sync::Mutex<Option<GithubLanes>>>,
         mail: Option<Box<sentinel_mail::Lane>>,
         tailcat: Option<TailcatServer>,
-        replicator: Option<sentinel::offload::Running>,
         backups: Option<(
             Arc<sentinel_store::backup::Scheduler>,
             std::thread::JoinHandle<()>,
@@ -1880,7 +1823,6 @@ impl Running {
                 github_lanes,
                 mail,
                 tailcat,
-                replicator,
                 backups,
             } => [
                 ("controller", controller.running()),
@@ -1903,12 +1845,6 @@ impl Running {
                     tailcat
                         .as_ref()
                         .is_none_or(|tailcat| !tailcat.refresher.is_finished()),
-                ),
-                (
-                    "replication",
-                    replicator
-                        .as_ref()
-                        .is_none_or(|replicator| replicator.running()),
                 ),
                 (
                     "backup",
@@ -2611,16 +2547,11 @@ fn start_server(
         .read(|conn| objects.recover(conn))
         .map_err(|error| Error::runtime(format!("cannot recover the object store: {error}")))?;
     if recovery.orphans.is_empty() && recovery.corrupt.is_empty() && recovery.missing.is_empty() {
-        tracing::info!(
-            event = "objects_recovered",
-            staged = recovery.staged,
-            evicted_leftovers = recovery.evicted_leftovers
-        );
+        tracing::info!(event = "objects_recovered", staged = recovery.staged);
     } else {
         tracing::warn!(
             event = "objects_recovered",
             staged = recovery.staged,
-            evicted_leftovers = recovery.evicted_leftovers,
             orphans = recovery.orphans.len(),
             corrupt = recovery.corrupt.len(),
             missing = recovery.missing.len(),
@@ -2846,10 +2777,6 @@ fn start_server(
     if let Some(sign_in) = &github_sign_in {
         tracing::info!(event = "github_sign_in_enabled", client_id = %sign_in.client_id);
     }
-    let replicator = match &config.s3 {
-        Some(s3) => Some(start_replicator(s3, total, &store, &objects, &logs)?),
-        None => None,
-    };
     let backups = match &config.backup {
         Some(backup) => {
             let scheduler = sentinel_store::backup::Scheduler::new(
@@ -2941,7 +2868,6 @@ fn start_server(
         github_lanes,
         mail,
         tailcat,
-        replicator,
         backups,
     })
 }
@@ -3126,64 +3052,6 @@ fn start_mail(
         },
     );
     Ok((Some(Box::new(lane)), Some(resend)))
-}
-
-#[cfg(feature = "server")]
-fn start_replicator(
-    s3: &S3File,
-    total: u64,
-    store: &Arc<sentinel_store::Store>,
-    objects: &Arc<sentinel_store::objects::Objects>,
-    logs: &Arc<sentinel_store::logs::LogStore>,
-) -> Result<sentinel::offload::Running, Error> {
-    let credentials = sentinel_s3::Credentials::from_file(&s3.credentials_file)
-        .map_err(|error| Error::config(error.to_string()))?;
-    let (connect_timeout, read_timeout) = sentinel_s3::client::default_timeouts();
-    let client = sentinel_s3::Client::new(sentinel_s3::Config {
-        endpoint: s3.endpoint.clone(),
-        region: s3.region.clone(),
-        bucket: s3.bucket.clone(),
-        prefix: s3.prefix.clone(),
-        path_style: s3.path_style,
-        ca_file: s3.ca_file.clone(),
-        credentials,
-        connect_timeout,
-        read_timeout,
-    })
-    .map_err(|error| Error::config(error.to_string()))?;
-    match client.check() {
-        Ok(()) => {
-            tracing::info!(event = "s3_ready", endpoint = %s3.endpoint, bucket = %s3.bucket, prefix = %s3.prefix)
-        }
-        Err(error) => {
-            tracing::warn!(event = "s3_unavailable", endpoint = %s3.endpoint, bucket = %s3.bucket, reason = %error, "starting degraded: local copies are kept until the bucket answers")
-        }
-    }
-    let bucket = Arc::new(sentinel::offload::S3Bucket::new(client));
-    objects.set_remote(Arc::clone(&bucket) as Arc<dyn sentinel_store::objects::Remote>);
-    let settings = sentinel_store::replicate::Settings {
-        part_bytes: s3.part_bytes.unwrap_or(16 << 20),
-        local_bytes: s3.local_bytes.unwrap_or(0),
-        backlog_bytes: s3
-            .backlog_bytes
-            .unwrap_or_else(|| (total / 16).clamp(1 << 30, 64 << 30)),
-    };
-    tracing::info!(
-        event = "s3_configured",
-        part_bytes = settings.part_bytes,
-        local_bytes = settings.local_bytes,
-        backlog_bytes = settings.backlog_bytes
-    );
-    let replicator = sentinel_store::replicate::Replicator::new(
-        Arc::clone(store),
-        Arc::clone(objects),
-        Arc::clone(logs),
-        bucket as Arc<dyn sentinel_store::replicate::Bucket>,
-        settings,
-    );
-    objects.set_replication(replicator.status());
-    sentinel::offload::Running::start(replicator)
-        .map_err(|error| Error::runtime(format!("cannot start the S3 replicator: {error}")))
 }
 
 #[cfg(feature = "worker")]
@@ -4143,7 +4011,6 @@ fn stop(running: Running) -> Result<(), Error> {
             github_lanes,
             mail,
             tailcat,
-            replicator,
             backups,
         } => {
             api.shutdown();
@@ -4151,9 +4018,6 @@ fn stop(running: Running) -> Result<(), Error> {
             if let Some((scheduler, thread)) = backups {
                 scheduler.stop();
                 let _ = thread.join();
-            }
-            if let Some(replicator) = replicator {
-                replicator.shutdown();
             }
             if let Some(tailcat) = tailcat {
                 tailcat.shutdown();
@@ -4590,57 +4454,6 @@ mod tests {
         assert!(
             toml::from_str::<WorkerBootstrapFile>(&format!("{base}extra = 1")).is_err(),
             "unknown keys are refused"
-        );
-    }
-
-    #[test]
-    fn s3_settings_are_validated_before_anything_starts() {
-        let parse = |text: &str| toml::from_str::<S3File>(text);
-        let base = "endpoint = 'https://s3.example.com'
-region = 'eu-1'
-bucket = 'ci'
-credentials_file = '/etc/sentinel/s3'
-";
-        assert!(parse(base).unwrap().check().is_ok());
-        for bad in [
-            "part_bytes = 1048576
-",
-            "part_bytes = 1073741824
-",
-            "backlog_bytes = 0
-",
-        ] {
-            assert!(
-                parse(&format!("{base}{bad}")).unwrap().check().is_err(),
-                "{bad}"
-            );
-        }
-        let relative = base.replace("/etc/sentinel/s3", "s3.credentials");
-        assert!(parse(&relative).unwrap().check().is_err());
-        assert!(
-            parse(&format!(
-                "{base}ca_file = 'ca.pem'
-"
-            ))
-            .unwrap()
-            .check()
-            .is_err()
-        );
-        assert!(
-            parse(&format!(
-                "{base}unknown = 1
-"
-            ))
-            .is_err(),
-            "unknown keys refused"
-        );
-        assert!(
-            parse(
-                "endpoint = 'https://x'
-"
-            )
-            .is_err(),
-            "credentials are required"
         );
     }
 

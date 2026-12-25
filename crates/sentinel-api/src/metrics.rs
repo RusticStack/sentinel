@@ -421,56 +421,6 @@ pub(crate) fn render(state: &State) -> String {
             );
         }
     }
-    if let Some(r) = state.objects.replication() {
-        out.one(
-            "sentinel_s3_healthy",
-            "gauge",
-            "The external copy's last pass succeeded (1) or it is degraded (0).",
-            u8::from(r.state() == "healthy"),
-        );
-        out.one(
-            "sentinel_s3_backlog_bytes",
-            "gauge",
-            "Bytes waiting for the external copy.",
-            r.backlog_bytes.load(Relaxed),
-        );
-        out.one(
-            "sentinel_s3_backlog_full",
-            "gauge",
-            "The backlog is past its budget and holds admission.",
-            u8::from(r.backlog_full.load(Relaxed)),
-        );
-        out.one(
-            "sentinel_s3_replicated_bytes_total",
-            "counter",
-            "Bytes copied to the external copy since start.",
-            r.replicated_bytes.load(Relaxed),
-        );
-        out.one(
-            "sentinel_s3_consecutive_failures",
-            "gauge",
-            "Replicator passes failed in a row.",
-            r.consecutive_failures.load(Relaxed),
-        );
-        out.one(
-            "sentinel_s3_local_faults_total",
-            "counter",
-            "Distinct objects and logs found damaged or missing locally since start, each counted once; healthy stays 1 while they are skipped.",
-            r.local_faults.load(Relaxed),
-        );
-        out.one(
-            "sentinel_s3_parked_items",
-            "gauge",
-            "Objects, logs and queued deletes set aside after a local fault or a refusal for that item, retried with a growing delay.",
-            r.parked_items.load(Relaxed),
-        );
-        out.one(
-            "sentinel_s3_parked_bytes",
-            "gauge",
-            "Bytes of parked objects. They still count in the backlog.",
-            r.parked_bytes.load(Relaxed),
-        );
-    }
     if state
         .store
         .read(sentinel_store::email::delivery_enabled)

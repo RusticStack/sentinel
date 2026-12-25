@@ -130,7 +130,6 @@ pub struct Admission {
     tenant_inflight: Mutex<HashMap<TenantId, u64>>,
     upload_charges: Mutex<HashMap<UploadId, u64>>,
     metadata: AtomicU64,
-    backlog_full: AtomicBool,
 }
 
 pub const METADATA_RESERVE_FACTOR: u64 = 2;
@@ -148,7 +147,6 @@ impl Admission {
             tenant_inflight: Mutex::new(HashMap::new()),
             upload_charges: Mutex::new(HashMap::new()),
             metadata: AtomicU64::new(0),
-            backlog_full: AtomicBool::new(false),
         })
     }
 
@@ -166,16 +164,7 @@ impl Admission {
             tenant_inflight: Mutex::new(HashMap::new()),
             upload_charges: Mutex::new(HashMap::new()),
             metadata: AtomicU64::new(0),
-            backlog_full: AtomicBool::new(false),
         })
-    }
-
-    pub fn set_backlog_full(&self, full: bool) {
-        self.backlog_full.store(full, Ordering::Relaxed);
-    }
-
-    pub fn backlog_full(&self) -> bool {
-        self.backlog_full.load(Ordering::Relaxed)
     }
 
     pub fn set_metadata_bytes(&self, bytes: u64) {
@@ -215,9 +204,6 @@ impl Admission {
     }
 
     fn gate(&self, free: u64) -> Result<()> {
-        if self.backlog_full.load(Ordering::Relaxed) {
-            return Err(Error::StorageFull);
-        }
         let avail = self.discretionary(free);
         if self.closed.load(Ordering::Relaxed) {
             if avail <= self.marks.high {

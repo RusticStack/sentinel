@@ -5,10 +5,9 @@
 //! headers and the central directory are checked against the manifest's own entries.
 
 use std::{
-    collections::HashMap,
     io::{BufRead, Read, Write},
     process::{Child, Command, Stdio},
-    sync::{Arc, Mutex},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -20,12 +19,12 @@ use sentinel_link::{controller::Controller, identity::Identity};
 use sentinel_pipeline::{PinnedSource, RunSpec, compile_str};
 use sentinel_protocol::negotiate::{Arch, Capabilities, Negotiated, ProtocolVersion};
 use sentinel_store::{
-    Durability, Error, Store, artifacts,
+    Durability, Store, artifacts,
     auth::{self, Authority, NamespaceKind, provisioning},
     dispatch::{self, Capacity},
     local_auth,
     logs::LogStore,
-    objects::{self, Digest, Entry, Expect, Kind, Objects, Remote},
+    objects::{self, Digest, Entry, Expect, Kind, Objects},
     retention, runs, tenancy,
     tenancy::PoolKind,
     tokens::{self, Grant},
@@ -625,44 +624,6 @@ fn entries_in(dir: &std::path::Path) -> usize {
 }
 
 #[test]
-fn an_evicted_entry_streams_back_verified() {
-    let d = deployment();
-    let remote = Arc::new(Fake::default());
-    d.objects.set_remote(Arc::clone(&remote) as Arc<dyn Remote>);
-    let bodies = vec![
-        ("a.txt", b"first entry\n".to_vec()),
-        ("b.bin", vec![0x7Eu8; 300 << 10]),
-    ];
-    let p = publish(&d, "evicted", &bodies, 7 * DAY_MS);
-    for entry in &p.entries {
-        let (_, body) = bodies.iter().find(|(path, _)| *path == entry.path).unwrap();
-        remote.holds(objects::remote_key(d.tenant, &entry.digest), body);
-    }
-    let evicted = d.objects.evict_files(
-        &p.entries
-            .iter()
-            .map(|entry| (d.tenant, entry.digest))
-            .collect::<Vec<_>>(),
-    );
-    assert_eq!(evicted.len(), 2, "both objects left the disk");
-    let downloaded = download(&d, &archive(&p, "zip"));
-    assert_eq!(downloaded.status, 200);
-    let read = read_zip(&downloaded.body.expect("a complete archive"));
-    assert_eq!(read.len(), 2);
-    assert_eq!(read[0].body, bodies[0].1);
-    assert_eq!(read[1].body, bodies[1].1);
-    assert!(
-        remote.ranged_requests() >= 2,
-        "the bodies came in ranged reads"
-    );
-    assert!(
-        !object_path(&d, p.entries[0].digest).exists(),
-        "streaming an evicted entry placed no file back on disk"
-    );
-    assert_eq!(entries_in(&d._dir.path().join(objects::TMP_DIR)), 0);
-}
-
-#[test]
 fn a_damaged_entry_ends_the_stream_short_of_its_length() {
     let d = deployment();
     let bodies = vec![
@@ -693,30 +654,10 @@ fn a_damaged_entry_ends_the_stream_short_of_its_length() {
         "a mismatched entry ends the stream instead of completing the archive"
     );
 
-    // The external copy is verified the same way: a corrupt one never completes the archive.
+    // No file at all: the entries before it were already sent, so the body ends short as well.
     std::fs::remove_file(&path).unwrap();
-    let remote = Arc::new(Fake::default());
-    d.objects.set_remote(Arc::clone(&remote) as Arc<dyn Remote>);
-    remote.holds(
-        objects::remote_key(d.tenant, &p.entries[1].digest),
-        &vec![0x22u8; p.entries[1].len as usize],
-    );
     let downloaded = download(&d, &archive(&p, "tar"));
-    assert!(
-        truncated(&downloaded),
-        "a corrupt copy in the external store ends the stream"
-    );
-
-    // A cut-short copy in the external store too.
-    remote.holds(
-        objects::remote_key(d.tenant, &p.entries[1].digest),
-        &[0x22u8; 10],
-    );
-    let downloaded = download(&d, &archive(&p, "zip"));
-    assert!(
-        truncated(&downloaded),
-        "a short remote copy ends the stream"
-    );
+    assert!(truncated(&downloaded), "a missing entry ends the stream");
 }
 
 /// A client that hangs up mid-archive: the controller drops that response's reader with it, leaves nothing staged
@@ -886,61 +827,6 @@ fn a_class_change_during_a_download_never_truncates_it() {
     assert_eq!(entries_in(&d._dir.path().join(objects::TMP_DIR)), 0);
     let (status, body) = get(&d, &archive(&p, "tar"), Some(&bearer(&d)));
     assert_eq!((status, body["code"].as_str()), (404, Some("not_found")));
-}
-
-/// The external copy is unreachable: a stream that needs it ends short of its stated length instead of completing,
-/// and the same archive is whole once the service answers again.
-#[test]
-fn an_s3_outage_ends_the_stream_instead_of_completing_it() {
-    let d = deployment();
-    let remote = Arc::new(Fake::default());
-    d.objects.set_remote(Arc::clone(&remote) as Arc<dyn Remote>);
-    let bodies = vec![
-        ("first.bin", vec![0x11u8; 256 << 10]),
-        ("second.bin", vec![0x22u8; 512 << 10]),
-    ];
-    let p = publish(&d, "outage", &bodies, 7 * DAY_MS);
-    for entry in &p.entries {
-        let (_, body) = bodies.iter().find(|(path, _)| *path == entry.path).unwrap();
-        remote.holds(objects::remote_key(d.tenant, &entry.digest), body);
-    }
-    let evicted = d.objects.evict_files(
-        &p.entries
-            .iter()
-            .map(|entry| (d.tenant, entry.digest))
-            .collect::<Vec<_>>(),
-    );
-    assert_eq!(evicted.len(), 2);
-
-    remote.set_down(true);
-    for format in ["tar", "zip"] {
-        let downloaded = download(&d, &archive(&p, format));
-        assert_eq!(downloaded.status, 200, "{format}");
-        assert!(
-            truncated(&downloaded),
-            "{format}: an outage ends the body short of the length the response promised"
-        );
-    }
-    assert_eq!(
-        entries_in(&d._dir.path().join(objects::TMP_DIR)),
-        0,
-        "an outage stages nothing"
-    );
-    for entry in &p.entries {
-        assert!(
-            !object_path(&d, entry.digest).exists(),
-            "an outage rehydrated nothing onto the local disk"
-        );
-    }
-
-    // The service answers again: the same archive is whole, and the bytes are what the manifest names.
-    remote.set_down(false);
-    let whole = download(&d, &archive(&p, "tar"));
-    assert_eq!(whole.status, 200);
-    let read = read_tar(&whole.body.expect("a complete archive"));
-    assert_eq!(read.len(), 2);
-    assert_eq!(read[0].body, bodies[0].1);
-    assert_eq!(read[1].body, bodies[1].1);
 }
 
 /// Every identifier the Part added is scoped by the caller's tenant: a member of another organization, holding
@@ -1173,59 +1059,6 @@ fn retention_is_rechecked_when_the_archive_is_requested() {
         status, 200,
         "the artifact inside its retention still downloads"
     );
-}
-
-#[derive(Default)]
-struct Fake {
-    objects: Mutex<HashMap<String, Vec<u8>>>,
-    ranges: std::sync::atomic::AtomicU32,
-    down: std::sync::atomic::AtomicBool,
-}
-
-impl Fake {
-    fn holds(&self, key: String, body: &[u8]) {
-        self.objects.lock().unwrap().insert(key, body.to_vec());
-    }
-    fn ranged_requests(&self) -> u32 {
-        self.ranges.load(std::sync::atomic::Ordering::Relaxed)
-    }
-    /// The service is unreachable: every call fails as an outage does.
-    fn set_down(&self, down: bool) {
-        self.down.store(down, std::sync::atomic::Ordering::Relaxed);
-    }
-    fn unavailable(&self) -> bool {
-        self.down.load(std::sync::atomic::Ordering::Relaxed)
-    }
-}
-
-impl Remote for Fake {
-    fn fetch(&self, key: &str, out: &mut dyn Write) -> sentinel_store::Result<u64> {
-        if self.unavailable() {
-            return Err(Error::Corrupt("service unavailable"));
-        }
-        let objects = self.objects.lock().unwrap();
-        let body = objects.get(key).ok_or(Error::Corrupt("object missing"))?;
-        out.write_all(body)?;
-        Ok(body.len() as u64)
-    }
-    fn read_range(
-        &self,
-        key: &str,
-        offset: u64,
-        len: u64,
-    ) -> sentinel_store::Result<Box<dyn Read + Send>> {
-        self.ranges
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        if self.unavailable() {
-            return Err(Error::Corrupt("service unavailable"));
-        }
-        let objects = self.objects.lock().unwrap();
-        let body = objects.get(key).ok_or(Error::Corrupt("object missing"))?;
-        let span = body
-            .get(offset as usize..(offset + len) as usize)
-            .ok_or(Error::Corrupt("range"))?;
-        Ok(Box::new(std::io::Cursor::new(span.to_vec())))
-    }
 }
 
 #[test]

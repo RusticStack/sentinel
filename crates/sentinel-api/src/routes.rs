@@ -949,13 +949,11 @@ pub(crate) fn route(
                     dispatch::list_queue(c, who.principal, tenant, &connected, limit)
                 })
                 .map_err(store_error)?;
-            let storage = state.objects.admission().filter(|a| !a.is_open()).map(|a| {
-                if a.backlog_full() {
-                    "external_copy_backlog"
-                } else {
-                    "disk_below_watermark"
-                }
-            });
+            let storage = state
+                .objects
+                .admission()
+                .filter(|a| !a.is_open())
+                .map(|_| "disk_below_watermark");
             ok(json!({
                 "jobs": page.jobs.iter().map(|row| {
                     let mut job = queued_json(row);
@@ -2036,18 +2034,7 @@ fn ready(state: &State) -> Route {
     if let Some(a) = state.objects.admission()
         && !a.is_open()
     {
-        degraded.push(if a.backlog_full() {
-            "external_copy_backlog"
-        } else {
-            "disk_below_watermark"
-        });
-    }
-    if state
-        .objects
-        .replication()
-        .is_some_and(|r| r.state() == "degraded")
-    {
-        degraded.push("external_copy");
+        degraded.push("disk_below_watermark");
     }
     if let Some(backups) = state.objects.backups() {
         let status = backups.status();
@@ -2964,7 +2951,7 @@ fn archive_reply(
         manifest.created_ms.0,
         Box::new(move |entry| {
             objects
-                .open_entry(tenant, entry.digest, entry.len)
+                .open_entry(tenant, entry.digest)
                 .map(|reader| Box::new(reader) as Box<dyn Read + Send>)
                 .map_err(|_| std::io::Error::other("entry unavailable"))
         }),
@@ -3175,7 +3162,7 @@ fn entry_reply(
 ) -> Route {
     let reader = state
         .objects
-        .open_entry(tenant, entry.digest, entry.len)
+        .open_entry(tenant, entry.digest)
         .map_err(|_| err(ErrorCode::Internal, "controller fault"))?;
     let slot = slot(state)?;
     let headers = vec![
