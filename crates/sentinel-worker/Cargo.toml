@@ -15,22 +15,22 @@ sentinel-git = { path = "../sentinel-git" }
 sentinel-link = { path = "../sentinel-link" }
 sentinel-pipeline = { path = "../sentinel-pipeline" }
 sentinel-protocol = { path = "../sentinel-protocol", features = ["archive"] }
-serde_json = "1.0"
-blake3 = "1.8"
+serde_json.workspace = true
+blake3.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
-libc = "0.2"
+libc.workspace = true
 
 [dev-dependencies]
-postcard = { version = "1.1", default-features = false, features = ["alloc"] }
+postcard.workspace = true
 sentinel-api = { path = "../sentinel-api" }
 sentinel-auth = { path = "../sentinel-auth" }
 sentinel-link = { path = "../sentinel-link", features = ["testing"] }
 sentinel-store = { path = "../sentinel-store", features = ["test-support"] }
-rusqlite = { version = "0.40", features = ["bundled"] }
-tar = { version = "0.4", default-features = false }
-tempfile = "3.20"
-ureq = { version = "3.4", default-features = false, features = ["rustls"] }
+rusqlite.workspace = true
+tar.workspace = true
+tempfile.workspace = true
+ureq.workspace = true
 
 [lints]
 workspace = true

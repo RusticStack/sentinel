@@ -25,7 +25,7 @@ Sentinel carries several independently versioned contracts. Each has one owner, 
 | Event cursor | text prefix `c1` | `sentinel-protocol::cursor` | API clients (`GET /attempts/{id}/logs` and `/failure` `next`/`cursor`) |
 | Worker protocol | `protocol_min..=protocol_max` in `Hello` (currently 1..=20) | `sentinel-protocol::negotiate` | workers |
 | Log segment index | `SNLI` magic + format `u16` (currently 1) | `sentinel-store::logs` | controller |
-| Compressed log segment | `SNLZ` magic + format `u16` + codec `u8` (currently 1, zlib) | `sentinel-store::logs` | controller |
+| Compressed log segment | `SNLZ` magic + format `u16` + codec `u8` (currently 1, zstd) | `sentinel-store::logs` | controller |
 | Log end marker | `SNLE` magic + format `u16` (currently 1) | `sentinel-store::logs` | controller |
 | Log first-hole record | `jump` file: `SNLJ` magic + format `u16` + first missing sequence `u64` (currently 1) | `sentinel-store::logs` | controller |
 | Capabilities | bit positions in `Capabilities` | `sentinel-protocol` | workers, scheduler |

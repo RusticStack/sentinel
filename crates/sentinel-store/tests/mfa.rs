@@ -42,7 +42,7 @@ impl Fixture {
         let step = now.0 as u64 / 30_000;
         let fresh = step.max(last_step + 1);
         assert!(fresh <= step + 1, "no accepted step is past {last_step}");
-        seed.code_at(fresh * 30).unwrap()
+        seed.code_at(fresh * 30)
     }
 
     fn enroll(&self, now: UnixMillis) -> (Seed, Vec<String>) {

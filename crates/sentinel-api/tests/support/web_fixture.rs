@@ -1063,7 +1063,7 @@ impl Fixture {
         // The oldest code still accepted: the code the browser computes later is always from a newer step, so the
         // replay guard (a step is accepted once) never refuses it.
         let seconds = now.0 as u64 / 1000;
-        let code = seed.code_at(seconds - 30).unwrap();
+        let code = seed.code_at(seconds - 30);
         let recovery = mfa::confirm_enrollment_host_local(&self.store, &key, mia, &code, now)
             .unwrap()
             .iter()

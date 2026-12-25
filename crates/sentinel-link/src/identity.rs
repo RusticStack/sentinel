@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use rustls_pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 use sentinel_auth::secret::Digest;
 
 use crate::{Error, Result};

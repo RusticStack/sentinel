@@ -721,13 +721,13 @@ pub fn purge(store: &crate::Store, before: UnixMillis, limit: u32) -> Result<usi
         .write(move |tx| purge_settled(tx, before, limit))
 }
 
+pub(crate) const PURGE_SETTLED_SQL: &str = "WITH due AS MATERIALIZED (
+        SELECT schedule_id, at_ms FROM schedule_occurrences
+        WHERE settled_ms IS NOT NULL AND settled_ms <= ?1 ORDER BY settled_ms LIMIT ?2)
+    DELETE FROM schedule_occurrences WHERE (schedule_id, at_ms) IN (SELECT * FROM due)";
+
 pub fn purge_settled(tx: &Transaction<'_>, before: UnixMillis, limit: u32) -> Result<usize> {
-    Ok(tx.execute(
-        "DELETE FROM schedule_occurrences WHERE (schedule_id, at_ms) IN (
-            SELECT schedule_id, at_ms FROM schedule_occurrences
-             WHERE settled_ms IS NOT NULL AND settled_ms <= ?1 ORDER BY settled_ms LIMIT ?2)",
-        params![before.0, i64::from(limit)],
-    )?)
+    Ok(tx.execute(PURGE_SETTLED_SQL, params![before.0, i64::from(limit)])?)
 }
 
 #[cfg(test)]

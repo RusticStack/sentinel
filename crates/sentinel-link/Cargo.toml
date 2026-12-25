@@ -15,11 +15,10 @@ controller = ["dep:sentinel-store", "dep:sentinel-github", "dep:sentinel-intake"
 testing = ["controller"]
 
 [dependencies]
-blake3 = "1.8"
-postcard = { version = "1.1", default-features = false, features = ["alloc"] }
-rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
-rustls-pki-types = "1.15"
+blake3.workspace = true
+postcard.workspace = true
+rcgen.workspace = true
+rustls.workspace = true
 sentinel-auth = { path = "../sentinel-auth" }
 sentinel-cache = { path = "../sentinel-cache" }
 sentinel-core = { path = "../sentinel-core" }
@@ -29,12 +28,12 @@ sentinel-github = { path = "../sentinel-github", optional = true }
 sentinel-pipeline = { path = "../sentinel-pipeline" }
 sentinel-intake = { path = "../sentinel-intake", optional = true }
 sentinel-git = { path = "../sentinel-git", optional = true }
-serde = { version = "1.0", features = ["derive"] }
-tracing = { version = "0.1", optional = true, default-features = false, features = ["std"] }
+serde.workspace = true
+tracing = { workspace = true, optional = true }
 
 # libc: non-blocking reads, the descriptor limit, and listening on an address before it exists.
 [target.'cfg(unix)'.dependencies]
-libc = "0.2"
+libc.workspace = true
 
 [dev-dependencies]
 sentinel-link = { path = ".", features = ["testing"] }
@@ -42,12 +41,12 @@ sentinel-auth = { path = "../sentinel-auth" }
 sentinel-github = { path = "../sentinel-github" }
 sentinel-pipeline = { path = "../sentinel-pipeline" }
 sentinel-protocol = { path = "../sentinel-protocol" }
-rusqlite = { version = "0.40", features = ["bundled"] }
+rusqlite.workspace = true
 sentinel-store = { path = "../sentinel-store" }
-serde_json = "1.0"
-tempfile = "3.20"
-time = "0.3"
-tracing-subscriber = { version = "0.3", default-features = false, features = ["std", "fmt"] }
+serde_json.workspace = true
+tempfile.workspace = true
+time.workspace = true
+tracing-subscriber.workspace = true
 
 [lints]
 workspace = true

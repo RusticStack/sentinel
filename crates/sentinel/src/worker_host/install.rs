@@ -642,7 +642,7 @@ fn download(archive: &Archive, to: &Path) -> Result<()> {
         .map_err(|error| failed(error.to_string()))?;
     let mut body = response.body_mut().as_reader().take(MAX_ARCHIVE_BYTES);
     let mut file = fs::File::create(to).map_err(at("create", to))?;
-    let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
+    let mut digest = aws_lc_rs::digest::Context::new(&aws_lc_rs::digest::SHA256);
     let mut buf = vec![0u8; 256 << 10];
     loop {
         let n = body

@@ -324,8 +324,8 @@ impl Deployment {
     }
 
     fn hook(&self, secret: &[u8], body: &str) -> (u16, Value) {
-        let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, secret);
-        let tag = ring::hmac::sign(&key, body.as_bytes());
+        let key = aws_lc_rs::hmac::Key::new(aws_lc_rs::hmac::HMAC_SHA256, secret);
+        let tag = aws_lc_rs::hmac::sign(&key, body.as_bytes());
         let signature = format!(
             "sha256={}",
             tag.as_ref()

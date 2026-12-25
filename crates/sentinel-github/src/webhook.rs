@@ -19,8 +19,8 @@ pub fn verify_signature(secret: &[u8], body: &[u8], signature: &str) -> bool {
     let Some(expected) = decode_hex32(hex) else {
         return false;
     };
-    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, secret);
-    ring::hmac::verify(&key, body, &expected).is_ok()
+    let key = aws_lc_rs::hmac::Key::new(aws_lc_rs::hmac::HMAC_SHA256, secret);
+    aws_lc_rs::hmac::verify(&key, body, &expected).is_ok()
 }
 
 /// What an event says its change is and who made it: text for display, whose author chose it.
@@ -431,7 +431,7 @@ fn decode_hex32(hex: &str) -> Option<[u8; 32]> {
         return None;
     }
     let mut out = [0u8; 32];
-    for (byte, pair) in out.iter_mut().zip(hex.as_bytes().chunks_exact(2)) {
+    for (byte, pair) in out.iter_mut().zip(hex.as_bytes().as_chunks::<2>().0) {
         *byte = (nibble(pair[0])? << 4) | nibble(pair[1])?;
     }
     Some(out)
@@ -584,7 +584,7 @@ pub fn parse_control(event: &str, body: &[u8]) -> Result<Option<Control>> {
 
 /// The event kind is hashed in, so a replay under another event header is a different receipt.
 pub fn control_digest(event: &str, body: &[u8]) -> [u8; 32] {
-    let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
+    let mut digest = aws_lc_rs::digest::Context::new(&aws_lc_rs::digest::SHA256);
     digest.update(event.as_bytes());
     digest.update(&[0]);
     digest.update(body);
@@ -604,8 +604,8 @@ mod tests {
     use super::*;
 
     fn sign(secret: &[u8], body: &[u8]) -> String {
-        let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, secret);
-        let tag = ring::hmac::sign(&key, body);
+        let key = aws_lc_rs::hmac::Key::new(aws_lc_rs::hmac::HMAC_SHA256, secret);
+        let tag = aws_lc_rs::hmac::sign(&key, body);
         let mut out = String::from("sha256=");
         for byte in tag.as_ref() {
             out.push_str(&format!("{byte:02x}"));

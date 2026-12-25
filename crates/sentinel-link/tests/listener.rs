@@ -18,7 +18,7 @@ use rustls::{
         ClientSessionStore, Resumption, Tls12ClientSessionValue, Tls13ClientSessionValue,
         danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
     },
-    crypto::ring,
+    crypto::{CryptoProvider, SupportedKxGroup, aws_lc_rs},
     pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime, pem::PemObject},
 };
 use sentinel_core::{PoolId, UnixMillis, UserId, WorkerId};
@@ -185,14 +185,25 @@ impl ServerCertVerifier for Anyone {
         Ok(HandshakeSignatureValid::assertion())
     }
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        ring::default_provider()
+        aws_lc_rs::default_provider()
             .signature_verification_algorithms
             .supported_schemes()
     }
 }
 
 fn scanner(machine: Option<&Machine>) -> ClientConfig {
-    let builder = ClientConfig::builder_with_provider(Arc::new(ring::default_provider()))
+    offering(machine, aws_lc_rs::default_provider().kx_groups)
+}
+
+fn offering(
+    machine: Option<&Machine>,
+    kx_groups: Vec<&'static dyn SupportedKxGroup>,
+) -> ClientConfig {
+    let provider = CryptoProvider {
+        kx_groups,
+        ..aws_lc_rs::default_provider()
+    };
+    let builder = ClientConfig::builder_with_provider(Arc::new(provider))
         .with_protocol_versions(&[&rustls::version::TLS13])
         .unwrap()
         .dangerous()
@@ -365,6 +376,32 @@ fn unknown_and_revoked_certificates_are_refused_in_the_handshake_with_their_own_
         "{refused}"
     );
     drop(link);
+}
+
+#[test]
+fn an_enrolled_certificate_gets_no_session_without_the_post_quantum_key_exchange() {
+    let d = deployment();
+    let worker = d.enrolled("worker");
+    let handshake = |config: ClientConfig| {
+        let mut conn = ClientConnection::new(Arc::new(config), d.knock()).unwrap();
+        let mut socket = TcpStream::connect(d.controller.local_addr()).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        while conn.is_handshaking() && conn.complete_io(&mut socket).is_ok() {}
+        conn.negotiated_key_exchange_group()
+            .map(|group| group.name())
+    };
+    let classical = vec![
+        aws_lc_rs::kx_group::X25519,
+        aws_lc_rs::kx_group::SECP256R1,
+        aws_lc_rs::kx_group::SECP384R1,
+    ];
+    assert_eq!(handshake(offering(Some(&worker), classical)), None);
+    assert_eq!(
+        handshake(scanner(Some(&worker))),
+        Some(rustls::NamedGroup::X25519MLKEM768)
+    );
 }
 
 #[derive(Debug, Default)]

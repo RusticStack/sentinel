@@ -220,7 +220,7 @@ fn hex_of(digest: &sentinel_auth::secret::Digest) -> String {
 
 fn digest_of(text: &str) -> sentinel_auth::secret::Digest {
     let mut bytes = [0u8; 32];
-    for (byte, pair) in bytes.iter_mut().zip(text.as_bytes().chunks_exact(2)) {
+    for (byte, pair) in bytes.iter_mut().zip(text.as_bytes().as_chunks::<2>().0) {
         *byte = u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap();
     }
     sentinel_auth::secret::Digest(bytes)
