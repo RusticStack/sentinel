@@ -5,6 +5,7 @@ import { required, session } from "@/server/controller";
 import { Problem } from "@/ui/load";
 import { MainNav, Menu } from "@/ui/menu";
 import { Shortcuts } from "@/ui/shortcuts";
+import { StepUp } from "@/ui/step-up";
 import { THEME_COOKIE, themeOf } from "@/ui/theme";
 import { Toaster } from "@/ui/toast";
 
@@ -33,6 +34,7 @@ export default async function AppLayout({ children }: { children: ReactNode }) {
               <Menu
                 name={current.value.me.username ?? "Account"}
                 email={current.value.me.email}
+                github={current.value.me.super_admin || current.value.tenants.some(({ role }) => role === "admin")}
                 theme={themeOf(jar.get(THEME_COOKIE)?.value)}
               />
             ) : null}
@@ -49,6 +51,7 @@ export default async function AppLayout({ children }: { children: ReactNode }) {
           </div>
         </main>
       )}
+      <StepUp />
       <Toaster />
     </>
   );
