@@ -127,15 +127,21 @@ class Worker:
     ssh: list = field(default_factory=list)
     binary: str = ""  # on that machine; default the deployment's
     root: str = ""
+    enrolled: bool = False
     link: Link = None
     process: subprocess.Popen = None
 
-    def shell(self, script, text=None, check=True):
-        argv = [*self.ssh, script] if self.ssh else ["sh", "-c", script]
+    def shell(self, script, text=None, check=True, back=()):
+        argv = self._remote(script, back) if self.ssh else ["sh", "-c", script]
         r = subprocess.run(argv, input=text, capture_output=True, text=True, timeout=120)
         if check and r.returncode != 0:
             raise SystemExit(f"worker {self.name}: {r.stderr.strip()[-400:]}")
         return r.stdout
+
+    def _remote(self, script, back):
+        """The ssh command for `script`, with ports of this machine that it may connect to."""
+        forwards = [a for port in back for a in ("-R", f"127.0.0.1:{port}:127.0.0.1:{port}")]
+        return [self.ssh[0], *(["-o", "ExitOnForwardFailure=yes"] if back else []), *forwards, *self.ssh[1:], script]
 
     def put(self, name, text):
         self.shell(f"umask 077; mkdir -p {shlex.quote(self.root)} && cat > {shlex.quote(self.root + '/' + name)}", text)
@@ -145,11 +151,7 @@ class Worker:
         pin = f"taskset -c {shlex.quote(self.cpus)} " if self.cpus else ""
         script = (f"cd {root} && echo $$ > pid && exec {pin}{shlex.quote(self.binary)} worker --config worker.toml "
                   f"--data-dir {root}/data --log-format json >> log 2>&1 < /dev/null")
-        if self.ssh:
-            back = [a for port in (self.link.port, git_port) for a in ("-R", f"127.0.0.1:{port}:127.0.0.1:{port}")]
-            argv = [self.ssh[0], "-o", "ExitOnForwardFailure=yes", *back, *self.ssh[1:], script]
-        else:
-            argv = ["sh", "-c", script]
+        argv = self._remote(script, (self.link.port, git_port)) if self.ssh else ["sh", "-c", script]
         self.process = subprocess.Popen(argv, start_new_session=True)
 
     def signal(self, name):
@@ -265,15 +267,16 @@ class Deployment:
             text=True, start_new_session=True)
         self.git_port = int(self.git_server.stdout.readline())
         self._bind()
-        self.link_port, api_port = free_port(), free_port()
-        self.api = f"http://127.0.0.1:{api_port}/api/v1"
+        self.link_port, self.api_port = free_port(), free_port()
+        self.api = f"http://127.0.0.1:{self.api_port}/api/v1"
         with open(self.path("server.toml"), "w") as f:
-            f.write(f'listen = "127.0.0.1:{self.link_port}"\napi_listen = "127.0.0.1:{api_port}"\n{self.server_config}')
+            f.write(f'listen = "127.0.0.1:{self.link_port}"\napi_listen = "127.0.0.1:{self.api_port}"\n{self.server_config}')
         open(self.path("server.log"), "w").close()
         for worker in self.workers:  # the admin commands need the database, which a running controller owns
             worker.root = worker.root or self.path(worker.name)
             worker.binary = worker.binary or self.binary
-            if worker.shell(f"test -d {shlex.quote(worker.root)}/data && echo y || true").strip() != "y":
+            worker.enrolled = worker.shell(f"test -e {shlex.quote(worker.root)}/data/worker.id && echo y || true").strip() == "y"
+            if not worker.enrolled:
                 worker.put("enrollment", self.admin("worker", "enroll", "--pool", "bench", "--expires-in", "1d"))
         self.start_server()
         if fresh:
@@ -309,9 +312,12 @@ class Deployment:
             return [line for line in f if f'"event":"{name}"' in line]
 
     def _configure(self, worker):
+        if not worker.enrolled:
+            root = shlex.quote(worker.root)
+            worker.shell(f"{shlex.quote(worker.binary)} worker enroll --controller-url http://127.0.0.1:{self.api_port} --name {worker.name} "
+                         f"--config {root}/enrolled.toml --data-dir {root}/data < {root}/enrollment", back=(self.api_port, self.link_port))
         worker.link = Link(self.link_port)
-        config = {"controller": f"127.0.0.1:{worker.link.port}", "controller_fingerprint": self.fingerprint,
-                  "worker_name": worker.name, "enrollment_file": worker.root + "/enrollment", **worker.config}
+        config = {"controller": f"127.0.0.1:{worker.link.port}", "controller_fingerprint": self.fingerprint, **worker.config}
         worker.put("worker.toml", "".join(f"{k} = {json.dumps(v)}\n" for k, v in config.items()))
         worker.shell(f": > {shlex.quote(worker.root)}/log")
 
