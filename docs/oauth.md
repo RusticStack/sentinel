@@ -27,7 +27,7 @@ Only public clients exist; there are no client secrets. Migration 30 seeds the f
 
 ### MCP client registration and metadata discovery
 
-**Instance policy.** Which registration mechanisms exist is a deployment setting (`deployment_policy.oauth_client_registration`, migration 43), changed host-locally with `sentinel admin policy set --data-dir <PATH> --oauth-client-registration off|metadata|open` (stepped-up platform administration in the store API) and audited as `PolicyChanged`:
+**Instance policy.** Which registration mechanisms exist is a deployment setting (`deployment_policy.oauth_client_registration`, migration 43), changed host-locally with `sentinel admin policy set --oauth-client-registration off|metadata|open` (stepped-up platform administration in the store API) and audited as `PolicyChanged`:
 
 | Mode | Client ID Metadata Documents | RFC 7591 DCR |
 |---|---|---|
@@ -42,9 +42,9 @@ The default follows the MCP 2025-11-25 authorization profile, which prefers CIMD
 **Bounds and reclamation.** The deployment holds at most 512 *enabled* DCR/CIMD registrations, one registering address (IPv4 address or IPv6 /64, stored only as a 16-byte BLAKE3 prefix) at most 16 of them (`429 temporarily_unavailable` past it). At the 512 cap the oldest registration that holds no grant and no code and is at least 15 minutes old is evicted for the newcomer; only when none qualifies is the answer `503 temporarily_unavailable`. The maintenance tick deletes every registration that holds no grant or code once it is 24 hours old — one that never completed a sign-in, or whose last grant ended and was purged — together with its redirects; a disabled CIMD client is kept so its document cannot re-register it. So a flood can delay onboarding but cannot lock it out, and recovery never needs SQL:
 
 ```sh
-sentinel admin oauth-client list    --data-dir <PATH>
-sentinel admin oauth-client disable --data-dir <PATH> --client m_… # or a CIMD URL; revokes its grants
-sentinel admin oauth-client enable  --data-dir <PATH> --client m_…
+sentinel admin oauth-client list
+sentinel admin oauth-client disable --client m_… # or a CIMD URL; revokes its grants
+sentinel admin oauth-client enable --client m_…
 ```
 
 **Client ID Metadata Documents.** CIMD client IDs must be canonical HTTPS document URLs with a non-root path, no userinfo, query, fragment or explicit port. The document must name the exact URL as `client_id`, a bounded `client_name`, and the allowed `redirect_uris`; `grant_types`, `response_types` and `token_endpoint_auth_method` are optional and follow the DCR rules above, and an optional `scope` may name only MCP scopes. A CIMD client is only ever addressed by its URL: its internal `c_…` key is refused at `/oauth/authorize`, so a withdrawn document or redirect cannot keep working past the cache lifetime. **The document is fetched only for a signed-in account**: an anonymous authorization request naming a URL gets the sign-in page and makes no outbound call. A fetch passes the per-client metadata budget (below) and takes the metadata fetch slot (`sentinel_api::OUTBOUND`; GitHub sign-in's code exchange has a slot of its own, so metadata fetches cannot make sign-in busy); a request past it gets a `503` page with `retry-after: 2`, never a queue, so however many callers ask, at most one handler permit waits on a metadata host. Retrieval verifies TLS, bypasses configured proxies, follows no redirects, rejects DNS answers that include any non-public address and pins the vetted addresses for the connection, through one agent built once per process. Requests have a 2 s total timeout (1 s DNS), 16 KiB response-header limit and 64 KiB body limit; only HTTP 200 `application/json` is accepted. Metadata is cached in memory for its Cache-Control lifetime (default 60 s, maximum 1 hour), with at most 256 cache entries. Client policy, disabled status, consent, scopes, resource audience, and redirect matching are checked again when used. No metadata-supplied configuration or parser payload is echoed in errors.

@@ -6,12 +6,12 @@ This is authentication only. Admission is the [authorization layer](authorizatio
 
 ## First-admin bootstrap
 
-`sentinel admin bootstrap --data-dir <PATH> --username <NAME>` opens the controller's `metadata.sqlite` directly and creates one super admin with a local password. Its authority is the operating system's: only a user who can already open that file can run it. There is no network route to it, the server process does not expose it, and "first visitor wins" is not implemented anywhere.
+`sentinel admin bootstrap --username <NAME>` opens the controller's `metadata.sqlite` directly and creates one super admin with a local password. Its authority is the operating system's: only a user who can already open that file can run it. There is no network route to it, the server process does not expose it, and "first visitor wins" is not implemented anywhere.
 
 - The password is read from standard input as raw bytes, minus one trailing newline. It never appears in argv, the process list, shell history, diagnostics or an error message. A terminal stdin is refused with the redirect form instead.
 - Bootstrap is how the first account exists at all: the deployment's registration policy ([admission](admission.md)) governs every later one.
 - Bootstrap refuses once the single-row `bootstrap` latch exists **or** any active super admin exists, so restoring a backup or provisioning an admin another way also closes it. The check is repeated inside the writing transaction; the user, its credential and the latch are one commit.
-- `sentinel admin status --data-dir <PATH>` reports bootstrap availability, active super admins, live sessions and the last ten audit records. It refuses to create a database, so a mistyped path says so rather than answering about a new empty one.
+- `sentinel admin status` reports bootstrap availability, active super admins, live sessions and the last ten audit records. It refuses to create a database, so a mistyped path says so rather than answering about a new empty one.
 
 ## Passwords
 
@@ -68,7 +68,7 @@ Opaque 256-bit secrets from the OS CSPRNG, stored only as their BLAKE3 digest. A
 
 ## Recovery and the last super admin
 
-`sentinel admin recover --data-dir <PATH> --username <NAME>` resets a local password, clears the login lockout and the second-factor lockout ([step-up](step-up.md)) and revokes the account's sessions and OAuth grants (API credentials do not depend on the password and stay live), so an operator locked out — or stranded by a GitHub outage — is never permanently shut out. Every use is recorded as host-local in the audit table.
+`sentinel admin recover --username <NAME>` resets a local password, clears the login lockout and the second-factor lockout ([step-up](step-up.md)) and revokes the account's sessions and OAuth grants (API credentials do not depend on the password and stay live), so an operator locked out — or stranded by a GitHub outage — is never permanently shut out. Every use is recorded as host-local in the audit table.
 
 `auth_audit` is append-only: updates and deletes are refused by trigger, as are updates and deletes of the bootstrap latch. Records carry the event, actor, subject, host-local flag and at most 128 bytes of bounded detail (a login name) — never a password, hash, digest or cookie value. Successful MFA enrollment starts use stable event 75 `mfa-enrollment-started`, with the browser user as actor and subject or no actor and `host_local` for operator enrollment; the seed and provisioning URI are never recorded, and conflicts are unaudited.
 

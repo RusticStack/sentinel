@@ -44,14 +44,9 @@ Worker pools are capacity, and capacity is the platform's to allocate. A pool is
 `tenancy::require_pool_access` is one statement — tenant active, pool active, and owner-or-granted — and the scheduler asks it per placement. A suspended tenant loses even its own dedicated pool. Withdrawing a grant stops new placement at once; work already leased on the pool's workers finishes or is canceled by its own tenant's policy. Worker enrollment into a pool is in [workers](workers.md).
 
 ```sh
-sentinel admin pool create  --data-dir <PATH> --name shared-linux
-sentinel admin pool create  --data-dir <PATH> --name acme-builders --tenant acme
-sentinel admin pool grant   --data-dir <PATH> --pool shared-linux --tenant acme
-sentinel admin pool revoke  --data-dir <PATH> --pool shared-linux --tenant acme
-sentinel admin pool list    --data-dir <PATH> --tenant acme
-sentinel admin tenant create     --data-dir <PATH> --slug acme
-sentinel admin tenant suspend    --data-dir <PATH> --tenant acme
-sentinel admin tenant reactivate --data-dir <PATH> --tenant acme
+sentinel admin pool create --name shared-linux
+sentinel admin pool create --name acme-builders --tenant acme
+sentinel admin tenant create --slug acme
 ```
 
 ## Cost

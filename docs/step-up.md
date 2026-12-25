@@ -62,7 +62,7 @@ A wrong proof returns `false` and an audited `StepUpFailed`, not an error: the c
 
 ## The seed is sealed
 
-A TOTP seed is the one credential that must be recoverable to be useful, so it is the one value not stored as a digest. It is sealed with XChaCha20-Poly1305 (RustCrypto) under a 32-byte key that lives **outside the database** — `master.key`, created owner-only by `sentinel admin key create`, which refuses to overwrite. The associated data binds each ciphertext to its account, so a row copied onto another account cannot be opened. A stolen `metadata.sqlite` yields no seed and no ability to mint codes; losing the key loses every sealed value, which is the operator's trade to make and the command says so.
+A TOTP seed is the one credential that must be recoverable to be useful, so it is the one value not stored as a digest. It is sealed with XChaCha20-Poly1305 (RustCrypto) under a 32-byte key that lives **outside the database** — `master.key`, made owner-only by the first start of the controller. The associated data binds each ciphertext to its account, so a row copied onto another account cannot be opened. A stolen `metadata.sqlite` yields no seed and no ability to mint codes; losing the key loses every sealed value.
 
 Enrollment is two steps: `begin_enrollment` writes an unconfirmed seed, audits `mfa-enrollment-started` (event 75) without seed or URI detail, and returns the `otpauth://` URI once; a conflicting start writes no audit row. `confirm_enrollment` requires a code from the app, issues the recovery codes once, and stamps the session. Until confirmed, nothing about authentication changes — an abandoned enrollment cannot lock anybody out. A confirmed factor cannot be quietly re-enrolled by a live session; replacing it means removing it on the host (`sentinel admin mfa disable`), which also revokes every session of the account so no stepped-up window outlives the factor.
 
@@ -81,22 +81,17 @@ Routes for a **browser session with its CSRF header** ([API](api.md)); a bearer 
 
 ### From the host
 
-The same enrollment exists host-locally for an operator sitting with the person and their device (a GitHub-only super admin on a headless deployment, say). `sentinel admin mfa enroll` prints the `otpauth://` URI alone on stdout, once; `confirm` reads the six-digit code from standard input, never argv, and prints the ten recovery codes on stdout, once; `codes` replaces the set. Authorization is access to the database file and `master.key`, like removal, and the audit rows are marked host-local; no session is stamped. Removal (`mfa disable`) is the recovery path for a lost device with spent codes.
+Removal on the host (`mfa disable`) is the recovery path for a lost device with spent codes.
 
 ## Session administration
 
 Sessions carry a public `ses_` identifier (migration 9). `local_auth::sessions` lists an account's sessions as metadata — created, deadlines, step-up time, revoked — with no digest and no cookie value anywhere in the record. `revoke_session` revokes one by name; the account itself or a platform admin may do either, and anybody else gets the same `NotFound` as a guessed identifier. `revoke_all_host_local` is the operator's logout-all.
 
 ```sh
-sentinel admin key create   --data-dir <PATH>
-sentinel admin mfa status   --data-dir <PATH> --user root
-sentinel admin mfa enroll   --data-dir <PATH> --user root            # otpauth:// URI on stdout, once
-sentinel admin mfa confirm  --data-dir <PATH> --user root < code-file # recovery codes on stdout, once
-sentinel admin mfa codes    --data-dir <PATH> --user root            # replace the recovery codes
-sentinel admin mfa disable  --data-dir <PATH> --user root
-sentinel admin session list       --data-dir <PATH> --user root
-sentinel admin session revoke     --data-dir <PATH> --user root --id ses_...
-sentinel admin session logout-all --data-dir <PATH> --user root
+sentinel admin mfa disable --user root
+sentinel admin session list --user root
+sentinel admin session revoke --user root --id ses_...
+sentinel admin session logout-all --user root
 ```
 
 ## Verification

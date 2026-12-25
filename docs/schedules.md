@@ -65,7 +65,7 @@ The row is configured with `sentinel admin schedule set`, on a stopped or a
 running controller, and takes a cron, a ref and an overlap policy:
 
 ```
-sentinel admin schedule set --actor usr_… --repo repo_… \
+sentinel admin schedule set --repo repo_… \
     --cron "0 6 * * 1-5" --ref refs/heads/main --overlap skip
 ```
 

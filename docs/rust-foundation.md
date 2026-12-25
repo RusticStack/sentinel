@@ -1,6 +1,6 @@
 # Rust workspace and platform contract
 
-The repository builds one `sentinel` executable with help/version, typed role configuration, Linux process startup/shutdown and [tracing/timing/work-lane foundations](runtime-foundation.md). See [CLI and configuration](configuration.md); job execution is in the [executor](executor.md).
+The repository builds one `sentinel` executable with help/version, typed role configuration, Linux process startup/shutdown and [supervised threads and logging](runtime-foundation.md). See [CLI and configuration](configuration.md); job execution is in the [executor](executor.md).
 
 ## Workspace
 

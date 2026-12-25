@@ -14,7 +14,7 @@ own Actions settings let fork pull requests run workflows.
 
 The visibility is asked for, never assumed:
 
-- **turning runner mode on** (`POST /tenants/{slug}/runner-mode`, `admin runner-mode set`) asks GitHub about the
+- **turning runner mode on** (`POST /tenants/{slug}/runner-mode`) asks GitHub about the
   tenant's bound repositories. It is refused when none is private, and names the ones that will not be served;
 - **a queued job** is refused as `failed:runner_public_repository` when its delivery does not state a private repository;
 - **before every registration** the repository is read again. In an organization the runner group is read too: one

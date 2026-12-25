@@ -202,7 +202,7 @@ What a queued job becomes, how a runner is registered and ends, and how missed d
 [runner mode](runner-mode.md#a-runners-life). Deliveries and reconciliation write a job through one function
 (`runner::observe`), so a fact that arrives twice, late or out of order changes nothing.
 
-`runner-classes.json` states the classes the deployment serves, and a job of any other class is refused before it
+The setting `runners.classes` names the classes the deployment serves, and a job of any other class is refused before it
 becomes demand ([configuration](configuration.md#runner-classes)).
 
 ## Hook secrets
@@ -213,8 +213,8 @@ repository's route is a 401, never a 403 that would confirm a relationship.
 The secret is shown exactly once:
 
 ```sh
-sentinel admin source hook-token --data-dir "$DATA" --repo rep_… > hook.secret
-sentinel admin source hook-token --data-dir "$DATA" --repo rep_… --revoke
+sentinel admin source hook-token --repo rep_… > hook.secret
+sentinel admin source hook-token --repo rep_… --revoke
 ```
 
 Issuing rotates in one transaction: the previous secret stops working the
@@ -280,7 +280,7 @@ Repositories whose forge has no delivery mechanism — or where installing a
 hook is not an option — can opt into bounded `git ls-remote` polling:
 
 ```sh
-sentinel admin source poll --actor usr_… --repo rep_… \
+sentinel admin source poll --repo rep_… \
     --interval 60s --refs 'refs/heads/main,refs/tags/v*'
 ```
 
@@ -411,7 +411,7 @@ The compiled `on:` policy decides whether the event is one this pipeline wants
 | `ignored:merge_group_repository` | The group's head repository is no longer the bound one. |
 | `ignored:superseded` | The repository already moved past this push: the newest dispatched transition starts where it ended, or (for a branch) its revision is in the newest dispatched revision's history. |
 | `failed:tenant_suspended`, `failed:binding_revoked`, `failed:access_removed` | The binding authorizes nothing any more: the tenant is suspended, the binding revoked (including a `repository` rename revoking an App binding), or the App installation suspended, deleted or without the permissions it needs. |
-| `failed:destination_refused` | The deployment's `source-destinations.json` no longer approves the binding's remote; nothing was fetched. |
+| `failed:destination_refused` | The deployment's `source_destinations` no longer approve the binding's remote; nothing was fetched. |
 | `ignored:no_trigger` | The pipeline at that revision does not declare this event or ref. |
 | `ignored:fork_pr`, `ignored:merge_unavailable` | Pull-request trust refusals (above). |
 | `failed:merge_group_terms` | A `merge_group` delivery arrived without its recorded terms — it cannot be resolved and is refused rather than run. |
@@ -510,12 +510,10 @@ job in the same transaction that creates the run.
 
 Admission is bounded: at most 1024 open deliveries per repository, after which
 a new event is `429 rate_limited` (a duplicate is still acknowledged).
-Retention is the operator's: `admin intake list --repo rep_… [--state …]`
-shows the newest deliveries, and `admin intake purge --older-than 7d` deletes
-settled rows that produced nothing, in bounded batches: never an open one, and
-never one a run's provenance depends on. The same command retires GitHub
-control-event receipts (`github_events`) by age under the same batch bound
-(`receipts_purged` in its output), but never one younger than 30 days: a
+`admin intake list --repo rep_… [--state …]` shows the newest deliveries. The
+controller deletes settled rows that produced nothing after 7 days, in bounded
+batches: never an open one, and never one a run's provenance depends on. GitHub
+control-event receipts (`github_events`) go after 30 days: a
 receipt is what makes a replayed signed control event — a `repository`
 rename that revokes a binding, say — a recorded no-op, and GitHub redelivers
 for days. GitHub signatures carry no timestamp, so a push whose delivery
@@ -527,12 +525,12 @@ above, which supersedes a push the branch already moved past.
 | File | Purpose |
 |---|---|
 | `<data_dir>/github-webhook.json` | `{"secret": "…"}` (16–256 printable ASCII), owner-only. Enables the GitHub route. |
-| `<data_dir>/source-destinations.json` | the deployment's approved authorities ([sources](sources.md)), read at start; resolution settles `failed:destination_refused` and polling backs off for a binding outside it, before anything is fetched |
+| `source_destinations` in the [settings](configuration.md#settings) | the deployment's approved authorities ([sources](sources.md)); resolution settles `failed:destination_refused` and polling backs off for a binding outside it, before anything is fetched |
 | `<data_dir>/master.key` | seals source credentials ([sources](sources.md)); intake tokens are digests and need no key |
 | `<data_dir>/intake-work/` | per-delivery scratch repositories for phase two; discarded and recreated on start |
 | `<data_dir>/poll-work/` | per-repository scratch for poll credential helpers; discarded and recreated on start |
 | `<data_dir>/github-app.json` | the App that authorizes source access **and** publishes Checks ([checks](checks.md)) |
-| `<data_dir>/runner-classes.json` | the runner-mode classes this deployment serves (`{"classes": ["sentinel-4vcpu-ubuntu-2404", …]}`); absent, every queued job of a Sentinel class is refused ([configuration](configuration.md#runner-classes)) |
+| `runners.classes` in the settings | the runner-mode classes this deployment serves; without any, every queued job of a Sentinel class is refused ([configuration](configuration.md#runner-classes)) |
 
 ## Verification
 

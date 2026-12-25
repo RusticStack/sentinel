@@ -115,25 +115,16 @@ try.
 Open two Linux terminals at the repository root. Use separate writable directories, with no elevated privileges:
 
 ```sh
-cargo dev-server --data-dir "$PWD/data/controller" --check
-cargo dev-worker --data-dir "$PWD/data/worker" --check
-```
-
-These validate configuration without creating state. Then, in terminal one:
-
-```sh
+# one: the controller
 cargo dev-server --data-dir "$PWD/data/controller"
-```
-
-In terminal two:
-
-```sh
-cargo dev-worker --data-dir "$PWD/data/worker"
+# two: enroll once, with a secret from `sentinel admin worker enroll`, then run
+sentinel worker enroll --controller-url http://127.0.0.1:7080 --config "$PWD/.local/worker.toml" --data-dir "$PWD/data/worker" < secret-file
+cargo dev-worker --config "$PWD/.local/worker.toml"
 ```
 
 The aliases already contain Cargo's `--` separator; append Sentinel arguments directly. Each alias selects its own role feature explicitly. Initial builds may briefly wait on Cargo's build lock; the running process does not retain that lock. Configuration and startup output identify the role and resolved path.
 
-The server answers the API and the worker link; a worker connects only when its configuration names a controller ([configuration](configuration.md#run-the-processes)). Stop each with Ctrl+C; it reports shutdown and exits successfully. Existing directory contents remain. `SIGTERM` and `SIGHUP` also request shutdown; SIGHUP does not reload configuration.
+`--check` validates a configuration without creating anything ([configuration](configuration.md#run-the-processes)). Stop each with Ctrl+C; it reports shutdown and exits successfully. Existing directory contents remain. `SIGTERM` and `SIGHUP` also request shutdown; SIGHUP does not reload configuration.
 
 For file-based configuration, copy the appropriate [server](../examples/server.toml) or [worker](../examples/worker.toml) example into `.local/` and supply `--config .local/server.toml` or `--config .local/worker.toml`. Create `.local/` first and set an absolute writable `data_dir`, or override it on the command line. See [configuration](configuration.md) for precedence, size limits, and exit codes.
 
@@ -141,7 +132,7 @@ For file-based configuration, copy the appropriate [server](../examples/server.t
 
 A fresh controller has no administrator. Pick one way to create the first:
 
-1. **Web wizard (no shell for the person doing it).** Start the controller (`cargo dev-server --data-dir "$PWD/data/controller"`). Its console prints one `setup_required` line with a token, and the same token is in `data/controller/setup-token` (mode `0600`). Open the web interface, which shows the wizard while setup is open, paste the token, and choose the administrator's address and password, the registration policy (`invite-only` is the default; `approval-required` lets anyone apply; `closed` admits nobody new), whether approved users may create organizations, the instance name and base URL, optionally a first organization, and optionally send a test message through the configured Resend sender (a failed test blocks nothing). The token lives an hour and a restart issues a new one; five wrong guesses lock setup for five minutes. To try email delivery on a development host, put a Resend API key in an owner-only file and start the controller with `SENTINEL_RESEND_API_KEY_FILE=<file> SENTINEL_EMAIL_FROM='Sentinel <you@your-verified-domain>'` (plus `public_url` and a master key); without them the host-local `sentinel admin` commands print the links. Tests never reach Resend: `sentinel-mail`'s `test-endpoint` feature, enabled only by dev-dependencies, points the client at a local scripted server.
+1. **Web wizard (no shell for the person doing it).** Start the controller (`cargo dev-server --data-dir "$PWD/data/controller"`). Its console prints one `setup_required` line with a token, and the same token is in `data/controller/setup-token` (mode `0600`). Open the web interface, which shows the wizard while setup is open, paste the token, and choose the administrator's address and password, the registration policy (`invite-only` is the default; `approval-required` lets anyone apply; `closed` admits nobody new), whether approved users may create organizations, the instance name and base URL, optionally a first organization, and optionally send a test message through the configured Resend sender (a failed test blocks nothing). The token lives an hour and a restart issues a new one; five wrong guesses lock setup for five minutes. To try email delivery on a development host, put a Resend API key in an owner-only file and name it and a sender on your verified domain under [`[mail]`](configuration.md#email-delivery), beside `public_url`; without them the host-local `sentinel admin` commands print the links. Tests never reach Resend: `sentinel-mail`'s `test-endpoint` feature, enabled only by dev-dependencies, points the client at a local scripted server.
 2. **CLI.** `printf '%s' "$PASSWORD" | sentinel admin bootstrap --data-dir … --username root`. It closes the same latch and invalidates any open wizard token.
 
 Either way the administrator can then enroll a second factor from the account page, invite people by address, and (under `approved-users`) let approved accounts create their own organizations. [Admission](admission.md#first-run-setup) describes the guarantees; [configuration](configuration.md#first-run-setup-without-a-shell) the files and log line.
@@ -187,4 +178,4 @@ The repository ignores:
 
 Sentinel does not load dotenv files. Keep actual credentials in an OS credential store or protected files outside the checkout; `.local/` is ignored, not encrypted. Current TOML examples contain only paths. Commit sanitized examples and the lockfile, not generated state or tokens. Use `git status --short` and `git diff --cached --check` before committing; review the staged content as well.
 
-Command verification is recorded in [TODO.md](../TODO.md). See [runtime foundations](runtime-foundation.md) for tracing, IDs, the timing contract and bounded work lanes.
+Command verification is recorded in [TODO.md](../TODO.md). How the processes start, stop and log is in [threads, logs and identifiers](runtime-foundation.md).

@@ -156,13 +156,6 @@ A mirror root that cannot be opened at worker start logs
 `mirrors_unavailable` once and every checkout runs direct for the life of
 the process.
 
-## Configuration
-
-`git_mirrors = false` in the worker's configuration file disables mirrors
-entirely: every checkout is the direct path and no mirror root is created.
-It is a worker key — refused for the server role — and needs
-`controller`/`controller_fingerprint` like the other worker keys.
-
 ## Reporting
 
 The attempt summary carries, beside the total `checkout_ns`:

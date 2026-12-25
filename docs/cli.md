@@ -212,44 +212,25 @@ The run's own tenant owns its objects, so `--tenant` may only repeat the tenant 
 
 `sentinel pipeline validate|explain` stay offline and take `--output text|json` (`--json` is `--output json`; there is no list to stream, so no `ndjson`). In JSON mode `explain` prints `sentinel.explain/1` — one object for a document with one pipeline, and `{"schema":"sentinel.explain/1","pipelines":[…]}` for a document with several, one entry each — and `validate` prints `{"file", "valid": true, "pipelines", "jobs"}` (text `validate` prints nothing on success), each as one line; a failure is one `sentinel.error/1` line on stderr (`invalid_pipeline`, including a file over the 256 KiB limit, or `client_usage` for an unreadable file) with stdout empty, like the networked commands. The limit bounds the bytes read, not a reported size, so `validate /dev/zero` fails at 256 KiB.
 
-## Host-local runner mode
+## Host administration
 
-`sentinel admin runner-mode show --data-dir DIR --tenant SLUG|tnt_...` and
-`sentinel admin runner-mode set --data-dir DIR --tenant SLUG|tnt_... --enabled true|false` are
-host-local `admin` commands like `admin worker policy`: no sign-in, authorized by access to an
-absolute `--data-dir`, opening the metadata database directly, so run them on the controller host
-beside a stopped controller. The networked equivalent is `GET`/`POST /tenants/{slug}/runner-mode`
-([API](api.md#routes), [GitHub App](github-app.md#runner-mode-permissions)).
+`sentinel admin` works on the machine the controller is on, for root and the service account. A running controller carries the command out itself; without one the command works on the data directory ([configuration](configuration.md#host-local-administration)). `--data-dir` is `/var/lib/sentinel` unless stated. Secrets are read from standard input and never from the command line. What the interface does better has no command here.
 
-- **`show`** prints four lines: `tenant` (`tnt_...`), `runner mode` (`on`/`off`), `classes` — the
-  runner classes this deployment serves from `<data_dir>/runner-classes.json`, or `none` — and
-  `missing`, the App permissions the tenant's live installations still lack, named as GitHub's App
-  settings name them, or `none`. Nothing is written.
-- **`set`** writes the switch and prints `runner mode on|off for tnt_...`, or the same line ending
-  `was already so` when it already read that. Enabling asks GitHub which bound repositories are private and names
-  the ones that will not be served ([runner mode](runner-mode.md#private-repositories-only)); the change is audited (`runner-mode-changed`).
-- **Refusals exit 2** with the usual `admin` text: `no active tenant with that slug` (or `... with
-  that identifier`), `runner mode needs the GitHub App to grant actions,
-  organization_self_hosted_runners; an owner approves the permission change on GitHub and the next
-  installation snapshot records it`, `the tenant has no GitHub App installation to register a
-  runner through`, `no GitHub App is configured`, `runner mode serves private repositories only, and GitHub calls none
-  of the tenant's private`, `cannot load the runner class policy`
-  (a `runner-classes.json` that does not parse), and `cannot change the runner-mode switch: ...` for
-  a store fault.
+| Command | For |
+|---|---|
+| `bootstrap`, `tenant create`, `pool create`, `token issue\|list\|revoke`, `worker enroll` | From nothing to the first run without a browser ([onboarding](onboarding.md)) |
+| `source …`, `schedule set\|disable\|show`, `intake list` | Repositories that are not on GitHub ([sources](sources.md#commands)), their [schedules](#host-local-schedules), and what became of a push ([intake](intake.md)) |
+| `settings show\|set\|reset` | The deployment's [settings](configuration.md#settings) |
+| `status`, `recover`, `mfa disable`, `session …`, `identity …`, `account …`, `worker revoke` | Getting back in, and shutting somebody out ([local authentication](local-authentication.md), [step-up](step-up.md)) |
+| `invite …`, `policy …`, `oauth-client …` | Who may come in, and with which client ([admission](admission.md), [OAuth](oauth.md)) |
+| `backup create\|list\|verify`, `objects verify`, `upgrade check`, `diagnostics` | Looking after the data ([backup](backup.md), [upgrades](upgrades.md), [monitoring](monitoring.md)) |
+| `restore`, `key rotate\|reseal` | Only while the controller is stopped ([backup](backup.md), [sealed storage](sealed-storage.md)) |
 
-## Host-local worker policy
-
-`sentinel admin worker policy --data-dir DIR --id wrk_... [--cpu-millis N|none] [--memory-bytes N|none] [--disk-bytes N|none] [--priority N]` shows or changes the ceilings and priority the controller approves for one enrolled worker. It is a host-local `admin` command like `admin worker enroll`: no sign-in, authorized by access to the controller's data directory (an absolute `--data-dir`), and it opens the metadata database directly, so run it on the controller host, beside a stopped controller. The networked equivalent is `PUT /admin/workers/{wrk}/policy` ([API](api.md#routes)), which a platform administrator calls with a fresh second factor and which also wakes a running controller's placement loop; this command does not wake one.
-
-- **No flag** prints four lines (`approved`, `reported`, `effective`, `reserved`) and an `over-cap` line that is `no` or the amounts by which the machine's accepted work exceeds what is offered. Nothing is written.
-- **Only the flags given change**, unlike the API, which replaces the whole policy. A ceiling is a positive number (milli-cores, bytes) or `none`, which removes it so the machine's own report is the only limit; `--priority` is −100 to 100. The new view is printed and `policy of wrk_... replaced; running work keeps its resources` goes to stderr. A raise is capped by what the worker reported, and attempts the worker already holds are untouched ([workers](workers.md#limits-and-priority), [workers](workers.md#limits-and-priority)).
-- **Refusals exit 2** with the usual `admin` text: `expected a wrk_ worker identifier`, `--cpu-millis takes a positive number or `none`` (the same for `--memory-bytes` and `--disk-bytes`), `invalid host priority`, `no live worker with that identifier` (unknown or revoked).
-
-There is no separate inherit flag: `none` is the one way to clear a ceiling here, and an empty field is the way on the web page.
+A refused command exits 2 and says why; `backup create` and the checks also exit 2 when they found something wrong.
 
 ## Host-local schedules
 
-`sentinel admin schedule set|disable|show --data-dir DIR --actor usr_... --repo repo_...` is a host-local `admin` command like `admin source poll`: no sign-in, authorized by access to the controller's data directory and the acting administrator's live authority, and it writes the schedule row directly, so it runs on the controller host and a running controller's schedule lane picks the change up on its next pass. `set` takes `--cron` (five UTC fields), `--ref` (default `refs/heads/main`) and `--overlap skip|cancel`, and prints the first occurrence as `next_at_ms`; `disable` stops firing while keeping the row; `show --repo` prints one row and `show --all` prints every schedule, oldest cursor first. The semantics — deduplicated occurrences, the overlap default, the missed-occurrence bound, pinned revisions and suspension — are in [schedules](schedules.md).
+`sentinel admin schedule set|disable|show --repo rep_...` stores the schedule of a repository; the controller picks it up on its next pass. `set` takes `--cron` (five UTC fields), `--ref` (default `refs/heads/main`) and `--overlap skip|cancel`, and prints the first occurrence as `next_at_ms`; `disable` stops firing while keeping the row; `show --repo` prints one row and `show --all` prints every schedule, oldest cursor first. The semantics — deduplicated occurrences, the overlap default, the missed-occurrence bound, pinned revisions and suspension — are in [schedules](schedules.md).
 
 ## Legacy `sentinel api`
 
