@@ -358,26 +358,36 @@ pub struct WorkerJobs {
     pub others: (i64, i64),
 }
 
-/// ?1 to ?4 the reader, ?5 the worker, ?6 the start, ?7 the rows. Held attempts and released ones have an index each, so
-/// the cost follows what the worker ran in that time.
-const WORKER_JOBS_SQL: &str = concat!(
-    "WITH visible(repo_id, slug, name) AS MATERIALIZED (",
-    repo_query!("r.id, t.slug, r.name", ""),
-    "), held AS (
-        SELECT id FROM attempts INDEXED BY attempts_held_by_worker
-        WHERE worker_id = ?5 AND released_ms IS NULL
-        UNION ALL
-        SELECT id FROM attempts INDEXED BY attempts_released_by_worker
-        WHERE worker_id = ?5 AND released_ms >= ?6)
-     SELECT a.id, a.job_id, j.name, j.run_id, v.slug, v.name,
-            CASE WHEN a.fence = j.fence AND j.leased_ms IS NOT NULL THEN j.state_code END,
-            a.cpu_millis, a.memory_bytes, a.offered_ms, a.released_ms
-     FROM held h CROSS JOIN attempts a ON a.id = h.id
-     JOIN visible v ON v.repo_id = a.repo_id
-     JOIN jobs j ON j.id = a.job_id
-     ORDER BY a.offered_ms DESC, a.id DESC LIMIT ?7"
+/// ?1 to ?4 the reader, ?5 the worker, ?6 the start, ?7 the rows, newest end first. Held attempts and released ones have
+/// an index each, and the second is read only until there are rows enough.
+macro_rules! worker_jobs {
+    ($index:literal, $released:literal) => {
+        concat!(
+            "WITH visible(repo_id, slug, name) AS MATERIALIZED (",
+            repo_query!("r.id, t.slug, r.name", ""),
+            ")
+             SELECT a.id, a.job_id, j.name, j.run_id, v.slug, v.name,
+                    CASE WHEN a.fence = j.fence AND j.leased_ms IS NOT NULL THEN j.state_code END,
+                    a.cpu_millis, a.memory_bytes, a.offered_ms, a.released_ms
+             FROM attempts a INDEXED BY ",
+            $index,
+            " CROSS JOIN visible v ON v.repo_id = a.repo_id
+             CROSS JOIN jobs j ON j.id = a.job_id
+             WHERE a.worker_id = ?5 AND ",
+            $released,
+            " LIMIT ?7"
+        )
+    };
+}
+pub(crate) const WORKER_HOLDS_SQL: &str = worker_jobs!(
+    "attempts_held_by_worker",
+    "a.released_ms IS NULL AND ?6 IS NOT NULL"
 );
-const WORKER_OTHERS_SQL: &str = concat!(
+pub(crate) const WORKER_RAN_SQL: &str = worker_jobs!(
+    "attempts_released_by_worker",
+    "a.released_ms >= ?6 ORDER BY a.released_ms DESC"
+);
+pub(crate) const WORKER_OTHERS_SQL: &str = concat!(
     "WITH visible(repo_id) AS MATERIALIZED (",
     repo_query!("r.id", ""),
     ")
@@ -422,41 +432,44 @@ pub fn worker_jobs(
         .optional()?
         .ok_or(Error::NotFound)?;
     let reader = (principal.user, Permissions::READ.bits());
-    let mut stmt = conn.prepare_cached(WORKER_JOBS_SQL)?;
-    let mut rows = stmt.query(params![
-        reader.0.as_bytes(),
-        reader.1,
-        tenant,
-        repo,
-        worker.as_bytes(),
-        since.0,
-        i64::from(limit) + 1
-    ])?;
     let mut jobs = Vec::new();
     let mut truncated = false;
-    while let Some(r) = rows.next()? {
-        if jobs.len() == usize::from(limit) {
-            truncated = true;
-            break;
+    for sql in [WORKER_HOLDS_SQL, WORKER_RAN_SQL] {
+        let mut stmt = conn.prepare_cached(sql)?;
+        let mut rows = stmt.query(params![
+            reader.0.as_bytes(),
+            reader.1,
+            tenant,
+            repo,
+            worker.as_bytes(),
+            since.0,
+            i64::from(limit) + 1 - jobs.len() as i64
+        ])?;
+        while let Some(r) = rows.next()? {
+            if jobs.len() == usize::from(limit) {
+                truncated = true;
+                break;
+            }
+            jobs.push(WorkerJob {
+                attempt: AttemptId::from_bytes(r.get(0)?)
+                    .map_err(|_| Error::Corrupt("attempt_id"))?,
+                job: JobId::from_bytes(r.get(1)?).map_err(|_| Error::Corrupt("job_id"))?,
+                name: r.get(2)?,
+                run: RunId::from_bytes(r.get(3)?).map_err(|_| Error::Corrupt("run_id"))?,
+                tenant: r.get(4)?,
+                repository: r.get(5)?,
+                state: r
+                    .get::<_, Option<i64>>(6)?
+                    .map(|code| decode_state(code).ok_or(Error::Corrupt("state_code")))
+                    .transpose()?,
+                cpu_millis: r.get(7)?,
+                memory_bytes: r.get(8)?,
+                from: UnixMillis(r.get(9)?),
+                to: r.get::<_, Option<i64>>(10)?.map(UnixMillis),
+            });
         }
-        jobs.push(WorkerJob {
-            attempt: AttemptId::from_bytes(r.get(0)?).map_err(|_| Error::Corrupt("attempt_id"))?,
-            job: JobId::from_bytes(r.get(1)?).map_err(|_| Error::Corrupt("job_id"))?,
-            name: r.get(2)?,
-            run: RunId::from_bytes(r.get(3)?).map_err(|_| Error::Corrupt("run_id"))?,
-            tenant: r.get(4)?,
-            repository: r.get(5)?,
-            state: r
-                .get::<_, Option<i64>>(6)?
-                .map(|code| decode_state(code).ok_or(Error::Corrupt("state_code")))
-                .transpose()?,
-            cpu_millis: r.get(7)?,
-            memory_bytes: r.get(8)?,
-            from: UnixMillis(r.get(9)?),
-            to: r.get::<_, Option<i64>>(10)?.map(UnixMillis),
-        });
     }
-    jobs.reverse();
+    jobs.sort_unstable_by_key(|job| (job.from, job.attempt));
     let others = conn.prepare_cached(WORKER_OTHERS_SQL)?.query_row(
         params![
             reader.0.as_bytes(),

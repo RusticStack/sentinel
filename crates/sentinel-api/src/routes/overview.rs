@@ -93,9 +93,13 @@ impl Include {
             into["jobs"] = shapes
                 .iter()
                 .map(|job| {
-                    let [ready, start, work, end] = job
-                        .times
-                        .map(|at| at.map(|at| at.0.saturating_sub(run.created.0).max(0)));
+                    // A job that was not part of the rerun has no place on the rerun's time axis.
+                    let before = run.queued != run.created
+                        && job.times[3].is_some_and(|end| end.0 < run.queued.0);
+                    let [ready, start, work, end] = job.times.map(|at| {
+                        at.filter(|_| !before)
+                            .map(|at| at.0.saturating_sub(run.queued.0).max(0))
+                    });
                     json!([job.name, job.state.as_str(), ready, start, work, end])
                 })
                 .collect();
@@ -119,7 +123,7 @@ fn first_failure(failed: &[failures::FailedJob]) -> Value {
         .find_map(|job| {
             let mut failure = body_json(job.body.as_deref()?)?;
             failure["job"] = json!({ "id": job.job.to_string(), "name": job.name });
-            failure["jobs"] = json!(failed.len());
+            failure["failed_jobs"] = json!(failed.len());
             Some(failure)
         })
         .unwrap_or(Value::Null)

@@ -25,7 +25,7 @@ pub struct Listed {
     /// See [`crate::status::RunStatus`] for the times.
     pub started: Option<UnixMillis>,
     pub finished: Option<UnixMillis>,
-    pub rerun: Option<UnixMillis>,
+    pub queued: UnixMillis,
     pub usual_ms: Option<i64>,
     pub state: RunState,
     pub pipeline: Option<String>,
@@ -143,7 +143,7 @@ macro_rules! listing {
             " DESC LIMIT ?8)
              SELECT page.id, page.at, page.slug, page.name, r.source_sha, r.created_ms, r.state,
                 p.trigger, p.ref_name, p.pr_number, d.subject, d.author, page.tenant_id,
-                r.started_ms, r.finished_ms, r.rerun_ms, r.usual_ms, r.pipeline, q.head_ref
+                r.started_ms, r.finished_ms, COALESCE(r.rerun_ms, r.created_ms), r.usual_ms, r.pipeline, q.head_ref
              FROM page CROSS JOIN runs r ON r.id = page.id
              LEFT JOIN run_provenance p ON p.run_id = page.id
              LEFT JOIN webhook_deliveries d ON d.id = p.delivery_id
@@ -293,7 +293,7 @@ pub fn page(
             tenant_id: TenantId::from_bytes(r.get(12)?).map_err(|_| Error::Corrupt("tenant_id"))?,
             started: r.get::<_, Option<i64>>(13)?.map(UnixMillis),
             finished: r.get::<_, Option<i64>>(14)?.map(UnixMillis),
-            rerun: r.get::<_, Option<i64>>(15)?.map(UnixMillis),
+            queued: UnixMillis(r.get(15)?),
             usual_ms: r.get(16)?,
             pipeline: r.get(17)?,
             head_ref: r.get(18)?,

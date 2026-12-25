@@ -1,0 +1,1061 @@
+use rusqlite::{ToSql, types::Null};
+use sentinel_core::{AttemptId, JobId, JobState, PoolId, UserId, WorkerId, auth::Role};
+use sentinel_pipeline::{PinnedSource, RunSpec, compile_str};
+
+use super::*;
+use crate::{
+    auth::{self, provisioning},
+    failures, feed, jobs, provenance,
+    provenance::Provenance,
+    runs, status, usual, views,
+};
+
+const SHA: &str = "0c87e0181c794fe2bbfeb15dc34e7b6aae375d8b";
+const HOUR: i64 = 60 * 60 * 1000;
+/// Noon of a day, so that hours around it stay on it.
+const NOON: i64 = 20_000 * DAY_MS + 12 * HOUR;
+
+struct World {
+    conn: Connection,
+    tenant: TenantId,
+    repo: RepoId,
+    /// Another organization's repository.
+    foreign: RepoId,
+    admin: Principal,
+    /// Administers the other organization only.
+    stranger: Principal,
+    worker: WorkerId,
+}
+
+fn insert_worker(tx: &Transaction<'_>, worker: WorkerId, pool: PoolId, name: &str) {
+    let columns: Vec<(String, String, bool, Option<String>)> = tx
+        .prepare("SELECT name, type, \"notnull\", dflt_value FROM pragma_table_info('workers')")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .unwrap()
+        .map(|row| row.unwrap())
+        .collect();
+    let (mut names, mut values): (Vec<String>, Vec<Box<dyn ToSql>>) = Default::default();
+    for (column, kind, required, default) in columns {
+        let value: Box<dyn ToSql> = match column.as_str() {
+            "id" => Box::new(*worker.as_bytes()),
+            "pool_id" => Box::new(*pool.as_bytes()),
+            "name" => Box::new(name.to_owned()),
+            "arch" => Box::new("x86_64"),
+            _ if !required || default.is_some() => continue,
+            _ if kind == "BLOB" => {
+                let mut bytes = [0u8; 32];
+                bytes[..16].copy_from_slice(worker.as_bytes());
+                Box::new(bytes)
+            }
+            _ => Box::new(1),
+        };
+        names.push(column);
+        values.push(value);
+    }
+    let marks = vec!["?"; names.len()].join(", ");
+    tx.execute(
+        &format!("INSERT INTO workers({}) VALUES ({marks})", names.join(", ")),
+        rusqlite::params_from_iter(values.iter()),
+    )
+    .unwrap();
+}
+
+fn world() -> World {
+    let mut conn = Connection::open_in_memory().unwrap();
+    crate::register_functions(&conn).unwrap();
+    crate::migrate(&mut conn).unwrap();
+    let (tenant, other, repo, foreign) = (
+        TenantId::new(),
+        TenantId::new(),
+        RepoId::new(),
+        RepoId::new(),
+    );
+    let (user, elsewhere, worker) = (UserId::new(), UserId::new(), WorkerId::new());
+    let tx = conn.transaction().unwrap();
+    let now = UnixMillis(1);
+    provisioning::insert_human(&tx, user, "ada", true, now).unwrap();
+    provisioning::insert_human(&tx, elsewhere, "bob", false, now).unwrap();
+    jobs::insert_tenant(&tx, tenant, "acme", now).unwrap();
+    jobs::insert_tenant(&tx, other, "other", now).unwrap();
+    let admin = Principal::new(user, Permissions::ALL, None, None);
+    auth::set_membership(&tx, admin, tenant, user, Role::TenantAdmin).unwrap();
+    auth::set_membership(&tx, admin, other, elsewhere, Role::TenantAdmin).unwrap();
+    jobs::insert_repo(&tx, tenant, repo, "app", now).unwrap();
+    jobs::insert_repo(&tx, other, foreign, "app", now).unwrap();
+    tx.execute("UPDATE repos SET default_branch = 'main'", [])
+        .unwrap();
+    // One pool for both organizations.
+    let pool = PoolId::new();
+    tx.execute(
+        "INSERT INTO pools(id, name, kind, created_ms) VALUES (?1, 'shared', 1, 1)",
+        [pool.as_bytes()],
+    )
+    .unwrap();
+    for id in [tenant, other] {
+        tx.execute(
+            "INSERT INTO pool_grants(pool_id, tenant_id, granted_ms) VALUES (?1, ?2, 1)",
+            params![pool.as_bytes(), id.as_bytes()],
+        )
+        .unwrap();
+    }
+    insert_worker(&tx, worker, pool, "build-1");
+    tx.commit().unwrap();
+    World {
+        conn,
+        tenant,
+        repo,
+        foreign,
+        admin,
+        stranger: Principal::new(elsewhere, Permissions::READ, None, None),
+        worker,
+    }
+}
+
+fn spec(sha: &str) -> RunSpec {
+    let job = |name: &str, needs: &str| {
+        format!(
+            "  {name}:\n    image: busybox@sha256:{}\n{needs}    steps: [{{ id: s, run: 'true' }}]\n",
+            "a".repeat(64)
+        )
+    };
+    let text = format!(
+        "schema: 1\non: {{ push: {{}} }}\njobs:\n{}{}{}{}",
+        job("build", ""),
+        job("test", "    needs: [build]\n"),
+        job("deploy", "    needs: [test]\n"),
+        job("lint", "")
+    );
+    RunSpec::new(
+        PinnedSource::new("https://github.com/o/r.git", sha, Some("main")).unwrap(),
+        compile_str(&text).unwrap(),
+    )
+    .unwrap()
+}
+
+/// How a run came to be.
+struct Made<'a> {
+    at: i64,
+    sha: &'a str,
+    trigger: &'a str,
+    pipeline: Option<&'a str>,
+    branch: &'a str,
+}
+
+const PUSH: Made<'static> = Made {
+    at: NOON,
+    sha: SHA,
+    trigger: "push",
+    pipeline: None,
+    branch: "main",
+};
+
+impl World {
+    fn create(&mut self, made: &Made<'_>) -> (RunId, Vec<JobId>) {
+        self.create_in(self.tenant, self.repo, made, None)
+    }
+
+    fn create_in(
+        &mut self,
+        tenant: TenantId,
+        repo: RepoId,
+        made: &Made<'_>,
+        actor: Option<UserId>,
+    ) -> (RunId, Vec<JobId>) {
+        let run = RunId::new();
+        let mut spec = spec(made.sha);
+        spec.pipeline.name = made.pipeline.map(str::to_owned);
+        let tx = self.conn.transaction().unwrap();
+        let at = UnixMillis(made.at);
+        let jobs = runs::create_run(&tx, tenant, repo, run, &spec, at).unwrap();
+        provenance::insert_with_actor(
+            &tx,
+            &Provenance {
+                tenant,
+                repo,
+                trigger: made.trigger.into(),
+                delivery: None,
+                provider: None,
+                ref_name: Some(format!("refs/heads/{}", made.branch)),
+                old_sha: None,
+                new_sha: None,
+                head_sha: None,
+                base_sha: None,
+                merge_sha: None,
+                pipeline_sha: made.sha.into(),
+                pipeline_path: None,
+                pipeline_digest: [0; 16],
+                pr_number: None,
+                group_ref: None,
+            },
+            run,
+            at,
+            actor,
+        )
+        .unwrap();
+        tx.commit().unwrap();
+        // As the tests name them, whatever order the pipeline has.
+        let of = |name| {
+            let at = spec.pipeline.jobs.iter().position(|job| job.name == name);
+            jobs[at.unwrap()]
+        };
+        (run, ["build", "test", "deploy", "lint"].map(of).to_vec())
+    }
+
+    fn job(&self, run: RunId, id: JobId) -> status::JobStatus {
+        let jobs = self.status(run).jobs;
+        jobs.into_iter().find(|job| job.id == id).unwrap()
+    }
+
+    /// A job gets a worker and ends, as the dispatcher's own statements write it.
+    fn play(&self, job: JobId, leased: i64, ended: i64, code: i64) {
+        self.conn
+            .execute(
+                "UPDATE jobs SET state_code = 2, leased_ms = ?2, fence = fence + 1 WHERE id = ?1",
+                params![job.as_bytes(), leased],
+            )
+            .unwrap();
+        self.conn
+            .execute(
+                "UPDATE jobs SET state_code = ?3, terminal_ms = ?2 WHERE id = ?1",
+                params![job.as_bytes(), ended, code],
+            )
+            .unwrap();
+    }
+
+    /// A whole run that took length, all its jobs one after the other from the first tenth on.
+    fn finished(&mut self, made: &Made<'_>, length: i64, code: i64) -> RunId {
+        let (run, jobs) = self.create(made);
+        for job in &jobs[..3] {
+            self.play(*job, made.at + length / 10, made.at + length / 2, 16);
+        }
+        self.play(jobs[3], made.at + length / 10, made.at + length, code);
+        run
+    }
+
+    fn status(&self, run: RunId) -> status::RunStatus {
+        status::run(&self.conn, self.tenant, run).unwrap()
+    }
+
+    fn attempt(&self, job: JobId, from: i64, to: Option<i64>) -> AttemptId {
+        let attempt = AttemptId::new();
+        self.conn
+            .execute(
+                "INSERT INTO attempts(id, tenant_id, job_id, fence, worker_id, lease_until_ms, cpu_millis,
+                    memory_bytes, offered_ms, released_ms, repo_id)
+                 SELECT ?1, tenant_id, id, fence, ?3, 0, 2000, 1024, ?4, ?5, repo_id FROM jobs WHERE id = ?2",
+                params![
+                    attempt.as_bytes(),
+                    job.as_bytes(),
+                    self.worker.as_bytes(),
+                    from,
+                    to
+                ],
+            )
+            .unwrap();
+        attempt
+    }
+}
+
+#[test]
+fn a_run_keeps_when_it_began_and_ended_and_a_rerun_counts_anew() {
+    let mut w = world();
+    let (run, jobs) = w.create(&PUSH);
+    let times = |w: &World| {
+        let s = w.status(run);
+        (
+            [s.started, s.finished].map(|at| at.map(|at| at.0 - NOON)),
+            s.queued.0 - NOON,
+        )
+    };
+    assert_eq!(times(&w), ([None, None], 0));
+    w.play(jobs[0], NOON + 10, NOON + 50, 16);
+    w.play(jobs[3], NOON + 5, NOON + 20, 16);
+    assert_eq!(times(&w), ([Some(10), None], 0), "the first lease stays");
+    w.play(jobs[1], NOON + 60, NOON + 90, 20);
+    w.play(jobs[2], NOON + 90, NOON + 90, 17);
+    assert_eq!(times(&w), ([Some(10), Some(90)], 0));
+
+    let tenant = w.tenant;
+    let tx = w.conn.transaction().unwrap();
+    let state = runs::rerun_job(&tx, tenant, jobs[1], UnixMillis(NOON + DAY_MS)).unwrap();
+    assert_eq!(state, JobState::Queued);
+    tx.commit().unwrap();
+    assert_eq!(times(&w), ([None, None], DAY_MS));
+    // A second job run again while the run is live does not move its beginning.
+    let tx = w.conn.transaction().unwrap();
+    runs::rerun_job(&tx, tenant, jobs[3], UnixMillis(NOON + DAY_MS + 5)).unwrap();
+    tx.commit().unwrap();
+    for (job, end) in [(jobs[1], 30), (jobs[2], 40), (jobs[3], 20)] {
+        w.play(job, NOON + DAY_MS + 7, NOON + DAY_MS + end, 16);
+    }
+    assert_eq!(times(&w), ([Some(DAY_MS + 7), Some(DAY_MS + 40)], DAY_MS));
+}
+
+#[test]
+fn an_offer_nobody_took_starts_nothing() {
+    let mut w = world();
+    let (run, jobs) = w.create(&PUSH);
+    let set = |w: &World, code: i64, leased: Option<i64>| {
+        w.conn
+            .execute(
+                "UPDATE jobs SET state_code = ?2, leased_ms = ?3 WHERE id = ?1",
+                params![jobs[0].as_bytes(), code, leased],
+            )
+            .unwrap();
+    };
+    set(&w, 2, Some(NOON + 10));
+    assert_eq!(w.status(run).started, Some(UnixMillis(NOON + 10)));
+    set(&w, 1, None);
+    assert_eq!(w.status(run).started, None);
+}
+
+#[test]
+fn the_usual_time_is_the_median_of_comparable_passed_runs_or_nothing() {
+    let mut w = world();
+    let at = |i: i64| Made {
+        at: NOON + i * HOUR,
+        ..PUSH
+    };
+    let usual = |w: &World, run| {
+        let s = w.status(run);
+        let lint = s.jobs.iter().find(|job| job.name == "lint").unwrap();
+        (s.usual_ms, lint.usual_ms)
+    };
+    // Two are not enough, whatever else there is.
+    w.finished(&at(0), 1_000, 16);
+    w.finished(&at(1), 3_000, 16);
+    for made in [
+        Made {
+            trigger: "manual",
+            ..at(2)
+        },
+        Made {
+            pipeline: Some("nightly"),
+            ..at(2)
+        },
+    ] {
+        w.finished(&made, 9_000, 16);
+    }
+    w.finished(&at(2), 9_000, 20);
+    let rerun = w.finished(&at(2), 9_000, 16);
+    w.conn
+        .execute(
+            "UPDATE runs SET rerun_ms = 1 WHERE id = ?1",
+            [rerun.as_bytes()],
+        )
+        .unwrap();
+    let fresh = w.finished(&at(2), 9_000, 16);
+    let (tenant, tx) = (w.tenant, w.conn.transaction().unwrap());
+    runs::force_fresh(&tx, tenant, fresh).unwrap();
+    tx.commit().unwrap();
+    let (run, _) = w.create(&at(3));
+    assert_eq!(usual(&w, run), (None, None));
+
+    w.finished(&at(4), 2_000, 16);
+    let (run, _) = w.create(&at(5));
+    // Of the job lint: from its worker, a tenth into the run, to the end.
+    assert_eq!(usual(&w, run), (Some(2_000), Some(1_800)));
+    w.finished(&at(6), 4_000, 16);
+    let (even, _) = w.create(&at(7));
+    assert_eq!(usual(&w, even).0, Some(2_500));
+    assert_eq!(usual(&w, run).0, Some(2_000), "fixed when it was created");
+    // Only the newest twenty count.
+    for i in 0..20 {
+        w.finished(&at(8 + i), 50_000, 16);
+    }
+    let (run, _) = w.create(&at(40));
+    assert_eq!(usual(&w, run).0, Some(50_000));
+}
+
+#[test]
+fn failed_jobs_run_again_together_each_behind_what_it_needs() {
+    let mut w = world();
+    let tenant = w.tenant;
+    let (run, jobs) = w.create(&PUSH);
+    let states =
+        |w: &World| -> Vec<JobState> { jobs.iter().map(|id| w.job(run, *id).state).collect() };
+    let rerun = |w: &mut World| {
+        let tx = w.conn.transaction().unwrap();
+        let again = runs::rerun_failed(&tx, tenant, run, UnixMillis(NOON + 500))?;
+        tx.commit()?;
+        Ok::<_, Error>(again)
+    };
+    assert!(matches!(rerun(&mut w), Err(Error::Conflict)), "none failed");
+    w.play(jobs[0], NOON, NOON + 10, 20);
+    w.play(jobs[1], NOON, NOON + 10, 19);
+    w.play(jobs[2], NOON, NOON + 10, 17);
+    w.play(jobs[3], NOON, NOON + 10, 16);
+    let again = rerun(&mut w).unwrap();
+    assert_eq!(
+        again,
+        [(jobs[0], JobState::Queued), (jobs[1], JobState::Blocked)],
+        "test needs build, which runs again too"
+    );
+    assert_eq!(
+        states(&w),
+        [
+            JobState::Queued,
+            JobState::Blocked,
+            JobState::Blocked,
+            JobState::Terminal(Outcome::Passed)
+        ]
+    );
+    // What waits is decided by what it waits for, as in a first run.
+    w.play(jobs[0], NOON + 510, NOON + 520, 16);
+    let tx = w.conn.transaction().unwrap();
+    crate::dispatch::release_dependents(&tx, tenant, run, UnixMillis(NOON + 520)).unwrap();
+    tx.commit().unwrap();
+    assert_eq!(states(&w)[1..3], [JobState::Queued, JobState::Blocked]);
+
+    let (run, jobs) = w.create(&PUSH);
+    for job in &jobs {
+        w.play(*job, NOON, NOON + 10, 20);
+        w.conn
+            .execute(
+                "UPDATE jobs SET cancel_requested = 1 WHERE id = ?1",
+                [job.as_bytes()],
+            )
+            .unwrap();
+    }
+    let tx = w.conn.transaction().unwrap();
+    assert!(matches!(
+        runs::rerun_failed(&tx, tenant, run, UnixMillis(NOON + 500)),
+        Err(Error::Conflict)
+    ));
+    drop(tx);
+    let tx = w.conn.transaction().unwrap();
+    assert!(
+        runs::rerun_failed(&tx, TenantId::new(), run, UnixMillis(1)).is_err(),
+        "a run of another organization"
+    );
+}
+
+#[test]
+fn my_runs_are_those_i_started_or_pushed_and_nobody_elses() {
+    let mut w = world();
+    let (tenant, repo, me) = (w.tenant, w.repo, w.admin.user);
+    let mine = |w: &World, who: Principal, state| -> Vec<RunId> {
+        let filter = feed::Filter {
+            by: Some(feed::By::Mine),
+            state,
+            ..feed::Filter::default()
+        };
+        // Two pages, as a client reads them.
+        let first = feed::page(&w.conn, who, &filter, None, 2).unwrap();
+        let mut out: Vec<RunId> = first.runs.iter().map(|r| r.id).collect();
+        if let Some(next) = first.next {
+            let more = feed::page(&w.conn, who, &filter, Some(next), 50).unwrap();
+            out.extend(more.runs.iter().map(|r| r.id));
+        }
+        out
+    };
+    let made = |at| Made {
+        at,
+        trigger: "manual",
+        ..PUSH
+    };
+    let (by_hand, _) = w.create_in(tenant, repo, &made(10), Some(me));
+    let (_theirs, _) = w.create_in(tenant, repo, &made(11), Some(w.stranger.user));
+    let sent = |w: &mut World, at, sender: i64| {
+        let (run, _) = w.create(&made(at));
+        // Provenance is written once, so the row a webhook would have made is put in its place.
+        w.conn
+            .execute_batch("DROP TRIGGER IF EXISTS provenance_immutable")
+            .unwrap();
+        w.conn
+            .execute(
+                "UPDATE run_provenance SET sender_id = ?2 WHERE run_id = ?1",
+                params![run.as_bytes(), sender],
+            )
+            .unwrap();
+        run
+    };
+    let pushed = sent(&mut w, 12, 4242);
+    let _other = sent(&mut w, 13, 4243);
+    let again = sent(&mut w, 14, 4242);
+    assert_eq!(mine(&w, w.admin, None), [by_hand], "no account is linked");
+    let tx = w.conn.transaction().unwrap();
+    provisioning::link_verified_identity(&tx, me, "github", "4242", UnixMillis(2)).unwrap();
+    provisioning::link_verified_identity(&tx, w.stranger.user, "github", "4243", UnixMillis(2))
+        .unwrap();
+    tx.commit().unwrap();
+    assert_eq!(mine(&w, w.admin, None), [again, pushed, by_hand]);
+    let passed = Some(RunState::Terminal(Outcome::Passed));
+    assert!(mine(&w, w.admin, passed).is_empty());
+    assert!(
+        mine(&w, w.stranger, None).is_empty(),
+        "their runs are in a repository they may no longer read"
+    );
+}
+
+#[test]
+fn a_worker_shows_what_it_ran_and_only_counts_what_the_reader_may_not_see() {
+    let mut w = world();
+    let (_, ours) = w.create(&PUSH);
+    let other: [u8; 16] = w
+        .conn
+        .query_row(
+            "SELECT tenant_id FROM repos WHERE id = ?1",
+            [w.foreign.as_bytes()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let foreign = w.foreign;
+    let (_, theirs) = w.create_in(TenantId::from_bytes(other).unwrap(), foreign, &PUSH, None);
+    w.play(ours[0], NOON, NOON + 100, 16);
+    let old = w.attempt(ours[0], NOON, Some(NOON + 100));
+    w.play(ours[3], NOON + 50, NOON + 400, 20);
+    let ended = w.attempt(ours[3], NOON + 50, Some(NOON + 400));
+    w.conn
+        .execute(
+            "UPDATE jobs SET state_code = 4, leased_ms = ?2, fence = 1 WHERE id = ?1",
+            params![ours[1].as_bytes(), NOON + 200],
+        )
+        .unwrap();
+    let held = w.attempt(ours[1], NOON + 200, None);
+    w.attempt(theirs[0], NOON + 210, None);
+    w.attempt(theirs[3], NOON, Some(NOON + 390));
+
+    let read = |who, since: i64, limit| {
+        views::worker_jobs(&w.conn, who, w.worker, UnixMillis(since), limit)
+    };
+    let seen = read(w.admin, NOON + 300, 500).unwrap();
+    assert_eq!(seen.name, "build-1");
+    let ids: Vec<_> = seen.jobs.iter().map(|j| (j.attempt, j.to)).collect();
+    // One began before the time asked for and ended in it.
+    assert_eq!(ids, [(ended, Some(UnixMillis(NOON + 400))), (held, None)]);
+    assert_eq!(
+        seen.jobs[0].state,
+        Some(JobState::Terminal(Outcome::Failed))
+    );
+    assert_eq!((seen.others, seen.truncated), ((1, 2000), false));
+    let all = read(w.admin, NOON, 500).unwrap();
+    assert_eq!(all.jobs[0].attempt, old);
+    assert_eq!(all.jobs.len(), 3);
+    let newest = read(w.admin, NOON, 1).unwrap();
+    assert_eq!((newest.jobs[0].attempt, newest.truncated), (held, true));
+
+    // The job of the ended attempt runs again: its state is not that attempt's any more.
+    w.conn
+        .execute(
+            "UPDATE jobs SET fence = fence + 1 WHERE id = ?1",
+            [ours[3].as_bytes()],
+        )
+        .unwrap();
+    assert_eq!(read(w.admin, NOON + 300, 500).unwrap().jobs[0].state, None);
+
+    let theirs = read(w.stranger, NOON, 500).unwrap();
+    assert_eq!((theirs.jobs.len(), theirs.others), (2, (1, 2000)));
+    w.conn
+        .execute(
+            "DELETE FROM pool_grants WHERE tenant_id = ?1",
+            params![other],
+        )
+        .unwrap();
+    assert!(matches!(
+        views::worker_jobs(&w.conn, w.stranger, w.worker, UnixMillis(NOON), 500),
+        Err(Error::NotFound)
+    ));
+}
+
+fn row(w: &World) -> Summary {
+    let now = UnixMillis(NOON + 5 * HOUR);
+    let (mut rows, total) = summary(&w.conn, w.admin, 10, now).unwrap();
+    assert_eq!(
+        (rows.len(), total),
+        (1, 1),
+        "the other organization's is not there"
+    );
+    rows.remove(0)
+}
+
+#[test]
+fn a_branch_stands_as_its_newest_judged_commit_and_no_pull_request_counts() {
+    let mut w = world();
+    let made = |at, sha, pipeline| Made {
+        at: NOON + at,
+        sha,
+        pipeline,
+        ..PUSH
+    };
+    let (a, b, c) = ("a".repeat(40), "b".repeat(40), "c".repeat(40));
+    assert_eq!(row(&w).state, None);
+    assert_eq!(row(&w).last_run, None);
+    w.finished(&made(1, &a, None), 100, 16);
+    let passed = Some(RunState::Terminal(Outcome::Passed));
+    let failed = Some(RunState::Terminal(Outcome::Failed));
+    assert_eq!(row(&w).state, passed);
+    // A pull request is recorded under the branch it asks to join.
+    let pr = Made {
+        trigger: "pull_request",
+        ..made(9, &c, None)
+    };
+    w.finished(&pr, 100, 20);
+    assert_eq!(row(&w).state, passed);
+    assert_eq!(row(&w).results.len(), 1);
+    assert_eq!(row(&w).last_run, Some(UnixMillis(NOON + 9)));
+
+    // One pipeline of the next commit passed, another still runs: no verdict yet, and never a green one.
+    w.finished(&made(20, &b, None), 100, 16);
+    let (live, jobs) = w.create(&made(21, &b, Some("e2e")));
+    assert_eq!(row(&w).state, passed, "the commit before");
+    w.finished(&made(5, &a, Some("e2e")), 100, 20);
+    assert_eq!(row(&w).state, failed, "of the commit before");
+    for job in &jobs {
+        w.play(*job, NOON + 30, NOON + 40, 16);
+    }
+    assert_eq!(Some(w.status(live).state), passed);
+    assert_eq!(row(&w).state, passed);
+    // The same pipeline again on the same commit replaces its own verdict only; canceled says nothing.
+    w.finished(&made(50, &b, None), 100, 20);
+    assert_eq!(row(&w).state, failed);
+    w.finished(&made(60, &b, None), 100, 18);
+    assert_eq!(row(&w).state, failed);
+    w.finished(&made(70, &b, None), 100, 16);
+    assert_eq!(row(&w).state, passed);
+
+    // Until a webhook names the branch the row is about every run.
+    w.conn
+        .execute("UPDATE repos SET default_branch = NULL", [])
+        .unwrap();
+    assert_eq!(row(&w).branch, None);
+    assert_eq!(row(&w).results.len(), 9 - 1);
+}
+
+#[test]
+fn days_are_written_once_and_medians_need_three_runs() {
+    let mut w = world();
+    let today = NOON.div_euclid(DAY_MS);
+    for day in 1..=10 {
+        for i in 0..3 {
+            let made = Made {
+                at: NOON - day * DAY_MS + i * HOUR,
+                ..PUSH
+            };
+            // Faster in the last week.
+            let length = if day <= 7 { 1_000 } else { 3_000 } + i * 10;
+            w.finished(&made, length, 16);
+        }
+    }
+    let lone = Made {
+        at: NOON - 9 * DAY_MS,
+        pipeline: Some("nightly"),
+        ..PUSH
+    };
+    w.finished(&lone, 70_000, 20);
+    let pr = Made {
+        at: NOON - DAY_MS,
+        trigger: "pull_request",
+        ..PUSH
+    };
+    w.finished(&pr, 70_000, 16);
+
+    let write = |w: &mut World, now: i64| {
+        let missing: Vec<i64> = days_missing(&w.conn, UnixMillis(now)).unwrap().collect();
+        for day in &missing {
+            let rows = day_of_all(&w.conn, *day).unwrap();
+            let tx = w.conn.transaction().unwrap();
+            record_day(&tx, *day, &rows).unwrap();
+            tx.commit().unwrap();
+        }
+        missing
+    };
+    let just_after_midnight = today * DAY_MS + 60_000;
+    let missing = write(&mut w, just_after_midnight);
+    assert_eq!(
+        (missing.len() as i64, *missing.last().unwrap()),
+        (DAYS, today - 2),
+        "yesterday's last runs may still be going"
+    );
+    assert_eq!(write(&mut w, NOON), [today - 1]);
+    assert!(write(&mut w, NOON).is_empty());
+
+    let row = row(&w);
+    assert_eq!(row.days.len(), 10);
+    assert_eq!(
+        row.days[9],
+        Day {
+            day: today - 1,
+            median_ms: Some(1_010),
+            passed: 3,
+            failed: 0
+        }
+    );
+    assert_eq!(
+        row.pipeline, None,
+        "the lone nightly run is not the main one"
+    );
+    assert_eq!(row.change_ms, Some(-2_000));
+    assert_eq!(row.usual_ms, Some(1_010));
+    assert_eq!(change(&row.days[4..], today), None, "too little before");
+    assert_eq!(
+        day_of_all(&w.conn, today - 9)
+            .unwrap()
+            .iter()
+            .map(|d| (d.pipeline.as_str(), d.day.median_ms, d.day.failed))
+            .collect::<Vec<_>>(),
+        [("", Some(3_010), 0), ("nightly", None, 1)]
+    );
+}
+
+#[test]
+fn a_histogram_counts_readable_runs_by_state() {
+    let mut w = world();
+    let at = |at| Made {
+        at: NOON + at,
+        ..PUSH
+    };
+    w.finished(&at(-1), 5, 16);
+    w.finished(&at(0), 5, 16);
+    w.finished(&at(9), 5, 20);
+    w.finished(&at(9), 5, 20);
+    w.create(&at(29));
+    w.finished(&at(30), 5, 16);
+    let read =
+        |w: &World, who, repo| histogram(&w.conn, who, repo, UnixMillis(NOON), 10, 3).unwrap();
+    let mut seen = read(&w, w.admin, None);
+    seen[0].sort_by_key(|(_, n)| *n);
+    let (passed, failed) = (
+        RunState::Terminal(Outcome::Passed),
+        RunState::Terminal(Outcome::Failed),
+    );
+    assert_eq!(
+        seen,
+        [
+            vec![(passed, 1), (failed, 2)],
+            vec![],
+            vec![(RunState::Pending, 1)]
+        ]
+    );
+    assert_eq!(read(&w, w.admin, Some(w.repo)), read(&w, w.admin, None));
+    let none = vec![Vec::new(); 3];
+    assert_eq!(read(&w, w.admin, Some(w.foreign)), none);
+    assert_eq!(read(&w, w.stranger, None), none);
+}
+
+#[test]
+fn a_failure_is_told_of_the_newest_attempt_and_goes_with_its_log() {
+    let mut w = world();
+    let (tenant, other) = (w.tenant, TenantId::new());
+    let (run, jobs) = w.create(&PUSH);
+    w.play(jobs[0], NOON, NOON + 10, 20);
+    w.play(jobs[3], NOON, NOON + 10, 20);
+    let attempt = w.attempt(jobs[3], NOON, Some(NOON + 10));
+    let before = status::run_version(&w.conn, tenant, run).unwrap().version;
+    let tx = w.conn.transaction().unwrap();
+    failures::record(&tx, tenant, run, attempt, "{\"a\":1}").unwrap();
+    failures::record(&tx, tenant, run, attempt, "{\"a\":2}").unwrap();
+    tx.commit().unwrap();
+    assert_ne!(
+        status::run_version(&w.conn, tenant, run).unwrap().version,
+        before,
+        "a reader of the run is told"
+    );
+    let read = |w: &World, tenant| -> Vec<(JobId, Option<String>)> {
+        failures::of_run(&w.conn, tenant, run)
+            .unwrap()
+            .into_iter()
+            .map(|f| (f.job, f.body))
+            .collect()
+    };
+    assert_eq!(
+        read(&w, tenant),
+        [(jobs[0], None), (jobs[3], Some("{\"a\":1}".into()))]
+    );
+    assert!(read(&w, other).is_empty());
+    assert_eq!(w.job(run, jobs[3]).failure.as_deref(), Some("{\"a\":1}"));
+    assert_eq!(
+        w.job(run, jobs[3]).worker,
+        Some((w.worker, "build-1".into()))
+    );
+    // A newer attempt fails too: the old one's reason is not its reason.
+    w.play(jobs[3], NOON + 20, NOON + 30, 20);
+    let newer = w.attempt(jobs[3], NOON + 20, Some(NOON + 30));
+    assert_eq!(read(&w, tenant)[1].1, None);
+    let expire = |w: &World, attempt: AttemptId| {
+        w.conn
+            .execute(
+                "UPDATE attempts SET log_expired_ms = 5 WHERE id = ?1",
+                [attempt.as_bytes()],
+            )
+            .unwrap();
+        w.conn
+            .query_row("SELECT COUNT(*) FROM attempt_failures", [], |r| {
+                r.get::<_, i64>(0)
+            })
+            .unwrap()
+    };
+    assert_eq!(expire(&w, attempt), 0);
+    assert_eq!(expire(&w, newer), 0);
+    let tx = w.conn.transaction().unwrap();
+    failures::record(&tx, tenant, run, newer, "{}").unwrap();
+    tx.commit().unwrap();
+    assert_eq!(
+        read(&w, tenant)[1].1,
+        None,
+        "the log went while it was read"
+    );
+}
+
+#[test]
+fn every_new_read_goes_through_an_index() {
+    let w = world();
+    let bound: &[(&str, &str, &[&str])] = &[
+        ("repositories", REPOS_SQL, &["runs_by_repo"]),
+        ("branch", BRANCH_NEWEST_SQL, &["provenance_by_branch"]),
+        ("repository", REPO_NEWEST_SQL, &["runs_by_repo"]),
+        ("branch day", BRANCH_DAY_SQL, &["provenance_by_branch"]),
+        ("repository day", REPO_DAY_SQL, &["runs_by_repo"]),
+        (
+            "histogram",
+            HISTOGRAM_SQL,
+            &["COVERING INDEX runs_by_state"],
+        ),
+        ("usual", usual::COMPARED_SQL, &["runs_usual"]),
+        ("shapes", feed::SHAPES_SQL, &["jobs_by_run"]),
+        ("failures", failures::OF_RUN_SQL, &["jobs_by_run"]),
+        (
+            "worker holds",
+            views::WORKER_HOLDS_SQL,
+            &["attempts_held_by_worker"],
+        ),
+        (
+            "worker ran",
+            views::WORKER_RAN_SQL,
+            &["attempts_released_by_worker"],
+        ),
+        (
+            "worker's others",
+            views::WORKER_OTHERS_SQL,
+            &["attempts_held_by_worker"],
+        ),
+    ];
+    for (name, sql, indexes) in bound {
+        let mut stmt = w
+            .conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .unwrap();
+        let nulls = vec![&Null as &dyn ToSql; stmt.parameter_count()];
+        let plan: Vec<String> = stmt
+            .query_map(&nulls[..], |r| r.get(3))
+            .unwrap()
+            .map(|row| row.unwrap())
+            .collect();
+        let text = plan.join("\n");
+        for index in *indexes {
+            assert!(text.contains(index), "{name}: {index}\n{text}");
+        }
+        let own = ["visible", "v", "s", "h", "held", "states", "constant"];
+        for step in plan.iter().filter_map(|step| step.strip_prefix("SCAN ")) {
+            let table = step.split(' ').next().unwrap_or_default();
+            assert!(
+                own.contains(&table) || table.starts_with("(subquery") || step.contains("CONSTANT"),
+                "{name} walks {step}\n{text}"
+            );
+        }
+    }
+}
+
+/// 10,000 runs of 64 jobs over 20 repositories and 40 workers, a run every ten seconds and every tenth failed.
+#[test]
+#[ignore = "a measurement: run it by hand, in release"]
+fn what_the_reads_cost() {
+    let mut w = world();
+    let (tenant, admin) = (w.tenant, w.admin);
+    let tx = w.conn.transaction().unwrap();
+    let repos: Vec<RepoId> = (0..20).map(|_| RepoId::new()).collect();
+    for (i, repo) in repos.iter().enumerate() {
+        jobs::insert_repo(&tx, tenant, *repo, &format!("r{i}"), UnixMillis(1)).unwrap();
+    }
+    tx.execute("UPDATE repos SET default_branch = 'main'", [])
+        .unwrap();
+    let pool: [u8; 16] = tx
+        .query_row("SELECT pool_id FROM workers", [], |r| r.get(0))
+        .unwrap();
+    let workers: Vec<WorkerId> = (0..40).map(|_| WorkerId::new()).collect();
+    for (i, id) in workers.iter().enumerate() {
+        insert_worker(
+            &tx,
+            *id,
+            PoolId::from_bytes(pool).unwrap(),
+            &format!("w{i}"),
+        );
+    }
+    let body = format!("{{\"message\":\"{}\"}}", "x".repeat(400));
+    let mut last = RunId::new();
+    for i in 0..10_000i64 {
+        let (run, repo, at) = (RunId::new(), repos[i as usize % 20], NOON + i * 10_000);
+        let failed = i % 10 == 0;
+        last = run;
+        tx.prepare_cached(
+            "INSERT INTO runs(id, tenant_id, repo_id, source_sha, created_ms, trigger, started_ms, finished_ms, state)
+             VALUES (?1, ?2, ?3, ?4, ?5, 'push', ?5 + 100, ?5 + 60000, ?6)",
+        )
+        .unwrap()
+        .execute(params![
+            run.as_bytes(),
+            tenant.as_bytes(),
+            repo.as_bytes(),
+            format!("{i:040x}"),
+            at,
+            if failed { 20 } else { 16 }
+        ])
+        .unwrap();
+        tx.prepare_cached(
+            "INSERT INTO run_provenance(run_id, tenant_id, repo_id, trigger, ref_name, pipeline_sha,
+                pipeline_digest, created_ms, actor_user_id)
+             VALUES (?1, ?2, ?3, 'push', 'refs/heads/main', 'x', zeroblob(16), ?4, ?5)",
+        )
+        .unwrap()
+        .execute(params![
+            run.as_bytes(),
+            tenant.as_bytes(),
+            repo.as_bytes(),
+            at,
+            (i % 7 == 0).then_some(*admin.user.as_bytes())
+        ])
+        .unwrap();
+        for j in 0..64i64 {
+            let (job, attempt) = (JobId::new(), AttemptId::new());
+            let worker = workers[(i * 64 + j) as usize % 40];
+            tx.prepare_cached(
+                "INSERT INTO jobs(id, tenant_id, run_id, name, state_code, priority, created_seq, repo_id,
+                    spec_index, fence, queued_ms, leased_ms, running_ms, terminal_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 5, ?6, ?7, ?6, 1, ?8, ?8 + 100, ?8 + 200, ?8 + 60000)",
+            )
+            .unwrap()
+            .execute(params![
+                job.as_bytes(),
+                tenant.as_bytes(),
+                run.as_bytes(),
+                format!("test (shard {j})"),
+                if failed && j < 3 { 20 } else { 16 },
+                j,
+                repo.as_bytes(),
+                at
+            ])
+            .unwrap();
+            tx.prepare_cached(
+                "INSERT INTO attempts(id, tenant_id, job_id, fence, worker_id, lease_until_ms, cpu_millis,
+                    offered_ms, released_ms, repo_id) VALUES (?1, ?2, ?3, 1, ?4, 0, 2000, ?5 + 100, ?5 + 60000, ?6)",
+            )
+            .unwrap()
+            .execute(params![
+                attempt.as_bytes(),
+                tenant.as_bytes(),
+                job.as_bytes(),
+                worker.as_bytes(),
+                at,
+                repo.as_bytes()
+            ])
+            .unwrap();
+            if failed && j < 3 {
+                failures::record(&tx, tenant, run, attempt, &body).unwrap();
+            }
+        }
+    }
+    tx.commit().unwrap();
+    let now = UnixMillis(NOON + 10_000 * 10_000);
+    let measure = |name: &str, f: &dyn Fn() -> usize| {
+        let mut took: Vec<_> = (0..50)
+            .map(|_| {
+                let at = std::time::Instant::now();
+                std::hint::black_box(f());
+                at.elapsed()
+            })
+            .collect();
+        took.sort();
+        println!(
+            "{name}: p50 {:?}, p95 {:?}, {} rows",
+            took[25],
+            took[47],
+            f()
+        );
+    };
+    let c = &w.conn;
+    let page = |by| {
+        let filter = feed::Filter {
+            by,
+            ..feed::Filter::default()
+        };
+        feed::page(c, admin, &filter, None, 100).unwrap().runs
+    };
+    measure("100 runs", &|| page(None).len());
+    measure("100 runs of mine", &|| page(Some(feed::By::Mine)).len());
+    measure("100 runs with their jobs", &|| {
+        let runs = page(None);
+        runs.iter()
+            .map(|r| feed::shapes(c, r.tenant_id, r.id).unwrap().len())
+            .sum()
+    });
+    measure("100 runs with their failures", &|| {
+        let runs = page(None);
+        runs.iter()
+            .filter(|r| r.state != RunState::Terminal(Outcome::Passed))
+            .map(|r| failures::of_run(c, r.tenant_id, r.id).unwrap().len())
+            .sum()
+    });
+    measure("one run", &|| {
+        status::run(c, tenant, last).unwrap().jobs.len()
+    });
+    measure("version of a run", &|| {
+        status::run_version(c, tenant, last).unwrap().version as usize & 1
+    });
+    measure("12 repositories", &|| {
+        summary(c, admin, 12, now).unwrap().0.len()
+    });
+    measure("histogram of 24 h", &|| {
+        let since = UnixMillis(now.0 - DAY_MS);
+        histogram(c, admin, None, since, DAY_MS / 96, 96)
+            .unwrap()
+            .iter()
+            .map(Vec::len)
+            .sum()
+    });
+    for (name, span) in [("30 min", HOUR / 2), ("24 h", DAY_MS)] {
+        measure(&format!("a worker's {name}"), &|| {
+            let since = UnixMillis(now.0 - span);
+            views::worker_jobs(c, admin, workers[3], since, 500)
+                .unwrap()
+                .jobs
+                .len()
+        });
+    }
+    measure("one day of all repositories", &|| {
+        day_of_all(c, now.0.div_euclid(DAY_MS) - 1).unwrap().len()
+    });
+    let repo = repos[3];
+    let mut fixed = Vec::new();
+    for i in 0..50 {
+        let run = RunId::new();
+        let tx = w.conn.transaction().unwrap();
+        tx.execute(
+            "INSERT INTO runs(id, tenant_id, repo_id, source_sha, created_ms) VALUES (?1, ?2, ?3, 'a', ?4)",
+            params![run.as_bytes(), tenant.as_bytes(), repo.as_bytes(), now.0 + i],
+        )
+        .unwrap();
+        for j in 0..64 {
+            jobs::insert_job(
+                &tx,
+                tenant,
+                run,
+                JobId::new(),
+                &format!("test (shard {j})"),
+                5,
+                j,
+            )
+            .unwrap();
+        }
+        let at = std::time::Instant::now();
+        usual::fix(&tx, run, "push").unwrap();
+        fixed.push(at.elapsed());
+        tx.commit().unwrap();
+        assert_eq!(w.status(run).usual_ms, Some(60_000));
+    }
+    fixed.sort();
+    println!(
+        "usual times of a run of 64 jobs: p50 {:?}, p95 {:?}",
+        fixed[25], fixed[47]
+    );
+}

@@ -46,12 +46,12 @@ pub struct RunStatus {
     pub repo_name: String,
     pub sha: String,
     pub created: UnixMillis,
-    /// When the first job got a worker and when the last one ended, since the run was last put to work.
+    /// When the run was last put to work: its creation, or its rerun once it had finished. Its length counts from here.
+    pub queued: UnixMillis,
+    /// When the first job got a worker and when the last one ended, since then.
     pub started: Option<UnixMillis>,
     pub finished: Option<UnixMillis>,
-    /// When the run, finished before, was last put to work again.
-    pub rerun: Option<UnixMillis>,
-    /// How long the runs before this one took from their creation to their end: a median, or `None` with too few.
+    /// How long the comparable runs before this one took: a median, or `None` with too few.
     pub usual_ms: Option<i64>,
     pub cancel_requested: bool,
     pub state: RunState,
@@ -261,7 +261,7 @@ pub fn run(conn: &Connection, tenant: TenantId, run: RunId) -> Result<RunStatus>
         created: UnixMillis(created),
         started: times[0].map(UnixMillis),
         finished: times[1].map(UnixMillis),
-        rerun: times[2].map(UnixMillis),
+        queued: UnixMillis(times[2].unwrap_or(created)),
         usual_ms: times[3],
         cancel_requested: cancel != 0,
         state,

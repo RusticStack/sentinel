@@ -506,3 +506,6 @@ pub fn source_of(
         sha,
     })
 }
+
+#[cfg(test)]
+mod tests;

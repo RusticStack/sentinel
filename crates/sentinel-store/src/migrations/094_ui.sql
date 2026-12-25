@@ -12,7 +12,7 @@ ALTER TABLE runs ADD COLUMN usual_ms INTEGER CHECK(usual_ms IS NULL OR usual_ms 
 ALTER TABLE runs ADD COLUMN trigger TEXT;
 ALTER TABLE jobs ADD COLUMN usual_ms INTEGER CHECK(usual_ms IS NULL OR usual_ms >= 0);
 -- The runs a new one is compared with: passed at the first try, without being asked for fresh execution.
-CREATE INDEX runs_usual ON runs(tenant_id, repo_id, trigger, pipeline, finished_ms, created_ms)
+CREATE INDEX runs_usual ON runs(tenant_id, repo_id, trigger, pipeline, finished_ms)
     WHERE state = 16 AND rerun_ms IS NULL AND reuse_fresh = 0;
 
 DROP TRIGGER run_state_started;
