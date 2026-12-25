@@ -419,7 +419,7 @@ fn call_tool(
         }
     };
     let required = match name {
-        "get_logs" | "get_failure" | "get_analysis" => Scopes::LOGS_READ,
+        "get_logs" | "get_failure" => Scopes::LOGS_READ,
         "dispatch" | "rerun_job" | "cancel" => Scopes::RUNS_WRITE,
         "list_secret_metadata" | "get_secret_metadata" | "list_secret_bindings" => {
             Scopes::SECRETS_METADATA

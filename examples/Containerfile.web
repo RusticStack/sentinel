@@ -22,7 +22,6 @@ RUN npm install --global pnpm@${PNPM}
 WORKDIR /src
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
 COPY web/package.json web/package.json
-COPY ai/package.json ai/package.json
 RUN pnpm install --frozen-lockfile
 COPY web/tsconfig.json web/tsr.config.json web/vite.config.ts web/
 COPY web/src web/src

@@ -693,7 +693,7 @@ fn a_delivery_authentication_never_changes_after_it_is_recorded() {
     );
 }
 
-/// The AI evidence bundle's second pass (Y02) reads what an attempt was delivered, never what is
+/// The evidence bundle's second pass reads what an attempt was delivered, never what is
 /// current: a rotation or a revocation since cannot change the values a stored log may still hold.
 #[test]
 fn an_attempt_keeps_the_values_it_was_delivered_across_a_rotation_and_a_revocation() {

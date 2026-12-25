@@ -330,7 +330,6 @@ fn known_tool(name: &str) -> bool {
             | "read_artifact_file"
             | "get_artifact_link"
             | "list_flaky_tests"
-            | "get_analysis"
             | "suggest_workflow_change"
     )
 }
@@ -589,7 +588,10 @@ mod tests {
             &client,
         )
         .unwrap();
-        assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 21);
+        assert_eq!(
+            listed["result"]["tools"].as_array().unwrap().len(),
+            tool_definitions().len()
+        );
     }
 
     #[test]
@@ -742,7 +744,10 @@ mod tests {
         let tools: Value = serde_json::from_slice(lines[1]).unwrap();
         let resources: Value = serde_json::from_slice(lines[2]).unwrap();
         assert_eq!(initialize["result"]["protocolVersion"], PROTOCOL_VERSION);
-        assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 21);
+        assert_eq!(
+            tools["result"]["tools"].as_array().unwrap().len(),
+            tool_definitions().len()
+        );
         assert_eq!(
             resources["result"]["resources"].as_array().unwrap().len(),
             3

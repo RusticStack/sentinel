@@ -1,11 +1,8 @@
 use rusqlite::{Connection, params};
-use sentinel_core::{
-    GrantId, RepoId, RunId, TenantId, UnixMillis, UserId,
-    auth::{Permissions as P, Principal, Role},
-};
+use sentinel_core::{GrantId, RepoId, RunId, TenantId, UnixMillis, UserId};
 use sentinel_store::{
-    Durability, Error, Store, ai,
-    auth::{self, Authority, provisioning},
+    Durability, Error, Store,
+    auth::{Authority, provisioning},
     jobs, schema, upgrade, workers,
 };
 
@@ -272,71 +269,6 @@ fn a_grant_from_before_refresh_families_joins_one_when_it_rotates() {
     let later = UnixMillis(NOW.0 + 3 * DAY);
     oauth::purge_expired(&store, later, 100).unwrap();
     assert!(matches!(refresh(&held, later), Err(RefreshError::Replay)));
-}
-
-/// Part 22 Y01: the migration adds a policy nobody has set, so an upgraded deployment is
-/// exactly as off as a fresh one, and a tenant administrator cannot switch it on by themselves.
-#[test]
-fn an_upgraded_deployment_has_ai_off_and_no_tenant_opted_in() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("metadata.sqlite");
-    let mut conn = database_at(&path, schema::LATEST - 1);
-    let (tenant, admin) = (TenantId::new(), UserId::new());
-    let tx = conn.transaction().unwrap();
-    jobs::insert_tenant(&tx, tenant, "acme", NOW).unwrap();
-    provisioning::insert_human(&tx, admin, "Ada", true, NOW).unwrap();
-    auth::set_membership(
-        &tx,
-        Principal::new(admin, P::ALL, None, None),
-        tenant,
-        admin,
-        Role::TenantAdmin,
-    )
-    .unwrap();
-    tx.commit().unwrap();
-    drop(conn);
-
-    let (store, _) = upgrade::open_upgrading(&path, Durability::Full).unwrap();
-    assert_eq!(
-        store.read(ai::deployment).unwrap(),
-        ai::Deployment::default(),
-        "an upgrade allowed AI"
-    );
-    let rows: i64 = store
-        .read(|c| Ok(c.query_row("SELECT COUNT(*) FROM tenant_ai", [], |r| r.get(0))?))
-        .unwrap();
-    assert_eq!(rows, 0, "the upgrade opted a tenant in");
-    assert_eq!(store.read(|c| ai::tenant(c, tenant)).unwrap(), None);
-    for provider in ai::Provider::ALL {
-        assert_eq!(
-            store.read(|c| ai::admit(c, tenant, provider)).unwrap(),
-            None,
-            "{}",
-            provider.as_str()
-        );
-    }
-    let authority = Authority::Credential {
-        principal: Principal::new(admin, P::REPOSITORY.union(P::TENANT_ADMIN), None, None),
-        stepped_up: true,
-    };
-    let refused = store.writer().write(move |tx| {
-        ai::set_tenant(
-            tx,
-            authority,
-            tenant,
-            ai::Tenant {
-                enabled: true,
-                data_policy: ai::DataPolicy::ProviderTerms,
-                budgets: sentinel_store::ai::Budgets::default(),
-                auto_analysis: false,
-            },
-            NOW,
-        )
-    });
-    assert!(
-        matches!(refused, Err(Error::Forbidden)),
-        "a tenant enabled AI on a deployment that never allowed it: {refused:?}"
-    );
 }
 
 #[test]

@@ -463,23 +463,20 @@ fn log_targets_are_the_newest_attempt_of_each_job_in_pipeline_order() {
             ("c", vec![None]),
         ],
     );
-    let all = f
-        .store
-        .read(|c| history::log_targets(c, f.tenant, run, None))
-        .unwrap();
+    let targets = || {
+        let mut runs = f
+            .store
+            .read(|c| history::log_targets_for_runs(c, f.tenant, &[run]))
+            .unwrap();
+        assert_eq!(runs.len(), 1);
+        runs.remove(0)
+    };
+    let all = targets();
     assert_eq!(
         all.iter()
             .map(|t| (t.name.as_str(), t.attempt))
             .collect::<Vec<_>>(),
         [("a", ids[0][1]), ("b", ids[1][0]), ("c", ids[2][0])]
-    );
-    let after = f
-        .store
-        .read(|c| history::log_targets(c, f.tenant, run, Some(all[0].spec_index)))
-        .unwrap();
-    assert_eq!(
-        after.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(),
-        ["b", "c"]
     );
     // A continuation may name an attempt that is no longer the newest of its job.
     let older = f
@@ -500,12 +497,8 @@ fn log_targets_are_the_newest_attempt_of_each_job_in_pipeline_order() {
             Ok(())
         })
         .unwrap();
-    let expired = f
-        .store
-        .read(|c| history::log_targets(c, f.tenant, run, Some(0)))
-        .unwrap();
-    assert_eq!(expired[0].expired_ms, Some(NOW.0));
-    assert_eq!(expired[1].expired_ms, None);
+    let expired: Vec<_> = targets().iter().map(|t| t.expired_ms).collect();
+    assert_eq!(expired, [None, Some(NOW.0), None]);
 }
 
 #[test]
@@ -541,7 +534,6 @@ fn the_history_queries_are_keyed_searches_without_a_sort_or_a_scan() {
         ("job durations", history::JOB_DURATIONS_SQL),
         ("compare side", history::SIDE_SQL),
         ("search runs", history::SEARCH_RUNS_SQL),
-        ("log targets", history::TARGETS_SQL),
         ("log target", history::TARGET_SQL),
     ];
     for (what, sql) in statements {

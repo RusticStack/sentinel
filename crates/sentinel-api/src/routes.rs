@@ -41,8 +41,8 @@ use crate::{
 
 pub(crate) mod account;
 mod admin;
-mod ai;
 mod email;
+mod evidence;
 mod failure;
 mod history;
 mod setup;
@@ -50,6 +50,7 @@ mod views;
 mod worker_enrollment;
 
 pub(crate) use admin::prove;
+use evidence::attempt_evidence;
 use failure::attempt_failure;
 
 pub(crate) enum Reply {
@@ -414,9 +415,6 @@ pub(crate) fn route(
     if let Some(reply) = admin::route(state, request, method, &parts, query) {
         return reply;
     }
-    if let Some(reply) = ai::route(state, request, method, &parts, query) {
-        return reply;
-    }
     if let Some(reply) = worker_enrollment::route(state, request, method, &parts, query) {
         return reply;
     }
@@ -714,6 +712,9 @@ pub(crate) fn route(
         }
         ("GET", ["api", "v1", "attempts", attempt, "summary"]) => {
             attempt_summary(state, request, attempt)
+        }
+        ("GET", ["api", "v1", "attempts", attempt, "evidence"]) => {
+            attempt_evidence(state, request, attempt, query)
         }
         ("GET", ["api", "v1", "attempts", attempt, "failure"]) => {
             attempt_failure(state, request, attempt, query)

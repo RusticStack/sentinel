@@ -374,11 +374,6 @@ pub struct LogTarget {
     pub expired_ms: Option<i64>,
 }
 
-pub const TARGETS_SQL: &str = "SELECT j.id, j.name, j.spec_index, a.id, a.log_expired_ms
-    FROM jobs j JOIN attempts a ON a.id = (SELECT a2.id FROM attempts a2
-        WHERE a2.job_id = j.id ORDER BY a2.fence DESC LIMIT 1)
-    WHERE j.run_id = ?1 AND j.tenant_id = ?2 AND j.spec_index > ?3 ORDER BY j.spec_index";
-
 pub const TARGET_SQL: &str = "SELECT j.id, j.name, j.spec_index, a.id, a.log_expired_ms
     FROM attempts a JOIN jobs j ON j.id = a.job_id
     WHERE a.id = ?1 AND j.run_id = ?2 AND a.tenant_id = ?3";
@@ -393,28 +388,8 @@ fn target(r: &rusqlite::Row<'_>) -> Result<LogTarget> {
     })
 }
 
-/// The newest attempt of each job of `run`, in pipeline order, with the jobs up to and including `after` left out.
-pub fn log_targets(
-    conn: &Connection,
-    tenant: TenantId,
-    run: RunId,
-    after: Option<i64>,
-) -> Result<Vec<LogTarget>> {
-    let mut stmt = conn.prepare_cached(TARGETS_SQL)?;
-    let mut rows = stmt.query(params![
-        run.as_bytes(),
-        tenant.as_bytes(),
-        after.unwrap_or(-1)
-    ])?;
-    let mut out = Vec::new();
-    while let Some(row) = rows.next()? {
-        out.push(target(row)?);
-    }
-    Ok(out)
-}
-
-/// The newest attempt of each job of each run in `runs`, aligned with that input order. One query walks the bounded
-/// window; the per-run shape it returns is the same as `log_targets`.
+/// The newest attempt of each job of each run in `runs`, each run's in pipeline order, aligned with that input
+/// order. One query walks the bounded window.
 pub fn log_targets_for_runs(
     conn: &Connection,
     tenant: TenantId,
