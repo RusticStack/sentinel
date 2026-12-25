@@ -367,7 +367,8 @@ jobs:
     resources: {{ cpu: 1, memory: 128MiB }}
     steps:
       - id: fill
-        run: 'dd if=/dev/zero of=/dev/null bs=300M count=1'
+        # Grows as it writes: a small guest refuses one allocation past its memory outright, and kills nothing.
+        run: 'head -c 1000000000 /dev/zero | tail > /dev/null'
   fat:
     image: {IMAGE}@{DIGEST}
     resources: {{ cpu: 1, memory: 512MiB, disk: 1GiB }}
