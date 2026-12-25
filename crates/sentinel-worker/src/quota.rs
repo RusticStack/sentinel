@@ -505,8 +505,8 @@ fn namespace_usage(
 }
 
 /// The bytes `roots` occupy together, stopping once the total passes `limit` or a tree is too deep to follow. A
-/// root that cannot be opened is not over its limit: the steps are ending or it is already gone. Directories the
-/// walk was refused are counted afterwards by `count_refused` in one call, under a time budget of its own, and only
+/// root that is gone is not over its limit: the steps are ending. Directories the walk was refused, a root among
+/// them, are counted afterwards by `count_refused` in one call, under a time budget of its own, and only
 /// when the readable part has not already passed the limit; when that count fails the sample says its figures
 /// are a lower bound.
 fn measure_all(
@@ -523,17 +523,25 @@ fn measure_all(
         timed_out: false,
     };
     for root in roots {
-        if let Ok(usage) = measure_into(
+        match measure_into(
             root,
             limit.saturating_sub(sample.bytes),
             WALK_BUDGET,
             abort,
             &mut refused,
         ) {
-            sample.bytes = sample.bytes.saturating_add(usage.bytes);
-            sample.too_deep |= usage.too_deep;
-            sample.unreadable |= usage.unreadable;
-            sample.timed_out |= usage.timed_out;
+            Ok(usage) => {
+                sample.bytes = sample.bytes.saturating_add(usage.bytes);
+                sample.too_deep |= usage.too_deep;
+                sample.unreadable |= usage.unreadable;
+                sample.timed_out |= usage.timed_out;
+            }
+            // A container's writable layer lies in a directory of a subordinate id.
+            Err(error) if is_denied(&error) => refused.push(Foreign {
+                path: root.clone(),
+                charged: 0,
+            }),
+            Err(_) => {}
         }
         if sample.bytes > limit || sample.too_deep {
             return sample;
