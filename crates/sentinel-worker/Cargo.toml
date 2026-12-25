@@ -16,7 +16,6 @@ sentinel-git = { path = "../sentinel-git" }
 sentinel-link = { path = "../sentinel-link" }
 sentinel-pipeline = { path = "../sentinel-pipeline" }
 sentinel-protocol = { path = "../sentinel-protocol", features = ["archive"] }
-sentinel-registry = { path = "../sentinel-registry" }
 serde_json = "1.0"
 blake3 = "1.8"
 

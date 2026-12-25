@@ -31,7 +31,7 @@ The pipeline file of a pull-request run is read at the tested merge, so the auth
 B leaves two smaller choices, with defaults taken here:
 
 1. **A fork run whose job declares `secrets`, `secret_files` or `registry_auth`:** the job fails with a named reason (`fork_pr_secrets`), as a manual run's does (`manual_run_secrets`). The alternative, running it with the secret absent, hides the difference from the contributor and the maintainer.
-2. **Egress:** off, as M09 states. A fork job then builds only from its image and the fork cache scope. A tenant that needs downloads would get them from the worker's read-only pull-through cache ([backlog](backlog.md), AR07), not from open egress, and that is a separate decision.
+2. **Egress:** off, as M09 states. A fork job then builds only from its image and the fork cache scope. Downloads for such jobs are a separate decision.
 
 The same-repository rule is not part of X5 and is unchanged: anyone who can push a branch to the repository can already open a pull request whose run receives bound secrets.
 
