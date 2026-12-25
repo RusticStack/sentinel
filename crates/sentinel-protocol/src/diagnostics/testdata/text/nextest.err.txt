@@ -1,0 +1,129 @@
+   Compiling claims v0.1.0 (/workspace)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.08s
+────────────
+ Nextest run ID dd33127c-6b41-4086-bd8c-75c6a8582de6 with nextest profile: default
+    Starting 8 tests across 2 binaries
+        PASS [   0.003s] (1/8) claims tests::panics_as_it_should
+        FAIL [   0.003s] (2/8) claims tests::unwraps
+  stdout ───
+
+    running 1 test
+    test tests::unwraps ... FAILED
+
+    failures:
+
+    failures:
+        tests::unwraps
+
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 6 filtered out; finished in 0.00s
+
+  stderr ───
+
+    thread 'tests::unwraps' (3175976) panicked at src/lib.rs:27:11:
+    called `Result::unwrap()` on an `Err` value: "no lease"
+    note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+        PASS [   0.003s] (3/8) claims tests::retry_after_failed_claim_works
+        FAIL [   0.003s] (4/8) claims tests::never_panics
+  stdout ───
+
+    running 1 test
+    test tests::never_panics - should panic ... FAILED
+
+    failures:
+
+    ---- tests::never_panics stdout ----
+    note: test did not panic as expected at src/lib.rs:38:8
+
+    failures:
+        tests::never_panics
+
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 6 filtered out; finished in 0.00s
+
+
+        FAIL [   0.003s] (5/8) claims tests::returns_an_error
+  stdout ───
+
+    running 1 test
+    test tests::returns_an_error ... FAILED
+
+    failures:
+
+    failures:
+        tests::returns_an_error
+
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 6 filtered out; finished in 0.00s
+
+  stderr ───
+    Error: "the lease is gone"
+
+        FAIL [   0.003s] (6/8) claims tests::claims_once
+  stdout ───
+
+    running 1 test
+    test tests::claims_once ... FAILED
+
+    failures:
+
+    failures:
+        tests::claims_once
+
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 6 filtered out; finished in 0.00s
+
+  stderr ───
+
+    thread 'tests::claims_once' (3175982) panicked at src/lib.rs:16:9:
+    assertion `left == right` failed: claimed twice
+      left: 2
+     right: 1
+    note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+        FAIL [   0.004s] (7/8) claims tests::names_differ
+  stdout ───
+
+    running 1 test
+    test tests::names_differ ... FAILED
+
+    failures:
+
+    failures:
+        tests::names_differ
+
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 6 filtered out; finished in 0.00s
+
+  stderr ───
+
+    thread 'tests::names_differ' (3175981) panicked at src/lib.rs:21:9:
+    assertion `left == right` failed
+      left: "alpha\nbeta"
+     right: "alpha\ngamma"
+    note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+        FAIL [   0.004s] (8/8) claims::flow a_condition_holds
+  stdout ───
+
+    running 1 test
+    test a_condition_holds ... FAILED
+
+    failures:
+
+    failures:
+        a_condition_holds
+
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+  stderr ───
+
+    thread 'a_condition_holds' (3175983) panicked at tests/flow.rs:4:5:
+    assertion failed: left < 2
+    note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+────────────
+     Summary [   0.004s] 8 tests run: 2 passed, 6 failed, 0 skipped
+        FAIL [   0.003s] (2/8) claims tests::unwraps
+        FAIL [   0.003s] (4/8) claims tests::never_panics
+        FAIL [   0.003s] (5/8) claims tests::returns_an_error
+        FAIL [   0.003s] (6/8) claims tests::claims_once
+        FAIL [   0.004s] (7/8) claims tests::names_differ
+        FAIL [   0.004s] (8/8) claims::flow a_condition_holds
+error: test run failed

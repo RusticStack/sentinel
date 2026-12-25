@@ -359,6 +359,10 @@ fn diagnostic_json(id: usize, diagnostic: Diagnostic, scrub: &mut Scrub) -> Valu
             "package": test.package.as_deref().map(|package| scrub.text(package)),
             "class_name": test.class_name.as_deref().map(|name| scrub.text(name)),
         })),
+        "values": diagnostic.values.iter().map(|value| json!({
+            "label": scrub.text(&value.label),
+            "value": scrub.text(&value.value),
+        })).collect::<Vec<_>>(),
         "evidence": diagnostic.evidence.iter().map(|reference| json!({
             "sequence": reference.start.sequence,
             "offset": reference.start.payload_offset,

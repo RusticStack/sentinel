@@ -1,0 +1,49 @@
+============================= test session starts ==============================
+platform linux -- Python 3.12.3, pytest-9.2.0, pluggy-1.7.0
+rootdir: /workspace
+collected 2 items
+
+tests/test_more.py FF                                                    [100%]
+
+=================================== FAILURES ===================================
+____________________________ TestLease.test_chained ____________________________
+
+self = <test_more.TestLease object at 0x7437810450d0>
+
+    def test_chained(self):
+        try:
+>           {}["lease"]
+E           KeyError: 'lease'
+
+tests/test_more.py:4: KeyError
+
+During handling of the above exception, another exception occurred:
+
+self = <test_more.TestLease object at 0x7437810450d0>
+
+    def test_chained(self):
+        try:
+            {}["lease"]
+        except KeyError:
+>           raise ValueError("no such lease")
+E           ValueError: no such lease
+
+tests/test_more.py:6: ValueError
+____________________________ TestLease.test_prints _____________________________
+
+self = <test_more.TestLease object at 0x743780e851c0>
+
+    def test_prints(self):
+        print("E   assert 1 == 2")
+        print("src/other.py:9: AssertionError")
+>       assert "a" in "bcd"
+E       AssertionError: assert 'a' in 'bcd'
+
+tests/test_more.py:11: AssertionError
+----------------------------- Captured stdout call -----------------------------
+E   assert 1 == 2
+src/other.py:9: AssertionError
+=========================== short test summary info ============================
+FAILED tests/test_more.py::TestLease::test_chained - ValueError: no such lease
+FAILED tests/test_more.py::TestLease::test_prints - AssertionError: assert 'a' in 'bcd'
+============================== 2 failed in 0.01s ===============================

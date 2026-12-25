@@ -210,6 +210,19 @@ Format detection probes lines of at most 64 KiB into a borrowed shape that
 ignores other fields, so no value tree is built. Parser output is never an
 attempt transition.
 
+### Plain text
+
+A step that failed and printed neither JSON format is read as text (`plain_text`): cargo, rustc and Rust panics (also
+under cargo-nextest), `go test`, `go build` and `go vet` with testify's assertions, pytest in every `--tb` style, vitest,
+jest, tsc, ESLint's default format, and compilers that write `path:line:column: error:` (GCC, Clang, javac, mypy) with
+the linker they call. Colours are removed and a line may be split over frames. The compared values an assertion prints
+are kept as `values` under the tool's own labels: at most 8 of at most 512 bytes.
+
+A line counts only inside the frame its tool puts around it, so a program that prints "error" gives no diagnostic, and a
+panic that a passing test expected is not reported. Two limits follow from what the tools print: `go test` without `-v`
+does not tell its own `--- FAIL` line from one a passing test printed, and Go names a file without its directory. At most
+100 failures per tool are kept, lines over 8 KiB are skipped, and the text of a passing step is never read.
+
 Redaction happens on the worker before a byte is stored; parsing decodes
 JSON escapes afterwards. The worker therefore also registers the JSON-escaped
 forms of every secret and each line of a multi-line secret ([secrets](secrets.md)),

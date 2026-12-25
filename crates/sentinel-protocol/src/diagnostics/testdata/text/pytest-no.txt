@@ -1,0 +1,5 @@
+FF                                                                       [100%]
+=========================== short test summary info ============================
+FAILED tests/test_more.py::TestLease::test_chained - ValueError: no such lease
+FAILED tests/test_more.py::TestLease::test_prints - AssertionError: assert 'a' in 'bcd'
+2 failed in 0.00s

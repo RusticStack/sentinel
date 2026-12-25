@@ -8,7 +8,7 @@ Sentinel is a self-hosted CI engine in Rust. Its selling point is speed on machi
 
 1. **Never report green for something that was not green.** Correctness, durability and tenant isolation are not traded for anything.
 2. **Speed is the product.** Dispatch, the worker link, logs, caches and the store are hot paths: no allocation, copy, syscall, lock or round trip the work does not need. Back a performance claim with a measurement (`bench/`, `docs/performance.md`), and call anything unmeasured unmeasured.
-3. **Light and clean.** Little memory, no work at rest, few dependencies, one implementation per concept. Replace a dependency when another is faster, safer, lighter or has a clearly better API.
+3. **Light and clean.** Little memory, no work at rest, few dependencies, one implementation per concept. The toolchain and every dependency stay on their newest release, major versions included, and the code uses what those releases add (`crates/CLAUDE.md`). Replace a dependency when another is faster, safer, lighter or has a clearly better API.
 
 There is no release yet, so nothing stored or sent needs compatibility: change the format itself and drop the old one, even where a comment or a doc still says to keep it.
 

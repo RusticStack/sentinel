@@ -16,6 +16,7 @@ crc32fast.workspace = true
 form_urlencoded.workspace = true
 sentinel-auth = { path = "../sentinel-auth" }
 sentinel-core = { path = "../sentinel-core" }
+sentinel-git = { path = "../sentinel-git" }
 sentinel-github = { path = "../sentinel-github" }
 sentinel-intake = { path = "../sentinel-intake" }
 sentinel-link = { path = "../sentinel-link", features = ["controller"] }
