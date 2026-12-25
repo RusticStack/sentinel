@@ -54,7 +54,7 @@ mod worker_enrollment;
 pub(crate) use admin::prove;
 use evidence::attempt_evidence;
 use failure::attempt_failure;
-pub(crate) use views::decoded;
+use views::decoded;
 
 pub(crate) enum Reply {
     Json(u16, Value, Vec<Header>),
@@ -643,7 +643,7 @@ pub(crate) fn route(
             overview::log_outline(state, request, attempt, query)
         }
         ("GET", ["api", "v1", "attempts", attempt, "source"]) => {
-            crate::excerpt::read(state, request, attempt, query)
+            crate::excerpt::read(state, request, attempt)
         }
         ("GET", ["api", "v1", "runs", run, "wait"]) => run_wait(state, request, run, query),
         ("GET", ["api", "v1", "runs", run, "events"]) => run_events(state, request, run, query),

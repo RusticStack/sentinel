@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 use super::{Route, err, id, identify, ok, overview::Include, query_param, store_error};
 use crate::{State, auth};
 
-pub(crate) fn decoded(
+pub(super) fn decoded(
     query: &str,
     name: &str,
 ) -> Result<Option<String>, sentinel_protocol::error::ApiError> {

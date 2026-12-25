@@ -1,5 +1,6 @@
-//! A few lines of a repository's file at the commit an attempt ran. The text is the repository's: it is cut to size and
-//! handed on, never run, and only to a reader of that repository, who is judged again on every request.
+//! The lines of the repository around the place an attempt's failure names, at the commit it ran. Nobody chooses the
+//! place: reading a log is not permission to read every file. The text is the repository's: it is cut to size and handed
+//! on, never run, and only to a reader of that repository, who is judged again on every request.
 
 use std::{
     collections::VecDeque,
@@ -14,12 +15,13 @@ use sentinel_protocol::{
     error::{ApiError, ErrorCode},
 };
 use sentinel_store::overview;
+use serde::Deserialize;
 use serde_json::json;
 
 use crate::{
     Outbound, Sources, State, auth,
     http::Request,
-    routes::{Route, decoded, err, id, identify, ok, store_error},
+    routes::{Route, err, id, identify, ok, store_error},
 };
 
 const MAX_FILE_BYTES: usize = 256 << 10;
@@ -27,8 +29,8 @@ const MAX_CACHED_BYTES: usize = 8 << 20;
 const MAX_CACHED_FILES: usize = 256;
 const FETCH_BUDGET: Duration = Duration::from_secs(5);
 const MAX_PATH_BYTES: usize = 1024;
+/// Lines on either side of the one the failure names.
 const AROUND: usize = 5;
-const MAX_AROUND: usize = 20;
 const MAX_LINE_CHARS: usize = 512;
 
 /// One file of one repository at one commit. The tenant is part of it, so no organization is ever answered from what
@@ -90,41 +92,31 @@ fn conflict(reason: &'static str, message: &'static str) -> ApiError {
 }
 
 fn missing() -> ApiError {
-    err(ErrorCode::NotFound, "the commit has no such file or line")
+    err(
+        ErrorCode::NotFound,
+        "the attempt's failure names no file and line of its commit",
+    )
 }
 
-fn count(query: &str, name: &str) -> Result<Option<usize>, ApiError> {
-    decoded(query, name)?
-        .map(|text| {
-            text.parse()
-                .map_err(|_| err(ErrorCode::InvalidRequest, format!("malformed {name}")))
-        })
-        .transpose()
+/// The place a stored failure names.
+#[derive(Deserialize)]
+struct Place {
+    path: Option<String>,
+    line: Option<usize>,
 }
 
-/// `GET /api/v1/attempts/{id}/source?path=&line=&around=`
-pub(crate) fn read(state: &State, request: &Request, attempt: &str, query: &str) -> Route {
+/// What a failure says came from a log, so a job can make it name anything.
+fn place(failure: Option<&str>) -> Option<(String, usize)> {
+    let place: Place = serde_json::from_str(failure?).ok()?;
+    let line = place.line.filter(|line| *line > 0)?;
+    Some((place.path.filter(|path| plain_path(path))?, line))
+}
+
+/// `GET /api/v1/attempts/{id}/source`
+pub(crate) fn read(state: &State, request: &Request, attempt: &str) -> Route {
     let who = identify(state, request, false)?;
     auth::require_scope(&who, Scopes::LOGS_READ)?;
     let attempt: AttemptId = id(attempt, "attempt")?;
-    let path = decoded(query, "path")?
-        .filter(|path| plain_path(path))
-        .ok_or_else(|| {
-            err(
-                ErrorCode::InvalidRequest,
-                "path must be a file's path in the repository",
-            )
-        })?;
-    let line = count(query, "line")?
-        .filter(|line| *line > 0)
-        .ok_or_else(|| err(ErrorCode::InvalidRequest, "line must be a number from 1"))?;
-    let around = count(query, "around")?.unwrap_or(AROUND);
-    if around > MAX_AROUND {
-        return Err(err(
-            ErrorCode::InvalidRequest,
-            format!("around must be 0..={MAX_AROUND}"),
-        ));
-    }
     let allowed = || {
         state
             .store
@@ -132,6 +124,7 @@ pub(crate) fn read(state: &State, request: &Request, attempt: &str, query: &str)
             .map_err(store_error)
     };
     let of = allowed()?;
+    let (path, line) = place(of.failure.as_deref()).ok_or_else(missing)?;
     let none = || conflict("no_source", "this repository's source cannot be read");
     let resolver = &state.excerpts.sources.as_ref().ok_or_else(none)?.0;
     let binding = resolver
@@ -193,11 +186,11 @@ pub(crate) fn read(state: &State, request: &Request, attempt: &str, query: &str)
     if line > total {
         return Err(missing());
     }
-    let first = line.saturating_sub(around).max(1);
+    let first = line.saturating_sub(AROUND).max(1);
     let lines: Vec<String> = text
         .lines()
         .skip(first - 1)
-        .take(line + around + 1 - first)
+        .take(line + AROUND + 1 - first)
         .map(|line| display_text(line).chars().take(MAX_LINE_CHARS).collect())
         .collect();
     ok(json!({
@@ -260,7 +253,22 @@ mod tests {
     }
 
     #[test]
-    fn only_a_plain_path_inside_the_repository_is_asked_for() {
+    fn only_a_recorded_place_inside_the_repository_is_asked_for() {
+        let of = |body| place(Some(body));
+        assert_eq!(
+            of(r#"{"path":"src/a.rs","line":3,"kind":"message"}"#),
+            Some(("src/a.rs".into(), 3))
+        );
+        for body in [
+            "{}",
+            r#"{"path":"src/a.rs","line":null}"#,
+            r#"{"path":null,"line":3}"#,
+            r#"{"path":"src/a.rs","line":0}"#,
+            r#"{"path":"../a.rs","line":3}"#,
+        ] {
+            assert_eq!(of(body), None, "{body}");
+        }
+        assert_eq!(place(None), None);
         assert!(plain_path("src/a b.rs") && plain_path(".github/x.yml"));
         for path in [
             "",

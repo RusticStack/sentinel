@@ -479,9 +479,11 @@ pub struct SourceOf {
     pub repo: RepoId,
     pub run: RunId,
     pub sha: String,
+    /// The attempt's stored failure (see [`crate::failures`]).
+    pub failure: Option<String>,
 }
 
-/// The commit an attempt ran, for a reader of its repository.
+/// The commit an attempt ran and why it failed, for a reader of its repository.
 pub fn source_of(
     conn: &Connection,
     principal: Principal,
@@ -491,9 +493,16 @@ pub fn source_of(
     let run = crate::lookup::job_run(conn, job)?;
     let repo = crate::lookup::run_repo(conn, run)?;
     let tenant = crate::auth::require_repo(conn, principal, repo, Permissions::READ)?;
-    let sha = conn
-        .prepare_cached("SELECT source_sha FROM runs WHERE id = ?1 AND tenant_id = ?2")?
-        .query_row(params![run.as_bytes(), tenant.as_bytes()], |r| r.get(0))
+    let (sha, failure) = conn
+        .prepare_cached(
+            "SELECT r.source_sha, f.body FROM runs r
+             LEFT JOIN attempt_failures f ON f.run_id = r.id AND f.attempt_id = ?3
+             WHERE r.id = ?1 AND r.tenant_id = ?2",
+        )?
+        .query_row(
+            params![run.as_bytes(), tenant.as_bytes(), attempt.as_bytes()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
         .optional()?
         .ok_or(Error::NotFound)?;
     Ok(SourceOf {
@@ -501,6 +510,7 @@ pub fn source_of(
         repo,
         run,
         sha,
+        failure,
     })
 }
 

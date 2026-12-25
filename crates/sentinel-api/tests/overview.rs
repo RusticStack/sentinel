@@ -564,12 +564,8 @@ fn a_failure_is_log_text_and_only_for_who_reads_logs() {
 }
 
 #[test]
-fn an_excerpt_is_read_once_and_only_for_a_reader_of_the_repository() {
+fn an_excerpt_shows_the_place_of_the_failure_and_only_to_a_reader_of_the_repository() {
     let w = World::new();
-    let attempt = w.failed(
-        &[(Stream::Stdout, CARGO.as_bytes())],
-        StepOutcome::Failed { code: 101 },
-    );
     let text: String = (1..=60)
         .map(|n| match n {
             42 => "    let \x1b[31mclaimed = \"é\";\n".to_owned(),
@@ -579,87 +575,85 @@ fn an_excerpt_is_read_once_and_only_for_a_reader_of_the_repository() {
         .collect();
     for (path, bytes) in [
         ("src/retry.rs", text.into_bytes()),
+        ("src/secret.rs", b"not named by any failure\n".to_vec()),
         ("logo.png", b"\x89PNG\0\0".to_vec()),
         ("big.txt", vec![b'x'; (256 << 10) + 1]),
     ] {
         w.forge.files.lock().unwrap().insert(path.into(), bytes);
     }
     let asked = || w.forge.asked.lock().unwrap().len();
-    let path = |query: &str| format!("/attempts/{}/source?{query}", attempt.id);
+    // A job whose log names this place as a compiler would.
+    let failing = |log: &str| {
+        let attempt = w.failed(
+            &[(Stream::Stderr, log.as_bytes())],
+            StepOutcome::Failed { code: 1 },
+        );
+        w.explained(attempt.run);
+        format!("/attempts/{}/source", attempt.id)
+    };
+    let cargo = w.failed(
+        &[(Stream::Stdout, CARGO.as_bytes())],
+        StepOutcome::Failed { code: 101 },
+    );
+    w.explained(cargo.run);
+    let path = format!("/attempts/{}/source", cargo.id);
 
-    // Refused before anything is fetched, whether the attempt exists or not.
-    let query = "path=src/retry.rs&line=42";
-    for (auth, attempt) in [
-        (w.outsider(), attempt.id),
-        (w.f.auth.clone(), AttemptId::new()),
-    ] {
-        let (status, body) = w.get(&auth, &format!("/attempts/{attempt}/source?{query}"));
+    // Refused before anything is fetched.
+    let unknown = format!("/attempts/{}/source", AttemptId::new());
+    for (auth, path) in [(&w.outsider(), &path), (&w.f.auth, &unknown)] {
+        let (status, body) = w.get(auth, path);
         assert_eq!((status, &body["code"]), (404, &json!("not_found")));
     }
-    let narrow = w.oauth(Scopes::RUNS_READ);
-    assert_eq!(w.get(&narrow, &path(query)).0, 403);
-    for bad in [
-        "line=4",
-        "path=src/retry.rs",
-        "path=src/retry.rs&line=0",
-        "path=../secrets&line=1",
-        "path=/etc/passwd&line=1",
-        "path=src/retry.rs&line=4&around=21",
+    assert_eq!(w.get(&w.oauth(Scopes::RUNS_READ), &path).0, 403);
+    for log in [
+        "nothing recognised\n",
+        "/etc/passwd:1:1: error: outside the workspace\n",
+        "../../secret:1:1: error: above it\n",
+        "error TS18003: no place is given.\n",
     ] {
-        assert_eq!(w.get(&w.f.auth, &path(bad)).0, 400, "{bad}");
+        assert_eq!(w.get(&w.f.auth, &failing(log)).0, 404, "{log}");
     }
     assert_eq!(asked(), 0);
 
-    let excerpt = w.read(&path("path=src%2Fretry.rs&line=42&around=2"));
+    let excerpt = w.read(&path);
     assert_eq!(excerpt["sha"], SHA);
     assert_eq!(
-        (&excerpt["first_line"], &excerpt["total_lines"]),
-        (&json!(40), &json!(60))
+        [&excerpt["path"], &excerpt["line"]],
+        [&json!("src/retry.rs"), &json!(42)]
+    );
+    assert_eq!(
+        [&excerpt["first_line"], &excerpt["total_lines"]],
+        [&json!(37), &json!(60)]
     );
     let lines = excerpt["lines"].as_array().unwrap();
-    assert_eq!(lines.len(), 5);
-    assert_eq!(lines[0], "line 40");
-    assert_eq!(lines[2], "    let \u{fffd}[31mclaimed = \"é\";");
-    assert_eq!(lines[3].as_str().unwrap().len(), 512);
-    assert_eq!(asked(), 1);
-    let start = w.read(&path("path=src/retry.rs&line=1"));
-    assert_eq!(
-        (
-            &start["first_line"],
-            start["lines"].as_array().unwrap().len()
-        ),
-        (&json!(1), 6)
-    );
-    assert_eq!(w.get(&w.f.auth, &path("path=src/retry.rs&line=61")).0, 404);
-    assert_eq!(asked(), 1, "kept in memory");
+    assert_eq!(lines.len(), 11);
+    assert_eq!(lines[0], "line 37");
+    assert_eq!(lines[5], "    let \u{fffd}[31mclaimed = \"é\";");
+    assert_eq!(lines[6].as_str().unwrap().len(), 512);
+    // The reader cannot choose another place.
+    let chosen = format!("{path}?path=src/secret.rs&line=1&around=60");
+    assert_eq!(w.read(&chosen), excerpt);
+    let top = w.read(&failing("src/retry.rs:1:1: error: at the top\n"));
+    assert_eq!(top["first_line"], 1);
+    assert_eq!(top["lines"].as_array().unwrap().len(), 6);
+    let past = failing("src/retry.rs:61:1: error: after the end\n");
+    assert_eq!(w.get(&w.f.auth, &past).0, 404);
+    assert_eq!(*w.forge.asked.lock().unwrap(), ["src/retry.rs"], "kept");
     // What is kept is not handed to somebody who may not read it.
-    assert_eq!(w.get(&w.outsider(), &path(query)).0, 404);
+    assert_eq!(w.get(&w.outsider(), &path).0, 404);
 
-    for (query, status, reason) in [
-        ("path=logo.png&line=1", 409, "binary"),
-        ("path=big.txt&line=1", 409, "too_large"),
-    ] {
-        let (got, body) = w.get(&w.f.auth, &path(query));
-        assert_eq!((got, &body["details"]["reason"]), (status, &json!(reason)));
+    for (file, reason) in [("logo.png", "binary"), ("big.txt", "too_large")] {
+        let path = failing(&format!("{file}:1:1: error: x\n"));
+        let (status, body) = w.get(&w.f.auth, &path);
+        assert_eq!((status, &body["details"]["reason"]), (409, &json!(reason)));
     }
+    let absent = failing("none.rs:1:1: error: x\n");
     for _ in 0..2 {
-        assert_eq!(w.get(&w.f.auth, &path("path=none.rs&line=1")).0, 404);
+        assert_eq!(w.get(&w.f.auth, &absent).0, 404);
     }
-    let (status, body) = w.get(&w.f.auth, &path("path=gone&line=1"));
+    let (status, body) = w.get(&w.f.auth, &failing("gone:1:1: error: x\n"));
     assert_eq!((status, &body["code"]), (502, &json!("upstream_failed")));
     assert_eq!(asked(), 5, "a file that is not there is asked for once");
-
-    // A repository without a source.
-    let (run, ids) = w.run(w.f.web, &["test"]);
-    let elsewhere = w.lease(run, ids[0]);
-    let (status, body) = w.get(
-        &w.f.auth,
-        &format!("/attempts/{}/source?{query}", elsewhere.id),
-    );
-    assert_eq!(
-        (status, &body["details"]["reason"]),
-        (409, &json!("no_source"))
-    );
 
     // The source is taken away: what was kept of it is not shown any more.
     let repo = w.f.app;
@@ -669,7 +663,7 @@ fn an_excerpt_is_read_once_and_only_for_a_reader_of_the_repository() {
             sources::revoke(tx, Authority::HostLocal, None, repo, 1, UnixMillis::now())
         })
         .unwrap();
-    let (status, body) = w.get(&w.f.auth, &path(query));
+    let (status, body) = w.get(&w.f.auth, &path);
     assert_eq!(
         (status, &body["details"]["reason"]),
         (409, &json!("no_source"))
