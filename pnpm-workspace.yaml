@@ -9,3 +9,7 @@ packages:
 minimumReleaseAge: 10080
 allowBuilds:
   esbuild: true
+
+# The interface serves no optimized images, so the native image library stays out of the bundle.
+ignoredOptionalDependencies:
+  - sharp

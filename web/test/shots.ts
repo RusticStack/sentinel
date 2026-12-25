@@ -1,0 +1,99 @@
+/**
+ * Pictures of every page in both themes at three widths, for looking at: `node test/shots.ts <directory> [name part]`
+ * after `pnpm build`. The browser tests judge behaviour; how it looks takes eyes.
+ */
+import { spawn } from "node:child_process";
+import { mkdir } from "node:fs/promises";
+import path from "node:path";
+import { chromium, type Page } from "@playwright/test";
+import { FAILED, FAILED_ATTEMPT, LIVE, LIVE_ATTEMPT } from "./fake/data.ts";
+
+const [out = "shots", only = ""] = process.argv.slice(2);
+const origin = "http://127.0.0.1:4395";
+const fake = (what: string, body: object = {}) => fetch(`${origin}/__fake/${what}`, { method: "POST", body: JSON.stringify(body) });
+
+interface Shot {
+  path: string;
+  before?: () => Promise<unknown>;
+  then?: (page: Page) => Promise<unknown>;
+  signedOut?: boolean;
+  /** The whole page rather than the first screen. */
+  whole?: boolean;
+}
+
+const SHOTS: Record<string, Shot> = {
+  login: { path: "/login?reason=ended", signedOut: true },
+  "login-refused": {
+    path: "/login",
+    signedOut: true,
+    then: async (page) => {
+      await page.getByLabel("User name").fill("dana");
+      await page.getByRole("button", { name: "Sign in", exact: true }).click();
+    },
+  },
+  feed: { path: "/" },
+  "feed-repository": { path: "/?repo=acme/app&by=pr&q=x" },
+  "feed-empty": { path: "/", before: () => fake("empty") },
+  "feed-partial": { path: "/", before: () => fake("break", { match: "/repos/infrastructure/runs", times: 9 }) },
+  "feed-broken": { path: "/", before: () => fake("break", { match: "/api/v1/tenants?", times: 0 }).then(() => fake("break", { match: "/repos/", times: 99 })) },
+  menu: { path: "/", then: (page) => page.getByRole("button", { name: /Menu|dana/ }).click() },
+  "run-failed": { path: `/runs/${FAILED}`, whole: true },
+  "run-live": { path: `/runs/${LIVE}`, whole: true },
+  "run-files": {
+    path: `/runs/${FAILED}`,
+    whole: true,
+    then: async (page) => {
+      await page.getByRole("button", { name: /Show files/ }).click();
+      await page.getByRole("button", { name: /View junit\/intake/ }).click();
+      await page.getByText("contents of").waitFor();
+    },
+  },
+  "run-cancel": { path: `/runs/${LIVE}`, then: (page) => page.getByRole("button", { name: "Cancel run" }).click() },
+  "run-details-broken": { path: `/runs/${FAILED}`, whole: true, before: () => fake("break", { match: "/artifacts", times: 9 }) },
+  "log-failed": { path: `/runs/${FAILED}/logs/${FAILED_ATTEMPT}` },
+  "log-live": { path: `/runs/${LIVE}/logs/${LIVE_ATTEMPT}` },
+  "log-line": { path: `/runs/${FAILED}/logs/${FAILED_ATTEMPT}?seq=25&row=1` },
+  "log-search": {
+    path: `/runs/${FAILED}/logs/${FAILED_ATTEMPT}`,
+    then: async (page) => {
+      await page.getByRole("searchbox").fill("case_01");
+      await page.getByRole("button", { name: "Find" }).click();
+    },
+  },
+  "not-found": { path: "/runs/run_00000000-0000-0000-0000-000000000000" },
+};
+
+const server = spawn(process.execPath, [path.join(import.meta.dirname, "serve.ts")], {
+  stdio: ["ignore", "ignore", "inherit"],
+  env: { ...process.env, PORT: "4395" },
+});
+await mkdir(out, { recursive: true });
+const browser = await chromium.launch();
+try {
+  while (!(await fetch(`${origin}/healthz`).then((r) => r.ok, () => false))) await new Promise((r) => setTimeout(r, 200));
+  for (const [name, shot] of Object.entries(SHOTS)) {
+    if (!name.includes(only)) continue;
+    for (const theme of ["light", "dark"] as const) {
+      for (const width of [360, 768, 1440]) {
+        await fake("reset");
+        await shot.before?.();
+        const context = await browser.newContext({ viewport: { width, height: width === 360 ? 740 : 900 }, colorScheme: theme });
+        if (!shot.signedOut) await context.addCookies([{ name: "__Host-sentinel_session", value: "fake", url: "https://127.0.0.1", secure: true }]);
+        const page = await context.newPage();
+        page.on("console", (message) => message.type() === "error" && console.log(name, theme, width, message.text()));
+        page.on("pageerror", (error) => console.log(name, theme, width, error.message));
+        await page.goto(origin + shot.path);
+        await page.waitForTimeout(500);
+        await shot.then?.(page);
+        await page.waitForTimeout(400);
+        const sideways = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
+        if (sideways > 0) console.log(name, theme, width, `scrolls sideways by ${sideways} px`);
+        await page.screenshot({ path: path.join(out, `${name}-${theme}-${width}.png`), fullPage: shot.whole });
+        await context.close();
+      }
+    }
+  }
+} finally {
+  await browser.close();
+  server.kill();
+}

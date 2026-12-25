@@ -1,6 +1,6 @@
-node_modules/
-.output/
-.tanstack/
-.nitro/
-dist/
-src/routeTree.gen.ts
+node_modules
+.next
+next-env.d.ts
+*.tsbuildinfo
+test-results
+playwright-report

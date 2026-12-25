@@ -1,78 +1,54 @@
-// Unmeasured values show as an em dash, never as zero.
+/** An unmeasured value is an em dash, never a zero. */
+export const NONE = "—";
 
-export function fmtBytes(n: number | null | undefined): string {
-  if (n === null || n === undefined) return "—";
+export function bytes(n: number | null | undefined): string {
+  if (n === null || n === undefined) return NONE;
   const units = ["B", "KiB", "MiB", "GiB", "TiB"];
-  let v = Number(n), u = 0;
-  while (Math.abs(v) >= 1024 && u < units.length - 1) { v /= 1024; u++; }
-  return `${u ? v.toFixed(v < 10 ? 1 : 0) : v} ${units[u]}`;
-}
-
-export function fmtMs(ms: number | null | undefined): string {
-  if (ms === null || ms === undefined || !isFinite(ms)) return "—";
-  if (ms < 1000) return `${Math.round(ms)} ms`;
-  const s = ms / 1000;
-  if (s < 60) return `${s.toFixed(s < 10 ? 1 : 0)} s`;
-  const m = Math.floor(s / 60), r = Math.round(s % 60);
-  if (m < 60) return `${m} min ${r} s`;
-  return `${Math.floor(m / 60)} h ${m % 60} min`;
-}
-
-export const fmtNs = (ns: number | null | undefined) => (ns === null || ns === undefined ? "—" : fmtMs(ns / 1e6));
-
-export function fmtAgo(ms: number | null | undefined, now = Date.now()): string {
-  if (!ms) return "—";
-  const d = now - ms;
-  if (d < 5e3) return "just now";
-  if (d < 60e3) return `${Math.round(d / 1e3)} s ago`;
-  if (d < 3600e3) return `${Math.round(d / 60e3)} min ago`;
-  if (d < 86400e3) return `${Math.round(d / 3600e3)} h ago`;
-  return new Date(ms).toLocaleDateString();
-}
-
-/** A deadline ahead: "in 23 h", and "due now" once it has passed. Never a past-tense "just now" for a future time. */
-export function fmtUntil(ms: number | null | undefined, now = Date.now()): string {
-  if (ms === null || ms === undefined || !isFinite(ms)) return "—";
-  const d = ms - now;
-  if (d <= 0) return "due now";
-  if (d < 60e3) return `in ${Math.max(1, Math.round(d / 1e3))} s`;
-  if (d < 3600e3) return `in ${Math.round(d / 60e3)} min`;
-  if (d < 86400e3) return `in ${Math.round(d / 3600e3)} h`;
-  return `in ${Math.round(d / 86400e3)} days`;
-}
-
-export const shortId = (id: string | null | undefined) => (id ? id.replace(/^([a-z]+_)(.{8}).*$/, "$1$2") : "—");
-export const shortSha = (sha: string | null | undefined) => (sha ? sha.slice(0, 12) : "—");
-export const shortRef = (ref: string | null | undefined) => (ref ? ref.replace(/^refs\/(heads|tags)\//, "") : "—");
-export const cpu = (millis: number | null | undefined) =>
-  millis === null || millis === undefined ? "—" : `${(millis / 1000).toFixed(millis % 1000 ? 1 : 0)} CPU`;
-export const words = (s: string | null | undefined) => (s ? s.replace(/_/g, " ") : "—");
-
-type BadgeColor = "success" | "error" | "warning" | "info" | "neutral" | "primary";
-
-export function stateLook(state: string): { color: BadgeColor; icon: string } {
-  switch (state) {
-    case "passed": case "published": case "hit": case "online":
-      return { color: "success", icon: "i-lucide-circle-check" };
-    case "active":
-      return { color: "info", icon: "i-lucide-radio" };
-    case "failed": case "infra_failed": case "refused":
-      return { color: "error", icon: "i-lucide-circle-x" };
-    case "timed_out":
-      return { color: "error", icon: "i-lucide-timer-off" };
-    case "offline":
-      return { color: "neutral", icon: "i-lucide-circle-power" };
-    case "canceled": case "suspended":
-      return { color: "warning", icon: "i-lucide-ban" };
-    case "skipped": case "miss": case "draining":
-      return { color: "warning", icon: "i-lucide-skip-forward" };
-    case "running": case "preparing": case "finalizing": case "leased": case "offered":
-      return { color: "info", icon: "i-lucide-loader-circle" };
-    case "blocked":
-      return { color: "neutral", icon: "i-lucide-git-merge" };
-    default:
-      return { color: "neutral", icon: "i-lucide-circle-dashed" };
+  let value = n;
+  let unit = 0;
+  while (value >= 1024 && unit < units.length - 1) {
+    value /= 1024;
+    unit++;
   }
+  return `${unit && value < 10 ? value.toFixed(1) : Math.round(value)} ${units[unit]}`;
 }
 
-export const TERMINAL = new Set(["passed", "failed", "infra_failed", "timed_out", "canceled", "skipped"]);
+export function duration(ms: number | null | undefined): string {
+  if (ms === null || ms === undefined || !Number.isFinite(ms)) return NONE;
+  if (ms < 1000) return `${Math.max(0, Math.round(ms))} ms`;
+  if (ms < 9950) return `${(ms / 1000).toFixed(1)} s`;
+  // Rounded once, in whole seconds, so no unit can ever read "60".
+  const total = Math.round(ms / 1000);
+  if (total < 60) return `${total} s`;
+  const minutes = Math.floor(total / 60);
+  if (minutes < 60) return `${minutes} min ${total % 60} s`;
+  return `${Math.floor(minutes / 60)} h ${minutes % 60} min`;
+}
+
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+/** In UTC and without a locale, so the server and every browser write the same text. */
+export function utc(ms: number): string {
+  const d = new Date(ms);
+  const two = (n: number) => String(n).padStart(2, "0");
+  return `${d.getUTCDate()} ${MONTHS[d.getUTCMonth()]} ${d.getUTCFullYear()}, ${two(d.getUTCHours())}:${two(d.getUTCMinutes())} UTC`;
+}
+
+export function ago(ms: number, now: number): string {
+  const seconds = Math.round((now - ms) / 1000);
+  if (seconds < 10) return "just now";
+  if (seconds < 60) return `${seconds} s ago`;
+  const minutes = Math.round(seconds / 60);
+  if (minutes < 60) return `${minutes} min ago`;
+  const hours = Math.round(minutes / 60);
+  if (hours < 24) return `${hours} h ago`;
+  const d = new Date(ms);
+  return `${d.getUTCDate()} ${MONTHS[d.getUTCMonth()]} ${d.getUTCFullYear()}`;
+}
+
+export const count = (n: number, one: string, many = `${one}s`) => `${n.toLocaleString("en")} ${n === 1 ? one : many}`;
+export const words = (s: string) => s.replaceAll("_", " ");
+export const shortSha = (sha: string) => sha.slice(0, 10);
+/** `run_019a…` to its first eight characters after the prefix: enough to tell accounts and runs apart by eye. */
+export const shortId = (id: string) => id.replace(/^([a-z]+_)(.{8}).*$/, "$1$2");
+export const refName = (ref: string) => ref.replace(/^refs\/(heads|tags)\//, "");

@@ -120,8 +120,11 @@ jobs:
         if: hashFiles('web/go.mod') != ''
         with:
           go-version-file: web/go.mod
-          cache-dependency-path: web/go.sum
+          # The module has no dependencies, so there is nothing to cache.
+          cache: false
       - run: pnpm -C web install --frozen-lockfile
       - run: pnpm -C web typecheck
       - run: pnpm -C web test:unit
+      - run: go -C web test ./internal/...
       - run: pnpm -C web build
+      - run: pnpm -C web budget

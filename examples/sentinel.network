@@ -2,7 +2,7 @@
 # (sentinel-server.container, sentinel-web.container). The subnet and the web
 # container's fixed address (IP= in sentinel-web.container) are the ones in
 # compose.server.yaml; trusted_proxies in server-container.toml names that
-# address. If 10.89.77.0/24 collides with a network of this host, change the
+# address and the gateway. If 10.89.77.0/24 collides with a network of this host, change the
 # subnet, the gateway, IP= and trusted_proxies together.
 [Network]
 NetworkName=sentinel

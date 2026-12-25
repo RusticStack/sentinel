@@ -1,6 +1,7 @@
-# The web interface (`sentinel-web`, docs/web-ui.md) as an image: a two-stage
-# build, so the runtime image holds the built `.output` and Node, not the
-# toolchain or the sources.
+# The web interface (`sentinel-web`, docs/web-ui.md) as an image: the runtime
+# image holds the built server and Node, not the toolchains or the sources.
+# Two of its routes are written in Go, so the build needs Go too; what it leaves
+# is one static executable for the architecture the image is built on.
 #
 # The release packages carry no web sources, so the build context is the repository
 # root at the release tag (the pnpm lockfile and workspace live there), not an
@@ -11,30 +12,37 @@
 #
 # `pnpm install --frozen-lockfile` is what ties the dependencies to the tag
 # (pnpm-lock.yaml). NODE is an exact tag pinned to the multi-platform index digest
-# resolved on the verification host. PNPM is the version in web/package.json's
+# resolved on the verification host, and so is GO. PNPM is the version in web/package.json's
 # `packageManager`. See docs/deployment.md#container-examples.
 ARG NODE=docker.io/library/node:22.22.1-slim@sha256:4f77a690f2f8946ab16fe1e791a3ac0667ae1c3575c3e4d0d4589e9ed5bfaf3d
+ARG GO=docker.io/library/golang:1.27.4-trixie@sha256:0265811751813d84b20ece57dc7af6c2f9832595c5e8dc3d138f05aca9f9bf28
 ARG PNPM=12.15.0
+
+FROM ${GO} AS go
 
 FROM ${NODE} AS build
 ARG PNPM
 RUN npm install --global pnpm@${PNPM}
+COPY --from=go /usr/local/go /usr/local/go
+ENV PATH=/usr/local/go/bin:/usr/local/bin:/usr/bin:/bin GOTOOLCHAIN=local NEXT_TELEMETRY_DISABLED=1
 WORKDIR /src
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
 COPY web/package.json web/package.json
 COPY ai/package.json ai/package.json
 RUN pnpm install --frozen-lockfile
-COPY web/tsconfig.json web/tsr.config.json web/vite.config.ts web/
+COPY web/tsconfig.json web/next.config.ts web/postcss.config.mjs web/go.mod web/
+COPY web/scripts web/scripts
+COPY web/internal web/internal
 COPY web/src web/src
 WORKDIR /src/web
-RUN pnpm exec tsr generate && pnpm build
+RUN pnpm build
 
 FROM ${NODE}
 RUN groupadd --system --gid 10003 sentinel-web \
  && useradd --no-create-home --uid 10003 --gid sentinel-web --home-dir /nonexistent \
       --shell /usr/sbin/nologin sentinel-web
 # Root-owned and read-only to the service: the process cannot rewrite its code.
-COPY --from=build --chown=0:0 /src/web/.output /opt/sentinel/web/.output
+COPY --from=build --chown=0:0 /src/web/.next/standalone /opt/sentinel/web
 ENV NODE_ENV=production HOST=0.0.0.0 PORT=3000
 USER sentinel-web
 WORKDIR /opt/sentinel/web
@@ -42,8 +50,8 @@ WORKDIR /opt/sentinel/web
 # host decides who can connect: publish on 127.0.0.1, behind the reverse proxy.
 EXPOSE 3000
 STOPSIGNAL SIGTERM
-# Through the web process to the controller's health route, so it reports
-# unhealthy while the controller is unreachable. Node is the only tool here.
+# The web process alone: the controller has its own check, and restarting this one
+# would not mend it. Node is the only tool here.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
-  CMD ["/usr/local/bin/node", "-e", "fetch('http://127.0.0.1:'+process.env.PORT+'/api/v1/health',{signal:AbortSignal.timeout(4000)}).then(r=>process.exit(r.ok?0:1),()=>process.exit(1))"]
-ENTRYPOINT ["/usr/local/bin/node", "/opt/sentinel/web/.output/server/index.mjs"]
+  CMD ["/usr/local/bin/node", "-e", "fetch('http://127.0.0.1:'+process.env.PORT+'/healthz',{signal:AbortSignal.timeout(4000)}).then(r=>process.exit(r.ok?0:1),()=>process.exit(1))"]
+ENTRYPOINT ["/usr/local/bin/node", "/opt/sentinel/web/server.mjs"]

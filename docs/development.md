@@ -9,7 +9,7 @@ Run the commands below from the **repository root**. The shared shortcuts live i
 - Git and rustup. The repository pins Rust 1.97.0 and requests rustfmt/Clippy in `rust-toolchain.toml`; rustup installs missing components when a Cargo command runs.
 - A native linker/toolchain: Linux C toolchain and libc development files; Windows Visual Studio Build Tools with the C++ workload and matching Windows SDK.
 - Network access for initial toolchain and locked dependency downloads. No GitHub App, cloud account, database service, Node/Deno process, or container engine is required for the Rust lifecycle tests.
-- For the web interface only: Node 22+ and pnpm, and Edge, Chrome or Chromium for its browser test ([web interface](web-ui.md)).
+- For the web interface only: Node 22.18+, pnpm, Go 1.25+ and Playwright's Chromium for its browser tests ([web interface](web-ui.md)).
 
 See [Rust foundation](rust-foundation.md) for the architecture/target matrix. Use a Linux host or Linux VM for server/worker work. Windows builds the portable CLI; macOS is not supported ([supported platforms](../README.md)). WSL2's filesystem and container isolation do not qualify for executor benchmarks.
 
@@ -86,13 +86,17 @@ For web interface changes (`web/`):
 ```sh
 pnpm -C web install --frozen-lockfile
 pnpm -C web typecheck
+pnpm -C web test:unit
+go -C web test ./internal/...
 pnpm -C web build
+pnpm -C web exec playwright install chromium-headless-shell
+pnpm -C web test:browser
+pnpm -C web budget
 cargo test -p sentinel-api --test web_browser -- --ignored --nocapture the_web_interface
-cargo test -p sentinel-api --test web_browser -- --ignored --nocapture the_github_app_setup
 cargo test -p sentinel-github --features fake --test fake_web
 ```
 
-The browser test starts a seeded controller and the built interface; `serve_the_fixture` (same test binary) serves them for a person to look at (`SENTINEL_SERVE_SECS`, default 600). For live editing, run `pnpm -C web dev` with `SENTINEL_API` pointing at a controller (or at a running `sentinel-web`, which proxies the API); sign in on the origin the controller names as `public_url`, whose session cookie the dev server shares (cookies ignore the port).
+The last command starts a seeded real controller and the built interface; `serve_the_fixture` (same test binary) serves them for a person to look at (`SENTINEL_SERVE_SECS`, default 600), and `node web/test/serve.ts` does the same with a fake controller. For live editing, run `pnpm -C web dev` with `SENTINEL_API` pointing at a controller: the development server forwards the controller's paths, as the reverse proxy does in a deployment. Sign in on the origin the controller names as `public_url`, whose session cookie the development server shares (cookies ignore the port).
 
 Each command returns Cargo's exit status. Stop and fix failures before proceeding. There is no aggregate alias hiding intermediate failures. Extra test arguments can be appended, for example `cargo test-linux -- --nocapture`.
 
@@ -106,7 +110,7 @@ Release output is `target/release/sentinel` (`sentinel.exe` on Windows). CLI and
 |---|---|
 | `checks` | `cargo fmt`, clippy with all features and with the default ones, the [dependency gate](releasing.md#dependency-and-license-inventory) (`scripts/release/check-inventory.sh` and `cargo deny check advisories`), `scripts/check-doc-links.sh`, shellcheck, the release manifest verifier's own test and the benchmark harnesses' Python tests |
 | `Linux tests` | the workspace suite once, with every role compiled in, under nextest's `ci` profile; then the release build and a start of the built binary |
-| `Node` | `pnpm -C web` `typecheck`, `test:unit` and `build` |
+| `Node` | `pnpm -C web` `typecheck`, `test:unit`, `build` and `budget`, and the Go tests in `web/internal` |
 
 A newer push to a pull request cancels its older run; a run on `main` always finishes. Actions are pinned by
 commit, tools by version, the toolchain by `rust-toolchain.toml`, and every cargo command is `--locked`.

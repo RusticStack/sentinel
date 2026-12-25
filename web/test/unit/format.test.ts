@@ -1,0 +1,42 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { ago, bytes, count, duration, NONE, refName, shortId } from "../../src/lib/format.ts";
+
+test("a duration never reads 60 of a unit", () => {
+  assert.equal(duration(59_499), "59 s");
+  assert.equal(duration(59_500), "1 min 0 s");
+  assert.equal(duration(119_600), "2 min 0 s");
+  assert.equal(duration(3_599_700), "1 h 0 min");
+  assert.equal(duration(9_949), "9.9 s");
+  assert.equal(duration(9_950), "10 s");
+  assert.equal(duration(0), "0 ms");
+});
+
+test("what was not measured is not shown as zero", () => {
+  assert.equal(duration(null), NONE);
+  assert.equal(duration(undefined), NONE);
+  assert.equal(bytes(null), NONE);
+  assert.equal(bytes(0), "0 B");
+});
+
+test("sizes use binary units", () => {
+  assert.equal(bytes(1023), "1023 B");
+  assert.equal(bytes(1536), "1.5 KiB");
+  assert.equal(bytes(256 * 2 ** 20), "256 MiB");
+});
+
+test("times", () => {
+  const now = Date.UTC(2026, 6, 14, 12);
+  assert.equal(ago(now + 5000, now), "just now");
+  assert.equal(ago(now - 42_000, now), "42 s ago");
+  assert.equal(ago(now - 23 * 3_600_000, now), "23 h ago");
+  assert.equal(ago(now - 48 * 3_600_000, now), "12 Jul 2026");
+});
+
+test("names", () => {
+  assert.equal(count(1, "file"), "1 file");
+  assert.equal(count(1200, "file"), "1,200 files");
+  assert.equal(refName("refs/heads/feature/x"), "feature/x");
+  assert.equal(refName("refs/pull/7/merge"), "refs/pull/7/merge");
+  assert.equal(shortId("run_019b4c7e-0001-7000-8000-000000007919"), "run_019b4c7e");
+});
