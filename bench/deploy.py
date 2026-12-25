@@ -122,13 +122,18 @@ class Link:
 @dataclass
 class Worker:
     name: str
-    config: dict = field(default_factory=dict)  # further worker.toml keys
+    config: dict = field(default_factory=dict)  # further worker.toml keys, and what the controller may use of the machine
     cpus: str = ""  # a CPU list as taskset takes it; the worker's containers inherit it
     ssh: list = field(default_factory=list)
     binary: str = ""  # on that machine; default the deployment's
     root: str = ""
     link: Link = None
     process: subprocess.Popen = None
+
+    def limits(self):
+        """The controller holds these, so they are stated when the machine is enrolled."""
+        keys = ("cpu_millis", "memory_bytes", "disk_bytes")
+        return [a for k in keys if k in self.config for a in ("--" + k.replace("_", "-"), str(self.config[k]))]
 
     def shell(self, script, text=None, check=True):
         argv = [*self.ssh, script] if self.ssh else ["sh", "-c", script]
@@ -251,7 +256,6 @@ class Deployment:
         if fresh:
             os.makedirs(self.data)
             self.admin("bootstrap", "--username", "root", text=PASSWORD)
-            self.admin("key", "create")
             tenant = self.admin("tenant", "create", "--slug", "bench")
             self.file("actor", lambda: re.search(r"subject=(\S+)", self.admin("status")).group(1))
             self.file("repo", lambda: json.loads(self.source_admin("create", "--tenant", tenant, "--name", "bench"))["repo"])
@@ -270,11 +274,11 @@ class Deployment:
         with open(self.path("server.toml"), "w") as f:
             f.write(f'listen = "127.0.0.1:{self.link_port}"\napi_listen = "127.0.0.1:{api_port}"\n{self.server_config}')
         open(self.path("server.log"), "w").close()
-        for worker in self.workers:  # the admin commands need the database, which a running controller owns
+        for worker in self.workers:
             worker.root = worker.root or self.path(worker.name)
             worker.binary = worker.binary or self.binary
             if worker.shell(f"test -d {shlex.quote(worker.root)}/data && echo y || true").strip() != "y":
-                worker.put("enrollment", self.admin("worker", "enroll", "--pool", "bench", "--expires-in", "1d"))
+                worker.put("enrollment", self.admin("worker", "enroll", "--pool", "bench", "--expires-in", "1d", *worker.limits()))
         self.start_server()
         if fresh:
             self._join_tenant()
@@ -285,8 +289,7 @@ class Deployment:
             self.until(lambda: worker.events("link_connected"), 60, f"worker {worker.name} did not connect")
 
     def _bind(self):
-        with open(os.path.join(self.data, "source-destinations.json"), "w") as f:
-            json.dump([f"https://127.0.0.1:{self.git_port}"], f)
+        self.admin("settings", "set", "source_destinations", json.dumps([f"https://127.0.0.1:{self.git_port}"]))
         shown = subprocess.run([self.binary, "admin", "source", "--data-dir", self.data, "--actor", self.file("actor"),
                                 "show", "--repo", self.repo], capture_output=True, text=True)
         version = (json.loads(shown.stdout).get("version") or 0) if shown.returncode == 0 else 0
@@ -312,7 +315,8 @@ class Deployment:
         worker.link = Link(self.link_port)
         config = {"controller": f"127.0.0.1:{worker.link.port}", "controller_fingerprint": self.fingerprint,
                   "worker_name": worker.name, "enrollment_file": worker.root + "/enrollment", **worker.config}
-        worker.put("worker.toml", "".join(f"{k} = {json.dumps(v)}\n" for k, v in config.items()))
+        worker.put("worker.toml", "".join(
+            f"{k} = {json.dumps(v)}\n" for k, v in config.items() if k not in ("cpu_millis", "memory_bytes", "disk_bytes")))
         worker.shell(f": > {shlex.quote(worker.root)}/log")
 
     def _join_tenant(self):
