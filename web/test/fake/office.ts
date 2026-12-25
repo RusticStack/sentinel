@@ -1,0 +1,783 @@
+/**
+ * The part of the fake controller behind the pages about waiting work, machines, history, organizations and the
+ * platform: what it holds, and the routes that read and change it.
+ */
+import type {
+  AdmissionPolicy,
+  Applications,
+  Backups,
+  Enrollment,
+  Host,
+  Invitation,
+  Member,
+  OrganizationAudit,
+  PlatformAudit,
+  PlatformStorage,
+  PlatformTenant,
+  Pool,
+  RunnerMode,
+  Secret,
+  SecretBinding,
+  Source,
+  Storage,
+  StorageClasses,
+  StorageLimits,
+  StoragePolicy,
+  WorkerSetup,
+} from "../../src/api/administration.ts";
+import type { Grant } from "../../src/api/types.ts";
+import type { Comparison, Durations, FlakyTests, JobDurations, QueuedJob, RepositoryMatch, RepositorySync, Sample, Worker } from "../../src/api/work.ts";
+import { attemptId, FAILED, FAILED_ATTEMPT, LIVE, PASSED, runId, type World } from "./data.ts";
+
+const HOUR = 3_600_000;
+const DAY = 24 * HOUR;
+const GIB = 2 ** 30;
+const id = (prefix: string, n: number) => `${prefix}_019b4c7e-${String(n).padStart(4, "0")}-4000-8000-${String(n * 6151).padStart(12, "0")}`;
+
+export const REMOTE_WORKER = id("wrk", 1);
+export const DRAINING_WORKER = id("wrk", 2);
+export const HIDDEN_WORKER = id("wrk", 4);
+export const BOT = id("usr", 7);
+export const NEWCOMER = id("usr", 42);
+
+export interface Office {
+  queue: Record<string, { jobs: QueuedJob[]; total: number; paused: string | null }>;
+  pools: Pool[];
+  workers: (Worker & { pool: string })[];
+  hosts: Host[];
+  setup: WorkerSetup;
+  enrollments: Enrollment[];
+  members: Record<string, Member[]>;
+  invitations: Invitation[];
+  /** What the controller does with an invitation: send it, or give out its link. */
+  mail: boolean;
+  settings: Record<string, object>;
+  sources: Record<string, Source>;
+  secrets: Record<string, Secret[]>;
+  allowed: Record<string, string[]>;
+  bindings: SecretBinding[];
+  grants: Record<string, Grant[]>;
+  storage: Storage;
+  runner: RunnerMode;
+  sync: RepositorySync[];
+  activity: OrganizationAudit["events"];
+  tenants: PlatformTenant[];
+  applications: Applications["pending"];
+  policy: AdmissionPolicy;
+  platformStorage: PlatformStorage;
+  backups: Backups;
+  audit: PlatformAudit["events"];
+  durations: Durations;
+  flaky: FlakyTests;
+  matches: RepositoryMatch[];
+  /** Bodies of changes in the order they came, for tests to look at. */
+  changes: { method: string; path: string; body: unknown; headers: Record<string, string | undefined> }[];
+}
+
+const limits = (over: Partial<StorageLimits> = {}): StorageLimits => ({
+  tenant_quota_bytes: 100 * GIB,
+  repo_quota_bytes: 0,
+  log_retention_ms: 14 * DAY,
+  artifact_retention_ms: 90 * DAY,
+  soft_percent: 80,
+  hard_percent: 100,
+  ...over,
+});
+const NOTHING_SET: StoragePolicy = { quota_bytes: null, log_retention_ms: null, artifact_retention_ms: null, soft_percent: null, hard_percent: null };
+
+export function office(now = Date.now()): Office {
+  const member = (n: number, username: string | null, display_name: string, role: Member["role"], extra: Partial<Member> = {}): Member => ({
+    user: id("usr", n),
+    display_name,
+    username,
+    kind: "person",
+    role,
+    active: true,
+    source: "app",
+    synced_ms: null,
+    ...extra,
+  });
+  const secret = (n: number, name: string, repo: string | null, version = 1, active = true): Secret => ({
+    id: id("sec", n),
+    tenant: "ten_1",
+    repo,
+    name,
+    version,
+    active,
+    created_ms: now - 90 * DAY,
+    updated_ms: now - n * 9 * DAY,
+  });
+  const waits = (n: number, run: string, repo: string, seconds: number, reason: QueuedJob["reason"]): QueuedJob => ({ job: id("job", n), run, repo, age_ms: seconds * 1000, reason });
+  const worker = (n: number, name: string, pool: string, cpu: [number, number], memory: [number, number], extra: Partial<Worker> = {}): Worker & { pool: string } => ({
+    id: id("wrk", n),
+    name,
+    pool,
+    arch: "x86_64",
+    protocol: 12,
+    software: "sentinel 0.2.0",
+    connected: true,
+    last_seen_ms: now - 4000,
+    transport: { reconnects: 1, bytes_in: 4.1 * GIB, bytes_out: 22.7 * GIB, rtt_ns: 18_400_000 },
+    draining: false,
+    labels: ["linux", "large"],
+    held_attempts: cpu[0] ? Math.ceil(cpu[0] / 4) : 0,
+    held: { cpu_millis: cpu[0] * 1000, memory_bytes: memory[0] * GIB, disk_bytes: cpu[0] * 5 * GIB },
+    free: { cpu_millis: (cpu[1] - cpu[0]) * 1000, memory_bytes: (memory[1] - memory[0]) * GIB, disk_bytes: 200 * GIB },
+    capacity: { cpu_millis: cpu[1] * 1000, memory_bytes: memory[1] * GIB, disk_bytes: 400 * GIB },
+    cache_bytes: 61 * GIB,
+    ...extra,
+  });
+  const host = (from: { id: string; name: string; arch: string; software: string | null; connected: boolean; last_seen_ms: number | null }, pool: string, cpu: number, memory: number, held: number, extra: Partial<Host> = {}): Host => {
+    const size = { cpu_millis: cpu * 1000, memory_bytes: memory * GIB, disk_bytes: 400 * GIB };
+    return {
+      id: from.id,
+      pool,
+      name: from.name,
+      arch: from.arch,
+      enrolled_ms: now - 40 * DAY,
+      last_seen_ms: from.last_seen_ms,
+      connected: from.connected,
+      ready: from.connected,
+      source: from.connected ? "203.0.113.24" : null,
+      isolation: ["container", "microvm"],
+      software: from.software,
+      outdated: false,
+      uninstall_requested_ms: null,
+      host: {
+        approved: { cpu_millis: null, memory_bytes: null, disk_bytes: null, priority: 0 },
+        reported: size,
+        effective: size,
+        reserved: { cpu_millis: held * 1000, memory_bytes: held * 2 * GIB, disk_bytes: held * 5 * GIB },
+        over_cap: { over: false, cpu_millis: 0, memory_bytes: 0, disk_bytes: 0 },
+      },
+      ...extra,
+    };
+  };
+  const workers = [
+    worker(1, "build-1", "pool_shared", [12, 16], [24, 64]),
+    worker(2, "build-2", "pool_shared", [4, 16], [8, 64], { draining: true, draining_since_ms: now - HOUR }),
+    worker(3, "arm-1", "pool_acme", [0, 8], [0, 16], { arch: "aarch64", connected: false, last_seen_ms: now - 5 * HOUR, transport: null, labels: [], software: "sentinel 0.1.9" }),
+  ];
+  const hidden = { id: id("wrk", 4), name: "spare-1", arch: "x86_64", software: "sentinel 0.1.9", connected: true, last_seen_ms: now - 2000 };
+
+  const percentiles = (seconds: number, count = 41) => ({ count, p50_ns: seconds * 1e9, p95_ns: seconds * 1.9e9 });
+  const timings = (scale: number): Sample["timings_ns"] => ({
+    checkout: 2.4e9 * scale,
+    checkout_fetch: 1.5e9 * scale,
+    checkout_materialize: 0.9e9 * scale,
+    image_pull: 0.02e9,
+    container_start: 0.7e9,
+    steps: 62e9 * scale,
+    finalize: 1.1e9,
+  });
+  const sample = (n: number, run: string, attempt: string, days: number, scale: number, fence = 1): Sample => ({
+    run,
+    attempt,
+    fence,
+    created_ms: now - days * DAY,
+    timings_ns: timings(scale),
+    total_ns: 66e9 * scale + n * 1e8,
+  });
+  const job = (name: string, seconds: number, attempts: number, samples: Sample[]): JobDurations => ({
+    job: name,
+    attempts,
+    total: percentiles(seconds, attempts),
+    phases: { checkout: percentiles(2.4), image_pull: percentiles(0.02), container_start: percentiles(0.7), steps: percentiles(seconds - 4), finalize: percentiles(1.1) },
+    samples,
+  });
+
+  const classes: StorageClasses = { artifacts: 61 * GIB, uploads: 0.4 * GIB, logs: 9.2 * GIB, remote_cache: 12 * GIB, worker_cache: 61 * GIB, counted: ["artifacts", "uploads", "logs"] };
+  const tenant = (slug: string, kind: PlatformTenant["kind"], members: number, used: number, extra: Partial<PlatformTenant> = {}): PlatformTenant => ({
+    id: `ten_${slug}`,
+    slug,
+    kind,
+    active: true,
+    created_ms: now - 200 * DAY,
+    members,
+    usage_bytes: used * GIB,
+    quota_bytes: 100 * GIB,
+    quota_set: false,
+    log_retention_ms: null,
+    artifact_retention_ms: null,
+    used_percent: used,
+    state: used >= 100 ? "hard" : used >= 80 ? "soft" : "ok",
+    soft_limit_bytes: 80 * GIB,
+    hard_limit_bytes: 100 * GIB,
+    ...extra,
+  });
+
+  return {
+    queue: {
+      acme: {
+        jobs: [
+          waits(1, runId(4), "repo_web", 1860, { code: "no_matching_worker", cpu_short: 16_000, memory_short: 0 }),
+          waits(2, runId(4), "repo_web", 1860, { code: "dependency" }),
+          waits(3, runId(4), "repo_web", 1858, { code: "dependency" }),
+          waits(4, LIVE, "repo_app", 95, { code: "capacity" }),
+          waits(5, LIVE, "repo_app", 95, { code: "dependency" }),
+          waits(6, runId(5), "repo_infra", 41, { code: "resource_lock", resource: "staging-database" }),
+        ],
+        total: 6,
+        paused: null,
+      },
+      dana: { jobs: [], total: 0, paused: null },
+    },
+    pools: [
+      { id: "pool_shared", name: "default", kind: "shared", owner: null, active: true, grants: ["acme", "dana"], workers: 2 },
+      { id: "pool_acme", name: "acme-arm", kind: "dedicated", owner: "acme", active: true, grants: [], workers: 1 },
+      { id: "pool_spare", name: "spare", kind: "shared", owner: null, active: true, grants: [], workers: 1 },
+    ],
+    workers,
+    hosts: [
+      ...workers.map((each) => host(each, each.pool, each.capacity!.cpu_millis / 1000, each.capacity!.memory_bytes / GIB, each.held.cpu_millis / 1000)),
+      host(hidden, "pool_spare", 32, 128, 0, { outdated: true, isolation: ["container"] }),
+    ],
+    setup: { ready: true, problems: [], address: "ci.example.test:7443", private: false, version: "0.2.0", archs: ["x86_64", "aarch64"], listen: "0.0.0.0:7443", script: null, upgrade_command: "sudo sentinel-worker upgrade", addresses: [{ address: "100.101.7.2", interface: "tailscale0", network: "tailscale" }, { address: "203.0.113.5", interface: "eth0", network: "public" }] },
+    enrollments: [],
+    members: {
+      acme: [
+        { ...member(1, "dana", "Dana Okafor", "admin"), user: "usr_1" },
+        member(2, "rui", "Rui Tavares", "operator"),
+        member(3, null, "Mina Haddad", "reader"),
+        member(4, "old-colleague", "Former Colleague", "reader", { active: false }),
+        member(7, null, "release-bot", "operator", { kind: "service" }),
+      ],
+      dana: [{ ...member(1, "dana", "Dana Okafor", "admin"), user: "usr_1" }],
+    },
+    invitations: [
+      { id: id("inv", 1), email: "new.colleague@example.test", role: "operator", expires_ms: now + 5 * DAY, state: "pending" },
+      { id: id("inv", 2), email: "mina@example.test", role: "reader", expires_ms: now - 20 * DAY, state: "redeemed" },
+      { id: id("inv", 3), email: "typo@example.test", role: "reader", expires_ms: now - 30 * DAY, state: "expired" },
+    ],
+    mail: false,
+    settings: {
+      acme: { slug: "acme", kind: "organization", membership: "app", github_installation: false, created_ms: now - 200 * DAY },
+      dana: { slug: "dana", kind: "personal", membership: "app", github_installation: false, created_ms: now - 190 * DAY },
+    },
+    sources: {
+      app: { bound: true, remote: "https://github.com/acme/app.git", allowed_refs: ["refs/heads/*", "refs/tags/v*"], pipeline_path: ".sentinel.yml", trust_pinned: true, version: 3, revoked: false, github_repository_id: 41_002 },
+      "storefront-web": { bound: true, remote: "ssh://git@git.example.test/acme/storefront-web.git", allowed_refs: ["refs/heads/main"], pipeline_path: ".sentinel.yml", trust_pinned: true, version: 1, revoked: true, github_repository_id: null },
+    },
+    secrets: {
+      "": [secret(1, "NPM_TOKEN", null, 4), secret(2, "REGISTRY_LOGIN", null)],
+      app: [secret(3, "DEPLOY_KEY", "repo_app", 2), secret(4, "OLD_TOKEN", "repo_app", 6, false)],
+    },
+    allowed: { NPM_TOKEN: ["app"], REGISTRY_LOGIN: [] },
+    bindings: [{ repo: "repo_app", job: "deploy-to-staging-environment", step: "", name: "DEPLOY_KEY", secret: id("sec", 3), override_tenant: false }],
+    grants: {
+      [BOT]: [
+        { id: id("grt", 1), user: BOT, client_id: "service", kind: "service", scope: "runs:read runs:write logs:read", tenant: "ten_1", repo: "repo_app", name: "release machine", created_ms: now - 20 * DAY, expires_ms: now + 10 * DAY, last_used_ms: now - 2 * HOUR, revoked: false },
+        { id: id("grt", 2), user: BOT, client_id: "service", kind: "service", scope: "runs:read", tenant: "ten_1", repo: null, name: "old laptop", created_ms: now - 80 * DAY, expires_ms: now + 3 * DAY, last_used_ms: null, revoked: true },
+      ],
+    },
+    storage: {
+      usage: { object_bytes: 61.4 * GIB, log_bytes: 9.2 * GIB },
+      classes,
+      policy: NOTHING_SET,
+      effective: limits(),
+      thresholds: { state: "ok", soft_limit_bytes: 80 * GIB, hard_limit_bytes: 100 * GIB },
+      trend: Array.from({ length: 30 }, (_, i) => ({ day: 20_800 - i, taken_ms: now - i * DAY, stored_bytes: (70.6 - i * 1.1 + (i % 6) * 1.7) * GIB, classes })),
+      largest: [
+        { id: "artf_1", name: "release-binaries", class: "report", repo: "app", bytes: 2.4 * GIB, expires_ms: now + 60 * DAY, pinned: true },
+        { id: "artf_2", name: "browser-traces", class: "report", repo: "storefront-web", bytes: 1.1 * GIB, expires_ms: now + 3 * DAY, pinned: false },
+      ],
+      expiring: { window_ms: 7 * DAY, artifact_bytes: 4.2 * GIB, artifacts: 18, log_bytes: 0.8 * GIB, logs: 211, soonest: [{ id: "artf_2", name: "browser-traces", class: "report", repo: "storefront-web", bytes: 1.1 * GIB, expires_ms: now + 3 * DAY, pinned: false }] },
+      notice: null,
+      repos: [
+        { id: "repo_app", name: "app", usage: { artifact_bytes: 40 * GIB, log_bytes: 7 * GIB }, policy: { ...NOTHING_SET, quota_bytes: 50 * GIB }, effective: limits({ repo_quota_bytes: 50 * GIB }) },
+        { id: "repo_web", name: "storefront-web", usage: { artifact_bytes: 21 * GIB, log_bytes: 2 * GIB }, policy: NOTHING_SET, effective: limits() },
+        { id: "repo_infra", name: "infrastructure", usage: { artifact_bytes: 0, log_bytes: 0.2 * GIB }, policy: NOTHING_SET, effective: limits() },
+      ],
+    },
+    runner: { enabled: false, classes: ["sentinel-2x", "sentinel-8x"], missing: [] },
+    sync: [
+      { id: "repo_app", name: "app", pending: 0, oldest_pending_ms: null, refused: 0, last_refused_ms: null, last_published_ms: now - 26 * 60_000, open_deliveries: 0, oldest_delivery_ms: null },
+      { id: "repo_web", name: "storefront-web", pending: 3, oldest_pending_ms: now - 9 * 60_000, refused: 1, last_refused_ms: now - 2 * HOUR, last_published_ms: now - HOUR, open_deliveries: 1, oldest_delivery_ms: now - 4000 },
+      { id: "repo_infra", name: "infrastructure", pending: 0, oldest_pending_ms: null, refused: 0, last_refused_ms: null, last_published_ms: null, open_deliveries: 0, oldest_delivery_ms: null },
+    ],
+    activity: Array.from({ length: 60 }, (_, i) => ({
+      seq: 60 - i,
+      at_ms: now - i * 7 * HOUR,
+      action: i % 3 ? "rerun_job" : "cancel_run",
+      target: i % 3 ? id("job", 22) : FAILED,
+      actor: i % 4 === 3 ? null : i % 2 ? id("usr", 2) : "usr_1",
+      via: i % 4 === 3 ? "host_local" : "session",
+      client: null,
+    })),
+    tenants: [
+      tenant("acme", "organization", 5, 71),
+      tenant("dana", "personal", 1, 0.2, { quota_bytes: 10 * GIB, used_percent: 2 }),
+      tenant("northwind", "organization", 14, 91),
+      tenant("old-project", "organization", 0, 12, { active: false }),
+      tenant("research", "organization", 3, 240, { quota_bytes: 0, quota_set: true, used_percent: null, state: "ok" }),
+    ],
+    applications: [
+      { user: id("usr", 51), display_name: "Ines Carvalho", email: "ines@example.test", email_verified: true, applied_ms: now - 2 * DAY },
+      { user: id("usr", 52), display_name: "Somebody Unknown", email: "ceo@example.test", email_verified: false, applied_ms: now - 3 * HOUR },
+    ],
+    policy: { registration: "invite_only", tenant_creation: "super_admin_only", installation_binding: "super_admin_only" },
+    platformStorage: {
+      filesystem_bytes: 1800 * GIB,
+      free_bytes: 1210 * GIB,
+      metadata_bytes: 1.4 * GIB,
+      admission_open: true,
+      inflight_bytes: 0,
+      watermarks: { reserve_bytes: 5 * GIB, configured_reserve_bytes: 5 * GIB, low_watermark_bytes: 20 * GIB, high_watermark_bytes: 30 * GIB, log_floor_bytes: 2 * GIB },
+      stored_bytes: 414 * GIB,
+      removed: { artifacts: 1204, logs: 8810, objects: 9022, bytes: 188 * GIB },
+      quota_bytes: 0,
+      tenant_quota_bytes: 100 * GIB,
+      personal_quota_bytes: 10 * GIB,
+      soft_percent: 80,
+      hard_percent: 100,
+      log_retention_ms: 14 * DAY,
+      artifact_retention_ms: 90 * DAY,
+      run_artifact_bytes: 4 * GIB,
+      artifact_classes: { default_class: "standard", classes: [{ name: "long", max_age_ms: 90 * DAY, weight: 1 }, { name: "standard", max_age_ms: 30 * DAY, weight: 1 }] },
+    },
+    backups: {
+      configured: true,
+      scheduler: { target: "/mnt/backup/sentinel", interval_secs: 21_600, keep: 14, running: false, last_success_ms: now - 3 * HOUR, last_backup: { id: "2026-12-24T0600Z", took_ms: 41_000, metadata_bytes: 1.4 * GIB, objects: 48_112, objects_copied: 611, object_bytes_copied: 3.1 * GIB, objects_corrupt: 0, objects_missing: 0, log_bytes_copied: 0.2 * GIB, target_open_to_others: false }, last_failure_ms: null, last_failure: null },
+      backups: [0, 1, 2].map((n) => ({ id: `2026-12-2${4 - n}T0600Z`, started_ms: now - (3 + n * 6) * HOUR, took_ms: 41_000 + n * 900, schema: 1, version: "0.2.0", metadata_bytes: 1.4 * GIB, objects: 48_112 - n * 400, key_required: true, key_ids: [1] })),
+    },
+    audit: Array.from({ length: 70 }, (_, i) => ({
+      seq: 70 - i,
+      at_ms: now - i * 3 * HOUR,
+      event: ["session-created", "membership-set", "platform-override", "step-up-failed", "worker-enrollment-issued"][i % 5]!,
+      actor: i % 6 === 5 ? null : "usr_1",
+      subject: i % 5 === 1 ? id("usr", 2) : null,
+      host_local: i % 6 === 5,
+      detail: i % 5 === 2 ? "covering for the administrator on leave" : null,
+    })),
+    durations: {
+      window: { requested: 100, runs: 41, oldest_ms: now - 33 * DAY, newest_ms: now - 95_000 },
+      jobs: [
+        job("lint", 38, 41, [sample(1, FAILED, attemptId(21), 0.02, 0.5)]),
+        job("test", 66, 40, [sample(1, FAILED, FAILED_ATTEMPT, 0.02, 1.31, 2), sample(2, PASSED, attemptId(31), 0.13, 1), sample(3, runId(9), attemptId(91), 0.3, 0.97)]),
+        { job: "deploy-to-staging-environment", attempts: 2, total: null, phases: { checkout: percentiles(2.1, 2) }, samples: [] },
+      ],
+      truncated: false,
+      unreadable: 1,
+    },
+    flaky: {
+      repository: "app",
+      window: { days: 14, since_ms: now - 14 * DAY, rows: 9120, oldest_ms: now - 14 * DAY, newest_ms: now - HOUR },
+      tests: [
+        { identity: "a", suite: "intake", name: "delivery::tests::a_retry_starts_one_run", attempts: 92, failed: 11, passed: 81, skipped: 0, commits: 80, flakes: 9, rate_bps: 1125, last_failed_ms: now - 26 * 60_000 },
+        { identity: "b", suite: null, name: "TestReconnect/with_a_very_long_subtest_name_that_does_not_break_anywhere_by_itself", attempts: 92, failed: 2, passed: 88, skipped: 2, commits: 80, flakes: 2, rate_bps: 250, last_failed_ms: now - 6 * DAY },
+      ],
+      broken: 1,
+      truncated: false,
+    },
+    matches: Array.from({ length: 6 }, (_, i) => ({
+      run: i < 4 ? FAILED : runId(9),
+      job: "test",
+      attempt: i < 4 ? FAILED_ATTEMPT : attemptId(91),
+      seq: 20 + i,
+      step: 1,
+      stream: i === 3 ? ("stderr" as const) : ("stdout" as const),
+      text: i === 3 ? "thread 'delivery::tests::a_retry_starts_one_run' panicked at crates/intake/src/delivery.rs:214:9:" : `test delivery::tests::a_retry_starts_one_run ... panicked (case ${i})`,
+    })),
+    changes: [],
+  };
+}
+
+type Send = (status: number, body: unknown) => void;
+type Refuse = (status: number, code: string, message: string, details?: object) => void;
+
+interface Asked {
+  method: string;
+  parts: string[];
+  query: URLSearchParams;
+  body: any;
+  headers: Record<string, string | undefined>;
+  send: Send;
+  refuse: Refuse;
+}
+
+/** Changes the controller makes only for somebody who proved again that it is them. */
+const PRIVILEGED = [/\/service-accounts/, /worker-enrollments/, /\/admin\/workers\//, /\/(suspend|reactivate)$/, /\/admin\/policy$/];
+
+/** Answers a request about this part, or says that it is not for it. */
+export function handle(state: World, it: Office, { method, parts, query, body, headers, send, refuse }: Asked): boolean {
+  const [area = "", a = "", b = "", c = "", d = "", e = ""] = parts;
+  const path = `/${parts.join("/")}`;
+  const now = Date.now();
+  const roleIn = (slug: string) => state.tenants.find((tenant) => tenant.slug === slug)?.role ?? null;
+  const missing = () => (refuse(404, "not_found", "not found"), true);
+  const denied = () => (refuse(403, "forbidden", "not permitted"), true);
+  const ok = (value: unknown = { ok: true }, status = 200) => (send(status, value), true);
+  const invalid = (message: string) => (refuse(400, "invalid_request", message), true);
+
+  const change = method !== "GET";
+  if (change) it.changes.push({ method, path, body, headers: { "if-match": headers["if-match"], "idempotency-key": headers["idempotency-key"] } });
+  const needsProof = change && (PRIVILEGED.some((each) => each.test(path)) || body?.role === "admin" || (area === "tenants" && state.me.super_admin && roleIn(a) !== "admin" && ["members", "invitations"].includes(b)));
+
+  if (area === "queue" || (area === "workers" && !a)) {
+    const slug = query.get("tenant")!;
+    if (!roleIn(slug)) return missing();
+    if (area === "queue") {
+      const { jobs, total, paused } = it.queue[slug]!;
+      return ok({ jobs, total, truncated: total > jobs.length, placement_paused: paused });
+    }
+    const pools = it.pools.filter((pool) => pool.owner === slug || pool.grants.includes(slug));
+    return ok({ pools: pools.map(({ id, name, active, kind }) => ({ id, name, active, kind, workers: it.workers.filter(({ pool }) => pool === id).map(({ pool: _, ...worker }) => worker) })) });
+  }
+  if (area === "workers" && (b === "drain" || b === "undrain")) {
+    if (!state.me.super_admin) return denied();
+    const worker = it.workers.find((each) => each.id === a);
+    if (!worker) return missing();
+    worker.draining = b === "drain";
+    return ok({ worker: a, draining: worker.draining });
+  }
+  if (area === "orgs" && change) {
+    if (it.policy.tenant_creation === "super_admin_only" && !state.me.super_admin) return denied();
+    if (state.tenants.some(({ slug }) => slug === body.slug)) return refuse(409, "conflict", "slug already taken"), true;
+    state.tenants.push({ slug: body.slug, role: "admin", kind: "organization", membership: "app" });
+    state.repositories[body.slug] = [];
+    it.members[body.slug] = [];
+    it.settings[body.slug] = { ...it.settings.acme!, slug: body.slug, created_ms: now };
+    it.queue[body.slug] = { jobs: [], total: 0, paused: null };
+    return ok({ slug: body.slug, role: "admin" }, 201);
+  }
+  if (area === "grants" && method === "DELETE") {
+    const grant = Object.values(it.grants).flat().find((each) => each.id === a);
+    if (!grant) return missing();
+    grant.revoked = true;
+    return ok({ grant: a, revoked: true });
+  }
+
+  if (area === "admin") {
+    if (!state.me.super_admin) return denied();
+    if (needsProof && !state.me.stepped_up) return refuse(403, "forbidden", "step-up required", { step_up: true }), true;
+    return platform();
+  }
+  if (area !== "tenants") return false;
+  // The repository list, a repository's runs and stored objects are the other part's.
+  if (b === "objects" || (b === "repos" && !change && (!c || d === "runs"))) return false;
+  const settings = it.settings[a];
+  if (!settings || !(roleIn(a) || state.me.super_admin)) return missing();
+  const admin = roleIn(a) === "admin" || state.me.super_admin;
+  if (needsProof && !state.me.stepped_up) return refuse(403, "forbidden", "step-up required", { step_up: true }), true;
+  if (needsProof && state.me.super_admin && roleIn(a) !== "admin" && !body?.reason) return invalid("invalid reason");
+  return organization();
+
+  function organization(): boolean {
+    if (b === "settings") return ok({ ...settings, role: roleIn(a), ...(admin ? { auto_join: { applies: false, domains: [] } } : null) });
+    if (b === "sync") return ok({ now_ms: now, since_ms: now - DAY, repos: a === "acme" ? it.sync : [], next: null });
+    if (b === "runner-mode") {
+      if (!change) return ok(it.runner);
+      if (!admin) return denied();
+      if (body.enabled && it.runner.missing.length) return refuse(409, "conflict", "the GitHub App's installations do not grant what runner mode needs", { missing: it.runner.missing }), true;
+      it.runner.enabled = body.enabled;
+      return ok({ enabled: body.enabled, refused: body.enabled ? ["https://github.com/acme/handbook"] : [] });
+    }
+    if (b === "repos") return repository();
+    if (b === "secrets" || b === "secret-bindings") return secrets();
+    if (!admin) return denied();
+    if (b === "storage") return ok(it.storage);
+    if (b === "audit") return page(it.activity);
+    if (b === "members") return members();
+    if (b === "invitations") {
+      if (method === "GET") return ok({ invitations: it.invitations });
+      if (method === "DELETE") {
+        const invitation = it.invitations.find((each) => each.id === c);
+        if (!invitation) return missing();
+        invitation.state = "revoked";
+        return ok({ id: c, revoked: true });
+      }
+      it.invitations.unshift({ id: id("inv", 100 + it.invitations.length), email: body.email, role: body.role, expires_ms: now + body.expires_in_secs * 1000, state: "pending" });
+      return ok({ id: it.invitations[0]!.id, role: body.role, expires_ms: it.invitations[0]!.expires_ms, delivery: it.mail ? "email" : "link", ...(it.mail ? null : { token: `sntl_${"5e".repeat(32)}` }) }, 201);
+    }
+    if (b === "service-accounts") {
+      if (!c) {
+        const user = id("usr", 70 + it.members[a]!.length);
+        it.members[a]!.push({ user, display_name: body.name, username: null, kind: "service", role: body.role, active: true, source: "app", synced_ms: null });
+        return ok({ user, name: body.name, role: body.role }, 201);
+      }
+      if (!it.members[a]!.some(({ user, kind }) => user === c && kind === "service")) return missing();
+      if (d === "repos") return ok({ user: c, repo: e, access: body.access });
+      const grants = (it.grants[c] ??= []);
+      if (method === "GET") return ok({ grants });
+      const grant: Grant = { id: id("grt", 50 + grants.length), user: c, client_id: "service", kind: "service", scope: body.scope, tenant: "ten_1", repo: body.repo ? `repo_${body.repo}` : null, name: body.name, created_ms: now, expires_ms: now + body.expires_in_ms, last_used_ms: null, revoked: false };
+      grants.unshift(grant);
+      return ok({ grant: grant.id, refresh_token: `sntl_rt_${"7c".repeat(32)}`, expires_ms: grant.expires_ms, scope: body.scope }, 201);
+    }
+    return missing();
+  }
+
+  function members(): boolean {
+    const list = it.members[a]!;
+    if (method === "GET") return ok({ members: list, next: null });
+    const found = list.find(({ user }) => user === c);
+    if (method === "DELETE") {
+      if (!found) return missing();
+      list.splice(list.indexOf(found), 1);
+      return ok({ user: c, role: null });
+    }
+    const admins = list.filter(({ role }) => role === "admin");
+    if (found && admins.length === 1 && admins[0] === found && body.role !== "admin") return refuse(409, "conflict", "the tenant's last administrator keeps the admin role"), true;
+    if (found) found.role = body.role;
+    else if (c === NEWCOMER) list.push({ user: c, display_name: "New Person", username: null, kind: "person", role: body.role, active: true, source: "app", synced_ms: null });
+    else return missing();
+    return ok({ user: c, role: body.role });
+  }
+
+  function repository(): boolean {
+    const repos = state.repositories[a]!;
+    if (!c) {
+      if (!admin) return denied();
+      if (repos.some(({ name }) => name === body.name)) return refuse(409, "conflict", "repository name already taken"), true;
+      repos.push({ id: `repo_${body.name}`, name: body.name });
+      return ok({ id: `repo_${body.name}`, name: body.name }, 201);
+    }
+    if (!repos.some(({ name }) => name === c)) return missing();
+    if (d === "source") return ok(it.sources[c] ?? { bound: false });
+    if (d === "grants") return admin ? ok({ user: e, access: body.access }) : missing();
+    if (d === "storage") {
+      const repo = it.storage.repos.find(({ name }) => name === c)!;
+      if (body.quota_bytes === 0) return invalid("invalid quota");
+      repo.policy = policyOf(body);
+      repo.effective = { ...repo.effective, repo_quota_bytes: body.quota_bytes ?? 0 };
+      return ok({ policy: repo.policy, effective: repo.effective });
+    }
+    if (d === "durations") {
+      const { jobs, ...rest } = it.durations;
+      const wanted = query.get("job");
+      return ok({ ...rest, window: { ...rest.window, requested: Number(query.get("runs")) }, jobs: wanted ? jobs.filter(({ job }) => job === wanted) : jobs.map(({ samples: _, ...job }) => job) });
+    }
+    if (d === "compare") {
+      const samples = it.durations.jobs.flatMap(({ job, samples }) => (samples ?? []).map((sample) => ({ job, sample })));
+      const [base, head] = ["base", "head"].map((side) => samples.find(({ sample }) => sample.attempt === query.get(side)));
+      if (!base || !head) return missing();
+      const side = ({ sample }: typeof base) => ({ ...sample, present: true });
+      const delta = Object.fromEntries(Object.entries(head.sample.timings_ns).map(([phase, ns]) => [phase, ns - base.sample.timings_ns[phase as "steps"]!]));
+      return ok({ job: base.job, base: side(base), head: side(head), delta_ns: { ...delta, total: head.sample.total_ns! - base.sample.total_ns! } } satisfies Comparison);
+    }
+    if (d === "flakes") return ok(it.flaky);
+    if (d === "logs") {
+      const matches = it.matches.filter(({ text }) => text.includes(query.get("q")!));
+      // The first answer stops halfway, as one that has read its share does.
+      const more = !query.has("run") && matches.length > 3;
+      return ok({
+        matches: query.has("run") ? matches.slice(3) : matches.slice(0, 3),
+        attempts_scanned: 14,
+        scanned_bytes: 4 << 20,
+        expired_attempts: query.has("run") ? 2 : 0,
+        missing_logs: 0,
+        runs_in_window: Number(query.get("runs")),
+        next: more ? { run: runId(9), attempt: attemptId(91), after: 0, carry: null, runs: 9 } : null,
+        complete: !more,
+      });
+    }
+    return missing();
+  }
+
+  function secrets(): boolean {
+    const repo = query.get("repo") ?? "";
+    const writer = admin || roleIn(a) === "operator";
+    if (!repo && !admin) return denied();
+    const list = (it.secrets[repo] ??= []);
+    if (b === "secret-bindings") {
+      const [job, step] = [query.get("job") ?? "", query.get("step") ?? ""];
+      if (method === "GET") return ok({ tenant: "ten_1", repo, bindings: repo === "app" ? it.bindings : [], next: null });
+      it.bindings = it.bindings.filter((each) => !(each.name === c && each.job === job && each.step === step));
+      if (method === "DELETE") return ok({ bound: false });
+      const source = (body?.from_tenant ? it.secrets[""]! : list).find((each) => each.name === c && each.active);
+      if (!source || (body?.from_tenant && !it.allowed[c]?.includes(repo))) return missing();
+      it.bindings.push({ repo: `repo_${repo}`, job, step, name: c, secret: source.id, override_tenant: Boolean(body?.override_tenant) });
+      return ok({ tenant: "ten_1", binding: it.bindings.at(-1) });
+    }
+    if (d === "allow") {
+      const allowed = (it.allowed[c] ??= []);
+      if (method === "GET") return ok({ tenant: "ten_1", secret: c, repos: allowed.map((name) => ({ id: `repo_${name}`, name })), next: null });
+      it.allowed[c] = method === "PUT" ? [...allowed, repo] : allowed.filter((name) => name !== repo);
+      return ok({ allowed: method === "PUT" });
+    }
+    if (method === "GET") return ok({ tenant: "ten_1", repo: repo || null, secrets: list, next: null });
+    if (!writer) return denied();
+    const known = list.find(({ name }) => name === c);
+    const expected = Number(headers["if-match"]);
+    if (!headers["idempotency-key"]) return invalid("Idempotency-Key is required");
+    if (expected !== (known?.active ? known.version : 0)) return refuse(409, "conflict", "not allowed from the current state"), true;
+    if (method === "DELETE") known!.active = false;
+    else if (known) Object.assign(known, { active: true, version: known.version + 1, updated_ms: now });
+    else list.push({ id: id("sec", 20 + list.length), tenant: "ten_1", repo: repo || null, name: c, version: 1, active: true, created_ms: now, updated_ms: now });
+    return ok({ tenant: "ten_1", secret: list.find(({ name }) => name === c) });
+  }
+
+  function platform(): boolean {
+    if (a === "tenants") {
+      if (!b && method === "GET") return ok({ tenants: it.tenants, next: null });
+      if (!b) {
+        if (it.tenants.some(({ slug }) => slug === body.slug)) return refuse(409, "conflict", "slug already taken"), true;
+        it.tenants.push({ ...it.tenants[0]!, id: `ten_${body.slug}`, slug: body.slug, members: 0, usage_bytes: 0, used_percent: 0 });
+        it.settings[body.slug] = { ...it.settings.acme!, slug: body.slug, created_ms: now };
+        it.members[body.slug] = [];
+        state.repositories[body.slug] = [];
+        return ok({ id: `ten_${body.slug}`, slug: body.slug }, 201);
+      }
+      const tenant = it.tenants.find(({ slug }) => slug === b);
+      if (!tenant) return missing();
+      if (c === "storage") {
+        it.storage.policy = policyOf(body);
+        it.storage.effective = { ...it.storage.effective, tenant_quota_bytes: body.quota_bytes ?? 100 * GIB };
+        return ok({ policy: it.storage.policy, effective: it.storage.effective });
+      }
+      tenant.active = c === "reactivate";
+      return ok(c === "suspend" ? { active: false, tokens_revoked: 3, invitations_revoked: 1, jobs_canceled: 1, jobs_cancel_requested: 1 } : { active: true });
+    }
+    if (a === "registrations") {
+      if (!b) return ok({ pending: it.applications });
+      it.applications = it.applications.filter(({ user }) => user !== b);
+      return ok({ user: b, approved: c === "approve" });
+    }
+    if (a === "policy") return change ? ok((it.policy = body)) : ok(it.policy);
+    if (a === "storage") return ok(it.platformStorage);
+    if (a === "backups") {
+      if (change) it.backups.scheduler!.running = true;
+      return change ? ok({ started: true }, 202) : ok(it.backups);
+    }
+    if (a === "audit") return page(it.audit);
+    if (a === "pools") {
+      if (!b && !change) return ok({ pools: it.pools });
+      if (!b) {
+        if (it.pools.some(({ name }) => name === body.name)) return refuse(409, "conflict", "pool name already taken"), true;
+        it.pools.push({ id: `pool_${body.name}`, name: body.name, kind: body.kind, owner: body.tenant ?? null, active: true, grants: [], workers: 0 });
+        return ok({ id: `pool_${body.name}`, name: body.name }, 201);
+      }
+      const pool = it.pools.find((each) => each.id === b)!;
+      if (!it.tenants.some(({ slug, active }) => slug === d && active)) return missing();
+      pool.grants = method === "PUT" ? [...pool.grants, d] : pool.grants.filter((slug) => slug !== d);
+      return ok({ pool: b, granted: method === "PUT" });
+    }
+    if (a === "workers") {
+      if (!b) return ok({ workers: it.hosts, upgrade_command: "sudo sentinel-worker upgrade" });
+      const host = it.hosts.find((each) => each.id === b);
+      if (!host) return missing();
+      if (c === "uninstall") {
+        host.uninstall_requested_ms = now;
+        return ok({ worker: b, uninstall: "requested" }, 202);
+      }
+      host.host.approved = body;
+      return ok(host.host);
+    }
+    if (a === "worker-setup") return ok(it.setup);
+    if (a === "worker-enrollments") {
+      if (!b && !change) return ok({ enrollments: it.enrollments, next_before: null });
+      if (!b) {
+        const issued: Enrollment = { id: id("tok", 1 + it.enrollments.length), pool: body.pool, state: "waiting", created_ms: now, expires_ms: now + body.lifetime_ms, host: { cpu_millis: body.cpu_millis, memory_bytes: body.memory_bytes, disk_bytes: body.disk_bytes, priority: body.priority }, worker: null };
+        it.enrollments.unshift(issued);
+        const secret = `sntl_${"9d".repeat(32)}`;
+        const script = { url: "https://ci.example.test/api/v1/worker/install.sh", sha256: "4f".repeat(32) };
+        const command = `f=$(mktemp) && curl -fsSL ${script.url} -o "$f" \\\n  && echo "${script.sha256}  $f" | sha256sum -c --quiet - \\\n  && $(command -v sudo) sh "$f" install${body.name ? ` --name ${body.name}` : ""} <<'EOF'\n${secret}\nEOF\n`;
+        return ok({ id: issued.id, pool: issued.pool, expires_ms: issued.expires_ms, host: issued.host, command, secret, script }, 201);
+      }
+      const enrollment = it.enrollments.find((each) => each.id === b);
+      if (!enrollment) return missing();
+      if (method === "DELETE") {
+        enrollment.state = "withdrawn";
+        return ok(null, 204);
+      }
+      return ok({ ...enrollment, machine: enrollment.worker ? it.hosts.find((each) => each.id === enrollment.worker) : null });
+    }
+    return missing();
+  }
+
+  /** A list of events, newest first, a page at a time. */
+  function page(events: { seq: number }[]): boolean {
+    const [before, limit] = [Number(query.get("before") ?? Infinity), Number(query.get("limit") ?? 100)];
+    const shown = events.filter(({ seq }) => seq < before).slice(0, limit);
+    return ok({ events: shown, next: shown.length === limit ? shown.at(-1)!.seq : null });
+  }
+}
+
+const ms = (secs: number | null | undefined) => (secs === null || secs === undefined ? null : secs * 1000);
+const policyOf = (body: any): StoragePolicy => ({
+  quota_bytes: body.quota_bytes ?? null,
+  log_retention_ms: ms(body.log_retention_secs),
+  artifact_retention_ms: ms(body.artifact_retention_secs),
+  soft_percent: body.soft_percent ?? null,
+  hard_percent: body.hard_percent ?? null,
+});
+
+interface Arrangement {
+  /** The reader administers the platform, or acme. Both have proved that it is them, unless `proven` says otherwise. */
+  platform?: boolean;
+  admin?: boolean;
+  proven?: boolean;
+  mfa?: boolean;
+  /** The reader is no member of acme. */
+  outside?: boolean;
+  /** Every reason a job can wait for and every state a worker can be in. */
+  everything?: boolean;
+  /** Moves the newest enrollment on. */
+  enroll?: Enrollment["state"];
+  set?: Partial<Office>;
+}
+
+/** `POST /__fake/office`: changes what the office holds. */
+export function arrange(state: World, it: Office, input: Arrangement) {
+  if (input.platform !== undefined) state.me.super_admin = input.platform;
+  if (input.admin) state.tenants.find(({ slug }) => slug === "acme")!.role = "admin";
+  if (input.platform || input.admin) state.me.stepped_up = true;
+  if (input.proven !== undefined) state.me.stepped_up = input.proven;
+  if (input.mfa !== undefined) {
+    state.me.mfa = input.mfa;
+    state.account.security.mfa = { enrolled: input.mfa, pending: false, recovery_codes_remaining: input.mfa ? 10 : 0 };
+  }
+  if (input.outside) state.tenants = state.tenants.filter(({ slug }) => slug !== "acme");
+  if (input.everything) everything(it);
+  if (input.set) Object.assign(it, input.set);
+  if (input.enroll) {
+    const enrollment = it.enrollments[0]!;
+    enrollment.state = input.enroll;
+    if (input.enroll === "enrolled" || input.enroll === "connected") {
+      if (!enrollment.worker) {
+        enrollment.worker = id("wrk", 9);
+        it.hosts.push({ ...structuredClone(it.hosts[0]!), id: enrollment.worker, name: "build-9", pool: enrollment.pool });
+      }
+      it.hosts.at(-1)!.connected = it.hosts.at(-1)!.ready = input.enroll === "connected";
+    }
+  }
+}
+
+function everything(it: Office, now = Date.now()) {
+  const reasons: QueuedJob["reason"][] = [
+    { code: "no_matching_worker", cpu_short: 16_000, memory_short: 32 * GIB },
+    { code: "disk_short", disk_short: 80 * GIB },
+    { code: "worker_offline" },
+    { code: "arch_mismatch" },
+    { code: "label_missing" },
+    { code: "runtime_missing", os: "linux", isolation: "microvm" },
+    { code: "policy", detail: "unapproved image" },
+    { code: "resource_lock", resource: "staging-database" },
+    { code: "storage", detail: "disk_below_watermark" },
+    { code: "dependency" },
+    { code: "capacity" },
+    { code: "drain" },
+    { code: "concurrency_limit" },
+    { code: "fairness_hold" },
+    { code: "locality_wait" },
+    { code: "ready" },
+  ];
+  const jobs = reasons.map((reason, i): QueuedJob => ({ job: id("job", 100 + i), run: runId(i < 9 ? 4 : 1), repo: i < 9 ? "repo_web" : "repo_app", age_ms: (reasons.length - i) * 61_000, reason }));
+  it.queue.acme = { jobs, total: 340, paused: "disk_below_watermark" };
+
+  const [worker, host] = [it.workers[0]!, it.hosts[0]!];
+  const add = (n: number, name: string, seen: Partial<Worker>, record: Partial<Host> = {}) => {
+    const machine = { ...structuredClone(worker), ...seen, id: id("wrk", n), name };
+    const { arch, connected, last_seen_ms, software } = machine;
+    it.workers.push(machine);
+    it.hosts.push({ ...structuredClone(host), id: machine.id, name, arch, connected, last_seen_ms, software, ...record });
+  };
+  const capped = structuredClone(host.host);
+  capped.approved = { cpu_millis: 8000, memory_bytes: 32 * GIB, disk_bytes: 100 * GIB, priority: 10 };
+  capped.effective = { cpu_millis: 8000, memory_bytes: 32 * GIB, disk_bytes: 100 * GIB };
+  capped.over_cap = { over: true, cpu_millis: 4000, memory_bytes: 0, disk_bytes: 0 };
+  add(20, "unfit-1", { held_attempts: 0 }, { ready: false, isolation: [] });
+  add(21, "leaving-1", { draining: true, draining_since_ms: now - HOUR }, { uninstall_requested_ms: now - 5 * 60_000 });
+  add(22, "capped-1", {}, { host: capped });
+  add(23, "older-1", { software: "sentinel 0.1.7" }, { outdated: true });
+  add(24, "silent-1", { connected: false, last_seen_ms: null, transport: null, capacity: undefined, cache_bytes: undefined, held_attempts: 0 }, { ready: false, source: null });
+}

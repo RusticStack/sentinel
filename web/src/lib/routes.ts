@@ -24,7 +24,9 @@ export interface FeedFilter {
   repo?: string;
   by?: "ref" | "pr" | "sha";
   q?: string;
-  before?: string;
+  state?: string;
+  /** Where the page goes on from. */
+  after?: string;
 }
 
 export function feedHref(filter: FeedFilter = {}): Route {

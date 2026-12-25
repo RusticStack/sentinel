@@ -25,7 +25,10 @@ export interface Line {
   text: string;
   /** No newline seen yet: the stream's next frame continues it. */
   open: boolean;
-  /** 1-based number in the whole log; 0 while unknown because the lines before it were never read. */
+  /**
+   * 1-based number in the whole log, as every reader of it counts: by newlines, whichever stream wrote them. Lines that
+   * two streams wrote into each other share one. 0 for what is not output.
+   */
   number: number;
 }
 
@@ -33,6 +36,12 @@ export interface Line {
 const LOOK_BACK = 64;
 
 type Gaps = [number, number][];
+
+/** A stretch of frames; `first_line` is the line of the whole log on which the first of them starts. */
+export interface Stretch {
+  frames: LogFrame[];
+  first_line: number | null;
+}
 
 const isOutput = (line: Line) => line.kind === "stdout" || line.kind === "stderr";
 
@@ -49,12 +58,15 @@ export class LogWindow {
   }
 
   /** Adds frames that follow the held ones. */
-  append(frames: LogFrame[], gaps: Gaps): void {
+  append({ frames, first_line }: Stretch, gaps: Gaps): void {
+    let next = first_line ?? 0;
     for (const frame of frames) {
+      const pieces = frame.text.split("\n");
+      const number = next;
+      next += pieces.length - 1;
       if (frame.seq <= this.to) continue;
       this.#gap(gaps, this.to, frame.seq, frame.step);
       if (this.lines.at(-1)?.step !== frame.step || !this.lines.length) this.#push("step", frame.step, frame.seq, -1, "", false);
-      const pieces = frame.text.split("\n");
       // Text that ends in a newline ends its last line; it does not begin an empty one.
       const ended = pieces.at(-1) === "";
       if (ended) pieces.pop();
@@ -66,17 +78,17 @@ export class LogWindow {
           before.last = frame.seq;
           before.open = open;
           this.chars += pieces[row]!.length;
-        } else this.#push(frame.stream, frame.step, frame.seq, row, pieces[row]!, open);
+        } else this.#push(frame.stream, frame.step, frame.seq, row, pieces[row]!, open, number + row);
       }
       this.to = frame.seq;
     }
   }
 
   /** Adds frames that come before the held ones; `after` is where the read of them began. Returns the lines gained. */
-  prepend(frames: LogFrame[], gaps: Gaps, after: number): number {
+  prepend(stretches: Stretch[], gaps: Gaps, after: number): number {
     const held = this.lines.length;
     const earlier = new LogWindow(after);
-    earlier.append(frames.filter((frame) => frame.seq <= this.from), gaps);
+    for (const { frames, first_line } of stretches) earlier.append({ frames: frames.filter((frame) => frame.seq <= this.from), first_line }, gaps);
     const first = this.lines[0];
     if (first && earlier.lines.length) {
       earlier.#gap(gaps, earlier.to, first.seq, first.step);
@@ -98,7 +110,6 @@ export class LogWindow {
     this.lines = earlier.lines.concat(this.lines);
     this.chars += earlier.chars;
     this.from = after;
-    this.#number(this.lines.length - held);
     return this.lines.length - held;
   }
 
@@ -174,25 +185,9 @@ export class LogWindow {
     }
   }
 
-  #push(kind: LineKind, step: number, seq: number, row: number, text: string, open: boolean) {
-    const line: Line = { kind, step, seq, row, last: kind === "step" ? seq - 1 : seq, text, open, number: 0 };
-    if (isOutput(line)) {
-      const before = this.lines.findLast(isOutput);
-      line.number = before ? before.number && before.number + 1 : this.from === 0 ? 1 : 0;
-    }
-    this.lines.push(line);
+  #push(kind: LineKind, step: number, seq: number, row: number, text: string, open: boolean, number = 0) {
+    this.lines.push({ kind, step, seq, row, last: kind === "step" ? seq - 1 : seq, text, open, number });
     this.chars += text.length;
-  }
-
-  /** Numbers the first `gained` lines back from the ones that follow, or everything once the start is held. */
-  #number(gained: number) {
-    if (this.from === 0) {
-      let number = 0;
-      for (const line of this.lines) if (isOutput(line)) line.number = ++number;
-      return;
-    }
-    let number = this.lines.find((line, i) => i >= gained && isOutput(line))?.number ?? 0;
-    for (let i = gained - 1; i >= 0; i--) if (isOutput(this.lines[i]!)) this.lines[i]!.number = number && --number;
   }
 
   #drop(at: number, n: number) {

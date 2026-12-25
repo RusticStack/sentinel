@@ -18,6 +18,8 @@ export function front(ports: { controller: number; web: number }): Server {
       (answer) => {
         response.writeHead(answer.statusCode!, answer.headers);
         answer.pipe(response);
+        // An answer that breaks off must not look like one that ended.
+        answer.on("error", () => response.destroy());
       },
     );
     // A dead upstream looks to the browser like any broken connection.

@@ -24,7 +24,7 @@ function caddy(address: string): boolean {
 
 test("nginx, Caddy and the tests split the origin alike", () => {
   const controller = ["/api/v1/me", "/api/v1/runs/x/wait?since=1", "/oauth/token", "/auth/github/start", "/.well-known/oauth-authorization-server", "/dl/abc", "/mcp", "/device", "/device?code=1"];
-  const web = ["/", "/login?next=/api/v1/me", "/runs/run_1", "/aggregate/feed", "/_next/static/x.js", "/healthz", "/metrics", "/apiary", "/devices", "/mcp/x", "/api/v2/x"];
+  const web = ["/", "/login?next=/api/v1/me", "/runs/run_1", "/aggregate/run/run_1", "/_next/static/x.js", "/healthz", "/metrics", "/apiary", "/devices", "/mcp/x", "/api/v2/x"];
   for (const [addresses, expected] of [[controller, true], [web, false]] as const) {
     for (const address of addresses) {
       assert.equal(CONTROLLER.test(address), expected, `the tests' front: ${address}`);

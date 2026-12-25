@@ -109,7 +109,13 @@ fi
 set +e
 # Through a file: a container the command leaves behind would hold a pipe, and this connection, open.
 : >"$root/log"
-bash -lc 'PATH=$HOME/.cargo/bin:$HOME/.local/bin:$PATH; eval "$1"' command "$command" </dev/null >"$root/log" 2>&1 9<&- &
+bash -lc '
+  # After the profile, which may name the runtime directory of a login session.
+  PATH=$HOME/.cargo/bin:$HOME/.local/bin:$PATH
+  export XDG_RUNTIME_DIR=$1
+  [ -S "/run/user/$(id -u)/bus" ] || unset DBUS_SESSION_BUS_ADDRESS
+  eval "$2"
+' command "$root/run" "$command" </dev/null >"$root/log" 2>&1 9<&- &
 tail -n +1 -f --pid=$! "$root/log" 9<&-
 wait $!
 REMOTE

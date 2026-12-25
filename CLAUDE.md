@@ -8,7 +8,9 @@ Linux-only roles; the CLI runs everywhere. `web/` is the interface (Next.js, a f
 
 1. **A wrong green is the worst bug this project can have.** Never trade correctness, durability or tenant isolation for anything.
 2. **Speed is the product.** On hot paths (dispatch, worker link, logs, cache, store) avoid every allocation, copy, syscall, lock and database round trip the work does not need.
-3. **Smaller is better.** One implementation per concept; delete before adding; no option, trait or table for a future user.
+3. **Light and clean.** Little memory, no work at rest, small binaries, few dependencies, and interfaces that are small, consistent and hard to misuse. One implementation per concept; delete before adding; no option, trait or table for a future user.
+
+Dependencies stay current across major versions, security first. Replace one when an alternative is faster, safer, lighter or has a clearly better API; measure what can be measured.
 
 Everything has a bound: memory, queues, disk, rows, retries, time. One tenant, one bad row or one slow peer must never stop the others.
 

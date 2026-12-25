@@ -10,9 +10,9 @@ import type {
   JobTimes,
   Me,
   Pipeline,
+  Place,
   Run,
   RunState,
-  RunSummary,
   Tenant,
 } from "../../src/api/types.ts";
 import { type AccountWorld, accountWorld } from "./account.ts";
@@ -38,7 +38,7 @@ export interface World {
   csrf: string;
   tenants: Tenant[];
   repositories: Record<string, { id: string; name: string }[]>;
-  listed: (RunSummary & { repo: string })[];
+  /** The feed is made of these, so whatever happens to a run shows in every place. */
   runs: Map<string, { run: Run; version: number }>;
   pipelines: Map<string, Pipeline>;
   artifacts: Map<string, ArtifactDetail[]>;
@@ -72,16 +72,30 @@ function job(n: number, name: string, state: JobState, start: number, marks: num
   };
 }
 
-export function run(n: number, repo: string, state: RunState, created: number, jobs: Job[], extra: Partial<Run> = {}): Run {
+const PLACES: Record<string, Place> = {
+  repo_app: { tenant: "acme", name: "app" },
+  repo_web: { tenant: "acme", name: "storefront-web" },
+  repo_infra: { tenant: "acme", name: "infrastructure" },
+  repo_dots: { tenant: "dana", name: "dotfiles" },
+};
+
+type Origin = Pick<Run, "trigger" | "ref" | "pr" | "subject" | "author">;
+const push = (branch: string, subject: string, author: string): Origin => ({ trigger: "push", ref: `refs/heads/${branch}`, pr: null, subject, author });
+const pull = (pr: number, branch: string, subject: string, author: string): Origin => ({ trigger: "pull_request", ref: `refs/heads/${branch}`, pr, subject, author });
+const schedule: Origin = { trigger: "schedule", ref: "refs/heads/main", pr: null, subject: null, author: null };
+
+export function run(n: number, repo: string, state: RunState, created: number, origin: Origin, jobs: Job[], extra: Partial<Run> = {}): Run {
+  const repository = PLACES[repo]!;
   return {
     id: runId(n),
-    tenant: "ten_1",
+    tenant: repository.tenant === "acme" ? "ten_1" : "ten_2",
     repo,
+    repository,
     sha: sha(n),
     created_ms: created,
     cancel_requested: false,
     state,
-    trigger: "push",
+    ...origin,
     pipeline: ".sentinel.yml",
     jobs,
     ...extra,
@@ -111,6 +125,23 @@ const PLAN: Pipeline = {
     { name: "deploy-to-staging-environment", needs: ["test", "build"], image: IMAGE, cpu_millis: 1000, memory_bytes: 2 ** 30, steps: [{ id: "ship", timeout_secs: 600 }] },
   ],
 };
+
+/** A run of the two usual jobs that went as its state says. Its test job's attempt is `attemptId(n * 10 + 1)`. */
+function usual(n: number, repo: string, state: RunState, created: number, origin: Origin, seconds = 60): Run {
+  const [test, lint] = [n * 10 + 1, n * 10 + 2];
+  const linted = job(lint, "lint", "passed", created, [0, 2, 8, 39, 41]);
+  const tested = (outcome: JobState, extra?: Partial<Job>) => job(test, "test", outcome, created, [41, 43, 52, 52 + seconds, 54 + seconds], extra);
+  const jobs: Partial<Record<RunState, Job[]>> = {
+    pending: [job(lint, "lint", "queued", created, [0]), job(test, "test", "blocked", created, [])],
+    passed: [linted, tested("passed")],
+    failed: [linted, tested("failed", { failure_class: "step_failed" })],
+    infra_failed: [linted, tested("infra_failed", { failure_class: "worker_lost", log_state: "incomplete" })],
+    timed_out: [linted, tested("timed_out", { failure_class: "timed_out" })],
+    canceled: [linted, tested("canceled", { cancel_requested: true })],
+    skipped: [job(lint, "lint", "skipped", created, []), job(test, "test", "skipped", created, [])],
+  };
+  return run(n, repo, state, created, origin, jobs[state]!, { cancel_requested: state === "canceled" });
+}
 
 function failure(attempt: string): Failure {
   return {
@@ -167,9 +198,6 @@ function artifact(n: number, name: string, job_name: string, created: number, fi
     job: jobId(22),
     job_name,
     attempt: FAILED_ATTEMPT,
-    repo: "repo_app",
-    github_run: null,
-    github_job: null,
     name,
     state: "captured",
     manifest_version: 1,
@@ -187,6 +215,36 @@ function artifact(n: number, name: string, job_name: string, created: number, fi
   };
 }
 
+/** What the test job of a usual run printed. */
+function usualLog({ state }: Job): GrowingLog {
+  const log = new GrowingLog().add(0, "Fetching the toolchain\nrustc 1.97.0\n");
+  for (let i = 1; i <= 8; i++) log.add(1, `test store::case_${String(i).padStart(3, "0")} ... ok\n`);
+  if (state === "infra_failed") {
+    log.overdue = true;
+    return log.add(1, "test store::case_009 ... ");
+  }
+  if (state === "timed_out") log.lose(4).add(1, "test store::recovers_after_power_loss has been running for over 60 seconds\n");
+  if (state === "failed") log.add(1, "test store::case_009 ... FAILED\n").add(1, "error: test failed, to rerun pass `-p store`\n", "stderr");
+  if (state === "passed") log.add(1, "\ntest result: ok. 9 passed; 0 failed\n").add(2, "Report stored\n");
+  return log.finish();
+}
+
+/** Why a usual run's test job did not pass. */
+function usualFailure({ id, attempt, state, failure_class }: Job, run: string): Failure {
+  const lost = state === "infra_failed";
+  return {
+    ...failure(attempt!),
+    run,
+    job: id,
+    authoritative: { current_attempt: true, job_state: state, failure_class },
+    failed_step: lost ? null : { index: 1, id: "unit tests", outcome: state === "timed_out" ? "timed_out" : "failed", exit_code: state === "failed" ? 101 : null, signal: null },
+    reports: [],
+    tail: { frames: usualLog({ state } as Job).frames.slice(-3).map(({ seq, ...frame }) => ({ sequence: seq, ...frame })) },
+    truncated: false,
+    log_complete: !lost,
+  };
+}
+
 const digest = (n: number) => n.toString(16).padStart(64, "a3f7");
 const file = (n: number, path: string, len: number, preview: "text" | "image" | null) => ({ path, digest: digest(n), len, mode: 0o644, preview });
 
@@ -196,7 +254,7 @@ export function world(now = Date.now()): World {
   const failedStart = now - 26 * minute;
   const passedStart = now - 3 * 60 * minute;
 
-  const live = run(1, "repo_app", "active", liveStart, [
+  const live = run(1, "repo_app", "active", liveStart, push("main", "Keep deliveries in order when GitHub sends them twice", "Dana Okafor"), [
     job(11, "lint", "passed", liveStart, [0, 2, 9, 41, 42]),
     job(12, "test", "running", liveStart, [42, 44, 55]),
     job(13, "build", "preparing", liveStart, [42, 71]),
@@ -207,15 +265,34 @@ export function world(now = Date.now()): World {
     "repo_app",
     "failed",
     failedStart,
+    pull(128, "retry-deliveries", "Retry deliveries without starting a second run", "rui"),
     [
       job(21, "lint", "passed", failedStart, [0, 1, 6, 38, 39]),
       job(22, "test", "failed", failedStart, [39, 40, 52, 118, 121], { failure_class: "step_failed", fence: 2 }),
       job(23, "build", "passed", failedStart, [39, 66, 74, 201, 204], { outputs: { image: "registry.example/app@sha256:41f0c2", version: "2.14.0-rc.3" } }),
       job(24, "deploy-to-staging-environment", "skipped", failedStart, []),
     ],
-    { trigger: "pull_request", actor: { user_id: "usr_1", display_name: "Dana Okafor" } },
+    { actor: { user_id: "usr_1", display_name: "Dana Okafor" } },
   );
-  const passed = run(3, "repo_app", "passed", passedStart, [job(31, "test", "passed", passedStart, [0, 3, 14, 1290, 1296])]);
+  const passed = run(3, "repo_app", "passed", passedStart, push("main", "Read deliveries from the outbox in one transaction", "Mina Haddad"), [job(31, "test", "passed", passedStart, [0, 3, 14, 1290, 1296])]);
+
+  const ago = (minutes: number) => now - minutes * minute;
+  const work: [subject: string, author: string][] = [
+    ["Say which pool a job waits for", "Rui Tavares"],
+    ["Render <b>totals</b> & \"quotes\" as text", "Mina Haddad"],
+    ["Bump the toolchain", "renovate[bot]"],
+    ["Move the retention sweep out of the write transaction, bound it by rows and by time, and say in the log how far it came each time it stops", "Dana Okafor"],
+  ];
+  const others = [
+    usual(4, "repo_web", "pending", ago(0.5), push("checkout/one-page-with-saved-addresses", "Check out on one page, with saved addresses", "Ines Carvalho")),
+    usual(5, "repo_infra", "infra_failed", ago(41), schedule),
+    usual(6, "repo_web", "passed", ago(58), push("main", "Fix the total when a voucher covers all of it", "Ines Carvalho"), 412),
+    usual(7, "repo_dots", "canceled", ago(72), push("wip", "wip", "Dana Okafor"), 9),
+    usual(8, "repo_infra", "timed_out", ago(95), pull(77, "terraform-upgrade", "Upgrade Terraform", "rui"), 3600),
+    usual(9, "repo_app", "passed", ago(312), pull(128, "retry-deliveries", "Retry deliveries without starting a second run", "rui")),
+    usual(10, "repo_web", "skipped", ago(1500), pull(41, "docs", "Describe the release process", "mina-h")),
+    ...Array.from({ length: 24 }, (_, i) => usual(40 + i, "repo_app", i % 7 === 3 ? "failed" : "passed", ago(2000 + i * 180), push("main", ...work[i % 4]!), 40 + i)),
+  ];
 
   const steps = new Map<string, AttemptSteps>();
   const settled = (attempt: string, list: Extract<AttemptSteps, { present: true }>["steps"]) =>
@@ -243,21 +320,51 @@ export function world(now = Date.now()): World {
   cached(attemptId(23), "miss", 0);
   cached(attemptId(11), "hit", 734 << 20);
 
+  const failures = new Map([
+    [FAILED_ATTEMPT, failure(FAILED_ATTEMPT)],
+    [EARLIER_ATTEMPT, failure(EARLIER_ATTEMPT)],
+  ]);
+
   const lint = new GrowingLog().add(0, "    Checking intake v2.14.0\n    Finished `dev` profile in 31.88s\n").finish();
   const growing = new GrowingLog().add(0, "Fetching the toolchain\n");
   for (let i = 1; i <= 30; i++) growing.add(1, `test intake::case_${String(i).padStart(3, "0")} ... ok\n`);
 
-  const summary = (n: number, repo: string, state: RunState, ago: number, ref: string | null, pr: number | null, trigger: string) => ({
-    id: runId(n),
-    sha: sha(n),
-    created_ms: now - ago * minute,
-    state,
-    trigger,
-    ref,
-    pr,
-    repo,
-  });
-  const main = "refs/heads/main";
+  const logs = new Map<string, FakeLog>([
+    [attemptId(11), lint],
+    [attemptId(21), lint],
+    [attemptId(23), lint],
+    [LIVE_ATTEMPT, growing],
+    [FAILED_ATTEMPT, testLog()],
+    [EARLIER_ATTEMPT, testLog()],
+    [BULK_ATTEMPT, bulkLog(BULK_BYTES)],
+  ]);
+
+  for (const { id, jobs } of others) {
+    for (const each of jobs) {
+      const { attempt, state, name } = each;
+      if (!attempt) continue;
+      if (name === "lint") {
+        logs.set(attempt, lint);
+        settled(attempt, [{ index: 0, id: "clippy", outcome: "passed", duration_ns: 31e9 }]);
+        cached(attempt, "hit", 734 << 20);
+        continue;
+      }
+      logs.set(attempt, usualLog(each));
+      if (state === "failed" || state === "timed_out" || state === "infra_failed") failures.set(attempt, usualFailure(each, id));
+      // Whoever lost its worker has no record of its steps.
+      if (state === "infra_failed") continue;
+      const outcome = state === "canceled" ? "signaled" : state === "timed_out" || state === "failed" ? state : "passed";
+      settled(attempt, [
+        { index: 0, id: "prepare", outcome: "passed", duration_ns: 3.1e9 },
+        { index: 1, id: "unit tests", outcome, ...(state === "failed" ? { exit_code: 101 } : null), duration_ns: each.timestamps.finalizing_ms! * 1e6 - each.timestamps.running_ms! * 1e6 },
+        { index: 2, id: "report", outcome: state === "passed" ? "passed" : "not_run" },
+      ]);
+      cached(attempt, "hit", 1.6 * 2 ** 30);
+    }
+  }
+  // The oldest runs outlive their logs.
+  for (const { jobs } of others.slice(-4)) for (const { attempt } of jobs) logs.set(attempt!, Object.assign(new GrowingLog().finish(), { expired_ms: now - 3 * 86_400_000 }));
+
   return {
     account: accountWorld(now),
     me: {
@@ -289,21 +396,9 @@ export function world(now = Date.now()): World {
       ],
       dana: [{ id: "repo_dots", name: "dotfiles" }],
     },
-    listed: [
-      { ...summary(1, "app", "active", 0, main, null, "push"), created_ms: liveStart },
-      summary(4, "storefront-web", "pending", 0.5, "refs/heads/checkout/one-page-with-saved-addresses", null, "push"),
-      { ...summary(2, "app", "failed", 26, "refs/heads/retry-deliveries", 128, "pull_request"), created_ms: failedStart },
-      summary(5, "infrastructure", "infra_failed", 41, main, null, "schedule"),
-      summary(6, "storefront-web", "passed", 58, main, null, "push"),
-      summary(7, "dotfiles", "canceled", 72, "refs/heads/wip", null, "push"),
-      summary(8, "infrastructure", "timed_out", 95, "refs/heads/terraform-upgrade", 77, "pull_request"),
-      { ...summary(3, "app", "passed", 180, main, null, "push"), created_ms: passedStart },
-      summary(9, "app", "passed", 312, "refs/heads/retry-deliveries", 128, "pull_request"),
-      summary(10, "storefront-web", "skipped", 1500, "refs/heads/docs", 41, "pull_request"),
-      ...Array.from({ length: 24 }, (_, i) => summary(40 + i, "app", i % 7 === 3 ? "failed" : "passed", 2000 + i * 180, main, null, "push")),
-    ],
-    runs: new Map([live, failed, passed].map((value) => [value.id, { run: value, version: 1 }])),
+    runs: new Map([live, failed, passed, ...others].map((value) => [value.id, { run: value, version: 1 }])),
     pipelines: new Map([
+      ...others.map(({ id }): [string, Pipeline] => [id, { jobs: PLAN.jobs.slice(0, 2) }]),
       [LIVE, PLAN],
       [FAILED, PLAN],
       [PASSED, { jobs: [{ ...PLAN.jobs[1]!, needs: [] }] }],
@@ -331,18 +426,7 @@ export function world(now = Date.now()): World {
     ]),
     steps,
     caches,
-    failures: new Map([
-      [FAILED_ATTEMPT, failure(FAILED_ATTEMPT)],
-      [EARLIER_ATTEMPT, failure(EARLIER_ATTEMPT)],
-    ]),
-    logs: new Map<string, FakeLog>([
-      [attemptId(11), lint],
-      [attemptId(21), lint],
-      [attemptId(23), lint],
-      [LIVE_ATTEMPT, growing],
-      [FAILED_ATTEMPT, testLog()],
-      [EARLIER_ATTEMPT, testLog()],
-      [BULK_ATTEMPT, bulkLog(BULK_BYTES)],
-    ]),
+    failures,
+    logs,
   };
 }

@@ -33,9 +33,6 @@ func (c *controller) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	c.mu.Lock()
 	c.requests = append(c.requests, r)
 	body, ok := c.answers[r.URL.Path]
-	if after := r.URL.Query().Get("after"); after != "" {
-		body, ok = c.answers[r.URL.Path+"?after="+after]
-	}
 	status := c.broken[r.URL.Path]
 	c.mu.Unlock()
 	switch {
@@ -57,7 +54,6 @@ func serve(t *testing.T, c *controller, clientHeader string) *httptest.Server {
 	server := New(upstream.URL, clientHeader)
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /run/{id}", server.Run)
-	mux.HandleFunc("GET /feed", server.Feed)
 	front := httptest.NewServer(mux)
 	t.Cleanup(front.Close)
 	return front
@@ -114,18 +110,16 @@ func equal(t *testing.T, what string, got, want any) {
 func aRun() *controller {
 	run := "/api/v1/runs/" + runName
 	return &controller{broken: map[string]int{}, answers: map[string]string{
-		run: `{"repo":"repo_1","sha":"0123456789abcdef","jobs":[
+		run: `{"jobs":[
 			{"id":"job_1","name":"lint","state":"passed","terminal":true,"attempt":"att_1"},
 			{"id":"job_2","name":"test","state":"failed","terminal":true,"attempt":"att_2"},
 			{"id":"job_3","name":"build","state":"running","terminal":false,"attempt":"att_3"},
 			{"id":"job_4","name":"ship","state":"skipped","terminal":true,"attempt":null}]}`,
-		run + "/pipeline":                     `{"jobs":[{"name":"lint"}]}`,
-		run + "/artifacts":                    `{"tenant":"acme","artifacts":[{"id":"a"}]}`,
-		"/api/v1/tenants/acme/repos":          `{"repos":[{"id":"repo_0","name":"x"},{"id":"repo_1","name":"app"}]}`,
-		"/api/v1/tenants/acme/repos/app/runs": `{"runs":[{"id":"run_other","pr":1},{"id":"` + runName + `","ref":"refs/heads/main","pr":7}]}`,
-		"/api/v1/attempts/att_1/summary":      `{"present":true,"caches":[]}`,
-		"/api/v1/attempts/att_2/summary":      `{"present":true,"caches":[]}`,
-		"/api/v1/attempts/att_2/failure":      `{"schema":"sentinel.failure/1"}`,
+		run + "/pipeline":                `{"jobs":[{"name":"lint"}]}`,
+		run + "/artifacts":               `{"artifacts":[{"id":"a"}]}`,
+		"/api/v1/attempts/att_1/summary": `{"present":true,"caches":[]}`,
+		"/api/v1/attempts/att_2/summary": `{"present":true,"caches":[]}`,
+		"/api/v1/attempts/att_2/failure": `{"schema":"sentinel.failure/1"}`,
 	}}
 }
 
@@ -134,8 +128,6 @@ func TestRunBringsEveryPart(t *testing.T) {
 	status, body, header := ask(t, front.URL+"/run/"+runName, nil)
 	equal(t, "status", status, 200)
 	equal(t, "cache", header.Get("Cache-Control"), "private, no-store")
-	equal(t, "repository", dig(t, body, "origin", "value", "repository"), "app")
-	equal(t, "pull request", dig(t, body, "source", "value", "pr"), 7)
 	equal(t, "pipeline", dig(t, body, "pipeline", "value", "jobs", 0, "name"), "lint")
 	equal(t, "artifact", dig(t, body, "artifacts", "value", "artifacts", 0, "id"), "a")
 	equal(t, "failures", len(dig(t, body, "failures").([]any)), 1)
@@ -203,9 +195,10 @@ func TestOnlyTheSessionAndATrustedAddressAreForwarded(t *testing.T) {
 func TestAnUnreachableOrOversizedControllerIsAFault(t *testing.T) {
 	server := New("http://127.0.0.1:1", "")
 	recorder := httptest.NewRecorder()
-	request := httptest.NewRequest(http.MethodGet, "/feed", nil)
+	request := httptest.NewRequest(http.MethodGet, "/run/"+runName, nil)
+	request.SetPathValue("id", runName)
 	request.Header.Set("Cookie", sessionCookie+"=secret")
-	server.Feed(recorder, request)
+	server.Run(recorder, request)
 	equal(t, "unreachable", recorder.Code, 502)
 
 	c := aRun()
@@ -214,59 +207,18 @@ func TestAnUnreachableOrOversizedControllerIsAFault(t *testing.T) {
 	equal(t, "oversized", dig(t, body, "pipeline", "error", "code"), "too_large")
 }
 
-func TestFeedMergesRepositoriesAndNamesTheUnreadable(t *testing.T) {
-	c := &controller{broken: map[string]int{"/api/v1/tenants/acme/repos/bad/runs": 500, "/api/v1/tenants/gone/repos": 503}, answers: map[string]string{
-		"/api/v1/tenants":                     `{"tenants":[{"slug":"acme"},{"slug":"gone"}]}`,
-		"/api/v1/tenants/acme/repos":          `{"repos":[{"name":"app"},{"name":"bad"},{"name":"web"}]}`,
-		"/api/v1/tenants/acme/repos/app/runs": `{"runs":[{"id":"run_3","created_ms":30},{"id":"run_1","created_ms":10}]}`,
-		"/api/v1/tenants/acme/repos/web/runs": `{"runs":[{"id":"run_2","created_ms":20,"ref":"refs/heads/main"}]}`,
-	}}
-	front := serve(t, c, "")
-	status, body, _ := ask(t, front.URL+"/feed", nil)
-	equal(t, "status", status, 200)
-	var order []any
-	for i := range body["runs"].([]any) {
-		order = append(order, dig(t, body, "runs", i, "id"))
-	}
-	equal(t, "order", order, []any{"run_3", "run_2", "run_1"})
-	equal(t, "repository", dig(t, body, "runs", 1, "repository"), "web")
-	equal(t, "failed organization", dig(t, body, "failed", 0, "tenant"), "gone")
-	equal(t, "failed repository", dig(t, body, "failed", 1, "repository"), "bad")
-}
-
-func TestRepositoriesAreReadPageByPage(t *testing.T) {
-	c := aRun()
-	path := "/api/v1/tenants/acme/repos"
-	c.answers[path] = `{"repos":[{"id":"repo_0","name":"x"}],"next":"repo_0"}`
-	c.answers[path+"?after=repo_0"] = `{"repos":[{"id":"repo_1","name":"app"}],"next":"repo_1"}`
-	_, body, _ := ask(t, serve(t, c, "").URL+"/run/"+runName, nil)
-	equal(t, "found on the second page", dig(t, body, "origin", "value", "repository"), "app")
-
-	// The feed needs them all, and says so when a later page fails.
-	c.answers["/api/v1/tenants"] = `{"tenants":[{"slug":"acme"}]}`
-	_, body, _ = ask(t, serve(t, c, "").URL+"/feed", nil)
-	equal(t, "repositories", len(body["repositories"].([]any)), 2)
-	equal(t, "failed", dig(t, body, "failed", 0, "tenant"), "acme")
-
-	c.answers[path] = `{"repos":[],"next":"again"}`
-	c.answers[path+"?after=again"] = `{"repos":[],"next":"again"}`
-	_, body, _ = ask(t, serve(t, c, "").URL+"/run/"+runName, nil)
-	equal(t, "a list without end", dig(t, body, "origin", "error", "code"), "too_large")
-}
-
-func TestFeedIsBounded(t *testing.T) {
-	c := &controller{delay: 2 * time.Millisecond, answers: map[string]string{"/api/v1/tenants": `{"tenants":[{"slug":"acme"}]}`}}
-	var repos []string
+func TestARunOfManyJobsIsBounded(t *testing.T) {
+	c := &controller{delay: 2 * time.Millisecond, broken: map[string]int{}, answers: map[string]string{}}
+	var jobs []string
 	for i := range 60 {
-		name := fmt.Sprintf("r%d", i)
-		repos = append(repos, fmt.Sprintf(`{"name":%q}`, name))
-		c.answers["/api/v1/tenants/acme/repos/"+name+"/runs"] = fmt.Sprintf(`{"runs":[{"id":"a%d","created_ms":%d},{"id":"b%d","created_ms":1}]}`, i, i+10, i)
+		jobs = append(jobs, fmt.Sprintf(`{"id":"job_%d","name":"j%d","state":"failed","terminal":true,"attempt":"att_%d"}`, i, i, i))
 	}
-	c.answers["/api/v1/tenants/acme/repos"] = `{"repos":[` + strings.Join(repos, ",") + `]}`
-	_, body, _ := ask(t, serve(t, c, "").URL+"/feed", nil)
-	equal(t, "unread", body["unread"], 60-maxRepositories)
-	equal(t, "runs", len(body["runs"].([]any)), feedLength)
-	equal(t, "reads", len(c.requests), 2+maxRepositories)
+	c.answers["/api/v1/runs/"+runName] = `{"jobs":[` + strings.Join(jobs, ",") + `]}`
+	_, body, _ := ask(t, serve(t, c, "").URL+"/run/"+runName, nil)
+	equal(t, "failures", len(body["failures"].([]any)), maxFailures)
+	equal(t, "omitted", body["omitted"], 60-maxFailures)
+	equal(t, "caches", len(body["caches"].([]any)), maxCaches)
+	equal(t, "reads", len(c.requests), 3+maxFailures+maxCaches)
 	if top := c.top.Load(); top > readsAtOnce {
 		t.Errorf("%d reads at once, at most %d are allowed", top, readsAtOnce)
 	}
