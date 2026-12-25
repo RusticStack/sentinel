@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# The published subset (docs/runner-images.md) and the manifest the images are built from
-# (examples/runner/toolset.tsv) name the same tools at the same versions, and every command an image
+# The published subset (docs/runner-images.md) and the manifest the image is built from
+# (examples/runner/toolset.tsv) name the same tools at the same versions, and every command the image
 # refuses by name is listed there too. Fails naming each difference.
 set -euo pipefail
 
@@ -27,14 +27,12 @@ while IFS= read -r line; do
   }
 done < <(grep -E '^\| `[a-z]+` \| `[0-9][^`]*` \|' "$doc")
 
-for list in examples/runner/absent.txt examples/runner/windows/absent.txt; do
-  while IFS= read -r tool; do
-    case $tool in '' | '#'*) continue ;; esac
-    grep -qF "\`$tool\`" "$doc" || {
-      echo "$doc does not name '$tool' from $list" >&2
-      failed=1
-    }
-  done < "$list"
-done
+while IFS= read -r tool; do
+  case $tool in '' | '#'*) continue ;; esac
+  grep -qF "\`$tool\`" "$doc" || {
+    echo "$doc does not name '$tool' from examples/runner/absent.txt" >&2
+    failed=1
+  }
+done < examples/runner/absent.txt
 
 exit "$failed"

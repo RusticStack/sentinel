@@ -216,13 +216,10 @@ pub fn push_worker_line(out: &mut String, worker: &Value) {
         str_of("arch")
     );
     let _ = match worker["transport"].as_object() {
-        Some(t) => {
-            let path = t.get("path").and_then(Value::as_str).unwrap_or("unknown");
-            match t.get("rtt_ns").and_then(Value::as_u64) {
-                Some(ns) => writeln!(out, "{path} {:.1}ms", ns as f64 / 1_000_000.0),
-                None => writeln!(out, "{path} rtt=-"),
-            }
-        }
+        Some(t) => match t.get("rtt_ns").and_then(Value::as_u64) {
+            Some(ns) => writeln!(out, "rtt={:.1}ms", ns as f64 / 1_000_000.0),
+            None => writeln!(out, "rtt=-"),
+        },
         None => writeln!(out, "transport=-"),
     };
 }

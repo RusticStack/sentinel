@@ -34,9 +34,7 @@ impl Admission for AnyAdmission {
         &self,
         _: &sentinel_auth::secret::Digest,
         worker: WorkerId,
-        _: &str,
         hello: &Hello,
-        _: Option<&sentinel_auth::secret::Secret>,
         _: Capacity,
     ) -> std::result::Result<Admitted, Rejection> {
         Ok(Admitted {
@@ -157,24 +155,24 @@ fn attach(controller: Controller) -> Bed {
     let controller = Arc::new(controller);
     let identity = Identity::generate("controller").unwrap();
     let pin = identity.fingerprint();
-    let server = tls::server_config(identity).unwrap();
+    let server = tls::server(identity, sentinel_link::testing::everyone()).unwrap();
     let listener: TcpListener = session::listen("127.0.0.1:0".parse().unwrap()).unwrap();
     let addr = listener.local_addr().unwrap();
     let serving = Arc::clone(&controller);
     thread::spawn(move || {
         let (socket, _) = listener.accept().unwrap();
         let Accepted::Control(mut control) =
-            session::accept(socket, server, &AnyAdmission).unwrap()
+            session::accept(socket, &server, &AnyAdmission).unwrap()
         else {
             panic!("control hello first");
         };
         let _ = control.serve(&*serving);
     });
     let mut link = session::connect(
-        addr,
-        tls::client_config(Identity::generate("worker").unwrap(), pin).unwrap(),
+        &addr.into(),
+        &Default::default(),
+        &tls::client(Identity::generate("worker").unwrap(), pin).unwrap(),
         WorkerId::new(),
-        "worker",
         Hello {
             protocol_min: ProtocolVersion(7),
             protocol_max: SUPPORTED_MAX,
@@ -182,7 +180,6 @@ fn attach(controller: Controller) -> Bed {
             arch: Arch::X86_64,
             software: "test".into(),
         },
-        None,
         Capacity {
             cpu_millis: 1_000,
             memory_bytes: 1 << 30,
@@ -236,7 +233,7 @@ impl Bed {
         let image = format!("example.test/runner@sha256:{}", "0".repeat(64));
         self.executor.set_runner_policy(crate::runner::Policy {
             image: crate::runner::Image::parse(&image),
-            guard: crate::microvm::net::Guard { link: Vec::new() },
+            guard: crate::microvm::net::Guard::default(),
             sandbox: crate::runner::Sandbox::Container,
         });
         self.executor.ready.store(true, Ordering::Release);

@@ -25,6 +25,9 @@ const config: Config = JSON.parse(await readFile(process.argv[2]!, "utf8"));
 const { origin, run } = config;
 const web = path.join(import.meta.dirname, "..");
 
+/** The type of each stream event's data. */
+const EVENTS: Record<string, string> = { status: "StatusEvent", run: "RunEvent", finished: "RunEvent", frames: "FramesEvent", complete: "CompleteEvent" };
+
 const browser = await chromium.launch();
 const context = await browser.newContext({ baseURL: origin });
 const page = await context.newPage();
@@ -66,14 +69,24 @@ try {
     const before = await last.textContent();
     await expect(last).not.toHaveText(before!);
   });
-  await step("a cut connection loses and repeats nothing", async () => {
-    await context.setOffline(true);
-    await expect(page.getByText("The controller does not answer.")).toBeVisible({ timeout: 60_000 });
-    await context.setOffline(false);
-    await expect(page.getByText("Live. New lines appear at the end.")).toBeVisible({ timeout: 30_000 });
-    const shown = await page.locator(".log-row", { hasText: /^\d*live line \d+$/ }).locator(".log-text").allTextContents();
-    const numbers = shown.map((text) => Number(text.match(/\d+$/)![0])).sort((a, b) => a - b);
-    expect(numbers.every((number, i) => !i || number === numbers[i - 1]! + 1)).toBe(true);
+  await step("a log that was let go of goes on where it stopped", async () => {
+    const turn = (state: string) =>
+      page.evaluate((state) => {
+        Object.defineProperty(document, "visibilityState", { value: state, configurable: true });
+        document.dispatchEvent(new Event("visibilitychange"));
+      }, state);
+    const again = page.waitForRequest((request) => request.url().endsWith("/logs/stream"), { timeout: 30_000 });
+    await turn("hidden");
+    await page.waitForTimeout(6000);
+    const newest = async () => Number((await page.locator(".log-row .log-text").allTextContents()).map((text) => text.match(/^live line (\d+)$/)?.[1] ?? 0).sort((a, b) => Number(a) - Number(b)).at(-1));
+    const before = await newest();
+    await page.waitForTimeout(1000);
+    expect(await newest()).toBe(before);
+    await turn("visible");
+    expect(Number((await (await again).allHeaders())["last-event-id"])).toBeGreaterThan(0);
+    await expect.poll(newest).toBeGreaterThan(before);
+    const held = (await page.locator(".log-row .log-text").allTextContents()).flatMap((text) => text.match(/^live line (\d+)$/)?.[1] ?? []).map(Number).sort((a, b) => a - b);
+    expect(held.every((number, i) => !i || number === held[i - 1]! + 1)).toBe(true);
   });
   await step("a gap is marked", async () => {
     await page.goto(`/runs/${run}/logs/${config.failed_attempt}`);
@@ -126,6 +139,25 @@ try {
     await proof.getByLabel("Your password").fill(config.password);
     await proof.getByRole("button", { name: "Confirm" }).click();
     await expect(page.getByText("The policy is saved.")).toBeVisible();
+  });
+  await step("a machine's command is given out, followed and withdrawn", async () => {
+    await page.goto("/workers/add");
+    await page.getByLabel("Name").fill("build-9");
+    const [answer] = await Promise.all([
+      page.waitForResponse((response) => response.request().method() === "POST" && response.url().endsWith("/admin/worker-enrollments")),
+      page.getByRole("button", { name: "Create the command" }).click(),
+    ]);
+    expect(answer.status()).toBe(201);
+    const issued = (await answer.json()) as { id: string };
+    await expect(page.getByRole("region", { name: "Command that adds the worker" })).toContainText("--name build-9");
+    await expect(page.getByText("Waiting for you to run the command")).toBeVisible();
+    await judge([
+      ["administration", "IssuedEnrollment", issued],
+      ["administration", "EnrollmentDetail", await json(`/api/v1/admin/worker-enrollments/${issued.id}`)],
+      ["administration", "Enrollments", await json("/api/v1/admin/worker-enrollments")],
+    ]);
+    await page.getByRole("button", { name: /^Withdraw/ }).click();
+    await expect(page.getByText("The command was withdrawn. No machine was added.")).toBeVisible();
   });
   await step("a secret is set, connected and deleted", async () => {
     await page.goto("/organizations/acme/secrets?repo=app");
@@ -257,7 +289,7 @@ async function contract() {
     ["LogPage", `/attempts/${config.failed_attempt}/logs?line=9007199254740991&limit=1`],
     ["LogMatches", `/attempts/${config.failed_attempt}/logs/search?q=TestNoise1&limit=2`],
   ];
-  // The shapes of `work.ts` and `administration.ts`. What only a controller that serves workers' archives answers is not here.
+  // The shapes of `work.ts` and `administration.ts`.
   const repo = "/tenants/acme/repos/app";
   const work: [type: string, path: string][] = [
     ["Queue", "/queue?tenant=acme"],
@@ -283,37 +315,39 @@ async function contract() {
     ["Applications", "/admin/registrations"],
     ["AdmissionPolicy", "/admin/policy"],
     ["Pools", "/admin/pools"],
+    ["Hosts", "/admin/workers"],
+    ["WorkerSetup", "/admin/worker-setup"],
+    ["Enrollments", "/admin/worker-enrollments"],
     ["PlatformStorage", "/admin/storage"],
     ["Backups", "/admin/backups"],
     ["PlatformAudit", "/admin/audit?limit=5"],
   ];
-  const names = (list: [string, string][]) => [...new Set(list.map(([type]) => type))].join(", ");
-  const literals = await Promise.all([...reads, ...work, ...administration].map(async ([type, at]) => `// ${at}\n(${JSON.stringify(await json(`/api/v1${at}`), null, 1)}) satisfies ${type};`));
-  const details = await json(`/aggregate/run/${run}`);
+  const read = (module: string, list: [string, string][]) => Promise.all(list.map(async ([type, at]): Promise<Answer> => [module, type, await json(`/api/v1${at}`)]));
   const told = [
     ...(await events(`/runs/${run}/events`, "run")),
     ...(await events(`/runs/${config.bulk}/events`, "finished")),
     ...(await events(`/attempts/${config.failed_attempt}/logs/stream`, "complete")),
   ];
-  const source = [
-    `import type { ${names(reads)} } from "../../src/api/types.ts";`,
-    `import type { ${names(work)} } from "../../src/api/work.ts";`,
-    `import type { ${names(administration)} } from "../../src/api/administration.ts";`,
-    'import type { CompleteEvent, FramesEvent, RunEvent, StatusEvent } from "../../src/api/types.ts";',
-    'import type { RunDetails } from "../../src/api/aggregate.ts";',
-    ...literals,
-    `(${JSON.stringify(details, null, 1)}) satisfies RunDetails;`,
-    ...told.map(([name, data]) => `(${data}) satisfies ${EVENTS[name]};`),
-  ].join("\n");
+  await judge([
+    ...(await read("types", reads)),
+    ...(await read("work", work)),
+    ...(await read("administration", administration)),
+    ["aggregate", "RunDetails", await json(`/aggregate/run/${run}`)],
+    ...told.map(([name, data]): Answer => ["types", EVENTS[name]!, JSON.parse(data)]),
+  ]);
+}
+
+type Answer = [module: string, type: string, value: unknown];
+
+async function judge(answers: Answer[]) {
+  const source = answers.map(([module, type, value]) => `(${JSON.stringify(value, null, 1)}) satisfies import("../../src/api/${module}.ts").${type};`).join("\n");
   const into = path.join(web, ".next/contract");
   await mkdir(into, { recursive: true });
-  await writeFile(path.join(into, "responses.ts"), source);
+  await writeFile(path.join(into, "responses.ts"), `export {};\n${source}\n`);
   await writeFile(path.join(into, "tsconfig.json"), JSON.stringify({ extends: "../../tsconfig.json", include: ["responses.ts"], exclude: [], compilerOptions: { incremental: false, plugins: [] } }));
   const checked = spawnSync(process.execPath, [path.join(web, "node_modules/typescript/bin/tsc"), "-p", into], { encoding: "utf8" });
   if (checked.status !== 0) throw new Error(`a response does not match its type:\n${checked.stdout}${checked.stderr}`);
 }
-
-const EVENTS: Record<string, string> = { status: "StatusEvent", run: "RunEvent", finished: "RunEvent", frames: "FramesEvent", complete: "CompleteEvent" };
 
 /** The first events of a stream, up to one called `last`. */
 async function events(at: string, last: string): Promise<[name: string, data: string][]> {

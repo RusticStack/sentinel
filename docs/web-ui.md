@@ -76,7 +76,7 @@ A page is rendered on the server; a form or a button on it sends its change stra
 
 #### Worker enrollment
 
-`/workers/add`, or by command line: [worker enrollment](worker-enrollment.md). Only a platform administrator can add a worker, after a fresh step-up.
+`/workers/add`, or by command line: [workers](workers.md). Only a platform administrator can add a worker, after a fresh step-up.
 
 ## Running it
 

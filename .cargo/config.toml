@@ -20,6 +20,4 @@ release-linux = "build --locked --workspace --release --all-features"
 dev-server = "run --locked --package sentinel --features server -- server"
 dev-worker = "run --locked --package sentinel --features worker -- worker"
 
-bench-noop = "run --locked --package sentinel-bench --release --"
 
-probe = "run --locked --package sentinel-probes --release --"

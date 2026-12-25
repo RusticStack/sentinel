@@ -1052,15 +1052,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "redb"
-version = "4.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "de6c3b63e007e90ce536ec2ae4690826136a20ec8dbbbb400daef1bb999d2e36"
-dependencies = [
- "libc",
-]
-
-[[package]]
 name = "ring"
 version = "0.17.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1258,10 +1249,14 @@ dependencies = [
 name = "sentinel-bench"
 version = "0.1.0-dev"
 dependencies = [
- "blake3",
- "clap",
- "libc",
- "serde",
+ "rusqlite",
+ "rustix",
+ "sentinel-auth",
+ "sentinel-cache",
+ "sentinel-core",
+ "sentinel-pipeline",
+ "sentinel-protocol",
+ "sentinel-store",
  "serde_json",
 ]
 
@@ -1370,7 +1365,6 @@ dependencies = [
  "sentinel-store",
  "serde",
  "serde_json",
- "sha2",
  "tempfile",
  "time",
  "tracing",
@@ -1403,18 +1397,6 @@ dependencies = [
  "serde_json",
  "tempfile",
  "yaml-rust2",
-]
-
-[[package]]
-name = "sentinel-probes"
-version = "0.1.0-dev"
-dependencies = [
- "clap",
- "libc",
- "redb",
- "rusqlite",
- "serde",
- "serde_json",
 ]
 
 [[package]]

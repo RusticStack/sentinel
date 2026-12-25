@@ -46,7 +46,7 @@ export interface Worker {
   software: string | null;
   connected: boolean;
   last_seen_ms: number | null;
-  transport: { reconnects: number; bytes_in: number; bytes_out: number; rtt_ns?: number; [other: string]: unknown } | null;
+  transport: { reconnects: number; bytes_in: number; bytes_out: number; rtt_ns?: number } | null;
   draining: boolean;
   draining_since_ms?: number;
   labels: string[];

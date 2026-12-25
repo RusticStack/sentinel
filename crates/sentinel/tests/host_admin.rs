@@ -1,6 +1,5 @@
-//! The host-policy and Tailcat-authorization admin commands (Q11, Q12), run against a real controller
-//! database: ceilings and priority approved at enrollment and changed later, the node key authorized
-//! through the enrollment, an uninstall request, and keys that stay on standard input.
+//! The host-policy admin commands, run against a real controller database: ceilings and priority approved at
+//! enrollment and changed later, and an uninstall request.
 
 #![cfg(all(target_os = "linux", feature = "server"))]
 
@@ -11,7 +10,6 @@ use std::{
     process::{Command, Output, Stdio},
 };
 
-const KEY: &str = "0123456789abcdeffedcba98765432100123456789abcdeffedcba9876543210";
 const PASSWORD: &str = "correct horse battery staple";
 
 fn sentinel(args: &[&str], stdin: &str) -> Output {
@@ -71,91 +69,6 @@ fn controller(root: &Path) -> Controller<'_> {
     c
 }
 
-/// The line the bootstrap script's `identity` prints, for a worker identifier of our choosing.
-fn identity_line(worker: &str) -> String {
-    format!("nodekey:{KEY} {worker}\n")
-}
-
-#[test]
-fn a_tailcat_enrollment_authorizes_its_key_once_and_revoking_withdraws_it() {
-    let root = tempfile::tempdir().unwrap();
-    let controller_dir = root.path().join("controller");
-    let c = controller(&controller_dir);
-    let worker = sentinel_core::WorkerId::new().to_string();
-
-    let issued = c.ok(
-        &[
-            "worker",
-            "enroll",
-            "--pool",
-            "builders",
-            "--transport",
-            "tailcat",
-            "--cpu-millis",
-            "4000",
-            "--priority",
-            "-10",
-        ],
-        "",
-    );
-    let stderr = text(&issued.stderr);
-    let enrollment = stderr
-        .split_whitespace()
-        .find(|word| word.starts_with("tok_"))
-        .unwrap_or_else(|| panic!("no enrollment id in {stderr}"))
-        .to_owned();
-    assert!(
-        stderr.contains("tailcat authorize --enrollment"),
-        "{stderr}"
-    );
-
-    // The key goes in on standard input and the enrollment decides whether it is accepted.
-    let line = identity_line(&worker);
-    let authorized = c.ok(
-        &["tailcat", "authorize", "--enrollment", &enrollment],
-        &line,
-    );
-    assert!(
-        !text(&authorized.stderr).contains(KEY) && !text(&authorized.stdout).contains(KEY),
-        "a node key must stay on standard input"
-    );
-    // Authorizing the same pair again is a no-op; another worker for the same enrollment is refused.
-    c.ok(
-        &["tailcat", "authorize", "--enrollment", &enrollment],
-        &line,
-    );
-    let other = c.admin(
-        &["tailcat", "authorize", "--enrollment", &enrollment],
-        &identity_line(&sentinel_core::WorkerId::new().to_string()),
-    );
-    assert_eq!(other.status.code(), Some(2));
-    assert!(text(&other.stderr).contains("no longer pending"));
-    let unknown = c.admin(&["tailcat", "authorize", "--enrollment", "tok_nope"], &line);
-    assert_eq!(unknown.status.code(), Some(2));
-
-    // A direct enrollment takes no key.
-    let direct = c.ok(&["worker", "enroll", "--pool", "builders"], "");
-    let direct_id = text(&direct.stderr)
-        .split_whitespace()
-        .find(|word| word.starts_with("tok_"))
-        .unwrap()
-        .to_owned();
-    let refused = c.admin(
-        &["tailcat", "authorize", "--enrollment", &direct_id],
-        &identity_line(&sentinel_core::WorkerId::new().to_string()),
-    );
-    assert_eq!(refused.status.code(), Some(2));
-    assert!(text(&refused.stderr).contains("direct TLS"));
-
-    // Revoking takes a hand-listed worker's keys off the list file.
-    c.ok(&["tailcat", "allow"], &line);
-    let allow = controller_dir.join("tailcat-allow");
-    assert!(fs::read_to_string(&allow).unwrap().contains(&worker));
-    let revoked = c.ok(&["tailcat", "revoke", "--id", &worker], "");
-    assert!(text(&revoked.stderr).contains("removed 1"));
-    assert_eq!(fs::read_to_string(&allow).unwrap(), "");
-}
-
 #[test]
 fn host_policy_is_shown_changed_and_validated_through_the_admin_commands() {
     let root = tempfile::tempdir().unwrap();
@@ -191,7 +104,7 @@ fn host_policy_is_shown_changed_and_validated_through_the_admin_commands() {
     store
         .writer()
         .write(move |tx| {
-            sentinel_store::workers::redeem_authorized(
+            sentinel_store::workers::enroll(
                 tx,
                 &secret,
                 sentinel_store::workers::Presentation {
@@ -206,7 +119,7 @@ fn host_policy_is_shown_changed_and_validated_through_the_admin_commands() {
                 },
                 sentinel_core::UnixMillis::now(),
             )
-            .map(|_| ())
+            .map(drop)
         })
         .unwrap();
     store
@@ -331,7 +244,7 @@ fn a_reduction_under_running_work_prints_the_over_cap_state_and_a_raise_stays_un
     let enrolled = store
         .writer()
         .write(move |tx| {
-            workers::redeem_authorized(
+            workers::enroll(
                 tx,
                 &secret,
                 workers::Presentation {
@@ -347,8 +260,7 @@ fn a_reduction_under_running_work_prints_the_over_cap_state_and_a_raise_stays_un
                 now,
             )
         })
-        .unwrap()
-        .expect("the enrollment was redeemed");
+        .unwrap();
     let pool: PoolId = enrolled.pool;
     let spec = sentinel_pipeline::RunSpec::new(
         sentinel_pipeline::PinnedSource::new(

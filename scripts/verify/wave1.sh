@@ -151,8 +151,9 @@ stages() {
     reference-host)
       # Run 2, and the Podman part of run 6.
       stage podman skipcheck "$podman" "$podman_why" env SENTINEL_PODMAN_TESTS=1 $NX --no-capture $PODMAN_SUITES -E "not test(=prefetch_saves_the_attempt_pull)"
-      stage bootstrap skipcheck "$podman, the base images pulled" "$podman_why" \
-        env SENTINEL_PODMAN_TESTS=1 cargo test --locked --all-features -p sentinel-api --test worker_bootstrap_script -- --ignored
+      stage worker-install plain "$podman" "$podman_why" \
+        env SENTINEL_PODMAN_TESTS=1 $NX --run-ignored only -p sentinel --test worker_install
+      stage worker-link-network plain "unprivileged user namespaces" "$userns_why" $NX --run-ignored only -p sentinel-link --test netns
       stage git-fixtures plain "$podman" "$podman_why" \
         sh -c "bash scripts/git-fixtures/run.sh exercise && $NX -p sentinel --test git_fixtures"
       # Run 4. The toolchain is aligned by root beforehand (bench/hosts/align-toolchain.sh); this run installs nothing.
@@ -193,7 +194,7 @@ stages() {
   esac
 }
 
-deny_why=; podman_why=; pnpm_why=; power_why=; microvm_why=
+deny_why=; podman_why=; userns_why=; pnpm_why=; power_why=; microvm_why=
 if [ $phase != run ]; then
   [ $phase = plan ] && echo "# $host: nothing below was run"
   stages
@@ -251,6 +252,7 @@ cargo deny --version >/dev/null 2>&1 && cargo about --version >/dev/null 2>&1 ||
 if [ "$(id -u)" = 0 ]; then podman_why="running as root; rootless Podman needs an unprivileged account"
 elif ! command -v podman >/dev/null; then podman_why="podman is not installed"
 elif ! podman info >/dev/null 2>&1; then podman_why="podman info fails for this account (subordinate ids or runtime directory)"; fi
+unshare --user --map-root-user --net --mount true 2>/dev/null || userns_why="this account cannot make a network namespace of its own"
 case $(pnpm --version 2>/dev/null) in 12.15.*) ;; *) pnpm_why="pnpm 12.15 is not on PATH; root runs bench/hosts/align-toolchain.sh first" ;; esac
 if [ -n "$power_record" ] && [ "$(id -u)" != 0 ]; then
   [ -r "$power_record" ] || power_why="--power-record $power_record is not readable"

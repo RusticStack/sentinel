@@ -241,7 +241,6 @@ impl Deployment {
             pool,
             lifetime_ms: 60_000,
             policy,
-            tailcat: false,
         };
         self.store
             .writer()
@@ -339,29 +338,29 @@ impl WorkerProcess {
         let handle = Arc::new(worker::Handle::new());
         let events = Arc::new(Mutex::new(Vec::new()));
         let config = worker::Config {
-            controller: d.controller().local_addr(),
+            controller: d.controller().local_addr().into(),
+            dialed: Default::default(),
             server: d.controller().fingerprint(),
             also_pinned: Vec::new(),
             worker: id,
-            name: "builder".into(),
             hello,
             capacity,
             profile,
-            transport: Default::default(),
             remote_cache: false,
         };
         let (grip, log) = (Arc::clone(&handle), Arc::clone(&events));
+        sentinel_link::testing::enroll_as(
+            &d.store,
+            &enrollment,
+            config.worker,
+            &identity,
+            config.hello.arch,
+        )
+        .unwrap();
         let thread = thread::spawn(move || {
-            worker::run(
-                config,
-                identity,
-                Some(enrollment),
-                &*executor,
-                &grip,
-                &|event| {
-                    log.lock().unwrap().push(format!("{event:?}"));
-                },
-            )
+            worker::run(config, identity, &*executor, &grip, &|event| {
+                log.lock().unwrap().push(format!("{event:?}"));
+            })
         });
         WorkerProcess {
             handle,
@@ -1082,59 +1081,30 @@ fn a_failing_placement_is_counted_not_swallowed() {
 }
 
 #[test]
-fn each_session_reports_the_helpers_latest_transport_measurement() {
-    use sentinel_link::session::{Path, TransportStats};
+fn a_session_reports_how_often_its_worker_reconnected() {
     let mut d = deployment();
     let id = WorkerId::new();
-    let measured = Arc::new(Mutex::new(Path::Relay));
     let handle = Arc::new(worker::Handle::new());
-    {
-        let measured = Arc::clone(&measured);
-        handle.set_transport_source(Arc::new(move || TransportStats {
-            path: *measured.lock().unwrap(),
-            rtt_ns: Some(5_000_000),
-            helper_version: Some("tailcat 0.6.0".into()),
-            ..TransportStats::default()
-        }));
-    }
     let config = worker::Config {
-        controller: d.controller().local_addr(),
+        controller: d.controller().local_addr().into(),
+        dialed: Default::default(),
         server: d.controller().fingerprint(),
         also_pinned: Vec::new(),
         worker: id,
-        name: "measured".into(),
         hello: hello(),
         capacity: STANDARD,
         profile: profile(40, 128 << 30),
-        transport: TransportStats::default(),
         remote_cache: false,
     };
-    let (enrollment, recorder, grip) = (d.enrollment(), Recorder::new(), Arc::clone(&handle));
+    let (recorder, grip) = (Recorder::new(), Arc::clone(&handle));
     let identity = Identity::generate("measured").unwrap();
-    let thread = thread::spawn(move || {
-        worker::run(
-            config,
-            identity,
-            Some(enrollment),
-            &*recorder,
-            &grip,
-            &|_| {},
-        )
-    });
+    sentinel_link::testing::enroll(&d.store, &d.enrollment(), id, &identity).unwrap();
+    let thread = thread::spawn(move || worker::run(config, identity, &*recorder, &grip, &|_| {}));
     let link = d.controller().handle();
-    eventually("the relayed path reported", || {
-        link.transport(id).is_some_and(|t| t.path == Path::Relay)
-    });
-    let first = link.transport(id).unwrap();
-    assert_eq!(first.helper_version.as_deref(), Some("tailcat 0.6.0"));
-    assert_eq!(first.reconnects, 0);
-
-    *measured.lock().unwrap() = Path::Direct;
+    let reconnects = || link.transport(id).map(|t| t.reconnects);
+    eventually("the first session's report", || reconnects() == Some(0));
     assert!(link.disconnect(id));
-    eventually("the re-measured path reported", || {
-        link.transport(id)
-            .is_some_and(|t| t.path == Path::Direct && t.reconnects == 1)
-    });
+    eventually("the second session's report", || reconnects() == Some(1));
 
     handle.stop();
     thread.join().unwrap().unwrap();
@@ -1258,26 +1228,23 @@ fn a_session_is_ranked_only_once_it_has_stated_its_profile() {
     let id = WorkerId::new();
     let dir = tempfile::tempdir().unwrap();
     let (cert, key) = (dir.path().join("cert.pem"), dir.path().join("key.pem"));
-    Identity::generate("unprofiled")
-        .unwrap()
-        .save(&cert, &key)
-        .unwrap();
-    let connect = |enrollment: Option<&Secret>| {
+    let identity = Identity::generate("unprofiled").unwrap();
+    identity.save(&cert, &key).unwrap();
+    sentinel_link::testing::enroll(&d.store, &d.enrollment(), id, &identity).unwrap();
+    let connect = || {
         let identity = Identity::load(&cert, &key).unwrap();
-        let config = tls::client_config(identity, d.controller().fingerprint()).unwrap();
+        let config = tls::client(identity, d.controller().fingerprint()).unwrap();
         session::connect(
-            d.controller().local_addr(),
-            config,
+            &d.controller().local_addr().into(),
+            &Default::default(),
+            &config,
             id,
-            "unprofiled",
             hello(),
-            enrollment,
             STANDARD,
         )
         .unwrap()
     };
-    let secret = d.enrollment();
-    let mut first = connect(Some(&secret));
+    let mut first = connect();
     first.send_profile(&profile(90, 128 << 30)).unwrap();
     eventually("the stating session ranked", || {
         d.controller()
@@ -1291,7 +1258,7 @@ fn a_session_is_ranked_only_once_it_has_stated_its_profile() {
         d.controller().connected().is_empty()
     });
 
-    let mut again = connect(None);
+    let mut again = connect();
     eventually("the session reconnected", || {
         d.controller().connected() == vec![id]
     });

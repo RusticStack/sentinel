@@ -380,12 +380,12 @@ fn an_unknown_tenant_and_an_unreadable_class_policy_are_refused_by_name() {
     // The classes this deployment serves are its own file, read by the command it is asked of.
     std::fs::write(
         dir.path().join("runner-classes.json"),
-        br#"{"classes": ["sentinel-2vcpu-ubuntu-2404", "sentinel-4vcpu-windows-2025"]}"#,
+        br#"{"classes": ["sentinel-2vcpu-ubuntu-2404", "sentinel-4vcpu-ubuntu-2404-arm"]}"#,
     )
     .unwrap();
     let shown = text(&c.ok(&["runner-mode", "show", "--tenant", "acme"]).stdout);
     assert!(
-        shown.contains("classes: sentinel-2vcpu-ubuntu-2404, sentinel-4vcpu-windows-2025"),
+        shown.contains("classes: sentinel-2vcpu-ubuntu-2404, sentinel-4vcpu-ubuntu-2404-arm"),
         "{shown}"
     );
     std::fs::write(

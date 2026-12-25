@@ -11,6 +11,8 @@ publish.workspace = true
 [features]
 default = []
 controller = ["dep:sentinel-store", "dep:sentinel-github", "dep:sentinel-intake", "dep:sentinel-git", "dep:tracing"]
+# Stand-ins the tests of other crates use too.
+testing = ["controller"]
 
 [dependencies]
 blake3 = "1.8"
@@ -28,16 +30,14 @@ sentinel-pipeline = { path = "../sentinel-pipeline" }
 sentinel-intake = { path = "../sentinel-intake", optional = true }
 sentinel-git = { path = "../sentinel-git", optional = true }
 serde = { version = "1.0", features = ["derive"] }
-# The Tailcat helper is pinned by SHA-256 and hashed before every execution.
-sha2 = { version = "0.11", default-features = false }
 tracing = { version = "0.1", optional = true, default-features = false, features = ["std"] }
 
-# libc: needed to run the verified helper descriptor on Linux.
+# libc: non-blocking reads, the descriptor limit, and listening on an address before it exists.
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
 [dev-dependencies]
-sentinel-link = { path = ".", features = ["controller"] }
+sentinel-link = { path = ".", features = ["testing"] }
 sentinel-auth = { path = "../sentinel-auth" }
 sentinel-github = { path = "../sentinel-github" }
 sentinel-pipeline = { path = "../sentinel-pipeline" }

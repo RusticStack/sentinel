@@ -45,9 +45,7 @@ impl Admission for AnyAdmission {
         &self,
         _fingerprint: &sentinel_auth::secret::Digest,
         worker: WorkerId,
-        _name: &str,
         hello: &Hello,
-        _enrollment: Option<&sentinel_auth::secret::Secret>,
         _capacity: Capacity,
     ) -> Result<Admitted, Rejection> {
         let negotiated = negotiate(hello).map_err(Rejection::from)?;
@@ -148,16 +146,12 @@ fn capacity() -> Capacity {
     }
 }
 
-fn deployment() -> (
-    std::net::TcpListener,
-    Arc<rustls::ServerConfig>,
-    std::sync::Arc<rustls::ClientConfig>,
-) {
+fn deployment() -> (std::net::TcpListener, tls::Server, tls::Client) {
     let controller = Identity::generate("controller-priority").unwrap();
     let fingerprint = controller.fingerprint();
-    let server = tls::server_config(controller).unwrap();
+    let server = tls::server(controller, sentinel_link::testing::everyone()).unwrap();
     let worker = Identity::generate("worker-priority").unwrap();
-    let client = tls::client_config(worker, fingerprint).unwrap();
+    let client = tls::client(worker, fingerprint).unwrap();
     let listener = session::listen("127.0.0.1:0".parse().unwrap()).unwrap();
     (listener, server, client)
 }
@@ -183,13 +177,13 @@ fn stalled_bulk_never_holds_up_the_control_beat() {
         thread::spawn(move || {
             let (control_socket, _) = listener.accept().unwrap();
             let Accepted::Control(mut control) =
-                session::accept(control_socket, server.clone(), &AnyAdmission).unwrap()
+                session::accept(control_socket, &server, &AnyAdmission).unwrap()
             else {
                 panic!("first connection must be the control hello");
             };
             let (bulk_socket, _) = listener.accept().unwrap();
             let Accepted::Bulk(mut bulk) =
-                session::accept(bulk_socket, server, &AnyAdmission).unwrap()
+                session::accept(bulk_socket, &server, &AnyAdmission).unwrap()
             else {
                 panic!("second connection must be the bulk hello");
             };
@@ -213,12 +207,11 @@ fn stalled_bulk_never_holds_up_the_control_beat() {
     let stop = Arc::new(AtomicBool::new(false));
     let bulk_stop = Arc::new(AtomicBool::new(false));
     let mut link = session::connect(
-        addr,
-        client,
+        &addr.into(),
+        &Default::default(),
+        &client,
         WorkerId::new(),
-        "priority",
         hello(),
-        None,
         capacity(),
     )
     .unwrap();
@@ -376,7 +369,7 @@ fn bulk_traffic_on_control_is_served_as_fallback() {
         thread::spawn(move || {
             let (socket, _) = listener.accept().unwrap();
             let Accepted::Control(mut control) =
-                session::accept(socket, server, &AnyAdmission).unwrap()
+                session::accept(socket, &server, &AnyAdmission).unwrap()
             else {
                 panic!("control hello expected");
             };
@@ -387,12 +380,11 @@ fn bulk_traffic_on_control_is_served_as_fallback() {
     let executor = Arc::new(TestExecutor::default());
     let stop = Arc::new(AtomicBool::new(false));
     let mut link = session::connect(
-        addr,
-        client,
+        &addr.into(),
+        &Default::default(),
+        &client,
         WorkerId::new(),
-        "fallback",
         hello(),
-        None,
         capacity(),
     )
     .unwrap();
@@ -471,7 +463,7 @@ fn a_failing_bulk_redial_never_delays_the_control_teardown() {
         thread::spawn(move || {
             let (socket, _) = listener.accept().unwrap();
             let Accepted::Control(mut control) =
-                session::accept(socket, server.clone(), &AnyAdmission).unwrap()
+                session::accept(socket, &server, &AnyAdmission).unwrap()
             else {
                 panic!("control hello expected");
             };
@@ -480,7 +472,7 @@ fn a_failing_bulk_redial_never_delays_the_control_teardown() {
                 let _ = control.serve(&*handler);
             });
             let (socket, _) = listener.accept().unwrap();
-            let first = session::accept(socket, server, &AnyAdmission).unwrap();
+            let first = session::accept(socket, &server, &AnyAdmission).unwrap();
             dials.fetch_add(1, Ordering::AcqRel);
             drop(first);
             for socket in listener.incoming() {
@@ -493,15 +485,14 @@ fn a_failing_bulk_redial_never_delays_the_control_teardown() {
 
     let worker_id = WorkerId::new();
     let config = sentinel_link::worker::Config {
-        controller: addr,
+        controller: addr.into(),
+        dialed: Default::default(),
         server: sentinel_auth::secret::Digest([0; 32]),
         also_pinned: Vec::new(),
         worker: worker_id,
-        name: "bulk-backoff".into(),
         hello: hello(),
         capacity: capacity(),
         profile: Profile::default(),
-        transport: Default::default(),
         remote_cache: false,
     };
     let executor = Arc::new(TestExecutor::default());
@@ -513,8 +504,7 @@ fn a_failing_bulk_redial_never_delays_the_control_teardown() {
             let welcomed = AtomicBool::new(false);
             let outcome = sentinel_link::worker::session(
                 &config,
-                client,
-                None,
+                &client,
                 &*executor,
                 &handle,
                 &welcomed,

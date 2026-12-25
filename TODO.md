@@ -18,7 +18,7 @@
 |---|---|---|
 | [2 Measurements](#wave-2--measurements-on-reference-host) | a quiet `reference-host` window | **next** |
 | [3 KVM host](#wave-3--kvm-host) | Wave 1; a `kvm-host` window with nftables privileges | waiting |
-| [4 Real fleet](#wave-4--real-fleet) | Waves 1, 3; all three hosts; X4, X6 | waiting |
+| [4 Real fleet](#wave-4--real-fleet) | Waves 1, 3; all three hosts; X6 | waiting |
 | [5 Pilots and Blacksmith](#wave-5--pilots-and-blacksmith) | Waves 2, 3, 4; X1 for B11 | waiting |
 | [6 Closure and release](#wave-6--closure-and-release) | all earlier waves | waiting |
 
@@ -27,7 +27,7 @@ Waves 2 and 3 use different hosts and can run in either order or side by side. A
 **Running a wave.**
 1. Check the wave's **Needs**. If one is missing, say so and stop.
 2. Branch `wave-N-<name>`, and commit per item.
-3. Tests follow [CLAUDE.md](CLAUDE.md#where-tests-run).
+3. Tests follow [CLAUDE.md](CLAUDE.md#checking-work).
 4. A finding the wave cannot fix goes into the wave that can, with its blocker.
 5. When the gate passes:
    - Delete the wave's section.
@@ -44,10 +44,9 @@ What a session cannot supply. Ask early.
 | X1 | Blacksmith benchmark access | B11, so RW11, Part 24, V06 | none: B11 is a release gate |
 | X2 | A Windows verification host | V01's Windows CLI smoke test, O07's Windows leg | ship the CLI unsmoked, listed as a limit |
 | X3 | A registered GitHub App on a disposable account (the B10 pilot App works) | U17's real-page flow; whether `members:read` alone can read `/repos/{o}/{r}/collaborators/{login}/permission` (RW05) | record both as unverified limits |
-| X4 | Where the pinned Tailcat v0.6.0 helper comes from: the controller, an upstream fetch or the operator, and its licence | the final enrollment flow (Q11, V01) | operator-supplied helper, direct TLS default |
 | X5 | Fork-PR secret policy. Today `pull_request` runs get bound secrets, manual runs never do, and fork PRs are refused (`fork_pr`, `crates/sentinel-intake/src/resolve.rs`). Options and a recommendation: [fork pull requests](docs/fork-pull-requests.md#the-owner-decision-x5) | RW05's closure | keep `fork_pr` refused as the v0.1 limit |
-| X6 | Approval and a separate disposable host for B09's destructive scenarios; an operator-owned DERP and a pinned Tailcat install for the relay scenario | Wave 4's destructive and relay scenarios | run the rest, record those as blocked |
-| X7 | Real MCP clients (X07), a GitLab TLS and a Forgejo SSH fixture (G08a), a desktop browser (O07, CLI login launch), a Resend key and domain, a registered GitHub OAuth app for real github.com sign-in, separate real networks for Tailcat NAT traversal | those checks only | list each as an unverified limit in V06 |
+| X6 | Approval and a separate disposable host for B09's destructive scenarios | Wave 4's destructive scenarios | run the rest, record those as blocked |
+| X7 | Real MCP clients (X07), a GitLab TLS and a Forgejo SSH fixture (G08a), a desktop browser (O07, CLI login launch), a Resend key and domain, a registered GitHub OAuth app for real github.com sign-in | those checks only | list each as an unverified limit in V06 |
 | X8 | N00's order (Windows guests before the native executor); whether pre-rule evidence ("Parts 09–11 re-audit", WSL2 runs dated 2026-09-27) is re-run before Wave 1 | nothing in v0.1 | leave as recorded |
 
 ## Wave 2 — measurements on `reference-host`
@@ -78,17 +77,15 @@ What a session cannot supply. Ask early.
    - The queue-explanation figures in `docs/storage.md` (3.7 ms against 5.9 s).
 3. **Fleet and link:**
    - Refresh `bench/q09-fleet-load.jsonl` (100 sessions, 10,000 queued jobs).
-   - The Tailcat hand-off and allow-list figures in `docs/worker-link.md`. These need rootful Podman for `tailcat_live`.
 4. **Other costs:**
    - The `PR_SET_PDEATHSIG` hook per helper.
    - API-credential, Argon2id and session-validation timings (0.13's harness).
    - The `docs/cache.md` hydration and offer-hashing figures against `bench/b04-transfer-copies.jsonl`.
    - Spread for `bench/u01-log-view.jsonl`, which holds medians only.
 5. **Carried from Wave 0** (figures the docs now label "no record", and harnesses built but not run):
-   - `ranking_cost`, `fleet_sessions` and `fleet_load` on both trees (3c8b8e5 and the Wave 2 tree), shuffled and stamped, then set the `ranking_cost` bounds as a multiple of the recorded baseline ([worker link](docs/worker-link.md)).
-   - Whether a newer pinned Tailcat helper than v0.6.0 reloads `--allow` without a restart. It cannot be answered offline: it needs the upstream release notes or a test against that build (X4).
+   - `ranking_cost`, `fleet_sessions` and `fleet_load` on both trees (3c8b8e5 and the Wave 2 tree), shuffled and stamped, then set the `ranking_cost` bounds as a multiple of the recorded baseline ([workers](docs/workers.md)).
    - A 20k-file cache publish with per-file syncs against one `syncfs` (`docs/cache.md`), and the K07 recipe cases with spread (`docs/benchmarking.md`): the quoted figures are single development runs.
-   - The 0.13 harnesses with a quiet-host record: auth-cost (A02/A03), store-cost, spawn-cost, `q09-fleet-load`, queue-explain, backup-drill (R04), remote-cost, the log-ack and checks-lane contracts, and `tailcat_live` (pinned Tailcat build and rootful Podman). M06's cold and restore series run back to back; interleaving them changes the test body and needs an owner decision. Optional `bench/b05_report.py` once a B05 record schema is committed.
+   - The 0.13 harnesses with a quiet-host record: auth-cost (A02/A03), store-cost, spawn-cost, `q09-fleet-load`, queue-explain, backup-drill (R04), remote-cost and the log-ack and checks-lane contracts. M06's cold and restore series run back to back; interleaving them changes the test body and needs an owner decision. Optional `bench/b05_report.py` once a B05 record schema is committed.
    - Store maintenance: `prune` still builds the path sets of every kept snapshot each interval (`crates/sentinel-store/src/backup.rs`).
    - Bench record hygiene: `web-bench.mjs`, `measure-profile.sh` and the m01/k07-microvm recorders keep their own record shapes (listed in `LEGACY_UNSTAMPED`); move them to the common build and host stamp when they are re-run. `k02-cache-clone.sh` and `f07-storage.sh` drop the host-wide page cache as root: settle on a dedicated idle host or a lock-and-idle check.
 
@@ -112,7 +109,7 @@ What a session cannot supply. Ask early.
 
 **Needs:**
 - Wave 1.
-- A `kvm-host` window with nftables privileges. Production services run there, so the [host rules](CLAUDE.md#where-tests-run) apply.
+- A `kvm-host` window with nftables privileges. Production services run there, so the [host rules](CLAUDE.md#checking-work) apply.
 
 **Closes:**
 - [ ] **M01** host detection: KVM detected on `kvm-host`, none on `reference-host`. Windows detection moves to M07.
@@ -139,24 +136,21 @@ What a session cannot supply. Ask early.
 - Waves 0, 1 and 3.
 - All three hosts in a permitted window.
 - Disposable accounts only.
-- X4 and X6 for the Tailcat and destructive parts.
+- X6 for the destructive parts.
 
 **Closes:**
-- [ ] **Q13** the real host-management path across the three hosts (`bench/q13-fleet.py run`), with a real executor:
-  - UI enrollment and uninstall; Tailcat reconnect and revocation.
+- [ ] **Q13** the real host-management path across the three hosts, with a real executor:
+  - Enrollment with the pasted command, upgrade, rollback and uninstall on real systemd hosts, one of them behind a NAT; reconnect and revocation.
   - Duplicate host identities; CPU/RAM/storage ceiling changes.
   - ARM placement; OS/isolation mismatch explanations.
   - Priority overrides and fastest-eligible default placement.
-  - Proof that priority never bypasses ownership, capabilities or capacity ([worker enrollment](docs/worker-enrollment.md)).
-- [ ] **Q11**, **Q12** close with Q13 ([worker bootstrap](docs/worker-bootstrap.md)).
+  - Proof that priority never bypasses ownership, capabilities or capacity ([workers](docs/workers.md)).
+- [ ] **Q11**, **Q12** close with Q13 ([workers](docs/workers.md)).
 - [ ] **Q03** placement by expected finish. Per-core speed is not measured, so same-size idle machines tie: measure it, or document the tie.
-- [ ] **Q06**, **Q07** Tailcat helper integration and path telemetry. Helper restart, changing endpoints, NAT failure, relay-only and revoked peers, on separate real networks (X6, X7).
 - [ ] **Q09** the three-worker fleet with real executors under bursts, partitions, restarts, draining, mixed capacities and noisy tenants.
-- [ ] **B09** bursts; 1/3/10 real workers; slow and full disk; direct and relay links; network loss; restarts; noisy tenants. Use `bench/b09-harness.py run --fleet`, with `kvm-host` as controller and `reference-host` and `arm64-host` as workers. Set the noise-aware regression gate: initially 10 % p95 overhead.
+- [ ] **B09** bursts; 1/3/10 real workers; slow and full disk; network loss; restarts; noisy tenants. Use `bench/b09-harness.py run --fleet`, with `kvm-host` as controller and `reference-host` and `arm64-host` as workers. Set the noise-aware regression gate: initially 10 % p95 overhead.
 - [ ] **Carried from Wave 0:**
-  - The B09 and Q13 harnesses were run end to end only against a fake; that rehearsal is not evidence.
-  - A real Tailcat address must be absent from a live controller log (the enrollment page's canary covers the direct case; X4, X6).
-  - The enrollment page's "pool no longer active" `404` and its Tailcat node-key form have API tests but no browser scenario: the fixture has `api_url` and no way to deactivate a pool.
+  - The B09 harness was run end to end only against a fake; that rehearsal is not evidence.
 
 ## Wave 5 — pilots and Blacksmith
 

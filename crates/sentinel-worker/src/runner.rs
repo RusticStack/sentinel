@@ -134,7 +134,7 @@ impl Image {
 
 /// What a worker states about the runners it starts: the image, and the endpoints its own sandboxes
 /// must never reach. An absent image is a worker that serves no runner at all, which is the default.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default)]
 pub struct Policy {
     pub image: Option<Image>,
     pub guard: net::Guard,
@@ -713,7 +713,8 @@ mod tests {
             link: vec![
                 "198.51.100.9:7443".parse::<SocketAddr>().unwrap(),
                 "[2001:db8::1]:7443".parse().unwrap(),
-            ],
+            ]
+            .into(),
         }
     }
 
