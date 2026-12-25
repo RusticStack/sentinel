@@ -290,6 +290,48 @@ fn run_pages_are_index_ranges() {
 }
 
 #[test]
+fn an_armed_watcher_is_woken_once_per_arming_and_misses_no_change() {
+    let (_dir, store) = store();
+    let (wakes, woken) = std::sync::mpsc::channel();
+    let wake: Arc<sentinel_store::Wake> = Arc::new(move || {
+        let _ = wakes.send(());
+    });
+    store.changes().watch(&wake);
+    let commit = |n: i64| {
+        store
+            .writer()
+            .write(move |tx| {
+                jobs::insert_tenant(tx, TenantId::new(), &format!("t{n}"), UnixMillis(n))
+            })
+            .unwrap();
+    };
+    commit(1);
+    assert!(woken.try_recv().is_err(), "nobody asked");
+    let seen = store.changes().arm();
+    commit(2);
+    commit(3);
+    assert!(woken.try_recv().is_ok() && woken.try_recv().is_err());
+    assert_eq!(store.changes().generation(), seen + 2);
+
+    thread::scope(|scope| {
+        scope.spawn(|| (4..504).for_each(commit));
+        let mut handled = store.changes().generation();
+        while handled < seen + 502 {
+            // As a sleeper does: only when nothing newer than what it handled is there after arming.
+            if store.changes().arm() == handled {
+                woken
+                    .recv_timeout(Duration::from_secs(30))
+                    .expect("a commit was missed");
+            }
+            handled = store.changes().generation();
+        }
+    });
+    drop(wake);
+    store.changes().arm();
+    commit(504);
+}
+
+#[test]
 fn the_run_version_recheck_reads_an_index_range_without_a_sort() {
     let (_dir, store) = store();
     store
