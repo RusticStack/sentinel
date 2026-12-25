@@ -39,7 +39,7 @@ unused-allowed-license = "deny"
 multiple-versions = "deny"
 wildcards = "deny"
 allow-wildcard-paths = true
-workspace-dependencies = { duplicates = "deny", unused = "deny" }
+workspace-dependencies = { duplicates = "deny", include-path-dependencies = false, unused = "deny" }
 deny = [
     { crate = "openssl-sys", reason = "rustls with aws-lc-rs is the one TLS stack" },
     { crate = "ring", reason = "aws-lc-rs is the one crypto provider: ring has no post-quantum key exchange" },

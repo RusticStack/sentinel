@@ -158,7 +158,7 @@ The kernel is GPL-2.0-only. Its corresponding source is the upstream tarball (UR
 
 `THIRD-PARTY-LICENSES.md` lists every crate in the dependency graph of the release targets (Linux x86_64 and arm64, static musl, Windows x86_64; development-only dependencies excluded) with its license, followed by every distinct license text. It ships in every archive. [`cargo about`](https://github.com/EmbarkStudios/cargo-about) generates it from `about.toml` and `about.hbs`; do not edit it by hand.
 
-The policy is `deny.toml`, for [`cargo deny`](https://github.com/EmbarkStudios/cargo-deny): permissive licenses only (MIT, Apache-2.0, BSD, ISC, Zlib, Unicode, CC0, MPL-2.0, CDLA-Permissive-2.0), no wildcard version requirements, no crate in two versions, and crates only from crates.io. A dependency under another license, or from a git source, fails the check until a person decides it is acceptable and adds it, with the reason, to both `deny.toml` and `about.toml`.
+The policy is `deny.toml`, for [`cargo deny`](https://github.com/EmbarkStudios/cargo-deny): permissive licenses only (MIT, Apache-2.0, BSD, ISC, Zlib, Unicode, CC0, CDLA-Permissive-2.0), no wildcard version requirements, no crate in two versions, and crates only from crates.io. A dependency under another license, or from a git source, fails the check until a person decides it is acceptable and adds it, with the reason, to both `deny.toml` and `about.toml`.
 
 ```sh
 cargo licenses                              # the policy: bans, licenses, sources (needs cargo-deny)
