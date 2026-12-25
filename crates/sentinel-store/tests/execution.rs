@@ -705,6 +705,7 @@ fn a_refused_enrollment_is_audited() {
                     negotiated: negotiated(6),
                 },
                 NOW,
+                workers::UNATTRIBUTED,
             )
         })
         .unwrap();

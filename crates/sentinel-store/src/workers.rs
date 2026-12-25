@@ -23,23 +23,6 @@ pub const REPLAY_WINDOW_MS: i64 = 10 * 60 * 1000;
 pub const PRIORITY_MIN: i32 = -100;
 pub const PRIORITY_MAX: i32 = 100;
 
-/// A Tailcat node key as stored: the 32 bytes behind `nodekey:<64 hex>`.
-pub type NodeKey = [u8; 32];
-
-/// Parse the `nodekey:<64 hex>` spelling the helper and the allow list use.
-pub fn parse_node_key(text: &str) -> Option<NodeKey> {
-    let body = text.trim().strip_prefix("nodekey:")?.as_bytes();
-    if body.len() != 64 {
-        return None;
-    }
-    let mut key = [0u8; 32];
-    for (slot, pair) in key.iter_mut().zip(body.chunks_exact(2)) {
-        let pair = std::str::from_utf8(pair).ok()?;
-        *slot = u8::from_str_radix(pair, 16).ok()?;
-    }
-    Some(key)
-}
-
 /// What the controller approves for a host: ceilings below the host's own report and an operator
 /// priority. A worker never states these; they are written at enrollment or by `set_policy`.
 /// `None` means the host's report is the only limit.
@@ -91,7 +74,6 @@ pub struct Worker {
     pub last_seen: Option<UnixMillis>,
     pub software: Option<String>,
     pub policy: HostPolicy,
-    pub node_key: Option<NodeKey>,
     pub uninstall_requested: Option<UnixMillis>,
 }
 
@@ -101,7 +83,6 @@ pub struct Enrollment {
     pub pool: PoolId,
     pub expires: UnixMillis,
     pub policy: HostPolicy,
-    pub tailcat: bool,
 }
 
 /// The terms an administrator chooses for one enrollment.
@@ -110,9 +91,6 @@ pub struct EnrollmentTerms {
     pub pool: PoolId,
     pub lifetime_ms: i64,
     pub policy: HostPolicy,
-    /// Redemption must present the worker's Tailcat node key (the generated default); `false` is
-    /// the direct-TLS fallback, where a node key is refused.
-    pub tailcat: bool,
 }
 
 pub fn issue_enrollment(
@@ -129,7 +107,6 @@ pub fn issue_enrollment(
             pool,
             lifetime_ms,
             policy: HostPolicy::default(),
-            tailcat: false,
         },
         now,
     )
@@ -146,7 +123,6 @@ pub fn issue_enrollment_with(
         pool,
         lifetime_ms,
         policy,
-        tailcat,
     } = terms;
     if !(1..=MAX_ENROLLMENT_MS).contains(&lifetime_ms) {
         return Err(Error::InvalidInput("enrollment lifetime"));
@@ -163,8 +139,8 @@ pub fn issue_enrollment_with(
     let expires = UnixMillis(now.0.saturating_add(lifetime_ms));
     tx.execute(
         "INSERT INTO worker_enrollments(token_digest, id, pool_id, created_by, created_ms, expires_ms,
-                cpu_ceiling_millis, memory_ceiling_bytes, disk_ceiling_bytes, priority, tailcat)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                cpu_ceiling_millis, memory_ceiling_bytes, disk_ceiling_bytes, priority)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
         params![
             secret.digest().0,
             id.as_bytes(),
@@ -175,8 +151,7 @@ pub fn issue_enrollment_with(
             policy.cpu_millis,
             policy.memory_bytes,
             policy.disk_bytes,
-            policy.priority,
-            tailcat
+            policy.priority
         ],
     )?;
     audit(
@@ -193,7 +168,6 @@ pub fn issue_enrollment_with(
         pool,
         expires,
         policy,
-        tailcat,
     })
 }
 
@@ -239,8 +213,9 @@ pub struct EnrollmentStatus {
     pub created: UnixMillis,
     pub expires: UnixMillis,
     pub policy: HostPolicy,
-    pub tailcat: bool,
     pub state: EnrollmentState,
+    /// The worker that redeemed it.
+    pub worker: Option<WorkerId>,
 }
 
 fn enrollment_status_of(
@@ -248,10 +223,11 @@ fn enrollment_status_of(
     id: TokenId,
     now: UnixMillis,
 ) -> Result<EnrollmentStatus> {
-    let (pool, created, expires, redeemed, revoked, policy, tailcat) = conn
+    let (pool, created, expires, redeemed, revoked, policy, worker) = conn
         .prepare_cached(
             "SELECT pool_id, created_ms, expires_ms, redeemed_ms, revoked_ms,
-                    cpu_ceiling_millis, memory_ceiling_bytes, disk_ceiling_bytes, priority, tailcat
+                    cpu_ceiling_millis, memory_ceiling_bytes, disk_ceiling_bytes, priority,
+                    redeemed_worker
              FROM worker_enrollments WHERE id = ?1",
         )?
         .query_row([id.as_bytes()], |r| {
@@ -267,7 +243,7 @@ fn enrollment_status_of(
                     disk_bytes: r.get(7)?,
                     priority: r.get(8)?,
                 },
-                r.get::<_, bool>(9)?,
+                r.get::<_, Option<[u8; 16]>>(9)?,
             ))
         })
         .optional()?
@@ -287,8 +263,11 @@ fn enrollment_status_of(
         created: UnixMillis(created),
         expires: UnixMillis(expires),
         policy,
-        tailcat,
         state,
+        worker: worker
+            .map(WorkerId::from_bytes)
+            .transpose()
+            .map_err(|_| Error::Corrupt("worker id"))?,
     })
 }
 
@@ -342,31 +321,6 @@ pub fn list_enrollments(
         .collect()
 }
 
-/// Record that the bootstrap script of a *pending* enrollment was handed out, and return the terms
-/// it was rendered for, in one transaction: a spent, revoked or expired enrollment is `Conflict`
-/// and leaves no row, so a script is never issued for an enrollment that can no longer be redeemed.
-pub fn note_bootstrap_download(
-    tx: &Transaction<'_>,
-    authority: Authority,
-    id: TokenId,
-    now: UnixMillis,
-) -> Result<EnrollmentStatus> {
-    authority.require_platform(tx)?;
-    let status = enrollment_status_of(tx, id, now)?;
-    if status.state != EnrollmentState::Pending {
-        return Err(Error::Conflict);
-    }
-    audit(
-        tx,
-        Event::WorkerBootstrapDownloaded,
-        authority.actor(),
-        None,
-        authority.host_local(),
-        Some(&id.to_string()),
-    )?;
-    Ok(status)
-}
-
 #[derive(Clone, Debug)]
 pub struct Presentation<'a> {
     pub worker: WorkerId,
@@ -381,7 +335,7 @@ pub fn enroll(
     presentation: Presentation<'_>,
     now: UnixMillis,
 ) -> Result<Worker> {
-    redeem(tx, presented, presentation, now)?.ok_or(Error::NotFound)
+    redeem(tx, presented, presentation, now, UNATTRIBUTED)?.ok_or(Error::NotFound)
 }
 
 /// Who a refused enrollment is charged to: a hash of the source key, or `UNATTRIBUTED`.
@@ -395,63 +349,43 @@ pub const REFUSAL_ROWS_PER_WINDOW: i64 = 50;
 pub const REFUSAL_PEERS_PER_WINDOW: i64 = 64;
 const REFUSAL_KEEP_MS: i64 = 7 * DAY_MS;
 
-const REDEEMABLE: &str =
-    "SELECT e.pool_id FROM worker_enrollments e JOIN pools p ON p.id = e.pool_id
+/// A pending enrollment's identifier and expiry, if `presented` would redeem right now. A read that spends nothing.
+pub fn redeemable(
+    conn: &Connection,
+    presented: &Secret,
+    now: UnixMillis,
+) -> Result<Option<(TokenId, UnixMillis)>> {
+    let found: Option<([u8; 16], i64)> = conn
+        .prepare_cached(
+            "SELECT e.id, e.expires_ms FROM worker_enrollments e JOIN pools p ON p.id = e.pool_id
              WHERE e.token_digest = ?1 AND e.redeemed_ms IS NULL AND e.revoked_ms IS NULL
-             AND e.expires_ms > ?2 AND p.active = 1";
-
-/// Whether `presented` would redeem right now. A read: it records nothing, so the controller can let a
-/// secret that is still good through without charging it to the refusal budget.
-pub fn redeemable(conn: &Connection, presented: &Secret, now: UnixMillis) -> Result<bool> {
-    Ok(conn
-        .prepare_cached(REDEEMABLE)?
-        .query_row(params![presented.digest().0, now.0], |_| Ok(()))
-        .optional()?
-        .is_some())
+             AND e.expires_ms > ?2 AND p.active = 1",
+        )?
+        .query_row(params![presented.digest().0, now.0], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .optional()?;
+    found
+        .map(|(id, expires)| {
+            let id = TokenId::from_bytes(id).map_err(|_| Error::Corrupt("enrollment id"))?;
+            Ok((id, UnixMillis(expires)))
+        })
+        .transpose()
 }
 
-// Refusal is Ok(None), not Err: an Err would roll back the audit row a committing caller must keep.
+/// Redeems an enrollment for a machine that states its own identity: one transaction binds the TLS fingerprint to
+/// the pool and spends the secret. A fingerprint or worker identifier that already belongs to a worker, revoked
+/// ones included, is `Conflict` and leaves the enrollment unspent for the real machine.
+///
+/// A spent secret presented again within `REPLAY_WINDOW_MS` by the same worker identifier and fingerprint is
+/// answered with the worker it already created and changes nothing.
+///
+/// Refusal is `Ok(None)`, not an error, which would roll back the audit row a committing caller must keep. It is
+/// charged to `peer`, so one peer's guesses cannot use up the audit budget (see `record_refusal`).
 pub fn redeem(
     tx: &Transaction<'_>,
     presented: &Secret,
     presentation: Presentation<'_>,
-    now: UnixMillis,
-) -> Result<Option<Worker>> {
-    redeem_from(tx, presented, presentation, now, UNATTRIBUTED)
-}
-
-/// `redeem` with the refusal charged to `peer`, so one peer's guesses cannot use up the audit budget.
-pub fn redeem_from(
-    tx: &Transaction<'_>,
-    presented: &Secret,
-    presentation: Presentation<'_>,
-    now: UnixMillis,
-    peer: Peer,
-) -> Result<Option<Worker>> {
-    redeem_bound_from(tx, presented, presentation, None, now, peer)
-}
-
-/// Redeem an enrollment, binding the TLS fingerprint and, when the enrollment is a Tailcat one, the
-/// worker's node key to the new identity in the same transaction that spends the enrollment. An
-/// enrollment that wants a node key refuses a redemption without one and the reverse, leaving it
-/// unspent for the real machine. A fingerprint or node key already bound to any worker (revoked
-/// ones included) is `Conflict`, also leaving the enrollment unspent.
-pub fn redeem_bound(
-    tx: &Transaction<'_>,
-    presented: &Secret,
-    presentation: Presentation<'_>,
-    node_key: Option<NodeKey>,
-    now: UnixMillis,
-) -> Result<Option<Worker>> {
-    redeem_bound_from(tx, presented, presentation, node_key, now, UNATTRIBUTED)
-}
-
-/// `redeem_bound` with the refusal charged to `peer` (see `record_refusal`).
-pub fn redeem_bound_from(
-    tx: &Transaction<'_>,
-    presented: &Secret,
-    presentation: Presentation<'_>,
-    node_key: Option<NodeKey>,
     now: UnixMillis,
     peer: Peer,
 ) -> Result<Option<Worker>> {
@@ -462,37 +396,47 @@ pub fn redeem_bound_from(
         return Err(Error::InvalidInput("worker name"));
     }
     let digest = presented.digest();
-    let terms: Option<(PoolBytes, HostPolicy, bool)> = tx
+    let terms: Option<(PoolBytes, HostPolicy, Option<i64>)> = tx
         .prepare_cached(
             "SELECT e.pool_id, e.cpu_ceiling_millis, e.memory_ceiling_bytes, e.disk_ceiling_bytes,
-                    e.priority, e.tailcat
+                    e.priority, e.redeemed_ms
              FROM worker_enrollments e JOIN pools p ON p.id = e.pool_id
-             WHERE e.token_digest = ?1 AND e.redeemed_ms IS NULL AND e.revoked_ms IS NULL
-             AND e.expires_ms > ?2 AND p.active = 1",
+             WHERE e.token_digest = ?1 AND e.revoked_ms IS NULL
+             AND (e.redeemed_ms IS NOT NULL OR e.expires_ms > ?2) AND p.active = 1",
         )?
         .query_row(params![digest.0, now.0], |r| {
             Ok((
-                r.get::<_, PoolBytes>(0)?,
+                r.get(0)?,
                 HostPolicy {
                     cpu_millis: r.get(1)?,
                     memory_bytes: r.get(2)?,
                     disk_bytes: r.get(3)?,
                     priority: r.get(4)?,
                 },
-                r.get::<_, bool>(5)?,
+                r.get(5)?,
             ))
         })
         .optional()?;
-    let Some((pool, policy, _)) = terms.filter(|(_, _, tailcat)| *tailcat == node_key.is_some())
-    else {
-        record_refusal(tx, peer, now)?;
-        return Ok(None);
+    let (pool, policy) = match terms {
+        Some((pool, policy, None)) => (pool, policy),
+        Some((_, _, Some(redeemed)))
+            if now.0.saturating_sub(redeemed) <= REPLAY_WINDOW_MS
+                && let Ok(worker) = authenticate(tx, &presentation.fingerprint)
+                && worker.id == presentation.worker
+                && worker.uninstall_requested.is_none() =>
+        {
+            return Ok(Some(worker));
+        }
+        _ => {
+            record_refusal(tx, peer, now)?;
+            return Ok(None);
+        }
     };
     let pool = PoolId::from_bytes(pool).map_err(|_| Error::Corrupt("pool id"))?;
     let inserted = tx.execute(
         "INSERT INTO workers(id, pool_id, fingerprint, name, arch, capabilities, protocol, enrolled_ms,
-                cpu_ceiling_millis, memory_ceiling_bytes, disk_ceiling_bytes, priority, node_key)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                cpu_ceiling_millis, memory_ceiling_bytes, disk_ceiling_bytes, priority)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
         params![
             presentation.worker.as_bytes(),
             pool.as_bytes(),
@@ -505,8 +449,7 @@ pub fn redeem_bound_from(
             policy.cpu_millis,
             policy.memory_bytes,
             policy.disk_bytes,
-            policy.priority,
-            node_key.as_ref().map(<[u8; 32]>::as_slice)
+            policy.priority
         ],
     );
     // Leave the enrollment unspent on a conflict so the real machine can still redeem it.
@@ -538,14 +481,13 @@ pub fn redeem_bound_from(
         last_seen: None,
         software: None,
         policy,
-        node_key,
         uninstall_requested: None,
     }))
 }
 
 // Every refusal is counted; only the first few per peer and per window also write an audit row, and the
 // first refusal of a later window writes one row summarising the counted-only ones before it.
-fn record_refusal(tx: &Transaction<'_>, peer: Peer, now: UnixMillis) -> Result<()> {
+pub fn record_refusal(tx: &Transaction<'_>, peer: Peer, now: UnixMillis) -> Result<()> {
     let window = now.0.div_euclid(REFUSAL_WINDOW_MS) * REFUSAL_WINDOW_MS;
     let (unsummarized, windows): (i64, i64) = tx
         .prepare_cached(
@@ -629,231 +571,7 @@ pub fn refusal_counts(conn: &Connection) -> Result<(i64, i64)> {
     )?)
 }
 
-/// Redeem an enrollment for a machine that states its own identity over HTTPS (Q11): the secret
-/// authorizes the TLS fingerprint and, for a Tailcat enrollment, the node key the machine presents,
-/// and both are bound to the pool in the one transaction that spends the enrollment. The machine has
-/// no tunnel yet, so nothing else can vouch for its key.
-///
-/// - An enrollment an administrator already authorized a key for (`authorize_node_key`) is redeemed
-///   only by that exact worker identifier and key.
-/// - A key reserved for a different pending enrollment is `Conflict`, like one already bound.
-/// - A spent secret presented again within `REPLAY_WINDOW_MS` by the same worker identifier, TLS
-///   fingerprint and node key is answered with the worker it already created and changes nothing; any
-///   other presentation of it is refused as a value.
-///
-/// Refusal is `Ok(None)` and leaves the enrollment unspent; the audit row it writes is bounded.
-pub fn redeem_presented(
-    tx: &Transaction<'_>,
-    presented: &Secret,
-    presentation: Presentation<'_>,
-    node_key: Option<NodeKey>,
-    now: UnixMillis,
-) -> Result<Option<Worker>> {
-    redeem_presented_from(tx, presented, presentation, node_key, now, UNATTRIBUTED)
-}
-
-/// `redeem_presented` with the refusal charged to `peer` (see `record_refusal`).
-pub fn redeem_presented_from(
-    tx: &Transaction<'_>,
-    presented: &Secret,
-    presentation: Presentation<'_>,
-    node_key: Option<NodeKey>,
-    now: UnixMillis,
-    peer: Peer,
-) -> Result<Option<Worker>> {
-    let digest = presented.digest();
-    let known: Option<(AuthorizedPair, Option<i64>)> = tx
-        .prepare_cached(
-            "SELECT authorized_worker, authorized_node_key, redeemed_ms FROM worker_enrollments
-             WHERE token_digest = ?1 AND revoked_ms IS NULL",
-        )?
-        .query_row([digest.0], |r| Ok(((r.get(0)?, r.get(1)?), r.get(2)?)))
-        .optional()?;
-    match known {
-        Some((_, Some(redeemed))) => {
-            return replay(
-                tx,
-                presentation,
-                node_key,
-                now.0.saturating_sub(redeemed) <= REPLAY_WINDOW_MS,
-                (peer, now),
-            );
-        }
-        Some(((Some(worker), Some(key)), None))
-            if worker.as_slice() != presentation.worker.as_bytes()
-                || Some(key.as_slice()) != node_key.as_ref().map(<[u8; 32]>::as_slice) =>
-        {
-            record_refusal(tx, peer, now)?;
-            return Ok(None);
-        }
-        _ => {}
-    }
-    if let Some(key) = &node_key {
-        let reserved: bool = tx
-            .prepare_cached(
-                "SELECT EXISTS(SELECT 1 FROM worker_enrollments
-                 WHERE authorized_node_key = ?1 AND redeemed_ms IS NULL AND revoked_ms IS NULL
-                   AND token_digest != ?2)",
-            )?
-            .query_row(params![key.as_slice(), digest.0], |r| r.get(0))?;
-        if reserved {
-            return Err(Error::Conflict);
-        }
-    }
-    redeem_bound_from(tx, presented, presentation, node_key, now, peer)
-}
-
-/// The answer to a spent secret presented again by the machine it created (see `redeem_presented`).
-fn replay(
-    tx: &Transaction<'_>,
-    presentation: Presentation<'_>,
-    node_key: Option<NodeKey>,
-    within_window: bool,
-    (peer, now): (Peer, UnixMillis),
-) -> Result<Option<Worker>> {
-    if within_window
-        && let Ok(worker) = authenticate(tx, &presentation.fingerprint)
-        && worker.id == presentation.worker
-        && worker.node_key == node_key
-        && worker.uninstall_requested.is_none()
-    {
-        return Ok(Some(worker));
-    }
-    record_refusal(tx, peer, now)?;
-    Ok(None)
-}
-
-/// State a pending Tailcat enrollment needs before its worker can reach the controller: which
-/// worker identifier and which node key it is for. The pair is set once by platform
-/// administration, and redemption binds exactly that key to exactly that identifier. Until the
-/// enrollment is spent, withdrawn or expired the controller admits the key to its Tailcat helper
-/// (`pending_node_keys`), so the worker can present the enrollment secret at all; afterwards the
-/// worker's own `node_key` takes over (`admitted_node_keys`).
-///
-/// Idempotent for the same pair. A direct-TLS enrollment takes no key (`InvalidInput`); a spent,
-/// withdrawn or expired one, a second pair, and a key or identifier that already belongs to a
-/// worker are `Conflict`.
-pub fn authorize_node_key(
-    tx: &Transaction<'_>,
-    authority: Authority,
-    enrollment: TokenId,
-    worker: WorkerId,
-    key: NodeKey,
-    now: UnixMillis,
-) -> Result<()> {
-    authority.require_platform(tx)?;
-    let status = enrollment_status_of(tx, enrollment, now)?;
-    if status.state != EnrollmentState::Pending {
-        return Err(Error::Conflict);
-    }
-    if !status.tailcat {
-        return Err(Error::InvalidInput("node key for a direct enrollment"));
-    }
-    let current: AuthorizedPair = tx
-        .prepare_cached(
-            "SELECT authorized_worker, authorized_node_key FROM worker_enrollments WHERE id = ?1",
-        )?
-        .query_row([enrollment.as_bytes()], |r| Ok((r.get(0)?, r.get(1)?)))?;
-    if let (Some(w), Some(k)) = &current {
-        return if w.as_slice() == worker.as_bytes() && k.as_slice() == key {
-            Ok(())
-        } else {
-            Err(Error::Conflict)
-        };
-    }
-    let taken: bool = tx
-        .prepare_cached("SELECT EXISTS(SELECT 1 FROM workers WHERE id = ?1 OR node_key = ?2)")?
-        .query_row(params![worker.as_bytes(), key.as_slice()], |r| r.get(0))?;
-    if taken {
-        return Err(Error::Conflict);
-    }
-    let set = tx.execute(
-        "UPDATE worker_enrollments SET authorized_worker = ?2, authorized_node_key = ?3
-         WHERE id = ?1 AND redeemed_ms IS NULL AND revoked_ms IS NULL",
-        params![enrollment.as_bytes(), worker.as_bytes(), key.as_slice()],
-    );
-    // Another pending enrollment already holds this key.
-    if let Err(rusqlite::Error::SqliteFailure(code, _)) = &set
-        && code.code == rusqlite::ErrorCode::ConstraintViolation
-    {
-        return Err(Error::Conflict);
-    }
-    set?;
-    audit(
-        tx,
-        Event::WorkerNodeKeyAuthorized,
-        authority.actor(),
-        None,
-        authority.host_local(),
-        Some(&enrollment.to_string()),
-    )
-}
-
-/// The node keys of enrollments that can still be redeemed, for the Tailcat allow list: without
-/// them a new worker could never reach the controller to present its secret. A key leaves this
-/// list the moment its enrollment is spent (then `admitted_node_keys` carries it), withdrawn or
-/// expired, or its pool is deactivated.
-pub fn pending_node_keys(conn: &Connection, now: UnixMillis) -> Result<Vec<(WorkerId, NodeKey)>> {
-    let mut stmt = conn.prepare_cached(
-        "SELECT e.authorized_worker, e.authorized_node_key
-         FROM worker_enrollments e JOIN pools p ON p.id = e.pool_id
-         WHERE e.authorized_node_key IS NOT NULL AND e.redeemed_ms IS NULL
-           AND e.revoked_ms IS NULL AND e.expires_ms > ?1 AND p.active = 1
-         ORDER BY e.created_ms, e.id",
-    )?;
-    let rows = stmt.query_map([now.0], |r| {
-        Ok((r.get::<_, [u8; 16]>(0)?, r.get::<_, Vec<u8>>(1)?))
-    })?;
-    rows.map(|row| {
-        let (id, key) = row?;
-        Ok((
-            WorkerId::from_bytes(id).map_err(|_| Error::Corrupt("worker id"))?,
-            NodeKey::try_from(key).map_err(|_| Error::Corrupt("enrollment node key"))?,
-        ))
-    })
-    .collect()
-}
-
-/// Redeem an enrollment the way the controller's link does: a Tailcat enrollment binds the node
-/// key an administrator authorized for it, and only for the worker identifier it was authorized
-/// for; a direct-TLS enrollment binds none. A Tailcat enrollment with no authorized key, or one
-/// presented by a different identifier, is refused as a value and stays unspent.
-pub fn redeem_authorized(
-    tx: &Transaction<'_>,
-    presented: &Secret,
-    presentation: Presentation<'_>,
-    now: UnixMillis,
-) -> Result<Option<Worker>> {
-    redeem_authorized_from(tx, presented, presentation, now, UNATTRIBUTED)
-}
-
-/// `redeem_authorized` with the refusal charged to `peer` (see `record_refusal`).
-pub fn redeem_authorized_from(
-    tx: &Transaction<'_>,
-    presented: &Secret,
-    presentation: Presentation<'_>,
-    now: UnixMillis,
-    peer: Peer,
-) -> Result<Option<Worker>> {
-    let authorized: Option<AuthorizedPair> = tx
-        .prepare_cached(
-            "SELECT authorized_worker, authorized_node_key FROM worker_enrollments
-             WHERE token_digest = ?1",
-        )?
-        .query_row([presented.digest().0], |r| Ok((r.get(0)?, r.get(1)?)))
-        .optional()?;
-    let node_key = match authorized {
-        Some((Some(worker), Some(key))) if worker.as_slice() == presentation.worker.as_bytes() => {
-            NodeKey::try_from(key).ok()
-        }
-        _ => None,
-    };
-    redeem_bound_from(tx, presented, presentation, node_key, now, peer)
-}
-
 type PoolBytes = [u8; 16];
-/// The worker identifier and node key an administrator authorized for an enrollment, as stored.
-type AuthorizedPair = (Option<Vec<u8>>, Option<Vec<u8>>);
 
 // Negotiation runs on every hello; dropping below the profile protocol clears the placement facts (labels, images, disk) that an old worker cannot report, so stale ones never match.
 pub fn renegotiate(tx: &Transaction<'_>, worker: WorkerId, negotiated: Negotiated) -> Result<()> {
@@ -906,7 +624,7 @@ pub fn record_software(tx: &Transaction<'_>, worker: WorkerId, software: &str) -
 
 const WORKER_COLUMNS: &str = "w.id, w.pool_id, w.fingerprint, w.name, w.arch, w.capabilities,
     w.protocol, w.enrolled_ms, w.last_seen_ms, w.software, w.cpu_ceiling_millis,
-    w.memory_ceiling_bytes, w.disk_ceiling_bytes, w.priority, w.node_key, w.uninstall_ms";
+    w.memory_ceiling_bytes, w.disk_ceiling_bytes, w.priority, w.uninstall_ms";
 
 // Column values as stored; `into_worker` validates them so a corrupt row is `Corrupt`, not "unknown".
 struct RawWorker {
@@ -921,7 +639,6 @@ struct RawWorker {
     last_seen: Option<i64>,
     software: Option<String>,
     policy: HostPolicy,
-    node_key: Option<Vec<u8>>,
     uninstall: Option<i64>,
 }
 
@@ -944,8 +661,7 @@ impl RawWorker {
                 disk_bytes: r.get(12)?,
                 priority: r.get(13)?,
             },
-            node_key: r.get(14)?,
-            uninstall: r.get(15)?,
+            uninstall: r.get(14)?,
         })
     }
 
@@ -969,12 +685,6 @@ impl RawWorker {
             last_seen: self.last_seen.map(UnixMillis),
             software: self.software,
             policy: self.policy,
-            node_key: self
-                .node_key
-                .map(|bytes| {
-                    NodeKey::try_from(bytes).map_err(|_| Error::Corrupt("workers.node_key"))
-                })
-                .transpose()?,
             uninstall_requested: self.uninstall.map(UnixMillis),
         })
     }
@@ -990,42 +700,6 @@ pub fn authenticate(conn: &Connection, fingerprint: &Digest) -> Result<Worker> {
     .optional()?
     .ok_or(Error::NotFound)?
     .into_worker()
-}
-
-/// The worker whose TLS fingerprint **and** Tailcat node key were bound by one enrollment. A
-/// fingerprint of one worker with the node key of another, or a worker enrolled without a node
-/// key, is `NotFound` like any unknown identity.
-pub fn authenticate_bound(
-    conn: &Connection,
-    fingerprint: &Digest,
-    node_key: &NodeKey,
-) -> Result<Worker> {
-    let worker = authenticate(conn, fingerprint)?;
-    if worker.node_key.as_ref() == Some(node_key) {
-        Ok(worker)
-    } else {
-        Err(Error::NotFound)
-    }
-}
-
-/// The node keys the controller admits: every live worker's bound key, for the Tailcat allow list.
-pub fn admitted_node_keys(conn: &Connection) -> Result<Vec<(WorkerId, NodeKey)>> {
-    let mut stmt = conn.prepare_cached(
-        "SELECT w.id, w.node_key FROM workers w JOIN pools p ON p.id = w.pool_id
-         WHERE w.node_key IS NOT NULL AND w.revoked_ms IS NULL AND p.active = 1
-         ORDER BY w.enrolled_ms, w.id",
-    )?;
-    let rows = stmt.query_map([], |r| {
-        Ok((r.get::<_, [u8; 16]>(0)?, r.get::<_, Vec<u8>>(1)?))
-    })?;
-    rows.map(|row| {
-        let (id, key) = row?;
-        Ok((
-            WorkerId::from_bytes(id).map_err(|_| Error::Corrupt("worker id"))?,
-            NodeKey::try_from(key).map_err(|_| Error::Corrupt("workers.node_key"))?,
-        ))
-    })
-    .collect()
 }
 
 /// Replace a live worker's approved ceilings and priority (platform administration only). The
@@ -1178,7 +852,7 @@ pub fn host_view(conn: &Connection, authority: Authority, worker: WorkerId) -> R
 }
 
 /// Ask for a worker to be uninstalled: no new work is placed on it from now on (it drains), and
-/// `settle_uninstalls` revokes it, with its TLS fingerprint and node key, once the work it already
+/// `settle_uninstalls` revokes it once the work it already
 /// accepted has settled. Idempotent; the first request's time stands.
 pub fn request_uninstall(
     tx: &Transaction<'_>,
@@ -1375,6 +1049,34 @@ pub fn hosts(
     Ok(live)
 }
 
+/// One worker like `hosts` lists them; `None` when it is not live.
+pub fn host(
+    conn: &Connection,
+    authority: Authority,
+    worker: WorkerId,
+) -> Result<Option<(Worker, HostView)>> {
+    authority.require_platform(conn)?;
+    let Some(raw) = conn
+        .prepare_cached(&format!(
+            "SELECT {WORKER_COLUMNS} FROM workers w WHERE w.id = ?1 AND w.revoked_ms IS NULL"
+        ))?
+        .query_row([worker.as_bytes()], RawWorker::read)
+        .optional()?
+    else {
+        return Ok(None);
+    };
+    Ok(Some((
+        raw.into_worker()?,
+        host_view(conn, authority, worker)?,
+    )))
+}
+
+pub fn pool_name(conn: &Connection, pool: PoolId) -> Result<String> {
+    Ok(conn
+        .prepare_cached("SELECT name FROM pools WHERE id = ?1")?
+        .query_row([pool.as_bytes()], |r| r.get(0))?)
+}
+
 const fn arch_name(arch: Arch) -> &'static str {
     match arch {
         Arch::X86_64 => "x86_64",
@@ -1398,14 +1100,13 @@ pub fn revoked(conn: &Connection, worker: WorkerId) -> Result<bool> {
         .unwrap_or(false))
 }
 
-/// Whether a TLS fingerprint belongs to a worker that was revoked or uninstalled. A revoked identity
-/// never authenticates again; this lets the controller say so instead of "not enrolled".
-pub fn revoked_fingerprint(conn: &Connection, fingerprint: &Digest) -> Result<bool> {
+/// Whether the worker a certificate belongs to was revoked or uninstalled; `None` for a certificate that belongs
+/// to no worker.
+pub fn certificate_revoked(conn: &Connection, fingerprint: &Digest) -> Result<Option<bool>> {
     Ok(conn
-        .prepare_cached(
-            "SELECT EXISTS(SELECT 1 FROM workers WHERE fingerprint = ?1 AND revoked_ms IS NOT NULL)",
-        )?
-        .query_row([fingerprint.0], |row| row.get::<_, bool>(0))?)
+        .prepare_cached("SELECT revoked_ms IS NOT NULL FROM workers WHERE fingerprint = ?1")?
+        .query_row([fingerprint.0], |row| row.get(0))
+        .optional()?)
 }
 
 #[cfg(test)]

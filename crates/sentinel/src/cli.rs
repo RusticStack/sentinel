@@ -175,15 +175,6 @@ pub struct DataDir {
     pub data_dir: PathBuf,
 }
 
-impl DataDir {
-    #[cfg(all(target_os = "linux", feature = "server"))]
-    pub fn at(path: &std::path::Path) -> Self {
-        Self {
-            data_dir: path.to_path_buf(),
-        }
-    }
-}
-
 #[derive(Subcommand)]
 pub enum AdminCommand {
     /// Bind source repositories, rotate deploy credentials and manage App installations
@@ -279,8 +270,6 @@ pub enum AdminCommand {
     Pool(PoolArgs),
     /// Enroll, list, drain and revoke workers
     Worker(WorkerArgs),
-    /// Rotate Tailcat node keys with an overlap window and edit the controller's allow list
-    Tailcat(TailcatArgs),
     /// Record cancellation for a job or a whole run; running attempts are told on their next heartbeat
     Cancel {
         #[command(flatten)]
@@ -609,13 +598,6 @@ pub struct WorkerArgs {
     pub command: WorkerCommand,
 }
 
-/// The transport a worker enrollment is issued for.
-#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub enum EnrollTransport {
-    Direct,
-    Tailcat,
-}
-
 #[derive(Subcommand)]
 pub enum WorkerCommand {
     /// Issue a one-time enrollment for a pool; the secret alone goes to stdout
@@ -627,10 +609,6 @@ pub enum WorkerCommand {
         /// Lifetime such as 1h or 30m; bounded by one day
         #[arg(long, value_name = "DURATION", default_value = "1h")]
         expires_in: String,
-        /// How the machine reaches the controller: direct TLS (the default here) or the pinned
-        /// Tailcat helper, whose node key is then authorized with `admin tailcat authorize`
-        #[arg(long, value_enum, default_value = "direct")]
-        transport: EnrollTransport,
         /// CPU ceiling approved for the machine, in milli-cores
         #[arg(long, value_name = "MILLIS")]
         cpu_millis: Option<i64>,
@@ -701,80 +679,11 @@ pub enum WorkerCommand {
         #[arg(long, value_name = "N", allow_hyphen_values = true)]
         priority: Option<i32>,
     },
-    /// Drain a worker and revoke it, with its fingerprint and Tailcat node key, once the work it
-    /// already accepted has settled
+    /// Drain a worker and revoke it once the work it already accepted has settled
     Uninstall {
         #[command(flatten)]
         data: DataDir,
         /// The `wrk_` identifier the worker generated
-        #[arg(long)]
-        id: String,
-    },
-}
-
-/// Host-local Tailcat identity operations. Authorized by access to the role's
-/// data directory. Node keys travel on standard input and output, never in
-/// argv; diagnostics name files, never keys or addresses.
-#[derive(Args)]
-pub struct TailcatArgs {
-    #[command(subcommand)]
-    pub command: TailcatCommand,
-}
-
-/// The role whose node key an operation rotates.
-#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub enum TailcatRole {
-    Server,
-    Worker,
-}
-
-/// The role's configuration file, as `sentinel server|worker --config` reads it.
-#[derive(Args)]
-pub struct TailcatRoleConfig {
-    /// Which role's key to rotate
-    #[arg(long, value_enum)]
-    pub role: TailcatRole,
-    /// The role's strict TOML configuration file with `[tailcat] enabled = true`
-    #[arg(long, value_name = "FILE")]
-    pub config: PathBuf,
-    /// Absolute role data directory; overrides the configuration file
-    #[arg(long, value_name = "PATH")]
-    pub data_dir: Option<PathBuf>,
-}
-
-#[derive(Subcommand)]
-pub enum TailcatCommand {
-    /// Stage a new node key beside the active one; a worker prints its allow-list line
-    Rotate(TailcatRoleConfig),
-    /// Switch to the staged key once it is admitted (worker) or served (server)
-    Commit(TailcatRoleConfig),
-    /// Drop a staged key that has not been committed
-    Abandon(TailcatRoleConfig),
-    /// Add the `nodekey:<hex> wrk_<id>` line on standard input to the controller's allow list
-    Allow {
-        #[command(flatten)]
-        data: DataDir,
-    },
-    /// Make the line on standard input its worker's only listed key
-    Retire {
-        #[command(flatten)]
-        data: DataDir,
-    },
-    /// Authorize the `nodekey:<hex> wrk_<id>` line on standard input for one pending Tailcat
-    /// enrollment: the controller admits that key to its helper until the enrollment is spent,
-    /// withdrawn or expired, and redemption binds exactly that key to exactly that worker
-    Authorize {
-        #[command(flatten)]
-        data: DataDir,
-        /// The `tok_` identifier of a pending Tailcat enrollment
-        #[arg(long)]
-        enrollment: String,
-    },
-    /// Take every key of one worker off the controller's allow list
-    Revoke {
-        #[command(flatten)]
-        data: DataDir,
-        /// The `wrk_` identifier of the worker
         #[arg(long)]
         id: String,
     },
@@ -1411,8 +1320,7 @@ pub struct ServiceArgs {
     pub manual_destinations: Option<Vec<String>>,
 }
 
-/// `sentinel worker`: the service itself, or one of the host-management subcommands the generated
-/// bootstrap script calls.
+/// `sentinel worker`: the service itself, or one of the commands that manage it on this machine.
 #[derive(Args)]
 #[command(args_conflicts_with_subcommands = true)]
 pub struct WorkerRoleArgs {
@@ -1425,97 +1333,68 @@ pub struct WorkerRoleArgs {
 
 #[derive(Subcommand)]
 pub enum WorkerHostCommand {
-    /// Generate this host's identities and redeem an enrollment with the controller over HTTPS
-    Enroll(EnrollArgs),
-    /// Remove the worker service, its files and, unless kept, its data and account
+    /// Make this machine a worker and start its service; the controller's install script runs this
+    Install(InstallArgs),
+    /// Switch to the controller's current worker release
+    Upgrade(UpgradeArgs),
+    /// Switch back to the release before the last upgrade
+    Rollback,
+    /// Remove the worker's service, files and account from this machine
     Uninstall(UninstallArgs),
-    /// Switch back to the previous release and restart the service
-    Rollback(RollbackArgs),
+    /// Enroll without installing a service, for a worker that runs in a container
+    Enroll(EnrollArgs),
+}
+
+/// The enrollment secret is read from standard input.
+#[derive(Args)]
+pub struct InstallArgs {
+    /// The controller's web address
+    #[arg(long, value_name = "URL")]
+    pub controller_url: String,
+
+    /// The unpacked worker archive this program came in
+    #[arg(long, value_name = "DIR")]
+    pub source: PathBuf,
+
+    /// Name the controller lists this worker under; defaults to the host name
+    #[arg(long, value_name = "NAME")]
+    pub name: Option<String>,
+
+    /// Install Podman and what it needs with the distribution's package manager if they are missing
+    #[arg(long)]
+    pub with_packages: bool,
 }
 
 #[derive(Args)]
+pub struct UpgradeArgs {
+    /// An unpacked worker archive to use instead of downloading the controller's
+    #[arg(long, value_name = "DIR")]
+    pub source: Option<PathBuf>,
+}
+
+#[derive(Args)]
+pub struct UninstallArgs {
+    /// Keep the data directory with the worker's identity and caches
+    #[arg(long)]
+    pub keep_data: bool,
+}
+
+/// The enrollment secret is read from standard input.
+#[derive(Args)]
 pub struct EnrollArgs {
-    /// The controller's API base URL (https://, or http:// for a loopback host)
+    /// The controller's web address
     #[arg(long, value_name = "URL")]
-    pub api_url: String,
+    pub controller_url: String,
 
     /// Where to write the worker configuration
     #[arg(long, value_name = "FILE")]
     pub config: PathBuf,
 
-    /// Absolute worker data directory that will hold the identities
+    /// The worker's data directory, which will hold its identity
     #[arg(long, value_name = "PATH")]
     pub data_dir: PathBuf,
 
     /// Name the controller lists this worker under; defaults to the host name
     #[arg(long, value_name = "NAME")]
     pub name: Option<String>,
-
-    /// Read the enrollment secret from the first line of this owner-only file
-    #[arg(long, value_name = "FILE", conflicts_with = "secret_stdin")]
-    pub secret_file: Option<PathBuf>,
-
-    /// Read the enrollment secret from the first line of standard input (never a terminal)
-    #[arg(long)]
-    pub secret_stdin: bool,
-
-    /// Enroll over Tailcat: the helper binary that generates this host's node key
-    #[arg(long, value_name = "FILE", requires = "tailcat_sha256")]
-    pub tailcat_binary: Option<PathBuf>,
-
-    /// SHA-256 of the Tailcat helper, 64 lower-case hex characters
-    #[arg(long, value_name = "HEX", requires = "tailcat_binary")]
-    pub tailcat_sha256: Option<String>,
-
-    /// Operator-owned DERP map URL for the helper
-    #[arg(long, value_name = "URL", requires = "tailcat_binary")]
-    pub derpmap_url: Option<String>,
-
-    /// DERP region for the helper
-    #[arg(long, value_name = "NAME", requires = "tailcat_binary")]
-    pub region: Option<String>,
-
-    /// Link port on the controller's tailnet address
-    #[arg(long, value_name = "PORT", requires = "tailcat_binary")]
-    pub tailcat_port: Option<u16>,
-}
-
-/// The install layout the generated bootstrap script creates; the defaults are the script's.
-#[derive(Args)]
-pub struct InstallLayoutArgs {
-    /// Root of the installed releases
-    #[arg(long, value_name = "PATH", default_value = "/opt/sentinel-worker")]
-    pub prefix: PathBuf,
-
-    /// Directory holding worker.toml
-    #[arg(long, value_name = "PATH", default_value = "/etc/sentinel-worker")]
-    pub conf_dir: PathBuf,
-
-    /// The worker's data directory
-    #[arg(long, value_name = "PATH", default_value = "/var/lib/sentinel-worker")]
-    pub data_dir: PathBuf,
-
-    /// The systemd unit file
-    #[arg(
-        long,
-        value_name = "FILE",
-        default_value = "/etc/systemd/system/sentinel-worker.service"
-    )]
-    pub unit_file: PathBuf,
-}
-
-#[derive(Args)]
-pub struct UninstallArgs {
-    #[command(flatten)]
-    pub layout: InstallLayoutArgs,
-
-    /// Keep the data directory (the worker's identity and caches)
-    #[arg(long)]
-    pub keep_data: bool,
-}
-
-#[derive(Args)]
-pub struct RollbackArgs {
-    #[command(flatten)]
-    pub layout: InstallLayoutArgs,
 }

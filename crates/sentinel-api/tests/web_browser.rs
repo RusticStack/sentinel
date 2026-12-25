@@ -17,7 +17,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use fixture::{Fixture, PASSWORD, TAILCAT_ADDRESS};
+use fixture::{Fixture, PASSWORD};
 use sentinel_core::{AttemptId, JobId, RunId, UnixMillis};
 use sentinel_protocol::{
     logs::{Frame, Stream},
@@ -208,7 +208,6 @@ fn config(f: &Fixture, base: &str, web: &str, out: &std::path::Path) -> serde_js
         "pat": f.pat.to_string(),
         "subscribers_per_user": sentinel_api::SUBSCRIBERS_PER_USER,
         "web_log": f.dir.path().join("web.log"),
-        "tailcat_address": TAILCAT_ADDRESS,
         "preview_needle": fixture::PREVIEW_NEEDLE,
     })
 }

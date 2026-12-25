@@ -35,9 +35,7 @@ impl Admission for AnyAdmission {
         &self,
         _: &sentinel_auth::secret::Digest,
         worker: WorkerId,
-        _: &str,
         hello: &Hello,
-        _: Option<&sentinel_auth::secret::Secret>,
         _: Capacity,
     ) -> Result<Admitted, Rejection> {
         Ok(Admitted {
@@ -118,21 +116,22 @@ fn chunk() -> Vec<u8> {
 fn log_path_throughput() {
     let controller = Identity::generate("bench-controller").unwrap();
     let pin = controller.fingerprint();
-    let server = tls::server_config(controller).unwrap();
+    let server = tls::server(controller, sentinel_link::testing::everyone()).unwrap();
     let listener = session::listen("127.0.0.1:0".parse().unwrap()).unwrap();
     let addr = listener.local_addr().unwrap();
     thread::spawn(move || {
         let (socket, _) = listener.accept().unwrap();
-        if let Ok(Accepted::Control(mut control)) = session::accept(socket, server, &AnyAdmission) {
+        if let Ok(Accepted::Control(mut control)) = session::accept(socket, &server, &AnyAdmission)
+        {
             let _ = control.serve(&AckAll);
         }
     });
-    let client = tls::client_config(Identity::generate("bench-worker").unwrap(), pin).unwrap();
+    let client = tls::client(Identity::generate("bench-worker").unwrap(), pin).unwrap();
     let mut link = session::connect(
-        addr,
-        client,
+        &addr.into(),
+        &Default::default(),
+        &client,
         WorkerId::new(),
-        "bench",
         Hello {
             protocol_min: ProtocolVersion(1),
             protocol_max: ProtocolVersion(6),
@@ -140,7 +139,6 @@ fn log_path_throughput() {
             arch: Arch::X86_64,
             software: "bench".into(),
         },
-        None,
         Capacity {
             cpu_millis: 1_000,
             memory_bytes: 1 << 30,

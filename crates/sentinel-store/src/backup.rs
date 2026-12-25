@@ -38,9 +38,7 @@ pub const CONFIG_FILES: &[&str] = &[
     "github-sign-in.json",
     "runner-classes.json",
     "source-destinations.json",
-    "tailcat-allow",
 ];
-const CONFIG_DIRS: &[&str] = &["tailcat"];
 const CHUNK: usize = 1 << 20;
 /// Object rows read from the snapshot before their files are copied, so a large tenant's rows are never all in memory.
 const OBJECT_BATCH: usize = 4_096;
@@ -487,21 +485,6 @@ pub fn create(
             restrict(&config.join(name))?;
             config_sums.insert((*name).to_owned(), sum.to_string());
             report.config_files.push((*name).to_owned());
-        }
-    }
-    for name in CONFIG_DIRS {
-        let src = data_dir.join(name);
-        if src.is_dir() {
-            for entry in fs::read_dir(&src)?.flatten() {
-                if entry.metadata().is_ok_and(|m| m.is_file()) {
-                    let dst = config.join(name).join(entry.file_name());
-                    let (sum, _) = copy_file(&entry.path(), &dst)?;
-                    restrict(&dst)?;
-                    let rel = format!("{name}/{}", entry.file_name().to_string_lossy());
-                    config_sums.insert(rel.clone(), sum.to_string());
-                    report.config_files.push(rel);
-                }
-            }
         }
     }
 

@@ -16,7 +16,6 @@
 
 use std::sync::Arc;
 
-use sentinel_auth::secret::Secret;
 use sentinel_core::{
     AiRequestId, AttemptId, Event, JobId, PoolId, RepoId, RunId, TenantId, UnixMillis, UserId,
     WorkerId,
@@ -875,12 +874,11 @@ struct Seeded {
     run: RunId,
     job: JobId,
     worker: WorkerId,
-    enrollment: Secret,
     worker_identity: (std::path::PathBuf, std::path::PathBuf),
 }
 
 /// A tenant with a bound forge source, one run of one job whose checks are published, and a pool
-/// with an enrollment for the worker that will carry the attempt.
+/// with the enrolled worker that will carry the attempt.
 fn seed(dir: &std::path::Path, key: &Arc<sentinel_auth::sealed::Key>, ai: Ai) -> Seeded {
     let key = Arc::clone(key);
     let store = Store::open(dir.join("metadata.sqlite"), Durability::Normal).unwrap();
@@ -1027,12 +1025,12 @@ fn seed(dir: &std::path::Path, key: &Arc<sentinel_auth::sealed::Key>, ai: Ai) ->
     let worker_identity = Identity::generate("worker").unwrap();
     let files = (dir.join("worker.crt"), dir.join("worker.key"));
     worker_identity.save(&files.0, &files.1).unwrap();
+    sentinel_link::testing::enroll(&store, &enrollment, worker, &worker_identity).unwrap();
     Seeded {
         tenant,
         run,
         job,
         worker,
-        enrollment,
         worker_identity: files,
     }
 }
@@ -1100,20 +1098,16 @@ impl Runner {
     ) -> Runner {
         let handle = Arc::new(sentinel_link::worker::Handle::new());
         let events = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let mut secret = String::new();
-        seed.enrollment.expose(&mut secret);
         let identity = Identity::load(&seed.worker_identity.0, &seed.worker_identity.1).unwrap();
         let server = Identity::load(&dir.join("controller.crt"), &dir.join("controller.key"))
             .unwrap()
             .fingerprint();
-        let (worker, name) = (seed.worker, "builder-1".to_owned());
-        let enrollment = Secret::parse(&secret).unwrap();
         let config = sentinel_link::worker::Config {
-            controller: addr,
+            controller: addr.into(),
+            dialed: Default::default(),
             server,
             also_pinned: Vec::new(),
-            worker,
-            name,
+            worker: seed.worker,
             hello: hello(),
             capacity: sentinel_link::session::Capacity {
                 cpu_millis: 4_000,
@@ -1123,12 +1117,11 @@ impl Runner {
                 disk_bytes: 64 << 30,
                 ..sentinel_protocol::negotiate::Profile::default()
             },
-            transport: sentinel_link::session::TransportStats::default(),
             remote_cache: false,
         };
         let (grip, log) = (Arc::clone(&handle), Arc::clone(&events));
         let thread = std::thread::spawn(move || {
-            sentinel_link::worker::run(config, identity, Some(enrollment), &*rig, &grip, &|event| {
+            sentinel_link::worker::run(config, identity, &*rig, &grip, &|event| {
                 log.lock().unwrap().push(format!("{event:?}"));
             })
         });

@@ -59,7 +59,7 @@ pub(crate) enum Reply {
     Stream(u16, Box<dyn Read + Send>, u64, Vec<Header>),
     Html(u16, String, Vec<Header>),
     Text(u16, &'static str, String),
-    /// A generated shell script for the administrator to save and run: an attachment, never rendered.
+    /// A shell script to save and run: an attachment, never rendered.
     Script(u16, String),
 }
 pub(crate) type Route = Result<Reply, ApiError>;
@@ -167,7 +167,7 @@ pub(crate) fn handle(state: &State, request: &mut Request) {
                 .with_header(header("content-type", "text/x-shellscript; charset=utf-8"))
                 .with_header(header(
                     "content-disposition",
-                    "attachment; filename=\"sentinel-worker-bootstrap.sh\"",
+                    "attachment; filename=\"sentinel-worker-install.sh\"",
                 ))
                 .with_header(header("x-content-type-options", "nosniff"))
                 .with_header(header("cache-control", "no-store"));
@@ -1326,20 +1326,12 @@ fn worker_drain(state: &State, request: &mut Request, worker: &str, drain: bool)
 
 fn transport_json(t: &sentinel_link::session::TransportStats) -> Value {
     let mut out = json!({
-        "path": match t.path {
-            sentinel_link::session::Path::Unknown => "unknown",
-            sentinel_link::session::Path::Direct => "direct",
-            sentinel_link::session::Path::Relay => "relay",
-        },
         "reconnects": t.reconnects,
         "bytes_in": t.bytes_in,
         "bytes_out": t.bytes_out,
     });
     if let Some(rtt) = t.rtt_ns {
         out["rtt_ns"] = json!(rtt);
-    }
-    if let Some(version) = &t.helper_version {
-        out["helper_version"] = json!(version);
     }
     out
 }
@@ -3429,21 +3421,16 @@ mod tests {
 
     #[test]
     fn transport_telemetry_leaves_unmeasured_fields_out() {
-        use sentinel_link::session::{Path, TransportStats};
+        use sentinel_link::session::TransportStats;
         let bare = transport_json(&TransportStats::default());
-        assert_eq!(bare["path"], "unknown");
-        assert!(bare.get("rtt_ns").is_none() && bare.get("helper_version").is_none());
+        assert!(bare.get("rtt_ns").is_none());
         let measured = transport_json(&TransportStats {
-            path: Path::Relay,
             rtt_ns: Some(12_000_000),
             reconnects: 2,
-            helper_version: Some("tailcat 0.6.0".into()),
             bytes_out: 10,
             bytes_in: 20,
         });
-        assert_eq!(measured["path"], "relay");
         assert_eq!(measured["rtt_ns"], 12_000_000);
-        assert_eq!(measured["helper_version"], "tailcat 0.6.0");
         assert_eq!(
             (
                 measured["reconnects"].as_u64(),

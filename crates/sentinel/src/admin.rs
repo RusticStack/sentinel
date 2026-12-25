@@ -135,7 +135,6 @@ pub fn run(args: AdminArgs) -> Result<(), Error> {
             key,
             data_dir,
         } => restore(from, id.as_deref(), key.as_deref(), data_dir)?,
-        AdminCommand::Tailcat(args) => crate::tailcat_admin::run(args).map_err(fail)?,
         AdminCommand::Bootstrap {
             data,
             username,
@@ -1961,7 +1960,6 @@ fn worker(args: &WorkerArgs, now: UnixMillis) -> Result<(), Error> {
             data,
             pool,
             expires_in,
-            transport,
             cpu_millis,
             memory_bytes,
             disk_bytes,
@@ -1985,9 +1983,7 @@ fn worker(args: &WorkerArgs, now: UnixMillis) -> Result<(), Error> {
                     disk_bytes: *disk_bytes,
                     priority: *priority,
                 },
-                tailcat: *transport == crate::cli::EnrollTransport::Tailcat,
             };
-            let tailcat = terms.tailcat;
             let enrollment = store
                 .writer()
                 .write(move |tx| {
@@ -2003,12 +1999,6 @@ fn worker(args: &WorkerArgs, now: UnixMillis) -> Result<(), Error> {
                 "issued {} for pool {} expiring at {} (shown once)",
                 enrollment.id, enrollment.pool, enrollment.expires.0
             );
-            if tailcat {
-                eprintln!(
-                    "tailcat: authorize the worker's key with `sentinel admin tailcat authorize --enrollment {}`",
-                    enrollment.id
-                );
-            }
         }
         WorkerCommand::List { data, pool } => {
             let store = open(data, true)?;
@@ -2165,7 +2155,7 @@ fn worker(args: &WorkerArgs, now: UnixMillis) -> Result<(), Error> {
                     other => fail(format!("cannot request the uninstall: {other}")),
                 })?;
             eprintln!(
-                "{id} is draining; the controller revokes it, with its node key, once its accepted work has settled"
+                "{id} is draining; the controller revokes it once its accepted work has settled"
             );
         }
     }

@@ -1,8 +1,7 @@
 //! The set of network sources that recently authenticated a worker, kept across controller restarts.
 //!
 //! The worker link reserves part of its handshake pool for these sources; without a stored copy a restart
-//! under load would treat the whole fleet as strangers. Loopback addresses are never stored (a Tailcat
-//! helper makes every tunnelled peer one): the link decides those by the authenticated worker instead.
+//! under load would treat the whole fleet as strangers.
 
 use rusqlite::{Connection, Transaction, params};
 

@@ -7,6 +7,7 @@ mod evidence;
 mod github;
 mod github_app;
 mod http;
+mod interfaces;
 mod login_guard;
 mod mcp;
 mod metrics;
@@ -19,7 +20,7 @@ mod refresh;
 mod rollback;
 mod routes;
 mod secret_routes;
-mod worker_bootstrap;
+mod worker_setup;
 
 use std::{
     net::SocketAddr,
@@ -37,8 +38,8 @@ use sentinel_store::{Store, logs::LogStore, objects::Objects};
 pub use github::GithubSignIn;
 pub use github_app::{Activation, AppSource, GithubAppSetup, OnActivate};
 pub use oauth::limit::TrustedProxy;
-pub use worker_bootstrap::{
-    Pin, Settings as WorkerBootstrapSettings, TailcatRelease, WorkerBootstrap,
+pub use worker_setup::{
+    Problem as WorkerSetupProblem, Settings as WorkerSetupSettings, WorkerSetup, archive_name,
 };
 
 pub const WORKERS: usize = 8;
@@ -137,11 +138,8 @@ pub struct Options {
     pub mail: Option<Arc<sentinel_mail::Resend>>,
     /// The GitHub App in force and the one-click manifest flow ([`GithubAppSetup`]).
     pub github_app: GithubAppSetup,
-    /// Lets platform administrators issue worker enrollments and download their bootstrap script (Q11).
-    pub worker_bootstrap: Option<Arc<WorkerBootstrap>>,
-    /// Called after a machine redeems an enrollment, so the controller admits its Tailcat node key
-    /// at once instead of at its next periodic pass.
-    pub on_worker_enrolled: Option<Notify>,
+    /// What a machine needs to become a worker of this controller.
+    pub worker_setup: Option<Arc<WorkerSetup>>,
     /// The runner-mode classes this deployment serves (`runner-classes.json`).
     pub runner_classes: Arc<[RunnerClass]>,
     /// How often the storage-notice pass looks for a threshold crossing (default 60 s); a test shortens it.
@@ -150,22 +148,12 @@ pub struct Options {
     pub outcomes_every: Option<std::time::Duration>,
 }
 
-/// A callback the embedding controller hands the API.
-#[derive(Clone)]
-pub struct Notify(pub Arc<dyn Fn() + Send + Sync>);
-
-impl std::fmt::Debug for Notify {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Notify")
-    }
-}
-
 pub(crate) struct State {
     pub auto_join: Vec<AutoJoinRule>,
     pub runner_classes: Arc<[RunnerClass]>,
     pub mail: Option<Arc<sentinel_mail::Resend>>,
-    pub worker_bootstrap: Option<Arc<WorkerBootstrap>>,
-    pub on_worker_enrolled: Option<Notify>,
+    pub worker_setup: Option<Arc<WorkerSetup>>,
+    pub worker_downloads: Arc<AtomicUsize>,
     pub setup_mail: Outbound,
     pub setup_closed: AtomicBool,
     /// Until when (milliseconds since the first status request) the last store read of "setup is open" stands.
@@ -318,8 +306,8 @@ impl Server {
             auto_join: options.auto_join,
             runner_classes: options.runner_classes,
             mail: options.mail,
-            worker_bootstrap: options.worker_bootstrap,
-            on_worker_enrolled: options.on_worker_enrolled,
+            worker_setup: options.worker_setup,
+            worker_downloads: Arc::default(),
             setup_mail: Outbound::default(),
             setup_closed: AtomicBool::new(false),
             setup_open_until: AtomicU64::new(0),

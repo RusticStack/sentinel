@@ -34,6 +34,7 @@ url = "2.5"
 libc = "0.2"
 
 [dev-dependencies]
+sentinel-link = { path = "../sentinel-link", features = ["testing"] }
 sentinel-github = { path = "../sentinel-github", features = ["fake"] }
 sentinel-mail = { path = "../sentinel-mail", features = ["test-endpoint"] }
 tempfile = "3.20"

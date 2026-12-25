@@ -1,9 +1,5 @@
 //! The real controller issues, serves, redeems and withdraws worker enrollments, and no line it writes at debug level
 //! carries an enrollment secret.
-//!
-//! A direct enrollment is driven here. A Tailcat enrollment carries the controller's Tailcat address, which needs the
-//! helper and a live tunnel (X4, X6); the address staying out of the controller's log is therefore covered by the API
-//! tests' answers and database scan and stays an unverified limit for the real log until Wave 4.
 #![cfg(all(target_os = "linux", feature = "server"))]
 
 use std::{
@@ -25,8 +21,6 @@ use sentinel_store::{
 use serde_json::{Value, json};
 
 const PASSWORD: &str = "correct horse battery staple";
-const SUM_X86: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-const SUM_ARM: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 
 struct Server {
     child: Child,
@@ -35,15 +29,14 @@ struct Server {
 }
 
 impl Server {
-    fn spawn(root: &std::path::Path, data_dir: &std::path::Path, sums: &std::path::Path) -> Server {
+    fn spawn(root: &std::path::Path, data_dir: &std::path::Path) -> Server {
         let config = root.join("server.toml");
         fs::write(
             &config,
             format!(
                 "listen = '127.0.0.1:0'\napi_listen = '127.0.0.1:0'\npublic_url = 'https://ci.example.com'\n\
-                 [worker_bootstrap]\ncontroller = '10.0.0.5:7443'\nrelease_url = 'https://releases.example.test/sentinel/0.1.0'\n\
-                 release_sums = '{}'\napi_url = 'http://127.0.0.1:8080'\n",
-                sums.display()
+                 [workers]\naddress = 'ci.example.com:7443'\nreleases = '{}'\n",
+                root.join("workers").display()
             ),
         )
         .unwrap();
@@ -193,12 +186,13 @@ fn no_controller_log_line_carries_an_enrollment_secret() {
     let data = temp.path().join("controller");
     fs::create_dir_all(&data).unwrap();
     sentinel_auth::sealed::Key::create(&data.join("master.key")).unwrap();
-    let sums = temp.path().join("SHA256SUMS");
+    let workers = temp.path().join("workers");
+    fs::create_dir(&workers).unwrap();
+    let name = sentinel_api::archive_name("x86_64");
+    fs::write(workers.join(&name), "archive").unwrap();
     fs::write(
-        &sums,
-        format!(
-            "{SUM_X86}  sentinel-0.1.0-x86_64-linux-worker.tar.gz\n{SUM_ARM}  sentinel-0.1.0-aarch64-linux-worker.tar.gz\n"
-        ),
+        workers.join("SHA256SUMS"),
+        format!("{}  {name}\n", "a".repeat(64)),
     )
     .unwrap();
     let pool = PoolId::new();
@@ -227,10 +221,9 @@ fn no_controller_log_line_carries_an_enrollment_secret() {
             .unwrap();
     }
 
-    let mut server = Server::spawn(temp.path(), &data, &sums);
+    let mut server = Server::spawn(temp.path(), &data);
     let listening = server.event("api_listening");
     let base = format!("http://{}", listening["fields"]["addr"].as_str().unwrap());
-    server.event("worker_bootstrap_enabled");
 
     let login = call(
         "POST",
@@ -264,7 +257,7 @@ fn no_controller_log_line_carries_an_enrollment_secret() {
         let issued = call(
             "POST",
             &format!("{base}/api/v1/admin/worker-enrollments"),
-            Some(&json!({ "pool": pool.to_string(), "transport": "direct" })),
+            Some(&json!({ "pool": pool.to_string() })),
             &session,
         );
         assert_eq!(issued.status, 201, "{}", issued.text);
@@ -275,32 +268,32 @@ fn no_controller_log_line_carries_an_enrollment_secret() {
         ids.push(issued["id"].as_str().unwrap().to_owned());
     }
 
-    let options = call(
+    let setup = call(
         "GET",
-        &format!("{base}/api/v1/admin/worker-bootstrap"),
+        &format!("{base}/api/v1/admin/worker-setup"),
         None,
         &session,
     );
-    assert_eq!(options.status, 200, "{}", options.text);
-    assert_eq!(options.json()["configured"], true);
+    assert_eq!(setup.status, 200, "{}", setup.text);
+    assert_eq!(setup.json()["ready"], true, "{}", setup.text);
     let script = call(
         "GET",
-        &format!(
-            "{base}/api/v1/admin/worker-enrollments/{}/bootstrap.sh",
-            ids[0]
-        ),
+        &format!("{base}/api/v1/worker/install.sh"),
         None,
-        &session,
+        &[],
     );
     assert_eq!(script.status, 200);
-    let digest: String = ring::digest::digest(&ring::digest::SHA256, script.text.as_bytes())
-        .as_ref()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
+    let inspected = call(
+        "POST",
+        &format!("{base}/api/v1/worker-enrollments/inspect"),
+        Some(&json!({ "secret": secrets[0] })),
+        &[],
+    );
     assert_eq!(
-        options.json()["transports"]["direct"]["bootstrap_sha256"],
-        digest
+        inspected.json()["controller"],
+        "ci.example.com:7443",
+        "{}",
+        inspected.text
     );
 
     // One machine redeems; the other enrollment is withdrawn.
@@ -353,7 +346,7 @@ fn no_controller_log_line_carries_an_enrollment_secret() {
     }
     // The controller did log, so the scan above had lines to read.
     assert!(
-        lines.iter().any(|l| l.contains("worker_bootstrap_enabled")),
+        lines.iter().any(|l| l.contains("api_listening")),
         "{lines:?}"
     );
 }

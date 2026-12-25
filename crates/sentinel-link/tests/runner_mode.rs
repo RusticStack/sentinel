@@ -592,11 +592,11 @@ impl WorkerProcess {
             ..Profile::default()
         };
         let config = worker::Config {
-            controller: d.controller.local_addr(),
+            controller: d.controller.local_addr().into(),
+            dialed: Default::default(),
             server: d.controller.fingerprint(),
             also_pinned: Vec::new(),
             worker: id,
-            name: "builder".into(),
             hello: Hello {
                 protocol_min: ProtocolVersion(1),
                 protocol_max: ProtocolVersion(19),
@@ -609,22 +609,18 @@ impl WorkerProcess {
                 memory_bytes: 64 << 30,
             },
             profile,
-            transport: Default::default(),
             remote_cache: false,
         };
         let enrollment = d.enrollment();
         let grip = Arc::clone(&handle);
         let events = Arc::new(Mutex::new(Vec::new()));
         let log = Arc::clone(&events);
+        let identity = Identity::generate("builder").unwrap();
+        sentinel_link::testing::enroll(&d.store, &enrollment, config.worker, &identity).unwrap();
         let thread = thread::spawn(move || {
-            worker::run(
-                config,
-                Identity::generate("builder").unwrap(),
-                Some(enrollment),
-                &*executor,
-                &grip,
-                &|event| log.lock().unwrap().push(format!("{event:?}")),
-            )
+            worker::run(config, identity, &*executor, &grip, &|event| {
+                log.lock().unwrap().push(format!("{event:?}"))
+            })
         });
         WorkerProcess {
             id,

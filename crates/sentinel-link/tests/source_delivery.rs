@@ -251,11 +251,11 @@ impl WorkerProcess {
         };
         let handle = Arc::new(worker::Handle::new());
         let config = worker::Config {
-            controller: d.controller().local_addr(),
+            controller: d.controller().local_addr().into(),
+            dialed: Default::default(),
             server: d.controller().fingerprint(),
             also_pinned: Vec::new(),
             worker: id,
-            name: "builder-1".into(),
             hello: hello(protocol),
             capacity: CAPACITY,
             profile: sentinel_protocol::negotiate::Profile {
@@ -264,21 +264,13 @@ impl WorkerProcess {
                 disk_bytes: 64 << 30,
                 ..sentinel_protocol::negotiate::Profile::default()
             },
-            transport: sentinel_link::session::TransportStats::default(),
             remote_cache: false,
         };
         let grip = Arc::clone(&handle);
         let running = Arc::clone(&executor);
-        let thread = thread::spawn(move || {
-            worker::run(
-                config,
-                identity,
-                Some(enrollment),
-                &*running,
-                &grip,
-                &|_| {},
-            )
-        });
+        sentinel_link::testing::enroll(&d.store, &enrollment, config.worker, &identity).unwrap();
+        let thread =
+            thread::spawn(move || worker::run(config, identity, &*running, &grip, &|_| {}));
         let deadline = Instant::now() + Duration::from_secs(10);
         while executor.reporter.lock().unwrap().is_none() {
             assert!(Instant::now() < deadline, "worker did not attach");

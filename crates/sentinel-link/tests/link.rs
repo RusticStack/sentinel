@@ -137,14 +137,16 @@ impl Deployment {
         worker: WorkerId,
         enrollment: Option<&Secret>,
     ) -> Result<session::Link, Error> {
-        let config = tls::client_config(identity, self.controller().fingerprint()).unwrap();
+        if let Some(secret) = enrollment {
+            sentinel_link::testing::enroll(&self.store, secret, worker, &identity).unwrap();
+        }
+        let config = tls::client(identity, self.controller().fingerprint()).unwrap();
         session::connect(
-            self.controller().local_addr(),
-            config,
+            &self.controller().local_addr().into(),
+            &Default::default(),
+            &config,
             worker,
-            "worker-1",
             hello(),
-            enrollment,
             CAPACITY,
         )
     }
@@ -345,11 +347,11 @@ impl WorkerProcess {
         let handle = Arc::new(worker::Handle::new());
         let events = Arc::new(Mutex::new(Vec::new()));
         let config = worker::Config {
-            controller: d.controller().local_addr(),
+            controller: d.controller().local_addr().into(),
+            dialed: Default::default(),
             server: d.controller().fingerprint(),
             also_pinned: Vec::new(),
             worker: id,
-            name: "builder-1".into(),
             hello: {
                 let mut h = hello();
                 h.protocol_max = ProtocolVersion(protocol);
@@ -360,12 +362,14 @@ impl WorkerProcess {
                 disk_bytes: 64 << 30,
                 ..sentinel_protocol::negotiate::Profile::default()
             },
-            transport: sentinel_link::session::TransportStats::default(),
             remote_cache: false,
         };
         let (grip, log) = (Arc::clone(&handle), Arc::clone(&events));
+        if let Some(secret) = &enrollment {
+            sentinel_link::testing::enroll(&d.store, secret, config.worker, &identity).unwrap();
+        }
         let thread = thread::spawn(move || {
-            worker::run(config, identity, enrollment, &*executor, &grip, &|event| {
+            worker::run(config, identity, &*executor, &grip, &|event| {
                 log.lock().unwrap().push(format!("{event:?}"));
             })
         });
@@ -433,7 +437,7 @@ impl Executor for Idle {
 }
 
 #[test]
-fn a_worker_enrolls_once_heartbeats_reconnects_and_is_refused_after_revocation() {
+fn an_enrolled_worker_heartbeats_reconnects_and_is_refused_after_revocation() {
     let d = deployment();
     let secret = d.enrollment(60_000);
     let (worker, identity) = (WorkerId::new(), Identity::generate("worker-1").unwrap());
@@ -475,17 +479,6 @@ fn a_worker_enrolls_once_heartbeats_reconnects_and_is_refused_after_revocation()
     drop(link);
     eventually("fleet removal", || d.controller().connected().is_empty());
 
-    let impostor = d
-        .connect(
-            Identity::generate("impostor").unwrap(),
-            WorkerId::new(),
-            Some(&secret),
-        )
-        .unwrap_err();
-    assert!(
-        matches!(impostor, Error::Rejected(Rejection::Enrollment)),
-        "{impostor}"
-    );
     let mut again = d.connect(load(), worker, None).unwrap();
     again.beat(&Idle).unwrap();
     drop(again);
@@ -494,19 +487,14 @@ fn a_worker_enrolls_once_heartbeats_reconnects_and_is_refused_after_revocation()
         .writer()
         .write(move |tx| workers::revoke(tx, Authority::HostLocal, worker, UnixMillis::now()))
         .unwrap();
-    // A revoked identity is told so, with or without a new enrollment, and a fresh secret does not
-    // revive it.
     let refused = d.connect(load(), worker, None).unwrap_err();
     assert!(
         matches!(refused, Error::Rejected(Rejection::Revoked)),
         "{refused}"
     );
     assert!(refused.to_string().contains("revoked"), "{refused}");
-    let fresh = d.enrollment(60_000);
-    let refused = d.connect(load(), worker, Some(&fresh)).unwrap_err();
-    assert!(matches!(refused, Error::Rejected(Rejection::Revoked)));
     eventually("rejection count", || {
-        d.controller().stats().rejected.load(Ordering::SeqCst) == 4
+        d.controller().stats().rejected.load(Ordering::SeqCst) == 2
     });
     assert_eq!(d.controller().stats().admitted.load(Ordering::SeqCst), 2);
     assert_eq!(
@@ -514,24 +502,14 @@ fn a_worker_enrolls_once_heartbeats_reconnects_and_is_refused_after_revocation()
             .stats()
             .revoked_refused
             .load(Ordering::SeqCst),
-        2
+        1
     );
-    // The refusal spent nothing: the new enrollment is still good for the machine meant to use it,
-    // which enrolls under a new identity.
-    let replacement = d
-        .connect(
-            Identity::generate("replacement").unwrap(),
-            WorkerId::new(),
-            Some(&fresh),
-        )
-        .unwrap();
-    assert_ne!(replacement.worker, worker);
 }
 
-/// One certificate is one worker and one worker identifier is one certificate: presenting either under
-/// the other's name is refused as an identity conflict and changes nothing.
+/// One certificate is one worker: presenting it under another worker's identifier is refused as an identity
+/// conflict and changes nothing.
 #[test]
-fn a_certificate_or_worker_identifier_that_belongs_to_another_worker_is_refused() {
+fn a_certificate_that_belongs_to_another_worker_is_refused() {
     let d = deployment();
     let (first, second) = (WorkerId::new(), WorkerId::new());
     let identity = Identity::generate("first").unwrap();
@@ -553,16 +531,7 @@ fn a_certificate_or_worker_identifier_that_belongs_to_another_worker_is_refused(
         matches!(copied, Error::Rejected(Rejection::Identity)),
         "{copied}"
     );
-    // Another certificate claiming the enrolled worker's identifier with a fresh enrollment.
-    let fresh = d.enrollment(60_000);
-    let taken = d
-        .connect(Identity::generate("clone").unwrap(), first, Some(&fresh))
-        .unwrap_err();
-    assert!(
-        matches!(taken, Error::Rejected(Rejection::Identity)),
-        "{taken}"
-    );
-    // Neither refusal admitted anything or changed the enrolled worker; the real machine reconnects.
+    // The refusal admitted nothing and did not change the enrolled worker; the real machine reconnects.
     assert_eq!(
         d.controller().stats().admitted.load(Ordering::SeqCst),
         before
@@ -571,103 +540,54 @@ fn a_certificate_or_worker_identifier_that_belongs_to_another_worker_is_refused(
     assert!(!d.store.read(move |c| workers::revoked(c, first)).unwrap());
 }
 
+/// A controller whose certificate was replaced does not answer the old knock, so a worker that pins both tries the
+/// next one.
 #[test]
-fn a_worker_pinning_a_set_of_fingerprints_accepts_any_of_them() {
+fn a_worker_finds_the_controller_by_any_certificate_it_pins() {
     let d = deployment();
-    let current = d.controller().fingerprint();
     let retired = Identity::generate("retired").unwrap().fingerprint();
-    let stranger = Identity::generate("stranger").unwrap().fingerprint();
-    let attempt = |pins: &[sentinel_auth::secret::Digest]| {
-        let secret = d.enrollment(60_000);
-        let config = tls::client_config_pinned(Identity::generate("w").unwrap(), pins).unwrap();
-        session::connect(
-            d.controller().local_addr(),
-            config,
-            WorkerId::new(),
-            "w",
-            hello(),
-            Some(&secret),
-            CAPACITY,
-        )
+    let (worker, identity) = (WorkerId::new(), Identity::generate("w").unwrap());
+    sentinel_link::testing::enroll(&d.store, &d.enrollment(60_000), worker, &identity).unwrap();
+    let handle = Arc::new(worker::Handle::new());
+    let config = worker::Config {
+        controller: d.controller().local_addr().into(),
+        dialed: Default::default(),
+        server: retired,
+        also_pinned: vec![d.controller().fingerprint()],
+        worker,
+        hello: hello(),
+        capacity: CAPACITY,
+        profile: Default::default(),
+        remote_cache: false,
     };
-    assert!(attempt(&[retired, current]).is_ok());
-    assert!(attempt(&[current, retired]).is_ok());
-    let failure = attempt(&[retired, stranger]).unwrap_err();
-    assert!(matches!(failure, Error::Tls(_) | Error::Io(_)), "{failure}");
-    assert!(tls::client_config_pinned(Identity::generate("w").unwrap(), &[]).is_err());
-    let too_many = vec![current; tls::MAX_PINS + 1];
-    assert!(tls::client_config_pinned(Identity::generate("w").unwrap(), &too_many).is_err());
+    let grip = Arc::clone(&handle);
+    let running = thread::spawn(move || worker::run(config, identity, &Idle, &grip, &|_| {}));
+    eventually("the session", || d.controller().connected() == vec![worker]);
+    handle.stop();
+    running.join().unwrap().unwrap();
+
+    let current = d.controller().fingerprint();
+    for pins in [Vec::new(), vec![current; tls::MAX_PINS + 1]] {
+        assert!(tls::client_pinned(Identity::generate("w").unwrap(), &pins).is_err());
+    }
 }
 
 #[test]
-fn wrong_fingerprint_unsupported_version_and_expired_enrollment_are_refused_in_place() {
+fn a_controller_other_than_the_pinned_one_does_not_answer() {
     let d = deployment();
-    let secret = d.enrollment(60_000);
     let wrong = Identity::generate("not-the-controller")
         .unwrap()
         .fingerprint();
-    let config = tls::client_config(Identity::generate("w").unwrap(), wrong).unwrap();
     let failure = session::connect(
-        d.controller().local_addr(),
-        config,
+        &d.controller().local_addr().into(),
+        &Default::default(),
+        &tls::client(Identity::generate("w").unwrap(), wrong).unwrap(),
         WorkerId::new(),
-        "w",
         hello(),
-        Some(&secret),
         CAPACITY,
     )
     .unwrap_err();
-    assert!(matches!(failure, Error::Tls(_) | Error::Io(_)), "{failure}");
-    assert!(
-        d.connect(
-            Identity::generate("w2").unwrap(),
-            WorkerId::new(),
-            Some(&secret)
-        )
-        .is_ok()
-    );
-
-    let config = tls::client_config(
-        Identity::generate("old").unwrap(),
-        d.controller().fingerprint(),
-    )
-    .unwrap();
-    let old = Hello {
-        protocol_min: ProtocolVersion(0),
-        protocol_max: ProtocolVersion(0),
-        ..hello()
-    };
-    let failure = session::connect(
-        d.controller().local_addr(),
-        config,
-        WorkerId::new(),
-        "old",
-        old,
-        Some(&secret),
-        CAPACITY,
-    )
-    .unwrap_err();
-    assert!(
-        matches!(
-            failure,
-            Error::Rejected(Rejection::UnsupportedVersion {
-                upgrade_worker: true,
-                ..
-            })
-        ),
-        "{failure}"
-    );
-
-    let short = d.enrollment(1);
-    thread::sleep(Duration::from_millis(20));
-    let failure = d
-        .connect(
-            Identity::generate("late").unwrap(),
-            WorkerId::new(),
-            Some(&short),
-        )
-        .unwrap_err();
-    assert!(matches!(failure, Error::Rejected(Rejection::Enrollment)));
+    assert!(matches!(failure, Error::NoAnswer), "{failure}");
 }
 
 /// A controller and a worker from different releases meet at the highest protocol both speak. A pair
@@ -680,6 +600,8 @@ fn a_worker_from_another_release_is_refused_and_told_which_side_must_move() {
     let worker = WorkerId::new();
     let identity = Identity::generate("w").unwrap();
     let fingerprint = identity.fingerprint();
+    let (cert, key) = (d._dir.path().join("w.crt"), d._dir.path().join("w.key"));
+    identity.save(&cert, &key).unwrap();
     drop(d.connect(identity, worker, Some(&secret)).unwrap());
     let stored = || {
         d.store
@@ -689,22 +611,21 @@ fn a_worker_from_another_release_is_refused_and_told_which_side_must_move() {
     assert_eq!(stored(), ProtocolVersion(hello().protocol_max.0));
 
     let offer = |min: u16, max: u16| -> Error {
-        let config = tls::client_config(
-            Identity::generate("other").unwrap(),
+        let config = tls::client(
+            Identity::load(&cert, &key).unwrap(),
             d.controller().fingerprint(),
         )
         .unwrap();
         session::connect(
-            d.controller().local_addr(),
-            config,
+            &d.controller().local_addr().into(),
+            &Default::default(),
+            &config,
             worker,
-            "worker-1",
             Hello {
                 protocol_min: ProtocolVersion(min),
                 protocol_max: ProtocolVersion(max),
                 ..hello()
             },
-            None,
             CAPACITY,
         )
         .unwrap_err()
@@ -1214,15 +1135,6 @@ fn a_worker_reconnects_with_backoff_after_the_controller_restarts() {
         .unwrap(),
     );
     process.wait_for("Connected { worker: wrk_", 2);
-    let events = process.events.lock().unwrap().clone();
-    assert_eq!(
-        events
-            .iter()
-            .filter(|e| e.contains("enrolled: true"))
-            .count(),
-        1,
-        "{events:?}"
-    );
     eventually("fleet", || d.controller().connected() == vec![id]);
     process.stop().unwrap();
 }
@@ -1693,21 +1605,17 @@ impl Drop for StopOnDrop<'_> {
 fn an_artifact_ends_with_its_bulk_connection_and_the_session_goes_on() {
     let d = deployment();
     d.objects.set_deployment(limits(8));
-    let secret = d.enrollment(60_000);
+    let (worker, identity) = (WorkerId::new(), Identity::generate("w").unwrap());
+    sentinel_link::testing::enroll(&d.store, &d.enrollment(60_000), worker, &identity).unwrap();
     let mut link = session::connect(
-        d.controller().local_addr(),
-        tls::client_config(
-            Identity::generate("w").unwrap(),
-            d.controller().fingerprint(),
-        )
-        .unwrap(),
-        WorkerId::new(),
-        "w",
+        &d.controller().local_addr().into(),
+        &Default::default(),
+        &tls::client(identity, d.controller().fingerprint()).unwrap(),
+        worker,
         Hello {
             protocol_max: ProtocolVersion(12),
             ..hello()
         },
-        Some(&secret),
         CAPACITY,
     )
     .unwrap();
