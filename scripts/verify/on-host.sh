@@ -114,6 +114,7 @@ set +e
 bash -lc '
   # After the profile, which may name the runtime directory of a login session.
   PATH=$HOME/.cargo/bin:$HOME/.local/bin:$PATH
+  for go in "$HOME"/.local/go-*/bin; do [ ! -d "$go" ] || PATH=$go:$PATH; done
   export XDG_RUNTIME_DIR=$1
   [ -S "/run/user/$(id -u)/bus" ] || unset DBUS_SESSION_BUS_ADDRESS
   eval "$2"
@@ -130,5 +131,5 @@ encoded=$(printf %s "$command" | base64 | tr -d '\n')
 script=$(printf %s "$remote" | base64 | tr -d '\n')
 "${ssh_command[@]}" "$dest" "\$([ \"\$(id -u)\" = 0 ] || echo sudo -n) systemd-run -q --pipe --wait --collect \
   -p User=$user -p Delegate=yes -p DelegateSubgroup=command -p TemporaryFileSystem=/dev/shm:mode=1777 -p WorkingDirectory=/var/tmp \
-  -p Nice=19 -p CPUWeight=10 -p IOSchedulingClass=idle -p MemoryMax=40% -p TasksMax=16384 -p LimitNOFILE=65536 -p IgnoreSIGPIPE=no -p TimeoutStopSec=5 \
+  -p Nice=19 -p CPUWeight=10 -p IOSchedulingClass=idle -p MemoryMax=40% -p TasksMax=16384 -p LimitNOFILE=65536 -p IgnoreSIGPIPE=no -p RuntimeMaxSec=${SENTINEL_VERIFY_MAX:-5400} -p TimeoutStopSec=5 \
   /bin/bash -c 'eval \"\$(printf %s $script | base64 -d)\"' on-host $name $lock $force $encoded" <"$work/bundle"
