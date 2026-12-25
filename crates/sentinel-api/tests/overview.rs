@@ -373,7 +373,6 @@ fn a_failed_test_is_told_in_the_run_and_in_the_list() {
     w.end(&test, written, StepOutcome::Failed { code: 101 });
 
     let view = w.explained(run);
-    println!("RUN {view}");
     let jobs = view["jobs"].as_array().unwrap();
     let of = |name: &str| jobs.iter().find(|job| job["name"] == name).unwrap();
     assert_eq!(of("lint")["failure"], Value::Null);
@@ -407,7 +406,6 @@ fn a_failed_test_is_told_in_the_run_and_in_the_list() {
     assert_eq!(log["frames"][0]["seq"], 2, "{log}");
 
     let listed = w.read("/runs?limit=1&include=jobs,failure");
-    println!("LIST {listed}");
     let row = &listed["runs"][0];
     assert_eq!(row["id"], run.to_string());
     for field in ["created_ms", "queued_ms", "started_ms", "finished_ms"] {
@@ -613,7 +611,6 @@ fn an_excerpt_is_read_once_and_only_for_a_reader_of_the_repository() {
     assert_eq!(asked(), 0);
 
     let excerpt = w.read(&path("path=src%2Fretry.rs&line=42&around=2"));
-    println!("SOURCE {excerpt}");
     assert_eq!(excerpt["sha"], SHA);
     assert_eq!(
         (&excerpt["first_line"], &excerpt["total_lines"]),
@@ -704,7 +701,6 @@ fn all_failed_jobs_run_again_in_one_request() {
     }
     let before = w.read(&format!("/runs/{run}"));
     let (status, again) = w.post(&w.f.auth, &path, &failed);
-    println!("RERUN {again}");
     assert_eq!(status, 200, "{again}");
     let expected: Vec<Value> = ids[1..]
         .iter()
@@ -742,7 +738,6 @@ fn a_home_page_covers_what_its_reader_may_read_and_nothing_else() {
     let outsider = w.outsider();
 
     let home = w.read("/repositories/summary");
-    println!("REPOSITORIES {home}");
     assert_eq!(home["total"], 3);
     let first = &home["repositories"][0];
     assert_eq!(
@@ -769,7 +764,6 @@ fn a_home_page_covers_what_its_reader_may_read_and_nothing_else() {
             .sum()
     };
     let counts = w.read("/runs/histogram?buckets=4");
-    println!("HISTOGRAM {counts}");
     assert_eq!(counts["buckets"].as_array().unwrap().len(), 4);
     let runs = w.read("/runs?limit=500")["runs"].as_array().unwrap().len();
     assert_eq!(sum(&counts), runs as i64);
@@ -791,7 +785,6 @@ fn a_home_page_covers_what_its_reader_may_read_and_nothing_else() {
 
     let worker = format!("/workers/{}/jobs", w.f.worker);
     let ran = w.read(&worker);
-    println!("WORKER {ran}");
     let jobs = ran["jobs"].as_array().unwrap();
     let ours = jobs
         .iter()
@@ -819,7 +812,6 @@ fn a_home_page_covers_what_its_reader_may_read_and_nothing_else() {
 
     let path = format!("/attempts/{}/logs/outline", attempt.id);
     let outline = w.read(&path);
-    println!("OUTLINE {outline}");
     assert_eq!(
         (&outline["complete"], &outline["lines"]),
         (&json!(true), &json!(3))
