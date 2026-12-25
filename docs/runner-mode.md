@@ -26,7 +26,11 @@ The visibility is asked for, never assumed:
 
 1. A `queued` delivery becomes one row of demand. Each queued job that no live runner waits for gets one **lease**: the
    capacity of a worker that names the class among its labels, 2 GiB of memory per vCPU.
-2. The worker accepts, or declines when it has no image, no egress, no room on its disk, or no microVM setup.
+2. The worker accepts, or declines when it has no egress, no room on its disk, no microVM setup, or an image it cannot
+   start from yet. The first container or guest of an image waits minutes for a copy of it, so the worker makes that copy
+   when it starts (`runner_image_ready`), and tries again every minute while it does not hold the image
+   (`runner_image_unusable`). A worker that declined, or whose runner ended before it had a job, gets no offer for 30
+   seconds.
 3. The controller registers a just-in-time runner named `sentinel-<lease id>` and sends its configuration to the worker.
 4. GitHub gives a job to any runner whose labels and group match, not necessarily to the one placed for it. The runner
    name in `in_progress` says which lease the job took; any repository of the tenant may be the one.
@@ -163,7 +167,8 @@ the sandbox suite against it: pull the digest, then `crates/sentinel-worker/test
 ## Not proven yet
 
 No real GitHub job has run through runner mode. The tests use a GitHub that behaves as documented
-([`runner_mode`](../crates/sentinel-link/tests/runner_mode.rs)) and real containers on x86_64
-([`runner_sandbox`](../crates/sentinel-worker/tests/runner_sandbox.rs)). A trial on a private repository has to show: a job
-that succeeds, fails and is cancelled; the labels GitHub gives the runner; what it answers when a busy runner is removed; a worker
-killed during a job; `container:` and `services:` in a guest; and arm64.
+([`runner_mode`](../crates/sentinel-link/tests/runner_mode.rs)), and on x86_64 the real runner image in a container and a
+scripted runner in a guest ([`runner_sandbox`](../crates/sentinel-worker/tests/runner_sandbox.rs)). A trial on a private
+repository has to show: a job that succeeds, fails and is cancelled; the labels GitHub gives the runner; what it answers
+when a busy runner is removed; a worker killed during a job; `container:` and `services:` in a guest; and arm64.
+Windows runners do not exist.

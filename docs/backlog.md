@@ -8,7 +8,7 @@ Design: [plan 16.10](../plan.md#1610-github-actions-runner-mode). Owner decision
 
 Decided 2026-12-24: runner mode stays, small, for **private repositories only**. The Actions cache and artifact service, the registry pull-through cache and the fork policy are removed; job caches, artifacts and logs stay at GitHub. [Runner mode](runner-mode.md) is the contract.
 
-- [x] Intake, leases, registration, sandboxes (container and microVM), reconciliation: rebuilt and tested against a GitHub that behaves as documented, and real rootless Podman on x86_64.
+- [x] Intake, leases, registration, sandboxes (container and microVM), reconciliation: rebuilt and tested against a GitHub that behaves as documented, with real containers and guests on x86_64.
 - [ ] **AR12** Trial on a real private repository ([what it must show](runner-mode.md#not-proven-yet)). Blocked by: an App installation on an operator-controlled private repository.
 - [ ] **AR05** Runner images ([runner images](runner-images.md#what-is-verified-and-what-is-not)): a setup action resolving from the image inside a sandbox, and the arm64 build.
 - [ ] **AR08**, **AR10** Measure: `queued` event to runner online on the snapshot path, and queue to job on the pilots' workflows.

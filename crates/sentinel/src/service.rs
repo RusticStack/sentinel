@@ -3204,6 +3204,12 @@ mod worker_role {
                             fallback = start.fallback.as_deref(),
                         );
                     }
+                    sentinel_worker::executor::Notice::RunnerImageReady(took) => {
+                        tracing::info!(event = "runner_image_ready", took_ms = took.as_millis() as u64);
+                    }
+                    sentinel_worker::executor::Notice::RunnerImageUnusable { error, retry } => {
+                        tracing::warn!(event = "runner_image_unusable", error = %error, retry_secs = retry.as_secs(), "no runner can start from the configured image: this worker declines every runner offer");
+                    }
                     sentinel_worker::executor::Notice::RunnerEnded { lease, code, canceled } => {
                         tracing::info!(event = "runner_ended", lease = %lease, code = ?code, canceled);
                     }
@@ -3278,12 +3284,13 @@ mod worker_role {
         }
         if let Some(image) = runner_image {
             tracing::info!(
-                event = "runner_mode_ready",
+                event = "runner_mode_configured",
                 image,
                 sandbox = runner_sandbox.as_str(),
                 egress = network == sentinel_worker::podman::Network::Egress,
                 "this worker starts one ephemeral GitHub Actions runner per leased job"
             );
+            executor.prepare_runner_image();
         }
         if microvm_egress {
             let missing = sentinel_worker::microvm::net::missing_prerequisites();

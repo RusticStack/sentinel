@@ -102,6 +102,13 @@ pub enum Notice {
         lease: sentinel_core::RunnerLeaseId,
         start: crate::microvm::StartReport,
     },
+    /// Runners can start from the image from now on; how long that took.
+    RunnerImageReady(Duration),
+    /// They cannot, and every runner offer is declined until a try after `retry` succeeds.
+    RunnerImageUnusable {
+        error: String,
+        retry: Duration,
+    },
     /// One runner's sandbox ended: the container is gone and nothing writable of it survives.
     RunnerEnded {
         lease: sentinel_core::RunnerLeaseId,
@@ -582,6 +589,8 @@ pub struct Inner {
     refusal_noted: Mutex<Option<Instant>>,
     /// What this worker states about runner mode, set once at start (no image: no runners at all).
     runner_policy: std::sync::OnceLock<crate::runner::Policy>,
+    /// The runner image is not ready to start from yet: every offer is declined.
+    runner_waits: AtomicBool,
     state: Mutex<State>,
     gc_lock: Mutex<sentinel_cache::gc::Cursor>,
     cache_bytes: std::sync::atomic::AtomicU64,
@@ -600,6 +609,8 @@ pub struct Inner {
 }
 
 const REFUSAL_NOTICE_EVERY: Duration = Duration::from_secs(30);
+
+const RUNNER_IMAGE_RETRY: Duration = Duration::from_secs(60);
 
 /// The first and the longest wait between two tries to get the worker ready.
 const READY_RETRY_MIN: Duration = Duration::from_secs(1);
@@ -805,6 +816,7 @@ impl Executor {
             measured_disk: std::sync::atomic::AtomicBool::new(false),
             refusal_noted: Mutex::new(None),
             runner_policy: std::sync::OnceLock::new(),
+            runner_waits: AtomicBool::new(false),
             notify,
             gc_lock: Mutex::new(sentinel_cache::gc::Cursor::default()),
             cache_bytes: std::sync::atomic::AtomicU64::new(0),
@@ -917,6 +929,48 @@ impl Executor {
     /// endpoints of its own a granted sandbox must not reach. Set once; absent, no offer is accepted.
     pub fn set_runner_policy(&self, policy: crate::runner::Policy) {
         let _ = self.runner_policy.set(policy);
+    }
+
+    /// Gets the runner image ready to start from ([`crate::runner::Policy::prepare`]) on a thread of its own, and
+    /// declines every runner offer until it is.
+    pub fn prepare_runner_image(&self) {
+        self.runner_waits.store(true, Ordering::Release);
+        let watched = Arc::downgrade(&self.0);
+        let spawned = thread::Builder::new()
+            .name("sentinel-runner-image".into())
+            .spawn(move || {
+                while let Some(inner) = watched.upgrade() {
+                    // What a previous process left is removed first, by the same labels.
+                    if !inner.ready.load(Ordering::Acquire) {
+                        drop(inner);
+                        thread::sleep(READY_RETRY_MIN);
+                        continue;
+                    }
+                    let started = Instant::now();
+                    let Some(policy) = inner.runner_policy.get() else {
+                        return;
+                    };
+                    match policy.prepare(&inner.root, inner.worker) {
+                        Ok(()) => {
+                            inner.runner_waits.store(false, Ordering::Release);
+                            (inner.notify)(Notice::RunnerImageReady(started.elapsed()));
+                            return;
+                        }
+                        Err(error) => (inner.notify)(Notice::RunnerImageUnusable {
+                            error: error.to_string(),
+                            retry: RUNNER_IMAGE_RETRY,
+                        }),
+                    }
+                    drop(inner);
+                    thread::sleep(RUNNER_IMAGE_RETRY);
+                }
+            });
+        if let Err(error) = spawned {
+            (self.notify)(Notice::RunnerImageUnusable {
+                error: error.to_string(),
+                retry: Duration::MAX,
+            });
+        }
     }
 
     /// The default executor and, where microVMs can run, their setup (plan 16.8 runtime selection).
@@ -2101,8 +2155,8 @@ impl LinkExecutor for Executor {
         self.prefetch.hint(images);
     }
 
-    /// A worker that states no runner image, one the class's reservation does not fit, or one short of disk
-    /// declines the offer. Nothing is registered at GitHub until the answer is written, so declining costs
+    /// A worker that states no runner image or whose image is not ready, one the class's reservation does not fit, or
+    /// one short of disk declines the offer. Nothing is registered at GitHub until the answer is written, so declining costs
     /// nothing and a runner lease never lands on a machine that cannot start it.
     fn runner_offered(&self, lease: &sentinel_link::session::RunnerLeaseWire) -> bool {
         let Some(policy) = self.runner_policy.get() else {
@@ -2112,6 +2166,7 @@ impl LinkExecutor for Executor {
             .admission_floor
             .load(std::sync::atomic::Ordering::Relaxed);
         if !self.ready()
+            || self.runner_waits.load(Ordering::Acquire)
             || !policy.admits(lease.cpu_millis, lease.memory_bytes)
             || !admits(crate::spool::free_bytes(&self.root), floor)
         {

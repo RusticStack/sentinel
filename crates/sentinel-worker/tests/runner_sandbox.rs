@@ -4,23 +4,23 @@
 //! configuration is its standard input, nothing of that configuration reaches a host path the worker manages, and
 //! what a granted sandbox can reach.
 //!
-//! Ignored by default: a run needs `SENTINEL_PODMAN_TESTS=1` (as the other sandbox suites do), and the tests of the
-//! real listener `SENTINEL_RUNNER_IMAGE` naming a digest-pinned runner image the runtime already holds, because
+//! Ignored by default: a run needs `SENTINEL_PODMAN_TESTS=1` (as the other sandbox suites do), the guest's test
+//! `SENTINEL_MICROVM_TESTS=1` and that suite's settings, and the tests of the real listener `SENTINEL_RUNNER_IMAGE` naming a digest-pinned runner image the runtime already holds, because
 //! [`Plan`] pulls never. The others build an image whose runner is a script of the test.
 
 use std::{
     fs,
     path::{Path, PathBuf},
     process::Command,
-    sync::atomic::AtomicBool,
+    sync::{Arc, atomic::AtomicBool},
     time::{Duration, Instant},
 };
 
 use sentinel_core::{RunnerLeaseId, WorkerId};
 use sentinel_worker::{
-    microvm::net,
+    microvm::{self, net},
     podman::{self, Limits, Network},
-    runner::{Image, MAX_CONFIG_BYTES, Plan},
+    runner::{Image, MAX_CONFIG_BYTES, Plan, Policy, START, Sandbox, guest},
 };
 
 /// The canary this suite looks for in every sink. It is the marker a real answer would carry: a fake
@@ -177,6 +177,12 @@ fn a_runner_sandbox_runs_once_and_leaves_nothing_behind() {
     require_podman();
     let image = image();
     let temp = tempfile::tempdir().unwrap();
+    // As the worker does before it takes an offer: the first container of the image waits for a copy of it.
+    let policy = Policy {
+        image: Some(image.clone()),
+        ..Policy::default()
+    };
+    policy.prepare(temp.path(), WorkerId::new()).unwrap();
     let plan = plan(temp.path(), &image);
     let _lease = Lease(plan.name().to_owned(), plan.dir().to_path_buf());
     let config = configuration();
@@ -251,15 +257,14 @@ fn a_configuration_over_the_workers_bound_is_refused_before_anything_exists() {
 
 const BASE: &str = "docker.io/library/busybox@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662";
 
-/// An image that keeps the runner image's contract, with `script` for its runner: it reads the configuration from its
-/// standard input and writes what it finds to its work directory.
+/// An image that keeps the contract of the runner image, or as `root` of the guest image, with `script` for its runner.
 struct Scripted {
     tag: String,
     image: Image,
 }
 
 impl Scripted {
-    fn build(script: &str) -> Scripted {
+    fn build(user: &str, script: &str) -> Scripted {
         let dir = tempfile::tempdir().unwrap();
         fs::write(
             dir.path().join("sentinel-runner"),
@@ -270,8 +275,9 @@ impl Scripted {
             dir.path().join("Containerfile"),
             format!(
                 "FROM {BASE}\nRUN adduser -D -u 1001 runner && mkdir /home/runner/_work /home/runner/_diag \
-                 && chown -R runner /home/runner\nCOPY --chmod=0755 sentinel-runner /usr/local/bin/sentinel-runner\n\
-                 USER runner\n"
+                 && chown -R runner /home/runner\nCOPY --chmod=0755 sentinel-runner {START}\n\
+                 COPY --chmod=0755 sentinel-runner {}\nUSER {user}\n",
+                guest::START
             ),
         )
         .unwrap();
@@ -378,7 +384,7 @@ fn a_granted_sandbox_reaches_github_and_nothing_of_the_host() {
         script.push_str(&format!("probe host{i} {host} {port}\n"));
     }
     script.push_str("exit 0\n");
-    let image = Scripted::build(&script);
+    let image = Scripted::build("runner", &script);
     let temp = tempfile::tempdir().unwrap();
     // A public address stands in for the controller's link: refused by address and port, and only that port.
     let guard = net::Guard {
@@ -404,6 +410,7 @@ fn a_granted_sandbox_reaches_github_and_nothing_of_the_host() {
 fn a_runner_that_fills_its_disk_is_stopped() {
     require_podman();
     let image = Scripted::build(
+        "runner",
         "dd if=/dev/zero of=/home/runner/fill bs=1M count=80 2>/dev/null; sleep 100",
     );
     let temp = tempfile::tempdir().unwrap();
@@ -417,4 +424,65 @@ fn a_runner_that_fills_its_disk_is_stopped() {
     assert!(started.elapsed() < Duration::from_secs(60));
     assert!(!present(plan.name()));
     plan.destroy().unwrap();
+}
+
+/// The same lease in a Firecracker guest: the configuration is in its memory, the policy is the container's, and
+/// nothing is left on the host.
+#[test]
+#[ignore = "needs a KVM host and an outbound network: SENTINEL_MICROVM_TESTS=1"]
+fn a_guest_runs_its_runner_once_and_leaves_nothing_behind() {
+    assert!(
+        std::env::var_os("SENTINEL_MICROVM_TESTS").is_some(),
+        "set SENTINEL_MICROVM_TESTS=1 on a host with /dev/kvm"
+    );
+    let path = |name: &str| PathBuf::from(std::env::var_os(name).expect(name));
+    let setup = microvm::Setup {
+        firecracker: path("SENTINEL_FIRECRACKER"),
+        kernel: path("SENTINEL_GUEST_KERNEL"),
+        agent: path("SENTINEL_GUEST_AGENT"),
+        snapshots: true,
+        guard: net::Guard::default(),
+    };
+    let service = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
+    let port = service.local_addr().unwrap().port();
+    let mut script = String::from(
+        "[ \"$(cat \"$SENTINEL_RUNNER_CONFIG\")\" = configuration ] || exit 11\n\
+         nc -w 4 github.com 443 </dev/null || exit 12\n",
+    );
+    for address in net::host_addresses().unwrap() {
+        if !address.is_loopback() {
+            script.push_str(&format!("nc -w 4 {address} {port} </dev/null && exit 13\n"));
+        }
+    }
+    script.push_str("exit 7\n");
+    let image = Scripted::build("root", &script);
+    let temp = tempfile::tempdir().unwrap();
+    let policy = Policy {
+        image: Some(image.image.clone()),
+        sandbox: Sandbox::Microvm,
+        ..Policy::default()
+    };
+    policy.prepare(temp.path(), WorkerId::new()).unwrap();
+    assert_eq!(microvm::guest_images(temp.path()).len(), 1);
+    let plan = guest::Plan::new(
+        temp.path(),
+        Arc::new(setup),
+        WorkerId::new(),
+        RunnerLeaseId::new(),
+        &image.image,
+        Limits {
+            cpu_millis: 1_000,
+            memory_bytes: 1 << 30,
+            pids: 256,
+            disk_bytes: 1 << 30,
+            lifetime_secs: 120,
+        },
+        Network::Egress,
+    )
+    .unwrap();
+    let exit = plan.start(b"configuration", &AtomicBool::new(false), &|_| ());
+    let dir = plan.dir().to_path_buf();
+    plan.destroy().unwrap();
+    assert_eq!(exit.unwrap().code, Some(7));
+    assert!(!dir.exists());
 }

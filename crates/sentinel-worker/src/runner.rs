@@ -99,6 +99,9 @@ pub const DISK_BYTES: u64 = 16 << 30;
 /// How long the container has to be created and started.
 pub const CREATE_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// How long [`Policy::prepare`] may take.
+const PREPARE_TIMEOUT: Duration = Duration::from_secs(60 * 60);
+
 /// The largest configuration a runner is started with, the same bound the link's frame carries.
 pub const MAX_CONFIG_BYTES: usize = sentinel_link::session::MAX_RUNNER_CONFIG_BYTES;
 
@@ -205,6 +208,39 @@ impl Sandboxed {
 }
 
 impl Policy {
+    /// Does once what the first sandbox of the image would otherwise wait for: a container of a new user mapping gets
+    /// a copy of the whole image, and a guest boots from a disk built from it, minutes either way for an image with
+    /// toolchains. Fails when the worker does not hold the image.
+    pub fn prepare(&self, root: &Path, worker: WorkerId) -> Result<()> {
+        let Some(image) = &self.image else {
+            return Ok(());
+        };
+        let store = podman::Store::Shared;
+        if self.sandbox == Sandbox::Microvm {
+            return crate::microvm::guest_image(root, image.as_str(), &store).map(drop);
+        }
+        // Named and labeled like a lease's container, so the next start removes one a crash left.
+        let lease = RunnerLeaseId::new();
+        let name = container_name(lease);
+        let mut create = podman::podman_in(&store);
+        create.args(["create", "--name", &name]);
+        create.args(["--label", &format!("{LABEL_WORKER}={worker}")]);
+        create.args(["--label", &format!("{LABEL_RUNNER}={}", hex16(lease))]);
+        create.args(["--userns", &user_mapping(), "--network", "none"]);
+        create.args(["--pull", "never", "--entrypoint", "/bin/sh"]);
+        create.args(["--", image.as_str()]);
+        let created = process::run(create, deadline(PREPARE_TIMEOUT), "runner image");
+        let removed = podman::remove_named(&name, &store);
+        let out = created?;
+        if !out.success() {
+            return Err(Error::Preparation(format!(
+                "runner image: {}",
+                out.stderr_excerpt()
+            )));
+        }
+        removed
+    }
+
     /// Whether this worker may take an offer of that reservation. A worker that states no image
     /// starts no runner, and one whose lease reserves less memory than a runner itself needs would
     /// only fail after GitHub had registered it, so both are declined before anything is asked for.
@@ -294,10 +330,7 @@ impl Plan {
             text(&mut args, pair.to_owned());
         }
         text(&mut args, "--userns".to_owned());
-        text(
-            &mut args,
-            format!("keep-id:uid={RUNNER_UID},gid={RUNNER_GID}"),
-        );
+        text(&mut args, user_mapping());
         // No host path backs either tmpfs, so neither a job's output nor the runner's settings
         // reach the worker's disk. They keep the runtime's default mode (1777 inside a container
         // whose only user is the runner): `--tmpfs` refuses `uid=` and `gid=`, which is why the
@@ -560,6 +593,11 @@ fn deadline(after: Duration) -> Instant {
 /// something a sweep can find and a second start cannot quietly take the same name.
 fn container_name(lease: RunnerLeaseId) -> String {
     format!("{NAME_PREFIX}{}", hex16(lease))
+}
+
+/// The runner's user inside is the worker's own account outside.
+fn user_mapping() -> String {
+    format!("keep-id:uid={RUNNER_UID},gid={RUNNER_GID}")
 }
 
 pub(crate) fn dir_of(root: &Path, lease: RunnerLeaseId) -> PathBuf {

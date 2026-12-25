@@ -380,6 +380,19 @@ fn a_worker_that_is_not_ready_refuses_attempts_and_runners() {
 }
 
 #[test]
+fn offers_are_declined_while_the_runner_image_cannot_be_started() {
+    let bed = attach(Controller::storing());
+    bed.serve_runners();
+    // No store holds the image.
+    bed.executor.prepare_runner_image();
+    thread::sleep(PROMPT / 5);
+    assert!(
+        !bed.executor
+            .runner_offered(&runner_offer(RunnerLeaseId::new()))
+    );
+}
+
+#[test]
 fn a_runner_that_cannot_start_ends_its_lease_at_once() {
     let bed = attach(Controller::storing());
     bed.serve_runners();
