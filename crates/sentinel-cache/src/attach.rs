@@ -119,6 +119,12 @@ impl Attached {
         paths_digest(self.targets.iter().map(|t| t.declared.as_str()))
     }
 
+    /// Where this entry's generations are, below the store's root.
+    pub fn entry_dir(&self, cache_root: &std::path::Path) -> PathBuf {
+        self.scope
+            .entry_dir(cache_root, entry_key(self.scope.class, &self.key))
+    }
+
     /// What the restore paid before the job could start: waiting for the entry plus the clone.
     pub fn restore_ns(&self) -> u64 {
         self.stats

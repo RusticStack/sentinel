@@ -2025,3 +2025,233 @@ fn waiting_jobs_are_counted_by_what_they_wait_for() {
     assert_eq!((seen.queued, seen.blocked), (2, 2));
     assert_eq!(seen.oldest_queued_ms, Some(at(3_000).0));
 }
+
+/// A machine with room for one of the two jobs a chain needs, the first of which has its verdict and is still being
+/// put away.
+struct Settling {
+    f: Fixture,
+    worker: WorkerId,
+    jobs: Vec<JobId>,
+    offer: dispatch::Offer,
+}
+
+const SUMMARY_STEPS: u64 = 42;
+
+fn settling() -> Settling {
+    let f = fixture();
+    let room = Capacity {
+        cpu_millis: 1_000,
+        memory_bytes: 1 << 30,
+        disk_bytes: 0,
+    };
+    let w = worker(&f, f.pool, room);
+    let yaml = "schema: 1\non: {push: {}}\njobs:\n  first:\n    image: a@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n    resources: {cpu: 1, memory: 1GiB}\n    steps: [{id: a, run: ./a}]\n  second:\n    needs: [first]\n    image: a@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n    resources: {cpu: 1, memory: 1GiB}\n    steps: [{id: b, run: ./b}]\n";
+    let (_, jobs) = run(&f, yaml, at(1_100));
+    let offer = hold(&f, w, at(1_200));
+    let (attempt, fence) = (offer.attempt, offer.fence);
+    f.store
+        .writer()
+        .write(move |tx| {
+            for event in [
+                Event::PreparationStarted,
+                Event::StepsStarted,
+                Event::FinalizationStarted,
+            ] {
+                dispatch::report(tx, w, attempt, fence, event, None, at(1_300), None)?;
+            }
+            let summary = AttemptSummary {
+                steps_ns: Some(SUMMARY_STEPS),
+                ..Default::default()
+            }
+            .encode()
+            .unwrap();
+            dispatch::verdict(
+                tx,
+                w,
+                attempt,
+                fence,
+                Event::Passed,
+                Some(&summary),
+                at(1_400),
+            )
+        })
+        .unwrap();
+    Settling {
+        f,
+        worker: w,
+        jobs,
+        offer,
+    }
+}
+
+impl Settling {
+    fn free(&self) -> i64 {
+        let worker = self.worker;
+        self.f
+            .store
+            .read(|c| dispatch::free_capacity(c, worker))
+            .unwrap()
+            .cpu_millis
+    }
+
+    fn passed(&self) -> bool {
+        state(&self.f, self.jobs[0]) == JobState::Terminal(Outcome::Passed)
+    }
+}
+
+#[test]
+fn a_verdict_starts_the_next_job_but_keeps_the_machine_until_the_worker_is_done_with_it() {
+    let s = settling();
+    assert!(s.passed());
+    assert_eq!(state(&s.f, s.jobs[1]), JobState::Queued);
+    assert_eq!(s.free(), 0, "the machine is still busy with the first job");
+    assert!(place(&s.f, s.worker, s.f.pool, at(1_500)).is_none());
+
+    let (w, attempt, fence) = (s.worker, s.offer.attempt, s.offer.fence);
+    let settlement = sentinel_protocol::summary::Settlement {
+        caches: Vec::new(),
+        settle_ns: Some(7),
+    }
+    .encode()
+    .unwrap();
+    let settled = |fence: Fence| {
+        let settlement = settlement.clone();
+        s.f.store
+            .writer()
+            .write(move |tx| dispatch::settled(tx, w, attempt, fence, Some(&settlement), at(1_600)))
+            .unwrap()
+    };
+    assert!(
+        !settled(Fence(fence.0 + 1)),
+        "another attempt's fence frees nothing"
+    );
+    assert_eq!(s.free(), 0);
+    assert!(settled(fence));
+    assert!(!settled(fence), "once");
+    assert_eq!(s.free(), 1_000);
+    let tenant = s.f.tenant;
+    let summary =
+        s.f.store
+            .read(|c| dispatch::attempt_summary(c, tenant, attempt))
+            .unwrap()
+            .unwrap();
+    let summary = AttemptSummary::decode(&summary).unwrap();
+    assert_eq!(
+        (summary.steps_ns, summary.settle_ns),
+        (Some(SUMMARY_STEPS), Some(7))
+    );
+    assert!(place(&s.f, s.worker, s.f.pool, at(1_700)).is_some());
+}
+
+#[test]
+fn nothing_after_a_verdict_changes_it() {
+    let s = settling();
+    let (w, attempt, fence) = (s.worker, s.offer.attempt, s.offer.fence);
+    let failed = Event::Failed(FailureClass::Runtime);
+    for again in [Event::Passed, failed] {
+        let refused =
+            s.f.store
+                .writer()
+                .write(move |tx| dispatch::verdict(tx, w, attempt, fence, again, None, at(1_500)));
+        assert!(matches!(refused, Err(Error::NotFound)), "{again:?}");
+        let refused =
+            s.f.store.writer().write(move |tx| {
+                dispatch::report(tx, w, attempt, fence, again, None, at(1_500), None)
+            });
+        assert!(matches!(refused, Err(Error::NotFound)), "{again:?}");
+    }
+    let (tenant, job) = (s.f.tenant, s.jobs[0]);
+    let cancelled =
+        s.f.store
+            .writer()
+            .write(move |tx| dispatch::cancel(tx, tenant, job, at(1_500)))
+            .unwrap();
+    assert_eq!(cancelled, dispatch::Cancelled::AlreadyTerminal);
+    let cancels = s.f.store.read(|c| dispatch::cancel_pending(c, w)).unwrap();
+    assert!(
+        cancels.is_empty(),
+        "a worker is not told to cancel what ended"
+    );
+    assert!(s.passed());
+    assert_eq!(s.free(), 0);
+}
+
+#[test]
+fn a_worker_that_goes_silent_after_a_verdict_loses_the_machine_and_not_the_verdict() {
+    type End = fn(&sentinel_store::Transaction<'_>, WorkerId, &dispatch::Offer);
+    let ends: [(&str, End); 4] = [
+        ("its lease ran out", |tx, _, offer| {
+            let late = at(1_400 + 2 * dispatch::DEFAULT_LEASE_MS);
+            assert_eq!(dispatch::expired(tx, late).unwrap(), [offer.attempt]);
+            let swept = dispatch::expire_batch(tx, &[(offer.attempt, false)], late).unwrap();
+            assert_eq!((swept.done, swept.failed), (1, 0));
+        }),
+        ("a beat no longer names it", |tx, w, offer| {
+            assert_eq!(dispatch::settling(tx, w).unwrap(), [offer.attempt]);
+            let freed = dispatch::free_unnamed(tx, &[offer.attempt], at(1_500)).unwrap();
+            assert_eq!(freed, 1);
+        }),
+        (
+            "it was restarted and gave the attempt up",
+            |tx, w, offer| {
+                let state =
+                    dispatch::abandon(tx, w, offer.attempt, offer.fence, at(1_500), None).unwrap();
+                assert_eq!(state, JobState::Terminal(Outcome::Passed));
+            },
+        ),
+        ("it was revoked", |tx, w, _| {
+            workers::revoke(tx, Authority::HostLocal, w, at(1_500)).unwrap();
+            let swept = dispatch::reconcile_revoked(tx, at(1_500), None).unwrap();
+            assert_eq!((swept.done, swept.failed), (1, 0));
+        }),
+    ];
+    for (why, end) in ends {
+        let s = settling();
+        let (w, offer) = (s.worker, s.offer.clone());
+        s.f.store
+            .writer()
+            .write(move |tx| {
+                end(tx, w, &offer);
+                Ok(())
+            })
+            .unwrap();
+        assert!(s.passed(), "{why}");
+        let left = s.f.store.read(|c| dispatch::settling(c, w)).unwrap();
+        assert!(left.is_empty(), "{why}");
+        let held: i64 =
+            s.f.store
+                .read(|c| {
+                    Ok(c.query_row(
+                        "SELECT COUNT(*) FROM attempts WHERE freed_ms IS NULL",
+                        [],
+                        |r| r.get(0),
+                    )?)
+                })
+                .unwrap();
+        assert_eq!(held, 0, "{why}");
+    }
+}
+
+#[test]
+fn a_beat_that_names_a_settling_attempt_confirms_its_verdict_and_keeps_its_lease() {
+    let s = settling();
+    let (w, attempt) = (s.worker, s.offer.attempt);
+    let mut now = 1_400;
+    for _ in 0..4 {
+        now += dispatch::DEFAULT_LEASE_MS / 2;
+        let (_, stop) =
+            s.f.store
+                .writer()
+                .write(move |tx| {
+                    dispatch::renew(tx, w, &[attempt], dispatch::DEFAULT_LEASE_MS, at(now))
+                })
+                .unwrap();
+        assert_eq!(stop, [attempt]);
+    }
+    let expired =
+        s.f.store
+            .read(|c| dispatch::expired(c, at(now + 1)))
+            .unwrap();
+    assert!(expired.is_empty());
+    assert_eq!(s.free(), 0);
+}

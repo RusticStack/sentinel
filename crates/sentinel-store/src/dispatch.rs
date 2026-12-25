@@ -13,7 +13,10 @@ use sentinel_pipeline::{
     expr::{Context, DependencySummary, HashFilesError, Lookup, Phase, Value},
     schema::ArtifactWhen,
 };
-use sentinel_protocol::{limits::MAX_LIST_ITEMS, summary::MAX_SUMMARY_BYTES};
+use sentinel_protocol::{
+    limits::MAX_LIST_ITEMS,
+    summary::{AttemptSummary, MAX_SUMMARY_BYTES, Settlement},
+};
 
 use crate::{
     Error, Result, artifacts,
@@ -112,7 +115,7 @@ const FREE_CAPACITY_SQL: &str = "SELECT w.cpu_millis - COALESCE(s.cpu, 0) - COAL
            FROM workers me JOIN workers h
                 ON ((me.host_id IS NOT NULL AND h.host_id = me.host_id)
                     OR (me.host_id IS NULL AND h.id = me.id))
-           JOIN attempts a ON a.worker_id = h.id AND a.released_ms IS NULL
+           JOIN attempts a ON a.worker_id = h.id AND a.freed_ms IS NULL
            WHERE me.id = ?1) s,
           -- A runner lease holds its class's capacity on the same host, so a job is never placed
           -- into room a runner that is already being started has taken.
@@ -628,9 +631,9 @@ const READY_REPOS_SQL: &str = "WITH RECURSIVE ready(repo) AS (
      FROM ready WHERE ready.repo IS NOT NULL";
 
 const TENANT_HELD_SQL: &str = "SELECT COALESCE(SUM(cpu_millis), 0) FROM attempts
-     WHERE tenant_id = ?1 AND released_ms IS NULL";
+     WHERE tenant_id = ?1 AND freed_ms IS NULL";
 const REPO_HELD_SQL: &str = "SELECT COALESCE(SUM(cpu_millis), 0) FROM attempts
-     WHERE tenant_id = ?1 AND repo_id = ?2 AND released_ms IS NULL";
+     WHERE tenant_id = ?1 AND repo_id = ?2 AND freed_ms IS NULL";
 
 #[derive(Clone, Debug)]
 struct Stream {
@@ -786,7 +789,7 @@ fn locality_view(conn: &Connection, tenant: TenantId) -> Result<Vec<LocalityWork
                 w.avail_images, w.protocol,
                 (SELECT MIN(a.offered_ms + j.timeout_ms) FROM attempts a
                  JOIN jobs j ON j.id = a.job_id
-                 WHERE a.worker_id = w.id AND a.released_ms IS NULL)
+                 WHERE a.worker_id = w.id AND a.freed_ms IS NULL AND a.released_ms IS NULL)
          FROM workers w
          JOIN pools p ON p.id = w.pool_id AND p.active = 1
          JOIN tenants t ON t.id = ?1 AND t.active = 1
@@ -1291,7 +1294,7 @@ pub fn any_ready(conn: &Connection) -> Result<bool> {
 pub fn held_by_worker(conn: &Connection) -> Result<HashMap<WorkerId, i64>> {
     let mut stmt = conn.prepare_cached(
         "SELECT worker_id, SUM(cpu_millis) FROM attempts
-         WHERE released_ms IS NULL GROUP BY worker_id",
+         WHERE freed_ms IS NULL GROUP BY worker_id",
     )?;
     let rows = stmt.query_map([], |r| Ok((r.get::<_, [u8; 16]>(0)?, r.get::<_, i64>(1)?)))?;
     let mut out = HashMap::new();
@@ -1345,7 +1348,7 @@ pub fn approved_by_worker(conn: &Connection) -> Result<HashMap<WorkerId, Approve
     Ok(out)
 }
 
-/// What the unreleased attempts of the worker's whole machine reserve (every identity that states the
+/// What the attempts the worker's whole machine is not free of yet reserve (every identity that states the
 /// same host, as `free_capacity` charges them). Disk is the sum of the reservations whatever the
 /// worker measured; compare it with the effective size only when that is non-zero.
 pub fn reserved_on_host(conn: &Connection, worker: WorkerId) -> Result<Capacity> {
@@ -1355,7 +1358,7 @@ pub fn reserved_on_host(conn: &Connection, worker: WorkerId) -> Result<Capacity>
          FROM workers me JOIN workers h
               ON ((me.host_id IS NOT NULL AND h.host_id = me.host_id)
                   OR (me.host_id IS NULL AND h.id = me.id))
-         JOIN attempts a ON a.worker_id = h.id AND a.released_ms IS NULL
+         JOIN attempts a ON a.worker_id = h.id AND a.freed_ms IS NULL
          WHERE me.id = ?1",
     )?
     .query_row([worker.as_bytes()], |r| {
@@ -1403,7 +1406,7 @@ pub fn reconcile_revoked(
     let held: Vec<([u8; 16], bool)> = tx
         .prepare_cached(
             "SELECT a.id, a.acked_ms IS NOT NULL FROM workers w
-             JOIN attempts a ON a.worker_id = w.id AND a.released_ms IS NULL
+             JOIN attempts a ON a.worker_id = w.id AND a.freed_ms IS NULL
              WHERE w.revoked_ms IS NOT NULL
              LIMIT ?1",
         )?
@@ -1411,6 +1414,9 @@ pub fn reconcile_revoked(
         .collect::<std::result::Result<_, _>>()?;
     sweep::each(tx, held, |(attempt, acked)| {
         let attempt = AttemptId::from_bytes(attempt).map_err(|_| Error::Corrupt("attempt_id"))?;
+        if free(tx, attempt, now)? {
+            return Ok(true);
+        }
         if acked {
             finish(tx, attempt, Actor::Reconciler, Event::Reconciled, now, logs)?;
         } else {
@@ -1489,7 +1495,7 @@ fn give_back(
     let mut next = jobs::transition(tx, tenant, job, Actor::Controller, Event::OfferLapsed, now)?;
     tx.prepare_cached("UPDATE jobs SET leased_ms = NULL WHERE id = ?1 AND tenant_id = ?2")?
         .execute(params![job.as_bytes(), tenant.as_bytes()])?;
-    tx.prepare_cached("UPDATE attempts SET released_ms = ?2 WHERE id = ?1")?
+    tx.prepare_cached("UPDATE attempts SET released_ms = ?2, freed_ms = ?2 WHERE id = ?1")?
         .execute(params![attempt.as_bytes(), now.0])?;
     if current.cancel_requested {
         next = jobs::transition(
@@ -1605,7 +1611,8 @@ pub fn latest_attempt(
 pub fn held_by(conn: &Connection, worker: WorkerId) -> Result<Vec<Held>> {
     let mut stmt = conn.prepare_cached(
         "SELECT id, tenant_id, job_id, fence, acked_ms IS NOT NULL, lease_until_ms
-         FROM attempts WHERE worker_id = ?1 AND released_ms IS NULL ORDER BY offered_ms, id",
+         FROM attempts WHERE worker_id = ?1 AND freed_ms IS NULL AND released_ms IS NULL
+         ORDER BY offered_ms, id",
     )?;
     let rows = stmt.query_map([worker.as_bytes()], |r| {
         Ok((
@@ -1631,6 +1638,8 @@ pub fn held_by(conn: &Connection, worker: WorkerId) -> Result<Vec<Held>> {
     .collect()
 }
 
+/// Extends the lease of every attempt the worker names, and answers those it has nothing more to run for: it lost
+/// them, or their verdict is in. A lease goes on until the machine is free of the attempt.
 pub fn renew(
     tx: &Transaction<'_>,
     worker: WorkerId,
@@ -1652,18 +1661,19 @@ pub fn renew(
     let until = UnixMillis(now.0.saturating_add(lease_ms));
     let mut stmt = tx.prepare_cached(
         "UPDATE attempts SET lease_until_ms = MAX(lease_until_ms, ?3)
-         WHERE id = ?1 AND worker_id = ?2 AND acked_ms IS NOT NULL AND released_ms IS NULL
-           AND lease_until_ms >= ?4",
+         WHERE id = ?1 AND worker_id = ?2 AND acked_ms IS NOT NULL AND freed_ms IS NULL
+           AND lease_until_ms >= ?4
+         RETURNING released_ms IS NULL",
     )?;
     let mut stop = Vec::new();
     for attempt in held {
-        if stmt.execute(params![
-            attempt.as_bytes(),
-            worker.as_bytes(),
-            until.0,
-            now.0
-        ])? == 0
-        {
+        let running: Option<bool> = stmt
+            .query_row(
+                params![attempt.as_bytes(), worker.as_bytes(), until.0, now.0],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if running != Some(true) {
             stop.push(*attempt);
         }
     }
@@ -1719,6 +1729,60 @@ pub fn finish(
     now: UnixMillis,
     logs: Option<&LogStore>,
 ) -> Result<JobState> {
+    advance(tx, attempt, actor, event, now, logs, Machine::Free)
+}
+
+/// Whether a worker that reports the end of an attempt is also done with it.
+///
+/// An attempt ends in two steps, so that nobody waits for a verdict while the worker puts away what the job left:
+///
+/// ```text
+///            Verdict                        Settled
+///   held ------------------> settling ------------------> free
+///    |   released_ms = now       |      freed_ms = now     ^
+///    |                           |                         |
+///    |                           +-- not named in a beat --+
+///    |                           +-- lease ran out --------+
+///    |                           +-- abandoned, revoked ---+
+///    +-- Report, lease ran out, abandoned, revoked: both --+
+/// ```
+///
+/// - **held**: the job runs. The attempt's fence is what lets its worker write to it.
+/// - **settling**: the job has its outcome, which is final: everything that could still change it (log, required
+///   artifacts, a lost lease, a cancel) was decided in the transaction that set `released_ms`. The jobs that need this
+///   one may start, its locks and its concurrency group are open, and nothing more is accepted from the worker for it
+///   except `Settled`. No process of the job runs any more; the worker made sure before it sent the verdict.
+/// - **free**: what the attempt reserved can be given away. Until then no capacity sum leaves it out, so the cleanup
+///   never competes with a job placed on top of it.
+///
+/// A worker keeps naming an attempt in its heartbeats until it is done with it, so a `Settled` that is lost costs one
+/// beat, and a worker that dies in between costs what its lease has left. Neither touches the outcome.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Machine {
+    Free,
+    Settling,
+}
+
+/// Gives back what an attempt whose job has ended still reserves; `false` when there is none.
+fn free(tx: &Transaction<'_>, attempt: AttemptId, now: UnixMillis) -> Result<bool> {
+    Ok(tx
+        .prepare_cached(
+            "UPDATE attempts SET freed_ms = ?2
+             WHERE id = ?1 AND released_ms IS NOT NULL AND freed_ms IS NULL",
+        )?
+        .execute(params![attempt.as_bytes(), now.0])?
+        == 1)
+}
+
+fn advance(
+    tx: &Transaction<'_>,
+    attempt: AttemptId,
+    actor: Actor,
+    event: Event,
+    now: UnixMillis,
+    logs: Option<&LogStore>,
+    machine: Machine,
+) -> Result<JobState> {
     let row = tx
         .prepare_cached(
             "SELECT a.tenant_id, a.job_id, j.run_id, j.spec_index
@@ -1767,7 +1831,7 @@ pub fn finish(
     }
     let ended = logs.is_some_and(|l| l.has_end(run, job, attempt));
     tx.prepare_cached(
-        "UPDATE attempts SET released_ms = ?2,
+        "UPDATE attempts SET released_ms = ?2, freed_ms = CASE WHEN ?4 THEN ?2 END,
              log_state = CASE WHEN log_state = 0 THEN ?3 ELSE log_state END
          WHERE id = ?1",
     )?
@@ -1780,6 +1844,7 @@ pub fn finish(
             LogState::Incomplete
         }
         .code(),
+        machine == Machine::Free,
     ])?;
     for decl in &missing {
         artifacts::record(
@@ -1900,7 +1965,8 @@ pub fn cancel_requested(
 pub fn cancel_pending(conn: &Connection, worker: WorkerId) -> Result<Vec<AttemptId>> {
     let mut stmt = conn.prepare_cached(
         "SELECT a.id FROM attempts a JOIN jobs j ON j.id = a.job_id
-         WHERE a.worker_id = ?1 AND a.released_ms IS NULL AND j.cancel_requested = 1",
+         WHERE a.worker_id = ?1 AND a.freed_ms IS NULL AND a.released_ms IS NULL
+           AND j.cancel_requested = 1",
     )?;
     let rows = stmt.query_map(params![worker.as_bytes()], |r| r.get::<_, [u8; 16]>(0))?;
     let mut out = Vec::new();
@@ -1930,14 +1996,14 @@ pub fn expired_scoped(
     };
     let mut stmt = conn.prepare_cached(
         "SELECT a.id, j.run_id, j.id FROM attempts a JOIN jobs j ON j.id = a.job_id
-         WHERE a.released_ms IS NULL AND a.acked_ms IS NOT NULL AND a.lease_until_ms < ?1
+         WHERE a.freed_ms IS NULL AND a.acked_ms IS NOT NULL AND a.lease_until_ms < ?1
          ORDER BY a.lease_until_ms",
     )?;
     let rows = stmt.query([now.0])?;
     let mut out = sweep::decoded(rows, SWEEP_BATCH, "attempts", decode)?;
     let mut overrun = conn.prepare_cached(
         "SELECT a.id, j.run_id, j.id FROM attempts a JOIN jobs j ON j.id = a.job_id
-         WHERE a.released_ms IS NULL AND a.acked_ms IS NOT NULL
+         WHERE a.freed_ms IS NULL AND a.acked_ms IS NOT NULL
            AND a.acked_ms + j.timeout_ms + ?2 < ?1",
     )?;
     let rows = overrun.query(params![now.0, EXECUTION_GRACE_MS])?;
@@ -1974,7 +2040,7 @@ fn lease_over(conn: &Connection, attempt: AttemptId, now: UnixMillis) -> Result<
     Ok(conn
         .prepare_cached(
             "SELECT EXISTS(SELECT 1 FROM attempts a JOIN jobs j ON j.id = a.job_id
-             WHERE a.id = ?1 AND a.released_ms IS NULL AND a.acked_ms IS NOT NULL
+             WHERE a.id = ?1 AND a.freed_ms IS NULL AND a.acked_ms IS NOT NULL
                AND (a.lease_until_ms < ?2 OR a.acked_ms + j.timeout_ms + ?3 < ?2))",
         )?
         .query_row(
@@ -1992,6 +2058,9 @@ pub fn expire_batch(
         // `due` was read before this transaction: an attempt renewed or finished since is no longer this pass's.
         if !lease_over(tx, attempt, now)? {
             return Ok(false);
+        }
+        if free(tx, attempt, now)? {
+            return Ok(true);
         }
         finish(
             tx,
@@ -2030,7 +2099,7 @@ pub fn abandon(
     let held: bool = tx
         .prepare_cached(
             "SELECT EXISTS(SELECT 1 FROM attempts WHERE id = ?1 AND worker_id = ?2 AND fence = ?3
-                           AND released_ms IS NULL)",
+                           AND freed_ms IS NULL)",
         )?
         .query_row(
             params![attempt.as_bytes(), worker.as_bytes(), fence.0 as i64],
@@ -2039,19 +2108,29 @@ pub fn abandon(
     if !held {
         return Err(Error::NotFound);
     }
+    if free(tx, attempt, now)? {
+        let (tenant, job) = job_of(tx, attempt)?;
+        return Ok(jobs::get_job(tx, tenant, job)?.state);
+    }
     let acked: bool = tx
         .prepare_cached("SELECT acked_ms IS NOT NULL FROM attempts WHERE id = ?1")?
         .query_row([attempt.as_bytes()], |r| r.get(0))?;
     if !acked {
-        let (tenant, job): ([u8; 16], [u8; 16]) = tx
-            .prepare_cached("SELECT tenant_id, job_id FROM attempts WHERE id = ?1")?
-            .query_row([attempt.as_bytes()], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        let (tenant, job) = job_of(tx, attempt)?;
         lapse(tx, attempt, now)?;
-        let tenant = TenantId::from_bytes(tenant).map_err(|_| Error::Corrupt("tenant_id"))?;
-        let job = JobId::from_bytes(job).map_err(|_| Error::Corrupt("job_id"))?;
         return Ok(jobs::get_job(tx, tenant, job)?.state);
     }
     finish(tx, attempt, Actor::Reconciler, Event::Reconciled, now, logs)
+}
+
+fn job_of(conn: &Connection, attempt: AttemptId) -> Result<(TenantId, JobId)> {
+    let (tenant, job) = conn
+        .prepare_cached("SELECT tenant_id, job_id FROM attempts WHERE id = ?1")?
+        .query_row([attempt.as_bytes()], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    Ok((
+        TenantId::from_bytes(tenant).map_err(|_| Error::Corrupt("tenant_id"))?,
+        JobId::from_bytes(job).map_err(|_| Error::Corrupt("job_id"))?,
+    ))
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -2133,6 +2212,7 @@ fn run_of(conn: &Connection, tenant: TenantId, job: JobId) -> Result<RunId> {
     RunId::from_bytes(run).map_err(|_| Error::Corrupt("run_id"))
 }
 
+/// A phase of the job, or its end when the worker has nothing left of it.
 #[allow(clippy::too_many_arguments)]
 pub fn report(
     tx: &Transaction<'_>,
@@ -2143,6 +2223,99 @@ pub fn report(
     summary: Option<&[u8]>,
     now: UnixMillis,
     logs: Option<&LogStore>,
+) -> Result<JobState> {
+    let machine = Machine::Free;
+    judged(
+        tx, worker, attempt, fence, event, summary, now, logs, machine,
+    )
+}
+
+/// The end of the job, from a worker that still has to put away what it left: [`settled`] follows.
+pub fn verdict(
+    tx: &Transaction<'_>,
+    worker: WorkerId,
+    attempt: AttemptId,
+    fence: Fence,
+    event: Event,
+    summary: Option<&[u8]>,
+    now: UnixMillis,
+) -> Result<JobState> {
+    let machine = Machine::Settling;
+    judged(
+        tx, worker, attempt, fence, event, summary, now, None, machine,
+    )
+}
+
+/// The worker is done with an attempt whose verdict is in: what it reserved is free, and `settlement` completes the
+/// summary. Returns whether the attempt still held anything.
+pub fn settled(
+    tx: &Transaction<'_>,
+    worker: WorkerId,
+    attempt: AttemptId,
+    fence: Fence,
+    settlement: Option<&[u8]>,
+    now: UnixMillis,
+) -> Result<bool> {
+    let summary: Option<Option<Vec<u8>>> = tx
+        .prepare_cached(
+            "SELECT a.summary FROM attempts a JOIN workers w ON w.id = a.worker_id
+             WHERE a.id = ?1 AND a.worker_id = ?2 AND a.fence = ?3
+               AND a.released_ms IS NOT NULL AND a.freed_ms IS NULL AND w.revoked_ms IS NULL",
+        )?
+        .query_row(
+            params![attempt.as_bytes(), worker.as_bytes(), fence.0 as i64],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(summary) = summary else {
+        return Ok(false);
+    };
+    // What a worker cannot say in a form that decodes is left out; it never keeps the machine.
+    let completed = summary
+        .as_deref()
+        .zip(settlement)
+        .and_then(|(summary, settlement)| {
+            let mut summary = AttemptSummary::decode(summary).ok()?;
+            summary.settle(Settlement::decode(settlement).ok()?);
+            summary.encode().ok()
+        });
+    tx.prepare_cached(
+        "UPDATE attempts SET freed_ms = ?2, summary = COALESCE(?3, summary) WHERE id = ?1",
+    )?
+    .execute(params![attempt.as_bytes(), now.0, completed])?;
+    Ok(true)
+}
+
+/// The attempts whose verdict `worker` sent and which it has not said it is done with.
+pub fn settling(conn: &Connection, worker: WorkerId) -> Result<Vec<AttemptId>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT id FROM attempts WHERE worker_id = ?1 AND freed_ms IS NULL AND released_ms IS NOT NULL",
+    )?;
+    let rows = stmt.query_map([worker.as_bytes()], |r| r.get::<_, [u8; 16]>(0))?;
+    rows.map(|id| AttemptId::from_bytes(id?).map_err(|_| Error::Corrupt("attempt_id")))
+        .collect()
+}
+
+/// Frees what the worker stopped naming without saying so: its word was lost, or the worker was restarted.
+pub fn free_unnamed(tx: &Transaction<'_>, unnamed: &[AttemptId], now: UnixMillis) -> Result<usize> {
+    let mut freed = 0;
+    for attempt in unnamed {
+        freed += usize::from(free(tx, *attempt, now)?);
+    }
+    Ok(freed)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn judged(
+    tx: &Transaction<'_>,
+    worker: WorkerId,
+    attempt: AttemptId,
+    fence: Fence,
+    event: Event,
+    summary: Option<&[u8]>,
+    now: UnixMillis,
+    logs: Option<&LogStore>,
+    machine: Machine,
 ) -> Result<JobState> {
     let cancel_requested: Option<bool> = tx
         .prepare_cached(
@@ -2167,13 +2340,13 @@ pub fn report(
         event => event,
     };
     let summary = summary.filter(|s| s.len() <= MAX_SUMMARY_BYTES);
-    let next = finish(tx, attempt, Actor::Worker(fence), event, now, logs)?;
+    let next = advance(tx, attempt, Actor::Worker(fence), event, now, logs, machine)?;
     if let Some(summary) = summary
         && next.is_terminal()
     {
         // The job's declared outputs commit with the transition that ended it, under the same fence, so the jobs
         // that need it read exactly what this attempt wrote.
-        if let Ok(decoded) = sentinel_protocol::summary::AttemptSummary::decode(summary) {
+        if let Ok(decoded) = AttemptSummary::decode(summary) {
             crate::outputs::record(tx, attempt, fence, &decoded.outputs)?;
         }
         tx.prepare_cached("UPDATE attempts SET summary = ?2 WHERE id = ?1 AND summary IS NULL")?
@@ -2443,7 +2616,7 @@ pub fn cache_scope(
              FROM attempts a JOIN jobs j ON j.id = a.job_id JOIN runs r ON r.id = j.run_id
              JOIN workers w ON w.id = a.worker_id
              WHERE a.id = ?1 AND a.worker_id = ?2 AND w.revoked_ms IS NULL
-               AND (a.released_ms IS NULL OR (?3 IS NOT NULL AND a.released_ms >= ?3))",
+               AND (a.freed_ms IS NULL OR (?3 IS NOT NULL AND a.freed_ms >= ?3))",
         )?
         .query_row(
             params![

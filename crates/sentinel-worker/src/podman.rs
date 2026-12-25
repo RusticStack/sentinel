@@ -947,13 +947,27 @@ impl Container {
     /// storage guard's stop removes it by name before the attempt's own teardown) is a clean outcome, not a leak:
     /// a failure is reported only while the runtime still knows the container.
     pub fn destroy(self) -> Result<()> {
-        let stopped = self.stop(Duration::from_secs(2));
+        self.remove_known()
+    }
+
+    fn remove_known(&self) -> Result<()> {
         let removed = self.remove();
-        let failed = removed.and(stopped);
-        if failed.is_err() && self.is_gone() {
+        if removed.is_err() && self.is_gone() {
             return Ok(());
         }
-        failed
+        removed
+    }
+
+    /// Kills every process of the container and returns once none is left. The kernel does it for the whole cgroup
+    /// at once; without a cgroup to write to, removing the container is what ends them.
+    pub fn halt(&self) -> Result<()> {
+        if let Some(cgroup) = &self.cgroup
+            && std::fs::write(cgroup.join("cgroup.kill"), "1").is_ok()
+            && settled(cgroup, "populated 0", Instant::now() + CLEAR_TIMEOUT)
+        {
+            return Ok(());
+        }
+        self.remove_known()
     }
 
     /// Whether the runtime reports that no such container exists (`podman container exists` exits 1). Any other
@@ -1019,7 +1033,11 @@ fn freeze(cgroup: &Path, on: bool, until: Instant) -> bool {
     if std::fs::write(cgroup.join("cgroup.freeze"), if on { "1" } else { "0" }).is_err() {
         return false;
     }
-    let want = if on { "frozen 1" } else { "frozen 0" };
+    settled(cgroup, if on { "frozen 1" } else { "frozen 0" }, until)
+}
+
+/// Waits until the cgroup's events hold the line `want`.
+fn settled(cgroup: &Path, want: &str, until: Instant) -> bool {
     loop {
         match std::fs::read_to_string(cgroup.join("cgroup.events")) {
             Ok(events) if events.lines().any(|l| l.trim() == want) => return true,

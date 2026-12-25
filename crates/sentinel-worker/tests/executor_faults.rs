@@ -444,6 +444,9 @@ fn a_repeated_offer_is_acknowledged_again_and_never_started_twice() {
     );
     assert!(live.printed(run, job, "done"));
     assert_eq!(live.attempt(job), Some(offer.attempt), "no second attempt");
+    eventually("the attempt is put away", Duration::from_secs(60), || {
+        probe.notices_of("Finished(") > 0
+    });
     assert_eq!(
         (probe.notices_of("Started("), probe.notices_of("Finished(")),
         (1, 1),

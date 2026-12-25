@@ -207,6 +207,7 @@ pub const MIGRATIONS: &[(u32, &str)] = &[
     (91, include_str!("migrations/091_reserved.sql")),
     (92, include_str!("migrations/092_secret_destruction.sql")),
     (93, include_str!("migrations/093_run_feed.sql")),
+    (94, include_str!("migrations/094_attempt_freed.sql")),
 ];
 
 pub const LATEST: u32 = MIGRATIONS[MIGRATIONS.len() - 1].0;
@@ -382,6 +383,10 @@ mod tests {
         (
             92,
             "an older controller revokes a secret version without destroying it, which the new triggers refuse, its key reseal stops at a destroyed one, and it rotates refresh tokens out of the family their replay is recognized by",
+        ),
+        (
+            94,
+            "an older controller ends attempts without freeing what they reserve, which then stays held",
         ),
     ];
 

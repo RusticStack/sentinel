@@ -230,6 +230,21 @@ pub enum ClientMessage {
     RunnerHeld {
         leases: Vec<[u8; 16]>,
     },
+    /// The job's outcome, from a worker that still has to put away what the job left. The attempt's reservation stays
+    /// until `Settled`, or until a heartbeat does not name the attempt.
+    Verdict {
+        attempt: [u8; 16],
+        fence: u64,
+        event: WireEvent,
+        summary: Option<Vec<u8>>,
+    },
+    /// Nothing of an attempt whose verdict was sent is left on this worker. `settlement` is an encoded
+    /// `summary::Settlement`.
+    Settled {
+        attempt: [u8; 16],
+        fence: u64,
+        settlement: Option<Vec<u8>>,
+    },
 }
 
 struct LogRef<'a> {
@@ -1205,6 +1220,26 @@ pub trait SessionHandler: Send + Sync {
         LogVerdict::Refused
     }
     fn abandoned(&self, worker: WorkerId, attempt: AttemptId, fence: Fence);
+    /// The attempt ended, and the worker still holds what it reserved.
+    fn verdict(
+        &self,
+        worker: WorkerId,
+        attempt: AttemptId,
+        fence: Fence,
+        event: Event,
+        summary: Option<Vec<u8>>,
+    ) {
+        self.reported(worker, attempt, fence, event, summary);
+    }
+    /// The worker is done with an attempt whose verdict it sent.
+    fn settled(
+        &self,
+        _worker: WorkerId,
+        _attempt: AttemptId,
+        _fence: Fence,
+        _settlement: Option<Vec<u8>>,
+    ) {
+    }
     /// The worker's answer to a runner lease: it can host the runner, or it cannot.
     fn runner_acked(&self, _worker: WorkerId, _lease: RunnerLeaseId, _accepted: bool) {}
     /// Nothing of the lease is left on the worker.
@@ -2797,6 +2832,34 @@ fn serve_connection(
                 let summary = summary.filter(|s| s.len() <= MAX_SUMMARY_BYTES);
                 handler.reported(worker, attempt, Fence(fence), event.to_event()?, summary);
             }
+            ClientMessage::Verdict {
+                attempt,
+                fence,
+                event,
+                summary,
+            } => {
+                if !control {
+                    return Err(Error::Protocol("control message on bulk"));
+                }
+                let event = event.to_event()?;
+                if !matches!(event, Event::Passed | Event::Failed(_)) {
+                    return Err(Error::Protocol("a verdict that ends nothing"));
+                }
+                let attempt = AttemptId::from_bytes(attempt).map_err(|_| Error::Protocol("id"))?;
+                let summary = summary.filter(|s| s.len() <= MAX_SUMMARY_BYTES);
+                handler.verdict(worker, attempt, Fence(fence), event, summary);
+            }
+            ClientMessage::Settled {
+                attempt,
+                fence,
+                settlement,
+            } => {
+                if !control {
+                    return Err(Error::Protocol("control message on bulk"));
+                }
+                let attempt = AttemptId::from_bytes(attempt).map_err(|_| Error::Protocol("id"))?;
+                handler.settled(worker, attempt, Fence(fence), settlement);
+            }
             ClientMessage::NeedSpec { attempt } => {
                 let id = AttemptId::from_bytes(attempt).map_err(|_| Error::Protocol("id"))?;
                 if handler.spec_requested(worker, id, tx.clone(), protocol) {
@@ -3884,6 +3947,36 @@ impl Reporter {
             fence: fence.0,
             event,
             summary: Some(summary),
+        })
+    }
+
+    /// The outcome of an attempt this worker is not done with yet; [`Reporter::settled`] follows.
+    pub fn verdict(
+        &self,
+        attempt: AttemptId,
+        fence: Fence,
+        event: Event,
+        summary: Option<Vec<u8>>,
+    ) -> Result<()> {
+        let event = WireEvent::from_event(event).ok_or(Error::Protocol("not a worker event"))?;
+        self.control.send(&ClientMessage::Verdict {
+            attempt: *attempt.as_bytes(),
+            fence: fence.0,
+            event,
+            summary,
+        })
+    }
+
+    pub fn settled(
+        &self,
+        attempt: AttemptId,
+        fence: Fence,
+        settlement: Option<Vec<u8>>,
+    ) -> Result<()> {
+        self.control.send(&ClientMessage::Settled {
+            attempt: *attempt.as_bytes(),
+            fence: fence.0,
+            settlement,
         })
     }
 

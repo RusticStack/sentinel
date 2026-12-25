@@ -296,8 +296,8 @@ const SUPERSEDED_SQL: &str = "SELECT r.id FROM (
             AND j.concurrency_group = ?4
          UNION
          SELECT j.run_id FROM attempts a JOIN jobs j ON j.id = a.job_id
-          WHERE a.tenant_id = ?1 AND a.repo_id = ?2 AND a.released_ms IS NULL
-            AND j.concurrency_group = ?4 AND j.state_code < ?5
+          WHERE a.tenant_id = ?1 AND a.repo_id = ?2 AND a.freed_ms IS NULL
+            AND a.released_ms IS NULL AND j.concurrency_group = ?4 AND j.state_code < ?5
      ) live JOIN runs r ON r.id = live.run_id
      WHERE r.id <> ?3 AND r.created_ms <= (SELECT created_ms FROM runs WHERE id = ?3)";
 

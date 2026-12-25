@@ -14,7 +14,7 @@ use sentinel_link::session::{
     ArtifactCode, Executor as LinkExecutor, JobContext, Offer, Offered, Reporter,
 };
 use sentinel_pipeline::RunSpec;
-use sentinel_protocol::limits::MAX_LIST_ITEMS;
+use sentinel_protocol::{limits::MAX_LIST_ITEMS, summary::Settlement};
 
 use crate::{
     Result,
@@ -25,6 +25,7 @@ use crate::{
     podman,
     recovery::{self, Leftover, Recovered},
     redact::Redactor,
+    seals::Seals,
     spool::{DEFAULT_SPOOL_QUOTA, DEFAULT_SPOOL_RESERVE, Refused, SpoolSpace},
 };
 
@@ -217,6 +218,9 @@ struct Live {
     logs: Arc<LogPipe>,
     canceling: bool,
     lost: bool,
+    /// The verdict is out: what still runs here is this worker's own cleanup, which no cancel and no lost lease is
+    /// about.
+    settling: bool,
     store: podman::Store,
 }
 
@@ -410,10 +414,39 @@ mod secret_delivery_tests {
     }
 }
 
+/// What this worker says about an attempt, in the order it happens.
+#[derive(Clone, Debug, PartialEq)]
+enum Word {
+    /// A phase of the job, or its end when nothing of it is left here.
+    Report(Event, Option<Vec<u8>>),
+    /// The end of the job, with its remains still to put away.
+    Verdict(Event, Option<Vec<u8>>),
+    /// The remains are gone.
+    Settled(Option<Vec<u8>>),
+}
+
+impl Word {
+    fn ends_the_job(&self) -> bool {
+        matches!(
+            self,
+            Word::Report(Event::Passed | Event::Failed(_), _) | Word::Verdict(..)
+        )
+    }
+
+    fn say(self, reporter: &Reporter, attempt: AttemptId, fence: Fence) -> bool {
+        match self {
+            Word::Report(event, None) => reporter.report(attempt, fence, event),
+            Word::Report(event, Some(summary)) => reporter.finish(attempt, fence, event, summary),
+            Word::Verdict(event, summary) => reporter.verdict(attempt, fence, event, summary),
+            Word::Settled(settlement) => reporter.settled(attempt, fence, settlement),
+        }
+        .is_ok()
+    }
+}
+
 struct Unconfirmed {
     fence: Fence,
-    event: Event,
-    summary: Option<Vec<u8>>,
+    word: Word,
     first: Instant,
     sent: Instant,
 }
@@ -425,12 +458,12 @@ fn forget_unconfirmed(unconfirmed: &mut HashMap<AttemptId, Unconfirmed>, now: In
 fn due_resends(
     unconfirmed: &mut HashMap<AttemptId, Unconfirmed>,
     now: Instant,
-) -> Vec<(AttemptId, Fence, Event, Option<Vec<u8>>)> {
+) -> Vec<(AttemptId, Fence, Word)> {
     let mut due = Vec::new();
     for (attempt, u) in unconfirmed.iter_mut() {
         if now.saturating_duration_since(u.sent) >= REPORT_RESEND {
             u.sent = now;
-            due.push((*attempt, u.fence, u.event, u.summary.clone()));
+            due.push((*attempt, u.fence, u.word.clone()));
         }
     }
     due
@@ -443,7 +476,7 @@ struct State {
     /// Attempts whose spec arrived and whose live entry is not made yet, with whether a cancel came meanwhile.
     starting: HashMap<AttemptId, bool>,
     live: HashMap<AttemptId, Live>,
-    pending: Vec<(AttemptId, Fence, Event, Option<Vec<u8>>)>,
+    pending: Vec<(AttemptId, Fence, Word)>,
     lease_deadline: Option<Instant>,
     cancel_grace: Duration,
     prepare_hold: Duration,
@@ -606,6 +639,7 @@ pub struct Inner {
     sandbox_leak: std::sync::atomic::AtomicBool,
     notify: Box<dyn Fn(Notice) + Send + Sync>,
     costs: sentinel_cache::CostBook,
+    seals: Seals,
 }
 
 const REFUSAL_NOTICE_EVERY: Duration = Duration::from_secs(30);
@@ -828,6 +862,7 @@ impl Executor {
             leftover_reported: Mutex::new(HashSet::new()),
             sandbox_leak: std::sync::atomic::AtomicBool::new(false),
             costs: sentinel_cache::CostBook::new(),
+            seals: Seals::default(),
         }))
     }
 
@@ -866,7 +901,7 @@ impl Executor {
                 .iter_mut()
                 .map(|(attempt, live)| {
                     live.canceling = true;
-                    live.lost = true;
+                    live.lost = !live.settling;
                     (*attempt, Arc::clone(&live.cancel), live.store.clone())
                 })
                 .collect();
@@ -1095,6 +1130,7 @@ impl Executor {
                     logs: Arc::clone(&logs),
                     canceling: false,
                     lost: false,
+                    settling: false,
                     store: podman::Store::Shared,
                 },
             );
@@ -1202,6 +1238,8 @@ impl Executor {
                             Event::Failed(sentinel_core::FailureClass::Runtime),
                             None,
                         );
+                        // The verdict was out already when the panic came after it.
+                        executor.say(attempt, fence, Word::Settled(None));
                         Verdict::Failed(
                             sentinel_core::FailureClass::Runtime,
                             "the attempt thread panicked".into(),
@@ -1691,13 +1729,14 @@ impl Inner {
             let Some(deadline) = state.lease_deadline else {
                 return;
             };
-            if Instant::now() < deadline || state.live.is_empty() {
+            if Instant::now() < deadline || state.live.values().all(|live| live.settling) {
                 return;
             }
             state.lease_deadline = None;
             state
                 .live
                 .iter_mut()
+                .filter(|(_, live)| !live.settling)
                 .map(|(id, live)| {
                     live.canceling = true;
                     live.lost = true;
@@ -1757,32 +1796,36 @@ impl Inner {
     }
 
     fn send(&self, attempt: AttemptId, fence: Fence, event: Event, summary: Option<Vec<u8>>) {
+        self.say(attempt, fence, Word::Report(event, summary));
+    }
+
+    fn say(&self, attempt: AttemptId, fence: Fence, word: Word) {
         let mut state = self.state();
-        if state.live.get(&attempt).is_some_and(|live| live.lost) {
-            return;
+        if let Some(live) = state.live.get_mut(&attempt) {
+            // A job ends once: what goes wrong after its verdict is this worker's business.
+            if live.lost || (live.settling && word.ends_the_job()) {
+                return;
+            }
+            live.settling |= matches!(word, Word::Verdict(..));
         }
-        let sent = match (&state.reporter, &summary) {
-            (Some(reporter), Some(summary)) => reporter
-                .finish(attempt, fence, event, summary.clone())
-                .is_ok(),
-            (Some(reporter), None) => reporter.report(attempt, fence, event).is_ok(),
-            (None, _) => false,
-        };
-        if matches!(event, Event::Passed | Event::Failed(_)) {
+        let sent = state
+            .reporter
+            .as_ref()
+            .is_some_and(|reporter| word.clone().say(reporter, attempt, fence));
+        if word.ends_the_job() {
             let now = Instant::now();
             state.unconfirmed.insert(
                 attempt,
                 Unconfirmed {
                     fence,
-                    event,
-                    summary: summary.clone(),
+                    word: word.clone(),
                     first: now,
                     sent: now,
                 },
             );
         }
         if !sent {
-            state.pending.push((attempt, fence, event, summary));
+            state.pending.push((attempt, fence, word));
         }
     }
 
@@ -1796,11 +1839,8 @@ impl Inner {
             };
             (reporter, due_resends(&mut state.unconfirmed, now))
         };
-        for (attempt, fence, event, summary) in due {
-            let _ = match summary {
-                Some(bytes) => reporter.finish(attempt, fence, event, bytes),
-                None => reporter.report(attempt, fence, event),
-            };
+        for (attempt, fence, word) in due {
+            word.say(&reporter, attempt, fence);
         }
     }
 
@@ -1834,6 +1874,15 @@ impl Report for Inner {
     }
     fn finish(&self, attempt: AttemptId, fence: Fence, event: Event, summary: Vec<u8>) {
         self.send(attempt, fence, event, Some(summary));
+    }
+    fn verdict(&self, attempt: AttemptId, fence: Fence, event: Event, summary: Option<Vec<u8>>) {
+        self.say(attempt, fence, Word::Verdict(event, summary));
+    }
+    fn settled(&self, attempt: AttemptId, fence: Fence, settlement: Settlement) {
+        self.say(attempt, fence, Word::Settled(settlement.encode().ok()));
+    }
+    fn seals(&self) -> Option<&Seals> {
+        Some(&self.seals)
     }
     fn cache_note(&self, attempt: AttemptId, note: CacheNote) {
         (self.notify)(Notice::CachePublished { attempt, note });
@@ -2362,8 +2411,10 @@ impl LinkExecutor for Executor {
             let live = state
                 .live
                 .get(&attempt)
+                .filter(|live| !live.settling)
                 .map(|l| (Arc::clone(&l.cancel), l.store.clone()));
-            let only = confirmed && !waiting && live.is_none();
+            let settling = state.live.contains_key(&attempt) && live.is_none();
+            let only = settling || (confirmed && !waiting && live.is_none());
             (live, only)
         };
         if confirmed_only {
@@ -2391,7 +2442,7 @@ impl LinkExecutor for Executor {
             let mut state = self.state();
             let grace = state.cancel_grace;
             match state.live.get_mut(&attempt) {
-                Some(live) if !live.canceling => {
+                Some(live) if !live.canceling && !live.settling => {
                     live.canceling = true;
                     (Arc::clone(&live.cancel), grace, live.store.clone())
                 }
@@ -2479,16 +2530,10 @@ impl LinkExecutor for Executor {
                 .name("sentinel-recovery".into())
                 .spawn(move || executor.abandon_leftovers());
         }
-        for (attempt, fence, event, summary) in pending {
-            let sent = match &summary {
-                Some(bytes) => reporter
-                    .finish(attempt, fence, event, bytes.clone())
-                    .is_ok(),
-                None => reporter.report(attempt, fence, event).is_ok(),
-            };
-            if !sent {
-                self.state().pending.push((attempt, fence, event, summary));
-            } else if summary.is_some() || matches!(event, Event::Passed | Event::Failed(_)) {
+        for (attempt, fence, word) in pending {
+            if !word.clone().say(&reporter, attempt, fence) {
+                self.state().pending.push((attempt, fence, word));
+            } else if word.ends_the_job() {
                 recovery::unmark(&self.root, attempt);
             }
         }
@@ -2822,8 +2867,7 @@ mod tests {
     fn unconfirmed(sent: Instant, summary: Option<Vec<u8>>) -> Unconfirmed {
         Unconfirmed {
             fence: Fence(3),
-            event: Event::Passed,
-            summary,
+            word: Word::Verdict(Event::Passed, summary),
             first: sent,
             sent,
         }
@@ -2839,10 +2883,13 @@ mod tests {
         assert!(due_resends(&mut map, t0 + REPORT_RESEND - Duration::from_millis(1)).is_empty());
         let due = due_resends(&mut map, t0 + REPORT_RESEND);
         assert_eq!(due.len(), 1);
-        let (attempt, fence, event, summary) = &due[0];
         assert_eq!(
-            (*attempt, *fence, *event, summary.as_deref()),
-            (a, Fence(3), Event::Passed, Some(&b"summary"[..]))
+            due[0],
+            (
+                a,
+                Fence(3),
+                Word::Verdict(Event::Passed, Some(b"summary".to_vec()))
+            )
         );
         assert!(due_resends(&mut map, t0 + REPORT_RESEND + Duration::from_secs(1)).is_empty());
         let later = due_resends(&mut map, t0 + REPORT_RESEND * 2);
@@ -2935,6 +2982,87 @@ mod bookkeeping_tests {
     fn exists(root: &Path, attempt: AttemptId) -> bool {
         let parent = root.join(crate::workspace::WORKSPACES_DIR);
         parent.join(attempt.to_string()).exists() || parent.join(format!("{attempt}.tmp")).exists()
+    }
+
+    fn live(executor: &Executor, attempt: AttemptId) -> Cancel {
+        let spool = SpoolSpace::new(&executor.root, 0, u64::MAX);
+        let logs = LogPipe::open_in(&spool, attempt, Redactor::new(), None).unwrap();
+        let cancel = Cancel::default();
+        executor.state().live.insert(
+            attempt,
+            Live {
+                cancel: Arc::clone(&cancel),
+                logs: Arc::new(logs),
+                canceling: false,
+                lost: false,
+                settling: false,
+                store: podman::Store::Shared,
+            },
+        );
+        cancel
+    }
+
+    fn said(executor: &Executor) -> Vec<Word> {
+        let state = executor.state();
+        state
+            .pending
+            .iter()
+            .map(|(_, _, word)| word.clone())
+            .collect()
+    }
+
+    #[test]
+    fn after_its_verdict_an_attempt_is_held_but_neither_stopped_nor_judged_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let (executor, notices) = executor(dir.path());
+        let attempt = AttemptId::new();
+        let cancel = live(&executor, attempt);
+        executor.verdict(attempt, Fence(1), Event::Passed, None);
+        assert_eq!(
+            executor.held(),
+            [attempt, attempt],
+            "settling and unconfirmed"
+        );
+
+        // The controller stops naming the attempt once it has the verdict, and the lease may run out meanwhile.
+        executor.stop(attempt);
+        assert_eq!(executor.held(), [attempt], "until nothing of it is left");
+        executor.cancel(attempt);
+        executor.state().lease_deadline = Some(Instant::now());
+        executor.watch_lease();
+        assert!(
+            !cancel.load(Ordering::Acquire),
+            "its caches are still being sealed"
+        );
+        assert!(notices.lock().unwrap().is_empty());
+
+        executor.send(
+            attempt,
+            Fence(1),
+            Event::Failed(sentinel_core::FailureClass::Runtime),
+            None,
+        );
+        executor.settled(attempt, Fence(1), Settlement::default());
+        let settled = Word::Settled(Settlement::default().encode().ok());
+        assert_eq!(
+            said(&executor),
+            [Word::Verdict(Event::Passed, None), settled]
+        );
+    }
+
+    #[test]
+    fn a_running_attempt_is_stopped_by_a_lost_lease() {
+        let dir = tempfile::tempdir().unwrap();
+        let (executor, _) = executor(dir.path());
+        let (running, settling) = (AttemptId::new(), AttemptId::new());
+        let cancels = [running, settling].map(|attempt| live(&executor, attempt));
+        executor.verdict(settling, Fence(1), Event::Passed, None);
+        executor.state().lease_deadline = Some(Instant::now());
+        executor.watch_lease();
+        assert_eq!(
+            cancels.map(|cancel| cancel.load(Ordering::Acquire)),
+            [true, false]
+        );
     }
 
     #[test]
@@ -3200,11 +3328,11 @@ mod bookkeeping_tests {
             state.live.is_empty(),
             "an attempt that cannot get its store must not run"
         );
-        assert!(state.pending.iter().any(|(id, _, event, _)| {
+        assert!(state.pending.iter().any(|(id, _, word)| {
             *id == attempt
                 && matches!(
-                    event,
-                    Event::Failed(sentinel_core::FailureClass::Preparation)
+                    word,
+                    Word::Report(Event::Failed(sentinel_core::FailureClass::Preparation), _)
                 )
         }));
         assert!(

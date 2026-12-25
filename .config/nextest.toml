@@ -26,7 +26,7 @@ test-group = "timing"
 max-threads = 1
 
 [[profile.default.overrides]]
-filter = "package(sentinel-worker) and (binary(podman) or binary(end_to_end) or binary(executor_faults) or binary(prefetch) or binary(slice) or binary(secret_isolation) or binary(compiler_cache) or binary(k09) or binary(reuse_run) or binary(runner_sandbox) or binary(microvm))"
+filter = "package(sentinel-worker) and (binary(podman) or binary(end_to_end) or binary(executor_faults) or binary(prefetch) or binary(settling) or binary(slice) or binary(secret_isolation) or binary(compiler_cache) or binary(k09) or binary(reuse_run) or binary(runner_sandbox) or binary(microvm))"
 test-group = "sandbox"
 
 # What a hosted runner proves (.github/workflows/ci.yml). One test is left to the verification hosts:
@@ -52,5 +52,5 @@ test-group = "browser"
 max-threads = 4
 
 [[profile.default.overrides]]
-filter = "package(sentinel-worker) and (binary(compiler_cache) or binary(end_to_end) or binary(executor_faults) or binary(k09) or binary(podman) or binary(prefetch) or binary(reuse_run) or binary(runner_sandbox) or binary(secret_isolation) or binary(slice) or binary(step_results))"
+filter = "package(sentinel-worker) and (binary(compiler_cache) or binary(end_to_end) or binary(executor_faults) or binary(k09) or binary(podman) or binary(prefetch) or binary(reuse_run) or binary(runner_sandbox) or binary(secret_isolation) or binary(settling) or binary(slice) or binary(step_results))"
 test-group = "containers"
