@@ -97,7 +97,14 @@ export GIT_CONFIG_KEY_2=init.defaultBranch GIT_CONFIG_VALUE_2=main
 cd "$root/src" && git fetch -q "$root/bundle" "refs/verify/$1" && git checkout -q -f --detach FETCH_HEAD && git clean -qfd || exit 91
 # Read-only, because the lock file can belong to another account. The command does not inherit it.
 [ -e /var/tmp/sentinel-verify.lock ] || (umask 0; : >/var/tmp/sentinel-verify.lock)
-exec 9</var/tmp/sentinel-verify.lock && flock "$lock" 9 || exit 92
+exec 9</var/tmp/sentinel-verify.lock || exit 92
+set -e
+if [ "$lock" = -x ]; then
+  flock -x 9
+else
+  flock -s 9
+fi
+set +e
 # Through a file: a container the command leaves behind would hold a pipe, and this connection, open.
 bash -lc 'PATH=$HOME/.cargo/bin:$HOME/.local/bin:$PATH; eval "$1"' command "$command" </dev/null >"$root/log" 2>&1 9<&- &
 tail -n +1 -f --pid=$! "$root/log" 9<&-
