@@ -1,0 +1,493 @@
+//! Runner-mode leases: one per queued job, held until the worker says the sandbox is gone, and what GitHub's facts
+//! do to them.
+
+use rusqlite::Connection;
+use sentinel_auth::secret::Secret;
+use sentinel_core::{
+    PoolId, RepoId, RunnerClass, RunnerLeaseId, TenantId, UnixMillis, UserId, WorkerId,
+    auth::{Namespace, Permissions, Principal},
+};
+use sentinel_protocol::negotiate::{Arch, Capabilities, Negotiated, ProtocolVersion};
+use sentinel_store::{
+    auth::{self, NamespaceKind, provisioning},
+    dispatch::{self, Capacity},
+    registration::Authority,
+    runner::{self, JobState, Observed},
+    runner_lease::{self, Compared, Lease, Placed},
+    tenancy::{self, PoolKind},
+    workers::{self, Presentation},
+};
+
+const NOW: UnixMillis = UnixMillis(1_000);
+const CLASS: &str = "sentinel-4vcpu-ubuntu-2404";
+
+fn at(ms: i64) -> UnixMillis {
+    UnixMillis(ms)
+}
+
+struct Fixture {
+    conn: Connection,
+    tenant: TenantId,
+    repo: RepoId,
+    pool: PoolId,
+}
+
+fn fixture() -> Fixture {
+    let mut conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch("PRAGMA foreign_keys=ON").unwrap();
+    sentinel_store::migrate(&mut conn).unwrap();
+    let owner = Principal::new(UserId::new(), Permissions::ALL, None, None);
+    let (tenant, repo, pool) = (TenantId::new(), RepoId::new(), PoolId::new());
+    let tx = conn.transaction().unwrap();
+    provisioning::insert_human(&tx, owner.user, "owner", true, NOW).unwrap();
+    auth::create_namespace(
+        &tx,
+        owner,
+        tenant,
+        Namespace::parse("acme").unwrap(),
+        NamespaceKind::Organization,
+        NOW,
+    )
+    .unwrap();
+    auth::create_repo(&tx, owner, tenant, repo, "app", NOW).unwrap();
+    tenancy::create_pool(
+        &tx,
+        Authority::HostLocal,
+        pool,
+        "builders",
+        PoolKind::Shared,
+        NOW,
+    )
+    .unwrap();
+    tenancy::grant_pool(&tx, Authority::HostLocal, pool, tenant, NOW).unwrap();
+    tx.execute(
+        "UPDATE tenants SET runner_mode = 1 WHERE id = ?1",
+        [tenant.as_bytes()],
+    )
+    .unwrap();
+    tx.commit().unwrap();
+    Fixture {
+        conn,
+        tenant,
+        repo,
+        pool,
+    }
+}
+
+fn worker(f: &Fixture, cpu_millis: i64, memory_bytes: i64, labels: &[&str]) -> WorkerId {
+    worker_on_host(f, cpu_millis, memory_bytes, labels, None)
+}
+
+fn worker_on_host(
+    f: &Fixture,
+    cpu_millis: i64,
+    memory_bytes: i64,
+    labels: &[&str],
+    host: Option<[u8; 16]>,
+) -> WorkerId {
+    let id = WorkerId::new();
+    let fingerprint = Secret::generate().digest();
+    let labels: Vec<String> = labels.iter().map(|l| (*l).to_owned()).collect();
+    let tx = f.conn.unchecked_transaction().unwrap();
+    let issued = workers::issue_enrollment(&tx, Authority::HostLocal, f.pool, 60_000, NOW).unwrap();
+    let mut text = String::new();
+    issued.secret.expose(&mut text);
+    workers::enroll(
+        &tx,
+        &Secret::parse(&text).unwrap(),
+        Presentation {
+            worker: id,
+            fingerprint,
+            name: "w",
+            negotiated: Negotiated {
+                protocol: ProtocolVersion(12),
+                capabilities: Capabilities::REQUIRED,
+                arch: Arch::X86_64,
+            },
+        },
+        NOW,
+    )
+    .unwrap();
+    dispatch::report_capacity(
+        &tx,
+        id,
+        Capacity {
+            cpu_millis,
+            memory_bytes,
+            disk_bytes: 100 << 30,
+        },
+    )
+    .unwrap();
+    dispatch::report_profile(
+        &tx,
+        id,
+        &dispatch::ReportedProfile {
+            labels: labels.as_slice(),
+            host_id: host,
+            avail_images: &[],
+            cache_bytes: Some(0),
+            load_ns: Some(0),
+        },
+    )
+    .unwrap();
+    tx.commit().unwrap();
+    id
+}
+
+/// What GitHub says about a job, as a delivery or a reconciliation records it.
+fn job(f: &Fixture, repo: RepoId, id: u64, state: JobState, runner: Option<&str>) {
+    let tx = f.conn.unchecked_transaction().unwrap();
+    runner::observe(
+        &tx,
+        f.tenant,
+        repo,
+        &Observed {
+            job: id,
+            run: id + 1_000,
+            class: RunnerClass::parse(CLASS).unwrap(),
+            state,
+            runner,
+            conclusion: (state == JobState::Completed).then_some("success"),
+        },
+        NOW,
+    )
+    .unwrap();
+    tx.commit().unwrap();
+}
+
+fn queued(f: &Fixture, id: u64) {
+    job(f, f.repo, id, JobState::Queued, None);
+}
+
+fn write<T>(
+    f: &Fixture,
+    change: impl FnOnce(&sentinel_store::Transaction<'_>) -> sentinel_store::Result<T>,
+) -> T {
+    let tx = f.conn.unchecked_transaction().unwrap();
+    let out = change(&tx).unwrap();
+    tx.commit().unwrap();
+    out
+}
+
+fn place(f: &Fixture, worker: WorkerId) -> Option<Placed> {
+    write(f, |tx| runner_lease::place(tx, worker, &[], NOW))
+}
+
+/// A lease its worker accepted and GitHub registered as `runner`.
+fn registered(f: &Fixture, worker: WorkerId, runner: u64) -> RunnerLeaseId {
+    let id = place(f, worker).expect("demand").id;
+    write(f, |tx| {
+        assert!(runner_lease::accept(tx, worker, id, NOW)?);
+        assert!(runner_lease::asking(tx, id, NOW)?);
+        assert!(runner_lease::registered(tx, id, runner)?);
+        Ok(())
+    });
+    id
+}
+
+fn lease(f: &Fixture, id: RunnerLeaseId) -> Lease {
+    runner_lease::list(&f.conn, f.tenant)
+        .unwrap()
+        .into_iter()
+        .find(|lease| lease.id == id)
+        .unwrap()
+}
+
+fn free_cpu(f: &Fixture, worker: WorkerId) -> i64 {
+    dispatch::free_capacity(&f.conn, worker).unwrap().cpu_millis
+}
+
+#[test]
+fn each_queued_job_gets_one_lease_with_a_name_of_its_own() {
+    let f = fixture();
+    let host = Some([3u8; 16]);
+    let workers: Vec<WorkerId> = (0..3)
+        .map(|_| worker_on_host(&f, 16_000, 64 << 30, &[CLASS], host))
+        .collect();
+    for id in 1..=3 {
+        queued(&f, id);
+    }
+    let placed: Vec<Placed> = workers.iter().map(|w| place(&f, *w).unwrap()).collect();
+    let mut names: Vec<String> = placed
+        .iter()
+        .map(|p| runner_lease::runner_name(p.id))
+        .collect();
+    names.sort_unstable();
+    names.dedup();
+    assert_eq!(names.len(), 3);
+    for worker in workers {
+        assert!(place(&f, worker).is_none(), "a fourth runner");
+        assert_eq!(free_cpu(&f, worker), 4_000, "one host holds all three");
+    }
+}
+
+#[test]
+fn a_running_job_does_not_keep_the_next_one_waiting() {
+    let f = fixture();
+    let w = worker(&f, 16_000, 64 << 30, &[CLASS]);
+    queued(&f, 1);
+    let first = registered(&f, w, 91);
+    queued(&f, 2);
+    job(
+        &f,
+        f.repo,
+        1,
+        JobState::InProgress,
+        Some(&runner_lease::runner_name(first)),
+    );
+    let second = place(&f, w).expect("the first runner is taken");
+    assert_ne!(second.id, first);
+    assert!(place(&f, w).is_none());
+}
+
+#[test]
+fn a_worker_is_offered_only_what_it_names_and_has_room_for() {
+    let f = fixture();
+    queued(&f, 1);
+    let plain = worker(&f, 16_000, 64 << 30, &["linux", "egress"]);
+    let small = worker(&f, 2_000, 4 << 30, &[CLASS]);
+    assert!(place(&f, plain).is_none());
+    assert!(place(&f, small).is_none());
+    let fitting = worker(&f, 4_000, 8 << 30, &[CLASS]);
+    let failing = write(&f, |tx| runner_lease::place(tx, fitting, &[f.repo], NOW));
+    assert!(failing.is_none(), "its registrations are failing");
+    assert!(place(&f, fitting).is_some());
+}
+
+#[test]
+fn capacity_returns_when_the_worker_says_the_sandbox_is_gone_and_not_before() {
+    let f = fixture();
+    let w = worker(&f, 4_000, 8 << 30, &[CLASS]);
+    queued(&f, 1);
+    let id = registered(&f, w, 91);
+    let name = runner_lease::runner_name(id);
+    job(&f, f.repo, 1, JobState::InProgress, Some(&name));
+    assert_eq!(lease(&f, id).job, Some(1));
+    job(&f, f.repo, 1, JobState::Completed, Some(&name));
+    let over = lease(&f, id);
+    assert_eq!(over.reason.as_deref(), Some(runner_lease::JOB_COMPLETED));
+    assert!(!over.released);
+    assert_eq!(free_cpu(&f, w), 0);
+    assert_eq!(runner_lease::ending(&f.conn).unwrap(), [(w, id)]);
+
+    let stranger = worker(&f, 4_000, 8 << 30, &[CLASS]);
+    assert!(!write(&f, |tx| {
+        runner_lease::release(tx, stranger, id, runner_lease::SANDBOX_GONE, at(5_000))
+    }));
+    assert!(write(&f, |tx| {
+        runner_lease::release(tx, w, id, runner_lease::SANDBOX_GONE, at(5_000))
+    }));
+    assert_eq!(free_cpu(&f, w), 4_000);
+    assert_eq!(
+        lease(&f, id).reason.as_deref(),
+        Some(runner_lease::JOB_COMPLETED),
+        "why it ended is not overwritten"
+    );
+}
+
+#[test]
+fn a_registration_is_removed_only_once_its_lease_is_over() {
+    let f = fixture();
+    let w = worker(&f, 16_000, 64 << 30, &[CLASS]);
+    queued(&f, 1);
+    let id = registered(&f, w, 91);
+    assert!(runner_lease::to_unregister(&f.conn, 16).unwrap().is_empty());
+    assert!(write(&f, |tx| runner_lease::end(
+        tx,
+        id,
+        runner_lease::IDLE
+    )));
+    let due = runner_lease::to_unregister(&f.conn, 16).unwrap();
+    assert_eq!((due.len(), due[0].lease, due[0].runner), (1, id, 91));
+    assert!(write(&f, |tx| runner_lease::unregistered(
+        tx,
+        id,
+        at(9_000)
+    )));
+    assert!(runner_lease::to_unregister(&f.conn, 16).unwrap().is_empty());
+}
+
+#[test]
+fn a_registration_whose_answer_was_lost_is_known_to_be_missing() {
+    let f = fixture();
+    let w = worker(&f, 16_000, 64 << 30, &[CLASS]);
+    queued(&f, 1);
+    let id = place(&f, w).unwrap().id;
+    write(&f, |tx| runner_lease::accept(tx, w, id, NOW));
+    let asked = |f: &Fixture| runner_lease::registering(&f.conn, 8).unwrap()[0].asked;
+    assert!(!asked(&f));
+    assert!(write(&f, |tx| runner_lease::asking(tx, id, NOW)));
+    assert!(asked(&f));
+    assert!(
+        !write(&f, |tx| runner_lease::asking(tx, id, NOW)),
+        "GitHub is asked once for one name"
+    );
+}
+
+#[test]
+fn an_unanswered_offer_lapses_and_a_late_answer_does_not_revive_it() {
+    let f = fixture();
+    let w = worker(&f, 4_000, 8 << 30, &[CLASS]);
+    queued(&f, 1);
+    let id = place(&f, w).unwrap().id;
+    let due = at(NOW.0 + dispatch::OFFER_ACK_MS);
+    assert!(!runner_lease::sweep_due(&f.conn, at(due.0 - 1)).unwrap());
+    assert!(runner_lease::sweep_due(&f.conn, due).unwrap());
+    assert_eq!(write(&f, |tx| runner_lease::sweep(tx, due)), 1);
+    assert_eq!(free_cpu(&f, w), 4_000);
+    assert!(!write(&f, |tx| runner_lease::accept(tx, w, id, due)));
+    // The worker that took it anyway is told to stop as soon as it says so.
+    let compared = runner_lease::compare(&f.conn, w, &[id]).unwrap();
+    assert_eq!(compared.stop, [id]);
+}
+
+#[test]
+fn a_lease_ends_at_its_lifetime_whatever_its_job_does() {
+    let f = fixture();
+    let w = worker(&f, 4_000, 8 << 30, &[CLASS]);
+    queued(&f, 1);
+    let id = registered(&f, w, 91);
+    let name = runner_lease::runner_name(id);
+    job(&f, f.repo, 1, JobState::InProgress, Some(&name));
+    let last = at(NOW.0 + runner_lease::LIFETIME_MS);
+    assert_eq!(write(&f, |tx| runner_lease::sweep(tx, at(last.0 - 1))), 0);
+    assert_eq!(write(&f, |tx| runner_lease::sweep(tx, last)), 1);
+    let over = lease(&f, id);
+    assert_eq!(over.reason.as_deref(), Some(runner_lease::LIFETIME));
+    assert!(!over.released, "its sandbox still has to go");
+}
+
+#[test]
+fn a_workers_own_list_settles_what_a_lost_link_left_open() {
+    let f = fixture();
+    let w = worker(&f, 32_000, 64 << 30, &[CLASS]);
+    for id in 1..=4 {
+        queued(&f, id);
+    }
+    let kept = registered(&f, w, 91);
+    let gone = registered(&f, w, 92);
+    let over = registered(&f, w, 93);
+    write(&f, |tx| runner_lease::end(tx, over, runner_lease::IDLE));
+    let answered = place(&f, w).unwrap().id;
+    let unknown = RunnerLeaseId::new();
+    assert_eq!(
+        runner_lease::compare(&f.conn, w, &[kept, over, answered, unknown]).unwrap(),
+        Compared {
+            gone: vec![gone],
+            taken: vec![answered],
+            stop: vec![over, unknown],
+        }
+    );
+    // An offer still on its way is not a lease the worker lost.
+    let early = runner_lease::compare(&f.conn, w, &[kept, gone, over]).unwrap();
+    assert_eq!((early.gone.len(), early.taken.len()), (0, 0));
+}
+
+#[test]
+fn a_runner_takes_a_job_of_any_repository_of_its_tenant() {
+    let f = fixture();
+    let other = RepoId::new();
+    write(&f, |tx| {
+        sentinel_store::jobs::insert_repo(tx, f.tenant, other, "other", NOW)
+    });
+    let w = worker(&f, 16_000, 64 << 30, &[CLASS]);
+    queued(&f, 1);
+    let id = registered(&f, w, 91);
+    let name = runner_lease::runner_name(id);
+    job(&f, other, 2, JobState::InProgress, Some(&name));
+    assert_eq!(lease(&f, id).job, Some(2));
+    assert!(
+        runner_lease::idle(&f.conn, at(1 << 40), 1, 16)
+            .unwrap()
+            .is_empty(),
+        "it has a job"
+    );
+    assert_eq!(
+        runner_lease::unsettled(&f.conn, f.tenant, other, 16).unwrap(),
+        [2]
+    );
+    // The job it was placed for still needs one.
+    assert!(place(&f, w).is_some());
+    job(&f, other, 2, JobState::Completed, Some(&name));
+    assert!(lease(&f, id).reason.is_some());
+}
+
+#[test]
+fn a_job_only_moves_forward_whatever_order_its_facts_arrive_in() {
+    let f = fixture();
+    let w = worker(&f, 16_000, 64 << 30, &[CLASS]);
+    queued(&f, 1);
+    let id = registered(&f, w, 91);
+    let name = runner_lease::runner_name(id);
+    // The start was never delivered: the end alone says which runner had the job.
+    job(&f, f.repo, 1, JobState::Completed, Some(&name));
+    assert_eq!(lease(&f, id).job, Some(1));
+    assert!(lease(&f, id).reason.is_some());
+    job(&f, f.repo, 1, JobState::InProgress, Some(&name));
+    queued(&f, 1);
+    let seen = runner::job(&f.conn, f.tenant, f.repo, 1).unwrap().unwrap();
+    assert_eq!(seen.state, JobState::Completed);
+    assert!(!runner_lease::demand(&f.conn).unwrap());
+}
+
+#[test]
+fn a_repository_made_public_keeps_only_the_jobs_already_running() {
+    let f = fixture();
+    let w = worker(&f, 32_000, 64 << 30, &[CLASS]);
+    for id in 1..=3 {
+        queued(&f, id);
+    }
+    let running = registered(&f, w, 91);
+    job(
+        &f,
+        f.repo,
+        1,
+        JobState::InProgress,
+        Some(&runner_lease::runner_name(running)),
+    );
+    let waiting = registered(&f, w, 92);
+    assert!(write(&f, |tx| {
+        runner_lease::withdraw(tx, f.tenant, Some(f.repo), runner_lease::PUBLIC)
+    }));
+    assert_eq!(lease(&f, running).reason, None);
+    assert_eq!(
+        lease(&f, waiting).reason.as_deref(),
+        Some(runner_lease::PUBLIC)
+    );
+    assert!(!runner_lease::demand(&f.conn).unwrap());
+    assert!(!write(&f, |tx| {
+        runner_lease::withdraw(tx, f.tenant, Some(f.repo), runner_lease::PUBLIC)
+    }));
+}
+
+#[test]
+fn a_revoked_worker_holds_nothing_and_its_registrations_go() {
+    let f = fixture();
+    let w = worker(&f, 16_000, 64 << 30, &[CLASS]);
+    queued(&f, 1);
+    let id = registered(&f, w, 91);
+    write(&f, |tx| {
+        workers::revoke(tx, Authority::HostLocal, w, at(9_000))
+    });
+    let over = lease(&f, id);
+    assert!(over.released);
+    assert_eq!(over.reason.as_deref(), Some(runner_lease::REVOKED));
+    assert_eq!(runner_lease::to_unregister(&f.conn, 16).unwrap().len(), 1);
+}
+
+#[test]
+fn a_worker_with_a_runner_is_not_uninstalled_under_it() {
+    let f = fixture();
+    let w = worker(&f, 16_000, 64 << 30, &[CLASS]);
+    queued(&f, 1);
+    let id = registered(&f, w, 91);
+    write(&f, |tx| {
+        workers::request_uninstall(tx, Authority::HostLocal, w, NOW)
+    });
+    let settle = |f: &Fixture| write(f, |tx| workers::settle_uninstalls(tx, at(9_000)));
+    assert!(settle(&f).is_empty());
+    write(&f, |tx| {
+        runner_lease::release(tx, w, id, runner_lease::SANDBOX_GONE, at(9_000))
+    });
+    assert_eq!(settle(&f), [w]);
+}

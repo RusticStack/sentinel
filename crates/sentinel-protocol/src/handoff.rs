@@ -94,6 +94,7 @@ pub enum Part {
     Body {
         seq: u32,
         last: bool,
+        #[serde(with = "crate::bytes")]
         bytes: Vec<u8>,
     },
     /// The artifact is complete: what travelled and the digest of its entry list as sent.

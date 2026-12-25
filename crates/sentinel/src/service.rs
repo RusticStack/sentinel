@@ -8,6 +8,7 @@ use std::{
 };
 
 use sentinel_cache::gc::MIN_BUDGET_BYTES;
+use sentinel_link::address::Endpoint;
 use serde::Deserialize;
 
 use crate::cli::ServiceArgs;
@@ -37,6 +38,9 @@ fn trusted_proxy_valid(_: &str) -> bool {
 const LINK_SHUTDOWN: Duration = Duration::from_secs(2);
 #[cfg(feature = "server")]
 const STORE_SHUTDOWN: Duration = Duration::from_secs(5);
+/// How the worker's status line starts while its controller answers; the installer waits for it.
+#[cfg(feature = "worker")]
+pub const CONNECTED: &str = "connected";
 #[cfg(feature = "worker")]
 const WORKER_SHUTDOWN: Duration = Duration::from_secs(20);
 
@@ -79,8 +83,6 @@ struct FileConfig {
     controller: Option<String>,
     controller_fingerprint: Option<String>,
     controller_fingerprint_also: Option<Vec<String>>,
-    worker_name: Option<String>,
-    enrollment_file: Option<PathBuf>,
     cpu_millis: Option<u64>,
     memory_bytes: Option<u64>,
     labels: Option<Vec<String>>,
@@ -94,17 +96,13 @@ struct FileConfig {
     cache_budget_bytes: Option<u64>,
     mirror_budget_bytes: Option<u64>,
     image_budget_bytes: Option<u64>,
-    registry_cache: Option<RegistryCacheFile>,
     git_mirrors: Option<bool>,
     metrics_listen: Option<String>,
     storage: Option<StorageFile>,
-    tailcat: Option<TailcatFile>,
     remote_cache: Option<RemoteCacheFile>,
-    s3: Option<S3File>,
     backup: Option<BackupFile>,
     mail: Option<MailFile>,
-    worker_bootstrap: Option<WorkerBootstrapFile>,
-    tailcat_address: Option<String>,
+    workers: Option<WorkersFile>,
 }
 
 /// Whether `reference` is an image reference a runner may be started from, judged by the worker
@@ -120,17 +118,13 @@ fn pinned_image(_: &str) -> bool {
     false
 }
 
-/// The runners this worker starts (plan 16.10, AR09): the image they run, pinned by digest.
+/// The runners this worker starts: the image they run, pinned by digest.
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RunnerFile {
     /// `registry/repository@sha256:<64 hex>`: a tag is refused, because the same tag is another
     /// image tomorrow and this one runs the code a job's steps were written against.
     image: String,
-    /// The address a runner sandbox reaches this worker's cache and artifact endpoint on, as the
-    /// sandbox network spells it (the host's own address in the sandbox). Required: a worker that
-    /// states none serves no runner, because its runners' caches and artifacts would go to GitHub.
-    actions_address: Option<String>,
     /// `container` (the default) or `microvm`: a Firecracker guest per runner, which needs `[microvm]`.
     sandbox: Option<String>,
 }
@@ -146,17 +140,6 @@ struct MicrovmFile {
     snapshots: Option<bool>,
 }
 
-#[derive(Clone, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct TailcatFile {
-    enabled: Option<bool>,
-    binary: Option<PathBuf>,
-    sha256: Option<String>,
-    derpmap_url: Option<String>,
-    region: Option<String>,
-    listen_port: Option<u16>,
-}
-
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RemoteCacheFile {
@@ -164,78 +147,9 @@ struct RemoteCacheFile {
     budget_bytes: Option<u64>,
 }
 
-/// The worker's registry pull-through cache (AR07): the registries jobs pull from, and how much of the
-/// data disk the cache may hold. Absent, the worker runs no cache and pulls go straight to the registry.
-#[derive(Clone, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RegistryCacheFile {
-    budget_bytes: Option<u64>,
-    registries: Option<Vec<String>>,
-}
-
-/// What the worker starts from `[registry_cache]`: a stated budget (or the default sizing), and the
-/// registries it answers for.
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct RegistryCacheSetting {
-    budget_bytes: Option<u64>,
-    registries: Vec<String>,
-}
-
-/// The registries a cache answers for when the operator does not say. Docker Hub is what almost every
-/// image reference in a pipeline names; anything else pulls directly until it is listed.
-const DEFAULT_REGISTRY_CACHE: &str = "docker.io";
-const MAX_CACHE_REGISTRIES: usize = 8;
-
 impl RemoteCacheFile {
     fn on(&self) -> bool {
         self.enabled.unwrap_or(true)
-    }
-}
-
-#[cfg_attr(not(feature = "server"), allow(dead_code))]
-#[derive(Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct S3File {
-    endpoint: String,
-    region: String,
-    bucket: String,
-    #[serde(default)]
-    prefix: String,
-    #[serde(default)]
-    path_style: bool,
-    ca_file: Option<PathBuf>,
-    credentials_file: PathBuf,
-    part_bytes: Option<u64>,
-    local_bytes: Option<u64>,
-    backlog_bytes: Option<u64>,
-}
-
-impl S3File {
-    const MIB: u64 = 1 << 20;
-
-    fn check(&self) -> Result<(), Error> {
-        if !self.credentials_file.is_absolute()
-            || self.ca_file.as_ref().is_some_and(|p| !p.is_absolute())
-        {
-            return Err(Error::config(
-                "[s3] credentials_file and ca_file must be absolute paths",
-            ));
-        }
-        if self
-            .part_bytes
-            .is_some_and(|p| !(5 * Self::MIB..=512 * Self::MIB).contains(&p))
-        {
-            return Err(Error::config("[s3] part_bytes must be 5 MiB..=512 MiB"));
-        }
-        if self.backlog_bytes == Some(0) {
-            return Err(Error::config(
-                "[s3] backlog_bytes must be positive when set: 0 would refuse every artifact",
-            ));
-        }
-        if self.endpoint.is_empty() || self.region.is_empty() || self.bucket.is_empty() {
-            return Err(Error::config("[s3] needs endpoint, region and bucket"));
-        }
-        Ok(())
     }
 }
 
@@ -301,136 +215,61 @@ impl MailFile {
     }
 }
 
-/// What the controller's worker-enrollment bootstrap script pins: where workers dial, where the release lives and
-/// its V01 `SHA256SUMS`, and (for Tailcat enrollments) the pinned helper builds. Server role only.
-#[derive(Clone, Deserialize)]
+/// How machines become workers of this controller. Everything here has a working default.
+#[cfg_attr(not(feature = "server"), allow(dead_code))]
+#[derive(Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct WorkerBootstrapFile {
-    /// IP address and port workers dial for a direct TLS enrollment (the link listener as workers reach it).
-    controller: String,
-    /// Directory URL holding the release archives.
-    release_url: String,
-    /// The release's `SHA256SUMS` file.
-    release_sums: PathBuf,
-    /// HTTPS base URL workers redeem their enrollment at (`https://`, or `http://` on a loopback host).
-    /// Without it the generated script keeps the older flow, in which the secret rides the worker's
-    /// first link hello and a Tailcat key is authorized by an administrator.
-    api_url: Option<String>,
-    tailcat: Option<BootstrapTailcatFile>,
+struct WorkersFile {
+    /// Where workers dial the link, `host:port`; by default the host of public_url and the port of listen.
+    address: Option<String>,
+    /// The directory with the worker archives and their `SHA256SUMS`; by default `workers` in the installation this
+    /// program runs from.
+    releases: Option<PathBuf>,
+    /// The https:// directory machines download the archives from instead of from this controller.
+    mirror: Option<String>,
 }
 
-#[derive(Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct BootstrapTailcatFile {
-    /// Defaults to the helper version this build pins.
-    version: Option<String>,
-    x86_64_url: Option<String>,
-    /// Defaults to the pinned build's digest.
-    x86_64_sha256: Option<String>,
-    aarch64_url: Option<String>,
-    aarch64_sha256: Option<String>,
-}
-
-impl WorkerBootstrapFile {
-    fn check(&self, server_tailcat: Option<&TailcatFile>) -> Result<(), Error> {
-        if self.controller.parse::<SocketAddr>().is_err() {
-            return Err(Error::config(
-                "[worker_bootstrap] controller must be an IP address and port, as in 10.0.0.5:7443",
-            ));
-        }
-        if !self.release_sums.is_absolute() {
-            return Err(Error::config(
-                "[worker_bootstrap] release_sums must be an absolute path",
-            ));
-        }
-        if let Some(url) = &self.api_url
-            && !(url.starts_with("https://") || url.starts_with("http://"))
+impl WorkersFile {
+    fn check(&self) -> Result<(), Error> {
+        if let Some(address) = &self.address
+            && address.parse::<Endpoint>().is_err()
         {
             return Err(Error::config(
-                "[worker_bootstrap] api_url must be an https:// URL (http:// only for a loopback host)",
+                "[workers] address must be a host name or IP address and a port, as in ci.example.com:7443",
             ));
         }
-        if let Some(tailcat) = &self.tailcat {
-            if !server_tailcat.is_some_and(|t| t.enabled == Some(true)) {
-                return Err(Error::config(
-                    "[worker_bootstrap.tailcat] needs the controller's own [tailcat] enabled = true: the generated script hands workers its address",
-                ));
-            }
-            if tailcat.x86_64_url.is_none() && tailcat.aarch64_url.is_none() {
-                return Err(Error::config(
-                    "[worker_bootstrap.tailcat] needs x86_64_url or aarch64_url",
-                ));
-            }
-            if tailcat.aarch64_url.is_none() && tailcat.aarch64_sha256.is_some() {
-                return Err(Error::config(
-                    "[worker_bootstrap.tailcat] aarch64_sha256 needs aarch64_url",
-                ));
-            }
-            if tailcat.x86_64_url.is_none() && tailcat.x86_64_sha256.is_some() {
-                return Err(Error::config(
-                    "[worker_bootstrap.tailcat] x86_64_sha256 needs x86_64_url",
-                ));
-            }
+        if self.releases.as_ref().is_some_and(|dir| !dir.is_absolute()) {
+            return Err(Error::config("[workers] releases must be an absolute path"));
+        }
+        if self
+            .mirror
+            .as_ref()
+            .is_some_and(|url| !url.starts_with("https://"))
+        {
+            return Err(Error::config("[workers] mirror must be an https:// URL"));
         }
         Ok(())
     }
 
     #[cfg(feature = "server")]
-    fn build(
+    fn setup(
         &self,
-        data_dir: &Path,
-        fingerprint: &str,
-        server_tailcat: Option<&TailcatFile>,
-    ) -> Result<sentinel_api::WorkerBootstrap, Error> {
-        let sums = sentinel::bounded::text(&self.release_sums, 1 << 20).map_err(|error| {
-            Error::config(format!(
-                "cannot read [worker_bootstrap] release_sums {}: {error}",
-                self.release_sums.display()
-            ))
-        })?;
-        let tailcat = self.tailcat.as_ref().map(|t| {
-            let pin = |url: &Option<String>, sha256: &Option<String>, pinned: &str| {
-                url.clone().map(|url| sentinel_api::Pin {
-                    url,
-                    sha256: sha256.clone().unwrap_or_else(|| pinned.to_owned()),
-                })
-            };
-            sentinel_api::TailcatRelease {
-                version: t
-                    .version
-                    .clone()
-                    .unwrap_or_else(|| sentinel_link::tailcat::PINNED_VERSION.to_owned()),
-                x86_64: pin(
-                    &t.x86_64_url,
-                    &t.x86_64_sha256,
-                    sentinel_link::tailcat::PINNED_SHA256_X86_64,
-                ),
-                aarch64: pin(
-                    &t.aarch64_url,
-                    &t.aarch64_sha256,
-                    sentinel_link::tailcat::PINNED_SHA256_AARCH64,
-                ),
-                derpmap_url: server_tailcat.and_then(|s| s.derpmap_url.clone()),
-                region: server_tailcat.and_then(|s| s.region.clone()),
-            }
-        });
-        sentinel_api::WorkerBootstrap::new(sentinel_api::WorkerBootstrapSettings {
-            controller: self
-                .controller
-                .parse()
-                .map_err(|_| Error::config("[worker_bootstrap] controller is not an address"))?,
-            fingerprint: fingerprint.to_owned(),
-            release_url: self.release_url.clone(),
-            release_sums: sums,
-            tailcat_address_file: tailcat.is_some().then(|| {
-                data_dir
-                    .join("tailcat")
-                    .join(sentinel_link::tailcat::ADDRESS_FILE)
-            }),
-            tailcat,
-            api_url: self.api_url.clone(),
+        public_url: Option<&str>,
+        listen: SocketAddr,
+        fingerprint: sentinel_auth::secret::Digest,
+    ) -> sentinel_api::WorkerSetup {
+        let beside = || {
+            let program = std::env::current_exe().ok()?;
+            Some(program.parent()?.parent()?.join("workers"))
+        };
+        sentinel_api::WorkerSetup::new(sentinel_api::WorkerSetupSettings {
+            public_url: public_url.map(str::to_owned),
+            address: self.address.as_ref().and_then(|text| text.parse().ok()),
+            listen,
+            fingerprint,
+            releases: self.releases.clone().or_else(beside).unwrap_or_default(),
+            mirror: self.mirror.clone(),
         })
-        .map_err(|error| Error::config(format!("[worker_bootstrap] {error}")))
     }
 }
 
@@ -708,7 +547,7 @@ impl MicrovmSetup {
                 kernel: self.kernel.clone(),
                 agent: self.agent.clone(),
                 snapshots: self.snapshots,
-                guard: sentinel_worker::microvm::net::Guard { link: Vec::new() },
+                guard: sentinel_worker::microvm::net::Guard::default(),
             };
             let (virtualization, absent) = sentinel_worker::host::detect();
             match (setup.check(), virtualization.kvm) {
@@ -754,11 +593,9 @@ impl IsolationSetting {
 #[cfg_attr(not(feature = "worker"), allow(dead_code))]
 #[derive(Clone)]
 struct WorkerLink {
-    controller: SocketAddr,
+    controller: Endpoint,
     fingerprint: [u8; 32],
     also_fingerprints: Vec<[u8; 32]>,
-    name: String,
-    enrollment_file: Option<PathBuf>,
     cpu_millis: Option<u64>,
     memory_bytes: Option<u64>,
     git_mirrors: bool,
@@ -768,17 +605,12 @@ struct WorkerLink {
     microvm: Option<MicrovmSetup>,
     /// The runner image this worker starts from, pinned by digest; absent, it serves no runner.
     runner_image: Option<String>,
-    /// The address a runner sandbox reaches this worker's cache and artifact endpoint on (AR06).
-    runner_actions: Option<std::net::Ipv4Addr>,
     /// Whether runners run in a Firecracker guest (`[runner] sandbox = "microvm"`) rather than a container.
     runner_microvm: bool,
     disk_bytes: Option<u64>,
     spool_reserve_bytes: Option<u64>,
     spool_quota_bytes: Option<u64>,
     budgets: [Option<u64>; 3],
-    registry_cache: Option<RegistryCacheSetting>,
-    tailcat: Option<TailcatFile>,
-    tailcat_address: Option<String>,
     remote_cache: bool,
     metrics_listen: Option<SocketAddr>,
 }
@@ -792,7 +624,6 @@ enum Role {
         api_listen: SocketAddr,
         public_url: Option<String>,
         trusted_proxies: Option<Vec<String>>,
-        tailcat: Option<TailcatFile>,
         remote_cache: bool,
         remote_cache_budget: Option<u64>,
         /// `placement_order = "priority"`: the operator's host priority orders free workers ahead of
@@ -810,11 +641,10 @@ struct Config {
     #[cfg(feature = "server")]
     storage: Storage,
     #[cfg(feature = "server")]
-    s3: Option<S3File>,
     #[cfg(feature = "server")]
     backup: Option<BackupFile>,
     #[cfg(feature = "server")]
-    worker_bootstrap: Option<WorkerBootstrapFile>,
+    workers: WorkersFile,
     #[cfg(feature = "server")]
     mail: Option<MailSettings>,
     #[cfg(feature = "server")]
@@ -833,7 +663,7 @@ fn parse_hex32(text: &str) -> Option<[u8; 32]> {
         _ => None,
     };
     let mut out = [0u8; 32];
-    for (byte, pair) in out.iter_mut().zip(text.chunks_exact(2)) {
+    for (byte, pair) in out.iter_mut().zip(text.as_chunks::<2>().0) {
         *byte = (nibble(pair[0])? << 4) | nibble(pair[1])?;
     }
     Some(out)
@@ -913,8 +743,6 @@ impl Config {
             if file.controller.is_some()
                 || file.controller_fingerprint.is_some()
                 || file.controller_fingerprint_also.is_some()
-                || file.worker_name.is_some()
-                || file.enrollment_file.is_some()
                 || file.cpu_millis.is_some()
                 || file.memory_bytes.is_some()
                 || file.git_mirrors.is_some()
@@ -929,12 +757,10 @@ impl Config {
                 || file.cache_budget_bytes.is_some()
                 || file.mirror_budget_bytes.is_some()
                 || file.image_budget_bytes.is_some()
-                || file.registry_cache.is_some()
-                || file.tailcat_address.is_some()
                 || file.metrics_listen.is_some()
             {
                 return Err(Error::config(
-                    "controller, controller_fingerprint, controller_fingerprint_also, worker_name, enrollment_file, cpu_millis, memory_bytes, git_mirrors, labels, job_network, isolation, microvm, runner, disk_bytes, spool_reserve_bytes, spool_quota_bytes, cache_budget_bytes, mirror_budget_bytes, image_budget_bytes, registry_cache, tailcat_address and metrics_listen apply to the worker role only",
+                    "controller, controller_fingerprint, controller_fingerprint_also, cpu_millis, memory_bytes, git_mirrors, labels, job_network, isolation, microvm, runner, disk_bytes, spool_reserve_bytes, spool_quota_bytes, cache_budget_bytes, mirror_budget_bytes, image_budget_bytes and metrics_listen apply to the worker role only",
                 ));
             }
             let listen: SocketAddr = file
@@ -953,14 +779,6 @@ impl Config {
                 .map_err(|_| {
                     Error::config("api_listen must be an IP address and port, as in 127.0.0.1:7080")
                 })?;
-            if let Some(tailcat) = &file.tailcat
-                && tailcat.enabled == Some(true)
-                && tailcat.listen_port.unwrap_or(listen.port()) != listen.port()
-            {
-                return Err(Error::config(
-                    "tailcat.listen_port must match listen: the helper carries exactly the link port",
-                ));
-            }
             let public_url = file
                 .public_url
                 .as_deref()
@@ -995,7 +813,6 @@ impl Config {
                 public_url,
                 trusted_proxies,
                 priority_placement,
-                tailcat: file.tailcat,
                 remote_cache: file
                     .remote_cache
                     .as_ref()
@@ -1034,8 +851,6 @@ impl Config {
             let link = match (file.controller, file.controller_fingerprint) {
                 (None, None) => {
                     if file.controller_fingerprint_also.is_some()
-                        || file.worker_name.is_some()
-                        || file.enrollment_file.is_some()
                         || file.cpu_millis.is_some()
                         || file.memory_bytes.is_some()
                         || file.git_mirrors.is_some()
@@ -1047,9 +862,6 @@ impl Config {
                         || file.disk_bytes.is_some()
                         || file.spool_reserve_bytes.is_some()
                         || file.spool_quota_bytes.is_some()
-                        || file.registry_cache.is_some()
-                        || file.tailcat.is_some()
-                        || file.tailcat_address.is_some()
                         || file.remote_cache.is_some()
                         || file.metrics_listen.is_some()
                     {
@@ -1062,7 +874,7 @@ impl Config {
                 (Some(controller), Some(fingerprint)) => {
                     let controller = controller.parse().map_err(|_| {
                         Error::config(
-                            "controller must be an IP address and port, as in 10.0.0.5:7443",
+                            "controller must be a host name or IP address and a port, as in ci.example.com:7443",
                         )
                     })?;
                     let fingerprint = parse_hex32(&fingerprint).ok_or_else(|| {
@@ -1085,17 +897,6 @@ impl Config {
                                 "controller_fingerprint_also entries must be 64 lower-case hex characters",
                             )
                         })?;
-                    let name = file.worker_name.unwrap_or_else(|| "worker".to_owned());
-                    if name.is_empty() || name.len() > 128 || name.chars().any(char::is_control) {
-                        return Err(Error::config(
-                            "worker_name must be 1-128 bytes without control characters",
-                        ));
-                    }
-                    if let Some(path) = &file.enrollment_file
-                        && !path.is_absolute()
-                    {
-                        return Err(Error::config("enrollment_file must be an absolute path"));
-                    }
                     if file.cpu_millis == Some(0) || file.memory_bytes == Some(0) {
                         return Err(Error::config(
                             "cpu_millis and memory_bytes must be positive when set",
@@ -1151,20 +952,6 @@ impl Config {
                             }
                         })
                         .transpose()?;
-                    let runner_actions = file
-                        .runner
-                        .as_ref()
-                        .map(|runner| match runner.actions_address.as_deref() {
-                            Some(text) => text.parse::<std::net::Ipv4Addr>().map(Some).map_err(|_| {
-                                Error::config(
-                                    "runner.actions_address must be an IPv4 address, as in 10.0.2.2",
-                                )
-                            }),
-                            // No address is no runner: the sandbox would cache and archive at GitHub.
-                            None => Ok(None),
-                        })
-                        .transpose()?
-                        .flatten();
                     // A runner registers with GitHub and fetches its job from it, so a sandbox with no
                     // network can never come online: the registration is spent before anything could
                     // run. Refused here rather than accepted and failed, so no lease is burnt on it.
@@ -1207,55 +994,9 @@ impl Config {
                             MIN_BUDGET_BYTES >> 20
                         )));
                     }
-                    let registry_cache = match &file.registry_cache {
-                        None => None,
-                        Some(cache) => {
-                            if let Some(bytes) = cache.budget_bytes
-                                && bytes < sentinel_registry::MIN_BUDGET_BYTES
-                            {
-                                return Err(Error::config(format!(
-                                    "[registry_cache] budget_bytes must be at least {} MiB when set",
-                                    sentinel_registry::MIN_BUDGET_BYTES >> 20
-                                )));
-                            }
-                            let registries = match cache.registries.clone() {
-                                None => vec![DEFAULT_REGISTRY_CACHE.to_owned()],
-                                Some(registries) => {
-                                    if registries.is_empty()
-                                        || registries.len() > MAX_CACHE_REGISTRIES
-                                    {
-                                        return Err(Error::config(format!(
-                                            "[registry_cache] registries must list 1 to {MAX_CACHE_REGISTRIES} registry hosts"
-                                        )));
-                                    }
-                                    if let Some(bad) = registries.iter().find(|host| {
-                                        sentinel_registry::conf::check_host(host).is_err()
-                                    }) {
-                                        return Err(Error::config(format!(
-                                            "[registry_cache] registries entry {bad:?} is not a lower-case registry host with an optional port, as in [\"docker.io\", \"ghcr.io\"]"
-                                        )));
-                                    }
-                                    registries
-                                }
-                            };
-                            Some(RegistryCacheSetting {
-                                budget_bytes: cache.budget_bytes,
-                                registries,
-                            })
-                        }
-                    };
                     if file.spool_quota_bytes == Some(0) {
                         return Err(Error::config(
                             "spool_quota_bytes must be positive when set: a zero quota would declare every line of output lost",
-                        ));
-                    }
-                    let tailcat_on = file
-                        .tailcat
-                        .as_ref()
-                        .is_some_and(|tailcat| tailcat.enabled == Some(true));
-                    if file.tailcat_address.is_some() && !tailcat_on {
-                        return Err(Error::config(
-                            "tailcat_address needs [tailcat] enabled = true; without the helper the worker dials the controller directly",
                         ));
                     }
                     let metrics_listen = file
@@ -1272,17 +1013,10 @@ impl Config {
                                 })
                         })
                         .transpose()?;
-                    if tailcat_on && file.tailcat_address.is_none() {
-                        return Err(Error::config(
-                            "tailcat_address is required when [tailcat] is enabled: it is the controller's tc… address from its <data_dir>/tailcat/address file",
-                        ));
-                    }
                     Some(WorkerLink {
                         controller,
                         fingerprint,
                         also_fingerprints,
-                        name,
-                        enrollment_file: file.enrollment_file,
                         cpu_millis: file.cpu_millis,
                         memory_bytes: file.memory_bytes,
                         git_mirrors: file.git_mirrors.unwrap_or(true),
@@ -1290,7 +1024,6 @@ impl Config {
                         job_network,
                         isolation,
                         runner_image,
-                        runner_actions,
                         runner_microvm,
                         microvm: file.microvm.map(|m| MicrovmSetup {
                             firecracker: m.firecracker,
@@ -1306,9 +1039,6 @@ impl Config {
                             file.mirror_budget_bytes,
                             file.image_budget_bytes,
                         ],
-                        registry_cache,
-                        tailcat: file.tailcat,
-                        tailcat_address: file.tailcat_address,
                         remote_cache: file
                             .remote_cache
                             .as_ref()
@@ -1337,25 +1067,17 @@ impl Config {
         if file.storage.is_some() {
             return Err(Error::config("[storage] applies to the server role only"));
         }
-        if let Some(s3) = &file.s3 {
-            if matches!(role, Role::Worker(_)) {
-                return Err(Error::config("[s3] applies to the server role only"));
-            }
-            s3.check()?;
-        }
         if let Some(backup) = &file.backup {
             if matches!(role, Role::Worker(_)) {
                 return Err(Error::config("[backup] applies to the server role only"));
             }
             backup.check(&data_dir)?;
         }
-        if let Some(bootstrap) = &file.worker_bootstrap {
-            let Role::Server { tailcat, .. } = &role else {
-                return Err(Error::config(
-                    "[worker_bootstrap] applies to the server role only",
-                ));
-            };
-            bootstrap.check(tailcat.as_ref())?;
+        if let Some(workers) = &file.workers {
+            if matches!(role, Role::Worker(_)) {
+                return Err(Error::config("[workers] applies to the server role only"));
+            }
+            workers.check()?;
         }
         let mail = match &role {
             Role::Server { public_url, .. } => {
@@ -1402,11 +1124,10 @@ impl Config {
             #[cfg(feature = "server")]
             storage,
             #[cfg(feature = "server")]
-            s3: file.s3,
             #[cfg(feature = "server")]
             backup: file.backup,
             #[cfg(feature = "server")]
-            worker_bootstrap: file.worker_bootstrap,
+            workers: file.workers.unwrap_or_default(),
             #[cfg(feature = "server")]
             mail,
             #[cfg(feature = "server")]
@@ -1435,10 +1156,9 @@ impl Config {
             Role::Worker(None) => "controller=none (idle)".to_owned(),
             Role::Worker(Some(link)) => {
                 let mut text = format!(
-                    "controller={} controller_fingerprint={} worker_name={}",
+                    "controller={} controller_fingerprint={}",
                     link.controller,
-                    hex32(&link.fingerprint),
-                    link.name
+                    hex32(&link.fingerprint)
                 );
                 if let Some(microvm) = &link.microvm {
                     text.push_str(" microvm=");
@@ -1586,120 +1306,6 @@ pub fn run(role: &str, args: ServiceArgs) -> Result<(), Error> {
     result
 }
 
-fn helper_config(
-    file: Option<&TailcatFile>,
-    listen_port: u16,
-) -> Result<Option<sentinel_link::tailcat::TailcatConfig>, Error> {
-    let Some(file) = file.filter(|file| file.enabled == Some(true)) else {
-        return Ok(None);
-    };
-    let binary = file
-        .binary
-        .clone()
-        .ok_or_else(|| Error::config("tailcat.binary is required when tailcat is enabled"))?;
-    Ok(Some(sentinel_link::tailcat::TailcatConfig {
-        enabled: true,
-        binary,
-        sha256: file
-            .sha256
-            .clone()
-            .unwrap_or_else(|| sentinel_link::tailcat::PINNED_SHA256.to_owned()),
-        derpmap_url: file.derpmap_url.clone(),
-        region: file.region.clone(),
-        listen_port: file.listen_port.unwrap_or(listen_port),
-    }))
-}
-
-fn tailcat_address(link: &WorkerLink) -> Result<sentinel_link::tailcat::Address, Error> {
-    let text = link
-        .tailcat_address
-        .as_deref()
-        .ok_or_else(|| Error::config("tailcat_address is required when tailcat is enabled"))?;
-    sentinel_link::tailcat::Address::parse(text).ok_or_else(|| {
-        Error::config("tailcat_address must be a tailcat address, as in tc<20+ characters>")
-    })
-}
-
-pub(crate) struct TailcatSetup {
-    pub data_dir: PathBuf,
-    pub helper: sentinel_link::tailcat::TailcatConfig,
-    pub controller: Option<sentinel_link::tailcat::Address>,
-}
-
-pub(crate) fn tailcat_setup(
-    role: &str,
-    config: PathBuf,
-    data_dir: Option<PathBuf>,
-) -> Result<TailcatSetup, Error> {
-    let args = ServiceArgs {
-        config: Some(config),
-        data_dir,
-        check: true,
-        log_format: None,
-        log_level: None,
-        manual_destinations: None,
-    };
-    let mut io = Executor::new(WorkClass::BlockingIo, 1)
-        .map_err(|error| Error::runtime(format!("cannot start I/O lane: {error}")))?;
-    let mut cpu = Executor::new(WorkClass::Cpu, 1)
-        .map_err(|error| Error::runtime(format!("cannot start CPU lane: {error}")))?;
-    let loaded = Config::load(role, &args, &io, &cpu);
-    io.shutdown(Duration::from_secs(1));
-    cpu.shutdown(Duration::from_secs(1));
-    let loaded = loaded?;
-    let disabled = || Error::config("[tailcat] is not enabled in this configuration");
-    let (helper, controller) = match &loaded.role {
-        Role::Server {
-            listen, tailcat, ..
-        } => (
-            helper_config(tailcat.as_ref(), listen.port())?.ok_or_else(disabled)?,
-            None,
-        ),
-        Role::Worker(Some(link)) => (
-            helper_config(
-                link.tailcat.as_ref(),
-                sentinel_link::tailcat::DEFAULT_LINK_PORT,
-            )?
-            .ok_or_else(disabled)?,
-            Some(tailcat_address(link)?),
-        ),
-        Role::Worker(None) => return Err(disabled()),
-    };
-    Ok(TailcatSetup {
-        data_dir: loaded.data_dir,
-        helper,
-        controller,
-    })
-}
-
-/// The checks `sentinel worker --check` runs, plus the host's runtime: the configuration must load and the
-/// isolation it names must be possible here. Enrollment runs it before it spends the enrollment secret.
-#[cfg(feature = "worker")]
-pub(crate) fn check_worker(config: PathBuf, data_dir: PathBuf) -> Result<(), Error> {
-    let args = ServiceArgs {
-        config: Some(config),
-        data_dir: Some(data_dir),
-        check: true,
-        log_format: None,
-        log_level: None,
-        manual_destinations: None,
-    };
-    let mut io = Executor::new(WorkClass::BlockingIo, 1)
-        .map_err(|error| Error::runtime(format!("cannot start I/O lane: {error}")))?;
-    let mut cpu = Executor::new(WorkClass::Cpu, 1)
-        .map_err(|error| Error::runtime(format!("cannot start CPU lane: {error}")))?;
-    let loaded = Config::load("worker", &args, &io, &cpu);
-    io.shutdown(Duration::from_secs(1));
-    cpu.shutdown(Duration::from_secs(1));
-    let loaded = loaded?;
-    let Role::Worker(Some(link)) = &loaded.role else {
-        return Err(Error::config(
-            "the worker configuration names no controller",
-        ));
-    };
-    worker_role::check_runtime(link)
-}
-
 fn bootstrap_work<T: Send + 'static>(
     executor: &Executor,
     work: impl FnOnce() -> T + Send + 'static,
@@ -1745,9 +1351,9 @@ fn load_master_key(path: &Path) -> Result<sentinel_auth::sealed::Key, Error> {
 /// What needs the database (whether the key opens it, a stored GitHub App) is judged at start.
 #[cfg(feature = "server")]
 fn check_server_files(config: &Config) -> Result<(), Error> {
-    let Role::Server { tailcat, .. } = &config.role else {
+    if !matches!(config.role, Role::Server { .. }) {
         return Ok(());
-    };
+    }
     let path = std::env::var_os("PATH").unwrap_or_default();
     if !std::env::split_paths(&path).any(|dir| dir.join("git").is_file()) {
         return Err(Error::config(
@@ -1762,10 +1368,6 @@ fn check_server_files(config: &Config) -> Result<(), Error> {
         .map_err(|error| Error::config(error.message))?;
     if let Some(mail) = &config.mail {
         mail.resend()?;
-    }
-    if let Some(bootstrap) = &config.worker_bootstrap {
-        // The fingerprint only appears in what the section renders; the identity is made at start.
-        bootstrap.build(&config.data_dir, &"0".repeat(64), tailcat.as_ref())?;
     }
     Ok(())
 }
@@ -1842,8 +1444,6 @@ enum Running {
         schedules: Box<sentinel_intake::ScheduleLane>,
         github_lanes: Arc<std::sync::Mutex<Option<GithubLanes>>>,
         mail: Option<Box<sentinel_mail::Lane>>,
-        tailcat: Option<TailcatServer>,
-        replicator: Option<sentinel::offload::Running>,
         backups: Option<(
             Arc<sentinel_store::backup::Scheduler>,
             std::thread::JoinHandle<()>,
@@ -1853,7 +1453,6 @@ enum Running {
     Worker {
         handle: Arc<sentinel_link::worker::Handle>,
         thread: std::thread::JoinHandle<sentinel_link::Result<()>>,
-        tailcat: Option<Arc<sentinel_link::tailcat::Forward>>,
         metrics: Arc<crate::worker_metrics::Metrics>,
     },
 }
@@ -1879,8 +1478,6 @@ impl Running {
                 schedules,
                 github_lanes,
                 mail,
-                tailcat,
-                replicator,
                 backups,
             } => [
                 ("controller", controller.running()),
@@ -1898,18 +1495,6 @@ impl Running {
                         .is_none_or(GithubLanes::running),
                 ),
                 ("mail", mail.as_ref().is_none_or(|mail| mail.running())),
-                (
-                    "tailcat",
-                    tailcat
-                        .as_ref()
-                        .is_none_or(|tailcat| !tailcat.refresher.is_finished()),
-                ),
-                (
-                    "replication",
-                    replicator
-                        .as_ref()
-                        .is_none_or(|replicator| replicator.running()),
-                ),
                 (
                     "backup",
                     backups
@@ -2107,251 +1692,6 @@ impl GithubLanes {
     }
 }
 
-/// What wakes the node-key pass: the periodic tick still catches edits to the operator's allow-list file, but a
-/// machine that redeems an enrollment is admitted at once.
-#[cfg(feature = "server")]
-enum Wake {
-    Refresh,
-    Stop,
-}
-
-#[cfg(feature = "server")]
-struct TailcatServer {
-    server: Arc<sentinel_link::tailcat::Server>,
-    wake: mpsc::SyncSender<Wake>,
-    refresher: std::thread::JoinHandle<()>,
-}
-
-#[cfg(feature = "server")]
-impl TailcatServer {
-    /// Run the node-key pass now. A pass already queued covers this request too.
-    fn refresh_now(&self) -> sentinel_api::Notify {
-        let wake = self.wake.clone();
-        sentinel_api::Notify(Arc::new(move || {
-            let _ = wake.try_send(Wake::Refresh);
-        }))
-    }
-
-    fn shutdown(self) {
-        let _ = self.wake.send(Wake::Stop);
-        let _ = self.refresher.join();
-        self.server.shutdown();
-    }
-}
-
-#[cfg(feature = "server")]
-const TAILCAT_ALLOW_REFRESH: Duration = Duration::from_secs(10);
-
-/// What one pass over the Tailcat allow list learned from the store.
-#[cfg(feature = "server")]
-struct Admitted {
-    /// Every node key the helper admits.
-    keys: Vec<sentinel_link::tailcat::NodeKey>,
-    /// The distinct workers on the file that are revoked or uninstalled, whose lines can go.
-    revoked: Vec<sentinel_core::WorkerId>,
-}
-
-/// Every node key the controller's Tailcat helper admits: the allow-list file's lines for workers that
-/// are not revoked, the bound key of every live worker, and the key authorized for each enrollment
-/// that can still be redeemed (without it a new worker could not reach the controller to present its
-/// secret). A worker revoked or uninstalled drops out of all three on the next pass, and is reported
-/// once so the caller prunes its lines without a second read.
-#[cfg(feature = "server")]
-fn admitted_keys(
-    store: &sentinel_store::Store,
-    listed: &[sentinel_link::tailcat::Admission],
-) -> sentinel_store::Result<Admitted> {
-    admitted_keys_at(store, listed, sentinel_core::UnixMillis::now())
-}
-
-#[cfg(feature = "server")]
-fn admitted_keys_at(
-    store: &sentinel_store::Store,
-    listed: &[sentinel_link::tailcat::Admission],
-    now: sentinel_core::UnixMillis,
-) -> sentinel_store::Result<Admitted> {
-    use sentinel_link::tailcat::NodeKey;
-    store.read(|conn| {
-        let mut keys = Vec::with_capacity(listed.len());
-        let mut revoked = Vec::new();
-        // One point query per distinct worker, however many keys it has listed.
-        let mut checked = std::collections::HashMap::with_capacity(listed.len());
-        for admission in listed {
-            let gone = match checked.get(&admission.worker) {
-                Some(gone) => *gone,
-                None => {
-                    let gone = sentinel_store::workers::revoked(conn, admission.worker)?;
-                    checked.insert(admission.worker, gone);
-                    if gone {
-                        revoked.push(admission.worker);
-                    }
-                    gone
-                }
-            };
-            if !gone {
-                keys.push(admission.key.clone());
-            }
-        }
-        let bound = sentinel_store::workers::admitted_node_keys(conn)?;
-        let pending = sentinel_store::workers::pending_node_keys(conn, now)?;
-        for (_, key) in bound.into_iter().chain(pending) {
-            let text = key.iter().fold(String::from("nodekey:"), |mut text, byte| {
-                use std::fmt::Write as _;
-                let _ = write!(text, "{byte:02x}");
-                text
-            });
-            if let Some(key) = NodeKey::parse(&text)
-                && !keys.contains(&key)
-            {
-                keys.push(key);
-            }
-        }
-        Ok(Admitted { keys, revoked })
-    })
-}
-
-/// Take the lines of revoked or uninstalled workers off the allow-list file, so the file the operator
-/// reads names only the machines the controller still admits. Returns the workers it dropped; the file
-/// is not touched when there is none.
-#[cfg(feature = "server")]
-fn prune_revoked(
-    data_dir: &Path,
-    revoked: &[sentinel_core::WorkerId],
-) -> Vec<sentinel_core::WorkerId> {
-    if revoked.is_empty()
-        || sentinel_link::tailcat::prune(data_dir, |line| revoked.contains(&line.worker)).is_err()
-    {
-        return Vec::new();
-    }
-    revoked.to_vec()
-}
-
-#[cfg(feature = "server")]
-fn start_tailcat(
-    config: &Config,
-    store: &Arc<sentinel_store::Store>,
-    file: Option<&TailcatFile>,
-    listen: SocketAddr,
-    link: sentinel_link::controller::Handle,
-) -> Result<Option<TailcatServer>, Error> {
-    let Some(helper) = helper_config(file, listen.port())? else {
-        return Ok(None);
-    };
-    let mut listed = sentinel_link::tailcat::allow_list(&config.data_dir)
-        .map_err(|error| Error::runtime(format!("cannot read the tailcat allow list: {error}")))?;
-    let keys = admitted_keys(store, &listed)
-        .map_err(|error| {
-            Error::runtime(format!(
-                "cannot check the tailcat allow list's workers: {error}"
-            ))
-        })?
-        .keys;
-    let server = sentinel_link::tailcat::start_server(&helper, &config.data_dir, &keys)
-        .map_err(|error| Error::runtime(format!("cannot start the tailcat helper: {error}")))?;
-    match server.wait_ready(Duration::from_secs(60)) {
-        // The address is a credential: log only the owner-only file it is written to.
-        Ok(_) => tracing::info!(
-            event = "tailcat_listening",
-            address_file = %server.address_file().display(),
-            admitted = keys.len()
-        ),
-        Err(problem) => tracing::warn!(
-            event = "tailcat_not_ready",
-            problem = %problem,
-            "the helper did not report an address within 60s; workers cannot dial it yet"
-        ),
-    }
-    let server = Arc::new(server);
-    let (wake_tx, wake) = mpsc::sync_channel::<Wake>(1);
-    let refresher = {
-        let server = Arc::clone(&server);
-        let store = Arc::clone(store);
-        let data_dir = config.data_dir.clone();
-        let dispatch = tracing::dispatcher::get_default(Clone::clone);
-        std::thread::Builder::new()
-            .name("sentinel-tailcat-allow".into())
-            .spawn(move || {
-                tracing::dispatcher::with_default(&dispatch, || {
-                    let (mut file_warned, mut store_warned) = (false, false);
-                    let mut rotation_warned = false;
-                    while !matches!(
-                        wake.recv_timeout(TAILCAT_ALLOW_REFRESH),
-                        Ok(Wake::Stop) | Err(mpsc::RecvTimeoutError::Disconnected)
-                    ) {
-                        match server.reload_keys() {
-                            Ok(()) => rotation_warned = false,
-                            Err(_) if !rotation_warned => {
-                                rotation_warned = true;
-                                tracing::warn!(
-                                    event = "tailcat_rotation_unreadable",
-                                    "keeping the node keys in use"
-                                );
-                            }
-                            Err(_) => {}
-                        }
-                        match sentinel_link::tailcat::allow_list(&data_dir) {
-                            Ok(read) => {
-                                file_warned = false;
-                                listed = read;
-                            }
-                            Err(_) if !file_warned => {
-                                file_warned = true;
-                                tracing::warn!(
-                                    event = "tailcat_allow_unreadable",
-                                    "keeping the last good node-key list"
-                                );
-                            }
-                            Err(_) => {}
-                        }
-                        match admitted_keys(&store, &listed) {
-                            Ok(Admitted { keys, revoked }) => {
-                                store_warned = false;
-                                let pruned = prune_revoked(&data_dir, &revoked);
-                                if !pruned.is_empty() {
-                                    tracing::info!(
-                                        event = "tailcat_allow_pruned",
-                                        workers = pruned.len()
-                                    );
-                                    listed.retain(|line| !pruned.contains(&line.worker));
-                                }
-                                if let Some(handoff) = link.hand_off(&server, &keys) {
-                                    tracing::info!(
-                                        event = "tailcat_allow_changed",
-                                        admitted = keys.len(),
-                                        tunnelled = handoff.tunnelled,
-                                        closed = handoff.closed,
-                                        arrivals = handoff.arrivals,
-                                        ended = handoff.ended,
-                                        waited_ms = handoff.waited.as_millis() as u64
-                                    );
-                                }
-                            }
-                            Err(error) if !store_warned => {
-                                store_warned = true;
-                                tracing::warn!(
-                                    event = "tailcat_allow_unchecked",
-                                    error = %error,
-                                    "keeping the admitted node keys until the store answers"
-                                );
-                            }
-                            Err(_) => {}
-                        }
-                    }
-                });
-            })
-            .map_err(|error| {
-                Error::runtime(format!(
-                    "cannot start the tailcat allow-list thread: {error}"
-                ))
-            })?
-    };
-    Ok(Some(TailcatServer {
-        server,
-        wake: wake_tx,
-        refresher,
-    }))
-}
-
 #[cfg(feature = "server")]
 const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(600);
 #[cfg(feature = "server")]
@@ -2501,7 +1841,6 @@ fn start_server(
     api_listen: SocketAddr,
     public_url: Option<String>,
     trusted_proxies: Option<&[String]>,
-    tailcat: Option<&TailcatFile>,
     (remote_cache, remote_cache_budget, priority_placement): (bool, Option<u64>, bool),
 ) -> Result<Running, Error> {
     // Before the store opens: a refused file must not leave a migrated database behind.
@@ -2540,7 +1879,7 @@ fn start_server(
     let store = Arc::new(store);
     let key = master_key(&config.data_dir, &store)?;
     let identity = identity(&config.data_dir, "controller")?;
-    let fingerprint = hex32(&identity.fingerprint().0);
+    let fingerprint = identity.fingerprint();
     let logs = Arc::new(
         sentinel_store::logs::LogStore::open_with_limit(
             config.data_dir.join(sentinel_store::logs::LOGS_DIR),
@@ -2611,16 +1950,11 @@ fn start_server(
         .read(|conn| objects.recover(conn))
         .map_err(|error| Error::runtime(format!("cannot recover the object store: {error}")))?;
     if recovery.orphans.is_empty() && recovery.corrupt.is_empty() && recovery.missing.is_empty() {
-        tracing::info!(
-            event = "objects_recovered",
-            staged = recovery.staged,
-            evicted_leftovers = recovery.evicted_leftovers
-        );
+        tracing::info!(event = "objects_recovered", staged = recovery.staged);
     } else {
         tracing::warn!(
             event = "objects_recovered",
             staged = recovery.staged,
-            evicted_leftovers = recovery.evicted_leftovers,
             orphans = recovery.orphans.len(),
             corrupt = recovery.corrupt.len(),
             missing = recovery.missing.len(),
@@ -2667,8 +2001,6 @@ fn start_server(
         controller.set_remote_cache_budget(budget);
         controller.set_remote_cache(root);
     }
-    let tailcat_file = tailcat;
-    let tailcat = start_tailcat(config, &store, tailcat, listen, controller.handle())?;
     let destinations = crate::source_admin::load_destinations(&config.data_dir)
         .map_err(|_| Error::runtime("cannot load source destination policy"))?;
     let runner_policy = crate::source_admin::load_runner_policy(&config.data_dir)
@@ -2836,7 +2168,7 @@ fn start_server(
     tracing::info!(
         event = "link_listening",
         addr = %controller.local_addr(),
-        fingerprint = %fingerprint,
+        fingerprint = %hex32(&fingerprint.0),
         expired = reconciled.expired,
         lapsed = reconciled.lapsed,
         orphaned = reconciled.orphaned,
@@ -2846,10 +2178,6 @@ fn start_server(
     if let Some(sign_in) = &github_sign_in {
         tracing::info!(event = "github_sign_in_enabled", client_id = %sign_in.client_id);
     }
-    let replicator = match &config.s3 {
-        Some(s3) => Some(start_replicator(s3, total, &store, &objects, &logs)?),
-        None => None,
-    };
     let backups = match &config.backup {
         Some(backup) => {
             let scheduler = sentinel_store::backup::Scheduler::new(
@@ -2873,21 +2201,19 @@ fn start_server(
     let (mail, mail_sender) = start_mail(config, public_url.as_deref(), &store, key.as_ref())?;
     announce_setup(&config.data_dir, &store)?;
     record_auto_join(&config.auto_join, &store)?;
-    let worker_bootstrap = match &config.worker_bootstrap {
-        Some(file) => {
-            let built = file.build(&config.data_dir, &fingerprint, tailcat_file)?;
-            tracing::info!(
-                event = "worker_bootstrap_enabled",
-                release = built.release_version(),
-                tailcat = built.tailcat_configured()
-            );
-            Some(Arc::new(built))
-        }
-        None => None,
-    };
+    let workers = config
+        .workers
+        .setup(public_url.as_deref(), controller.local_addr(), fingerprint);
+    for problem in workers.problems() {
+        tracing::warn!(
+            event = "worker_enrollment_unavailable",
+            reason = problem.code(),
+            "{}",
+            problem.message()
+        );
+    }
     let options = sentinel_api::Options {
-        worker_bootstrap,
-        on_worker_enrolled: tailcat.as_ref().map(TailcatServer::refresh_now),
+        worker_setup: Some(Arc::new(workers)),
         mail: mail_sender,
         auto_join: config
             .auto_join
@@ -2940,8 +2266,6 @@ fn start_server(
         schedules: Box::new(schedules),
         github_lanes,
         mail,
-        tailcat,
-        replicator,
         backups,
     })
 }
@@ -3128,64 +2452,6 @@ fn start_mail(
     Ok((Some(Box::new(lane)), Some(resend)))
 }
 
-#[cfg(feature = "server")]
-fn start_replicator(
-    s3: &S3File,
-    total: u64,
-    store: &Arc<sentinel_store::Store>,
-    objects: &Arc<sentinel_store::objects::Objects>,
-    logs: &Arc<sentinel_store::logs::LogStore>,
-) -> Result<sentinel::offload::Running, Error> {
-    let credentials = sentinel_s3::Credentials::from_file(&s3.credentials_file)
-        .map_err(|error| Error::config(error.to_string()))?;
-    let (connect_timeout, read_timeout) = sentinel_s3::client::default_timeouts();
-    let client = sentinel_s3::Client::new(sentinel_s3::Config {
-        endpoint: s3.endpoint.clone(),
-        region: s3.region.clone(),
-        bucket: s3.bucket.clone(),
-        prefix: s3.prefix.clone(),
-        path_style: s3.path_style,
-        ca_file: s3.ca_file.clone(),
-        credentials,
-        connect_timeout,
-        read_timeout,
-    })
-    .map_err(|error| Error::config(error.to_string()))?;
-    match client.check() {
-        Ok(()) => {
-            tracing::info!(event = "s3_ready", endpoint = %s3.endpoint, bucket = %s3.bucket, prefix = %s3.prefix)
-        }
-        Err(error) => {
-            tracing::warn!(event = "s3_unavailable", endpoint = %s3.endpoint, bucket = %s3.bucket, reason = %error, "starting degraded: local copies are kept until the bucket answers")
-        }
-    }
-    let bucket = Arc::new(sentinel::offload::S3Bucket::new(client));
-    objects.set_remote(Arc::clone(&bucket) as Arc<dyn sentinel_store::objects::Remote>);
-    let settings = sentinel_store::replicate::Settings {
-        part_bytes: s3.part_bytes.unwrap_or(16 << 20),
-        local_bytes: s3.local_bytes.unwrap_or(0),
-        backlog_bytes: s3
-            .backlog_bytes
-            .unwrap_or_else(|| (total / 16).clamp(1 << 30, 64 << 30)),
-    };
-    tracing::info!(
-        event = "s3_configured",
-        part_bytes = settings.part_bytes,
-        local_bytes = settings.local_bytes,
-        backlog_bytes = settings.backlog_bytes
-    );
-    let replicator = sentinel_store::replicate::Replicator::new(
-        Arc::clone(store),
-        Arc::clone(objects),
-        Arc::clone(logs),
-        bucket as Arc<dyn sentinel_store::replicate::Bucket>,
-        settings,
-    );
-    objects.set_replication(replicator.status());
-    sentinel::offload::Running::start(replicator)
-        .map_err(|error| Error::runtime(format!("cannot start the S3 replicator: {error}")))
-}
-
 #[cfg(feature = "worker")]
 mod worker_role {
     use super::*;
@@ -3206,7 +2472,7 @@ mod worker_role {
         runner: sentinel_worker::runner::Policy,
         runtime: sentinel_worker::attempt::Runtime,
         metrics: Arc<crate::worker_metrics::Metrics>,
-        registry_cache: Option<RegistryCacheSetting>,
+        status: Arc<Status>,
     ) -> Result<sentinel_worker::executor::Executor, Error> {
         let dispatch = tracing::dispatcher::get_default(Clone::clone);
         let span = tracing::Span::current();
@@ -3216,6 +2482,7 @@ mod worker_role {
             tracing::dispatcher::with_default(&dispatch, || {
                 span.in_scope(|| match notice {
                     sentinel_worker::executor::Notice::Ready { runtime, recovered } => {
+                        status.runtime(None);
                         tracing::info!(
                             event = "executor_ready",
                             podman = %runtime.version,
@@ -3227,6 +2494,7 @@ mod worker_role {
                         );
                     }
                     sentinel_worker::executor::Notice::NotReady { error, retry } => {
+                        status.runtime(Some(error.clone()));
                         tracing::warn!(event = "executor_unavailable", error = %error, retry_ms = retry.as_millis() as u64, "this worker states no capacity and takes no work until this is resolved");
                     }
                     sentinel_worker::executor::Notice::Started(attempt) => {
@@ -3290,11 +2558,17 @@ mod worker_role {
                             fallback = start.fallback.as_deref(),
                         );
                     }
+                    sentinel_worker::executor::Notice::RunnerImageReady(took) => {
+                        tracing::info!(event = "runner_image_ready", took_ms = took.as_millis() as u64);
+                    }
+                    sentinel_worker::executor::Notice::RunnerImageUnusable { error, retry } => {
+                        tracing::warn!(event = "runner_image_unusable", error = %error, retry_secs = retry.as_secs(), "no runner can start from the configured image: this worker declines every runner offer");
+                    }
                     sentinel_worker::executor::Notice::RunnerEnded { lease, code, canceled } => {
                         tracing::info!(event = "runner_ended", lease = %lease, code = ?code, canceled);
                     }
                     sentinel_worker::executor::Notice::RunnerFailed { lease, error } => {
-                        tracing::warn!(event = "runner_failed", lease = %lease, error = %error, "a runner sandbox did not run to a clean end; the controller's idle bound ends its lease");
+                        tracing::warn!(event = "runner_failed", lease = %lease, error = %error, "a runner sandbox did not run to a clean end; its lease ends once nothing of it is left");
                     }
                     sentinel_worker::executor::Notice::WorkspacesReaped(removed) => {
                         tracing::info!(event = "workspaces_reaped", removed);
@@ -3341,11 +2615,6 @@ mod worker_role {
         executor.set_storage_budgets(budgets);
         executor.set_measured_disk(measured_disk);
         executor.set_job_network(network);
-        if let Some(setting) = &registry_cache
-            && let Some(cache) = start_registry_cache(data_dir, setting)
-        {
-            executor.set_registry_cache(cache);
-        }
         let runner_image = runner.image.as_ref().map(|image| image.as_str().to_owned());
         let runner_sandbox = runner.sandbox;
         if runner_image.is_some()
@@ -3369,12 +2638,13 @@ mod worker_role {
         }
         if let Some(image) = runner_image {
             tracing::info!(
-                event = "runner_mode_ready",
+                event = "runner_mode_configured",
                 image,
                 sandbox = runner_sandbox.as_str(),
                 egress = network == sentinel_worker::podman::Network::Egress,
                 "this worker starts one ephemeral GitHub Actions runner per leased job"
             );
+            executor.prepare_runner_image();
         }
         if microvm_egress {
             let missing = sentinel_worker::microvm::net::missing_prerequisites();
@@ -3412,17 +2682,11 @@ mod worker_role {
                         kernel: m.kernel.clone(),
                         agent: m.agent.clone(),
                         snapshots: m.snapshots,
-                        guard: sentinel_worker::microvm::net::Guard { link: Vec::new() },
+                        guard: sentinel_worker::microvm::net::Guard::default(),
                     }),
             ),
             None => (sentinel_worker::host::Preference::Auto, None),
         }
-    }
-
-    /// Whether the isolation the configuration asks for can run on this host.
-    pub(super) fn check_runtime(link: &WorkerLink) -> Result<(), Error> {
-        let (preference, setup) = runtime_request(Some(link));
-        runtime_selection(preference, setup.as_ref()).map(drop)
     }
 
     /// The runtime record `worker --check` prints: what this host and configuration would state.
@@ -3459,52 +2723,6 @@ mod worker_role {
             kvm_absent = absent.as_ref().map(|a| a.0.as_str())
         );
         Ok(selection)
-    }
-
-    /// Opens and starts the worker's registry pull-through cache. A cache that cannot start leaves the
-    /// worker pulling directly, which is what a worker without one does: a listener that cannot bind is a
-    /// diagnostic, never a reason to refuse every job.
-    fn start_registry_cache(
-        data_dir: &Path,
-        setting: &RegistryCacheSetting,
-    ) -> Option<sentinel_registry::PullThrough> {
-        const GIB: u64 = 1 << 30;
-        let budget = setting.budget_bytes.unwrap_or_else(|| {
-            let total = sentinel_worker::spool::filesystem_bytes(data_dir).unwrap_or(0);
-            (total / 10).clamp(GIB, 50 * GIB)
-        });
-        let registries: Vec<sentinel_registry::Registry> = setting
-            .registries
-            .iter()
-            .map(|host| sentinel_registry::Registry::canonical(host))
-            .collect();
-        let settings = sentinel_registry::Settings::new(
-            data_dir.join(sentinel_registry::ROOT_DIR),
-            budget,
-            registries,
-        );
-        match sentinel_registry::PullThrough::open(settings)
-            .and_then(|cache| cache.start().map(|addr| (cache, addr)))
-        {
-            Ok((cache, addr)) => {
-                tracing::info!(
-                    event = "registry_cache_ready",
-                    address = %addr,
-                    budget_bytes = cache.budget_bytes(),
-                    registries = ?setting.registries,
-                    "job image pulls are answered from local disk when the digest is held"
-                );
-                Some(cache)
-            }
-            Err(error) => {
-                tracing::warn!(
-                    event = "registry_cache_unavailable",
-                    error = %error,
-                    "pulls go straight to the registries for this process"
-                );
-                None
-            }
-        }
     }
 
     fn capacity(link: &WorkerLink) -> Capacity {
@@ -3647,50 +2865,58 @@ mod worker_role {
         }
     }
 
-    fn tailcat(
-        link: &WorkerLink,
-        data_dir: &Path,
-    ) -> Result<
-        (
-            SocketAddr,
-            sentinel_link::session::TransportStats,
-            Option<sentinel_link::tailcat::Forward>,
-        ),
-        Error,
-    > {
-        let mut stats = sentinel_link::session::TransportStats {
-            path: sentinel_link::session::Path::Direct,
-            ..sentinel_link::session::TransportStats::default()
-        };
-        let Some(config) = helper_config(
-            link.tailcat.as_ref(),
-            sentinel_link::tailcat::DEFAULT_LINK_PORT,
-        )?
-        else {
-            return Ok((link.controller, stats, None));
-        };
-        let address = tailcat_address(link)?;
-        let forward = sentinel_link::tailcat::start_forward(&config, data_dir, &address)
-            .map_err(|error| Error::runtime(format!("cannot start the tailcat helper: {error}")))?;
-        stats.helper_version = forward.telemetry().version;
-        stats.path = sentinel_link::session::Path::Unknown;
-        if let Ok(measured) = forward.probe() {
-            stats.path = measured.path;
-            stats.rtt_ns = measured
-                .rtt
-                .map(|rtt| rtt.as_nanos().min(u128::from(u64::MAX)) as u64);
+    /// What the service tells its manager. It is ready once it can run jobs; whether the controller answers is only
+    /// in the status line, or an outage of the controller would fail every worker that boots during it.
+    struct Status {
+        notifier: crate::notify::Notifier,
+        state: std::sync::Mutex<StatusState>,
+    }
+
+    struct StatusState {
+        /// Why no job could run now.
+        broken: Option<String>,
+        link: String,
+        announced: bool,
+    }
+
+    impl Status {
+        fn new(controller: &Endpoint) -> Status {
+            Status {
+                notifier: crate::notify::Notifier::from_env(),
+                state: std::sync::Mutex::new(StatusState {
+                    broken: Some("the container runtime has not been checked yet".into()),
+                    link: format!("connecting to {controller}"),
+                    announced: false,
+                }),
+            }
         }
-        tracing::info!(
-            event = "tailcat_forwarding",
-            nodekey_file = %sentinel_link::tailcat::nodekey_file(
-                data_dir,
-                sentinel_link::tailcat::Role::Worker
-            )
-            .display(),
-            path = ?stats.path
-        );
-        let local = SocketAddr::from(([127, 0, 0, 1], forward.local_addr().port()));
-        Ok((local, stats, Some(forward)))
+
+        fn runtime(&self, broken: Option<String>) {
+            self.update(|state| state.broken = broken);
+        }
+
+        fn link(&self, link: String) {
+            self.update(|state| state.link = link);
+        }
+
+        fn update(&self, change: impl FnOnce(&mut StatusState)) {
+            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            change(&mut state);
+            let mut message = String::new();
+            if state.broken.is_none() && !state.announced {
+                state.announced = true;
+                message.push_str("READY=1\n");
+            }
+            message.push_str("STATUS=");
+            match &state.broken {
+                Some(why) => {
+                    message.push_str("cannot run jobs: ");
+                    message.push_str(&why.replace('\n', " "));
+                }
+                None => message.push_str(&state.link),
+            }
+            self.notifier.send(&message);
+        }
     }
 
     /// Writes `worker.id` so that a reader sees all of it or none of it: staged beside it, flushed, renamed into
@@ -3752,32 +2978,13 @@ mod worker_role {
     pub(super) fn start(config: &Config, link: &WorkerLink) -> Result<Running, Error> {
         let identity = identity(&config.data_dir, "worker")?;
         let worker = worker_id(&config.data_dir)?;
-        let enrollment = match &link.enrollment_file {
-            Some(path) => match sentinel::bounded::text(path, 4 << 10) {
-                Ok(text) => Some(sentinel_auth::token::parse(text.trim()).ok_or_else(|| {
-                    Error::runtime("enrollment_file does not hold an enrollment secret")
-                })?),
-                Err(sentinel::bounded::ReadError::Io(error))
-                    if error.kind() == std::io::ErrorKind::NotFound =>
-                {
-                    None
-                }
-                Err(error) => {
-                    return Err(Error::runtime(format!(
-                        "cannot read enrollment_file: {error}"
-                    )));
-                }
-            },
-            None => None,
-        };
+        let status = Arc::new(Status::new(&link.controller));
+        let dialed = sentinel_link::address::Dialed::default();
         let capacity = capacity(link);
         let load = load_source();
         std::thread::sleep(LOAD_WINDOW);
         let profile = profile(link, &config.data_dir, load().unwrap_or(0));
-        let (controller, transport, forward) = tailcat(link, &config.data_dir)?;
-        let forward = forward.map(Arc::new);
         let mut capabilities = sentinel_protocol::negotiate::Capabilities::REQUIRED
-            .union(sentinel_protocol::negotiate::Capabilities::HANDOFF_ANSWER)
             .union(sentinel_protocol::negotiate::Capabilities::SECRET_DELIVERY);
         if sentinel_worker::cache_reflink(&config.data_dir) {
             capabilities = capabilities.union(sentinel_protocol::negotiate::Capabilities::REFLINK);
@@ -3790,14 +2997,9 @@ mod worker_role {
                 kernel: m.kernel.clone(),
                 agent: m.agent.clone(),
                 snapshots: m.snapshots,
-                // A guest granted egress never reaches the controller's link: the address the worker dials
-                // (the Tailcat helper's local forward, when there is one) and the configured one.
+                // A guest granted egress never reaches the controller's link.
                 guard: sentinel_worker::microvm::net::Guard {
-                    link: if controller == link.controller {
-                        vec![controller]
-                    } else {
-                        vec![controller, link.controller]
-                    },
+                    link: dialed.clone(),
                 },
             });
         let preference = match link.isolation {
@@ -3812,7 +3014,8 @@ mod worker_role {
             microvm: setup.filter(|_| selection.microvm).map(Arc::new),
         };
         let settings = sentinel_link::worker::Config {
-            controller,
+            controller: link.controller.clone(),
+            dialed: dialed.clone(),
             server: sentinel_auth::secret::Digest(link.fingerprint),
             also_pinned: link
                 .also_fingerprints
@@ -3820,7 +3023,6 @@ mod worker_role {
                 .map(|f| sentinel_auth::secret::Digest(*f))
                 .collect(),
             worker,
-            name: link.name.clone(),
             hello: sentinel_protocol::negotiate::Hello {
                 protocol_min: sentinel_protocol::negotiate::ProtocolVersion(1),
                 protocol_max: sentinel_protocol::negotiate::SUPPORTED_MAX,
@@ -3834,40 +3036,22 @@ mod worker_role {
             },
             capacity,
             profile,
-            transport,
             remote_cache: link.remote_cache,
         };
         tracing::info!(
             event = "link_configured",
-            controller = %controller,
+            controller = %link.controller,
             worker = %worker,
             cpu_millis = capacity.cpu_millis,
             memory_bytes = capacity.memory_bytes,
             labels = settings.profile.labels.len(),
-            disk_bytes = settings.profile.disk_bytes,
-            enrolling = enrollment.is_some(),
-            tailcat = forward.is_some()
+            disk_bytes = settings.profile.disk_bytes
         );
         let handle = Arc::new(sentinel_link::worker::Handle::new());
         handle.set_load_source(load);
-        if let Some(forward) = &forward {
-            let forward = Arc::clone(forward);
-            handle.set_transport_source(Arc::new(move || {
-                let measured = forward.telemetry();
-                sentinel_link::session::TransportStats {
-                    path: measured.path,
-                    rtt_ns: measured
-                        .ping_rtt
-                        .map(|rtt| rtt.as_nanos().min(u128::from(u64::MAX)) as u64),
-                    helper_version: measured.version,
-                    ..sentinel_link::session::TransportStats::default()
-                }
-            }));
-        }
         let grip = Arc::clone(&handle);
         let dispatch = tracing::dispatcher::get_default(Clone::clone);
         let span = tracing::Span::current();
-        let enrollment_file = link.enrollment_file.clone();
         let metrics = Arc::new(crate::worker_metrics::Metrics::default());
         let events = Arc::clone(&metrics);
         let network = match link.job_network {
@@ -3887,16 +3071,7 @@ mod worker_role {
                     .runner_image
                     .as_deref()
                     .and_then(sentinel_worker::runner::Image::parse),
-                // The same endpoints a guest granted egress may not reach: the address the worker
-                // dials (the Tailcat helper's local forward, when there is one) and the configured one.
-                guard: sentinel_worker::microvm::net::Guard {
-                    link: if controller == link.controller {
-                        vec![controller]
-                    } else {
-                        vec![controller, link.controller]
-                    },
-                },
-                actions: link.runner_actions,
+                guard: sentinel_worker::microvm::net::Guard { link: dialed },
                 sandbox: if link.runner_microvm {
                     sentinel_worker::runner::Sandbox::Microvm
                 } else {
@@ -3905,7 +3080,7 @@ mod worker_role {
             },
             runtime,
             Arc::clone(&metrics),
-            link.registry_cache.clone(),
+            Arc::clone(&status),
         )?;
         if let Some(listen) = link.metrics_listen {
             let bound = crate::worker_metrics::serve(
@@ -3919,7 +3094,7 @@ mod worker_role {
             })?;
             tracing::info!(event = "metrics_listening", address = %bound);
         }
-        let tunnel = forward.clone();
+        let peer = link.controller.to_string();
         let thread = std::thread::Builder::new()
             .name("sentinel-worker-link".into())
             .spawn(move || {
@@ -3928,36 +3103,20 @@ mod worker_role {
                         let outcome = sentinel_link::worker::run(
                             settings,
                             identity,
-                            enrollment,
                             &executor,
                             &grip,
                             &|event| match event {
-                                sentinel_link::worker::Event::Connected { worker, enrolled } => {
+                                sentinel_link::worker::Event::Connected { worker } => {
                                     events.connected.store(true, std::sync::atomic::Ordering::Relaxed);
                                     events.connects.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                    if enrolled && let Some(path) = &enrollment_file {
-                                        let _ = fs::remove_file(path);
-                                    }
-                                    tracing::info!(event = "link_connected", worker = %worker, enrolled);
+                                    status.link(format!("{} to {peer}", super::CONNECTED));
+                                    tracing::info!(event = "link_connected", worker = %worker);
                                 }
                                 sentinel_link::worker::Event::Disconnected(error) => {
                                     events.connected.store(false, std::sync::atomic::Ordering::Relaxed);
                                     events.disconnects.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    status.link(format!("retrying {peer}: {error}"));
                                     tracing::warn!(event = "link_lost", error = %error);
-                                    if let Some(forward) = &tunnel
-                                        && matches!(error, sentinel_link::Error::Closed)
-                                    {
-                                        forward.session_closed();
-                                        tracing::info!(
-                                            event = "tailcat_replaced",
-                                            "the controller handed the session off; replacing the helper"
-                                        );
-                                    } else if let Some(forward) = &tunnel && forward.session_lost() {
-                                        tracing::warn!(
-                                            event = "tailcat_replaced",
-                                            "the control session over the forward was lost; replacing the helper"
-                                        );
-                                    }
                                 }
                                 sentinel_link::worker::Event::Backoff(wait) => {
                                     tracing::info!(event = "link_backoff", wait_ms = wait.as_millis() as u64);
@@ -3965,7 +3124,7 @@ mod worker_role {
                             },
                         );
                         if let Err(error) = &outcome {
-                            tracing::error!(event = "link_failed", error = %error, "the worker will not retry an unchanged hello; fix the configuration and restart");
+                            tracing::error!(event = "link_failed", error = %error, "the controller will not take this worker, however often it asks");
                         }
                         outcome
                     })
@@ -3975,7 +3134,6 @@ mod worker_role {
         Ok(Running::Worker {
             handle,
             thread,
-            tailcat: forward,
             metrics,
         })
     }
@@ -4059,7 +3217,6 @@ fn initialize_and_wait(
                 api_listen,
                 public_url,
                 trusted_proxies,
-                tailcat,
                 remote_cache,
                 remote_cache_budget,
                 priority_placement,
@@ -4069,7 +3226,6 @@ fn initialize_and_wait(
                 *api_listen,
                 public_url.clone(),
                 trusted_proxies.as_deref(),
-                tailcat.as_ref(),
                 (*remote_cache, *remote_cache_budget, *priority_placement),
             ),
             #[cfg(feature = "worker")]
@@ -4142,8 +3298,6 @@ fn stop(running: Running) -> Result<(), Error> {
             schedules,
             github_lanes,
             mail,
-            tailcat,
-            replicator,
             backups,
         } => {
             api.shutdown();
@@ -4151,12 +3305,6 @@ fn stop(running: Running) -> Result<(), Error> {
             if let Some((scheduler, thread)) = backups {
                 scheduler.stop();
                 let _ = thread.join();
-            }
-            if let Some(replicator) = replicator {
-                replicator.shutdown();
-            }
-            if let Some(tailcat) = tailcat {
-                tailcat.shutdown();
             }
             drop(
                 github_lanes
@@ -4186,7 +3334,6 @@ fn stop(running: Running) -> Result<(), Error> {
         Running::Worker {
             handle,
             thread,
-            tailcat,
             metrics,
         } => {
             // Stop attempts while the session is up: their containers must be removed before the controller reallocates capacity.
@@ -4195,16 +3342,13 @@ fn stop(running: Running) -> Result<(), Error> {
             }
             handle.stop();
             let link = thread.join();
-            if let Some(forward) = tailcat {
-                forward.shutdown();
-            }
             tracing::info!(event = "link_stopped", joined = link.is_ok());
             match link {
-                // The configuration error's exit status: a service manager does not start the worker again to be
-                // refused again.
-                Ok(Err(error @ sentinel_link::Error::Rejected(_))) => {
-                    Err(Error::config(error.to_string()))
-                }
+                // A status of its own, so that a service manager does not start the worker to be refused again.
+                Ok(Err(error @ sentinel_link::Error::Rejected(_))) => Err(Error {
+                    code: 3,
+                    ..Error::runtime(error.to_string())
+                }),
                 Ok(Err(error)) => Err(Error::runtime(format!("the worker link failed: {error}"))),
                 Ok(Ok(())) | Err(_) => Ok(()),
             }
@@ -4250,217 +3394,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_revoked_worker_loses_every_tailcat_key_and_an_unenrolled_one_keeps_it() {
-        use sentinel_auth::secret::Secret;
-        use sentinel_core::{PoolId, UnixMillis, WorkerId};
-        use sentinel_link::tailcat::{Admission, NodeKey};
-        use sentinel_protocol::negotiate::{Arch, Capabilities, Negotiated, ProtocolVersion};
-        use sentinel_store::{auth::Authority, tenancy, workers};
-
-        let dir = tempfile::tempdir().unwrap();
-        let store = sentinel_store::Store::open(
-            dir.path().join("metadata.sqlite"),
-            sentinel_store::Durability::Normal,
-        )
-        .unwrap();
-        let now = UnixMillis(1_000);
-        let (pool, enrolled, pending) = (PoolId::new(), WorkerId::new(), WorkerId::new());
-        store
-            .writer()
-            .write(move |tx| {
-                tenancy::create_pool(
-                    tx,
-                    Authority::HostLocal,
-                    pool,
-                    "builders",
-                    tenancy::PoolKind::Shared,
-                    now,
-                )?;
-                let issued =
-                    workers::issue_enrollment(tx, Authority::HostLocal, pool, 60_000, now)?;
-                let mut text = String::new();
-                issued.secret.expose(&mut text);
-                workers::enroll(
-                    tx,
-                    &Secret::parse(&text).unwrap(),
-                    workers::Presentation {
-                        worker: enrolled,
-                        fingerprint: Secret::generate().digest(),
-                        name: "w",
-                        negotiated: Negotiated {
-                            protocol: ProtocolVersion(7),
-                            capabilities: Capabilities::REQUIRED,
-                            arch: Arch::X86_64,
-                        },
-                    },
-                    now,
-                )
-                .map(|_| ())
-            })
-            .unwrap();
-        let key =
-            |digit: char| NodeKey::parse(&format!("nodekey:{}", digit.to_string().repeat(64)));
-        let listed = [
-            Admission {
-                key: key('a').unwrap(),
-                worker: enrolled,
-            },
-            Admission {
-                key: key('b').unwrap(),
-                worker: pending,
-            },
-            Admission {
-                key: key('c').unwrap(),
-                worker: enrolled,
-            },
-        ];
-        assert_eq!(
-            admitted_keys(&store, &listed).unwrap().keys,
-            vec![key('a').unwrap(), key('b').unwrap(), key('c').unwrap()]
+    fn worker_settings_name_a_place_to_dial_and_absolute_paths() {
+        let check = |text: &str| toml::from_str::<WorkersFile>(text).unwrap().check();
+        assert!(check("").is_ok());
+        assert!(
+            check("address = 'ci.example.com:7443'\nreleases = '/srv/workers'\nmirror = 'https://m.example.com'")
+                .is_ok()
         );
-        store
-            .writer()
-            .write(move |tx| workers::revoke(tx, Authority::HostLocal, enrolled, UnixMillis(2_000)))
-            .unwrap();
-        let admitted = admitted_keys(&store, &listed).unwrap();
-        assert_eq!(
-            admitted.keys,
-            vec![key('b').unwrap()],
-            "revoking the worker withdraws its tunnel keys, the rotated one too"
-        );
-        assert_eq!(
-            admitted.revoked,
-            vec![enrolled],
-            "the revoked worker is reported once for its two lines, the unknown one never"
-        );
-
-        // The same pass prunes exactly the revoked worker's lines and nothing else.
-        let dir = tempfile::tempdir().unwrap();
-        for line in &listed {
-            sentinel_link::tailcat::admit(dir.path(), line).unwrap();
+        for bad in [
+            "address = 'ci.example.com'",
+            "releases = 'workers'",
+            "mirror = 'http://m.example.com'",
+        ] {
+            assert!(check(bad).is_err(), "{bad}");
         }
-        assert_eq!(prune_revoked(dir.path(), &admitted.revoked), vec![enrolled]);
-        assert_eq!(
-            sentinel_link::tailcat::allow_list(dir.path()).unwrap(),
-            vec![listed[1].clone()]
-        );
-        let allow = dir.path().join(sentinel_link::tailcat::ALLOW_LIST_FILE);
-        let before = std::fs::read(&allow).unwrap();
-        assert!(prune_revoked(dir.path(), &[]).is_empty());
-        assert_eq!(std::fs::read(&allow).unwrap(), before, "nothing to prune");
-    }
-
-    #[test]
-    fn an_authorized_enrollment_key_is_admitted_until_the_worker_is_uninstalled() {
-        use sentinel_auth::secret::Secret;
-        use sentinel_core::{PoolId, UnixMillis, WorkerId};
-        use sentinel_link::tailcat::{Admission, NodeKey};
-        use sentinel_protocol::negotiate::{Arch, Capabilities, Negotiated, ProtocolVersion};
-        use sentinel_store::{auth::Authority, tenancy, workers};
-
-        let dir = tempfile::tempdir().unwrap();
-        let store = sentinel_store::Store::open(
-            dir.path().join("metadata.sqlite"),
-            sentinel_store::Durability::Normal,
-        )
-        .unwrap();
-        let (pool, worker) = (PoolId::new(), WorkerId::new());
-        let hex = "d".repeat(64);
-        let node_key = NodeKey::parse(&format!("nodekey:{hex}")).unwrap();
-        let raw = [0xdd_u8; 32];
-        let issued = store
-            .writer()
-            .write(move |tx| {
-                tenancy::create_pool(
-                    tx,
-                    Authority::HostLocal,
-                    pool,
-                    "builders",
-                    tenancy::PoolKind::Shared,
-                    UnixMillis(1_000),
-                )?;
-                let issued = workers::issue_enrollment_with(
-                    tx,
-                    Authority::HostLocal,
-                    workers::EnrollmentTerms {
-                        pool,
-                        lifetime_ms: 60_000,
-                        policy: workers::HostPolicy::default(),
-                        tailcat: true,
-                    },
-                    UnixMillis(1_000),
-                )?;
-                workers::authorize_node_key(
-                    tx,
-                    Authority::HostLocal,
-                    issued.id,
-                    worker,
-                    raw,
-                    UnixMillis(1_100),
-                )?;
-                Ok(issued)
-            })
-            .unwrap();
-
-        // Before the worker has connected, its authorized key is all the helper has to go on.
-        let at = |ms| admitted_keys_at(&store, &[], UnixMillis(ms)).unwrap().keys;
-        assert_eq!(at(2_000), vec![node_key.clone()]);
-        assert!(at(61_001).is_empty(), "an expired enrollment admits no one");
-
-        let mut text = String::new();
-        issued.secret.expose(&mut text);
-        let secret = Secret::parse(&text).unwrap();
-        store
-            .writer()
-            .write(move |tx| {
-                workers::redeem_authorized(
-                    tx,
-                    &secret,
-                    workers::Presentation {
-                        worker,
-                        fingerprint: Secret::generate().digest(),
-                        name: "w",
-                        negotiated: Negotiated {
-                            protocol: ProtocolVersion(7),
-                            capabilities: Capabilities::REQUIRED,
-                            arch: Arch::X86_64,
-                        },
-                    },
-                    UnixMillis(3_000),
-                )
-                .map(|_| ())
-            })
-            .unwrap();
-        // Spent: the key is now the worker's own, and it stays admitted past the enrollment's expiry.
-        assert_eq!(at(2_000_000), vec![node_key.clone()]);
-        // A hand-listed line for the same worker adds nothing.
-        let listed = [Admission {
-            key: node_key.clone(),
-            worker,
-        }];
-        assert_eq!(
-            admitted_keys_at(&store, &listed, UnixMillis(3_500))
-                .unwrap()
-                .keys,
-            vec![node_key.clone()]
-        );
-
-        // The uninstall settles, the key leaves the helper's list and the file loses its line.
-        let allow = dir.path().join(sentinel_link::tailcat::ALLOW_LIST_FILE);
-        sentinel_link::tailcat::admit(dir.path(), &listed[0]).unwrap();
-        store
-            .writer()
-            .write(move |tx| {
-                workers::request_uninstall(tx, Authority::HostLocal, worker, UnixMillis(4_000))?;
-                workers::settle_uninstalls(tx, UnixMillis(4_100)).map(|_| ())
-            })
-            .unwrap();
-        let admitted = admitted_keys_at(&store, &listed, UnixMillis(4_200)).unwrap();
-        assert!(admitted.keys.is_empty());
-        assert_eq!(admitted.revoked, vec![worker]);
-        assert_eq!(prune_revoked(dir.path(), &admitted.revoked), vec![worker]);
-        assert_eq!(std::fs::read_to_string(&allow).unwrap(), "");
-        assert!(prune_revoked(dir.path(), &[]).is_empty());
+        assert!(toml::from_str::<WorkersFile>("extra = 1").is_err());
     }
 
     fn marks_ok(storage: &Storage, total: u64) -> sentinel_store::space::Watermarks {
@@ -4551,99 +3499,6 @@ mod tests {
         assert!(toml::from_str::<BackupFile>("dir = '/x'\nextra = 1").is_err());
     }
 
-    #[test]
-    fn worker_bootstrap_settings_need_a_dialable_controller_and_the_controllers_own_tailcat() {
-        let parse = |text: &str| toml::from_str::<WorkerBootstrapFile>(text).unwrap();
-        let tailcat_on = TailcatFile {
-            enabled: Some(true),
-            ..TailcatFile::default()
-        };
-        let base = "controller = '10.0.0.5:7443'\nrelease_url = 'https://r.example.test/0.1.0'\nrelease_sums = '/etc/sentinel/SHA256SUMS'\n";
-        assert!(parse(base).check(None).is_ok());
-        let with_helper =
-            format!("{base}[tailcat]\nx86_64_url = 'https://r.example.test/tailcat'\n");
-        assert!(parse(&with_helper).check(Some(&tailcat_on)).is_ok());
-        // A script that hands out the controller's Tailcat address needs the controller to serve one.
-        assert!(parse(&with_helper).check(None).is_err());
-        assert!(
-            parse(&with_helper)
-                .check(Some(&TailcatFile::default()))
-                .is_err()
-        );
-        for bad in [
-            "controller = 'ci.example.test:7443'\nrelease_url = 'https://r.example.test'\nrelease_sums = '/s'\n",
-            "controller = '10.0.0.5:7443'\nrelease_url = 'https://r.example.test'\nrelease_sums = 'SHA256SUMS'\n",
-        ] {
-            assert!(parse(bad).check(None).is_err(), "{bad}");
-        }
-        // Either architecture's digest defaults to the pinned build; a digest needs its URL.
-        let arm_without_digest =
-            format!("{base}[tailcat]\naarch64_url = 'https://r.example.test/tailcat-arm'\n");
-        assert!(parse(&arm_without_digest).check(Some(&tailcat_on)).is_ok());
-        let digest = "0".repeat(64);
-        let arm_digest_only = format!("{with_helper}aarch64_sha256 = '{digest}'\n");
-        assert!(parse(&arm_digest_only).check(Some(&tailcat_on)).is_err());
-        let x86_digest_only = format!("{arm_without_digest}x86_64_sha256 = '{digest}'\n");
-        assert!(parse(&x86_digest_only).check(Some(&tailcat_on)).is_err());
-        let empty_helper = format!("{base}[tailcat]\nversion = '0.6.0'\n");
-        assert!(parse(&empty_helper).check(Some(&tailcat_on)).is_err());
-        assert!(
-            toml::from_str::<WorkerBootstrapFile>(&format!("{base}extra = 1")).is_err(),
-            "unknown keys are refused"
-        );
-    }
-
-    #[test]
-    fn s3_settings_are_validated_before_anything_starts() {
-        let parse = |text: &str| toml::from_str::<S3File>(text);
-        let base = "endpoint = 'https://s3.example.com'
-region = 'eu-1'
-bucket = 'ci'
-credentials_file = '/etc/sentinel/s3'
-";
-        assert!(parse(base).unwrap().check().is_ok());
-        for bad in [
-            "part_bytes = 1048576
-",
-            "part_bytes = 1073741824
-",
-            "backlog_bytes = 0
-",
-        ] {
-            assert!(
-                parse(&format!("{base}{bad}")).unwrap().check().is_err(),
-                "{bad}"
-            );
-        }
-        let relative = base.replace("/etc/sentinel/s3", "s3.credentials");
-        assert!(parse(&relative).unwrap().check().is_err());
-        assert!(
-            parse(&format!(
-                "{base}ca_file = 'ca.pem'
-"
-            ))
-            .unwrap()
-            .check()
-            .is_err()
-        );
-        assert!(
-            parse(&format!(
-                "{base}unknown = 1
-"
-            ))
-            .is_err(),
-            "unknown keys refused"
-        );
-        assert!(
-            parse(
-                "endpoint = 'https://x'
-"
-            )
-            .is_err(),
-            "credentials are required"
-        );
-    }
-
     fn load_config(role: &str, text: &str) -> Result<Config, Error> {
         let dir = tempfile::tempdir().unwrap();
         let config = dir.path().join("sentinel.toml");
@@ -4692,65 +3547,6 @@ credentials_file = '/etc/sentinel/s3'
 
     #[cfg(feature = "worker")]
     #[test]
-    fn the_registry_cache_is_worker_only_defaults_to_docker_hub_and_is_bounded() {
-        let worker = |text: &str| {
-            let fingerprint = "ab".repeat(32);
-            load_config(
-                "worker",
-                &format!(
-                    "controller = '10.0.0.5:7443'\ncontroller_fingerprint = '{fingerprint}'\n{text}"
-                ),
-            )
-        };
-        let refused = load_config("server", "[registry_cache]\n")
-            .err()
-            .expect("the controller runs no cache for a worker's pulls");
-        assert!(
-            refused.message.contains("registry_cache"),
-            "{}",
-            refused.message
-        );
-
-        let low = worker(&format!(
-            "[registry_cache]\nbudget_bytes = {}\n",
-            sentinel_registry::MIN_BUDGET_BYTES - 1
-        ))
-        .err()
-        .expect("below the floor");
-        assert!(low.message.contains("registry_cache"), "{}", low.message);
-
-        let setting = |text: &str| match worker(text).ok().expect(text).role {
-            Role::Worker(Some(link)) => link.registry_cache,
-            _ => panic!("a worker role"),
-        };
-        assert_eq!(setting(""), None, "no table, no cache");
-        assert_eq!(
-            setting("[registry_cache]\n"),
-            Some(RegistryCacheSetting {
-                budget_bytes: None,
-                registries: vec!["docker.io".to_owned()],
-            })
-        );
-        assert_eq!(
-            setting(
-                "[registry_cache]\nbudget_bytes = 1073741824\nregistries = [\"ghcr.io\", \"quay.io\"]\n"
-            ),
-            Some(RegistryCacheSetting {
-                budget_bytes: Some(1 << 30),
-                registries: vec!["ghcr.io".to_owned(), "quay.io".to_owned()],
-            })
-        );
-        for bad in [
-            "[registry_cache]\nregistries = []\n",
-            "[registry_cache]\nregistries = [\"ghcr.io:http\"]\n",
-            "[registry_cache]\nregistries = [\"Docker.io\"]\n",
-        ] {
-            assert!(worker(bad).is_err(), "{bad}");
-        }
-    }
-
-    #[cfg(feature = "worker")]
-    #[test]
     fn a_workers_cache_mirror_and_image_budgets_share_that_floor() {
         let at = |key: &str, bytes: u64| {
             let fingerprint = "ab".repeat(32);
@@ -4779,7 +3575,6 @@ credentials_file = '/etc/sentinel/s3'
         let running = |link: fn() -> sentinel_link::Result<()>| Running::Worker {
             handle: Arc::new(sentinel_link::worker::Handle::new()),
             thread: std::thread::spawn(link),
-            tailcat: None,
             metrics: Arc::new(crate::worker_metrics::Metrics::default()),
         };
         let (_signal, signals) = mpsc::sync_channel(1);
@@ -4795,7 +3590,7 @@ credentials_file = '/etc/sentinel/s3'
         });
         assert_eq!(supervise(&signals, &refused).ok(), Some(Some("link")));
         let error = stop(refused).expect_err("a refusal is an error");
-        assert_eq!(error.code, 2);
+        assert_eq!(error.code, 3);
         assert!(error.message.contains("Revoked"), "{}", error.message);
     }
 

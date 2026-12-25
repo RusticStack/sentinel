@@ -216,13 +216,10 @@ pub fn push_worker_line(out: &mut String, worker: &Value) {
         str_of("arch")
     );
     let _ = match worker["transport"].as_object() {
-        Some(t) => {
-            let path = t.get("path").and_then(Value::as_str).unwrap_or("unknown");
-            match t.get("rtt_ns").and_then(Value::as_u64) {
-                Some(ns) => writeln!(out, "{path} {:.1}ms", ns as f64 / 1_000_000.0),
-                None => writeln!(out, "{path} rtt=-"),
-            }
-        }
+        Some(t) => match t.get("rtt_ns").and_then(Value::as_u64) {
+            Some(ns) => writeln!(out, "rtt={:.1}ms", ns as f64 / 1_000_000.0),
+            None => writeln!(out, "rtt=-"),
+        },
         None => writeln!(out, "transport=-"),
     };
 }
@@ -378,98 +375,19 @@ fn agent() -> ureq::Agent {
     )
 }
 
-/// Bounded per wait, not as a whole: the body phase covers the whole body, so the bound lives on the transport.
+/// Bounded per wait, not as a whole: a large artifact may take as long as it keeps moving.
 fn transfer_agent() -> ureq::Agent {
-    use ureq::unversioned::{
-        resolver::DefaultResolver,
-        transport::{Connector, DefaultConnector},
-    };
-    let idle = test_timeout(TRANSFER_IDLE);
-    let config = ureq::Agent::config_builder()
-        .http_status_as_error(false)
-        .max_redirects(0)
-        .timeout_connect(Some(idle))
-        .timeout_recv_response(Some(idle))
-        .build();
-    ureq::Agent::with_parts(
-        config,
-        DefaultConnector::default().chain(idle::Idle(idle)),
-        DefaultResolver::default(),
+    let idle = Some(test_timeout(TRANSFER_IDLE));
+    ureq::Agent::new_with_config(
+        ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .max_redirects(0)
+            .timeout_connect(idle)
+            .timeout_recv_response(idle)
+            .timeout_per_read(idle)
+            .timeout_per_write(idle)
+            .build(),
     )
-}
-
-mod idle {
-    use std::time::Duration;
-
-    use ureq::{
-        Timeout,
-        unversioned::transport::{Buffers, ConnectionDetails, Connector, NextTimeout, Transport},
-    };
-
-    #[derive(Debug)]
-    pub(super) struct Idle(pub(super) Duration);
-
-    impl Connector<Box<dyn Transport>> for Idle {
-        type Out = Bounded;
-
-        fn connect(
-            &self,
-            _: &ConnectionDetails,
-            chained: Option<Box<dyn Transport>>,
-        ) -> Result<Option<Bounded>, ureq::Error> {
-            Ok(chained.map(|inner| Bounded {
-                inner,
-                idle: self.0,
-            }))
-        }
-    }
-
-    #[derive(Debug)]
-    pub(super) struct Bounded {
-        inner: Box<dyn Transport>,
-        idle: Duration,
-    }
-
-    impl Bounded {
-        fn bound(&self, timeout: NextTimeout, stalled: Timeout) -> NextTimeout {
-            if *timeout.after > self.idle {
-                NextTimeout {
-                    after: self.idle.into(),
-                    reason: stalled,
-                }
-            } else {
-                timeout
-            }
-        }
-    }
-
-    impl Transport for Bounded {
-        fn buffers(&mut self) -> &mut dyn Buffers {
-            self.inner.buffers()
-        }
-
-        fn transmit_output(
-            &mut self,
-            amount: usize,
-            timeout: NextTimeout,
-        ) -> Result<(), ureq::Error> {
-            let timeout = self.bound(timeout, Timeout::SendBody);
-            self.inner.transmit_output(amount, timeout)
-        }
-
-        fn await_input(&mut self, timeout: NextTimeout) -> Result<bool, ureq::Error> {
-            let timeout = self.bound(timeout, Timeout::RecvBody);
-            self.inner.await_input(timeout)
-        }
-
-        fn is_open(&mut self) -> bool {
-            self.inner.is_open()
-        }
-
-        fn is_tls(&self) -> bool {
-            self.inner.is_tls()
-        }
-    }
 }
 
 fn static_credential(text: &str) -> Result<String, Error> {

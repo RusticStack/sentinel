@@ -138,9 +138,14 @@ const COUNT_SQL: &str = "SELECT COUNT(*) FROM test_outcomes WHERE tenant_id = ?1
 
 /// Eviction and expiry name the row by its own key: the table is `WITHOUT ROWID`, so there is no rowid to
 /// delete by and the primary key is what the table holds.
-const EVICT_SQL: &str = "DELETE FROM test_outcomes WHERE (attempt_id, identity) IN (
-    SELECT t.attempt_id, t.identity FROM test_outcomes t
-    WHERE t.tenant_id = ?1 AND t.repo_id = ?2 ORDER BY t.at_ms, t.attempt_id LIMIT ?3)";
+pub(crate) const EVICT_SQL: &str = "WITH due AS MATERIALIZED (
+        SELECT attempt_id, identity FROM test_outcomes
+        WHERE tenant_id = ?1 AND repo_id = ?2 ORDER BY at_ms, attempt_id LIMIT ?3)
+    DELETE FROM test_outcomes WHERE (attempt_id, identity) IN (SELECT * FROM due)";
+
+pub(crate) const EXPIRE_SQL: &str = "WITH due AS MATERIALIZED (
+        SELECT attempt_id, identity FROM test_outcomes WHERE at_ms < ?1 LIMIT ?2)
+    DELETE FROM test_outcomes WHERE (attempt_id, identity) IN (SELECT * FROM due)";
 
 const INSERT_SQL: &str = "INSERT INTO test_outcomes(
         tenant_id, repo_id, attempt_id, sha, identity, suite, name, status, at_ms)
@@ -197,10 +202,7 @@ pub fn ingest(
 /// Drop rows older than `before_ms`, in batches so one pass never holds the writer for a whole window.
 pub fn expire(conn: &Connection, before_ms: i64, batch: u32) -> Result<usize> {
     let removed = conn
-        .prepare_cached(
-            "DELETE FROM test_outcomes WHERE (attempt_id, identity) IN (
-                 SELECT attempt_id, identity FROM test_outcomes WHERE at_ms < ?1 LIMIT ?2)",
-        )?
+        .prepare_cached(EXPIRE_SQL)?
         .execute(params![before_ms, i64::from(batch.clamp(1, 10_000))])?;
     let queued = conn
         .prepare_cached(

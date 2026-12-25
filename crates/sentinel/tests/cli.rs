@@ -274,12 +274,9 @@ mod linux {
             "[mail]",
         );
         refused(
-            &format!(
-                "[worker_bootstrap]\ncontroller = '203.0.113.5:7443'\nrelease_url = 'https://releases.example.com/1'\nrelease_sums = '{}'\n",
-                absent.display()
-            ),
+            "[workers]\naddress = 'ci.example.com'\n",
             None,
-            "release_sums",
+            "[workers] address",
         );
         for (name, expected) in [
             ("master.key", "master.key"),
@@ -410,7 +407,7 @@ placement_order = '{order}'",
     }
 
     #[test]
-    fn runner_mode_config_needs_a_pinned_image_an_endpoint_and_the_network() {
+    fn runner_mode_config_needs_a_pinned_image_and_the_network() {
         let temp = tempdir().unwrap();
         let file = temp.path().join("config.toml");
         let data = temp.path().join("data");
@@ -456,17 +453,12 @@ placement_order = '{order}'",
                 );
             }
             let (code, stderr) = check(&format!(
-                "job_network = 'egress'\n[runner]\nimage = '{pinned}'\nactions_address = 'not-an-address'"
-            ));
-            assert_eq!(code, Some(2));
-            assert!(stderr.contains("must be an IPv4 address"), "{stderr}");
-            let (code, stderr) = check(&format!(
-                "job_network = 'egress'\n[runner]\nimage = '{pinned}'\nactions_address = '10.0.2.2'"
+                "job_network = 'egress'\n[runner]\nimage = '{pinned}'"
             ));
             assert_eq!(code, Some(0), "{stderr}");
             // A runner's sandbox is one of two words, and a guest needs the kernel and agent it boots.
             let (code, stderr) = check(&format!(
-                "job_network = 'egress'\n[runner]\nimage = '{pinned}'\nactions_address = '10.0.2.2'\nsandbox = 'firecracker'"
+                "job_network = 'egress'\n[runner]\nimage = '{pinned}'\nsandbox = 'firecracker'"
             ));
             assert_eq!(code, Some(2));
             assert!(
@@ -474,12 +466,12 @@ placement_order = '{order}'",
                 "{stderr}"
             );
             let (code, stderr) = check(&format!(
-                "job_network = 'egress'\n[runner]\nimage = '{pinned}'\nactions_address = '10.0.2.2'\nsandbox = 'microvm'"
+                "job_network = 'egress'\n[runner]\nimage = '{pinned}'\nsandbox = 'microvm'"
             ));
             assert_eq!(code, Some(2));
             assert!(stderr.contains("needs the [microvm] section"), "{stderr}");
             let (code, stderr) = check(&format!(
-                "job_network = 'egress'\n[runner]\nimage = '{pinned}'\nactions_address = '10.0.2.2'\nsandbox = 'container'"
+                "job_network = 'egress'\n[runner]\nimage = '{pinned}'\nsandbox = 'container'"
             ));
             assert_eq!(code, Some(0), "{stderr}");
         }
@@ -908,6 +900,51 @@ placement_order = '{order}'",
         }
     }
 
+    /// A server configuration under which machines can enroll over loopback.
+    fn enrolling_server(root: &std::path::Path) -> String {
+        let workers = root.join("workers");
+        fs::create_dir_all(&workers).unwrap();
+        let name = sentinel_api::archive_name("x86_64");
+        fs::write(workers.join(&name), "archive").unwrap();
+        fs::write(
+            workers.join("SHA256SUMS"),
+            format!("{}  {name}\n", "a".repeat(64)),
+        )
+        .unwrap();
+        format!(
+            "listen = '127.0.0.1:0'\napi_listen = '127.0.0.1:0'\npublic_url = 'http://127.0.0.1:7080'\n[workers]\nreleases = '{}'\n",
+            workers.display()
+        )
+    }
+
+    fn enroll(
+        url: &str,
+        secret: &str,
+        config: &std::path::Path,
+        data: &std::path::Path,
+        name: &str,
+    ) {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_sentinel"))
+            .args(["worker", "enroll", "--controller-url", url, "--name", name])
+            .arg("--config")
+            .arg(config)
+            .arg("--data-dir")
+            .arg(data)
+            .stdin(Stdio::piped())
+            .stderr(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        std::io::Write::write_all(child.stdin.as_mut().unwrap(), secret.as_bytes()).unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(!String::from_utf8_lossy(&output.stdout).contains(secret.trim()));
+    }
+
     #[test]
     fn a_worker_process_enrolls_with_a_running_server_process() {
         if !(cfg!(feature = "server") && cfg!(feature = "worker")) {
@@ -944,8 +981,6 @@ placement_order = '{order}'",
         admin(&["tenant", "create", "--slug", "acme"]);
         admin(&["pool", "create", "--name", "builders", "--tenant", "acme"]);
         let secret = admin(&["worker", "enroll", "--pool", "builders"]);
-        let enrollment = temp.path().join("enrollment");
-        fs::write(&enrollment, &secret).unwrap();
         // Issued before the server takes ownership of the database.
         let token_file = temp.path().join("token");
         let issued = Command::new(env!("CARGO_BIN_EXE_sentinel"))
@@ -975,11 +1010,7 @@ placement_order = '{order}'",
         fs::write(&token_file, "not-a-token\n").unwrap();
 
         let server_config = temp.path().join("server.toml");
-        fs::write(
-            &server_config,
-            "listen = '127.0.0.1:0'\napi_listen = '127.0.0.1:0'",
-        )
-        .unwrap();
+        fs::write(&server_config, enrolling_server(temp.path())).unwrap();
         let mut server = Logged::spawn(&[
             "server",
             "--config",
@@ -1007,14 +1038,13 @@ placement_order = '{order}'",
         assert!(String::from_utf8_lossy(&second.stderr).contains("one controller"));
 
         let worker_config = temp.path().join("worker.toml");
-        fs::write(
-            &worker_config,
-            format!(
-                "controller = '{addr}'\ncontroller_fingerprint = '{fingerprint}'\nworker_name = 'builder-1'\nenrollment_file = '{}'\ncpu_millis = 2000\nmemory_bytes = 1073741824\n",
-                enrollment.display()
-            ),
-        )
-        .unwrap();
+        enroll(&api_url, &secret, &worker_config, &worker_dir, "builder-1");
+        let written = fs::read_to_string(&worker_config).unwrap();
+        assert!(
+            written.contains(&addr) && written.contains(&fingerprint),
+            "{written}"
+        );
+        assert!(!written.contains(secret.trim()));
         let check = invoke(&[
             "worker",
             "--config",
@@ -1033,8 +1063,6 @@ placement_order = '{order}'",
             worker_dir.to_str().unwrap(),
         ]);
         let connected = worker.event("link_connected");
-        assert_eq!(connected["fields"]["enrolled"], true);
-        assert!(!enrollment.exists());
         assert!(worker_dir.join("worker.key").exists());
         let id = fs::read_to_string(worker_dir.join("worker.id")).unwrap();
         assert!(id.starts_with("wrk_"));
@@ -1529,15 +1557,9 @@ placement_order = '{order}'",
             old,
         ]);
         let secret = admin(&["worker", "enroll", "--pool", "builders", "--data-dir", old]);
-        let enrollment = temp.path().join("enrollment");
-        fs::write(&enrollment, &secret).unwrap();
 
         let config = temp.path().join("server.toml");
-        fs::write(
-            &config,
-            "listen = '127.0.0.1:0'\napi_listen = '127.0.0.1:0'",
-        )
-        .unwrap();
+        fs::write(&config, enrolling_server(temp.path())).unwrap();
         let mut server = Logged::spawn(&[
             "server",
             "--config",
@@ -1551,15 +1573,18 @@ placement_order = '{order}'",
             .as_str()
             .unwrap()
             .to_owned();
+        let api = server.event("api_listening")["fields"]["addr"]
+            .as_str()
+            .unwrap()
+            .to_owned();
         let worker_config = temp.path().join("worker.toml");
-        fs::write(
+        enroll(
+            &format!("http://{api}"),
+            &secret,
             &worker_config,
-            format!(
-                "controller = '{addr}'\ncontroller_fingerprint = '{fingerprint}'\nworker_name = 'survivor'\nenrollment_file = '{}'\ncpu_millis = 1000\nmemory_bytes = 1073741824\n",
-                enrollment.display()
-            ),
-        )
-        .unwrap();
+            &worker_dir,
+            "survivor",
+        );
         let mut worker = Logged::spawn(&[
             "worker",
             "--config",
@@ -1567,7 +1592,7 @@ placement_order = '{order}'",
             "--data-dir",
             worker_dir.to_str().unwrap(),
         ]);
-        assert_eq!(worker.event("link_connected")["fields"]["enrolled"], true);
+        worker.event("link_connected");
         let id = fs::read_to_string(worker_dir.join("worker.id")).unwrap();
 
         server.terminate();
@@ -1660,7 +1685,6 @@ placement_order = '{order}'",
         );
 
         let again = worker.nth_event("link_connected", 2, Duration::from_secs(60));
-        assert_eq!(again["fields"]["enrolled"], false, "no second enrollment");
         assert_eq!(again["fields"]["worker"].as_str().unwrap(), id.trim());
         worker.terminate();
         replacement.terminate();

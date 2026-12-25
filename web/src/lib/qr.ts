@@ -1,4 +1,4 @@
-// Dependency-free so the TOTP seed never leaves this page.
+/** Draws a QR code (byte mode, level M) without a library: what it holds here is a secret, and stays in the page. */
 
 const ECC_PER_BLOCK = [0, 10, 16, 26, 18, 24, 16, 18, 22, 22, 26, 30, 22, 22, 24, 24, 28, 28, 26, 26, 26, 26, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28];
 const BLOCKS = [0, 1, 1, 1, 2, 2, 4, 4, 4, 5, 5, 5, 8, 9, 9, 10, 10, 11, 13, 14, 16, 17, 17, 18, 20, 21, 23, 25, 26, 28, 29, 31, 33, 35, 37, 38, 40, 43, 45, 47, 49];
@@ -262,13 +262,4 @@ export function qrPath(qr: Qr): string {
     for (let x = 0; x < qr.size; x++) if (qr.modules[y * qr.size + x]) d += `M${x + 4} ${y + 4}h1v1h-1z`;
   }
   return d;
-}
-
-export function totpSecret(uri: string): string | null {
-  if (!uri.startsWith("otpauth://")) return null;
-  const query = uri.indexOf("?");
-  if (query < 0) return null;
-  const secret = new URLSearchParams(uri.slice(query + 1)).get("secret");
-  if (!secret || !/^[A-Z2-7]+=*$/i.test(secret)) return null;
-  return secret.replace(/=+$/, "").toUpperCase().replace(/(.{4})(?=.)/g, "$1 ");
 }

@@ -1,5 +1,5 @@
-//! Runner mode's sandbox on a worker (AR03's start, AR09's guarantees): one ephemeral GitHub Actions
-//! runner, in one container, with the just-in-time configuration GitHub issued for it.
+//! Runner mode's sandbox on a worker: one ephemeral GitHub Actions runner, in one container or guest,
+//! with the just-in-time configuration GitHub issued for it.
 //!
 //! The configuration is a credential and this module is where it is spent. It reaches the runner on
 //! its standard input and nowhere else on the host's side: the image's entry point ([`START`]) reads
@@ -10,22 +10,24 @@
 //! is removed with the container and is never a path this worker manages, a log, a record or the
 //! job's workspace.
 //!
-//! The sandbox is what makes the rest of AR09 true:
+//! What the sandbox guarantees:
 //!
-//! - **One runner per job.** The configuration is single-use at GitHub and at the store, and a
-//!   just-in-time runner takes exactly one job and de-registers itself, so the runner exits by
-//!   itself. Killing it is therefore always safe: the job cannot come back to it.
+//! - **One runner per job.** A just-in-time runner takes exactly one job and de-registers itself, so
+//!   the runner exits by itself and no later job reaches a sandbox another job wrote in.
 //! - **Nothing writable survives.** Everything a job can write is the container's own layer (gone
 //!   with the container, which is created `--rm`), a tmpfs, or the scratch directory this module
 //!   makes under the worker's data root; [`Plan::destroy`] removes the container and that
 //!   directory. A worker that died leaves a named container and one directory under the worker's
 //!   data root: the next start removes both before it takes work, and a teardown that failed is
-//!   retried while the worker runs.
+//!   retried, with the lease still held, until it succeeds.
 //! - **No route to the host.** A granted egress is the operator's (`job_network = "egress"`), and
 //!   even then the container's namespace gets nftables refusals installed before the runner starts
 //!   (`rules_for`): the host's own addresses, loopback off `lo`, link-local and cloud metadata
 //!   addresses, and the controller's link endpoint by address and port. Failing to install them
-//!   fails the start rather than running without them.
+//!   fails the start rather than running without them. The namespace has no IPv6 address or route,
+//!   and its IPv6 output is dropped.
+//! - **Bounded disk.** The job's work directory and the container's writable layer are measured
+//!   together while the runner runs; past the lease's limit the sandbox is stopped.
 //! - **No Actions secrets.** Sentinel asks GitHub for the runner's configuration and nothing else;
 //!   the image's environment and this sandbox carry no secret, so a job's secrets exist only inside
 //!   the runner process for the job's life ([docs](../../../docs/runner-mode.md#actions-secrets-are-githubs)).
@@ -84,18 +86,6 @@ pub const RUNNER_GID: u32 = 1001;
 /// in [runner mode](../../../docs/runner-mode.md#the-configuration-is-a-credential).
 pub const START: &str = "/usr/local/bin/sentinel-runner";
 
-/// Where a sandbox's cache and artifact endpoint lives inside it: the anchor a client's Node runtime is
-/// told about, and the two names it answers. The clients dial 443, so that is the port the endpoint
-/// serves on the address the operator states.
-pub use sentinel_actions::ca::{CA_ENV, CA_PATH};
-
-/// The port the pinned clients dial: `https://<host>/` with no port stated is 443.
-pub const ACTIONS_PORT: u16 = 443;
-
-/// How many addresses one worker's block may hold runners at once: one listener serves one boundary,
-/// so the block needs one address per concurrent sandbox, starting at the stated one.
-pub const ACTIONS_ADDRESSES: u8 = 16;
-
 /// The pids one runner container may have: the runner, a step's shell and what a step forks.
 pub const PIDS: u32 = 4096;
 
@@ -103,13 +93,14 @@ pub const PIDS: u32 = 4096;
 /// not fit, so the offer is declined rather than accepted and then failed.
 pub const MIN_MEMORY_BYTES: u64 = 1 << 30;
 
-/// The bound on one runner's life when the caller states none: a sandbox nobody hands work to is
-/// also retired by the controller's idle bound, so this is the backstop for a controller that
-/// stopped, not the scheduling policy.
-pub const MAX_LIFETIME_SECS: u64 = 6 * 60 * 60;
+/// What one runner may keep on the worker's disk: its work directory and its writable layer, or a guest's disk.
+pub const DISK_BYTES: u64 = 16 << 30;
 
 /// How long the container has to be created and started.
 pub const CREATE_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// How long [`Policy::prepare`] may take.
+const PREPARE_TIMEOUT: Duration = Duration::from_secs(60 * 60);
 
 /// The largest configuration a runner is started with, the same bound the link's frame carries.
 pub const MAX_CONFIG_BYTES: usize = sentinel_link::session::MAX_RUNNER_CONFIG_BYTES;
@@ -143,15 +134,11 @@ impl Image {
 
 /// What a worker states about the runners it starts: the image, and the endpoints its own sandboxes
 /// must never reach. An absent image is a worker that serves no runner at all, which is the default.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default)]
 pub struct Policy {
     pub image: Option<Image>,
     pub guard: net::Guard,
-    /// The address a sandbox reaches this worker's cache and artifact endpoint on, as the operator
-    /// states it (the sandbox network's host address). Absent, this worker declines every runner lease:
-    /// a runner whose cache and artifacts would silently go to GitHub's storage is not one AR06 serves.
-    pub actions: Option<Ipv4Addr>,
-    /// What a runner runs in: a rootless container by default, or a Firecracker guest (AR04).
+    /// What a runner runs in: a rootless container by default, or a Firecracker guest.
     pub sandbox: Sandbox,
 }
 
@@ -221,12 +208,44 @@ impl Sandboxed {
 }
 
 impl Policy {
+    /// Does once what the first sandbox of the image would otherwise wait for: a container of a new user mapping gets
+    /// a copy of the whole image, and a guest boots from a disk built from it, minutes either way for an image with
+    /// toolchains. Fails when the worker does not hold the image.
+    pub fn prepare(&self, root: &Path, worker: WorkerId) -> Result<()> {
+        let Some(image) = &self.image else {
+            return Ok(());
+        };
+        let store = podman::Store::Shared;
+        if self.sandbox == Sandbox::Microvm {
+            return crate::microvm::guest_image(root, image.as_str(), &store).map(drop);
+        }
+        // Named and labeled like a lease's container, so the next start removes one a crash left.
+        let lease = RunnerLeaseId::new();
+        let name = container_name(lease);
+        let mut create = podman::podman_in(&store);
+        create.args(["create", "--name", &name]);
+        create.args(["--label", &format!("{LABEL_WORKER}={worker}")]);
+        create.args(["--label", &format!("{LABEL_RUNNER}={}", hex16(lease))]);
+        create.args(["--userns", &user_mapping(), "--network", "none"]);
+        create.args(["--pull", "never", "--entrypoint", "/bin/sh"]);
+        create.args(["--", image.as_str()]);
+        let created = process::run(create, deadline(PREPARE_TIMEOUT), "runner image");
+        let removed = podman::remove_named(&name, &store);
+        let out = created?;
+        if !out.success() {
+            return Err(Error::Preparation(format!(
+                "runner image: {}",
+                out.stderr_excerpt()
+            )));
+        }
+        removed
+    }
+
     /// Whether this worker may take an offer of that reservation. A worker that states no image
     /// starts no runner, and one whose lease reserves less memory than a runner itself needs would
     /// only fail after GitHub had registered it, so both are declined before anything is asked for.
     pub fn admits(&self, cpu_millis: u64, memory_bytes: u64) -> bool {
         self.image.is_some()
-            && self.actions.is_some()
             && cpu_millis > 0
             && u32::try_from(cpu_millis).is_ok()
             && memory_bytes >= MIN_MEMORY_BYTES
@@ -242,55 +261,23 @@ pub struct Plan {
     args: Vec<String>,
     rules: Option<String>,
     lifetime_secs: u64,
-}
-
-/// What one sandbox is told about its cache and artifact endpoint: the address to resolve the two
-/// service hosts to, and the anchor file on the host that the sandbox mounts read-only.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Actions {
-    pub address: Ipv4Addr,
-    pub anchor: PathBuf,
-}
-
-/// What the worker grants one sandbox: the network its operator gave it, the endpoints it must never
-/// reach, and the cache and artifact endpoint (if any) it is served from.
-pub struct Grant<'a> {
-    pub network: Network,
-    pub guard: &'a net::Guard,
-    pub actions: Option<&'a Actions>,
-}
-
-impl Actions {
-    /// Where this sandbox's anchor is staged: under the lease's own directory, so the sandbox's
-    /// teardown removes it with everything else it wrote.
-    pub fn anchor_of(dir: &Path) -> PathBuf {
-        dir.join("ca.crt")
-    }
+    disk_bytes: u64,
 }
 
 impl Plan {
-    /// The sandbox one lease gets. `network` is the worker's operator decision; `guard` is what its
-    /// own endpoints are.
+    /// The sandbox one lease gets, for at most `limits.lifetime_secs` and `limits.disk_bytes`. `network` is the worker's operator
+    /// decision; `guard` is what its own endpoints are.
     pub fn new(
         root: &Path,
         worker: WorkerId,
         lease: RunnerLeaseId,
         image: &Image,
         limits: Limits,
-        grant: &Grant<'_>,
+        network: Network,
+        guard: &net::Guard,
     ) -> Result<Plan> {
-        let Grant {
-            network,
-            guard,
-            actions,
-        } = *grant;
         let name = container_name(lease);
         let dir = dir_of(root, lease);
-        let lifetime_secs = match limits.lifetime_secs {
-            0 => MAX_LIFETIME_SECS,
-            secs => secs.min(MAX_LIFETIME_SECS),
-        };
-        let pids = if limits.pids == 0 { PIDS } else { limits.pids };
         let mut args = Vec::with_capacity(32);
         let text = |args: &mut Vec<String>, value: String| args.push(value);
         text(&mut args, "create".to_owned());
@@ -314,11 +301,15 @@ impl Plan {
             ),
             ("--memory", format!("{}b", limits.memory_bytes)),
             ("--memory-swap", format!("{}b", limits.memory_bytes)),
-            ("--pids-limit", pids.to_string()),
-            ("--network", network_argument(network).to_owned()),
+            ("--pids-limit", limits.pids.to_string()),
+            ("--network", network_argument(network)),
         ] {
             text(&mut args, flag.to_owned());
             text(&mut args, value);
+        }
+        if network == Network::Egress {
+            text(&mut args, "--dns".to_owned());
+            text(&mut args, net::DNS.to_string());
         }
         for pair in [
             "--cap-drop",
@@ -339,10 +330,7 @@ impl Plan {
             text(&mut args, pair.to_owned());
         }
         text(&mut args, "--userns".to_owned());
-        text(
-            &mut args,
-            format!("keep-id:uid={RUNNER_UID},gid={RUNNER_GID}"),
-        );
+        text(&mut args, user_mapping());
         // No host path backs either tmpfs, so neither a job's output nor the runner's settings
         // reach the worker's disk. They keep the runtime's default mode (1777 inside a container
         // whose only user is the runner): `--tmpfs` refuses `uid=` and `gid=`, which is why the
@@ -359,32 +347,18 @@ impl Plan {
             &mut args,
             format!("{}:{WORK_MOUNT}:rw", work_dir(&dir).display()),
         );
-        if let Some(actions) = actions {
-            // The two service names resolve to this worker and nothing else does: `/etc/hosts` is
-            // the sandbox's own, so GitHub's other hosts keep their own answers.
-            for host in sentinel_actions::HOSTS {
-                text(&mut args, "--add-host".to_owned());
-                text(&mut args, format!("{host}:{}", actions.address));
-            }
-            // The anchor is this sandbox's alone: a read-only file in this container, and a path the
-            // clients' Node runtime appends to its own roots. It is a path, never a secret, so the
-            // container still carries no secret of ours in its environment.
-            text(&mut args, "--volume".to_owned());
-            text(
-                &mut args,
-                format!("{}:{CA_PATH}:ro", actions.anchor.display()),
-            );
-            text(&mut args, "--env".to_owned());
-            text(&mut args, format!("{CA_ENV}={CA_PATH}"));
-        }
         text(&mut args, "--".to_owned());
         text(&mut args, image.as_str().to_owned());
         for arg in ["-c", crate::podman::KEEPALIVE, "sentinel-runner-keepalive"] {
             text(&mut args, arg.to_owned());
         }
-        text(&mut args, lifetime_secs.to_string());
+        text(&mut args, limits.lifetime_secs.to_string());
         let rules = match network {
-            Network::Egress => Some(rules_for_guard(guard, actions.map(|a| a.address))?),
+            Network::Egress => {
+                let host = net::host_addresses()
+                    .map_err(|e| Error::Preparation(format!("the host's addresses: {e}")))?;
+                Some(rules_for(&host, guard))
+            }
             Network::None => None,
         };
         Ok(Plan {
@@ -392,7 +366,8 @@ impl Plan {
             dir,
             args,
             rules,
-            lifetime_secs,
+            lifetime_secs: limits.lifetime_secs,
+            disk_bytes: limits.disk_bytes,
         })
     }
 
@@ -406,10 +381,6 @@ impl Plan {
 
     pub fn args(&self) -> &[String] {
         &self.args
-    }
-
-    pub fn lifetime_secs(&self) -> u64 {
-        self.lifetime_secs
     }
 
     /// Whether this sandbox installs refusals before its runner starts, which is the same question
@@ -496,14 +467,28 @@ impl Plan {
                     )))
                 }
             })
-            .and_then(|()| self.guard(&store, cancel))
+            .and_then(|()| {
+                let (pid, layer) = self.inspect(&store)?;
+                self.confine(pid, cancel)?;
+                Ok(layer)
+            })
         };
-        if let Err(e) = started {
-            let _ = self.remove();
-            return Err(e);
-        }
+        let layer = match started {
+            Ok(layer) => layer,
+            Err(e) => {
+                let _ = self.remove();
+                return Err(e);
+            }
+        };
+        let mut writable = vec![work_dir(&self.dir)];
+        writable.extend(layer);
+        let name = self.name.clone();
+        let disk = crate::quota::Guard::start(writable, self.disk_bytes, move || {
+            podman::remove_named(&name, &podman::Store::Shared).is_ok()
+        });
         let mut exec = podman::podman_in(&store);
         exec.args(["exec", "--interactive", "--", &self.name, START]);
+        podman::kill_before_keepalive(&mut exec);
         let outcome = process::run_canceled_input(
             exec,
             deadline(Duration::from_secs(self.lifetime_secs)),
@@ -512,6 +497,12 @@ impl Plan {
             Some(cancel),
         );
         let removed = self.remove();
+        if let Some(used) = disk.exceeded() {
+            return Err(Error::Preparation(format!(
+                "the runner used {used} bytes of disk, over its {}",
+                self.disk_bytes
+            )));
+        }
         let out = outcome?;
         removed?;
         Ok(Exit {
@@ -532,14 +523,13 @@ impl Plan {
     }
 
     /// Puts the refusals into the container's namespace before anything in it can reach out.
-    fn guard(&self, store: &podman::Store, cancel: &AtomicBool) -> Result<()> {
-        let Some(_) = self.rules else {
+    fn confine(&self, pid: i32, cancel: &AtomicBool) -> Result<()> {
+        if self.rules.is_none() {
             return Ok(());
-        };
-        let pid = self.init_pid(store)?;
+        }
         let mut cmd = podman::unshare_command();
-        cmd.args(["nsenter", "--net"])
-            .arg(format!("/proc/{pid}/ns/net"))
+        cmd.arg("nsenter")
+            .arg(format!("--net=/proc/{pid}/ns/net"))
             .args(["nft", "-f"])
             .arg(self.dir.join("egress.nft"));
         let out = process::run_canceled(
@@ -559,16 +549,26 @@ impl Plan {
         }
     }
 
-    fn init_pid(&self, store: &podman::Store) -> Result<i32> {
+    /// The container's first process and, where the storage driver has one, the directory its writable
+    /// layer is.
+    fn inspect(&self, store: &podman::Store) -> Result<(i32, Option<PathBuf>)> {
         let mut cmd = podman::podman_in(store);
-        cmd.args(["inspect", "--format", "{{.State.Pid}}", "--", &self.name]);
+        cmd.args([
+            "inspect",
+            "--format",
+            "{{.State.Pid}} {{.GraphDriver.Data.UpperDir}}",
+            "--",
+            &self.name,
+        ]);
         let out = process::run(cmd, deadline(CREATE_TIMEOUT), "runner inspect")?;
-        let pid = String::from_utf8_lossy(&out.stdout)
-            .trim()
+        let text = String::from_utf8_lossy(&out.stdout);
+        let (pid, layer) = text.trim().split_once(' ').unwrap_or((text.trim(), ""));
+        let pid = pid
             .parse::<i32>()
             .ok()
-            .filter(|pid| *pid > 0);
-        pid.ok_or_else(|| Error::Runtime(format!("runner inspect: {}", out.stderr_excerpt())))
+            .filter(|pid| *pid > 0)
+            .ok_or_else(|| Error::Runtime(format!("runner inspect: {}", out.stderr_excerpt())))?;
+        Ok((pid, layer.starts_with('/').then(|| PathBuf::from(layer))))
     }
 }
 
@@ -594,6 +594,11 @@ fn deadline(after: Duration) -> Instant {
 /// something a sweep can find and a second start cannot quietly take the same name.
 fn container_name(lease: RunnerLeaseId) -> String {
     format!("{NAME_PREFIX}{}", hex16(lease))
+}
+
+/// The runner's user inside is the worker's own account outside.
+fn user_mapping() -> String {
+    format!("keep-id:uid={RUNNER_UID},gid={RUNNER_GID}")
 }
 
 pub(crate) fn dir_of(root: &Path, lease: RunnerLeaseId) -> PathBuf {
@@ -630,22 +635,18 @@ pub(crate) fn hex16(lease: RunnerLeaseId) -> String {
     text
 }
 
-/// `--network` for a runner container: the same egress the operator grants a pipeline job.
-fn network_argument(network: Network) -> &'static str {
+/// `--network` for a runner container. Egress is a pipeline job's, with two additions the refusals make
+/// necessary: a DNS forwarder at an address of its own, because the host's resolver is usually one of the
+/// refused addresses, and no IPv6 at all, so a client falls back to IPv4 at once instead of waiting on a drop.
+fn network_argument(network: Network) -> String {
     match network {
-        Network::None => "none",
-        Network::Egress => "pasta:--no-map-gw",
+        Network::None => "none".to_owned(),
+        Network::Egress => format!("pasta:--no-map-gw,--ipv4-only,--dns-forward,{}", net::DNS),
     }
 }
 
-fn rules_for_guard(guard: &net::Guard, endpoint: Option<Ipv4Addr>) -> Result<String> {
-    let host = net::host_addresses()
-        .map_err(|e| Error::Preparation(format!("the host's addresses: {e}")))?;
-    Ok(rules_for(&host, guard, endpoint))
-}
-
 /// The refusals of a container granted egress, as the nftables script its namespace loads.
-fn rules_for(host: &[Ipv4Addr], guard: &net::Guard, endpoint: Option<Ipv4Addr>) -> String {
+fn rules_for(host: &[Ipv4Addr], guard: &net::Guard) -> String {
     let nets = net::denied_nets(host, []);
     let endpoints = net::denied_endpoints(guard);
     let mut list = String::new();
@@ -682,14 +683,6 @@ fn rules_for(host: &[Ipv4Addr], guard: &net::Guard, endpoint: Option<Ipv4Addr>) 
         out,
         "\t\ttype filter hook output priority filter; policy accept;"
     );
-    // The sandbox's cache and artifact endpoint is the one address the host must serve it on, so the
-    // accept comes before every refusal: the endpoint is the worker's own, by address and port.
-    if let Some(endpoint) = endpoint {
-        let _ = writeln!(
-            out,
-            "\t\toifname != \"lo\" ip daddr {endpoint} tcp dport {ACTIONS_PORT} accept"
-        );
-    }
     let _ = writeln!(out, "\t\toifname != \"lo\" ip daddr @denied_nets drop");
     let _ = writeln!(
         out,
@@ -704,14 +697,6 @@ fn rules_for(host: &[Ipv4Addr], guard: &net::Guard, endpoint: Option<Ipv4Addr>) 
         out,
         "\t\ttype filter hook output priority filter; policy accept;"
     );
-    // The sandbox's cache and artifact endpoint is the one address the host must serve it on, so the
-    // accept comes before every refusal: the endpoint is the worker's own, by address and port.
-    if let Some(endpoint) = endpoint {
-        let _ = writeln!(
-            out,
-            "\t\toifname != \"lo\" ip daddr {endpoint} tcp dport {ACTIONS_PORT} accept"
-        );
-    }
     let _ = writeln!(out, "\t\toifname != \"lo\" drop");
     let _ = writeln!(out, "\t}}");
     let _ = writeln!(out, "}}");
@@ -729,7 +714,8 @@ mod tests {
             link: vec![
                 "198.51.100.9:7443".parse::<SocketAddr>().unwrap(),
                 "[2001:db8::1]:7443".parse().unwrap(),
-            ],
+            ]
+            .into(),
         }
     }
 
@@ -737,20 +723,13 @@ mod tests {
         Image::parse("ghcr.io/rusticstack/sentinel-runner@sha256:0000000000000000000000000000000000000000000000000000000000000000").unwrap()
     }
 
-    fn actions() -> Actions {
-        Actions {
-            address: Ipv4Addr::new(10, 0, 2, 2),
-            anchor: PathBuf::from("/var/lib/sentinel-worker/runners/x/ca.crt"),
-        }
-    }
-
     fn limits() -> Limits {
         Limits {
             cpu_millis: 4_000,
             memory_bytes: 8 << 30,
             pids: PIDS,
-            disk_bytes: 40 << 30,
-            lifetime_secs: 0,
+            disk_bytes: 0,
+            lifetime_secs: 60,
         }
     }
 
@@ -761,11 +740,8 @@ mod tests {
             RunnerLeaseId::new(),
             &image(),
             limits(),
-            &Grant {
-                network,
-                guard,
-                actions: Some(&actions()),
-            },
+            network,
+            guard,
         )
         .unwrap()
     }
@@ -777,39 +753,19 @@ mod tests {
     #[test]
     fn a_lease_names_one_container_and_one_directory() {
         let lease = RunnerLeaseId::new();
-        let guard = net::Guard::default();
-        let a = Plan::new(
-            Path::new("/root"),
-            WorkerId::new(),
-            lease,
-            &image(),
-            Limits {
-                lifetime_secs: 60,
-                ..limits()
-            },
-            &Grant {
-                network: Network::None,
-                guard: &guard,
-                actions: None,
-            },
-        )
-        .unwrap();
-        let b = Plan::new(
-            Path::new("/root"),
-            WorkerId::new(),
-            lease,
-            &image(),
-            Limits {
-                lifetime_secs: 60,
-                ..limits()
-            },
-            &Grant {
-                network: Network::None,
-                guard: &guard,
-                actions: None,
-            },
-        )
-        .unwrap();
+        let planned = || {
+            Plan::new(
+                Path::new("/root"),
+                WorkerId::new(),
+                lease,
+                &image(),
+                limits(),
+                Network::None,
+                &net::Guard::default(),
+            )
+            .unwrap()
+        };
+        let (a, b) = (planned(), planned());
         // Two plans for one lease are the same sandbox: the lease decides the name and the path, so a
         // second start cannot register a second runner under a new name.
         assert_eq!((a.name(), a.dir()), (b.name(), b.dir()));
@@ -818,24 +774,17 @@ mod tests {
     }
 
     #[test]
-    fn a_worker_without_an_image_or_an_endpoint_or_for_a_reservation_too_small_takes_no_runner() {
+    fn a_worker_without_an_image_or_for_a_reservation_too_small_takes_no_runner() {
         assert!(!Policy::default().admits(4_000, 8 << 30));
         let named = Policy {
             image: Some(image()),
             guard: net::Guard::default(),
-            actions: Some(Ipv4Addr::new(10, 0, 2, 2)),
             sandbox: Sandbox::Container,
         };
         assert!(named.admits(4_000, 8 << 30));
         assert!(!named.admits(0, 8 << 30));
         assert!(!named.admits(4_000, MIN_MEMORY_BYTES - 1));
         assert!(!named.admits(u64::from(u32::MAX) + 1, 8 << 30));
-        // An image and no endpoint address is a worker whose runners would cache at GitHub.
-        let no_endpoint = Policy {
-            actions: None,
-            ..named
-        };
-        assert!(!no_endpoint.admits(4_000, 8 << 30));
     }
 
     #[test]
@@ -878,7 +827,7 @@ mod tests {
         assert!(!args.contains("--env-file"), "{args}");
         assert!(!args.contains("--jitconfig"), "{args}");
         // The container's keepalive is bounded, so a sandbox nobody stops cannot outlive it.
-        assert!(args.ends_with("sentinel-runner-keepalive 21600"), "{args}");
+        assert!(args.ends_with("sentinel-runner-keepalive 60"), "{args}");
     }
 
     /// The runner's user is the worker's own account inside the sandbox — so the host directory this
@@ -917,64 +866,8 @@ mod tests {
         );
     }
 
-    /// A sandbox resolves the cache and result hosts to its own worker and carries one anchor — its
-    /// own — as a path, never as a secret and never as a second environment variable.
     #[test]
-    fn a_sandbox_names_the_two_service_hosts_and_carries_only_its_own_anchor() {
-        let dir = tempfile::tempdir().unwrap();
-        let wiring = Actions {
-            address: Ipv4Addr::new(10, 0, 2, 2),
-            anchor: dir.path().join("ca.crt"),
-        };
-        let plan = Plan::new(
-            dir.path(),
-            WorkerId::new(),
-            RunnerLeaseId::new(),
-            &image(),
-            limits(),
-            &Grant {
-                network: Network::Egress,
-                guard: &guard(),
-                actions: Some(&wiring),
-            },
-        )
-        .unwrap();
-        let args = plan.args();
-        let hosts: Vec<&String> = args
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| i > &0 && args[i - 1] == "--add-host")
-            .map(|(_, value)| value)
-            .collect();
-        assert_eq!(
-            hosts,
-            vec![
-                &"artifactcache.actions.githubusercontent.com:10.0.2.2".to_owned(),
-                &"results-receiver.actions.githubusercontent.com:10.0.2.2".to_owned(),
-            ]
-        );
-        let joined = args.join(" ");
-        assert!(
-            joined.contains(&format!(
-                "{}:{CA_PATH}:ro",
-                dir.path().join("ca.crt").display()
-            )),
-            "{joined}"
-        );
-        assert!(joined.contains(&format!("{CA_ENV}={CA_PATH}")), "{joined}");
-        // The one environment variable this sandbox carries is a path.
-        let env: Vec<&String> = args
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| i > &0 && args[i - 1] == "--env")
-            .map(|(_, value)| value)
-            .collect();
-        assert_eq!(env.len(), 1, "{env:?}");
-        assert!(!joined.contains("TOKEN"), "{joined}");
-    }
-
-    #[test]
-    fn nothing_of_the_host_is_mounted_but_the_leases_own_scratch_and_its_anchor() {
+    fn nothing_of_the_host_is_mounted_but_the_leases_own_scratch() {
         let plan = plan(Network::None, &guard());
         let volumes: Vec<&String> = plan
             .args()
@@ -983,42 +876,26 @@ mod tests {
             .filter(|(i, _)| plan.args()[i.saturating_sub(1)] == "--volume")
             .map(|(_, v)| v)
             .collect();
-        assert_eq!(volumes.len(), 2, "{volumes:?}");
+        assert_eq!(volumes.len(), 1, "{volumes:?}");
         assert!(
             volumes[0].ends_with(&format!(":{WORK_MOUNT}:rw")),
             "{volumes:?}"
         );
         assert!(volumes[0].starts_with(plan.dir().join("work").to_str().unwrap()));
-        assert!(
-            volumes[1].ends_with(&format!(":{CA_PATH}:ro")),
-            "{volumes:?}"
-        );
     }
 
     #[test]
-    fn a_worker_without_egress_installs_no_rules_and_a_granted_one_installs_them_first() {
-        let g = guard();
+    fn a_granted_sandbox_has_rules_a_resolver_of_its_own_and_no_ipv6() {
+        assert!(!plan(Network::None, &guard()).guarded());
+        let plan = plan(Network::Egress, &guard());
+        assert!(plan.guarded());
+        let args = joined(plan.args());
         assert!(
-            !Plan::new(
-                Path::new("/d"),
-                WorkerId::new(),
-                RunnerLeaseId::new(),
-                &image(),
-                Limits {
-                    cpu_millis: 1_000,
-                    memory_bytes: 1 << 30,
-                    ..limits()
-                },
-                &Grant {
-                    network: Network::None,
-                    guard: &g,
-                    actions: None,
-                },
-            )
-            .unwrap()
-            .guarded()
+            args.contains(
+                "--network pasta:--no-map-gw,--ipv4-only,--dns-forward,192.0.2.53 --dns 192.0.2.53"
+            ),
+            "{args}"
         );
-        assert!(plan(Network::Egress, &g).guarded());
     }
 
     #[test]
@@ -1026,7 +903,6 @@ mod tests {
         let rules = rules_for(
             &[Ipv4Addr::new(192, 168, 7, 20), Ipv4Addr::new(127, 0, 0, 1)],
             &guard(),
-            Some(Ipv4Addr::new(10, 0, 2, 2)),
         );
         for net in [
             "0.0.0.0/8",
@@ -1052,14 +928,11 @@ mod tests {
             rules.contains("oifname != \"lo\" ip daddr . th dport @denied_endpoints drop"),
             "{rules}"
         );
-        // The sandbox's own cache and artifact endpoint is accepted ahead of every refusal.
-        let accept = "oifname != \"lo\" ip daddr 10.0.2.2 tcp dport 443 accept";
-        assert!(rules.contains(accept), "{rules}");
-        assert!(
-            rules.find(accept).unwrap() < rules.find("@denied_nets drop").unwrap(),
-            "the endpoint accept must come before the refusals:\n{rules}"
-        );
         assert!(!rules.contains("2001:db8"), "{rules}");
+        assert!(
+            !rules.contains(" accept\n"),
+            "a refusal is overridden:\n{rules}"
+        );
         assert!(rules.contains("table ip6 sentinel_runner6"), "{rules}");
         assert!(rules.contains("oifname != \"lo\" drop"), "{rules}");
     }
@@ -1068,26 +941,16 @@ mod tests {
     fn staging_makes_only_the_leases_scratch_and_the_rules_it_will_load() {
         let dir = tempfile::tempdir().unwrap();
         let lease = RunnerLeaseId::new();
-        let g = guard();
-        let mut created = Plan::new(
+        let created = Plan::new(
             dir.path(),
             WorkerId::new(),
             lease,
             &image(),
-            Limits {
-                cpu_millis: 1_000,
-                memory_bytes: 1 << 30,
-                lifetime_secs: 60,
-                ..limits()
-            },
-            &Grant {
-                network: Network::Egress,
-                guard: &g,
-                actions: None,
-            },
+            limits(),
+            Network::Egress,
+            &guard(),
         )
         .unwrap();
-        created.dir = dir.path().join("runners").join(hex16(lease));
         created.stage().unwrap();
         created.stage().unwrap();
         let work = created.dir().join("work");
@@ -1106,7 +969,6 @@ mod tests {
         assert_eq!(entries.len(), 2, "{entries:?}");
         assert!(created.name().starts_with("sentinel-runner-"));
         assert!(created.name().ends_with(&hex16(lease)));
-        assert_eq!(created.lifetime_secs(), 60);
     }
 
     #[test]

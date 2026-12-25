@@ -7,17 +7,16 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Condvar, Mutex, OnceLock,
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
 
-use flate2::{Compression, read::ZlibDecoder, write::ZlibEncoder};
 use sentinel_core::{AttemptId, JobId, RunId, UnixMillis};
 use sentinel_protocol::logs::{FRAME_HEADER_BYTES, Frame, Record, RecordError};
 
-use crate::{Error, Result, objects::sync_dir, space::Admission};
+use crate::{Changes, Error, Result, objects::sync_dir, space::Admission};
 
 pub const LOGS_DIR: &str = "logs";
 pub const MAX_LOG_BYTES: u64 = 256 << 20;
@@ -33,7 +32,9 @@ const KIND_SEAL: u8 = 2;
 
 const COMPRESSED_MAGIC: &[u8; 4] = b"SNLZ";
 const COMPRESSED_FORMAT: u16 = 1;
-const CODEC_ZLIB: u8 = 1;
+const CODEC_ZSTD: u8 = 1;
+/// Higher levels cost more time than they save space on build output.
+const ZSTD_LEVEL: i32 = 1;
 
 const END_MAGIC: &[u8; 4] = b"SNLE";
 const END_FORMAT: u16 = 1;
@@ -163,58 +164,12 @@ pub struct LogStore {
     open: Mutex<HashMap<AttemptId, Arc<Slot>>>,
     epoch: Instant,
     max_open: usize,
-    changes: Arc<LogChanges>,
+    changes: Changes,
     compressor: Arc<Compressor>,
     worker: Mutex<Option<JoinHandle<()>>>,
     admission: OnceLock<Arc<Admission>>,
     max_bytes: u64,
     sweep_cursor: Mutex<Option<String>>,
-}
-
-#[derive(Debug, Default)]
-pub struct LogChanges {
-    generation: AtomicU64,
-    waiters: AtomicUsize,
-    lock: Mutex<()>,
-    cv: Condvar,
-}
-
-impl LogChanges {
-    pub fn generation(&self) -> u64 {
-        self.generation.load(Ordering::SeqCst)
-    }
-
-    pub fn wait_past(&self, seen: u64, deadline: Instant) -> u64 {
-        self.waiters.fetch_add(1, Ordering::SeqCst);
-        let mut guard = self.lock.lock().unwrap_or_else(|p| p.into_inner());
-        let generation = loop {
-            let now = self.generation.load(Ordering::SeqCst);
-            if now != seen {
-                break now;
-            }
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                break now;
-            }
-            guard = self
-                .cv
-                .wait_timeout(guard, remaining)
-                .unwrap_or_else(|p| p.into_inner())
-                .0;
-        };
-        drop(guard);
-        self.waiters.fetch_sub(1, Ordering::SeqCst);
-        generation
-    }
-
-    #[inline]
-    fn bump(&self) {
-        self.generation.fetch_add(1, Ordering::SeqCst);
-        if self.waiters.load(Ordering::SeqCst) != 0 {
-            let _guard = self.lock.lock().unwrap_or_else(|p| p.into_inner());
-            self.cv.notify_all();
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -261,7 +216,7 @@ impl LogStore {
             open: Mutex::new(HashMap::new()),
             epoch: Instant::now(),
             max_open: MAX_OPEN_WRITERS,
-            changes: Arc::new(LogChanges::default()),
+            changes: Changes::default(),
             compressor,
             worker: Mutex::new(Some(worker)),
             admission: OnceLock::new(),
@@ -282,7 +237,7 @@ impl LogStore {
         let _ = self.admission.set(admission);
     }
 
-    pub fn changes(&self) -> &LogChanges {
+    pub fn changes(&self) -> &Changes {
         &self.changes
     }
 
@@ -729,7 +684,7 @@ impl LogStore {
     ) -> Result<Appended> {
         let appended = self.with_writer(run, job, attempt, |w| self.append_to(w, frame, true))?;
         if matches!(appended, Appended::Stored { .. }) {
-            self.changes.bump();
+            self.changes.nudge();
         }
         Ok(appended)
     }
@@ -743,7 +698,7 @@ impl LogStore {
     ) -> Result<Appended> {
         let appended = self.with_writer(run, job, attempt, |w| self.append_to(w, frame, false))?;
         if matches!(appended, Appended::Stored { .. }) {
-            self.changes.bump();
+            self.changes.nudge();
         }
         Ok(appended)
     }
@@ -943,7 +898,7 @@ impl LogStore {
             .unwrap_or_else(|p| p.into_inner())
             .remove(&attempt);
         if fresh {
-            self.changes.bump();
+            self.changes.nudge();
         }
         Ok(())
     }
@@ -981,6 +936,29 @@ impl LogStore {
         step: Option<u32>,
     ) -> Result<Tail> {
         read_newest(&self.attempt_dir(run, job, attempt), page, step)
+    }
+
+    /// Where a follower that already has the frames up to `after` starts; `NotFound` until the log holds anything.
+    pub fn position(
+        &self,
+        run: RunId,
+        job: JobId,
+        attempt: AttemptId,
+        after: u64,
+    ) -> Result<Position> {
+        position(&self.attempt_dir(run, job, attempt), after)
+    }
+
+    /// What was stored since `at`, up to `bytes` of payload (one frame at least), leaving `at` behind it.
+    pub fn follow(
+        &self,
+        run: RunId,
+        job: JobId,
+        attempt: AttemptId,
+        at: &mut Position,
+        bytes: u64,
+    ) -> Result<Followed> {
+        follow(&self.attempt_dir(run, job, attempt), at, bytes)
     }
 
     /// The cursor that starts a read at 1-based `line` of one attempt's log; see [`seek_line`].
@@ -1114,6 +1092,7 @@ impl LogStore {
         let mut decoder = Decoder {
             reader: Box::new(file),
             buf: Vec::new(),
+            at: 0,
             complete: 0,
             plain: true,
         };
@@ -1403,7 +1382,7 @@ impl<'n> Scanner<'n> {
         }
         let mut raw = [0u8; CARRY_MAX_BYTES];
         let raw = &mut raw[..text.len() / 2];
-        for (byte, pair) in raw.iter_mut().zip(text.chunks_exact(2)) {
+        for (byte, pair) in raw.iter_mut().zip(text.as_chunks::<2>().0) {
             *byte = (hex_digit(pair[0])? << 4) | hex_digit(pair[1])?;
         }
         let (&format, rest) = raw.split_first()?;
@@ -1513,6 +1492,9 @@ impl Drop for LogStore {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Tail {
     pub frames: Vec<Frame>,
+    /// The 1-based line the first frame starts on, counted as [`seek_line`] counts: over the stored frames, in stored
+    /// order. `None` without a frame, or when the index that says how many lines came before is lost.
+    pub first_line: Option<u64>,
     pub complete: bool,
     pub gaps: Vec<(u64, u64)>,
     pub next_after: Option<u64>,
@@ -1689,7 +1671,7 @@ fn read_holes(dir: &Path) -> Vec<(u64, u64)> {
         return Vec::new();
     }
     let mut holes = Vec::with_capacity(count);
-    for pair in bytes[10..].chunks_exact(16) {
+    for pair in bytes[10..].as_chunks::<16>().0 {
         let from = u64::from_le_bytes(pair[..8].try_into().expect("8"));
         let to = u64::from_le_bytes(pair[8..].try_into().expect("8"));
         add_hole(&mut holes, from, to);
@@ -1923,6 +1905,9 @@ fn merged_gaps(w: &Open, last_seq: u64, declared: &[(u64, u64)]) -> Vec<(u64, u6
 struct Decoder {
     reader: Box<dyn Read>,
     buf: Vec<u8>,
+    /// Where the next record starts in `buf`.
+    at: usize,
+    /// Bytes of whole records decoded.
     complete: u64,
     plain: bool,
 }
@@ -1930,9 +1915,9 @@ struct Decoder {
 impl Decoder {
     fn next(&mut self) -> Result<Option<Record>> {
         loop {
-            match Record::decode(&self.buf) {
+            match Record::decode(&self.buf[self.at..]) {
                 Ok((record, used)) => {
-                    self.buf.drain(..used);
+                    self.at += used;
                     self.complete += used as u64;
                     return Ok(Some(record));
                 }
@@ -1949,6 +1934,7 @@ impl Decoder {
                     if read == 0 {
                         return Ok(None);
                     }
+                    self.buf.drain(..std::mem::take(&mut self.at));
                     self.buf.extend_from_slice(&chunk[..read]);
                 }
             }
@@ -1971,7 +1957,7 @@ impl Decoder {
     }
 
     fn rest_is_zero(&mut self) -> Result<bool> {
-        if self.buf.iter().any(|b| *b != 0) {
+        if self.buf[self.at..].iter().any(|b| *b != 0) {
             return Ok(false);
         }
         let mut chunk = [0u8; 64 << 10];
@@ -1993,6 +1979,7 @@ fn seg_decoder(dir: &Path, seg: u32, compressed: bool) -> Result<Decoder> {
         return Ok(Decoder {
             reader: Box::new(file),
             buf: Vec::new(),
+            at: 0,
             complete: 0,
             plain: true,
         });
@@ -2004,13 +1991,14 @@ fn seg_decoder(dir: &Path, seg: u32, compressed: bool) -> Result<Decoder> {
     })?;
     if header[..4] != *COMPRESSED_MAGIC
         || u16::from_le_bytes(header[4..6].try_into().expect("2")) != COMPRESSED_FORMAT
-        || header[6] != CODEC_ZLIB
+        || header[6] != CODEC_ZSTD
     {
         return Err(Error::Corrupt("compressed log segment"));
     }
     Ok(Decoder {
-        reader: Box::new(ZlibDecoder::new(file)),
+        reader: Box::new(zstd::Decoder::new(file)?),
         buf: Vec::new(),
+        at: 0,
         complete: 0,
         plain: false,
     })
@@ -2052,8 +2040,9 @@ fn compress(path: &Path) -> Result<()> {
         let mut out = File::create(&tmp)?;
         out.write_all(COMPRESSED_MAGIC)?;
         out.write_all(&COMPRESSED_FORMAT.to_le_bytes())?;
-        out.write_all(&[CODEC_ZLIB])?;
-        let mut encoder = ZlibEncoder::new(out, Compression::fast());
+        out.write_all(&[CODEC_ZSTD])?;
+        let mut encoder = zstd::Encoder::new(out, ZSTD_LEVEL)?;
+        encoder.include_checksum(true)?;
         let mut chunk = [0u8; 64 << 10];
         loop {
             let read = input.read(&mut chunk)?;
@@ -2087,12 +2076,22 @@ pub fn read_page(dir: &Path, after: u64, page: Page, step: Option<u32>) -> Resul
     let start = seek_start(&entries, after, false);
     let mut tail = Tail {
         frames: Vec::new(),
+        first_line: None,
         complete: marker.is_some(),
         gaps: Vec::new(),
         next_after: None,
         step_done: step.is_some_and(|want| step_moved_on(&entries, want)),
     };
     let from_start = start == segs.keys().next().copied().unwrap_or(0);
+    // Lines before the frame at hand.
+    let mut lines = if from_start {
+        Some(0)
+    } else {
+        entries
+            .iter()
+            .rfind(|e| e.kind == KIND_SEAL && e.seg.checked_add(1) == Some(start))
+            .map(|e| e.line)
+    };
     let mut prev_seq = 0u64;
     let mut consumed = after;
     let (mut taken, mut scanned) = (0u64, 0u64);
@@ -2112,6 +2111,7 @@ pub fn read_page(dir: &Path, after: u64, page: Page, step: Option<u32>) -> Resul
                     }
                     prev_seq = prev_seq.max(frame.seq);
                     if frame.seq <= after {
+                        lines = lines.map(|n| n + newlines(&frame));
                         continue;
                     }
                     let len = frame.bytes.len() as u64;
@@ -2125,6 +2125,13 @@ pub fn read_page(dir: &Path, after: u64, page: Page, step: Option<u32>) -> Resul
                     }
                     scanned += len;
                     consumed = consumed.max(frame.seq);
+                    if tail.frames.is_empty() {
+                        if wanted {
+                            tail.first_line = lines.map(|n| n + 1);
+                        } else {
+                            lines = lines.map(|n| n + newlines(&frame));
+                        }
+                    }
                     if wanted {
                         taken += len;
                         tail.frames.push(frame);
@@ -2158,6 +2165,7 @@ pub fn read_newest(dir: &Path, page: Page, step: Option<u32>) -> Result<Tail> {
     let entries = read_index(&index_bytes).unwrap_or_default();
     let mut tail = Tail {
         frames: Vec::new(),
+        first_line: None,
         complete: marker.is_some(),
         gaps: Vec::new(),
         next_after: None,
@@ -2252,6 +2260,150 @@ fn merge_newest_gaps(dir: &Path, marker: Option<(u64, Vec<(u64, u64)>)>, tail: &
     match marker {
         Some((_, gaps)) => merge_holes(&mut tail.gaps, &gaps),
         None => merge_holes(&mut tail.gaps, &read_holes(dir)),
+    }
+}
+
+fn newlines(frame: &Frame) -> u64 {
+    memchr::memchr_iter(b'\n', &frame.bytes).count() as u64
+}
+
+/// How far a follower has read one attempt's log, in stored order. Everything it needs to go on is here, so a follower
+/// with nothing to read holds no file and no buffer.
+#[derive(Clone, Copy, Debug)]
+pub struct Position {
+    /// Frames up to this sequence were the reader's before it began.
+    after: u64,
+    seg: u32,
+    /// Bytes of whole records of `seg` already read, uncompressed.
+    offset: u64,
+    /// The highest sequence passed.
+    seen: u64,
+    lines: u64,
+}
+
+impl Position {
+    /// The sequence a later follower continues after.
+    pub fn seen(&self) -> u64 {
+        self.seen.max(self.after)
+    }
+}
+
+#[derive(Debug)]
+pub struct Followed {
+    pub frames: Vec<Frame>,
+    /// Sequences the frames pass over: missing, unless a later read brings them.
+    pub gaps: Vec<(u64, u64)>,
+    /// The 1-based line the first frame starts on, counted over the stored frames in stored order.
+    pub first_line: u64,
+    /// More is stored than this read took.
+    pub more: bool,
+    /// The log has ended and all of it was read: every gap it was left with.
+    pub ended: Option<Vec<(u64, u64)>>,
+}
+
+/// The start of a read after frame `after`; `NotFound` until the log holds anything.
+fn position(dir: &Path, after: u64) -> Result<Position> {
+    let first = segs(dir)?.keys().next().copied();
+    if first.is_none() && end_marker(dir).is_none() {
+        return Err(Error::NotFound);
+    }
+    let sealed = usable_index(dir)
+        .into_iter()
+        .rfind(|e| e.kind == KIND_SEAL && e.seq <= after);
+    Ok(match sealed {
+        Some(e) => Position {
+            after,
+            seg: e.seg.saturating_add(1),
+            offset: 0,
+            seen: e.seq,
+            lines: e.line,
+        },
+        None => Position {
+            after,
+            seg: first.unwrap_or(0),
+            offset: 0,
+            seen: 0,
+            lines: 0,
+        },
+    })
+}
+
+/// The decoder of a segment from `offset` on, `None` when there is no such segment.
+fn seg_decoder_at(dir: &Path, seg: u32, offset: u64) -> Result<Option<Decoder>> {
+    if let Ok(mut file) = File::open(seg_path(dir, seg, false)) {
+        file.seek(SeekFrom::Start(offset))?;
+        return Ok(Some(Decoder {
+            reader: Box::new(file),
+            buf: Vec::new(),
+            at: 0,
+            complete: 0,
+            plain: true,
+        }));
+    }
+    let Some(mut decoder) = listed_seg_decoder(dir, seg, false)? else {
+        return Ok(None);
+    };
+    std::io::copy(
+        &mut (&mut decoder.reader).take(offset),
+        &mut std::io::sink(),
+    )?;
+    Ok(Some(decoder))
+}
+
+/// Reads on from `at` until `bytes` of payload are taken or nothing more is stored, and moves `at` past what it
+/// returns.
+fn follow(dir: &Path, at: &mut Position, bytes: u64) -> Result<Followed> {
+    let mut out = Followed {
+        frames: Vec::new(),
+        gaps: Vec::new(),
+        first_line: at.lines + 1,
+        more: false,
+        ended: None,
+    };
+    let mut taken = 0u64;
+    loop {
+        // Both looked at before the segment is read: whatever was written before them is then in this read.
+        let marker = end_marker(dir);
+        let next = at.seg.saturating_add(1);
+        let sealed = [false, true]
+            .into_iter()
+            .any(|compressed| seg_path(dir, next, compressed).exists());
+        if let Some(mut decoder) = seg_decoder_at(dir, at.seg, at.offset)? {
+            let start = at.offset;
+            while let Some(record) = decoder.next()? {
+                if let Record::Frame(frame) = record {
+                    let lines = newlines(&frame);
+                    if frame.seq > at.after {
+                        let len = frame.bytes.len() as u64;
+                        if !out.frames.is_empty() && taken + len > bytes {
+                            out.more = true;
+                            return Ok(out);
+                        }
+                        let expected = at.seen() + 1;
+                        if frame.seq > expected {
+                            out.gaps.push((expected, frame.seq - 1));
+                        }
+                        if out.frames.is_empty() {
+                            out.first_line = at.lines + 1;
+                        }
+                        taken += len;
+                        at.seen = at.seen.max(frame.seq);
+                        out.frames.push(frame);
+                    } else {
+                        at.seen = at.seen.max(frame.seq);
+                    }
+                    at.lines += lines;
+                }
+                at.offset = start + decoder.complete;
+            }
+        }
+        if sealed {
+            at.seg = next;
+            at.offset = 0;
+        } else {
+            out.ended = marker.map(|(_, gaps)| gaps);
+            return Ok(out);
+        }
     }
 }
 
@@ -2461,6 +2613,7 @@ pub fn read_tail_page(path: &Path, after: u64, page: Page, step: Option<u32>) ->
     };
     let mut tail = Tail {
         frames: Vec::new(),
+        first_line: None,
         complete: false,
         gaps: Vec::new(),
         next_after: None,
@@ -2469,14 +2622,16 @@ pub fn read_tail_page(path: &Path, after: u64, page: Page, step: Option<u32>) ->
     let mut decoder = Decoder {
         reader: Box::new(file),
         buf: Vec::new(),
+        at: 0,
         complete: 0,
         plain: true,
     };
-    let mut taken = 0u64;
+    let (mut taken, mut lines) = (0u64, 0u64);
     while let Some(record) = decoder.next()? {
         match record {
             Record::Frame(f) => {
                 if f.seq <= after || !step.is_none_or(|s| f.step == s) {
+                    lines += newlines(&f);
                     continue;
                 }
                 if tail.next_after.is_some() {
@@ -2488,6 +2643,9 @@ pub fn read_tail_page(path: &Path, after: u64, page: Page, step: Option<u32>) ->
                 {
                     tail.next_after = Some(tail.frames.last().map_or(after, |l| l.seq));
                     continue;
+                }
+                if tail.frames.is_empty() {
+                    tail.first_line = Some(lines + 1);
                 }
                 taken += len;
                 tail.frames.push(f);

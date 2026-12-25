@@ -749,8 +749,10 @@ fn a_resent_deferred_frame_is_a_duplicate_and_a_reopen_keeps_what_was_written() 
 /// The index entry layout: a 6-byte header, then 41-byte entries (`kind`, `seq`, `seg`, `step`, `line`, `bytes`, `ms`).
 fn index_entries(dir: &std::path::Path) -> Vec<Vec<u8>> {
     std::fs::read(dir.join("index")).unwrap()[6..]
-        .chunks_exact(41)
-        .map(<[u8]>::to_vec)
+        .as_chunks::<41>()
+        .0
+        .iter()
+        .map(|entry| entry.to_vec())
         .collect()
 }
 

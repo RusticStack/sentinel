@@ -129,7 +129,7 @@ fn fixture() -> Fixture {
         .unwrap();
     let classes: Arc<[RunnerClass]> = vec![
         RunnerClass::parse(CLASS).unwrap(),
-        RunnerClass::parse("sentinel-4vcpu-windows-2025").unwrap(),
+        RunnerClass::parse("sentinel-4vcpu-ubuntu-2404-arm").unwrap(),
     ]
     .into();
     let resolver = Resolver::new(
@@ -179,14 +179,28 @@ impl Fixture {
                 "encoded_jit_config": CANARY,
             },
             "installation": {"id": INSTALLATION},
-            "repository": {"id": GITHUB_REPO_ID, "full_name": "account/widget"},
+            "repository": {
+                "id": GITHUB_REPO_ID,
+                "full_name": "account/widget",
+                "private": true,
+                "visibility": "private",
+            },
         })
     }
 
     fn deliver(&self, delivery: &str, payload: &serde_json::Value) -> Result<Github, IngestError> {
+        self.deliver_event("workflow_job", delivery, payload)
+    }
+
+    fn deliver_event(
+        &self,
+        event: &str,
+        delivery: &str,
+        payload: &serde_json::Value,
+    ) -> Result<Github, IngestError> {
         let body = serde_json::to_vec(payload).unwrap();
-        let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, SECRET);
-        let tag = ring::hmac::sign(&key, &body);
+        let key = aws_lc_rs::hmac::Key::new(aws_lc_rs::hmac::HMAC_SHA256, SECRET);
+        let tag = aws_lc_rs::hmac::sign(&key, &body);
         let mut signature = String::from("sha256=");
         for byte in tag.as_ref() {
             signature.push_str(&format!("{byte:02x}"));
@@ -194,7 +208,7 @@ impl Fixture {
         ingest::github(
             &self.store,
             SECRET,
-            "workflow_job",
+            event,
             Some(delivery),
             Some(&signature),
             &body,
@@ -215,36 +229,6 @@ impl Fixture {
             Github::Ingested(accepted) => accepted.id,
             other => panic!("a signed sentinel-labelled job must be ingested, got {other:?}"),
         }
-    }
-
-    /// The same job, but its commit belongs to a pull request from a fork of the repository.
-    fn accept_fork(
-        &self,
-        delivery: &str,
-        action: &str,
-        job: u64,
-        run: u64,
-        labels: &[&str],
-    ) -> DeliveryId {
-        let mut payload = self.payload(action, job, run, labels, None, None);
-        payload["workflow_job"]["pull_requests"] = serde_json::json!([
-            {"number": 7, "head": {"repo": {"id": GITHUB_REPO_ID + 1}}, "base": {"repo": {"id": GITHUB_REPO_ID}}}
-        ]);
-        match self.deliver(delivery, &payload).unwrap() {
-            Github::Ingested(accepted) => accepted.id,
-            other => panic!("a signed sentinel-labelled job must be ingested, got {other:?}"),
-        }
-    }
-
-    fn offer_fork_prs(&self) {
-        let tenant = self.tenant;
-        self.store
-            .writer()
-            .write(move |tx| {
-                runner::set_fork_prs(tx, Authority::HostLocal, tenant, true)?;
-                Ok(())
-            })
-            .unwrap();
     }
 
     fn validate(&self, id: DeliveryId) -> intake::Delivery {
@@ -514,30 +498,48 @@ fn runner_mode_off_refuses_a_queued_job_with_an_audit_row_and_no_job() {
 }
 
 #[test]
-fn a_fork_pull_requests_job_is_refused_until_the_tenant_offers_them_and_then_waits_for_a_fork_pool()
-{
+fn a_queued_job_of_a_repository_that_is_not_private_is_refused_as_it_arrives() {
     let f = fixture();
     f.enable_runner_mode();
-    let refused = f.accept_fork("job-fork", "queued", 4300, 3300, &[CLASS]);
-    let (outcome, row) = f.run(refused);
+    let waiting = f.accept("job-before", "queued", 4299, 3299, &[CLASS]);
+    f.run(waiting);
+    assert_eq!(f.jobs(), 1);
+    for (delivery, private, visibility) in [
+        ("job-public", false, "public"),
+        ("job-internal", true, "internal"),
+    ] {
+        let mut payload = f.payload("queued", 4300, 3300, &[CLASS], None, None);
+        payload["repository"]["private"] = private.into();
+        payload["repository"]["visibility"] = visibility.into();
+        let Github::Ingested(accepted) = f.deliver(delivery, &payload).unwrap() else {
+            panic!("a bound repository's delivery is kept");
+        };
+        let row = f.validate(accepted.id);
+        assert_eq!(row.state, State::Failed);
+        assert_eq!(row.reason.as_deref(), Some("runner_public_repository"));
+    }
+    assert_eq!(f.audited("runner_public_repository"), 2);
     assert_eq!(
-        outcome,
-        Outcome::Failed {
-            reason: "runner_fork_pr",
-            detail: None
-        }
+        f.jobs(),
+        0,
+        "what was waiting before it went public goes too"
     );
-    assert_eq!(row.state, State::Failed);
-    assert_eq!(f.audited("runner_fork_pr"), 1);
-    assert_eq!(f.jobs(), 0, "a refused fork job is never demand");
+}
 
-    // With the opt-in the job is recorded as demand, carrying the provenance placement reads.
-    f.offer_fork_prs();
-    let served = f.accept_fork("job-fork-2", "queued", 4301, 3301, &[CLASS]);
-    assert_eq!(f.run(served).0, Outcome::Ignored("runner_job"));
-    let job = f.job(4301).expect("the opted-in job is demand");
-    assert!(job.fork_pr);
-    assert!(f.job(4300).is_none(), "the refused job stayed refused");
+#[test]
+fn a_repository_made_public_is_withdrawn_before_its_next_job() {
+    let f = fixture();
+    f.enable_runner_mode();
+    let waiting = f.accept("job-waiting", "queued", 4299, 3299, &[CLASS]);
+    f.run(waiting);
+    let payload = serde_json::json!({
+        "action": "publicized",
+        "installation": {"id": INSTALLATION},
+        "repository": {"id": GITHUB_REPO_ID, "private": false, "visibility": "public"},
+    });
+    let told = f.deliver_event("repository", "public-1", &payload).unwrap();
+    assert!(matches!(told, Github::Controlled { .. }), "{told:?}");
+    assert_eq!(f.jobs(), 0);
 }
 
 #[test]
@@ -633,7 +635,7 @@ fn a_class_this_deployment_does_not_serve_is_refused_visibly() {
         "queued",
         4301,
         3301,
-        &[CLASS, "sentinel-4vcpu-windows-2025"],
+        &[CLASS, "sentinel-4vcpu-ubuntu-2404-arm"],
     );
     let (outcome, _) = f.run(conflict);
     assert_eq!(

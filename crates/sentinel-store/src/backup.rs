@@ -38,9 +38,7 @@ pub const CONFIG_FILES: &[&str] = &[
     "github-sign-in.json",
     "runner-classes.json",
     "source-destinations.json",
-    "tailcat-allow",
 ];
-const CONFIG_DIRS: &[&str] = &["tailcat"];
 const CHUNK: usize = 1 << 20;
 /// Object rows read from the snapshot before their files are copied, so a large tenant's rows are never all in memory.
 const OBJECT_BATCH: usize = 4_096;
@@ -232,15 +230,13 @@ struct ObjectRow {
     rel: PathBuf,
     digest: Digest,
     len: u64,
-    remote_only: bool,
 }
 
 fn each_object_row(
     snapshot: &Connection,
     mut row: impl FnMut(ObjectRow) -> Result<()>,
 ) -> Result<()> {
-    let mut stmt =
-        snapshot.prepare("SELECT tenant_id, digest, len, evicted_ms IS NOT NULL FROM objects")?;
+    let mut stmt = snapshot.prepare("SELECT tenant_id, digest, len FROM objects")?;
     let mut rows = stmt.query([])?;
     while let Some(found) = rows.next()? {
         let t = tenant(found.get(0)?)?;
@@ -250,7 +246,6 @@ fn each_object_row(
             rel: object_relpath(t, &d),
             digest: d,
             len: found.get::<_, i64>(2)?.max(0) as u64,
-            remote_only: found.get(3)?,
         })?;
     }
     Ok(())
@@ -363,7 +358,6 @@ pub struct Report {
     pub object_bytes_copied: u64,
     pub objects_recopied: u64,
     pub manifests_recopied: u64,
-    pub objects_remote: u64,
     pub objects_corrupt: Vec<String>,
     pub objects_missing: Vec<String>,
     pub partials_removed: u64,
@@ -397,7 +391,7 @@ pub fn create(
     let staging = target.join(format!(".{id}.partial"));
     private_dir_all(&staging)?;
 
-    // Objects the snapshot names are pinned before maintenance is released, so eviction and reclamation cannot
+    // Objects the snapshot names are pinned before maintenance is released, so reclamation cannot
     // remove them even while their long checksums and copies run. Manifests and logs have no pin set, so their
     // smaller copies stay inside the maintenance hold.
     let snapshot_path = staging.join(METADATA);
@@ -411,9 +405,7 @@ pub fn create(
         let snapshot = open_snapshot(&snapshot_path)?;
         let mut keys = Vec::new();
         each_object_row(&snapshot, |row| {
-            if !row.remote_only {
-                keys.push((row.tenant, row.digest));
-            }
+            keys.push((row.tenant, row.digest));
             Ok(())
         })?;
         let pins = objects.pin_objects(keys);
@@ -465,7 +457,6 @@ pub fn create(
     copies.lost.sort();
     copies.corrupt.sort();
     report.objects = copies.objects;
-    report.objects_remote = copies.remote;
     report.objects_copied = copies.copied;
     report.object_bytes_copied = copies.bytes_copied;
     report.objects_recopied = copies.recopied;
@@ -489,21 +480,6 @@ pub fn create(
             report.config_files.push((*name).to_owned());
         }
     }
-    for name in CONFIG_DIRS {
-        let src = data_dir.join(name);
-        if src.is_dir() {
-            for entry in fs::read_dir(&src)?.flatten() {
-                if entry.metadata().is_ok_and(|m| m.is_file()) {
-                    let dst = config.join(name).join(entry.file_name());
-                    let (sum, _) = copy_file(&entry.path(), &dst)?;
-                    restrict(&dst)?;
-                    let rel = format!("{name}/{}", entry.file_name().to_string_lossy());
-                    config_sums.insert(rel.clone(), sum.to_string());
-                    report.config_files.push(rel);
-                }
-            }
-        }
-    }
 
     report.took_ms = UnixMillis::now().0 - started.0;
     let manifest = json!({
@@ -516,7 +492,6 @@ pub fn create(
         "metadata": { "file": METADATA, "bytes": report.metadata_bytes, "blake3": metadata_digest.to_string() },
         "objects": {
             "rows": report.objects,
-            "remote_only": report.objects_remote,
             "copied": report.objects_copied,
             "bytes_copied": report.object_bytes_copied,
             "recopied": report.objects_recopied,
@@ -650,7 +625,6 @@ pub struct Verification {
     pub integrity: String,
     pub metadata_matches: bool,
     pub objects_checked: u64,
-    pub objects_remote: u64,
     pub missing: Vec<String>,
     pub corrupt: Vec<String>,
     pub manifests_checked: u64,
@@ -711,10 +685,6 @@ pub fn verify(target: &Path, id: &str) -> Result<Verification> {
         return Ok(out);
     }
     each_object_row(&snapshot, |row| {
-        if row.remote_only {
-            out.objects_remote += 1;
-            return Ok(());
-        }
         out.objects_checked += 1;
         match hash_file(&target.join(&row.rel)) {
             Ok((d, len)) if d == row.digest && len == row.len => {}
@@ -747,7 +717,6 @@ pub fn verify(target: &Path, id: &str) -> Result<Verification> {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Restored {
     pub objects: u64,
-    pub objects_remote: u64,
     pub manifests: u64,
     pub log_files: u64,
     pub config_files: Vec<String>,
@@ -787,7 +756,6 @@ impl BulkSync {
 #[derive(Default)]
 struct Copies {
     objects: u64,
-    remote: u64,
     copied: u64,
     bytes_copied: u64,
     recopied: u64,
@@ -800,7 +768,6 @@ impl Copies {
     fn absorb(&mut self, workers: Vec<Copies>) {
         for mut one in workers {
             self.objects += one.objects;
-            self.remote += one.remote;
             self.copied += one.copied;
             self.bytes_copied += one.bytes_copied;
             self.recopied += one.recopied;
@@ -854,10 +821,6 @@ fn in_parallel(
 
 fn back_up_object(row: &ObjectRow, data_dir: &Path, target: &Path, out: &mut Copies) -> Result<()> {
     out.objects += 1;
-    if row.remote_only {
-        out.remote += 1;
-        return Ok(());
-    }
     let dst = target.join(&row.rel);
     // A length match proves nothing about rot, so a reused copy is rehashed.
     if fs::metadata(&dst).is_ok_and(|m| m.len() == row.len) {
@@ -890,10 +853,6 @@ fn restore_object(
     acknowledged: &HashSet<&str>,
     out: &mut Copies,
 ) -> Result<()> {
-    if row.remote_only {
-        out.remote += 1;
-        return Ok(());
-    }
     let src = target.join(&row.rel);
     if !acknowledged.is_empty() && !src.exists() {
         let shown = row.rel.display().to_string();
@@ -1087,7 +1046,6 @@ pub fn restore(target: &Path, id: &str, data_dir: &Path, key: Option<&Path>) -> 
     }
     copies.lost.sort();
     out.objects = copies.copied;
-    out.objects_remote = copies.remote;
     out.objects_unavailable = copies.lost;
     dirty.append(&mut copies.dirty);
     each_manifest_row(&snapshot, |rel, want| {
@@ -1452,7 +1410,6 @@ impl Control for Scheduler {
                 "objects": r.objects,
                 "objects_copied": r.objects_copied,
                 "object_bytes_copied": r.object_bytes_copied,
-                "objects_remote": r.objects_remote,
                 "objects_corrupt": r.objects_corrupt.len(),
                 "objects_missing": r.objects_missing.len(),
                 "log_bytes_copied": r.log_bytes_copied,

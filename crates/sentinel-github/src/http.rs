@@ -127,8 +127,8 @@ impl Client {
         self.send_json_at_most(method, url, token, body, MAX_REQUEST, max_body)
     }
 
-    /// The same call with the request's own bound stated by the caller: a migration's commit
-    /// carries the workflow files it rewrites, so one request is larger than a status update.
+    /// The same call with the request's own bound stated by the caller: a tree carries the files it
+    /// changes, so one request is larger than a status update.
     pub fn send_json_at_most(
         &self,
         method: &str,

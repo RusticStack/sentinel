@@ -32,9 +32,7 @@ impl Admission for AnyAdmission {
         &self,
         _: &sentinel_auth::secret::Digest,
         worker: WorkerId,
-        _: &str,
         hello: &Hello,
-        _: Option<&sentinel_auth::secret::Secret>,
         _: Capacity,
     ) -> Result<Admitted, Rejection> {
         Ok(Admitted {
@@ -163,7 +161,7 @@ fn a_lost_bulk_connection_replays_the_log_from_the_last_acknowledgement() {
     });
     let controller = Identity::generate("controller").unwrap();
     let pin = controller.fingerprint();
-    let server = tls::server_config(controller).unwrap();
+    let server = tls::server(controller, sentinel_link::testing::everyone()).unwrap();
     let listener = session::listen("127.0.0.1:0".parse().unwrap()).unwrap();
     let addr = listener.local_addr().unwrap();
     // The bulk connection is served until the test tears it down: the frames stored before the cut are acknowledged
@@ -175,12 +173,12 @@ fn a_lost_bulk_connection_replays_the_log_from_the_last_acknowledgement() {
     let _control = thread::spawn(move || {
         let (control_socket, _) = listener.accept().unwrap();
         let Accepted::Control(mut control) =
-            session::accept(control_socket, server.clone(), &AnyAdmission).unwrap()
+            session::accept(control_socket, &server, &AnyAdmission).unwrap()
         else {
             panic!("control hello first");
         };
         let (bulk_socket, _) = listener.accept().unwrap();
-        let Accepted::Bulk(bulk) = session::accept(bulk_socket, server, &AnyAdmission).unwrap()
+        let Accepted::Bulk(bulk) = session::accept(bulk_socket, &server, &AnyAdmission).unwrap()
         else {
             panic!("a bulk hello on the second connection");
         };
@@ -197,12 +195,12 @@ fn a_lost_bulk_connection_replays_the_log_from_the_last_acknowledgement() {
         let _ = control.serve(&*serving);
     });
 
-    let client = tls::client_config(Identity::generate("worker").unwrap(), pin).unwrap();
+    let client = tls::client(Identity::generate("worker").unwrap(), pin).unwrap();
     let mut link = session::connect(
-        addr,
-        client,
+        &addr.into(),
+        &Default::default(),
+        &client,
         WorkerId::new(),
-        "worker",
         Hello {
             protocol_min: ProtocolVersion(7),
             protocol_max: sentinel_protocol::negotiate::SUPPORTED_MAX,
@@ -210,7 +208,6 @@ fn a_lost_bulk_connection_replays_the_log_from_the_last_acknowledgement() {
             arch: Arch::X86_64,
             software: "test".into(),
         },
-        None,
         Capacity {
             cpu_millis: 1_000,
             memory_bytes: 1 << 30,

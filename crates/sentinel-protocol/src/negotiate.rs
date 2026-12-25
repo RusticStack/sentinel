@@ -43,28 +43,6 @@ pub const EXTRA_CHECKOUTS_MIN: ProtocolVersion = ProtocolVersion(15);
 pub const MAX_CHECKOUT_SOURCES: usize = 8;
 pub const MAX_CHECKOUT_REVISION_BYTES: usize = 64;
 
-/// Runner-mode cache and artifact scopes: the frame naming the boundary a runner's job may read and
-/// write. A session below this version serves no scope, so its sandbox refuses every cache and artifact
-/// call rather than writing one into a boundary nobody stated.
-pub const ACTIONS_MIN: ProtocolVersion = ProtocolVersion(17);
-
-/// Runner-mode artifacts: what a sandbox's `upload-artifact` sealed is published to the controller's
-/// artifact store, so it is a row of the tenant's evidence with a class, a deadline and a charge, and
-/// a later job of the run reads it from another host. A session below this version keeps the artifact
-/// on the worker's disk alone.
-pub const RUNNER_ARTIFACTS_MIN: ProtocolVersion = ProtocolVersion(18);
-
-/// Runner-mode cache accounting: a worker reports what its `actions/cache` tree holds per repository, and
-/// the controller answers with the repositories a tenant at its hard threshold must give up. A session
-/// below this version charges nothing, so its tenant's runner-mode caches stay outside the quota exactly
-/// as they were before.
-pub const ACTIONS_ACCOUNTING_MIN: ProtocolVersion = ProtocolVersion(19);
-
-/// The most repositories one accounting report may name, and one eviction may therefore name back: 512
-/// distinct repositories in one worker's cache tree (a 12 KiB frame) is far past any fleet's reach, and a
-/// report larger than this is refused rather than truncated, so a figure is never partial.
-pub const MAX_ACTIONS_REPOS: usize = 512;
-
 /// Task-result reuse: the context carries the run's forced-refresh flag. A worker below this version is
 /// sent `Context3`, which cannot state it, so it never learns a run asked for fresh execution.
 pub const REUSE_MIN: ProtocolVersion = ProtocolVersion(16);
@@ -92,9 +70,7 @@ impl Capabilities {
     pub const CGROUP_PIDS: Capabilities = Capabilities(1 << 3);
     pub const CGROUP_IO: Capabilities = Capabilities(1 << 4);
     pub const REFLINK: Capabilities = Capabilities(1 << 5);
-    pub const TAILCAT: Capabilities = Capabilities(1 << 6);
     pub const NETWORK_NONE: Capabilities = Capabilities(1 << 7);
-    pub const HANDOFF_ANSWER: Capabilities = Capabilities(1 << 8);
     pub const SECRET_DELIVERY: Capabilities = Capabilities(1 << 9);
     /// `/dev/kvm` opened by the worker account and a throwaway VM created.
     pub const KVM: Capabilities = Capabilities(1 << 10);

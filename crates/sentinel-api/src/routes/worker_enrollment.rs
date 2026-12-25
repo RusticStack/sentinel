@@ -1,15 +1,13 @@
-//! Worker enrollment for platform administrators (Q11): issue a pool-bound, single-use enrollment with the
-//! host ceilings and priority the controller approves, read its state, withdraw it, and download the
-//! worker-only bootstrap script. The secret leaves the controller once, in the issuing response; the
-//! script carries none.
+//! Enrolling workers. A platform administrator issues a pool-bound, single-use secret together with the command to
+//! paste on the machine, follows what became of it, and withdraws it. The machine downloads the installer and its
+//! own worker release here, asks what an enrollment is for without spending it, and then redeems it.
 //!
-//! The same module holds the controller's authority over an enrolled host (Q12): read and replace the
-//! ceilings and priority approved for one worker, and request its uninstall. A worker's own report can
-//! never raise either.
+//! The same module holds the controller's authority over an enrolled host: read and replace the ceilings and
+//! priority approved for one worker, and request its uninstall. A worker's own report can never raise either.
 
-use sentinel_auth::secret::Digest;
+use sentinel_auth::secret::{Digest, Secret};
 use sentinel_core::{PoolId, TokenId, UnixMillis, WorkerId};
-use sentinel_link::controller::Ranked;
+use sentinel_link::{address::Endpoint, controller::Ranked};
 use sentinel_protocol::error::{ApiError, ErrorCode};
 use sentinel_protocol::negotiate::{Arch, Capabilities, Negotiated, ProtocolVersion};
 use sentinel_store::workers::{
@@ -19,16 +17,20 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::{
-    JSON, Reply, Route, body, err, header, header_value, id, ok, parse, public_body_limit,
-    query_param, store_error,
+    Held, JSON, Reply, Route, body, err, header, header_value, id, ok, parse, public_body_limit,
+    query_param, store_error, take_slot,
 };
 use crate::{
     State,
     auth::Identity,
     http::Request,
+    interfaces,
     oauth::{self, Budget},
-    worker_bootstrap::{Unavailable, WorkerBootstrap},
+    worker_setup::{self, Archive, Problem, Script, WorkerSetup, is_worker_name},
 };
+
+/// Worker archives streamed at once, apart from the tenants' own transfers.
+const DOWNLOADS: usize = 8;
 
 pub(super) fn route(
     state: &State,
@@ -38,41 +40,23 @@ pub(super) fn route(
     query: &str,
 ) -> Option<Route> {
     Some(match (method, parts) {
+        ("GET", ["api", "v1", "worker", "install.sh"]) => install_script(state),
+        ("GET", ["api", "v1", "worker", "release"]) => release(state),
+        ("GET", ["api", "v1", "worker", "releases", sha256]) => download(state, request, sha256),
+        ("POST", ["api", "v1", "worker-enrollments", "inspect"]) => inspect(state, request),
         ("POST", ["api", "v1", "worker-enrollments", "redeem"]) => redeem(state, request),
         ("POST", ["api", "v1", "admin", "worker-enrollments"]) => issue(state, request),
         ("GET", ["api", "v1", "admin", "worker-enrollments"]) => {
             list_enrollments(state, request, query)
         }
         ("GET", ["api", "v1", "admin", "workers"]) => list_hosts(state, request, query),
-        ("GET", ["api", "v1", "admin", "worker-bootstrap"]) => bootstrap_options(state, request),
+        ("GET", ["api", "v1", "admin", "worker-setup"]) => setup(state, request),
         ("GET", ["api", "v1", "admin", "worker-enrollments", enrollment]) => {
             show(state, request, enrollment)
         }
         ("DELETE", ["api", "v1", "admin", "worker-enrollments", enrollment]) => {
             withdraw(state, request, enrollment)
         }
-        (
-            "GET",
-            [
-                "api",
-                "v1",
-                "admin",
-                "worker-enrollments",
-                enrollment,
-                "bootstrap.sh",
-            ],
-        ) => script(state, request, enrollment),
-        (
-            "POST",
-            [
-                "api",
-                "v1",
-                "admin",
-                "worker-enrollments",
-                enrollment,
-                "node-key",
-            ],
-        ) => authorize_key(state, request, enrollment),
         ("GET", ["api", "v1", "admin", "workers", worker, "policy"]) => {
             host_policy(state, request, worker)
         }
@@ -87,13 +71,34 @@ pub(super) fn route(
     })
 }
 
-fn configured(state: &State) -> Result<&WorkerBootstrap, ApiError> {
-    state.worker_bootstrap.as_deref().ok_or_else(|| {
-        err(
-            ErrorCode::Conflict,
-            "worker enrollment is not configured: add a [worker_bootstrap] section to the server configuration",
-        )
-    })
+fn problems_json(problems: &[Problem]) -> Value {
+    problems
+        .iter()
+        .map(|p| json!({ "code": p.code(), "message": p.message() }))
+        .collect()
+}
+
+/// The controller's worker setup, when it can enroll machines; what is missing otherwise.
+fn ready(state: &State) -> Result<(&WorkerSetup, &Script), ApiError> {
+    let setup = state.worker_setup.as_deref().ok_or_else(|| missing(&[]))?;
+    let script = setup.script().map_err(missing)?;
+    Ok((setup, script))
+}
+
+/// The setup and the address workers dial. A machine that has the worker already needs nothing else of it, so an
+/// enrollment made on the controller's host works without a public URL or a release to hand out.
+fn dialled(state: &State) -> Result<(&WorkerSetup, &Endpoint), ApiError> {
+    let setup = state.worker_setup.as_deref().ok_or_else(|| missing(&[]))?;
+    let address = setup.address().ok_or_else(|| missing(setup.problems()))?;
+    Ok((setup, address))
+}
+
+fn missing(problems: &[Problem]) -> ApiError {
+    err(
+        ErrorCode::Conflict,
+        "this controller cannot enroll workers yet",
+    )
+    .with_detail("problems", problems_json(problems))
 }
 
 /// Budgets are kept per administrator, so one account cannot starve another and a shared address cannot
@@ -113,6 +118,9 @@ fn limited(state: &State, who: &Identity, budget: Budget) -> Result<(), ApiError
 #[serde(deny_unknown_fields)]
 struct IssueBody {
     pool: String,
+    /// What the controller lists the worker as; the machine's host name when absent.
+    #[serde(default)]
+    name: Option<String>,
     #[serde(default)]
     lifetime_ms: Option<i64>,
     #[serde(default)]
@@ -123,13 +131,6 @@ struct IssueBody {
     disk_bytes: Option<i64>,
     #[serde(default)]
     priority: Option<i32>,
-    /// `tailcat` (the default) or `direct`.
-    #[serde(default)]
-    transport: Option<String>,
-}
-
-fn transport_name(tailcat: bool) -> &'static str {
-    if tailcat { "tailcat" } else { "direct" }
 }
 
 fn policy_json(policy: &HostPolicy) -> Value {
@@ -141,133 +142,50 @@ fn policy_json(policy: &HostPolicy) -> Value {
     })
 }
 
-fn script_path(enrollment: TokenId) -> String {
-    format!("/api/v1/admin/worker-enrollments/{enrollment}/bootstrap.sh")
-}
-
-fn redeem_mode(bootstrap: &WorkerBootstrap) -> &'static str {
-    if bootstrap.redeems_over_https() {
-        "https"
-    } else {
-        "link"
-    }
-}
-
-/// What an enrollment page needs before it offers a form: whether enrollment is configured, which
-/// transports work now, and the digest of the script each one serves. Nothing here is a credential: no
-/// address, no secret, no URL with user information.
-fn bootstrap_options(state: &State, request: &Request) -> Route {
+/// What the "Add worker" page shows before it offers a form: where workers dial, what is missing for that to work,
+/// and the addresses the link could be bound to instead. Nothing here is a credential.
+fn setup(state: &State, request: &Request) -> Route {
     super::admin::platform(state, request, false)?;
-    let Some(bootstrap) = state.worker_bootstrap.as_deref() else {
-        return ok(json!({ "configured": false }));
+    let Some(setup) = state.worker_setup.as_deref() else {
+        return ok(json!({ "ready": false, "problems": [] }));
     };
-    let tailcat_script = bootstrap.script(true).ok();
+    let addresses = interfaces::addresses().unwrap_or_default();
     ok(json!({
-        "configured": true,
-        "release_version": bootstrap.release_version(),
-        "redeem": redeem_mode(bootstrap),
-        "archs": bootstrap.archs().collect::<Vec<_>>(),
-        "transports": {
-            "direct": {
-                "available": true,
-                "bootstrap_sha256": bootstrap.script(false).ok().map(|s| s.sha256()),
-            },
-            "tailcat": {
-                "available": bootstrap.tailcat_configured(),
-                "address_ready": bootstrap.tailcat_configured() && bootstrap.tailcat_address().is_some(),
-                "helper_version": bootstrap.tailcat_version(),
-                "bootstrap_sha256": tailcat_script.map(|s| s.sha256()),
-            },
-        },
+        "ready": setup.problems().is_empty(),
+        "problems": problems_json(setup.problems()),
+        "address": setup.address().map(ToString::to_string),
+        "listen": setup.listen().to_string(),
+        "private": setup.private(),
+        "version": worker_setup::VERSION,
+        "archs": setup.archives().iter().map(|a| a.arch).collect::<Vec<_>>(),
+        "script": setup.script().ok().map(|s| json!({ "url": s.url(), "sha256": s.sha256() })),
+        "upgrade_command": UPGRADE_COMMAND,
+        "addresses": addresses.iter().map(|a| json!({
+            "address": a.ip.to_string(),
+            "interface": a.interface,
+            "network": a.network.as_str(),
+        })).collect::<Vec<_>>(),
     }))
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct NodeKeyBody {
-    worker: String,
-    /// `nodekey:<64 hex>`, the line `sh bootstrap identity` prints on the worker.
-    node_key: String,
-}
-
-/// An administrator names the worker identifier and Tailcat node key a pending Tailcat enrollment is
-/// for, when the worker cannot reach an API of its own before its tunnel exists (no `api_url`). Admitting
-/// a key to the Tailcat network is the same class of act as issuing the secret, so it needs the same fresh
-/// step-up and is never available to a bearer credential.
-fn authorize_key(state: &State, request: &mut Request, enrollment: &str) -> Route {
-    let who = super::admin::platform(state, request, true)?;
-    let enrollment: TokenId = id(enrollment, "enrollment")?;
-    let body: NodeKeyBody = parse(&body(request)?)?;
-    let worker: WorkerId = id(&body.worker, "worker")?;
-    let key = workers::parse_node_key(&body.node_key).ok_or_else(|| {
-        err(
-            ErrorCode::InvalidRequest,
-            "node_key must be nodekey:<64 hex>",
-        )
-    })?;
-    limited(state, &who, Budget::Enrollment)?;
-    let authority = who.authority();
-    state
-        .store
-        .writer()
-        .write(move |tx| {
-            authority.require_privileged(tx)?;
-            workers::authorize_node_key(tx, authority, enrollment, worker, key, UnixMillis::now())
-        })
-        .map_err(|e| match e {
-            sentinel_store::Error::Conflict => err(
-                ErrorCode::Conflict,
-                "the enrollment is no longer pending, already names another worker or key, or the identity is already enrolled",
-            ),
-            e => store_error(e),
-        })?;
-    // Wakes the Tailcat allow-list pass, so the key is admitted before the worker's first attempt.
-    if let Some(notify) = &state.on_worker_enrolled {
-        (notify.0)();
-    }
-    Ok(Reply::Empty(204, Vec::new()))
-}
+/// What an administrator runs on a worker that is behind the controller's release.
+const UPGRADE_COMMAND: &str = "sudo sentinel-worker upgrade";
 
 fn issue(state: &State, request: &mut Request) -> Route {
     let who = super::admin::platform(state, request, true)?;
-    let bootstrap = configured(state)?;
+    let (_, script) = ready(state)?;
     let body: IssueBody = parse(&body(request)?)?;
     let pool: PoolId = id(&body.pool, "pool")?;
-    let tailcat = match body.transport.as_deref() {
-        None | Some("tailcat") => true,
-        Some("direct") => false,
-        Some(_) => {
-            return Err(err(
-                ErrorCode::InvalidRequest,
-                "transport must be tailcat or direct",
-            ));
-        }
-    };
-    let address = if tailcat {
-        if !bootstrap.tailcat_configured() {
-            return Err(err(
-                ErrorCode::Conflict,
-                "this controller has no Tailcat helper configured; choose transport \"direct\"",
-            ));
-        }
-        Some(bootstrap.tailcat_address().ok_or_else(|| {
-            err(
-                ErrorCode::Conflict,
-                "the controller has not written its Tailcat address yet; retry once it is serving",
-            )
-        })?)
-    } else {
-        None
-    };
-    // Fail before the write for the one thing that could make the script unavailable.
-    let script = bootstrap
-        .script(tailcat)
-        .map_err(|Unavailable::NoTailcat| {
-            err(
-                ErrorCode::Conflict,
-                "this controller pins no Tailcat helper; choose transport \"direct\"",
-            )
-        })?;
+    if body
+        .name
+        .as_deref()
+        .is_some_and(|name| !is_worker_name(name))
+    {
+        return Err(err(
+            ErrorCode::InvalidRequest,
+            "name must be 1-64 letters, digits, dots, dashes and underscores",
+        ));
+    }
     let terms = EnrollmentTerms {
         pool,
         lifetime_ms: body.lifetime_ms.unwrap_or(DEFAULT_ENROLLMENT_MS),
@@ -277,7 +195,6 @@ fn issue(state: &State, request: &mut Request) -> Route {
             disk_bytes: body.disk_bytes,
             priority: body.priority.unwrap_or(0),
         },
-        tailcat,
     };
     // Charged where a request would write, so a malformed one costs the administrator nothing.
     limited(state, &who, Budget::Enrollment)?;
@@ -291,60 +208,76 @@ fn issue(state: &State, request: &mut Request) -> Route {
             workers::issue_enrollment_with(tx, authority, terms, UnixMillis::now())
         })
         .map_err(store_error)?;
+    let secret = sentinel_auth::token::format(&enrollment.secret);
     Ok(Reply::Json(
         201,
         json!({
             "id": enrollment.id.to_string(),
             "pool": enrollment.pool.to_string(),
-            "transport": transport_name(tailcat),
             "expires_ms": enrollment.expires.0,
             "host": policy_json(&enrollment.policy),
-            "release_version": bootstrap.release_version(),
-            "bootstrap_path": script_path(enrollment.id),
-            // Of the exact bytes `bootstrap_path` serves, so a page can show that its copy is intact.
-            "bootstrap_sha256": script.sha256(),
-            // How the worker presents its secret: `https` redeems at the API, `link` presents it with the
-            // first link hello (a Tailcat worker then needs its node key authorized by an administrator).
-            "redeem": redeem_mode(bootstrap),
-            // Shown once. The worker reads them from a 0600 file or standard input: line one the secret,
-            // line two (Tailcat only) the address.
-            "secret": sentinel_auth::token::format(&enrollment.secret),
-            "tailcat_address": address.as_ref().map(|a| a.expose()),
+            // Shown once, like the secret it holds.
+            "command": script.command(&secret, body.name.as_deref()),
+            "secret": secret,
+            "script": { "url": script.url(), "sha256": script.sha256() },
         }),
         Vec::new(),
     ))
 }
 
-fn state_name(state: EnrollmentState) -> &'static str {
-    match state {
-        EnrollmentState::Pending => "pending",
-        EnrollmentState::Redeemed => "redeemed",
-        EnrollmentState::Revoked => "revoked",
+/// Where an enrollment stands, as the page that waits for the machine shows it.
+fn state_name(state: &State, status: &EnrollmentStatus) -> &'static str {
+    match status.state {
+        EnrollmentState::Pending => {
+            let installing = state
+                .worker_setup
+                .as_deref()
+                .is_some_and(|setup| setup.installing(status.id));
+            if installing { "installing" } else { "waiting" }
+        }
+        EnrollmentState::Redeemed => {
+            let connected = status
+                .worker
+                .is_some_and(|worker| state.controller.session(worker).is_some());
+            if connected { "connected" } else { "enrolled" }
+        }
+        EnrollmentState::Revoked => "withdrawn",
         EnrollmentState::Expired => "expired",
     }
 }
 
-fn status_json(status: &EnrollmentStatus) -> Value {
+fn status_json(state: &State, status: &EnrollmentStatus) -> Value {
     json!({
         "id": status.id.to_string(),
         "pool": status.pool.to_string(),
-        "state": state_name(status.state),
-        "transport": transport_name(status.tailcat),
+        "state": state_name(state, status),
         "created_ms": status.created.0,
         "expires_ms": status.expires.0,
         "host": policy_json(&status.policy),
+        "worker": status.worker.map(|w| w.to_string()),
     })
 }
 
+/// One enrollment and, once a machine has redeemed it, that machine: this is where an administrator notices one
+/// they did not add. `machine` is null again when the worker has been removed.
 fn show(state: &State, request: &Request, enrollment: &str) -> Route {
     let who = super::admin::platform(state, request, false)?;
     let enrollment: TokenId = id(enrollment, "enrollment")?;
     let authority = who.authority();
-    let status = state
+    let (status, machine) = state
         .store
-        .read(move |c| workers::enrollment_status(c, authority, enrollment, UnixMillis::now()))
+        .read(move |c| {
+            let status = workers::enrollment_status(c, authority, enrollment, UnixMillis::now())?;
+            let machine = match status.worker {
+                Some(worker) => workers::host(c, authority, worker)?,
+                None => None,
+            };
+            Ok((status, machine))
+        })
         .map_err(store_error)?;
-    ok(status_json(&status))
+    let mut out = status_json(state, &status);
+    out["machine"] = json!(machine.map(|(worker, view)| host_json(state, &worker, &view)));
+    ok(out)
 }
 
 fn withdraw(state: &State, request: &Request, enrollment: &str) -> Route {
@@ -358,44 +291,6 @@ fn withdraw(state: &State, request: &Request, enrollment: &str) -> Route {
         .write(move |tx| workers::revoke_enrollment(tx, authority, enrollment, UnixMillis::now()))
         .map_err(store_error)?;
     Ok(Reply::Empty(204, Vec::new()))
-}
-
-fn script(state: &State, request: &Request, enrollment: &str) -> Route {
-    let who = super::admin::platform(state, request, false)?;
-    limited(state, &who, Budget::Bootstrap)?;
-    let bootstrap = configured(state)?;
-    let enrollment: TokenId = id(enrollment, "enrollment")?;
-    let authority = who.authority();
-    let known = state
-        .store
-        .read(move |c| workers::enrollment_status(c, authority, enrollment, UnixMillis::now()))
-        .map_err(store_error)?;
-    let rendered = bootstrap
-        .script(known.tailcat)
-        .map_err(|Unavailable::NoTailcat| {
-            err(
-                ErrorCode::Conflict,
-                "this controller pins no Tailcat helper for this enrollment",
-            )
-        })?
-        .text()
-        .to_owned();
-    // The audit row and the pending check commit together, so a script is handed out only for an
-    // enrollment that can still be redeemed.
-    state
-        .store
-        .writer()
-        .write(move |tx| {
-            workers::note_bootstrap_download(tx, authority, enrollment, UnixMillis::now())
-        })
-        .map_err(|e| match e {
-            sentinel_store::Error::Conflict => err(
-                ErrorCode::Conflict,
-                "the enrollment is no longer pending: it was redeemed, withdrawn or has expired",
-            ),
-            e => store_error(e),
-        })?;
-    Ok(Reply::Script(200, rendered))
 }
 
 fn view_json(view: &workers::HostView) -> Value {
@@ -560,13 +455,45 @@ fn list_enrollments(state: &State, request: &Request, query: &str) -> Route {
         .then(|| found.last().map(|e| e.created.0))
         .flatten();
     ok(json!({
-        "enrollments": found.iter().map(status_json).collect::<Vec<_>>(),
+        "enrollments": found.iter().map(|e| status_json(state, e)).collect::<Vec<_>>(),
         "next_before": next,
     }))
 }
 
-/// Every live worker with the host policy the controller approved, what it reported and what it is
-/// offered, optionally for one pool. No fingerprint, node key or enrollment secret is part of it.
+/// One live worker as an administrator sees it. No fingerprint or enrollment secret is part of it.
+fn host_json(state: &State, w: &workers::Worker, view: &workers::HostView) -> Value {
+    let session = state.controller.session(w.id);
+    json!({
+        "id": w.id.to_string(),
+        "pool": w.pool.to_string(),
+        "name": w.name,
+        "arch": format!("{:?}", w.negotiated.arch).to_lowercase(),
+        "enrolled_ms": w.enrolled.0,
+        "last_seen_ms": w.last_seen.map(|t| t.0),
+        "connected": session.is_some(),
+        // Whether its runtime works: a connected worker that cannot run jobs is not ready.
+        "ready": session.is_some_and(|s| s.ready),
+        "source": session.map(|s| s.source.to_string()),
+        "isolation": isolation(w.negotiated.capabilities),
+        "software": w.software,
+        "outdated": w.software.as_deref().is_some_and(|s| s != worker_setup::SOFTWARE),
+        "uninstall_requested_ms": w.uninstall_requested.map(|t| t.0),
+        "host": view_json(view),
+    })
+}
+
+fn isolation(capabilities: Capabilities) -> Vec<&'static str> {
+    [
+        (Capabilities::ISOLATION_CONTAINER, "container"),
+        (Capabilities::ISOLATION_MICROVM, "microvm"),
+    ]
+    .into_iter()
+    .filter_map(|(bit, name)| capabilities.contains(bit).then_some(name))
+    .collect()
+}
+
+/// Every live worker with the host policy the controller approved, what it reported and what it is offered,
+/// optionally for one pool.
 fn list_hosts(state: &State, request: &Request, query: &str) -> Route {
     let who = super::admin::platform(state, request, false)?;
     let pool = pool_filter(query)?;
@@ -575,31 +502,76 @@ fn list_hosts(state: &State, request: &Request, query: &str) -> Route {
         .store
         .read(move |c| workers::hosts(c, authority, pool))
         .map_err(store_error)?;
-    let connected = state.controller.connected();
     ok(json!({
-        "workers": hosts.iter().map(|(w, view)| {
-            let mut host = json!({
-                "id": w.id.to_string(),
-                "pool": w.pool.to_string(),
-                "name": w.name,
-                "arch": format!("{:?}", w.negotiated.arch).to_lowercase(),
-                "enrolled_ms": w.enrolled.0,
-                "last_seen_ms": w.last_seen.map(|t| t.0),
-                "connected": connected.contains(&w.id),
-                "software": w.software,
-                "transport": if w.node_key.is_some() { "tailcat" } else { "direct" },
-                "uninstall_requested_ms": w.uninstall_requested.map(|t| t.0),
-            });
-            host["host"] = view_json(view);
-            host
-        }).collect::<Vec<_>>(),
+        "workers": hosts.iter().map(|(w, view)| host_json(state, w, view)).collect::<Vec<_>>(),
+        "upgrade_command": UPGRADE_COMMAND,
     }))
 }
 
-/// The most a redemption body can be: a secret, an identifier, a name, a fingerprint and a node key.
+/// The installer a machine runs first. Public and the same for everyone; it holds no secret.
+fn install_script(state: &State) -> Route {
+    let (_, script) = ready(state)?;
+    Ok(Reply::Script(200, script.text().to_owned()))
+}
+
+/// The worker release of this controller, for a worker that upgrades.
+fn release(state: &State) -> Route {
+    let (setup, _) = ready(state)?;
+    ok(json!({
+        "version": worker_setup::VERSION,
+        "archives": setup.archives().iter().map(|a: &Archive| json!({
+            "arch": a.arch,
+            "sha256": a.sha256,
+            "url": a.url,
+        })).collect::<Vec<_>>(),
+    }))
+}
+
+/// One worker archive, by its digest. Public like the script that names it, so it is bounded per address and in
+/// how many are streamed at once.
+fn download(state: &State, request: &Request, sha256: &str) -> Route {
+    let Some(archive) = state
+        .worker_setup
+        .as_deref()
+        .and_then(|setup| setup.archives().iter().find(|a| a.sha256 == sha256))
+    else {
+        return Err(err(ErrorCode::NotFound, "not found"));
+    };
+    let busy = || {
+        err(ErrorCode::RateLimited, "too many downloads; retry later")
+            .with_detail("retry_after_ms", 10_000)
+    };
+    if !oauth::admitted(state, request, Budget::Download) {
+        return Err(busy());
+    }
+    let slot = take_slot(&state.worker_downloads, DOWNLOADS).ok_or_else(busy)?;
+    let gone = |_| err(ErrorCode::NotFound, "not found");
+    let file = std::fs::File::open(&archive.path).map_err(gone)?;
+    let bytes = file.metadata().map_err(gone)?.len();
+    Ok(Reply::Stream(
+        200,
+        Box::new(Held {
+            inner: file,
+            _slot: slot,
+        }),
+        bytes,
+        vec![
+            header("content-type", "application/gzip"),
+            header("x-content-type-options", "nosniff"),
+        ],
+    ))
+}
+
+/// The most a redemption body can be: a secret, an identifier, a name and a fingerprint.
 const MAX_REDEEM_BODY_BYTES: usize = 2 << 10;
 /// One answer for every way a secret can fail, so the response never says which case applied.
 const REDEEM_REFUSED: &str = "the enrollment secret is not valid, was already used or has expired";
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InspectBody {
+    secret: String,
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -610,9 +582,6 @@ struct RedeemBody {
     /// BLAKE3 of the worker's link certificate, 64 lower-case hex characters.
     fingerprint: String,
     arch: String,
-    /// `nodekey:<64 hex>`; present for a Tailcat enrollment and absent for a direct one.
-    #[serde(default)]
-    node_key: Option<String>,
 }
 
 fn digest_of(text: &str) -> Option<Digest> {
@@ -625,25 +594,14 @@ fn digest_of(text: &str) -> Option<Digest> {
         _ => None,
     };
     let mut out = [0u8; 32];
-    for (byte, pair) in out.iter_mut().zip(text.as_bytes().chunks_exact(2)) {
+    for (byte, pair) in out.iter_mut().zip(text.as_bytes().as_chunks::<2>().0) {
         *byte = (nibble(pair[0])? << 4) | nibble(pair[1])?;
     }
     Some(Digest(out))
 }
 
-/// A machine redeems its enrollment: the secret, in the body and never in a URL, authorizes the TLS
-/// fingerprint and the Tailcat node key it presents, and one store transaction binds both to the pool
-/// and spends the secret. The answer is the controller's trust data, so the worker can pin it and
-/// connect. Unauthenticated by design (the secret is the credential), so it is bounded: a small body,
-/// per-address and overall budgets, one uniform refusal and a capped audit trail.
-fn redeem(state: &State, request: &mut Request) -> Route {
-    let Some(bootstrap) = state
-        .worker_bootstrap
-        .as_deref()
-        .filter(|b| b.redeems_over_https())
-    else {
-        return Err(err(ErrorCode::NotFound, "not found"));
-    };
+/// Reads the body of a call whose only credential is the enrollment secret in it, never in a URL.
+fn machine_body<T: for<'de> Deserialize<'de>>(request: &mut Request) -> Result<T, ApiError> {
     let json_body = header_value(request, "content-type").is_some_and(|value| {
         value
             .split(';')
@@ -662,17 +620,81 @@ fn redeem(state: &State, request: &mut Request) -> Route {
             "requests from a browser page are refused",
         ));
     }
-    if !oauth::admitted(state, request, Budget::Redeem) {
+    parse(&public_body_limit(request, MAX_REDEEM_BODY_BYTES)?)
+}
+
+/// An enrollment that can still be redeemed, and until when.
+type Pending = (TokenId, UnixMillis);
+
+/// The secret in `text` and the pending enrollment it opens, if any. A secret that is still good passes uncharged, so whoever burns the
+/// budget cannot keep a real machine out; everything else spends it.
+fn presented(
+    state: &State,
+    request: &Request,
+    text: &str,
+) -> Result<(Option<Secret>, Option<Pending>), ApiError> {
+    let secret = sentinel_auth::token::parse(text);
+    let pending = match &secret {
+        Some(secret) => state
+            .store
+            .read(|c| workers::redeemable(c, secret, UnixMillis::now()))
+            .map_err(store_error)?,
+        None => None,
+    };
+    if pending.is_none() && !oauth::admitted(state, request, Budget::Redeem) {
         return Err(
             err(ErrorCode::RateLimited, "too many requests; retry later")
                 .with_detail("retry_after_ms", 12_000),
         );
     }
-    let body: RedeemBody = parse(&public_body_limit(request, MAX_REDEEM_BODY_BYTES)?)?;
-    // A malformed secret is refused before the store: only well-formed guesses reach the audit trail.
-    let Some(secret) = sentinel_auth::token::parse(&body.secret) else {
+    Ok((secret, pending))
+}
+
+/// Whom a refused secret is charged to in the audit trail: a hash of the client's address, never the address.
+fn peer_of(state: &State, request: &Request) -> workers::Peer {
+    let hash = blake3::hash(&oauth::client_of(state, request).to_be_bytes());
+    let (peer, _) = hash.as_bytes().split_at(16);
+    peer.try_into().expect("16 bytes")
+}
+
+/// Tells a machine where its worker would connect, and to which certificate, without spending the secret, so it can
+/// check the way there first. Limited and refused exactly like a redemption.
+fn inspect(state: &State, request: &mut Request) -> Route {
+    let (setup, address) = dialled(state)?;
+    let body: InspectBody = machine_body(request)?;
+    let (secret, pending) = presented(state, request, &body.secret)?;
+    let Some((enrollment, expires)) = pending else {
+        // A malformed secret is refused before the store: only well-formed guesses reach the audit trail.
+        if secret.is_some() {
+            let peer = peer_of(state, request);
+            state
+                .store
+                .writer()
+                .write(move |tx| workers::record_refusal(tx, peer, UnixMillis::now()))
+                .map_err(store_error)?;
+        }
         return Err(err(ErrorCode::Forbidden, REDEEM_REFUSED));
     };
+    setup.note_installing(enrollment, expires);
+    Ok(Reply::Json(
+        200,
+        json!({
+            "controller": address.to_string(),
+            "controller_fingerprint": setup.fingerprint(),
+            "private": setup.private(),
+            "expires_ms": expires.0,
+        }),
+        vec![header("cache-control", "no-store")],
+    ))
+}
+
+/// A machine redeems its enrollment: the secret authorizes the TLS fingerprint it presents, and one store
+/// transaction binds that to the pool and spends the secret. The answer is the controller's trust data, so the
+/// worker can pin it and connect. Unauthenticated by design (the secret is the credential), so it is bounded: a
+/// small body, per-address and overall budgets, one uniform refusal and a capped audit trail.
+fn redeem(state: &State, request: &mut Request) -> Route {
+    let (setup, address) = dialled(state)?;
+    let body: RedeemBody = machine_body(request)?;
     let worker: WorkerId = id(&body.worker, "worker")?;
     let fingerprint = digest_of(&body.fingerprint).ok_or_else(|| {
         err(
@@ -690,79 +712,52 @@ fn redeem(state: &State, request: &mut Request) -> Route {
             ));
         }
     };
-    let node_key = match body.node_key.as_deref() {
-        None => None,
-        Some(text) => Some(workers::parse_node_key(text).ok_or_else(|| {
-            err(
-                ErrorCode::InvalidRequest,
-                "node_key must be nodekey:<64 hex>",
-            )
-        })?),
-    };
-    // Checked before the write: the answer for a Tailcat machine carries the controller's address, and a
-    // secret must not be spent on a reply the controller cannot yet complete.
-    let tailcat_address = match node_key {
-        Some(_) => Some(
-            bootstrap
-                .tailcat_configured()
-                .then(|| bootstrap.tailcat_address())
-                .flatten()
-                .ok_or_else(|| {
-                    err(
-                        ErrorCode::RateLimited,
-                        "the controller is not serving Tailcat yet; retry shortly",
-                    )
-                    .with_detail("retry_after_ms", 5_000)
-                })?,
-        ),
-        None => None,
+    let (Some(secret), _) = presented(state, request, &body.secret)? else {
+        return Err(err(ErrorCode::Forbidden, REDEEM_REFUSED));
     };
     let name = body.name;
+    let peer = peer_of(state, request);
     let enrolled = state
         .store
         .writer()
         .write(move |tx| {
-            workers::redeem_presented(
-                tx,
-                &secret,
-                workers::Presentation {
-                    worker,
-                    fingerprint,
-                    name: &name,
-                    negotiated: Negotiated {
-                        protocol: ProtocolVersion(1),
-                        capabilities: Capabilities::REQUIRED,
-                        arch,
-                    },
+            let presentation = workers::Presentation {
+                worker,
+                fingerprint,
+                name: &name,
+                negotiated: Negotiated {
+                    protocol: ProtocolVersion(1),
+                    capabilities: Capabilities::REQUIRED,
+                    arch,
                 },
-                node_key,
-                UnixMillis::now(),
-            )
+            };
+            let Some(enrolled) =
+                workers::redeem(tx, &secret, presentation, UnixMillis::now(), peer)?
+            else {
+                return Ok(None);
+            };
+            let pool = workers::pool_name(tx, enrolled.pool)?;
+            Ok(Some((enrolled, pool)))
         })
         .map_err(|e| match e {
             sentinel_store::Error::Conflict => err(
                 ErrorCode::Conflict,
-                "this worker identity or node key is already enrolled",
+                "this worker identity is already enrolled",
             ),
             e => store_error(e),
         })?;
-    let Some(enrolled) = enrolled else {
+    let Some((enrolled, pool)) = enrolled else {
         return Err(err(ErrorCode::Forbidden, REDEEM_REFUSED));
     };
-    if let Some(notify) = &state.on_worker_enrolled {
-        (notify.0)();
-    }
     Ok(Reply::Json(
         200,
         json!({
             "worker": enrolled.id.to_string(),
-            "pool": enrolled.pool.to_string(),
-            "transport": transport_name(node_key.is_some()),
+            "name": enrolled.name,
+            "pool": pool,
             "host": policy_json(&enrolled.policy),
-            "controller": bootstrap.controller().to_string(),
-            "controller_fingerprint": bootstrap.fingerprint(),
-            // A credential: shown to the holder of the secret only, and never logged.
-            "tailcat_address": tailcat_address.as_ref().map(|a| a.expose()),
+            "controller": address.to_string(),
+            "controller_fingerprint": setup.fingerprint(),
         }),
         vec![header("cache-control", "no-store")],
     ))

@@ -250,11 +250,11 @@ impl WorkerProcess {
         let handle = Arc::new(worker::Handle::new());
         let id = WorkerId::new();
         let config = worker::Config {
-            controller: d.controller.local_addr(),
+            controller: d.controller.local_addr().into(),
+            dialed: Default::default(),
             server: d.controller.fingerprint(),
             also_pinned: Vec::new(),
             worker: id,
-            name: "builder".into(),
             hello: Hello {
                 protocol_min: ProtocolVersion(1),
                 protocol_max: ProtocolVersion(protocol_max),
@@ -270,20 +270,14 @@ impl WorkerProcess {
                 disk_bytes: 50 << 30,
                 ..Profile::default()
             },
-            transport: Default::default(),
             remote_cache: false,
         };
         let enrollment = d.enrollment();
         let grip = Arc::clone(&handle);
+        let identity = Identity::generate("w").unwrap();
+        sentinel_link::testing::enroll(&d.store, &enrollment, config.worker, &identity).unwrap();
         let thread = thread::spawn(move || {
-            let _ = worker::run(
-                config,
-                Identity::generate("w").unwrap(),
-                Some(enrollment),
-                &*executor,
-                &grip,
-                &|_| {},
-            );
+            let _ = worker::run(config, identity, &*executor, &grip, &|_| {});
         });
         (
             WorkerProcess {
@@ -372,21 +366,4 @@ fn a_protocol_8_worker_is_never_hinted() {
         1,
         "only the warm protocol-9 worker's opening (empty) set"
     );
-}
-
-#[test]
-#[ignore = "measurement: waits out a locality hold"]
-fn prefetch_placement_latency() {
-    for protocol in [PREFETCH_MIN.0, 8] {
-        let d = deployment();
-        let (cold, target, queued, _processes) = held_for_locality(&d, protocol);
-        eventually("the offer", Duration::from_secs(60), || {
-            cold.offered_job(target).is_some()
-        });
-        let waited = cold.offered_job(target).unwrap() - queued;
-        eprintln!(
-            "protocol {protocol}: target offered to the cold worker after {} ms",
-            waited.as_millis()
-        );
-    }
 }

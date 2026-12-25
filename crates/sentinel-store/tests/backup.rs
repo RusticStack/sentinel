@@ -1273,10 +1273,11 @@ fn restores_killed_at_staggered_points_never_leave_a_database_and_a_rerun_succee
             std::path::PathBuf::from(key),
         );
         // Each restore goes to a directory of its own, so a kill never lands in the middle of cleaning one up.
-        for n in 0u64.. {
+        let mut n = 0u64;
+        loop {
             let _ = backup::restore(&from, &id, &into.join(format!("r{n}")), Some(&key));
+            n += 1;
         }
-        return;
     }
     let f = fixture();
     for i in 0..OBJECTS {

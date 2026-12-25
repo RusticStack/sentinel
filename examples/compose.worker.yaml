@@ -1,7 +1,13 @@
 # A worker as a container: `podman compose -f compose.worker.yaml up -d`.
-# Build the image first (Containerfile.worker) and copy worker.toml next to
-# this file with `controller`, `controller_fingerprint` and the enrollment
-# settings filled in. Rootless Podman only: the worker runs jobs in containers
+# Build the image first (Containerfile.worker), then enroll the worker once with a
+# secret from the Workers page; it keeps its identity and configuration in the volume:
+#
+#   podman compose -f compose.worker.yaml run --rm -T worker worker enroll \
+#     --controller-url https://ci.example.com --name builder-1 \
+#     --config /var/lib/sentinel-worker/worker.toml \
+#     --data-dir /var/lib/sentinel-worker < secret
+#
+# Rootless Podman only: the worker runs jobs in containers
 # started by the Podman inside this one.
 #
 # `privileged` is the least that works in a rootless nested setup, and what it
@@ -13,13 +19,12 @@ name: sentinel-worker
 services:
   worker:
     image: localhost/sentinel-worker:${SENTINEL_VERSION:-0.1.0-dev}
-    command: ["worker", "--config", "/etc/sentinel/worker.toml", "--data-dir", "/var/lib/sentinel-worker"]
+    command: ["worker", "--config", "/var/lib/sentinel-worker/worker.toml"]
     privileged: true
     restart: on-failure
     stop_grace_period: 60s
     volumes:
       # Podman's images and containers live below this, with the worker's state.
       - data:/var/lib/sentinel-worker
-      - ./worker.toml:/etc/sentinel/worker.toml:ro
 volumes:
   data:

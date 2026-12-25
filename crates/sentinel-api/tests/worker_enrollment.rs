@@ -1,11 +1,8 @@
-//! Q11: platform administrators issue worker enrollments and download the worker-only bootstrap script.
+//! Platform administrators issue worker enrollments, and machines inspect and redeem them.
 
-use std::sync::{
-    Arc,
-    atomic::{AtomicUsize, Ordering},
-};
+use std::sync::Arc;
 
-use sentinel_api::{Pin, TailcatRelease, WorkerBootstrap, WorkerBootstrapSettings};
+use sentinel_api::{WorkerSetup, WorkerSetupSettings, archive_name};
 use sentinel_core::{
     PoolId, TenantId, UnixMillis, UserId, WorkerId,
     auth::{Namespace, Permissions, Principal},
@@ -25,22 +22,21 @@ use sentinel_store::{
 use serde_json::{Value, json};
 
 const PASSWORD: &str = "correct horse battery staple";
-const X86: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-const ARM: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-const HELPER: &str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
-const FINGERPRINT: &str = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
-const TAILCAT_ADDRESS: &str = "tcQ2w3E4r5T6y7U8i9O0p1A2s3D4f5G6h7J8";
-const NODE_KEY: [u8; 32] = [7; 32];
+const ADDRESS: &str = "ci.example.test:7443";
+/// The controller's web address as the script names it.
+const WEB: &str = "http://127.0.0.1:8080";
+const FINGERPRINT: [u8; 32] = [0xdd; 32];
+/// What the worker archives of the tests hold.
+const ARCHIVE: &[u8] = b"a worker archive";
 
 struct Deployment {
     _dir: tempfile::TempDir,
     store: Arc<Store>,
-    _controller: Controller,
+    controller: Controller,
     server: Option<sentinel_api::Server>,
     base: String,
     pool: PoolId,
     root: UserId,
-    enrolled_calls: Arc<AtomicUsize>,
 }
 
 impl Drop for Deployment {
@@ -51,41 +47,33 @@ impl Drop for Deployment {
     }
 }
 
-fn bootstrap(dir: &std::path::Path, with_tailcat: bool, https: bool) -> Arc<WorkerBootstrap> {
-    let address_file = dir.join("address");
-    std::fs::write(&address_file, format!("{TAILCAT_ADDRESS}\n")).unwrap();
-    Arc::new(
-        WorkerBootstrap::new(WorkerBootstrapSettings {
-            controller: "10.0.0.5:7443".parse().unwrap(),
-            fingerprint: FINGERPRINT.into(),
-            release_url: "https://releases.example.test/sentinel/0.1.0".into(),
-            release_sums: format!(
-                "{X86}  sentinel-0.1.0-x86_64-linux-worker.tar.gz\n\
-                 {ARM}  sentinel-0.1.0-aarch64-linux-worker.tar.gz\n"
-            ),
-            tailcat: with_tailcat.then(|| TailcatRelease {
-                version: "0.6.0".into(),
-                x86_64: Some(Pin {
-                    url: "https://releases.example.test/tailcat/0.6.0/tailcat-linux-amd64".into(),
-                    sha256: HELPER.into(),
-                }),
-                aarch64: None,
-                derpmap_url: None,
-                region: None,
-            }),
-            tailcat_address_file: with_tailcat.then_some(address_file),
-            api_url: https.then(|| "http://127.0.0.1:8080".into()),
-        })
-        .unwrap(),
-    )
+fn setup(dir: &std::path::Path) -> Arc<WorkerSetup> {
+    let releases = dir.join("workers");
+    std::fs::create_dir_all(&releases).unwrap();
+    let mut sums = String::new();
+    for arch in ["x86_64", "aarch64"] {
+        let name = archive_name(arch);
+        let bytes = [ARCHIVE, arch.as_bytes()].concat();
+        sums.push_str(&format!("{}  {name}\n", sha256_hex(&bytes)));
+        std::fs::write(releases.join(name), bytes).unwrap();
+    }
+    std::fs::write(releases.join("SHA256SUMS"), sums).unwrap();
+    Arc::new(WorkerSetup::new(WorkerSetupSettings {
+        public_url: Some(WEB.into()),
+        address: Some(ADDRESS.parse().unwrap()),
+        listen: "0.0.0.0:7443".parse().unwrap(),
+        fingerprint: sentinel_auth::secret::Digest(FINGERPRINT),
+        releases,
+        mirror: None,
+    }))
 }
 
-fn deployment(configured: Option<bool>) -> Deployment {
-    deployment_with(configured, true)
+fn deployment() -> Deployment {
+    deployment_with(true)
 }
 
-/// `https` false leaves out `api_url`: workers then present the secret with the first link hello.
-fn deployment_with(configured: Option<bool>, https: bool) -> Deployment {
+/// `ready` false is a controller whose configuration cannot enroll workers.
+fn deployment_with(ready: bool) -> Deployment {
     let dir = tempfile::tempdir().unwrap();
     let store =
         Arc::new(Store::open(dir.path().join("metadata.sqlite"), Durability::Normal).unwrap());
@@ -124,8 +112,18 @@ fn deployment_with(configured: Option<bool>, https: bool) -> Deployment {
         "127.0.0.1:0".parse().unwrap(),
     )
     .unwrap();
-    let enrolled_calls = Arc::new(AtomicUsize::new(0));
-    let counted = Arc::clone(&enrolled_calls);
+    let setup = if ready {
+        setup(dir.path())
+    } else {
+        Arc::new(WorkerSetup::new(WorkerSetupSettings {
+            public_url: Some("http://ci.example.test".into()),
+            address: None,
+            listen: controller.local_addr(),
+            fingerprint: controller.fingerprint(),
+            releases: dir.path().join("absent"),
+            mirror: None,
+        }))
+    };
     let server = sentinel_api::Server::start_with(
         sentinel_api::Config {
             listen: "127.0.0.1:0".parse().unwrap(),
@@ -142,10 +140,7 @@ fn deployment_with(configured: Option<bool>, https: bool) -> Deployment {
             trusted_proxies: sentinel_api::TrustedProxy::loopback(),
         },
         sentinel_api::Options {
-            worker_bootstrap: configured.map(|tailcat| bootstrap(dir.path(), tailcat, https)),
-            on_worker_enrolled: Some(sentinel_api::Notify(Arc::new(move || {
-                counted.fetch_add(1, Ordering::SeqCst);
-            }))),
+            worker_setup: Some(setup),
             ..sentinel_api::Options::default()
         },
     )
@@ -154,12 +149,11 @@ fn deployment_with(configured: Option<bool>, https: bool) -> Deployment {
     Deployment {
         _dir: dir,
         store,
-        _controller: controller,
+        controller,
         server: Some(server),
         base,
         pool,
         root,
-        enrolled_calls,
     }
 }
 
@@ -328,31 +322,9 @@ fn negotiated() -> Negotiated {
     }
 }
 
-fn redeem(d: &Deployment, secret: &str, node_key: Option<[u8; 32]>) -> bool {
-    let secret = sentinel_auth::token::parse(secret).expect("a well-formed secret");
-    d.store
-        .writer()
-        .write(move |tx| {
-            workers::redeem_bound(
-                tx,
-                &secret,
-                Presentation {
-                    worker: sentinel_core::WorkerId::new(),
-                    fingerprint: sentinel_auth::secret::Secret::generate().digest(),
-                    name: "builder-1",
-                    negotiated: negotiated(),
-                },
-                node_key,
-                UnixMillis::now(),
-            )
-            .map(|w| w.is_some())
-        })
-        .unwrap()
-}
-
 #[test]
 fn issuing_needs_a_fresh_step_up_and_the_secret_is_returned_once() {
-    let d = deployment(Some(true));
+    let d = deployment();
     let body = json!({
         "pool": d.pool.to_string(),
         "cpu_millis": 4000,
@@ -400,19 +372,19 @@ fn issuing_needs_a_fresh_step_up_and_the_secret_is_returned_once() {
     let issued = issued.json();
     let secret = issued["secret"].as_str().unwrap().to_owned();
     assert!(secret.starts_with("sntl_") && secret.len() == "sntl_".len() + 64);
-    assert_eq!(issued["transport"], "tailcat");
-    assert_eq!(issued["tailcat_address"], TAILCAT_ADDRESS);
-    assert_eq!(issued["release_version"], "0.1.0");
+    let command = issued["command"].as_str().unwrap();
+    assert!(
+        command.contains(&secret) && command.contains(&format!("{WEB}/api/v1/worker/install.sh"))
+    );
+    assert!(command.contains(issued["script"]["sha256"].as_str().unwrap()));
+    // The secret goes to standard input: it is on a line of its own and in no word of a command.
+    assert!(command.lines().any(|line| line == secret));
     assert_eq!(issued["host"]["cpu_millis"], 4000);
     assert_eq!(issued["host"]["priority"], 5);
     assert_eq!(issued["host"]["disk_bytes"], Value::Null);
     let id = issued["id"].as_str().unwrap();
-    assert_eq!(
-        issued["bootstrap_path"],
-        format!("/api/v1/admin/worker-enrollments/{id}/bootstrap.sh")
-    );
 
-    // Nothing the controller serves afterwards repeats the secret or the Tailcat address.
+    // Nothing the controller serves afterwards repeats the secret.
     let state = send(
         &d,
         "GET",
@@ -421,8 +393,8 @@ fn issuing_needs_a_fresh_step_up_and_the_secret_is_returned_once() {
         &session.headers(),
     );
     assert_eq!(state.status, 200, "{}", state.text);
-    assert_eq!(state.json()["state"], "pending");
-    assert_eq!(state.json()["transport"], "tailcat");
+    assert_eq!(state.json()["state"], "waiting");
+    assert_eq!(state.json()["machine"], Value::Null);
     assert_eq!(state.json()["host"]["memory_bytes"], 8_589_934_592u64);
     let audit = send(
         &d,
@@ -432,193 +404,146 @@ fn issuing_needs_a_fresh_step_up_and_the_secret_is_returned_once() {
         &session.headers(),
     );
     for served in [&state.text, &audit.text] {
-        assert!(!served.contains(&secret[5..]) && !served.contains(TAILCAT_ADDRESS));
+        assert!(!served.contains(&secret[5..]));
     }
     assert!(audit_events(&d, &session).contains(&"worker-enrollment-issued".to_owned()));
-
-    // The issued secret is exactly the pool-bound, single-use enrollment of the store layer: a Tailcat one
-    // refuses a worker that presents no node key, then binds both halves of the identity at once.
-    assert!(!redeem(&d, &secret, None));
-    assert!(redeem(&d, &secret, Some(NODE_KEY)));
-    assert!(!redeem(&d, &secret, Some([8; 32])));
-    let spent = send(
-        &d,
-        "GET",
-        &format!("/api/v1/admin/worker-enrollments/{id}"),
-        None,
-        &session.headers(),
-    );
-    assert_eq!(spent.json()["state"], "redeemed");
-}
-
-#[test]
-fn a_direct_enrollment_has_no_address_and_refuses_a_node_key() {
-    let d = deployment(Some(false));
-    let session = administrator(&d);
-    let issued = issue(
-        &d,
-        &session,
-        json!({ "pool": d.pool.to_string(), "transport": "direct", "lifetime_ms": 600_000 }),
-    );
-    assert_eq!(issued.status, 201, "{}", issued.text);
-    let issued = issued.json();
-    assert_eq!(issued["transport"], "direct");
-    assert_eq!(issued["tailcat_address"], Value::Null);
-    let secret = issued["secret"].as_str().unwrap();
-    assert!(!redeem(&d, secret, Some(NODE_KEY)));
-    assert!(redeem(&d, secret, None));
 }
 
 #[test]
 fn issuing_refuses_what_cannot_work_with_a_stated_reason() {
-    let d = deployment(Some(false));
+    let d = deployment();
     let session = administrator(&d);
     let pool = d.pool.to_string();
-    let tailcat = issue(&d, &session, json!({ "pool": pool }));
-    assert_eq!(tailcat.status, 409, "{}", tailcat.text);
-    assert!(tailcat.text.contains("no Tailcat helper"));
     for (body, status) in [
-        (json!({ "pool": pool, "transport": "wireguard" }), 400),
-        (
-            json!({ "pool": pool, "transport": "direct", "lifetime_ms": 0 }),
-            400,
-        ),
-        (
-            json!({ "pool": pool, "transport": "direct", "lifetime_ms": 90_000_000 }),
-            400,
-        ),
-        (
-            json!({ "pool": pool, "transport": "direct", "cpu_millis": 0 }),
-            400,
-        ),
-        (
-            json!({ "pool": pool, "transport": "direct", "priority": 101 }),
-            400,
-        ),
-        (
-            json!({ "pool": pool, "transport": "direct", "secret": "x" }),
-            400,
-        ),
-        (json!({ "pool": "not-a-pool", "transport": "direct" }), 400),
-        (
-            json!({ "pool": PoolId::new().to_string(), "transport": "direct" }),
-            404,
-        ),
+        (json!({ "pool": pool, "transport": "direct" }), 400),
+        (json!({ "pool": pool, "lifetime_ms": 0 }), 400),
+        (json!({ "pool": pool, "lifetime_ms": 90_000_000 }), 400),
+        (json!({ "pool": pool, "cpu_millis": 0 }), 400),
+        (json!({ "pool": pool, "priority": 101 }), 400),
+        (json!({ "pool": pool, "name": "a; reboot" }), 400),
+        (json!({ "pool": "not-a-pool" }), 400),
+        (json!({ "pool": PoolId::new().to_string() }), 404),
     ] {
         let reply = issue(&d, &session, body.clone());
         assert_eq!(reply.status, status, "{body}: {}", reply.text);
     }
 
-    // A Tailcat enrollment waits for the controller's own address instead of handing out a script that cannot connect.
-    let d = deployment(Some(true));
+    // A controller that cannot enroll says what its operator has to change, everywhere it is asked.
+    let d = deployment_with(false);
     let session = administrator(&d);
-    std::fs::remove_file(d._dir.path().join("address")).unwrap();
-    let reply = issue(&d, &session, json!({ "pool": d.pool.to_string() }));
-    assert_eq!(reply.status, 409, "{}", reply.text);
-    assert!(reply.text.contains("Tailcat address"));
-
-    let d = deployment(None);
-    let session = administrator(&d);
-    let reply = issue(&d, &session, json!({ "pool": d.pool.to_string() }));
-    assert_eq!(reply.status, 409, "{}", reply.text);
-    assert!(reply.text.contains("[worker_bootstrap]"));
-    let path = format!("/api/v1/admin/worker-enrollments/{}/bootstrap.sh", "tok_x");
-    assert_eq!(send(&d, "GET", &path, None, &session.headers()).status, 409);
-}
-
-fn script_of(d: &Deployment, session: &Session, id: &str) -> Reply {
-    send(
-        d,
-        "GET",
-        &format!("/api/v1/admin/worker-enrollments/{id}/bootstrap.sh"),
-        None,
-        &session.headers(),
-    )
-}
-
-#[test]
-fn the_script_is_a_secret_free_attachment_served_only_for_a_pending_enrollment() {
-    let d = deployment(Some(true));
-    let session = administrator(&d);
-    let issued = issue(&d, &session, json!({ "pool": d.pool.to_string() })).json();
-    let (id, secret) = (
-        issued["id"].as_str().unwrap().to_owned(),
-        issued["secret"].as_str().unwrap().to_owned(),
-    );
-
-    let anonymous = send(
+    let refused = issue(&d, &session, json!({ "pool": d.pool.to_string() }));
+    assert_eq!(refused.status, 409, "{}", refused.text);
+    let problems = refused.json()["details"]["problems"].clone();
+    let codes: Vec<&str> = problems
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["code"].as_str().unwrap())
+        .collect();
+    assert_eq!(codes, ["public_url", "releases"]);
+    let shown = send(
         &d,
         "GET",
-        &format!("/api/v1/admin/worker-enrollments/{id}/bootstrap.sh"),
+        "/api/v1/admin/worker-setup",
         None,
-        &[],
+        &session.headers(),
     );
-    assert_eq!(anonymous.status, 401);
+    assert_eq!(shown.json()["ready"], false);
+    assert_eq!(shown.json()["problems"], problems);
+    for path in ["/api/v1/worker/install.sh", "/api/v1/worker/release"] {
+        assert_eq!(send(&d, "GET", path, None, &[]).status, 409, "{path}");
+    }
+}
 
-    let script = script_of(&d, &session, &id);
+/// The controller of the test above has no public URL and nothing to install. A worker on its own machine needs neither.
+#[test]
+fn an_enrollment_made_on_the_controllers_host_needs_only_a_link_to_dial() {
+    let d = deployment_with(false);
+    let pool = d.pool;
+    let issued = d
+        .store
+        .writer()
+        .write(move |tx| {
+            workers::issue_enrollment(tx, Authority::HostLocal, pool, 60_000, UnixMillis::now())
+        })
+        .unwrap();
+    let secret = sentinel_auth::token::format(&issued.secret);
+    let reply = post_redeem(&d, &redeem_body(&secret, WorkerId::new(), PRINT_A));
+    assert_eq!(reply.status, 200, "{}", reply.text);
+    let link = reply.json()["controller"].as_str().unwrap().to_owned();
+    assert!(link.starts_with("127.0.0.1:"), "{link}");
+}
+
+/// The script and the archives are public: a machine has nothing but the pasted command when it asks for them.
+#[test]
+fn a_machine_downloads_the_installer_and_its_release_by_digest() {
+    let d = deployment();
+    let admin = administrator(&d);
+    let shown = send(
+        &d,
+        "GET",
+        "/api/v1/admin/worker-setup",
+        None,
+        &admin.headers(),
+    )
+    .json();
+    assert_eq!(shown["ready"], true);
+    assert_eq!(shown["address"], ADDRESS);
+    assert_eq!(shown["archs"], json!(["x86_64", "aarch64"]));
+    assert!(shown["addresses"].is_array());
+
+    let script = send(&d, "GET", "/api/v1/worker/install.sh", None, &[]);
     assert_eq!(script.status, 200, "{}", script.text);
     assert_eq!(
         script.header("content-type"),
         Some("text/x-shellscript; charset=utf-8")
     );
-    assert!(
-        script
-            .header("content-disposition")
-            .is_some_and(|v| v.starts_with("attachment;"))
-    );
     assert_eq!(script.header("x-content-type-options"), Some("nosniff"));
-    assert_eq!(script.header("cache-control"), Some("no-store"));
-    let text = &script.text;
-    assert!(text.starts_with("#!/bin/sh\n"));
-    for pinned in [
-        "TRANSPORT='tailcat'",
-        &format!("CONTROLLER_FINGERPRINT='{FINGERPRINT}'"),
-        &format!("WORKER_SHA256_X86_64='{X86}'"),
-        &format!("WORKER_SHA256_AARCH64='{ARM}'"),
-        &format!("TAILCAT_SHA256_X86_64='{HELPER}'"),
-        "WORKER_URL_X86_64='https://releases.example.test/sentinel/0.1.0/sentinel-0.1.0-x86_64-linux-worker.tar.gz'",
-    ] {
-        assert!(text.contains(pinned), "missing {pinned}");
-    }
-    // No credential reaches the script: not the enrollment secret, not the controller's Tailcat address.
-    assert!(!text.contains(&secret[5..]) && !text.contains(TAILCAT_ADDRESS));
-    // Nothing in it hands a download to a shell through a pipe.
-    assert!(
-        !text.lines().any(|l| l
-            .split('|')
-            .skip(1)
-            .any(|seg| matches!(seg.split_whitespace().next(), Some("sh" | "bash" | "dash")))),
-        "a line pipes into a shell"
+    assert!(script.text.starts_with("#!/bin/sh\n"));
+    assert_eq!(
+        shown["script"]["sha256"],
+        sha256_hex(script.text.as_bytes())
     );
+    // Whoever fetches the script must not learn how to make the link answer.
+    assert!(!script.text.contains(&"dd".repeat(32)));
 
-    script_of(&d, &session, &id);
-    let downloads = audit_events(&d, &session)
-        .iter()
-        .filter(|e| *e == "worker-bootstrap-downloaded")
-        .count();
-    assert_eq!(downloads, 2);
+    let release = send(&d, "GET", "/api/v1/worker/release", None, &[]).json();
+    assert_eq!(release["version"], env!("CARGO_PKG_VERSION"));
+    let archive = &release["archives"][0];
+    assert_eq!(archive["arch"], "x86_64");
+    let digest = archive["sha256"].as_str().unwrap();
+    assert_eq!(
+        archive["url"],
+        format!("{WEB}/api/v1/worker/releases/{digest}")
+    );
+    assert!(script.text.contains(digest));
+    let path = format!("/api/v1/worker/releases/{digest}");
+    let download = send(&d, "GET", &path, None, &[]);
+    assert_eq!(download.status, 200);
+    assert_eq!(sha256_hex(download.text.as_bytes()), digest);
+    for unknown in [
+        "ff".repeat(32),
+        "SHA256SUMS".into(),
+        "..%2Fmaster.key".into(),
+    ] {
+        let path = format!("/api/v1/worker/releases/{unknown}");
+        assert_eq!(send(&d, "GET", &path, None, &[]).status, 404, "{unknown}");
+    }
 
-    // Once spent, the enrollment gets no further script and no audit row for the refusal's request.
-    assert!(redeem(&d, &secret, Some(NODE_KEY)));
-    let spent = script_of(&d, &session, &id);
-    assert_eq!(spent.status, 409, "{}", spent.text);
-    let after = audit_events(&d, &session)
-        .iter()
-        .filter(|e| *e == "worker-bootstrap-downloaded")
-        .count();
-    assert_eq!(after, 2);
+    // One address is held to a few archives; they are large.
+    let from = [("x-forwarded-for", "198.51.100.9")];
+    let codes: Vec<u16> = (0..12)
+        .map(|_| send(&d, "GET", &path, None, &from).status)
+        .collect();
+    assert_eq!(&codes[..5], &[200; 5], "{codes:?}");
+    assert_eq!(&codes[10..], &[429; 2], "{codes:?}");
 }
 
 #[test]
-fn withdrawing_closes_an_unspent_enrollment_and_its_script() {
-    let d = deployment(Some(false));
+fn withdrawing_closes_an_unspent_enrollment() {
+    let d = deployment();
     let session = administrator(&d);
-    let issued = issue(
-        &d,
-        &session,
-        json!({ "pool": d.pool.to_string(), "transport": "direct" }),
-    )
-    .json();
+    let issued = issue(&d, &session, json!({ "pool": d.pool.to_string() })).json();
     let (id, secret) = (
         issued["id"].as_str().unwrap().to_owned(),
         issued["secret"].as_str().unwrap().to_owned(),
@@ -634,9 +559,9 @@ fn withdrawing_closes_an_unspent_enrollment_and_its_script() {
         404
     );
     let state = send(&d, "GET", &path, None, &session.headers());
-    assert_eq!(state.json()["state"], "revoked");
-    assert_eq!(script_of(&d, &session, &id).status, 409);
-    assert!(!redeem(&d, &secret, None));
+    assert_eq!(state.json()["state"], "withdrawn");
+    let late = post_redeem(&d, &redeem_body(&secret, WorkerId::new(), PRINT_A));
+    assert_eq!(late.status, 403, "{}", late.text);
     assert!(audit_events(&d, &session).contains(&"worker-enrollment-revoked".to_owned()));
     assert_eq!(
         send(
@@ -652,31 +577,17 @@ fn withdrawing_closes_an_unspent_enrollment_and_its_script() {
 }
 
 #[test]
-fn issuing_and_downloading_are_rate_limited_per_administrator() {
-    let d = deployment(Some(false));
+fn issuing_is_rate_limited_per_administrator() {
+    let d = deployment();
     let session = administrator(&d);
-    let body = json!({ "pool": d.pool.to_string(), "transport": "direct" });
-    let mut first = None;
-    let mut statuses = Vec::new();
-    for _ in 0..8 {
-        let reply = issue(&d, &session, body.clone());
-        if first.is_none() {
-            first = Some(reply.json()["id"].as_str().unwrap().to_owned());
-        }
-        statuses.push(reply.status);
-    }
+    let body = json!({ "pool": d.pool.to_string() });
+    let statuses: Vec<u16> = (0..8)
+        .map(|_| issue(&d, &session, body.clone()).status)
+        .collect();
     assert_eq!(&statuses[..5], &[201; 5], "{statuses:?}");
     assert!(statuses[5..].iter().all(|s| *s == 429), "{statuses:?}");
     let limited = issue(&d, &session, body);
     assert_eq!(limited.json()["details"]["retry_after_ms"], 6_000);
-
-    let id = first.unwrap();
-    let mut codes = Vec::new();
-    for _ in 0..14 {
-        codes.push(script_of(&d, &session, &id).status);
-    }
-    assert_eq!(&codes[..10], &[200; 10], "{codes:?}");
-    assert!(codes[10..].iter().all(|c| *c == 429), "{codes:?}");
 }
 
 fn enroll_worker(d: &Deployment, secret: &str) -> sentinel_core::WorkerId {
@@ -685,7 +596,7 @@ fn enroll_worker(d: &Deployment, secret: &str) -> sentinel_core::WorkerId {
     d.store
         .writer()
         .write(move |tx| {
-            workers::redeem_bound(
+            workers::redeem(
                 tx,
                 &secret,
                 Presentation {
@@ -694,8 +605,8 @@ fn enroll_worker(d: &Deployment, secret: &str) -> sentinel_core::WorkerId {
                     name: "builder-1",
                     negotiated: negotiated(),
                 },
-                None,
                 UnixMillis::now(),
+                workers::UNATTRIBUTED,
             )
             .map(|_| ())
         })
@@ -719,12 +630,12 @@ fn enroll_worker(d: &Deployment, secret: &str) -> sentinel_core::WorkerId {
 
 #[test]
 fn an_administrator_reads_and_replaces_a_workers_host_policy_and_requests_its_uninstall() {
-    let d = deployment(Some(false));
+    let d = deployment();
     let session = administrator(&d);
     let issued = issue(
         &d,
         &session,
-        json!({ "pool": d.pool.to_string(), "transport": "direct", "cpu_millis": 4000, "priority": 5 }),
+        json!({ "pool": d.pool.to_string(), "cpu_millis": 4000, "priority": 5 }),
     );
     assert_eq!(issued.status, 201, "{}", issued.text);
     let worker = enroll_worker(&d, issued.json()["secret"].as_str().unwrap());
@@ -895,18 +806,14 @@ fn tenant_administrator(d: &Deployment) -> String {
 
 #[test]
 fn only_a_platform_administrator_reaches_any_enrollment_or_host_route() {
-    let d = deployment(Some(true));
+    let d = deployment();
     let admin = administrator(&d);
     let issued = issue(&d, &admin, json!({ "pool": d.pool.to_string() }));
     assert_eq!(issued.status, 201, "{}", issued.text);
     let issued = issued.json();
     let id = issued["id"].as_str().unwrap().to_owned();
     let worker = {
-        let direct = issue(
-            &d,
-            &admin,
-            json!({ "pool": d.pool.to_string(), "transport": "direct" }),
-        );
+        let direct = issue(&d, &admin, json!({ "pool": d.pool.to_string() }));
         enroll_worker(&d, direct.json()["secret"].as_str().unwrap())
     };
     let tenant = tenant_administrator(&d);
@@ -917,20 +824,12 @@ fn only_a_platform_administrator_reaches_any_enrollment_or_host_route() {
         ("GET", "/api/v1/admin/worker-enrollments".to_owned()),
         ("GET", format!("/api/v1/admin/worker-enrollments/{id}")),
         ("DELETE", format!("/api/v1/admin/worker-enrollments/{id}")),
-        (
-            "GET",
-            format!("/api/v1/admin/worker-enrollments/{id}/bootstrap.sh"),
-        ),
         ("GET", "/api/v1/admin/workers".to_owned()),
         ("GET", format!("/api/v1/admin/workers/{worker}/policy")),
         ("PUT", format!("/api/v1/admin/workers/{worker}/policy")),
         ("POST", format!("/api/v1/admin/workers/{worker}/uninstall")),
         ("GET", "/api/v1/admin/placement".to_owned()),
-        ("GET", "/api/v1/admin/worker-bootstrap".to_owned()),
-        (
-            "POST",
-            format!("/api/v1/admin/worker-enrollments/{id}/node-key"),
-        ),
+        ("GET", "/api/v1/admin/worker-setup".to_owned()),
     ];
     let body = json!({ "pool": d.pool.to_string() });
     for (method, path) in &routes {
@@ -954,14 +853,12 @@ fn only_a_platform_administrator_reaches_any_enrollment_or_host_route() {
         None,
         &admin.headers(),
     );
-    assert_eq!(after.json()["state"], "pending");
+    assert_eq!(after.json()["state"], "waiting");
     let events = audit_events(&d, &admin);
     for forbidden in [
         "worker-enrollment-revoked",
         "worker-uninstall-requested",
         "worker-policy-changed",
-        "worker-bootstrap-downloaded",
-        "worker-node-key-authorized",
     ] {
         assert!(!events.contains(&forbidden.to_owned()), "{forbidden}");
     }
@@ -969,12 +866,12 @@ fn only_a_platform_administrator_reaches_any_enrollment_or_host_route() {
 
 #[test]
 fn listings_show_terms_and_host_policy_and_never_a_secret() {
-    let d = deployment(Some(true));
+    let d = deployment();
     let admin = administrator(&d);
     let first = issue(
         &d,
         &admin,
-        json!({ "pool": d.pool.to_string(), "transport": "direct", "cpu_millis": 2000, "priority": 3 }),
+        json!({ "pool": d.pool.to_string(), "cpu_millis": 2000, "priority": 3 }),
     )
     .json();
     let second = issue(
@@ -1001,11 +898,7 @@ fn listings_show_terms_and_host_policy_and_never_a_secret() {
             )
         })
         .unwrap();
-    let third = issue(
-        &d,
-        &admin,
-        json!({ "pool": other.to_string(), "transport": "direct" }),
-    );
+    let third = issue(&d, &admin, json!({ "pool": other.to_string() }));
     assert_eq!(third.status, 201, "{}", third.text);
 
     let all = send(
@@ -1028,13 +921,12 @@ fn listings_show_terms_and_host_policy_and_never_a_secret() {
     let rows = listed["enrollments"].as_array().unwrap();
     assert_eq!(rows.len(), 2);
     assert!(rows.iter().all(|r| r["pool"] == d.pool.to_string()));
-    assert!(rows.iter().all(|r| r["state"] == "pending"));
-    let direct = rows.iter().find(|r| r["transport"] == "direct").unwrap();
-    assert_eq!(direct["host"]["cpu_millis"], 2000);
-    assert_eq!(direct["host"]["priority"], 3);
+    assert!(rows.iter().all(|r| r["state"] == "waiting"));
+    let limited = rows.iter().find(|r| r["id"] == first["id"]).unwrap();
+    assert_eq!(limited["host"]["cpu_millis"], 2000);
+    assert_eq!(limited["host"]["priority"], 3);
     for served in [&all.text, &narrowed.text] {
         assert!(!served.contains(&secret_a[5..]) && !served.contains(&secret_b[5..]));
-        assert!(!served.contains(TAILCAT_ADDRESS));
     }
 
     // Paging: one at a time, newest first, with a cursor.
@@ -1074,7 +966,7 @@ fn listings_show_terms_and_host_policy_and_never_a_secret() {
         .iter()
         .map(|r| r["state"].as_str().unwrap().to_owned())
         .collect();
-    assert_eq!(states.iter().filter(|s| *s == "redeemed").count(), 1);
+    assert_eq!(states.iter().filter(|s| *s == "enrolled").count(), 1);
 
     let hosts = send(&d, "GET", "/api/v1/admin/workers", None, &admin.headers());
     assert_eq!(hosts.status, 200, "{}", hosts.text);
@@ -1084,8 +976,9 @@ fn listings_show_terms_and_host_policy_and_never_a_secret() {
     let host = &listed[0];
     assert_eq!(host["id"], worker.to_string());
     assert_eq!(host["pool"], d.pool.to_string());
-    assert_eq!(host["transport"], "direct");
     assert_eq!(host["connected"], false);
+    assert_eq!(host["ready"], false);
+    assert_eq!(host["outdated"], false, "it has not said what it runs");
     assert_eq!(host["uninstall_requested_ms"], Value::Null);
     assert_eq!(host["host"]["approved"]["cpu_millis"], 2000);
     assert_eq!(host["host"]["approved"]["priority"], 3);
@@ -1093,7 +986,7 @@ fn listings_show_terms_and_host_policy_and_never_a_secret() {
     assert_eq!(host["host"]["effective"]["cpu_millis"], 2000);
     let text = hosts.to_string();
     assert!(!text.contains(&secret_a[5..]));
-    assert!(!text.contains("fingerprint") && !text.contains("node_key"));
+    assert!(!text.contains("fingerprint"));
     let elsewhere = send(
         &d,
         "GET",
@@ -1122,22 +1015,38 @@ fn listings_show_terms_and_host_policy_and_never_a_secret() {
     }
 }
 
-fn node_key_text(byte: u8) -> String {
-    format!("nodekey:{}", format!("{byte:02x}").repeat(32))
-}
-
-fn redeem_body(secret: &str, worker: WorkerId, fingerprint: &str, node_key: Option<u8>) -> Value {
-    let mut body = json!({
+fn redeem_body(secret: &str, worker: WorkerId, fingerprint: &str) -> Value {
+    json!({
         "secret": secret,
         "worker": worker.to_string(),
         "name": "build-1",
         "fingerprint": fingerprint,
         "arch": "x86_64",
-    });
-    if let Some(byte) = node_key {
-        body["node_key"] = json!(node_key_text(byte));
-    }
-    body
+    })
+}
+
+fn inspect(d: &Deployment, secret: &str) -> Reply {
+    send(
+        d,
+        "POST",
+        "/api/v1/worker-enrollments/inspect",
+        Some(&json!({ "secret": secret })),
+        &[],
+    )
+}
+
+fn issue_secret(d: &Deployment, admin: &Session) -> (String, String) {
+    let issued = issue(
+        d,
+        admin,
+        json!({ "pool": d.pool.to_string(), "cpu_millis": 2000, "priority": 3 }),
+    );
+    assert_eq!(issued.status, 201, "{}", issued.text);
+    let body = issued.json();
+    (
+        body["secret"].as_str().unwrap().to_owned(),
+        body["id"].as_str().unwrap().to_owned(),
+    )
 }
 
 fn post_redeem(d: &Deployment, body: &Value) -> Reply {
@@ -1147,25 +1056,6 @@ fn post_redeem(d: &Deployment, body: &Value) -> Reply {
         "/api/v1/worker-enrollments/redeem",
         Some(body),
         &[],
-    )
-}
-
-fn issue_secret(d: &Deployment, admin: &Session, transport: &str) -> (String, String) {
-    let issued = issue(
-        d,
-        admin,
-        json!({
-            "pool": d.pool.to_string(),
-            "transport": transport,
-            "cpu_millis": 2000,
-            "priority": 3,
-        }),
-    );
-    assert_eq!(issued.status, 201, "{}", issued.text);
-    let body = issued.json();
-    (
-        body["secret"].as_str().unwrap().to_owned(),
-        body["id"].as_str().unwrap().to_owned(),
     )
 }
 
@@ -1184,78 +1074,101 @@ const PRINT_A: &str = "111111111111111111111111111111111111111111111111111111111
 const PRINT_B: &str = "2222222222222222222222222222222222222222222222222222222222222222";
 
 #[test]
-fn a_tailcat_machine_redeems_over_https_and_gets_the_controllers_trust_data() {
-    let d = deployment(Some(true));
+fn a_machine_inspects_for_free_then_redeems_and_is_followed_until_it_connects() {
+    let d = deployment();
     let admin = administrator(&d);
-    let (secret, id) = issue_secret(&d, &admin, "tailcat");
-    let worker = WorkerId::new();
+    let (secret, id) = issue_secret(&d, &admin);
 
-    let reply = post_redeem(&d, &redeem_body(&secret, worker, PRINT_A, Some(7)));
+    // Asking what the secret is for tells the machine where to dial, spends nothing, and shows on the page.
+    for _ in 0..2 {
+        let asked = inspect(&d, &secret);
+        assert_eq!(asked.status, 200, "{}", asked.text);
+        assert_eq!(asked.header("cache-control"), Some("no-store"));
+        assert_eq!(asked.json()["controller"], ADDRESS);
+        assert_eq!(asked.json()["controller_fingerprint"], "dd".repeat(32));
+        assert_eq!(asked.json()["private"], false);
+    }
+    assert_eq!(enrollment_state(&d, &admin, &id), "installing");
+
+    let identity = Identity::generate("w").unwrap();
+    let print: String = identity
+        .fingerprint()
+        .0
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let worker = WorkerId::new();
+    let reply = post_redeem(&d, &redeem_body(&secret, worker, &print));
     assert_eq!(reply.status, 200, "{}", reply.text);
     assert_eq!(reply.header("cache-control"), Some("no-store"));
     let body = reply.json();
     assert_eq!(body["worker"], worker.to_string());
-    assert_eq!(body["pool"], d.pool.to_string());
-    assert_eq!(body["transport"], "tailcat");
-    assert_eq!(body["controller"], "10.0.0.5:7443");
-    assert_eq!(body["controller_fingerprint"], FINGERPRINT);
-    assert_eq!(body["tailcat_address"], TAILCAT_ADDRESS);
+    assert_eq!(body["name"], "build-1");
+    assert_eq!(body["pool"], "builders");
+    assert_eq!(body["controller"], ADDRESS);
+    assert_eq!(body["controller_fingerprint"], "dd".repeat(32));
     assert_eq!(body["host"]["cpu_millis"], 2000);
-    assert_eq!(body["host"]["priority"], 3);
-    assert_eq!(d.enrolled_calls.load(Ordering::SeqCst), 1);
-
-    // One transaction bound both identities, and the secret is spent.
-    let print = sentinel_auth::secret::Digest([0x11; 32]);
-    let bound = d
-        .store
-        .read(|c| workers::authenticate_bound(c, &print, &[7u8; 32]))
-        .unwrap();
-    assert_eq!((bound.id, bound.pool), (worker, d.pool));
-    assert!(
-        d.store
-            .read(|c| workers::pending_node_keys(c, UnixMillis::now()))
-            .unwrap()
-            .is_empty()
-    );
-    assert_eq!(enrollment_state(&d, &admin, &id), "redeemed");
-    let hosts = send(&d, "GET", "/api/v1/admin/workers", None, &admin.headers()).json();
-    assert_eq!(hosts["workers"][0]["id"], worker.to_string());
-    assert!(!hosts.to_string().contains(&secret[5..]));
+    assert!(!reply.text.contains(&secret[5..]));
+    assert_eq!(enrollment_state(&d, &admin, &id), "enrolled");
+    // Spent: there is nothing left to inspect.
+    assert_eq!(inspect(&d, &secret).status, 403);
 
     // The same machine repeating the call (its answer was lost) gets the same answer and no second worker.
-    let again = post_redeem(&d, &redeem_body(&secret, worker, PRINT_A, Some(7)));
+    let again = post_redeem(&d, &redeem_body(&secret, worker, &print));
     assert_eq!(again.status, 200, "{}", again.text);
     assert_eq!(again.json()["worker"], worker.to_string());
-    let hosts = send(&d, "GET", "/api/v1/admin/workers", None, &admin.headers()).json();
-    assert_eq!(hosts["workers"].as_array().unwrap().len(), 1);
-}
 
-#[test]
-fn a_direct_machine_gets_no_tailcat_address_and_the_transports_do_not_mix() {
-    let d = deployment(Some(true));
-    let admin = administrator(&d);
-    let (direct, _) = issue_secret(&d, &admin, "direct");
-    let refused = post_redeem(&d, &redeem_body(&direct, WorkerId::new(), PRINT_A, Some(7)));
-    assert_eq!(refused.status, 403, "{}", refused.text);
-    let reply = post_redeem(&d, &redeem_body(&direct, WorkerId::new(), PRINT_A, None));
-    assert_eq!(reply.status, 200, "{}", reply.text);
-    assert_eq!(reply.json()["transport"], "direct");
-    assert_eq!(reply.json()["tailcat_address"], Value::Null);
-    assert_eq!(reply.json()["controller_fingerprint"], FINGERPRINT);
-
-    let (tailcat, _) = issue_secret(&d, &admin, "tailcat");
-    let missing = post_redeem(&d, &redeem_body(&tailcat, WorkerId::new(), PRINT_B, None));
-    assert_eq!(missing.status, 403, "{}", missing.text);
+    let link = sentinel_link::session::connect(
+        &d.controller.local_addr().into(),
+        &Default::default(),
+        &sentinel_link::tls::client(identity, d.controller.fingerprint()).unwrap(),
+        worker,
+        sentinel_protocol::negotiate::Hello {
+            protocol_min: ProtocolVersion(1),
+            protocol_max: sentinel_protocol::negotiate::SUPPORTED_MAX,
+            capabilities: Capabilities::REQUIRED.union(Capabilities::ISOLATION_CONTAINER),
+            arch: Arch::X86_64,
+            software: "sentinel 0.0.1".into(),
+        },
+        sentinel_link::session::Capacity {
+            cpu_millis: 8_000,
+            memory_bytes: 16 << 30,
+        },
+    )
+    .unwrap();
+    for _ in 0..200 {
+        if enrollment_state(&d, &admin, &id) == "connected" {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let shown = send(
+        &d,
+        "GET",
+        &format!("/api/v1/admin/worker-enrollments/{id}"),
+        None,
+        &admin.headers(),
+    )
+    .json();
+    assert_eq!(shown["state"], "connected");
+    let machine = &shown["machine"];
+    assert_eq!(machine["id"], worker.to_string());
+    assert_eq!(machine["name"], "build-1");
+    assert_eq!(machine["source"], "127.0.0.1");
+    assert_eq!(machine["ready"], true);
+    assert_eq!(machine["isolation"], json!(["container"]));
+    assert_eq!(machine["outdated"], true);
+    drop(link);
 }
 
 #[test]
 fn every_way_a_secret_can_fail_is_one_answer_that_names_no_case() {
-    let d = deployment(Some(true));
+    let d = deployment();
     let admin = administrator(&d);
-    let (spent, _) = issue_secret(&d, &admin, "direct");
-    let first = post_redeem(&d, &redeem_body(&spent, WorkerId::new(), PRINT_A, None));
+    let (spent, _) = issue_secret(&d, &admin);
+    let first = post_redeem(&d, &redeem_body(&spent, WorkerId::new(), PRINT_A));
     assert_eq!(first.status, 200);
-    let (withdrawn, id) = issue_secret(&d, &admin, "direct");
+    let (withdrawn, id) = issue_secret(&d, &admin);
     let gone = send(
         &d,
         "DELETE",
@@ -1269,7 +1182,7 @@ fn every_way_a_secret_can_fail_is_one_answer_that_names_no_case() {
     let wrong = format!("sntl_{}", "ab".repeat(32));
     let answers: Vec<Reply> = [spent.as_str(), withdrawn.as_str(), wrong.as_str()]
         .into_iter()
-        .map(|secret| post_redeem(&d, &redeem_body(secret, WorkerId::new(), PRINT_B, None)))
+        .map(|secret| post_redeem(&d, &redeem_body(secret, WorkerId::new(), PRINT_B)))
         .collect();
     for answer in &answers {
         assert_eq!(answer.status, 403, "{}", answer.text);
@@ -1282,58 +1195,37 @@ fn every_way_a_secret_can_fail_is_one_answer_that_names_no_case() {
         messages.windows(2).all(|pair| pair[0] == pair[1]),
         "{messages:?}"
     );
-    assert_eq!(
-        d.enrolled_calls.load(Ordering::SeqCst),
-        1,
-        "only the real redemption notified"
-    );
+    for secret in [&spent, &withdrawn, &wrong] {
+        let answer = inspect(&d, secret);
+        assert_eq!(answer.status, 403, "{}", answer.text);
+        assert_eq!(answer.json()["message"], messages[0]);
+    }
 }
 
 #[test]
 fn a_taken_identity_is_a_conflict_that_leaves_the_secret_for_the_real_machine() {
-    let d = deployment(Some(true));
+    let d = deployment();
     let admin = administrator(&d);
-    let (first, _) = issue_secret(&d, &admin, "direct");
+    let (first, _) = issue_secret(&d, &admin);
     assert_eq!(
-        post_redeem(&d, &redeem_body(&first, WorkerId::new(), PRINT_A, None)).status,
+        post_redeem(&d, &redeem_body(&first, WorkerId::new(), PRINT_A)).status,
         200
     );
-    let (second, id) = issue_secret(&d, &admin, "direct");
-    let clash = post_redeem(&d, &redeem_body(&second, WorkerId::new(), PRINT_A, None));
+    let (second, id) = issue_secret(&d, &admin);
+    let clash = post_redeem(&d, &redeem_body(&second, WorkerId::new(), PRINT_A));
     assert_eq!(clash.status, 409, "{}", clash.text);
-    assert_eq!(enrollment_state(&d, &admin, &id), "pending");
-    let real = post_redeem(&d, &redeem_body(&second, WorkerId::new(), PRINT_B, None));
+    assert_eq!(enrollment_state(&d, &admin, &id), "waiting");
+    let real = post_redeem(&d, &redeem_body(&second, WorkerId::new(), PRINT_B));
     assert_eq!(real.status, 200, "{}", real.text);
 }
 
 #[test]
-fn a_tailcat_redemption_waits_for_the_controllers_address_and_spends_nothing() {
-    let d = deployment(Some(true));
-    let admin = administrator(&d);
-    let (secret, id) = issue_secret(&d, &admin, "tailcat");
-    let address = d._dir.path().join("address");
-    let saved = std::fs::read(&address).unwrap();
-    std::fs::remove_file(&address).unwrap();
-    let early = post_redeem(&d, &redeem_body(&secret, WorkerId::new(), PRINT_A, Some(7)));
-    assert_eq!(early.status, 429, "{}", early.text);
-    assert_eq!(enrollment_state(&d, &admin, &id), "pending");
-    std::fs::write(&address, saved).unwrap();
-    let ready = post_redeem(&d, &redeem_body(&secret, WorkerId::new(), PRINT_A, Some(7)));
-    assert_eq!(ready.status, 200, "{}", ready.text);
-}
-
-#[test]
-fn the_endpoint_is_off_without_an_api_url_and_takes_no_browser_or_oversized_requests() {
-    let off = deployment(None);
-    let reply = post_redeem(&off, &redeem_body("sntl_x", WorkerId::new(), PRINT_A, None));
-    assert_eq!(reply.status, 404);
-
-    let d = deployment(Some(false));
+fn redemption_takes_no_browser_or_oversized_requests() {
+    let d = deployment();
     let valid = redeem_body(
         &format!("sntl_{}", "cd".repeat(32)),
         WorkerId::new(),
         PRINT_A,
-        None,
     );
     let browser = send(
         &d,
@@ -1362,14 +1254,14 @@ fn the_endpoint_is_off_without_an_api_url_and_takes_no_browser_or_oversized_requ
 
 #[test]
 fn guessing_is_rate_limited_per_address_and_the_audit_trail_stays_small() {
-    let d = deployment(Some(true));
+    let d = deployment();
     let admin = administrator(&d);
     let mut statuses = Vec::new();
     // Each request is a new connection from the trusted loopback proxy, so the client address is the forwarded
     // one; without it every connection would be keyed alone.
     for _ in 0..8 {
         let secret = format!("sntl_{}", "ef".repeat(32));
-        let body = redeem_body(&secret, WorkerId::new(), PRINT_A, None);
+        let body = redeem_body(&secret, WorkerId::new(), PRINT_A);
         statuses.push(
             send(
                 &d,
@@ -1388,322 +1280,52 @@ fn guessing_is_rate_limited_per_address_and_the_audit_trail_stays_small() {
         .filter(|e| *e == "worker-enrollment-refused")
         .count();
     assert_eq!(refused, 5);
+
+    // Who guesses does not lock out a machine with a good secret behind the same address.
+    let (secret, _) = issue_secret(&d, &admin);
+    for path in ["inspect", "redeem"] {
+        let body = match path {
+            "inspect" => json!({ "secret": secret }),
+            _ => redeem_body(&secret, WorkerId::new(), PRINT_A),
+        };
+        let reply = send(
+            &d,
+            "POST",
+            &format!("/api/v1/worker-enrollments/{path}"),
+            Some(&body),
+            &[("x-forwarded-for", "198.51.100.7")],
+        );
+        assert_eq!(reply.status, 200, "{path}: {}", reply.text);
+    }
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
-    ring::digest::digest(&ring::digest::SHA256, bytes)
+    aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, bytes)
         .as_ref()
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect()
 }
 
-fn options(d: &Deployment, session: &Session) -> Reply {
-    send(
-        d,
-        "GET",
-        "/api/v1/admin/worker-bootstrap",
-        None,
-        &session.headers(),
-    )
-}
-
-#[test]
-fn the_options_route_states_what_can_be_issued_and_the_digest_of_the_script_served() {
-    let d = deployment(Some(true));
-    assert_eq!(
-        send(&d, "GET", "/api/v1/admin/worker-bootstrap", None, &[]).status,
-        401
-    );
-    let tenant = tenant_administrator(&d);
-    let refused = send(
-        &d,
-        "GET",
-        "/api/v1/admin/worker-bootstrap",
-        None,
-        &[("authorization", tenant.as_str())],
-    );
-    assert!(matches!(refused.status, 403 | 404), "{}", refused.text);
-
-    let admin = administrator(&d);
-    let listed = options(&d, &admin);
-    assert_eq!(listed.status, 200, "{}", listed.text);
-    assert_eq!(listed.header("cache-control"), Some("no-store"));
-    let o = listed.json();
-    assert_eq!(o["configured"], true);
-    assert_eq!(o["release_version"], "0.1.0");
-    assert_eq!(o["redeem"], "https");
-    assert_eq!(o["archs"], json!(["x86_64", "aarch64"]));
-    assert_eq!(o["transports"]["direct"]["available"], true);
-    assert_eq!(o["transports"]["tailcat"]["available"], true);
-    assert_eq!(o["transports"]["tailcat"]["address_ready"], true);
-    assert_eq!(o["transports"]["tailcat"]["helper_version"], "0.6.0");
-
-    // The digest names the exact bytes the download serves, and the issue answer repeats it.
-    for (transport, tailcat) in [("tailcat", true), ("direct", false)] {
-        let issued = issue(
-            &d,
-            &admin,
-            json!({ "pool": d.pool.to_string(), "transport": transport }),
-        );
-        assert_eq!(issued.status, 201, "{}", issued.text);
-        let issued = issued.json();
-        let served = script_of(&d, &admin, issued["id"].as_str().unwrap());
-        assert_eq!(served.status, 200, "{}", served.text);
-        let digest = sha256_hex(served.text.as_bytes());
-        assert_eq!(o["transports"][transport]["bootstrap_sha256"], digest);
-        assert_eq!(issued["bootstrap_sha256"], digest);
-        assert_eq!(issued["redeem"], "https");
-        assert_eq!(tailcat, issued["tailcat_address"].is_string());
-        // Nothing the options carry is a credential, before or after an issue.
-        let after = options(&d, &admin);
-        assert_eq!(after.json(), o);
-        let secret = issued["secret"].as_str().unwrap();
-        assert!(!after.text.contains(&secret[5..]) && !after.text.contains(TAILCAT_ADDRESS));
-    }
-    assert_ne!(
-        o["transports"]["direct"]["bootstrap_sha256"],
-        o["transports"]["tailcat"]["bootstrap_sha256"]
-    );
-
-    // A controller that has not written its Tailcat address yet says so, before an administrator tries.
-    std::fs::remove_file(d._dir.path().join("address")).unwrap();
-    let waiting = options(&d, &admin).json();
-    assert_eq!(waiting["transports"]["tailcat"]["available"], true);
-    assert_eq!(waiting["transports"]["tailcat"]["address_ready"], false);
-}
-
-#[test]
-fn the_options_say_when_enrollment_is_unconfigured_or_direct_only_or_redeems_over_the_link() {
-    let off = deployment(None);
-    let admin = administrator(&off);
-    let answer = options(&off, &admin);
-    assert_eq!(answer.status, 200, "{}", answer.text);
-    assert_eq!(answer.json(), json!({ "configured": false }));
-
-    let direct = deployment(Some(false));
-    let admin = administrator(&direct);
-    let o = options(&direct, &admin).json();
-    assert_eq!(o["configured"], true);
-    assert_eq!(o["transports"]["direct"]["available"], true);
-    assert_eq!(o["transports"]["tailcat"]["available"], false);
-    assert_eq!(o["transports"]["tailcat"]["address_ready"], false);
-    assert_eq!(o["transports"]["tailcat"]["helper_version"], Value::Null);
-    assert_eq!(o["transports"]["tailcat"]["bootstrap_sha256"], Value::Null);
-
-    let link = deployment_with(Some(true), false);
-    let admin = administrator(&link);
-    assert_eq!(options(&link, &admin).json()["redeem"], "link");
-    let issued = issue(&link, &admin, json!({ "pool": link.pool.to_string() }));
-    assert_eq!(issued.json()["redeem"], "link");
-}
-
-fn node_key_path(enrollment: &str) -> String {
-    format!("/api/v1/admin/worker-enrollments/{enrollment}/node-key")
-}
-
-fn post_node_key(
-    d: &Deployment,
-    headers: &[(&str, &str)],
-    enrollment: &str,
-    worker: WorkerId,
-    key: u8,
-) -> Reply {
-    send(
-        d,
-        "POST",
-        &node_key_path(enrollment),
-        Some(&json!({ "worker": worker.to_string(), "node_key": node_key_text(key) })),
-        headers,
-    )
-}
-
-fn pending_keys(d: &Deployment) -> Vec<(WorkerId, [u8; 32])> {
-    d.store
-        .read(|c| workers::pending_node_keys(c, UnixMillis::now()))
-        .unwrap()
-}
-
-#[test]
-fn authorizing_a_node_key_needs_a_fresh_step_up_and_wakes_the_allow_list_pass() {
-    let d = deployment_with(Some(true), false);
-    let admin = administrator(&d);
-    let (_, id) = issue_secret(&d, &admin, "tailcat");
-    let worker = WorkerId::new();
-
-    assert_eq!(post_node_key(&d, &[], &id, worker, 7).status, 401);
-    // A browser session without a recent second factor is told to step up, and nothing is admitted.
-    let cold = sign_in(&d);
-    let asked = post_node_key(&d, &cold.headers(), &id, worker, 7);
-    assert_eq!(asked.status, 403, "{}", asked.text);
-    assert_eq!(asked.json()["details"]["step_up"], true);
-    // A bearer token never steps up: admitting a key to the Tailcat network stays a browser or host-local act.
-    let granted = tokens::provision(
-        &d.store,
-        Grant::new(d.root, "ops", Permissions::ALL),
-        UnixMillis::now(),
-    )
-    .unwrap();
-    let bearer = format!("Bearer {}", sentinel_auth::token::format(&granted.secret));
-    let by_token = post_node_key(&d, &[("authorization", &bearer)], &id, worker, 7);
-    assert_eq!(by_token.status, 403, "{}", by_token.text);
-    assert!(pending_keys(&d).is_empty());
-    assert_eq!(d.enrolled_calls.load(Ordering::SeqCst), 0);
-
-    let done = post_node_key(&d, &admin.headers(), &id, worker, 7);
-    assert_eq!(done.status, 204, "{}", done.text);
-    assert_eq!(pending_keys(&d), vec![(worker, [7; 32])]);
-    assert_eq!(d.enrolled_calls.load(Ordering::SeqCst), 1);
-    let audit = send(
-        &d,
-        "GET",
-        "/api/v1/admin/audit?limit=100",
-        None,
-        &admin.headers(),
-    );
-    assert!(audit_events(&d, &admin).contains(&"worker-node-key-authorized".to_owned()));
-    assert!(!audit.text.contains(&"07".repeat(32)) && !audit.text.contains(&worker.to_string()));
-
-    // The same pair again is the same answer.
-    let again = post_node_key(&d, &admin.headers(), &id, worker, 7);
-    assert_eq!(again.status, 204, "{}", again.text);
-    assert_eq!(pending_keys(&d).len(), 1);
-}
-
-#[test]
-fn a_node_key_conflict_is_a_plain_409_that_changes_nothing() {
-    let d = deployment_with(Some(true), false);
-    let admin = administrator(&d);
-    let (_, first) = issue_secret(&d, &admin, "tailcat");
-    let (_, second) = issue_secret(&d, &admin, "tailcat");
-    let worker = WorkerId::new();
-    assert_eq!(
-        post_node_key(&d, &admin.headers(), &first, worker, 7).status,
-        204
-    );
-
-    // A second, different pair for the same enrollment.
-    let other = post_node_key(&d, &admin.headers(), &first, worker, 8);
-    assert_eq!(other.status, 409, "{}", other.text);
-    // A key another pending enrollment already holds.
-    let taken = post_node_key(&d, &admin.headers(), &second, WorkerId::new(), 7);
-    assert_eq!(taken.status, 409, "{}", taken.text);
-    assert_eq!(pending_keys(&d), vec![(worker, [7; 32])]);
-}
-
-#[test]
-fn a_node_key_is_refused_for_what_cannot_take_one() {
-    let d = deployment_with(Some(true), false);
-    let admin = administrator(&d);
-    let (_, direct) = issue_secret(&d, &admin, "direct");
-    let (_, spent) = issue_secret(&d, &admin, "tailcat");
-    let worker = WorkerId::new();
-
-    let on_direct = post_node_key(&d, &admin.headers(), &direct, worker, 7);
-    assert_eq!(on_direct.status, 400, "{}", on_direct.text);
-    let unknown = post_node_key(
-        &d,
-        &admin.headers(),
-        "tok_00000000-0000-4000-8000-000000000000",
-        worker,
-        7,
-    );
-    assert_eq!(unknown.status, 404, "{}", unknown.text);
-    // Withdrawn: a spent or expired enrollment takes the same path.
-    let revoked: sentinel_core::TokenId = spent.parse().unwrap();
-    d.store
-        .writer()
-        .write(move |tx| {
-            workers::revoke_enrollment(tx, Authority::HostLocal, revoked, UnixMillis::now())
-        })
-        .unwrap();
-    let late = post_node_key(&d, &admin.headers(), &spent, worker, 7);
-    assert_eq!(late.status, 409, "{}", late.text);
-    assert!(pending_keys(&d).is_empty());
-    assert_eq!(d.enrolled_calls.load(Ordering::SeqCst), 0);
-
-    // Malformed input is refused before anything is charged or written.
-    let path = node_key_path(&spent);
-    for body in [
-        json!({ "worker": worker.to_string(), "node_key": "nodekey:abc" }),
-        json!({ "worker": worker.to_string(), "node_key": "7".repeat(64) }),
-        json!({ "worker": worker.to_string(), "node_key": node_key_text(7).to_uppercase() }),
-        json!({ "worker": "not-a-worker", "node_key": node_key_text(7) }),
-        json!({ "worker": worker.to_string() }),
-        json!({ "worker": worker.to_string(), "node_key": node_key_text(7), "extra": 1 }),
-    ] {
-        let refused = send(&d, "POST", &path, Some(&body), &admin.headers());
-        assert_eq!(refused.status, 400, "{body}: {}", refused.text);
-    }
-    assert!(pending_keys(&d).is_empty());
-}
-
-#[test]
-fn node_key_authorizations_share_the_issuing_rate_limit() {
-    let d = deployment_with(Some(true), false);
-    let admin = administrator(&d);
-    let (_, id) = issue_secret(&d, &admin, "tailcat");
-    let worker = WorkerId::new();
-    let statuses: Vec<u16> = (0..7)
-        .map(|_| post_node_key(&d, &admin.headers(), &id, worker, 7).status)
-        .collect();
-    assert_eq!(&statuses[..4], &[204; 4], "{statuses:?}");
-    assert!(statuses[4..].iter().all(|s| *s == 429), "{statuses:?}");
-    let limited = post_node_key(&d, &admin.headers(), &id, worker, 7);
-    assert_eq!(limited.json()["details"]["retry_after_ms"], 6_000);
-}
-
-#[test]
-fn a_redemption_over_https_binds_only_the_authorized_worker_and_key() {
-    let d = deployment(Some(true));
-    let admin = administrator(&d);
-    let (secret, id) = issue_secret(&d, &admin, "tailcat");
-    let worker = WorkerId::new();
-    assert_eq!(
-        post_node_key(&d, &admin.headers(), &id, worker, 7).status,
-        204
-    );
-
-    // Another identifier, or another key, cannot spend a secret that was authorized for this pair.
-    let stranger = post_redeem(&d, &redeem_body(&secret, WorkerId::new(), PRINT_A, Some(7)));
-    assert_eq!(stranger.status, 403, "{}", stranger.text);
-    let wrong_key = post_redeem(&d, &redeem_body(&secret, worker, PRINT_A, Some(8)));
-    assert_eq!(wrong_key.status, 403, "{}", wrong_key.text);
-    assert_eq!(enrollment_state(&d, &admin, &id), "pending");
-
-    let reply = post_redeem(&d, &redeem_body(&secret, worker, PRINT_A, Some(7)));
-    assert_eq!(reply.status, 200, "{}", reply.text);
-    assert_eq!(reply.json()["worker"], worker.to_string());
-    assert_eq!(enrollment_state(&d, &admin, &id), "redeemed");
-    // Spent: no further authorization, and the key leaves the pending list for the worker's own.
-    let spent = post_node_key(&d, &admin.headers(), &id, worker, 7);
-    assert_eq!(spent.status, 409, "{}", spent.text);
-    assert!(pending_keys(&d).is_empty());
-}
-
 #[test]
 fn no_credential_outlives_the_issuing_response() {
-    let d = deployment(Some(true));
+    let d = deployment();
     let admin = administrator(&d);
-    let issued = issue(
-        &d,
-        &admin,
-        json!({ "pool": d.pool.to_string(), "transport": "tailcat" }),
-    );
+    let issued = issue(&d, &admin, json!({ "pool": d.pool.to_string() }));
     assert_eq!(issued.status, 201, "{}", issued.text);
     let issued = issued.json();
     let (id, secret) = (
         issued["id"].as_str().unwrap().to_owned(),
         issued["secret"].as_str().unwrap().to_owned(),
     );
-    let canaries = [&secret[5..], TAILCAT_ADDRESS];
+    let canaries = [&secret[5..]];
 
     // Every read an administrator has, before the machine redeems.
     let reads = [
         "/api/v1/admin/worker-enrollments".to_owned(),
         format!("/api/v1/admin/worker-enrollments/{id}"),
-        format!("/api/v1/admin/worker-enrollments/{id}/bootstrap.sh"),
-        "/api/v1/admin/worker-bootstrap".to_owned(),
+        "/api/v1/admin/worker-setup".to_owned(),
+        "/api/v1/worker/install.sh".to_owned(),
         "/api/v1/admin/workers".to_owned(),
         "/api/v1/admin/placement".to_owned(),
         "/api/v1/admin/pools".to_owned(),
@@ -1716,14 +1338,13 @@ fn no_credential_outlives_the_issuing_response() {
         served.push(format!("{path}\n{:?}\n{}", reply.headers, reply.text));
     }
 
-    // The machine redeems: its answer is the one place the address is meant to reach, and it never repeats the secret.
-    let reply = post_redeem(&d, &redeem_body(&secret, WorkerId::new(), PRINT_A, Some(7)));
+    // The machine redeems: its answer never repeats the secret.
+    let reply = post_redeem(&d, &redeem_body(&secret, WorkerId::new(), PRINT_A));
     assert_eq!(reply.status, 200, "{}", reply.text);
-    assert!(reply.text.contains(TAILCAT_ADDRESS));
     assert!(!reply.text.contains(&secret[5..]));
-    // Another enrollment is withdrawn, and a direct one issued and redeemed.
-    let (direct_secret, direct_id) = issue_secret(&d, &admin, "direct");
-    let (_, withdrawn) = issue_secret(&d, &admin, "tailcat");
+    // Another enrollment is withdrawn, and one more issued and redeemed.
+    let (direct_secret, direct_id) = issue_secret(&d, &admin);
+    let (_, withdrawn) = issue_secret(&d, &admin);
     let gone = send(
         &d,
         "DELETE",
@@ -1732,10 +1353,7 @@ fn no_credential_outlives_the_issuing_response() {
         &admin.headers(),
     );
     assert_eq!(gone.status, 204);
-    let direct = post_redeem(
-        &d,
-        &redeem_body(&direct_secret, WorkerId::new(), PRINT_B, None),
-    );
+    let direct = post_redeem(&d, &redeem_body(&direct_secret, WorkerId::new(), PRINT_B));
     assert_eq!(direct.status, 200, "{}", direct.text);
     assert!(!direct.text.contains(&direct_secret[5..]));
 
@@ -1759,7 +1377,7 @@ fn no_credential_outlives_the_issuing_response() {
         assert!(!served.contains(canary), "{canary} in an answer");
     }
 
-    // Only the digest of the secret is stored; the address is never stored by the API at all.
+    // Only the digest of the secret is stored.
     let mut files = 0;
     for entry in std::fs::read_dir(d._dir.path()).unwrap() {
         let path = entry.unwrap().path();
@@ -1782,12 +1400,12 @@ fn no_credential_outlives_the_issuing_response() {
 #[test]
 fn a_member_and_a_tenant_administrator_are_refused_the_policy_routes_and_a_platform_administrator_is_not()
  {
-    let d = deployment(Some(false));
+    let d = deployment();
     let admin = administrator(&d);
     let issued = issue(
         &d,
         &admin,
-        json!({ "pool": d.pool.to_string(), "transport": "direct", "cpu_millis": 4000, "priority": 5 }),
+        json!({ "pool": d.pool.to_string(), "cpu_millis": 4000, "priority": 5 }),
     );
     assert_eq!(issued.status, 201, "{}", issued.text);
     let worker = enroll_worker(&d, issued.json()["secret"].as_str().unwrap());
@@ -1901,13 +1519,9 @@ fn run_job_on(d: &Deployment, pool: PoolId, worker: WorkerId) {
 
 #[test]
 fn a_reduction_under_running_work_shows_the_over_cap_state_and_a_raise_never_passes_the_report() {
-    let d = deployment(Some(false));
+    let d = deployment();
     let admin = administrator(&d);
-    let issued = issue(
-        &d,
-        &admin,
-        json!({ "pool": d.pool.to_string(), "transport": "direct" }),
-    );
+    let issued = issue(&d, &admin, json!({ "pool": d.pool.to_string() }));
     assert_eq!(issued.status, 201, "{}", issued.text);
     let worker = enroll_worker(&d, issued.json()["secret"].as_str().unwrap());
     run_job_on(&d, d.pool, worker);
@@ -1972,13 +1586,9 @@ fn a_reduction_under_running_work_shows_the_over_cap_state_and_a_raise_never_pas
 
 #[test]
 fn an_unknown_or_revoked_worker_is_not_found_and_a_malformed_identifier_is_invalid() {
-    let d = deployment(Some(false));
+    let d = deployment();
     let admin = administrator(&d);
-    let issued = issue(
-        &d,
-        &admin,
-        json!({ "pool": d.pool.to_string(), "transport": "direct" }),
-    );
+    let issued = issue(&d, &admin, json!({ "pool": d.pool.to_string() }));
     let worker = enroll_worker(&d, issued.json()["secret"].as_str().unwrap());
     d.store
         .writer()

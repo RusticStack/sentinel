@@ -206,6 +206,7 @@ pub const MIGRATIONS: &[(u32, &str)] = &[
     (90, include_str!("migrations/090_worker_actions_cache.sql")),
     (91, include_str!("migrations/091_reserved.sql")),
     (92, include_str!("migrations/092_secret_destruction.sql")),
+    (93, include_str!("migrations/093_run_feed.sql")),
 ];
 
 pub const LATEST: u32 = MIGRATIONS[MIGRATIONS.len() - 1].0;
@@ -236,6 +237,8 @@ pub const READABLE_BY: &[(u32, u32)] = &[
     (90, 89),
     // No statement.
     (91, 90),
+    // New columns with defaults, which no older statement reads; triggers keep the run's state for an older writer.
+    (93, 92),
 ];
 
 pub fn readable_by(version: u32) -> u32 {
@@ -306,11 +309,11 @@ mod tests {
         ),
         (
             62,
-            "an older controller would redeem enrollments without binding the node key or copying the approved host policy, and would report capacity without the ceilings",
+            "an older controller would redeem enrollments without copying the approved host policy, and would report capacity without the ceilings",
         ),
         (
             63,
-            "an older controller would write a capacity report without the reported-host columns and would redeem a Tailcat enrollment without the authorized node key",
+            "an older controller would write a capacity report without the reported-host columns",
         ),
         (
             66,

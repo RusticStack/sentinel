@@ -1,16 +1,18 @@
-//! Runner mode end to end on the link: a queued GitHub job becomes demand, the scheduler leases a
-//! worker's capacity for it, the configuration is made through the App and delivered once, and a
-//! runner nobody handed work to is de-registered and stopped at its bound.
+//! Runner mode end to end on the controller: queued GitHub jobs become runners on a real worker session, and every
+//! way a runner or its job can end.
 //!
-//! GitHub is a recorded fake on loopback; the worker is a real session process in this test.
+//! GitHub is a model on loopback that behaves as its documentation says: it lists runners by name, keeps a busy one,
+//! refuses a second runner of a name, hands out jobs by its own choice, and answers a request only to a token that
+//! has the permission for it.
 
 use std::{
+    collections::HashMap,
     io::{Read, Write},
     net::{SocketAddr, TcpListener, TcpStream},
     path::PathBuf,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU16, Ordering},
     },
     thread,
     time::{Duration, Instant},
@@ -19,7 +21,7 @@ use std::{
 use sentinel_auth::sealed::Key;
 use sentinel_auth::secret::Secret;
 use sentinel_core::{
-    AttemptId, PoolId, RepoId, RunnerClass, TenantId, UnixMillis, UserId, WorkerId,
+    AttemptId, PoolId, RepoId, RunnerClass, RunnerLeaseId, TenantId, UnixMillis, UserId, WorkerId,
     auth::{Namespace, Permissions as P, Principal},
 };
 use sentinel_link::{
@@ -27,46 +29,75 @@ use sentinel_link::{
     controller::Controller,
     identity::Identity,
     runner::Policy,
-    session::{self, ArtifactCode, Capacity, Executor, Offer, RunnerLeaseWire},
+    session::{self, Capacity, Executor, Offer, RunnerLeaseWire},
     worker,
 };
 use sentinel_protocol::{
-    negotiate::{Arch, Capabilities, Hello, Profile, ProtocolVersion},
+    negotiate::{Arch, Capabilities, Hello, Profile, ProtocolVersion, SUPPORTED_MAX},
     source::{Binding, Credential},
 };
 use sentinel_store::{
     Durability, Store,
     auth::{self, Authority, NamespaceKind, provisioning},
     registration,
+    runner::{self, JobState, Observed},
+    runner_lease::{self, Lease},
     sources::{self, Update},
     sources_forge, tenancy, workers,
 };
+use serde_json::{Value, json};
 
 const CLASS: &str = "sentinel-4vcpu-ubuntu-2404";
 const REMOTE: &str = "https://github.com/acme/app.git";
+/// The runner group the deployment names.
+const GROUP: u64 = 3;
+/// Longer than any test here: nothing idles out and nothing is compared.
+const NEVER: i64 = 3_600_000;
 
 fn at(ms: i64) -> UnixMillis {
     UnixMillis(ms)
 }
 
-// ---------------------------------------------------------------- GitHub, recorded
+// ---------------------------------------------------------------- GitHub, by its documentation
+
+#[derive(Clone)]
+struct Registered {
+    id: u64,
+    name: String,
+    busy: bool,
+}
+
+struct Job {
+    id: u64,
+    run: u64,
+    status: &'static str,
+    conclusion: Option<&'static str>,
+    runner: Option<String>,
+    labels: Vec<&'static str>,
+}
+
+struct Model {
+    visibility: &'static str,
+    group_admits_public: bool,
+    runners: Vec<Registered>,
+    jobs: Vec<Job>,
+    registered: u64,
+    removed: Vec<u64>,
+    /// Register the next runner, and lose the answer.
+    lose_answer: bool,
+    /// Every request takes this long.
+    delay: Duration,
+    canary: Option<String>,
+    requests: Vec<String>,
+    /// The permissions each token was given.
+    tokens: HashMap<String, Value>,
+}
 
 struct Github {
     addr: SocketAddr,
-    data: Arc<Mutex<Scripted>>,
+    model: Arc<Mutex<Model>>,
     stop: Arc<AtomicBool>,
     thread: Option<thread::JoinHandle<()>>,
-}
-
-#[derive(Default)]
-struct Scripted {
-    /// What the fake GitHub puts in the configuration it issues, when set.
-    canary: Option<String>,
-    requests: Vec<(String, String, String)>,
-    queued_runs: Vec<serde_json::Value>,
-    queued_jobs: Vec<serde_json::Value>,
-    generated: AtomicUsize,
-    removed: AtomicUsize,
 }
 
 impl Github {
@@ -74,17 +105,29 @@ impl Github {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let addr = listener.local_addr().unwrap();
-        let data = Arc::new(Mutex::new(Scripted::default()));
+        let model = Arc::new(Mutex::new(Model {
+            visibility: "private",
+            group_admits_public: false,
+            runners: Vec::new(),
+            jobs: Vec::new(),
+            registered: 0,
+            removed: Vec::new(),
+            lose_answer: false,
+            delay: Duration::ZERO,
+            canary: None,
+            requests: Vec::new(),
+            tokens: HashMap::new(),
+        }));
         let stop = Arc::new(AtomicBool::new(false));
         let thread = {
-            let (data, stop) = (Arc::clone(&data), Arc::clone(&stop));
+            let (model, stop) = (Arc::clone(&model), Arc::clone(&stop));
             thread::spawn(move || {
                 while !stop.load(Ordering::Acquire) {
                     match listener.accept() {
                         Ok((stream, _)) => {
                             let _ = stream.set_nonblocking(false);
-                            let data = Arc::clone(&data);
-                            thread::spawn(move || serve(stream, &data));
+                            let model = Arc::clone(&model);
+                            thread::spawn(move || serve(stream, &model));
                         }
                         Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                             thread::sleep(Duration::from_millis(5));
@@ -96,38 +139,59 @@ impl Github {
         };
         Github {
             addr,
-            data,
+            model,
             stop,
             thread: Some(thread),
         }
     }
 
-    fn endpoint(&self) -> String {
-        format!("http://{}", self.addr)
+    fn model(&self) -> std::sync::MutexGuard<'_, Model> {
+        self.model.lock().unwrap()
     }
 
-    fn generated(&self) -> usize {
-        self.data.lock().unwrap().generated.load(Ordering::SeqCst)
+    fn registered(&self) -> u64 {
+        self.model().registered
     }
 
-    fn removed(&self) -> usize {
-        self.data.lock().unwrap().removed.load(Ordering::SeqCst)
+    fn removed(&self) -> Vec<u64> {
+        self.model().removed.clone()
     }
 
-    /// Every request the fake GitHub was asked, in order.
-    fn requests(&self) -> Vec<(String, String, String)> {
-        self.data.lock().unwrap().requests.clone()
+    /// The runners GitHub still has.
+    fn runners(&self) -> Vec<Registered> {
+        self.model().runners.clone()
     }
 
-    /// Issues a configuration containing `canary`, the way a real one carries a token.
-    fn with_canary(&self, canary: &str) {
-        self.data.lock().unwrap().canary = Some(canary.to_owned());
+    fn job(&self, id: u64, run: u64, labels: Vec<&'static str>) {
+        self.model().jobs.push(Job {
+            id,
+            run,
+            status: "queued",
+            conclusion: None,
+            runner: None,
+            labels,
+        });
     }
 
-    fn queue(&self, runs: Vec<serde_json::Value>, jobs: Vec<serde_json::Value>) {
-        let mut data = self.data.lock().unwrap();
-        data.queued_runs = runs;
-        data.queued_jobs = jobs;
+    /// GitHub hands the job to the runner of that name.
+    fn hand(&self, job: u64, runner: &str) {
+        let mut model = self.model();
+        if let Some(found) = model.runners.iter_mut().find(|r| r.name == runner) {
+            found.busy = true;
+        }
+        let job = model.jobs.iter_mut().find(|j| j.id == job).unwrap();
+        (job.status, job.runner) = ("in_progress", Some(runner.to_owned()));
+    }
+
+    /// The job ends, and the ephemeral runner that had it is gone with it.
+    fn finish(&self, job: u64, conclusion: &'static str) {
+        let mut model = self.model();
+        let job = model.jobs.iter_mut().find(|j| j.id == job).unwrap();
+        (job.status, job.conclusion) = ("completed", Some(conclusion));
+        let runner = job.runner.clone();
+        model
+            .runners
+            .retain(|r| Some(r.name.as_str()) != runner.as_deref());
     }
 }
 
@@ -140,38 +204,85 @@ impl Drop for Github {
     }
 }
 
-fn serve(mut stream: TcpStream, data: &Arc<Mutex<Scripted>>) {
+fn serve(mut stream: TcpStream, model: &Mutex<Model>) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
-    loop {
-        let Some((method, path, _body)) = read_request(&mut stream) else {
+    while let Some((method, path, token, body)) = read_request(&mut stream) {
+        let delay = model.lock().unwrap().delay;
+        thread::sleep(delay);
+        let Some((status, reply)) =
+            answer(&mut model.lock().unwrap(), &method, &path, &token, &body)
+        else {
             return;
         };
-        let (status, reply) = answer(data, &method, &path);
         let text = if status == 204 {
             String::new()
         } else {
             reply.to_string()
         };
         let response = format!(
-            "HTTP/1.1 {status} X\r\ncontent-length: {}\r\ncontent-type: application/json\r\nconnection: keep-alive\r\n\r\n",
+            "HTTP/1.1 {status} X\r\ncontent-length: {}\r\ncontent-type: application/json\r\nconnection: keep-alive\r\n\r\n{text}",
             text.len()
         );
-        if stream.write_all(response.as_bytes()).is_err()
-            || stream.write_all(text.as_bytes()).is_err()
-        {
+        if stream.write_all(response.as_bytes()).is_err() {
             return;
         }
     }
 }
 
-fn answer(data: &Arc<Mutex<Scripted>>, method: &str, path: &str) -> (u16, serde_json::Value) {
-    let mut data = data.lock().unwrap();
-    data.requests
-        .push((method.to_owned(), path.to_owned(), String::new()));
-    if method == "GET" && path.starts_with("/app/installations/") {
-        return (
+fn runner_json(runner: &Registered) -> Value {
+    json!({
+        "id": runner.id,
+        "name": runner.name,
+        "os": "linux",
+        "status": if runner.busy { "online" } else { "offline" },
+        "busy": runner.busy,
+        "ephemeral": true,
+        "labels": [{"id": 1, "name": CLASS, "type": "custom"}],
+    })
+}
+
+/// The documented job object: nothing in it says where the commit comes from.
+fn job_json(job: &Job) -> Value {
+    json!({
+        "id": job.id,
+        "run_id": job.run,
+        "run_attempt": 1,
+        "head_sha": "a".repeat(40),
+        "head_branch": "main",
+        "name": "build",
+        "status": job.status,
+        "conclusion": job.conclusion,
+        "labels": job.labels,
+        "runner_id": job.runner.as_ref().map(|_| 1),
+        "runner_name": job.runner,
+        "runner_group_id": null,
+        "runner_group_name": null,
+    })
+}
+
+/// One answer, or none when the connection is dropped instead.
+fn answer(
+    m: &mut Model,
+    method: &str,
+    target: &str,
+    token: &str,
+    body: &Value,
+) -> Option<(u16, Value)> {
+    m.requests.push(format!("{method} {target}"));
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    let asked = |name: &str| {
+        query
+            .split('&')
+            .filter_map(|pair| pair.split_once('='))
+            .find(|(key, _)| *key == name)
+            .map(|(_, value)| value)
+    };
+    let not_found = (404, json!({"message": "Not Found"}));
+    let invalid = (422, json!({"message": "Validation Failed"}));
+    if method == "GET" && path == "/app/installations/7" {
+        return Some((
             200,
-            serde_json::json!({
+            json!({
                 "id": 7,
                 "app_id": 1,
                 "suspended_at": null,
@@ -183,97 +294,205 @@ fn answer(data: &Arc<Mutex<Scripted>>, method: &str, path: &str) -> (u16, serde_
                     "organization_self_hosted_runners": "write",
                 },
             }),
-        );
+        ));
     }
     if method == "POST" && path.ends_with("/access_tokens") {
+        let mut permissions = body["permissions"].clone();
+        permissions["metadata"] = json!("read");
+        let secret = format!("ghs_{}", m.tokens.len());
+        m.tokens.insert(secret.clone(), permissions.clone());
         let expiry = (time::OffsetDateTime::now_utc() + time::Duration::minutes(55))
             .format(&time::format_description::well_known::Rfc3339)
-            .expect("expiry");
-        return (
+            .unwrap();
+        return Some((
             201,
-            serde_json::json!({
-                "token": "ghs_runner_token",
-                "expires_at": expiry,
-                "permissions": {
-                    "organization_self_hosted_runners": "write",
-                    "metadata": "read",
-                },
+            json!({"token": secret, "expires_at": expiry, "permissions": permissions}),
+        ));
+    }
+    let needs = if path.starts_with("/orgs/acme/actions/") {
+        ("organization_self_hosted_runners", "write")
+    } else if path.starts_with("/repos/acme/app/actions/") {
+        ("actions", "read")
+    } else {
+        ("metadata", "read")
+    };
+    if m.tokens
+        .get(token)
+        .is_none_or(|granted| granted[needs.0] != needs.1)
+    {
+        return Some((
+            403,
+            json!({"message": "Resource not accessible by integration"}),
+        ));
+    }
+    let parts: Vec<&str> = path.trim_matches('/').split('/').collect();
+    Some(match (method, parts.as_slice()) {
+        ("GET", ["repositories", "42"]) => (
+            200,
+            json!({
+                "id": 42,
+                "owner": {"id": 73},
+                "clone_url": REMOTE,
+                "private": m.visibility != "public",
+                "visibility": m.visibility,
             }),
-        );
-    }
-    if method == "GET" && path.starts_with("/repositories/") {
-        return (
+        ),
+        ("GET", ["orgs", "acme", "actions", "runner-groups", "3"]) => (
             200,
-            serde_json::json!({"id": 42, "owner": {"id": 73}, "clone_url": REMOTE}),
-        );
-    }
-    if method == "POST" && path.ends_with("/actions/runners/generate-jitconfig") {
-        let serial = data.generated.fetch_add(1, Ordering::SeqCst) + 1;
-        return (
-            201,
-            serde_json::json!({
-                "runner": {"id": 90 + serial},
-                "encoded_jit_config": match &data.canary {
-                    Some(canary) => canary.clone(),
-                    None => format!("jit-config-{serial}"),
-                },
+            json!({
+                "id": 3,
+                "name": "sentinel",
+                "visibility": "all",
+                "default": false,
+                "inherited": false,
+                "allows_public_repositories": m.group_admits_public,
             }),
-        );
-    }
-    if method == "DELETE" && path.contains("/actions/runners/") {
-        data.removed.fetch_add(1, Ordering::SeqCst);
-        return (204, serde_json::Value::Null);
-    }
-    if method == "GET" && path.starts_with("/repos/acme/app/actions/runs?") {
-        return (
-            200,
-            serde_json::json!({"total_count": data.queued_runs.len(), "workflow_runs": data.queued_runs}),
-        );
-    }
-    if method == "GET" && path.contains("/jobs?filter=queued") {
-        return (
-            200,
-            serde_json::json!({"total_count": data.queued_jobs.len(), "jobs": data.queued_jobs}),
-        );
-    }
-    (404, serde_json::json!({"message": "Not Found"}))
+        ),
+        ("POST", ["orgs", "acme", "actions", "runners", "generate-jitconfig"]) => {
+            let (Some(name), Some(_), Some(_)) = (
+                body["name"].as_str(),
+                body["runner_group_id"].as_u64(),
+                body["labels"].as_array().filter(|l| !l.is_empty()),
+            ) else {
+                return Some(invalid);
+            };
+            if m.runners.iter().any(|r| r.name == name) {
+                return Some((409, json!({"message": "Already exists"})));
+            }
+            m.registered += 1;
+            let runner = Registered {
+                id: 90 + m.registered,
+                name: name.to_owned(),
+                busy: false,
+            };
+            m.runners.push(runner.clone());
+            if std::mem::take(&mut m.lose_answer) {
+                return None;
+            }
+            let config = m
+                .canary
+                .clone()
+                .unwrap_or_else(|| format!("jit-config-{}", m.registered));
+            (
+                201,
+                json!({"runner": runner_json(&runner), "encoded_jit_config": config}),
+            )
+        }
+        ("GET", ["orgs", "acme", "actions", "runners"]) => {
+            let runners: Vec<Value> = m
+                .runners
+                .iter()
+                .filter(|r| asked("name").is_none_or(|name| r.name == name))
+                .map(runner_json)
+                .collect();
+            (
+                200,
+                json!({"total_count": runners.len(), "runners": runners}),
+            )
+        }
+        (_, ["orgs", "acme", "actions", "runners", id]) => {
+            let id: u64 = id.parse().unwrap();
+            match (method, m.runners.iter().position(|r| r.id == id)) {
+                (_, None) => not_found,
+                ("GET", Some(i)) => (200, runner_json(&m.runners[i])),
+                // Not documented; a runner with a job is one GitHub will not let go of.
+                ("DELETE", Some(i)) if m.runners[i].busy => invalid,
+                ("DELETE", Some(i)) => {
+                    m.runners.remove(i);
+                    m.removed.push(id);
+                    (204, Value::Null)
+                }
+                _ => not_found,
+            }
+        }
+        ("GET", ["repos", "acme", "app", "actions", "runs"]) => {
+            // A run is in progress as soon as one of its jobs is.
+            let mut runs: Vec<u64> = m.jobs.iter().map(|j| j.run).collect();
+            runs.sort_unstable();
+            runs.dedup();
+            let runs: Vec<Value> = runs
+                .into_iter()
+                .filter(|run| {
+                    let of = || m.jobs.iter().filter(|j| j.run == *run);
+                    let status = if of().all(|j| j.status == "queued") {
+                        "queued"
+                    } else if of().all(|j| j.status == "completed") {
+                        "completed"
+                    } else {
+                        "in_progress"
+                    };
+                    asked("status").is_none_or(|wanted| wanted == status)
+                })
+                .map(|run| json!({"id": run}))
+                .collect();
+            (
+                200,
+                json!({"total_count": runs.len(), "workflow_runs": runs}),
+            )
+        }
+        ("GET", ["repos", "acme", "app", "actions", "runs", run, "jobs"]) => {
+            if !matches!(asked("filter"), None | Some("latest" | "all")) {
+                return Some(invalid);
+            }
+            let run: u64 = run.parse().unwrap();
+            let jobs: Vec<Value> = m
+                .jobs
+                .iter()
+                .filter(|j| j.run == run)
+                .map(job_json)
+                .collect();
+            (200, json!({"total_count": jobs.len(), "jobs": jobs}))
+        }
+        ("GET", ["repos", "acme", "app", "actions", "jobs", id]) => {
+            let id: u64 = id.parse().unwrap();
+            m.jobs
+                .iter()
+                .find(|j| j.id == id)
+                .map_or(not_found, |job| (200, job_json(job)))
+        }
+        _ => not_found,
+    })
 }
 
-fn read_request(stream: &mut TcpStream) -> Option<(String, String, String)> {
+/// Method, target, bearer token and body of the next request.
+fn read_request(stream: &mut TcpStream) -> Option<(String, String, String, Value)> {
     let mut buffer = Vec::new();
     let mut chunk = [0u8; 4096];
-    loop {
+    let head = loop {
+        if let Some(end) = buffer.windows(4).position(|w| w == b"\r\n\r\n") {
+            break end;
+        }
         match stream.read(&mut chunk) {
             Ok(0) | Err(_) => return None,
             Ok(n) => buffer.extend_from_slice(&chunk[..n]),
         }
-        if buffer.windows(4).any(|w| w == b"\r\n\r\n") {
-            break;
-        }
-    }
-    let text = String::from_utf8_lossy(&buffer).to_string();
-    let (head, rest) = text.split_once("\r\n\r\n")?;
-    let mut lines = head.lines();
-    let mut parts = lines.next()?.split(' ');
-    let method = parts.next()?.to_owned();
-    let path = parts.next()?.to_owned();
-    let length = lines
-        .filter_map(|line| {
-            let (name, value) = line.split_once(':')?;
-            name.eq_ignore_ascii_case("content-length")
-                .then(|| value.trim().parse::<usize>().ok())
-                .flatten()
-        })
-        .next()
+    };
+    let text = String::from_utf8_lossy(&buffer[..head]).to_string();
+    let mut lines = text.lines();
+    let mut request = lines.next()?.split(' ');
+    let (method, target) = (request.next()?.to_owned(), request.next()?.to_owned());
+    let headers: HashMap<String, String> = lines
+        .filter_map(|line| line.split_once(':'))
+        .map(|(name, value)| (name.to_ascii_lowercase(), value.trim().to_owned()))
+        .collect();
+    let length: usize = headers
+        .get("content-length")
+        .and_then(|v| v.parse().ok())
         .unwrap_or(0);
-    let mut body = rest.as_bytes()[..rest.len().min(length)].to_vec();
+    let mut body = buffer[head + 4..].to_vec();
     while body.len() < length {
         match stream.read(&mut chunk) {
-            Ok(0) | Err(_) => break,
+            Ok(0) | Err(_) => return None,
             Ok(n) => body.extend_from_slice(&chunk[..n]),
         }
     }
-    Some((method, path, String::from_utf8_lossy(&body).to_string()))
+    let token = headers
+        .get("authorization")
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .unwrap_or_default()
+        .to_owned();
+    let body = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    Some((method, target, token, body))
 }
 
 // ---------------------------------------------------------------- Sentinel, seeded
@@ -307,7 +526,8 @@ fn test_key() -> &'static str {
     })
 }
 
-fn deployment(github: Github) -> Deployment {
+fn deployment() -> Deployment {
+    let github = Github::start();
     let dir = tempfile::tempdir().unwrap();
     let store =
         Arc::new(Store::open(dir.path().join("metadata.sqlite"), Durability::Normal).unwrap());
@@ -400,7 +620,7 @@ fn deployment(github: Github) -> Deployment {
     .unwrap();
     let app = sentinel_github::app::App::new(1, test_key())
         .unwrap()
-        .with_endpoint(&github.endpoint())
+        .with_endpoint(&format!("http://{}", github.addr))
         .unwrap();
     controller.set_source_app(Arc::new(app));
     controller.set_source_key(key);
@@ -420,105 +640,95 @@ impl Deployment {
     fn serve(&self, idle_ms: i64, reconcile_ms: i64) {
         self.controller.set_runner_policy(Policy {
             classes: Arc::from(vec![RunnerClass::parse(CLASS).unwrap()]),
-            runner_group: 3,
+            runner_group: GROUP,
             idle_ms,
             reconcile_ms,
         });
     }
 
-    fn enrollment(&self) -> Secret {
-        let pool = self.pool;
-        self.store
-            .writer()
-            .write(move |tx| {
-                workers::issue_enrollment(tx, Authority::HostLocal, pool, 60_000, UnixMillis::now())
-            })
-            .unwrap()
-            .secret
-    }
-
-    fn queued(&self, job: u64) {
+    /// A `workflow_job` delivery about the job as GitHub has it now.
+    fn deliver(&self, job: u64) {
+        let (run, status, runner, conclusion) = {
+            let model = self.github.model();
+            let job = model.jobs.iter().find(|j| j.id == job).unwrap();
+            (job.run, job.status, job.runner.clone(), job.conclusion)
+        };
         let (tenant, repo) = (self.tenant, self.repo);
         self.store
             .writer()
             .write(move |tx| {
-                sentinel_store::runner_provision::observe(
+                runner::observe(
                     tx,
                     tenant,
                     repo,
-                    job,
-                    job + 1_000,
-                    CLASS,
+                    &Observed {
+                        job,
+                        run,
+                        class: RunnerClass::parse(CLASS).unwrap(),
+                        state: match status {
+                            "queued" => JobState::Queued,
+                            "in_progress" => JobState::InProgress,
+                            _ => JobState::Completed,
+                        },
+                        runner: runner.as_deref(),
+                        conclusion,
+                    },
                     UnixMillis::now(),
                 )
             })
             .unwrap();
     }
 
-    fn observer(&self) -> impl Fn(u64) -> bool + '_ {
-        let store = Arc::clone(&self.store);
+    /// A job GitHub queued, and its delivery.
+    fn queued(&self, job: u64) {
+        self.github.job(job, job + 1_000, vec![CLASS]);
+        self.deliver(job);
+    }
+
+    fn leases(&self) -> Vec<Lease> {
+        let tenant = self.tenant;
+        self.store
+            .read(move |c| runner_lease::list(c, tenant))
+            .unwrap()
+    }
+
+    fn job(&self, job: u64) -> Option<runner::RunnerJob> {
         let (tenant, repo) = (self.tenant, self.repo);
-        move |job| {
-            store
-                .read(move |c| sentinel_store::runner::job(c, tenant, repo, job))
-                .unwrap()
-                .is_some()
-        }
+        self.store
+            .read(move |c| runner::job(c, tenant, repo, job))
+            .unwrap()
     }
 }
 
 // ---------------------------------------------------------------- the worker
 
+/// A worker whose sandboxes run until they are stopped or `exit`.
+#[derive(Default)]
 struct Runners {
     offers: Mutex<Vec<RunnerLeaseWire>>,
     configs: Mutex<Vec<([u8; 16], Vec<u8>)>>,
     stopped: Mutex<Vec<[u8; 16]>>,
     held: Mutex<Vec<[u8; 16]>>,
-    /// Any pipeline-secret bundle that reached this worker, which runner mode never sends.
-    bundles: AtomicUsize,
+    /// A stopped sandbox stays until `exit`.
+    slow_to_stop: AtomicBool,
     reporter: Mutex<Option<session::Reporter>>,
-    /// What the controller answered about a runner-mode artifact, in arrival order.
-    verdicts: Mutex<Vec<([u8; 16], ArtifactCode)>>,
-    /// The repositories the controller asked this worker to give up its runner-mode caches for.
-    evicted: Mutex<Vec<[u8; 16]>>,
 }
 
 impl Runners {
-    fn new() -> Arc<Runners> {
-        Arc::new(Runners {
-            offers: Mutex::new(Vec::new()),
-            configs: Mutex::new(Vec::new()),
-            stopped: Mutex::new(Vec::new()),
-            held: Mutex::new(Vec::new()),
-            bundles: AtomicUsize::new(0),
-            reporter: Mutex::new(None),
-            verdicts: Mutex::new(Vec::new()),
-            evicted: Mutex::new(Vec::new()),
-        })
-    }
-
-    fn offers(&self) -> Vec<RunnerLeaseWire> {
-        self.offers.lock().unwrap().clone()
-    }
-
-    fn configs(&self) -> Vec<([u8; 16], Vec<u8>)> {
-        self.configs.lock().unwrap().clone()
+    fn configs(&self) -> usize {
+        self.configs.lock().unwrap().len()
     }
 
     fn stopped(&self) -> Vec<[u8; 16]> {
         self.stopped.lock().unwrap().clone()
     }
 
-    fn bundles(&self) -> usize {
-        self.bundles.load(Ordering::SeqCst)
-    }
-
-    fn verdicts(&self) -> Vec<([u8; 16], ArtifactCode)> {
-        self.verdicts.lock().unwrap().clone()
-    }
-
-    fn evicted(&self) -> Vec<[u8; 16]> {
-        self.evicted.lock().unwrap().clone()
+    /// Nothing of the sandbox is left.
+    fn exit(&self, lease: RunnerLeaseId) {
+        self.held.lock().unwrap().retain(|l| l != lease.as_bytes());
+        if let Some(reporter) = &*self.reporter.lock().unwrap() {
+            let _ = reporter.runner_ended(*lease.as_bytes());
+        }
     }
 }
 
@@ -533,10 +743,12 @@ impl Executor for Runners {
     }
     fn runner_stopped(&self, lease: [u8; 16]) {
         self.stopped.lock().unwrap().push(lease);
-        self.held.lock().unwrap().retain(|l| *l != lease);
+        if !self.slow_to_stop.load(Ordering::Acquire) {
+            self.exit(RunnerLeaseId::from_bytes(lease).unwrap());
+        }
     }
-    fn runner_held(&self) -> Vec<[u8; 16]> {
-        self.held.lock().unwrap().clone()
+    fn runner_held(&self) -> Option<Vec<[u8; 16]>> {
+        Some(self.held.lock().unwrap().clone())
     }
     fn offered(&self, _: &Offer) -> bool {
         false
@@ -547,12 +759,6 @@ impl Executor for Runners {
         Vec::new()
     }
     fn renewed(&self, _: UnixMillis) {}
-    fn actions_cache_evict(&self, repos: &[[u8; 16]]) {
-        self.evicted.lock().unwrap().extend_from_slice(repos);
-    }
-    fn runner_artifact_answered(&self, lease: [u8; 16], _name: &str, code: ArtifactCode) {
-        self.verdicts.lock().unwrap().push((lease, code));
-    }
     fn attached(&self, reporter: session::Reporter) {
         *self.reporter.lock().unwrap() = Some(reporter);
     }
@@ -560,46 +766,97 @@ impl Executor for Runners {
         self.reporter.lock().unwrap().take();
     }
     fn spec(&self, _: AttemptId, _: session::JobContext, _: Vec<u8>) {}
-    fn spec_with_secrets(
-        &self,
-        _: AttemptId,
-        _: session::JobContext,
-        _: Vec<u8>,
-        secrets: sentinel_protocol::secrets::DeliveryBundle,
-    ) {
-        if !secrets.is_empty() {
-            self.bundles.fetch_add(1, Ordering::SeqCst);
-        }
-    }
     fn no_spec(&self, _: AttemptId) {}
     fn log_acked(&self, _: AttemptId, _: u64) {}
     fn log_refused(&self, _: AttemptId) {}
 }
 
-struct WorkerProcess {
+/// The network between a worker and its controller.
+struct Wire {
+    addr: SocketAddr,
+    /// Connections of an earlier number are cut.
+    generation: Arc<AtomicU16>,
+}
+
+impl Wire {
+    fn to(controller: SocketAddr) -> Wire {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let generation = Arc::new(AtomicU16::new(0));
+        let current = Arc::clone(&generation);
+        thread::spawn(move || {
+            for near in listener.incoming().flatten() {
+                let Ok(far) = TcpStream::connect(controller) else {
+                    continue;
+                };
+                let born = current.load(Ordering::Acquire);
+                for (mut from, mut to) in [
+                    (near.try_clone().unwrap(), far.try_clone().unwrap()),
+                    (far, near),
+                ] {
+                    let current = Arc::clone(&current);
+                    let _ = from.set_read_timeout(Some(Duration::from_millis(20)));
+                    thread::spawn(move || {
+                        let mut chunk = [0u8; 16 * 1024];
+                        while current.load(Ordering::Acquire) == born {
+                            match from.read(&mut chunk) {
+                                Ok(0) => break,
+                                Ok(n) if to.write_all(&chunk[..n]).is_ok() => {}
+                                Err(e)
+                                    if matches!(
+                                        e.kind(),
+                                        std::io::ErrorKind::WouldBlock
+                                            | std::io::ErrorKind::TimedOut
+                                    ) => {}
+                                _ => break,
+                            }
+                        }
+                        let _ = to.shutdown(std::net::Shutdown::Both);
+                        let _ = from.shutdown(std::net::Shutdown::Both);
+                    });
+                }
+            }
+        });
+        Wire { addr, generation }
+    }
+
+    fn cut(&self) {
+        self.generation.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+struct Machine {
     id: WorkerId,
+    runners: Arc<Runners>,
+    wire: Wire,
     handle: Arc<worker::Handle>,
-    events: Arc<Mutex<Vec<String>>>,
+    connected: Arc<Mutex<usize>>,
     thread: Option<thread::JoinHandle<Result<(), Error>>>,
 }
 
-impl WorkerProcess {
-    fn start(d: &Deployment, executor: Arc<Runners>, labels: &[&str]) -> WorkerProcess {
+impl Machine {
+    fn start(d: &Deployment, labels: &[&str]) -> Machine {
+        let pool = d.pool;
+        let enrollment: Secret = d
+            .store
+            .writer()
+            .write(move |tx| {
+                workers::issue_enrollment(tx, Authority::HostLocal, pool, 60_000, UnixMillis::now())
+            })
+            .unwrap()
+            .secret;
+        let (id, runners) = (WorkerId::new(), Arc::new(Runners::default()));
+        let wire = Wire::to(d.controller.local_addr());
         let handle = Arc::new(worker::Handle::new());
-        let id = WorkerId::new();
-        let profile = Profile {
-            labels: labels.iter().map(|l| (*l).to_owned()).collect(),
-            ..Profile::default()
-        };
         let config = worker::Config {
-            controller: d.controller.local_addr(),
+            controller: wire.addr.into(),
+            dialed: Default::default(),
             server: d.controller.fingerprint(),
             also_pinned: Vec::new(),
             worker: id,
-            name: "builder".into(),
             hello: Hello {
                 protocol_min: ProtocolVersion(1),
-                protocol_max: ProtocolVersion(19),
+                protocol_max: SUPPORTED_MAX,
                 capabilities: Capabilities::REQUIRED,
                 arch: Arch::X86_64,
                 software: "runner".into(),
@@ -608,157 +865,50 @@ impl WorkerProcess {
                 cpu_millis: 16_000,
                 memory_bytes: 64 << 30,
             },
-            profile,
-            transport: Default::default(),
+            profile: Profile {
+                labels: labels.iter().map(|l| (*l).to_owned()).collect(),
+                ..Profile::default()
+            },
             remote_cache: false,
         };
-        let enrollment = d.enrollment();
-        let grip = Arc::clone(&handle);
-        let events = Arc::new(Mutex::new(Vec::new()));
-        let log = Arc::clone(&events);
-        let thread = thread::spawn(move || {
-            worker::run(
-                config,
-                Identity::generate("builder").unwrap(),
-                Some(enrollment),
-                &*executor,
-                &grip,
-                &|event| log.lock().unwrap().push(format!("{event:?}")),
-            )
+        let identity = Identity::generate("builder").unwrap();
+        sentinel_link::testing::enroll(&d.store, &enrollment, id, &identity).unwrap();
+        let connected = Arc::new(Mutex::new(0));
+        let thread = thread::spawn({
+            let (grip, seen) = (Arc::clone(&handle), Arc::clone(&connected));
+            let executor = Arc::clone(&runners);
+            move || {
+                worker::run(config, identity, &*executor, &grip, &|event| {
+                    if format!("{event:?}").starts_with("Connected") {
+                        *seen.lock().unwrap() += 1;
+                    }
+                })
+            }
         });
-        WorkerProcess {
+        let machine = Machine {
             id,
+            runners,
+            wire,
             handle,
-            events,
+            connected,
             thread: Some(thread),
-        }
+        };
+        eventually("a connected worker", || machine.connected() > 0);
+        machine
     }
 
-    fn stop(mut self) {
+    fn connected(&self) -> usize {
+        *self.connected.lock().unwrap()
+    }
+}
+
+impl Drop for Machine {
+    fn drop(&mut self) {
         self.handle.stop();
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
     }
-}
-
-/// The worker has run a lease of the repository, which is what lets its cache report charge the tenant.
-fn served(d: &Deployment, worker: WorkerId) {
-    let (tenant, repo, pool) = (d.tenant, d.repo, d.pool);
-    d.store
-        .writer()
-        .write(move |tx| {
-            tx.execute(
-                "INSERT INTO runner_leases(id, tenant_id, repo_id, class, pool_id, worker_id, fence,
-                    state_code, cpu_millis, memory_bytes, runner_name, offered_ms, lease_until_ms,
-                    released_ms, reason)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, 2, 4000, 8589934592, 'sentinel-cache-1', ?7, ?7,
-                    ?7, 'job_completed')",
-                rusqlite::params![
-                    sentinel_core::RunnerLeaseId::new().as_bytes(),
-                    tenant.as_bytes(),
-                    repo.as_bytes(),
-                    CLASS,
-                    pool.as_bytes(),
-                    worker.as_bytes(),
-                    UnixMillis::now().0
-                ],
-            )?;
-            Ok(())
-        })
-        .unwrap();
-}
-
-/// A tenant quota of 100 bytes whose hard threshold is the quota itself.
-fn quota_of_100(d: &Deployment) {
-    let tenant = d.tenant;
-    d.store
-        .writer()
-        .write(move |tx| {
-            tx.execute(
-                "INSERT INTO storage_policies(tenant_id, repo_id, quota_bytes, soft_percent,
-                    hard_percent, updated_ms) VALUES(?1, X'', 100, 80, 100, ?2)",
-                rusqlite::params![tenant.as_bytes(), UnixMillis::now().0],
-            )?;
-            Ok(())
-        })
-        .unwrap();
-}
-
-fn charged(d: &Deployment, bytes: u64) {
-    let tenant = d.tenant;
-    eventually("charged", || {
-        d.store
-            .read(move |c| sentinel_store::classes::tenant(c, tenant))
-            .is_ok_and(|classes| classes.actions_cache == bytes)
-    });
-}
-
-fn attach(d: &Deployment) -> (Arc<Runners>, session::Reporter, WorkerProcess) {
-    let runners = Runners::new();
-    let process = WorkerProcess::start(d, Arc::clone(&runners), &[CLASS]);
-    eventually("connected", || runners.reporter.lock().unwrap().is_some());
-    let reporter = runners.reporter.lock().unwrap().clone().expect("session");
-    (runners, reporter, process)
-}
-
-#[test]
-fn an_idle_worker_holding_the_tenants_cache_is_asked_to_give_it_up_at_the_hard_threshold() {
-    let github = Github::start();
-    let d = deployment(github);
-    d.serve(120_000, 60_000);
-    let (idle, idle_reporter, idle_process) = attach(&d);
-    let (busy, busy_reporter, busy_process) = attach(&d);
-    served(&d, idle_process.id);
-    served(&d, busy_process.id);
-    quota_of_100(&d);
-
-    // The idle host's bytes alone are under the line: nothing gives way.
-    idle_reporter.actions_cache(&[(d.repo, 60)]).unwrap();
-    charged(&d, 60);
-    assert!(
-        idle.evicted().is_empty(),
-        "nothing gives way below the line"
-    );
-
-    // Another host's report takes the tenant past it. The idle host sends nothing further on its own, so it
-    // is the controller that must ask it.
-    busy_reporter.actions_cache(&[(d.repo, 60)]).unwrap();
-    charged(&d, 120);
-    eventually("the reporter evicted", || {
-        busy.evicted() == vec![*d.repo.as_bytes()]
-    });
-    eventually("the idle host evicted", || {
-        idle.evicted() == vec![*d.repo.as_bytes()]
-    });
-    idle_process.stop();
-    busy_process.stop();
-}
-
-#[test]
-fn an_upload_refused_at_the_hard_threshold_makes_the_tenants_caches_give_way() {
-    let github = Github::start();
-    let d = deployment(github);
-    d.serve(120_000, 60_000);
-    let (runners, reporter, process) = attach(&d);
-    served(&d, process.id);
-    quota_of_100(&d);
-    reporter.actions_cache(&[(d.repo, 60)]).unwrap();
-    charged(&d, 60);
-    let handle = d.controller.handle();
-
-    // An upload that would still fit under the line asks nothing of the caches.
-    handle.upload_refused(d.tenant, 40);
-    thread::sleep(Duration::from_millis(200));
-    assert!(
-        runners.evicted().is_empty(),
-        "a fitting upload evicts nothing"
-    );
-
-    // One that would pass it was refused because of what the caches hold: they give way first.
-    handle.upload_refused(d.tenant, 41);
-    eventually("evicted", || runners.evicted() == vec![*d.repo.as_bytes()]);
-    process.stop();
 }
 
 fn eventually(what: &str, mut predicate: impl FnMut() -> bool) {
@@ -769,466 +919,374 @@ fn eventually(what: &str, mut predicate: impl FnMut() -> bool) {
     }
 }
 
-/// The gate: a burst of queued jobs gets one runner each, and each one's configuration is asked of
-/// GitHub exactly once, delivered once, and never written anywhere the worker could not read it.
+/// Long enough for several rounds, chores and heartbeats to do what they should not.
+fn settle() {
+    thread::sleep(Duration::from_secs(6));
+}
+
+// ---------------------------------------------------------------- the runners
+
 #[test]
-fn a_burst_of_queued_jobs_gets_one_runner_each() {
-    let github = Github::start();
-    let d = deployment(github);
-    d.serve(120_000, 60_000);
-    let workers: Vec<(Arc<Runners>, WorkerProcess)> = (0..3)
-        .map(|_| {
-            let runners = Runners::new();
-            let process = WorkerProcess::start(&d, Arc::clone(&runners), &[CLASS]);
-            (runners, process)
-        })
-        .collect();
+fn each_queued_job_gets_one_runner_that_stays_registered_while_it_lives() {
+    let d = deployment();
+    d.serve(NEVER, NEVER);
+    let machines = [Machine::start(&d, &[CLASS]), Machine::start(&d, &[CLASS])];
     for job in 1..=3 {
         d.queued(job);
     }
-    eventually("every worker connected", || {
-        workers
-            .iter()
-            .all(|(_, process)| !process.events.lock().unwrap().is_empty())
-    });
-    // Three queued jobs, three runners — one each, wherever the fleet puts them: a worker with the
-    // room may host several, which is what its capacity says and what the store's own test holds to.
-    eventually("a runner for each queued job", || {
-        workers.iter().map(|(r, _)| r.offers().len()).sum::<usize>() == 3
-    });
-    eventually("a configuration for each of them", || {
-        workers
-            .iter()
-            .map(|(r, _)| r.configs().len())
-            .sum::<usize>()
-            == 3
-    });
-    assert_eq!(d.github.generated(), 3, "one JIT configuration per runner");
-    let mut names: Vec<[u8; 16]> = workers
-        .iter()
-        .flat_map(|(r, _)| r.offers().into_iter().map(|lease| lease.lease))
-        .collect();
-    names.sort_unstable();
+    let configs = || machines.iter().map(|m| m.runners.configs()).sum::<usize>();
+    eventually("a configuration for each job", || configs() == 3);
+    // Past the chores' own interval, which is when registrations are removed.
+    thread::sleep(Duration::from_secs(17));
+    assert_eq!((d.github.registered(), configs()), (3, 3));
+    assert_eq!(
+        d.github.removed(),
+        [0u64; 0],
+        "a live runner lost its registration"
+    );
+    let mut names: Vec<String> = d.github.runners().into_iter().map(|r| r.name).collect();
     names.dedup();
-    assert_eq!(names.len(), 3, "three different runners, one lease each");
-    let classes: Vec<String> = workers
-        .iter()
-        .flat_map(|(r, _)| r.offers().into_iter().map(|lease| lease.class))
-        .collect();
-    assert!(classes.iter().all(|class| class == CLASS));
-    // A fourth runner: the three queued jobs are covered, so nothing more is placed.
-    thread::sleep(Duration::from_secs(2));
-    assert_eq!(d.github.generated(), 3, "demand is covered");
-    for (_, process) in workers {
-        process.stop();
+    assert_eq!(names.len(), 3);
+}
+
+#[test]
+fn a_finished_jobs_runner_frees_its_worker_only_when_its_sandbox_is_gone() {
+    let d = deployment();
+    d.serve(NEVER, NEVER);
+    let machine = Machine::start(&d, &[CLASS]);
+    machine.runners.slow_to_stop.store(true, Ordering::Release);
+    d.queued(1);
+    eventually("a runner", || machine.runners.configs() == 1);
+    let name = d.github.runners()[0].name.clone();
+    d.github.hand(1, &name);
+    d.deliver(1);
+    d.github.finish(1, "success");
+    d.deliver(1);
+    eventually("the stop", || !machine.runners.stopped().is_empty());
+    settle();
+    let over = d.leases()[0].clone();
+    assert_eq!(over.reason.as_deref(), Some(runner_lease::JOB_COMPLETED));
+    assert!(!over.released, "the sandbox is still there");
+    machine.runners.exit(over.id);
+    eventually("the capacity", || d.leases()[0].released);
+}
+
+#[test]
+fn a_runner_that_exits_by_itself_ends_its_lease() {
+    let d = deployment();
+    d.serve(NEVER, NEVER);
+    let machine = Machine::start(&d, &[CLASS]);
+    d.queued(1);
+    eventually("a runner", || machine.runners.configs() == 1);
+    // Its job ran and both deliveries were lost.
+    let name = d.github.runners()[0].name.clone();
+    d.github.hand(1, &name);
+    d.github.finish(1, "success");
+    machine.runners.exit(d.leases()[0].id);
+    eventually("the end of the lease", || d.leases()[0].released);
+    assert_eq!(
+        d.leases()[0].reason.as_deref(),
+        Some(runner_lease::SANDBOX_GONE)
+    );
+}
+
+#[test]
+fn a_worker_whose_runner_dies_before_its_job_is_not_asked_again_at_once() {
+    let d = deployment();
+    d.serve(NEVER, NEVER);
+    let machine = Machine::start(&d, &[CLASS]);
+    d.queued(1);
+    eventually("a runner", || machine.runners.configs() == 1);
+    machine.runners.exit(d.leases()[0].id);
+    eventually("the end of the lease", || d.leases()[0].released);
+    settle();
+    assert_eq!(d.github.registered(), 1);
+    // The job is still wanted, and another machine gets it.
+    let other = Machine::start(&d, &[CLASS]);
+    eventually("a runner elsewhere", || other.runners.configs() == 1);
+}
+
+#[test]
+fn an_idle_runner_is_let_go_by_github_before_it_is_stopped() {
+    let d = deployment();
+    d.serve(1_500, NEVER);
+    let machine = Machine::start(&d, &[CLASS]);
+    d.queued(1);
+    eventually("the stop", || !machine.runners.stopped().is_empty());
+    let first = d.leases()[0].clone();
+    assert_eq!(first.reason.as_deref(), Some(runner_lease::IDLE));
+    assert_eq!(first.runner, Some(d.github.removed()[0]));
+    // The job still waits, so the next runner is for it.
+    eventually("another runner", || d.github.registered() >= 2);
+}
+
+#[test]
+fn a_busy_runner_whose_delivery_is_late_is_not_idle() {
+    let d = deployment();
+    d.serve(1_500, NEVER);
+    let machine = Machine::start(&d, &[CLASS]);
+    d.queued(1);
+    eventually("a runner", || machine.runners.configs() == 1);
+    let name = d.github.runners()[0].name.clone();
+    d.github.hand(1, &name);
+    settle();
+    assert!(machine.runners.stopped().is_empty(), "a job was killed");
+    assert_eq!(d.leases()[0].job, None, "nothing was delivered yet");
+    d.deliver(1);
+    assert_eq!(d.leases()[0].job, Some(1));
+}
+
+#[test]
+fn a_job_taken_by_another_runner_leaves_the_one_made_for_it_to_idle_out() {
+    let d = deployment();
+    d.serve(3_000, NEVER);
+    let machine = Machine::start(&d, &[CLASS]);
+    d.queued(1);
+    d.queued(2);
+    eventually("two runners", || machine.runners.configs() == 2);
+    // GitHub crosses them: the second job goes to the first runner, the first to a machine that is not ours.
+    let first = d.leases()[0].clone();
+    d.github.hand(2, &runner_lease::runner_name(first.id));
+    d.github.hand(1, "somebody-elses-runner");
+    d.deliver(2);
+    d.deliver(1);
+    eventually("the end of the runner nobody needs", || {
+        d.leases()[1].reason.as_deref() == Some(runner_lease::IDLE)
+    });
+    settle();
+    let kept = d.leases()[0].clone();
+    assert_eq!((kept.job, kept.reason), (Some(2), None));
+    assert_eq!(d.github.registered(), 2, "no job waits any more");
+}
+
+#[test]
+fn a_lost_registration_answer_leaves_no_runner_behind() {
+    let d = deployment();
+    d.github.model().lose_answer = true;
+    d.serve(NEVER, NEVER);
+    let machine = Machine::start(&d, &[CLASS]);
+    d.queued(1);
+    eventually("a runner under another name", || {
+        machine.runners.configs() == 1
+    });
+    let leases = d.leases();
+    assert_eq!(leases.len(), 2);
+    assert_eq!(
+        leases[0].reason.as_deref(),
+        Some(runner_lease::REGISTER_FAILED)
+    );
+    eventually("the first one's removal", || d.github.runners().len() == 1);
+    assert_eq!(
+        d.github.runners()[0].name,
+        runner_lease::runner_name(leases[1].id)
+    );
+}
+
+// ---------------------------------------------------------------- the link
+
+#[test]
+fn a_lost_link_changes_nothing_for_a_running_runner() {
+    let d = deployment();
+    d.serve(NEVER, NEVER);
+    let machine = Machine::start(&d, &[CLASS]);
+    d.queued(1);
+    eventually("a runner", || machine.runners.configs() == 1);
+    let name = d.github.runners()[0].name.clone();
+    d.github.hand(1, &name);
+    d.deliver(1);
+    machine.wire.cut();
+    eventually("the link back", || machine.connected() == 2);
+    settle();
+    let lease = d.leases()[0].clone();
+    assert_eq!((lease.reason, lease.released), (None, false));
+    assert!(machine.runners.stopped().is_empty());
+    assert_eq!((machine.runners.configs(), d.github.registered()), (1, 1));
+}
+
+#[test]
+fn a_worker_that_comes_back_without_its_runner_gives_the_job_a_new_one() {
+    let d = deployment();
+    d.serve(NEVER, NEVER);
+    let machine = Machine::start(&d, &[CLASS]);
+    d.queued(1);
+    eventually("a runner", || machine.runners.configs() == 1);
+    // The host restarted: its sandboxes went with it, and nobody was connected to say so.
+    machine.runners.held.lock().unwrap().clear();
+    machine.wire.cut();
+    eventually("another runner", || machine.runners.configs() == 2);
+    let leases = d.leases();
+    assert!(leases[0].released && !leases[1].released);
+    eventually("the first registration's end", || {
+        d.leases()[0].unregistered
+    });
+}
+
+#[test]
+fn a_sandbox_the_controller_does_not_count_is_stopped() {
+    let d = deployment();
+    d.serve(NEVER, NEVER);
+    let machine = Machine::start(&d, &[CLASS]);
+    let stray = *RunnerLeaseId::new().as_bytes();
+    machine.runners.held.lock().unwrap().push(stray);
+    eventually("the stop", || machine.runners.stopped().contains(&stray));
+}
+
+// ---------------------------------------------------------------- what GitHub never told
+
+#[test]
+fn a_queued_job_nobody_announced_is_found_in_a_run_already_in_progress() {
+    let d = deployment();
+    d.github.job(51, 900, vec!["ubuntu-latest"]);
+    d.github.job(52, 900, vec![CLASS]);
+    d.github.job(53, 900, vec![CLASS]);
+    d.github.hand(51, "GitHub Actions 7");
+    d.github.finish(53, "success");
+    d.serve(NEVER, 1_000);
+    let machine = Machine::start(&d, &[CLASS]);
+    eventually("a runner", || machine.runners.configs() == 1);
+    assert_eq!(d.job(52).unwrap().state, JobState::Queued);
+    assert!(d.job(51).is_none(), "another runner's label");
+    settle();
+    assert!(d.job(53).is_none(), "a finished job is no demand");
+    assert_eq!(d.github.registered(), 1);
+}
+
+#[test]
+fn a_cancelled_job_whose_delivery_was_lost_stops_asking_for_runners() {
+    let d = deployment();
+    d.serve(1_500, 1_000);
+    let machine = Machine::start(&d, &[CLASS]);
+    d.queued(1);
+    eventually("a runner", || machine.runners.configs() >= 1);
+    d.github.finish(1, "cancelled");
+    eventually("the end of the job", || {
+        d.job(1).unwrap().state == JobState::Completed
+    });
+    assert_eq!(d.job(1).unwrap().conclusion.as_deref(), Some("cancelled"));
+    eventually("the end of every runner", || {
+        d.leases().iter().all(|lease| lease.released)
+    });
+    let registered = d.github.registered();
+    settle();
+    assert_eq!(d.github.registered(), registered);
+}
+
+#[test]
+fn a_start_and_an_end_that_were_never_delivered_are_read_from_github() {
+    let d = deployment();
+    d.serve(NEVER, 1_000);
+    let machine = Machine::start(&d, &[CLASS]);
+    machine.runners.slow_to_stop.store(true, Ordering::Release);
+    d.queued(1);
+    eventually("a runner", || machine.runners.configs() == 1);
+    let name = d.github.runners()[0].name.clone();
+    d.github.hand(1, &name);
+    eventually("the binding", || d.leases()[0].job == Some(1));
+    d.github.finish(1, "success");
+    eventually("the end of the lease", || {
+        d.leases()[0].reason.as_deref() == Some(runner_lease::JOB_COMPLETED)
+    });
+}
+
+// ---------------------------------------------------------------- who is served
+
+#[test]
+fn only_a_private_repository_gets_a_runner() {
+    for visibility in ["public", "internal"] {
+        let d = deployment();
+        d.github.model().visibility = visibility;
+        d.serve(NEVER, NEVER);
+        let machine = Machine::start(&d, &[CLASS]);
+        d.queued(1);
+        eventually("the refusal", || {
+            d.leases()
+                .first()
+                .is_some_and(|l| l.reason.as_deref() == Some(runner_lease::PUBLIC))
+        });
+        settle();
+        assert_eq!(d.github.registered(), 0, "{visibility}");
+        assert_eq!(machine.runners.configs(), 0);
+        assert!(d.job(1).is_none(), "its job is no demand");
+        assert_eq!(d.leases().len(), 1);
     }
 }
 
-/// A `queued` delivery that never arrived is recovered by the reconciliation pass, from the queue
-/// GitHub states.
 #[test]
-fn a_lost_queued_event_is_recovered_by_reconciliation() {
-    let github = Github::start();
-    github.queue(
-        vec![serde_json::json!({"id": 900})],
-        vec![
-            serde_json::json!({"id": 51, "run_id": 900, "labels": [CLASS]}),
-            serde_json::json!({"id": 52, "run_id": 900, "labels": ["ubuntu-latest"]}),
-        ],
+fn a_repository_that_became_public_unannounced_loses_its_waiting_runner() {
+    let d = deployment();
+    d.serve(NEVER, 1_000);
+    let machine = Machine::start(&d, &[CLASS]);
+    d.queued(1);
+    eventually("a runner", || machine.runners.configs() == 1);
+    d.github.model().visibility = "public";
+    eventually("its end", || !machine.runners.stopped().is_empty());
+    eventually("no registration", || d.github.runners().is_empty());
+}
+
+#[test]
+fn a_runner_group_open_to_public_repositories_gets_no_runner() {
+    let d = deployment();
+    d.github.model().group_admits_public = true;
+    d.serve(NEVER, NEVER);
+    let _machine = Machine::start(&d, &[CLASS]);
+    d.queued(1);
+    eventually("the refusal", || {
+        d.leases().first().is_some_and(|l| l.reason.is_some())
+    });
+    settle();
+    assert_eq!(d.github.registered(), 0);
+    assert!(
+        d.job(1).is_some(),
+        "the job waits for the group to be fixed"
     );
-    let d = deployment(github);
-    d.serve(120_000, 1_000);
-    let runners = Runners::new();
-    let process = WorkerProcess::start(&d, Arc::clone(&runners), &[CLASS]);
-    eventually("the queued job GitHub states is recorded", || {
-        d.observer()(51)
-    });
-    // The other job names no Sentinel class and stays where it is.
-    thread::sleep(Duration::from_millis(200));
-    assert!(!d.observer()(52));
-    eventually("the recovered job is placed", || {
-        !runners.offers().is_empty()
-    });
-    process.stop();
+    assert!(d.leases().len() < 5, "a failing repository is not hammered");
 }
 
-/// No runner outlives its bound idle: a lease no job took is released, its registration removed at
-/// GitHub, and its worker told to stop.
-#[test]
-fn an_idle_runner_is_stopped_and_de_registered_at_its_bound() {
-    let github = Github::start();
-    let d = deployment(github);
-    d.serve(1_500, 60_000);
-    let runners = Runners::new();
-    let process = WorkerProcess::start(&d, Arc::clone(&runners), &[CLASS]);
-    d.queued(7);
-    eventually("the lease is held and configured", || {
-        runners.configs().len() == 1
-    });
-    eventually("the runner is de-registered", || d.github.removed() >= 1);
-    eventually("the worker is told to stop", || {
-        !runners.stopped().is_empty()
-    });
-    assert!(runners.held().is_empty());
-    process.stop();
-}
-
-/// A worker that does not name the class is never offered one, and the job stays demand for a
-/// worker that does.
 #[test]
 fn a_worker_without_the_class_label_is_never_given_a_runner() {
-    let github = Github::start();
-    let d = deployment(github);
-    d.serve(120_000, 60_000);
-    let plain = Runners::new();
-    let plain_process = WorkerProcess::start(&d, Arc::clone(&plain), &["egress"]);
-    d.queued(9);
+    let d = deployment();
+    d.serve(NEVER, NEVER);
+    let machine = Machine::start(&d, &["egress"]);
+    d.queued(1);
+    settle();
+    assert!(machine.runners.offers.lock().unwrap().is_empty());
+    assert_eq!(d.github.registered(), 0);
+}
+
+// ---------------------------------------------------------------- GitHub's time is not ours
+
+#[test]
+fn a_github_that_does_not_answer_holds_up_neither_dispatch_nor_a_runner() {
+    let d = deployment();
+    d.serve(1_500, 1_000);
+    let machine = Machine::start(&d, &[CLASS]);
+    d.queued(1);
+    eventually("a runner", || machine.runners.configs() == 1);
+    let name = d.github.runners()[0].name.clone();
+    d.github.hand(1, &name);
+    d.deliver(1);
+    d.github.model().delay = Duration::from_secs(8);
+    d.queued(2);
     thread::sleep(Duration::from_secs(2));
-    assert!(plain.offers().is_empty());
-    assert_eq!(d.github.generated(), 0);
-    plain_process.stop();
-}
-
-/// The configuration is a credential: it travels once, and a lease that already took it is never
-/// sent it again even after the worker reconnects.
-#[test]
-fn a_configuration_is_delivered_once_and_never_again() {
-    let github = Github::start();
-    let d = deployment(github);
-    d.serve(120_000, 60_000);
-    let runners = Runners::new();
-    let process = WorkerProcess::start(&d, Arc::clone(&runners), &[CLASS]);
-    d.queued(11);
-    eventually("one configuration", || runners.configs().len() == 1);
-    assert_eq!(d.github.generated(), 1);
-    // The lease the worker lost is stopped when its session ends, and no second configuration is
-    // asked for while the first one is still bound to that runner.
-    thread::sleep(Duration::from_secs(1));
-    assert_eq!(runners.configs().len(), 1);
-    process.stop();
-    eventually("the session's runner is released", || {
-        d.store
-            .read(move |c| {
-                sentinel_store::runner_provision::live(c, d.tenant, d.repo).map(|l| l.is_empty())
-            })
-            .unwrap()
+    // Ending a revoked worker's session is the dispatcher's work, unless the worker still dials: the handshake would
+    // tell it first.
+    let bulk = &d.controller.stats().bulk_attached;
+    let before = bulk.load(Ordering::Relaxed);
+    let other = Machine::start(&d, &["egress"]);
+    eventually("its second connection", || {
+        bulk.load(Ordering::Relaxed) > before
     });
-    assert_eq!(d.github.generated(), 1);
-    assert!(d.github.removed() >= 1, "and its registration goes with it");
-}
-
-/// What a sandbox's `upload-artifact` sealed is the tenant's artifact: published under the boundary its
-/// lease named, it is one row of the GitHub run and job, with the store's own bytes, charged against the
-/// repository and tenant, and it refuses a name the job already holds rather than storing it twice.
-#[test]
-fn a_runner_artifact_is_published_into_the_tenants_store_under_its_github_job() {
-    let github = Github::start();
-    let d = deployment(github);
-    d.serve(120_000, 60_000);
-    let runners = Runners::new();
-    let process = WorkerProcess::start(&d, Arc::clone(&runners), &[CLASS]);
-    d.queued(7);
-    eventually("a lease is held", || !runners.runner_held().is_empty());
-    let lease = runners.runner_held()[0];
-    let runner_name = d
-        .store
-        .read(move |c| {
-            sentinel_store::runner_provision::get(
-                c,
-                sentinel_core::RunnerLeaseId::from_bytes(lease).unwrap(),
-            )
-        })
-        .unwrap()
-        .expect("the lease row")
-        .runner_name;
-    let (tenant, repo) = (d.tenant, d.repo);
-    let bound = d
-        .store
-        .writer()
-        .write(move |tx| {
-            sentinel_store::runner_provision::bind(
-                tx,
-                tenant,
-                repo,
-                &runner_name,
-                7,
-                UnixMillis::now(),
-            )
-        })
-        .unwrap();
-    assert!(bound.is_some(), "the lease was bound to job 7");
-    let reporter = runners
-        .reporter
-        .lock()
-        .unwrap()
-        .clone()
-        .expect("the worker's session");
-    let bytes = b"PK\x03\x04runner artifact";
-    let digest = *blake3::hash(bytes).as_bytes();
-    reporter
-        .runner_artifact_begin(lease, "dist", bytes.len() as u64, digest)
-        .unwrap();
-    reporter.runner_artifact_data(lease, 0, bytes).unwrap();
-    reporter.runner_artifact_end(lease, "dist").unwrap();
-    eventually("the offer is answered", || !runners.verdicts().is_empty());
-    assert_eq!(
-        runners.verdicts().first().map(|(_, code)| *code),
-        Some(ArtifactCode::Stored),
-        "the begin is granted"
-    );
-    eventually("answered twice", || runners.verdicts().len() >= 2);
-    let answered = runners.verdicts();
-    assert_eq!(
-        answered.last().map(|(_, code)| *code),
-        Some(ArtifactCode::Stored),
-        "{answered:?}"
-    );
-    let rows = d
-        .store
-        .read(move |c| sentinel_store::artifacts::for_runner_run(c, tenant, repo, 1007))
-        .unwrap();
-    assert_eq!(rows.len(), 1, "{rows:?}");
-    assert_eq!(rows[0].name, "dist");
-    assert_eq!(rows[0].bytes, bytes.len() as u64);
-    assert_eq!(rows[0].github_job, Some(7));
-    assert_eq!(rows[0].class, "standard");
-    assert_eq!(rows[0].state, sentinel_store::artifacts::State::Captured);
-    assert!(rows[0].manifest_version.is_some());
-
-    // The same name again is a duplicate rather than a second row: a runner job's artifact is one
-    // artifact of that GitHub job.
-    reporter
-        .runner_artifact_begin(lease, "dist", bytes.len() as u64, digest)
-        .unwrap();
-    eventually("refused as a duplicate", || {
-        runners
-            .verdicts()
-            .iter()
-            .any(|(_, code)| *code == ArtifactCode::Duplicate)
-    });
-    let rows = d
-        .store
-        .read(move |c| sentinel_store::artifacts::for_runner_run(c, tenant, repo, 1007))
-        .unwrap();
-    assert_eq!(rows.len(), 1, "a duplicate holds no second row");
-    process.stop();
-}
-
-/// What a worker's runner-mode cache tree holds is charged to the tenant that caused it, and a tenant at
-/// its hard threshold is answered with its repositories so its caches give way — before any of its
-/// artifacts are refused, which is the order retention.md states.
-#[test]
-fn a_workers_actions_cache_is_charged_to_its_tenant_and_gives_way_at_the_hard_threshold() {
-    let github = Github::start();
-    let d = deployment(github);
-    d.serve(120_000, 60_000);
-    let runners = Runners::new();
-    let process = WorkerProcess::start(&d, Arc::clone(&runners), &[CLASS]);
-    eventually("connected", || runners.reporter.lock().unwrap().is_some());
-    let reporter = runners.reporter.lock().unwrap().clone().expect("session");
-    let (tenant, repo, pool, worker) = (d.tenant, d.repo, d.pool, process.id);
-    // A tenant quota of 100 bytes at the deployment's default thresholds: 80 warns, 100 is the line. The
-    // worker has run a lease of the repository, which is what lets its report charge the tenant.
+    let (id, revoked) = (other.id, &d.controller.stats().revoked_sessions);
     d.store
         .writer()
-        .write(move |tx| {
-            let lease = sentinel_core::RunnerLeaseId::new();
-            tx.execute(
-                "INSERT INTO runner_leases(id, tenant_id, repo_id, class, pool_id, worker_id, fence,
-                    state_code, cpu_millis, memory_bytes, runner_name, offered_ms, lease_until_ms,
-                    released_ms, reason)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, 2, 4000, 8589934592, 'sentinel-cache-1', ?7, ?7,
-                    ?7, 'job_completed')",
-                rusqlite::params![
-                    lease.as_bytes(),
-                    tenant.as_bytes(),
-                    repo.as_bytes(),
-                    CLASS,
-                    pool.as_bytes(),
-                    worker.as_bytes(),
-                    UnixMillis::now().0
-                ],
-            )?;
-            tx.execute(
-                "INSERT INTO storage_policies(tenant_id, repo_id, quota_bytes, soft_percent,
-                    hard_percent, updated_ms) VALUES(?1, X'', 100, 80, 100, ?2)",
-                rusqlite::params![tenant.as_bytes(), UnixMillis::now().0],
-            )?;
-            Ok(())
-        })
+        .write(move |tx| workers::revoke(tx, Authority::HostLocal, id, UnixMillis::now()))
         .unwrap();
-
-    // Under the line: the class is charged and nothing is given up.
-    reporter.actions_cache(&[(repo, 50)]).unwrap();
-    eventually("charged", || {
-        d.store
-            .read(move |c| sentinel_store::classes::tenant(c, tenant))
-            .is_ok_and(|classes| classes.actions_cache == 50)
-    });
-    assert!(
-        runners.evicted().is_empty(),
-        "nothing gives way below the line"
-    );
-    assert_eq!(
-        d.store
-            .read(move |c| sentinel_store::classes::tenant(c, tenant))
-            .unwrap()
-            .stored(),
-        50,
-        "the class is what the tenant's quota counts"
-    );
-
-    // At it: the tenant's cache gives way, and the answer names its repositories.
-    reporter.actions_cache(&[(repo, 120)]).unwrap();
-    eventually("charged again", || {
-        d.store
-            .read(move |c| sentinel_store::classes::tenant(c, tenant))
-            .is_ok_and(|classes| classes.actions_cache == 120)
-    });
-    let standing = d
-        .store
-        .read(move |c| {
-            let deployment = sentinel_store::retention::Deployment::default();
-            sentinel_store::retention::standing(c, &deployment, tenant)
-        })
-        .unwrap();
-    assert_eq!(
-        standing.state,
-        sentinel_store::retention::State::Hard,
-        "{standing:?}"
-    );
-    eventually("evicted", || runners.evicted() == vec![*repo.as_bytes()]);
-    assert_eq!(
-        d.store
-            .read(move |c| sentinel_store::classes::tenant(c, tenant))
-            .unwrap()
-            .actions_cache,
-        120,
-        "the figure is the walk's, not the eviction's"
-    );
-    process.stop();
-}
-
-/// The numbers behind the demand-source decision (docs/intake.md): what the webhook path costs
-/// from a committed `queued` row to an offer in a worker's hands, and what one reconciliation pass
-/// over one repository costs. It asserts nothing about time — it prints a distribution — so it is
-/// `#[ignore]`d and run by hand when the numbers are recorded.
-#[test]
-#[ignore = "measurement: run by hand, its numbers are recorded in docs/intake.md"]
-fn demand_source_numbers() {
-    fn percentile(values: &mut [Duration], p: f64) -> Duration {
-        values.sort_unstable();
-        let at = ((values.len() as f64 - 1.0) * p).round() as usize;
-        values[at]
-    }
-    let github = Github::start();
-    let d = deployment(github);
-    d.serve(120_000, 60_000);
-    let runners = Runners::new();
-    let process = WorkerProcess::start(&d, Arc::clone(&runners), &[CLASS]);
-    eventually("connected", || !process.events.lock().unwrap().is_empty());
-
-    let mut webhook = Vec::with_capacity(50);
-    for job in 1..=50 {
-        let before = Instant::now();
-        d.queued(job);
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let seen = runners.offers().len();
-        while runners.offers().len() == seen {
-            assert!(Instant::now() < deadline, "no offer for job {job}");
-            thread::sleep(Duration::from_millis(1));
-        }
-        webhook.push(before.elapsed());
-        // The job ran: it stops being demand and its lease's capacity comes back, so the next
-        // measurement starts from a fleed with room, as a stream of short jobs does.
-        let (tenant, repo) = (d.tenant, d.repo);
-        let worker = process.id;
-        d.store
-            .writer()
-            .write(move |tx| {
-                tx.execute(
-                    "UPDATE runner_jobs SET state_code = 2, completed_ms = ?3
-                     WHERE tenant_id = ?1 AND repo_id = ?2 AND job_id = ?4",
-                    rusqlite::params![
-                        tenant.as_bytes(),
-                        repo.as_bytes(),
-                        UnixMillis::now().0,
-                        job as i64
-                    ],
-                )?;
-                sentinel_store::runner_provision::release_worker(
-                    tx,
-                    worker,
-                    sentinel_store::runner_provision::JOB_COMPLETED,
-                    UnixMillis::now(),
-                )?;
-                Ok(())
-            })
-            .unwrap();
-    }
-
-    // A lost event: no delivery at all, only GitHub's own queue states the job. The pass interval
-    // the deployment sets is the outer half of the recovery bound, so it is measured with it
-    // (one second here, against the sixty a deployment defaults to).
-    d.serve(120_000, 1_000);
-    let mut lost = Vec::with_capacity(20);
-    for n in 1..=20u64 {
-        let job = 700 + n;
-        d.github.queue(
-            vec![serde_json::json!({"id": 900 + n})],
-            vec![serde_json::json!({"id": job, "run_id": 900 + n, "labels": [CLASS]})],
-        );
-        let before = Instant::now();
-        let observed = d.observer();
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while !observed(job) {
-            assert!(Instant::now() < deadline, "job {job} was never recovered");
-            thread::sleep(Duration::from_millis(1));
-        }
-        lost.push(before.elapsed());
-    }
-
-    // What one repository's queue read costs on its own: the two requests a pass makes of it.
-    let app = sentinel_github::app::App::new(1, test_key())
-        .unwrap()
-        .with_endpoint(&d.github.endpoint())
-        .unwrap();
-    let token = app
-        .runner_token(
-            7,
-            73,
-            42,
-            REMOTE,
-            &sentinel_github::runner::Scope::Organization("acme"),
-            UnixMillis::now().0,
-        )
-        .unwrap();
-    let mut reads = Vec::with_capacity(20);
-    for _ in 0..20 {
-        let before = Instant::now();
-        let jobs = app
-            .queued_jobs(&token, "acme", "app", 1, 50)
-            .expect("the queue read");
-        assert_eq!(jobs.len(), 1);
-        reads.push(before.elapsed());
-    }
-    println!(
-        "webhook queued->offer: n={} p50={:?} p95={:?} max={:?}\n\
-         lost->recorded (reconcile_ms=1000): n={} p50={:?} p95={:?} max={:?}\n\
-         one repository's queue read: n={} p50={:?} p95={:?}",
-        webhook.len(),
-        percentile(&mut webhook.clone(), 0.5),
-        percentile(&mut webhook.clone(), 0.95),
-        webhook.iter().max().copied().unwrap_or_default(),
-        lost.len(),
-        percentile(&mut lost.clone(), 0.5),
-        percentile(&mut lost.clone(), 0.95),
-        lost.iter().max().copied().unwrap_or_default(),
-        reads.len(),
-        percentile(&mut reads.clone(), 0.5),
-        percentile(&mut reads.clone(), 0.95),
-    );
-    process.stop();
+    d.controller.wake();
+    let asked = Instant::now();
+    eventually("the dispatcher", || revoked.load(Ordering::Relaxed) == 1);
+    assert!(asked.elapsed() < Duration::from_secs(4), "it waited");
+    assert!(machine.runners.stopped().is_empty());
+    assert_eq!(d.leases()[0].reason, None);
 }
 
 // ---------------------------------------------------------------- the canary
@@ -1296,117 +1354,34 @@ fn contains(haystack: &[u8], needle: &str) -> bool {
         .any(|window| window == needle.as_bytes())
 }
 
-/// AR09's first gate: the just-in-time configuration never appears in a log, a bundle, a record, an
-/// environment listing or a workspace. The worker that holds the lease is given it, once, on the
-/// frame that exists for it; every other sink this deployment has is walked here.
+/// The configuration is a credential: the frame to the lease's worker is the only place it may be.
 #[test]
-fn the_just_in_time_configuration_reaches_no_log_a_record_a_bundle_or_a_workspace() {
+fn the_just_in_time_configuration_reaches_no_log_and_no_file() {
     const CANARY: &str = "sentinel-canary-9f4c1e7a2b6d31";
     let logs = LogSink::install();
-    // A marker of this test's own: it proves the sink is live, so "the canary is absent" is a fact
-    // about the deployment's logging and not about an empty buffer.
-    tracing::info!(
-        marker = "canary-sink-live",
-        "the log sink of the canary test is recording"
-    );
-    let github = Github::start();
-    github.with_canary(CANARY);
-    let d = deployment(github);
-    d.serve(120_000, 60_000);
-    let runners = Runners::new();
-    let process = WorkerProcess::start(&d, Arc::clone(&runners), &[CLASS]);
+    tracing::info!("canary-sink-live");
+    let d = deployment();
+    d.github.model().canary = Some(CANARY.to_owned());
+    d.serve(NEVER, NEVER);
+    let machine = Machine::start(&d, &[CLASS]);
     d.queued(1);
-    eventually(
-        "the configuration is delivered to the lease's worker",
-        || runners.configs().len() == 1,
-    );
-    let (lease, config) = runners.configs().first().cloned().expect("delivered");
-    // The credential exists and travelled: this is the one place the test lets it appear.
-    assert!(
-        contains(&config, CANARY),
-        "the delivered frame is the configuration GitHub issued"
-    );
+    eventually("the configuration", || machine.runners.configs() == 1);
+    let (_, config) = machine.runners.configs.lock().unwrap()[0].clone();
+    assert_eq!(config, CANARY.as_bytes());
 
-    // 1. A log: every event of this process at TRACE, from the controller and from the link.
     let logged = logs.text();
-    assert!(
-        logged.contains("canary-sink-live"),
-        "the sink captured nothing to judge:\n{logged}"
-    );
-    assert!(
-        !logged.contains(CANARY),
-        "the configuration reached a log:\n{logged}"
-    );
-
-    // 2. A bundle: runner mode sends no pipeline secret, so no delivery bundle exists to carry it.
-    assert_eq!(
-        runners.bundles(),
-        0,
-        "a secret bundle reached the worker for a runner lease"
-    );
-
-    // 6. Actions secrets: a provisioning and delivery pass asks GitHub for a runner configuration
-    // and, on release, its removal — never for a secret.
-    let requests = d.github.requests();
-    assert!(
-        requests
-            .iter()
-            .any(|(_, path, _)| path.ends_with("/actions/runners/generate-jitconfig")),
-        "the pass made the registration call: {requests:?}"
-    );
-    for (method, path, _) in &requests {
-        assert!(
-            !path.contains("secret"),
-            "a runner-mode pass asked GitHub for a secret ({method} {path})"
-        );
-    }
-
-    // 3. An environment listing: what a controller can ask this worker to list holds lease ids and
-    // classes, never a configuration; and the only copy the worker holds is the frame above.
-    assert_eq!(runners.runner_held(), vec![lease]);
-    // The configuration is delivered once: a moment later there is still exactly one copy.
-    thread::sleep(Duration::from_millis(500));
-    assert_eq!(
-        runners.configs().len(),
-        1,
-        "the configuration was delivered more than once"
-    );
-
-    // 4. A record: every byte the deployment keeps — the database, the logs, the object store — and
-    // the row the store wrote. The configuration is sealed at rest and cleared by its one delivery.
-    let (present, taken): (i64, i64) = d
-        .store
-        .read(|c| {
-            Ok(c.query_row(
-                "SELECT count(sealed_jit), count(taken_ms) FROM runner_leases",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )?)
-        })
-        .unwrap();
-    assert_eq!((present, taken), (0, 1), "the configuration is single-use");
+    assert!(logged.contains("canary-sink-live"));
+    assert!(!logged.contains(CANARY), "it reached a log:\n{logged}");
     let mut paths = Vec::new();
     files(d._dir.path(), &mut paths);
-    assert!(
-        paths.len() > 1,
-        "the deployment has files to judge: {paths:?}"
-    );
+    assert!(paths.iter().any(|p| p.ends_with("metadata.sqlite")));
     for path in &paths {
         let bytes = std::fs::read(path).unwrap_or_default();
-        assert!(
-            !contains(&bytes, CANARY),
-            "the configuration reached {}",
-            path.display()
-        );
+        assert!(!contains(&bytes, CANARY), "it reached {}", path.display());
     }
-
-    // 5. A workspace: runner mode has none on this side. The deployment's every file is walked
-    // above — the database, the logs and the object store — and the worker's own sandbox keeps the
-    // configuration out of its one scratch directory too, where the sandbox tests hold it to the
-    // tmpfs inside the container (`the_runner_takes_one_job_and_its_configuration_is_not_on_the_command_line`).
+    let requests = d.github.model().requests.clone();
     assert!(
-        !d._dir.path().join("workspaces").exists(),
-        "a runner-mode job left a workspace on the controller"
+        !requests.iter().any(|r| r.contains("secret")),
+        "GitHub was asked for a secret: {requests:?}"
     );
-    process.stop();
 }

@@ -1,13 +1,10 @@
 //! GitHub's App manifest flow: the manifest Sentinel asks GitHub to register, and the one-time
 //! conversion of the code GitHub hands back into the App's identity and credentials.
 //!
-//! The App carries every permission the controller can use, runner mode's and guided migration's
-//! included, so a deployment stays one App, one click and one binding
-//! ([plan 16.10](../../../plan.md#1610-github-actions-runner-mode),
-//! [plan 16.5](../../../plan.md#165-guided-github-actions-migration)). What is conditional is the
-//! check, not the manifest: runner mode's two are verified only for a tenant that turns it on,
-//! and guided migration's three only for a tenant that starts one, and setup is refused naming
-//! what is missing until then.
+//! The App carries what the controller needs day to day, runner mode's permissions included, so a
+//! deployment stays one App, one click and one binding
+//! ([plan 16.10](../../../plan.md#1610-github-actions-runner-mode)). Runner mode's two are verified
+//! only for a tenant that turns it on.
 
 use std::{fmt, net::IpAddr};
 
@@ -20,28 +17,26 @@ use crate::{
 };
 
 /// What each permission is for: `checks` publishes check runs, `contents` reads a repository at
-/// a revision (source tokens, reconciliation) and writes a migration branch, `metadata` is
-/// GitHub's mandatory baseline and what the per-repository collaborator read needs,
-/// `pull_requests` delivers `pull_request` events and carries the migration's pull request, and
-/// the organization permission `members` reads membership for GitHub-backed organizations.
-/// Runner mode adds `actions` read (it delivers `workflow_job`) and
+/// a revision (source tokens, reconciliation, the workflow inventory), `metadata` is GitHub's
+/// mandatory baseline and what the per-repository collaborator read needs, `pull_requests` delivers
+/// `pull_request` events, and the organization permission `members` reads membership for
+/// GitHub-backed organizations. Runner mode adds `actions` read (it delivers `workflow_job`) and
 /// `organization_self_hosted_runners` write, or `administration` write inside a personal
-/// namespace, which has no organization to register a runner in. Guided migration adds
-/// `workflows` write, GitHub's separate grant for a commit under `.github/workflows/`, and needs
-/// `contents` and `pull_requests` at write. Every one of these is in the manifest because the
-/// deployment is one App, and what is conditional is the check: a read path mints the narrowed
-/// `contents: read` token it always did, and the write bits are verified only for a tenant that
-/// started a migration. Sign-in reads only the account's numeric id and asks no scope.
-pub const PERMISSIONS: [(&str, &str); 9] = [
+/// namespace, which has no organization to register a runner in. Sign-in reads only the account's
+/// numeric id and asks no scope.
+///
+/// Nothing here can write to a repository. The runner label pull request needs `contents`,
+/// `pull_requests` and `workflows` at write, which an operator who wants it adds to the App
+/// ([GitHub App](../../../docs/github-app.md#the-runner-label-pull-request)).
+pub const PERMISSIONS: [(&str, &str); 8] = [
     ("actions", "read"),
     ("administration", "write"),
     ("checks", "write"),
-    ("contents", "write"),
+    ("contents", "read"),
     ("metadata", "read"),
     ("organization_self_hosted_runners", "write"),
-    ("pull_requests", "write"),
+    ("pull_requests", "read"),
     ("members", "read"),
-    ("workflows", "write"),
 ];
 
 /// The events the webhook route acts on. `installation` and `installation_repositories` are
@@ -502,9 +497,9 @@ mod tests {
         assert_eq!(v["setup_on_update"], true);
         assert_eq!(
             v["default_permissions"],
-            json!({"actions":"read","administration":"write","checks":"write","contents":"write",
+            json!({"actions":"read","administration":"write","checks":"write","contents":"read",
                    "metadata":"read","organization_self_hosted_runners":"write",
-                   "pull_requests":"write","members":"read","workflows":"write"})
+                   "pull_requests":"read","members":"read"})
         );
         assert_eq!(v["default_events"].as_array().unwrap().len(), EVENTS.len());
         let inactive: Value = serde_json::from_str(&manifest(&Request {

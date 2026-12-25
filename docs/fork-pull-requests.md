@@ -1,6 +1,6 @@
 # Fork pull requests: secret policy and the hostile-fork pool
 
-A design that is **written, not built** ([open designs](designs.md)). It covers the owner decision X5 ([TODO](../TODO.md#owner-prerequisites)) and what I09 and M09 ([backlog](backlog.md)) would build once it is made. Nothing here changes v0.1: a fork pull request stays `ignored:fork_pr`.
+A design that is **written, not built** ([open designs](designs.md)). It covers the owner decision and what I09 and M09 ([backlog](backlog.md)) would build once it is made. Nothing here changes v0.1: a fork pull request stays `ignored:fork_pr`.
 
 ## What the system does today
 
@@ -10,7 +10,7 @@ A design that is **written, not built** ([open designs](designs.md)). It covers 
 | A same-repository `pull_request` run from a signed delivery receives bound secrets; its pipeline file is read at the tested merge | [secrets](secrets.md#who-may-cause-a-delivery), [intake](intake.md) |
 | Manual and polled runs never receive a secret | [secrets](secrets.md#who-may-cause-a-delivery) |
 | Cache trust has three scopes, `protected`, `pull_request`, `unprotected`; each reads and writes only its own | [cache](cache.md#trust-derivation), `crates/sentinel-protocol/src/cache.rs` |
-| Runner mode already has a tenant opt-in (`tenants.runner_fork_prs`) and a pool flag (`pools.fork_prs`, migration 76); a marked pool serves fork jobs only | [runner mode](runner-mode.md#fork-pull-requests) |
+| Runner mode serves private repositories only, because GitHub does not say which jobs run a fork's code | [runner mode](runner-mode.md#private-repositories-only) |
 | A microVM has no network interface unless the worker sets `job_network = "egress"`; its scratch disk is an image of exactly the declared size; `/dev/kvm` is not exposed | [executor](executor.md#job-network), [plan 16.8](../plan.md#168-microvm-execution-on-kvm-hosts) |
 
 Rootless containers share the host kernel and are not a boundary for hostile code ([plan](../plan.md)).
@@ -31,7 +31,7 @@ The pipeline file of a pull-request run is read at the tested merge, so the auth
 B leaves two smaller choices, with defaults taken here:
 
 1. **A fork run whose job declares `secrets`, `secret_files` or `registry_auth`:** the job fails with a named reason (`fork_pr_secrets`), as a manual run's does (`manual_run_secrets`). The alternative, running it with the secret absent, hides the difference from the contributor and the maintainer.
-2. **Egress:** off, as M09 states. A fork job then builds only from its image and the fork cache scope. A tenant that needs downloads would get them from the worker's read-only pull-through cache ([backlog](backlog.md), AR07), not from open egress, and that is a separate decision.
+2. **Egress:** off, as M09 states. A fork job then builds only from its image and the fork cache scope. Downloads for such jobs are a separate decision.
 
 The same-repository rule is not part of X5 and is unchanged: anyone who can push a branch to the repository can already open a pull request whose run receives bound secrets.
 
@@ -40,13 +40,13 @@ The same-repository rule is not part of X5 and is unchanged: anyone who can push
 ### Opt-in
 
 - Per repository, on its binding: `fork_prs`, default off. The M09 gate is "a run only for repositories that opt in"; a tenant-wide switch would opt in private repositories that have no outside contributors.
-- Enabling it is refused unless the tenant has a pool marked `pools.fork_prs`. The pool flag is the one runner mode uses; the two paths share the pool, not the opt-in (`tenants.runner_fork_prs` stays runner mode's).
-- Audited like the runner-mode opt-in. A new column is a migration, and so changes under [compatibility](compatibility.md).
+- Enabling it is refused unless the tenant has a pool marked for fork runs, a new flag on `pools`.
+- Audited like the runner-mode switch. A new column is a migration, and so changes under [compatibility](compatibility.md).
 
 ### Intake
 
 - `resolve.rs`: when `pr.head_repo != bound_repo`, an opted-in repository gets a plan instead of `Ignored("fork_pr")`; every other repository keeps today's outcome.
-- The run records `fork = true` in its provenance, derived from the stored `pr_deliveries` head repository, written once. A head repository the parser cannot read counts as a fork, as in runner mode.
+- The run records `fork = true` in its provenance, derived from the stored `pr_deliveries` head repository, written once. A head repository the parser cannot read counts as a fork.
 - The merge-ref check is unchanged: the run tests `refs/pull/<n>/merge`, verified to have the delivered head as a parent.
 
 ### Secrets
@@ -63,14 +63,14 @@ A fourth trust value, `fork`. The existing `pull_request` scope cannot be reused
 
 | Boundary | Rule | Enforced by |
 |---|---|---|
-| Separation | a fork run is demand only on a `fork_prs` pool; that pool takes no other run | placement's demand query, both directions, as runner mode does |
+| Separation | a fork run is demand only on a fork pool; that pool takes no other run | placement's demand query, both directions |
 | Sandbox | microVM only; a worker whose executor is a container is never offered a fork job | capability bits the worker already states (M01) |
-| Egress | none; a worker with `job_network = "egress"` cannot join a `fork_prs` pool | pool admission, and the scheduler's `egress` label |
+| Egress | none; a worker with `job_network = "egress"` cannot join a fork pool | pool admission, and the scheduler's `egress` label |
 | Nested KVM | `/dev/kvm` not exposed | unchanged default |
 | Disk | the lesser of the job's `resources.disk` and the pool's ceiling | the scratch image is that size; a full disk is `ENOSPC` in the guest |
 | Time | the lesser of the job's timeout and the pool's ceiling | the controller writes the bound into the run spec; the pipeline cannot raise it |
 | Volume | a per-repository limit on concurrent fork runs; excess waits | admission |
-| Artifacts and outputs | stored marked as a fork run's; no trusted run may consume them | the artifact store's boundary, as the runner-mode lease states trust |
+| Artifacts and outputs | stored marked as a fork run's; no trusted run may consume them | the artifact store's boundary |
 
 The disk, time and concurrency ceilings are pool settings with no default proposed here: they need a measurement of the pilots' pull-request lanes on `kvm-host`.
 
@@ -86,7 +86,7 @@ One test per boundary, each failing when the boundary is removed:
 6. From inside the guest: no interface, no `/dev/kvm`, `ENOSPC` at the disk ceiling, termination at the time ceiling with nothing of the VM left.
 7. A trusted run cannot download a fork run's artifact.
 
-The microVM tests run only on `kvm-host` ([CLAUDE.md](../CLAUDE.md#where-tests-run)).
+The microVM tests run only on `kvm-host` ([CLAUDE.md](../CLAUDE.md#checking-work)).
 
 ## Needs before implementation
 

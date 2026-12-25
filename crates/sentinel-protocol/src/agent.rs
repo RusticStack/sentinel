@@ -36,7 +36,7 @@ pub enum Request {
     Put {
         root: String,
     },
-    Data(Vec<u8>),
+    Data(#[serde(with = "crate::bytes")] Vec<u8>),
     End,
     /// Packs `paths` (relative to `root`; missing ones are skipped) into a tar stream sent back as `Data`
     /// frames ended by `End`, or `Failed`.
@@ -66,6 +66,7 @@ pub enum Request {
     /// random pool (bytes the worker drew fresh for this attempt, so no two restores share a random stream),
     /// sets the wall clock to `realtime_ns` nanoseconds since the Unix epoch and answers `Done`.
     Resume {
+        #[serde(with = "crate::bytes")]
         entropy: Vec<u8>,
         realtime_ns: u64,
     },
@@ -119,11 +120,12 @@ pub enum Reply {
     Failed {
         message: String,
     },
-    Data(Vec<u8>),
+    Data(#[serde(with = "crate::bytes")] Vec<u8>),
     End,
     Output {
         id: u32,
         stream: Stream,
+        #[serde(with = "crate::bytes")]
         bytes: Vec<u8>,
     },
     /// `code` for a normal exit, `signal` when a signal ended it.
@@ -146,13 +148,12 @@ pub enum FrameError {
 
 /// The frame bytes for `message`: length prefix and body.
 pub fn encode<T: Serialize>(message: &T) -> Result<Vec<u8>, FrameError> {
-    let body = postcard::to_allocvec(message).map_err(|_| FrameError::Encode)?;
-    if body.len() > MAX_FRAME {
-        return Err(FrameError::TooLarge(body.len()));
+    let mut out = postcard::to_extend(message, vec![0; 4]).map_err(|_| FrameError::Encode)?;
+    let len = out.len() - 4;
+    if len > MAX_FRAME {
+        return Err(FrameError::TooLarge(len));
     }
-    let mut out = Vec::with_capacity(4 + body.len());
-    out.extend_from_slice(&(body.len() as u32).to_le_bytes());
-    out.extend_from_slice(&body);
+    out[..4].copy_from_slice(&(len as u32).to_le_bytes());
     Ok(out)
 }
 

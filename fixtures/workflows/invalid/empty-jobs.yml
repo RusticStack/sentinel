@@ -1,3 +1,0 @@
-# expect: at least one job
-on: [push]
-jobs: {}

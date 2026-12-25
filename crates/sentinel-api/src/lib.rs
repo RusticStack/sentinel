@@ -7,19 +7,20 @@ mod evidence;
 mod github;
 mod github_app;
 mod http;
+mod interfaces;
 mod login_guard;
 mod mcp;
 mod metrics;
-mod migration;
 mod notices;
 mod oauth;
 mod outcomes;
 mod preview;
 mod refresh;
-mod rollback;
 mod routes;
 mod secret_routes;
-mod worker_bootstrap;
+mod streams;
+mod worker_setup;
+mod workflows;
 
 use std::{
     net::SocketAddr,
@@ -37,8 +38,8 @@ use sentinel_store::{Store, logs::LogStore, objects::Objects};
 pub use github::GithubSignIn;
 pub use github_app::{Activation, AppSource, GithubAppSetup, OnActivate};
 pub use oauth::limit::TrustedProxy;
-pub use worker_bootstrap::{
-    Pin, Settings as WorkerBootstrapSettings, TailcatRelease, WorkerBootstrap,
+pub use worker_setup::{
+    Problem as WorkerSetupProblem, Settings as WorkerSetupSettings, WorkerSetup, archive_name,
 };
 
 pub const WORKERS: usize = 8;
@@ -66,6 +67,10 @@ const _: () = assert!(
     CONNECTIONS - SUBSCRIBERS >= 16,
     "parked polls must leave connections for everything else"
 );
+/// Event streams open at once. They hold no connection slot, handler permit or thread, so the bound is on what they may
+/// have waiting to be sent and on the reads one commit causes.
+pub const STREAMS: usize = 512;
+pub const STREAMS_PER_USER: usize = 32;
 pub const RESERVED_HANDLERS: usize = WORKERS - TRANSFERS;
 const _: () = assert!(
     RESERVED_HANDLERS >= 2,
@@ -137,11 +142,8 @@ pub struct Options {
     pub mail: Option<Arc<sentinel_mail::Resend>>,
     /// The GitHub App in force and the one-click manifest flow ([`GithubAppSetup`]).
     pub github_app: GithubAppSetup,
-    /// Lets platform administrators issue worker enrollments and download their bootstrap script (Q11).
-    pub worker_bootstrap: Option<Arc<WorkerBootstrap>>,
-    /// Called after a machine redeems an enrollment, so the controller admits its Tailcat node key
-    /// at once instead of at its next periodic pass.
-    pub on_worker_enrolled: Option<Notify>,
+    /// What a machine needs to become a worker of this controller.
+    pub worker_setup: Option<Arc<WorkerSetup>>,
     /// The runner-mode classes this deployment serves (`runner-classes.json`).
     pub runner_classes: Arc<[RunnerClass]>,
     /// How often the storage-notice pass looks for a threshold crossing (default 60 s); a test shortens it.
@@ -150,22 +152,12 @@ pub struct Options {
     pub outcomes_every: Option<std::time::Duration>,
 }
 
-/// A callback the embedding controller hands the API.
-#[derive(Clone)]
-pub struct Notify(pub Arc<dyn Fn() + Send + Sync>);
-
-impl std::fmt::Debug for Notify {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Notify")
-    }
-}
-
 pub(crate) struct State {
     pub auto_join: Vec<AutoJoinRule>,
     pub runner_classes: Arc<[RunnerClass]>,
     pub mail: Option<Arc<sentinel_mail::Resend>>,
-    pub worker_bootstrap: Option<Arc<WorkerBootstrap>>,
-    pub on_worker_enrolled: Option<Notify>,
+    pub worker_setup: Option<Arc<WorkerSetup>>,
+    pub worker_downloads: Arc<AtomicUsize>,
     pub setup_mail: Outbound,
     pub setup_closed: AtomicBool,
     /// Until when (milliseconds since the first status request) the last store read of "setup is open" stands.
@@ -181,6 +173,7 @@ pub(crate) struct State {
     pub intake: Option<sentinel_intake::Waker>,
     pub transfers: Arc<AtomicUsize>,
     pub subscribers: Subscribers,
+    pub streams: Arc<streams::Streams>,
     pub stop: Arc<AtomicBool>,
     pub oauth: oauth::OAuthState,
     pub mcp_sessions: mcp::Sessions,
@@ -262,7 +255,17 @@ impl Drop for Subscriber<'_> {
 pub struct Server {
     addr: SocketAddr,
     issuer: String,
+    /// Before `conns`, which cuts what is open: the streams get a last word first.
+    streams: Goodbye,
     conns: http::Conns,
+}
+
+struct Goodbye(Arc<streams::Streams>);
+
+impl Drop for Goodbye {
+    fn drop(&mut self) {
+        self.0.close();
+    }
 }
 
 impl Server {
@@ -314,12 +317,18 @@ impl Server {
             Arc::clone(&config.objects),
             options.outcomes_every.unwrap_or(outcomes::EVERY),
         )?;
+        let streams = Arc::new(streams::Streams::start(
+            Arc::clone(&config.store),
+            Arc::clone(&config.logs),
+            streams::Tune::DEFAULT,
+        )?);
+        let goodbye = Goodbye(Arc::clone(&streams));
         let state = Arc::new(State {
             auto_join: options.auto_join,
             runner_classes: options.runner_classes,
             mail: options.mail,
-            worker_bootstrap: options.worker_bootstrap,
-            on_worker_enrolled: options.on_worker_enrolled,
+            worker_setup: options.worker_setup,
+            worker_downloads: Arc::default(),
             setup_mail: Outbound::default(),
             setup_closed: AtomicBool::new(false),
             setup_open_until: AtomicU64::new(0),
@@ -333,6 +342,7 @@ impl Server {
             intake: config.intake,
             transfers: Arc::new(AtomicUsize::new(0)),
             subscribers: Subscribers::default(),
+            streams,
             stop: Arc::clone(&stop),
             oauth: oauth::OAuthState::new(issuer.clone()),
             mcp_sessions: mcp::Sessions::default(),
@@ -355,6 +365,7 @@ impl Server {
         Ok(Server {
             addr,
             issuer,
+            streams: goodbye,
             conns,
         })
     }
@@ -373,6 +384,7 @@ impl Server {
     }
 
     pub fn shutdown(self) {
+        drop(self.streams);
         self.conns.close();
     }
 }

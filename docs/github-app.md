@@ -95,7 +95,7 @@ GitHub delivers webhooks from the internet, so it must reach `{public_url}/api/v
 | `no_public_url` | `public_url` is not set (`webhook_url` is `null`; the manifest is refused) |
 | `not_https` | `public_url` is `http://` (only allowed for a loopback host) |
 | `private_address` | a loopback, private (RFC 1918, IPv6 unique-local), link-local or unspecified address; `localhost`, `*.localhost`, `*.local`, `*.internal`, `*.lan`, `*.home.arpa` |
-| `tailnet_only` | a Tailscale name (`*.ts.net`) or address (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`). Tailcat addresses name worker links, never an HTTP origin, so they never appear in `public_url` |
+| `tailnet_only` | a Tailscale name (`*.ts.net`) or address (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`). |
 | `single_label_host` | a host name without a dot |
 
 A public name that resolves to a private address is not caught here; GitHub's delivery log for the App shows those failures.
@@ -104,22 +104,20 @@ An unreachable controller can still create the App: everything outbound works �
 
 ## Permissions and events
 
-The App is one App, as the plan decided (16.10): the permissions every feature can need are in its
-manifest, so a deployment stays one click and one binding, and what is conditional is the **check**,
-not the request — runner mode's two are verified only for a tenant that turns it on
-([runner mode](#runner-mode-permissions)), and guided migration's three only for a tenant that
-starts a migration ([migration](#migration-permissions)).
+The App is one App, as the plan decided (16.10): runner mode's permissions are in its manifest, so a
+deployment stays one click and one binding, and they are verified only for a tenant that turns it on
+([runner mode](#runner-mode-permissions)). Nothing in the manifest can write to a repository's
+files; the one feature that does is [the runner label pull request](#the-runner-label-pull-request).
 
 | Permission | Access | Why |
 |---|---|---|
 | `actions` | read | required to receive `workflow_job` events, which is how a runner-mode job arrives ([intake](intake.md#runner-mode-jobs)); verified only for a tenant with runner mode on |
 | `administration` | write | register a just-in-time self-hosted runner in a **personal** namespace, which has no organization ([runner mode](#runner-mode-permissions)); verified only with runner mode on |
 | `checks` | write | publish check runs and suites ([checks](checks.md)); also what `check_run`/`check_suite` events need |
-| `contents` | write | source tokens for resolution, jobs and polling, and reconciliation ([intake](intake.md), [sources](sources.md)), which are minted narrowed to `contents: read`; also what `push` events need. Write is the migration branch ([migration](#migration-permissions)), verified only with a migration on |
+| `contents` | read | source tokens for resolution, jobs and polling, and reconciliation ([intake](intake.md), [sources](sources.md)), and the [workflow inventory](workflow-analysis.md); also what `push` events need |
 | `metadata` | read | GitHub's mandatory baseline; the repository and collaborator-permission reads of membership derivation |
 | `organization_self_hosted_runners` (organization) | write | register a just-in-time self-hosted runner in an organization ([runner mode](#runner-mode-permissions)); verified only with runner mode on |
-| `pull_requests` | write | required to receive `pull_request` events (intake); write is the migration's pull request ([migration](#migration-permissions)), verified only with a migration on |
-| `workflows` | write | commit a change under `.github/workflows/`, which GitHub grants separately from `contents` ([migration](#migration-permissions)); verified only with a migration on |
+| `pull_requests` | read | required to receive `pull_request` events (intake) |
 | `merge_queues` | read | **not requested by the manifest**: GitHub delivers `merge_group` events only to an App that holds it, and it is granted on GitHub to a deployment whose repositories use a merge queue (intake, [sources](sources.md#merge-groups)). A repository without a queue never emits the event, so nothing needs it until then ([CLAUDE.md](../CLAUDE.md): a feature that needs more asks for it only when a tenant turns it on) |
 | `members` (organization) | read | membership of GitHub-backed organizations ([GitHub sign-in](github-sign-in.md#github-backed-organizations)) and the owner proof when binding an organization's installation |
 
@@ -148,8 +146,7 @@ Runner mode needs two permissions the base App does not ([plan 16.10](../plan.md
 | Register a just-in-time runner | `organization_self_hosted_runners` write | `administration` write |
 
 They live in the one App's manifest, and the controller **verifies** them per installation, only
-for a tenant that turned runner mode on. Nothing here reads a secret: the delivery names the job and
-its pull requests, the registration call issues the runner's own configuration, and Sentinel never
+for a tenant that turned runner mode on. Nothing here reads a secret: the delivery names the job, the registration call issues the runner's own configuration, and Sentinel never
 asks for an Actions secret ([runner mode](runner-mode.md#actions-secrets-are-githubs)). Enabling is refused while any of the tenant's live
 installations lacks one — every installation it administers, whether or not a repository is bound
 through it yet — and the answer names exactly what is missing:
@@ -161,9 +158,7 @@ through it yet — and the answer names exactly what is missing:
 ```
 
 `GET /tenants/{slug}/runner-mode` states the same thing before anyone tries: the classes this
-deployment serves ([configuration](configuration.md#runner-classes)), the names still missing, and —
-once the switch is on — whether the tenant serves jobs of fork pull requests
-([runner mode](runner-mode.md#fork-pull-requests)).
+deployment serves ([configuration](configuration.md#runner-classes)) and the names still missing.
 Granting a permission is a change on GitHub's side (the App's settings, then the installation's
 approval); the next installation snapshot the controller reads records it, and the switch is
 accepted. **Withdrawing** one is the same path in reverse and needs no restart: the snapshot drops
@@ -186,114 +181,40 @@ What those permissions are used for, once runner mode is on
 | Call | Credential | What it does |
 |---|---|---|
 | `POST /orgs/{org}/actions/runners/generate-jitconfig` | installation token, `organization_self_hosted_runners: write` | registers one ephemeral runner in the deployment's runner group (`runner_group_id`) with the class label, and returns the runner object and `encoded_jit_config` |
-| `POST /repos/{owner}/{repo}/actions/runners/generate-jitconfig` | installation token, `administration: write` | the same for a personal namespace, which has no organization, without a runner group |
-| `DELETE /orgs/{org}/actions/runners/{id}`, `DELETE /repos/{owner}/{repo}/actions/runners/{id}` | the same as above | removes a registration a runner left behind; a `404` is the state we wanted, because an ephemeral runner de-registers itself after its job |
-| `GET /repos/{owner}/{repo}/actions/runs?status=queued`, `GET .../runs/{id}/jobs?filter=queued` | the same as above | the reconciliation pass's reading of GitHub's own queue |
+| `POST /repos/{owner}/{repo}/actions/runners/generate-jitconfig` | installation token, `administration: write` | the same for a personal namespace, which has no organization |
+| `GET` and `DELETE .../actions/runners/{id}`, `GET .../actions/runners?name=` | the same as above | asks whether a runner has a job, removes a registration whose lease is over, and finds one whose answer was lost |
+| `GET /orgs/{org}/actions/runner-groups/{id}` | the same as above | refuses a group that admits public repositories |
+| `GET /repositories/{id}`, `GET /installation/repositories` | installation token | whether a repository is private, before each registration and when runner mode is turned on |
+| `GET /repos/{owner}/{repo}/actions/runs?status=queued` and `=in_progress`, `GET .../runs/{id}/jobs`, `GET .../jobs/{id}` | installation token, `actions: read` | the comparison that repairs missed deliveries |
 
 The owner and repository of a personal namespace come from the binding's remote
 (`https://github.com/owner/repository.git`); a remote on another host is not one this build can
-register a runner for, and the lease is released rather than registered somewhere else. The
-configuration is never stored in plaintext and never logged: it is sealed at rest under the
-controller's master key with a context that binds the tenant, the repository and the lease, and
-delivered once over worker protocol 13 ([worker link](worker-link.md#protocol-13-runner-leases)).
+register a runner for. The configuration is never stored or logged; it goes from GitHub's answer to the worker's frame
+([runner mode](runner-mode.md#the-configuration-is-a-credential)).
 
-## Migration permissions
+## The runner label pull request
 
-Guided migration ([plan 16.5](../plan.md#165-guided-github-actions-migration)) writes to the
-tenant's repositories: it commits a `sentinel/migrate` branch and opens the pull request that
-swaps the `runs-on:` labels. That needs three permissions the base App only reads with:
+Moving a repository's jobs to Sentinel runners is one pull request that edits `runs-on` labels
+([workflow analysis](workflow-analysis.md#the-pull-request)). Opening it needs three permissions the
+App is not created with:
 
-| Need | Organization namespace | Personal namespace |
-|---|---|---|
-| Commit the migration branch | `contents` write | `contents` write |
-| Open and update the pull request | `pull_requests` write | `pull_requests` write |
-| Commit under `.github/workflows/` | `workflows` write | `workflows` write |
+| Need | Permission |
+|---|---|
+| Commit to the branch `sentinel/runner-labels` | `contents` write |
+| Open and update the pull request | `pull_requests` write |
+| Commit under `.github/workflows/` | `workflows` write |
 
-All three are repository permissions, so a personal namespace's installation is asked for exactly
-what an organization's is — unlike runner mode, whose runner registration differs by account kind.
-A person can therefore migrate their own repositories, which Blacksmith's wizard cannot.
+They are repository permissions, the same for an organization and a personal namespace. To allow it,
+add them in the App's settings on GitHub (Permissions & events, Repository permissions); GitHub then
+asks the owner of every installation to accept, and an installation that has not accepted keeps
+working as it did. Without them the inventory and the preview still work, and the previewed diff can
+be committed by hand.
 
-They are in the one App's manifest: an installation created after this release holds them from
-the start, and one created before it keeps the base set until its owner approves the change on
-GitHub (the App's settings, then the installation). The controller **verifies** them per
-installation, only for a tenant that starts a migration. Starting one is refused while any of the
-tenant's live installations lacks one — every installation it administers, whether or not a
-repository is bound through it yet — and the answer names exactly what is missing:
-
-```json
-{"schema": "sentinel.error/1", "code": "conflict", "retryable": false,
- "message": "the GitHub App's installations do not grant what a migration writes with",
- "details": {"missing": ["contents", "pull_requests", "workflows"]}}
-```
-
-`GET /tenants/{slug}/migration` states the same thing before anyone tries: the switch and the
-names still missing. The switch is `tenants.migration_mode` (migration **75**) and it is off until
-a tenant administrator turns it on; `POST /tenants/{slug}/migration` does that and audits
-`migration-mode-changed`. Both routes require `tenant:admin`, because both are about writing to
-the tenant's repositories.
-
-A tenant that never starts a migration keeps the base permissions exactly as before: its
-installations are not asked to approve anything, every read path mints the same narrowed
-`contents: read` token it always did ([sources](sources.md#github-app-association)), and no
-base route consults the three bits. The manifest asks for the union because one App serves every
-tenant, which is the rule runner mode's two already follow.
-
-**What a write path does.** Every migration write calls `sentinel_store::migration::authorize`
-before it contacts GitHub. That reads the tenant's switch and the installation the repository is
-bound through in one statement (`installations.migration_permissions`, what the last snapshot
-said) and answers `permitted`, `off`, `missing(["workflows"])` or `unbound`; a refusal is written
-to the repository's source audit trail as `migration_off` or `migration_permissions`. A
-permission withdrawn on GitHub refuses the very next write — the snapshot that drops the bit is
-the one the gate reads, with no restart and no cache — and turning the switch off does the same in
-the transaction that writes it.
-
-**What the write does.** A permitted write mints an installation token narrowed to the three
-permissions above and to the one repository, verified against its binding's remote exactly as the
-source and checks tokens are, and then reads the repository's workflows at the analysed commit,
-commits the `runs-on:` diff to the `sentinel/migrate` branch — never to the default branch — and opens
-the pull request against it, updating the branch and pull request it already has rather than opening a
-second one. A protection rule that declines the update is reported (`409`,
-`details.reason: "branch_protected") and the ref is left alone: a migration never forces a write a
-repository's settings refuse. The route, the bounds and what is recorded are in
-[workflow analysis](workflow-analysis.md#the-pull-request).
-
-**Rollback's one extra permission.** Taking a migration back applies the same three, plus
-`administration` write for the native path's settings step, which reads a branch's protection and
-puts its required status checks back ([workflow analysis](workflow-analysis.md#rollback)). It is
-asked for only when a rollback request carries a `settings` object, so a runner-mode rollback — the
-revert pull request — needs nothing beyond the three and an installation that never approved
-administration keeps working. GitHub mints a token carrying what the installation grants: a token
-that comes back without the permission is refused before any read or write is attempted, and the
-answer says `reason: "not_permitted"` with the change still stated, which is the path where a person
-applies it by hand.
-
-**The switch's settings write.** The last step of a native migration changes the required status
-checks that gate a merge, which is a write to the repository's protection rather than to its files,
-and it is the one write Sentinel does not make on its own. Reading protection and rulesets and
-changing the required check set both need repository `administration` — already in the one App's
-manifest, because runner mode registers a runner in a personal namespace through `administration`
-write — and the token is minted asking for it, so a mint that comes back without it is GitHub saying
-the installation does not grant it.
-
-Whether Sentinel makes the change at all is the tenant's decision, kept apart from the migration
-switch on purpose: `tenants.migration_settings` (migration **77**, off by default) says a tenant lets
-Sentinel apply it. Off, the switch answers the preview and a person applies the change, and the next
-request with `verify` compares the result. On, `sentinel_store::migration::authorize_settings` admits
-the write in the same statement that reads the migration switch and the installation's snapshot, so a
-withdrawal on GitHub or a switch turned off refuses the very next write, and a refusal is written to
-the repository's audit trail as `migration_settings_off` beside the `migration_off` and
-`migration_permissions` the migration gate already writes. Turning the opt-in on audits
-`migration-settings-changed` (event **103**) and never requires the installation to grant anything —
-the grant is checked where it is used, and a runner-mode switch that cannot read protection at all
-refuses its step rather than asserting the gate stood still.
-[Migration switch](migration-switch.md#applying-it-the-opt-in) is the whole of it.
-
-**The lifecycle is the existing one.** A permission change arrives as an `installation` delivery,
-which queues a refresh; the reconciliation pass reads the installation again and applies the
-snapshot (`github_events::apply_installation`), which is where the three bits are recorded. A
-`deleted` or `suspend` event suspends the installation and clears them in the same transaction,
-and the gate then answers `unbound`. Removing the App is therefore the strongest withdrawal: the
-repositories it authorized are no longer delivery targets either ([sources](sources.md)).
+What an installation grants is read from its last snapshot (`installations.migration_permissions`),
+which a permission change on GitHub refreshes through the `installation` event, so a permission
+withdrawn there stops the next pull request with `409` and `details.missing`. The token is minted for
+the one repository, checked against the binding's remote. Every other token stays narrowed to what
+its path needs: the inventory's is `contents: read`.
 
 ## Failure modes and recovery
 
@@ -328,11 +249,12 @@ GitHub sends the browser back to `/setup/github/created` and `/setup/github/inst
 
 ## Verification
 
-- `crates/sentinel-github/src/manifest.rs` unit tests: reachability for every reason, the manifest's exact permissions (runner mode's two and guided migration's three included), events and URLs (active and inactive webhook), name length and state encoding, a conversion that never prints its secrets and refuses malformed ones. `app.rs` unit tests read runner mode's and migration's bits from one installation snapshot in both account kinds, and keep `permissions_valid` about the base set.
-- `crates/sentinel-store/tests/migration.rs`: starting a migration refused naming exactly what the installations lack and accepted once every bit is there; the same three permissions in a personal namespace; an installation with the base set alone, where nothing base is refused and only the switch is off; a permission withdrawn through the installation webhook's own refresh path (`github_events::apply_installation`) closing the write gate at once with a `migration_permissions` audit row, and the switch closing it with `migration_off`; the App removed leaving the gate `unbound` and the switch unmovable; a non-administrator refused.
-- `crates/sentinel-api/tests/migration.rs`: the two routes over loopback — what installations still lack, the `409` naming all three, acceptance once granted, idempotence and one `migration-mode-changed` audit row per change, a withdrawn permission visible through the route and refused by the gate at once, a personal namespace asked for the same three, a tenant with no installation refused `not_configured`, and a `runs:read` credential refused both routes.
+- `crates/sentinel-github/src/manifest.rs` unit tests: reachability for every reason, the manifest's exact permissions (runner mode's two included, and nothing that writes to a repository's files), events and URLs (active and inactive webhook), name length and state encoding, a conversion that never prints its secrets and refuses malformed ones. `app.rs` unit tests read runner mode's and the label change's bits from one installation snapshot in both account kinds, and keep `permissions_valid` about the base set.
+- `crates/sentinel-store/tests/workflows.rs`: a write permission withdrawn through the installation webhook's own refresh path is missing at the next look, and the App removed leaves nothing to write through.
+- `crates/sentinel-github/tests/recorded.rs`: the client reads GitHub's recorded answers, and the double's own have the same shape.
 - `crates/sentinel-store/tests/github_app.rs`: states single-use, expiring and bound to account, session and purpose; refusals audited and flood-bounded; the per-account bound and the purge; the App stored once, sealed (the canaries absent from the database file), opening only under its own column context; immutability triggers; rotation, `stale`, `reseal_all` and key ids; binding rules (organization installation never into a personal namespace, bound elsewhere refused, same tenant idempotent, non-administrator refused).
 - `crates/sentinel-github/tests/fake_web.rs` (feature `fake`): the double's GitHub web pages in isolation — a posted manifest renders its confirm page, the confirm click returns to the manifest's `redirect_url` with a code and the state, the code converts once, a malformed, incomplete or oversized manifest is refused, an unknown confirm token is refused, the install page registers an installation or only requests one, and one idle connection never stalls another request.
-- `crates/sentinel-api/tests/web_browser.rs` `the_github_app_setup_in_a_real_browser` (ignored by default; with `web/test/github.mjs`): the whole flow in a real browser against the double's web pages, which listen on `localhost` and so are another site than the `127.0.0.1` controller, as github.com is: step-up, the manifest posted to the organization's page, the confirm click, the return signed in (through the refresh above), the per-namespace install and binding, a request to install, another session's state refused, a replayed return refused, and a control showing the cookie is withheld from a cross-site navigation. Afterwards the App is in force in the controller process (the activation hook ran once, a webhook signed with the App's secret is accepted and one signed with another is not), the manifest the double received has exactly the permissions of the table above, and no canary is in the web process's output, any page, script or answer the browser received, its DOM, storage or cookies, an audit row or a database file. It does not cover expiry (the API test above does, without faking the clock), a state bound to another user or tenant (also API level), or anything about the real github.com.
+- `web/test/browser/github-app.spec.ts`: the pages in a browser against a fake controller — the manifest posted to github.com after a step-up, the return through the refresh above, a replayed return refused, installing for an organization, and the refusals.
+- Recorded with the previous web interface: the whole flow in a real browser against the double's web pages, which listen on `localhost` and so are another site than the `127.0.0.1` controller, as github.com is: step-up, the manifest posted to the organization's page, the confirm click, the return signed in (through the refresh above), the per-namespace install and binding, a request to install, another session's state refused, a replayed return refused, and a control showing the cookie is withheld from a cross-site navigation. Afterwards the App is in force in the controller process (the activation hook ran once, a webhook signed with the App's secret is accepted and one signed with another is not), the manifest the double received has exactly the permissions of the table above, and no canary is in the web process's output, any page, script or answer the browser received, its DOM, storage or cookies, an audit row or a database file. It does not cover expiry (the API test above does, without faking the clock), a state bound to another user or tenant (also API level), or anything about the real github.com.
 - `crates/sentinel/src/service.rs` `the_activation_hook_logs_one_line_and_no_secret`: the hook the controller installs, run against a real conversion over HTTP with its log captured — one `github_app_activated` line carrying only the App's id and slug, and no canary anywhere in the capture. The real binary cannot be made to do this against a double (GitHub's origins are fixed), so the hook is the function under test.
 - `crates/sentinel-api/tests/github_app.rs`, over loopback HTTP against `sentinel_github::fake` (manifest conversions, App installation reads and tokens, users and organization memberships): the whole flow with the App in force at once (a webhook signed with the new secret accepted, sign-in enabled, the activation hook called once); replayed, wrong, malformed, other-session, other-administrator and expired states refused uniformly, audited, and never sent to GitHub; a GitHub failure after the state was spent; non-administrator and missing step-up; installation binding for an organization owner, refusals for a member, another account, a foreign installation, an installation bound elsewhere, another person's state, a non-administrator, a platform administrator without a reason or step-up, and an organization installation into a personal namespace; a file configuration that keeps working and blocks one-click setup with `409`; a Tailscale-only and an unset `public_url`; and a canary scan of every answer's status line, headers and body, the audit log and the database files. The private-key canary is a run of the generated test key (`tests/support/github_app.rs`), with that key's `BEGIN PRIVATE KEY` marker also scanned and a positive control that the canaries are in what the double serves; `crates/sentinel/tests/github_app_e2e.rs` scans the real binary's log the same way.

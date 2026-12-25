@@ -31,12 +31,11 @@ fn send(f: &Fixture, method: &str, path: &str, body: Value, auth: &str) -> (u16,
 }
 
 const DAY_MS: i64 = 86_400_000;
-const CLASSES: [&str; 6] = [
+const CLASSES: [&str; 5] = [
     "artifacts",
     "uploads",
     "logs",
     "remote_cache",
-    "actions_cache",
     "worker_cache",
 ];
 

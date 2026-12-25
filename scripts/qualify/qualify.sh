@@ -142,11 +142,11 @@ else skip local-mode "needs --server-pkg, --worker-pkg, rootless Podman (${podma
 
 # --- state and recovery ----------------------------------------------------------------------
 run_stage upgrade plain $NX -p sentinel-store --test upgrade --test authorization --test storage
-run_stage recovery plain $NX -p sentinel-store --test backup --test backup_drill --test replicate -p sentinel-worker --test recovery --test crash_consistency
+run_stage recovery plain $NX -p sentinel-store --test backup --test backup_drill -p sentinel-worker --test recovery --test crash_consistency
 
 # --- tenancy and loss ------------------------------------------------------------------------
 run_stage revocation plain $NX -p sentinel-store --test tenancy --test tenant_access --test tenancy_isolation --test cross_tenant --test local_auth --test oauth_service --test oauth_tokens -p sentinel-api --test tenant_isolation -p sentinel --test tenant_isolation -p sentinel-link --test fleet
-run_stage worker-loss plain $NX -p sentinel-store --test dispatch --test execution --test fleet --test faults -p sentinel-link --test link --test hardening --test handoff --test duplicate
+run_stage worker-loss plain $NX -p sentinel-store --test dispatch --test execution --test fleet --test faults -p sentinel-link --test link --test hardening --test listener --test duplicate
 
 # --- secrets, caches, diagnostics ------------------------------------------------------------
 if [ $podman_ok = 1 ]; then
@@ -158,7 +158,7 @@ if [ $podman_ok = 1 ]; then
 else
   skip secrets "needs rootless Podman: $podman_why"; skip caches "needs rootless Podman: $podman_why"
 fi
-run_stage diagnostics plain $NX -p sentinel-store --test logs --test log_search --test bounds --test retention --test store -p sentinel-worker --test log_throughput --test log_write_faults --test spool_space
+run_stage diagnostics plain $NX -p sentinel-store --test logs --test log_search --test bounds --test retention --test store -p sentinel-worker --test log_write_faults --test spool_space
 
 # --- egress ----------------------------------------------------------------------------------
 if [ $podman_ok = 1 ]; then

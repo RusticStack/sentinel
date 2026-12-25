@@ -59,7 +59,7 @@ fn code_from(uri: &str, steps: u64) -> String {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_secs();
-    seed.code_at(seconds + steps * 30).unwrap()
+    seed.code_at(seconds + steps * 30)
 }
 
 /// A code from an hour ahead: well formed, and not accepted while the test runs.
@@ -124,8 +124,8 @@ fn enrollment_needs_a_browser_session_with_csrf_and_the_password() {
         &root,
     );
     assert_eq!(
-        (status, body["message"].as_str()),
-        (403, Some("enrollment refused"))
+        (status, body["details"]["reason"].as_str()),
+        (403, Some("wrong_password"))
     );
     assert_eq!(security(&f, &root)["mfa"]["pending"], false);
 
@@ -179,13 +179,18 @@ fn a_wrong_code_confirms_nothing_and_a_confirmed_code_cannot_step_up_again() {
     };
     let uri = body["provisioning_uri"].as_str().unwrap().to_owned();
     for bad in [wrong_code(&uri).as_str(), "", "12345", "not a code"] {
-        let (status, _) = post(
+        let (status, body) = post(
             &f,
             "/api/v1/mfa/enroll/confirm",
             json!({ "code": bad }),
             &root,
         );
         assert!(matches!(status, 400 | 403), "{bad}: {status}");
+        assert_eq!(
+            body["details"]["reason"] == "wrong_code",
+            status == 403,
+            "{body}"
+        );
     }
     assert_eq!(security(&f, &root)["mfa"]["enrolled"], false);
 
@@ -302,8 +307,8 @@ fn a_password_change_needs_the_current_password_and_ends_every_session() {
         &one,
     );
     assert_eq!(
-        (status, body["message"].as_str()),
-        (403, Some("password change refused"))
+        (status, body["details"]["reason"].as_str()),
+        (403, Some("wrong_password"))
     );
     assert!(session_with(&f, "root", PASSWORD).is_some());
     let (status, _) = post(

@@ -158,7 +158,8 @@ fn enroll(state: &State, request: &mut Request) -> Route {
             )
             .map_err(store_error)?;
             if !accepted {
-                return Err(err(ErrorCode::Forbidden, "enrollment refused"));
+                return Err(err(ErrorCode::Forbidden, "enrollment refused")
+                    .with_detail("reason", "wrong_password"));
             }
         }
         (Some(_), None) => {
@@ -200,7 +201,9 @@ fn confirm(state: &State, request: &mut Request) -> Route {
     }
     let codes = mfa::confirm_enrollment(&state.store, key, &presented, &session, &code.code, now)
         .map_err(|error| match error {
-        StoreError::Forbidden => err(ErrorCode::Forbidden, "code refused"),
+        StoreError::Forbidden => {
+            err(ErrorCode::Forbidden, "code refused").with_detail("reason", "wrong_code")
+        }
         StoreError::NotFound => err(ErrorCode::NotFound, "no enrollment in progress"),
         other => store_error(other),
     })?;
@@ -251,7 +254,8 @@ fn change_password(state: &State, request: &mut Request) -> Route {
             vec![header("set-cookie", &cookie::clear(cookie::SESSION_COOKIE))],
         )),
         Ok(false) | Err(StoreError::NotFound) => {
-            Err(err(ErrorCode::Forbidden, "password change refused"))
+            Err(err(ErrorCode::Forbidden, "password change refused")
+                .with_detail("reason", "wrong_password"))
         }
         Err(other) => Err(store_error(other)),
     }

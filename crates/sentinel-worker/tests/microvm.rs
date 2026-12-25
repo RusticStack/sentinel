@@ -250,6 +250,27 @@ fn a_guest_runs_steps_with_the_workspace_and_brings_back_what_the_host_reads() {
 
 #[test]
 #[ignore = "needs a KVM host: SENTINEL_MICROVM_TESTS=1"]
+fn a_program_that_does_not_exist_is_an_error_and_the_guest_goes_on() {
+    let setup = setup();
+    pull();
+    let root = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let (_, vm) = start(root.path(), &setup, workspace.path(), &[]);
+    let missing = StepCommand {
+        argv: vec!["/no/such/program".into()],
+        ..sh("", 60)
+    };
+    for _ in 0..200 {
+        let error = vm.exec(&missing, &[]).unwrap_err().to_string();
+        assert!(error.contains("No such file"), "{error}");
+    }
+    let after = vm.exec(&sh("echo alive", 60), &[]).unwrap();
+    assert_eq!(text(&after.stdout), "alive");
+    vm.destroy().unwrap();
+}
+
+#[test]
+#[ignore = "needs a KVM host: SENTINEL_MICROVM_TESTS=1"]
 fn strays_are_cleared_and_oom_kills_counted() {
     let setup = setup();
     pull();
@@ -315,7 +336,7 @@ fn a_cancel_by_name_ends_the_running_step_and_removal_leaves_nothing() {
     eprintln!("cancel -> step ended: {:?}", started.elapsed());
     assert!(
         started.elapsed() < Duration::from_secs(2),
-        "cancel within the B03 budget"
+        "cancel within its latency budget"
     );
     assert_eq!(exit.code, Some(3), "{exit:?}");
     microvm::remove_named(root.path(), attempt).unwrap();
@@ -1607,7 +1628,8 @@ fn the_rules_are_accepted_by_nft() {
         link: vec![
             "198.51.100.9:7443".parse().unwrap(),
             "127.0.0.1:9000".parse().unwrap(),
-        ],
+        ]
+        .into(),
     };
     let rules = microvm::net::Policy::new(&host, &guard).rules();
     let file = dir.path().join("egress.nft");
@@ -1648,7 +1670,7 @@ fn a_granted_guest_reaches_out_but_not_the_host_the_link_or_metadata() {
     // the worker's own link endpoint (here a listener standing for the controller).
     let (loopback, loopback_addr) = listener("127.0.0.1");
     let (link, link_addr) = listener("127.0.0.1");
-    setup.guard.link = vec![link_addr];
+    setup.guard.link = vec![link_addr].into();
     let mut watched = vec![loopback, link];
     let mut targets = vec![
         ("127.0.0.1".to_owned(), loopback_addr.port()),
@@ -1713,7 +1735,7 @@ fn a_restored_guest_keeps_its_network_and_its_policy() {
     let mut setup = setup();
     pull();
     let (link, link_addr) = listener("127.0.0.1");
-    setup.guard.link = vec![link_addr];
+    setup.guard.link = vec![link_addr].into();
     let root = tempfile::tempdir().unwrap();
     let workspace = tempfile::tempdir().unwrap();
     let (a_id, a) = start_net(root.path(), &setup, workspace.path(), Network::Egress);
@@ -1834,7 +1856,7 @@ fn a_granted_guest_reaches_no_controller_or_control_service_on_the_worker_host()
         .find(|a| !a.is_loopback())
         .copied()
         .unwrap_or(std::net::Ipv4Addr::LOCALHOST);
-    setup.guard.link = vec![std::net::SocketAddr::from((link, port))];
+    setup.guard.link = vec![std::net::SocketAddr::from((link, port))].into();
     let control6 = std::net::TcpListener::bind("[::1]:0").ok();
     if let Some(listener) = &control6 {
         listener.set_nonblocking(true).unwrap();
@@ -1996,114 +2018,6 @@ fn the_container_and_the_microvm_job_networks_agree() {
         ]
     );
     assert!(loopback.accept().is_err());
-}
-
-// ---------------------------------------------------------------- M06: the warm-start measurement
-
-/// The nearest-rank percentile of a sorted sample.
-fn percentile(sorted: &[u64], p: f64) -> u64 {
-    let rank = ((p / 100.0) * sorted.len() as f64).ceil() as usize;
-    sorted[rank.clamp(1, sorted.len()) - 1]
-}
-
-/// One sample series: for each VM, the time from the call of `Vm::start` until the first user process (`true`)
-/// has exited, and the guest-ready time the start report itself measured. Every VM is destroyed before the next
-/// starts, so the series is the serial per-attempt cost, not a stampede.
-fn start_samples(
-    root: &std::path::Path,
-    setup: &Setup,
-    workspace: &std::path::Path,
-    n: usize,
-    network: Network,
-) -> (Vec<u64>, Vec<u64>) {
-    let mut first_process = Vec::with_capacity(n);
-    let mut ready = Vec::with_capacity(n);
-    for _ in 0..n {
-        let started = Instant::now();
-        let (id, vm) = start_net(root, setup, workspace, network);
-        let exit = vm.exec(&sh("true", 60), &[]).unwrap();
-        let total = started.elapsed().as_nanos() as u64;
-        assert_eq!(exit.code, Some(0));
-        let report = vm.start_report().clone();
-        assert!(report.fallback.is_none(), "{report:?}");
-        first_process.push(total);
-        ready.push(report.ready_ns);
-        vm.destroy().unwrap();
-        nothing_left(root, &[id]);
-    }
-    first_process.sort_unstable();
-    ready.sort_unstable();
-    (first_process, ready)
-}
-
-/// The M06 gate's measurement (TODO M06): `SENTINEL_MICROVM_BENCH=<n>` takes `n` cold and `n` restored starts of
-/// the same shape on the KVM host and writes one record per path to `SENTINEL_MICROVM_BENCH_OUT` (default: the
-/// test's stderr). The restored series follows a warm-up start that builds the snapshot, so it contains only
-/// restores. It measures the worker's `Vm::start` plus the first step, not the controller's queue time: the
-/// end-to-end figure of the budget (`bench/b03-latency.py` against a microVM worker) is the one that is
-/// published against p95 < 2 s; this one attributes the time. The host label, load and binaries' digests are
-/// the caller's to add when the record is committed.
-#[test]
-#[ignore = "measurement: bench/m06-start.sh runs it"]
-fn the_cold_and_restored_start_to_first_process_distributions() {
-    let setup = setup();
-    let n = std::env::var("SENTINEL_MICROVM_BENCH")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-        .filter(|n| *n > 0)
-        .expect("set SENTINEL_MICROVM_BENCH=<samples per path> on a quiet KVM host");
-    pull();
-    let cpu_pressure = fs::read_to_string("/proc/pressure/cpu").unwrap_or_default();
-    let loadavg = fs::read_to_string("/proc/loadavg").unwrap_or_default();
-    let workspace = tempfile::tempdir().unwrap();
-    let mut lines = Vec::new();
-    for (mode, snapshots) in [("cold", false), ("restore", true)] {
-        let mut setup = setup.clone();
-        setup.snapshots = snapshots;
-        let root = tempfile::tempdir().unwrap();
-        if snapshots {
-            // The warm-up builds the snapshot; its cost is the first attempt of a shape, not a restore.
-            let (id, vm) = start_net(root.path(), &setup, workspace.path(), Network::None);
-            assert!(vm.start_report().snapshot_built);
-            vm.destroy().unwrap();
-            nothing_left(root.path(), &[id]);
-        }
-        let (first, ready) = start_samples(root.path(), &setup, workspace.path(), n, Network::None);
-        let stats = |s: &[u64]| {
-            serde_json::json!({
-                "p50_ns": percentile(s, 50.0),
-                "p95_ns": percentile(s, 95.0),
-                "p99_ns": percentile(s, 99.0),
-                "max_ns": s[s.len() - 1],
-            })
-        };
-        lines.push(
-            serde_json::json!({
-                "schema": "sentinel-bench/m06/1",
-                "mode": mode,
-                "samples": n,
-                "start_to_first_process": stats(&first),
-                "guest_ready": stats(&ready),
-                "host": { "loadavg": loadavg.trim(), "cpu_pressure": cpu_pressure.trim() },
-            })
-            .to_string(),
-        );
-    }
-    let out = lines.join("\n") + "\n";
-    match std::env::var_os("SENTINEL_MICROVM_BENCH_OUT") {
-        // Appended, never truncated: a second run must not erase the record of the first.
-        Some(path) => {
-            use std::io::Write;
-            fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(path)
-                .unwrap()
-                .write_all(out.as_bytes())
-                .unwrap();
-        }
-        None => eprintln!("{out}"),
-    }
 }
 
 #[test]

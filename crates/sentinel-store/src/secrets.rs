@@ -94,16 +94,16 @@ pub fn idempotency_save(
     Ok(())
 }
 
+pub(crate) const PURGE_IDEMPOTENCY_SQL: &str = "WITH due AS MATERIALIZED (
+        SELECT tenant_id, principal, route, key FROM secret_idempotency
+        WHERE created_ms < ?1 ORDER BY created_ms LIMIT ?2)
+    DELETE FROM secret_idempotency WHERE (tenant_id, principal, route, key) IN (SELECT * FROM due)";
+
 pub fn purge_idempotency(store: &crate::Store, now: UnixMillis, limit: u32) -> Result<usize> {
     let cutoff = now.0 - IDEMPOTENCY_TTL_MS;
-    store.writer().write(move |tx| {
-        Ok(tx.execute(
-            "DELETE FROM secret_idempotency WHERE (tenant_id,principal,route,key) IN (
-               SELECT tenant_id,principal,route,key FROM secret_idempotency
-               WHERE created_ms < ?1 ORDER BY created_ms LIMIT ?2)",
-            params![cutoff, limit],
-        )?)
-    })
+    store
+        .writer()
+        .write(move |tx| Ok(tx.execute(PURGE_IDEMPOTENCY_SQL, params![cutoff, limit])?))
 }
 
 type MetadataRow = (
@@ -1509,10 +1509,9 @@ pub fn refuse_delivery(
     Ok(None)
 }
 
-/// The values an attempt was registered, for the evidence bundle's second redaction pass (Y02).
+/// The values an attempt was registered, for the evidence bundle's second redaction pass.
 ///
-/// The first pass ran in the worker before any byte reached the spool
-/// ([redaction](../docs/ai.md#the-guarantees)), so this is not what keeps a value out of a stored
+/// The first pass ran in the worker before any byte reached the spool, so this is not what keeps a value out of a stored
 /// log: it restores the same guarantee over what the bundle assembles, where a value the attempt
 /// used can still meet text from a later request. The set is what the attempt's delivery recorded
 /// using, which is the only record of which versions that attempt actually held: a version rotated

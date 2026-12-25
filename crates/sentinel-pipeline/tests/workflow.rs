@@ -1,1215 +1,674 @@
-//! H02's gate: every job and every construct of the fixtures is classified, and the
-//! pipeline loader's limits refuse an oversized or deeply nested workflow instead of
-//! reading it.
+//! What the workflow inventory says of a job, and the label change it leads to: only the bytes of a
+//! chosen label move, and nothing that is not certain is offered.
 
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::{fs, path::Path, process::Command};
 
-use sentinel_core::runner::{RunnerClass, RunnerOs};
+use sentinel_core::runner::RunnerClass;
 use sentinel_pipeline::workflow::{
-    self, ActionRef, ArtifactDirection, CacheSource, Construct, Declared, Destination, DockerHosts,
-    Job, KeepReason, LABEL_TABLE_VERSION, LabelTable, MAX_JOBS, MAX_MATRIX_CELLS,
-    MAX_MATRIX_VALUES, MAX_WORKFLOW_FILES, RULE_TABLE_VERSION, Rule, RuleTable, WORKFLOW_DIRECTORY,
-    WorkflowErrorKind, WorkflowFile, analyze,
+    Blocker, Declared, Delivers, Deployment, Destination, DockerHosts, Job, KeepReason, Standing,
+    Workflow, analyze, classify, relabel,
 };
-use sentinel_pipeline::yaml::MAX_PIPELINE_FILE_BYTES;
 
-const REVISION: &str = "0c87e0181c794fe2bbfeb15dc34e7b6aae375d8b";
+const PATH: &str = ".github/workflows/ci.yml";
 
-fn fixture_dir(sub: &str) -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../fixtures/workflows")
-        .join(sub)
+fn classes() -> Vec<RunnerClass> {
+    [
+        "sentinel-1vcpu-ubuntu-2404",
+        "sentinel-2vcpu-ubuntu-2404",
+        "sentinel-4vcpu-ubuntu-2404",
+        "sentinel-8vcpu-ubuntu-2404",
+        "sentinel-4vcpu-ubuntu-2404-arm",
+    ]
+    .map(|label| RunnerClass::parse(label).unwrap())
+    .to_vec()
 }
 
-/// Every fixture in a directory, by file name, as a workflow path under `.github/workflows`.
-fn fixtures(sub: &str) -> Vec<(String, String)> {
-    let dir = fixture_dir(sub);
-    let mut out: Vec<(String, String)> = fs::read_dir(&dir)
+fn read_with(text: &str, docker: DockerHosts) -> Workflow {
+    let classes = classes();
+    analyze(
+        PATH,
+        text,
+        &Deployment {
+            docker,
+            classes: &classes,
+        },
+    )
+    .unwrap_or_else(|error| panic!("{error}\n{text}"))
+}
+
+fn read(text: &str) -> Workflow {
+    read_with(text, DockerHosts::MicrovmGuests)
+}
+
+fn refused(text: &str) -> String {
+    analyze(
+        PATH,
+        text,
+        &Deployment {
+            docker: DockerHosts::MicrovmGuests,
+            classes: &[],
+        },
+    )
+    .unwrap_err()
+    .to_string()
+}
+
+/// A workflow of one job whose `runs-on` and matrix are given.
+fn job(runs_on: &str, matrix: &str) -> Job {
+    let strategy = if matrix.is_empty() {
+        String::new()
+    } else {
+        format!("    strategy:\n      matrix: {matrix}\n")
+    };
+    let text = format!(
+        "on: push\njobs:\n  build:\n    runs-on: {runs_on}\n{strategy}    steps:\n      - run: make\n"
+    );
+    read(&text).jobs.remove(0)
+}
+
+fn moves_to(job: &Job) -> Option<String> {
+    match &job.standing {
+        Standing::Movable(to) => Some(to.to.class.to_string()),
+        _ => None,
+    }
+}
+
+fn movable(workflow: &Workflow) -> Vec<&Job> {
+    workflow
+        .jobs
+        .iter()
+        .filter(|job| moves_to(job).is_some())
+        .collect()
+}
+
+fn fixtures() -> Vec<(String, String)> {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/workflows");
+    let mut out: Vec<(String, String)> = fs::read_dir(dir)
         .unwrap()
         .map(|entry| entry.unwrap().path())
-        .filter(|path| path.extension().is_some_and(|x| x == "yml"))
         .map(|path| {
-            let name = path.file_name().unwrap().to_string_lossy().into_owned();
             (
-                format!("{WORKFLOW_DIRECTORY}/{name}"),
+                path.file_name().unwrap().to_string_lossy().into_owned(),
                 fs::read_to_string(&path).unwrap(),
             )
         })
         .collect();
     out.sort();
-    assert!(!out.is_empty(), "no fixtures in {}", dir.display());
+    assert!(out.len() >= 6);
     out
 }
 
-fn try_analyze(
-    files: &[(String, String)],
-    docker: DockerHosts,
-) -> Result<workflow::Inventory, workflow::WorkflowError> {
-    let borrowed: Vec<WorkflowFile<'_>> = files
-        .iter()
-        .map(|(path, text)| WorkflowFile { path, text })
-        .collect();
-    analyze(REVISION, &borrowed, docker)
+/// What `git apply` makes of `text` with `diff`.
+fn applied(text: &str, diff: &str) -> String {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join(PATH);
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::write(&file, text).unwrap();
+    fs::write(dir.path().join("change.diff"), diff).unwrap();
+    let out = Command::new("git")
+        .args(["apply", "--whitespace=nowarn", "change.diff"])
+        .current_dir(dir.path())
+        .env("GIT_CEILING_DIRECTORIES", dir.path().parent().unwrap())
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}\n{diff}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    fs::read_to_string(&file).unwrap()
 }
 
-fn analyze_files(files: &[(String, String)], docker: DockerHosts) -> workflow::Inventory {
-    try_analyze(files, docker).unwrap()
+/// Moves every movable job and checks the change against `expected`, the diff against Git, and that
+/// a second run has nothing left to do.
+fn relabelled(text: &str, expected: &str) {
+    let workflow = read(text);
+    let change = relabel(PATH, text, &movable(&workflow)).unwrap();
+    assert_eq!(change.text, expected);
+    assert_eq!(applied(text, &change.diff), expected, "{}", change.diff);
+    let again = read(&change.text);
+    assert!(movable(&again).is_empty());
+    let nothing = relabel(PATH, &change.text, &again.jobs.iter().collect::<Vec<_>>()).unwrap();
+    assert_eq!(nothing.text, change.text);
+    assert_eq!(nothing.diff, "");
 }
 
-fn analyze_one(files: &[(String, String)], docker: DockerHosts, name: &str) -> workflow::Inventory {
-    let one: Vec<(String, String)> = files
-        .iter()
-        .filter(|(path, _)| path.ends_with(name))
-        .cloned()
-        .collect();
-    analyze_files(&one, docker)
+fn label(label: &str) -> Destination {
+    set(&[label])
 }
 
-fn classes(inventory: &workflow::Inventory) -> Vec<(String, RunnerClass)> {
-    let mut out = Vec::new();
-    for workflow in &inventory.workflows {
-        for job in &workflow.jobs {
-            for cell in &job.cells {
-                if let Destination::Class(target) = cell.destination {
-                    out.push((format!("{}/{}", workflow.path, job.id), target.class));
-                }
-            }
-        }
-    }
-    out
-}
-
-fn keep_reasons(inventory: &workflow::Inventory) -> Vec<(String, KeepReason)> {
-    let mut out = Vec::new();
-    for workflow in &inventory.workflows {
-        for job in &workflow.jobs {
-            for cell in &job.cells {
-                if let Destination::Keep(reason) = cell.destination {
-                    out.push((format!("{}/{}", workflow.path, job.id), reason));
-                }
-            }
-        }
-    }
-    out
-}
-
-/// Every item a job records has its construct classified, and every classification is
-/// decidable: the gate's "no construct unknown" cannot be satisfied by omission.
-fn assert_totality(job: &Job, where_: &str) {
-    let has = |construct: &Construct| job.constructs.iter().any(|c| &c.construct == construct);
-    assert!(!job.cells.is_empty(), "{where_}: no placement");
-    if job.condition {
-        assert!(has(&Construct::Condition), "{where_}: `if` unclassified");
-    }
-    if !job.permissions.is_empty() {
-        assert!(
-            has(&Construct::Permissions),
-            "{where_}: permissions unclassified"
-        );
-    }
-    if job.concurrency.is_some() {
-        assert!(
-            has(&Construct::Concurrency),
-            "{where_}: concurrency unclassified"
-        );
-    }
-    if !job.env.is_empty() {
-        assert!(has(&Construct::Env), "{where_}: env unclassified");
-    }
-    if job.defaults.is_some() {
-        assert!(has(&Construct::Defaults), "{where_}: defaults unclassified");
-    }
-    if !job.needs.is_empty() {
-        assert!(has(&Construct::Needs), "{where_}: needs unclassified");
-    }
-    if job.timeout_minutes.is_some() {
-        assert!(has(&Construct::Timeout), "{where_}: timeout unclassified");
-    }
-    if job.matrix.is_some() {
-        assert!(has(&Construct::Matrix), "{where_}: matrix unclassified");
-    }
-    if job.container.is_some() {
-        assert!(
-            has(&Construct::Container),
-            "{where_}: container unclassified"
-        );
-    }
-    if !job.services.is_empty() {
-        assert!(has(&Construct::Services), "{where_}: services unclassified");
-    }
-    if job.environment.is_some() {
-        assert!(
-            has(&Construct::Environment),
-            "{where_}: environment unclassified"
-        );
-    }
-    if !job.outputs.is_empty() {
-        assert!(has(&Construct::Outputs), "{where_}: outputs unclassified");
-    }
-    if job.reusable.is_some() {
-        assert!(
-            has(&Construct::ReusableWorkflow),
-            "{where_}: reusable call unclassified"
-        );
-    }
-    for step in &job.steps {
-        if let Some(action) = &step.action {
-            let uses = match action {
-                ActionRef::Repository {
-                    repository,
-                    version,
-                    ..
-                } => format!("{repository}@{version}"),
-                ActionRef::Docker { image } => format!("docker://{image}"),
-                ActionRef::Local { path } => path.clone(),
-            };
-            assert!(
-                has(&Construct::Action { uses: uses.clone() }),
-                "{where_}: action `{uses}` unclassified"
-            );
-            let rule = RuleTable::V1.classify(&Construct::Action { uses });
-            assert!(!rule.as_str().is_empty());
-        } else {
-            assert!(has(&Construct::RunStep), "{where_}: run step unclassified");
-        }
-        if step.condition {
-            assert!(
-                has(&Construct::Condition),
-                "{where_}: step `if` unclassified"
-            );
-        }
-        if let Some(shell) = &step.shell {
-            assert!(
-                has(&Construct::Shell {
-                    shell: shell.clone()
-                }),
-                "{where_}: shell `{shell}` unclassified"
-            );
-        }
-        if step.workdir.is_some() {
-            assert!(has(&Construct::Workdir), "{where_}: workdir unclassified");
-        }
-        if step.continue_on_error {
-            assert!(
-                has(&Construct::ContinueOnError),
-                "{where_}: continue-on-error unclassified"
-            );
-        }
-        if step.timeout_minutes.is_some() {
-            assert!(
-                has(&Construct::Timeout),
-                "{where_}: step timeout unclassified"
-            );
-        }
-    }
-    for classified in &job.constructs {
-        assert!(!classified.construct.name().is_empty());
-        assert!(classified.rule.note().is_none_or(|note| !note.is_empty()));
-    }
-}
-
-#[test]
-fn the_fixture_gate_decides_every_job_and_every_construct() {
-    for (path, text) in fixtures("valid") {
-        for docker in [DockerHosts::MicrovmGuests, DockerHosts::ContainerOnly] {
-            let inventory = analyze_files(&[(path.clone(), text.clone())], docker);
-            assert_eq!(inventory.revision, REVISION);
-            assert_eq!(inventory.label_table, LABEL_TABLE_VERSION);
-            assert_eq!(inventory.rule_table, RULE_TABLE_VERSION);
-            assert_eq!(inventory.workflows.len(), 1, "{path}");
-            let workflow = &inventory.workflows[0];
-            assert!(!workflow.jobs.is_empty(), "{path}: no jobs");
-            for job in &workflow.jobs {
-                let where_ = format!("{path}#{}", job.id);
-                assert_totality(job, &where_);
-                for cell in &job.cells {
-                    match cell.destination {
-                        Destination::Class(target) => {
-                            let label = target.class.to_string();
-                            assert!(label.starts_with("sentinel-"), "{where_}: {label}");
-                            assert!((1..=128).contains(&target.class.vcpus), "{where_}: {label}");
-                        }
-                        Destination::Keep(reason) => assert!(
-                            matches!(
-                                reason,
-                                KeepReason::MacOs
-                                    | KeepReason::Gpu
-                                    | KeepReason::Docker
-                                    | KeepReason::Expression
-                                    | KeepReason::NoClass
-                            ),
-                            "{where_}: {reason:?}"
-                        ),
-                    }
-                }
-            }
-            for trigger in &workflow.triggers {
-                assert!(
-                    workflow.constructs.iter().any(|c| c.construct
-                        == Construct::Trigger {
-                            event: trigger.event.clone()
-                        }),
-                    "{path}: trigger `{}` unclassified",
-                    trigger.event
-                );
-            }
-        }
-    }
-}
-
-#[test]
-fn no_fixture_label_is_left_unmapped_without_a_stated_reason() {
-    let inventory = analyze_files(&fixtures("valid"), DockerHosts::MicrovmGuests);
-    let mut labels = Vec::new();
-    for workflow in &inventory.workflows {
-        for job in &workflow.jobs {
-            labels.extend(job.demand.labels.iter().cloned());
-        }
-    }
-    assert!(!labels.is_empty());
-    for label in labels {
-        if label.contains("${{") {
-            continue;
-        }
-        let destination = LabelTable::V2.classify(
-            &Declared {
-                labels: vec![label.clone()],
-                group: None,
-            },
-            false,
-            DockerHosts::MicrovmGuests,
-        );
-        match destination {
-            Destination::Class(target) => {
-                assert_eq!(
-                    RunnerClass::parse(&target.class.to_string()),
-                    Some(target.class)
-                )
-            }
-            Destination::Keep(reason) => assert!(
-                matches!(
-                    reason,
-                    KeepReason::MacOs | KeepReason::Gpu | KeepReason::NoClass
-                ),
-                "`{label}`: {reason:?}"
-            ),
-        }
-    }
-}
-
-#[test]
-fn label_table_v2_maps_hosted_blacksmith_and_arm64_labels() {
-    let class = |label: &str| {
-        LabelTable::V2.classify(
-            &Declared {
-                labels: vec![label.to_owned()],
-                group: None,
-            },
-            false,
-            DockerHosts::MicrovmGuests,
-        )
+fn set(labels: &[&str]) -> Destination {
+    let declared = Declared {
+        labels: labels.iter().map(|label| (*label).to_owned()).collect(),
+        group: None,
     };
-    let target = |label: &str| match class(label) {
-        Destination::Class(target) => target,
-        other => panic!("`{label}`: {other:?}"),
+    classify(&declared, false, DockerHosts::MicrovmGuests)
+}
+
+#[test]
+fn a_label_becomes_the_class_that_serves_it_with_any_difference_stated() {
+    for (from, to, changed) in [
+        ("ubuntu-latest", "sentinel-4vcpu-ubuntu-2404", true),
+        ("Ubuntu-24.04", "sentinel-4vcpu-ubuntu-2404", false),
+        ("ubuntu-slim", "sentinel-1vcpu-ubuntu-2404", false),
+        ("ubuntu-22.04", "sentinel-4vcpu-ubuntu-2404", true),
+        ("ubuntu-24.04-arm", "sentinel-4vcpu-ubuntu-2404-arm", false),
+        ("ubuntu-24.04-16core", "sentinel-16vcpu-ubuntu-2404", false),
+        (
+            "blacksmith-8vcpu-ubuntu-2204",
+            "sentinel-8vcpu-ubuntu-2404",
+            true,
+        ),
+        (
+            "sentinel-16vcpu-ubuntu-2404-arm",
+            "sentinel-16vcpu-ubuntu-2404-arm",
+            false,
+        ),
+    ] {
+        let Destination::Class(target) = label(from) else {
+            panic!("{from}");
+        };
+        assert_eq!(target.class.to_string(), to, "{from}");
+        assert_eq!(target.change.is_some(), changed, "{from}");
+    }
+    for (from, reason) in [
+        ("macos-15", KeepReason::MacOs),
+        ("macOS-latest", KeepReason::MacOs),
+        ("blacksmith-4vcpu-ubuntu-2404-gpu", KeepReason::Gpu),
+        ("self-hosted", KeepReason::NoClass),
+        ("windows-latest", KeepReason::NoClass),
+        ("blacksmith-2vcpu-windows-2025", KeepReason::NoClass),
+        ("sentinel-4vcpu-windows-2025", KeepReason::NoClass),
+        ("ubuntu-26.04", KeepReason::NoClass),
+        ("blacksmith-4vcpu-debian-12", KeepReason::NoClass),
+        ("${{ inputs.runner }}", KeepReason::Expression),
+    ] {
+        assert_eq!(label(from), Destination::Keep(reason), "{from}");
+    }
+}
+
+#[test]
+fn every_label_of_a_set_must_be_served() {
+    let keep = |labels: &[&str], reason| {
+        assert_eq!(set(labels), Destination::Keep(reason), "{labels:?}");
     };
-    let served = |label: &str| target(label).class.to_string();
-
-    assert_eq!(served("ubuntu-latest"), "sentinel-4vcpu-ubuntu-2404");
-    assert_eq!(served("ubuntu-24.04"), "sentinel-4vcpu-ubuntu-2404");
-    assert_eq!(served("ubuntu-slim"), "sentinel-1vcpu-ubuntu-2404");
-    assert_eq!(served("ubuntu-22.04"), "sentinel-4vcpu-ubuntu-2404");
-    assert!(target("ubuntu-slim").change.is_none());
-    assert!(target("ubuntu-latest").change.is_some());
-    assert!(target("ubuntu-24.04").change.is_none());
-    assert!(target("ubuntu-22.04").change.is_some());
-    assert_eq!(served("ubuntu-24.04-arm"), "sentinel-4vcpu-ubuntu-2404-arm");
-    assert_eq!(
-        served("ubuntu-24.04-arm64"),
-        "sentinel-4vcpu-ubuntu-2404-arm"
+    // The class one label names is not enough: the job asked for a machine with all of them.
+    keep(&["self-hosted", "gpu", "ubuntu-24.04"], KeepReason::Gpu);
+    keep(&["ubuntu-24.04", "private-network"], KeepReason::NoClass);
+    keep(&["ubuntu-latest", "windows-latest"], KeepReason::NoClass);
+    keep(
+        &["ubuntu-latest", "${{ vars.EXTRA }}"],
+        KeepReason::Expression,
     );
-    assert_eq!(served("ubuntu-24.04-16core"), "sentinel-16vcpu-ubuntu-2404");
-    assert_eq!(served("windows-latest"), "sentinel-4vcpu-windows-2025");
-    assert_eq!(served("windows-2025"), "sentinel-4vcpu-windows-2025");
-    assert!(target("windows-2022").change.is_some());
-    assert_eq!(
-        served("blacksmith-2vcpu-ubuntu-2404"),
-        "sentinel-2vcpu-ubuntu-2404"
+    keep(
+        &["sentinel-2vcpu-ubuntu-2404", "sentinel-4vcpu-ubuntu-2404"],
+        KeepReason::NoClass,
     );
-    assert!(target("blacksmith-2vcpu-ubuntu-2404").change.is_none());
+    // Runner mode serves a set that names one Sentinel class.
+    assert!(matches!(
+        set(&["self-hosted", "sentinel-2vcpu-ubuntu-2404"]),
+        Destination::Class(_)
+    ));
+    let group = Declared {
+        labels: vec!["ubuntu-latest".to_owned()],
+        group: Some("large-runners".to_owned()),
+    };
     assert_eq!(
-        served("blacksmith-8vcpu-ubuntu-2204"),
-        "sentinel-8vcpu-ubuntu-2404"
-    );
-    assert!(target("blacksmith-8vcpu-ubuntu-2204").change.is_some());
-    assert_eq!(
-        served("blacksmith-2vcpu-windows-2025"),
-        "sentinel-2vcpu-windows-2025"
-    );
-    assert_eq!(
-        served("sentinel-16vcpu-ubuntu-2404-arm"),
-        "sentinel-16vcpu-ubuntu-2404-arm"
-    );
-
-    assert_eq!(class("macos-15"), Destination::Keep(KeepReason::MacOs));
-    assert_eq!(class("macos-latest"), Destination::Keep(KeepReason::MacOs));
-    assert_eq!(
-        class("blacksmith-4vcpu-ubuntu-2404-gpu"),
-        Destination::Keep(KeepReason::Gpu)
-    );
-    assert_eq!(class("self-hosted"), Destination::Keep(KeepReason::NoClass));
-    assert_eq!(class("linux"), Destination::Keep(KeepReason::NoClass));
-    assert_eq!(
-        class("blacksmith-4vcpu-debian-12"),
+        classify(&group, false, DockerHosts::MicrovmGuests),
         Destination::Keep(KeepReason::NoClass)
     );
-    assert_eq!(
-        class("${{ matrix.os }}"),
-        Destination::Keep(KeepReason::Expression)
-    );
-    assert_eq!(
-        LabelTable::V2.classify(
-            &Declared {
-                labels: vec!["ubuntu-latest".to_owned(), "${{ vars.EXTRA }}".to_owned()],
-                group: None,
-            },
-            false,
-            DockerHosts::MicrovmGuests
-        ),
-        Destination::Keep(KeepReason::Expression)
-    );
-    assert_eq!(
-        LabelTable::V2.classify(
-            &Declared {
-                labels: vec!["ubuntu-latest".to_owned(), "windows-latest".to_owned()],
-                group: None,
-            },
-            false,
-            DockerHosts::MicrovmGuests
-        ),
-        Destination::Keep(KeepReason::NoClass)
-    );
-    assert_eq!(
-        LabelTable::V2.classify(
-            &Declared {
-                labels: Vec::new(),
-                group: Some("large-runners".to_owned()),
-            },
-            false,
-            DockerHosts::MicrovmGuests
-        ),
-        Destination::Keep(KeepReason::NoClass)
-    );
+}
 
-    assert_eq!(LabelTable::V1.version(), 1);
-    assert_eq!(LabelTable::V2.version(), LABEL_TABLE_VERSION);
+#[test]
+fn a_matrix_that_chooses_the_runner_keeps_its_job() {
+    let blocked = |matrix: &str| {
+        let job = job("${{ matrix.os }}", matrix);
+        assert_eq!(job.standing, Standing::Blocked(Blocker::Matrix), "{matrix}");
+        job.placements
+            .into_iter()
+            .map(|placement| placement.labels.concat())
+            .collect::<Vec<_>>()
+    };
     assert_eq!(
-        LabelTable::V1.classify(
-            &Declared {
-                labels: vec!["ubuntu-slim".to_owned()],
-                group: None,
-            },
-            false,
-            DockerHosts::MicrovmGuests
-        ),
-        Destination::Keep(KeepReason::NoClass),
-        "version 1 keeps classifying ubuntu-slim as unknown"
+        blocked("{os: [ubuntu-latest, macos-latest]}"),
+        ["ubuntu-latest", "macos-latest"]
     );
+    // An `include` entry beside the axes adds a cell of its own, here on another system.
+    assert_eq!(
+        blocked("{os: [ubuntu-latest], include: [{os: macos-latest}]}"),
+        ["ubuntu-latest", "macos-latest"]
+    );
+    // It also names the runner of a cell the axes make.
+    assert_eq!(
+        blocked(
+            "{target: [a, b], include: [{target: a, os: ubuntu-latest}, {target: b, os: windows-latest}]}"
+        ),
+        ["ubuntu-latest", "windows-latest"]
+    );
+    assert_eq!(
+        blocked("{include: [{os: ubuntu-latest}, {os: ubuntu-22.04}]}"),
+        ["ubuntu-latest", "ubuntu-22.04"]
+    );
+}
+
+#[test]
+fn a_matrix_that_names_one_runner_moves() {
+    for (runs_on, matrix) in [
+        ("${{ matrix.os }}", "{os: [ubuntu-latest], go: [1, 2]}"),
+        ("${{ matrix.OS }}", "{os: [ubuntu-latest]}"),
+        (
+            "${{ matrix.os }}",
+            "{go: [1, 2], include: [{go: 1, os: ubuntu-latest}, {go: 2, os: ubuntu-latest}]}",
+        ),
+        (
+            "${{ matrix.target.runner }}",
+            "{target: [{runner: ubuntu-latest, arch: x64}, {runner: ubuntu-latest, arch: x86}]}",
+        ),
+        ("ubuntu-${{ matrix.v }}", "{v: [latest]}"),
+        ("ubuntu-latest", "{os: [macos-latest, windows-latest]}"),
+        ("ubuntu-latest", "${{ fromJSON(needs.plan.outputs.m) }}"),
+    ] {
+        assert_eq!(
+            moves_to(&job(runs_on, matrix)).as_deref(),
+            Some("sentinel-4vcpu-ubuntu-2404"),
+            "{runs_on} {matrix}"
+        );
+    }
+}
+
+#[test]
+fn a_label_that_cannot_be_read_from_the_file_keeps_its_job() {
+    let wide = |axes: usize| {
+        let axes: Vec<String> = (0..axes)
+            .map(|axis| format!("a{axis}: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]"))
+            .collect();
+        format!("{{{}}}", axes.join(", "))
+    };
+    let every: String = (0..16)
+        .map(|axis| format!("${{{{ matrix.a{axis} }}}}"))
+        .collect();
+    for (runs_on, matrix) in [
+        ("${{ matrix.os }}", String::new()),
+        ("${{ matrix.os }}", "{go: [1]}".to_owned()),
+        ("${{ matrix.os }}", "${{ fromJSON(inputs.m) }}".to_owned()),
+        (
+            "${{ matrix.os }}",
+            "{os: \"${{ fromJSON(inputs.m) }}\"}".to_owned(),
+        ),
+        (
+            "${{ matrix.os }}",
+            "{os: [ubuntu-latest], include: \"${{ fromJSON(inputs.m) }}\"}".to_owned(),
+        ),
+        (
+            "${{ matrix.os }}",
+            "{os: [{name: ubuntu-latest}]}".to_owned(),
+        ),
+        (
+            "${{ matrix.os || 'ubuntu-latest' }}",
+            "{os: [ubuntu-latest]}".to_owned(),
+        ),
+        ("${{ inputs.runner }}", String::new()),
+        ("${{ matrix.os", "{os: [ubuntu-latest]}".to_owned()),
+        // Ten to the sixteenth combinations are refused by their count, not built.
+        (every.as_str(), wide(16)),
+    ] {
+        let job = job(&format!("'{}'", runs_on.replace('\'', "''")), &matrix);
+        assert_eq!(
+            job.standing,
+            Standing::Blocked(Blocker::Label(KeepReason::Expression)),
+            "{runs_on} {matrix}"
+        );
+        assert_eq!(job.placements.len(), 1);
+    }
 }
 
 #[test]
 fn a_job_needing_docker_needs_a_linux_microvm_guest() {
-    let files = fixtures("valid");
-    for docker in [DockerHosts::MicrovmGuests, DockerHosts::ContainerOnly] {
-        let inventory = analyze_one(&files, docker, "blacksmith-migrated.yml");
-        let workflow = &inventory.workflows[0];
-        let job = |id: &str| workflow.jobs.iter().find(|job| job.id == id).unwrap();
-
-        let container = job("docker");
-        assert!(container.container.is_some());
-        match (docker, container.cells[0].destination) {
-            (DockerHosts::MicrovmGuests, Destination::Class(target)) => {
-                assert!(target.requires_microvm);
-                assert_eq!(target.class.to_string(), "sentinel-4vcpu-ubuntu-2404");
+    let text = "on: push
+jobs:
+  container: {runs-on: ubuntu-24.04, container: 'node:22', steps: [{run: npm test}]}
+  service: {runs-on: ubuntu-24.04, services: {db: {image: 'mysql:8'}}, steps: [{run: make}]}
+  action: {runs-on: ubuntu-24.04, steps: [{uses: 'docker://alpine:3'}]}
+  buildx: {runs-on: ubuntu-24.04, steps: [{uses: docker/setup-buildx-action@v3}]}
+  command: {runs-on: ubuntu-24.04, steps: [{run: docker build .}]}
+  plain: {runs-on: ubuntu-24.04, steps: [{run: make}]}
+";
+    let guests = read_with(text, DockerHosts::MicrovmGuests);
+    let containers = read_with(text, DockerHosts::ContainerOnly);
+    for (guest, container) in guests.jobs.iter().zip(&containers.jobs) {
+        let docker = Standing::Blocked(Blocker::Label(KeepReason::Docker));
+        match guest.id.as_str() {
+            "plain" => {
+                assert!(!guest.uses.docker);
+                assert_eq!(guest.standing, container.standing);
+                assert!(moves_to(guest).is_some());
             }
-            (DockerHosts::ContainerOnly, Destination::Keep(reason)) => {
-                assert_eq!(reason, KeepReason::Docker);
+            id => {
+                assert!(
+                    matches!(&guest.standing, Standing::Movable(to) if to.to.requires_microvm),
+                    "{id}"
+                );
+                assert_eq!(container.standing, docker, "{id}");
             }
-            (docker, destination) => panic!("{docker:?}: {destination:?}"),
         }
-        // A job that needs no daemon keeps its class either way.
-        for id in ["linux", "old-image", "arm"] {
-            match job(id).cells[0].destination {
-                Destination::Class(target) => assert!(!target.requires_microvm, "{id}"),
-                other => panic!("{id}: {other:?}"),
-            }
-        }
-    }
-    let inventory = analyze_one(&files, DockerHosts::MicrovmGuests, "gson-build.yml");
-    let build = &inventory.workflows[0].jobs[0];
-    assert_eq!(build.services.len(), 1);
-    assert_eq!(build.services[0].container.image, "mysql:8");
-    assert_eq!(build.secrets, ["MYSQL_PASSWORD"]);
-    match build.cells[0].destination {
-        Destination::Class(target) => assert!(target.requires_microvm),
-        other => panic!("{other:?}"),
     }
 }
 
 #[test]
-fn matrix_cells_resolve_every_runs_on_label() {
-    let inventory = analyze_one(
-        &fixtures("valid"),
-        DockerHosts::MicrovmGuests,
-        "ripgrep-ci.yml",
-    );
-    let workflow = &inventory.workflows[0];
-    let test = workflow.jobs.iter().find(|job| job.id == "test").unwrap();
-    let matrix = test.matrix.as_ref().unwrap();
-    assert_eq!(matrix.axes.len(), 2);
-    assert_eq!(matrix.axes[0].name, "os");
-    assert_eq!(matrix.axes[0].values.len(), 3);
-    assert!(!matrix.fail_fast);
-    assert_eq!(
-        test.cells.len(),
-        3,
-        "only the axis the labels name widens them"
-    );
-    assert_eq!(
-        test.cells[0].axes,
-        vec![("os".to_owned(), "ubuntu-latest".to_owned())]
-    );
-    for cell in &test.cells {
-        assert!(!cell.labels[0].contains("${{"), "{:?}", cell.labels);
-    }
-    assert!(matches!(test.cells[0].destination, Destination::Class(_)));
-    assert_eq!(
-        test.cells[1].destination,
-        Destination::Keep(KeepReason::MacOs)
-    );
-    assert!(matches!(test.cells[2].destination, Destination::Class(_)));
-    assert!(events(&inventory, "macos-latest"));
-}
-
-/// ripgrep's real `test` job has no axis: every row is an `include` entry that names its `os`.
-#[test]
-fn an_include_only_matrix_yields_one_cell_per_runs_on_variant() {
-    let text = concat!(
-        "on: [push]
-",
-        "jobs:
-",
-        "  test:
-",
-        "    runs-on: ${{ matrix.os }}
-",
-        "    strategy:
-",
-        "      matrix:
-",
-        "        include:
-",
-        "          - {build: stable, os: ubuntu-latest}
-",
-        "          - {build: beta, os: ubuntu-latest}
-",
-        "          - {build: macos, os: macos-latest}
-",
-        "          - {build: bare}
-",
-        "    steps:
-",
-        "      - run: cargo test
-",
-        "  lint:
-",
-        "    runs-on: ubuntu-latest
-",
-        "    strategy:
-",
-        "      matrix:
-",
-        "        include:
-",
-        "          - {os: macos-latest}
-",
-        "    steps:
-",
-        "      - run: cargo fmt --check
-",
-    );
-    let inventory = analyze_files(
-        &[(".github/workflows/ci.yml".to_owned(), text.to_owned())],
-        DockerHosts::MicrovmGuests,
-    );
-    let test = &inventory.workflows[0].jobs[0];
-    assert_eq!(test.cells.len(), 3, "the two Ubuntu rows are one variant");
-    assert_eq!(
-        test.cells[0].axes,
-        vec![("os".to_owned(), "ubuntu-latest".to_owned())]
-    );
-    assert_eq!(test.cells[0].labels, ["ubuntu-latest"]);
-    assert!(matches!(test.cells[0].destination, Destination::Class(_)));
-    assert_eq!(
-        test.cells[1].destination,
-        Destination::Keep(KeepReason::MacOs)
-    );
-    // A row that does not state the key leaves the label unresolved.
-    assert!(test.cells[2].axes.is_empty());
-    assert_eq!(
-        test.cells[2].destination,
-        Destination::Keep(KeepReason::Expression)
-    );
-    // Labels that name no key are not widened by the entries.
-    let lint = &inventory.workflows[0].jobs[1];
-    assert_eq!(lint.cells.len(), 1);
-    assert!(lint.cells[0].axes.is_empty());
-    assert!(matches!(lint.cells[0].destination, Destination::Class(_)));
-}
-
-fn events(inventory: &workflow::Inventory, label: &str) -> bool {
-    inventory.workflows[0]
-        .jobs
-        .iter()
-        .flat_map(|job| job.cells.iter())
-        .any(|cell| cell.labels.iter().any(|l| l == label))
+fn a_class_the_deployment_does_not_serve_is_never_offered() {
+    let job = job("ubuntu-24.04-32core", "");
+    let class = RunnerClass::parse("sentinel-32vcpu-ubuntu-2404").unwrap();
+    assert_eq!(job.standing, Standing::Blocked(Blocker::NotServed(class)));
 }
 
 #[test]
-fn the_inventory_records_every_documented_construct() {
-    let inventory = analyze_one(&fixtures("valid"), DockerHosts::MicrovmGuests, "full.yml");
-    let workflow = &inventory.workflows[0];
-    assert_eq!(workflow.name.as_deref(), Some("full"));
-    assert_eq!(workflow.path, ".github/workflows/full.yml");
-    assert_eq!(workflow.triggers.len(), 4);
-    let push = &workflow.triggers[0];
-    assert_eq!(push.event, "push");
-    assert_eq!(push.branches, ["main"]);
-    assert_eq!(push.tags, ["v*"]);
-    assert_eq!(push.paths, ["src/**"]);
-    let pull = &workflow.triggers[1];
-    assert_eq!(pull.paths_ignore, ["docs/**"]);
-    assert_eq!(pull.types, ["opened", "synchronize"]);
-    assert_eq!(workflow.triggers[3].inputs, ["level"]);
+fn a_job_that_publishes_or_deploys_says_what_gives_it_away() {
+    let text = "on: {push: {}, release: {types: [published]}}
+permissions: {contents: read, packages: write}
+jobs:
+  build:
+    permissions: {contents: read}
+    runs-on: ubuntu-latest
+    steps: [{run: cargo build --release}]
+  ship:
+    runs-on: ubuntu-latest
+    environment: {name: production, url: 'https://example.com'}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: softprops/action-gh-release@v2
+      - run: |
+          make
+          npm publish --access public
+  deploy-site:
+    permissions: write-all
+    uses: ./.github/workflows/site.yml
+    secrets: inherit
+";
+    let workflow = read(text);
+    let [build, ship, site] = workflow.jobs.as_slice() else {
+        panic!("three jobs");
+    };
+    let release = Delivers::Event("release".to_owned());
+    assert_eq!(build.delivers, std::slice::from_ref(&release));
     assert_eq!(
-        workflow.permissions,
-        [("contents".to_owned(), "read".to_owned())]
-    );
-    let concurrency = workflow.concurrency.as_ref().unwrap();
-    assert!(concurrency.cancel_in_progress);
-    assert_eq!(workflow.env, ["CI", "RUST_LOG"]);
-    assert_eq!(workflow.variables, ["RUST_LOG"]);
-    let defaults = workflow.defaults.as_ref().unwrap();
-    assert_eq!(defaults.shell.as_deref(), Some("bash"));
-    assert_eq!(defaults.working_directory.as_deref(), Some("./repo"));
-
-    let build = workflow.jobs.iter().find(|job| job.id == "build").unwrap();
-    assert_eq!(build.name.as_deref(), Some("build"));
-    assert!(build.condition);
-    assert_eq!(build.timeout_minutes, Some(20));
-    assert_eq!(
-        build.permissions,
+        ship.delivers,
         [
-            ("contents".to_owned(), "read".to_owned()),
-            ("checks".to_owned(), "write".to_owned())
+            Delivers::Environment("production".to_owned()),
+            Delivers::Permission("packages".to_owned()),
+            release.clone(),
+            Delivers::Action("softprops/action-gh-release@v2".to_owned()),
+            Delivers::Command { step: 3 },
         ]
     );
-    assert!(
-        build
-            .concurrency
-            .as_ref()
-            .is_some_and(|c| !c.cancel_in_progress)
-    );
-    assert_eq!(build.environment.as_deref(), Some("staging"));
-    assert_eq!(build.outputs, ["digest"]);
-    assert_eq!(build.env, ["TOKEN"]);
-    assert_eq!(build.secrets, ["BUILD_TOKEN", "STEP_TOKEN"]);
     assert_eq!(
-        build.defaults.as_ref().unwrap().shell.as_deref(),
-        Some("sh")
+        site.delivers,
+        [
+            Delivers::Permission("all".to_owned()),
+            release,
+            Delivers::Name
+        ]
     );
-    assert_eq!(build.container.as_ref().unwrap().image, "node:22");
-    assert_eq!(build.services[0].name, "redis");
-    assert_eq!(build.services[0].container.image, "redis:7");
-    assert_eq!(build.matrix.as_ref().unwrap().max_parallel, Some(1));
-    assert_eq!(build.steps.len(), 4);
-    assert_eq!(build.steps[0].id.as_deref(), Some("digest"));
-    assert_eq!(
-        build.steps[1].action.clone().unwrap(),
-        ActionRef::Repository {
-            repository: "actions/cache".to_owned(),
-            version: "v4".to_owned(),
-            pinned: false,
-        }
-    );
-    assert_eq!(build.caches.len(), 1);
-    assert_eq!(build.caches[0].source, CacheSource::ActionsCache);
-    assert_eq!(build.caches[0].paths, ["target", "~/.cargo"]);
-    assert_eq!(
-        build.caches[0].key.as_deref(),
-        Some("cache-${{ hashFiles('Cargo.lock') }}")
-    );
-    assert_eq!(build.steps[2].shell.as_deref(), Some("bash"));
-    assert_eq!(build.steps[2].workdir.as_deref(), Some("./repo"));
-    assert!(build.steps[2].continue_on_error);
-    assert_eq!(build.steps[2].timeout_minutes, Some(5));
-    assert_eq!(build.steps[2].env, ["STEP_TOKEN"]);
-    assert_eq!(build.artifacts.len(), 1);
-    assert_eq!(build.artifacts[0].direction, ArtifactDirection::Upload);
-    assert_eq!(build.artifacts[0].name.as_deref(), Some("out"));
-    assert_eq!(build.artifacts[0].paths, ["out/"]);
-
-    let call = workflow.jobs.iter().find(|job| job.id == "call").unwrap();
-    assert_eq!(
-        call.reusable.as_deref(),
-        Some("./.github/workflows/reusable.yml")
-    );
-    assert_eq!(call.secrets, ["CALL_TOKEN"]);
-    assert!(call.steps.is_empty());
-
-    let rules: Vec<(String, Rule)> = workflow
-        .jobs
-        .iter()
-        .flat_map(|job| job.constructs.iter())
-        .map(|c| (c.construct.name().to_owned(), c.rule))
-        .collect();
-    assert!(rules.iter().any(|(name, rule)| name == "container"
-        && *rule
-            == Rule::Unsupported {
-                reason: "a container needs a Docker daemon, which only a microVM sandbox can \
-                         offer (I08)"
-            }));
-    assert!(rules.iter().any(|(name, rule)| name == "outputs"
-        && *rule
-            == Rule::WithChange {
-                change: "a job's outputs become the step `outputs` that write them and the job's own \
-                         `outputs`, plain text in the run's record"
-            }));
+    assert_eq!(site.standing, Standing::Blocked(Blocker::Reusable));
+    assert_eq!(site.uses.secrets, ["*"]);
+    let quiet = read(&text.replace(", release: {types: [published]}", ""));
+    assert!(quiet.jobs[0].delivers.is_empty());
 }
 
 #[test]
-fn display_names_call_outputs_and_expression_matrices_are_inventoried() {
-    let text = concat!(
-        "run-name: deploy ${{ vars.ENVIRONMENT }}\n",
-        "on:\n",
-        "  workflow_call:\n",
-        "    outputs:\n",
-        "      digest:\n",
-        "        description: the image digest\n",
-        "        value: ${{ jobs.build.outputs.digest }}\n",
-        "jobs:\n",
-        "  build:\n",
-        "    runs-on: ${{ matrix.os }}\n",
-        "    strategy:\n",
-        "      matrix:\n",
-        "        os: ${{ fromJSON('[\"ubuntu-latest\"]') }}\n",
-        "    outputs:\n",
-        "      digest: ${{ steps.digest.outputs.value }}\n",
-        "    steps:\n",
-        "      - run: echo build\n",
-    );
-    let inventory = analyze_files(
-        &[(".github/workflows/call.yml".to_owned(), text.to_owned())],
-        DockerHosts::MicrovmGuests,
-    );
-    let workflow = &inventory.workflows[0];
-    assert!(workflow.run_name);
-    assert_eq!(workflow.variables, ["ENVIRONMENT"]);
-    let trigger = &workflow.triggers[0];
-    assert_eq!(trigger.event, "workflow_call");
-    assert_eq!(trigger.outputs, ["digest"]);
-
-    let job = &workflow.jobs[0];
-    let matrix = job.matrix.as_ref().unwrap();
-    assert_eq!(matrix.axes.len(), 1);
+fn the_inventory_names_what_a_job_uses_and_never_a_value() {
+    let text = "name: ci
+on: [push, pull_request]
+env:
+  SHARED: ${{ secrets.SHARED_KEY }}
+jobs:
+  build:
+    name: Build
+    runs-on: ubuntu-latest
+    env:
+      PLAIN: hunter2
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pypa/gh-action-pypi-publish@release/v1
+      - run: curl -H 'token hunter2' https://example.com/secrets.txt
+        env:
+          A: ${{ secrets.A || secrets['B'] }}
+          C: ${{ format('{0}', Secrets.C) }}
+      - uses: some/action@v1
+        with:
+          all: ${{ toJSON(secrets) }}
+          not: ${{ steps.secrets.outputs.x }}
+";
+    let workflow = read(text);
+    assert_eq!(workflow.name.as_deref(), Some("ci"));
+    assert_eq!(workflow.events, ["push", "pull_request"]);
+    let build = &workflow.jobs[0];
+    assert_eq!(build.name.as_deref(), Some("Build"));
+    assert_eq!(build.line, 6);
+    assert_eq!(build.uses.secrets, ["*", "A", "B", "C", "SHARED_KEY"]);
     assert_eq!(
-        matrix.axes[0].values,
-        ["${{ fromJSON('[\"ubuntu-latest\"]') }}"]
+        build.uses.actions,
+        [
+            "actions/checkout@v4",
+            "pypa/gh-action-pypi-publish@release/v1",
+            "some/action@v1"
+        ]
     );
-    assert_eq!(job.cells.len(), 1);
-    assert_eq!(job.cells[0].labels, matrix.axes[0].values);
-    assert_eq!(
-        job.cells[0].destination,
-        Destination::Keep(KeepReason::Expression),
-        "an expression matrix never becomes a guessed placement"
-    );
+    assert!(!format!("{workflow:?}").contains("hunter2"));
 }
 
 #[test]
-fn outputs_are_a_workflow_call_key_only() {
-    let text = concat!(
-        "on:\n",
-        "  push:\n",
-        "    outputs:\n",
-        "      digest:\n",
-        "        value: x\n",
-        "jobs:\n",
-        "  build:\n",
-        "    runs-on: ubuntu-latest\n",
-        "    steps:\n",
-        "      - run: echo build\n",
-    );
-    let error = try_analyze(
-        &[(".github/workflows/ci.yml".to_owned(), text.to_owned())],
-        DockerHosts::MicrovmGuests,
-    )
-    .unwrap_err();
-    assert!(matches!(
-        error.kind,
-        WorkflowErrorKind::UnknownKey(ref key) if key == "outputs"
+fn keys_the_change_does_not_depend_on_never_refuse_a_workflow() {
+    let script = "x".repeat(20_000);
+    let workflow = read(&format!(
+        "on:
+  workflow_run: {{workflows: [ci], types: [completed]}}
+  workflow_call: {{secrets: {{T: {{required: true}}}}}}
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{{{ fromJSON(vars.LIMIT) }}}}
+    continue-on-error: ${{{{ matrix.experimental }}}}
+    strategy:
+      fail-fast: ${{{{ github.ref != 'refs/heads/main' }}}}
+      matrix:
+        config: [{{name: a, flags: [x, y]}}]
+    snapshot: a-key-added-later
+    steps:
+      - run: {script}
+"
     ));
+    assert_eq!(workflow.events, ["workflow_run", "workflow_call"]);
+    assert!(moves_to(&workflow.jobs[0]).is_some());
 }
 
 #[test]
-fn rule_table_v1_classifies_every_construct() {
-    let trigger = |event: &str| {
-        RuleTable::V1.classify(&Construct::Trigger {
-            event: event.to_owned(),
-        })
-    };
-    for event in ["push", "pull_request", "merge_group", "workflow_dispatch"] {
-        assert_eq!(trigger(event), Rule::Translatable, "{event}");
-    }
-    for event in [
-        "workflow_call",
-        "workflow_run",
-        "pull_request_target",
-        "release",
-        "repository_dispatch",
-        "deployment",
-        "issues",
+fn a_file_that_is_not_a_workflow_is_refused_with_its_reason() {
+    for (text, expected) in [
+        ("on: push\njobs: {}\n", "at least one job"),
+        ("on: push\n", "a mapping of jobs"),
+        ("on: push\njobs:\n  a b:\n    runs-on: x\n", "job ids of"),
+        ("on: push\njobs:\n  a:\n    steps: []\n", "jobs.a.runs-on"),
+        ("on: push\njobs:\n  a:\n    runs-on: []\n", "jobs.a.runs-on"),
+        (
+            "on: push\njobs:\n  a: &x {runs-on: b}\n",
+            "anchors are not allowed",
+        ),
+        ("on: push\non: push\n", "duplicate key"),
+        ("on: [push\n", "invalid YAML"),
     ] {
-        assert!(
-            matches!(trigger(event), Rule::Unsupported { .. }),
-            "{event}"
-        );
+        let message = refused(text);
+        assert!(message.contains(expected), "{message}\n{text}");
     }
-    assert!(matches!(trigger("schedule"), Rule::WithChange { .. }));
-    let action = |uses: &str| {
-        RuleTable::V1.classify(&Construct::Action {
-            uses: uses.to_owned(),
-        })
-    };
-    assert_eq!(action("actions/checkout@v4"), Rule::Translatable);
-    assert!(matches!(
-        action("actions/cache@v4"),
-        Rule::WithChange { .. }
-    ));
-    assert!(matches!(
-        action("actions/cache/restore@v4"),
-        Rule::WithChange { .. }
-    ));
-    assert!(matches!(
-        action("actions/upload-artifact@v4"),
-        Rule::WithChange { .. }
-    ));
-    assert!(matches!(
-        action("actions/download-artifact@v4"),
-        Rule::Unsupported { .. }
-    ));
-    assert!(matches!(
-        action("actions/setup-node@v4"),
-        Rule::WithChange { .. }
-    ));
-    assert!(matches!(
-        action("Swatinem/rust-cache@v2"),
-        Rule::WithChange { .. }
-    ));
-    assert!(matches!(
-        action("docker://alpine:3"),
-        Rule::Unsupported { .. }
-    ));
-    assert!(matches!(
-        action("./.github/actions/build"),
-        Rule::Unsupported { .. }
-    ));
-    assert!(matches!(
-        action("some/third-party@v1"),
-        Rule::Unsupported { .. }
-    ));
-    assert!(matches!(
-        action("actions/checkout"),
-        Rule::Unsupported { .. }
-    ));
-    assert_eq!(
-        RuleTable::V1.classify(&Construct::Shell {
-            shell: "bash".to_owned()
-        }),
-        Rule::Translatable
-    );
-    assert!(matches!(
-        RuleTable::V1.classify(&Construct::Shell {
-            shell: "pwsh".to_owned()
-        }),
-        Rule::Unsupported { .. }
-    ));
-    let constructs = [
-        Construct::Permissions,
-        Construct::Concurrency,
-        Construct::Env,
-        Construct::Defaults,
-        Construct::Needs,
-        Construct::Condition,
-        Construct::Timeout,
-        Construct::Matrix,
-        Construct::Container,
-        Construct::Services,
-        Construct::Environment,
-        Construct::Outputs,
-        Construct::ReusableWorkflow,
-        Construct::ContinueOnError,
-        Construct::Workdir,
-        Construct::RunStep,
-    ];
-    for construct in &constructs {
-        let rule = RuleTable::V1.classify(construct);
-        assert!(
-            matches!(
-                rule,
-                Rule::Translatable | Rule::WithChange { .. } | Rule::Unsupported { .. }
-            ),
-            "{construct:?}"
-        );
-        assert!(!construct.name().is_empty());
-        assert!(!rule.as_str().is_empty());
-        if !matches!(rule, Rule::Translatable) {
-            assert!(
-                rule.note().is_some_and(|note| !note.is_empty()),
-                "{construct:?}"
-            );
-        }
-    }
-    assert_eq!(RuleTable::V1.version(), RULE_TABLE_VERSION);
-    assert_eq!(LabelTable::V2.version(), LABEL_TABLE_VERSION);
+    let deep = format!("on: push\njobs:\n{}", "- ".repeat(100_000));
+    assert!(refused(&deep).contains("nesting deeper"));
+    let large = format!("on: push\n# {}", "x".repeat(300 * 1024));
+    assert!(refused(&large).contains("limit is"));
 }
 
 #[test]
-fn the_loading_limits_refuse_oversized_and_deeply_nested_workflows() {
-    let refused =
-        |files: &[(String, String)]| try_analyze(files, DockerHosts::MicrovmGuests).unwrap_err();
-    let path = format!("{WORKFLOW_DIRECTORY}/ci.yml");
-
-    let oversized = "# ".to_owned() + &"x".repeat(MAX_PIPELINE_FILE_BYTES);
-    let error = refused(&[(path.clone(), oversized)]);
-    assert!(
-        matches!(
-            error.kind,
-            WorkflowErrorKind::Yaml(ref e)
-                if matches!(e.kind, sentinel_pipeline::yaml::YamlErrorKind::TooLarge { .. })
+fn only_the_label_changes_however_it_is_written() {
+    const TO: &str = "sentinel-4vcpu-ubuntu-2404";
+    // Alignment, comments, quoting beside the label and list syntax all stay as they are.
+    for (before, after) in [
+        ("runs-on: ubuntu-latest", format!("runs-on: {TO}")),
+        (
+            "runs-on:    ubuntu-latest   # the default",
+            format!("runs-on:    {TO}   # the default"),
         ),
-        "{error}"
-    );
-
-    let mut nested = String::from("a:\n");
-    for depth in 1..40 {
-        nested.push_str(&"  ".repeat(depth));
-        nested.push_str("b:\n");
-    }
-    let error = refused(&[(path.clone(), nested)]);
-    assert!(
-        matches!(
-            error.kind,
-            WorkflowErrorKind::Yaml(ref e)
-                if matches!(e.kind, sentinel_pipeline::yaml::YamlErrorKind::TooDeep { limit: 16 })
+        ("runs-on: 'ubuntu-latest'", format!("runs-on: {TO}")),
+        (
+            "\"runs-on\": \"ubuntu-latest\"",
+            format!("\"runs-on\": {TO}"),
         ),
-        "{error}"
-    );
-
-    let mut many_jobs = String::from("on: [push]\njobs:\n");
-    for i in 0..=MAX_JOBS {
-        many_jobs.push_str(&format!(
-            "  job{i}:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo\n"
-        ));
-    }
-    let error = refused(&[(path.clone(), many_jobs)]);
-    assert_eq!(error.kind, WorkflowErrorKind::TooMany { limit: MAX_JOBS });
-
-    let values: Vec<String> = (0..=MAX_MATRIX_VALUES).map(|i| i.to_string()).collect();
-    let wide = format!(
-        "on: [push]\njobs:\n  build:\n    runs-on: ${{{{ matrix.n }}}}\n    strategy:\n      matrix:\n        n: [{}]\n    steps:\n      - run: echo\n",
-        values.join(", ")
-    );
-    let error = refused(&[(path.clone(), wide)]);
-    assert_eq!(
-        error.kind,
-        WorkflowErrorKind::TooMany {
-            limit: MAX_MATRIX_VALUES
-        }
-    );
-
-    let a: Vec<String> = (0..20).map(|i| format!("a{i}")).collect();
-    let b: Vec<String> = (0..20).map(|i| format!("b{i}")).collect();
-    let cells = format!(
-        "on: [push]\njobs:\n  build:\n    runs-on: [\"${{{{ matrix.a }}}}\", \"${{{{ matrix.b }}}}\"]\n    strategy:\n      matrix:\n        a: [{}]\n        b: [{}]\n    steps:\n      - run: echo\n",
-        a.join(", "),
-        b.join(", ")
-    );
-    let error = refused(&[(path, cells)]);
-    assert_eq!(
-        error.kind,
-        WorkflowErrorKind::TooMany {
-            limit: MAX_MATRIX_CELLS
-        }
-    );
-
-    let mut many_files = Vec::new();
-    for i in 0..=MAX_WORKFLOW_FILES {
-        many_files.push((
-            format!("{WORKFLOW_DIRECTORY}/w{i}.yml"),
-            "on: [push]\njobs:\n  a:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo\n"
-                .to_owned(),
-        ));
-    }
-    let error = refused(&many_files);
-    assert_eq!(
-        error.kind,
-        WorkflowErrorKind::TooMany {
-            limit: MAX_WORKFLOW_FILES
-        }
-    );
-    assert_eq!(error.path, WORKFLOW_DIRECTORY);
-}
-
-#[test]
-fn every_invalid_fixture_fails_with_the_expected_message() {
-    for (path, text) in fixtures("invalid") {
-        let expect = text
-            .lines()
-            .next()
-            .and_then(|line| line.strip_prefix("# expect: "))
-            .unwrap_or_else(|| panic!("{path}: missing `# expect:` header"));
-        let error = try_analyze(&[(path.clone(), text.clone())], DockerHosts::MicrovmGuests)
-            .err()
-            .unwrap_or_else(|| panic!("{path}: analyzed unexpectedly"));
-        let message = error.to_string();
-        assert!(
-            message.contains(expect),
-            "{path}: expected `{expect}` in `{message}`"
+        ("runs-on: [ubuntu-latest]", format!("runs-on: [{TO}]")),
+        (
+            "runs-on: [ ubuntu-24.04, 'ubuntu-24.04' ] # both",
+            format!("runs-on: [ {TO} ] # both"),
+        ),
+        (
+            "runs-on:\n      ubuntu-latest",
+            format!("runs-on:\n      {TO}"),
+        ),
+        (
+            "runs-on:\n    - ubuntu-24.04 # one\n    - ubuntu-24.04 # two",
+            format!("runs-on:\n    - {TO} # two"),
+        ),
+        (
+            "runs-on: >-\n      ubuntu-latest",
+            format!("runs-on: >-\n      {TO}"),
+        ),
+        (
+            "runs-on: {labels: ubuntu-latest}",
+            format!("runs-on: {{labels: {TO}}}"),
+        ),
+        (
+            "runs-on:\n      labels: [ubuntu-latest]",
+            format!("runs-on:\n      labels: [{TO}]"),
+        ),
+    ] {
+        let text = |runs_on: &str| {
+            format!(
+                "# café 🚀\nname: ci\non:   [push]\n\njobs:\n  build:\n    name: 'naïve 🚀 build'\n    {runs_on}\n    steps:\n      - run: |\n          echo runs-on: ubuntu-latest\n\n  lint:\n    runs-on: macos-15\n    steps: [{{run: make}}]\n"
+            )
+        };
+        relabelled(&text(before), &text(&after));
+        relabelled(
+            &text(before).replace('\n', "\r\n"),
+            &text(&after).replace('\n', "\r\n"),
         );
     }
 }
 
 #[test]
-fn inputs_are_a_pinned_commit_and_the_workflow_directory() {
-    let text =
-        "on: [push]\njobs:\n  a:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo\n";
-    let file = |path: &'static str| vec![WorkflowFile { path, text }];
-    let error = analyze(
-        "main",
-        &file(".github/workflows/ci.yml"),
-        DockerHosts::MicrovmGuests,
-    )
-    .err()
-    .unwrap();
-    assert_eq!(
-        error.kind,
-        WorkflowErrorKind::Invalid("a pinned commit is 40 or 64 lower-case hex characters")
+fn a_change_at_the_end_of_a_file_and_two_on_one_line_are_whole_diffs() {
+    relabelled(
+        "on: push\njobs:\n  a:\n    steps: [{run: x}]\n    runs-on: ubuntu-latest",
+        "on: push\njobs:\n  a:\n    steps: [{run: x}]\n    runs-on: sentinel-4vcpu-ubuntu-2404",
     );
-    let upper = REVISION.to_uppercase();
-    assert!(
-        analyze(
-            &upper,
-            &file(".github/workflows/ci.yml"),
-            DockerHosts::MicrovmGuests
+    relabelled(
+        "{on: push, jobs: {a: {runs-on: ubuntu-latest, steps: []}, b: {runs-on: ubuntu-slim, steps: []}}}\n",
+        "{on: push, jobs: {a: {runs-on: sentinel-4vcpu-ubuntu-2404, steps: []}, b: {runs-on: sentinel-1vcpu-ubuntu-2404, steps: []}}}\n",
+    );
+}
+
+#[test]
+fn a_label_written_in_a_form_the_edit_cannot_prove_is_left_alone() {
+    assert_eq!(
+        job("\"ubuntu\\x2dlatest\"", "").standing,
+        Standing::Blocked(Blocker::Written)
+    );
+}
+
+#[test]
+fn a_job_moves_only_when_it_is_chosen() {
+    let text = "on: push
+jobs:
+  a:
+    runs-on: ubuntu-latest
+    steps: [{run: make}]
+  b:
+    runs-on: ubuntu-latest
+    steps: [{run: make}]
+";
+    let workflow = read(text);
+    let change = relabel(PATH, text, &[&workflow.jobs[1]]).unwrap();
+    let at = text.rfind("ubuntu-latest").unwrap();
+    assert_eq!(
+        change.text,
+        format!(
+            "{}sentinel-4vcpu-ubuntu-2404{}",
+            &text[..at],
+            &text[at + "ubuntu-latest".len()..]
         )
-        .is_err()
     );
-    for path in [
-        "ci.yml",
-        ".github/workflows/ci.txt",
-        ".github/workflows/nested/ci.yml",
-        ".github/workflows/",
-    ] {
-        let error = analyze(REVISION, &file(path), DockerHosts::MicrovmGuests)
-            .err()
-            .unwrap();
-        assert!(
-            matches!(error.kind, WorkflowErrorKind::Invalid(_)),
-            "{path}: {error}"
-        );
-    }
-    let twice = [
-        WorkflowFile {
-            path: ".github/workflows/ci.yml",
-            text,
-        },
-        WorkflowFile {
-            path: ".github/workflows/ci.yml",
-            text,
-        },
+}
+
+#[test]
+fn a_damaged_workflow_is_read_or_refused_and_never_changed_beyond_its_labels() {
+    let mut state = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next = move |below: usize| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state % below as u64) as usize
+    };
+    let classes = classes();
+    let deployment = Deployment {
+        docker: DockerHosts::MicrovmGuests,
+        classes: &classes,
+    };
+    let pieces = [
+        "\0", "\t", "\n", " ", "-", ":", "[", "]", "{", "}", "|", ">", "'", "\"", "#", "${{", "}}",
+        "é", "🚀", "\u{feff}", "\r",
     ];
-    let error = analyze(REVISION, &twice, DockerHosts::MicrovmGuests)
-        .err()
-        .unwrap();
-    assert!(
-        matches!(error.kind, WorkflowErrorKind::Invalid(_)),
-        "{error}"
-    );
-}
-
-#[test]
-fn the_inventory_holds_names_and_never_values() {
-    let text = concat!(
-        "on: [push]\n",
-        "env:\n",
-        "  DEPLOY_KEY: sntl_at_0000deadbeef\n",
-        "jobs:\n",
-        "  a:\n",
-        "    runs-on: ubuntu-latest\n",
-        "    env:\n",
-        "      GH_TOKEN: ${{ secrets.GH_TOKEN }}\n",
-        "      LEVEL: ${{ vars.LEVEL }}\n",
-        "    steps:\n",
-        "      - run: |\n",
-        "          curl -H \"Authorization: ${{ secrets.API_TOKEN }}\" https://example.invalid\n",
-        "      - run: |\n",
-        "          echo \"${{ secrets['quoted name'] }}\"\n",
-    );
-    let inventory = analyze_files(
-        &[(".github/workflows/ci.yml".to_owned(), text.to_owned())],
-        DockerHosts::MicrovmGuests,
-    );
-    let job = &inventory.workflows[0].jobs[0];
-    assert_eq!(job.secrets, ["GH_TOKEN", "API_TOKEN", "quoted name"]);
-    assert_eq!(job.variables, ["LEVEL"]);
-    assert_eq!(job.env, ["GH_TOKEN", "LEVEL"]);
-    let rendered = format!("{inventory:?}");
-    assert!(!rendered.contains("sntl_at_0000deadbeef"), "{rendered}");
-    assert!(!rendered.contains("curl"), "{rendered}");
-    assert!(!rendered.contains("example.invalid"), "{rendered}");
-}
-
-/// ripgrep's CI declares `TARGET_FLAGS:` with no value and fills it in a later step.
-#[test]
-fn an_env_entry_with_no_value_is_an_empty_variable() {
-    let text = concat!(
-        "on: [push]
-",
-        "env:
-",
-        "  TOP:
-",
-        "jobs:
-",
-        "  a:
-",
-        "    runs-on: ubuntu-latest
-",
-        "    env:
-",
-        "      TARGET_FLAGS:
-",
-        "      TARGET_DIR: ./target
-",
-        "    steps:
-",
-        "      - run: make
-",
-        "        env:
-",
-        "          STEP_FLAG:
-",
-    );
-    let inventory = analyze_files(
-        &[(".github/workflows/ci.yml".to_owned(), text.to_owned())],
-        DockerHosts::MicrovmGuests,
-    );
-    assert_eq!(inventory.workflows[0].env, ["TOP"]);
-    let job = &inventory.workflows[0].jobs[0];
-    assert_eq!(job.env, ["TARGET_FLAGS", "TARGET_DIR"]);
-    assert_eq!(job.steps[0].env, ["STEP_FLAG"]);
-    assert_eq!(classes(&inventory).len(), 1);
-}
-
-#[test]
-fn the_same_files_analyze_the_same_in_any_order() {
-    let files = fixtures("valid");
-    let forward = analyze_files(&files, DockerHosts::MicrovmGuests);
-    let mut reversed = files.clone();
-    reversed.reverse();
-    let backward = analyze_files(&reversed, DockerHosts::MicrovmGuests);
-    assert_eq!(forward, backward);
-    assert_eq!(classes(&forward), classes(&fixtures_again()));
-    assert_eq!(keep_reasons(&forward), keep_reasons(&fixtures_again()));
-}
-
-fn fixtures_again() -> workflow::Inventory {
-    analyze_files(&fixtures("valid"), DockerHosts::MicrovmGuests)
-}
-
-#[test]
-fn the_blacksmith_fixture_keeps_what_sentinel_cannot_serve() {
-    let inventory = analyze_one(
-        &fixtures("valid"),
-        DockerHosts::MicrovmGuests,
-        "blacksmith-migrated.yml",
-    );
-    let workflow = &inventory.workflows[0];
-    let reason =
-        |id: &str| workflow.jobs.iter().find(|job| job.id == id).unwrap().cells[0].destination;
-    assert_eq!(reason("gpu"), Destination::Keep(KeepReason::Gpu));
-    assert_eq!(reason("mac"), Destination::Keep(KeepReason::MacOs));
-    assert_eq!(
-        reason("self-hosted"),
-        Destination::Keep(KeepReason::NoClass)
-    );
-    assert!(matches!(reason("linux"), Destination::Class(_)));
-    assert_eq!(classes(&inventory).len(), 5);
-    assert_eq!(keep_reasons(&inventory).len(), 3);
-    assert!(workflow.triggers.iter().any(|t| t.event == "schedule"));
-    assert_eq!(
-        workflow
-            .triggers
-            .iter()
-            .find(|t| t.event == "schedule")
-            .unwrap()
-            .crons,
-        ["0 3 * * 1"]
-    );
-    let native: Vec<(String, Rule)> = workflow
-        .constructs
-        .iter()
-        .map(|c| (c.construct.name().to_owned(), c.rule))
-        .collect();
-    assert!(native.iter().any(|(name, rule)| name == "on"
-        && *rule
-            == Rule::WithChange {
-                change: "the crons become a stored per-repository schedule; the translated \
-                         pipeline accepts a scheduled run",
-            }));
-}
-
-#[test]
-fn an_already_migrated_workflow_analyzes_to_itself() {
-    let files = fixtures("valid");
-    let inventory = analyze_one(&files, DockerHosts::MicrovmGuests, "already-sentinel.yml");
-    let workflow = &inventory.workflows[0];
-    let test = workflow.jobs.iter().find(|job| job.id == "test").unwrap();
-    match test.cells[0].destination {
-        Destination::Class(target) => {
-            assert_eq!(target.class.to_string(), "sentinel-8vcpu-ubuntu-2404");
-            assert!(target.change.is_none());
+    let mut changed = 0;
+    for (name, text) in fixtures() {
+        for _ in 0..400 {
+            let mut at = next(text.len());
+            while !text.is_char_boundary(at) {
+                at -= 1;
+            }
+            let text = format!(
+                "{}{}{}",
+                &text[..at],
+                pieces[next(pieces.len())],
+                &text[at..]
+            );
+            let Ok(workflow) = analyze(PATH, &text, &deployment) else {
+                continue;
+            };
+            let chosen = movable(&workflow);
+            let Ok(change) = relabel(PATH, &text, &chosen) else {
+                panic!("{name}: a movable job must be provable\n{text}");
+            };
+            changed += usize::from(change.text != text);
         }
-        other => panic!("{other:?}"),
     }
-    let group = workflow.jobs.iter().find(|job| job.id == "group").unwrap();
-    assert_eq!(
-        group.cells[0].destination,
-        Destination::Keep(KeepReason::NoClass)
-    );
-    assert_eq!(
-        workflow.permissions,
-        [("all".to_owned(), "read".to_owned())]
-    );
+    assert!(changed > 500, "{changed}");
 }
 
 #[test]
-fn a_runner_class_is_always_one_the_worker_vocabulary_accepts() {
-    let inventory = analyze_files(&fixtures("valid"), DockerHosts::ContainerOnly);
-    for (_, class) in classes(&inventory) {
-        let label = class.to_string();
-        assert_eq!(RunnerClass::parse(&label), Some(class), "{label}");
-        assert!(!class.os.is_windows() || class.os == RunnerOs::Windows2025);
+fn real_workflows_change_in_their_labels_alone() {
+    let mut moved = 0;
+    for (name, text) in fixtures() {
+        let workflow = read(&text);
+        let chosen = movable(&workflow);
+        let change = relabel(PATH, &text, &chosen).unwrap();
+        assert_eq!(change.diff.is_empty(), chosen.is_empty(), "{name}");
+        if !chosen.is_empty() {
+            assert_eq!(applied(&text, &change.diff), change.text, "{name}");
+        }
+        let differing: Vec<(&str, &str)> = text
+            .lines()
+            .zip(change.text.lines())
+            .filter(|(before, after)| before != after)
+            .collect();
+        assert_eq!(differing.len(), chosen.len(), "{name}");
+        for (before, after) in differing {
+            assert!(before.trim_start().starts_with("runs-on:"), "{before}");
+            assert!(after.contains("runs-on: sentinel-"), "{after}");
+        }
+        moved += chosen.len();
     }
+    assert!(moved > 5);
 }

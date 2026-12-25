@@ -1,0 +1,186 @@
+/**
+ * The controller's JSON behind the pages about waiting work, machines and history, as it is on the wire. Checked like
+ * `types.ts`.
+ */
+import type { AttemptId, JobId, LogFrame, RunId } from "./types.ts";
+
+/** Why a job is not running. Only the quantities its `code` speaks of are there. */
+export interface WaitReason {
+  code: string;
+  detail?: string;
+  resource?: string;
+  os?: string;
+  isolation?: string | null;
+  cpu_short?: number;
+  memory_short?: number;
+  disk_short?: number;
+}
+
+export interface QueuedJob {
+  job: JobId;
+  run: RunId;
+  repo: string;
+  age_ms: number;
+  reason: WaitReason;
+}
+
+export interface Queue {
+  jobs: QueuedJob[];
+  /** Waiting jobs the reader may see, of which `jobs` are the oldest. */
+  total: number;
+  truncated: boolean;
+  placement_paused: string | null;
+}
+
+export interface Capacity {
+  cpu_millis: number;
+  memory_bytes: number;
+  disk_bytes?: number;
+}
+
+export interface Worker {
+  id: string;
+  name: string;
+  arch: string;
+  protocol: number;
+  software: string | null;
+  connected: boolean;
+  last_seen_ms: number | null;
+  transport: { reconnects: number; bytes_in: number; bytes_out: number; rtt_ns?: number } | null;
+  draining: boolean;
+  draining_since_ms?: number;
+  labels: string[];
+  held_attempts: number;
+  held: Capacity;
+  free: Capacity;
+  /** Missing until the worker has reported it. */
+  capacity?: Capacity;
+  cache_bytes?: number;
+  host_workers?: number;
+}
+
+export interface Workers {
+  pools: { id: string; name: string; active: boolean; kind: "shared" | "dedicated"; workers: Worker[] }[];
+}
+
+/** One repository's checks waiting to reach GitHub, and its deliveries waiting to be read. */
+export interface RepositorySync {
+  id: string;
+  name: string;
+  pending: number;
+  oldest_pending_ms: number | null;
+  refused: number;
+  last_refused_ms: number | null;
+  last_published_ms: number | null;
+  open_deliveries: number;
+  oldest_delivery_ms: number | null;
+}
+
+export interface Sync {
+  now_ms: number;
+  since_ms: number;
+  repos: RepositorySync[];
+  next: string | null;
+}
+
+export type Phase = "checkout" | "checkout_fetch" | "checkout_materialize" | "image_pull" | "container_start" | "steps" | "finalize";
+
+export interface Percentiles {
+  count: number;
+  p50_ns: number;
+  p95_ns: number;
+}
+
+export interface Sample {
+  run: RunId;
+  attempt: AttemptId;
+  fence: number;
+  created_ms: number;
+  timings_ns: Partial<Record<Phase, number>>;
+  total_ns?: number;
+}
+
+export interface JobDurations {
+  job: string;
+  attempts: number;
+  total: Percentiles | null;
+  phases: Partial<Record<Phase, Percentiles>>;
+  /** Only when one job was asked for. */
+  samples?: Sample[];
+}
+
+export interface Durations {
+  window: { requested: number; runs: number; oldest_ms: number | null; newest_ms: number | null };
+  jobs: JobDurations[];
+  truncated: boolean;
+  unreadable: number;
+}
+
+export interface ComparedAttempt {
+  attempt: AttemptId;
+  run: RunId;
+  fence: number;
+  created_ms: number;
+  /** False until the attempt has reported its timings. */
+  present: boolean;
+  timings_ns?: Partial<Record<Phase, number>>;
+  total_ns?: number;
+}
+
+export interface Comparison {
+  job: string;
+  base: ComparedAttempt;
+  head: ComparedAttempt;
+  delta_ns: Partial<Record<Phase | "total", number>>;
+}
+
+export interface FlakyTest {
+  identity: string;
+  suite: string | null;
+  name: string;
+  attempts: number;
+  failed: number;
+  passed: number;
+  skipped: number;
+  commits: number;
+  /** Commits on which it failed and then passed. */
+  flakes: number;
+  /** Flakes per 10,000 commits. */
+  rate_bps: number;
+  last_failed_ms: number | null;
+}
+
+export interface FlakyTests {
+  repository: string;
+  window: { days: number; since_ms: number; rows: number; oldest_ms: number | null; newest_ms: number | null };
+  tests: FlakyTest[];
+  /** Tests that failed on every attempt, which are broken rather than flaky. */
+  broken: number;
+  truncated: boolean;
+}
+
+export interface RepositoryMatch extends LogFrame {
+  run: RunId;
+  job: string;
+  attempt: AttemptId;
+}
+
+export interface SearchPosition {
+  run: RunId;
+  attempt: AttemptId;
+  after: number;
+  carry: string | null;
+  runs: number;
+}
+
+export interface RepositoryMatches {
+  matches: RepositoryMatch[];
+  attempts_scanned: number;
+  scanned_bytes: number;
+  expired_attempts: number;
+  missing_logs: number;
+  runs_in_window: number;
+  /** Where to go on; null once the window was searched to its end. */
+  next: SearchPosition | null;
+  complete: boolean;
+}

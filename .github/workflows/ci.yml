@@ -59,8 +59,7 @@ jobs:
         run: git ls-files -z '*.sh' examples/hooks/post-receive | xargs -0 shellcheck --severity=error
       - name: the release manifest verifier
         run: scripts/release/test-verify-manifest.sh
-      - name: benchmark harnesses
-        if: hashFiles('bench/test_*.py') != ''
+      - name: benchmark harnesses and committed records
         run: python3 -m unittest discover -s bench -p 'test_*.py'
       # Last, because the advisory database can turn this red with no change in the tree;
       # advisories.yml repeats it on main every day.
@@ -120,8 +119,11 @@ jobs:
         if: hashFiles('web/go.mod') != ''
         with:
           go-version-file: web/go.mod
-          cache-dependency-path: web/go.sum
+          # The module has no dependencies, so there is nothing to cache.
+          cache: false
       - run: pnpm -C web install --frozen-lockfile
       - run: pnpm -C web typecheck
       - run: pnpm -C web test:unit
+      - run: go -C web test ./internal/...
       - run: pnpm -C web build
+      - run: pnpm -C web budget

@@ -47,12 +47,12 @@ A skip is never a pass. In the Podman stages, a test that returns early because 
 | `install-units` | Are the shipped units accepted, and do they start the packaged binaries? | `check-server-unit.sh` and `check-worker-unit.sh` on the packaged binaries ([deployment](deployment.md)) |
 | `local-mode` | Does a fresh install from the packages run a job with no network? | `check-local-mode.sh` inside `unshare -rn`: controller, worker and a generic Git remote on loopback |
 | `upgrade` | Does a database from each earlier schema migrate, keep its copy and roll back as documented? | `sentinel-store` tests `upgrade`, `authorization`, `storage` ([upgrades](upgrades.md#verification)) |
-| `recovery` | Do backup, restore and crash recovery work? | `sentinel-store` `backup`, `backup_drill`, `replicate`; `sentinel-worker` `recovery`, `crash_consistency` ([backup](backup.md), [resilience](resilience.md)) |
+| `recovery` | Do backup, restore and crash recovery work? | `sentinel-store` `backup`, `backup_drill`; `sentinel-worker` `recovery`, `crash_consistency` ([backup](backup.md), [resilience](resilience.md)) |
 | `revocation` | Do suspension, session, grant and worker revocation take effect, and does nothing cross tenants? | `sentinel-store` `tenancy`, `tenant_access`, `tenancy_isolation`, `cross_tenant`, `local_auth`, `oauth_service`, `oauth_tokens`; `sentinel-api` and `sentinel` `tenant_isolation`; `sentinel-link` `fleet` ([tenancy](tenancy.md), [authorization](authorization.md)) |
-| `worker-loss` | Are lost workers, expired leases and dropped links settled without duplication? | `sentinel-store` `dispatch`, `execution`, `fleet`, `faults`; `sentinel-link` `link`, `hardening`, `handoff`, `duplicate` ([worker link](worker-link.md), [reconciliation](reconciliation.md)) |
+| `worker-loss` | Are lost workers, expired leases and dropped links settled without duplication? | `sentinel-store` `dispatch`, `execution`, `fleet`, `faults`; `sentinel-link` `link`, `hardening`, `listener`, `duplicate` ([workers](workers.md), [reconciliation](reconciliation.md)) |
 | `secrets` | Are secrets sealed, scoped and delivered only to the attempt, and kept out of logs? | `sentinel-store` `secrets`, `secret_scopes`, `secret_delivery`; `sentinel-worker` `secret_isolation`; `sentinel` `secrets_cli` ([secrets](secrets.md)) |
 | `caches` | Do cache keys, trust scopes, publication and collection hold? | `sentinel-cache`; `sentinel-worker` `compiler_cache`, `k09` ([cache](cache.md)) |
-| `diagnostics` | Do logs, queues and reads stay bounded and report back-pressure? | `sentinel-store` `logs`, `log_search`, `bounds`, `retention`, `store`; `sentinel-worker` `log_throughput`, `log_write_faults`, `spool_space` ([diagnostics](diagnostics.md), [logs](logs.md)) |
+| `diagnostics` | Do logs, queues and reads stay bounded and report back-pressure? | `sentinel-store` `logs`, `log_search`, `bounds`, `retention`, `store`; `sentinel-worker` `log_write_faults`, `spool_space` ([diagnostics](diagnostics.md), [logs](logs.md)) |
 | `egress` | Does operator-granted egress reach out but never the host loopback, and do executor failures settle? | `sentinel-worker` `podman`, `executor_faults`, `runtime_failures` under rootless Podman ([executor](executor.md)) |
 | `compat` | Do the API, client, pipeline schema and protocol keep their contracts, and do the docs link? | `sentinel-api` `api`, `oauth_core`; `sentinel` `client`, `cli`, `commands`, `examples`; `sentinel-pipeline`; `scripts/check-doc-links.sh` ([compatibility](compatibility.md)) |
 
@@ -60,9 +60,9 @@ The `secrets`, `caches`, `egress` and `local-mode` stages need rootless Podman, 
 
 ## What a PASS does not show
 
-- It is single-host. Multi-host enrollment, Tailcat reconnect and host policy are the real-fleet verification (Q11 to Q13), not this record.
+- It is single-host. Multi-host enrollment and host policy are not in this record.
 - It runs the repository's tests at one commit. The correctness pass (Part 24) must be closed first, because a PASS over known-open findings qualifies nothing.
-- It makes no performance claim; benchmarks are recorded separately ([benchmarking](benchmarking.md)) and the [release notes](release-notes.md) quote only committed benchmark records.
+- It makes no performance claim; benchmarks are recorded separately ([performance](performance.md)) and the [release notes](release-notes.md) quote only committed benchmark records.
 - It does not run runner mode, microVM or Windows paths.
 - It does not touch production data. A restore or upgrade of a real deployment is rehearsed on a copy, per [backup](backup.md) and [upgrades](upgrades.md).
 

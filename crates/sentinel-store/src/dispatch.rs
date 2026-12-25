@@ -200,9 +200,7 @@ fn image_key(digest: &str) -> Option<[u8; IMAGE_KEY_BYTES]> {
 }
 
 fn caches_image(avail_images: &[u8], key: &[u8; IMAGE_KEY_BYTES]) -> bool {
-    avail_images
-        .chunks_exact(IMAGE_KEY_BYTES)
-        .any(|chunk| chunk == key)
+    avail_images.as_chunks::<IMAGE_KEY_BYTES>().0.contains(key)
 }
 
 /// The key identities are grouped by as one physical host: the machine identity a worker states, scoped by
@@ -2375,7 +2373,7 @@ pub fn handoff_source(
         .ok_or_else(|| Error::Corrupt("artifact manifest"))?;
     Ok(HandoffSource {
         tenant,
-        manifest: published.manifest()?,
+        manifest: published.manifest(),
         version,
     })
 }

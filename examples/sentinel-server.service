@@ -9,7 +9,7 @@
 #   # the binary comes from the release package: /opt/sentinel/bin/sentinel
 #
 # Files the controller reads as secrets (the GitHub App key, the sign-in client
-# secret, S3 and mail credentials) must be owned by `sentinel` with no group or
+# secret, mail credentials) must be owned by `sentinel` with no group or
 # other access (mode 0600): the controller refuses anything else. Keep them in
 # a directory the service can read but, under ProtectSystem=strict, not change,
 # for example /etc/sentinel/credentials (owner sentinel, mode 0700). The master
@@ -77,7 +77,7 @@ RestrictSUIDSGID=yes
 LockPersonality=yes
 MemoryDenyWriteExecute=yes
 RemoveIPC=yes
-# AF_NETLINK is for the optional Tailcat helper's interface lookup.
+# AF_NETLINK is for listing this machine's addresses (GET /api/v1/admin/worker-setup).
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
 SystemCallArchitectures=native
 SystemCallFilter=@system-service

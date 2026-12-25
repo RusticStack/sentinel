@@ -4,6 +4,7 @@ pub mod lane;
 pub mod poll;
 mod pool;
 pub mod resolve;
+pub mod runner;
 pub mod schedules;
 pub mod source;
 

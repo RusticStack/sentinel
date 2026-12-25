@@ -1,4 +1,5 @@
 use std::{
+    os::unix::process::CommandExt,
     path::Path,
     process::Command,
     sync::OnceLock,
@@ -197,28 +198,17 @@ fn podman_for_pull() -> Result<Command> {
     cmd.env_remove("DOCKER_HOST");
     cmd.env_remove("REGISTRY_AUTH_FILE");
     cmd.env_remove("DOCKER_CONFIG");
-    // The worker's own cache names the configuration a pull reads; an ambient one from the worker
-    // process's environment could send a pull to a registry the operator never configured.
+    // An ambient registries.conf in the worker process's environment could send a pull to a registry
+    // the operator never configured: the host's own configuration is the only one.
     cmd.env_remove("CONTAINERS_REGISTRIES_CONF");
     cmd.env_remove("CONTAINERS_REGISTRIES_CONF_DIR");
     cmd.env("PATH", "");
     Ok(cmd)
 }
 
-/// A pull reads exactly one `registries.conf`: the one the worker generated for this attempt's scope,
-/// named by `CONTAINERS_REGISTRIES_CONF`, which containers/image honours for Podman's pulls the same
-/// way it does for its own tools. Without a cache the host's own configuration applies, as before.
-fn podman_pull_command(
-    image: &str,
-    authfile: &Path,
-    registries_conf: Option<&Path>,
-    store: &Store,
-) -> Result<Command> {
+fn podman_pull_command(image: &str, authfile: &Path, store: &Store) -> Result<Command> {
     let mut cmd = podman_for_pull()?;
     store.apply(&mut cmd);
-    if let Some(conf) = registries_conf {
-        cmd.env("CONTAINERS_REGISTRIES_CONF", conf);
-    }
     cmd.args(["pull", "--authfile"])
         .arg(authfile)
         .args(["-q", "--", image]);
@@ -379,7 +369,7 @@ pub fn pull(
     timeout: Duration,
     cancel: &std::sync::atomic::AtomicBool,
 ) -> Result<bool> {
-    pull_checked(image, authfile, None, store, timeout, cancel, true)
+    pull_checked(image, authfile, store, timeout, cancel, true)
 }
 
 pub fn registry_check_needed(anonymous: bool, store: &Store) -> bool {
@@ -389,7 +379,6 @@ pub fn registry_check_needed(anonymous: bool, store: &Store) -> bool {
 pub fn pull_checked(
     image: &str,
     authfile: &Path,
-    registries_conf: Option<&Path>,
     store: &Store,
     timeout: Duration,
     cancel: &std::sync::atomic::AtomicBool,
@@ -409,7 +398,7 @@ pub fn pull_checked(
     if present && !recheck {
         return Ok(true);
     }
-    let cmd = podman_pull_command(image, authfile, registries_conf, store)?;
+    let cmd = podman_pull_command(image, authfile, store)?;
     let output = process::run_canceled(cmd, deadline(timeout), "podman pull", None, Some(cancel))?;
     if output.success() {
         Ok(present)
@@ -465,6 +454,41 @@ pub(crate) const KEEPALIVE: &str = "trap 'exit 0' TERM INT; \
     read -r now _ </proc/uptime; end=$((${now%%.*}+$1)); \
     while read -r now _ </proc/uptime; left=$((end-${now%%.*})); [ \"$left\" -gt 0 ]; do \
     sleep \"$left\" & wait; done";
+
+/// How much of the memory limit, in thousandths, counts against a step beside what it uses when the kernel picks a
+/// process to kill (`oom_score_adj`). One kill does not always free enough for the kernel, and the keepalive is as
+/// small as a step's shell: the next one could be the container.
+const STEP_OOM_SCORE: i32 = 200;
+
+/// Makes what `exec` starts in a container go before the keepalive when memory runs out. The runtime hands the
+/// score of the `podman exec` process down. Best effort: without it a step still runs.
+pub(crate) fn kill_before_keepalive(exec: &mut Command) {
+    static SCORE: OnceLock<String> = OnceLock::new();
+    // On top of the worker's own, which its service manager may have set and the keepalive has inherited.
+    let score = SCORE
+        .get_or_init(|| {
+            let own = std::fs::read_to_string("/proc/self/oom_score_adj")
+                .ok()
+                .and_then(|text| text.trim().parse::<i32>().ok())
+                .unwrap_or(0);
+            (own + STEP_OOM_SCORE).min(1000).to_string()
+        })
+        .as_bytes();
+    // SAFETY: only async-signal-safe calls between fork and exec, on a static path and a static buffer.
+    unsafe {
+        exec.pre_exec(move || {
+            let fd = libc::open(
+                c"/proc/self/oom_score_adj".as_ptr(),
+                libc::O_WRONLY | libc::O_CLOEXEC,
+            );
+            if fd >= 0 {
+                libc::write(fd, score.as_ptr().cast(), score.len());
+                libc::close(fd);
+            }
+            Ok(())
+        });
+    }
+}
 
 /// Where a job sees its scratch directory; a [`Mount`] at this path replaces the default tmpfs.
 pub const TMP_MOUNT: &str = "/tmp";
@@ -596,12 +620,11 @@ fn exited(pid: i32) -> bool {
 pub const CLEAR_TIMEOUT: Duration = Duration::from_secs(5);
 
 impl Container {
-    /// A handle that force-removes this container from another thread: the storage guard's stop.
-    pub fn stopper(&self) -> impl FnOnce() + Send + 'static {
+    /// A handle that force-removes this container from another thread, and says whether it is gone: the storage
+    /// guard's stop.
+    pub fn stopper(&self) -> impl FnMut() -> bool + Send + 'static {
         let (name, store) = (self.name.clone(), self.store.clone());
-        move || {
-            let _ = remove_named(&name, &store);
-        }
+        move || remove_named(&name, &store).is_ok()
     }
 }
 
@@ -866,6 +889,7 @@ impl Container {
             cmd.arg("--env").arg(format!("{k}={v}"));
         }
         cmd.arg("--").arg(&self.name).args(&step.argv);
+        kill_before_keepalive(&mut cmd);
         let timeout = Duration::from_secs(step.timeout_secs.max(1));
         match process::run_with(cmd, deadline(timeout), "step", sink) {
             Ok(mut output) => Ok(Exit {
@@ -892,12 +916,19 @@ impl Container {
         }
     }
 
+    /// How many processes the kernel killed for memory so far. A container that ended with one of them has no count
+    /// left: it answers more than any earlier count.
     pub fn oom_kills(&self) -> Result<u64> {
         if let Some(kills) = self.oom_at_stop.get() {
             return Ok(*kills);
         }
         let text = match &self.cgroup {
-            Some(dir) => std::fs::read_to_string(dir.join("memory.events"))?,
+            Some(dir) => match std::fs::read_to_string(dir.join("memory.events")) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound && self.ended_by_oom() => {
+                    return Ok(u64::MAX);
+                }
+                read => read?,
+            },
             None => {
                 let mut cmd = podman_in(&self.store);
                 cmd.args([
@@ -922,6 +953,19 @@ impl Container {
             .find_map(|line| line.strip_prefix("oom_kill "))
             .and_then(|n| n.trim().parse().ok())
             .unwrap_or(0))
+    }
+
+    fn ended_by_oom(&self) -> bool {
+        let mut inspect = podman_in(&self.store);
+        inspect.args([
+            "inspect",
+            "--format",
+            "{{.State.OOMKilled}}",
+            "--",
+            &self.name,
+        ]);
+        process::run(inspect, deadline(Duration::from_secs(30)), "podman inspect")
+            .is_ok_and(|output| output.success() && output.stdout.trim_ascii() == b"true")
     }
 
     pub fn stop(&self, grace: Duration) -> Result<()> {
@@ -1184,7 +1228,6 @@ mod tests {
         let Ok(cmd) = podman_pull_command(
             "ghcr.io/example/app@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
             Path::new("/worker/tenant/auth.json"),
-            None,
             &Store::Shared,
         ) else {
             return;
@@ -1199,6 +1242,7 @@ mod tests {
         );
         assert_eq!(env.get("REGISTRY_AUTH_FILE"), Some(&None));
         assert_eq!(env.get("DOCKER_CONFIG"), Some(&None));
+        assert_eq!(env.get("CONTAINERS_REGISTRIES_CONF"), Some(&None));
         assert_eq!(env.get("DOCKER_HOST"), Some(&None));
         let args: Vec<_> = cmd.get_args().map(|arg| arg.to_string_lossy()).collect();
         assert!(
@@ -1208,44 +1252,6 @@ mod tests {
         assert!(args.iter().any(|arg| arg == "pull"));
         assert!(!args.iter().any(|arg| arg.starts_with("--policy")));
         assert!(!args.iter().any(|arg| arg == "--root" || arg == "--runroot"));
-    }
-
-    #[test]
-    fn a_cached_pull_names_one_registries_conf_and_an_ambient_one_is_ignored() {
-        let conf = Path::new("/worker/data/registry/conf/0123/registries.conf");
-        let Ok(cmd) = podman_pull_command(
-            "ghcr.io/example/app@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-            Path::new("auth.json"),
-            Some(conf),
-            &Store::Shared,
-        ) else {
-            return;
-        };
-        let env: std::collections::HashMap<_, _> = cmd
-            .get_envs()
-            .map(|(name, value)| (name.to_string_lossy().into_owned(), value))
-            .collect();
-        assert_eq!(
-            env.get("CONTAINERS_REGISTRIES_CONF").copied().flatten(),
-            Some(conf.as_os_str())
-        );
-        let Ok(uncached) = podman_pull_command(
-            "ghcr.io/example/app@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-            Path::new("auth.json"),
-            None,
-            &Store::Shared,
-        ) else {
-            return;
-        };
-        let env: std::collections::HashMap<_, _> = uncached
-            .get_envs()
-            .map(|(name, value)| (name.to_string_lossy().into_owned(), value))
-            .collect();
-        assert_eq!(
-            env.get("CONTAINERS_REGISTRIES_CONF"),
-            Some(&None),
-            "a pull without a cache still clears whatever the worker's environment held"
-        );
     }
 
     #[test]
@@ -1280,7 +1286,7 @@ mod tests {
                 run.display().to_string()
             ]
         );
-        if let Ok(pull) = podman_pull_command("x@sha256:abc", Path::new("a.json"), None, &a) {
+        if let Ok(pull) = podman_pull_command("x@sha256:abc", Path::new("a.json"), &a) {
             let pull = args(&pull);
             assert_eq!(
                 &pull[..exec.len()],
@@ -1295,12 +1301,9 @@ mod tests {
 
     #[test]
     fn pull_command_resolves_podman_before_clearing_path() {
-        if let Ok(cmd) = podman_pull_command(
-            "example@sha256:abc",
-            Path::new("auth.json"),
-            None,
-            &Store::Shared,
-        ) {
+        if let Ok(cmd) =
+            podman_pull_command("example@sha256:abc", Path::new("auth.json"), &Store::Shared)
+        {
             assert!(std::path::Path::new(cmd.get_program()).is_absolute());
         }
     }

@@ -1,3 +1,28 @@
+//! The messages of a worker's session and the two ends that exchange them.
+//!
+//! A session is one or two TLS connections of one worker. A frame is a big-endian `u32` length and a postcard message;
+//! the length is checked against [`MAX_CONTROL_MESSAGE_BYTES`] before anything is allocated. Messages are enums that only
+//! grow at the end, and a message is sent only on a session that negotiated the protocol version that added it. A postcard
+//! struct decodes exactly the fields its reader knows, so a message never gains a field: it gets a new variant.
+//!
+//! **Opening.** The worker sends its [`Hello`] with its identifier and is answered with the negotiated version or a
+//! [`Rejection`]. TLS handshake and hello share one absolute [`HANDSHAKE_DEADLINE`], so a peer that drips bytes gains
+//! nothing.
+//!
+//! **Control and bulk.** The first connection is the control connection: beats, offers, acknowledgements, reports. The
+//! second carries logs, specs, artifacts and cache objects, and is attached only while the same certificate has a live
+//! control session. Each has its own TLS state and lock, so no amount of bulk data can delay a beat. Bulk messages are also
+//! accepted on the control connection, for as long as the second one cannot be had; a control message on the bulk
+//! connection ends it. An artifact, a transfer or a handoff stays on the connection it began on. When the bulk connection
+//! is lost, a log goes back to its last acknowledged frame before it goes on.
+//!
+//! **Beats.** The worker pings every [`HEARTBEAT_INTERVAL`] with the attempts it holds. The answer renews their leases and
+//! names those it must stop. Whichever end hears nothing for [`HEARTBEAT_DEADLINE`] gives the session up as
+//! [`Error::Lost`]. A lease outlasts that by design, so work survives a reconnect. A write that blocks as long also ends
+//! the session, and the dispatcher waits at most [`DISPATCH_WRITE_BOUND`] for a peer that does not read.
+//!
+//! **Errors on the wire** are fixed strings. A controller's store or path never reaches a worker.
+
 use std::{
     collections::{HashMap, VecDeque},
     io::{Read, Write},
@@ -12,8 +37,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use rustls::{ClientConnection, ServerConnection, pki_types::ServerName};
-use sentinel_auth::secret::{Digest, Secret};
+use sentinel_auth::secret::Digest;
 use sentinel_cache::remote::{
     Chunk, DIGEST_AT_END, End, Grant, Need, Push, Refusal, Refused, Serving, Upload,
 };
@@ -22,6 +46,7 @@ use sentinel_core::{
     UnixMillis, WorkerId,
 };
 use sentinel_protocol::{
+    bytes::Borrowed,
     cache::Trust,
     limits::{
         MAX_API_BODY_BYTES, MAX_ARTIFACT_BYTES, MAX_ARTIFACT_CHUNK_BYTES, MAX_ARTIFACT_ENTRIES,
@@ -30,7 +55,7 @@ use sentinel_protocol::{
     },
     logs::{Frame, MAX_GAPS, Stream},
     negotiate::{
-        ACTIONS_MIN, CACHE_CANCEL_MIN, CANCEL_PUSH_MIN, CONTEXT_OUTPUTS_MIN, DIGEST_AT_END_MIN,
+        CACHE_CANCEL_MIN, CANCEL_PUSH_MIN, CONTEXT_OUTPUTS_MIN, DIGEST_AT_END_MIN,
         DIGEST_FIRST_MIN, HANDOFF_CREDIT_MIN, Hello, MAX_CANCEL_PUSH, MAX_PREFETCH_IMAGES,
         MAX_PREFETCH_REFERENCE_BYTES, Negotiated, PREFETCH_MIN, PROFILE_MIN, Profile, RUNNER_MIN,
         Rejected,
@@ -39,7 +64,12 @@ use sentinel_protocol::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::{Error, Result, identity::fingerprint_of};
+use crate::{
+    Error, Result,
+    address::{Dialed, Endpoint, Host},
+    identity::fingerprint_of,
+    tls,
+};
 
 pub const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
 pub const HEARTBEAT_DEADLINE: Duration = Duration::from_secs(15);
@@ -65,25 +95,13 @@ const MAX_CACHE_TRANSFERS: usize = 4;
 const UPLOAD_IDLE: Duration = Duration::from_secs(60);
 const TRANSPORT_BEATS: u64 = 12;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub enum Path {
-    #[default]
-    Unknown,
-    Direct,
-    Relay,
-}
-
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TransportStats {
-    pub path: Path,
     pub rtt_ns: Option<u64>,
     pub reconnects: u64,
-    pub helper_version: Option<String>,
     pub bytes_out: u64,
     pub bytes_in: u64,
 }
-
-pub type TransportSource = Arc<dyn Fn() -> TransportStats + Send + Sync>;
 
 /// How busy the host has been since the last call, as `Availability::load_ns` counts it: busy CPU time per 100 ms.
 /// `None` when there is nothing to compare with yet.
@@ -100,8 +118,6 @@ pub enum ClientMessage {
     Hello {
         hello: Hello,
         worker: [u8; 16],
-        name: String,
-        enrollment: Option<String>,
         capacity: Capacity,
     },
     Ping {
@@ -130,6 +146,7 @@ pub enum ClientMessage {
         seq: u64,
         step: u32,
         stream: u8,
+        #[serde(with = "sentinel_protocol::bytes")]
         bytes: Vec<u8>,
     },
     LogEnd {
@@ -154,6 +171,7 @@ pub enum ClientMessage {
     ArtifactData {
         attempt: [u8; 16],
         seq: u32,
+        #[serde(with = "sentinel_protocol::bytes")]
         bytes: Vec<u8>,
     },
     ArtifactEnd {
@@ -199,38 +217,21 @@ pub enum ClientMessage {
         from: String,
         artifact: String,
     },
-    /// Protocol 18, appended last so every earlier variant keeps its index: what a runner-mode sandbox's
-    /// `upload-artifact` sealed, offered to the tenant's own artifact store. It names the lease the sandbox
-    /// serves rather than an attempt, because the artifact is a GitHub job's and the lease is what named it.
-    RunnerArtifactBegin {
-        lease: [u8; 16],
-        name: String,
-        bytes: u64,
-        digest: [u8; 32],
-    },
-    /// One chunk of that artifact's body, in the order the sequence numbers it.
-    RunnerArtifactData {
-        lease: [u8; 16],
-        seq: u32,
-        bytes: Vec<u8>,
-    },
-    /// The body is complete; the controller commits the row and answers this frame.
-    RunnerArtifactEnd {
-        lease: [u8; 16],
-        name: String,
-    },
-    /// Protocol 19, appended last so every earlier variant keeps its index: what this worker's runner-mode
-    /// `actions/cache` tree holds per repository, as its own walk measured it. A repository the report no
-    /// longer names holds nothing here; the controller answers with `ActionsEvict` when the tenant those
-    /// bytes belong to stands at its hard threshold.
-    ActionsCache {
-        repos: Vec<([u8; 16], u64)>,
-    },
     /// Protocol 20, appended last so every earlier variant keeps its index: how many more frames of the attempt's
     /// handoff the worker has room for, beyond `HANDOFF_WINDOW` at the start. Zero ends the stream.
     HandoffCredit {
         attempt: [u8; 16],
         frames: u32,
+    },
+    /// Nothing of the lease's sandbox is left on this worker, or it never started one: the lease is over.
+    RunnerEnded {
+        lease: [u8; 16],
+    },
+    /// Every runner lease this worker holds, sent with each heartbeat by a worker that serves runner mode. A
+    /// lease the controller counts and this does not name is over; one it names and the controller does not
+    /// count is stopped.
+    RunnerHeld {
+        leases: Vec<[u8; 16]>,
     },
 }
 
@@ -267,7 +268,7 @@ impl Serialize for PushRef<'_> {
                 let mut s = serializer.serialize_struct("Push", 3)?;
                 s.serialize_field("attempt", self.0.attempt)?;
                 s.serialize_field("offset", &self.0.offset)?;
-                s.serialize_field("bytes", self.0.bytes)?;
+                s.serialize_field("bytes", &Borrowed(self.0.bytes))?;
                 s.end()
             }
         }
@@ -291,7 +292,7 @@ impl Serialize for LogRef<'_> {
         s.serialize_field("seq", &self.seq)?;
         s.serialize_field("step", &self.step)?;
         s.serialize_field("stream", &self.stream)?;
-        s.serialize_field("bytes", self.bytes)?;
+        s.serialize_field("bytes", &Borrowed(self.bytes))?;
         s.end()
     }
 }
@@ -372,6 +373,7 @@ pub enum ServerMessage {
         attempt: [u8; 16],
         seq: u32,
         last: bool,
+        #[serde(with = "sentinel_protocol::bytes")]
         bytes: Vec<u8>,
     },
     NoSpec {
@@ -442,7 +444,7 @@ pub enum ServerMessage {
         lease: [u8; 16],
         config: sentinel_protocol::secrets::SecretBytes,
     },
-    /// Protocol 13: leases the worker no longer holds — ended, idle, or released by the controller.
+    /// Protocol 13: leases to end. The worker removes each sandbox and answers `RunnerEnded` once it is gone.
     RunnerStop {
         leases: Vec<[u8; 16]>,
     },
@@ -472,28 +474,6 @@ pub enum ServerMessage {
     /// Protocol 16, appended last so every earlier variant keeps its index: `Context3` plus the run's
     /// forced-refresh flag for task-result reuse.
     Context4(WireContext4),
-    /// Protocol 17, appended last so every earlier variant keeps its index: the boundary of the job one
-    /// runner lease took, sent as soon as GitHub names the job. A sandbox that has not received one
-    /// serves no cache or artifact call at all.
-    RunnerScope {
-        lease: [u8; 16],
-        scope: RunnerScopeWire,
-    },
-    /// Protocol 18, appended last so every earlier variant keeps its index: the controller's answer about
-    /// one runner-mode artifact. `code` is an `ArtifactCode`: `Stored` closes the artifact when the row
-    /// committed, and any other code fails it — the sandbox then removes the copy on its own disk, because
-    /// an artifact the tenant holds no row for is not one a later job of the run may restore.
-    RunnerArtifactVerdict {
-        lease: [u8; 16],
-        name: String,
-        code: u8,
-    },
-    /// Protocol 19, appended last so every earlier variant keeps its index: the repositories of a tenant at
-    /// its hard storage threshold whose runner-mode caches must give way. The caches go before artifacts are
-    /// refused, and the worker answers a later `ActionsCache` report with the bytes it now holds.
-    ActionsEvict {
-        repos: Vec<[u8; 16]>,
-    },
     /// Protocol 20, appended last so every earlier variant keeps its index: some of the outputs that belong to the
     /// context sent just before, by producing job and name.
     ContextOutputs {
@@ -509,23 +489,11 @@ pub struct RunnerLeaseWire {
     pub lease: [u8; 16],
     /// The class the lease satisfies, as its label spells it.
     pub class: String,
-    /// How long the offer stands unless the controller renews it.
-    pub lease_until_ms: i64,
+    /// How long the sandbox may run once it has its configuration.
+    pub lifetime_secs: u64,
     /// What the sandbox may take: the class's vCPUs and the memory the class reserves.
     pub cpu_millis: u64,
     pub memory_bytes: u64,
-}
-
-/// The boundary one runner lease's job may read and write (protocol 17): the tenant and repository the
-/// lease was minted for, the trust its provenance allows, and the GitHub run and job the delivery named.
-/// It is the controller's statement about the sandbox, never the client's.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RunnerScopeWire {
-    pub tenant: [u8; 16],
-    pub repo: [u8; 16],
-    pub trust: u8,
-    pub run: u64,
-    pub job: u64,
 }
 
 pub(crate) trait SensitiveFrame {
@@ -1110,12 +1078,10 @@ pub enum Rejection {
     MissingCapabilities(u64),
     InvalidRange,
     NotEnrolled,
-    Enrollment,
     Identity,
     Capacity,
     Unavailable,
-    /// The certificate belongs to a worker that was revoked or uninstalled. Appended last: the variants
-    /// before it keep their wire index.
+    /// The certificate belongs to a worker that was revoked or uninstalled.
     Revoked,
 }
 
@@ -1123,9 +1089,17 @@ impl Rejection {
     /// Whether the same hello can never be admitted: the operator has to act on this worker. Every other refusal
     /// can pass without that, when the controller is upgraded, reconfigured or free again.
     pub fn permanent(&self) -> bool {
+        matches!(self, Self::NotEnrolled | Self::Identity | Self::Revoked)
+    }
+
+    /// Whether only another release of either side, or a changed configuration, admits the same hello.
+    pub fn mismatch(&self) -> bool {
         matches!(
             self,
-            Self::NotEnrolled | Self::Enrollment | Self::Identity | Self::Revoked
+            Self::UnsupportedVersion { .. }
+                | Self::MissingCapabilities(_)
+                | Self::InvalidRange
+                | Self::Capacity
         )
     }
 
@@ -1144,9 +1118,6 @@ impl Rejection {
             }
             Self::InvalidRange => "the hello carried an invalid protocol range",
             Self::NotEnrolled => "this worker is not enrolled with the controller",
-            Self::Enrollment => {
-                "the enrollment secret was not accepted (unknown, spent, expired or withdrawn)"
-            }
             Self::Identity => {
                 "this identity conflicts with one the controller already holds for another worker"
             }
@@ -1185,29 +1156,14 @@ pub struct Admitted {
 }
 
 pub trait Admission: Send + Sync {
+    /// Judges the hello of a worker whose certificate the handshake accepted.
     fn admit(
         &self,
         fingerprint: &Digest,
         worker: WorkerId,
-        name: &str,
         hello: &Hello,
-        enrollment: Option<&Secret>,
         capacity: Capacity,
     ) -> std::result::Result<Admitted, Rejection>;
-
-    #[allow(clippy::too_many_arguments)]
-    fn admit_from(
-        &self,
-        _source: Option<std::net::IpAddr>,
-        fingerprint: &Digest,
-        worker: WorkerId,
-        name: &str,
-        hello: &Hello,
-        enrollment: Option<&Secret>,
-        capacity: Capacity,
-    ) -> std::result::Result<Admitted, Rejection> {
-        self.admit(fingerprint, worker, name, hello, enrollment, capacity)
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1255,6 +1211,10 @@ pub trait SessionHandler: Send + Sync {
     fn abandoned(&self, worker: WorkerId, attempt: AttemptId, fence: Fence);
     /// The worker's answer to a runner lease: it can host the runner, or it cannot.
     fn runner_acked(&self, _worker: WorkerId, _lease: RunnerLeaseId, _accepted: bool) {}
+    /// Nothing of the lease is left on the worker.
+    fn runner_ended(&self, _worker: WorkerId, _lease: RunnerLeaseId) {}
+    /// Every runner lease the worker holds.
+    fn runner_held(&self, _worker: WorkerId, _leases: &[RunnerLeaseId]) {}
     fn artifact_begin(&self, _worker: WorkerId, _attempt: AttemptId, _name: &str) -> ArtifactReply {
         ArtifactReply::Verdict(ArtifactCode::Stale)
     }
@@ -1314,41 +1274,6 @@ pub trait SessionHandler: Send + Sync {
     ) -> ArtifactCode {
         ArtifactCode::Stale
     }
-    /// A runner-mode sandbox offers one sealed artifact: its name, the body's length and the digest the
-    /// worker computed over it. The controller answers once, with the grant or the reason it refuses.
-    fn runner_artifact_begin(
-        &self,
-        _worker: WorkerId,
-        _lease: RunnerLeaseId,
-        _name: &str,
-        _bytes: u64,
-        _digest: [u8; 32],
-    ) -> ArtifactReply {
-        ArtifactReply::Verdict(ArtifactCode::Stale)
-    }
-    /// One chunk of that body; `Some` fails the artifact, `None` accepts the chunk.
-    fn runner_artifact_data(
-        &self,
-        _worker: WorkerId,
-        _lease: RunnerLeaseId,
-        _seq: u32,
-        _bytes: &[u8],
-    ) -> Option<ArtifactCode> {
-        Some(ArtifactCode::Stale)
-    }
-    fn runner_artifact_end(
-        &self,
-        _worker: WorkerId,
-        _lease: RunnerLeaseId,
-        _name: &str,
-    ) -> ArtifactCode {
-        ArtifactCode::Stale
-    }
-    /// What one worker's runner-mode cache tree holds, per repository. The answer is the repositories whose
-    /// entries must give way now, because their tenant stands at its hard threshold.
-    fn actions_cache_reported(&self, _worker: WorkerId, _repos: &[(RepoId, u64)]) -> Vec<RepoId> {
-        Vec::new()
-    }
     fn profiled(&self, _worker: WorkerId, _profile: &Profile, _capacity: Capacity) -> Result<()> {
         Ok(())
     }
@@ -1401,7 +1326,6 @@ struct Shared {
     sock: TcpStream,
     out: AtomicU64,
     in_: AtomicU64,
-    closing: std::sync::atomic::AtomicBool,
 }
 
 impl Shared {
@@ -1507,10 +1431,6 @@ impl Sender {
     }
 
     fn write_frame(&self, frame: &[u8], bound: Option<Duration>) -> Result<()> {
-        if self.0.closing.load(Ordering::Acquire) {
-            // A failed write here would reset the socket before the peer reads the close alert, so the frame is dropped.
-            return Ok(());
-        }
         let mut encrypted = match bound {
             None => self.0.writer.lock().unwrap_or_else(|p| p.into_inner()),
             Some(_) => self.0.try_writer().ok_or(Error::Internal(BUSY))?,
@@ -1568,33 +1488,10 @@ impl Sender {
         let _ = self.0.sock.shutdown(Shutdown::Both);
     }
 
-    pub fn close_notify(&self) {
-        self.0.closing.store(true, Ordering::Release);
-        let deadline = Instant::now() + CLOSE_WRITE_TIMEOUT;
-        let writer = loop {
-            match self.0.try_writer() {
-                None if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(1)),
-                writer => break writer,
-            }
-        };
-        if let Some(mut encrypted) = writer {
-            let _ = self.0.sock.set_write_timeout(Some(CLOSE_WRITE_TIMEOUT));
-            {
-                let mut conn = self.0.conn.lock().unwrap_or_else(|p| p.into_inner());
-                conn.send_close_notify();
-                let _ = take_records(&mut conn, &mut encrypted);
-            }
-            let _ = self.0.flush(&mut encrypted);
-        }
-        let _ = self.0.sock.shutdown(Shutdown::Write);
-    }
-
     pub fn peer_addr(&self) -> std::io::Result<std::net::SocketAddr> {
         self.0.sock.peer_addr()
     }
 }
-
-const CLOSE_WRITE_TIMEOUT: Duration = Duration::from_millis(50);
 
 pub struct Receiver {
     shared: Arc<Shared>,
@@ -1635,7 +1532,7 @@ impl Receiver {
             match conn.reader().read(&mut self.plain[start..]) {
                 Ok(0) => {
                     self.plain.truncate(start);
-                    return Err(Error::Closed);
+                    return Err(Error::Lost);
                 }
                 Ok(n) => {
                     self.plain.truncate(start + n);
@@ -1732,8 +1629,7 @@ impl Receiver {
                 Err(e) => return Err(e.into()),
             };
             if stalled {
-                conn.process_new_packets()
-                    .map_err(|e| Error::Tls(e.to_string()))?;
+                conn.process_new_packets().map_err(|e| tls::failure(&e))?;
                 let before = self.plain.len();
                 move_plaintext(&mut conn, &mut self.plain)?;
                 if self.plain.len() == before && conn.read_tls(&mut slice).is_err() {
@@ -1741,8 +1637,7 @@ impl Receiver {
                 }
             }
         }
-        conn.process_new_packets()
-            .map_err(|e| Error::Tls(e.to_string()))?;
+        conn.process_new_packets().map_err(|e| tls::failure(&e))?;
         // What reading made the connection owe the peer (a key update's answer) leaves now, or with the write in
         // progress or the next one: waiting for the writer here would stop the reads the peer's own write waits for.
         if conn.wants_write()
@@ -1753,6 +1648,23 @@ impl Receiver {
             self.shared.flush(&mut encrypted)?;
         }
         Ok(true)
+    }
+
+    /// One message by `until`, however slowly its bytes arrive.
+    fn recv_until<M: for<'de> Deserialize<'de> + SensitiveFrame>(
+        &mut self,
+        until: Instant,
+    ) -> Result<M> {
+        self.timeout = None;
+        loop {
+            if let Some(message) = self.recv_ready()? {
+                return Ok(message);
+            }
+            let read = Until(&self.sock, until).read(&mut self.tls[..]);
+            if !self.decrypt(read)? {
+                return Err(Error::Lost);
+            }
+        }
     }
 
     pub(crate) fn recv<M: for<'de> Deserialize<'de> + SensitiveFrame>(
@@ -1821,7 +1733,6 @@ fn split(conn: rustls::Connection, sock: TcpStream) -> Result<(Sender, Receiver)
         sock,
         out: AtomicU64::new(0),
         in_: AtomicU64::new(0),
-        closing: std::sync::atomic::AtomicBool::new(false),
     });
     Ok((
         Sender(Arc::clone(&shared)),
@@ -2492,131 +2403,72 @@ pub enum Accepted {
 
 pub const HANDSHAKE_DEADLINE: Duration = Duration::from_secs(10);
 
-fn handshake(
-    conn: &mut rustls::Connection,
-    socket: &TcpStream,
-    deadline: Duration,
-    arrival: Option<&Arrival>,
-) -> Result<()> {
-    let started = Instant::now();
-    let mut sock = socket;
-    while conn.is_handshaking() {
-        if arrival.is_some_and(Arrival::handed) {
-            return Err(Error::Closed);
+/// A socket whose reads end at one instant, however many of them the peer makes necessary.
+struct Until<'a>(&'a TcpStream, Instant);
+
+impl Read for Until<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let left = self.1.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(std::io::ErrorKind::TimedOut.into());
         }
-        if started.elapsed() >= deadline {
-            return Err(Error::Lost);
-        }
-        match conn.complete_io(&mut sock) {
-            Ok(_) => {}
-            Err(e)
-                if arrival.is_some()
-                    && matches!(
-                        e.kind(),
-                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                    ) => {}
-            Err(e) => return Err(e.into()),
-        }
+        self.0.set_read_timeout(Some(left))?;
+        let mut socket = self.0;
+        socket.read(buf)
     }
-    Ok(())
 }
 
-pub const ARRIVAL_POLL: Duration = Duration::from_millis(20);
-
-#[derive(Debug, Default)]
-pub struct Arrival(std::sync::atomic::AtomicU8);
-
-impl Arrival {
-    const WAITING: u8 = 0;
-    const HANDED: u8 = 1;
-    const ADMITTING: u8 = 2;
-    const ANSWERED: u8 = 3;
-    const UNANSWERED: u8 = 4;
-    const LEFT: u8 = 5;
-
-    pub fn hand_off(&self) -> bool {
-        self.0
-            .compare_exchange(
-                Self::WAITING,
-                Self::HANDED,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .is_ok()
+impl Write for Until<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let mut socket = self.0;
+        socket.write(buf)
     }
-
-    pub fn admitting(&self) -> bool {
-        self.0.load(Ordering::Acquire) == Self::ADMITTING
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
     }
+}
 
-    pub fn answered(&self) -> Option<bool> {
-        match self.0.load(Ordering::Acquire) {
-            Self::ANSWERED => Some(true),
-            Self::UNANSWERED => Some(false),
-            _ => None,
-        }
-    }
-
-    pub fn leave(&self) {
-        let _ = self
-            .0
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |state| match state {
-                Self::WAITING | Self::ADMITTING => Some(Self::LEFT),
-                Self::HANDED => Some(Self::ANSWERED),
-                _ => None,
-            });
-    }
-
-    fn handed(&self) -> bool {
-        self.0.load(Ordering::Acquire) == Self::HANDED
-    }
-
-    fn admit(&self) -> bool {
-        self.0
-            .compare_exchange(
-                Self::WAITING,
-                Self::ADMITTING,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .is_ok()
-    }
-
-    fn close(&self, tx: &Sender, socket: &TcpStream, within: Duration) {
-        tx.close_notify();
-        let started = Instant::now();
-        let _ = socket.set_read_timeout(Some(ARRIVAL_POLL));
-        let mut sink = [0u8; 2048];
-        let answered = loop {
-            match (&*socket).read(&mut sink) {
-                Ok(0) => break true,
-                Ok(_) => {}
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        std::io::ErrorKind::WouldBlock
-                            | std::io::ErrorKind::TimedOut
-                            | std::io::ErrorKind::Interrupted
-                    ) => {}
-                Err(_) => break true,
-            }
-            if started.elapsed() >= within {
-                break false;
-            }
-        };
-        self.0.store(
-            if answered {
-                Self::ANSWERED
-            } else {
-                Self::UNANSWERED
+fn handshake(conn: &mut rustls::Connection, socket: &TcpStream, until: Instant) -> Result<()> {
+    use std::io::ErrorKind;
+    match conn.complete_io(&mut Until(socket, until)) {
+        Ok(_) => Ok(()),
+        Err(error) => Err(
+            match error
+                .get_ref()
+                .and_then(|e| e.downcast_ref::<rustls::Error>())
+            {
+                Some(error) => tls::failure(error),
+                None => match error.kind() {
+                    ErrorKind::UnexpectedEof
+                    | ErrorKind::ConnectionReset
+                    | ErrorKind::ConnectionAborted
+                    | ErrorKind::BrokenPipe => Error::NoAnswer,
+                    ErrorKind::WouldBlock | ErrorKind::TimedOut => Error::Lost,
+                    _ => error.into(),
+                },
             },
-            Ordering::Release,
-        );
+        ),
     }
 }
 
-fn configure(socket: &TcpStream, read: Duration) -> Result<()> {
-    socket.set_read_timeout(Some(read))?;
+/// Lets the peer read the alert that ended its handshake. It has already sent more by then, and closing a socket
+/// with unread bytes resets the connection, which can overtake the alert.
+fn linger(socket: &TcpStream, until: Instant) {
+    const LINGER: Duration = Duration::from_secs(1);
+    const MAX_UNREAD: usize = 64 << 10;
+    let _ = socket.shutdown(Shutdown::Write);
+    let mut reader = Until(socket, until.min(Instant::now() + LINGER));
+    let mut sink = [0u8; 2048];
+    let mut unread = 0;
+    while unread < MAX_UNREAD {
+        match reader.read(&mut sink) {
+            Ok(0) | Err(_) => return,
+            Ok(n) => unread += n,
+        }
+    }
+}
+
+fn configure(socket: &TcpStream) -> Result<()> {
     socket.set_write_timeout(Some(HEARTBEAT_DEADLINE))?;
     socket.set_nodelay(true)?;
     Ok(())
@@ -2624,115 +2476,41 @@ fn configure(socket: &TcpStream, read: Duration) -> Result<()> {
 
 pub fn accept(
     socket: TcpStream,
-    config: Arc<rustls::ServerConfig>,
+    server: &tls::Server,
     admission: &dyn Admission,
 ) -> Result<Accepted> {
-    accept_within(socket, config, admission, HANDSHAKE_DEADLINE)
+    accept_within(socket, server, admission, HANDSHAKE_DEADLINE)
 }
 
+/// Takes one connection to its hello, all of it within `deadline`.
 pub fn accept_within(
     socket: TcpStream,
-    config: Arc<rustls::ServerConfig>,
+    server: &tls::Server,
     admission: &dyn Admission,
     deadline: Duration,
 ) -> Result<Accepted> {
-    accept_watched(socket, config, admission, deadline, None)
-}
-
-pub fn accept_arriving(
-    socket: TcpStream,
-    config: Arc<rustls::ServerConfig>,
-    admission: &dyn Admission,
-    deadline: Duration,
-    arrival: &Arrival,
-    answer_within: Duration,
-) -> Result<Accepted> {
-    accept_watched(
-        socket,
-        config,
-        admission,
-        deadline,
-        Some((arrival, answer_within)),
-    )
-}
-
-fn accept_watched(
-    socket: TcpStream,
-    config: Arc<rustls::ServerConfig>,
-    admission: &dyn Admission,
-    deadline: Duration,
-    arrival: Option<(&Arrival, Duration)>,
-) -> Result<Accepted> {
-    let started = Instant::now();
-    let watched = arrival.map(|(arrival, _)| arrival);
-    configure(
-        &socket,
-        match watched {
-            Some(_) => ARRIVAL_POLL.min(deadline),
-            None => deadline.min(HEARTBEAT_DEADLINE),
-        },
-    )?;
-    let mut conn = rustls::Connection::Server(
-        ServerConnection::new(config).map_err(|e| Error::Tls(e.to_string()))?,
-    );
-    let handshaken = handshake(&mut conn, &socket, deadline, watched);
-    if let (Err(Error::Closed), Some((arrival, within))) = (&handshaken, arrival) {
-        let (tx, rx) = split(conn, socket)?;
-        arrival.close(&tx, &rx.sock, within);
-        return Err(Error::Closed);
+    let until = Instant::now() + deadline;
+    configure(&socket)?;
+    let mut conn = rustls::Connection::Server(server.greet(&socket, until)?);
+    if let Err(error) = handshake(&mut conn, &socket, until) {
+        linger(&socket, until);
+        return Err(error);
     }
-    handshaken?;
     let fingerprint = conn
         .peer_certificates()
         .and_then(|certs| certs.first())
         .map(fingerprint_of)
         .ok_or(Error::Protocol("no client certificate"))?;
-    let source = socket.peer_addr().ok().map(|addr| addr.ip());
     let (tx, mut rx) = split(conn, socket)?;
-    let first = loop {
-        let remaining = deadline.saturating_sub(started.elapsed());
-        if remaining.is_zero() {
-            return Err(Error::Lost);
-        }
-        let Some((arrival, within)) = arrival else {
-            break rx.recv::<ClientMessage>(remaining)?;
-        };
-        if !arrival.handed()
-            && let Some(message) = rx.recv_timeout::<ClientMessage>(ARRIVAL_POLL.min(remaining))?
-            && arrival.admit()
-        {
-            break message;
-        }
-        if arrival.handed() {
-            arrival.close(&tx, &rx.sock, within);
-            return Err(Error::Closed);
-        }
-    };
+    let first = rx.recv_until::<ClientMessage>(until)?;
     match first {
         ClientMessage::Hello {
             hello,
             worker,
-            name,
-            enrollment,
             capacity,
         } => {
             let worker = WorkerId::from_bytes(worker).map_err(|_| Error::Protocol("worker id"))?;
-            let secret = match enrollment.as_deref() {
-                Some(text) => Some(
-                    sentinel_auth::token::parse(text)
-                        .ok_or(Error::Protocol("enrollment secret"))?,
-                ),
-                None => None,
-            };
-            match admission.admit_from(
-                source,
-                &fingerprint,
-                worker,
-                &name,
-                &hello,
-                secret.as_ref(),
-                capacity,
-            ) {
+            match admission.admit(&fingerprint, worker, &hello, capacity) {
                 Ok(admitted) => {
                     tx.send(&ServerMessage::Welcome {
                         worker: *admitted.worker.as_bytes(),
@@ -2859,20 +2637,12 @@ struct OpenArtifacts<'a> {
     handler: &'a dyn SessionHandler,
     worker: WorkerId,
     attempts: HashMap<AttemptId, OpenArtifact>,
-    leases: HashMap<RunnerLeaseId, OpenArtifact>,
 }
 
 impl OpenArtifacts<'_> {
     fn drop_attempt(&self, attempt: AttemptId, open: OpenArtifact) {
         if let Some(grant) = open.grant {
             self.handler.artifact_dropped(self.worker, attempt, grant);
-        }
-    }
-
-    fn drop_lease(&self, lease: RunnerLeaseId, open: OpenArtifact) {
-        if open.grant.is_some() {
-            // An end that names nothing settles the artifact as invalid.
-            self.handler.runner_artifact_end(self.worker, lease, "");
         }
     }
 }
@@ -2882,15 +2652,12 @@ impl Drop for OpenArtifacts<'_> {
         for (attempt, open) in std::mem::take(&mut self.attempts) {
             self.drop_attempt(attempt, open);
         }
-        for (lease, open) in std::mem::take(&mut self.leases) {
-            self.drop_lease(lease, open);
-        }
     }
 }
 
 /// A refused artifact is remembered until its worker begins another; an attempt that never does must not stay for
 /// the life of the connection.
-fn forget_refused<K: Eq + std::hash::Hash>(open: &mut HashMap<K, OpenArtifact>) {
+fn forget_refused(open: &mut HashMap<AttemptId, OpenArtifact>) {
     if open.len() >= MAX_LIST_ITEMS {
         open.retain(|_, artifact| artifact.grant.is_some());
     }
@@ -2904,19 +2671,6 @@ fn send_artifact_verdict(
 ) -> Result<()> {
     sender.send(&ServerMessage::ArtifactVerdict {
         attempt,
-        name,
-        code: code.to_u8(),
-    })
-}
-
-fn send_runner_verdict(
-    sender: &Sender,
-    lease: RunnerLeaseId,
-    name: String,
-    code: ArtifactCode,
-) -> Result<()> {
-    sender.send(&ServerMessage::RunnerArtifactVerdict {
-        lease: *lease.as_bytes(),
         name,
         code: code.to_u8(),
     })
@@ -2938,7 +2692,6 @@ fn serve_connection(
         handler,
         worker,
         attempts: HashMap::new(),
-        leases: HashMap::new(),
     };
     let mut handoffs = Handoffs::new(tx.clone(), protocol);
     let mut uploads: HashMap<AttemptId, (sentinel_cache::remote::Receiving, Instant)> =
@@ -3005,6 +2758,28 @@ fn serve_connection(
                 }
                 let lease = RunnerLeaseId::from_bytes(lease).map_err(|_| Error::Protocol("id"))?;
                 handler.runner_acked(worker, lease, accepted);
+            }
+            ClientMessage::RunnerEnded { lease } => {
+                if !control {
+                    return Err(Error::Protocol("control message on bulk"));
+                }
+                let lease = RunnerLeaseId::from_bytes(lease).map_err(|_| Error::Protocol("id"))?;
+                handler.runner_ended(worker, lease);
+            }
+            ClientMessage::RunnerHeld { leases } => {
+                if !control {
+                    return Err(Error::Protocol("control message on bulk"));
+                }
+                if leases.len() > MAX_LIST_ITEMS {
+                    return Err(Error::Protocol("runner list"));
+                }
+                let leases = leases
+                    .into_iter()
+                    .map(|lease| {
+                        RunnerLeaseId::from_bytes(lease).map_err(|_| Error::Protocol("id"))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                handler.runner_held(worker, &leases);
             }
             ClientMessage::Decline { attempt, fence } => {
                 if !control {
@@ -3292,96 +3067,6 @@ fn serve_connection(
                     }
                     // Only the batch that closes an offer is answered; earlier ones are acknowledged by silence.
                     ArtifactOfferReply::Held(_) => {}
-                }
-            }
-            ClientMessage::RunnerArtifactBegin {
-                lease,
-                name,
-                bytes,
-                digest,
-            } => {
-                if protocol < sentinel_protocol::negotiate::RUNNER_ARTIFACTS_MIN.0 {
-                    return Err(Error::Protocol("runner artifact needs protocol 18"));
-                }
-                if name.is_empty() || name.len() > MAX_ARTIFACT_NAME_BYTES {
-                    return Err(Error::Protocol("artifact name"));
-                }
-                if bytes > MAX_ARTIFACT_BYTES {
-                    return Err(Error::Protocol("artifact size"));
-                }
-                let id = RunnerLeaseId::from_bytes(lease).map_err(|_| Error::Protocol("id"))?;
-                if let Some(open) = artifacts.leases.remove(&id) {
-                    artifacts.drop_lease(id, open);
-                }
-                let answer = match handler.runner_artifact_begin(worker, id, &name, bytes, digest) {
-                    ArtifactReply::Grant(grant) => {
-                        forget_refused(&mut artifacts.leases);
-                        artifacts.leases.insert(
-                            id,
-                            OpenArtifact {
-                                name: name.clone(),
-                                grant: Some(grant),
-                            },
-                        );
-                        ArtifactCode::Stored
-                    }
-                    ArtifactReply::Verdict(code) => code,
-                };
-                send_runner_verdict(tx, id, name, answer)?;
-            }
-            ClientMessage::RunnerArtifactData { lease, seq, bytes } => {
-                if protocol < sentinel_protocol::negotiate::RUNNER_ARTIFACTS_MIN.0 {
-                    return Err(Error::Protocol("runner artifact needs protocol 18"));
-                }
-                if bytes.len() > MAX_ARTIFACT_CHUNK_BYTES {
-                    return Err(Error::Protocol("artifact chunk"));
-                }
-                let id = RunnerLeaseId::from_bytes(lease).map_err(|_| Error::Protocol("id"))?;
-                if let Some(open) = artifacts.leases.get_mut(&id)
-                    && open.grant.is_some()
-                    && let Some(code) = handler.runner_artifact_data(worker, id, seq, &bytes)
-                {
-                    open.grant = None;
-                    send_runner_verdict(tx, id, open.name.clone(), code)?;
-                }
-            }
-            ClientMessage::RunnerArtifactEnd { lease, name } => {
-                if protocol < sentinel_protocol::negotiate::RUNNER_ARTIFACTS_MIN.0 {
-                    return Err(Error::Protocol("runner artifact needs protocol 18"));
-                }
-                let id = RunnerLeaseId::from_bytes(lease).map_err(|_| Error::Protocol("id"))?;
-                match artifacts.leases.remove(&id) {
-                    Some(open) => {
-                        // An end naming another artifact, or none, is how a worker gives up a body it could not read.
-                        if open.grant.is_some() {
-                            let code = handler.runner_artifact_end(worker, id, &name);
-                            send_runner_verdict(tx, id, open.name, code)?;
-                        }
-                    }
-                    None if name.is_empty() => {}
-                    None => send_runner_verdict(tx, id, name, ArtifactCode::Stale)?,
-                }
-            }
-            ClientMessage::ActionsCache { repos } => {
-                if !control {
-                    return Err(Error::Protocol("control message on bulk"));
-                }
-                if protocol < sentinel_protocol::negotiate::ACTIONS_ACCOUNTING_MIN.0 {
-                    return Err(Error::Protocol("actions accounting needs protocol 19"));
-                }
-                if repos.len() > sentinel_protocol::negotiate::MAX_ACTIONS_REPOS {
-                    return Err(Error::Protocol("actions report"));
-                }
-                let mut parsed = Vec::with_capacity(repos.len());
-                for (repo, bytes) in &repos {
-                    let repo = RepoId::from_bytes(*repo).map_err(|_| Error::Protocol("id"))?;
-                    parsed.push((repo, *bytes));
-                }
-                let evict = handler.actions_cache_reported(worker, &parsed);
-                if !evict.is_empty() {
-                    tx.send(&ServerMessage::ActionsEvict {
-                        repos: evict.iter().map(|repo| *repo.as_bytes()).collect(),
-                    })?;
                 }
             }
             ClientMessage::Profile(profile) => {
@@ -3958,20 +3643,6 @@ pub fn prefetch(sender: &Sender, images: &[String]) -> Result<()> {
     )
 }
 
-/// Ask a worker that is not the one reporting to give up the runner-mode caches of a tenant at its hard
-/// threshold; it answers with an `ActionsCache` report once something was removed.
-pub fn actions_evict(sender: &Sender, repos: &[RepoId]) -> Result<()> {
-    if repos.is_empty() || repos.len() > sentinel_protocol::negotiate::MAX_ACTIONS_REPOS {
-        return Err(Error::Protocol("actions evict"));
-    }
-    sender.send_bounded(
-        &ServerMessage::ActionsEvict {
-            repos: repos.iter().map(|repo| *repo.as_bytes()).collect(),
-        },
-        DISPATCH_WRITE_BOUND,
-    )
-}
-
 pub fn cancel(sender: &Sender, attempts: &[AttemptId]) -> Result<()> {
     if attempts.is_empty() || attempts.len() > MAX_CANCEL_PUSH {
         return Err(Error::Protocol("cancel push"));
@@ -3992,10 +3663,10 @@ pub struct Link {
     interval: Duration,
     seq: u64,
     addr: SocketAddr,
-    client: Arc<rustls::ClientConfig>,
+    host: Host,
+    client: tls::Client,
     remote: Arc<LinkRemote>,
     transport: Option<TransportStats>,
-    transport_source: Option<TransportSource>,
     load_source: Option<LoadSource>,
     beats: u64,
     ping_sent: Instant,
@@ -4014,33 +3685,43 @@ impl std::fmt::Debug for Link {
     }
 }
 
+/// A TLS connection to the controller, both certificates sent; whether the controller accepts this end's shows
+/// in the first read.
+fn dial_tls(socket: &TcpStream, host: &Host, client: &tls::Client) -> Result<rustls::Connection> {
+    configure(socket)?;
+    let mut conn = client.connection(host)?;
+    handshake(&mut conn, socket, Instant::now() + HEARTBEAT_DEADLINE)?;
+    Ok(conn)
+}
+
+/// Checks from a machine that is not enrolled that `controller` can be reached and is the pinned one. Showing the
+/// pinned certificate is the proof; the refusal of this end's certificate that follows is expected.
+pub fn probe(controller: &Endpoint, client: &tls::Client) -> Result<Duration> {
+    let started = Instant::now();
+    let socket = controller.dial(&Dialed::default())?;
+    dial_tls(&socket, &controller.host, &client.pick(0))?;
+    Ok(started.elapsed())
+}
+
 pub fn connect(
-    addr: SocketAddr,
-    config: Arc<rustls::ClientConfig>,
+    controller: &Endpoint,
+    dialed: &Dialed,
+    client: &tls::Client,
     worker: WorkerId,
-    name: &str,
     hello: Hello,
-    enrollment: Option<&Secret>,
     capacity: Capacity,
 ) -> Result<Link> {
-    let socket = TcpStream::connect_timeout(&addr, HEARTBEAT_DEADLINE)?;
-    configure(&socket, HEARTBEAT_DEADLINE)?;
-    let server_name = ServerName::try_from("sentinel").expect("static name");
-    let mut conn = rustls::Connection::Client(
-        ClientConnection::new(Arc::clone(&config), server_name)
-            .map_err(|e| Error::Tls(e.to_string()))?,
-    );
-    handshake(&mut conn, &socket, HEARTBEAT_DEADLINE, None)?;
+    let socket = controller.dial(dialed)?;
+    let addr = socket.peer_addr()?;
+    let conn = dial_tls(&socket, &controller.host, client)?;
     let (tx, mut rx) = split(conn, socket)?;
-    let enrollment = enrollment.map(sentinel_auth::token::format);
     let range = hello.protocol_min.0..=hello.protocol_max.0;
-    tx.send(&ClientMessage::Hello {
+    // A controller that refuses the certificate may be gone before this is written; what it said is still read.
+    let _ = tx.send(&ClientMessage::Hello {
         hello,
         worker: *worker.as_bytes(),
-        name: name.to_owned(),
-        enrollment,
         capacity,
-    })?;
+    });
     match rx.recv::<ServerMessage>(HEARTBEAT_DEADLINE)? {
         ServerMessage::Welcome { negotiated, .. } if !range.contains(&negotiated.protocol.0) => {
             Err(Error::Protocol(
@@ -4059,7 +3740,8 @@ pub fn connect(
             interval: clamp_heartbeat(heartbeat_interval_ms),
             seq: 0,
             addr,
-            client: config,
+            host: controller.host.clone(),
+            client: client.clone(),
             remote: Arc::new(LinkRemote {
                 control: tx,
                 bulk: Mutex::new(BulkSlot::default()),
@@ -4070,7 +3752,6 @@ pub fn connect(
                 protocol: negotiated.protocol.0,
             }),
             transport: None,
-            transport_source: None,
             load_source: None,
             beats: 0,
             ping_sent: Instant::now(),
@@ -4097,8 +3778,6 @@ pub fn connect(
         | ServerMessage::ArtifactGrant { .. }
         | ServerMessage::ArtifactVerdict { .. }
         | ServerMessage::ArtifactHeld { .. }
-        | ServerMessage::RunnerArtifactVerdict { .. }
-        | ServerMessage::ActionsEvict { .. }
         | ServerMessage::CacheGrant(_)
         | ServerMessage::CacheChunk(_)
         | ServerMessage::CacheEnd(_)
@@ -4109,8 +3788,7 @@ pub fn connect(
         | ServerMessage::Handoff { .. }
         | ServerMessage::Cancel { .. }
         | ServerMessage::Context4(_)
-        | ServerMessage::ContextOutputs { .. }
-        | ServerMessage::RunnerScope { .. } => Err(Error::Protocol("message before welcome")),
+        | ServerMessage::ContextOutputs { .. } => Err(Error::Protocol("message before welcome")),
     }
 }
 
@@ -4364,73 +4042,9 @@ impl Reporter {
         )
     }
 
-    /// Offer one sealed runner-mode artifact of `lease` to the controller: its name, its body's length and
-    /// the digest the worker computed. The answer arrives as `RunnerArtifactVerdict`.
-    pub fn runner_artifact_begin(
-        &self,
-        lease: [u8; 16],
-        name: &str,
-        bytes: u64,
-        digest: [u8; 32],
-    ) -> Result<()> {
-        if self.protocol < sentinel_protocol::negotiate::RUNNER_ARTIFACTS_MIN.0 {
-            return Err(Error::Protocol("runner artifact needs protocol 18"));
-        }
-        if name.is_empty() || name.len() > MAX_ARTIFACT_NAME_BYTES {
-            return Err(Error::Protocol("artifact name"));
-        }
-        if bytes > MAX_ARTIFACT_BYTES {
-            return Err(Error::Protocol("artifact size"));
-        }
-        self.bulk_class(&ClientMessage::RunnerArtifactBegin {
-            lease,
-            name: name.to_owned(),
-            bytes,
-            digest,
-        })
-    }
-
-    /// One chunk of that body, in ascending `seq` order.
-    pub fn runner_artifact_data(&self, lease: [u8; 16], seq: u32, bytes: &[u8]) -> Result<()> {
-        if self.protocol < sentinel_protocol::negotiate::RUNNER_ARTIFACTS_MIN.0 {
-            return Err(Error::Protocol("runner artifact needs protocol 18"));
-        }
-        if bytes.len() > MAX_ARTIFACT_CHUNK_BYTES {
-            return Err(Error::Protocol("artifact chunk"));
-        }
-        self.bulk_class(&ClientMessage::RunnerArtifactData {
-            lease,
-            seq,
-            bytes: bytes.to_vec(),
-        })
-    }
-
-    /// Report what this worker's `actions/cache` tree holds per repository, in one frame. The controller
-    /// answers with `ActionsEvict` only when a tenant must give its caches up.
-    pub fn actions_cache(&self, repos: &[(RepoId, u64)]) -> Result<()> {
-        if self.protocol < sentinel_protocol::negotiate::ACTIONS_ACCOUNTING_MIN.0 {
-            return Err(Error::Protocol("actions accounting needs protocol 19"));
-        }
-        if repos.len() > sentinel_protocol::negotiate::MAX_ACTIONS_REPOS {
-            return Err(Error::Protocol("actions report"));
-        }
-        self.control.send(&ClientMessage::ActionsCache {
-            repos: repos
-                .iter()
-                .map(|(repo, bytes)| (*repo.as_bytes(), *bytes))
-                .collect(),
-        })
-    }
-
-    /// The body is complete; the controller commits the row and answers with the verdict that closes it.
-    pub fn runner_artifact_end(&self, lease: [u8; 16], name: &str) -> Result<()> {
-        if self.protocol < sentinel_protocol::negotiate::RUNNER_ARTIFACTS_MIN.0 {
-            return Err(Error::Protocol("runner artifact needs protocol 18"));
-        }
-        self.bulk_class(&ClientMessage::RunnerArtifactEnd {
-            lease,
-            name: name.to_owned(),
-        })
+    /// Nothing of the lease is left here.
+    pub fn runner_ended(&self, lease: [u8; 16]) -> Result<()> {
+        self.control.send(&ClientMessage::RunnerEnded { lease })
     }
 
     pub fn artifact_absent(&self, attempt: AttemptId, name: &str, reason: u8) -> Result<()> {
@@ -4493,14 +4107,11 @@ pub trait Executor: Send + Sync {
     /// The configuration of a lease this worker accepted. It is a credential: it is used to start the
     /// runner and wiped afterwards, and it is never written to a log, a workspace or an environment.
     fn runner_config(&self, _lease: [u8; 16], _config: Vec<u8>) {}
-    /// The boundary the lease's job may read and write, which the controller states once GitHub names
-    /// the job. A sandbox that never receives one serves no cache or artifact call.
-    fn runner_scoped(&self, _lease: [u8; 16], _scope: RunnerScopeWire) {}
-    /// Leases the controller no longer counts as held: the runner stops and its sandbox goes.
+    /// A lease the controller ends: the runner stops, its sandbox goes, and `Reporter::runner_ended` says so.
     fn runner_stopped(&self, _lease: [u8; 16]) {}
-    /// The leases this worker holds, for a controller that has to stop them after a lost session.
-    fn runner_held(&self) -> Vec<[u8; 16]> {
-        Vec::new()
+    /// Every runner lease this worker holds, or nothing when it serves no runner mode.
+    fn runner_held(&self) -> Option<Vec<[u8; 16]>> {
+        None
     }
     fn no_spec(&self, attempt: AttemptId);
     fn bulk_detached(&self) {}
@@ -4510,11 +4121,6 @@ pub trait Executor: Send + Sync {
     fn artifact_granted(&self, _attempt: AttemptId, _name: &str) {}
     fn artifact_verdict(&self, _attempt: AttemptId, _name: &str, _code: ArtifactCode) {}
     fn artifact_held(&self, _attempt: AttemptId, _name: &str, _held: &[u32]) {}
-    /// A runner-mode artifact's frame, answered by the controller: `Stored` grants the begin and closes a
-    /// committed artifact; any other code fails it.
-    fn runner_artifact_answered(&self, _lease: [u8; 16], _name: &str, _code: ArtifactCode) {}
-    /// The controller asks this worker to give up its runner-mode caches for these repositories.
-    fn actions_cache_evict(&self, _repos: &[[u8; 16]]) {}
     fn availability(&self) -> Option<(u64, sentinel_protocol::negotiate::Availability)> {
         None
     }
@@ -4605,10 +4211,6 @@ impl Link {
         self.tx.send(&ClientMessage::Transport(stats.clone()))
     }
 
-    pub fn set_transport_source(&mut self, source: TransportSource) {
-        self.transport_source = Some(source);
-    }
-
     pub fn set_load_source(&mut self, source: LoadSource) {
         self.load_source = Some(source);
     }
@@ -4624,7 +4226,8 @@ impl Link {
     pub fn bulk_dialer(&self) -> Option<BulkDialer> {
         (self.negotiated.protocol.0 >= PROFILE_MIN.0).then(|| BulkDialer {
             addr: self.addr,
-            client: Arc::clone(&self.client),
+            host: self.host.clone(),
+            client: self.client.clone(),
             worker: self.worker,
             remote: Arc::clone(&self.remote),
         })
@@ -4643,7 +4246,12 @@ impl Link {
         self.tx.send(&ClientMessage::Ping {
             seq: self.seq,
             held,
-        })
+        })?;
+        // From the thread that answers the offers, so a list never misses a lease it has already accepted.
+        match executor.runner_held() {
+            Some(leases) => self.tx.send(&ClientMessage::RunnerHeld { leases }),
+            None => Ok(()),
+        }
     }
 
     fn beat_recorded(&mut self, rtt: Duration) -> Result<()> {
@@ -4657,11 +4265,6 @@ impl Link {
         stats.bytes_out = out + bulk_out;
         stats.bytes_in = bytes_in + bulk_in;
         if self.beats.is_multiple_of(TRANSPORT_BEATS) {
-            if let Some(source) = &self.transport_source {
-                let fresh = source();
-                stats.path = fresh.path;
-                stats.helper_version = fresh.helper_version;
-            }
             self.tx.send(&ClientMessage::Transport(stats.clone()))?;
         }
         Ok(())
@@ -4794,20 +4397,6 @@ impl Link {
                     RunnerLeaseId::from_bytes(*lease).map_err(|_| Error::Protocol("id"))?;
                     executor.runner_stopped(*lease);
                 }
-                Ok(false)
-            }
-            ServerMessage::RunnerScope { lease, scope } => {
-                if self.negotiated.protocol.0 < ACTIONS_MIN.0 {
-                    return Err(Error::Protocol("runner scope needs protocol 17"));
-                }
-                if Trust::from_u8(scope.trust).is_none()
-                    || TenantId::from_bytes(scope.tenant).is_err()
-                    || RepoId::from_bytes(scope.repo).is_err()
-                {
-                    return Err(Error::Protocol("runner scope"));
-                }
-                RunnerLeaseId::from_bytes(lease).map_err(|_| Error::Protocol("id"))?;
-                executor.runner_scoped(lease, scope);
                 Ok(false)
             }
             ServerMessage::Welcome { .. } | ServerMessage::Reject(_) => {
@@ -5121,18 +4710,6 @@ fn handle_bulk_message(
             }
             executor.artifact_held(attempt, &name, &held);
         }
-        ServerMessage::ActionsEvict { repos } => {
-            if repos.len() > sentinel_protocol::negotiate::MAX_ACTIONS_REPOS {
-                return Err(Error::Protocol("actions evict"));
-            }
-            executor.actions_cache_evict(&repos);
-        }
-        ServerMessage::RunnerArtifactVerdict { lease, name, code } => {
-            if name.is_empty() || name.len() > MAX_ARTIFACT_NAME_BYTES {
-                return Err(Error::Protocol("artifact name"));
-            }
-            executor.runner_artifact_answered(lease, &name, ArtifactCode::from_u8(code));
-        }
         ServerMessage::NoSpec { attempt } => {
             let attempt = AttemptId::from_bytes(attempt).map_err(|_| Error::Protocol("id"))?;
             state.specs.remove(&attempt);
@@ -5174,7 +4751,6 @@ fn handle_bulk_message(
         | ServerMessage::RunnerStop { .. }
         | ServerMessage::Offer(_)
         | ServerMessage::Prefetch { .. }
-        | ServerMessage::RunnerScope { .. }
         | ServerMessage::Cancel { .. } => return Err(Error::Protocol("control message on bulk")),
     }
     Ok(())
@@ -5185,7 +4761,8 @@ const BULK_POLL: Duration = Duration::from_millis(500);
 #[derive(Clone)]
 pub struct BulkDialer {
     addr: SocketAddr,
-    client: Arc<rustls::ClientConfig>,
+    host: Host,
+    client: tls::Client,
     worker: WorkerId,
     remote: Arc<LinkRemote>,
 }
@@ -5193,13 +4770,7 @@ pub struct BulkDialer {
 impl BulkDialer {
     pub fn open(&self) -> Result<BulkLink> {
         let socket = TcpStream::connect_timeout(&self.addr, HEARTBEAT_DEADLINE)?;
-        configure(&socket, HEARTBEAT_DEADLINE)?;
-        let server_name = ServerName::try_from("sentinel").expect("static name");
-        let mut conn = rustls::Connection::Client(
-            ClientConnection::new(Arc::clone(&self.client), server_name)
-                .map_err(|e| Error::Tls(e.to_string()))?,
-        );
-        handshake(&mut conn, &socket, HEARTBEAT_DEADLINE, None)?;
+        let conn = dial_tls(&socket, &self.host, &self.client)?;
         let (tx, rx) = split(conn, socket)?;
         tx.send(&ClientMessage::BulkHello {
             worker: *self.worker.as_bytes(),
@@ -5402,6 +4973,21 @@ mod tests {
         );
     }
 
+    fn everyone() -> Arc<dyn tls::Roster> {
+        Arc::new(|_: &Digest| Some(tls::Membership::Enrolled))
+    }
+
+    fn here() -> Host {
+        Host::Ip([127, 0, 0, 1].into())
+    }
+
+    fn answer(server: &tls::Server, socket: &TcpStream) -> Result<rustls::Connection> {
+        let until = Instant::now() + HEARTBEAT_DEADLINE;
+        let mut conn = rustls::Connection::Server(server.greet(socket, until)?);
+        handshake(&mut conn, socket, until)?;
+        Ok(conn)
+    }
+
     fn tls_pair() -> (Sender, Receiver) {
         let ((client, _), (_, server)) = tls_ends();
         (client, server)
@@ -5411,23 +4997,19 @@ mod tests {
     fn tls_ends() -> ((Sender, Receiver), (Sender, Receiver)) {
         let server_identity = crate::identity::Identity::generate("controller").unwrap();
         let pin = server_identity.fingerprint();
-        let server = crate::tls::server_config(server_identity).unwrap();
+        let server = crate::tls::server(server_identity, everyone()).unwrap();
         let client =
-            crate::tls::client_config(crate::identity::Identity::generate("worker").unwrap(), pin)
+            crate::tls::client(crate::identity::Identity::generate("worker").unwrap(), pin)
                 .unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let accept = thread::spawn(move || {
             let (socket, _) = listener.accept().unwrap();
-            let mut conn = rustls::Connection::Server(ServerConnection::new(server).unwrap());
-            handshake(&mut conn, &socket, HEARTBEAT_DEADLINE, None).unwrap();
+            let conn = answer(&server, &socket).unwrap();
             split(conn, socket).unwrap()
         });
         let socket = TcpStream::connect(addr).unwrap();
-        let mut conn = rustls::Connection::Client(
-            ClientConnection::new(client, ServerName::try_from("sentinel").unwrap()).unwrap(),
-        );
-        handshake(&mut conn, &socket, HEARTBEAT_DEADLINE, None).unwrap();
+        let conn = dial_tls(&socket, &here(), &client).unwrap();
         (split(conn, socket).unwrap(), accept.join().unwrap())
     }
 
@@ -5555,24 +5137,20 @@ mod tests {
     fn a_send_to_a_peer_that_never_reads_fails_within_the_write_timeout() {
         let server_identity = crate::identity::Identity::generate("controller").unwrap();
         let pin = server_identity.fingerprint();
-        let server = crate::tls::server_config(server_identity).unwrap();
+        let server = crate::tls::server(server_identity, everyone()).unwrap();
         let client =
-            crate::tls::client_config(crate::identity::Identity::generate("worker").unwrap(), pin)
+            crate::tls::client(crate::identity::Identity::generate("worker").unwrap(), pin)
                 .unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let peer = thread::spawn(move || {
             let socket = TcpStream::connect(addr).unwrap();
-            let mut conn = rustls::Connection::Client(
-                ClientConnection::new(client, ServerName::try_from("sentinel").unwrap()).unwrap(),
-            );
-            handshake(&mut conn, &socket, HEARTBEAT_DEADLINE, None).unwrap();
+            let _conn = dial_tls(&socket, &here(), &client).unwrap();
             thread::sleep(Duration::from_secs(10));
             drop(socket);
         });
         let (socket, _) = listener.accept().unwrap();
-        let mut conn = rustls::Connection::Server(ServerConnection::new(server).unwrap());
-        handshake(&mut conn, &socket, HEARTBEAT_DEADLINE, None).unwrap();
+        let conn = answer(&server, &socket).unwrap();
         socket
             .set_write_timeout(Some(Duration::from_millis(200)))
             .unwrap();
@@ -5604,23 +5182,19 @@ mod tests {
     fn sender_to_a_peer_that_never_reads() -> (Sender, thread::JoinHandle<()>) {
         let server_identity = crate::identity::Identity::generate("controller").unwrap();
         let pin = server_identity.fingerprint();
-        let server = crate::tls::server_config(server_identity).unwrap();
+        let server = crate::tls::server(server_identity, everyone()).unwrap();
         let client =
-            crate::tls::client_config(crate::identity::Identity::generate("worker").unwrap(), pin)
+            crate::tls::client(crate::identity::Identity::generate("worker").unwrap(), pin)
                 .unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let peer = thread::spawn(move || {
             let socket = TcpStream::connect(addr).unwrap();
-            let mut conn = rustls::Connection::Client(
-                ClientConnection::new(client, ServerName::try_from("sentinel").unwrap()).unwrap(),
-            );
-            handshake(&mut conn, &socket, HEARTBEAT_DEADLINE, None).unwrap();
+            let _conn = dial_tls(&socket, &here(), &client).unwrap();
             thread::sleep(Duration::from_secs(10));
         });
         let (socket, _) = listener.accept().unwrap();
-        let mut conn = rustls::Connection::Server(ServerConnection::new(server).unwrap());
-        handshake(&mut conn, &socket, HEARTBEAT_DEADLINE, None).unwrap();
+        let conn = answer(&server, &socket).unwrap();
         (split(conn, socket).unwrap().0, peer)
     }
 
@@ -6022,7 +5596,7 @@ mod tests {
         assert!(state.discarded.is_empty() && state.contexts.is_empty());
         assert_eq!(state.secret_bytes, 0);
     }
-    // What a peer may send, and what a session ends over (docs/worker-link.md#sessions). A frame length
+    // What a peer may send, and what a session ends over. A frame length
     // outside the bound, a second hello, a held list past its bound, a pong out of sequence and a push below
     // its protocol or past its bound are protocol violations, so the tests drive the wire themselves: the
     // Hello the worker would send, then what it never would.
@@ -6043,8 +5617,6 @@ mod tests {
         ClientMessage::Hello {
             hello: hello_range(1, MAX),
             worker: *WorkerId::new().as_bytes(),
-            name: "boundary".into(),
-            enrollment: None,
             capacity: Capacity {
                 cpu_millis: 1_000,
                 memory_bytes: 1 << 30,
@@ -6059,12 +5631,9 @@ mod tests {
     }
 
     impl Raw {
-        fn connect(addr: SocketAddr, config: Arc<rustls::ClientConfig>) -> Raw {
+        fn connect(addr: SocketAddr, client: tls::Client) -> Raw {
             let sock = TcpStream::connect(addr).unwrap();
-            let mut conn = rustls::Connection::Client(
-                ClientConnection::new(config, ServerName::try_from("sentinel").unwrap()).unwrap(),
-            );
-            handshake(&mut conn, &sock, HEARTBEAT_DEADLINE, None).unwrap();
+            let conn = dial_tls(&sock, &here(), &client).unwrap();
             Raw { conn, sock }
         }
 
@@ -6120,9 +5689,7 @@ mod tests {
             &self,
             _: &Digest,
             worker: WorkerId,
-            _: &str,
             hello: &Hello,
-            _: Option<&Secret>,
             _: Capacity,
         ) -> std::result::Result<Admitted, Rejection> {
             Ok(Admitted {
@@ -6138,17 +5705,16 @@ mod tests {
     fn controller_side() -> (Raw, Arc<Counted>, thread::JoinHandle<Result<()>>) {
         let identity = crate::identity::Identity::generate("boundary-controller").unwrap();
         let pin = identity.fingerprint();
-        let server = crate::tls::server_config(identity).unwrap();
+        let server = crate::tls::server(identity, everyone()).unwrap();
         let client =
-            crate::tls::client_config(crate::identity::Identity::generate("raw").unwrap(), pin)
-                .unwrap();
+            crate::tls::client(crate::identity::Identity::generate("raw").unwrap(), pin).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let counted = Arc::new(Counted::default());
         let handler = Arc::clone(&counted);
         let served = thread::spawn(move || {
             let (socket, _) = listener.accept()?;
-            match accept(socket, server, &AllAdmitted)? {
+            match accept(socket, &server, &AllAdmitted)? {
                 Accepted::Control(mut session) => session.serve(&*handler),
                 Accepted::Bulk(_) => {
                     Err(Error::Protocol("a bulk hello where a control one belongs"))
@@ -6223,49 +5789,6 @@ mod tests {
         );
     }
 
-    /// Records the boundaries a controller states, and ends the session once it has seen one.
-    struct Scoped {
-        seen: std::sync::Mutex<Vec<([u8; 16], RunnerScopeWire)>>,
-    }
-
-    impl Default for Scoped {
-        fn default() -> Self {
-            Scoped {
-                seen: std::sync::Mutex::new(Vec::new()),
-            }
-        }
-    }
-
-    impl Scoped {
-        fn take(&self) -> Vec<([u8; 16], RunnerScopeWire)> {
-            std::mem::take(&mut *self.seen.lock().unwrap())
-        }
-        fn seen(&self) -> bool {
-            !self.seen.lock().unwrap().is_empty()
-        }
-    }
-
-    impl Executor for Scoped {
-        fn runner_scoped(&self, lease: [u8; 16], scope: RunnerScopeWire) {
-            self.seen.lock().unwrap().push((lease, scope));
-        }
-        fn offered(&self, _: &Offer) -> bool {
-            false
-        }
-        fn stop(&self, _: AttemptId) {}
-        fn cancel(&self, _: AttemptId) {}
-        fn held(&self) -> Vec<AttemptId> {
-            Vec::new()
-        }
-        fn renewed(&self, _: UnixMillis) {}
-        fn attached(&self, _: Reporter) {}
-        fn detached(&self) {}
-        fn spec(&self, _: AttemptId, _: JobContext, _: Vec<u8>) {}
-        fn no_spec(&self, _: AttemptId) {}
-        fn log_acked(&self, _: AttemptId, _: u64) {}
-        fn log_refused(&self, _: AttemptId) {}
-    }
-
     struct Silent;
 
     impl Executor for Silent {
@@ -6294,17 +5817,16 @@ mod tests {
     ) -> (SocketAddr, Digest, thread::JoinHandle<()>) {
         let identity = crate::identity::Identity::generate("pushing").unwrap();
         let pin = identity.fingerprint();
-        let server = crate::tls::server_config(identity).unwrap();
+        let server = crate::tls::server(identity, everyone()).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let pushed = thread::spawn(move || {
             let Ok((socket, _)) = listener.accept() else {
                 return;
             };
-            let mut conn = rustls::Connection::Server(ServerConnection::new(server).unwrap());
-            if handshake(&mut conn, &socket, HEARTBEAT_DEADLINE, None).is_err() {
+            let Ok(conn) = answer(&server, &socket) else {
                 return;
-            }
+            };
             let Ok((tx, mut rx)) = split(conn, socket) else {
                 return;
             };
@@ -6338,15 +5860,13 @@ mod tests {
     fn worker_outcome(protocol: u16, script: Vec<ServerMessage>) -> Error {
         let (addr, pin, pushed) = pushing_controller(protocol, script);
         let client =
-            crate::tls::client_config(crate::identity::Identity::generate("w").unwrap(), pin)
-                .unwrap();
+            crate::tls::client(crate::identity::Identity::generate("w").unwrap(), pin).unwrap();
         let outcome = match connect(
-            addr,
-            client,
+            &addr.into(),
+            &Dialed::default(),
+            &client,
             WorkerId::new(),
-            "boundary",
             hello_range(1, MAX),
-            None,
             Capacity {
                 cpu_millis: 1_000,
                 memory_bytes: 1 << 30,
@@ -6417,61 +5937,12 @@ mod tests {
         );
     }
 
-    /// A boundary is the controller's statement, and a session that cannot carry it is never sent one:
-    /// at protocol 17 the frame reaches the executor intact, below it the session ends instead.
-    #[test]
-    fn a_runner_scope_is_stated_at_its_protocol_only() {
-        let (lease, tenant, repo) = (
-            *RunnerLeaseId::new().as_bytes(),
-            *sentinel_core::TenantId::new().as_bytes(),
-            *sentinel_core::RepoId::new().as_bytes(),
-        );
-        let wire = RunnerScopeWire {
-            tenant,
-            repo,
-            trust: 1,
-            run: 7,
-            job: 9,
-        };
-        let frame = || ServerMessage::RunnerScope { lease, scope: wire };
-        let below = worker_outcome(ACTIONS_MIN.0 - 1, vec![frame()]);
-        assert!(
-            matches!(&below, Error::Protocol(what) if *what == "runner scope needs protocol 17"),
-            "{below}"
-        );
-
-        let recorder = Scoped::default();
-        let (addr, pin, pushed) = pushing_controller(ACTIONS_MIN.0, vec![frame()]);
-        let client =
-            crate::tls::client_config(crate::identity::Identity::generate("w").unwrap(), pin)
-                .unwrap();
-        let mut link = connect(
-            addr,
-            client,
-            WorkerId::new(),
-            "boundary",
-            hello_range(1, MAX),
-            None,
-            Capacity {
-                cpu_millis: 1_000,
-                memory_bytes: 1 << 30,
-            },
-        )
-        .expect("the pushing controller welcomes the worker");
-        let outcome = link.run(&recorder, || recorder.seen());
-        assert!(outcome.is_ok(), "{outcome:?}");
-        let seen = recorder.take();
-        assert_eq!(seen.len(), 1, "{seen:?}");
-        assert_eq!(seen[0], (lease, wire));
-        let _ = pushed.join();
-    }
-
     #[test]
     fn a_runner_lease_below_its_protocol_ends_the_worker_session() {
         let offer = ServerMessage::RunnerOffer(RunnerLeaseWire {
             lease: [1; 16],
             class: "linux".into(),
-            lease_until_ms: 0,
+            lifetime_secs: 60,
             cpu_millis: 1_000,
             memory_bytes: 1 << 30,
         });

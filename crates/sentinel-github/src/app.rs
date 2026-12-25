@@ -1,11 +1,11 @@
 use crate::{Error, Result, http::Client};
+use aws_lc_rs::{
+    rand::SystemRandom,
+    signature::{RSA_PKCS1_SHA256, RsaKeyPair},
+};
 use base64::{
     Engine,
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
-};
-use ring::{
-    rand::SystemRandom,
-    signature::{RSA_PKCS1_SHA256, RsaKeyPair},
 };
 use serde_json::{Value, json};
 
@@ -122,15 +122,12 @@ pub struct Installation {
     /// self-hosted runners write, or repository administration write inside a personal
     /// namespace, which has no organization to register one in.
     pub registers_runners: bool,
-    /// Contents write: a guided migration may commit to a `sentinel/migrate` branch.
+    /// Contents write: the runner label change may be committed to a branch of its own.
     pub contents_write: bool,
-    /// Pull requests write: it may open and update the migration's pull request.
+    /// Pull requests write: its pull request may be opened and updated.
     pub pull_requests_write: bool,
-    /// Workflows write: it may commit a change under `.github/workflows/`.
+    /// Workflows write: a commit may touch a file under `.github/workflows/`.
     pub workflows_write: bool,
-    /// Repository administration write: it may read a branch's protection and rulesets and
-    /// change the required status checks a merge waits on.
-    pub administration_write: bool,
 }
 
 pub struct Token {
@@ -309,7 +306,7 @@ impl App {
             URL_SAFE_NO_PAD.encode(br#"{"alg":"RS256","typ":"JWT"}"#),
             URL_SAFE_NO_PAD.encode(claims.to_string())
         );
-        let mut signature = vec![0; self.key.public().modulus_len()];
+        let mut signature = vec![0; self.key.public_modulus_len()];
         self.key
             .sign(
                 &RSA_PKCS1_SHA256,
@@ -615,6 +612,21 @@ impl App {
         now_ms: i64,
         permissions: &[(&str, &str)],
     ) -> Result<Token> {
+        self.repository(installation, account, repo, remote, now_ms, permissions)
+            .map(|(token, _)| token)
+    }
+
+    /// A token scoped to one repository, and what GitHub says of that repository, which is still
+    /// the one the source is bound to.
+    pub(crate) fn repository(
+        &self,
+        installation: u64,
+        account: u64,
+        repo: u64,
+        remote: &str,
+        now_ms: i64,
+        permissions: &[(&str, &str)],
+    ) -> Result<(Token, Value)> {
         if repo == 0 {
             return Err(Error::Response("installation access refused"));
         }
@@ -629,7 +641,7 @@ impl App {
         {
             return Err(Error::Response("repository identity or remote changed"));
         }
-        Ok(token)
+        Ok((token, repository))
     }
 
     /// An installation token scoped to one repository, or — with no repository — to everything the
@@ -710,7 +722,6 @@ fn parse_installation(v: &Value, app: u64, id: u64) -> Result<Installation> {
         contents_write: v["permissions"]["contents"].as_str() == Some("write"),
         pull_requests_write: v["permissions"]["pull_requests"].as_str() == Some("write"),
         workflows_write: v["permissions"]["workflows"].as_str() == Some("write"),
-        administration_write: v["permissions"]["administration"].as_str() == Some("write"),
     })
 }
 
@@ -790,7 +801,7 @@ mod tests {
     }
 
     #[test]
-    fn migration_writes_are_read_from_the_same_snapshot_in_both_namespaces() {
+    fn label_change_writes_are_read_from_the_same_snapshot_in_both_namespaces() {
         let mut v = json!({"id":4,"app_id":2,"account":{"id":9,"login":"sample","type":"Organization"},"suspended_at":null,"permissions":{"contents":"write","checks":"write","pull_requests":"write","workflows":"write"}});
         let org = parse_installation(&v, 2, 4).unwrap();
         assert!(org.contents_write && org.pull_requests_write && org.workflows_write);

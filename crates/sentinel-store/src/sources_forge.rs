@@ -14,8 +14,7 @@ pub struct Snapshot<'a> {
     /// What runner mode needs, as this snapshot states it; a withdrawn permission is
     /// gone from here at the next refresh, which is what refuses a queued job at once.
     pub runner: RunnerPermissions,
-    /// What a migration writes with, as this snapshot states it: withdrawn the same way, and the
-    /// next write path reads it from here.
+    /// What the runner label pull request is written with, withdrawn the same way.
     pub migration: MigrationPermissions,
     pub expected: u64,
 }

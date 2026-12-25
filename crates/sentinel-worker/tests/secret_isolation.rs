@@ -170,7 +170,7 @@ fn start_registry(dir: &Path) -> Registry {
     registry
 }
 
-/// The host's own `registries.conf` is what a pull without a registry cache reads (the pull command
+/// The host's own `registries.conf` is what a pull reads (the pull command
 /// strips an ambient `CONTAINERS_REGISTRIES_CONF`, so a host's environment cannot decide which
 /// registries are trusted), and the loopback fixture serves plain HTTP. This drop-in states that
 /// trust for this test's two ephemeral ports and removes itself afterwards, so an operator's own
@@ -329,19 +329,8 @@ fn secret_delivery_holds_its_boundaries_in_rootless_podman() {
     let tenant_a = Store::private(&stores, [0xaa; 16]).unwrap();
     let tenant_b = Store::private(&stores, [0xbb; 16]).unwrap();
     let never = std::sync::atomic::AtomicBool::new(false);
-    // The pull command strips an ambient `CONTAINERS_REGISTRIES_CONF` (a host's environment must not
-    // decide which registries are trusted), so the config naming the loopback fixture insecure is
-    // passed the way the registry cache passes its own generated one.
     let pull = |image: &str, auth: &Path, store: &Store| {
-        podman::pull_checked(
-            image,
-            auth,
-            Some(&conf),
-            store,
-            Duration::from_secs(300),
-            &never,
-            true,
-        )
+        podman::pull_checked(image, auth, store, Duration::from_secs(300), &never, true)
     };
     assert!(
         pull(&private, &anonymous, &tenant_a).is_err(),

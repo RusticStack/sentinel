@@ -151,11 +151,11 @@ fn start(d: &Deployment, executor: Arc<Measured>, connect_disk: u64) -> (WorkerP
     handle.set_load_source(Arc::new(move || Some(load.load(Ordering::SeqCst))));
     let id = WorkerId::new();
     let config = worker::Config {
-        controller: d.controller.local_addr(),
+        controller: d.controller.local_addr().into(),
+        dialed: Default::default(),
         server: d.controller.fingerprint(),
         also_pinned: Vec::new(),
         worker: id,
-        name: "builder".into(),
         hello: Hello {
             protocol_min: ProtocolVersion(1),
             protocol_max: sentinel_protocol::negotiate::SUPPORTED_MAX,
@@ -171,20 +171,14 @@ fn start(d: &Deployment, executor: Arc<Measured>, connect_disk: u64) -> (WorkerP
             disk_bytes: connect_disk,
             ..Profile::default()
         },
-        transport: Default::default(),
         remote_cache: false,
     };
     let enrollment = d.enrollment();
     let grip = Arc::clone(&handle);
+    let identity = Identity::generate("w").unwrap();
+    sentinel_link::testing::enroll(&d.store, &enrollment, config.worker, &identity).unwrap();
     let thread = thread::spawn(move || {
-        let _ = worker::run(
-            config,
-            Identity::generate("w").unwrap(),
-            Some(enrollment),
-            &*executor,
-            &grip,
-            &|_| {},
-        );
+        let _ = worker::run(config, identity, &*executor, &grip, &|_| {});
     });
     (
         WorkerProcess {

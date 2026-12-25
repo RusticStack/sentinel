@@ -10,7 +10,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{
-        Arc, Mutex, OnceLock,
+        Arc, Mutex, OnceLock, PoisonError,
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
@@ -965,7 +965,8 @@ fn start(exec: Exec, writer: &Writer, children: &Arc<Mutex<Children>>) -> io::Re
             Ok(())
         });
     }
-    // Hold the table across spawn so the reaper cannot see the pid before it is registered.
+    // Hold the table across spawn: the reaper takes no child before it is registered, or before a failed start has
+    // reaped its own.
     let mut table = children
         .lock()
         .map_err(|_| io::Error::other("children poisoned"))?;
@@ -1106,14 +1107,28 @@ fn wait_readable(pipe: &File) {
 fn reap(children: &Arc<Mutex<Children>>) {
     loop {
         let mut status = 0;
-        // SAFETY: waitpid with a valid status pointer.
-        let pid = unsafe { libc::waitpid(-1, &mut status, 0) };
-        if pid < 0 {
+        // SAFETY: `info` is a writable `siginfo_t`, for which all zeroes is a value. `WNOWAIT` leaves the child
+        // to be reaped below.
+        let (rc, pid) = unsafe {
+            let mut info: libc::siginfo_t = std::mem::zeroed();
+            let rc = libc::waitid(libc::P_ALL, 0, &mut info, libc::WEXITED | libc::WNOWAIT);
+            (rc, info.si_pid())
+        };
+        if rc < 0 {
             // ECHILD: nothing to reap yet.
             thread::sleep(Duration::from_millis(20));
             continue;
         }
-        let running = children.lock().ok().and_then(|mut c| c.by_pid.remove(&pid));
+        // A start holds the table until its child is in it. One that never got to run its program is reaped by the
+        // standard library before that, which panics when somebody else took it.
+        let running = {
+            let mut table = children.lock().unwrap_or_else(PoisonError::into_inner);
+            // SAFETY: waitpid with a valid status pointer.
+            if unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) } <= 0 {
+                continue;
+            }
+            table.by_pid.remove(&pid)
+        };
         if let Some(running) = running {
             let ended = if libc::WIFEXITED(status) {
                 (Some(libc::WEXITSTATUS(status)), None)
@@ -1178,6 +1193,27 @@ mod tests {
         let pump = ended.recv_timeout(Duration::from_secs(10)).unwrap();
         pump.settle();
         drop(held);
+    }
+
+    /// Without root the child may not enter the job's root, so no start here gets to run its program.
+    #[test]
+    fn a_start_that_fails_after_the_fork_is_an_error_and_the_reaper_leaves_it_alone() {
+        let children = Arc::new(Mutex::new(Children::default()));
+        let reaper = Arc::clone(&children);
+        thread::spawn(move || reap(&reaper));
+        let writer: Writer = Arc::new(Mutex::new(File::open("/dev/null").unwrap()));
+        for id in 0..500 {
+            let exec = Exec {
+                id,
+                argv: vec!["/no/such/program".into()],
+                env: Vec::new(),
+                root: "/".into(),
+                workdir: "/no/such/directory".into(),
+                user: String::new(),
+            };
+            assert!(start(exec, &writer, &children).is_err());
+        }
+        assert!(children.lock().unwrap().by_pid.is_empty());
     }
 
     #[test]

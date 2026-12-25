@@ -4,7 +4,7 @@
 
 use std::{
     fs,
-    os::unix::fs::PermissionsExt,
+    os::unix::{fs::PermissionsExt, net::UnixDatagram},
     path::Path,
     process::{Child, Command, Stdio},
     sync::Arc,
@@ -32,6 +32,13 @@ impl Worker {
         )
         .unwrap();
         fs::set_permissions(&podman, fs::Permissions::from_mode(0o755)).unwrap();
+        Worker::run(root, controller, fingerprint)
+    }
+
+    /// Runs the worker of `root`, with the programs in its `bin` before the machine's and its service manager's
+    /// socket at `notify`.
+    fn run(root: tempfile::TempDir, controller: std::net::SocketAddr, fingerprint: &str) -> Worker {
+        let bin = root.path().join("bin");
         let config = root.path().join("worker.toml");
         fs::write(
             &config,
@@ -52,6 +59,7 @@ impl Worker {
                     std::env::var("PATH").unwrap_or_default()
                 ),
             )
+            .env("NOTIFY_SOCKET", root.path().join("notify"))
             .stdout(Stdio::null())
             .stderr(fs::File::create(root.path().join("log")).unwrap())
             .spawn()
@@ -92,7 +100,7 @@ fn read(path: &Path) -> String {
 
 /// The status the shipped unit names in `RestartPreventExitStatus`: a restart would only be refused again.
 #[test]
-fn a_worker_the_controller_refuses_for_good_exits_with_the_configuration_status() {
+fn a_worker_the_controller_does_not_know_exits_with_a_status_of_its_own() {
     let dir = tempfile::tempdir().unwrap();
     let store =
         Arc::new(Store::open(dir.path().join("metadata.sqlite"), Durability::Normal).unwrap());
@@ -115,9 +123,79 @@ fn a_worker_the_controller_refuses_for_good_exits_with_the_configuration_status(
             .map(|byte| format!("{byte:02x}"))
             .collect::<String>(),
     );
-    assert_eq!(worker.exit(), Some(2), "{}", worker.log());
+    assert_eq!(worker.exit(), Some(3), "{}", worker.log());
     assert!(worker.log().contains("NotEnrolled"), "{}", worker.log());
     controller.shutdown(Duration::from_secs(2));
+}
+
+/// What the service manager is told until `until` says it is enough.
+fn told(socket: &UnixDatagram, mut until: impl FnMut(&[String]) -> bool) -> Vec<String> {
+    socket
+        .set_read_timeout(Some(Duration::from_secs(60)))
+        .unwrap();
+    let mut said = Vec::new();
+    let mut buf = [0u8; 4096];
+    while !until(&said) {
+        let n = socket
+            .recv(&mut buf)
+            .unwrap_or_else(|e| panic!("nothing more was said ({e}): {said:?}"));
+        said.push(String::from_utf8_lossy(&buf[..n]).into_owned());
+    }
+    said
+}
+
+/// A worker that runs and cannot run a job is not ready, and its status line says why.
+#[test]
+fn a_worker_without_a_working_runtime_says_so_and_never_that_it_is_ready() {
+    let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = free.local_addr().unwrap();
+    drop(free);
+    let root = tempfile::tempdir().unwrap();
+    let socket = UnixDatagram::bind(root.path().join("notify")).unwrap();
+    let bin = root.path().join("bin");
+    fs::create_dir(&bin).unwrap();
+    let podman = bin.join("podman");
+    fs::write(
+        &podman,
+        "#!/bin/sh\necho 'Error: no runtime' >&2\nexit 125\n",
+    )
+    .unwrap();
+    fs::set_permissions(&podman, fs::Permissions::from_mode(0o755)).unwrap();
+    let _worker = Worker::run(root, addr, &"ab".repeat(32));
+    let said = told(&socket, |said| said.len() >= 4);
+    assert!(
+        said.iter()
+            .all(|line| line.starts_with("STATUS=cannot run jobs: ")),
+        "{said:?}"
+    );
+    assert!(
+        said.iter().any(|line| line.contains("no runtime")),
+        "{said:?}"
+    );
+}
+
+#[test]
+#[ignore = "needs rootless Podman: SENTINEL_PODMAN_TESTS=1"]
+fn a_worker_is_ready_when_it_can_run_jobs_and_then_reports_its_link() {
+    let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = free.local_addr().unwrap();
+    drop(free);
+    let root = tempfile::tempdir().unwrap();
+    let socket = UnixDatagram::bind(root.path().join("notify")).unwrap();
+    fs::create_dir(root.path().join("bin")).unwrap();
+    let mut worker = Worker::run(root, addr, &"ab".repeat(32));
+    let ready = |said: &[String]| said.iter().filter(|l| l.starts_with("READY=1\n")).count();
+    let said = told(&socket, |said| {
+        ready(said) > 0
+            && said
+                .last()
+                .is_some_and(|line| line.contains("STATUS=retrying"))
+    });
+    assert_eq!(ready(&said), 1, "{said:?}");
+    assert!(said.last().unwrap().contains(&addr.to_string()), "{said:?}");
+    // SAFETY: signals the child this test started and has not reaped.
+    unsafe { libc::kill(worker.process.id() as i32, libc::SIGTERM) };
+    assert_eq!(worker.exit(), Some(0), "{}", worker.log());
 }
 
 /// Neither a controller that is away nor a container runtime that does not answer ends the worker.

@@ -885,6 +885,7 @@ fn pending_and_merely_matching_accounts_get_no_session_and_no_link() {
         let done = browser.callback(&back);
         assert_eq!(done.status, 403, "{}", done.text);
         assert!(done.text.contains("No active Sentinel account"));
+        assert!(done.text.contains(r#"<a href="/">"#), "a way on");
         assert!(
             done.set_cookies()
                 .iter()
@@ -1403,17 +1404,7 @@ fn a_github_only_account_enrolls_a_second_factor_and_can_then_step_up() {
     let end = uri[start..].find('&').map_or(uri.len(), |e| start + e);
     let seed = sentinel_auth::mfa::Seed::from_base32(&uri[start..end]).unwrap();
     let seconds = UnixMillis::now().0 as u64 / 1000;
-    let totp = totp_rs::Builder::new()
-        .with_algorithm(totp_rs::Algorithm::SHA1)
-        .with_digits(6)
-        .with_step_duration(30)
-        .with_skew(1)
-        .with_secret(seed.as_bytes())
-        .with_issuer(Some("sentinel"))
-        .with_account_name("check")
-        .build()
-        .unwrap();
-    let code = totp.generate(seconds).to_string();
+    let code = seed.code_at(seconds);
     let (status, body) = api_post(
         &d,
         &browser,

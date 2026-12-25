@@ -9,7 +9,7 @@ Cargo.toml                    workspace, shared package metadata and lint policy
 Cargo.lock                    committed dependency resolution
 rust-toolchain.toml           exact compiler/tooling pin
 crates/sentinel/              the executable: CLI, role lifecycles, role features
-crates/sentinel-*/            libraries by boundary (store, api, link, worker, s3, ...)
+crates/sentinel-*/            libraries by boundary (store, api, link, worker, ...)
 ```
 
 The executable includes feature-gated server and worker lifecycles on Linux, with each role running as a separate process. Add crates only when an implemented boundary justifies them; avoid empty crates.
@@ -18,8 +18,8 @@ The package is `0.1.0-dev`, MIT, and not published to crates.io.
 
 ## Toolchain and build policy
 
-- Pin **Rust 1.97.0**, including Cargo, with the minimal rustup profile plus rustfmt and Clippy. 
-- Use edition **2024** and workspace resolver **3**. Declare `rust-version = "1.97"`; an older compiler is not qualified. Keep the manifest floor and the exact toolchain pin consistent when upgrading.
+- Pin **Rust 1.101.0**, including Cargo, with the minimal rustup profile plus rustfmt and Clippy. 
+- Use edition **2024** and workspace resolver **3**. Declare `rust-version = "1.101"`; an older compiler is not qualified. Keep the manifest floor and the exact toolchain pin consistent when upgrading.
 - Commit `Cargo.lock` because Sentinel is an application; use `--locked` for reproducible dependency resolution. Compiler/lockfile pins do not alone guarantee bit-for-bit builds across different host SDKs/linkers.
 - Do not set a global compilation target or `target-cpu=native`: developers build on their host by default, and portable release artifacts must not accidentally require the build machine's CPU features.
 - Keep Cargo's standard development/release profiles initially. LTO, allocator, panic strategy, codegen and CPU tuning need benchmark evidence.
@@ -64,8 +64,8 @@ Run `sentinel --help` or `sentinel --version` to inspect the build; see [configu
 Install only the cross-target standard libraries needed for your work; cloning the repository must not automatically download every platform:
 
 ```sh
-rustup target add --toolchain 1.97.0 x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu
-rustup target add --toolchain 1.97.0 x86_64-pc-windows-msvc aarch64-pc-windows-msvc
+rustup target add --toolchain 1.101.0 x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu
+rustup target add --toolchain 1.101.0 x86_64-pc-windows-msvc aarch64-pc-windows-msvc
 ```
 
 Validate the target/role combinations without requiring cross-linkers:
@@ -89,13 +89,12 @@ Also check `server` and `worker` individually on Linux, and verify each is rejec
 | Linux role configuration | Optional `serde` derive and `toml` with only std/parse/serde | Compiled only with server or worker on Linux; strict bounded file input |
 | Linux signal handling | Optional `ctrlc` with termination feature | SIGINT/SIGTERM/SIGHUP delivered to a bounded main-thread notification channel |
 | Linux diagnostics/IDs | Optional `tracing` (std only), `tracing-subscriber` (std/fmt/json/registry, defaults off), `uuid` v4 | Structured events, explicit context propagation, bounded stderr queue; no network exporter or tracing environment filter |
-| Storage, TLS, HTTP | `rusqlite` (bundled SQLite), `rustls` with `ring`, `ureq` with rustls | Used by the store, link, S3 and API crates; no async runtime |
+| Storage, TLS, HTTP | `rusqlite` (bundled SQLite), `rustls` with `aws-lc-rs`, `ureq` with rustls | Used by the store, link and API crates; no async runtime |
 | Development tooling | Pinned Cargo, rustfmt, Clippy | Toolchain components, not production services |
 | OS/runtime prerequisites | Native linker/SDK for linking | Git is a runtime tool of the server and the worker (with an SSH client for `ssh://` remotes), rootless Podman of the worker; the CLI needs neither |
-| UI | TanStack Start server in `web/` ([web UI](web-ui.md)) | A separate `sentinel-web` process; not part of the Rust build |
-| S3 / Tailcat | `sentinel-s3` client; Tailcat helper | Optional; no mandatory external service |
+| UI | Next.js server in `web/` ([web UI](web-ui.md)) | A separate `sentinel-web` process; not part of the Rust build |
 
-There is no `[workspace.dependencies]` catalog. Exact versions, including proc-macro and platform transitive dependencies, are committed in `Cargo.lock`. Only `crates/sentinel-bench` has a build script; maintained dependencies may use build scripts and proc macros. Inspect `cargo tree --locked --edges normal,build` with the selected target/features to distinguish the production tree from dev-only and inactive lockfile packages. Work lanes and bounded queue plumbing use the standard library.
+There is no `[workspace.dependencies]` catalog. Exact versions, including proc-macro and platform transitive dependencies, are committed in `Cargo.lock`. No workspace crate has a build script; maintained dependencies may use build scripts and proc macros. Inspect `cargo tree --locked --edges normal,build` with the selected target/features to distinguish the production tree from dev-only and inactive lockfile packages. Work lanes and bounded queue plumbing use the standard library.
 
 ## Foundation verification
 

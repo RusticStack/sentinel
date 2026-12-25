@@ -1,10 +1,25 @@
 # Caddy in front of Sentinel (docs/deployment.md#tls-and-a-reverse-proxy).
 # Caddy obtains and renews the certificate for the name itself (ports 80 and
-# 443 must reach it). The controller's public_url is https://ci.example.com;
+# 443 must reach it). It splits the public origin by path: the controller
+# answers its own routes, sentinel-web the pages. The controller's public_url is
+# https://ci.example.com and its trusted_proxies name this proxy's address;
 # sentinel-web runs with SENTINEL_CLIENT_IP_HEADER=x-forwarded-for.
 #
-# Without the web interface, point reverse_proxy at the controller's
-# api_listen (127.0.0.1:7080) and send only the routes listed in the guide.
+# Without the web interface, leave out the second `handle`.
+(sentinel_upstream) {
+	# Overwrite, never append: a client's own X-Forwarded-For must not
+	# reach the controller.
+	header_up X-Forwarded-For {remote_host}
+	# Pages and event streams arrive as they are written, and may stay open.
+	flush_interval -1
+	transport http {
+		response_header_timeout 1h
+		# Below the 5 s after which Node closes an idle connection and the
+		# controller's 15 s.
+		keepalive 4s
+	}
+}
+
 ci.example.com {
 	encode zstd gzip
 
@@ -16,14 +31,15 @@ ci.example.com {
 
 	header Strict-Transport-Security "max-age=31536000"
 
-	reverse_proxy 127.0.0.1:3000 {
-		# Overwrite, never append: a client's own X-Forwarded-For must not
-		# reach the controller.
-		header_up X-Forwarded-For {remote_host}
-		# Log following and event streams are long-lived and unbuffered.
-		flush_interval -1
-		transport http {
-			response_header_timeout 1h
+	@controller path /api/v1/* /oauth/* /auth/github/* /.well-known/* /dl/* /mcp /device
+	handle @controller {
+		reverse_proxy 127.0.0.1:7080 {
+			import sentinel_upstream
+		}
+	}
+	handle {
+		reverse_proxy 127.0.0.1:3000 {
+			import sentinel_upstream
 		}
 	}
 }

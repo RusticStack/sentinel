@@ -1,0 +1,368 @@
+/**
+ * A controller that serves `world()` over the real API's paths, and fails on request: `POST /__fake/...` changes the
+ * world or breaks an endpoint, which is how a test makes happen what a healthy controller never does.
+ */
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import type { JobState, Run, RunState, RunSummary } from "../../src/api/types.ts";
+import { accountRoute, type Answer, publicRoute } from "./account.ts";
+import { FAILED, type World, world } from "./data.ts";
+import { GrowingLog, page, search, stretch } from "./log.ts";
+import { arrange, handle, office } from "./office.ts";
+
+const SESSION = "__Host-sentinel_session";
+const OUTCOMES = ["passed", "failed", "infra_failed", "timed_out", "canceled", "skipped"];
+const RUN_STATES = ["pending", "active", ...OUTCOMES];
+
+type Emit = (event: string, data: unknown, id?: string | number) => Promise<void>;
+
+interface Break {
+  /** A part of the request's path and query. */
+  match: string;
+  /** 0 closes the connection without an answer. */
+  status: number;
+  body?: unknown;
+  times: number;
+}
+
+export interface Fake {
+  server: Server;
+  world: () => World;
+}
+
+export function fakeController(): Fake {
+  let state = world();
+  let books = office();
+  let breaks: Break[] = [];
+  let seen: string[] = [];
+  let waiting = new Set<() => void>();
+  const streams = new Set<{ response: ServerResponse; emit: Emit }>();
+
+  const wake = () => {
+    const woken = waiting;
+    waiting = new Set();
+    for (const each of woken) each();
+  };
+
+  const server = createServer(async (request, response) => {
+    const url = new URL(request.url!, "http://controller");
+    const path = url.pathname;
+    const gone = new AbortController();
+    response.on("close", () => gone.abort());
+    const send = (status: number, body: unknown, headers: Record<string, string> = {}) => {
+      if (!response.writableEnded) response.writeHead(status, { "content-type": "application/json", ...headers }).end(JSON.stringify(body));
+    };
+    const refuse = (status: number, code: string, message: string, details?: object) => send(status, { code, message, details });
+
+    if (path.startsWith("/__fake/")) return control(path.slice(8), await body(request), send);
+    seen.push(`${request.method} ${request.url}`);
+
+    const broken = breaks.find((each) => each.times > 0 && request.url!.includes(each.match));
+    if (broken) {
+      broken.times--;
+      if (broken.status === 0) return void request.socket.destroy();
+      return send(broken.status, broken.body ?? { code: "internal", message: "the store is unavailable" });
+    }
+
+    const key = `${request.method} ${path}`;
+    const reply = ({ status, body, headers }: Answer) =>
+      typeof body === "string" ? void response.writeHead(status, headers).end(body) : send(status, body, headers);
+    const signedIn = state.signedIn && Boolean(request.headers.cookie?.includes(`${SESSION}=fake`));
+    // Read once, and only here: sign-in and the account routes take one, the others ignore it.
+    const input = request.method === "GET" ? {} : await body(request);
+    const open = publicRoute(state, key, url, input, signedIn);
+    if (open) return reply(open);
+    if (path === "/api/v1/health") return send(200, { ok: true, github_sign_in: true });
+    if (path === "/api/v1/login") {
+      const { username, password } = input as { username: string; password: string };
+      if (username !== "dana" || password !== "correct horse") return refuse(401, "unauthenticated", "sign-in refused");
+      state.signedIn = true;
+      return send(200, { user: "usr_1", csrf: state.csrf }, { "set-cookie": `${SESSION}=fake; Secure; HttpOnly; SameSite=Strict; Path=/` });
+    }
+    if (!signedIn) return refuse(401, "unauthenticated", "sign in first");
+    if (request.method !== "GET" && request.headers["x-sentinel-csrf"] !== state.csrf) return refuse(403, "forbidden", "missing or wrong CSRF header");
+    if (path === "/api/v1/logout") {
+      state.signedIn = false;
+      return send(200, { ok: true });
+    }
+    if (path === "/api/v1/me") return send(200, { ...state.me, csrf: state.csrf });
+    if (path === "/api/v1/tenants") return send(200, { tenants: state.tenants, super_admin: state.me.super_admin });
+
+    const asked = { method: request.method!, parts: path.split("/").slice(3).map(decodeURIComponent), query: url.searchParams, body: input as any, headers: request.headers as Record<string, string | undefined>, send, refuse };
+    const own = accountRoute(state, key, input);
+    if (own) return reply(own);
+    if (handle(state, books, asked)) return;
+    const [, , , kind, id = "", rest = "", name = "", last = ""] = path.split("/").map(decodeURIComponent);
+    if (kind === "tenants") return tenant(id, rest, name, last, url.searchParams, send, refuse, response);
+    if (kind === "runs" && !id) return feed(state.repositories, url.searchParams, send, refuse);
+    if (kind === "runs") return run(id, rest, name, last, url.searchParams, request, gone.signal, send, refuse, response);
+    if (kind === "jobs") return job(id, rest, send, refuse);
+    if (kind === "attempts") return attempt(id, rest, name, url.searchParams, request, gone.signal, send, refuse, response);
+    refuse(404, "not_found", "not found");
+  });
+
+  type Send = (status: number, body: unknown, headers?: Record<string, string>) => void;
+  type Refuse = (status: number, code: string, message: string, details?: object) => void;
+
+  function tenant(slug: string, what: string, name: string, last: string, query: URLSearchParams, send: Send, refuse: Refuse, response: ServerResponse) {
+    const repos = state.repositories[slug];
+    if (!repos) return refuse(404, "not_found", "not found");
+    if (what === "objects") return void response.writeHead(200, { "content-disposition": "attachment" }).end("object bytes");
+    if (!name) {
+      const from = query.has("after") ? repos.findIndex((repo) => repo.id === query.get("after")) + 1 : 0;
+      // Two to a page, so that every list here takes more than one.
+      const page = repos.slice(from, from + 2);
+      return send(200, { repos: page, next: page.length === 2 ? page[1]!.id : null });
+    }
+    if (last !== "runs" || !repos.some((repo) => repo.name === name)) return refuse(404, "not_found", "not found");
+    const [ref, pr, sha] = [query.get("ref"), query.get("pr"), query.get("sha")];
+    runs(query, send, refuse, (each) =>
+      each.repository.tenant === slug &&
+      each.repository.name === name &&
+      (!ref || each.ref === `refs/heads/${ref}`) &&
+      (!pr || each.pr === Number(pr)) &&
+      (!sha || each.sha.startsWith(sha.toLowerCase())),
+    );
+  }
+
+  function feed(mine: World["repositories"], query: URLSearchParams, send: Send, refuse: Refuse) {
+    const [repository, wanted, branch] = [query.get("repository"), query.get("state"), query.get("branch")];
+    const may = (tenant: string, name: string) => mine[tenant]?.some((repo) => repo.name === name) ?? false;
+    if (repository) {
+      const [tenant = "", name] = repository.split("/");
+      if (!name) return refuse(400, "invalid_request", "repository must be organization/name");
+      if (!may(tenant, name)) return refuse(404, "not_found", "not found");
+    }
+    if (wanted && !RUN_STATES.includes(wanted)) return refuse(400, "invalid_request", "unknown state");
+    runs(query, send, refuse, (each) =>
+      may(each.repository.tenant, each.repository.name) &&
+      (!repository || `${each.repository.tenant}/${each.repository.name}` === repository) &&
+      (!wanted || each.state === wanted) &&
+      (!branch || each.ref === (branch.startsWith("refs/") ? branch : `refs/heads/${branch}`)),
+    );
+  }
+
+  /** A page of runs, newest first. The cursor holds the last one's time and id, as the real one does. */
+  function runs(query: URLSearchParams, send: Send, refuse: Refuse, wanted: (run: Run) => boolean) {
+    const after = query.get("after")?.match(/^(\d+)\.(run_[\w-]+)$/);
+    if (query.has("after") && !after) return refuse(400, "invalid_cursor", "malformed cursor");
+    const found = [...state.runs.values()]
+      .map(({ run }) => run)
+      .filter((each) => wanted(each) && (!after || each.created_ms < Number(after[1]) || (each.created_ms === Number(after[1]) && each.id < after[2]!)))
+      .sort((a, b) => b.created_ms - a.created_ms || (a.id < b.id ? 1 : -1));
+    // Fewer to a page than asked for, so that paging is seen.
+    const shown = found.slice(0, Math.min(Number(query.get("limit") ?? 100), 20));
+    const last = shown.at(-1);
+    send(200, {
+      runs: shown.map(({ id, repository, sha, ref, pr, subject, author, created_ms, state, trigger }): RunSummary => ({ id, repository, sha, ref, pr, subject, author, created_ms, state, trigger })),
+      next: found.length > shown.length ? `${last!.created_ms}.${last!.id}` : null,
+    });
+  }
+
+  /** Answers with an event stream. `look` sends what is new and says whether that was the end. */
+  async function stream(response: ServerResponse, gone: AbortSignal, look: (emit: Emit) => Promise<boolean>) {
+    response.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-store", "x-accel-buffering": "no" });
+    const emit: Emit = async (event, data, id) => {
+      const room = response.write(`event: ${event}\n${id === undefined ? "" : `id: ${id}\n`}data: ${JSON.stringify(data)}\n\n`);
+      if (!room && !gone.aborted) await new Promise<void>((resolve) => (response.once("drain", resolve), gone.addEventListener("abort", () => resolve(), { once: true })));
+    };
+    const open = { response, emit };
+    streams.add(open);
+    while (!gone.aborted) {
+      // Before looking, so that nothing falls between the look and the wait.
+      const next = changed(gone);
+      if (!state.signedIn) {
+        await emit("refused", refusal("unauthenticated", "the credential of this stream no longer stands; sign in again"));
+        break;
+      }
+      if (await look(emit)) break;
+      await next;
+      response.write(":\n\n");
+    }
+    streams.delete(open);
+    response.end();
+  }
+
+  const refusal = (code: string, message: string) => ({ schema: "sentinel.error/1", code, message, retryable: false });
+  const resumed = (request: IncomingMessage, query: URLSearchParams, name: string) => (request.headers["last-event-id"] as string | undefined) || query.get(name);
+
+  async function run(id: string, what: string, name: string, last: string, query: URLSearchParams, request: IncomingMessage, gone: AbortSignal, send: Send, refuse: Refuse, response: ServerResponse) {
+    const held = state.runs.get(id);
+    if (!held) return refuse(404, "not_found", "not found");
+    const { method } = request;
+    const finished = () => OUTCOMES.includes(held.run.state);
+    const version = () => held.version.toString(16).padStart(16, "0");
+    if (!what) return send(200, held.run);
+    // The interface asks for this once and then follows the events, so it never waits here.
+    if (what === "wait") return send(200, { version: version(), changed: true, finished: finished(), run: held.run });
+    if (what === "events") {
+      let sent = resumed(request, query, "since");
+      let begun = false;
+      return stream(response, gone, async (emit) => {
+        if (!begun) await emit("status", { state: "live" });
+        begun = true;
+        const event = { version: version(), finished: finished(), run: held.run };
+        if (!event.finished && event.version === sent) return false;
+        sent = event.version;
+        await emit(event.finished ? "finished" : "run", event, event.version);
+        return event.finished;
+      });
+    }
+    if (what === "cancel" && method === "POST") {
+      held.run.cancel_requested = true;
+      bump(id);
+      return send(200, { ok: true });
+    }
+    if (what === "pipeline") return send(200, state.pipelines.get(id) ?? { jobs: [] });
+    const artifacts = state.artifacts.get(id) ?? [];
+    if (what === "artifacts" && !name) {
+      return send(200, { tenant: held.run.repository.tenant, artifacts: artifacts.map(({ manifest: _, tenant: __, ...row }) => row) });
+    }
+    const artifact = artifacts.find((each) => each.id === name);
+    if (!artifact) return refuse(404, "not_found", "not found");
+    if (!last) return send(200, artifact);
+    if (last === "preview") {
+      return void response
+        .writeHead(200, { "content-type": "application/octet-stream", "content-disposition": "attachment" })
+        .end(`contents of ${query.get("path")}\n<testsuite tests="212" failures="1"/>\n`);
+    }
+    return void response.writeHead(200, { "content-disposition": "attachment" }).end("archive bytes");
+  }
+
+  function job(id: string, what: string, send: Send, refuse: Refuse) {
+    for (const [runId, { run }] of state.runs) {
+      const found = run.jobs.find((each) => each.id === id);
+      if (!found) continue;
+      if (what === "cancel") found.cancel_requested = true;
+      else {
+        const now = Date.now();
+        const attempt = found.attempt!.replace(/.{4}$/, String(++found.fence).padStart(4, "0"));
+        Object.assign(found, { state: "running", terminal: false, attempt, log_state: "pending", failure_class: null });
+        found.timestamps = { queued_ms: now, leased_ms: now, preparing_ms: now, running_ms: now, finalizing_ms: null, terminal_ms: null };
+        run.state = "active";
+      }
+      bump(runId);
+      return send(200, { ok: true });
+    }
+    refuse(404, "not_found", "not found");
+  }
+
+  async function attempt(id: string, what: string, name: string, query: URLSearchParams, request: IncomingMessage, gone: AbortSignal, send: Send, refuse: Refuse, response: ServerResponse) {
+    if (what === "steps") return send(200, state.steps.get(id) ?? { attempt: id, present: false });
+    if (what === "summary") return send(200, state.caches.get(id) ?? { attempt: id, present: false });
+    if (what === "failure") {
+      const failure = state.failures.get(id);
+      return failure ? send(200, failure) : refuse(404, "not_found", "not found");
+    }
+    if (what === "logs" && name === "stream") {
+      const going = [...state.runs.values()].some(({ run }) => run.jobs.some((job) => job.attempt === id && !job.terminal));
+      if (!going && !state.logs.has(id)) return refuse(404, "not_found", "this attempt left no log");
+      let at = Number(resumed(request, query, "after") ?? 0);
+      let said = "";
+      return stream(response, gone, async (emit) => {
+        const say = async (state: string) => {
+          if (said !== state) await emit("status", { state });
+          said = state;
+        };
+        const log = state.logs.get(id);
+        if (log?.expired_ms) {
+          await emit("complete", { attempt: id, gaps: [], expired_ms: log.expired_ms });
+          return true;
+        }
+        await say(log?.last() ? "live" : "waiting");
+        if (!log) return false;
+        for (let next; !gone.aborted && (next = stretch(log, at)); at = next.last) {
+          const { last, ...event } = next;
+          await emit("frames", event, last);
+        }
+        if (log.complete) await emit("complete", { attempt: id, gaps: log.gaps });
+        else if (log.overdue) await say("overdue");
+        return log.complete;
+      });
+    }
+    const log = state.logs.get(id);
+    if (what !== "logs" || !log) return refuse(404, "not_found", "not found");
+    send(200, name === "search" ? search(log, id, query) : page(log, id, query));
+  }
+
+  /** Something may have changed, or it is time for a sign of life. */
+  function changed(gone: AbortSignal): Promise<void> {
+    return new Promise((resolve) => {
+      const done = () => {
+        clearTimeout(timer);
+        waiting.delete(done);
+        resolve();
+      };
+      const timer = setTimeout(done, 10_000);
+      waiting.add(done);
+      gone.addEventListener("abort", done, { once: true });
+    });
+  }
+
+  function bump(id: string) {
+    state.runs.get(id)!.version++;
+    wake();
+  }
+
+  /** Breaks every open stream, as a restarted proxy or a lost network does. */
+  function cut() {
+    for (const { response } of streams) response.destroy();
+  }
+
+  function control(what: string, input: any, send: Send) {
+    if (what === "reset") {
+      state = world();
+      books = office();
+      breaks = [];
+      seen = [];
+      cut();
+    } else if (what === "cut") cut();
+    else if (what === "stop") {
+      // As a controller that shuts down says goodbye.
+      for (const { response, emit } of streams) void emit("status", { state: "stopping" }).then(() => response.end());
+    } else if (what === "revoke") {
+      for (const { response, emit } of streams) void emit("refused", refusal("not_found", "not found")).then(() => response.end());
+    } else if (what === "break") breaks.push({ times: 1, status: 500, ...input });
+    else if (what === "mend") breaks = [];
+    else if (what === "session") {
+      Object.assign(state, input);
+      wake();
+    }
+    else if (what === "me") Object.assign(state.me, input);
+    else if (what === "account") Object.assign(state.account, input);
+    else if (what === "seen") return send(200, seen);
+    else if (what === "office") arrange(state, books, input);
+    else if (what === "changes") return send(200, books.changes);
+    else if (what === "empty") {
+      state.runs.clear();
+      if (input.repositories) state.repositories = Object.fromEntries(Object.keys(state.repositories).map((slug) => [slug, []]));
+    } else if (what === "log") {
+      const log = (state.logs.get(input.attempt) as GrowingLog | undefined) ?? new GrowingLog();
+      state.logs.set(input.attempt, log);
+      for (const text of input.lines ?? []) log.add(input.step ?? 1, `${text}\n`);
+      if (input.lose) log.lose(input.lose);
+      if (input.finish) log.finish();
+      wake();
+    } else if (what === "settle") {
+      const { run } = state.runs.get(input.run)!;
+      for (const [name, outcome] of Object.entries(input.jobs) as [string, JobState][]) {
+        const job = run.jobs.find((each) => each.name === name)!;
+        Object.assign(job, { state: outcome, terminal: true, log_state: job.attempt ? "complete" : null });
+        job.timestamps.terminal_ms = Date.now();
+        if (input.artifacts) state.artifacts.set(input.run, world().artifacts.get(FAILED)!);
+      }
+      if (input.state) run.state = input.state as RunState;
+      bump(input.run);
+    } else return send(404, { code: "not_found", message: what });
+    send(200, { ok: true });
+  }
+
+  return { server, world: () => state };
+}
+
+async function body(request: IncomingMessage): Promise<unknown> {
+  let text = "";
+  for await (const chunk of request) text += chunk;
+  // A secret's value comes as it is.
+  if (request.headers["content-type"] === "application/octet-stream") return { raw: text };
+  return text ? JSON.parse(text) : {};
+}

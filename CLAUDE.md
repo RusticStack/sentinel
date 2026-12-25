@@ -1,74 +1,56 @@
-# Working on Sentinel
+# CLAUDE.md
 
-Sentinel is a performance-first, self-hosted Rust CI engine. [TODO.md](TODO.md) is the tracker (work in waves), [plan.md](plan.md) the design reference, `docs/` the contracts. Read a doc only when the task touches it. Designs that are written and deliberately not built are listed under [open designs](docs/designs.md).
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
-**Rule one: write the most optimized code possible.** No allocation, copy, syscall, lock or database round trip the work does not require; data structures fit the access pattern; measurements, not guesses, justify anything slower than the obvious fast path. Correctness and bounded resource usage are never traded for speed.
+Sentinel is a self-hosted CI engine in Rust. Its selling point is speed on machines the user owns. When this file or a page in `docs/` disagrees with the code, follow the code and correct the text in the same change.
 
-## Workflow
+## What decides
 
-- Implement the wave named under **Next wave** in `TODO.md`, item by item. Stop and say so when a wave's **Needs** is missing. Keep task IDs stable.
-- A task is done only when code, docs and verification exist. Never invent a measurement; a blocked item says `Blocked by: <prerequisite>`, a run still going is "in progress".
-- Preserve the boundaries: separate server and worker processes, tenant ownership, durable transitions, bounded resource usage.
-- Commits: conventional prefix (`feat:`, `fix:`, `perf:`, `build:`, `docs:`, `test:`), message describes behavior. Stage only the files you changed. No AI attribution or co-author trailers; disclose AI authorship in the PR description.
-- Pilot work uses operator-controlled forks only. Public records use anonymized host and source labels; addresses, installation IDs and credentials stay untracked.
-- Versioned contracts (pipeline schema, run spec, migrations, error and explain schemas, cursors, worker protocol) change only under [compatibility](docs/compatibility.md).
-- After renaming a heading or moving a doc, run `scripts/check-doc-links.sh`. Headings describe content, not task IDs.
+1. **Never report green for something that was not green.** Correctness, durability and tenant isolation are not traded for anything.
+2. **Speed is the product.** Dispatch, the worker link, logs, caches and the store are hot paths: no allocation, copy, syscall, lock or round trip the work does not need. Back a performance claim with a measurement (`bench/`, `docs/performance.md`), and call anything unmeasured unmeasured.
+3. **Light and clean.** Little memory, no work at rest, few dependencies, one implementation per concept. The toolchain and every dependency stay on their newest release, major versions included, and the code uses what those releases add (`crates/CLAUDE.md`). Replace a dependency when another is faster, safer, lighter or has a clearly better API.
 
-## Where tests run
+There is no release yet, so nothing stored or sent needs compatibility: change the format itself and drop the old one, even where a comment or a doc still says to keep it.
 
-Every test, of any size, runs on a Linux verification host, never on a workstation or in WSL. Local work stops at `cargo fmt-check`, `cargo lint`/`cargo check` and `pnpm -C web typecheck`, one local build at a time. Host details are in git-ignored local configuration ([`.env.example`](.env.example), [development](docs/development.md#where-tests-run)).
+## Checking work
 
-| Host | Role |
-|---|---|
-| `kvm-host` (x86_64, KVM) | default verification, microVM tests, multi-host controller, `pilots-ci` benchmarks |
-| `reference-host` (x86_64, no KVM) | reference benchmarks, rootless-Podman workers |
-| `arm64-host` (arm64, no KVM) | arm64 rootless-Podman worker tests |
+```sh
+scripts/verify/on-host.sh NAME 'cargo lint-linux'
+scripts/verify/on-host.sh NAME 'cargo nextest run --locked --all-features -p sentinel-store --test dispatch part_of_a_test_name'
+scripts/verify/on-host.sh NAME 'cargo test-linux'     # the whole suite: once, at the end
+```
 
-- The hosts also run production services: never stop, restart or reconfigure them, never touch production data or `/srv/sentinel`. Use a disposable checkout under `/var/tmp`, `nice -n 19 ionice -c3`, a bounded `CARGO_BUILD_JOBS`, check `/proc/pressure/cpu` first and skip (record as pending) when the host is loaded. Long runs go detached with a log.
-- Take the shared lock with `flock -o` so child processes do not inherit it. Stop your own processes by PID, never `pkill -f`. Fault injection stays inside Sentinel's processes, network namespaces and loop devices.
-- Align toolchains with `bench/hosts/align-toolchain.sh` and `bench/hosts/build-podman.sh`; never install a package that conflicts with Docker CE.
-- Verify a change with the test binaries that cover it plus `cargo lint-linux`. Full suites run once per wave gate, not per change.
+`on-host.sh` runs the command on a Linux verification host against this checkout, uncommitted changes included, and returns its output and exit code. Each NAME keeps its own incremental build. `-H reference` and `-H arm64` pick another host, `-x` waits for the machine to itself for a measurement. Those hosts also run production services: this script is the only way to use them, and nothing on them is to be started, stopped or changed outside it. On a Linux machine the quoted commands also run directly.
 
-## Commands
+- A green build elsewhere proves little: off Linux most of the worker is compiled out, and without `--all-features` only the portable CLI is built.
+- Tests that need Podman, KVM or a browser are `#[ignore]`d, so a green suite says nothing about running jobs. `crates/sentinel-worker/CLAUDE.md` says how to run the first two, `docs/development.md` the browser ones.
+- Use nextest, not `cargo test`: `.config/nextest.toml` keeps the timing-sensitive suites apart.
+- Web: `pnpm -C web typecheck` and `test:unit` run anywhere; `build`, `test:browser` and `budget` belong in `on-host.sh`.
+- After changing dependencies run `scripts/release/check-inventory.sh --write` (needs cargo-deny and cargo-about). After editing `docs/` run `scripts/check-doc-links.sh`; `pipeline-schema.md`, `recipes.md` and `hash-files.md` are also compiled into the MCP server.
 
-Aliases live in `.cargo/config.toml`, all `--locked` (a dependency change commits `Cargo.lock`). Tests use cargo-nextest.
+## How a job travels
 
-| Purpose | Command |
-|---|---|
-| Portable checks | `cargo fmt-check`, `cargo lint`, `cargo test-cli`, `cargo release-cli`, `cargo licenses`, `cargo advisories` (cargo-deny) |
-| Linux roles | `cargo lint-linux`, `cargo test-server`, `cargo test-worker`, `cargo test-linux`, `cargo release-linux` |
-| Benchmarks | `cargo bench-noop --runtime direct --warm-state warm`; `sentinel-bench --contract <file> --lane <id> --condition <c>` |
-| Web | `pnpm -C web install`, `typecheck`, `build`, `test:unit`; browser test `cargo test -p sentinel-api --test web_browser -- --ignored` |
-| pnpm workspace | `pnpm install` at the root (members `web` and `ai`), `pnpm typecheck`, `pnpm test:unit` |
+- `sentinel-intake` records a webhook, poll or schedule before it does any work, then reads and compiles the pipeline at that exact commit. `sentinel-store` turns it into a run, its jobs and an immutable run spec.
+- The dispatcher in `sentinel-link` places jobs with `store::dispatch` and offers them over a connection the worker opened. An offer carries a lease and a fence. Every message that changes the attempt's state names the fence, and a stale one changes nothing. Logs and artifacts name the attempt and are checked against the worker that holds it.
+- `sentinel-worker` runs the attempt and reports it. The controller applies each report in one transaction, with everything that follows from it: dependent jobs, concurrency locks, GitHub checks, outcomes.
+- Commits wake whoever waits. Event streams, long polls and the GitHub outbox in `sentinel-checks` listen to `Store::changes`, log followers also to the log store's own; do not add polling beside them.
 
-Suites that need more than the toolchain are `#[ignore]`d: ask for them with `--run-ignored all`. Podman suites need `SENTINEL_PODMAN_TESTS=1` as the rootless account; microVM suites need `SENTINEL_MICROVM_TESTS=1` on `kvm-host`.
+Something a job can newly declare or report crosses all of these: `sentinel-pipeline` (schema, compiler, run spec), `sentinel-protocol` (attempt summary), `sentinel-link` (message), `sentinel-store`, `sentinel-api`, then `web/src/api`. A field that stops halfway is a bug nobody sees.
 
-## Layout
+## Rules the code depends on
 
-| Path | Contents |
-|---|---|
-| `crates/sentinel-core` | IDs, state machine, failure classes |
-| `crates/sentinel-protocol` | errors, idempotency, cursors, limits, negotiation, guest-agent framing |
-| `crates/sentinel-pipeline` | `.sentinel.yml` loader, schema, compiler |
-| `crates/sentinel-store` | SQLite metadata store (single durable writer), dispatch, logs, objects, retention, backup |
-| `crates/sentinel-auth` | passwords, opaque secrets, cookies/CSRF, TOTP, sealed storage |
-| `crates/sentinel-api` | the controller's HTTP API |
-| `crates/sentinel-link` | worker link (mutual TLS, framing, controller dispatch loop, worker reconnect, Tailcat) |
-| `crates/sentinel-worker` | Linux executor: workspaces, checkout, rootless Podman, Firecracker microVMs, log spool |
-| `crates/sentinel-agent` | static guest agent for microVMs |
-| `crates/sentinel-git`, `-intake`, `-github`, `-checks`, `-mail`, `-s3`, `-cache`, `-registry` | Git, run intake, GitHub sign-in, Checks outbox, email, S3, worker cache, registry pull-through cache |
-| `crates/sentinel` | CLI, host-local `admin`, Linux `server`/`worker` roles |
-| `crates/sentinel-bench`, `-probes` | benchmark runner and B11 harness, feasibility probes |
-| `web/` | `sentinel-web` (TanStack Start, React, Tailwind v4, pnpm), its own Node process |
-| `ai/` | `sentinel-ai` (Effect 4, exact pins), its own Node process: consumes AI requests and speaks to a provider |
-| `bench/` | benchmark records, frozen contracts, harnesses, host setup |
-| `examples/` | sanitized configs, deployment examples, pilot pipelines |
+- The controller never runs repository code. While it waits for a peer it holds no handler permit, database reader or lock.
+- Queues, rows, retries, memory, disk and time all have a bound. One tenant, one bad row or one slow peer must not stop the others.
+- Text from a repository or a job is hostile, and so is every path a job could write.
+- Secrets, tokens and configuration contents stay out of logs, errors, process arguments and URLs.
+- Durations and deadlines use the steady clock (`UnixMillis::steady`). Wall-clock time is for display, schedules, retention and credential expiry. A value that was not measured is absent, never zero.
 
-## Conventions
+## Working here
 
-- Rust 1.97, edition 2024, `unsafe_op_in_unsafe_fn = deny`; every `unsafe` block has a `// SAFETY:` comment.
-- Durations are monotonic nanoseconds; wall-clock time is provenance only. Unmeasured fields are absent, never zero.
-- Diagnostics never echo configuration or payloads that may hold credentials.
-- Tests cover behavior and failure paths, not the implementation's shape.
-- Sandboxes follow the host: rootless Podman without KVM, Firecracker for Linux guests on KVM hosts. No QEMU. Jobs have no network unless the worker sets `job_network = "egress"`.
-- One GitHub App; features needing more permissions ask for them only when a tenant enables them.
+- The fakes for GitHub, registries and Podman encode our own assumptions, and bugs have hidden behind that. Take their behaviour from the real documentation or a recorded response, and say which in the test.
+- A fix comes with a test that failed before it.
+- Comments state a reason, an invariant or a trap. Leave out history, dates, task numbers and what the code already says.
+- Docs describe present behaviour for one kind of reader. Evidence and history go into the pull request.
+- Commit subjects start with `feat:`, `fix:`, `perf:`, `refactor:`, `build:`, `docs:` or `test:` and say what changes for a user or operator. Commits carry no AI attribution; the pull request says it instead.
+- Until the first release, merge once the suite has passed on a verification host, without waiting for CI. A red `main` comes before new work. Delete the branch after merging.
+- The repository is public: no real host names, addresses, account names or private repository names, and no steps to exploit something just fixed.

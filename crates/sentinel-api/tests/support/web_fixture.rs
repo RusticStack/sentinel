@@ -3,9 +3,9 @@
 use std::sync::Arc;
 
 use sentinel_core::{
-    AiRequestId, AttemptId, Event, FailureClass, Fence, JobId, PoolId, RepoId, RunId, TenantId,
-    UnixMillis, UserId, WorkerId,
-    auth::{Namespace, Permissions as P, Principal, Role, Scopes},
+    AttemptId, Event, FailureClass, Fence, JobId, PoolId, RepoId, RunId, TenantId, UnixMillis,
+    UserId, WorkerId,
+    auth::{Namespace, Permissions as P, Principal, Role},
 };
 use sentinel_link::{controller::Controller, identity::Identity};
 use sentinel_pipeline::{PinnedSource, RunSpec, compile_str};
@@ -15,7 +15,7 @@ use sentinel_protocol::{
     summary::{AttemptSummary, CacheRecord, StepOutcome, StepRecord},
 };
 use sentinel_store::{
-    Durability, Store, ai, artifacts,
+    Durability, Store, artifacts,
     auth::{self as authz, Authority, NamespaceKind},
     checks, dispatch, jobs, local_auth,
     logs::LogStore,
@@ -41,8 +41,6 @@ const PNG: &[u8] = &[
     0x05, 0x00, 0x01, 0x0d, 0x0a, 0x2d, 0xb4, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae,
     0x42, 0x60, 0x82,
 ];
-/// The controller's Tailcat address the fixture writes for worker enrollment. A credential: tests assert it never leaks.
-pub const TAILCAT_ADDRESS: &str = "tcQ2w3E4r5T6y7U8i9O0p1A2s3D4f5G6h7J8";
 const BUSYBOX: &str = "docker.io/library/busybox@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662";
 
 /// What `Fixture::seed_step_up_users` made, for the browser script's configuration.
@@ -372,50 +370,30 @@ fn write_log(
     }
 }
 
-/// Worker enrollment, as a controller with a Tailcat helper pinned and an `api_url` would offer it: workers redeem at the
-/// web origin (a loopback address in tests), so the enrollment page can be driven end to end.
-fn worker_bootstrap(
+/// A controller that can enroll workers: they redeem at the web origin (a loopback address in tests), so the page can
+/// be driven end to end.
+fn worker_setup(
     dir: &std::path::Path,
     origin: Option<&str>,
-) -> Arc<sentinel_api::WorkerBootstrap> {
-    use sentinel_api::{Pin, TailcatRelease, WorkerBootstrap, WorkerBootstrapSettings};
-    let address_file = dir.join("tailcat-address");
-    std::fs::write(
-        &address_file,
-        format!(
-            "{TAILCAT_ADDRESS}
-"
-        ),
-    )
-    .unwrap();
-    let digest = |byte: &str| byte.repeat(64);
-    Arc::new(
-        WorkerBootstrap::new(WorkerBootstrapSettings {
-            controller: "10.0.0.5:7443".parse().unwrap(),
-            fingerprint: digest("d"),
-            release_url: "https://releases.example.test/sentinel/0.1.0".into(),
-            release_sums: format!(
-                "{}  sentinel-0.1.0-x86_64-linux-worker.tar.gz
-{}  sentinel-0.1.0-aarch64-linux-worker.tar.gz
-",
-                digest("a"),
-                digest("b")
-            ),
-            tailcat: Some(TailcatRelease {
-                version: "0.6.0".into(),
-                x86_64: Some(Pin {
-                    url: "https://releases.example.test/tailcat/0.6.0/tailcat-linux-amd64".into(),
-                    sha256: digest("c"),
-                }),
-                aarch64: None,
-                derpmap_url: None,
-                region: None,
-            }),
-            tailcat_address_file: Some(address_file),
-            api_url: Some(origin.unwrap_or("http://127.0.0.1:8080").to_owned()),
-        })
-        .unwrap(),
-    )
+    controller: &Controller,
+) -> Arc<sentinel_api::WorkerSetup> {
+    use sentinel_api::{WorkerSetup, WorkerSetupSettings, archive_name};
+    let releases = dir.join("workers");
+    std::fs::create_dir_all(&releases).unwrap();
+    let mut sums = String::new();
+    for (arch, digit) in [("x86_64", "a"), ("aarch64", "b")] {
+        std::fs::write(releases.join(archive_name(arch)), arch).unwrap();
+        sums.push_str(&format!("{}  {}\n", digit.repeat(64), archive_name(arch)));
+    }
+    std::fs::write(releases.join("SHA256SUMS"), sums).unwrap();
+    Arc::new(WorkerSetup::new(WorkerSetupSettings {
+        public_url: Some(origin.unwrap_or("http://127.0.0.1:8080").to_owned()),
+        address: Some("ci.example.test:7443".parse().unwrap()),
+        listen: controller.local_addr(),
+        fingerprint: controller.fingerprint(),
+        releases,
+        mirror: None,
+    }))
 }
 
 impl Fixture {
@@ -602,7 +580,7 @@ impl Fixture {
             "127.0.0.1:0".parse().unwrap(),
         )
         .unwrap();
-        let worker_bootstrap = worker_bootstrap(dir.path(), public_url.as_deref());
+        let worker_setup = worker_setup(dir.path(), public_url.as_deref(), &controller);
         let server = sentinel_api::Server::start_with(
             sentinel_api::Config {
                 listen: "127.0.0.1:0".parse().unwrap(),
@@ -619,7 +597,7 @@ impl Fixture {
                 trusted_proxies: sentinel_api::TrustedProxy::loopback(),
             },
             sentinel_api::Options {
-                worker_bootstrap: Some(worker_bootstrap),
+                worker_setup: Some(worker_setup),
                 ..options
             },
         )
@@ -1029,112 +1007,6 @@ impl Fixture {
         );
     }
 
-    /// A stored failure analysis for the failed job (Y05), with the AI policy that admits it: one claim
-    /// citing the failure's own diagnostic and log frame, so the run page's failure view has something
-    /// real to resolve. `web/test/ui.mjs` drives the panel from it; it is kept out of `serving` because
-    /// AI is off there, which is the default a deployment starts with.
-    pub fn seed_analysis(&self) -> AttemptId {
-        use sentinel_protocol::analysis::{Analysis, Citation, Claim, Evidence};
-        let (attempt, _) = self.attempts["beta"];
-        let (diamond, job) = (self.diamond, self.jobs["beta"]);
-        // A frame of the failed step, which is the window the evidence bundle serves and the only
-        // place a citation can resolve: the newest frame the step wrote.
-        let page = self
-            .logs
-            .newest_page(
-                diamond,
-                job,
-                attempt,
-                sentinel_store::logs::Page {
-                    limit: 64,
-                    bytes: 1 << 20,
-                    scan: 1 << 20,
-                },
-                Some(1),
-            )
-            .unwrap();
-        let sequence = page
-            .frames
-            .iter()
-            .rev()
-            .map(|frame| frame.seq)
-            .next()
-            .unwrap_or(1);
-        let document = Analysis {
-            summary: "the checkout request returned 500 where its test expects 200.".into(),
-            claims: vec![Claim {
-                text: "TestCheckout failed on the status its request returned.".into(),
-                citations: vec![
-                    Citation {
-                        attempt,
-                        evidence: Evidence::Diagnostic { id: 1 },
-                    },
-                    Citation {
-                        attempt,
-                        evidence: Evidence::Log { sequence },
-                    },
-                ],
-            }],
-        }
-        .encode();
-        let (tenant, repo, root) = (self.acme, self.app, self.root);
-        let now = UnixMillis::now();
-        self.store
-            .writer()
-            .write(move |tx| {
-                let mut providers = ai::Providers::NONE;
-                providers.insert(ai::Provider::Local);
-                let platform = Principal::new(root, P::ALL, None, None);
-                ai::set_deployment(
-                    tx,
-                    Authority::Credential {
-                        principal: platform,
-                        stepped_up: true,
-                    },
-                    ai::Deployment {
-                        enabled: true,
-                        providers,
-                    },
-                    now,
-                )?;
-                ai::set_tenant(
-                    tx,
-                    Authority::Credential {
-                        principal: Principal::new(root, P::ALL, Some(tenant), None),
-                        stepped_up: true,
-                    },
-                    tenant,
-                    ai::Tenant {
-                        enabled: true,
-                        data_policy: ai::DataPolicy::LocalOnly,
-                        budgets: ai::Budgets::default(),
-                        auto_analysis: false,
-                    },
-                    now,
-                )?;
-                tx.execute(
-                    "INSERT INTO ai_requests(id, tenant_id, repo_id, attempt_id, requester_id,
-                        requester_scopes, provider, data_policy, origin, state_code, outcome,
-                        result, created_ms, deadline_ms, settled_ms)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, 0, 1, 3, 2, ?7, ?8, ?9, ?8)",
-                    (
-                        AiRequestId::new().as_bytes().as_slice(),
-                        tenant.as_bytes(),
-                        repo.as_bytes(),
-                        attempt.as_bytes(),
-                        root.as_bytes(),
-                        Scopes::READ_ONLY.bits(),
-                        document.as_str(),
-                        now.0 - 1_000,
-                        now.0 + 60_000,
-                    ),
-                )?;
-                Ok(())
-            })
-            .unwrap();
-        attempt
-    }
-
     /// Accounts for the step-up and shown-once browser checks (`web/test/ui.mjs`), kept out of `serving` because
     /// they add members to `acme` that other tests count. Both administer `acme` and sign in with `PASSWORD`:
     /// `ivy`'s session is the one the five-wrong-proofs scenario ends, `mia` has an enrolled authenticator.
@@ -1191,7 +1063,7 @@ impl Fixture {
         // The oldest code still accepted: the code the browser computes later is always from a newer step, so the
         // replay guard (a step is accepted once) never refuses it.
         let seconds = now.0 as u64 / 1000;
-        let code = seed.code_at(seconds - 30).unwrap();
+        let code = seed.code_at(seconds - 30);
         let recovery = mfa::confirm_enrollment_host_local(&self.store, &key, mia, &code, now)
             .unwrap()
             .iter()

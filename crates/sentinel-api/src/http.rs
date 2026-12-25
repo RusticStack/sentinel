@@ -275,6 +275,7 @@ fn reason(status: u16) -> &'static str {
         206 => "Partial Content",
         302 => "Found",
         303 => "See Other",
+        304 => "Not Modified",
         400 => "Bad Request",
         401 => "Unauthorized",
         403 => "Forbidden",
@@ -590,6 +591,7 @@ struct Head {
     length: Option<u64>,
     chunked: bool,
     close: bool,
+    http11: bool,
     expect_continue: bool,
 }
 
@@ -632,11 +634,12 @@ fn head(
         }
         _ => return Err(HeadErr::Status(400)),
     };
-    let mut close = match version {
-        "HTTP/1.1" => false,
-        "HTTP/1.0" => true,
+    let http11 = match version {
+        "HTTP/1.1" => true,
+        "HTTP/1.0" => false,
         _ => return Err(HeadErr::Status(505)),
     };
+    let mut close = !http11;
     let url = if target.starts_with('/') {
         target
     } else if let Some(rest) = target
@@ -701,7 +704,7 @@ fn head(
         // Duplicate or conflicting length signals are the request-smuggling shape: refuse, never pick one.
         return Err(HeadErr::Status(400));
     }
-    if version == "HTTP/1.1" && !host {
+    if http11 && !host {
         return Err(HeadErr::Status(400));
     }
     if keep_alive {
@@ -714,6 +717,7 @@ fn head(
         length,
         chunked,
         close,
+        http11,
         expect_continue,
     })
 }
@@ -726,25 +730,36 @@ fn parse_digits(text: &str, radix: u32) -> Option<u64> {
     u64::from_str_radix(text, radix).ok()
 }
 
-/// Bounds how long a client may take over a response: no single write waits past `stall`, and all of them
-/// together wait at most `stall` plus the time `rate` allows for the bytes already taken. Only time spent
-/// waiting for the client counts, never the time the response's source needs to produce its bytes.
+/// How long a client may take over a response: no single write waits past `stall`, and all of them together wait at
+/// most `stall` plus the time `rate` allows for the bytes already taken. Only time spent waiting for the client
+/// counts, never the time the response's source needs to produce its bytes.
+#[derive(Default)]
+pub(crate) struct Pace {
+    pub waited: Duration,
+    pub written: u64,
+}
+
+impl Pace {
+    /// How long the next write may wait.
+    pub(crate) fn allowed(&self, stall: Duration, rate: u64) -> Duration {
+        let earned = Duration::from_millis(self.written.saturating_mul(1_000) / rate.max(1));
+        (stall + earned).saturating_sub(self.waited).min(stall)
+    }
+}
+
+/// Holds a client to its [`Pace`] over blocking writes.
 struct Stall<'a> {
     w: &'a TcpStream,
     stop: &'a AtomicBool,
     poll: Duration,
     stall: Duration,
     rate: u64,
-    waited: Duration,
-    written: u64,
+    pace: Pace,
 }
 
 impl Write for Stall<'_> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        let earned = Duration::from_millis(self.written.saturating_mul(1_000) / self.rate.max(1));
-        let allowed = (self.stall + earned)
-            .saturating_sub(self.waited)
-            .min(self.stall);
+        let allowed = self.pace.allowed(self.stall, self.rate);
         let entered = Instant::now();
         loop {
             let waited = entered.elapsed();
@@ -756,8 +771,8 @@ impl Write for Stall<'_> {
             match self.w.write(buf) {
                 Ok(0) => return Err(io::Error::new(io::ErrorKind::WriteZero, "write")),
                 Ok(n) => {
-                    self.waited += entered.elapsed();
-                    self.written += n as u64;
+                    self.pace.waited += entered.elapsed();
+                    self.pace.written += n as u64;
                     return Ok(n);
                 }
                 Err(e) if timed_out(&e) => {
@@ -787,6 +802,7 @@ pub(crate) struct Request<'a> {
     stall: Duration,
     rate: u64,
     close: bool,
+    http11: bool,
     responded: bool,
     /// Set only on a child request made after the outer MCP bearer was checked; network requests never set it.
     trusted_identity: Option<crate::auth::Identity>,
@@ -975,6 +991,7 @@ impl Request<'_> {
             stall: self.stall,
             rate: self.rate,
             close: true,
+            http11: self.http11,
             responded: false,
             trusted_identity: Some(identity),
             handler: self.handler,
@@ -1002,7 +1019,10 @@ impl Request<'_> {
         for h in &response.headers {
             let _ = write!(head, "{}: {}\r\n", h.field.0, h.value.0);
         }
-        if let Some(len) = response.len {
+        // A 304 has no body, and a length on it would claim to be the document's.
+        if let Some(len) = response.len
+            && response.status != 304
+        {
             let _ = write!(head, "content-length: {len}\r\n");
         }
         if close {
@@ -1015,8 +1035,7 @@ impl Request<'_> {
             poll: self.poll,
             stall: self.stall,
             rate: self.rate,
-            waited: Duration::ZERO,
-            written: 0,
+            pace: Pace::default(),
         };
         writer.write_all(head.as_bytes())?;
         if self.method != "HEAD" {
@@ -1045,9 +1064,42 @@ impl Request<'_> {
         Ok(())
     }
 
+    /// Gives the connection up to whoever writes the rest of the answer, `head` first: the request is over, and its
+    /// thread, handler permit and connection slot go back.
+    pub(crate) fn detach(&mut self, headers: &[Header]) -> io::Result<Detached> {
+        if self.responded {
+            return Err(io::Error::other("responded twice"));
+        }
+        let socket = self.writer.try_clone()?;
+        self.responded = true;
+        self.close = true;
+        self.yield_handler();
+        let mut head = String::with_capacity(256);
+        head.push_str("HTTP/1.1 200 OK\r\n");
+        for h in headers {
+            let _ = write!(head, "{}: {}\r\n", h.field.0, h.value.0);
+        }
+        if self.http11 {
+            head.push_str("transfer-encoding: chunked\r\n");
+        }
+        head.push_str("connection: close\r\n\r\n");
+        Ok(Detached {
+            socket,
+            head: head.into_bytes(),
+            chunked: self.http11,
+        })
+    }
+
     fn must_close(&self) -> bool {
         self.close || !self.body.drained()
     }
+}
+
+pub(crate) struct Detached {
+    pub socket: TcpStream,
+    pub head: Vec<u8>,
+    /// The body is chunked, so its end can be told from a cut; an HTTP/1.0 client reads until the close.
+    pub chunked: bool,
 }
 
 fn refuse(stream: &TcpStream, status: u16) {
@@ -1349,8 +1401,7 @@ fn connection(
                 poll: tune.poll,
                 stall: tune.write_stall,
                 rate: tune.write_rate,
-                waited: Duration::ZERO,
-                written: 0,
+                pace: Pace::default(),
             })
             .write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
             .is_err()
@@ -1405,6 +1456,7 @@ fn connection(
             stall: tune.write_stall,
             rate: tune.write_rate,
             close: head.close,
+            http11: head.http11,
             responded: false,
             trusted_identity: None,
             handler: &handler,
@@ -1653,6 +1705,7 @@ mod tests {
             stall: Duration::from_secs(1),
             rate: 16 << 10,
             close: false,
+            http11: true,
             responded: false,
             trusted_identity: None,
             handler: &handler,
@@ -1683,6 +1736,7 @@ mod tests {
             stall: Duration::from_secs(1),
             rate: 16 << 10,
             close: false,
+            http11: true,
             responded: false,
             trusted_identity: None,
             handler: &handler,

@@ -597,6 +597,16 @@ fn probes(t: &Target) -> Vec<Probe> {
     let mut failure = get(v1(&format!("/attempts/{}/failure", t.attempt)));
     failure.owner_reads = false;
     list.push(failure);
+    // Not read as the owner here: a stream of a live run does not end.
+    for path in [
+        format!("/runs/{}/events", t.run),
+        format!("/attempts/{}/logs/stream", t.attempt),
+    ] {
+        let mut stream = get(v1(&path));
+        stream.owner_reads = false;
+        list.push(stream);
+    }
+    list.push(get(v1(&format!("/runs?repository={org}/{repo}"))));
     let mut secret_headers = vec![("if-match", "1"), ("idempotency-key", "isolation")];
     let mut put = change(
         "PUT",
@@ -1104,7 +1114,7 @@ fn a_log_cursor_belongs_to_its_tenant_and_authorization_is_asked_first() {
         &d.base,
         "GET",
         &format!(
-            "/api/v1/tenants/{}/repos/{}/runs?before={}",
+            "/api/v1/tenants/{}/repos/{}/runs?after=1.{}",
             carlos.target.org, carlos.target.repo, olivia.target.run
         ),
         &Body::None,
@@ -1115,7 +1125,7 @@ fn a_log_cursor_belongs_to_its_tenant_and_authorization_is_asked_first() {
         &d.base,
         "GET",
         &format!(
-            "/api/v1/tenants/{}/repos/{}/runs?before={}",
+            "/api/v1/tenants/{}/repos/{}/runs?after=1.{}",
             carlos.target.org,
             carlos.target.repo,
             RunId::new()
@@ -1125,7 +1135,7 @@ fn a_log_cursor_belongs_to_its_tenant_and_authorization_is_asked_first() {
         &[],
     );
     assert_eq!(status, guess_status, "{runs} / {guess_runs}");
-    assert_eq!(runs["code"], guess_runs["code"]);
+    assert_eq!(runs, guess_runs);
 }
 
 #[test]

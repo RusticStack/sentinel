@@ -1,17 +1,20 @@
-//! The host-local runner-mode command (AR01), against a real controller database: what the
-//! deployment serves, what the App's installations still lack, and the switch refused until
-//! nothing is missing.
+//! The host-local runner-mode command, against a real controller database: what the deployment serves, what the
+//! App's installations still lack, and the switch refused until nothing is missing and GitHub calls a repository of
+//! the tenant private.
 
 #![cfg(all(target_os = "linux", feature = "server"))]
 
 use std::{
     io::Write,
+    os::unix::fs::PermissionsExt,
     path::Path,
     process::{Command, Output, Stdio},
 };
 
-use sentinel_core::{TenantId, UnixMillis};
-use sentinel_store::{Durability, Store, lookup, sources_forge};
+use sentinel_core::{InstallationId, RepoId, TenantId, UnixMillis, UserId};
+use sentinel_github::fake::FakeGithub;
+use sentinel_protocol::source::{Binding, Credential};
+use sentinel_store::{Durability, Store, lookup, registration::Authority, sources, sources_forge};
 
 const PASSWORD: &str = "correct horse battery staple";
 
@@ -106,6 +109,99 @@ impl Controller<'_> {
             .unwrap();
     }
 
+    /// A GitHub App configured by files, whose GitHub is a fake that knows the installation.
+    fn github_app(&self) -> FakeGithub {
+        let github = FakeGithub::start("client-secret");
+        github.add_installation(
+            42,
+            &serde_json::json!({
+                "id": 42,
+                "app_id": 1,
+                "suspended_at": null,
+                "account": {"id": 73, "login": "account", "type": "Organization"},
+                "permissions": {
+                    "contents": "read",
+                    "checks": "write",
+                    "actions": "read",
+                    "organization_self_hosted_runners": "write",
+                },
+            })
+            .to_string(),
+        );
+        let key = self.dir.join("app.pem");
+        let made = Command::new("openssl")
+            .args([
+                "genpkey",
+                "-algorithm",
+                "RSA",
+                "-pkeyopt",
+                "rsa_keygen_bits:2048",
+                "-out",
+            ])
+            .arg(&key)
+            .output()
+            .expect("the openssl CLI must be installed to generate the test-only App key");
+        assert!(made.status.success(), "openssl genpkey failed");
+        let config = self.dir.join("github-app.json");
+        std::fs::write(
+            &config,
+            serde_json::json!({
+                "app_id": 1,
+                "private_key_file": key,
+                "api_url": github.base(),
+            })
+            .to_string(),
+        )
+        .unwrap();
+        for file in [key, config] {
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        github
+    }
+
+    /// Binds a repository of the tenant to GitHub's repository 91 through the installation.
+    fn bind(&self, tenant: TenantId) {
+        let store = Store::open(self.dir.join("metadata.sqlite"), Durability::Full).unwrap();
+        let key_path = self.dir.join("test.key");
+        sentinel_auth::sealed::Key::create(&key_path).unwrap();
+        let key = sentinel_auth::sealed::Key::load(&key_path).unwrap();
+        let now = UnixMillis::now();
+        store
+            .writer()
+            .write(move |tx| {
+                let repo = RepoId::new();
+                sentinel_store::jobs::insert_repo(tx, tenant, repo, "widget", now)?;
+                let (installation, user) = tx.query_row(
+                    "SELECT (SELECT id FROM installations WHERE external_id = '42'),
+                            (SELECT id FROM users LIMIT 1)",
+                    [],
+                    |r| Ok((r.get::<_, [u8; 16]>(0)?, r.get::<_, [u8; 16]>(1)?)),
+                )?;
+                let binding = Binding {
+                    remote: "https://github.com/account/widget.git".into(),
+                    allowed_refs: vec!["refs/heads/main".into()],
+                    pipeline_path: ".sentinel.yml".into(),
+                    trust: String::new(),
+                };
+                sources::bind(
+                    tx,
+                    Authority::HostLocal,
+                    Some(UserId::from_bytes(user).unwrap()),
+                    sources::Update {
+                        repo,
+                        expected: 0,
+                        binding: &binding,
+                        credential: &Credential::Public,
+                        forge: Some((InstallationId::from_bytes(installation).unwrap(), 91)),
+                    },
+                    &["https://github.com".into()],
+                    &key,
+                    now,
+                )
+            })
+            .unwrap();
+    }
+
     fn tenant(&self) -> TenantId {
         let store = Store::open(self.dir.join("metadata.sqlite"), Durability::Full).unwrap();
         store.read(|c| lookup::tenant_by_slug(c, "acme")).unwrap()
@@ -194,8 +290,43 @@ fn the_command_shows_the_switch_and_refuses_it_until_the_installations_grant_wha
         "{shown}"
     );
 
-    // With both granted the switch is accepted, and a repeat changes nothing.
+    // With both granted GitHub is asked which repositories are private; without an App nobody can.
     c.installation(tenant, sentinel_core::RunnerPermissions::ALL);
+    let enable = || {
+        c.admin(
+            &[
+                "runner-mode",
+                "set",
+                "--tenant",
+                "acme",
+                "--enabled",
+                "true",
+            ],
+            PASSWORD,
+        )
+    };
+    let refused = text(&enable().stderr);
+    assert!(refused.contains("no GitHub App is configured"), "{refused}");
+    let github = c.github_app();
+    c.bind(tenant);
+    let repository = |visibility: &str| {
+        serde_json::json!({
+            "id": 91,
+            "private": visibility != "public",
+            "visibility": visibility,
+        })
+        .to_string()
+    };
+    github.add_repository(91, &repository("public"));
+    let refused = text(&enable().stderr);
+    assert!(
+        refused.contains("https://github.com/account/widget.git")
+            && refused.contains("runner mode serves private repositories only"),
+        "{refused}"
+    );
+    github.add_repository(91, &repository("private"));
+
+    // A repeat changes nothing.
     let set = c.ok(&[
         "runner-mode",
         "set",
@@ -249,12 +380,12 @@ fn an_unknown_tenant_and_an_unreadable_class_policy_are_refused_by_name() {
     // The classes this deployment serves are its own file, read by the command it is asked of.
     std::fs::write(
         dir.path().join("runner-classes.json"),
-        br#"{"classes": ["sentinel-2vcpu-ubuntu-2404", "sentinel-4vcpu-windows-2025"]}"#,
+        br#"{"classes": ["sentinel-2vcpu-ubuntu-2404", "sentinel-4vcpu-ubuntu-2404-arm"]}"#,
     )
     .unwrap();
     let shown = text(&c.ok(&["runner-mode", "show", "--tenant", "acme"]).stdout);
     assert!(
-        shown.contains("classes: sentinel-2vcpu-ubuntu-2404, sentinel-4vcpu-windows-2025"),
+        shown.contains("classes: sentinel-2vcpu-ubuntu-2404, sentinel-4vcpu-ubuntu-2404-arm"),
         "{shown}"
     );
     std::fs::write(
@@ -307,72 +438,4 @@ fn an_unknown_tenant_and_an_unreadable_class_policy_are_refused_by_name() {
             text(&shown.stderr)
         );
     }
-}
-
-#[test]
-fn the_fork_opt_in_and_the_fork_pool_are_switched_and_refused_by_name() {
-    let dir = tempfile::tempdir().unwrap();
-    let c = controller(dir.path());
-    let tenant = c.tenant();
-
-    // Offering fork jobs needs runner mode: a tenant that serves no runner has nothing to serve
-    // them from, and the command says so instead of storing a setting nothing reads.
-    let refused = c.admin(
-        &[
-            "runner-mode",
-            "fork-prs",
-            "--tenant",
-            "acme",
-            "--enabled",
-            "true",
-        ],
-        PASSWORD,
-    );
-    assert!(!refused.status.success());
-    assert!(
-        text(&refused.stderr).contains("fork pull requests need runner mode on"),
-        "{}",
-        text(&refused.stderr)
-    );
-
-    c.installation(tenant, sentinel_core::RunnerPermissions::ALL);
-    c.ok(&[
-        "runner-mode",
-        "set",
-        "--tenant",
-        "acme",
-        "--enabled",
-        "true",
-    ]);
-    let served = c.ok(&[
-        "runner-mode",
-        "fork-prs",
-        "--tenant",
-        "acme",
-        "--enabled",
-        "true",
-    ]);
-    assert!(
-        text(&served.stdout).contains("leased only on a pool marked"),
-        "{}",
-        text(&served.stdout)
-    );
-    let shown = text(&c.ok(&["runner-mode", "show", "--tenant", "acme"]).stdout);
-    assert!(shown.contains("fork pull requests: served"), "{shown}");
-
-    // A pool is marked as the hostile-fork pool and listed with the mark, and the mark is taken
-    // back the same way.
-    c.ok(&["pool", "create", "--name", "forks"]);
-    c.ok(&["pool", "grant", "--pool", "forks", "--tenant", "acme"]);
-    let marked = c.ok(&["pool", "fork", "--pool", "forks", "--enabled", "true"]);
-    assert!(
-        text(&marked.stderr).contains("fork pull requests only"),
-        "{}",
-        text(&marked.stderr)
-    );
-    let listed = text(&c.ok(&["pool", "list", "--tenant", "acme"]).stdout);
-    assert!(listed.contains("forks shared fork"), "{listed}");
-    c.ok(&["pool", "fork", "--pool", "forks", "--enabled", "false"]);
-    let listed = text(&c.ok(&["pool", "list", "--tenant", "acme"]).stdout);
-    assert!(!listed.contains("shared fork"), "{listed}");
 }
