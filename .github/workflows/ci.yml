@@ -31,7 +31,7 @@ env:
 jobs:
   checks:
     name: checks
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -46,7 +46,7 @@ jobs:
       # cargo-about is pinned because its output is compared byte for byte with the committed inventory.
       - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
         with:
-          tool: cargo-deny@0.22.0,cargo-about@0.9.3,shellcheck@0.12.0
+          tool: cargo-deny@0.22.3,cargo-about@0.9.3,shellcheck@0.12.0
       - name: clippy (all features)
         run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
       - name: clippy (the portable CLI's default features)
@@ -68,7 +68,7 @@ jobs:
 
   linux:
     name: Linux tests
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -80,7 +80,7 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
         with:
-          tool: cargo-nextest@0.9.149
+          tool: cargo-nextest@0.9.154
       # The fixtures commit to real repositories, and git refuses to without an identity.
       - name: a git identity for the fixtures
         run: |
@@ -103,7 +103,7 @@ jobs:
 
   node:
     name: Node
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -113,7 +113,7 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           # The version examples/Containerfile.web builds and runs with.
-          node-version: 22.22.1
+          node-version: 26.15.1
           cache: pnpm
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         if: hashFiles('web/go.mod') != ''
