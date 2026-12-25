@@ -210,7 +210,7 @@ impl Images {
                 .limit(MAX_MANIFEST)
                 .read_to_vec()
                 .map_err(|error| place.unreachable(&error))?;
-            let hash = ring::digest::digest(&ring::digest::SHA256, &body);
+            let hash = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &body);
             let hex: String = hash.as_ref().iter().map(|b| format!("{b:02x}")).collect();
             return Ok(format!("sha256:{hex}"));
         }

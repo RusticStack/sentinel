@@ -1,7 +1,7 @@
 use std::sync::Mutex;
 
 use rusqlite::{
-    params,
+    Connection, params,
     trace::{TraceEvent, TraceEventCodes},
 };
 use sentinel_auth::secret::Secret;
@@ -131,17 +131,18 @@ impl Fixture {
 
     /// Every statement one `issue_session` runs, in order.
     fn session_statements(&self, user: UserId, ms: i64) -> Vec<String> {
-        SQL.lock().unwrap().clear();
-        self.store
-            .writer()
-            .write(move |tx| {
-                tx.trace_v2(TraceEventCodes::SQLITE_TRACE_STMT, Some(record));
-                let issued = local_auth::issue_session(tx, user, Policy::default(), at(ms));
-                tx.trace_v2(TraceEventCodes::empty(), None);
-                issued.map(|_| ())
-            })
+        // The store lends its connections out shared, and a trace needs one of its own.
+        let mut conn = Connection::open(self.dir.path().join("metadata.sqlite")).unwrap();
+        conn.pragma_update(None, "foreign_keys", true).unwrap();
+        sentinel_store::register_functions(&conn).unwrap();
+        conn.trace_v2(TraceEventCodes::SQLITE_TRACE_STMT, Some(record))
             .unwrap();
-        std::mem::take(&mut *SQL.lock().unwrap())
+        let tx = conn.transaction().unwrap();
+        SQL.lock().unwrap().clear();
+        local_auth::issue_session(&tx, user, Policy::default(), at(ms)).unwrap();
+        let statements = std::mem::take(&mut *SQL.lock().unwrap());
+        tx.commit().unwrap();
+        statements
     }
 
     fn tenants_named(&self, slug: &str) -> i64 {

@@ -469,6 +469,7 @@ fn big_summary(n: u64) -> Vec<u8> {
 /// build is the unoptimized test profile, slower than the release the gate describes; `--no-capture` prints every
 /// route's figure beside the bound.
 #[test]
+#[ignore = "measures latency: needs a verification host to itself (on-host.sh -x)"]
 fn the_history_routes_answer_within_200_ms_p95_on_ten_thousand_runs() {
     const RUNS: i64 = 10_000;
     const GATE: Duration = Duration::from_millis(200);

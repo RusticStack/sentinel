@@ -9,7 +9,7 @@ built in Rust for teams that want control of their hardware and their data.
 
 <p>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-2563eb?style=flat-square" alt="MIT license"></a>
-  <a href="rust-toolchain.toml"><img src="https://img.shields.io/badge/rust-1.97.0-b7410e?style=flat-square&logo=rust&logoColor=white" alt="Rust 1.97.0"></a>
+  <a href="rust-toolchain.toml"><img src="https://img.shields.io/badge/rust-1.101.0-b7410e?style=flat-square&logo=rust&logoColor=white" alt="Rust 1.101.0"></a>
   <a href="TODO.md"><img src="https://img.shields.io/badge/status-pre--release-d97706?style=flat-square" alt="Pre-release status"></a>
   <a href="docs/rust-foundation.md#platform-and-feature-matrix"><img src="https://img.shields.io/badge/server_%26_worker-Linux-334155?style=flat-square&logo=linux&logoColor=white" alt="Linux server and worker"></a>
 </p>

@@ -72,7 +72,7 @@ impl Cursor {
             return Err(CursorError::Malformed);
         }
         let mut raw = [0u8; RAW_LEN];
-        for (i, chunk) in b[2..].chunks_exact(2).enumerate() {
+        for (i, chunk) in b[2..].as_chunks::<2>().0.iter().enumerate() {
             raw[i] = (hex_val(chunk[0])? << 4) | hex_val(chunk[1])?;
         }
         if raw[0] != VERSION {

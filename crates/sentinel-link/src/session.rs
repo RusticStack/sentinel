@@ -46,6 +46,7 @@ use sentinel_core::{
     UnixMillis, WorkerId,
 };
 use sentinel_protocol::{
+    bytes::Borrowed,
     cache::Trust,
     limits::{
         MAX_API_BODY_BYTES, MAX_ARTIFACT_BYTES, MAX_ARTIFACT_CHUNK_BYTES, MAX_ARTIFACT_ENTRIES,
@@ -145,6 +146,7 @@ pub enum ClientMessage {
         seq: u64,
         step: u32,
         stream: u8,
+        #[serde(with = "sentinel_protocol::bytes")]
         bytes: Vec<u8>,
     },
     LogEnd {
@@ -169,6 +171,7 @@ pub enum ClientMessage {
     ArtifactData {
         attempt: [u8; 16],
         seq: u32,
+        #[serde(with = "sentinel_protocol::bytes")]
         bytes: Vec<u8>,
     },
     ArtifactEnd {
@@ -265,7 +268,7 @@ impl Serialize for PushRef<'_> {
                 let mut s = serializer.serialize_struct("Push", 3)?;
                 s.serialize_field("attempt", self.0.attempt)?;
                 s.serialize_field("offset", &self.0.offset)?;
-                s.serialize_field("bytes", self.0.bytes)?;
+                s.serialize_field("bytes", &Borrowed(self.0.bytes))?;
                 s.end()
             }
         }
@@ -289,7 +292,7 @@ impl Serialize for LogRef<'_> {
         s.serialize_field("seq", &self.seq)?;
         s.serialize_field("step", &self.step)?;
         s.serialize_field("stream", &self.stream)?;
-        s.serialize_field("bytes", self.bytes)?;
+        s.serialize_field("bytes", &Borrowed(self.bytes))?;
         s.end()
     }
 }
@@ -370,6 +373,7 @@ pub enum ServerMessage {
         attempt: [u8; 16],
         seq: u32,
         last: bool,
+        #[serde(with = "sentinel_protocol::bytes")]
         bytes: Vec<u8>,
     },
     NoSpec {

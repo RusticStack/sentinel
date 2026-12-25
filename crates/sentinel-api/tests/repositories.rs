@@ -385,8 +385,8 @@ impl Deployment {
         })
         .to_string();
         let secret = b"a-webhook-secret-value";
-        let tag = ring::hmac::sign(
-            &ring::hmac::Key::new(ring::hmac::HMAC_SHA256, secret),
+        let tag = aws_lc_rs::hmac::sign(
+            &aws_lc_rs::hmac::Key::new(aws_lc_rs::hmac::HMAC_SHA256, secret),
             push.as_bytes(),
         );
         let hex: String = tag.as_ref().iter().map(|b| format!("{b:02x}")).collect();

@@ -59,7 +59,7 @@ fn code_from(uri: &str, steps: u64) -> String {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_secs();
-    seed.code_at(seconds + steps * 30).unwrap()
+    seed.code_at(seconds + steps * 30)
 }
 
 /// A code from an hour ahead: well formed, and not accepted while the test runs.

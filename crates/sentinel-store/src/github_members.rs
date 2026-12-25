@@ -273,13 +273,13 @@ fn superseded(tx: &Transaction<'_>, check: &Check) -> Result<bool> {
     Ok(current != Some(check.seq))
 }
 
+pub(crate) const UNPARK_SQL: &str = "WITH due AS MATERIALIZED (
+        SELECT tenant_id, user_id FROM github_member_checks
+        WHERE next_ms = ?1 AND checked_ms <= ?2 - ?3 LIMIT ?4)
+    DELETE FROM github_member_checks WHERE (tenant_id, user_id) IN (SELECT * FROM due)";
+
 pub fn enqueue_user(tx: &Transaction<'_>, user: UserId, now: UnixMillis) -> Result<usize> {
-    tx.prepare_cached(
-        "DELETE FROM github_member_checks WHERE (tenant_id, user_id) IN (
-            SELECT tenant_id, user_id FROM github_member_checks
-            WHERE next_ms = ?1 AND checked_ms <= ?2 - ?3 LIMIT ?4)",
-    )?
-    .execute(params![
+    tx.prepare_cached(UNPARK_SQL)?.execute(params![
         PARKED_MS,
         now.0,
         MIN_ON_DEMAND_GAP_MS,

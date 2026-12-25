@@ -112,7 +112,7 @@ fn a_registry_that_does_not_state_the_digest_is_read() {
     registry.silent();
     let images = Images::of_origin(&registry.origin);
     // sha256 of the manifest's bytes.
-    let hash = ring::digest::digest(&ring::digest::SHA256, registry::MANIFEST.as_bytes());
+    let hash = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, registry::MANIFEST.as_bytes());
     let hex: String = hash.as_ref().iter().map(|b| format!("{b:02x}")).collect();
     assert_eq!(
         images.digest(&wanted("ghcr.io/acme/ci:v1")),
