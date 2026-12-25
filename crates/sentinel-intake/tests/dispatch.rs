@@ -17,7 +17,7 @@ use sentinel_core::{
 };
 use sentinel_intake::{
     Outcome, Resolver,
-    resolve::{Config, Fetch},
+    resolve::{AncestryRequest, Config, Fetch, FileRequest, MergeRequest},
 };
 use sentinel_protocol::source::{Binding, Credential};
 use sentinel_store::{
@@ -967,6 +967,141 @@ fn a_tag_becomes_the_digest_it_had_when_the_run_was_created() {
         })
         .unwrap();
     assert_eq!(image(run).digest, Some(digest("a")));
+}
+
+/// Gives every commit the same pipeline.
+struct Text(&'static str);
+
+impl Fetch for Text {
+    fn file_at(
+        &self,
+        request: FileRequest<'_>,
+    ) -> Result<sentinel_git::FetchedFile, sentinel_git::Error> {
+        Ok(sentinel_git::FetchedFile {
+            commit: request.sha.to_owned(),
+            bytes: self.0.as_bytes().to_vec(),
+        })
+    }
+
+    fn merge_at(
+        &self,
+        _: MergeRequest<'_>,
+    ) -> Result<sentinel_git::FetchedFile, sentinel_git::Error> {
+        Err(sentinel_git::Error::Merge)
+    }
+
+    fn is_ancestor(&self, _: AncestryRequest<'_>) -> Result<bool, sentinel_git::Error> {
+        Ok(false)
+    }
+}
+
+#[test]
+fn a_private_image_is_resolved_with_the_job_s_credential_for_an_authenticated_event_only() {
+    prerequisites();
+    let f = fixture();
+    let digest = format!("sha256:{}", "c".repeat(64));
+    f.registry.tag("acme/ci:1", &digest);
+    f.registry.private("acme/ci", "dTpw");
+    let owner = f
+        .store
+        .read(|c| Ok(c.query_row("SELECT id FROM users LIMIT 1", [], |r| r.get(0))?))
+        .map(|id| UserId::from_bytes(id).unwrap())
+        .unwrap();
+    let (tenant, repo, key) = (f.tenant, f.repo, Arc::clone(&f.key));
+    f.store
+        .writer()
+        .write(move |tx| {
+            use sentinel_store::secrets::{self, Scope};
+            let principal = Principal::new(owner, Permissions::ALL, None, None);
+            let admin = sentinel_core::auth::Role::TenantAdmin;
+            auth::set_membership(tx, principal, tenant, owner, admin)?;
+            let now = UnixMillis::now();
+            let update = secrets::Update {
+                scope: Scope::Repo(repo),
+                name: "REGISTRY",
+                expected: 0,
+                value: br#"{"auths":{"ghcr.io":{"auth":"dTpw"}}}"#,
+            };
+            let secret = secrets::put(tx, principal, update, &key, now)?.id;
+            let binding = secrets::Binding {
+                repo,
+                job: "build".into(),
+                step: String::new(),
+                name: "REGISTRY".into(),
+                secret,
+                override_tenant: false,
+            };
+            secrets::bind(tx, principal, &binding, now)
+        })
+        .unwrap();
+    let resolver = Resolver::new(
+        Arc::clone(&f.store),
+        Some(Arc::clone(&f.key)),
+        None,
+        Arc::clone(&f.destinations),
+        Arc::from(Vec::new()),
+        Arc::new(Text(
+            "schema: 1\non: [push]\njobs:\n  build:\n    image: ghcr.io/acme/ci:1\n    secrets: [REGISTRY]\n    registry_auth: REGISTRY\n    steps: [{ id: s, run: 'true' }]\n",
+        )),
+        Arc::new(sentinel_intake::GitLister),
+        f.dir.path().join("work-private"),
+        Config::default(),
+    )
+    .unwrap()
+    .with_images(Arc::new(sentinel_intake::Images::of_origin(&f.registry.origin)));
+    let resolve = |id: &str, from: usize, authenticated: bool| {
+        let accepted = if authenticated {
+            f.accept_push(id, REF, &f.commits[from], &f.commits[from + 1])
+        } else {
+            let (id, old, new) = (
+                id.to_owned(),
+                f.commits[from].clone(),
+                f.commits[from + 1].clone(),
+            );
+            f.store
+                .writer()
+                .write(move |tx| {
+                    let polled = NewDelivery {
+                        authentication: sentinel_store::intake::Authentication::Observed,
+                        provider: "generic",
+                        external_id: &id,
+                        event: "ref_update",
+                        ref_name: REF,
+                        old_sha: &old,
+                        new_sha: &new,
+                    };
+                    intake::accept(tx, repo, &polled, None, UnixMillis::now()).map(|a| a.id())
+                })
+                .unwrap()
+        };
+        let _ = f.validate(accepted);
+        let delivery = f.store.read(move |c| intake::get(c, accepted)).unwrap();
+        resolver.resolve(&delivery, UnixMillis::now()).unwrap()
+    };
+    let outcome = resolve("polled-1", 0, false);
+    assert!(
+        matches!(
+            outcome,
+            Outcome::Failed {
+                reason: "image_unresolved",
+                ..
+            }
+        ),
+        "{outcome:?}"
+    );
+    let outcome = resolve("signed-1", 1, true);
+    assert!(matches!(outcome, Outcome::Dispatched { .. }), "{outcome:?}");
+    let used: Vec<(String, String, bool)> = f
+        .store
+        .read(|c| {
+            let mut stmt = c.prepare(
+                "SELECT action, result, attempt_id IS NULL FROM secret_audit WHERE action = 'use'",
+            )?;
+            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+            Ok(rows.collect::<Result<_, _>>()?)
+        })
+        .unwrap();
+    assert_eq!(used, [("use".to_owned(), "ok".to_owned(), true)]);
 }
 
 #[test]
