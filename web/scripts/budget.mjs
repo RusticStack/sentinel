@@ -1,6 +1,6 @@
 /**
- * Holds the run page to its client script budget: `pnpm budget` after `pnpm build`. It counts what a browser fetches
- * for the page as served, compressed like a proxy would (gzip -9), and leaves out the `nomodule` file for browsers
+ * Holds every page to the client script budget: `pnpm budget` after `pnpm build`. It counts what a browser fetches
+ * for a page as served, compressed like a proxy would (gzip -9), and leaves out the `nomodule` file for browsers
  * that cannot run the rest.
  */
 import { spawn } from "node:child_process";
@@ -21,7 +21,23 @@ try {
   const cookie = "__Host-sentinel_session=fake";
   const run = "run_019b4c7e-0002-7000-8000-000000015838";
   const attempt = "att_019b4c7e-0022-7000-8000-000000174218";
-  const pages = { "run page": `/runs/${run}`, "log page": `/runs/${run}/logs/${attempt}`, "run feed": "/", "sign-in": "/login" };
+  // Everything that a platform administrator who also administers the organization is sent.
+  await fetch(`${origin}/__fake/office`, { method: "POST", body: JSON.stringify({ admin: true, platform: true }) });
+  const org = "/organizations/acme";
+  const office = {
+    queue: "/queue",
+    workers: "/workers",
+    worker: "/workers/wrk_019b4c7e-0001-4000-8000-000000006151",
+    "add worker": "/workers/add",
+    durations: "/history?repo=acme/app&job=test",
+    comparison: `/history/compare?repo=acme/app&base=att_019b4c7e-0031-7000-8000-000000245489&head=${attempt}`,
+    "log search": "/history/search?repo=acme/app&q=panicked",
+    "flaky tests": "/history/flaky?repo=acme/app",
+    organizations: "/organizations",
+    ...Object.fromEntries(["", "/members", "/invitations", "/repositories", "/repositories/app", "/secrets?repo=app", "/service-accounts", "/service-accounts/usr_019b4c7e-0007-4000-8000-000000043057", "/storage", "/runner", "/sync", "/activity"].map((section) => [`organization${section.replace(/usr_.*/, "one")}`, org + section])),
+    ...Object.fromEntries(["", "/applications", "/registration", "/pools", "/storage", "/audit"].map((section) => [`platform${section}`, `/platform${section}`])),
+  };
+  const pages = { "run page": `/runs/${run}`, "log page": `/runs/${run}/logs/${attempt}`, "run feed": "/", "sign-in": "/login", ...office };
   let over = false;
   for (const [name, address] of Object.entries(pages)) {
     const response = await fetch(origin + address, { headers: name === "sign-in" ? {} : { cookie } });

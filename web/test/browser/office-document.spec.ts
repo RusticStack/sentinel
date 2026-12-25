@@ -1,0 +1,107 @@
+import AxeBuilder from "@axe-core/playwright";
+import type { Page } from "@playwright/test";
+import { attemptId, FAILED_ATTEMPT } from "../fake/data.ts";
+import { BOT, HIDDEN_WORKER, REMOTE_WORKER } from "../fake/office.ts";
+import { expect, test } from "./base.ts";
+
+const PAGES = [
+  "/queue",
+  "/workers",
+  `/workers/${REMOTE_WORKER}`,
+  `/workers/${HIDDEN_WORKER}`,
+  "/workers/add",
+  "/history?repo=acme/app",
+  "/history?repo=acme/app&job=test",
+  `/history/compare?repo=acme/app&base=${attemptId(31)}&head=${FAILED_ATTEMPT}`,
+  "/history/search?repo=acme/app&q=panicked",
+  "/history/flaky?repo=acme/app",
+  "/organizations",
+  ...["", "/members", "/invitations", "/repositories", "/repositories/app", "/secrets", "/secrets?repo=app", "/service-accounts", `/service-accounts/${BOT}`, "/storage", "/storage?edit=app", "/runner", "/sync", "/activity"].map((section) => `/organizations/acme${section}`),
+  ...["", "/applications", "/registration", "/pools", "/storage", "/audit"].map((section) => `/platform${section}`),
+];
+
+const RULES = ["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa", "best-practice"];
+
+async function judge(page: Page, name: string, within?: string): Promise<string[]> {
+  const axe = new AxeBuilder({ page }).withTags(RULES);
+  const { violations } = await (within ? axe.include(within) : axe).analyze();
+  const sideways = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
+  return [...violations.map(({ id, nodes }) => `${name}: ${id}: ${nodes[0]!.html.slice(0, 200)}`), ...(sideways > 0 ? [`${name}: scrolls sideways by ${sideways} px`] : [])];
+}
+
+for (const theme of ["light", "dark"] as const) {
+  test(`the pages for working and administering pass the accessibility rules in the ${theme} theme`, async ({ page, fake }) => {
+    test.setTimeout(300_000);
+    await fake("office", { admin: true, platform: true });
+    await page.emulateMedia({ colorScheme: theme });
+    const found: string[] = [];
+    for (const address of PAGES) {
+      for (const width of [360, 768, 1440]) {
+        await page.setViewportSize({ width, height: 900 });
+        await page.goto(address);
+        await page.waitForTimeout(150);
+        found.push(...(await judge(page, `${address} at ${width}`)));
+      }
+    }
+    expect(found).toEqual([]);
+  });
+}
+
+test("so do their dialogs", async ({ page, fake }) => {
+  await fake("office", { admin: true, platform: true, set: { proven: false } });
+  const found: string[] = [];
+  for (const [address, opener] of [
+    [`/workers/${REMOTE_WORKER}`, "Remove build-1"],
+    ["/organizations/acme/members", "Remove rui"],
+    ["/organizations/acme/secrets", "Repositories that may use NPM_TOKEN"],
+    ["/platform/registration", "Save policy"],
+  ] as const) {
+    await page.setViewportSize({ width: 360, height: 740 });
+    await page.goto(address);
+    await page.getByRole("button", { name: opener }).click();
+    await expect(page.locator("dialog[open]")).toBeVisible();
+    await page.waitForTimeout(300);
+    found.push(...(await judge(page, opener, "dialog[open]")));
+  }
+  expect(found).toEqual([]);
+});
+
+test("nothing on them moves while they load", async ({ page, fake }) => {
+  await fake("office", { admin: true, platform: true });
+  for (const address of ["/queue", "/workers", "/history?repo=acme/app", "/organizations/acme/storage", "/platform"]) {
+    await page.goto(address);
+    await page.waitForTimeout(800);
+    const shift = await page.evaluate(
+      () =>
+        new Promise<number>((resolve) => {
+          let total = 0;
+          new PerformanceObserver((list) => {
+            for (const entry of list.getEntries() as (PerformanceEntry & { value: number; hadRecentInput: boolean })[]) if (!entry.hadRecentInput) total += entry.value;
+          }).observe({ type: "layout-shift", buffered: true });
+          setTimeout(() => resolve(total), 100);
+        }),
+    );
+    expect(shift, address).toBeLessThan(0.1);
+  }
+});
+
+test("a form works with the keyboard alone at 360 pixels", async ({ page, fake }) => {
+  await fake("office", { admin: true });
+  await page.setViewportSize({ width: 360, height: 740 });
+  await page.goto("/organizations/acme/members");
+  await page.getByText("Section:").focus();
+  await page.keyboard.press("Enter");
+  await expect(page.getByRole("link", { name: "Service accounts" })).toBeVisible();
+  await page.getByRole("link", { name: "Service accounts" }).focus();
+  await page.keyboard.press("Enter");
+  await expect(page.getByRole("heading", { name: "Create a service account" })).toBeVisible();
+  // The list of sections is folded again.
+  await expect(page.getByRole("link", { name: "Invitations" })).toBeHidden();
+  await page.getByLabel("Name").focus();
+  await page.keyboard.type("night-bot");
+  await page.keyboard.press("Tab");
+  await page.keyboard.press("ArrowUp");
+  await expect(page.getByRole("radio", { name: /^Reader/ })).toBeChecked();
+  await page.keyboard.press("Enter");
+  await expect(page.getByRole("heading", { name: "night-bot" })).toBeVisible();
+});

@@ -92,6 +92,55 @@ try {
     await expect(page.getByText("beta is running again.")).toBeVisible();
     await expect(page.getByRole("button", { name: "Cancel beta" })).toBeVisible();
   });
+  await step("the pages for working and administering open", async () => {
+    for (const [address, heading] of [
+      ["/queue", "Queue"],
+      ["/workers", "Workers"],
+      ["/history?repo=acme/app", "Job durations"],
+      ["/history/flaky?repo=acme/app", "Flaky tests"],
+      ["/history/search?repo=acme/app&q=line", "Log search"],
+      ...["members", "invitations", "repositories", "repositories/app", "secrets", "secrets?repo=app", "service-accounts", "storage", "runner", "sync", "activity"].map((section) => [`/organizations/acme/${section}`, "acme"]),
+      ...["", "/applications", "/registration", "/pools", "/storage", "/audit"].map((section) => [`/platform${section}`, "Platform"]),
+    ] as [string, string][]) {
+      await page.goto(address);
+      await expect(page.getByRole("heading", { name: heading, level: 1 })).toBeVisible();
+      await expect(page.getByRole("status").filter({ hasText: /^Reading/ })).toHaveCount(0);
+      await expect(page.getByText(/Could not read/)).toHaveCount(0);
+    }
+  });
+  await step("a change asks for a proof and is made", async () => {
+    await page.goto("/platform/registration");
+    await page.getByRole("radio", { name: "Nobody new" }).check();
+    await page.getByRole("button", { name: "Save policy" }).click();
+    const proof = page.getByRole("dialog", { name: "Confirm that it is you" });
+    await proof.getByLabel("Your password").fill(config.password);
+    await proof.getByRole("button", { name: "Confirm" }).click();
+    await expect(page.getByText("The policy is saved.")).toBeVisible();
+  });
+  await step("a secret is set, connected and deleted", async () => {
+    await page.goto("/organizations/acme/secrets?repo=app");
+    await page.getByLabel("Name", { exact: true }).fill("WEB_TEST");
+    await page.getByLabel("Value", { exact: true }).fill("not a real secret");
+    await page.getByRole("button", { name: "Set secret" }).click();
+    await expect(page.getByText("WEB_TEST is set.")).toBeVisible();
+    await page.getByLabel("Secret", { exact: true }).selectOption("WEB_TEST");
+    await page.getByRole("button", { name: "Connect", exact: true }).click();
+    await expect(page.getByText("WEB_TEST is connected.")).toBeVisible();
+    await page.getByRole("button", { name: "Delete WEB_TEST" }).click();
+    await page.getByRole("dialog").getByRole("button", { name: "Delete secret" }).click();
+    await expect(page.getByText("Deleted. Its value is destroyed.")).toBeVisible();
+  });
+  await step("a repository's limits are set and taken back", async () => {
+    await page.goto("/organizations/acme/storage?edit=app");
+    await page.getByLabel("Keep logs, days").fill("0.5");
+    await page.getByRole("button", { name: "Save limits" }).click();
+    await expect(page.getByText("The limits of app are saved.")).toBeVisible();
+    await page.reload();
+    await expect(page.getByLabel("Keep logs, days")).toHaveValue("0.5");
+    await page.getByLabel("Keep logs, days").fill("");
+    await page.getByRole("button", { name: "Save limits" }).click();
+    await expect(page.getByText("The limits of app are saved.")).toBeVisible();
+  });
   await step("signing out ends the session", async () => {
     await page.getByRole("button", { name: config.username }).click();
     await page.getByRole("button", { name: "Sign out" }).click();
@@ -130,11 +179,44 @@ async function contract() {
     ["LogPage", `/attempts/${config.failed_attempt}/logs?line=9007199254740991&limit=1`],
     ["LogMatches", `/attempts/${config.failed_attempt}/logs/search?q=TestNoise1&limit=2`],
   ];
-  const literals = await Promise.all(reads.map(async ([type, at]) => `// ${at}\n(${JSON.stringify(await json(`/api/v1${at}`), null, 1)}) satisfies ${type};`));
+  // The shapes of `work.ts` and `administration.ts`. What only a controller that serves workers' archives answers is not here.
+  const repo = "/tenants/acme/repos/app";
+  const work: [type: string, path: string][] = [
+    ["Queue", "/queue?tenant=acme"],
+    ["Workers", "/workers?tenant=acme"],
+    ["Sync", "/tenants/acme/sync"],
+    ["Durations", `${repo}/durations?runs=25`],
+    ["Durations", `${repo}/durations?runs=25&job=beta`],
+    ["Comparison", `${repo}/compare?base=${config.failed_attempt}&head=${config.failed_attempt}`],
+    ["FlakyTests", `${repo}/flakes?days=14`],
+    ["RepositoryMatches", `${repo}/logs/search?q=line&limit=2`],
+  ];
+  const administration: [type: string, path: string][] = [
+    ["Organization", "/tenants/acme/settings"],
+    ["Members", "/tenants/acme/members"],
+    ["Invitations", "/tenants/acme/invitations"],
+    ["Source", `${repo}/source`],
+    ["Secrets", "/tenants/acme/secrets"],
+    ["SecretBindings", "/tenants/acme/secret-bindings?repo=app"],
+    ["Storage", "/tenants/acme/storage"],
+    ["RunnerMode", "/tenants/acme/runner-mode"],
+    ["OrganizationAudit", "/tenants/acme/audit"],
+    ["PlatformTenants", "/admin/tenants"],
+    ["Applications", "/admin/registrations"],
+    ["AdmissionPolicy", "/admin/policy"],
+    ["Pools", "/admin/pools"],
+    ["PlatformStorage", "/admin/storage"],
+    ["Backups", "/admin/backups"],
+    ["PlatformAudit", "/admin/audit?limit=5"],
+  ];
+  const names = (list: [string, string][]) => [...new Set(list.map(([type]) => type))].join(", ");
+  const literals = await Promise.all([...reads, ...work, ...administration].map(async ([type, at]) => `// ${at}\n(${JSON.stringify(await json(`/api/v1${at}`), null, 1)}) satisfies ${type};`));
   const details = await json(`/aggregate/run/${run}`);
   const feed = await json("/aggregate/feed");
   const source = [
-    `import type { ${[...new Set(reads.map(([type]) => type))].join(", ")} } from "../../src/api/types.ts";`,
+    `import type { ${names(reads)} } from "../../src/api/types.ts";`,
+    `import type { ${names(work)} } from "../../src/api/work.ts";`,
+    `import type { ${names(administration)} } from "../../src/api/administration.ts";`,
     'import type { Feed, RunDetails } from "../../src/api/aggregate.ts";',
     ...literals,
     `(${JSON.stringify(details, null, 1)}) satisfies RunDetails;`,

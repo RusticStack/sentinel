@@ -6,6 +6,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import type { JobState, RunState } from "../../src/api/types.ts";
 import { type World, world } from "./data.ts";
 import { GrowingLog, page, search } from "./log.ts";
+import { arrange, handle, office } from "./office.ts";
 
 const SESSION = "__Host-sentinel_session";
 const OUTCOMES = ["passed", "failed", "infra_failed", "timed_out", "canceled", "skipped"];
@@ -26,6 +27,7 @@ export interface Fake {
 
 export function fakeController(): Fake {
   let state = world();
+  let books = office();
   let breaks: Break[] = [];
   let seen: string[] = [];
   let waiting = new Set<() => void>();
@@ -64,13 +66,17 @@ export function fakeController(): Fake {
       return send(200, { user: "usr_1", csrf: state.csrf }, { "set-cookie": `${SESSION}=fake; Secure; HttpOnly; SameSite=Strict; Path=/` });
     }
     if (!state.signedIn || !request.headers.cookie?.includes(`${SESSION}=fake`)) return refuse(401, "unauthenticated", "sign in first");
-    if (request.method === "POST" && request.headers["x-sentinel-csrf"] !== state.csrf) return refuse(403, "forbidden", "missing or wrong CSRF header");
+    if (request.method !== "GET" && request.headers["x-sentinel-csrf"] !== state.csrf) return refuse(403, "forbidden", "missing or wrong CSRF header");
     if (path === "/api/v1/logout") {
       state.signedIn = false;
       return send(200, { ok: true });
     }
     if (path === "/api/v1/me") return send(200, { ...state.me, csrf: state.csrf });
-    if (path === "/api/v1/tenants") return send(200, { tenants: state.tenants, super_admin: false });
+    if (path === "/api/v1/tenants") return send(200, { tenants: state.tenants, super_admin: state.me.super_admin });
+
+    const asked = { method: request.method!, parts: path.split("/").slice(3).map(decodeURIComponent), query: url.searchParams, body: null as unknown, headers: request.headers as Record<string, string | undefined>, send, refuse };
+    if (request.method !== "GET") asked.body = await body(request);
+    if (handle(state, books, asked)) return;
 
     const [, , , kind, id = "", rest = "", name = "", last = ""] = path.split("/").map(decodeURIComponent);
     if (kind === "tenants") return tenant(id, rest, name, last, url.searchParams, send, refuse, response);
@@ -196,6 +202,7 @@ export function fakeController(): Fake {
   function control(what: string, input: any, send: Send) {
     if (what === "reset") {
       state = world();
+      books = office();
       breaks = [];
       seen = [];
       wake();
@@ -203,6 +210,8 @@ export function fakeController(): Fake {
     else if (what === "mend") breaks = [];
     else if (what === "session") Object.assign(state, input);
     else if (what === "seen") return send(200, seen);
+    else if (what === "office") arrange(state, books, input);
+    else if (what === "changes") return send(200, books.changes);
     else if (what === "empty") {
       state.listed = [];
       if (input.repositories) state.repositories = Object.fromEntries(Object.keys(state.repositories).map((slug) => [slug, []]));
@@ -231,5 +240,7 @@ export function fakeController(): Fake {
 async function body(request: IncomingMessage): Promise<unknown> {
   let text = "";
   for await (const chunk of request) text += chunk;
+  // A secret's value comes as it is.
+  if (request.headers["content-type"] === "application/octet-stream") return { raw: text };
   return text ? JSON.parse(text) : {};
 }

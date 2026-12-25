@@ -1,0 +1,96 @@
+/** Pictures of the pages about waiting work, machines, history, organizations and the platform. */
+import type { Page } from "@playwright/test";
+import { FAILED_ATTEMPT, attemptId } from "./fake/data.ts";
+import { BOT, DRAINING_WORKER, HIDDEN_WORKER, REMOTE_WORKER } from "./fake/office.ts";
+
+interface Shot {
+  path: string;
+  before?: () => Promise<unknown>;
+  then?: (page: Page) => Promise<unknown>;
+  whole?: boolean;
+}
+
+export function officeShots(fake: (what: string, body?: object) => Promise<unknown>): Record<string, Shot> {
+  const admin = () => fake("office", { admin: true });
+  const platform = () => fake("office", { admin: true, platform: true });
+  const press = (name: string | RegExp) => (page: Page) => page.getByRole("button", { name }).first().click();
+  const whole = true;
+  const org = (section: string, before = admin, then?: Shot["then"]): Shot => ({ path: `/organizations/acme${section}`, whole, before, then });
+  return {
+    queue: { path: "/queue", whole },
+    "queue-paused": { path: "/queue?org=acme", whole, before: async () => fake("office", { set: { queue: { acme: { jobs: [], total: 0, paused: "disk_below_watermark" } } } }) },
+    "queue-broken": { path: "/queue", before: () => fake("break", { match: "queue?tenant=acme", times: 9 }) },
+    workers: { path: "/workers", whole },
+    "workers-platform": { path: "/workers", whole, before: platform },
+    "workers-none": { path: "/workers", before: async () => (await platform(), fake("office", { set: { workers: [], hosts: [], pools: [] } })) },
+    worker: { path: `/workers/${REMOTE_WORKER}`, whole, before: platform },
+    "worker-reader": { path: `/workers/${DRAINING_WORKER}`, whole },
+    "worker-outdated": { path: `/workers/${HIDDEN_WORKER}`, whole, before: platform },
+    "worker-remove": { path: `/workers/${REMOTE_WORKER}`, before: platform, then: press("Remove") },
+    "worker-add": { path: "/workers/add", whole, before: platform, then: (page) => page.getByText("Limits, priority and expiry").click() },
+    "worker-add-command": { path: "/workers/add", whole, before: platform, then: press("Create the command") },
+    "worker-add-connected": {
+      path: "/workers/add",
+      whole,
+      before: platform,
+      then: async (page) => {
+        await press("Create the command")(page);
+        await page.getByText("Waiting for you").waitFor();
+        await fake("office", { enroll: "connected" });
+        await page.getByText("is ready for jobs").waitFor();
+      },
+    },
+    "worker-add-unready": { path: "/workers/add", before: async () => (await platform(), fake("office", { set: { setup: { ready: false, problems: [{ code: "address", message: "the worker link listens on this machine only: set listen to an address workers can reach, such as 0.0.0.0:7443" }] } } })) },
+    history: { path: "/history?repo=acme/app", whole },
+    "history-choose": { path: "/history" },
+    "history-job": { path: "/history?repo=acme/app&job=test", whole },
+    "history-compare": { path: `/history/compare?repo=acme/app&base=${attemptId(31)}&head=${FAILED_ATTEMPT}`, whole },
+    "history-search": { path: "/history/search?repo=acme/app&q=panicked", whole },
+    "history-flaky": { path: "/history/flaky?repo=acme/app", whole },
+    organizations: { path: "/organizations", whole },
+    "org-overview": org("", async () => (await admin(), fake("office", { set: {} }))),
+    "org-reader": org("", async () => fake("office", {})),
+    "org-members": org("/members"),
+    "org-members-outside": org("/members", () => fake("office", { platform: true, outside: true })),
+    "org-members-remove": { path: "/organizations/acme/members", before: admin, then: press("Remove rui") },
+    "org-invitations": org("/invitations"),
+    "org-invitation-link": {
+      path: "/organizations/acme/invitations",
+      before: admin,
+      then: async (page) => {
+        await page.getByLabel("Email address").fill("kim@example.test");
+        await press("Invite")(page);
+        await page.getByRole("dialog").waitFor();
+      },
+    },
+    "org-repositories": org("/repositories"),
+    "org-repository": org("/repositories/app"),
+    "org-repository-errors": org("/repositories/app", admin, press("Replace access")),
+    "org-secrets": org("/secrets"),
+    "org-secrets-repository": org("/secrets?repo=app"),
+    "org-secrets-allow": { path: "/organizations/acme/secrets", before: admin, then: press("Repositories that may use NPM_TOKEN") },
+    "org-service-accounts": org("/service-accounts"),
+    "org-service-account": org(`/service-accounts/${BOT}`),
+    "org-storage": org("/storage", platform),
+    "org-storage-repository": org("/storage?edit=app"),
+    "org-runner": org("/runner"),
+    "org-sync": org("/sync"),
+    "org-activity": org("/activity"),
+    "org-broken": org("/members", async () => (await admin(), fake("break", { match: "/members", times: 9 }))),
+    "step-up": {
+      path: "/platform/registration",
+      before: async () => (await platform(), fake("office", { set: { proven: false } })),
+      then: async (page) => {
+        await press("Save policy")(page);
+        await page.getByLabel("Your password").waitFor();
+      },
+    },
+    platform: { path: "/platform", whole, before: platform },
+    "platform-applications": { path: "/platform/applications", whole, before: platform },
+    "platform-registration": { path: "/platform/registration", whole, before: platform },
+    "platform-pools": { path: "/platform/pools", whole, before: platform },
+    "platform-storage": { path: "/platform/storage", whole, before: platform },
+    "platform-audit": { path: "/platform/audit", before: platform },
+    sections: { path: "/organizations/acme", before: admin, then: async (page) => page.getByText("Section:").click({ timeout: 500 }).catch(() => {}) },
+  };
+}
