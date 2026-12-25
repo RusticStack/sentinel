@@ -100,12 +100,14 @@ cd "$root/src" && git fetch -q "$root/bundle" "refs/verify/$1" && git checkout -
 # Read-only, because the lock file can belong to another account. The command does not inherit it.
 [ -e /var/tmp/sentinel-verify.lock ] || (umask 0; : >/var/tmp/sentinel-verify.lock)
 exec 9</var/tmp/sentinel-verify.lock || exit 92
+# Everyone takes the turn before the lock and gives it back once inside. One that waits for the machine alone
+# keeps the turn, so later arrivals queue behind it instead of holding the lock among themselves for ever.
+[ -e /var/tmp/sentinel-verify.turn ] || (umask 0; : >/var/tmp/sentinel-verify.turn)
+exec 8</var/tmp/sentinel-verify.turn || exit 92
 set -e
-if [ "$lock" = -x ]; then
-  flock -x 9
-else
-  flock -s 9
-fi
+flock -x 8
+flock "$lock" 9
+exec 8<&-
 set +e
 # Through a file: a container the command leaves behind would hold a pipe, and this connection, open.
 : >"$root/log"
