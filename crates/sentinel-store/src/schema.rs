@@ -207,6 +207,9 @@ pub const MIGRATIONS: &[(u32, &str)] = &[
     (91, include_str!("migrations/091_reserved.sql")),
     (92, include_str!("migrations/092_secret_destruction.sql")),
     (93, include_str!("migrations/093_run_feed.sql")),
+    (94, ""),
+    (95, ""),
+    (96, include_str!("migrations/096_sources.sql")),
 ];
 
 pub const LATEST: u32 = MIGRATIONS[MIGRATIONS.len() - 1].0;
@@ -239,6 +242,8 @@ pub const READABLE_BY: &[(u32, u32)] = &[
     (91, 90),
     // New columns with defaults, which no older statement reads; triggers keep the run's state for an older writer.
     (93, 92),
+    (94, 93),
+    (95, 94),
 ];
 
 pub fn readable_by(version: u32) -> u32 {
@@ -382,6 +387,10 @@ mod tests {
         (
             92,
             "an older controller revokes a secret version without destroying it, which the new triggers refuse, its key reseal stops at a destroyed one, and it rotates refresh tokens out of the family their replay is recognized by",
+        ),
+        (
+            96,
+            "an older controller opens a credential for a GitHub repository's binding, which holds none",
         ),
     ];
 

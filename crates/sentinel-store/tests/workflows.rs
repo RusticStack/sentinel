@@ -4,7 +4,7 @@
 use rusqlite::Connection;
 use sentinel_auth::sealed::Key;
 use sentinel_core::{
-    MigrationPermissions, RepoId, RunnerPermissions, TenantId, UnixMillis, UserId,
+    InstallationId, MigrationPermissions, RepoId, RunnerPermissions, TenantId, UnixMillis, UserId,
     auth::{Namespace, Permissions, Principal},
 };
 use sentinel_protocol::source::{Binding, Credential};
@@ -15,7 +15,7 @@ use sentinel_store::{
     registration::Authority,
     sources::{self, Update},
     sources_forge,
-    workflows::{self, Step},
+    workflows::{self, Change, Step},
 };
 
 const NOW: UnixMillis = UnixMillis(1_000);
@@ -120,7 +120,7 @@ fn reported(f: &mut Fixture, migration: MigrationPermissions) {
             |r| r.get(0),
         )
         .unwrap();
-    github_events::schedule(&tx, &id, 0, NOW).unwrap();
+    github_events::schedule(&tx, InstallationId::from_bytes(id).unwrap(), NOW).unwrap();
     tx.commit().unwrap();
     let work = github_events::due(&f.conn, NOW).unwrap().unwrap();
     let expected = github_events::install_target(&f.conn, &work.id)
@@ -128,7 +128,8 @@ fn reported(f: &mut Fixture, migration: MigrationPermissions) {
         .unwrap()
         .expected;
     let tx = f.conn.transaction().unwrap();
-    github_events::apply_installation(&tx, &work, snapshot(expected, migration), &[], NOW).unwrap();
+    github_events::apply_installation(&tx, &work, snapshot(expected, migration), &[], false, NOW)
+        .unwrap();
     tx.commit().unwrap();
 }
 fn missing(f: &Fixture) -> Result<&'static [&'static str], Error> {
@@ -165,12 +166,11 @@ fn removing_the_app_leaves_nothing_to_write_through() {
         .unwrap();
     let work = github_events::Refresh {
         id,
-        kind: 0,
         seq: 0,
         attempts: 0,
     };
     let tx = f.conn.transaction().unwrap();
-    github_events::installation_gone(&tx, &work, &id).unwrap();
+    github_events::installation_gone(&tx, &work, NOW).unwrap();
     tx.commit().unwrap();
     assert!(matches!(missing(&f), Err(Error::NotFound)));
 }
@@ -179,15 +179,27 @@ fn removing_the_app_leaves_nothing_to_write_through() {
 fn every_step_is_its_own_row_with_the_person_who_asked() {
     let mut f = fixture();
     let steps = [
-        Step::Requested,
-        Step::Opened,
-        Step::Updated,
-        Step::Refused,
-        Step::Failed,
+        (
+            Change::RunnerLabels,
+            Step::Requested,
+            "runner_labels_requested",
+        ),
+        (Change::RunnerLabels, Step::Opened, "runner_labels_opened"),
+        (
+            Change::FirstPipeline,
+            Step::Updated,
+            "first_pipeline_updated",
+        ),
+        (
+            Change::FirstPipeline,
+            Step::Refused,
+            "first_pipeline_refused",
+        ),
+        (Change::RunnerLabels, Step::Failed, "runner_labels_failed"),
     ];
     let tx = f.conn.transaction().unwrap();
-    for step in steps {
-        workflows::record(&tx, f.tenant, f.repo, f.owner.user, step, NOW).unwrap();
+    for (change, step, _) in steps {
+        workflows::record(&tx, f.tenant, f.repo, f.owner.user, change, step, NOW).unwrap();
     }
     tx.commit().unwrap();
     let rows: Vec<(String, Vec<u8>)> = f
@@ -199,8 +211,8 @@ fn every_step_is_its_own_row_with_the_person_who_asked() {
         .collect::<Result<_, _>>()
         .unwrap();
     assert_eq!(rows.len(), steps.len());
-    for ((action, actor), step) in rows.iter().zip(steps) {
-        assert_eq!(action, step.as_str());
+    for ((action, actor), (_, _, written)) in rows.iter().zip(steps) {
+        assert_eq!(action, written);
         assert_eq!(actor, f.owner.user.as_bytes());
     }
 }

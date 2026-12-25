@@ -1,5 +1,7 @@
 #![cfg(target_os = "linux")]
 
+mod registry;
+
 use std::{
     fs,
     io::BufRead,
@@ -98,6 +100,7 @@ impl Drop for Server {
 }
 
 struct Fixture {
+    registry: registry::Registry,
     dir: tempfile::TempDir,
     destinations: Arc<[String]>,
     store: Arc<Store>,
@@ -330,6 +333,7 @@ fn fixture() -> Fixture {
         })
         .unwrap();
     let destinations: Arc<[String]> = vec![authority(&remote), "https://github.com".into()].into();
+    let registry = registry::Registry::start();
     let resolver = Resolver::new(
         Arc::clone(&store),
         Some(Arc::clone(&key)),
@@ -345,8 +349,12 @@ fn fixture() -> Fixture {
             ..Config::default()
         },
     )
-    .unwrap();
+    .unwrap()
+    .with_images(Arc::new(sentinel_intake::Images::of_origin(
+        &registry.origin,
+    )));
     Fixture {
+        registry,
         destinations,
         dir,
         store,
@@ -364,6 +372,20 @@ fn fixture() -> Fixture {
 }
 
 impl Fixture {
+    /// The state and the detail a person reads of a delivery.
+    fn told(&self, id: &str) -> (State, Option<String>) {
+        let (tenant, repo) = (self.tenant, self.repo);
+        let records = self
+            .store
+            .read(move |c| intake::records(c, tenant, repo, 100))
+            .unwrap();
+        let record = records
+            .into_iter()
+            .find(|record| record.delivery.external_id == id)
+            .unwrap();
+        (record.delivery.state, record.detail)
+    }
+
     fn accept_push(&self, id: &str, ref_name: &str, old: &str, new: &str) -> DeliveryId {
         let repo = self.repo;
         let (ref_name, old, new, id) = (
@@ -853,13 +875,12 @@ fn tags_are_peeled_to_their_commit_for_checkout() {
 }
 
 #[test]
-fn missing_invalid_and_unpinned_sources_settle_explicitly() {
+fn missing_and_invalid_sources_and_unknown_images_settle_explicitly() {
     prerequisites();
     let f = fixture();
     for (id, commit, reason) in [
-        ("missing-1", &f.commits[5], "no_pipeline"),
         ("broken-1", &f.commits[4], "pipeline_invalid"),
-        ("unpinned-1", &f.commits[3], "image_unpinned"),
+        ("unknown-1", &f.commits[3], "image_unresolved"),
     ] {
         let accepted = f.accept_push(id, REF, &f.commits[0], commit);
         let _ = f.validate(accepted);
@@ -877,7 +898,9 @@ fn missing_invalid_and_unpinned_sources_settle_explicitly() {
         let detail = outcome.into_detail();
         let expected = match reason {
             "pipeline_invalid" => Some("on: required"),
-            "image_unpinned" => Some("jobs.build.image: "),
+            "image_unresolved" => {
+                Some("jobs.build.image: registry-1.docker.io has no tag `latest` of it")
+            }
             _ => None,
         };
         assert_eq!(detail.is_some(), expected.is_some(), "{id}: {detail:?}");
@@ -886,12 +909,103 @@ fn missing_invalid_and_unpinned_sources_settle_explicitly() {
         }
         assert_eq!(row.state, State::Failed);
         assert_eq!(row.reason.as_deref(), Some(reason));
+        assert_eq!(f.told(id).1, detail, "{id} keeps the reason for its author");
         let runs: i64 = f
             .store
             .read(|c| Ok(c.query_row("SELECT count(*) FROM runs", [], |r| r.get(0))?))
             .unwrap();
         assert_eq!(runs, 0, "{id} must not leave a run");
     }
+}
+
+#[test]
+fn a_repository_without_a_pipeline_is_no_failure() {
+    prerequisites();
+    let f = fixture();
+    let accepted = f.accept_push("missing-1", REF, &f.commits[0], &f.commits[5]);
+    let _ = f.validate(accepted);
+    let (outcome, row) = f.resolve(accepted);
+    assert_eq!(outcome, Outcome::Ignored("no_pipeline"));
+    assert_eq!(row.state, State::Ignored);
+}
+
+#[test]
+fn a_tag_becomes_the_digest_it_had_when_the_run_was_created() {
+    prerequisites();
+    let f = fixture();
+    let digest = |c: &str| format!("sha256:{}", c.repeat(64));
+    f.registry.tag("library/busybox:latest", &digest("a"));
+    let accepted = f.accept_push("tagged-1", REF, &f.commits[0], &f.commits[3]);
+    let _ = f.validate(accepted);
+    let (outcome, _) = f.resolve(accepted);
+    let Outcome::Dispatched { run, refused: None } = outcome else {
+        panic!("{outcome:?}");
+    };
+    let image = |run| {
+        let tenant = f.tenant;
+        f.store
+            .read(move |c| sentinel_store::runs::images(c, tenant, run))
+            .unwrap()
+            .remove(0)
+    };
+    assert_eq!(image(run).image, "busybox:latest");
+    assert_eq!(image(run).digest, Some(digest("a")));
+    assert_eq!(f.spec_of(run).images[0].digest, Some(digest("a")));
+
+    // The tag moves on; the job that runs again does not.
+    f.registry.tag("library/busybox:latest", &digest("b"));
+    let tenant = f.tenant;
+    f.store
+        .writer()
+        .write(move |tx| {
+            let job = sentinel_store::runs::run_jobs(tx, tenant, run)?[0].0;
+            tx.execute(
+                "UPDATE jobs SET state_code = 18 WHERE id = ?1",
+                [job.as_bytes()],
+            )?;
+            sentinel_store::runs::rerun_job(tx, tenant, job, UnixMillis::now())
+        })
+        .unwrap();
+    assert_eq!(image(run).digest, Some(digest("a")));
+}
+
+#[test]
+fn a_silent_registry_is_asked_again_and_then_named_to_the_author() {
+    prerequisites();
+    let f = fixture();
+    f.registry.down(Some(503));
+    let accepted = f.accept_push("silent-1", REF, &f.commits[0], &f.commits[3]);
+    let _ = f.validate(accepted);
+    for _ in 0..5 {
+        let (outcome, row) = f.resolve(accepted);
+        assert!(
+            matches!(
+                outcome,
+                Outcome::Retried {
+                    reason: "registry_unreachable",
+                    ..
+                }
+            ),
+            "{outcome:?}"
+        );
+        assert_eq!(row.state, State::Ready);
+        assert_eq!(
+            f.told("silent-1").1.as_deref(),
+            Some("registry-1.docker.io answered 503"),
+            "whoever looks in between sees what it waits for"
+        );
+    }
+    let (outcome, _) = f.resolve(accepted);
+    assert!(
+        matches!(
+            outcome,
+            Outcome::Failed {
+                reason: "image_unresolved",
+                ..
+            }
+        ),
+        "{outcome:?}"
+    );
 }
 
 #[test]

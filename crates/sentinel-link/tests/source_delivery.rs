@@ -354,3 +354,30 @@ fn a_worker_below_the_context_protocol_is_refused_rather_than_misreading_it() {
         assert!(bytes.is_empty());
     }
 }
+
+#[test]
+fn a_run_from_before_a_rename_is_fetched_from_where_the_repository_is_now() {
+    let d = deployment();
+    let moved = REMOTE.replace("/repo.git", "/renamed.git");
+    assert_ne!(moved, REMOTE);
+    let (now, before) = (moved.clone(), format!("[\"{REMOTE}\"]"));
+    d.store
+        .writer()
+        .write(move |tx| {
+            tx.execute(
+                "UPDATE source_bindings SET former = ?2,
+                    binding = CAST(json_set(CAST(binding AS TEXT), '$.remote', ?1) AS BLOB)",
+                [now, before],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let (context, bytes) = first_spec(&d, 3);
+    let access = context.expect("the job starts").source.unwrap();
+    let spec = RunSpec::decode(&bytes).unwrap();
+    assert_eq!(access.binding.remote, moved);
+    assert_eq!(
+        spec.source.repo, moved,
+        "the worker fetches only the bound remote"
+    );
+}

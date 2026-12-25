@@ -780,6 +780,12 @@ fn database_at_latest_without_classes(path: &Path) {
          DROP INDEX schedules_due;
          DROP TABLE schedules;
          DROP INDEX provenance_by_delivery;
+         DROP TABLE source_destinations;
+         DROP INDEX source_bindings_by_forge;
+         ALTER TABLE source_bindings DROP COLUMN lost;
+         ALTER TABLE source_bindings DROP COLUMN former;
+         ALTER TABLE installations DROP COLUMN follow;
+         ALTER TABLE webhook_deliveries DROP COLUMN detail;
          ALTER TABLE runs DROP COLUMN pipeline;
          DROP INDEX job_locks_by_name;
          DROP TABLE job_locks;

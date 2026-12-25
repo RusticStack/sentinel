@@ -480,6 +480,7 @@ pub fn bind(
         },
         now,
     )?;
+    crate::github_events::schedule(tx, id, now)?;
     if matches!(existing, Some((Some(_), _))) {
         crate::auth::require_tenant_admin(tx, principal, tenant)?;
         return Ok(Bound::Already(id));

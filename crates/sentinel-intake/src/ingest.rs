@@ -205,9 +205,11 @@ fn control(
         C::Repository {
             installation,
             repository,
+            gone,
         } => E::Repository {
             installation,
             repository,
+            gone,
         },
         C::Publicized {
             installation,

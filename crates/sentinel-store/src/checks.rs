@@ -118,6 +118,8 @@ impl Conclusion {
         Some(match reason {
             // Nothing ran and nothing is owed: the transition already has a check.
             "ref_deleted" | "duplicate" | "superseded" | "merge_group_duplicate" => return None,
+            // A repository without a pipeline did not ask for a check.
+            "no_pipeline" => return None,
             // Understood, deliberately not executed.
             "no_trigger"
             | "fork_pr"
@@ -678,12 +680,8 @@ pub fn record_delivery(
             "the deployment no longer approves this source's destination",
         ),
         "ref_not_allowed" => ("Not run", "the binding does not allow this ref"),
-        "no_pipeline" => (
-            "Not run",
-            "the bound pipeline path is missing at this revision",
-        ),
         "pipeline_invalid" => ("Not run", "the pipeline did not compile"),
-        "image_unpinned" => ("Not run", "a job image is not pinned by digest"),
+        "image_unresolved" => ("Not run", "a job image cannot be had from its registry"),
         "artifact_class_unknown" => (
             "Not run",
             "an artifact names a retention class this deployment does not define",

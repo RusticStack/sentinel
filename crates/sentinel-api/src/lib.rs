@@ -4,6 +4,7 @@ mod archive;
 pub mod auth;
 mod download_link;
 mod evidence;
+mod first_pipeline;
 mod github;
 mod github_app;
 mod http;
@@ -16,6 +17,7 @@ mod oauth;
 mod outcomes;
 mod preview;
 mod refresh;
+mod repositories;
 mod routes;
 mod secret_routes;
 mod streams;
@@ -150,6 +152,40 @@ pub struct Options {
     pub notices_every: Option<std::time::Duration>,
     /// How often the test-outcome pass reads finished attempts' reports (default 60 s); a test shortens it.
     pub outcomes_every: Option<std::time::Duration>,
+    /// Reads repositories; without it there is nothing to say of a repository's files.
+    pub sources: Option<Sources>,
+}
+
+/// The intake's reader of source files, with the policy and the credentials it fetches a pipeline with.
+#[derive(Clone)]
+pub struct Sources(pub Arc<sentinel_intake::Resolver>);
+
+impl std::fmt::Debug for Sources {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Sources")
+    }
+}
+
+/// Requests that wait for a Git server, GitHub or a registry at once. They hold no handler permit while they wait.
+const LOOKUPS: usize = 4;
+
+pub(crate) struct Lookup(Arc<AtomicUsize>);
+
+impl Lookup {
+    pub(crate) fn take(held: &Arc<AtomicUsize>) -> Option<Lookup> {
+        use std::sync::atomic::Ordering;
+        held.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+            (n < LOOKUPS).then_some(n + 1)
+        })
+        .ok()?;
+        Some(Lookup(Arc::clone(held)))
+    }
+}
+
+impl Drop for Lookup {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
 }
 
 pub(crate) struct State {
@@ -185,6 +221,19 @@ pub(crate) struct State {
     pub exchanges: Outbound,
     pub requests: metrics::Requests,
     pub refresh: refresh::Refresh,
+    pub lookups: Arc<AtomicUsize>,
+    pub sources: Option<Sources>,
+    /// Shared with the intake, so a tag means one image to both.
+    pub images: Arc<sentinel_intake::Images>,
+}
+
+impl State {
+    /// The Git servers the deployment's own policy approves.
+    pub(crate) fn destinations(&self) -> Arc<[String]> {
+        self.sources
+            .as_ref()
+            .map_or_else(Arc::default, |sources| Arc::clone(sources.0.destinations()))
+    }
 }
 
 #[derive(Default)]
@@ -354,6 +403,12 @@ impl Server {
             exchanges: Outbound::default(),
             requests: metrics::Requests::default(),
             refresh,
+            lookups: Arc::default(),
+            images: options
+                .sources
+                .as_ref()
+                .map_or_else(Arc::default, |sources| Arc::clone(sources.0.images())),
+            sources: options.sources,
         });
         let conns = http::listen(
             listener,

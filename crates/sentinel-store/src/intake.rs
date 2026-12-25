@@ -1027,18 +1027,91 @@ pub fn settle_with(
         Resolution::Ignored(reason) => (State::Ignored, Some(reason)),
         Resolution::Failed(reason) => (State::Failed, Some(reason)),
     };
-    let changed = tx.execute(
-        "UPDATE webhook_deliveries SET state = ?2, reason = ?3, settled_ms = ?4
-         WHERE id = ?1 AND state IN (0, 1)",
-        params![id.as_bytes(), state.code(), reason, now.0],
-    )?;
-    if changed != 1 {
-        return Err(Error::Conflict);
-    }
+    // Attempts that failed for a while leave what the last one met.
+    let detail: Option<String> = tx
+        .prepare_cached(
+            "UPDATE webhook_deliveries SET state = ?2, reason = ?3, settled_ms = ?4, detail = COALESCE(?5, detail)
+             WHERE id = ?1 AND state IN (0, 1) RETURNING detail",
+        )?
+        .query_row(
+            params![
+                id.as_bytes(),
+                state.code(),
+                reason,
+                now.0,
+                detail.map(bounded_detail)
+            ],
+            |r| r.get(0),
+        )
+        .optional()?
+        .ok_or(Error::Conflict)?;
     if let Some(reason) = reason {
-        crate::checks::record_delivery(tx, id, None, reason, detail, now)?;
+        crate::checks::record_delivery(tx, id, None, reason, detail.as_deref(), now)?;
     }
     Ok(())
+}
+
+const MAX_DETAIL_CHARS: usize = 1024;
+
+/// A detail as it is stored and shown: lines of text, nothing that moves what is shown around it.
+fn bounded_detail(detail: &str) -> Option<String> {
+    let text: String = detail
+        .chars()
+        .filter(|c| *c == '\n' || !c.is_control())
+        .take(MAX_DETAIL_CHARS)
+        .collect();
+    (!text.is_empty()).then_some(text)
+}
+
+/// What an attempt that will be made again met, for whoever looks in between.
+pub fn note(tx: &Transaction<'_>, id: DeliveryId, detail: &str) -> Result<()> {
+    tx.prepare_cached(
+        "UPDATE webhook_deliveries SET detail = ?2 WHERE id = ?1 AND state IN (0, 1)",
+    )?
+    .execute(params![id.as_bytes(), bounded_detail(detail)])?;
+    Ok(())
+}
+
+/// A delivery as a person reads it.
+#[derive(Clone, Debug)]
+pub struct Record {
+    pub delivery: Delivery,
+    /// The commit's subject line, or the pull request's title.
+    pub subject: Option<String>,
+    /// Why it, or a pipeline it matched, did not run.
+    pub detail: Option<String>,
+}
+
+/// The repository's newest deliveries. The caller has authorized the repository.
+pub fn records(
+    conn: &Connection,
+    tenant: TenantId,
+    repo: RepoId,
+    limit: u16,
+) -> Result<Vec<Record>> {
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT {COLUMNS}, subject, detail FROM webhook_deliveries
+         WHERE tenant_id = ?1 AND repo_id = ?2 ORDER BY received_ms DESC, id DESC LIMIT ?3"
+    ))?;
+    let mut rows = stmt.query(params![tenant.as_bytes(), repo.as_bytes(), limit])?;
+    let mut records = Vec::new();
+    while let Some(row) = rows.next()? {
+        records.push(Record {
+            delivery: decode(map_row(row)?)?,
+            subject: row.get(15)?,
+            detail: row.get(16)?,
+        });
+    }
+    Ok(records)
+}
+
+/// Whether the delivery was authenticated when it came in, which is what lets its runs use secrets.
+pub fn authenticated(conn: &Connection, id: DeliveryId) -> Result<bool> {
+    Ok(conn
+        .prepare_cached("SELECT authentication IN (1, 2) FROM webhook_deliveries WHERE id = ?1")?
+        .query_row([id.as_bytes()], |r| r.get(0))
+        .optional()?
+        .unwrap_or(false))
 }
 
 /// A pipeline the delivery matched that cannot run, beside others of the same document that can.
@@ -1063,12 +1136,12 @@ pub fn refuse_pipelines(
     let Some(first) = refused.first() else {
         return Ok(());
     };
+    let detail = describe_refusals(refused);
     tx.execute(
-        "UPDATE webhook_deliveries SET reason = ?2 WHERE id = ?1 AND state = 4",
-        params![id.as_bytes(), PIPELINES_REFUSED],
+        "UPDATE webhook_deliveries SET reason = ?2, detail = ?3 WHERE id = ?1 AND state = 4",
+        params![id.as_bytes(), PIPELINES_REFUSED, bounded_detail(&detail)],
     )?;
     let name = crate::checks::aggregate_name(first.pipeline.as_deref());
-    let detail = describe_refusals(refused);
     crate::checks::record_delivery(tx, id, Some(&name), first.reason, Some(&detail), now)
 }
 

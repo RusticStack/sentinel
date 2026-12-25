@@ -3578,6 +3578,19 @@ impl From<sentinel_store::Error> for SpecFault {
     }
 }
 
+fn approved(
+    conn: &sentinel_store::Connection,
+    destinations: &[String],
+    binding: &sentinel_intake::source::Binding,
+) -> sentinel_store::Result<bool> {
+    sentinel_store::sources::destination_approved(
+        conn,
+        destinations,
+        &binding.metadata.binding.remote,
+        binding.forge.is_some(),
+    )
+}
+
 fn resolve_spec(
     store: &Store,
     key: Option<Arc<sentinel_auth::sealed::Key>>,
@@ -3598,7 +3611,7 @@ fn resolve_spec(
     let (mut context, bytes, binding, requires_secret_delivery, job) = store.read(|conn| {
         let tx = conn.unchecked_transaction()?;
         let c = dispatch::job_context(&tx, worker, attempt)?;
-        let bytes = dispatch::spec_bytes(&tx, worker, attempt)?;
+        let mut bytes = dispatch::spec_bytes(&tx, worker, attempt)?;
         let context = JobContext {
             source: None,
             source_valid_until: None,
@@ -3623,7 +3636,7 @@ fn resolve_spec(
             outputs: c.outputs,
             reuse_fresh: c.reuse_fresh,
         };
-        let spec = sentinel_pipeline::RunSpec::decode(&bytes)
+        let mut spec = sentinel_pipeline::RunSpec::decode(&bytes)
             .map_err(|_| StoreError::Corrupt("run spec"))?;
         let job_index = spec
             .pipeline
@@ -3631,14 +3644,13 @@ fn resolve_spec(
             .iter()
             .position(|job| job.name == context.job_name)
             .ok_or(StoreError::Corrupt("job spec index"))?;
-        let job_spec = &spec.pipeline.jobs[job_index];
-        let requires_secret_delivery = job_spec.spec.requires_secret_delivery();
+        let requires_secret_delivery = spec.pipeline.jobs[job_index]
+            .spec
+            .requires_secret_delivery();
         let binding = match sentinel_intake::source::lookup_conn(&tx, context.repo)? {
             None => None,
             Some(binding) => {
-                let authority = sentinel_protocol::source::remote(&binding.metadata.binding.remote)
-                    .ok_or(StoreError::Forbidden)?;
-                if !destinations.iter().any(|d| d == authority) {
+                if !approved(&tx, destinations, &binding)? {
                     return Err(StoreError::Forbidden);
                 }
                 let now = UnixMillis::steady();
@@ -3647,6 +3659,13 @@ fn resolve_spec(
                     return Err(StoreError::Forbidden);
                 }
                 sources::validate_source(&tx, repo, &spec.source)?;
+                // A run recorded before the repository was renamed is fetched from where it is now.
+                if spec.source.repo != binding.metadata.binding.remote {
+                    spec.source
+                        .repo
+                        .clone_from(&binding.metadata.binding.remote);
+                    bytes = spec.encode().map_err(StoreError::Spec)?;
+                }
                 Some(binding)
             }
         };
@@ -3654,6 +3673,7 @@ fn resolve_spec(
         // looked up in the same transaction as the primary's grant: a repository this tenant does not hold,
         // one with no binding, or one the deployment's destination allowlist refuses is a refusal here.
         let (tenant, run) = (c.tenant, c.run);
+        let job_spec = &spec.pipeline.jobs[job_index];
         let history = job_spec.spec.history.label();
         let primary = sources::ResolvedSource {
             job_index: job_index as u32,
@@ -3673,9 +3693,7 @@ fn resolve_spec(
             let repo = sentinel_store::lookup::repo_by_name(&tx, tenant, &declared.repo)?;
             let binding =
                 sentinel_intake::source::lookup_conn(&tx, repo)?.ok_or(StoreError::Forbidden)?;
-            let authority = sentinel_protocol::source::remote(&binding.metadata.binding.remote)
-                .ok_or(StoreError::Forbidden)?;
-            if !destinations.iter().any(|d| d == authority)
+            if !approved(&tx, destinations, &binding)?
                 || !binding.metadata.binding.allows(&declared.ref_name)
             {
                 return Err(StoreError::Forbidden);

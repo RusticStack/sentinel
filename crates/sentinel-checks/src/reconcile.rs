@@ -1,9 +1,8 @@
 //! Refreshes ask GitHub, never the webhook body, and commit under the row's seq fence so a stale pass cannot overwrite a newer schedule.
-//! Nothing is revoked on a guess: only a 404 or a mismatched identity revokes a binding; other failures retry under back-off.
+//! Nothing is taken away on a guess: only a 404, or a complete list without the repository, proves that access is gone; other failures retry under back-off.
 //! The lane never holds the writer while a request is on the wire.
 
 use std::{
-    collections::HashMap,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -13,14 +12,13 @@ use std::{
 };
 
 use sentinel_core::UnixMillis;
-use sentinel_github::{
-    app::{App, Installation, InstallationRepo, RepoState, Token},
-    checks::repository_path,
+use sentinel_github::app::{App, Installation, InstallationRepos};
+use sentinel_store::{
+    Error as StoreError, Store,
+    forge_repos::{self, Change, MAX_CHANGES, Seen},
+    github_events, sources_forge,
 };
-use sentinel_store::{Error as StoreError, Store, github_events, sources_forge};
 
-const TOKEN_MARGIN_MS: i64 = 120_000;
-const MAX_CACHED_TOKENS: usize = 1024;
 /// The shortest gap between two reads of the queue: a commit wakes an idle lane, but a busy store must not
 /// turn that into a read per commit.
 const COMMIT_GAP: Duration = Duration::from_millis(250);
@@ -46,7 +44,6 @@ impl Default for Config {
 
 #[derive(Clone, Debug)]
 pub struct Notice {
-    pub kind: i64,
     pub outcome: String,
 }
 
@@ -72,12 +69,8 @@ impl Reconcile {
             thread::Builder::new()
                 .name("sentinel-github-reconcile".into())
                 .spawn(move || {
-                    let mut worker = Worker {
-                        store,
-                        app,
-                        tokens: HashMap::new(),
-                    };
-                    run(&mut worker, &config, &stop, &settled, &notice)
+                    let worker = Worker { store, app };
+                    run(&worker, &config, &stop, &settled, &notice)
                 })
                 .expect("spawn github reconcile lane")
         };
@@ -113,11 +106,10 @@ impl Drop for Reconcile {
 struct Worker {
     store: Arc<Store>,
     app: Arc<App>,
-    tokens: HashMap<u64, Token>,
 }
 
 fn run(
-    worker: &mut Worker,
+    worker: &Worker,
     config: &Config,
     stop: &AtomicBool,
     settled: &(std::sync::Mutex<bool>, std::sync::Condvar),
@@ -159,20 +151,14 @@ fn run(
             sleep_until_work(&worker.store, config, settled, seen, polled);
             continue;
         };
-        let outcome = match work.kind {
-            0 => worker.installation(&work),
-            _ => worker.repository(&work),
-        };
+        let outcome = worker.installation(&work);
         let unrecorded = outcome == STORE;
         if unrecorded {
             failures = failures.saturating_add(1);
         } else {
             failures = 0;
         }
-        notice(&Notice {
-            kind: work.kind,
-            outcome,
-        });
+        notice(&Notice { outcome });
         if unrecorded {
             wait(settled, backoff(config, failures));
         }
@@ -181,52 +167,7 @@ fn run(
 
 const STORE: &str = "store";
 
-enum TokenOutcome {
-    Ready(Token),
-    Gone,
-    Refused,
-    Retry,
-}
-
 impl Worker {
-    fn token(&mut self, external: u64, now: UnixMillis) -> TokenOutcome {
-        if let Some(cached) = self.tokens.get(&external)
-            && cached.expires_ms > now.0 + TOKEN_MARGIN_MS
-        {
-            return TokenOutcome::Ready(Token {
-                secret: cached.secret.clone(),
-                expires_ms: cached.expires_ms,
-            });
-        }
-        let installed = match self.app.installation_status(external, now.0) {
-            Ok(Some(installed)) => installed,
-            Ok(None) => return TokenOutcome::Gone,
-            Err(_) => return TokenOutcome::Retry,
-        };
-        let token = match self.app.reconciliation_token(&installed, now.0) {
-            Ok(token) => token,
-            Err(sentinel_github::Error::Response("installation access refused")) => {
-                return TokenOutcome::Refused;
-            }
-            Err(_) => return TokenOutcome::Retry,
-        };
-        self.tokens.retain(|_, t| t.expires_ms > now.0);
-        if self.tokens.len() >= MAX_CACHED_TOKENS
-            && !self.tokens.contains_key(&external)
-            && let Some(oldest) = self
-                .tokens
-                .iter()
-                .min_by_key(|(_, t)| t.expires_ms)
-                .map(|(key, _)| *key)
-        {
-            self.tokens.remove(&oldest);
-        }
-        let secret = token.secret.clone();
-        let expires_ms = token.expires_ms;
-        self.tokens.insert(external, token);
-        TokenOutcome::Ready(Token { secret, expires_ms })
-    }
-
     fn settle(&self, work: &github_events::Refresh, retry: bool) -> &'static str {
         let work = *work;
         if self
@@ -264,7 +205,7 @@ impl Worker {
         "target gone"
     }
 
-    fn installation(&mut self, work: &github_events::Refresh) -> String {
+    fn installation(&self, work: &github_events::Refresh) -> String {
         let target = match self
             .store
             .read(|c| github_events::install_target(c, &work.id))
@@ -283,7 +224,7 @@ impl Worker {
                 let gone = self
                     .store
                     .writer()
-                    .write(move |tx| github_events::installation_gone(tx, &work, &work.id))
+                    .write(move |tx| github_events::installation_gone(tx, &work, UnixMillis::now()))
                     .is_ok();
                 return if gone {
                     "installation gone".into()
@@ -293,11 +234,11 @@ impl Worker {
             }
             Err(_) => return self.settle(work, true).into(),
         };
-        let revoked = if installed.suspended || !installed.permissions_valid {
-            Vec::new()
+        let (changes, more) = if installed.suspended || !installed.permissions_valid {
+            (Vec::new(), false)
         } else {
             match self.repositories(&installed, &work.id) {
-                Ok(revoked) => revoked,
+                Ok(changes) => changes,
                 Err(()) => return self.settle(work, true).into(),
             }
         };
@@ -320,7 +261,7 @@ impl Worker {
             expected: target.expected,
         };
         let login = std::mem::take(&mut installed.login);
-        let (work, count) = (*work, revoked.len());
+        let (work, count) = (*work, changes.len());
         match self.store.writer().write(move |tx| {
             github_events::apply_installation(
                 tx,
@@ -329,145 +270,51 @@ impl Worker {
                     login: &login,
                     ..snapshot
                 },
-                &revoked,
+                &changes,
+                more,
                 UnixMillis::now(),
             )
         }) {
             Ok(()) if count == 0 => "refreshed".into(),
-            Ok(()) => format!("refreshed, {count} bindings revoked"),
+            Ok(()) => format!("refreshed, {count} repositories changed"),
             Err(_) => self.settle(&work, true).into(),
         }
     }
 
+    /// What brings the tenant's repositories in step with GitHub's list, and whether some was left for the next pass.
     fn repositories(
-        &mut self,
+        &self,
         installed: &Installation,
-        installation_row: &[u8; 16],
-    ) -> Result<Vec<(sentinel_core::RepoId, i64)>, ()> {
-        let bound = self
-            .store
-            .read(|c| github_events::bound_repositories(c, installation_row))
-            .map_err(|_| ())?;
+        row: &[u8; 16],
+    ) -> Result<(Vec<Change>, bool), ()> {
         let token = self
             .app
             .reconciliation_token(installed, UnixMillis::now().0)
             .map_err(|_| ())?;
         let list = self.app.installation_repositories(&token).map_err(|_| ())?;
-        let observed: HashMap<u64, &InstallationRepo> =
-            list.repos.iter().map(|repo| (repo.id, repo)).collect();
-        let mut revoked = Vec::new();
-        for (repo, forge_id, remote, version) in bound {
-            match observed.get(&forge_id) {
-                Some(seen) => {
-                    let approved = repository_path(&remote)
-                        .map(|(owner, name)| seen.full_name == format!("{owner}/{name}"))
-                        .unwrap_or(false);
-                    if !approved || seen.archived {
-                        revoked.push((repo, version));
-                    }
-                }
-                None if !list.truncated => revoked.push((repo, version)),
-                None => {}
-            }
-        }
-        Ok(revoked)
+        let seen = seen(&list, installed.account_id);
+        let mut changes = self
+            .store
+            .read(|c| forge_repos::plan(c, row, &seen, !list.truncated))
+            .map_err(|_| ())?;
+        let more = changes.len() > MAX_CHANGES;
+        changes.truncate(MAX_CHANGES);
+        Ok((changes, more))
     }
+}
 
-    fn repository(&mut self, work: &github_events::Refresh) -> String {
-        let target = match self.store.read(|c| github_events::repo_target(c, &work.id)) {
-            Ok(Some(target)) => target,
-            Ok(None) => return self.finish(work).into(),
-            Err(error) => return self.unreadable(work, &error),
-        };
-        let token = match self.token(target.installation_external, UnixMillis::now()) {
-            TokenOutcome::Ready(token) => token,
-            TokenOutcome::Gone => {
-                let (work, installation) = (*work, target.installation);
-                let gone = self
-                    .store
-                    .writer()
-                    .write(move |tx| github_events::installation_gone(tx, &work, &installation))
-                    .is_ok();
-                return if gone {
-                    "installation gone".into()
-                } else {
-                    "store".into()
-                };
-            }
-            TokenOutcome::Refused => {
-                let (work, installation) = (*work, target.installation);
-                let scheduled = self
-                    .store
-                    .writer()
-                    .write(move |tx| {
-                        github_events::schedule(tx, &installation, 0, UnixMillis::now())?;
-                        github_events::settled(tx, &work, UnixMillis::now(), false)
-                    })
-                    .is_ok();
-                return if scheduled {
-                    "installation refresh scheduled".into()
-                } else {
-                    "store".into()
-                };
-            }
-            TokenOutcome::Retry => return self.settle(work, true).into(),
-        };
-        match self
-            .app
-            .repository_state(&token, target.forge_repo, &target.remote, target.account)
-        {
-            Ok(RepoState::Verified) => {
-                let (work, repo, version) = (*work, target.repo, target.version);
-                if self
-                    .store
-                    .writer()
-                    .write(move |tx| {
-                        github_events::apply_repository(
-                            tx,
-                            &work,
-                            repo,
-                            version,
-                            false,
-                            UnixMillis::now(),
-                        )
-                    })
-                    .is_err()
-                {
-                    return "store".into();
-                }
-                "verified".into()
-            }
-            Ok(state) => {
-                let (work, repo, version) = (*work, target.repo, target.version);
-                if self
-                    .store
-                    .writer()
-                    .write(move |tx| {
-                        github_events::apply_repository(
-                            tx,
-                            &work,
-                            repo,
-                            version,
-                            true,
-                            UnixMillis::now(),
-                        )
-                    })
-                    .is_err()
-                {
-                    return "store".into();
-                }
-                match state {
-                    RepoState::Changed => "binding revoked: changed".into(),
-                    _ => "binding revoked: gone".into(),
-                }
-            }
-            Err(sentinel_github::Error::Response("token refused")) => {
-                self.tokens.remove(&target.installation_external);
-                self.settle(work, true).into()
-            }
-            Err(_) => self.settle(work, true).into(),
-        }
-    }
+/// The listed repositories that belong to the installation's account.
+pub fn seen(list: &InstallationRepos, account: u64) -> Vec<Seen> {
+    list.repos
+        .iter()
+        .filter(|repo| repo.owner == account)
+        .map(|repo| Seen {
+            id: repo.id,
+            name: repo.name.clone(),
+            remote: repo.clone_url.clone(),
+            archived: repo.archived,
+        })
+        .collect()
 }
 
 /// Sleeps until a commit may have queued work or the earliest row falls due, never longer than `config.idle`.
