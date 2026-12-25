@@ -455,6 +455,25 @@ fn issuing_refuses_what_cannot_work_with_a_stated_reason() {
     }
 }
 
+/// The controller of the test above has no public URL and nothing to install. A worker on its own machine needs neither.
+#[test]
+fn an_enrollment_made_on_the_controllers_host_needs_only_a_link_to_dial() {
+    let d = deployment_with(false);
+    let pool = d.pool;
+    let issued = d
+        .store
+        .writer()
+        .write(move |tx| {
+            workers::issue_enrollment(tx, Authority::HostLocal, pool, 60_000, UnixMillis::now())
+        })
+        .unwrap();
+    let secret = sentinel_auth::token::format(&issued.secret);
+    let reply = post_redeem(&d, &redeem_body(&secret, WorkerId::new(), PRINT_A));
+    assert_eq!(reply.status, 200, "{}", reply.text);
+    let link = reply.json()["controller"].as_str().unwrap().to_owned();
+    assert!(link.starts_with("127.0.0.1:"), "{link}");
+}
+
 /// The script and the archives are public: a machine has nothing but the pasted command when it asks for them.
 #[test]
 fn a_machine_downloads_the_installer_and_its_release_by_digest() {
@@ -1201,11 +1220,7 @@ fn a_taken_identity_is_a_conflict_that_leaves_the_secret_for_the_real_machine() 
 }
 
 #[test]
-fn redemption_is_off_without_a_setup_and_takes_no_browser_or_oversized_requests() {
-    let off = deployment_with(false);
-    let reply = post_redeem(&off, &redeem_body("sntl_x", WorkerId::new(), PRINT_A));
-    assert_eq!(reply.status, 409, "{}", reply.text);
-
+fn redemption_takes_no_browser_or_oversized_requests() {
     let d = deployment();
     let valid = redeem_body(
         &format!("sntl_{}", "cd".repeat(32)),

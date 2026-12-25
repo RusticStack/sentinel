@@ -7,7 +7,7 @@
 
 use sentinel_auth::secret::{Digest, Secret};
 use sentinel_core::{PoolId, TokenId, UnixMillis, WorkerId};
-use sentinel_link::controller::Ranked;
+use sentinel_link::{address::Endpoint, controller::Ranked};
 use sentinel_protocol::error::{ApiError, ErrorCode};
 use sentinel_protocol::negotiate::{Arch, Capabilities, Negotiated, ProtocolVersion};
 use sentinel_store::workers::{
@@ -80,16 +80,25 @@ fn problems_json(problems: &[Problem]) -> Value {
 
 /// The controller's worker setup, when it can enroll machines; what is missing otherwise.
 fn ready(state: &State) -> Result<(&WorkerSetup, &Script), ApiError> {
-    let missing = |problems: &[Problem]| {
-        err(
-            ErrorCode::Conflict,
-            "this controller cannot enroll workers yet",
-        )
-        .with_detail("problems", problems_json(problems))
-    };
     let setup = state.worker_setup.as_deref().ok_or_else(|| missing(&[]))?;
     let script = setup.script().map_err(missing)?;
     Ok((setup, script))
+}
+
+/// The setup and the address workers dial. A machine that has the worker already needs nothing else of it, so an
+/// enrollment made on the controller's host works without a public URL or a release to hand out.
+fn dialled(state: &State) -> Result<(&WorkerSetup, &Endpoint), ApiError> {
+    let setup = state.worker_setup.as_deref().ok_or_else(|| missing(&[]))?;
+    let address = setup.address().ok_or_else(|| missing(setup.problems()))?;
+    Ok((setup, address))
+}
+
+fn missing(problems: &[Problem]) -> ApiError {
+    err(
+        ErrorCode::Conflict,
+        "this controller cannot enroll workers yet",
+    )
+    .with_detail("problems", problems_json(problems))
 }
 
 /// Budgets are kept per administrator, so one account cannot starve another and a shared address cannot
@@ -651,7 +660,7 @@ fn peer_of(state: &State, request: &Request) -> workers::Peer {
 /// Tells a machine where its worker would connect, and to which certificate, without spending the secret, so it can
 /// check the way there first. Limited and refused exactly like a redemption.
 fn inspect(state: &State, request: &mut Request) -> Route {
-    let (setup, _) = ready(state)?;
+    let (setup, address) = dialled(state)?;
     let body: InspectBody = machine_body(request)?;
     let (secret, pending) = presented(state, request, &body.secret)?;
     let Some((enrollment, expires)) = pending else {
@@ -670,7 +679,7 @@ fn inspect(state: &State, request: &mut Request) -> Route {
     Ok(Reply::Json(
         200,
         json!({
-            "controller": setup.address().map(ToString::to_string),
+            "controller": address.to_string(),
             "controller_fingerprint": setup.fingerprint(),
             "private": setup.private(),
             "expires_ms": expires.0,
@@ -684,7 +693,7 @@ fn inspect(state: &State, request: &mut Request) -> Route {
 /// worker can pin it and connect. Unauthenticated by design (the secret is the credential), so it is bounded: a
 /// small body, per-address and overall budgets, one uniform refusal and a capped audit trail.
 fn redeem(state: &State, request: &mut Request) -> Route {
-    let (setup, _) = ready(state)?;
+    let (setup, address) = dialled(state)?;
     let body: RedeemBody = machine_body(request)?;
     let worker: WorkerId = id(&body.worker, "worker")?;
     let fingerprint = digest_of(&body.fingerprint).ok_or_else(|| {
@@ -747,7 +756,7 @@ fn redeem(state: &State, request: &mut Request) -> Route {
             "name": enrolled.name,
             "pool": pool,
             "host": policy_json(&enrolled.policy),
-            "controller": setup.address().map(ToString::to_string),
+            "controller": address.to_string(),
             "controller_fingerprint": setup.fingerprint(),
         }),
         vec![header("cache-control", "no-store")],
