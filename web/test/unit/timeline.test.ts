@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { busyFor, describe, segments, span, ticks, waitsFor } from "../../src/features/runs/timeline.ts";
 import { FAILED, LIVE, world } from "../fake/data.ts";
+import { office } from "../fake/office.ts";
+import { whole } from "../fake/reads.ts";
 
 const NONE = { queued_ms: null, leased_ms: null, preparing_ms: null, running_ms: null, finalizing_ms: null, terminal_ms: null };
 
@@ -24,7 +26,8 @@ test("a job that never had a machine has no run time", () => {
 });
 
 test("a finished run's span ends with its last job, not with now", () => {
-  const { run } = world(1_800_000_000_000).runs.get(FAILED)!;
+  const fake = world(1_800_000_000_000);
+  const run = whole(fake, office(), fake.runs.get(FAILED)!.run);
   const { from, to } = span(run, true, 1_900_000_000_000);
   assert.equal(to - from, 204_000);
 });
@@ -41,7 +44,7 @@ test("axis labels are round and few at every length", () => {
 
 test("a blocked job names only what still runs", () => {
   const fake = world();
-  const { run } = fake.runs.get(LIVE)!;
+  const run = whole(fake, office(), fake.runs.get(LIVE)!.run);
   const plan = fake.pipelines.get(LIVE)!;
   const deploy = run.jobs.at(-1)!;
   assert.deepEqual(waitsFor(deploy, run, plan), ["test", "build"]);

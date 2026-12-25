@@ -2,7 +2,7 @@
  * The controller's JSON behind the pages about waiting work, machines and history, as it is on the wire. Checked like
  * `types.ts`.
  */
-import type { AttemptId, JobId, LogFrame, RunId } from "./types.ts";
+import type { AttemptId, JobId, JobState, LogFrame, Place, RunId } from "./types.ts";
 
 /** Why a job is not running. Only the quantities its `code` speaks of are there. */
 export interface WaitReason {
@@ -18,6 +18,7 @@ export interface WaitReason {
 
 export interface QueuedJob {
   job: JobId;
+  name: string;
   run: RunId;
   repo: string;
   age_ms: number;
@@ -61,6 +62,33 @@ export interface Worker {
 
 export interface Workers {
   pools: { id: string; name: string; active: boolean; kind: "shared" | "dedicated"; workers: Worker[] }[];
+}
+
+/** An attempt that held a part of a worker. */
+export interface WorkerJob {
+  attempt: AttemptId;
+  job: JobId;
+  name: string;
+  run: RunId;
+  repository: Place;
+  /** Null when the job has run again since. */
+  state: JobState | null;
+  cpu_millis: number;
+  memory_bytes: number;
+  from_ms: number;
+  /** Null while it holds it. */
+  to_ms: number | null;
+}
+
+/** What a worker ran of late, oldest first. */
+export interface WorkerJobs {
+  worker: { id: string; name: string };
+  since_ms: number;
+  now_ms: number;
+  jobs: WorkerJob[];
+  truncated: boolean;
+  /** What it runs now that the reader may not see. */
+  others: { jobs: number; cpu_millis: number };
 }
 
 /** One repository's checks waiting to reach GitHub, and its deliveries waiting to be read. */

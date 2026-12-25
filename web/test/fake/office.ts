@@ -107,7 +107,7 @@ export function office(now = Date.now()): Office {
     created_ms: now - 90 * DAY,
     updated_ms: now - n * 9 * DAY,
   });
-  const waits = (n: number, run: string, repo: string, seconds: number, reason: QueuedJob["reason"]): QueuedJob => ({ job: id("job", n), run, repo, age_ms: seconds * 1000, reason });
+  const waits = (n: number, name: string, run: string, repo: string, seconds: number, reason: QueuedJob["reason"]): QueuedJob => ({ job: id("job", n), name, run, repo, age_ms: seconds * 1000, reason });
   const worker = (n: number, name: string, pool: string, cpu: [number, number], memory: [number, number], extra: Partial<Worker> = {}): Worker & { pool: string } => ({
     id: id("wrk", n),
     name,
@@ -210,12 +210,12 @@ export function office(now = Date.now()): Office {
     queue: {
       acme: {
         jobs: [
-          waits(1, runId(4), "repo_web", 1860, { code: "no_matching_worker", cpu_short: 16_000, memory_short: 0 }),
-          waits(2, runId(4), "repo_web", 1860, { code: "dependency" }),
-          waits(3, runId(4), "repo_web", 1858, { code: "dependency" }),
-          waits(4, LIVE, "repo_app", 95, { code: "capacity" }),
-          waits(5, LIVE, "repo_app", 95, { code: "dependency" }),
-          waits(6, runId(5), "repo_infra", 41, { code: "resource_lock", resource: "staging-database" }),
+          waits(1, "lint", runId(4), "repo_web", 1860, { code: "no_matching_worker", cpu_short: 16_000, memory_short: 0 }),
+          waits(2, "test", runId(4), "repo_web", 1860, { code: "dependency" }),
+          waits(3, "end-to-end", runId(4), "repo_web", 1858, { code: "dependency" }),
+          waits(4, "build", LIVE, "repo_app", 95, { code: "capacity" }),
+          waits(5, "deploy-to-staging-environment", LIVE, "repo_app", 95, { code: "dependency" }),
+          waits(6, "apply", runId(5), "repo_infra", 41, { code: "resource_lock", resource: "staging-database" }),
         ],
         total: 6,
         paused: null,
@@ -385,7 +385,7 @@ export function office(now = Date.now()): Office {
 type Send = (status: number, body: unknown) => void;
 type Refuse = (status: number, code: string, message: string, details?: object) => void;
 
-interface Asked {
+export interface Asked {
   method: string;
   parts: string[];
   query: URLSearchParams;
@@ -761,7 +761,7 @@ function everything(it: Office, now = Date.now()) {
     { code: "locality_wait" },
     { code: "ready" },
   ];
-  const jobs = reasons.map((reason, i): QueuedJob => ({ job: id("job", 100 + i), run: runId(i < 9 ? 4 : 1), repo: i < 9 ? "repo_web" : "repo_app", age_ms: (reasons.length - i) * 61_000, reason }));
+  const jobs = reasons.map((reason, i): QueuedJob => ({ job: id("job", 100 + i), name: `job-${i + 1}`, run: runId(i < 9 ? 4 : 1), repo: i < 9 ? "repo_web" : "repo_app", age_ms: (reasons.length - i) * 61_000, reason }));
   it.queue.acme = { jobs, total: 340, paused: "disk_below_watermark" };
 
   const [worker, host] = [it.workers[0]!, it.hosts[0]!];

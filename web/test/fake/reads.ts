@@ -1,0 +1,224 @@
+/**
+ * What lists, dashboards and the run page read beside a run itself: its times, its usual time, why it failed, how the
+ * repositories do, what a worker ran, the outline of a log, lines of a file. Worked out from the world where it can be.
+ */
+import type { FailureReason, JobShape, LogOutline, Outcome, RepositorySummary, Run, RunHistogram, RunSummary, RunTimes } from "../../src/api/types.ts";
+import type { WorkerJob } from "../../src/api/work.ts";
+import type { HeldJob, HeldRun, World } from "./data.ts";
+import type { FakeLog } from "./log.ts";
+import type { Asked, Office } from "./office.ts";
+
+const MINUTE = 60_000;
+const DAY = 86_400_000;
+const LIVE = ["pending", "active"];
+const FAILED = ["failed", "timed_out", "infra_failed"];
+
+const median = (values: number[]) => values.sort((a, b) => a - b)[Math.floor(values.length / 2)] ?? null;
+const queued = (run: HeldRun) => run.queued_ms ?? run.created_ms;
+const finished = (run: HeldRun) => (LIVE.includes(run.state) ? null : run.jobs.reduce<number | null>((last, { timestamps }) => Math.max(last ?? 0, timestamps.terminal_ms ?? 0) || null, null));
+const took = (run: HeldRun) => {
+  const end = finished(run);
+  return end === null ? null : end - queued(run);
+};
+
+function usualOf(state: World, run: HeldRun): { run: number | null; jobs: Record<string, number | null> } {
+  const said = state.usual.get(run.id);
+  if (said !== undefined) return said ?? { run: null, jobs: {} };
+  const before = [...state.runs.values()]
+    .map((held) => held.run)
+    .filter((each) => each.repo === run.repo && each.pipeline === run.pipeline && each.trigger === run.trigger && each.state === "passed" && each.created_ms < run.created_ms)
+    .sort((a, b) => b.created_ms - a.created_ms)
+    .slice(0, 20);
+  if (before.length < 3) return { run: null, jobs: {} };
+  const lengths = (name: string) =>
+    before.flatMap(({ jobs }) => jobs.filter((job) => job.name === name && job.timestamps.leased_ms).map(({ timestamps }) => timestamps.terminal_ms! - timestamps.leased_ms!));
+  return { run: median(before.map((each) => took(each)!)), jobs: Object.fromEntries(run.jobs.map(({ name }) => [name, median(lengths(name))])) };
+}
+
+function reasonOf(state: World, job: HeldJob): FailureReason | null {
+  if (!FAILED.includes(job.state) || !job.attempt || state.unread.has(job.attempt)) return null;
+  const said = state.reasons.get(job.attempt);
+  const log = state.logs.get(job.attempt);
+  if (said || !log || log.expired_ms) return said ?? null;
+  // Nothing in the output is recognised: the last frame that speaks of an error, or else the last one.
+  let seq = log.last();
+  for (let at = seq; at > Math.max(0, seq - 200); at--) {
+    if (/error/i.test(log.frame(at)?.text ?? "")) {
+      seq = at;
+      break;
+    }
+  }
+  const step = state.failures.get(job.attempt)?.failed_step ?? null;
+  return { attempt: job.attempt, kind: "output", step, message: null, test: null, path: null, line: null, values: [], log_seq: seq, log_line: log.lineAt(seq), group: `output-${step?.id}-${step?.exit_code}` };
+}
+
+function times(state: World, run: HeldRun): RunTimes {
+  const leases = run.jobs.flatMap(({ timestamps }) => (timestamps.leased_ms && timestamps.leased_ms >= queued(run) ? [timestamps.leased_ms] : []));
+  return { queued_ms: queued(run), started_ms: leases.length ? Math.min(...leases) : null, finished_ms: finished(run), usual_ms: usualOf(state, run).run, head_ref: run.head_ref ?? null };
+}
+
+function shape(run: HeldRun, { name, state, terminal, timestamps }: HeldJob): JobShape {
+  const since = queued(run);
+  // From a round before this one.
+  if (timestamps.terminal_ms && timestamps.terminal_ms < since) return [name, state, null, null, null, null];
+  const at = (ms: number | null) => (ms === null ? null : ms - since);
+  return [name, state, at(timestamps.queued_ms), at(timestamps.leased_ms), at(timestamps.running_ms), at(timestamps.terminal_ms ?? (terminal ? finished(run) : null))];
+}
+
+/** A row of a list of runs, with the parts that `include` names. */
+export function row(state: World, run: HeldRun, include: string[]): RunSummary {
+  const { id, repository, sha, ref, pr, subject, author, created_ms, state: is, trigger, pipeline } = run;
+  const failed = run.jobs.filter((job) => FAILED.includes(job.state));
+  const reason = is !== "active" && failed[0] ? reasonOf(state, failed[0]) : null;
+  return {
+    ...{ id, repository, sha, ref, pr, subject, author, created_ms, state: is, trigger, pipeline },
+    ...times(state, run),
+    ...(include.includes("jobs") ? { jobs: run.jobs.slice(0, 64).map((job) => shape(run, job)) } : null),
+    ...(include.includes("failure") ? { failure: reason && { ...reason, job: { id: failed[0]!.id, name: failed[0]!.name }, failed_jobs: failed.length } } : null),
+  };
+}
+
+const workerOf = (books: Office, attempt: string) => {
+  const connected = books.workers.filter((worker) => worker.connected);
+  return connected[Number(attempt.slice(-6)) % connected.length] ?? null;
+};
+
+/** A run as its own page reads it. */
+export function whole(state: World, books: Office, run: HeldRun): Run {
+  const usual = usualOf(state, run);
+  return {
+    ...run,
+    ...times(state, run),
+    jobs: run.jobs.map((job) => {
+      const worker = job.attempt ? workerOf(books, job.attempt) : null;
+      return {
+        ...job,
+        worker: worker && { id: worker.id, name: worker.name },
+        usual_ms: usual.jobs[job.name] ?? null,
+        failure: reasonOf(state, job),
+        failure_pending: job.attempt !== null && state.unread.has(job.attempt),
+      };
+    }),
+  };
+}
+
+function summaries(state: World): RepositorySummary[] {
+  if (state.summaries) return state.summaries;
+  const today = Math.floor(Date.now() / DAY) * DAY;
+  return Object.entries(state.repositories)
+    .flatMap(([tenant, repos]) =>
+      repos.map(({ id, name }): RepositorySummary => {
+        const all = [...state.runs.values()].map(({ run }) => run).filter((run) => run.repo === id).sort((a, b) => a.created_ms - b.created_ms);
+        const main = all.filter((run) => run.pr === null && !LIVE.includes(run.state) && run.state !== "skipped");
+        const passed = main.filter((run) => run.state === "passed").map((run) => took(run)!);
+        const days = Array.from({ length: 14 }, (_, i) => today - (14 - i) * DAY).flatMap((day_ms) => {
+          const on = main.filter((run) => finished(run)! >= day_ms && finished(run)! < day_ms + DAY);
+          const good = on.filter((run) => run.state === "passed").map((run) => took(run)!);
+          return on.length ? [{ day_ms, median_ms: good.length < 3 ? null : median(good), passed: good.length, failed: on.filter((run) => ["failed", "timed_out"].includes(run.state)).length }] : [];
+        });
+        return {
+          ...{ id, repository: { tenant, name }, branch: all.length ? "main" : null, pipeline: main.at(-1)?.pipeline ?? null, state: (main.at(-1)?.state as Outcome) ?? null },
+          last_run_ms: all.at(-1)?.created_ms ?? null,
+          usual_ms: passed.length < 3 ? null : median(passed.slice(-20)),
+          results: main.slice(-60).map((run) => [run.state as Outcome, took(run)]),
+          days,
+          change_ms: null,
+        };
+      }),
+    )
+    .sort((a, b) => (b.last_run_ms ?? 0) - (a.last_run_ms ?? 0));
+}
+
+/** When the controller stored a frame: quick at first, then a long silence, then quick again. */
+function outline(log: FakeLog, attempt: string, job: HeldJob | undefined, wanted: number): LogOutline {
+  if (log.expired_ms) return { attempt, complete: true, expired_ms: log.expired_ms, lines: 0, bytes: 0, points: [] };
+  const last = log.last();
+  const from = job?.timestamps.running_ms ?? Date.now() - MINUTE;
+  const length = (job?.timestamps.terminal_ms ?? Date.now()) - from;
+  const points: LogOutline["points"] = [];
+  let bytes = 0;
+  const every = Math.max(1, Math.ceil(last / wanted));
+  for (let seq = every; seq < last + every; seq += every) {
+    const at = Math.min(seq, last);
+    const frame = log.frame(at);
+    if (!frame) continue;
+    bytes += (frame.text.length + 18) * every;
+    const share = at / last;
+    points.push([at, log.lineAt(at) + frame.text.split("\n").length - 2, bytes, Math.round(from + length * (share < 0.6 ? share * 0.5 : 0.65 + (share - 0.6) * 0.875)), frame.step]);
+  }
+  return { attempt, complete: log.complete, lines: points.at(-1)?.[1] ?? 0, bytes, points };
+}
+
+/** Answers a request about this part, or says that it is not for it. */
+export function read(state: World, books: Office, { method, parts, query, body, send, refuse }: Asked): boolean {
+  const [area = "", a = "", b = "", c = ""] = parts;
+  const now = Date.now();
+  const ok = (value: unknown) => (send(200, value), true);
+  const no = (status: number, code: string, message: string, details?: object) => (refuse(status, code, message, details), true);
+  const jobOf = (attempt: string) => [...state.runs.values()].flatMap(({ run }) => run.jobs.map((job) => ({ run, job }))).find(({ job }) => job.attempt === attempt);
+
+  if (area === "repositories" && a === "summary") {
+    const all = summaries(state);
+    return ok({ repositories: all.slice(0, Math.min(100, Number(query.get("limit") ?? 12))), total: all.length });
+  }
+  if (area === "runs" && a === "histogram") {
+    const count = Number(query.get("buckets") ?? 96);
+    const since_ms = Number(query.get("since_ms") ?? now - DAY);
+    const bucket_ms = Math.ceil((now - since_ms) / count);
+    // The last one also holds what is newer.
+    const buckets: RunHistogram["buckets"] = Array.from({ length: count }, (_, i) => ({ ...state.histogram?.[i] }));
+    const repository = query.get("repository");
+    for (const { run } of state.histogram ? [] : state.runs.values()) {
+      const bucket = buckets[Math.min(count - 1, Math.floor((run.created_ms - since_ms) / bucket_ms))];
+      if (bucket && (!repository || repository === `${run.repository.tenant}/${run.repository.name}`)) bucket[run.state] = (bucket[run.state] ?? 0) + 1;
+    }
+    return ok({ since_ms, until_ms: since_ms + bucket_ms * count, bucket_ms, buckets } satisfies RunHistogram);
+  }
+  if (area === "runs" && b === "rerun" && method === "POST") {
+    const held = state.runs.get(a);
+    if (!held) return no(404, "not_found", "not found");
+    if (body.jobs !== "failed") return no(400, "invalid_request", "jobs must be \"failed\"");
+    const failed = held.run.jobs.filter((job) => FAILED.includes(job.state));
+    if (!failed.length) return no(409, "conflict", "no job of this run failed", { reason: "nothing_failed" });
+    const none = { leased_ms: null, preparing_ms: null, running_ms: null, finalizing_ms: null, terminal_ms: null };
+    for (const job of failed) Object.assign(job, { state: "queued", terminal: false, attempt: null, log_state: null, failure_class: null, fence: job.fence + 1, timestamps: { ...none, queued_ms: now } });
+    for (const job of held.run.jobs) if (job.state === "skipped") Object.assign(job, { state: "blocked", terminal: false, timestamps: { ...none, queued_ms: null } });
+    if (!LIVE.includes(held.run.state)) held.run.queued_ms = now;
+    held.run.state = "active";
+    held.version++;
+    return ok({ run: a, jobs: failed.map(({ id, state }) => ({ id, state })) });
+  }
+  if (area === "workers" && b === "jobs") {
+    const worker = books.workers.find(({ id }) => id === a);
+    if (!worker) return no(404, "not_found", "not found");
+    const since_ms = Number(query.get("since_ms") ?? now - 30 * MINUTE);
+    const jobs = [...state.runs.values()].flatMap(({ run }) => {
+      const plan = state.pipelines.get(run.id)?.jobs ?? [];
+      return run.jobs.flatMap((job): WorkerJob[] => {
+        const { leased_ms, terminal_ms } = job.timestamps;
+        if (!job.attempt || !leased_ms || (terminal_ms ?? now) < since_ms || workerOf(books, job.attempt) !== worker) return [];
+        const { cpu_millis = 2000, memory_bytes = 2 ** 31 } = plan.find(({ name }) => name === job.name) ?? {};
+        return [{ attempt: job.attempt, job: job.id, name: job.name, run: run.id, repository: run.repository, state: job.state, cpu_millis, memory_bytes, from_ms: leased_ms, to_ms: terminal_ms }];
+      });
+    });
+    jobs.sort((x, y) => x.from_ms - y.from_ms);
+    const mine = jobs.reduce((sum, { to_ms, cpu_millis }) => sum + (to_ms === null ? cpu_millis : 0), 0);
+    const others = Math.max(0, worker.held.cpu_millis - mine);
+    return ok({ worker: { id: worker.id, name: worker.name }, since_ms, now_ms: now, jobs: jobs.slice(-500), truncated: jobs.length > 500, others: { jobs: Math.ceil(others / 4000), cpu_millis: others } });
+  }
+  if (area === "attempts" && b === "logs" && c === "outline") {
+    const log = state.logs.get(a);
+    if (!log) return no(404, "not_found", "not found");
+    return ok(outline(log, a, jobOf(a)?.job, Math.min(2000, Math.max(16, Number(query.get("points") ?? 512)))));
+  }
+  if (area === "attempts" && b === "source") {
+    const [path, line, around] = [query.get("path") ?? "", Number(query.get("line")), Math.min(20, Number(query.get("around") ?? 5))];
+    const lines = state.files.get(path);
+    const found = jobOf(a);
+    const named = found && reasonOf(state, found.job);
+    if (!found || !lines || named?.path !== path || named.line !== line || line > lines.length) return no(404, "not_found", "not found");
+    const first_line = Math.max(1, line - around);
+    return ok({ attempt: a, sha: found.run.sha, path, line, first_line, lines: lines.slice(first_line - 1, line + around).map((text) => text.slice(0, 512)), total_lines: lines.length });
+  }
+  return false;
+}

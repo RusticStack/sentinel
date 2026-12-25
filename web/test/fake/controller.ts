@@ -3,11 +3,13 @@
  * world or breaks an endpoint, which is how a test makes happen what a healthy controller never does.
  */
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
-import type { JobState, Run, RunState, RunSummary } from "../../src/api/types.ts";
+import type { JobState, RunState } from "../../src/api/types.ts";
 import { accountRoute, type Answer, publicRoute } from "./account.ts";
-import { FAILED, type World, world } from "./data.ts";
+import { FAILED, type HeldRun, type World, world } from "./data.ts";
 import { GrowingLog, page, search, stretch } from "./log.ts";
 import { arrange, handle, office } from "./office.ts";
+import { read, row, whole } from "./reads.ts";
+import { type Ugly, uglify } from "./ugly.ts";
 
 const SESSION = "__Host-sentinel_session";
 const OUTCOMES = ["passed", "failed", "infra_failed", "timed_out", "canceled", "skipped"];
@@ -29,9 +31,11 @@ export interface Fake {
   world: () => World;
 }
 
-export function fakeController(): Fake {
+/** `ugly`: begins with the ugly world, and goes back to it on `reset`. */
+export function fakeController({ ugly }: { ugly?: Ugly } = {}): Fake {
   let state = world();
   let books = office();
+  if (ugly) uglify(state, books, ugly);
   let breaks: Break[] = [];
   let seen: string[] = [];
   let waiting = new Set<() => void>();
@@ -90,6 +94,7 @@ export function fakeController(): Fake {
     const asked = { method: request.method!, parts: path.split("/").slice(3).map(decodeURIComponent), query: url.searchParams, body: input as any, headers: request.headers as Record<string, string | undefined>, send, refuse };
     const own = accountRoute(state, key, input);
     if (own) return reply(own);
+    if (read(state, books, asked)) return void (request.method === "GET" || wake());
     if (handle(state, books, asked)) return;
     const [, , , kind, id = "", rest = "", name = "", last = ""] = path.split("/").map(decodeURIComponent);
     if (kind === "tenants") return tenant(id, rest, name, last, url.searchParams, send, refuse, response);
@@ -110,8 +115,9 @@ export function fakeController(): Fake {
     if (!name) {
       const from = query.has("after") ? repos.findIndex((repo) => repo.id === query.get("after")) + 1 : 0;
       // Two to a page, so that every list here takes more than one.
-      const page = repos.slice(from, from + 2);
-      return send(200, { repos: page, next: page.length === 2 ? page[1]!.id : null });
+      const size = repos.length > 10 ? 50 : 2;
+      const page = repos.slice(from, from + size);
+      return send(200, { repos: page, next: page.length === size ? page.at(-1)!.id : null });
     }
     if (last !== "runs" || !repos.some((repo) => repo.name === name)) return refuse(404, "not_found", "not found");
     const [ref, pr, sha] = [query.get("ref"), query.get("pr"), query.get("sha")];
@@ -133,18 +139,23 @@ export function fakeController(): Fake {
       if (!may(tenant, name)) return refuse(404, "not_found", "not found");
     }
     if (wanted && !RUN_STATES.includes(wanted)) return refuse(400, "invalid_request", "unknown state");
+    const own = query.get("mine") === "1";
+    if (own && branch) return refuse(400, "invalid_request", "mine does not combine with branch");
     runs(query, send, refuse, (each) =>
       may(each.repository.tenant, each.repository.name) &&
       (!repository || `${each.repository.tenant}/${each.repository.name}` === repository) &&
       (!wanted || each.state === wanted) &&
+      (!own || each.author === "Dana Okafor" || each.actor?.user_id === state.me.user) &&
       (!branch || each.ref === (branch.startsWith("refs/") ? branch : `refs/heads/${branch}`)),
     );
   }
 
   /** A page of runs, newest first. The cursor holds the last one's time and id, as the real one does. */
-  function runs(query: URLSearchParams, send: Send, refuse: Refuse, wanted: (run: Run) => boolean) {
+  function runs(query: URLSearchParams, send: Send, refuse: Refuse, wanted: (run: HeldRun) => boolean) {
     const after = query.get("after")?.match(/^(\d+)\.(run_[\w-]+)$/);
     if (query.has("after") && !after) return refuse(400, "invalid_cursor", "malformed cursor");
+    const include = query.get("include")?.split(",") ?? [];
+    if (include.some((part) => part !== "jobs" && part !== "failure")) return refuse(400, "invalid_request", "include takes jobs and failure");
     const found = [...state.runs.values()]
       .map(({ run }) => run)
       .filter((each) => wanted(each) && (!after || each.created_ms < Number(after[1]) || (each.created_ms === Number(after[1]) && each.id < after[2]!)))
@@ -153,7 +164,7 @@ export function fakeController(): Fake {
     const shown = found.slice(0, Math.min(Number(query.get("limit") ?? 100), 20));
     const last = shown.at(-1);
     send(200, {
-      runs: shown.map(({ id, repository, sha, ref, pr, subject, author, created_ms, state, trigger }): RunSummary => ({ id, repository, sha, ref, pr, subject, author, created_ms, state, trigger })),
+      runs: shown.map((run) => row(state, run, include)),
       next: found.length > shown.length ? `${last!.created_ms}.${last!.id}` : null,
     });
   }
@@ -191,16 +202,16 @@ export function fakeController(): Fake {
     const { method } = request;
     const finished = () => OUTCOMES.includes(held.run.state);
     const version = () => held.version.toString(16).padStart(16, "0");
-    if (!what) return send(200, held.run);
+    if (!what) return send(200, whole(state, books, held.run));
     // The interface asks for this once and then follows the events, so it never waits here.
-    if (what === "wait") return send(200, { version: version(), changed: true, finished: finished(), run: held.run });
+    if (what === "wait") return send(200, { version: version(), changed: true, finished: finished(), run: whole(state, books, held.run) });
     if (what === "events") {
       let sent = resumed(request, query, "since");
       let begun = false;
       return stream(response, gone, async (emit) => {
         if (!begun) await emit("status", { state: "live" });
         begun = true;
-        const event = { version: version(), finished: finished(), run: held.run };
+        const event = { version: version(), finished: finished(), run: whole(state, books, held.run) };
         if (!event.finished && event.version === sent) return false;
         sent = event.version;
         await emit(event.finished ? "finished" : "run", event, event.version);
@@ -238,6 +249,8 @@ export function fakeController(): Fake {
         const attempt = found.attempt!.replace(/.{4}$/, String(++found.fence).padStart(4, "0"));
         Object.assign(found, { state: "running", terminal: false, attempt, log_state: "pending", failure_class: null });
         found.timestamps = { queued_ms: now, leased_ms: now, preparing_ms: now, running_ms: now, finalizing_ms: null, terminal_ms: null };
+        // A finished run begins a new round.
+        if (OUTCOMES.includes(run.state)) run.queued_ms = now;
         run.state = "active";
       }
       bump(runId);
@@ -312,10 +325,12 @@ export function fakeController(): Fake {
     if (what === "reset") {
       state = world();
       books = office();
+      if (ugly) uglify(state, books, ugly);
       breaks = [];
       seen = [];
       cut();
-    } else if (what === "cut") cut();
+    } else if (what === "ugly") uglify(state, books, input);
+    else if (what === "cut") cut();
     else if (what === "stop") {
       // As a controller that shuts down says goodbye.
       for (const { response, emit } of streams) void emit("status", { state: "stopping" }).then(() => response.end());
