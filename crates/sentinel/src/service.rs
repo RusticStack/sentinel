@@ -2114,7 +2114,7 @@ fn start_server(
     let schedule_dispatch = tracing::dispatcher::get_default(Clone::clone);
     let schedules = sentinel_intake::ScheduleLane::start(
         Arc::clone(&store),
-        resolver,
+        Arc::clone(&resolver),
         sentinel_intake::schedules::Config::default(),
         move |notice| {
             tracing::dispatcher::with_default(&schedule_dispatch, || {
