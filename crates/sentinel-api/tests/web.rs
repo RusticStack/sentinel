@@ -112,7 +112,7 @@ fn run_lists_filter_by_ref_pull_request_and_commit_prefix() {
     let mut next: Option<String> = None;
     loop {
         let path = match &next {
-            Some(before) => format!("{runs}?ref=main&limit=1&before={before}"),
+            Some(after) => format!("{runs}?ref=main&limit=1&after={after}"),
             None => format!("{runs}?ref=main&limit=1"),
         };
         let (status, page) = get(&f, &path, &f.auth);
@@ -131,6 +131,7 @@ fn run_lists_filter_by_ref_pull_request_and_commit_prefix() {
         "pr=0",
         "ref=main&pr=42",
         "pr=1&pr=2",
+        "before=1",
     ] {
         let (status, body) = get(&f, &format!("{runs}?{bad}"), &f.auth);
         assert_eq!(

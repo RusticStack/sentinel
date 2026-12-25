@@ -33,12 +33,20 @@ pub struct JobStatus {
 pub struct RunStatus {
     pub id: RunId,
     pub tenant: TenantId,
+    pub tenant_slug: String,
     pub repo: RepoId,
+    pub repo_name: String,
     pub sha: String,
     pub created: UnixMillis,
     pub cancel_requested: bool,
     pub state: RunState,
     pub trigger: Option<String>,
+    /// The branch or tag; a pull request's base branch.
+    pub ref_name: Option<String>,
+    pub pr_number: Option<u64>,
+    /// The commit's subject line, or the pull request's title; `None` when no webhook said it.
+    pub subject: Option<String>,
+    pub author: Option<String>,
     /// The named pipeline the run belongs to; `None` is the document's unnamed one.
     pub pipeline: Option<String>,
     pub actor: Option<RunActor>,
@@ -94,18 +102,27 @@ pub fn attempt_job_status(
 }
 
 pub fn run(conn: &Connection, tenant: TenantId, run: RunId) -> Result<RunStatus> {
-    /// `(repository, source sha, created, cancel requested, pipeline)`.
-    type Head = ([u8; 16], String, i64, i64, Option<String>);
+    /// `(repository, source sha, created, cancel requested, pipeline, tenant slug, repository name)`.
+    type Head = ([u8; 16], String, i64, i64, Option<String>, String, String);
     let head: Option<Head> = conn
         .prepare_cached(
-            "SELECT repo_id, source_sha, created_ms, cancel_requested, pipeline FROM runs
-             WHERE id = ?1 AND tenant_id = ?2",
+            "SELECT r.repo_id, r.source_sha, r.created_ms, r.cancel_requested, r.pipeline, t.slug, p.name
+             FROM runs r JOIN tenants t ON t.id = r.tenant_id JOIN repos p ON p.id = r.repo_id
+             WHERE r.id = ?1 AND r.tenant_id = ?2",
         )?
         .query_row(params![run.as_bytes(), tenant.as_bytes()], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+                r.get(6)?,
+            ))
         })
         .optional()?;
-    let Some((repo, sha, created, cancel, pipeline)) = head else {
+    let Some((repo, sha, created, cancel, pipeline, tenant_slug, repo_name)) = head else {
         return Err(Error::NotFound);
     };
     let mut stmt = conn.prepare_cached(
@@ -179,336 +196,27 @@ pub fn run(conn: &Connection, tenant: TenantId, run: RunId) -> Result<RunStatus>
         });
     }
     let state = aggregate(jobs.iter().map(|j| j.state));
-    let (trigger, actor) = match crate::provenance::origin(conn, tenant, run)? {
-        Some(origin) => (Some(origin.trigger), origin.actor),
-        None => (None, None),
-    };
+    let origin = crate::provenance::origin(conn, tenant, run)?.unwrap_or_default();
     Ok(RunStatus {
         id: run,
         tenant,
+        tenant_slug,
         repo: RepoId::from_bytes(repo).map_err(|_| Error::Corrupt("repo_id"))?,
+        repo_name,
         sha,
         created: UnixMillis(created),
         cancel_requested: cancel != 0,
         state,
-        trigger,
+        trigger: origin.trigger,
+        ref_name: origin.ref_name,
+        pr_number: origin.pr_number,
+        subject: origin.subject,
+        author: origin.author,
         pipeline,
-        actor,
+        actor: origin.actor,
         jobs,
     })
 }
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RunSummary {
-    pub id: RunId,
-    pub sha: String,
-    pub created: UnixMillis,
-    pub state: RunState,
-    pub trigger: Option<String>,
-    pub ref_name: Option<String>,
-    pub pr_number: Option<u64>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RunFilter<'a> {
-    Ref(&'a str),
-    Pr(u64),
-    Sha(&'a str),
-}
-
-pub fn recent_runs(
-    conn: &Connection,
-    tenant: TenantId,
-    repo: RepoId,
-    limit: u16,
-) -> Result<Vec<RunSummary>> {
-    runs_page(conn, tenant, repo, None, limit).map(|page| page.runs)
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RunPage {
-    pub runs: Vec<RunSummary>,
-    pub next: Option<RunId>,
-}
-
-// `before` must be a run of this repository: a foreign run's timestamp must not be revealed.
-pub fn runs_page(
-    conn: &Connection,
-    tenant: TenantId,
-    repo: RepoId,
-    before: Option<RunId>,
-    limit: u16,
-) -> Result<RunPage> {
-    if !(1..=500).contains(&limit) {
-        return Err(Error::InvalidInput("page size"));
-    }
-    let (cursor_ms, cursor_id): (i64, [u8; 16]) = match before {
-        None => (i64::MAX, [0xff; 16]),
-        Some(run) => {
-            let created: i64 = conn
-                .prepare_cached(
-                    "SELECT created_ms FROM runs WHERE id = ?1 AND tenant_id = ?2 AND repo_id = ?3",
-                )?
-                .query_row(
-                    params![run.as_bytes(), tenant.as_bytes(), repo.as_bytes()],
-                    |r| r.get(0),
-                )
-                .optional()?
-                .ok_or(Error::NotFound)?;
-            (created, *run.as_bytes())
-        }
-    };
-    let fetch = i64::from(limit) + 1;
-    let mut stmt = conn.prepare_cached(PAGE_SQL)?;
-    let rows = stmt.query_map(
-        params![
-            tenant.as_bytes(),
-            repo.as_bytes(),
-            cursor_ms,
-            &cursor_id[..],
-            fetch
-        ],
-        summary_row,
-    )?;
-    let mut out = Vec::with_capacity(usize::from(limit).min(64));
-    for row in rows {
-        out.push(row?);
-    }
-    let more = out.len() > usize::from(limit);
-    out.truncate(usize::from(limit));
-    let mut states: std::collections::HashMap<[u8; 16], Vec<JobState>> =
-        std::collections::HashMap::with_capacity(out.len());
-    if !out.is_empty() {
-        let mut jobs = conn.prepare_cached(PAGE_JOBS_SQL)?;
-        let rows = jobs.query_map(
-            params![
-                tenant.as_bytes(),
-                repo.as_bytes(),
-                cursor_ms,
-                &cursor_id[..],
-                i64::from(limit)
-            ],
-            |r| Ok((r.get::<_, [u8; 16]>(0)?, r.get::<_, i64>(1)?)),
-        )?;
-        for row in rows {
-            let (run, code) = row?;
-            states
-                .entry(run)
-                .or_default()
-                .push(decode_state(code).ok_or(Error::Corrupt("state_code"))?);
-        }
-    }
-    let runs = out
-        .into_iter()
-        .map(|row| {
-            let state = aggregate(states.get(&row.id).into_iter().flatten().copied());
-            row.into_summary(state)
-        })
-        .collect::<Result<Vec<_>>>()?;
-    let next = if more {
-        runs.last().map(|r| r.id)
-    } else {
-        None
-    };
-    Ok(RunPage { runs, next })
-}
-
-struct SummaryRow {
-    id: [u8; 16],
-    sha: String,
-    created: i64,
-    trigger: Option<String>,
-    ref_name: Option<String>,
-    pr_number: Option<i64>,
-}
-
-fn summary_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<SummaryRow> {
-    Ok(SummaryRow {
-        id: r.get(0)?,
-        sha: r.get(1)?,
-        created: r.get(2)?,
-        trigger: r.get(3)?,
-        ref_name: r.get(4)?,
-        pr_number: r.get(5)?,
-    })
-}
-
-impl SummaryRow {
-    fn into_summary(self, state: RunState) -> Result<RunSummary> {
-        Ok(RunSummary {
-            id: RunId::from_bytes(self.id).map_err(|_| Error::Corrupt("run_id"))?,
-            sha: self.sha,
-            created: UnixMillis(self.created),
-            state,
-            trigger: self.trigger,
-            ref_name: self.ref_name,
-            pr_number: self
-                .pr_number
-                .map(|n| u64::try_from(n).map_err(|_| Error::Corrupt("pr_number")))
-                .transpose()?,
-        })
-    }
-}
-
-pub const PAGE_SQL: &str =
-    "SELECT r.id, r.source_sha, r.created_ms, p.trigger, p.ref_name, p.pr_number
-     FROM runs r LEFT JOIN run_provenance p ON p.run_id = r.id
-     WHERE r.tenant_id = ?1 AND r.repo_id = ?2 AND (r.created_ms, r.id) < (?3, ?4)
-     ORDER BY r.created_ms DESC, r.id DESC LIMIT ?5";
-
-pub const REF_PAGE_SQL: &str =
-    "SELECT p.run_id, r.source_sha, r.created_ms, p.trigger, p.ref_name, p.pr_number
-     FROM run_provenance p JOIN runs r ON r.id = p.run_id
-     WHERE p.tenant_id = ?1 AND p.repo_id = ?2 AND p.ref_name = ?3
-       AND (p.created_ms, p.run_id) < (?4, ?5)
-     ORDER BY p.created_ms DESC, p.run_id DESC LIMIT ?6";
-
-pub const PR_PAGE_SQL: &str =
-    "SELECT p.run_id, r.source_sha, r.created_ms, p.trigger, p.ref_name, p.pr_number
-     FROM run_provenance p JOIN runs r ON r.id = p.run_id
-     WHERE p.tenant_id = ?1 AND p.repo_id = ?2 AND p.pr_number = ?3
-       AND (p.created_ms, p.run_id) < (?4, ?5)
-     ORDER BY p.created_ms DESC, p.run_id DESC LIMIT ?6";
-
-// The range [prefix, prefix + "g") works because hex digits sort below 'g'.
-pub const SHA_PAGE_SQL: &str =
-    "SELECT r.id, r.source_sha, r.created_ms, p.trigger, p.ref_name, p.pr_number
-     FROM runs r INDEXED BY runs_by_sha LEFT JOIN run_provenance p ON p.run_id = r.id
-     WHERE r.tenant_id = ?1 AND r.repo_id = ?2 AND r.source_sha >= ?3 AND r.source_sha < ?4
-       AND (r.created_ms, r.id) < (?5, ?6)
-     ORDER BY r.created_ms DESC, r.id DESC LIMIT ?7";
-
-pub fn filtered_runs(
-    conn: &Connection,
-    tenant: TenantId,
-    repo: RepoId,
-    filter: RunFilter<'_>,
-    before: Option<RunId>,
-    limit: u16,
-) -> Result<RunPage> {
-    if !(1..=500).contains(&limit) {
-        return Err(Error::InvalidInput("page size"));
-    }
-    let by_provenance = !matches!(filter, RunFilter::Sha(_));
-    let (cursor_ms, cursor_id): (i64, [u8; 16]) = match before {
-        None => (i64::MAX, [0xff; 16]),
-        Some(run) => {
-            let sql = if by_provenance {
-                "SELECT created_ms FROM run_provenance
-                 WHERE run_id = ?1 AND tenant_id = ?2 AND repo_id = ?3"
-            } else {
-                "SELECT created_ms FROM runs WHERE id = ?1 AND tenant_id = ?2 AND repo_id = ?3"
-            };
-            let created: i64 = conn
-                .prepare_cached(sql)?
-                .query_row(
-                    params![run.as_bytes(), tenant.as_bytes(), repo.as_bytes()],
-                    |r| r.get(0),
-                )
-                .optional()?
-                .ok_or(Error::NotFound)?;
-            (created, *run.as_bytes())
-        }
-    };
-    let fetch = i64::from(limit) + 1;
-    let mut out: Vec<SummaryRow> = Vec::with_capacity(usize::from(limit).min(64));
-    match filter {
-        RunFilter::Ref(name) => {
-            if name.is_empty() || name.len() > 1024 {
-                return Err(Error::InvalidInput("ref"));
-            }
-            let mut stmt = conn.prepare_cached(REF_PAGE_SQL)?;
-            let rows = stmt.query_map(
-                params![
-                    tenant.as_bytes(),
-                    repo.as_bytes(),
-                    name,
-                    cursor_ms,
-                    &cursor_id[..],
-                    fetch
-                ],
-                summary_row,
-            )?;
-            for row in rows {
-                out.push(row?);
-            }
-        }
-        RunFilter::Pr(number) => {
-            let number = i64::try_from(number)
-                .ok()
-                .filter(|n| *n > 0)
-                .ok_or(Error::InvalidInput("pull request number"))?;
-            let mut stmt = conn.prepare_cached(PR_PAGE_SQL)?;
-            let rows = stmt.query_map(
-                params![
-                    tenant.as_bytes(),
-                    repo.as_bytes(),
-                    number,
-                    cursor_ms,
-                    &cursor_id[..],
-                    fetch
-                ],
-                summary_row,
-            )?;
-            for row in rows {
-                out.push(row?);
-            }
-        }
-        RunFilter::Sha(prefix) => {
-            if !(7..=64).contains(&prefix.len())
-                || !prefix
-                    .bytes()
-                    .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-            {
-                return Err(Error::InvalidInput("commit prefix"));
-            }
-            let mut upper = String::with_capacity(prefix.len() + 1);
-            upper.push_str(prefix);
-            upper.push('g');
-            let mut stmt = conn.prepare_cached(SHA_PAGE_SQL)?;
-            let rows = stmt.query_map(
-                params![
-                    tenant.as_bytes(),
-                    repo.as_bytes(),
-                    prefix,
-                    upper,
-                    cursor_ms,
-                    &cursor_id[..],
-                    fetch
-                ],
-                summary_row,
-            )?;
-            for row in rows {
-                out.push(row?);
-            }
-        }
-    }
-    let more = out.len() > usize::from(limit);
-    out.truncate(usize::from(limit));
-    let mut jobs = conn.prepare_cached("SELECT state_code FROM jobs WHERE run_id = ?1")?;
-    let mut codes = Vec::new();
-    let mut runs = Vec::with_capacity(out.len());
-    for row in out {
-        codes.clear();
-        let mut rows = jobs.query([&row.id[..]])?;
-        while let Some(job) = rows.next()? {
-            codes.push(decode_state(job.get(0)?).ok_or(Error::Corrupt("state_code"))?);
-        }
-        let state = aggregate(codes.iter().copied());
-        runs.push(row.into_summary(state)?);
-    }
-    let next = if more {
-        runs.last().map(|r| r.id)
-    } else {
-        None
-    };
-    Ok(RunPage { runs, next })
-}
-
-pub const PAGE_JOBS_SQL: &str = "SELECT run_id, state_code FROM jobs WHERE run_id IN (
-     SELECT id FROM runs
-     WHERE tenant_id = ?1 AND repo_id = ?2 AND (created_ms, id) < (?3, ?4)
-     ORDER BY created_ms DESC, id DESC LIMIT ?5)";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RunVersion {

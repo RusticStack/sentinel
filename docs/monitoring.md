@@ -56,6 +56,7 @@ No metric has a tenant, repository, user or worker label, so a scrape never name
 | `sentinel_auth_refusals_total{reason}` | counter | `unauthenticated` (401) and `forbidden` (403) answers. A rising rate is a probe or a revoked credential still in use |
 | `sentinel_http_rate_limited_total` | counter | 429 answers from the admission budgets |
 | `sentinel_http_parked_polls` | gauge | long polls parked right now |
+| `sentinel_http_streams` | gauge | event streams open right now |
 | `sentinel_jobs_waiting{state}` | gauge | `queued` (ready) and `blocked` jobs |
 | `sentinel_jobs_oldest_queued_seconds` | gauge | age of the oldest ready job |
 | `sentinel_attempts_held` | gauge | attempts not yet released |

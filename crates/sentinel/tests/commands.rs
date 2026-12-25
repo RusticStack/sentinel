@@ -300,11 +300,10 @@ fn run_list_streams_every_page_as_ndjson_and_json_carries_the_cursor() {
     let page: Value = serde_json::from_str(&stdout(&out)).unwrap();
     assert_eq!(page["runs"].as_array().unwrap().len(), 3);
     let next = page["next"].as_str().unwrap().to_owned();
-    assert_eq!(page["runs"][2]["id"], next.as_str());
     let out = cli(
         &d,
         &[
-            "run", "list", "--tenant", "acme", "--repo", "app", "--before", &next, "--limit",
+            "run", "list", "--tenant", "acme", "--repo", "app", "--after", &next, "--limit",
             "1000", "--output", "ndjson",
         ],
     );
@@ -316,7 +315,7 @@ fn run_list_streams_every_page_as_ndjson_and_json_carries_the_cursor() {
         ],
     );
     assert_eq!(stdout(&out).lines().count(), 2);
-    assert!(stderr(&out).contains("--before run_"), "{}", stderr(&out));
+    assert!(stderr(&out).contains("--after "), "{}", stderr(&out));
     let out = cli(&d, &["run", "list", "--repo", "app"]);
     assert_eq!(code(&out), 2);
     assert!(stderr(&out).contains("--tenant"), "{}", stderr(&out));

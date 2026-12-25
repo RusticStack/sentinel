@@ -52,7 +52,7 @@ use sentinel_store::{
     auth::{self, Authority, NamespaceKind, provisioning},
     checks,
     dispatch::{self, Capacity},
-    history, intake, jobs, locks, outcomes, poll, provenance,
+    feed, history, intake, jobs, locks, outcomes, poll, provenance,
     retention::{self, Deployment, Reapply},
     runs, schedule, status,
     tenancy::{self, PoolKind},
@@ -812,7 +812,14 @@ fn reader_cycle(
     black_box(status::waiting(conn)?);
     black_box(status::run_version(conn, tenant, run)?);
     black_box(status::run(conn, tenant, run)?);
-    black_box(status::runs_page(conn, tenant, repo, None, 16)?);
+    let reader = Principal::new(UserId::new(), P::READ, None, None);
+    black_box(feed::page(
+        conn,
+        reader,
+        &feed::Filter::default(),
+        None,
+        16,
+    )?);
     black_box(history::search_runs(conn, tenant, repo, None, 16)?);
     black_box(provenance::of_run(conn, run)?);
     black_box(schedule::of_repo(conn, repo)?);

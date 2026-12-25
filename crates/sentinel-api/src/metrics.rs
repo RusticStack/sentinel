@@ -232,6 +232,12 @@ pub(crate) fn render(state: &State) -> String {
         "Long polls parked right now.",
         state.subscribers.held(),
     );
+    out.one(
+        "sentinel_http_streams",
+        "gauge",
+        "Event streams open right now.",
+        state.streams.held(),
+    );
 
     let queue = state.store.read(|c| {
         let count =

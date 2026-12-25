@@ -1,4 +1,4 @@
-use sentinel_core::{FailureClass, Fence, JobState, Outcome};
+use sentinel_core::{FailureClass, Fence, JobState, Outcome, RunState};
 
 // The ready-queue partial index tests `state_code = READY`, and `>= TERMINAL_BASE` selects every terminal row.
 pub const TERMINAL_BASE: i64 = 16;
@@ -50,6 +50,24 @@ pub const fn decode_state(code: i64) -> Option<JobState> {
         21 => JobState::Terminal(Outcome::InfraFailed),
         _ => return None,
     })
+}
+
+/// The codes of `runs.state`, which triggers on `jobs` write.
+pub const fn encode_run_state(state: RunState) -> i64 {
+    match state {
+        RunState::Pending => 0,
+        RunState::Active => 1,
+        RunState::Terminal(o) => TERMINAL_BASE + o as i64,
+    }
+}
+
+pub const fn decode_run_state(code: i64) -> Option<RunState> {
+    match (code, decode_state(code)) {
+        (0, _) => Some(RunState::Pending),
+        (1, _) => Some(RunState::Active),
+        (_, Some(JobState::Terminal(o))) => Some(RunState::Terminal(o)),
+        _ => None,
+    }
 }
 
 pub const fn encode_failure(class: FailureClass) -> i64 {

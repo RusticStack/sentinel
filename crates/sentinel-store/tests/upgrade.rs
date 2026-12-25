@@ -513,7 +513,7 @@ fn the_preflight_on_a_populated_database_names_the_copy_and_the_rows_it_rewrites
     assert_eq!(
         report.inspection.pending,
         vec![
-            73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92
+            73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93
         ]
     );
     assert!(report.inspection.openable() && report.inspection.integrity == "ok");
@@ -537,7 +537,7 @@ fn the_preflight_on_a_populated_database_names_the_copy_and_the_rows_it_rewrites
             .map(|step| step.version)
             .collect::<Vec<_>>(),
         vec![
-            73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92
+            73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93
         ]
     );
     let rewrites = |step: usize| -> Vec<(String, u64)> {
@@ -689,7 +689,8 @@ fn the_copy_restores_the_database_the_matrix_says_no_release_can_read_after_the_
     assert_eq!(
         report.inspection.pending,
         vec![
-            71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92
+            71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92,
+            93
         ]
     );
     assert_eq!(
@@ -699,7 +700,8 @@ fn the_copy_restores_the_database_the_matrix_says_no_release_can_read_after_the_
     assert_eq!(
         report.steps.iter().map(|s| s.version).collect::<Vec<_>>(),
         vec![
-            71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92
+            71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92,
+            93
         ]
     );
     assert!(report.blocking.is_empty(), "{:?}", report.blocking);
@@ -800,7 +802,12 @@ fn the_copy_restores_the_database_the_matrix_says_no_release_can_read_after_the_
         "migration 92 refuses a revocation that keeps the secret's value, which is what every older \
          release writes"
     );
-    for release in [69, schema::LATEST - 1] {
+    assert_eq!(
+        schema::readable_by(93),
+        92,
+        "migration 93 adds columns no older statement names and triggers that keep the run state for one"
+    );
+    for release in [69, 91] {
         assert!(
             needs(&path, release) > release,
             "release {release} cannot run on the upgraded database"
@@ -845,13 +852,15 @@ fn the_copy_restores_the_database_the_matrix_says_no_release_can_read_after_the_
     assert_eq!(
         again.inspection.pending,
         vec![
-            71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92
+            71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92,
+            93
         ]
     );
     assert_eq!(
         again.steps.iter().map(|s| s.version).collect::<Vec<_>>(),
         vec![
-            71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92
+            71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92,
+            93
         ]
     );
 }
@@ -1004,14 +1013,14 @@ fn every_readable_by_release_upgrades_and_runs_on_the_databases_the_matrix_expec
     };
     assert_eq!(
         schema::LATEST,
-        92,
+        93,
         "extend the matrix in docs/upgrades.md for the new migration"
     );
     let sources = upgrade_sources();
     assert_eq!(
         sources,
         vec![
-            44, 47, 48, 51, 56, 57, 63, 64, 66, 69, 76, 79, 81, 82, 85, 88, 89, 90, 91
+            44, 47, 48, 51, 56, 57, 63, 64, 66, 69, 76, 79, 81, 82, 85, 88, 89, 90, 91, 92
         ]
     );
     for from in sources {
@@ -1131,7 +1140,7 @@ fn every_readable_by_release_upgrades_and_runs_on_the_databases_the_matrix_expec
                 false, false,
             ],
             // The newest releases in the list run on every column they are listed against.
-            75..=91 => [
+            75..=92 => [
                 true, true, true, true, true, true, true, true, true, true, true, true, true, true,
                 true,
             ],
@@ -1707,7 +1716,21 @@ fn the_upgrade_reports_the_tenants_the_new_default_caps_and_keeps_the_precedence
     let report = upgrade::preflight(dir.path()).unwrap();
     assert_eq!(
         report.inspection.pending,
-        vec![81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, schema::LATEST]
+        vec![
+            81,
+            82,
+            83,
+            84,
+            85,
+            86,
+            87,
+            88,
+            89,
+            90,
+            91,
+            92,
+            schema::LATEST
+        ]
     );
     assert_eq!(
         report.steps[0].rewrites,

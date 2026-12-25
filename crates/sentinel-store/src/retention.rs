@@ -1363,6 +1363,26 @@ pub fn log_gone(conn: &Connection, attempt: AttemptId) -> Result<bool> {
     Ok(expired.unwrap_or(true))
 }
 
+/// Whether more of an attempt's log can still come.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LogStanding {
+    /// When the attempt ended, on the steady clock. Its worker may still be sending what it holds.
+    pub released: Option<UnixMillis>,
+    pub expired: Option<UnixMillis>,
+}
+
+pub fn log_standing(conn: &Connection, attempt: AttemptId) -> Result<LogStanding> {
+    conn.prepare_cached("SELECT released_ms, log_expired_ms FROM attempts WHERE id = ?1")?
+        .query_row([attempt.as_bytes().as_slice()], |r| {
+            Ok(LogStanding {
+                released: r.get::<_, Option<i64>>(0)?.map(UnixMillis),
+                expired: r.get::<_, Option<i64>>(1)?.map(UnixMillis),
+            })
+        })
+        .optional()?
+        .ok_or(Error::NotFound)
+}
+
 pub fn log_expired(conn: &Connection, attempt: AttemptId) -> Result<Option<UnixMillis>> {
     Ok(conn
         .prepare_cached("SELECT log_expired_ms FROM attempts WHERE id = ?1")?

@@ -8,6 +8,7 @@ pub mod classes;
 pub mod codec;
 pub mod dispatch;
 pub mod email;
+pub mod feed;
 pub mod github_app;
 pub mod github_events;
 pub mod github_members;
@@ -59,7 +60,7 @@ use std::{
     fmt,
     path::{Path, PathBuf},
     sync::{
-        Arc, Condvar, Mutex,
+        Arc, Condvar, Mutex, Weak,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         mpsc::{self, RecvTimeoutError, SyncSender, TrySendError},
     },
@@ -347,15 +348,35 @@ enum Message {
     Stop,
 }
 
-#[derive(Debug, Default)]
+/// What [`Changes::watch`] calls.
+pub type Wake = dyn Fn() + Send + Sync;
+
+#[derive(Default)]
 pub struct Changes {
     generation: AtomicU64,
     waiters: AtomicUsize,
     lock: Mutex<()>,
     cv: Condvar,
+    armed: AtomicBool,
+    watchers: Mutex<Vec<Weak<Wake>>>,
 }
 
 impl Changes {
+    /// Has `wake` called at the first change after each [`Changes::arm`], for as long as the caller keeps it. It runs
+    /// on the thread that made the change, so it must not block.
+    pub fn watch(&self, wake: &Arc<Wake>) {
+        let mut watchers = self.watchers.lock().unwrap_or_else(|p| p.into_inner());
+        watchers.retain(|w| w.strong_count() > 0);
+        watchers.push(Arc::downgrade(wake));
+    }
+
+    /// Asks for one wake at the next change and returns the generation now: a caller that sees a newer one than it
+    /// handled must not go to sleep.
+    pub fn arm(&self) -> u64 {
+        self.armed.store(true, Ordering::SeqCst);
+        self.generation()
+    }
+
     pub fn generation(&self) -> u64 {
         self.generation.load(Ordering::SeqCst)
     }
@@ -394,6 +415,12 @@ impl Changes {
         if self.waiters.load(Ordering::SeqCst) != 0 {
             let _guard = self.lock.lock().unwrap_or_else(|p| p.into_inner());
             self.cv.notify_all();
+        }
+        if self.armed.load(Ordering::SeqCst) && self.armed.swap(false, Ordering::SeqCst) {
+            let watchers = self.watchers.lock().unwrap_or_else(|p| p.into_inner());
+            for wake in watchers.iter().filter_map(Weak::upgrade) {
+                wake();
+            }
         }
     }
 }

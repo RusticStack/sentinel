@@ -197,6 +197,7 @@ fn bundle_page(
         })
         .or_else(|error| match error {
             StoreError::NotFound => Ok(logs::Tail {
+                first_line: None,
                 frames: Vec::new(),
                 complete: false,
                 gaps: Vec::new(),
