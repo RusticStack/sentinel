@@ -354,7 +354,11 @@ exec chroot "$dir" /firecracker "$@"
 /// Runs in the VM's systemd scope as the worker account: starts the namespaces and the VMM, and when the VM
 /// has an uplink attaches `pasta` to the new network namespace once its first process has said its pid.
 /// Everything it starts is in the scope, so stopping the scope ends the VMM and `pasta` together.
+///
+/// Its input is locked while the VM is on its way into the scope; it lets go first, before anything it starts could
+/// keep the lock.
 const LAUNCH_SCRIPT: &str = r#"#!/bin/sh
+exec </dev/null
 dir=$1
 shift
 if [ ! -f "$dir/uplink" ]; then

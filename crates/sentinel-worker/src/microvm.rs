@@ -30,7 +30,7 @@ use std::{
         net::UnixStream,
     },
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
+    process::{Child, Command},
     sync::{
         Arc, Mutex, MutexGuard, TryLockError,
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
@@ -96,6 +96,8 @@ const STAMP_AFTER: Duration = Duration::from_secs(60);
 /// writes at least every few minutes and ends within `IMAGE_BUILD_TIMEOUT`.
 const ORPHAN_AGE: Duration = Duration::from_secs(3600);
 const SYSTEMCTL: &str = "systemctl";
+/// How long a launcher has to get its VM into the scope, once somebody waits for it to remove the VM.
+const LAUNCH_TIMEOUT: Duration = Duration::from_secs(5);
 /// Firecracker's `PUT /snapshot/create` writes the guest's whole memory.
 const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(120);
 /// How long the restored VMM has to bring up its API socket and load a snapshot.
@@ -1396,6 +1398,10 @@ impl Plan<'_> {
             .append(true)
             .mode(0o600)
             .open(dir.join("console.log"))?;
+        // Held by `systemd-run` until the launch script runs in the scope and lets go of its input. Killed before
+        // that, this worker leaves a process no scope names yet ([`stop_vm`]).
+        let launching = fs::File::open(net::launch_script(dir))?;
+        launching.lock_shared()?;
         let mut command = Command::new("systemd-run");
         command
             .args(["--user", "--scope", "--quiet", "--collect", "--unit"])
@@ -1414,7 +1420,7 @@ impl Plan<'_> {
             .arg(snapshot.map_or(OsStr::new("-"), Path::as_os_str))
             .arg(&self.setup.firecracker)
             .args(args)
-            .stdin(Stdio::null())
+            .stdin(launching)
             .stdout(console.try_clone()?)
             .stderr(console);
         command
@@ -2472,6 +2478,38 @@ fn stop_unit(systemctl: &OsStr, unit: &str) -> Result<()> {
     }
 }
 
+/// Whether a VM of `dir` is still on its way into its scope: its launcher holds the launch script's lock.
+fn launching(dir: &Path) -> Result<bool> {
+    let script = match fs::File::open(net::launch_script(dir)) {
+        Ok(script) => script,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(Error::Io(e)),
+    };
+    match script.try_lock() {
+        Ok(()) => Ok(false),
+        Err(fs::TryLockError::WouldBlock) => Ok(true),
+        Err(fs::TryLockError::Error(e)) => Err(Error::Io(e)),
+    }
+}
+
+/// [`stop_unit`] for a VM whose start may have been cut off: `systemd-run` outlives the worker that ran it, and the
+/// scope it is still asking for would start the VM after everything here was found gone. The scope is therefore
+/// stopped until nothing is on its way into it, and then once more for what arrived last.
+fn stop_vm(systemctl: &OsStr, dir: &Path, unit: &str) -> Result<()> {
+    let deadline = Instant::now() + LAUNCH_TIMEOUT;
+    loop {
+        let on_its_way = launching(dir)?;
+        stop_unit(systemctl, unit)?;
+        if !on_its_way {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(Error::Timeout("the start of a VM that is being removed"));
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
+}
+
 // ---------------------------------------------------------------- by name, from other threads
 
 /// A cancel: SIGTERM to every guest process, SIGKILL after `grace`, through a connection of its own. A guest
@@ -2548,8 +2586,9 @@ pub fn remove_named(root: &Path, attempt: AttemptId) -> Result<()> {
 }
 
 fn remove_named_with(systemctl: &OsStr, root: &Path, attempt: AttemptId) -> Result<()> {
-    stop_unit(systemctl, &unit_name(root, attempt))?;
-    match fs::remove_dir_all(vm_dir(root, attempt)) {
+    let dir = vm_dir(root, attempt);
+    stop_vm(systemctl, &dir, &unit_name(root, attempt))?;
+    match fs::remove_dir_all(dir) {
         Err(e) if e.kind() != io::ErrorKind::NotFound => Err(Error::Io(e)),
         _ => Ok(()),
     }
@@ -2571,12 +2610,17 @@ pub fn owned(root: &Path) -> Vec<AttemptId> {
         .collect()
 }
 
-/// The attempts named by the VM scopes in a `systemctl list-units` listing, for scopes with `prefix`.
+/// The attempts named by the VM scopes in a `systemctl list-units` listing, for scopes with `prefix`. An inactive one
+/// has ended and has no process; systemd still lists it for a moment, until it collects it.
 fn parse_units(listing: &str, prefix: &str) -> Vec<AttemptId> {
     listing
         .lines()
         .filter_map(|line| {
-            let name = line.split_whitespace().next()?;
+            let mut fields = line.split_whitespace();
+            let name = fields.next()?;
+            if fields.nth(1) == Some("inactive") {
+                return None;
+            }
             name.strip_prefix(prefix)?
                 .strip_suffix(".scope")?
                 .parse::<AttemptId>()
@@ -3578,9 +3622,11 @@ mod tests {
         let (with_dir, scope_only) = (AttemptId::new(), AttemptId::new());
         let dir = vm_files(&root, with_dir);
         let stranger = AttemptId::new();
+        let ended = AttemptId::new();
         let listing = format!(
-            "{}.scope loaded active running x\n{}.scope loaded failed failed x\n{}.scope loaded active running x\n",
+            "{}.scope loaded active running x\n{}.scope loaded inactive dead x\n{}.scope loaded failed failed x\n{}.scope loaded active running x\n",
             unit_name(&root, scope_only),
+            unit_name(&root, ended),
             unit_name(&root, with_dir),
             unit_name(Path::new("/another/worker"), stranger),
         );
@@ -3663,6 +3709,38 @@ mod tests {
         let dir = vm_files(&root, attempt);
         remove_named_with(OsStr::new("/nonexistent/systemctl"), &root, attempt).unwrap();
         assert!(!dir.exists());
+    }
+
+    /// The worker was killed between `systemd-run` and the scope: the scope comes up only after the first look at it,
+    /// and must not find a directory to start its VM from.
+    #[test]
+    fn a_vm_still_on_its_way_into_its_scope_is_waited_for_and_stopped() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("data");
+        let attempt = AttemptId::new();
+        let dir = vm_files(&root, attempt);
+        net::install(&dir, None, false).unwrap();
+        let systemctl = FakeSystemctl::new(temp.path(), "inactive", "", 0);
+        let held = fs::File::open(net::launch_script(&dir)).unwrap();
+        held.lock_shared().unwrap();
+        let mut launcher = Command::new("/bin/sh")
+            .arg("-c")
+            .arg("sleep 0.3; test -d \"$1\" && echo 'the scope starts' >> \"$2\"")
+            .arg("sh")
+            .arg(&dir)
+            .arg(&systemctl.log)
+            .stdin(held)
+            .spawn()
+            .unwrap();
+        assert_eq!(
+            reconcile_with(systemctl.program.as_os_str(), &root).unwrap(),
+            1
+        );
+        assert!(launcher.wait().unwrap().success(), "{}", systemctl.calls());
+        assert!(!dir.exists());
+        let calls = systemctl.calls();
+        let (_, after) = calls.split_once("the scope starts").unwrap();
+        assert!(after.contains("stop "), "{calls}");
     }
 
     // ------------------------------------------------------------ cancel and lease loss, without a KVM host
