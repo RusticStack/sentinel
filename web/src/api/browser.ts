@@ -6,11 +6,23 @@ export async function get<T>(path: string, signal?: AbortSignal): Promise<Loaded
   return request<T>(path, { signal });
 }
 
-const send = <T>(path: string, body: unknown, headers?: Record<string, string>) =>
-  request<T>(path, { method: "POST", headers: { "content-type": "application/json", ...headers }, body: JSON.stringify(body) });
+export interface Change {
+  method?: "POST" | "PUT" | "DELETE";
+  body?: unknown;
+  /** Sent as it is instead of `body`: the value of a secret. */
+  raw?: string;
+  headers?: Record<string, string>;
+}
+
+const send = <T>(path: string, { method = "POST", body, raw, headers }: Change) =>
+  request<T>(path, {
+    method,
+    headers: { "content-type": raw === undefined ? "application/json" : "application/octet-stream", ...headers },
+    body: raw ?? (body === undefined ? undefined : JSON.stringify(body)),
+  });
 
 /** Signing in is the one change that needs no session. */
-export const signIn = (username: string, password: string) => send<{ user: string }>("/api/v1/login", { username, password });
+export const signIn = (username: string, password: string) => send<{ user: string }>("/api/v1/login", { body: { username, password } });
 
 /** The session's CSRF secret, asked for with the first change and kept only as long as this page. */
 let secret: string | null = null;
@@ -23,22 +35,25 @@ async function readSecret(): Promise<Loaded<string>> {
 }
 
 /** A change, made with the session's CSRF secret whichever page the person signed in on. */
-export async function post<T>(path: string, body: unknown = {}): Promise<Loaded<T>> {
+export async function change<T>(path: string, options: Change): Promise<Loaded<T>> {
   const known = secret;
   const token = known === null ? await readSecret() : loaded(known);
   if (!token.ok) return token;
-  const result = await send<T>(path, body, { "x-sentinel-csrf": token.value });
-  if (result.ok || result.error.status !== 403 || known === null) return result;
+  const signed = (csrf: string) => send<T>(path, { ...options, headers: { ...options.headers, "x-sentinel-csrf": csrf } });
+  const result = await signed(token.value);
+  if (result.ok || result.error.status !== 403 || result.error.details?.step_up || known === null) return result;
   // Another tab may have signed in anew since. The refusal stands unless that changed the secret.
   const fresh = await readSecret();
-  return fresh.ok && fresh.value !== known ? send<T>(path, body, { "x-sentinel-csrf": fresh.value }) : result;
+  return fresh.ok && fresh.value !== known ? signed(fresh.value) : result;
 }
+
+export const post = <T>(path: string, body: unknown = {}) => change<T>(path, { body });
 
 async function request<T>(path: string, init: RequestInit): Promise<Loaded<T>> {
   try {
     const response = await fetch(path, { ...init, credentials: "same-origin", cache: "no-store" });
     if (!response.ok) return { ok: false, error: await faultOf(response) };
-    return loaded((await response.json()) as T);
+    return loaded((response.status === 204 ? null : await response.json()) as T);
   } catch (error) {
     if (init.signal?.aborted) throw error;
     return { ok: false, error: UNREACHABLE };
@@ -47,6 +62,7 @@ async function request<T>(path: string, init: RequestInit): Promise<Loaded<T>> {
 
 /** What to tell the person about a failed change; most controller messages already say it. */
 export function explain(fault: Fault): string {
+  if (fault.code === "declined") return fault.message;
   if (fault.status === 401) return "Your session has ended. Sign in again, then repeat this.";
   if (fault.status === 403) return `You may not do this: ${fault.message}.`;
   if (fault.status === 429) return "The controller is busy. Wait a few seconds, then try again.";

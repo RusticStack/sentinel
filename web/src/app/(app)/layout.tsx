@@ -5,11 +5,13 @@ import { required, session } from "@/server/controller";
 import { Problem } from "@/ui/load";
 import { MainNav, Menu } from "@/ui/menu";
 import { Shortcuts } from "@/ui/shortcuts";
+import { StepUp } from "@/ui/step-up";
 import { THEME_COOKIE, themeOf } from "@/ui/theme";
 import { Toaster } from "@/ui/toast";
 
 export default async function AppLayout({ children }: { children: ReactNode }) {
   const [current, jar] = await Promise.all([session().then(required), cookies()]);
+  const admin = current.ok && current.value.me.super_admin;
   return (
     <>
       <a
@@ -26,13 +28,14 @@ export default async function AppLayout({ children }: { children: ReactNode }) {
             </svg>
             Sentinel
           </Link>
-          <MainNav className="hidden gap-1 md:flex" />
+          <MainNav className="hidden gap-1 md:flex" admin={admin} />
           <div className="ml-auto flex min-w-0 items-center gap-2">
-            <Shortcuts />
+            <Shortcuts admin={admin} />
             {current.ok ? (
               <Menu
                 name={current.value.me.username ?? "Account"}
                 email={current.value.me.email}
+                admin={admin}
                 theme={themeOf(jar.get(THEME_COOKIE)?.value)}
               />
             ) : null}
@@ -49,6 +52,7 @@ export default async function AppLayout({ children }: { children: ReactNode }) {
           </div>
         </main>
       )}
+      <StepUp />
       <Toaster />
     </>
   );
