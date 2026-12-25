@@ -1,6 +1,6 @@
 # Fork pull requests: secret policy and the hostile-fork pool
 
-A design that is **written, not built** ([open designs](designs.md)). It covers the owner decision X5 ([TODO](../TODO.md#owner-prerequisites)) and what I09 and M09 ([backlog](backlog.md)) would build once it is made. Nothing here changes v0.1: a fork pull request stays `ignored:fork_pr`.
+A design that is **written, not built** ([open designs](designs.md)). It covers the owner decision and what I09 and M09 ([backlog](backlog.md)) would build once it is made. Nothing here changes v0.1: a fork pull request stays `ignored:fork_pr`.
 
 ## What the system does today
 

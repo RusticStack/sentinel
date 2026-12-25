@@ -1,0 +1,21 @@
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.00s
+     Running unittests src/lib.rs (/workspace/target/debug/deps/claims-07d64520ac1cf3a3)
+
+thread 'tests::claims_once' (3154468) panicked at src/lib.rs:16:9:
+assertion `left == right` failed: claimed twice
+  left: 2
+ right: 1
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+thread 'tests::names_differ' (3154469) panicked at src/lib.rs:21:9:
+assertion `left == right` failed
+  left: "alpha\nbeta"
+ right: "alpha\ngamma"
+
+thread 'tests::panics_as_it_should' (3154471) panicked at src/lib.rs:33:9:
+boom
+Error: "the lease is gone"
+
+thread 'tests::unwraps' (3154474) panicked at src/lib.rs:27:11:
+called `Result::unwrap()` on an `Err` value: "no lease"
+error: test failed, to rerun pass `--lib`

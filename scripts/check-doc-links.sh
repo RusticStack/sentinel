@@ -13,7 +13,7 @@ cd "$(dirname "$0")/.."
 if [ "$#" -gt 0 ]; then
   files=("$@")
 else
-  files=(README.md CLAUDE.md plan.md TODO.md docs/*.md)
+  files=(README.md CLAUDE.md crates/CLAUDE.md crates/*/CLAUDE.md plan.md TODO.md docs/*.md)
 fi
 
 slugs() { # the anchors of one file's headings, one per line

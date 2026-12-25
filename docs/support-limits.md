@@ -34,7 +34,7 @@ No figure on this page is an estimate. A measurement that does not exist is writ
 
 ## Unverified against the real counterpart
 
-These are the owner prerequisites of [TODO.md](../TODO.md#owner-prerequisites) that a session cannot supply. Each stays an unverified limit until the named thing exists; none is closed by a test against a double.
+These are the owner prerequisites of [TODO.md](../TODO.md) that a session cannot supply. Each stays an unverified limit until the named thing exists; none is closed by a test against a double.
 
 | Capability | What exists | Blocked by |
 |---|---|---|

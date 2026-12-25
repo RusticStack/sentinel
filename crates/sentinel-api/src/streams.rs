@@ -100,6 +100,8 @@ pub(crate) enum Subject {
         run: RunId,
         /// The version the client has.
         version: Option<u64>,
+        /// The reader may read logs, so the document says why a job failed.
+        logs: bool,
     },
     Log(LogTail),
     /// A log that retention has removed.
@@ -380,10 +382,10 @@ impl Stream {
         }
     }
 
-    fn wants(&self, run: RunId, now: status::RunVersion) -> bool {
+    fn wants(&self, run: RunId, logs: bool, now: status::RunVersion) -> bool {
         self.idle()
-            && matches!(self.open.subject, Subject::Run { run: r, version }
-                if r == run && (now.finished || version != Some(now.version)))
+            && matches!(self.open.subject, Subject::Run { run: r, version, logs: l }
+                if r == run && l == logs && (now.finished || version != Some(now.version)))
     }
 }
 
@@ -687,18 +689,19 @@ impl Server {
     fn runs(&mut self, now: Instant) -> Result<(), StoreError> {
         struct Found {
             run: RunId,
+            logs: bool,
             /// `None`: there is no such run any more.
             version: Option<status::RunVersion>,
             document: Option<Value>,
             /// The event as one chunk, shared by the streams that show this run.
             chunk: Option<Arc<Vec<u8>>>,
         }
-        let mut asked: Vec<(TenantId, RunId)> = Vec::new();
+        let mut asked: Vec<(TenantId, RunId, bool)> = Vec::new();
         for stream in self.streams.values_mut() {
-            if let Subject::Run { run, .. } = stream.open.subject {
+            if let Subject::Run { run, logs, .. } = stream.open.subject {
                 stream.passed = !stream.idle();
                 if !stream.passed {
-                    asked.push((stream.open.tenant, run));
+                    asked.push((stream.open.tenant, run, logs));
                 }
             }
         }
@@ -712,22 +715,23 @@ impl Server {
             // One snapshot, so that a version and its document are of the same moment.
             let snapshot = c.unchecked_transaction()?;
             let mut found = Vec::with_capacity(asked.len());
-            for (tenant, run) in asked {
+            for (tenant, run, logs) in asked {
                 let version = match status::run_version(&snapshot, tenant, run) {
                     Ok(version) => Some(version),
                     Err(StoreError::NotFound) => None,
                     Err(e) => return Err(e),
                 };
                 let document = match version {
-                    Some(v) if streams.values().any(|s| s.wants(run, v)) => Some(json!({
+                    Some(v) if streams.values().any(|s| s.wants(run, logs, v)) => Some(json!({
                         "version": format!("{:016x}", v.version),
                         "finished": v.finished,
-                        "run": run_json(&status::run(&snapshot, tenant, run)?),
+                        "run": run_json(&status::run(&snapshot, tenant, run)?, logs),
                     })),
                     _ => None,
                 };
                 found.push(Found {
                     run,
+                    logs,
                     version,
                     document,
                     chunk: None,
@@ -751,7 +755,8 @@ impl Server {
                     }
                     continue;
                 };
-                let (true, Some(document)) = (stream.wants(found.run, now_at), &found.document)
+                let (true, Some(document)) =
+                    (stream.wants(found.run, found.logs, now_at), &found.document)
                 else {
                     continue;
                 };

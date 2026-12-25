@@ -1,0 +1,7 @@
+
+thread 'worker-1' (3175702) panicked at src/main.rs:5:25:
+index out of bounds: the len is 0 but the index is 3
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+thread 'main' (3175495) panicked at src/main.rs:6:24:
+called `Result::unwrap()` on an `Err` value: Any { .. }

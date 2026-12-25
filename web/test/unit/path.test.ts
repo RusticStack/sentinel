@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { loginPath, returnCookie, sameOriginPath } from "../../src/lib/path.ts";
 import { clientAddress } from "../../src/server/address.ts";
-import { parseFeedQuery } from "../../src/features/feed/query.ts";
+import { feedPath, parseFeedQuery } from "../../src/features/feed/query.ts";
 
 test("only a path on this origin is a place to return to", () => {
   assert.equal(sameOriginPath("/runs/run_1?x=1"), "/runs/run_1?x=1");
@@ -25,11 +25,22 @@ test("the client address is the last entry of the one trusted header", () => {
 });
 
 test("the feed explains a search it cannot make", () => {
-  assert.deepEqual(parseFeedQuery({ repo: "acme/app", by: "pr", q: "#12" }), { repo: "acme/app", by: "pr", q: "12" });
-  assert.match(parseFeedQuery({ q: "main" }).problem!, /repository/);
+  assert.deepEqual(parseFeedQuery({ repo: "acme/app", by: "pr", q: "#12", state: "failed" }), { repo: "acme/app", by: "pr", q: "12" });
+  assert.match(parseFeedQuery({ by: "sha", q: "0123456" }).problem!, /repository/);
   assert.match(parseFeedQuery({ repo: "acme/app", by: "pr", q: "x" }).problem!, /number/);
   assert.match(parseFeedQuery({ repo: "acme/app", by: "sha", q: "abc" }).problem!, /7/);
   assert.equal(parseFeedQuery({ repo: "../../etc" }).repo, undefined);
   assert.equal(parseFeedQuery({ repo: ["a/b", "c/d"] }).repo, undefined);
-  assert.equal(parseFeedQuery({ repo: "acme/app", before: "run_x" }).before, undefined);
+  assert.equal(parseFeedQuery({ after: "../../me" }).after, undefined);
+  assert.equal(parseFeedQuery({ state: "green" }).state, undefined);
+});
+
+test("a feed query is answered by the list that knows it", () => {
+  const ask = (raw: Record<string, string>) => feedPath(parseFeedQuery(raw));
+  assert.equal(ask({}), "/api/v1/runs?limit=50");
+  assert.equal(ask({ q: "main", state: "failed", after: "17.run_1" }), "/api/v1/runs?limit=50&after=17.run_1&state=failed&branch=main");
+  assert.equal(ask({ repo: "acme/app", q: "a&b" }), "/api/v1/runs?limit=50&repository=acme%2Fapp&branch=a%26b");
+  assert.equal(ask({ repo: "acme/app", by: "pr", q: "12", after: "17.run_1" }), "/api/v1/tenants/acme/repos/app/runs?limit=50&after=17.run_1&pr=12");
+  // A search that cannot be made leaves the rest of the question standing.
+  assert.equal(ask({ repo: "acme/app", by: "pr", q: "x" }), "/api/v1/runs?limit=50&repository=acme%2Fapp");
 });

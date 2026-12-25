@@ -251,3 +251,108 @@
 .ansi-bold {
   font-weight: 700;
 }
+
+/* A table that turns into one labelled list per row where its own space, not the window, is too narrow for columns. */
+.rows-box {
+  container-type: inline-size;
+}
+.rows {
+  width: 100%;
+  border-collapse: collapse;
+  text-align: start;
+  thead {
+    font-size: var(--text-small);
+    line-height: 1.5;
+    color: var(--color-quiet);
+  }
+  tr {
+    border-block-end: 1px solid var(--color-line);
+  }
+  thead tr {
+    border-color: var(--color-edge);
+  }
+  th,
+  td {
+    padding-block: 0.4375rem;
+    padding-inline: 0 1rem;
+    vertical-align: top;
+    text-align: start;
+    font-weight: 400;
+    overflow-wrap: break-word;
+  }
+  thead th {
+    font-weight: 600;
+    white-space: nowrap;
+  }
+  tr > :last-child {
+    padding-inline-end: 0;
+  }
+  .rows-number {
+    text-align: end;
+    white-space: nowrap;
+  }
+  .rows-number + :not(.rows-number) {
+    padding-inline-start: 1rem;
+  }
+  /* Buttons are taller than a line of text; they may not make the row taller than its text needs. */
+  .rows-actions {
+    width: 1px;
+    text-align: end;
+    white-space: nowrap;
+    .control {
+      margin-block: -0.25rem;
+    }
+  }
+}
+.rows-label {
+  display: none;
+}
+/* Long names give way before the columns beside them do. */
+.rows:not(.rows-tight) tbody th {
+  overflow-wrap: anywhere;
+}
+@container (width < 42rem) {
+  .rows:not(.rows-tight) {
+    &,
+    tbody,
+    tr,
+    td,
+    th {
+      display: block;
+    }
+    thead {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      overflow: hidden;
+      clip-path: inset(50%);
+    }
+    tbody tr {
+      padding-block: 0.625rem;
+    }
+    tbody :is(td, th) {
+      width: auto;
+      padding: 0.125rem 0;
+      text-align: start;
+      white-space: normal;
+      &:empty {
+        display: none;
+      }
+      &:has(> .rows-label) {
+        display: grid;
+        grid-template-columns: 7rem minmax(0, 1fr);
+        gap: 0.75rem;
+      }
+    }
+    .rows-label {
+      display: block;
+      color: var(--color-quiet);
+    }
+    .rows-actions {
+      padding-block-start: 0.5rem;
+      .control {
+        margin-block: 0;
+      }
+    }
+  }
+}

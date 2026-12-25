@@ -1,4 +1,5 @@
-import { TONE_TEXT, toneOf } from "@/ui/state";
+import { toneOf } from "@/lib/states";
+import { TONE_TEXT } from "@/ui/state";
 import type { Segment } from "./timeline";
 
 const TALL = 16;

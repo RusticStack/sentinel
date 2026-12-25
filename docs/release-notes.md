@@ -15,7 +15,7 @@ A self-hosted, Rust CI engine with a controller (`sentinel server`), workers (`s
 | Deployment | systemd units, container and Podman Quadlet examples for the controller, the web interface and a worker, nginx and Caddy configurations, fully local operation without network. The web container example is checked by parsing only | [deployment](deployment.md#the-shipped-examples), [onboarding](onboarding.md) |
 | Git sources | GitHub App ingress and checks, and a generic Git remote through a hook | [sources](sources.md), [generic Git verification](generic-git-verification.md) |
 | Caches, secrets, tenants, OAuth CLI and MCP | Implemented; revalidation continues in the correctness pass | Per-area tests listed in [qualification](qualification.md#stages) |
-| Linux microVMs (Firecracker) | **Not a v0.1 support claim.** The executor and its gated tests exist, the x86_64 worker package carries the pinned Firecracker, guest kernel and agent, and `worker --check` reports each missing piece. Boot-only measurements exist ([`bench/m02-boot.jsonl`](../bench/m02-boot.jsonl)). No run closes the microVM executor's end-to-end gate, and per-attempt snapshot restore and microVM network policy are not verified | Needs a KVM host; hosts without KVM keep rootless Podman |
+| Linux microVMs (Firecracker) | **Not a v0.1 support claim.** The executor and its gated tests exist, the x86_64 worker package carries the pinned Firecracker, guest kernel and agent, and `worker --check` reports each missing piece. No run closes the microVM executor's end-to-end gate, and per-attempt snapshot restore and microVM network policy are not verified | Needs a KVM host; hosts without KVM keep rootless Podman |
 | GitHub Actions runner mode | **Not a v0.1 support claim.** Private repositories only; no real GitHub job has run through it yet ([runner mode](runner-mode.md#not-proven-yet)) | After v0.1 ([backlog](backlog.md)) |
 | Windows | The CLI is packaged for Windows. **No Windows worker or Windows job execution exists**; a job that requires `runs_on.os: windows` is refused with an explanation by placement | Planned after v0.1 |
 | Hostile fork pull requests | Not supported. A fork pull request is ignored. Rootless containers alone are not a sufficient boundary | Needs the microVM pool |
@@ -23,7 +23,7 @@ A self-hosted, Rust CI engine with a controller (`sentinel server`), workers (`s
 
 ## Measured performance
 
-All durations are for the three pilot workloads of the frozen `pilots-ci` contract, revision 4, run on the reference host the contract pins, with Sentinel and the GitHub self-hosted baseline pinned to separate CPU complexes. Sources: [`bench/p14-pilot-cli.jsonl`](../bench/p14-pilot-cli.jsonl), [`bench/p14-pilot-ripgrep.jsonl`](../bench/p14-pilot-ripgrep.jsonl), [`bench/p14-pilot-gson.jsonl`](../bench/p14-pilot-gson.jsonl) and [`bench/b01a-github-cli.jsonl`](../bench/b01a-github-cli.jsonl), [`bench/b01a-github-ripgrep.jsonl`](../bench/b01a-github-ripgrep.jsonl), [`bench/b01a-github-gson.jsonl`](../bench/b01a-github-gson.jsonl). Warm-up samples are excluded; every counted sample passed every required job. The contract and its freshness rules are in [pilot workloads](pilot-repositories.md#check-contracts-and-benchmarks) and [benchmark contracts](benchmark-contracts.md).
+All durations are for the three pilot workloads of the frozen `pilots-ci` contract, revision 4, run on the reference host the contract pins, with Sentinel and the GitHub self-hosted baseline pinned to separate CPU complexes. Sources: `bench/p14-pilot-cli.jsonl`, `bench/p14-pilot-ripgrep.jsonl`, `bench/p14-pilot-gson.jsonl` and `bench/b01a-github-cli.jsonl`, `bench/b01a-github-ripgrep.jsonl`, `bench/b01a-github-gson.jsonl`. Warm-up samples are excluded; every counted sample passed every required job. The contract and its freshness rules are in pilot workloads and benchmark contracts.
 
 **Sentinel, event intake to run finished, seconds** (`intake_to_finished_ns`). The p95 is the nearest-rank value; with fewer than 20 samples it equals the maximum, so it is not a release-grade tail.
 
@@ -49,7 +49,7 @@ Cold samples include network dependency downloads.
 | ripgrep | 28 | 28 | 30 |
 | gson | 80 | 81 | 88 |
 
-The Sentinel and baseline columns are measured on different clocks (event intake to run finished, and push to last job completed). They are listed side by side for context and are **not** a ratio: no speedup is claimed from them. A cached-test variant of the cli baseline ([`bench/b01a-github-cli-cached-tests.jsonl`](../bench/b01a-github-cli-cached-tests.jsonl)) is a different workload condition and is not mixed into the table.
+The Sentinel and baseline columns are measured on different clocks (event intake to run finished, and push to last job completed). They are listed side by side for context and are **not** a ratio: no speedup is claimed from them. A cached-test variant of the cli baseline (`bench/b01a-github-cli-cached-tests.jsonl`) is a different workload condition and is not mixed into the table.
 
 ### Figures still to record
 

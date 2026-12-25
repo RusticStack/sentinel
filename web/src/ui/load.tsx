@@ -29,7 +29,7 @@ export function Problem({ fault, what, onRetry }: { fault: Fault; what: string; 
   );
 }
 
-const sentence = (text: string) => `${text.charAt(0).toUpperCase()}${text.slice(1)}${/[.!?]$/.test(text) ? "" : "."}`;
+export const sentence = (text: string) => `${text.charAt(0).toUpperCase()}${text.slice(1)}${/[.!?]$/.test(text) ? "" : "."}`;
 
 /** Holds the place of something still being read, at about its final height. */
 export function Skeleton({ className, label }: { className: string; label: string }) {

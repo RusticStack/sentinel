@@ -229,7 +229,8 @@ export function accountRoute(state: World, key: string, input: any): Answer | nu
   const revoked = key.match(/^DELETE \/api\/v1\/grants\/(\w+-.*)$/)?.[1];
   if (revoked) {
     const grant = account.grants.find(({ id }) => id === revoked);
-    if (!grant) return refuse(404, "not_found", "not found");
+    // It may be a service account's, which `office.ts` holds.
+    if (!grant) return null;
     grant.revoked = true;
     return answer(200, { grant: grant.id, revoked: true });
   }

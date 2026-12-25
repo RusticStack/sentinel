@@ -1,0 +1,91 @@
+[90mstderr[2m | test/claim.test.js[2m > [22m[2mclaim[2m > [22m[2mretries after a failed claim
+[22m[39mError: printed by a passing test
+
+
+[31m⎯⎯⎯⎯⎯⎯[39m[1m[41m Failed Suites 1 [49m[22m[31m⎯⎯⎯⎯⎯⎯⎯[39m
+
+[41m[1m FAIL [22m[49m test/broken.test.js[2m [ test/broken.test.js ][22m
+[31m[1mError[22m: Cannot find module '../src/nowhere.js' imported from /workspace/test/broken.test.js[39m
+[36m [2m❯[22m test/broken.test.js:[2m1:1[22m[39m
+    [90m  1|[39m [35mimport[39m { missing } [35mfrom[39m [32m"../src/nowhere.js"[39m[33m;[39m
+    [90m   |[39m [31m^[39m
+    [90m  2|[39m [34mmissing[39m()[33m;[39m
+    [90m  3|[39m
+
+[31m[2m⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[1/5]⎯[22m[39m
+
+
+[31m⎯⎯⎯⎯⎯⎯⎯[39m[1m[41m Failed Tests 4 [49m[22m[31m⎯⎯⎯⎯⎯⎯⎯[39m
+
+[41m[1m FAIL [22m[49m test/claim.test.js[2m > [22mclaim[2m > [22mclaims once
+[31m[1mAssertionError[22m: expected 2 to be 1 // Object.is equality[39m
+
+[32m- Expected[39m
+[31m+ Received[39m
+
+[32m- 1[39m
+[31m+ 2[39m
+
+[36m [2m❯[22m test/claim.test.js:[2m10:22[22m[39m
+    [90m  8|[39m   })[33m;[39m
+    [90m  9|[39m   [34mit[39m([32m"claims once"[39m[33m,[39m () [33m=>[39m {
+    [90m 10|[39m     [34mexpect[39m([34mclaim[39m([34m1[39m))[33m.[39m[34mtoBe[39m([34m1[39m)[33m;[39m
+    [90m   |[39m                      [31m^[39m
+    [90m 11|[39m   })[33m;[39m
+    [90m 12|[39m   [34mit[39m([32m"keeps the shape"[39m[33m,[39m () [33m=>[39m {
+
+[31m[2m⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[2/5]⎯[22m[39m
+
+[41m[1m FAIL [22m[49m test/claim.test.js[2m > [22mclaim[2m > [22mkeeps the shape
+[31m[1mAssertionError[22m: expected { state: 'queued', attempt: 1 } to deeply equal { state: 'leased', attempt: 1 }[39m
+
+[32m- Expected[39m
+[31m+ Received[39m
+
+[2m  {[22m
+[2m    "attempt": 1,[22m
+[32m-   "state": "leased",[39m
+[31m+   "state": "queued",[39m
+[2m  }[22m
+
+[36m [2m❯[22m test/claim.test.js:[2m13:45[22m[39m
+    [90m 11|[39m   })[33m;[39m
+    [90m 12|[39m   [34mit[39m([32m"keeps the shape"[39m[33m,[39m () [33m=>[39m {
+    [90m 13|[39m     expect({ state: "queued", attempt: 1 }).toEqual({ state: "leased",…
+    [90m   |[39m                                             [31m^[39m
+    [90m 14|[39m   })[33m;[39m
+    [90m 15|[39m   [34mit[39m([32m"throws"[39m[33m,[39m () [33m=>[39m {
+
+[31m[2m⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[3/5]⎯[22m[39m
+
+[41m[1m FAIL [22m[49m test/claim.test.js[2m > [22mclaim[2m > [22mthrows
+[31m[1mError[22m: no lease[39m
+[36m [2m❯[22m claim src/claim.js:[2m2:26[22m[39m
+    [90m  1|[39m [35mexport[39m [35mfunction[39m [34mclaim[39m(attempt) {
+    [90m  2|[39m   [35mif[39m (attempt [33m>[39m [34m9[39m) [35mthrow[39m [35mnew[39m [33mError[39m([32m"no lease"[39m)[33m;[39m
+    [90m   |[39m                          [31m^[39m
+    [90m  3|[39m   [35mreturn[39m attempt [33m+[39m [34m1[39m[33m;[39m
+    [90m  4|[39m }
+[90m [2m❯[22m test/claim.test.js:[2m16:5[22m[39m
+
+[31m[2m⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[4/5]⎯[22m[39m
+
+[41m[1m FAIL [22m[49m test/claim.test.js[2m > [22mclaim[2m > [22mis true
+[31m[1mAssertionError[22m: must be leased: expected false to be truthy[39m
+
+[32m- Expected[39m
+[31m+ Received[39m
+
+[32m- true[39m
+[31m+ false[39m
+
+[36m [2m❯[22m test/claim.test.js:[2m19:37[22m[39m
+    [90m 17|[39m   })[33m;[39m
+    [90m 18|[39m   [34mit[39m([32m"is true"[39m[33m,[39m () [33m=>[39m {
+    [90m 19|[39m     [34mexpect[39m([35mfalse[39m[33m,[39m [32m"must be leased"[39m)[33m.[39m[34mtoBeTruthy[39m()[33m;[39m
+    [90m   |[39m                                     [31m^[39m
+    [90m 20|[39m   })[33m;[39m
+    [90m 21|[39m })[33m;[39m
+
+[31m[2m⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[5/5]⎯[22m[39m
+
