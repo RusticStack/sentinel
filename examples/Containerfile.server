@@ -4,7 +4,7 @@
 #   tar -xzf sentinel-<version>-<arch>-linux-server.tar.gz
 #   podman build -f sentinel-*/examples/Containerfile.server -t sentinel-server:<version> sentinel-*/
 #
-# The build context is the unpacked package (bin/sentinel). The binary is
+# The build context is the unpacked package (bin/sentinel, workers/). The binary is
 # dynamically linked against glibc: BASE must carry the glibc of the host the
 # package was built on, or newer (the Ubuntu 26.04 default matches the release
 # builders). It is pinned to the multi-platform index digest of the tag.
@@ -22,14 +22,17 @@ RUN apt-get update \
       --shell /usr/sbin/nologin sentinel \
  && install -d -o sentinel -g sentinel -m 0700 /var/lib/sentinel
 COPY --chmod=0755 bin/sentinel /usr/local/bin/sentinel
+# The worker packages the controller hands to machines that join (docs/workers.md).
+COPY workers /usr/local/workers
 COPY --chmod=0644 LICENSE THIRD-PARTY-LICENSES.md BUILD-INFO /usr/share/doc/sentinel/
 USER sentinel
 WORKDIR /var/lib/sentinel
 # The data directory holds the database and master.key: keep it on a volume.
 VOLUME /var/lib/sentinel
 # Worker link and API; examples/server-container.toml binds both on all
-# interfaces of the container. Publish them on the host's loopback or a private
-# address, never on a public one without TLS in front (docs/deployment.md).
+# interfaces of the container. Publish 7443 where workers reach it (it is
+# encrypted), and 7080 on the host's loopback only, behind a TLS proxy
+# (docs/deployment.md).
 EXPOSE 7443 7080
 STOPSIGNAL SIGTERM
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
