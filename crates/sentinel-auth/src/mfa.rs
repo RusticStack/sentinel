@@ -1,12 +1,14 @@
-use totp_rs::{Algorithm, Builder, Totp};
+use aws_lc_rs::{constant_time::verify_slices_are_equal, hmac};
 
 use crate::secret::Digest;
 
-const DIGITS: u8 = 6;
+/// What every authenticator app assumes when the provisioning URI names nothing else: SHA-1, six digits, 30 seconds.
+const DIGITS: usize = 6;
 const STEP_SECONDS: u64 = 30;
 /// One step either side covers ordinary clock drift; a wider window multiplies valid codes.
-const SKEW: u16 = 1;
+const SKEW: u64 = 1;
 const SEED_LEN: usize = 20;
+const BASE32: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
 
 pub const RECOVERY_CODE_COUNT: usize = 10;
 const RECOVERY_ALPHABET: &[u8] = b"abcdefghjkmnpqrstuvwxyz23456789";
@@ -49,48 +51,97 @@ impl Seed {
     }
 
     pub fn from_base32(text: &str) -> Result<Seed, MfaError> {
-        let secret = totp_rs::Secret::try_from_base32(text).map_err(|_| MfaError::Seed)?;
-        Seed::from_bytes(secret.as_ref())
+        let mut bytes = Vec::with_capacity(SEED_LEN);
+        let (mut bits, mut held) = (0u32, 0);
+        for byte in text.trim_end_matches('=').bytes() {
+            let value = BASE32
+                .iter()
+                .position(|c| *c == byte.to_ascii_uppercase())
+                .ok_or(MfaError::Seed)?;
+            bits = bits << 5 | value as u32;
+            held += 5;
+            if held >= 8 {
+                held -= 8;
+                bytes.push((bits >> held) as u8);
+            }
+        }
+        Seed::from_bytes(&bytes)
     }
 
     /// The code an authenticator holding this seed shows at `unix_seconds`.
-    pub fn code_at(&self, unix_seconds: u64) -> Result<String, MfaError> {
-        Ok(self
-            .totp("sentinel", "check")?
-            .generate(unix_seconds)
-            .to_string())
+    pub fn code_at(&self, unix_seconds: u64) -> String {
+        self.code(unix_seconds / STEP_SECONDS)
+            .iter()
+            .map(|digit| char::from(*digit))
+            .collect()
+    }
+
+    /// RFC 4226's truncation of the step's HMAC, in ASCII digits.
+    fn code(&self, step: u64) -> [u8; DIGITS] {
+        let key = hmac::Key::new(hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, &self.0);
+        let tag = hmac::sign(&key, &step.to_be_bytes());
+        let tag = tag.as_ref();
+        let at = usize::from(tag[tag.len() - 1] & 15);
+        let word = u32::from_be_bytes([tag[at], tag[at + 1], tag[at + 2], tag[at + 3]]);
+        let mut rest = word & 0x7fff_ffff;
+        let mut code = [0; DIGITS];
+        for digit in code.iter_mut().rev() {
+            *digit = b'0' + (rest % 10) as u8;
+            rest /= 10;
+        }
+        code
     }
 
     /// Contains the seed, so it is shown exactly once, at enrollment.
     pub fn provisioning_uri(&self, issuer: &str, account: &str) -> Result<String, MfaError> {
-        self.totp(issuer, account)?
-            .to_url()
-            .map_err(|_| MfaError::Label)
-    }
-
-    fn totp(&self, issuer: &str, account: &str) -> Result<Totp, MfaError> {
-        Builder::new()
-            .with_algorithm(Algorithm::SHA1)
-            .with_digits(DIGITS)
-            .with_step_duration(STEP_SECONDS)
-            .with_skew(SKEW)
-            .with_secret(self.0.as_slice())
-            .with_issuer(Some(issuer))
-            .with_account_name(account)
-            .build()
-            .map_err(|_| MfaError::Label)
+        // The colon separates the two in the label.
+        if issuer.contains(':') || account.contains(':') {
+            return Err(MfaError::Label);
+        }
+        let mut uri = String::with_capacity(128);
+        uri.push_str("otpauth://totp/");
+        push_encoded(&mut uri, issuer);
+        uri.push(':');
+        push_encoded(&mut uri, account);
+        uri.push_str("?secret=");
+        // 20 bytes are 32 characters exactly, so there is no padding.
+        for chunk in self.0.as_chunks::<5>().0 {
+            let bits = chunk
+                .iter()
+                .fold(0u64, |bits, byte| bits << 8 | u64::from(*byte));
+            for shift in (0..8).rev() {
+                uri.push(char::from(BASE32[(bits >> (shift * 5) & 31) as usize]));
+            }
+        }
+        uri.push_str("&issuer=");
+        push_encoded(&mut uri, issuer);
+        Ok(uri)
     }
 }
 
-/// The caller **must** refuse a step it has already accepted: that stops replay within the 30-second window.
+fn push_encoded(out: &mut String, text: &str) {
+    for byte in text.bytes() {
+        if byte.is_ascii_alphanumeric() || b"-_.~".contains(&byte) {
+            out.push(char::from(byte));
+        } else {
+            out.push('%');
+            for nibble in [byte >> 4, byte & 15] {
+                out.push(char::from(b"0123456789ABCDEF"[usize::from(nibble)]));
+            }
+        }
+    }
+}
+
+/// The step `code` belongs to. The caller **must** refuse a step it has already accepted: that stops replay within the
+/// 30-second window.
 #[must_use]
 pub fn check(seed: &Seed, code: &str, unix_seconds: u64) -> Option<u64> {
-    if code.len() != usize::from(DIGITS) || !code.bytes().all(|b| b.is_ascii_digit()) {
+    if code.len() != DIGITS || !code.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    seed.totp("sentinel", "check")
-        .ok()?
-        .check(code, unix_seconds)
+    let now = unix_seconds / STEP_SECONDS;
+    (now.saturating_sub(SKEW)..=now + SKEW)
+        .find(|step| verify_slices_are_equal(&seed.code(*step), code.as_bytes()).is_ok())
 }
 
 pub struct RecoveryCode(String);
@@ -163,13 +214,29 @@ mod tests {
             );
         }
         assert_eq!(check(&seed, "287082", 1_234_567_890), None);
+        assert_eq!(seed.code_at(20_000_000_000), "353130");
+    }
+
+    #[test]
+    fn a_provisioning_uri_is_what_an_authenticator_reads_back() {
+        let seed = Seed::from_bytes(b"12345678901234567890").unwrap();
+        let uri = seed.provisioning_uri("Acme CI", "ana@example.com").unwrap();
+        assert_eq!(
+            uri,
+            "otpauth://totp/Acme%20CI:ana%40example.com\
+             ?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&issuer=Acme%20CI"
+        );
+        let read = Seed::from_base32("gezdgnbvgy3tqojqGEZDGNBVGY3TQOJQ").unwrap();
+        assert_eq!(read.as_bytes(), seed.as_bytes());
+        assert!(Seed::from_base32("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJ1").is_err());
+        assert_eq!(seed.provisioning_uri("a:b", "c"), Err(MfaError::Label));
     }
 
     #[test]
     fn drift_is_one_step_either_side_and_the_step_is_reported() {
         let seed = Seed::generate();
         let now = 1_700_000_000u64;
-        let code = seed.code_at(now).unwrap();
+        let code = seed.code_at(now);
         assert_eq!(check(&seed, &code, now), Some(now / STEP_SECONDS));
         assert!(check(&seed, &code, now + STEP_SECONDS).is_some());
         assert!(check(&seed, &code, now - STEP_SECONDS).is_some());

@@ -15,7 +15,6 @@ base64.workspace = true
 blake3 = { workspace = true, features = ["zeroize"] }
 chacha20poly1305.workspace = true
 getrandom.workspace = true
-totp-rs.workspace = true
 zeroize.workspace = true
 
 [target.'cfg(unix)'.dependencies]

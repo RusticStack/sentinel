@@ -63,7 +63,7 @@ fn current_code(uri: &str) -> String {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_secs();
-    seed.code_at(seconds).unwrap()
+    seed.code_at(seconds)
 }
 
 #[test]

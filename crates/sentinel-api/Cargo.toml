@@ -39,7 +39,6 @@ sentinel-link = { path = "../sentinel-link", features = ["testing"] }
 sentinel-github = { path = "../sentinel-github", features = ["fake"] }
 sentinel-mail = { path = "../sentinel-mail", features = ["test-endpoint"] }
 tempfile.workspace = true
-totp-rs.workspace = true
 tracing-subscriber.workspace = true
 
 [lints]
