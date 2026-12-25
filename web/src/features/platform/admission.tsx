@@ -1,24 +1,21 @@
 "use client";
-import type { SubmitEvent } from "react";
 import type { AdmissionPolicy } from "@/api/administration";
 import { Button } from "@/ui/button";
-import { useProblems } from "@/ui/problems";
+import { type Problems, useForm } from "@/ui/form";
 import { Choices, Form } from "@/ui/form-parts";
 import { useChange, why } from "@/ui/use-change";
 
 export function PolicyForm({ policy }: { policy: AdmissionPolicy }) {
   const { busy, send } = useChange();
-  const { form, problems, show } = useProblems<never>();
+  const { form, problems } = useForm(submit);
 
-  async function submit(event: SubmitEvent<HTMLFormElement>) {
-    event.preventDefault();
-    const body = Object.fromEntries(new FormData(event.currentTarget));
+  async function submit(body: Record<string, string>): Promise<Problems | void> {
     const result = await send("policy", "/api/v1/admin/policy", { method: "PUT", body }, "The policy is saved.");
-    show(result.ok ? {} : { form: why(result.error) });
+    if (!result.ok) return { form: why(result.error) };
   }
 
   return (
-    <Form ref={form} label="Registration policy" onSubmit={submit} error={problems.form}>
+    <Form {...form} label="Registration policy" error={problems.form}>
       <Choices
         legend="Who can get an account"
         name="registration"

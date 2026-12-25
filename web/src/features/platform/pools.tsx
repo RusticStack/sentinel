@@ -1,29 +1,27 @@
 "use client";
-import { lazy, type SubmitEvent, Suspense, useState } from "react";
+import { lazy, Suspense, useState } from "react";
 import type { Pool } from "@/api/administration";
+import { slugProblem } from "@/lib/fields";
 import { Button } from "@/ui/button";
 import { Field } from "@/ui/field";
-import { useProblems } from "@/ui/problems";
+import { type Problems, useForm } from "@/ui/form";
 import { Choices, Form } from "@/ui/form-parts";
 import { useChange, why } from "@/ui/use-change";
 
 const Confirm = lazy(() => import("@/ui/confirm"));
-const SLUG = /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/;
 
 export function PoolUsers({ pool }: { pool: Pool }) {
   const { busy, send } = useChange();
-  const { form, problems, show } = useProblems<"slug">();
+  const { form, problems } = useForm(submit);
   const [ending, setEnding] = useState<string | null>(null);
   const pathOf = (slug: string) => `/api/v1/admin/pools/${pool.id}/grants/${encodeURIComponent(slug)}`;
 
-  async function submit(event: SubmitEvent<HTMLFormElement>) {
-    event.preventDefault();
-    const target = event.currentTarget;
-    const slug = String(new FormData(target).get("slug")).trim();
-    if (!show(SLUG.test(slug) ? {} : { slug: slug ? "This is not the name of an organization." : "Enter the name of an organization." })) return;
+  async function submit(values: Record<string, string>, target: HTMLFormElement): Promise<Problems | void> {
+    const slug = (values.slug ?? "").trim();
+    if (slugProblem(slug)) return { slug: slug ? "This is not the name of an organization." : "Enter the name of an organization." };
     const result = await send("grant", pathOf(slug), { method: "PUT" }, `${slug} may use ${pool.name}.`);
     if (result.ok) return target.reset();
-    show({ slug: result.error.status === 404 ? "There is no active organization with this name." : why(result.error) });
+    return { slug: result.error.status === 404 ? "There is no active organization with this name." : why(result.error) };
   }
 
   return (
@@ -42,7 +40,7 @@ export function PoolUsers({ pool }: { pool: Pool }) {
       ) : (
         <p>Nobody yet, so its workers get no jobs.</p>
       )}
-      <form ref={form} noValidate onSubmit={submit} aria-label={`Let an organization use ${pool.name}`} className="flex max-w-sm items-start gap-2">
+      <form {...form} aria-label={`Let an organization use ${pool.name}`} className="flex max-w-sm items-start gap-2">
         <Field label="Let an organization use it" error={problems.slug} className="min-w-0 flex-1">
           {(wiring) => <input {...wiring} name="slug" autoComplete="off" autoCapitalize="none" spellCheck={false} maxLength={63} className="field" />}
         </Field>
@@ -71,27 +69,25 @@ export function PoolUsers({ pool }: { pool: Pool }) {
 
 export function CreatePool() {
   const { busy, send } = useChange();
-  const { form, problems, show } = useProblems<"name" | "tenant">();
+  const { form, problems } = useForm(submit);
   const [kind, setKind] = useState("shared");
 
-  async function submit(event: SubmitEvent<HTMLFormElement>) {
-    event.preventDefault();
-    const target = event.currentTarget;
-    const data = new FormData(target);
-    const [name, tenant] = [String(data.get("name")).trim(), String(data.get("tenant") ?? "").trim()];
+  async function submit(values: Record<string, string>, target: HTMLFormElement): Promise<Problems | void> {
+    const [name, tenant] = [(values.name ?? "").trim(), (values.tenant ?? "").trim()];
     const own = kind === "dedicated";
-    if (!show({ ...(name ? null : { name: "Enter a name." }), ...(own && !SLUG.test(tenant) ? { tenant: "Enter the name of the organization." } : null) })) return;
+    const unnamed = own && slugProblem(tenant) !== null;
+    if (!name || unnamed) return { name: name ? null : "Enter a name.", tenant: unnamed ? "Enter the name of the organization." : null };
     const result = await send("create", "/api/v1/admin/pools", { body: { name, kind, ...(own ? { tenant } : null) } }, `Pool ${name} is created.`);
     if (result.ok) {
       target.reset();
       return setKind("shared");
     }
-    if (result.error.status === 409) show({ name: "There is a pool with this name already." });
-    else show(result.error.status === 404 ? { tenant: "There is no active organization with this name." } : { form: why(result.error) });
+    if (result.error.status === 409) return { name: "There is a pool with this name already." };
+    return result.error.status === 404 ? { tenant: "There is no active organization with this name." } : { form: why(result.error) };
   }
 
   return (
-    <Form ref={form} label="Create a pool" onSubmit={submit} error={problems.form}>
+    <Form {...form} label="Create a pool" error={problems.form}>
       <Field label="Name" error={problems.name} className="max-w-sm">
         {(wiring) => <input {...wiring} name="name" autoComplete="off" maxLength={64} className="field" />}
       </Field>

@@ -1,10 +1,10 @@
 "use client";
-import { lazy, type SubmitEvent, Suspense, useState } from "react";
+import { lazy, Suspense, useState } from "react";
 import type { Member, Role } from "@/api/administration";
 import { shortId } from "@/lib/format";
 import { Button } from "@/ui/button";
 import { Field } from "@/ui/field";
-import { useProblems } from "@/ui/problems";
+import { type Problems, useForm } from "@/ui/form";
 import { Choices, Form } from "@/ui/form-parts";
 import { Actions, Cell, Name, Row, Table } from "@/ui/table";
 import { why } from "@/ui/use-change";
@@ -128,21 +128,18 @@ const USER = /^usr_[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 
 export function AddMember({ slug }: { slug: string }) {
   const { busy, send } = useAccessChange();
-  const { form, problems, show } = useProblems<"user">();
+  const { form, problems } = useForm(submit);
 
-  async function submit(event: SubmitEvent<HTMLFormElement>) {
-    event.preventDefault();
-    const target = event.currentTarget;
-    const data = new FormData(target);
-    const user = String(data.get("user")).trim();
-    if (!show(USER.test(user) ? {} : { user: user ? "This is not a user ID. It starts with usr_ and is on the person's account page." : "Enter the person's user ID." })) return;
-    const result = await send("add", memberPath(slug, user), { method: "PUT", body: { role: data.get("role") } }, "Added. They see the repositories you give them next.");
+  async function submit(values: Record<string, string>, target: HTMLFormElement): Promise<Problems | void> {
+    const user = (values.user ?? "").trim();
+    if (!USER.test(user)) return { user: user ? "This is not a user ID. It starts with usr_ and is on the person's account page." : "Enter the person's user ID." };
+    const result = await send("add", memberPath(slug, user), { method: "PUT", body: { role: values.role } }, "Added. They see the repositories you give them next.");
     if (result.ok) return target.reset();
-    show(result.error.status === 404 ? { user: "No active account has this ID." } : { form: why(result.error) });
+    return result.error.status === 404 ? { user: "No active account has this ID." } : { form: why(result.error) };
   }
 
   return (
-    <Form ref={form} label="Add a member" onSubmit={submit} error={problems.form}>
+    <Form {...form} label="Add a member" error={problems.form}>
       <Field label="User ID" hint="The person finds it on their account page. It starts with usr_." error={problems.user} className="max-w-md">
         {(wiring) => <input {...wiring} name="user" autoComplete="off" autoCapitalize="none" spellCheck={false} className="field font-mono" />}
       </Field>

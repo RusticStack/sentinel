@@ -1,4 +1,5 @@
 import { Field } from "@/ui/field";
+import type { Problems } from "@/ui/form";
 import type { PolicyField } from "./policy";
 
 const FIELDS: { name: PolicyField; label: string; hint: string; mode: "decimal" | "numeric" | "text" }[] = [
@@ -8,7 +9,7 @@ const FIELDS: { name: PolicyField; label: string; hint: string; mode: "decimal" 
   { name: "priority", label: "Priority", hint: "-100 to 100. Higher gets work first.", mode: "text" },
 ];
 
-export function PolicyFields({ texts, problems }: { texts: Record<PolicyField, string>; problems: Partial<Record<PolicyField, string>> }) {
+export function PolicyFields({ texts, problems }: { texts: Record<PolicyField, string>; problems: Problems }) {
   return (
     <div className="grid grid-cols-[repeat(auto-fill,minmax(9.5rem,1fr))] gap-4">
       {FIELDS.map(({ name, label, hint, mode }) => (
@@ -20,5 +21,5 @@ export function PolicyFields({ texts, problems }: { texts: Record<PolicyField, s
   );
 }
 
-export const textsOf = (data: FormData) =>
-  Object.fromEntries(FIELDS.map(({ name }) => [name, String(data.get(name) ?? "")])) as Record<PolicyField, string>;
+export const textsOf = (values: Record<string, string>) =>
+  Object.fromEntries(FIELDS.map(({ name }) => [name, values[name] ?? ""])) as Record<PolicyField, string>;

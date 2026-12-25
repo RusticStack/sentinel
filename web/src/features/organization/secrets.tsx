@@ -1,11 +1,11 @@
 "use client";
-import { lazy, type SubmitEvent, Suspense, useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import type { AllowedRepositories, Secret, SecretBinding } from "@/api/administration";
 import { get } from "@/api/browser";
 import type { Loaded } from "@/api/loaded";
 import { Button } from "@/ui/button";
 import { Field } from "@/ui/field";
-import { useProblems } from "@/ui/problems";
+import { type Problems, useForm } from "@/ui/form";
 import { Form } from "@/ui/form-parts";
 import { Load, Skeleton } from "@/ui/load";
 import { Actions, Cell, Name, Row, Table } from "@/ui/table";
@@ -155,23 +155,23 @@ function Allowed({ slug, name, repositories, onClose }: { slug: string; name: st
 
 export function SetSecret({ slug, repo, existing }: { slug: string; repo: string | null; existing: Secret[] }) {
   const { busy, send } = useChange();
-  const { form, problems, show } = useProblems<"name" | "value">();
+  const { form, problems } = useForm(submit);
   const [name, setName] = useState("");
   const version = expectedVersion(name, existing);
 
-  async function submit(event: SubmitEvent<HTMLFormElement>) {
-    event.preventDefault();
-    const field = event.currentTarget.elements.namedItem("value") as HTMLTextAreaElement;
+  async function submit(_: unknown, target: HTMLFormElement): Promise<Problems | void> {
+    // From the control and not from the form's data, which writes line breaks its own way.
+    const field = target.elements.namedItem("value") as HTMLTextAreaElement;
     const [wrongName, wrongValue] = [nameProblem(name), valueProblem(field.value)];
-    if (!show({ ...(wrongName ? { name: wrongName } : null), ...(wrongValue ? { value: wrongValue } : null) })) return;
+    if (wrongName || wrongValue) return { name: wrongName, value: wrongValue };
     const result = await send("set", secretPath(slug, name, repo), { method: "PUT", raw: field.value, headers: once(version) }, `${name} is ${version ? "replaced" : "set"}.`);
-    if (!result.ok) return show(result.error.status === 409 ? { name: MOVED } : { form: why(result.error) });
+    if (!result.ok) return result.error.status === 409 ? { name: MOVED } : { form: why(result.error) };
     field.value = "";
     setName("");
   }
 
   return (
-    <Form ref={form} label="Set a secret" onSubmit={submit} error={problems.form}>
+    <Form {...form} label="Set a secret" error={problems.form}>
       <Field label="Name" hint="What the pipeline calls it, such as DEPLOY_TOKEN." error={problems.name} className="max-w-md">
         {(wiring) => (
           <input
@@ -206,31 +206,28 @@ const ID = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 
 export function Bindings({ slug, repo, bindings, own, shared }: { slug: string; repo: string; bindings: SecretBinding[]; own: Secret[]; /** Null when the reader may not list them. */ shared: Secret[] | null }) {
   const { busy, send, press } = useChange();
-  const { form, problems, show } = useProblems<"secret" | "job" | "step">();
+  const { form, problems } = useForm(submit);
   const pathOf = (name: string, job: string, step: string) =>
     `/api/v1/tenants/${encodeURIComponent(slug)}/secret-bindings/${name}?${new URLSearchParams({ repo, ...(job ? { job } : null), ...(step ? { step } : null) })}`;
   const from = (binding: SecretBinding) => (own.some(({ id }) => id === binding.secret) ? repo : "the whole organization");
 
-  async function submit(event: SubmitEvent<HTMLFormElement>) {
-    event.preventDefault();
-    const target = event.currentTarget;
-    const data = new FormData(target);
-    const [scope, name = ""] = String(data.get("secret") ?? "").split(" ");
-    const [job, step] = [String(data.get("job")).trim(), String(data.get("step")).trim()];
-    const wrong = {
+  async function submit(values: Record<string, string>, target: HTMLFormElement): Promise<Problems | void> {
+    const [scope, name = ""] = (values.secret ?? "").split(" ");
+    const [job, step] = [(values.job ?? "").trim(), (values.step ?? "").trim()];
+    const wrong: Problems = {
       ...(name ? null : { secret: "Choose a secret." }),
       ...(job && !ID.test(job) ? { job: "This is not a job's name." } : !job && step ? { job: "Name the job this step belongs to." } : null),
       ...(step && !ID.test(step) ? { step: "This is not a step's ID." } : null),
     };
-    if (!show(wrong)) return;
+    if (Object.keys(wrong).length) return wrong;
     const tenant = scope === "shared";
     // A repository's own secret is meant even where the organization has one of the same name.
     const body = tenant ? { from_tenant: true } : { override_tenant: true };
     const result = await send("bind", pathOf(name, job, step), { method: "PUT", body }, `${name} is connected.`);
     if (result.ok) return target.reset();
-    if (tenant && result.error.status === 404) show({ secret: `${repo} may not use this secret yet. Allow it first.` });
-    else if (tenant && result.error.status === 409) show({ secret: `${repo} has a secret of its own with this name. Choose that one, or delete it first.` });
-    else show({ form: why(result.error) });
+    if (tenant && result.error.status === 404) return { secret: `${repo} may not use this secret yet. Allow it first.` };
+    if (tenant && result.error.status === 409) return { secret: `${repo} has a secret of its own with this name. Choose that one, or delete it first.` };
+    return { form: why(result.error) };
   }
 
   return (
@@ -270,7 +267,7 @@ export function Bindings({ slug, repo, bindings, own, shared }: { slug: string; 
       {own.length || shared?.length ? (
         <div className="mt-6 max-w-2xl">
           <h3 className="mb-3 font-semibold">Connect a secret</h3>
-          <Form ref={form} label="Connect a secret to jobs" onSubmit={submit} error={problems.form}>
+          <Form {...form} label="Connect a secret to jobs" error={problems.form}>
             <div className="grid gap-4 sm:grid-cols-3">
               <Field label="Secret" error={problems.secret}>
                 {(wiring) => (

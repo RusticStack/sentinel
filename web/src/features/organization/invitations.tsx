@@ -1,10 +1,11 @@
 "use client";
-import { lazy, type SubmitEvent, Suspense, useState } from "react";
+import { lazy, Suspense, useState } from "react";
 import type { Invitation } from "@/api/administration";
+import { emailProblem } from "@/lib/fields";
 import { utc } from "@/lib/format";
 import { Button } from "@/ui/button";
 import { Field } from "@/ui/field";
-import { useProblems } from "@/ui/problems";
+import { type Problems, useForm } from "@/ui/form";
 import { Choices, Form } from "@/ui/form-parts";
 import { ShowOnce } from "@/ui/show-once";
 import { StateMark } from "@/ui/state";
@@ -20,19 +21,17 @@ const pathOf = (slug: string) => `/api/v1/tenants/${encodeURIComponent(slug)}/in
 
 export function Invite({ slug }: { slug: string }) {
   const { busy, send } = useAccessChange();
-  const { form, problems, show } = useProblems<"email">();
+  const { form, problems } = useForm(submit);
   const [link, setLink] = useState<{ email: string; url: string } | null>(null);
 
-  async function submit(event: SubmitEvent<HTMLFormElement>) {
-    event.preventDefault();
-    const target = event.currentTarget;
-    const data = new FormData(target);
-    const email = String(data.get("email")).trim();
-    if (!show(/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) ? {} : { email: email ? "This is not an email address." : "Enter an email address." })) return;
+  async function submit(values: Record<string, string>, target: HTMLFormElement): Promise<Problems | void> {
+    const email = (values.email ?? "").trim();
+    const wrong = emailProblem(email);
+    if (wrong) return { email: wrong };
     const result = await send<{ delivery: "email" | "link"; token?: string }>("invite", pathOf(slug), {
-      body: { email, role: data.get("role"), expires_in_secs: Number(data.get("days")) * DAY_SECS },
+      body: { email, role: values.role, expires_in_secs: Number(values.days) * DAY_SECS },
     });
-    if (!result.ok) return show({ form: why(result.error) });
+    if (!result.ok) return { form: why(result.error) };
     const { delivery, token } = result.value;
     if (delivery === "link" && token) setLink({ email, url: `${location.origin}/invitations/accept#token=${token}` });
     else toast("done", `The invitation is on its way to ${email}.`);
@@ -41,7 +40,7 @@ export function Invite({ slug }: { slug: string }) {
 
   return (
     <>
-      <Form ref={form} label="Invite somebody" onSubmit={submit} error={problems.form}>
+      <Form {...form} label="Invite somebody" error={problems.form}>
         <div className="grid max-w-xl gap-4 sm:grid-cols-[minmax(0,1fr)_10rem]">
           <Field label="Email address" error={problems.email}>
             {(wiring) => <input {...wiring} name="email" type="email" autoComplete="off" autoCapitalize="none" spellCheck={false} className="field" />}

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { expectedVersion, nameProblem, valueProblem } from "../../src/features/organization/secret-rules.ts";
-import { slugProblem } from "../../src/features/organization/slug.ts";
+import { slugProblem } from "../../src/lib/fields.ts";
 import { office } from "../fake/office.ts";
 
 test("names of organizations", () => {

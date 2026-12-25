@@ -1,12 +1,12 @@
 "use client";
 import { useRouter } from "next/navigation";
-import { lazy, type SubmitEvent, Suspense, useState } from "react";
-import type { Grant } from "@/api/administration";
+import { lazy, Suspense, useState } from "react";
+import type { Grant } from "@/api/types";
 import { shortId, utc } from "@/lib/format";
 import { serviceAccountHref } from "@/lib/places";
 import { Button } from "@/ui/button";
 import { Field } from "@/ui/field";
-import { useProblems } from "@/ui/problems";
+import { type Problems, useForm } from "@/ui/form";
 import { Checks, Choices, Form } from "@/ui/form-parts";
 import { ShowOnce } from "@/ui/show-once";
 import { Actions, Cell, Name, Row, Table } from "@/ui/table";
@@ -20,20 +20,18 @@ const Confirm = lazy(() => import("@/ui/confirm"));
 export function CreateServiceAccount({ slug }: { slug: string }) {
   const router = useRouter();
   const { busy, send } = useAccessChange();
-  const { form, problems, show } = useProblems<"name">();
+  const { form, problems } = useForm(submit);
 
-  async function submit(event: SubmitEvent<HTMLFormElement>) {
-    event.preventDefault();
-    const data = new FormData(event.currentTarget);
-    const name = String(data.get("name")).trim();
-    if (!show(name ? {} : { name: "Enter a name." })) return;
-    const result = await send<{ user: string }>("create", `/api/v1/tenants/${encodeURIComponent(slug)}/service-accounts`, { body: { name, role: data.get("role") } }, `${name} is created.`);
-    if (result.ok) router.push(serviceAccountHref(slug, result.value.user));
-    else show({ form: why(result.error) });
+  async function submit(values: Record<string, string>): Promise<Problems | void> {
+    const name = (values.name ?? "").trim();
+    if (!name) return { name: "Enter a name." };
+    const result = await send<{ user: string }>("create", `/api/v1/tenants/${encodeURIComponent(slug)}/service-accounts`, { body: { name, role: values.role } }, `${name} is created.`);
+    if (!result.ok) return { form: why(result.error) };
+    router.push(serviceAccountHref(slug, result.value.user));
   }
 
   return (
-    <Form ref={form} label="Create a service account" onSubmit={submit} error={problems.form}>
+    <Form {...form} label="Create a service account" error={problems.form}>
       <Field label="Name" hint="What it is for, such as release-bot." error={problems.name} className="max-w-sm">
         {(wiring) => <input {...wiring} name="name" autoComplete="off" maxLength={128} className="field" />}
       </Field>
@@ -59,28 +57,25 @@ const DAY = 86_400_000;
 
 export function IssueToken({ slug, user, account, repositories }: { slug: string; user: string; account: string; repositories: string[] }) {
   const { busy, send } = useAccessChange();
-  const { form, problems, show } = useProblems<"name" | "scope">();
+  const { form, problems } = useForm(submit);
   const [token, setToken] = useState<{ secret: string; until: number } | null>(null);
 
-  async function submit(event: SubmitEvent<HTMLFormElement>) {
-    event.preventDefault();
-    const target = event.currentTarget;
-    const data = new FormData(target);
-    const name = String(data.get("name")).trim();
-    const scope = data.getAll("scope").join(" ");
-    if (!show({ ...(name ? null : { name: "Enter a name, so that you know later which one to revoke." }), ...(scope ? null : { scope: "Choose what the token may do." }) })) return;
-    const repo = String(data.get("repo"));
+  async function submit(values: Record<string, string>, target: HTMLFormElement): Promise<Problems | void> {
+    const { repo } = values;
+    const name = (values.name ?? "").trim();
+    const scope = new FormData(target).getAll("scope").join(" ");
+    if (!name || !scope) return { name: name ? null : "Enter a name, so that you know later which one to revoke.", scope: scope ? null : "Choose what the token may do." };
     const result = await send<{ refresh_token: string; expires_ms: number }>("issue", `/api/v1/tenants/${encodeURIComponent(slug)}/service-accounts/${user}/grants`, {
-      body: { name, scope, expires_in_ms: Number(data.get("days")) * DAY, ...(repo ? { repo } : null) },
+      body: { name, scope, expires_in_ms: Number(values.days) * DAY, ...(repo ? { repo } : null) },
     });
-    if (!result.ok) return show({ form: why(result.error) });
+    if (!result.ok) return { form: why(result.error) };
     setToken({ secret: result.value.refresh_token, until: result.value.expires_ms });
     target.reset();
   }
 
   return (
     <>
-      <Form ref={form} label="Issue a token" onSubmit={submit} error={problems.form}>
+      <Form {...form} label="Issue a token" error={problems.form}>
         <div className="grid max-w-2xl gap-4 sm:grid-cols-3">
           <Field label="Name" hint="Where it is used." error={problems.name}>
             {(wiring) => <input {...wiring} name="name" autoComplete="off" maxLength={128} className="field" />}

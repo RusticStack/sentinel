@@ -1,6 +1,6 @@
 "use client";
 import { useRouter } from "next/navigation";
-import { type SubmitEvent, useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { Enrollment, EnrollmentDetail, EnrollmentState, IssuedEnrollment, Pool } from "@/api/administration";
 import { get } from "@/api/browser";
 import { cores, DAY } from "@/lib/amounts";
@@ -9,7 +9,7 @@ import { workerHref } from "@/lib/places";
 import { Button, buttonLook } from "@/ui/button";
 import { Copy } from "@/ui/copy";
 import { Field } from "@/ui/field";
-import { useProblems } from "@/ui/problems";
+import { type Problems, useForm } from "@/ui/form";
 import { Form } from "@/ui/form-parts";
 import { Link } from "@/ui/link";
 import { sentence } from "@/ui/load";
@@ -18,7 +18,7 @@ import { useSeconds } from "@/ui/time";
 import { say } from "@/ui/toast";
 import { useChange, why } from "@/ui/use-change";
 import { RemoveWorker } from "./controls";
-import { type PolicyField, readPolicy } from "./policy";
+import { readPolicy } from "./policy";
 import { PolicyFields, textsOf } from "./policy-fields";
 
 const HOUR = 3_600_000;
@@ -37,34 +37,31 @@ export function AddWorker({ pools }: { pools: Pool[] }) {
 
 function Terms({ pools, onIssued }: { pools: Pool[]; onIssued: (issued: IssuedEnrollment) => void }) {
   const { busy, send } = useChange();
-  const { form, problems, show } = useProblems<"name" | "hours" | PolicyField>();
+  const { form, problems } = useForm(submit);
   const [options, setOptions] = useState(false);
 
-  async function submit(event: SubmitEvent<HTMLFormElement>) {
-    event.preventDefault();
-    const data = new FormData(event.currentTarget);
-    const name = String(data.get("name")).trim();
-    const hours = Number(data.get("hours"));
-    const { policy, problems: wrong } = readPolicy(textsOf(data), null);
-    const found = {
+  async function submit(values: Record<string, string>): Promise<Problems | void> {
+    const name = (values.name ?? "").trim();
+    const { policy, problems: wrong } = readPolicy(textsOf(values), null);
+    const found: Problems = {
       ...(name && !NAME.test(name) ? { name: "Use up to 64 letters, digits, dots, dashes and underscores." } : null),
       ...wrong,
     };
     if (Object.keys(wrong).length) setOptions(true);
-    // The fields that are wrong may be in the part that opens with this.
+    // The fields that are wrong may be in the part that opens with this, and take focus once it is open.
     await new Promise(requestAnimationFrame);
-    if (!show(found)) return;
+    if (Object.keys(found).length) return found;
     const result = await send<IssuedEnrollment>("issue", "/api/v1/admin/worker-enrollments", {
-      body: { pool: data.get("pool"), ...(name ? { name } : null), lifetime_ms: hours * HOUR, ...policy },
+      body: { pool: values.pool, ...(name ? { name } : null), lifetime_ms: Number(values.hours) * HOUR, ...policy },
     });
     if (result.ok) return onIssued(result.value);
     const { problems: unready } = result.error.details ?? {};
-    show({ form: Array.isArray(unready) ? unready.map(({ message }) => sentence(String(message))).join(" ") : why(result.error) });
+    return { form: Array.isArray(unready) ? unready.map(({ message }) => sentence(String(message))).join(" ") : why(result.error) };
   }
 
   return (
     <div className="max-w-2xl">
-      <Form ref={form} label="Add a worker" onSubmit={submit} error={problems.form}>
+      <Form {...form} label="Add a worker" error={problems.form}>
         <div className="grid gap-4 sm:grid-cols-2">
           <Field label="Pool" hint="Decides whose jobs it runs.">
             {(wiring) => (

@@ -1,32 +1,29 @@
 "use client";
-import { type SubmitEvent, useState } from "react";
+import { useState } from "react";
 import type { StorageLimits, StoragePolicy } from "@/api/administration";
 import { days } from "@/lib/amounts";
 import { bytes } from "@/lib/format";
 import { Button } from "@/ui/button";
 import { Field } from "@/ui/field";
-import { useProblems } from "@/ui/problems";
+import { type Problems, useForm } from "@/ui/form";
 import { Choices, Form } from "@/ui/form-parts";
 import { useChange, why } from "@/ui/use-change";
-import { type LimitField, limitTexts, type QuotaChoice, readLimits } from "./policy";
+import { limitTexts, type QuotaChoice, readLimits } from "./policy";
 
 /** `above` are the limits that hold where this says nothing: the platform's, or for a repository its organization's. */
 export function LimitsForm({ path, subject, policy, above, repository = false }: { path: string; subject: string; policy: StoragePolicy; above: StorageLimits; repository?: boolean }) {
   const { busy, send } = useChange();
-  const { form, problems, show } = useProblems<LimitField>();
+  const { form, problems } = useForm(submit);
   const texts = limitTexts(policy);
   const [choice, setChoice] = useState<QuotaChoice>(texts.choice);
   const whose = repository ? "the organization's" : "the platform's";
   const total = above.tenant_quota_bytes ? bytes(above.tenant_quota_bytes) : "no limit";
 
-  async function submit(event: SubmitEvent<HTMLFormElement>) {
-    event.preventDefault();
-    const data = new FormData(event.currentTarget);
-    const typed = (name: LimitField) => String(data.get(name) ?? "");
-    const { body, problems } = readLimits({ choice, quota: typed("quota"), logs: typed("logs"), artifacts: typed("artifacts"), soft: typed("soft"), hard: typed("hard") }, policy, above, repository);
-    if (!show(problems)) return;
+  async function submit({ quota = "", logs = "", artifacts = "", soft = "", hard = "" }: Record<string, string>): Promise<Problems | void> {
+    const { body, problems } = readLimits({ choice, quota, logs, artifacts, soft, hard }, policy, above, repository);
+    if (Object.keys(problems).length) return problems;
     const result = await send("limits", path, { method: "PUT", body }, `The limits of ${subject} are saved.`);
-    if (!result.ok) show({ form: why(result.error) });
+    if (!result.ok) return { form: why(result.error) };
   }
 
   const own = (
@@ -47,7 +44,7 @@ export function LimitsForm({ path, subject, policy, above, repository = false }:
   );
 
   return (
-    <Form ref={form} label={`Storage limits of ${subject}`} onSubmit={submit} error={problems.form}>
+    <Form {...form} label={`Storage limits of ${subject}`} error={problems.form}>
       <div>
         <Choices
           legend="It may store"

@@ -1,11 +1,11 @@
 "use client";
 import { useRouter } from "next/navigation";
-import { type SubmitEvent, useState } from "react";
+import { useState } from "react";
 import type { Member } from "@/api/administration";
 import { repositoryHref } from "@/lib/places";
 import { Button } from "@/ui/button";
 import { Field } from "@/ui/field";
-import { useProblems } from "@/ui/problems";
+import { type Problems, useForm } from "@/ui/form";
 import { Choices, Form } from "@/ui/form-parts";
 import { useChange, why } from "@/ui/use-change";
 import { memberName } from "./members";
@@ -14,19 +14,18 @@ import { useAccessChange } from "./reason";
 export function CreateRepository({ slug }: { slug: string }) {
   const router = useRouter();
   const { busy, send } = useChange();
-  const { form, problems, show } = useProblems<"name">();
+  const { form, problems } = useForm(submit);
 
-  async function submit(event: SubmitEvent<HTMLFormElement>) {
-    event.preventDefault();
-    const name = String(new FormData(event.currentTarget).get("name")).trim();
-    if (!show(/^[A-Za-z0-9._-]{1,128}$/.test(name) ? {} : { name: name ? "Use up to 128 letters, digits, dots, dashes and underscores." : "Enter a name." })) return;
+  async function submit(values: Record<string, string>): Promise<Problems | void> {
+    const name = (values.name ?? "").trim();
+    if (!/^[A-Za-z0-9._-]{1,128}$/.test(name)) return { name: name ? "Use up to 128 letters, digits, dots, dashes and underscores." : "Enter a name." };
     const result = await send("create", `/api/v1/tenants/${encodeURIComponent(slug)}/repos`, { body: { name } }, `${name} is created.`);
-    if (result.ok) router.push(repositoryHref(slug, name));
-    else show(result.error.status === 409 ? { name: "There is a repository with this name already." } : { form: why(result.error) });
+    if (result.ok) return router.push(repositoryHref(slug, name));
+    return result.error.status === 409 ? { name: "There is a repository with this name already." } : { form: why(result.error) };
   }
 
   return (
-    <Form ref={form} label="Add a repository" onSubmit={submit} error={problems.form}>
+    <Form {...form} label="Add a repository" error={problems.form}>
       <Field label="Name" error={problems.name} className="max-w-sm">
         {(wiring) => <input {...wiring} name="name" autoComplete="off" autoCapitalize="none" spellCheck={false} maxLength={128} className="field" />}
       </Field>
@@ -49,19 +48,18 @@ const ACCESS = {
  */
 export function GiveAccess({ slug, repository, members, complete }: { slug: string; repository: string; members: Member[]; complete: boolean }) {
   const { busy, send } = useAccessChange();
-  const { form, problems, show } = useProblems<"member" | "access">();
+  const { form, problems } = useForm(submit);
   const [chosen, setChosen] = useState("");
   const [secrets, setSecrets] = useState(false);
   const [user, setUser] = useState("");
   const member = members.find((each) => each.user === user);
 
-  async function submit(event: SubmitEvent<HTMLFormElement>) {
-    event.preventDefault();
-    const wrong = {
+  async function submit(): Promise<Problems | void> {
+    const wrong: Problems = {
       ...(member ? null : { member: "Choose somebody." }),
       ...(chosen ? null : { access: "Choose what they may do." }),
     };
-    if (!show(wrong) || !member) return;
+    if (!member || !chosen) return wrong;
     const access = [...ACCESS[chosen as keyof typeof ACCESS].access, ...(secrets && member.kind === "person" ? ["secrets"] : [])];
     const tenant = `/api/v1/tenants/${encodeURIComponent(slug)}`;
     const path =
@@ -69,14 +67,14 @@ export function GiveAccess({ slug, repository, members, complete }: { slug: stri
         ? `${tenant}/service-accounts/${member.user}/repos/${encodeURIComponent(repository)}`
         : `${tenant}/repos/${encodeURIComponent(repository)}/grants/${member.user}`;
     const result = await send("access", path, { method: "PUT", body: { access } }, access.length ? `${memberName(member)} has the new access.` : `${memberName(member)} has no access to ${repository} any more.`);
-    if (!result.ok) return show({ form: why(result.error) });
+    if (!result.ok) return { form: why(result.error) };
     setChosen("");
     setSecrets(false);
     setUser("");
   }
 
   return (
-    <Form ref={form} label={`Access to ${repository}`} onSubmit={submit} error={problems.form}>
+    <Form {...form} label={`Access to ${repository}`} error={problems.form}>
       <Field label="Member" hint={complete ? undefined : "Only the first 1,000 members are listed."} error={problems.member} className="max-w-sm">
         {(wiring) => (
           <select {...wiring} name="member" value={user} onChange={(event) => setUser(event.target.value)} className="field">

@@ -1,12 +1,12 @@
 "use client";
-import { lazy, type SubmitEvent, Suspense, useState } from "react";
+import { lazy, Suspense, useState } from "react";
 import type { HostPolicy, HostView } from "@/api/administration";
 import { count } from "@/lib/format";
 import { Button } from "@/ui/button";
-import { useProblems } from "@/ui/problems";
+import { type Problems, useForm } from "@/ui/form";
 import { Form } from "@/ui/form-parts";
 import { useChange, why } from "@/ui/use-change";
-import { type PolicyField, policyTexts, readPolicy } from "./policy";
+import { policyTexts, readPolicy } from "./policy";
 import { PolicyFields, textsOf } from "./policy-fields";
 
 const Confirm = lazy(() => import("@/ui/confirm"));
@@ -71,18 +71,17 @@ export function DrainAndRemove({ id, name, draining, removing, jobs }: { id: str
 
 export function PolicyForm({ id, name, approved }: { id: string; name: string; approved: HostPolicy }) {
   const { busy, send } = useChange();
-  const { form, problems, show } = useProblems<PolicyField>();
+  const { form, problems } = useForm(submit);
 
-  async function submit(event: SubmitEvent<HTMLFormElement>) {
-    event.preventDefault();
-    const { policy, problems } = readPolicy(textsOf(new FormData(event.currentTarget)), approved);
-    if (!show(problems)) return;
+  async function submit(values: Record<string, string>): Promise<Problems | void> {
+    const { policy, problems } = readPolicy(textsOf(values), approved);
+    if (Object.keys(problems).length) return problems;
     const result = await send<HostView>("policy", `/api/v1/admin/workers/${id}/policy`, { method: "PUT", body: policy }, `The limits of ${name} are saved.`);
-    if (!result.ok) show({ form: why(result.error) });
+    if (!result.ok) return { form: why(result.error) };
   }
 
   return (
-    <Form ref={form} label={`Limits of ${name}`} onSubmit={submit} error={problems.form}>
+    <Form {...form} label={`Limits of ${name}`} error={problems.form}>
       {/* Filled anew when somebody else's change arrives. */}
       <PolicyFields key={JSON.stringify(approved)} texts={policyTexts(approved)} problems={problems} />
       <Button type="submit" look="primary" busy={busy === "policy"}>

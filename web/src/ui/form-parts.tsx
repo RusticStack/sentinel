@@ -1,9 +1,9 @@
-import type { ReactNode, Ref, SubmitEvent } from "react";
+import type { ComponentProps, ReactNode } from "react";
 
 /** A form that shows its own errors, so the browser's bubbles stay out of it. */
-export function Form({ ref, label, onSubmit, error, children }: { ref: Ref<HTMLFormElement>; label: string; onSubmit: (event: SubmitEvent<HTMLFormElement>) => void; /** What no single field can answer for. */ error?: string; children: ReactNode }) {
+export function Form({ label, error, children, ...form }: Omit<ComponentProps<"form">, "className"> & { label: string; /** What no single field can answer for. */ error?: ReactNode }) {
   return (
-    <form ref={ref} aria-label={label} noValidate onSubmit={onSubmit} className="space-y-4">
+    <form {...form} aria-label={label} className="space-y-4">
       {children}
       <p role="alert" className="max-w-prose text-fail empty:hidden">
         {error}
@@ -21,7 +21,7 @@ interface Option {
 }
 
 /** One of a few choices, each with the words it needs. */
-export function Choices({ legend, name, options, chosen, onChoose, error }: { legend: string; name: string; options: Option[]; chosen: string; onChoose?: (value: string) => void; error?: string }) {
+export function Choices({ legend, name, options, chosen, onChoose, error }: { legend: string; name: string; options: Option[]; chosen: string; onChoose?: (value: string) => void; error?: ReactNode }) {
   return (
     <fieldset>
       <legend className="mb-1 text-small font-semibold">{legend}</legend>
@@ -51,7 +51,7 @@ export function Choices({ legend, name, options, chosen, onChoose, error }: { le
 }
 
 /** Any number of choices. */
-export function Checks({ legend, name, options, checked, error, id }: { legend: string; name: string; options: Option[]; checked: string[]; error?: string; /** Unique on the page. */ id: string }) {
+export function Checks({ legend, name, options, checked, error, id }: { legend: string; name: string; options: Option[]; checked: string[]; error?: ReactNode; /** Unique on the page. */ id: string }) {
   return (
     <fieldset aria-describedby={error ? `${id}-error` : undefined}>
       <legend className="mb-1 text-small font-semibold">{legend}</legend>
