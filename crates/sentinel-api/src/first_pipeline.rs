@@ -176,6 +176,7 @@ fn view(state: &State, request: &Request, slug: &str, name: &str) -> Route {
         "error": null,
         "pipelines": [],
         "starters": [],
+        "new_file_url": null,
         // Whether a worker lets this tenant's jobs use the network, which most starters need.
         "network": network,
         "pull_request": place.missing.as_ref().map(|missing| json!({
@@ -186,6 +187,10 @@ fn view(state: &State, request: &Request, slug: &str, name: &str) -> Route {
     let Some(found) = found else {
         return ok(answer);
     };
+    if github && let Some(branch) = &found.branch {
+        answer["new_file_url"] =
+            json!(new_file_url(&binding.metadata.binding.remote, branch, path));
+    }
     answer["branch"] = json!(found.branch);
     answer["commit"] = json!(found.commit);
     match found.file {
@@ -220,6 +225,17 @@ fn view(state: &State, request: &Request, slug: &str, name: &str) -> Route {
         }
     }
     ok(answer)
+}
+
+/// GitHub's own page for a new file at that path, where a person commits with their own rights. A `value` parameter fills it.
+fn new_file_url(remote: &str, branch: &str, path: &str) -> Option<String> {
+    let mut url = url::Url::parse(remote.strip_suffix(".git").unwrap_or(remote)).ok()?;
+    url.path_segments_mut()
+        .ok()?
+        .push("new")
+        .extend(branch.split('/'));
+    url.query_pairs_mut().append_pair("filename", path);
+    Some(url.into())
 }
 
 /// The pipelines of a file, or its error with the line it is on.

@@ -484,6 +484,10 @@ fn a_repository_goes_from_the_list_to_a_run_through_the_interface() {
         body["pull_request"],
         json!({"allowed": true, "missing": []})
     );
+    assert_eq!(
+        body["new_file_url"],
+        "https://github.com/account/widget/new/main?filename=.sentinel.yml"
+    );
     let text = body["starters"][0]["text"].as_str().unwrap().to_owned();
 
     // The pull request, once the person proved who they are; a second one updates it.
