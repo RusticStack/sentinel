@@ -584,6 +584,9 @@ pub(crate) fn route(
         ("POST", ["api", "v1", "tenants", slug, "repos", name, "runs"]) => {
             dispatch_run(state, request, slug, name)
         }
+        ("GET", ["api", "v1", "tenants", slug, "repos", name, "workflows"]) => {
+            crate::workflows::inventory(state, request, slug, name, query)
+        }
         (
             "POST",
             [
@@ -593,12 +596,12 @@ pub(crate) fn route(
                 slug,
                 "repos",
                 name,
-                "migration",
+                "workflows",
                 "preview",
             ],
-        ) => crate::migration::preview(state, request, slug, name),
+        ) => crate::workflows::preview(state, request, slug, name),
         (
-            "GET",
+            "POST",
             [
                 "api",
                 "v1",
@@ -606,62 +609,10 @@ pub(crate) fn route(
                 slug,
                 "repos",
                 name,
-                "migration",
                 "workflows",
-            ],
-        ) => crate::migration::workflows(state, request, slug, name, query),
-        (
-            "POST",
-            [
-                "api",
-                "v1",
-                "tenants",
-                slug,
-                "repos",
-                name,
-                "migration",
-                "parity",
-            ],
-        ) => crate::migration::parity_report(state, request, slug, name),
-        (
-            "POST",
-            [
-                "api",
-                "v1",
-                "tenants",
-                slug,
-                "repos",
-                name,
-                "migration",
                 "pull-request",
             ],
-        ) => crate::migration::pull_request(state, request, slug, name),
-        (
-            "POST",
-            [
-                "api",
-                "v1",
-                "tenants",
-                slug,
-                "repos",
-                name,
-                "migration",
-                "switch",
-            ],
-        ) => crate::migration::switch(state, request, slug, name),
-        (
-            "POST",
-            [
-                "api",
-                "v1",
-                "tenants",
-                slug,
-                "repos",
-                name,
-                "migration",
-                "rollback",
-            ],
-        ) => crate::rollback::rollback(state, request, slug, name),
+        ) => crate::workflows::pull_request(state, request, slug, name),
         ("GET", ["api", "v1", "runs", run, "wait"]) => run_wait(state, request, run, query),
         ("GET", ["api", "v1", "runs", run, "pipeline"]) => {
             let who = identify(state, request, false)?;

@@ -106,6 +106,7 @@ else
 fi
 set +e
 # Through a file: a container the command leaves behind would hold a pipe, and this connection, open.
+: >"$root/log"
 bash -lc 'PATH=$HOME/.cargo/bin:$HOME/.local/bin:$PATH; eval "$1"' command "$command" </dev/null >"$root/log" 2>&1 9<&- &
 tail -n +1 -f --pid=$! "$root/log" 9<&-
 wait $!

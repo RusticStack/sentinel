@@ -1,11 +1,9 @@
-//! Guided migration's writes: the three permissions the one App needs beyond its base set to
-//! change a repository's workflows. Contents write commits to the `sentinel/migrate` branch,
-//! pull requests write opens and updates the pull request, and workflows write is GitHub's
-//! separate grant for a commit that touches `.github/workflows/`. They are the same three in an
-//! organization's and a personal namespace's installation, which is what lets a person migrate
-//! their own repositories ([plan 16.5](../../../plan.md#165-guided-github-actions-migration)).
+//! The three permissions the one App needs beyond its base set to open the runner label pull request:
+//! contents write commits to a branch, pull requests write opens and updates the pull request, and
+//! workflows write is GitHub's separate grant for a commit that touches `.github/workflows/`. They
+//! are the same three in an organization's and a personal namespace's installation.
 
-/// What a migration writes with, as a bitset so an installation snapshot carries it in one
+/// Which of them an installation grants, as a bitset so an installation snapshot carries it in one
 /// column and a write path reads it in one statement.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MigrationPermissions(u8);

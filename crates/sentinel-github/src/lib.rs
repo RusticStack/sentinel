@@ -1,19 +1,16 @@
 //! A login token is never an installation token: it is never persisted or handed to a workload.
 //! Only the immutable numeric account id is durable; logins, names and emails are renameable and reused.
 
-pub mod actions;
 pub mod app;
 pub mod checks;
 #[cfg(feature = "fake")]
 pub mod fake;
 pub mod http;
 pub mod manifest;
-pub mod migration;
 pub mod oauth;
-pub mod protection;
-pub mod rollback;
 pub mod runner;
 pub mod webhook;
+pub mod workflows;
 
 use std::fmt;
 
@@ -36,8 +33,8 @@ pub enum Error {
         retry_after_ms: Option<i64>,
     },
     Response(&'static str),
-    /// GitHub answered a write with the refusal a person's setting, not a retry, decides: branch
-    /// protection declining the update. Nothing is forced and nothing is retried.
+    /// GitHub declined a write, or the write would undo someone's work: a person settles it, not a
+    /// retry. The text names what was refused.
     Refused(&'static str),
 }
 

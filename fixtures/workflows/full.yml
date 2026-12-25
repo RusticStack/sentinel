@@ -1,5 +1,4 @@
-# One workflow using every key the analyzer records, at both levels, so the inventory and
-# both tables are read whole.
+# One workflow using the documented keys at both levels.
 name: full
 on:
   push:

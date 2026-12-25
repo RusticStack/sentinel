@@ -10,16 +10,15 @@ mod http;
 mod login_guard;
 mod mcp;
 mod metrics;
-mod migration;
 mod notices;
 mod oauth;
 mod outcomes;
 mod preview;
 mod refresh;
-mod rollback;
 mod routes;
 mod secret_routes;
 mod worker_bootstrap;
+mod workflows;
 
 use std::{
     net::SocketAddr,

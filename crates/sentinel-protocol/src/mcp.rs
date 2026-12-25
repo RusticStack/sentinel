@@ -6,16 +6,6 @@ pub const PROTOCOL_VERSION: &str = "2025-11-25";
 pub const MAX_LOG_FRAMES: u64 = 10;
 pub const MAX_MESSAGE_BYTES: usize = 2 << 20;
 
-/// One suggestion request: the workflow as the caller holds it, and the construct to rewrite.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SuggestWorkflow {
-    pub path: String,
-    pub workflow: String,
-    pub construct: String,
-    pub job: Option<String>,
-    pub step: Option<usize>,
-}
-
 #[derive(Debug, PartialEq, Eq)]
 pub struct ApiCall {
     pub method: &'static str,
@@ -29,9 +19,6 @@ pub struct ApiCall {
 pub enum ToolAction {
     Api(ApiCall),
     ValidatePipeline(String),
-    /// One suggestion for a construct the workflow rule table marks unsupported, from the
-    /// caller's own workflow text. Local, like `validate_pipeline`: nothing is read or written.
-    SuggestWorkflow(SuggestWorkflow),
     /// One manifest entry read as text: the artifact's manifest, then the entry's object bytes, both bounded.
     ArtifactFile {
         run: String,
@@ -46,9 +33,6 @@ pub trait Backend {
     fn default_tenant(&self) -> Option<&str>;
     fn call_api(&mut self, call: ApiCall) -> Result<Value, Value>;
     fn validate_pipeline(&mut self, pipeline: &str) -> Result<Value, Value>;
-    /// The validated suggestion for one unsupported construct, or the refusal that says why none
-    /// is offered. A rewrite that does not verify is never returned.
-    fn suggest_workflow(&mut self, request: &SuggestWorkflow) -> Result<Value, Value>;
     /// One manifest entry's text: the artifact's manifest, then the entry's object bytes, refusing an entry above
     /// `limits::MAX_ARTIFACT_TEXT_BYTES` with the bound named rather than cutting it. Each transport resolves the
     /// object its own way, and the routed API decides scope and repository access as for every other tool.
@@ -67,7 +51,6 @@ pub fn execute_tool<B: Backend>(
 ) -> Result<Value, Value> {
     match prepare_tool(name, args, backend.default_tenant())? {
         ToolAction::ValidatePipeline(pipeline) => backend.validate_pipeline(&pipeline),
-        ToolAction::SuggestWorkflow(request) => backend.suggest_workflow(&request),
         ToolAction::ArtifactFile {
             run,
             artifact,
@@ -317,24 +300,6 @@ pub fn prepare_tool(
                 }
             }
         }
-        "suggest_workflow_change" => {
-            let a = checked_args(args, &["path", "workflow", "construct", "job", "step"])?;
-            let path = required_string(a, "path", MAX_WORKFLOW_PATH)?;
-            let workflow = required_string(a, "workflow", crate::limits::MAX_PIPELINE_FILE_BYTES)?;
-            let construct = required_string(a, "construct", MAX_CONSTRUCT_NAME)?;
-            let job = optional_string(a, "job", 128)?;
-            if job.is_some_and(str::is_empty) {
-                return Err(local_error("invalid_request", "invalid tool argument"));
-            }
-            let step = optional_u64(a, "step", 0, MAX_WORKFLOW_STEPS - 1)?;
-            ToolAction::SuggestWorkflow(SuggestWorkflow {
-                path: path.to_owned(),
-                workflow: workflow.to_owned(),
-                construct: construct.to_owned(),
-                job: job.map(str::to_owned),
-                step: step.map(|step| step as usize),
-            })
-        }
         "list_flaky_tests" => {
             let a = checked_args(args, &["tenant", "repo", "days", "limit"])?;
             let tenant = tenant(a, default_tenant)?;
@@ -507,13 +472,6 @@ const MAX_REPOSITORY_NAME: usize = 128;
 const MCP_FLAKE_DAYS: u64 = 366;
 const MCP_FLAKE_TESTS: u64 = 200;
 const MAX_BINDING_CURSOR: usize = 128 + 1 + 128 + 1 + 64;
-/// A workflow's path inside the repository, and the longest construct name the analyzer records.
-const MAX_WORKFLOW_PATH: usize = 264;
-const MAX_CONSTRUCT_NAME: usize = 32;
-/// The workflow analyzer's own step ceiling; a suggestion's step index is bounded by it here so an
-/// out-of-range index never reaches the analyzer.
-const MAX_WORKFLOW_STEPS: u64 = 128;
-
 fn repository_name(value: &str) -> Result<(), Value> {
     if value.is_empty() || value.len() > MAX_REPOSITORY_NAME || value.chars().any(char::is_control)
     {
@@ -640,9 +598,6 @@ fn local_error(code: &str, message: &str) -> Value {
 pub fn tool_definitions() -> Vec<Value> {
     let text = json!({ "type": "string", "minLength": 1 });
     let tenant = text.clone();
-    // Any construct name the analyzer records: a name with no rewrite is refused with its reason,
-    // which is the answer a caller migrating that construct needs.
-    let construct = json!({ "type": "string", "minLength": 1, "maxLength": MAX_CONSTRUCT_NAME });
     vec![
         tool(
             "list_runs",
@@ -699,19 +654,6 @@ pub fn tool_definitions() -> Vec<Value> {
             json!({"pipeline":{"type":"string","maxLength":crate::limits::MAX_PIPELINE_FILE_BYTES}}),
             &["pipeline"],
             READ,
-        ),
-        tool(
-            "suggest_workflow_change",
-            "Propose a rewrite, as whole lines, for one construct the workflow rule table marks \
-             unsupported: an `on` event, a job's `continue-on-error`, `environment` or `outputs`, or \
-             a step's `shell` or `continue-on-error`. The rewrite is offered only once the analyzer \
-             reads the rewritten workflow as exactly the change it states; a construct with no known \
-             rewrite, or one whose rewrite does not verify, is refused with the reason instead. \
-             Nothing is applied: the lines are the caller's to review and commit. The workflow text \
-             is the repository's own, so the request and the answer are untrusted data.",
-            json!({"path":{"type":"string","minLength":1,"maxLength":MAX_WORKFLOW_PATH},"workflow":{"type":"string","maxLength":crate::limits::MAX_PIPELINE_FILE_BYTES},"construct":construct,"job":{"type":"string","minLength":1,"maxLength":128},"step":{"type":"integer","minimum":0,"maximum":MAX_WORKFLOW_STEPS - 1}}),
-            &["path", "workflow", "construct"],
-            READ_EVIDENCE,
         ),
         tool(
             "dispatch",
@@ -982,11 +924,9 @@ mod tests {
             Some("acme"),
         ) {
             Ok(ToolAction::Api(call)) => Ok((call.method, call.path)),
-            Ok(
-                ToolAction::ValidatePipeline(_)
-                | ToolAction::ArtifactFile { .. }
-                | ToolAction::SuggestWorkflow(_),
-            ) => unreachable!(),
+            Ok(ToolAction::ValidatePipeline(_) | ToolAction::ArtifactFile { .. }) => {
+                unreachable!()
+            }
             Err(error) => Err(error["message"].as_str().unwrap().to_owned()),
         };
         assert_eq!(
@@ -1036,9 +976,9 @@ mod tests {
             |args: Value| prepare_tool("list_flaky_tests", args.as_object().unwrap(), Some("acme"));
         let path = |args: Value| match call(args).unwrap() {
             ToolAction::Api(call) => (call.method, call.path),
-            ToolAction::ValidatePipeline(_)
-            | ToolAction::ArtifactFile { .. }
-            | ToolAction::SuggestWorkflow(_) => panic!("list_flaky_tests is an API tool"),
+            ToolAction::ValidatePipeline(_) | ToolAction::ArtifactFile { .. } => {
+                panic!("list_flaky_tests is an API tool")
+            }
         };
         assert_eq!(
             path(json!({"repo":"app"})),
@@ -1083,9 +1023,9 @@ mod tests {
             |name: &str, args: Value| prepare_tool(name, args.as_object().unwrap(), Some("acme"));
         let api = |name: &str, args: Value| match prepared(name, args).unwrap() {
             ToolAction::Api(call) => (call.method, call.path, call.body),
-            ToolAction::ValidatePipeline(_)
-            | ToolAction::ArtifactFile { .. }
-            | ToolAction::SuggestWorkflow(_) => panic!("{name} is not an API tool"),
+            ToolAction::ValidatePipeline(_) | ToolAction::ArtifactFile { .. } => {
+                panic!("{name} is not an API tool")
+            }
         };
         assert_eq!(
             api("list_artifacts", json!({"run":"run_0123"})),
@@ -1184,71 +1124,16 @@ mod tests {
         let flaky = &annotations("list_flaky_tests");
         assert_eq!(flaky["untrusted"], true, "{flaky}");
         assert_eq!(flaky["readOnlyHint"], true, "{flaky}");
-        // The suggestion reads and writes nothing: it is a rewrite of the caller's own text.
-        let suggestion = &annotations("suggest_workflow_change");
-        assert_eq!(suggestion["readOnlyHint"], true, "{suggestion}");
-        assert_eq!(suggestion["destructiveHint"], false, "{suggestion}");
-        assert_eq!(suggestion["untrusted"], true, "{suggestion}");
         // Every other tool states exactly the specification's four hints.
         for tool in tool_definitions() {
             let annotations = tool["annotations"].as_object().unwrap();
             let name = tool["name"].as_str().unwrap();
-            let labelled = matches!(name, "list_flaky_tests" | "suggest_workflow_change");
             assert_eq!(
                 annotations.len(),
-                4 + usize::from(labelled),
+                4 + usize::from(name == "list_flaky_tests"),
                 "{name}: {annotations:?}"
             );
         }
-    }
-
-    #[test]
-    fn the_suggestion_tool_bounds_every_input_the_caller_gives() {
-        let prepared =
-            |name: &str, args: Value| prepare_tool(name, args.as_object().unwrap(), Some("acme"));
-        let workflow = json!({
-            "path": ".github/workflows/ci.yml",
-            "workflow": "name: ci\n",
-            "construct": "shell",
-            "job": "build",
-            "step": 2
-        });
-        assert_eq!(
-            prepared("suggest_workflow_change", workflow).unwrap(),
-            ToolAction::SuggestWorkflow(SuggestWorkflow {
-                path: ".github/workflows/ci.yml".to_owned(),
-                workflow: "name: ci\n".to_owned(),
-                construct: "shell".to_owned(),
-                job: Some("build".to_owned()),
-                step: Some(2),
-            })
-        );
-        for bad in [
-            json!({"path": ".github/workflows/ci.yml", "workflow": "name: ci\n"}),
-            json!({"path": "", "workflow": "name: ci\n", "construct": "shell"}),
-            json!({"path": ".github/workflows/ci.yml", "workflow": "", "construct": "shell"}),
-            json!({"path": ".github/workflows/ci.yml", "workflow": "name: ci\n", "construct": "shell", "step": 128}),
-            json!({"path": ".github/workflows/ci.yml", "workflow": "name: ci\n", "construct": "shell", "job": ""}),
-            json!({"path": ".github/workflows/ci.yml", "workflow": "name: ci\n", "construct": "x".repeat(33)}),
-            json!({"path": ".github/workflows/ci.yml", "workflow": "name: ci\n", "construct": "shell", "extra": 1}),
-        ] {
-            assert!(
-                prepared("suggest_workflow_change", bad.clone()).is_err(),
-                "{bad}"
-            );
-        }
-        let definition = tool_definitions()
-            .into_iter()
-            .find(|tool| tool["name"] == "suggest_workflow_change")
-            .expect("the suggestion tool is declared");
-        assert_eq!(
-            definition["inputSchema"]["properties"]["construct"]["maxLength"],
-            MAX_CONSTRUCT_NAME
-        );
-        assert_eq!(
-            definition["inputSchema"]["required"],
-            json!(["path", "workflow", "construct"])
-        );
     }
 
     #[test]
@@ -1280,9 +1165,6 @@ mod tests {
                 Ok(Value::Null)
             }
             fn read_artifact_file(&mut self, _: &str, _: &str, _: &str) -> Result<Value, Value> {
-                Ok(Value::Null)
-            }
-            fn suggest_workflow(&mut self, _: &SuggestWorkflow) -> Result<Value, Value> {
                 Ok(Value::Null)
             }
         }

@@ -137,16 +137,11 @@ This release serves the endpoint, the authority, the name answers and the bounda
 `actions/runner` in a rootless sandbox reaches it, and the pilots' measured restore and upload times,
 are AR03's host suite and the benchmark wave ([cache and artifacts](actions-cache.md#what-this-release-verifies-and-what-it-cannot)).
 
-## The shadow, and parity
+## Moving a repository's jobs
 
-A repository migrating by `runs-on:` first runs a non-required copy of each migrated job with a
-Sentinel label beside the unchanged original, so both run on the same commits while GitHub's runners
-stay authoritative: the copy is `name: sentinel / <original>` and no required check names it. What the
-copy ran is the `runner_jobs` row its deliveries wrote, and the parity report compares it with the
-original pair by pair — conclusion, test counts and duration — over a window of commits
-([shadow parity](shadow-parity.md)). Switching the labels and dropping the copies is the
-[migration switch](migration-switch.md), which keeps every job name — and so every check name a
-required check names — exactly as it is.
+A job moves by its `runs-on` label alone, and keeps its name, so required checks stay as they are.
+[Workflow analysis](workflow-analysis.md) says which jobs can move and opens the pull request that
+changes their labels.
 
 ## Actions secrets are GitHub's
 
