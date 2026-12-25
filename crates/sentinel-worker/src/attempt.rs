@@ -930,7 +930,6 @@ fn prepare(
         let pulled = job.images.pull_for_tenant(
             &image,
             tenant,
-            job.context.trust,
             credential,
             &authfile,
             &job.store,
@@ -2418,7 +2417,7 @@ mod tests {
                 outputs: Vec::new(),
                 reuse_fresh: false,
             },
-            images: Images::with_download(|_, _, _, _, _, _| Ok(false)),
+            images: Images::with_download(|_, _, _, _, _| Ok(false)),
             caches: Vec::new(),
             reuse_seal: None,
             reuse_fresh: false,

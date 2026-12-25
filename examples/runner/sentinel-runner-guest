@@ -53,18 +53,6 @@ case $config in
 *"$newline"*) refuse "the configuration is more than one line" ;;
 esac
 
-# The cache and artifact names resolve to the worker's endpoint, the one host address the guest's
-# egress policy admits; the anchor that signs them is trusted by the runner's Node and by the system.
-if [ -n "${SENTINEL_ACTIONS_ADDRESS:-}" ]; then
-	for host in ${SENTINEL_ACTIONS_HOSTS:-}; do
-		printf '%s %s\n' "$SENTINEL_ACTIONS_ADDRESS" "$host" >>/etc/hosts
-	done
-	if [ -n "${NODE_EXTRA_CA_CERTS:-}" ] && [ -f "$NODE_EXTRA_CA_CERTS" ]; then
-		cp "$NODE_EXTRA_CA_CERTS" /usr/local/share/ca-certificates/sentinel-actions.crt
-		update-ca-certificates >/dev/null
-	fi
-fi
-
 # The guest's Docker daemon: the VM is the boundary, so it runs rootful inside it and goes with it.
 dockerd --host=unix:///var/run/docker.sock >/var/log/dockerd.log 2>&1 &
 waited=0
@@ -82,5 +70,4 @@ config=
 unset config
 exec setpriv --reuid=runner --regid=runner --init-groups --reset-env -- \
 	env HOME=/home/runner PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
-	${NODE_EXTRA_CA_CERTS:+NODE_EXTRA_CA_CERTS=$NODE_EXTRA_CA_CERTS} \
 	"$LISTENER" "$@"

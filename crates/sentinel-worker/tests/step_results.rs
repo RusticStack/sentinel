@@ -366,7 +366,7 @@ fn a_step_of_an_image_with_its_own_user_writes_its_outputs() {
 "#,
         ),
         &digest,
-        Some(Images::with_download(|_, _, _, _, _, _| Ok(true))),
+        Some(Images::with_download(|_, _, _, _, _| Ok(true))),
     );
     assert_eq!(ran.verdict, Verdict::Passed, "{:?}", ran.summary);
 }

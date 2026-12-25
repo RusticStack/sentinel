@@ -146,8 +146,7 @@ Runner mode needs two permissions the base App does not ([plan 16.10](../plan.md
 | Register a just-in-time runner | `organization_self_hosted_runners` write | `administration` write |
 
 They live in the one App's manifest, and the controller **verifies** them per installation, only
-for a tenant that turned runner mode on. Nothing here reads a secret: the delivery names the job and
-its pull requests, the registration call issues the runner's own configuration, and Sentinel never
+for a tenant that turned runner mode on. Nothing here reads a secret: the delivery names the job, the registration call issues the runner's own configuration, and Sentinel never
 asks for an Actions secret ([runner mode](runner-mode.md#actions-secrets-are-githubs)). Enabling is refused while any of the tenant's live
 installations lacks one — every installation it administers, whether or not a repository is bound
 through it yet — and the answer names exactly what is missing:
@@ -159,9 +158,7 @@ through it yet — and the answer names exactly what is missing:
 ```
 
 `GET /tenants/{slug}/runner-mode` states the same thing before anyone tries: the classes this
-deployment serves ([configuration](configuration.md#runner-classes)), the names still missing, and —
-once the switch is on — whether the tenant serves jobs of fork pull requests
-([runner mode](runner-mode.md#fork-pull-requests)).
+deployment serves ([configuration](configuration.md#runner-classes)) and the names still missing.
 Granting a permission is a change on GitHub's side (the App's settings, then the installation's
 approval); the next installation snapshot the controller reads records it, and the switch is
 accepted. **Withdrawing** one is the same path in reverse and needs no restart: the snapshot drops
@@ -184,16 +181,16 @@ What those permissions are used for, once runner mode is on
 | Call | Credential | What it does |
 |---|---|---|
 | `POST /orgs/{org}/actions/runners/generate-jitconfig` | installation token, `organization_self_hosted_runners: write` | registers one ephemeral runner in the deployment's runner group (`runner_group_id`) with the class label, and returns the runner object and `encoded_jit_config` |
-| `POST /repos/{owner}/{repo}/actions/runners/generate-jitconfig` | installation token, `administration: write` | the same for a personal namespace, which has no organization, without a runner group |
-| `DELETE /orgs/{org}/actions/runners/{id}`, `DELETE /repos/{owner}/{repo}/actions/runners/{id}` | the same as above | removes a registration a runner left behind; a `404` is the state we wanted, because an ephemeral runner de-registers itself after its job |
-| `GET /repos/{owner}/{repo}/actions/runs?status=queued`, `GET .../runs/{id}/jobs?filter=queued` | the same as above | the reconciliation pass's reading of GitHub's own queue |
+| `POST /repos/{owner}/{repo}/actions/runners/generate-jitconfig` | installation token, `administration: write` | the same for a personal namespace, which has no organization |
+| `GET` and `DELETE .../actions/runners/{id}`, `GET .../actions/runners?name=` | the same as above | asks whether a runner has a job, removes a registration whose lease is over, and finds one whose answer was lost |
+| `GET /orgs/{org}/actions/runner-groups/{id}` | the same as above | refuses a group that admits public repositories |
+| `GET /repositories/{id}`, `GET /installation/repositories` | installation token | whether a repository is private, before each registration and when runner mode is turned on |
+| `GET /repos/{owner}/{repo}/actions/runs?status=queued` and `=in_progress`, `GET .../runs/{id}/jobs`, `GET .../jobs/{id}` | installation token, `actions: read` | the comparison that repairs missed deliveries |
 
 The owner and repository of a personal namespace come from the binding's remote
 (`https://github.com/owner/repository.git`); a remote on another host is not one this build can
-register a runner for, and the lease is released rather than registered somewhere else. The
-configuration is never stored in plaintext and never logged: it is sealed at rest under the
-controller's master key with a context that binds the tenant, the repository and the lease, and
-delivered once over worker protocol 13 ([worker link](worker-link.md#protocol-13-runner-leases)).
+register a runner for. The configuration is never stored or logged; it goes from GitHub's answer to the worker's frame
+([runner mode](runner-mode.md#the-configuration-is-a-credential)).
 
 ## The runner label pull request
 

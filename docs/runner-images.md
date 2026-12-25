@@ -76,7 +76,7 @@ last, a step or action that installs the real tool takes its place without anyth
 Two of those are structural rather than a matter of size. `sudo` is absent because the runner is not
 root and a rootless sandbox has no root to give. `docker` and `podman` are absent because a rootless
 Podman sandbox cannot nest a container engine: `container:`, `services:` and Docker actions need the
-microVM sandbox, which is backlog item AR04.
+microVM sandbox ([runner mode](runner-mode.md#a-runner-in-a-microvm)).
 
 A list that names a command the image does carry fails the build, so the lists cannot drift into
 refusing a tool that is there.
@@ -122,7 +122,7 @@ moves its checksum and its row above. A new digest reaches a job only when an op
 
 ## Windows Server 2025
 
-A Windows job runs in a guest, not a container ([backlog](backlog.md) AR04), so the Windows image is a
+A Windows job runs in a guest, not a container ([runner mode](runner-mode.md#not-proven-yet)), so the Windows image is a
 guest disk and what this repository carries is what provisions it:
 [`examples/runner/windows/provision.ps1`](../examples/runner/windows/provision.ps1) reads the `windows`
 rows of the same manifest, checks each download against its checksum, and lays the runner under `-Root`

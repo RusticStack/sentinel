@@ -259,45 +259,74 @@ fn runner_mode(state: &State, request: &mut Request, slug: &str) -> Route {
     crate::auth::require_scope(&who, Scopes::RUNS_READ)?;
     let slug = slug.to_owned();
     let principal = who.principal;
-    let (enabled, fork_prs, missing) = state
+    let (enabled, missing) = state
         .store
         .read(move |c| {
             let tenant = authz::member_tenant_by_slug(c, principal, &slug)?;
             Ok((
                 stored_runner::mode(c, tenant)?,
-                stored_runner::fork_prs(c, tenant)?,
                 stored_runner::missing(c, tenant)?,
             ))
         })
         .map_err(store_error)?;
     ok(json!({
         "enabled": enabled,
-        // Whether a job of a fork pull request is served at all; a runner for it is only leased on
-        // a pool marked as the hostile-fork pool (`admin pool fork`).
-        "fork_prs": fork_prs,
         "classes": state.runner_classes.iter().map(ToString::to_string).collect::<Vec<_>>(),
         "missing": missing,
     }))
 }
 
-/// Turning the switch on is refused while the App's installations do not hold what runner
-/// mode needs, naming exactly what is missing; turning it off never is.
+/// Turning the switch on is refused while the App's installations do not hold what runner mode needs, naming
+/// exactly what is missing, and when GitHub calls none of the tenant's repositories private. The ones it does not
+/// are named in the answer: their jobs are refused. Turning it off never is.
 fn set_runner_mode(state: &State, request: &mut Request, slug: &str) -> Route {
     let who = identify(state, request, true)?;
     crate::auth::require_scope(&who, Scopes::TENANT_ADMIN)?;
     let body: SwitchBody = parse(&body_limit(request, MAX_BODY_BYTES)?)?;
+    let enabled = body.enabled;
     let authority = who.authority();
-    let slug = slug.to_owned();
+    let (tenant, judged) = state
+        .store
+        .read(|c| {
+            let tenant = authz::member_tenant_by_slug(c, who.principal, slug)?;
+            sentinel_store::auth::require_tenant_admin(c, who.principal, tenant)?;
+            Ok((tenant, stored_runner::judge(c, tenant, enabled)?))
+        })
+        .map_err(store_error)?;
+    let mut refused = Vec::new();
+    if enabled && judged.is_none() {
+        let runtime = &state.github_app;
+        let app = runtime.setup.current.get().ok_or_else(|| {
+            err(ErrorCode::Conflict, "no GitHub App is configured")
+                .with_detail("reason", "not_configured")
+        })?;
+        let _slot = runtime.calls.take().ok_or_else(busy)?;
+        let seen =
+            sentinel_intake::runner::visibility(&state.store, app, tenant).map_err(
+                |e| match e {
+                    sentinel_intake::runner::Error::Store(e) => store_error(e),
+                    sentinel_intake::runner::Error::Github(_) => {
+                        upstream("GitHub did not say which repositories are private; try again")
+                    }
+                },
+            )?;
+        if seen.private.is_empty() {
+            return Err(err(
+                ErrorCode::Conflict,
+                "runner mode serves private repositories only, and GitHub calls none of the tenant's private",
+            )
+            .with_detail("reason", "no_private_repository")
+            .with_detail("refused", seen.refused));
+        }
+        refused = seen.refused;
+    }
     let switch = state
         .store
         .writer()
-        .write(move |tx| {
-            let tenant = authz::member_tenant_by_slug(tx, who.principal, &slug)?;
-            stored_runner::set_mode(tx, authority, tenant, body.enabled)
-        })
+        .write(move |tx| stored_runner::set_mode(tx, authority, tenant, enabled))
         .map_err(store_error)?;
     match switch {
-        Switch::Set | Switch::Unchanged => ok(json!({ "enabled": body.enabled })),
+        Switch::Set | Switch::Unchanged => ok(json!({ "enabled": enabled, "refused": refused })),
         Switch::Missing(missing) => Err(err(
             ErrorCode::Conflict,
             "the GitHub App's installations do not grant what runner mode needs",
@@ -308,11 +337,6 @@ fn set_runner_mode(state: &State, request: &mut Request, slug: &str) -> Route {
             "the tenant has no GitHub App installation to register a runner through",
         )
         .with_detail("reason", "not_configured")),
-        Switch::NoRunnerMode => Err(err(
-            ErrorCode::Conflict,
-            "fork pull requests need runner mode on",
-        )
-        .with_detail("reason", "runner_mode_off")),
     }
 }
 

@@ -1542,8 +1542,7 @@ fn reseal(data: &DataDir, retire: bool, backup: Option<&std::path::Path>) -> Res
         .map_err(|error| fail(format!("cannot check sealed values: {error}")))?;
     if stale != 0 {
         return Err(fail(format!(
-            "{stale} sealed values still need an older key; nothing was retired. The configuration of a runner that is \
-             starting cannot be resealed: run the controller until it is handed over or lapses, then try again"
+            "{stale} sealed values still need an older key; nothing was retired"
         )));
     }
     let retired = sentinel_auth::sealed::Key::retire(&path, backup)
@@ -1561,7 +1560,7 @@ fn reseal(data: &DataDir, retire: bool, backup: Option<&std::path::Path>) -> Res
     Ok(())
 }
 
-fn master_key(data: &DataDir) -> Result<sentinel_auth::sealed::Key, Error> {
+pub(crate) fn master_key(data: &DataDir) -> Result<sentinel_auth::sealed::Key, Error> {
     let path = data.data_dir.join(MASTER_KEY_FILE);
     sentinel_auth::sealed::Key::load(&path).map_err(|_| {
         fail(format!(
@@ -1895,31 +1894,6 @@ fn pool(args: &PoolArgs, now: UnixMillis) -> Result<(), Error> {
                 if grant { "granted" } else { "revoked" }
             );
         }
-        PoolCommand::Fork {
-            data,
-            pool,
-            enabled,
-        } => {
-            let store = open(data, true)?;
-            let owned = pool.clone();
-            let pool = store
-                .read(move |conn| lookup::pool_by_name(conn, &owned))
-                .map_err(|_| fail("no pool with that name"))?;
-            let fork = *enabled;
-            let changed = store
-                .writer()
-                .write(move |tx| tenancy::set_pool_fork(tx, Authority::HostLocal, pool, fork))
-                .map_err(|error| fail(format!("cannot change the pool: {error}")))?;
-            eprintln!(
-                "{} {pool}: {}",
-                if changed { "marked" } else { "already marked" },
-                if fork {
-                    "fork pull requests only"
-                } else {
-                    "trusted jobs"
-                }
-            );
-        }
         PoolCommand::List { data, tenant } => {
             let store = open(data, true)?;
             let (tenant, _) = resolve_target(&store, Some(tenant), None)?;
@@ -1929,15 +1903,14 @@ fn pool(args: &PoolArgs, now: UnixMillis) -> Result<(), Error> {
                 .map_err(|error| fail(format!("cannot list pools: {error}")))?;
             for record in pools {
                 sentinel::outln!(
-                    "{} {} {}{}{}",
+                    "{} {} {}{}",
                     record.id,
                     record.name,
                     match record.kind {
                         PoolKind::Dedicated(_) => "dedicated",
                         PoolKind::Shared => "shared",
                     },
-                    if record.active { "" } else { " inactive" },
-                    if record.fork { " fork" } else { "" }
+                    if record.active { "" } else { " inactive" }
                 );
             }
         }

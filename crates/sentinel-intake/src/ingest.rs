@@ -209,6 +209,13 @@ fn control(
             installation,
             repository,
         },
+        C::Publicized {
+            installation,
+            repository,
+        } => E::Publicized {
+            installation,
+            repository,
+        },
         C::Members {
             installation,
             user,
@@ -399,7 +406,7 @@ fn accept_runner(
     let action = job.action.clone();
     let runner_name = job.runner.clone();
     let conclusion = job.conclusion.clone();
-    let fork_pr = job.fork_pr;
+    let private = job.private;
     let (job_id, run_id) = (job.job, job.run);
     let accepted = store.writer().write(move |tx| {
         runner::accept(
@@ -415,7 +422,7 @@ fn accept_runner(
                 labels: &labels,
                 runner: runner_name.as_deref(),
                 conclusion: conclusion.as_deref(),
-                fork_pr,
+                private,
             },
             now,
         )

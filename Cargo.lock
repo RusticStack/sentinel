@@ -1185,7 +1185,6 @@ dependencies = [
  "sentinel-mail",
  "sentinel-pipeline",
  "sentinel-protocol",
- "sentinel-registry",
  "sentinel-store",
  "sentinel-worker",
  "serde",
@@ -1198,23 +1197,6 @@ dependencies = [
  "ureq",
  "uuid",
  "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "sentinel-actions"
-version = "0.1.0-dev"
-dependencies = [
- "blake3",
- "postcard",
- "rcgen",
- "rustls",
- "rustls-pki-types",
- "sentinel-cache",
- "sentinel-core",
- "sentinel-protocol",
- "serde",
- "serde_json",
- "tempfile",
 ]
 
 [[package]]
@@ -1451,17 +1433,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "sentinel-registry"
-version = "0.1.0-dev"
-dependencies = [
- "blake3",
- "ring",
- "sentinel-protocol",
- "tempfile",
- "ureq",
-]
-
-[[package]]
 name = "sentinel-store"
 version = "0.1.0-dev"
 dependencies = [
@@ -1489,7 +1460,6 @@ dependencies = [
  "libc",
  "postcard",
  "rusqlite",
- "sentinel-actions",
  "sentinel-api",
  "sentinel-auth",
  "sentinel-cache",
@@ -1498,7 +1468,6 @@ dependencies = [
  "sentinel-link",
  "sentinel-pipeline",
  "sentinel-protocol",
- "sentinel-registry",
  "sentinel-store",
  "serde_json",
  "tar",

@@ -1,21 +1,21 @@
-//! Runner mode's GitHub calls (AR02): the just-in-time configuration of one ephemeral runner, the
-//! removal of the registration it made, and the queue a reconciliation pass reads when a delivery
-//! never arrived.
+//! Runner mode's GitHub calls: who may see a repository, the registration of one ephemeral runner, what became of
+//! it, its removal, and the jobs of a repository. What GitHub documents about each, and what it leaves open, is in
+//! [runner mode](../../../docs/runner-mode.md#what-github-says-and-what-it-does-not).
 //!
-//! The encoded configuration is a credential GitHub issues for one runner and one job. It leaves
-//! here as bytes the caller seals before anything durable sees it, and nothing in this module
-//! writes it, logs it or puts it in an error.
+//! The encoded configuration is a credential for one runner and one job: nothing here writes it, logs it or puts it
+//! in an error.
 
-use serde_json::json;
+use std::collections::HashMap;
+
+use serde_json::{Value, json};
 
 use crate::{
     Error, Result,
-    app::{App, Token},
+    app::{App, Token, valid_path_part},
 };
 
-/// Where a tenant's runners are registered: the organization that owns the installation, or — for a
-/// personal namespace, which has no organization — the repository itself. Which one applies is the
-/// installation's account kind, decided once and stored beside the installation.
+/// Where a repository's runners are registered: at the organization that owns the installation or, in a personal
+/// namespace, at the repository itself.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Scope<'a> {
     Organization(&'a str),
@@ -23,52 +23,82 @@ pub enum Scope<'a> {
 }
 
 impl Scope<'_> {
-    /// The API path below `/actions/runners`.
     fn path(&self) -> String {
         match self {
             Self::Organization(org) => format!("/orgs/{org}"),
             Self::Repository { owner, repo } => format!("/repos/{owner}/{repo}"),
         }
     }
-}
 
-/// The permission an installation token needs to register a runner of this scope: personal
-/// namespaces ask for repository administration write, organizations for their self-hosted runners.
-pub const fn scope_permission(scope: &Scope<'_>) -> (&'static str, &'static str) {
-    match scope {
-        Scope::Organization(_) => ("organization_self_hosted_runners", "write"),
-        Scope::Repository { .. } => ("administration", "write"),
+    /// The permission that registers and removes runners here.
+    const fn permission(&self) -> (&'static str, &'static str) {
+        match self {
+            Self::Organization(_) => ("organization_self_hosted_runners", "write"),
+            Self::Repository { .. } => ("administration", "write"),
+        }
     }
 }
 
-/// A runner registered at GitHub for one job: its id (what removal names) and the configuration the
-/// runner application starts with. The bytes are the caller's to seal and wipe; nothing here keeps
-/// them.
+/// One runner GitHub registered, and the configuration it starts with. The bytes are the caller's to wipe.
 pub struct JitConfig {
-    pub runner_id: u64,
+    pub runner: u64,
     pub encoded: Vec<u8>,
 }
 
 impl std::fmt::Debug for JitConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("JitConfig")
-            .field("runner_id", &self.runner_id)
+            .field("runner", &self.runner)
             .field("encoded", &"<redacted>")
             .finish()
     }
 }
 
-/// A queued job GitHub states, read by the reconciliation pass.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct QueuedJob {
-    pub job: u64,
-    pub run: u64,
-    pub labels: Vec<String>,
+/// Why no configuration came back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unregistered {
+    /// GitHub said no: nothing was registered.
+    Refused,
+    /// No usable answer, or the name is taken: a runner of that name may exist.
+    Unknown,
 }
 
-/// The largest encoded configuration this module accepts. GitHub's is a few kilobytes; the bound
-/// stops a broken answer from becoming a frame or a row nobody could hold.
+/// What GitHub says about one registered runner.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Standing {
+    /// Not registered: removed, or an ephemeral runner whose job is over.
+    Gone,
+    /// It has a job.
+    Busy,
+    Free,
+}
+
+/// A job's `status`, as far as runner mode acts on it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Status {
+    Queued,
+    InProgress,
+    Completed,
+    /// Waiting for an approval or a concurrency group: not asking for a runner yet.
+    Held,
+}
+
+/// One job of a repository.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Job {
+    pub id: u64,
+    pub run: u64,
+    pub status: Status,
+    pub labels: Vec<String>,
+    pub runner: Option<String>,
+    pub conclusion: Option<String>,
+}
+
+/// The largest encoded configuration accepted. GitHub's is a few kilobytes.
 pub const MAX_JIT_BYTES: usize = 65_536;
+
+/// Pages of an installation's repositories read when runner mode is turned on, 100 to a page.
+const MAX_REPOSITORY_PAGES: usize = 50;
 
 fn valid_name(name: &str) -> bool {
     !name.is_empty()
@@ -78,222 +108,296 @@ fn valid_name(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
-/// A login or repository name as GitHub spells it, refused when it could change the path.
-fn valid_path_part(part: &str) -> bool {
-    !part.is_empty()
-        && part.len() <= 100
-        && part != "."
-        && part != ".."
-        && part
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+/// The path of a repository's Actions API, for names that cannot change it.
+fn actions_path(owner: &str, repo: &str) -> Result<String> {
+    if !valid_path_part(owner) || !valid_path_part(repo) {
+        return Err(Error::Config("repository"));
+    }
+    Ok(format!("/repos/{owner}/{repo}/actions"))
 }
 
-/// Labels a runner registers with: the class it serves, and nothing else. A job whose `runs-on:`
-/// names that label matches it; a label Sentinel does not define is never sent.
-fn labels_for(labels: &[String]) -> Result<Vec<&str>> {
-    if labels.is_empty() || labels.len() > 8 {
-        return Err(Error::Config("runner labels"));
-    }
-    let mut out = Vec::with_capacity(labels.len());
-    for label in labels {
-        if label.is_empty()
-            || label.len() > 64
-            || !label
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-        {
-            return Err(Error::Config("runner label"));
-        }
-        out.push(label.as_str());
-    }
-    Ok(out)
+/// A repository GitHub calls private: not public, and not internal either, which a whole enterprise may read, fork
+/// and open pull requests against. A state that is not stated is not private.
+pub(crate) fn is_private(repository: &Value) -> bool {
+    repository["private"].as_bool() == Some(true)
+        && repository["visibility"].as_str() == Some("private")
 }
 
 impl App {
-    /// An installation token that may register a runner of `scope` for one repository. A repository
-    /// scope also verifies the repository is still the one the binding names, exactly as the source
-    /// and checks tokens do; an organization scope cannot verify a repository it is not scoped to.
+    /// A token for one repository's jobs and the runners of `scope`.
     pub fn runner_token(
         &self,
         installation: u64,
         account: u64,
-        repo: u64,
-        remote: &str,
+        repository: u64,
         scope: &Scope<'_>,
         now_ms: i64,
     ) -> Result<Token> {
-        match scope {
-            Scope::Repository { .. } => self.repository_token(
-                installation,
-                account,
-                repo,
-                remote,
-                now_ms,
-                &[scope_permission(scope)],
-            ),
-            Scope::Organization(_) => self.scoped_token(
-                installation,
-                account,
-                None,
-                now_ms,
-                &[scope_permission(scope)],
-            ),
+        self.scoped_token(
+            installation,
+            account,
+            Some(repository),
+            now_ms,
+            &[("actions", "read"), scope.permission()],
+        )
+    }
+
+    fn ask(&self, method: &str, token: &Token, path: &str) -> Result<crate::http::Reply> {
+        self.http.send_json(
+            method,
+            &format!("{}{path}", self.endpoint),
+            &token.secret,
+            None,
+        )
+    }
+
+    /// Whether the repository is private now. One that is gone, renamed or another account's is an error.
+    pub fn repository_private(
+        &self,
+        token: &Token,
+        repository: u64,
+        account: u64,
+        remote: &str,
+    ) -> Result<bool> {
+        let reply = self.ask("GET", token, &format!("/repositories/{repository}"))?;
+        if reply.status != 200 {
+            return Err(reply.failure());
+        }
+        if reply.body["id"].as_u64() != Some(repository)
+            || reply.body["owner"]["id"].as_u64() != Some(account)
+            || reply.body["clone_url"].as_str() != Some(remote)
+        {
+            return Err(Error::Response("repository identity"));
+        }
+        Ok(is_private(&reply.body))
+    }
+
+    /// Whether each repository the installation covers is private, by GitHub's id.
+    pub fn repositories_private(
+        &self,
+        installation: u64,
+        account: u64,
+        now_ms: i64,
+    ) -> Result<HashMap<u64, bool>> {
+        let token =
+            self.scoped_token(installation, account, None, now_ms, &[("metadata", "read")])?;
+        let mut out = HashMap::new();
+        for page in 1..=MAX_REPOSITORY_PAGES {
+            let reply = self.ask(
+                "GET",
+                &token,
+                &format!("/installation/repositories?per_page=100&page={page}"),
+            )?;
+            let listed = match reply.body["repositories"].as_array() {
+                Some(listed) if reply.status == 200 => listed,
+                _ => return Err(reply.failure()),
+            };
+            out.extend(
+                listed
+                    .iter()
+                    .filter_map(|r| Some((r["id"].as_u64()?, is_private(r)))),
+            );
+            if listed.len() < 100 {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    /// Whether the organization's runner group keeps its runners from public repositories.
+    pub fn group_excludes_public(&self, token: &Token, org: &str, group: u64) -> Result<bool> {
+        let reply = self.ask(
+            "GET",
+            token,
+            &format!("/orgs/{org}/actions/runner-groups/{group}"),
+        )?;
+        match reply.body["allows_public_repositories"].as_bool() {
+            Some(allows) if reply.status == 200 => Ok(!allows),
+            _ => Err(reply.failure()),
         }
     }
 
-    /// Register one ephemeral runner and return the configuration it starts with. GitHub answers
-    /// the runner object and the encoded configuration in one body.
+    /// Register one ephemeral runner under `name`, for jobs that ask for `label`.
     pub fn generate_jitconfig(
         &self,
         token: &Token,
         scope: &Scope<'_>,
         name: &str,
         group: u64,
-        labels: &[String],
-    ) -> Result<JitConfig> {
+        label: &str,
+    ) -> std::result::Result<JitConfig, Unregistered> {
+        if !valid_name(name) || !valid_name(label) || group == 0 {
+            return Err(Unregistered::Refused);
+        }
+        let reply = self
+            .http
+            .send_json(
+                "POST",
+                &format!(
+                    "{}{}/actions/runners/generate-jitconfig",
+                    self.endpoint,
+                    scope.path()
+                ),
+                &token.secret,
+                Some(&json!({"name": name, "runner_group_id": group, "labels": [label]})),
+            )
+            .map_err(|_| Unregistered::Unknown)?;
+        match reply.status {
+            201 => {}
+            409 => return Err(Unregistered::Unknown),
+            400..=499 => return Err(Unregistered::Refused),
+            _ => return Err(Unregistered::Unknown),
+        }
+        let runner = reply.body["runner"]["id"].as_u64().filter(|id| *id > 0);
+        let encoded = reply.body["encoded_jit_config"]
+            .as_str()
+            .filter(|text| !text.is_empty() && text.len() <= MAX_JIT_BYTES);
+        match (runner, encoded) {
+            (Some(runner), Some(encoded)) => Ok(JitConfig {
+                runner,
+                encoded: encoded.as_bytes().to_vec(),
+            }),
+            _ => Err(Unregistered::Unknown),
+        }
+    }
+
+    /// The id of the runner registered under exactly this name, if there is one.
+    pub fn runner_named(
+        &self,
+        token: &Token,
+        scope: &Scope<'_>,
+        name: &str,
+    ) -> Result<Option<u64>> {
         if !valid_name(name) {
             return Err(Error::Config("runner name"));
         }
-        let labels = labels_for(labels)?;
-        let mut body = json!({"name": name, "labels": labels});
-        // An organization's runners live in a runner group; a repository's have none.
-        if matches!(scope, Scope::Organization(_)) {
-            if group == 0 {
-                return Err(Error::Config("runner group"));
-            }
-            body["runner_group_id"] = json!(group);
-        }
-        let reply = self.http.send_json(
-            "POST",
-            &format!(
-                "{}{}/actions/runners/generate-jitconfig",
-                self.endpoint,
-                scope.path()
-            ),
-            &token.secret,
-            Some(&body),
+        let reply = self.ask(
+            "GET",
+            token,
+            &format!("{}/actions/runners?name={name}&per_page=100", scope.path()),
         )?;
-        match reply.status {
-            201 | 200 => {
-                let runner_id = reply.body["runner"]["id"]
-                    .as_u64()
-                    .filter(|id| *id > 0)
-                    .ok_or(Error::Response("runner id"))?;
-                let encoded = reply.body["encoded_jit_config"]
-                    .as_str()
-                    .filter(|text| !text.is_empty() && text.len() <= MAX_JIT_BYTES)
-                    .ok_or(Error::Response("runner configuration"))?;
-                Ok(JitConfig {
-                    runner_id,
-                    encoded: encoded.as_bytes().to_vec(),
-                })
-            }
-            403 | 404 => Err(Error::Response("runner registration refused")),
-            _ => Err(Error::Transport(format!("status {}", reply.status))),
+        match reply.body["runners"].as_array() {
+            Some(runners) if reply.status == 200 => Ok(runners
+                .iter()
+                .find(|r| r["name"].as_str() == Some(name))
+                .and_then(|r| r["id"].as_u64())),
+            _ => Err(reply.failure()),
         }
     }
 
-    /// Remove a registration. `Ok(false)` when GitHub no longer has it, which is the state we
-    /// wanted: an ephemeral runner de-registers itself when its job ends.
-    pub fn remove_runner(&self, token: &Token, scope: &Scope<'_>, runner_id: u64) -> Result<bool> {
-        if runner_id == 0 {
-            return Err(Error::Config("runner id"));
+    pub fn runner_standing(
+        &self,
+        token: &Token,
+        scope: &Scope<'_>,
+        runner: u64,
+    ) -> Result<Standing> {
+        let reply = self.ask(
+            "GET",
+            token,
+            &format!("{}/actions/runners/{runner}", scope.path()),
+        )?;
+        match (reply.status, reply.body["busy"].as_bool()) {
+            (404, _) => Ok(Standing::Gone),
+            (200, Some(true)) => Ok(Standing::Busy),
+            (200, Some(false)) => Ok(Standing::Free),
+            _ => Err(reply.failure()),
         }
-        let reply = self.http.send_json(
+    }
+
+    /// Remove a registration. False when GitHub keeps it, which is its answer for a runner that has a job.
+    pub fn remove_runner(&self, token: &Token, scope: &Scope<'_>, runner: u64) -> Result<bool> {
+        let reply = self.ask(
             "DELETE",
-            &format!(
-                "{}{}/actions/runners/{runner_id}",
-                self.endpoint,
-                scope.path()
-            ),
-            &token.secret,
-            None,
+            token,
+            &format!("{}/actions/runners/{runner}", scope.path()),
         )?;
         match reply.status {
-            204 | 200 => Ok(true),
-            404 => Ok(false),
-            403 => Err(Error::Response("runner removal refused")),
-            _ => Err(Error::Transport(format!("status {}", reply.status))),
+            204 | 404 => Ok(true),
+            422 => Ok(false),
+            _ => Err(reply.failure()),
         }
     }
 
-    /// The queued jobs of one repository, at most `runs` runs and `per_run` jobs of each: what a
-    /// reconciliation pass compares with the jobs its deliveries announced.
+    /// The jobs of the repository that wait for a runner, from the newest `runs` queued and `runs` running
+    /// workflow runs: a run in progress may have jobs that are still queued.
     pub fn queued_jobs(
         &self,
         token: &Token,
         owner: &str,
         repo: &str,
         runs: usize,
-        per_run: usize,
-    ) -> Result<Vec<QueuedJob>> {
-        if !valid_path_part(owner) || !valid_path_part(repo) {
-            return Err(Error::Config("repository"));
-        }
-        let runs = runs.clamp(1, 20);
-        let per_run = per_run.clamp(1, 100);
-        let listing = self.http.send_json(
-            "GET",
-            &format!(
-                "{}/repos/{owner}/{repo}/actions/runs?status=queued&per_page={runs}",
-                self.endpoint
-            ),
-            &token.secret,
-            None,
-        )?;
-        if listing.status != 200 {
-            return Err(Error::Transport(format!("status {}", listing.status)));
-        }
+    ) -> Result<Vec<Job>> {
+        let actions = actions_path(owner, repo)?;
         let mut out = Vec::new();
-        for run in listing.body["workflow_runs"]
-            .as_array()
-            .map(Vec::as_slice)
-            .unwrap_or_default()
-        {
-            let Some(run_id) = run["id"].as_u64().filter(|id| *id > 0) else {
-                continue;
-            };
-            let jobs = self.http.send_json(
+        for status in ["queued", "in_progress"] {
+            let listing = self.ask(
                 "GET",
-                &format!(
-                    "{}/repos/{owner}/{repo}/actions/runs/{run_id}/jobs?filter=queued&per_page={per_run}",
-                    self.endpoint
-                ),
-                &token.secret,
-                None,
+                token,
+                &format!("{actions}/runs?status={status}&per_page={runs}"),
             )?;
-            if jobs.status != 200 {
-                return Err(Error::Transport(format!("status {}", jobs.status)));
-            }
-            for job in jobs.body["jobs"]
-                .as_array()
-                .map(Vec::as_slice)
-                .unwrap_or_default()
-            {
-                let Some(job_id) = job["id"].as_u64().filter(|id| *id > 0) else {
-                    continue;
-                };
-                let labels: Vec<String> = job["labels"]
-                    .as_array()
-                    .map(|list| {
-                        list.iter()
-                            .filter_map(|l| l.as_str())
-                            .filter(|l| l.len() <= 64 && !l.is_empty())
-                            .map(str::to_owned)
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                out.push(QueuedJob {
-                    job: job_id,
-                    run: job["run_id"]
-                        .as_u64()
-                        .filter(|id| *id > 0)
-                        .unwrap_or(run_id),
-                    labels,
-                });
+            let listed = match listing.body["workflow_runs"].as_array() {
+                Some(listed) if listing.status == 200 => listed,
+                _ => return Err(listing.failure()),
+            };
+            for run in listed.iter().filter_map(|run| run["id"].as_u64()) {
+                let reply = self.ask(
+                    "GET",
+                    token,
+                    &format!("{actions}/runs/{run}/jobs?filter=latest&per_page=100"),
+                )?;
+                match reply.body["jobs"].as_array() {
+                    Some(jobs) if reply.status == 200 => out.extend(
+                        jobs.iter()
+                            .filter_map(parse_job)
+                            .filter(|job| job.status == Status::Queued),
+                    ),
+                    _ => return Err(reply.failure()),
+                }
             }
         }
         Ok(out)
     }
+
+    /// One job, or `None` when GitHub no longer has it.
+    pub fn job(&self, token: &Token, owner: &str, repo: &str, job: u64) -> Result<Option<Job>> {
+        let reply = self.ask(
+            "GET",
+            token,
+            &format!("{}/jobs/{job}", actions_path(owner, repo)?),
+        )?;
+        match reply.status {
+            200 => parse_job(&reply.body)
+                .filter(|found| found.id == job)
+                .map(Some)
+                .ok_or(Error::Response("workflow job")),
+            404 => Ok(None),
+            _ => Err(reply.failure()),
+        }
+    }
+}
+
+fn parse_job(v: &Value) -> Option<Job> {
+    let text = |key: &str, max: usize| {
+        v[key]
+            .as_str()
+            .filter(|s| !s.is_empty() && s.len() <= max && !s.bytes().any(|b| b < 32 || b == 127))
+            .map(str::to_owned)
+    };
+    Some(Job {
+        id: v["id"].as_u64().filter(|id| *id > 0)?,
+        run: v["run_id"].as_u64().filter(|id| *id > 0)?,
+        status: match v["status"].as_str()? {
+            "queued" => Status::Queued,
+            "in_progress" => Status::InProgress,
+            "completed" => Status::Completed,
+            _ => Status::Held,
+        },
+        labels: v["labels"]
+            .as_array()?
+            .iter()
+            .filter_map(|l| l.as_str().map(str::to_owned))
+            .collect(),
+        runner: text("runner_name", 128),
+        conclusion: text("conclusion", 32),
+    })
 }

@@ -313,8 +313,8 @@ proves about it is only which tenant and repository the job belongs to:
   serve is refused visibly rather than quietly run elsewhere.
 
 A repository therefore needs nothing new: the App association it already has is
-what makes its jobs attributable, and its `job_network = "egress"` pools are what
-serve them once provisioning exists — a runner talks to GitHub by nature
+what makes its jobs attributable, and workers with
+`job_network = "egress"` and a runner image serve them, because a runner talks to GitHub
 ([intake](intake.md#runner-mode-jobs)).
 
 ## The one write to a repository

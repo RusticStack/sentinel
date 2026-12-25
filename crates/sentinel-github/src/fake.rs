@@ -475,6 +475,19 @@ fn app_route(
                 .to_string(),
             )
         }
+        ["installation", "repositories"] if get && authorization.is_some() => {
+            let listed: Vec<serde_json::Value> = state
+                .repositories
+                .values()
+                .filter_map(|body| serde_json::from_str(body).ok())
+                .collect();
+            (
+                200,
+                None,
+                serde_json::json!({"total_count": listed.len(), "repositories": listed})
+                    .to_string(),
+            )
+        }
         ["user", id] if get && authorization.is_some() => {
             match id.parse().ok().and_then(|id: u64| state.users.get(&id)) {
                 Some(found) => (200, None, found.clone()),

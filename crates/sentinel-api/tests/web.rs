@@ -1579,7 +1579,6 @@ fn the_maintenance_pass_snapshots_each_tenant_once_a_day_and_the_class_metrics_n
         "uploads",
         "logs",
         "remote_cache",
-        "actions_cache",
         "worker_cache",
     ] {
         assert!(
@@ -1593,7 +1592,7 @@ fn the_maintenance_pass_snapshots_each_tenant_once_a_day_and_the_class_metrics_n
         .lines()
         .filter(|l| l.starts_with("sentinel_storage_class_bytes"))
         .collect();
-    assert_eq!(family.len(), 6, "a fixed number of series: {family:?}");
+    assert_eq!(family.len(), 5, "a fixed number of series: {family:?}");
     assert!(
         family
             .iter()

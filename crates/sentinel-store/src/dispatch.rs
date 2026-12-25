@@ -2375,7 +2375,7 @@ pub fn handoff_source(
         .ok_or_else(|| Error::Corrupt("artifact manifest"))?;
     Ok(HandoffSource {
         tenant,
-        manifest: published.manifest()?,
+        manifest: published.manifest(),
         version,
     })
 }

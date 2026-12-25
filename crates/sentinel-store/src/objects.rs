@@ -541,12 +541,11 @@ impl Objects {
         Ok(crate::retention::effective(conn, &self.deployment(), tenant, None)?.tenant_quota_bytes)
     }
 
-    /// What a new charge is checked against: everything the quota counts (the reported runner-mode caches
-    /// included, as [`crate::retention::standing`] counts them) plus the bytes still being written.
+    /// What a new charge is checked against: everything the quota counts plus the bytes still being written.
     fn owed(&self, conn: &Connection, tenant: TenantId) -> Result<u64> {
         let inflight = self.admission.get().map_or(0, |a| a.inflight(tenant));
         Ok(crate::retention::tenant_usage(conn, tenant)?
-            .counted()
+            .total()
             .saturating_add(inflight))
     }
 
