@@ -10,7 +10,7 @@ Two ways through the first steps exist and are equivalent: the host-local `senti
 | [2](#2-first-administrator) | First administrator | [admission](admission.md#first-run-setup) |
 | [3](#3-tenant-pool-and-members) | Tenant, pool and members | [tenancy](tenancy.md) |
 | [4](#4-github-app-and-repositories) | GitHub App and repositories, or a generic Git source | [GitHub App](github-app.md), [sources](sources.md) |
-| [5](#5-enroll-a-worker) | Enroll a worker | [worker enrollment](worker-enrollment.md) |
+| [5](#5-enroll-a-worker) | Enroll a worker | [workers](workers.md) |
 | [6](#6-sign-in-from-the-cli-and-mcp) | Sign in from the CLI and MCP | [CLI](cli.md#authentication-and-profiles), [MCP](mcp.md) |
 | [7](#7-a-secret) | A secret | [secrets](secrets.md) |
 | [8](#8-a-run) | A run | [pipeline schema](pipeline-schema.md), [intake](intake.md) |
@@ -67,18 +67,16 @@ A pull request from a fork is ignored by native intake (`fork_pr`); that is a [s
 
 ## 5. Enroll a worker
 
-Install the worker package as [a systemd service](deployment.md#a-worker-as-a-systemd-service) (preferred) or [a container](deployment.md#a-worker). Issue an enrollment for a pool:
-
-- on the web page (Platform, Workers), which shows the secret once and offers the bootstrap script after checking its SHA-256;
-- or on the controller host: `sentinel admin worker enroll --data-dir D --pool default [--transport direct|tailcat] [--cpu-millis N] [--memory-bytes N] [--disk-bytes N] [--priority N]`. The host command defaults to `direct`, a lifetime of one hour and priority 0.
-
-Then, on the worker host, run the downloaded script as root with the secret in a root-owned `0600` file or on standard input, never as an argument:
+On the Workers page choose **Add worker**, a pool and a name, and paste the command it shows on the machine that will run jobs. It installs the worker as a systemd service, connects it and says when it is ready ([workers](workers.md)). Without the page:
 
 ```sh
-sudo sh sentinel-worker-bootstrap.sh install --name build-1 --secret-file /root/enrollment
+sentinel admin worker enroll --data-dir D --pool default > secret-file   # on the controller
+
+curl -fsSLo install.sh https://ci.example.com/api/v1/worker/install.sh                                     # on the machine
+sudo sh install.sh install --name build-1 < secret-file
 ```
 
-With `api_url` set in the controller's `[worker_bootstrap]` section the script runs `sentinel worker enroll`, which redeems the secret over HTTPS and writes `worker.toml`; without it the worker presents the secret on its first link hello ([worker bootstrap](worker-bootstrap.md#the-flow)). Confirm with `sentinel admin worker list --data-dir D --pool default` or, once signed in, `sentinel workers list`. The worker logs `executor_ready` when rootless Podman on cgroup v2 is usable by its account and `executor_unavailable` otherwise; `sentinel worker --config FILE --check` reports what is missing without starting.
+Confirm with `sentinel admin worker list --data-dir D --pool default` or, once signed in, `sentinel workers list`. `systemctl status sentinel-worker` on the machine says why it cannot run jobs, if it cannot.
 
 Jobs have no network unless the worker sets `job_network = "egress"`.
 
@@ -162,10 +160,10 @@ What a restore keeps and loses is in [restoring](backup.md#restoring). Upgrades 
 
 | Step | Recorded evidence | Not run |
 |---|---|---|
-| 1, 3, 5, 8 (host commands, generic Git source over SSH, one worker, one run) | The local-mode check on the reference host ([fully local operation](deployment.md#checking-it)) | A second machine, Tailcat, an `https://` source |
+| 1, 3, 5, 8 (host commands, generic Git source over SSH, one worker, one run) | The local-mode check on the reference host ([fully local operation](deployment.md#checking-it)) | A second machine, an `https://` source |
 | 2 (web wizard) | [web interface](web-ui.md#verification) | On a deployed controller behind the shipped proxy configuration |
 | 4 (GitHub App) | Tests against a loopback GitHub double ([GitHub App](github-app.md#verification)) | The real github.com pages (owner prerequisite X3) |
-| 5 (script enrollment, web page) | [worker bootstrap](worker-bootstrap.md#verification), [worker enrollment](worker-enrollment.md#verification) | The real three-host fleet (Q11 to Q13, Wave 4) |
+| 5 (install command) | `crates/sentinel/tests/worker_install`, `crates/sentinel-api/tests/worker_enrollment.rs` | A real systemd host per distribution |
 | 6 (CLI and MCP sign-in) | [CLI](cli.md#verification) | A desktop browser launch and real MCP clients (X7) |
 | 10 (restore) | [backup](backup.md#tests) | The drill at the 100 GiB objective (R04, Wave 2) |
 | 1 to 10 as one sequence | **None. Blocked by: Wave 6's needs (every earlier wave)** | Everything |

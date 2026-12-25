@@ -95,7 +95,7 @@ GitHub delivers webhooks from the internet, so it must reach `{public_url}/api/v
 | `no_public_url` | `public_url` is not set (`webhook_url` is `null`; the manifest is refused) |
 | `not_https` | `public_url` is `http://` (only allowed for a loopback host) |
 | `private_address` | a loopback, private (RFC 1918, IPv6 unique-local), link-local or unspecified address; `localhost`, `*.localhost`, `*.local`, `*.internal`, `*.lan`, `*.home.arpa` |
-| `tailnet_only` | a Tailscale name (`*.ts.net`) or address (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`). Tailcat addresses name worker links, never an HTTP origin, so they never appear in `public_url` |
+| `tailnet_only` | a Tailscale name (`*.ts.net`) or address (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`). |
 | `single_label_host` | a host name without a dot |
 
 A public name that resolves to a private address is not caught here; GitHub's delivery log for the App shows those failures.
@@ -195,7 +195,7 @@ The owner and repository of a personal namespace come from the binding's remote
 register a runner for, and the lease is released rather than registered somewhere else. The
 configuration is never stored in plaintext and never logged: it is sealed at rest under the
 controller's master key with a context that binds the tenant, the repository and the lease, and
-delivered once over worker protocol 13 ([worker link](worker-link.md#protocol-13-runner-leases)).
+delivered once over worker protocol 13 ([worker protocol](protocol.md)).
 
 ## Migration permissions
 

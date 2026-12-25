@@ -9,7 +9,7 @@ Statements below are decisions, constraints and targets; where the code or a top
 Build a fully open-source, self-hosted CI engine optimized for fast feedback on organization **and personal** Git repositories, including self-hosted Gitea, Forgejo, GitLab and bare repositories. GitHub is the first native forge integration, with required PR Checks; other forges initially use generic Git intake and Sentinel UI/API results. Sentinel owns execution, scheduling, logs, caches, artifacts, and diagnostics. Borrow Woodpecker's independent-server/runner model and Blacksmith's emphasis on fast startup, local data, and observability.
 
 - Rust control plane, worker, storage modules, CLI, and MCP integration.
-- One controller host to start; multiple heterogeneous workers are a v1 requirement. Only the main deployment needs the UI and controller extras. A platform administrator adds a worker through a UI-generated, worker-only shell bootstrap that connects over Tailcat by default, with direct TLS as fallback. Each worker runs jobs in the strongest verified sandbox its host supports: rootless Podman without KVM; Firecracker for Linux and, after its M6 promotion, Cloud Hypervisor for Windows with KVM ([16.8](#168-microvm-execution-on-kvm-hosts)).
+- One controller host to start; multiple heterogeneous workers are a v1 requirement. Only the main deployment needs the UI and controller extras. A platform administrator adds a worker with one pasted command, and the worker connects over direct mutual TLS. Each worker runs jobs in the strongest verified sandbox its host supports: rootless Podman without KVM; Firecracker for Linux and, after its M6 promotion, Cloud Hypervisor for Windows with KVM ([16.8](#168-microvm-execution-on-kvm-hosts)).
 - One deployment supports multiple organizations and personal namespaces, with authenticated users, deployment super admins, controlled registrations, and tenant-scoped resources from v1.
 - Three open-source workload families — GitHub CLI (Go), ripgrep (Rust) and gson (Java/Maven) — are the representative performance/migration workloads, not the architecture specification. Maintainer-controlled mirrors or forks adapt their orchestration to Sentinel; requirements that fundamentally change Sentinel remain repository-side adaptations or external lanes. Full workflow parity is not a release gate. See [pilot workloads](docs/pilot-repositories.md).
 - Primary relative performance objective (B11): trigger-to-required-check **p95 at most half of Blacksmith's p95 for the same checks and conditions**, preserving every assertion and freshness rule. Keep the independent absolute objective (B08): take a representative warm PR workload from five minutes or more to **under one minute on the same hardware**. Optimize useful end-to-end feedback, not queue latency or startup alone. See [performance research and engineering strategy](docs/performance-research.md).
@@ -45,7 +45,7 @@ The `legacy` branch holds a Deno 2 / Fresh monitoring dashboard (GitHub OAuth, o
 
 ### Scope boundaries
 
-v0.1 (V1): Linux x86_64/arm64 controller/workers; provider-independent Git repository connections with manual/generic hook/opt-in polling intake; multiple org/personal GitHub App installations and native PR Checks; authentication and super-admin registrations; OAuth CLI/HTTP MCP; CLI-managed secrets; own YAML and job DAGs; verified trusted-code sandboxes (no network by default, operator-granted egress per worker); local/remote workers through Q11's UI-generated Tailcat enrollment with direct-TLS fallback; Q12 host ceilings/priority and Q13 fleet verification; first-class caches/artifacts; UI/CLI/MCP only on the main deployment; backup/restore; quotas and operating limits; B09 and B11 evidence. The Linux microVM path is included only to the extent M01–M06/M08 verify it. Gitea/Forgejo/GitLab native webhooks, PR/MR metadata, sign-in and status adapters are deferred; generic Git operation needs no GitHub account. This is a purpose-built CI engine with specialized scheduling, storage, caching and diagnostics, not a general automation platform. Different project toolchains run through images/commands without repository-specific scheduler rules.
+v0.1 (V1): Linux x86_64/arm64 controller/workers; provider-independent Git repository connections with manual/generic hook/opt-in polling intake; multiple org/personal GitHub App installations and native PR Checks; authentication and super-admin registrations; OAuth CLI/HTTP MCP; CLI-managed secrets; own YAML and job DAGs; verified trusted-code sandboxes (no network by default, operator-granted egress per worker); local/remote workers that enroll with one pasted command and dial out over mutual TLS; Q12 host ceilings/priority and Q13 fleet verification; first-class caches/artifacts; UI/CLI/MCP only on the main deployment; backup/restore; quotas and operating limits; B09 and B11 evidence. The Linux microVM path is included only to the extent M01–M06/M08 verify it. Gitea/Forgejo/GitLab native webhooks, PR/MR metadata, sign-in and status adapters are deferred; generic Git operation needs no GitHub account. This is a purpose-built CI engine with specialized scheduling, storage, caching and diagnostics, not a general automation platform. Different project toolchains run through images/commands without repository-specific scheduler rules.
 
 Incremental general features: named pipelines, schedules/typed inputs, multi-repository checkout, outputs/finalizers, and conservative declared-input result reuse. Add only with a small general contract and measured value. Planned after v0.1, in section 16: runner mode, Windows jobs, artifact and storage-limit breadth, the TanStack Start interface, guided migration and AI assistance. The Linux microVM implementation landed early and has its required verification pulled into v0.1; it remains the boundary hostile forks need. Optional, by measured need: Docker/Compose compatibility environment, generic matrix expansion, declarative service containers, reusable pipelines, deployment environments/OIDC, multi-controller HA and cloud autoscaling. Image builds and registry publishing can be repository commands on compatible authorized workers; no mandatory built-in release engine or VM fleet.
 
@@ -85,7 +85,7 @@ Crates are split by boundary and created when useful, not as empty scaffolding; 
 - Project tools (Go, Rust, Python, Java, Node, Bun, pnpm, Gradle, Bazel, compilers, browsers, builders) belong in project-selected versioned images/scripts. Cookbook profiles expose cache paths and diagnostics, not privileged plugins. Optional runtime capabilities must be justified across workloads; one repository's Docker or emulation harness does not mandate VM lifecycle support in Sentinel.
 - No required Redis, Postgres, MinIO, Elasticsearch, Kubernetes, Deno, or message broker. The web interface is an optional Node process (`sentinel-web`; TanStack Start since Part 20, Nuxt 4 before): the owner chose a full-stack interface over build-time-only assets for its components, server rendering and maintainability; the controller, CLI and MCP never need it. It holds no credential and no state. `sentinel-ai` is the same kind of optional Node process.
 - Build the application-specific storage layer ourselves; embed SQLite instead of inventing a database engine. Reconsider a custom engine only after profiling demonstrates a real bottleneck and a separate durability/recovery design exists.
-- Optional Tailcat helper/self-hosted DERP and optional S3 are explicit dependencies, not hidden cloud requirements.
+- Optional S3 is an explicit dependency, not a hidden cloud requirement.
 
 ### Metadata
 
@@ -127,33 +127,22 @@ Job states: `blocked -> queued -> leased -> preparing -> running -> finalizing -
 
 - Distinct attempt IDs and monotonic fencing generations; compare-and-set transitions reject stale completions and stale artifact/cache publication.
 - Delivery is at least once. Exactly-once arbitrary shell execution is not promised. Worker dedup prevents replaying an accepted offer during a healthy session.
-- Defaults: 5-second heartbeat, 30-second lease, 5-second offer-ack timeout ([worker link](docs/worker-link.md)). Worker deadlines use monotonic time with a guard margin before server expiry.
+- Defaults: 5-second heartbeat, 30-second lease, 5-second offer-ack timeout ([workers](docs/workers.md)). Worker deadlines use monotonic time with a guard margin before server expiry.
 - Disconnect: spool and reconnect while lease is valid; terminate when renewal expires. Reconcile uncertain attempts before replacement. A paused process can resume late, so external side effects still require idempotency.
 - Bound infrastructure retries; side-effecting jobs must opt in. Do not automatically retry ordinary test failures or uncertain deployments.
-- Cancellation is durable desired state: block new starts, gracefully terminate, then kill the entire container/process group (or VM) after a configured grace period. A committed cancel is pushed to the session holding the attempt (worker protocol 11), and the heartbeat still carries every pending cancel ([worker link](docs/worker-link.md#pushed-cancellation-protocol-11)). In runner mode GitHub's own cancel ends the runner; a Sentinel cancel or lease loss destroys the sandbox.
+- Cancellation is durable desired state: block new starts, gracefully terminate, then kill the entire container/process group (or VM) after a configured grace period. A committed cancel is pushed to the session holding the attempt (worker protocol 11), and the heartbeat still carries every pending cancel ([worker protocol](docs/protocol.md)). In runner mode GitHub's own cancel ends the runner; a Sentinel cancel or lease loss destroys the sandbox.
 - Cancel superseded runs within repo + event/PR/ref concurrency groups, not globally per branch string.
 - Concurrency groups also include tenant and named pipeline; distinct acceptance/focus pipelines can request a shared tenant-scoped resource lock for a fixed-port environment. Resource locks carry leases/fencing and cleanup requirements independently of supersession cancellation.
 - Controller restart reconstructs queue/reservations and reconciles workers. Worker restart finds owned containers, kills stale ones, and resumes safe uploads without executing steps again.
 - Required artifact upload failure is a finalization failure. Optional cache publication failure is a warning, not a test failure.
 
-## 5. Worker connectivity and Tailcat
+## 5. Worker connectivity
 
-Sentinel owns enrollment, access, health, leases, and revocation. Tailcat supplies NAT-traversing transport; it is not a scheduler, mesh membership database, or authorization service.
+Workers dial out to one TCP port of the controller over TLS 1.3 with both certificates pinned, so a worker needs no open port and works behind any NAT; the controller needs a port workers can reach. The port answers nobody who does not know the controller's certificate, and it can be bound to a private network's address alone. There is no relay, VPN or third-party service in the path ([workers](docs/workers.md)).
 
-- Worker initiates persistent mutually authenticated control connections; controller commands flow back through the session. No arbitrary inbound worker shell is needed.
-- Direct TLS supports localhost/LAN/routable networks. Tailcat is the default transport generated by Q11 and remains an optional transport behind the same protocol abstraction; direct TLS is the supported fallback.
-- Initial adapter uses a **pinned helper process** forwarding only the Sentinel endpoint. Tailcat's upstream library is Go; do not claim native Rust integration or reimplement its WireGuard/NAT stack.
-- Q11's UI-generated worker-only shell bootstrap installs pinned binaries and verifies their digests before execution; it is downloadable/copyable, not an uninspected remote response piped into a shell. A short-lived, single-use, pool-bound enrollment carries server address/trust and the controller-approved host policy. The worker generates its TLS and Tailcat identities locally, and the authenticated enrollment authorizes both identities atomically. Identities are scoped, rotatable and revocable. Application authentication remains required over Tailcat.
-- Enrollment secrets never appear in URLs, process arguments, logs or persistent script text. Treat Tailcat addresses/key material as credentials; redact them from normal output. Loopback forwards, restricted peer identities, no `serve all`, exit-node, or unrestricted shell modes. Include uninstall/rollback and visible refusal of unsupported hosts.
-- Keep control independent of bulk data, with bounded transfer concurrency and priority for lease renewal/cancel. Reconnect with jitter and replay cursors.
-
-### Fully self-hosted transport
-
-Public Tailcat relays are rate-limited and best-effort. Support operator-owned DERP relay/map and discovery configuration avoiding mandatory Tailscale-hosted services. Document public relay reachability/certificates and the separate HTTPS ingress GitHub needs for webhooks; Tailcat does not make GitHub able to call a private endpoint.
-
-Expose direct/relayed path, RTT, reconnects, throughput, and helper version. Relay-only connectivity works but cannot promise local-NVMe transfer speed. Prefer worker-local data.
-
-Gate support on pinned-version tests: unattended restart, persistent identity, multiple workers, endpoint changes, NAT failure, self-hosted relay-only mode, revocation, helper crash recovery, and bounded bandwidth. Upstream currently gives no API/CLI/wire stability guarantee; compatibility tests gate upgrades.
+- The controller owns enrollment, access, health, leases and revocation; its commands flow back through the session the worker opened.
+- One pasted command makes a machine a worker: a short-lived, single-use, pool-bound secret is redeemed over HTTPS for a certificate the machine made itself. The secret appears in no URL, process argument, log or file of ours.
+- Control is independent of bulk data, with bounded transfer concurrency and priority for lease renewal and cancel. Reconnect with jitter and replay cursors.
 
 ## 6. Pipeline specification
 
@@ -425,7 +414,7 @@ Benchmark matrix:
 - Same-host direct runtime, healthy GitHub self-hosted runner, Woodpecker, Sentinel. Equal resources, commands, image/source, isolation, warm state. Runner mode against GitHub-hosted runners and the Blacksmith probe's queue → job reference ([16.10](#1610-github-actions-runner-mode)); microVMs against rootless Podman on the same KVM host.
 - Actual Blacksmith executions for B11 once access exists; disclose hosted hardware/network differences and never call them same-hardware evidence. Vendor multipliers and the one-run startup probe are not Sentinel evidence.
 - Fleet 1/3/10, bursts 1/10/100; correctness/load target 100 workers and 10,000 queued jobs. Report p50/p95/p99/max wait/throughput/CPU/RSS/I/O/failure rate. Saturated queue wait is not subject to idle-capacity SLO.
-- LAN, Tailcat direct/relay, injected latency/loss, slow/full disk, controller/worker restart, stale lease, missed webhook, S3 outage.
+- LAN, NAT, injected latency/loss, slow/full disk, controller/worker restart, stale lease, missed webhook, S3 outage.
 - Repeated trials with sample counts/variance and raw results. Fixed-hardware regression gate initially 10% p95 overhead regression, accounting for noise.
 
 ### B11 acceptance contract
@@ -438,7 +427,7 @@ Profile before custom allocators, mmap everywhere, io_uring, bespoke indexes, de
 
 ### M0 — Preserve legacy and validate design
 
-Complete: the original `main` is preserved as `legacy`, and baselines and spikes (Tailcat direct/relay, rootless cgroups, SQLite dispatch, cache cloning) are recorded in [`bench/`](bench/) and [feasibility probes](docs/feasibility-probes.md). The remaining inputs are the open questions in section 14.
+Complete: the original `main` is preserved as `legacy`, and baselines and spikes (rootless cgroups, SQLite dispatch, cache cloning) are recorded in [`bench/`](bench/) and [feasibility probes](docs/feasibility-probes.md). The remaining inputs are the open questions in section 14.
 
 ### M1 — Durable single-host vertical slice
 
@@ -451,8 +440,8 @@ Gate: real GitHub PR green/red with native required Checks; generic Git pilots o
 ### M2 — Fleet and queue reliability
 
 - DAG, fairness/aging, per-repo concurrency, superseded cancel, labels/resources, drain/revoke, queue explanations, org/personal installations.
-- Direct/Tailcat sessions, owned relay documentation, fenced reconnect, bounded control/bulk paths.
-- Q11 UI-generated worker-only Tailcat enrollment and Q12 controller-owned host ceilings, priority and expected-finish placement. Additional machines are workers, never secondary controllers.
+- Direct TLS sessions, fenced reconnect, bounded control/bulk paths.
+- Q11 one-command worker enrollment and Q12 controller-owned host ceilings, priority and expected-finish placement. Additional machines are workers, never secondary controllers.
 - Super-admin registration console, org/personal tenant bindings, suspension/revocation, pool grants/fairness and cross-tenant tests. Profile real CI workloads across toolchains (the pilot repositories). Select incremental pipeline features by measured CI value; Docker/VM compatibility is not a gate.
 
 Gate: Q13 proves real enrollment, revocation, host-cap changes and placement across the verification hosts. Three workers load-balance bursts within allocations; duplicate identities cannot multiply host ceilings; eligible idle capacity is used promptly; priority cannot bypass hard admission; stale completions cannot replace current state; relay/partition/restart tests pass.
@@ -491,14 +480,14 @@ Gate: each part's own measured gates in section 16; no regression of the B03 bud
 
 ## 14. Decisions and open questions
 
-Adopted: purpose-built performance-first Rust CI engine; strict native pipelines plus a GitHub Actions runner mode for migration by `runs-on:` (one GitHub App, permissions per enabled feature); preserved legacy/new UI (TanStack Start since Part 20); multi-org auth/super-admin registrations; OAuth CLI/MCP and scoped secret management; one active controller with UI-generated worker-only Tailcat enrollment, controller-owned host ceilings/priority and fastest-eligible placement; Linux-first fleet with the sandbox chosen by host (rootless Podman; Firecracker/Cloud Hypervisor microVMs with KVM; no QEMU) and operator-granted egress; durable push scheduling with pushed cancellation; first-class local/compiler/image caches and artifacts on Sentinel's own disks for both modes; SQLite/owned file storage; optional S3; pinned Tailcat/direct TLS; shared API; bounded diagnostics (an 8 KiB default failure view); advisory AI on Effect 4 and OpenRouter, off by default; B11's 2× Blacksmith objective plus B08's same-hardware sub-minute ambition measured on the pilots; Part 24 starting before further optimization and closing before release; MIT/no usage gate. Supporting many project tools does not mean a generic automation framework. Repository adaptation must not dictate fundamental runtime changes.
+Adopted: purpose-built performance-first Rust CI engine; strict native pipelines plus a GitHub Actions runner mode for migration by `runs-on:` (one GitHub App, permissions per enabled feature); preserved legacy/new UI (TanStack Start since Part 20); multi-org auth/super-admin registrations; OAuth CLI/MCP and scoped secret management; one active controller with one-command worker enrollment, controller-owned host ceilings/priority and fastest-eligible placement; Linux-first fleet with the sandbox chosen by host (rootless Podman; Firecracker/Cloud Hypervisor microVMs with KVM; no QEMU) and operator-granted egress; durable push scheduling with pushed cancellation; first-class local/compiler/image caches and artifacts on Sentinel's own disks for both modes; SQLite/owned file storage; optional S3; direct mutual TLS to workers; shared API; bounded diagnostics (an 8 KiB default failure view); advisory AI on Effect 4 and OpenRouter, off by default; B11's 2× Blacksmith objective plus B08's same-hardware sub-minute ambition measured on the pilots; Part 24 starting before further optimization and closing before release; MIT/no usage gate. Supporting many project tools does not mean a generic automation framework. Repository adaptation must not dictate fundamental runtime changes.
 
 Open questions, to resolve through hardware and workflow evidence:
 
 1. Relay host and RTT for remote workers (the three verification hosts are recorded in [development](docs/development.md#where-tests-run)).
 2. Repositories blocked by services, matrices, image publishing, deployments, merge queues and forks.
 3. The optimized cache backend (btrfs/ZFS snapshots against reflinks and safe copies).
-4. Tailcat pin and upgrade policy, wire framing and bulk concurrency.
+4. Wire framing and bulk concurrency.
 5. The Windows isolation runtime (job object with slot accounts, AppContainer, or Windows containers), from the N02 measurements ([16.1](#161-windows-workers)).
 6. The default tenant storage limit's value and the AI data-policy default for hosted deployments ([16.3](#163-default-tenant-storage-limits), [16.6](#166-ai-assistance)).
 7. Whether Windows guests on KVM hosts come before the native Windows executor (`TODO.md` N00 assumes so; the owner confirms), and whether one VMM (Cloud Hypervisor) serves Linux guests too, only if M02 measures it matching Firecracker within noise ([16.8](#168-microvm-execution-on-kvm-hosts)).
@@ -514,7 +503,6 @@ Inspected 2026-09-13; pin versions and recheck exact behavior during implementat
 - [Pilot workloads](docs/pilot-repositories.md): the three upstream projects' workflow files read through the GitHub API on 2026-10-22.
 - [Blacksmith](https://www.blacksmith.sh/): vendor emphasizes fast hardware, colocated caches, persistent NVMe layers, microVM startup, and observability. Vendor claims are not independent benchmarks.
 - [Detailed performance research](docs/performance-research.md): Blacksmith technical docs/blogs, Depot architecture/cache/boot engineering, Bazel/Go cache semantics. [Auth research](docs/auth-and-secrets.md): native-app OAuth, device grant, and versioned MCP authorization specification.
-- [Tailcat README/source](https://github.com/tailscale/tailcat): Go CLI/library, account-free NAT transport, owned DERP, keys/forwarding, explicit instability; read through GitHub API. See [feasibility probes](docs/feasibility-probes.md#4-tailcat-unattended-connectivity).
 - Verification references to recheck when behavior matters: [Checks](https://docs.github.com/en/rest/checks/runs), [webhooks](https://docs.github.com/en/webhooks/webhook-events-and-payloads), [SQLite WAL](https://www.sqlite.org/wal.html), [backup](https://www.sqlite.org/backup.html), [Woodpecker](https://woodpecker-ci.org/docs/intro), [MCP specification](https://modelcontextprotocol.io/specification/latest). This plan is not an implementation conformance report.
 - Sources for section 16 are listed in [16.7](#167-sources-for-section-16).
 
@@ -548,7 +536,7 @@ Default proposal: the native job-object executor with per-slot accounts is the f
 - **Git checkout.** `sentinel-git` with Git for Windows; `core.autocrlf=false`, `core.longpaths=true` and `core.symlinks=false` forced on the checkout so the tested bytes are the commit's (the K04 `autocrlf` breakage is the known failure); credentials stay in the one helper discipline, never in the URL or the job environment.
 - **Cache.** `Os::Windows` joins the cache scope, so Linux and Windows entries never mix. On ReFS (including Dev Drive) writable clones use block cloning (`FSCTL_DUPLICATE_EXTENTS_TO_FILE`), the reflink equivalent; on NTFS the safe bounded copy, reported as such. Sentinel never changes Defender, Dev Drive trust or other machine settings itself: the operator guide documents a Dev Drive for `<data_dir>` and its antivirus mode, and `doctor` reports what it finds.
 - **Toolchains.** Native jobs have no image: the job declares `runs_on: {os: windows, …}` and the toolchain versions it requires; the worker reports installed toolchains as capability labels and records the resolved versions in the attempt's provenance. A version mismatch is a placement refusal with the missing capability named, never a silent substitute.
-- **Worker link.** The same pinned mutual-TLS protocol ([worker link](docs/worker-link.md)); `Hello`/`Profile` gain `os` and the Windows build number under [compatibility](docs/compatibility.md). Identity and enrollment files live under `%ProgramData%\Sentinel\worker`, ACL'd to the service account. Direct TLS first; Tailcat only after its Windows helper passes the Q07 tests.
+- **Worker link.** The same pinned mutual-TLS protocol ([workers](docs/workers.md)); `Hello`/`Profile` gain `os` and the Windows build number under [compatibility](docs/compatibility.md). Identity and enrollment files live under `%ProgramData%\Sentinel\worker`, ACL'd to the service account.
 - **Labels.** Detected and reported: `os=windows`, `windows.build`, `arch`, `fs=refs|ntfs`, `devdrive`, `shell.pwsh`, `shell.bash`, toolchains (`go`, `rust`, `msvc`, `jdk`) with versions; operator labels beside them. The pipeline schema gains `runs_on.os` (default `linux`).
 - **Packaging.** `sentinel.exe worker` built with the `worker` feature for `x86_64-pc-windows-msvc` (then `aarch64`); a Windows service through the Service Control Manager under a virtual account (`NT SERVICE\sentinel-worker`); `sentinel worker install-service` creates the slot accounts and the service and is the only command that needs elevation; an MSI or signed zip in V01's release set.
 

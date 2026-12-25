@@ -1,6 +1,6 @@
 # Logs: frames, spool, acknowledgement and redaction
 
-Implemented in `sentinel-protocol::logs` (the frame and record encoding), `sentinel-worker::{redact, spool, logpipe}` (the worker side), `sentinel-store::logs` (the controller's segmented log files), the `Log`/`LogEnd`/`LogAck`/`LogEndAck`/`LogRefused` messages of the [worker link](worker-link.md), and `sentinel admin logs`.
+Implemented in `sentinel-protocol::logs` (the frame and record encoding), `sentinel-worker::{redact, spool, logpipe}` (the worker side), `sentinel-store::logs` (the controller's segmented log files), the `Log`/`LogEnd`/`LogAck`/`LogEndAck`/`LogRefused` messages of the [workers](workers.md), and `sentinel admin logs`.
 
 ## The path a byte takes
 

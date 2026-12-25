@@ -23,7 +23,6 @@ Root prepares the host once beforehand, outside this script: [`bench/hosts/align
 | | `licenses` | `scripts/release/check-inventory.sh`: the dependency policy, and whether `THIRD-PARTY-LICENSES.md` is current |
 | | `test-linux`, `test-cli` | the two full suites |
 | `reference-host` | `podman` | the rootless-Podman worker suites with `SENTINEL_PODMAN_TESTS=1`: `podman`, `end_to_end`, `images`, `executor_faults`, `prefetch`, `slice`, `secret_isolation`, `recovery` |
-| | `bootstrap` | the ignored `worker_bootstrap_script` tests |
 | | `git-fixtures` | `scripts/git-fixtures/run.sh exercise` over the whole fixture matrix, then the `git_fixtures` binary |
 | | `web` | `pnpm -C web install`, `typecheck`, `build`, `test:unit` |
 | | `browser` | the browser suite, `--browser-runs` times in a row (default 5) |

@@ -48,6 +48,7 @@ Record of 2026-10-28 on the reference host (AMD EPYC 9645, 12 vCPUs, kernel 7.0)
 useradd --system --home-dir /var/lib/sentinel --shell /usr/sbin/nologin sentinel
 tar -xzf sentinel-<version>-<arch>-linux-server.tar.gz
 install -D -m 0755 sentinel-*/bin/sentinel /opt/sentinel/bin/sentinel
+cp -r --no-preserve=mode sentinel-*/workers /opt/sentinel/   # what the controller installs on machines that join
 install -d -o root -g sentinel -m 0750 /etc/sentinel
 install -o root -g sentinel -m 0640 sentinel-*/examples/server.toml /etc/sentinel/server.toml
 install -m 0644 sentinel-*/examples/sentinel-server.service /etc/systemd/system/
@@ -67,7 +68,7 @@ systemctl enable --now sentinel-server
 - **Secrets.** The master key is `<data_dir>/master.key` because the controller reads it from that path only. The files the configuration names (GitHub App key, sign-in client secret, S3 and Resend credentials) must be owned by `sentinel` with mode `0600`; the controller refuses others. Under `ProtectSystem=strict` the service can read them but not rewrite them from `/etc`. The configuration file itself holds no credentials ([configuration](configuration.md)) and is root-owned, group-readable.
 - **Restart.** `Restart=on-failure` after two seconds; exit status 2 (configuration error) is not retried, and more than five starts in five minutes stop the unit. `TimeoutStopSec=30s` covers the controller's own bounds (links 2 s, store drain 5 s).
 - **Limits.** `MemoryMax=4G`, `TasksMax=4096`, `LimitNOFILE=65536`, `LimitCORE=0`. These are starting points for one host, not measured ceilings (an idle controller measures about 21 MiB, [`bench/r06-idle.jsonl`](../bench/r06-idle.jsonl)); change them with `systemctl edit`.
-- **Sandbox.** No capabilities, `NoNewPrivileges`, `ProtectSystem=strict` with only the state directory writable, `ProtectHome`, private `/tmp` and `/dev`, kernel tunables, modules, logs, control groups, clock and hostname protected, `RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK`, namespaces and realtime restricted, `MemoryDenyWriteExecute`, and `@system-service` minus `@privileged @resources` system calls. `AF_NETLINK` is for the optional Tailcat helper; the helper under this sandbox has not been exercised. A `[backup] dir` or any other location outside the data directory needs `ReadWritePaths=` (the unit carries the line commented out).
+- **Sandbox.** No capabilities, `NoNewPrivileges`, `ProtectSystem=strict` with only the state directory writable, `ProtectHome`, private `/tmp` and `/dev`, kernel tunables, modules, logs, control groups, clock and hostname protected, `RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK`, namespaces and realtime restricted, `MemoryDenyWriteExecute`, and `@system-service` minus `@privileged @resources` system calls. `AF_NETLINK` is for listing the machine's addresses. A `[backup] dir` or any other location outside the data directory needs `ReadWritePaths=` (the unit carries the line commented out).
 
 The web unit, [`examples/sentinel-web.service`](../examples/sentinel-web.service), orders itself after this one and runs as its own account, `sentinel-web` (`useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin sentinel-web`). It parses requests from the Internet, so it never shares the controller's account, and its sandbox hides the controller's and the worker's directories.
 
@@ -81,55 +82,25 @@ as an unprivileged user with a user systemd instance (SQLite calls `fchown` when
 
 ## A worker as a systemd service
 
-[`examples/sentinel-worker.service`](../examples/sentinel-worker.service) runs `sentinel worker` (the rootless-Podman executor, optionally the Firecracker executor and the Tailcat helper) under its own `sentinel-worker` account and `/var/lib/sentinel-worker`. It shares nothing with the controller unit: a worker host has no database and no master key, and a job that escapes its container reaches an account with neither.
+The [installer](workers.md) makes the account, writes the unit and starts it. This section is for whoever builds machines without it: [`examples/sentinel-worker.service`](../examples/sentinel-worker.service) is the unit it writes, and its header has the commands that make the account. The unit runs `sentinel worker` under its own `sentinel-worker` account and `/var/lib/sentinel-worker` and shares nothing with the controller: a worker machine has no database and no master key, and a job that escapes its container reaches an account with neither.
 
-The account is unprivileged and the unit **refuses to run as root**: a first `ExecStartPre` exits with status 2 (a configuration error, never retried) when the effective user id is 0, whatever `User=` was edited to. Rootless Podman needs three things from the account, none of which the unit can create by itself:
+The account is unprivileged and the unit **refuses to run as root**: a first `ExecStartPre` exits with status 2 (never retried) when the effective user id is 0, whatever `User=` was edited to. Rootless Podman needs from the account:
 
 - **Subordinate ids** that overlap no other account (`/etc/subuid`, `/etc/subgid`), and the setuid `newuidmap`/`newgidmap` helpers (package `uidmap`).
-- **A user manager** (`user@<uid>.service`), started by `loginctl enable-linger`. Job limits are enforced by a systemd user scope per job that the executor creates over the account's user bus (`systemd-run --user --scope`, also the microVM executor's cgroup); without the manager there is no `XDG_RUNTIME_DIR` and no limits, so the unit's second `ExecStartPre` refuses to start (status 1, retried: at boot the manager may still be coming up).
-- **`/dev/kvm`** for microVMs, on a host that has it: add the account to the `kvm` group. The x86_64 worker package carries Firecracker, the guest kernel and the agent: `microvm/install.sh` puts them where `examples/worker.toml` expects them ([releasing](releasing.md#microvm-assets)). Omit `[microvm]` elsewhere.
+- **A user manager** (`user@<uid>.service`), started by `loginctl enable-linger`. Job limits are enforced by a systemd user scope per job that the executor creates over the account's user bus; without it the unit's second `ExecStartPre` refuses to start (status 1, retried: at boot the manager may still be coming up).
+- **`/dev/kvm`** for microVMs, on a machine that has it: add the account to the group that owns the device.
 
-```sh
-useradd --system --create-home --home-dir /var/lib/sentinel-worker \
-        --shell /usr/sbin/nologin sentinel-worker
-usermod --add-subuids 300000-365535 --add-subgids 300000-365535 sentinel-worker
-loginctl enable-linger sentinel-worker
-tar -xzf sentinel-<version>-<arch>-linux-worker.tar.gz
-install -D -m 0755 sentinel-*/bin/sentinel /opt/sentinel/bin/sentinel
-install -d -o root -g sentinel-worker -m 0750 /etc/sentinel
-install -o root -g sentinel-worker -m 0640 sentinel-*/examples/worker.toml /etc/sentinel/worker.toml
-install -m 0644 sentinel-*/examples/sentinel-worker.service /etc/systemd/system/
-```
-
-The home directory is the data directory on purpose: Podman keeps its images and containers under `~/.local/share/containers`, so one writable tree (`StateDirectory=sentinel-worker`) holds everything and `ProtectHome=read-only` needs no exception. Pick subordinate id ranges that do not collide with existing ones (`/etc/subuid`, `/etc/subgid`).
-
-A system unit cannot name the account's numeric id, so the wiring to its user manager is a drop-in written once at install time:
-
-```sh
-uid=$(id -u sentinel-worker)
-install -d /etc/systemd/system/sentinel-worker.service.d
-cat >/etc/systemd/system/sentinel-worker.service.d/session.conf <<EOF
-[Unit]
-Requires=user@$uid.service
-After=user@$uid.service
-[Service]
-Environment=XDG_RUNTIME_DIR=/run/user/$uid
-Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$uid/bus
-ReadWritePaths=/run/user/$uid
-EOF
-systemctl daemon-reload
-```
-
-Edit `/etc/sentinel/worker.toml` (controller address and fingerprint, enrollment, [configuration](configuration.md)), check it as the account (`runuser -u sentinel-worker -- /opt/sentinel/bin/sentinel worker --check --config /etc/sentinel/worker.toml --data-dir /var/lib/sentinel-worker`), then `systemctl enable --now sentinel-worker`. `ReadWritePaths` is there because `ProtectSystem=strict` would otherwise make the runtime directory read-only, and Podman keeps its run state in it.
+The home directory is the data directory on purpose: Podman keeps its images and containers under `~/.local/share/containers`, so one writable tree (`StateDirectory=sentinel-worker`) holds everything and `ProtectHome=read-only` needs no exception.
 
 What the unit sets:
 
-- **Ordering.** After `network-online.target` only. The Tailcat helper is a child process of the worker (`[tailcat]` in `worker.toml`), not a unit, so there is no helper unit to order against; a worker redials with back-off until the controller answers. On the controller's own host add `After=sentinel-server.service` in a drop-in so a boot does not spend its first back-off on a controller that is still starting.
-- **Restart.** As the controller: `Restart=on-failure` after two seconds, status 2 (a configuration error, or a controller that refuses this worker for good: not enrolled, revoked) not retried, five starts in five minutes stop the unit. `TimeoutStopSec=60s` covers a drain (attempts handed back, sessions closed in 2 s, store drained in 5 s).
-- **Limits.** `MemoryMax=2G`, `TasksMax=4096`, `LimitNOFILE=65536`, `LimitCORE=0`: starting points for the worker process, its `git` and `podman` clients and the helper. **Jobs are not in this cgroup**: each runs in a user scope under `user@<uid>.service`, limited by its own job resources and by the worker's `cpu_millis` and `memory_bytes`. To cap the account as a whole, set `CPUQuota=`, `MemoryMax=` and `TasksMax=` on `user-<uid>.slice` with `systemctl set-property`.
+- **Ordering.** After `network-online.target` and the account's user manager; a worker redials with back-off until the controller answers. On the controller's own machine add `After=sentinel-server.service` in a drop-in.
+- **Readiness.** `Type=notify`: the unit is started when the worker can run jobs, whether or not its controller answers, and `systemctl status` shows how the link stands.
+- **Restart.** As the controller: `Restart=on-failure` after two seconds, status 2 (a configuration error) and 3 (the controller no longer knows this worker) not retried, five starts in five minutes stop the unit. `TimeoutStopSec=60s` covers a drain (attempts handed back, sessions closed in 2 s, store drained in 5 s).
+- **Limits.** `MemoryMax=2G`, `TasksMax=4096`, `LimitNOFILE=65536`, `LimitCORE=0`: starting points for the worker process, and its `git` and `podman` clients. **Jobs are not in this cgroup**: each runs in a user scope under `user@<uid>.service`, limited by its own job resources and by the worker's `cpu_millis` and `memory_bytes`. To cap the account as a whole, set `CPUQuota=`, `MemoryMax=` and `TasksMax=` on `user-<uid>.slice` with `systemctl set-property`.
 - **Sandbox.** Weaker than the controller's, on purpose. Left on: `ProtectSystem=strict` (state directory and `/run/user/<uid>` writable), `ProtectHome=read-only` (`yes` would hide `/run/user`), private `/tmp`, private mounts, `RemoveIPC`, `DevicePolicy=closed` allowing only `/dev/fuse` (fuse-overlayfs), `/dev/net/tun` (pasta, `job_network = "egress"`) and `/dev/kvm`, and a capability bounding set of `CAP_SETUID CAP_SETGID CAP_DAC_OVERRIDE CAP_SYS_ADMIN`. Left out: `NoNewPrivileges` (it disables the setuid helpers), `PrivateDevices`, the `Protect*` kernel switches and `RestrictNamespaces` (rootless Podman is built on user and mount namespaces), and every seccomp-based directive (`SystemCallFilter`, `MemoryDenyWriteExecute`, `RestrictAddressFamilies`): the filter would be inherited by every job process through conmon. `TMPDIR` is `/var/lib/sentinel-worker/tmp`, so image layers are staged on the data disk. `scripts/release/check-worker-unit.sh` fails if `systemd-analyze security` scores the unit worse than 7.0.
 
-The system-scope unit and its drop-in as files have been checked by `systemd-analyze verify` and `security` only; they have not been installed and started on a host. The sandbox itself was exercised as a transient system service with the unit's account switch, capability bounding set, `ProtectSystem=strict`, `ProtectHome=read-only`, private `/tmp` and mounts, `RemoveIPC`, device policy and caps and the user manager's `XDG_RUNTIME_DIR` and bus: rootless Podman 5.7.0 on systemd 259 started a container with `--memory` and `--cpus` limits through the account's user scope and exited 0. One thing the probe taught: `PrivateTmp=yes` hides `/var/tmp`, so a `ReadWritePaths=` or data directory under `/tmp` or `/var/tmp` fails with status 226/NAMESPACE; keep the data directory elsewhere (the default `/var/lib/sentinel-worker` is).
+The unit has been checked by `systemd-analyze verify` and `security` only; they have not been installed and started on a host. The sandbox itself was exercised as a transient system service with the unit's account switch, capability bounding set, `ProtectSystem=strict`, `ProtectHome=read-only`, private `/tmp` and mounts, `RemoveIPC`, device policy and caps and the user manager's `XDG_RUNTIME_DIR` and bus: rootless Podman 5.7.0 on systemd 259 started a container with `--memory` and `--cpus` limits through the account's user scope and exited 0. One thing the probe taught: `PrivateTmp=yes` hides `/var/tmp`, so a `ReadWritePaths=` or data directory under `/tmp` or `/var/tmp` fails with status 226/NAMESPACE; keep the data directory elsewhere (the default `/var/lib/sentinel-worker` is).
 
 ### A user unit instead
 
@@ -202,8 +173,10 @@ A worker container carries its own rootless Podman, because jobs run in containe
 ```sh
 tar -xzf sentinel-<version>-<arch>-linux-worker.tar.gz && cd sentinel-*/
 podman build -f examples/Containerfile.worker -t localhost/sentinel-worker:<version> .
-cp examples/worker.toml examples/compose.worker.yaml .   # edit worker.toml: controller, fingerprint, enrollment
-SENTINEL_VERSION=<version> podman compose -f compose.worker.yaml up -d
+cp examples/compose.worker.yaml . && export SENTINEL_VERSION=<version>
+podman compose -f compose.worker.yaml run --rm -T worker worker enroll --controller-url https://ci.example.com \
+  --config /var/lib/sentinel-worker/worker.toml --data-dir /var/lib/sentinel-worker < secret-file
+podman compose -f compose.worker.yaml up -d
 ```
 
 - **Run it from a rootless Podman account** with subordinate ids and `newuidmap`, as for [the unit](#a-worker-as-a-systemd-service). Inside the image the `sentinel-worker` user (uid 10002) has its own range, `20000:30000`, taken from the ids the outer user namespace has (a range above its 65,536 ids makes `newuidmap` fail).
@@ -225,7 +198,7 @@ Sentinel speaks plain HTTP on `api_listen` (loopback by default) and does not te
 | Traffic | Port | Through the proxy? |
 |---|---|---|
 | Browser, CLI, MCP, OAuth, GitHub webhooks | `api_listen` (7080), or `sentinel-web` (3000) in front of it | Yes: HTTPS to the proxy, HTTP to loopback |
-| Worker link | `listen` (7443) | **No.** It is its own TLS (a self-signed certificate pinned by fingerprint, or [Tailcat](configuration.md#optional-tailcat-transport)). Expose it on the private address workers reach, or not at all; do not put an HTTP proxy in front of it |
+| Worker link | `listen` (7443) | **No.** It is its own TLS (a self-signed certificate pinned by fingerprint). Open the port to your workers, or listen on a private network's address only ([workers](workers.md)); do not put an HTTP proxy in front of it |
 
 [`examples/sentinel.nginx.conf`](../examples/sentinel.nginx.conf) and [`examples/Caddyfile`](../examples/Caddyfile) are complete, equivalent configurations for the layout the units use (proxy to `sentinel-web` on `127.0.0.1:3000`, which forwards to the controller). What they set, and why:
 
@@ -276,7 +249,7 @@ Everything except GitHub works with no public name, no certificate and no outbou
 2. **Identity and namespace, on the host:** `sentinel admin bootstrap --data-dir D --username root` (password on standard input), `sentinel admin key create --data-dir D` (the master key that seals source credentials), `sentinel admin tenant create --data-dir D --slug acme` (prints the `tnt_` id), `sentinel admin pool create --data-dir D --name local --tenant acme`. `sentinel admin status` names the administrator's `usr_` id for `--actor`. `sentinel admin token issue …` makes CLI credentials; a super administrator is not a member of the tenant, so API reads under `/tenants/acme/…` answer `not_found` until the account is added to it (the host-local `admin` commands and the controller log are the view meanwhile).
 3. **A source that needs no GitHub.** A binding's remote is `https://` or `ssh://` only: a local path or a `file://` URL is **not** accepted, so a repository on the same host is served over SSH (or HTTPS with your own CA). Approve the authority in `<D>/source-destinations.json` (`["ssh://git@127.0.0.1:2222"]`), then `sentinel admin source create --actor usr_… --data-dir D --tenant tnt_… --name app` and `… bind --repo rep_… --expected 0` with the binding JSON on standard input (`remote`, `allowed_refs`, `pipeline_path`, `trust` as the `known_hosts` line of the host key, `[127.0.0.1]:2222 ssh-ed25519 …` for a non-default port, and `{"Ssh":{"private_key":"…"}}`), then `… hook-token --repo rep_…` for the repository's intake secret ([sources](sources.md#commands)).
 4. **Events.** Install [`examples/hooks/post-receive`](../examples/hooks/post-receive) in the bare repository with a `sentinel-hook.env` beside it whose `SENTINEL_INTAKE_URL` is `http://127.0.0.1:7080/api/v1/intake/rep_…` (plain HTTP is acceptable on loopback; the hook secret is a bearer credential, so use HTTPS anywhere else). A push then reaches intake inside the push's own `post-receive` window. Bounded `git ls-remote` polling (`sentinel admin source poll`) is the alternative. There is no webhook and no public address.
-5. **A worker** on the same machine: `sentinel admin worker enroll --data-dir D --pool local > enrollment` (mode `0600`) before or after the controller starts, then in `worker.toml` `controller = "127.0.0.1:7443"`, `controller_fingerprint` (logged by the controller at `link_listening`) and `enrollment_file`. Tailcat and any DERP server are optional and off by default. A worker on another machine of the same network uses the controller's private address in `listen` and `controller`, still direct TLS with the pinned fingerprint.
+5. **A worker** on the same machine: `sentinel admin worker enroll --data-dir D --pool local > secret-file` before the controller starts, then, with it running, `sentinel worker enroll --controller-url http://127.0.0.1:7080 --config worker.toml --data-dir W < secret-file` as the worker's account and `sentinel worker --config worker.toml`. A worker on another machine needs `public_url` over HTTPS ([workers](workers.md)).
 6. **Images.** Jobs run pinned `name@sha256:…` images and the worker asks `podman image exists` before pulling ([executor](executor.md#the-image-pull)); an anonymous pull of a resident digest does not contact the registry. On a host with no outbound network, pull the images into the worker account's Podman store beforehand (or `podman load` them). Job containers have no network anyway unless the worker sets `job_network = "egress"`.
 
 Unavailable locally by design: GitHub sign-in, the GitHub webhook and GitHub Checks (GitHub must reach you and you must reach GitHub), email delivery (`sentinel admin invite` and `account` mint links instead), and the remote cache's S3 backend unless the endpoint is local.
@@ -288,6 +261,6 @@ Unavailable locally by design: GitHub sign-in, the GitHub webhook and GitHub Che
 Findings, 2026-10-29, on the reference host (x86_64, no nested KVM; kernel 7.0; Podman 5.7.0; the 0.1.0-dev release packages of this branch; an unprivileged account with private Podman storage; `unshare --net` with only `lo`):
 
 - **No network was used.** In the namespace `ip route` was empty and both `curl https://github.com` (name resolution failed) and `curl https://1.1.1.1` (no route: the connection failed at once) failed. The controller logged `mail_disabled` and `checks_disabled` and made no attempt to leave the host.
-- **A run completed.** The bootstrap, key, tenant, pool, source, hook-token and enrollment commands succeeded in that order; the worker enrolled on first connect (`link_connected`, `executor_ready`); a push over SSH ran the hook; intake settled the delivery `dispatched:run_…`; the worker's attempt started and finished `Passed` in about 0.9 s (image resident, `--network none`: `/proc/net/dev` inside the job listed `lo` only); `sentinel admin logs --attempt` printed the step's output; the worker and then the controller stopped on `SIGTERM` with exit 0.
+- **A run completed.** The bootstrap, key, tenant, pool, source, hook-token and enrollment commands succeeded in that order; the worker connected (`link_connected`, `executor_ready`); a push over SSH ran the hook; intake settled the delivery `dispatched:run_…`; the worker's attempt started and finished `Passed` in about 0.9 s (image resident, `--network none`: `/proc/net/dev` inside the job listed `lo` only); `sentinel admin logs --attempt` printed the step's output; the worker and then the controller stopped on `SIGTERM` with exit 0.
 - **Rough edges found.** (a) Rootless Podman fell back to the `cgroupfs` cgroup manager because the account had no systemd user session in that shell (a warning, not a failure). (b) A super administrator cannot read tenant runs through the API without membership (above); the first draft of this guide assumed it could. (c) A `file://` or local-path source does not exist, contrary to what an earlier version of this section said; the SSH source is the supported local one.
-- **Not covered:** a second machine, the Tailcat transport, polling instead of the hook, an `https://` source, and a restart of either process mid-run.
+- **Not covered:** a second machine, polling instead of the hook, an `https://` source, and a restart of either process mid-run.
