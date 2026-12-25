@@ -146,7 +146,7 @@ run_stage recovery plain $NX -p sentinel-store --test backup --test backup_drill
 
 # --- tenancy and loss ------------------------------------------------------------------------
 run_stage revocation plain $NX -p sentinel-store --test tenancy --test tenant_access --test tenancy_isolation --test cross_tenant --test local_auth --test oauth_service --test oauth_tokens -p sentinel-api --test tenant_isolation -p sentinel --test tenant_isolation -p sentinel-link --test fleet
-run_stage worker-loss plain $NX -p sentinel-store --test dispatch --test execution --test fleet --test faults -p sentinel-link --test link --test hardening --test handoff --test duplicate
+run_stage worker-loss plain $NX -p sentinel-store --test dispatch --test execution --test fleet --test faults -p sentinel-link --test link --test hardening --test listener --test duplicate
 
 # --- secrets, caches, diagnostics ------------------------------------------------------------
 if [ $podman_ok = 1 ]; then
