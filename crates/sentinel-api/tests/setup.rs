@@ -180,6 +180,7 @@ fn a_wrong_expired_or_malformed_token_is_one_refusal_and_creates_nothing() {
         let (status, _, answer) = post(&f, "/api/v1/setup", &body(presented));
         assert_eq!(status, 403, "{answer}");
         assert_eq!(answer["message"], "setup token refused");
+        assert_eq!(answer["details"]["reason"], "setup_token");
     }
     assert!(f.store.read(setup::is_open).unwrap());
 
@@ -298,7 +299,7 @@ fn a_locked_setup_is_escaped_by_the_host_local_bootstrap() {
 fn setup_refuses_a_foreign_origin_and_a_form_body() {
     let f = fresh();
     let token = setup::issue(&f.store, UnixMillis::now()).unwrap().unwrap();
-    let (status, _, _) = call(
+    let (status, _, answer) = call(
         &f.base,
         "POST",
         "/api/v1/setup",
@@ -306,6 +307,7 @@ fn setup_refuses_a_foreign_origin_and_a_form_body() {
         &[("origin", "https://evil.example")],
     );
     assert_eq!(status, 403);
+    assert_eq!(answer["details"]["reason"], "wrong_origin");
     assert!(f.store.read(setup::is_open).unwrap());
 }
 
