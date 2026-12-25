@@ -298,6 +298,75 @@ fn procs(cgroup: &std::path::Path) -> Vec<i32> {
         .collect()
 }
 
+/// The kernel compares what processes use, and a step's shell uses as little as the keepalive.
+#[test]
+#[ignore = "needs rootless Podman: SENTINEL_PODMAN_TESTS=1"]
+fn a_step_is_killed_for_memory_before_the_process_that_holds_the_container() {
+    require_podman();
+    let temp = tempfile::tempdir().unwrap();
+    podman::pull(
+        IMAGE,
+        &authfile(temp.path()),
+        &podman::Store::Shared,
+        Duration::from_secs(600),
+        &std::sync::atomic::AtomicBool::new(false),
+    )
+    .unwrap();
+    let attempt = AttemptId::new();
+    let ws = Workspace::create(temp.path(), attempt).unwrap();
+    let container = Container::start(
+        WorkerId::new(),
+        attempt,
+        IMAGE,
+        Limits {
+            cpu_millis: 500,
+            memory_bytes: 64 << 20,
+            pids: 32,
+            disk_bytes: 0,
+            lifetime_secs: 0,
+        },
+        ws.path(),
+        &[],
+        &podman::Store::Shared,
+        sentinel_worker::podman::Network::None,
+    )
+    .unwrap();
+    let _outer = RemoveOnFailure(container.name().to_owned());
+    let exit = container
+        .exec(&sh("cat /proc/self/oom_score /proc/1/oom_score", 30), &[])
+        .unwrap();
+    let scores: Vec<i32> = std::str::from_utf8(&exit.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| line.parse().unwrap())
+        .collect();
+    assert!(scores[0] > scores[1] + 100, "{scores:?}");
+
+    // A job can still make the kernel take the container; its count goes with its cgroup, the reason must not.
+    let cgroup = host_cgroup(container.name());
+    let exit = container
+        .exec(
+            &sh(
+                "echo 1000 > /proc/1/oom_score_adj; echo 0 > /proc/self/oom_score_adj; head -c 1000000000 /dev/zero | tail > /dev/null",
+                30,
+            ),
+            &[],
+        )
+        .unwrap();
+    assert_ne!(exit.code, Some(0));
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while cgroup.exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the container outlived the kill"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(container.oom_kills().unwrap() > 0);
+    container.destroy().unwrap();
+    ws.destroy().unwrap();
+}
+
 /// A runtime may nest an exec'd step in a child cgroup, so cancel must search the whole tree.
 #[test]
 #[ignore = "needs rootless Podman: SENTINEL_PODMAN_TESTS=1"]

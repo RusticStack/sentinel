@@ -451,8 +451,9 @@ fn a_condition_does_not_hash_the_checkout_when_the_copy_failed() {
     assert!(why.contains("could not be copied out"), "{why}");
 }
 
-/// Outgrows the job's memory in a child, whose death the shell survives.
-const OUTGROW: &str = "head -c 1000000000 /dev/zero | tail > /dev/null || true";
+/// Outgrows the job's memory in a child, whose death the shell survives. Some kernels kill once more before what the
+/// first kill freed is counted, and among small processes any may be next, so the children are made to go first.
+const OUTGROW: &str = "(echo 1000 > /proc/self/oom_score_adj; head -c 1000000000 /dev/zero | tail > /dev/null) || true";
 
 /// A step that went on after the kernel killed its child passed, but the job says so, and a later failure of another
 /// kind is not taken for that one.
