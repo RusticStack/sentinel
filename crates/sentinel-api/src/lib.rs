@@ -4,6 +4,7 @@ mod archive;
 pub mod auth;
 mod download_link;
 mod evidence;
+mod excerpt;
 mod github;
 mod github_app;
 mod http;
@@ -14,6 +15,7 @@ mod notices;
 mod oauth;
 mod outcomes;
 mod preview;
+mod reason;
 mod refresh;
 mod routes;
 mod secret_routes;
@@ -152,6 +154,18 @@ pub struct Options {
     pub notices_every: Option<std::time::Duration>,
     /// How often the test-outcome pass reads finished attempts' reports (default 60 s); a test shortens it.
     pub outcomes_every: Option<std::time::Duration>,
+    /// Reads a source file for an excerpt; without it there are none.
+    pub sources: Option<Sources>,
+}
+
+/// The intake's reader of source files, with the policy and the credentials it fetches a pipeline with.
+#[derive(Clone)]
+pub struct Sources(pub Arc<sentinel_intake::Resolver>);
+
+impl std::fmt::Debug for Sources {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Sources")
+    }
 }
 
 /// A callback the embedding controller hands the API.
@@ -197,6 +211,7 @@ pub(crate) struct State {
     pub exchanges: Outbound,
     pub requests: metrics::Requests,
     pub refresh: refresh::Refresh,
+    pub excerpts: excerpt::Excerpts,
 }
 
 #[derive(Default)]
@@ -366,6 +381,7 @@ impl Server {
             exchanges: Outbound::default(),
             requests: metrics::Requests::default(),
             refresh,
+            excerpts: excerpt::Excerpts::new(options.sources),
         });
         let conns = http::listen(
             listener,

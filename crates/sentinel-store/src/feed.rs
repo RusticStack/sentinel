@@ -2,28 +2,36 @@
 
 use std::{fmt, str::FromStr};
 
-use rusqlite::{Connection, ToSql};
+use rusqlite::{Connection, OptionalExtension, ToSql};
 use sentinel_core::{
-    RepoId, RunId, RunState, TenantId, UnixMillis,
+    JobState, RepoId, RunId, RunState, TenantId, UnixMillis,
     auth::{Permissions, Principal},
 };
 
 use crate::{
     Error, Result,
     auth::{repo_query, repo_scope},
-    codec::{decode_run_state, encode_run_state},
+    codec::{decode_run_state, decode_state, encode_run_state},
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Listed {
     pub id: RunId,
+    pub tenant_id: TenantId,
     pub tenant: String,
     pub repository: String,
     pub sha: String,
     pub created: UnixMillis,
+    /// See [`crate::status::RunStatus`] for the times.
+    pub started: Option<UnixMillis>,
+    pub finished: Option<UnixMillis>,
+    pub rerun: Option<UnixMillis>,
+    pub usual_ms: Option<i64>,
     pub state: RunState,
+    pub pipeline: Option<String>,
     pub trigger: Option<String>,
     pub ref_name: Option<String>,
+    pub head_ref: Option<String>,
     pub pr_number: Option<u64>,
     pub subject: Option<String>,
     pub author: Option<String>,
@@ -63,6 +71,8 @@ pub enum By<'a> {
     Pr(u64),
     /// 7 to 64 lower-case hex digits a commit starts with.
     Sha(&'a str),
+    /// Started by the reader, by hand or by a webhook that names the GitHub account linked to them.
+    Mine,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -82,27 +92,12 @@ pub struct Page {
 /// repository the principal may read, so its cost is the repositories times the page, whatever the number of runs.
 /// ?1 to ?4 are the principal, ?5 the repository, ?6 and ?7 the cursor, ?8 the rows, ?9 the state, ?10 and ?11 the
 /// ref, pull request or commit range.
-macro_rules! listing {
+macro_rules! newest {
     ($table:literal, $id:literal, $index:literal, $where:literal) => {
         concat!(
-            "WITH visible(tenant_id, repo_id, slug, name) AS MATERIALIZED (",
-            repo_query!(
-                "r.tenant_id, r.id, t.slug, r.name",
-                "AND (?5 IS NULL OR r.id = ?5)"
-            ),
-            "), page AS MATERIALIZED (
-                SELECT r.",
+            "SELECT x.",
             $id,
-            " AS id, r.created_ms AS at, v.slug, v.name
-                FROM visible v CROSS JOIN ",
-            $table,
-            " r
-                WHERE r.",
-            $id,
-            " IN (
-                    SELECT x.",
-            $id,
-            " FROM ",
+            " AS id FROM ",
             $table,
             " x INDEXED BY ",
             $index,
@@ -115,15 +110,44 @@ macro_rules! listing {
             ") < (?6, ?7)
                     ORDER BY x.created_ms DESC, x.",
             $id,
-            " DESC LIMIT ?8)
+            " DESC LIMIT ?8"
+        )
+    };
+}
+macro_rules! listing {
+    ($table:literal, $id:literal, $index:literal, $where:literal) => {
+        listing!($table, $id, newest!($table, $id, $index, $where))
+    };
+    ($table:literal, $id:literal, $($found:tt)+) => {
+        concat!(
+            "WITH visible(tenant_id, repo_id, slug, name) AS MATERIALIZED (",
+            repo_query!(
+                "r.tenant_id, r.id, t.slug, r.name",
+                "AND (?5 IS NULL OR r.id = ?5)"
+            ),
+            "), page AS MATERIALIZED (
+                SELECT r.",
+            $id,
+            " AS id, r.created_ms AS at, v.tenant_id, v.slug, v.name
+                FROM visible v CROSS JOIN ",
+            $table,
+            " r
+                WHERE r.",
+            $id,
+            " IN (
+                    ",
+            $($found)+,
+            ")
                 ORDER BY r.created_ms DESC, r.",
             $id,
             " DESC LIMIT ?8)
              SELECT page.id, page.at, page.slug, page.name, r.source_sha, r.created_ms, r.state,
-                p.trigger, p.ref_name, p.pr_number, d.subject, d.author
+                p.trigger, p.ref_name, p.pr_number, d.subject, d.author, page.tenant_id,
+                r.started_ms, r.finished_ms, r.rerun_ms, r.usual_ms, r.pipeline, q.head_ref
              FROM page CROSS JOIN runs r ON r.id = page.id
              LEFT JOIN run_provenance p ON p.run_id = page.id
              LEFT JOIN webhook_deliveries d ON d.id = p.delivery_id
+             LEFT JOIN pr_deliveries q ON q.delivery_id = p.delivery_id
              ORDER BY page.at DESC, page.id DESC"
         )
     };
@@ -142,6 +166,28 @@ const BY_PR: &str = listing!(
     "run_id",
     "provenance_by_pr",
     "x.pr_number = ?10 AND (?9 IS NULL OR ?9 = (SELECT state FROM runs WHERE id = x.run_id))"
+);
+// Two ways to have started a run, each with a page of its own index.
+const MINE: &str = listing!(
+    "run_provenance",
+    "run_id",
+    concat!(
+        "SELECT id FROM (",
+        newest!(
+            "run_provenance",
+            "run_id",
+            "provenance_by_actor",
+            "x.actor_user_id = ?1 AND (?9 IS NULL OR ?9 = (SELECT state FROM runs WHERE id = x.run_id))"
+        ),
+        ") UNION ALL SELECT id FROM (",
+        newest!(
+            "run_provenance",
+            "run_id",
+            "provenance_by_sender",
+            "x.sender_id = ?10 AND (?9 IS NULL OR ?9 = (SELECT state FROM runs WHERE id = x.run_id))"
+        ),
+        ")"
+    )
 );
 // Hex digits sort below 'g', so a prefix and the prefix with a 'g' bound every commit it starts.
 const BY_SHA: &str = listing!(
@@ -169,6 +215,7 @@ pub fn page(
     }
     let number;
     let upper;
+    let sender;
     let (sql, by, to): (&str, &dyn ToSql, &dyn ToSql) = match &filter.by {
         None if filter.state.is_some() => (BY_STATE, &None::<i64>, &None::<i64>),
         None => (NEWEST, &None::<i64>, &None::<i64>),
@@ -195,6 +242,13 @@ pub fn page(
             }
             upper = format!("{prefix}g");
             (BY_SHA, prefix, &upper)
+        }
+        Some(By::Mine) => {
+            sender = conn
+                .prepare_cached(LINKED_SQL)?
+                .query_row([principal.user.as_bytes()], |r| r.get::<_, i64>(0))
+                .optional()?;
+            (MINE, &sender, &None::<i64>)
         }
     };
     let (at, run) = after.map_or((i64::MAX, [0xff; 16]), |a| (a.at, *a.run.as_bytes()));
@@ -236,6 +290,13 @@ pub fn page(
             sha: r.get(4)?,
             created: UnixMillis(r.get(5)?),
             state: decode_run_state(r.get(6)?).ok_or(Error::Corrupt("run state"))?,
+            tenant_id: TenantId::from_bytes(r.get(12)?).map_err(|_| Error::Corrupt("tenant_id"))?,
+            started: r.get::<_, Option<i64>>(13)?.map(UnixMillis),
+            finished: r.get::<_, Option<i64>>(14)?.map(UnixMillis),
+            rerun: r.get::<_, Option<i64>>(15)?.map(UnixMillis),
+            usual_ms: r.get(16)?,
+            pipeline: r.get(17)?,
+            head_ref: r.get(18)?,
             trigger: r.get(7)?,
             ref_name: r.get(8)?,
             pr_number: r.get::<_, Option<i64>>(9)?.map(i64::unsigned_abs),
@@ -244,6 +305,39 @@ pub fn page(
         });
     }
     Ok(Page { runs, next: None })
+}
+
+/// The GitHub account a person signed in with, the newest when there are several.
+const LINKED_SQL: &str = "SELECT CAST(subject AS INTEGER) FROM external_identities
+    WHERE user_id = ?1 AND provider = 'github' ORDER BY created_ms DESC, subject LIMIT 1";
+
+/// One job of a run as a listing draws it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Shape {
+    pub name: String,
+    pub state: JobState,
+    /// When it could start, got a worker, began its first step and ended.
+    pub times: [Option<UnixMillis>; 4],
+}
+
+pub const SHAPES_SQL: &str =
+    "SELECT name, state_code, queued_ms, leased_ms, running_ms, terminal_ms
+    FROM jobs WHERE run_id = ?1 AND tenant_id = ?2 ORDER BY spec_index";
+
+/// The jobs of one run in the order of its pipeline.
+pub fn shapes(conn: &Connection, tenant: TenantId, run: RunId) -> Result<Vec<Shape>> {
+    let mut stmt = conn.prepare_cached(SHAPES_SQL)?;
+    let mut rows = stmt.query([run.as_bytes().as_slice(), tenant.as_bytes().as_slice()])?;
+    let mut out = Vec::new();
+    while let Some(r) = rows.next()? {
+        let ms = |i| Ok::<_, Error>(r.get::<_, Option<i64>>(i)?.map(UnixMillis));
+        out.push(Shape {
+            name: r.get(0)?,
+            state: decode_state(r.get(1)?).ok_or(Error::Corrupt("state_code"))?,
+            times: [ms(2)?, ms(3)?, ms(4)?, ms(5)?],
+        });
+    }
+    Ok(out)
 }
 
 #[cfg(test)]

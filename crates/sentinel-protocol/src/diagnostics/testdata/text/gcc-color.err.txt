@@ -1,0 +1,24 @@
+[01m[Kc/queue.c:[m[K In function ‘[01m[Kdepth[m[K’:
+[01m[Kc/queue.c:6:13:[m[K [01;31m[Kerror: [m[K‘[01m[Kstruct queue[m[K’ has no member named ‘[01m[Klength[m[K’
+    6 |     return q[01;31m[K->[m[Klength;
+      |             [01;31m[K^~[m[K
+[01m[Kc/queue.c:5:9:[m[K [01;35m[Kwarning: [m[Kunused variable ‘[01m[Kunused[m[K’ [[01;35m[K-Wunused-variable[m[K]
+    5 |     int [01;35m[Kunused[m[K;
+      |         [01;35m[K^~~~~~[m[K
+[01m[Kc/queue.c:[m[K In function ‘[01m[Kmain[m[K’:
+[01m[Kc/queue.c:11:20:[m[K [01;35m[Kwarning: [m[Kimplicit declaration of function ‘[01m[Kdept[m[K’; did you mean ‘[01m[Kdepth[m[K’? [[01;35m[K-Wimplicit-function-declaration[m[K]
+   11 |     printf("%d\n", [01;35m[Kdept[m[K(&q));
+      |                    [01;35m[K^~~~[m[K
+      |                    [32m[Kdepth[m[K
+[01m[Kc/queue.c:12:12:[m[K [01;31m[Kerror: [m[K‘[01m[Kmissing[m[K’ undeclared (first use in this function)
+   12 |     return [01;31m[Kmissing[m[K;
+      |            [01;31m[K^~~~~~~[m[K
+[01m[Kc/queue.c:12:12:[m[K [01;36m[Knote: [m[Keach undeclared identifier is reported only once for each function it appears in
+[01m[Kc/queue.c:[m[K In function ‘[01m[Kdepth[m[K’:
+[01m[Kc/queue.c:7:1:[m[K [01;35m[Kwarning: [m[Kcontrol reaches end of non-void function [[01;35m[K-Wreturn-type[m[K]
+    7 | [01;35m[K}[m[K
+      | [01;35m[K^[m[K
+[01m[Kc/queue.c:[m[K At top level:
+[01m[Kc/queue.c:4:12:[m[K [01;35m[Kwarning: [m[K‘[01m[Kdepth[m[K’ defined but not used [[01;35m[K-Wunused-function[m[K]
+    4 | static int [01;35m[Kdepth[m[K(struct queue *q) {
+      |            [01;35m[K^~~~~[m[K

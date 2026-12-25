@@ -2,13 +2,14 @@
 
 use rusqlite::{Connection, OptionalExtension, params};
 use sentinel_core::{
-    PoolId, RepoId, TenantId, UnixMillis, UserId, WorkerId,
-    auth::{Principal, Role},
+    AttemptId, JobId, JobState, PoolId, RepoId, RunId, TenantId, UnixMillis, UserId, WorkerId,
+    auth::{Permissions, Principal, Role},
 };
 
 use crate::{
     Error, Result,
-    auth::{self, Authority},
+    auth::{self, Authority, repo_query},
+    codec::decode_state,
     dispatch::{self, Capacity},
     local_auth::{self, AuditRecord},
     operations,
@@ -327,6 +328,151 @@ pub fn sync(
         });
     }
     Ok(out)
+}
+
+/// An attempt that held a worker's capacity, of a repository the reader may read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkerJob {
+    pub attempt: AttemptId,
+    pub job: JobId,
+    pub name: String,
+    pub run: RunId,
+    pub tenant: String,
+    pub repository: String,
+    /// The job's, or `None` when a later attempt of the job has begun: the state is then not this attempt's.
+    pub state: Option<JobState>,
+    pub cpu_millis: i64,
+    pub memory_bytes: i64,
+    pub from: UnixMillis,
+    pub to: Option<UnixMillis>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkerJobs {
+    pub name: String,
+    /// Oldest first.
+    pub jobs: Vec<WorkerJob>,
+    /// There were more; these are the newest.
+    pub truncated: bool,
+    /// What the worker holds now for repositories the reader may not read: how many attempts, how much CPU.
+    pub others: (i64, i64),
+}
+
+/// ?1 to ?4 the reader, ?5 the worker, ?6 the start, ?7 the rows. Held attempts and released ones have an index each, so
+/// the cost follows what the worker ran in that time.
+const WORKER_JOBS_SQL: &str = concat!(
+    "WITH visible(repo_id, slug, name) AS MATERIALIZED (",
+    repo_query!("r.id, t.slug, r.name", ""),
+    "), held AS (
+        SELECT id FROM attempts INDEXED BY attempts_held_by_worker
+        WHERE worker_id = ?5 AND released_ms IS NULL
+        UNION ALL
+        SELECT id FROM attempts INDEXED BY attempts_released_by_worker
+        WHERE worker_id = ?5 AND released_ms >= ?6)
+     SELECT a.id, a.job_id, j.name, j.run_id, v.slug, v.name,
+            CASE WHEN a.fence = j.fence AND j.leased_ms IS NOT NULL THEN j.state_code END,
+            a.cpu_millis, a.memory_bytes, a.offered_ms, a.released_ms
+     FROM held h CROSS JOIN attempts a ON a.id = h.id
+     JOIN visible v ON v.repo_id = a.repo_id
+     JOIN jobs j ON j.id = a.job_id
+     ORDER BY a.offered_ms DESC, a.id DESC LIMIT ?7"
+);
+const WORKER_OTHERS_SQL: &str = concat!(
+    "WITH visible(repo_id) AS MATERIALIZED (",
+    repo_query!("r.id", ""),
+    ")
+     SELECT COUNT(*), COALESCE(SUM(a.cpu_millis), 0) FROM attempts a INDEXED BY attempts_held_by_worker
+     WHERE a.worker_id = ?5 AND a.released_ms IS NULL AND a.repo_id NOT IN (SELECT repo_id FROM visible)"
+);
+
+/// What a worker ran since `since`. The worker is one of a pool some organization of the reader may use, or the reader
+/// administers the platform; any other is `NotFound`.
+pub fn worker_jobs(
+    conn: &Connection,
+    principal: Principal,
+    worker: WorkerId,
+    since: UnixMillis,
+    limit: u16,
+) -> Result<WorkerJobs> {
+    crate::auth::repo_scope(principal, Permissions::READ)?;
+    let tenant = principal.tenant.as_ref().map(TenantId::as_bytes);
+    let repo = principal.repo.as_ref().map(RepoId::as_bytes);
+    let name = conn
+        .prepare_cached(
+            "SELECT w.name FROM workers w JOIN pools p ON p.id = w.pool_id
+             WHERE w.id = ?2 AND w.revoked_ms IS NULL AND (?5 OR EXISTS(
+                SELECT 1 FROM memberships m
+                JOIN users u ON u.id = m.user_id AND u.active = 1
+                JOIN tenants t ON t.id = m.tenant_id AND t.active = 1
+                LEFT JOIN pool_grants g ON g.pool_id = p.id AND g.tenant_id = t.id
+                WHERE m.user_id = ?1 AND (?3 IS NULL OR t.id = ?3)
+                  AND (?4 IS NULL OR EXISTS(SELECT 1 FROM repos r WHERE r.id = ?4 AND r.tenant_id = t.id))
+                  AND (p.owner_tenant_id = t.id OR g.tenant_id IS NOT NULL)))",
+        )?
+        .query_row(
+            params![
+                principal.user.as_bytes(),
+                worker.as_bytes(),
+                tenant,
+                repo,
+                auth::require_platform_admin(conn, principal).is_ok()
+            ],
+            |r| r.get(0),
+        )
+        .optional()?
+        .ok_or(Error::NotFound)?;
+    let reader = (principal.user, Permissions::READ.bits());
+    let mut stmt = conn.prepare_cached(WORKER_JOBS_SQL)?;
+    let mut rows = stmt.query(params![
+        reader.0.as_bytes(),
+        reader.1,
+        tenant,
+        repo,
+        worker.as_bytes(),
+        since.0,
+        i64::from(limit) + 1
+    ])?;
+    let mut jobs = Vec::new();
+    let mut truncated = false;
+    while let Some(r) = rows.next()? {
+        if jobs.len() == usize::from(limit) {
+            truncated = true;
+            break;
+        }
+        jobs.push(WorkerJob {
+            attempt: AttemptId::from_bytes(r.get(0)?).map_err(|_| Error::Corrupt("attempt_id"))?,
+            job: JobId::from_bytes(r.get(1)?).map_err(|_| Error::Corrupt("job_id"))?,
+            name: r.get(2)?,
+            run: RunId::from_bytes(r.get(3)?).map_err(|_| Error::Corrupt("run_id"))?,
+            tenant: r.get(4)?,
+            repository: r.get(5)?,
+            state: r
+                .get::<_, Option<i64>>(6)?
+                .map(|code| decode_state(code).ok_or(Error::Corrupt("state_code")))
+                .transpose()?,
+            cpu_millis: r.get(7)?,
+            memory_bytes: r.get(8)?,
+            from: UnixMillis(r.get(9)?),
+            to: r.get::<_, Option<i64>>(10)?.map(UnixMillis),
+        });
+    }
+    jobs.reverse();
+    let others = conn.prepare_cached(WORKER_OTHERS_SQL)?.query_row(
+        params![
+            reader.0.as_bytes(),
+            reader.1,
+            tenant,
+            repo,
+            worker.as_bytes()
+        ],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    Ok(WorkerJobs {
+        name,
+        jobs,
+        truncated,
+        others,
+    })
 }
 
 // Reservations are totals so one tenant's attempts on a shared worker stay hidden from other tenants.

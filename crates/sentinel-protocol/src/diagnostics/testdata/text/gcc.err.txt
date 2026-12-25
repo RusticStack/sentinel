@@ -1,0 +1,24 @@
+c/queue.c: In function ‘depth’:
+c/queue.c:6:13: error: ‘struct queue’ has no member named ‘length’
+    6 |     return q->length;
+      |             ^~
+c/queue.c:5:9: warning: unused variable ‘unused’ [-Wunused-variable]
+    5 |     int unused;
+      |         ^~~~~~
+c/queue.c: In function ‘main’:
+c/queue.c:11:20: warning: implicit declaration of function ‘dept’; did you mean ‘depth’? [-Wimplicit-function-declaration]
+   11 |     printf("%d\n", dept(&q));
+      |                    ^~~~
+      |                    depth
+c/queue.c:12:12: error: ‘missing’ undeclared (first use in this function)
+   12 |     return missing;
+      |            ^~~~~~~
+c/queue.c:12:12: note: each undeclared identifier is reported only once for each function it appears in
+c/queue.c: In function ‘depth’:
+c/queue.c:7:1: warning: control reaches end of non-void function [-Wreturn-type]
+    7 | }
+      | ^
+c/queue.c: At top level:
+c/queue.c:4:12: warning: ‘depth’ defined but not used [-Wunused-function]
+    4 | static int depth(struct queue *q) {
+      |            ^~~~~

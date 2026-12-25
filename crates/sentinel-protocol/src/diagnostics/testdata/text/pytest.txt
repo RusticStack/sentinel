@@ -1,0 +1,85 @@
+============================= test session starts ==============================
+platform linux -- Python 3.12.3, pytest-9.2.0, pluggy-1.7.0
+rootdir: /workspace
+collected 7 items
+
+tests/test_claims.py .FFF.FE                                             [100%]
+
+==================================== ERRORS ====================================
+________________________ ERROR at setup of test_fixture ________________________
+
+    @pytest.fixture
+    def broken():
+>       raise ValueError("fixture broke")
+E       ValueError: fixture broke
+
+tests/test_claims.py:31: ValueError
+=================================== FAILURES ===================================
+_______________________________ test_claims_once _______________________________
+
+    def test_claims_once():
+>       assert claim(1) == 1, "claimed twice"
+E       AssertionError: claimed twice
+E       assert 2 == 1
+E        +  where 2 = claim(1)
+
+tests/test_claims.py:13: AssertionError
+__________________________________ test_dicts __________________________________
+
+    def test_dicts():
+>       assert {"state": "queued", "attempt": 1} == {"state": "leased", "attempt": 1}
+E       AssertionError: assert {'state': 'qu... 'attempt': 1} == {'state': 'le... 'attempt': 1}
+E         
+E         Omitting 1 identical items, use -vv to show
+E         Differing items:
+E         {'state': 'queued'} != {'state': 'leased'}
+E         
+E         Full diff: (-: missing in left side, +: extra in left side)
+E           {
+E         -     'state': 'leased',
+E         ?               ^ ^^
+E         +     'state': 'queued',
+E         ?               ^^ ^
+E               'attempt': 1,
+E           }
+
+tests/test_claims.py:17: AssertionError
+_________________________________ test_raises __________________________________
+
+    def test_raises():
+>       raise RuntimeError("no lease")
+E       RuntimeError: no lease
+
+tests/test_claims.py:21: RuntimeError
+________________________________ test_param[2] _________________________________
+
+n = 2
+
+    @pytest.mark.parametrize("n", [1, 2])
+    def test_param(n):
+>       assert n == 1
+E       assert 2 == 1
+
+tests/test_claims.py:26: AssertionError
+=========================== short test summary info ============================
+FAILED tests/test_claims.py::test_claims_once - AssertionError: claimed twice
+assert 2 == 1
+ +  where 2 = claim(1)
+FAILED tests/test_claims.py::test_dicts - AssertionError: assert {'state': 'qu... 'attempt': 1} == {'state': 'le... 'attempt': 1}
+  
+  Omitting 1 identical items, use -vv to show
+  Differing items:
+  {'state': 'queued'} != {'state': 'leased'}
+  
+  Full diff: (-: missing in left side, +: extra in left side)
+    {
+  -     'state': 'leased',
+  ?               ^ ^^
+  +     'state': 'queued',
+  ?               ^^ ^
+        'attempt': 1,
+    }
+FAILED tests/test_claims.py::test_raises - RuntimeError: no lease
+FAILED tests/test_claims.py::test_param[2] - assert 2 == 1
+ERROR tests/test_claims.py::test_fixture - ValueError: fixture broke
+===================== 4 failed, 2 passed, 1 error in 0.01s =====================

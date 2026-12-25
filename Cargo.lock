@@ -1221,6 +1221,7 @@ dependencies = [
  "rustix",
  "sentinel-auth",
  "sentinel-core",
+ "sentinel-git",
  "sentinel-github",
  "sentinel-intake",
  "sentinel-link",

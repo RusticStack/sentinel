@@ -726,7 +726,21 @@ fn fit_diagnostic_text(diagnostic: &mut Diagnostic, remaining: &mut usize) -> bo
             *remaining -= len;
         }
     }
+    let values = values_len(diagnostic);
+    if values > *remaining {
+        diagnostic.values.clear();
+    } else {
+        *remaining -= values;
+    }
     true
+}
+
+fn values_len(diagnostic: &Diagnostic) -> usize {
+    diagnostic
+        .values
+        .iter()
+        .map(|value| value.label.len() + value.value.len())
+        .sum()
 }
 
 fn diagnostic_text_len(diagnostic: &Diagnostic) -> usize {
@@ -746,6 +760,7 @@ fn diagnostic_text_len(diagnostic: &Diagnostic) -> usize {
             .as_ref()
             .and_then(|step| step.key.as_ref())
             .map_or(0, String::len)
+        + values_len(diagnostic)
 }
 
 struct BinaryRun {

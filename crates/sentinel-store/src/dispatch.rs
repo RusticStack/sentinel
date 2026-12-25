@@ -2124,7 +2124,7 @@ pub fn release_after(
     release_dependents(tx, tenant, run, now).map(|_| ())
 }
 
-fn run_of(conn: &Connection, tenant: TenantId, job: JobId) -> Result<RunId> {
+pub(crate) fn run_of(conn: &Connection, tenant: TenantId, job: JobId) -> Result<RunId> {
     let run: [u8; 16] = conn
         .prepare_cached("SELECT run_id FROM jobs WHERE id = ?1 AND tenant_id = ?2")?
         .query_row(params![job.as_bytes(), tenant.as_bytes()], |r| r.get(0))
@@ -2798,6 +2798,7 @@ pub enum WaitReason {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct QueuedJob {
     pub job: JobId,
+    pub name: String,
     pub run: RunId,
     pub repo: RepoId,
     pub age_ms: i64,
@@ -2816,7 +2817,7 @@ macro_rules! waiting_columns {
                 j.memory_bytes, j.disk_bytes, j.cancel_requested, j.arch, j.labels,
                 j.image_digest, j.image_platform IS NOT NULL,
                 j.concurrency_group IS NOT NULL, j.pull_request, j.spec_index,
-                j.requires_secret_delivery, j.runtime, j.locks
+                j.requires_secret_delivery, j.runtime, j.locks, j.name
          FROM jobs j "
     };
 }
@@ -2859,6 +2860,7 @@ const GROUP_HELD_SQL: &str = concat!(
 
 struct Waiting {
     job: JobId,
+    name: String,
     run: RunId,
     repo: Option<[u8; 16]>,
     queued: Option<i64>,
@@ -2895,6 +2897,7 @@ fn waiting_row(tenant: TenantId, r: &rusqlite::Row<'_>) -> rusqlite::Result<Resu
         r.get::<_, bool>(13)?,
     );
     let locks = r.get::<_, i64>(18)?;
+    let name = r.get(19)?;
     Ok((|| {
         let job = JobId::from_bytes(job).map_err(|_| Error::Corrupt("job_id"))?;
         let run = RunId::from_bytes(run).map_err(|_| Error::Corrupt("run_id"))?;
@@ -2911,6 +2914,7 @@ fn waiting_row(tenant: TenantId, r: &rusqlite::Row<'_>) -> rusqlite::Result<Resu
         ) = pick;
         Ok(Waiting {
             job,
+            name,
             run,
             repo,
             queued,
@@ -3230,7 +3234,7 @@ pub fn list_queue(
     }
     let mut explainer = Explainer::new(conn, tenant, connected);
     let mut jobs = Vec::with_capacity(rows.len());
-    for row in &rows {
+    for row in rows {
         jobs.push(QueuedJob {
             job: row.job,
             run: row.run,
@@ -3239,7 +3243,8 @@ pub fn list_queue(
             age_ms: row
                 .queued
                 .map_or(0, |queued| explainer.now.0.saturating_sub(queued).max(0)),
-            reason: explainer.explain(row)?,
+            reason: explainer.explain(&row)?,
+            name: row.name,
         });
     }
     Ok(QueuePage {

@@ -1,0 +1,508 @@
+//! What a home page says of many repositories at once: how their default branches stand, how long their runs take from day
+//! to day, and how many runs there were lately.
+
+use std::collections::BTreeMap;
+
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use sentinel_core::{
+    Outcome, RepoId, RunId, RunState, TenantId, UnixMillis,
+    auth::{Permissions, Principal},
+};
+
+use crate::{
+    Error, Result,
+    auth::{repo_query, repo_scope},
+    codec::decode_run_state,
+    usual,
+};
+
+pub const DAY_MS: i64 = 24 * 60 * 60 * 1000;
+/// Whole days a summary covers.
+pub const DAYS: i64 = 14;
+/// Results a summary lists.
+pub const RESULTS: usize = 60;
+/// Newest runs read for them: some are still going, or were skipped.
+const RUNS_READ: i64 = 80;
+/// How long after its end a day is taken: a run that is still going then is not counted.
+const SETTLE_MS: i64 = 60 * 60 * 1000;
+/// Rows of `repo_days` older than this many days go.
+const KEPT_DAYS: i64 = 30;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Day {
+    /// Days since 1970, UTC.
+    pub day: i64,
+    /// Of the passed runs, with enough of them.
+    pub median_ms: Option<i64>,
+    pub passed: u32,
+    pub failed: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Summary {
+    pub repo: RepoId,
+    pub tenant: String,
+    pub name: String,
+    /// The default branch, which everything below is about, or `None` when no webhook has named it: then it is about
+    /// every run of the repository.
+    pub branch: Option<String>,
+    /// The newest run of any branch.
+    pub last_run: Option<UnixMillis>,
+    /// How the newest commit whose runs have ended stands.
+    pub state: Option<RunState>,
+    /// The pipeline most of the results belong to; the lengths are its.
+    pub pipeline: Option<String>,
+    pub usual_ms: Option<i64>,
+    /// The newest finished runs, oldest first, with their lengths.
+    pub results: Vec<(RunState, Option<i64>)>,
+    /// Past days with a finished run, oldest first.
+    pub days: Vec<Day>,
+    /// How the medians of the last seven days differ from those of the seven before.
+    pub change_ms: Option<i64>,
+}
+
+const REPOS_SQL: &str = concat!(
+    "WITH visible(tenant_id, repo_id, slug, name, branch) AS MATERIALIZED (",
+    repo_query!("r.tenant_id, r.id, t.slug, r.name, r.default_branch", ""),
+    ")
+     SELECT v.tenant_id, v.repo_id, v.slug, v.name, v.branch,
+            (SELECT x.created_ms FROM runs x INDEXED BY runs_by_repo
+             WHERE x.tenant_id = v.tenant_id AND x.repo_id = v.repo_id
+             ORDER BY x.created_ms DESC LIMIT 1) AS last,
+            COUNT(*) OVER ()
+     FROM visible v ORDER BY last DESC, v.repo_id LIMIT ?5"
+);
+
+macro_rules! branch_runs {
+    ($columns:literal, $tail:literal) => {
+        concat!(
+            "SELECT ",
+            $columns,
+            " FROM run_provenance p INDEXED BY provenance_by_branch
+             CROSS JOIN runs r ON r.id = p.run_id
+             WHERE p.tenant_id = ?1 AND p.repo_id = ?2 AND p.ref_name = ?3
+               AND p.trigger NOT IN ('pull_request', 'merge_group') ",
+            $tail
+        )
+    };
+}
+macro_rules! repo_runs {
+    ($columns:literal, $tail:literal) => {
+        concat!(
+            "SELECT ",
+            $columns,
+            " FROM runs r INDEXED BY runs_by_repo
+             WHERE r.tenant_id = ?1 AND r.repo_id = ?2 AND ?3 IS NULL ",
+            $tail
+        )
+    };
+}
+const BRANCH_NEWEST_SQL: &str = branch_runs!(
+    "r.source_sha, r.pipeline, r.state, r.finished_ms - COALESCE(r.rerun_ms, r.created_ms), r.rerun_ms IS NULL",
+    "ORDER BY p.created_ms DESC, p.run_id DESC LIMIT ?4"
+);
+const REPO_NEWEST_SQL: &str = repo_runs!(
+    "r.source_sha, r.pipeline, r.state, r.finished_ms - COALESCE(r.rerun_ms, r.created_ms), r.rerun_ms IS NULL",
+    "ORDER BY r.created_ms DESC, r.id DESC LIMIT ?4"
+);
+const BRANCH_DAY_SQL: &str = branch_runs!(
+    "r.pipeline, r.state, r.finished_ms - r.created_ms, r.rerun_ms IS NULL",
+    "AND p.created_ms >= ?4 AND p.created_ms < ?5"
+);
+const REPO_DAY_SQL: &str = repo_runs!(
+    "r.pipeline, r.state, r.finished_ms - r.created_ms, r.rerun_ms IS NULL",
+    "AND r.created_ms >= ?4 AND r.created_ms < ?5"
+);
+
+struct Newest {
+    sha: String,
+    pipeline: Option<String>,
+    state: RunState,
+    length: Option<i64>,
+    first: bool,
+}
+
+/// The repositories the reader may read, those with the newest runs first, and how many there are.
+pub fn summary(
+    conn: &Connection,
+    principal: Principal,
+    limit: u16,
+    now: UnixMillis,
+) -> Result<(Vec<Summary>, u64)> {
+    if !(1..=100).contains(&limit) {
+        return Err(Error::InvalidInput("page size"));
+    }
+    if repo_scope(principal, Permissions::READ).is_err() {
+        return Ok((Vec::new(), 0));
+    }
+    let today = now.0.div_euclid(DAY_MS);
+    let mut total = 0;
+    let mut out = Vec::new();
+    let mut stmt = conn.prepare_cached(REPOS_SQL)?;
+    let mut rows = stmt.query(params![
+        principal.user.as_bytes(),
+        Permissions::READ.bits(),
+        principal.tenant.as_ref().map(TenantId::as_bytes),
+        principal.repo.as_ref().map(RepoId::as_bytes),
+        limit
+    ])?;
+    while let Some(r) = rows.next()? {
+        let tenant = TenantId::from_bytes(r.get(0)?).map_err(|_| Error::Corrupt("tenant_id"))?;
+        let repo = RepoId::from_bytes(r.get(1)?).map_err(|_| Error::Corrupt("repo_id"))?;
+        let branch: Option<String> = r.get(4)?;
+        total = r.get::<_, i64>(6)?.unsigned_abs();
+        let runs = newest(conn, tenant, repo, branch.as_deref())?;
+        let pipeline = main_pipeline(&runs);
+        let mut lengths: Vec<i64> = runs
+            .iter()
+            .filter(|run| {
+                run.first
+                    && Some(&run.pipeline) == pipeline.as_ref()
+                    && run.state == RunState::Terminal(Outcome::Passed)
+            })
+            .filter_map(|run| run.length)
+            .take(usual::SAMPLES)
+            .collect();
+        let days = match &pipeline {
+            Some(pipeline) => days(conn, repo, pipeline.as_deref(), today)?,
+            None => Vec::new(),
+        };
+        let mut results: Vec<_> = runs
+            .iter()
+            .filter(|run| matches!(run.state, RunState::Terminal(o) if o != Outcome::Skipped))
+            .take(RESULTS)
+            .map(|run| (run.state, run.length))
+            .collect();
+        results.reverse();
+        out.push(Summary {
+            repo,
+            tenant: r.get(2)?,
+            name: r.get(3)?,
+            branch,
+            last_run: r.get::<_, Option<i64>>(5)?.map(UnixMillis),
+            state: standing(&runs),
+            usual_ms: usual::median(&mut lengths),
+            pipeline: pipeline.flatten(),
+            results,
+            change_ms: change(&days, today),
+            days,
+        });
+    }
+    Ok((out, total))
+}
+
+fn newest(
+    conn: &Connection,
+    tenant: TenantId,
+    repo: RepoId,
+    branch: Option<&str>,
+) -> Result<Vec<Newest>> {
+    let ref_name = branch.map(|branch| format!("refs/heads/{branch}"));
+    let mut stmt = conn.prepare_cached(match branch {
+        Some(_) => BRANCH_NEWEST_SQL,
+        None => REPO_NEWEST_SQL,
+    })?;
+    let mut rows = stmt.query(params![
+        tenant.as_bytes(),
+        repo.as_bytes(),
+        ref_name,
+        RUNS_READ
+    ])?;
+    let mut out = Vec::with_capacity(RUNS_READ as usize);
+    while let Some(r) = rows.next()? {
+        out.push(Newest {
+            sha: r.get(0)?,
+            pipeline: r.get(1)?,
+            state: decode_run_state(r.get(2)?).ok_or(Error::Corrupt("run state"))?,
+            length: r.get::<_, Option<i64>>(3)?.map(|ms| ms.max(0)),
+            first: r.get(4)?,
+        });
+    }
+    Ok(out)
+}
+
+/// The pipeline with the most finished runs, the one of the newest run among equals.
+fn main_pipeline(runs: &[Newest]) -> Option<Option<String>> {
+    let mut counts: Vec<(&Option<String>, usize)> = Vec::new();
+    for run in runs {
+        if !matches!(run.state, RunState::Terminal(_)) {
+            continue;
+        }
+        match counts.iter_mut().find(|(name, _)| *name == &run.pipeline) {
+            Some((_, count)) => *count += 1,
+            None => counts.push((&run.pipeline, 1)),
+        }
+    }
+    let most = counts.iter().map(|(_, count)| *count).max()?;
+    counts
+        .into_iter()
+        .find(|(_, count)| *count == most)
+        .map(|(name, _)| name.clone())
+}
+
+/// How the branch stands: the newest commit that has a verdict. One failed pipeline fails it at once; it passed only when
+/// every pipeline that ran on it has ended well. Canceled and skipped runs say nothing.
+fn standing(runs: &[Newest]) -> Option<RunState> {
+    let mut commits: Vec<&str> = Vec::new();
+    for run in runs {
+        if commits.contains(&run.sha.as_str()) {
+            continue;
+        }
+        commits.push(&run.sha);
+        let mut pipelines: Vec<&Option<String>> = Vec::new();
+        let mut live = false;
+        let mut worst: Option<Outcome> = None;
+        for run in runs.iter().filter(|other| other.sha == run.sha) {
+            if pipelines.contains(&&run.pipeline) {
+                continue;
+            }
+            match run.state {
+                RunState::Terminal(Outcome::Canceled | Outcome::Skipped) => continue,
+                RunState::Terminal(outcome) => {
+                    if worst.is_none_or(|w| severity(outcome) > severity(w)) {
+                        worst = Some(outcome);
+                    }
+                }
+                RunState::Pending | RunState::Active => live = true,
+            }
+            pipelines.push(&run.pipeline);
+        }
+        match worst {
+            Some(Outcome::Passed) if live => {}
+            Some(outcome) => return Some(RunState::Terminal(outcome)),
+            None => {}
+        }
+    }
+    None
+}
+
+const fn severity(outcome: Outcome) -> u8 {
+    match outcome {
+        Outcome::Failed => 3,
+        Outcome::TimedOut => 2,
+        Outcome::InfraFailed => 1,
+        Outcome::Passed | Outcome::Canceled | Outcome::Skipped => 0,
+    }
+}
+
+fn days(conn: &Connection, repo: RepoId, pipeline: Option<&str>, today: i64) -> Result<Vec<Day>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT day, median_ms, passed, failed FROM repo_days
+         WHERE repo_id = ?1 AND pipeline = ?2 AND day >= ?3 AND day < ?4 ORDER BY day",
+    )?;
+    let rows = stmt.query_map(
+        params![
+            repo.as_bytes(),
+            pipeline.unwrap_or_default(),
+            today - DAYS,
+            today
+        ],
+        |r| {
+            Ok(Day {
+                day: r.get(0)?,
+                median_ms: r.get(1)?,
+                passed: r.get(2)?,
+                failed: r.get(3)?,
+            })
+        },
+    )?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+fn change(days: &[Day], today: i64) -> Option<i64> {
+    let week = |from: i64, to: i64| {
+        let mut medians: Vec<i64> = days
+            .iter()
+            .filter(|day| (from..to).contains(&day.day))
+            .filter_map(|day| day.median_ms)
+            .collect();
+        usual::median(&mut medians)
+    };
+    Some(week(today - DAYS / 2, today)? - week(today - DAYS, today - DAYS / 2)?)
+}
+
+/// The newest day that can be written now.
+pub fn last_whole_day(now: UnixMillis) -> i64 {
+    (now.0 - SETTLE_MS).div_euclid(DAY_MS) - 1
+}
+
+/// The days that have no rows yet, oldest first; a day without any run is asked for again by the next controller.
+pub fn days_missing(conn: &Connection, now: UnixMillis) -> Result<std::ops::RangeInclusive<i64>> {
+    let last = last_whole_day(now);
+    let written: Option<i64> = conn
+        .prepare_cached("SELECT MAX(day) FROM repo_days")?
+        .query_row([], |r| r.get(0))?;
+    let first = written.map_or(i64::MIN, |day| day + 1).max(last - DAYS + 1);
+    Ok(first..=last)
+}
+
+/// One repository's day for one of its pipelines.
+pub struct RepoDay {
+    repo: RepoId,
+    pipeline: String,
+    day: Day,
+}
+
+/// What every repository did on one day, read an index range at a time.
+pub fn day_of_all(conn: &Connection, day: i64) -> Result<Vec<RepoDay>> {
+    let mut out = Vec::new();
+    let mut repos = conn.prepare_cached("SELECT tenant_id, id, default_branch FROM repos")?;
+    let mut repos = repos.query([])?;
+    while let Some(r) = repos.next()? {
+        let (tenant, repo): ([u8; 16], [u8; 16]) = (r.get(0)?, r.get(1)?);
+        let branch: Option<String> = r.get(2)?;
+        let ref_name = branch.map(|branch| format!("refs/heads/{branch}"));
+        let mut stmt = conn.prepare_cached(match ref_name {
+            Some(_) => BRANCH_DAY_SQL,
+            None => REPO_DAY_SQL,
+        })?;
+        let mut rows = stmt.query(params![
+            tenant,
+            repo,
+            ref_name,
+            day * DAY_MS,
+            (day + 1) * DAY_MS
+        ])?;
+        let mut pipelines: BTreeMap<String, (Vec<i64>, u32, u32)> = BTreeMap::new();
+        while let Some(r) = rows.next()? {
+            let state = decode_run_state(r.get(1)?).ok_or(Error::Corrupt("run state"))?;
+            let of = match state {
+                RunState::Terminal(Outcome::Passed) => 0,
+                RunState::Terminal(Outcome::Failed | Outcome::TimedOut) => 1,
+                _ => continue,
+            };
+            let name: Option<String> = r.get(0)?;
+            let (lengths, passed, failed) = pipelines.entry(name.unwrap_or_default()).or_default();
+            if of == 1 {
+                *failed += 1;
+                continue;
+            }
+            *passed += 1;
+            if let (Some(length), true) = (r.get::<_, Option<i64>>(2)?, r.get(3)?) {
+                lengths.push(length.max(0));
+            }
+        }
+        let repo = RepoId::from_bytes(repo).map_err(|_| Error::Corrupt("repo_id"))?;
+        for (pipeline, (mut lengths, passed, failed)) in pipelines {
+            out.push(RepoDay {
+                repo,
+                pipeline,
+                day: Day {
+                    day,
+                    median_ms: usual::median(&mut lengths),
+                    passed,
+                    failed,
+                },
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// Writes one day whole, and drops what no summary reads any more.
+pub fn record_day(tx: &Transaction<'_>, day: i64, rows: &[RepoDay]) -> Result<()> {
+    let mut insert = tx.prepare_cached(
+        "INSERT INTO repo_days(repo_id, pipeline, day, median_ms, passed, failed)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT DO NOTHING",
+    )?;
+    for row in rows {
+        insert.execute(params![
+            row.repo.as_bytes(),
+            row.pipeline,
+            row.day.day,
+            row.day.median_ms,
+            row.day.passed,
+            row.day.failed
+        ])?;
+    }
+    tx.prepare_cached("DELETE FROM repo_days WHERE day < ?1")?
+        .execute([day - KEPT_DAYS])?;
+    Ok(())
+}
+
+const HISTOGRAM_SQL: &str = concat!(
+    "WITH visible(tenant_id, repo_id) AS MATERIALIZED (",
+    repo_query!("r.tenant_id, r.id", "AND (?5 IS NULL OR r.id = ?5)"),
+    "), states(state) AS (VALUES (0), (1), (16), (17), (18), (19), (20), (21))
+     SELECT (x.created_ms - ?6) / ?8, x.state, COUNT(*)
+     FROM visible v CROSS JOIN states s
+     CROSS JOIN runs x INDEXED BY runs_by_state
+     WHERE x.tenant_id = v.tenant_id AND x.repo_id = v.repo_id AND x.state = s.state
+       AND x.created_ms >= ?6 AND x.created_ms < ?7
+     GROUP BY 1, 2"
+);
+
+/// How many runs of each state were created in each of `buckets` equal parts of the time from `since`, by the part.
+/// Reads one index entry per run in that time, and no run.
+pub fn histogram(
+    conn: &Connection,
+    principal: Principal,
+    repo: Option<RepoId>,
+    since: UnixMillis,
+    bucket_ms: i64,
+    buckets: usize,
+) -> Result<Vec<Vec<(RunState, u32)>>> {
+    let mut out = vec![Vec::new(); buckets];
+    let until = i64::try_from(buckets)
+        .ok()
+        .filter(|_| bucket_ms > 0)
+        .and_then(|n| n.checked_mul(bucket_ms))
+        .and_then(|span| span.checked_add(since.0))
+        .ok_or(Error::InvalidInput("buckets"))?;
+    if repo_scope(principal, Permissions::READ).is_err() {
+        return Ok(out);
+    }
+    let mut stmt = conn.prepare_cached(HISTOGRAM_SQL)?;
+    let mut rows = stmt.query(params![
+        principal.user.as_bytes(),
+        Permissions::READ.bits(),
+        principal.tenant.as_ref().map(TenantId::as_bytes),
+        principal.repo.as_ref().map(RepoId::as_bytes),
+        repo.as_ref().map(RepoId::as_bytes),
+        since.0,
+        until,
+        bucket_ms
+    ])?;
+    while let Some(r) = rows.next()? {
+        let state = decode_run_state(r.get(1)?).ok_or(Error::Corrupt("run state"))?;
+        if let Some(bucket) = usize::try_from(r.get::<_, i64>(0)?)
+            .ok()
+            .and_then(|at| out.get_mut(at))
+        {
+            bucket.push((state, r.get(2)?));
+        }
+    }
+    Ok(out)
+}
+
+/// Where the source of an attempt's run is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SourceOf {
+    pub tenant: TenantId,
+    pub repo: RepoId,
+    pub run: RunId,
+    pub sha: String,
+}
+
+/// The commit an attempt ran, for a reader of its repository.
+pub fn source_of(
+    conn: &Connection,
+    principal: Principal,
+    attempt: sentinel_core::AttemptId,
+) -> Result<SourceOf> {
+    let job = crate::lookup::attempt_job(conn, attempt)?;
+    let run = crate::lookup::job_run(conn, job)?;
+    let repo = crate::lookup::run_repo(conn, run)?;
+    let tenant = crate::auth::require_repo(conn, principal, repo, Permissions::READ)?;
+    let sha = conn
+        .prepare_cached("SELECT source_sha FROM runs WHERE id = ?1 AND tenant_id = ?2")?
+        .query_row(params![run.as_bytes(), tenant.as_bytes()], |r| r.get(0))
+        .optional()?
+        .ok_or(Error::NotFound)?;
+    Ok(SourceOf {
+        tenant,
+        repo,
+        run,
+        sha,
+    })
+}

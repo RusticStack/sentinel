@@ -2744,6 +2744,7 @@ fn start_server(
         runner_classes,
         notices_every: None,
         outcomes_every: None,
+        sources: Some(sentinel_api::Sources(Arc::clone(&resolver))),
     };
     let api = sentinel_api::Server::start_with(
         sentinel_api::Config {

@@ -948,6 +948,17 @@ impl LogStore {
         position(&self.attempt_dir(run, job, attempt), after)
     }
 
+    /// See [`outline`].
+    pub fn outline(
+        &self,
+        run: RunId,
+        job: JobId,
+        attempt: AttemptId,
+        limit: usize,
+    ) -> Result<Outline> {
+        outline(&self.attempt_dir(run, job, attempt), limit)
+    }
+
     /// What was stored since `at`, up to `bytes` of payload (one frame at least), leaving `at` behind it.
     pub fn follow(
         &self,
@@ -2445,6 +2456,67 @@ pub struct TimeSeek {
     pub until: Option<u64>,
     /// The log has its end marker.
     pub complete: bool,
+}
+
+/// Where a log stood when a frame of it was stored.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Point {
+    pub seq: u64,
+    /// Complete lines up to and with the frame.
+    pub lines: u64,
+    /// Bytes stored up to and with the frame, each frame's own head included.
+    pub bytes: u64,
+    pub at: UnixMillis,
+    pub step: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Outline {
+    pub points: Vec<Point>,
+    /// The log has its end marker, and the last point is its end.
+    pub complete: bool,
+}
+
+/// How a log grew, in at most `limit` points, from the checkpoints alone. Time is divided evenly and the first and last
+/// checkpoint of every part are kept, so a silence stays visible however many checkpoints there are.
+pub fn outline(dir: &Path, limit: usize) -> Result<Outline> {
+    let complete = end_marker(dir).is_some();
+    let entries = usable_index(dir);
+    if entries.is_empty() && !complete && segs(dir)?.is_empty() {
+        return Err(Error::NotFound);
+    }
+    let point = |e: &Entry| Point {
+        seq: e.seq,
+        lines: e.line,
+        bytes: e.bytes,
+        at: UnixMillis(e.ms),
+        step: e.step,
+    };
+    let mut points: Vec<Point> = Vec::with_capacity(entries.len().min(limit));
+    if entries.len() <= limit {
+        points.extend(entries.iter().map(point));
+    } else {
+        let first = entries.iter().map(|e| e.ms).min().unwrap_or(0);
+        let last = entries.iter().map(|e| e.ms).max().unwrap_or(0);
+        let parts = (limit / 2).max(1) as i64;
+        let width = (last - first) / parts + 1;
+        let part = |e: &Entry| (e.ms - first) / width;
+        for run in entries.chunk_by(|a, b| part(a) == part(b)) {
+            points.push(point(&run[0]));
+            if run.len() > 1 {
+                points.push(point(&run[run.len() - 1]));
+            }
+        }
+        if points.len() > limit {
+            // A clock that was set back makes parts repeat.
+            let every = points.len().div_ceil(limit.max(1));
+            let last = points[points.len() - 1];
+            points = points.into_iter().step_by(every).collect();
+            *points.last_mut().expect("not empty") = last;
+        }
+    }
+    points.dedup_by(|b, a| (a.seq, a.lines, a.bytes) == (b.seq, b.lines, b.bytes));
+    Ok(Outline { points, complete })
 }
 
 struct LineScan {

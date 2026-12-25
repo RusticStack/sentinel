@@ -1,0 +1,17 @@
+
+[1m[30m[46m RUN [49m[39m[22m [36mv5.1.2 [39m[90m/workspace[39m
+
+ [31m❯[39m test/broken.test.js [2m([22m[2m0 test[22m[2m)[22m
+ [31m❯[39m test/claim.test.js [2m([22m[2m5 tests[22m[2m | [22m[31m4 failed[39m[2m)[22m[32m 8[2mms[22m[39m
+   [31m❯[39m claim [2m(5)[22m
+     [32m✓[39m retries after a failed claim[32m 2[2mms[22m[39m
+[31m     [31m×[31m claims once[39m[32m 3[2mms[22m[39m
+[31m     [31m×[31m keeps the shape[39m[32m 1[2mms[22m[39m
+[31m     [31m×[31m throws[39m[32m 0[2mms[22m[39m
+[31m     [31m×[31m is true[39m[32m 0[2mms[22m[39m
+
+[2m Test Files [22m [1m[31m2 failed[39m[22m[90m (2)[39m
+[2m      Tests [22m [1m[31m4 failed[39m[22m[2m | [22m[1m[32m1 passed[39m[22m[90m (5)[39m
+[2m   Start at [22m 06:07:03
+[2m   Duration [22m 90ms[2m (transform 44%, tests 24%, import 19%, worker 12%)[22m
+

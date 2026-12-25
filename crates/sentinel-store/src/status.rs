@@ -1,7 +1,7 @@
 use rusqlite::{Connection, OptionalExtension, params};
 use sentinel_core::{
     AttemptId, AttemptTimestamps, FailureClass, JobId, JobState, RepoId, RunId, RunState, TenantId,
-    UnixMillis, aggregate,
+    UnixMillis, WorkerId, aggregate,
 };
 
 use crate::{
@@ -27,6 +27,14 @@ pub struct JobStatus {
     pub outputs: Vec<(String, String)>,
     /// The external resource the job waited out its bound for, on the job that failed for it.
     pub lock_wait: Option<String>,
+    /// The worker of the newest attempt.
+    pub worker: Option<(WorkerId, String)>,
+    /// How long the job usually takes from its worker to its end; see [`RunStatus::usual_ms`].
+    pub usual_ms: Option<i64>,
+    /// Why the newest attempt failed, as JSON (see [`crate::failures`]).
+    pub failure: Option<String>,
+    /// The job failed and its log has not been read yet.
+    pub failure_pending: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -38,11 +46,20 @@ pub struct RunStatus {
     pub repo_name: String,
     pub sha: String,
     pub created: UnixMillis,
+    /// When the first job got a worker and when the last one ended, since the run was last put to work.
+    pub started: Option<UnixMillis>,
+    pub finished: Option<UnixMillis>,
+    /// When the run, finished before, was last put to work again.
+    pub rerun: Option<UnixMillis>,
+    /// How long the runs before this one took from their creation to their end: a median, or `None` with too few.
+    pub usual_ms: Option<i64>,
     pub cancel_requested: bool,
     pub state: RunState,
     pub trigger: Option<String>,
     /// The branch or tag; a pull request's base branch.
     pub ref_name: Option<String>,
+    /// A pull request's own branch.
+    pub head_ref: Option<String>,
     pub pr_number: Option<u64>,
     /// The commit's subject line, or the pull request's title; `None` when no webhook said it.
     pub subject: Option<String>,
@@ -102,11 +119,22 @@ pub fn attempt_job_status(
 }
 
 pub fn run(conn: &Connection, tenant: TenantId, run: RunId) -> Result<RunStatus> {
-    /// `(repository, source sha, created, cancel requested, pipeline, tenant slug, repository name)`.
-    type Head = ([u8; 16], String, i64, i64, Option<String>, String, String);
+    /// `(repository, source sha, created, cancel requested, pipeline, tenant slug, repository name, [started,
+    /// finished, rerun, usual])`.
+    type Head = (
+        [u8; 16],
+        String,
+        i64,
+        i64,
+        Option<String>,
+        String,
+        String,
+        [Option<i64>; 4],
+    );
     let head: Option<Head> = conn
         .prepare_cached(
-            "SELECT r.repo_id, r.source_sha, r.created_ms, r.cancel_requested, r.pipeline, t.slug, p.name
+            "SELECT r.repo_id, r.source_sha, r.created_ms, r.cancel_requested, r.pipeline, t.slug, p.name,
+                    r.started_ms, r.finished_ms, r.rerun_ms, r.usual_ms
              FROM runs r JOIN tenants t ON t.id = r.tenant_id JOIN repos p ON p.id = r.repo_id
              WHERE r.id = ?1 AND r.tenant_id = ?2",
         )?
@@ -119,19 +147,25 @@ pub fn run(conn: &Connection, tenant: TenantId, run: RunId) -> Result<RunStatus>
                 r.get(4)?,
                 r.get(5)?,
                 r.get(6)?,
+                [r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?],
             ))
         })
         .optional()?;
-    let Some((repo, sha, created, cancel, pipeline, tenant_slug, repo_name)) = head else {
+    let Some((repo, sha, created, cancel, pipeline, tenant_slug, repo_name, times)) = head else {
         return Err(Error::NotFound);
     };
     let mut stmt = conn.prepare_cached(
         "SELECT j.id, j.name, j.state_code, j.failure_class, j.cancel_requested, j.fence,
                 j.queued_ms, j.leased_ms, j.preparing_ms, j.running_ms, j.finalizing_ms, j.terminal_ms,
-                a.id, a.log_state, j.outputs, j.lock_wait
+                a.id, a.log_state, j.outputs, j.lock_wait, a.worker_id, w.name, j.usual_ms,
+                CASE WHEN j.state_code IN (19, 20, 21) THEN
+                    (SELECT f.body FROM attempt_failures f WHERE f.run_id = j.run_id AND f.attempt_id = a.id) END,
+                j.state_code IN (19, 20, 21)
+                    AND EXISTS(SELECT 1 FROM test_outcome_queue q WHERE q.attempt_id = a.id)
          FROM jobs j
          LEFT JOIN attempts a ON a.id = (
             SELECT a2.id FROM attempts a2 WHERE a2.job_id = j.id ORDER BY a2.fence DESC LIMIT 1)
+         LEFT JOIN workers w ON w.id = a.worker_id
          WHERE j.run_id = ?1 AND j.tenant_id = ?2 ORDER BY j.spec_index",
     )?;
     let rows = stmt.query_map(params![run.as_bytes(), tenant.as_bytes()], |r| {
@@ -157,6 +191,13 @@ pub fn run(conn: &Connection, tenant: TenantId, run: RunId) -> Result<RunStatus>
             r.get::<_, Option<i64>>(13)?,
             r.get::<_, Option<String>>(14)?,
             r.get::<_, Option<String>>(15)?,
+            (
+                r.get::<_, Option<[u8; 16]>>(16)?,
+                r.get::<_, Option<String>>(17)?,
+                r.get::<_, Option<i64>>(18)?,
+                r.get::<_, Option<String>>(19)?,
+                r.get::<_, bool>(20)?,
+            ),
         ))
     })?;
     let mut jobs = Vec::new();
@@ -173,6 +214,7 @@ pub fn run(conn: &Connection, tenant: TenantId, run: RunId) -> Result<RunStatus>
             log_state,
             outputs,
             lock_wait,
+            (worker, worker_name, usual_ms, failure, failure_pending),
         ) = row?;
         jobs.push(JobStatus {
             id: JobId::from_bytes(id).map_err(|_| Error::Corrupt("job_id"))?,
@@ -193,6 +235,18 @@ pub fn run(conn: &Connection, tenant: TenantId, run: RunId) -> Result<RunStatus>
                 .map(|text| crate::outputs::decode(&text))
                 .unwrap_or_default(),
             lock_wait,
+            worker: worker
+                .zip(worker_name)
+                .map(|(id, name)| {
+                    Ok::<_, Error>((
+                        WorkerId::from_bytes(id).map_err(|_| Error::Corrupt("worker_id"))?,
+                        name,
+                    ))
+                })
+                .transpose()?,
+            usual_ms,
+            failure,
+            failure_pending,
         });
     }
     let state = aggregate(jobs.iter().map(|j| j.state));
@@ -205,10 +259,15 @@ pub fn run(conn: &Connection, tenant: TenantId, run: RunId) -> Result<RunStatus>
         repo_name,
         sha,
         created: UnixMillis(created),
+        started: times[0].map(UnixMillis),
+        finished: times[1].map(UnixMillis),
+        rerun: times[2].map(UnixMillis),
+        usual_ms: times[3],
         cancel_requested: cancel != 0,
         state,
         trigger: origin.trigger,
         ref_name: origin.ref_name,
+        head_ref: origin.head_ref,
         pr_number: origin.pr_number,
         subject: origin.subject,
         author: origin.author,
@@ -266,7 +325,10 @@ fn fnv(mut hash: u64, bytes: &[u8]) -> u64 {
 
 pub const VERSION_JOBS_SQL: &str = "SELECT j.id, j.state_code, j.fence, j.cancel_requested,
         (SELECT a.log_state FROM attempts a WHERE a.job_id = j.id
-         ORDER BY a.fence DESC LIMIT 1)
+         ORDER BY a.fence DESC LIMIT 1),
+        CASE WHEN j.state_code IN (19, 20, 21) THEN EXISTS(
+            SELECT 1 FROM attempts a JOIN attempt_failures f ON f.run_id = j.run_id AND f.attempt_id = a.id
+            WHERE a.job_id = j.id AND a.fence = j.fence) ELSE 0 END
      FROM jobs j WHERE j.run_id = ?1 AND j.tenant_id = ?2 ORDER BY j.id";
 
 pub fn run_version(conn: &Connection, tenant: TenantId, run: RunId) -> Result<RunVersion> {
@@ -286,11 +348,13 @@ pub fn run_version(conn: &Connection, tenant: TenantId, run: RunId) -> Result<Ru
         let fence: i64 = row.get(2)?;
         let job_cancel: i64 = row.get(3)?;
         let log_state: i64 = row.get::<_, Option<i64>>(4)?.unwrap_or(-1);
+        let explained: i64 = row.get(5)?;
         hash = fnv(hash, &id);
         hash = fnv(hash, &code.to_le_bytes());
         hash = fnv(hash, &fence.to_le_bytes());
         hash = fnv(hash, &job_cancel.to_le_bytes());
         hash = fnv(hash, &log_state.to_le_bytes());
+        hash = fnv(hash, &explained.to_le_bytes());
         any = true;
         finished &= matches!(
             decode_state(code).ok_or(Error::Corrupt("state_code"))?,
