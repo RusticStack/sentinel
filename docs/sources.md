@@ -300,9 +300,8 @@ proves about it is only which tenant and repository the job belongs to:
 - it carries **no ref**: GitHub names the commit on the job itself, so the
   binding's `allowed_refs` gate nothing here and validation skips that check for
   exactly this event;
-- the **labels** are the demand. `sentinel-<n>vcpu-ubuntu-2404`,
-  `sentinel-<n>vcpu-windows-2025` and `sentinel-<n>vcpu-ubuntu-2404-arm` name a
-  class; a job whose label set names none of them is another runner's and is
+- the **labels** are the demand. `sentinel-<n>vcpu-ubuntu-2404` and
+  `sentinel-<n>vcpu-ubuntu-2404-arm` name a class; a job whose label set names none of them is another runner's and is
   acknowledged (`{"ignored": "runner_label"}`) without a stored row, because a
   job meant for another runner must never start a Sentinel machine. A label set
   that names two of Sentinel's classes satisfies no one runner and is refused

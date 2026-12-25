@@ -129,7 +129,7 @@ fn fixture() -> Fixture {
         .unwrap();
     let classes: Arc<[RunnerClass]> = vec![
         RunnerClass::parse(CLASS).unwrap(),
-        RunnerClass::parse("sentinel-4vcpu-windows-2025").unwrap(),
+        RunnerClass::parse("sentinel-4vcpu-ubuntu-2404-arm").unwrap(),
     ]
     .into();
     let resolver = Resolver::new(
@@ -635,7 +635,7 @@ fn a_class_this_deployment_does_not_serve_is_refused_visibly() {
         "queued",
         4301,
         3301,
-        &[CLASS, "sentinel-4vcpu-windows-2025"],
+        &[CLASS, "sentinel-4vcpu-ubuntu-2404-arm"],
     );
     let (outcome, _) = f.run(conflict);
     assert_eq!(

@@ -18,8 +18,6 @@ fn classes() -> Vec<RunnerClass> {
         "sentinel-4vcpu-ubuntu-2404",
         "sentinel-8vcpu-ubuntu-2404",
         "sentinel-4vcpu-ubuntu-2404-arm",
-        "sentinel-2vcpu-windows-2025",
-        "sentinel-4vcpu-windows-2025",
     ]
     .map(|label| RunnerClass::parse(label).unwrap())
     .to_vec()
@@ -156,17 +154,10 @@ fn a_label_becomes_the_class_that_serves_it_with_any_difference_stated() {
         ("ubuntu-22.04", "sentinel-4vcpu-ubuntu-2404", true),
         ("ubuntu-24.04-arm", "sentinel-4vcpu-ubuntu-2404-arm", false),
         ("ubuntu-24.04-16core", "sentinel-16vcpu-ubuntu-2404", false),
-        ("windows-latest", "sentinel-4vcpu-windows-2025", true),
-        ("windows-2022", "sentinel-4vcpu-windows-2025", true),
         (
             "blacksmith-8vcpu-ubuntu-2204",
             "sentinel-8vcpu-ubuntu-2404",
             true,
-        ),
-        (
-            "blacksmith-2vcpu-windows-2025",
-            "sentinel-2vcpu-windows-2025",
-            false,
         ),
         (
             "sentinel-16vcpu-ubuntu-2404-arm",
@@ -185,6 +176,9 @@ fn a_label_becomes_the_class_that_serves_it_with_any_difference_stated() {
         ("macOS-latest", KeepReason::MacOs),
         ("blacksmith-4vcpu-ubuntu-2404-gpu", KeepReason::Gpu),
         ("self-hosted", KeepReason::NoClass),
+        ("windows-latest", KeepReason::NoClass),
+        ("blacksmith-2vcpu-windows-2025", KeepReason::NoClass),
+        ("sentinel-4vcpu-windows-2025", KeepReason::NoClass),
         ("ubuntu-26.04", KeepReason::NoClass),
         ("blacksmith-4vcpu-debian-12", KeepReason::NoClass),
         ("${{ inputs.runner }}", KeepReason::Expression),
@@ -337,7 +331,6 @@ jobs:
   action: {runs-on: ubuntu-24.04, steps: [{uses: 'docker://alpine:3'}]}
   buildx: {runs-on: ubuntu-24.04, steps: [{uses: docker/setup-buildx-action@v3}]}
   command: {runs-on: ubuntu-24.04, steps: [{run: docker build .}]}
-  windows: {runs-on: windows-2025, steps: [{run: docker build .}]}
   plain: {runs-on: ubuntu-24.04, steps: [{run: make}]}
 ";
     let guests = read_with(text, DockerHosts::MicrovmGuests);
@@ -350,7 +343,6 @@ jobs:
                 assert_eq!(guest.standing, container.standing);
                 assert!(moves_to(guest).is_some());
             }
-            "windows" => assert_eq!(guest.standing, docker),
             id => {
                 assert!(
                     matches!(&guest.standing, Standing::Movable(to) if to.to.requires_microvm),

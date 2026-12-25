@@ -3,8 +3,8 @@
 
 use sentinel_core::runner::{Labelled, RunnerClass, RunnerOs};
 
-/// GitHub's standard hosted runner size in vCPUs, which `ubuntu-latest` and `windows-latest`
-/// name when they say nothing more.
+/// GitHub's standard hosted runner size in vCPUs, which `ubuntu-latest` names when
+/// it says nothing more.
 const HOSTED_VCPUS: u16 = 4;
 
 /// What a job's `runs-on:` becomes.
@@ -88,7 +88,7 @@ pub fn classify(declared: &Declared, needs_docker: bool, docker: DockerHosts) ->
         Ok(found) => found,
         Err(reason) => return Destination::Keep(reason),
     };
-    if needs_docker && (docker == DockerHosts::ContainerOnly || class.os.is_windows()) {
+    if needs_docker && docker == DockerHosts::ContainerOnly {
         return Destination::Keep(KeepReason::Docker);
     }
     Destination::Class(ClassTarget {
@@ -205,33 +205,17 @@ fn blacksmith(label: &str) -> Option<Entry> {
             Some("the class runs Ubuntu 24.04, not 20.04"),
         ),
         ("ubuntu-arm", _) | ("ubuntu-arm64", _) => None,
-        ("windows", "2025") => class_of(vcpus, RunnerOs::Windows2025, None),
-        ("windows", "2022") => class_of(
-            vcpus,
-            RunnerOs::Windows2025,
-            Some("the class runs Windows Server 2025, not 2022"),
-        ),
-        ("windows", "2019") => class_of(
-            vcpus,
-            RunnerOs::Windows2025,
-            Some("the class runs Windows Server 2025, not 2019"),
-        ),
         _ => None,
     }
 }
 
 /// `ubuntu-latest`, `ubuntu-24.04`, `ubuntu-slim`, `ubuntu-24.04-arm`,
-/// `ubuntu-24.04-16core`, `windows-2025`, `windows-2022-8core`: GitHub's hosted and
-/// larger-runner labels.
+/// `ubuntu-24.04-16core`: GitHub's hosted and larger-runner labels.
 fn hosted(label: &str) -> Option<Entry> {
     if label == "ubuntu-slim" {
         return class_of(1, RunnerOs::Ubuntu2404, None);
     }
-    let (os, rest) = if let Some(rest) = label.strip_prefix("ubuntu-") {
-        (RunnerOs::Ubuntu2404, rest)
-    } else {
-        (RunnerOs::Windows2025, label.strip_prefix("windows-")?)
-    };
+    let rest = label.strip_prefix("ubuntu-")?;
     let mut arm = false;
     let mut vcpus = None;
     let mut version = None;
@@ -251,27 +235,16 @@ fn hosted(label: &str) -> Option<Entry> {
         }
     }
     let vcpus = vcpus.unwrap_or(HOSTED_VCPUS);
-    let os = match (arm, os) {
-        (false, os) => os,
-        (true, RunnerOs::Ubuntu2404) => RunnerOs::Ubuntu2404Arm,
-        (true, RunnerOs::Ubuntu2404Arm) => RunnerOs::Ubuntu2404Arm,
-        (true, RunnerOs::Windows2025) => return None,
+    let os = if arm {
+        RunnerOs::Ubuntu2404Arm
+    } else {
+        RunnerOs::Ubuntu2404
     };
-    let change = match (os, version?) {
-        (RunnerOs::Ubuntu2404 | RunnerOs::Ubuntu2404Arm, "24.04") => None,
-        (RunnerOs::Ubuntu2404 | RunnerOs::Ubuntu2404Arm, "latest") => {
-            Some("`latest` is pinned to Ubuntu 24.04")
-        }
-        (RunnerOs::Ubuntu2404 | RunnerOs::Ubuntu2404Arm, "22.04") => {
-            Some("the class runs Ubuntu 24.04, not 22.04")
-        }
-        (RunnerOs::Ubuntu2404 | RunnerOs::Ubuntu2404Arm, "20.04") => {
-            Some("the class runs Ubuntu 24.04, not 20.04")
-        }
-        (RunnerOs::Windows2025, "2025") => None,
-        (RunnerOs::Windows2025, "latest") => Some("`latest` is pinned to Windows Server 2025"),
-        (RunnerOs::Windows2025, "2022") => Some("the class runs Windows Server 2025, not 2022"),
-        (RunnerOs::Windows2025, "2019") => Some("the class runs Windows Server 2025, not 2019"),
+    let change = match version? {
+        "24.04" => None,
+        "latest" => Some("`latest` is pinned to Ubuntu 24.04"),
+        "22.04" => Some("the class runs Ubuntu 24.04, not 22.04"),
+        "20.04" => Some("the class runs Ubuntu 24.04, not 20.04"),
         _ => return None,
     };
     class_of(vcpus, os, change)
