@@ -1,0 +1,343 @@
+/** What the fake controller serves: one small company's day of runs, in the controller's own types. */
+import type {
+  Artifact,
+  ArtifactDetail,
+  AttemptCaches,
+  AttemptSteps,
+  Failure,
+  Job,
+  JobState,
+  JobTimes,
+  Me,
+  Pipeline,
+  Run,
+  RunState,
+  RunSummary,
+  Tenant,
+} from "../../src/api/types.ts";
+import { bulkLog, type FakeLog, GrowingLog } from "./log.ts";
+
+const uuid = (n: number) => `019b4c7e-${String(n).padStart(4, "0")}-7000-8000-${String(n * 7919).padStart(12, "0")}`;
+export const runId = (n: number) => `run_${uuid(n)}`;
+const jobId = (n: number) => `job_${uuid(n)}`;
+export const attemptId = (n: number) => `att_${uuid(n)}`;
+
+export const LIVE = runId(1);
+export const FAILED = runId(2);
+export const PASSED = runId(3);
+export const LIVE_ATTEMPT = attemptId(12);
+export const FAILED_ATTEMPT = attemptId(22);
+export const EARLIER_ATTEMPT = attemptId(29);
+export const BULK_ATTEMPT = attemptId(31);
+export const BULK_BYTES = 256 << 20;
+
+export interface World {
+  me: Me;
+  signedIn: boolean;
+  tenants: Tenant[];
+  repositories: Record<string, { id: string; name: string }[]>;
+  listed: (RunSummary & { repo: string })[];
+  runs: Map<string, { run: Run; version: number }>;
+  pipelines: Map<string, Pipeline>;
+  artifacts: Map<string, ArtifactDetail[]>;
+  steps: Map<string, AttemptSteps>;
+  caches: Map<string, AttemptCaches>;
+  failures: Map<string, Failure>;
+  logs: Map<string, FakeLog>;
+}
+
+const NO_TIMES: JobTimes = { queued_ms: null, leased_ms: null, preparing_ms: null, running_ms: null, finalizing_ms: null, terminal_ms: null };
+
+/** `marks`: seconds after `start` at which the job was queued, leased, running, finishing and done. */
+function job(n: number, name: string, state: JobState, start: number, marks: number[], extra: Partial<Job> = {}): Job {
+  const at = (i: number) => (marks[i] === undefined ? null : start + marks[i] * 1000);
+  const terminal = ["passed", "failed", "infra_failed", "timed_out", "canceled", "skipped"].includes(state);
+  return {
+    id: jobId(n),
+    name,
+    state,
+    terminal,
+    failure_class: null,
+    cancel_requested: false,
+    attempt: marks.length > 1 ? attemptId(n) : null,
+    log_state: marks.length > 1 ? (terminal ? "complete" : "pending") : null,
+    fence: 1,
+    outputs: {},
+    lock_wait: null,
+    timestamps: { ...NO_TIMES, queued_ms: at(0), leased_ms: at(1), preparing_ms: at(1), running_ms: at(2), finalizing_ms: at(3), terminal_ms: at(4) },
+    ...extra,
+  };
+}
+
+export function run(n: number, repo: string, state: RunState, created: number, jobs: Job[], extra: Partial<Run> = {}): Run {
+  return {
+    id: runId(n),
+    tenant: "ten_1",
+    repo,
+    sha: sha(n),
+    created_ms: created,
+    cancel_requested: false,
+    state,
+    trigger: "push",
+    pipeline: ".sentinel.yml",
+    jobs,
+    ...extra,
+  };
+}
+
+const sha = (n: number) => `${(n * 2654435761).toString(16).padStart(10, "0")}c41d7be09f35aa186e2dfb${String(n).padStart(8, "0")}`.slice(0, 40).padEnd(40, "0");
+
+const IMAGE = "docker.io/library/rust@sha256:5b1d5f1c0b3f0c4ad0e6c9c4d3f1b2a7988e7c5b4a3d2e1f0a9b8c7d6e5f4a3b";
+
+const PLAN: Pipeline = {
+  jobs: [
+    { name: "lint", needs: [], image: IMAGE, cpu_millis: 2000, memory_bytes: 2 << 30, steps: [{ id: "clippy", timeout_secs: 600 }] },
+    {
+      name: "test",
+      needs: ["lint"],
+      image: IMAGE,
+      cpu_millis: 8000,
+      memory_bytes: 8 * 2 ** 30,
+      steps: [
+        { id: "prepare", timeout_secs: 300 },
+        { id: "unit tests", timeout_secs: 1800 },
+        { id: "report", timeout_secs: 120 },
+      ],
+    },
+    { name: "build", needs: ["lint"], image: IMAGE, cpu_millis: 8000, memory_bytes: 8 * 2 ** 30, steps: [{ id: "compile", timeout_secs: 1800 }] },
+    { name: "deploy-to-staging-environment", needs: ["test", "build"], image: IMAGE, cpu_millis: 1000, memory_bytes: 2 ** 30, steps: [{ id: "ship", timeout_secs: 600 }] },
+  ],
+};
+
+function failure(attempt: string): Failure {
+  return {
+    schema: "sentinel.failure/1",
+    attempt,
+    run: FAILED,
+    job: jobId(22),
+    authoritative: { current_attempt: attempt === FAILED_ATTEMPT, job_state: "failed", failure_class: "step_failed" },
+    failed_step: { index: 1, id: "unit tests", outcome: "failed", exit_code: 101, signal: null },
+    reports: [
+      {
+        report: {
+          diagnostics: [
+            {
+              severity: "failure",
+              message: "assertion `left == right` failed: a retried delivery must not start a second run\n  left: 2\n right: 1",
+              source: { path: "crates/intake/src/delivery.rs", line: 214 },
+              test: { name: "delivery::tests::a_retry_starts_one_run" },
+              evidence: [{ step_index: 1, start: { sequence: 24 } }],
+            },
+            { severity: "warning", message: "unused variable: `attempt`", source: { path: "crates/intake/src/queue.rs", line: 88 }, evidence: [] },
+          ],
+        },
+      },
+    ],
+    tail: {
+      frames: [
+        { sequence: 24, step: 1, stream: "stdout", text: "test delivery::tests::a_retry_starts_one_run ... \u001b[31mFAILED\u001b[0m\n\nfailures:\n\n---- delivery::tests::a_retry_starts_one_run stdout ----\n" },
+        { sequence: 25, step: 1, stream: "stderr", text: "thread 'delivery::tests::a_retry_starts_one_run' panicked at crates/intake/src/delivery.rs:214:9:\nassertion `left == right` failed: a retried delivery must not start a second run\n  left: 2\n right: 1\n" },
+        { sequence: 26, step: 1, stream: "stdout", text: "\ntest result: FAILED. 211 passed; 1 failed; 0 ignored; finished in 41.07s\n" },
+      ],
+    },
+    truncated: true,
+    omitted_diagnostics: 0,
+    log_complete: true,
+  };
+}
+
+function testLog(): GrowingLog {
+  const log = new GrowingLog();
+  log.add(0, "Fetching the toolchain\n").add(0, "\u001b[1mrustc 1.97.0\u001b[0m\n");
+  for (let i = 1; i <= 20; i++) log.add(1, `test intake::case_${String(i).padStart(3, "0")} ... \u001b[32mok\u001b[0m\n`);
+  log.add(1, "\u001b[33mwarning\u001b[0m: unused variable: `attempt`\n", "stderr");
+  for (const { step, stream, text } of failure(FAILED_ATTEMPT).tail.frames) log.add(step, text!, stream as "stdout");
+  return log.finish();
+}
+
+function artifact(n: number, name: string, job_name: string, created: number, files: ArtifactDetail["manifest"], extra: Partial<Artifact> = {}): ArtifactDetail {
+  const bytes = files?.entries.reduce((sum, { len }) => sum + len, 0) ?? 0;
+  return {
+    id: `artf_${uuid(n)}`,
+    origin: "job",
+    run: FAILED,
+    job: jobId(22),
+    job_name,
+    attempt: FAILED_ATTEMPT,
+    repo: "repo_app",
+    github_run: null,
+    github_job: null,
+    name,
+    state: "captured",
+    manifest_version: 1,
+    entries: files?.entries.length ?? 0,
+    bytes,
+    class: "report",
+    charged_bytes: bytes,
+    retain_until_ms: created + 30 * 86_400_000,
+    pinned_ms: null,
+    created_ms: created,
+    failure: null,
+    tenant: "acme",
+    manifest: files,
+    ...extra,
+  };
+}
+
+const digest = (n: number) => n.toString(16).padStart(64, "a3f7");
+const file = (n: number, path: string, len: number, preview: "text" | "image" | null) => ({ path, digest: digest(n), len, mode: 0o644, preview });
+
+export function world(now = Date.now()): World {
+  const minute = 60_000;
+  const liveStart = now - 95_000;
+  const failedStart = now - 26 * minute;
+  const passedStart = now - 3 * 60 * minute;
+
+  const live = run(1, "repo_app", "active", liveStart, [
+    job(11, "lint", "passed", liveStart, [0, 2, 9, 41, 42]),
+    job(12, "test", "running", liveStart, [42, 44, 55]),
+    job(13, "build", "preparing", liveStart, [42, 71]),
+    job(14, "deploy-to-staging-environment", "blocked", liveStart, []),
+  ]);
+  const failed = run(
+    2,
+    "repo_app",
+    "failed",
+    failedStart,
+    [
+      job(21, "lint", "passed", failedStart, [0, 1, 6, 38, 39]),
+      job(22, "test", "failed", failedStart, [39, 40, 52, 118, 121], { failure_class: "step_failed", fence: 2 }),
+      job(23, "build", "passed", failedStart, [39, 66, 74, 201, 204], { outputs: { image: "registry.example/app@sha256:41f0c2", version: "2.14.0-rc.3" } }),
+      job(24, "deploy-to-staging-environment", "skipped", failedStart, []),
+    ],
+    { trigger: "pull_request", actor: { user_id: "usr_1", display_name: "Dana Okafor" } },
+  );
+  const passed = run(3, "repo_app", "passed", passedStart, [job(31, "test", "passed", passedStart, [0, 3, 14, 1290, 1296])]);
+
+  const steps = new Map<string, AttemptSteps>();
+  const settled = (attempt: string, list: Extract<AttemptSteps, { present: true }>["steps"]) =>
+    steps.set(attempt, { attempt, present: true, timings_ns: { steps: 1e9 }, image_present: true, guest_image: null, reuse: null, steps: list, detail: null });
+  settled(attemptId(11), [{ index: 0, id: "clippy", outcome: "passed", duration_ns: 32e9 }]);
+  settled(attemptId(21), [{ index: 0, id: "clippy", outcome: "passed", duration_ns: 32e9 }]);
+  settled(attemptId(23), [{ index: 0, id: "compile", outcome: "passed", duration_ns: 127e9 }]);
+  for (const attempt of [FAILED_ATTEMPT, EARLIER_ATTEMPT]) {
+    settled(attempt, [
+      { index: 0, id: "prepare", outcome: "passed", duration_ns: 3.2e9 },
+      { index: 1, id: "unit tests", outcome: "failed", exit_code: 101, duration_ns: 62.4e9 },
+      { index: 2, id: "report", outcome: "not_run" },
+    ]);
+  }
+  settled(BULK_ATTEMPT, [
+    { index: 0, id: "prepare", outcome: "passed", duration_ns: 4e9 },
+    { index: 1, id: "unit tests", outcome: "passed", duration_ns: 1260e9 },
+  ]);
+
+  const caches = new Map<string, AttemptCaches>();
+  const cached = (attempt: string, outcome: string, bytes: number) =>
+    caches.set(attempt, { attempt, present: true, image_present: true, caches: [{ name: "cargo", outcome, bytes }] });
+  cached(attemptId(21), "hit", 734 << 20);
+  cached(FAILED_ATTEMPT, "hit", 1.6 * 2 ** 30);
+  cached(attemptId(23), "miss", 0);
+  cached(attemptId(11), "hit", 734 << 20);
+
+  const lint = new GrowingLog().add(0, "    Checking intake v2.14.0\n    Finished `dev` profile in 31.88s\n").finish();
+  const growing = new GrowingLog().add(0, "Fetching the toolchain\n");
+  for (let i = 1; i <= 30; i++) growing.add(1, `test intake::case_${String(i).padStart(3, "0")} ... ok\n`);
+
+  const summary = (n: number, repo: string, state: RunState, ago: number, ref: string | null, pr: number | null, trigger: string) => ({
+    id: runId(n),
+    sha: sha(n),
+    created_ms: now - ago * minute,
+    state,
+    trigger,
+    ref,
+    pr,
+    repo,
+  });
+  const main = "refs/heads/main";
+  return {
+    me: {
+      user: "usr_1",
+      username: "dana",
+      email: "dana@example.test",
+      email_verified: true,
+      super_admin: false,
+      via: "session",
+      tenant: null,
+      repo: null,
+      scopes: ["runs:read", "logs:read", "artifacts:read"],
+      grant: null,
+      expires_ms: now + 86_400_000,
+      stepped_up: false,
+      mfa: false,
+    },
+    signedIn: true,
+    tenants: [
+      { slug: "acme", role: "operator", kind: "organization", membership: "app" },
+      { slug: "dana", role: "admin", kind: "personal", membership: "app" },
+    ],
+    repositories: {
+      acme: [
+        { id: "repo_app", name: "app" },
+        { id: "repo_web", name: "storefront-web" },
+        { id: "repo_infra", name: "infrastructure" },
+      ],
+      dana: [{ id: "repo_dots", name: "dotfiles" }],
+    },
+    listed: [
+      { ...summary(1, "app", "active", 0, main, null, "push"), created_ms: liveStart },
+      summary(4, "storefront-web", "pending", 0.5, "refs/heads/checkout/one-page-with-saved-addresses", null, "push"),
+      { ...summary(2, "app", "failed", 26, "refs/heads/retry-deliveries", 128, "pull_request"), created_ms: failedStart },
+      summary(5, "infrastructure", "infra_failed", 41, main, null, "schedule"),
+      summary(6, "storefront-web", "passed", 58, main, null, "push"),
+      summary(7, "dotfiles", "canceled", 72, "refs/heads/wip", null, "push"),
+      summary(8, "infrastructure", "timed_out", 95, "refs/heads/terraform-upgrade", 77, "pull_request"),
+      { ...summary(3, "app", "passed", 180, main, null, "push"), created_ms: passedStart },
+      summary(9, "app", "passed", 312, "refs/heads/retry-deliveries", 128, "pull_request"),
+      summary(10, "storefront-web", "skipped", 1500, "refs/heads/docs", 41, "pull_request"),
+      ...Array.from({ length: 24 }, (_, i) => summary(40 + i, "app", i % 7 === 3 ? "failed" : "passed", 2000 + i * 180, main, null, "push")),
+    ],
+    runs: new Map([live, failed, passed].map((value) => [value.id, { run: value, version: 1 }])),
+    pipelines: new Map([
+      [LIVE, PLAN],
+      [FAILED, PLAN],
+      [PASSED, { jobs: [{ ...PLAN.jobs[1]!, needs: [] }] }],
+    ]),
+    artifacts: new Map([
+      [LIVE, []],
+      [PASSED, []],
+      [
+        FAILED,
+        [
+          artifact(51, "test-report", "test", failedStart + 121_000, {
+            version: 1,
+            digest: digest(1),
+            payload_len: 48_211,
+            entries: [
+              file(2, "junit/intake.xml", 41_872, "text"),
+              file(3, "junit/store.xml", 6_120, "text"),
+              file(4, "coverage/graph.svg", 219, null),
+              file(5, "summary.txt", 0x100, "text"),
+            ],
+          }),
+          artifact(52, "release-binaries", "build", failedStart + 204_000, undefined, { state: "failed", failure: "quota_exceeded" }),
+        ],
+      ],
+    ]),
+    steps,
+    caches,
+    failures: new Map([
+      [FAILED_ATTEMPT, failure(FAILED_ATTEMPT)],
+      [EARLIER_ATTEMPT, failure(EARLIER_ATTEMPT)],
+    ]),
+    logs: new Map<string, FakeLog>([
+      [attemptId(11), lint],
+      [attemptId(21), lint],
+      [attemptId(23), lint],
+      [LIVE_ATTEMPT, growing],
+      [FAILED_ATTEMPT, testLog()],
+      [EARLIER_ATTEMPT, testLog()],
+      [BULK_ATTEMPT, bulkLog(BULK_BYTES)],
+    ]),
+  };
+}
