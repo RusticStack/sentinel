@@ -271,7 +271,7 @@ fn runner_mode(state: &State, request: &mut Request, slug: &str) -> Route {
         .map_err(store_error)?;
     ok(json!({
         "enabled": enabled,
-        "classes": state.runner_classes.iter().map(ToString::to_string).collect::<Vec<_>>(),
+        "classes": state.store.settings().runners.classes,
         "missing": missing,
     }))
 }

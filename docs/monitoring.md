@@ -6,14 +6,14 @@ A controller answers three questions without a log search: *is it serving* (`GET
 
 | Route | Auth | Answers |
 |---|---|---|
-| `GET /api/v1/health` | none | liveness: the process answers HTTP. Nothing is checked |
-| `GET /api/v1/ready` | none | readiness: `200` when not shutting down and the store both reads and commits; `503` otherwise |
+| `GET /api/v1/health` | none | liveness: `200`, or `503` while the controller stops or has lost a thread it cannot run without. It ends by itself then, and the service manager starts it again |
+| `GET /api/v1/ready` | none | readiness: `200` when not shutting down, every thread runs and the store both reads and commits; `503` otherwise |
 
 `ready` returns codes only, nothing about tenants or data, so a load balancer or orchestrator can call it without a credential:
 
 ```json
 { "ready": true,
-  "checks": { "stopping": false, "store_reads": true, "store_commits": true },
+  "checks": { "stopping": false, "store_reads": true, "store_commits": true, "ended_thread": null },
   "degraded": ["no_workers_connected"] }
 ```
 

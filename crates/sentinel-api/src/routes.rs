@@ -471,7 +471,14 @@ pub(crate) fn route(
             }))
         }
         ("GET", ["api", "v1", "health"]) => {
-            ok(json!({ "ok": true, "github_sign_in": state.github.get().is_some() }))
+            // The process ends when it loses a thread it needs; until it has, it must not pass for healthy.
+            let whole =
+                !state.stop.load(Ordering::Acquire) && sentinel_core::vital::ended().is_none();
+            Ok(Reply::Json(
+                if whole { 200 } else { 503 },
+                json!({ "ok": whole, "github_sign_in": state.github.get().is_some() }),
+                Vec::new(),
+            ))
         }
         ("GET", ["api", "v1", "ready"]) => ready(state),
         ("POST", ["mcp"]) => crate::mcp::post(state, request),
@@ -2019,12 +2026,18 @@ fn ready(state: &State) -> Route {
     if state.controller.connected().is_empty() {
         degraded.push("no_workers_connected");
     }
-    let ready = !stopping && reads && commits;
+    let ended = sentinel_core::vital::ended();
+    let ready = !stopping && reads && commits && ended.is_none();
     Ok(Reply::Json(
         if ready { 200 } else { 503 },
         json!({
             "ready": ready,
-            "checks": { "stopping": stopping, "store_reads": reads, "store_commits": commits },
+            "checks": {
+                "stopping": stopping,
+                "store_reads": reads,
+                "store_commits": commits,
+                "ended_thread": ended,
+            },
             "degraded": degraded,
         }),
         Vec::new(),

@@ -1,0 +1,529 @@
+//! The controller's lanes: threads that each work through one durable queue. Here they are started, with what the log
+//! says about their work.
+
+use std::sync::{Arc, Mutex};
+
+use sentinel_auth::sealed::Key;
+use sentinel_github::app::{App, Current};
+use sentinel_intake::Resolver;
+use sentinel_link::controller::Handle;
+use sentinel_store::Store;
+
+pub fn intake(store: &Arc<Store>, resolver: &Arc<Resolver>, link: Handle) -> sentinel_intake::Lane {
+    sentinel_intake::Lane::start(
+        Arc::clone(store),
+        Some(Arc::clone(resolver)),
+        // A new run can supersede a running one (`cancel_in_progress`), so its cancel is pushed now.
+        Some(Arc::new(move || link.cancel_hint())),
+        sentinel_intake::lane::Config::default(),
+        move |batch| {
+            if let Some(error) = &batch.error {
+                tracing::warn!(event = "intake_stalled", error = %error, "intake lane pass failed");
+            }
+            if batch.failed > 0 {
+                tracing::warn!(
+                    event = "intake_failed",
+                    failed = batch.failed,
+                    "deliveries settled with an explicit failure"
+                );
+            }
+            if batch.retried > 0 {
+                tracing::info!(event = "intake_retried", retried = batch.retried);
+            }
+            for settled in &batch.settled {
+                tracing::info!(
+                    event = "intake_settled",
+                    delivery = %settled.id,
+                    outcome = %settled.outcome,
+                    detail = settled.detail.as_deref()
+                );
+            }
+        },
+    )
+}
+
+pub fn poll(
+    store: &Arc<Store>,
+    key: &Arc<Key>,
+    app: Current,
+    work: std::path::PathBuf,
+) -> std::io::Result<sentinel_intake::Poll> {
+    sentinel_intake::Poll::start(
+        Arc::clone(store),
+        Some(Arc::clone(key)),
+        app,
+        Arc::new(sentinel_intake::GitLister),
+        work,
+        sentinel_intake::poll::Config::default(),
+        move |notice| {
+            if notice.failed {
+                tracing::warn!(
+                    event = "poll_failed",
+                    repo = %notice.repo,
+                    outcome = %notice.outcome
+                );
+            } else {
+                tracing::info!(
+                    event = "poll_observed",
+                    repo = %notice.repo,
+                    outcome = %notice.outcome
+                );
+            }
+        },
+    )
+}
+
+pub fn schedules(store: &Arc<Store>, resolver: Arc<Resolver>) -> sentinel_intake::ScheduleLane {
+    sentinel_intake::ScheduleLane::start(
+        Arc::clone(store),
+        resolver,
+        sentinel_intake::schedules::Config::default(),
+        move |notice| match (&notice.repo, &notice.error) {
+            (_, Some(error)) => tracing::warn!(
+                event = "schedule_failed",
+                repo = %notice.repo.map(|r| r.to_string()).unwrap_or_default(),
+                at_ms = notice.at_ms,
+                outcome = %notice.outcome,
+                error = %error
+            ),
+            (Some(repo), None) => tracing::info!(
+                event = "schedule_settled",
+                repo = %repo,
+                at_ms = notice.at_ms,
+                outcome = %notice.outcome
+            ),
+            (None, None) => {}
+        },
+    )
+}
+
+pub fn mail(
+    store: &Arc<Store>,
+    key: &Arc<Key>,
+    resend: &Arc<sentinel_mail::Resend>,
+) -> sentinel_mail::Lane {
+    sentinel_mail::Lane::start(
+        Arc::clone(store),
+        Arc::clone(key),
+        Box::new(Arc::clone(resend)),
+        sentinel_mail::LaneConfig::default(),
+        move |batch| {
+            // Once per change of state, with the class of the fault only, never a row or an address.
+            match batch.health {
+                Some(sentinel_mail::Health::Degraded(cause)) => tracing::warn!(
+                    event = "mail_degraded",
+                    cause = cause.name(),
+                    "queued mail is not moving; it waits until the fault is fixed or it expires"
+                ),
+                Some(sentinel_mail::Health::Recovered) => {
+                    tracing::info!(event = "mail_recovered")
+                }
+                None => {}
+            }
+            if batch.abandoned > 0 {
+                tracing::warn!(
+                    event = "mail_abandoned",
+                    abandoned = batch.abandoned,
+                    "messages were given up on"
+                );
+            }
+            // Never the recipient: only the message's own identifier.
+            for entry in &batch.entries {
+                tracing::info!(
+                    event = "mail_settled",
+                    mail = %entry.id,
+                    kind = entry.kind,
+                    outcome = %entry.outcome
+                );
+            }
+        },
+    )
+}
+
+/// The lanes that act as the GitHub App: started at boot when an App is configured, or when a one-click setup puts one
+/// in force. They stop in the order of the fields.
+pub struct Github {
+    _members: sentinel_checks::Members,
+    _reconcile: sentinel_checks::Reconcile,
+    _checks: sentinel_checks::Lane,
+}
+
+/// Where the lanes of the App in force are, once there is one.
+pub type GithubSlot = Arc<Mutex<Option<Github>>>;
+
+/// What runs when one-click setup puts a GitHub App in force: source resolution takes the App, the check lanes start
+/// if no App had started them, and one line says so. It names the App's id and slug and nothing it was handed.
+pub fn on_activate(
+    store: &Arc<Store>,
+    slot: &GithubSlot,
+    link: Handle,
+    details_url: Option<String>,
+) -> sentinel_api::OnActivate {
+    let (store, slot) = (Arc::clone(store), Arc::clone(slot));
+    Arc::new(move |activation: &sentinel_api::Activation| {
+        link.set_source_app(Arc::clone(&activation.app));
+        slot.lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get_or_insert_with(|| {
+                Github::start(&store, Arc::clone(&activation.app), details_url.clone())
+            });
+        tracing::info!(
+            event = "github_app_activated",
+            app_id = activation.app_id,
+            slug = %activation.slug,
+            "the GitHub App made with one-click setup is in force; no restart needed"
+        );
+    })
+}
+
+impl Github {
+    pub fn start(store: &Arc<Store>, app: Arc<App>, details_url: Option<String>) -> Github {
+        let reconcile = sentinel_checks::Reconcile::start(
+            Arc::clone(store),
+            Arc::clone(&app),
+            sentinel_checks::reconcile::Config::default(),
+            move |notice| {
+                tracing::info!(
+                    event = "github_reconciled",
+                    kind = notice.kind,
+                    outcome = %notice.outcome
+                );
+            },
+        );
+        let members = sentinel_checks::Members::start(
+            Arc::clone(store),
+            Arc::clone(&app),
+            sentinel_checks::members::Config::default(),
+            move |notice| {
+                if notice.outcome.starts_with("parked") {
+                    tracing::warn!(
+                        event = "github_members_parked",
+                        outcome = %notice.outcome,
+                        "a membership check could not read its stored target"
+                    );
+                } else {
+                    tracing::info!(event = "github_members_checked", outcome = %notice.outcome);
+                }
+            },
+        );
+        let publisher =
+            sentinel_checks::github::GithubChecks::new(Arc::clone(store), app, details_url);
+        let checks = sentinel_checks::Lane::start(
+            Arc::clone(store),
+            Box::new(publisher),
+            sentinel_checks::lane::Config::default(),
+            move |batch| {
+                if batch.refused > 0 {
+                    tracing::warn!(
+                        event = "checks_failed",
+                        refused = batch.refused,
+                        "publications were refused"
+                    );
+                }
+                if let Some(until) = batch.paused_until_ms {
+                    tracing::warn!(event = "checks_paused", until_ms = until);
+                }
+                if batch.quarantined > 0 {
+                    tracing::warn!(
+                        event = "checks_quarantined",
+                        rows = batch.quarantined,
+                        "rows whose store writes kept failing were set aside"
+                    );
+                }
+                if batch.corrupt_parked > 0 {
+                    tracing::warn!(
+                        event = "checks_corrupt_parked",
+                        rows = batch.corrupt_parked,
+                        "rows that could not be decoded were parked"
+                    );
+                }
+                if batch.store_unavailable {
+                    tracing::warn!(
+                        event = "checks_store_unavailable",
+                        "the checks lane cannot use the store; retrying under back-off"
+                    );
+                }
+                if batch.store_recovered {
+                    tracing::info!(event = "checks_store_recovered");
+                }
+                for entry in &batch.entries {
+                    tracing::info!(
+                        event = "check_settled",
+                        check = %entry.id,
+                        name = %entry.name,
+                        outcome = %entry.outcome
+                    );
+                }
+            },
+        );
+        Github {
+            _members: members,
+            _reconcile: reconcile,
+            _checks: checks,
+        }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What a test subscriber writes, kept to be read back.
+    #[derive(Clone, Default)]
+    struct Capture(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Capture {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Capture {
+        type Writer = Capture;
+
+        fn make_writer(&'a self) -> Capture {
+            self.clone()
+        }
+    }
+
+    /// The activation line is written when one-click setup puts an App in force, which the real binary cannot be made
+    /// to do against a test double (GitHub's origins are fixed), so the hook the controller installs is run here against
+    /// a real conversion over HTTP, with the log it writes captured: one line, naming the App, and no secret it was handed.
+    #[test]
+    fn the_activation_hook_logs_one_line_and_no_secret() {
+        use sentinel_core::UnixMillis;
+        use sentinel_github::fake::{Blueprint, FakeGithub};
+        use sentinel_link::{controller::Controller, identity::Identity};
+        use sentinel_store::{Durability, Store, local_auth, logs::LogStore, objects::Objects};
+        use serde_json::{Value, json};
+
+        const PASSWORD: &str = "correct horse battery staple";
+        const CLIENT_SECRET: &str = "client-secret-canary-6f1d2a9e0b7c4d3e8f5a";
+        const WEBHOOK_SECRET: &str = "webhook-secret-canary-3e9f0a1b2c7d4e5f6a8b";
+        const PEM_MARKER: &str = "-----BEGIN PRIVATE KEY-----";
+        // A test-only RSA key generated for this run with the `openssl` CLI; it authenticates nothing.
+        let out = std::process::Command::new("openssl")
+            .args([
+                "genpkey",
+                "-algorithm",
+                "RSA",
+                "-pkeyopt",
+                "rsa_keygen_bits:2048",
+            ])
+            .output()
+            .expect("the openssl CLI must be installed to generate the test-only App key");
+        assert!(out.status.success(), "openssl genpkey failed");
+        let pem = String::from_utf8(out.stdout).unwrap();
+        // A run of random key material (the first body lines of a PKCS#8 key are the same in every key).
+        let key_canary: String = pem
+            .lines()
+            .filter(|line| !line.starts_with("-----"))
+            .nth(7)
+            .unwrap()[..40]
+            .to_owned();
+
+        let dir = tempfile::tempdir().unwrap();
+        let store =
+            Arc::new(Store::open(dir.path().join("metadata.sqlite"), Durability::Normal).unwrap());
+        let logs = Arc::new(LogStore::open(dir.path().join("logs")).unwrap());
+        let objects = Arc::new(Objects::open(dir.path()).unwrap());
+        let key_path = dir.path().join("master.key");
+        sentinel_auth::sealed::Key::create(&key_path).unwrap();
+        let key = Arc::new(sentinel_auth::sealed::Key::load(&key_path).unwrap());
+        local_auth::bootstrap(
+            &store,
+            "root",
+            "Root",
+            PASSWORD.as_bytes(),
+            UnixMillis::now(),
+        )
+        .unwrap();
+        let controller = Controller::start(
+            Arc::clone(&store),
+            Arc::clone(&logs),
+            Arc::clone(&objects),
+            Identity::generate("controller").unwrap(),
+            "127.0.0.1:0".parse().unwrap(),
+        )
+        .unwrap();
+        let fake = FakeGithub::start("unused-oauth-secret");
+        fake.set_blueprint(Blueprint {
+            id: 4242,
+            slug: "acme-ci".into(),
+            name: "Acme CI".into(),
+            owner_login: "acme-gh".into(),
+            owner_id: 9000,
+            owner_kind: "Organization".into(),
+            client_id: "Iv23.acmeclient".into(),
+            client_secret: CLIENT_SECRET.into(),
+            webhook_secret: WEBHOOK_SECRET.into(),
+            pem: pem.clone(),
+        });
+        // The positive control: every canary is in what the fake hands back, so a clean capture means something.
+        for canary in [
+            key_canary.as_str(),
+            CLIENT_SECRET,
+            WEBHOOK_SECRET,
+            PEM_MARKER,
+        ] {
+            assert!(
+                [pem.as_str(), CLIENT_SECRET, WEBHOOK_SECRET]
+                    .iter()
+                    .any(|s| s.contains(canary)),
+                "{canary}"
+            );
+        }
+
+        let capture = Capture::default();
+        let dispatch = tracing::Dispatch::new(
+            tracing_subscriber::fmt()
+                .json()
+                .with_max_level(tracing::Level::DEBUG)
+                .with_writer(capture.clone())
+                .finish(),
+        );
+        tracing::dispatcher::set_global_default(dispatch).unwrap();
+        let lanes = GithubSlot::default();
+        let hook = on_activate(
+            &store,
+            &lanes,
+            controller.handle(),
+            Some("https://ci.example.com".into()),
+        );
+        let setup = sentinel_api::GithubAppSetup {
+            web_url: fake.base(),
+            api_url: fake.base(),
+            sign_in_endpoints: fake.endpoints(),
+            on_activate: Some(hook),
+            ..sentinel_api::GithubAppSetup::default()
+        };
+        let server = sentinel_api::Server::start_with(
+            sentinel_api::Config {
+                listen: "127.0.0.1:0".parse().unwrap(),
+                store: Arc::clone(&store),
+                logs,
+                objects,
+                controller: controller.handle(),
+                secret_key: Some(key),
+                sessions: local_auth::Policy::default(),
+                github_webhook_secret: None,
+                intake: None,
+                public_url: Some("https://ci.example.com".into()),
+                github_sign_in: None,
+                trusted_proxies: sentinel_api::TrustedProxy::loopback(),
+            },
+            sentinel_api::Options {
+                github_app: setup,
+                ..sentinel_api::Options::default()
+            },
+        )
+        .unwrap();
+        let base = format!("http://{}", server.local_addr());
+        let agent = ureq::Agent::new_with_config(
+            ureq::Agent::config_builder()
+                .http_status_as_error(false)
+                .max_redirects(0)
+                .build(),
+        );
+        let post = |path: &str, body: &Value, session: Option<&(String, String)>| {
+            let mut request = agent
+                .post(format!("{base}{path}"))
+                .header("content-type", "application/json");
+            if let Some((cookie, csrf)) = session {
+                request = request
+                    .header("cookie", cookie)
+                    .header("x-sentinel-csrf", csrf);
+            }
+            let mut response = request.send(body.to_string().as_bytes()).unwrap();
+            let cookie = response
+                .headers()
+                .get("set-cookie")
+                .and_then(|v| v.to_str().ok())
+                .map(|v| v.split(';').next().unwrap_or_default().to_owned());
+            let status = response.status().as_u16();
+            let text = response.body_mut().read_to_string().unwrap_or_default();
+            (
+                status,
+                cookie,
+                serde_json::from_str::<Value>(&text).unwrap_or(Value::Null),
+            )
+        };
+        let (status, cookie, login) = post(
+            "/api/v1/login",
+            &json!({ "username": "root", "password": PASSWORD }),
+            None,
+        );
+        assert_eq!(status, 200, "{login}");
+        let session = (cookie.unwrap(), login["csrf"].as_str().unwrap().to_owned());
+        let (status, _, body) = post(
+            "/api/v1/step-up",
+            &json!({ "method": "password", "code": PASSWORD }),
+            Some(&session),
+        );
+        assert_eq!(status, 200, "{body}");
+        let (status, _, manifest) = post(
+            "/api/v1/github/app/manifest",
+            &json!({ "owner": { "kind": "user" } }),
+            Some(&session),
+        );
+        assert_eq!(status, 200, "{manifest}");
+        fake.add_manifest(
+            "code0123",
+            &json!({
+                "id": 4242,
+                "slug": "acme-ci",
+                "name": "Acme CI",
+                "owner": { "login": "acme-gh", "id": 9000, "type": "Organization" },
+                "html_url": format!("{}/apps/acme-ci", fake.base()),
+                "client_id": "Iv23.acmeclient",
+                "client_secret": CLIENT_SECRET,
+                "webhook_secret": WEBHOOK_SECRET,
+                "pem": pem,
+            })
+            .to_string(),
+        );
+        let (status, _, converted) = post(
+            "/api/v1/github/app/conversion",
+            &json!({ "code": "code0123", "state": manifest["state"] }),
+            Some(&session),
+        );
+        assert_eq!(status, 200, "{converted}");
+
+        // The lane threads join when their slot is dropped; then the log is complete.
+        lanes.lock().unwrap_or_else(|p| p.into_inner()).take();
+        server.shutdown();
+        drop(controller);
+        let written = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+        assert!(!written.is_empty(), "the subscriber saw nothing");
+        let records: Vec<Value> = written
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let activations: Vec<&Value> = records
+            .iter()
+            .filter(|r| r["fields"]["event"] == "github_app_activated")
+            .collect();
+        assert_eq!(activations.len(), 1, "{written}");
+        let fields = activations[0]["fields"].as_object().unwrap();
+        assert_eq!(fields["app_id"], 4242);
+        assert_eq!(fields["slug"], "acme-ci");
+        let mut names: Vec<&str> = fields.keys().map(String::as_str).collect();
+        names.sort_unstable();
+        assert_eq!(names, ["app_id", "event", "message", "slug"]);
+        for canary in [
+            key_canary.as_str(),
+            CLIENT_SECRET,
+            WEBHOOK_SECRET,
+            PEM_MARKER,
+        ] {
+            assert!(!written.contains(canary), "{canary} in the log");
+        }
+    }
+}

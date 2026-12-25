@@ -264,7 +264,6 @@ fn a_ref_update_is_accepted_durably_and_dispatches_through_the_source_policy() {
     fs::create_dir(&data).unwrap();
     let data = data.to_str().unwrap();
     admin_path(data, &["bootstrap"], &["--username", "root"]);
-    admin_path(data, &["key", "create"], &[]);
     let tenant = admin_path(data, &["tenant", "create"], &["--slug", "acme"])
         .trim()
         .to_owned();
@@ -320,11 +319,14 @@ fn a_ref_update_is_accepted_durably_and_dispatches_through_the_source_policy() {
     fs::write(&password, "private-source-token").unwrap();
     let server = GitServer::start(temp.path(), &cert, &tls_key, &password);
     let trust = fs::read_to_string(&cert).unwrap();
-    fs::write(
-        temp.path().join("controller/source-destinations.json"),
-        serde_json::json!([server.authority()]).to_string(),
-    )
-    .unwrap();
+    admin_path(
+        data,
+        &["settings", "set"],
+        &[
+            "source_destinations",
+            &serde_json::json!([server.authority()]).to_string(),
+        ],
+    );
     let bind = serde_json::json!({
         "binding": {
             "remote": server.remote(),
@@ -440,15 +442,6 @@ fn a_ref_update_is_accepted_durably_and_dispatches_through_the_source_policy() {
         b"",
     );
     assert_eq!(unknown_state.status.code(), Some(2));
-    thread::sleep(Duration::from_millis(1200));
-    let purged = admin_path(data, &["intake"], &["purge", "--older-than", "1s"]);
-    assert!(purged.contains("\"purged\":1"), "{purged}");
-    let remaining = admin_path(data, &["intake"], &["list", "--repo", &repo]);
-    let remaining: serde_json::Value = serde_json::from_str(&remaining).unwrap();
-    let remaining = remaining["deliveries"].as_array().unwrap();
-    assert_eq!(remaining.len(), 1, "{remaining:?}");
-    assert_eq!(remaining[0]["id"], id);
-    assert_eq!(remaining[0]["run"], run);
 }
 
 /// A test-only RSA key generated fresh for this test process with the `openssl`
@@ -656,7 +649,6 @@ fn a_refused_fork_pull_request_publishes_a_completed_check() {
     fs::create_dir(&data).unwrap();
     let data = data.to_str().unwrap();
     admin_path(data, &["bootstrap"], &["--username", "root"]);
-    admin_path(data, &["key", "create"], &[]);
     let tenant = admin_path(data, &["tenant", "create"], &["--slug", "acme"])
         .trim()
         .to_owned();
@@ -693,7 +685,6 @@ fn a_refused_fork_pull_request_publishes_a_completed_check() {
             "app_id": 1234,
             "private_key_file": app_key.to_str().unwrap(),
             "api_url": api.endpoint(),
-            "public_url": "https://ci.example",
         })
         .to_string(),
     )
@@ -740,11 +731,11 @@ fn a_refused_fork_pull_request_publishes_a_completed_check() {
         ],
     );
     assert!(bound.contains("\"bound\":true"), "{bound}");
-    fs::write(
-        temp.path().join("controller/source-destinations.json"),
-        "[\"https://github.com\"]",
-    )
-    .unwrap();
+    admin_path(
+        data,
+        &["settings", "set"],
+        &["source_destinations", "[\"https://github.com\"]"],
+    );
     let bind = serde_json::json!({
         "binding": {
             "remote": "https://github.com/account/widget.git",
@@ -768,8 +759,8 @@ fn a_refused_fork_pull_request_publishes_a_completed_check() {
     );
 
     let mut server_process = Server::spawn(temp.path(), data);
-    let start = server_process.event("checks_enabled");
-    assert_eq!(start["fields"]["details_url"], true);
+    let start = server_process.event("github_configured");
+    assert_eq!(start["fields"]["app"], true);
     let api_info = server_process.event("api_listening");
     let base = format!("http://{}", api_info["fields"]["addr"].as_str().unwrap());
 

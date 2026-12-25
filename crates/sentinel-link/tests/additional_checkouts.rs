@@ -222,10 +222,13 @@ fn deployment(shared: Shared, pipeline: &str, recorded: Option<&str>) -> Deploym
     )
     .unwrap();
     controller.set_source_key(Arc::new(sealing));
-    controller.set_source_destinations(vec![
-        "https://git.example:8443".into(),
-        "https://elsewhere.example".into(),
-    ]);
+    sentinel_store::settings::change(
+        &store,
+        sentinel_store::registration::Authority::HostLocal,
+        serde_json::json!({ "source_destinations": ["https://git.example:8443", "https://elsewhere.example"] }),
+        UnixMillis::now(),
+    )
+    .unwrap();
     Deployment {
         _dir: dir,
         store,

@@ -31,7 +31,7 @@ use std::{
     time::Duration,
 };
 
-use sentinel_core::{RunnerClass, UserId};
+use sentinel_core::UserId;
 use sentinel_link::controller::Handle;
 use sentinel_store::{Store, logs::LogStore, objects::Objects};
 
@@ -130,22 +130,13 @@ pub struct Config {
     pub trusted_proxies: Vec<TrustedProxy>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AutoJoinRule {
-    pub domain: String,
-    pub organization: String,
-}
-
 #[derive(Clone, Debug, Default)]
 pub struct Options {
-    pub auto_join: Vec<AutoJoinRule>,
     pub mail: Option<Arc<sentinel_mail::Resend>>,
     /// The GitHub App in force and the one-click manifest flow ([`GithubAppSetup`]).
     pub github_app: GithubAppSetup,
     /// What a machine needs to become a worker of this controller.
     pub worker_setup: Option<Arc<WorkerSetup>>,
-    /// The runner-mode classes this deployment serves (`runner-classes.json`).
-    pub runner_classes: Arc<[RunnerClass]>,
     /// How often the storage-notice pass looks for a threshold crossing (default 60 s); a test shortens it.
     pub notices_every: Option<std::time::Duration>,
     /// How often the test-outcome pass reads finished attempts' reports (default 60 s); a test shortens it.
@@ -153,8 +144,6 @@ pub struct Options {
 }
 
 pub(crate) struct State {
-    pub auto_join: Vec<AutoJoinRule>,
-    pub runner_classes: Arc<[RunnerClass]>,
     pub mail: Option<Arc<sentinel_mail::Resend>>,
     pub worker_setup: Option<Arc<WorkerSetup>>,
     pub worker_downloads: Arc<AtomicUsize>,
@@ -275,6 +264,16 @@ impl Server {
 
     pub fn start_with(config: Config, options: Options) -> std::io::Result<Server> {
         let listener = std::net::TcpListener::bind(config.listen)?;
+        Server::start_on(listener, config, options)
+    }
+
+    /// Starts on a socket the caller bound to `config.listen`, so that a process can claim its address before it
+    /// changes anything.
+    pub fn start_on(
+        listener: std::net::TcpListener,
+        config: Config,
+        options: Options,
+    ) -> std::io::Result<Server> {
         let addr = listener.local_addr()?;
         let issuer = match &config.public_url {
             Some(url) => url.trim_end_matches('/').to_owned(),
@@ -324,8 +323,6 @@ impl Server {
         )?);
         let goodbye = Goodbye(Arc::clone(&streams));
         let state = Arc::new(State {
-            auto_join: options.auto_join,
-            runner_classes: options.runner_classes,
             mail: options.mail,
             worker_setup: options.worker_setup,
             worker_downloads: Arc::default(),
@@ -376,11 +373,6 @@ impl Server {
 
     pub fn issuer(&self) -> &str {
         &self.issuer
-    }
-
-    /// Whether connections are still accepted. The acceptor ends before a shutdown only by a panic.
-    pub fn running(&self) -> bool {
-        self.conns.running()
     }
 
     pub fn shutdown(self) {

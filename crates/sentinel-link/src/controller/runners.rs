@@ -23,11 +23,13 @@ use sentinel_store::{
 
 use super::{Controller, Inner, Peer, WARN_INTERVAL_MS};
 use crate::{
-    runner::{Policy, github_owner_repo, scope},
+    runner::{Pace, github_owner_repo, scope},
     session::{self, DISPATCH_WRITE_BOUND, RunnerLeaseWire, ServerMessage},
 };
 
 const ROUND: Duration = Duration::from_secs(1);
+/// While the deployment serves no class: what is left of leases still ends, and nothing else can happen.
+const UNSERVED_ROUND: Duration = Duration::from_secs(15);
 /// How often idle runners are retired and registrations removed.
 const CHORES_MS: i64 = 15_000;
 /// Leases read in one step, so what cannot be served now does not hide the rest, and those GitHub is asked about.
@@ -63,12 +65,10 @@ pub(super) struct Desk {
 }
 
 impl Controller {
-    /// Serve runner mode by this policy. The first call stands.
-    pub fn set_runner_policy(&self, policy: Policy) {
+    /// Serves runner mode for the classes the deployment's settings name. The first call stands.
+    pub fn serve_runners(&self, pace: Pace) {
         let watched = Arc::downgrade(&self.inner);
-        let spawned = thread::Builder::new()
-            .name("sentinel-runner".into())
-            .spawn(move || run(&watched, policy));
+        let spawned = sentinel_core::vital::spawn("sentinel-runner", move || run(&watched, pace));
         match spawned {
             Ok(handle) => {
                 let _ = self.inner.runners.set(Desk {
@@ -81,9 +81,11 @@ impl Controller {
     }
 }
 
-fn run(watched: &Weak<Inner>, policy: Policy) {
+fn run(watched: &Weak<Inner>, pace: Pace) {
     let mut desk = Runners {
-        policy,
+        pace,
+        classes: Vec::new(),
+        group: 0,
         tokens: HashMap::new(),
         failing: HashMap::new(),
         told: HashSet::new(),
@@ -93,7 +95,11 @@ fn run(watched: &Weak<Inner>, policy: Policy) {
         warned_at: i64::MIN,
     };
     loop {
-        thread::park_timeout(ROUND);
+        thread::park_timeout(if desk.classes.is_empty() {
+            UNSERVED_ROUND
+        } else {
+            ROUND
+        });
         let Some(inner) = watched.upgrade() else {
             return;
         };
@@ -251,7 +257,10 @@ impl Access {
 }
 
 struct Runners {
-    policy: Policy,
+    pace: Pace,
+    /// The classes and the runner group in force since this round began.
+    classes: Vec<RunnerClass>,
+    group: u64,
     tokens: HashMap<RepoId, Arc<Token>>,
     /// Repositories whose GitHub calls fail: until when they are left alone, and the pause that was.
     failing: HashMap<RepoId, (i64, i64)>,
@@ -266,6 +275,8 @@ struct Runners {
 impl Runners {
     fn round(&mut self, inner: &Inner) {
         let now = UnixMillis::steady();
+        let runners = &inner.store.settings().runners;
+        (self.classes, self.group) = (runners.parsed(), runners.group_id);
         match inner.store.read(|c| leases::sweep_due(c, now)) {
             Ok(true) => {
                 if let Err(e) = inner.write_store(move |tx| leases::sweep(tx, now)) {
@@ -279,12 +290,12 @@ impl Runners {
             .retain(|_, (until, step)| until.saturating_add(*step) > now.0);
         self.register(inner, now);
         self.place(inner, now);
-        if now.0.saturating_sub(self.chores_at) >= CHORES_MS.min(self.policy.idle_ms) {
+        if now.0.saturating_sub(self.chores_at) >= CHORES_MS.min(self.pace.idle_ms) {
             self.chores_at = now.0;
             self.retire_idle(inner, now);
             self.unregister(inner, now);
         }
-        if now.0.saturating_sub(self.reconcile_at) >= self.policy.reconcile_ms {
+        if now.0.saturating_sub(self.reconcile_at) >= self.pace.reconcile_ms {
             self.reconcile_at = now.0;
             self.reconcile(inner, now);
         }
@@ -483,11 +494,11 @@ impl Runners {
             return Ok(());
         }
         if let Scope::Organization(org) = scope
-            && !app.group_excludes_public(token, org, self.policy.runner_group)?
+            && !app.group_excludes_public(token, org, self.group)?
         {
             tracing::error!(
                 event = GROUP_PUBLIC,
-                group = self.policy.runner_group,
+                group = self.group,
                 "the runner group admits public repositories: no runner is registered in it"
             );
             self.end(inner, id, GROUP_PUBLIC);
@@ -502,13 +513,8 @@ impl Runners {
                 return Ok(());
             }
         }
-        let issued = app.generate_jitconfig(
-            token,
-            &scope,
-            &name,
-            self.policy.runner_group,
-            &lease.class.to_string(),
-        );
+        let issued =
+            app.generate_jitconfig(token, &scope, &name, self.group, &lease.class.to_string());
         let issued = match issued {
             Ok(issued) => issued,
             Err(Unregistered::Refused) => {
@@ -581,7 +587,7 @@ impl Runners {
     /// Retire runners nobody handed a job. GitHub lets go first: a runner it no longer knows can get no job, and
     /// one it keeps has one, whose delivery is late.
     fn retire_idle(&mut self, inner: &Inner, now: UnixMillis) {
-        let idle_ms = self.policy.idle_ms;
+        let idle_ms = self.pace.idle_ms;
         let due = match inner.store.read(|c| leases::idle(c, now, idle_ms, READ)) {
             Ok(due) => due,
             Err(e) => return inner.failed(false, "runner_idle", &e),
@@ -754,7 +760,7 @@ impl Runners {
         else {
             return;
         };
-        if state == JobState::Queued && !self.policy.classes.contains(&class) {
+        if state == JobState::Queued && !self.classes.contains(&class) {
             return;
         }
         let job = job.clone();

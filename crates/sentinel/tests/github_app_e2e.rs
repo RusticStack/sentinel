@@ -237,10 +237,10 @@ fn a_stored_app_is_in_force_at_start_and_no_log_line_carries_its_secrets() {
     let mut server = Server::spawn(temp.path(), &data);
     let listening = server.event("api_listening");
     let base = format!("http://{}", listening["fields"]["addr"].as_str().unwrap());
-    let enabled = server.event("github_sign_in_enabled");
-    assert_eq!(enabled["fields"]["client_id"], "Iv23.acmeclient");
-    server.event("checks_enabled");
-    server.event("github_webhook_enabled");
+    let configured = server.event("github_configured");
+    for part in ["app", "webhooks", "sign_in"] {
+        assert_eq!(configured["fields"][part], true, "{part}: {configured}");
+    }
 
     let mut answers = Vec::new();
     let ping = "{\"zen\":\"Keep it logically awesome.\"}";

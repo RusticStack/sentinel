@@ -99,7 +99,6 @@ impl Drop for Server {
 
 struct Fixture {
     dir: tempfile::TempDir,
-    destinations: Arc<[String]>,
     store: Arc<Store>,
     key: Arc<Key>,
     resolver: Resolver,
@@ -329,13 +328,17 @@ fn fixture() -> Fixture {
             }
         })
         .unwrap();
-    let destinations: Arc<[String]> = vec![authority(&remote), "https://github.com".into()].into();
+    sentinel_store::settings::change(
+        &store,
+        sentinel_store::registration::Authority::HostLocal,
+        serde_json::json!({ "source_destinations": [authority(&remote), "https://github.com"] }),
+        UnixMillis::now(),
+    )
+    .unwrap();
     let resolver = Resolver::new(
         Arc::clone(&store),
         Some(Arc::clone(&key)),
         None,
-        Arc::clone(&destinations),
-        Arc::from(Vec::new()),
         Arc::new(sentinel_intake::resolve::GitFetch),
         Arc::new(sentinel_intake::GitLister),
         dir.path().join("work"),
@@ -347,7 +350,6 @@ fn fixture() -> Fixture {
     )
     .unwrap();
     Fixture {
-        destinations,
         dir,
         store,
         key,
@@ -1169,8 +1171,6 @@ fn app_resolver(f: &Fixture, name: &str, fetch: Arc<dyn Fetch>) -> (Resolver, Gi
         Arc::clone(&f.store),
         None,
         Some(app),
-        Arc::clone(&f.destinations),
-        Arc::from(Vec::new()),
         fetch,
         Arc::new(sentinel_intake::GitLister),
         f.dir.path().join(format!("work-{name}")),
@@ -1693,7 +1693,6 @@ fn a_polled_ref_observation_becomes_a_real_dispatch() {
         Arc::clone(&f.store),
         Some(Arc::clone(&f.key)),
         None,
-        Arc::clone(&f.destinations),
         Arc::new(sentinel_intake::GitLister),
         work,
         sentinel_intake::poll::Config {

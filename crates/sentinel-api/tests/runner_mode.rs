@@ -5,7 +5,7 @@
 use std::sync::Arc;
 
 use sentinel_core::{
-    RepoId, RunnerClass, RunnerPermissions, TenantId, UnixMillis, UserId,
+    RepoId, RunnerPermissions, TenantId, UnixMillis, UserId,
     auth::{Namespace, Permissions, Principal},
 };
 use sentinel_github::fake::FakeGithub;
@@ -85,6 +85,13 @@ fn deployment(runner: RunnerPermissions) -> Deployment {
     let dir = tempfile::tempdir().unwrap();
     let store =
         Arc::new(Store::open(dir.path().join("metadata.sqlite"), Durability::Normal).unwrap());
+    sentinel_store::settings::change(
+        &store,
+        sentinel_store::registration::Authority::HostLocal,
+        serde_json::json!({ "runners": { "classes": [CLASS] } }),
+        UnixMillis::now(),
+    )
+    .unwrap();
     let logs = Arc::new(sentinel_store::logs::LogStore::open(dir.path().join("logs")).unwrap());
     let key_path = dir.path().join("master.key");
     sentinel_auth::sealed::Key::create(&key_path).unwrap();
@@ -218,7 +225,6 @@ fn deployment(runner: RunnerPermissions) -> Deployment {
             trusted_proxies: sentinel_api::TrustedProxy::loopback(),
         },
         sentinel_api::Options {
-            runner_classes: Arc::from(vec![RunnerClass::parse(CLASS).unwrap()]),
             github_app: sentinel_api::GithubAppSetup {
                 current: Some(Arc::new(app)).into(),
                 ..sentinel_api::GithubAppSetup::default()

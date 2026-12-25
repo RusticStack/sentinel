@@ -8,17 +8,12 @@ mod admin;
 mod api;
 mod cli;
 #[cfg(all(target_os = "linux", feature = "server"))]
-mod intake_admin;
-mod pipeline;
+mod github_files;
 #[cfg(all(target_os = "linux", feature = "server"))]
-mod runner_admin;
-#[cfg(all(target_os = "linux", feature = "server"))]
-mod schedule_admin;
-#[cfg(all(target_os = "linux", feature = "server"))]
-mod source_admin;
-
-#[cfg(all(target_os = "linux", feature = "worker"))]
+mod master_key;
+#[cfg(all(target_os = "linux", any(feature = "server", feature = "worker")))]
 mod notify;
+mod pipeline;
 #[cfg(all(target_os = "linux", any(feature = "server", feature = "worker")))]
 mod service;
 #[cfg(all(target_os = "linux", feature = "worker"))]
@@ -37,7 +32,10 @@ fn run_admin(args: cli::AdminArgs) -> ExitCode {
     match admin::run(args) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("error: {}", error.message);
+            // Without a message, a line before said why.
+            if !error.message.is_empty() {
+                eprintln!("error: {}", error.message);
+            }
             ExitCode::from(2)
         }
     }
@@ -74,6 +72,47 @@ fn run_worker_command(command: cli::WorkerHostCommand) -> ExitCode {
 fn run_worker_command(_command: cli::WorkerHostCommand) -> ExitCode {
     eprintln!(
         "error: installing and managing a worker needs a Linux binary built with --features worker"
+    );
+    ExitCode::from(2)
+}
+
+#[cfg(all(target_os = "linux", feature = "server"))]
+fn run_server(args: cli::ServiceArgs) -> ExitCode {
+    served(service::server(&args))
+}
+
+#[cfg(not(all(target_os = "linux", feature = "server")))]
+fn run_server(_args: cli::ServiceArgs) -> ExitCode {
+    unavailable("server")
+}
+
+#[cfg(all(target_os = "linux", feature = "worker"))]
+fn run_worker(args: cli::ServiceArgs) -> ExitCode {
+    served(service::worker(&args))
+}
+
+#[cfg(not(all(target_os = "linux", feature = "worker")))]
+fn run_worker(_args: cli::ServiceArgs) -> ExitCode {
+    unavailable("worker")
+}
+
+#[cfg(all(target_os = "linux", any(feature = "server", feature = "worker")))]
+fn served(outcome: Result<(), service::Error>) -> ExitCode {
+    match outcome {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            if !error.reported {
+                eprintln!("error: {}", error.message);
+            }
+            ExitCode::from(error.code)
+        }
+    }
+}
+
+#[cfg(not(all(target_os = "linux", feature = "server", feature = "worker")))]
+fn unavailable(role: &str) -> ExitCode {
+    eprintln!(
+        "error: {role} is unavailable in this build; use a Linux binary built with --features {role}"
     );
     ExitCode::from(2)
 }
@@ -152,61 +191,31 @@ fn main() -> ExitCode {
         Ok(cli) => cli,
         Err(code) => return code,
     };
-    let (role, args) = match cli.command {
-        Command::Server(args) => ("server", args),
+    match cli.command {
+        Command::Server(args) => run_server(args),
         Command::Worker(args) => match args.command {
-            Some(command) => return run_worker_command(command),
-            None => ("worker", args.service),
+            Some(command) => run_worker_command(command),
+            None => run_worker(args.service),
         },
-        Command::Pipeline(args) => return pipeline::run(args),
-        Command::Api(args) => return finish(api::run(args)),
-        Command::Mcp(args) => return finish(sentinel::mcp::run(args)),
-        Command::Admin(args) => return run_admin(args),
-        Command::Auth(args) => return finish(sentinel::auth_cmd::run(args)),
-        Command::Context(args) => return finish(sentinel::auth_cmd::run_context(args)),
-        Command::Doctor(args) => return finish(sentinel::doctor::run(args)),
-        Command::ServiceAccount(args) => return finish(sentinel::service_accounts::run(args)),
-        Command::Run(args) => return finish(sentinel::commands::run(Invocation::Run(args))),
-        Command::Status(args) => return finish(sentinel::commands::run(Invocation::Status(args))),
-        Command::Wait(args) => return finish(sentinel::commands::run(Invocation::Wait(args))),
-        Command::Job(args) => return finish(sentinel::commands::run(Invocation::Job(args))),
-        Command::Log(args) => return finish(sentinel::commands::run(Invocation::Log(args))),
-        Command::Workers(args) => {
-            return finish(sentinel::commands::run(Invocation::Workers(args)));
-        }
-        Command::Queue(args) => return finish(sentinel::commands::run(Invocation::Queue(args))),
-        Command::Artifact(args) => {
-            return finish(sentinel::commands::run(Invocation::Artifact(args)));
-        }
-        Command::Cache(args) => return finish(sentinel::commands::run(Invocation::Cache(args))),
-        Command::Secret(args) => return finish(sentinel::commands::run(Invocation::Secret(args))),
-    };
-
-    #[cfg(all(target_os = "linux", any(feature = "server", feature = "worker")))]
-    {
-        let enabled = match role {
-            "server" => cfg!(feature = "server"),
-            "worker" => cfg!(feature = "worker"),
-            _ => unreachable!(),
-        };
-        if enabled {
-            return match service::run(role, args) {
-                Ok(()) => ExitCode::SUCCESS,
-                Err(error) => {
-                    if !error.reported {
-                        eprintln!("error: {}", error.message);
-                    }
-                    ExitCode::from(error.code)
-                }
-            };
-        }
+        Command::Pipeline(args) => pipeline::run(args),
+        Command::Api(args) => finish(api::run(args)),
+        Command::Mcp(args) => finish(sentinel::mcp::run(args)),
+        Command::Admin(args) => run_admin(args),
+        Command::Auth(args) => finish(sentinel::auth_cmd::run(args)),
+        Command::Context(args) => finish(sentinel::auth_cmd::run_context(args)),
+        Command::Doctor(args) => finish(sentinel::doctor::run(args)),
+        Command::ServiceAccount(args) => finish(sentinel::service_accounts::run(args)),
+        Command::Run(args) => finish(sentinel::commands::run(Invocation::Run(args))),
+        Command::Status(args) => finish(sentinel::commands::run(Invocation::Status(args))),
+        Command::Wait(args) => finish(sentinel::commands::run(Invocation::Wait(args))),
+        Command::Job(args) => finish(sentinel::commands::run(Invocation::Job(args))),
+        Command::Log(args) => finish(sentinel::commands::run(Invocation::Log(args))),
+        Command::Workers(args) => finish(sentinel::commands::run(Invocation::Workers(args))),
+        Command::Queue(args) => finish(sentinel::commands::run(Invocation::Queue(args))),
+        Command::Artifact(args) => finish(sentinel::commands::run(Invocation::Artifact(args))),
+        Command::Cache(args) => finish(sentinel::commands::run(Invocation::Cache(args))),
+        Command::Secret(args) => finish(sentinel::commands::run(Invocation::Secret(args))),
     }
-
-    let _ = args;
-    eprintln!(
-        "error: {role} is unavailable in this build; use a Linux binary built with --features {role}"
-    );
-    ExitCode::from(2)
 }
 
 #[cfg(test)]

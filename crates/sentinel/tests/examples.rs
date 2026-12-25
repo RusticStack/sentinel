@@ -90,7 +90,7 @@ fn every_commented_setting_in_the_examples_is_a_known_key() {
         let text = enable_commented_settings(&fs::read_to_string(example(file)).unwrap());
         if let Err(error) = check(role, &text) {
             assert!(
-                !error.contains("invalid configuration"),
+                !error.contains("configuration file, line"),
                 "examples/{file} has a commented setting the parser rejects: {error}"
             );
         }

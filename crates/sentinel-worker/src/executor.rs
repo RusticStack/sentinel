@@ -579,7 +579,6 @@ pub struct Inner {
     /// Set once the runtime answered and recovery cleared what a previous process left; no offer is taken before.
     ready: AtomicBool,
     /// The thread that gets the worker ready and then watches its leases. It ends only by a panic.
-    watchdog: std::sync::OnceLock<thread::JoinHandle<()>>,
     images: Images,
     prefetch: crate::prefetch::Prefetcher,
     mirrors: Option<crate::checkout::Mirrors>,
@@ -751,27 +750,24 @@ impl Executor {
         // The first try is made here, so a healthy worker states its capacity in its first hello.
         let first = Inner::get_ready(&executor.0, READY_RETRY_MIN);
         let watched = Arc::downgrade(&executor.0);
-        let watchdog = thread::Builder::new()
-            .name("sentinel-lease-watchdog".into())
-            .spawn(move || {
-                let mut retry = first;
-                let mut swept = false;
-                loop {
-                    thread::sleep(retry.unwrap_or(WATCHDOG_INTERVAL));
-                    let Some(inner) = watched.upgrade() else {
-                        return;
-                    };
-                    if let Some(waited) = retry {
-                        retry = Inner::get_ready(&inner, (waited * 2).min(READY_RETRY_MAX));
-                        continue;
-                    }
-                    swept = swept || Inner::first_sweep(&inner);
-                    inner.watch_lease();
-                    inner.watch_specs();
-                    Inner::spawn_reaper(&inner);
+        sentinel_core::vital::spawn("sentinel-lease-watchdog", move || {
+            let mut retry = first;
+            let mut swept = false;
+            loop {
+                thread::sleep(retry.unwrap_or(WATCHDOG_INTERVAL));
+                let Some(inner) = watched.upgrade() else {
+                    return;
+                };
+                if let Some(waited) = retry {
+                    retry = Inner::get_ready(&inner, (waited * 2).min(READY_RETRY_MAX));
+                    continue;
                 }
-            })?;
-        let _ = executor.watchdog.set(watchdog);
+                swept = swept || Inner::first_sweep(&inner);
+                inner.watch_lease();
+                inner.watch_specs();
+                Inner::spawn_reaper(&inner);
+            }
+        })?;
         Ok(executor)
     }
 
@@ -789,7 +785,6 @@ impl Executor {
             root,
             worker,
             ready: AtomicBool::new(false),
-            watchdog: std::sync::OnceLock::new(),
             images,
             prefetch,
             mirrors,
@@ -1281,13 +1276,6 @@ impl Inner {
                 }
             });
         true
-    }
-
-    /// Whether the thread that watches this executor's leases still runs. Without it a lost lease is not noticed.
-    pub fn watched(&self) -> bool {
-        self.watchdog
-            .get()
-            .is_some_and(|watchdog| !watchdog.is_finished())
     }
 
     /// Runs one runner sandbox to its end and removes it, whatever the outcome. The configuration

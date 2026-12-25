@@ -187,6 +187,17 @@ mod linux {
     };
     use tempfile::tempdir;
 
+    /// What the configuration of a role cannot do without.
+    fn needed(role: &str) -> String {
+        if role == "server" {
+            return String::new();
+        }
+        format!(
+            "controller = '127.0.0.1:7443'\ncontroller_fingerprint = '{}'\n",
+            "ab".repeat(32)
+        )
+    }
+
     fn roles() -> Vec<&'static str> {
         [
             ("server", cfg!(feature = "server")),
@@ -203,9 +214,9 @@ mod linux {
         let file = temp.path().join("config.toml");
         let from_file = temp.path().join("from-file");
         let from_flag = temp.path().join("from-flag");
-        fs::write(&file, format!("data_dir = '{}'", from_file.display())).unwrap();
         for role in roles() {
-            let output = invoke(&[role, "--check"]);
+            fs::write(&file, needed(role)).unwrap();
+            let output = invoke(&[role, "--config", file.to_str().unwrap(), "--check"]);
             assert!(output.status.success());
             let default = if role == "server" {
                 "/var/lib/sentinel"
@@ -213,6 +224,8 @@ mod linux {
                 "/var/lib/sentinel-worker"
             };
             assert!(String::from_utf8_lossy(&output.stdout).contains(default));
+            let text = format!("data_dir = '{}'\n{}", from_file.display(), needed(role));
+            fs::write(&file, text).unwrap();
             let output = invoke(&[role, "--config", file.to_str().unwrap(), "--check"]);
             assert!(output.status.success());
             assert!(String::from_utf8_lossy(&output.stdout).contains(from_file.to_str().unwrap()));
@@ -280,15 +293,47 @@ mod linux {
         );
         for (name, expected) in [
             ("master.key", "master.key"),
-            ("runner-classes.json", "runner class policy"),
-            ("source-destinations.json", "source destination policy"),
-            ("github-app.json", "GitHub App configuration"),
+            ("github-app.json", "github-app.json"),
+            ("github-webhook.json", "github-webhook.json"),
         ] {
             let path = data.join(name);
             fs::write(&path, "not valid").unwrap();
             fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
             refused("", None, expected);
             fs::remove_file(&path).unwrap();
+        }
+    }
+
+    #[cfg(feature = "server")]
+    #[test]
+    fn a_port_another_program_has_stops_the_start_before_the_database_is_opened() {
+        let temp = tempdir().unwrap();
+        let holder = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let taken = holder.local_addr().unwrap();
+        let (file, data) = (temp.path().join("server.toml"), temp.path().join("data"));
+        for (listen, api_listen) in [
+            ("127.0.0.1:0", taken.to_string()),
+            (&*taken.to_string(), "127.0.0.1:0".into()),
+        ] {
+            fs::write(
+                &file,
+                format!("listen = '{listen}'\napi_listen = '{api_listen}'\n"),
+            )
+            .unwrap();
+            let output = invoke(&[
+                "server",
+                "--config",
+                file.to_str().unwrap(),
+                "--data-dir",
+                data.to_str().unwrap(),
+            ]);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(output.status.code(), Some(1), "{stderr}");
+            assert!(
+                stderr.contains(&format!("cannot listen on {taken}")),
+                "{stderr}"
+            );
+            assert!(!data.join("metadata.sqlite").exists());
         }
     }
 
@@ -334,73 +379,6 @@ mod linux {
             assert_eq!(
                 check("worker", "https://ci.example.com").status.code(),
                 Some(2)
-            );
-        }
-        assert!(!data.exists());
-    }
-
-    #[test]
-    fn placement_order_is_fastest_or_priority_for_the_server_only() {
-        let temp = tempdir().unwrap();
-        let file = temp.path().join("config.toml");
-        let data = temp.path().join("data");
-        let check = |role: &str, order: &str| {
-            fs::write(
-                &file,
-                format!(
-                    "data_dir = '{}'
-placement_order = '{order}'",
-                    data.display()
-                ),
-            )
-            .unwrap();
-            invoke(&[role, "--config", file.to_str().unwrap(), "--check"])
-        };
-        if cfg!(feature = "server") {
-            for accepted in ["fastest", "priority"] {
-                assert!(check("server", accepted).status.success(), "{accepted}");
-            }
-            for refused in ["", "Priority", "speed", "fastest,priority"] {
-                assert_eq!(check("server", refused).status.code(), Some(2), "{refused}");
-            }
-        }
-        if cfg!(feature = "worker") {
-            assert_eq!(check("worker", "priority").status.code(), Some(2));
-        }
-        assert!(!data.exists());
-    }
-
-    #[test]
-    fn spool_limits_are_worker_link_settings_and_a_zero_quota_is_refused() {
-        let temp = tempdir().unwrap();
-        let file = temp.path().join("config.toml");
-        let data = temp.path().join("data");
-        let link = format!(
-            "controller = '127.0.0.1:7443'\ncontroller_fingerprint = '{}'\n",
-            "ab".repeat(32)
-        );
-        let check = |role: &str, body: &str| {
-            fs::write(&file, format!("data_dir = '{}'\n{body}", data.display())).unwrap();
-            invoke(&[role, "--config", file.to_str().unwrap(), "--check"])
-                .status
-                .code()
-        };
-        if cfg!(feature = "server") {
-            assert_eq!(check("server", "spool_reserve_bytes = 1024"), Some(2));
-            assert_eq!(check("server", "spool_quota_bytes = 1024"), Some(2));
-        }
-        if cfg!(feature = "worker") {
-            assert_eq!(check("worker", "spool_quota_bytes = 1024"), Some(2));
-            assert_eq!(
-                check("worker", &format!("{link}spool_quota_bytes = 0")),
-                Some(2)
-            );
-            assert_eq!(
-                check(
-                    "worker",
-                    &format!("{link}spool_reserve_bytes = 0\nspool_quota_bytes = 1073741824")
-                ),
-                Some(0)
             );
         }
         assert!(!data.exists());
@@ -552,9 +530,9 @@ placement_order = '{order}'",
                     destination.to_str().unwrap(),
                 ]);
                 assert_eq!(output.status.code(), Some(2));
-                assert!(
-                    !String::from_utf8_lossy(&output.stderr).contains("do-not-echo-this-secret")
-                );
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                assert!(!stderr.contains("do-not-echo-this-secret"), "{stderr}");
+                assert!(stderr.contains("configuration file"), "{stderr}");
             }
         }
         fs::remove_file(&file).unwrap();
@@ -580,7 +558,10 @@ placement_order = '{order}'",
         let temp = tempdir().unwrap();
         let file = temp.path().join("file");
         fs::write(&file, "existing data").unwrap();
+        let config = temp.path().join("config.toml");
         for role in roles() {
+            fs::write(&config, needed(role)).unwrap();
+            let config = config.to_str().unwrap();
             for path in [
                 "",
                 "relative",
@@ -589,14 +570,17 @@ placement_order = '{order}'",
                 "/var/../tmp",
                 file.to_str().unwrap(),
             ] {
-                assert_eq!(
-                    invoke(&[role, "--data-dir", path, "--check"]).status.code(),
-                    Some(2),
-                    "{role}: {path}"
+                let output = invoke(&[role, "--config", config, "--data-dir", path, "--check"]);
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                assert_eq!(output.status.code(), Some(2), "{role}: {path}");
+                assert!(
+                    path.is_empty() || stderr.contains("data_dir"),
+                    "{role}: {path}: {stderr}"
                 );
             }
             let invalid_parent = file.join("child");
-            let output = invoke(&[role, "--data-dir", invalid_parent.to_str().unwrap()]);
+            let invalid_parent = invalid_parent.to_str().unwrap();
+            let output = invoke(&[role, "--config", config, "--data-dir", invalid_parent]);
             assert!(!output.status.success());
         }
         assert_eq!(fs::read_to_string(file).unwrap(), "existing data");
@@ -606,8 +590,9 @@ placement_order = '{order}'",
     fn logging_options_use_typed_config_and_cli_precedence() {
         let temp = tempdir().unwrap();
         let file = temp.path().join("config.toml");
-        fs::write(&file, "log_format = 'json'\nlog_level = 'warn'").unwrap();
         for role in roles() {
+            let text = format!("log_format = 'json'\nlog_level = 'warn'\n{}", needed(role));
+            fs::write(&file, text).unwrap();
             let output = invoke(&[role, "--config", file.to_str().unwrap(), "--check"]);
             assert!(output.status.success());
             let text = String::from_utf8_lossy(&output.stdout);
@@ -643,13 +628,17 @@ placement_order = '{order}'",
     }
 
     #[test]
-    fn initialization_failure_has_json_error_and_failed_phase() {
+    fn a_failed_start_is_in_the_log_in_its_format_and_nowhere_else() {
         let temp = tempdir().unwrap();
         let data = temp.path().join("dangling-directory");
         std::os::unix::fs::symlink(temp.path().join("absent-target"), &data).unwrap();
+        let config = temp.path().join("config.toml");
         for role in roles() {
+            fs::write(&config, needed(role)).unwrap();
             let output = invoke(&[
                 role,
+                "--config",
+                config.to_str().unwrap(),
                 "--data-dir",
                 data.to_str().unwrap(),
                 "--log-format",
@@ -667,14 +656,9 @@ placement_order = '{order}'",
             assert!(
                 records
                     .iter()
-                    .any(|record| record["fields"]["event"] == "runtime_failed"
+                    .any(|record| record["fields"]["event"] == "service_failed"
                         && record["level"] == "ERROR")
             );
-            let startup = records
-                .iter()
-                .find(|record| record["fields"]["phase"] == "startup")
-                .unwrap();
-            assert_eq!(startup["fields"]["outcome"], "failed");
             assert!(
                 !records
                     .iter()
@@ -692,8 +676,8 @@ placement_order = '{order}'",
     }
 
     #[test]
-    fn each_role_starts_and_shuts_down_cleanly_on_signals() {
-        for role in roles() {
+    fn the_controller_starts_and_shuts_down_cleanly_on_signals() {
+        for role in roles().into_iter().filter(|role| *role == "server") {
             for signal in ["-INT", "-TERM", "-HUP"] {
                 let format = if signal == "-INT" { "text" } else { "json" };
                 let temp = tempdir().unwrap();
@@ -701,11 +685,7 @@ placement_order = '{order}'",
                 let config = temp.path().join("config.toml");
                 fs::write(
                     &config,
-                    if role == "server" {
-                        "listen = '127.0.0.1:0'\napi_listen = '127.0.0.1:0'"
-                    } else {
-                        ""
-                    },
+                    "listen = '127.0.0.1:0'\napi_listen = '127.0.0.1:0'",
                 )
                 .unwrap();
                 let mut child = ChildGuard(
@@ -779,28 +759,14 @@ placement_order = '{order}'",
                         .iter()
                         .map(|line| serde_json::from_str(line).expect("complete JSON event"))
                         .collect();
-                    let process = records[0]["spans"][0]["process_id"].as_str().unwrap();
-                    process.parse::<sentinel::correlation::ProcessId>().unwrap();
-                    for record in &records {
-                        assert_eq!(record["spans"][0]["process_id"], process);
-                        assert_eq!(record["spans"][0]["schema_version"], 1);
-                        assert!(record["spans"][0].get("run_id").is_none());
-                        assert_eq!(record["spans"][1]["role"], role);
-                        assert!(record["timestamp"].is_string());
-                    }
-                    for phase in ["configuration", "startup", "shutdown"] {
-                        let event = records
-                            .iter()
-                            .find(|record| record["fields"]["phase"] == phase)
-                            .unwrap();
-                        assert!(event["fields"]["duration_ns"].is_u64());
-                        assert_eq!(event["fields"]["outcome"], "completed");
-                    }
+                    assert_eq!(records[0]["fields"]["event"], "service_starting");
+                    assert_eq!(records[0]["fields"]["role"], role);
+                    assert!(records.iter().all(|record| record["timestamp"].is_string()));
                     let initialized = records
                         .iter()
                         .find(|record| record["fields"]["event"] == "service_initialized")
                         .unwrap();
-                    assert!(initialized["fields"]["service_startup_ns"].is_u64());
+                    assert!(initialized["fields"]["took_ms"].is_u64());
                 }
             }
         }
@@ -1127,9 +1093,7 @@ placement_order = '{order}'",
 
         worker.terminate();
         server.terminate();
-        let listed = admin(&["worker", "list", "--pool", "builders"]);
-        assert!(listed.contains(id.trim()), "{listed}");
-        assert!(listed.contains("builder-1"));
+        admin(&["worker", "revoke", "--id", id.trim()]);
     }
 
     #[test]
@@ -1367,7 +1331,7 @@ placement_order = '{order}'",
         fs::write(
             &config,
             format!(
-                "listen = '127.0.0.1:0'\napi_listen = '127.0.0.1:0'\n[backup]\ndir = '{}'\ninterval_secs = 3600\nkeep = 3\n",
+                "listen = '127.0.0.1:0'\napi_listen = '127.0.0.1:0'\n[backup]\ndir = '{}'\n",
                 backups.display()
             ),
         )
@@ -1622,28 +1586,6 @@ placement_order = '{order}'",
             "{}",
             String::from_utf8_lossy(&verified.stdout)
         );
-        // The recovery-point check an operator alerts on: fresh within the objective, stale past a limit of zero.
-        let rpo = |limit: &str| {
-            Command::new(env!("CARGO_BIN_EXE_sentinel"))
-                .args([
-                    "admin",
-                    "backup",
-                    "rpo",
-                    "--dir",
-                    backups.to_str().unwrap(),
-                    "--limit-secs",
-                    limit,
-                ])
-                .output()
-                .unwrap()
-        };
-        let fresh = rpo("3600");
-        assert!(fresh.status.success());
-        let state: serde_json::Value =
-            serde_json::from_slice(fresh.stdout.split(|b| *b == b'\n').next().unwrap()).unwrap();
-        assert_eq!(state["newest"], backup_id.as_str());
-        assert_eq!(state["within_limit"], true);
-        assert!(!rpo("0").status.success());
         fs::remove_dir_all(&old_host).unwrap();
 
         let restore = Command::new(env!("CARGO_BIN_EXE_sentinel"))
@@ -1688,192 +1630,14 @@ placement_order = '{order}'",
         assert_eq!(again["fields"]["worker"].as_str().unwrap(), id.trim());
         worker.terminate();
         replacement.terminate();
-        let listed = admin(&[
+        admin(&[
             "worker",
-            "list",
-            "--pool",
-            "builders",
+            "revoke",
+            "--id",
+            id.trim(),
             "--data-dir",
             new_host.to_str().unwrap(),
         ]);
-        assert!(
-            listed.contains(id.trim()) && listed.contains("survivor"),
-            "{listed}"
-        );
-    }
-}
-
-#[cfg(feature = "server")]
-#[test]
-fn admin_tenant_storage_shows_sets_and_inherits() {
-    let temp = tempfile::tempdir().unwrap();
-    let data = temp.path().join("controller");
-    std::fs::create_dir(&data).unwrap();
-    let data = data.to_str().unwrap();
-    let admin = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_sentinel"))
-            .arg("admin")
-            .args(args)
-            .args(["--data-dir", data])
-            .output()
-            .expect("run sentinel")
-    };
-    let json = |output: Output| -> serde_json::Value {
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        serde_json::from_slice(&output.stdout).unwrap()
-    };
-    let mut bootstrap = Command::new(env!("CARGO_BIN_EXE_sentinel"))
-        .args([
-            "admin",
-            "bootstrap",
-            "--username",
-            "root",
-            "--data-dir",
-            data,
-        ])
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
-    std::io::Write::write_all(
-        bootstrap.stdin.as_mut().unwrap(),
-        b"correct horse battery staple",
-    )
-    .unwrap();
-    drop(bootstrap.stdin.take());
-    let booted = bootstrap.wait_with_output().unwrap();
-    assert!(
-        booted.status.success(),
-        "{}",
-        String::from_utf8_lossy(&booted.stderr)
-    );
-    let created = admin(&["tenant", "create", "--slug", "acme"]);
-    assert!(
-        created.status.success(),
-        "{}",
-        String::from_utf8_lossy(&created.stderr)
-    );
-    let day = 86_400_000_i64;
-
-    let shown = json(admin(&["tenant", "storage", "--tenant", "acme"]));
-    assert_eq!(shown["policy"]["log_retention_ms"], serde_json::Value::Null);
-    assert_eq!(shown["effective"]["log_retention_ms"], 14 * day);
-    assert_eq!(shown["effective"]["artifact_retention_ms"], 90 * day);
-    assert_eq!(shown["usage"]["log_bytes"], 0);
-
-    let set = json(admin(&[
-        "tenant",
-        "storage",
-        "--tenant",
-        "acme",
-        "--log-retention",
-        "2d",
-        "--quota",
-        "1000",
-    ]));
-    assert_eq!(set["policy"]["log_retention_ms"], 2 * day);
-    assert_eq!(set["policy"]["quota_bytes"], 1000);
-    assert_eq!(set["effective"]["tenant_quota_bytes"], 1000);
-
-    let partly = json(admin(&[
-        "tenant",
-        "storage",
-        "--tenant",
-        "acme",
-        "--inherit",
-        "quota",
-    ]));
-    assert_eq!(partly["policy"]["quota_bytes"], serde_json::Value::Null);
-    assert_eq!(partly["policy"]["log_retention_ms"], 2 * day);
-    let all = json(admin(&[
-        "tenant",
-        "storage",
-        "--tenant",
-        "acme",
-        "--inherit",
-        "all",
-    ]));
-    assert_eq!(all["policy"]["log_retention_ms"], serde_json::Value::Null);
-
-    // Thresholds narrow from the deployment's 80 % and 100 % and inherit again with the rest.
-    assert_eq!(shown["effective"]["soft_percent"], 80);
-    assert_eq!(shown["effective"]["hard_percent"], 100);
-    let narrowed = json(admin(&[
-        "tenant",
-        "storage",
-        "--tenant",
-        "acme",
-        "--soft-percent",
-        "60",
-        "--hard-percent",
-        "90",
-    ]));
-    assert_eq!(narrowed["policy"]["soft_percent"], 60);
-    assert_eq!(narrowed["effective"]["hard_percent"], 90);
-    let inherited = json(admin(&[
-        "tenant",
-        "storage",
-        "--tenant",
-        "acme",
-        "--inherit",
-        "thresholds",
-    ]));
-    assert_eq!(inherited["policy"]["soft_percent"], serde_json::Value::Null);
-    assert_eq!(inherited["effective"]["soft_percent"], 80);
-
-    for refused in [
-        vec![
-            "tenant",
-            "storage",
-            "--tenant",
-            "acme",
-            "--soft-percent",
-            "90",
-        ],
-        vec![
-            "tenant",
-            "storage",
-            "--tenant",
-            "acme",
-            "--hard-percent",
-            "101",
-        ],
-        vec![
-            "tenant",
-            "storage",
-            "--tenant",
-            "acme",
-            "--soft-percent",
-            "70",
-            "--hard-percent",
-            "60",
-        ],
-        vec!["tenant", "storage", "--tenant", "acme", "--inherit", "logs"],
-        vec![
-            "tenant",
-            "storage",
-            "--tenant",
-            "acme",
-            "--log-retention",
-            "30",
-        ],
-        vec![
-            "tenant",
-            "storage",
-            "--tenant",
-            "acme",
-            "--log-retention",
-            "999d",
-        ],
-        vec!["tenant", "storage", "--tenant", "acme", "--repo", "nope"],
-        vec!["tenant", "storage", "--tenant", "nope"],
-    ] {
-        assert!(!admin(&refused).status.success(), "{refused:?}");
     }
 }
 

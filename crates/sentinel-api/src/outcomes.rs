@@ -48,9 +48,9 @@ pub(crate) fn start(
     objects: Arc<Objects>,
     every: Duration,
 ) -> std::io::Result<()> {
-    std::thread::Builder::new()
-        .name("sentinel-api-test-outcomes".into())
-        .spawn(move || run(&store, &logs, &objects, every))?;
+    sentinel_core::vital::spawn("sentinel-api-test-outcomes", move || {
+        run(&store, &logs, &objects, every)
+    })?;
     Ok(())
 }
 

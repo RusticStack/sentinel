@@ -28,7 +28,7 @@ use sentinel_link::{
     Error,
     controller::Controller,
     identity::Identity,
-    runner::Policy,
+    runner::Pace,
     session::{self, Capacity, Executor, Offer, RunnerLeaseWire},
     worker,
 };
@@ -638,9 +638,14 @@ fn deployment() -> Deployment {
 
 impl Deployment {
     fn serve(&self, idle_ms: i64, reconcile_ms: i64) {
-        self.controller.set_runner_policy(Policy {
-            classes: Arc::from(vec![RunnerClass::parse(CLASS).unwrap()]),
-            runner_group: GROUP,
+        sentinel_store::settings::change(
+            &self.store,
+            sentinel_store::registration::Authority::HostLocal,
+            serde_json::json!({ "runners": { "classes": [CLASS], "group_id": GROUP } }),
+            UnixMillis::now(),
+        )
+        .unwrap();
+        self.controller.serve_runners(Pace {
             idle_ms,
             reconcile_ms,
         });

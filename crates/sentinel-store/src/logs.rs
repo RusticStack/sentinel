@@ -9,7 +9,7 @@ use std::{
         Arc, Condvar, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    thread::{self, JoinHandle},
+    thread::JoinHandle,
     time::{Duration, Instant},
 };
 
@@ -206,9 +206,7 @@ impl LogStore {
         });
         let worker = {
             let compressor = Arc::clone(&compressor);
-            thread::Builder::new()
-                .name("sentinel-logzip".into())
-                .spawn(move || compressor.run())?
+            sentinel_core::vital::spawn("sentinel-logzip", move || compressor.run())?
         };
         let store = LogStore {
             dir,

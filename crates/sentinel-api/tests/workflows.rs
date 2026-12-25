@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use sentinel_core::{
-    MigrationPermissions, RepoId, RunnerClass, RunnerPermissions, TenantId, UnixMillis, UserId,
+    MigrationPermissions, RepoId, RunnerPermissions, TenantId, UnixMillis, UserId,
     auth::{Namespace, Permissions, Principal, Role},
 };
 use sentinel_github::{fake::FakeGithub, workflows::BRANCH};
@@ -110,6 +110,13 @@ fn deployment() -> Deployment {
     let dir = tempfile::tempdir().unwrap();
     let store =
         Arc::new(Store::open(dir.path().join("metadata.sqlite"), Durability::Normal).unwrap());
+    sentinel_store::settings::change(
+        &store,
+        sentinel_store::registration::Authority::HostLocal,
+        json!({ "runners": { "classes": ["sentinel-4vcpu-ubuntu-2404"] } }),
+        UnixMillis::now(),
+    )
+    .unwrap();
     let logs = Arc::new(sentinel_store::logs::LogStore::open(dir.path().join("logs")).unwrap());
     let key_path = dir.path().join("master.key");
     sentinel_auth::sealed::Key::create(&key_path).unwrap();
@@ -223,9 +230,6 @@ fn deployment() -> Deployment {
                 source: Some(sentinel_api::AppSource::Files),
                 on_activate: None,
             },
-            runner_classes: ["sentinel-4vcpu-ubuntu-2404"]
-                .map(|label| RunnerClass::parse(label).unwrap())
-                .into(),
             ..sentinel_api::Options::default()
         },
     )

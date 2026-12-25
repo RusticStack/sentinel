@@ -5,6 +5,7 @@ pub mod process;
 pub mod runner;
 pub mod state;
 pub mod time;
+pub mod vital;
 
 pub use id::{
     ArtifactId, AttemptId, CheckId, DeliveryId, Fence, GrantId, InstallationId, InvalidId,

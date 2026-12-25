@@ -157,7 +157,13 @@ jobs:
     )
     .unwrap();
     controller.set_source_key(Arc::new(sealing));
-    controller.set_source_destinations(vec!["https://git.example:8443".into()]);
+    sentinel_store::settings::change(
+        &store,
+        sentinel_store::registration::Authority::HostLocal,
+        serde_json::json!({ "source_destinations": ["https://git.example:8443"] }),
+        UnixMillis::now(),
+    )
+    .unwrap();
     Deployment {
         _dir: dir,
         store,
