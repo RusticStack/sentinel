@@ -56,9 +56,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if len(body) > 1024 * 1024:
             self.send_error(413)
             return
+        # A refused request exits non-zero with its answer already written, which the client must still get.
         response = subprocess.run(["git", "http-backend"], input=body,
                                   stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                                  env=env, timeout=10, check=True).stdout
+                                  env=env, timeout=10, check=False).stdout
         head, body = response.split(b"\r\n\r\n", 1)
         self.send_response(200)
         for line in head.decode().split("\r\n"):

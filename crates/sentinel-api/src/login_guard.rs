@@ -57,8 +57,14 @@ impl LoginGuard {
         if !pairs.contains_key(&key) && pairs.len() >= MAX_PAIRS {
             let remember = lockout * REMEMBER_WINDOWS;
             pairs.retain(|_, e| now.saturating_duration_since(e.last) < remember);
-            if pairs.len() >= MAX_PAIRS {
-                return;
+            // Still full: forget the stalest pair, locked ones last, so a new guesser is always counted.
+            if pairs.len() >= MAX_PAIRS
+                && let Some(stalest) = pairs
+                    .iter()
+                    .min_by_key(|(_, e)| (e.until.is_some_and(|until| until > now), e.last))
+                    .map(|(key, _)| *key)
+            {
+                pairs.remove(&stalest);
             }
         }
         let entry = pairs.entry(key).or_insert(Entry {
@@ -166,6 +172,28 @@ mod tests {
         guard.succeeded(1, "root");
         guard.failed(1, "root", 3, LOCKOUT, start);
         assert!(guard.allowed(1, "root", start));
+    }
+
+    #[test]
+    fn a_guesser_is_still_locked_out_when_the_map_is_full() {
+        let guard = LoginGuard::default();
+        let start = Instant::now();
+        for _ in 0..3 {
+            guard.failed(u128::MAX - 1, "root", 3, LOCKOUT, start);
+        }
+        for n in 0..MAX_PAIRS as u128 {
+            guard.failed(n, "root", 3, LOCKOUT, start);
+        }
+        let soon = start + Duration::from_secs(1);
+        for _ in 0..3 {
+            guard.failed(u128::MAX, "root", 3, LOCKOUT, soon);
+        }
+        assert!(!guard.allowed(u128::MAX, "root", soon));
+        assert!(
+            !guard.allowed(u128::MAX - 1, "root", soon),
+            "a running lockout is not what makes room"
+        );
+        assert_eq!(guard.tracked(), MAX_PAIRS);
     }
 
     #[test]

@@ -685,7 +685,7 @@ fn a_settled_event_owes_a_completed_check_unless_nothing_can_be_told() {
         intake::purge_settled(&tx, UnixMillis(i64::MAX), 100).unwrap(),
         0
     );
-    checks::published(&tx, row.id, row.seq, 42, None, NOW).unwrap();
+    checks::published(&tx, row.id, row.seq, 42, None, NOW, row.status).unwrap();
     assert_eq!(
         intake::purge_settled(&tx, UnixMillis(i64::MAX), 100).unwrap(),
         0
@@ -806,7 +806,7 @@ fn publications_are_retried_and_never_overwrite_a_newer_generation() {
     );
 
     let tx = f.conn.transaction().unwrap();
-    assert!(checks::published(&tx, build.id, build.seq, 7, None, NOW).unwrap());
+    assert!(checks::published(&tx, build.id, build.seq, 7, None, NOW, build.status).unwrap());
     tx.commit().unwrap();
     step(&mut f, jobs[0], Event::Leased(Fence(1)), NOW.0 + 20);
     let newer = publication(&f, run, &jobs[0].to_string());
@@ -824,7 +824,7 @@ fn publications_are_retried_and_never_overwrite_a_newer_generation() {
     tx.rollback().unwrap();
     let tx = f.conn.transaction().unwrap();
     assert!(
-        !checks::published(&tx, newer.id, build.seq, 9, None, NOW).unwrap(),
+        !checks::published(&tx, newer.id, build.seq, 9, None, NOW, build.status).unwrap(),
         "an older generation cannot be marked published"
     );
     tx.commit().unwrap();
@@ -1015,7 +1015,7 @@ fn the_remote_run_is_dropped_only_after_a_completed_state_was_delivered() {
     let running = publication(&f, run, &job.to_string());
     let tx = f.conn.transaction().unwrap();
     checks::create_started(&tx, running.id, running.seq, NOW).unwrap();
-    checks::published(&tx, running.id, running.seq, 77, None, NOW).unwrap();
+    checks::published(&tx, running.id, running.seq, 77, None, NOW, running.status).unwrap();
     tx.commit().unwrap();
     for (event, at) in [
         (Event::PreparationStarted, 2),
@@ -1045,7 +1045,7 @@ fn the_remote_run_is_dropped_only_after_a_completed_state_was_delivered() {
     assert!(kept.create_started_ms.is_some());
 
     let tx = f.conn.transaction().unwrap();
-    assert!(checks::published(&tx, kept.id, kept.seq, 77, None, NOW).unwrap());
+    assert!(checks::published(&tx, kept.id, kept.seq, 77, None, NOW, kept.status).unwrap());
     tx.commit().unwrap();
     f.conn
         .execute(
@@ -1059,6 +1059,56 @@ fn the_remote_run_is_dropped_only_after_a_completed_state_was_delivered() {
     let fresh = publication(&f, run, &job.to_string());
     assert_eq!(fresh.check_run_id, None);
     assert!(fresh.create_started_ms.is_none());
+}
+
+#[test]
+fn a_completed_create_does_not_attach_to_a_newer_generation() {
+    let mut f = fixture();
+    let (run, jobs) = {
+        let repo = f.repo;
+        create_run(&mut f, repo, true)
+    };
+    let job = jobs[0];
+    step(&mut f, job, Event::Leased(Fence(1)), NOW.0 + 1);
+    for (event, at) in [
+        (Event::PreparationStarted, 2),
+        (Event::StepsStarted, 3),
+        (Event::FinalizationStarted, 4),
+        (Event::Passed, 5),
+    ] {
+        step_as(&mut f, job, Actor::Worker(Fence(1)), event, NOW.0 + at);
+    }
+    let done = publication(&f, run, &job.to_string());
+    assert_eq!(done.status, Status::Completed);
+    let tx = f.conn.transaction().unwrap();
+    checks::create_started(&tx, done.id, done.seq, NOW).unwrap();
+    tx.commit().unwrap();
+
+    // Move the desired state before the completed create's answer is recorded.
+    f.conn
+        .execute(
+            "UPDATE check_publications SET title = 'stale' WHERE id = ?1",
+            [done.id.as_bytes()],
+        )
+        .unwrap();
+    let tx = f.conn.transaction().unwrap();
+    checks::record_job(&tx, f.tenant, job, UnixMillis(NOW.0 + 6)).unwrap();
+    tx.commit().unwrap();
+    let newer = publication(&f, run, &job.to_string());
+    assert_eq!(newer.seq, done.seq + 1);
+
+    let tx = f.conn.transaction().unwrap();
+    assert!(
+        !checks::published(&tx, done.id, done.seq, 88, None, NOW, Status::Completed).unwrap(),
+        "the old generation is not marked published"
+    );
+    tx.commit().unwrap();
+    let raced = publication(&f, run, &job.to_string());
+    assert_eq!(
+        raced.check_run_id, None,
+        "GitHub does not reopen a completed check run, so the dead handle is not attached"
+    );
+    assert!(raced.published_seq < raced.seq);
 }
 
 #[test]
@@ -1112,7 +1162,13 @@ fn a_deferred_row_keeps_its_attempts_and_a_final_status_outlasts_a_long_outage()
 }
 
 #[test]
-fn an_exhausted_final_status_is_rearmed_only_within_the_window() {
+fn a_final_status_refused_for_a_passing_reason_is_rearmed_only_within_the_window() {
+    for reason in ["attempts", "forbidden", "lookup: forbidden"] {
+        rearmed_within_the_window(reason);
+    }
+}
+
+fn rearmed_within_the_window(reason: &str) {
     let mut f = fixture();
     let (run, jobs) = {
         let repo = f.repo;
@@ -1128,8 +1184,8 @@ fn an_exhausted_final_status_is_rearmed_only_within_the_window() {
     f.conn
         .execute(
             "UPDATE check_publications SET status = 'completed', conclusion = 'failure',
-                reason = 'attempts', attempts = 39 WHERE id = ?1",
-            [build.id.as_bytes()],
+                reason = ?2, attempts = 39 WHERE id = ?1",
+            rusqlite::params![build.id.as_bytes(), reason],
         )
         .unwrap();
     let tx = f.conn.transaction().unwrap();
@@ -1142,7 +1198,7 @@ fn an_exhausted_final_status_is_rearmed_only_within_the_window() {
     assert_eq!(
         checks::rearm_exhausted(&tx, NOW, checks::REARM_LIMIT).unwrap(),
         1,
-        "only the exhausted completed check returns"
+        "only the completed check returns: {reason}"
     );
     tx.commit().unwrap();
     let row = publication(&f, run, &jobs[0].to_string());
@@ -1213,4 +1269,62 @@ fn a_final_status_that_exhausts_again_is_not_rearmed_beyond_the_window_of_its_ru
         publication(&f, run, &jobs[0].to_string()).state,
         checks::State::Refused
     );
+}
+
+#[test]
+fn a_refused_delivery_says_what_is_wrong_within_the_summary_bound() {
+    let mut f = fixture();
+    let repo = f.repo;
+    let refused = accept(&mut f, repo, "broken", REF);
+    let long = accept(&mut f, repo, "long", REF);
+    let tx = f.conn.transaction().unwrap();
+    let failed = intake::Resolution::Failed("pipeline_invalid");
+    let detail = "line 40: jobs.build: unknown key `stpes`";
+    intake::settle_with(&tx, refused, failed, Some(detail), NOW).unwrap();
+    let endless = "é\u{1b}".repeat(4_000);
+    intake::settle_with(&tx, long, failed, Some(&endless), NOW).unwrap();
+    tx.commit().unwrap();
+    let row = checks::of_delivery(&f.conn, refused).unwrap().unwrap();
+    assert_eq!(row.name, "sentinel / ci");
+    assert_eq!(row.conclusion, Some(Conclusion::Failure));
+    assert!(row.summary.contains("did not compile"), "{}", row.summary);
+    assert!(row.summary.ends_with(detail), "{}", row.summary);
+    let row = checks::of_delivery(&f.conn, long).unwrap().unwrap();
+    assert_eq!(row.summary.chars().count(), 1024);
+    assert!(!row.summary.contains('\u{1b}'));
+}
+
+#[test]
+fn a_refused_pipeline_publishes_its_own_check_beside_the_runs() {
+    let mut f = fixture();
+    let repo = f.repo;
+    let delivery = accept(&mut f, repo, "partial", REF);
+    settle(&mut f, delivery, intake::Resolution::Ready);
+    let (run, _) = create_run(&mut f, repo, true);
+    let tx = f.conn.transaction().unwrap();
+    intake::settle_dispatched(&tx, delivery, run, NOW).unwrap();
+    let refusal = intake::Refusal {
+        pipeline: Some("release".into()),
+        reason: "image_unpinned",
+        detail: "jobs.publish.image: not pinned by digest".into(),
+    };
+    intake::refuse_pipelines(&tx, delivery, &[refusal], NOW).unwrap();
+    tx.commit().unwrap();
+    let row = checks::of_delivery(&f.conn, delivery).unwrap().unwrap();
+    assert_eq!(row.name, "sentinel / release");
+    assert_eq!(row.conclusion, Some(Conclusion::Failure));
+    assert!(
+        row.summary
+            .contains("pipelines.release: jobs.publish.image: not pinned"),
+        "{}",
+        row.summary
+    );
+    assert_eq!(
+        publication(&f, run, checks::AGGREGATE_SCOPE).name,
+        "sentinel / ci",
+        "the run's own check is untouched"
+    );
+    let stored = intake::get(&f.conn, delivery).unwrap();
+    assert_eq!(stored.state, intake::State::Dispatched);
+    assert_eq!(stored.reason.as_deref(), Some(intake::PIPELINES_REFUSED));
 }

@@ -27,6 +27,7 @@ Budgets (plan.md section 12):
   cache_prepare      lookup + lock wait + clone of a fixed 64 MiB fixture
 """
 import argparse
+import fcntl
 import json
 import math
 import os
@@ -39,6 +40,22 @@ import urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import benchstamp  # noqa: E402
+
+
+def take_shared_lock():
+    if os.environ.get("SENTINEL_MICRO_CONTRACT_LOCK"):
+        return None
+    path = os.environ.get("SENTINEL_VERIFY_LOCK") or "/var/tmp/sentinel-verify.lock"
+    try:
+        fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o666)
+    except PermissionError as write_error:
+        # flock(2) does not need a writable descriptor; a lock file another account owns is often readable.
+        try:
+            fd = os.open(path, os.O_RDONLY)
+        except OSError:
+            raise write_error
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    return fd
 
 IDENT = ["-c", "user.name=sentinel-bench", "-c", "user.email=bench@sentinel.invalid"]
 
@@ -309,6 +326,7 @@ def main():
         return
     if not a.root or not a.out:
         p.error("root and out are required")
+    lock_fd = take_shared_lock()  # held until the process exits
     try:  # written by b03-setup.sh: the isolation the fixture's pipelines state, empty for the worker's default
         STAMP["isolation"] = open(os.path.join(a.root, "isolation")).read().strip() or "default"
     except OSError:

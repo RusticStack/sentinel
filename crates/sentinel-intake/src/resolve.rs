@@ -6,7 +6,7 @@ use std::{fs, path::PathBuf, sync::Arc, time::Duration};
 use sentinel_auth::sealed::Key;
 use sentinel_core::{Labelled, RunId, RunnerClass, UnixMillis};
 use sentinel_github::app::Current;
-use sentinel_pipeline::{Event, EventKind, PinnedSource, RunSpec};
+use sentinel_pipeline::{CompiledPipeline, Event, EventKind, ImageRef, PinnedSource, RunSpec};
 use sentinel_store::{
     Error as StoreError, Store,
     intake::{self, Delivery, MergeDelivery, PrDelivery},
@@ -40,6 +40,8 @@ impl Default for Config {
 pub enum Outcome {
     Dispatched {
         run: RunId,
+        /// What kept other pipelines of the same document from running beside it.
+        refused: Option<String>,
     },
     Ignored(&'static str),
     Failed {
@@ -56,11 +58,20 @@ pub enum Outcome {
 impl Outcome {
     pub fn describe(&self) -> String {
         match self {
-            Self::Dispatched { run } => format!("dispatched:{run}"),
+            Self::Dispatched { run, .. } => format!("dispatched:{run}"),
             Self::Ignored(reason) => format!("ignored:{reason}"),
             Self::Failed { reason, .. } => format!("failed:{reason}"),
             Self::Retried { reason, .. } => format!("retried:{reason}"),
             Self::Skipped => "skipped".into(),
+        }
+    }
+
+    /// What `describe` leaves out.
+    pub fn into_detail(self) -> Option<String> {
+        match self {
+            Self::Dispatched { refused, .. } => refused,
+            Self::Failed { detail, .. } | Self::Retried { detail, .. } => detail,
+            Self::Ignored(_) | Self::Skipped => None,
         }
     }
 }
@@ -157,10 +168,12 @@ impl Fetch for GitFetch {
     }
 }
 
-/// A compiled pipeline pinned at one revision and ready to create a run from — or the outcome that
-/// says why this revision cannot run.
-/// Every pipeline of one document the event matched, with its images resolved.
-type Pinned = std::result::Result<Vec<(RunSpec, Vec<(String, String)>)>, Outcome>;
+/// The pipelines of one document the event matched: those pinned at one revision with their images,
+/// ready to create runs from and never none, and those that cannot run.
+struct Pinned {
+    ready: Vec<(RunSpec, Vec<(String, String)>)>,
+    refused: Vec<intake::Refusal>,
+}
 
 /// A pinned pipeline with the provenance its run records, ready to create.
 type Part = (RunSpec, Vec<(String, String)>, Provenance);
@@ -292,6 +305,24 @@ impl Resolver {
                 Order::Prove { tip } => Some(tip),
             }
         };
+
+        // Everything from here on is work on input the controller does not control.
+        let begun = delivery.clone();
+        match self
+            .store
+            .writer()
+            .write(move |tx| intake::begin(tx, &begun, now))
+        {
+            Ok(intake::Retry::Scheduled { .. }) => {}
+            Ok(intake::Retry::Exhausted) => {
+                return Ok(Outcome::Failed {
+                    reason: "resolution_attempts",
+                    detail: None,
+                });
+            }
+            Err(StoreError::Conflict) => return Ok(Outcome::Skipped),
+            Err(e) => return Err(e),
+        }
 
         let access = match source::issue(
             &self.store,
@@ -448,17 +479,20 @@ impl Resolver {
                 now,
             );
         };
-        let ready = match self.pinned_runs(
+        let pinned = match self.pinned_runs(
             &binding,
             &text,
             &fetched.commit,
             &plan.checkout_ref,
             &plan.event(),
         )? {
-            Ok(ready) => ready,
+            Ok(pinned) => pinned,
             Err(outcome) => return self.settle(delivery, outcome, now),
         };
-        let parts: Vec<Part> = ready
+        let refusals = pinned.refused;
+        let refused = detail_of(&refusals);
+        let parts: Vec<Part> = pinned
+            .ready
             .into_iter()
             .map(|(spec, images)| {
                 let provenance = plan.provenance(delivery, &binding, &spec, &fetched.commit);
@@ -476,22 +510,25 @@ impl Resolver {
                     provenance,
                 })
                 .collect();
-            intake::dispatch_all(tx, &dispatched, &parts, UnixMillis::steady())
+            let now = UnixMillis::steady();
+            let run = intake::dispatch_all(tx, &dispatched, &parts, now)?;
+            intake::refuse_pipelines(tx, dispatched.id, &refusals, now)?;
+            Ok(run)
         }) {
             Ok(run) => run,
             Err(StoreError::Conflict) => return Ok(Outcome::Skipped),
             Err(e) => return Err(e),
         };
-        Ok(Outcome::Dispatched { run })
+        Ok(Outcome::Dispatched { run, refused })
     }
 
     /// Compile the pipeline document fetched at `commit` and pin every pipeline it declares that
     /// matches the event, or say why none of them can run.
     ///
     /// Each pipeline is independent: its own triggers decide whether it runs, its own jobs are
-    /// pinned, and its own checks are published, so one pipeline refusing an artifact class or an
-    /// unpinned image never decides another's fate — everything here is resolved before any run
-    /// exists, so a refusal that touches one pipeline fails the delivery alone.
+    /// pinned, and its own checks are published. One that names an artifact class this deployment
+    /// does not define, or an image without a digest, is refused alone; only when none is left does
+    /// the delivery fail.
     fn pinned_runs(
         &self,
         binding: &source::Binding,
@@ -499,13 +536,13 @@ impl Resolver {
         commit: &str,
         checkout_ref: &str,
         event: &Event<'_>,
-    ) -> Result<Pinned, StoreError> {
+    ) -> Result<Result<Pinned, Outcome>, StoreError> {
         let compiled = match sentinel_pipeline::compile_document(text) {
             Ok(compiled) => compiled,
             Err(e) => {
                 return Ok(Err(Outcome::Failed {
                     reason: "pipeline_invalid",
-                    detail: Some(e.to_string().chars().take(200).collect()),
+                    detail: Some(e.report(text).chars().take(MAX_DETAIL_CHARS).collect()),
                 }));
             }
         };
@@ -519,17 +556,6 @@ impl Resolver {
         let classes = self
             .store
             .read(sentinel_store::retention::artifact_classes)?;
-        let declared = admitted
-            .iter()
-            .flat_map(|pipeline| pipeline.jobs.iter())
-            .flat_map(|job| job.spec.artifacts.iter())
-            .filter_map(|a| a.class.as_deref());
-        if sentinel_store::retention::unknown_class(&classes, declared).is_some() {
-            return Ok(Err(Outcome::Failed {
-                reason: "artifact_class_unknown",
-                detail: None,
-            }));
-        }
         let Ok(source) =
             PinnedSource::new(&binding.metadata.binding.remote, commit, Some(checkout_ref))
         else {
@@ -538,24 +564,28 @@ impl Resolver {
                 detail: None,
             }));
         };
-        let mut ready = Vec::with_capacity(admitted.len());
+        let mut pinned = Pinned {
+            ready: Vec::with_capacity(admitted.len()),
+            refused: Vec::new(),
+        };
         for pipeline in admitted {
-            let source = source.clone();
-            let Ok(spec) = RunSpec::new(source, pipeline) else {
-                return Ok(Err(Outcome::Failed {
-                    reason: "pipeline_invalid",
-                    detail: None,
-                }));
-            };
-            let Ok(images) = runs::pinned_images(&spec) else {
-                return Ok(Err(Outcome::Failed {
-                    reason: "image_unpinned",
-                    detail: None,
-                }));
-            };
-            ready.push((spec, images));
+            let name = pipeline.name.clone();
+            match pin(&classes, &source, pipeline) {
+                Ok(ready) => pinned.ready.push(ready),
+                Err((reason, detail)) => pinned.refused.push(intake::Refusal {
+                    pipeline: name,
+                    reason,
+                    detail,
+                }),
+            }
         }
-        Ok(Ok(ready))
+        if pinned.ready.is_empty() {
+            return Ok(Err(Outcome::Failed {
+                reason: pinned.refused[0].reason,
+                detail: detail_of(&pinned.refused),
+            }));
+        }
+        Ok(Ok(pinned))
     }
 
     /// One occurrence of a stored schedule: read the ref the schedule names, pin the commit it holds
@@ -590,7 +620,7 @@ impl Resolver {
             Ok(access) => access,
             Err(source::Error::Refused(why)) => return self.settle_scheduled(claim, why, now),
             Err(source::Error::Unavailable(why)) => {
-                return self.settle_scheduled(claim, why, now);
+                return self.retry_scheduled(claim, why, None, now);
             }
         };
         // A ref the binding narrowed itself out of since the schedule was configured is refused
@@ -622,7 +652,10 @@ impl Resolver {
             Err(sentinel_git::Error::UnsupportedPlatform) => {
                 return self.settle_scheduled(claim, "source_unavailable", now);
             }
-            Err(_) => return self.settle_scheduled(claim, "source_unreachable", now),
+            Err(e) => {
+                let detail = Some(e.to_string());
+                return self.retry_scheduled(claim, "source_unreachable", detail, now);
+            }
         };
         let fetched = match self.fetch.file_at(FileRequest {
             work: &work,
@@ -643,27 +676,33 @@ impl Resolver {
             Err(sentinel_git::Error::UnsupportedPlatform) => {
                 return self.settle_scheduled(claim, "source_unavailable", now);
             }
-            Err(_) => return self.settle_scheduled(claim, "source_unreachable", now),
+            Err(e) => {
+                let detail = Some(e.to_string());
+                return self.retry_scheduled(claim, "source_unreachable", detail, now);
+            }
         };
         let Ok(text) = String::from_utf8(fetched.bytes) else {
             return self.settle_scheduled(claim, "pipeline_invalid", now);
         };
         let event = Event::schedule(&claim.schedule.ref_name);
-        let ready = match self.pinned_runs(
+        let pinned = match self.pinned_runs(
             &binding,
             &text,
             &fetched.commit,
             &claim.schedule.ref_name,
             &event,
         )? {
-            Ok(ready) => ready,
+            Ok(pinned) => pinned,
             Err(Outcome::Ignored(reason)) => return self.settle_scheduled(claim, reason, now),
-            Err(Outcome::Failed { reason, .. }) => {
-                return self.settle_scheduled(claim, reason, now);
+            Err(Outcome::Failed { reason, detail }) => {
+                self.settle_scheduled(claim, reason, now)?;
+                return Ok(Outcome::Failed { reason, detail });
             }
             Err(_) => return self.settle_scheduled(claim, "pipeline_invalid", now),
         };
-        let parts: Vec<Part> = ready
+        let refused = detail_of(&pinned.refused);
+        let parts: Vec<Part> = pinned
+            .ready
             .into_iter()
             .map(|(spec, images)| {
                 let provenance = Provenance {
@@ -700,10 +739,26 @@ impl Resolver {
                 .collect();
             sentinel_store::schedule::dispatch_all(tx, &dispatched, &parts, UnixMillis::steady())
         }) {
-            Ok(run) => Ok(Outcome::Dispatched { run }),
+            Ok(run) => Ok(Outcome::Dispatched { run, refused }),
             Err(StoreError::Conflict) => Ok(Outcome::Skipped),
             Err(e) => Err(e),
         }
+    }
+
+    /// Leave the occurrence claimed for the reclaim to try again, or record why it did not run when
+    /// this was its last attempt.
+    fn retry_scheduled(
+        &self,
+        claim: &sentinel_store::schedule::Claim,
+        reason: &'static str,
+        detail: Option<String>,
+        now: UnixMillis,
+    ) -> Result<Outcome, StoreError> {
+        if claim.is_last() {
+            self.settle_scheduled(claim, reason, now)?;
+            return Ok(Outcome::Failed { reason, detail });
+        }
+        Ok(Outcome::Retried { reason, detail })
     }
 
     /// Record what became of a scheduled occurrence that dispatched no run.
@@ -958,10 +1013,14 @@ impl Resolver {
             }
         };
         let id = delivery.id;
+        let detail = match &outcome {
+            Outcome::Failed { detail, .. } => detail.clone(),
+            _ => None,
+        };
         match self
             .store
             .writer()
-            .write(move |tx| intake::settle(tx, id, resolution, now))
+            .write(move |tx| intake::settle_with(tx, id, resolution, detail.as_deref(), now))
         {
             Ok(()) => Ok(outcome),
             Err(StoreError::Conflict) => Ok(Outcome::Skipped),
@@ -977,11 +1036,11 @@ impl Resolver {
         exhausted: intake::Resolution,
         now: UnixMillis,
     ) -> Result<Outcome, StoreError> {
-        let id = delivery.id;
+        let deferred = delivery.clone();
         match self
             .store
             .writer()
-            .write(move |tx| intake::retry(tx, id, now, exhausted))
+            .write(move |tx| intake::defer(tx, &deferred, now, exhausted))
         {
             Ok(intake::Retry::Scheduled { .. }) => Ok(Outcome::Retried { reason, detail }),
             Ok(intake::Retry::Exhausted) => Ok(match exhausted {
@@ -999,6 +1058,62 @@ impl Resolver {
             Err(e) => Err(e),
         }
     }
+}
+
+const MAX_DETAIL_CHARS: usize = 500;
+
+fn detail_of(refused: &[intake::Refusal]) -> Option<String> {
+    (!refused.is_empty()).then(|| {
+        let mut detail = intake::describe_refusals(refused);
+        if let Some((end, _)) = detail.char_indices().nth(MAX_DETAIL_CHARS) {
+            detail.truncate(end);
+        }
+        detail
+    })
+}
+
+/// One pipeline as a run that can be created, or the reason and the job that keep it from one.
+#[allow(clippy::type_complexity)]
+fn pin(
+    classes: &[String],
+    source: &PinnedSource,
+    pipeline: CompiledPipeline,
+) -> Result<(RunSpec, Vec<(String, String)>), (&'static str, String)> {
+    for job in &pipeline.jobs {
+        let declared = job.spec.artifacts.iter().filter_map(|a| a.class.as_deref());
+        if let Some(class) = sentinel_store::retention::unknown_class(classes, declared) {
+            return Err((
+                "artifact_class_unknown",
+                format!("jobs.{}.artifacts: no retention class `{class}`", job.name),
+            ));
+        }
+    }
+    for job in &pipeline.jobs {
+        match ImageRef::parse(&job.spec.image) {
+            Ok(image) if image.digest.is_some() => {}
+            Ok(_) => {
+                return Err((
+                    "image_unpinned",
+                    format!("jobs.{}.image: not pinned by digest", job.name),
+                ));
+            }
+            Err(_) => {
+                return Err((
+                    "pipeline_invalid",
+                    format!("jobs.{}.image: not an image reference", job.name),
+                ));
+            }
+        }
+    }
+    let invalid = |_| ("pipeline_invalid", "an image reference".to_owned());
+    let spec = RunSpec::new(source.clone(), pipeline).map_err(invalid)?;
+    let images = runs::pinned_images(&spec).map_err(|_| {
+        (
+            "image_unpinned",
+            "a job image is not pinned by digest".to_owned(),
+        )
+    })?;
+    Ok((spec, images))
 }
 
 #[derive(Debug, PartialEq, Eq)]

@@ -449,3 +449,27 @@ fn a_repeated_transition_after_a_revert_is_a_new_delivery() {
     let out = admit(&mut f, &[tip(MAIN, &b)]).unwrap().unwrap();
     assert_eq!(out, poll::Admitted::default());
 }
+
+#[test]
+fn a_damaged_poll_configuration_is_passed_over_and_does_not_use_up_the_batch() {
+    let mut f = fixture();
+    bind(&mut f);
+    configure(&mut f, Authority::HostLocal, &[MAIN]).unwrap();
+    let damaged = f.repo;
+    f.repo = RepoId::new();
+    let tx = f.conn.transaction().unwrap();
+    sentinel_store::jobs::insert_repo(&tx, f.tenant, f.repo, "second", NOW).unwrap();
+    tx.commit().unwrap();
+    bind(&mut f);
+    configure(&mut f, Authority::HostLocal, &[MAIN]).unwrap();
+    f.conn
+        .execute(
+            "UPDATE poll_configs SET refs = '{', next_poll_ms = next_poll_ms - 1 WHERE repo_id = ?1",
+            [damaged.as_bytes()],
+        )
+        .unwrap();
+    let before = sentinel_store::skipped::total();
+    let due = poll::due(&f.conn, UnixMillis(i64::MAX), 1).unwrap();
+    assert_eq!(due.iter().map(|c| c.repo).collect::<Vec<_>>(), [f.repo]);
+    assert!(sentinel_store::skipped::total() > before);
+}

@@ -30,6 +30,8 @@ function VerifyEmail() {
   const [phase, setPhase] = useState<Phase>("reading");
   const [joined, setJoined] = useState(false);
   const [error, setError] = useState("");
+  const [password, setPassword] = useState("");
+  const [askPassword, setAskPassword] = useState(!me);
   const token = useRef<string | null>(null);
   const heading = useRef<HTMLHeadingElement>(null);
   const [focusAsked, setFocusAsked] = useState(0);
@@ -50,13 +52,15 @@ function VerifyEmail() {
     setFocusAsked((n) => n + 1);
   }
 
-  async function confirm() {
+  async function confirm(e: FormEvent) {
+    e.preventDefault();
     if (!token.current || phase === "confirming" || waiting) return;
     setPhase("confirming");
     setError("");
     try {
-      const done = await api<{ verified: boolean; joined: boolean }>("/api/v1/email/verify", { method: "POST", body: { token: token.current } });
+      const done = await api<{ verified: boolean; joined: boolean }>("/api/v1/email/verify", { method: "POST", body: { token: token.current, ...(askPassword ? { password } : {}) } });
       token.current = null;
+      setPassword("");
       setJoined(done.joined);
       if (me) await loadSession(true);
       settle("verified");
@@ -65,6 +69,12 @@ function VerifyEmail() {
       if (err.code === "rate_limited") {
         wait(err);
         setError(`Too many attempts from here. Try again in ${retryAfter(err)}.`);
+        setPhase("ready");
+        return;
+      }
+      if (err.code === "forbidden") {
+        setError(askPassword ? "That is not the password of the account this link belongs to. If someone else signed up with your address, close this page: nothing changed." : "This link belongs to another account. Enter that account's password.");
+        setAskPassword(true);
         setPhase("ready");
         return;
       }
@@ -91,9 +101,14 @@ function VerifyEmail() {
       setResendError("Enter the address you signed up with.");
       return;
     }
+    if (!password) {
+      setResendError("Enter the password you chose at sign-up.");
+      return;
+    }
     setResending(true);
     try {
-      const done = await api<{ verification: "email" | "operator" }>("/api/v1/email/resend", { method: "POST", body: { email: email.trim() } });
+      const done = await api<{ verification: "email" | "operator" }>("/api/v1/email/resend", { method: "POST", body: { email: email.trim(), password } });
+      setPassword("");
       setResent(done.verification);
     } catch (x) {
       const err = x as ApiError;
@@ -115,11 +130,16 @@ function VerifyEmail() {
         {phase === "reading" ? (
           <p className="text-sm text-muted" role="status">Reading the link…</p>
         ) : phase === "ready" || phase === "confirming" ? (
-          <>
-            <p className="text-sm">Press Confirm to prove this mailbox is yours. The link works once.</p>
+          <form className="space-y-4" aria-label="Confirm your email address" noValidate onSubmit={confirm}>
+            <p className="text-sm">{askPassword ? "Enter the password you chose at sign-up to confirm this address for your account." : "Press Confirm to add this address to your account."} The link works once.</p>
+            {askPassword ? (
+              <Field label="Password" htmlFor="verify-password">
+                <Input id="verify-password" name="password" value={password} onChange={(e) => setPassword(e.target.value)} type="password" autoComplete="current-password" required />
+              </Field>
+            ) : null}
             {error ? <Alert color="error" icon="circle-alert" title={error} role="alert" /> : null}
-            <Button label={waiting ? `Wait ${waiting} s` : "Confirm my address"} icon="mail-check" block loading={phase === "confirming"} disabled={!!waiting} onClick={confirm} />
-          </>
+            <Button type="submit" label={waiting ? `Wait ${waiting} s` : "Confirm my address"} icon="mail-check" block loading={phase === "confirming"} disabled={!!waiting || (askPassword && !password)} />
+          </form>
         ) : phase === "verified" ? (
           <>
             <Alert color="success" icon="circle-check" role="status" title="Your email address is confirmed."
@@ -137,12 +157,15 @@ function VerifyEmail() {
               <Alert color="warning" icon="link-2-off" role="alert" title="The link is invalid or has expired."
                 description="A link works once and for 24 hours, and a newer link replaces an older one. Ask for a new link below." />
             ) : (
-              <p className="text-sm">The link you opened is incomplete, or you came here directly. Enter your address and, if it is waiting for confirmation, a new link is sent.</p>
+              <p className="text-sm">The link you opened is incomplete, or you came here directly. Enter your address and the password you chose at sign-up; if they belong to an account waiting for confirmation, a new link is sent.</p>
             )}
             {resent ? <CheckEmail email={email} verification={resent} /> : (
               <form className="space-y-3" aria-label="Send a new confirmation link" noValidate onSubmit={resend}>
                 <Field label="Email address" htmlFor="resend-email">
                   <Input id="resend-email" name="email" value={email} onChange={(e) => setEmail(e.target.value)} type="email" autoComplete="email" autoCapitalize="off" spellCheck={false} required />
+                </Field>
+                <Field label="Password" htmlFor="resend-password">
+                  <Input id="resend-password" name="password" value={password} onChange={(e) => setPassword(e.target.value)} type="password" autoComplete="current-password" required />
                 </Field>
                 {resendError ? <Alert color="error" icon="circle-alert" title={resendError} role="alert" /> : null}
                 <Button type="submit" label={resendWait.waiting ? `Wait ${resendWait.waiting} s` : "Send a new link"} block loading={resending} disabled={!!resendWait.waiting} />

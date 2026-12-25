@@ -51,7 +51,7 @@ Opaque 256-bit secrets from the OS CSPRNG, stored only as their BLAKE3 digest. A
 
 - `__Host-sentinel_session`, with `Path=/; Secure; HttpOnly; SameSite=Strict` and no `Domain`, so a sibling hostname can neither set nor read it.
 - `SameSite=Strict` rather than `Lax`: Sentinel has no cross-site entry flow that must arrive authenticated, and top-level GET navigation mutates nothing.
-- State-changing requests must echo the session's own CSRF secret in the `x-sentinel-csrf` header — a header cross-site form posts cannot set. The secret is per session, compared by digest in constant time; another session's secret, and the session cookie itself, are both rejected.
+- State-changing requests must echo the session's own CSRF secret in the `x-sentinel-csrf` header — a header cross-site form posts cannot set. The secret is per session, derived one-way from the session secret (`Secret::csrf`) so `GET /api/v1/me` can hand it to any page of that session without the controller storing it, and compared by digest in constant time; another session's secret, and the session cookie itself, are both rejected.
 - Cookie parsing refuses a duplicated or malformed cookie rather than taking the first match: two cookies of that name mean something is injecting them.
 - The HTTP API ([API](api.md)) uses exactly these bytes and this decision on every route: login, logout, every session mutation, and the OAuth consent and device pages (which add a form token and an `Origin` check).
 - Login itself is guarded against login CSRF — a cross-site page signing the victim into the attacker's account. `POST /api/v1/login` accepts only `content-type: application/json`, which a cross-site form cannot send (an `enctype="text/plain"` body can be shaped to parse as JSON) and a cross-site `fetch` cannot send without a CORS preflight the server never grants; and a present `Origin` must be the issuer's origin.
@@ -64,7 +64,7 @@ Opaque 256-bit secrets from the OS CSPRNG, stored only as their BLAKE3 digest. A
 - With a **second factor enrolled**, a fresh [step-up](step-up.md) is also required, asked for (`details.step_up`) before the password is judged: the password alone is the weaker proof.
 - On success the hash is replaced only if it is still the one that was verified (a concurrent change is `conflict`), the login lockout is cleared, and **every** session and OAuth grant of the account is revoked in the same transaction — this session included. The response clears the cookie; the person signs in again with the new password. API credentials do not depend on the password and stay live. `password-changed` is audited.
 - The request draws on the sign-in admission budget before any hash. A new password outside 12–256 bytes, or only spacing, is `invalid_request`.
-- Setting a first password for a GitHub-only account is `provision_credential`, a step-up change, not this route. Host-locally, `sentinel admin recover` is the password change: it resets the password, clears both lockouts and revokes sessions and grants.
+- A GitHub-only account has no password and this route does not give it one. Host-locally, `sentinel admin recover` is the password change: it resets the password, clears both lockouts and revokes sessions and grants.
 
 ## Recovery and the last super admin
 
@@ -72,22 +72,28 @@ Opaque 256-bit secrets from the OS CSPRNG, stored only as their BLAKE3 digest. A
 
 `auth_audit` is append-only: updates and deletes are refused by trigger, as are updates and deletes of the bootstrap latch. Records carry the event, actor, subject, host-local flag and at most 128 bytes of bounded detail (a login name) — never a password, hash, digest or cookie value. Successful MFA enrollment starts use stable event 75 `mfa-enrollment-started`, with the browser user as actor and subject or no actor and `host_local` for operator enrollment; the seed and provisioning URI are never recorded, and conflicts are unaudited.
 
-The deployment must keep one reachable super admin. `set_super_admin` and `set_active` take an `Authority`, require platform administration with a recent [step-up](step-up.md), and audit the change, and database triggers refuse any update or delete that would empty the active super-admin set — including a raw controller statement or a repair script. Demotion and suspension revoke the account's sessions in the same transaction, and suspension revokes its [API credentials](api-credentials.md) too.
+The deployment must keep one reachable super admin. Super admin is granted and withdrawn, and accounts are suspended, on the host with `sentinel admin account promote|demote|suspend|reactivate` ([admission](admission.md#pending-approved-rejected)); each change is audited, and database triggers refuse any update or delete that would empty the active super-admin set — including a raw controller statement or a repair script. Demotion and suspension revoke the account's sessions in the same transaction, and suspension revokes its [API credentials](api-credentials.md) too.
 
 ## Cost
 
-Measured on `development-host` (i7-13700KF, Ubuntu 24.04 WSL2, ext4), release build, database at `synchronous=FULL`:
+Measured in [`bench/auth-cost.jsonl`](../bench/auth-cost.jsonl) on quiet `reference-host` (AMD EPYC 9645, 12 vCPUs, ext4), release build `79674e6`, database at `synchronous=FULL`, 5 ABBA rounds with the shared verification lock held:
 
-| Operation | Mean |
-|---|---|
-| Session validation (`authenticate`) | 1.3 µs |
-| Accepted login (Argon2id + durable commit) | 13.8 ms |
-| Rejected login | 14.5 ms |
-| Unknown username | 15.3 ms |
+| Operation | Median | p95 |
+|---|---:|---:|
+| Session validation (`authenticate`) on a held connection | 1.90 µs | 2.91 µs |
+| Session validation through `Store::read` | 2.06 µs | 2.92 µs |
+| Session validation, unknown token | 1.56 µs | 2.16 µs |
+| Argon2id hash | 20.98 ms | 26.36 ms |
+| Argon2id verify, accepted | 20.17 ms | 24.95 ms |
+| Argon2id verify, rejected | 21.34 ms | 24.65 ms |
+| Accepted login (Argon2id + durable commit) | 23.75 ms | 28.44 ms |
+| Rejected login | 22.49 ms | 30.23 ms |
+| Locked login | 20.19 ms | 25.49 ms |
+| Unknown username | 20.35 ms | 25.31 ms |
 
-Verification dominates by design, and the three login outcomes cost the same order of magnitude, which is the point of the placeholder record. Session validation is what every authenticated request pays: one primary-key probe and one key join, guarded by a query-plan test that rejects table scans and temporary sort trees. Sliding an idle deadline is the only write a read-only request can trigger, and only after five minutes.
+Verification dominates by design, and the login outcomes cost the same order of magnitude, which is the point of the placeholder record. Session validation is what every authenticated request pays: one primary-key probe and one key join, guarded by a query-plan test that rejects table scans and temporary sort trees. Sliding an idle deadline is the only write a read-only request can trigger, and only after five minutes.
 
-These are WSL2 development figures, taken before there was a harness, and they stay labelled that way. The harness now exists: [`bench/auth-cost.sh`](../bench/auth-cost.sh) (contract [`auth-cost`](../bench/contracts/micro/auth-cost.json), example `crates/sentinel-store/examples/auth-cost-bench.rs`) times Argon2id hash and verify, session validation on a held connection and through `Store::read`, the four login outcomes and API-credential validation and issuance, with a recorded seed, the operation order, the Argon2 parameters read from the stored hash, a sample count and the spread ([benchmarking](benchmarking.md#auth-and-credential-cost)). No record from it is committed yet, so none of the means above has a sample count or spread; a quiet reference-host record replaces them. WSL2 is a development reference, not a production qualification.
+The harness is [`bench/auth-cost.sh`](../bench/auth-cost.sh) (contract [`auth-cost`](../bench/contracts/micro/auth-cost.json), example `crates/sentinel-store/examples/auth-cost-bench.rs`). It times Argon2id hash and verify, session validation on a held connection and through `Store::read`, the four login outcomes and API-credential validation and issuance, with a recorded seed, the operation order, the Argon2 parameters read from the stored hash, a sample count and the spread ([benchmarking](benchmarking.md#auth-and-credential-cost)).
 
 ## Verification
 

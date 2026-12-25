@@ -11,8 +11,8 @@ use crate::{
     scope::{Platform, Scope},
 };
 
-pub const FORMAT: u8 = 1;
-pub const FILES_FORMAT: u8 = 1;
+pub const FORMAT: u8 = 2;
+pub const FILES_FORMAT: u8 = 2;
 const MAGIC: &[u8; 14] = b"sentinel.cache";
 const FILES_MAGIC: &[u8; 14] = b"sentinel.files";
 pub const HEAD_BYTES: usize = 16;
@@ -70,11 +70,64 @@ pub struct FileEntry {
     pub size: u64,
     pub digest: [u8; 32],
     pub mode: u32,
+    /// Modification time in nanoseconds since the epoch. The listing is its only record: generations share
+    /// payload files by hard link, so the payload's own times belong to no one generation.
+    pub mtime: i64,
+}
+
+/// A directory of the payload; the target itself is `payload/<index>`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirEntry {
+    pub path: String,
+    pub mtime: i64,
+}
+
+/// One tracked file of a checkout. The default matches no file.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Source {
+    /// The Git object id of its content.
+    pub id: [u8; 20],
+    pub mtime: i64,
+}
+
+/// The checkout a compiler generation was built in.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Sources {
+    /// Covers every tracked path and mode, so `files` lines up with another checkout only when it is equal.
+    pub tree: [u8; 32],
+    pub files: Vec<Source>,
+}
+
+/// Another cache entry whose files were in the workspace a compiler generation was built in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Beside {
+    /// Its `Manifest::files_digest`.
+    pub listing: [u8; 32],
+    /// The one time all its files had there, when that was not the time its listing records.
+    pub at: Option<i64>,
+}
+
+/// What the times in a compiler generation are relative to. A tool that compares times is only right about a
+/// restored output when every input that did not change has the time it had when the output was written, and every
+/// other input is newer than all of them.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Basis {
+    pub sources: Option<Sources>,
+    pub beside: Vec<Beside>,
+}
+
+impl Basis {
+    pub fn with(&self, listing: &[u8; 32]) -> Option<&Beside> {
+        self.beside.iter().find(|b| b.listing == *listing)
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FilesBlob {
     pub entries: Vec<FileEntry>,
+    /// Parents before their children.
+    pub dirs: Vec<DirEntry>,
+    pub basis: Basis,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -82,6 +135,8 @@ pub struct Manifest {
     pub boundary: Boundary,
     pub key: String,
     pub compat: Compat,
+    /// `attach::paths_digest` of the declared paths: a payload is stored by the position of its path.
+    pub paths: [u8; 32],
     pub sealed_ms: u64,
     pub bytes: u64,
     pub files: u32,
@@ -92,6 +147,7 @@ pub struct Request<'a> {
     pub scope: &'a Scope,
     pub key: &'a str,
     pub compat: &'a Compat,
+    pub paths: [u8; 32],
 }
 
 /// Everything before the last `-`: the volatile hash tail is ignored, and a key without `-` matches exactly.
@@ -100,11 +156,12 @@ pub(crate) fn key_stem(key: &str) -> &str {
 }
 
 impl Manifest {
-    pub fn writing(scope: &Scope, key: &str, compat: Compat) -> Manifest {
+    pub fn writing(scope: &Scope, key: &str, compat: Compat, paths: [u8; 32]) -> Manifest {
         Manifest {
             boundary: Boundary::of(scope),
             key: key.to_owned(),
             compat,
+            paths,
             sealed_ms: 0,
             bytes: 0,
             files: 0,
@@ -258,6 +315,9 @@ impl Manifest {
             }
             _ => return Err(Miss::Incompatible),
         }
+        if self.paths != want.paths {
+            return Err(Miss::Incompatible);
+        }
         Ok(self.bytes)
     }
 }
@@ -328,13 +388,18 @@ impl FilesBlob {
         }
         let blob: FilesBlob =
             postcard::from_bytes(&bytes[HEAD_BYTES..]).map_err(|_| Miss::Corrupt)?;
-        if blob.entries.len() as u32 > MAX_FILE_ENTRIES {
+        let sources = blob.basis.sources.as_ref().map_or(0, |s| s.files.len());
+        if blob.entries.len() + blob.dirs.len() > MAX_FILE_ENTRIES as usize
+            || sources > MAX_FILE_ENTRIES as usize
+        {
             return Err(Miss::Invalid);
         }
-        for e in &blob.entries {
-            if !valid_relative_path(&e.path) {
-                return Err(Miss::Invalid);
-            }
+        let paths = blob.entries.iter().map(|e| &e.path);
+        if !paths
+            .chain(blob.dirs.iter().map(|d| &d.path))
+            .all(|path| valid_relative_path(path))
+        {
+            return Err(Miss::Invalid);
         }
         Ok(blob)
     }
@@ -388,7 +453,7 @@ mod tests {
     }
 
     fn manifest(scope: &Scope, key: &str, compat: Compat) -> Manifest {
-        let mut m = Manifest::writing(scope, key, compat);
+        let mut m = Manifest::writing(scope, key, compat, [5; 32]);
         m.bytes = 1234;
         m.files = 3;
         m.files_digest = *blake3::hash(b"files").as_bytes();
@@ -397,7 +462,12 @@ mod tests {
     }
 
     fn request<'a>(scope: &'a Scope, key: &'a str, compat: &'a Compat) -> Request<'a> {
-        Request { scope, key, compat }
+        Request {
+            scope,
+            key,
+            compat,
+            paths: [5; 32],
+        }
     }
 
     #[test]
@@ -684,14 +754,33 @@ mod tests {
                     size: 10,
                     digest: *blake3::hash(b"a").as_bytes(),
                     mode: 0o644,
+                    mtime: 1_700_000_000_123_456_789,
                 },
                 FileEntry {
                     path: "bin/tool".to_string(),
                     size: 20,
                     digest: *blake3::hash(b"b").as_bytes(),
                     mode: 0o755,
+                    mtime: -1,
                 },
             ],
+            dirs: vec![DirEntry {
+                path: "lib".to_string(),
+                mtime: 7,
+            }],
+            basis: Basis {
+                sources: Some(Sources {
+                    tree: [3; 32],
+                    files: vec![Source {
+                        id: [4; 20],
+                        mtime: 9,
+                    }],
+                }),
+                beside: vec![Beside {
+                    listing: [6; 32],
+                    at: Some(11),
+                }],
+            },
         };
         let bytes = blob.encode();
         assert_eq!(&bytes[..14], b"sentinel.files");

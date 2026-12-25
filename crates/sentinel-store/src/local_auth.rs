@@ -414,7 +414,8 @@ pub(crate) fn audit(
 const FLOOD_ROWS: i64 = 5;
 const FLOOD_WINDOW_MS: i64 = 10_000;
 
-fn audit_flood(
+/// Audits an event a stranger can cause at will: past a few rows a window, further ones are dropped.
+pub(crate) fn audit_flood(
     tx: &Transaction<'_>,
     event: Event,
     subject: Option<UserId>,
@@ -438,7 +439,8 @@ fn audit_flood(
     Ok(())
 }
 
-fn record_flood(
+/// `audit_flood` for a caller holding no transaction: once the window is full it does not wake the writer.
+pub(crate) fn record_flood(
     store: &Store,
     event: Event,
     subject: Option<UserId>,
@@ -640,36 +642,9 @@ pub fn login(
     let verified = candidate.phc;
 
     if verdict != Verdict::Accepted {
-        store.writer().write(move |tx| {
-            let locked: Option<i64> = tx
-                .prepare_cached(
-                    "UPDATE local_credentials SET
-                     failures = CASE WHEN locked_until_ms != 0 AND locked_until_ms <= ?5
-                         THEN 1 ELSE failures + 1 END,
-                     locked_until_ms = CASE
-                         WHEN (CASE WHEN locked_until_ms != 0 AND locked_until_ms <= ?5
-                               THEN 1 ELSE failures + 1 END) >= ?3 THEN ?4
-                         WHEN locked_until_ms <= ?5 THEN 0
-                         ELSE locked_until_ms END
-                     WHERE user_id = ?1 AND phc = ?2 RETURNING locked_until_ms",
-                )?
-                .query_row(
-                    params![
-                        user.as_bytes(),
-                        verified,
-                        policy.max_failures,
-                        now.0.saturating_add(policy.lockout_ms),
-                        now.0
-                    ],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            let event = match locked {
-                Some(until) if until > now.0 => Event::LoginLocked,
-                _ => Event::LoginRejected,
-            };
-            audit(tx, event, None, Some(user), false, None)
-        })?;
+        store
+            .writer()
+            .write(move |tx| refuse_login(tx, user, &verified, policy, now))?;
         return Ok(Login::Rejected);
     }
 
@@ -711,6 +686,59 @@ pub fn login(
     }
 }
 
+/// Counts one wrong password against the account, locking it at the policy's limit, and audits it.
+pub(crate) fn refuse_login(
+    tx: &Transaction<'_>,
+    user: UserId,
+    phc: &str,
+    policy: Policy,
+    now: UnixMillis,
+) -> Result<()> {
+    let locked: Option<i64> = tx
+        .prepare_cached(
+            "UPDATE local_credentials SET
+             failures = CASE WHEN locked_until_ms != 0 AND locked_until_ms <= ?5
+                 THEN 1 ELSE failures + 1 END,
+             locked_until_ms = CASE
+                 WHEN (CASE WHEN locked_until_ms != 0 AND locked_until_ms <= ?5
+                       THEN 1 ELSE failures + 1 END) >= ?3 THEN ?4
+                 WHEN locked_until_ms <= ?5 THEN 0
+                 ELSE locked_until_ms END
+             WHERE user_id = ?1 AND phc = ?2 RETURNING locked_until_ms",
+        )?
+        .query_row(
+            params![
+                user.as_bytes(),
+                phc,
+                policy.max_failures,
+                now.0.saturating_add(policy.lockout_ms),
+                now.0
+            ],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let event = match locked {
+        Some(until) if until > now.0 => Event::LoginLocked,
+        _ => Event::LoginRejected,
+    };
+    audit(tx, event, None, Some(user), false, None)
+}
+
+/// Whether the password verified against `phc` outside the writer is still the account's and unlocked.
+pub(crate) fn password_stands(
+    conn: &Connection,
+    user: UserId,
+    phc: &str,
+    now: UnixMillis,
+) -> Result<bool> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM local_credentials
+             WHERE user_id = ?1 AND phc = ?2 AND locked_until_ms <= ?3)",
+        )?
+        .query_row(params![user.as_bytes(), phc, now.0], |r| r.get(0))?)
+}
+
 pub fn issue_session(
     tx: &Transaction<'_>,
     user: UserId,
@@ -718,7 +746,7 @@ pub fn issue_session(
     now: UnixMillis,
 ) -> Result<Issued> {
     let session = Secret::generate();
-    let csrf = Secret::generate();
+    let csrf = session.csrf();
     let absolute = now.0.saturating_add(policy.absolute_ms);
     tx.execute(
         "INSERT INTO sessions(token_digest, user_id, csrf_digest, created_ms,
@@ -943,6 +971,7 @@ pub fn provision_credential(
     insert_credential(tx, target, username(login_name)?, phc, now)
 }
 
+/// Only an active person can be made a super admin.
 pub fn set_super_admin(
     tx: &Transaction<'_>,
     authority: Authority,
@@ -952,7 +981,8 @@ pub fn set_super_admin(
 ) -> Result<()> {
     authority.require_privileged(tx)?;
     let changed = tx.execute(
-        "UPDATE users SET super_admin = ?2 WHERE id = ?1 AND kind = 0 AND super_admin != ?2",
+        "UPDATE users SET super_admin = ?2 WHERE id = ?1 AND kind = 0 AND super_admin != ?2
+         AND (?2 = 0 OR active = 1)",
         params![target.as_bytes(), super_admin],
     )?;
     if changed == 0 {
@@ -974,6 +1004,7 @@ pub fn set_super_admin(
     )
 }
 
+/// Suspends or reactivates an approved account; a pending or rejected one is not found.
 pub fn set_active(
     tx: &Transaction<'_>,
     authority: Authority,
@@ -983,7 +1014,7 @@ pub fn set_active(
 ) -> Result<()> {
     authority.require_privileged(tx)?;
     let changed = tx.execute(
-        "UPDATE users SET active = ?2 WHERE id = ?1 AND active != ?2",
+        "UPDATE users SET active = ?2 WHERE id = ?1 AND active != ?2 AND status = 1",
         params![target.as_bytes(), active],
     )?;
     if changed == 0 {
@@ -1113,17 +1144,16 @@ pub fn revoke_all_host_local(store: &Store, user: UserId, now: UnixMillis) -> Re
     })
 }
 
+/// The idle deadline is never past the absolute one, so it alone says a session is over.
+const PURGE_SESSIONS: &str = "DELETE FROM sessions WHERE token_digest IN
+     (SELECT token_digest FROM sessions
+      WHERE idle_deadline_ms <= ?1
+      UNION ALL SELECT token_digest FROM sessions WHERE revoked_ms IS NOT NULL LIMIT ?2)";
+
 pub fn purge_expired(store: &Store, now: UnixMillis, limit: u32) -> Result<usize> {
-    store.writer().write(move |tx| {
-        let removed = tx.execute(
-            "DELETE FROM sessions WHERE token_digest IN
-             (SELECT token_digest FROM sessions
-              WHERE absolute_deadline_ms <= ?1 OR idle_deadline_ms <= ?1 OR revoked_ms IS NOT NULL
-              LIMIT ?2)",
-            params![now.0, limit],
-        )?;
-        Ok(removed)
-    })
+    store
+        .writer()
+        .write(move |tx| Ok(tx.execute(PURGE_SESSIONS, params![now.0, limit])?))
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1202,6 +1232,29 @@ mod tests {
         // `from_code` too.
         assert_eq!(known, 62 + 8 + 14, "an event is missing from from_code");
         assert!(Event::from_code(0).is_none() && Event::from_code(63).is_none());
+    }
+
+    #[test]
+    fn purges_find_their_rows_by_index() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        crate::migrate(&mut conn).unwrap();
+        for sql in [
+            super::PURGE_SESSIONS,
+            crate::tokens::PURGE_TOKENS,
+            crate::sign_in::PURGE_STATES,
+        ] {
+            let plans: Vec<String> = conn
+                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .unwrap()
+                .query_map([0, 1], |r| r.get(3))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect();
+            assert!(
+                plans.iter().all(|p| !p.starts_with("SCAN ")),
+                "{sql}: {plans:?}"
+            );
+        }
     }
 
     #[test]

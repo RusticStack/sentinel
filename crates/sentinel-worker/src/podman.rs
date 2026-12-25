@@ -1,6 +1,7 @@
 use std::{
     path::Path,
     process::Command,
+    sync::OnceLock,
     time::{Duration, Instant},
 };
 
@@ -18,6 +19,7 @@ pub const KEEPALIVE_MAX_SECS: u64 = 24 * 60 * 60 + KEEPALIVE_SLACK_SECS;
 pub const WORKSPACE_MOUNT: &str = "/workspace";
 pub const LABEL_WORKER: &str = "io.sentinel.worker";
 pub const LABEL_ATTEMPT: &str = "io.sentinel.attempt";
+const NAME_PREFIX: &str = "sentinel-";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Runtime {
@@ -325,6 +327,20 @@ pub fn list_images(store: &Store) -> Result<Vec<StoredImage>> {
     Ok(parse_images(&output.stdout))
 }
 
+/// The id of the image `reference` names in `store`, as [`list_images`] lists it.
+pub fn image_id(store: &Store, reference: &str) -> Option<String> {
+    let mut cmd = podman_in(store);
+    cmd.args(["image", "inspect", "--format", "{{.Id}}", "--", reference]);
+    let output = process::run(
+        cmd,
+        deadline(Duration::from_secs(30)),
+        "podman image inspect",
+    )
+    .ok()
+    .filter(process::Output::success)?;
+    Some(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+}
+
 fn parse_images(stdout: &[u8]) -> Vec<StoredImage> {
     String::from_utf8_lossy(stdout)
         .lines()
@@ -442,8 +458,13 @@ impl Limits {
     }
 }
 
-const KEEPALIVE: &str =
-    "trap 'exit 0' TERM INT; n=$1; while [ \"$n\" -gt 0 ]; do sleep 1; n=$((n-1)); done";
+/// A container's main process: ends on `TERM`, or `$1` seconds after it started. It waits in one `sleep` for all of
+/// that time, because a shell that has to fork while the job holds every process slot exits, and takes the container
+/// with it. `Container::clear_strays` kills that `sleep` with the rest, so it is started again for what is left.
+pub(crate) const KEEPALIVE: &str = "trap 'exit 0' TERM INT; \
+    read -r now _ </proc/uptime; end=$((${now%%.*}+$1)); \
+    while read -r now _ </proc/uptime; left=$((end-${now%%.*})); [ \"$left\" -gt 0 ]; do \
+    sleep \"$left\" & wait; done";
 
 /// Where a job sees its scratch directory; a [`Mount`] at this path replaces the default tmpfs.
 pub const TMP_MOUNT: &str = "/tmp";
@@ -462,6 +483,8 @@ pub struct Container {
     cgroup: Option<std::path::PathBuf>,
     init_pid: Option<i32>,
     store: Store,
+    /// The OOM kills counted when a timeout stopped the container, whose cgroup goes with it.
+    oom_at_stop: OnceLock<u64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -501,8 +524,22 @@ fn inspect_named(name: &str, store: &Store) -> Result<(Option<i32>, Option<std::
     Ok((pid, cgroup))
 }
 
+/// The container's processes without the keepalive and the `sleep` it waits in. A step cannot pass for that: the
+/// runtime starts it in a session of its own, and a process cannot join another's.
 fn step_pids(cgroup: &std::path::Path, init: Option<i32>) -> Vec<i32> {
-    cgroup_pids(cgroup, init).0
+    let mut pids = cgroup_pids(cgroup, init).0;
+    if !pids.is_empty()
+        && let Some(own) = init.and_then(session)
+    {
+        pids.retain(|pid| session(*pid) != Some(own));
+    }
+    pids
+}
+
+fn session(pid: i32) -> Option<i32> {
+    // SAFETY: `getsid` takes a plain pid and has no memory effects.
+    let sid = unsafe { libc::getsid(pid) };
+    (sid > 0).then_some(sid)
 }
 
 fn cgroup_pids(cgroup: &std::path::Path, init: Option<i32>) -> (Vec<i32>, bool) {
@@ -671,7 +708,7 @@ impl Container {
         if cancel.load(std::sync::atomic::Ordering::Acquire) {
             return Err(Error::Preparation("container create canceled".into()));
         }
-        let name = format!("sentinel-{attempt}");
+        let name = format!("{NAME_PREFIX}{attempt}");
         let mut cmd = podman_in(store);
         cmd.args(["create", "--name", &name])
             .arg("--label")
@@ -772,6 +809,7 @@ impl Container {
             cgroup: None,
             init_pid: None,
             store: store.clone(),
+            oom_at_stop: OnceLock::new(),
         };
         if cancel.load(std::sync::atomic::Ordering::Acquire) {
             let _ = container.remove();
@@ -838,6 +876,9 @@ impl Container {
                 stderr: std::mem::take(&mut output.stderr),
             }),
             Err(Error::Timeout(_)) => {
+                if let Ok(kills) = self.oom_kills() {
+                    let _ = self.oom_at_stop.set(kills);
+                }
                 let _ = self.stop(Duration::ZERO);
                 Ok(Exit {
                     code: None,
@@ -852,6 +893,9 @@ impl Container {
     }
 
     pub fn oom_kills(&self) -> Result<u64> {
+        if let Some(kills) = self.oom_at_stop.get() {
+            return Ok(*kills);
+        }
         let text = match &self.cgroup {
             Some(dir) => std::fs::read_to_string(dir.join("memory.events"))?,
             None => {
@@ -898,7 +942,9 @@ impl Container {
 
     fn remove(&self) -> Result<()> {
         let mut cmd = podman_in(&self.store);
-        cmd.args(["rm", "-f", "--", &self.name]);
+        // Killed at once: Podman's own wait for a process that does not end on `TERM` is as long as this call's
+        // deadline, and one that has only just started has no handler for it yet. Who wants grace stops it first.
+        cmd.args(["rm", "-f", "--time=0", "--", &self.name]);
         let output = process::run(cmd, deadline(STOP_TIMEOUT), "podman rm")?;
         if output.success() {
             Ok(())
@@ -1000,18 +1046,27 @@ fn freeze(cgroup: &Path, on: bool, until: Instant) -> bool {
     }
 }
 
+/// The attempts whose containers this worker has in the shared store.
 pub fn owned(worker: WorkerId) -> Result<Vec<(AttemptId, String)>> {
-    owned_in(worker, &Store::Shared)
+    Ok(names_in(worker, &Store::Shared)?
+        .into_iter()
+        .filter_map(|name| Some((attempt_of(&name)?, name)))
+        .collect())
 }
 
-pub fn owned_in(worker: WorkerId, store: &Store) -> Result<Vec<(AttemptId, String)>> {
+/// The attempt a job container is named for; a runner's container is named for its lease and has none.
+pub fn attempt_of(name: &str) -> Option<AttemptId> {
+    name.strip_prefix(NAME_PREFIX)?.parse().ok()
+}
+
+/// Every container this worker created in `store`, running or not, by name. The name says whose it is, and
+/// `{{.Names}}` is the one field of a `ps` template every supported Podman accepts: the label accessor is
+/// missing in 4.9 and `.Labels` stopped being a map in 6.
+pub fn names_in(worker: WorkerId, store: &Store) -> Result<Vec<String>> {
     let mut cmd = podman_in(store);
     cmd.args(["ps", "-a", "--filter"])
         .arg(format!("label={LABEL_WORKER}={worker}"))
-        .args([
-            "--format",
-            r#"{{.Names}} {{index .Labels "io.sentinel.attempt"}}"#,
-        ]);
+        .args(["--format", "{{.Names}}"]);
     let output = process::run(cmd, deadline(Duration::from_secs(30)), "podman ps")?;
     if !output.success() {
         return Err(Error::Runtime(format!(
@@ -1019,25 +1074,28 @@ pub fn owned_in(worker: WorkerId, store: &Store) -> Result<Vec<(AttemptId, Strin
             output.stderr_excerpt()
         )));
     }
-    let text = String::from_utf8_lossy(&output.stdout);
-    Ok(text
+    Ok(String::from_utf8_lossy(&output.stdout)
         .lines()
-        .filter_map(|line| {
-            let (name, attempt) = line.split_once(' ')?;
-            Some((attempt.trim().parse().ok()?, name.to_owned()))
-        })
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned)
         .collect())
 }
 
+/// Removes a container by name. One that is gone when asked is the outcome wanted, whoever removed it.
 pub fn remove_named(name: &str, store: &Store) -> Result<()> {
-    Container {
+    let container = Container {
         name: name.to_owned(),
         attempt: AttemptId::new(),
         cgroup: None,
         init_pid: None,
         store: store.clone(),
+        oom_at_stop: OnceLock::new(),
+    };
+    match container.remove() {
+        Err(_) if container.is_gone() => Ok(()),
+        removed => removed,
     }
-    .remove()
 }
 
 #[cfg(test)]

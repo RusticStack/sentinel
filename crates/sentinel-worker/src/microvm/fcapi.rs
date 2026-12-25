@@ -3,7 +3,10 @@
 
 use std::{
     io::{Read, Write},
-    os::unix::net::UnixStream,
+    os::{
+        fd::AsRawFd,
+        unix::{fs::OpenOptionsExt, net::UnixStream},
+    },
     path::Path,
     time::Duration,
 };
@@ -13,6 +16,20 @@ use crate::{Error, Result};
 /// Answers larger than this are not read: Firecracker's replies are a status line and a short fault message.
 const MAX_ANSWER: usize = 64 << 10;
 
+/// Connects to a socket file at a path of any length. A socket address holds 107 bytes of path, less than a data
+/// directory and an attempt id can take, so the file is named through its open directory.
+pub fn dial(socket: &Path) -> std::io::Result<UnixStream> {
+    let (Some(dir), Some(name)) = (socket.parent(), socket.file_name()) else {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    };
+    let dir = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_PATH | libc::O_DIRECTORY)
+        .open(dir)?;
+    let through = Path::new("/proc/self/fd").join(dir.as_raw_fd().to_string());
+    UnixStream::connect(through.join(name))
+}
+
 /// Sends one request and returns the body of a 2xx answer; any other status is an error naming it.
 pub fn call(
     socket: &Path,
@@ -21,7 +38,7 @@ pub fn call(
     body: Option<&serde_json::Value>,
     timeout: Duration,
 ) -> Result<Vec<u8>> {
-    let mut stream = UnixStream::connect(socket)?;
+    let mut stream = dial(socket)?;
     stream.set_read_timeout(Some(timeout))?;
     stream.set_write_timeout(Some(timeout))?;
     let body = match body {
@@ -144,6 +161,21 @@ mod tests {
         let seen = server.join().unwrap();
         assert!(seen.starts_with("PATCH /vm HTTP/1.1\r\n"), "{seen}");
         assert!(seen.ends_with("{\"state\":\"Paused\"}"), "{seen}");
+    }
+
+    #[test]
+    fn a_socket_deeper_than_a_socket_address_can_name_is_reached() {
+        let dir = tempfile::tempdir().unwrap();
+        let near = dir.path().join("vm");
+        std::fs::create_dir(&near).unwrap();
+        let (_, server) = serve(&near, "HTTP/1.1 204 \r\n\r\n");
+        let deep = dir.path().join("d".repeat(120));
+        std::fs::create_dir(&deep).unwrap();
+        std::fs::rename(&near, deep.join("vm")).unwrap();
+        let socket = deep.join("vm").join("api.sock");
+        assert!(UnixStream::connect(&socket).is_err());
+        call(&socket, "GET", "/", None, Duration::from_secs(5)).unwrap();
+        server.join().unwrap();
     }
 
     #[test]

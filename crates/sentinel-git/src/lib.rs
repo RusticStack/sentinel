@@ -42,9 +42,26 @@ pub struct RefTip {
     pub peeled: Option<String>,
 }
 
+/// Why a remote did not give Git what was asked of it, read once from what Git printed when it failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cause {
+    /// The remote refused the credential, or hides the repository from it.
+    Auth,
+    /// The remote could not be reached or broke off: asking again may work.
+    Network,
+    RefMissing,
+    ObjectMissing,
+    Other,
+}
+
 #[derive(Debug)]
 pub enum Error {
+    /// Refused before or apart from any remote: input, access or a local Git step.
     Preparation(String),
+    Remote {
+        cause: Cause,
+        what: String,
+    },
     /// Never about the requested revision, so callers may fall back to a direct checkout.
     Mirror(String),
     Missing,
@@ -58,7 +75,7 @@ pub enum Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Preparation(what) => write!(f, "git: {what}"),
+            Self::Preparation(what) | Self::Remote { what, .. } => write!(f, "git: {what}"),
             Self::Mirror(what) => write!(f, "git mirror: {what}"),
             Self::Missing => f.write_str("git: path is not present at that revision"),
             Self::Merge => f.write_str("git: the tested merge is absent or names another head"),

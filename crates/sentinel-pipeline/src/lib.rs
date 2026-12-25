@@ -56,6 +56,45 @@ impl fmt::Display for Error {
 }
 impl std::error::Error for Error {}
 
+impl Error {
+    /// This error of the document `text`, with the line it is about, for a reader the document's
+    /// author did not choose: a check run or a log. Names a schema validated are repeated; a key it
+    /// did not know is, unless it could only be a misspelt one, because a misplaced line can put
+    /// anything there.
+    pub fn report(&self, text: &str) -> String {
+        let (message, path) = match self {
+            Self::Yaml(e) => return e.to_string(),
+            Self::Schema(SchemaError {
+                path,
+                kind: schema::SchemaErrorKind::UnknownKey(key),
+            }) => {
+                let at = format!("{path}.{key}");
+                let misspelt = key.len() <= 32
+                    && key
+                        .bytes()
+                        .all(|b| b.is_ascii_alphabetic() || matches!(b, b'_' | b'-'));
+                let message = if misspelt {
+                    format!("{path}: unknown key `{key}`")
+                } else {
+                    format!("{path}: unknown key")
+                };
+                (message, at)
+            }
+            Self::Schema(e) => (e.to_string(), e.path.clone()),
+            Self::Compile(e) => {
+                let message = e.to_string();
+                let path = message.split(": ").next().unwrap_or_default().to_owned();
+                (message, path)
+            }
+            Self::Ambiguous { .. } => return self.to_string(),
+        };
+        match yaml::line_of(text, &path) {
+            Some(line) => format!("line {line}: {message}"),
+            None => message,
+        }
+    }
+}
+
 /// Every pipeline a document declares: its unnamed one, then its named ones ascending by name.
 pub fn compile_document(text: &str) -> Result<Vec<CompiledPipeline>, Error> {
     compile_document_with(text, &ResourcePolicy::DEFAULT)

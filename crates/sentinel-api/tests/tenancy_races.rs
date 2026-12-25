@@ -333,7 +333,7 @@ fn simultaneous_sign_ups_each_get_exactly_one_verification_message() {
         &w.base,
         "POST",
         "/api/v1/email/verify",
-        Some(&json!({ "token": token })),
+        Some(&json!({ "token": token, "password": PASSWORD })),
         &[("x-forwarded-for", &client(20))],
     );
     assert_eq!(
@@ -352,7 +352,7 @@ fn simultaneous_sign_ups_each_get_exactly_one_verification_message() {
         &w.base,
         "POST",
         "/api/v1/email/verify",
-        Some(&json!({ "token": token })),
+        Some(&json!({ "token": token, "password": PASSWORD })),
         &[("x-forwarded-for", &client(21))],
     );
     assert_eq!(status, 400);
@@ -402,7 +402,7 @@ fn simultaneous_verifications_over_http_create_the_auto_join_organization_once()
                         base,
                         "POST",
                         "/api/v1/email/verify",
-                        Some(&json!({ "token": token })),
+                        Some(&json!({ "token": token, "password": PASSWORD })),
                         &[("x-forwarded-for", &xff)],
                     );
                     (status, answer)

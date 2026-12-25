@@ -1,5 +1,7 @@
 //! A hit restores bytes on disk; it never stands in for a verdict.
 
+mod support;
+
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -114,14 +116,19 @@ fn seal(cache_root: &Path, s: &Seal<'_>) -> (PathBuf, PathBuf) {
                 size: body.len() as u64,
                 digest: *blake3::hash(body).as_bytes(),
                 mode: 0o644,
+                mtime: 0,
             });
             total += body.len() as u64;
         }
     }
-    entries.sort_by(|a, b| a.path.cmp(&b.path));
-    let blob = FilesBlob { entries };
+    let blob = support::listing(entries);
     fs::write(gdir.join(scope::FILES_NAME), blob.encode()).unwrap();
-    let mut manifest = Manifest::writing(s.recorded, s.recorded_key, s.compat.clone());
+    let mut manifest = Manifest::writing(
+        s.recorded,
+        s.recorded_key,
+        s.compat.clone(),
+        attach::paths_digest(["ccache"]),
+    );
     manifest.bytes = total;
     manifest.files = s.payloads.iter().map(|p| p.len() as u32).sum();
     manifest.files_digest = blob.digest();
@@ -139,6 +146,9 @@ fn env<'a>(root: &'a Path, ws: &'a Path) -> Context<'a> {
         workspace: ws,
         workspace_mount: "/workspace",
         backend: Backend::Copy,
+        // Each attempt here checks out well after the one before it sealed; sharing its clock tick is a miss.
+        checkout_began: std::time::SystemTime::now() + Duration::from_secs(1),
+        compiled: &[],
     }
 }
 

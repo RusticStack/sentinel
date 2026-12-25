@@ -50,10 +50,6 @@ use isolation::sandboxes;
 const IMAGE: &str = "docker.io/library/busybox";
 const DIGEST: &str = "sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662";
 
-fn enabled() -> bool {
-    isolation::enabled()
-}
-
 fn git(dir: &Path, args: &[&str]) -> String {
     let output = Command::new("git")
         .args(args)
@@ -136,10 +132,9 @@ fn notice_kinds(notices: &Mutex<Vec<String>>) -> Vec<String> {
 }
 
 #[test]
+#[ignore = "needs rootless Podman (SENTINEL_PODMAN_TESTS=1) or a KVM host (SENTINEL_MICROVM_TESTS=1)"]
 fn a_job_runs_in_a_rootless_container_and_its_verdict_reaches_the_controller() {
-    if !enabled() {
-        return;
-    }
+    isolation::require();
     let temp = tempfile::tempdir().unwrap();
     let repo = temp.path().join("origin");
     fs::create_dir(&repo).unwrap();
@@ -251,14 +246,14 @@ fn a_job_runs_in_a_rootless_container_and_its_verdict_reaches_the_controller() {
     let log = Arc::clone(&notices);
     let worker_id = WorkerId::new();
     // Registered before each attempt, so redaction covers its first output.
-    let registrar: Arc<std::sync::OnceLock<Executor>> = Arc::new(std::sync::OnceLock::new());
+    let registrar: Arc<Mutex<Option<Executor>>> = Arc::new(Mutex::new(None));
     let hook = Arc::clone(&registrar);
     let executor = Executor::start(
         worker_dir.clone(),
         worker_id,
         move |notice: Notice| {
             if let Notice::Started(attempt) = &notice
-                && let Some(executor) = hook.get()
+                && let Some(executor) = &*hook.lock().unwrap()
             {
                 assert!(executor.register_secret(*attempt, b"hunter2-super-secret"));
             }
@@ -267,7 +262,7 @@ fn a_job_runs_in_a_rootless_container_and_its_verdict_reaches_the_controller() {
         true,
     )
     .unwrap();
-    let _ = registrar.set(executor.clone());
+    *registrar.lock().unwrap() = Some(executor.clone());
     executor.set_cancel_grace(Duration::from_secs(2));
     isolation::apply(&executor);
     let handle = Arc::new(Handle::new());
@@ -372,7 +367,8 @@ jobs:
     resources: {{ cpu: 1, memory: 128MiB }}
     steps:
       - id: fill
-        run: 'dd if=/dev/zero of=/dev/null bs=300M count=1'
+        # Grows as it writes: a small guest refuses one allocation past its memory outright, and kills nothing.
+        run: 'head -c 1000000000 /dev/zero | tail > /dev/null'
   fat:
     image: {IMAGE}@{DIGEST}
     resources: {{ cpu: 1, memory: 512MiB, disk: 1GiB }}
@@ -823,6 +819,14 @@ jobs:
 
     handle.stop();
     link_thread.join().unwrap().unwrap();
+    // The orphan below is a dead worker's. While this executor lives, its own leftover pass (every 30 s) takes the
+    // orphan's workspace for one of its finished attempts and removes it before the next worker's recovery does.
+    registrar.lock().unwrap().take();
+    drop(executor);
+    eventually("the first executor is gone", || {
+        // Its notice callback holds the only other reference.
+        Arc::strong_count(&notices) == 1
+    });
 
     let orphan_yaml = format!(
         "schema: 1\non: [push]\njobs:\n  orphan:\n    image: {IMAGE}@{DIGEST}\n    steps: [{{ id: s, run: 'true' }}]\n"
@@ -894,17 +898,20 @@ jobs:
 
     let notices2 = Arc::new(Mutex::new(Vec::<String>::new()));
     let log2 = Arc::clone(&notices2);
+    let settled = Arc::new(Mutex::new(None));
+    let settling = Arc::clone(&settled);
     let executor2 = Executor::start(
         worker_dir.clone(),
         worker_id,
-        move |notice: Notice| {
-            log2.lock().unwrap().push(format!("{notice:?}"));
+        move |notice: Notice| match notice {
+            Notice::Ready { recovered, .. } => *settling.lock().unwrap() = Some(recovered),
+            notice => log2.lock().unwrap().push(format!("{notice:?}")),
         },
         true,
     )
     .unwrap();
     isolation::apply(&executor2);
-    let recovered = executor2.recovered();
+    let recovered = settled.lock().unwrap().take().expect("the worker is ready");
     assert_eq!(recovered.leftovers, vec![(attempt, fence)]);
     assert_eq!(recovered.containers_removed, 1);
     assert_eq!(recovered.workspaces_removed, 1);

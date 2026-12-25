@@ -319,7 +319,7 @@ jobs:
 
 - **`inputs`** — 1–16 `hash_files` patterns, resolved against the pinned checkout. Each pattern's digest is part of the key, so adding, removing or rewriting a matched file, and renaming a pattern, are different tasks. A pattern that matches nothing does not fail the run: the key cannot be built, so that run is not reusable and seals nothing.
 - **`paths`** — 1–8 normalised relative workspace directories, captured recursively exactly as a `cache:` path is, and never inside `.sentinel-cache`, which the worker owns. They are what a served result restores into the checkout and what the key records, so changing them is a different task; a result that captured nothing publishes nothing. They are not the [`outputs`](#declared-outputs) values a step writes and a dependent job reads.
-- **Refused on the same job**, because a key could not then be complete or a served result could not behave as the declaration says: **`secrets`** and `registry_auth` (a secret value is never read into a key), a job **`if`** and any step **`if`** (nothing of a served job runs, so no condition is re-decided), step or job **`outputs`** (no step of a served job writes one), **`handoff`** (the bytes another job's artifact brings are not in the key) and **`finalize`** (a served job runs no finalizer), and a step-triggered artifact (**`when: step:<id>`** — it publishes at a completion a served result never reaches). Artifacts on a verdict trigger still publish from the restored trees.
+- **Refused on the same job**, because a key could not then be complete or a served result could not behave as the declaration says: **`secrets`** and `registry_auth` (a secret value is never read into a key), a job **`if`** and any step **`if`** (nothing of a served job runs, so no condition is re-decided), step or job **`outputs`** (no step of a served job writes one), **`handoff`** (the bytes another job's artifact brings are not in the key), **`checkout.repositories`** (the commit an additional repository resolves to is not in the key) and **`finalize`** (a served job runs no finalizer), and a step-triggered artifact (**`when: step:<id>`** — it publishes at a completion a served result never reaches). Artifacts on a verdict trigger still publish from the restored trees.
 - Every step runs in a fresh container with the declared environment; there is no shared state between jobs to account for, so the key is exactly what the job declares. The key's components are enumerated in the [cache contract](cache.md#task-results); changing any of them forces a fresh run.
 - A run may ask for fresh execution of all its tasks (`fresh: true` on a manual dispatch, and every rerun — [API](api.md#routes)), which bypasses the store and seals nothing.
 - A spec whose jobs state `reuse` is stored as run spec format 14 ([compatibility](compatibility.md)), so a worker that predates it refuses the spec instead of running a job it cannot tell is reusable.
@@ -352,8 +352,9 @@ pipelines:                   # 1–16 names, [a-z0-9][a-z0-9_-]{0,63}
   in the document's order (the unnamed pipeline first, then the named ones by name), and each run is
   created with its own spec, its own jobs and its own provenance naming the delivery. A pipeline no
   trigger of which matches is not run; a delivery none of them matches settles `ignored:no_trigger`
-  as before. The whole set is created in one transaction, so a delivery produces either all of its
-  runs or none, and every run's provenance names the delivery it came from
+  as before. A pipeline that cannot run (an image without a digest, an artifact class the deployment
+  does not define) is refused alone and publishes a failed check; the others run. Their runs are
+  created in one transaction, so a crash leaves all of them or none, and every run's provenance names the delivery it came from
   ([intake](intake.md#resolution)).
 - **One schedule, one run per schedule-enabled pipeline.** An occurrence runs every pipeline that
   states `on.schedule: true` the same way ([schedules](schedules.md)).

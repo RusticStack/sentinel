@@ -719,6 +719,21 @@ fn expired_uploads_are_swept_and_cannot_be_resumed() {
 }
 
 #[test]
+fn bulk_pins_block_eviction_until_dropped() {
+    let mut fx = fixture();
+    let digest = fx.put(fx.tenant, b"bulk pinned");
+    let pins = fx.objects.pin_objects(vec![(fx.tenant, digest)]);
+    assert!(fx.objects.reader_active(fx.tenant, digest));
+    assert!(
+        fx.objects.evict_files(&[(fx.tenant, digest)]).is_empty(),
+        "a pinned object is not evicted"
+    );
+    drop(pins);
+    assert!(!fx.objects.reader_active(fx.tenant, digest));
+    assert_eq!(fx.objects.evict_files(&[(fx.tenant, digest)]).len(), 1);
+}
+
+#[test]
 fn readers_are_counted_and_released_on_drop() {
     let mut fx = fixture();
     let digest = fx.put(fx.tenant, b"reader payload");
@@ -1336,4 +1351,60 @@ fn a_manifest_file_under_another_name_is_corrupt_even_when_its_bytes_verify() {
             .manifest(&fx.conn, fx.tenant, Kind::Artifact, "beta", Some(1)),
         Err(Error::Corrupt("manifest identity"))
     ));
+}
+
+#[test]
+fn staged_manifests_of_one_name_commit_in_any_order_and_leave_no_file_behind_unused() {
+    let mut fx = fixture();
+    let a = fx.put(fx.tenant, b"first");
+    let b = fx.put(fx.tenant, b"second payload");
+    let stage = |entries: &[Entry]| {
+        fx.objects
+            .stage_manifest(fx.tenant, Kind::Artifact, "dist", entries)
+            .unwrap()
+    };
+    let slow = stage(&[entry("slow", a, 5)]);
+    let fast = stage(&[entry("fast", b, 14)]);
+    let unused = stage(&[entry("unused", a, 5)]);
+    let refused = stage(&[entry("missing", Digest::from_bytes([3; 32]), 5)]);
+    let tx = fx.conn.transaction().unwrap();
+    let first = fx.objects.commit_staged_manifest(&tx, fast).unwrap();
+    let second = fx.objects.commit_staged_manifest(&tx, slow).unwrap();
+    assert!(matches!(
+        fx.objects.commit_staged_manifest(&tx, refused),
+        Err(Error::InvalidInput("uncommitted object"))
+    ));
+    tx.commit().unwrap();
+    drop(unused);
+    assert!(second > first, "the later commit is the newer version");
+    let read = |version| {
+        fx.objects
+            .manifest(&fx.conn, fx.tenant, Kind::Artifact, "dist", version)
+            .unwrap()
+    };
+    assert_eq!(read(None).entries[0].path, "slow");
+    assert_eq!(read(Some(first)).entries[0].path, "fast");
+    let dir = fx.dir.path().join(objects::manifest_relpath(
+        fx.tenant,
+        Kind::Artifact as u8,
+        b"dist",
+        1,
+    ));
+    let files = std::fs::read_dir(dir.parent().unwrap()).unwrap().count();
+    assert_eq!(files, 2, "one file per committed version");
+}
+
+#[test]
+fn an_upload_that_is_refused_leaves_no_file() {
+    let mut fx = fixture();
+    let staged = fx.objects.stage_upload(8).unwrap();
+    let incoming = fx.dir.path().join("incoming");
+    assert_eq!(std::fs::read_dir(&incoming).unwrap().count(), 1);
+    let tx = fx.conn.transaction().unwrap();
+    assert!(matches!(
+        fx.objects.open_upload(&tx, staged, fx.tenant, None, 0, NOW),
+        Err(Error::InvalidInput("upload ttl"))
+    ));
+    tx.rollback().unwrap();
+    assert_eq!(std::fs::read_dir(&incoming).unwrap().count(), 0);
 }

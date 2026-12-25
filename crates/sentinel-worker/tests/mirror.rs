@@ -384,3 +384,38 @@ fn the_remaining_validity_caps_the_mirror_attempt_and_its_fallback() {
     drop(lock);
     ws.destroy().unwrap();
 }
+
+#[test]
+fn an_additional_checkout_falls_back_when_its_mirror_cannot_seed() {
+    let temp = tempfile::tempdir().unwrap();
+    let mirrors = Mirrors::open(&temp.path().join("mirrors")).unwrap();
+    let (listener, access) = silent_access();
+    listener.set_nonblocking(true).unwrap();
+    let source = PinnedSource::new(
+        &access.binding.remote,
+        "0123456789abcdef0123456789abcdef01234567",
+        None,
+    )
+    .unwrap();
+    let ws = Workspace::create(temp.path(), AttemptId::new()).unwrap();
+    let error = checkout::checkout_extra(
+        ws.path(),
+        Some(&mirrors),
+        &RepoId::new(),
+        &source,
+        &access,
+        None,
+        sentinel_pipeline::schema::History::Shallow,
+        false,
+        "att-extra",
+        Duration::from_secs(4),
+    )
+    .unwrap_err();
+    assert!(matches!(error, Error::Timeout(_)), "{error:?}");
+    let mut asked = 0;
+    while listener.accept().is_ok() {
+        asked += 1;
+    }
+    assert!(asked >= 2, "only the mirror's fetch reached the remote");
+    ws.destroy().unwrap();
+}

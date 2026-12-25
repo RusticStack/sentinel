@@ -28,22 +28,21 @@ pub fn create_run(
     jobs::insert_run(tx, tenant, repo, run, &spec.source.sha, now)?;
     // Only a named pipeline states one, so the insert for every other run is untouched.
     if let Some(name) = spec.pipeline.name.as_deref() {
-        tx.execute(
-            "UPDATE runs SET pipeline = ?2 WHERE id = ?1",
-            params![run.as_bytes(), name],
-        )?;
+        tx.prepare_cached("UPDATE runs SET pipeline = ?2 WHERE id = ?1")?
+            .execute(params![run.as_bytes(), name])?;
     }
     let bytes = spec.encode().map_err(Error::Spec)?;
-    tx.execute(
-        "INSERT INTO run_specs(run_id, tenant_id, digest, format, spec) VALUES (?1, ?2, ?3, ?4, ?5)",
-        params![
-            run.as_bytes(),
-            tenant.as_bytes(),
-            spec.pipeline.digest.to_le_bytes(),
-            i64::from(spec.format()),
-            bytes
-        ],
-    )?;
+    tx.prepare_cached(
+        "INSERT INTO run_specs(run_id, tenant_id, digest, format, spec)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+    )?
+    .execute(params![
+        run.as_bytes(),
+        tenant.as_bytes(),
+        spec.pipeline.digest.to_le_bytes(),
+        i64::from(spec.format()),
+        bytes
+    ])?;
     let mut ids = Vec::with_capacity(spec.pipeline.jobs.len());
     let group = create_group(tx, tenant, repo, run, spec)?;
     let mut mark_index = tx.prepare_cached(
@@ -99,11 +98,11 @@ pub fn create_run(
         if let Ok(image) = sentinel_pipeline::run::ImageRef::parse(&job.spec.image) {
             let name = dispatch::prefetch_name(&image.name).then_some(image.name.as_str());
             if image.digest.is_some() || name.is_some() {
-                tx.execute(
+                tx.prepare_cached(
                     "UPDATE jobs SET image_digest = COALESCE(?1, image_digest), image_name = ?2
                      WHERE id = ?3",
-                    params![image.digest, name, id.as_bytes()],
-                )?;
+                )?
+                .execute(params![image.digest, name, id.as_bytes()])?;
             }
         }
         // A job with an `if` starts blocked: its condition reads the run's event, recorded after this transaction.
@@ -288,6 +287,20 @@ pub fn apply_concurrency(
     Ok(())
 }
 
+/// The unfinished older runs of one concurrency group. A job that has not ended is either waiting or held by a live attempt,
+/// and both have an index of live rows only, so the cost follows the work in flight and never the repository's history.
+/// `INDEXED BY` keeps the planner off `jobs_conc`, which lists every run the group ever had.
+const SUPERSEDED_SQL: &str = "SELECT r.id FROM (
+         SELECT j.run_id FROM jobs j INDEXED BY jobs_waiting
+          WHERE j.tenant_id = ?1 AND j.state_code IN (0, 1) AND j.repo_id = ?2
+            AND j.concurrency_group = ?4
+         UNION
+         SELECT j.run_id FROM attempts a JOIN jobs j ON j.id = a.job_id
+          WHERE a.tenant_id = ?1 AND a.repo_id = ?2 AND a.released_ms IS NULL
+            AND j.concurrency_group = ?4 AND j.state_code < ?5
+     ) live JOIN runs r ON r.id = live.run_id
+     WHERE r.id <> ?3 AND r.created_ms <= (SELECT created_ms FROM runs WHERE id = ?3)";
+
 // `<=`, not `<`: runs created in the same millisecond must still supersede one another.
 fn supersede(
     tx: &Transaction<'_>,
@@ -298,12 +311,7 @@ fn supersede(
     now: UnixMillis,
 ) -> Result<usize> {
     let live: Vec<[u8; 16]> = tx
-        .prepare_cached(
-            "SELECT DISTINCT r.id FROM runs r JOIN jobs j ON j.run_id = r.id
-             WHERE r.tenant_id = ?1 AND r.repo_id = ?2 AND r.id <> ?3
-               AND r.created_ms <= (SELECT created_ms FROM runs WHERE id = ?3)
-               AND j.concurrency_group = ?4 AND j.state_code < ?5",
-        )?
+        .prepare_cached(SUPERSEDED_SQL)?
         .query_map(
             params![
                 tenant.as_bytes(),
@@ -360,10 +368,10 @@ pub fn resolve_image(
     if stored_platform.is_some() || stored_digest.as_deref().is_some_and(|d| d != digest) {
         return Err(Error::Conflict);
     }
-    tx.execute(
+    tx.prepare_cached(
         "UPDATE jobs SET image_digest = ?3, image_platform = ?4 WHERE id = ?1 AND tenant_id = ?2",
-        params![job.as_bytes(), tenant.as_bytes(), digest, platform],
-    )?;
+    )?
+    .execute(params![job.as_bytes(), tenant.as_bytes(), digest, platform])?;
     Ok(())
 }
 
@@ -464,10 +472,8 @@ pub fn rerun_job(
 /// Marks a run as asking for fresh execution of every task it carries. Idempotent, and scoped to the run:
 /// no entry another run sealed is touched, and nothing is re-sealed by the forced run itself.
 pub fn force_fresh(tx: &Transaction<'_>, tenant: TenantId, run: RunId) -> Result<()> {
-    tx.execute(
-        "UPDATE runs SET reuse_fresh = 1 WHERE id = ?1 AND tenant_id = ?2",
-        params![run.as_bytes(), tenant.as_bytes()],
-    )?;
+    tx.prepare_cached("UPDATE runs SET reuse_fresh = 1 WHERE id = ?1 AND tenant_id = ?2")?
+        .execute(params![run.as_bytes(), tenant.as_bytes()])?;
     Ok(())
 }
 
@@ -486,13 +492,15 @@ pub(crate) fn reset_terminal_job(
     {
         return Err(Error::InvalidInput("terminal job reset"));
     }
-    let changed = tx.execute(
-        "UPDATE jobs SET state_code = ?1, failure_class = NULL, lock_wait = NULL, queued_ms = ?2,
-            leased_ms = NULL, preparing_ms = NULL, running_ms = NULL, finalizing_ms = NULL,
-            terminal_ms = NULL, cancel_requested = ?3
-         WHERE id = ?4 AND tenant_id = ?5 AND state_code = ?6 AND fence = ?7
-           AND cancel_requested = ?8",
-        params![
+    let changed = tx
+        .prepare_cached(
+            "UPDATE jobs SET state_code = ?1, failure_class = NULL, lock_wait = NULL,
+                 outputs = NULL, queued_ms = ?2, leased_ms = NULL, preparing_ms = NULL,
+                 running_ms = NULL, finalizing_ms = NULL, terminal_ms = NULL, cancel_requested = ?3
+             WHERE id = ?4 AND tenant_id = ?5 AND state_code = ?6 AND fence = ?7
+               AND cancel_requested = ?8",
+        )?
+        .execute(params![
             encode_state(next),
             (next == JobState::Queued).then_some(now.0),
             !clear_cancel && observed.cancel_requested,
@@ -501,8 +509,7 @@ pub(crate) fn reset_terminal_job(
             encode_state(observed.state),
             observed.fence.0 as i64,
             observed.cancel_requested,
-        ],
-    )?;
+        ])?;
     if changed != 1 {
         return Err(Error::Conflict);
     }
@@ -601,6 +608,27 @@ mod tests {
         .unwrap();
         tx.commit().unwrap();
         (conn, tenant, job)
+    }
+
+    #[test]
+    fn superseding_reads_live_work_and_never_the_history_of_the_repository() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        crate::migrate(&mut conn).unwrap();
+        let mut stmt = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {SUPERSEDED_SQL}"))
+            .unwrap();
+        let unbound = vec![rusqlite::types::Value::Null; stmt.parameter_count()];
+        let plan: Vec<String> = stmt
+            .query_map(rusqlite::params_from_iter(unbound), |r| r.get(3))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        for index in ["jobs_waiting", "attempts_held_by_repo"] {
+            assert!(plan.iter().any(|p| p.contains(index)), "{plan:?}");
+        }
+        for history in ["runs_by_repo", "jobs_conc", "SCAN r", "SCAN j", "SCAN a"] {
+            assert!(plan.iter().all(|p| !p.contains(history)), "{plan:?}");
+        }
     }
 
     #[test]

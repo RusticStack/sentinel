@@ -3,6 +3,7 @@ pub(crate) mod code;
 pub(crate) mod device;
 pub(crate) mod html;
 pub(crate) mod limit;
+mod proof;
 pub(crate) mod service;
 
 use std::{collections::HashMap, sync::Mutex, time::Instant};

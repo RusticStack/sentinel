@@ -272,12 +272,15 @@ mod tests {
                 generation: None,
                 outcome: if hit {
                     Outcome::Hit(Box::new(Hit {
-                        manifest: Manifest::writing(scope, "k", compat),
+                        manifest: Manifest::writing(scope, "k", compat, [0; 32]),
                         bytes: 0,
                     }))
                 } else {
                     Outcome::Miss(Miss::Absent)
                 },
+                refused: false,
+                basis: Default::default(),
+                at: None,
                 targets: Vec::new(),
                 lease: None,
                 stats: Stats::default(),

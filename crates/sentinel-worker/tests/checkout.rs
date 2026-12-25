@@ -160,6 +160,19 @@ fn private_https_checkout_checks_ca_rotated_credentials_and_cleanup() {
             .is_ok()
     );
     ws.destroy().unwrap();
+
+    // The run recorded a revision its remote no longer has: the checkout says so rather than resolve the branch
+    // again.
+    let ws = Workspace::create(temp.path(), AttemptId::new()).unwrap();
+    let vanished = "0123456789abcdef0123456789abcdef01234567";
+    let error = extra(ws.path(), &access, vanished, true);
+    assert!(
+        matches!(&error, Error::Preparation(what) if what.contains(vanished) && what.contains("no longer fetchable")),
+        "{error:?}"
+    );
+    assert_eq!(git(ws.path(), &["ls-files"]), "", "nothing was substituted");
+    ws.destroy().unwrap();
+
     access.binding.trust.clear();
     let ws = Workspace::create(temp.path(), AttemptId::new()).unwrap();
     assert!(
@@ -246,6 +259,7 @@ fn unknown_revisions_and_hung_fetches_are_preparation_failures() {
 }
 
 #[test]
+#[ignore = "needs root and sshd"]
 fn ssh_deploy_keys_use_pinned_host_trust_and_leave_no_private_files() {
     let sshd = std::env::var("SENTINEL_TEST_SSHD").unwrap_or_else(|_| {
         let local = concat!(
@@ -258,10 +272,14 @@ fn ssh_deploy_keys_use_pinned_host_trust_and_leave_no_private_files() {
             "/usr/sbin/sshd".to_owned()
         }
     });
-    if !Path::new(&sshd).exists() {
-        eprintln!("SSH checkout verification requires sshd; set SENTINEL_TEST_SSHD");
-        return;
-    }
+    assert!(
+        Path::new(&sshd).exists(),
+        "SSH checkout verification requires sshd; set SENTINEL_TEST_SSHD"
+    );
+    // sshd refuses to run as a non-root user; the controller host is expected
+    // to run the worker as a dedicated account in production.
+    // SAFETY: `geteuid` takes no arguments, has no preconditions and cannot fail.
+    assert_eq!(unsafe { libc::geteuid() }, 0, "the sshd fixture needs root");
     // The served path must be a real, visible directory: the source policy rejects hidden path segments, and temp dirs start with a dot.
     let root = std::path::PathBuf::from(format!("/tmp/sentinel-ssh-{}", std::process::id()));
     let _ = fs::remove_dir_all(&root);
@@ -294,19 +312,9 @@ fn ssh_deploy_keys_use_pinned_host_trust_and_leave_no_private_files() {
     };
     keygen(&host_key);
     keygen(&deploy_key);
-    // sshd refuses to run as a non-root user; the controller host is expected
-    // to run the worker as a dedicated account in production.
-    // SAFETY: `geteuid` takes no arguments, has no preconditions and cannot fail.
-    if unsafe { libc::geteuid() } != 0 {
-        eprintln!("SSH checkout verification requires root to run the sshd fixture");
-        let _ = fs::remove_dir_all(&root);
-        return;
-    }
     let privsep = std::path::Path::new("/run/sshd");
-    if !privsep.exists() && fs::create_dir(privsep).is_err() {
-        eprintln!("SSH checkout verification requires /run/sshd; skipping");
-        let _ = fs::remove_dir_all(&root);
-        return;
+    if !privsep.exists() {
+        fs::create_dir(privsep).unwrap();
     }
     fs::write(
         &forced,
@@ -705,8 +713,25 @@ fn an_additional_checkout_lands_where_it_declared_and_never_leaves_the_workspace
     ws.destroy().unwrap();
 }
 
-/// A public HTTPS access to a listener that answers every request `404`, so Git fails on a real answer
-/// from the remote instead of hanging.
+fn extra(workspace: &Path, access: &Access, revision: &str, recorded: bool) -> Error {
+    let source =
+        PinnedSource::new(&access.binding.remote, revision, Some("refs/heads/main")).unwrap();
+    checkout::checkout_extra(
+        workspace,
+        None,
+        &RepoId::new(),
+        &source,
+        access,
+        None,
+        sentinel_pipeline::schema::History::Shallow,
+        recorded,
+        "att-extra",
+        Duration::from_secs(20),
+    )
+    .unwrap_err()
+}
+
+/// A public HTTPS access to a listener that speaks no TLS, so Git fails to connect instead of hanging.
 fn refusing_access() -> Access {
     use std::io::{Read, Write};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -736,57 +761,18 @@ fn refusing_access() -> Access {
 }
 
 #[test]
-fn a_recorded_revision_that_cannot_be_fetched_is_reported_and_nothing_is_substituted() {
-    use sentinel_pipeline::schema::History;
+fn an_unreachable_remote_is_not_reported_as_a_vanished_revision() {
     let temp = tempfile::tempdir().unwrap();
     let access = refusing_access();
     let ws = Workspace::create(temp.path(), AttemptId::new()).unwrap();
-    // The run recorded this revision, and the remote no longer serves it: the checkout must say so rather
-    // than resolve the branch again, and it must not fall back to the access's allowed ref.
-    let recorded = "0123456789abcdef0123456789abcdef01234567";
-    let source =
-        PinnedSource::new(&access.binding.remote, recorded, Some("refs/heads/main")).unwrap();
-    let error = checkout::checkout_extra(
-        ws.path(),
-        None,
-        &RepoId::new(),
-        &source,
-        &access,
-        None,
-        History::Shallow,
-        true,
-        "att-recorded",
-        Duration::from_secs(2),
-    )
-    .unwrap_err();
-    assert!(
-        matches!(&error, Error::Preparation(what) if what.contains(recorded) && what.contains("no longer fetchable")),
-        "{error:?}"
-    );
-    assert!(
-        !ws.path().join("file.txt").exists(),
-        "nothing was substituted"
-    );
-    assert_eq!(git(ws.path(), &["ls-files"]), "", "no worktree was written");
-    // The same failure without a recorded revision keeps Git's own bounded excerpt.
-    let source =
-        PinnedSource::new(&access.binding.remote, recorded, Some("refs/heads/main")).unwrap();
-    let error = checkout::checkout_extra(
-        ws.path(),
-        None,
-        &RepoId::new(),
-        &source,
-        &access,
-        None,
-        History::Shallow,
-        false,
-        "att-fresh",
-        Duration::from_secs(20),
-    )
-    .unwrap_err();
-    assert!(
-        matches!(&error, Error::Preparation(what) if what.starts_with("git fetch")),
-        "{error:?}"
-    );
+    let revision = "0123456789abcdef0123456789abcdef01234567";
+    for recorded in [true, false] {
+        let error = extra(ws.path(), &access, revision, recorded);
+        assert!(
+            matches!(&error, Error::Preparation(what) if what.starts_with("git fetch")),
+            "{error:?}"
+        );
+        assert_eq!(git(ws.path(), &["ls-files"]), "", "nothing was substituted");
+    }
     ws.destroy().unwrap();
 }

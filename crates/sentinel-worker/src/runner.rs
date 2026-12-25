@@ -18,8 +18,9 @@
 //! - **Nothing writable survives.** Everything a job can write is the container's own layer (gone
 //!   with the container, which is created `--rm`), a tmpfs, or the scratch directory this module
 //!   makes under the worker's data root; [`Plan::destroy`] removes the container and that
-//!   directory. A worker that died leaves a named container whose keepalive ends it, plus one
-//!   directory under the worker's data root for the sweep to find.
+//!   directory. A worker that died leaves a named container and one directory under the worker's
+//!   data root: the next start removes both before it takes work, and a teardown that failed is
+//!   retried while the worker runs.
 //! - **No route to the host.** A granted egress is the operator's (`job_network = "egress"`), and
 //!   even then the container's namespace gets nftables refusals installed before the runner starts
 //!   (`rules_for`): the host's own addresses, loopback off `lo`, link-local and cloud metadata
@@ -49,6 +50,11 @@ use crate::{
     podman::{self, LABEL_WORKER, Limits, Network},
     process, workspace,
 };
+
+const NAME_PREFIX: &str = "sentinel-runner-";
+
+/// Every lease's directory on this host, by the lease's hex.
+const RUNNERS_DIR: &str = "runners";
 
 /// The label every runner container carries, beside [`LABEL_WORKER`].
 pub const LABEL_RUNNER: &str = "io.sentinel.runner";
@@ -104,13 +110,9 @@ pub const MAX_LIFETIME_SECS: u64 = 6 * 60 * 60;
 
 /// How long the container has to be created and started.
 pub const CREATE_TIMEOUT: Duration = Duration::from_secs(60);
-const STOP_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The largest configuration a runner is started with, the same bound the link's frame carries.
 pub const MAX_CONFIG_BYTES: usize = sentinel_link::session::MAX_RUNNER_CONFIG_BYTES;
-
-const KEEPALIVE: &str =
-    "trap 'exit 0' TERM INT; n=$1; while [ \"$n\" -gt 0 ]; do sleep 1; n=$((n-1)); done";
 
 /// The runner image, pinned by digest: what a worker states it starts runners from, and nothing a
 /// repository can influence. A tag alone is refused, because the same tag is a different image
@@ -377,7 +379,7 @@ impl Plan {
         }
         text(&mut args, "--".to_owned());
         text(&mut args, image.as_str().to_owned());
-        for arg in ["-c", KEEPALIVE, "sentinel-runner-keepalive"] {
+        for arg in ["-c", crate::podman::KEEPALIVE, "sentinel-runner-keepalive"] {
             text(&mut args, arg.to_owned());
         }
         text(&mut args, lifetime_secs.to_string());
@@ -526,16 +528,7 @@ impl Plan {
     }
 
     fn remove(&self) -> Result<()> {
-        let store = podman::Store::Shared;
-        // `--rm` removes the container when its keepalive ends, so "no such container" is the
-        // expected answer for a runner that finished, and a real failure is what is left.
-        if podman::remove_named(&self.name, &store).is_ok() || absent(&self.name, &store) {
-            return Ok(());
-        }
-        Err(Error::Runtime(format!(
-            "the runner container {} could not be removed",
-            self.name
-        )))
+        podman::remove_named(&self.name, &podman::Store::Shared)
     }
 
     /// Puts the refusals into the container's namespace before anything in it can reach out.
@@ -593,15 +586,6 @@ impl Exit {
     }
 }
 
-/// Whether the runtime reports that no container of this name exists (`podman container exists`
-/// exits 1); any other answer counts as still there, so a real failure is never hidden.
-fn absent(name: &str, store: &podman::Store) -> bool {
-    let mut cmd = podman::podman_in(store);
-    cmd.args(["container", "exists", "--", name]);
-    process::run(cmd, deadline(STOP_TIMEOUT), "runner exists")
-        .is_ok_and(|output| output.code == Some(1))
-}
-
 fn deadline(after: Duration) -> Instant {
     Instant::now() + after
 }
@@ -609,11 +593,29 @@ fn deadline(after: Duration) -> Instant {
 /// The container a lease's runner runs in: named for the lease, so a worker that died leaves
 /// something a sweep can find and a second start cannot quietly take the same name.
 fn container_name(lease: RunnerLeaseId) -> String {
-    format!("sentinel-runner-{}", hex16(lease))
+    format!("{NAME_PREFIX}{}", hex16(lease))
 }
 
-fn dir_of(root: &Path, lease: RunnerLeaseId) -> PathBuf {
-    root.join("runners").join(hex16(lease))
+pub(crate) fn dir_of(root: &Path, lease: RunnerLeaseId) -> PathBuf {
+    root.join(RUNNERS_DIR).join(hex16(lease))
+}
+
+/// Removes the directories under `root` of leases `active` does not name (by the lease's hex): what a worker
+/// that died or a teardown that failed left. Best effort: what stays is found again by the next pass.
+pub(crate) fn reap_dirs(root: &Path, active: impl Fn(&str) -> bool) {
+    let Ok(entries) = fs::read_dir(root.join(RUNNERS_DIR)) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if !entry.file_name().to_str().is_some_and(&active) {
+            let _ = workspace::remove_tree(&entry.path());
+        }
+    }
+}
+
+/// The lease, in hex, of a container [`container_name`] named.
+pub(crate) fn lease_of(container: &str) -> Option<&str> {
+    container.strip_prefix(NAME_PREFIX)
 }
 
 fn work_dir(dir: &Path) -> PathBuf {

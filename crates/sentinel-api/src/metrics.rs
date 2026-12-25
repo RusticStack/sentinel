@@ -237,14 +237,8 @@ pub(crate) fn render(state: &State) -> String {
         let count =
             |sql: &str| -> sentinel_store::Result<i64> { Ok(c.query_row(sql, [], |r| r.get(0))?) };
         Ok((
-            count("SELECT COUNT(*) FROM jobs WHERE state_code = 1")?,
-            count("SELECT COUNT(*) FROM jobs WHERE state_code = 0")?,
+            sentinel_store::status::waiting(c)?,
             count("SELECT COUNT(*) FROM attempts WHERE released_ms IS NULL")?,
-            c.query_row(
-                "SELECT MIN(queued_ms) FROM jobs WHERE state_code = 1",
-                [],
-                |r| r.get::<_, Option<i64>>(0),
-            )?,
             count("SELECT COUNT(*) FROM workers WHERE revoked_ms IS NULL")?,
             count(
                 "SELECT COUNT(*) FROM workers WHERE revoked_ms IS NULL AND drain_ms IS NOT NULL",
@@ -257,21 +251,25 @@ pub(crate) fn render(state: &State) -> String {
             )?,
         ))
     });
-    if let Ok((queued, blocked, held, oldest, enrolled, draining, no_disk)) = queue {
+    if let Ok((waiting, held, enrolled, draining, no_disk)) = queue {
         out.family(
             "sentinel_jobs_waiting",
             "gauge",
             "Jobs not yet running: queued (ready) or blocked on dependencies.",
         );
-        out.value("sentinel_jobs_waiting", "state=\"queued\"", queued);
-        out.value("sentinel_jobs_waiting", "state=\"blocked\"", blocked);
+        out.value("sentinel_jobs_waiting", "state=\"queued\"", waiting.queued);
+        out.value(
+            "sentinel_jobs_waiting",
+            "state=\"blocked\"",
+            waiting.blocked,
+        );
         out.one(
             "sentinel_attempts_held",
             "gauge",
             "Attempts a worker holds (offered through finalizing).",
             held,
         );
-        if let Some(oldest) = oldest {
+        if let Some(oldest) = waiting.oldest_queued_ms {
             // `queued_ms` is a deadline-clock stamp: age it on that clock.
             let age = (sentinel_core::UnixMillis::steady().0 - oldest).max(0) as f64 / 1e3;
             out.one(

@@ -142,4 +142,13 @@ mod tests {
         let deep = "<a>".repeat(20) + &"</a>".repeat(20);
         assert!(field(deep.as_bytes(), "a").is_err());
     }
+
+    #[test]
+    fn delete_error_records_read_like_s3_writes_them() {
+        let xml = br#"<?xml version="1.0"?><DeleteResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Deleted><Key>objects/000</Key></Deleted><Error><Key>objects/001</Key><Code>AccessDenied</Code></Error><Deleted><Key>objects/002</Key></Deleted></DeleteResult>"#;
+        let errors = records(xml, "Error").unwrap();
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert_eq!(get(&errors[0], "Key"), Some("objects/001"));
+        assert_eq!(get(&errors[0], "Code"), Some("AccessDenied"));
+    }
 }

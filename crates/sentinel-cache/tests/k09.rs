@@ -62,7 +62,7 @@ fn decl(paths: &[&str]) -> Cache {
 
 fn target(dir: PathBuf) -> Target {
     Target {
-        declared: dir.to_string_lossy().into_owned(),
+        declared: "view".to_owned(),
         root: dir.parent().unwrap().to_path_buf(),
         dir,
         container: "/workspace/view".to_owned(),
@@ -78,6 +78,9 @@ fn attached(scope: Scope, d: &Cache, targets: Vec<Target>) -> Attached {
         key: KEY.to_owned(),
         generation: None,
         outcome: Outcome::Miss(Miss::Absent),
+        refused: false,
+        basis: Default::default(),
+        at: None,
         targets,
         lease: None,
         stats: Stats::default(),
@@ -90,6 +93,8 @@ fn env<'a>(root: &'a Path, ws: &'a Path) -> Context<'a> {
         workspace: ws,
         workspace_mount: "/workspace",
         backend: clone::detect(root),
+        checkout_began: std::time::SystemTime::now(),
+        compiled: &[],
     }
 }
 
@@ -969,14 +974,15 @@ fn a_live_writer_keeps_its_entry_through_eviction_and_a_busy_loser_leaves_it_alo
 
 #[cfg(target_os = "linux")]
 #[test]
+#[ignore = "needs mount(2): SENTINEL_MOUNT_TESTS=1 as a mount-capable account"]
 fn a_full_filesystem_fails_the_publish_cleanly() {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
 
-    if std::env::var_os("SENTINEL_MOUNT_TESTS").is_none() {
-        eprintln!("skipped: set SENTINEL_MOUNT_TESTS=1 as a mount-capable account to run");
-        return;
-    }
+    assert!(
+        std::env::var_os("SENTINEL_MOUNT_TESTS").is_some(),
+        "set SENTINEL_MOUNT_TESTS=1 as a mount-capable account"
+    );
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("cache");
     fs::create_dir(&root).unwrap();
@@ -992,14 +998,12 @@ fn a_full_filesystem_fails_the_publish_cleanly() {
             c"size=8m".as_ptr() as *const _,
         )
     };
-    if rc != 0 {
-        let err = std::io::Error::last_os_error();
-        if err.raw_os_error() == Some(libc::EPERM) {
-            eprintln!("skipped: mount(2) not permitted in this environment");
-            return;
-        }
-        panic!("tmpfs mount failed: {err}");
-    }
+    assert_eq!(
+        rc,
+        0,
+        "tmpfs mount failed: {}",
+        std::io::Error::last_os_error()
+    );
     struct Guard(PathBuf);
     impl Drop for Guard {
         fn drop(&mut self) {

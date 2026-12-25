@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Needs rootless Podman, or the worker's executor never starts (see executor_ready in the output).
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/lock.sh"
+bench_shared_lock "$@"
 . "$(dirname "${BASH_SOURCE[0]}")/stamp.sh"
 stamp_init
 BIN=${BIN:-$HOME/r06/sentinel}

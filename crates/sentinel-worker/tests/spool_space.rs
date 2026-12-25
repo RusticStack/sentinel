@@ -68,9 +68,11 @@ impl SessionHandler for Logs {
     }
     fn log(&self, _: WorkerId, attempt: AttemptId, frame: Frame) -> LogVerdict {
         match self.store.append(self.run, self.job, attempt, &frame) {
-            Ok(Appended::Stored { through } | Appended::Duplicate { through }) => {
-                LogVerdict::Acked(through)
-            }
+            Ok(
+                Appended::Stored { through }
+                | Appended::Duplicate { through }
+                | Appended::Dropped { through },
+            ) => LogVerdict::Acked(through),
             Err(_) => LogVerdict::Refused,
         }
     }

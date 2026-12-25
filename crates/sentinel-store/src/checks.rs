@@ -374,7 +374,10 @@ struct Draft<'a> {
     summary: String,
 }
 
-/// A generation after a delivered completed one drops the stale run handle: GitHub keeps a completed run completed.
+/// GitHub keeps a completed run completed, so a run that may have been sent as completed is never named again: the
+/// generation after it drops the handle and the create mark, and the publisher creates a new run. `create_seq` equal to
+/// `seq` is that evidence before the answer is recorded ([`completion_started`], [`create_started`]). A completion that
+/// never left keeps its live run.
 fn upsert(tx: &Transaction<'_>, draft: Draft<'_>, now: UnixMillis) -> Result<()> {
     let id = CheckId::new();
     tx.prepare_cached(
@@ -385,16 +388,13 @@ fn upsert(tx: &Transaction<'_>, draft: Draft<'_>, now: UnixMillis) -> Result<()>
             status = excluded.status, conclusion = excluded.conclusion,
             title = excluded.title, summary = excluded.summary,
             check_run_id = CASE WHEN check_publications.status = 'completed'
-                AND check_publications.state = 1
-                AND check_publications.published_seq = check_publications.seq
+                AND check_publications.seq IN (check_publications.published_seq, check_publications.create_seq)
                 THEN NULL ELSE check_publications.check_run_id END,
             create_started_ms = CASE WHEN check_publications.status = 'completed'
-                AND check_publications.state = 1
-                AND check_publications.published_seq = check_publications.seq
+                AND check_publications.seq IN (check_publications.published_seq, check_publications.create_seq)
                 THEN NULL ELSE check_publications.create_started_ms END,
             create_seq = CASE WHEN check_publications.status = 'completed'
-                AND check_publications.state = 1
-                AND check_publications.published_seq = check_publications.seq
+                AND check_publications.seq IN (check_publications.published_seq, check_publications.create_seq)
                 THEN NULL ELSE check_publications.create_seq END,
             seq = check_publications.seq + 1, state = 0, reason = NULL, attempts = 0,
             next_attempt_ms = NULL, settled_ms = NULL, updated_ms = excluded.updated_ms
@@ -600,10 +600,17 @@ pub fn record_job(
     Ok(())
 }
 
+/// The bound the table puts on a summary, in characters.
+const MAX_SUMMARY_CHARS: usize = 1024;
+
+/// The check a delivery owes when it, or a pipeline it matched, did not run. `name` is the aggregate
+/// check of that pipeline; without one the outcome is the whole delivery's.
 pub fn record_delivery(
     tx: &Transaction<'_>,
     delivery: DeliveryId,
+    name: Option<&str>,
     reason: &str,
+    detail: Option<&str>,
     now: UnixMillis,
 ) -> Result<()> {
     type Row = (
@@ -677,16 +684,28 @@ pub fn record_delivery(
         ),
         "pipeline_invalid" => ("Not run", "the pipeline did not compile"),
         "image_unpinned" => ("Not run", "a job image is not pinned by digest"),
+        "artifact_class_unknown" => (
+            "Not run",
+            "an artifact names a retention class this deployment does not define",
+        ),
+        "pipeline_too_large" => ("Not run", "the pipeline file is over the size limit"),
         "source_unavailable" => ("Not run", "no usable source credential exists"),
         "no_forge_association" => ("Not run", "the pull request has no forge association"),
         "pr_metadata" => ("Not run", "the pull request metadata is incomplete"),
         "resolution_attempts" => ("Not run", "source resolution failed repeatedly"),
         _ => ("Not run", "the event did not produce a run"),
     };
-    let summary = match ref_name.as_deref() {
+    let mut summary = match ref_name.as_deref() {
         Some(reference) => format!("{why} ({reason}): {reference}"),
         None => format!("{why} ({reason})"),
     };
+    if let Some(detail) = detail {
+        summary.push_str("\n\n");
+        summary.extend(detail.chars().filter(|c| *c == '\n' || !c.is_control()));
+    }
+    if let Some((end, _)) = summary.char_indices().nth(MAX_SUMMARY_CHARS) {
+        summary.truncate(end);
+    }
     upsert(
         tx,
         Draft {
@@ -695,7 +714,7 @@ pub fn record_delivery(
             run: None,
             delivery: Some(delivery),
             scope: AGGREGATE_SCOPE,
-            name: AGGREGATE_NAME,
+            name: name.unwrap_or(AGGREGATE_NAME),
             head_sha: &new_sha,
             external: format!("{EXTERNAL_PREFIX}dlv:{delivery}"),
             status: Status::Completed,
@@ -883,11 +902,35 @@ fn decode(row: Fields) -> Result<Publication> {
 
 /// Durably marked before a create request, so a retry adopts by external_id instead of creating a second run.
 pub fn create_started(tx: &Transaction<'_>, id: CheckId, seq: i64, now: UnixMillis) -> Result<()> {
-    let changed = tx.execute(
-        "UPDATE check_publications SET create_started_ms = ?3, create_seq = ?2, updated_ms = ?3
-         WHERE id = ?1 AND seq = ?2",
-        params![id.as_bytes(), seq, now.0],
-    )?;
+    started(tx, id, seq, None, now)
+}
+
+/// Durably marked before a completed payload is sent to an existing run, which takes this generation's identity with it.
+/// The handle is recorded too: a run found by its old identity could not be found by it again.
+pub fn completion_started(
+    tx: &Transaction<'_>,
+    id: CheckId,
+    seq: i64,
+    check_run_id: i64,
+    now: UnixMillis,
+) -> Result<()> {
+    started(tx, id, seq, Some(check_run_id), now)
+}
+
+fn started(
+    tx: &Transaction<'_>,
+    id: CheckId,
+    seq: i64,
+    check_run_id: Option<i64>,
+    now: UnixMillis,
+) -> Result<()> {
+    let changed = tx
+        .prepare_cached(
+            "UPDATE check_publications SET create_started_ms = ?3, create_seq = ?2,
+                check_run_id = COALESCE(?4, check_run_id), updated_ms = ?3
+             WHERE id = ?1 AND seq = ?2",
+        )?
+        .execute(params![id.as_bytes(), seq, now.0, check_run_id])?;
     if changed != 1 {
         return Err(Error::Conflict);
     }
@@ -901,19 +944,31 @@ pub fn published(
     check_run_id: i64,
     check_suite_id: Option<i64>,
     now: UnixMillis,
+    sent_status: Status,
 ) -> Result<bool> {
-    tx.execute(
-        "UPDATE check_publications SET check_run_id = ?2,
-            check_suite_id = COALESCE(?4, check_suite_id), updated_ms = ?3 WHERE id = ?1",
-        params![id.as_bytes(), check_run_id, now.0, check_suite_id],
-    )?;
-    let changed = tx.execute(
-        "UPDATE check_publications SET published_seq = ?2, state = 1, reason = NULL,
-            next_attempt_ms = NULL, settled_ms = ?3, updated_ms = ?3
-         WHERE id = ?1 AND seq = ?2",
-        params![id.as_bytes(), seq, now.0],
-    )?;
-    Ok(changed == 1)
+    let current =
+        tx.prepare_cached(
+            "UPDATE check_publications SET check_run_id = ?3,
+                check_suite_id = COALESCE(?4, check_suite_id), published_seq = ?2, state = 1,
+                reason = NULL, next_attempt_ms = NULL, settled_ms = ?5, updated_ms = ?5
+             WHERE id = ?1 AND seq = ?2",
+        )?
+        .execute(params![
+            id.as_bytes(),
+            seq,
+            check_run_id,
+            check_suite_id,
+            now.0
+        ])? == 1;
+    // A run sent before completion is still live, so the newer generation updates it. A completed one is not.
+    if !current && sent_status != Status::Completed {
+        tx.prepare_cached(
+            "UPDATE check_publications SET check_run_id = ?2,
+                check_suite_id = COALESCE(?3, check_suite_id), updated_ms = ?4 WHERE id = ?1",
+        )?
+        .execute(params![id.as_bytes(), check_run_id, check_suite_id, now.0])?;
+    }
+    Ok(current)
 }
 
 pub fn retry(
@@ -995,18 +1050,24 @@ pub fn defer_raw(
     Ok(changed == 1)
 }
 
-/// Gives rows of recent runs that exhausted their attempts another budget. The window is measured from
+/// Reasons a completed check is refused for that can pass without a new event: an outage longer than the attempt budget,
+/// or a permission the App lacked.
+const REARMED_REASONS: &str = "('attempts', 'forbidden', 'lookup: forbidden')";
+
+/// Gives rows of recent runs that were refused for a passing reason another budget. The window is measured from
 /// `created_ms`, which is written once on insert: `settled_ms` moves whenever a row is refused again, so a
 /// window on it would restart on every exhaustion and a check that never publishes would be re-armed for ever.
 pub fn rearm_exhausted(tx: &Transaction<'_>, now: UnixMillis, limit: u32) -> Result<usize> {
     Ok(tx.execute(
-        "UPDATE check_publications SET state = 0, reason = NULL, attempts = 0,
-            next_attempt_ms = NULL, settled_ms = NULL, updated_ms = ?1
-         WHERE id IN (
-            SELECT id FROM check_publications
-            WHERE state = 2 AND reason = 'attempts' AND status = 'completed'
-              AND created_ms >= ?2
-            ORDER BY created_ms DESC LIMIT ?3)",
+        &format!(
+            "UPDATE check_publications SET state = 0, reason = NULL, attempts = 0,
+                next_attempt_ms = NULL, settled_ms = NULL, updated_ms = ?1
+             WHERE id IN (
+                SELECT id FROM check_publications
+                WHERE state = 2 AND reason IN {REARMED_REASONS} AND status = 'completed'
+                  AND created_ms >= ?2
+                ORDER BY created_ms DESC LIMIT ?3)"
+        ),
         params![now.0, now.0.saturating_sub(REARM_WINDOW_MS), limit],
     )?)
 }

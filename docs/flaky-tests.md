@@ -7,11 +7,15 @@ same stored rows always give the same answer.
 
 ## What makes a test flaky
 
-A test is flaky when it **failed on one attempt and passed on a later attempt of the same
-commit**. That is the whole rule. Two consequences decide most of what an operator sees:
+A test is flaky when it **failed on one attempt of a job and passed on a later attempt of the same
+job at the same commit**. That is the whole rule. A job is the same one when its name and its
+pipeline are, whether it was run again inside its run or in another run of the commit; "later" is
+when the attempt finished. Three consequences decide most of what an operator sees:
 
 - A failure and a pass on **different** commits prove nothing: the commits differ, so the change
   between them may be the cause, and neither attempt contradicts the other.
+- A failure on one **matrix leg** and a pass on another prove nothing either: each leg is a job of
+  its own.
 - A test that **failed on every attempt** of the window is broken, not flaky. It is counted for the
   window and never listed, because a rerun never proved anything about it.
 

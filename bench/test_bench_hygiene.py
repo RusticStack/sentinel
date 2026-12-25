@@ -49,20 +49,14 @@ LEGACY_UNSTAMPED = {
     "f05-noop-baseline.jsonl": "taken before the stamp (host label present)",
     "f05-noop-vps.jsonl": "taken before the stamp (host label present)",
     "f06-legacy-go-ci-runs.jsonl": "legacy Go CI runs; no Sentinel build is measured",
-    "f07-storage.jsonl": "taken before the stamp",
-    "k02-cache-clone.jsonl": "taken before the stamp",
-    "k07-recipes.jsonl": "taken before the stamp",
     "k07-recipes-microvm.jsonl": "recorded by the microVM recipe test: no commit, no host block",
     "k09-before-after.jsonl": "taken before the stamp",
     "m01-detection.jsonl": "detection notes with a short `commit` and a `host` label, no build or host block",
     "m02-boot.jsonl": "taken before the stamp (host label present)",
-    "q09-fleet-load.jsonl": "taken before the stamp; a `code` field names the build in prose",
-    "r04-backup-drill.jsonl": "taken before the stamp",
     "r06-idle.jsonl": "taken before the stamp",
     "u08-web-baseline.jsonl": "web-bench.mjs record: a short `code` hash and a `host_label`, no build or host block",
     "u09-web-spikes.jsonl": "validator size spike: a short `code` hash and a `host_label`, no build or host block",
     "u14-web-start.jsonl": "web-bench.mjs record: a short `code` hash and a `host_label`, no build or host block",
-    "u01-log-view.jsonl": "taken before the stamp",
     "v01-release-profile.jsonl": "measure-profile.sh record: a `source` block with git_commit, no build or host block",
 }
 
@@ -91,6 +85,8 @@ STAMPED_WRITERS = {
     "q13-fleet.py": "benchstamp.stamp(",
     "r06-idle.sh": "stamp.sh",
     "s3-hash.sh": "micro-run.sh",
+    "../web/bench/log-view.mjs": "benchstamp.py --source",
+    "fleet-ordering-comparison.py": "benchstamp.stamp",
 }
 
 HOST_LABEL, IPV4 = benchstamp.HOST_LABEL, benchstamp.IPV4  # one definition, shared with the writers
@@ -185,11 +181,38 @@ class LockHandling(unittest.TestCase):
             self.assertIn("/var/tmp/sentinel-verify.lock", text, name)
 
     def test_the_known_lock_users_still_take_it(self):
-        for name in ("b05-cache.sh", "b05-workloads.sh"):
+        for name in (
+            "b05-cache.sh",
+            "b05-workloads.sh",
+            "p14-pilot.sh",
+            "b02-sentinel.sh",
+            "c02-engines.sh",
+            "k07-recipes.sh",
+            "k09-before-after.sh",
+            "r06-idle.sh",
+            "f07-storage.sh",
+            "k02-cache-clone.sh",
+            "lock.sh",
+        ):
             with open(os.path.join(HERE, name), encoding="utf-8") as f:
-                self.assertRegex(f.read(), r"flock -x -o ", name)
+                text = f.read()
+            if name in {"b05-cache.sh", "b05-workloads.sh", "lock.sh"}:
+                self.assertRegex(text, r"flock -x -o ", name)
+            else:
+                self.assertIn("bench_shared_lock", text, name)
+        with open(os.path.join(HERE, "b03-latency.py"), encoding="utf-8") as f:
+            self.assertIn("/var/tmp/sentinel-verify.lock", f.read())
         with open(os.path.join(REPO, "scripts", "qualify", "qualify.sh"), encoding="utf-8") as f:
             self.assertRegex(f.read(), r"flock -x -o ", "qualify.sh")
+
+    @unittest.skipUnless(shutil.which("flock"), "needs flock")
+    def test_a_script_that_only_explains_itself_does_not_wait_for_the_lock(self):
+        with tempfile.TemporaryDirectory() as d:
+            lock = os.path.join(d, "lock")
+            for name in ("b03-latency.py", "fleet-ordering-comparison.py"):
+                shown = subprocess.run(["flock", "-x", "-o", lock, sys.executable, os.path.join(HERE, name), "--help"],
+                                       env={**os.environ, "SENTINEL_VERIFY_LOCK": lock}, capture_output=True, text=True, timeout=30)
+                self.assertEqual(shown.returncode, 0, shown.stderr)
 
     @unittest.skipUnless(shutil.which("flock") and shutil.which("sh"), "needs flock")
     def test_a_process_a_locked_command_leaves_behind_does_not_keep_the_lock(self):
@@ -266,9 +289,19 @@ class RecordStamps(unittest.TestCase):
             self.assertIn(marker, code, name)
 
 
+def setUpModule():
+    # The helpers below start real harnesses. The host's own lock may be held by whatever started these tests,
+    # and a harness waiting for it would never end.
+    global LOCK
+    scratch = tempfile.mkdtemp(prefix="bench-hygiene-")
+    unittest.addModuleCleanup(shutil.rmtree, scratch, ignore_errors=True)
+    LOCK = os.path.join(scratch, "verify.lock")
+
+
 def run_bash(script, *args, **env):
     """Runs `script` with SENTINEL_SRC, SENTINEL_BIN, SENTINEL_BENCH_HOST_LABEL and SHUF_SEED removed from the environment unless given."""
     base = {k: v for k, v in os.environ.items() if k not in ("SENTINEL_SRC", "SENTINEL_BIN", "SENTINEL_BENCH_HOST_LABEL", "SHUF_SEED")}
+    base["SENTINEL_VERIFY_LOCK"] = LOCK
     return subprocess.run(["bash", "-c", script, "bash", *args], capture_output=True, text=True, env={**base, **env})
 
 
@@ -350,6 +383,7 @@ def run_py(*args, **env):
     """Runs a bench script with the build and host variables removed from the environment unless given."""
     base = {k: v for k, v in os.environ.items()
             if k not in ("SENTINEL_SRC", "SENTINEL_BIN", "SENTINEL_BENCH_HOST_LABEL", "B05_STAMP")}
+    base["SENTINEL_VERIFY_LOCK"] = LOCK
     return subprocess.run([sys.executable, *args], capture_output=True, text=True, env={**base, **env})
 
 

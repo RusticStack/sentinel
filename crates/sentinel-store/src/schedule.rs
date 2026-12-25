@@ -13,7 +13,12 @@ use sentinel_pipeline::cron::{self, Cron};
 use sentinel_protocol::intake::valid_ref;
 
 use crate::{
-    Error, Result, auth::Authority, codec::TERMINAL_BASE, provenance::Provenance, sources,
+    Error, Result,
+    auth::Authority,
+    codec::TERMINAL_BASE,
+    provenance::Provenance,
+    sources,
+    sweep::{self, Swept},
 };
 
 /// One cron expression is bounded by the parser's own limit; the row repeats it.
@@ -21,6 +26,11 @@ pub const MAX_CRON_BYTES: usize = cron::MAX_CRON_BYTES;
 /// A claim older than this is the residue of a controller that died between claiming an occurrence
 /// and recording what became of it, so the next pass claims it again rather than losing it.
 pub const CLAIM_TTL_MS: i64 = 120_000;
+/// Times one occurrence is claimed before it is given up. The count is taken with the claim, before
+/// the work, so an occurrence that kills the controller is counted like one that fails.
+pub const MAX_ATTEMPTS: u32 = 8;
+/// What a claimed occurrence's `reason` holds while it is being retried.
+const ATTEMPT_PREFIX: &str = "attempt:";
 /// Schedules one pass claims. The rest stay due and are claimed by the next pass.
 pub const MAX_PER_PASS: u32 = 64;
 /// Instants one pass records for a single schedule. Beyond it the row still records the gap, and
@@ -100,6 +110,14 @@ pub struct Claim {
     pub schedule: Schedule,
     pub at_ms: i64,
     pub skipped: i64,
+    /// Which attempt at this occurrence the claim is, from 1.
+    pub attempt: u32,
+}
+
+impl Claim {
+    pub fn is_last(&self) -> bool {
+        self.attempt >= MAX_ATTEMPTS
+    }
 }
 
 /// Whether a schedule's last run is still going: any job of it in a state below terminal.
@@ -309,81 +327,159 @@ pub fn all(conn: &Connection) -> Result<Vec<Schedule>> {
     Ok(out)
 }
 
-/// One pass: claim every occurrence that is due, and re-claim the ones a dead controller left
-/// claimed. Occurrences that are not dispatched are recorded here, in the same transaction that
-/// moves the cursor past them, so no later pass can fire them again.
-pub fn claim(tx: &Transaction<'_>, now: UnixMillis, limit: u32) -> Result<Vec<Claim>> {
-    let mut claims = reclaim(tx, now)?;
-    let due: Vec<[u8; 16]> = tx
+/// Whether a pass has anything to claim, so that an idle one takes no writer.
+pub fn any_due(conn: &Connection, now: UnixMillis) -> Result<bool> {
+    Ok(conn
         .prepare_cached(
-            "SELECT repo_id FROM schedules WHERE enabled = 1 AND next_at_ms <= ?1
-             ORDER BY next_at_ms LIMIT ?2",
+            "SELECT EXISTS(SELECT 1 FROM schedules WHERE enabled = 1 AND next_at_ms <= ?1)
+                 OR EXISTS(SELECT 1 FROM schedule_occurrences WHERE state = 1 AND claimed_ms <= ?2)",
         )?
-        .query_map(params![now.0, i64::from(limit)], |r| r.get(0))?
-        .collect::<std::result::Result<_, _>>()?;
-    for bytes in due {
-        let repo = RepoId::from_bytes(bytes).map_err(|_| Error::Corrupt("repo_id"))?;
-        let Some(schedule) = of_repo(tx, repo)? else {
-            continue;
-        };
-        if claims.len() as u32 >= limit {
-            break;
-        }
-        advance(tx, &schedule, now, &mut claims)?;
-    }
-    Ok(claims)
+        .query_row(params![now.0, now.0 - CLAIM_TTL_MS], |r| r.get(0))?)
 }
 
-/// Occurrences a pass left claimed and never settled: the controller died mid-resolution.
-fn reclaim(tx: &Transaction<'_>, now: UnixMillis) -> Result<Vec<Claim>> {
-    let stale: Vec<([u8; 16], i64, [u8; 16], i64)> = tx
-        .prepare_cached(
-            "SELECT o.schedule_id, o.at_ms, o.tenant_id, o.skipped FROM schedule_occurrences o
-             JOIN schedules s ON s.repo_id = o.schedule_id
-             WHERE o.state = 1 AND o.claimed_ms <= ?1 AND s.enabled = 1",
-        )?
-        .query_map([now.0 - CLAIM_TTL_MS], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-        })?
-        .collect::<std::result::Result<_, _>>()?;
-    let mut claims = Vec::with_capacity(stale.len());
-    for (repo, at_ms, tenant, skipped) in stale {
-        let repo = RepoId::from_bytes(repo).map_err(|_| Error::Corrupt("repo_id"))?;
-        let tenant = TenantId::from_bytes(tenant).map_err(|_| Error::Corrupt("tenant_id"))?;
-        let Some(schedule) = of_repo(tx, repo)? else {
-            continue;
-        };
-        if suspended(tx, tenant)? {
-            settle(tx, repo, at_ms, State::Suspended, None, now)?;
-            continue;
+/// One pass: claim every occurrence that is due, and re-claim the ones a dead controller left
+/// claimed. Occurrences that are not dispatched are recorded here, in the same transaction that
+/// moves the cursor past them, so no later pass can fire them again. A schedule that cannot be read
+/// or advanced stays as it was and is reported, and the others still fire.
+pub fn claim(tx: &Transaction<'_>, now: UnixMillis, limit: u32) -> Result<(Vec<Claim>, Swept)> {
+    claim_where(tx, now, limit as usize, |_, _, _| true)
+}
+
+/// `claim` for the schedules `take` accepts, given the claims already taken. One it refuses is left
+/// exactly as it was, for a later pass.
+pub fn claim_where(
+    tx: &Transaction<'_>,
+    now: UnixMillis,
+    limit: usize,
+    take: impl Fn(&[Claim], TenantId, RepoId) -> bool,
+) -> Result<(Vec<Claim>, Swept)> {
+    let (mut claims, mut swept) = (Vec::new(), Swept::default());
+    for stale in stale(tx, now)? {
+        if claims.len() >= limit {
+            return Ok((claims, swept));
         }
-        if schedule.overlap == Overlap::Skip && run_live(tx, tenant, schedule.last_run_id)? {
-            settle(tx, repo, at_ms, State::Overlap, None, now)?;
-            continue;
-        }
-        let changed = tx.execute(
-            "UPDATE schedule_occurrences SET claimed_ms = ?3
-             WHERE schedule_id = ?1 AND at_ms = ?2 AND state = 1",
-            params![repo.as_bytes(), at_ms, now.0],
-        )?;
-        if changed == 1 {
-            claims.push(Claim {
-                schedule,
-                at_ms,
-                skipped,
-            });
+        if take(&claims, stale.tenant, stale.repo) {
+            let outcome = sweep::isolated(tx, || reclaim(tx, &stale, now))?;
+            claims.extend(swept.count(outcome).flatten());
         }
     }
-    Ok(claims)
+    let due = sweep::decoded(
+        tx.prepare_cached(
+            "SELECT repo_id, tenant_id FROM schedules WHERE enabled = 1 AND next_at_ms <= ?1
+             ORDER BY next_at_ms",
+        )?
+        .query([now.0])?,
+        usize::MAX,
+        "schedules",
+        |r| {
+            Ok((
+                RepoId::from_bytes(r.get(0)?).map_err(|_| Error::Corrupt("repo_id"))?,
+                TenantId::from_bytes(r.get(1)?).map_err(|_| Error::Corrupt("tenant_id"))?,
+            ))
+        },
+    )?;
+    for (repo, tenant) in due {
+        if claims.len() >= limit {
+            break;
+        }
+        if take(&claims, tenant, repo) {
+            let outcome = sweep::isolated(tx, || match of_repo(tx, repo)? {
+                Some(schedule) => advance(tx, schedule, now),
+                None => Ok(None),
+            })?;
+            claims.extend(swept.count(outcome).flatten());
+        }
+    }
+    Ok((claims, swept))
+}
+
+struct Stale {
+    repo: RepoId,
+    tenant: TenantId,
+    at_ms: i64,
+    skipped: i64,
+    /// Attempts already made.
+    attempts: u32,
+}
+
+/// Occurrences a pass left claimed and never settled, the longest-waiting first: the controller died
+/// mid-resolution, or the attempt met a fault worth another.
+fn stale(tx: &Transaction<'_>, now: UnixMillis) -> Result<Vec<Stale>> {
+    sweep::decoded(
+        tx.prepare_cached(
+            "SELECT o.schedule_id, o.at_ms, o.tenant_id, o.skipped, o.reason
+             FROM schedule_occurrences o
+             JOIN schedules s ON s.repo_id = o.schedule_id
+             WHERE o.state = 1 AND o.claimed_ms <= ?1 AND s.enabled = 1
+             ORDER BY o.claimed_ms",
+        )?
+        .query([now.0 - CLAIM_TTL_MS])?,
+        usize::MAX,
+        "schedule_occurrences",
+        |r| {
+            Ok(Stale {
+                repo: RepoId::from_bytes(r.get(0)?).map_err(|_| Error::Corrupt("repo_id"))?,
+                at_ms: r.get(1)?,
+                tenant: TenantId::from_bytes(r.get(2)?).map_err(|_| Error::Corrupt("tenant_id"))?,
+                skipped: r.get(3)?,
+                attempts: r
+                    .get::<_, Option<String>>(4)?
+                    .as_deref()
+                    .and_then(|reason| reason.strip_prefix(ATTEMPT_PREFIX)?.parse().ok())
+                    .unwrap_or(1),
+            })
+        },
+    )
+}
+
+/// Claims one stale occurrence again, or records why it never runs.
+fn reclaim(tx: &Transaction<'_>, stale: &Stale, now: UnixMillis) -> Result<Option<Claim>> {
+    let (repo, at_ms) = (stale.repo, stale.at_ms);
+    let end = |state, reason| settle(tx, repo, at_ms, state, reason, now).map(|()| None);
+    if stale.attempts >= MAX_ATTEMPTS {
+        return end(State::Failed, Some("resolution_attempts"));
+    }
+    // One catch-up run is enough: a newer occurrence has had its turn while this one waited.
+    let superseded: bool = tx
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM schedule_occurrences
+               WHERE schedule_id = ?1 AND at_ms > ?2)",
+        )?
+        .query_row(params![repo.as_bytes(), at_ms], |r| r.get(0))?;
+    if superseded {
+        return end(State::Failed, Some("superseded"));
+    }
+    let Some(schedule) = of_repo(tx, repo)? else {
+        return Ok(None);
+    };
+    if suspended(tx, stale.tenant)? {
+        return end(State::Suspended, None);
+    }
+    if schedule.overlap == Overlap::Skip && run_live(tx, stale.tenant, schedule.last_run_id)? {
+        return end(State::Overlap, None);
+    }
+    let attempt = stale.attempts + 1;
+    let changed = tx
+        .prepare_cached(
+            "UPDATE schedule_occurrences SET claimed_ms = ?3, reason = ?4
+             WHERE schedule_id = ?1 AND at_ms = ?2 AND state = 1",
+        )?
+        .execute(params![
+            repo.as_bytes(),
+            at_ms,
+            now.0,
+            format!("{ATTEMPT_PREFIX}{attempt}")
+        ])?;
+    Ok((changed == 1).then_some(Claim {
+        schedule,
+        at_ms,
+        skipped: stale.skipped,
+        attempt,
+    }))
 }
 
 /// A schedule is due: record what the last occurrence of the gap becomes, and claim it.
-fn advance(
-    tx: &Transaction<'_>,
-    schedule: &Schedule,
-    now: UnixMillis,
-    claims: &mut Vec<Claim>,
-) -> Result<()> {
+fn advance(tx: &Transaction<'_>, schedule: Schedule, now: UnixMillis) -> Result<Option<Claim>> {
     let cron = Cron::parse(&schedule.cron).map_err(|_| Error::Corrupt("schedule cron"))?;
     let Some(latest) = cron.prev_at_or_before(now.0) else {
         // An expression with no occurrence at all cannot be stored (`configure` refuses it), so the
@@ -392,10 +488,10 @@ fn advance(
             "UPDATE schedules SET enabled = 0, updated_ms = ?2 WHERE repo_id = ?1",
             params![schedule.repo.as_bytes(), now.0],
         )?;
-        return Ok(());
+        return Ok(None);
     };
     if latest < schedule.next_at_ms {
-        return Ok(());
+        return Ok(None);
     }
     // Everything due before the newest instant is missed: one pass fires one occurrence, so a
     // controller that was down for an hour runs the pipeline once, not once per minute.
@@ -403,10 +499,11 @@ fn advance(
     let skipped = older.len() as i64;
     let first = older.first().copied();
     let next = cron.next_after(latest);
+    let mut claimed = false;
     if suspended(tx, schedule.tenant)? {
         record(
             tx,
-            schedule,
+            &schedule,
             latest,
             State::Suspended,
             first,
@@ -420,7 +517,7 @@ fn advance(
     {
         record(
             tx,
-            schedule,
+            &schedule,
             latest,
             State::Overlap,
             first,
@@ -435,9 +532,9 @@ fn advance(
         {
             crate::dispatch::cancel_run(tx, schedule.tenant, previous, now)?;
         }
-        if record(
+        claimed = record(
             tx,
-            schedule,
+            &schedule,
             latest,
             State::Claimed,
             first,
@@ -445,20 +542,23 @@ fn advance(
             None,
             truncated,
             now,
-        )? {
-            claims.push(Claim {
-                schedule: schedule.clone(),
-                at_ms: latest,
-                skipped,
-            });
-        }
+        )?;
     }
     // Monotone: a second controller's later pass cannot move the cursor back.
-    tx.execute(
+    tx.prepare_cached(
         "UPDATE schedules SET next_at_ms = MAX(next_at_ms, ?1), updated_ms = ?2 WHERE repo_id = ?3",
-        params![next.unwrap_or(i64::MAX), now.0, schedule.repo.as_bytes()],
-    )?;
-    Ok(())
+    )?
+    .execute(params![
+        next.unwrap_or(i64::MAX),
+        now.0,
+        schedule.repo.as_bytes()
+    ])?;
+    Ok(claimed.then_some(Claim {
+        schedule,
+        at_ms: latest,
+        skipped,
+        attempt: 1,
+    }))
 }
 
 /// Record one occurrence, and the instants of the gap ahead of it in the same row. Returns whether
@@ -476,32 +576,34 @@ fn record(
     now: UnixMillis,
 ) -> Result<bool> {
     if let Some(first) = first_missed {
-        tx.execute(
+        tx.prepare_cached(
             "INSERT OR IGNORE INTO schedule_occurrences
                 (schedule_id, at_ms, tenant_id, state, claimed_ms, settled_ms, skipped, reason)
              VALUES(?1, ?2, ?3, ?4, ?5, ?5, ?6, ?7)",
-            params![
-                schedule.repo.as_bytes(),
-                first,
-                schedule.tenant.as_bytes(),
-                State::Missed as i64,
-                now.0,
-                skipped,
-                if truncated {
-                    Some("gap_over_scan")
-                } else {
-                    reason
-                }
-            ],
-        )?;
+        )?
+        .execute(params![
+            schedule.repo.as_bytes(),
+            first,
+            schedule.tenant.as_bytes(),
+            State::Missed as i64,
+            now.0,
+            skipped,
+            if truncated {
+                Some("gap_over_scan")
+            } else {
+                reason
+            }
+        ])?;
     }
     // The gap row above owns the count of instants this pass did not fire, so this row states only
     // its own instant.
-    let changed = tx.execute(
-        "INSERT OR IGNORE INTO schedule_occurrences
+    let changed = tx
+        .prepare_cached(
+            "INSERT OR IGNORE INTO schedule_occurrences
             (schedule_id, at_ms, tenant_id, state, claimed_ms, settled_ms, reason)
          VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-        params![
+        )?
+        .execute(params![
             schedule.repo.as_bytes(),
             at_ms,
             schedule.tenant.as_bytes(),
@@ -509,8 +611,7 @@ fn record(
             (state == State::Claimed).then_some(now.0),
             (state != State::Claimed).then_some(now.0),
             reason
-        ],
-    )?;
+        ])?;
     Ok(changed == 1)
 }
 
@@ -524,17 +625,17 @@ pub fn settle(
     now: UnixMillis,
 ) -> Result<()> {
     debug_assert!(state != State::Claimed && state != State::Dispatched);
-    tx.execute(
+    tx.prepare_cached(
         "UPDATE schedule_occurrences SET state = ?3, settled_ms = ?4, reason = ?5
          WHERE schedule_id = ?1 AND at_ms = ?2 AND state = 1",
-        params![
-            repo.as_bytes(),
-            at_ms,
-            state as i64,
-            now.0,
-            reason.map(|r| r.chars().take(64).collect::<String>())
-        ],
-    )?;
+    )?
+    .execute(params![
+        repo.as_bytes(),
+        at_ms,
+        state as i64,
+        now.0,
+        reason.map(|r| r.chars().take(64).collect::<String>())
+    ])?;
     Ok(())
 }
 
@@ -547,11 +648,12 @@ pub fn dispatch_all(
     parts: &[crate::intake::Part<'_>],
     now: UnixMillis,
 ) -> Result<RunId> {
-    let changed = tx.execute(
-        "UPDATE schedule_occurrences SET settled_ms = ?3
+    let changed = tx
+        .prepare_cached(
+            "UPDATE schedule_occurrences SET settled_ms = ?3
          WHERE schedule_id = ?1 AND at_ms = ?2 AND state = 1",
-        params![claim.schedule.repo.as_bytes(), claim.at_ms, now.0],
-    )?;
+        )?
+        .execute(params![claim.schedule.repo.as_bytes(), claim.at_ms, now.0])?;
     if changed != 1 {
         return Err(Error::Conflict);
     }
@@ -575,18 +677,20 @@ pub fn dispatch_all(
     let run = first.ok_or(Error::InvalidInput(
         "a scheduled occurrence runs a pipeline",
     ))?;
-    let changed = tx.execute(
-        "UPDATE schedule_occurrences SET state = 2, run_id = ?3
+    let changed = tx
+        .prepare_cached(
+            "UPDATE schedule_occurrences SET state = 2, run_id = ?3, reason = NULL
          WHERE schedule_id = ?1 AND at_ms = ?2 AND state = 1",
-        params![repo.as_bytes(), claim.at_ms, run.as_bytes()],
-    )?;
+        )?
+        .execute(params![repo.as_bytes(), claim.at_ms, run.as_bytes()])?;
     if changed != 1 {
         return Err(Error::Conflict);
     }
-    tx.execute(
-        "UPDATE schedules SET last_at_ms = ?2, last_run_id = ?3, updated_ms = ?4 WHERE repo_id = ?1",
-        params![repo.as_bytes(), claim.at_ms, run.as_bytes(), now.0],
-    )?;
+    tx.prepare_cached(
+        "UPDATE schedules SET last_at_ms = ?2, last_run_id = ?3, updated_ms = ?4
+         WHERE repo_id = ?1",
+    )?
+    .execute(params![repo.as_bytes(), claim.at_ms, run.as_bytes(), now.0])?;
     Ok(run)
 }
 

@@ -55,11 +55,12 @@ export function Members({ slug, settings, initial }: { slug: string; settings: N
     }
   }
   async function remove(m: Member) {
+    if (!ready()) return;
     const sure = await confirmChange({
       title: `Remove ${nameOf(m)}?`, description: "Their credentials for this tenant are revoked at once, and open pages lose access.", action: "Remove",
     });
     if (!sure) return;
-    if (await act(me, `Remove ${nameOf(m)}`, () => api(`${base}/${m.user}`, { method: "DELETE" }))) {
+    if (await act(me, `Remove ${nameOf(m)}`, () => api(`${base}/${m.user}`, { method: "DELETE", body: withReason({}) }))) {
       await refresh();
       await refreshTenants();
     }

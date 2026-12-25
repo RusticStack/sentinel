@@ -121,19 +121,21 @@ pub fn snapshots(database: &Path) -> Vec<(u32, PathBuf)> {
     found
 }
 
+/// Opens the database, migrating it if this build is newer, after keeping a copy of what it was. A database another process
+/// owns is refused before anything is read or written.
 pub fn open_upgrading(path: &Path, durability: Durability) -> Result<(Store, Option<PathBuf>)> {
+    let owner = Store::own(path)?;
     let inspection = inspect(path)?;
     let mut snapshot = None;
     if !inspection.fresh && !inspection.newer && !inspection.pending.is_empty() {
         let dest = snapshot_path(path, inspection.database);
-        // Renamed into place only once durable: a copy cut short by a crash or full disk is never mistaken for complete.
+        // Renamed into place only once durable: a copy cut short by a crash or full disk is never mistaken for complete,
+        // and an earlier copy of the same schema stays until the new one replaces it.
         let mut partial = dest.clone().into_os_string();
         partial.push(".partial");
         let partial = PathBuf::from(partial);
-        for stale in [&partial, &dest] {
-            if stale.exists() {
-                std::fs::remove_file(stale)?;
-            }
+        if partial.exists() {
+            std::fs::remove_file(&partial)?;
         }
         let partial_str = partial
             .to_str()
@@ -160,7 +162,7 @@ pub fn open_upgrading(path: &Path, durability: Durability) -> Result<(Store, Opt
         }
         snapshot = Some(dest);
     }
-    match Store::open(path, durability) {
+    match Store::open_owned(path, durability, None, owner) {
         Ok(store) => Ok((store, snapshot)),
         Err(Error::Sqlite(e)) if !inspection.pending.is_empty() => {
             let reached = inspect(path)
@@ -588,8 +590,11 @@ mod tests {
         // Migration 85 rebuilds the provenance table to drop its per-delivery uniqueness, so it
         // visits every provenance row; the newest migrations add columns and tables and visit none.
         assert_eq!(rewritten(sql(85)), ["run_provenance_084", "run_provenance"]);
-        assert_eq!(rewritten(sql(schema::LATEST - 1)), Vec::<&str>::new());
-        assert_eq!(rewritten(sql(schema::LATEST)), Vec::<&str>::new());
+        for version in [89, 90, 91] {
+            assert_eq!(rewritten(sql(version)), Vec::<&str>::new());
+        }
+        // Migration 92 overwrites the values of the secret versions revoked before it.
+        assert_eq!(rewritten(sql(92)), ["secret_versions"]);
         // The OAuth scope rebuild copies every row into a `_v73` table and drops the original.
         let oauth = rewritten(sql(73));
         for table in ["oauth_clients", "oauth_grants", "oauth_access_tokens"] {

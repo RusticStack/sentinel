@@ -16,7 +16,7 @@ use sentinel_store::{
     auth::{self, NamespaceKind, provisioning},
     dispatch::{self, Capacity},
     registration::Authority,
-    runner as runner_store,
+    reseal, runner as runner_store,
     runner_provision::{self, DECLINED, IDLE, JOB_COMPLETED, LAPSED, LeaseState, SESSION_LOST},
     tenancy::{self, PoolKind},
     workers::{self, Presentation},
@@ -389,6 +389,35 @@ fn the_configuration_is_stored_sealed_and_read_exactly_once() {
     );
     let lease_row = runner_provision::get(&f.conn, lease.id).unwrap().unwrap();
     assert_eq!(lease_row.runner_id, Some(91));
+}
+
+#[test]
+fn a_waiting_configuration_keeps_the_key_it_was_sealed_under_from_being_retired() {
+    let f = fixture();
+    let w = worker(&f, 16_000, 32 << 30, &[CLASS]);
+    queued(&f, 1, CLASS);
+    let lease = place(&f, w, NOW).expect("demand");
+    accepting(&f, &lease, NOW);
+    let path = f._key.path().join("key");
+    let sealed = Key::load(&path).unwrap().seal(b"runner", b"configuration");
+    let tx = f.conn.unchecked_transaction().unwrap();
+    assert!(runner_provision::set_config(&tx, lease.id, w, 91, &sealed, NOW).unwrap());
+    tx.commit().unwrap();
+    Key::rotate(&path, &f._key.path().join("before")).unwrap();
+    let key = Key::load(&path).unwrap();
+    assert_eq!(reseal::key_ids(&f.conn).unwrap(), [1].into());
+    assert_eq!(reseal::stale(&f.conn, &key).unwrap(), 1);
+
+    let tx = f.conn.unchecked_transaction().unwrap();
+    runner_provision::take_config(&tx, lease.id, w, NOW)
+        .unwrap()
+        .expect("the worker reads it");
+    tx.commit().unwrap();
+    assert_eq!(
+        reseal::stale(&f.conn, &key).unwrap(),
+        0,
+        "handed over, it is gone from the database"
+    );
 }
 
 #[test]

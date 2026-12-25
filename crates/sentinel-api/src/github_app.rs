@@ -882,7 +882,7 @@ fn install(state: &State, request: &mut Request) -> Route {
         .map_err(|error| match error {
             StoreError::Conflict => err(
                 ErrorCode::Conflict,
-                "that installation is bound to another organization; unbind it there first",
+                "that installation is bound to another organization; the operator releases it with sentinel admin source unbind-installation",
             )
             .with_detail("reason", "bound_elsewhere"),
             StoreError::Forbidden => forbidden(

@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # $DIR must sit on the filesystem under test; FS is recorded from it.
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/lock.sh"
+bench_shared_lock "$@"
 . "$(dirname "${BASH_SOURCE[0]}")/stamp.sh"
 stamp_init
 STAMP_SED="$(stamp_sed)"

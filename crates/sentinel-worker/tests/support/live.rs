@@ -38,12 +38,11 @@ use sentinel_store::{
 pub const IMAGE: &str = "docker.io/library/busybox";
 pub const DIGEST: &str = "sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662";
 
-pub fn podman_enabled() -> bool {
-    if std::env::var_os("SENTINEL_PODMAN_TESTS").is_some() {
-        return true;
-    }
-    eprintln!("skipped: set SENTINEL_PODMAN_TESTS=1 as a rootless Podman account to run");
-    false
+pub fn require_podman() {
+    assert!(
+        std::env::var_os("SENTINEL_PODMAN_TESTS").is_some(),
+        "set SENTINEL_PODMAN_TESTS=1 as a rootless Podman account"
+    );
 }
 
 pub fn eventually(what: &str, within: Duration, mut predicate: impl FnMut() -> bool) {

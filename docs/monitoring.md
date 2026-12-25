@@ -72,7 +72,7 @@ No metric has a tenant, repository, user or worker label, so a scrape never name
 | `sentinel_mail_outbox{state}`, `sentinel_mail_oldest_pending_seconds` | gauge | the mail outbox by state (`pending`, `delivered`, `abandoned`) and the age of the oldest message waiting, when delivery is configured ([configuration](configuration.md)) |
 | `sentinel_backup_last_success_seconds`, `sentinel_backup_last_failed` | gauge | the backup scheduler, when configured ([backup](backup.md)) |
 | `sentinel_backup_last_objects_lost` | gauge | objects the last successful backup recorded as missing or corrupt at the source; absent until a backup has finished since the controller started |
-| `sentinel_maintenance_rows_skipped_total` | counter | rows a maintenance batch passed over: a row whose id column did not decode (log stamping and expiry, the replication queue; an outside edit or disk damage), or a manifest file the reference index could not read or decode (table `manifests`, keyed by tenant; a transient read error counts too). A row that stays damaged is counted every time a batch meets it, so each round of a catch-up and each replicator tick adds to it, and the controller logs `maintenance_rows_skipped` after a pass with the table and key of the latest row, counting the skips of every thread since the pass began. Alert on any increase |
+| `sentinel_maintenance_rows_skipped_total` | counter | rows a maintenance batch passed over: a row whose id column did not decode (log stamping and expiry, the replication queue, overdue leases and offers, webhook deliveries, polled repositories, unread test reports; an outside edit or disk damage), or a manifest file the reference index could not read or decode (table `manifests`, keyed by tenant; a transient read error counts too). A row that stays damaged is counted every time a batch meets it, so each round of a catch-up and each replicator tick adds to it, and the controller logs `maintenance_rows_skipped` after a pass with the table and key of the latest row, counting the skips of every thread since the pass began. Alert on any increase |
 | `sentinel_github_check_publications{state}`, `sentinel_github_oldest_pending_seconds` | gauge | the GitHub Checks outbox: `pending` and `refused` publications, and the age of the oldest pending one ([checks](checks.md)) |
 
 Suggested alerts: `sentinel_storage_admission_open == 0`; `sentinel_s3_healthy == 0` for 15 minutes; `increase(sentinel_s3_local_faults_total[1h]) > 0`; `sentinel_s3_parked_items > 0` for an hour; `sentinel_mail_oldest_pending_seconds` above 1800; `sentinel_workers{state="no_disk"} > 0`; `time() - sentinel_backup_last_success_seconds` above twice the backup interval; `sentinel_backup_last_objects_lost > 0`; `increase(sentinel_maintenance_rows_skipped_total[1h]) > 0`; `sentinel_jobs_oldest_queued_seconds` above your queue objective while `sentinel_workers{state="connected"} > 0`; `sentinel_storage_tenants{state="hard"} > 0` for more than a few minutes (a tenant is losing artifacts); `sentinel_github_oldest_pending_seconds > 600`; a 5xx rate above zero.
@@ -85,6 +85,7 @@ A worker exposes its own figures only when `metrics_listen` names a loopback add
 |---|---|
 | `sentinel_worker_build_info{version}`, `sentinel_process_*` | version and the process's own figures |
 | `sentinel_worker_connected`, `_connects_total`, `_disconnects_total` | the control session |
+| `sentinel_worker_ready` | 1 while the worker can take work, 0 while its container runtime does not answer or a previous process's containers are not removed |
 | `sentinel_worker_attempts_live`, `_attempts_started_total`, `_finished_total`, `_canceled_total`, `_handed_back_total`, `_abandoned_total`, `_leases_lost_total` | attempts |
 | `sentinel_worker_spool_bytes`, `_spool_refusals_total`, `_reports_pending` | log spools: bytes held now, and attempts whose output was partly declared as gaps ([logs](logs.md)) |
 | `sentinel_worker_cache_bytes`, `_cache_entries`, `_cache_sweeps_total` | the local cache, as its last sweep saw it |
@@ -123,11 +124,11 @@ Read the bundle before sending it: worker names are whatever the operator chose.
 
 | Process | Resident memory (max over the window) | CPU (share of one core) | Target |
 |---|---|---|---|
-| Controller | 21.2 MiB | 0.48 % | < 150 MiB |
-| Worker (executor ready) | 15.9 MiB | 0.02 % | < 75 MiB |
-| Both | 37.1 MiB | 0.50 % | < 1 % of a core |
+| Controller | 23.3 MiB | 0.45 % | < 150 MiB |
+| Worker (executor ready) | 13.9 MiB | 0.02 % | < 75 MiB |
+| Both | 37.2 MiB | 0.47 % | < 1 % of a core |
 
-Measured on 2026-09-28 on the verification VPS (AMD EPYC 9645, 12 vCPU, Ubuntu 26.04, kernel 7.0), release build, 600 s window. At the end, `/ready` answered ready with nothing degraded, and each process's metrics showed the other connected.
+The current-tree record is the stamped second line of `bench/r06-idle.jsonl`, measured on 2026-12-07 on `reference-host` (AMD EPYC 9645, 12 vCPU, kernel 7.0), release build at `1175f2d`, 600.8 s window. The stamp's dirty bit is true because the harness wrote its record into the tracked output file in the measurement checkout; the measured binary was built before that output existed. At the end, `/ready` answered ready with nothing degraded, and each process's metrics showed the other connected. The first line is the unstamped 2026-09-28 development measurement kept as history.
 
 ## Verification
 

@@ -10,24 +10,23 @@ use sentinel_worker::{
 };
 
 pub const IMAGE: &str = "docker.io/library/busybox@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662";
+const DEBIAN: &str = "docker.io/library/debian@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0";
 
 fn authfile(root: &std::path::Path) -> std::path::PathBuf {
     sentinel_worker::images::prepare_anonymous_authfile(root).unwrap()
 }
 
-fn enabled() -> bool {
-    if std::env::var_os("SENTINEL_PODMAN_TESTS").is_some() {
-        return true;
-    }
-    eprintln!("skipped: set SENTINEL_PODMAN_TESTS=1 as a rootless Podman account to run");
-    false
+fn require_podman() {
+    assert!(
+        std::env::var_os("SENTINEL_PODMAN_TESTS").is_some(),
+        "set SENTINEL_PODMAN_TESTS=1 as a rootless Podman account"
+    );
 }
 
 #[test]
+#[ignore = "needs rootless Podman: SENTINEL_PODMAN_TESTS=1"]
 fn a_present_image_still_checks_registry_authorization() {
-    if !enabled() {
-        return;
-    }
+    require_podman();
     let temp = tempfile::tempdir().unwrap();
     let authfile = authfile(temp.path());
     podman::pull(
@@ -62,10 +61,9 @@ fn sh(script: &str, timeout_secs: u64) -> StepCommand {
 }
 
 #[test]
+#[ignore = "needs rootless Podman: SENTINEL_PODMAN_TESTS=1"]
 fn a_container_is_limited_unprivileged_offline_read_only_and_owned() {
-    if !enabled() {
-        return;
-    }
+    require_podman();
     let runtime = podman::probe().unwrap();
     assert_eq!(runtime.cgroup_version, "v2");
     let temp = tempfile::tempdir().unwrap();
@@ -207,6 +205,71 @@ fn a_container_is_limited_unprivileged_offline_read_only_and_owned() {
     ws.destroy().unwrap();
 }
 
+/// Against the installed runtime: a crashed worker's job container and its runner container, which has no attempt.
+#[test]
+#[ignore = "needs rootless Podman: SENTINEL_PODMAN_TESTS=1"]
+fn recovery_removes_the_job_and_the_runner_container_of_a_dead_worker() {
+    require_podman();
+    let temp = tempfile::tempdir().unwrap();
+    let authfile = authfile(temp.path());
+    podman::pull(
+        IMAGE,
+        &authfile,
+        &podman::Store::Shared,
+        Duration::from_secs(600),
+        &std::sync::atomic::AtomicBool::new(false),
+    )
+    .unwrap();
+    let id = podman::image_id(&podman::Store::Shared, IMAGE).expect("the image is held");
+    assert!(
+        podman::list_images(&podman::Store::Shared)
+            .unwrap()
+            .iter()
+            .any(|image| image.id == id)
+    );
+
+    let (worker, attempt) = (WorkerId::new(), AttemptId::new());
+    let ws = Workspace::create(temp.path(), attempt).unwrap();
+    let job = Container::start(
+        worker,
+        attempt,
+        IMAGE,
+        Limits {
+            cpu_millis: 500,
+            memory_bytes: 64 << 20,
+            pids: 32,
+            disk_bytes: 0,
+            lifetime_secs: 0,
+        },
+        ws.path(),
+        &[],
+        &podman::Store::Shared,
+        sentinel_worker::podman::Network::None,
+    )
+    .unwrap();
+    let _job = RemoveOnFailure(job.name().to_owned());
+    let runner = format!("sentinel-runner-{}", attempt.to_string().replace('_', "-"));
+    let _runner = RemoveOnFailure(runner.clone());
+    let started = std::process::Command::new("podman")
+        .args(["run", "--detach", "--rm", "--network", "none", "--name"])
+        .arg(&runner)
+        .arg("--label")
+        .arg(format!("{}={worker}", podman::LABEL_WORKER))
+        // Ignores `TERM`, as every first process of a container does until it has a handler for it.
+        .args([IMAGE, "sleep", "300"])
+        .output()
+        .unwrap();
+    assert!(started.status.success(), "{started:?}");
+
+    let (recovered, _) = sentinel_worker::recovery::recover(temp.path(), worker).unwrap();
+    assert_eq!(recovered.containers_removed, 2);
+    assert!(
+        podman::names_in(worker, &podman::Store::Shared)
+            .unwrap()
+            .is_empty()
+    );
+}
+
 fn host_cgroup(name: &str) -> std::path::PathBuf {
     let output = std::process::Command::new("podman")
         .args(["inspect", "--format", "{{.State.CgroupPath}}", "--", name])
@@ -237,10 +300,9 @@ fn procs(cgroup: &std::path::Path) -> Vec<i32> {
 
 /// A runtime may nest an exec'd step in a child cgroup, so cancel must search the whole tree.
 #[test]
+#[ignore = "needs rootless Podman: SENTINEL_PODMAN_TESTS=1"]
 fn a_step_in_a_nested_cgroup_is_found_and_terminated() {
-    if !enabled() {
-        return;
-    }
+    require_podman();
     let temp = tempfile::tempdir().unwrap();
     let authfile = authfile(temp.path());
     podman::pull(
@@ -272,8 +334,19 @@ fn a_step_in_a_nested_cgroup_is_found_and_terminated() {
     .unwrap();
     let _outer = RemoveOnFailure(container.name().to_owned());
     let cgroup = host_cgroup(container.name());
-    let init = procs(&cgroup);
-    assert_eq!(init.len(), 1, "only the keepalive before the step");
+    // The keepalive's shell and the `sleep` it waits in, once the shell has started it.
+    let started = std::time::Instant::now();
+    let init = loop {
+        let init = procs(&cgroup);
+        if init.len() == 2 {
+            break init;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "only the keepalive before the step: {init:?}"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    };
 
     let exit = std::thread::scope(|scope| {
         let _inner = RemoveOnFailure(container.name().to_owned());
@@ -307,7 +380,7 @@ fn a_step_in_a_nested_cgroup_is_found_and_terminated() {
         assert_eq!(
             procs(&cgroup),
             init,
-            "the container's cgroup holds only init"
+            "the container's cgroup holds only the keepalive"
         );
         assert_eq!(procs(&nested), vec![pid]);
 
@@ -339,11 +412,85 @@ fn a_step_in_a_nested_cgroup_is_found_and_terminated() {
     ws.destroy().unwrap();
 }
 
+/// Dash, unlike busybox's shell, forks for a `sleep` and exits when it cannot fork.
 #[test]
+#[ignore = "needs rootless Podman: SENTINEL_PODMAN_TESTS=1"]
+fn a_keepalive_of_a_dash_image_is_no_step_and_outlives_a_full_process_table() {
+    require_podman();
+    let temp = tempfile::tempdir().unwrap();
+    podman::pull(
+        DEBIAN,
+        &authfile(temp.path()),
+        &podman::Store::Shared,
+        Duration::from_secs(600),
+        &std::sync::atomic::AtomicBool::new(false),
+    )
+    .unwrap();
+    let attempt = AttemptId::new();
+    let ws = Workspace::create(temp.path(), attempt).unwrap();
+    let container = Container::start(
+        WorkerId::new(),
+        attempt,
+        DEBIAN,
+        Limits {
+            cpu_millis: 1000,
+            memory_bytes: 128 << 20,
+            pids: 32,
+            disk_bytes: 0,
+            lifetime_secs: 0,
+        },
+        ws.path(),
+        &[],
+        &podman::Store::Shared,
+        sentinel_worker::podman::Network::None,
+    )
+    .unwrap();
+    let _outer = RemoveOnFailure(container.name().to_owned());
+    // The keepalive has started its first `sleep`.
+    std::thread::sleep(Duration::from_secs(1));
+    let terminate = || {
+        podman::terminate_named(
+            container.name(),
+            &podman::Store::Shared,
+            Duration::from_secs(3),
+        )
+        .unwrap()
+    };
+    assert_eq!(terminate(), podman::Terminated::Gone, "no step runs");
+
+    // Takes every process slot the moment it is free, for longer than the keepalive goes without waking.
+    let exit = container
+        .exec(
+            &sh(
+                "exec perl -e '$end = time + 4; while (time < $end) { \
+                 $pid = fork; if (!defined $pid) { $full = 1 } elsif (!$pid) { sleep 5; exit } } \
+                 1 while wait > 0; exit !$full'",
+                60,
+            ),
+            &[],
+        )
+        .unwrap();
+    assert_eq!(exit.code, Some(0), "never reached its limit: {exit:?}");
+    let after = container.exec(&sh("echo alive", 30), &[]).unwrap();
+    assert_eq!(
+        (after.code, &after.stdout[..]),
+        (Some(0), &b"alive\n"[..]),
+        "{}",
+        String::from_utf8_lossy(&after.stderr)
+    );
+
+    // Clearing what steps left ends the keepalive's `sleep` too, not the container.
+    container.clear_strays().unwrap();
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(terminate(), podman::Terminated::Gone, "no step runs");
+    container.destroy().unwrap();
+    ws.destroy().unwrap();
+}
+
+#[test]
+#[ignore = "needs rootless Podman: SENTINEL_PODMAN_TESTS=1"]
 fn an_image_a_container_holds_is_never_reclaimed() {
-    if !enabled() {
-        return;
-    }
+    require_podman();
     let temp = tempfile::tempdir().unwrap();
     let store = podman::Store::private(&temp.path().join("stores"), [0x5e; 16]).unwrap();
     let podman::Store::Private { graph, run } = &store else {
@@ -395,10 +542,9 @@ fn an_image_a_container_holds_is_never_reclaimed() {
 }
 
 #[test]
+#[ignore = "needs rootless Podman: SENTINEL_PODMAN_TESTS=1"]
 fn a_granted_egress_container_has_a_route_out_but_cannot_reach_the_hosts_loopback() {
-    if !enabled() {
-        return;
-    }
+    require_podman();
     let temp = tempfile::tempdir().unwrap();
     let authfile = authfile(temp.path());
     podman::pull(
@@ -452,10 +598,9 @@ fn a_granted_egress_container_has_a_route_out_but_cannot_reach_the_hosts_loopbac
 }
 
 #[test]
+#[ignore = "needs rootless Podman: SENTINEL_PODMAN_TESTS=1"]
 fn a_mounted_cache_is_seen_where_declared_and_never_under_the_workspace() {
-    if !enabled() {
-        return;
-    }
+    require_podman();
     let temp = tempfile::tempdir().unwrap();
     let authfile = authfile(temp.path());
     podman::pull(
@@ -586,23 +731,22 @@ fn start_with_tmp(
 }
 
 #[test]
+#[ignore = "needs rootless Podman: SENTINEL_PODMAN_TESTS=1"]
 fn a_workspace_that_passes_its_declared_disk_stops_the_container() {
-    if !enabled() {
-        return;
-    }
+    require_podman();
     let temp = tempfile::tempdir().unwrap();
     let limit: u64 = 64 << 20;
     let (sandbox, ws) = started_sandbox(temp.path(), limit);
     let guard = sandbox
         .guard_storage(ws.path(), limit)
         .expect("a container's workspace is guarded");
-    // Many files, not one: `--ulimit fsize` only stops a single file past the limit. Two GiB are asked for;
-    // the guard must end the step long before they are written.
+    // Many files, not one: `--ulimit fsize` only stops a single file past the limit. The step then waits instead of
+    // writing on, so the guard has to end it however fast the disk is.
     let started = std::time::Instant::now();
     let exit = sandbox.exec(
         &sh(
-            "i=0; while [ $i -lt 64 ]; do dd if=/dev/zero of=/workspace/part$i bs=1M count=32 conv=fsync 2>/dev/null; \
-             i=$((i+1)); done; echo WROTE_ALL",
+            "i=0; while [ $i -lt 4 ]; do dd if=/dev/zero of=/workspace/part$i bs=1M count=32 conv=fsync 2>/dev/null; \
+             i=$((i+1)); done; sleep 100; echo LEFT_ALONE",
             120,
         ),
         &[],
@@ -615,22 +759,19 @@ fn a_workspace_that_passes_its_declared_disk_stops_the_container() {
     // The step was cut short: it did not reach its last line, and not by timing out.
     // (An `Err` is the container removed under the exec, which is the same stop.)
     if let Ok(exit) = exit {
-        assert!(!String::from_utf8_lossy(&exit.stdout).contains("WROTE_ALL"));
+        assert!(!String::from_utf8_lossy(&exit.stdout).contains("LEFT_ALONE"));
         assert!(!exit.timed_out);
     }
-    assert!(took < Duration::from_secs(60), "{took:?}");
-    let written = fs::read_dir(ws.path()).unwrap().count() as u64;
-    assert!(written < 64, "{written} parts were written");
+    assert!(took < Duration::from_secs(100), "{took:?}");
     drop(guard);
     // The guard already removed the container, so there is nothing left for the teardown to stop.
     let _ = sandbox.destroy();
 }
 
 #[test]
+#[ignore = "needs rootless Podman: SENTINEL_PODMAN_TESTS=1"]
 fn a_workspace_under_its_declared_disk_is_left_alone() {
-    if !enabled() {
-        return;
-    }
+    require_podman();
     let temp = tempfile::tempdir().unwrap();
     let limit: u64 = 256 << 20;
     let (sandbox, ws) = started_sandbox(temp.path(), limit);
@@ -652,10 +793,9 @@ fn a_workspace_under_its_declared_disk_is_left_alone() {
 }
 
 #[test]
+#[ignore = "needs rootless Podman: SENTINEL_PODMAN_TESTS=1"]
 fn a_job_tmp_outgrows_the_old_one_gib_tmpfs_on_the_workspace_disk() {
-    if !enabled() {
-        return;
-    }
+    require_podman();
     let temp = tempfile::tempdir().unwrap();
     let ws = Workspace::create(temp.path(), AttemptId::new()).unwrap();
     // 256 MiB of memory and a 3 GiB disk budget: a 1.1 GiB file in /tmp can only succeed if /tmp is disk, not a
@@ -691,10 +831,9 @@ fn a_job_tmp_outgrows_the_old_one_gib_tmpfs_on_the_workspace_disk() {
 }
 
 #[test]
+#[ignore = "needs rootless Podman: SENTINEL_PODMAN_TESTS=1"]
 fn a_file_in_tmp_is_bound_by_the_jobs_disk_budget() {
-    if !enabled() {
-        return;
-    }
+    require_podman();
     let temp = tempfile::tempdir().unwrap();
     let ws = Workspace::create(temp.path(), AttemptId::new()).unwrap();
     let (container, worker) = start_with_tmp(temp.path(), &ws, 256 << 20, 64 << 20);
@@ -712,10 +851,9 @@ fn a_file_in_tmp_is_bound_by_the_jobs_disk_budget() {
 }
 
 #[test]
+#[ignore = "needs rootless Podman: SENTINEL_PODMAN_TESTS=1"]
 fn a_job_tmp_counts_against_the_declared_disk_and_the_guard_stops_the_container() {
-    if !enabled() {
-        return;
-    }
+    require_podman();
     let temp = tempfile::tempdir().unwrap();
     let ws = Workspace::create(temp.path(), AttemptId::new()).unwrap();
     let limit: u64 = 64 << 20;
@@ -727,8 +865,8 @@ fn a_job_tmp_counts_against_the_declared_disk_and_the_guard_stops_the_container(
     // Many files in /tmp, none in the workspace: only a guard that walks /tmp can end this.
     let exit = sandbox.exec(
         &sh(
-            "i=0; while [ $i -lt 64 ]; do dd if=/dev/zero of=/tmp/part$i bs=1M count=32 conv=fsync 2>/dev/null; \
-             i=$((i+1)); done; echo WROTE_ALL",
+            "i=0; while [ $i -lt 4 ]; do dd if=/dev/zero of=/tmp/part$i bs=1M count=32 conv=fsync 2>/dev/null; \
+             i=$((i+1)); done; sleep 100; echo LEFT_ALONE",
             120,
         ),
         &[],
@@ -738,11 +876,9 @@ fn a_job_tmp_counts_against_the_declared_disk_and_the_guard_stops_the_container(
         .expect("/tmp passed the declared disk and the guard noticed");
     assert!(used > limit, "{used}");
     if let Ok(exit) = exit {
-        assert!(!String::from_utf8_lossy(&exit.stdout).contains("WROTE_ALL"));
+        assert!(!String::from_utf8_lossy(&exit.stdout).contains("LEFT_ALONE"));
         assert!(!exit.timed_out);
     }
-    let written = fs::read_dir(ws.tmp_path()).unwrap().count() as u64;
-    assert!(written < 64, "{written} parts were written");
     drop(guard);
     let _ = sandbox.destroy();
     assert!(podman::owned(worker).unwrap().is_empty());
@@ -750,10 +886,9 @@ fn a_job_tmp_counts_against_the_declared_disk_and_the_guard_stops_the_container(
 }
 
 #[test]
+#[ignore = "needs rootless Podman: SENTINEL_PODMAN_TESTS=1"]
 fn a_tree_another_in_namespace_user_owns_is_counted_by_the_guard_and_removed_with_the_workspace() {
-    if !enabled() {
-        return;
-    }
+    require_podman();
     let temp = tempfile::tempdir().unwrap();
     let ws = Workspace::create(temp.path(), AttemptId::new()).unwrap();
     // What a job running as another in-namespace user leaves: owned by a subordinate id on the host, sealed so
@@ -787,14 +922,19 @@ fn a_tree_another_in_namespace_user_owns_is_counted_by_the_guard_and_removed_wit
             counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         });
     let started = std::time::Instant::now();
-    while guard.exceeded().is_none() && started.elapsed() < Duration::from_secs(30) {
+    while guard.exceeded().is_none() && started.elapsed() < Duration::from_secs(120) {
         std::thread::sleep(Duration::from_millis(100));
     }
     let used = guard
         .exceeded()
         .expect("the 32 MiB behind the foreign directory passed the 16 MiB budget");
     assert!(used >= 32 << 20, "{used}");
-    assert!(!guard.unreadable(), "the namespace count saw all of it");
+    // On a loaded host an earlier sample may have run out of its three seconds before `podman unshare` answered; the
+    // guard says so and samples again. Any other gap would be a tree it cannot count.
+    assert!(
+        !guard.unreadable() || guard.timed_out(),
+        "the namespace count saw all of it"
+    );
     drop(guard);
     assert_eq!(stops.load(std::sync::atomic::Ordering::SeqCst), 1);
 

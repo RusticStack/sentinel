@@ -113,21 +113,16 @@ struct Fixture {
     server: Server,
 }
 
-fn prerequisites() -> bool {
+fn prerequisites() {
     for tool in ["git", "python3", "openssl"] {
-        let ok = Command::new("sh")
+        let found = Command::new("sh")
             .args(["-c", &format!("command -v {tool}")])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
-        if !ok {
-            eprintln!("resolution verification requires {tool}; skipping");
-            return false;
-        }
+            .is_ok_and(|s| s.success());
+        assert!(found, "resolution verification requires {tool}");
     }
-    true
 }
 
 fn authority(remote: &str) -> String {
@@ -536,16 +531,14 @@ impl Fixture {
 
 #[test]
 fn a_push_resolves_through_the_policy_and_dispatches_with_exact_provenance() {
-    if !prerequisites() {
-        return;
-    }
+    prerequisites();
     let f = fixture();
     let head = f.commits[1].clone();
     let accepted = f.accept_push("push-1", REF, &f.commits[0], &head);
     let delivery = f.validate(accepted);
     assert_eq!(delivery.state, State::Ready);
     let (outcome, delivery) = f.resolve(accepted);
-    let Outcome::Dispatched { run } = outcome else {
+    let Outcome::Dispatched { run, .. } = outcome else {
         panic!("expected a dispatch, got {outcome:?}");
     };
     assert_eq!(delivery.state, State::Dispatched);
@@ -590,9 +583,7 @@ fn a_push_resolves_through_the_policy_and_dispatches_with_exact_provenance() {
 
 #[test]
 fn out_of_order_pushes_never_dispatch_behind_or_cancel_the_tip() {
-    if !prerequisites() {
-        return;
-    }
+    prerequisites();
     let f = fixture();
     let repo_git = Repo {
         git: f.dir.path().join("repo"),
@@ -607,7 +598,7 @@ fn out_of_order_pushes_never_dispatch_behind_or_cancel_the_tip() {
     let tip = f.accept_push("push-d", REF, &c, &d);
     let _ = f.validate(tip);
     let (outcome, _) = f.resolve(tip);
-    let Outcome::Dispatched { run: tip_run } = outcome else {
+    let Outcome::Dispatched { run: tip_run, .. } = outcome else {
         panic!("the tip dispatches: {outcome:?}");
     };
     let stale = f.accept_push("push-b", REF, &a, &b);
@@ -646,9 +637,7 @@ fn out_of_order_pushes_never_dispatch_behind_or_cancel_the_tip() {
 /// jobs and its own check namespace, and a pipeline declared for another trigger is untouched.
 #[test]
 fn one_push_runs_every_named_pipeline_it_matches() {
-    if !prerequisites() {
-        return;
-    }
+    prerequisites();
     let f = fixture();
     let repo_git = Repo {
         git: f.dir.path().join("repo"),
@@ -681,7 +670,7 @@ pipelines:
     let delivery = f.accept_push("push-many", REF, &base, &head);
     let _ = f.validate(delivery);
     let (outcome, row) = f.resolve(delivery);
-    let Outcome::Dispatched { run: named_run } = outcome else {
+    let Outcome::Dispatched { run: named_run, .. } = outcome else {
         panic!("a push the document declares dispatches: {outcome:?}");
     };
     assert_eq!(row.state, State::Dispatched);
@@ -739,18 +728,59 @@ pipelines:
     assert_eq!(runs[0].0, named_run);
 }
 
+#[test]
+fn a_pipeline_that_cannot_run_does_not_stop_the_others_of_its_document() {
+    prerequisites();
+    let f = fixture();
+    let repo_git = Repo {
+        git: f.dir.path().join("repo"),
+    };
+    let named = |name: &str, image: &str| {
+        format!(
+            "  {name}:\n    on: [push]\n    jobs:\n      work:\n        image: {image}\n        steps: [{{ id: s, run: 'true' }}]\n"
+        )
+    };
+    let document = format!(
+        "schema: 1\npipelines:\n{}{}",
+        named("check", IMAGE),
+        named("release", "busybox:latest"),
+    );
+    let base = repo_git.rev("HEAD");
+    let head = repo_git.commit("partial", &[(".sentinel.yml", &document)]);
+    let delivery = f.accept_push("push-partial", REF, &base, &head);
+    let _ = f.validate(delivery);
+    let (outcome, row) = f.resolve(delivery);
+    let Outcome::Dispatched { run, refused } = outcome else {
+        panic!("the pipeline that can run does: {outcome:?}");
+    };
+    let refused = refused.expect("the other one is named");
+    assert!(
+        refused.starts_with("pipelines.release: jobs.work.image: "),
+        "{refused}"
+    );
+    assert_eq!(row.run, Some(run));
+    assert_eq!(row.reason.as_deref(), Some(intake::PIPELINES_REFUSED));
+    let ran: Vec<Option<String>> = f
+        .store
+        .read(|c| {
+            Ok(c.prepare("SELECT pipeline FROM runs")?
+                .query_map([], |r| r.get(0))?
+                .collect::<Result<_, _>>()?)
+        })
+        .unwrap();
+    assert_eq!(ran, [Some("check".to_owned())]);
+}
+
 /// A wildcard-admitted push is unprotected: anyone with push rights to any branch could produce it.
 #[test]
 fn a_push_is_protected_only_for_a_ref_the_binding_names_exactly() {
     use sentinel_protocol::cache::Trust;
-    if !prerequisites() {
-        return;
-    }
+    prerequisites();
     let f = fixture();
     let accepted = f.accept_push("push-trust", REF, &f.commits[0], &f.commits[1]);
     let _ = f.validate(accepted);
     let (outcome, _) = f.resolve(accepted);
-    let Outcome::Dispatched { run } = outcome else {
+    let Outcome::Dispatched { run, .. } = outcome else {
         panic!("expected a dispatch, got {outcome:?}");
     };
     let repo = f.repo;
@@ -793,9 +823,7 @@ fn a_push_is_protected_only_for_a_ref_the_binding_names_exactly() {
 
 #[test]
 fn the_policy_refuses_branches_it_does_not_declare() {
-    if !prerequisites() {
-        return;
-    }
+    prerequisites();
     let f = fixture();
     let accepted = f.accept_push("dev-1", "refs/heads/dev", &f.commits[1], &f.commits[2]);
     let _ = f.validate(accepted);
@@ -806,14 +834,12 @@ fn the_policy_refuses_branches_it_does_not_declare() {
 
 #[test]
 fn tags_are_peeled_to_their_commit_for_checkout() {
-    if !prerequisites() {
-        return;
-    }
+    prerequisites();
     let f = fixture();
     let accepted = f.accept_push("tag-1", "refs/tags/v1", &"0".repeat(40), &f.tag_object);
     let _ = f.validate(accepted);
     let (outcome, _) = f.resolve(accepted);
-    let Outcome::Dispatched { run } = outcome else {
+    let Outcome::Dispatched { run, .. } = outcome else {
         panic!("expected a tag dispatch, got {outcome:?}");
     };
     let spec = f.spec_of(run);
@@ -828,9 +854,7 @@ fn tags_are_peeled_to_their_commit_for_checkout() {
 
 #[test]
 fn missing_invalid_and_unpinned_sources_settle_explicitly() {
-    if !prerequisites() {
-        return;
-    }
+    prerequisites();
     let f = fixture();
     for (id, commit, reason) in [
         ("missing-1", &f.commits[5], "no_pipeline"),
@@ -850,6 +874,16 @@ fn missing_invalid_and_unpinned_sources_settle_explicitly() {
             ),
             "{id}: {outcome:?}"
         );
+        let detail = outcome.into_detail();
+        let expected = match reason {
+            "pipeline_invalid" => Some("on: required"),
+            "image_unpinned" => Some("jobs.build.image: "),
+            _ => None,
+        };
+        assert_eq!(detail.is_some(), expected.is_some(), "{id}: {detail:?}");
+        if let (Some(detail), Some(expected)) = (&detail, expected) {
+            assert!(detail.starts_with(expected), "{id}: {detail}");
+        }
         assert_eq!(row.state, State::Failed);
         assert_eq!(row.reason.as_deref(), Some(reason));
         let runs: i64 = f
@@ -862,9 +896,7 @@ fn missing_invalid_and_unpinned_sources_settle_explicitly() {
 
 #[test]
 fn an_unreachable_remote_retries_within_the_attempt_budget() {
-    if !prerequisites() {
-        return;
-    }
+    prerequisites();
     let mut f = fixture();
     let _ = f.server.0.kill();
     let accepted = f.accept_push("offline-1", REF, &f.commits[0], &f.commits[1]);
@@ -1154,9 +1186,7 @@ fn app_resolver(f: &Fixture, name: &str, fetch: Arc<dyn Fetch>) -> (Resolver, Gi
 
 #[test]
 fn a_same_repository_pull_request_dispatches_at_the_tested_merge() {
-    if !prerequisites() {
-        return;
-    }
+    prerequisites();
     let f = fixture();
     let merge = "e".repeat(40);
     let head = "c".repeat(40);
@@ -1173,7 +1203,7 @@ fn a_same_repository_pull_request_dispatches_at_the_tested_merge() {
     let accepted = f.accept_pr("pr-1", GITHUB_REPO_ID, None);
     let _ = f.validate(accepted);
     let (outcome, _) = f.resolve_with(&resolver, accepted);
-    let Outcome::Dispatched { run } = outcome else {
+    let Outcome::Dispatched { run, .. } = outcome else {
         panic!("expected a pull-request dispatch, got {outcome:?}");
     };
     let spec = f.spec_of(run);
@@ -1198,9 +1228,7 @@ fn a_same_repository_pull_request_dispatches_at_the_tested_merge() {
 
 #[test]
 fn a_fork_or_unmergeable_pull_request_is_refused_before_any_fetch() {
-    if !prerequisites() {
-        return;
-    }
+    prerequisites();
     let f = fixture();
     let accepted = f.accept_pr("pr-fork", 999, Some(&"e".repeat(40)));
     let _ = f.validate(accepted);
@@ -1244,9 +1272,7 @@ fn a_fork_or_unmergeable_pull_request_is_refused_before_any_fetch() {
 
 #[test]
 fn a_generic_binding_without_an_app_association_cannot_claim_a_pull_request() {
-    if !prerequisites() {
-        return;
-    }
+    prerequisites();
     let f = fixture();
     let merge = "e".repeat(40);
     let head_sha = "c".repeat(40);
@@ -1299,9 +1325,7 @@ fn a_generic_binding_without_an_app_association_cannot_claim_a_pull_request() {
 
 #[test]
 fn a_checks_requested_merge_group_dispatches_one_run_at_the_stated_commit() {
-    if !prerequisites() {
-        return;
-    }
+    prerequisites();
     let f = fixture();
     let head = "e".repeat(40);
     let base = "d".repeat(40);
@@ -1310,7 +1334,7 @@ fn a_checks_requested_merge_group_dispatches_one_run_at_the_stated_commit() {
     let accepted = f.accept_merge_group("mg-1", "checks_requested", &head, &base);
     let _ = f.validate(accepted);
     let (outcome, row) = f.resolve_with(&resolver, accepted);
-    let Outcome::Dispatched { run } = outcome else {
+    let Outcome::Dispatched { run, .. } = outcome else {
         panic!("expected a merge-group dispatch, got {outcome:?}");
     };
     assert_eq!(
@@ -1371,9 +1395,7 @@ fn a_checks_requested_merge_group_dispatches_one_run_at_the_stated_commit() {
 
 #[test]
 fn a_redelivered_merge_group_runs_nothing_a_second_time() {
-    if !prerequisites() {
-        return;
-    }
+    prerequisites();
     let f = fixture();
     let head = "e".repeat(40);
     let base = "d".repeat(40);
@@ -1412,9 +1434,7 @@ fn a_redelivered_merge_group_runs_nothing_a_second_time() {
 
 #[test]
 fn a_destroyed_merge_group_cancels_its_run_and_nothing_else() {
-    if !prerequisites() {
-        return;
-    }
+    prerequisites();
     let f = fixture();
     let head = "e".repeat(40);
     let base = "d".repeat(40);
@@ -1424,13 +1444,13 @@ fn a_destroyed_merge_group_cancels_its_run_and_nothing_else() {
     let kept = f.accept_merge_group("mg-keep", "checks_requested", &other_head, &base);
     let _ = f.validate(kept);
     let (kept_outcome, _) = f.resolve_with(&resolver, kept);
-    let Outcome::Dispatched { run: kept_run } = kept_outcome else {
+    let Outcome::Dispatched { run: kept_run, .. } = kept_outcome else {
         panic!("{kept_outcome:?}");
     };
     let gone = f.accept_merge_group("mg-gone", "checks_requested", &head, &base);
     let _ = f.validate(gone);
     let (gone_outcome, _) = f.resolve_with(&resolver, gone);
-    let Outcome::Dispatched { run: gone_run } = gone_outcome else {
+    let Outcome::Dispatched { run: gone_run, .. } = gone_outcome else {
         panic!("{gone_outcome:?}");
     };
     // A delivery of the group still waiting when the destroy lands is closed with
@@ -1478,9 +1498,7 @@ fn a_destroyed_merge_group_cancels_its_run_and_nothing_else() {
 
 #[test]
 fn unreadable_and_unknown_merge_groups_are_refused_with_a_reason() {
-    if !prerequisites() {
-        return;
-    }
+    prerequisites();
     let f = fixture();
     let head = "e".repeat(40);
     let base = "d".repeat(40);
@@ -1528,9 +1546,7 @@ fn unreadable_and_unknown_merge_groups_are_refused_with_a_reason() {
 
 #[test]
 fn a_generic_binding_cannot_run_a_merge_group() {
-    if !prerequisites() {
-        return;
-    }
+    prerequisites();
     let f = fixture();
     let head = "e".repeat(40);
     let base = "d".repeat(40);
@@ -1613,9 +1629,7 @@ impl Fetch for UnreadableHead {
 
 #[test]
 fn a_revoked_binding_settles_with_a_reason() {
-    if !prerequisites() {
-        return;
-    }
+    prerequisites();
     let f = fixture();
     let accepted = f.accept_push("gone-1", REF, &f.commits[0], &f.commits[1]);
     let _ = f.validate(accepted);
@@ -1655,9 +1669,7 @@ fn a_revoked_binding_settles_with_a_reason() {
 
 #[test]
 fn a_polled_ref_observation_becomes_a_real_dispatch() {
-    if !prerequisites() {
-        return;
-    }
+    prerequisites();
     let f = fixture();
     let repo = f.repo;
     f.store
@@ -1739,7 +1751,7 @@ fn a_polled_ref_observation_becomes_a_real_dispatch() {
     let delivery = f.validate(delivery.id);
     assert_eq!(delivery.state, State::Ready);
     let (outcome, delivery) = f.resolve(delivery.id);
-    let Outcome::Dispatched { run } = outcome else {
+    let Outcome::Dispatched { run, .. } = outcome else {
         panic!("expected a dispatch, got {outcome:?}");
     };
     assert_eq!(delivery.state, State::Dispatched);
@@ -1755,9 +1767,7 @@ fn a_polled_ref_observation_becomes_a_real_dispatch() {
 /// Jobs are stamped at creation, not with the resolution's start time, or the fetch counts as queue time.
 #[test]
 fn a_dispatched_job_is_ready_from_its_creation_not_from_resolution_start() {
-    if !prerequisites() {
-        return;
-    }
+    prerequisites();
     let f = fixture();
     let accepted = f.accept_push("push-ready", REF, &f.commits[0], &f.commits[1]);
     let delivery = f.validate(accepted);
@@ -1766,7 +1776,7 @@ fn a_dispatched_job_is_ready_from_its_creation_not_from_resolution_start() {
         .resolver
         .resolve(&delivery, UnixMillis(before.0 - 5_000))
         .unwrap();
-    let Outcome::Dispatched { run } = outcome else {
+    let Outcome::Dispatched { run, .. } = outcome else {
         panic!("expected a dispatch, got {outcome:?}");
     };
     let (queued, created): (i64, i64) = f

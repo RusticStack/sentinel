@@ -377,6 +377,12 @@ pub enum SourceCommand {
         #[arg(long)]
         tenant: String,
     },
+    /// Release an installation from its tenant so another one can bind it; a
+    /// GitHub-backed tenant without another installation becomes app-managed
+    UnbindInstallation {
+        #[arg(long)]
+        installation: String,
+    },
     RemoveInstallation {
         #[arg(long)]
         installation: String,
@@ -1167,6 +1173,40 @@ pub enum AccountCommand {
     Reject {
         #[command(flatten)]
         data: DataDir,
+        #[arg(long)]
+        user: String,
+    },
+    /// Suspend an approved account: it cannot sign in, and its sessions, API
+    /// credentials and OAuth grants end now
+    Suspend {
+        #[command(flatten)]
+        data: DataDir,
+        /// A local username, a `usr_` identifier or the address it claims
+        #[arg(long)]
+        user: String,
+    },
+    /// Let a suspended account sign in again; what was revoked stays revoked
+    Reactivate {
+        #[command(flatten)]
+        data: DataDir,
+        /// A local username, a `usr_` identifier or the address it claims
+        #[arg(long)]
+        user: String,
+    },
+    /// Make an active account a platform administrator, signing it out
+    Promote {
+        #[command(flatten)]
+        data: DataDir,
+        /// A local username, a `usr_` identifier or the address it claims
+        #[arg(long)]
+        user: String,
+    },
+    /// Withdraw platform administration from an account, signing it out; the
+    /// last active platform administrator keeps it
+    Demote {
+        #[command(flatten)]
+        data: DataDir,
+        /// A local username, a `usr_` identifier or the address it claims
         #[arg(long)]
         user: String,
     },

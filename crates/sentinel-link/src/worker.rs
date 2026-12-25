@@ -14,7 +14,9 @@ use sentinel_protocol::negotiate::{Hello, PROFILE_MIN, Profile};
 use crate::{
     Error, Result,
     identity::Identity,
-    session::{self, Capacity, Executor, Link, Sender, TransportSource, TransportStats},
+    session::{
+        self, Capacity, Executor, Link, LoadSource, Sender, TransportSource, TransportStats,
+    },
     tls,
 };
 
@@ -24,6 +26,7 @@ pub struct Handle {
     link: Mutex<Option<Sender>>,
     sessions: std::sync::atomic::AtomicU64,
     transport: Mutex<Option<TransportSource>>,
+    load: Mutex<Option<LoadSource>>,
 }
 
 impl Handle {
@@ -48,6 +51,15 @@ impl Handle {
 
     pub fn set_transport_source(&self, source: TransportSource) {
         *self.transport.lock().unwrap_or_else(|p| p.into_inner()) = Some(source);
+    }
+
+    /// Where the host's load comes from; without one the profile's figure stands for as long as the worker runs.
+    pub fn set_load_source(&self, source: LoadSource) {
+        *self.load.lock().unwrap_or_else(|p| p.into_inner()) = Some(source);
+    }
+
+    fn load_source(&self) -> Option<LoadSource> {
+        self.load.lock().unwrap_or_else(|p| p.into_inner()).clone()
     }
 
     fn transport_source(&self) -> Option<TransportSource> {
@@ -104,6 +116,7 @@ pub fn session(
     welcomed: &AtomicBool,
     on_event: &dyn Fn(Event),
 ) -> Result<()> {
+    let ready = executor.ready();
     let mut link: Link = session::connect(
         config.controller,
         client,
@@ -111,7 +124,11 @@ pub fn session(
         &config.name,
         config.hello.clone(),
         enrollment,
-        config.capacity,
+        if ready {
+            config.capacity
+        } else {
+            Capacity::default()
+        },
     )?;
     handle
         .sessions
@@ -123,6 +140,12 @@ pub fn session(
             profile.availability.images = availability.images;
             profile.availability.cache_bytes = availability.cache_bytes;
             link.set_availability_sent(version);
+        }
+        if let Some(source) = handle.load_source() {
+            if let Some(load) = source() {
+                profile.availability.load_ns = load;
+            }
+            link.set_load_source(source);
         }
         link.send_profile(&profile)?;
         let source = handle.transport_source();
@@ -156,7 +179,7 @@ pub fn session(
                 ^ u64::from_le_bytes(config.worker.as_bytes()[8..].try_into().expect("8 bytes"));
             scope.spawn(move || serve_bulk(&dialer, bulk, executor, &gate, seed));
         }
-        let outcome = link.run(executor, || handle.stopped());
+        let outcome = link.run(executor, || handle.stopped() || executor.ready() != ready);
         stop_bulk.store(true, Ordering::Release);
         if let Some(closer) = bulk_close {
             closer.close();
@@ -219,6 +242,9 @@ fn serve_bulk(
     }
 }
 
+/// Keeps a session with the controller until the handle is stopped. A lost, refused or unreachable controller is
+/// dialed again with back-off; only a refusal the operator has to resolve ([`session::Rejection::permanent`])
+/// is returned.
 pub fn run(
     config: Config,
     identity: Identity,
@@ -250,17 +276,13 @@ pub fn run(
             enrollment = None;
         }
         // close_notify is trusted as deliberate: it is encrypted under the handshake
-        // the pinned certificate authenticated, so it cannot be forged on the path.
-        let closed = matches!(outcome, Err(Error::Closed));
+        // the pinned certificate authenticated, so it cannot be forged on the path. A session this
+        // side ended while it is not stopping is redialed for the new capacity.
+        let closed = matches!(outcome, Ok(()) | Err(Error::Closed));
         match outcome {
-            Ok(()) => return Ok(()),
-            Err(Error::Rejected(session::Rejection::Unavailable)) if !handle.stopped() => {
-                on_event(Event::Disconnected(Error::Rejected(
-                    session::Rejection::Unavailable,
-                )));
-            }
-            Err(Error::Rejected(why)) => return Err(Error::Rejected(why)),
-            Err(_) if handle.stopped() => return Ok(()),
+            Err(Error::Rejected(why)) if why.permanent() => return Err(Error::Rejected(why)),
+            _ if handle.stopped() => return Ok(()),
+            Ok(()) => {}
             Err(error) => on_event(Event::Disconnected(error)),
         }
         if started.elapsed() >= STABLE_SESSION || closed {

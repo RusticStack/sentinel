@@ -9,12 +9,13 @@ use sentinel_core::{
 
 use crate::{
     Error, Result, Store,
-    local_auth::{Event, audit},
+    local_auth::{Event, audit, audit_flood, record_flood},
 };
 
 const DAY_MS: i64 = 24 * 60 * 60 * 1000;
 pub const DEFAULT_INVITATION_MS: i64 = 7 * DAY_MS;
 pub const MAX_INVITATION_MS: i64 = 30 * DAY_MS;
+pub const INVITATION_RETAIN_MS: i64 = 7 * DAY_MS;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -411,6 +412,7 @@ pub(crate) struct Usable {
     pub host_local: bool,
 }
 
+#[derive(Clone, Copy)]
 pub(crate) enum Select {
     Digest([u8; 32]),
     Id(InvitationId),
@@ -497,6 +499,22 @@ pub(crate) fn usable_invitation(
         email,
         host_local,
     }))
+}
+
+fn invitation_for_identity(
+    conn: &Connection,
+    provider: &str,
+    subject: &str,
+    now: UnixMillis,
+) -> Result<Option<InvitationId>> {
+    conn.prepare_cached(concat!(
+        usable_sql!("i.provider = ?1 AND i.subject = ?3 AND i.email IS NULL"),
+        " ORDER BY i.created_ms, i.id LIMIT 1"
+    ))?
+    .query_row(params![provider, now.0, subject], |r| r.get(0))
+    .optional()?
+    .map(|id| InvitationId::from_bytes(id).map_err(|_| Error::Corrupt("invitation id")))
+    .transpose()
 }
 
 pub fn tenant_is_github_backed(conn: &Connection, tenant: TenantId) -> Result<bool> {
@@ -753,6 +771,63 @@ pub(crate) fn generated_username(user: UserId) -> String {
     name
 }
 
+struct Admissible {
+    /// Spent when the account is created.
+    redeemed: Option<Usable>,
+    /// Rides on the verification link and is spent when the invited mailbox is proved.
+    deferred: Option<InvitationId>,
+}
+
+/// What the registration policy and the presented invitation say about an applicant, before anything
+/// is looked up about the applicant itself.
+fn admissible(
+    conn: &Connection,
+    presented: Option<Select>,
+    identity: Option<(&str, &str)>,
+    email: Option<&str>,
+    now: UnixMillis,
+) -> Result<std::result::Result<Admissible, Refusal>> {
+    let registration = policy(conn)?.registration;
+    if registration == Registration::Closed {
+        return Ok(Err(Refusal::RegistrationClosed));
+    }
+    let Some(selected) = presented else {
+        return Ok(if registration == Registration::InviteOnly {
+            Err(Refusal::InvitationRequired)
+        } else {
+            Ok(Admissible {
+                redeemed: None,
+                deferred: None,
+            })
+        });
+    };
+    let Some(found) = usable_invitation(conn, selected, now)? else {
+        return Ok(Err(Refusal::InvitationUnusable));
+    };
+    if let Some((provider, subject)) = &found.identity
+        && identity != Some((provider, subject))
+    {
+        return Ok(Err(Refusal::InvitationUnusable));
+    }
+    let Some(invited) = found.email.as_deref() else {
+        return Ok(Ok(Admissible {
+            redeemed: Some(found),
+            deferred: None,
+        }));
+    };
+    let open = match found.tenant {
+        Some(tenant) => tenant_is_open(conn, tenant)?,
+        None => true,
+    };
+    if email != Some(invited) || !open {
+        return Ok(Err(Refusal::InvitationUnusable));
+    }
+    Ok(Ok(Admissible {
+        redeemed: None,
+        deferred: Some(found.id),
+    }))
+}
+
 pub fn register_with(
     store: &Store,
     applicant: Applicant<'_>,
@@ -760,7 +835,63 @@ pub fn register_with(
     key: Option<std::sync::Arc<sentinel_auth::sealed::Key>>,
     now: UnixMillis,
 ) -> Result<Admission> {
+    let presented = invitation.map(|secret| Select::Digest(secret.digest().0));
+    apply(store, applicant, presented, key, now)
+}
+
+/// Admits the holder of a provider account the caller has just verified, when an unspent invitation
+/// names that account. The verified identity stands in for the invitation's secret, which binds to it.
+pub(crate) fn admit_identity(
+    store: &Store,
+    provider: &str,
+    subject: &str,
+    display_name: &str,
+    now: UnixMillis,
+) -> Result<Option<UserId>> {
+    let Some(invitation) =
+        store.read(|conn| invitation_for_identity(conn, provider, subject, now))?
+    else {
+        return Ok(None);
+    };
+    let applicant = Applicant::External {
+        display_name,
+        provider,
+        subject,
+    };
+    match apply(store, applicant, Some(Select::Id(invitation)), None, now)? {
+        Admission::Admitted(user) => Ok(Some(user)),
+        Admission::Pending(_) | Admission::Refused(_) => Ok(None),
+    }
+}
+
+fn apply(
+    store: &Store,
+    applicant: Applicant<'_>,
+    presented: Option<Select>,
+    key: Option<std::sync::Arc<sentinel_auth::sealed::Key>>,
+    now: UnixMillis,
+) -> Result<Admission> {
     let display_name = applicant.display_name().to_owned();
+    let (provider, subject, address) = match applicant {
+        Applicant::Local { .. } => (None, None, None),
+        Applicant::Email { email, .. } => (None, None, Some(crate::email::normalize(email)?)),
+        Applicant::External {
+            provider, subject, ..
+        } => (Some(provider.to_owned()), Some(subject.to_owned()), None),
+    };
+    let identity = provider.as_deref().zip(subject.as_deref());
+    // Asked before the password is hashed, so a refused stranger costs neither a hash nor the writer.
+    if let Err(refusal) =
+        store.read(|conn| admissible(conn, presented, identity, address.as_deref(), now))?
+    {
+        record_flood(
+            store,
+            Event::RegistrationRefused,
+            None,
+            Some(format!("{refusal:?}")),
+        )?;
+        return Ok(Admission::Refused(refusal));
+    }
     let (username, phc, provider, subject, email) = match applicant {
         Applicant::Local {
             username, password, ..
@@ -769,73 +900,19 @@ pub fn register_with(
             let phc = password::hash(password).map_err(|_| Error::InvalidInput("password"))?;
             (Some(username), Some(phc), None, None, None)
         }
-        Applicant::Email {
-            email, password, ..
-        } => {
-            let email = crate::email::normalize(email)?;
+        Applicant::Email { password, .. } => {
             let phc = password::hash(password).map_err(|_| Error::InvalidInput("password"))?;
-            (None, Some(phc), None, None, Some(email))
+            (None, Some(phc), None, None, address)
         }
-        Applicant::External {
-            provider, subject, ..
-        } => (
-            None,
-            None,
-            Some(provider.to_owned()),
-            Some(subject.to_owned()),
-            None,
-        ),
+        Applicant::External { .. } => (None, None, provider, subject, None),
     };
-    let presented = invitation.map(Secret::digest);
     let outcome = store.writer().write(move |tx| {
-        // Read inside the writer so a policy change committed in flight decides this application.
-        let policy = policy(tx)?;
-        if policy.registration == Registration::Closed {
-            return refuse(tx, Refusal::RegistrationClosed);
-        }
-
-        let (redeemed, deferred) = match presented {
-            Some(digest) => {
-                let Some(found) = usable_invitation(tx, Select::Digest(digest.0), now)? else {
-                    return refuse(tx, Refusal::InvitationUnusable);
-                };
-                if let Some((bound_provider, bound_subject)) = &found.identity
-                    && (provider.as_ref() != Some(bound_provider)
-                        || subject.as_ref() != Some(bound_subject))
-                {
-                    return refuse(tx, Refusal::InvitationUnusable);
-                }
-                enum Addressed {
-                    No,
-                    ToApplicant,
-                    ToSomeoneElse,
-                }
-                let addressed = match (found.email.as_deref(), email.as_deref()) {
-                    (None, _) => Addressed::No,
-                    (Some(to), Some(applied)) if to == applied => Addressed::ToApplicant,
-                    _ => Addressed::ToSomeoneElse,
-                };
-                match addressed {
-                    Addressed::No => (Some(found), None),
-                    Addressed::ToApplicant => {
-                        if let Some(tenant) = found.tenant
-                            && !tenant_is_open(tx, tenant)?
-                        {
-                            return refuse(tx, Refusal::InvitationUnusable);
-                        }
-                        (None, Some(found.id))
-                    }
-                    Addressed::ToSomeoneElse => {
-                        return refuse(tx, Refusal::InvitationUnusable);
-                    }
-                }
-            }
-            None => {
-                if policy.registration == Registration::InviteOnly {
-                    return refuse(tx, Refusal::InvitationRequired);
-                }
-                (None, None)
-            }
+        // Judged again inside the writer so a policy change committed in flight decides this application.
+        let identity = provider.as_deref().zip(subject.as_deref());
+        let (redeemed, deferred) = match admissible(tx, presented, identity, email.as_deref(), now)?
+        {
+            Ok(Admissible { redeemed, deferred }) => (redeemed, deferred),
+            Err(refusal) => return refuse(tx, refusal),
         };
 
         let taken: bool = match (&username, &provider, &subject, &email) {
@@ -928,12 +1005,10 @@ pub fn register_with(
 }
 
 fn refuse(tx: &Transaction<'_>, reason: Refusal) -> Result<Admission> {
-    audit(
+    audit_flood(
         tx,
         Event::RegistrationRefused,
         None,
-        None,
-        false,
         Some(&format!("{reason:?}")),
     )?;
     Ok(Admission::Refused(reason))
@@ -1005,6 +1080,8 @@ pub fn reject(
 pub struct Application {
     pub user: UserId,
     pub display_name: String,
+    /// The address the applicant claims, and whether they proved it.
+    pub email: Option<(String, bool)>,
     pub applied: UnixMillis,
 }
 
@@ -1014,7 +1091,7 @@ pub fn pending(conn: &Connection, authority: Authority, limit: u16) -> Result<Ve
     }
     authority.require_platform(conn)?;
     let mut stmt = conn.prepare_cached(
-        "SELECT id, display_name, created_ms FROM users
+        "SELECT id, display_name, created_ms, email, email_verified_ms IS NOT NULL FROM users
          WHERE kind = 0 AND status = 0 ORDER BY created_ms, id LIMIT ?1",
     )?;
     let rows = stmt.query_map([limit], |r| {
@@ -1022,6 +1099,8 @@ pub fn pending(conn: &Connection, authority: Authority, limit: u16) -> Result<Ve
             r.get::<_, [u8; 16]>(0)?,
             r.get::<_, String>(1)?,
             r.get::<_, i64>(2)?,
+            r.get::<_, Option<String>>(3)?,
+            r.get::<_, bool>(4)?,
         ))
     })?;
     rows.map(|row| {
@@ -1029,6 +1108,7 @@ pub fn pending(conn: &Connection, authority: Authority, limit: u16) -> Result<Ve
         Ok(Application {
             user: UserId::from_bytes(row.0).map_err(|_| Error::Corrupt("user_id"))?,
             display_name: row.1,
+            email: row.3.map(|email| (email, row.4)),
             applied: UnixMillis(row.2),
         })
     })
@@ -1134,41 +1214,25 @@ pub fn bind_installation(
     )
 }
 
-pub fn unbind_installation(
+/// Host-local: returns the installation to known but unbound, so another tenant can bind it.
+pub fn unbind_installation_trusted(
     tx: &Transaction<'_>,
-    principal: Principal,
     installation: InstallationId,
     now: UnixMillis,
 ) -> Result<()> {
-    let _ = now;
     let tenant: Option<[u8; 16]> = tx
         .prepare_cached("SELECT tenant_id FROM installations WHERE id = ?1")?
         .query_row([installation.as_bytes()], |r| r.get(0))
         .optional()?
         .ok_or(Error::NotFound)?;
-    let tenant = tenant.ok_or(Error::NotFound)?;
-    if crate::auth::require_platform_admin(tx, principal).is_err() {
-        let tenant = TenantId::from_bytes(tenant).map_err(|_| Error::Corrupt("tenant_id"))?;
-        crate::auth::require_tenant_admin(tx, principal, tenant).map_err(|_| Error::NotFound)?;
-    }
+    let tenant = TenantId::from_bytes(tenant.ok_or(Error::NotFound)?)
+        .map_err(|_| Error::Corrupt("tenant_id"))?;
     tx.execute(
         "UPDATE installations SET tenant_id = NULL, bound_by = NULL, bound_ms = NULL WHERE id = ?1",
         [installation.as_bytes()],
     )?;
-    crate::github_members::installation_released(
-        tx,
-        TenantId::from_bytes(tenant).map_err(|_| Error::Corrupt("tenant_id"))?,
-        Some(principal.user),
-        now,
-    )?;
-    audit(
-        tx,
-        Event::InstallationUnbound,
-        Some(principal.user),
-        None,
-        false,
-        None,
-    )
+    crate::github_members::installation_released(tx, tenant, None, now)?;
+    audit(tx, Event::InstallationUnbound, None, None, true, None)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1264,14 +1328,14 @@ pub fn installations(
     .collect()
 }
 
+/// Removes invitations, with the addresses they name, `INVITATION_RETAIN_MS` after they expired. A spent
+/// or revoked one goes at the same time, so an administrator's list keeps showing what became of it.
 pub fn purge_expired_invitations(store: &Store, now: UnixMillis, limit: u32) -> Result<usize> {
     store.writer().write(move |tx| {
         let removed = tx.execute(
             "DELETE FROM invitations WHERE token_digest IN
-             (SELECT token_digest FROM invitations
-              WHERE expires_ms <= ?1 OR redeemed_ms IS NOT NULL OR revoked_ms IS NOT NULL
-              LIMIT ?2)",
-            params![now.0, limit],
+             (SELECT token_digest FROM invitations WHERE expires_ms <= ?1 LIMIT ?2)",
+            params![now.0.saturating_sub(INVITATION_RETAIN_MS), limit],
         )?;
         Ok(removed)
     })

@@ -90,6 +90,71 @@ fn single_byte_mutations_of_every_fixture_are_handled() {
     assert!(cases >= 6000);
 }
 
+/// The stack of a thread nobody sized, which is what the controller's lanes and request threads run on.
+fn on_a_default_stack(f: impl FnOnce() + Send + 'static) {
+    std::thread::Builder::new()
+        .stack_size(2 << 20)
+        .spawn(f)
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
+fn a_file_of_nothing_but_nesting_is_refused_at_the_depth_limit() {
+    on_a_default_stack(|| {
+        let fill = |unit: &str| unit.repeat(yaml::MAX_PIPELINE_FILE_BYTES / unit.len());
+        let mut stairs = String::new();
+        for depth in 0.. {
+            let line = format!("{}k:\n", " ".repeat(depth));
+            if stairs.len() + line.len() > yaml::MAX_PIPELINE_FILE_BYTES {
+                break;
+            }
+            stairs.push_str(&line);
+        }
+        for (shape, text) in [
+            ("block sequences", fill("- ")),
+            ("explicit keys", fill("? ")),
+            ("sequences of keys", fill("- ? ")),
+            ("indented mappings", stairs),
+            ("sequences in a mapping", format!("jobs:\n  {}", fill("- "))),
+        ] {
+            let text = &text[..text.len().min(yaml::MAX_PIPELINE_FILE_BYTES)];
+            for result in [yaml::load(text).map(drop), yaml::spans(text).map(drop)] {
+                assert_eq!(
+                    result.unwrap_err().kind,
+                    yaml::YamlErrorKind::TooDeep {
+                        limit: yaml::MAX_DEPTH
+                    },
+                    "{shape}"
+                );
+            }
+            assert!(compile_str(text).is_err(), "{shape}");
+        }
+        for unit in ["[", "{", "[{", "- [", "{a: "] {
+            assert!(yaml::load(&fill(unit)).is_err(), "{unit}");
+        }
+    });
+}
+
+#[test]
+fn a_reported_error_has_its_line_and_no_unvalidated_text() {
+    let report = |text: &str| compile_str(text).unwrap_err().report(text);
+    let misspelt = "schema: 1\non: [push]\njobs:\n  build:\n    image: x\n    stpes: []\n    steps:\n      - id: a\n        run: x\n";
+    let message = report(misspelt);
+    assert!(message.starts_with("line 6: "), "{message}");
+    assert!(message.contains("unknown key `stpes`"), "{message}");
+
+    let misplaced = "schema: 1\non: [push]\njobs:\n  build:\n    image: x\n    hunter2: 1\n    steps:\n      - id: a\n        run: x\n";
+    let message = report(misplaced);
+    assert!(message.starts_with("line 6: "), "{message}");
+    assert!(message.contains("unknown key"), "{message}");
+    assert!(!message.contains("hunter2"), "{message}");
+
+    let message = report("schema: 1\non: [push\n");
+    assert!(message.starts_with("line "), "{message}");
+}
+
 #[test]
 fn hostile_documents_fail_fast_with_structured_errors() {
     let laughs = "a: &a [x, x]\nb: &b [*a, *a]\nc: &c [*b, *b]\nd: [*c, *c]\n";

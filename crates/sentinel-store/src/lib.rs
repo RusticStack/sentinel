@@ -52,6 +52,7 @@ pub mod sources;
 pub mod sources_forge;
 pub mod space;
 pub mod status;
+pub mod sweep;
 pub mod switch;
 pub mod tenancy;
 pub mod tokens;
@@ -253,7 +254,13 @@ pub enum Durability {
 
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Prepared statements one connection keeps. One job's life with the passes beside it uses 50 distinct ones on the writer
+/// and 39 on a reader (`store-cost-bench --modes statements`), 5 to 10 KiB each; a cache they do not fit in compiles most of
+/// them again every time. The rest is room for what sign-in, intake, retention and the interface run on the same connections.
+const STATEMENT_CACHE: usize = 128;
+
 fn configure(conn: &Connection, durability: Durability) -> Result<()> {
+    conn.set_prepared_statement_cache_capacity(STATEMENT_CACHE);
     conn.busy_timeout(BUSY_TIMEOUT)?;
     let sync = match durability {
         Durability::Full => "FULL",
@@ -608,7 +615,12 @@ impl Store {
     }
 
     fn open_through(path: &Path, durability: Durability, vfs: Option<&str>) -> Result<Store> {
-        let path = path.to_path_buf();
+        Self::open_owned(path, durability, vfs, Self::own(path)?)
+    }
+
+    /// Takes the lock that makes this process the database's only owner. Whatever changes the database or the files beside
+    /// it holds the lock first.
+    fn own(path: &Path) -> Result<std::fs::File> {
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -619,13 +631,22 @@ impl Store {
             .write(true)
             .create(true)
             .truncate(false)
-            .open(lock_path(&path))
+            .open(lock_path(path))
             .map_err(Error::Io)?;
         match owner.try_lock() {
-            Ok(()) => {}
-            Err(std::fs::TryLockError::WouldBlock) => return Err(Error::AlreadyOwned),
-            Err(std::fs::TryLockError::Error(e)) => return Err(Error::Io(e)),
+            Ok(()) => Ok(owner),
+            Err(std::fs::TryLockError::WouldBlock) => Err(Error::AlreadyOwned),
+            Err(std::fs::TryLockError::Error(e)) => Err(Error::Io(e)),
         }
+    }
+
+    fn open_owned(
+        path: &Path,
+        durability: Durability,
+        vfs: Option<&str>,
+        owner: std::fs::File,
+    ) -> Result<Store> {
+        let path = path.to_path_buf();
         let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
             | OpenFlags::SQLITE_OPEN_CREATE
             | OpenFlags::SQLITE_OPEN_NO_MUTEX;

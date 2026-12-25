@@ -270,7 +270,16 @@ fn a_check_run_rerequest_requeues_the_terminal_run() {
         .find(|row| row.scope == jobs[0].to_string())
         .unwrap();
     let tx = f.conn.transaction().unwrap();
-    checks::published(&tx, publication.id, publication.seq, 4242, Some(9001), NOW).unwrap();
+    checks::published(
+        &tx,
+        publication.id,
+        publication.seq,
+        4242,
+        Some(9001),
+        NOW,
+        publication.status,
+    )
+    .unwrap();
     tx.commit().unwrap();
     let (outcome, duplicate) = accept(
         &mut f,
@@ -397,7 +406,7 @@ fn a_rerequest_resets_a_canceled_previously_leased_run_without_touching_attempts
     let rows = checks::of_run(&f.conn, tenant, run).unwrap();
     let tx = f.conn.transaction().unwrap();
     for row in rows {
-        checks::published(&tx, row.id, row.seq, 4242, Some(9001), NOW).unwrap();
+        checks::published(&tx, row.id, row.seq, 4242, Some(9001), NOW, row.status).unwrap();
     }
     tx.commit().unwrap();
 
@@ -459,7 +468,16 @@ fn a_rerequest_names_the_run_by_its_create_identity() {
         .unwrap();
     let tx = f.conn.transaction().unwrap();
     checks::create_started(&tx, publication.id, publication.seq, NOW).unwrap();
-    checks::published(&tx, publication.id, publication.seq, 4242, Some(9001), NOW).unwrap();
+    checks::published(
+        &tx,
+        publication.id,
+        publication.seq,
+        4242,
+        Some(9001),
+        NOW,
+        publication.status,
+    )
+    .unwrap();
     tx.commit().unwrap();
     let identity = checks::create_identity(&publication.external_id, publication.seq);
     let (outcome, _) = accept(
@@ -536,7 +554,16 @@ fn a_check_suite_rerequest_resolves_by_suite_including_legacy_rows() {
     let tx = f.conn.transaction().unwrap();
     for (i, row) in rows.iter().enumerate() {
         let suite = if i == 0 { Some(7001) } else { None };
-        checks::published(&tx, row.id, row.seq, 5000 + i as i64, suite, NOW).unwrap();
+        checks::published(
+            &tx,
+            row.id,
+            row.seq,
+            5000 + i as i64,
+            suite,
+            NOW,
+            row.status,
+        )
+        .unwrap();
     }
     tx.commit().unwrap();
     let (outcome, _) = accept(

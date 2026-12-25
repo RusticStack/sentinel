@@ -1593,7 +1593,8 @@ fn a_revoked_worker_holds_nothing_and_its_attempts_are_settled() {
     let settled = store
         .writer()
         .write(|tx| dispatch::reconcile_revoked(tx, at(2_500), None))
-        .unwrap();
+        .unwrap()
+        .done;
     assert_eq!(settled, 2);
     assert_eq!(
         state(&f, acked.job),
@@ -1604,7 +1605,8 @@ fn a_revoked_worker_holds_nothing_and_its_attempts_are_settled() {
         store
             .writer()
             .write(|tx| dispatch::reconcile_revoked(tx, at(2_600), None))
-            .unwrap(),
+            .unwrap()
+            .done,
         0
     );
 }
@@ -1660,7 +1662,8 @@ fn a_revoked_worker_gets_no_spec_hand_back_or_cache_boundary() {
         store
             .writer()
             .write(|tx| dispatch::reconcile_revoked(tx, at(2_500), None))
-            .unwrap(),
+            .unwrap()
+            .done,
         1
     );
 }

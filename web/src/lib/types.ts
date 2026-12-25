@@ -10,6 +10,7 @@ export interface Me {
   scopes: string[];
   stepped_up: boolean;
   mfa: boolean;
+  csrf?: string;
 }
 
 export type NamespaceKind = "personal" | "organization";

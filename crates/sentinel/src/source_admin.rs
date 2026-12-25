@@ -279,6 +279,16 @@ pub fn load_github(
     Ok(github)
 }
 
+/// Loads every policy and GitHub file under `root` that a start would load, and keeps none.
+pub fn check_files(root: &Path) -> Result<(), Error> {
+    load_destinations(root)?;
+    load_runner_policy(root)?;
+    load_app(root)?;
+    load_webhook_secret(root)?;
+    load_sign_in(root)?;
+    Ok(())
+}
+
 pub fn load_destinations(root: &Path) -> Result<Vec<String>, Error> {
     let path = root.join("source-destinations.json");
     if !path.exists() {
@@ -591,6 +601,14 @@ pub fn run(args: &SourceArgs) -> Result<(), Error> {
                 .write(move |tx| registration::bind_installation_trusted(tx, id, tenant, now))
                 .map_err(denied)?;
             sentinel::outln!("{}", serde_json::json!({"bound":true}));
+        }
+        SourceCommand::UnbindInstallation { installation: i } => {
+            let id = installation(i)?;
+            store
+                .writer()
+                .write(move |tx| registration::unbind_installation_trusted(tx, id, now))
+                .map_err(denied)?;
+            sentinel::outln!("{}", serde_json::json!({"bound":false}));
         }
         SourceCommand::GithubBacking { tenant: t, off } => {
             let tenant = tenant(t)?;

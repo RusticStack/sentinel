@@ -151,6 +151,45 @@ fn a_tenant_administrator_changes_membership_without_a_proof_or_a_reason() {
 }
 
 #[test]
+fn making_an_administrator_needs_a_proof_from_everyone() {
+    let (_dir, store, i) = fixture();
+    let promote =
+        |authority: Authority| set_member(&store, i, authority, i.dev, Role::TenantAdmin, None);
+    assert!(matches!(
+        promote(unstepped(i.admin, false)),
+        Err(Error::StepUpRequired)
+    ));
+    promote(stepped(i.admin, false)).unwrap();
+}
+
+#[test]
+fn a_platform_administrator_removes_a_member_only_with_proof_and_reason_on_record() {
+    let (_dir, store, i) = fixture();
+    let remove = |authority: Authority, reason: Option<&'static str>| {
+        store.writer().write(move |tx| {
+            auth::remove_membership_as(tx, authority, i.tenant, i.dev, reason, NOW)
+        })
+    };
+    assert!(matches!(
+        remove(unstepped(i.root, true), Some("incident 7")),
+        Err(Error::StepUpRequired)
+    ));
+    assert!(matches!(
+        remove(stepped(i.root, true), None),
+        Err(Error::InvalidInput("reason"))
+    ));
+    remove(stepped(i.root, true), Some("incident 7")).unwrap();
+    let audit = store.read(|c| local_auth::recent_audit(c, 3)).unwrap();
+    assert_eq!(audit[0].event, Event::MembershipRemoved);
+    let override_row = audit
+        .iter()
+        .find(|row| row.event == Event::PlatformOverride)
+        .expect("the override is audited");
+    assert_eq!(override_row.actor, Some(i.root));
+    assert_eq!(override_row.detail.as_deref(), Some("incident 7"));
+}
+
+#[test]
 fn a_platform_administrator_cannot_grant_themselves_access_without_proof_and_reason() {
     let (_dir, store, i) = fixture();
     for reason in [None, Some("incident 7")] {
@@ -267,13 +306,7 @@ fn probe(store: &Store, i: Ids, target: UserId, adding: bool) -> Vec<Result<(), 
         results.push(set_member(store, i, admin, target, Role::Reader, None));
     }
     let remove = store.writer().write(move |tx| {
-        auth::remove_membership(
-            tx,
-            principal(i.admin, false),
-            i.tenant,
-            target,
-            UnixMillis(NOW.0 + 5),
-        )
+        auth::remove_membership_as(tx, admin, i.tenant, target, None, UnixMillis(NOW.0 + 5))
     });
     results.push(remove);
     results.push(grant(store, i, admin, target, None));

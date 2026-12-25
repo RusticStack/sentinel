@@ -8,7 +8,9 @@ checked-in dependency stores, builds a three-commit repository per recipe
 (base, source edit, dependency edit) and drives five real attempts per
 recipe — **cold**, **warm**, **small-edit**, **changed-dependency**,
 **changed-toolchain** — through `attempt::run` (checkout, pinned pull,
-restore, rootless Podman steps, publish). Every attempt emits one JSONL
+restore, rootless Podman steps, publish). The small-edit case also has
+to print what the edited source says, so a recipe that kept the old
+program is recorded as `blocked`. Every attempt emits one JSONL
 record to `bench/k07-recipes.jsonl` with per-phase timings and per-entry
 cache outcomes; a recipe whose prerequisites cannot run records
 `blocked`, never an invented number.
@@ -50,7 +52,10 @@ invalidation*:
   `GOCACHE`, `CARGO_TARGET_DIR`, the fake compiler's object dir, javac /
   bundler-style output. Keyed `cc-normal-<lockfile hash>`: the stem is
   the namespace, the hash tail the volatile component, so a source edit
-  hits while the tool decides per input what to rebuild.
+  hits while the tool decides per input what to rebuild. Tools that
+  decide by time (Cargo, Maven, make) can, because restored files and
+  unchanged sources get the times they had
+  ([file times](cache.md#file-times)).
 
 ## Environment wiring
 
@@ -83,7 +88,8 @@ meant to carry (`PNPM_HOME`) goes to the job's `/tmp` (a directory on the worksp
   (a hit restores bytes, never a verdict).
 - **small-edit** — a source file changes, lockfile does not: every entry
   hits; the compiler class shows its value as the tool reuses unchanged
-  inputs (fakecc prints `reused`, go/cargo reuse their namespaces).
+  inputs (fakecc prints `reused`, go/cargo reuse their namespaces) and
+  rebuilds the changed one, which the harness checks in the step log.
 - **changed-dependency** — the lockfile moves: `downloads` still hits by
   stem and serves the old blobs the new resolve needs; `dependencies`
   and `compiler` miss on the new tail and republish under it.

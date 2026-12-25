@@ -1,8 +1,11 @@
 //! Tokens are stored as digests. A message carrying a link is kept only as a sealed
 //! outbox row, deleted once Resend accepts it.
 
+use std::sync::Arc;
+
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use sentinel_auth::{
+    password::{self, Verdict},
     sealed::Key,
     secret::{Secret, wipe, wipe_string},
     token,
@@ -11,7 +14,7 @@ use sentinel_core::{InvitationId, MailId, TenantId, UnixMillis, UserId};
 
 use crate::{
     Error, Result, Store,
-    local_auth::{Event, audit},
+    local_auth::{self, Event, Policy, audit},
     registration::{self, Authority},
 };
 
@@ -194,7 +197,7 @@ pub fn set_delivery(
     })
 }
 
-fn sealing_context(id: &MailId) -> [u8; 24] {
+pub(crate) fn sealing_context(id: &MailId) -> [u8; 24] {
     let mut out = [0u8; 24];
     out[..8].copy_from_slice(b"mail/v1:");
     out[8..].copy_from_slice(id.as_bytes());
@@ -296,7 +299,8 @@ fn verification_message(url: &str, secret: &Secret) -> (&'static str, String) {
          \n\
          {url}/verify-email#token={link}\n\
          \n\
-         If this was not you, ignore this message: nothing changes until the link is opened.\n"
+         The page asks for the password chosen at sign-up, unless you are signed in to that account.\n\
+         If this was not you, ignore this message: nothing changes without that password.\n"
     );
     wipe_string(&mut link);
     ("Verify your Sentinel email address", body)
@@ -510,25 +514,51 @@ pub fn resend(
     }
 }
 
+/// Accounts an address-and-password resend compares against, oldest claim first.
+const CLAIMANTS: usize = 3;
+
+/// Sends the link again to the account that claims `email` and has this password. Several accounts
+/// may claim one unverified address, so the address alone does not say whose link is wanted.
+/// Always hashes `CLAIMANTS` times, so the time taken does not tell how many claims exist.
 pub fn resend_for_address(
-    tx: &Transaction<'_>,
-    key: Option<&Key>,
+    store: &Store,
+    key: Option<Arc<Key>>,
     email: &str,
+    password_bytes: &[u8],
     now: UnixMillis,
 ) -> Result<Requested> {
     let email = normalize(email)?;
-    let user: Option<[u8; 16]> = tx
-        .prepare_cached(
-            "SELECT id FROM users WHERE email = ?1 AND email_verified_ms IS NULL AND kind = 0
-             AND status != 2 AND (active = 1 OR status = 0) ORDER BY created_ms DESC, id LIMIT 1",
+    let claims = store.read(|conn| {
+        conn.prepare_cached(
+            "SELECT u.id, c.phc FROM users u JOIN local_credentials c ON c.user_id = u.id
+             WHERE u.email = ?1 AND u.email_verified_ms IS NULL AND u.kind = 0
+             AND u.status != 2 AND (u.active = 1 OR u.status = 0)
+             ORDER BY u.created_ms, u.id LIMIT ?2",
         )?
-        .query_row([&email], |r| r.get(0))
-        .optional()?;
-    let Some(user) = user else {
+        .query_map(params![email, CLAIMANTS as i64], |r| {
+            Ok((r.get::<_, [u8; 16]>(0)?, r.get::<_, String>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(Error::from)
+    })?;
+    let mut owner = None;
+    for at in 0..CLAIMANTS {
+        match claims.get(at) {
+            Some((user, phc)) => {
+                if password::verify(phc, password_bytes) == Verdict::Accepted {
+                    owner = owner.or(Some(*user));
+                }
+            }
+            None => password::spend_equal_work(password_bytes),
+        }
+    }
+    let Some(owner) = owner else {
         return Ok(Requested::Suppressed);
     };
-    let user = UserId::from_bytes(user).map_err(|_| Error::Corrupt("user_id"))?;
-    resend(tx, key, user, now)
+    let owner = UserId::from_bytes(owner).map_err(|_| Error::Corrupt("user_id"))?;
+    store
+        .writer()
+        .write(move |tx| resend(tx, key.as_deref(), owner, now))
 }
 
 pub struct IssuedLink {
@@ -620,11 +650,73 @@ pub enum Confirmation {
         joined: Option<TenantId>,
     },
     Refused,
+    /// The link is good, but nothing showed that whoever opened it owns the account it belongs to.
+    /// The link stays usable.
+    NotOwner,
+    /// The account's password is locked after too many wrong attempts.
+    Locked {
+        until: UnixMillis,
+    },
 }
 
-pub fn confirm(store: &Store, secret: &Secret, now: UnixMillis) -> Result<Confirmation> {
+/// What whoever opened a link presents to show that the account behind it is theirs.
+#[derive(Clone, Copy, Default)]
+pub struct Claimant<'a> {
+    pub signed_in: Option<UserId>,
+    pub password: Option<&'a [u8]>,
+}
+
+/// Opening the link proves the mailbox only: anyone may have asked for an account under this
+/// address. The address is given to the account when the same person also proves the account.
+pub fn confirm(
+    store: &Store,
+    secret: &Secret,
+    claimant: Claimant<'_>,
+    policy: Policy,
+    now: UnixMillis,
+) -> Result<Confirmation> {
     let digest = secret.digest();
+    let owner: Option<([u8; 16], Option<String>, Option<i64>)> = store.read(|conn| {
+        Ok(conn
+            .prepare_cached(
+                "SELECT v.user_id, c.phc, c.locked_until_ms FROM email_verifications v
+                 LEFT JOIN local_credentials c ON c.user_id = v.user_id
+                 WHERE v.token_digest = ?1 AND v.used_ms IS NULL AND v.expires_ms > ?2",
+            )?
+            .query_row(params![digest.0, now.0], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .optional()?)
+    })?;
+    let Some((owner, phc, locked_until)) = owner else {
+        return Ok(Confirmation::Refused);
+    };
+    let owner = UserId::from_bytes(owner).map_err(|_| Error::Corrupt("user_id"))?;
+    let proved = if claimant.signed_in == Some(owner) {
+        None
+    } else {
+        let (Some(phc), Some(presented)) = (phc, claimant.password) else {
+            return Ok(Confirmation::NotOwner);
+        };
+        if let Some(until) = locked_until.filter(|until| *until > now.0) {
+            return Ok(Confirmation::Locked {
+                until: UnixMillis(until),
+            });
+        }
+        if password::verify(&phc, presented) != Verdict::Accepted {
+            store
+                .writer()
+                .write(move |tx| local_auth::refuse_login(tx, owner, &phc, policy, now))?;
+            return Ok(Confirmation::NotOwner);
+        }
+        Some(phc)
+    };
     store.writer().write(move |tx| {
+        if let Some(phc) = &proved
+            && !local_auth::password_stands(tx, owner, phc, now)?
+        {
+            return Ok(Confirmation::NotOwner);
+        }
         let row: Option<([u8; 16], String, Option<[u8; 16]>)> = tx
             .prepare_cached(
                 "SELECT user_id, email, invitation FROM email_verifications

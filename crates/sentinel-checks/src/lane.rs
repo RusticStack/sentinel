@@ -123,6 +123,13 @@ impl Lane {
             thread: Some(thread),
         }
     }
+
+    /// Whether the lane's thread still runs. It ends before a shutdown only by a panic.
+    pub fn running(&self) -> bool {
+        self.thread
+            .as_ref()
+            .is_some_and(|thread| !thread.is_finished())
+    }
 }
 
 impl Drop for Lane {
@@ -330,7 +337,12 @@ fn run(
             if stop.load(Ordering::Acquire) {
                 break;
             }
-            let (id, seq, name) = (publication.id, publication.seq, publication.name.clone());
+            let (id, seq, name, created_status) = (
+                publication.id,
+                publication.seq,
+                publication.name.clone(),
+                publication.status,
+            );
             if let Some(&until) = parked.get(&publisher.scope(&publication)) {
                 skipped.push((id, seq, until));
                 continue;
@@ -344,7 +356,15 @@ fn run(
                     store
                         .writer()
                         .write(move |tx| {
-                            checks::published(tx, id, seq, check_run_id, check_suite_id, now)
+                            checks::published(
+                                tx,
+                                id,
+                                seq,
+                                check_run_id,
+                                check_suite_id,
+                                now,
+                                created_status,
+                            )
                         })
                         .map(|current| {
                             batch.delivered += 1;

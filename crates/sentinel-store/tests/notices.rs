@@ -100,7 +100,17 @@ fn fixture() -> Fixture {
         .unwrap()
         .secret;
     assert!(matches!(
-        email::confirm(&store, &link, NOW).unwrap(),
+        email::confirm(
+            &store,
+            &link,
+            email::Claimant {
+                signed_in: Some(admin),
+                password: None
+            },
+            local_auth::Policy::default(),
+            NOW
+        )
+        .unwrap(),
         email::Confirmation::Verified { .. }
     ));
     Fixture {

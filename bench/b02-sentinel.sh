@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/lock.sh"
+bench_shared_lock "$@"
 MODE=$1 KIT=$2 ROOT=$3
 BIN="$KIT/sentinel"
 LEGACY_GO_PILOT=cbe48fc712dc510ca77bfa4de7efe8101c7cc521

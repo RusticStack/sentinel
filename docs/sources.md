@@ -379,6 +379,9 @@ sentinel admin source refresh-installation --data-dir "$DATA" --actor usr_... \
   --external-id 12345678 --expected 0
 sentinel admin source bind-installation   --data-dir "$DATA" --actor usr_... \
   --installation ins_... --tenant tnt_...
+# Release an installation so another tenant can bind it
+sentinel admin source unbind-installation --data-dir "$DATA" --actor usr_... \
+  --installation ins_...
 sentinel admin source remove-installation --data-dir "$DATA" --actor usr_... \
   --installation ins_...
 # Make an organization tenant GitHub-backed (members = whoever GitHub confirms

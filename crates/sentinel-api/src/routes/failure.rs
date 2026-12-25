@@ -497,6 +497,10 @@ fn report_files(
         ) {
             Ok(manifest) => manifest,
             Err(StoreError::NotFound) => continue,
+            Err(StoreError::Corrupt(_)) => {
+                out.skipped += 1;
+                continue;
+            }
             Err(other) => return Err(other),
         };
         for entry in &manifest.entries {

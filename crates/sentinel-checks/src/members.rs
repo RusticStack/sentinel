@@ -100,6 +100,13 @@ impl Members {
             thread: Some(thread),
         }
     }
+
+    /// Whether the lane's thread still runs. It ends before a shutdown only by a panic.
+    pub fn running(&self) -> bool {
+        self.thread
+            .as_ref()
+            .is_some_and(|thread| !thread.is_finished())
+    }
 }
 
 impl Drop for Members {
@@ -129,6 +136,16 @@ struct Worker {
 }
 
 const STORE: &str = "store";
+
+/// How long the whole installation waits after `error`; `None` when the error is this check's alone.
+fn pause(error: &sentinel_github::Error) -> Option<i64> {
+    match error {
+        sentinel_github::Error::RateLimited { retry_after_ms } => {
+            Some(retry_after_ms.unwrap_or(60_000))
+        }
+        _ => None,
+    }
+}
 
 fn run(
     worker: &mut Worker,
@@ -394,9 +411,9 @@ impl Worker {
     ) -> Result<(), Option<i64>> {
         let fresh = match app.installation_status(target.installation, now.0) {
             Ok(Some(installed)) => installed,
-            _ => {
+            other => {
                 self.sessions.remove(&target.installation);
-                return Err(None);
+                return Err(other.err().as_ref().and_then(pause));
             }
         };
         let same = !fresh.personal
@@ -425,7 +442,8 @@ impl Worker {
         if !fresh_enough {
             let installed = match app.installation_status(target.installation, now.0) {
                 Ok(Some(installed)) => installed,
-                _ => return Err(None),
+                Ok(None) => return Err(None),
+                Err(error) => return Err(pause(&error)),
             };
             if installed.personal || installed.account_id != target.org_id {
                 self.sessions.remove(&target.installation);
@@ -433,7 +451,7 @@ impl Worker {
             }
             let token = match app.membership_token(&installed, now.0) {
                 Ok(token) => token,
-                Err(_) => return Err(None),
+                Err(error) => return Err(pause(&error)),
             };
             self.sessions.retain(|_, s| s.token.expires_ms > now.0);
             if self.sessions.len() >= MAX_CACHED

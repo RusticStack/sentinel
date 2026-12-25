@@ -647,7 +647,7 @@ fn upstream(error: sentinel_github::Error) -> ApiError {
         Github::Config(_) | Github::Callback(_) => {
             err(ErrorCode::Internal, "the rollback write was built wrong")
         }
-        Github::Response(_) | Github::Transport(_) => err(
+        Github::Response(_) | Github::Transport(_) | Github::RateLimited { .. } => err(
             ErrorCode::UpstreamFailed,
             "GitHub did not answer the rollback; retry shortly",
         ),

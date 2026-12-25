@@ -467,6 +467,8 @@ Environment=XDG_RUNTIME_DIR=/run/user/$uid
 ExecStart=$PREFIX/current/sentinel worker --config $CONF_FILE
 Restart=on-failure
 RestartSec=2
+# The configuration is invalid, or the controller refuses this worker for good.
+RestartPreventExitStatus=2
 LimitNOFILE=1048576
 
 [Install]

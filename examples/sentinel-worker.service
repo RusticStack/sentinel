@@ -22,7 +22,7 @@
 # refuses to start: the executor would have no usable runtime directory.
 #
 # Refuses to run as root: the pre-start check below fails with status 2 (not
-# retried), and a worker that Podman finds is not rootless declines every offer.
+# retried), and a worker that Podman finds is not rootless takes no work.
 [Unit]
 Description=Sentinel worker
 Documentation=https://github.com/RusticStack/sentinel/blob/main/docs/deployment.md
@@ -32,7 +32,8 @@ Wants=network-online.target
 # beyond the network. On the controller's own host also add
 # After=sentinel-server.service so a boot does not spend its first back-off
 # dialing a controller that is still starting.
-# An invalid configuration (exit status 2) is not retried; a crash loop stops
+# An invalid configuration, or a controller that refuses this worker for good
+# (exit status 2), is not retried; a crash loop stops
 # after five starts in five minutes.
 StartLimitIntervalSec=300
 StartLimitBurst=5

@@ -8,9 +8,10 @@
 ci.example.com {
 	encode zstd gzip
 
-	# The GitHub webhook's 4 MiB is the largest body the controller accepts.
+	# An 8 MiB artifact upload chunk is the largest body the controller accepts;
+	# it enforces its own per-route limits, this one only bounds the proxy.
 	request_body {
-		max_size 4MB
+		max_size 8MiB
 	}
 
 	header Strict-Transport-Security "max-age=31536000"

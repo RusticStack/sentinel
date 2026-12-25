@@ -12,11 +12,14 @@ use quick_xml::{
     events::{BytesStart, Event},
     reader::Reader,
 };
-use serde::Deserialize;
-use serde_json::value::RawValue;
+use serde::{
+    Deserialize, Deserializer,
+    de::{IgnoredAny, MapAccess, SeqAccess, Visitor, value::MapAccessDeserializer},
+};
 use std::{
     borrow::Cow,
     collections::{HashMap, hash_map::DefaultHasher},
+    fmt,
     hash::{Hash, Hasher},
     ops::Range,
 };
@@ -319,37 +322,41 @@ pub fn parse_rust_compiler_json(input: &[u8], step: StepReference) -> ParseResul
         if line.bytes.iter().all(u8::is_ascii_whitespace) {
             continue;
         }
-        let outer: RustEvent<'_> = match serde_json::from_slice(line.bytes) {
+        let outer: RustEvent<'_, RustMessage<'_>> = match serde_json::from_slice(line.bytes) {
             Ok(record) => record,
             Err(_) => {
                 result.malformed();
                 continue;
             }
         };
-        let record = match outer.reason.as_deref() {
-            None => outer,
-            Some("compiler-message") => {
-                match outer
-                    .message
-                    .map(|raw| serde_json::from_str::<RustEvent<'_>>(raw.get()))
-                {
-                    Some(Ok(inner)) if inner.reason.is_none() => inner,
-                    _ => {
-                        result.malformed();
-                        continue;
-                    }
-                }
+        let record = match (outer.reason.as_deref(), outer.message) {
+            (None, message) => RustEvent {
+                reason: None,
+                message_type: outer.message_type,
+                message: match message {
+                    Some(RustMessage::Text(text)) => Some(Text(text)),
+                    _ => None,
+                },
+                level: outer.level,
+                code: outer.code,
+                spans: outer.spans,
+            },
+            (Some("compiler-message"), Some(RustMessage::Record(inner)))
+                if inner.reason.is_none() =>
+            {
+                *inner
             }
-            Some(_) => continue,
+            (Some("compiler-message"), _) => {
+                result.malformed();
+                continue;
+            }
+            (Some(_), _) => continue,
         };
         if record.message_type.as_deref() != Some("diagnostic") {
             continue;
         }
-        let message = match record
-            .message
-            .map(|raw| serde_json::from_str::<Cow<'_, str>>(raw.get()))
-        {
-            Some(Ok(message)) if !message.trim().is_empty() => message,
+        let message = match record.message {
+            Some(Text(message)) if !message.trim().is_empty() => message,
             _ => {
                 result.malformed();
                 continue;
@@ -613,19 +620,78 @@ struct GoEvent<'a> {
     output: Option<Cow<'a, str>>,
 }
 
+/// One line of the compiler's JSON, or of Cargo's, which wraps the compiler's in `message`.
 #[derive(Deserialize)]
-struct RustEvent<'a> {
+struct RustEvent<'a, M> {
     #[serde(borrow)]
     reason: Option<Cow<'a, str>>,
     #[serde(rename = "$message_type", borrow)]
     message_type: Option<Cow<'a, str>>,
-    #[serde(borrow)]
-    message: Option<&'a RawValue>,
+    message: Option<M>,
     #[serde(borrow)]
     level: Option<Cow<'a, str>>,
     code: Option<RustCode<'a>>,
     #[serde(default, borrow)]
     spans: Vec<RustSpan<'a>>,
+}
+
+#[derive(Deserialize)]
+struct Text<'a>(#[serde(borrow)] Cow<'a, str>);
+
+enum RustMessage<'a> {
+    Text(Cow<'a, str>),
+    Record(Box<RustEvent<'a, Text<'a>>>),
+    Other,
+}
+
+impl<'de: 'a, 'a> Deserialize<'de> for RustMessage<'a> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Shape;
+
+        impl<'de> Visitor<'de> for Shape {
+            type Value = RustMessage<'de>;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a compiler message")
+            }
+
+            fn visit_borrowed_str<E>(self, text: &'de str) -> Result<Self::Value, E> {
+                Ok(RustMessage::Text(Cow::Borrowed(text)))
+            }
+
+            fn visit_str<E>(self, text: &str) -> Result<Self::Value, E> {
+                Ok(RustMessage::Text(Cow::Owned(text.to_owned())))
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+                let record = RustEvent::deserialize(MapAccessDeserializer::new(map))?;
+                Ok(RustMessage::Record(Box::new(record)))
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(RustMessage::Other)
+            }
+
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(RustMessage::Other)
+            }
+
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(RustMessage::Other)
+            }
+
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(RustMessage::Other)
+            }
+
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(RustMessage::Other)
+            }
+        }
+
+        deserializer.deserialize_any(Shape)
+    }
 }
 
 #[derive(Deserialize)]
@@ -930,13 +996,13 @@ fn junit_tag(
     active_failure: &mut bool,
     step: Option<&StepReference>,
 ) {
-    if tag.as_ref().len() > MAX_RECORD_BYTES {
-        result.malformed();
-        return;
-    }
     let name = tag.name();
     match name.as_ref() {
         "testcase" => {
+            if tag.as_ref().len() > MAX_RECORD_BYTES {
+                result.malformed();
+                return;
+            }
             if current.is_some() {
                 result.malformed();
                 return;
@@ -951,29 +1017,26 @@ fn junit_tag(
         }
         "failure" | "error" if current.is_some() => {
             let is_error = name.as_ref() == "error";
-            match junit_failure_attrs(tag) {
-                Ok((message, code)) => {
-                    *active_failure = false;
-                    if let Some(case) = current {
-                        if case.failure.is_none() {
-                            *active_failure = !empty;
-                            case.failure = Some(JunitFailure {
-                                severity: if is_error {
-                                    Severity::Error
-                                } else {
-                                    Severity::Failure
-                                },
-                                message,
-                                code,
-                                end,
-                                body_started: false,
-                            });
+            *active_failure = false;
+            if let Some(case) = current {
+                if case.failure.is_none() {
+                    // The element alone says the test failed; what its attributes hold only describes how.
+                    let (message, code) = junit_failure_attrs(result, tag);
+                    *active_failure = !empty;
+                    case.failure = Some(JunitFailure {
+                        severity: if is_error {
+                            Severity::Error
                         } else {
-                            case.omitted_failures = case.omitted_failures.saturating_add(1);
-                        }
-                    }
+                            Severity::Failure
+                        },
+                        message,
+                        code,
+                        end,
+                        body_started: false,
+                    });
+                } else {
+                    case.omitted_failures = case.omitted_failures.saturating_add(1);
                 }
-                Err(()) => result.malformed(),
             }
         }
         "skipped" if current.is_some() => {
@@ -985,33 +1048,40 @@ fn junit_tag(
     }
 }
 
-fn junit_failure_attrs(tag: &BytesStart<'_>) -> Result<(String, Option<String>), ()> {
+/// A failure element's message and type: a long message is cut, and an attribute that cannot be read is left out.
+fn junit_failure_attrs(result: &mut ParseResult, tag: &BytesStart<'_>) -> (String, Option<String>) {
     let mut message = String::new();
     let mut code = None;
+    if tag.as_ref().len() > MAX_RECORD_BYTES {
+        result.malformed();
+        return (message, code);
+    }
     for attribute in tag.attributes().with_checks(true) {
-        let attribute = attribute.map_err(|_| ())?;
-        let value = attribute
-            .normalized_value(XmlVersion::Implicit1_0)
-            .map_err(|_| ())?;
+        let Ok(attribute) = attribute else {
+            result.malformed();
+            break;
+        };
+        let Ok(value) = attribute.normalized_value(XmlVersion::Implicit1_0) else {
+            result.malformed();
+            continue;
+        };
         match attribute.key.as_ref() {
             "message" => {
-                if value.len() > MAX_DIAGNOSTIC_MESSAGE_BYTES {
-                    return Err(());
+                if append_bounded(&mut message, &value) {
+                    result.complete = false;
                 }
-                message = value.into_owned();
             }
             "type" => {
                 if value.len() > MAX_DIAGNOSTIC_LABEL_BYTES || value.chars().any(char::is_control) {
-                    return Err(());
-                }
-                if !value.is_empty() {
+                    result.malformed();
+                } else if !value.is_empty() {
                     code = Some(value.into_owned());
                 }
             }
             _ => {}
         }
     }
-    Ok((message, code))
+    (message, code)
 }
 
 fn push_junit_case(
@@ -1450,6 +1520,40 @@ mod tests {
 
         let balanced = br#"<testsuites><testsuite><testcase name="a"/></testsuite></testsuites>"#;
         assert!(parse_junit_xml(balanced, None).complete);
+    }
+
+    #[test]
+    fn junit_failures_whose_attributes_cannot_be_kept_still_count_as_failures() {
+        let one = |attributes: &str| {
+            let xml = format!(
+                "<testsuite><testcase name=\"t\"><failure {attributes}/></testcase></testsuite>"
+            );
+            let parsed = parse_junit_xml(xml.as_bytes(), None);
+            let counts = parsed.tests.unwrap();
+            assert_eq!((counts.total, counts.failed), (1, 1), "{}", &xml[..80]);
+            assert_eq!(parsed.outcomes[0].status, TestStatus::Failed);
+            assert!(!parsed.complete, "{}", &xml[..80]);
+            parsed.diagnostics[0].diagnostic.clone()
+        };
+        let long = one(&format!("message=\"first line {}\"", "d".repeat(20 << 10)));
+        assert!(long.message.starts_with("first line"));
+        assert_eq!(long.message.len(), MAX_DIAGNOSTIC_MESSAGE_BYTES);
+        let typed = one(&format!(
+            "type=\"{}\" message=\"expected 1\"",
+            "T".repeat(MAX_DIAGNOSTIC_LABEL_BYTES + 1)
+        ));
+        assert_eq!((typed.message.as_str(), typed.code), ("expected 1", None));
+        let unreadable = one("message=\"&undefined;\" type=\"AssertionError\"");
+        assert_eq!(unreadable.code.as_deref(), Some("AssertionError"));
+        assert_eq!(unreadable.message, "test failed: t");
+        let huge = one(&format!("message=\"{}\"", "d".repeat(MAX_RECORD_BYTES)));
+        assert_eq!(huge.message, "test failed: t");
+        let skipped = format!(
+            "<testsuite><testcase name=\"t\"><skipped message=\"{}\"/></testcase></testsuite>",
+            "d".repeat(MAX_RECORD_BYTES)
+        );
+        let parsed = parse_junit_xml(skipped.as_bytes(), None);
+        assert_eq!(parsed.outcomes[0].status, TestStatus::Skipped);
     }
 
     #[test]

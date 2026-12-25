@@ -300,29 +300,20 @@ impl Repo {
     }
 }
 
-fn prerequisites() -> bool {
+fn prerequisites() {
     use std::process::Stdio;
-    let probe = |tool: &str| {
-        Command::new("sh")
-            .args(["-c", &format!("command -v {tool}")])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false)
-    };
-    if !probe("curl") {
-        eprintln!("relay verification requires curl; skipping");
-        return false;
-    }
-    true
+    let found = Command::new("sh")
+        .args(["-c", "command -v curl"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    assert!(found, "relay verification requires curl");
 }
 
 #[test]
 fn a_push_is_delivered_once_and_a_dead_controller_spools_it_for_flush() {
-    if !prerequisites() {
-        return;
-    }
+    prerequisites();
     let stub = Stub::start(202);
     let repo = Repo::create(&stub.url("rep_test"), None);
     let sha = repo.commit("two");
@@ -370,9 +361,7 @@ fn a_push_is_delivered_once_and_a_dead_controller_spools_it_for_flush() {
 
 #[test]
 fn a_permanent_refusal_moves_the_event_to_failed_with_its_response() {
-    if !prerequisites() {
-        return;
-    }
+    prerequisites();
     let stub = Stub::start(401);
     let repo = Repo::create(&stub.url("rep_test"), None);
     repo.commit("two");
@@ -395,9 +384,7 @@ fn a_permanent_refusal_moves_the_event_to_failed_with_its_response() {
 
 #[test]
 fn a_rate_limited_event_stays_spooled_for_retry() {
-    if !prerequisites() {
-        return;
-    }
+    prerequisites();
     let stub = Stub::start(429);
     let repo = Repo::create(&stub.url("rep_test"), None);
     repo.commit("two");
@@ -422,9 +409,7 @@ fn a_rate_limited_event_stays_spooled_for_retry() {
 
 #[test]
 fn spooled_pushes_are_delivered_oldest_first() {
-    if !prerequisites() {
-        return;
-    }
+    prerequisites();
     let repo = Repo::create("http://127.0.0.1:9/api/v1/intake/rep_test", None);
     let mut pushed = Vec::new();
     for name in ["two", "three", "four"] {
@@ -455,9 +440,7 @@ fn spooled_pushes_are_delivered_oldest_first() {
 
 #[test]
 fn a_live_push_is_delivered_after_the_events_already_spooled() {
-    if !prerequisites() {
-        return;
-    }
+    prerequisites();
     let repo = Repo::create("http://127.0.0.1:9/api/v1/intake/rep_test", None);
     let older = repo.commit("two");
     repo.push();
@@ -474,9 +457,7 @@ fn a_live_push_is_delivered_after_the_events_already_spooled() {
 
 #[test]
 fn the_hook_secret_never_appears_in_curl_arguments() {
-    if !prerequisites() {
-        return;
-    }
+    prerequisites();
     let stub = Stub::start(202);
     let repo = Repo::create(&stub.url("rep_test"), None);
     let real = Command::new("sh")
@@ -518,9 +499,7 @@ fn the_hook_secret_never_appears_in_curl_arguments() {
 
 #[test]
 fn a_full_spool_refuses_new_events_instead_of_growing() {
-    if !prerequisites() {
-        return;
-    }
+    prerequisites();
     let repo = Repo::create("http://127.0.0.1:9/api/v1/intake/rep_test", Some(1));
     fs::create_dir_all(&repo.spool).unwrap();
     fs::write(repo.spool.join("seed.json"), "{}").unwrap();
@@ -540,9 +519,7 @@ fn a_full_spool_refuses_new_events_instead_of_growing() {
 
 #[test]
 fn an_unencodable_ref_is_refused_without_a_spool_write() {
-    if !prerequisites() {
-        return;
-    }
+    prerequisites();
     let stub = Stub::start(202);
     let repo = Repo::create(&stub.url("rep_test"), None);
     let mut child = Command::new("sh")

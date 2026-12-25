@@ -19,6 +19,7 @@ pub(crate) enum Kind {
 pub(crate) struct Meta {
     pub size: u64,
     pub mode: u32,
+    pub mtime: i64,
     pub allocated: Option<u64>,
 }
 
@@ -32,7 +33,7 @@ impl Meta {
 pub(crate) enum Node {
     Missing,
     Dir(Base),
-    File(Meta),
+    /// A file, a link or a special file where the target directory was.
     Other,
 }
 
@@ -59,10 +60,21 @@ mod imp {
         .union(OFlags::NONBLOCK)
         .union(OFlags::CLOEXEC);
 
+    #[allow(
+        clippy::unnecessary_cast,
+        reason = "the field types differ per architecture"
+    )]
+    fn mtime(stat: &Stat) -> i64 {
+        (stat.st_mtime as i64)
+            .saturating_mul(1_000_000_000)
+            .saturating_add(stat.st_mtime_nsec as i64)
+    }
+
     fn meta(stat: &Stat) -> Meta {
         Meta {
             size: stat.st_size as u64,
             mode: stat.st_mode & 0o7777,
+            mtime: mtime(stat),
             allocated: Some((stat.st_blocks as u64).saturating_mul(512)),
         }
     }
@@ -88,6 +100,10 @@ mod imp {
                 Mode::empty(),
             )?;
             Ok(Base { fd })
+        }
+
+        pub(crate) fn mtime(&self) -> io::Result<i64> {
+            Ok(mtime(&rustix::fs::fstat(&self.fd)?))
         }
 
         pub(crate) fn resolve(&self, rel: &Path) -> io::Result<Node> {
@@ -117,8 +133,7 @@ mod imp {
                     Err(e) if refused(e) => Node::Other,
                     Err(e) => return Err(e.into()),
                 },
-                Kind::File => Node::File(meta(&stat)),
-                Kind::Other => Node::Other,
+                Kind::File | Kind::Other => Node::Other,
             })
         }
 
@@ -228,6 +243,7 @@ mod imp {
         Meta {
             size: m.len(),
             mode: crate::publish::file_mode(m),
+            mtime: m.modified().map_or(0, crate::times::to_ns),
             allocated: None,
         }
     }
@@ -252,6 +268,12 @@ mod imp {
             })
         }
 
+        pub(crate) fn mtime(&self) -> io::Result<i64> {
+            fs::metadata(&self.path)?
+                .modified()
+                .map(crate::times::to_ns)
+        }
+
         pub(crate) fn resolve(&self, rel: &Path) -> io::Result<Node> {
             let comps: Vec<&OsStr> = rel.iter().collect();
             if comps.is_empty() {
@@ -269,7 +291,6 @@ mod imp {
                 match kind(m.file_type()) {
                     Kind::Dir if last => return Ok(Node::Dir(Base { path: cur })),
                     Kind::Dir => {}
-                    Kind::File if last => return Ok(Node::File(meta(&m))),
                     _ => return Ok(Node::Other),
                 }
             }
@@ -318,8 +339,9 @@ mod imp {
         }
 
         pub(crate) fn open(&self, rel: &str) -> io::Result<Option<(File, Meta)>> {
-            match self.resolve(Path::new(rel))? {
-                Node::File(_) => open_regular(&self.path.join(rel)),
+            let path = self.path.join(rel);
+            match path.parent().map(fs::symlink_metadata) {
+                Some(Ok(parent)) if parent.is_dir() => open_regular(&path),
                 _ => Ok(None),
             }
         }
