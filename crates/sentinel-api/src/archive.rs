@@ -53,7 +53,7 @@ impl Format {
     }
 }
 
-/// Opens one entry's bytes: the pinned local file or the external copy. The archive verifies what it returns.
+/// Opens one entry's bytes: a pinned file. The archive verifies what it returns.
 pub(crate) type Open = Box<dyn FnMut(&Entry) -> io::Result<Box<dyn Read + Send>> + Send>;
 
 struct Body {

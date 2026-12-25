@@ -4,7 +4,7 @@ use sentinel_auth::{
     secret::Secret,
 };
 use sentinel_core::{
-    GrantId, TokenId, UnixMillis, UserId,
+    GrantId, UnixMillis, UserId,
     auth::{Audience, Permissions, Principal, Scopes},
 };
 use sentinel_protocol::error::{ApiError, ErrorCode};
@@ -26,9 +26,6 @@ pub struct Identity {
     pub csrf: Option<sentinel_auth::secret::Digest>,
     pub scopes: Scopes,
     pub grant: Option<GrantId>,
-    /// The `sntl_` credential this identity presented, when it presented one. It is what a request's
-    /// delegation is recognised by: an AI request binds the one credential it minted.
-    pub credential: Option<TokenId>,
     pub expires: Option<UnixMillis>,
     /// Display only: privileged changes are authorized through `authority`, not this flag.
     pub stepped_up: bool,
@@ -88,7 +85,6 @@ pub fn identify(
                     csrf: None,
                     scopes: Scopes::from_permissions(principal.permissions),
                     grant: None,
-                    credential: Some(authenticated.token),
                     expires: None,
                     stepped_up: false,
                     authority: Authority::credential(principal),
@@ -125,11 +121,51 @@ pub fn identify(
         csrf: Some(session.csrf),
         scopes: Scopes::from_permissions(principal.permissions),
         grant: None,
-        credential: None,
         expires: None,
         stepped_up: session.stepped_up_within(sessions, now),
         authority: Authority::live_session(&session, secret.digest(), sessions),
     })
+}
+
+/// The credential an open stream was admitted with, kept to ask again whether it still stands. Asking neither counts as
+/// use nor extends a session: a page left open does not keep its reader signed in.
+pub(crate) enum Presented {
+    Token(Secret),
+    Access(Secret),
+    Session(Secret),
+}
+
+impl Presented {
+    pub(crate) fn of(
+        authorization: Option<&str>,
+        cookie_header: Option<&str>,
+    ) -> Option<Presented> {
+        match authorization {
+            Some(header) => Some(match oauth::bearer(header)? {
+                Bearer::Credential(secret) => Presented::Token(secret),
+                Bearer::Access(secret) => Presented::Access(secret),
+            }),
+            None => cookie::read(cookie::SESSION_COOKIE, cookie_header?).map(Presented::Session),
+        }
+    }
+
+    /// Who the credential names and what it may do now; `NotFound` once it no longer stands.
+    pub(crate) fn principal(
+        &self,
+        conn: &sentinel_store::Connection,
+        now: UnixMillis,
+    ) -> Result<(Principal, Scopes), StoreError> {
+        let principal = match self {
+            Presented::Token(secret) => tokens::authenticate(conn, secret, now)?.principal,
+            Presented::Session(secret) => local_auth::authenticate(conn, secret, now)?.principal(),
+            Presented::Access(secret) => {
+                let found =
+                    sentinel_store::oauth::authenticate_access(conn, secret, Audience::Api, now)?;
+                return Ok((found.principal, found.scopes));
+            }
+        };
+        Ok((principal, Scopes::from_permissions(principal.permissions)))
+    }
 }
 
 pub(crate) fn identify_mcp(
@@ -157,7 +193,6 @@ fn oauth_identity(authenticated: sentinel_store::oauth::Authenticated) -> Identi
         csrf: None,
         scopes: authenticated.scopes,
         grant: Some(authenticated.grant),
-        credential: None,
         expires: Some(authenticated.expires),
         stepped_up: false,
         authority: Authority::credential(principal),

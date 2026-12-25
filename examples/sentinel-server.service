@@ -9,7 +9,7 @@
 #   # the binary comes from the release package: /opt/sentinel/bin/sentinel
 #
 # Files the controller reads as secrets (the GitHub App key, the sign-in client
-# secret, S3 and mail credentials) must be owned by `sentinel` with no group or
+# secret, mail credentials) must be owned by `sentinel` with no group or
 # other access (mode 0600): the controller refuses anything else. Keep them in
 # a directory the service can read but, under ProtectSystem=strict, not change,
 # for example /etc/sentinel/credentials (owner sentinel, mode 0700). The master

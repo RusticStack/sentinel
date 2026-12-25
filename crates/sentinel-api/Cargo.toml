@@ -29,9 +29,10 @@ tracing = { version = "0.1", default-features = false, features = ["std"] }
 ureq = { version = "3.4", default-features = false, features = ["rustls"] }
 url = "2.5"
 
-# libc: wakes the blocked acceptor with shutdown(2) on the listening socket.
+# libc: wakes the blocked acceptor with shutdown(2) on the listening socket. rustix: epoll for the event streams.
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
+rustix = { version = "1.1", features = ["event", "net"] }
 
 [dev-dependencies]
 sentinel-link = { path = "../sentinel-link", features = ["testing"] }

@@ -83,8 +83,6 @@ STAMPED_WRITERS = {
     "microvm/m02_boot.py": "benchstamp.build(",
     "p14-pilot.sh": '"build"',
     "r06-idle.sh": "stamp.sh",
-    "s3-hash.sh": "micro-run.sh",
-    "../web/bench/log-view.mjs": "benchstamp.py --source",
     "fleet-ordering-comparison.py": "benchstamp.stamp",
 }
 

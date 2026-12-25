@@ -99,6 +99,7 @@ enum Frame {
 }
 
 struct Receiver {
+    max_scalar: usize,
     stack: Vec<Frame>,
     root: Option<Node>,
     nodes: usize,
@@ -198,13 +199,9 @@ impl Receiver {
                 if tag.is_some() {
                     return refuse(mark, YamlErrorKind::Tag);
                 }
-                if value.len() > MAX_SCALAR_BYTES {
-                    return refuse(
-                        mark,
-                        YamlErrorKind::ScalarTooLong {
-                            limit: MAX_SCALAR_BYTES,
-                        },
-                    );
+                if value.len() > self.max_scalar {
+                    let limit = self.max_scalar;
+                    return refuse(mark, YamlErrorKind::ScalarTooLong { limit });
                 }
                 self.count(mark)?;
                 let node = if style == TScalarStyle::Plain {
@@ -270,6 +267,11 @@ fn resolve_plain(value: String) -> Node {
 }
 
 pub fn load(text: &str) -> Result<Node, YamlError> {
+    load_within(text, MAX_SCALAR_BYTES)
+}
+
+/// [`load`] with another limit on one scalar.
+pub(crate) fn load_within(text: &str, max_scalar: usize) -> Result<Node, YamlError> {
     if text.len() > MAX_PIPELINE_FILE_BYTES {
         return Err(YamlError {
             line: 1,
@@ -281,6 +283,7 @@ pub fn load(text: &str) -> Result<Node, YamlError> {
         });
     }
     let mut receiver = Receiver {
+        max_scalar,
         stack: Vec::with_capacity(8),
         root: None,
         nodes: 0,
@@ -299,9 +302,7 @@ pub fn load(text: &str) -> Result<Node, YamlError> {
 
 /// Where one value sits in the source text.
 ///
-/// A rewrite that changes only labels needs the bytes of a value, not its content: the
-/// analyzer's inventory holds names and keys and never a script or a value, so the one
-/// place a migration edits is found by the parser's own positions.
+/// An error names the line of the value it is about, and an edit of a value replaces its bytes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ValueSpan {
     /// Keys and sequence indices from the document root, `.`-separated:

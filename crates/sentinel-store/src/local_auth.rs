@@ -116,14 +116,8 @@ pub enum Event {
     WorkerUninstalled = 91,
     WorkerEnrollmentRevoked = 93,
     WorkerPolicyChanged = 94,
-    AiPolicyChanged = 96,
-    TenantAiPolicyChanged = 97,
     RunnerModeChanged = 98,
     StorageNotice = 99,
-    MigrationModeChanged = 100,
-    RunnerForkPrsChanged = 101,
-    PoolForkChanged = 102,
-    MigrationSettingsChanged = 103,
 }
 
 impl Event {
@@ -203,14 +197,8 @@ impl Event {
             Event::WorkerUninstalled => "worker-uninstalled",
             Event::WorkerEnrollmentRevoked => "worker-enrollment-revoked",
             Event::WorkerPolicyChanged => "worker-policy-changed",
-            Event::AiPolicyChanged => "ai-policy-changed",
-            Event::TenantAiPolicyChanged => "tenant-ai-policy-changed",
             Event::RunnerModeChanged => "runner-mode-changed",
-            Event::MigrationModeChanged => "migration-mode-changed",
             Event::StorageNotice => "storage-threshold-notified",
-            Event::RunnerForkPrsChanged => "runner-fork-prs-changed",
-            Event::PoolForkChanged => "pool-fork-changed",
-            Event::MigrationSettingsChanged => "migration-settings-changed",
         }
     }
 
@@ -290,14 +278,8 @@ impl Event {
             91 => Event::WorkerUninstalled,
             93 => Event::WorkerEnrollmentRevoked,
             94 => Event::WorkerPolicyChanged,
-            96 => Event::AiPolicyChanged,
-            97 => Event::TenantAiPolicyChanged,
             98 => Event::RunnerModeChanged,
             99 => Event::StorageNotice,
-            100 => Event::MigrationModeChanged,
-            101 => Event::RunnerForkPrsChanged,
-            102 => Event::PoolForkChanged,
-            103 => Event::MigrationSettingsChanged,
             _ => return None,
         })
     }
@@ -1222,9 +1204,8 @@ mod tests {
                 assert!(names.insert(event.name()), "name {} reused", event.name());
             }
         }
-        // 62 contiguous codes plus the 70..=77 and 90..=103 blocks without 92 and 95; a new event must be
-        // added to `from_code` too.
-        assert_eq!(known, 62 + 8 + 12, "an event is missing from from_code");
+        // 62 contiguous codes, then 70..=77, 90, 91, 93, 94, 98 and 99; a new event must be added to `from_code` too.
+        assert_eq!(known, 62 + 8 + 6, "an event is missing from from_code");
         assert!(Event::from_code(0).is_none() && Event::from_code(63).is_none());
     }
 

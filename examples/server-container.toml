@@ -12,7 +12,8 @@ api_listen = "0.0.0.0:7080"
 # controller builds are http://0.0.0.0:7080, which no browser can use.
 # public_url = "https://ci.example.com"
 # The addresses the controller sees its proxies connect from, as the container
-# sees them. This is `web` in compose.server.yaml (its fixed address); without it
-# every browser behind `web` shares one rate-limit allowance. Add the proxy's
-# network if a proxy container reaches the controller directly. The default is loopback.
-trusted_proxies = ["10.89.77.10"]
+# sees them: `web` in compose.server.yaml (its fixed address), and the network's
+# gateway, from which the reverse proxy on the host arrives at the published port.
+# Without them every browser shares one rate-limit allowance. With the reverse
+# proxy in a container, name its address in place of the gateway's. The default is loopback.
+trusted_proxies = ["10.89.77.10", "10.89.77.1"]

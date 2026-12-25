@@ -88,6 +88,8 @@ location = "docker.io"
 location = "mirror.gcr.io"
 CONF
 export CARGO_TARGET_DIR=$root/target TMPDIR=$root/tmp CARGO_TERM_COLOR=never
+# Backtraces need line tables; full debug information makes a target directory of this workspace 100 GB.
+export CARGO_PROFILE_DEV_DEBUG=line-tables-only
 export CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-$(( ($(nproc) + 2) / 3 ))}
 export GIT_CONFIG_COUNT=3
 export GIT_CONFIG_KEY_0=user.name GIT_CONFIG_VALUE_0=verify
@@ -97,8 +99,16 @@ export GIT_CONFIG_KEY_2=init.defaultBranch GIT_CONFIG_VALUE_2=main
 cd "$root/src" && git fetch -q "$root/bundle" "refs/verify/$1" && git checkout -q -f --detach FETCH_HEAD && git clean -qfd || exit 91
 # Read-only, because the lock file can belong to another account. The command does not inherit it.
 [ -e /var/tmp/sentinel-verify.lock ] || (umask 0; : >/var/tmp/sentinel-verify.lock)
-exec 9</var/tmp/sentinel-verify.lock && flock "$lock" 9 || exit 92
+exec 9</var/tmp/sentinel-verify.lock || exit 92
+set -e
+if [ "$lock" = -x ]; then
+  flock -x 9
+else
+  flock -s 9
+fi
+set +e
 # Through a file: a container the command leaves behind would hold a pipe, and this connection, open.
+: >"$root/log"
 bash -lc 'PATH=$HOME/.cargo/bin:$HOME/.local/bin:$PATH; eval "$1"' command "$command" </dev/null >"$root/log" 2>&1 9<&- &
 tail -n +1 -f --pid=$! "$root/log" 9<&-
 wait $!
@@ -111,5 +121,5 @@ encoded=$(printf %s "$command" | base64 | tr -d '\n')
 script=$(printf %s "$remote" | base64 | tr -d '\n')
 "${ssh_command[@]}" "$dest" "\$([ \"\$(id -u)\" = 0 ] || echo sudo -n) systemd-run -q --pipe --wait --collect \
   -p User=$user -p Delegate=yes -p DelegateSubgroup=command -p TemporaryFileSystem=/dev/shm:mode=1777 -p WorkingDirectory=/var/tmp \
-  -p Nice=19 -p CPUWeight=10 -p IOSchedulingClass=idle -p MemoryMax=40% -p TasksMax=16384 -p LimitNOFILE=65536 -p TimeoutStopSec=5 \
+  -p Nice=19 -p CPUWeight=10 -p IOSchedulingClass=idle -p MemoryMax=40% -p TasksMax=16384 -p LimitNOFILE=65536 -p IgnoreSIGPIPE=no -p TimeoutStopSec=5 \
   /bin/bash -c 'eval \"\$(printf %s $script | base64 -d)\"' on-host $name $lock $force $encoded" <"$work/bundle"

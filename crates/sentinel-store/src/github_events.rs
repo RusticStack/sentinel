@@ -1,7 +1,7 @@
 //! Receipt, revocation and rerequest commit together; network refreshes never run on the writer.
 use crate::{Error, Result, checks, intake, runs, sources_forge};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
-use sentinel_core::{InstallationId, JobState, RepoId, RunId, UnixMillis};
+use sentinel_core::{InstallationId, JobState, RepoId, RunId, TenantId, UnixMillis};
 
 #[derive(Clone, Debug)]
 pub enum Event {
@@ -21,6 +21,11 @@ pub enum Event {
         removed: Vec<u64>,
     },
     Repository {
+        installation: u64,
+        repository: u64,
+    },
+    /// The repository was made public.
+    Publicized {
         installation: u64,
         repository: u64,
     },
@@ -60,6 +65,7 @@ pub fn accept(
         | Event::Installation { installation, .. }
         | Event::Repositories { installation, .. }
         | Event::Repository { installation, .. }
+        | Event::Publicized { installation, .. }
         | Event::Members { installation, .. } => *installation,
     };
     let installed: Option<[u8; 16]> = tx
@@ -117,6 +123,7 @@ pub fn accept(
                 tx.execute("UPDATE source_bindings SET revoked=1,credential=x'',version=version+1 WHERE installation_id=?1 AND forge_repo_id=?2 AND revoked=0",params![id.as_bytes(),repository])?;
                 "repository_rebind_required".into()
             }
+            Event::Publicized { repository, .. } => publicized(tx, id, *repository)?,
             Event::Members { user, removed, .. } => members(tx, id, *user, *removed, now)?,
         }
     } else {
@@ -127,6 +134,33 @@ pub fn accept(
         params![delivery, digest, outcome, now.0],
     )?;
     Ok((outcome, false))
+}
+
+/// Runner mode serves private repositories only.
+fn publicized(
+    tx: &Transaction<'_>,
+    installation: InstallationId,
+    repository: u64,
+) -> Result<String> {
+    let repository = i64::try_from(repository).map_err(|_| Error::InvalidInput("repository"))?;
+    let bound: Vec<([u8; 16], [u8; 16])> = tx
+        .prepare_cached(
+            "SELECT tenant_id, repo_id FROM source_bindings
+             WHERE installation_id = ?1 AND forge_repo_id = ?2 AND revoked = 0",
+        )?
+        .query_map(params![installation.as_bytes(), repository], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    for (tenant, repo) in bound {
+        crate::runner_lease::withdraw(
+            tx,
+            TenantId::from_bytes(tenant).map_err(|_| Error::Corrupt("tenant_id"))?,
+            Some(RepoId::from_bytes(repo).map_err(|_| Error::Corrupt("repo_id"))?),
+            crate::runner_lease::PUBLIC,
+        )?;
+    }
+    Ok("repository_public".into())
 }
 
 fn members(

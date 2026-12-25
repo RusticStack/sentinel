@@ -27,7 +27,7 @@ Waves 2 and 3 use different hosts and can run in either order or side by side. A
 **Running a wave.**
 1. Check the wave's **Needs**. If one is missing, say so and stop.
 2. Branch `wave-N-<name>`, and commit per item.
-3. Tests follow [CLAUDE.md](CLAUDE.md#where-tests-run).
+3. Tests follow [CLAUDE.md](CLAUDE.md#checking-work).
 4. A finding the wave cannot fix goes into the wave that can, with its blocker.
 5. When the gate passes:
    - Delete the wave's section.
@@ -46,7 +46,7 @@ What a session cannot supply. Ask early.
 | X3 | A registered GitHub App on a disposable account (the B10 pilot App works) | U17's real-page flow; whether `members:read` alone can read `/repos/{o}/{r}/collaborators/{login}/permission` (RW05) | record both as unverified limits |
 | X5 | Fork-PR secret policy. Today `pull_request` runs get bound secrets, manual runs never do, and fork PRs are refused (`fork_pr`, `crates/sentinel-intake/src/resolve.rs`). Options and a recommendation: [fork pull requests](docs/fork-pull-requests.md#the-owner-decision-x5) | RW05's closure | keep `fork_pr` refused as the v0.1 limit |
 | X6 | Approval and a separate disposable host for B09's destructive scenarios | Wave 4's destructive scenarios | run the rest, record those as blocked |
-| X7 | Real MCP clients (X07), hosted S3 buckets (R03a), a GitLab TLS and a Forgejo SSH fixture (G08a), a desktop browser (O07, CLI login launch), a Resend key and domain, a registered GitHub OAuth app for real github.com sign-in | those checks only | list each as an unverified limit in V06 |
+| X7 | Real MCP clients (X07), a GitLab TLS and a Forgejo SSH fixture (G08a), a desktop browser (O07, CLI login launch), a Resend key and domain, a registered GitHub OAuth app for real github.com sign-in | those checks only | list each as an unverified limit in V06 |
 | X8 | N00's order (Windows guests before the native executor); whether pre-rule evidence ("Parts 09–11 re-audit", WSL2 runs dated 2026-09-27) is re-run before Wave 1 | nothing in v0.1 | leave as recorded |
 
 ## Wave 2 — measurements on `reference-host`
@@ -67,7 +67,7 @@ What a session cannot supply. Ask early.
 1. **Benches with only smoke records:**
    - log-ack (one `fdatasync` per burst).
    - The checks lane (the commit-notifier wake).
-   - S3 hashing and backup rehash.
+   - Backup rehash.
    - `bench-noop --interleave`, scoped and Podman.
    - The shuffled `bench/f07-storage.sh` and `bench/k02-cache-clone.sh` re-runs.
 2. **Store:**
@@ -109,7 +109,7 @@ What a session cannot supply. Ask early.
 
 **Needs:**
 - Wave 1.
-- A `kvm-host` window with nftables privileges. Production services run there, so the [host rules](CLAUDE.md#where-tests-run) apply.
+- A `kvm-host` window with nftables privileges. Production services run there, so the [host rules](CLAUDE.md#checking-work) apply.
 
 **Closes:**
 - [ ] **M01** host detection: KVM detected on `kvm-host`, none on `reference-host`. Windows detection moves to M07.

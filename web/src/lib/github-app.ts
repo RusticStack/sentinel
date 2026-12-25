@@ -1,0 +1,59 @@
+import type { GithubApp } from "@/api/types";
+
+/** What GitHub sends back to the two return pages; anything of another shape is not passed on. */
+export const GITHUB_RETURNS: Record<string, Record<string, RegExp>> = {
+  "/setup/github/created": { code: /^[A-Za-z0-9_-]{1,128}$/, state: /^[A-Za-z0-9_-]{16,128}$/ },
+  "/setup/github/installed": {
+    installation_id: /^[1-9][0-9]{0,14}$/,
+    setup_action: /^(install|update|request)$/,
+    state: /^[A-Za-z0-9_-]{16,128}$/,
+  },
+};
+
+/** The values of GitHub's return to `path`, each absent unless it has its shape. */
+export function githubReturn(path: string, query: URLSearchParams): Record<string, string> {
+  const found: Record<string, string> = {};
+  for (const [name, shape] of Object.entries(GITHUB_RETURNS[path] ?? {})) {
+    const value = query.get(name);
+    if (value !== null && shape.test(value)) found[name] = value;
+  }
+  return found;
+}
+
+/** An address the controller names for the browser to go to. Never anything but HTTPS, and never with credentials. */
+export function isGithubUrl(text: string): boolean {
+  try {
+    const url = new URL(text);
+    return url.protocol === "https:" && !url.username && !url.password;
+  } catch {
+    return false;
+  }
+}
+
+export const isGithubLogin = (text: string) => /^[a-z0-9](?:[a-z0-9-]{0,37}[a-z0-9])?$/i.test(text);
+
+export const CREATE_REFUSAL: Record<NonNullable<GithubApp["create_refusal"]>, string> = {
+  files: "Files on the controller's host configure its GitHub App, and they come first. Remove them to create the App here.",
+  configured: "This deployment already has its GitHub App.",
+  no_public_url: "The controller has no public address to give GitHub. Set public_url in its configuration and restart it.",
+  public_url_has_path: "The controller's public address has a path, and GitHub needs to return to a bare one. Set public_url to the address without the path and restart the controller.",
+  no_master_key: "The controller has no master key to seal the App's credentials with. Run sentinel admin key create on its host and restart it.",
+};
+
+export const UNREACHABLE: Record<NonNullable<GithubApp["reason"]>, string> = {
+  no_public_url: "the controller has no public address",
+  not_https: "the controller's public address is not HTTPS",
+  private_address: "the controller's public address is private",
+  tailnet_only: "the controller's public address is inside a private network",
+  single_label_host: "the controller's public address is a name only your network knows",
+};
+
+export const INSTALL_REFUSAL: Record<string, string> = {
+  foreign_installation: "GitHub says that installation belongs to another App.",
+  cross_account: "The App was installed on a GitHub account that is not the one linked to yours.",
+  not_org_owner: "Only an owner of the GitHub organization can connect it.",
+  link_github: "Link your GitHub account first, so that Sentinel can see the installation is yours.",
+  tenant_mismatch: "A GitHub organization can only be connected to an organization you administer, not to a personal namespace.",
+  bound_elsewhere: "That installation is already connected to another organization.",
+  not_configured: "This deployment has no GitHub App.",
+};

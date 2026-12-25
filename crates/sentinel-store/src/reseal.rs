@@ -30,7 +30,6 @@ pub fn key_ids(conn: &Connection) -> Result<std::collections::BTreeSet<u32>> {
         "SELECT sealed_client_secret FROM github_app",
         "SELECT sealed_webhook_secret FROM github_app",
         "SELECT body FROM mail_outbox WHERE state = 0",
-        "SELECT sealed_jit FROM runner_leases WHERE released_ms IS NULL",
     ] {
         let mut stmt = conn.prepare(sql)?;
         let mut rows = stmt.query([])?;
@@ -176,8 +175,7 @@ fn opens(key: &Key, context: &[u8], sealed: &[u8], what: &'static str) -> Result
     Ok(())
 }
 
-/// Sealed values that still need a key other than the active one. The configuration of a runner that is starting can only
-/// be handed over or lapse, never resealed, so [`reseal_all`] does not bring this to zero while one is waiting.
+/// Sealed values that still need a key other than the active one.
 pub fn stale(conn: &Connection, key: &Key) -> Result<u64> {
     let active = key.active_id().to_be_bytes();
     let count = |sql: &str| -> Result<u64> {
@@ -202,10 +200,6 @@ pub fn stale(conn: &Connection, key: &Key) -> Result<u64> {
     )? + count(
         "SELECT count(*) FROM mail_outbox
          WHERE state = 0 AND (substr(body,1,1)!=x'02' OR substr(body,2,4)!=?1)",
-    )? + count(
-        "SELECT count(*) FROM runner_leases
-         WHERE released_ms IS NULL AND sealed_jit IS NOT NULL
-           AND (substr(sealed_jit,1,1)!=x'02' OR substr(sealed_jit,2,4)!=?1)",
     )?)
 }
 

@@ -54,7 +54,7 @@ use sentinel_protocol::{
     },
     logs::{Frame, MAX_GAPS, Stream},
     negotiate::{
-        ACTIONS_MIN, CACHE_CANCEL_MIN, CANCEL_PUSH_MIN, CONTEXT_OUTPUTS_MIN, DIGEST_AT_END_MIN,
+        CACHE_CANCEL_MIN, CANCEL_PUSH_MIN, CONTEXT_OUTPUTS_MIN, DIGEST_AT_END_MIN,
         DIGEST_FIRST_MIN, HANDOFF_CREDIT_MIN, Hello, MAX_CANCEL_PUSH, MAX_PREFETCH_IMAGES,
         MAX_PREFETCH_REFERENCE_BYTES, Negotiated, PREFETCH_MIN, PROFILE_MIN, Profile, RUNNER_MIN,
         Rejected,
@@ -214,38 +214,21 @@ pub enum ClientMessage {
         from: String,
         artifact: String,
     },
-    /// Protocol 18, appended last so every earlier variant keeps its index: what a runner-mode sandbox's
-    /// `upload-artifact` sealed, offered to the tenant's own artifact store. It names the lease the sandbox
-    /// serves rather than an attempt, because the artifact is a GitHub job's and the lease is what named it.
-    RunnerArtifactBegin {
-        lease: [u8; 16],
-        name: String,
-        bytes: u64,
-        digest: [u8; 32],
-    },
-    /// One chunk of that artifact's body, in the order the sequence numbers it.
-    RunnerArtifactData {
-        lease: [u8; 16],
-        seq: u32,
-        bytes: Vec<u8>,
-    },
-    /// The body is complete; the controller commits the row and answers this frame.
-    RunnerArtifactEnd {
-        lease: [u8; 16],
-        name: String,
-    },
-    /// Protocol 19, appended last so every earlier variant keeps its index: what this worker's runner-mode
-    /// `actions/cache` tree holds per repository, as its own walk measured it. A repository the report no
-    /// longer names holds nothing here; the controller answers with `ActionsEvict` when the tenant those
-    /// bytes belong to stands at its hard threshold.
-    ActionsCache {
-        repos: Vec<([u8; 16], u64)>,
-    },
     /// Protocol 20, appended last so every earlier variant keeps its index: how many more frames of the attempt's
     /// handoff the worker has room for, beyond `HANDOFF_WINDOW` at the start. Zero ends the stream.
     HandoffCredit {
         attempt: [u8; 16],
         frames: u32,
+    },
+    /// Nothing of the lease's sandbox is left on this worker, or it never started one: the lease is over.
+    RunnerEnded {
+        lease: [u8; 16],
+    },
+    /// Every runner lease this worker holds, sent with each heartbeat by a worker that serves runner mode. A
+    /// lease the controller counts and this does not name is over; one it names and the controller does not
+    /// count is stopped.
+    RunnerHeld {
+        leases: Vec<[u8; 16]>,
     },
 }
 
@@ -457,7 +440,7 @@ pub enum ServerMessage {
         lease: [u8; 16],
         config: sentinel_protocol::secrets::SecretBytes,
     },
-    /// Protocol 13: leases the worker no longer holds — ended, idle, or released by the controller.
+    /// Protocol 13: leases to end. The worker removes each sandbox and answers `RunnerEnded` once it is gone.
     RunnerStop {
         leases: Vec<[u8; 16]>,
     },
@@ -487,28 +470,6 @@ pub enum ServerMessage {
     /// Protocol 16, appended last so every earlier variant keeps its index: `Context3` plus the run's
     /// forced-refresh flag for task-result reuse.
     Context4(WireContext4),
-    /// Protocol 17, appended last so every earlier variant keeps its index: the boundary of the job one
-    /// runner lease took, sent as soon as GitHub names the job. A sandbox that has not received one
-    /// serves no cache or artifact call at all.
-    RunnerScope {
-        lease: [u8; 16],
-        scope: RunnerScopeWire,
-    },
-    /// Protocol 18, appended last so every earlier variant keeps its index: the controller's answer about
-    /// one runner-mode artifact. `code` is an `ArtifactCode`: `Stored` closes the artifact when the row
-    /// committed, and any other code fails it — the sandbox then removes the copy on its own disk, because
-    /// an artifact the tenant holds no row for is not one a later job of the run may restore.
-    RunnerArtifactVerdict {
-        lease: [u8; 16],
-        name: String,
-        code: u8,
-    },
-    /// Protocol 19, appended last so every earlier variant keeps its index: the repositories of a tenant at
-    /// its hard storage threshold whose runner-mode caches must give way. The caches go before artifacts are
-    /// refused, and the worker answers a later `ActionsCache` report with the bytes it now holds.
-    ActionsEvict {
-        repos: Vec<[u8; 16]>,
-    },
     /// Protocol 20, appended last so every earlier variant keeps its index: some of the outputs that belong to the
     /// context sent just before, by producing job and name.
     ContextOutputs {
@@ -524,23 +485,11 @@ pub struct RunnerLeaseWire {
     pub lease: [u8; 16],
     /// The class the lease satisfies, as its label spells it.
     pub class: String,
-    /// How long the offer stands unless the controller renews it.
-    pub lease_until_ms: i64,
+    /// How long the sandbox may run once it has its configuration.
+    pub lifetime_secs: u64,
     /// What the sandbox may take: the class's vCPUs and the memory the class reserves.
     pub cpu_millis: u64,
     pub memory_bytes: u64,
-}
-
-/// The boundary one runner lease's job may read and write (protocol 17): the tenant and repository the
-/// lease was minted for, the trust its provenance allows, and the GitHub run and job the delivery named.
-/// It is the controller's statement about the sandbox, never the client's.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RunnerScopeWire {
-    pub tenant: [u8; 16],
-    pub repo: [u8; 16],
-    pub trust: u8,
-    pub run: u64,
-    pub job: u64,
 }
 
 pub(crate) trait SensitiveFrame {
@@ -1258,6 +1207,10 @@ pub trait SessionHandler: Send + Sync {
     fn abandoned(&self, worker: WorkerId, attempt: AttemptId, fence: Fence);
     /// The worker's answer to a runner lease: it can host the runner, or it cannot.
     fn runner_acked(&self, _worker: WorkerId, _lease: RunnerLeaseId, _accepted: bool) {}
+    /// Nothing of the lease is left on the worker.
+    fn runner_ended(&self, _worker: WorkerId, _lease: RunnerLeaseId) {}
+    /// Every runner lease the worker holds.
+    fn runner_held(&self, _worker: WorkerId, _leases: &[RunnerLeaseId]) {}
     fn artifact_begin(&self, _worker: WorkerId, _attempt: AttemptId, _name: &str) -> ArtifactReply {
         ArtifactReply::Verdict(ArtifactCode::Stale)
     }
@@ -1316,41 +1269,6 @@ pub trait SessionHandler: Send + Sync {
         _reason: u8,
     ) -> ArtifactCode {
         ArtifactCode::Stale
-    }
-    /// A runner-mode sandbox offers one sealed artifact: its name, the body's length and the digest the
-    /// worker computed over it. The controller answers once, with the grant or the reason it refuses.
-    fn runner_artifact_begin(
-        &self,
-        _worker: WorkerId,
-        _lease: RunnerLeaseId,
-        _name: &str,
-        _bytes: u64,
-        _digest: [u8; 32],
-    ) -> ArtifactReply {
-        ArtifactReply::Verdict(ArtifactCode::Stale)
-    }
-    /// One chunk of that body; `Some` fails the artifact, `None` accepts the chunk.
-    fn runner_artifact_data(
-        &self,
-        _worker: WorkerId,
-        _lease: RunnerLeaseId,
-        _seq: u32,
-        _bytes: &[u8],
-    ) -> Option<ArtifactCode> {
-        Some(ArtifactCode::Stale)
-    }
-    fn runner_artifact_end(
-        &self,
-        _worker: WorkerId,
-        _lease: RunnerLeaseId,
-        _name: &str,
-    ) -> ArtifactCode {
-        ArtifactCode::Stale
-    }
-    /// What one worker's runner-mode cache tree holds, per repository. The answer is the repositories whose
-    /// entries must give way now, because their tenant stands at its hard threshold.
-    fn actions_cache_reported(&self, _worker: WorkerId, _repos: &[(RepoId, u64)]) -> Vec<RepoId> {
-        Vec::new()
     }
     fn profiled(&self, _worker: WorkerId, _profile: &Profile, _capacity: Capacity) -> Result<()> {
         Ok(())
@@ -2715,20 +2633,12 @@ struct OpenArtifacts<'a> {
     handler: &'a dyn SessionHandler,
     worker: WorkerId,
     attempts: HashMap<AttemptId, OpenArtifact>,
-    leases: HashMap<RunnerLeaseId, OpenArtifact>,
 }
 
 impl OpenArtifacts<'_> {
     fn drop_attempt(&self, attempt: AttemptId, open: OpenArtifact) {
         if let Some(grant) = open.grant {
             self.handler.artifact_dropped(self.worker, attempt, grant);
-        }
-    }
-
-    fn drop_lease(&self, lease: RunnerLeaseId, open: OpenArtifact) {
-        if open.grant.is_some() {
-            // An end that names nothing settles the artifact as invalid.
-            self.handler.runner_artifact_end(self.worker, lease, "");
         }
     }
 }
@@ -2738,15 +2648,12 @@ impl Drop for OpenArtifacts<'_> {
         for (attempt, open) in std::mem::take(&mut self.attempts) {
             self.drop_attempt(attempt, open);
         }
-        for (lease, open) in std::mem::take(&mut self.leases) {
-            self.drop_lease(lease, open);
-        }
     }
 }
 
 /// A refused artifact is remembered until its worker begins another; an attempt that never does must not stay for
 /// the life of the connection.
-fn forget_refused<K: Eq + std::hash::Hash>(open: &mut HashMap<K, OpenArtifact>) {
+fn forget_refused(open: &mut HashMap<AttemptId, OpenArtifact>) {
     if open.len() >= MAX_LIST_ITEMS {
         open.retain(|_, artifact| artifact.grant.is_some());
     }
@@ -2760,19 +2667,6 @@ fn send_artifact_verdict(
 ) -> Result<()> {
     sender.send(&ServerMessage::ArtifactVerdict {
         attempt,
-        name,
-        code: code.to_u8(),
-    })
-}
-
-fn send_runner_verdict(
-    sender: &Sender,
-    lease: RunnerLeaseId,
-    name: String,
-    code: ArtifactCode,
-) -> Result<()> {
-    sender.send(&ServerMessage::RunnerArtifactVerdict {
-        lease: *lease.as_bytes(),
         name,
         code: code.to_u8(),
     })
@@ -2794,7 +2688,6 @@ fn serve_connection(
         handler,
         worker,
         attempts: HashMap::new(),
-        leases: HashMap::new(),
     };
     let mut handoffs = Handoffs::new(tx.clone(), protocol);
     let mut uploads: HashMap<AttemptId, (sentinel_cache::remote::Receiving, Instant)> =
@@ -2861,6 +2754,28 @@ fn serve_connection(
                 }
                 let lease = RunnerLeaseId::from_bytes(lease).map_err(|_| Error::Protocol("id"))?;
                 handler.runner_acked(worker, lease, accepted);
+            }
+            ClientMessage::RunnerEnded { lease } => {
+                if !control {
+                    return Err(Error::Protocol("control message on bulk"));
+                }
+                let lease = RunnerLeaseId::from_bytes(lease).map_err(|_| Error::Protocol("id"))?;
+                handler.runner_ended(worker, lease);
+            }
+            ClientMessage::RunnerHeld { leases } => {
+                if !control {
+                    return Err(Error::Protocol("control message on bulk"));
+                }
+                if leases.len() > MAX_LIST_ITEMS {
+                    return Err(Error::Protocol("runner list"));
+                }
+                let leases = leases
+                    .into_iter()
+                    .map(|lease| {
+                        RunnerLeaseId::from_bytes(lease).map_err(|_| Error::Protocol("id"))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                handler.runner_held(worker, &leases);
             }
             ClientMessage::Decline { attempt, fence } => {
                 if !control {
@@ -3148,96 +3063,6 @@ fn serve_connection(
                     }
                     // Only the batch that closes an offer is answered; earlier ones are acknowledged by silence.
                     ArtifactOfferReply::Held(_) => {}
-                }
-            }
-            ClientMessage::RunnerArtifactBegin {
-                lease,
-                name,
-                bytes,
-                digest,
-            } => {
-                if protocol < sentinel_protocol::negotiate::RUNNER_ARTIFACTS_MIN.0 {
-                    return Err(Error::Protocol("runner artifact needs protocol 18"));
-                }
-                if name.is_empty() || name.len() > MAX_ARTIFACT_NAME_BYTES {
-                    return Err(Error::Protocol("artifact name"));
-                }
-                if bytes > MAX_ARTIFACT_BYTES {
-                    return Err(Error::Protocol("artifact size"));
-                }
-                let id = RunnerLeaseId::from_bytes(lease).map_err(|_| Error::Protocol("id"))?;
-                if let Some(open) = artifacts.leases.remove(&id) {
-                    artifacts.drop_lease(id, open);
-                }
-                let answer = match handler.runner_artifact_begin(worker, id, &name, bytes, digest) {
-                    ArtifactReply::Grant(grant) => {
-                        forget_refused(&mut artifacts.leases);
-                        artifacts.leases.insert(
-                            id,
-                            OpenArtifact {
-                                name: name.clone(),
-                                grant: Some(grant),
-                            },
-                        );
-                        ArtifactCode::Stored
-                    }
-                    ArtifactReply::Verdict(code) => code,
-                };
-                send_runner_verdict(tx, id, name, answer)?;
-            }
-            ClientMessage::RunnerArtifactData { lease, seq, bytes } => {
-                if protocol < sentinel_protocol::negotiate::RUNNER_ARTIFACTS_MIN.0 {
-                    return Err(Error::Protocol("runner artifact needs protocol 18"));
-                }
-                if bytes.len() > MAX_ARTIFACT_CHUNK_BYTES {
-                    return Err(Error::Protocol("artifact chunk"));
-                }
-                let id = RunnerLeaseId::from_bytes(lease).map_err(|_| Error::Protocol("id"))?;
-                if let Some(open) = artifacts.leases.get_mut(&id)
-                    && open.grant.is_some()
-                    && let Some(code) = handler.runner_artifact_data(worker, id, seq, &bytes)
-                {
-                    open.grant = None;
-                    send_runner_verdict(tx, id, open.name.clone(), code)?;
-                }
-            }
-            ClientMessage::RunnerArtifactEnd { lease, name } => {
-                if protocol < sentinel_protocol::negotiate::RUNNER_ARTIFACTS_MIN.0 {
-                    return Err(Error::Protocol("runner artifact needs protocol 18"));
-                }
-                let id = RunnerLeaseId::from_bytes(lease).map_err(|_| Error::Protocol("id"))?;
-                match artifacts.leases.remove(&id) {
-                    Some(open) => {
-                        // An end naming another artifact, or none, is how a worker gives up a body it could not read.
-                        if open.grant.is_some() {
-                            let code = handler.runner_artifact_end(worker, id, &name);
-                            send_runner_verdict(tx, id, open.name, code)?;
-                        }
-                    }
-                    None if name.is_empty() => {}
-                    None => send_runner_verdict(tx, id, name, ArtifactCode::Stale)?,
-                }
-            }
-            ClientMessage::ActionsCache { repos } => {
-                if !control {
-                    return Err(Error::Protocol("control message on bulk"));
-                }
-                if protocol < sentinel_protocol::negotiate::ACTIONS_ACCOUNTING_MIN.0 {
-                    return Err(Error::Protocol("actions accounting needs protocol 19"));
-                }
-                if repos.len() > sentinel_protocol::negotiate::MAX_ACTIONS_REPOS {
-                    return Err(Error::Protocol("actions report"));
-                }
-                let mut parsed = Vec::with_capacity(repos.len());
-                for (repo, bytes) in &repos {
-                    let repo = RepoId::from_bytes(*repo).map_err(|_| Error::Protocol("id"))?;
-                    parsed.push((repo, *bytes));
-                }
-                let evict = handler.actions_cache_reported(worker, &parsed);
-                if !evict.is_empty() {
-                    tx.send(&ServerMessage::ActionsEvict {
-                        repos: evict.iter().map(|repo| *repo.as_bytes()).collect(),
-                    })?;
                 }
             }
             ClientMessage::Profile(profile) => {
@@ -3814,20 +3639,6 @@ pub fn prefetch(sender: &Sender, images: &[String]) -> Result<()> {
     )
 }
 
-/// Ask a worker that is not the one reporting to give up the runner-mode caches of a tenant at its hard
-/// threshold; it answers with an `ActionsCache` report once something was removed.
-pub fn actions_evict(sender: &Sender, repos: &[RepoId]) -> Result<()> {
-    if repos.is_empty() || repos.len() > sentinel_protocol::negotiate::MAX_ACTIONS_REPOS {
-        return Err(Error::Protocol("actions evict"));
-    }
-    sender.send_bounded(
-        &ServerMessage::ActionsEvict {
-            repos: repos.iter().map(|repo| *repo.as_bytes()).collect(),
-        },
-        DISPATCH_WRITE_BOUND,
-    )
-}
-
 pub fn cancel(sender: &Sender, attempts: &[AttemptId]) -> Result<()> {
     if attempts.is_empty() || attempts.len() > MAX_CANCEL_PUSH {
         return Err(Error::Protocol("cancel push"));
@@ -3963,8 +3774,6 @@ pub fn connect(
         | ServerMessage::ArtifactGrant { .. }
         | ServerMessage::ArtifactVerdict { .. }
         | ServerMessage::ArtifactHeld { .. }
-        | ServerMessage::RunnerArtifactVerdict { .. }
-        | ServerMessage::ActionsEvict { .. }
         | ServerMessage::CacheGrant(_)
         | ServerMessage::CacheChunk(_)
         | ServerMessage::CacheEnd(_)
@@ -3975,8 +3784,7 @@ pub fn connect(
         | ServerMessage::Handoff { .. }
         | ServerMessage::Cancel { .. }
         | ServerMessage::Context4(_)
-        | ServerMessage::ContextOutputs { .. }
-        | ServerMessage::RunnerScope { .. } => Err(Error::Protocol("message before welcome")),
+        | ServerMessage::ContextOutputs { .. } => Err(Error::Protocol("message before welcome")),
     }
 }
 
@@ -4230,73 +4038,9 @@ impl Reporter {
         )
     }
 
-    /// Offer one sealed runner-mode artifact of `lease` to the controller: its name, its body's length and
-    /// the digest the worker computed. The answer arrives as `RunnerArtifactVerdict`.
-    pub fn runner_artifact_begin(
-        &self,
-        lease: [u8; 16],
-        name: &str,
-        bytes: u64,
-        digest: [u8; 32],
-    ) -> Result<()> {
-        if self.protocol < sentinel_protocol::negotiate::RUNNER_ARTIFACTS_MIN.0 {
-            return Err(Error::Protocol("runner artifact needs protocol 18"));
-        }
-        if name.is_empty() || name.len() > MAX_ARTIFACT_NAME_BYTES {
-            return Err(Error::Protocol("artifact name"));
-        }
-        if bytes > MAX_ARTIFACT_BYTES {
-            return Err(Error::Protocol("artifact size"));
-        }
-        self.bulk_class(&ClientMessage::RunnerArtifactBegin {
-            lease,
-            name: name.to_owned(),
-            bytes,
-            digest,
-        })
-    }
-
-    /// One chunk of that body, in ascending `seq` order.
-    pub fn runner_artifact_data(&self, lease: [u8; 16], seq: u32, bytes: &[u8]) -> Result<()> {
-        if self.protocol < sentinel_protocol::negotiate::RUNNER_ARTIFACTS_MIN.0 {
-            return Err(Error::Protocol("runner artifact needs protocol 18"));
-        }
-        if bytes.len() > MAX_ARTIFACT_CHUNK_BYTES {
-            return Err(Error::Protocol("artifact chunk"));
-        }
-        self.bulk_class(&ClientMessage::RunnerArtifactData {
-            lease,
-            seq,
-            bytes: bytes.to_vec(),
-        })
-    }
-
-    /// Report what this worker's `actions/cache` tree holds per repository, in one frame. The controller
-    /// answers with `ActionsEvict` only when a tenant must give its caches up.
-    pub fn actions_cache(&self, repos: &[(RepoId, u64)]) -> Result<()> {
-        if self.protocol < sentinel_protocol::negotiate::ACTIONS_ACCOUNTING_MIN.0 {
-            return Err(Error::Protocol("actions accounting needs protocol 19"));
-        }
-        if repos.len() > sentinel_protocol::negotiate::MAX_ACTIONS_REPOS {
-            return Err(Error::Protocol("actions report"));
-        }
-        self.control.send(&ClientMessage::ActionsCache {
-            repos: repos
-                .iter()
-                .map(|(repo, bytes)| (*repo.as_bytes(), *bytes))
-                .collect(),
-        })
-    }
-
-    /// The body is complete; the controller commits the row and answers with the verdict that closes it.
-    pub fn runner_artifact_end(&self, lease: [u8; 16], name: &str) -> Result<()> {
-        if self.protocol < sentinel_protocol::negotiate::RUNNER_ARTIFACTS_MIN.0 {
-            return Err(Error::Protocol("runner artifact needs protocol 18"));
-        }
-        self.bulk_class(&ClientMessage::RunnerArtifactEnd {
-            lease,
-            name: name.to_owned(),
-        })
+    /// Nothing of the lease is left here.
+    pub fn runner_ended(&self, lease: [u8; 16]) -> Result<()> {
+        self.control.send(&ClientMessage::RunnerEnded { lease })
     }
 
     pub fn artifact_absent(&self, attempt: AttemptId, name: &str, reason: u8) -> Result<()> {
@@ -4359,14 +4103,11 @@ pub trait Executor: Send + Sync {
     /// The configuration of a lease this worker accepted. It is a credential: it is used to start the
     /// runner and wiped afterwards, and it is never written to a log, a workspace or an environment.
     fn runner_config(&self, _lease: [u8; 16], _config: Vec<u8>) {}
-    /// The boundary the lease's job may read and write, which the controller states once GitHub names
-    /// the job. A sandbox that never receives one serves no cache or artifact call.
-    fn runner_scoped(&self, _lease: [u8; 16], _scope: RunnerScopeWire) {}
-    /// Leases the controller no longer counts as held: the runner stops and its sandbox goes.
+    /// A lease the controller ends: the runner stops, its sandbox goes, and `Reporter::runner_ended` says so.
     fn runner_stopped(&self, _lease: [u8; 16]) {}
-    /// The leases this worker holds, for a controller that has to stop them after a lost session.
-    fn runner_held(&self) -> Vec<[u8; 16]> {
-        Vec::new()
+    /// Every runner lease this worker holds, or nothing when it serves no runner mode.
+    fn runner_held(&self) -> Option<Vec<[u8; 16]>> {
+        None
     }
     fn no_spec(&self, attempt: AttemptId);
     fn bulk_detached(&self) {}
@@ -4376,11 +4117,6 @@ pub trait Executor: Send + Sync {
     fn artifact_granted(&self, _attempt: AttemptId, _name: &str) {}
     fn artifact_verdict(&self, _attempt: AttemptId, _name: &str, _code: ArtifactCode) {}
     fn artifact_held(&self, _attempt: AttemptId, _name: &str, _held: &[u32]) {}
-    /// A runner-mode artifact's frame, answered by the controller: `Stored` grants the begin and closes a
-    /// committed artifact; any other code fails it.
-    fn runner_artifact_answered(&self, _lease: [u8; 16], _name: &str, _code: ArtifactCode) {}
-    /// The controller asks this worker to give up its runner-mode caches for these repositories.
-    fn actions_cache_evict(&self, _repos: &[[u8; 16]]) {}
     fn availability(&self) -> Option<(u64, sentinel_protocol::negotiate::Availability)> {
         None
     }
@@ -4506,7 +4242,12 @@ impl Link {
         self.tx.send(&ClientMessage::Ping {
             seq: self.seq,
             held,
-        })
+        })?;
+        // From the thread that answers the offers, so a list never misses a lease it has already accepted.
+        match executor.runner_held() {
+            Some(leases) => self.tx.send(&ClientMessage::RunnerHeld { leases }),
+            None => Ok(()),
+        }
     }
 
     fn beat_recorded(&mut self, rtt: Duration) -> Result<()> {
@@ -4652,20 +4393,6 @@ impl Link {
                     RunnerLeaseId::from_bytes(*lease).map_err(|_| Error::Protocol("id"))?;
                     executor.runner_stopped(*lease);
                 }
-                Ok(false)
-            }
-            ServerMessage::RunnerScope { lease, scope } => {
-                if self.negotiated.protocol.0 < ACTIONS_MIN.0 {
-                    return Err(Error::Protocol("runner scope needs protocol 17"));
-                }
-                if Trust::from_u8(scope.trust).is_none()
-                    || TenantId::from_bytes(scope.tenant).is_err()
-                    || RepoId::from_bytes(scope.repo).is_err()
-                {
-                    return Err(Error::Protocol("runner scope"));
-                }
-                RunnerLeaseId::from_bytes(lease).map_err(|_| Error::Protocol("id"))?;
-                executor.runner_scoped(lease, scope);
                 Ok(false)
             }
             ServerMessage::Welcome { .. } | ServerMessage::Reject(_) => {
@@ -4979,18 +4706,6 @@ fn handle_bulk_message(
             }
             executor.artifact_held(attempt, &name, &held);
         }
-        ServerMessage::ActionsEvict { repos } => {
-            if repos.len() > sentinel_protocol::negotiate::MAX_ACTIONS_REPOS {
-                return Err(Error::Protocol("actions evict"));
-            }
-            executor.actions_cache_evict(&repos);
-        }
-        ServerMessage::RunnerArtifactVerdict { lease, name, code } => {
-            if name.is_empty() || name.len() > MAX_ARTIFACT_NAME_BYTES {
-                return Err(Error::Protocol("artifact name"));
-            }
-            executor.runner_artifact_answered(lease, &name, ArtifactCode::from_u8(code));
-        }
         ServerMessage::NoSpec { attempt } => {
             let attempt = AttemptId::from_bytes(attempt).map_err(|_| Error::Protocol("id"))?;
             state.specs.remove(&attempt);
@@ -5032,7 +4747,6 @@ fn handle_bulk_message(
         | ServerMessage::RunnerStop { .. }
         | ServerMessage::Offer(_)
         | ServerMessage::Prefetch { .. }
-        | ServerMessage::RunnerScope { .. }
         | ServerMessage::Cancel { .. } => return Err(Error::Protocol("control message on bulk")),
     }
     Ok(())
@@ -6071,49 +5785,6 @@ mod tests {
         );
     }
 
-    /// Records the boundaries a controller states, and ends the session once it has seen one.
-    struct Scoped {
-        seen: std::sync::Mutex<Vec<([u8; 16], RunnerScopeWire)>>,
-    }
-
-    impl Default for Scoped {
-        fn default() -> Self {
-            Scoped {
-                seen: std::sync::Mutex::new(Vec::new()),
-            }
-        }
-    }
-
-    impl Scoped {
-        fn take(&self) -> Vec<([u8; 16], RunnerScopeWire)> {
-            std::mem::take(&mut *self.seen.lock().unwrap())
-        }
-        fn seen(&self) -> bool {
-            !self.seen.lock().unwrap().is_empty()
-        }
-    }
-
-    impl Executor for Scoped {
-        fn runner_scoped(&self, lease: [u8; 16], scope: RunnerScopeWire) {
-            self.seen.lock().unwrap().push((lease, scope));
-        }
-        fn offered(&self, _: &Offer) -> bool {
-            false
-        }
-        fn stop(&self, _: AttemptId) {}
-        fn cancel(&self, _: AttemptId) {}
-        fn held(&self) -> Vec<AttemptId> {
-            Vec::new()
-        }
-        fn renewed(&self, _: UnixMillis) {}
-        fn attached(&self, _: Reporter) {}
-        fn detached(&self) {}
-        fn spec(&self, _: AttemptId, _: JobContext, _: Vec<u8>) {}
-        fn no_spec(&self, _: AttemptId) {}
-        fn log_acked(&self, _: AttemptId, _: u64) {}
-        fn log_refused(&self, _: AttemptId) {}
-    }
-
     struct Silent;
 
     impl Executor for Silent {
@@ -6262,59 +5933,12 @@ mod tests {
         );
     }
 
-    /// A boundary is the controller's statement, and a session that cannot carry it is never sent one:
-    /// at protocol 17 the frame reaches the executor intact, below it the session ends instead.
-    #[test]
-    fn a_runner_scope_is_stated_at_its_protocol_only() {
-        let (lease, tenant, repo) = (
-            *RunnerLeaseId::new().as_bytes(),
-            *sentinel_core::TenantId::new().as_bytes(),
-            *sentinel_core::RepoId::new().as_bytes(),
-        );
-        let wire = RunnerScopeWire {
-            tenant,
-            repo,
-            trust: 1,
-            run: 7,
-            job: 9,
-        };
-        let frame = || ServerMessage::RunnerScope { lease, scope: wire };
-        let below = worker_outcome(ACTIONS_MIN.0 - 1, vec![frame()]);
-        assert!(
-            matches!(&below, Error::Protocol(what) if *what == "runner scope needs protocol 17"),
-            "{below}"
-        );
-
-        let recorder = Scoped::default();
-        let (addr, pin, pushed) = pushing_controller(ACTIONS_MIN.0, vec![frame()]);
-        let client =
-            crate::tls::client(crate::identity::Identity::generate("w").unwrap(), pin).unwrap();
-        let mut link = connect(
-            &addr.into(),
-            &Dialed::default(),
-            &client,
-            WorkerId::new(),
-            hello_range(1, MAX),
-            Capacity {
-                cpu_millis: 1_000,
-                memory_bytes: 1 << 30,
-            },
-        )
-        .expect("the pushing controller welcomes the worker");
-        let outcome = link.run(&recorder, || recorder.seen());
-        assert!(outcome.is_ok(), "{outcome:?}");
-        let seen = recorder.take();
-        assert_eq!(seen.len(), 1, "{seen:?}");
-        assert_eq!(seen[0], (lease, wire));
-        let _ = pushed.join();
-    }
-
     #[test]
     fn a_runner_lease_below_its_protocol_ends_the_worker_session() {
         let offer = ServerMessage::RunnerOffer(RunnerLeaseWire {
             lease: [1; 16],
             class: "linux".into(),
-            lease_until_ms: 0,
+            lifetime_secs: 60,
             cpu_millis: 1_000,
             memory_bytes: 1 << 30,
         });

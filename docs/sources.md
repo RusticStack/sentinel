@@ -300,9 +300,8 @@ proves about it is only which tenant and repository the job belongs to:
 - it carries **no ref**: GitHub names the commit on the job itself, so the
   binding's `allowed_refs` gate nothing here and validation skips that check for
   exactly this event;
-- the **labels** are the demand. `sentinel-<n>vcpu-ubuntu-2404`,
-  `sentinel-<n>vcpu-windows-2025` and `sentinel-<n>vcpu-ubuntu-2404-arm` name a
-  class; a job whose label set names none of them is another runner's and is
+- the **labels** are the demand. `sentinel-<n>vcpu-ubuntu-2404` and
+  `sentinel-<n>vcpu-ubuntu-2404-arm` name a class; a job whose label set names none of them is another runner's and is
   acknowledged (`{"ignored": "runner_label"}`) without a stored row, because a
   job meant for another runner must never start a Sentinel machine. A label set
   that names two of Sentinel's classes satisfies no one runner and is refused
@@ -313,41 +312,18 @@ proves about it is only which tenant and repository the job belongs to:
   serve is refused visibly rather than quietly run elsewhere.
 
 A repository therefore needs nothing new: the App association it already has is
-what makes its jobs attributable, and its `job_network = "egress"` pools are what
-serve them once provisioning exists — a runner talks to GitHub by nature
+what makes its jobs attributable, and workers with
+`job_network = "egress"` and a runner image serve them, because a runner talks to GitHub
 ([intake](intake.md#runner-mode-jobs)).
 
-## Migration writes
+## The one write to a repository
 
-A guided migration ([plan 16.5](../plan.md#165-guided-github-actions-migration),
-[GitHub App](github-app.md#migration-permissions)) is the one thing Sentinel does that
-writes to a tenant's repository: a `sentinel/migrate` branch and the pull request
-that changes `runs-on:`. The binding is still what authorizes it, and the
-permissions it needs are held by the same installation:
-
-- the **app association** is the write authority, exactly as it is the read one: the
-  repository must be bound through a live installation (`revoked = 0`,
-  `suspended = 0`, `permissions_valid = 1`), and a repository bound through no
-  installation at all has nothing to write with;
-- what that installation grants is the **last snapshot** the controller read
-  (`installations.migration_permissions`, migration 75), not a fresh call to GitHub:
-  `sentinel_store::migration::authorize` reads it with the tenant's switch in one
-  statement, so a permission withdrawn on GitHub refuses the next write with no
-  restart, and so does the switch turned off;
-- every write path asks that gate **before** it contacts GitHub, and a refusal is
-  recorded in the repository's source audit trail (`migration_permissions` when an
-  installation no longer grants one, `migration_off` when the tenant stopped the
-  migration), so a write that was attempted without the grant is visible rather than
-  silently absent;
-- a tenant that has not started a migration keeps reading with what it had: the
-  three bits are recorded and reported, never required by a base path, and the tokens
-  this page's read paths mint stay narrowed to `contents: read`
-  ([GitHub App](github-app.md#migration-permissions)).
-
-The permission change itself travels the existing route: an `installation` delivery
-queues a refresh, the reconciliation pass re-reads the installation and applies the
-snapshot, and `deleted` or `suspend` clears the bits with the installation's
-suspension ([intake](intake.md)).
+The [runner label pull request](workflow-analysis.md#the-pull-request) is the one thing Sentinel
+writes to a tenant's repository. The binding authorizes it as it authorizes reading: the repository
+must be bound through a live installation, and what that installation grants is read from its last
+snapshot in the transaction that records the write
+([GitHub App](github-app.md#the-runner-label-pull-request)). The tokens this page's read paths mint
+stay narrowed to `contents: read`.
 
 ## Commands
 

@@ -378,42 +378,56 @@ pub struct RunActor {
     pub display_name: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Origin {
-    pub trigger: String,
+    pub trigger: Option<String>,
+    pub ref_name: Option<String>,
+    pub pr_number: Option<u64>,
+    pub subject: Option<String>,
+    pub author: Option<String>,
     /// `None` for every webhook run and for a manual run recorded before migration 64.
     pub actor: Option<RunActor>,
 }
 
-/// What started a run, in one keyed probe of `run_provenance` (and of `memberships` and `users` by primary key
-/// for the actor's name). A run of another tenant is `None`, exactly as if it had no provenance.
+/// What started a run, in one keyed probe of `run_provenance` (and by primary key of its delivery, and of
+/// `memberships` and `users` for the actor's name). A run of another tenant is `None`, exactly as if it had no provenance.
 pub fn origin(conn: &Connection, tenant: TenantId, run: RunId) -> Result<Option<Origin>> {
-    type Row = (String, Option<[u8; 16]>, Option<String>);
-    let row: Option<Row> = conn
+    let row = conn
         .prepare_cached(
-            "SELECT p.trigger, p.actor_user_id, u.display_name
+            "SELECT p.trigger, p.actor_user_id, u.display_name, p.ref_name, p.pr_number, d.subject, d.author
              FROM run_provenance p
+             LEFT JOIN webhook_deliveries d ON d.id = p.delivery_id
              LEFT JOIN memberships m ON m.tenant_id = p.tenant_id AND m.user_id = p.actor_user_id
              LEFT JOIN users u ON u.id = m.user_id
              WHERE p.run_id = ?1 AND p.tenant_id = ?2",
         )?
         .query_row(params![run.as_bytes(), tenant.as_bytes()], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            let origin = Origin {
+                trigger: r.get(0)?,
+                actor: None,
+                ref_name: r.get(3)?,
+                pr_number: r.get::<_, Option<i64>>(4)?.map(i64::unsigned_abs),
+                subject: r.get(5)?,
+                author: r.get(6)?,
+            };
+            Ok((origin, r.get(1)?, r.get(2)?))
         })
         .optional()?;
-    row.map(|(trigger, actor, display_name)| {
-        Ok(Origin {
-            trigger,
-            actor: actor
-                .map(|user| {
-                    Ok::<_, Error>(RunActor {
-                        user: UserId::from_bytes(user)
-                            .map_err(|_| Error::Corrupt("actor_user_id"))?,
-                        display_name,
+    row.map(
+        |(origin, actor, display_name): (Origin, Option<[u8; 16]>, Option<String>)| {
+            Ok(Origin {
+                actor: actor
+                    .map(|user| {
+                        Ok::<_, Error>(RunActor {
+                            user: UserId::from_bytes(user)
+                                .map_err(|_| Error::Corrupt("actor_user_id"))?,
+                            display_name,
+                        })
                     })
-                })
-                .transpose()?,
-        })
-    })
+                    .transpose()?,
+                ..origin
+            })
+        },
+    )
     .transpose()
 }

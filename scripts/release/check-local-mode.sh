@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Fully local operation (V02): a controller, one worker and a generic Git remote
-# on one host, with no GitHub, no mail, no S3 and no outbound network. A push to
+# on one host, with no GitHub, no mail and no outbound network. A push to
 # the remote runs the repository's `post-receive` hook, the hook posts the ref
 # update to the controller, and the worker runs the pipeline's job.
 #

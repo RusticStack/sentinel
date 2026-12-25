@@ -1,6 +1,5 @@
-//! What runner mode asks GitHub for: one ephemeral runner's configuration, its removal, and the
-//! queue a reconciliation pass reads. Nothing here reaches the network: the controller's own HTTP
-//! client talks to a recorded fake.
+//! What runner mode asks GitHub for and how it reads the answers. Nothing here reaches the network: the
+//! controller's own HTTP client talks to a scripted fake.
 
 use std::{
     collections::VecDeque,
@@ -16,10 +15,17 @@ use std::{
 
 use sentinel_github::{
     app::App,
-    runner::{MAX_JIT_BYTES, Scope},
+    runner::{Scope, Standing, Status, Unregistered},
 };
 
 const TOKEN: &str = "ghs_testtoken";
+const REMOTE: &str = "https://github.com/acme/app.git";
+const LABEL: &str = "sentinel-4vcpu-ubuntu-2404";
+const REPOSITORY: Scope<'static> = Scope::Repository {
+    owner: "acme",
+    repo: "app",
+};
+const ORGANIZATION: Scope<'static> = Scope::Organization("acme");
 
 struct Stub {
     addr: SocketAddr,
@@ -88,18 +94,7 @@ impl Stub {
     }
 
     fn token(&self, app: &App) -> sentinel_github::app::Token {
-        app.runner_token(
-            7,
-            73,
-            42,
-            "https://github.com/acme/app.git",
-            &Scope::Repository {
-                owner: "acme",
-                repo: "app",
-            },
-            now(),
-        )
-        .unwrap()
+        app.runner_token(7, 73, 42, &REPOSITORY, now()).unwrap()
     }
 }
 
@@ -161,8 +156,6 @@ fn serve(mut stream: TcpStream, data: &Arc<Mutex<Data>>) {
                 (200, installation_answer())
             } else if method == "POST" && path.ends_with("/access_tokens") {
                 (201, token_answer(&asked))
-            } else if method == "GET" && path.starts_with("/repositories/") {
-                (200, repository_answer())
             } else {
                 (404, serde_json::json!({"message":"Not Found"}))
             }
@@ -213,14 +206,6 @@ fn token_answer(asked: &serde_json::Value) -> serde_json::Value {
     })
 }
 
-fn repository_answer() -> serde_json::Value {
-    serde_json::json!({
-        "id": 42,
-        "owner": {"id": 73},
-        "clone_url": "https://github.com/acme/app.git",
-    })
-}
-
 fn read_request(stream: &mut TcpStream) -> Option<(String, String, String)> {
     let mut buffer = Vec::new();
     let mut chunk = [0u8; 4096];
@@ -259,261 +244,277 @@ fn read_request(stream: &mut TcpStream) -> Option<(String, String, String)> {
 }
 
 #[test]
-fn a_repository_scope_registers_one_ephemeral_runner_with_the_class_label() {
-    let stub = Stub::start();
-    let app = stub.app();
-    stub.script(
-        "POST",
-        "/repos/acme/app/actions/runners/generate-jitconfig",
-        201,
-        serde_json::json!({
-            "runner": {"id": 91, "name": "sentinel-0011-4"},
-            "encoded_jit_config": "eyJzZWsiOnRydWV9",
-        }),
-    );
-    let token = stub.token(&app);
-    let config = app
-        .generate_jitconfig(
-            &token,
-            &Scope::Repository {
-                owner: "acme",
-                repo: "app",
-            },
-            "sentinel-0011-4",
-            1,
-            &["sentinel-4vcpu-ubuntu-2404".to_owned()],
-        )
-        .unwrap();
-    assert_eq!(config.runner_id, 91);
-    assert_eq!(config.encoded, b"eyJzZWsiOnRydWV9".to_vec());
-    assert!(!format!("{config:?}").contains("eyJzZWsi"), "never printed");
-    let requests = stub.requests();
-    let generated = requests
-        .iter()
-        .find(|(m, p, _)| m == "POST" && p.ends_with("generate-jitconfig"))
-        .expect("one request");
-    let body: serde_json::Value = serde_json::from_str(&generated.2).unwrap();
-    assert_eq!(body["name"], "sentinel-0011-4");
-    assert_eq!(
-        body["labels"],
-        serde_json::json!(["sentinel-4vcpu-ubuntu-2404"])
-    );
-    assert!(
-        body.get("runner_group_id").is_none(),
-        "a repository runner has no group"
-    );
-    let asked = stub.data.lock().unwrap().permissions_seen.clone();
-    assert_eq!(
-        asked[0]["permissions"],
-        serde_json::json!({"administration": "write"})
-    );
-    assert_eq!(asked[0]["repository_ids"], serde_json::json!([42]));
-}
-
-#[test]
-fn an_organization_scope_registers_in_the_bindings_runner_group_with_its_own_permission() {
-    let stub = Stub::start();
-    let app = stub.app();
-    stub.script(
-        "POST",
-        "/orgs/acme/actions/runners/generate-jitconfig",
-        201,
-        serde_json::json!({
-            "runner": {"id": 92, "name": "sentinel-0011-5"},
-            "encoded_jit_config": "e30=",
-        }),
-    );
-    let token = app
-        .runner_token(
-            7,
-            73,
-            42,
-            "https://github.com/acme/app.git",
-            &Scope::Organization("acme"),
-            now(),
-        )
-        .unwrap();
-    let config = app
-        .generate_jitconfig(
-            &token,
-            &Scope::Organization("acme"),
-            "sentinel-0011-5",
-            3,
-            &["sentinel-8vcpu-windows-2025".to_owned()],
-        )
-        .unwrap();
-    assert_eq!(config.runner_id, 92);
-    let requests = stub.requests();
-    let generated = requests
-        .iter()
-        .find(|(m, p, _)| m == "POST" && p.ends_with("generate-jitconfig"))
-        .expect("one request");
-    assert!(generated.1.starts_with("/orgs/acme/"));
-    let body: serde_json::Value = serde_json::from_str(&generated.2).unwrap();
-    assert_eq!(body["runner_group_id"], 3);
-    let asked = stub.data.lock().unwrap().permissions_seen.clone();
-    assert_eq!(
-        asked[0]["permissions"],
-        serde_json::json!({"organization_self_hosted_runners": "write"})
-    );
-    assert!(
-        asked[0].get("repository_ids").is_none(),
-        "an organization runner is not scoped to one repository"
-    );
-}
-
-#[test]
-fn a_refused_registration_is_an_error_that_carries_none_of_the_answer() {
-    let stub = Stub::start();
-    let app = stub.app();
-    stub.script(
-        "POST",
-        "generate-jitconfig",
-        403,
-        serde_json::json!({"message": "Resource not accessible by integration"}),
-    );
-    let token = stub.token(&app);
-    let error = app
-        .generate_jitconfig(
-            &token,
-            &Scope::Repository {
-                owner: "acme",
-                repo: "app",
-            },
-            "sentinel-0011-6",
-            1,
-            &["sentinel-4vcpu-ubuntu-2404".to_owned()],
-        )
-        .unwrap_err();
-    assert!(!format!("{error} {error:?}").contains("Resource"));
-}
-
-#[test]
-fn registration_bodies_are_bounded_before_anything_leaves() {
-    let stub = Stub::start();
-    let app = stub.app();
-    let token = stub.token(&app);
-    for (name, group, labels) in [
-        ("", 1, vec!["sentinel-4vcpu-ubuntu-2404".to_owned()]),
-        ("bad name", 1, vec!["sentinel-4vcpu-ubuntu-2404".to_owned()]),
-        ("runner", 0, vec!["sentinel-4vcpu-ubuntu-2404".to_owned()]),
-        ("runner", 1, Vec::new()),
-        ("runner", 1, vec!["x".repeat(65)]),
-        ("runner", 1, vec!["two words".to_owned()]),
+fn a_runner_is_registered_where_the_account_kind_says_with_every_documented_field() {
+    for (scope, path, permission) in [
+        (
+            REPOSITORY,
+            "/repos/acme/app/actions/runners/generate-jitconfig",
+            "administration",
+        ),
+        (
+            ORGANIZATION,
+            "/orgs/acme/actions/runners/generate-jitconfig",
+            "organization_self_hosted_runners",
+        ),
     ] {
-        assert!(
-            app.generate_jitconfig(&token, &Scope::Organization("acme"), name, group, &labels)
-                .is_err(),
-            "{name} {group} {labels:?}"
+        let stub = Stub::start();
+        let app = stub.app();
+        stub.script(
+            "POST",
+            path,
+            201,
+            serde_json::json!({
+                "runner": {"id": 91, "name": "sentinel-0011"},
+                "encoded_jit_config": "eyJzZWsiOnRydWV9",
+            }),
+        );
+        let token = app.runner_token(7, 73, 42, &scope, now()).unwrap();
+        let issued = app
+            .generate_jitconfig(&token, &scope, "sentinel-0011", 3, LABEL)
+            .unwrap();
+        assert_eq!(issued.runner, 91);
+        assert_eq!(issued.encoded, b"eyJzZWsiOnRydWV9");
+        assert!(!format!("{issued:?}").contains("eyJzZWsi"), "never printed");
+        let requests = stub.requests();
+        let (_, _, body) = requests.iter().find(|(_, p, _)| p == path).unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(body).unwrap(),
+            serde_json::json!({
+                "name": "sentinel-0011",
+                "runner_group_id": 3,
+                "labels": [LABEL],
+            })
+        );
+        // The same token reads the repository's jobs, and nothing of another repository.
+        let asked = stub.data.lock().unwrap().permissions_seen[0].clone();
+        assert_eq!(
+            asked,
+            serde_json::json!({
+                "permissions": {"actions": "read", permission: "write"},
+                "repository_ids": [42],
+            })
         );
     }
-    assert!(
-        stub.requests()
-            .iter()
-            .all(|(_, p, _)| !p.contains("generate-jitconfig")),
-        "nothing was sent"
-    );
-    const _: () = assert!(MAX_JIT_BYTES >= 4096);
 }
 
 #[test]
-fn removal_states_whether_github_still_had_the_runner() {
+fn a_registration_is_refused_only_when_github_says_so() {
     let stub = Stub::start();
     let app = stub.app();
     let token = stub.token(&app);
-    stub.script(
-        "DELETE",
-        "/repos/acme/app/actions/runners/91",
-        204,
-        serde_json::json!(null),
-    );
-    stub.script(
-        "DELETE",
-        "/repos/acme/app/actions/runners/92",
-        404,
-        serde_json::json!({"message":"Not Found"}),
-    );
-    assert!(
-        app.remove_runner(
-            &token,
-            &Scope::Repository {
-                owner: "acme",
-                repo: "app"
-            },
-            91
-        )
-        .unwrap()
-    );
-    assert!(
-        !app.remove_runner(
-            &token,
-            &Scope::Repository {
-                owner: "acme",
-                repo: "app"
-            },
-            92
-        )
-        .unwrap(),
-        "an ephemeral runner that already went is the state we wanted"
-    );
-    assert!(
-        app.remove_runner(
-            &token,
-            &Scope::Repository {
-                owner: "acme",
-                repo: "app"
-            },
-            0
-        )
-        .is_err()
-    );
+    let answered = |status: u16, body: serde_json::Value| {
+        stub.script("POST", "generate-jitconfig", status, body);
+        app.generate_jitconfig(&token, &REPOSITORY, "sentinel-0011", 1, LABEL)
+            .unwrap_err()
+    };
+    let message = serde_json::json!({"message": "no"});
+    for status in [403, 404, 422] {
+        assert_eq!(answered(status, message.clone()), Unregistered::Refused);
+    }
+    // A taken name, a fault, or an answer without what it should hold: such a runner may exist.
+    for status in [409, 500, 502] {
+        assert_eq!(answered(status, message.clone()), Unregistered::Unknown);
+    }
+    let half = serde_json::json!({"runner": {"id": 91}});
+    assert_eq!(answered(201, half), Unregistered::Unknown);
+    for (name, group, label) in [
+        ("", 1, LABEL),
+        ("bad name", 1, LABEL),
+        ("runner", 0, LABEL),
+        ("runner", 1, "two words"),
+    ] {
+        let before = stub.requests().len();
+        assert_eq!(
+            app.generate_jitconfig(&token, &REPOSITORY, name, group, label)
+                .unwrap_err(),
+            Unregistered::Refused
+        );
+        assert_eq!(stub.requests().len(), before, "it was sent");
+    }
 }
 
 #[test]
-fn the_queue_listing_reads_runs_then_their_queued_jobs() {
+fn a_runner_is_found_by_its_exact_name() {
     let stub = Stub::start();
     let app = stub.app();
     let token = stub.token(&app);
     stub.script(
         "GET",
-        "/actions/runs?status=queued",
+        "/repos/acme/app/actions/runners?name=sentinel-1",
         200,
-        serde_json::json!({"total_count": 1, "workflow_runs": [{"id": 900}]}),
-    );
-    stub.script(
-        "GET",
-        "/actions/runs/900/jobs?filter=queued",
-        200,
-        serde_json::json!({"total_count": 2, "jobs": [
-            {"id": 41, "run_id": 900, "labels": ["sentinel-4vcpu-ubuntu-2404"]},
-            {"id": 42, "run_id": 900, "labels": ["self-hosted", "linux"]},
+        serde_json::json!({"total_count": 2, "runners": [
+            {"id": 8, "name": "sentinel-10", "busy": false},
+            {"id": 9, "name": "sentinel-1", "busy": false},
         ]}),
     );
-    let jobs = app.queued_jobs(&token, "acme", "app", 5, 50).unwrap();
-    assert_eq!(jobs.len(), 2);
-    assert_eq!(jobs[0].job, 41);
-    assert_eq!(jobs[0].run, 900);
-    assert_eq!(jobs[0].labels, vec!["sentinel-4vcpu-ubuntu-2404"]);
-    assert_eq!(jobs[1].labels, vec!["self-hosted", "linux"]);
-    let asked: Vec<String> = stub.requests().into_iter().map(|(_, p, _)| p).collect();
-    assert!(asked.iter().any(|p| p.contains("per_page=5")));
-    assert!(asked.iter().any(|p| p.contains("per_page=50")));
+    assert_eq!(
+        app.runner_named(&token, &REPOSITORY, "sentinel-1").unwrap(),
+        Some(9)
+    );
+    stub.script(
+        "GET",
+        "/repos/acme/app/actions/runners?name=sentinel-2",
+        200,
+        serde_json::json!({"total_count": 0, "runners": []}),
+    );
+    assert_eq!(
+        app.runner_named(&token, &REPOSITORY, "sentinel-2").unwrap(),
+        None
+    );
+    assert!(app.runner_named(&token, &REPOSITORY, "sentinel-3").is_err());
 }
 
 #[test]
-fn a_repository_name_that_could_change_the_path_is_refused() {
+fn a_busy_runner_is_one_github_keeps() {
     let stub = Stub::start();
     let app = stub.app();
     let token = stub.token(&app);
-    for (owner, repo) in [
-        ("../x", "app"),
-        ("acme", "app/../../x"),
-        ("", "app"),
-        ("acme", ""),
-    ] {
-        assert!(
-            app.queued_jobs(&token, owner, repo, 1, 1).is_err(),
-            "{owner} {repo}"
+    let path = "/repos/acme/app/actions/runners/91";
+    for (busy, standing) in [(true, Standing::Busy), (false, Standing::Free)] {
+        stub.script(
+            "GET",
+            path,
+            200,
+            serde_json::json!({"id": 91, "name": "r", "status": "online", "busy": busy}),
+        );
+        assert_eq!(
+            app.runner_standing(&token, &REPOSITORY, 91).unwrap(),
+            standing
         );
     }
+    assert_eq!(
+        app.runner_standing(&token, &REPOSITORY, 91).unwrap(),
+        Standing::Gone
+    );
+    let nothing = serde_json::Value::Null;
+    for (status, gone) in [(204, true), (404, true), (422, false)] {
+        stub.script("DELETE", path, status, nothing.clone());
+        assert_eq!(app.remove_runner(&token, &REPOSITORY, 91).unwrap(), gone);
+    }
+    stub.script("DELETE", path, 500, nothing);
+    assert!(app.remove_runner(&token, &REPOSITORY, 91).is_err());
+}
+
+#[test]
+fn only_a_repository_stated_private_is_private() {
+    let stub = Stub::start();
+    let app = stub.app();
+    let token = stub.token(&app);
+    let asked = |private: serde_json::Value, visibility: serde_json::Value, remote: &str| {
+        stub.script(
+            "GET",
+            "/repositories/42",
+            200,
+            serde_json::json!({
+                "id": 42,
+                "owner": {"id": 73},
+                "clone_url": remote,
+                "private": private,
+                "visibility": visibility,
+            }),
+        );
+        app.repository_private(&token, 42, 73, REMOTE)
+    };
+    assert!(asked(true.into(), "private".into(), REMOTE).unwrap());
+    for (private, visibility) in [
+        (false.into(), "public".into()),
+        (true.into(), "internal".into()),
+        (true.into(), serde_json::Value::Null),
+        (serde_json::Value::Null, "private".into()),
+    ] {
+        assert!(!asked(private, visibility, REMOTE).unwrap());
+    }
+    let renamed = "https://github.com/acme/other.git";
+    assert!(asked(true.into(), "private".into(), renamed).is_err());
+}
+
+#[test]
+fn a_runner_group_is_asked_whether_it_admits_public_repositories() {
+    let stub = Stub::start();
+    let app = stub.app();
+    let token = stub.token(&app);
+    let path = "/orgs/acme/actions/runner-groups/3";
+    for admits in [false, true] {
+        stub.script(
+            "GET",
+            path,
+            200,
+            serde_json::json!({"id": 3, "allows_public_repositories": admits}),
+        );
+        assert_eq!(
+            app.group_excludes_public(&token, "acme", 3).unwrap(),
+            !admits
+        );
+    }
+    stub.script("GET", path, 200, serde_json::json!({"id": 3}));
+    assert!(app.group_excludes_public(&token, "acme", 3).is_err());
+}
+
+#[test]
+fn waiting_jobs_are_read_from_queued_and_running_runs_by_their_own_status() {
+    let stub = Stub::start();
+    let app = stub.app();
+    let token = stub.token(&app);
+    for (status, run) in [("queued", 900), ("in_progress", 901)] {
+        stub.script(
+            "GET",
+            &format!("/actions/runs?status={status}&per_page=5"),
+            200,
+            serde_json::json!({"total_count": 1, "workflow_runs": [{"id": run}]}),
+        );
+    }
+    let job = |id: u64, run: u64, status: &str| {
+        serde_json::json!({
+            "id": id, "run_id": run, "status": status, "conclusion": null, "labels": [LABEL],
+            "runner_id": null, "runner_name": null,
+        })
+    };
+    stub.script(
+        "GET",
+        "/actions/runs/900/jobs?filter=latest&per_page=100",
+        200,
+        serde_json::json!({"total_count": 1, "jobs": [job(41, 900, "queued")]}),
+    );
+    stub.script(
+        "GET",
+        "/actions/runs/901/jobs?filter=latest&per_page=100",
+        200,
+        serde_json::json!({"total_count": 4, "jobs": [
+            job(42, 901, "in_progress"),
+            job(43, 901, "queued"),
+            job(44, 901, "completed"),
+            job(45, 901, "waiting"),
+        ]}),
+    );
+    let jobs = app.queued_jobs(&token, "acme", "app", 5).unwrap();
+    assert_eq!(
+        jobs.iter().map(|j| (j.id, j.run)).collect::<Vec<_>>(),
+        [(41, 900), (43, 901)]
+    );
+    assert_eq!(jobs[0].labels, [LABEL]);
+    for (owner, repo) in [("../x", "app"), ("acme", "app/../../x"), ("", "app")] {
+        assert!(app.queued_jobs(&token, owner, repo, 1).is_err());
+        assert!(app.job(&token, owner, repo, 41).is_err());
+    }
+}
+
+#[test]
+fn one_job_is_read_by_its_id_and_a_deleted_one_is_gone() {
+    let stub = Stub::start();
+    let app = stub.app();
+    let token = stub.token(&app);
+    stub.script(
+        "GET",
+        "/repos/acme/app/actions/jobs/41",
+        200,
+        serde_json::json!({
+            "id": 41, "run_id": 900, "status": "completed", "conclusion": "cancelled",
+            "labels": [LABEL], "runner_id": 0, "runner_name": "",
+        }),
+    );
+    let job = app.job(&token, "acme", "app", 41).unwrap().unwrap();
+    assert_eq!(job.status, Status::Completed);
+    assert_eq!(job.conclusion.as_deref(), Some("cancelled"));
+    assert_eq!(job.runner, None, "it never had one");
+    assert_eq!(app.job(&token, "acme", "app", 41).unwrap(), None);
 }

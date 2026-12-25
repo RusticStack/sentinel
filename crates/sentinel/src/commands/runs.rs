@@ -99,7 +99,7 @@ pub(super) fn list(
     let cap = paging.cap()?;
     let slug = tenant(client, tenant_flag)?;
     let repo = segment("repository", repo)?;
-    let mut before = match &paging.before {
+    let mut after = match &paging.after {
         Some(cursor) => Some(segment("cursor", cursor)?.to_owned()),
         None => None,
     };
@@ -108,8 +108,8 @@ pub(super) fn list(
     let more = loop {
         let size = (cap - shown).min(PAGE);
         let mut path = format!("/api/v1/tenants/{slug}/repos/{repo}/runs?limit={size}");
-        if let Some(cursor) = &before {
-            path.push_str("&before=");
+        if let Some(cursor) = &after {
+            path.push_str("&after=");
             path.push_str(cursor);
         }
         let page = client.get(&path)?;
@@ -128,7 +128,7 @@ pub(super) fn list(
         shown += runs.len().min(cap - shown);
         let next = page["next"].as_str().map(str::to_owned);
         match next {
-            Some(next) if shown < cap && !runs.is_empty() => before = Some(next),
+            Some(next) if shown < cap && !runs.is_empty() => after = Some(next),
             next => break next,
         }
     };
@@ -136,7 +136,7 @@ pub(super) fn list(
     if let Some(next) = &more
         && output != Output::Json
     {
-        eprintln!("more runs: continue with --before {next}");
+        eprintln!("more runs: continue with --after {next}");
     }
     let mut extra = Map::new();
     extra.insert("next".into(), more.map_or(Value::Null, Value::String));

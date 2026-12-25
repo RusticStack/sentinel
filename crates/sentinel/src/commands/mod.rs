@@ -23,7 +23,7 @@ pub struct RunArgs {
     pub command: RunCommand,
 }
 
-/// `--limit`, `--before`, `--all` for listings that page.
+/// `--limit`, `--after`, `--all` for listings that page.
 #[derive(Args, Clone, Debug, Default)]
 pub struct Paging {
     /// Items to list (default 20, at most 10000)
@@ -31,7 +31,7 @@ pub struct Paging {
     pub limit: Option<usize>,
     /// Start after this item (the `next` of a previous listing)
     #[arg(long, value_name = "CURSOR")]
-    pub before: Option<String>,
+    pub after: Option<String>,
     /// Every item, page by page, up to 10000
     #[arg(long)]
     pub all: bool,
@@ -790,7 +790,7 @@ mod tests {
     fn listing_caps_are_bounded() {
         let paging = |limit, all| Paging {
             limit,
-            before: None,
+            after: None,
             all,
         };
         assert_eq!(paging(None, false).cap().unwrap(), DEFAULT_ITEMS);

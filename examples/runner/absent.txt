@@ -1,5 +1,5 @@
 # Commands GitHub's hosted ubuntu-24.04 image carries that this image deliberately does not
-# (docs/runner-images.md#what-the-images-leave-out). One name per line. Each becomes a refusal last
+# (docs/runner-images.md#what-the-image-leaves-out). One name per line. Each becomes a refusal last
 # on PATH; a name the image does carry fails the build, so this list cannot drift into a lie.
 ansible
 ant

@@ -207,13 +207,11 @@ pub(crate) fn entry(state: &State, request: &Request, run: &str, art: &str, quer
             let Some(version) = row.manifest_version else {
                 return Err(StoreError::NotFound);
             };
-            // A row's producer names its manifest: a job's `{job}/{name}`, a run-level artifact's
-            // `run/{run}/{name}` or a runner-mode one's GitHub coordinates.
             let manifest = state.objects.manifest(
                 c,
                 tenant,
                 sentinel_store::objects::Kind::Artifact,
-                &row.manifest()?,
+                &row.manifest(),
                 Some(version),
             )?;
             manifest
@@ -236,7 +234,7 @@ pub(crate) fn entry(state: &State, request: &Request, run: &str, art: &str, quer
     };
     let mut reader = state
         .objects
-        .open_entry(tenant, entry.digest, entry.len)
+        .open_entry(tenant, entry.digest)
         .map_err(store_error)?;
     let mut headers = vec![
         header("content-type", kind.content_type(&entry.path)),

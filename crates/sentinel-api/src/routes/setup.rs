@@ -21,8 +21,11 @@ use super::{
 use crate::{State, auth, http::Request, oauth::Budget};
 
 const MAX_BODY_BYTES: usize = 8 << 10;
-/// One message for every token refusal, so the answer never says which case applied.
-const TOKEN_REFUSED: &str = "setup token refused";
+
+/// One answer for every token refusal, so it never says which case applied.
+fn token_refused() -> ApiError {
+    err(ErrorCode::Forbidden, "setup token refused").with_detail("reason", "setup_token")
+}
 
 pub(super) fn route(
     state: &State,
@@ -42,7 +45,7 @@ pub(super) fn route(
 
 fn setup_error(error: StoreError) -> ApiError {
     match error {
-        StoreError::Forbidden => err(ErrorCode::Forbidden, TOKEN_REFUSED),
+        StoreError::Forbidden => token_refused(),
         StoreError::NotFound => err(ErrorCode::NotFound, "setup is not available"),
         StoreError::Conflict => err(ErrorCode::Conflict, "that address or name is already taken"),
         other => store_error(other),
@@ -118,7 +121,8 @@ fn public_json(state: &State, request: &mut Request, budget: Budget) -> Result<V
         return Err(err(
             ErrorCode::Forbidden,
             "requests from another site are refused",
-        ));
+        )
+        .with_detail("reason", "wrong_origin"));
     }
     if !crate::oauth::admitted(state, request, budget) {
         return Err(
@@ -131,7 +135,7 @@ fn public_json(state: &State, request: &mut Request, budget: Budget) -> Result<V
 
 /// A malformed token is refused before the store, so only well-formed guesses count against the lock.
 fn token_of(text: &str) -> Result<Secret, ApiError> {
-    Secret::parse(text.trim()).ok_or_else(|| err(ErrorCode::Forbidden, TOKEN_REFUSED))
+    Secret::parse(text.trim()).ok_or_else(token_refused)
 }
 
 #[derive(Deserialize)]

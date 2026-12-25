@@ -81,7 +81,8 @@ fn public_json(state: &State, request: &mut Request, budget: Budget) -> Result<V
         return Err(err(
             ErrorCode::Forbidden,
             "requests from another site are refused",
-        ));
+        )
+        .with_detail("reason", "wrong_origin"));
     }
     if !crate::oauth::admitted(state, request, budget) {
         return Err(rate_limited());
@@ -100,6 +101,10 @@ struct RegisterBody {
     invitation: Option<String>,
 }
 
+fn not_admitted(message: &'static str, reason: &'static str) -> ApiError {
+    err(ErrorCode::Forbidden, message).with_detail("reason", reason)
+}
+
 fn register(state: &State, request: &mut Request) -> Route {
     let bytes = public_json(state, request, Budget::Signup)?;
     let body: RegisterBody = parse(&bytes)?;
@@ -107,13 +112,13 @@ fn register(state: &State, request: &mut Request) -> Route {
         return Err(err(ErrorCode::InvalidRequest, "invalid password"));
     }
     let address = email::normalize(&body.email).map_err(store_error)?;
-    let invitation: Option<Secret> = match body.invitation.as_deref() {
-        None | Some("") => None,
-        Some(text) => Some(
-            token::parse(text)
-                .ok_or_else(|| err(ErrorCode::Forbidden, "the invitation cannot be used"))?,
-        ),
-    };
+    let invitation: Option<Secret> =
+        match body.invitation.as_deref() {
+            None | Some("") => None,
+            Some(text) => Some(token::parse(text).ok_or_else(|| {
+                not_admitted("the invitation cannot be used", "invitation_unusable")
+            })?),
+        };
     let display_name = match body.display_name.as_deref().map(str::trim) {
         Some(name) if !name.is_empty() => name.to_owned(),
         _ => email::local_part_of(&address).to_owned(),
@@ -137,16 +142,18 @@ fn register(state: &State, request: &mut Request) -> Route {
         Admission::Admitted(_)
         | Admission::Pending(_)
         | Admission::Refused(Refusal::AlreadyRegistered) => accepted(state),
-        Admission::Refused(Refusal::RegistrationClosed) => {
-            Err(err(ErrorCode::Forbidden, "registration is closed"))
-        }
-        Admission::Refused(Refusal::InvitationRequired) => Err(err(
-            ErrorCode::Forbidden,
-            "registration needs an invitation",
+        Admission::Refused(Refusal::RegistrationClosed) => Err(not_admitted(
+            "registration is closed",
+            "registration_closed",
         )),
-        Admission::Refused(Refusal::InvitationUnusable) => {
-            Err(err(ErrorCode::Forbidden, "the invitation cannot be used"))
-        }
+        Admission::Refused(Refusal::InvitationRequired) => Err(not_admitted(
+            "registration needs an invitation",
+            "invitation_required",
+        )),
+        Admission::Refused(Refusal::InvitationUnusable) => Err(not_admitted(
+            "the invitation cannot be used",
+            "invitation_unusable",
+        )),
     }
 }
 
@@ -198,7 +205,8 @@ fn verify(state: &State, request: &mut Request) -> Route {
         email::Confirmation::NotOwner => Err(err(
             ErrorCode::Forbidden,
             "enter the password of the account this link belongs to",
-        )),
+        )
+        .with_detail("reason", "not_owner")),
         email::Confirmation::Locked { until } => Err(err(
             ErrorCode::RateLimited,
             "too many wrong passwords; retry later",

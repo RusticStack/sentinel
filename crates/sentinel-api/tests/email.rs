@@ -166,9 +166,9 @@ fn registering_a_registered_address_is_answered_like_a_new_one() {
 fn registration_policy_refusals_do_not_depend_on_the_address() {
     let f = Fixture::new(1);
     verify_address(&f, f.dana, "dana@example.com");
-    for (policy, message) in [
-        (Registration::Closed, "registration is closed"),
-        (Registration::InviteOnly, "registration needs an invitation"),
+    for (policy, reason) in [
+        (Registration::Closed, "registration_closed"),
+        (Registration::InviteOnly, "invitation_required"),
     ] {
         set_registration(&f, policy);
         for address in ["dana@example.com", "stranger@example.com"] {
@@ -178,7 +178,7 @@ fn registration_policy_refusals_do_not_depend_on_the_address() {
                 json!({ "email": address, "password": PASSWORD }),
             );
             assert_eq!(status, 403, "{body}");
-            assert_eq!(body["message"], message);
+            assert_eq!(body["details"]["reason"], reason);
         }
     }
     set_registration(&f, Registration::ApprovalRequired);
@@ -244,6 +244,7 @@ fn a_verification_link_works_once_and_a_bad_one_is_one_answer() {
     ] {
         let (status, body) = public(&f, "/api/v1/email/verify", body);
         assert_eq!(status, 403, "{body}");
+        assert_eq!(body["details"]["reason"], "not_owner");
     }
     let (_, me) = send(&f, "GET", "/api/v1/me", None, &rui);
     assert_eq!(me["email_verified"], false);
@@ -335,7 +336,7 @@ fn the_public_mail_routes_refuse_a_foreign_origin() {
         ),
         ("/api/v1/email/verify", json!({ "token": "abc" })),
     ] {
-        let (status, _, _) = call(
+        let (status, _, answer) = call(
             &f.base,
             "POST",
             path,
@@ -343,6 +344,7 @@ fn the_public_mail_routes_refuse_a_foreign_origin() {
             &[("origin", "https://evil.example")],
         );
         assert_eq!(status, 403, "{path}");
+        assert_eq!(answer["details"]["reason"], "wrong_origin", "{path}");
     }
     assert_eq!(accounts_claiming(&f, "x@example.com"), 0);
 }

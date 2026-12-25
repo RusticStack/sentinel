@@ -76,12 +76,6 @@ kernel = "/opt/sentinel-worker/current/microvm/vmlinux" # pinned Linux guest ker
 agent = "/opt/sentinel-worker/current/microvm/sentinel-agent"     # static Linux guest agent executable
 snapshots = true                             # start VMs from snapshots of a booted guest of their shape (default true); false boots every VM cold ([executor](executor.md#snapshot-warm-start-m06))
 
-# worker only: a registry pull-through cache for the registries job images are pulled from; absent, pulls
-# go straight to the registry ([cache](cache.md#registry-pull-through-cache))
-[registry_cache]
-budget_bytes = 21474836480         # what the cache may hold on disk, across every tenant and trust scope (at least 64 MiB; default a tenth of the data file system, 1-50 GiB)
-registries = ["docker.io", "ghcr.io"]  # 1-8 registry hosts whose pulls are cached (default ["docker.io"]); anything else pulls directly
-
 # server only: how machines are enrolled ([workers](workers.md)); every key is optional
 [workers]
 address = "ci.example.com:7443"    # where workers dial; default: public_url's host and listen's port, or listen itself when it names one address
@@ -92,19 +86,6 @@ mirror = "https://mirror.example.com/sentinel"  # machines download the archives
 [remote_cache]
 enabled = true                     # default; the controller holds offered objects, the worker fetches/offers them
 budget_bytes = 53687091200         # server only: what the controller's store may hold (≥ 64 MiB); one bundle may be at most a quarter of it plus its listing, see [cache](cache.md); default a tenth of the data file system, 1-50 GiB
-
-# server only: the optional external S3 copy of objects and finished logs ([s3](s3.md)); absent keeps everything on the local disk only
-[s3]
-endpoint = "https://s3.eu-central-1.amazonaws.com"  # http(s)://host[:port], no path
-region = "eu-central-1"
-bucket = "sentinel-ci"
-prefix = "prod/"                   # optional; ends in '/'
-path_style = false                 # true for most self-hosted services
-ca_file = "/etc/sentinel/s3-ca.pem"  # optional, absolute: trust these CAs instead of the Mozilla roots
-credentials_file = "/etc/sentinel/s3.credentials"  # absolute, owner-only: access_key_id, secret_access_key[, session_token]
-part_bytes = 16777216              # 5-512 MiB (default 16 MiB)
-local_bytes = 0                    # replicated objects kept locally up to this; 0 (default) keeps all
-backlog_bytes = 67549713920        # unreplicated bytes past which new artifacts and uploads wait (default a sixteenth of the data file system, 1-64 GiB)
 
 # server only: scheduled online backups ([backup](backup.md)); absent takes none (use `admin backup create` beside a stopped controller)
 [backup]
@@ -144,14 +125,14 @@ max_age_secs = 7776000
 weight = 2
 ```
 
-The three common fields are optional in the file; `listen`, `api_listen`, `public_url`, `placement_order` and `[storage]` are refused for the worker and the worker keys (`controller`, `controller_fingerprint`, `controller_fingerprint_also`, `cpu_millis`, `memory_bytes`, `git_mirrors`, `labels`, `job_network`, `isolation`, `disk_bytes`, `spool_reserve_bytes`, `spool_quota_bytes`, `cache_budget_bytes`, `mirror_budget_bytes`, `image_budget_bytes`, `metrics_listen`), and `[microvm]` and `[registry_cache]` for the server, as are `[remote_cache] budget_bytes`, `[s3]`, `[backup]` and `[workers]` for the worker; `controller` and `controller_fingerprint` are set together or not at all, and the other worker keys (including `controller_fingerprint_also`) need them. A worker without a controller configured idles as a lifecycle-only process. Empty files use the logging defaults above and the role data path:
+The three common fields are optional in the file; `listen`, `api_listen`, `public_url`, `placement_order` and `[storage]` are refused for the worker and the worker keys (`controller`, `controller_fingerprint`, `controller_fingerprint_also`, `cpu_millis`, `memory_bytes`, `git_mirrors`, `labels`, `job_network`, `isolation`, `disk_bytes`, `spool_reserve_bytes`, `spool_quota_bytes`, `cache_budget_bytes`, `mirror_budget_bytes`, `image_budget_bytes`, `metrics_listen`), and `[microvm]` for the server, as are `[remote_cache] budget_bytes`, `[backup]` and `[workers]` for the worker; `controller` and `controller_fingerprint` are set together or not at all, and the other worker keys (including `controller_fingerprint_also`) need them. A worker without a controller configured idles as a lifecycle-only process. Empty files use the logging defaults above and the role data path:
 
 - Server: `/var/lib/sentinel`
 - Worker: `/var/lib/sentinel-worker`
 
 **Several worker identities on one machine.** The controller counts the reservations of every identity that reports the same host against each one's report, because each identity measures the same machine ([storage](storage.md#fleet-placement)). A worker reports its host as a digest of `/etc/machine-id` and the kernel's boot id, so a cloned machine image that kept the original's machine id is its own host, and a container without `/etc/machine-id` still shares a host with every other identity on its kernel. A `cpu_millis`/`memory_bytes` override on such identities must therefore state the **whole host's** capacity, not a share of it: two identities overridden to `cpu_millis = 8000` on one 16-core host share 8,000 millicpu between them, not 16,000. An identity that can read neither `/etc/machine-id` nor `/proc/sys/kernel/random/boot_id` reports no host id and is accounted alone, so several of those on one machine can oversubscribe it — size their overrides so their sum fits. The host id is the worker's own claim: a worker credential can make another host look busier, never its own look larger.
 
-`public_url` is the URL clients reach the API at, exactly: an absolute `https://` URL (plain `http://` only for a loopback host), lower-case scheme and host, no default port, no trailing slash, query or fragment; a path prefix is kept (`https://ci.example.com/sentinel`). It names the OAuth issuer, every endpoint in the authorization-server metadata and the API's `resource`, so it must be what the CLI is given as `--server`. Behind a reverse proxy set it. With the web interface ([web interface](web-ui.md)) the proxy sends the whole origin to `sentinel-web`, which forwards `/api/*`, `/.well-known/*`, `/oauth/*`, `/device`, `/auth/github/*` and `/mcp` to `api_listen`, so `public_url` is the web interface's origin; without it, forward those routes to `api_listen` directly. With a path prefix (controller only; the web interface is served at the root of its origin), every URL Sentinel hands out (metadata, the consent and device pages' forms and sign-in) stays under the prefix, and the proxy may strip the prefix or forward it unchanged — both route. For generic OAuth clients also forward the host-root RFC 8414 / RFC 9728 locations, `/.well-known/oauth-authorization-server/<prefix>`, `/.well-known/oauth-protected-resource/<prefix>/api/v1` and `/.well-known/oauth-protected-resource/<prefix>/mcp`, unchanged ([OAuth](oauth.md#issuer-and-metadata)). Have the proxy set `X-Forwarded-For`: unauthenticated OAuth requests are rate-limited per client, and only requests arriving from a `trusted_proxies` network are counted under that header's last address. `placement_order` (server only) is `"fastest"` (the default: the fastest eligible host is offered work first) or `"priority"` (the host priority an administrator approved for each worker, `sentinel admin worker policy --priority`, orders free workers ahead of speed; ties fall back to speed). Priority never widens what a worker may take: tenant, pool, architecture, OS, isolation, label, disk, CPU and memory admission run first ([workers](workers.md)). `trusted_proxies` (server only) lists at most 64 IP addresses or CIDR networks with zero host bits (`trusted_proxies = ["127.0.0.1", "10.0.0.0/24"]`); absent means loopback only (`127.0.0.0/8`, `::1`). List only the proxy's own addresses: any other peer, including a private-network neighbour that reaches `api_listen` directly, is keyed by its own address whatever header it sends. A proxy on another host must be listed, or every client behind it shares one allowance. Without it the issuer is `http://{api_listen}`, correct only for direct loopback use. The server also runs a maintenance tick every ten minutes that purges expired sessions, API credentials, sign-in state, OAuth rows (including DCR/CIMD client registrations that hold no grant after 24 hours) and idempotency records (older than 24 hours) in bounded batches of 1,000 rows per kind, ticking every second instead while a kind still fills its batch; validation never depends on it.
+`public_url` is the URL clients reach the API at, exactly: an absolute `https://` URL (plain `http://` only for a loopback host), lower-case scheme and host, no default port, no trailing slash, query or fragment; a path prefix is kept (`https://ci.example.com/sentinel`). It names the OAuth issuer, every endpoint in the authorization-server metadata and the API's `resource`, so it must be what the CLI is given as `--server`. Behind a reverse proxy set it. The proxy sends `/api/v1/*`, `/.well-known/*`, `/oauth/*`, `/device`, `/auth/github/*`, `/dl/*` and `/mcp` to `api_listen` and, with the [web interface](web-ui.md), every other path to `sentinel-web`; `public_url` is that one origin. With a path prefix (controller only; the web interface is served at the root of its origin), every URL Sentinel hands out (metadata, the consent and device pages' forms and sign-in) stays under the prefix, and the proxy may strip the prefix or forward it unchanged — both route. For generic OAuth clients also forward the host-root RFC 8414 / RFC 9728 locations, `/.well-known/oauth-authorization-server/<prefix>`, `/.well-known/oauth-protected-resource/<prefix>/api/v1` and `/.well-known/oauth-protected-resource/<prefix>/mcp`, unchanged ([OAuth](oauth.md#issuer-and-metadata)). Have the proxy set `X-Forwarded-For`: unauthenticated OAuth requests are rate-limited per client, and only requests arriving from a `trusted_proxies` network are counted under that header's last address. `placement_order` (server only) is `"fastest"` (the default: the fastest eligible host is offered work first) or `"priority"` (the host priority an administrator approved for each worker, `sentinel admin worker policy --priority`, orders free workers ahead of speed; ties fall back to speed). Priority never widens what a worker may take: tenant, pool, architecture, OS, isolation, label, disk, CPU and memory admission run first ([workers](workers.md#limits-and-priority)). `trusted_proxies` (server only) lists at most 64 IP addresses or CIDR networks with zero host bits (`trusted_proxies = ["127.0.0.1", "10.0.0.0/24"]`); absent means loopback only (`127.0.0.0/8`, `::1`). List only the proxy's own addresses: any other peer, including a private-network neighbour that reaches `api_listen` directly, is keyed by its own address whatever header it sends. A proxy on another host must be listed, or every client behind it shares one allowance. Without it the issuer is `http://{api_listen}`, correct only for direct loopback use. The server also runs a maintenance tick every ten minutes that purges expired sessions, API credentials, sign-in state, OAuth rows (including DCR/CIMD client registrations that hold no grant after 24 hours) and idempotency records (older than 24 hours) in bounded batches of 1,000 rows per kind, ticking every second instead while a kind still fills its batch; validation never depends on it.
 
 Use separate directories for the two roles. Paths must be absolute, non-root, and contain no `..` components. An existing non-directory is rejected. Existing directory contents are preserved. Data directories are trusted operator-managed paths; Sentinel does not provide an artifact extraction sandbox or a single-process directory lease. Ownership and access permissions follow the service account; Sentinel does not elevate privileges or change ownership. A data directory it creates is `0700`, whatever the umask, and one that already exists keeps its mode but is reported (`data_dir_permissive`) when it is open to other accounts. A worker creates what it keeps under it — `workspaces/`, `spool/`, `attempts/`, `mirrors/`, `cache/` and the secret staging directory — owner-only too.
 
@@ -171,7 +152,7 @@ Optional on-disk controller state configures sources ([sources](sources.md)), ev
 
 Source credentials themselves are sealed with `<data_dir>/master.key` (`admin key create`), the same key-outside-database file second factors use. Repository hook secrets are digests and need no key. Resolution also uses `<data_dir>/intake-work/` as per-delivery scratch space for the repository fetches it makes; it is emptied at startup and never reused.
 
-`--check` validates syntax, effective path shape and currently inspectable filesystem metadata. It does not prove future write access, reserve the directory or validate networking. For the server role it also requires `git` on `PATH` and loads every file the configuration names or the data directory holds (the master key, source destinations, runner policy, the GitHub App, webhook and sign-in files, the mail key, the worker bootstrap section), because a start refuses the same files before it opens the database; run it as the service account, which must own them. S3 files and what only the database can settle are judged at start. The worker role ends its `--check` line with a `runtime:` record of what the host would state (`kvm`, `nested`, the default executor and the capability bits such as `isolation.microvm`, plus the reason KVM is absent when it is); it opens `/dev/kvm` and creates and closes a throwaway VM to do so, starts nothing else and writes nothing. With no controller configured it describes the host with `isolation = "auto"` and no `[microvm]` section, so `isolation.microvm` appears only when a controller link and a usable `[microvm]` setup are configured. An `isolation = "microvm"` that cannot be met fails `--check` with the same error as startup. Actual startup creates missing directories and reports initialization failures.
+`--check` validates syntax, effective path shape and currently inspectable filesystem metadata. It does not prove future write access, reserve the directory or validate networking. For the server role it also requires `git` on `PATH` and loads every file the configuration names or the data directory holds (the master key, source destinations, runner policy, the GitHub App, webhook and sign-in files, the mail key, the worker bootstrap section), because a start refuses the same files before it opens the database; run it as the service account, which must own them. What only the database can settle is judged at start. The worker role ends its `--check` line with a `runtime:` record of what the host would state (`kvm`, `nested`, the default executor and the capability bits such as `isolation.microvm`, plus the reason KVM is absent when it is); it opens `/dev/kvm` and creates and closes a throwaway VM to do so, starts nothing else and writes nothing. With no controller configured it describes the host with `isolation = "auto"` and no `[microvm]` section, so `isolation.microvm` appears only when a controller link and a usable `[microvm]` setup are configured. An `isolation = "microvm"` that cannot be met fails `--check` with the same error as startup. Actual startup creates missing directories and reports initialization failures.
 
 ### Email delivery
 
@@ -219,8 +200,7 @@ SENTINEL_AUTO_JOIN_DOMAINS="example.com=engineering, example.org, bücher.exampl
 ```
 
 - Each entry is a **label**, exactly as a workflow's `runs-on:` names it:
-  `sentinel-<n>vcpu-ubuntu-2404`, `sentinel-<n>vcpu-windows-2025` or
-  `sentinel-<n>vcpu-ubuntu-2404-arm`, with `n` from 1 to 128 and no leading zero. The memory and
+  `sentinel-<n>vcpu-ubuntu-2404` or `sentinel-<n>vcpu-ubuntu-2404-arm`, with `n` from 1 to 128 and no leading zero. The memory and
   disk behind a class are the ones the worker that serves it runs, not a setting.
 - At most 32 classes; a duplicate or a malformed entry refuses the whole file, and the controller
   does not start (`cannot load runner class policy`). The file names no host, no credential and no
@@ -232,10 +212,11 @@ SENTINEL_AUTO_JOIN_DOMAINS="example.com=engineering, example.org, bücher.exampl
 - The classes are read at start and reported by `GET /tenants/{slug}/runner-mode`, which is where a
   tenant reads what its workflows may name ([API](api.md#routes)).
 - `runner_group_id` is the runner group an organization's runners register in (GitHub's default
-  group is `1`); a repository registration, which is what a personal namespace uses, has none.
+  group is `1`). One that admits public repositories gets no runner
+  ([runner mode](runner-mode.md#private-repositories-only)).
   `idle_ms` is how long a runner may sit without a job before it is de-registered and its sandbox
-  destroyed (1 s to 24 h), and `reconcile_ms` is how often the pass reads GitHub's own queue for
-  lost `queued` deliveries (5 s to 24 h). All three are optional and default to the values above, so
+  destroyed (1 s to 24 h), and `reconcile_ms` is how often repositories are compared with GitHub for
+  deliveries that never came (5 s to 24 h). All three are optional and default to the values above, so
   a file written before they existed loads unchanged.
 - **A worker serves a class only by naming its label** among its profile labels (`labels` in the
   worker's configuration, e.g. `sentinel-4vcpu-ubuntu-2404`). The deployment states what it can
@@ -254,7 +235,6 @@ its own configuration:
 ```toml
 [runner]
 image = "ghcr.io/rusticstack/sentinel-runner@sha256:0f2c…"
-actions_address = "10.0.2.2"
 ```
 
 - **The reference must be pinned by digest.** A tag — even one that looks immutable — is refused with
@@ -276,12 +256,6 @@ actions_address = "10.0.2.2"
   sandbox and nowhere on the worker's side — never an environment value, never a file the worker
   writes, never a log — and the settings the runner derives from it stay in the container's own layer
   ([runner mode](runner-mode.md#the-configuration-is-a-credential)).
-- **`actions_address` is where a sandbox reaches this worker's cache and artifact endpoint**
-  ([cache and artifacts](actions-cache.md#operating-it)): the host address as the sandbox's network
-  spells it, an IPv4 address, refused as `runner.actions_address must be an IPv4 address, as in
-  10.0.2.2` otherwise. It is required for a worker to serve a runner: a worker that states the image
-  and no address declines every lease, because its runners' `actions/cache` and `upload-artifact`
-  traffic would otherwise land in GitHub's storage.
 - **`sandbox` is what a runner runs in**: `"container"` (the default) is the rootless container above;
   `"microvm"` is one Firecracker guest per lease, booted from a runner guest image
   ([runner mode](runner-mode.md#a-runner-in-a-microvm)), so `container:` jobs, `services:` and Docker

@@ -1,25 +1,28 @@
-//! Credential-shaped text, found by shape rather than by registry (Part 22 Y02).
+//! Credential-shaped text, found by shape rather than by registry.
 //!
-//! A stored log never holds a value the attempt was registered ([redaction](redact)), but a
+//! A stored log never holds a value the attempt was registered ([redaction](super::redact)), but a
 //! credential can still reach it through a path no registered value covers: a token a step printed
-//! from its own environment, a PEM file it read, a JWT a debug build echoed, a cloud key pasted into
-//! a config it then dumped. The AI evidence bundle scans what it serves for those shapes, so a
-//! model provider never receives text that looks like a credential even when no value was
-//! registered for it. Nothing here decides what a job may print; the log keeps the bytes, and only
-//! the bundle this scrubber touches is rewritten.
+//! from its own environment, a private key it read, a JWT a debug build echoed, a cloud key pasted
+//! into a config it then dumped. The log keeps those bytes; what the evidence bundle serves does not.
 //!
 //! One linear pass over the bytes: the first byte of a candidate picks the only patterns that can
-//! start there, and a match copies the text around it, so a clean bundle is never copied at all.
+//! start there, and a clean text allocates nothing. A caller scans a stream's joined text, not the
+//! frames it was written in, because a key printed line by line has no marker in most of them.
 
-use std::borrow::Cow;
+use std::ops::Range;
 
-pub const REPLACEMENT: &[u8] = b"***";
 /// A JWT longer than this is not one: the bound keeps a pathological line from being one match.
 pub const MAX_JWT_BYTES: usize = 4_096;
-/// A PEM block is redacted whole, end marker included, when the end marker is within reach.
-const MAX_PEM_BYTES: usize = 64 * 1024;
-/// Never redact a shorter tail than this: `BEGIN` alone is prose, not a block.
-const MIN_PEM_BYTES: usize = 32;
+/// How far past a `BEGIN` marker the block's end marker is looked for: a 16,384-bit RSA key is under
+/// 13 KiB, and a test runner's JSON around each of its lines multiplies that.
+const MAX_KEY_BLOCK_BYTES: usize = 64 * 1024;
+/// The longest text between a marker's dashes, as in `BEGIN ENCRYPTED PRIVATE KEY`.
+const MAX_KEY_LABEL_BYTES: usize = 64;
+/// A key body line is 64 to 76 base64 characters. A run this long is one; a word or a SHA-1 is not.
+const MIN_KEY_RUN_BYTES: usize = 48;
+/// The most text between two body lines of one key: its encryption headers, or a runner's JSON record
+/// around each line.
+const MAX_KEY_GAP_BYTES: usize = 512;
 /// A JWT header is a small JSON object; a longer first segment is base64 of something else.
 const MAX_JWT_HEADER_BYTES: usize = 256;
 
@@ -29,7 +32,7 @@ pub enum Kind {
     SentinelToken,
     /// A GitHub credential (`ghp_`, `gho_`, `ghu_`, `ghs_`, `ghr_`, `github_pat_`).
     GithubToken,
-    /// A PEM private key block, `-----BEGIN … PRIVATE KEY-----` through its end marker.
+    /// A PEM private key: the block between its markers, or the part of one a cut log still holds.
     PemBlock,
     /// An AWS access key ID (`AKIA…`, `ASIA…` and the other documented prefixes).
     AwsKey,
@@ -83,10 +86,6 @@ impl Hits {
         self.count
     }
 
-    pub const fn is_empty(self) -> bool {
-        self.count == 0
-    }
-
     pub const fn contains(self, kind: Kind) -> bool {
         self.kinds & kind.mask() != 0
     }
@@ -98,82 +97,52 @@ impl Hits {
             .filter(move |kind| self.contains(*kind))
     }
 
-    fn record(&mut self, kind: Kind) {
+    pub fn record(&mut self, kind: Kind) {
         self.kinds |= kind.mask();
         self.count = self.count.saturating_add(1);
     }
-
-    fn merge(&mut self, other: Hits) {
-        self.kinds |= other.kinds;
-        self.count = self.count.saturating_add(other.count);
-    }
 }
 
-/// The bytes with every credential-shaped run replaced by [`REPLACEMENT`], and what was found.
-/// Borrowed when nothing matched, so a clean bundle costs one scan and no allocation.
-pub fn redact(bytes: &[u8]) -> (Cow<'_, [u8]>, Hits) {
-    let mut hits = Hits::NONE;
-    let mut matched: Option<Vec<u8>> = None;
-    let mut copied = 0usize;
+/// Every credential-shaped run of `bytes`, in order and disjoint.
+pub fn scan(bytes: &[u8]) -> Vec<(Kind, Range<usize>)> {
+    let mut found: Vec<(Kind, Range<usize>)> = Vec::new();
+    let mut from = 0usize;
     let mut at = 0usize;
     while at < bytes.len() {
-        let Some((kind, end)) = match_at(bytes, at) else {
-            at += 1;
-            continue;
-        };
-        let out = matched.get_or_insert_with(|| Vec::with_capacity(bytes.len()));
-        out.extend_from_slice(&bytes[copied..at]);
-        out.extend_from_slice(REPLACEMENT);
-        hits.record(kind);
-        copied = end;
-        at = end;
-    }
-    match matched {
-        None => (Cow::Borrowed(bytes), hits),
-        Some(mut out) => {
-            out.extend_from_slice(&bytes[copied..]);
-            (Cow::Owned(out), hits)
+        match match_at(bytes, from, at) {
+            Some((kind, run)) => {
+                from = run.end;
+                at = run.end;
+                found.push((kind, run));
+            }
+            None => at += 1,
         }
     }
+    found
 }
 
-/// [`redact`] over text, adding to `hits` rather than replacing it.
-pub fn redact_str(text: &str, hits: &mut Hits) -> String {
-    let (redacted, found) = redact(text.as_bytes());
-    hits.merge(found);
-    match redacted {
-        Cow::Borrowed(_) => text.to_owned(),
-        Cow::Owned(bytes) => {
-            String::from_utf8(bytes).expect("replacement is ASCII, input is UTF-8")
-        }
-    }
-}
-
-/// Whether `bytes` holds anything [`redact`] would rewrite.
-pub fn any(bytes: &[u8]) -> bool {
-    !redact(bytes).1.is_empty()
-}
-
-fn match_at(bytes: &[u8], at: usize) -> Option<(Kind, usize)> {
-    match bytes[at] {
+/// The match `at` starts. An end marker whose block began before the text also covers the key text
+/// in front of it, but nothing before `from`, where the previous match ended.
+fn match_at(bytes: &[u8], from: usize, at: usize) -> Option<(Kind, Range<usize>)> {
+    let (kind, end) = match bytes[at] {
         b's' if bytes[at..].starts_with(b"sntl_") => {
-            let end = run(bytes, at + 5, 20, is_token_byte)?;
-            Some((Kind::SentinelToken, end))
+            (Kind::SentinelToken, run(bytes, at + 5, 20, is_token_byte)?)
         }
-        b'g' if bytes[at..].starts_with(b"gh") => github(bytes, at),
+        b'g' if bytes[at..].starts_with(b"gh") => github(bytes, at)?,
         b'g' if bytes[at..].starts_with(b"github_pat_") => {
-            let end = run(bytes, at + 11, 20, is_token_byte)?;
-            Some((Kind::GithubToken, end))
+            (Kind::GithubToken, run(bytes, at + 11, 20, is_token_byte)?)
         }
-        b'-' if bytes[at..].starts_with(b"-----BEGIN ") => pem(bytes, at),
-        b'A' => cloud(bytes, at),
-        b'e' if bytes[at..].starts_with(b"eyJ") => jwt(bytes, at),
+        b'-' if bytes[at..].starts_with(b"-----") => {
+            return private_key(bytes, from, at).map(|run| (Kind::PemBlock, run));
+        }
+        b'A' => cloud(bytes, at)?,
+        b'e' if bytes[at..].starts_with(b"eyJ") => jwt(bytes, at)?,
         b'=' if at >= 10 && bytes[at - 10..at].eq_ignore_ascii_case(b"AccountKey") => {
-            let end = run(bytes, at + 1, 32, is_azure_key_byte)?;
-            Some((Kind::AzureKey, end))
+            (Kind::AzureKey, run(bytes, at + 1, 32, is_key_byte)?)
         }
-        _ => None,
-    }
+        _ => return None,
+    };
+    Some((kind, at..end))
 }
 
 fn github(bytes: &[u8], at: usize) -> Option<(Kind, usize)> {
@@ -225,36 +194,83 @@ fn cloud(bytes: &[u8], at: usize) -> Option<(Kind, usize)> {
     None
 }
 
-/// A PEM block, from `-----BEGIN … PRIVATE KEY-----`
-/// through its end marker, or to the end of what is here when the block is cut: a truncated block is
-/// still a private key's first lines.
-fn pem(bytes: &[u8], at: usize) -> Option<(Kind, usize)> {
-    let rest = &bytes[at..];
-    let label_end = rest
-        .iter()
-        .position(|b| *b == b'\n')
-        .unwrap_or(rest.len().min(128));
-    let label = &rest[..label_end];
-    if !label.ends_with(b"-----") || label.len() < b"-----BEGIN -----".len() || label.len() > 128 {
-        return None;
+/// The private key a marker at `at` belongs to. The markers are matched by themselves, not by the
+/// lines around them, so a key with CRLF endings, a key on one line with its newlines escaped and a
+/// key inside another format's records are all the same key.
+///
+/// A block without its other marker is one the log cut. It covers the key text that is there, which
+/// is nothing for a message that only names a marker.
+fn private_key(bytes: &[u8], from: usize, at: usize) -> Option<Range<usize>> {
+    if let Some(len) = key_marker(&bytes[at..], b"-----BEGIN ") {
+        let body = at + len;
+        let mut limit = bytes.len().min(at + MAX_KEY_BLOCK_BYTES);
+        let mut next = body;
+        while let Some(dashes) = find(&bytes[next..limit], b"-----") {
+            let marker = next + dashes;
+            if let Some(len) = key_marker(&bytes[marker..], b"-----END ") {
+                return Some(at..marker + len);
+            }
+            if key_marker(&bytes[marker..], b"-----BEGIN ").is_some() {
+                limit = marker;
+                break;
+            }
+            next = marker + 1;
+        }
+        let end = key_text_end(bytes, body, limit);
+        return (end > body).then_some(at..end);
     }
-    let inner = &label[b"-----BEGIN ".len()..label.len() - 5];
-    if !inner.ends_with(b"PRIVATE KEY") {
-        return None;
+    let len = key_marker(&bytes[at..], b"-----END ")?;
+    let floor = from.max(at.saturating_sub(MAX_KEY_BLOCK_BYTES));
+    let start = key_text_start(bytes, floor, at);
+    (start < at).then_some(start..at + len)
+}
+
+/// The length of the private-key marker `bytes` starts with, dashes included.
+fn key_marker(bytes: &[u8], prefix: &[u8]) -> Option<usize> {
+    let label = bytes.strip_prefix(prefix)?;
+    let len = find(&label[..label.len().min(MAX_KEY_LABEL_BYTES)], b"-----")?;
+    let label = &label[..len];
+    (label.ends_with(b"PRIVATE KEY") || label.ends_with(b"PRIVATE KEY BLOCK"))
+        .then_some(prefix.len() + len + 5)
+}
+
+/// Where the key text that follows `from` ends, or `from` when none does. A run cut short by the end
+/// of the text counts when nothing but line breaks separates it from the key before it.
+fn key_text_end(bytes: &[u8], from: usize, limit: usize) -> usize {
+    let mut end = from;
+    let mut at = from;
+    while at < limit && at - end <= MAX_KEY_GAP_BYTES {
+        let start = at;
+        while at < limit && is_key_byte(bytes[at]) {
+            at += 1;
+        }
+        if at - start >= MIN_KEY_RUN_BYTES
+            || (at > start && at == bytes.len() && is_line_break(&bytes[end..start]))
+        {
+            end = at;
+        }
+        at += usize::from(at < limit);
     }
-    let limit = bytes.len().min(at + MAX_PEM_BYTES);
-    let end = find(&bytes[at..limit], b"-----END ").and_then(|found| {
-        let end_at = at + found;
-        bytes[end_at..limit]
-            .iter()
-            .position(|b| *b == b'\n')
-            .map_or(Some(limit), |line| Some(end_at + line + 1))
-    });
-    let end = end.unwrap_or(limit);
-    if end - at < MIN_PEM_BYTES {
-        return None;
+    end
+}
+
+/// [`key_text_end`] read backwards: where the key text in front of `to` starts.
+fn key_text_start(bytes: &[u8], floor: usize, to: usize) -> usize {
+    let mut start = to;
+    let mut at = to;
+    while at > floor && start - at <= MAX_KEY_GAP_BYTES {
+        let end = at;
+        while at > floor && is_key_byte(bytes[at - 1]) {
+            at -= 1;
+        }
+        if end - at >= MIN_KEY_RUN_BYTES
+            || (at < end && at == 0 && is_line_break(&bytes[end..start]))
+        {
+            start = at;
+        }
+        at -= usize::from(at > floor);
     }
-    Some((Kind::PemBlock, end.min(bytes.len())))
+    start
 }
 
 fn jwt(bytes: &[u8], at: usize) -> Option<(Kind, usize)> {
@@ -263,7 +279,13 @@ fn jwt(bytes: &[u8], at: usize) -> Option<(Kind, usize)> {
     let mut cursor = at;
     loop {
         let start = cursor;
-        while cursor < limit && is_token_byte(bytes[cursor]) {
+        // One byte past the header's bound settles a longer one, however long the run it starts is.
+        let stop = if segments == 0 {
+            limit.min(at + MAX_JWT_HEADER_BYTES + 1)
+        } else {
+            limit
+        };
+        while cursor < stop && is_token_byte(bytes[cursor]) {
             cursor += 1;
         }
         // Each segment carries at least four characters; a two-part token has no signature.
@@ -300,8 +322,18 @@ fn is_base32(b: u8) -> bool {
     b.is_ascii_uppercase() || b.is_ascii_digit()
 }
 
-fn is_azure_key_byte(b: u8) -> bool {
+fn is_key_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=')
+}
+
+/// Whether `gap` can stand between two lines of one key: nothing, or a line break, escaped or not, with
+/// the quoting around it. A space alone separates words.
+fn is_line_break(gap: &[u8]) -> bool {
+    gap.is_empty()
+        || (gap.iter().any(|b| matches!(b, b'\n' | b'\\'))
+            && gap
+                .iter()
+                .all(|b| b.is_ascii_whitespace() || matches!(b, b'\\' | b'"' | b'\'')))
 }
 
 fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
@@ -313,11 +345,17 @@ fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::redact::mask;
 
     fn rewritten(text: &str) -> (String, Hits) {
+        let found = scan(text.as_bytes());
         let mut hits = Hits::NONE;
-        let out = redact_str(text, &mut hits);
-        (out, hits)
+        for (kind, _) in &found {
+            hits.record(*kind);
+        }
+        let spans: Vec<_> = found.into_iter().map(|(_, span)| span).collect();
+        let out = mask(text.as_bytes(), 0..text.len(), &spans);
+        (String::from_utf8(out.into_owned()).unwrap(), hits)
     }
 
     const SENTINEL: &str = "sntl_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -377,30 +415,128 @@ mod tests {
         format!("{begin}\n{body}\n{end}")
     }
 
-    #[test]
-    fn a_pem_block_is_rewritten_whole_including_its_body() {
-        let pem = format!(
-            "{}\nafter",
-            pem_text("RSA PRIVATE KEY", "MIIEowIBAAKCAQEAfakeBody")
-        );
-        let (out, hits) = rewritten(&format!("key:\n{pem}"));
-        assert!(hits.contains(Kind::PemBlock));
-        assert!(!out.contains("MIIEowIBAAKCAQEA"));
-        assert!(!out.contains("END RSA PRIVATE KEY"));
-        assert!(out.contains("key:\n***after"), "{out}");
-
-        let openssh = pem_text("OPENSSH PRIVATE KEY", "b3BlbnNzaC1rZXktdjEAAAAAfakeBody");
-        let (out, hits) = rewritten(&openssh);
-        assert!(hits.contains(Kind::PemBlock));
-        assert!(!out.contains("b3BlbnNzaC1rZXktdjEAAAAA"));
+    /// `lines` body lines of 64 characters and a short last one, each distinct.
+    fn key_body(lines: usize) -> Vec<String> {
+        let mut body: Vec<String> = (0..lines)
+            .map(|line| format!("{line:02}{}", "MIIEfakeKeyBody/+".repeat(4))[..64].to_owned())
+            .collect();
+        body.push("shortTail0==".to_owned());
+        body
     }
 
     #[test]
-    fn a_pem_block_cut_before_its_end_marker_is_rewritten_to_the_end() {
-        let cut = pem_text("RSA PRIVATE KEY", "MIIEowIBAAKCAQEAfakeBody");
-        let (out, hits) = rewritten(&cut);
-        assert!(hits.contains(Kind::PemBlock));
-        assert_eq!(out.trim_end(), "***");
+    fn a_private_key_is_rewritten_whole_however_its_lines_end() {
+        let body = key_body(4);
+        for label in ["RSA PRIVATE KEY", "PRIVATE KEY", "PGP PRIVATE KEY BLOCK"] {
+            for newline in [
+                "\n",
+                "\r\n",
+                "  \n",
+                "\\n",
+                "\\r\\n",
+                "\\\\n",
+                "\u{fffd}\n",
+                "",
+            ] {
+                let key = pem_text(label, &body.join("\n")).replace('\n', newline);
+                let (out, hits) = rewritten(&format!("key: \"{key}\", after\n"));
+                assert_eq!(out, "key: \"***\", after\n", "{label} {newline:?}");
+                assert_eq!(hits.count(), 1);
+                assert!(hits.contains(Kind::PemBlock));
+            }
+        }
+    }
+
+    #[test]
+    fn a_private_key_inside_another_formats_records_is_rewritten() {
+        let mut log = String::from("{\"Action\":\"run\"}\n");
+        for line in pem_text("RSA PRIVATE KEY", &key_body(20).join("\n")).lines() {
+            log.push_str(&format!(
+                "{{\"Time\":\"2026-12-01T00:00:00Z\",\"Action\":\"output\",\"Package\":\"example.com/app\",\"Output\":\"{line}\\n\"}}\n"
+            ));
+        }
+        log.push_str("{\"Action\":\"fail\"}\n");
+        let (out, _) = rewritten(&log);
+        assert!(!out.contains("fakeKeyBody"), "{out}");
+        assert!(!out.contains("shortTail0"), "{out}");
+        assert!(out.ends_with("{\"Action\":\"fail\"}\n"), "{out}");
+    }
+
+    #[test]
+    fn a_private_key_the_log_cut_is_rewritten_as_far_as_it_goes() {
+        let body = key_body(4);
+        let key = pem_text("RSA PRIVATE KEY", &body.join("\n"));
+        let begin = key.lines().next().unwrap();
+        let end = key.lines().last().unwrap();
+        let encrypted = format!(
+            "{begin}\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-256-CBC,00112233445566778899AABBCCDDEEFF\n\n{}",
+            body.join("\n")
+        );
+        for (cut, expected) in [
+            // The end is missing: killed mid-key, mid-line, or on the first line.
+            (format!("a\n{begin}\n{}", body.join("\n")), "a\n***"),
+            (
+                format!("a\n{begin}\n{}\n{}", body[0], &body[1][..20]),
+                "a\n***",
+            ),
+            (format!("a\n{begin}\n{}", &body[0][..20]), "a\n***"),
+            (encrypted, "***"),
+            // The beginning is missing: the window opens inside the key.
+            (format!("{}\n{end}\nb", body[1..].join("\n")), "***\nb"),
+            (format!("{}\n{end}\nb", body.last().unwrap()), "***\nb"),
+            (
+                format!("{}\n{}\n{end}\nb", &body[0][50..], body[1]),
+                "***\nb",
+            ),
+        ] {
+            assert_eq!(rewritten(&cut).0, expected, "{cut}");
+        }
+    }
+
+    #[test]
+    fn a_marker_without_its_other_half_takes_nothing_else_with_it() {
+        let begin = ["-----BEGIN ", "PRIVATE KEY", "-----"].concat();
+        let end = ["-----END ", "PRIVATE KEY", "-----"].concat();
+        let failure = "error: assertion failed at src/lib.rs:42\n";
+        for text in [
+            format!("no {begin} in key.pem\n{failure}"),
+            format!("no {end} in key.pem\n{failure}"),
+            format!(
+                "no {begin} in key.pem\n{}{failure}",
+                "compiling\n".repeat(200)
+            ),
+        ] {
+            let (out, hits) = rewritten(&text);
+            assert_eq!(hits, Hits::NONE, "{out}");
+            assert_eq!(out, text);
+        }
+        let key = pem_text("PRIVATE KEY", &key_body(2).join("\n"));
+        let (out, _) = rewritten(&format!("no {begin}\n{failure}{key}\n"));
+        assert_eq!(out, format!("no {begin}\n{failure}***\n"));
+    }
+
+    #[test]
+    fn hostile_text_is_scanned_in_linear_time() {
+        let begin = ["-----BEGIN ", "PRIVATE KEY", "-----"].concat();
+        let end = ["-----END ", "PRIVATE KEY", "-----"].concat();
+        for unit in [
+            begin.as_str(),
+            &end,
+            "-----BEGIN ",
+            "-",
+            "eyJ",
+            "ghp_ ",
+            "A3T",
+        ] {
+            let text = unit.repeat((1 << 20) / unit.len());
+            let started = std::time::Instant::now();
+            scan(text.as_bytes());
+            let took = started.elapsed();
+            assert!(
+                took < std::time::Duration::from_secs(5),
+                "1 MiB of {unit:?} took {took:?}"
+            );
+        }
     }
 
     #[test]
@@ -416,18 +552,9 @@ mod tests {
             "the AIza prefix",
         ] {
             let (out, hits) = rewritten(text);
-            assert!(hits.is_empty(), "{text}: {hits:?}");
+            assert_eq!(hits, Hits::NONE, "{text}");
             assert_eq!(out, text);
         }
-    }
-
-    #[test]
-    fn the_first_byte_of_a_candidate_decides_what_is_tried() {
-        // One pass, borrowed output when nothing matches: no copy of a clean body.
-        let clean = b"nothing here but ordinary compiler output\n".repeat(64);
-        let (out, hits) = redact(&clean);
-        assert!(hits.is_empty());
-        assert!(matches!(out, Cow::Borrowed(_)));
     }
 
     #[test]
@@ -443,14 +570,14 @@ mod tests {
 
     #[test]
     fn a_jwt_too_short_or_oversized_is_not_one() {
-        assert!(!any(b"eyJ.eyJ.x"));
+        assert!(scan(b"eyJ.eyJ.x").is_empty());
         let long = format!(
             "eyJ{}.eyJ{}.{}",
             "a".repeat(2_000),
             "b".repeat(2_000),
             "c".repeat(2_000)
         );
-        assert!(!any(long.as_bytes()));
-        assert!(any(JWT.as_bytes()));
+        assert!(scan(long.as_bytes()).is_empty());
+        assert_eq!(scan(JWT.as_bytes()), [(Kind::Jwt, 0..JWT.len())]);
     }
 }

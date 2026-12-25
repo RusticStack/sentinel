@@ -1,6 +1,5 @@
-//! Run-level and runner-mode artifacts (E04): a row that names a run and its uploader or a GitHub
-//! run and job instead of a native attempt, with the same class, charge, quota and retirement as a
-//! job's own artifact — and no way to stand in for a declared required one.
+//! Run-level artifacts: a row that names a run and its uploader instead of an attempt, with the same class,
+//! charge, quota and retirement as a job's own artifact — and no way to stand in for a declared required one.
 
 use std::sync::Arc;
 
@@ -12,7 +11,7 @@ use sentinel_core::{
 use sentinel_pipeline::{PinnedSource, RunSpec, compile_str};
 use sentinel_protocol::negotiate::{Arch, Capabilities, Negotiated, ProtocolVersion};
 use sentinel_store::{
-    Durability, Error, Store, artifacts,
+    Durability, Store, artifacts,
     auth::{self, Authority, NamespaceKind, provisioning},
     dispatch::{self, Capacity},
     jobs,
@@ -32,7 +31,6 @@ struct Fixture {
     objects: Arc<Objects>,
     root: UserId,
     tenant: TenantId,
-    other: TenantId,
     repo: RepoId,
     pool: PoolId,
 }
@@ -41,27 +39,19 @@ fn fixture() -> Fixture {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path().join("metadata.sqlite"), Durability::Normal).unwrap();
     let objects = Arc::new(Objects::open(dir.path().join("objects")).unwrap());
-    let (root, tenant, other, repo, pool) = (
-        UserId::new(),
-        TenantId::new(),
-        TenantId::new(),
-        RepoId::new(),
-        PoolId::new(),
-    );
+    let (root, tenant, repo, pool) = (UserId::new(), TenantId::new(), RepoId::new(), PoolId::new());
     store
         .writer()
         .write(move |tx| {
             provisioning::insert_human(tx, root, "Ada", true, NOW)?;
-            for (t, slug) in [(tenant, "acme"), (other, "other")] {
-                auth::create_namespace(
-                    tx,
-                    Principal::new(root, Permissions::ALL, None, None),
-                    t,
-                    Namespace::parse(slug).unwrap(),
-                    NamespaceKind::Organization,
-                    NOW,
-                )?;
-            }
+            auth::create_namespace(
+                tx,
+                Principal::new(root, Permissions::ALL, None, None),
+                tenant,
+                Namespace::parse("acme").unwrap(),
+                NamespaceKind::Organization,
+                NOW,
+            )?;
             auth::set_membership(
                 tx,
                 Principal::new(root, Permissions::ALL, None, None),
@@ -86,7 +76,6 @@ fn fixture() -> Fixture {
         objects,
         root,
         tenant,
-        other,
         repo,
         pool,
     }
@@ -223,7 +212,7 @@ fn a_run_level_artifact_names_its_run_and_uploader_and_never_an_attempt() {
         .read(move |c| artifacts::get(c, tenant, run, id))
         .unwrap();
     assert_eq!(row.origin, artifacts::Origin::Run);
-    assert_eq!(row.run, Some(run));
+    assert_eq!(row.run, run);
     assert_eq!(row.job, None);
     assert_eq!(row.attempt, None);
     assert_eq!(row.job_name, None);
@@ -233,10 +222,7 @@ fn a_run_level_artifact_names_its_run_and_uploader_and_never_an_attempt() {
         len * 2,
         "the release class weighs twice its bytes"
     );
-    assert_eq!(
-        row.manifest().unwrap(),
-        artifacts::run_manifest_name(run, "reports")
-    );
+    assert_eq!(row.manifest(), artifacts::run_manifest_name(run, "reports"));
     let uploader_row = row.uploader.expect("a run-level row names its uploader");
     assert_eq!(uploader_row.user, f.root);
     assert_eq!(uploader_row.display_name.as_deref(), Some("Ada"));
@@ -373,103 +359,6 @@ fn an_uploader_who_left_the_tenant_keeps_the_record_and_not_the_name() {
         uploader.display_name, None,
         "a former member's name is not handed out"
     );
-}
-
-#[test]
-fn a_runner_mode_artifact_is_recorded_under_its_github_run_and_job() {
-    let f = fixture();
-    let (tenant, repo) = (f.tenant, f.repo);
-    let (github_run, first_job, second_job) = (9001u64, 11u64, 12u64);
-    let entry = f.object(b"junit xml");
-    let len = entry.len;
-    let write = |job: u64, name: &'static str, entry: Entry| {
-        let objects = Arc::clone(&f.objects);
-        f.store
-            .writer()
-            .write(move |tx| {
-                let charge = artifacts::charge(tx, Some("evidence"), len)?;
-                let version = objects.commit_manifest(
-                    tx,
-                    tenant,
-                    Kind::Artifact,
-                    &artifacts::runner_manifest_name(repo, github_run, job, name),
-                    &[entry],
-                )?;
-                artifacts::record_runner(
-                    tx,
-                    tenant,
-                    repo,
-                    github_run,
-                    job,
-                    name,
-                    &charge,
-                    version,
-                    1,
-                    len,
-                    UnixMillis(i64::MAX),
-                    NOW,
-                )
-            })
-            .unwrap()
-    };
-    let second = write(second_job, "results", entry);
-    let first = write(first_job, "coverage", f.object(b"coverage report"));
-    let rows = f
-        .store
-        .read(move |c| artifacts::for_runner_run(c, tenant, repo, github_run))
-        .unwrap();
-    assert_eq!(
-        rows.iter().map(|row| row.id).collect::<Vec<_>>(),
-        vec![first, second],
-        "a later job of the run reads them in job order"
-    );
-    assert_eq!(rows[0].origin, artifacts::Origin::Runner);
-    assert_eq!(rows[0].github_run, Some(github_run));
-    assert_eq!(rows[0].github_job, Some(first_job));
-    assert_eq!(rows[0].job, None);
-    assert_eq!(
-        rows[0].manifest().unwrap(),
-        artifacts::runner_manifest_name(repo, github_run, first_job, "coverage")
-    );
-    assert_eq!(
-        f.store
-            .read(move |c| retention::repo_usage(c, tenant, repo))
-            .unwrap()
-            .artifact_bytes,
-        rows.iter().map(|row| row.charged_bytes).sum::<u64>(),
-        "a row that carries no run is still charged to its repository"
-    );
-    assert_eq!(
-        f.store
-            .read(move |c| artifacts::runner_get(c, tenant, repo, github_run, second))
-            .unwrap()
-            .name,
-        "results"
-    );
-    // Another GitHub run, another tenant and another repository name none of them.
-    for (question_tenant, question_run) in [
-        (tenant, github_run + 1),
-        (f.other, github_run),
-        (tenant, github_run),
-    ] {
-        let got = if question_run == github_run && question_tenant == tenant {
-            f.store.read(move |c| {
-                artifacts::runner_get(c, question_tenant, RepoId::new(), question_run, second)
-            })
-        } else {
-            f.store.read(move |c| {
-                artifacts::runner_get(c, question_tenant, repo, question_run, second)
-            })
-        };
-        assert!(matches!(got, Err(Error::NotFound)), "{question_tenant}");
-    }
-    // A run-level read of it is NotFound too: it belongs to a GitHub run, not a Sentinel one.
-    let run = RunId::new();
-    assert!(matches!(
-        f.store
-            .read(move |c| artifacts::get(c, tenant, run, second)),
-        Err(Error::NotFound)
-    ));
 }
 
 #[test]

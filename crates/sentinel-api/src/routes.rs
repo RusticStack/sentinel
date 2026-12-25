@@ -7,6 +7,7 @@ use std::{
 };
 
 use crate::http::{BodyErr, Header, Request, Response, StatusCode};
+use crate::streams::{LogTail, Opening, Subject};
 use sentinel_auth::cookie;
 use sentinel_core::{
     ArtifactId, AttemptId, JobId, JobState, RepoId, RunId, RunState, UnixMillis, UploadId, UserId,
@@ -41,8 +42,8 @@ use crate::{
 
 pub(crate) mod account;
 mod admin;
-mod ai;
 mod email;
+mod evidence;
 mod failure;
 mod history;
 mod setup;
@@ -50,6 +51,7 @@ mod views;
 mod worker_enrollment;
 
 pub(crate) use admin::prove;
+use evidence::attempt_evidence;
 use failure::attempt_failure;
 
 pub(crate) enum Reply {
@@ -61,6 +63,8 @@ pub(crate) enum Reply {
     Text(u16, &'static str, String),
     /// A shell script to save and run: an attachment, never rendered.
     Script(u16, String),
+    /// Server-sent events: the connection leaves for [`crate::streams`].
+    Events(Box<Opening>),
 }
 pub(crate) type Route = Result<Reply, ApiError>;
 
@@ -151,9 +155,21 @@ pub(crate) fn handle(state: &State, request: &mut Request) {
         | Reply::Html(s, ..)
         | Reply::Text(s, ..)
         | Reply::Script(s, ..) => *s,
+        Reply::Events(_) => 200,
     };
     state.requests.observe(status, started.elapsed());
     match reply {
+        Reply::Events(opening) => {
+            let headers = [
+                header("content-type", "text/event-stream"),
+                header("cache-control", "no-store"),
+                // nginx would otherwise collect the events before it passes them on.
+                header("x-accel-buffering", "no"),
+            ];
+            if let Ok(connection) = request.detach(&headers) {
+                state.streams.adopt(*opening, connection);
+            }
+        }
         Reply::Text(status, content_type, body) => {
             let response = Response::from_string(body)
                 .with_status_code(StatusCode(status))
@@ -414,9 +430,6 @@ pub(crate) fn route(
     if let Some(reply) = admin::route(state, request, method, &parts, query) {
         return reply;
     }
-    if let Some(reply) = ai::route(state, request, method, &parts, query) {
-        return reply;
-    }
     if let Some(reply) = worker_enrollment::route(state, request, method, &parts, query) {
         return reply;
     }
@@ -586,6 +599,9 @@ pub(crate) fn route(
         ("POST", ["api", "v1", "tenants", slug, "repos", name, "runs"]) => {
             dispatch_run(state, request, slug, name)
         }
+        ("GET", ["api", "v1", "tenants", slug, "repos", name, "workflows"]) => {
+            crate::workflows::inventory(state, request, slug, name, query)
+        }
         (
             "POST",
             [
@@ -595,12 +611,12 @@ pub(crate) fn route(
                 slug,
                 "repos",
                 name,
-                "migration",
+                "workflows",
                 "preview",
             ],
-        ) => crate::migration::preview(state, request, slug, name),
+        ) => crate::workflows::preview(state, request, slug, name),
         (
-            "GET",
+            "POST",
             [
                 "api",
                 "v1",
@@ -608,63 +624,13 @@ pub(crate) fn route(
                 slug,
                 "repos",
                 name,
-                "migration",
                 "workflows",
-            ],
-        ) => crate::migration::workflows(state, request, slug, name, query),
-        (
-            "POST",
-            [
-                "api",
-                "v1",
-                "tenants",
-                slug,
-                "repos",
-                name,
-                "migration",
-                "parity",
-            ],
-        ) => crate::migration::parity_report(state, request, slug, name),
-        (
-            "POST",
-            [
-                "api",
-                "v1",
-                "tenants",
-                slug,
-                "repos",
-                name,
-                "migration",
                 "pull-request",
             ],
-        ) => crate::migration::pull_request(state, request, slug, name),
-        (
-            "POST",
-            [
-                "api",
-                "v1",
-                "tenants",
-                slug,
-                "repos",
-                name,
-                "migration",
-                "switch",
-            ],
-        ) => crate::migration::switch(state, request, slug, name),
-        (
-            "POST",
-            [
-                "api",
-                "v1",
-                "tenants",
-                slug,
-                "repos",
-                name,
-                "migration",
-                "rollback",
-            ],
-        ) => crate::rollback::rollback(state, request, slug, name),
+        ) => crate::workflows::pull_request(state, request, slug, name),
+        ("GET", ["api", "v1", "runs"]) => views::feed(state, request, query),
         ("GET", ["api", "v1", "runs", run, "wait"]) => run_wait(state, request, run, query),
+        ("GET", ["api", "v1", "runs", run, "events"]) => run_events(state, request, run, query),
         ("GET", ["api", "v1", "runs", run, "pipeline"]) => {
             let who = identify(state, request, false)?;
             auth::require_scope(&who, Scopes::RUNS_READ)?;
@@ -715,6 +681,9 @@ pub(crate) fn route(
         ("GET", ["api", "v1", "attempts", attempt, "summary"]) => {
             attempt_summary(state, request, attempt)
         }
+        ("GET", ["api", "v1", "attempts", attempt, "evidence"]) => {
+            attempt_evidence(state, request, attempt, query)
+        }
         ("GET", ["api", "v1", "attempts", attempt, "failure"]) => {
             attempt_failure(state, request, attempt, query)
         }
@@ -722,15 +691,29 @@ pub(crate) fn route(
             let who = identify(state, request, false)?;
             auth::require_scope(&who, Scopes::RUNS_READ)?;
             let run: RunId = id(run, "run")?;
-            let view = state
+            let known = header_value(request, "if-none-match");
+            let (tag, view) = state
                 .store
                 .read(|c| {
-                    let repo = lookup::run_repo(c, run)?;
-                    let tenant = authz::require_repo(c, who.principal, repo, Permissions::READ)?;
-                    status::run(c, tenant, run)
+                    let snapshot = c.unchecked_transaction()?;
+                    let repo = lookup::run_repo(&snapshot, run)?;
+                    let tenant =
+                        authz::require_repo(&snapshot, who.principal, repo, Permissions::READ)?;
+                    // Weak: the version covers what a job does, not a renamed account beside it.
+                    let version = status::run_version(&snapshot, tenant, run)?.version;
+                    let tag = format!("W/\"{version:016x}\"");
+                    let unchanged = known.is_some_and(|k| k.split(',').any(|t| t.trim() == tag));
+                    let view = (!unchanged)
+                        .then(|| status::run(&snapshot, tenant, run))
+                        .transpose()?;
+                    Ok((tag, view))
                 })
                 .map_err(store_error)?;
-            ok(run_json(&view))
+            let tag = vec![header("etag", &tag)];
+            Ok(match view {
+                Some(view) => Reply::Json(200, run_json(&view), tag),
+                None => Reply::Empty(304, tag),
+            })
         }
         ("POST", ["api", "v1", "runs", run, "cancel"]) => {
             let who = identify(state, request, true)?;
@@ -841,7 +824,7 @@ pub(crate) fn route(
                             c,
                             tenant,
                             sentinel_store::objects::Kind::Artifact,
-                            &row.manifest()?,
+                            &row.manifest(),
                             Some(version),
                         )?),
                         None => None,
@@ -870,51 +853,6 @@ pub(crate) fn route(
         ("POST", ["api", "v1", "runs", run, "artifacts"]) => {
             run_artifact_attach(state, request, run)
         }
-        (
-            "GET",
-            [
-                "api",
-                "v1",
-                "tenants",
-                slug,
-                "repos",
-                name,
-                "runner-runs",
-                run,
-                "artifacts",
-            ],
-        ) => runner_artifacts(state, request, slug, name, run),
-        (
-            "GET",
-            [
-                "api",
-                "v1",
-                "tenants",
-                slug,
-                "repos",
-                name,
-                "runner-runs",
-                run,
-                "artifacts",
-                art,
-            ],
-        ) => runner_artifact(state, request, slug, name, run, art),
-        (
-            "POST",
-            [
-                "api",
-                "v1",
-                "tenants",
-                slug,
-                "repos",
-                name,
-                "runner-runs",
-                run,
-                "jobs",
-                job,
-                "artifacts",
-            ],
-        ) => runner_artifact_attach(state, request, slug, name, run, job),
         ("GET", ["api", "v1", "runs", run, "artifacts", art, "archive"]) => {
             artifact_archive(state, request, run, art, query)
         }
@@ -930,6 +868,9 @@ pub(crate) fn route(
         }
         ("GET", ["api", "v1", "attempts", attempt, "logs"]) => {
             attempt_logs(state, request, attempt, query)
+        }
+        ("GET", ["api", "v1", "attempts", attempt, "logs", "stream"]) => {
+            log_stream(state, request, attempt, query)
         }
         ("GET", ["api", "v1", "workers"]) => views::workers_view(state, request, query),
         ("GET", ["api", "v1", "queue"]) => {
@@ -948,13 +889,11 @@ pub(crate) fn route(
                     dispatch::list_queue(c, who.principal, tenant, &connected, limit)
                 })
                 .map_err(store_error)?;
-            let storage = state.objects.admission().filter(|a| !a.is_open()).map(|a| {
-                if a.backlog_full() {
-                    "external_copy_backlog"
-                } else {
-                    "disk_below_watermark"
-                }
-            });
+            let storage = state
+                .objects
+                .admission()
+                .filter(|a| !a.is_open())
+                .map(|_| "disk_below_watermark");
             ok(json!({
                 "jobs": page.jobs.iter().map(|row| {
                     let mut job = queued_json(row);
@@ -1125,12 +1064,35 @@ fn run_state(state: RunState) -> &'static str {
     }
 }
 
-fn run_json(view: &status::RunStatus) -> Value {
+fn parse_run_state(name: &str) -> Option<RunState> {
+    use sentinel_core::Outcome as O;
+    [RunState::Pending, RunState::Active]
+        .into_iter()
+        .chain(
+            [
+                O::Passed,
+                O::Skipped,
+                O::Canceled,
+                O::TimedOut,
+                O::Failed,
+                O::InfraFailed,
+            ]
+            .map(RunState::Terminal),
+        )
+        .find(|state| run_state(*state) == name)
+}
+
+pub(crate) fn run_json(view: &status::RunStatus) -> Value {
     let mut run = json!({
         "id": view.id.to_string(),
         "tenant": view.tenant.to_string(),
         "repo": view.repo.to_string(),
+        "repository": { "tenant": view.tenant_slug, "name": view.repo_name },
         "sha": view.sha,
+        "ref": view.ref_name,
+        "pr": view.pr_number,
+        "subject": view.subject,
+        "author": view.author,
         "created_ms": view.created.0,
         "cancel_requested": view.cancel_requested,
         "state": run_state(view.state),
@@ -1859,6 +1821,7 @@ fn attempt_logs(state: &State, request: &mut Request, attempt: &str, query: &str
             "gaps": [],
             "next_after": null,
             "step_done": false,
+            "first_line": null,
             "frames": [],
             "expired_ms": expired.0,
         }));
@@ -1941,6 +1904,19 @@ fn attempt_logs(state: &State, request: &mut Request, attempt: &str, query: &str
                 StoreError::NotFound => state.logs.tail_legacy_page(attempt, after, page, step),
                 e => Err(e),
             })
+            .or_else(|e| match e {
+                // A log that has not begun is waited for like the next line of one that has. Once its attempt is
+                // over there is nothing to wait for.
+                StoreError::NotFound if wait && log_may_begin(state, attempt)? => Ok(logs::Tail {
+                    frames: Vec::new(),
+                    first_line: None,
+                    complete: false,
+                    gaps: Vec::new(),
+                    next_after: None,
+                    step_done: false,
+                }),
+                e => Err(e),
+            })
             .map_err(store_error)
     };
     let changes = state.logs.changes();
@@ -1977,7 +1953,8 @@ fn attempt_logs(state: &State, request: &mut Request, attempt: &str, query: &str
         }
         seen = next;
         let moved = state.logs.frontier(attempt);
-        if moved == frontier {
+        // Without an open writer the log may have begun and ended since: only its files know.
+        if moved == frontier && moved.is_some() {
             continue;
         }
         frontier = moved;
@@ -2004,6 +1981,7 @@ fn attempt_logs(state: &State, request: &mut Request, attempt: &str, query: &str
         "next_after": tail.next_after,
         "next": next.to_string(),
         "step_done": tail.step_done,
+        "first_line": tail.first_line,
         "frames": tail.frames.iter().map(|f| json!({
             "seq": f.seq, "step": f.step,
             "stream": stream_name(f.stream),
@@ -2027,18 +2005,7 @@ fn ready(state: &State) -> Route {
     if let Some(a) = state.objects.admission()
         && !a.is_open()
     {
-        degraded.push(if a.backlog_full() {
-            "external_copy_backlog"
-        } else {
-            "disk_below_watermark"
-        });
-    }
-    if state
-        .objects
-        .replication()
-        .is_some_and(|r| r.state() == "degraded")
-    {
-        degraded.push("external_copy");
+        degraded.push("disk_below_watermark");
     }
     if let Some(backups) = state.objects.backups() {
         let status = backups.status();
@@ -2064,18 +2031,129 @@ fn ready(state: &State) -> Route {
     ))
 }
 
+fn log_may_begin(state: &State, attempt: AttemptId) -> Result<bool, StoreError> {
+    let standing = state
+        .store
+        .read(|c| sentinel_store::retention::log_standing(c, attempt))?;
+    Ok(standing.released.is_none())
+}
+
+pub(crate) fn no_log() -> ApiError {
+    err(ErrorCode::NotFound, "this attempt left no log")
+}
+
+/// Where a stream goes on: the id of the last event its client got, which a reconnecting browser sends by itself, or
+/// else the place its address names.
+fn resume<'a>(request: &'a Request, query: &'a str, name: &str) -> Option<&'a str> {
+    header_value(request, "last-event-id")
+        .filter(|id| !id.is_empty())
+        .or_else(|| query_param(query, name))
+}
+
+fn events(
+    state: &State,
+    request: &Request,
+    who: &Identity,
+    scope: Scopes,
+    (tenant, repo): (sentinel_core::TenantId, RepoId),
+    subject: Subject,
+) -> Route {
+    let presented = auth::Presented::of(
+        header_value(request, "authorization"),
+        header_value(request, "cookie"),
+    )
+    .ok_or_else(|| {
+        err(
+            ErrorCode::Unauthenticated,
+            "a stream needs its own credential",
+        )
+    })?;
+    let slot = state.streams.admit(who.principal.user).map_err(|refusal| {
+        let message = match refusal {
+            crate::SubscriberRefusal::Full => "too many open streams; retry",
+            crate::SubscriberRefusal::UserFull => "too many open streams for this user; retry",
+        };
+        err(ErrorCode::RateLimited, message).with_detail("retry_after_ms", SUBSCRIBER_RETRY_MS)
+    })?;
+    Ok(Reply::Events(Box::new(Opening {
+        _slot: slot,
+        who: presented,
+        scope,
+        tenant,
+        repo,
+        subject,
+    })))
+}
+
+fn run_events(state: &State, request: &Request, run: &str, query: &str) -> Route {
+    let who = identify(state, request, false)?;
+    auth::require_scope(&who, Scopes::RUNS_READ)?;
+    let run: RunId = id(run, "run")?;
+    let version = resume(request, query, "since")
+        .map(run_version)
+        .transpose()?;
+    let place = state
+        .store
+        .read(|c| {
+            let repo = lookup::run_repo(c, run)?;
+            let tenant = authz::require_repo(c, who.principal, repo, Permissions::READ)?;
+            Ok((tenant, repo))
+        })
+        .map_err(store_error)?;
+    let subject = Subject::Run { run, version };
+    events(state, request, &who, Scopes::RUNS_READ, place, subject)
+}
+
+fn log_stream(state: &State, request: &Request, attempt: &str, query: &str) -> Route {
+    let who = identify(state, request, false)?;
+    auth::require_scope(&who, Scopes::LOGS_READ)?;
+    let attempt: AttemptId = id(attempt, "attempt")?;
+    let after: u64 = resume(request, query, "after")
+        .map(|v| {
+            v.parse()
+                .map_err(|_| err(ErrorCode::InvalidRequest, "malformed after"))
+        })
+        .transpose()?
+        .unwrap_or(0);
+    let (place, run, job, standing) = state
+        .store
+        .read(|c| {
+            let job = lookup::attempt_job(c, attempt)?;
+            let run = lookup::job_run(c, job)?;
+            let repo = lookup::run_repo(c, run)?;
+            let tenant = authz::require_repo(c, who.principal, repo, Permissions::READ)?;
+            let standing = sentinel_store::retention::log_standing(c, attempt)?;
+            Ok(((tenant, repo), run, job, standing))
+        })
+        .map_err(store_error)?;
+    let subject = match standing.expired {
+        Some(at) => Subject::Expired { attempt, at },
+        None => {
+            let at = match state.logs.position(run, job, attempt, after) {
+                Ok(at) => Some(at),
+                Err(StoreError::NotFound) if standing.released.is_none() => None,
+                Err(StoreError::NotFound) => return Err(no_log()),
+                Err(e) => return Err(store_error(e)),
+            };
+            Subject::Log(LogTail::new((run, job, attempt), after, at))
+        }
+    };
+    events(state, request, &who, Scopes::LOGS_READ, place, subject)
+}
+
+/// A run's version as its answers write it.
+fn run_version(text: &str) -> Result<u64, ApiError> {
+    (text.len() == 16)
+        .then(|| u64::from_str_radix(text, 16).ok())
+        .flatten()
+        .ok_or_else(|| err(ErrorCode::InvalidRequest, "a run version is 16 hex digits"))
+}
+
 fn run_wait(state: &State, request: &mut Request, run: &str, query: &str) -> Route {
     let who = identify(state, request, false)?;
     auth::require_scope(&who, Scopes::RUNS_READ)?;
     let run: RunId = id(run, "run")?;
-    let since = query_param(query, "since")
-        .map(|v| {
-            (v.len() == 16)
-                .then(|| u64::from_str_radix(v, 16).ok())
-                .flatten()
-                .ok_or_else(|| err(ErrorCode::InvalidRequest, "since must be 16 hex digits"))
-        })
-        .transpose()?;
+    let since = query_param(query, "since").map(run_version).transpose()?;
     let timeout_ms = match query_param(query, "timeout_ms") {
         None => MAX_WAIT_MS,
         Some(v) => v
@@ -2228,7 +2306,7 @@ fn log_search(state: &State, request: &Request, attempt: &str, query: &str) -> R
 
 const MAX_SEARCH_TEXT: usize = logs::MAX_NEEDLE;
 
-fn stream_name(stream: sentinel_protocol::logs::Stream) -> &'static str {
+pub(crate) fn stream_name(stream: sentinel_protocol::logs::Stream) -> &'static str {
     match stream {
         sentinel_protocol::logs::Stream::Stdout => "stdout",
         sentinel_protocol::logs::Stream::Stderr => "stderr",
@@ -2291,13 +2369,10 @@ fn artifact_json(row: &artifacts::Row) -> Value {
     let mut body = json!({
         "id": row.id.to_string(),
         "origin": row.origin.as_str(),
-        "run": row.run.map(|run| run.to_string()),
+        "run": row.run.to_string(),
         "job": row.job.map(|job| job.to_string()),
         "job_name": row.job_name,
         "attempt": row.attempt.map(|attempt| attempt.to_string()),
-        "repo": row.repo.map(|repo| repo.to_string()),
-        "github_run": row.github_run,
-        "github_job": row.github_job,
         "name": row.name,
         "state": row.state.as_str(),
         "manifest_version": row.manifest_version,
@@ -2535,19 +2610,6 @@ struct AttachBody {
     retain_secs: Option<u64>,
 }
 
-/// What a recorded artifact is attached to.
-enum Attach {
-    /// A run the caller may operate on: the files belong to the run itself.
-    Run(RunId),
-    /// The GitHub run and job a runner-mode job produced it under, in one of a tenant's repositories.
-    Runner {
-        slug: String,
-        repo: String,
-        run: u64,
-        job: u64,
-    },
-}
-
 /// The entries of an attach request, validated before the manifest is written: a path the manifest
 /// would refuse, an unparsable digest, an entry count or size past the artifact bounds are all
 /// `invalid_request`, so a malformed request never stages a manifest.
@@ -2580,56 +2642,28 @@ fn attach_entries(
     Ok(out)
 }
 
-/// Where an attached artifact goes, for a caller who may put it there: its tenant, its repository and the name
-/// its manifest takes. A name the run or the GitHub job already holds is a conflict.
+/// The tenant and repository of the run an artifact is attached to, for a caller who may put it there. A name the
+/// run already holds is a conflict.
 fn attach_scope(
     c: &sentinel_store::Connection,
     principal: Principal,
-    target: &Attach,
+    run: RunId,
     name: &str,
-) -> sentinel_store::Result<(sentinel_core::TenantId, RepoId, String)> {
-    let (tenant, repo, manifest, duplicate) = match target {
-        Attach::Run(run) => {
-            let repo = lookup::run_repo(c, *run)?;
-            let tenant = authz::require_repo(c, principal, repo, Permissions::RUN)?;
-            let duplicate = artifacts::run_upload_exists(c, *run, name)?;
-            (
-                tenant,
-                repo,
-                artifacts::run_manifest_name(*run, name),
-                duplicate,
-            )
-        }
-        Attach::Runner {
-            slug,
-            repo,
-            run,
-            job,
-        } => {
-            let tenant = lookup::tenant_by_slug(c, slug)?;
-            let repo = lookup::repo_by_name(c, tenant, repo)?;
-            authz::require_repo(c, principal, repo, Permissions::RUN)?;
-            let duplicate = artifacts::runner_exists(c, tenant, repo, *run, *job, name)?;
-            (
-                tenant,
-                repo,
-                artifacts::runner_manifest_name(repo, *run, *job, name),
-                duplicate,
-            )
-        }
-    };
-    if duplicate {
+) -> sentinel_store::Result<(sentinel_core::TenantId, RepoId)> {
+    let repo = lookup::run_repo(c, run)?;
+    let tenant = authz::require_repo(c, principal, repo, Permissions::RUN)?;
+    if artifacts::run_upload_exists(c, run, name)? {
         return Err(StoreError::Conflict);
     }
-    Ok((tenant, repo, manifest))
+    Ok((tenant, repo))
 }
 
 /// Records one artifact from objects the tenant already holds — bytes that went through the
-/// existing upload sessions — and answers the row it wrote. A run-level artifact names its run and
-/// its uploader; a runner-mode one names the GitHub run and job. Neither carries an attempt, so
-/// neither can stand in for a job's declared required artifact. The repository quota counts the
-/// class's charge and a run-level artifact its run's budget.
-fn attach(state: &State, request: &mut Request, target: Attach) -> Route {
+/// existing upload sessions — and answers the row it wrote. It names its run and its uploader and carries
+/// no attempt, so it cannot stand in for a job's declared required artifact. The repository quota counts the
+/// class's charge and the run's budget its bytes.
+fn run_artifact_attach(state: &State, request: &mut Request, run: &str) -> Route {
+    let run: RunId = id(run, "run")?;
     let who = identify(state, request, true)?;
     auth::require_scope(&who, Scopes::ARTIFACTS_WRITE)?;
     let body: AttachBody = parse(&body(request)?)?;
@@ -2655,10 +2689,11 @@ fn attach(state: &State, request: &mut Request, target: Attach) -> Route {
     let name = body.name;
     let class = body.class;
     let requested = body.retain_secs;
-    let (tenant, _, manifest) = state
+    let (tenant, _) = state
         .store
-        .read(|c| attach_scope(c, principal, &target, &name))
+        .read(|c| attach_scope(c, principal, run, &name))
         .map_err(store_error)?;
+    let manifest = artifacts::run_manifest_name(run, &name);
     // Written and synced before the transaction, so no other write waits for this one's disk.
     let staged = state
         .objects
@@ -2676,19 +2711,14 @@ fn attach(state: &State, request: &mut Request, target: Attach) -> Route {
         .write(move |tx| {
             let now = UnixMillis::now();
             // Everything the read decided is decided again here: a grant, a name or a slug may have moved since.
-            let (tenant, repo, manifest) = attach_scope(tx, principal, &target, &name)?;
+            let (tenant, repo) = attach_scope(tx, principal, run, &name)?;
             if !staged.is_for(tenant, &manifest) {
                 return Err(StoreError::Conflict);
             }
-            let run_id = match &target {
-                Attach::Run(run) => Some(*run),
-                Attach::Runner { .. } => None,
-            };
             let charge = artifacts::charge(tx, class.as_deref(), bytes)?;
             sentinel_store::retention::check_repo(tx, &deployment, tenant, repo, charge.charged)?;
-            if let Some(run) = run_id
-                && artifacts::run_bytes(tx, tenant, run)?.saturating_add(bytes)
-                    > deployment.run_artifact_bytes
+            if artifacts::run_bytes(tx, tenant, run)?.saturating_add(bytes)
+                > deployment.run_artifact_bytes
             {
                 // The run budget is the artifact's logical size, charged before the row commits.
                 return Err(StoreError::QuotaExceeded);
@@ -2707,42 +2737,20 @@ fn attach(state: &State, request: &mut Request, target: Attach) -> Route {
             // committed manifest; a row the insert refuses leaves only that manifest's file behind,
             // which the orphan sweep collects once its grace has passed.
             let version = objects.commit_staged_manifest(tx, staged)?;
-            let len = bytes;
-            let row = match target {
-                Attach::Run(run) => {
-                    let id = artifacts::record_upload(
-                        tx,
-                        tenant,
-                        run,
-                        &name,
-                        &charge,
-                        version,
-                        count,
-                        len,
-                        retain_until,
-                        uploader,
-                        now,
-                    )?;
-                    artifacts::get(tx, tenant, run, id)?
-                }
-                Attach::Runner { run, job, .. } => {
-                    let id = artifacts::record_runner(
-                        tx,
-                        tenant,
-                        repo,
-                        run,
-                        job,
-                        &name,
-                        &charge,
-                        version,
-                        count,
-                        len,
-                        retain_until,
-                        now,
-                    )?;
-                    artifacts::runner_get(tx, tenant, repo, run, id)?
-                }
-            };
+            let id = artifacts::record_upload(
+                tx,
+                tenant,
+                run,
+                &name,
+                &charge,
+                version,
+                count,
+                bytes,
+                retain_until,
+                uploader,
+                now,
+            )?;
+            let row = artifacts::get(tx, tenant, run, id)?;
             let slug = lookup::tenant_slug(tx, tenant)?;
             Ok((slug, row))
         })
@@ -2750,115 +2758,6 @@ fn attach(state: &State, request: &mut Request, target: Attach) -> Route {
     let mut body = artifact_json(&row);
     body["tenant"] = Value::String(slug);
     Ok(Reply::Json(201, body, Vec::new()))
-}
-
-fn run_artifact_attach(state: &State, request: &mut Request, run: &str) -> Route {
-    let run: RunId = id(run, "run")?;
-    attach(state, request, Attach::Run(run))
-}
-
-fn runner_artifact_attach(
-    state: &State,
-    request: &mut Request,
-    slug: &str,
-    repo: &str,
-    run: &str,
-    job: &str,
-) -> Route {
-    let run: u64 = id(run, "github run")?;
-    let job: u64 = id(job, "github job")?;
-    attach(
-        state,
-        request,
-        Attach::Runner {
-            slug: slug.to_owned(),
-            repo: repo.to_owned(),
-            run,
-            job,
-        },
-    )
-}
-
-/// Every artifact one GitHub run's jobs produced, in job order, so a later job of that run reads
-/// what an earlier one uploaded without asking GitHub.
-fn runner_artifacts(
-    state: &State,
-    request: &mut Request,
-    slug: &str,
-    name: &str,
-    run: &str,
-) -> Route {
-    let who = identify(state, request, false)?;
-    auth::require_scope(&who, Scopes::ARTIFACTS_READ)?;
-    let run: u64 = id(run, "github run")?;
-    let (slug, rows) = state
-        .store
-        .read(|c| {
-            let tenant = lookup::tenant_by_slug(c, slug)?;
-            let repo = lookup::repo_by_name(c, tenant, name)?;
-            authz::require_repo(c, who.principal, repo, Permissions::READ)?;
-            Ok((
-                slug.to_owned(),
-                artifacts::for_runner_run(c, tenant, repo, run)?,
-            ))
-        })
-        .map_err(store_error)?;
-    ok(json!({
-        "tenant": slug,
-        "github_run": run,
-        "artifacts": rows.iter().map(artifact_json).collect::<Vec<_>>()
-    }))
-}
-
-/// One artifact of a GitHub run with its manifest, so its entries download through the objects route.
-fn runner_artifact(
-    state: &State,
-    request: &mut Request,
-    slug: &str,
-    name: &str,
-    run: &str,
-    art: &str,
-) -> Route {
-    let who = identify(state, request, false)?;
-    auth::require_scope(&who, Scopes::ARTIFACTS_READ)?;
-    let run: u64 = id(run, "github run")?;
-    let art: ArtifactId = id(art, "artifact")?;
-    let (slug, row, manifest) = state
-        .store
-        .read(|c| {
-            let tenant = lookup::tenant_by_slug(c, slug)?;
-            let repo = lookup::repo_by_name(c, tenant, name)?;
-            authz::require_repo(c, who.principal, repo, Permissions::READ)?;
-            let row = artifacts::runner_get(c, tenant, repo, run, art)?;
-            let manifest = match row.manifest_version {
-                Some(version) => Some(state.objects.manifest(
-                    c,
-                    tenant,
-                    sentinel_store::objects::Kind::Artifact,
-                    &row.manifest()?,
-                    Some(version),
-                )?),
-                None => None,
-            };
-            Ok((slug.to_owned(), row, manifest))
-        })
-        .map_err(store_error)?;
-    let mut body = artifact_json(&row);
-    body["tenant"] = Value::String(slug);
-    if let Some(manifest) = manifest {
-        body["manifest"] = json!({
-            "version": manifest.version,
-            "digest": manifest.digest.to_string(),
-            "payload_len": manifest.payload_len,
-            "entries": manifest.entries.iter().map(|e| json!({
-                "path": e.path,
-                "digest": e.digest.to_string(),
-                "len": e.len,
-                "mode": e.mode,
-            })).collect::<Vec<_>>(),
-        });
-    }
-    ok(body)
 }
 
 fn byte_range(spec: &str, len: u64) -> Result<(u64, u64), ApiError> {
@@ -2931,7 +2830,7 @@ fn artifact_archive(
                 c,
                 tenant,
                 sentinel_store::objects::Kind::Artifact,
-                &row.manifest()?,
+                &row.manifest(),
                 Some(version),
             )?;
             Ok((tenant, row, manifest))
@@ -2955,7 +2854,7 @@ fn archive_reply(
         manifest.created_ms.0,
         Box::new(move |entry| {
             objects
-                .open_entry(tenant, entry.digest, entry.len)
+                .open_entry(tenant, entry.digest)
                 .map(|reader| Box::new(reader) as Box<dyn Read + Send>)
                 .map_err(|_| std::io::Error::other("entry unavailable"))
         }),
@@ -3077,7 +2976,7 @@ fn artifact_link(state: &State, request: &mut Request, run: &str, art: &str) -> 
                     c,
                     tenant,
                     sentinel_store::objects::Kind::Artifact,
-                    &row.manifest()?,
+                    &row.manifest(),
                     Some(version),
                 )?;
                 if !manifest.entries.iter().any(|entry| entry.path == *path) {
@@ -3127,7 +3026,7 @@ fn redeem_link(state: &State, token: &str) -> Route {
             c,
             link.tenant,
             sentinel_store::objects::Kind::Artifact,
-            &row.manifest()?,
+            &row.manifest(),
             Some(version),
         )?;
         Ok((row, manifest))
@@ -3166,7 +3065,7 @@ fn entry_reply(
 ) -> Route {
     let reader = state
         .objects
-        .open_entry(tenant, entry.digest, entry.len)
+        .open_entry(tenant, entry.digest)
         .map_err(|_| err(ErrorCode::Internal, "controller fault"))?;
     let slot = slot(state)?;
     let headers = vec![

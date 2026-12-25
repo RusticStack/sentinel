@@ -336,13 +336,12 @@ fn check_compose_hygiene(text: &str) -> Result<(), String> {
 
 /// The environment of the `web` service: the names `sentinel-web` reads, plus what Node and the
 /// listener need.
-const WEB_ENVIRONMENT: [&str; 6] = [
+const WEB_ENVIRONMENT: [&str; 5] = [
     "NODE_ENV",
     "HOST",
     "PORT",
     "SENTINEL_API",
     "SENTINEL_CLIENT_IP_HEADER",
-    "SENTINEL_GITHUB_WEB_URL",
 ];
 
 /// Keys that would widen the service beyond the hardened baseline or hand it state.
@@ -474,13 +473,14 @@ fn check_web_service(compose_text: &str, server_toml: &str) -> Result<(), String
         ));
     }
 
-    let subnet = at(&compose, "networks.default.ipam.config")
+    let network = at(&compose, "networks.default.ipam.config")
         .and_then(|config| match config {
             Node::Seq(items) => items.first(),
             _ => None,
         })
-        .and_then(|entry| value(entry, "subnet"))
         .ok_or("the default network has no pinned subnet")?;
+    let subnet = value(network, "subnet").ok_or("the default network has no pinned subnet")?;
+    let gateway = value(network, "gateway").ok_or("the default network has no pinned gateway")?;
     let address = value(web, "networks.default.ipv4_address").ok_or("web has no fixed address")?;
     if !in_subnet(&address, &subnet) {
         return Err(format!(
@@ -496,9 +496,11 @@ fn check_web_service(compose_text: &str, server_toml: &str) -> Result<(), String
                 .collect()
         })
         .unwrap_or_default();
-    if trusted != [address.as_str()] {
+    // Browsers reach the controller from the reverse proxy on the host, which arrives from the gateway, and pages
+    // are read by the web process.
+    if trusted != [address.as_str(), gateway.as_str()] {
         return Err(format!(
-            "trusted_proxies {trusted:?} is not exactly web's address {address}, so every browser would share one rate-limit allowance"
+            "trusted_proxies {trusted:?} is not exactly web's address {address} and the gateway {gateway}, so every browser would share one rate-limit allowance"
         ));
     }
     Ok(())
@@ -601,6 +603,10 @@ fn quadlet_and_compose_describe_the_same_web_deployment() {
     let network = quadlet("sentinel.network");
     assert_eq!(quadlet_values(&network, "Subnet"), [subnet.as_str()]);
     let gateway = quadlet_values(&network, "Gateway");
+    assert!(toml.contains(&format!(
+        "trusted_proxies = [\"{address}\", \"{}\"]",
+        gateway[0]
+    )));
     assert!(
         gateway.len() == 1 && in_subnet(gateway[0], &subnet) && gateway[0] != address,
         "gateway {gateway:?} must be another address inside {subnet}"
@@ -612,7 +618,6 @@ fn quadlet_and_compose_describe_the_same_web_deployment() {
     for lines in [&unit, &server] {
         assert_eq!(quadlet_values(lines, "Network"), ["sentinel.network"]);
     }
-    assert!(toml.contains(&format!("trusted_proxies = [\"{address}\"]")));
     assert_eq!(
         quadlet_values(&unit, "Requires"),
         ["sentinel-server.service"]
@@ -690,13 +695,15 @@ fn check_containerfile_web(
         ));
     }
     let stages: Vec<&str> = text.split("\nFROM ").skip(1).collect();
-    if stages.len() != 2 {
+    let &[go, build, runtime] = stages.as_slice() else {
         return Err(format!(
-            "expected a build and a runtime stage, found {}",
+            "expected a Go, a build and a runtime stage, found {}",
             stages.len()
         ));
+    };
+    if go.trim() != "${GO} AS go" || !arg("GO").is_some_and(|go| go.contains("@sha256:")) {
+        return Err("the Go toolchain is not one image pinned by digest".into());
     }
-    let (build, runtime) = (stages[0], stages[1]);
     if !build.contains("pnpm install --frozen-lockfile") {
         return Err("the build stage does not install with --frozen-lockfile".into());
     }
@@ -710,10 +717,12 @@ fn check_containerfile_web(
         .lines()
         .filter(|line| line.starts_with("COPY"))
         .collect();
-    if copies.len() != 1 || !copies[0].contains("--from=build") || !copies[0].contains("/.output ")
+    if copies.len() != 1
+        || !copies[0].contains("--from=build")
+        || !copies[0].contains("/.next/standalone ")
     {
         return Err(format!(
-            "the runtime stage must copy only the build's .output: {copies:?}"
+            "the runtime stage must copy only the build's standalone server: {copies:?}"
         ));
     }
     let last = |prefix: &str| runtime.lines().rev().find(|line| line.starts_with(prefix));
@@ -905,12 +914,15 @@ fn a_weakened_web_service_is_refused() {
         "7081",
     );
 
-    let proxies = "trusted_proxies = [\"10.89.77.10\"]";
-    rejects(
-        &compose,
-        &toml.replace(proxies, "trusted_proxies = [\"10.89.77.11\"]"),
-        "trusted_proxies",
-    );
+    let proxies = "trusted_proxies = [\"10.89.77.10\", \"10.89.77.1\"]";
+    assert!(toml.contains(proxies));
+    for other in ["\"10.89.77.11\", \"10.89.77.1\"", "\"10.89.77.10\""] {
+        rejects(
+            &compose,
+            &toml.replace(proxies, &format!("trusted_proxies = [{other}]")),
+            "trusted_proxies",
+        );
+    }
     rejects(
         &compose,
         &toml.replace(&format!("{proxies}\n"), ""),
@@ -981,7 +993,7 @@ fn a_loosened_containerfile_web_is_refused() {
     refused(&change("--uid 10003", "--uid 10001"), &ignore, "10003");
     refused(
         &change(
-            "COPY --from=build --chown=0:0 /src/web/.output /opt/sentinel/web/.output",
+            "COPY --from=build --chown=0:0 /src/web/.next/standalone /opt/sentinel/web",
             "COPY . .",
         ),
         &ignore,
@@ -994,10 +1006,7 @@ fn a_loosened_containerfile_web_is_refused() {
     );
     refused(&change("EXPOSE 3000", "EXPOSE 8080"), &ignore, "EXPOSE");
     refused(
-        &change(
-            "/opt/sentinel/web/.output/server/index.mjs\"]",
-            "/srv/app.mjs\"]",
-        ),
+        &change("/opt/sentinel/web/server.mjs\"]", "/srv/app.mjs\"]"),
         &ignore,
         "ENTRYPOINT",
     );

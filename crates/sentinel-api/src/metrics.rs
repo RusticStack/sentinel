@@ -232,6 +232,12 @@ pub(crate) fn render(state: &State) -> String {
         "Long polls parked right now.",
         state.subscribers.held(),
     );
+    out.one(
+        "sentinel_http_streams",
+        "gauge",
+        "Event streams open right now.",
+        state.streams.held(),
+    );
 
     let queue = state.store.read(|c| {
         let count =
@@ -394,7 +400,7 @@ pub(crate) fn render(state: &State) -> String {
         out.family(
             "sentinel_storage_class_bytes",
             "gauge",
-            "Bytes every tenant stores, by class: artifacts, uploads and logs count toward quotas; remote_cache and worker_cache are reported; actions_cache is zero until runner mode.",
+            "Bytes every tenant stores, by class: artifacts, uploads and logs count toward quotas; remote_cache and worker_cache are reported.",
         );
         for (class, bytes) in classes.by_name() {
             out.value(
@@ -420,56 +426,6 @@ pub(crate) fn render(state: &State) -> String {
                 count,
             );
         }
-    }
-    if let Some(r) = state.objects.replication() {
-        out.one(
-            "sentinel_s3_healthy",
-            "gauge",
-            "The external copy's last pass succeeded (1) or it is degraded (0).",
-            u8::from(r.state() == "healthy"),
-        );
-        out.one(
-            "sentinel_s3_backlog_bytes",
-            "gauge",
-            "Bytes waiting for the external copy.",
-            r.backlog_bytes.load(Relaxed),
-        );
-        out.one(
-            "sentinel_s3_backlog_full",
-            "gauge",
-            "The backlog is past its budget and holds admission.",
-            u8::from(r.backlog_full.load(Relaxed)),
-        );
-        out.one(
-            "sentinel_s3_replicated_bytes_total",
-            "counter",
-            "Bytes copied to the external copy since start.",
-            r.replicated_bytes.load(Relaxed),
-        );
-        out.one(
-            "sentinel_s3_consecutive_failures",
-            "gauge",
-            "Replicator passes failed in a row.",
-            r.consecutive_failures.load(Relaxed),
-        );
-        out.one(
-            "sentinel_s3_local_faults_total",
-            "counter",
-            "Distinct objects and logs found damaged or missing locally since start, each counted once; healthy stays 1 while they are skipped.",
-            r.local_faults.load(Relaxed),
-        );
-        out.one(
-            "sentinel_s3_parked_items",
-            "gauge",
-            "Objects, logs and queued deletes set aside after a local fault or a refusal for that item, retried with a growing delay.",
-            r.parked_items.load(Relaxed),
-        );
-        out.one(
-            "sentinel_s3_parked_bytes",
-            "gauge",
-            "Bytes of parked objects. They still count in the backlog.",
-            r.parked_bytes.load(Relaxed),
-        );
     }
     if state
         .store

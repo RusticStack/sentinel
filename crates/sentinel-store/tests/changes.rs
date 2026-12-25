@@ -1,5 +1,4 @@
 use std::{
-    collections::HashSet,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -177,116 +176,45 @@ fn no_wakeup_is_lost_across_a_thousand_commit_wait_cycles() {
 }
 
 #[test]
-fn run_pages_are_stable_across_equal_timestamps_and_new_runs() {
+fn an_armed_watcher_is_woken_once_per_arming_and_misses_no_change() {
     let (_dir, store) = store();
-    let (tenant, repo) = repo(&store);
-    let runs: Vec<RunId> = (0..25).map(|_| RunId::new()).collect();
-    let seeded = runs.clone();
-    store
-        .writer()
-        .write(move |tx| {
-            for (i, run) in seeded.iter().enumerate() {
-                jobs::insert_run(
-                    tx,
-                    tenant,
-                    repo,
-                    *run,
-                    "sha",
-                    UnixMillis(100 + i as i64 / 10),
-                )?;
-            }
-            Ok(())
-        })
-        .unwrap();
-    let mut listed = Vec::new();
-    let mut before = None;
-    let mut pages = 0;
-    loop {
-        let page = store
-            .read(|c| status::runs_page(c, tenant, repo, before, 7))
+    let (wakes, woken) = std::sync::mpsc::channel();
+    let wake: Arc<sentinel_store::Wake> = Arc::new(move || {
+        let _ = wakes.send(());
+    });
+    store.changes().watch(&wake);
+    let commit = |n: i64| {
+        store
+            .writer()
+            .write(move |tx| {
+                jobs::insert_tenant(tx, TenantId::new(), &format!("t{n}"), UnixMillis(n))
+            })
             .unwrap();
-        pages += 1;
-        if pages == 2 {
-            store
-                .writer()
-                .write(move |tx| {
-                    jobs::insert_run(tx, tenant, repo, RunId::new(), "sha", UnixMillis(500))
-                })
-                .unwrap();
-        }
-        assert!(page.runs.len() <= 7);
-        listed.extend(page.runs.iter().map(|r| (r.created.0, *r.id.as_bytes())));
-        match page.next {
-            Some(next) => {
-                assert_eq!(Some(next), page.runs.last().map(|r| r.id));
-                before = Some(next);
-            }
-            None => break,
-        }
-    }
-    assert_eq!(pages, 4);
-    assert_eq!(listed.len(), 25);
-    let unique: HashSet<_> = listed.iter().collect();
-    assert_eq!(unique.len(), 25, "no run listed twice");
-    let mut sorted = listed.clone();
-    sorted.sort_by(|a, b| b.cmp(a));
-    assert_eq!(listed, sorted, "newest first by (created_ms, id)");
-    let expected: HashSet<[u8; 16]> = runs.iter().map(|r| *r.as_bytes()).collect();
-    assert_eq!(
-        listed.iter().map(|(_, id)| *id).collect::<HashSet<_>>(),
-        expected
-    );
-    let page = store
-        .read(|c| status::runs_page(c, tenant, repo, None, 26))
-        .unwrap();
-    assert_eq!((page.runs.len(), page.next), (26, None));
-    let (other_tenant, other_repo) = (TenantId::new(), RepoId::new());
-    let foreign = RunId::new();
-    store
-        .writer()
-        .write(move |tx| {
-            jobs::insert_tenant(tx, other_tenant, "other", UnixMillis(1))?;
-            jobs::insert_repo(tx, other_tenant, other_repo, "app", UnixMillis(1))?;
-            jobs::insert_run(tx, other_tenant, other_repo, foreign, "sha", UnixMillis(1))
-        })
-        .unwrap();
-    assert!(matches!(
-        store.read(|c| status::runs_page(c, tenant, repo, Some(foreign), 5)),
-        Err(sentinel_store::Error::NotFound)
-    ));
-}
+    };
+    commit(1);
+    assert!(woken.try_recv().is_err(), "nobody asked");
+    let seen = store.changes().arm();
+    commit(2);
+    commit(3);
+    assert!(woken.try_recv().is_ok() && woken.try_recv().is_err());
+    assert_eq!(store.changes().generation(), seen + 2);
 
-#[test]
-fn run_pages_are_index_ranges() {
-    let (_dir, store) = store();
-    store
-        .read(|conn| {
-            for sql in [status::PAGE_SQL, status::PAGE_JOBS_SQL] {
-                let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
-                let plan: Vec<String> = stmt
-                    .query_map(
-                        (
-                            [0u8; 16].as_slice(),
-                            [0u8; 16].as_slice(),
-                            1i64,
-                            [0u8; 16].as_slice(),
-                            10i64,
-                        ),
-                        |r| r.get(3),
-                    )?
-                    .collect::<Result<_, _>>()?;
-                let plan = plan.join(" | ");
-                assert!(
-                    plan.contains("runs_by_repo") && plan.contains("(created_ms,id)<(?,?)"),
-                    "the page must be a keyset range on runs_by_repo: {plan}"
-                );
-                assert!(!plan.contains("SCAN runs"), "{plan}");
-                assert!(!plan.contains("TEMP B-TREE"), "no sort: {plan}");
-                assert!(!plan.contains("SCAN jobs"), "{plan}");
+    thread::scope(|scope| {
+        scope.spawn(|| (4..504).for_each(commit));
+        let mut handled = store.changes().generation();
+        while handled < seen + 502 {
+            // As a sleeper does: only when nothing newer than what it handled is there after arming.
+            if store.changes().arm() == handled {
+                woken
+                    .recv_timeout(Duration::from_secs(30))
+                    .expect("a commit was missed");
             }
-            Ok(())
-        })
-        .unwrap();
+            handled = store.changes().generation();
+        }
+    });
+    drop(wake);
+    store.changes().arm();
+    commit(504);
 }
 
 #[test]

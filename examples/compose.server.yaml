@@ -35,7 +35,7 @@ services:
     mem_limit: 4g
   web:
     # Runs as uid 10003 (the image's sentinel-web user). Holds no credential: it
-    # forwards the browser's own session to the controller.
+    # reads pages' data from the controller with the browser's own session.
     image: localhost/sentinel-web:${SENTINEL_VERSION:-0.1.0-dev}
     profiles: [web]
     init: true
@@ -50,8 +50,6 @@ services:
       # The reverse proxy on the host overwrites X-Forwarded-For (examples/sentinel.nginx.conf,
       # Caddyfile); safe only while 3000 is published on loopback, as below.
       SENTINEL_CLIENT_IP_HEADER: x-forwarded-for
-      # GitHub Enterprise Server only: its web address (docs/web-ui.md).
-      # SENTINEL_GITHUB_WEB_URL: https://github.example.com
     restart: on-failure
     stop_grace_period: 10s
     ports:
@@ -74,5 +72,7 @@ networks:
     ipam:
       config:
         - subnet: 10.89.77.0/24
+          # The controller sees the reverse proxy on the host arrive from here.
+          gateway: 10.89.77.1
 volumes:
   data:

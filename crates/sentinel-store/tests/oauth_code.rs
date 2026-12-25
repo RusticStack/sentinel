@@ -450,8 +450,8 @@ fn approval_only_narrows_what_the_account_and_client_may_hold() {
         )
         .is_ok()
     );
-    // The widest the client allows: the CLI's cap, which is every scope but `ai:context`.
-    let widest = Scopes::ALL.difference(Scopes::AI_CONTEXT);
+    // The widest the client allows: the CLI's cap, which is every scope.
+    let widest = Scopes::ALL;
     let mut request = approval(i.root, widest, &challenge);
     for scopes in [widest, Scopes::TENANT_ADMIN, Scopes::PLATFORM_ADMIN] {
         request.scopes = scopes;

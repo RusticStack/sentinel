@@ -346,6 +346,21 @@ pub fn accept_with_terms(
     Ok(Accepted::Fresh(id))
 }
 
+/// Keeps what the event says its change is and who made it, for display beside the runs it starts.
+pub fn describe(
+    tx: &Transaction<'_>,
+    delivery: DeliveryId,
+    subject: Option<&str>,
+    author: Option<&str>,
+) -> Result<()> {
+    if subject.is_none() && author.is_none() {
+        return Ok(());
+    }
+    tx.prepare_cached("UPDATE webhook_deliveries SET subject = ?2, author = ?3 WHERE id = ?1")?
+        .execute(params![delivery.as_bytes(), subject, author])?;
+    Ok(())
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PrDelivery {
     pub number: u64,

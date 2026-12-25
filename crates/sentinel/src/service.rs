@@ -96,12 +96,10 @@ struct FileConfig {
     cache_budget_bytes: Option<u64>,
     mirror_budget_bytes: Option<u64>,
     image_budget_bytes: Option<u64>,
-    registry_cache: Option<RegistryCacheFile>,
     git_mirrors: Option<bool>,
     metrics_listen: Option<String>,
     storage: Option<StorageFile>,
     remote_cache: Option<RemoteCacheFile>,
-    s3: Option<S3File>,
     backup: Option<BackupFile>,
     mail: Option<MailFile>,
     workers: Option<WorkersFile>,
@@ -120,17 +118,13 @@ fn pinned_image(_: &str) -> bool {
     false
 }
 
-/// The runners this worker starts (plan 16.10, AR09): the image they run, pinned by digest.
+/// The runners this worker starts: the image they run, pinned by digest.
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RunnerFile {
     /// `registry/repository@sha256:<64 hex>`: a tag is refused, because the same tag is another
     /// image tomorrow and this one runs the code a job's steps were written against.
     image: String,
-    /// The address a runner sandbox reaches this worker's cache and artifact endpoint on, as the
-    /// sandbox network spells it (the host's own address in the sandbox). Required: a worker that
-    /// states none serves no runner, because its runners' caches and artifacts would go to GitHub.
-    actions_address: Option<String>,
     /// `container` (the default) or `microvm`: a Firecracker guest per runner, which needs `[microvm]`.
     sandbox: Option<String>,
 }
@@ -153,78 +147,9 @@ struct RemoteCacheFile {
     budget_bytes: Option<u64>,
 }
 
-/// The worker's registry pull-through cache (AR07): the registries jobs pull from, and how much of the
-/// data disk the cache may hold. Absent, the worker runs no cache and pulls go straight to the registry.
-#[derive(Clone, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RegistryCacheFile {
-    budget_bytes: Option<u64>,
-    registries: Option<Vec<String>>,
-}
-
-/// What the worker starts from `[registry_cache]`: a stated budget (or the default sizing), and the
-/// registries it answers for.
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct RegistryCacheSetting {
-    budget_bytes: Option<u64>,
-    registries: Vec<String>,
-}
-
-/// The registries a cache answers for when the operator does not say. Docker Hub is what almost every
-/// image reference in a pipeline names; anything else pulls directly until it is listed.
-const DEFAULT_REGISTRY_CACHE: &str = "docker.io";
-const MAX_CACHE_REGISTRIES: usize = 8;
-
 impl RemoteCacheFile {
     fn on(&self) -> bool {
         self.enabled.unwrap_or(true)
-    }
-}
-
-#[cfg_attr(not(feature = "server"), allow(dead_code))]
-#[derive(Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct S3File {
-    endpoint: String,
-    region: String,
-    bucket: String,
-    #[serde(default)]
-    prefix: String,
-    #[serde(default)]
-    path_style: bool,
-    ca_file: Option<PathBuf>,
-    credentials_file: PathBuf,
-    part_bytes: Option<u64>,
-    local_bytes: Option<u64>,
-    backlog_bytes: Option<u64>,
-}
-
-impl S3File {
-    const MIB: u64 = 1 << 20;
-
-    fn check(&self) -> Result<(), Error> {
-        if !self.credentials_file.is_absolute()
-            || self.ca_file.as_ref().is_some_and(|p| !p.is_absolute())
-        {
-            return Err(Error::config(
-                "[s3] credentials_file and ca_file must be absolute paths",
-            ));
-        }
-        if self
-            .part_bytes
-            .is_some_and(|p| !(5 * Self::MIB..=512 * Self::MIB).contains(&p))
-        {
-            return Err(Error::config("[s3] part_bytes must be 5 MiB..=512 MiB"));
-        }
-        if self.backlog_bytes == Some(0) {
-            return Err(Error::config(
-                "[s3] backlog_bytes must be positive when set: 0 would refuse every artifact",
-            ));
-        }
-        if self.endpoint.is_empty() || self.region.is_empty() || self.bucket.is_empty() {
-            return Err(Error::config("[s3] needs endpoint, region and bucket"));
-        }
-        Ok(())
     }
 }
 
@@ -680,15 +605,12 @@ struct WorkerLink {
     microvm: Option<MicrovmSetup>,
     /// The runner image this worker starts from, pinned by digest; absent, it serves no runner.
     runner_image: Option<String>,
-    /// The address a runner sandbox reaches this worker's cache and artifact endpoint on (AR06).
-    runner_actions: Option<std::net::Ipv4Addr>,
     /// Whether runners run in a Firecracker guest (`[runner] sandbox = "microvm"`) rather than a container.
     runner_microvm: bool,
     disk_bytes: Option<u64>,
     spool_reserve_bytes: Option<u64>,
     spool_quota_bytes: Option<u64>,
     budgets: [Option<u64>; 3],
-    registry_cache: Option<RegistryCacheSetting>,
     remote_cache: bool,
     metrics_listen: Option<SocketAddr>,
 }
@@ -719,7 +641,6 @@ struct Config {
     #[cfg(feature = "server")]
     storage: Storage,
     #[cfg(feature = "server")]
-    s3: Option<S3File>,
     #[cfg(feature = "server")]
     backup: Option<BackupFile>,
     #[cfg(feature = "server")]
@@ -836,11 +757,10 @@ impl Config {
                 || file.cache_budget_bytes.is_some()
                 || file.mirror_budget_bytes.is_some()
                 || file.image_budget_bytes.is_some()
-                || file.registry_cache.is_some()
                 || file.metrics_listen.is_some()
             {
                 return Err(Error::config(
-                    "controller, controller_fingerprint, controller_fingerprint_also, cpu_millis, memory_bytes, git_mirrors, labels, job_network, isolation, microvm, runner, disk_bytes, spool_reserve_bytes, spool_quota_bytes, cache_budget_bytes, mirror_budget_bytes, image_budget_bytes, registry_cache and metrics_listen apply to the worker role only",
+                    "controller, controller_fingerprint, controller_fingerprint_also, cpu_millis, memory_bytes, git_mirrors, labels, job_network, isolation, microvm, runner, disk_bytes, spool_reserve_bytes, spool_quota_bytes, cache_budget_bytes, mirror_budget_bytes, image_budget_bytes and metrics_listen apply to the worker role only",
                 ));
             }
             let listen: SocketAddr = file
@@ -942,7 +862,6 @@ impl Config {
                         || file.disk_bytes.is_some()
                         || file.spool_reserve_bytes.is_some()
                         || file.spool_quota_bytes.is_some()
-                        || file.registry_cache.is_some()
                         || file.remote_cache.is_some()
                         || file.metrics_listen.is_some()
                     {
@@ -1033,20 +952,6 @@ impl Config {
                             }
                         })
                         .transpose()?;
-                    let runner_actions = file
-                        .runner
-                        .as_ref()
-                        .map(|runner| match runner.actions_address.as_deref() {
-                            Some(text) => text.parse::<std::net::Ipv4Addr>().map(Some).map_err(|_| {
-                                Error::config(
-                                    "runner.actions_address must be an IPv4 address, as in 10.0.2.2",
-                                )
-                            }),
-                            // No address is no runner: the sandbox would cache and archive at GitHub.
-                            None => Ok(None),
-                        })
-                        .transpose()?
-                        .flatten();
                     // A runner registers with GitHub and fetches its job from it, so a sandbox with no
                     // network can never come online: the registration is spent before anything could
                     // run. Refused here rather than accepted and failed, so no lease is burnt on it.
@@ -1089,43 +994,6 @@ impl Config {
                             MIN_BUDGET_BYTES >> 20
                         )));
                     }
-                    let registry_cache = match &file.registry_cache {
-                        None => None,
-                        Some(cache) => {
-                            if let Some(bytes) = cache.budget_bytes
-                                && bytes < sentinel_registry::MIN_BUDGET_BYTES
-                            {
-                                return Err(Error::config(format!(
-                                    "[registry_cache] budget_bytes must be at least {} MiB when set",
-                                    sentinel_registry::MIN_BUDGET_BYTES >> 20
-                                )));
-                            }
-                            let registries = match cache.registries.clone() {
-                                None => vec![DEFAULT_REGISTRY_CACHE.to_owned()],
-                                Some(registries) => {
-                                    if registries.is_empty()
-                                        || registries.len() > MAX_CACHE_REGISTRIES
-                                    {
-                                        return Err(Error::config(format!(
-                                            "[registry_cache] registries must list 1 to {MAX_CACHE_REGISTRIES} registry hosts"
-                                        )));
-                                    }
-                                    if let Some(bad) = registries.iter().find(|host| {
-                                        sentinel_registry::conf::check_host(host).is_err()
-                                    }) {
-                                        return Err(Error::config(format!(
-                                            "[registry_cache] registries entry {bad:?} is not a lower-case registry host with an optional port, as in [\"docker.io\", \"ghcr.io\"]"
-                                        )));
-                                    }
-                                    registries
-                                }
-                            };
-                            Some(RegistryCacheSetting {
-                                budget_bytes: cache.budget_bytes,
-                                registries,
-                            })
-                        }
-                    };
                     if file.spool_quota_bytes == Some(0) {
                         return Err(Error::config(
                             "spool_quota_bytes must be positive when set: a zero quota would declare every line of output lost",
@@ -1156,7 +1024,6 @@ impl Config {
                         job_network,
                         isolation,
                         runner_image,
-                        runner_actions,
                         runner_microvm,
                         microvm: file.microvm.map(|m| MicrovmSetup {
                             firecracker: m.firecracker,
@@ -1172,7 +1039,6 @@ impl Config {
                             file.mirror_budget_bytes,
                             file.image_budget_bytes,
                         ],
-                        registry_cache,
                         remote_cache: file
                             .remote_cache
                             .as_ref()
@@ -1200,12 +1066,6 @@ impl Config {
         #[cfg(not(feature = "server"))]
         if file.storage.is_some() {
             return Err(Error::config("[storage] applies to the server role only"));
-        }
-        if let Some(s3) = &file.s3 {
-            if matches!(role, Role::Worker(_)) {
-                return Err(Error::config("[s3] applies to the server role only"));
-            }
-            s3.check()?;
         }
         if let Some(backup) = &file.backup {
             if matches!(role, Role::Worker(_)) {
@@ -1264,7 +1124,6 @@ impl Config {
             #[cfg(feature = "server")]
             storage,
             #[cfg(feature = "server")]
-            s3: file.s3,
             #[cfg(feature = "server")]
             backup: file.backup,
             #[cfg(feature = "server")]
@@ -1585,7 +1444,6 @@ enum Running {
         schedules: Box<sentinel_intake::ScheduleLane>,
         github_lanes: Arc<std::sync::Mutex<Option<GithubLanes>>>,
         mail: Option<Box<sentinel_mail::Lane>>,
-        replicator: Option<sentinel::offload::Running>,
         backups: Option<(
             Arc<sentinel_store::backup::Scheduler>,
             std::thread::JoinHandle<()>,
@@ -1620,7 +1478,6 @@ impl Running {
                 schedules,
                 github_lanes,
                 mail,
-                replicator,
                 backups,
             } => [
                 ("controller", controller.running()),
@@ -1638,12 +1495,6 @@ impl Running {
                         .is_none_or(GithubLanes::running),
                 ),
                 ("mail", mail.as_ref().is_none_or(|mail| mail.running())),
-                (
-                    "replication",
-                    replicator
-                        .as_ref()
-                        .is_none_or(|replicator| replicator.running()),
-                ),
                 (
                     "backup",
                     backups
@@ -2099,16 +1950,11 @@ fn start_server(
         .read(|conn| objects.recover(conn))
         .map_err(|error| Error::runtime(format!("cannot recover the object store: {error}")))?;
     if recovery.orphans.is_empty() && recovery.corrupt.is_empty() && recovery.missing.is_empty() {
-        tracing::info!(
-            event = "objects_recovered",
-            staged = recovery.staged,
-            evicted_leftovers = recovery.evicted_leftovers
-        );
+        tracing::info!(event = "objects_recovered", staged = recovery.staged);
     } else {
         tracing::warn!(
             event = "objects_recovered",
             staged = recovery.staged,
-            evicted_leftovers = recovery.evicted_leftovers,
             orphans = recovery.orphans.len(),
             corrupt = recovery.corrupt.len(),
             missing = recovery.missing.len(),
@@ -2332,10 +2178,6 @@ fn start_server(
     if let Some(sign_in) = &github_sign_in {
         tracing::info!(event = "github_sign_in_enabled", client_id = %sign_in.client_id);
     }
-    let replicator = match &config.s3 {
-        Some(s3) => Some(start_replicator(s3, total, &store, &objects, &logs)?),
-        None => None,
-    };
     let backups = match &config.backup {
         Some(backup) => {
             let scheduler = sentinel_store::backup::Scheduler::new(
@@ -2424,7 +2266,6 @@ fn start_server(
         schedules: Box::new(schedules),
         github_lanes,
         mail,
-        replicator,
         backups,
     })
 }
@@ -2611,64 +2452,6 @@ fn start_mail(
     Ok((Some(Box::new(lane)), Some(resend)))
 }
 
-#[cfg(feature = "server")]
-fn start_replicator(
-    s3: &S3File,
-    total: u64,
-    store: &Arc<sentinel_store::Store>,
-    objects: &Arc<sentinel_store::objects::Objects>,
-    logs: &Arc<sentinel_store::logs::LogStore>,
-) -> Result<sentinel::offload::Running, Error> {
-    let credentials = sentinel_s3::Credentials::from_file(&s3.credentials_file)
-        .map_err(|error| Error::config(error.to_string()))?;
-    let (connect_timeout, read_timeout) = sentinel_s3::client::default_timeouts();
-    let client = sentinel_s3::Client::new(sentinel_s3::Config {
-        endpoint: s3.endpoint.clone(),
-        region: s3.region.clone(),
-        bucket: s3.bucket.clone(),
-        prefix: s3.prefix.clone(),
-        path_style: s3.path_style,
-        ca_file: s3.ca_file.clone(),
-        credentials,
-        connect_timeout,
-        read_timeout,
-    })
-    .map_err(|error| Error::config(error.to_string()))?;
-    match client.check() {
-        Ok(()) => {
-            tracing::info!(event = "s3_ready", endpoint = %s3.endpoint, bucket = %s3.bucket, prefix = %s3.prefix)
-        }
-        Err(error) => {
-            tracing::warn!(event = "s3_unavailable", endpoint = %s3.endpoint, bucket = %s3.bucket, reason = %error, "starting degraded: local copies are kept until the bucket answers")
-        }
-    }
-    let bucket = Arc::new(sentinel::offload::S3Bucket::new(client));
-    objects.set_remote(Arc::clone(&bucket) as Arc<dyn sentinel_store::objects::Remote>);
-    let settings = sentinel_store::replicate::Settings {
-        part_bytes: s3.part_bytes.unwrap_or(16 << 20),
-        local_bytes: s3.local_bytes.unwrap_or(0),
-        backlog_bytes: s3
-            .backlog_bytes
-            .unwrap_or_else(|| (total / 16).clamp(1 << 30, 64 << 30)),
-    };
-    tracing::info!(
-        event = "s3_configured",
-        part_bytes = settings.part_bytes,
-        local_bytes = settings.local_bytes,
-        backlog_bytes = settings.backlog_bytes
-    );
-    let replicator = sentinel_store::replicate::Replicator::new(
-        Arc::clone(store),
-        Arc::clone(objects),
-        Arc::clone(logs),
-        bucket as Arc<dyn sentinel_store::replicate::Bucket>,
-        settings,
-    );
-    objects.set_replication(replicator.status());
-    sentinel::offload::Running::start(replicator)
-        .map_err(|error| Error::runtime(format!("cannot start the S3 replicator: {error}")))
-}
-
 #[cfg(feature = "worker")]
 mod worker_role {
     use super::*;
@@ -2689,7 +2472,6 @@ mod worker_role {
         runner: sentinel_worker::runner::Policy,
         runtime: sentinel_worker::attempt::Runtime,
         metrics: Arc<crate::worker_metrics::Metrics>,
-        registry_cache: Option<RegistryCacheSetting>,
         status: Arc<Status>,
     ) -> Result<sentinel_worker::executor::Executor, Error> {
         let dispatch = tracing::dispatcher::get_default(Clone::clone);
@@ -2776,11 +2558,17 @@ mod worker_role {
                             fallback = start.fallback.as_deref(),
                         );
                     }
+                    sentinel_worker::executor::Notice::RunnerImageReady(took) => {
+                        tracing::info!(event = "runner_image_ready", took_ms = took.as_millis() as u64);
+                    }
+                    sentinel_worker::executor::Notice::RunnerImageUnusable { error, retry } => {
+                        tracing::warn!(event = "runner_image_unusable", error = %error, retry_secs = retry.as_secs(), "no runner can start from the configured image: this worker declines every runner offer");
+                    }
                     sentinel_worker::executor::Notice::RunnerEnded { lease, code, canceled } => {
                         tracing::info!(event = "runner_ended", lease = %lease, code = ?code, canceled);
                     }
                     sentinel_worker::executor::Notice::RunnerFailed { lease, error } => {
-                        tracing::warn!(event = "runner_failed", lease = %lease, error = %error, "a runner sandbox did not run to a clean end; the controller's idle bound ends its lease");
+                        tracing::warn!(event = "runner_failed", lease = %lease, error = %error, "a runner sandbox did not run to a clean end; its lease ends once nothing of it is left");
                     }
                     sentinel_worker::executor::Notice::WorkspacesReaped(removed) => {
                         tracing::info!(event = "workspaces_reaped", removed);
@@ -2827,11 +2615,6 @@ mod worker_role {
         executor.set_storage_budgets(budgets);
         executor.set_measured_disk(measured_disk);
         executor.set_job_network(network);
-        if let Some(setting) = &registry_cache
-            && let Some(cache) = start_registry_cache(data_dir, setting)
-        {
-            executor.set_registry_cache(cache);
-        }
         let runner_image = runner.image.as_ref().map(|image| image.as_str().to_owned());
         let runner_sandbox = runner.sandbox;
         if runner_image.is_some()
@@ -2855,12 +2638,13 @@ mod worker_role {
         }
         if let Some(image) = runner_image {
             tracing::info!(
-                event = "runner_mode_ready",
+                event = "runner_mode_configured",
                 image,
                 sandbox = runner_sandbox.as_str(),
                 egress = network == sentinel_worker::podman::Network::Egress,
                 "this worker starts one ephemeral GitHub Actions runner per leased job"
             );
+            executor.prepare_runner_image();
         }
         if microvm_egress {
             let missing = sentinel_worker::microvm::net::missing_prerequisites();
@@ -2939,52 +2723,6 @@ mod worker_role {
             kvm_absent = absent.as_ref().map(|a| a.0.as_str())
         );
         Ok(selection)
-    }
-
-    /// Opens and starts the worker's registry pull-through cache. A cache that cannot start leaves the
-    /// worker pulling directly, which is what a worker without one does: a listener that cannot bind is a
-    /// diagnostic, never a reason to refuse every job.
-    fn start_registry_cache(
-        data_dir: &Path,
-        setting: &RegistryCacheSetting,
-    ) -> Option<sentinel_registry::PullThrough> {
-        const GIB: u64 = 1 << 30;
-        let budget = setting.budget_bytes.unwrap_or_else(|| {
-            let total = sentinel_worker::spool::filesystem_bytes(data_dir).unwrap_or(0);
-            (total / 10).clamp(GIB, 50 * GIB)
-        });
-        let registries: Vec<sentinel_registry::Registry> = setting
-            .registries
-            .iter()
-            .map(|host| sentinel_registry::Registry::canonical(host))
-            .collect();
-        let settings = sentinel_registry::Settings::new(
-            data_dir.join(sentinel_registry::ROOT_DIR),
-            budget,
-            registries,
-        );
-        match sentinel_registry::PullThrough::open(settings)
-            .and_then(|cache| cache.start().map(|addr| (cache, addr)))
-        {
-            Ok((cache, addr)) => {
-                tracing::info!(
-                    event = "registry_cache_ready",
-                    address = %addr,
-                    budget_bytes = cache.budget_bytes(),
-                    registries = ?setting.registries,
-                    "job image pulls are answered from local disk when the digest is held"
-                );
-                Some(cache)
-            }
-            Err(error) => {
-                tracing::warn!(
-                    event = "registry_cache_unavailable",
-                    error = %error,
-                    "pulls go straight to the registries for this process"
-                );
-                None
-            }
-        }
     }
 
     fn capacity(link: &WorkerLink) -> Capacity {
@@ -3334,7 +3072,6 @@ mod worker_role {
                     .as_deref()
                     .and_then(sentinel_worker::runner::Image::parse),
                 guard: sentinel_worker::microvm::net::Guard { link: dialed },
-                actions: link.runner_actions,
                 sandbox: if link.runner_microvm {
                     sentinel_worker::runner::Sandbox::Microvm
                 } else {
@@ -3343,7 +3080,6 @@ mod worker_role {
             },
             runtime,
             Arc::clone(&metrics),
-            link.registry_cache.clone(),
             Arc::clone(&status),
         )?;
         if let Some(listen) = link.metrics_listen {
@@ -3562,7 +3298,6 @@ fn stop(running: Running) -> Result<(), Error> {
             schedules,
             github_lanes,
             mail,
-            replicator,
             backups,
         } => {
             api.shutdown();
@@ -3570,9 +3305,6 @@ fn stop(running: Running) -> Result<(), Error> {
             if let Some((scheduler, thread)) = backups {
                 scheduler.stop();
                 let _ = thread.join();
-            }
-            if let Some(replicator) = replicator {
-                replicator.shutdown();
             }
             drop(
                 github_lanes
@@ -3767,57 +3499,6 @@ mod tests {
         assert!(toml::from_str::<BackupFile>("dir = '/x'\nextra = 1").is_err());
     }
 
-    #[test]
-    fn s3_settings_are_validated_before_anything_starts() {
-        let parse = |text: &str| toml::from_str::<S3File>(text);
-        let base = "endpoint = 'https://s3.example.com'
-region = 'eu-1'
-bucket = 'ci'
-credentials_file = '/etc/sentinel/s3'
-";
-        assert!(parse(base).unwrap().check().is_ok());
-        for bad in [
-            "part_bytes = 1048576
-",
-            "part_bytes = 1073741824
-",
-            "backlog_bytes = 0
-",
-        ] {
-            assert!(
-                parse(&format!("{base}{bad}")).unwrap().check().is_err(),
-                "{bad}"
-            );
-        }
-        let relative = base.replace("/etc/sentinel/s3", "s3.credentials");
-        assert!(parse(&relative).unwrap().check().is_err());
-        assert!(
-            parse(&format!(
-                "{base}ca_file = 'ca.pem'
-"
-            ))
-            .unwrap()
-            .check()
-            .is_err()
-        );
-        assert!(
-            parse(&format!(
-                "{base}unknown = 1
-"
-            ))
-            .is_err(),
-            "unknown keys refused"
-        );
-        assert!(
-            parse(
-                "endpoint = 'https://x'
-"
-            )
-            .is_err(),
-            "credentials are required"
-        );
-    }
-
     fn load_config(role: &str, text: &str) -> Result<Config, Error> {
         let dir = tempfile::tempdir().unwrap();
         let config = dir.path().join("sentinel.toml");
@@ -3862,65 +3543,6 @@ credentials_file = '/etc/sentinel/s3'
             refused.message
         );
         assert!(at(MIN_BUDGET_BYTES).is_ok());
-    }
-
-    #[cfg(feature = "worker")]
-    #[test]
-    fn the_registry_cache_is_worker_only_defaults_to_docker_hub_and_is_bounded() {
-        let worker = |text: &str| {
-            let fingerprint = "ab".repeat(32);
-            load_config(
-                "worker",
-                &format!(
-                    "controller = '10.0.0.5:7443'\ncontroller_fingerprint = '{fingerprint}'\n{text}"
-                ),
-            )
-        };
-        let refused = load_config("server", "[registry_cache]\n")
-            .err()
-            .expect("the controller runs no cache for a worker's pulls");
-        assert!(
-            refused.message.contains("registry_cache"),
-            "{}",
-            refused.message
-        );
-
-        let low = worker(&format!(
-            "[registry_cache]\nbudget_bytes = {}\n",
-            sentinel_registry::MIN_BUDGET_BYTES - 1
-        ))
-        .err()
-        .expect("below the floor");
-        assert!(low.message.contains("registry_cache"), "{}", low.message);
-
-        let setting = |text: &str| match worker(text).ok().expect(text).role {
-            Role::Worker(Some(link)) => link.registry_cache,
-            _ => panic!("a worker role"),
-        };
-        assert_eq!(setting(""), None, "no table, no cache");
-        assert_eq!(
-            setting("[registry_cache]\n"),
-            Some(RegistryCacheSetting {
-                budget_bytes: None,
-                registries: vec!["docker.io".to_owned()],
-            })
-        );
-        assert_eq!(
-            setting(
-                "[registry_cache]\nbudget_bytes = 1073741824\nregistries = [\"ghcr.io\", \"quay.io\"]\n"
-            ),
-            Some(RegistryCacheSetting {
-                budget_bytes: Some(1 << 30),
-                registries: vec!["ghcr.io".to_owned(), "quay.io".to_owned()],
-            })
-        );
-        for bad in [
-            "[registry_cache]\nregistries = []\n",
-            "[registry_cache]\nregistries = [\"ghcr.io:http\"]\n",
-            "[registry_cache]\nregistries = [\"Docker.io\"]\n",
-        ] {
-            assert!(worker(bad).is_err(), "{bad}");
-        }
     }
 
     #[cfg(feature = "worker")]
