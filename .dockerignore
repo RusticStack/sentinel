@@ -2,13 +2,10 @@
 .git
 target
 **/node_modules
-web/.output
-web/.tanstack
-web/.nitro
-web/dist
-web/bench
+web/.next
+web/next-env.d.ts
 web/test
-web/src/routeTree.gen.ts
+web/test-results
 **/.env
 **/.env.*
 **/*.log
