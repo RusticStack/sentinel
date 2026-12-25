@@ -1,4 +1,4 @@
-//! R07: a controller killed at any instant of storage work (reclaim, unlink, eviction, log expiry) must leave only what the
+//! A controller killed at any instant of storage work (reclaim, unlink, log expiry) must leave only what the
 //! sweeps collect, and the counters must still equal the rows.
 
 use std::{
@@ -22,7 +22,6 @@ use sentinel_store::{
     jobs,
     logs::LogStore,
     objects::{self, Entry, Expect, Kind, Objects},
-    offload::{self, ObjectRef},
     retention, runs,
     tenancy::{self, PoolKind},
     workers::{self, Presentation},
@@ -34,8 +33,8 @@ const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
 const DIGEST: &str = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 /// Unreferenced objects the reclaim stage collects.
 const RECLAIMABLE: usize = 1_200;
-/// Referenced, replicated objects the eviction stage drops from local disk.
-const EVICTABLE: usize = 400;
+/// Referenced objects no stage may touch.
+const KEPT: usize = 400;
 /// Finished attempts whose logs are due.
 const LOGS: usize = 200;
 
@@ -57,18 +56,6 @@ fn storage_round(store: &Store, objects: &Arc<Objects>, logs: &LogStore, batch: 
             .writer()
             .write(move |tx| unlinking.unlink(tx, &doomed))
             .unwrap();
-    }
-
-    let candidates = store.read(|c| offload::evictable(c, batch)).unwrap();
-    if !candidates.is_empty() {
-        worked = true;
-        let keys: Vec<_> = candidates.iter().map(|c| (c.tenant, c.digest)).collect();
-        let marked = keys.clone();
-        store
-            .writer()
-            .write(move |tx| offload::evicted(tx, &marked, UnixMillis::now()))
-            .unwrap();
-        objects.evict_files(&keys);
     }
 
     let now = UnixMillis::now();
@@ -119,7 +106,7 @@ struct Seeded {
 }
 
 /// A tenant with one real finished attempt, `LOGS` copies of it with logs on disk and already due, `RECLAIMABLE` unreferenced
-/// objects and `EVICTABLE` referenced ones that are already copied elsewhere.
+/// objects and `KEPT` referenced ones.
 fn seed(data: &Path) -> Seeded {
     let (store, objects, logs) = open(data);
     let (root, tenant, repo, pool) = (UserId::new(), TenantId::new(), RepoId::new(), PoolId::new());
@@ -244,7 +231,7 @@ fn seed(data: &Path) -> Seeded {
             .unwrap();
     }
     let mut entries = Vec::new();
-    for i in 0..EVICTABLE {
+    for i in 0..KEPT {
         let body = format!("a kept object, number {i}");
         let staged = objects
             .stage(tenant, body.as_bytes(), u64::MAX, Expect::default())
@@ -253,18 +240,7 @@ fn seed(data: &Path) -> Seeded {
         let committing = Arc::clone(&objects);
         store
             .writer()
-            .write(move |tx| {
-                committing.commit(tx, &staged)?;
-                offload::replicated(
-                    tx,
-                    &ObjectRef {
-                        tenant,
-                        digest,
-                        len,
-                    },
-                    NOW,
-                )
-            })
+            .write(move |tx| committing.commit(tx, &staged))
             .unwrap();
         entries.push(Entry {
             path: format!("file-{i}"),
@@ -328,7 +304,7 @@ fn storage_work_killed_at_staggered_points_leaves_only_what_the_sweeps_collect()
         }
         child.wait().unwrap();
 
-        // Whatever instant the kill landed on, the database opens and no committed, local object is missing.
+        // Whatever instant the kill landed on, the database opens and no committed object is missing.
         let (store, objects, _) = open(&data);
         let recovery = store.read(|c| objects.recover(c)).unwrap();
         assert!(
@@ -388,42 +364,14 @@ fn storage_work_killed_at_staggered_points_leaves_only_what_the_sweeps_collect()
         "{recovery:?}"
     );
 
-    // Every unreferenced object is gone with its file; the kept ones are all evicted. A kill between an eviction's commit and
-    // its unlink leaves that file behind, and the recovery above removed it (`evicted_leftovers`).
-    let (rows, evicted_rows): (i64, i64) = store
-        .read(|c| {
-            Ok(
-                c.query_row("SELECT COUNT(*), COUNT(evicted_ms) FROM objects", [], |r| {
-                    Ok((r.get(0)?, r.get(1)?))
-                })?,
-            )
-        })
+    // Every unreferenced object is gone with its file, and the kept ones still have theirs.
+    let rows: i64 = store
+        .read(|c| Ok(c.query_row("SELECT COUNT(*) FROM objects", [], |r| r.get(0))?))
         .unwrap();
-    assert_eq!(
-        (rows as usize, evicted_rows as usize),
-        (EVICTABLE, EVICTABLE)
-    );
-    let left = files(&data.join("objects")).len();
-    assert_eq!(left, 0, "{left} files of evicted objects were left on disk");
-    eprintln!(
-        "{} files of evicted objects were left by the kills and removed by recovery",
-        recovery.evicted_leftovers
-    );
+    assert_eq!(rows as usize, KEPT);
+    assert_eq!(files(&data.join("objects")).len(), KEPT);
 
     // The counters equal the rows.
-    let (local, held): (u64, i64) = store
-        .read(|c| {
-            Ok((
-                offload::totals(c)?.local_bytes,
-                c.query_row(
-                    "SELECT COALESCE(SUM(len), 0) FROM objects WHERE evicted_ms IS NULL",
-                    [],
-                    |r| r.get(0),
-                )?,
-            ))
-        })
-        .unwrap();
-    assert_eq!(local, held as u64, "local bytes");
     let (usage, all, logged): (retention::Usage, i64, i64) =
         store
             .read(|c| {

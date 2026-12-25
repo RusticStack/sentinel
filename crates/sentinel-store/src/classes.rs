@@ -2,9 +2,8 @@
 //!
 //! `artifacts`, `uploads` and `logs` are kept by the triggers of migration 65 (and the log triggers of 46) in the same
 //! transaction that writes the underlying row, so a class total is never behind a committed fact and a crash cannot
-//! leave it wrong. `remote_cache`, `actions_cache` and `worker_cache` are reported: the first by the controller's reclamation
-//! pass, the second by the fold that follows a worker's runner-mode cache report, the third by the triggers that
-//! follow a worker's availability report.
+//! leave it wrong. `remote_cache` and `worker_cache` are reported: the first by the controller's reclamation pass, the
+//! second by the triggers that follow a worker's availability report.
 //! `recount` derives every database-held class from the facts alone, for the audit that proves the totals.
 
 use std::collections::HashMap;
@@ -19,12 +18,11 @@ pub const DAY_MS: i64 = 86_400_000;
 pub const SNAPSHOT_DAYS: usize = 90;
 const REPORT_BATCH: usize = 256;
 
-pub const CLASS_NAMES: [&str; 6] = [
+pub const CLASS_NAMES: [&str; 5] = [
     "artifacts",
     "uploads",
     "logs",
     "remote_cache",
-    "actions_cache",
     "worker_cache",
 ];
 
@@ -34,30 +32,25 @@ pub struct Classes {
     pub uploads: u64,
     pub logs: u64,
     pub remote_cache: u64,
-    pub actions_cache: u64,
     pub worker_cache: u64,
 }
 
 impl Classes {
-    /// What the tenant quota counts: the classes held in the object store and the log directory, and the
-    /// bytes its runner-mode caches occupy on worker hosts. Those give way first when the tenant reaches
-    /// its hard threshold, so counting them is what lets the threshold see them at all.
+    /// What the tenant quota counts: the classes held in the object store and the log directory.
     pub fn stored(&self) -> u64 {
         self.artifacts
             .saturating_add(self.uploads)
             .saturating_add(self.logs)
-            .saturating_add(self.actions_cache)
     }
 
     /// Each class under its metric label, in `CLASS_NAMES` order.
-    pub fn by_name(&self) -> [(&'static str, u64); 6] {
+    pub fn by_name(&self) -> [(&'static str, u64); 5] {
         [
             (CLASS_NAMES[0], self.artifacts),
             (CLASS_NAMES[1], self.uploads),
             (CLASS_NAMES[2], self.logs),
             (CLASS_NAMES[3], self.remote_cache),
-            (CLASS_NAMES[4], self.actions_cache),
-            (CLASS_NAMES[5], self.worker_cache),
+            (CLASS_NAMES[4], self.worker_cache),
         ]
     }
 }
@@ -72,17 +65,16 @@ fn classes_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Classes> {
         uploads: clamp(r.get(1)?),
         logs: clamp(r.get(2)?),
         remote_cache: clamp(r.get(3)?),
-        actions_cache: clamp(r.get(4)?),
-        worker_cache: clamp(r.get(5)?),
+        worker_cache: clamp(r.get(4)?),
     })
 }
 
 const TENANT: &str =
-    "SELECT artifact_bytes, upload_bytes, log_bytes, remote_cache_bytes, actions_cache_bytes,
-        worker_cache_bytes FROM tenant_usage WHERE tenant_id = ?1";
+    "SELECT artifact_bytes, upload_bytes, log_bytes, remote_cache_bytes, worker_cache_bytes
+        FROM tenant_usage WHERE tenant_id = ?1";
 const DEPLOYMENT: &str = "SELECT COALESCE(SUM(artifact_bytes), 0), COALESCE(SUM(upload_bytes), 0),
         COALESCE(SUM(MAX(log_bytes, 0)), 0), COALESCE(SUM(remote_cache_bytes), 0),
-        COALESCE(SUM(actions_cache_bytes), 0), COALESCE(SUM(worker_cache_bytes), 0) FROM tenant_usage";
+        COALESCE(SUM(worker_cache_bytes), 0) FROM tenant_usage";
 const ARTIFACTS_RECOUNT: &str = "SELECT COALESCE(SUM(o.len), 0) FROM objects o WHERE o.tenant_id = ?1
         AND EXISTS(SELECT 1 FROM manifest_refs r WHERE r.tenant_id = o.tenant_id AND r.digest = o.digest)";
 const UNREFERENCED_RECOUNT: &str = "SELECT COALESCE(SUM(o.len), 0) FROM objects o WHERE o.tenant_id = ?1
@@ -97,43 +89,22 @@ const LOGS_RECOUNT: &str =
 const WORKER_CACHE_RECOUNT: &str = "SELECT COALESCE(SUM(MAX(w.cache_bytes, 0)), 0) FROM pools p
         JOIN workers w ON w.pool_id = p.id AND w.revoked_ms IS NULL
         WHERE p.owner_tenant_id = ?1 AND p.kind = 0";
-const REPORTED: &str =
-    "SELECT remote_cache_bytes, actions_cache_bytes FROM tenant_usage WHERE tenant_id = ?1";
+const REPORTED: &str = "SELECT remote_cache_bytes FROM tenant_usage WHERE tenant_id = ?1";
 const REPO_TENANT: &str = "SELECT tenant_id FROM repos WHERE id = ?1";
 const REMOTE_SET: &str = "INSERT INTO tenant_usage(tenant_id, remote_cache_bytes) VALUES(?1, ?2)
         ON CONFLICT(tenant_id) DO UPDATE SET remote_cache_bytes = excluded.remote_cache_bytes";
 const REMOTE_HOLDERS: &str = "SELECT tenant_id FROM tenant_usage INDEXED BY tenant_usage_remote
         WHERE remote_cache_bytes != 0 AND tenant_id > ?1 ORDER BY tenant_id LIMIT ?2";
 const REMOTE_CLEAR: &str = "UPDATE tenant_usage SET remote_cache_bytes = 0 WHERE tenant_id = ?1";
-const ACTIONS_PUT: &str = "INSERT INTO worker_actions_cache(worker_id, repo_id, bytes, updated_ms)
-        VALUES(?1, ?2, ?3, ?4)
-        ON CONFLICT(worker_id, repo_id) DO UPDATE SET bytes = excluded.bytes, updated_ms = excluded.updated_ms";
-const ACTIONS_STALE: &str = "SELECT repo_id FROM worker_actions_cache WHERE worker_id = ?1";
-const ACTIONS_DELETE: &str =
-    "DELETE FROM worker_actions_cache WHERE worker_id = ?1 AND repo_id = ?2";
-const ACTIONS_WORKER: &str = "DELETE FROM worker_actions_cache WHERE worker_id = ?1";
-// A worker's tree only ever holds what one of its runner leases wrote, so a lease of that repository is what
-// makes a report of it chargeable.
-const ACTIONS_SERVED: &str =
-    "SELECT 1 FROM runner_leases WHERE worker_id = ?1 AND repo_id = ?2 LIMIT 1";
-const ACTIONS_TENANT: &str = "SELECT COALESCE(SUM(w.bytes), 0) FROM worker_actions_cache w
-        JOIN repos r ON r.id = w.repo_id WHERE r.tenant_id = ?1";
-// Who must give a tenant's runner-mode caches up: every worker row of its repositories that still holds bytes,
-// read through the tenant's repositories and each one's keyed rows; grouped by worker without a sort.
-const ACTIONS_HOLDERS: &str = "SELECT w.worker_id, w.repo_id FROM repos r
-        JOIN worker_actions_cache w ON w.repo_id = r.id
-        WHERE r.tenant_id = ?1 AND w.bytes > 0";
-const ACTIONS_SET: &str = "INSERT INTO tenant_usage(tenant_id, actions_cache_bytes) VALUES(?1, ?2)
-        ON CONFLICT(tenant_id) DO UPDATE SET actions_cache_bytes = excluded.actions_cache_bytes";
 const SNAPSHOT_KEYS: &str =
     "SELECT tenant_id FROM tenant_usage WHERE tenant_id > ?1 ORDER BY tenant_id LIMIT ?2";
 const SNAPSHOT_INSERT: &str = "INSERT OR IGNORE INTO storage_class_snapshots(tenant_id, day, taken_ms,
-        artifact_bytes, upload_bytes, log_bytes, remote_cache_bytes, actions_cache_bytes, worker_cache_bytes)
+        artifact_bytes, upload_bytes, log_bytes, remote_cache_bytes, worker_cache_bytes, actions_cache_bytes)
         SELECT tenant_id, ?2, ?3, artifact_bytes, upload_bytes, MAX(log_bytes, 0), remote_cache_bytes,
-            actions_cache_bytes, worker_cache_bytes FROM tenant_usage WHERE tenant_id = ?1";
+            worker_cache_bytes, 0 FROM tenant_usage WHERE tenant_id = ?1";
 const SNAPSHOTS: &str =
     "SELECT day, taken_ms, artifact_bytes, upload_bytes, log_bytes, remote_cache_bytes,
-        actions_cache_bytes, worker_cache_bytes FROM storage_class_snapshots
+        worker_cache_bytes FROM storage_class_snapshots
         WHERE tenant_id = ?1 ORDER BY day DESC LIMIT ?2";
 
 /// Every statement this module adds, named, so a test can assert each one is answered by a key and not a table scan.
@@ -146,14 +117,6 @@ pub const STATEMENTS: &[(&str, &str)] = &[
     ("logs_recount", LOGS_RECOUNT),
     ("worker_cache_recount", WORKER_CACHE_RECOUNT),
     ("repo_tenant", REPO_TENANT),
-    ("actions_put", ACTIONS_PUT),
-    ("actions_stale", ACTIONS_STALE),
-    ("actions_delete", ACTIONS_DELETE),
-    ("actions_worker", ACTIONS_WORKER),
-    ("actions_served", ACTIONS_SERVED),
-    ("actions_tenant", ACTIONS_TENANT),
-    ("actions_holders", ACTIONS_HOLDERS),
-    ("actions_set", ACTIONS_SET),
     ("remote_set", REMOTE_SET),
     ("remote_holders", REMOTE_HOLDERS),
     ("remote_clear", REMOTE_CLEAR),
@@ -193,8 +156,7 @@ pub fn deployment(conn: &Connection) -> Result<Classes> {
 }
 
 /// The audit: each database-held class summed from the rows that make it, walking the tenant's objects, open sessions,
-/// stamped logs and dedicated-pool workers. The reported classes that no row holds (`remote_cache`, `actions_cache`)
-/// are returned as stored. Never on a request path.
+/// stamped logs and dedicated-pool workers. `remote_cache`, which no row holds, is returned as stored. Never on a request path.
 pub fn recount(conn: &Connection, tenant: TenantId) -> Result<Classes> {
     let id = tenant.as_bytes().as_slice();
     let sum = |sql: &str| -> Result<u64> {
@@ -204,15 +166,14 @@ pub fn recount(conn: &Connection, tenant: TenantId) -> Result<Classes> {
     };
     let reported = conn
         .prepare_cached(REPORTED)?
-        .query_row([id], |r| Ok((clamp(r.get(0)?), clamp(r.get(1)?))))
+        .query_row([id], |r| Ok(clamp(r.get(0)?)))
         .optional()?
         .unwrap_or_default();
     Ok(Classes {
         artifacts: sum(ARTIFACTS_RECOUNT)?,
         uploads: sum(UNREFERENCED_RECOUNT)?.saturating_add(sum(OPEN_UPLOADS_RECOUNT)?),
         logs: sum(LOGS_RECOUNT)?,
-        remote_cache: reported.0,
-        actions_cache: reported.1,
+        remote_cache: reported,
         worker_cache: sum(WORKER_CACHE_RECOUNT)?,
     })
 }
@@ -288,166 +249,6 @@ pub fn report_remote_cache(store: &Store, repos: &[(RepoId, u64)]) -> Result<()>
     }
 }
 
-/// Publishes what one worker host's `actions/cache` tree holds, per repository: the rows it names become that
-/// worker's figure for each, the ones it no longer names are removed, and every tenant those repositories
-/// every tenant those repositories belong to is re-folded from the table in the same transaction, because a
-/// tenant's class is the sum over every worker that holds its repositories. Returns the tenants whose figure
-/// moved, each with the repositories of this report that it owns: those are the ones this worker holds and can
-/// give up, which is what a caller at the hard threshold names back.
-///
-/// The report is bounded by the caller (`MAX_ACTIONS_REPOS`) and the fold touches only the repositories named
-/// or dropped, so its cost is the report's size and never the table's.
-pub fn report_actions_cache(
-    store: &Store,
-    worker: sentinel_core::WorkerId,
-    repos: &[(RepoId, u64)],
-    now: UnixMillis,
-) -> Result<Vec<(TenantId, Vec<RepoId>)>> {
-    let reported: Vec<(RepoId, u64)> = repos.to_vec();
-    store.writer().write(move |tx| {
-        // A repository no lease of this worker's ever ran is not one it can hold, so it charges nobody: an
-        // enrolled worker cannot push another tenant to its hard threshold by naming its repositories.
-        let mut served = tx.prepare_cached(ACTIONS_SERVED)?;
-        let mut named: Vec<([u8; 16], i64)> = Vec::with_capacity(reported.len());
-        let mut ids: Vec<([u8; 16], RepoId)> = Vec::with_capacity(reported.len());
-        for (repo, bytes) in &reported {
-            if served.exists(params![
-                worker.as_bytes().as_slice(),
-                repo.as_bytes().as_slice()
-            ])? {
-                named.push((*repo.as_bytes(), i64::try_from(*bytes).unwrap_or(i64::MAX)));
-                ids.push((*repo.as_bytes(), *repo));
-            }
-        }
-        let stale: Vec<[u8; 16]> = tx
-            .prepare_cached(ACTIONS_STALE)?
-            .query_map([worker.as_bytes().as_slice()], |r| r.get(0))?
-            .collect::<std::result::Result<_, _>>()?;
-        let mut put = tx.prepare_cached(ACTIONS_PUT)?;
-        for (repo, bytes) in &named {
-            put.execute(params![
-                worker.as_bytes().as_slice(),
-                repo.as_slice(),
-                bytes,
-                now.0
-            ])?;
-        }
-        let mut delete = tx.prepare_cached(ACTIONS_DELETE)?;
-        // Every tenant whose repository this report named or dropped is re-folded; nothing else is read.
-        let mut candidates: Vec<[u8; 16]> = named.iter().map(|(repo, _)| *repo).collect();
-        for repo in stale {
-            if !named.iter().any(|(named, _)| *named == repo) {
-                delete.execute(params![worker.as_bytes().as_slice(), repo.as_slice()])?;
-                candidates.push(repo);
-            }
-        }
-        let mut moved: Vec<(TenantId, Vec<RepoId>)> = Vec::new();
-        let mut owner = tx.prepare_cached(REPO_TENANT)?;
-        for repo in &candidates {
-            let owner: Option<[u8; 16]> = owner
-                .query_row([repo.as_slice()], |r| r.get(0))
-                .optional()?;
-            let Some(owner) = owner else {
-                continue;
-            };
-            let Ok(tenant) = TenantId::from_bytes(owner) else {
-                continue;
-            };
-            let held = ids
-                .iter()
-                .find(|(bytes, _)| bytes == repo)
-                .map(|(_, repo)| *repo);
-            let at = moved
-                .iter()
-                .position(|(moved, _)| *moved == tenant)
-                .unwrap_or_else(|| {
-                    moved.push((tenant, Vec::new()));
-                    moved.len() - 1
-                });
-            if let Some(repo) = held {
-                moved[at].1.push(repo);
-            }
-        }
-        let mut set = tx.prepare_cached(ACTIONS_SET)?;
-        let mut total = tx.prepare_cached(ACTIONS_TENANT)?;
-        for (tenant, _) in &moved {
-            let sum: i64 = total.query_row([tenant.as_bytes().as_slice()], |r| r.get(0))?;
-            set.execute(params![tenant.as_bytes().as_slice(), sum.max(0)])?;
-        }
-        Ok(moved)
-    })
-}
-
-/// Every worker whose reported `actions/cache` tree still holds bytes of the tenant's repositories, each with
-/// those repositories: the hosts a tenant at its hard threshold must ask to give them up, idle ones included,
-/// because a worker reports only when its own runner stops or its own eviction removed something.
-pub fn actions_holders(
-    conn: &Connection,
-    tenant: TenantId,
-) -> Result<Vec<(sentinel_core::WorkerId, Vec<RepoId>)>> {
-    let mut stmt = conn.prepare_cached(ACTIONS_HOLDERS)?;
-    let rows = stmt.query_map([tenant.as_bytes().as_slice()], |r| {
-        Ok((r.get::<_, [u8; 16]>(0)?, r.get::<_, [u8; 16]>(1)?))
-    })?;
-    let mut out: HashMap<sentinel_core::WorkerId, Vec<RepoId>> = HashMap::new();
-    for row in rows {
-        let (worker, repo) = row?;
-        let worker =
-            sentinel_core::WorkerId::from_bytes(worker).map_err(|_| Error::Corrupt("worker_id"))?;
-        let repo = RepoId::from_bytes(repo).map_err(|_| Error::Corrupt("repo_id"))?;
-        out.entry(worker).or_default().push(repo);
-    }
-    Ok(out.into_iter().collect())
-}
-
-/// A worker left: nothing it held is charged to its tenants any more. Returns the tenants that moved.
-pub fn clear_actions_cache(
-    store: &Store,
-    worker: sentinel_core::WorkerId,
-) -> Result<Vec<TenantId>> {
-    store
-        .writer()
-        .write(move |tx| clear_actions_cache_in(tx, worker))
-}
-
-/// [`clear_actions_cache`] inside the caller's transaction, so a revocation and the bytes it stops charging
-/// commit together.
-pub(crate) fn clear_actions_cache_in(
-    tx: &rusqlite::Transaction<'_>,
-    worker: sentinel_core::WorkerId,
-) -> Result<Vec<TenantId>> {
-    let stale: Vec<[u8; 16]> = tx
-        .prepare_cached(ACTIONS_STALE)?
-        .query_map([worker.as_bytes().as_slice()], |r| r.get(0))?
-        .collect::<std::result::Result<_, _>>()?;
-    if stale.is_empty() {
-        return Ok(Vec::new());
-    }
-    tx.prepare_cached(ACTIONS_WORKER)?
-        .execute([worker.as_bytes().as_slice()])?;
-    let mut moved: Vec<TenantId> = Vec::new();
-    let mut owner = tx.prepare_cached(REPO_TENANT)?;
-    let mut set = tx.prepare_cached(ACTIONS_SET)?;
-    let mut total = tx.prepare_cached(ACTIONS_TENANT)?;
-    for repo in stale {
-        let Some(owner) = owner
-            .query_row([repo.as_slice()], |r| r.get::<_, [u8; 16]>(0))
-            .optional()?
-        else {
-            continue;
-        };
-        let Ok(tenant) = TenantId::from_bytes(owner) else {
-            continue;
-        };
-        let sum: i64 = total.query_row([tenant.as_bytes().as_slice()], |r| r.get(0))?;
-        set.execute(params![tenant.as_bytes().as_slice(), sum.max(0)])?;
-        if !moved.contains(&tenant) {
-            moved.push(tenant);
-        }
-    }
-    Ok(moved)
-}
-
 /// The UTC day a millisecond belongs to; the snapshot key.
 pub fn day_of(at: UnixMillis) -> i64 {
     at.0.div_euclid(DAY_MS)
@@ -495,8 +296,7 @@ pub fn snapshots(conn: &Connection, tenant: TenantId, limit: usize) -> Result<Ve
                 uploads: clamp(r.get(3)?),
                 logs: clamp(r.get(4)?),
                 remote_cache: clamp(r.get(5)?),
-                actions_cache: clamp(r.get(6)?),
-                worker_cache: clamp(r.get(7)?),
+                worker_cache: clamp(r.get(6)?),
             },
         })
     })?;

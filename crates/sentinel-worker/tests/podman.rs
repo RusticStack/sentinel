@@ -920,6 +920,7 @@ fn a_tree_another_in_namespace_user_owns_is_counted_by_the_guard_and_removed_wit
     let guard =
         sentinel_worker::quota::Guard::start(vec![ws.path().to_path_buf()], limit, move || {
             counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            true
         });
     let started = std::time::Instant::now();
     while guard.exceeded().is_none() && started.elapsed() < Duration::from_secs(120) {

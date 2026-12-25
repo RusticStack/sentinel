@@ -172,6 +172,11 @@ fn signed_push(repository: i64, delivery: Option<&str>) -> (Vec<u8>, String, Opt
         "forced": false,
         "installation": {"id": 42},
         "repository": {"id": repository, "full_name": "account/widget"},
+        "head_commit": {
+            "id": SHA_B,
+            "message": "Fix the build\n\nIt was broken.",
+            "author": {"name": "Ada L.", "username": "ada"},
+        },
     });
     sign(payload, delivery)
 }
@@ -187,10 +192,57 @@ fn signed_pr(action: &str, delivery: &str) -> (Vec<u8>, String) {
             "head": {"ref": "feature", "sha": "c".repeat(40), "repo": {"id": GITHUB_REPO_ID}},
             "base": {"ref": "main", "sha": "d".repeat(40)},
             "merge_commit_sha": "e".repeat(40),
+            "title": "Make it faster",
+            "user": {"login": "grace"},
         },
     });
     let (body, signature, _) = sign(payload, Some(delivery));
     (body, signature)
+}
+
+#[test]
+fn a_delivery_keeps_what_its_event_says_of_the_change() {
+    let f = fixture();
+    let (push, push_signature, _) = signed_push(GITHUB_REPO_ID, None);
+    let (pull, pull_signature) = signed_pr("opened", "about-2");
+    for (event, id, body, signature, expected) in [
+        (
+            "push",
+            "about-1",
+            push,
+            push_signature,
+            ("Fix the build", "Ada L."),
+        ),
+        (
+            "pull_request",
+            "about-2",
+            pull,
+            pull_signature,
+            ("Make it faster", "grace"),
+        ),
+    ] {
+        ingest::github(
+            &f.store,
+            WEBHOOK_SECRET,
+            event,
+            Some(id),
+            Some(&signature),
+            &body,
+            UnixMillis::now(),
+        )
+        .unwrap();
+        let stored: (String, String) = f
+            .store
+            .read(|c| {
+                Ok(c.query_row(
+                    "SELECT subject, author FROM webhook_deliveries WHERE external_id = ?1",
+                    [id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?)
+            })
+            .unwrap();
+        assert_eq!((stored.0.as_str(), stored.1.as_str()), expected, "{event}");
+    }
 }
 
 fn sign(payload: serde_json::Value, delivery: Option<&str>) -> (Vec<u8>, String, Option<String>) {

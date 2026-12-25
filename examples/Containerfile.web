@@ -28,7 +28,6 @@ ENV PATH=/usr/local/go/bin:/usr/local/bin:/usr/bin:/bin GOTOOLCHAIN=local NEXT_T
 WORKDIR /src
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
 COPY web/package.json web/package.json
-COPY ai/package.json ai/package.json
 RUN pnpm install --frozen-lockfile
 COPY web/tsconfig.json web/next.config.ts web/postcss.config.mjs web/go.mod web/
 COPY web/scripts web/scripts

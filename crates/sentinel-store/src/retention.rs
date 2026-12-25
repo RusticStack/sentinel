@@ -631,11 +631,8 @@ pub fn reapply_sql(logs_phase: bool, scoped: bool, expires: &str, batch: i64) ->
     let scope = match (scoped, logs_phase) {
         (false, _) => "",
         (true, true) => " AND repo_id = ?3",
-        // A runner-mode artifact carries its repository itself; a job or run-level one names its
-        // run. Both are matched here so a repository's policy re-stamps every artifact of it.
         (true, false) => {
-            " AND COALESCE(artifacts.repo_id,
-                 (SELECT repo_id FROM runs WHERE id = artifacts.run_id AND tenant_id = ?1)) = ?3"
+            " AND (SELECT repo_id FROM runs WHERE id = artifacts.run_id AND tenant_id = ?1) = ?3"
         }
     };
     let bound = format!(
@@ -659,7 +656,7 @@ pub fn reapply_sql(logs_phase: bool, scoped: bool, expires: &str, batch: i64) ->
              WHERE id > ?4 AND id <= ?5 AND {filter}{scope}",
             effective_sql(
                 expires,
-                "COALESCE(artifacts.repo_id, (SELECT repo_id FROM runs WHERE id = artifacts.run_id))"
+                "(SELECT repo_id FROM runs WHERE id = artifacts.run_id)"
             ),
         )
     };
@@ -718,8 +715,7 @@ pub fn class_reapply_sql(batch: i64) -> (String, String) {
                         (SELECT artifact_retention_ms FROM storage_policies
                          WHERE tenant_id = artifacts.tenant_id AND repo_id = X''), ?4) AS ms) tp
                     LEFT JOIN storage_policies rp ON rp.tenant_id = artifacts.tenant_id
-                        AND rp.repo_id = COALESCE(artifacts.repo_id,
-                            (SELECT repo_id FROM runs WHERE id = artifacts.run_id))),
+                        AND rp.repo_id = (SELECT repo_id FROM runs WHERE id = artifacts.run_id)),
                  9223372036854775807)))
          WHERE class = ?1 AND id > ?5 AND id <= ?6 AND pinned_ms IS NULL"
         .to_owned();
@@ -863,8 +859,6 @@ fn require_artifact_admin(
 pub struct Usage {
     pub object_bytes: u64,
     pub log_bytes: u64,
-    /// The runner-mode caches the tenant's workers reported; counted by the quota, never stored here.
-    pub actions_cache_bytes: u64,
 }
 
 impl Usage {
@@ -872,24 +866,15 @@ impl Usage {
     pub fn total(&self) -> u64 {
         self.object_bytes.saturating_add(self.log_bytes)
     }
-
-    /// What the tenant's quota counts, the figure [`standing`] reports: the stored bytes plus the reported
-    /// runner-mode caches, so an upload is refused at the same line the storage page draws.
-    pub fn counted(&self) -> u64 {
-        self.total().saturating_add(self.actions_cache_bytes)
-    }
 }
 
 pub fn tenant_usage(conn: &Connection, tenant: TenantId) -> Result<Usage> {
     Ok(conn
-        .prepare_cached(
-            "SELECT bytes, log_bytes, actions_cache_bytes FROM tenant_usage WHERE tenant_id = ?1",
-        )?
+        .prepare_cached("SELECT bytes, log_bytes FROM tenant_usage WHERE tenant_id = ?1")?
         .query_row([tenant.as_bytes().as_slice()], |r| {
             Ok(Usage {
                 object_bytes: r.get::<_, i64>(0)?.max(0) as u64,
                 log_bytes: r.get::<_, i64>(1)?.max(0) as u64,
-                actions_cache_bytes: r.get::<_, i64>(2)?.max(0) as u64,
             })
         })
         .optional()?
@@ -1015,9 +1000,8 @@ pub fn check_tenant(
 }
 
 /// A tenant's counted bytes against its own thresholds, in one keyed read: what a refusal names and what the
-/// storage page and the metric report. The bytes counted are the quota's (`artifacts + uploads + logs` plus the
-/// runner-mode caches a worker reported against the tenant's repositories), the same numbers `check_tenant`
-/// enforces, so a report and a refusal can never disagree about where the line is.
+/// storage page and the metric report. The bytes counted are the quota's (`artifacts + uploads + logs`), the same
+/// numbers `check_tenant` enforces, so a report and a refusal can never disagree about where the line is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Standing {
     pub used: u64,
@@ -1029,8 +1013,7 @@ pub struct Standing {
     pub state: State,
 }
 
-const STANDING: &str = "SELECT COALESCE(u.bytes, 0) + COALESCE(u.log_bytes, 0)
-            + COALESCE(u.actions_cache_bytes, 0),
+const STANDING: &str = "SELECT COALESCE(u.bytes, 0) + COALESCE(u.log_bytes, 0),
         p.quota_bytes, p.soft_percent, p.hard_percent, t.kind = 1
     FROM (SELECT ?1 AS id) one
     LEFT JOIN tenants t ON t.id = one.id
@@ -1066,8 +1049,7 @@ pub fn standing(conn: &Connection, d: &Deployment, tenant: TenantId) -> Result<S
     })
 }
 
-const STATES: &str = "SELECT COALESCE(u.bytes, 0) + COALESCE(u.log_bytes, 0)
-            + COALESCE(u.actions_cache_bytes, 0),
+const STATES: &str = "SELECT COALESCE(u.bytes, 0) + COALESCE(u.log_bytes, 0),
         p.quota_bytes, p.soft_percent, p.hard_percent, t.kind = 1
     FROM tenants t
     LEFT JOIN tenant_usage u ON u.tenant_id = t.id
@@ -1361,6 +1343,26 @@ pub fn log_gone(conn: &Connection, attempt: AttemptId) -> Result<bool> {
         .query_row([attempt.as_bytes().as_slice()], |r| r.get(0))
         .optional()?;
     Ok(expired.unwrap_or(true))
+}
+
+/// Whether more of an attempt's log can still come.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LogStanding {
+    /// When the attempt ended, on the steady clock. Its worker may still be sending what it holds.
+    pub released: Option<UnixMillis>,
+    pub expired: Option<UnixMillis>,
+}
+
+pub fn log_standing(conn: &Connection, attempt: AttemptId) -> Result<LogStanding> {
+    conn.prepare_cached("SELECT released_ms, log_expired_ms FROM attempts WHERE id = ?1")?
+        .query_row([attempt.as_bytes().as_slice()], |r| {
+            Ok(LogStanding {
+                released: r.get::<_, Option<i64>>(0)?.map(UnixMillis),
+                expired: r.get::<_, Option<i64>>(1)?.map(UnixMillis),
+            })
+        })
+        .optional()?
+        .ok_or(Error::NotFound)
 }
 
 pub fn log_expired(conn: &Connection, attempt: AttemptId) -> Result<Option<UnixMillis>> {

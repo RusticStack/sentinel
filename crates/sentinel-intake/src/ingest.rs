@@ -1,4 +1,5 @@
 use sentinel_core::{DeliveryId, Labelled, RepoId, RunnerClass, UnixMillis};
+use sentinel_github::webhook::About;
 use sentinel_protocol::intake::{RefUpdate, valid_delivery_id, valid_ref, valid_sha};
 use sentinel_store::{Store, intake, runner};
 
@@ -78,6 +79,7 @@ pub fn generic(
             old_sha: &update.old_sha,
             new_sha: &update.new_sha,
         },
+        About::default(),
         None,
         None,
         now,
@@ -150,6 +152,7 @@ pub fn github(
             old_sha: &push.before,
             new_sha: &push.after,
         },
+        push.about,
         None,
         None,
         now,
@@ -203,6 +206,13 @@ fn control(
             installation,
             repository,
         } => E::Repository {
+            installation,
+            repository,
+        },
+        C::Publicized {
+            installation,
+            repository,
+        } => E::Publicized {
             installation,
             repository,
         },
@@ -273,6 +283,7 @@ fn pull_request(
             old_sha: &pr.base_sha,
             new_sha: pr.merge_sha.as_deref().unwrap_or(&pr.head_sha),
         },
+        pr.about,
         Some(terms),
         None,
         now,
@@ -342,6 +353,7 @@ fn merge_group(
             old_sha: &group.base_sha,
             new_sha: &group.head_sha,
         },
+        group.about,
         None,
         Some(terms),
         now,
@@ -394,7 +406,7 @@ fn accept_runner(
     let action = job.action.clone();
     let runner_name = job.runner.clone();
     let conclusion = job.conclusion.clone();
-    let fork_pr = job.fork_pr;
+    let private = job.private;
     let (job_id, run_id) = (job.job, job.run);
     let accepted = store.writer().write(move |tx| {
         runner::accept(
@@ -410,7 +422,7 @@ fn accept_runner(
                 labels: &labels,
                 runner: runner_name.as_deref(),
                 conclusion: conclusion.as_deref(),
-                fork_pr,
+                private,
             },
             now,
         )
@@ -425,6 +437,7 @@ fn accept(
     store: &Store,
     repo: RepoId,
     delivery: intake::NewDelivery<'_>,
+    about: About,
     pr: Option<intake::PrTerms<'_>>,
     merge: Option<intake::MergeTerms<'_>>,
     now: UnixMillis,
@@ -488,14 +501,18 @@ fn accept(
             old_sha: &delivery.old_sha,
             new_sha: &delivery.new_sha,
         };
-        intake::accept_with_terms(
+        let accepted = intake::accept_with_terms(
             tx,
             repo,
             &delivery,
             terms.as_ref(),
             merge_terms.as_ref(),
             now,
-        )
+        )?;
+        if let intake::Accepted::Fresh(id) = accepted {
+            intake::describe(tx, id, about.subject.as_deref(), about.author.as_deref())?;
+        }
+        Ok(accepted)
     })?;
     Ok(Ingested {
         id: accepted.id(),

@@ -326,7 +326,6 @@ fn metadata_documents_name_this_deployment_exactly() {
         advertised.len(),
         sentinel_core::auth::Scopes::ALL.names().count()
     );
-    assert!(advertised.iter().any(|scope| scope == "ai:context"));
     assert_eq!(
         meta.body["authorization_response_iss_parameter_supported"],
         true

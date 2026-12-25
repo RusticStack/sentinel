@@ -84,7 +84,6 @@ STAMPED_WRITERS = {
     "p14-pilot.sh": '"build"',
     "q13-fleet.py": "benchstamp.stamp(",
     "r06-idle.sh": "stamp.sh",
-    "s3-hash.sh": "micro-run.sh",
     "fleet-ordering-comparison.py": "benchstamp.stamp",
 }
 

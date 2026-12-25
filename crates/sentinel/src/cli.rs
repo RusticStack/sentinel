@@ -463,24 +463,8 @@ pub enum RunnerModeCommand {
         #[arg(long)]
         tenant: String,
     },
-    /// Turn runner mode on or off; enabling needs the App's installations to grant it
+    /// Turn runner mode on or off; enabling asks GitHub which repositories are private
     Set {
-        #[command(flatten)]
-        data: DataDir,
-        /// The tenant's slug or `tnt_` identifier
-        #[arg(long)]
-        tenant: String,
-        /// true or false
-        #[arg(
-            long,
-            action = clap::ArgAction::Set,
-            value_name = "true|false",
-            value_parser = clap::value_parser!(bool)
-        )]
-        enabled: bool,
-    },
-    /// Serve jobs of fork pull requests, or stop serving them; it needs runner mode on
-    ForkPrs {
         #[command(flatten)]
         data: DataDir,
         /// The tenant's slug or `tnt_` identifier
@@ -898,21 +882,6 @@ pub enum PoolCommand {
         data: DataDir,
         #[arg(long, value_name = "SLUG")]
         tenant: String,
-    },
-    /// Mark a pool as the hostile-fork pool (fork pull-request jobs only), or take the mark back
-    Fork {
-        #[command(flatten)]
-        data: DataDir,
-        #[arg(long)]
-        pool: String,
-        /// true or false
-        #[arg(
-            long,
-            action = clap::ArgAction::Set,
-            value_name = "true|false",
-            value_parser = clap::value_parser!(bool)
-        )]
-        enabled: bool,
     },
 }
 

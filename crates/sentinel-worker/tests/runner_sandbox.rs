@@ -1,31 +1,31 @@
 #![cfg(target_os = "linux")]
 
-//! AR03: the runner sandbox's lifecycle on a container runtime — one container per lease, the
-//! runner's only interface to its configuration is its standard input, and nothing of that
-//! configuration reaches a host path the worker manages.
+//! The runner sandbox on a container runtime: one container per lease, the runner's only interface to its
+//! configuration is its standard input, nothing of that configuration reaches a host path the worker manages, and
+//! what a granted sandbox can reach.
 //!
-//! Ignored by default: a run needs `SENTINEL_PODMAN_TESTS=1` (as the other sandbox suites do) and
-//! `SENTINEL_RUNNER_IMAGE` naming a digest-pinned runner image the runtime already holds, because
-//! [`Plan`] pulls never: what a worker runs is the digest its operator recorded.
+//! Ignored by default: a run needs `SENTINEL_PODMAN_TESTS=1` (as the other sandbox suites do), the guest's test
+//! `SENTINEL_MICROVM_TESTS=1` and that suite's settings, and the tests of the real listener `SENTINEL_RUNNER_IMAGE` naming a digest-pinned runner image the runtime already holds, because
+//! [`Plan`] pulls never. The others build an image whose runner is a script of the test.
 
 use std::{
     fs,
     path::{Path, PathBuf},
     process::Command,
-    sync::atomic::AtomicBool,
+    sync::{Arc, atomic::AtomicBool},
     time::{Duration, Instant},
 };
 
 use sentinel_core::{RunnerLeaseId, WorkerId};
 use sentinel_worker::{
-    microvm::net,
+    microvm::{self, net},
     podman::{self, Limits, Network},
-    runner::{Grant, Image, MAX_CONFIG_BYTES, Plan},
+    runner::{Image, MAX_CONFIG_BYTES, Plan, Policy, START, Sandbox, guest},
 };
 
 /// The canary this suite looks for in every sink. It is the marker a real answer would carry: a fake
 /// configuration is still a credential-shaped value, so how far it travels is the question.
-const MARKER: &str = "SENTINEL-AR03-CANARY-marker-9137";
+const MARKER: &str = "SENTINEL-RUNNER-CANARY-marker-9137";
 
 fn require_podman() {
     assert!(
@@ -56,6 +56,12 @@ fn image() -> Image {
 }
 
 fn plan(root: &Path, image: &Image) -> Plan {
+    planned(root, image, Network::None, &net::Guard::default())
+}
+
+const DISK_BYTES: u64 = 64 << 20;
+
+fn planned(root: &Path, image: &Image, network: Network, guard: &net::Guard) -> Plan {
     Plan::new(
         root,
         WorkerId::new(),
@@ -67,14 +73,11 @@ fn plan(root: &Path, image: &Image) -> Plan {
             pids: 256,
             // No `--ulimit fsize`: the listener's own .NET runtime sizes a file on startup and dies of
             // SIGXFSZ under any file-size cap a disk budget would state.
-            disk_bytes: 0,
+            disk_bytes: DISK_BYTES,
             lifetime_secs: 120,
         },
-        &Grant {
-            network: Network::None,
-            guard: &net::Guard::default(),
-            actions: None,
-        },
+        network,
+        guard,
     )
     .expect("a runner sandbox is planned from a lease")
 }
@@ -83,7 +86,7 @@ fn plan(root: &Path, image: &Image) -> Plan {
 /// of retrying a server that does not exist: one encoded file the JIT reader materializes into the
 /// runner's installation directory, carrying the marker, and no settings at all.
 fn configuration() -> Vec<u8> {
-    let body = format!("{{\"sentinel-ar03\":\"{}\"}}", base64(MARKER.as_bytes()));
+    let body = format!("{{\"sentinel-runner\":\"{}\"}}", base64(MARKER.as_bytes()));
     base64(body.as_bytes()).into_bytes()
 }
 
@@ -174,6 +177,12 @@ fn a_runner_sandbox_runs_once_and_leaves_nothing_behind() {
     require_podman();
     let image = image();
     let temp = tempfile::tempdir().unwrap();
+    // As the worker does before it takes an offer: the first container of the image waits for a copy of it.
+    let policy = Policy {
+        image: Some(image.clone()),
+        ..Policy::default()
+    };
+    policy.prepare(temp.path(), WorkerId::new()).unwrap();
     let plan = plan(temp.path(), &image);
     let _lease = Lease(plan.name().to_owned(), plan.dir().to_path_buf());
     let config = configuration();
@@ -244,4 +253,236 @@ fn a_configuration_over_the_workers_bound_is_refused_before_anything_exists() {
             "a refused {bytes}-byte configuration made a directory"
         );
     }
+}
+
+const BASE: &str = "docker.io/library/busybox@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662";
+
+/// An image that keeps the contract of the runner image, or as `root` of the guest image, with `script` for its runner.
+struct Scripted {
+    tag: String,
+    image: Image,
+}
+
+impl Scripted {
+    fn build(user: &str, script: &str) -> Scripted {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("sentinel-runner"),
+            format!("#!/bin/sh\ncat >/dev/null\ncd /home/runner/_work\n{script}\n"),
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("Containerfile"),
+            format!(
+                "FROM {BASE}\nRUN adduser -D -u 1001 runner && mkdir /home/runner/_work /home/runner/_diag \
+                 && chown -R runner /home/runner\nCOPY --chmod=0755 sentinel-runner {START}\n\
+                 COPY --chmod=0755 sentinel-runner {}\nUSER {user}\n",
+                guest::START
+            ),
+        )
+        .unwrap();
+        let tag = format!("localhost/sentinel-test-runner:{}", RunnerLeaseId::new());
+        let podman = |args: &[&str]| {
+            let out = Command::new("podman").args(args).output().unwrap();
+            assert!(
+                out.status.success(),
+                "podman {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        podman(&["build", "-q", "-t", &tag, dir.path().to_str().unwrap()]);
+        let digest = podman(&["image", "inspect", "--format", "{{.Digest}}", &tag]);
+        let name = tag.rsplit_once(':').unwrap().0;
+        let image = Image::parse(&format!("{name}@{digest}")).unwrap();
+        Scripted { tag, image }
+    }
+}
+
+impl Drop for Scripted {
+    fn drop(&mut self) {
+        let _ = Command::new("podman")
+            .args(["rmi", "-f", &self.tag])
+            .output();
+    }
+}
+
+/// Runs the plan and returns what its runner wrote to `result`, by the first word of each line.
+fn results(plan: &Plan) -> std::collections::HashMap<String, String> {
+    let _lease = Lease(plan.name().to_owned(), plan.dir().to_path_buf());
+    let exit = plan
+        .start(b"configuration", &AtomicBool::new(false))
+        .expect("the sandbox starts and its runner ends");
+    assert_eq!(exit.code, Some(0), "{exit:?}");
+    let text = fs::read_to_string(plan.dir().join("work").join("result")).unwrap();
+    plan.destroy().unwrap();
+    text.lines()
+        .filter_map(|line| line.split_once(' '))
+        .map(|(what, how)| (what.to_owned(), how.to_owned()))
+        .collect()
+}
+
+/// The rules as a sandbox gets them, for a host with IPv4 and IPv6 endpoints, are ones nft takes.
+#[test]
+#[ignore = "needs rootless Podman and nft: SENTINEL_PODMAN_TESTS=1"]
+fn the_generated_rules_are_accepted_by_nft() {
+    require_podman();
+    let temp = tempfile::tempdir().unwrap();
+    let image = Image::parse(&format!("example.test/runner@sha256:{}", "0".repeat(64))).unwrap();
+    for link in [
+        Vec::new(),
+        vec![
+            "198.51.100.9:7443".parse().unwrap(),
+            "[2001:db8::1]:7443".parse().unwrap(),
+        ],
+    ] {
+        let plan = planned(temp.path(), &image, Network::Egress, &net::Guard { link });
+        plan.stage().unwrap();
+        let rules = plan.dir().join("egress.nft");
+        let out = Command::new("podman")
+            .args(["unshare", "unshare", "--net", "nft", "-c", "-f"])
+            .arg(&rules)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "nft refused the rules: {}\n{}",
+            String::from_utf8_lossy(&out.stderr),
+            fs::read_to_string(&rules).unwrap()
+        );
+    }
+}
+
+/// A granted sandbox resolves names and reaches the outside, and reaches neither the host, the controller link nor a
+/// metadata address, over IPv4 or IPv6.
+#[test]
+#[ignore = "needs rootless Podman, nft and an outbound network: SENTINEL_PODMAN_TESTS=1"]
+fn a_granted_sandbox_reaches_github_and_nothing_of_the_host() {
+    require_podman();
+    // A service on every address of the host, as a neighbour of the worker would have.
+    let service = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
+    let port = service.local_addr().unwrap().port();
+    let hosts: Vec<String> = net::host_addresses()
+        .unwrap()
+        .into_iter()
+        .filter(|address| !address.is_loopback())
+        .map(|address| address.to_string())
+        .collect();
+    assert!(!hosts.is_empty(), "the host has an address to protect");
+    let mut script = String::from(
+        "probe() { if nc -w 4 \"$2\" \"$3\" </dev/null 2>/dev/null; then echo \"$1 open\"; else echo \"$1 closed\"; fi >>result; }\n\
+         nslookup github.com >/dev/null 2>&1 && echo 'dns works' >>result\n\
+         probe github github.com 443\n\
+         probe loopback 127.0.0.1 PORT\n\
+         probe metadata 169.254.169.254 80\n\
+         probe link 1.1.1.1 443\n\
+         probe allowed 1.1.1.1 53\n\
+         ip -6 route show default 2>/dev/null | grep -q . && echo 'ipv6 routed' >>result\n",
+    )
+    .replace("PORT", &port.to_string());
+    for (i, host) in hosts.iter().enumerate() {
+        script.push_str(&format!("probe host{i} {host} {port}\n"));
+    }
+    script.push_str("exit 0\n");
+    let image = Scripted::build("runner", &script);
+    let temp = tempfile::tempdir().unwrap();
+    // A public address stands in for the controller's link: refused by address and port, and only that port.
+    let guard = net::Guard {
+        link: vec!["1.1.1.1:443".parse().unwrap()],
+    };
+    let found = results(&planned(temp.path(), &image.image, Network::Egress, &guard));
+    let is = |what: &str| found.get(what).map(String::as_str);
+    assert_eq!(is("dns"), Some("works"), "{found:?}");
+    assert_eq!(is("github"), Some("open"), "{found:?}");
+    assert_eq!(is("allowed"), Some("open"), "{found:?}");
+    for what in ["loopback", "metadata", "link"] {
+        assert_eq!(is(what), Some("closed"), "{what}: {found:?}");
+    }
+    for i in 0..hosts.len() {
+        assert_eq!(is(&format!("host{i}")), Some("closed"), "{found:?}");
+    }
+    assert_eq!(is("ipv6"), None, "{found:?}");
+}
+
+/// The runner's writable layer counts, not only its work directory.
+#[test]
+#[ignore = "needs rootless Podman: SENTINEL_PODMAN_TESTS=1"]
+fn a_runner_that_fills_its_disk_is_stopped() {
+    require_podman();
+    let image = Scripted::build(
+        "runner",
+        "dd if=/dev/zero of=/home/runner/fill bs=1M count=80 2>/dev/null; sleep 100",
+    );
+    let temp = tempfile::tempdir().unwrap();
+    let plan = plan(temp.path(), &image.image);
+    let _lease = Lease(plan.name().to_owned(), plan.dir().to_path_buf());
+    let started = Instant::now();
+    let error = plan
+        .start(b"configuration", &AtomicBool::new(false))
+        .unwrap_err();
+    assert!(error.to_string().contains("bytes of disk"), "{error}");
+    assert!(started.elapsed() < Duration::from_secs(60));
+    assert!(!present(plan.name()));
+    plan.destroy().unwrap();
+}
+
+/// The same lease in a Firecracker guest: the configuration is in its memory, the policy is the container's, and
+/// nothing is left on the host.
+#[test]
+#[ignore = "needs a KVM host and an outbound network: SENTINEL_MICROVM_TESTS=1"]
+fn a_guest_runs_its_runner_once_and_leaves_nothing_behind() {
+    assert!(
+        std::env::var_os("SENTINEL_MICROVM_TESTS").is_some(),
+        "set SENTINEL_MICROVM_TESTS=1 on a host with /dev/kvm"
+    );
+    let path = |name: &str| PathBuf::from(std::env::var_os(name).expect(name));
+    let setup = microvm::Setup {
+        firecracker: path("SENTINEL_FIRECRACKER"),
+        kernel: path("SENTINEL_GUEST_KERNEL"),
+        agent: path("SENTINEL_GUEST_AGENT"),
+        snapshots: true,
+        guard: net::Guard::default(),
+    };
+    let service = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
+    let port = service.local_addr().unwrap().port();
+    let mut script = String::from(
+        "[ \"$(cat \"$SENTINEL_RUNNER_CONFIG\")\" = configuration ] || exit 11\n\
+         nc -w 4 github.com 443 </dev/null || exit 12\n",
+    );
+    for address in net::host_addresses().unwrap() {
+        if !address.is_loopback() {
+            script.push_str(&format!("nc -w 4 {address} {port} </dev/null && exit 13\n"));
+        }
+    }
+    script.push_str("exit 7\n");
+    let image = Scripted::build("root", &script);
+    let temp = tempfile::tempdir().unwrap();
+    let policy = Policy {
+        image: Some(image.image.clone()),
+        sandbox: Sandbox::Microvm,
+        ..Policy::default()
+    };
+    policy.prepare(temp.path(), WorkerId::new()).unwrap();
+    assert_eq!(microvm::guest_images(temp.path()).len(), 1);
+    let plan = guest::Plan::new(
+        temp.path(),
+        Arc::new(setup),
+        WorkerId::new(),
+        RunnerLeaseId::new(),
+        &image.image,
+        Limits {
+            cpu_millis: 1_000,
+            memory_bytes: 1 << 30,
+            pids: 256,
+            disk_bytes: 1 << 30,
+            lifetime_secs: 120,
+        },
+        Network::Egress,
+    )
+    .unwrap();
+    let exit = plan.start(b"configuration", &AtomicBool::new(false), &|_| ());
+    let dir = plan.dir().to_path_buf();
+    plan.destroy().unwrap();
+    assert_eq!(exit.unwrap().code, Some(7));
+    assert!(!dir.exists());
 }

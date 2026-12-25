@@ -719,18 +719,16 @@ fn expired_uploads_are_swept_and_cannot_be_resumed() {
 }
 
 #[test]
-fn bulk_pins_block_eviction_until_dropped() {
+fn bulk_pins_block_reclamation_until_dropped() {
     let mut fx = fixture();
     let digest = fx.put(fx.tenant, b"bulk pinned");
+    let later = UnixMillis(UnixMillis::now().0 + objects::UNREFERENCED_GRACE_MS + 1);
     let pins = fx.objects.pin_objects(vec![(fx.tenant, digest)]);
-    assert!(fx.objects.reader_active(fx.tenant, digest));
-    assert!(
-        fx.objects.evict_files(&[(fx.tenant, digest)]).is_empty(),
-        "a pinned object is not evicted"
-    );
+    let tx = fx.conn.transaction().unwrap();
+    let kept = fx.objects.reclaim(&tx, later, 256).unwrap();
+    assert_eq!(kept.objects, 0, "a pinned object is not reclaimed");
     drop(pins);
-    assert!(!fx.objects.reader_active(fx.tenant, digest));
-    assert_eq!(fx.objects.evict_files(&[(fx.tenant, digest)]).len(), 1);
+    assert_eq!(fx.objects.reclaim(&tx, later, 256).unwrap().objects, 1);
 }
 
 #[test]
@@ -1204,7 +1202,7 @@ fn a_read_of_a_reaped_object_is_not_found_and_a_manifest_entry_of_it_is_corrupt(
     // A manifest that outlived the object still names its digest and length, so the entry path asks the
     // filesystem directly: bytes that are gone are a corrupt object, never an empty one.
     assert!(matches!(
-        fx.objects.open_entry(fx.tenant, digest, 12),
+        fx.objects.open_entry(fx.tenant, digest),
         Err(Error::Corrupt("object missing"))
     ));
     assert!(!fx.objects.reader_active(fx.tenant, digest));

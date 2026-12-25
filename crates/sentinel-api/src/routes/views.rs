@@ -1,5 +1,5 @@
 use sentinel_core::{
-    AttemptId, RunId, UnixMillis,
+    AttemptId, UnixMillis,
     auth::{Permissions, Scopes},
 };
 use sentinel_protocol::{
@@ -9,8 +9,8 @@ use sentinel_protocol::{
     summary::{AttemptSummary, StepOutcome},
 };
 use sentinel_store::{
-    auth as authz, auth::Authority, dispatch, lookup, oauth::code::consent_choices, status,
-    status::RunFilter, tenancy, views, workers,
+    auth as authz, auth::Authority, dispatch, feed, lookup, oauth::code::consent_choices, tenancy,
+    views, workers,
 };
 use serde_json::{Value, json};
 
@@ -62,6 +62,106 @@ pub(super) fn my_tenants(state: &State, request: &crate::http::Request) -> Route
     }))
 }
 
+fn number(text: &str, what: &str) -> Result<u64, sentinel_protocol::error::ApiError> {
+    text.parse()
+        .ok()
+        .filter(|n| *n > 0)
+        .ok_or_else(|| err(ErrorCode::InvalidRequest, format!("malformed {what}")))
+}
+
+/// A bare name means the branch: intake records full refs.
+fn full_ref(name: String) -> String {
+    if name.starts_with("refs/") {
+        name
+    } else {
+        format!("refs/heads/{name}")
+    }
+}
+
+/// The page `after` and `limit` ask for.
+fn paging(query: &str) -> Result<(Option<feed::After>, u16), sentinel_protocol::error::ApiError> {
+    let limit = page_size(query_param(query, "limit").and_then(|v| v.parse().ok()))
+        .min(MAX_PAGE_ITEMS) as u16;
+    let after = query_param(query, "after")
+        .map(|v| {
+            v.parse()
+                .map_err(|_| err(ErrorCode::InvalidCursor, "invalid cursor"))
+        })
+        .transpose()?;
+    if query_param(query, "before").is_some() {
+        // Ignored, it would answer the first page again and again.
+        return Err(err(
+            ErrorCode::InvalidRequest,
+            "page with after, not before",
+        ));
+    }
+    Ok((after, limit))
+}
+
+fn page_json(page: &feed::Page) -> Value {
+    json!({
+        "runs": page.runs.iter().map(|r| json!({
+            "id": r.id.to_string(),
+            "repository": { "tenant": r.tenant, "name": r.repository },
+            "sha": r.sha,
+            "ref": r.ref_name,
+            "pr": r.pr_number,
+            "subject": r.subject,
+            "author": r.author,
+            "created_ms": r.created.0,
+            "state": super::run_state(r.state),
+            "trigger": r.trigger,
+        })).collect::<Vec<_>>(),
+        "next": page.next.map(|next| next.to_string()),
+    })
+}
+
+/// The newest runs of every repository the caller may read.
+pub(super) fn feed(state: &State, request: &crate::http::Request, query: &str) -> Route {
+    let who = identify(state, request, false)?;
+    auth::require_scope(&who, Scopes::RUNS_READ)?;
+    let (after, limit) = paging(query)?;
+    let run_state = decoded(query, "state")?
+        .map(|name| {
+            super::parse_run_state(&name)
+                .ok_or_else(|| err(ErrorCode::InvalidRequest, "no such run state"))
+        })
+        .transpose()?;
+    let repository = decoded(query, "repository")?
+        .map(|text| match text.split_once('/') {
+            Some((tenant, name)) if !tenant.is_empty() && !name.is_empty() => {
+                Ok((tenant.to_owned(), name.to_owned()))
+            }
+            _ => Err(err(
+                ErrorCode::InvalidRequest,
+                "repository is organization/name",
+            )),
+        })
+        .transpose()?;
+    let branch = decoded(query, "branch")?.map(full_ref);
+    let page = state
+        .store
+        .read(|c| {
+            let repo = match &repository {
+                None => None,
+                Some((slug, name)) => {
+                    let tenant = authz::member_tenant_by_slug(c, who.principal, slug)?;
+                    let repo = lookup::repo_by_name(c, tenant, name)?;
+                    authz::require_repo(c, who.principal, repo, Permissions::READ)?;
+                    Some(repo)
+                }
+            };
+            let filter = feed::Filter {
+                repo,
+                state: run_state,
+                by: branch.as_deref().map(feed::By::Ref),
+            };
+            feed::page(c, who.principal, &filter, after, limit)
+        })
+        .map_err(store_error)?;
+    ok(page_json(&page))
+}
+
 pub(super) fn runs(
     state: &State,
     request: &crate::http::Request,
@@ -71,33 +171,16 @@ pub(super) fn runs(
 ) -> Route {
     let who = identify(state, request, false)?;
     auth::require_scope(&who, Scopes::RUNS_READ)?;
-    let limit = page_size(query_param(query, "limit").and_then(|v| v.parse().ok()))
-        .min(MAX_PAGE_ITEMS) as u16;
-    let before: Option<RunId> = query_param(query, "before")
-        .map(|v| id(v, "run"))
-        .transpose()?;
-    let ref_name = decoded(query, "ref")?;
+    let (after, limit) = paging(query)?;
+    let ref_name = decoded(query, "ref")?.map(full_ref);
     let pr = decoded(query, "pr")?
-        .map(|v| {
-            v.parse::<u64>()
-                .ok()
-                .filter(|n| *n > 0)
-                .ok_or_else(|| err(ErrorCode::InvalidRequest, "malformed pr"))
-        })
+        .map(|v| number(&v, "pr"))
         .transpose()?;
     let sha = decoded(query, "sha")?.map(|v| v.to_ascii_lowercase());
-    // A bare branch name means the branch: intake records full refs.
-    let ref_name = ref_name.map(|r| {
-        if r.starts_with("refs/") {
-            r
-        } else {
-            format!("refs/heads/{r}")
-        }
-    });
-    let filter = match (&ref_name, pr, &sha) {
+    let by = match (&ref_name, pr, &sha) {
         (None, None, None) => None,
-        (Some(r), None, None) => Some(RunFilter::Ref(r)),
-        (None, Some(n), None) => Some(RunFilter::Pr(n)),
+        (Some(r), None, None) => Some(feed::By::Ref(r)),
+        (None, Some(n), None) => Some(feed::By::Pr(n)),
         (None, None, Some(s)) => {
             if !(7..=64).contains(&s.len()) || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
                 return Err(err(
@@ -105,7 +188,7 @@ pub(super) fn runs(
                     "sha must be 7 to 64 hex digits",
                 ));
             }
-            Some(RunFilter::Sha(s))
+            Some(feed::By::Sha(s))
         }
         _ => {
             return Err(err(
@@ -114,31 +197,21 @@ pub(super) fn runs(
             ));
         }
     };
-    let (slug, name) = (slug.to_owned(), name.to_owned());
     let page = state
         .store
         .read(|c| {
-            let tenant = lookup::tenant_by_slug(c, &slug)?;
-            let repo = lookup::repo_by_name(c, tenant, &name)?;
+            let tenant = lookup::tenant_by_slug(c, slug)?;
+            let repo = lookup::repo_by_name(c, tenant, name)?;
             authz::require_repo(c, who.principal, repo, Permissions::READ)?;
-            match filter {
-                None => status::runs_page(c, tenant, repo, before, limit),
-                Some(filter) => status::filtered_runs(c, tenant, repo, filter, before, limit),
-            }
+            let filter = feed::Filter {
+                repo: Some(repo),
+                state: None,
+                by,
+            };
+            feed::page(c, who.principal, &filter, after, limit)
         })
         .map_err(store_error)?;
-    ok(json!({
-        "runs": page.runs.iter().map(|r| json!({
-            "id": r.id.to_string(),
-            "sha": r.sha,
-            "created_ms": r.created.0,
-            "state": super::run_state(r.state),
-            "trigger": r.trigger,
-            "ref": r.ref_name,
-            "pr": r.pr_number,
-        })).collect::<Vec<_>>(),
-        "next": page.next.map(|r| r.to_string()),
-    }))
+    ok(page_json(&page))
 }
 
 pub(super) fn step_outcome_name(outcome: StepOutcome) -> &'static str {

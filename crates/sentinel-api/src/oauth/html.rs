@@ -64,7 +64,8 @@ pub(crate) fn page(status: u16, title: &str, body: &str) -> Reply {
 pub(crate) fn error_page(status: u16, message: &str) -> Reply {
     let mut body = String::from("<p>");
     escape_into(&mut body, message);
-    body.push_str("</p>");
+    // The interface's start page: it signs the person in where that is what went wrong.
+    body.push_str("</p>\n<p><a href=\"/\">Go to Sentinel</a></p>");
     page(status, "Sentinel", &body)
 }
 

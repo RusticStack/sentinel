@@ -614,7 +614,7 @@ pub fn run(
                         secret_directory,
                         outputs: _,
                         checkout,
-                    } = executed;
+                    } = *executed;
                     sources = checkout;
                     (verdict, workspace, Some(sandbox), secret_directory, false)
                 }
@@ -657,7 +657,10 @@ pub fn run(
                 Some(sandbox) => match sandbox.sync_out(workspace.path(), &paths, &views) {
                     Ok(()) => true,
                     Err(e) => {
-                        summary.detail = format!("copying results out of the microVM: {e}");
+                        add_note(
+                            &mut summary.detail,
+                            &format!("copying results out of the microVM: {e}"),
+                        );
                         false
                     }
                 },
@@ -745,14 +748,19 @@ pub fn run(
     (verdict, summary)
 }
 
-fn failure_detail(why: &str, fallback: &str) -> String {
-    if fallback.is_empty() {
+/// Adds to what the summary says beside the verdict; an earlier note stays.
+fn add_note(detail: &mut String, note: &str) {
+    if !detail.is_empty() {
+        detail.push_str("; ");
+    }
+    detail.push_str(note);
+}
+
+fn failure_detail(why: &str, notes: &str) -> String {
+    if notes.is_empty() {
         why.chars().take(500).collect()
     } else {
-        format!("{why} (checkout fell back: {fallback})")
-            .chars()
-            .take(500)
-            .collect()
+        format!("{why} ({notes})").chars().take(500).collect()
     }
 }
 
@@ -922,7 +930,6 @@ fn prepare(
         let pulled = job.images.pull_for_tenant(
             &image,
             tenant,
-            job.context.trust,
             credential,
             &authfile,
             &job.store,
@@ -1073,13 +1080,13 @@ fn prepare(
         Ok(Some((sandbox, outputs)))
     })();
     match outcome {
-        Ok(Some((sandbox, outputs))) => Ok(Prepared::Executed(PreparedExecution {
+        Ok(Some((sandbox, outputs))) => Ok(Prepared::Executed(Box::new(PreparedExecution {
             workspace,
             sandbox,
             secret_directory,
             outputs,
             checkout,
-        })),
+        }))),
         Ok(None) => match served {
             Some(record) => Ok(Prepared::Served { workspace, record }),
             None => {
@@ -1109,7 +1116,7 @@ fn join_checkout(co: &mut Option<CheckoutThread>, summary: &mut AttemptSummary) 
     summary.checkout_materialize_ns = Some(outcome.checkout.materialize_ns);
     summary.checkout_route = Some(outcome.route);
     if let Some(why) = outcome.fallback_reason {
-        summary.detail = why;
+        summary.detail = format!("checkout fell back: {why}");
     }
     Ok(())
 }
@@ -1514,6 +1521,13 @@ fn execute(
             }
         };
         record.duration_ns = ns(started);
+        // Read whatever the step's end was: a kill it survived, or that a timeout followed, is reported too, and is
+        // never counted against a later step. A canceled attempt's sandbox may be gone.
+        let oom = !cancel.load(Ordering::Acquire) && {
+            let before = oom_seen;
+            oom_seen = container.oom_kills().unwrap_or(before);
+            oom_seen > before
+        };
         let (mut outcome, mut why) = if cancel.load(Ordering::Acquire) {
             (
                 StepOutcome::Signaled {
@@ -1545,9 +1559,6 @@ fn execute(
                 )),
             )
         } else if exit.signal.is_some() || exit.code != Some(0) {
-            let oom_now = container.oom_kills().unwrap_or(oom_seen);
-            let oom = oom_now > oom_seen;
-            oom_seen = oom_now;
             if oom {
                 (
                     StepOutcome::OutOfMemory,
@@ -1577,6 +1588,19 @@ fn execute(
         } else {
             (StepOutcome::Passed, None)
         };
+        if oom && outcome != StepOutcome::OutOfMemory {
+            match &mut why {
+                Some((_, why)) => {
+                    why.push_str("; before that the kernel killed a process of it for memory")
+                }
+                None => add_note(
+                    &mut summary.detail,
+                    &format!(
+                        "the kernel killed a process of step {index} for memory, and the step went on"
+                    ),
+                ),
+            }
+        }
         // What the step declared and wrote is read as soon as it ends, so the steps after it see it. A value is
         // plain text and public within the tenant, so one that repeats a delivered secret fails the step instead.
         if outcome == StepOutcome::Passed
@@ -1633,7 +1657,10 @@ fn execute(
                 &refresh,
             );
             if let Err(e) = published {
-                summary.detail = format!("copying step {index}'s results out of the microVM: {e}");
+                add_note(
+                    &mut summary.detail,
+                    &format!("copying step {index}'s results out of the microVM: {e}"),
+                );
             }
         }
     }
@@ -2008,7 +2035,7 @@ struct PreparedExecution {
 
 /// What preparation produced: a sandbox to run in, or a result already served into the workspace.
 enum Prepared {
-    Executed(PreparedExecution),
+    Executed(Box<PreparedExecution>),
     Served {
         workspace: Workspace,
         record: sentinel_protocol::summary::ReuseRecord,
@@ -2294,7 +2321,10 @@ mod tests {
             failure_detail("step 0 exited with 1", ""),
             "step 0 exited with 1"
         );
-        let detail = failure_detail("step 0 exited with 1", "git mirror: lock wait");
+        let detail = failure_detail(
+            "step 0 exited with 1",
+            "checkout fell back: git mirror: lock wait",
+        );
         assert_eq!(
             detail,
             "step 0 exited with 1 (checkout fell back: git mirror: lock wait)"
@@ -2387,7 +2417,7 @@ mod tests {
                 outputs: Vec::new(),
                 reuse_fresh: false,
             },
-            images: Images::with_download(|_, _, _, _, _, _| Ok(false)),
+            images: Images::with_download(|_, _, _, _, _| Ok(false)),
             caches: Vec::new(),
             reuse_seal: None,
             reuse_fresh: false,

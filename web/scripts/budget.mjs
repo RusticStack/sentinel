@@ -37,10 +37,13 @@ try {
     ...Object.fromEntries(["", "/members", "/invitations", "/repositories", "/repositories/app", "/secrets?repo=app", "/service-accounts", "/service-accounts/usr_019b4c7e-0007-4000-8000-000000043057", "/storage", "/runner", "/sync", "/activity"].map((section) => [`organization${section.replace(/usr_.*/, "one")}`, org + section])),
     ...Object.fromEntries(["", "/applications", "/registration", "/pools", "/storage", "/audit"].map((section) => [`platform${section}`, `/platform${section}`])),
   };
-  const pages = { "run page": `/runs/${run}`, "log page": `/runs/${run}/logs/${attempt}`, "run feed": "/", "sign-in": "/login", ...office };
+  const pages = { "run page": `/runs/${run}`, "log page": `/runs/${run}/logs/${attempt}`, "run feed": "/", "sign-in": "/login", "sign-up": "/register", "confirm address": "/verify-email", invitation: "/invitations/accept", account: "/account", "GitHub App": "/setup/github", "from GitHub": "/setup/github/created", ...office, setup: "/setup" };
+  const signedOut = ["sign-in", "sign-up", "confirm address", "invitation", "setup"];
   let over = false;
   for (const [name, address] of Object.entries(pages)) {
-    const response = await fetch(origin + address, { headers: name === "sign-in" ? {} : { cookie } });
+    // Setup is the last page here: while it is open, sign-in leads to it.
+    if (name === "setup") await fetch(`${origin}/__fake/account`, { method: "POST", body: JSON.stringify({ setup: { open: true, mail_configured: true } }) });
+    const response = await fetch(origin + address, { headers: signedOut.includes(name) ? {} : { cookie } });
     if (!response.ok) throw new Error(`${name}: status ${response.status}`);
     const html = await response.text();
     const files = new Set();

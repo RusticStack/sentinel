@@ -433,7 +433,6 @@ fn backup(args: &crate::cli::BackupArgs) -> Result<(), Error> {
                     "objects": report.objects,
                     "objects_copied": report.objects_copied,
                     "object_bytes_copied": report.object_bytes_copied,
-                    "objects_remote_only": report.objects_remote,
                     "objects_corrupt": report.objects_corrupt,
                     "objects_missing": report.objects_missing,
                     "partials_removed": report.partials_removed,
@@ -489,7 +488,6 @@ fn backup(args: &crate::cli::BackupArgs) -> Result<(), Error> {
                     "integrity": check.integrity,
                     "metadata_matches": check.metadata_matches,
                     "objects_checked": check.objects_checked,
-                    "objects_remote_only": check.objects_remote,
                     "manifests_checked": check.manifests_checked,
                     "config_checked": check.config_checked,
                     "missing": check.missing,
@@ -575,7 +573,6 @@ fn restore(
             "id": id,
             "data_dir": data_dir.display().to_string(),
             "objects": restored.objects,
-            "objects_remote_only": restored.objects_remote,
             "manifests": restored.manifests,
             "log_files": restored.log_files,
             "config_files": restored.config_files,
@@ -586,7 +583,6 @@ fn restore(
             "total_ms": started.elapsed().as_millis() as u64,
             "recovery": {
                 "orphans": recovery.orphans.len(),
-                "evicted_leftovers": recovery.evicted_leftovers,
                 "corrupt": recovery.corrupt.len(),
                 "missing": recovery.missing.len(),
             },
@@ -601,12 +597,6 @@ fn restore(
         eprintln!(
             "{} objects were already missing or corrupt when the backup was taken and are not restored; recovery names them",
             restored.objects_unavailable.len()
-        );
-    }
-    if restored.objects_remote > 0 {
-        eprintln!(
-            "{} objects live only in the external S3 copy: configure the same [s3] section to read them",
-            restored.objects_remote
         );
     }
     Ok(())
@@ -1552,8 +1542,7 @@ fn reseal(data: &DataDir, retire: bool, backup: Option<&std::path::Path>) -> Res
         .map_err(|error| fail(format!("cannot check sealed values: {error}")))?;
     if stale != 0 {
         return Err(fail(format!(
-            "{stale} sealed values still need an older key; nothing was retired. The configuration of a runner that is \
-             starting cannot be resealed: run the controller until it is handed over or lapses, then try again"
+            "{stale} sealed values still need an older key; nothing was retired"
         )));
     }
     let retired = sentinel_auth::sealed::Key::retire(&path, backup)
@@ -1571,7 +1560,7 @@ fn reseal(data: &DataDir, retire: bool, backup: Option<&std::path::Path>) -> Res
     Ok(())
 }
 
-fn master_key(data: &DataDir) -> Result<sentinel_auth::sealed::Key, Error> {
+pub(crate) fn master_key(data: &DataDir) -> Result<sentinel_auth::sealed::Key, Error> {
     let path = data.data_dir.join(MASTER_KEY_FILE);
     sentinel_auth::sealed::Key::load(&path).map_err(|_| {
         fail(format!(
@@ -1905,31 +1894,6 @@ fn pool(args: &PoolArgs, now: UnixMillis) -> Result<(), Error> {
                 if grant { "granted" } else { "revoked" }
             );
         }
-        PoolCommand::Fork {
-            data,
-            pool,
-            enabled,
-        } => {
-            let store = open(data, true)?;
-            let owned = pool.clone();
-            let pool = store
-                .read(move |conn| lookup::pool_by_name(conn, &owned))
-                .map_err(|_| fail("no pool with that name"))?;
-            let fork = *enabled;
-            let changed = store
-                .writer()
-                .write(move |tx| tenancy::set_pool_fork(tx, Authority::HostLocal, pool, fork))
-                .map_err(|error| fail(format!("cannot change the pool: {error}")))?;
-            eprintln!(
-                "{} {pool}: {}",
-                if changed { "marked" } else { "already marked" },
-                if fork {
-                    "fork pull requests only"
-                } else {
-                    "trusted jobs"
-                }
-            );
-        }
         PoolCommand::List { data, tenant } => {
             let store = open(data, true)?;
             let (tenant, _) = resolve_target(&store, Some(tenant), None)?;
@@ -1939,15 +1903,14 @@ fn pool(args: &PoolArgs, now: UnixMillis) -> Result<(), Error> {
                 .map_err(|error| fail(format!("cannot list pools: {error}")))?;
             for record in pools {
                 sentinel::outln!(
-                    "{} {} {}{}{}",
+                    "{} {} {}{}",
                     record.id,
                     record.name,
                     match record.kind {
                         PoolKind::Dedicated(_) => "dedicated",
                         PoolKind::Shared => "shared",
                     },
-                    if record.active { "" } else { " inactive" },
-                    if record.fork { " fork" } else { "" }
+                    if record.active { "" } else { " inactive" }
                 );
             }
         }
@@ -2247,7 +2210,6 @@ fn objects(args: &ObjectsArgs) -> Result<(), Error> {
                 "{}",
                 serde_json::json!({
                     "staged": report.staged,
-                    "evicted_leftovers": report.evicted_leftovers,
                     "orphans": report.orphans.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
                     "corrupt": report.corrupt.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
                     "missing": report.missing.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),

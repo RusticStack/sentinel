@@ -1,135 +1,115 @@
-import { type SubmitEvent, useEffect, useRef, useState } from "react";
-import { get, post } from "@/api/browser";
-import type { Fault, Loaded } from "@/api/loaded";
-import type { Me } from "@/api/types";
-import { Button } from "./button";
+"use client";
+import { useEffect, useState } from "react";
+import { explain, get, post } from "@/api/browser";
+import type { Loaded } from "@/api/loaded";
+import type { Security } from "@/api/types";
+import { tooMany } from "@/lib/format";
+import { Button, buttonLook } from "./button";
+import { Dialog } from "./dialog";
 import { Field } from "./field";
-import { useProblems } from "./problems";
-import { Load, sentence, Skeleton } from "./load";
+import { ForAccount, FormProblem, useForm } from "./form";
+import { Load, Skeleton } from "./load";
 
 type Method = "totp" | "recovery" | "password";
 
-const PROOFS = {
-  totp: { label: "Code from your authenticator app", hint: "The six digits it shows now.", missing: "Enter the code.", type: "text", autoComplete: "one-time-code", inputMode: "numeric" },
-  recovery: { label: "Recovery code", hint: "One of the codes you saved. Each works once.", missing: "Enter a recovery code.", type: "text", autoComplete: "off", inputMode: "text" },
-  password: { label: "Your password", hint: undefined, missing: "Enter your password.", type: "password", autoComplete: "current-password", inputMode: "text" },
-} as const;
-
-function refusal(method: Method, fault: Fault): string {
-  if (fault.status === 401) return "This session has ended. Reload the page and sign in again.";
-  if (fault.status === 429) return "Too many attempts. Wait a few seconds, then try again.";
-  if (!fault.details?.step_up) return sentence(fault.message);
-  if (method === "totp") return "That code was not accepted. Wait for the next one, and check that the device's clock is right.";
-  return method === "recovery" ? "That recovery code was not accepted. It may have been used before." : "That password was not accepted.";
-}
-
-export default function StepUpDialog({ onClose }: { onClose: (proved: boolean) => void }) {
-  const dialog = useRef<HTMLDialogElement>(null);
-  const proved = useRef(false);
-  const [able, setAble] = useState<Loaded<Method | null> | null>(null);
-  const [asked, setAsked] = useState(0);
-
-  useEffect(() => dialog.current?.showModal(), []);
-  useEffect(() => {
-    let shown = true;
-    void Promise.all([get<Me>("/api/v1/me"), get<{ password: boolean }>("/api/v1/me/security")]).then(([me, security]) => {
-      if (!shown) return;
-      if (!me.ok) setAble(me);
-      else if (me.value.mfa) setAble({ ok: true, value: "totp" });
-      else setAble(security.ok ? { ok: true, value: security.value.password ? "password" : null } : security);
-    });
-    return () => {
-      shown = false;
-    };
-  }, [asked]);
-
+export default function StepUpDialog({ onDone }: { onDone: (confirmed: boolean) => void }) {
+  const [security, setSecurity] = useState<Loaded<Security> | null>(null);
+  const read = () => void get<Security>("/api/v1/me/security").then(setSecurity);
+  useEffect(read, []);
   return (
-    <dialog
-      ref={dialog}
-      onClose={() => onClose(proved.current)}
-      aria-labelledby="step-up-title"
-      className="m-auto w-[min(26rem,calc(100%-2rem))] rounded-panel border border-edge bg-ground p-5 text-ink"
-    >
-      <h2 id="step-up-title" className="text-lead">
-        Confirm that it is you
-      </h2>
-      <p className="mt-2 text-quiet">This change needs a fresh proof. It then holds for a few minutes.</p>
-      <div className="mt-4">
-        {able ? (
-          <Load of={able} what="how you can prove it" onRetry={() => setAsked((n) => n + 1)}>
-            {(first) =>
-              first ? (
-                <Proof
-                  first={first}
-                  onProved={() => {
-                    proved.current = true;
-                    dialog.current?.close();
-                  }}
-                  onCancel={() => dialog.current?.close()}
-                />
+    <Dialog title="Confirm that it is you" onClose={() => onDone(false)}>
+      {security ? (
+        <div className="mt-2">
+          <Load of={security} what="how you can confirm it" onRetry={read}>
+            {({ mfa, password }) =>
+              mfa.enrolled || password ? (
+                <Proof initial={mfa.enrolled ? "totp" : "password"} onDone={onDone} />
               ) : (
                 <>
-                  <p>Your account signs in with GitHub and has no password. Set up an authenticator app in your account settings first, then repeat this change.</p>
-                  <div className="mt-5 flex justify-end">
-                    <Button onClick={() => dialog.current?.close()}>Close</Button>
+                  <p className="text-quiet">
+                    This change needs an authenticator app. Your account signs in with GitHub and has no password to ask for instead. Set the app up on
+                    your account page, then do this again.
+                  </p>
+                  <div className="mt-5 flex flex-wrap justify-end gap-3">
+                    <Button onClick={() => onDone(false)}>Not now</Button>
+                    <a href="/account#second-factor" className={buttonLook("primary")}>
+                      Set up the app
+                    </a>
                   </div>
                 </>
               )
             }
           </Load>
-        ) : (
-          <Skeleton className="h-28" label="Reading how you can prove it" />
-        )}
-      </div>
-    </dialog>
+        </div>
+      ) : (
+        <Skeleton className="mt-3 h-40" label="Reading how you can confirm it" />
+      )}
+    </Dialog>
   );
 }
 
-function Proof({ first, onProved, onCancel }: { first: Method; onProved: () => void; onCancel: () => void }) {
-  const [method, setMethod] = useState(first);
-  const [busy, setBusy] = useState(false);
-  const { form, problems, show } = useProblems<"proof">();
-  const { label, hint, missing, ...input } = PROOFS[method];
+const LABELS: Record<Method, string> = { totp: "Code from your authenticator app", recovery: "Recovery code", password: "Your password" };
+const MISSING: Record<Method, string> = {
+  totp: "Enter the six digits the app shows now.",
+  recovery: "Enter one of your recovery codes.",
+  password: "Enter your password.",
+};
+const REFUSED: Record<Method, string> = {
+  totp: "That code was not accepted. Wait for the next one, and check that your device's clock is right.",
+  recovery: "That code was not accepted. Each recovery code works once.",
+  password: "That password was not accepted.",
+};
 
-  // The dialog opened before its field was there.
-  useEffect(() => (form.current?.elements.namedItem("proof") as HTMLElement | null)?.focus(), [form, method]);
-
-  async function submit(event: SubmitEvent<HTMLFormElement>) {
-    event.preventDefault();
-    if (busy) return;
-    const field = event.currentTarget.elements.namedItem("proof") as HTMLInputElement;
-    const code = method === "password" ? field.value : field.value.replaceAll(/\s/g, "");
-    if (!code) return show({ proof: missing });
-    setBusy(true);
+function Proof({ initial, onDone }: { initial: Method; onDone: (confirmed: boolean) => void }) {
+  const [method, setMethod] = useState(initial);
+  const { form, busy, problems, setProblems } = useForm(async ({ proof = "" }) => {
+    const code = method === "totp" ? proof.replace(/\s/g, "") : method === "recovery" ? proof.trim() : proof;
+    if (!code || (method === "totp" && !/^\d{6}$/.test(code))) return { proof: MISSING[method] };
     const result = await post("/api/v1/step-up", { method, code });
-    if (result.ok) return onProved();
-    setBusy(false);
-    field.value = "";
-    show({ proof: refusal(method, result.error) });
-  }
+    if (result.ok) return onDone(true);
+    if (result.error.details?.step_up) return { proof: REFUSED[method] };
+    return { form: result.error.status === 429 ? tooMany(result.error) : explain(result.error) };
+  });
+  // The dialog opened before it knew what to ask for.
+  useEffect(() => form.ref.current?.querySelector<HTMLInputElement>("[name=proof]")?.focus(), [method, form.ref]);
 
   return (
-    <form ref={form} onSubmit={submit} noValidate>
-      <Field label={label} hint={hint} error={problems.proof}>
-        {(wiring) => <input key={method} {...wiring} {...input} name="proof" autoCapitalize="none" spellCheck={false} maxLength={1024} className="field" />}
-      </Field>
-      {first === "totp" ? (
-        <button
-          type="button"
-          className="mt-3 min-h-6 underline"
-          onClick={() => {
-            show({});
-            setMethod(method === "totp" ? "recovery" : "totp");
-          }}
-        >
-          {method === "totp" ? "Use a recovery code" : "Use the authenticator app"}
-        </button>
-      ) : null}
-      <p className="mt-3 text-small text-quiet">Five wrong tries in a row end this session.</p>
+    <form {...form}>
+      <p className="text-quiet">This change asks for a proof that it is you. The proof then counts for a few minutes, for other changes too.</p>
+      <div className="mt-4 space-y-3">
+        {method === "password" ? <ForAccount name="" /> : null}
+        <Field key={method} label={LABELS[method]} error={problems.proof} hint={method === "password" ? null : "Five wrong tries end your session."}>
+          {(wiring) => (
+            <input
+              {...wiring}
+              name="proof"
+              type={method === "password" ? "password" : "text"}
+              autoComplete={method === "password" ? "current-password" : method === "totp" ? "one-time-code" : "off"}
+              inputMode={method === "totp" ? "numeric" : undefined}
+              autoCapitalize="none"
+              spellCheck={false}
+              className={`field ${method === "password" ? "" : "font-mono"}`}
+            />
+          )}
+        </Field>
+        <FormProblem>{problems.form}</FormProblem>
+        {initial === "totp" ? (
+          <button
+            type="button"
+            className="min-h-6 text-small underline"
+            onClick={() => {
+              setProblems({});
+              setMethod(method === "totp" ? "recovery" : "totp");
+            }}
+          >
+            {method === "totp" ? "Use a recovery code instead" : "Use the authenticator app instead"}
+          </button>
+        ) : null}
+      </div>
       <div className="mt-5 flex flex-wrap justify-end gap-3">
-        <Button onClick={onCancel}>Cancel</Button>
+        <Button onClick={() => onDone(false)}>Cancel</Button>
         <Button type="submit" look="primary" busy={busy}>
-          {busy ? "Confirming…" : "Confirm"}
+          {busy ? "Checking…" : "Confirm"}
         </Button>
       </div>
     </form>

@@ -22,8 +22,6 @@ A **degraded** code does not make the controller unready. It still serves, but a
 | Code | Means |
 |---|---|
 | `disk_below_watermark` | admission is closed on free space: new artifacts, uploads and work wait ([retention](retention.md)) |
-| `external_copy_backlog` | admission is closed because the external S3 copy's backlog is past its budget ([s3](s3.md)) |
-| `external_copy` | the replicator's last pass failed |
 | `backup_failing` | the most recent scheduled backup failed ([backup](backup.md)) |
 | `backup_incomplete` | the last scheduled backup finished but recorded objects it could not copy (missing or failing their digest); it is a recovery point with those holes ([backup](backup.md)) |
 | `no_workers_connected` | no worker holds a control session |
@@ -58,6 +56,7 @@ No metric has a tenant, repository, user or worker label, so a scrape never name
 | `sentinel_auth_refusals_total{reason}` | counter | `unauthenticated` (401) and `forbidden` (403) answers. A rising rate is a probe or a revoked credential still in use |
 | `sentinel_http_rate_limited_total` | counter | 429 answers from the admission budgets |
 | `sentinel_http_parked_polls` | gauge | long polls parked right now |
+| `sentinel_http_streams` | gauge | event streams open right now |
 | `sentinel_jobs_waiting{state}` | gauge | `queued` (ready) and `blocked` jobs |
 | `sentinel_jobs_oldest_queued_seconds` | gauge | age of the oldest ready job |
 | `sentinel_attempts_held` | gauge | attempts not yet released |
@@ -65,14 +64,12 @@ No metric has a tenant, repository, user or worker label, so a scrape never name
 | `sentinel_link_events_total{event}` | counter | the worker link's counters: admissions, offers, lapses, expiries, log frames and refusals, placement and sweep errors, revoked sessions … |
 | `sentinel_remote_cache_bytes`, `sentinel_log_writers_open` | gauge | the remote cache store and open attempt log writers |
 | `sentinel_storage_free_bytes`, `_reserve_bytes`, `_inflight_bytes`, `_admission_open`, `_metadata_bytes`, `_stored_bytes` | gauge | disk, reserve, admission ([retention](retention.md)) |
-| `sentinel_storage_class_bytes{class}` | gauge | what every tenant together stores, by class: `artifacts`, `uploads` and `logs` (counted against quotas, together `sentinel_storage_stored_bytes`), `remote_cache` and `worker_cache` (reported, never part of a quota; the second is the last availability the live workers of tenant-dedicated pools sent) and `actions_cache` (zero until runner mode). Six fixed series, no tenant label; read at scrape time from the per-tenant totals the store keeps ([retention](retention.md#per-class-accounting)) |
+| `sentinel_storage_class_bytes{class}` | gauge | what every tenant together stores, by class: `artifacts`, `uploads` and `logs` (counted against quotas, together `sentinel_storage_stored_bytes`), `remote_cache` and `worker_cache` (reported, never part of a quota; the second is the last availability the live workers of tenant-dedicated pools sent). Five fixed series, no tenant label; read at scrape time from the per-tenant totals the store keeps ([retention](retention.md#per-class-accounting)) |
 | `sentinel_storage_tenants{state}` | gauge | tenants by how their counted bytes stand against their own thresholds: `ok`, `soft` (past the warning line, nothing refused) and `hard` (caches evicted, artifacts refused). Three fixed series read at scrape time from each tenant's usage and effective quota, and no tenant label: the state of one tenant is its storage page, the deployment's shape is this counter ([retention](retention.md#thresholds-and-the-hard-limit)) |
-| `sentinel_s3_healthy`, `_backlog_bytes`, `_backlog_full`, `_replicated_bytes_total`, `_consecutive_failures` | gauge/counter | the external copy, when configured ([s3](s3.md)) |
-| `sentinel_s3_local_faults_total`, `_parked_items`, `_parked_bytes` | counter/gauge | objects and logs skipped because their local files are damaged or missing (each counted once), and the items parked now ([s3](s3.md#degraded-durability-and-admission)); `sentinel_s3_healthy` stays `1` while they are skipped |
 | `sentinel_mail_outbox{state}`, `sentinel_mail_oldest_pending_seconds` | gauge | the mail outbox by state (`pending`, `delivered`, `abandoned`) and the age of the oldest message waiting, when delivery is configured ([configuration](configuration.md)) |
 | `sentinel_backup_last_success_seconds`, `sentinel_backup_last_failed` | gauge | the backup scheduler, when configured ([backup](backup.md)) |
 | `sentinel_backup_last_objects_lost` | gauge | objects the last successful backup recorded as missing or corrupt at the source; absent until a backup has finished since the controller started |
-| `sentinel_maintenance_rows_skipped_total` | counter | rows a maintenance batch passed over: a row whose id column did not decode (log stamping and expiry, the replication queue, overdue leases and offers, webhook deliveries, polled repositories, unread test reports; an outside edit or disk damage), or a manifest file the reference index could not read or decode (table `manifests`, keyed by tenant; a transient read error counts too). A row that stays damaged is counted every time a batch meets it, so each round of a catch-up and each replicator tick adds to it, and the controller logs `maintenance_rows_skipped` after a pass with the table and key of the latest row, counting the skips of every thread since the pass began. Alert on any increase |
+| `sentinel_maintenance_rows_skipped_total` | counter | rows a maintenance batch passed over: a row whose id column did not decode (log stamping and expiry, overdue leases and offers, webhook deliveries, polled repositories, unread test reports; an outside edit or disk damage), or a manifest file the reference index could not read or decode (table `manifests`, keyed by tenant; a transient read error counts too). A row that stays damaged is counted every time a batch meets it, so each round of a catch-up adds to it, and the controller logs `maintenance_rows_skipped` after a pass with the table and key of the latest row, counting the skips of every thread since the pass began. Alert on any increase |
 | `sentinel_github_check_publications{state}`, `sentinel_github_oldest_pending_seconds` | gauge | the GitHub Checks outbox: `pending` and `refused` publications, and the age of the oldest pending one ([checks](checks.md)) |
 
 Suggested alerts: `sentinel_storage_admission_open == 0`; `sentinel_s3_healthy == 0` for 15 minutes; `increase(sentinel_s3_local_faults_total[1h]) > 0`; `sentinel_s3_parked_items > 0` for an hour; `sentinel_mail_oldest_pending_seconds` above 1800; `sentinel_workers{state="no_disk"} > 0`; `time() - sentinel_backup_last_success_seconds` above twice the backup interval; `sentinel_backup_last_objects_lost > 0`; `increase(sentinel_maintenance_rows_skipped_total[1h]) > 0`; `sentinel_jobs_oldest_queued_seconds` above your queue objective while `sentinel_workers{state="connected"} > 0`; `sentinel_storage_tenants{state="hard"} > 0` for more than a few minutes (a tenant is losing artifacts); `sentinel_github_oldest_pending_seconds > 600`; a 5xx rate above zero.
@@ -107,7 +104,7 @@ A support request needs the deployment's shape, not its contents. The bundle (`s
 - each live worker's operator-given name, architecture, protocol, software, enrolment and last-seen times, and drain state;
 - the age of the oldest queued job;
 - the last day's audit events, as counts by event code;
-- the runtime: version, schema the binary expects, worker protocol range, OS and architecture, process figures, readiness, link and HTTP counters, storage and admission, the external copy's state and the backup scheduler's state (without its target path).
+- the runtime: version, schema the binary expects, worker protocol range, OS and architecture, process figures, readiness, link and HTTP counters, storage and admission, and the backup scheduler's state (without its target path).
 
 The bundle never includes names of tenants, repositories or people, email addresses, IP addresses, file paths, endpoints or bucket names, credentials or their digests, secret names, pipeline text or log text. `crates/sentinel-api/tests/web.rs` and `crates/sentinel-store/tests/upgrade.rs` check that seeded tenant, repository and person names are absent.
 

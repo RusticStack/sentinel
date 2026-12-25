@@ -8,16 +8,18 @@ import path from "node:path";
 import { chromium, type Page } from "@playwright/test";
 import { FAILED, FAILED_ATTEMPT, LIVE, LIVE_ATTEMPT } from "./fake/data.ts";
 import { officeShots } from "./shots-office.ts";
+import { accountShots } from "./shots-account.ts";
 
 const [out = "shots", only = ""] = process.argv.slice(2);
 const origin = "http://127.0.0.1:4395";
 const fake = (what: string, body: object = {}) => fetch(`${origin}/__fake/${what}`, { method: "POST", body: JSON.stringify(body) });
 
-interface Shot {
+export interface Shot {
   path: string;
   before?: () => Promise<unknown>;
   then?: (page: Page) => Promise<unknown>;
   signedOut?: boolean;
+  cookies?: Record<string, string>;
   /** The whole page rather than the first screen. */
   whole?: boolean;
 }
@@ -63,6 +65,7 @@ const SHOTS: Record<string, Shot> = {
   },
   "not-found": { path: "/runs/run_00000000-0000-0000-0000-000000000000" },
   ...officeShots(fake),
+  ...accountShots(fake),
 };
 
 const server = spawn(process.execPath, [path.join(import.meta.dirname, "serve.ts")], {
@@ -81,6 +84,7 @@ try {
         await shot.before?.();
         const context = await browser.newContext({ viewport: { width, height: width === 360 ? 740 : 900 }, colorScheme: theme });
         if (!shot.signedOut) await context.addCookies([{ name: "__Host-sentinel_session", value: "fake", url: "https://127.0.0.1", secure: true }]);
+        for (const [name, value] of Object.entries(shot.cookies ?? {})) await context.addCookies([{ name, value: encodeURIComponent(value), url: origin }]);
         const page = await context.newPage();
         page.on("console", (message) => message.type() === "error" && console.log(name, theme, width, message.text()));
         page.on("pageerror", (error) => console.log(name, theme, width, error.message));

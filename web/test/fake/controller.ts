@@ -4,6 +4,7 @@
  */
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { JobState, RunState } from "../../src/api/types.ts";
+import { accountRoute, type Answer, publicRoute } from "./account.ts";
 import { type World, world } from "./data.ts";
 import { GrowingLog, page, search } from "./log.ts";
 import { arrange, handle, office } from "./office.ts";
@@ -58,14 +59,22 @@ export function fakeController(): Fake {
       return send(broken.status, broken.body ?? { code: "internal", message: "the store is unavailable" });
     }
 
+    const key = `${request.method} ${path}`;
+    const reply = ({ status, body, headers }: Answer) =>
+      typeof body === "string" ? void response.writeHead(status, headers).end(body) : send(status, body, headers);
+    const signedIn = state.signedIn && Boolean(request.headers.cookie?.includes(`${SESSION}=fake`));
+    // Read once, and only here: sign-in and the account routes take one, the others ignore it.
+    const input = request.method === "GET" ? {} : await body(request);
+    const open = publicRoute(state, key, url, input, signedIn);
+    if (open) return reply(open);
     if (path === "/api/v1/health") return send(200, { ok: true, github_sign_in: true });
     if (path === "/api/v1/login") {
-      const { username, password } = (await body(request)) as { username: string; password: string };
+      const { username, password } = input as { username: string; password: string };
       if (username !== "dana" || password !== "correct horse") return refuse(401, "unauthenticated", "sign-in refused");
       state.signedIn = true;
       return send(200, { user: "usr_1", csrf: state.csrf }, { "set-cookie": `${SESSION}=fake; Secure; HttpOnly; SameSite=Strict; Path=/` });
     }
-    if (!state.signedIn || !request.headers.cookie?.includes(`${SESSION}=fake`)) return refuse(401, "unauthenticated", "sign in first");
+    if (!signedIn) return refuse(401, "unauthenticated", "sign in first");
     if (request.method !== "GET" && request.headers["x-sentinel-csrf"] !== state.csrf) return refuse(403, "forbidden", "missing or wrong CSRF header");
     if (path === "/api/v1/logout") {
       state.signedIn = false;
@@ -74,10 +83,10 @@ export function fakeController(): Fake {
     if (path === "/api/v1/me") return send(200, { ...state.me, csrf: state.csrf });
     if (path === "/api/v1/tenants") return send(200, { tenants: state.tenants, super_admin: state.me.super_admin });
 
-    const asked = { method: request.method!, parts: path.split("/").slice(3).map(decodeURIComponent), query: url.searchParams, body: null as unknown, headers: request.headers as Record<string, string | undefined>, send, refuse };
-    if (request.method !== "GET") asked.body = await body(request);
+    const asked = { method: request.method!, parts: path.split("/").slice(3).map(decodeURIComponent), query: url.searchParams, body: input as any, headers: request.headers as Record<string, string | undefined>, send, refuse };
+    const own = accountRoute(state, key, input);
+    if (own) return reply(own);
     if (handle(state, books, asked)) return;
-
     const [, , , kind, id = "", rest = "", name = "", last = ""] = path.split("/").map(decodeURIComponent);
     if (kind === "tenants") return tenant(id, rest, name, last, url.searchParams, send, refuse, response);
     if (kind === "runs") return run(id, rest, name, last, url.searchParams, request.method!, gone.signal, send, refuse, response);
@@ -209,6 +218,8 @@ export function fakeController(): Fake {
     } else if (what === "break") breaks.push({ times: 1, status: 500, ...input });
     else if (what === "mend") breaks = [];
     else if (what === "session") Object.assign(state, input);
+    else if (what === "me") Object.assign(state.me, input);
+    else if (what === "account") Object.assign(state.account, input);
     else if (what === "seen") return send(200, seen);
     else if (what === "office") arrange(state, books, input);
     else if (what === "changes") return send(200, books.changes);

@@ -1,7 +1,6 @@
 use std::{
     collections::{HashMap, HashSet},
-    fs,
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -97,11 +96,18 @@ pub enum Notice {
     /// Workspaces that finished attempts left behind were removed while the worker ran.
     WorkspacesReaped(usize),
     /// A runner's guest is up and its listener is about to be handed the configuration: how the guest
-    /// started and how long it took, the warm-start evidence runner mode is measured by (AR08). A
+    /// started and how long it took, the warm-start evidence runner mode is measured by. A
     /// container sandbox has no start mode and sends none.
     RunnerStarted {
         lease: sentinel_core::RunnerLeaseId,
         start: crate::microvm::StartReport,
+    },
+    /// Runners can start from the image from now on; how long that took.
+    RunnerImageReady(Duration),
+    /// They cannot, and every runner offer is declined until a try after `retry` succeeds.
+    RunnerImageUnusable {
+        error: String,
+        retry: Duration,
     },
     /// One runner's sandbox ended: the container is gone and nothing writable of it survives.
     RunnerEnded {
@@ -109,8 +115,7 @@ pub enum Notice {
         code: Option<i32>,
         canceled: bool,
     },
-    /// A runner could not be started or ended badly. The lease is the controller's to end, and its
-    /// idle bound does that when no `in_progress` delivery ever names the runner.
+    /// A runner could not be started or ended badly.
     RunnerFailed {
         lease: sentinel_core::RunnerLeaseId,
         error: String,
@@ -447,16 +452,10 @@ struct State {
     leftovers: Vec<Leftover>,
     recovering: HashMap<AttemptId, Arc<LogPipe>>,
     artifact_waits: HashMap<AttemptId, Arc<Watch>>,
-    /// Runner-mode artifact publications the controller may still hold open, one per lease, from the begin to
-    /// the verdict or the end of the session: the sandbox's `upload-artifact` waits on its own watch.
-    runner_waits: HashMap<[u8; 16], Arc<Watch>>,
     draining: bool,
-    /// Runner-mode leases this worker holds, with the configuration once the controller delivers it.
-    /// AR03 starts the runner with it; nothing here writes it anywhere.
+    /// Runner-mode leases this worker holds. A lease stays here until nothing of its sandbox is left, because
+    /// the controller gives its capacity away once this worker stops naming it.
     runners: HashMap<[u8; 16], HeldRunner>,
-    /// Runner sandboxes started and not yet destroyed, held or not: a shutdown waits for them as it does for
-    /// attempts, and a leftover pass keeps away from them.
-    sandboxes: HashSet<[u8; 16]>,
 }
 
 /// One ephemeral runner this worker has been given capacity for: the class reservation its offer
@@ -466,96 +465,16 @@ struct State {
 struct HeldRunner {
     cpu_millis: u64,
     memory_bytes: u64,
-    /// Set while the sandbox runs: stopping the lease stops it.
+    lifetime_secs: u64,
+    /// Set from the start of the sandbox until it is gone: stopping the lease stops it.
     running: Option<Arc<AtomicBool>>,
-    /// The boundary the lease's job may read and write, once the controller states it. Absent, the
-    /// sandbox's endpoint refuses every cache and artifact call rather than serving a guessed scope.
-    scope: Option<sentinel_link::session::RunnerScopeWire>,
-    /// This sandbox's own cache and artifact endpoint, up while its runner is (AR06).
-    actions: Option<Arc<SandboxActions>>,
-}
-
-/// One sandbox's cache and artifact endpoint: its own authority, the anchor staged under its own
-/// directory, and the listener its resolver answer names.
-struct SandboxActions {
-    endpoint: sentinel_actions::Endpoint,
-}
-
-impl SandboxActions {
-    /// Binds the sandbox's endpoint and stages its anchor, on the first address of the worker's block
-    /// this sandbox can have. One listener serves one boundary, so two live sandboxes are two
-    /// addresses; a worker whose block is too small, or whose first address the host does not hold,
-    /// serves nothing rather than serving two jobs through one scope.
-    fn bind(
-        root: &Path,
-        dir: &Path,
-        lease: [u8; 16],
-        base: std::net::Ipv4Addr,
-        publisher: Option<Arc<dyn sentinel_actions::Publisher>>,
-    ) -> Option<(Self, std::net::Ipv4Addr)> {
-        use std::net::{IpAddr, SocketAddr};
-        let label = crate::runner::hex16(sentinel_core::RunnerLeaseId::from_bytes(lease).ok()?);
-        let ca = sentinel_actions::SandboxCa::generate(&label).ok()?;
-        fs::create_dir_all(dir).ok()?;
-        ca.write_anchor(dir).ok()?;
-        let store = Arc::new(sentinel_actions::Store::new(&root.join("actions")));
-        for step in 0..crate::runner::ACTIONS_ADDRESSES {
-            let octets = base.octets();
-            let last = u32::from(octets[3]) + u32::from(step);
-            if last > u32::from(u8::MAX) {
-                break;
-            }
-            let address = std::net::Ipv4Addr::from([octets[0], octets[1], octets[2], last as u8]);
-            let listener = SocketAddr::new(IpAddr::V4(address), crate::runner::ACTIONS_PORT);
-            if let Ok(endpoint) = sentinel_actions::Endpoint::bind_with(
-                &ca,
-                Arc::clone(&store),
-                listener,
-                publisher.clone(),
-            ) {
-                return Some((SandboxActions { endpoint }, address));
-            }
-        }
-        None
-    }
-
-    fn scope(&self, wire: &sentinel_link::session::RunnerScopeWire) {
-        let Ok(tenant) = sentinel_core::TenantId::from_bytes(wire.tenant) else {
-            return;
-        };
-        let Ok(repo) = sentinel_core::RepoId::from_bytes(wire.repo) else {
-            return;
-        };
-        let Some(trust) = sentinel_protocol::cache::Trust::from_u8(wire.trust) else {
-            return;
-        };
-        let arch = if cfg!(target_arch = "aarch64") {
-            sentinel_protocol::negotiate::Arch::Aarch64
-        } else {
-            sentinel_protocol::negotiate::Arch::X86_64
-        };
-        self.endpoint.bind_scope(sentinel_actions::Scope::with_job(
-            tenant, repo, trust, arch, wire.run, wire.job,
-        ));
-    }
-}
-
-/// What a sandbox's endpoint publishes to: the controller's artifact store, over the lease's own link.
-/// One artifact at a time per lease, because one listener serves one boundary and a client uploads one
-/// artifact at a time.
-struct RunnerPublisher {
-    inner: Arc<Inner>,
-    lease: [u8; 16],
-}
-
-impl sentinel_actions::Publisher for RunnerPublisher {
-    fn publish(&self, sealed: &sentinel_actions::Sealed<'_>) -> sentinel_actions::Published {
-        self.inner.publish_runner(self.lease, sealed)
-    }
 }
 
 /// The most runner leases one worker holds at once.
 const MAX_RUNNERS: usize = 16;
+
+/// How long a runner's sandbox that could not be removed waits for the next try.
+const SANDBOX_RETRY: Duration = Duration::from_secs(10);
 
 /// Overwrite a credential in place and keep the store from being optimised away.
 fn wipe(bytes: &mut Vec<u8>) {
@@ -576,7 +495,6 @@ struct Watch {
 
 #[derive(Default)]
 struct Slot {
-    granted: bool,
     reply: Option<Reply>,
 }
 
@@ -601,9 +519,6 @@ impl Slot {
         if self.done().is_some() {
             return;
         }
-        if reply == Reply::Granted {
-            self.granted = true;
-        }
         self.reply = Some(reply);
     }
 }
@@ -623,21 +538,6 @@ impl Watch {
     fn resolve(&self, reply: Reply) {
         self.slot().put(reply);
         self.cv.notify_all();
-    }
-    /// The runner frames answer a begin and an end with the same code: the first `Stored` is the grant, and
-    /// every other answer closes the publication. Returns whether it is closed.
-    fn answer_runner(&self, code: ArtifactCode) -> bool {
-        let mut slot = self.slot();
-        let grant = code == ArtifactCode::Stored && !slot.granted;
-        slot.put(if grant {
-            Reply::Granted
-        } else {
-            Reply::Done(code)
-        });
-        let closed = slot.done().is_some();
-        drop(slot);
-        self.cv.notify_all();
-        closed
     }
     fn done(&self) -> Option<ArtifactCode> {
         self.slot().done()
@@ -689,6 +589,8 @@ pub struct Inner {
     refusal_noted: Mutex<Option<Instant>>,
     /// What this worker states about runner mode, set once at start (no image: no runners at all).
     runner_policy: std::sync::OnceLock<crate::runner::Policy>,
+    /// The runner image is not ready to start from yet: every offer is declined.
+    runner_waits: AtomicBool,
     state: Mutex<State>,
     gc_lock: Mutex<sentinel_cache::gc::Cursor>,
     cache_bytes: std::sync::atomic::AtomicU64,
@@ -707,6 +609,8 @@ pub struct Inner {
 }
 
 const REFUSAL_NOTICE_EVERY: Duration = Duration::from_secs(30);
+
+const RUNNER_IMAGE_RETRY: Duration = Duration::from_secs(60);
 
 /// The first and the longest wait between two tries to get the worker ready.
 const READY_RETRY_MIN: Duration = Duration::from_secs(1);
@@ -905,15 +809,14 @@ impl Executor {
                 leftovers: Vec::new(),
                 recovering: HashMap::new(),
                 artifact_waits: HashMap::new(),
-                runner_waits: HashMap::new(),
                 draining: false,
                 runners: HashMap::new(),
-                sandboxes: HashSet::new(),
             }),
             admission_floor: std::sync::atomic::AtomicU64::new(floor),
             measured_disk: std::sync::atomic::AtomicBool::new(false),
             refusal_noted: Mutex::new(None),
             runner_policy: std::sync::OnceLock::new(),
+            runner_waits: AtomicBool::new(false),
             notify,
             gc_lock: Mutex::new(sentinel_cache::gc::Cursor::default()),
             cache_bytes: std::sync::atomic::AtomicU64::new(0),
@@ -995,7 +898,8 @@ impl Executor {
         let (left, sandboxes) = loop {
             let (left, sandboxes) = {
                 let state = self.state();
-                (state.live.len(), state.sandboxes.len())
+                let sandboxes = state.runners.values().filter(|r| r.running.is_some());
+                (state.live.len(), sandboxes.count())
             };
             if (left == 0 && sandboxes == 0) || Instant::now() >= until {
                 break (left, sandboxes);
@@ -1025,6 +929,48 @@ impl Executor {
     /// endpoints of its own a granted sandbox must not reach. Set once; absent, no offer is accepted.
     pub fn set_runner_policy(&self, policy: crate::runner::Policy) {
         let _ = self.runner_policy.set(policy);
+    }
+
+    /// Gets the runner image ready to start from ([`crate::runner::Policy::prepare`]) on a thread of its own, and
+    /// declines every runner offer until it is.
+    pub fn prepare_runner_image(&self) {
+        self.runner_waits.store(true, Ordering::Release);
+        let watched = Arc::downgrade(&self.0);
+        let spawned = thread::Builder::new()
+            .name("sentinel-runner-image".into())
+            .spawn(move || {
+                while let Some(inner) = watched.upgrade() {
+                    // What a previous process left is removed first, by the same labels.
+                    if !inner.ready.load(Ordering::Acquire) {
+                        drop(inner);
+                        thread::sleep(READY_RETRY_MIN);
+                        continue;
+                    }
+                    let started = Instant::now();
+                    let Some(policy) = inner.runner_policy.get() else {
+                        return;
+                    };
+                    match policy.prepare(&inner.root, inner.worker) {
+                        Ok(()) => {
+                            inner.runner_waits.store(false, Ordering::Release);
+                            (inner.notify)(Notice::RunnerImageReady(started.elapsed()));
+                            return;
+                        }
+                        Err(error) => (inner.notify)(Notice::RunnerImageUnusable {
+                            error: error.to_string(),
+                            retry: RUNNER_IMAGE_RETRY,
+                        }),
+                    }
+                    drop(inner);
+                    thread::sleep(RUNNER_IMAGE_RETRY);
+                }
+            });
+        if let Err(error) = spawned {
+            (self.notify)(Notice::RunnerImageUnusable {
+                error: error.to_string(),
+                retry: Duration::MAX,
+            });
+        }
     }
 
     /// The default executor and, where microVMs can run, their setup (plan 16.8 runtime selection).
@@ -1362,9 +1308,7 @@ impl Inner {
         });
         wipe(&mut config);
         let removed = plan.destroy();
-        if removed.is_err() {
-            self.sandbox_leak.store(true, Ordering::Release);
-        }
+        let mut gone = removed.is_ok();
         (self.notify)(match (outcome, removed) {
             (Ok(exit), Ok(())) => Notice::RunnerEnded {
                 lease,
@@ -1384,19 +1328,47 @@ impl Inner {
                 error: error.to_string(),
             },
         });
-        // The lease stays held until the controller stops it: the `completed` delivery ends it, and
-        // the idle bound covers a runner nobody handed a job to.
+        if !gone {
+            gone = self.remove_later(&plan);
+        }
+        // What this process could not remove stays held: the next start removes it before it attaches.
+        if gone {
+            self.runner_gone(lease);
+        }
+    }
+
+    /// Tries to remove a runner's sandbox until it is gone or this worker shuts down.
+    fn remove_later(&self, plan: &crate::runner::Sandboxed) -> bool {
+        loop {
+            let until = Instant::now() + SANDBOX_RETRY;
+            while Instant::now() < until {
+                if self.state().draining {
+                    return plan.destroy().is_ok();
+                }
+                thread::sleep(Duration::from_millis(500));
+            }
+            if plan.destroy().is_ok() {
+                return true;
+            }
+        }
+    }
+
+    /// Nothing of the lease's sandbox is left: its capacity is the controller's again. A report the link loses
+    /// is repaired by the next heartbeat, which names the leases still held.
+    fn runner_gone(&self, lease: sentinel_core::RunnerLeaseId) {
+        let reporter = {
+            let mut state = self.state();
+            state.runners.remove(lease.as_bytes());
+            state.reporter.clone()
+        };
+        if let Some(reporter) = reporter {
+            let _ = reporter.runner_ended(*lease.as_bytes());
+        }
     }
 
     /// The measured cache costs the costly-hit rule reads; a cold-rebuild measurement is recorded here.
     pub fn costs(&self) -> &sentinel_cache::CostBook {
         &self.costs
-    }
-
-    /// The registry pull-through cache every pull from now on names. Set once at start, before any offer
-    /// is accepted: an attempt that begins without one pulls directly, as a worker without a cache does.
-    pub fn set_registry_cache(&self, cache: sentinel_registry::PullThrough) {
-        self.images.set_registry_cache(cache);
     }
 
     pub fn images(&self) -> &Images {
@@ -1610,7 +1582,6 @@ impl Inner {
         state
             .runners
             .keys()
-            .chain(&state.sandboxes)
             .filter_map(|lease| sentinel_core::RunnerLeaseId::from_bytes(*lease).ok())
             .any(|held| crate::runner::hex16(held) == lease)
     }
@@ -1924,79 +1895,6 @@ impl Report for Inner {
 }
 
 impl Inner {
-    /// Publish one sealed runner-mode artifact: offer it, stream the sealed blob, close it, and answer
-    /// what the controller decided. `Stored` means the tenant holds a row for the bytes; anything else
-    /// fails the sandbox's upload, which is how a refused artifact is a visible failure rather than a file
-    /// only this host keeps.
-    fn publish_runner(
-        &self,
-        lease: [u8; 16],
-        sealed: &sentinel_actions::Sealed<'_>,
-    ) -> sentinel_actions::Published {
-        use sentinel_actions::Published;
-        use std::io::Read as _;
-        let watch = Watch::new(sealed.name);
-        let reporter = {
-            let mut state = self.state();
-            let Some(reporter) = state.reporter.clone() else {
-                return Published::Refused("store");
-            };
-            // The controller ends the whole session on a second begin for a lease, so an artifact it may
-            // still hold open refuses this one here.
-            let std::collections::hash_map::Entry::Vacant(open) = state.runner_waits.entry(lease)
-            else {
-                return Published::Refused("store");
-            };
-            if reporter
-                .runner_artifact_begin(lease, sealed.name, sealed.len, sealed.digest)
-                .is_err()
-            {
-                return Published::Refused("store");
-            }
-            open.insert(Arc::clone(&watch));
-            reporter
-        };
-        match watch.wait_reply(REPLY_TIMEOUT) {
-            Some(Reply::Granted) => {}
-            Some(Reply::Done(code)) => return published(code),
-            _ => return Published::Refused("store"),
-        }
-        // A body that cannot be read to its end is closed short: the controller checks its length and digest,
-        // refuses it and drops the stage, so the verdict covers a local fault too.
-        if let Ok(mut file) = std::fs::File::open(sealed.path) {
-            let mut buf = vec![0u8; sentinel_protocol::limits::MAX_ARTIFACT_CHUNK_BYTES];
-            let mut seq = 0u32;
-            loop {
-                let got = match file.read(&mut buf) {
-                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                    Ok(0) | Err(_) => break,
-                    Ok(got) => got,
-                };
-                if let Some(code) = watch.done() {
-                    return published(code);
-                }
-                if reporter
-                    .runner_artifact_data(lease, seq, &buf[..got])
-                    .is_err()
-                {
-                    return Published::Refused("store");
-                }
-                seq += 1;
-            }
-        }
-        if let Some(code) = watch.done() {
-            return published(code);
-        }
-        if reporter.runner_artifact_end(lease, sealed.name).is_err() {
-            return Published::Refused("store");
-        }
-        published(
-            watch
-                .wait_done(REPLY_TIMEOUT)
-                .unwrap_or(ArtifactCode::Store),
-        )
-    }
-
     /// Ends a publication the controller never answered. It is closed there too: the controller admits one artifact
     /// per attempt, and a begin that finds this one still open ends the session.
     fn give_up(&self, attempt: AttemptId, name: &str) {
@@ -2018,113 +1916,47 @@ impl Inner {
             .filter(|watch| watch.name == name)
             .cloned()
     }
+}
 
-    /// What this worker's runner-mode cache tree holds, per repository: the sum of every file under
-    /// `actions/cache/<repo>`, which is the figure the tenant's `actions_cache` class is charged.
-    fn actions_bytes(&self) -> Vec<(sentinel_core::RepoId, u64)> {
-        let root = self.root.join("actions").join("cache");
-        let Ok(entries) = std::fs::read_dir(&root) else {
-            return Vec::new();
-        };
-        let mut out: Vec<(sentinel_core::RepoId, u64)> = Vec::new();
-        for entry in entries.flatten() {
-            let Some(repo) = entry
-                .file_name()
-                .to_str()
-                .and_then(|name| name.parse::<sentinel_core::RepoId>().ok())
-            else {
-                continue;
-            };
-            let bytes = directory_bytes(&entry.path(), 0);
-            if bytes > 0 {
-                out.push((repo, bytes));
-            }
-        }
-        // A report larger than the frame admits is refused whole rather than truncated, so the class keeps its
-        // last figure instead of a partial one.
-        out.truncate(sentinel_protocol::negotiate::MAX_ACTIONS_REPOS + 1);
-        out
-    }
-
-    /// Tell the controller what those bytes are now. A session that predates the accounting has no frame
-    /// for it and keeps its caches uncharged, exactly as before protocol 19.
-    fn report_actions(&self) {
-        let reporter = self.state().reporter.clone();
-        if let Some(reporter) = reporter {
-            let _ = reporter.actions_cache(&self.actions_bytes());
-        }
-    }
-
-    /// Give up the runner-mode caches of these repositories, because their tenant stands at its hard
-    /// threshold. A repository whose sandbox is still running keeps its entries: a live job's inputs are
-    /// never deleted under it, and its own report after the job ends gives them up then. Nothing removed is
-    /// nothing to report: a report that names the same bytes would only be answered with the same eviction.
-    fn evict_actions(&self, repos: &[[u8; 16]]) {
-        let live: Vec<[u8; 16]> = self
-            .state()
-            .runners
-            .values()
-            .filter(|held| held.running.is_some())
-            .filter_map(|held| held.scope.as_ref().map(|scope| scope.repo))
-            .collect();
-        let mut removed = false;
-        for repo in repos {
-            if live.contains(repo) {
-                continue;
-            }
-            let Some(repo) = sentinel_core::RepoId::from_bytes(*repo).ok() else {
-                continue;
-            };
-            removed |= std::fs::remove_dir_all(
-                self.root
-                    .join("actions")
-                    .join("cache")
-                    .join(repo.to_string()),
+impl Inner {
+    /// The sandbox this worker's policy gives a lease.
+    fn runner_plan(
+        &self,
+        lease: sentinel_core::RunnerLeaseId,
+        limits: podman::Limits,
+        network: podman::Network,
+        setup: Option<Arc<crate::microvm::Setup>>,
+    ) -> Result<crate::runner::Sandboxed> {
+        use crate::runner::{Plan, Sandbox, Sandboxed, guest};
+        let unusable = |what: &str| crate::Error::Preparation(format!("runner sandbox: {what}"));
+        let policy = self.runner_policy.get();
+        let policy = policy.ok_or_else(|| unusable("no policy"))?;
+        let image = policy.image.as_ref().ok_or_else(|| unusable("no image"))?;
+        match policy.sandbox {
+            Sandbox::Container => Plan::new(
+                &self.root,
+                self.worker,
+                lease,
+                image,
+                limits,
+                network,
+                &policy.guard,
             )
-            .is_ok();
+            .map(Sandboxed::Container),
+            Sandbox::Microvm => {
+                let setup = setup.ok_or_else(|| unusable("no microVM setup"))?;
+                guest::Plan::new(
+                    &self.root,
+                    setup,
+                    self.worker,
+                    lease,
+                    image,
+                    limits,
+                    network,
+                )
+                .map(Sandboxed::Microvm)
+            }
         }
-        if removed {
-            self.report_actions();
-        }
-    }
-}
-
-/// What a directory holds, in bytes: its files and everything under them, symlinks never followed.
-fn directory_bytes(path: &Path, depth: u32) -> u64 {
-    if depth > 8 {
-        return 0;
-    }
-    let Ok(entries) = std::fs::read_dir(path) else {
-        return 0;
-    };
-    let mut total = 0u64;
-    for entry in entries.flatten() {
-        let Ok(kind) = entry.file_type() else {
-            continue;
-        };
-        if kind.is_symlink() {
-            continue;
-        }
-        if kind.is_dir() {
-            total = total.saturating_add(directory_bytes(&entry.path(), depth + 1));
-        } else if let Ok(meta) = entry.metadata() {
-            total = total.saturating_add(meta.len());
-        }
-    }
-    total
-}
-
-/// What one controller verdict means to the sandbox's upload: only `Stored` is a success, and every other
-/// code names why the tenant cannot hold the artifact.
-fn published(code: sentinel_link::session::ArtifactCode) -> sentinel_actions::Published {
-    use sentinel_link::session::ArtifactCode;
-    match code {
-        ArtifactCode::Stored => sentinel_actions::Published::Stored,
-        ArtifactCode::QuotaExceeded => sentinel_actions::Published::Refused("quota_exceeded"),
-        ArtifactCode::TooLarge => sentinel_actions::Published::Refused("too_large"),
-        ArtifactCode::Duplicate => sentinel_actions::Published::Refused("duplicate"),
-        ArtifactCode::Invalid => sentinel_actions::Published::Refused("invalid"),
-        _ => sentinel_actions::Published::Refused("store"),
     }
 }
 
@@ -2323,17 +2155,27 @@ impl LinkExecutor for Executor {
         self.prefetch.hint(images);
     }
 
-    /// A worker that states no runner image, or one the class's reservation does not fit, declines
-    /// the offer: nothing is registered at GitHub until the answer is written, so declining costs
+    /// A worker that states no runner image or whose image is not ready, one the class's reservation does not fit, or
+    /// one short of disk declines the offer. Nothing is registered at GitHub until the answer is written, so declining costs
     /// nothing and a runner lease never lands on a machine that cannot start it.
     fn runner_offered(&self, lease: &sentinel_link::session::RunnerLeaseWire) -> bool {
         let Some(policy) = self.runner_policy.get() else {
             return false;
         };
-        if !self.ready() || !policy.admits(lease.cpu_millis, lease.memory_bytes) {
+        let floor = self
+            .admission_floor
+            .load(std::sync::atomic::Ordering::Relaxed);
+        if !self.ready()
+            || self.runner_waits.load(Ordering::Acquire)
+            || !policy.admits(lease.cpu_millis, lease.memory_bytes)
+            || !admits(crate::spool::free_bytes(&self.root), floor)
+        {
             return false;
         }
         let mut state = self.state();
+        if state.runners.contains_key(&lease.lease) {
+            return true;
+        }
         if state.draining || state.runners.len() >= MAX_RUNNERS || state.reporter.is_none() {
             return false;
         }
@@ -2347,199 +2189,98 @@ impl LinkExecutor for Executor {
             HeldRunner {
                 cpu_millis: lease.cpu_millis,
                 memory_bytes: lease.memory_bytes,
+                lifetime_secs: lease.lifetime_secs,
                 running: None,
-                scope: None,
-                actions: None,
             },
         );
         true
     }
 
     /// The one configuration a lease gets. It is spent immediately: the sandbox is built from what
-    /// the offer stated, started on its own thread with the configuration on the runner's standard
-    /// input, and the bytes are wiped when the runner ends. A configuration this worker cannot use
-    /// is wiped here and the lease is dropped, so nothing can start later from it.
+    /// the offer stated and started on its own thread, which hands the configuration to the runner and
+    /// wipes it. A configuration this worker cannot use is wiped here and the lease reported over.
     fn runner_config(&self, lease: [u8; 16], mut config: Vec<u8>) {
-        let (image, guard, address, sandbox) = match self.runner_policy.get() {
-            Some(policy) => match &policy.image {
-                Some(image) => (
-                    image.clone(),
-                    policy.guard.clone(),
-                    policy.actions,
-                    policy.sandbox,
-                ),
+        let Ok(id) = sentinel_core::RunnerLeaseId::from_bytes(lease) else {
+            wipe(&mut config);
+            return;
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let planned = {
+            let mut state = self.state();
+            let (network, setup) = (state.network, state.runtime.microvm.clone());
+            let draining = state.draining;
+            match state.runners.get_mut(&lease) {
+                // Not held any more, or already spent: a second configuration starts nothing.
                 None => {
+                    drop(state);
                     wipe(&mut config);
                     return;
                 }
-            },
-            None => {
+                Some(held) if held.running.is_some() => {
+                    drop(state);
+                    wipe(&mut config);
+                    return;
+                }
+                Some(_) if draining => None,
+                Some(held) => {
+                    held.running = Some(Arc::clone(&cancel));
+                    let limits = podman::Limits {
+                        cpu_millis: u32::try_from(held.cpu_millis).unwrap_or(u32::MAX),
+                        memory_bytes: held.memory_bytes,
+                        pids: crate::runner::PIDS,
+                        disk_bytes: crate::runner::DISK_BYTES,
+                        lifetime_secs: held.lifetime_secs,
+                    };
+                    Some((limits, network, setup))
+                }
+            }
+        };
+        let plan = planned
+            .ok_or_else(|| crate::Error::Preparation("the worker is shutting down".into()))
+            .and_then(|(limits, network, setup)| self.runner_plan(id, limits, network, setup));
+        let failed = match plan {
+            Ok(plan) => {
+                let inner = Arc::clone(&self.0);
+                let spawned = thread::Builder::new()
+                    .name(plan.name().to_owned())
+                    .spawn(move || inner.run_sandbox(id, plan, config, cancel));
+                match spawned {
+                    Ok(_) => return,
+                    // The closure, and the configuration with it, is gone with the failed start.
+                    Err(e) => format!("no thread for the runner: {e}"),
+                }
+            }
+            Err(e) => {
                 wipe(&mut config);
-                return;
+                e.to_string()
             }
         };
-        let Some(address) = address else {
-            // A worker that states no endpoint address starts no runner: its cache and artifacts would
-            // go to GitHub's storage, which is what AR06 exists to prevent.
-            wipe(&mut config);
-            return;
-        };
-        let id = match sentinel_core::RunnerLeaseId::from_bytes(lease) {
-            Ok(id) => id,
-            Err(_) => {
-                wipe(&mut config);
-                return;
-            }
-        };
-        let state = self.state();
-        let network = state.network;
-        let setup = match sandbox {
-            crate::runner::Sandbox::Container => None,
-            crate::runner::Sandbox::Microvm => state.runtime.microvm.clone(),
-        };
-        // What the sandbox is built from, read under the lock and then carried: the configuration is
-        // spent in one go, so nothing below needs a borrow of the held set.
-        let (cpu_millis, memory_bytes, scope) = match state.runners.get(&lease) {
-            // A lease this worker no longer holds is not asked about: the configuration is a
-            // credential, and one it cannot use is dropped rather than kept.
-            None => {
-                drop(state);
-                wipe(&mut config);
-                return;
-            }
-            Some(held) if held.running.is_some() => {
-                drop(state);
-                wipe(&mut config);
-                return;
-            }
-            Some(held) => (held.cpu_millis, held.memory_bytes, held.scope),
-        };
-        drop(state);
-        let limits = podman::Limits {
-            cpu_millis: u32::try_from(cpu_millis).unwrap_or(u32::MAX),
-            memory_bytes,
-            pids: crate::runner::PIDS,
-            disk_bytes: 0,
-            lifetime_secs: 0,
-        };
-        let dir = crate::runner::dir_of(&self.root, id);
-        let publisher = Some(Arc::new(RunnerPublisher {
-            inner: Arc::clone(&self.0),
-            lease: *id.as_bytes(),
-        }) as Arc<dyn sentinel_actions::Publisher>);
-        let Some((actions, address)) =
-            SandboxActions::bind(&self.root, &dir, lease, address, publisher)
-                .map(|(actions, address)| (Arc::new(actions), address))
-        else {
-            wipe(&mut config);
-            (self.notify)(Notice::RunnerFailed {
-                lease: id,
-                error: "the sandbox's cache and artifact endpoint could not be bound".to_owned(),
-            });
-            self.state().runners.remove(&lease);
-            return;
-        };
-        // A boundary that arrived before the configuration is applied now, so a job's first cache
-        // call is already inside it.
-        if let Some(scope) = scope {
-            actions.scope(&scope);
-        }
-        let wiring = crate::runner::Actions {
-            address,
-            anchor: crate::runner::Actions::anchor_of(&dir),
-        };
-        let grant = crate::runner::Grant {
-            network,
-            guard: &guard,
-            actions: Some(&wiring),
-        };
-        let built = match (sandbox, setup) {
-            (crate::runner::Sandbox::Container, _) => {
-                crate::runner::Plan::new(&self.root, self.worker, id, &image, limits, &grant)
-                    .map(crate::runner::Sandboxed::Container)
-            }
-            (crate::runner::Sandbox::Microvm, Some(setup)) => {
-                crate::runner::guest::Plan::new(&self.root, setup, id, &image, limits, &grant)
-                    .map(crate::runner::Sandboxed::Microvm)
-            }
-            // The setup went away between the offer and the configuration: nothing to start in.
-            (crate::runner::Sandbox::Microvm, None) => Err(crate::Error::Preparation(
-                "runner sandbox: no microVM setup".into(),
-            )),
-        };
-        let plan = match built {
-            Ok(plan) => plan,
-            // A sandbox this worker cannot build is a lease it cannot serve: the configuration is
-            // wiped and the lease dropped, so nothing can start from it later.
-            Err(_) => {
-                wipe(&mut config);
-                self.state().runners.remove(&lease);
-                return;
-            }
-        };
-        let cancel = Arc::new(AtomicBool::new(false));
-        {
-            let mut state = self.state();
-            let Some(held) = state.runners.get_mut(&lease) else {
-                drop(state);
-                wipe(&mut config);
-                return;
-            };
-            held.running = Some(Arc::clone(&cancel));
-            held.actions = Some(Arc::clone(&actions));
-            state.sandboxes.insert(lease);
-        }
-        let inner = Arc::clone(&self.0);
-        let spawned = thread::Builder::new()
-            .name(plan.name().to_owned())
-            .spawn(move || {
-                let _endpoint = actions;
-                inner.run_sandbox(id, plan, config, cancel);
-                inner.state().sandboxes.remove(&lease);
-            });
-        if spawned.is_err() {
-            // No thread, no runner: the configuration is wiped and the lease is dropped, so the
-            // controller's idle bound retires it rather than leaving it live.
-            (self.notify)(Notice::RunnerFailed {
-                lease: id,
-                error: "the worker could not start a thread for the runner".to_owned(),
-            });
-            let mut state = self.state();
-            state.sandboxes.remove(&lease);
-            state.runners.remove(&lease);
-        }
+        (self.notify)(Notice::RunnerFailed {
+            lease: id,
+            error: failed,
+        });
+        self.runner_gone(id);
     }
 
-    /// The boundary the lease's job may read and write, stated by the controller once GitHub names the
-    /// job. It reaches the sandbox's endpoint immediately when one is up, and is remembered when the
-    /// configuration has not arrived yet.
-    fn runner_scoped(&self, lease: [u8; 16], scope: sentinel_link::session::RunnerScopeWire) {
-        let mut state = self.state();
-        let Some(held) = state.runners.get_mut(&lease) else {
-            return;
-        };
-        held.scope = Some(scope);
-        if let Some(actions) = &held.actions {
-            actions.scope(&scope);
-        }
-    }
-
+    /// Ends a lease. A running sandbox is stopped and reports itself once it is gone; a lease still waiting
+    /// for its configuration has nothing to remove.
     fn runner_stopped(&self, lease: [u8; 16]) {
-        let held = self.state().runners.remove(&lease);
-        if let Some(cancel) = held.and_then(|h| h.running) {
-            cancel.store(true, Ordering::Release);
+        let Ok(id) = sentinel_core::RunnerLeaseId::from_bytes(lease) else {
+            return;
+        };
+        let running = match self.state().runners.get(&lease) {
+            None => return,
+            Some(held) => held.running.clone(),
+        };
+        match running {
+            Some(cancel) => cancel.store(true, Ordering::Release),
+            None => self.runner_gone(id),
         }
-        // The sandbox is over, so what its tenant's cache tree holds is settled: report it, which is also
-        // what asks the controller whether those bytes must give way.
-        self.report_actions();
     }
 
-    fn actions_cache_evict(&self, repos: &[[u8; 16]]) {
-        self.evict_actions(repos);
-    }
-
-    fn runner_held(&self) -> Vec<[u8; 16]> {
-        self.state().runners.keys().copied().collect()
+    fn runner_held(&self) -> Option<Vec<[u8; 16]>> {
+        self.runner_policy.get()?.image.as_ref()?;
+        Some(self.state().runners.keys().copied().collect())
     }
 
     fn offered(&self, offer: &Offer) -> bool {
@@ -2715,7 +2456,6 @@ impl LinkExecutor for Executor {
     }
 
     fn attached(&self, reporter: Reporter) {
-        self.report_actions();
         let (leftovers, pending, pipes) = {
             let mut state = self.state();
             state.reporter = Some(reporter.clone());
@@ -2790,7 +2530,6 @@ impl LinkExecutor for Executor {
                 state.live.values().map(|l| Arc::clone(&l.logs)).collect(),
                 std::mem::take(&mut state.artifact_waits)
                     .into_values()
-                    .chain(std::mem::take(&mut state.runner_waits).into_values())
                     .collect(),
             )
         };
@@ -2819,16 +2558,6 @@ impl LinkExecutor for Executor {
         if let Some(watch) = self.artifact_watch(attempt, name) {
             let _gate = watch.gate.lock().unwrap_or_else(|p| p.into_inner());
             watch.resolve(Reply::Done(code));
-        }
-    }
-
-    fn runner_artifact_answered(&self, lease: [u8; 16], name: &str, code: ArtifactCode) {
-        let mut state = self.state();
-        if let std::collections::hash_map::Entry::Occupied(open) = state.runner_waits.entry(lease)
-            && open.get().name == name
-            && open.get().answer_runner(code)
-        {
-            open.remove();
         }
     }
 
@@ -3162,7 +2891,7 @@ mod bookkeeping_tests {
         }
         let notices = Arc::new(Mutex::new(Vec::new()));
         let seen = Arc::clone(&notices);
-        let images = Images::with_download(|_, _, _, _, _, _| Ok(false));
+        let images = Images::with_download(|_, _, _, _, _| Ok(false));
         let prefetch = crate::prefetch::Prefetcher::new(
             images.clone(),
             crate::prefetch::Bounds::default(),
@@ -3212,9 +2941,9 @@ mod bookkeeping_tests {
     fn a_directory_left_by_a_finished_runner_is_reaped_by_the_running_worker() {
         let dir = tempfile::tempdir().unwrap();
         let (executor, _) = executor(dir.path());
-        let [left, held, ending] = [(); 3].map(|()| sentinel_core::RunnerLeaseId::new());
+        let [left, held] = [(); 2].map(|()| sentinel_core::RunnerLeaseId::new());
         let checkout = |lease| crate::runner::dir_of(dir.path(), lease).join("work");
-        for lease in [left, held, ending] {
+        for lease in [left, held] {
             crate::private_dir_all(&checkout(lease)).unwrap();
         }
         executor.state().runners.insert(
@@ -3222,17 +2951,13 @@ mod bookkeeping_tests {
             HeldRunner {
                 cpu_millis: 1_000,
                 memory_bytes: 1 << 30,
+                lifetime_secs: 60,
                 running: None,
-                scope: None,
-                actions: None,
             },
         );
-        // Its lease is over, its sandbox is still being removed.
-        executor.state().sandboxes.insert(*ending.as_bytes());
         reap_due_now(&executor);
         assert!(!crate::runner::dir_of(dir.path(), left).exists());
         assert!(checkout(held).exists());
-        assert!(checkout(ending).exists());
     }
 
     #[test]

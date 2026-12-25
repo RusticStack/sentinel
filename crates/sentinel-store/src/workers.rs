@@ -1217,14 +1217,16 @@ pub fn uninstalling(conn: &Connection) -> Result<bool> {
         .query_row([], |r| r.get(0))?)
 }
 
-/// Revoke every worker whose uninstall was requested and which holds no unreleased attempt.
+/// Revoke every worker whose uninstall was requested and which holds no unreleased attempt or runner.
 pub fn settle_uninstalls(tx: &Transaction<'_>, now: UnixMillis) -> Result<Vec<WorkerId>> {
     let ready: Vec<WorkerId> = {
         let mut stmt = tx.prepare_cached(
             "SELECT w.id FROM workers w
              WHERE w.uninstall_ms IS NOT NULL AND w.revoked_ms IS NULL
                AND NOT EXISTS(SELECT 1 FROM attempts a
-                              WHERE a.worker_id = w.id AND a.released_ms IS NULL)",
+                              WHERE a.worker_id = w.id AND a.released_ms IS NULL)
+               AND NOT EXISTS(SELECT 1 FROM runner_leases r
+                              WHERE r.worker_id = w.id AND r.released_ms IS NULL)",
         )?;
         stmt.query_map([], |r| r.get::<_, [u8; 16]>(0))?
             .map(|row| WorkerId::from_bytes(row?).map_err(|_| Error::Corrupt("worker id")))
@@ -1269,8 +1271,8 @@ pub fn revoke(
     if changed == 0 {
         return Err(Error::NotFound);
     }
-    // A revoked worker never reports again, so what its runner-mode caches held stops being charged now.
-    crate::classes::clear_actions_cache_in(tx, worker)?;
+    // A revoked worker never reports its runners again.
+    crate::runner_lease::release_worker(tx, worker, crate::runner_lease::REVOKED, now)?;
     audit(
         tx,
         Event::WorkerRevoked,

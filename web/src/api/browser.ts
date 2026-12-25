@@ -21,8 +21,10 @@ const send = <T>(path: string, { method = "POST", body, raw, headers }: Change) 
     body: raw ?? (body === undefined ? undefined : JSON.stringify(body)),
   });
 
-/** Signing in is the one change that needs no session. */
-export const signIn = (username: string, password: string) => send<{ user: string }>("/api/v1/login", { body: { username, password } });
+/** A change that needs no session: signing in or up, confirming an address, first-run setup. */
+export const postPublic = <T>(path: string, body: unknown) => send<T>(path, { body });
+
+export const signIn = (username: string, password: string) => postPublic<{ user: string }>("/api/v1/login", { username, password });
 
 /** The session's CSRF secret, asked for with the first change and kept only as long as this page. */
 let secret: string | null = null;
@@ -48,6 +50,7 @@ export async function change<T>(path: string, options: Change): Promise<Loaded<T
 }
 
 export const post = <T>(path: string, body: unknown = {}) => change<T>(path, { body });
+export const remove = <T>(path: string, body?: unknown) => change<T>(path, { method: "DELETE", body });
 
 async function request<T>(path: string, init: RequestInit): Promise<Loaded<T>> {
   try {
@@ -64,6 +67,7 @@ async function request<T>(path: string, init: RequestInit): Promise<Loaded<T>> {
 export function explain(fault: Fault): string {
   if (fault.code === "declined") return fault.message;
   if (fault.status === 401) return "Your session has ended. Sign in again, then repeat this.";
+  if (fault.details?.reason === "wrong_origin") return "The controller expects this page at another address. Open Sentinel at the public_url of its configuration.";
   if (fault.status === 403) return `You may not do this: ${fault.message}.`;
   if (fault.status === 429) return "The controller is busy. Wait a few seconds, then try again.";
   return fault.message;

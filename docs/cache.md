@@ -270,94 +270,9 @@ A `class: compiler` entry is a stable toolchain namespace whose tool owns per-in
 
 **`flags` is the recipe channel.** `Compat::Compiler { flags }` is a pin *inside* a stem for recipes that want a check tighter than the stem provides. A bare declaration leaves it `""`: the stem is the whole namespace — it already picks the entry directory and is re-verified in the manifest — so recording `key_stem(key)` there would only ever duplicate the check just run, and a stem longer than the 256-byte field bound would make the manifest unreadable for no benefit. A recipe that needs a flag-regime split under one stem pins a rendered token instead. Note that `current` is one pointer per entry directory: regimes that must not interleave belong in the stem, since two flag namespaces sharing a stem would contend on the pointer.
 
-**No tool protocol is spoken.** A compiler's or build tool's own remote-cache protocol — `GOCACHEPROG`, sccache's WebDAV, S3 or Redis backend, ccache's `remote_storage`, a Gradle build-cache node, Bazel's remote cache — is not implemented, and the classes above are what replaces it: the tool keeps its local store, and Sentinel moves the whole namespace around it. The two differ in one branch only, a cold worker's first attempt on an entry, where a protocol would fetch the objects one job needs instead of hydrating the generation; on a warm worker the namespace restore is the cheaper path, and in the branch where they differ the same bytes cross the link either way. Every one of those protocols is also spoken from inside the job's sandbox, so an adapter would need the surface runner mode already pays for its [Actions cache endpoint](actions-cache.md): a per-sandbox authority and resolver, and a boundary taken from the lease rather than the request. That surface is spent there because `actions/cache` has no mode that writes to a directory the worker prepared; a compiler has one, so an adapter would buy object-level granularity alone. [Benchmarking](benchmarking.md#compiler-and-build-tool-remote-cache-protocols-profiled-not-taken) is the profile that keeps it unbuilt; it names the measurement that would reverse the decision — a cold-worker restore that per-object fetch beats by enough to pay for that surface.
+**No tool protocol is spoken.** A compiler's or build tool's own remote-cache protocol — `GOCACHEPROG`, sccache's WebDAV, S3 or Redis backend, ccache's `remote_storage`, a Gradle build-cache node, Bazel's remote cache — is not implemented, and the classes above are what replaces it: the tool keeps its local store, and Sentinel moves the whole namespace around it. The two differ in one branch only, a cold worker's first attempt on an entry, where a protocol would fetch the objects one job needs instead of hydrating the generation; on a warm worker the namespace restore is the cheaper path, and in the branch where they differ the same bytes cross the link either way. Every one of those protocols is also spoken from inside the job's sandbox, so an adapter would need a listener per sandbox and a boundary taken from the attempt rather than the request, to buy object-level granularity alone. [Benchmarking](benchmarking.md#compiler-and-build-tool-remote-cache-protocols-profiled-not-taken) is the profile that keeps it unbuilt; it names the measurement that would reverse the decision — a cold-worker restore that per-object fetch beats by enough to pay for that surface.
 
 **A `cache:` hit is never a cached verdict.** A compiler-cache hit restores *bytes* — the writable view the job's steps read — and nothing else. `execute` runs every declared step unconditionally; `job.caches` is consulted only by restore during preparation and publish during finalization, and the `Outcome::Hit` type itself carries only a manifest and a byte count. Go's documented build-cache/test-result distinction applies: forcing fresh test execution (`-count=1`) does not require discarding compiler reuse. A cache hit can never suppress a test, skip a step, or inherit a previous run's verdict. The one thing that can suppress a step is a *task result*, and only for a job that declared `reuse:` and named its whole identity ([task results](#task-results)): that is a different feature with its own class, its own opt-in and its own reported provenance, and no `cache:` declaration can turn it on. The Linux fixture `fixtures/compiler/fakecc.sh` — a content-keyed compiler stand-in — exercises this through real container mounts and restore/publish round-trips in `sentinel-worker/tests/compiler_cache.rs` and `sentinel-cache/tests/compiler.rs`.
-
-## Registry pull-through cache
-
-A worker can answer a job's image pull from local disk. `[registry_cache]` in its configuration
-([configuration](configuration.md)) turns on a registry endpoint that speaks the read half of the OCI
-distribution API, listens on `127.0.0.1` on an ephemeral port, and keeps what it fetches under
-`<data_dir>/registry`.
-
-**What it serves.** `GET /v2/` for the API check; a manifest by tag and by digest, and a blob by digest,
-`GET` and `HEAD`; a single `bytes=` range on a stored blob (`416` for a range outside it). That is the
-whole surface. A push (`/blobs/uploads/…`, any non-`GET`/`HEAD` method), a tag list, a `_catalog`, a
-reference that is neither a tag nor a `sha256:` digest, a path that does not name a scope and registry the
-worker knows, and a repository name that is not a valid reference path are answered with an OCI error
-(`404`/`405` and a JSON body) and never forwarded to a registry. A registry the worker does not cache is
-refused the same way, so the endpoint is not an open proxy.
-
-**Wiring.** containers/image reads one configuration file, named by the `CONTAINERS_REGISTRIES_CONF`
-environment variable; Podman resolves a pull through it exactly as its own tools do. For every pull the
-worker writes `<data_dir>/registry/conf/<scope>/registries.conf` (an empty `registries.conf.d` beside it,
-so a host's drop-ins cannot apply) and names that file on the `podman pull` command, in place of any
-ambient value. Each configured registry gets a block whose mirror is
-`127.0.0.1:<cache port>/<scope token>/<registry>`, `insecure = true`, because the endpoint is plain HTTP on
-loopback; the upstream itself is still whatever the registry block says. A mirror location's path becomes
-the first components of the repository a mirror is asked for, which is how one listener tells scopes apart;
-a registry that states a port writes it with an underscore there (`127.0.0.1_5000`), because a repository
-path cannot hold a colon. `docker.io` is fetched from `registry-1.docker.io`; every other host from itself;
-a loopback upstream is fetched over plain HTTP and marked `insecure` in its own block.
-
-**Scopes.** An anonymous pull is cached in one shared scope: it holds only what an unauthenticated pull
-could fetch, and a digest names immutable content. A pull that carries a tenant's `registry_auth` is cached
-in that tenant's scope, split again by the job's trust class (`protected`/`pull_request`/`unprotected`), so
-a fork's pull request can never occupy a directory a protected build reads and the two never share a layer.
-A scope's token is 16 random bytes minted once and kept in `<data_dir>/registry/scopes/<scope key>`
-(directories `0700`, files `0600`), so a restarted worker still answers from what the previous one cached
-and a pull configuration stays valid for its lifetime. A token the process did not mint is `404`.
-
-**Credentials.** The cache holds none. A miss forwards the client's `Authorization` header to the upstream
-it names, for that request only; a `401`/`403` is relayed with its `WWW-Authenticate` challenge verbatim, so
-the client performs its own token exchange and retries, and the cache never mints, decodes or stores a
-credential. A private image therefore needs the tenant's own `registry_auth` on the pull that first fetches
-it: without the credential the upstream refuses and nothing enters any scope. A repeat pull of that image is
-answered from the tenant's scope with no upstream request and no credential, because that scope's token is
-in the pull configuration the worker wrote for that tenant's attempt and nowhere else — another tenant's
-pull path cannot name it. A job's own `registry_auth` never reaches the job's steps, as before
-([secrets](secrets.md)); it reaches the cache only as the header of the pull it authorized.
-
-**Correctness.** A manifest is hashed before it is stored and again before it is served; one that does not
-match its name is removed and answered as a miss. Every blob is written under `registry/tmp/` while it is
-hashed, and renamed into place only once its size and digest both match, so a partial or mismatched body
-never becomes readable; a body that does not hash to the digest it was requested by is answered `502`. A
-blob is hashed again while it is served, in the same loop that copies it out: the chunked response's
-terminating chunk is written only after the whole body verified, so a stored blob that changed on disk ends
-the response without a complete message, fails the pull, and is deleted for the next one to fetch again. A
-range read verifies the whole file before cutting the slice, so the bytes it hands out are known to belong
-to the digest. A tag is revalidated against the upstream once its record is older than `TAG_TTL` (60 s): the
-fresh manifest replaces the record when the tag moved, and the record's timestamp is refreshed when it did
-not. A digest is immutable and never revalidated — it is kept until eviction.
-
-**Bounds.** One budget covers every scope: `[registry_cache] budget_bytes`, defaulting to a tenth of the
-data filesystem clamped to 1–50 GiB, at least 64 MiB. Stored blobs, manifests and tag records all count.
-When a body would push the store past the budget, the cache evicts by last use — oldest last-served first,
-never an entry served within the keep window (10 minutes) — and tag records only after content, because
-losing one costs one revalidation. If nothing is evictable the pull is refused with `507` and nothing lands,
-so the cache never fills the disk to make room for itself. Serving bumps the file's modification time, which
-is the whole LRU record.
-
-**Not wired.** A microVM's root file system is an ext4 image the worker builds and boots, not a registry
-pull, so microVM jobs do not go through this cache. Neither does a runner-mode job's Docker daemon inside a
-guest (AR04), nor a pull a job runs itself inside its container: the cache answers the worker's own pulls.
-
-**Verification.** `crates/sentinel-registry/tests/cache.rs` drives real HTTP against a loopback registry
-double that counts every request: a first pull populates the store and a second pull of the same digest
-reaches the upstream zero times; a tag is answered from disk inside its window and revalidated after it; a
-component of a stored blob flipped in place is never served whole, is removed, and the next pull fetches the
-real bytes; an upstream body that does not hash to its digest is refused and leaves nothing stored; a pull
-that would exceed the budget is `507` with the earlier copy intact; with the keep window disabled the least
-recently served layer is the one evicted; a fork's `pull_request` scope and a `protected` scope of the same
-tenant keep separate copies, a corrupted copy in the fork's scope cannot change what the protected scope
-serves, and a tag resolved in the fork's scope is not what the protected scope reads; a private registry
-refuses a credential-less pull, the challenge is relayed, the pull with the credential is stored, the repeat
-is served from disk, and the credential appears in no file the cache wrote; ranges, `HEAD` and the refusals
-above are covered too. `crates/sentinel-registry/tests/containers_image.rs` (gated on
-`SENTINEL_CONTAINERS_IMAGE_TESTS=1`, needing `docker` and the skopeo image) runs the real client: skopeo in
-a container copies through the generated `registries.conf`, and the second copy of the same digest makes no
-upstream request.
 
 ## Recipe library
 
@@ -381,7 +296,7 @@ The adversarial tests live in `crates/sentinel-cache/tests/k09.rs` (store level,
 - **Task results**: `sentinel-worker/src/reuse.rs`'s own tests drive the decision against a real store and a real workspace: a declared task seals on a miss and serves next time with the generation it came from, the entry's file and byte counts and its restore duration; changing the command, the job's environment, a step's environment, an input file's bytes, a declared input pattern, the image reference, the resolved image digest or the isolation class each forces a fresh run; a result sealed in one isolation class is never served in another; a job that does not opt in consults no store and creates no entry, twice in a row; a forced run bypasses a sealed result and seals nothing while the entry it bypassed still serves the next ordinary run; and an input pattern that resolves to nothing makes that run unkeyable, so it runs and seals nothing. `sentinel-pipeline/tests/reuse.rs` covers the loader's refusals and the run-spec round trip; `sentinel-worker/tests/reuse_run.rs` drives whole attempts through the executor and proves from the job's own output that a served attempt printed nothing and started no sandbox, that an unopted job printed its step output twice, and that a forced attempt did. The store-level test for the fresh flag is `sentinel-store/tests/dispatch.rs::a_forced_run_carries_its_fresh_request_into_every_job_context`.
 - **Confinement and bounds**: `tests/publish.rs` proves a symlink at any component (planted, raced between plan and copy, or checked in) is never followed, a refused entry publishes nothing, the byte cap refuses before staging, and a sparse file stays sparse. `sentinel-worker/tests/k09.rs::publish_runs_with_the_container_stopped` proves the container is gone when publication reads the views. `tests/gc.rs` proves currents are evicted least recently used under the budget, idle entries age out, an entry without a pointer ages by its newest generation, an at-cap generation survives a sweep at the same budget, and bounded passes resume to cover the whole tree while still enforcing the budget.
 
-K03 (atomic publication, leases, one bounded writer per entry, authorized promotion) is covered by the cases above: atomic swap by the torn-read and cancel cases, leases by the eviction cases, the writer bound by the serialization and live-writer cases, and promotion by the trust-pairing, pull-request and publish tests. Runner-mode writes do not go through these generations: a runner-mode job's `actions/cache` entries are whole archives under the worker's `actions/` store, sealed and verified by their own manifests ([cache and artifacts](actions-cache.md#what-it-stores)), so nothing about them is exercised here either.
+K03 (atomic publication, leases, one bounded writer per entry, authorized promotion) is covered by the cases above: atomic swap by the torn-read and cancel cases, leases by the eviction cases, the writer bound by the serialization and live-writer cases, and promotion by the trust-pairing, pull-request and publish tests.
 
 Lease staleness and `writing/` reap boundaries (`tests/gc.rs`), walk-phase cancellation and trust-mismatch refusal (`tests/publish.rs`) and malformed compiler manifests (`tests/compiler.rs`) are covered by their own tests. The mount-gated case reports its skip rather than passing silently; on hosts without `mount(2)` it is left to a staging host's run.
 

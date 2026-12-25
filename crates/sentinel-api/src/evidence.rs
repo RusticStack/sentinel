@@ -1,8 +1,7 @@
 //! The controller's evidence derivation: what the stored log says about a failure.
 //!
-//! Two routes read this one path — the failure context a person reads (`GET /attempts/{id}/failure`)
-//! and the evidence bundle an AI service reads (`GET /attempts/{id}/ai-context`, Y02) — so a
-//! diagnostic means the same thing on both, and the second never reimplements the first's parsing.
+//! Two routes read this one path, the failure context (`GET /attempts/{id}/failure`) and the evidence
+//! bundle (`GET /attempts/{id}/evidence`), so a diagnostic means the same thing on both.
 //! Everything here works on frames the worker already redacted: nothing opens an artifact, and no
 //! unredacted byte enters either answer.
 

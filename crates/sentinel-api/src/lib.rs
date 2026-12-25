@@ -10,16 +10,16 @@ mod http;
 mod login_guard;
 mod mcp;
 mod metrics;
-mod migration;
 mod notices;
 mod oauth;
 mod outcomes;
 mod preview;
 mod refresh;
-mod rollback;
 mod routes;
 mod secret_routes;
+mod streams;
 mod worker_bootstrap;
+mod workflows;
 
 use std::{
     net::SocketAddr,
@@ -66,6 +66,10 @@ const _: () = assert!(
     CONNECTIONS - SUBSCRIBERS >= 16,
     "parked polls must leave connections for everything else"
 );
+/// Event streams open at once. They hold no connection slot, handler permit or thread, so the bound is on what they may
+/// have waiting to be sent and on the reads one commit causes.
+pub const STREAMS: usize = 512;
+pub const STREAMS_PER_USER: usize = 32;
 pub const RESERVED_HANDLERS: usize = WORKERS - TRANSFERS;
 const _: () = assert!(
     RESERVED_HANDLERS >= 2,
@@ -181,6 +185,7 @@ pub(crate) struct State {
     pub intake: Option<sentinel_intake::Waker>,
     pub transfers: Arc<AtomicUsize>,
     pub subscribers: Subscribers,
+    pub streams: Arc<streams::Streams>,
     pub stop: Arc<AtomicBool>,
     pub oauth: oauth::OAuthState,
     pub mcp_sessions: mcp::Sessions,
@@ -262,7 +267,17 @@ impl Drop for Subscriber<'_> {
 pub struct Server {
     addr: SocketAddr,
     issuer: String,
+    /// Before `conns`, which cuts what is open: the streams get a last word first.
+    streams: Goodbye,
     conns: http::Conns,
+}
+
+struct Goodbye(Arc<streams::Streams>);
+
+impl Drop for Goodbye {
+    fn drop(&mut self) {
+        self.0.close();
+    }
 }
 
 impl Server {
@@ -314,6 +329,12 @@ impl Server {
             Arc::clone(&config.objects),
             options.outcomes_every.unwrap_or(outcomes::EVERY),
         )?;
+        let streams = Arc::new(streams::Streams::start(
+            Arc::clone(&config.store),
+            Arc::clone(&config.logs),
+            streams::Tune::DEFAULT,
+        )?);
+        let goodbye = Goodbye(Arc::clone(&streams));
         let state = Arc::new(State {
             auto_join: options.auto_join,
             runner_classes: options.runner_classes,
@@ -333,6 +354,7 @@ impl Server {
             intake: config.intake,
             transfers: Arc::new(AtomicUsize::new(0)),
             subscribers: Subscribers::default(),
+            streams,
             stop: Arc::clone(&stop),
             oauth: oauth::OAuthState::new(issuer.clone()),
             mcp_sessions: mcp::Sessions::default(),
@@ -355,6 +377,7 @@ impl Server {
         Ok(Server {
             addr,
             issuer,
+            streams: goodbye,
             conns,
         })
     }
@@ -373,6 +396,7 @@ impl Server {
     }
 
     pub fn shutdown(self) {
+        drop(self.streams);
         self.conns.close();
     }
 }

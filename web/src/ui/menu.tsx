@@ -1,5 +1,6 @@
 "use client";
 import { Link } from "@/ui/link";
+import type { Route } from "next";
 import { usePathname } from "next/navigation";
 import { useRef, useState } from "react";
 import { explain, post } from "@/api/browser";
@@ -28,7 +29,7 @@ export function MainNav({ className, admin, onGo }: { className: string; admin: 
 }
 
 /** The account, the theme and, on a narrow screen, the navigation. */
-export function Menu({ name, email, admin, theme }: { name: string; email: string | null; admin: boolean; theme: Theme }) {
+export function Menu({ name, email, admin, github, theme }: { name: string; email: string | null; admin: boolean; /** May set up or install the GitHub App. */ github: boolean; theme: Theme }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const [leaving, setLeaving] = useState(false);
   const close = () => dialog.current?.close();
@@ -76,6 +77,16 @@ export function Menu({ name, email, admin, theme }: { name: string; email: strin
             <Button onClick={close}>Close</Button>
           </div>
           <MainNav className="md:hidden" admin={admin} onGo={close} />
+          <ul className="-mx-3">
+            <MenuLink href="/account" onGo={close}>
+              Account
+            </MenuLink>
+            {github ? (
+              <MenuLink href="/setup/github" onGo={close}>
+                GitHub App
+              </MenuLink>
+            ) : null}
+          </ul>
           <ThemeChoice initial={theme} />
           <Button className="w-full" busy={leaving} onClick={signOut}>
             {leaving ? "Signing out…" : "Sign out"}
@@ -83,6 +94,16 @@ export function Menu({ name, email, admin, theme }: { name: string; email: strin
         </div>
       </dialog>
     </>
+  );
+}
+
+function MenuLink({ href, onGo, children }: { href: Route; onGo: () => void; children: string }) {
+  return (
+    <li>
+      <Link href={href} onClick={onGo} className="flex min-h-8 items-center rounded-control px-3 hover:bg-surface">
+        {children}
+      </Link>
+    </li>
   );
 }
 

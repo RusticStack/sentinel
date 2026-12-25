@@ -36,6 +36,7 @@ export default async function AppLayout({ children }: { children: ReactNode }) {
                 name={current.value.me.username ?? "Account"}
                 email={current.value.me.email}
                 admin={admin}
+                github={current.value.me.super_admin || current.value.tenants.some(({ role }) => role === "admin")}
                 theme={themeOf(jar.get(THEME_COOKIE)?.value)}
               />
             ) : null}

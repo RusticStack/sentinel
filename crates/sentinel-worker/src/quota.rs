@@ -33,6 +33,8 @@ use std::{
 pub const FIRST_SAMPLE: Duration = Duration::from_millis(200);
 pub const MIN_INTERVAL: Duration = Duration::from_millis(500);
 pub const MAX_INTERVAL: Duration = Duration::from_secs(5);
+/// The wait before a stop that failed is tried again.
+const STOP_RETRY: Duration = Duration::from_secs(1);
 /// A walk that takes longer than this stops where it is and is reported incomplete.
 pub const WALK_BUDGET: Duration = Duration::from_secs(3);
 /// Directory levels followed (the walk holds one descriptor per level). No real checkout nests this deep, so a
@@ -349,9 +351,14 @@ pub struct Guard {
 
 impl Guard {
     /// Starts watching `roots` against `limit` bytes taken together (0 watches nothing); a root that does not
-    /// exist is not charged. `stop` is called once, from the watcher thread, when they pass the limit; it must end
-    /// the job's processes.
-    pub fn start(roots: Vec<PathBuf>, limit: u64, stop: impl FnOnce() + Send + 'static) -> Guard {
+    /// exist is not charged. `stop` is called from the watcher thread when they pass the limit; it must end the
+    /// job's processes and say whether it did. Until it did, it is called again every [`STOP_RETRY`]: a job over
+    /// its limit that keeps running keeps writing.
+    pub fn start(
+        roots: Vec<PathBuf>,
+        limit: u64,
+        stop: impl FnMut() -> bool + Send + 'static,
+    ) -> Guard {
         let shared = Arc::new(Shared {
             abort: AtomicBool::new(false),
             exceeded: AtomicBool::new(false),
@@ -505,8 +512,8 @@ fn namespace_usage(
 }
 
 /// The bytes `roots` occupy together, stopping once the total passes `limit` or a tree is too deep to follow. A
-/// root that cannot be opened is not over its limit: the steps are ending or it is already gone. Directories the
-/// walk was refused are counted afterwards by `count_refused` in one call, under a time budget of its own, and only
+/// root that is gone is not over its limit: the steps are ending. Directories the walk was refused, a root among
+/// them, are counted afterwards by `count_refused` in one call, under a time budget of its own, and only
 /// when the readable part has not already passed the limit; when that count fails the sample says its figures
 /// are a lower bound.
 fn measure_all(
@@ -523,17 +530,25 @@ fn measure_all(
         timed_out: false,
     };
     for root in roots {
-        if let Ok(usage) = measure_into(
+        match measure_into(
             root,
             limit.saturating_sub(sample.bytes),
             WALK_BUDGET,
             abort,
             &mut refused,
         ) {
-            sample.bytes = sample.bytes.saturating_add(usage.bytes);
-            sample.too_deep |= usage.too_deep;
-            sample.unreadable |= usage.unreadable;
-            sample.timed_out |= usage.timed_out;
+            Ok(usage) => {
+                sample.bytes = sample.bytes.saturating_add(usage.bytes);
+                sample.too_deep |= usage.too_deep;
+                sample.unreadable |= usage.unreadable;
+                sample.timed_out |= usage.timed_out;
+            }
+            // A container's writable layer lies in a directory of a subordinate id.
+            Err(error) if is_denied(&error) => refused.push(Foreign {
+                path: root.clone(),
+                charged: 0,
+            }),
+            Err(_) => {}
         }
         if sample.bytes > limit || sample.too_deep {
             return sample;
@@ -555,7 +570,7 @@ fn measure_all(
     sample
 }
 
-fn watch(shared: &Shared, roots: &[PathBuf], limit: u64, stop: impl FnOnce()) {
+fn watch(shared: &Shared, roots: &[PathBuf], limit: u64, mut stop: impl FnMut() -> bool) {
     let mut wait = FIRST_SAMPLE;
     loop {
         if wait_stopped(shared, wait) {
@@ -576,7 +591,7 @@ fn watch(shared: &Shared, roots: &[PathBuf], limit: u64, stop: impl FnOnce()) {
             shared.used.store(sample.bytes, Ordering::Release);
             shared.too_deep.store(sample.too_deep, Ordering::Release);
             shared.exceeded.store(true, Ordering::Release);
-            stop();
+            while !stop() && !wait_stopped(shared, STOP_RETRY) {}
             return;
         }
         wait = next_interval(started.elapsed());
@@ -699,6 +714,7 @@ mod tests {
         let counted = Arc::clone(&stops);
         let guard = Guard::start(vec![dir.path().to_path_buf()], 1 << 20, move || {
             counted.fetch_add(1, Ordering::SeqCst);
+            true
         });
         let started = Instant::now();
         while guard.exceeded().is_none() && started.elapsed() < Duration::from_secs(15) {
@@ -937,6 +953,7 @@ mod tests {
         let counted = Arc::clone(&stops);
         let guard = Guard::start(vec![dir.path().to_path_buf()], 4 << 20, move || {
             counted.fetch_add(1, Ordering::SeqCst);
+            true
         });
         thread::sleep(FIRST_SAMPLE * 4);
         assert_eq!(guard.exceeded(), None);
@@ -954,6 +971,37 @@ mod tests {
     }
 
     #[test]
+    fn a_stop_that_fails_is_tried_again_until_it_succeeds_or_the_steps_are_over() {
+        let dir = tempfile::tempdir().unwrap();
+        fill(&dir.path().join("data"), 2 << 20);
+        let over = |succeeds_at: usize| {
+            let stops = Arc::new(AtomicUsize::new(0));
+            let counted = Arc::clone(&stops);
+            let guard = Guard::start(vec![dir.path().to_path_buf()], 1 << 20, move || {
+                counted.fetch_add(1, Ordering::SeqCst) + 1 == succeeds_at
+            });
+            (guard, stops)
+        };
+        let (guard, stops) = over(3);
+        let started = Instant::now();
+        while stops.load(Ordering::SeqCst) < 3 {
+            assert!(started.elapsed() < Duration::from_secs(20), "given up");
+            thread::sleep(Duration::from_millis(20));
+        }
+        thread::sleep(STOP_RETRY * 2);
+        drop(guard);
+        assert_eq!(stops.load(Ordering::SeqCst), 3, "stopped is stopped");
+
+        let (guard, stops) = over(usize::MAX);
+        while stops.load(Ordering::SeqCst) == 0 {
+            thread::sleep(Duration::from_millis(20));
+        }
+        let started = Instant::now();
+        drop(guard);
+        assert!(started.elapsed() < STOP_RETRY * 2);
+    }
+
+    #[test]
     fn the_job_tmp_is_charged_with_the_workspace_and_a_missing_root_is_not() {
         let dir = tempfile::tempdir().unwrap();
         let (workspace, tmp) = (dir.path().join("ws"), dir.path().join("ws.tmp"));
@@ -967,6 +1015,7 @@ mod tests {
         let counted = Arc::clone(&stops);
         let guard = Guard::start(vec![workspace, tmp, missing], 4 << 20, move || {
             counted.fetch_add(1, Ordering::SeqCst);
+            true
         });
         let started = Instant::now();
         while guard.exceeded().is_none() && started.elapsed() < Duration::from_secs(15) {
@@ -989,6 +1038,7 @@ mod tests {
         let counted = Arc::clone(&stops);
         let guard = Guard::start(vec![dir.path().to_path_buf()], 1 << 30, move || {
             counted.fetch_add(1, Ordering::SeqCst);
+            true
         });
         let started = Instant::now();
         drop(guard);

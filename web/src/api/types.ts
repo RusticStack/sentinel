@@ -4,6 +4,8 @@
  * field fails a test instead of a page.
  */
 
+export type * from "./types-account.ts";
+
 export type RunId = string;
 export type JobId = string;
 export type AttemptId = string;
@@ -11,7 +13,15 @@ export type AttemptId = string;
 export interface ApiErrorBody {
   code: string;
   message: string;
-  details?: { retry_after_ms?: number; scope?: string; step_up?: boolean; [key: string]: unknown };
+  details?: {
+    retry_after_ms?: number;
+    scope?: string;
+    /** The change needs a recent proof of who is asking; `withStepUp` asks for it. */
+    step_up?: boolean;
+    /** Which refusal this is, where one status has several. The message is for people and may change. */
+    reason?: string;
+    [key: string]: unknown;
+  };
 }
 
 export interface Me {
