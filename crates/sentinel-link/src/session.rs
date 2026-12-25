@@ -2086,8 +2086,11 @@ impl LinkRemote {
         via.ok_or(Error::Lost)?.send(message)
     }
 
-    fn pinned(&self, attempt: AttemptId) -> Option<u64> {
-        self.pins().open.get(&attempt).map(|pin| pin.id)
+    /// The pin of this very artifact: the attempt may already be sending its next one.
+    fn pinned(&self, attempt: AttemptId, name: &str) -> Option<u64> {
+        let pins = self.pins();
+        let pin = pins.open.get(&attempt).filter(|pin| pin.name == name)?;
+        Some(pin.id)
     }
 
     fn unpin(&self, attempt: AttemptId, id: u64) {
@@ -4440,7 +4443,7 @@ impl Reporter {
             reason,
         };
         match &self.bulk {
-            Some(remote) if remote.pinned(attempt).is_none() => {
+            Some(remote) if remote.pinned(attempt, name).is_none() => {
                 remote.begin_artifact(attempt, name, &message)
             }
             _ => self.send_artifact(attempt, &message),
@@ -5101,7 +5104,7 @@ fn handle_bulk_message(
         } => {
             let attempt = AttemptId::from_bytes(attempt).map_err(|_| Error::Protocol("id"))?;
             // Unpinned after the executor has the verdict, or a frame sent in between would fail as a lost connection.
-            let pin = remote.pinned(attempt);
+            let pin = remote.pinned(attempt, &name);
             executor.artifact_verdict(attempt, &name, ArtifactCode::from_u8(code));
             if let Some(pin) = pin {
                 remote.unpin(attempt, pin);
