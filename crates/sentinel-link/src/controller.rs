@@ -2034,13 +2034,14 @@ impl Inner {
                         UnixMillis::steady(),
                         None,
                     )?;
-                    if ended && state.is_terminal() {
+                    if ended {
                         dispatch::log_ended(tx, attempt)?;
                     }
                     Ok(state)
                 })?;
                 self.stats.reports.fetch_add(1, Ordering::Relaxed);
-                if state.is_terminal() {
+                // A job that runs again is back in the queue.
+                if state.is_terminal() || state == sentinel_core::JobState::Queued {
                     self.released(worker, attempt);
                     self.wake();
                 }
@@ -2391,17 +2392,7 @@ impl Inner {
             let bytes = summary
                 .encode()
                 .map_err(|_| sentinel_store::Error::InvalidInput("attempt summary"))?;
-            dispatch::report(
-                tx,
-                worker,
-                attempt,
-                refusal.fence,
-                Event::Failed(sentinel_core::FailureClass::Preparation),
-                Some(&bytes),
-                now,
-                None,
-            )
-            .map(Some)
+            dispatch::refuse(tx, worker, attempt, refusal.fence, &bytes, now).map(Some)
         });
         if let Ok(Some(state)) = settled {
             self.stats.reports.fetch_add(1, Ordering::Relaxed);
@@ -2704,7 +2695,7 @@ impl SessionHandler for Inner {
         let ended = self.log_has_end(worker, attempt);
         let settled = self.write(move |tx| {
             let state = dispatch::abandon(tx, worker, attempt, fence, UnixMillis::steady(), None)?;
-            if ended && state.is_terminal() {
+            if ended {
                 dispatch::log_ended(tx, attempt)?;
             }
             Ok(state)

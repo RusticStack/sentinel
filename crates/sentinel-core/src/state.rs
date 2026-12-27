@@ -144,6 +144,8 @@ pub enum Event {
     LeaseExpired,
     WorkerLost,
     Reconciled,
+    /// The attempt was lost to a fault that is not the job's own, and the job is safe to run again.
+    Requeued(FailureClass),
     Rerun,
 }
 
@@ -208,7 +210,8 @@ impl JobControl {
                 | Event::QueueTimedOut
                 | Event::LockTimedOut
                 | Event::LeaseExpired
-                | Event::WorkerLost,
+                | Event::WorkerLost
+                | Event::Requeued(_),
             )
             | (
                 Actor::Worker(_),
@@ -216,9 +219,13 @@ impl JobControl {
                 | Event::StepsStarted
                 | Event::FinalizationStarted
                 | Event::Passed
-                | Event::Failed(_),
+                | Event::Failed(_)
+                | Event::Requeued(_),
             )
-            | (Actor::Reconciler, Event::LeaseExpired | Event::WorkerLost | Event::Reconciled) => {}
+            | (
+                Actor::Reconciler,
+                Event::LeaseExpired | Event::WorkerLost | Event::Reconciled | Event::Requeued(_),
+            ) => {}
             _ => return Err(TransitionError::Forbidden { actor, event }),
         }
         if let Actor::Worker(presented) = actor
@@ -278,6 +285,10 @@ impl JobControl {
                 JobState::Leased | JobState::Preparing | JobState::Running | JobState::Finalizing,
                 Event::Reconciled,
             ) => JobState::Terminal(FailureClass::Reconciled.outcome()),
+            (
+                JobState::Leased | JobState::Preparing | JobState::Running | JobState::Finalizing,
+                Event::Requeued(class),
+            ) if matches!(class.outcome(), Outcome::InfraFailed) => JobState::Queued,
             (from, event) => return Err(TransitionError::Invalid { from, event }),
         };
         self.state = next;
@@ -381,7 +392,7 @@ mod tests {
         JobState::Terminal(Outcome::Failed),
         JobState::Terminal(Outcome::InfraFailed),
     ];
-    const ALL_EVENTS: [Event; 16] = [
+    const ALL_EVENTS: [Event; 17] = [
         Event::DependenciesSatisfied,
         Event::Skip,
         Event::ConditionFailed,
@@ -397,6 +408,7 @@ mod tests {
         Event::LeaseExpired,
         Event::WorkerLost,
         Event::Reconciled,
+        Event::Requeued(FailureClass::WorkerLost),
         Event::Rerun,
     ];
 
@@ -595,6 +607,19 @@ mod tests {
                         Err(_) => assert_eq!(j, before),
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn only_an_infrastructure_fault_puts_a_held_job_back() {
+        for state in ALL_STATES {
+            for class in [FailureClass::WorkerLost, FailureClass::CommandFailed] {
+                let mut j = at(state, Fence(3));
+                let lost = state.is_worker_owned() && class == FailureClass::WorkerLost;
+                let next = j.apply(Actor::Reconciler, Event::Requeued(class));
+                assert_eq!(next == Ok(JobState::Queued), lost, "{state:?} {class:?}");
+                assert_eq!(j.fence, Fence(3), "the next lease advances it");
             }
         }
     }

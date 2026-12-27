@@ -72,6 +72,7 @@ jobs:                           # 1–64, names [a-z0-9][a-z0-9_-]{0,63}
       workdir: …
       timeout: 30s              # default 1m, at most 5m
     locks: [db/staging]         # ≤ 4 named external resources; see below
+    repeatable: true            # default false: the steps may run again after an infrastructure fault; see below
     secrets: [DEPLOY_TOKEN]     # ≤ 16 names [A-Z_][A-Z0-9_]*; values never appear in YAML
 ```
 
@@ -135,6 +136,21 @@ ready, and is then failed with the failure class `resource_lock` naming the reso
 `lock_wait`; while it waits, the queue lists it with the reason `resource_lock` and the name
 ([API](api.md), [core contracts](core-contracts.md#failure-classes)). A spec whose jobs declare locks is
 stored as run spec format 13 ([compatibility](compatibility.md)).
+
+## Running again after a fault (`repeatable:`)
+
+A job that Sentinel itself lost, because a worker died, a registry did not answer or an artifact could not be stored,
+is run again by itself, at most twice, when that is safe:
+
+- When its worker reports that preparation failed, none of its steps ran, so it always runs again.
+- When steps ran, or a silent worker leaves it unknown whether they did, it runs again only if the job says
+  `repeatable: true`. Say so for a build or a test. Leave it out for a job that deploys, publishes or notifies: its steps
+  could do that twice.
+
+For ten seconds only other workers may take the job; after that the worker that lost it may as well. A step that failed, a
+timeout, a cancelled job and a job that may not have the secrets it asks for are never run again by themselves. Each lost
+attempt keeps its log and its reason, and the run lists them as `lost` on the job ([API](api.md)). After the third attempt
+the job ends `infra_failed`.
 
 ## Source policies (`on:`)
 

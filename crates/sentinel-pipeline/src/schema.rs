@@ -149,6 +149,10 @@ pub struct Job {
     /// identity; a decoded spec states none, and nothing after run creation reads them.
     #[serde(skip)]
     pub locks: Vec<Lock>,
+    /// The steps may run again after an infrastructure fault cut them off or lost their result. Kept as `locks` are:
+    /// only the store reads it.
+    #[serde(skip)]
+    pub repeatable: bool,
     /// Values never appear in YAML; the worker injects a secret only if the repository was granted it.
     pub secrets: Vec<String>,
     /// Never exposed to a step: it authorizes only this job's image pull.
@@ -1846,6 +1850,10 @@ fn job(path: &str, node: &Node, policy: &ResourcePolicy, inputs: &Inputs) -> Res
         None => Vec::new(),
         Some(n) => locks(&map.child("locks"), n)?,
     };
+    let repeatable = match map.take("repeatable") {
+        None => false,
+        Some(n) => expect_bool(&map.child("repeatable"), n)?,
+    };
     let registry_auth = match map.take("registry_auth") {
         None => None,
         Some(n) => {
@@ -2007,6 +2015,7 @@ fn job(path: &str, node: &Node, policy: &ResourcePolicy, inputs: &Inputs) -> Res
             cache,
             artifacts,
             locks,
+            repeatable,
             secrets,
             registry_auth,
             outputs,

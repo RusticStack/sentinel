@@ -15,7 +15,7 @@ use sentinel_store::{
     auth::{self, Authority, NamespaceKind, provisioning},
     dispatch::{self, Capacity, WaitReason},
     provenance::{self, Provenance},
-    runs,
+    runs, status,
     tenancy::{self, PoolKind},
     workers::{self, Presentation},
 };
@@ -2256,4 +2256,176 @@ fn a_beat_that_names_a_settling_attempt_confirms_its_verdict_and_keeps_its_lease
             .unwrap();
     assert!(expired.is_empty());
     assert_eq!(s.free(), 0);
+}
+
+const CHAIN: &str = "schema: 1\non: {push: {}}\njobs:\n  first:\n    image: a@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n    resources: {cpu: 1, memory: 1GiB}\n    steps: [{id: a, run: ./a}]\n  second:\n    needs: [first]\n    image: a@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n    resources: {cpu: 1, memory: 1GiB}\n    steps: [{id: b, run: ./b}]\n";
+
+/// Takes the job as far as `phases` say and ends the attempt with `end`.
+fn end_with(
+    f: &Fixture,
+    w: WorkerId,
+    offer: &dispatch::Offer,
+    phases: &[Event],
+    end: Event,
+    now: UnixMillis,
+) -> JobState {
+    let (attempt, fence, phases) = (offer.attempt, offer.fence, phases.to_vec());
+    f.store
+        .writer()
+        .write(move |tx| {
+            for event in phases {
+                dispatch::report(tx, w, attempt, fence, event, None, now, None)?;
+            }
+            match end {
+                Event::Failed(_) => {
+                    let summary = AttemptSummary::default().encode().unwrap();
+                    dispatch::report(tx, w, attempt, fence, end, Some(&summary), now, None)
+                }
+                _ => dispatch::finish(tx, attempt, Actor::Reconciler, end, now, None),
+            }
+        })
+        .unwrap()
+}
+
+const INFRA: JobState = JobState::Terminal(Outcome::InfraFailed);
+const UNPREPARED: Event = Event::Failed(FailureClass::Preparation);
+
+#[test]
+fn a_job_that_never_began_runs_again_elsewhere_first_and_at_most_twice() {
+    let f = fixture();
+    let (broken, other) = (worker(&f, f.pool, ROOMY), worker(&f, f.pool, ROOMY));
+    let (run_id, jobs) = run(&f, CHAIN, at(1_000));
+    let preparing = [Event::PreparationStarted];
+
+    let first = hold(&f, broken, at(2_000));
+    let next = end_with(&f, broken, &first, &preparing, UNPREPARED, at(3_000));
+    assert_eq!(next, JobState::Queued);
+    assert_eq!(
+        state(&f, jobs[1]),
+        JobState::Blocked,
+        "its need has no outcome yet"
+    );
+    let tenant = f.tenant;
+    let summary = f
+        .store
+        .read(|c| dispatch::attempt_summary(c, tenant, first.attempt))
+        .unwrap();
+    assert!(summary.is_some(), "why it was lost can still be read");
+    assert_eq!(place(&f, broken, f.pool, at(3_000)), None);
+
+    let second = hold(&f, other, at(3_000));
+    assert!(second.fence > first.fence);
+    let next = end_with(&f, other, &second, &preparing, UNPREPARED, at(4_000));
+    assert_eq!(next, JobState::Queued);
+    let lost = || {
+        let run = f.store.read(|c| status::run(c, tenant, run_id)).unwrap();
+        run.jobs[0].lost.clone()
+    };
+    let class = FailureClass::Preparation;
+    assert_eq!(lost(), [(second.attempt, class), (first.attempt, class)]);
+
+    // The worker that lost it last gets it when nobody else has taken it.
+    let later = 4_000 + dispatch::LOST_ELSEWHERE_MS;
+    assert_eq!(place(&f, other, f.pool, at(later - 1)), None);
+    let third = hold(&f, other, at(later));
+    let next = end_with(&f, other, &third, &preparing, UNPREPARED, at(later + 1));
+    assert_eq!(next, INFRA);
+    assert_eq!(state(&f, jobs[1]), JobState::Terminal(Outcome::Skipped));
+    assert_eq!(lost(), [(second.attempt, class), (first.attempt, class)]);
+
+    // Somebody who asks for a rerun starts the count over.
+    let job = jobs[0];
+    let writer = f.store.writer();
+    writer
+        .write(move |tx| runs::rerun_job(tx, tenant, job, at(later + 2)))
+        .unwrap();
+    assert_eq!(lost(), []);
+    let fourth = hold(&f, other, at(later + 2));
+    let next = end_with(&f, other, &fourth, &preparing, UNPREPARED, at(later + 3));
+    assert_eq!(next, JobState::Queued);
+}
+
+#[test]
+fn a_job_whose_steps_may_have_run_runs_again_only_when_the_pipeline_says_they_may() {
+    let repeatable = CHAIN.replacen("    steps:", "    repeatable: true\n    steps:", 1);
+    let running = [Event::PreparationStarted, Event::StepsStarted];
+    let finalizing = [
+        Event::PreparationStarted,
+        Event::StepsStarted,
+        Event::FinalizationStarted,
+    ];
+    let cases: [(&str, &[Event], Event); 7] = [
+        // The word that the steps started may be what was lost.
+        ("silent before it said more", &[], Event::LeaseExpired),
+        ("silent while preparing", &running[..1], Event::LeaseExpired),
+        ("lost at a step", &running, Event::WorkerLost),
+        ("restarted at a step", &running, Event::Reconciled),
+        (
+            "runtime fault",
+            &running,
+            Event::Failed(FailureClass::Runtime),
+        ),
+        ("a later step could not be prepared", &running, UNPREPARED),
+        (
+            "result lost",
+            &finalizing,
+            Event::Failed(FailureClass::Publication),
+        ),
+    ];
+    for (why, phases, end) in cases {
+        for (yaml, expected) in [(CHAIN, INFRA), (&repeatable, JobState::Queued)] {
+            let f = fixture();
+            let w = worker(&f, f.pool, ROOMY);
+            run(&f, yaml, at(1_000));
+            let offer = hold(&f, w, at(2_000));
+            assert_eq!(
+                end_with(&f, w, &offer, phases, end, at(3_000)),
+                expected,
+                "{why}"
+            );
+            let free = f.store.read(|c| dispatch::free_capacity(c, w)).unwrap();
+            assert_eq!(free, ROOMY, "{why}");
+        }
+    }
+}
+
+#[test]
+fn a_failure_of_the_job_a_cancel_and_a_refusal_are_not_run_again() {
+    let repeatable = CHAIN.replacen("    steps:", "    repeatable: true\n    steps:", 1);
+    let running = [Event::PreparationStarted, Event::StepsStarted];
+    let setup = || {
+        let f = fixture();
+        let w = worker(&f, f.pool, ROOMY);
+        let (_, jobs) = run(&f, &repeatable, at(1_000));
+        let offer = hold(&f, w, at(2_000));
+        (f, w, jobs[0], offer)
+    };
+    for class in [
+        FailureClass::CommandFailed,
+        FailureClass::OutOfMemory,
+        FailureClass::ExecutionTimeout,
+    ] {
+        let (f, w, _, offer) = setup();
+        let next = end_with(&f, w, &offer, &running, Event::Failed(class), at(3_000));
+        assert_eq!(next, JobState::Terminal(class.outcome()));
+    }
+    let (f, w, job, offer) = setup();
+    let tenant = f.tenant;
+    f.store
+        .writer()
+        .write(move |tx| dispatch::cancel(tx, tenant, job, at(2_500)))
+        .unwrap();
+    assert_eq!(
+        end_with(&f, w, &offer, &running, Event::LeaseExpired, at(3_000)),
+        INFRA
+    );
+
+    let (f, w, _, offer) = setup();
+    let (attempt, fence) = (offer.attempt, offer.fence);
+    let summary = AttemptSummary::default().encode().unwrap();
+    let refused = f
+        .store
+        .writer()
+        .write(move |tx| dispatch::refuse(tx, w, attempt, fence, &summary, at(3_000)));
+    assert_eq!(refused.unwrap(), INFRA);
 }

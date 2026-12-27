@@ -208,7 +208,7 @@ pub const MIGRATIONS: &[(u32, &str)] = &[
     (92, include_str!("migrations/092_secret_destruction.sql")),
     (93, include_str!("migrations/093_run_feed.sql")),
     (94, include_str!("migrations/094_ui.sql")),
-    (95, include_str!("migrations/095_attempt_freed.sql")),
+    (95, include_str!("migrations/095_attempt_ends.sql")),
 ];
 
 pub const LATEST: u32 = MIGRATIONS[MIGRATIONS.len() - 1].0;

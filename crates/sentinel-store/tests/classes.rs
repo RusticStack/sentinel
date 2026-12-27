@@ -782,6 +782,17 @@ fn database_at_latest_without_classes(path: &Path) {
          DROP INDEX provenance_by_delivery;
          DROP TRIGGER attempt_failure_expired; DROP TABLE attempt_failures; DROP TABLE repo_days;
          DROP INDEX attempts_released_by_worker;
+         DROP TRIGGER attempt_update; DROP INDEX attempts_held_by_worker;
+         DROP INDEX attempts_held_by_repo; DROP INDEX attempts_held_by_lease;
+         ALTER TABLE attempts DROP COLUMN freed_ms;
+         ALTER TABLE attempts DROP COLUMN failure_class;
+         ALTER TABLE jobs DROP COLUMN repeatable;
+         ALTER TABLE jobs DROP COLUMN lost_reruns;
+         ALTER TABLE jobs DROP COLUMN lost_worker;
+         CREATE TRIGGER attempt_update BEFORE UPDATE ON attempts BEGIN SELECT 1; END;
+         CREATE INDEX attempts_held_by_worker ON attempts(worker_id);
+         CREATE INDEX attempts_held_by_repo ON attempts(repo_id);
+         CREATE INDEX attempts_held_by_lease ON attempts(lease_until_ms);
          DROP INDEX provenance_by_sender; DROP INDEX provenance_by_actor; DROP INDEX provenance_by_branch;
          ALTER TABLE run_provenance DROP COLUMN sender_id;
          ALTER TABLE webhook_deliveries DROP COLUMN sender_id;

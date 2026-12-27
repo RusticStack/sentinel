@@ -51,6 +51,7 @@ Outcomes, in aggregation precedence from lowest to highest: `passed`, `skipped`,
 | `LeaseExpired` | controller, reconciler | leased … finalizing | infra_failed |
 | `WorkerLost` | controller, reconciler | leased … finalizing | infra_failed |
 | `Reconciled` | reconciler | leased … finalizing | infra_failed |
+| `Requeued(class)` | worker, controller, reconciler | leased … finalizing | queued (fence unchanged); in place of the event that would end the job `infra_failed`, when it [runs again by itself](pipeline-schema.md#running-again-after-a-fault-repeatable) |
 | `Rerun` | controller | any terminal, cancel not requested | queued (fence unchanged) |
 
 `ConditionFailed` ends a blocked job whose `if` could not be evaluated when its dependencies finished; the compiler types every condition, so it is reachable only from a run spec stored before conditions were typed or from a corrupt one, and it exists so that case is a visible failure instead of a silent skip or a silent run.

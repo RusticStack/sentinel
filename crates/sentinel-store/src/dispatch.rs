@@ -21,7 +21,7 @@ use sentinel_protocol::{
 use crate::{
     Error, Result, artifacts,
     auth::repo_query,
-    codec::{READY, TERMINAL_BASE, decode_state},
+    codec::{READY, TERMINAL_BASE, decode_state, encode_failure, encode_state},
     jobs,
     logs::LogStore,
     runs::{self, ResolvedImage},
@@ -576,6 +576,7 @@ macro_rules! candidates_sql {
                AND ",
             group_free_sql!(),
             "
+               AND (j.lost_worker IS NULL OR j.lost_worker <> :worker OR j.queued_ms <= :lost_before)
                AND ",
             locks_free_sql!(),
             "
@@ -1210,6 +1211,8 @@ impl Placement<'_, '_> {
             ":far_memory": far.memory_bytes,
             ":far_disk": far.disk_bytes,
             ":now": self.now.0,
+            ":worker": self.worker.as_bytes(),
+            ":lost_before": self.now.0.saturating_sub(LOST_ELSEWHERE_MS),
         })?;
         let mut seen = 0;
         while let Some(r) = rows.next()? {
@@ -1730,6 +1733,52 @@ pub fn finish(
     advance(tx, attempt, actor, event, now, logs, Machine::Free)
 }
 
+/// How often a job lost to an infrastructure fault runs again by itself before it ends `infra_failed`.
+pub const MAX_LOST_RERUNS: i64 = 2;
+
+/// How long only other workers may take a job from the one that just lost it. A broken worker would otherwise be the
+/// first with room for it, and a registry that is away for a moment is asked again when it may be back.
+pub const LOST_ELSEWHERE_MS: i64 = 10_000;
+
+/// Whether an attempt that ends like this is followed by another one without anybody asking.
+///
+/// The fault has to be Sentinel's (`infra_failed`), nobody may have asked for a cancel, and running the job again has
+/// to be safe. It is when none of its steps ran, which only the worker knows: it reports `Preparation` as the whole end
+/// of an attempt ([`Machine::Free`]) from before the first step. Of a worker that fell silent nobody knows how far it
+/// came, because the word that the steps started may be what was lost. Then, and when the steps did run, the pipeline
+/// has to say that they are `repeatable`.
+fn runs_again(
+    tx: &Transaction<'_>,
+    job: JobId,
+    event: Event,
+    machine: Machine,
+) -> Result<Option<FailureClass>> {
+    let Some(class) = jobs::failure_of(event)
+        .filter(|class| class.outcome() == sentinel_core::Outcome::InfraFailed)
+    else {
+        return Ok(None);
+    };
+    let untouched = class == FailureClass::Preparation && machine == Machine::Free;
+    let again: bool = tx
+        .prepare_cached(
+            "SELECT cancel_requested = 0 AND lost_reruns < ?2
+                    AND (repeatable = 1 OR (?3 AND state_code IN (?4, ?5))) AND NOT ?6
+             FROM jobs WHERE id = ?1",
+        )?
+        .query_row(
+            params![
+                job.as_bytes(),
+                MAX_LOST_RERUNS,
+                untouched,
+                encode_state(JobState::Leased),
+                encode_state(JobState::Preparing),
+                machine == Machine::Refused,
+            ],
+            |r| r.get(0),
+        )?;
+    Ok(again.then_some(class))
+}
+
 /// Whether a worker that reports the end of an attempt is also done with it.
 ///
 /// An attempt ends in two steps, so that nobody waits for a verdict while the worker puts away what the job left:
@@ -1759,6 +1808,8 @@ pub fn finish(
 enum Machine {
     Free,
     Settling,
+    /// As `Free`, by the controller's own decision, which the next attempt would meet again.
+    Refused,
 }
 
 /// Gives back what an attempt whose job has ended still reserves; `false` when there is none.
@@ -1823,13 +1874,26 @@ fn advance(
             event = Event::Failed(FailureClass::Publication);
         }
     }
-    let next = jobs::transition(tx, tenant, job, actor, event, now)?;
-    if !next.is_terminal() {
+    let again = runs_again(tx, job, event, machine)?;
+    let next = if let Some(class) = again {
+        // The times are the lost attempt's; the job waits from now.
+        tx.prepare_cached(
+            "UPDATE jobs SET queued_ms = NULL, leased_ms = NULL, preparing_ms = NULL, running_ms = NULL,
+                 finalizing_ms = NULL, lost_reruns = lost_reruns + 1,
+                 lost_worker = (SELECT worker_id FROM attempts WHERE id = ?2)
+             WHERE id = ?1",
+        )?
+        .execute(params![job.as_bytes(), attempt.as_bytes()])?;
+        jobs::transition(tx, tenant, job, actor, Event::Requeued(class), now)?
+    } else {
+        jobs::transition(tx, tenant, job, actor, event, now)?
+    };
+    if !finishing {
         return Ok(next);
     }
     let ended = logs.is_some_and(|l| l.has_end(run, job, attempt));
     tx.prepare_cached(
-        "UPDATE attempts SET released_ms = ?2, freed_ms = CASE WHEN ?4 THEN ?2 END,
+        "UPDATE attempts SET released_ms = ?2, freed_ms = CASE WHEN ?4 THEN ?2 END, failure_class = ?5,
              log_state = CASE WHEN log_state = 0 THEN ?3 ELSE log_state END
          WHERE id = ?1",
     )?
@@ -1842,7 +1906,8 @@ fn advance(
             LogState::Incomplete
         }
         .code(),
-        machine == Machine::Free,
+        machine != Machine::Settling,
+        jobs::failure_of(event).map(encode_failure),
     ])?;
     for decl in &missing {
         artifacts::record(
@@ -1863,7 +1928,9 @@ fn advance(
             now,
         )?;
     }
-    release_dependents_with(tx, tenant, run, now, &mut spec)?;
+    if next.is_terminal() {
+        release_dependents_with(tx, tenant, run, now, &mut spec)?;
+    }
     Ok(next)
 }
 
@@ -2228,6 +2295,22 @@ pub fn report(
     )
 }
 
+/// The end of a job the controller will not give what it needs to start. It does not run again by itself.
+pub fn refuse(
+    tx: &Transaction<'_>,
+    worker: WorkerId,
+    attempt: AttemptId,
+    fence: Fence,
+    summary: &[u8],
+    now: UnixMillis,
+) -> Result<JobState> {
+    let (event, machine) = (Event::Failed(FailureClass::Preparation), Machine::Refused);
+    let summary = Some(summary);
+    judged(
+        tx, worker, attempt, fence, event, summary, now, None, machine,
+    )
+}
+
 /// The end of the job, from a worker that still has to put away what it left: [`settled`] follows.
 pub fn verdict(
     tx: &Transaction<'_>,
@@ -2338,13 +2421,16 @@ fn judged(
         event => event,
     };
     let summary = summary.filter(|s| s.len() <= MAX_SUMMARY_BYTES);
+    let ends = matches!(event, Event::Passed | Event::Failed(_));
     let next = advance(tx, attempt, Actor::Worker(fence), event, now, logs, machine)?;
     if let Some(summary) = summary
-        && next.is_terminal()
+        && ends
     {
         // The job's declared outputs commit with the transition that ended it, under the same fence, so the jobs
         // that need it read exactly what this attempt wrote.
-        if let Ok(decoded) = AttemptSummary::decode(summary) {
+        if next.is_terminal()
+            && let Ok(decoded) = AttemptSummary::decode(summary)
+        {
             crate::outputs::record(tx, attempt, fence, &decoded.outputs)?;
         }
         tx.prepare_cached("UPDATE attempts SET summary = ?2 WHERE id = ?1 AND summary IS NULL")?

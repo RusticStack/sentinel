@@ -1151,6 +1151,9 @@ pub(crate) fn run_json(view: &status::RunStatus, logs: bool) -> Value {
                 .map(|(id, name)| json!({ "id": id.to_string(), "name": name })),
             "usual_ms": j.usual_ms,
             "failure_pending": j.failure_pending,
+            "lost": j.lost.iter().map(|(attempt, class)| json!({
+                "attempt": attempt.to_string(), "failure_class": class.as_str(),
+            })).collect::<Vec<_>>(),
         });
             if logs {
                 job["failure"] = j.failure.as_deref()

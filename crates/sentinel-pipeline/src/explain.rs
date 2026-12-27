@@ -63,6 +63,8 @@ pub struct JobExplanation {
     pub caches: Vec<CacheExplanation>,
     pub artifacts: Vec<String>,
     pub locks: Vec<LockExplanation>,
+    /// The steps may run again after an infrastructure fault.
+    pub repeatable: bool,
     pub secrets: Vec<String>,
     /// The step outputs this job publishes to the jobs that need it.
     pub outputs: Vec<String>,
@@ -325,6 +327,7 @@ impl Explanation {
                         wait_secs: lock.wait_secs,
                     })
                     .collect(),
+                repeatable: s.repeatable,
                 secrets: s.secrets.clone(),
                 outputs: s.outputs.clone(),
                 handoff: s
@@ -490,6 +493,9 @@ impl Explanation {
                     "  lock {} (exclusive, waits at most {}s)",
                     lock.name, lock.wait_secs
                 );
+            }
+            if j.repeatable {
+                let _ = writeln!(s, "  runs again after an infrastructure fault");
             }
             if !j.secrets.is_empty() {
                 let _ = writeln!(s, "  secrets: {}", j.secrets.join(", "));

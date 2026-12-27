@@ -15,7 +15,7 @@ Nothing about a lease, a reservation, an offer or a log lives only in memory. A 
 
 One transaction, before the listener binds. `Controller::reconciled()` reports the counts and `link_listening` logs them. Log files with a torn tail are cut on first open ([logs](logs.md)) and the worker, whose cursor never passed the missing frame, resends it.
 
-**Nothing found this way is re-queued if it may have run.** The plan forbids replaying uncertain side-effecting work; an infrastructure failure with a rerun available to the operator is the honest outcome.
+**What is found this way and may have run is re-queued only when its pipeline says it is [repeatable](pipeline-schema.md#running-again-after-a-fault-repeatable).** Otherwise the outcome is an infrastructure failure with a rerun available to the operator.
 
 ## The worker keeps a marker
 
@@ -30,7 +30,7 @@ On start, before a single offer is taken, `recovery::recover`:
 
 Once the session is up, each leftover is handed to the controller on a recovery thread: the spool's frames are delivered from the cursor and the log closed (the attempt is still held, so they are accepted — or refused if its lease already expired, in which case the spool is dropped), then `Abandon { attempt, fence }`, then the marker goes. `Notice::Abandoned { log_delivered }` says what happened — and says it truthfully: a leftover whose spool is missing reports `true` only when its marker carried `ended`, never by default. If the session is lost midway, the leftover waits for the next attach.
 
-`dispatch::abandon` requires the attempt to be held by that worker under that fence — a stale claim or a foreign worker is refused — and then: an attempt that was **acknowledged** is `Reconciled` (`infra_failed`); one that was only offered lapses back to the queue (or ends `canceled` if that was requested meanwhile). The steps are never run again by this path.
+`dispatch::abandon` requires the attempt to be held by that worker under that fence — a stale claim or a foreign worker is refused — and then: an attempt that was **acknowledged** is `Reconciled` (`infra_failed`); one that was only offered lapses back to the queue (or ends `canceled` if that was requested meanwhile). The steps run again only for a [repeatable](pipeline-schema.md#running-again-after-a-fault-repeatable) job.
 
 The spool keeps what it needs across the restart: gaps it declared (a bound, a failed write) are recovered from the sequence jumps between stored frames and from a small `declared` file for a refused tail, so a truncated log is never delivered as complete; and the next sequence is never below one the controller acknowledged, whose frame an unsynced tail may have lost — the controller would otherwise take a new frame for a duplicate. A process crash loses nothing the spool wrote; a power cut can take what was written since the last sync (at most `SYNC_EVERY` writes), and a tail it left zero-filled is cut like a torn one.
 
