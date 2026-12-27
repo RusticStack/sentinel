@@ -1,5 +1,6 @@
 //! Caches are sealed after a job's verdict, and the verdict is what starts the jobs that need it. A job that restores
-//! an entry one of its needs is still sealing here waits for that seal, so it finds what its need left.
+//! an entry one of its needs is still sealing here waits for that seal, so it finds what its need left. Where an entry
+//! has nothing to restore yet, any job waits for the one that is sealing it: that ends sooner than doing without.
 
 use std::{
     mem::DropGuard,
@@ -54,20 +55,21 @@ impl Seals {
         })
     }
 
-    /// Returns when none of `needs`, jobs of `run`, is sealing `entry` any more, or at `until`, or when `cancel` is set.
+    /// Returns when none of `needs`, jobs of `run`, is sealing `entry` any more, or with `empty` when nobody is, or at
+    /// `until`, or when `cancel` is set.
     pub fn wait<'n>(
         &self,
         run: RunId,
         needs: impl Iterator<Item = &'n str> + Clone,
         entry: &Path,
+        empty: bool,
         until: Instant,
         cancel: &AtomicBool,
     ) {
         let mut held = self.held();
-        while held
-            .iter()
-            .any(|h| h.run == run && h.entry == entry && needs.clone().any(|need| need == h.job))
-            && Instant::now() < until
+        while held.iter().any(|h| {
+            h.entry == entry && (empty || h.run == run && needs.clone().any(|need| need == h.job))
+        }) && Instant::now() < until
             && !cancel.load(Ordering::Acquire)
         {
             held = self
@@ -93,12 +95,20 @@ mod tests {
         let sealing = seals.announce(AttemptId::new(), run, "install", vec![entry.clone()]);
         let never = AtomicBool::new(false);
         let until = Instant::now() + LONG;
-        seals.wait(RunId::new(), ["install"].into_iter(), &entry, until, &never);
-        seals.wait(run, ["lint"].into_iter(), &entry, until, &never);
+        seals.wait(
+            RunId::new(),
+            ["install"].into_iter(),
+            &entry,
+            false,
+            until,
+            &never,
+        );
+        seals.wait(run, ["lint"].into_iter(), &entry, false, until, &never);
         seals.wait(
             run,
             ["install"].into_iter(),
             Path::new("/cache/other"),
+            true,
             until,
             &never,
         );
@@ -107,7 +117,14 @@ mod tests {
         let done = AtomicBool::new(false);
         std::thread::scope(|scope| {
             scope.spawn(|| {
-                seals.wait(run, ["lint", "install"].into_iter(), &entry, until, &never);
+                seals.wait(
+                    run,
+                    ["lint", "install"].into_iter(),
+                    &entry,
+                    false,
+                    until,
+                    &never,
+                );
                 assert!(
                     done.load(Ordering::Acquire),
                     "returned before the seal ended"
@@ -118,6 +135,27 @@ mod tests {
             drop(sealing);
         });
         assert!(Instant::now() < until);
+    }
+
+    #[test]
+    fn any_job_waits_for_the_first_content_of_an_entry() {
+        let seals = Seals::default();
+        let entry = PathBuf::from("/cache/deps");
+        let sealing = seals.announce(AttemptId::new(), RunId::new(), "build", vec![entry.clone()]);
+        let done = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let (until, never) = (Instant::now() + LONG, AtomicBool::new(false));
+                seals.wait(RunId::new(), [].into_iter(), &entry, true, until, &never);
+                assert!(
+                    done.load(Ordering::Acquire),
+                    "returned before the seal ended"
+                );
+            });
+            std::thread::sleep(Duration::from_millis(100));
+            done.store(true, Ordering::Release);
+            drop(sealing);
+        });
     }
 
     #[test]
@@ -132,6 +170,7 @@ mod tests {
             run,
             ["install"].into_iter(),
             &entry,
+            false,
             soon,
             &AtomicBool::new(false),
         );
@@ -140,6 +179,7 @@ mod tests {
             run,
             ["install"].into_iter(),
             &entry,
+            true,
             began + LONG,
             &canceled,
         );

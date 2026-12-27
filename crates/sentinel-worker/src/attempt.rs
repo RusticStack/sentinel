@@ -1187,6 +1187,10 @@ fn join_checkout(co: &mut Option<CheckoutThread>, summary: &mut AttemptSummary) 
     Ok(())
 }
 
+/// How long a job waits for the first content of a cache that a job it does not need is sealing. Sealing takes about a second for each
+/// gigabyte; what takes longer than this may cost more than it saves.
+const EMPTY_CACHE_PATIENCE: Duration = Duration::from_secs(30);
+
 #[allow(clippy::too_many_arguments)]
 fn restore_caches(
     root: &Path,
@@ -1262,7 +1266,11 @@ fn restore_caches(
             );
             let needs = job.context.needs.iter().map(|(name, _)| name.as_str());
             let until = Instant::now() + sentinel_cache::publish::CACHE_PUBLISH_TIMEOUT;
-            seals.wait(job.context.run, needs, &entry, until, cancel);
+            seals.wait(job.context.run, needs.clone(), &entry, false, until, cancel);
+            if !entry.join(sentinel_cache::scope::CURRENT_NAME).exists() {
+                let until = Instant::now() + EMPTY_CACHE_PATIENCE;
+                seals.wait(job.context.run, needs, &entry, true, until, cancel);
+            }
         }
         Some(sentinel_cache::restore::restore_remote(
             env, decl, key, scope, &owner, remote,
@@ -2767,6 +2775,48 @@ mod tests {
                 ..
             }]
         ));
+    }
+
+    #[test]
+    fn a_job_right_behind_the_first_one_finds_the_cache_that_one_is_still_sealing() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("worker");
+        let seals = Seals::default();
+        let restore = |job: &mut Job, ws: &Path| {
+            fs::create_dir_all(ws).unwrap();
+            fs::write(ws.join("f.lock"), b"locked").unwrap();
+            let declared = job.spec.pipeline.jobs[0].spec.cache.clone();
+            let image = format!("example.test/i@{}", job.digest);
+            restore_caches(
+                &root,
+                job,
+                &declared,
+                ws,
+                SystemTime::now(),
+                &image,
+                None,
+                Some(&seals),
+                false,
+                &Cancel::default(),
+            );
+        };
+        let (mut first, mut second) = (job(spec()), job(spec()));
+        second.context.tenant = first.context.tenant;
+        second.context.repo = first.context.repo;
+        let ws = temp.path().join("first");
+        restore(&mut first, &ws);
+        fs::write(ws.join("vendor/lib"), b"new").unwrap();
+        let entry = first.caches[0].entry_dir(&root.join(sentinel_cache::CACHE_DIR));
+        let sealing = seals.announce(first.attempt, first.context.run, "build", vec![entry]);
+        std::thread::scope(|scope| {
+            scope.spawn(|| restore(&mut second, &temp.path().join("second")));
+            std::thread::sleep(Duration::from_millis(200));
+            let flag: Cancel = Arc::new(AtomicBool::new(false));
+            let notes = Notes::default();
+            publish_caches(&root, &mut first, &Verdict::Passed, None, &notes, &flag);
+            drop(sealing);
+        });
+        std::assert_matches!(second.caches[0].outcome, sentinel_cache::Outcome::Hit(_));
     }
 
     #[test]
