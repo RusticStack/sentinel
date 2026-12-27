@@ -296,6 +296,7 @@ fn secret_delivery_holds_its_boundaries_in_rootless_podman() {
         format!("FROM {IMAGE}@{DIGEST}\nRUN echo {marker} > /private.txt\nUSER 65534:65534\n"),
     )
     .unwrap();
+    podman_ok(&["pull", "-q", &format!("{IMAGE}@{DIGEST}")]);
     let tag = format!("127.0.0.1:{port}/acme/private:1");
     podman_ok(&[
         "build",
@@ -469,6 +470,7 @@ fn secret_delivery_holds_its_boundaries_in_rootless_podman() {
         ("TOKEN", b"declared-step-secret-xyz".to_vec()),
         ("BIG", big.clone().into_bytes()),
         ("CERT", cert.as_bytes().to_vec()),
+        ("KEY", cert.as_bytes().to_vec()),
         ("OCI_AUTH", good_auth.clone().into_bytes()),
     ];
     for (name, value) in values {
@@ -512,13 +514,13 @@ jobs:
   isolated:
     image: {IMAGE}@{DIGEST}
     resources: {{ cpu: 1, memory: 128MiB }}
-    secrets: [TOKEN, BIG, CERT]
+    secrets: [TOKEN, BIG, CERT, KEY]
     steps:
       - id: plant
         run: '{watcher}'
       - id: use
-        run: 'test \"$TOKEN\" = declared-step-secret-xyz && test ${{#BIG}} -eq 65000 && grep -q line-two-secret /run/sentinel-secrets/tls/cert.pem && test \"$(ulimit -c)\" = 0 && test \"$(ulimit -Hc)\" = 0 && sleep 1'
-        secrets: [TOKEN, BIG]
+        run: 'test \"$TOKEN\" = declared-step-secret-xyz && test ${{#BIG}} -eq 65000 && grep -q line-two-secret /run/sentinel-secrets/tls/cert.pem && printf %s \"$KEY\" | cmp - /run/sentinel-secrets/tls/cert.pem && test \"$(ulimit -c)\" = 0 && test \"$(ulimit -Hc)\" = 0 && sleep 1'
+        secrets: [TOKEN, BIG, KEY]
         secret_files: {{ CERT: tls/cert.pem }}
       - id: check
         run: 'test ! -s /tmp/stolen || {{ echo leaked; exit 7; }}'

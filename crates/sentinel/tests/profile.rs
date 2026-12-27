@@ -24,18 +24,17 @@ use sentinel::{
 use sentinel_protocol::oauth::{DeviceAuthorization, Metadata, TokenResponse};
 use serde_json::{Value, json};
 
-const SCOPES: [&str; 11] = [
+const SCOPES: [&str; 10] = [
     "runs:read",
     "runs:write",
     "logs:read",
     "artifacts:read",
     "cache:read",
-    "cache:write",
+    "artifacts:write",
     "secrets:metadata",
     "secrets:write",
     "tenant:admin",
     "platform:admin",
-    "artifacts:write",
 ];
 
 fn token(prefix: &str, n: u64) -> String {

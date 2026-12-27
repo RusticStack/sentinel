@@ -33,7 +33,7 @@ use sentinel_protocol::{
     logs::Frame,
 };
 use sentinel_store::{
-    Connection, Error as StoreError, Store, Wake, auth as authz,
+    Changes, Connection, Error as StoreError, Store, Wake, auth as authz,
     logs::{Followed, LogStore, Position},
     objects::Objects,
     retention, status,
@@ -784,8 +784,8 @@ impl Server {
         // Armed before the generation is compared: a change from here on ends the sleep. While a look is due anyway
         // nothing is armed, so a burst of commits makes one wake and one look.
         pending = pending
-            || (self.follows() && self.store.changes().arm() != self.commits)
-            || (listening && self.store.touched().changes().arm() != self.touches)
+            || (self.follows() && moved(self.store.changes(), self.commits))
+            || (listening && moved(self.store.touched().changes(), self.touches))
             || (tails && {
                 let appends = self.logs.changes().arm();
                 self.streams.values().any(|s| {
@@ -1180,6 +1180,12 @@ impl Server {
         }
         self.streams.clear();
     }
+}
+
+/// Whether something changed since. Only if nothing did is the next change armed to end the sleep: one that is known
+/// already would let every commit until the next look wake this thread for nothing.
+fn moved(changes: &Changes, since: u64) -> bool {
+    changes.generation() != since || changes.arm() != since
 }
 
 /// `over` is the latest end of an attempt whose log is late. `known` is there when somebody's access changed.

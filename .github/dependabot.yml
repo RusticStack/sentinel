@@ -12,11 +12,17 @@ updates:
     groups:
       cargo:
         update-types: [minor, patch]
+    ignore:
+      # Bindings only: a newer major is a second copy until rustix, tempfile and ctrlc take it too.
+      - dependency-name: windows-sys
+        update-types: ["version-update:semver-major"]
 
   - package-ecosystem: rust-toolchain
     directory: /
     schedule:
       interval: weekly
+    cooldown:
+      default-days: 7
 
   - package-ecosystem: npm
     directory: /

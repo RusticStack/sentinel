@@ -1163,23 +1163,26 @@ fn cpu() -> [u64; 3] {
         used(11).unwrap_or(0) + used(12).unwrap_or(0)
     };
     let all = ticks(std::path::Path::new("/proc/self"));
-    let threads = std::fs::read_dir("/proc/self/task").into_iter().flatten();
-    let hub = threads
-        .flatten()
-        .map(|t| t.path())
-        .find(|t| std::fs::read_to_string(t.join("comm")).is_ok_and(|name| name.trim_end() == HUB));
-    let Some(hub) = hub else {
-        assert!(cfg!(not(target_os = "linux")), "no thread is called {HUB}");
-        return [all, 0, 0];
-    };
-    let status = std::fs::read_to_string(hub.join("status")).unwrap();
-    let sleeps = status.lines().find_map(|l| {
-        l.strip_prefix("voluntary_ctxt_switches:")?
-            .trim()
-            .parse()
-            .ok()
-    });
-    [all, ticks(&hub), sleeps.unwrap()]
+    // The kernel cuts the name, so another thread of the server may share it: that one is counted too.
+    let (mut found, mut hub, mut sleeps) = (false, 0, 0);
+    for thread in std::fs::read_dir("/proc/self/task").into_iter().flatten() {
+        let of = thread.unwrap().path();
+        if !std::fs::read_to_string(of.join("comm")).is_ok_and(|name| name.trim_end() == HUB) {
+            continue;
+        }
+        let status = std::fs::read_to_string(of.join("status")).unwrap_or_default();
+        let slept = status.lines().find_map(|l| {
+            l.strip_prefix("voluntary_ctxt_switches:")?
+                .trim()
+                .parse::<u64>()
+                .ok()
+        });
+        (found, hub, sleeps) = (true, hub + ticks(&of), sleeps + slept.unwrap_or(0));
+    }
+    if cfg!(target_os = "linux") && !found {
+        panic!("no thread is called {HUB}");
+    }
+    [all, hub, sleeps]
 }
 
 #[test]

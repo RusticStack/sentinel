@@ -128,7 +128,7 @@ fn read(state: &State, request: &Request, binding: &Binding) -> Result<Option<Ov
             "this controller reads no repositories",
         ));
     };
-    let slot = crate::repositories::lookup(state)?;
+    let slot = crate::repositories::lookup(state, binding.tenant)?;
     request.yield_handler();
     let found = sources.0.overview(binding, READ_BUDGET);
     drop(slot);
@@ -336,7 +336,7 @@ fn propose(state: &State, request: &mut Request, slug: &str, name: &str) -> Rout
             "the controller has no GitHub App in force",
         )
     })?;
-    let slot = crate::repositories::lookup(state)?;
+    let slot = crate::repositories::lookup(state, place.tenant)?;
     request.yield_handler();
     let written = app
         .workflow_repository(

@@ -29,7 +29,7 @@ A credential never allows more than its account may do at that moment. Each requ
 | `runs:read`, `runs:write` | See runs, repositories, workers and queue; start, cancel and rerun |
 | `logs:read` | Read logs and failures |
 | `artifacts:read`, `artifacts:write` | Download artifacts; attach some to a run |
-| `cache:read`, `cache:write` | Read cache reports; `cache:write` is not used by a route yet |
+| `cache:read` | Read cache reports |
 | `secrets:metadata`, `secrets:write` | See names of secrets; write and bind them |
 | `tenant:admin` | Administer the organizations the account administers |
 | `platform:admin` | Administer the deployment |
@@ -72,7 +72,7 @@ Only repeat a request by itself when `retryable` is true.
 - **Unchanged.** `GET /runs/{id}` has an `ETag`; with `If-None-Match` it answers `304`.
 - **Bodies.** At most 1 MiB, a pipeline 256 KiB. Upload chunks 8 MiB, webhooks 4 MiB, a secret 64 KiB, forms without a sign-in 2 to 16 KiB.
 - **Artifacts.** One holds at most 4 GiB in 4,096 files, all of a run together 16 GiB. A name has at most 64 bytes, a path in it 1,024.
-- **At once.** 16 connections from one address that is not a trusted proxy, 8 waiting polls and 32 event streams per user, 3 downloads in all. Past a limit the answer is `rate_limited`.
+- **At once.** 16 connections from one address that is not a trusted proxy, 8 waiting polls and 32 event streams per user, and 4 uploads and downloads in all, of which one organization gets 3. Past a limit the answer is `rate_limited`.
 - **Without a sign-in** there are limits per client address, for example 10 sign-ins and then one every 3 seconds. A reverse proxy has to pass that address on ([deployment](deployment.md)).
 
 ## Follow a run
@@ -124,7 +124,7 @@ Connect again with the last `id` in `Last-Event-ID` and you miss nothing; a brow
 
 | Route | Who | |
 |---|---|---|
-| `GET /runs?repository&state&branch&mine&include&after&limit` | signed in | The newest runs you may read → `{runs, next}`. `repository=acme/app`; `state` is `pending`, `active`, `passed`, `failed`, `infra_failed`, `timed_out`, `canceled` or `skipped`; `branch` is the base branch for pull requests; `mine=1` instead of it: those you caused. `include=jobs` adds each job's times, `include=failure` why it failed (needs `logs:read`). `limit` to 500 |
+| `GET /runs?tenant&repository&state&branch&mine&include&after&limit` | signed in | The newest runs you may read → `{runs, next}`. `tenant=acme` keeps to one organization (`not_found` when you have no part in it), `repository=acme/app` to one repository; `state` is `pending`, `active`, `passed`, `failed`, `infra_failed`, `timed_out`, `canceled` or `skipped`; `branch` is the base branch for pull requests; `mine=1` instead of it: those you caused. `include=jobs` adds each job's times, `include=failure` why it failed (needs `logs:read`). `limit` to 500 |
 | `GET /tenants/{slug}/repos/{name}/runs?ref\|pr\|sha&after&limit` | read | The same for one repository, by one of a ref, a pull request number or the start of a commit (7 digits or more) |
 | `POST /tenants/{slug}/repos/{name}/runs` | run, `runs:write` | Start a run: `{pipeline, source: {repo, sha, ref}, name?, inputs?, fresh?}` → `201` and the run. `name` picks one of several pipelines; `fresh` reuses no [results](cache.md#reuse-the-result-of-a-whole-job). The pipeline must not use secrets (`manual_run_secrets`) |
 | `GET /runs/{id}` | read | The run and its jobs, [below](#a-run) |
@@ -197,8 +197,8 @@ The secrets a job was given are blanked in every log. The bundle also blanks tex
 | `GET /tenants/{slug}/repos/{name}/durations?runs&job` | read | Median and 95th percentile of each job over the newest runs (100, at most 500). With `job`, also the single values |
 | `GET /tenants/{slug}/repos/{name}/compare?base&head` | read | Two attempts of the same job side by side, and the difference |
 | `GET /tenants/{slug}/repos/{name}/flakes?days&limit` | read | [Flaky tests](flaky-tests.md), worst first |
-| `GET /runs/histogram?since_ms&buckets&repository` | signed in | How many runs were created over time, by state; at most 7 days |
-| `GET /repositories/summary?limit` | signed in | The repositories with the newest runs: state of the default branch, recent results, usual duration |
+| `GET /runs/histogram?tenant&since_ms&buckets&repository` | signed in | How many runs were created over time, by state; at most 7 days. `tenant` and `repository` as in `GET /runs` |
+| `GET /repositories/summary?tenant&limit` | signed in | The repositories with the newest runs: state of the default branch, recent results, usual duration. `tenant` as in `GET /runs` |
 
 ### Artifacts
 

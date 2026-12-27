@@ -1507,13 +1507,12 @@ fn run_job_on(d: &Deployment, pool: PoolId, worker: WorkerId) {
     d.store
         .writer()
         .write(move |tx| {
-            sentinel_store::dispatch::place(
-                tx,
-                worker,
-                pool,
-                sentinel_store::dispatch::DEFAULT_LEASE_MS,
-                now,
-            )
+            use sentinel_store::dispatch;
+            let offer = dispatch::place(tx, worker, pool, dispatch::DEFAULT_LEASE_MS, now)?;
+            if let Some(offer) = &offer {
+                dispatch::acknowledge(tx, worker, offer.attempt, offer.fence, now)?;
+            }
+            Ok(offer)
         })
         .unwrap()
         .expect("the job was placed on the worker");
