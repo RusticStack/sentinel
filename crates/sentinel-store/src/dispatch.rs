@@ -1668,7 +1668,7 @@ pub fn finish(
     now: UnixMillis,
     logs: Option<&LogStore>,
 ) -> Result<JobState> {
-    advance(tx, attempt, actor, event, now, logs, Machine::Free)
+    advance(tx, attempt, actor, event, now, logs, Reserved::Free)
 }
 
 /// How often a job lost to an infrastructure fault runs again by itself before it ends `infra_failed`.
@@ -1682,21 +1682,21 @@ pub const LOST_ELSEWHERE_MS: i64 = 10_000;
 ///
 /// The fault has to be Sentinel's (`infra_failed`), nobody may have asked for a cancel, and running the job again has
 /// to be safe. It is when none of its steps ran, which only the worker knows: it reports `Preparation` as the whole end
-/// of an attempt ([`Machine::Free`]) from before the first step. Of a worker that fell silent nobody knows how far it
+/// of an attempt ([`Reserved::Free`]) from before the first step. Of a worker that fell silent nobody knows how far it
 /// came, because the word that the steps started may be what was lost. Then, and when the steps did run, the pipeline
 /// has to say that they are `repeatable`.
 fn runs_again(
     tx: &Transaction<'_>,
     job: JobId,
     event: Event,
-    machine: Machine,
+    machine: Reserved,
 ) -> Result<Option<FailureClass>> {
     let Some(class) = jobs::failure_of(event)
         .filter(|class| class.outcome() == sentinel_core::Outcome::InfraFailed)
     else {
         return Ok(None);
     };
-    let untouched = class == FailureClass::Preparation && machine == Machine::Free;
+    let untouched = class == FailureClass::Preparation && machine == Reserved::Free;
     let again: bool = tx
         .prepare_cached(
             "SELECT cancel_requested = 0 AND lost_reruns < ?2
@@ -1710,7 +1710,7 @@ fn runs_again(
                 untouched,
                 encode_state(JobState::Leased),
                 encode_state(JobState::Preparing),
-                machine == Machine::Refused,
+                machine == Reserved::Refused,
             ],
             |r| r.get(0),
         )?;
@@ -1743,7 +1743,7 @@ fn runs_again(
 /// A worker keeps naming an attempt in its heartbeats until it is done with it, so a `Settled` that is lost costs one
 /// beat, and a worker that dies in between costs what its lease has left. Neither touches the outcome.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Machine {
+enum Reserved {
     Free,
     Settling,
     /// As `Free`, by the controller's own decision, which the next attempt would meet again.
@@ -1768,7 +1768,7 @@ fn advance(
     event: Event,
     now: UnixMillis,
     logs: Option<&LogStore>,
-    machine: Machine,
+    machine: Reserved,
 ) -> Result<JobState> {
     let row = tx
         .prepare_cached(
@@ -1844,7 +1844,7 @@ fn advance(
             LogState::Incomplete
         }
         .code(),
-        machine != Machine::Settling,
+        machine != Reserved::Settling,
         jobs::failure_of(event).map(encode_failure),
     ])?;
     for decl in &missing {
@@ -2236,7 +2236,7 @@ pub fn report(
     now: UnixMillis,
     logs: Option<&LogStore>,
 ) -> Result<JobState> {
-    let machine = Machine::Free;
+    let machine = Reserved::Free;
     judged(
         tx, worker, attempt, fence, event, summary, now, logs, machine,
     )
@@ -2251,7 +2251,7 @@ pub fn refuse(
     summary: &[u8],
     now: UnixMillis,
 ) -> Result<JobState> {
-    let (event, machine) = (Event::Failed(FailureClass::Preparation), Machine::Refused);
+    let (event, machine) = (Event::Failed(FailureClass::Preparation), Reserved::Refused);
     let summary = Some(summary);
     judged(
         tx, worker, attempt, fence, event, summary, now, None, machine,
@@ -2268,7 +2268,7 @@ pub fn verdict(
     summary: Option<&[u8]>,
     now: UnixMillis,
 ) -> Result<JobState> {
-    let machine = Machine::Settling;
+    let machine = Reserved::Settling;
     judged(
         tx, worker, attempt, fence, event, summary, now, None, machine,
     )
@@ -2343,7 +2343,7 @@ fn judged(
     summary: Option<&[u8]>,
     now: UnixMillis,
     logs: Option<&LogStore>,
-    machine: Machine,
+    machine: Reserved,
 ) -> Result<JobState> {
     let cancel_requested: Option<bool> = tx
         .prepare_cached(
