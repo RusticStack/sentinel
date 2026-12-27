@@ -6,7 +6,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use sentinel_core::{RepoId, TenantId};
+use sentinel_core::{RepoId, TenantId, UnixMillis};
 use sentinel_protocol::{
     cache::{Class, Trust},
     negotiate::Arch,
@@ -1001,6 +1001,8 @@ fn u64_at(bytes: &[u8], at: usize) -> u64 {
     u64::from_be_bytes(raw)
 }
 
+/// Sends a sealed generation to the controller and answers the digest of what was sent, or nothing when the controller
+/// already has this content from this worker.
 pub fn offer_generation(
     cache_root: &Path,
     attached: &Attached,
@@ -1009,7 +1011,7 @@ pub fn offer_generation(
     source: &dyn Remote,
     deadline: Instant,
     cancel: &dyn Fn() -> bool,
-) -> Result<[u8; 32], Refusal> {
+) -> Result<Option<[u8; 32]>, Refusal> {
     if !generation.starts_with("gen-") || generation.contains(['/', '\\']) {
         return Err(Refusal::Store);
     }
@@ -1019,6 +1021,22 @@ pub fn offer_generation(
     );
     let generation_dir = entry.join(generation);
     let bundle = bundle_of(&generation_dir).map_err(|_| Refusal::Store)?;
+    let now = UnixMillis::now();
+    let sent = attached
+        .generation
+        .as_deref()
+        .and_then(|restored| Sent::read(&entry.join(restored)));
+    if let Some(sent) = sent
+        && sent.content == bundle.content
+        && (0..RESEND_AFTER.as_millis() as i64).contains(&(now.0 - sent.at))
+    {
+        sent.write(&generation_dir);
+        return Ok(None);
+    }
+    let sent = Sent {
+        content: bundle.content,
+        at: now.0,
+    };
     let total = bundle.total().ok_or(Refusal::Store)?;
     if cancel() {
         return Err(Refusal::Aborted);
@@ -1027,15 +1045,75 @@ pub fn offer_generation(
     let upload = Upload::of(attempt, &attached.scope, key, total);
     let mut reader = BundleReader {
         bundle,
-        dir: generation_dir,
+        dir: generation_dir.clone(),
         part: 0,
         cur: None,
         cancel,
     };
-    source.offer(&upload, deadline, &mut reader)
+    let digest = source.offer(&upload, deadline, &mut reader)?;
+    sent.write(&generation_dir);
+    Ok(Some(digest))
+}
+
+/// How long the controller is taken to keep what it was sent. It may evict an entry nobody asks for, and then only
+/// sending it again helps the next worker that does.
+const RESEND_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
+const SENT_NAME: &str = "sent";
+
+/// In a generation's directory: the content the controller has of it, and since when. Unsynced: without it the
+/// generation is sent once more.
+struct Sent {
+    content: [u8; 32],
+    at: i64,
+}
+
+impl Sent {
+    fn read(generation: &Path) -> Option<Sent> {
+        let bytes: [u8; 40] = fs::read(generation.join(SENT_NAME)).ok()?.try_into().ok()?;
+        let (content, at) = bytes.split_first_chunk()?;
+        Some(Sent {
+            content: *content,
+            at: i64::from_be_bytes(at.try_into().ok()?),
+        })
+    }
+
+    fn write(&self, generation: &Path) {
+        let bytes = [&self.content[..], &self.at.to_be_bytes()].concat();
+        let _ = fs::write(generation.join(SENT_NAME), bytes);
+    }
+}
+
+/// Covers what a listing says but its times: build tools renew those on files they write unchanged, and a generation
+/// with older times serves the same. The sources count, because a build of others is what the next job can skip.
+fn content_digest(blob: &FilesBlob) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    let path = |hasher: &mut blake3::Hasher, path: &str| {
+        hasher.update(&(path.len() as u64).to_be_bytes());
+        hasher.update(path.as_bytes());
+    };
+    hasher.update(&(blob.entries.len() as u64).to_be_bytes());
+    for entry in &blob.entries {
+        path(&mut hasher, &entry.path);
+        hasher.update(&entry.size.to_be_bytes());
+        hasher.update(&entry.digest);
+        hasher.update(&entry.mode.to_be_bytes());
+    }
+    hasher.update(&(blob.dirs.len() as u64).to_be_bytes());
+    for dir in &blob.dirs {
+        path(&mut hasher, &dir.path);
+    }
+    if let Some(sources) = &blob.basis.sources {
+        hasher.update(&sources.tree);
+        for file in &sources.files {
+            hasher.update(&file.id);
+        }
+    }
+    *hasher.finalize().as_bytes()
 }
 
 struct Bundle {
+    /// What the generation holds, without the times of it.
+    content: [u8; 32],
     head: [u8; STREAM_HEAD],
     manifest: Vec<u8>,
     files: Vec<u8>,
@@ -1064,6 +1142,7 @@ fn bundle_of(generation_dir: &Path) -> Result<Bundle, Miss> {
         return Err(Miss::Corrupt);
     }
     let blob = FilesBlob::decode(&files)?;
+    let content = content_digest(&blob);
     let mut entries = blob.entries;
     entries.sort_by(|a, b| a.path.cmp(&b.path));
     let payload = entries
@@ -1072,6 +1151,7 @@ fn bundle_of(generation_dir: &Path) -> Result<Bundle, Miss> {
         .ok_or(Miss::Corrupt)?;
     let head = head_bytes(manifest.len() as u64, files.len() as u64, payload);
     Ok(Bundle {
+        content,
         head,
         manifest,
         files,
