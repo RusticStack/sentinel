@@ -209,14 +209,14 @@ test.describe("as an administrator", () => {
     await page.getByRole("link", { name: "app", exact: true }).click();
     await expect(page.getByText("https://github.com/acme/app.git")).toBeVisible();
     for (const option of await page.getByRole("radio").all()) await expect(option).not.toBeChecked();
-    await page.getByLabel("Member").selectOption({ label: "rui" });
+    await page.getByLabel("Member").selectOption({ label: "Rui Tavares" });
     await page.getByRole("button", { name: "Replace access" }).click();
     await expect(page.getByText("Choose what they may do.")).toBeVisible();
     expect(await fake("changes")).toEqual([]);
     await page.getByRole("radio", { name: /^Read and run/ }).check();
     await page.getByRole("checkbox", { name: /set the repository's secrets/ }).check();
     await page.getByRole("button", { name: "Replace access" }).click();
-    await expect(page.getByText("rui has the new access.")).toBeVisible();
+    await expect(page.getByText("Rui Tavares has the new access.")).toBeVisible();
     expect((await fake("changes"))[0].body).toEqual({ access: ["read", "run", "secrets"] });
   });
 
