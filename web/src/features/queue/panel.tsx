@@ -18,6 +18,7 @@ import { bytes, count } from "@/lib/format";
 import { workerHref, workersHref } from "@/lib/places";
 import { runHref } from "@/lib/routes";
 import { cn } from "@/lib/utils";
+import { merge } from "../workers/machines";
 import { fitsOf, kindOf, type Size } from "./fits";
 import type { Waiting } from "./waiting";
 
@@ -136,8 +137,7 @@ function Workers({ of, name, needs, reason }: { of: NonNullable<Work["workers"]>
       </div>
     );
   }
-  // A worker of a shared pool is in the answer of every organization that may use it.
-  const all = [...new Map(of.flatMap((answer) => (answer.ok ? answer.value.pools.flatMap(({ workers }) => workers) : [])).map((worker) => [worker.id, worker])).values()];
+  const all = merge(of.flatMap((answer) => (answer.ok ? [answer.value] : [])), null, null).flatMap(({ work }) => work ?? []);
   if (!needs) return null;
   const fits = fitsOf(all, needs, reason);
   const shown = fits.slice(0, MOST_WORKERS);

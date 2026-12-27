@@ -20,6 +20,7 @@ test("each organization's own jobs on a worker are added up, and a platform admi
   });
   const [own] = merge([answer(3, 1, 16), answer(5, 2, 16)], null, null);
   assert.deepEqual([own!.work!.held_attempts, loadOf(own!).cpu, loadOf(own!).memory], [3, [8000, 16_000], [8 * GIB, 16 * GIB]]);
+  assert.equal(own!.work!.free, undefined);
   // Two shares of a machine, both full, are not twice as much as there is.
   assert.deepEqual(loadOf(merge([answer(4, 1, 4), answer(4, 1, 4)], null, null)[0]!).cpu, [8000, 8000]);
   const [whole] = merge([answer(12, 3, 16, "shared"), answer(12, 3, 16, "shared")], null, null);

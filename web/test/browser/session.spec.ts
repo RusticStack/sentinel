@@ -39,7 +39,7 @@ test.describe("signed out", () => {
     await page.getByLabel("User name").fill("dana");
     await page.getByLabel("Password").fill("correct horse");
     await page.getByRole("button", { name: "Sign in", exact: true }).click();
-    await expect(page.getByRole("heading", { name: "Runs", level: 1 })).toBeVisible();
+    await expect(page).toHaveTitle(/^Overview/);
     expect(new URL(page.url()).origin).toBe(baseURL);
   });
 });

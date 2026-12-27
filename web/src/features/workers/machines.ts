@@ -80,7 +80,8 @@ export function merge(seen: Workers[], hosts: Hosts | null, pools: Pools | null)
         const { id, name, arch, connected, last_seen_ms, software } = worker;
         const known = machines.get(id)?.work;
         // Whoever is told the pool's kind administers the platform, and has the whole worker in every answer.
-        const work = known && !pool.kind ? together(known, worker) : worker;
+        // Nobody else learns what is free: theirs leaves out only their own jobs, and room may not be there.
+        const work = pool.kind ? worker : { ...(known ? together(known, worker) : worker), free: undefined };
         machines.set(id, { id, name, arch, connected, last_seen_ms, software, pool: pool.name, poolKind: pool.kind ?? null, work, host: null });
       }
     }
