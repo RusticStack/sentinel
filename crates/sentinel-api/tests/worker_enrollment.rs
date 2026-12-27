@@ -317,7 +317,7 @@ fn audit_events(d: &Deployment, session: &Session) -> Vec<String> {
 fn negotiated() -> Negotiated {
     Negotiated {
         protocol: ProtocolVersion(1),
-        capabilities: Capabilities::REQUIRED,
+        capabilities: Capabilities::REQUIRED.union(Capabilities::OS_LINUX),
         arch: Arch::X86_64,
     }
 }
@@ -620,7 +620,7 @@ fn enroll_worker(d: &Deployment, secret: &str) -> sentinel_core::WorkerId {
                 sentinel_store::dispatch::Capacity {
                     cpu_millis: 16_000,
                     memory_bytes: 64 << 30,
-                    disk_bytes: 0,
+                    disk_bytes: 64 << 30,
                 },
             )
         })
@@ -1126,7 +1126,9 @@ fn a_machine_inspects_for_free_then_redeems_and_is_followed_until_it_connects() 
         sentinel_protocol::negotiate::Hello {
             protocol_min: ProtocolVersion(1),
             protocol_max: sentinel_protocol::negotiate::SUPPORTED_MAX,
-            capabilities: Capabilities::REQUIRED.union(Capabilities::ISOLATION_CONTAINER),
+            capabilities: Capabilities::REQUIRED
+                .union(Capabilities::OS_LINUX)
+                .union(Capabilities::ISOLATION_CONTAINER),
             arch: Arch::X86_64,
             software: "sentinel 0.0.1".into(),
         },

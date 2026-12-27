@@ -85,7 +85,6 @@ mod tests {
             summary: String::new(),
             check_run_id: None,
             check_suite_id: None,
-            create_started_ms: None,
             create_seq: None,
             seq: 1,
             published_seq: 0,

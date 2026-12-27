@@ -10,9 +10,11 @@ use zeroize::Zeroize;
 
 const KEY_LEN: usize = 32;
 const NONCE_LEN: usize = 24;
-const LEGACY_VERSION: u8 = 1;
-const VERSION: u8 = 2;
-const MAGIC: &[u8; 8] = b"SNTLKEY2";
+/// The leading byte of a sealed value: version, key id, nonce, ciphertext with its tag.
+const VERSION: u8 = 1;
+const HEADER_LEN: usize = 5;
+/// The key file: magic, active key id, key count, then every key as id and bytes, ascending.
+const MAGIC: &[u8; 8] = b"SNTLKEY1";
 const MAX_KEYS: usize = 32;
 const MAX_KEY_FILE: usize = 13 + MAX_KEYS * 36;
 const TAG_LEN: usize = 16;
@@ -45,12 +47,10 @@ pub fn secret_context(
     out
 }
 
+/// The key a sealed value was written under, or `None` for bytes that are not one.
 pub fn key_id(sealed: &[u8]) -> Option<u32> {
-    match sealed.first() {
-        Some(&LEGACY_VERSION) => Some(0),
-        Some(&VERSION) if sealed.len() >= 5 => {
-            Some(u32::from_be_bytes(sealed[1..5].try_into().unwrap()))
-        }
+    match sealed.first_chunk::<HEADER_LEN>()? {
+        [VERSION, id @ ..] => Some(u32::from_be_bytes(*id)),
         _ => None,
     }
 }
@@ -135,12 +135,6 @@ impl Key {
     }
 
     fn decode(bytes: &[u8]) -> Result<Self, SealError> {
-        if bytes.len() == KEY_LEN {
-            return Ok(Self::from_keys(
-                0,
-                vec![(0, chacha20poly1305::Key::try_from(bytes).unwrap())],
-            ));
-        }
         if bytes.len() < 13 || &bytes[..8] != MAGIC {
             return Err(SealError::Key("invalid key file"));
         }
@@ -284,7 +278,7 @@ impl Key {
     }
 
     pub fn reseal(&self, context: &[u8], sealed: &[u8]) -> Result<Option<Vec<u8>>, SealError> {
-        if sealed.first() == Some(&VERSION) && key_id(sealed) == Some(self.active) {
+        if key_id(sealed) == Some(self.active) {
             return Ok(None);
         }
         let mut plain = self.open(context, sealed)?;
@@ -296,17 +290,16 @@ impl Key {
     fn active_key(&self) -> &chacha20poly1305::Key {
         &self.keys.last().unwrap().1
     }
-    /// Result layout: `version || key_id || nonce || ciphertext`.
     pub fn seal(&self, context: &[u8], plaintext: &[u8]) -> Vec<u8> {
         let mut nonce = [0u8; NONCE_LEN];
         getrandom::fill(&mut nonce).expect("operating system entropy");
-        let mut header = [0u8; 5];
+        let mut header = [0u8; HEADER_LEN];
         header[0] = VERSION;
         header[1..].copy_from_slice(&self.active.to_be_bytes());
         let mut aad = Vec::with_capacity(header.len() + context.len());
         aad.extend_from_slice(&header);
         aad.extend_from_slice(context);
-        let mut out = Vec::with_capacity(5 + NONCE_LEN + plaintext.len() + TAG_LEN);
+        let mut out = Vec::with_capacity(HEADER_LEN + NONCE_LEN + plaintext.len() + TAG_LEN);
         out.extend_from_slice(&header);
         out.extend_from_slice(&nonce);
         out.extend_from_slice(plaintext);
@@ -314,7 +307,7 @@ impl Key {
             .encrypt_inout_detached(
                 &XNonce::from(nonce),
                 &aad,
-                (&mut out[5 + NONCE_LEN..]).into(),
+                (&mut out[HEADER_LEN + NONCE_LEN..]).into(),
             )
             .expect("xchacha20-poly1305 encryption");
         out.extend_from_slice(&tag);
@@ -322,16 +315,8 @@ impl Key {
     }
 
     pub fn open(&self, context: &[u8], sealed: &[u8]) -> Result<Vec<u8>, SealError> {
-        let (id, offset, aad): (u32, usize, &[u8]) = match sealed.first() {
-            Some(&LEGACY_VERSION) => (0, 1, context),
-            Some(&VERSION) if sealed.len() >= 5 => (
-                u32::from_be_bytes(sealed[1..5].try_into().unwrap()),
-                5,
-                context,
-            ),
-            _ => return Err(SealError::Unsealable),
-        };
-        if sealed.len() < offset + NONCE_LEN + TAG_LEN {
+        let id = key_id(sealed).ok_or(SealError::Unsealable)?;
+        if sealed.len() < HEADER_LEN + NONCE_LEN + TAG_LEN {
             return Err(SealError::Unsealable);
         }
         let index = self
@@ -339,22 +324,15 @@ impl Key {
             .binary_search_by_key(&id, |(candidate, _)| *candidate)
             .map_err(|_| SealError::Unsealable)?;
         let key = &self.keys[index].1;
-        let (nonce, ciphertext) = sealed[offset..].split_at(NONCE_LEN);
-        let mut bound = Vec::new();
-        let aad = if offset == 5 {
-            bound.reserve(5 + aad.len());
-            bound.extend_from_slice(&sealed[..5]);
-            bound.extend_from_slice(aad);
-            &bound[..]
-        } else {
-            aad
-        };
+        let (header, rest) = sealed.split_at(HEADER_LEN);
+        let (nonce, ciphertext) = rest.split_at(NONCE_LEN);
+        let aad = [header, context].concat();
         XChaCha20Poly1305::new(key)
             .decrypt(
                 &XNonce::try_from(nonce).map_err(|_| SealError::Unsealable)?,
                 Payload {
                     msg: ciphertext,
-                    aad,
+                    aad: &aad,
                 },
             )
             .map_err(|_| SealError::Unsealable)
@@ -442,6 +420,7 @@ fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::assert_matches;
 
     fn scratch() -> tempfile::TempDir {
         tempfile::tempdir().unwrap()
@@ -531,16 +510,16 @@ mod tests {
             Err(SealError::Key("key file already exists"))
         );
         std::fs::write(&path, b"too short").unwrap();
-        assert!(matches!(Key::load(&path), Err(SealError::Key(_))));
+        assert_matches!(Key::load(&path), Err(SealError::Key(_)));
         std::fs::write(&path, vec![0u8; MAX_KEY_FILE + 1]).unwrap();
         assert_eq!(
             Key::load(&path).err(),
             Some(SealError::Key("invalid key file"))
         );
         std::fs::remove_file(&path).unwrap();
-        assert!(matches!(Key::load(&path), Err(SealError::Key(_))));
+        assert_matches!(Key::load(&path), Err(SealError::Key(_)));
         std::fs::create_dir(&path).unwrap();
-        assert!(matches!(Key::load(&path), Err(SealError::Key(_))));
+        assert_matches!(Key::load(&path), Err(SealError::Key(_)));
     }
 
     #[test]
@@ -590,37 +569,30 @@ mod tests {
     }
 
     #[test]
-    fn legacy_key_and_ciphertext_survive_rotation() {
+    fn bytes_that_are_not_this_format_are_refused() {
         let dir = scratch();
         let path = dir.path().join("master.key");
-        let backup = dir.path().join("legacy.backup");
-        let bytes = [7u8; KEY_LEN];
-        write_private(&path, &bytes).unwrap();
-        let nonce = [9u8; NONCE_LEN];
-        let cipher = XChaCha20Poly1305::new(&chacha20poly1305::Key::try_from(&bytes[..]).unwrap());
-        let ciphertext = cipher
-            .encrypt(
-                &XNonce::from(nonce),
-                Payload {
-                    msg: b"legacy",
-                    aad: b"owner",
-                },
-            )
-            .unwrap();
-        let mut sealed = vec![LEGACY_VERSION];
-        sealed.extend_from_slice(&nonce);
-        sealed.extend_from_slice(&ciphertext);
-        assert_eq!(key_id(&sealed), Some(0));
-        assert_eq!(Key::rotate(&path, &backup).unwrap(), 1);
-        assert_eq!(
-            Key::load(&path).unwrap().open(b"owner", &sealed).unwrap(),
-            b"legacy"
-        );
-        assert_eq!(
-            Key::load(&backup).unwrap().open(b"owner", &sealed).unwrap(),
-            b"legacy"
-        );
-        assert_eq!(std::fs::read(&backup).unwrap(), bytes);
+        Key::create(&path).unwrap();
+        let key = Key::load(&path).unwrap();
+        let sealed = key.seal(b"row", b"value");
+        assert_eq!((sealed[0], key_id(&sealed)), (VERSION, Some(1)));
+        let mut other = sealed.clone();
+        other[0] = VERSION + 1;
+        assert_eq!(key_id(&other), None);
+        for bad in [
+            &other[..],
+            &sealed[..HEADER_LEN - 1],
+            &sealed[..HEADER_LEN + NONCE_LEN],
+            b"",
+        ] {
+            assert_eq!(key.open(b"row", bad), Err(SealError::Unsealable));
+        }
+
+        let mut file = std::fs::read(&path).unwrap();
+        assert_eq!(&file[..8], MAGIC);
+        file[7] += 1;
+        assert_matches!(Key::decode(&file), Err(SealError::Key(_)));
+        assert_matches!(Key::decode(&[7; KEY_LEN]), Err(SealError::Key(_)));
     }
 
     #[test]
@@ -733,9 +705,9 @@ mod tests {
             Some(SealError::Key("key path is not a regular file"))
         );
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
-        assert!(matches!(
+        assert_matches!(
             Key::load(&path),
             Err(SealError::Key("key file must be owner-only"))
-        ));
+        );
     }
 }

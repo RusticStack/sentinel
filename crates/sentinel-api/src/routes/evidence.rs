@@ -175,7 +175,7 @@ fn is_failure(severity: Severity) -> bool {
 }
 
 /// The newest window of the failed step, or of the whole log when the attempt had no failed step:
-/// the same pages the failure context reads, with a legacy flat log read as far back as it goes.
+/// the same pages the failure context reads.
 fn bundle_page(
     state: &State,
     run: RunId,
@@ -191,10 +191,6 @@ fn bundle_page(
     state
         .logs
         .newest_page(run, job, attempt, page, step)
-        .or_else(|error| match error {
-            StoreError::NotFound => state.logs.tail_legacy_page(attempt, 0, page, step),
-            other => Err(other),
-        })
         .or_else(|error| match error {
             StoreError::NotFound => Ok(logs::Tail {
                 first_line: None,

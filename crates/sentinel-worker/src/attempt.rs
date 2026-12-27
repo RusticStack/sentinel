@@ -100,7 +100,7 @@ pub fn secret_root(root: &Path) -> PathBuf {
 pub fn store_for(
     root: &Path,
     bundle: &sentinel_protocol::secrets::DeliveryBundle,
-    tenant: Option<sentinel_core::TenantId>,
+    tenant: sentinel_core::TenantId,
 ) -> Result<podman::Store> {
     let private = bundle.targets.iter().any(|target| {
         matches!(
@@ -111,8 +111,6 @@ pub fn store_for(
     if !private {
         return Ok(podman::Store::Shared);
     }
-    let tenant =
-        tenant.ok_or_else(|| Error::Preparation("registry auth without a tenant".into()))?;
     podman::Store::private(root, *tenant.as_bytes())
 }
 
@@ -922,14 +920,9 @@ fn prepare(
             join_checkout(&mut co, summary)?;
         }
         let started = Instant::now();
-        let tenant = job
-            .context
-            .tenant
-            .map(|tenant| *tenant.as_bytes())
-            .unwrap_or(*job.attempt.as_bytes());
         let pulled = job.images.pull_for_tenant(
             &image,
-            tenant,
+            *job.context.tenant.as_bytes(),
             credential,
             &authfile,
             &job.store,
@@ -1156,10 +1149,7 @@ fn restore_caches(
         checkout_began,
         compiled: &[],
     };
-    let tenant = job
-        .context
-        .tenant
-        .unwrap_or(sentinel_cache::attach::UNKNOWN_TENANT);
+    let tenant = job.context.tenant;
     let platform = sentinel_cache::Platform {
         os: sentinel_cache::Os::Linux,
         arch: if cfg!(target_arch = "aarch64") {
@@ -2412,7 +2402,7 @@ mod tests {
                 },
                 cancelled: false,
                 needs: Vec::new(),
-                tenant: None,
+                tenant: sentinel_core::TenantId::new(),
                 trust: Trust::Protected,
                 outputs: Vec::new(),
                 reuse_fresh: false,
@@ -2620,7 +2610,7 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push((upload.key.clone(), bytes.len() as u64));
-            Ok(upload.digest)
+            Ok(*blake3::hash(&bytes).as_bytes())
         }
     }
 
@@ -3005,7 +2995,7 @@ mod tests {
         };
         let image = format!("example.test/i@{}", job.digest);
         let scope = Scope::new(
-            sentinel_cache::attach::UNKNOWN_TENANT,
+            job.context.tenant,
             job.context.repo,
             decl.class,
             job.context.trust,
@@ -3084,7 +3074,7 @@ mod tests {
             },
         };
         let scope = Scope::new(
-            sentinel_cache::attach::UNKNOWN_TENANT,
+            sentinel_core::TenantId::new(),
             RepoId::new(),
             sentinel_protocol::cache::Class::Compiler,
             Trust::Protected,

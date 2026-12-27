@@ -222,7 +222,7 @@ pub fn purge_receipts(
 pub const RERUN_CANDIDATES_SQL: &str = "SELECT DISTINCT run_id FROM check_publications
      WHERE repo_id = ?1 AND head_sha = ?2 AND run_id IS NOT NULL
        AND ((?3 IS NOT NULL AND check_run_id = ?3
-             AND (external_id = ?4 OR (create_seq IS NOT NULL AND ?4 = external_id || ':' || create_seq)))
+             AND ?4 = external_id || ':' || create_seq)
             OR (?3 IS NULL AND (check_suite_id = ?5 OR check_suite_id IS NULL)))
      LIMIT 65";
 

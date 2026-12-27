@@ -324,7 +324,7 @@ fn installation_lifecycle_requires_binding_and_fresh_permissions() {
         suspended,
         permissions_valid: true,
         runner: sentinel_core::RunnerPermissions::ALL,
-        migration: sentinel_core::MigrationPermissions::ALL,
+        write: sentinel_core::WritePermissions::ALL,
         expected,
     };
     let tx = f.conn.transaction().unwrap();
@@ -397,7 +397,7 @@ fn a_transfer_never_reauthorizes_the_old_accounts_bindings() {
         suspended: false,
         permissions_valid: true,
         runner: sentinel_core::RunnerPermissions::ALL,
-        migration: sentinel_core::MigrationPermissions::ALL,
+        write: sentinel_core::WritePermissions::ALL,
         expected,
     };
     let tx = f.conn.transaction().unwrap();
@@ -434,50 +434,6 @@ fn a_transfer_never_reauthorizes_the_old_accounts_bindings() {
         Err(Error::Conflict)
     ));
     tx.rollback().unwrap();
-}
-
-#[test]
-fn migration_preserves_legacy_repositories_without_inventing_bindings() {
-    let mut conn = Connection::open_in_memory().unwrap();
-    conn.execute_batch(
-        "PRAGMA foreign_keys=ON; CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY,applied_ms INTEGER NOT NULL)",
-    )
-    .unwrap();
-    for &(version, sql) in sentinel_store::schema::MIGRATIONS
-        .iter()
-        .filter(|m| m.0 <= 16)
-    {
-        conn.execute_batch(sql).unwrap();
-        conn.execute("INSERT INTO schema_migrations VALUES(?1,0)", [version])
-            .unwrap();
-    }
-    let (tenant, repo) = (TenantId::new(), RepoId::new());
-    conn.execute(
-        "INSERT INTO tenants(id,slug,created_ms) VALUES(?1,'legacy',0)",
-        [tenant.as_bytes()],
-    )
-    .unwrap();
-    conn.execute(
-        "INSERT INTO repos(id,tenant_id,name,created_ms) VALUES(?1,?2,'legacy',0)",
-        rusqlite::params![repo.as_bytes(), tenant.as_bytes()],
-    )
-    .unwrap();
-    assert_eq!(
-        sentinel_store::migrate(&mut conn).unwrap(),
-        sentinel_store::schema::MIGRATIONS
-            .last()
-            .map(|(version, _)| *version)
-            .unwrap()
-    );
-    assert!(matches!(
-        sources::load_metadata(&conn, repo),
-        Err(Error::NotFound)
-    ));
-    assert_eq!(
-        conn.query_row("SELECT count(*) FROM repos", [], |r| r.get::<_, i64>(0))
-            .unwrap(),
-        1
-    );
 }
 
 fn manifest_run(f: &mut Fixture) -> sentinel_core::RunId {

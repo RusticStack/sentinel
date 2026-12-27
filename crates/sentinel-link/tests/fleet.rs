@@ -126,8 +126,8 @@ fn profile(host: u8, disk_bytes: u64) -> Profile {
 fn hello() -> Hello {
     Hello {
         protocol_min: ProtocolVersion(1),
-        protocol_max: ProtocolVersion(7),
-        capabilities: Capabilities::REQUIRED,
+        protocol_max: sentinel_protocol::negotiate::SUPPORTED_MAX,
+        capabilities: Capabilities::REQUIRED.union(Capabilities::OS_LINUX),
         arch: Arch::X86_64,
         software: "fleet".into(),
     }
@@ -1220,7 +1220,7 @@ fn finish(mut d: Deployment, processes: Vec<WorkerProcess>) {
 
 /// A session takes part in placement only once it has stated its profile: the machine it shares with
 /// sibling identities, the load it measured and the cache it holds all arrive with that message. A
-/// reconnect keeps the disk its last session stated (only a hello below protocol 7 clears it), so hard
+/// reconnect keeps the disk its last session stated, so hard
 /// admission on its own would let placement put work on a peer whose machine it has not learned yet.
 #[test]
 fn a_session_is_ranked_only_once_it_has_stated_its_profile() {

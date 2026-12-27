@@ -68,7 +68,7 @@ fn fixture() -> Fixture {
             suspended: false,
             permissions_valid: true,
             runner: sentinel_core::RunnerPermissions::ALL,
-            migration: sentinel_core::MigrationPermissions::ALL,
+            write: sentinel_core::WritePermissions::ALL,
             expected: 0,
         },
         NOW,
@@ -1042,7 +1042,7 @@ fn the_remote_run_is_dropped_only_after_a_completed_state_was_delivered() {
     let kept = publication(&f, run, &job.to_string());
     assert_eq!(kept.seq, done.seq + 1);
     assert_eq!(kept.check_run_id, Some(77));
-    assert!(kept.create_started_ms.is_some());
+    assert!(kept.create_seq.is_some());
 
     let tx = f.conn.transaction().unwrap();
     assert!(checks::published(&tx, kept.id, kept.seq, 77, None, NOW, kept.status).unwrap());
@@ -1058,7 +1058,7 @@ fn the_remote_run_is_dropped_only_after_a_completed_state_was_delivered() {
     tx.commit().unwrap();
     let fresh = publication(&f, run, &job.to_string());
     assert_eq!(fresh.check_run_id, None);
-    assert!(fresh.create_started_ms.is_none());
+    assert!(fresh.create_seq.is_none());
 }
 
 #[test]

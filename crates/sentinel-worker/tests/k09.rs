@@ -16,7 +16,7 @@ use std::{
 
 use sentinel_cache::{
     Os, Platform, Scope,
-    attach::{self, ROOT_DIR, UNKNOWN_TENANT},
+    attach::{self, ROOT_DIR},
     scope,
 };
 use sentinel_core::{AttemptId, Event, Fence, JobId, RepoId, RunId, WorkerId};
@@ -94,10 +94,16 @@ impl Report for Notes {
     }
 }
 
+/// Every attempt of one test is the same tenant's: a cache entry is never served across tenants.
+fn tenant() -> sentinel_core::TenantId {
+    static TENANT: std::sync::OnceLock<sentinel_core::TenantId> = std::sync::OnceLock::new();
+    *TENANT.get_or_init(sentinel_core::TenantId::new)
+}
+
 fn entry_dir(worker_dir: &Path, repo: RepoId, trust: Trust) -> PathBuf {
     let image = format!("{IMAGE}@{DIGEST}");
     let scope = Scope::new(
-        UNKNOWN_TENANT,
+        tenant(),
         repo,
         Class::Dependencies,
         trust,
@@ -151,7 +157,7 @@ fn make_job(worker_dir: &Path, repo_dir: &Path, sha: &str, repo: RepoId, trust: 
             },
             cancelled: false,
             needs: Vec::new(),
-            tenant: None,
+            tenant: tenant(),
             trust,
             reuse_fresh: false,
         },

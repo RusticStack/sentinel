@@ -4,7 +4,7 @@
 use rusqlite::Connection;
 use sentinel_auth::sealed::Key;
 use sentinel_core::{
-    MigrationPermissions, RepoId, RunnerPermissions, TenantId, UnixMillis, UserId,
+    RepoId, RunnerPermissions, TenantId, UnixMillis, UserId, WritePermissions,
     auth::{Namespace, Permissions, Principal},
 };
 use sentinel_protocol::source::{Binding, Credential};
@@ -65,7 +65,7 @@ fn fixture() -> Fixture {
     }
 }
 
-fn snapshot(expected: u64, migration: MigrationPermissions) -> sources_forge::Snapshot<'static> {
+fn snapshot(expected: u64, write: WritePermissions) -> sources_forge::Snapshot<'static> {
     sources_forge::Snapshot {
         external_id: EXTERNAL,
         account_id: ACCOUNT,
@@ -74,15 +74,15 @@ fn snapshot(expected: u64, migration: MigrationPermissions) -> sources_forge::Sn
         suspended: false,
         permissions_valid: true,
         runner: RunnerPermissions::NONE,
-        migration,
+        write,
         expected,
     }
 }
 
 /// Binds the repository through an installation that grants these.
-fn bind(f: &mut Fixture, migration: MigrationPermissions) {
+fn bind(f: &mut Fixture, write: WritePermissions) {
     let tx = f.conn.transaction().unwrap();
-    let id = sources_forge::refresh(&tx, snapshot(0, migration), NOW).unwrap();
+    let id = sources_forge::refresh(&tx, snapshot(0, write), NOW).unwrap();
     sentinel_store::registration::bind_installation_trusted(&tx, id, f.tenant, NOW).unwrap();
     let binding = Binding {
         remote: "https://github.com/account/app.git".into(),
@@ -111,7 +111,7 @@ fn bind(f: &mut Fixture, migration: MigrationPermissions) {
 
 /// The installation webhook's own path: the delivery queues a refresh, and the lane applies the
 /// snapshot GitHub reports through `github_events::apply_installation`.
-fn reported(f: &mut Fixture, migration: MigrationPermissions) {
+fn reported(f: &mut Fixture, write: WritePermissions) {
     let tx = f.conn.transaction().unwrap();
     let id: [u8; 16] = tx
         .query_row(
@@ -128,7 +128,7 @@ fn reported(f: &mut Fixture, migration: MigrationPermissions) {
         .unwrap()
         .expected;
     let tx = f.conn.transaction().unwrap();
-    github_events::apply_installation(&tx, &work, snapshot(expected, migration), &[], NOW).unwrap();
+    github_events::apply_installation(&tx, &work, snapshot(expected, write), &[], NOW).unwrap();
     tx.commit().unwrap();
 }
 fn missing(f: &Fixture) -> Result<&'static [&'static str], Error> {
@@ -139,14 +139,14 @@ fn missing(f: &Fixture) -> Result<&'static [&'static str], Error> {
 fn a_permission_withdrawn_on_github_is_missing_at_the_next_look() {
     let mut f = fixture();
     assert!(matches!(missing(&f), Err(Error::NotFound)));
-    bind(&mut f, MigrationPermissions::NONE);
+    bind(&mut f, WritePermissions::NONE);
     assert_eq!(
         missing(&f).unwrap(),
         ["contents", "pull_requests", "workflows"]
     );
-    reported(&mut f, MigrationPermissions::ALL);
+    reported(&mut f, WritePermissions::ALL);
     assert!(missing(&f).unwrap().is_empty());
-    reported(&mut f, MigrationPermissions::grants(true, true, false));
+    reported(&mut f, WritePermissions::grants(true, true, false));
     assert_eq!(missing(&f).unwrap(), ["workflows"]);
     // Another tenant learns nothing about the repository.
     assert!(matches!(
@@ -158,7 +158,7 @@ fn a_permission_withdrawn_on_github_is_missing_at_the_next_look() {
 #[test]
 fn removing_the_app_leaves_nothing_to_write_through() {
     let mut f = fixture();
-    bind(&mut f, MigrationPermissions::ALL);
+    bind(&mut f, WritePermissions::ALL);
     let id: [u8; 16] = f
         .conn
         .query_row("SELECT id FROM installations", [], |r| r.get(0))

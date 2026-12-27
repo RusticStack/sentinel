@@ -149,11 +149,7 @@ impl Publisher {
 /// The publication side of a worker, as `Inner` sends it, plus the journal the assertions read.
 impl Sink for Publisher {
     fn capable(&self) -> bool {
-        self.reporter().artifacts()
-    }
-
-    fn digests(&self) -> bool {
-        self.reporter().digests()
+        true
     }
 
     fn begin(&self, attempt: AttemptId, name: &str) -> Option<ArtifactCode> {
@@ -287,7 +283,7 @@ struct Fixture {
 }
 
 impl Fixture {
-    fn start(protocol_max: u16) -> Fixture {
+    fn start() -> Fixture {
         let dir = tempfile::tempdir().unwrap();
         let workspace = dir.path().join("workspace");
         fs::create_dir(&workspace).unwrap();
@@ -366,8 +362,8 @@ impl Fixture {
             worker: worker_id,
             hello: Hello {
                 protocol_min: ProtocolVersion(1),
-                protocol_max: ProtocolVersion(protocol_max),
-                capabilities: Capabilities::REQUIRED,
+                protocol_max: sentinel_protocol::negotiate::SUPPORTED_MAX,
+                capabilities: Capabilities::REQUIRED.union(Capabilities::OS_LINUX),
                 arch: Arch::X86_64,
                 software: "test".into(),
             },
@@ -604,7 +600,7 @@ fn digest_of(bytes: &[u8]) -> objects::Digest {
 
 #[test]
 fn a_fresh_artifact_offers_every_file_and_travels_every_body() {
-    let fixture = Fixture::start(12);
+    let fixture = Fixture::start();
     fixture.write("out/a.txt", b"alpha");
     fixture.write("out/b.txt", b"beta");
     let (run, jobs, attempt, outcome) = fixture.publish();
@@ -628,7 +624,7 @@ fn a_fresh_artifact_offers_every_file_and_travels_every_body() {
 
 #[test]
 fn a_repeated_artifact_travels_no_body_the_tenant_already_holds() {
-    let fixture = Fixture::start(12);
+    let fixture = Fixture::start();
     fixture.write("out/a.txt", b"alpha");
     fixture.write("out/b.txt", b"beta");
     let (first, _, attempt, outcome) = fixture.publish();
@@ -669,7 +665,7 @@ fn a_repeated_artifact_travels_no_body_the_tenant_already_holds() {
 
 #[test]
 fn a_partial_offer_sends_only_the_bodies_that_are_missing() {
-    let fixture = Fixture::start(12);
+    let fixture = Fixture::start();
     let held = fixture.hold(fixture.tenant, b"middle");
     fixture.write("out/a.txt", b"alpha");
     fixture.write("out/m.txt", b"middle");
@@ -691,7 +687,7 @@ fn a_partial_offer_sends_only_the_bodies_that_are_missing() {
 
 #[test]
 fn a_digest_another_tenant_holds_is_never_short_circuited() {
-    let fixture = Fixture::start(12);
+    let fixture = Fixture::start();
     let shared = b"shared queue report";
     let digest = fixture.hold(fixture.other, shared);
     fixture.write("out/report.txt", shared);
@@ -716,7 +712,7 @@ fn a_digest_another_tenant_holds_is_never_short_circuited() {
 
 #[test]
 fn a_body_that_does_not_hash_to_the_offered_digest_fails_the_artifact() {
-    let fixture = Fixture::start(12);
+    let fixture = Fixture::start();
     fixture.write("out/a.txt", b"right");
     let (run, attempt) = fixture.manual_attempt();
     let reporter = fixture.publisher.reporter();
@@ -751,44 +747,8 @@ fn a_body_that_does_not_hash_to_the_offered_digest_fails_the_artifact() {
 }
 
 #[test]
-fn a_session_below_protocol_12_publishes_every_body_and_refuses_an_offer() {
-    let fixture = Fixture::start(11);
-    fixture.write("out/a.txt", b"alpha");
-    let (run, jobs, attempt, outcome) = fixture.publish();
-    assert_eq!(outcome, Outcome::Published);
-    assert!(
-        !fixture
-            .publisher
-            .seen(attempt)
-            .iter()
-            .any(|s| matches!(s, Seen::Offered(_) | Seen::Held(_)))
-    );
-    assert_eq!(fixture.publisher.sent(attempt), ["out/a.txt"]);
-    let rows = fixture.rows(run);
-    assert_eq!(rows[0].state, sentinel_store::artifacts::State::Captured);
-    let entries = fixture.manifest(jobs[0], rows[0].manifest_version.unwrap());
-    assert_eq!(entries[0].digest, digest_of(b"alpha"));
-
-    // A peer that cannot speak 12 refuses the offer instead of sending a message the other side cannot parse.
-    let reporter = fixture.publisher.reporter();
-    assert!(!reporter.digests());
-    let refused = reporter.artifact_offer(
-        attempt,
-        "dist",
-        &[Offered {
-            path: "out/a.txt".into(),
-            digest: [0u8; 32],
-            len: 5,
-            mode: 0o644,
-        }],
-        true,
-    );
-    assert!(refused.is_err(), "{refused:?}");
-}
-
-#[test]
 fn an_offer_larger_than_one_batch_is_answered_once() {
-    let fixture = Fixture::start(12);
+    let fixture = Fixture::start();
     for i in 0..(sentinel_protocol::limits::MAX_ARTIFACT_OFFER_ENTRIES * 2 + 4) {
         fixture.write(&format!("out/f{i:03}.bin"), &[i as u8; 8]);
     }
@@ -828,8 +788,8 @@ fn an_offer_larger_than_one_batch_is_answered_once() {
 }
 
 #[test]
-fn many_files_publish_as_bodies_on_a_protocol_11_session() {
-    let fixture = Fixture::start(11);
+fn many_files_publish() {
+    let fixture = Fixture::start();
     for i in 0..48 {
         fixture.write(&format!("out/f{i:03}.bin"), &[i as u8; 8]);
     }

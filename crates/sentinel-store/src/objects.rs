@@ -274,8 +274,6 @@ pub const RECLAIM_CANDIDATES: &str = "SELECT u.tenant_id, u.digest, o.len
        AND NOT EXISTS(SELECT 1 FROM object_leases l
                       WHERE l.tenant_id = u.tenant_id AND l.digest = u.digest
                         AND l.until_ms > ?2)
-       AND NOT EXISTS(SELECT 1 FROM manifests m
-                      WHERE m.tenant_id = u.tenant_id AND m.refs_indexed = 0)
      ORDER BY u.created_ms
      LIMIT ?3";
 
@@ -1178,8 +1176,8 @@ impl Objects {
         }
         let version = staged.version as i64;
         tx.execute(
-            "INSERT INTO manifests(tenant_id, kind, name, version, digest, entries, payload_len, created_ms, refs_indexed)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1)",
+            "INSERT INTO manifests(tenant_id, kind, name, version, digest, entries, payload_len, created_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             (
                 tenant.as_bytes().as_slice(),
                 kind,
@@ -1870,60 +1868,6 @@ impl Objects {
             swept += 1;
         }
         Ok(swept)
-    }
-
-    pub fn index_refs(&self, tx: &Transaction<'_>, limit: i64) -> Result<u32> {
-        let pending: Vec<(Vec<u8>, i64, Vec<u8>, i64)> = tx
-            .prepare(
-                "SELECT tenant_id, kind, name, version FROM manifests
-                 WHERE refs_indexed = 0 LIMIT ?1",
-            )?
-            .query_map(params![limit], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-            })?
-            .collect::<std::result::Result<_, _>>()?;
-        let mut indexed = 0u32;
-        for (tenant, kind, name, version) in pending {
-            let tenant = tenant_from(tenant)?;
-            let kind = Kind::from_code(kind as u8)?;
-            let version = version as u64;
-            let path = self.manifest_path(tenant, kind, &name, version);
-            let entries = fs::read(&path)
-                .ok()
-                .and_then(|body| decode_manifest(&body).ok().map(|(_, _, e)| e));
-            let Some(entries) = entries else {
-                // Its tenant stays unable to reclaim until the manifest reads again, so the skip is reported, not silent.
-                crate::skipped::note_blob("manifests", tenant.as_bytes());
-                continue;
-            };
-            {
-                let mut ref_stmt = tx.prepare(
-                    "INSERT OR IGNORE INTO manifest_refs(tenant_id, kind, name, version, digest)
-                     VALUES (?1, ?2, ?3, ?4, ?5)",
-                )?;
-                for entry in &entries {
-                    ref_stmt.execute(params![
-                        tenant.as_bytes().as_slice(),
-                        kind.code() as i64,
-                        name.as_slice(),
-                        version as i64,
-                        entry.digest.as_bytes().as_slice(),
-                    ])?;
-                }
-            }
-            tx.execute(
-                "UPDATE manifests SET refs_indexed = 1
-                 WHERE tenant_id = ?1 AND kind = ?2 AND name = ?3 AND version = ?4",
-                params![
-                    tenant.as_bytes().as_slice(),
-                    kind.code() as i64,
-                    name.as_slice(),
-                    version as i64
-                ],
-            )?;
-            indexed += 1;
-        }
-        Ok(indexed)
     }
 
     pub fn retire_manifest(

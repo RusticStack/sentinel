@@ -68,8 +68,8 @@ jobs:
 fn hello() -> Hello {
     Hello {
         protocol_min: ProtocolVersion(1),
-        protocol_max: ProtocolVersion(3),
-        capabilities: Capabilities::REQUIRED,
+        protocol_max: sentinel_protocol::negotiate::SUPPORTED_MAX,
+        capabilities: Capabilities::REQUIRED.union(Capabilities::OS_LINUX),
         arch: Arch::X86_64,
         software: "test".into(),
     }

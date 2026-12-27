@@ -569,7 +569,7 @@ fn deployment() -> Deployment {
                         suspended: false,
                         permissions_valid: true,
                         runner: sentinel_core::RunnerPermissions::ALL,
-                        migration: sentinel_core::MigrationPermissions::ALL,
+                        write: sentinel_core::WritePermissions::ALL,
                         expected: 0,
                     },
                     at(1),
@@ -857,7 +857,7 @@ impl Machine {
             hello: Hello {
                 protocol_min: ProtocolVersion(1),
                 protocol_max: SUPPORTED_MAX,
-                capabilities: Capabilities::REQUIRED,
+                capabilities: Capabilities::REQUIRED.union(Capabilities::OS_LINUX),
                 arch: Arch::X86_64,
                 software: "runner".into(),
             },

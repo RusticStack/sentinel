@@ -103,8 +103,8 @@ fn world(path: &Path) -> Result<World, String> {
                     fingerprint: Secret::generate().digest(),
                     name: "w",
                     negotiated: Negotiated {
-                        protocol: ProtocolVersion(4),
-                        capabilities: Capabilities::REQUIRED,
+                        protocol: ProtocolVersion(1),
+                        capabilities: Capabilities::REQUIRED.union(Capabilities::OS_LINUX),
                         arch: Arch::X86_64,
                     },
                 },
@@ -116,7 +116,7 @@ fn world(path: &Path) -> Result<World, String> {
                 Capacity {
                     cpu_millis: 64_000,
                     memory_bytes: 256 << 30,
-                    disk_bytes: 0,
+                    disk_bytes: 64 << 30,
                 },
             )?;
             let place = |run: RunId, spec: &RunSpec| -> sentinel_store::Result<AttemptId> {
