@@ -1,0 +1,44 @@
+"use client";
+import { type ReactNode, useEffect, useState } from "react";
+import { CheckIcon } from "@/components/ui/icons";
+import { Button } from "@/components/ui/button";
+import { toast } from "@/ui/toast";
+
+/** Copies a text, or one that is only read when it is asked for. */
+export function CopyButton({ text, children, ...look }: { text: string | (() => Promise<string>); children: ReactNode } & Pick<React.ComponentProps<typeof Button>, "variant" | "size" | "className">) {
+  const [copied, setCopied] = useState(0);
+  useEffect(() => {
+    if (!copied) return;
+    const timer = setTimeout(() => setCopied(0), 2000);
+    return () => clearTimeout(timer);
+  }, [copied]);
+
+  async function copy() {
+    if (!navigator.clipboard) return toast("failed", "The browser allows copying only over HTTPS.");
+    try {
+      if (typeof text === "string") await navigator.clipboard.writeText(text);
+      // The browser has to see the press and the copy together, so it gets a promise and not what comes of it.
+      else await navigator.clipboard.write([new ClipboardItem({ "text/plain": text().then((said) => new Blob([said], { type: "text/plain" })) })]);
+      setCopied((n) => n + 1);
+    } catch (error) {
+      toast("failed", error instanceof Error && error.name !== "NotAllowedError" ? `Nothing was copied. ${error.message}` : "The browser did not allow copying.");
+    }
+  }
+
+  return (
+    <Button onClick={copy} {...look}>
+      {/* Both words are there, so that the button keeps its width. */}
+      <span className="grid place-items-center">
+        <span className={`col-start-1 row-start-1 ${copied ? "invisible" : ""}`}>{children}</span>
+        <span role="status" className="col-start-1 row-start-1 inline-flex items-center gap-1.5">
+          {copied ? (
+            <>
+              <CheckIcon className="size-3.5" />
+              <span className="max-[20rem]:sr-only">Copied</span>
+            </>
+          ) : null}
+        </span>
+      </span>
+    </Button>
+  );
+}

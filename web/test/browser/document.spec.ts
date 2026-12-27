@@ -63,7 +63,7 @@ test("a script without the page's nonce does not run", async ({ page, pageErrors
     await route.fulfill({ response, body });
   });
   await page.goto(`/runs/${FAILED}`);
-  await expect(page.getByRole("heading", { name: "Why test failed" })).toBeVisible();
+  await expect(page.getByRole("region", { name: "Why it failed" })).toBeVisible();
   expect(await page.evaluate(() => "injected" in window)).toBe(false);
   expect(pageErrors.splice(0).some((message) => message.includes("Content Security Policy"))).toBe(true);
 });

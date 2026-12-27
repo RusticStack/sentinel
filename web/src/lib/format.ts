@@ -82,7 +82,8 @@ export const percent = (share: number) => `${Math.round(share * 100)}\u202f%`;
 
 export const count = (n: number, one: string, many = `${one}s`) => `${n.toLocaleString("en")} ${n === 1 ? one : many}`;
 export const words = (s: string) => s.replaceAll("_", " ");
-export const shortSha = (sha: string) => sha.slice(0, 10);
+/** As git shortens it. */
+export const shortSha = (sha: string) => sha.slice(0, 7);
 /** `run_019a…` to its first eight characters after the prefix: enough to tell accounts and runs apart by eye. */
 export const shortId = (id: string) => id.replace(/^([a-z]+_)(.{8}).*$/, "$1$2");
 export const refName = (ref: string) => ref.replace(/^refs\/(heads|tags)\//, "");

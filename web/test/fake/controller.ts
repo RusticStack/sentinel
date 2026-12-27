@@ -37,6 +37,8 @@ export function fakeController({ ugly }: { ugly?: Ugly } = {}): Fake {
   let books = office();
   if (ugly) uglify(state, books, ugly);
   let breaks: Break[] = [];
+  /** Answers that take their time. */
+  let slows: { match: string; ms: number }[] = [];
   let seen: string[] = [];
   let waiting = new Set<() => void>();
   const streams = new Set<{ response: ServerResponse; emit: Emit }>();
@@ -60,6 +62,8 @@ export function fakeController({ ugly }: { ugly?: Ugly } = {}): Fake {
     if (path.startsWith("/__fake/")) return control(path.slice(8), await body(request), send);
     seen.push(`${request.method} ${request.url}`);
 
+    const slow = slows.find((each) => request.url!.includes(each.match));
+    if (slow) await new Promise((resolve) => setTimeout(resolve, slow.ms));
     const broken = breaks.find((each) => each.times > 0 && request.url!.includes(each.match));
     if (broken) {
       broken.times--;
@@ -330,6 +334,7 @@ export function fakeController({ ugly }: { ugly?: Ugly } = {}): Fake {
       books = office();
       if (ugly) uglify(state, books, ugly);
       breaks = [];
+      slows = [];
       seen = [];
       cut();
     } else if (what === "ugly") uglify(state, books, input);
@@ -339,7 +344,8 @@ export function fakeController({ ugly }: { ugly?: Ugly } = {}): Fake {
       for (const { response, emit } of streams) void emit("status", { state: "stopping" }).then(() => response.end());
     } else if (what === "revoke") {
       for (const { response, emit } of streams) void emit("refused", refusal("not_found", "not found")).then(() => response.end());
-    } else if (what === "break") breaks.push({ times: 1, status: 500, ...input });
+    } else if (what === "slow") slows.push(input);
+    else if (what === "break") breaks.push({ times: 1, status: 500, ...input });
     else if (what === "mend") breaks = [];
     else if (what === "session") {
       Object.assign(state, input);
