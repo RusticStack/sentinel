@@ -15,8 +15,8 @@ test("an administrator creates the App on GitHub and finishes it here", async ({
   });
   // Reached by a link: the policy that lets the form out is then the one of the first page.
   await page.goto("/");
-  await page.getByRole("button", { name: "dana" }).click();
-  await page.getByRole("link", { name: "GitHub App" }).click();
+  await page.getByRole("button", { name: "dana account menu" }).click();
+  await page.getByRole("menuitem", { name: "GitHub App" }).click();
   await page.getByRole("button", { name: "Create on GitHub" }).click();
   await expect(page.getByLabel("Organization on GitHub")).toBeFocused();
   await page.getByLabel("Organization on GitHub").fill("acme-inc");

@@ -26,7 +26,7 @@ import { count, refName } from "@/lib/format";
 import type { Place } from "@/lib/nav";
 import { organizationHref, platformHref, workerHref } from "@/lib/places";
 import { runHref, runsHref } from "@/lib/routes";
-import { toast } from "@/ui/toast";
+import { toast } from "@/components/form/messages";
 
 const NEWEST = 7;
 const LOADED = 50;
@@ -86,7 +86,8 @@ async function load(tenant: string | null, slugs: string[]): Promise<Loaded> {
 export default function Palette({ open, onClose, places, tenant, slugs }: { open: boolean; onClose: () => void; places: Place[]; tenant: string | null; slugs: string[] }) {
   return (
     <Dialog open={open} onOpenChange={(next) => next || onClose()}>
-      <DialogContent closeButton={false} className="mt-[max(1rem,min(14vh,8rem))]! mb-auto! max-w-[640px]! gap-0! overflow-hidden! p-0! max-sm:mt-2! max-sm:w-[calc(100%-1rem)]!">
+      {/* Stopped with the closing: UI SDK waits for what moves before it takes a dialog away, and a bar that just came moves for minutes. */}
+      <DialogContent data-stale={open ? undefined : ""} closeButton={false} className="mt-[max(1rem,min(14vh,8rem))]! mb-auto! max-w-[640px]! gap-0! overflow-hidden! p-0! max-sm:mt-2! max-sm:w-[calc(100%-1rem)]!">
         <DialogTitle className="sr-only">Jump to</DialogTitle>
         <Search onClose={onClose} places={places} tenant={tenant} slugs={slugs} />
       </DialogContent>
@@ -103,7 +104,7 @@ function Search({ onClose, places, tenant, slugs }: { onClose: () => void; place
   const at = useRef<string | null>(null);
   const actions = useRef(new Map<string, () => void>());
   /** The keys of the page as they were when this opened. */
-  const [page] = useState(() => [...pageKeys].filter(([, { label }]) => label));
+  const [page] = useState(() => [...pageKeys].filter(([, { label, action }]) => label && action));
   const slugList = slugs.join(" ");
   const [command] = useState(createCommandController);
   const moved = useRef(false);
@@ -148,6 +149,8 @@ function Search({ onClose, places, tenant, slugs }: { onClose: () => void; place
   }, [first, command]);
   const settings = places.find(({ label }) => label === "Settings")?.href ?? "/organizations";
   const slug = settings.split("/")[2];
+  // The one of the scope at once; those of several only to be found.
+  const organizations = slug ? [slug] : text ? slugs.slice(0, 5) : [];
   const platform = places.some(({ href }) => href === "/platform");
 
   const act = (value: string, inNewTab: boolean) => {
@@ -282,8 +285,8 @@ function Search({ onClose, places, tenant, slugs }: { onClose: () => void; place
               ) : null}
             </>
           ) : null}
-          {slug ? (
-            <CommandGroup heading={`Settings of ${slug}`}>
+          {organizations.map((slug) => (
+            <CommandGroup key={slug} heading={`Settings of ${slug}`}>
               {ORGANIZATION.map(([section, label]) => (
                 <CommandItem key={section} value={`${organizationHref(slug, section)}${section ? "" : "?"}`} label={`${label} of ${slug}`} keywords={["settings"]}>
                   <Mark>
@@ -293,7 +296,7 @@ function Search({ onClose, places, tenant, slugs }: { onClose: () => void; place
                 </CommandItem>
               ))}
             </CommandGroup>
-          ) : null}
+          ))}
           {platform ? (
             <CommandGroup heading="Platform">
               {PLATFORM.map(([section, label]) => (

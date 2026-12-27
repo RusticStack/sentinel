@@ -1,7 +1,9 @@
 import type { Route } from "next";
 import { cookies, headers } from "next/headers";
 import type { ReactNode } from "react";
-import { SIDEBAR_COOKIE } from "@/components/shell/cookies";
+import { Messages } from "@/components/form/messages";
+import { StepUp } from "@/components/form/step-up";
+import { SIDEBAR_COOKIE, ZONE_COOKIE, zoneOf } from "@/components/shell/cookies";
 import { Host } from "@/components/shell/host";
 import { LiveStanding } from "@/components/shell/live";
 import { type Reader, Sidebar } from "@/components/shell/sidebar";
@@ -11,9 +13,7 @@ import { organizationHref } from "@/lib/places";
 import { read, required, session } from "@/server/controller";
 import { scope } from "@/server/scope";
 import { Problem } from "@/ui/load";
-import { Zone, ZONE_COOKIE, zoneOf } from "@/lib/zone";
-import { StepUp } from "@/ui/step-up";
-import { Toaster } from "@/ui/toast";
+import { ZoneOf } from "@/lib/zone";
 
 export default async function AppLayout({ children }: { children: ReactNode }) {
   const [current, chosen, jar, sent] = await Promise.all([session().then(required), scope(), cookies(), headers()]);
@@ -54,7 +54,7 @@ export default async function AppLayout({ children }: { children: ReactNode }) {
         <div aria-hidden="true" className="shell-frame" />
         <div className="md:py-2 md:pr-2 md:pl-(--sidebar-width)">
           <main id="main" tabIndex={-1} className="flex min-h-svh min-w-0 flex-col outline-none md:min-h-[calc(100svh-1rem)]">
-            {children}
+            <ZoneOf guess={zoneOf(jar.get(ZONE_COOKIE)?.value)}>{children}</ZoneOf>
           </main>
         </div>
         <Host serverMs={Date.now()} places={placesFor({ settings, platform: me.super_admin })} mac={reader.mac} tenant={chosen.narrow} slugs={chosen.chosen}>
@@ -62,7 +62,7 @@ export default async function AppLayout({ children }: { children: ReactNode }) {
         </Host>
       </LiveStanding>
       <StepUp />
-      <Toaster />
+      <Messages />
     </div>
   );
 }

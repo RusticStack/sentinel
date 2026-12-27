@@ -1,18 +1,20 @@
 "use client";
-import { createContext, use, useSyncExternalStore } from "react";
+import { createContext, createElement, type ReactNode, use, useEffect, useSyncExternalStore } from "react";
+import { remember, ZONE_COOKIE } from "@/components/shell/cookies";
 
-/** Minutes that the reader's clock is behind UTC, as the last page told the server. */
-export const ZONE_COOKIE = "sentinel-zone";
-export const zoneOf = (value: string | undefined) => (value && /^-?\d{1,3}$/.test(value) ? Number(value) : 0);
-export const Zone = createContext(0);
-
+const Guess = createContext(0);
 const never = () => () => {};
-/** The server's guess while the page is taken over, so that both write the same, and then the browser's own. */
+const own = () => new Date().getTimezoneOffset();
+
+export function ZoneOf({ guess, children }: { guess: number; children: ReactNode }) {
+  useEffect(() => {
+    if (own() !== guess) remember(ZONE_COOKIE, String(own()));
+  }, [guess]);
+  return createElement(Guess, { value: guess }, children);
+}
+
+/** Minutes the reader is behind UTC. The server's guess while the page is taken over, so that both write the same, and then the browser's own. */
 export function useZone(): number {
-  const guess = use(Zone);
-  return useSyncExternalStore(
-    never,
-    () => new Date().getTimezoneOffset(),
-    () => guess,
-  );
+  const guess = use(Guess);
+  return useSyncExternalStore(never, own, () => guess);
 }
