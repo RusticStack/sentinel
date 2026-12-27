@@ -694,6 +694,35 @@ fn pull_request_feedback_keeps_a_quarter_of_the_host() {
     assert_eq!(offer.job, pr_jobs[0]);
 }
 
+/// A job that waits for a resource another job holds, maybe for hours, cannot start in the room kept for it.
+#[test]
+fn no_room_is_kept_for_a_job_that_waits_for_a_held_resource() {
+    let locked = |cpu| {
+        single_job(cpu, "2GiB", "2GiB").replace("    steps:", "    locks: [\"db\"]\n    steps:")
+    };
+    for (waiting, pull_request, other_cpu) in [(8, false, 1), (4, true, 6)] {
+        let f = fixture();
+        let (other, other_repo) = other_tenant(&f, "beta");
+        let w = worker(&f, f.pool, 8_000, 16 << 30, 20 << 30, &[], None, &[]);
+        let (tenant, repo, pool) = (f.tenant, f.repo, f.pool);
+        let (_, holder) = run(&f, tenant, repo, &locked(1), at(2_000));
+        assert_eq!(place(&f, w, pool, at(2_050)).unwrap().job, holder[0]);
+        let (waiter, _) = run(&f, tenant, repo, &locked(waiting), at(2_100));
+        if pull_request {
+            record_event(&f, tenant, repo, waiter, "pull_request");
+        }
+        let (_, theirs) = run(
+            &f,
+            other,
+            other_repo,
+            &single_job(other_cpu, "2GiB", "2GiB"),
+            at(2_200),
+        );
+        let offer = place(&f, w, pool, at(2_300));
+        assert_eq!(offer.map(|offer| offer.job), Some(theirs[0]), "{waiting}");
+    }
+}
+
 #[test]
 fn a_shared_host_is_not_oversubscribed_by_two_identities() {
     let f = fixture();
