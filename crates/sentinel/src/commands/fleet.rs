@@ -80,19 +80,7 @@ pub(super) fn queue(
     let jobs = view["jobs"].as_array().map_or(&[][..], Vec::as_slice);
     let mut list = List::new(output);
     for job in jobs {
-        list.item(job.clone(), || {
-            format!(
-                "{} {:<12} {:>7} {}{}\n",
-                text(job, "job"),
-                text(job, "repo"),
-                age_text(job["age_ms"].as_u64().unwrap_or(0)),
-                text(&job["reason"], "code"),
-                job["reason"]["detail"]
-                    .as_str()
-                    .map(|detail| format!(" ({detail})"))
-                    .unwrap_or_default(),
-            )
-        });
+        list.item(job.clone(), || client::waiting_line(job));
     }
     if output == Output::Text && view["truncated"] == true {
         eprintln!(
@@ -106,13 +94,4 @@ pub(super) fn queue(
     extra.insert("truncated".into(), Value::Bool(view["truncated"] == true));
     list.finish("jobs", extra);
     Ok(())
-}
-
-fn age_text(age_ms: u64) -> String {
-    let secs = age_ms / 1000;
-    match secs {
-        0..=59 => format!("{secs}s"),
-        60..=3599 => format!("{}m{}s", secs / 60, secs % 60),
-        _ => format!("{}h{}m", secs / 3600, (secs % 3600) / 60),
-    }
 }
