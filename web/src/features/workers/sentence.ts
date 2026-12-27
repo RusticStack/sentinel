@@ -1,12 +1,6 @@
 import type { WorkersCount } from "@/api/aggregate.ts";
 import { inWords } from "../../lib/in-words.ts";
-import { type Machine, standingOf } from "./machines.ts";
-
-/** "9 of 24 cores are busy" for whoever sees every organization's jobs, "your jobs use 9 of 24 cores" for everybody else: the rest may be in use, which nobody tells them. */
-export function coresOf({ busy_millis, all_millis }: WorkersCount, all: boolean): string {
-  const [busy, whole] = [busy_millis, all_millis].map((millis) => Math.round(millis / 1000).toLocaleString("en"));
-  return all ? `${busy} of ${whole} cores are busy` : `your jobs use ${busy} of ${whole} cores`;
-}
+import { coresOf, type Machine, standingOf } from "./machines.ts";
 
 /** The page in one sentence: what is missing, how much is in use, and what finds no place. `stuck`: jobs that no worker can run. */
 export function sentenceOf(count: WorkersCount | null, machines: Machine[], stuck: number, all: boolean): string {

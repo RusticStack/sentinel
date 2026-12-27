@@ -144,7 +144,7 @@ test("a platform administrator compares workers by what everybody uses of them",
   await fake("office", { platform: true });
   await page.goto(`/queue?run=${LIVE}`);
   const panel = page.getByRole("complementary", { name: "Selected run" });
-  await expect(panel).toContainText("The workers that could run it are busy");
+  await expect(panel).toContainText("the workers that could run it are busy");
   await expect(panel.getByRole("link", { name: /build-1/ })).toContainText("Busy, 4 cores short now");
 });
 

@@ -1,4 +1,5 @@
 import type { Host, Hosts, Pools } from "@/api/administration.ts";
+import type { WorkersCount } from "@/api/aggregate.ts";
 import type { Capacity, Worker, Workers } from "@/api/work.ts";
 import { bytes } from "../../lib/format.ts";
 
@@ -95,4 +96,10 @@ export function merge(seen: Workers[], hosts: Hosts | null, pools: Pools | null)
     }
   }
   return [...machines.values()].sort((a, b) => (a.pool === b.pool ? (a.name < b.name ? -1 : 1) : a.pool < b.pool ? -1 : 1));
+}
+
+/** "9 of 24 cores are busy" for whoever sees every organization's jobs, "your jobs use 9 of 24 cores" for everybody else: the rest may be in use, which nobody tells them. */
+export function coresOf({ busy_millis, all_millis }: WorkersCount, all: boolean): string {
+  const [busy, whole] = [busy_millis, all_millis].map((millis) => Math.round(millis / 1000).toLocaleString("en"));
+  return all ? `${busy} of ${whole} cores are busy` : `your jobs use ${busy} of ${whole} cores`;
 }

@@ -32,7 +32,7 @@ test("the sidebar and the page say the same number of cores", async ({ page, fak
   expect(await numbers()).toBe("16 of 32");
   // With one that cannot run jobs, one that holds more than its limit, one that drains and one that is away.
   await fake("office", { platform: true, everything: true });
-  expect(await numbers()).toBe("48 of 136");
+  expect(await numbers()).toBe("40 of 124");
   await fake("ugly");
   await fake("office", { platform: true });
   await numbers();

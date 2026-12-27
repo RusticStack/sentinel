@@ -35,6 +35,7 @@ import type { Workflows } from "../../src/api/sources.ts";
 import type { Grant } from "../../src/api/types.ts";
 import type { Comparison, Durations, FlakyTests, JobDurations, QueuedJob, RepositoryMatch, RepositorySync, Sample, Sync, Worker, WorkerJob } from "../../src/api/work.ts";
 import { attemptId, FAILED, FAILED_ATTEMPT, LIVE, PASSED, runId, type World } from "./data.ts";
+import { comparisonOf, durationsOf } from "./history.ts";
 import { hostOf, ownPart, wholeWorker } from "./reads.ts";
 
 const HOUR = 3_600_000;
@@ -86,7 +87,6 @@ export interface Office {
   platformStorage: PlatformStorage;
   backups: Backups;
   audit: PlatformAudit["events"];
-  durations: Durations;
   flaky: FlakyTests;
   matches: RepositoryMatch[];
   /** What the newest enrollment says about the network of jobs. */
@@ -186,32 +186,6 @@ export function office(now = Date.now()): Office {
     worker(3, "arm-1", "pool_acme", 8, 16, { arch: "aarch64", connected: false, last_seen_ms: now - 5 * HOUR, transport: null, labels: [], software: "sentinel 0.1.9" }),
   ];
   const hidden = { id: id("wrk", 4), name: "spare-1", arch: "x86_64", software: "sentinel 0.1.9", connected: true, last_seen_ms: now - 2000 };
-
-  const percentiles = (seconds: number, count = 41) => ({ count, p50_ns: seconds * 1e9, p95_ns: seconds * 1.9e9 });
-  const timings = (scale: number): Sample["timings_ns"] => ({
-    checkout: 2.4e9 * scale,
-    checkout_fetch: 1.5e9 * scale,
-    checkout_materialize: 0.9e9 * scale,
-    image_pull: 0.02e9,
-    container_start: 0.7e9,
-    steps: 62e9 * scale,
-    finalize: 1.1e9,
-  });
-  const sample = (n: number, run: string, attempt: string, days: number, scale: number, fence = 1): Sample => ({
-    run,
-    attempt,
-    fence,
-    created_ms: now - days * DAY,
-    timings_ns: timings(scale),
-    total_ns: 66e9 * scale + n * 1e8,
-  });
-  const job = (name: string, seconds: number, attempts: number, samples: Sample[]): JobDurations => ({
-    job: name,
-    attempts,
-    total: percentiles(seconds, attempts),
-    phases: { checkout: percentiles(2.4), image_pull: percentiles(0.02), container_start: percentiles(0.7), steps: percentiles(seconds - 4), finalize: percentiles(1.1) },
-    samples,
-  });
 
   const classes: StorageClasses = { artifacts: 61 * GIB, uploads: 0.4 * GIB, logs: 9.2 * GIB, remote_cache: 12 * GIB, worker_cache: 61 * GIB, counted: ["artifacts", "uploads", "logs"] };
   const tenant = (slug: string, kind: PlatformTenant["kind"], members: number, used: number, extra: Partial<PlatformTenant> = {}): PlatformTenant => ({
@@ -383,16 +357,6 @@ export function office(now = Date.now()): Office {
       host_local: i % 6 === 5,
       detail: i % 5 === 2 ? "covering for the administrator on leave" : null,
     })),
-    durations: {
-      window: { requested: 100, runs: 41, oldest_ms: now - 33 * DAY, newest_ms: now - 95_000 },
-      jobs: [
-        job("lint", 38, 41, [sample(1, FAILED, attemptId(21), 0.02, 0.5)]),
-        job("test", 66, 40, [sample(1, FAILED, FAILED_ATTEMPT, 0.02, 1.31, 2), sample(2, PASSED, attemptId(31), 0.13, 1), sample(3, runId(9), attemptId(91), 0.3, 0.97)]),
-        { job: "deploy-to-staging-environment", attempts: 2, total: null, phases: { checkout: percentiles(2.1, 2) }, samples: [] },
-      ],
-      truncated: false,
-      unreadable: 1,
-    },
     flaky: {
       repository: "app",
       window: { days: 14, since_ms: now - 14 * DAY, rows: 9120, oldest_ms: now - 14 * DAY, newest_ms: now - HOUR },
@@ -605,18 +569,10 @@ export function handle(state: World, it: Office, { method, parts, query, body, h
       repo.effective = { ...repo.effective, repo_quota_bytes: body.quota_bytes ?? 0 };
       return ok({ policy: repo.policy, effective: repo.effective });
     }
-    if (d === "durations") {
-      const { jobs, ...rest } = it.durations;
-      const wanted = query.get("job");
-      return ok({ ...rest, window: { ...rest.window, requested: Number(query.get("runs")) }, jobs: wanted ? jobs.filter(({ job }) => job === wanted) : jobs.map(({ samples: _, ...job }) => job) });
-    }
+    if (d === "durations") return ok(durationsOf(state, `${a}/${c}`, Number(query.get("runs") ?? 100), query.get("job")));
     if (d === "compare") {
-      const samples = it.durations.jobs.flatMap(({ job, samples }) => (samples ?? []).map((sample) => ({ job, sample })));
-      const [base, head] = ["base", "head"].map((side) => samples.find(({ sample }) => sample.attempt === query.get(side)));
-      if (!base || !head) return missing();
-      const side = ({ sample }: typeof base) => ({ ...sample, present: true });
-      const delta = Object.fromEntries(Object.entries(head.sample.timings_ns).map(([phase, ns]) => [phase, ns - base.sample.timings_ns[phase as "steps"]!]));
-      return ok({ job: base.job, base: side(base), head: side(head), delta_ns: { ...delta, total: head.sample.total_ns! - base.sample.total_ns! } } satisfies Comparison);
+      const compared = comparisonOf(state, query.get("base"), query.get("head"));
+      return compared ? ok(compared) : missing();
     }
     if (d === "flakes") return ok(it.flaky);
     if (d === "logs") {
