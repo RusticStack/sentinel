@@ -365,9 +365,48 @@ fn test_timeout(normal: Duration) -> Duration {
     normal
 }
 
+/// Where a machine keeps the authorities it trusts, as one PEM file.
+const TRUST_FILES: [&str; 5] = [
+    "/etc/ssl/certs/ca-certificates.crt",
+    "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
+    "/etc/pki/tls/certs/ca-bundle.crt",
+    "/etc/ssl/ca-bundle.pem",
+    "/etc/ssl/cert.pem",
+];
+
+/// The start of every agent's configuration. It trusts what the machine trusts, as curl does, so a controller
+/// behind a company's own authority is reachable: the file `SSL_CERT_FILE` names, or the machine's own. Mozilla's
+/// list stands in where there is neither.
+pub fn agent_config() -> ureq::config::ConfigBuilder<ureq::typestate::AgentScope> {
+    static ROOTS: OnceLock<ureq::tls::RootCerts> = OnceLock::new();
+    let roots = ROOTS.get_or_init(|| {
+        let named = std::env::var_os("SSL_CERT_FILE").filter(|path| !path.is_empty());
+        let pem = match named {
+            // An unreadable file trusts nobody: falling back would trust more than was asked for.
+            Some(path) => Some(std::fs::read(path).unwrap_or_default()),
+            None => TRUST_FILES
+                .iter()
+                .find_map(|path| std::fs::read(path).ok().filter(|pem| !pem.is_empty())),
+        };
+        pem.map_or(ureq::tls::RootCerts::WebPki, |pem| {
+            ureq::tls::parse_pem(&pem)
+                .filter_map(|item| match item {
+                    Ok(ureq::tls::PemItem::Certificate(authority)) => Some(authority),
+                    _ => None,
+                })
+                .into()
+        })
+    });
+    ureq::Agent::config_builder().tls_config(
+        ureq::tls::TlsConfig::builder()
+            .root_certs(roots.clone())
+            .build(),
+    )
+}
+
 fn agent() -> ureq::Agent {
     ureq::Agent::new_with_config(
-        ureq::Agent::config_builder()
+        agent_config()
             .http_status_as_error(false)
             .max_redirects(0)
             .timeout_global(Some(test_timeout(CALL_TIMEOUT)))
@@ -379,7 +418,7 @@ fn agent() -> ureq::Agent {
 fn transfer_agent() -> ureq::Agent {
     let idle = Some(test_timeout(TRANSFER_IDLE));
     ureq::Agent::new_with_config(
-        ureq::Agent::config_builder()
+        agent_config()
             .http_status_as_error(false)
             .max_redirects(0)
             .timeout_connect(idle)
