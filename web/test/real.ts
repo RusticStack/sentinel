@@ -126,6 +126,8 @@ try {
     await page.goto("/organizations/acme/storage");
     for (const days of ["0.5", ""]) {
       await page.getByRole("link", { name: "Limits of app" }).click();
+      // The page before it has the organization's form, with the same fields.
+      await expect(page.getByRole("heading", { name: "Limits of app" })).toBeVisible();
       await page.getByLabel("Keep logs", { exact: true }).fill(days);
       await page.getByRole("button", { name: "Save limits" }).click();
       await expect(page.getByText("The limits of app are saved.").first()).toBeVisible();
@@ -152,7 +154,7 @@ try {
     const key = (await section.getByText(/^([A-Z2-7]{4} )+[A-Z2-7]{1,4}$/).textContent())!.replaceAll(" ", "");
     await section.getByLabel("Code from the app").fill(totp(key));
     await section.getByRole("button", { name: "Turn it on" }).click();
-    const codes = page.getByRole("dialog", { name: "Save your recovery codes" });
+    const codes = page.getByRole("region", { name: "Store your recovery codes" });
     const recovery = (await codes.getByRole("listitem").first().textContent())!;
     await codes.getByRole("button", { name: "I have stored them" }).click();
     await expect(section.getByText("10 recovery codes left.")).toBeVisible();
@@ -164,10 +166,10 @@ try {
     await page.getByLabel("Password").fill(config.password);
     await page.getByRole("button", { name: "Sign in", exact: true }).click();
     await section.getByRole("button", { name: "Replace the codes" }).click();
-    await page.getByRole("button", { name: "Use a recovery code instead" }).click();
+    await page.getByRole("button", { name: "Use a recovery code" }).click();
     await page.getByLabel("Recovery code").fill(recovery);
     await page.getByRole("button", { name: "Confirm", exact: true }).click();
-    const fresh = page.getByRole("dialog", { name: "Your new recovery codes" });
+    const fresh = page.getByRole("region", { name: "Store your recovery codes" });
     await expect(fresh.getByRole("listitem")).toHaveCount(10);
     await fresh.getByRole("button", { name: "I have stored them" }).click();
   });
