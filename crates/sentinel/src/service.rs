@@ -274,6 +274,7 @@ impl WorkersFile {
 }
 
 /// The recovery point is the interval plus how long a backup takes, so the default leaves ten minutes of the one-hour objective for the backup itself.
+#[cfg(feature = "server")]
 const DEFAULT_BACKUP_INTERVAL_SECS: u64 = 3_000;
 
 #[derive(Clone, Deserialize)]
@@ -1720,6 +1721,7 @@ impl Maintenance {
                         interval = if purge_expired(&store, PURGE_BATCH) {
                             BACKLOG_INTERVAL
                         } else {
+                            return_free_memory();
                             MAINTENANCE_INTERVAL
                         };
                     }
@@ -1731,6 +1733,17 @@ impl Maintenance {
     fn stop(self) {
         drop(self.stop);
         let _ = self.thread.join();
+    }
+}
+
+/// Freed buffers of a burst of large responses stay in glibc's arenas, one set per core, and it never returns
+/// them to the system by itself.
+#[cfg(feature = "server")]
+fn return_free_memory() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: malloc_trim takes no pointer, and glibc allows it at any time from any thread.
+    unsafe {
+        libc::malloc_trim(0);
     }
 }
 
