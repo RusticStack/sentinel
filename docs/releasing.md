@@ -62,6 +62,16 @@ scripts/qualify/qualify.sh --out /var/tmp/q/record --dist dist \
 
 `--list` names the stages, `--only a,b` runs some of them. A pass covers one machine with containers. It says nothing about microVMs, runner mode, several machines, Windows or speed; the [release gates](performance.md#release-gates) are separate.
 
+### On fresh machines
+
+The installers are proven on virtual machines that start from a distribution's own cloud image, with systemd, a kernel and packages of their own:
+
+```sh
+scripts/verify/on-host.sh NAME 'scripts/verify/install-proof.py packages ../proof && scripts/verify/install-proof.py run ../proof'
+```
+
+It builds packages of this checkout, of a next release with another migration, and of one whose migration fails. Then it follows [onboarding](onboarding.md) with them: a controller, a worker from the pasted command, a real project whose dependencies come from the public registry, both kinds of isolation, a reboot, upgrades that work and that do not, rollback and removal. It needs rootless Podman and `/dev/kvm`, no root, and network. `--distro` picks distributions, `--only` steps, `--tcg` goes without KVM. The transcript, the consoles and the minutes to the first green run are in `../proof/record`. Caddy uses its own authority there, so obtaining a public certificate is not covered, and neither is what a browser shows.
+
 ## Verifying a download
 
 ```sh
