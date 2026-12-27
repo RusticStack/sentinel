@@ -985,7 +985,7 @@ fn a_loosened_containerfile_web_is_refused() {
         "frozen-lockfile",
     );
     refused(
-        &change("ARG PNPM=12.15.0", "ARG PNPM=11.0.0"),
+        &change("ARG PNPM=12.30.1", "ARG PNPM=11.0.0"),
         &ignore,
         "packageManager",
     );
