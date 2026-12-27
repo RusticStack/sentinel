@@ -74,7 +74,7 @@ Two consequences:
 
 ## What protects a value, and what does not
 
-- At rest it is encrypted with a key that is not in the database ([the key](sealed-storage.md)).
+- At rest it is encrypted with a key that is not in the database ([the key](operate.md#the-key)).
 - On the worker it lies in memory-backed storage where the system has it, for the length of the step, readable to that job only. It is not in the image, in process arguments or in caches and artifacts, unless a step copies it there.
 - In logs it is replaced by `***`, also when it is split across lines or appears as JSON, base64 or percent-encoded (base64 and percent up to 16 KiB). A job output that repeats a secret fails its step.
 - A program that prints a hash, half of the value or its own encoding is not caught. Code that may use a secret can also give it away.

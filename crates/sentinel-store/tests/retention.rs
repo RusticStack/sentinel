@@ -525,8 +525,7 @@ fn a_tenant_at_its_limit_stays_there_when_the_default_takes_effect() {
 
 #[test]
 fn the_default_limit_is_sized_from_the_data_file_system() {
-    // The reference host's measured data file system (docs/retention.md): a twentieth for a tenant and a
-    // hundredth for a personal namespace, both of which land on their ceilings there.
+    // A file system of 1 TB: a twentieth for a tenant and a hundredth for a personal namespace land on their ceilings.
     assert_eq!(
         retention::sized_quota(1_080_795_422_720),
         (50 << 30, 10 << 30)

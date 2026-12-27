@@ -30,7 +30,7 @@
 //!   together while the runner runs; past the lease's limit the sandbox is stopped.
 //! - **No Actions secrets.** Sentinel asks GitHub for the runner's configuration and nothing else;
 //!   the image's environment and this sandbox carry no secret, so a job's secrets exist only inside
-//!   the runner process for the job's life ([docs](../../../docs/runner-mode.md#actions-secrets-are-githubs)).
+//!   the runner process for the job's life.
 
 pub mod guest;
 
@@ -82,8 +82,7 @@ pub const RUNNER_UID: u32 = 1001;
 pub const RUNNER_GID: u32 = 1001;
 
 /// The image's entry point: read one line of the encoded configuration from standard input and exec
-/// the runner with it. It is the image's contract (AR05); what it does with the value is described
-/// in [runner mode](../../../docs/runner-mode.md#the-configuration-is-a-credential).
+/// the runner with it. It is the image's contract.
 pub const START: &str = "/usr/local/bin/sentinel-runner";
 
 /// The pids one runner container may have: the runner, a step's shell and what a step forks.
