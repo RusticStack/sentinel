@@ -2217,6 +2217,10 @@ mod secret_runtime {
             );
             thread::sleep(Duration::from_millis(25));
         }
+        // The verdict comes before the cleanup, which a worker that stops finishes first.
+        handle.stop();
+        worker_thread.join().unwrap().unwrap();
+        executor.shutdown(Duration::from_secs(60));
         let attempt = d
             .store
             .read(|conn| dispatch::latest_attempt(conn, tenant, job))
@@ -2287,9 +2291,6 @@ mod secret_runtime {
             action == "use" && result == "ok" && step.as_deref() == Some("read")
         }));
         assert!(!format!("{audit:?}").contains(std::str::from_utf8(value).unwrap()));
-
-        handle.stop();
-        worker_thread.join().unwrap().unwrap();
         assert!(podman::owned(worker_id).unwrap().is_empty());
     }
 }
