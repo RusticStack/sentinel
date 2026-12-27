@@ -13,7 +13,7 @@ export function SignedOut({ title, lead, note, help, children }: { title: string
         </p>
         {note}
         <div className="px-(--gutter) pt-5 pb-6">
-          <h1 className="text-xl">{title}</h1>
+          <h1 className="text-xl wrap-anywhere">{title}</h1>
           {lead ? <div className="mt-1 text-muted-foreground">{lead}</div> : null}
           <div className="mt-5">{children}</div>
         </div>
