@@ -33,13 +33,13 @@ export function waitingOf({ queue = [], pending, active }: Work): Waiting[] {
   return [...runs.values()].sort((a, b) => Number(b.stuck) - Number(a.stuck) || b.age_ms - a.age_ms);
 }
 
-/** The page in one sentence. `total`: also what is not listed. */
-export function sentenceOf(total: number, waiting: Waiting[]): string {
+/** The page in one sentence. `total`: also what is not listed. `unread`: a queue is missing from it. */
+export function sentenceOf(total: number, waiting: Waiting[], unread = false): string {
   if (!total) return "Nothing waits";
   const stuck = waiting.reduce((sum, { jobs }) => sum + jobs.filter((job) => job.stuck).length, 0);
   // The answer is cut at its oldest jobs, so there may be more of these.
-  const least = waiting.reduce((sum, { jobs }) => sum + jobs.length, 0) < total ? "at least " : "";
-  return `${capital(inWords(total))} ${total === 1 ? "job waits" : "jobs wait"}${stuck ? `, ${least}${inWords(stuck)} ${stuck === 1 ? "needs" : "need"} somebody` : ""}`;
+  const least = !unread && waiting.reduce((sum, { jobs }) => sum + jobs.length, 0) < total ? "at least " : "";
+  return `${unread ? `At least ${inWords(total)}` : capital(inWords(total))} ${total === 1 ? "job waits" : "jobs wait"}${stuck ? `, ${least}${inWords(stuck)} ${stuck === 1 ? "needs" : "need"} somebody` : ""}`;
 }
 
 export interface Size {

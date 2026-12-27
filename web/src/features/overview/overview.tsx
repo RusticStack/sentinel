@@ -13,13 +13,14 @@ import { buttonVariants } from "@/components/ui/button";
 import { Link } from "@/components/ui/link";
 import { now } from "@/lib/now";
 import { runsHref } from "@/lib/routes";
-import { listed, tookOf } from "@/features/runs/names";
+import { tookOf } from "@/features/runs/names";
 import { MORE, NeedRow } from "./need-row";
 import { firstOf, needsOf, PARTS, sentenceOf } from "./needs";
 import { Repositories } from "./repositories";
 import { RunningRow } from "./running-row";
 import { Crew } from "./crew";
 
+const ALL = new Intl.ListFormat("en-GB");
 const MOST_NEEDS = 5;
 const MOST_RUNNING = 6;
 /** It is looked at from across the room, and its reads are of everything. */
@@ -65,7 +66,7 @@ export function Overview({ initial, about, at: first, mayRun }: { initial: Work;
   const total = repositories?.ok ? repositories.value.total : null;
 
   return (
-    <div data-stale={since || ended ? "" : undefined} className="-mt-px">
+    <div data-stale={since || ended ? "" : undefined} className={repositories?.ok && total! > 1 ? "-mt-px" : "-mt-px border-b"}>
       <WithRail
         layout="dashboard"
         rail={
@@ -84,7 +85,7 @@ export function Overview({ initial, about, at: first, mayRun }: { initial: Work;
         }
       >
         <PageHead title={sentenceOf(needs, active?.ok ? { count: running.length, more: active.value.next !== null } : null, missing.length > 0)} facts={ended ? <Gone /> : since ? <span className="text-warn">Not live since {new Date(since).toTimeString().slice(0, 5)}. Connecting again.</span> : null} />
-        {missing[0] ? <Problem fault={missing[0].fault} what={listed(missing.map(({ what }) => what))} /> : null}
+        {missing[0] ? <Problem fault={missing[0].fault} what={ALL.format(missing.map(({ what }) => what))} /> : null}
         {list.length ? (
           <ul aria-label="Needs you" className={missing.length ? "" : "border-t"}>
             {list.map((need, i) => (

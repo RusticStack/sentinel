@@ -61,7 +61,7 @@ export function QueueList({ initial, about, at: first, pipeline }: { initial: Wo
     <div className={cn("grid flex-1 grid-cols-[minmax(0,1fr)]", selected && "xl:grid-cols-[minmax(0,1fr)_23rem]")} style={{ "--origin": `${origin}px` } as CSSProperties} data-stale={since || ended ? "" : undefined}>
       <div className={cn("min-w-0", selected && "xl:border-r")}>
         <PageHead
-          title={failed.length && !total ? "The queue could not be read" : sentenceOf(total, waiting)}
+          title={failed.length && !total ? "The queue could not be read" : sentenceOf(total, waiting, failed.length > 0)}
           facts={
             ended ? (
               <span className="text-warn">
