@@ -9,7 +9,7 @@ import { Link } from "@/components/ui/link";
 import { overUsual } from "@/features/runs/compare";
 import { clock, count, duration, NONE } from "@/lib/format";
 import { logHref } from "@/lib/routes";
-import { isFailure, isLive, stateLabel } from "@/lib/states";
+import { isFailure, isLive, stateLabel, TONE } from "@/lib/states";
 import { cn } from "@/lib/utils";
 import { axisFor, place } from "./axis";
 import { Elapsed } from "./elapsed";
@@ -104,7 +104,7 @@ export function Timeline({ run, pipeline, steps, filter, length, live, open: fir
       value={null}
       onValueChange={(value, details) => choose(value, details.event as Event | undefined)}
       getBarLabel={(item) => said(byValue.get(item.value))}
-      className="[--name:11rem] [--time:4.5rem] lg:[--name:14.5rem]"
+      className={cn("[--time:4.5rem]", tree.some(({ kind }) => kind === "group") ? "[--name:14rem] lg:[--name:19rem]" : "[--name:11rem] lg:[--name:14.5rem]")}
     >
       <WaterfallHeaderRow className={cn(COLUMNS, "@container sticky top-(--sticky-top) z-10 h-7 border-b bg-well text-2xs text-faint")}>
         <WaterfallColumnHeader className="pl-(--gutter) max-md:sr-only">Job</WaterfallColumnHeader>
@@ -193,12 +193,12 @@ function JobRow({ row: { value, job, bar, label, cell, note, children }, run, ax
         {/* What does not fit beside the name goes to a second line that nobody sees. */}
         <span className="flex h-5 min-w-0 flex-1 flex-wrap items-center gap-x-2 overflow-hidden">
           {job.attempt ? (
-            <Link href={logHref(run.id, job.attempt, job.failure?.log_seq ? { seq: job.failure.log_seq } : undefined)} tabIndex={-1} title={job.name} className={cn("h-5 max-w-full truncate underline-offset-3 hover:underline", cell ? "text-xs leading-5" : "font-medium")}>
-              {label}
+            <Link href={logHref(run.id, job.attempt, job.failure?.log_seq ? { seq: job.failure.log_seq } : undefined)} tabIndex={-1} title={job.name} className={cn("h-5 max-w-full underline-offset-3 hover:underline", cell ? "flex text-xs leading-5" : "truncate font-medium")}>
+              {cell ? <Cell label={label} /> : label}
             </Link>
           ) : (
-            <span title={job.name} className={cn("h-5 max-w-full truncate text-muted-foreground", cell ? "text-xs leading-5" : "font-medium")}>
-              {label}
+            <span title={job.name} className={cn("h-5 max-w-full text-muted-foreground", cell ? "flex text-xs leading-5" : "truncate font-medium")}>
+              {cell ? <Cell label={label} /> : label}
             </span>
           )}
           {job.fence > 1 && job.attempt ? <span className="h-5 text-xs leading-5 text-faint">attempt {job.fence}</span> : null}
@@ -231,10 +231,22 @@ function JobRow({ row: { value, job, bar, label, cell, note, children }, run, ax
           <span key={id} aria-hidden="true" className="pointer-events-none absolute z-5 w-px bg-muted-foreground opacity-0 group-focus-within/row:opacity-100 group-hover/row:opacity-100 max-md:hidden" style={{ left: place(at, axis), height: Math.abs(by), ...(by < 0 ? { bottom: "50%" } : { top: "50%" }) }} />
         ))}
       </WaterfallBar>
-      <WaterfallCell className={cn(TIME, bad ? "font-medium text-fail" : live ? "text-live" : over ? "text-warn" : took === null ? "text-faint" : "")} title={job.usual_ms !== null && took !== null ? `Usually ${clock(job.usual_ms)}` : undefined}>
+      <WaterfallCell className={cn(TIME, bad ? cn("font-medium", TONE[bar.look]) : live ? "text-live" : over ? "text-warn" : took === null ? "text-faint" : "")} title={job.usual_ms !== null && took !== null ? `Usually ${clock(job.usual_ms)}` : undefined}>
         {live ? <Elapsed since={since} /> : took === null ? <Unknown state={job.state} /> : clock(took)}
       </WaterfallCell>
     </WaterfallRow>
+  );
+}
+
+/** The values of a cell. Its last one, mostly the number of a part, is what tells it from the others and stays whole. */
+function Cell({ label }: { label: string }) {
+  const at = label.lastIndexOf(", ");
+  if (at < 0) return <span className="truncate">{label}</span>;
+  return (
+    <>
+      <span className="min-w-0 truncate">{label.slice(0, at)}</span>
+      <span className="max-w-3/4 shrink-0 truncate whitespace-pre">, {label.slice(at + 2)}</span>
+    </>
   );
 }
 
@@ -259,7 +271,7 @@ function JobBar({ bar: { look, ready, start, work, wrap, end }, run, axis }: { b
   if (start !== null && end !== null) {
     if (work !== null && work > start) pieces.push([start, work, "bg-trace-dim"]);
     const over = wrap ?? end;
-    pieces.push([work ?? start, over, isBad(look) ? "bg-fail" : look === "canceled" ? "hatch" : "bg-trace"]);
+    pieces.push([work ?? start, over, look === "infra" ? "bg-warn" : isBad(look) ? "bg-fail" : look === "canceled" ? "hatch" : "bg-trace"]);
     if (end > over) pieces.push([over, end, "bg-trace-dim"]);
   }
   return (

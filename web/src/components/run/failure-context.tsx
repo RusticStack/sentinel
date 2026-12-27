@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import { type ReactNode, useState } from "react";
 import type { RunDetails } from "@/api/aggregate";
 import type { Run, RunSummary } from "@/api/types";
 import { Ago } from "@/components/time";
@@ -9,43 +9,49 @@ import { runHref } from "@/lib/routes";
 import { isFailure } from "@/lib/states";
 
 /** What other runs say about a failure: whether the test is known to flake, and since when it fails. */
-export function FailureContext({ run, test, details }: { run: Run; test: string | null; details: RunDetails | null }) {
-  const flaky = details && test ? flakiness(details, test) : null;
-  const since = details ? sinceWhen(run, details) : null;
+export function FailureContext({ run, test, details, unread }: { run: Run; test: string | null; details: RunDetails | null; /** The details could not be read. */ unread: boolean }) {
+  // What comes after the page has the place that was kept for it: below this the jobs begin.
+  const [late] = useState(details === null);
+  const flaky = details && test ? flakiness(details, test) : unread ? UNREAD : null;
+  const since = details ? sinceWhen(run, details) : unread ? [UNREAD] : [];
+  const waiting = !details && !unread;
   return (
     <>
-      {details ? null : test ? <Waiting title="Is it flaky?" /> : null}
-      {flaky ? <Item title="Is it flaky?">{flaky}</Item> : null}
-      {details ? null : <Waiting title="Since when" />}
-      {since?.length ? (
-        <Item title="Since when">
-          {since.map((said, i) => (
-            <span key={i} className="block">
-              {said}
-            </span>
-          ))}
-        </Item>
+      {test ? (
+        <Slot kept={late} title="Is it flaky?" waiting={waiting}>
+          {flaky}
+        </Slot>
       ) : null}
+      <Slot kept={late} title="Since when" waiting={waiting}>
+        {since.length
+          ? since.map((said, i) => (
+              <span key={i} className="block">
+                {said}
+              </span>
+            ))
+          : null}
+      </Slot>
     </>
   );
 }
 
-const Item = ({ title, children }: { title: string; children: ReactNode }) => (
-  <div>
-    <h3 className="font-medium">{title}</h3>
-    <p className="mt-1 text-muted-foreground">{children}</p>
-  </div>
-);
+const UNREAD = "This could not be read.";
 
-const Waiting = ({ title }: { title: string }) => (
-  <div>
-    <h3 className="font-medium">{title}</h3>
-    <div className="mt-1 flex h-9 flex-col justify-around py-1">
-      <Skeleton className="h-2 w-4/5 bg-fail-line" />
-      <Skeleton className="h-2 w-3/5 bg-fail-line" />
+function Slot({ title, kept, waiting, children }: { title: string; kept: boolean; waiting: boolean; children: ReactNode }) {
+  if (!children && !waiting && !kept) return null;
+  return (
+    <div className={kept ? "min-h-18.5" : ""}>
+      {children || waiting ? <h3 className="font-medium">{title}</h3> : null}
+      {children ? <p className="mt-1 text-muted-foreground">{children}</p> : null}
+      {waiting ? (
+        <div className="mt-1 flex h-9 flex-col justify-around py-1">
+          <Skeleton className="h-2 w-4/5 bg-fail-line" />
+          <Skeleton className="h-2 w-3/5 bg-fail-line" />
+        </div>
+      ) : null}
     </div>
-  </div>
-);
+  );
+}
 
 function flakiness({ flaky }: RunDetails, test: string): ReactNode {
   if (!flaky) return null;

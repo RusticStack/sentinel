@@ -16,7 +16,7 @@ import { RotateCcwIcon } from "@/components/ui/icons";
 import { Kbd } from "@/components/ui/kbd";
 import { overUsual } from "@/features/runs/compare";
 import type { Excerpt } from "@/features/runs/excerpt";
-import { failureGroups } from "@/features/runs/failures";
+import { cellOf, failureGroups } from "@/features/runs/failures";
 import { titleOf, whereOf } from "@/features/runs/names";
 import { type RunLink, useFreshDetails, useRun, useSteps } from "@/features/runs/use-run";
 import { useOverTime } from "@/lib/clock";
@@ -116,7 +116,7 @@ export function RunView({ initial, details: late, excerpt: lateExcerpt }: { init
 
   // Only of the attempt it was read for: after another run of the job the panel reads its own.
   const given = useLate(lateExcerpt ?? { now: null, later: null });
-  const lines = !worst?.reason ? null : lateExcerpt && lateExcerpt.of === worst.reason.attempt ? (given ? given.lines : undefined) : "own";
+  const lines = !worst?.reason ? (worst?.pending ? undefined : null) : lateExcerpt && lateExcerpt.of === worst.reason.attempt ? (given ? given.lines : undefined) : "own";
 
   const again = finished && groups.length > 0;
   // A key is pressed by accident more easily than a button, and what is on a branch may deploy.
@@ -156,14 +156,14 @@ export function RunView({ initial, details: late, excerpt: lateExcerpt }: { init
               jobs.current?.scrollIntoView({ block: "start" });
             }}
           >
-            {answer && !answer.ok ? null : <FailureContext run={run} test={worst!.reason?.test ?? null} details={details} />}
+            <FailureContext run={run} test={worst!.reason?.test ?? null} details={details} unread={answer !== null && !answer.ok} />
           </FailurePanel>
         ) : finished && groups.length ? (
           <InfraNote run={run.id} group={worst!} />
         ) : null}
       </div>
 
-      <div className="grid flex-1 grid-cols-[minmax(0,1fr)] xl:grid-cols-[minmax(0,1fr)_20rem]">
+      <div className="grid flex-1 grid-cols-[minmax(0,1fr)] max-xl:content-start xl:grid-cols-[minmax(0,1fr)_20rem]">
         <div ref={jobs} className="min-w-0 scroll-mt-14 xl:pb-10">
           <Section id="jobs" title="Jobs" lead={<Slower run={run} />} aside={run.jobs.length > 12 ? <Filters jobs={run.jobs} filter={filter} onFilter={setFilter} /> : <Legend />}>
             <div className="border-t">
@@ -240,16 +240,21 @@ const LONG_WAIT_MS = 10_000;
 function Slower({ run }: { run: Run }) {
   const over = overUsual(tookOf(run), run.usual_ms);
   if (over === null) return null;
-  const facts: { ms: number; said: string }[] = [];
+  const facts = new Map<string, { ms: number; said: (ms: string) => string }>();
+  // The cells of a matrix are one job here, and the worst of them speaks for it.
+  const add = (kind: string, name: string, ms: number, said: (who: string, ms: string) => string) => {
+    const { group, values } = cellOf(name);
+    if (ms > (facts.get(`${kind} ${group}`)?.ms ?? 0)) facts.set(`${kind} ${group}`, { ms, said: (long) => said(group, values === null ? long : `up to ${long}`) });
+  };
   for (const { name, timestamps, usual_ms } of run.jobs) {
     const { queued_ms, leased_ms, terminal_ms } = timestamps;
     if (leased_ms === null || leased_ms < run.queued_ms) continue;
     const waited = queued_ms === null ? 0 : leased_ms - queued_ms;
-    if (waited >= LONG_WAIT_MS) facts.push({ ms: waited, said: `${name} waited ${duration(waited)} for a worker` });
+    if (waited >= LONG_WAIT_MS) add("wait", name, waited, (who, long) => `${who} waited ${long} for a worker`);
     const slower = terminal_ms === null ? null : overUsual(terminal_ms - leased_ms, usual_ms);
-    if (slower !== null) facts.push({ ms: slower, said: `${name} took ${duration(slower)} longer` });
+    if (slower !== null) add("slow", name, slower, (who, long) => `${who} took ${long} longer`);
   }
-  const said = facts.sort((a, b) => b.ms - a.ms).slice(0, 2).map((fact) => fact.said);
+  const said = [...facts.values()].sort((a, b) => b.ms - a.ms).slice(0, 2).map((fact) => fact.said(duration(fact.ms)));
   return (
     <>
       <span className="text-warn">{duration(over)} longer than usual</span>

@@ -48,8 +48,11 @@ function reasonOf(state: World, job: HeldJob): FailureReason | null {
       break;
     }
   }
+  const lines = log.frame(seq)?.text.trimEnd().split("\n") ?? [];
+  const spoken = lines.findLastIndex((text) => /error/i.test(text));
+  const inside = spoken < 0 ? Math.max(0, lines.length - 1) : spoken;
   const step = state.failures.get(job.attempt)?.failed_step ?? null;
-  return { attempt: job.attempt, kind: "output", step, message: null, test: null, path: null, line: null, values: [], log_seq: seq, log_line: log.lineAt(seq), group: `output-${step?.id}-${step?.exit_code}` };
+  return { attempt: job.attempt, kind: "output", step, message: null, test: null, path: null, line: null, values: [], log_seq: seq, log_line: log.lineAt(seq) + inside, group: `output-${step?.id}-${step?.exit_code}` };
 }
 
 function times(state: World, run: HeldRun): RunTimes {

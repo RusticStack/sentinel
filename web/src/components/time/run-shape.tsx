@@ -42,7 +42,7 @@ export function RunShape({ lanes, axis, usual, since, size = "md", className }: 
 }
 
 function Lanes({ lanes, axis, bar, gap, height, least }: { lanes: Lane[]; axis: number; bar: number; gap: number; height: number; /** What a pixel is at least. */ least: number }) {
-  const paths = { setup: "", work: "", bad: "", stopped: "", waited: "" };
+  const paths = { setup: "", work: "", bad: "", lost: "", stopped: "", waited: "" };
   lanes.forEach(({ look, ready, start, work, end }, i) => {
     const top = i * (bar + gap);
     const box = (from: number, to: number, min = 0) => {
@@ -54,7 +54,7 @@ function Lanes({ lanes, axis, bar, gap, height, least }: { lanes: Lane[]; axis: 
     if (start === null || end === null) return;
     const from = work ?? end;
     paths.setup += box(start, from, work === null ? least : 0);
-    if (work !== null) paths[isBad(look) ? "bad" : look === "canceled" ? "stopped" : "work"] += box(from, end, least);
+    if (work !== null) paths[look === "infra" ? "lost" : isBad(look) ? "bad" : look === "canceled" ? "stopped" : "work"] += box(from, end, least);
   });
   return (
     <svg viewBox={`0 0 ${axis} ${height}`} preserveAspectRatio="none" shapeRendering="crispEdges" className="absolute inset-0 size-full">
@@ -62,6 +62,7 @@ function Lanes({ lanes, axis, bar, gap, height, least }: { lanes: Lane[]; axis: 
       <path d={paths.work} className="fill-trace" />
       <path d={paths.stopped} className="fill-trace opacity-50" />
       <path d={paths.bad} className="fill-fail" />
+      <path d={paths.lost} className="fill-warn" />
       <path d={paths.waited} className="stroke-trace" strokeDasharray="2 2" vectorEffect="non-scaling-stroke" />
     </svg>
   );

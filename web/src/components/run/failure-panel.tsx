@@ -120,7 +120,8 @@ function Detail({ run, group, pipeline, excerpt }: { run: Run; group: FailureGro
   const { jobs, reason, pending } = group;
   const [job] = jobs;
   const { step, message, test } = reason ?? {};
-  const how = endOf(step ?? null);
+  // The heading says it of a job that was stopped.
+  const how = step?.outcome === "timed_out" ? null : endOf(step ?? null);
   return (
     <>
       <p className="text-xs text-muted-foreground">
@@ -137,7 +138,7 @@ function Detail({ run, group, pipeline, excerpt }: { run: Run; group: FailureGro
       ) : (
         <h2 className="mt-1 text-lg">
           {ending(group, pipeline, job!.name)}
-          {reason?.kind === "output" && excerpt ? <span className="text-muted-foreground">. {excerpt.last ? "These are its last lines." : "This is the last line with an error in it."}</span> : null}
+          {reason?.kind === "output" && excerpt ? <span className="text-muted-foreground">. {excerpt.last ? "These are its last lines." : "The marked line is the last with an error in it."}</span> : null}
         </h2>
       )}
       {test ? <p className="mt-0.5 font-mono text-xs text-muted-foreground [overflow-wrap:anywhere]">{test}</p> : null}
@@ -169,15 +170,20 @@ async function evidence(attempt: string): Promise<string> {
 function Message({ text }: { text: string }) {
   const [all, setAll] = useState(false);
   const [cut, setCut] = useState(false);
-  const box = useRef<HTMLHeadingElement>(null);
+  const box = useRef<HTMLDivElement>(null);
   useEffect(() => {
     if (box.current) setCut(box.current.scrollHeight > box.current.clientHeight + 1);
   }, []);
+  const said = text.trim();
+  const first = said.split("\n", 1)[0]!;
+  const rest = said.slice(first.length + 1);
   return (
     <>
-      <h2 ref={box} className={cn("mt-1 max-w-[110ch] whitespace-pre-wrap [overflow-wrap:anywhere] [text-wrap:pretty]", text.length > LONG ? "text-sm font-medium" : "text-lg", all ? "" : "line-clamp-6")}>
-        {text.trim()}
-      </h2>
+      {/* The first line says it. What follows are its circumstances, in the tool's own layout. */}
+      <div ref={box} className={cn("mt-1 max-w-[110ch] [overflow-wrap:anywhere]", all ? "" : "line-clamp-6")}>
+        <h2 className={cn("[text-wrap:pretty]", first.length > LONG ? "text-sm font-medium" : "text-lg")}>{first}</h2>
+        {rest ? <p className="mt-0.5 font-mono text-xs leading-5 whitespace-pre-wrap text-muted-foreground">{rest}</p> : null}
+      </div>
       {cut ? (
         <button type="button" className="mt-1 text-xs text-muted-foreground underline underline-offset-3 hover:text-foreground" onClick={() => setAll(!all)}>
           {all ? "Show less" : "Show all"}
@@ -196,7 +202,7 @@ function Cells({ run, jobs }: { run: Run; jobs: FailureGroup["jobs"] }) {
     <ul aria-label="Where it failed" className="mt-2 flex flex-wrap gap-1.5">
       {shown.map(({ id, name, attempt, logSeq }) => (
         <li key={id} className="max-w-full">
-          <Link href={logHref(run.id, attempt!, logSeq === null ? undefined : { seq: logSeq })} title={`Log of ${name}`} className="flex h-6 items-center rounded-md bg-background px-2 text-xs text-muted-foreground transition-colors hover:text-foreground pointer-coarse:h-10">
+          <Link href={logHref(run.id, attempt!, logSeq === null ? undefined : { seq: logSeq })} title={`Log of ${name}`} className="flex h-6 items-center rounded-md bg-background px-2 text-xs text-muted-foreground transition-colors hover:text-foreground pointer-coarse:h-8">
             <span className="truncate">{cellOf(name).values ?? name}</span>
           </Link>
         </li>
@@ -238,23 +244,25 @@ function Well({ job, reason, excerpt }: { job: string; reason: FailureReason | n
         ) : (
           <span className="truncate text-muted-foreground">Log of {job}</span>
         )}
-        {path && excerpt?.of === "log" ? <span className="shrink-0 text-faint max-md:hidden">from the log</span> : null}
-        <CopyButton variant="ghost" size="sm" className="ml-auto text-xs pointer-coarse:h-8!" text={[path && `${path}${line === null ? "" : `:${line}`}`, message, ...values.map(({ label, value }) => `${label}: ${value}`), ...(path ? [] : (excerpt?.lines ?? []))].filter(Boolean).join("\n")}>
-          Copy
-        </CopyButton>
+        {path && excerpt?.of === "log" ? <span className="shrink-0 text-faint">from the log</span> : null}
+        {reason ? (
+          <CopyButton variant="ghost" size="sm" className="ml-auto text-xs pointer-coarse:h-8!" text={[path && `${path}${line === null ? "" : `:${line}`}`, message, ...values.map(({ label, value }) => `${label}: ${value}`), ...(path ? [] : (excerpt?.lines ?? []))].filter(Boolean).join("\n")}>
+            Copy
+          </CopyButton>
+        ) : null}
       </figcaption>
       <div
         tabIndex={0}
         role="region"
         aria-label={excerpt?.of === "source" ? "Source around the failure" : "Output around the failure"}
-        className={cn("overflow-auto py-1.5 font-mono text-xs leading-5 -outline-offset-2! md:min-h-(--lines)", late ? "max-md:h-44" : "")}
+        className={cn("overflow-auto py-1.5 font-mono text-xs leading-5 -outline-offset-2!", late ? "max-md:h-44 md:min-h-(--lines)" : "")}
         style={{ "--lines": `${count * 1.25 + 0.75}rem` } as React.CSSProperties}
       >
         {excerpt
           ? excerpt.lines.map((text, i) => {
               const number = excerpt.first + i;
               const hit = number === excerpt.marked;
-              const far = excerpt.of === "source" && excerpt.marked !== null && (number < excerpt.marked - 2 || number > excerpt.marked + 1);
+              const far = reason?.kind !== "output" && excerpt.marked !== null && (number < excerpt.marked - 2 || number > excerpt.marked + 1);
               return (
                 <div key={number} aria-current={hit || undefined} className={cn("flex min-w-full md:w-max", hit ? "bg-fail-tint shadow-[inset_2px_0_0_var(--fail)]" : "", far ? "max-md:hidden" : "")}>
                   <span aria-hidden="true" className={cn("w-[calc(var(--digits)*1ch+1.5rem)] shrink-0 pr-3 text-right select-none", hit ? "text-fail" : "text-faint")} style={{ "--digits": String(excerpt.first + excerpt.lines.length).length } as React.CSSProperties}>

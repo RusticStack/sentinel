@@ -142,11 +142,11 @@ export function uglify(state: World, books: Office, { workers = 40, repositories
     { name: "typecheck", state: "passed", marks: [0, 0.5, 5, 31] },
     { name: "build", state: "passed", marks: [0, 0.4, 6, 40], cores: 8 },
     ...cells,
-    { name: "integration", state: "skipped", marks: [], needs: ["test (debian-13, node 20, shard 1/32)"] },
-    { name: "e2e (chromium)", state: "skipped", marks: [], needs: ["build"] },
-    { name: "e2e (firefox)", state: "skipped", marks: [], needs: ["build"] },
+    { name: "integration", state: "skipped", marks: [], needs: cells.map(({ name }) => name) },
+    { name: "e2e (chromium)", state: "skipped", marks: [], needs: cells.map(({ name }) => name) },
+    { name: "e2e (firefox)", state: "skipped", marks: [], needs: cells.map(({ name }) => name) },
     { name: "package", state: "passed", marks: [40, 66, 70, 244], needs: ["build"] },
-    { name: "deploy-preview", state: "skipped", marks: [], needs: ["package"] },
+    { name: "deploy-preview", state: "skipped", marks: [], needs: ["package", "integration"] },
   ]);
   add(202, "repo_web", "active", ago(2.2), push("main", "Split the checkout into packages", "Tomás Rivera"), 240, Array.from({ length: 64 }, (_, i): Planned => {
     const name = `package-${String(i + 1).padStart(2, "0")}`;
