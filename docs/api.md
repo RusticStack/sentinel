@@ -96,7 +96,7 @@ curl -N -H "authorization: Bearer $TOKEN" https://ci.example.com/api/v1/runs/run
 
 There are three ways to learn that something changed. All of them end when you lose access.
 
-**Event streams** (`text/event-stream`) for runs and logs. The first event is `status`.
+**Event streams** (`text/event-stream`) for runs, logs and lists. The first event is `status`.
 
 | Event | Data |
 |---|---|
@@ -105,9 +105,12 @@ There are three ways to learn that something changed. All of them end when you l
 | `finished` | The same with `finished: true`; the stream ends |
 | `frames` | `{first_line, frames: [{seq, step, stream, text}], gaps}` |
 | `complete` | `{attempt, gaps}`: the log is finished; the stream ends |
+| `changed` | `{of}`: which lists to read again, of `runs`, `queue`, `workers` and `repositories` |
 | `refused` | An error as above; the stream ends |
 
 Connect again with the last `id` in `Last-Event-ID` and you miss nothing; a browser's `EventSource` does that by itself. A stream says something at least every 15 seconds.
+
+`GET /events` tells you that a list, a count or an overview you may read is out of date, and you read it again yourself. The first change is told at once, later ones at most once a second, joined. If you come back with an `id` after which something changed, or that the controller no longer knows, one `changed` names all four. The `changes` of `GET /me` is such an `id`: read your pages after it, and open the stream with it.
 
 **Long polls** for clients that cannot stream: `GET /runs/{id}/wait?since=VERSION` answers when the run is no longer at that version, or after 25 seconds. `GET /attempts/{id}/logs?wait=1` does the same for a log.
 
@@ -126,6 +129,7 @@ Connect again with the last `id` in `Last-Event-ID` and you miss nothing; a brow
 | `POST /tenants/{slug}/repos/{name}/runs` | run, `runs:write` | Start a run: `{pipeline, source: {repo, sha, ref}, name?, inputs?, fresh?}` → `201` and the run. `name` picks one of several pipelines; `fresh` reuses no [results](cache.md#reuse-the-result-of-a-whole-job). The pipeline must not use secrets (`manual_run_secrets`) |
 | `GET /runs/{id}` | read | The run and its jobs, [below](#a-run) |
 | `GET /runs/{id}/events?since` | read | Event stream |
+| `GET /events?tenant` | signed in | Event stream of what changed in the lists, for everything you may read or one organization |
 | `GET /runs/{id}/wait?since&timeout_ms` | read | Long poll → `{version, changed, finished, run}`; without `since` it answers at once |
 | `GET /runs/{id}/pipeline` | read | The compiled pipeline it runs, `sentinel.explain/1`, with names of secrets only |
 | `GET /runs/{id}/sources` | read | The commit of every checkout of every job, and the digest of every job's image |
@@ -152,14 +156,14 @@ Connect again with the last `id` in `Last-Event-ID` and you miss nothing; a brow
     "outputs": {}, "lock_wait": null, "failure_pending": false,
     "failure": { "kind": "values", "message": "assertion failed", "test": "parser::empty", "path": "src/parser.rs",
                  "line": 41, "values": [{ "label": "left", "value": "1" }, { "label": "right", "value": "2" }],
-                 "log_line": 212 }
+                 "log_line": 212, "end_line": 230 }
   }]
 }
 ```
 
 A job goes from `blocked` (waits for others) or `queued` through `offered`, `leased`, `preparing`, `running` and `finalizing` to its end. A rerun gives it a new `attempt` and raises `fence`. `usual_ms` is the median of the last passed runs of the kind. `subject`, `author` and the failure are text from outside. `actor` is there on runs a Sentinel account started.
 
-`failure` is a short account of why the job failed; `failure_pending` is true for the moment until the log was read. `kind` is `values` (compared values are known), `message` (an error was recognized) or `output` (the last lines were all there was). `group` is equal for failures that look the same.
+`failure` is a short account of why the job failed; `failure_pending` is true for the moment until the log was read. `kind` is `values` (compared values are known), `message` (an error was recognized) or `output` (only the log is there). `log_line` is the line that states the error, counted from 1, and null when no line does; `end_line` is where the step's output stopped. A line counts as the error only when it has a form that shells, compilers and build tools use for one, among the last 20 lines of a step that failed by its exit code. `group` is equal for failures that look the same.
 
 ### Logs and failures
 
@@ -239,6 +243,7 @@ To add files to a run, upload each one, then name them. Needs run access, `runs:
 | `PUT\|DELETE /tenants/{slug}/github/installations/{id}` | org admin; step-up to release | `{follow}`: add every repository, also future ones. `DELETE` gives the installation back |
 | `GET /tenants/{slug}/github/repositories?installation` | org admin | What the App can see at GitHub now, and what was added |
 | `POST /tenants/{slug}/github/repositories` | org admin | `{installation, repositories}` adds up to 500 by GitHub's id. `409` reasons: `not_visible`, `archived`, `no_access` |
+| `GET /tenants/{slug}/repos/{name}/grants?after&limit` | org admin | Who may use the repository → `{grants, next}`, administrators included. `access` is what a member was given, `may` what that comes to with the role: an administrator may do everything, a reader starts no runs. `source` says whether the grant follows `github` |
 | `PUT /tenants/{slug}/repos/{name}/grants/{user}` | org admin | `{access: ["read", "run", "secrets"]}` replaces a member's access; `[]` withdraws it |
 | `PUT /tenants/{slug}/repos/{name}/storage` | org admin | `{quota_bytes?, log_retention_secs?, artifact_retention_secs?}`, never above the organization's |
 | `GET /tenants/{slug}/sync?since_ms&after&limit` | member | Per repository: results that wait to reach GitHub, and webhooks that wait to be handled |
@@ -271,7 +276,7 @@ For browser sessions, unless marked. Changes need the `x-sentinel-csrf` header.
 
 | Route | |
 |---|---|
-| `GET /me` | Who this credential is: account, scopes, expiry, and `csrf` for a session. Any credential |
+| `GET /me` | Who this credential is: account, scopes, expiry, `changes` for the [event stream](#follow-a-run), and `csrf` for a session. Any credential |
 | `GET /tenants` | Your organizations and your role in each. Any credential with `runs:read` |
 | `GET /me/security` | Password, second factor and linked accounts, as yes or no |
 | `POST /login` | `{username, password}`, or a proven address as `username` → the cookie and `{user, csrf}` |
@@ -307,7 +312,8 @@ Org admin, unless marked.
 | Route | |
 |---|---|
 | `GET /tenants/{slug}/settings` | Member: kind, where members come from, your role, and when GitHub last confirmed you |
-| `GET /tenants/{slug}/members?after&limit` | |
+| `GET /tenants/{slug}/members?after&limit` | `last_here` is the last day (UTC) on which the account had a browser session, whatever organization it looked at; use through the CLI or a token is not counted. `second_factor` says whether Sentinel asks for one; null for a service account |
+| `GET /tenants/{slug}/members/{user}/access?after&limit` | Also the member, about themselves (`me`): the repositories they may use → `{user, role, repositories: [{name, access, may, source}], next}` |
 | `PUT\|DELETE /tenants/{slug}/members/{user}` | `{role}`: `reader`, `operator` or `admin` (step-up). `{user}` is a `usr_` id, or the name of somebody who is a member already |
 | `PUT /tenants/{slug}/membership-source` | `{source: "github"}` or `"app"`: [follow GitHub](accounts.md#take-the-members-from-github). Step-up |
 | `GET /tenants/{slug}/invitations` | |
@@ -333,7 +339,20 @@ Org admin, unless marked.
 | `POST /workers/{wrk}/drain` | platform admin | Give it no new jobs |
 | `POST /workers/{wrk}/undrain` | platform admin | |
 
-Reasons a job waits: `dependency`, `policy`, `concurrency_limit`, `resource_lock` (held by another job), `fairness_hold` (others are first), `locality_wait` (a machine with its caches is about to be free), `capacity`, `drain`, `worker_offline`, `storage` (the controller's disk is too full). No machine fits: `no_matching_worker`, `arch_mismatch`, `label_missing`, `runtime_missing`, `disk_short`. `ready` means that it starts next.
+Reasons a job waits: `dependency`, `policy`, `concurrency_limit`, `resource_lock` (held by another job), `fairness_hold` (others are first), `locality_wait` (a machine with its caches is about to be free), `capacity`, `drain`, `worker_offline`, `storage` (the controller's disk is too full). `ready` means that it starts next. Every reason has `text`, the same in words.
+
+When no machine fits, waiting does not help, and the reason says what was asked and what there is. It speaks only of machines in pools the organization may use:
+
+| `code` | |
+|---|---|
+| `no_worker` | There is none at all; `pools` counts the pools |
+| `arch_mismatch` | `arch`, and `have`: those there are |
+| `label_missing` | `labels` asked, `nowhere`: those no machine has, and `closest`: `{id, name, lacks}`, the machine that lacks the fewest. The label `egress` stands for the network |
+| `runtime_missing` | `os` and `isolation` asked, and `have` |
+| `no_matching_worker` | `cpu_millis` and `memory_bytes` asked, `closest` with its own, and `cpu_short` and `memory_short` between the two |
+| `disk_short` | `disk_bytes`, `disk_short` and `closest` in the same way |
+
+`closest` is null when no machine comes near or none has stated its size. `worker_offline` and `drain` name the `workers` that could run the job, at most eight, and count the rest in `more`.
 
 ### Administer the deployment
 
