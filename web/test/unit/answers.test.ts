@@ -34,6 +34,7 @@ const SELDOM = [
   "RunHistogram.buckets[]",
   "Queue.jobs[].reason",
   "Workers.pools[].workers[].draining_since_ms",
+  "Durations.jobs[].phases.checkout_",
   "Comparison.base",
   "Comparison.head",
   "Comparison.delta_ns",
