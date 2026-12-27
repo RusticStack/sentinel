@@ -10,8 +10,8 @@ use crate::http::{BodyErr, Header, Request, Response, StatusCode};
 use crate::streams::{LogTail, Opening, Subject};
 use sentinel_auth::cookie;
 use sentinel_core::{
-    ArtifactId, AttemptId, JobId, JobState, RepoId, RunId, RunState, TenantId, UnixMillis,
-    UploadId, UserId, WorkerId,
+    ArtifactId, AttemptId, JobId, RepoId, RunId, RunState, TenantId, UnixMillis, UploadId, UserId,
+    WorkerId,
     auth::{Permissions, Principal, Scopes},
 };
 use sentinel_intake::ingest;
@@ -30,7 +30,7 @@ use sentinel_store::{
     objects::{Digest, Touch},
     operations, provenance, runs, status, workers,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::{
@@ -47,6 +47,7 @@ mod evidence;
 mod failure;
 mod history;
 mod overview;
+mod run;
 mod setup;
 mod views;
 mod worker_enrollment;
@@ -55,6 +56,7 @@ pub(crate) use admin::prove;
 use evidence::attempt_evidence;
 pub(crate) use failure::Failures;
 use failure::attempt_failure;
+pub(crate) use run::run_json;
 use views::decoded;
 
 pub(crate) enum Reply {
@@ -77,6 +79,13 @@ const MAX_LOGIN_BODY_BYTES: usize = 16 << 10;
 
 pub(crate) fn header(name: &str, value: &str) -> Header {
     Header::from_bytes(name.as_bytes(), value.as_bytes()).expect("static header")
+}
+
+/// An answer written out as it is read, without a [`Value`] in between.
+fn json_text(status: u16, body: &impl Serialize, headers: Vec<Header>) -> Route {
+    serde_json::to_string(body)
+        .map(|text| Reply::JsonText(status, text, headers))
+        .map_err(|_| err(ErrorCode::Internal, "controller fault"))
 }
 
 pub(crate) fn ok(value: Value) -> Route {
@@ -737,7 +746,7 @@ pub(crate) fn route(
             Ok(match view {
                 Some(view) => {
                     let logs = who.scopes.contains(Scopes::LOGS_READ);
-                    Reply::Json(200, run_json(&view, logs), tag)
+                    json_text(200, &run_json(&view, logs), tag)?
                 }
                 None => Reply::Empty(304, tag),
             })
@@ -1110,73 +1119,6 @@ fn parse_run_state(name: &str) -> Option<RunState> {
 }
 
 /// `logs`: the reader may read logs, and with them why a job failed.
-pub(crate) fn run_json(view: &status::RunStatus, logs: bool) -> Value {
-    let mut run = json!({
-        "id": view.id.to_string(),
-        "tenant": view.tenant.to_string(),
-        "repo": view.repo.to_string(),
-        "repository": { "tenant": view.tenant_slug, "name": view.repo_name },
-        "sha": view.sha,
-        "ref": view.ref_name,
-        "head_ref": view.head_ref,
-        "pr": view.pr_number,
-        "subject": view.subject,
-        "author": view.author,
-        "created_ms": view.created.0,
-        "queued_ms": view.queued.0,
-        "started_ms": view.started.map(|at| at.0),
-        "finished_ms": view.finished.map(|at| at.0),
-        "usual_ms": view.usual_ms,
-        "cancel_requested": view.cancel_requested,
-        "state": run_state(view.state),
-        "trigger": view.trigger,
-        "pipeline": view.pipeline,
-        "jobs": view.jobs.iter().map(|j| {
-            let mut job = json!({
-            "id": j.id.to_string(),
-            "name": j.name,
-            "state": j.state.as_str(),
-            "terminal": matches!(j.state, JobState::Terminal(_)),
-            "failure_class": j.failure_class.map(|c| c.as_str()),
-            "cancel_requested": j.cancel_requested,
-            "attempt": j.attempt.map(|a| a.to_string()),
-            "log_state": j.log_state.map(|s| s.as_str()),
-            "fence": j.fence,
-            // Declared outputs are public within the tenant: plain text the worker refused to store
-            // if it repeated a delivered secret ([pipeline schema](../docs/pipeline-schema.md)).
-            "outputs": j.outputs.iter().map(|(name, value)| (name.clone(), Value::String(value.clone())))
-                .collect::<serde_json::Map<String, Value>>(),
-            "lock_wait": j.lock_wait,
-            "timestamps": {
-                "queued_ms": j.timestamps.queued.map(|t| t.0),
-                "leased_ms": j.timestamps.leased.map(|t| t.0),
-                "preparing_ms": j.timestamps.preparing.map(|t| t.0),
-                "running_ms": j.timestamps.running.map(|t| t.0),
-                "finalizing_ms": j.timestamps.finalizing.map(|t| t.0),
-                "terminal_ms": j.timestamps.terminal.map(|t| t.0),
-            },
-            "worker": j.worker.as_ref()
-                .map(|(id, name)| json!({ "id": id.to_string(), "name": name })),
-            "usual_ms": j.usual_ms,
-            "failure_pending": j.failure_pending,
-        });
-            if logs {
-                job["failure"] = j.failure.as_deref()
-                    .and_then(overview::body_json)
-                    .unwrap_or(Value::Null);
-            }
-            job
-        }).collect::<Vec<_>>(),
-    });
-    if let Some(actor) = &view.actor {
-        run["actor"] = json!({
-            "user_id": actor.user.to_string(),
-            "display_name": actor.display_name,
-        });
-    }
-    run
-}
-
 #[derive(Deserialize)]
 struct LoginBody {
     username: String,
@@ -1746,7 +1688,7 @@ fn dispatch_run(state: &State, request: &mut Request, slug: &str, name: &str) ->
                 .store
                 .read(|c| status::run(c, tenant, run))
                 .map_err(store_error)?;
-            Ok(Reply::Json(201, run_json(&view, logs), Vec::new()))
+            json_text(201, &run_json(&view, logs), Vec::new())
         }
         Err(Some(run)) => {
             let view = state
@@ -1757,7 +1699,7 @@ fn dispatch_run(state: &State, request: &mut Request, slug: &str, name: &str) ->
                     status::run(c, tenant, run)
                 })
                 .map_err(store_error)?;
-            Ok(Reply::Json(200, run_json(&view, logs), Vec::new()))
+            json_text(200, &run_json(&view, logs), Vec::new())
         }
         Err(None) => Err(err(
             ErrorCode::IdempotencyMismatch,
