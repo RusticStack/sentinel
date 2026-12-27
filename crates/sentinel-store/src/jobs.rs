@@ -191,6 +191,7 @@ pub fn transition(
     transition_from(tx, tenant, job, &row, actor, event, now)
 }
 
+/// `Conflict` when the row moved after it was read. The caller must let the whole transaction roll back.
 fn transition_from(
     tx: &Transaction<'_>,
     tenant: TenantId,

@@ -1,7 +1,7 @@
 //! Measured per-job storage enforcement for rootless containers.
 //!
 //! Rootless Podman has no quota on a bind mount: project quotas and size-bound mounts need privileges the
-//! worker does not have (docs/executor.md#disk). A job's workspace is therefore bounded by measurement. A
+//! worker does not have. A job's workspace is therefore bounded by measurement. A
 //! [`Guard`] walks the workspace while the steps run, charges the blocks every file and directory occupies
 //! (hard links once, symbolic links never followed, nothing across a mount boundary), and the moment the total
 //! passes the job's declared `resources.disk` it stops the container. The overshoot is what a job writes
@@ -145,6 +145,8 @@ fn open_dir(parent: libc::c_int, name: &CStr) -> std::io::Result<OwnedFd> {
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
+/// A reflinked file is charged whole although it shares its extents, so a restored cache counts against the job's
+/// declared disk.
 fn charge(walk: &mut Walk, stat: &libc::stat) {
     let is_dir = stat.st_mode & libc::S_IFMT == libc::S_IFDIR;
     if !is_dir && stat.st_nlink > 1 && walk.links.len() < MAX_LINKS_TRACKED {
@@ -404,7 +406,7 @@ impl Guard {
     }
 
     /// Some sample could not enter a directory, so what is inside it was not counted: the figures are lower
-    /// bounds and a job can hide bytes there (docs/executor.md#disk).
+    /// bounds and a job can hide bytes there.
     pub fn unreadable(&self) -> bool {
         self.shared.unreadable.load(Ordering::Acquire)
     }

@@ -41,7 +41,7 @@ know which pipeline answers it. A refused *delivery* publishes the single
 runner-mode job and no Sentinel check, at any outcome and refusals included:
 GitHub reports that job under the workflow's own name, and a second check from
 Sentinel would be a required check no workflow owns ([intake](intake.md#runner-mode-jobs),
-[plan 16.10](../plan.md#1610-github-actions-runner-mode)).
+[runner mode](runner-mode.md)).
 
 ### Check identity for merge groups
 

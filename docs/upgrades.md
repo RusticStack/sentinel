@@ -31,4 +31,4 @@ An older release never runs on a database a newer one has upgraded. To go back:
 2. Replace `metadata.sqlite` with the copy, and delete `metadata.sqlite-wal` and `metadata.sqlite-shm`.
 3. Start the older release.
 
-What was written after the upgrade is lost from the database. The files it left are collected by the storage pass, and the workers [reconcile](reconciliation.md) when they reconnect. If the copy is gone, [restore](backup.md#restoring) the last backup from before the upgrade with the older release.
+What was written after the upgrade is lost from the database. The files it left are collected by the storage pass, and the workers report what they still hold when they reconnect. If the copy is gone, [restore](backup.md#restoring) the last backup from before the upgrade with the older release.

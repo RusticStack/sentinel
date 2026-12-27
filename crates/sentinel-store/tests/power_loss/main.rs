@@ -1,4 +1,4 @@
-//! Power loss mid-fsync (C08, Part 02 gate). The store runs through a recording VFS ([`crash_vfs`]); for every point at
+//! Power loss mid-fsync. The store runs through a recording VFS ([`crash_vfs`]); for every point at
 //! which a power cut could land (just before each sync of the database or its log returns, just after each one, and just
 //! after each acknowledged write) the files that cut would leave are rebuilt, with the bytes written since each file's
 //! last sync surviving in no, every or a random torn subset, and the real store is reopened on them.

@@ -100,7 +100,7 @@ runs anything: it cancels the run the group produced ([intake](intake.md#merge-g
 
 The `ref` is resolved to a commit once, when the run's first attempt for that job starts, and the commit — never the ref — is what every attempt checks out. The run's [source manifest](sources.md#additional-checkouts) records that commit beside the run's own, so a rerun of a past run builds the same revisions even after the branch has moved.
 
-**`runs_on.os` and `runs_on.isolation`.** Unstated, a job is a Linux job run on whatever executor its worker uses by default (rootless Podman, or a microVM on a KVM host once that executor is set up; [plan 16.8](../plan.md#168-microvm-execution-on-kvm-hosts)), and any Linux worker may take it. Stated, the job goes only to a worker that states it runs that OS and isolation; otherwise it waits with the reason `runtime_missing` ([API](api.md)). Linux jobs take `container` or `microvm`; Windows jobs take `microvm` (a Windows guest) or `native`, so `os: linux` with `native` and `os: windows` with `container` are errors. 
+**`runs_on.os` and `runs_on.isolation`.** Unstated, a job is a Linux job run on whatever executor its worker uses by default (rootless Podman, or a microVM on a KVM host once that executor is set up), and any Linux worker may take it. Stated, the job goes only to a worker that states it runs that OS and isolation; otherwise it waits with the reason `runtime_missing` ([API](api.md)). Linux jobs take `container` or `microvm`; Windows jobs take `microvm` (a Windows guest) or `native`, so `os: linux` with `native` and `os: windows` with `container` are errors. 
 
 ## External resources (`locks:`)
 
@@ -128,12 +128,12 @@ the tenant: every repository of a tenant shares the names, and no other tenant c
 **not** a concurrency group. A group (`concurrency:`, above) is a key inside Sentinel that orders one
 repository's runs and can supersede them; a resource is a thing outside Sentinel that one job of any
 repository holds, and a job the group cancelled gives it back when its attempt is released rather than when
-the next run arrives ([storage](storage.md#external-resources)).
+the next run arrives ([storage](architecture.md#how-a-job-travels)).
 
 A job that cannot take a resource waits at most its `wait` bound, measured from the moment it became
 ready, and is then failed with the failure class `resource_lock` naming the resource in the job's
 `lock_wait`; while it waits, the queue lists it with the reason `resource_lock` and the name
-([API](api.md), [core contracts](core-contracts.md#failure-classes)).
+([API](api.md), [core contracts](architecture.md#the-state-of-a-job)).
 
 ## Source policies (`on:`)
 
@@ -208,7 +208,7 @@ The compiler validates cross-job references and produces a canonical form:
 
 The spec is persisted as one format byte plus a postcard-encoded blob in the store's `run_specs` table alongside the run, in the same transaction that creates the job rows. Jobs with no dependencies and no `if` are created `Queued`, the rest `Blocked` (a job with an `if` waits even with nothing to depend on, because its condition reads the run's event, which is recorded after the run row); dependency indices are read from the spec, not duplicated in rows. `get_run_spec` returns exactly what was written and rejects blobs with an unknown format byte instead of misreading them.
 
-**Rerun versus new dispatch.** A rerun is a new attempt of an existing job under the same spec: the job goes from any terminal state back to `Queued`, its attempt history and failure class are cleared, and the fence is kept so the next lease advances it and any late report from the old attempt is stale. A job with cancellation desired cannot be rerun. A rerun also resumes the run it belongs to: the run's own cancel flag is cleared, and every job downstream of the rerun job that ended `skipped` (following a chain of skipped jobs only) goes back to `Blocked` and is decided again when the new attempt finishes, so a dependent skipped for a failure that a passing rerun replaces runs, and one skipped by its own `if` is evaluated again. A dependent that already ran keeps its result. Without this, a passed rerun would leave a required downstream job skipped and the run `passed`. This revival is a controller-only store operation (it is not a state-machine edge; see [core contracts](core-contracts.md#job-states-and-events)). A different source revision or pipeline is a new run with its own spec and its own IDs.
+**Rerun versus new dispatch.** A rerun is a new attempt of an existing job under the same spec: the job goes from any terminal state back to `Queued`, its attempt history and failure class are cleared, and the fence is kept so the next lease advances it and any late report from the old attempt is stale. A job with cancellation desired cannot be rerun. A rerun also resumes the run it belongs to: the run's own cancel flag is cleared, and every job downstream of the rerun job that ended `skipped` (following a chain of skipped jobs only) goes back to `Blocked` and is decided again when the new attempt finishes, so a dependent skipped for a failure that a passing rerun replaces runs, and one skipped by its own `if` is evaluated again. A dependent that already ran keeps its result. Without this, a passed rerun would leave a required downstream job skipped and the run `passed`. This revival is a controller-only store operation (it is not a state-machine edge; see [core contracts](architecture.md#the-state-of-a-job)). A different source revision or pipeline is a new run with its own spec and its own IDs.
 
 `RunSpec::step_command(job, step)` derives the exact process a worker runs: argv, merged environment and working directory, plus the effective timeout (step timeout, else job timeout).
 
@@ -290,7 +290,7 @@ budget, so it can never run the job past its `timeout`. It takes no `outputs`, n
 cannot change the job's conclusion: what it did is an annotation on the attempt's record — its outcome, how long it
 took and one bounded line naming an exit status or a bound — and a job that passes with a failing finalizer still
 passes. A cancelled attempt does not run it at all, so a finalizer can never extend a cancelled job's life, and the
-worker's own cancel and lease-expiry paths still end the job exactly as they did ([executor](executor.md#finalizers)).
+worker's own cancel and lease-expiry paths still end the job exactly as they did ([executor](architecture.md#how-a-job-travels)).
 
 ## Bindings and offline validation
 
@@ -375,7 +375,7 @@ pipelines:                   # 1–16 names, [a-z0-9][a-z0-9_-]{0,63}
 - **Concurrency groups are scoped by the pipeline.** A named pipeline's rendered group is
   `<name>: <group>`, so two pipelines never share a group even when their templates render to the
   same text, and one pipeline's `cancel_in_progress` replaces its own previous run and never
-  another pipeline's ([dispatch](core-contracts.md)). The unnamed pipeline's group is the rendered
+  another pipeline's ([dispatch](architecture.md#the-state-of-a-job)). The unnamed pipeline's group is the rendered
   template, byte for byte as before.
 - **Reports stay per pipeline.** A refused *delivery* publishes the single `sentinel / ci` it always
   has, because it produced no run to carry a pipeline name; a named pipeline's own aggregate is
@@ -510,7 +510,7 @@ it; a `.sentinel.yml` that writes `services:`, `uses:` or `environment:` fails a
 
 - **Service containers.** A step can start a daemon in its own container and reach it on `localhost`, so
   a job that needs a database beside it runs one inside the job. A second container needs a Docker
-  daemon, which only a microVM sandbox serves ([executor](executor.md), [16.8](../plan.md#168-microvm-execution-on-kvm-hosts)),
+  daemon, which only a microVM sandbox serves ([executor](architecture.md#how-a-job-travels)),
   so a declarative `services:` entry would have to publish ports into a job's network namespace and be
   part of the sandbox contract. Build it when a pilot lane declares one.
 - **Reusable pipelines.** A job already runs another repository's code at a pinned revision:
@@ -522,9 +522,9 @@ it; a `.sentinel.yml` that writes `services:`, `uses:` or `environment:` fails a
 - **Deployment environments and OIDC.** Sentinel issues no ambient publishing token: a job publishes with
   a secret the repository was granted ([secrets](secrets.md)). An OIDC token a cloud provider trusts is a
   credential minted per job and bound to a named environment — a new authority to review, not a schema
-  key — and every pilot's release lane is external today ([pilots](pilot-repositories.md)).
+  key — and every pilot's release lane is external today ([pilots](performance.md)).
 - **Multi-arch builds.** `runs_on.arch` already routes a job to an `amd64` or an `arm64` worker, and an
   image build is a repository command inside that job (`buildx build --platform`, `podman build
-  --manifest`), which is where the plan places it ([plan](../plan.md#2-decisions-against-the-original-plan)).
+  --manifest`).
   Orchestrating a manifest natively would need to join two jobs' publications into one registry write;
   no pilot publishes images.

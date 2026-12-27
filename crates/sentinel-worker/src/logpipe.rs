@@ -1,3 +1,6 @@
+//! Output is redacted, then spooled, then sent, so a slow controller costs disk and not memory. The spool stays until the
+//! controller has confirmed the end of the log.
+
 use std::{
     path::Path,
     sync::{Arc, Condvar, Mutex},
@@ -18,7 +21,9 @@ use crate::{
     spool::{MAX_SPOOL_BYTES, Refused, Spool, SpoolSpace},
 };
 
+/// How long an ended attempt waits for its log to be delivered. One that would have passed then fails as `Publication`.
 pub const LOG_FLUSH_TIMEOUT: Duration = Duration::from_secs(60);
+/// Writes between two syncs, which is what a power cut can take. A crash of the process alone loses none.
 pub const SYNC_EVERY: u32 = 32;
 
 struct PipeState {
@@ -131,6 +136,8 @@ impl LogPipe {
         Ok(Self::with(attempt, spool, redactor, reporter, false))
     }
 
+    /// For a spool a previous process left. An end record in it is sent again as it is; without one the crash cut the
+    /// output short, and the end that is sent declares so.
     pub fn recover(
         space: &Arc<SpoolSpace>,
         attempt: AttemptId,
@@ -225,6 +232,7 @@ impl LogPipe {
             }
         }
         let spool = st.spool.as_mut().expect("checked above");
+        // The last stored sequence, not the last one spent: no acknowledgement comes for a refused tail.
         if st.ended && !st.end_sent && spool.acked() >= spool.last_stored() {
             if !spool.ended() {
                 if std::mem::take(&mut st.cut) {

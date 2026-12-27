@@ -1,8 +1,8 @@
 #![cfg(target_os = "linux")]
 
-//! R07: what the controller and the worker survive at runtime. A controller process killed mid-run and restarted, a
+//! What the controller and the worker survive at runtime. A controller process killed mid-run and restarted, a
 //! worker process killed mid-attempt, the link cut under a running attempt, and a database that will not take the
-//! terminal report. Each drill asserts what [resilience](../docs/resilience.md) promises afterwards: no acknowledged
+//! terminal report. Each drill asserts what has to hold afterwards: no acknowledged
 //! state lost, nothing settled or published twice, leases fenced, nothing served that cannot be verified. Every wait
 //! is bounded, and every drill that would need a real host (a power cut, `dm-flakey`, an OOM kill, a fleet of hosts)
 //! is left unasserted rather than faked.

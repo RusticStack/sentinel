@@ -1,4 +1,5 @@
 //! The key lives outside the database, so a stolen `metadata.sqlite` yields no TOTP seed and cannot mint codes.
+//! A value is sealed together with the identity of the row that owns it, so it does not open in another row.
 
 use std::{io::Write, path::Path};
 
@@ -18,9 +19,13 @@ const MAGIC: &[u8; 8] = b"SNTLKEY1";
 const MAX_KEYS: usize = 32;
 const MAX_KEY_FILE: usize = 13 + MAX_KEYS * 36;
 const TAG_LEN: usize = 16;
+/// Changing it makes every stored retry fingerprint stop matching. No sealed value depends on it.
 const FINGERPRINT_CONTEXT: &str = "sentinel 2026-09-26 stored request fingerprint v1";
+/// Changing it ends every outstanding download link.
 const LINK_CONTEXT: &str = "sentinel 2026-11-19 short-lived download link v1";
 
+/// The optional repository is flagged and the name has its length before it, so no two owners, names or versions share
+/// a context.
 pub fn secret_context(
     tenant: &[u8; 16],
     repo: Option<&[u8; 16]>,
@@ -84,6 +89,8 @@ impl Drop for Key {
     }
 }
 
+/// Keyed, because a plain hash of a low-entropy secret could be guessed from the database alone. The key follows the
+/// active one, so a rotation makes earlier fingerprints stop matching.
 pub struct Fingerprinter(blake3::Hasher);
 
 impl Fingerprinter {
@@ -196,6 +203,8 @@ impl Key {
         Ok(())
     }
 
+    /// Keeps every earlier key, so what they sealed still opens: an exposed key is out of use only after a reseal and
+    /// `retire`. The controller must be stopped, or it goes on sealing under the key it has in memory.
     pub fn rotate(path: &Path, backup: &Path) -> Result<u32, SealError> {
         if backup == path {
             return Err(SealError::Key("the backup must be a different file"));
@@ -225,6 +234,8 @@ impl Key {
         Ok(new_id)
     }
 
+    /// Drops every key but the active one. The caller has made sure that no stored value needs them; older database
+    /// snapshots then open only with `backup`.
     pub fn retire(path: &Path, backup: &Path) -> Result<usize, SealError> {
         if backup == path {
             return Err(SealError::Key("the backup must be a different file"));

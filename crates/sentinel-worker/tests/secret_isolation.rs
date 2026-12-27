@@ -4,7 +4,7 @@
 //! and reads the host's `registries.conf` instead (a host's environment must not decide which registries are
 //! trusted), so a run of this test installs a removable drop-in beside it.
 //! It runs under the isolation of the run: rootless containers, or Firecracker microVMs with
-//! `SENTINEL_MICROVM_TESTS=1` (see `support/isolation.rs`; TODO M04's gate).
+//! `SENTINEL_MICROVM_TESTS=1` (see `support/isolation.rs`).
 
 #![cfg(target_os = "linux")]
 

@@ -1,7 +1,7 @@
 #![cfg(target_os = "linux")]
 
 //! Cache publication under the isolation of the run: rootless containers, or Firecracker microVMs with
-//! `SENTINEL_MICROVM_TESTS=1` (see `support/isolation.rs`; TODO M04's gate).
+//! `SENTINEL_MICROVM_TESTS=1` (see `support/isolation.rs`).
 
 #[path = "support/isolation.rs"]
 mod isolation;

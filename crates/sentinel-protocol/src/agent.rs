@@ -61,7 +61,7 @@ pub enum Request {
     OomKills,
     /// Syncs file systems and powers the guest off; the stream ends.
     Shutdown,
-    /// First request to a guest restored from a snapshot (M06): the restored guest knows neither the time that
+    /// First request to a guest restored from a snapshot: the restored guest knows neither the time that
     /// passed nor that it is not the only copy of the snapshot. The agent credits `entropy` to the kernel's
     /// random pool (bytes the worker drew fresh for this attempt, so no two restores share a random stream),
     /// sets the wall clock to `realtime_ns` nanoseconds since the Unix epoch and answers `Done`.

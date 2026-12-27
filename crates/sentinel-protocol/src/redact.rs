@@ -7,6 +7,8 @@ use std::{borrow::Cow, ops::Range};
 
 use crate::logs::Stream;
 
+/// Every occurrence is replaced, so a shorter value would blank ordinary output while hiding nothing hard to guess.
+/// The worker refuses to run an attempt with one instead of running it unredacted.
 pub const MIN_SECRET_BYTES: usize = 4;
 pub const MAX_ENCODED_SOURCE_BYTES: usize = 16 * 1024;
 const MIN_FRAGMENT_BYTES: usize = 8;

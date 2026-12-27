@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Shared by the G08 forge fixtures (docs/generic-git-verification.md). Sourced, never run.
+# Shared by the forge fixtures (README.md here). Sourced, never run.
 #
 # Every fixture script sources this file and implements `up`, `down` and `status`: it stands a
 # forge up as a container on loopback, creates a user, a repository and the shipped intake hook,
