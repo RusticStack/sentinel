@@ -3,6 +3,7 @@
  * platform: what it holds, and the routes that read and change it.
  */
 import type {
+  Access,
   AdmissionPolicy,
   Applications,
   Backups,
@@ -11,6 +12,7 @@ import type {
   Invitation,
   JobNetwork,
   Member,
+  MemberAccess,
   Organization,
   OrganizationAudit,
   PlatformAudit,
@@ -18,6 +20,7 @@ import type {
   PlatformTenant,
   Pool,
   RepositoryGrants,
+  Role,
   RunnerMode,
   Secret,
   SecretBinding,
@@ -63,7 +66,7 @@ export interface Office {
   bindings: SecretBinding[];
   grants: Record<string, Grant[]>;
   /** What was given in each repository, or null for a controller that cannot tell. */
-  given: Record<string, RepositoryGrants["grants"]> | null;
+  given: Record<string, { user: string; access: Access[] }[]> | null;
   storage: Storage;
   runner: RunnerMode;
   sync: RepositorySync[];
@@ -401,6 +404,19 @@ export function office(now = Date.now()): Office {
 type Send = (status: number, body: unknown) => void;
 type Refuse = (status: number, code: string, message: string, details?: object) => void;
 
+/** What was given, and what it comes to: a reader only reads, and an administrator needs nothing given. */
+function comesTo(access: Access[], role: Role) {
+  const may: Access[] = role === "admin" ? ["read", "run", "secrets"] : role === "reader" ? access.filter((each) => each === "read") : access;
+  return { access, may, source: "app" as const };
+}
+
+function grantsOf(members: Member[], given: { user: string; access: Access[] }[]): RepositoryGrants["grants"] {
+  return members.flatMap(({ user, display_name, username, kind, role, active }) => {
+    const access = given.find((each) => each.user === user)?.access ?? [];
+    return access.length || role === "admin" ? [{ user, display_name, username, kind, role, active, ...comesTo(access, role) }] : [];
+  });
+}
+
 export interface Asked {
   method: string;
   parts: string[];
@@ -498,7 +514,9 @@ export function handle(state: World, it: Office, { method, parts, query, body, h
     if (b === "audit") return page(it.activity);
     if (b === "members" && d === "access") {
       if (!it.given) return missing();
-      return ok({ user: c, repositories: Object.entries(it.given).flatMap(([name, grants]) => grants.filter(({ user }) => user === c).map(({ access }) => ({ name, access }))), next: null });
+      const { user, role } = it.members[a]!.find(({ user }) => user === (c === "me" ? state.me.user : c)) ?? { user: c, role: "reader" as const };
+      const repositories = Object.entries(it.given).flatMap(([name, grants]) => grants.filter((each) => each.user === user).map(({ access }) => ({ name, ...comesTo(access, role) })));
+      return ok({ user, role, repositories, next: null } satisfies MemberAccess);
     }
     if (b === "members") return members();
     if (b === "membership-source") {
@@ -564,7 +582,7 @@ export function handle(state: World, it: Office, { method, parts, query, body, h
     if (!repos.some(({ name }) => name === c)) return missing();
     const reply = sourceRoute(it.sources, c, method, d, e, body, admin);
     if (reply) return answer(reply);
-    if (d === "grants" && method === "GET") return it.given && admin ? ok({ grants: it.given[c] ?? [] } satisfies RepositoryGrants) : missing();
+    if (d === "grants" && method === "GET") return it.given && admin ? ok({ grants: grantsOf(it.members[a]!, it.given[c] ?? []), next: null } satisfies RepositoryGrants) : missing();
     if (d === "grants") return admin ? ok({ user: e, access: body.access }) : missing();
     if (d === "storage") {
       const repo = it.storage.repos.find(({ name }) => name === c)!;

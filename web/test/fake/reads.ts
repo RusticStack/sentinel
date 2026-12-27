@@ -49,7 +49,7 @@ function reasonOf(state: World, job: HeldJob): FailureReason | null {
   }
   // As the controller looks for it: among the last lines, one with a form that tools give an error. None after a timeout.
   const told = step && step.outcome !== "failed" ? undefined : all.slice(-20).findLast(({ text }) => /(^|\s)(error|fatal)(\[\w+\])?:|: (command )?not found$/i.test(text));
-  return { attempt: job.attempt, kind: "output", step, message: null, test: null, path: null, line: null, values: [], log_seq: told?.seq ?? null, log_line: told?.line ?? null, end_line: all.at(-1)?.line ?? null, group: `output-${step?.id}-${step?.exit_code}` };
+  return { attempt: job.attempt, kind: "output", step, message: null, test: null, path: null, line: null, values: [], log_seq: told?.seq ?? null, log_line: told?.line ?? null, end_line: all.at(-1)?.line ?? null, no_network: null, group: `output-${step?.id}-${step?.exit_code}` };
 }
 
 function times(state: World, run: HeldRun): RunTimes {

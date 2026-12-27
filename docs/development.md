@@ -110,7 +110,7 @@ scripts/verify/on-host.sh NAME '
 
 There is no Chromium for Linux on arm64 that they could use.
 
-`web/test/fixtures/answers.json` has an example of what the controller answers to each read of the interface. A Rust test keeps it current. After a change to an answer, on a Linux machine:
+`web/test/fixtures/answers.json` has an example of what the controller answers to each read of the interface. A Rust test keeps it current, and the unit tests hold the types in `web/src/api` and the fake controller to it. After a change to an answer, on a Linux machine:
 
 ```sh
 SENTINEL_WRITE_ANSWERS=1 cargo nextest run --locked --all-features -p sentinel-api --test overview web_interface_is
