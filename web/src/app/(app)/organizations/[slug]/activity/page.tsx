@@ -1,0 +1,83 @@
+import type { Metadata } from "next";
+import type { OrganizationAudit } from "@/api/administration";
+import { Load } from "@/components/page/load";
+import { beforeOf, Pager } from "@/components/page/pager";
+import { type Column, DataTable } from "@/components/table/data-table";
+import { TableSkeleton } from "@/components/table/skeleton";
+import { Ago } from "@/components/time/elapsed";
+import { Empty } from "@/components/ui/empty";
+import { Link } from "@/components/ui/link";
+import { memberNames } from "@/features/organization/names";
+import { OrganizationPage } from "@/features/organization/page";
+import { shortId, words } from "@/lib/format";
+import { organizationHref } from "@/lib/places";
+import { runHref } from "@/lib/routes";
+import { read, required } from "@/server/controller";
+import { membersOf, tenantPath } from "@/server/organizations";
+
+export const metadata: Metadata = { title: "Activity" };
+
+type Event = OrganizationAudit["events"][number];
+
+const ACTIONS: Record<string, string> = { cancel_run: "Canceled a run", cancel_job: "Canceled a job", rerun_job: "Ran a job again" };
+const VIA: Record<string, string> = { session: "Web interface", credential: "API token", oauth: "Connected app", host_local: "On the controller's machine" };
+
+export default async function ActivityPage({ params, searchParams }: PageProps<"/organizations/[slug]/activity">) {
+  const [{ slug }, { before }] = await Promise.all([params, searchParams]);
+  return (
+    <OrganizationPage slug={slug} section="activity" title="Activity" facts="Who stopped work or ran it again." skeleton={<TableSkeleton label="Reading the activity" rows={12} columns={4} />}>
+      <Events slug={slug} from={beforeOf(before)} />
+    </OrganizationPage>
+  );
+}
+
+async function Events({ slug, from }: { slug: string; from: string | null }) {
+  const [audit, members] = await Promise.all([read<OrganizationAudit>(`${tenantPath(slug)}/audit?limit=50${from ? `&before=${from}` : ""}`).then(required), membersOf(slug)]);
+  const names = memberNames(members.ok ? members.value.members : []);
+  const columns: Column<Event>[] = [
+    {
+      head: "What",
+      width: "md:w-[34%]",
+      cell: ({ action, target }) => {
+        const what = ACTIONS[action] ?? words(action);
+        return target?.startsWith("run_") ? (
+          <Link href={runHref(target)} className="underline decoration-line-strong hover:decoration-current">
+            {what}
+          </Link>
+        ) : (
+          <span title={target ?? undefined}>{what}</span>
+        );
+      },
+    },
+    {
+      head: "Who",
+      width: "md:w-[24%]",
+      cell: ({ actor }) => {
+        const name = actor ? (names.get(actor) ?? shortId(actor)) : "The operator";
+        return (
+          <span title={name} className="block truncate text-foreground">
+            {name}
+          </span>
+        );
+      },
+    },
+    { head: "How", width: "md:w-[26%]", priority: 2, cell: ({ via, client }) => <span className="block truncate">{`${VIA[via] ?? words(via)}${client ? `, ${client}` : ""}`}</span> },
+    { head: "When", phone: "side", cell: ({ at_ms }) => <span className="text-muted-foreground"><Ago ms={at_ms} /></span> },
+  ];
+  return (
+    <Load of={audit} what={`the activity of ${slug}`} needs={`It takes the role administrator in ${slug}.`}>
+      {({ events, next }) =>
+        events.length || from ? (
+          <>
+            {events.length ? <DataTable label={`Activity in ${slug}, newest first`} columns={columns} groups={[{ key: "all", rows: events }]} rowKey={({ seq }) => String(seq)} /> : null}
+            <Pager newest={from ? organizationHref(slug, "activity") : null} older={next ? organizationHref(slug, "activity", { before: String(next) }) : null} />
+          </>
+        ) : (
+          <Empty title="Nobody has stopped or repeated a run yet" className="border-t">
+            When somebody cancels a run or runs a job again, it is written down here with their name.
+          </Empty>
+        )
+      }
+    </Load>
+  );
+}

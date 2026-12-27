@@ -122,3 +122,49 @@ export interface Delivery {
 export interface Deliveries {
   deliveries: Delivery[];
 }
+
+/** A job of a GitHub Actions workflow, and whether it could run on a Sentinel runner. */
+export interface WorkflowJob {
+  job: string;
+  name: string | null;
+  line: number;
+  /** `runs-on` as it is written. */
+  runs_on: string[];
+  group: string | null;
+  standing: "sentinel" | "movable" | "blocked";
+  /** `change`: how the runner differs from the one the label asked for. */
+  to: { label: string; change: string | null; microvm: boolean } | null;
+  blocked: { reason: string; note: string } | null;
+  /** Every runner a matrix chooses, or the one there is. */
+  runners: { runs_on: string[]; label?: string; reason?: string }[];
+  /** Why it looks like a job that publishes or deploys: "it uses `docker/login-action`". */
+  delivers: string[];
+  uses: { actions: string[]; workflow: string | null; container: string | null; services: string[]; docker: boolean; secrets: string[]; environment: string | null; permissions: Record<string, string> };
+}
+
+export type Workflow = { path: string; name: string | null; events: string[]; jobs: WorkflowJob[] } | { path: string; error: string };
+
+export interface Workflows {
+  schema: string;
+  commit: string;
+  default_branch: string;
+  private: boolean;
+  runner_mode: boolean;
+  /** What the GitHub App may not do yet that a pull request needs. */
+  missing: string[];
+  workflows: Workflow[];
+}
+
+/** What moving the chosen jobs would change. */
+export interface LabelChange {
+  schema: string;
+  commit: string;
+  jobs: (WorkflowJob & { workflow: string })[];
+  /** Left out because they look like they publish or deploy, until somebody names them. */
+  held: { workflow: string; job: string; delivers: string[] }[];
+  workflows: { path: string; diff: string }[];
+}
+
+export interface LabelPullRequest extends LabelChange {
+  pull_request: { number: number; url: string; branch: string; base: string; head: string; state: "opened" | "updated" };
+}

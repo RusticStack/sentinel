@@ -1,97 +1,124 @@
 import type { Metadata } from "next";
-import type { Grants, Security } from "@/api/types";
-import type { ReactNode } from "react";
-import { Apps } from "@/features/account/apps";
+import type { Grants, Security, Sessions as SessionList } from "@/api/types";
+import { WithRail } from "@/components/page/layouts";
+import { Load, Problem } from "@/components/page/load";
+import { PageHead } from "@/components/page/page-head";
+import { Fact, Facts, Section } from "@/components/page/section";
+import { CopyButton } from "@/components/run/copy-button";
+import { TopBar } from "@/components/shell/top-bar";
+import { buttonVariants } from "@/components/ui/button";
 import { EmailAddress } from "@/features/account/email";
 import { GithubLink } from "@/features/account/github";
 import { ChangePassword } from "@/features/account/password";
 import { SecondFactor } from "@/features/account/second-factor";
+import { Setting, Standing } from "@/features/account/setting";
+import { Apps, Sessions } from "@/features/account/signed-in";
 import { accountName, chosenName } from "@/lib/account-name";
 import { read, session } from "@/server/controller";
-import { Copy } from "@/ui/copy";
-import { Load, Problem } from "@/ui/load";
-import { Section } from "@/ui/section";
 
 export const metadata: Metadata = { title: "Account" };
 
+/** The controller lists this many at most. */
+const LISTED = 100;
+
 export default async function AccountPage({ searchParams }: PageProps<"/account">) {
-  const [current, security, grants, query] = await Promise.all([
+  const at = Date.now();
+  const [current, security, grants, sessions, query] = await Promise.all([
     session(),
     read<Security>("/api/v1/me/security"),
     read<Grants>("/api/v1/grants"),
+    read<SessionList>("/api/v1/me/sessions"),
     searchParams,
   ]);
-  // The layout has shown why.
-  if (!current.ok) return null;
+  if (!current.ok) return null; // The frame says why.
   const { me } = current.value;
   const name = accountName(me);
   return (
-    <div className="mx-auto max-w-page px-4 pt-6 pb-10 lg:px-6">
-      <h1 className="text-title">Account</h1>
-      <dl className="mt-4 mb-7 flex flex-wrap gap-x-10 gap-y-3">
-        {chosenName(me) ? <Fact label="User name">{me.username}</Fact> : null}
-        {me.super_admin ? <Fact label="Role">Platform administrator</Fact> : null}
-        <Fact label="Account ID, for an administrator who adds you to an organization">
-          <span className="flex flex-wrap items-center gap-x-3 gap-y-1">
-            <code className="font-mono text-small break-all">{me.user}</code>
-            <Copy text={me.user} what="the account ID" />
-          </span>
-        </Fact>
-      </dl>
-
-      <Section id="email" title="Email address" lead="You can sign in with it, and organizations can invite it.">
-        <EmailAddress email={me.email} confirmed={me.email_verified} />
-      </Section>
-      {security.ok ? (
-        <Protection account={name} security={security.value} returned={query.github === "linked"} />
-      ) : (
-        <Section id="protection" title="Password, authenticator app and GitHub">
-          <Problem fault={security.error} what="how your account is protected" />
+    <>
+      <TopBar page="Account" />
+      <PageHead title="Account" facts={me.super_admin ? "You are an administrator of the platform." : null} />
+      <WithRail
+        rail={
+          <Section title="Who you are">
+            <Facts>
+              {chosenName(me) ? <Fact label="User name">{me.username}</Fact> : null}
+              <Fact label="Account ID" mono>
+                <span className="break-all">{me.user}</span>
+              </Fact>
+            </Facts>
+            <div className="flex flex-col items-start gap-3 px-(--gutter) pb-4 text-muted-foreground">
+              <p>An administrator can add you to an organization by the ID.</p>
+              <CopyButton text={me.user} size="sm">
+                Copy the ID
+              </CopyButton>
+            </div>
+          </Section>
+        }
+      >
+        <div className="not-first:border-t [&>:first-child]:border-t-0">
+          <Setting title="Email address" lead="You can sign in with it, and organizations can invite it.">
+            <EmailAddress email={me.email} confirmed={me.email_verified} />
+          </Setting>
+          {security.ok ? (
+            <Protection account={name} security={security.value} returned={query.github === "linked"} />
+          ) : (
+            <Setting title="Password and authenticator app">
+              <Problem inside fault={security.error} what="how your account is protected" />
+            </Setting>
+          )}
+        </div>
+        <Section title="Browsers">
+          {sessions.ok ? (
+            <Sessions sessions={sessions.value.sessions} />
+          ) : (
+            <div className="px-(--gutter) pb-4">
+              {sessions.error.status === 404 ? <p className="max-w-[72ch] text-muted-foreground">Sentinel cannot show yet in which browsers you are signed in. To sign out all of them, change your password.</p> : <Problem inside fault={sessions.error} what="where you are signed in" />}
+            </div>
+          )}
         </Section>
-      )}
-      <Section id="apps" title="Sessions and apps" lead="Command lines and tools you signed in to act as you, within the permissions you gave them.">
-        <Load of={grants} what="the apps that act as you">
-          {({ grants: list }) => <Apps grants={list} />}
-        </Load>
-      </Section>
-    </div>
+        <Section title="Apps" className={sessions.ok ? "border-t-0!" : ""}>
+          <Load of={grants} what="the apps that act as you">
+            {({ grants: list }) => {
+              const live = list.filter(({ revoked, expires_ms }) => !revoked && expires_ms > at);
+              return (
+                <>
+                  {live.length ? <Apps grants={live} /> : <p className="px-(--gutter) pb-2 text-muted-foreground">No app is signed in as you.</p>}
+                  {list.length >= LISTED ? <p className="px-(--gutter) pt-3 text-xs text-muted-foreground">Only the {LISTED} newest sign-ins are looked at. Older ones may still be active.</p> : null}
+                </>
+              );
+            }}
+          </Load>
+          <div className="px-(--gutter) py-3">
+            <Standing
+              action={
+                <a href="/device" className={buttonVariants({ size: "sm" })}>
+                  Enter a device code
+                </a>
+              }
+            >
+              <span className="text-muted-foreground">Command lines and tools act as you, within what you allowed them. Signing in one that shows a short code?</span>
+            </Standing>
+          </div>
+        </Section>
+      </WithRail>
+    </>
   );
 }
 
 function Protection({ account, security, returned }: { account: string; security: Security; returned: boolean }) {
   const { password, mfa, identities, github_link } = security;
+  const github = identities.find(({ provider }) => provider === "github");
   return (
     <>
-      <Section id="password" title="Password">
-        {password ? (
-          <ChangePassword account={account} asksForCode={mfa.enrolled} />
-        ) : (
-          <p>Your account has no password. You sign in with GitHub.</p>
-        )}
-      </Section>
-      <Section
-        id="second-factor"
-        title="Authenticator app"
-        lead="A code from your phone confirms changes that matter: administration, service credentials, your password. A stolen session cannot make them without it."
-      >
+      <Setting title="Password">{password ? <ChangePassword account={account} asksForCode={mfa.enrolled} /> : <Standing>Your account has none. You sign in with GitHub.</Standing>}</Setting>
+      <Setting id="second-factor" title="Authenticator app" lead="A code from your phone confirms changes that matter: administration, tokens, your password.">
         <SecondFactor account={account} password={password} {...mfa} />
-      </Section>
-      <Section id="github" title="GitHub" lead="Sign in with your GitHub account, and join the organizations whose members GitHub knows.">
-        <GithubLink
-          linked={identities.find(({ provider }) => provider === "github")?.linked_ms ?? null}
-          offered={github_link}
-          returned={returned}
-        />
-      </Section>
+      </Setting>
+      {github || github_link ? (
+        <Setting title="GitHub" lead="Sign in with your GitHub account, and join the organizations whose members GitHub knows.">
+          <GithubLink linked={github?.linked_ms ?? null} returned={returned} />
+        </Setting>
+      ) : null}
     </>
-  );
-}
-
-function Fact({ label, children }: { label: string; children: ReactNode }) {
-  return (
-    <div className="min-w-0">
-      <dt className="text-small text-quiet">{label}</dt>
-      <dd className="break-words">{children}</dd>
-    </div>
   );
 }

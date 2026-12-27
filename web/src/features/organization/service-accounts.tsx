@@ -14,7 +14,7 @@ import { count, shortId, utc } from "@/lib/format";
 import { repositoryHref, serviceAccountHref } from "@/lib/places";
 import type { ServiceQuestion } from "./service-dialogs";
 import { SOON, scopeWords } from "./service-words";
-import { memberName, roleName } from "./words";
+import { accessWords, memberName, roleName } from "./words";
 
 const load = () => import("./service-dialogs");
 const Dialogs = lazy(load);
@@ -221,7 +221,7 @@ export function ServiceRepositoryTable({ slug, account, repos }: { slug: string;
         </Link>
       ),
     },
-    { head: "May", cell: ({ access }) => (access.includes("run") ? "Read and run" : "Read") },
+    { head: "May", cell: ({ access }) => accessWords(access) },
   ];
   return <DataTable label={`Repositories of ${account}`} columns={columns} groups={[{ key: "all", rows: repos }]} rowKey={({ name }) => name} mark={() => <FolderGit2Icon className="text-faint" />} />;
 }

@@ -17,6 +17,12 @@ test("the menu leads to the account", async ({ page }) => {
 
 test("a wrong current password keeps the form, and a right one signs out everywhere", async ({ page }) => {
   const form = page.getByRole("region", { name: "Password" });
+  await form.getByRole("button", { name: "Change password" }).click();
+  await expect(form.getByLabel("Current password")).toBeFocused();
+  await page.keyboard.press("Tab");
+  await form.getByRole("button", { name: "Cancel" }).click();
+  await expect(form.getByRole("button", { name: "Change password" })).toBeFocused();
+  await page.keyboard.press("Enter");
   await form.getByLabel("Current password").fill("wrong");
   await form.getByLabel("New password").fill(FRESH);
   await form.getByRole("button", { name: "Change password" }).click();
@@ -33,6 +39,7 @@ test("a change that needs a proof asks once, and goes on when it is given", asyn
   await fake("account", { security: enrolled });
   await page.reload();
   const form = page.getByRole("region", { name: "Password" });
+  await form.getByRole("button", { name: "Change password" }).click();
   await form.getByLabel("Current password").fill(PASSWORD);
   await form.getByLabel("New password").fill(FRESH);
   await form.getByRole("button", { name: "Change password" }).click();
@@ -81,6 +88,7 @@ test("a recovery code confirms as well, and the proof lasts", async ({ page, fak
 
 test("an authenticator app is set up with its key and a first code", async ({ page }) => {
   const section = page.getByRole("region", { name: "Authenticator app" });
+  await section.getByRole("button", { name: "Set up an app" }).click();
   await section.getByLabel("Your password").fill("wrong");
   await section.getByRole("button", { name: "Set up an app" }).click();
   await expect(section.getByLabel("Your password")).toHaveAccessibleDescription(/not accepted/);
@@ -103,7 +111,8 @@ test("an authenticator app is set up with its key and a first code", async ({ pa
 test("an account without a password signs in again to set up an app", async ({ page, fake }) => {
   await fake("account", { security: { ...enrolled, password: false, mfa: { enrolled: false, pending: true, recovery_codes_remaining: 0 } } });
   await page.reload();
-  await expect(page.getByText("Your account has no password.")).toBeVisible();
+  await expect(page.getByText("Your account has none. You sign in with GitHub.")).toBeVisible();
+  await page.getByRole("button", { name: "Set up an app" }).click();
   await page.getByRole("button", { name: "Set up an app" }).click();
   await page.getByRole("button", { name: "Sign in again" }).click();
   await expect(page).toHaveURL(/\/login\?next=\/account$/);
@@ -118,16 +127,17 @@ test("somebody with neither password nor app is sent to set one up", async ({ pa
 
 test("a new address waits for its link, and the old one stays", async ({ page }) => {
   const section = page.getByRole("region", { name: "Email address" });
-  await section.getByLabel("New address").fill("dana");
   await section.getByRole("button", { name: "Change address" }).click();
+  await section.getByLabel("New address").fill("dana");
+  await section.getByRole("button", { name: "Send the link" }).click();
   await expect(section.getByLabel("New address")).toHaveAccessibleDescription(/whole address/);
   await section.getByLabel("New address").fill("dana@new.test");
-  await section.getByRole("button", { name: "Change address" }).click();
+  await section.getByRole("button", { name: "Send the link" }).click();
   await page.getByRole("dialog").getByLabel("Your password").fill(PASSWORD);
   await page.keyboard.press("Enter");
   await expect(section.getByText("If dana@new.test can be used here")).toBeVisible();
   await expect(section.getByText("dana@example.test")).toBeVisible();
-  await expect(section.getByLabel("New address")).toHaveValue("");
+  await expect(section.getByLabel("New address")).toBeHidden();
 });
 
 test("an unconfirmed address can have its link again", async ({ page, fake }) => {
@@ -158,14 +168,29 @@ test("linking GitHub leaves with a proof, and the return says how it ended", asy
 });
 
 test("an app is signed out after a word on what that ends", async ({ page }) => {
-  const apps = page.getByRole("region", { name: "Sessions and apps" });
-  await expect(apps.getByRole("listitem")).toHaveCount(2);
-  await expect(apps.getByRole("heading", { name: "assistant.example" })).toBeVisible();
+  const apps = page.getByRole("table", { name: "Apps" });
+  await expect(apps.getByRole("row")).toHaveCount(3);
   await apps.getByRole("button", { name: "Sign out assistant.example" }).click();
-  const dialog = page.getByRole("dialog");
+  const dialog = page.getByRole("alertdialog");
   await expect(dialog).toContainText("loses access at once");
   await dialog.getByRole("button", { name: "Sign out", exact: true }).click();
-  await expect(apps.getByRole("listitem")).toHaveCount(1);
+  await expect(apps.getByRole("row")).toHaveCount(2);
+});
+
+test("a browser is signed out, and this one leads to signing in", async ({ page, fake }) => {
+  const browsers = page.getByRole("table", { name: "Browsers" });
+  await expect(browsers.getByRole("row", { name: /Firefox on Linux/ })).toContainText("this one");
+  await browsers.getByRole("button", { name: "Sign out Safari on iPhone" }).click();
+  await page.getByRole("alertdialog", { name: "Sign out Safari on iPhone?" }).getByRole("button", { name: "Sign out", exact: true }).click();
+  await expect(browsers.getByRole("row")).toHaveCount(3);
+  await browsers.getByRole("button", { name: "Sign out Firefox on Linux" }).click();
+  await page.getByRole("alertdialog", { name: "Sign out here?" }).getByRole("button", { name: "Sign out", exact: true }).click();
+  await expect(page).toHaveURL(/\/login/);
+
+  await fake("reset");
+  await fake("break", { match: "/me/sessions", status: 404, times: 9, body: { code: "not_found", message: "not found" } });
+  await page.goto("/account");
+  await expect(page.getByText("Sentinel cannot show yet in which browsers you are signed in.")).toBeVisible();
 });
 
 test("what cannot be read is not shown as absent", async ({ page, fake }) => {
@@ -176,7 +201,7 @@ test("what cannot be read is not shown as absent", async ({ page, fake }) => {
   await expect(page.getByText("Could not read the apps that act as you.")).toBeVisible();
   await expect(page.getByText("No app is signed in as you.")).toHaveCount(0);
   await expect(page.getByRole("region", { name: "Email address" }).getByText("dana@example.test")).toBeVisible();
-  await page.getByRole("button", { name: "Try again" }).first().click();
+  await page.locator("#main").getByRole("button", { name: "Try again" }).first().click();
   await expect(page.getByRole("region", { name: "Password" })).toBeVisible();
 });
 
@@ -190,7 +215,9 @@ for (const theme of ["light", "dark"] as const) {
       await page.setViewportSize({ width, height: 900 });
       await page.goto("/account");
       await page.getByRole("button", { name: "Change password" }).click();
+      await page.getByRole("button", { name: "Change password" }).click();
       found.push(...(await audit(page, "account with errors")));
+      await page.getByRole("button", { name: "Set up an app" }).click();
       await page.getByLabel("Your password").fill(PASSWORD);
       await page.getByRole("button", { name: "Set up an app" }).click();
       await expect(page.getByLabel("Code from the app")).toBeVisible();

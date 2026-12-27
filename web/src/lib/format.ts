@@ -57,6 +57,12 @@ export function utc(ms: number): string {
   return `${d.getUTCDate()} ${MONTHS[d.getUTCMonth()]} ${d.getUTCFullYear()}, ${two(d.getUTCHours())}:${two(d.getUTCMinutes())} UTC`;
 }
 
+/** A day as the controller writes it, "2026-12-27", which has no time and so no zone. */
+export function day(iso: string): string {
+  const [year, month, date] = iso.split("-");
+  return `${Number(date)} ${MONTHS[Number(month) - 1]} ${year}`;
+}
+
 export function ago(ms: number, now: number): string {
   const seconds = Math.round((now - ms) / 1000);
   if (seconds < 10) return "just now";

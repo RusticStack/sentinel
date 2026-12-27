@@ -21,8 +21,10 @@ test("a member sees the pages that are for members", async ({ page }) => {
 
 test("an organization is created, and a refused name is told at the field", async ({ page, fake }) => {
   await page.goto("/organizations");
-  const name = page.getByLabel("Name");
-  const create = page.getByRole("button", { name: "Create organization" });
+  await page.getByRole("button", { name: "Create an organization" }).click();
+  const dialog = page.getByRole("dialog");
+  const name = dialog.getByLabel("Name");
+  const create = dialog.getByRole("button", { name: "Create organization" });
   await name.fill("My Team");
   await create.click();
   await expect(name).toBeFocused();
@@ -68,6 +70,14 @@ test.describe("as an administrator", () => {
       await page.goto(org(section));
       await expect(main(page).getByText(`Could not read ${what}.`)).toBeVisible();
     }
+  });
+
+  test("a member's last visit and second factor stand in the row", async ({ page }) => {
+    await page.goto(org("/members"));
+    const row = page.getByRole("row", { name: /Mina Haddad/ });
+    await expect(row).toContainText("Off");
+    await expect(page.getByRole("columnheader", { name: "Last here" })).toBeVisible();
+    await expect(page.getByRole("row", { name: /release-bot/ })).not.toContainText(/On|Off|Never/);
   });
 
   test("a role is chosen in the row, and the last administrator stays", async ({ page, fake }) => {
@@ -450,26 +460,46 @@ test.describe("as an administrator", () => {
   });
 
   test("runner mode is turned on, off, and refused with what is missing", async ({ page, fake }) => {
-    await fake("office", { set: { runner: { enabled: false, classes: ["sentinel-2x"], missing: ["administration"] } } });
+    await fake("office", { set: { runner: { enabled: false, classes: ["sentinel-4vcpu-ubuntu-2404"], missing: ["administration"] } } });
     await page.goto(org("/runner"));
     await page.getByRole("button", { name: "Turn on" }).click();
     await expect(page.getByRole("alert").filter({ hasText: "lacks permissions" })).toContainText("Administration (read and write)");
-    await fake("office", { set: { runner: { enabled: false, classes: ["sentinel-2x"], missing: [] } } });
+    await fake("office", { set: { runner: { enabled: false, classes: ["sentinel-4vcpu-ubuntu-2404"], missing: [] } } });
     await page.getByRole("button", { name: "Turn on" }).click();
     await expect(page.getByText("On", { exact: true })).toBeVisible();
     await expect(page.getByText("Not served, because GitHub does not call them private")).toBeVisible();
-    await expect(page.getByText("runs-on: sentinel-2x")).toBeVisible();
+    await expect(page.getByText("runs-on: sentinel-4vcpu-ubuntu-2404")).toBeVisible();
     await page.getByRole("button", { name: "Turn off" }).click();
-    await page.getByRole("dialog").getByRole("button", { name: "Turn off" }).click();
+    await page.getByRole("alertdialog").getByRole("button", { name: "Turn off" }).click();
     await expect(page.getByText("Off", { exact: true })).toBeVisible();
   });
+  test("jobs of GitHub Actions move with a pull request, those that deliver only when chosen", async ({ page, fake }) => {
+    await page.goto(org("/runner?repo=app"));
+    const jobs = page.getByRole("table", { name: "Jobs of the workflows of app" });
+    await expect(jobs.getByRole("checkbox", { name: "Move test" })).toBeChecked();
+    await expect(jobs.getByRole("checkbox", { name: "Move publish" })).not.toBeChecked();
+    await expect(jobs.getByRole("row", { name: /publish/ })).toContainText("Seems to publish or deploy");
+    await expect(jobs.getByRole("checkbox", { name: /macos/ })).toHaveCount(0);
+    await expect(page.getByText("nightly.yml could not be read")).toBeVisible();
+    await jobs.getByRole("checkbox", { name: "Move integration" }).uncheck();
+    await page.getByRole("button", { name: "Show the change" }).click();
+    await expect(page.getByRole("region", { name: "Change of .github/workflows/ci.yml" })).toContainText("+    runs-on: sentinel-4vcpu-ubuntu-2404");
+    await page.getByRole("button", { name: "Open a pull request" }).click();
+    await expect(page.getByRole("alert").filter({ hasText: "Turn the runners on first" })).toBeVisible();
+    const { workflows } = await import("../fake/workflows.ts");
+    await fake("office", { set: { workflows: workflows({ runner_mode: true }) } });
+    await page.getByRole("button", { name: "Open a pull request" }).click();
+    await expect(page.getByRole("link", { name: "Pull request #31" })).toHaveAttribute("href", "https://github.com/acme/app/pull/31");
+    expect((await fake("changes")).at(-1).body.jobs).toEqual([{ workflow: ".github/workflows/ci.yml", job: "test" }]);
+  });
+
 
   test("activity goes back page by page", async ({ page }) => {
     await page.goto(org("/activity"));
     await expect(page.getByRole("row")).toHaveCount(51);
     await page.getByRole("link", { name: "Older" }).click();
     await expect(page.getByRole("row")).toHaveCount(11);
-    await expect(page.getByText("These are the oldest.")).toBeVisible();
+    await expect(page.getByRole("link", { name: "Older" })).toHaveCount(0);
     await page.getByRole("link", { name: "Newest" }).click();
     await expect(page.getByRole("row")).toHaveCount(51);
   });
