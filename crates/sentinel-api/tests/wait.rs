@@ -1018,7 +1018,8 @@ fn failure_view_parses_attempt_logs_with_stable_evidence_and_a_hard_budget() {
     assert_eq!(status, 200, "{requeued}");
     assert_eq!(requeued["authoritative"]["current_attempt"], false);
     assert_eq!(requeued["authoritative"]["job_state"], Value::Null);
-    assert_eq!(requeued["authoritative"]["failure_class"], Value::Null);
+    // The class is the attempt's own, so it outlives the job's return to the queue.
+    assert_eq!(requeued["authoritative"]["failure_class"], "command_failed");
     assert_eq!(requeued["failed_step"]["id"], "test");
     assert_eq!(
         requeued["reports"][0]["report"]["diagnostics"][0]["test"]["name"],
