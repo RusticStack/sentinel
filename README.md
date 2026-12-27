@@ -19,7 +19,7 @@ It needs no database server, message broker or hosted account. It works with Git
 
 Built, but not proven outside its tests: the worker installer on real machines, and [running GitHub Actions jobs](docs/runner-mode.md) of private repositories on Sentinel workers.
 
-Not available: jobs on Windows or macOS, runs for pull requests from forks, more than one active controller. [Support limits](docs/support-limits.md) has the details.
+Not available: jobs on Windows or macOS, runs for pull requests from forks, more than one active controller. [Ideas](docs/ideas.md) says what they would take, and [Security](SECURITY.md) what is protected and what is not.
 
 ## How fast it is
 

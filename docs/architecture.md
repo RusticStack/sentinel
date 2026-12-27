@@ -98,7 +98,7 @@ Secret values are sealed with the master key, each bound to the row that owns it
 | Worker and controller | TLS 1.3 with both certificates pinned by fingerprint. A worker reaches only the attempts it holds |
 | Secrets and jobs | Only a run whose event was authenticated when it came in receives them, over the link, after the acknowledgement. They are redacted from output before it touches a disk |
 
-A container shares the host's kernel, so it holds back mistakes, not an attacker. That is why pull requests from forks do not run.
+A container shares the host's kernel, so it holds back mistakes, not an attacker. That is why pull requests from forks do not run. [Security](../SECURITY.md) lists what is protected and what is not.
 ## Caches
 
 The speed of a warm run comes from here: toolchain images, Git mirrors, dependency and compiler caches stay on the worker's own disk, and a job waits a bounded time for a worker that already has its image.
@@ -126,7 +126,7 @@ The speed of a warm run comes from here: toolchain images, Git mirrors, dependen
 
 ## Deliberately absent
 
-- **A second active controller**, and moving a running job to another machine.
+- **A second active controller**, and moving a running job to another machine ([ideas](ideas.md) has what it would take).
 - **Overcommit.** The memory and CPU a job declares are reserved for it.
 - **Reuse of a test result nobody asked for.** Commands run every time unless the job declares its inputs and opts in, and a reused result says so.
 - **Docker for jobs in a container.** There is no way to give them the host's socket.

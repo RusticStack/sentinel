@@ -4898,7 +4898,8 @@ pub fn host_id() -> [u8; 16] {
     )
 }
 
-/// `host_id` over already-read machine and boot ids.
+/// The boot id tells a cloned image, which kept its `machine-id`, from the original. Without either file the worker
+/// states no host and is accounted for alone.
 pub fn host_id_from(machine: Option<&str>, boot: Option<&str>) -> [u8; 16] {
     let mut out = [0u8; 16];
     let digest = match (machine, boot) {
