@@ -51,15 +51,9 @@ pub fn deployment() -> Deployment {
 }
 
 pub fn deployment_under(path: Option<&str>) -> Deployment {
-    let (listen, public_url): (std::net::SocketAddr, Option<String>) = match path {
-        None => ("127.0.0.1:0".parse().unwrap(), None),
-        Some(path) => {
-            let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            let addr = probe.local_addr().unwrap();
-            drop(probe);
-            (addr, Some(format!("http://{addr}{path}")))
-        }
-    };
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let listen = listener.local_addr().unwrap();
+    let public_url = path.map(|path| format!("http://{listen}{path}"));
     let dir = tempfile::tempdir().unwrap();
     let store =
         Arc::new(Store::open(dir.path().join("metadata.sqlite"), Durability::Normal).unwrap());
@@ -97,7 +91,7 @@ pub fn deployment_under(path: Option<&str>) -> Deployment {
         "127.0.0.1:0".parse().unwrap(),
     )
     .unwrap();
-    let server = sentinel_api::Server::start(sentinel_api::Config {
+    let config = sentinel_api::Config {
         listen,
         store: Arc::clone(&store),
         logs,
@@ -110,8 +104,9 @@ pub fn deployment_under(path: Option<&str>) -> Deployment {
         public_url: public_url.clone(),
         github_sign_in: None,
         trusted_proxies: sentinel_api::TrustedProxy::loopback(),
-    })
-    .unwrap();
+    };
+    let server =
+        sentinel_api::Server::start_on(listener, config, sentinel_api::Options::default()).unwrap();
     let base = format!("http://{}", server.local_addr());
     assert_eq!(server.issuer(), public_url.as_deref().unwrap_or(&base));
     Deployment {
