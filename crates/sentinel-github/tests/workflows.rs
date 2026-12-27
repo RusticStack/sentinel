@@ -82,8 +82,12 @@ impl Fixture {
         self.app.propose(
             &repository,
             &snapshot,
-            &[(&files[0], text)],
-            Description { title, body },
+            &[files[0].with(text)],
+            Description {
+                branch: BRANCH,
+                title,
+                body,
+            },
         )
     }
 

@@ -128,10 +128,10 @@ pub fn issue_enrollment_with(
         return Err(Error::InvalidInput("enrollment lifetime"));
     }
     policy.validate()?;
-    let active: bool = tx
-        .prepare_cached("SELECT EXISTS(SELECT 1 FROM pools WHERE id = ?1 AND active = 1)")?
+    let known: bool = tx
+        .prepare_cached("SELECT EXISTS(SELECT 1 FROM pools WHERE id = ?1)")?
         .query_row([pool.as_bytes()], |r| r.get(0))?;
-    if !active {
+    if !known {
         return Err(Error::NotFound);
     }
     let id = TokenId::new();
@@ -357,9 +357,9 @@ pub fn redeemable(
 ) -> Result<Option<(TokenId, UnixMillis)>> {
     let found: Option<([u8; 16], i64)> = conn
         .prepare_cached(
-            "SELECT e.id, e.expires_ms FROM worker_enrollments e JOIN pools p ON p.id = e.pool_id
-             WHERE e.token_digest = ?1 AND e.redeemed_ms IS NULL AND e.revoked_ms IS NULL
-             AND e.expires_ms > ?2 AND p.active = 1",
+            "SELECT id, expires_ms FROM worker_enrollments
+             WHERE token_digest = ?1 AND redeemed_ms IS NULL AND revoked_ms IS NULL
+               AND expires_ms > ?2",
         )?
         .query_row(params![presented.digest().0, now.0], |r| {
             Ok((r.get(0)?, r.get(1)?))
@@ -398,11 +398,11 @@ pub fn redeem(
     let digest = presented.digest();
     let terms: Option<(PoolBytes, HostPolicy, Option<i64>)> = tx
         .prepare_cached(
-            "SELECT e.pool_id, e.cpu_ceiling_millis, e.memory_ceiling_bytes, e.disk_ceiling_bytes,
-                    e.priority, e.redeemed_ms
-             FROM worker_enrollments e JOIN pools p ON p.id = e.pool_id
-             WHERE e.token_digest = ?1 AND e.revoked_ms IS NULL
-             AND (e.redeemed_ms IS NOT NULL OR e.expires_ms > ?2) AND p.active = 1",
+            "SELECT pool_id, cpu_ceiling_millis, memory_ceiling_bytes, disk_ceiling_bytes,
+                    priority, redeemed_ms
+             FROM worker_enrollments
+             WHERE token_digest = ?1 AND revoked_ms IS NULL
+               AND (redeemed_ms IS NOT NULL OR expires_ms > ?2)",
         )?
         .query_row(params![digest.0, now.0], |r| {
             Ok((
@@ -573,23 +573,17 @@ pub fn refusal_counts(conn: &Connection) -> Result<(i64, i64)> {
 
 type PoolBytes = [u8; 16];
 
-// Negotiation runs on every hello; dropping below the profile protocol clears the placement facts (labels, images, disk) that an old worker cannot report, so stale ones never match.
 pub fn renegotiate(tx: &Transaction<'_>, worker: WorkerId, negotiated: Negotiated) -> Result<()> {
-    let profiled = negotiated.protocol.0 >= sentinel_protocol::negotiate::PROFILE_MIN.0;
     let changed = tx
         .prepare_cached(
-            "UPDATE workers SET protocol = ?2, capabilities = ?3,
-                    labels = CASE WHEN ?5 THEN labels ELSE X'' END,
-                    avail_images = CASE WHEN ?5 THEN avail_images ELSE X'' END,
-                    disk_bytes = CASE WHEN ?5 THEN disk_bytes ELSE 0 END
+            "UPDATE workers SET protocol = ?2, capabilities = ?3
              WHERE id = ?1 AND revoked_ms IS NULL AND arch = ?4",
         )?
         .execute(params![
             worker.as_bytes(),
             i64::from(negotiated.protocol.0),
             negotiated.capabilities.0 as i64,
-            arch_name(negotiated.arch),
-            profiled
+            arch_name(negotiated.arch)
         ])?;
     if changed == 0 {
         let known: bool = tx
@@ -693,8 +687,7 @@ impl RawWorker {
 pub fn authenticate(conn: &Connection, fingerprint: &Digest) -> Result<Worker> {
     conn.prepare_cached(&format!(
         "SELECT {WORKER_COLUMNS}
-         FROM workers w JOIN pools p ON p.id = w.pool_id
-         WHERE w.fingerprint = ?1 AND w.revoked_ms IS NULL AND p.active = 1"
+         FROM workers w WHERE w.fingerprint = ?1 AND w.revoked_ms IS NULL"
     ))?
     .query_row([fingerprint.0], RawWorker::read)
     .optional()?

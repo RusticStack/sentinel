@@ -12,6 +12,7 @@ pub mod policy;
 pub mod reuse;
 pub mod run;
 pub mod schema;
+pub mod starter;
 pub mod workflow;
 pub mod yaml;
 

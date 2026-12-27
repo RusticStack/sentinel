@@ -1,7 +1,8 @@
 use rusqlite::Connection;
 use sentinel_auth::sealed::Key;
 use sentinel_core::{
-    FailureClass, Fence, JobId, RepoId, RunId, TenantId, UnixMillis, UserId, WorkerId,
+    FailureClass, Fence, InstallationId, JobId, RepoId, RunId, TenantId, UnixMillis, UserId,
+    WorkerId,
     auth::{Namespace, Permissions, Principal},
     state::{Actor, Event as JobEvent, JobState},
 };
@@ -69,7 +70,7 @@ fn fixture() -> Fixture {
             suspended: false,
             permissions_valid: true,
             runner: sentinel_core::RunnerPermissions::ALL,
-            migration: sentinel_core::MigrationPermissions::ALL,
+            write: sentinel_core::WritePermissions::ALL,
             expected: 0,
         },
         NOW,
@@ -270,6 +271,7 @@ fn a_check_run_rerequest_requeues_the_terminal_run() {
         .find(|row| row.scope == jobs[0].to_string())
         .unwrap();
     let tx = f.conn.transaction().unwrap();
+    checks::create_started(&tx, publication.id, publication.seq, NOW).unwrap();
     checks::published(
         &tx,
         publication.id,
@@ -289,7 +291,10 @@ fn a_check_run_rerequest_requeues_the_terminal_run() {
             installation: INSTALLATION,
             repository: GITHUB_REPO_ID,
             head: SHA_B.into(),
-            check: Some((4242, publication.external_id.clone())),
+            check: Some((
+                4242,
+                checks::create_identity(&publication.external_id, publication.seq),
+            )),
             suite: 9001,
         },
     );
@@ -546,7 +551,7 @@ fn receipts_are_purged_by_age_but_never_inside_the_replay_window() {
 }
 
 #[test]
-fn a_check_suite_rerequest_resolves_by_suite_including_legacy_rows() {
+fn a_check_suite_rerequest_also_reaches_checks_whose_suite_is_unknown() {
     let mut f = fixture();
     let (run, jobs) = create_run(&mut f, NOW);
     finish(&mut f, &jobs);
@@ -751,10 +756,7 @@ fn installation_events_disable_issuance_and_schedule_a_refresh() {
     );
     assert_eq!(outcome, "installation_disabled");
     assert_eq!(installation_state(&f), (true, false));
-    let work = github_events::due(&f.conn, NOW)
-        .unwrap()
-        .expect("a refresh");
-    assert_eq!(work.kind, 0);
+    assert!(github_events::due(&f.conn, NOW).unwrap().is_some());
     // A lifted suspension is untrusted until the authenticated refresh lands; a webhook alone cannot re-enable issuance.
     let (outcome, _) = accept(
         &mut f,
@@ -796,25 +798,20 @@ fn removed_repositories_revoke_bindings_and_clear_credentials() {
 }
 
 #[test]
-fn a_repository_event_revokes_without_silently_following() {
+fn a_rename_asks_github_and_a_deletion_ends_access_at_once() {
     let mut f = fixture();
-    for (delivery, outcome) in [
-        ("d-renamed", "repository_rebind_required"),
-        ("d-renamed-again", "repository_rebind_required"),
-    ] {
-        let (done, _) = accept(
-            &mut f,
-            delivery,
-            delivery.len() as u8,
-            &Event::Repository {
-                installation: INSTALLATION,
-                repository: GITHUB_REPO_ID,
-            },
-        );
-        assert_eq!(done, outcome);
-    }
-    let (revoked, _, _) = binding_state(&f, f.repo);
-    assert!(revoked);
+    let event = |gone| Event::Repository {
+        installation: INSTALLATION,
+        repository: GITHUB_REPO_ID,
+        gone,
+    };
+    let (outcome, _) = accept(&mut f, "d-renamed", 1, &event(false));
+    assert_eq!(outcome, "refresh_pending");
+    assert!(!binding_state(&f, f.repo).0, "a rename takes nothing away");
+    assert!(github_events::due(&f.conn, NOW).unwrap().is_some());
+    let (outcome, _) = accept(&mut f, "d-deleted", 2, &event(true));
+    assert_eq!(outcome, "refresh_pending");
+    assert!(binding_state(&f, f.repo).0);
 }
 
 #[test]
@@ -824,32 +821,28 @@ fn refresh_rows_fence_stale_settlements_and_finish_gone_targets() {
     github_events::seed(&tx, NOW).unwrap();
     tx.commit().unwrap();
     let first = github_events::due(&f.conn, NOW).unwrap().unwrap();
-    let second = {
-        let tx = f.conn.transaction().unwrap();
-        github_events::settled(&tx, &first, NOW, false).unwrap();
-        tx.commit().unwrap();
-        github_events::due(&f.conn, NOW).unwrap().unwrap()
-    };
-    assert_ne!(first.id, second.id);
+    let id = InstallationId::from_bytes(first.id).unwrap();
     let tx = f.conn.transaction().unwrap();
-    github_events::schedule(&tx, &second.id, second.kind, NOW).unwrap();
+    github_events::schedule(&tx, id, NOW).unwrap();
     tx.commit().unwrap();
     let fresh = github_events::due(&f.conn, NOW).unwrap().unwrap();
-    assert_eq!(fresh.id, second.id);
-    assert_eq!(fresh.seq, second.seq + 1);
+    assert_eq!((fresh.id, fresh.seq), (first.id, first.seq + 1));
     let tx = f.conn.transaction().unwrap();
-    github_events::settled(&tx, &second, NOW, false).unwrap();
+    github_events::settled(&tx, &first, NOW, false).unwrap();
+    github_events::finished(&tx, &first).unwrap();
     tx.commit().unwrap();
     let still = github_events::due(&f.conn, NOW).unwrap().unwrap();
-    assert_eq!(still.seq, fresh.seq);
+    assert_eq!(still.seq, fresh.seq, "an older pass settles nothing");
     let tx = f.conn.transaction().unwrap();
-    github_events::finished(&tx, &second).unwrap();
+    github_events::settled(&tx, &fresh, NOW, false).unwrap();
     tx.commit().unwrap();
-    assert!(github_events::due(&f.conn, NOW).unwrap().is_some());
+    assert!(github_events::due(&f.conn, NOW).unwrap().is_none());
+    let later = UnixMillis(NOW.0 + 300_000);
+    assert!(github_events::due(&f.conn, later).unwrap().is_some());
     let tx = f.conn.transaction().unwrap();
     github_events::finished(&tx, &fresh).unwrap();
     tx.commit().unwrap();
-    assert!(github_events::due(&f.conn, NOW).unwrap().is_none());
+    assert!(github_events::due(&f.conn, later).unwrap().is_none());
 }
 
 #[test]
@@ -858,174 +851,14 @@ fn a_confirmed_gone_installation_revokes_everything() {
     let tx = f.conn.transaction().unwrap();
     github_events::seed(&tx, NOW).unwrap();
     tx.commit().unwrap();
-    let work = f
-        .conn
-        .query_row(
-            "SELECT id,kind,seq,attempts FROM github_refresh WHERE kind=0",
-            [],
-            |r| {
-                Ok(github_events::Refresh {
-                    id: r.get(0)?,
-                    kind: r.get(1)?,
-                    seq: r.get(2)?,
-                    attempts: r.get(3)?,
-                })
-            },
-        )
-        .unwrap();
+    let work = github_events::due(&f.conn, NOW).unwrap().unwrap();
     let tx = f.conn.transaction().unwrap();
-    github_events::installation_gone(&tx, &work, &work.id).unwrap();
+    github_events::installation_gone(&tx, &work, NOW).unwrap();
     tx.commit().unwrap();
     assert_eq!(installation_state(&f), (true, false));
     let (revoked, credential, _) = binding_state(&f, f.repo);
     assert!(revoked && credential.is_empty());
-    let remaining = github_events::due(&f.conn, NOW).unwrap().unwrap();
-    assert_eq!(remaining.kind, 1);
-    assert!(
-        github_events::repo_target(&f.conn, &remaining.id)
-            .unwrap()
-            .is_none()
-    );
-    let tx = f.conn.transaction().unwrap();
-    github_events::finished(&tx, &remaining).unwrap();
-    tx.commit().unwrap();
     assert!(github_events::due(&f.conn, NOW).unwrap().is_none());
-}
-
-#[test]
-fn a_repository_refresh_verifies_or_revokes_under_the_sequence_fence() {
-    let mut f = fixture();
-    let tx = f.conn.transaction().unwrap();
-    github_events::seed(&tx, NOW).unwrap();
-    tx.commit().unwrap();
-    let work = {
-        let mut found = None;
-        for _ in 0..4 {
-            let due = github_events::due(&f.conn, NOW).unwrap().unwrap();
-            if due.kind == 1 {
-                found = Some(due);
-                break;
-            }
-            let tx = f.conn.transaction().unwrap();
-            github_events::settled(&tx, &due, UnixMillis(NOW.0 + 999_999_999), false).unwrap();
-            tx.commit().unwrap();
-        }
-        found.unwrap()
-    };
-    let target = github_events::repo_target(&f.conn, &work.id)
-        .unwrap()
-        .expect("a bound repository");
-    assert_eq!(target.forge_repo, GITHUB_REPO_ID);
-    assert_eq!(target.remote, REMOTE);
-    assert_eq!(target.installation_external, INSTALLATION);
-    let tx = f.conn.transaction().unwrap();
-    github_events::apply_repository(&tx, &work, target.repo, target.version, false, NOW).unwrap();
-    tx.commit().unwrap();
-    assert!(!binding_state(&f, f.repo).0);
-    let parked = f
-        .conn
-        .query_row(
-            "SELECT next_ms FROM github_refresh WHERE id=?1",
-            [work.id],
-            |r| r.get::<_, i64>(0),
-        )
-        .unwrap();
-    assert!(
-        parked > NOW.0 + 100_000,
-        "the periodic pass is minutes away"
-    );
-    let tx = f.conn.transaction().unwrap();
-    github_events::apply_repository(&tx, &work, target.repo, target.version, true, NOW).unwrap();
-    tx.commit().unwrap();
-    assert!(binding_state(&f, f.repo).0);
-}
-
-#[test]
-fn a_revocation_never_lands_on_a_binding_that_changed_since_it_was_read() {
-    let mut f = fixture();
-    let tx = f.conn.transaction().unwrap();
-    github_events::seed(&tx, NOW).unwrap();
-    tx.commit().unwrap();
-    let work = f
-        .conn
-        .query_row(
-            "SELECT id,kind,seq,attempts FROM github_refresh WHERE kind=1",
-            [],
-            |r| {
-                Ok(github_events::Refresh {
-                    id: r.get(0)?,
-                    kind: r.get(1)?,
-                    seq: r.get(2)?,
-                    attempts: r.get(3)?,
-                })
-            },
-        )
-        .unwrap();
-    let target = github_events::repo_target(&f.conn, &work.id)
-        .unwrap()
-        .expect("a bound repository");
-    f.conn
-        .execute(
-            "UPDATE source_bindings SET version = version + 1 WHERE repo_id = ?1",
-            [f.repo.as_bytes()],
-        )
-        .unwrap();
-    let tx = f.conn.transaction().unwrap();
-    github_events::apply_repository(&tx, &work, target.repo, target.version, true, NOW).unwrap();
-    tx.commit().unwrap();
-    assert!(
-        !binding_state(&f, f.repo).0,
-        "the verdict was about the old binding, not the new one"
-    );
-
-    let bound = github_events::bound_repositories(&f.conn, &target.installation).unwrap();
-    assert_eq!(bound.len(), 1);
-    let (repo, _, _, version) = bound[0].clone();
-    f.conn
-        .execute(
-            "UPDATE source_bindings SET version = version + 1 WHERE repo_id = ?1",
-            [f.repo.as_bytes()],
-        )
-        .unwrap();
-    let install = f
-        .conn
-        .query_row(
-            "SELECT id,kind,seq,attempts FROM github_refresh WHERE kind=0",
-            [],
-            |r| {
-                Ok(github_events::Refresh {
-                    id: r.get(0)?,
-                    kind: r.get(1)?,
-                    seq: r.get(2)?,
-                    attempts: r.get(3)?,
-                })
-            },
-        )
-        .unwrap();
-    let tx = f.conn.transaction().unwrap();
-    github_events::apply_installation(
-        &tx,
-        &install,
-        Snapshot {
-            external_id: INSTALLATION,
-            account_id: ACCOUNT,
-            login: "account",
-            personal: false,
-            suspended: false,
-            permissions_valid: true,
-            runner: sentinel_core::RunnerPermissions::ALL,
-            migration: sentinel_core::MigrationPermissions::ALL,
-            expected: 0,
-        },
-        &[(repo, version)],
-        NOW,
-    )
-    .unwrap();
-    tx.commit().unwrap();
-    assert!(
-        !binding_state(&f, f.repo).0,
-        "a stale version revokes nothing"
-    );
 }
 
 #[test]
@@ -1059,21 +892,6 @@ fn a_row_that_keeps_failing_is_pushed_out_and_then_quarantined() {
         work.attempts,
         last - NOW.0
     );
-}
-
-#[test]
-fn an_unreadable_binding_is_reported_as_corrupt_not_as_absent() {
-    let f = fixture();
-    f.conn
-        .execute(
-            "UPDATE source_bindings SET binding = x'00ff' WHERE repo_id = ?1",
-            [f.repo.as_bytes()],
-        )
-        .unwrap();
-    assert!(matches!(
-        github_events::repo_target(&f.conn, f.repo.as_bytes()),
-        Err(Error::Corrupt(_))
-    ));
 }
 
 #[test]

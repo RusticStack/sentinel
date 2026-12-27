@@ -1,4 +1,4 @@
-//! The worker ↔ guest agent protocol for microVM jobs (plan 16.8, TODO M04).
+//! The worker ↔ guest agent protocol for microVM jobs.
 //!
 //! The agent serves several connections at once: the attempt's, and a canceler's that only signals. Every
 //! frame is a little-endian `u32` body length followed by a postcard body;
@@ -9,7 +9,7 @@
 use serde::{Deserialize, Serialize};
 
 /// Bumped on any change to these types; the agent states its own in [`Reply::Ready`].
-pub const VERSION: u16 = 3;
+pub const VERSION: u16 = 1;
 
 /// Guest paths, relative to the job root, where a step's secret files and environment file are delivered. The
 /// agent mounts a tmpfs on each at boot, so secret bytes never reach the guest's disk, and
@@ -61,7 +61,7 @@ pub enum Request {
     OomKills,
     /// Syncs file systems and powers the guest off; the stream ends.
     Shutdown,
-    /// First request to a guest restored from a snapshot (M06): the restored guest knows neither the time that
+    /// First request to a guest restored from a snapshot: the restored guest knows neither the time that
     /// passed nor that it is not the only copy of the snapshot. The agent credits `entropy` to the kernel's
     /// random pool (bytes the worker drew fresh for this attempt, so no two restores share a random stream),
     /// sets the wall clock to `realtime_ns` nanoseconds since the Unix epoch and answers `Done`.

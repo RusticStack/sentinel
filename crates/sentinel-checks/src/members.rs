@@ -80,18 +80,16 @@ impl Members {
         let handle = Arc::clone(&store);
         let thread = {
             let (stop, settled) = (Arc::clone(&stop), Arc::clone(&settled));
-            thread::Builder::new()
-                .name("sentinel-github-members".into())
-                .spawn(move || {
-                    let mut worker = Worker {
-                        store,
-                        app,
-                        sessions: HashMap::new(),
-                        paused: HashMap::new(),
-                    };
-                    run(&mut worker, &config, &stop, &settled, &notice)
-                })
-                .expect("spawn github members lane")
+            sentinel_core::vital::spawn("sentinel-github-members", move || {
+                let mut worker = Worker {
+                    store,
+                    app,
+                    sessions: HashMap::new(),
+                    paused: HashMap::new(),
+                };
+                run(&mut worker, &config, &stop, &settled, &notice)
+            })
+            .expect("spawn github members lane")
         };
         Members {
             store: handle,
@@ -99,13 +97,6 @@ impl Members {
             settled,
             thread: Some(thread),
         }
-    }
-
-    /// Whether the lane's thread still runs. It ends before a shutdown only by a panic.
-    pub fn running(&self) -> bool {
-        self.thread
-            .as_ref()
-            .is_some_and(|thread| !thread.is_finished())
     }
 }
 

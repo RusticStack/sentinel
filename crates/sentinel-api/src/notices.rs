@@ -28,9 +28,9 @@ pub(crate) fn start(
     key: Option<Arc<Key>>,
     every: Duration,
 ) -> std::io::Result<()> {
-    std::thread::Builder::new()
-        .name("sentinel-api-storage-notices".into())
-        .spawn(move || run(&store, &objects, key, every))?;
+    sentinel_core::vital::spawn("sentinel-api-storage-notices", move || {
+        run(&store, &objects, key, every)
+    })?;
     Ok(())
 }
 

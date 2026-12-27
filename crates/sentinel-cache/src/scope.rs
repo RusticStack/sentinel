@@ -154,6 +154,7 @@ pub fn entry_name(key: &str) -> String {
     name
 }
 
+/// Collection takes this name's order for the order of creation, so the time has to stay first and keep its width.
 pub fn gen_name(unix_ms: i64, rand: u32) -> String {
     format!("gen-{unix_ms}-{rand:08x}")
 }

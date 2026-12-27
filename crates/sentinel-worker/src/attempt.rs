@@ -1,3 +1,7 @@
+//! One attempt, from its workspace to its verdict. What follows the steps has an order: artifacts are captured while
+//! the workspace is there, the sandbox ends before its caches are sealed, and the terminal report comes after both,
+//! so the controller knows every artifact's fate when the attempt ends.
+
 use std::{
     fs::{self, OpenOptions},
     io::Write,
@@ -100,7 +104,7 @@ pub fn secret_root(root: &Path) -> PathBuf {
 pub fn store_for(
     root: &Path,
     bundle: &sentinel_protocol::secrets::DeliveryBundle,
-    tenant: Option<sentinel_core::TenantId>,
+    tenant: sentinel_core::TenantId,
 ) -> Result<podman::Store> {
     let private = bundle.targets.iter().any(|target| {
         matches!(
@@ -111,8 +115,6 @@ pub fn store_for(
     if !private {
         return Ok(podman::Store::Shared);
     }
-    let tenant =
-        tenant.ok_or_else(|| Error::Preparation("registry auth without a tenant".into()))?;
     podman::Store::private(root, *tenant.as_bytes())
 }
 
@@ -275,6 +277,8 @@ fn create_secret_file(path: &Path) -> Result<std::fs::File> {
     create_file_mode(path, 0o600)
 }
 
+/// Readable by everyone, because a step may run as the image's own user. The attempt's directory above it is the
+/// worker's alone, so no other account of the host gets this far.
 fn create_mounted_file(path: &Path) -> Result<std::fs::File> {
     create_file_mode(path, 0o644)
 }
@@ -784,7 +788,7 @@ fn prepare(
         .ok_or_else(|| Error::Preparation("job index outside the spec".into()))?;
     let image = sentinel_pipeline::run::ImageRef::parse(&compiled.spec.image)
         .map_err(|_| Error::Preparation("image reference".into()))?;
-    let image = format!("{}@{}", image.name, job.digest);
+    let image = format!("{}@{}", image.repository(), job.digest);
     let declared = compiled.spec.cache.clone();
     // The job's additional checkouts: what the pipeline declares, matched to the accesses the controller
     // delivered by the index it sent.
@@ -922,14 +926,9 @@ fn prepare(
             join_checkout(&mut co, summary)?;
         }
         let started = Instant::now();
-        let tenant = job
-            .context
-            .tenant
-            .map(|tenant| *tenant.as_bytes())
-            .unwrap_or(*job.attempt.as_bytes());
         let pulled = job.images.pull_for_tenant(
             &image,
-            tenant,
+            *job.context.tenant.as_bytes(),
             credential,
             &authfile,
             &job.store,
@@ -1156,10 +1155,7 @@ fn restore_caches(
         checkout_began,
         compiled: &[],
     };
-    let tenant = job
-        .context
-        .tenant
-        .unwrap_or(sentinel_cache::attach::UNKNOWN_TENANT);
+    let tenant = job.context.tenant;
     let platform = sentinel_cache::Platform {
         os: sentinel_cache::Os::Linux,
         arch: if cfg!(target_arch = "aarch64") {
@@ -1324,7 +1320,7 @@ fn execute(
     let mut oom_seen = container.oom_kills().unwrap_or(0);
     let mut failure: Option<(FailureClass, String)> = None;
     // A container's workspace has no kernel quota: the guard measures it and stops the container once it passes
-    // the declared disk (docs/executor.md#disk). A microVM's scratch disk is the bound there.
+    // the declared disk. A microVM's scratch disk is the bound there.
     let guard = container.guard_storage_with(
         workspace,
         compiled.resources.disk_bytes,
@@ -2168,7 +2164,7 @@ fn offer_caches(
 #[cfg(all(test, target_os = "linux"))]
 #[path = "attempt/output_provisioning.rs"]
 mod output_provisioning;
-/// S07's end-to-end gate: one canary through bind, deliver, stage, run, log, diagnostic and teardown.
+/// One canary through bind, deliver, stage, run, log, diagnostic and teardown.
 #[cfg(all(test, target_os = "linux"))]
 #[path = "attempt/secret_provisioning.rs"]
 mod secret_provisioning;
@@ -2256,7 +2252,7 @@ mod tests {
         let root = temp.path().join("worker");
         fs::create_dir_all(&root).unwrap();
         let directory = SecretDirectory::create(&root, AttemptId::new()).unwrap();
-        let tricky = "it's $HOME `id` \"q\" \\n x  é";
+        let tricky = "it's $HOME `id` \"q\" \\n x  é\nexport INJECTED='1'\r\n\n";
         let big = "b".repeat(sentinel_protocol::secrets::MAX_SECRET_BYTES);
         let bundle = DeliveryBundle {
             values: vec![
@@ -2284,7 +2280,7 @@ mod tests {
             vec![
                 "/bin/sh".into(),
                 "-c".into(),
-                "printf '%s' \"$TRICKY\" > \"$0\"; printf '%s' \"${#BIG}\" > \"$0.len\"".into(),
+                "printf '%s' \"$TRICKY\" > \"$0\"; printf '%s' \"${#BIG}${INJECTED-}\" > \"$0.len\"".into(),
                 temp.path().join("seen").display().to_string(),
             ],
             Some(3),
@@ -2412,7 +2408,7 @@ mod tests {
                 },
                 cancelled: false,
                 needs: Vec::new(),
-                tenant: None,
+                tenant: sentinel_core::TenantId::new(),
                 trust: Trust::Protected,
                 outputs: Vec::new(),
                 reuse_fresh: false,
@@ -2620,7 +2616,7 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push((upload.key.clone(), bytes.len() as u64));
-            Ok(upload.digest)
+            Ok(*blake3::hash(&bytes).as_bytes())
         }
     }
 
@@ -3005,7 +3001,7 @@ mod tests {
         };
         let image = format!("example.test/i@{}", job.digest);
         let scope = Scope::new(
-            sentinel_cache::attach::UNKNOWN_TENANT,
+            job.context.tenant,
             job.context.repo,
             decl.class,
             job.context.trust,
@@ -3084,7 +3080,7 @@ mod tests {
             },
         };
         let scope = Scope::new(
-            sentinel_cache::attach::UNKNOWN_TENANT,
+            sentinel_core::TenantId::new(),
             RepoId::new(),
             sentinel_protocol::cache::Class::Compiler,
             Trust::Protected,

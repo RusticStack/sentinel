@@ -47,6 +47,7 @@ pub enum Refusal {
     Fault,
 }
 
+/// Only a credential that was looked at is `Unauthenticated`: a client gives up its refresh token on a 401.
 fn refused(e: StoreError) -> Refusal {
     match e {
         StoreError::NotFound => Refusal::Unauthenticated,

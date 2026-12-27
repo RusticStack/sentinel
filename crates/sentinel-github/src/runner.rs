@@ -1,6 +1,20 @@
 //! Runner mode's GitHub calls: who may see a repository, the registration of one ephemeral runner, what became of
-//! it, its removal, and the jobs of a repository. What GitHub documents about each, and what it leaves open, is in
-//! [runner mode](../../../docs/runner-mode.md#what-github-says-and-what-it-does-not).
+//! it, its removal, and the jobs of a repository.
+//!
+//! What GitHub documents, and what the code takes from it:
+//! - [`workflow_job`](https://docs.github.com/en/webhooks/webhook-events-and-payloads#workflow_job) names no pull request
+//!   and no head repository, so a delivery is demand and never says whose code a job runs.
+//! - [Runners](https://docs.github.com/en/rest/actions/self-hosted-runners): a registration may answer `409`, the listing
+//!   filters by name, a runner has `busy`, and a removal may answer `422`. An unclear registration is therefore looked up
+//!   by name, `busy` is read before an idle runner is removed, and a refused removal means it has a job.
+//! - An ephemeral runner not heard from for a day is
+//!   [removed](https://docs.github.com/en/actions/how-tos/manage-runners/self-hosted-runners/remove-runners) by GitHub, which
+//!   ends a registration that a crash hid from Sentinel.
+//! - A job waits [at most 24 hours](https://docs.github.com/en/actions/reference/limits) for a runner, so older demand is
+//!   dropped.
+//!
+//! Not documented: what removing a busy runner does, and which labels a just-in-time runner carries besides the one asked
+//! for.
 //!
 //! The encoded configuration is a credential for one runner and one job: nothing here writes it, logs it or puts it
 //! in an error.

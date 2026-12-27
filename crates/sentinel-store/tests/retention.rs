@@ -153,8 +153,8 @@ impl Fixture {
                         fingerprint: Secret::generate().digest(),
                         name: "w",
                         negotiated: Negotiated {
-                            protocol: ProtocolVersion(4),
-                            capabilities: Capabilities::REQUIRED,
+                            protocol: ProtocolVersion(1),
+                            capabilities: Capabilities::REQUIRED.union(Capabilities::OS_LINUX),
                             arch: Arch::X86_64,
                         },
                     },
@@ -166,7 +166,7 @@ impl Fixture {
                     Capacity {
                         cpu_millis: 4_000,
                         memory_bytes: 8 << 30,
-                        disk_bytes: 0,
+                        disk_bytes: 64 << 30,
                     },
                 )?;
                 let offer = dispatch::place(tx, worker, pool, dispatch::DEFAULT_LEASE_MS, NOW)?
@@ -525,8 +525,7 @@ fn a_tenant_at_its_limit_stays_there_when_the_default_takes_effect() {
 
 #[test]
 fn the_default_limit_is_sized_from_the_data_file_system() {
-    // The reference host's measured data file system (docs/retention.md): a twentieth for a tenant and a
-    // hundredth for a personal namespace, both of which land on their ceilings there.
+    // A file system of 1 TB: a twentieth for a tenant and a hundredth for a personal namespace land on their ceilings.
     assert_eq!(
         retention::sized_quota(1_080_795_422_720),
         (50 << 30, 10 << 30)

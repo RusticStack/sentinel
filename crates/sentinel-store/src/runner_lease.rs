@@ -54,7 +54,7 @@ pub struct Placed {
 const DEMAND_SQL: &str = "SELECT q.tenant_id, q.repo_id, q.class
      FROM runner_jobs q
      JOIN tenants t ON t.id = q.tenant_id AND t.active = 1 AND t.runner_mode = 1
-     JOIN pools p ON p.id = ?1 AND p.active = 1
+     JOIN pools p ON p.id = ?1
        AND (p.owner_tenant_id = q.tenant_id
             OR EXISTS(SELECT 1 FROM pool_grants g
                       WHERE g.pool_id = p.id AND g.tenant_id = q.tenant_id))
@@ -133,9 +133,9 @@ pub fn place(
         return Ok(None);
     };
     tx.prepare_cached(
-        "INSERT INTO runner_leases(id, tenant_id, repo_id, class, pool_id, worker_id, fence,
-            state_code, cpu_millis, memory_bytes, runner_name, offered_ms, lease_until_ms)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, 0, ?7, ?8, ?9, ?10, ?11)",
+        "INSERT INTO runner_leases(id, tenant_id, repo_id, class, pool_id, worker_id,
+            state_code, cpu_millis, memory_bytes, runner_name, offered_ms, ends_ms)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7, ?8, ?9, ?10, ?11)",
     )?
     .execute(params![
         placed.id.as_bytes(),
@@ -282,7 +282,7 @@ pub fn sweep_due(conn: &Connection, now: UnixMillis) -> Result<bool> {
         .prepare_cached(
             "SELECT EXISTS(SELECT 1 FROM runner_leases WHERE released_ms IS NULL
                            AND ((state_code = 0 AND offered_ms <= ?1)
-                                OR (reason IS NULL AND lease_until_ms <= ?2)))",
+                                OR (reason IS NULL AND ends_ms <= ?2)))",
         )?
         .query_row(params![now.0 - dispatch::OFFER_ACK_MS, now.0], |r| r.get(0))?)
 }
@@ -296,7 +296,7 @@ pub fn sweep(tx: &Transaction<'_>, now: UnixMillis) -> Result<usize> {
     )?;
     let expired = tx.execute(
         "UPDATE runner_leases SET reason = ?2
-         WHERE released_ms IS NULL AND reason IS NULL AND lease_until_ms <= ?1",
+         WHERE released_ms IS NULL AND reason IS NULL AND ends_ms <= ?1",
         params![now.0, LIFETIME],
     )?;
     Ok(lapsed + expired)
@@ -334,7 +334,7 @@ pub struct Registering {
 
 pub fn registering(conn: &Connection, limit: u32) -> Result<Vec<Registering>> {
     let mut stmt = conn.prepare_cached(
-        "SELECT id, tenant_id, repo_id, worker_id, class, offered_ms, jit_ms IS NOT NULL
+        "SELECT id, tenant_id, repo_id, worker_id, class, offered_ms, asked_ms IS NOT NULL
          FROM runner_leases
          WHERE released_ms IS NULL AND state_code = 1 AND reason IS NULL AND runner_id IS NULL
          ORDER BY offered_ms LIMIT ?1",
@@ -361,8 +361,8 @@ pub fn registering(conn: &Connection, limit: u32) -> Result<Vec<Registering>> {
 pub fn asking(tx: &Transaction<'_>, lease: RunnerLeaseId, now: UnixMillis) -> Result<bool> {
     Ok(tx
         .prepare_cached(
-            "UPDATE runner_leases SET jit_ms = MAX(offered_ms, ?2), taken_ms = ?2
-             WHERE id = ?1 AND released_ms IS NULL AND reason IS NULL AND jit_ms IS NULL",
+            "UPDATE runner_leases SET asked_ms = MAX(offered_ms, ?2)
+             WHERE id = ?1 AND released_ms IS NULL AND reason IS NULL AND asked_ms IS NULL",
         )?
         .execute(params![lease.as_bytes(), now.0])?
         == 1)
@@ -423,8 +423,8 @@ pub fn idle(
         conn,
         "SELECT id, tenant_id, repo_id, runner_id FROM runner_leases
          WHERE released_ms IS NULL AND job_id IS NULL AND reason IS NULL
-           AND runner_id IS NOT NULL AND jit_ms <= ?1
-         ORDER BY jit_ms LIMIT ?2",
+           AND runner_id IS NOT NULL AND asked_ms <= ?1
+         ORDER BY asked_ms LIMIT ?2",
         params![now.0 - idle_ms, limit],
     )
 }

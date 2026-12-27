@@ -12,8 +12,8 @@ pub struct Cli {
 
 #[derive(Subcommand)]
 pub enum Command {
-    /// Start the Linux controller: metadata store, worker link and dispatcher
-    Server(ServiceArgs),
+    /// Run the Linux controller, or install, upgrade, roll back or remove it on this machine
+    Server(ServerRoleArgs),
     /// Start the separate Linux worker (connects to its controller and executes assigned jobs), or enroll,
     /// uninstall or roll back the worker this host runs
     Worker(WorkerRoleArgs),
@@ -31,7 +31,7 @@ pub enum Command {
     Context(sentinel::auth_cmd::ContextArgs),
     /// Check configuration, credentials and connectivity, with a fix for each failure
     Doctor(sentinel::doctor::DoctorArgs),
-    /// Create service accounts, allow them repositories, and issue or revoke their grants
+    /// List and revoke the grants of a service account
     ServiceAccount(sentinel::service_accounts::ServiceAccountArgs),
     /// Dispatch, list, inspect, cancel and wait for runs
     Run(sentinel::commands::RunArgs),
@@ -160,53 +160,50 @@ pub enum ApiCommand {
     },
 }
 
-/// Authorized by access to the controller's data directory, not by a session.
-/// Passwords are read from standard input; no subcommand accepts one in argv.
+/// Authorized by the account that runs it: root or the service account. A running controller carries the command out;
+/// without one the command opens the data directory itself. Passwords are read from standard input, never from an argument.
 #[derive(Args)]
 pub struct AdminArgs {
+    /// The controller's data directory
+    #[arg(
+        long,
+        global = true,
+        value_name = "PATH",
+        default_value = "/var/lib/sentinel"
+    )]
+    pub data_dir: PathBuf,
+
     #[command(subcommand)]
     pub command: AdminCommand,
-}
-
-#[derive(Args)]
-pub struct DataDir {
-    /// Absolute controller data directory holding the metadata database
-    #[arg(long, value_name = "PATH")]
-    pub data_dir: PathBuf,
 }
 
 #[derive(Subcommand)]
 pub enum AdminCommand {
     /// Bind source repositories, rotate deploy credentials and manage App installations
     Source(SourceArgs),
-    /// Inspect and purge durable event intake records
+    /// Show the events that arrived for a repository and what became of them
     Intake(IntakeArgs),
     /// Configure, list and stop a repository's durable UTC schedule
     Schedule(ScheduleArgs),
-    /// Show or change a tenant's GitHub Actions runner-mode switch
-    RunnerMode(RunnerModeArgs),
-    /// Reconcile or verify committed objects and manifests against the filesystem
+    /// Check the stored objects against their digests
     Objects(ObjectsArgs),
-    /// Take, list, verify and prune backups of a stopped controller
+    /// Take, list and verify backups
     Backup(BackupArgs),
-    /// Check a stopped controller's data directory against this build before
-    /// upgrading: schema, pending migrations, integrity, room, key and
-    /// worker protocol skew; nothing is changed, exit 2 when something blocks
+    /// Check the data directory against this build before an upgrade: schema,
+    /// pending migrations, integrity, room, key and worker protocol skew;
+    /// nothing is changed, exit 2 when something blocks
     Upgrade {
         #[command(subcommand)]
         command: UpgradeCommand,
     },
-    /// Print the sanitized diagnostic bundle of a stopped controller's data
-    /// directory: counts, workers, schema, disk; no names, addresses,
-    /// credentials or log text
+    /// Print the sanitized diagnostic bundle of the data directory: counts,
+    /// workers, schema, disk; no names, addresses, credentials or log text
     Diagnostics {
-        #[command(flatten)]
-        data: DataDir,
         /// Also run SQLite's quick check (reads the whole database)
         #[arg(long)]
         integrity: bool,
     },
-    /// Rebuild a data directory from a backup (the controller must not run)
+    /// Rebuild the empty data directory from a backup (the controller must not run)
     Restore {
         /// Directory holding the backups
         #[arg(long, value_name = "DIR")]
@@ -217,14 +214,9 @@ pub enum AdminCommand {
         /// The master key file whose key ids the backup's sealed values need
         #[arg(long, value_name = "FILE")]
         key: Option<PathBuf>,
-        /// The empty data directory to rebuild
-        #[arg(long, value_name = "PATH")]
-        data_dir: PathBuf,
     },
     /// Admit the first super admin; refused once any active super admin exists
     Bootstrap {
-        #[command(flatten)]
-        data: DataDir,
         /// Canonical login name: lower-case letters, digits, '.', '-' or '_'
         #[arg(long)]
         username: String,
@@ -234,73 +226,44 @@ pub enum AdminCommand {
     },
     /// Reset a local password, clear its lockout and revoke its sessions
     Recover {
-        #[command(flatten)]
-        data: DataDir,
         #[arg(long)]
         username: String,
     },
     /// Report bootstrap availability, super admins, live sessions and audit
-    Status {
-        #[command(flatten)]
-        data: DataDir,
-    },
+    Status,
     /// Provision, list and revoke scoped, expiring API credentials
     Token(TokenArgs),
     /// Inspect and remove linked external sign-in identities
     Identity(IdentityArgs),
     /// Show or change the deployment admission policy
     Policy(PolicyArgs),
+    /// Show or change what an administrator decides about the deployment
+    Settings(SettingsArgs),
     /// List, disable and re-enable registered (DCR/CIMD) OAuth clients
     OauthClient(OauthClientArgs),
     /// Create, list and revoke one-time invitations
     Invite(InviteArgs),
-    /// Review pending applications; approve or reject accounts; email links
+    /// Suspend, promote and verify accounts
     Account(AccountArgs),
-    /// Show the email outbox's state
-    Mail(MailArgs),
-    /// Create or rotate the sealing key for second factors and source credentials
+    /// Rotate the key that seals secrets and source credentials (the controller must not run)
     Key(KeyArgs),
-    /// Inspect or remove an account's second factor
+    /// Remove an account's second factor
     Mfa(MfaArgs),
     /// List and revoke an account's sessions
     Session(SessionArgs),
-    /// Suspend or reactivate a tenant namespace
+    /// Create an organization
     Tenant(TenantArgs),
-    /// Register worker pools and grant shared ones to tenants
+    /// Create a worker pool
     Pool(PoolArgs),
-    /// Enroll, list, drain and revoke workers
+    /// Enroll a machine, or cut one off at once
     Worker(WorkerArgs),
-    /// Record cancellation for a job or a whole run; running attempts are told on their next heartbeat
-    Cancel {
-        #[command(flatten)]
-        data: DataDir,
-        /// The `job_` identifier
-        #[arg(long, conflicts_with = "run")]
-        job: Option<String>,
-        /// The `run_` identifier
-        #[arg(long)]
-        run: Option<String>,
-    },
-    /// Print an attempt's log as stored on the controller; --follow waits for more
-    Logs {
-        #[command(flatten)]
-        data: DataDir,
-        /// The `att_` identifier of the attempt
-        #[arg(long)]
-        attempt: String,
-        /// Keep printing until the log is complete
-        #[arg(long)]
-        follow: bool,
-    },
 }
 
 #[derive(Args)]
 pub struct SourceArgs {
-    #[command(flatten)]
-    pub data: DataDir,
-    /// Acting administrator's immutable usr_ ID; live authority is checked
+    /// The administrator to record as the actor, by `usr_` identifier
     #[arg(long)]
-    pub actor: String,
+    pub actor: Option<String>,
     #[command(subcommand)]
     pub command: SourceCommand,
 }
@@ -389,11 +352,9 @@ pub enum SourceCommand {
 
 #[derive(Args)]
 pub struct ScheduleArgs {
-    #[command(flatten)]
-    pub data: DataDir,
-    /// Acting administrator's immutable usr_ ID; live authority is checked
+    /// The administrator to record as the actor, by `usr_` identifier
     #[arg(long)]
-    pub actor: String,
+    pub actor: Option<String>,
     #[command(subcommand)]
     pub command: ScheduleCommand,
 }
@@ -430,44 +391,8 @@ pub enum ScheduleCommand {
 
 #[derive(Args)]
 pub struct IntakeArgs {
-    #[command(flatten)]
-    pub data: DataDir,
     #[command(subcommand)]
     pub command: IntakeCommand,
-}
-
-#[derive(Args)]
-pub struct RunnerModeArgs {
-    #[command(subcommand)]
-    pub command: RunnerModeCommand,
-}
-
-#[derive(Subcommand)]
-pub enum RunnerModeCommand {
-    /// Print the switch, the classes this deployment serves and what the App still lacks
-    Show {
-        #[command(flatten)]
-        data: DataDir,
-        /// The tenant's slug or `tnt_` identifier
-        #[arg(long)]
-        tenant: String,
-    },
-    /// Turn runner mode on or off; enabling asks GitHub which repositories are private
-    Set {
-        #[command(flatten)]
-        data: DataDir,
-        /// The tenant's slug or `tnt_` identifier
-        #[arg(long)]
-        tenant: String,
-        /// true or false
-        #[arg(
-            long,
-            action = clap::ArgAction::Set,
-            value_name = "true|false",
-            value_parser = clap::value_parser!(bool)
-        )]
-        enabled: bool,
-    },
 }
 
 #[derive(Subcommand)]
@@ -483,20 +408,10 @@ pub enum IntakeCommand {
         #[arg(long, default_value = "50", value_parser = clap::value_parser!(u16).range(1..=100))]
         limit: u16,
     },
-    /// Delete settled deliveries older than a retention duration
-    Purge {
-        /// Retention such as 7d or 24h; settled records older than this go
-        #[arg(long, value_name = "DURATION", default_value = "7d")]
-        older_than: String,
-        #[arg(long, default_value = "1000")]
-        limit: u32,
-    },
 }
 
 #[derive(Args)]
 pub struct ObjectsArgs {
-    #[command(flatten)]
-    pub data: DataDir,
     #[command(subcommand)]
     pub command: ObjectsCommand,
 }
@@ -504,10 +419,7 @@ pub struct ObjectsArgs {
 #[derive(Subcommand)]
 pub enum UpgradeCommand {
     /// Report what starting this build on the data directory would do
-    Check {
-        #[command(flatten)]
-        data: DataDir,
-    },
+    Check,
 }
 
 #[derive(Args)]
@@ -518,11 +430,8 @@ pub struct BackupArgs {
 
 #[derive(Subcommand)]
 pub enum BackupCommand {
-    /// Back up a stopped controller's data directory now (a running one
-    /// backs itself up on its `[backup]` schedule or `POST /admin/backups`)
+    /// Back up now; a running controller also does it on its own schedule
     Create {
-        #[command(flatten)]
-        data: DataDir,
         /// Directory to hold the backups (outside the data directory)
         #[arg(long, value_name = "DIR")]
         to: PathBuf,
@@ -541,39 +450,12 @@ pub enum BackupCommand {
         #[arg(long, value_name = "ID")]
         id: Option<String>,
     },
-    /// How much a loss now would cost: the newest backup's age and the longest
-    /// window between kept backups; exit 2 when the age passes `--limit-secs`
-    Rpo {
-        #[arg(long, value_name = "DIR")]
-        dir: PathBuf,
-        /// The recovery-point objective in seconds
-        #[arg(long, value_name = "SECS", default_value_t = 3_600)]
-        limit_secs: u64,
-    },
-    /// Keep the newest backups and remove the rest and what only they named
-    Prune {
-        #[arg(long, value_name = "DIR")]
-        dir: PathBuf,
-        #[arg(long)]
-        keep: usize,
-    },
 }
 
 #[derive(Subcommand)]
 pub enum ObjectsCommand {
-    /// Sweep incomplete staged writes and report orphans, corrupt and missing objects
-    Recover,
     /// Rehash every committed object and report content that no longer matches
     Verify,
-    /// Retire expired resumable uploads and drop their staged bytes
-    Sweep,
-    /// Run one storage maintenance pass: expire uploads and leases, retire
-    /// artifacts past retention, index manifest references, reclaim
-    /// unreferenced objects and sweep orphan files
-    Reclaim,
-    /// Report free space, the metadata database's size, the watermarks this
-    /// filesystem sizes and per-tenant usage against quota
-    Status,
 }
 
 #[derive(Args)]
@@ -586,8 +468,6 @@ pub struct WorkerArgs {
 pub enum WorkerCommand {
     /// Issue a one-time enrollment for a pool; the secret alone goes to stdout
     Enroll {
-        #[command(flatten)]
-        data: DataDir,
         #[arg(long)]
         pool: String,
         /// Lifetime such as 1h or 30m; bounded by one day
@@ -611,62 +491,8 @@ pub enum WorkerCommand {
         )]
         priority: i32,
     },
-    /// Live workers of a pool
-    List {
-        #[command(flatten)]
-        data: DataDir,
-        #[arg(long)]
-        pool: String,
-    },
-    /// Keep this worker's attempts running but stop offering it new ones
-    Drain {
-        #[command(flatten)]
-        data: DataDir,
-        /// The `wrk_` identifier the worker generated
-        #[arg(long)]
-        id: String,
-    },
-    /// Offer this worker work again
-    Undrain {
-        #[command(flatten)]
-        data: DataDir,
-        /// The `wrk_` identifier the worker generated
-        #[arg(long)]
-        id: String,
-    },
     /// Revoke a worker; its session is refused at its next authentication
     Revoke {
-        #[command(flatten)]
-        data: DataDir,
-        /// The `wrk_` identifier the worker generated
-        #[arg(long)]
-        id: String,
-    },
-    /// Show or change the CPU, memory and storage ceilings and the priority approved for a worker.
-    /// Only the flags given change; the worker's own report can never raise any of them
-    Policy {
-        #[command(flatten)]
-        data: DataDir,
-        /// The `wrk_` identifier the worker generated
-        #[arg(long)]
-        id: String,
-        /// CPU ceiling in milli-cores (1000 = one core), or `none` to remove it
-        #[arg(long, value_name = "MILLIS|none")]
-        cpu_millis: Option<String>,
-        /// Memory ceiling in bytes, or `none` to remove it
-        #[arg(long, value_name = "BYTES|none")]
-        memory_bytes: Option<String>,
-        /// Storage ceiling in bytes, or `none` to remove it
-        #[arg(long, value_name = "BYTES|none")]
-        disk_bytes: Option<String>,
-        /// Operator priority, -100 to 100; higher is preferred, 0 is neutral
-        #[arg(long, value_name = "N", allow_hyphen_values = true)]
-        priority: Option<i32>,
-    },
-    /// Drain a worker and revoke it once the work it already accepted has settled
-    Uninstall {
-        #[command(flatten)]
-        data: DataDir,
         /// The `wrk_` identifier the worker generated
         #[arg(long)]
         id: String,
@@ -683,69 +509,9 @@ pub struct TenantArgs {
 pub enum TenantCommand {
     /// Create an organization namespace and print its identifier
     Create {
-        #[command(flatten)]
-        data: DataDir,
         /// 1-63 lower-case letters, digits and hyphens, alphanumeric at both ends
         #[arg(long)]
         slug: String,
-    },
-    /// Stop intake, revoke the tenant's credentials and cancel its live jobs
-    Suspend {
-        #[command(flatten)]
-        data: DataDir,
-        #[arg(long, value_name = "SLUG")]
-        tenant: String,
-    },
-    /// Lift a suspension; nothing revoked comes back on its own
-    Reactivate {
-        #[command(flatten)]
-        data: DataDir,
-        #[arg(long, value_name = "SLUG")]
-        tenant: String,
-    },
-    /// Show or change a tenant's storage quota in committed bytes
-    Quota {
-        #[command(flatten)]
-        data: DataDir,
-        #[arg(long, value_name = "SLUG")]
-        tenant: String,
-        /// The cap in bytes; without --bytes or --clear, shows the current value
-        #[arg(long, value_name = "BYTES")]
-        bytes: Option<u64>,
-        /// Remove the tenant's row so the configured default applies again
-        #[arg(long)]
-        clear: bool,
-    },
-    /// Show or change a tenant's or repository's storage policy: quota and
-    /// log and artifact retention (unset values inherit)
-    Storage {
-        #[command(flatten)]
-        data: DataDir,
-        #[arg(long, value_name = "SLUG")]
-        tenant: String,
-        /// One repository of the tenant; its retention can only be shorter
-        /// than the tenant's
-        #[arg(long, value_name = "NAME")]
-        repo: Option<String>,
-        /// Stored-bytes cap
-        #[arg(long, value_name = "BYTES")]
-        quota: Option<u64>,
-        /// How long finished logs are kept, as in 14d
-        #[arg(long, value_name = "DURATION")]
-        log_retention: Option<String>,
-        /// Longest artifact retention a pipeline may ask for, as in 30d
-        #[arg(long, value_name = "DURATION")]
-        artifact_retention: Option<String>,
-        /// Percent of the quota where a tenant is warned, at most the deployment's
-        #[arg(long, value_name = "PERCENT")]
-        soft_percent: Option<u8>,
-        /// Percent of the quota where its caches are evicted and its artifacts refused, at most the deployment's
-        #[arg(long, value_name = "PERCENT")]
-        hard_percent: Option<u8>,
-        /// Drop the named settings (quota, log-retention, artifact-retention,
-        /// thresholds) so they inherit again; `all` removes the whole policy
-        #[arg(long, value_name = "SETTING")]
-        inherit: Vec<String>,
     },
 }
 
@@ -759,38 +525,11 @@ pub struct PoolArgs {
 pub enum PoolCommand {
     /// Register a pool; dedicated to --tenant, or shared when omitted
     Create {
-        #[command(flatten)]
-        data: DataDir,
         /// Lower-case letters, digits and hyphens
         #[arg(long)]
         name: String,
         #[arg(long, value_name = "SLUG")]
         tenant: Option<String>,
-    },
-    /// Admit a tenant to a shared pool
-    Grant {
-        #[command(flatten)]
-        data: DataDir,
-        #[arg(long)]
-        pool: String,
-        #[arg(long, value_name = "SLUG")]
-        tenant: String,
-    },
-    /// Withdraw a tenant from a shared pool
-    Revoke {
-        #[command(flatten)]
-        data: DataDir,
-        #[arg(long)]
-        pool: String,
-        #[arg(long, value_name = "SLUG")]
-        tenant: String,
-    },
-    /// The pools a tenant may use
-    List {
-        #[command(flatten)]
-        data: DataDir,
-        #[arg(long, value_name = "SLUG")]
-        tenant: String,
     },
 }
 
@@ -802,15 +541,8 @@ pub struct KeyArgs {
 
 #[derive(Subcommand)]
 pub enum KeyCommand {
-    /// Write a fresh key to <data-dir>/master.key, owner-only; refuses to overwrite one
-    Create {
-        #[command(flatten)]
-        data: DataDir,
-    },
     /// Rotate <data-dir>/master.key offline, retaining old keys and writing an exclusive backup
     Rotate {
-        #[command(flatten)]
-        data: DataDir,
         /// New owner-only backup file for the pre-rotation key
         #[arg(long, value_name = "FILE")]
         backup: PathBuf,
@@ -818,8 +550,6 @@ pub enum KeyCommand {
     /// Re-encrypt every sealed value under the active key, offline and resumable;
     /// --retire then drops every other key
     Reseal {
-        #[command(flatten)]
-        data: DataDir,
         /// After resealing, remove every retired key from master.key
         #[arg(long, requires = "backup")]
         retire: bool,
@@ -837,42 +567,8 @@ pub struct MfaArgs {
 
 #[derive(Subcommand)]
 pub enum MfaCommand {
-    /// Whether a second factor is enrolled and how many recovery codes remain
-    Status {
-        #[command(flatten)]
-        data: DataDir,
-        #[arg(long)]
-        user: String,
-    },
     /// Remove the second factor of an account whose device or codes are lost
     Disable {
-        #[command(flatten)]
-        data: DataDir,
-        #[arg(long)]
-        user: String,
-    },
-    /// Begin enrolling an authenticator app for an account, from the host:
-    /// the otpauth:// URI (it carries the seed) is the only thing on stdout,
-    /// once. Nothing changes until `confirm`; needs <data-dir>/master.key
-    Enroll {
-        #[command(flatten)]
-        data: DataDir,
-        #[arg(long)]
-        user: String,
-    },
-    /// Confirm an enrollment begun with `enroll` using a current code from
-    /// the app, read from standard input; the ten recovery codes are printed once
-    Confirm {
-        #[command(flatten)]
-        data: DataDir,
-        #[arg(long)]
-        user: String,
-    },
-    /// Replace an enrolled account's recovery codes: the old set stops
-    /// working and the new ten are printed on stdout once
-    Codes {
-        #[command(flatten)]
-        data: DataDir,
         #[arg(long)]
         user: String,
     },
@@ -888,15 +584,11 @@ pub struct SessionArgs {
 pub enum SessionCommand {
     /// List an account's sessions as metadata; no cookie value is ever shown
     List {
-        #[command(flatten)]
-        data: DataDir,
         #[arg(long)]
         user: String,
     },
     /// Revoke one session by its `ses_` identifier
     Revoke {
-        #[command(flatten)]
-        data: DataDir,
         #[arg(long)]
         user: String,
         #[arg(long)]
@@ -904,8 +596,6 @@ pub enum SessionCommand {
     },
     /// Revoke every session of an account
     LogoutAll {
-        #[command(flatten)]
-        data: DataDir,
         #[arg(long)]
         user: String,
     },
@@ -920,14 +610,9 @@ pub struct PolicyArgs {
 #[derive(Subcommand)]
 pub enum PolicyCommand {
     /// Print the current admission policy
-    Show {
-        #[command(flatten)]
-        data: DataDir,
-    },
+    Show,
     /// Change one or more settings; unspecified settings keep their value
     Set {
-        #[command(flatten)]
-        data: DataDir,
         /// closed, invite-only or approval-required
         #[arg(long)]
         registration: Option<String>,
@@ -946,6 +631,27 @@ pub enum PolicyCommand {
 }
 
 #[derive(Args)]
+pub struct SettingsArgs {
+    #[command(subcommand)]
+    pub command: SettingsCommand,
+}
+
+#[derive(Subcommand)]
+pub enum SettingsCommand {
+    /// Print the settings in force
+    Show,
+    /// Change one setting, at once and for good
+    Set {
+        /// Such as placement_order or storage.log_retention_secs
+        name: String,
+        /// A word, a number or JSON, as in '["https://git.example.com"]'
+        value: String,
+    },
+    /// Return one setting to its default
+    Reset { name: String },
+}
+
+#[derive(Args)]
 pub struct OauthClientArgs {
     #[command(subcommand)]
     pub command: OauthClientCommand,
@@ -954,22 +660,15 @@ pub struct OauthClientArgs {
 #[derive(Subcommand)]
 pub enum OauthClientCommand {
     /// List every DCR/CIMD client with its state and live grants
-    List {
-        #[command(flatten)]
-        data: DataDir,
-    },
+    List,
     /// Disable a client and revoke every grant it holds
     Disable {
-        #[command(flatten)]
-        data: DataDir,
         /// The client identifier, or a CIMD client's metadata URL
         #[arg(long)]
         client: String,
     },
     /// Re-enable a disabled client; its revoked grants stay revoked
     Enable {
-        #[command(flatten)]
-        data: DataDir,
         /// The client identifier, or a CIMD client's metadata URL
         #[arg(long)]
         client: String,
@@ -986,8 +685,6 @@ pub struct InviteArgs {
 pub enum InviteCommand {
     /// Issue an invitation and print its secret to stdout, once
     Create {
-        #[command(flatten)]
-        data: DataDir,
         /// Join this tenant namespace on acceptance; requires --role
         #[arg(long, value_name = "SLUG")]
         tenant: Option<String>,
@@ -1012,15 +709,11 @@ pub enum InviteCommand {
     },
     /// List invitations as metadata; secrets are never shown
     List {
-        #[command(flatten)]
-        data: DataDir,
         #[arg(long, value_name = "SLUG")]
         tenant: Option<String>,
     },
     /// Revoke an unspent invitation
     Revoke {
-        #[command(flatten)]
-        data: DataDir,
         /// The `inv_` identifier printed at creation or by `invite list`
         #[arg(long)]
         id: String,
@@ -1035,46 +728,21 @@ pub struct AccountArgs {
 
 #[derive(Subcommand)]
 pub enum AccountCommand {
-    /// List applications waiting for a decision
-    Pending {
-        #[command(flatten)]
-        data: DataDir,
-    },
-    /// Approve a pending account so it can sign in
-    Approve {
-        #[command(flatten)]
-        data: DataDir,
-        #[arg(long)]
-        user: String,
-    },
-    /// Reject an account, ending its access and keeping its identity claimed
-    Reject {
-        #[command(flatten)]
-        data: DataDir,
-        #[arg(long)]
-        user: String,
-    },
     /// Suspend an approved account: it cannot sign in, and its sessions, API
     /// credentials and OAuth grants end now
     Suspend {
-        #[command(flatten)]
-        data: DataDir,
         /// A local username, a `usr_` identifier or the address it claims
         #[arg(long)]
         user: String,
     },
     /// Let a suspended account sign in again; what was revoked stays revoked
     Reactivate {
-        #[command(flatten)]
-        data: DataDir,
         /// A local username, a `usr_` identifier or the address it claims
         #[arg(long)]
         user: String,
     },
     /// Make an active account a platform administrator, signing it out
     Promote {
-        #[command(flatten)]
-        data: DataDir,
         /// A local username, a `usr_` identifier or the address it claims
         #[arg(long)]
         user: String,
@@ -1082,8 +750,6 @@ pub enum AccountCommand {
     /// Withdraw platform administration from an account, signing it out; the
     /// last active platform administrator keeps it
     Demote {
-        #[command(flatten)]
-        data: DataDir,
         /// A local username, a `usr_` identifier or the address it claims
         #[arg(long)]
         user: String,
@@ -1092,8 +758,6 @@ pub enum AccountCommand {
     /// once: for a deployment without email delivery, so nobody is locked out. Earlier
     /// links of the account stop working
     EmailLink {
-        #[command(flatten)]
-        data: DataDir,
         /// A local username, a `usr_` identifier or the address it claims
         #[arg(long)]
         user: String,
@@ -1109,26 +773,9 @@ pub enum AccountCommand {
     /// Mark an account's claimed email verified without a link: the operator
     /// vouches for the address
     EmailVerify {
-        #[command(flatten)]
-        data: DataDir,
         /// A local username, a `usr_` identifier or the address it claims
         #[arg(long)]
         user: String,
-    },
-}
-
-#[derive(Args)]
-pub struct MailArgs {
-    #[command(subcommand)]
-    pub command: MailCommand,
-}
-
-#[derive(Subcommand)]
-pub enum MailCommand {
-    /// Report whether mail delivery is configured and the outbox's counts
-    Status {
-        #[command(flatten)]
-        data: DataDir,
     },
 }
 
@@ -1142,16 +789,12 @@ pub struct IdentityArgs {
 pub enum IdentityCommand {
     /// Show which external accounts can sign in as this account
     List {
-        #[command(flatten)]
-        data: DataDir,
         /// A local username or a `usr_` identifier
         #[arg(long)]
         user: String,
     },
     /// Remove a link, so that external account can no longer sign in as this one
     Unlink {
-        #[command(flatten)]
-        data: DataDir,
         #[arg(long)]
         user: String,
         /// Configured provider key, such as `github`
@@ -1170,8 +813,6 @@ pub struct TokenArgs {
 pub enum TokenCommand {
     /// Issue one credential and print its secret to stdout, once
     Issue {
-        #[command(flatten)]
-        data: DataDir,
         /// Account that will act: a local username or a `usr_` identifier
         #[arg(long)]
         user: String,
@@ -1193,15 +834,11 @@ pub enum TokenCommand {
     },
     /// List an account's credentials as metadata; secrets are never shown
     List {
-        #[command(flatten)]
-        data: DataDir,
         #[arg(long)]
         user: String,
     },
     /// Revoke one credential immediately and permanently
     Revoke {
-        #[command(flatten)]
-        data: DataDir,
         /// The `tok_` identifier printed at issuance or by `token list`
         #[arg(long)]
         id: String,
@@ -1282,11 +919,69 @@ pub struct ServiceArgs {
     /// Internal diagnostic verbosity; defaults to info
     #[arg(long, value_enum)]
     pub log_level: Option<LogLevel>,
+}
 
-    /// Comma-separated exact https://host[:port] authorities an unbound repository's manual remote may name
-    /// although they are internal; overrides the configuration file and SENTINEL_MANUAL_DESTINATIONS
-    #[arg(long, value_name = "AUTHORITIES", value_delimiter = ',')]
-    pub manual_destinations: Option<Vec<String>>,
+/// `sentinel server`: the service itself, or one of the commands that manage it on this machine.
+#[derive(Args)]
+#[command(args_conflicts_with_subcommands = true)]
+pub struct ServerRoleArgs {
+    #[command(flatten)]
+    pub service: ServiceArgs,
+
+    #[command(subcommand)]
+    pub command: Option<ServerHostCommand>,
+}
+
+#[derive(Subcommand)]
+pub enum ServerHostCommand {
+    /// Make this machine a controller: accounts, key, configuration, and the services of the controller and the web
+    /// interface. Run it from the unpacked server package
+    Install(ServerInstallArgs),
+    /// Switch to the release this program came with. Run it from the unpacked new package
+    Upgrade,
+    /// Switch back to the release before the last upgrade
+    Rollback(RollbackArgs),
+    /// Remove the services, files and accounts from this machine
+    Uninstall(ServerUninstallArgs),
+}
+
+#[derive(Args)]
+pub struct ServerInstallArgs {
+    /// The address people and machines will use, such as https://ci.example.com
+    #[arg(long, value_name = "URL")]
+    pub public_url: String,
+
+    /// Where workers connect: an IP address and port. One address of a private network keeps the port off the internet
+    #[arg(long, value_name = "ADDRESS", default_value = "0.0.0.0:7443")]
+    pub listen: std::net::SocketAddr,
+
+    /// Set Caddy up in front, with a certificate it obtains by itself
+    #[arg(long)]
+    pub caddy: bool,
+
+    /// Install what is missing with the distribution's package manager
+    #[arg(long)]
+    pub with_packages: bool,
+}
+
+#[derive(Args)]
+pub struct RollbackArgs {
+    /// When the release before cannot read the database any more: put back the copy from before the upgrade, and lose
+    /// everything that happened since
+    #[arg(long)]
+    pub discard_changes: bool,
+}
+
+#[derive(Args)]
+#[group(required = true)]
+pub struct ServerUninstallArgs {
+    /// Keep the data directory: database, key, logs and artifacts. A later installation takes it over
+    #[arg(long, conflicts_with = "delete_data")]
+    pub keep_data: bool,
+
+    /// Delete the data directory too, for good
+    #[arg(long)]
+    pub delete_data: bool,
 }
 
 /// `sentinel worker`: the service itself, or one of the commands that manage it on this machine.

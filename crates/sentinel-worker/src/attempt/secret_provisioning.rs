@@ -1,4 +1,4 @@
-//! S07's gate: one canary value through the real delivery path, end to end.
+//! One canary value through the real delivery path, end to end.
 //!
 //! The store binds it, the preparation transaction resolves it and audits its use, the worker stages it as the
 //! env file and file mount, a real `/bin/sh` wrapper sources it, the attempt's log pipe redacts every form of it
@@ -174,10 +174,8 @@ fn deploy() -> Deployment {
                         fingerprint: Secret::generate().digest(),
                         name: "canary-worker",
                         negotiated: Negotiated {
-                            protocol: ProtocolVersion(10),
-                            capabilities: Capabilities(
-                                Capabilities::REQUIRED.0 | Capabilities::SECRET_DELIVERY.0,
-                            ),
+                            protocol: ProtocolVersion(1),
+                            capabilities: Capabilities::REQUIRED.union(Capabilities::OS_LINUX),
                             arch: Arch::X86_64,
                         },
                     },
@@ -307,7 +305,7 @@ fn deploy() -> Deployment {
     // The controller's own entry point: the writer transaction that resolves the binding and audits the use.
     let prepared = secrets::deliver(&store, key, worker, attempt, NOW).unwrap();
     assert_eq!(prepared.fence, Fence(offer.fence.0));
-    let bundle: DeliveryBundle = postcard::from_bytes(prepared.encoded.as_slice()).unwrap();
+    let bundle: DeliveryBundle = DeliveryBundle::decode(prepared.encoded.as_slice()).unwrap();
 
     Deployment {
         dir,
@@ -340,7 +338,7 @@ fn a_canary_binds_runs_redacts_and_is_cleaned_up_without_a_sandbox() {
     assert_eq!(bundle.values[0].expose(), CANARY.as_bytes());
     assert_eq!(bundle.targets.len(), 2);
     // The worker's own gate accepts what the store delivered for this run spec.
-    assert!(crate::executor::valid_delivery(spec, 0, bundle));
+    assert_eq!(crate::executor::refused_delivery(spec, 0, bundle), None);
     let audit: Vec<(String, String, Option<String>)> = store
         .read(|conn| {
             let mut statement =

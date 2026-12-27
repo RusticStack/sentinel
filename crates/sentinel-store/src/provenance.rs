@@ -388,7 +388,7 @@ pub struct Origin {
     pub pr_number: Option<u64>,
     pub subject: Option<String>,
     pub author: Option<String>,
-    /// `None` for every webhook run and for a manual run recorded before migration 64.
+    /// `None` for every webhook run.
     pub actor: Option<RunActor>,
 }
 

@@ -165,30 +165,23 @@ impl Pool {
         };
         {
             let shared = Arc::clone(&shared);
-            pool.threads.push(
-                thread::Builder::new()
-                    .name(name.to_owned())
-                    .spawn(move || shared.drive(send, share, pace))?,
-            );
+            pool.threads
+                .push(sentinel_core::vital::spawn(name, move || {
+                    shared.drive(send, share, pace)
+                })?);
         }
         for n in 0..share.workers {
             let (shared, receive) = (Arc::clone(&shared), Arc::clone(&receive));
-            pool.threads.push(
-                thread::Builder::new()
-                    .name(format!("{name}-{n}"))
-                    .spawn(move || shared.serve(&receive))?,
-            );
+            pool.threads.push(sentinel_core::vital::spawn(
+                format!("{name}-{n}"),
+                move || shared.serve(&receive),
+            )?);
         }
         Ok(pool)
     }
 
     pub fn waker(&self) -> Waker {
         self.waker.clone()
-    }
-
-    /// Whether every thread still runs. One ends before a shutdown only by a panic outside its items.
-    pub fn running(&self) -> bool {
-        self.threads.iter().all(|thread| !thread.is_finished())
     }
 }
 

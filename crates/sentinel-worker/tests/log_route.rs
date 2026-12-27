@@ -63,9 +63,7 @@ impl SessionHandler for Logs {
     fn acknowledged(&self, _: WorkerId, _: AttemptId, _: Fence) {}
     fn declined(&self, _: WorkerId, _: AttemptId, _: Fence) {}
     fn reported(&self, _: WorkerId, _: AttemptId, _: Fence, _: Event, _: Option<Vec<u8>>) {}
-    fn spec(&self, _: WorkerId, _: AttemptId) -> Option<(JobContext, Vec<u8>)> {
-        None
-    }
+    fn spec_requested(&self, _: WorkerId, _: AttemptId, _: sentinel_link::session::Sender) {}
     fn log(&self, _: WorkerId, attempt: AttemptId, frame: Frame) -> LogVerdict {
         let (run, job) = self.scope;
         match self
@@ -186,11 +184,7 @@ fn a_lost_bulk_connection_replays_the_log_from_the_last_acknowledgement() {
         let serving_bulk = Arc::clone(&serving);
         thread::spawn(move || {
             let mut bulk = bulk;
-            let _ = bulk.serve(
-                &*serving_bulk,
-                sentinel_protocol::negotiate::SUPPORTED_MAX.0,
-                &|| true,
-            );
+            let _ = bulk.serve(&*serving_bulk, &|| true);
         });
         let _ = control.serve(&*serving);
     });
@@ -202,9 +196,9 @@ fn a_lost_bulk_connection_replays_the_log_from_the_last_acknowledgement() {
         &client,
         WorkerId::new(),
         Hello {
-            protocol_min: ProtocolVersion(7),
+            protocol_min: ProtocolVersion(1),
             protocol_max: sentinel_protocol::negotiate::SUPPORTED_MAX,
-            capabilities: Capabilities::REQUIRED,
+            capabilities: Capabilities::REQUIRED.union(Capabilities::OS_LINUX),
             arch: Arch::X86_64,
             software: "test".into(),
         },
@@ -216,7 +210,7 @@ fn a_lost_bulk_connection_replays_the_log_from_the_last_acknowledgement() {
     .unwrap();
     link.send_profile(&sentinel_protocol::negotiate::Profile::default())
         .unwrap();
-    let dialer = link.bulk_dialer().expect("protocol 7 dials a bulk route");
+    let dialer = link.bulk_dialer();
     let mut bulk_link = dialer.open().expect("the bulk connection attaches");
     let executor = Arc::new(Forward::default());
     {

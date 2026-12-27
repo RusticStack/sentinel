@@ -1,0 +1,37 @@
+# Security
+
+## Report a problem
+
+Please report it privately: on the repository's **Security** tab, choose **Report a vulnerability**. If that button is missing, open an issue that says only that you have a security report, with no details, and you will get a private channel.
+
+Say which commit you looked at, what an attacker needs to have, and what they gain. There is no release yet, so fixes go to `main` only.
+
+## Who trusts whom
+
+| Who | Is trusted with |
+|---|---|
+| Whoever controls the controller's host | Everything: the database, the master key, all secrets |
+| A platform administrator | Accounts, workers and settings of all organizations |
+| An organization's administrator | Its members, repositories, secrets and workers |
+| Whoever can push a branch to a repository | The secrets that repository's runs receive. A pull request from a branch of the same repository gets them too |
+| A worker's machine | The source, secrets and caches of every job it runs |
+| A job | Nothing but its own workspace, its declared secrets and the caches of its trust level |
+
+What a job prints, uploads or names is treated as hostile everywhere else: in the interface, in the API and in what coding agents are given.
+
+## What holds
+
+- Jobs never run on the controller, and a job has no network unless the operator gives it to the worker.
+- Organizations cannot see each other's runs, logs, artifacts, caches or secrets.
+- Secrets are encrypted with a key that is a file outside the database. They reach only runs whose event was authenticated when it came in. A manual or polled run gets none.
+- Workers and the controller know each other by pinned certificates. A worker you revoke is refused at once.
+
+## What does not
+
+- **A container is not a wall against an attacker.** It shares the kernel of the machine. Run code you do not trust in microVMs, or not at all. Pull requests from forks are not run.
+- **A worker with `job_network = "egress"` lets its jobs reach your network,** not only the internet. The worker's own loopback is closed to them; other hosts are not. Put a firewall around the worker's account. A microVM also cannot reach the worker's own addresses and cloud metadata.
+- **Redaction is a net, not a guarantee.** Exact values and their common encodings are removed from logs. A job that transforms a secret can print it, and files it uploads are not searched.
+- **Sharing a worker pool shares machines.** Give an organization its own pool when that matters.
+- **An operator can read everything.** Sentinel separates organizations from each other, not from whoever runs it.
+- **Downloads are not signed.** The checksums protect against damage, not against a replaced download site.
+- **`sentinel server` speaks plain HTTP.** It expects a reverse proxy with TLS in front ([deployment](docs/deployment.md)).

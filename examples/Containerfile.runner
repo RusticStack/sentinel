@@ -1,20 +1,20 @@
 # The runner image a worker starts in runner mode: the pinned official `actions/runner` and the
-# entry point the sandbox execs (docs/runner-mode.md#the-runner-image-and-its-update-policy).
+# entry point the sandbox execs (docs/runner-images.md#keep-it-current).
 #
-#   podman build -f examples/Containerfile.runner -t sentinel-runner:2.338.2 .
+#   podman build -f examples/Containerfile.runner -t sentinel-runner:2.339.1 .
 #
 # A worker takes this image by digest ([runner] image, docs/configuration.md#runner-image), so what it
 # runs is the digest the operator recorded, never a tag that moved. x86_64 (TARGETARCH=amd64) and
 # arm64 are the two architectures with a runner artifact: any other architecture fails the build
 # rather than producing an image whose runner cannot start.
-ARG BASE=docker.io/library/ubuntu@sha256:9c7f200c07e3d4a03e7249d2c16bf66a51120fb876aa2242cf31451412543289
+ARG BASE=docker.io/library/ubuntu@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09
 FROM ${BASE}
 
-# The version and the checksums are the release's own (actions/runner v2.338.2). Bumping the version
+# The version and the checksums are the release's own (actions/runner v2.339.1). Bumping the version
 # means moving its checksums in the same commit: the build refuses a tarball that does not match.
-ARG RUNNER_VERSION=2.338.2
-ARG RUNNER_SHA256_X64=baebf204307bac6193480852732f0aba2ae97b6c5597c244f4d5558390147c40
-ARG RUNNER_SHA256_ARM64=670adb2f268fe21dcbb58b3db0e0aa9d5b3bddfe2c651481336e561ff86de945
+ARG RUNNER_VERSION=2.339.1
+ARG RUNNER_SHA256_X64=54f810059f43463d2caf9d57fec2fc04fab8f57fd207c6d77be57ff7f07ba11f
+ARG RUNNER_SHA256_ARM64=e281e58381a03c67a5f4387b0323ac57c879e24872a46e14570b1ef0690f49d0
 
 LABEL org.opencontainers.image.title="sentinel-runner" \
       org.opencontainers.image.description="GitHub Actions runner for Sentinel runner mode" \

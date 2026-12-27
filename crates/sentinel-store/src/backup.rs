@@ -36,8 +36,6 @@ pub const CONFIG_FILES: &[&str] = &[
     "github-app.json",
     "github-webhook.json",
     "github-sign-in.json",
-    "runner-classes.json",
-    "source-destinations.json",
 ];
 const CHUNK: usize = 1 << 20;
 /// Object rows read from the snapshot before their files are copied, so a large tenant's rows are never all in memory.
@@ -379,6 +377,18 @@ pub fn create(
     target: &Path,
     version: &str,
 ) -> Result<Report> {
+    create_unless(store, objects, data_dir, target, version, &|| false)
+}
+
+/// Gives up soon after `stopped` says so. What it leaves is a partial backup, which the next one removes.
+fn create_unless(
+    store: &Store,
+    objects: &Objects,
+    data_dir: &Path,
+    target: &Path,
+    version: &str,
+    stopped: &dyn Fn() -> bool,
+) -> Result<Report> {
     let started = UnixMillis::now();
     private_dir_all(target)?;
     let _writer = lock_target(target)?;
@@ -409,10 +419,7 @@ pub fn create(
             Ok(())
         })?;
         let pins = objects.pin_objects(keys);
-        let schema: i64 =
-            snapshot.query_row("SELECT MAX(version) FROM schema_migrations", [], |r| {
-                r.get(0)
-            })?;
+        let schema = crate::schema::version(&snapshot)?;
         let mut report = Report {
             id: id.clone(),
             metadata_bytes,
@@ -438,7 +445,7 @@ pub fn create(
             }
             report.manifests_copied += 1;
         }
-        mirror_logs(data_dir, target, &mut report, &mut dirty)?;
+        mirror_logs(data_dir, target, &mut report, &mut dirty, stopped)?;
         drop(maintenance);
         (snapshot, pins, report, dirty, schema, metadata_digest)
     };
@@ -446,6 +453,7 @@ pub fn create(
     let bulk = BulkSync::open(target)?;
     let mut copies = Copies::default();
     each_object_batch(&snapshot, |rows| {
+        go_on(stopped)?;
         copies.absorb(in_parallel(rows, |row, copies| {
             back_up_object(row, data_dir, target, copies)
         })?);
@@ -874,14 +882,23 @@ fn restore_object(
 /// Logs keep moving while they are copied. A log's index names its segments, so the index is copied first and every
 /// segment it names exists by then. A finished segment is compressed in the background, which writes `seg-N.z` and then
 /// removes `seg-N`: a segment that is gone when its turn comes is copied in its other form.
+fn go_on(stopped: &dyn Fn() -> bool) -> Result<()> {
+    if stopped() {
+        return Err(Error::InvalidInput("the controller is shutting down"));
+    }
+    Ok(())
+}
+
 fn mirror_logs(
     data_dir: &Path,
     target: &Path,
     report: &mut Report,
     dirty: &mut BTreeSet<PathBuf>,
+    stopped: &dyn Fn() -> bool,
 ) -> Result<()> {
     let mut stack = vec![data_dir.join(crate::logs::LOGS_DIR)];
     while let Some(dir) = stack.pop() {
+        go_on(stopped)?;
         let mut segments = Vec::new();
         let mut advanced = false;
         for (path, is_dir) in log_entries(&dir)? {
@@ -1266,8 +1283,6 @@ pub struct Scheduler {
     objects: std::sync::Weak<Objects>,
     data_dir: PathBuf,
     target: PathBuf,
-    interval: std::time::Duration,
-    keep: usize,
     version: String,
     state: std::sync::Mutex<SchedulerState>,
     wake: std::sync::Condvar,
@@ -1290,8 +1305,6 @@ impl Scheduler {
         objects: std::sync::Arc<Objects>,
         data_dir: PathBuf,
         target: PathBuf,
-        interval: std::time::Duration,
-        keep: usize,
         version: String,
     ) -> std::sync::Arc<Scheduler> {
         std::sync::Arc::new(Scheduler {
@@ -1299,8 +1312,6 @@ impl Scheduler {
             objects: std::sync::Arc::downgrade(&objects),
             data_dir,
             target,
-            interval,
-            keep: keep.max(1),
             version,
             state: std::sync::Mutex::new(SchedulerState::default()),
             wake: std::sync::Condvar::new(),
@@ -1313,11 +1324,10 @@ impl Scheduler {
 
     pub fn start(self: &std::sync::Arc<Self>) -> std::io::Result<std::thread::JoinHandle<()>> {
         let me = std::sync::Arc::clone(self);
-        std::thread::Builder::new()
-            .name("sentinel-backup".into())
-            .spawn(move || me.run())
+        sentinel_core::vital::spawn("sentinel-backup", move || me.run())
     }
 
+    /// Ends the scheduler's thread, a backup that is running included.
     pub fn stop(&self) {
         self.state().stop = true;
         self.wake.notify_all();
@@ -1327,19 +1337,33 @@ impl Scheduler {
         let (Some(store), Some(objects)) = (self.store.upgrade(), self.objects.upgrade()) else {
             return Err(Error::InvalidInput("the controller is shutting down"));
         };
-        let report = create(
+        let report = create_unless(
             &store,
             &objects,
             &self.data_dir,
             &self.target,
             &self.version,
+            &|| self.state().stop,
         )?;
-        prune(&self.target, self.keep)?;
+        prune(&self.target, store.settings().backup.keep)?;
         Ok(report)
     }
 
+    fn schedule(&self) -> crate::settings::Backup {
+        self.store
+            .upgrade()
+            .map(|store| store.settings().backup)
+            .unwrap_or_default()
+    }
+
     fn run(&self) {
-        let mut next = std::time::Instant::now() + first_wait(&self.target, self.interval);
+        let interval = || std::time::Duration::from_secs(self.schedule().interval_secs);
+        // What had passed of the interval when `since` was: part of it at a start, nothing after a backup.
+        let mut passed = {
+            let interval = interval();
+            interval.saturating_sub(first_wait(&self.target, interval))
+        };
+        let mut since = std::time::Instant::now();
         loop {
             {
                 let mut state = self.state();
@@ -1347,10 +1371,12 @@ impl Scheduler {
                     if state.stop {
                         return;
                     }
-                    if state.requested || std::time::Instant::now() >= next {
+                    let wait = interval().saturating_sub(passed + since.elapsed());
+                    if state.requested || wait.is_zero() {
                         break;
                     }
-                    let wait = next.saturating_duration_since(std::time::Instant::now());
+                    // Not longer, because the interval can change meanwhile.
+                    let wait = wait.min(std::time::Duration::from_secs(60));
                     state = self
                         .wake
                         .wait_timeout(state, wait)
@@ -1378,7 +1404,7 @@ impl Scheduler {
                 }
             }
             drop(state);
-            next = started + self.interval;
+            (passed, since) = (std::time::Duration::ZERO, started);
         }
     }
 }
@@ -1396,11 +1422,12 @@ impl Control for Scheduler {
     }
 
     fn status(&self) -> Value {
+        let schedule = self.schedule();
         let state = self.state();
         json!({
             "target": self.target.display().to_string(),
-            "interval_secs": self.interval.as_secs(),
-            "keep": self.keep,
+            "interval_secs": schedule.interval_secs,
+            "keep": schedule.keep,
             "running": state.running || state.requested,
             "last_success_ms": state.last_success_ms,
             "last_backup": state.last_success.as_ref().map(|r| json!({
@@ -1422,5 +1449,50 @@ impl Control for Scheduler {
 
     fn target(&self) -> &Path {
         &self.target
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    #[test]
+    fn the_first_backup_waits_for_what_is_left_of_the_interval_and_never_longer() {
+        let target = tempfile::tempdir().unwrap();
+        let hour = Duration::from_secs(3_600);
+        assert_eq!(
+            first_wait(target.path(), hour),
+            Duration::ZERO,
+            "no backup yet"
+        );
+        let backup = target.path().join("20260101T000000Z");
+        std::fs::create_dir(&backup).unwrap();
+        let dated = |started_ms: i64| {
+            let text = json!({ "format": FORMAT, "started_ms": started_ms }).to_string();
+            std::fs::write(backup.join("backup.json"), text).unwrap();
+            first_wait(target.path(), hour)
+        };
+        let now = UnixMillis::now().0;
+        assert_eq!(dated(now - 2 * 3_600_000), Duration::ZERO);
+        let left = dated(now - 600_000);
+        assert!(left > Duration::from_secs(2_900) && left <= Duration::from_secs(3_000));
+        assert_eq!(dated(now + 864_000_000), hour, "a clock that ran ahead");
+    }
+
+    #[test]
+    fn a_backup_that_is_told_to_stop_gives_up_and_the_next_one_clears_what_it_left() {
+        let dir = tempfile::tempdir().unwrap();
+        let (data, target) = (dir.path().join("data"), dir.path().join("backups"));
+        std::fs::create_dir(&data).unwrap();
+        let store =
+            Store::open(data.join(crate::METADATA_FILE), crate::Durability::Normal).unwrap();
+        let objects = Objects::open(&data).unwrap();
+        create_unless(&store, &objects, &data, &target, "test", &|| true).unwrap_err();
+        assert!(list(&target).unwrap().is_empty());
+        let report = create(&store, &objects, &data, &target, "test").unwrap();
+        assert_eq!(report.partials_removed, 1);
+        assert_eq!(list(&target).unwrap(), [report.id]);
     }
 }

@@ -77,7 +77,7 @@ fn fixture() -> Fixture {
                     suspended: false,
                     permissions_valid: true,
                     runner: sentinel_core::RunnerPermissions::ALL,
-                    migration: sentinel_core::MigrationPermissions::ALL,
+                    write: sentinel_core::WritePermissions::ALL,
                     expected: 0,
                 },
                 now,
