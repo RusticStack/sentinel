@@ -10,13 +10,13 @@ import { Empty } from "@/components/ui/empty";
 import { ChevronDownIcon, CopyIcon, EllipsisIcon, KeyRoundIcon, LogOutIcon, SearchIcon, SquareTerminalIcon, Trash2Icon, UserIcon } from "@/components/ui/icons";
 import { InputGroup, InputGroupInput } from "@/components/ui/input-group";
 import { Link } from "@/components/ui/link";
+import { Ago } from "@/components/time/elapsed";
 import { serviceAccountHref } from "@/lib/places";
-import { Ago } from "@/ui/time";
-import { useAccessChange } from "./reason";
+
+import { ReasonQuestion, useAccessChange } from "./reason";
 import { memberName, memberPath, ROLES, roleName } from "./words";
 
 const Confirm = lazy(() => import("@/components/form/confirm"));
-const AddMemberDialog = lazy(() => import("./add-member"));
 
 const NOW: Record<Role, string> = { reader: "a reader", operator: "an operator", admin: "an administrator" };
 const RANK: Record<Role, number> = { admin: 0, operator: 1, reader: 2 };
@@ -54,7 +54,12 @@ export function MemberTable({ slug, members, me, q }: MemberTableProps) {
     if (next === member.role) return;
     if (member.user === me && member.role === "admin") return setAsking({ member, role: next });
     moved.current = member.user;
-    void press(member.user, ...setRole(member, next), `The role of ${memberName(member)} did not change.`);
+    const [path, options, text] = setRole(member, next);
+    const back = () => {
+      const [, was, said] = setRole(member, member.role);
+      void press(member.user, path, was, said, `${memberName(member)} is still ${NOW[next]}.`);
+    };
+    void press(member.user, path, options, { text, undo: back }, `The role of ${memberName(member)} did not change.`);
   }
 
   const synced = members.some(({ source }) => source === "github");
@@ -161,7 +166,7 @@ export function MemberTable({ slug, members, me, q }: MemberTableProps) {
   return (
     <>
       {members.length >= FILTERED_FROM ? (
-        <div className="px-(--gutter) pb-4">
+        <div className="border-t px-(--gutter) py-3">
           <InputGroup className="sm:max-w-72">
             <SearchIcon className="size-4 shrink-0" />
             <InputGroupInput type="search" aria-label="Find a member" placeholder="Name or sign-in" value={text} onChange={(event) => setText(event.currentTarget.value)} autoComplete="off" spellCheck={false} />
@@ -211,6 +216,7 @@ export function MemberTable({ slug, members, me, q }: MemberTableProps) {
                 return result.ok ? null : why(result.error);
               }}
               onClose={() => setAsking(null)}
+              question={<ReasonQuestion />}
             >
               <p>You become {NOW[asking.role]} and can no longer manage people, secrets and storage of {slug}. Only another administrator can undo this.</p>
             </Confirm>
@@ -255,6 +261,7 @@ function Removal({ slug, member, own, onClose, send }: { slug: string; member: M
         return result.ok ? null : why(result.error);
       }}
       onClose={onClose}
+      question={<ReasonQuestion />}
       leaves
     >
       <p>
@@ -262,18 +269,5 @@ function Removal({ slug, member, own, onClose, send }: { slug: string; member: M
       </p>
       <p>Runs that were started and changes that were made stay.</p>
     </Confirm>
-  );
-}
-
-/** Leads to the question who and as what. */
-export function AddMember({ slug, invites }: { slug: string; /** Where somebody without an account is asked to join. */ invites: string | null }) {
-  const [open, setOpen] = useState(false);
-  return (
-    <>
-      <Button variant="primary" size="sm" aria-haspopup="dialog" onPointerEnter={() => void import("./add-member")} onClick={() => setOpen(true)}>
-        Add member
-      </Button>
-      <Suspense fallback={null}>{open ? <AddMemberDialog slug={slug} invites={invites} onClose={() => setOpen(false)} /> : null}</Suspense>
-    </>
   );
 }

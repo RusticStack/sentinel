@@ -4,7 +4,7 @@ import type { Change } from "@/api/browser";
 import type { Loaded } from "@/api/loaded";
 import { Field } from "@/components/form/field";
 import { toast } from "@/components/form/messages";
-import { useChange, why } from "@/components/form/use-change";
+import { type Done, useChange, why } from "@/components/form/use-change";
 import { ShieldIcon } from "@/components/ui/icons";
 import { Input } from "@/components/ui/input";
 
@@ -12,34 +12,44 @@ interface Outside {
   slug: string;
   /** The reader administers the platform, but not this organization. */
   needed: boolean;
-  read: () => string;
+  reason: string;
   write: (reason: string) => void;
+  /** Takes the reader to the field that came last: a dialog's before the page's. */
   ask: () => void;
-  register: (input: HTMLInputElement | null) => void;
+  register: (input: HTMLInputElement) => () => void;
 }
 
 const Context = createContext<Outside | null>(null);
 
 /** Keeps the reason while a platform administrator goes through one organization's pages. */
 export function ReasonKeeper({ slug, needed, children }: { slug: string; needed: boolean; children: ReactNode }) {
-  const reason = useRef("");
-  const input = useRef<HTMLInputElement | null>(null);
+  const [reason, write] = useState("");
+  const inputs = useRef<HTMLInputElement[]>([]);
   const value = useMemo<Outside>(
     () => ({
       slug,
       needed,
-      read: () => reason.current.trim(),
-      write: (next) => {
-        reason.current = next;
-      },
-      ask: () => input.current?.focus(),
-      register: (next) => {
-        input.current = next;
+      reason,
+      write,
+      ask: () => inputs.current.at(-1)?.focus(),
+      register: (input) => {
+        inputs.current.push(input);
+        return () => {
+          inputs.current = inputs.current.filter((each) => each !== input);
+        };
       },
     }),
-    [slug, needed],
+    [slug, needed, reason],
   );
   return <Context value={value}>{children}</Context>;
+}
+
+function ReasonInput({ outside, hint }: { outside: Outside; hint?: string }) {
+  return (
+    <Field label="Your reason" hint={hint}>
+      {(wiring) => <Input {...wiring} ref={(input) => (input ? outside.register(input) : undefined)} name="reason" autoComplete="off" maxLength={100} value={outside.reason} onChange={(event) => outside.write(event.target.value)} />}
+    </Field>
+  );
 }
 
 /** Shown above changes to who may do what, which an outsider makes with a reason that the audit keeps. */
@@ -54,14 +64,16 @@ export function ReasonField() {
           <p className="font-medium">You administer the platform, not {outside.slug}</p>
           <p className="text-muted-foreground">Every change here needs your reason, which the audit keeps, and a fresh proof that it is you.</p>
         </div>
-        <Field label="Your reason">
-          {(wiring) => (
-            <Input {...wiring} ref={outside.register} name="reason" autoComplete="off" maxLength={100} defaultValue={outside.read()} onChange={(event) => outside.write(event.target.value)} />
-          )}
-        </Field>
+        <ReasonInput outside={outside} />
       </div>
     </div>
   );
+}
+
+/** The same question inside a dialog, which covers the page's. */
+export function ReasonQuestion() {
+  const outside = use(Context);
+  return outside?.needed ? <ReasonInput outside={outside} hint={`You are not an administrator of ${outside.slug}, so the audit keeps why you did this.`} /> : null;
 }
 
 /** `useChange` for changes to an organization's people and access: it adds the reason where one is due. */
@@ -69,19 +81,19 @@ export function useAccessChange() {
   const outside = use(Context);
   const { busy, send: plain } = useChange();
   const send = useCallback(
-    async <T,>(key: string, path: string, options: Change, done?: string): Promise<Loaded<T>> => {
+    async <T,>(key: string, path: string, options: Change, done?: Done): Promise<Loaded<T>> => {
       if (!outside?.needed) return plain<T>(key, path, options, done);
-      const reason = outside.read();
+      const reason = outside.reason.trim();
       if (!reason) {
         outside.ask();
-        return { ok: false, error: { status: 0, code: "declined", message: "Give your reason at the top of the page first." } };
+        return { ok: false, error: { status: 0, code: "declined", message: "Give your reason first." } };
       }
       return plain<T>(key, path, { ...options, body: { ...(options.body as object | undefined), reason } }, done);
     },
     [outside, plain],
   );
   const press = useCallback(
-    async (key: string, path: string, options: Change, done: string, undone: string) => {
+    async (key: string, path: string, options: Change, done: Done, undone: string) => {
       const result = await send(key, path, options, done);
       if (!result.ok) toast("failed", `${undone} ${why(result.error)}`);
       return result.ok;

@@ -34,10 +34,12 @@ export default async function LoginPage({ searchParams }: PageProps<"/login">) {
   if (me.ok) redirect(destination as "/");
   // Nobody can sign in before there is an administrator. When this could not be read, signing in says why.
   if (setup.ok && setup.value.open) redirect("/setup");
+  // As the browser's address bar has it, so that somebody who runs several of these sees which one asks, and that it is not a copy.
+  const host = incoming.get("host") ?? "";
   const said = typeof reason === "string" ? REASONS[reason] : undefined;
   return (
     <SignedOut
-      title="Sign in"
+      title={/^[\w.:[\]-]{1,255}$/.test(host) ? `Sign in to ${host}` : "Sign in"}
       note={
         said ? (
           <Note>{said}</Note>
