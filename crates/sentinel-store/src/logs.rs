@@ -179,6 +179,9 @@ pub struct LogStore {
     admission: OnceLock<Arc<Admission>>,
     max_bytes: u64,
     sweep_cursor: Mutex<Option<String>>,
+    /// Held while a log's directories are made, and while empty ones are removed: a new log's run and job
+    /// directories are empty until the next one is in them.
+    tree: Mutex<()>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -229,6 +232,7 @@ impl LogStore {
             admission: OnceLock::new(),
             max_bytes,
             sweep_cursor: Mutex::new(None),
+            tree: Mutex::new(()),
         };
         store.sweep();
         Ok(store)
@@ -359,9 +363,9 @@ impl LogStore {
                             swept += 1;
                         }
                     }
-                    let _ = fs::remove_dir(job.path());
+                    self.remove_empty(&job.path());
                 }
-                let _ = fs::remove_dir(&run_path);
+                self.remove_empty(&run_path);
             }
             if swept >= limit || seen >= SWEEP_BUDGET {
                 stopped = Some(name);
@@ -394,12 +398,18 @@ impl LogStore {
             Err(e) => return Err(e.into()),
         }
         if let Some(parent) = dir.parent() {
-            let _ = fs::remove_dir(parent);
+            self.remove_empty(parent);
             if let Some(run_dir) = parent.parent() {
-                let _ = fs::remove_dir(run_dir);
+                self.remove_empty(run_dir);
             }
         }
         Ok(())
+    }
+
+    /// Removes a run's or a job's directory once nothing is in it.
+    fn remove_empty(&self, dir: &Path) {
+        let _tree = self.tree.lock().unwrap_or_else(|p| p.into_inner());
+        let _ = fs::remove_dir(dir);
     }
 
     pub fn attempt_dir(&self, run: RunId, job: JobId, attempt: AttemptId) -> PathBuf {
@@ -473,7 +483,10 @@ impl LogStore {
 
     fn open_attempt(&self, run: RunId, job: JobId, attempt: AttemptId) -> Result<Open> {
         let dir = self.attempt_dir(run, job, attempt);
-        fs::create_dir_all(&dir)?;
+        {
+            let _tree = self.tree.lock().unwrap_or_else(|p| p.into_inner());
+            fs::create_dir_all(&dir)?;
+        }
         // Every directory entry that leads to the files is synced, or a power cut could take an acknowledged frame
         // with the directory it is in.
         let mut at = dir.as_path();
