@@ -41,7 +41,7 @@ use crate::{
 };
 
 pub(crate) mod account;
-mod admin;
+pub(crate) mod admin;
 mod email;
 mod evidence;
 mod failure;
