@@ -3,6 +3,7 @@
 mod archive;
 pub mod auth;
 mod download_link;
+mod error_line;
 mod evidence;
 mod excerpt;
 mod first_pipeline;
@@ -368,6 +369,7 @@ impl Server {
         let streams = Arc::new(streams::Streams::start(
             Arc::clone(&config.store),
             Arc::clone(&config.logs),
+            Arc::clone(&config.objects),
             streams::Tune::DEFAULT,
         )?);
         let goodbye = Goodbye(Arc::clone(&streams));

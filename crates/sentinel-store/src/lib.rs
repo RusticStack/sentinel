@@ -59,6 +59,7 @@ pub mod sweep;
 pub mod switch;
 pub mod tenancy;
 pub mod tokens;
+pub mod touched;
 pub mod upgrade;
 mod usual;
 pub mod views;
@@ -320,7 +321,14 @@ fn apply(conn: &mut Connection, migrations: &[&str]) -> Result<()> {
     Ok(())
 }
 
-type Job = Box<dyn FnOnce(&mut Connection, &Changes) + Send>;
+type Job = Box<dyn FnOnce(&mut Connection, &Told) + Send>;
+
+/// Who hears of a commit, and what the open transaction has for them.
+struct Told {
+    changes: Arc<Changes>,
+    touched: Arc<touched::Touched>,
+    noted: touched::Noted,
+}
 
 /// What the writer thread takes from its queue: one unit of work, or the end of the queue. A stop
 /// travels behind the work already queued, so a drain finishes that work before the thread exits.
@@ -432,19 +440,25 @@ pub struct Writer {
     stopping: AtomicBool,
     drained: Arc<(Mutex<bool>, Condvar)>,
     changes: Arc<Changes>,
+    touched: Arc<touched::Touched>,
 }
 
 impl Writer {
-    fn start(mut conn: Connection, capacity: usize) -> Writer {
+    fn start(mut conn: Connection, noted: touched::Noted, capacity: usize) -> Writer {
         let (sender, receiver) = mpsc::sync_channel::<Message>(capacity);
         let drained = Arc::new((Mutex::new(false), Condvar::new()));
         let signal = Arc::clone(&drained);
         let changes = Arc::new(Changes::default());
-        let notifier = Arc::clone(&changes);
+        let touched = Arc::new(touched::Touched::default());
+        let told = Told {
+            changes: Arc::clone(&changes),
+            touched: Arc::clone(&touched),
+            noted,
+        };
         let thread = sentinel_core::vital::spawn("sentinel-store-writer", move || {
             for message in receiver {
                 match message {
-                    Message::Run(job) => job(&mut conn, &notifier),
+                    Message::Run(job) => job(&mut conn, &told),
                     Message::Stop => break,
                 }
             }
@@ -459,6 +473,7 @@ impl Writer {
             stopping: AtomicBool::new(false),
             drained,
             changes,
+            touched,
         }
     }
 
@@ -483,13 +498,14 @@ impl Writer {
         F: FnOnce(&mut Connection) -> Result<T> + Send + 'static,
     {
         let (reply, done) = mpsc::sync_channel::<Result<T>>(1);
-        let job: Job = Box::new(move |conn, changes| {
+        let job: Job = Box::new(move |conn, told| {
             let before = conn.total_changes();
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(conn)))
                 .unwrap_or(Err(Error::WriterPanicked));
             // Notify before the reply: a caller must never see a generation older than its own write.
+            told.noted.settle(result.is_ok(), &told.touched);
             if result.is_ok() && conn.total_changes() != before {
-                changes.committed();
+                told.changes.committed();
             }
             let _ = reply.send(result);
         });
@@ -664,11 +680,12 @@ impl Store {
         configure(&conn, durability)?;
         apply(&mut conn, migrations)?;
         let settings = settings::load(&conn)?;
+        let noted = touched::Noted::install(&conn)?;
         Ok(Store {
             path,
             durability,
             vfs: vfs.map(str::to_owned),
-            writer: Writer::start(conn, WRITER_QUEUE),
+            writer: Writer::start(conn, noted, WRITER_QUEUE),
             readers: Mutex::new(Readers {
                 idle: Vec::new(),
                 open: 0,
@@ -699,6 +716,10 @@ impl Store {
 
     pub fn changes(&self) -> &Changes {
         &self.writer.changes
+    }
+
+    pub fn touched(&self) -> &touched::Touched {
+        &self.writer.touched
     }
 
     pub fn read<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {

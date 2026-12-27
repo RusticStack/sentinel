@@ -21,6 +21,8 @@ CREATE TABLE users(
     email TEXT,
     email_verified_ms INTEGER,
     auto_join_gen INTEGER NOT NULL DEFAULT 0,
+    -- The last day, in days since 1970 in UTC, on which a browser session of the account began or was extended.
+    last_here_day INTEGER,
     CHECK((kind = 0 AND service_tenant_id IS NULL) OR (kind = 1 AND service_tenant_id IS NOT NULL AND super_admin = 0))
 ) WITHOUT ROWID;
 CREATE UNIQUE INDEX users_verified_email ON users(email) WHERE email_verified_ms IS NOT NULL;

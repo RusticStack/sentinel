@@ -73,7 +73,7 @@ Commands that run at the same time share one sign-in safely: one of them renews 
 | `log show ATTEMPT [--follow] [--step N]` | The log as the job wrote it |
 | `log search ATTEMPT --text TEXT` | Lines that contain the text, at most `--limit N` (100) |
 | `cache show ATTEMPT` | What the attempt restored and stored, and why not |
-| `queue [--limit N]` | Waiting jobs, oldest first, each with the reason |
+| `queue [--limit N]` | Waiting jobs, oldest first, each with what it waits for: `test is waiting: no worker has the label arm64-large` |
 | `workers list`, `workers drain WORKER`, `workers undrain WORKER` | Draining is for platform administrators |
 
 `wait` costs one request every 25 seconds while nothing happens, and sees a change at once.

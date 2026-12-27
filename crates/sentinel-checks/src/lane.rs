@@ -295,7 +295,7 @@ fn run(
         let mut pause_until: Option<i64> = None;
         let mut write_failed = false;
         let mut skipped: Vec<(CheckId, i64, i64)> = Vec::new();
-        for publication in due {
+        for mut publication in due {
             if stop.requested() {
                 break;
             }
@@ -309,6 +309,8 @@ fn run(
                 skipped.push((id, seq, until));
                 continue;
             }
+            // Without the reason the check still says that the job waits.
+            let _ = store.read(|c| checks::say_why(c, &mut publication));
             let outcome: Result<String, StoreError> = match publisher.publish(&publication) {
                 Publish::Published {
                     check_run_id,
