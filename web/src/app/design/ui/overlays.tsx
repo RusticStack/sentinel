@@ -1,4 +1,5 @@
 "use client";
+import { Messages, toast } from "@/components/form/messages";
 import { AlertDialog, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogTitle, AlertDialogTrigger } from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
 import { Command, CommandEmpty, CommandGroup, CommandInput, CommandItem, CommandList } from "@/components/ui/command";
@@ -21,7 +22,6 @@ import { EllipsisIcon } from "@/components/ui/icons";
 import { Popover, PopoverContent, PopoverDescription, PopoverTitle, PopoverTrigger } from "@/components/ui/popover";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Sheet, SheetContent, SheetTitle, SheetTrigger } from "@/components/ui/sheet";
-import { Toaster, toast } from "@/components/ui/toast";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 
 const NAMES = ["acme/api", "acme/web", "acme/mobile"];
@@ -107,8 +107,8 @@ export function Overlays() {
           ))}
         </SelectContent>
       </Select>
-      <Button onClick={() => toast.success("Limits saved", { description: "They apply from the next run on." })}>Say it worked</Button>
-      <Button onClick={() => toast.error("The controller did not answer", { action: { label: "Try again" } })}>Say it failed</Button>
+      <Button onClick={() => toast("done", "The limits are saved.", () => {})}>Say it worked</Button>
+      <Button onClick={() => toast("failed", "Nothing was saved. The controller did not answer.")}>Say it failed</Button>
       <Command className="rounded-lg shadow-overlay">
         <CommandInput aria-label="Jump to" placeholder="Jump to" />
         <CommandList aria-label="Places">
@@ -122,7 +122,7 @@ export function Overlays() {
           </CommandGroup>
         </CommandList>
       </Command>
-      <Toaster />
+      <Messages />
     </>
   );
 }

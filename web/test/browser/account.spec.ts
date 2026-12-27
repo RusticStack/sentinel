@@ -89,6 +89,7 @@ test("a recovery code confirms as well, and the proof lasts", async ({ page, fak
 test("an authenticator app is set up with its key and a first code", async ({ page }) => {
   const section = page.getByRole("region", { name: "Authenticator app" });
   await section.getByRole("button", { name: "Set up an app" }).click();
+  await expect(section.getByLabel("Your password")).toBeFocused();
   await section.getByLabel("Your password").fill("wrong");
   await section.getByRole("button", { name: "Set up an app" }).click();
   await expect(section.getByLabel("Your password")).toHaveAccessibleDescription(/not accepted/);
