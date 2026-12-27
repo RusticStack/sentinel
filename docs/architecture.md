@@ -99,6 +99,22 @@ Secret values are sealed with the master key, each bound to the row that owns it
 | Secrets and jobs | Only a run whose event was authenticated when it came in receives them, over the link, after the acknowledgement. They are redacted from output before it touches a disk |
 
 A container shares the host's kernel, so it holds back mistakes, not an attacker. That is why pull requests from forks do not run. The same goes for a container's disk limit: the worker measures what a job has written and stops it, and a job that means to can still fill the machine's disk. The disk of a microVM has a fixed size. [Security](../SECURITY.md) lists what is protected and what is not.
+
+### What a job can tell about its neighbours
+
+On a worker that several organizations share, a job sees no process, file, name or connection of another job. That the machine does something else besides can still be read from its state:
+
+| A job can tell | In a container | In a microVM |
+|---|---|---|
+| Load, memory in use, disk activity and uptime of the machine | yes | no, it has a kernel of its own |
+| Free space and files on the worker's disk | yes | no, its disk is its own |
+| Where the worker keeps its data and images, and the number of its account | yes | no |
+| The addresses of the machine and its name servers, with `egress` | yes | the address it goes out with |
+| That an image without credentials is already there, because another job used it | yes | yes |
+| That it runs slower, or waits, because the machine is busy | yes | yes |
+
+The first four are closed by `isolation = "microvm"`. The last two stay on every shared machine: only a pool of its own keeps an organization from noticing that there are others.
+
 ## Caches
 
 The speed of a warm run comes from here: toolchain images, Git mirrors, dependency and compiler caches stay on the worker's own disk, and a job waits a bounded time for a worker that already has its image.
