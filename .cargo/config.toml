@@ -20,9 +20,16 @@ release-linux = "build --locked --workspace --release --all-features"
 dev-server = "run --locked --package sentinel --features server -- server"
 dev-worker = "run --locked --package sentinel --features worker -- worker"
 
-# Windows only: the assembled objects aws-lc-sys carries, where no NASM is installed.
 [env]
+# Windows only: the assembled objects aws-lc-sys carries, where no NASM is installed.
 AWS_LC_SYS_PREBUILT_NASM = "1"
+# How the bundled SQLite is built. Its memory statistics put every allocation of every connection behind one lock; the
+# rest takes out what the store never uses: extension loading, full-text and spatial indexes, planner statistics.
+LIBSQLITE3_FLAGS = """
+-DSQLITE_DEFAULT_MEMSTATUS=0 -DSQLITE_DQS=0 -DSQLITE_LIKE_DOESNT_MATCH_BLOBS
+-DSQLITE_OMIT_LOAD_EXTENSION -DSQLITE_OMIT_SHARED_CACHE
+-USQLITE_ENABLE_LOAD_EXTENSION -USQLITE_ENABLE_FTS3 -USQLITE_ENABLE_FTS3_PARENTHESIS -USQLITE_ENABLE_FTS5
+-USQLITE_ENABLE_RTREE -USQLITE_ENABLE_DBSTAT_VTAB -USQLITE_ENABLE_STAT4 -USQLITE_SOUNDEX"""
 
 # A new or updated dependency must have been public for a week, so that a hijacked release is found and
 # yanked before it is taken. An urgent fix overrides it: CARGO_REGISTRY_GLOBAL_MIN_PUBLISH_AGE=0.

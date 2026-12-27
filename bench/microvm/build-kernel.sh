@@ -9,8 +9,8 @@
 # build stamp is fixed (KBUILD_BUILD_*), so the same source, config and compiler give the same bytes; the compiler
 # comes from the builder image's apt, so vmlinux-VERSION.build also records its version and a different gcc may differ.
 set -euo pipefail
-VERSION=6.18.52 SERIES=6.18 FC_TAG=v1.17.0
-BUILDER=docker.io/library/debian:trixie-slim
+VERSION=6.18.71 SERIES=6.18 FC_TAG=v1.19.0
+BUILDER=docker.io/library/debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
 OUT=$1 CPUS=${2:-}
 W=$(mktemp -d "${TMPDIR:-/tmp}/sentinel-kernel.XXXXXX")
 trap 'rm -rf "$W"' EXIT

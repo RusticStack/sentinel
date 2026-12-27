@@ -14,17 +14,17 @@ GitHub's own image is tens of gigabytes. This one has the part most workflows us
 
 | Tool | Version | Checksum from |
 |---|---|---|
-| `node` | `24.22.3` | nodejs.org |
-| `node` | `22.23.5` | nodejs.org |
-| `go` | `1.27.4` | go.dev |
-| `go` | `1.26.11` | go.dev |
+| `node` | `24.24.0` | nodejs.org |
+| `node` | `22.24.0` | nodejs.org |
+| `go` | `1.27.5` | go.dev |
+| `go` | `1.26.12` | go.dev |
 | `python` | `3.13.18` | computed from the `actions/python-versions` archive |
 | `python` | `3.12.16` | computed from the `actions/python-versions` archive |
 | `temurin` | `17.0.21+100000002` | Adoptium |
 | `temurin` | `21.0.13+100000002.0.LTS` | Adoptium |
 | `temurin` | `25.0.5+100000002.0.LTS` | Adoptium |
 | `maven` | `3.9.16` | Apache |
-| `rust` | `1.99.1` | rustup, with `clippy` and `rustfmt` |
+| `rust` | `1.101.0` | rustup, with `clippy` and `rustfmt` |
 
 It also has `build-essential`, `file`, `libssl-dev`, `openssh-client`, `pkg-config`, `xz-utils`, `zip` and `zstd` from Ubuntu. Without a setup action, the newest Node, Go and Python, JDK 17, Maven and Rust are on `PATH`. `setup-go`, `setup-node`, `setup-python` and `setup-java` find the listed versions in `/opt/hostedtoolcache` and download any other.
 
