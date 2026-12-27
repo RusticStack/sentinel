@@ -4,7 +4,7 @@
 use rusqlite::Connection;
 use sentinel_auth::sealed::Key;
 use sentinel_core::{
-    InstallationId, MigrationPermissions, RepoId, RunnerPermissions, TenantId, UnixMillis, UserId,
+    InstallationId, RepoId, RunnerPermissions, TenantId, UnixMillis, UserId, WritePermissions,
     auth::{Namespace, Permissions, Principal},
 };
 use sentinel_protocol::source::{Binding, Credential};
@@ -95,7 +95,7 @@ fn installation(f: &mut Fixture, runner_permissions: RunnerPermissions, personal
             suspended: false,
             permissions_valid: true,
             runner: runner_permissions,
-            migration: MigrationPermissions::ALL,
+            write: WritePermissions::ALL,
             expected: existing as u64,
         },
         NOW,

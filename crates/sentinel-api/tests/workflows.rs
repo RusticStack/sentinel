@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use sentinel_core::{
-    MigrationPermissions, RepoId, RunnerClass, RunnerPermissions, TenantId, UnixMillis, UserId,
+    RepoId, RunnerClass, RunnerPermissions, TenantId, UnixMillis, UserId, WritePermissions,
     auth::{Namespace, Permissions, Principal, Role},
 };
 use sentinel_github::{fake::FakeGithub, workflows::BRANCH};
@@ -90,7 +90,7 @@ fn test_key() -> &'static str {
     })
 }
 
-fn snapshot(migration: MigrationPermissions, expected: u64) -> sources_forge::Snapshot<'static> {
+fn snapshot(write: WritePermissions, expected: u64) -> sources_forge::Snapshot<'static> {
     sources_forge::Snapshot {
         external_id: INSTALLATION,
         account_id: ACCOUNT,
@@ -99,7 +99,7 @@ fn snapshot(migration: MigrationPermissions, expected: u64) -> sources_forge::Sn
         suspended: false,
         permissions_valid: true,
         runner: RunnerPermissions::ALL,
-        migration,
+        write,
         expected,
     }
 }
@@ -131,8 +131,7 @@ fn deployment() -> Deployment {
             )?;
             auth::set_membership(tx, owner, tenant, root, Role::TenantAdmin)?;
             auth::create_repo(tx, owner, tenant, repo, "widget", now)?;
-            let installation =
-                sources_forge::refresh(tx, snapshot(MigrationPermissions::ALL, 0), now)?;
+            let installation = sources_forge::refresh(tx, snapshot(WritePermissions::ALL, 0), now)?;
             registration::bind_installation_trusted(tx, installation, tenant, now)?;
             let binding = Binding {
                 remote: REMOTE.into(),
@@ -597,7 +596,7 @@ fn a_repository_whose_moved_jobs_would_never_run_gets_no_pull_request() {
     refused("public");
     visible(&d.github, true);
 
-    let report = |migration| {
+    let report = |write| {
         d.store
             .writer()
             .write(move |tx| {
@@ -606,11 +605,11 @@ fn a_repository_whose_moved_jobs_would_never_run_gets_no_pull_request() {
                     [],
                     |r| r.get(0),
                 )?;
-                sources_forge::refresh(tx, snapshot(migration, expected as u64), UnixMillis::now())
+                sources_forge::refresh(tx, snapshot(write, expected as u64), UnixMillis::now())
             })
             .unwrap();
     };
-    report(MigrationPermissions::grants(true, true, false));
+    report(WritePermissions::grants(true, true, false));
     assert_eq!(
         refused("permissions")["details"]["missing"],
         json!(["workflows"])
@@ -618,7 +617,7 @@ fn a_repository_whose_moved_jobs_would_never_run_gets_no_pull_request() {
     // Reading needs none of them, and says what the write would lack.
     let (status, body) = read(&d, "");
     assert_eq!((status, &body["missing"]), (200, &json!(["workflows"])));
-    report(MigrationPermissions::ALL);
+    report(WritePermissions::ALL);
 
     let tenant = d.tenant;
     d.store

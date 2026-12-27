@@ -11,8 +11,8 @@ use crate::{
     scope::{Platform, Scope},
 };
 
-pub const FORMAT: u8 = 2;
-pub const FILES_FORMAT: u8 = 2;
+pub const FORMAT: u8 = 1;
+pub const FILES_FORMAT: u8 = 1;
 const MAGIC: &[u8; 14] = b"sentinel.cache";
 const FILES_MAGIC: &[u8; 14] = b"sentinel.files";
 pub const HEAD_BYTES: usize = 16;

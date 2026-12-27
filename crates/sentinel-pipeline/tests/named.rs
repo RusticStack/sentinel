@@ -493,12 +493,10 @@ jobs:
     )
     .unwrap();
     assert!(spec.inputs.is_empty());
-    assert_eq!(spec.format(), 6);
-    assert_eq!(spec.encode().unwrap()[0], 6);
 }
 
 #[test]
-fn a_named_pipeline_with_inputs_is_format_11_and_round_trips() {
+fn a_named_pipeline_with_inputs_round_trips() {
     let text = "schema: 1
 pipelines:
   focus:
@@ -517,10 +515,7 @@ pipelines:
     )
     .unwrap();
     spec.inputs = vec![("target".to_owned(), InputValue::Str("main".to_owned()))];
-    assert_eq!(spec.format(), 11);
-    let bytes = spec.encode().unwrap();
-    assert_eq!(bytes[0], 11);
-    let decoded = RunSpec::decode(&bytes).unwrap();
+    let decoded = RunSpec::decode(&spec.encode().unwrap()).unwrap();
     assert_eq!(decoded, spec);
     assert_eq!(decoded.pipeline.name.as_deref(), Some("focus"));
     assert_eq!(decoded.inputs, spec.inputs);

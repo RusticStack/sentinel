@@ -24,7 +24,7 @@ use sentinel_link::{
 use sentinel_pipeline::{PinnedSource, RunSpec, compile_str};
 use sentinel_protocol::cache::Trust;
 use sentinel_protocol::logs::{Frame, Stream};
-use sentinel_protocol::negotiate::{Arch, Capabilities, Hello, ProtocolVersion};
+use sentinel_protocol::negotiate::{Arch, Capabilities, Hello, ProtocolVersion, SUPPORTED_MAX};
 use sentinel_store::{
     Durability, Store,
     auth::{self, Authority, NamespaceKind, provisioning},
@@ -141,14 +141,19 @@ impl Deployment {
             sentinel_link::testing::enroll(&self.store, secret, worker, &identity).unwrap();
         }
         let config = tls::client(identity, self.controller().fingerprint()).unwrap();
-        session::connect(
+        let mut link = session::connect(
             &self.controller().local_addr().into(),
             &Default::default(),
             &config,
             worker,
             hello(),
             CAPACITY,
-        )
+        )?;
+        link.send_profile(&sentinel_protocol::negotiate::Profile {
+            disk_bytes: 64 << 30,
+            ..Default::default()
+        })?;
+        Ok(link)
     }
 
     fn run(&self, yaml: &str) -> (RunId, Vec<JobId>) {
@@ -187,8 +192,10 @@ use sentinel_core::JobId;
 fn hello() -> Hello {
     Hello {
         protocol_min: ProtocolVersion(1),
-        protocol_max: ProtocolVersion(3),
-        capabilities: Capabilities::REQUIRED.union(Capabilities::REFLINK),
+        protocol_max: SUPPORTED_MAX,
+        capabilities: Capabilities::REQUIRED
+            .union(Capabilities::OS_LINUX)
+            .union(Capabilities::REFLINK),
         arch: Arch::X86_64,
         software: "test".into(),
     }
@@ -333,17 +340,6 @@ impl WorkerProcess {
         enrollment: Option<Secret>,
         executor: Arc<Recorder>,
     ) -> WorkerProcess {
-        Self::start_version(d, identity, id, enrollment, executor, 3)
-    }
-
-    fn start_version(
-        d: &Deployment,
-        identity: Identity,
-        id: WorkerId,
-        enrollment: Option<Secret>,
-        executor: Arc<Recorder>,
-        protocol: u16,
-    ) -> WorkerProcess {
         let handle = Arc::new(worker::Handle::new());
         let events = Arc::new(Mutex::new(Vec::new()));
         let config = worker::Config {
@@ -352,11 +348,7 @@ impl WorkerProcess {
             server: d.controller().fingerprint(),
             also_pinned: Vec::new(),
             worker: id,
-            hello: {
-                let mut h = hello();
-                h.protocol_max = ProtocolVersion(protocol);
-                h
-            },
+            hello: hello(),
             capacity: CAPACITY,
             profile: sentinel_protocol::negotiate::Profile {
                 disk_bytes: 64 << 30,
@@ -453,7 +445,7 @@ fn an_enrolled_worker_heartbeats_reconnects_and_is_refused_after_revocation() {
 
     let mut link = d.connect(load(), worker, Some(&secret)).unwrap();
     assert_eq!(link.worker, worker);
-    assert_eq!(link.negotiated.protocol, ProtocolVersion(3));
+    assert_eq!(link.negotiated.protocol, SUPPORTED_MAX);
     for _ in 0..3 {
         link.beat(&Idle).unwrap();
     }
@@ -470,7 +462,7 @@ fn an_enrolled_worker_heartbeats_reconnects_and_is_refused_after_revocation() {
         dispatch::Capacity {
             cpu_millis: 4_000,
             memory_bytes: 8 << 30,
-            disk_bytes: 0
+            disk_bytes: 64 << 30
         }
     );
     eventually("fleet registration", || {
@@ -640,7 +632,7 @@ fn a_worker_from_another_release_is_refused_and_told_which_side_must_move() {
         *why,
         Rejection::UnsupportedVersion {
             supported_min: sentinel_protocol::negotiate::SUPPORTED_MIN.0,
-            supported_max: sentinel_protocol::negotiate::SUPPORTED_MAX.0,
+            supported_max: SUPPORTED_MAX.0,
             upgrade_worker: true,
         }
     );
@@ -651,10 +643,7 @@ fn a_worker_from_another_release_is_refused_and_told_which_side_must_move() {
     );
 
     // Newer than anything this controller serves (a rolled-back controller): it is the one to upgrade.
-    let ahead = offer(
-        sentinel_protocol::negotiate::SUPPORTED_MAX.0 + 1,
-        sentinel_protocol::negotiate::SUPPORTED_MAX.0 + 2,
-    );
+    let ahead = offer(SUPPORTED_MAX.0 + 1, SUPPORTED_MAX.0 + 2);
     let Error::Rejected(why) = &ahead else {
         panic!("expected a refusal, got {ahead}");
     };
@@ -764,9 +753,8 @@ fn queued_work_reaches_a_connected_worker_on_the_wake_and_completion_queues_depe
     assert_eq!(context.repo_name, "app");
     assert_eq!(context.sha, SHA);
     assert!(context.needs.is_empty() && !context.cancelled);
-    // Protocol 3 cannot carry the cache boundary, so it gets the pull-request trust class.
-    assert_eq!(context.tenant, None);
-    assert_eq!(context.trust, Trust::PullRequest);
+    assert_eq!(context.tenant, d.tenant);
+    assert_eq!(context.trust, Trust::Unprotected);
     reporter.need_spec(AttemptId::new()).unwrap();
     eventually("no spec", || recorder.specs.lock().unwrap().len() == 2);
     assert!(recorder.specs.lock().unwrap()[1].2.is_empty());
@@ -827,7 +815,9 @@ fn queued_work_reaches_a_connected_worker_on_the_wake_and_completion_queues_depe
         d.logs.tail(run, job, attempt, 0, 10, None).unwrap().gaps,
         vec![(3, 8)]
     );
-    assert!(recorder.log_ends.lock().unwrap().is_empty());
+    eventually("only the accepted end acknowledged", || {
+        recorder.log_ends.lock().unwrap().as_slice() == [attempt]
+    });
 
     recorder.release(attempt);
     for event in [
@@ -919,20 +909,19 @@ jobs:
     steps: [{ id: s, run: 'true' }]
 ";
 
-/// Starts a worker at `protocol`, runs one job to an acknowledged lease, then records a cancel and hints
+/// Starts a worker, runs one job to an acknowledged lease, then records a cancel and hints
 /// the controller just after a renewal; returns how long the cancel took to reach the worker.
-fn cancel_latency(protocol: u16) -> Duration {
+fn cancel_latency() -> Duration {
     let d = deployment();
     let secret = d.enrollment(60_000);
     let (recorder, offers) = Recorder::new();
     let id = WorkerId::new();
-    let process = WorkerProcess::start_version(
+    let process = WorkerProcess::start(
         &d,
         Identity::generate("w").unwrap(),
         id,
         Some(secret),
         Arc::clone(&recorder),
-        protocol,
     );
     let (_, ids) = d.run(ONE_JOB);
     let offer = offers.recv_timeout(Duration::from_secs(5)).unwrap().0;
@@ -963,21 +952,12 @@ fn cancel_latency(protocol: u16) -> Duration {
 }
 
 #[test]
-fn a_hinted_cancel_is_pushed_to_a_protocol_11_worker_without_waiting_for_its_heartbeat() {
-    let latency = cancel_latency(sentinel_protocol::negotiate::CANCEL_PUSH_MIN.0);
+fn a_hinted_cancel_is_pushed_without_waiting_for_its_heartbeat() {
+    let latency = cancel_latency();
     // The renewal just landed, so the next heartbeat is about HEARTBEAT_INTERVAL (5 s) away.
     assert!(
         latency < Duration::from_secs(1),
         "pushed cancel took {latency:?}"
-    );
-}
-
-#[test]
-fn an_older_worker_still_gets_a_hinted_cancel_on_its_next_heartbeat() {
-    let latency = cancel_latency(10);
-    assert!(
-        latency > Duration::from_secs(2),
-        "a protocol 10 session got the cancel in {latency:?}: something other than the heartbeat carried it"
     );
 }
 
@@ -1176,13 +1156,12 @@ fn artifact_publication_commits_and_refusals_are_terminal() {
     let secret = d.enrollment(60_000);
     let (recorder, offers) = Recorder::new();
     let id = WorkerId::new();
-    let process = WorkerProcess::start_version(
+    let process = WorkerProcess::start(
         &d,
         Identity::generate("w").unwrap(),
         id,
         Some(secret),
         Arc::clone(&recorder),
-        4,
     );
     process.wait_for("Connected", 1);
 
@@ -1196,7 +1175,6 @@ fn artifact_publication_commits_and_refusals_are_terminal() {
             .any(|h| h.attempt == offer.attempt && h.acknowledged)
     });
     let reporter = recorder.reporter.lock().unwrap().clone().unwrap();
-    assert!(reporter.artifacts());
 
     reporter.artifact_begin(offer.attempt, "dist").unwrap();
     eventually("grant", || {
@@ -1207,6 +1185,12 @@ fn artifact_publication_commits_and_refusals_are_terminal() {
             .iter()
             .any(|(a, n)| *a == offer.attempt && n == "dist")
     });
+    offer_files(
+        &reporter,
+        offer.attempt,
+        "dist",
+        &[("out/a.txt", 4, b"data")],
+    );
     reporter
         .artifact_file(offer.attempt, "out/a.txt", 4, 0o644)
         .unwrap();
@@ -1301,20 +1285,15 @@ struct Publication {
 
 /// A connected worker holding the one attempt of `ARTIFACT_PIPELINE`.
 fn artifact_session(d: &Deployment) -> Publication {
-    artifact_session_at(d, 4)
-}
-
-fn artifact_session_at(d: &Deployment, protocol: u16) -> Publication {
     let secret = d.enrollment(60_000);
     let (recorder, offers) = Recorder::new();
     let id = WorkerId::new();
-    let process = WorkerProcess::start_version(
+    let process = WorkerProcess::start(
         d,
         Identity::generate("w").unwrap(),
         id,
         Some(secret),
         Arc::clone(&recorder),
-        protocol,
     );
     process.wait_for("Connected", 1);
     let (run, _) = d.run(ARTIFACT_PIPELINE);
@@ -1327,9 +1306,7 @@ fn artifact_session_at(d: &Deployment, protocol: u16) -> Publication {
             .any(|h| h.attempt == offer.attempt && h.acknowledged)
     });
     let reporter = recorder.reporter.lock().unwrap().clone().unwrap();
-    if protocol >= sentinel_protocol::negotiate::PROFILE_MIN.0 {
-        eventually("the bulk connection", || reporter.route().attached == 1);
-    }
+    eventually("the bulk connection", || reporter.route().attached == 1);
     Publication {
         process,
         offers,
@@ -1409,21 +1386,19 @@ fn repo_quota(d: &Deployment, bytes: u64) {
 }
 
 #[test]
-fn the_run_budget_refuses_a_file_that_would_pass_it_and_releases_what_it_held() {
+fn the_run_budget_refuses_an_offer_that_would_pass_it_and_holds_nothing_for_it() {
     let d = deployment();
     d.objects.set_deployment(limits(8));
     let (process, recorder, reporter, attempt, run) = artifact_attempt(&d);
 
     reporter.artifact_begin(attempt, "dist").unwrap();
     eventually("grant", || granted(&recorder, attempt, "dist"));
-    reporter
-        .artifact_file(attempt, "out/a.txt", 4, 0o644)
-        .unwrap();
-    reporter.artifact_data(attempt, 0, b"data").unwrap();
-    // 4 bytes are held for this run; another 5 would pass the budget of 8.
-    reporter
-        .artifact_file(attempt, "out/b.txt", 5, 0o644)
-        .unwrap();
+    offer_files(
+        &reporter,
+        attempt,
+        "dist",
+        &[("out/a.txt", 4, b"data"), ("out/b.txt", 5, b"other")],
+    );
     eventually("budget verdict", || {
         verdict_seen(&recorder, attempt, "dist", session::ArtifactCode::TooLarge)
     });
@@ -1435,9 +1410,15 @@ fn the_run_budget_refuses_a_file_that_would_pass_it_and_releases_what_it_held() 
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].state, sentinel_store::artifacts::State::Failed);
 
-    // The refused artifact gave its 4 bytes back, so a whole budget's worth fits.
+    // The refused offer holds nothing, so a whole budget's worth fits.
     reporter.artifact_begin(attempt, "cov").unwrap();
     eventually("second grant", || granted(&recorder, attempt, "cov"));
+    offer_files(
+        &reporter,
+        attempt,
+        "cov",
+        &[("coverage/c.txt", 8, b"12345678")],
+    );
     reporter
         .artifact_file(attempt, "coverage/c.txt", 8, 0o644)
         .unwrap();
@@ -1458,7 +1439,7 @@ fn the_run_budget_refuses_a_file_that_would_pass_it_and_releases_what_it_held() 
 fn an_offer_past_the_run_budget_is_refused_and_the_controller_keeps_placing_work() {
     let d = deployment();
     d.objects.set_deployment(limits(8));
-    let p = artifact_session_at(&d, 12);
+    let p = artifact_session(&d);
     let offered = |path: &str, body: &[u8]| session::Offered {
         path: path.into(),
         len: body.len() as u64,
@@ -1521,12 +1502,39 @@ fn verdicts_of(recorder: &Recorder, name: &str) -> Vec<session::ArtifactCode> {
         .collect()
 }
 
+/// Offers the files of a granted artifact, each as its path, its length and the bytes its digest is taken over.
+fn offer_files(
+    reporter: &session::Reporter,
+    attempt: AttemptId,
+    name: &str,
+    files: &[(&str, u64, &[u8])],
+) {
+    let entries: Vec<session::Offered> = files
+        .iter()
+        .map(|&(path, len, body)| session::Offered {
+            path: path.into(),
+            digest: *blake3::hash(body).as_bytes(),
+            len,
+            mode: 0o644,
+        })
+        .collect();
+    reporter
+        .artifact_offer(attempt, name, &entries, true)
+        .unwrap();
+}
+
 /// Publishes `cov` in one file of 8 bytes and waits for it to be stored.
 fn publish_cov(recorder: &Recorder, reporter: &session::Reporter, attempt: AttemptId) {
     reporter.artifact_begin(attempt, "cov").unwrap();
     eventually("the next artifact's grant", || {
         granted(recorder, attempt, "cov")
     });
+    offer_files(
+        reporter,
+        attempt,
+        "cov",
+        &[("coverage/c.txt", 8, b"12345678")],
+    );
     reporter
         .artifact_file(attempt, "coverage/c.txt", 8, 0o644)
         .unwrap();
@@ -1546,6 +1554,12 @@ fn frames_behind_a_refused_artifact_are_dropped() {
     let (process, recorder, reporter, attempt, _) = artifact_attempt(&d);
     reporter.artifact_begin(attempt, "dist").unwrap();
     eventually("grant", || granted(&recorder, attempt, "dist"));
+    offer_files(
+        &reporter,
+        attempt,
+        "dist",
+        &[("out/a.txt", 9, b"123456789"), ("out/b.txt", 1, b"1")],
+    );
     reporter
         .artifact_file(attempt, "out/a.txt", 9, 0o644)
         .unwrap();
@@ -1577,6 +1591,7 @@ fn an_attempt_publishes_again_after_its_session_was_lost_mid_upload() {
     let (process, recorder, reporter, attempt, _) = artifact_attempt(&d);
     reporter.artifact_begin(attempt, "dist").unwrap();
     eventually("grant", || granted(&recorder, attempt, "dist"));
+    offer_files(&reporter, attempt, "dist", &[("out/a.txt", 8, b"1234")]);
     reporter
         .artifact_file(attempt, "out/a.txt", 8, 0o644)
         .unwrap();
@@ -1612,10 +1627,7 @@ fn an_artifact_ends_with_its_bulk_connection_and_the_session_goes_on() {
         &Default::default(),
         &tls::client(identity, d.controller().fingerprint()).unwrap(),
         worker,
-        Hello {
-            protocol_max: ProtocolVersion(12),
-            ..hello()
-        },
+        hello(),
         CAPACITY,
     )
     .unwrap();
@@ -1624,7 +1636,7 @@ fn an_artifact_ends_with_its_bulk_connection_and_the_session_goes_on() {
         ..Default::default()
     })
     .unwrap();
-    let mut bulk = link.bulk_dialer().unwrap().open().unwrap();
+    let mut bulk = link.bulk_dialer().open().unwrap();
     let carrier = bulk.sender();
     let (recorder, offers) = Recorder::new();
     let stop = std::sync::atomic::AtomicBool::new(false);
@@ -1645,6 +1657,7 @@ fn an_artifact_ends_with_its_bulk_connection_and_the_session_goes_on() {
         let reporter = recorder.reporter.lock().unwrap().clone().unwrap();
         reporter.artifact_begin(attempt, "dist").unwrap();
         eventually("grant", || granted(&recorder, attempt, "dist"));
+        offer_files(&reporter, attempt, "dist", &[("out/a.txt", 8, b"1234")]);
         reporter
             .artifact_file(attempt, "out/a.txt", 8, 0o644)
             .unwrap();
@@ -1698,7 +1711,7 @@ fn a_held_object_is_kept_until_the_artifact_that_was_told_so_is_settled() {
             })
             .unwrap()
     };
-    let p = artifact_session_at(&d, 12);
+    let p = artifact_session(&d);
     let offer = |name: &str, path: &str| {
         p.reporter.artifact_begin(p.attempt, name).unwrap();
         eventually("grant", || granted(&p.recorder, p.attempt, name));
@@ -1761,6 +1774,7 @@ fn a_committed_run_budget_refuses_the_next_artifact_at_begin() {
 
     reporter.artifact_begin(attempt, "dist").unwrap();
     eventually("grant", || granted(&recorder, attempt, "dist"));
+    offer_files(&reporter, attempt, "dist", &[("out/a.txt", 4, b"data")]);
     reporter
         .artifact_file(attempt, "out/a.txt", 4, 0o644)
         .unwrap();
@@ -1788,6 +1802,12 @@ fn the_repository_quota_binds_at_commit_not_only_at_begin() {
     // leave the repository at 8 of 6, so the commit refuses and keeps nothing.
     reporter.artifact_begin(attempt, "dist").unwrap();
     eventually("grant", || granted(&recorder, attempt, "dist"));
+    offer_files(
+        &reporter,
+        attempt,
+        "dist",
+        &[("out/a.txt", 4, b"data"), ("out/b.txt", 4, b"data")],
+    );
     for path in ["out/a.txt", "out/b.txt"] {
         reporter.artifact_file(attempt, path, 4, 0o644).unwrap();
         reporter.artifact_data(attempt, 0, b"data").unwrap();
@@ -1816,6 +1836,12 @@ fn the_repository_quota_binds_at_commit_not_only_at_begin() {
     // Exactly the quota fits.
     reporter.artifact_begin(attempt, "cov").unwrap();
     eventually("second grant", || granted(&recorder, attempt, "cov"));
+    offer_files(
+        &reporter,
+        attempt,
+        "cov",
+        &[("coverage/c.txt", 6, b"123456")],
+    );
     reporter
         .artifact_file(attempt, "coverage/c.txt", 6, 0o644)
         .unwrap();
@@ -1840,6 +1866,7 @@ fn a_repository_at_its_quota_is_refused_at_begin() {
 
     reporter.artifact_begin(attempt, "cov").unwrap();
     eventually("grant", || granted(&recorder, attempt, "cov"));
+    offer_files(&reporter, attempt, "cov", &[("coverage/c.txt", 4, b"data")]);
     reporter
         .artifact_file(attempt, "coverage/c.txt", 4, 0o644)
         .unwrap();
@@ -1865,6 +1892,7 @@ fn a_publication_racing_a_cancel_commits_nothing() {
     let (tenant, run) = (d.tenant, p.run);
     p.reporter.artifact_begin(p.attempt, "dist").unwrap();
     eventually("grant", || granted(&p.recorder, p.attempt, "dist"));
+    offer_files(&p.reporter, p.attempt, "dist", &[("out/a.txt", 4, b"data")]);
     p.reporter
         .artifact_file(p.attempt, "out/a.txt", 4, 0o644)
         .unwrap();
@@ -1885,7 +1913,9 @@ fn a_publication_racing_a_cancel_commits_nothing() {
         d.state(p.job) == JobState::Terminal(Outcome::Canceled)
     });
 
-    p.reporter.artifact_end(p.attempt, "dist").unwrap();
+    // The refusal may already have answered the data, and then there is no publication left to end.
+    let ended = p.reporter.artifact_end(p.attempt, "dist");
+    std::assert_matches!(ended, Ok(()) | Err(sentinel_link::Error::Lost));
     eventually("stale verdict", || {
         verdict_seen(&p.recorder, p.attempt, "dist", session::ArtifactCode::Stale)
     });
@@ -1915,6 +1945,7 @@ fn a_publication_after_lease_loss_commits_nothing() {
     let (tenant, run) = (d.tenant, p.run);
     p.reporter.artifact_begin(p.attempt, "dist").unwrap();
     eventually("grant", || granted(&p.recorder, p.attempt, "dist"));
+    offer_files(&p.reporter, p.attempt, "dist", &[("out/a.txt", 4, b"data")]);
     p.reporter
         .artifact_file(p.attempt, "out/a.txt", 4, 0o644)
         .unwrap();
@@ -1962,13 +1993,12 @@ fn a_crashed_publication_gives_back_its_staged_bytes_and_its_run_budget() {
     let secret = d.enrollment(60_000);
     let (recorder, offers) = Recorder::new();
     let id = WorkerId::new();
-    let process = WorkerProcess::start_version(
+    let process = WorkerProcess::start(
         &d,
         Identity::generate("w").unwrap(),
         id,
         Some(secret),
         Arc::clone(&recorder),
-        4,
     );
     process.wait_for("Connected", 1);
     let (run, ids) = d.run(PAIR_PIPELINE);
@@ -1986,6 +2016,12 @@ fn a_crashed_publication_gives_back_its_staged_bytes_and_its_run_budget() {
 
     reporter.artifact_begin(crashed.1.attempt, "dist").unwrap();
     eventually("grant", || granted(&recorder, crashed.1.attempt, "dist"));
+    offer_files(
+        &reporter,
+        crashed.1.attempt,
+        "dist",
+        &[("out/a.bin", 6, b"123")],
+    );
     reporter
         .artifact_file(crashed.1.attempt, "out/a.bin", 6, 0o644)
         .unwrap();
@@ -2021,6 +2057,12 @@ fn a_crashed_publication_gives_back_its_staged_bytes_and_its_run_budget() {
     eventually("survivor grant", || {
         granted(&recorder, survivor.1.attempt, "dist")
     });
+    offer_files(
+        &reporter,
+        survivor.1.attempt,
+        "dist",
+        &[("out/a.bin", 8, b"12345678")],
+    );
     reporter
         .artifact_file(survivor.1.attempt, "out/a.bin", 8, 0o644)
         .unwrap();
@@ -2065,40 +2107,17 @@ fn staged_bytes(d: &Deployment) -> u64 {
 }
 
 #[test]
-fn an_old_protocol_session_cannot_publish_artifacts() {
-    let d = deployment();
-    let secret = d.enrollment(60_000);
-    let (recorder, _offers) = Recorder::new();
-    let process = WorkerProcess::start_version(
-        &d,
-        Identity::generate("w").unwrap(),
-        WorkerId::new(),
-        Some(secret),
-        Arc::clone(&recorder),
-        3,
-    );
-    process.wait_for("Connected", 1);
-    eventually("reporter", || recorder.reporter.lock().unwrap().is_some());
-    let reporter = recorder.reporter.lock().unwrap().clone().unwrap();
-    assert!(!reporter.artifacts());
-    assert!(reporter.artifact_begin(AttemptId::new(), "x").is_err());
-    assert!(reporter.artifact_absent(AttemptId::new(), "x", 0).is_err());
-    process.stop().unwrap();
-}
-
-#[test]
-fn protocol5_acknowledges_the_durable_log_end() {
+fn the_durable_log_end_is_acknowledged() {
     let d = deployment();
     let secret = d.enrollment(60_000);
     let (recorder, offers) = Recorder::new();
     let id = WorkerId::new();
-    let process = WorkerProcess::start_version(
+    let process = WorkerProcess::start(
         &d,
         Identity::generate("w").unwrap(),
         id,
         Some(secret),
         Arc::clone(&recorder),
-        5,
     );
     process.wait_for("Connected", 1);
 
@@ -2112,7 +2131,6 @@ fn protocol5_acknowledges_the_durable_log_end() {
             .any(|h| h.attempt == offer.attempt && h.acknowledged)
     });
     let reporter = recorder.reporter.lock().unwrap().clone().unwrap();
-    assert_eq!(reporter.protocol(), 5);
     reporter
         .log(
             offer.attempt,
@@ -2178,7 +2196,7 @@ fn output_the_controller_has_no_room_for_is_a_declared_gap_and_the_log_still_clo
     d.logs.set_admission(Arc::new(
         Admission::with_probe(marks, move || Ok(probe.load(Ordering::SeqCst))).unwrap(),
     ));
-    let p = artifact_session_at(&d, 5);
+    let p = artifact_session(&d);
     let acked = |through| {
         p.recorder
             .log_acks
@@ -2210,7 +2228,7 @@ fn output_the_controller_has_no_room_for_is_a_declared_gap_and_the_log_still_clo
 #[test]
 fn a_damaged_log_does_not_end_the_workers_session() {
     let d = deployment();
-    let p = artifact_session_at(&d, 5);
+    let p = artifact_session(&d);
     let dir = d.logs.attempt_dir(p.run, p.job, p.attempt);
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("seg-000000"), [7u8; 64]).unwrap();
@@ -2243,18 +2261,17 @@ fn a_damaged_log_does_not_end_the_workers_session() {
 }
 
 #[test]
-fn protocol6_context_carries_the_tenant_and_derived_cache_trust() {
+fn the_context_carries_the_tenant_and_derived_cache_trust() {
     let d = deployment();
     let secret = d.enrollment(60_000);
     let (recorder, offers) = Recorder::new();
     let id = WorkerId::new();
-    let process = WorkerProcess::start_version(
+    let process = WorkerProcess::start(
         &d,
         Identity::generate("w").unwrap(),
         id,
         Some(secret),
         Arc::clone(&recorder),
-        6,
     );
     process.wait_for("Connected", 1);
 
@@ -2268,14 +2285,13 @@ fn protocol6_context_carries_the_tenant_and_derived_cache_trust() {
             .any(|h| h.attempt == offer.attempt && h.acknowledged)
     });
     let reporter = recorder.reporter.lock().unwrap().clone().unwrap();
-    assert_eq!(reporter.protocol(), 6);
     reporter.need_spec(offer.attempt).unwrap();
     eventually("spec", || !recorder.specs.lock().unwrap().is_empty());
     let (_, context, bytes) = recorder.specs.lock().unwrap()[0].clone();
     assert_eq!(RunSpec::decode(&bytes).unwrap().pipeline.jobs.len(), 3);
     let context = context.unwrap();
-    assert_eq!(context.tenant, Some(d.tenant));
-    assert_eq!(context.trust, Trust::PullRequest);
+    assert_eq!(context.tenant, d.tenant);
+    assert_eq!(context.trust, Trust::Unprotected);
     assert_eq!(context.event.name, "manual");
     assert_eq!(context.job, offer.job);
     process.stop().unwrap();
@@ -2293,6 +2309,12 @@ fn tenant_thresholds(d: &Deployment, quota: u64, soft: u8, hard: u8) {
 
 fn publish(reporter: &session::Reporter, attempt: AttemptId, name: &str, path: &str, bytes: &[u8]) {
     reporter.artifact_begin(attempt, name).unwrap();
+    offer_files(
+        reporter,
+        attempt,
+        name,
+        &[(path, bytes.len() as u64, bytes)],
+    );
     reporter
         .artifact_file(attempt, path, bytes.len() as u64, 0o644)
         .unwrap();
@@ -2454,13 +2476,10 @@ fn the_tenant_cache_gives_way_before_the_artifact_is_refused() {
             entry,
             "deps-key",
             stream.len() as u64,
-            *blake3::hash(&stream).as_bytes(),
         );
-        let mut receiving = Receiving::begin(&store_root, &upload, STORE_BUDGET_BYTES)
-            .unwrap()
-            .expect("not stored yet");
+        let mut receiving = Receiving::begin(&store_root, &upload, STORE_BUDGET_BYTES).unwrap();
         receiving.push(0, &stream).unwrap();
-        receiving.end(upload.digest).unwrap();
+        receiving.end(*blake3::hash(&stream).as_bytes()).unwrap();
     }
     let entry_of = |scope: &Scope| scope.entry_dir(&store_root, "deps-key");
     assert!(entry_of(&ours).exists() && entry_of(&elsewhere).exists());

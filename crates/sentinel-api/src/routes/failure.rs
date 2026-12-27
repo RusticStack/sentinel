@@ -423,10 +423,6 @@ fn failure_log_page(
         .logs
         .tail_page(run, job, attempt, after, page, step)
         .or_else(|error| match error {
-            StoreError::NotFound => state.logs.tail_legacy_page(attempt, after, page, step),
-            other => Err(other),
-        })
-        .or_else(|error| match error {
             StoreError::NotFound => Ok(logs::Tail {
                 frames: Vec::new(),
                 first_line: None,

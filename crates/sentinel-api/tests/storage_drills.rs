@@ -293,8 +293,8 @@ impl Api {
                         fingerprint: Secret::generate().digest(),
                         name: "w",
                         negotiated: Negotiated {
-                            protocol: ProtocolVersion(4),
-                            capabilities: Capabilities::REQUIRED,
+                            protocol: ProtocolVersion(1),
+                            capabilities: Capabilities::REQUIRED.union(Capabilities::OS_LINUX),
                             arch: Arch::X86_64,
                         },
                     },
@@ -306,7 +306,7 @@ impl Api {
                     Capacity {
                         cpu_millis: 4_000,
                         memory_bytes: 8 << 30,
-                        disk_bytes: 0,
+                        disk_bytes: 64 << 30,
                     },
                 )?;
                 // By name: an earlier job whose offer lapsed is back in the queue, ahead of this one.

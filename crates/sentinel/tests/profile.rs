@@ -241,7 +241,6 @@ fn credentials(n: u64, access_left_ms: i64) -> Credentials {
         access: token("sntl_at_", n),
         access_expires_ms: (now + access_left_ms).max(0) as u64,
         refresh_expires_ms: (now + 86_400_000) as u64,
-        grant: None,
     }
 }
 
@@ -1326,6 +1325,13 @@ fn a_tampered_profile_is_refused_before_any_request() {
     assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
     assert!(stderr(&output).contains("issuer"), "{}", stderr(&output));
 
+    tamper(&|p| p.store = Backend::Os);
+    let error = config.handle(None).unwrap_err();
+    assert!(
+        error.message.contains("no credential-store key"),
+        "{}",
+        error.message
+    );
     tamper(&|p| p.key = Some("sentinel:http://127.0.0.1:1:other:0123456789abcdef".into()));
     assert_eq!(config.handle(None).unwrap_err().exit, Exit::Usage);
     let edited = config.load().unwrap().profiles["default"].clone();
@@ -1395,200 +1401,6 @@ fn windows_a_preexisting_configuration_directory_others_can_modify_is_refused() 
     let output = run(&shared, &["doctor", "--json"]);
     let report: Value = serde_json::from_slice(&output.stdout).unwrap_or_default();
     assert_eq!(report["checks"][0]["ok"], true, "{}", stderr(&output));
-}
-
-#[cfg(windows)]
-#[test]
-fn windows_a_legacy_shared_entry_moves_to_its_directory_or_is_left_to_its_owner() {
-    use sentinel::keystore::windows;
-    struct Cleanup(Vec<String>);
-    impl Drop for Cleanup {
-        fn drop(&mut self) {
-            for key in &self.0 {
-                let _ = windows::delete(key);
-            }
-        }
-    }
-    let grant = Arc::new(Mutex::new("grt_seeded"));
-    let answering = Arc::clone(&grant);
-    let calls = Arc::new(AtomicUsize::new(0));
-    let counted = Arc::clone(&calls);
-    let server = oauth_server(move |_| {
-        let n = counted.fetch_add(1, Ordering::SeqCst) as u64;
-        (200, tokens_json(10 + n, *answering.lock().unwrap()))
-    });
-    let legacy = keystore::key(&server.url, "default");
-    let blob = |creds: &Credentials| serde_json::to_vec(creds).unwrap();
-    let legacy_profile = |config: &Config| {
-        let entry = Profile {
-            server: server.url.clone(),
-            issuer: server.url.clone(),
-            client_id: "sentinel-cli".into(),
-            user: "usr_0123456789abcdef0123456789".into(),
-            username: None,
-            grant: "grt_seeded".into(),
-            scopes: "runs:read".into(),
-            tenant: None,
-            store: Backend::Os,
-            key: None,
-            created_ms: 0,
-        };
-        let stored = entry.clone();
-        config
-            .update(|p| {
-                p.profiles.insert("default".into(), stored);
-                p.current = Some("default".into());
-                Ok(())
-            })
-            .unwrap();
-        entry
-    };
-
-    let a_dir = tempfile::tempdir().unwrap();
-    let a = config(&a_dir);
-    legacy_profile(&a);
-    let scoped = keystore::scoped_key(a.dir(), &server.url, "default");
-    let _cleanup = Cleanup(vec![legacy.clone(), scoped.clone()]);
-    windows::write(&legacy, &blob(&credentials(1, 0))).unwrap();
-    let handle = a.handle(None).unwrap().unwrap();
-    assert_eq!(
-        handle.access_token(&agent()).unwrap(),
-        token("sntl_at_", 10)
-    );
-    let moved = a.load().unwrap().profiles["default"].clone();
-    assert_eq!(moved.key.as_deref(), Some(scoped.as_str()));
-    assert_eq!(
-        windows::read(&legacy).unwrap(),
-        None,
-        "the shared entry is gone"
-    );
-    let stored = a.read_credentials("default", &moved).unwrap().unwrap();
-    assert_eq!(stored.refresh, token("sntl_rt_", 10));
-    assert_eq!(stored.grant.as_deref(), Some("grt_seeded"));
-    let again = a.handle(None).unwrap().unwrap();
-    assert_eq!(again.access_token(&agent()).unwrap(), token("sntl_at_", 10));
-
-    *grant.lock().unwrap() = "grt_other";
-    let b_dir = tempfile::tempdir().unwrap();
-    let b = config(&b_dir);
-    legacy_profile(&b);
-    windows::write(&legacy, &blob(&credentials(2, 0))).unwrap();
-    let handle = b.handle(None).unwrap().unwrap();
-    let error = handle.access_token(&agent()).unwrap_err();
-    assert_eq!(error.exit, Exit::Auth, "{}", error.message);
-    let kept: Credentials =
-        serde_json::from_slice(&windows::read(&legacy).unwrap().unwrap()).unwrap();
-    assert_eq!(kept.refresh, token("sntl_rt_", 11), "the owner's successor");
-    assert_eq!(kept.grant.as_deref(), Some("grt_other"));
-    assert!(b.load().unwrap().profiles["default"].is_legacy());
-
-    let before = calls.load(Ordering::SeqCst);
-    let handle = b.handle(None).unwrap().unwrap();
-    assert_eq!(handle.access_token(&agent()).unwrap_err().exit, Exit::Auth);
-    let output = run(b.dir(), &["auth", "logout"]);
-    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
-    assert!(server.requests("/oauth/revoke").is_empty());
-    assert_eq!(calls.load(Ordering::SeqCst), before);
-    assert!(
-        windows::read(&legacy).unwrap().is_some(),
-        "left to its owner"
-    );
-}
-
-#[cfg(windows)]
-#[test]
-fn windows_two_directories_never_refresh_one_legacy_entry_at_once() {
-    use sentinel::keystore::windows;
-    struct Cleanup(Vec<String>);
-    impl Drop for Cleanup {
-        fn drop(&mut self) {
-            for key in &self.0 {
-                let _ = windows::delete(key);
-            }
-        }
-    }
-    let calls = Arc::new(AtomicUsize::new(0));
-    let counted = Arc::clone(&calls);
-    let server = oauth_server(move |_| {
-        let n = counted.fetch_add(1, Ordering::SeqCst);
-        if n == 0 {
-            let until = Instant::now() + Duration::from_secs(1);
-            while counted.load(Ordering::SeqCst) < 2 && Instant::now() < until {
-                thread::sleep(Duration::from_millis(5));
-            }
-        }
-        (200, tokens_json(10 + n as u64, "grt_seeded"))
-    });
-    let legacy = keystore::key(&server.url, "default");
-    let legacy_profile = |config: &Config| {
-        let entry = Profile {
-            server: server.url.clone(),
-            issuer: server.url.clone(),
-            client_id: "sentinel-cli".into(),
-            user: "usr_0123456789abcdef0123456789".into(),
-            username: None,
-            grant: "grt_seeded".into(),
-            scopes: "runs:read".into(),
-            tenant: None,
-            store: Backend::Os,
-            key: None,
-            created_ms: 0,
-        };
-        config
-            .update(|p| {
-                p.profiles.insert("default".into(), entry);
-                p.current = Some("default".into());
-                Ok(())
-            })
-            .unwrap();
-    };
-    let (a_dir, b_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-    let (a, b) = (config(&a_dir), config(&b_dir));
-    legacy_profile(&a);
-    legacy_profile(&b);
-    let _cleanup = Cleanup(vec![
-        legacy.clone(),
-        keystore::scoped_key(a.dir(), &server.url, "default"),
-        keystore::scoped_key(b.dir(), &server.url, "default"),
-    ]);
-    windows::write(&legacy, &serde_json::to_vec(&credentials(1, 0)).unwrap()).unwrap();
-    let start = Arc::new(std::sync::Barrier::new(2));
-    let refresh = |config: Config| {
-        let start = Arc::clone(&start);
-        thread::spawn(move || {
-            let handle = config.handle(None).unwrap().unwrap();
-            start.wait();
-            handle.access_token(&agent())
-        })
-    };
-    let (ra, rb) = (refresh(a.clone()), refresh(b.clone()));
-    let results = [ra.join().unwrap(), rb.join().unwrap()];
-    let presented: Vec<String> = server
-        .requests("/oauth/token")
-        .iter()
-        .filter_map(|r| r.param("refresh_token"))
-        .collect();
-    let shown: Vec<String> = results
-        .iter()
-        .map(|r| match r {
-            Ok(a) => a.clone(),
-            Err(e) => e.message.clone(),
-        })
-        .collect();
-    assert_eq!(
-        presented,
-        vec![token("sntl_rt_", 1)],
-        "one presentation: {shown:?} legacy={legacy}"
-    );
-    let won = results.iter().filter(|r| r.is_ok()).count();
-    assert_eq!(won, 1, "exactly one directory refreshed");
-    for result in &results {
-        match result {
-            Ok(access) => assert_eq!(*access, token("sntl_at_", 10)),
-            Err(error) => assert_eq!(error.exit, Exit::Auth, "{}", error.message),
-        }
-    }
-    assert_eq!(windows::read(&legacy).unwrap(), None, "the entry moved");
 }
 
 fn grant_file(dir: &tempfile::TempDir, n: u64) -> String {

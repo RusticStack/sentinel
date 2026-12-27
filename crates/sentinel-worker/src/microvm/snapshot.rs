@@ -25,9 +25,8 @@ use std::{
 
 use super::{DIR, STAMP_AFTER};
 
-/// 2: the VMM runs in a chroot that is the VM's directory, so a snapshot's saved paths no longer name the
-/// worker's data directory.
-const FORMAT: u64 = 2;
+/// Changes with what a snapshot saves or where it expects to find it. A snapshot is a cache: another format is swept.
+const FORMAT: u64 = 1;
 /// A guest with more memory than this boots cold: its memory file would be written whole at every build.
 pub(super) const MAX_MEMORY_MIB: u64 = 8192;
 /// After a snapshot of a shape failed to build, the shape boots cold for this long before another try.
@@ -609,7 +608,7 @@ mod tests {
     }
 
     #[test]
-    fn a_snapshot_of_an_older_format_is_not_opened_and_is_swept_with_its_image_present() {
+    fn a_snapshot_of_another_format_is_not_opened_and_is_swept_with_its_image_present() {
         let root = tempfile::tempdir().unwrap();
         let old = format!("{KEY}-aaaaaaaaaaaaaaaa");
         let current = format!("{KEY}-bbbbbbbbbbbbbbbb");
@@ -617,7 +616,7 @@ mod tests {
         plant(root.path(), &current, 4);
         fs::write(
             dir(root.path()).join(&old).join("meta.json"),
-            br#"{"format":1,"bytes":4}"#,
+            br#"{"format":0,"bytes":4}"#,
         )
         .unwrap();
         assert!(open(root.path(), &old).is_none());

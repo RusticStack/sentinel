@@ -100,8 +100,8 @@ fn worker_on_host(
             fingerprint,
             name: "w",
             negotiated: Negotiated {
-                protocol: ProtocolVersion(12),
-                capabilities: Capabilities::REQUIRED,
+                protocol: ProtocolVersion(1),
+                capabilities: Capabilities::REQUIRED.union(Capabilities::OS_LINUX),
                 arch: Arch::X86_64,
             },
         },
