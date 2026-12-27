@@ -15,10 +15,12 @@ test("the queue says for every run why it waits, and what will not start by itse
 });
 
 test("a queue that could not be read is named and the others are shown", async ({ page, fake }) => {
-  await fake("break", { match: "queue?tenant=dana", times: 1 });
+  // The sidebar reads the same queue.
+  await fake("break", { match: "queue?tenant=dana", times: 99 });
   await page.goto("/queue");
   await expect(page.getByText("Could not read the queue of dana.")).toBeVisible();
   await expect(page.getByRole("row", { name: /acme\/app/ })).toBeVisible();
+  await fake("mend");
   await page.getByRole("button", { name: "Try again" }).click();
   await expect(page.getByText("Could not read")).toHaveCount(0);
 
