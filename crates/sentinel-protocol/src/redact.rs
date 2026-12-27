@@ -378,13 +378,19 @@ pub fn mask<'a>(bytes: &'a [u8], window: Range<usize>, spans: &[Range<usize>]) -
     Cow::Owned(out)
 }
 
+/// The line of an error output that says what happened: the last one, or what a Go program that ends in a stack trace said
+/// before it.
 pub fn excerpt(bytes: &[u8]) -> String {
     let text = String::from_utf8_lossy(bytes);
-    let line = text
-        .lines()
-        .rev()
-        .find(|l| !l.trim().is_empty())
-        .unwrap_or("");
+    let mut lines = text.lines().rev().filter(|l| !l.trim().is_empty());
+    let last = lines.next().unwrap_or("");
+    let line = if last.starts_with('\t') {
+        lines
+            .find(|l| l.starts_with("panic: ") || l.starts_with("fatal error: "))
+            .unwrap_or(last)
+    } else {
+        last
+    };
     let mut out: String = line
         .chars()
         .filter(|c| !c.is_control())
@@ -869,6 +875,9 @@ mod tests {
         assert_eq!(excerpt, "Error: step failed");
         assert_eq!(Redactor::new().excerpt(b"a\nlast\n\n", false), "last");
         assert_eq!(Redactor::new().excerpt(b"", false), "no diagnostic output");
+        let crashed = b"pulling\npanic: no such thing\n\ngoroutine 1 [running]:\nmain.main()\n\tgithub.com/x/main.go:60 +0x452\n";
+        assert_eq!(r.excerpt(crashed, false), "panic: no such thing");
+        assert_eq!(r.excerpt(b"a\n\tindented", false), "indented");
     }
 
     #[test]
