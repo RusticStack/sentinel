@@ -1172,6 +1172,7 @@ CREATE TABLE runs(
     -- The provenance's, repeated because the index below needs it beside the state.
     trigger TEXT
 ) WITHOUT ROWID;
+CREATE INDEX runs_by_tenant ON runs(tenant_id, created_ms);
 CREATE INDEX runs_by_repo ON runs(tenant_id, repo_id, created_ms);
 CREATE INDEX runs_by_sha ON runs(tenant_id, repo_id, source_sha, created_ms);
 CREATE INDEX runs_by_state ON runs(tenant_id, repo_id, state, created_ms);
@@ -1228,7 +1229,6 @@ CREATE TABLE run_provenance(
     CHECK((delivery_id IS NULL) = (provider IS NULL)),
     FOREIGN KEY(tenant_id, repo_id) REFERENCES repos(tenant_id, id)
 ) WITHOUT ROWID;
-CREATE INDEX provenance_by_repo ON run_provenance(tenant_id, repo_id, created_ms);
 CREATE INDEX provenance_by_ref ON run_provenance(tenant_id, repo_id, ref_name, created_ms)
     WHERE ref_name IS NOT NULL;
 CREATE INDEX provenance_by_pr ON run_provenance(tenant_id, repo_id, pr_number, created_ms)
