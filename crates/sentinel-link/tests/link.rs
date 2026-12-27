@@ -815,7 +815,9 @@ fn queued_work_reaches_a_connected_worker_on_the_wake_and_completion_queues_depe
         d.logs.tail(run, job, attempt, 0, 10, None).unwrap().gaps,
         vec![(3, 8)]
     );
-    assert!(recorder.log_ends.lock().unwrap().is_empty());
+    eventually("only the accepted end acknowledged", || {
+        recorder.log_ends.lock().unwrap().as_slice() == [attempt]
+    });
 
     recorder.release(attempt);
     for event in [
