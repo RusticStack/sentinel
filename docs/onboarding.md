@@ -63,7 +63,7 @@ sentinel admin source hook-token --data-dir D --actor usr_… --repo rep_…
 
 The binding JSON (remote, allowed refs, pipeline path, trust and credential) is described in [sources](sources.md#commands); a remote is `https://` or `ssh://` only. [`examples/hooks/post-receive`](../examples/hooks/post-receive) is the hook.
 
-A pull request from a fork is ignored by native intake (`fork_pr`); that is a [support limit](support-limits.md#product-limits), not a setting to change during onboarding.
+A pull request from a fork is ignored by native intake (`fork_pr`); that is a [support limit](../README.md#what-it-does), not a setting to change during onboarding.
 
 ## 5. Enroll a worker
 
@@ -168,4 +168,4 @@ What a restore keeps and loses is in [restoring](backup.md#restoring). Upgrades 
 | 10 (restore) | [backup](backup.md#tests) | The drill at the 100 GiB objective (R04, Wave 2) |
 | 1 to 10 as one sequence | **None. Blocked by: Wave 6's needs (every earlier wave)** | Everything |
 
-Limits an operator meets on this path are collected in [support limits](support-limits.md).
+Limits an operator meets on this path are collected in [support limits](../README.md#what-it-does).

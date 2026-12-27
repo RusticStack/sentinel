@@ -17,6 +17,8 @@ impl UnixMillis {
         Self(ms)
     }
 
+    /// The clock of the stored state times of runs, jobs and attempts, leases included: judge those with this, never
+    /// with `now`. Every process start anchors it again, so across a restart the values compare as wall-clock times do.
     #[must_use]
     pub fn steady() -> Self {
         static ANCHOR: OnceLock<(i64, Instant)> = OnceLock::new();

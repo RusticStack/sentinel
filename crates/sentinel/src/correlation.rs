@@ -55,6 +55,7 @@ identifier!(RunId, "run");
 identifier!(JobId, "job");
 identifier!(AttemptId, "att");
 
+/// An id that does not apply is absent from the record, never nil and never made up.
 #[derive(Clone, Copy, Debug)]
 pub struct Correlation {
     pub process_id: ProcessId,
@@ -75,6 +76,8 @@ impl Correlation {
         }
     }
 
+    /// The current span belongs to a thread: work handed to another thread or task has to take it
+    /// along, as `work::Executor::try_submit` does.
     pub fn span(&self) -> tracing::Span {
         // Context must remain available even when only error events are enabled.
         let span = tracing::error_span!("correlation",

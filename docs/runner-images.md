@@ -9,7 +9,7 @@ on disk instead of downloading it.
 
 It is a subset on purpose. GitHub's `ubuntu-24.04` image is tens of gigabytes of tools most jobs never
 call; a worker pulls its image by digest and keeps it, so every tool in it is paid for on every host.
-The subset is what the [pilot repositories](pilot-repositories.md) use, and it grows by a row in one file.
+The subset is what the repositories in [performance](performance.md) use, and it grows by a row in one file.
 
 ## The published subset
 

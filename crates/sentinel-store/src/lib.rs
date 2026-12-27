@@ -1,3 +1,6 @@
+//! The controller's metadata: SQLite in WAL mode, one thread that owns the only write connection and a small pool of
+//! read-only connections.
+
 pub mod artifacts;
 pub mod auth;
 pub mod auto_join;
@@ -88,7 +91,9 @@ pub enum Error {
     Transition(sentinel_core::TransitionError),
     Corrupt(&'static str),
     Spec(sentinel_pipeline::run::SpecError),
+    /// Refused before anything ran, so a retry is safe.
     WriterUnavailable,
+    /// No answer within [`WRITE_WAIT`]: the work is still queued or running and may yet commit.
     WriteAmbiguous,
     WriterPanicked,
     Overloaded,
@@ -272,6 +277,8 @@ fn configure(conn: &Connection, durability: Durability) -> Result<()> {
     register_functions(conn)
 }
 
+/// Readers need these too: explaining why a job waits runs placement's own statements, and a statement that names an
+/// unknown function does not prepare.
 pub fn register_functions(conn: &Connection) -> Result<()> {
     use rusqlite::functions::FunctionFlags;
     conn.create_scalar_function(
@@ -486,6 +493,8 @@ impl Writer {
         }
     }
 
+    /// `Ok` means committed, and with [`Durability::Full`] also synced to disk: worker acknowledgements, lease grants and
+    /// cancels are answered on the strength of it.
     pub fn write<T, F>(&self, f: F) -> Result<T>
     where
         T: Send + 'static,
@@ -604,6 +613,7 @@ pub enum Shutdown {
 }
 
 impl Store {
+    /// Copies on a connection of its own, so a large database does not hold the writer for as long as the copy takes.
     pub fn snapshot_into(&self, dest: &Path) -> Result<()> {
         let dest = dest
             .to_str()
@@ -792,6 +802,7 @@ impl Store {
     }
 }
 
+/// How long a checkpoint waits for readers. It holds the only writer meanwhile.
 pub const CHECKPOINT_BUDGET: Duration = Duration::from_millis(200);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -129,14 +129,14 @@ struct RunnerFile {
     sandbox: Option<String>,
 }
 
-/// The microVM executor's setup (plan 16.8): Firecracker, the pinned guest kernel, the static guest agent.
+/// The microVM executor's setup: Firecracker, the pinned guest kernel, the static guest agent.
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct MicrovmFile {
     firecracker: PathBuf,
     kernel: PathBuf,
     agent: PathBuf,
-    /// Start VMs from snapshots of a booted guest (default true, M06).
+    /// Start VMs from snapshots of a booted guest (default true).
     snapshots: Option<bool>,
 }
 
@@ -2711,7 +2711,7 @@ mod worker_role {
         Ok(sentinel_worker::host::report(&selection, absent.as_ref()))
     }
 
-    /// Detects the host's virtualization and picks the default executor (plan 16.8, runtime selection).
+    /// Detects the host's virtualization and picks the default executor.
     fn runtime_selection(
         preference: sentinel_worker::host::Preference,
         setup: Option<&sentinel_worker::microvm::Setup>,
