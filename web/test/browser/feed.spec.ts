@@ -47,9 +47,11 @@ test("without room for the panel a press opens the run", async ({ page }) => {
 });
 
 test("J and K move through the list and Enter opens", async ({ page }) => {
+  // From the first row, and not from the failure that is selected unasked.
   await page.goto("/runs");
   await ready(page);
   const links = page.locator(`${rows} a`);
+  await page.locator(rows).first().click({ position: { x: 300, y: 4 } });
   await page.keyboard.press("j");
   await expect(links.nth(1)).toBeFocused();
   await page.keyboard.press("j");
@@ -117,17 +119,24 @@ test("older runs join the list, up to the oldest", async ({ page }) => {
 });
 
 test("the list follows its runs, and says so when it cannot", async ({ page, fake }) => {
-  test.setTimeout(60_000);
   await page.goto("/runs");
   await ready(page);
   const live = page.locator(`[data-run="${runId(1)}"]`);
   await expect(live.getByRole("img", { name: "Running" })).toBeVisible();
   await fake("settle", { run: runId(1), jobs: { test: "failed", build: "passed" }, state: "failed" });
-  await expect(live.getByRole("img", { name: "Failed" })).toBeVisible({ timeout: 12_000 });
+  await expect(live.getByRole("img", { name: "Failed" })).toBeVisible();
+  const lost = page.getByText(/Not live since \d\d:\d\d\. Connecting again\./);
+  // The runs cannot be read: tried again until they can.
   await fake("break", { match: "/api/v1/runs?", times: 99 });
-  await expect(page.getByText(/Not live since \d\d:\d\d\. Connecting again\./)).toBeVisible({ timeout: 20_000 });
+  await fake("change", { of: ["runs"] });
+  await expect(lost).toBeVisible({ timeout: 12_000 });
   await fake("mend");
-  await expect(page.getByText(/Not live since/)).toBeHidden({ timeout: 12_000 });
+  await expect(lost).toBeHidden({ timeout: 15_000 });
+  // Nor does the stream come back at once.
+  await fake("break", { match: "/api/v1/events", times: 3 });
+  await fake("cut");
+  await expect(lost).toBeVisible();
+  await expect(lost).toBeHidden({ timeout: 15_000 });
 });
 
 test("a list that could not be read is not an empty list", async ({ page, fake }) => {
@@ -156,7 +165,8 @@ test("the list holds with awkward runs", async ({ page, fake }) => {
   for (const width of [320, 768, 1280, 1920]) {
     await page.setViewportSize({ width, height: 900 });
     await page.goto(`/runs?run=${UGLY.matrix}`);
-    await expect(page.locator(`[data-run="${UGLY.matrix}"]`)).toContainText("test, 3 of 32 failed");
+    // The streamed copy is in the document, hidden, until React has taken it.
+    await expect(page.locator(`main [data-run="${UGLY.matrix}"]`)).toContainText("test, 3 of 32 failed");
     found.push(...(await audit(page, "awkward runs")));
     // No row grows with what is in it.
     const tallest = await page.locator(rows).evaluateAll((all) => Math.max(...all.map((row) => row.getBoundingClientRect().height)));
@@ -164,4 +174,81 @@ test("the list holds with awkward runs", async ({ page, fake }) => {
   }
   expect(found).toEqual([]);
   await expect(page.getByRole("complementary", { name: "Selected run" })).toContainText("And 33 passed, 4 skipped");
+});
+
+test("the newest failure is selected until somebody chooses, and otherwise the first run", async ({ page, fake }) => {
+  await page.goto("/runs");
+  const panel = page.getByRole("complementary", { name: "Selected run" });
+  const failed = await page.locator(rows).filter({ has: page.getByRole("img", { name: /^(Failed|Timed out|Infrastructure failed)$/ }) }).first().getAttribute("data-run");
+  await expect(page.locator("[data-run][data-selected]")).toHaveAttribute("data-run", failed!);
+  await expect(panel).toContainText("Failed");
+  // Another one that fails while somebody reads does not take its place.
+  await ready(page);
+  await fake("settle", { run: runId(1), jobs: { test: "failed", build: "passed" }, state: "failed" });
+  await expect(page.locator(`[data-run="${runId(1)}"]`).getByRole("img", { name: "Failed" })).toBeVisible();
+  await expect(page.locator("[data-run][data-selected]")).toHaveAttribute("data-run", failed!);
+
+  await page.goto("/runs?state=passed");
+  await expect(page.locator(rows).first()).toHaveAttribute("data-selected");
+});
+
+test("no name of a repository is cut to make room for its number", async ({ page, fake }) => {
+  await fake("ugly");
+  for (const width of [390, 1024, 1280, 1440, 1920]) {
+    await page.setViewportSize({ width, height: 900 });
+    await page.goto("/runs");
+    const cut = await page.locator(`${rows} span[title*="/"] > :first-child`).evaluateAll((names) => names.filter((name) => name.scrollWidth > name.clientWidth).map((name) => name.textContent));
+    expect(cut, `at ${width}`).toEqual([]);
+  }
+});
+
+test("a run that passes its usual time while the page loads is no error", async ({ page, fake }) => {
+  await fake("ugly");
+  // The browser then believes that its script runs eight seconds after the server wrote the page: past the usual time
+  // of a run that the server saw before it.
+  await page.addInitScript(() => {
+    const real = performance.now.bind(performance);
+    performance.now = () => real() + 8_500;
+  });
+  await fake("usual", { run: UGLY.overdue, passed_in_ms: 5_000 });
+  await page.goto("/runs?state=active");
+  await ready(page);
+  await expect(page.locator(`[data-run="${UGLY.overdue}"]`)).toContainText("longer than usual");
+});
+
+test("a page that nobody touches asks for nothing, and reads once when something changed", async ({ page, fake }) => {
+  test.setTimeout(90_000);
+  await page.goto("/runs");
+  await ready(page);
+  // What it fetches ahead once there is time, and the stream.
+  await page.waitForTimeout(6_000);
+  const asked: string[] = [];
+  page.on("request", (request) => asked.push(new URL(request.url()).pathname));
+  await page.waitForTimeout(35_000);
+  expect(asked).toEqual([]);
+
+  // Three changes together are one read of each part that they are about.
+  for (const of of ["runs", "queue", "runs"]) await fake("change", { of: [of] });
+  await expect.poll(() => asked).toContain("/aggregate/shell");
+  await page.waitForTimeout(5_000);
+  expect(asked.filter((path) => path === "/aggregate/shell").length).toBeLessThanOrEqual(2);
+});
+
+test("a tab that nobody sees asks for nothing and catches up when it is seen", async ({ page, fake }) => {
+  await page.goto("/runs");
+  await ready(page);
+  await page.waitForTimeout(3_000);
+  const show = (state: string) =>
+    page.evaluate((to) => {
+      Object.defineProperty(document, "visibilityState", { value: to, configurable: true });
+      document.dispatchEvent(new Event("visibilitychange"));
+    }, state);
+  await show("hidden");
+  const asked: string[] = [];
+  page.on("request", (request) => asked.push(request.url()));
+  await fake("settle", { run: runId(1), jobs: { test: "failed", build: "passed" }, state: "failed" });
+  await page.waitForTimeout(7_000);
+  expect(asked).toEqual([]);
+  await show("visible");
+  await expect(page.locator(`[data-run="${runId(1)}"]`).getByRole("img", { name: "Failed" })).toBeVisible();
 });

@@ -10,6 +10,7 @@ import type {
   Host,
   Invitation,
   Member,
+  Organization,
   OrganizationAudit,
   PlatformAudit,
   PlatformStorage,
@@ -51,7 +52,9 @@ export interface Office {
   invitations: Invitation[];
   /** What the controller does with an invitation: send it, or give out its link. */
   mail: boolean;
-  settings: Record<string, object>;
+  /** Of addresses whose people join acme by themselves. */
+  domains: string[];
+  settings: Record<string, Omit<Organization, "role">>;
   sources: Record<string, Source>;
   secrets: Record<string, Secret[]>;
   allowed: Record<string, string[]>;
@@ -210,12 +213,12 @@ export function office(now = Date.now()): Office {
     queue: {
       acme: {
         jobs: [
-          waits(1, "lint", runId(4), "repo_web", 1860, { code: "no_matching_worker", cpu_short: 16_000, memory_short: 0 }),
-          waits(2, "test", runId(4), "repo_web", 1860, { code: "dependency" }),
-          waits(3, "end-to-end", runId(4), "repo_web", 1858, { code: "dependency" }),
+          waits(1, "lint", runId(4), "repo_web", 50, { code: "no_matching_worker", cpu_short: 16_000, memory_short: 0 }),
+          waits(2, "test", runId(4), "repo_web", 50, { code: "dependency" }),
+          waits(3, "end-to-end", runId(4), "repo_web", 50, { code: "dependency" }),
           waits(4, "build", LIVE, "repo_app", 95, { code: "capacity" }),
           waits(5, "deploy-to-staging-environment", LIVE, "repo_app", 95, { code: "dependency" }),
-          waits(6, "apply", runId(5), "repo_infra", 41, { code: "resource_lock", resource: "staging-database" }),
+          waits(6, "apply", runId(12), "repo_infra", 41, { code: "resource_lock", resource: "staging-database" }),
         ],
         total: 6,
         paused: null,
@@ -250,6 +253,7 @@ export function office(now = Date.now()): Office {
       { id: id("inv", 3), email: "typo@example.test", role: "reader", expires_ms: now - 30 * DAY, state: "expired" },
     ],
     mail: false,
+    domains: [],
     settings: {
       acme: { slug: "acme", kind: "organization", membership: "app", github_installation: false, created_ms: now - 200 * DAY },
       dana: { slug: "dana", kind: "personal", membership: "app", github_installation: false, created_ms: now - 190 * DAY },
@@ -411,7 +415,7 @@ export function handle(state: World, it: Office, { method, parts, query, body, h
 
   const change = method !== "GET";
   if (change) it.changes.push({ method, path, body, headers: { "if-match": headers["if-match"], "idempotency-key": headers["idempotency-key"] } });
-  const needsProof = change && (PRIVILEGED.some((each) => each.test(path)) || body?.role === "admin" || (area === "tenants" && state.me.super_admin && roleIn(a) !== "admin" && ["members", "invitations"].includes(b)));
+  const needsProof = change && (PRIVILEGED.some((each) => each.test(path)) || body?.role === "admin" || (area === "tenants" && state.me.super_admin && roleIn(a) !== "admin" && ["members", "invitations", "membership-source"].includes(b)));
 
   if (area === "queue" || (area === "workers" && !a)) {
     const slug = query.get("tenant")!;
@@ -463,7 +467,7 @@ export function handle(state: World, it: Office, { method, parts, query, body, h
   return organization();
 
   function organization(): boolean {
-    if (b === "settings") return ok({ ...settings, role: roleIn(a), ...(admin ? { auto_join: { applies: false, domains: [] } } : null) });
+    if (b === "settings") return ok({ ...settings, role: roleIn(a), ...(admin ? { auto_join: { applies: it.domains.length > 0, domains: it.domains } } : null) });
     if (b === "sync") return ok({ now_ms: now, since_ms: now - DAY, repos: a === "acme" ? it.sync : [], next: null });
     if (b === "runner-mode") {
       if (!change) return ok(it.runner);
@@ -478,6 +482,11 @@ export function handle(state: World, it: Office, { method, parts, query, body, h
     if (b === "storage") return ok(it.storage);
     if (b === "audit") return page(it.activity);
     if (b === "members") return members();
+    if (b === "membership-source") {
+      if (body.source === "github" && !settings!.github_installation) return refuse(409, "conflict", "bind an installation of a GitHub organization to the tenant first"), true;
+      settings!.membership = body.source;
+      return ok({ source: body.source });
+    }
     if (b === "invitations") {
       if (method === "GET") return ok({ invitations: it.invitations });
       if (method === "DELETE") {

@@ -283,7 +283,7 @@ test("an outage is said and mends itself", async ({ page, fake }) => {
 test("a controller that restarts is followed again without a word", async ({ page, fake }) => {
   await page.goto(`/runs/${LIVE}`);
   await expect(page.getByRole("heading", { name: "Caches" })).toBeVisible();
-  const opened = async () => (await fake("seen")).filter((each: string) => each.includes("/events")).length;
+  const opened = async () => (await fake("seen")).filter((each: string) => /\/runs\/.*\/events/.test(each)).length;
   await expect.poll(opened).toBe(1);
   await fake("stop");
   await expect.poll(opened).toBe(2);
@@ -294,7 +294,7 @@ test("a controller that restarts is followed again without a word", async ({ pag
 
 test("access that is taken away ends the updates for good", async ({ page, fake }) => {
   await page.goto(`/runs/${LIVE}`);
-  const opened = async () => (await fake("seen")).filter((each: string) => each.includes("/events")).length;
+  const opened = async () => (await fake("seen")).filter((each: string) => /\/runs\/.*\/events/.test(each)).length;
   await expect.poll(opened).toBe(1);
   await fake("revoke");
   await expect(page.getByText("Updates have stopped")).toBeVisible();

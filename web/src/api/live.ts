@@ -1,5 +1,5 @@
 /**
- * Live updates of a run and of a log, over the controller's event streams.
+ * Live updates of a run, of a log and of everything else a reader may see, over the controller's event streams.
  *
  * The rest of the interface sees two async generators. Asking for the next value is what reads on, so a reader that
  * falls behind slows the controller down instead of filling a buffer. The position passed in is the resume token:
@@ -40,6 +40,19 @@ export async function* runChanges(id: RunId, since: string, options: LiveOptions
     if (name !== "run" && name !== "finished") continue;
     yield JSON.parse(data) as RunEvent;
     if (name === "finished") return;
+  }
+}
+
+/** What the pages about work are made of. */
+export type Topic = "runs" | "queue" | "workers" | "repositories";
+
+/**
+ * What changed after `position`, for one organization or all of the reader's. Without a position it begins with the
+ * next change. A hidden tab lets go, and hears about everything at once when it is seen again.
+ */
+export async function* changes(tenant: string | null, position: string | null, options: LiveOptions): AsyncGenerator<Topic[]> {
+  for await (const { name, data } of follow(`/api/v1/events${tenant ? `?tenant=${encodeURIComponent(tenant)}` : ""}`, position ?? "", options, true)) {
+    if (name === "changed") yield (JSON.parse(data) as { of: Topic[] }).of;
   }
 }
 
@@ -138,7 +151,7 @@ export async function* events(path: string, lastId: string, signal: AbortSignal)
   };
   const response = await until(
     fetch(path, {
-      headers: { accept: "text/event-stream", "last-event-id": lastId },
+      headers: { accept: "text/event-stream", ...(lastId ? { "last-event-id": lastId } : null) },
       credentials: "same-origin",
       cache: "no-store",
       signal: AbortSignal.any([signal, silent.signal]),

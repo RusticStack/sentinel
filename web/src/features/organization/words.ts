@@ -9,4 +9,5 @@ export const ROLES: { value: Role; label: string; many: string; /** What all of 
 export const roleName = (role: string | null) => ROLES.find(({ value }) => value === role)?.label ?? "Unknown";
 
 export const memberName = (member: Member) => member.display_name || member.username || member.user;
+export const invitationsPath = (slug: string) => `/api/v1/tenants/${encodeURIComponent(slug)}/invitations`;
 export const memberPath = (slug: string, user: string) => `/api/v1/tenants/${encodeURIComponent(slug)}/members/${user}`;

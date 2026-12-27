@@ -19,7 +19,11 @@ const never = () => () => {};
 /** "8 min ago", and after a day the date in the reader's own time zone. The title has the full time. */
 export function Ago({ ms, className }: { ms: number; className?: string }) {
   // To the half minute: nobody reads it faster.
-  const at = useOverTime((time) => (time - ms < 60_000 ? Math.floor(time / 5000) * 5000 : Math.floor(time / 30_000) * 30_000));
+  const at = useOverTime((time) => {
+    // Counted from `ms`, so that an age never falls back when the step changes.
+    const step = time - ms < 60_000 ? 5000 : 30_000;
+    return ms + Math.floor((time - ms) / step) * step;
+  });
   // The server does not know the zone. The browser puts its own in once it has taken the page over.
   const local = useSyncExternalStore(never, () => true, () => false);
   const zone = local ? new Date(ms).getTimezoneOffset() * -60_000 : 0;

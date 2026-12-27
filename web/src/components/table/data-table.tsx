@@ -81,7 +81,7 @@ export function DataTable<T>({ label, columns, groups, rowKey, mark, selected }:
               aria-selected={selected?.(row) || undefined}
               className={cn("max-md:relative max-md:flex max-md:min-h-13 max-md:flex-wrap max-md:content-center max-md:items-center max-md:gap-x-1 max-md:border-b max-md:px-(--gutter) max-md:py-2 max-md:after:order-1 max-md:after:h-0 max-md:after:basis-full max-md:after:content-[''] max-md:has-data-[phone=menu]:pr-15", mark && "max-md:pl-[calc(var(--gutter)+1.625rem)]")}
             >
-              <TableCell role="rowheader" className={cn(line, "font-medium max-md:min-w-0 max-md:flex-1", mark && "max-md:-ml-6.5")}>
+              <TableCell role="rowheader" className={cn(line, "font-medium max-md:min-w-0 max-md:grow max-md:basis-12", mark && "max-md:-ml-6.5")}>
                 {mark ? (
                   <span className="flex min-w-0 items-center gap-2.5 *:[svg]:size-4 *:[svg]:shrink-0">
                     {mark(row)}

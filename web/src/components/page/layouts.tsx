@@ -13,7 +13,7 @@ export function WithRail({ layout = "detail", rail, children }: { layout?: keyof
   return (
     <div className={cn("grid border-t xl:flex-1", SPLITS[layout])}>
       <div className="min-w-0">{children}</div>
-      <aside className="grid min-w-0 content-start border-t max-xl:md:grid-cols-2 max-xl:md:*:border-t-0 max-xl:md:*:even:border-l xl:border-t-0 xl:border-l">{rail}</aside>
+      <aside className="grid min-w-0 content-start border-t max-xl:md:grid-cols-2 max-xl:md:*:border-t-0! max-xl:md:*:even:border-l xl:border-t-0 xl:border-l">{rail}</aside>
     </div>
   );
 }

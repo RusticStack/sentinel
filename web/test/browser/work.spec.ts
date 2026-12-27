@@ -2,39 +2,6 @@ import { attemptId, FAILED, FAILED_ATTEMPT } from "../fake/data.ts";
 import { DRAINING_WORKER, HIDDEN_WORKER, REMOTE_WORKER } from "../fake/office.ts";
 import { expect, test } from "./base.ts";
 
-test("the queue says for every run why it waits, and what will not start by itself", async ({ page }) => {
-  await page.goto("/queue");
-  const row = page.getByRole("row", { name: /acme\/storefront-web/ });
-  await expect(row).toContainText("no worker is large enough, the closest is 16 cores short");
-  await expect(row).toContainText("2 jobs: waiting for other jobs of the run");
-  await expect(page.getByText("6 jobs waiting in 3 runs.")).toBeVisible();
-  await page.getByLabel("Organization").selectOption("dana");
-  await page.getByRole("button", { name: "Show" }).click();
-  await expect(page.getByText("Nothing is waiting.")).toBeVisible();
-  await expect(page).toHaveURL(/org=dana/);
-});
-
-test("a queue that could not be read is named and the others are shown", async ({ page, fake }) => {
-  await fake("break", { match: "queue?tenant=dana", times: 1 });
-  await page.goto("/queue");
-  await expect(page.getByText("Could not read the queue of dana.")).toBeVisible();
-  await expect(page.getByRole("row", { name: /acme\/app/ })).toBeVisible();
-  await page.getByRole("button", { name: "Try again" }).click();
-  await expect(page.getByText("Could not read")).toHaveCount(0);
-
-  await fake("break", { match: "/queue", times: 99 });
-  await page.reload();
-  await expect(page.getByText("Could not read the queue of acme.")).toBeVisible();
-  await expect(page.getByText("Nothing is waiting.")).toHaveCount(0);
-});
-
-test("a pause is said", async ({ page, fake }) => {
-  await fake("office", { set: { queue: { acme: { jobs: [], total: 0, paused: "disk_below_watermark" }, dana: { jobs: [], total: 0, paused: null } } } });
-  await page.goto("/queue");
-  await expect(page.getByText("No new work starts at the moment.")).toBeVisible();
-  await expect(page.getByText("the controller is short of disk space")).toBeVisible();
-});
-
 test("job durations lead to one job, and two of its attempts to a comparison", async ({ page }) => {
   await page.goto("/history");
   await page.getByLabel("Repository").selectOption("acme/app");
@@ -106,7 +73,7 @@ test("workers are listed once with their state and load", async ({ page }) => {
   await expect(page.getByRole("row", { name: /arm-1/ })).toContainText("Offline");
   await expect(page.getByRole("link", { name: "Add worker" })).toHaveCount(0);
   await page.getByRole("link", { name: "build-2" }).click();
-  await expect(page.getByText("Draining")).toBeVisible();
+  await expect(page.getByRole("main").getByText("Draining")).toBeVisible();
   // Its controls and limits are the platform's.
   await expect(page.getByRole("button", { name: "Resume" })).toHaveCount(0);
   await expect(page.getByRole("heading", { name: "Limits" })).toHaveCount(0);
@@ -237,9 +204,11 @@ test("adding workers is not there for anybody else", async ({ page }) => {
 test("every reason to wait and every state of a worker has words", async ({ page, fake }) => {
   await fake("office", { platform: true, everything: true });
   await page.goto("/queue");
-  for (const words of ["is large enough", "enough scratch disk", "are offline", "processor architecture", "labels it asks for", "Linux in a microVM", "held back by policy", "staging-database", "short of disk space", "its concurrency group is full", "next to start"]) {
+  for (const words of ["is large enough", "enough scratch disk", "are offline", "processor architecture", "labels it asks for", "Linux in a microVM", "held back by policy", "staging-database", "short of disk space"]) {
     await expect(page.getByRole("main").getByText(words).first()).toBeVisible();
   }
+  await page.getByRole("region", { name: "Start by themselves" }).getByRole("listitem").click({ position: { x: 300, y: 4 } });
+  for (const words of ["its concurrency group is full", "next to start"]) await expect(page.getByRole("main").getByText(words)).toBeVisible();
   await page.goto("/workers");
   for (const name of ["unfit-1", "leaving-1", "capped-1", "older-1", "silent-1"]) {
     await page.getByRole("link", { name, exact: true }).click();

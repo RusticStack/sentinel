@@ -5,7 +5,7 @@
  */
 import type { FailureReason, Failure, JobState, Outcome, Pipeline, RepositorySummary, RunState } from "../../src/api/types.ts";
 import type { Host } from "../../src/api/administration.ts";
-import { attemptId, FAILED_ATTEMPT, type HeldJob, type HeldRun, IMAGE, job, type Origin, pull, push, run, runId, schedule, type World } from "./data.ts";
+import { attemptId, FAILED_ATTEMPT, type HeldJob, type HeldRun, IMAGE, LIVE, job, type Origin, pull, push, run, runId, schedule, type World } from "./data.ts";
 import { GrowingLog } from "./log.ts";
 import type { Office } from "./office.ts";
 
@@ -238,7 +238,7 @@ export function uglify(state: World, books: Office, { workers = 40, repositories
     const part = (cpu: number) => ({ cpu_millis: cpu * 1000, memory_bytes: cpu * 4 * GIB, disk_bytes: cpu * 10 * GIB });
     return {
       ...like,
-      ...{ id: id(n), name: ["build", "arm", "hetzner-fsn1-dedicated-builder", "home-nuc"][n % 4]! + `-${n + 1}`, pool: n % 3 ? "pool_shared" : "pool_acme", arch: n % 4 === 1 ? "aarch64" : "x86_64" },
+      ...{ id: id(n), name: ["build", "arm", "machine-room-2-dedicated-builder", "home-nuc"][n % 4]! + `-${n + 1}`, pool: n % 3 ? "pool_shared" : "pool_acme", arch: n % 4 === 1 ? "aarch64" : "x86_64" },
       ...{ connected: !offline, draining, software: n % 13 === 5 ? "sentinel 0.1.9" : like.software, last_seen_ms: offline ? now - 5 * 3_600_000 : now - 2000, transport: offline ? null : like.transport },
       ...(draining ? { draining_since_ms: now - 20 * MINUTE } : null),
       ...{ held_attempts: offline ? 0 : Math.ceil(busy / 4), held: part(offline ? 0 : busy), free: part(offline ? 0 : cores - busy), capacity: part(cores) },
@@ -254,8 +254,13 @@ export function uglify(state: World, books: Office, { workers = 40, repositories
   });
   const waiting = state.runs.get(UGLY.waiting)!.run;
   books.queue.acme!.jobs.unshift(
-    { job: waiting.jobs[0]!.id, name: "image", run: waiting.id, repo: "repo_infra", age_ms: 6 * MINUTE, reason: { code: "no_matching_worker", cpu_short: 0, memory_short: 16 * GIB } },
+    { job: waiting.jobs[0]!.id, name: "image", run: waiting.id, repo: "repo_infra", age_ms: 6 * MINUTE, reason: { code: "label_missing" } },
     { job: waiting.jobs[1]!.id, name: "publish", run: waiting.id, repo: "repo_infra", age_ms: 6 * MINUTE, reason: { code: "dependency" } },
   );
   books.queue.acme!.total += 2;
+  // The machines are larger here, and the largest are taken.
+  state.pipelines.set(LIVE, structuredClone(state.pipelines.get(LIVE)!));
+  Object.assign(state.pipelines.get(LIVE)!.jobs.find(({ name }) => name === "build")!, { cpu_millis: 120_000, memory_bytes: 128 * GIB });
+  for (const worker of books.workers) if (worker.capacity!.cpu_millis === 128_000 && worker.connected && worker.held.cpu_millis < 12_000) Object.assign(worker, { held: { cpu_millis: 32_000, memory_bytes: 128 * GIB, disk_bytes: 320 * GIB }, free: { cpu_millis: 96_000, memory_bytes: 384 * GIB, disk_bytes: 960 * GIB } });
+  state.pipelines.get(runId(4))!.jobs[0]!.cpu_millis = 144_000;
 }

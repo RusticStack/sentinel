@@ -123,13 +123,16 @@ test.describe("as an administrator", () => {
 
   test("a member is added by ID and removed after a warning", async ({ page }) => {
     await page.goto(org("/members"));
-    await page.getByRole("button", { name: "Add member" }).click();
-    const adding = page.getByRole("dialog", { name: "Add a member to acme" });
-    const field = adding.getByLabel("User ID");
-    const add = adding.getByRole("button", { name: "Add member" });
+    await page.getByRole("button", { name: "Add people" }).click();
+    const adding = page.getByRole("dialog", { name: "Add people to acme" });
+    const field = adding.getByLabel("Email address or user ID");
+    const add = adding.getByRole("button", { name: "Add", exact: true });
     await field.fill("rui");
     await add.click();
-    await expect(field).toHaveAccessibleDescription(/This is not a user ID/);
+    await expect(field).toHaveAccessibleDescription(/A name is not enough/);
+    await field.fill("usr_00000000");
+    await add.click();
+    await expect(field).toHaveAccessibleDescription(/Part of this ID is missing/);
     await field.fill("usr_00000000-0000-4000-8000-000000000000");
     await add.click();
     await expect(field).toHaveAccessibleDescription(/No active account has this ID/);
@@ -179,29 +182,68 @@ test.describe("as an administrator", () => {
     await expect(rows).toHaveCount(140);
   });
 
-  test("an invitation gives its link once when the controller sends no email", async ({ page, fake }) => {
-    await page.goto(org("/invitations"));
-    await page.getByLabel("Email address").fill("kim@example.test");
-    await page.getByRole("button", { name: "Invite" }).click();
+  test("an address gets an invitation, as a link where the controller sends no email", async ({ page, fake }) => {
+    await page.goto(org("/members"));
+    const invitations = page.getByRole("navigation", { name: "Pages of acme" }).getByRole("link", { name: /^Invitations/ });
+    await expect(invitations).toHaveText("Invitations1");
+    const invite = async (email: string) => {
+      await page.getByRole("button", { name: "Add people" }).click();
+      const adding = page.getByRole("dialog", { name: "Add people to acme" });
+      await adding.getByLabel("Email address or user ID").fill(email);
+      await adding.getByRole("radio", { name: /^Operator/ }).check();
+      await adding.getByRole("button", { name: "Add", exact: true }).click();
+    };
+    await invite("kim@example.test");
     const link = page.getByRole("dialog", { name: "Send this link to kim@example.test" });
     await expect(link).toContainText("/invitations/accept#token=sntl_");
     // It would be gone for good.
     await page.keyboard.press("Escape");
     await page.keyboard.press("Escape");
     await expect(link).toBeVisible();
-    await link.getByRole("button", { name: "Done" }).click();
-    await expect(link.getByText("Save them first.")).toBeVisible();
-    await link.getByRole("checkbox").check();
-    await link.getByRole("button", { name: "Done" }).click();
+    await link.getByRole("button", { name: "I have the link" }).click();
     await expect(link).toBeHidden();
+    await expect(invitations).toHaveText("Invitations2");
+    expect((await fake("changes")).at(-1).body).toEqual({ email: "kim@example.test", role: "operator", expires_in_secs: 7 * 86_400 });
+
+    await invitations.click();
+    await expect(page.getByRole("row", { name: /kim@example.test/ })).toContainText("6 days left");
     await page.getByRole("button", { name: "Withdraw the invitation of kim@example.test" }).click();
-    await page.getByRole("dialog").getByRole("button", { name: "Withdraw" }).click();
+    await page.getByRole("alertdialog").getByRole("button", { name: "Withdraw" }).click();
     await expect(page.getByRole("row", { name: /kim@example.test/ })).toContainText("Withdrawn");
+    await expect(invitations).toHaveText("Invitations1");
 
     await fake("office", { set: { mail: true } });
-    await page.getByLabel("Email address").fill("lee@example.test");
-    await page.getByRole("button", { name: "Invite" }).click();
-    await expect(page.getByText("The invitation is on its way to lee@example.test.")).toBeVisible();
+    await invite("lee@example.test");
+    await expect(page.getByText("An invitation is on its way to lee@example.test.")).toBeVisible();
+  });
+
+  test("a changed role is taken back from the message", async ({ page, fake }) => {
+    await page.goto(org("/members"));
+    await page.getByRole("button", { name: "Operator, role of Rui Tavares" }).click();
+    await page.getByRole("menuitemradio", { name: /^Reader/ }).click();
+    await expect(page.getByText("Rui Tavares is now a reader.")).toBeVisible();
+    await page.getByRole("button", { name: "Undo" }).click();
+    await expect(page.getByText("Rui Tavares is now an operator.")).toBeVisible();
+    await expect(page.getByRole("button", { name: "Operator, role of Rui Tavares" })).toBeVisible();
+    expect((await fake("changes")).map(({ body }: { body: unknown }) => body)).toEqual([{ role: "reader" }, { role: "operator" }]);
+  });
+
+  test("the members can come from GitHub once it is connected", async ({ page, fake }) => {
+    await fake("office", { set: { domains: ["example.test"] } });
+    await page.goto(org("/members"));
+    await expect(page.getByText("Whoever confirms an address at example.test joins as a reader.")).toBeVisible();
+    const choose = async () => {
+      await page.getByRole("button", { name: "Change who may join" }).click();
+      await page.getByRole("radio", { name: /^GitHub decides/ }).check();
+      await page.getByRole("button", { name: "Save" }).click();
+    };
+    await choose();
+    await expect(page.getByRole("alert").filter({ hasText: "is not connected to an organization on GitHub yet" })).toBeVisible();
+    await page.keyboard.press("Escape");
+    await fake("office", { set: { settings: { acme: { slug: "acme", kind: "organization", membership: "app", github_installation: true, created_ms: 1 } } } });
+    await choose();
+    await expect(page.getByText("Members and their roles come from the organization on GitHub.")).toBeVisible();
+    await expect(page.getByRole("button", { name: "Add people" })).toHaveCount(0);
   });
 
   test("access to a repository starts from nothing chosen", async ({ page, fake }) => {
@@ -374,11 +416,10 @@ test("a platform administrator from outside gives a reason first", async ({ page
   await remove();
   const dialog = page.getByRole("alertdialog", { name: "Remove Rui Tavares from acme?" });
   await dialog.getByRole("button", { name: "Remove" }).click();
-  await expect(dialog.getByRole("alert")).toHaveText("Give your reason at the top of the page first.");
+  await expect(dialog.getByRole("alert")).toHaveText("Give your reason first.");
+  await expect(dialog.getByLabel("Your reason")).toBeFocused();
   expect(await fake("changes")).toEqual([]);
-  await page.keyboard.press("Escape");
-  await page.getByLabel("Your reason").fill("their account was taken over");
-  await remove();
+  await dialog.getByLabel("Your reason").fill("their account was taken over");
   await dialog.getByRole("button", { name: "Remove" }).click();
   const proof = page.getByRole("dialog", { name: "Confirm that it is you" });
   await proof.getByLabel("Your password").fill("correct horse");

@@ -3,7 +3,7 @@ import { cn } from "@/lib/utils";
 import { ChevronRightIcon } from "./icons";
 import { Link } from "./link";
 
-/** The way here. Its last entry, `BreadcrumbPage`, gives way before the ones above it do. */
+/** The way here. Its last entry, `BreadcrumbPage`, gives way before the ones above it do, but on a phone after them. */
 export function Breadcrumb({ className, children }: { className?: string; children: ReactNode }) {
   return (
     <nav aria-label="Breadcrumb" data-slot="breadcrumb" className={cn("min-w-0", className)}>
@@ -14,9 +14,9 @@ export function Breadcrumb({ className, children }: { className?: string; childr
 
 export function BreadcrumbLink({ className, ...props }: ComponentProps<typeof Link>) {
   return (
-    <li className="flex shrink-0 items-center gap-1.5">
-      <Link className={cn("text-muted-foreground transition-colors hover:text-foreground", className)} {...props} />
-      <ChevronRightIcon className="size-3.5 text-faint" />
+    <li className={cn("flex min-w-0 shrink-[8] items-center gap-1.5 sm:shrink-0", className)}>
+      <Link className="truncate text-muted-foreground transition-colors hover:text-foreground" {...props} />
+      <ChevronRightIcon className="size-3.5 shrink-0 text-faint" />
     </li>
   );
 }

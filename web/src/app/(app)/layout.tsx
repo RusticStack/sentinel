@@ -7,10 +7,10 @@ import { SIDEBAR_COOKIE, ZONE_COOKIE, zoneOf } from "@/components/shell/cookies"
 import { Host } from "@/components/shell/host";
 import { LiveStanding } from "@/components/shell/live";
 import { type Reader, Sidebar } from "@/components/shell/sidebar";
-import { standing } from "@/components/shell/standing";
+import { type ShellParts, shellPath, TOPICS } from "@/components/shell/standing";
 import { placesFor } from "@/lib/nav";
 import { organizationHref } from "@/lib/places";
-import { read, required, session } from "@/server/controller";
+import { readAggregate, required, session } from "@/server/controller";
 import { scope } from "@/server/scope";
 import { Problem } from "@/ui/load";
 import { ZoneOf } from "@/lib/zone";
@@ -47,7 +47,7 @@ export default async function AppLayout({ children }: { children: ReactNode }) {
       <a href="#main" className="fixed top-2 left-2 z-50 -translate-y-20 rounded-md bg-primary px-3 py-2 font-medium text-primary-foreground focus:translate-y-0">
         Skip to content
       </a>
-      <LiveStanding first={standing(read, reads)} chosen={reads}>
+      <LiveStanding first={readAggregate<ShellParts>(shellPath(TOPICS, reads)).then((answer) => (answer.ok ? answer.value : {}))} chosen={reads} at={Date.now()} position={me.changes ?? null}>
         <aside aria-label="Sidebar" className="sidebar fixed inset-y-0 left-0 z-40 w-(--sidebar-width) max-md:hidden">
           {sidebar}
         </aside>

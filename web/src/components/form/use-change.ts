@@ -7,6 +7,9 @@ import { withStepUp } from "./step-up";
 import { sentence } from "@/components/page/load";
 import { toast } from "./messages";
 
+/** What to report once a change is made, and how to take it back where that is possible. */
+export type Done = string | { text: string; undo: () => void };
+
 export const why = (fault: Fault) => sentence(explain(fault));
 
 /**
@@ -20,7 +23,7 @@ export function useChange() {
 
   /** For a form or a dialog, which shows a refusal in its own place. `done` is what to report. */
   const send = useCallback(
-    async <T>(key: string, path: string, options: Change, done?: string): Promise<Loaded<T>> => {
+    async <T>(key: string, path: string, options: Change, done?: Done): Promise<Loaded<T>> => {
       if (running.current) return { ok: false, error: { status: 0, code: "declined", message: "Another change is still running." } };
       running.current = true;
       setBusy(key);
@@ -28,7 +31,8 @@ export function useChange() {
       running.current = false;
       setBusy(null);
       if (result.ok) {
-        if (done) toast("done", done);
+        if (typeof done === "string") toast("done", done);
+        else if (done) toast("done", done.text, done.undo);
         router.refresh();
       }
       return result;
@@ -38,7 +42,7 @@ export function useChange() {
 
   /** For a single button: a refusal is reported beside the page, after `undone`, which says what did not happen. */
   const press = useCallback(
-    async (key: string, path: string, options: Change, done: string, undone: string) => {
+    async (key: string, path: string, options: Change, done: Done, undone: string) => {
       const result = await send(key, path, options, done);
       if (!result.ok) toast("failed", `${undone} ${why(result.error)}`);
       return result.ok;

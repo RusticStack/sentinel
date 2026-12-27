@@ -16,12 +16,14 @@ interface ConfirmProps {
   onClose: () => void;
   /** The change takes away what opened the question: the focus goes to the page's heading instead. */
   leaves?: boolean;
+  /** A field the change needs, such as a reason. */
+  question?: ReactNode;
   /** Says what is lost and what stays. */
   children: ReactNode;
 }
 
 /** Asks before something that cannot be undone. Load it with `lazy`: most readers of a page never see it. */
-export default function Confirm({ title, action, keep = "Keep it", onConfirm, onClose, leaves, children }: ConfirmProps) {
+export default function Confirm({ title, action, keep = "Keep it", onConfirm, onClose, leaves, question, children }: ConfirmProps) {
   const [busy, setBusy] = useState(false);
   const done = useRef(false);
   useEffect(
@@ -38,6 +40,7 @@ export default function Confirm({ title, action, keep = "Keep it", onConfirm, on
           <AlertDialogTitle>{title}</AlertDialogTitle>
           <AlertDialogDescription render={<div className="flex flex-col gap-2" />}>{children}</AlertDialogDescription>
         </div>
+        {question}
         <FormProblem>{error}</FormProblem>
         <DialogFooter>
           <AlertDialogCancel>{keep}</AlertDialogCancel>
