@@ -113,7 +113,7 @@ On a worker that several organizations share, a job sees no process, file, name 
 | That an image without credentials is already there, because another job used it | yes | yes |
 | That it runs slower, or waits, because the machine is busy | yes | yes |
 
-The first four are closed by `isolation = "microvm"`. The last two cannot be hidden on one machine. Images pulled without credentials are kept once for everybody, because a store for each organization would download and hold every image again; images pulled with credentials are kept apart. A pool of its own closes both.
+`isolation = "microvm"` closes the first four, except for the address a job goes out with. The last two cannot be hidden on one machine. Images pulled without credentials are kept once for everybody, because a store for each organization would download and hold every image again; images pulled with credentials are kept apart. A pool of its own closes both.
 
 ## Caches
 
