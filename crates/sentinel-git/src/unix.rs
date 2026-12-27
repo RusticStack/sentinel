@@ -102,17 +102,20 @@ impl ExitWatch {
     }
 }
 
+/// Waits for the child until `until`, and with `cancelable` only as long as a cancel may go unnoticed.
 pub fn wait_step(
     child: &mut Child,
     watch: &ExitWatch,
     until: Instant,
+    cancelable: bool,
 ) -> std::io::Result<Option<std::process::ExitStatus>> {
     if let Some(status) = child.try_wait()? {
         return Ok(Some(status));
     }
     let now = Instant::now();
     if now < until {
-        watch.park((until - now).min(CHECK));
+        let left = until - now;
+        watch.park(if cancelable { left.min(CHECK) } else { left });
     }
     child.try_wait()
 }
@@ -320,7 +323,7 @@ pub(crate) fn run_capped(
     let stderr = drain(child.stderr.take().expect("piped"), Capture::Tail);
     let watch = ExitWatch::of(&child);
     let status = loop {
-        match wait_step(&mut child, &watch, deadline) {
+        match wait_step(&mut child, &watch, deadline, true) {
             Ok(Some(status)) => break status,
             Ok(None) => {}
             Err(error) => {
