@@ -737,6 +737,7 @@ pub fn issue_session(
             SessionId::new().as_bytes()
         ],
     )?;
+    here(tx, user, now)?;
     crate::github_members::enqueue_user(tx, user, now)?;
     crate::auto_join::apply_if_due(tx, user, now)?;
     Ok(Issued {
@@ -792,13 +793,30 @@ pub fn refresh_due(session: &Session, policy: Policy, now: UnixMillis) -> bool {
 pub fn refresh(store: &Store, presented: &Secret, policy: Policy, now: UnixMillis) -> Result<()> {
     let digest = presented.digest();
     store.writer().write(move |tx| {
-        tx.execute(
-            "UPDATE sessions SET idle_deadline_ms = MIN(?2 + ?3, absolute_deadline_ms)
-             WHERE token_digest = ?1 AND revoked_ms IS NULL AND idle_deadline_ms > ?2",
-            params![digest.0, now.0, policy.idle_ms],
-        )?;
+        let user: Option<[u8; 16]> = tx
+            .prepare_cached(
+                "UPDATE sessions SET idle_deadline_ms = MIN(?2 + ?3, absolute_deadline_ms)
+                 WHERE token_digest = ?1 AND revoked_ms IS NULL AND idle_deadline_ms > ?2
+                 RETURNING user_id",
+            )?
+            .query_row(params![digest.0, now.0, policy.idle_ms], |r| r.get(0))
+            .optional()?;
+        if let Some(user) = user {
+            let user = UserId::from_bytes(user).map_err(|_| Error::Corrupt("user_id"))?;
+            here(tx, user, now)?;
+        }
         Ok(())
     })
+}
+
+/// Notes the day in a write the session needs anyway, and changes the row at most once a day.
+fn here(tx: &Transaction<'_>, user: UserId, now: UnixMillis) -> Result<()> {
+    tx.prepare_cached(
+        "UPDATE users SET last_here_day = ?2
+         WHERE id = ?1 AND (last_here_day IS NULL OR last_here_day < ?2)",
+    )?
+    .execute(params![user.as_bytes(), now.0.div_euclid(86_400_000)])?;
+    Ok(())
 }
 
 pub fn logout(store: &Store, presented: &Secret, now: UnixMillis) -> Result<()> {

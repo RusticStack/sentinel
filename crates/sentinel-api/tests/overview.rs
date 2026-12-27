@@ -409,6 +409,7 @@ fn a_failed_test_is_told_in_the_run_and_in_the_list() {
             "values": [{ "label": "left", "value": "2" }, { "label": "right", "value": "1" }],
             "log_seq": 2,
             "log_line": line,
+            "end_line": 2 + CARGO.matches('\n').count(),
         })
     );
     // The same line by the log's own count.
@@ -473,8 +474,29 @@ fn a_failure_nobody_recognises_gives_the_step_and_where_its_output_ends() {
     assert_eq!(plain["message"], Value::Null);
     assert_eq!(plain["step"]["exit_code"], 3);
     assert_eq!(
-        (&plain["log_seq"], &plain["log_line"]),
-        (&json!(1), &json!(2))
+        (&plain["log_seq"], &plain["log_line"], &plain["end_line"]),
+        (&json!(1), &json!(2), &json!(3))
+    );
+    let (_, shell) = of(
+        &[
+            (Stream::Stdout, b"> pnpm build\n"),
+            (Stream::Stderr, b"sh: 1: pnpm: not found\n"),
+            (Stream::Stdout, b"##[cleanup] removing workspace\n\n"),
+        ],
+        StepOutcome::Failed { code: 127 },
+    );
+    assert_eq!(
+        (&shell["log_seq"], &shell["log_line"], &shell["end_line"]),
+        (&json!(2), &json!(2), &json!(3))
+    );
+    // Nothing states an error, so no line is said to be one.
+    let (_, silent) = of(
+        &[(Stream::Stdout, b"one\ntwo\n")],
+        StepOutcome::Failed { code: 1 },
+    );
+    assert_eq!(
+        (&silent["log_seq"], &silent["log_line"], &silent["end_line"]),
+        (&Value::Null, &Value::Null, &json!(2))
     );
 
     // Out of time: what it printed before is not why it ended.
@@ -482,6 +504,8 @@ fn a_failure_nobody_recognises_gives_the_step_and_where_its_output_ends() {
     assert_eq!(timed_out["kind"], "output");
     assert_eq!(timed_out["step"]["outcome"], "timed_out");
     assert_eq!(timed_out["message"], Value::Null);
+    assert_eq!(timed_out["log_line"], Value::Null);
+    assert!(timed_out["end_line"].is_u64(), "{timed_out}");
 
     // Equal failures are equal; an exit code alone tells two others apart.
     let (_, again) = of(&[(Stream::Stdout, b"x\n")], StepOutcome::Failed { code: 3 });
@@ -931,6 +955,74 @@ fn a_tenant_narrows_the_lists_of_every_repository_and_never_widens_them() {
     }
     let (status, none) = w.get(&outsider, "/runs?tenant=acme");
     assert_eq!((status, &none["runs"]), (200, &json!([])));
+}
+
+#[test]
+fn access_to_repositories_can_be_read_by_administrators_and_by_the_person() {
+    let w = World::new();
+    let admin = w.f.auth.clone();
+    let (rui, app) = (w.f.rui, w.f.app);
+    let of_repo = "/tenants/acme/repos/app/grants";
+    let find = |body: &Value| {
+        let members = body["grants"].as_array().unwrap();
+        members
+            .iter()
+            .find(|m| m["user"] == rui.to_string())
+            .cloned()
+    };
+    let (status, before) = w.get(&admin, of_repo);
+    assert_eq!(status, 200, "{before}");
+    assert_eq!(find(&before), None);
+    let root = before["grants"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["user"] == w.f.root.to_string())
+        .unwrap();
+    assert_eq!(root["may"], json!(["read", "run", "secrets"]));
+
+    let root = Principal::new(w.f.root, P::ALL, None, None);
+    w.f.store
+        .writer()
+        .write(move |tx| authz::set_repo_grant(tx, root, app, rui, P::READ.union(P::RUN)))
+        .unwrap();
+    let (_, after) = w.get(&admin, of_repo);
+    let row = find(&after).unwrap();
+    // A reader starts no runs, whatever was given.
+    assert_eq!(
+        (&row["role"], &row["may"], &row["access"], &row["source"]),
+        (
+            &json!("reader"),
+            &json!(["read"]),
+            &json!(["read", "run"]),
+            &json!("app")
+        )
+    );
+
+    let own = w.outsider();
+    let expected = json!({
+        "user": rui.to_string(),
+        "role": "reader",
+        "repositories": [{ "name": "app", "access": ["read", "run"], "may": ["read"], "source": "app" }],
+        "next": null,
+    });
+    for (auth, whom) in [
+        (&own, "me".to_owned()),
+        (&own, rui.to_string()),
+        (&admin, rui.to_string()),
+    ] {
+        let path = format!("/tenants/acme/members/{whom}/access");
+        assert_eq!(w.get(auth, &path), (200, expected.clone()), "{whom}");
+    }
+    let member = w.f.member(rui);
+    for path in [
+        of_repo.to_owned(),
+        "/tenants/acme/repos/nothing/grants".to_owned(),
+        format!("/tenants/acme/members/{}/access", w.f.dana),
+        "/tenants/acme/members/nobody/access".to_owned(),
+    ] {
+        assert_eq!(w.get(&member, &path).0, 403, "{path}");
+    }
 }
 
 /// Somebody of an organization that may use no pool.
