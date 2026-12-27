@@ -2,11 +2,7 @@
 //! place: reading a log is not permission to read every file. The text is the repository's: it is cut to size and handed
 //! on, never run, and only to a reader of that repository, who is judged again on every request.
 
-use std::{
-    collections::VecDeque,
-    sync::{Arc, Mutex},
-    time::Duration,
-};
+use std::{sync::Arc, time::Duration};
 
 use sentinel_core::{AttemptId, RepoId, TenantId, auth::Scopes};
 use sentinel_git::{Cause, Error as GitError};
@@ -21,12 +17,12 @@ use serde_json::json;
 use crate::{
     Outbound, Sources, State, auth,
     http::Request,
+    recent::Recent,
     routes::{Route, err, id, identify, ok, store_error},
 };
 
 const MAX_FILE_BYTES: usize = 256 << 10;
 const MAX_CACHED_BYTES: usize = 8 << 20;
-const MAX_CACHED_FILES: usize = 256;
 const FETCH_BUDGET: Duration = Duration::from_secs(5);
 const MAX_PATH_BYTES: usize = 1024;
 /// Lines on either side of the one the failure names.
@@ -50,8 +46,7 @@ type File = Option<Arc<[u8]>>;
 pub(crate) struct Excerpts {
     sources: Option<Sources>,
     fetches: Outbound,
-    /// Newest last.
-    files: Mutex<VecDeque<(Key, File)>>,
+    files: Recent<Key, File, MAX_CACHED_BYTES>,
 }
 
 impl Excerpts {
@@ -59,30 +54,7 @@ impl Excerpts {
         Self {
             sources,
             fetches: Outbound::default(),
-            files: Mutex::default(),
-        }
-    }
-
-    fn held(&self, key: &Key) -> Option<File> {
-        let mut files = self.files.lock().unwrap_or_else(|p| p.into_inner());
-        let at = files.iter().position(|(k, _)| k == key)?;
-        let entry = files.remove(at)?;
-        let file = entry.1.clone();
-        files.push_back(entry);
-        Some(file)
-    }
-
-    fn keep(&self, key: Key, file: File) {
-        let mut files = self.files.lock().unwrap_or_else(|p| p.into_inner());
-        files.retain(|(k, _)| *k != key);
-        files.push_back((key, file));
-        let size = |file: &File| file.as_ref().map_or(0, |bytes| bytes.len());
-        let mut total: usize = files.iter().map(|(_, file)| size(file)).sum();
-        while files.len() > MAX_CACHED_FILES || total > MAX_CACHED_BYTES {
-            let Some((_, oldest)) = files.pop_front() else {
-                break;
-            };
-            total -= size(&oldest);
+            files: Recent::default(),
         }
     }
 }
@@ -139,7 +111,7 @@ pub(crate) fn read(state: &State, request: &Request, attempt: &str) -> Route {
         sha: of.sha,
         path,
     };
-    let file = match state.excerpts.held(&key) {
+    let file = match state.excerpts.files.held(&key) {
         Some(file) => file,
         None => {
             let slot = state.excerpts.fetches.take().ok_or_else(|| {
@@ -171,7 +143,8 @@ pub(crate) fn read(state: &State, request: &Request, attempt: &str) -> Route {
                     ));
                 }
             };
-            state.excerpts.keep(key.clone(), file.clone());
+            let size = file.as_ref().map_or(0, |bytes| bytes.len());
+            state.excerpts.files.keep(key.clone(), file.clone(), size);
             // Access may have ended while the file was on its way.
             allowed()?;
             file
@@ -218,38 +191,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn what_is_kept_is_bounded_and_belongs_to_one_organization() {
+    fn a_file_is_kept_for_one_organization() {
         let excerpts = Excerpts::new(None);
-        let key = |tenant, n: usize| Key {
+        let of = |tenant| Key {
             tenant,
             repo: RepoId::new(),
             version: 1,
             sha: "a".repeat(40),
-            path: format!("src/{n}.rs"),
+            path: "src/a.rs".into(),
         };
-        let first = key(TenantId::new(), 0);
-        excerpts.keep(first.clone(), Some(vec![0; 1024].into()));
-        assert!(excerpts.held(&first).is_some());
+        let first = of(TenantId::new());
+        excerpts
+            .files
+            .keep(first.clone(), Some(vec![0; 1024].into()), 1024);
+        assert!(excerpts.files.held(&first).is_some());
         let other = Key {
             tenant: TenantId::new(),
-            ..first.clone()
+            ..first
         };
-        assert!(excerpts.held(&other).is_none());
-        for n in 0..40 {
-            excerpts.keep(key(first.tenant, n), Some(vec![0; MAX_FILE_BYTES].into()));
-        }
-        let files = excerpts.files.lock().unwrap();
-        let held: usize = files
-            .iter()
-            .filter_map(|(_, f)| f.as_ref())
-            .map(|f| f.len())
-            .sum();
-        assert!(
-            held <= MAX_CACHED_BYTES && files.len() >= 30,
-            "{held} bytes"
-        );
-        drop(files);
-        assert!(excerpts.held(&first).is_none(), "the oldest goes first");
+        assert!(excerpts.files.held(&other).is_none());
     }
 
     #[test]

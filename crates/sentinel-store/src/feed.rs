@@ -1,8 +1,8 @@
 //! Run listings: the newest runs a principal may read, one page at a time, over one repository or all of them.
 
-use std::{fmt, str::FromStr};
+use std::{collections::BinaryHeap, fmt, str::FromStr};
 
-use rusqlite::{Connection, OptionalExtension, ToSql};
+use rusqlite::{Connection, OptionalExtension, ToSql, params};
 use sentinel_core::{
     JobState, RepoId, RunId, RunState, TenantId, UnixMillis,
     auth::{Permissions, Principal},
@@ -88,114 +88,141 @@ pub struct Page {
     pub next: Option<After>,
 }
 
-/// One statement per way to find a repository's newest runs. Each takes at most a page from the index of every
-/// repository the principal may read, so its cost is the repositories times the page, whatever the number of runs.
-/// ?1 to ?4 are the principal, ?5 the repository, ?6 and ?7 the cursor, ?8 the rows, ?9 the state, ?10 and ?11 the
-/// ref, pull request or commit range.
-macro_rules! newest {
-    ($table:literal, $id:literal, $index:literal, $where:literal) => {
+/// A way to find the newest runs. A source is a repository, or an organization to somebody who may read all of it.
+/// `heads` lists every source and when its newest run was created, and `next` reads the runs of one source behind a place,
+/// newest first. A page merges the sources, so it costs one look into an index per source and per run it holds, whatever
+/// the number of runs.
+struct Way {
+    /// ?1 to ?4 are the principal, ?5 the repository, ?6 and ?7 the cursor, ?8 the state, ?9 and ?10 what the runs are
+    /// looked up by.
+    heads: &'static str,
+    /// ?1 and ?2 are the source, ?3 the number of rows; the others are those of `heads`.
+    next: &'static str,
+}
+
+macro_rules! behind {
+    ($column:literal, $table:literal, $id:literal, $index:literal, $of:literal, $where:literal, $limit:literal) => {
         concat!(
-            "SELECT x.",
-            $id,
-            " AS id FROM ",
+            "SELECT x.created_ms",
+            $column,
+            " FROM ",
             $table,
             " x INDEXED BY ",
             $index,
-            "
-                    WHERE x.tenant_id = v.tenant_id AND x.repo_id = v.repo_id AND ",
+            " WHERE ",
+            $of,
             $where,
-            "
-                    AND (x.created_ms, x.",
+            " AND (x.created_ms, x.",
             $id,
-            ") < (?6, ?7)
-                    ORDER BY x.created_ms DESC, x.",
+            ") < (?6, ?7) ORDER BY x.created_ms DESC, x.",
             $id,
-            " DESC LIMIT ?8"
+            " DESC LIMIT ",
+            $limit
         )
     };
 }
-macro_rules! listing {
-    ($table:literal, $id:literal, $index:literal, $where:literal) => {
-        listing!($table, $id, newest!($table, $id, $index, $where))
-    };
-    ($table:literal, $id:literal, $($found:tt)+) => {
-        concat!(
-            "WITH visible(tenant_id, repo_id, slug, name) AS MATERIALIZED (",
-            repo_query!(
-                "r.tenant_id, r.id, t.slug, r.name",
-                "AND (?5 IS NULL OR r.id = ?5)"
+macro_rules! by_repo {
+    ($table:literal, $id:literal, $column:literal, $index:literal, $where:literal) => {
+        Way {
+            heads: concat!(
+                "WITH visible(tenant_id, repo_id) AS MATERIALIZED (",
+                repo_query!("r.tenant_id, r.id", "AND (?5 IS NULL OR r.id = ?5)"),
+                ") SELECT v.tenant_id, v.repo_id, (",
+                behind!(
+                    "",
+                    $table,
+                    $id,
+                    $index,
+                    "x.tenant_id = v.tenant_id AND x.repo_id = v.repo_id",
+                    $where,
+                    "1"
+                ),
+                ") FROM visible v"
             ),
-            "), page AS MATERIALIZED (
-                SELECT r.",
-            $id,
-            " AS id, r.created_ms AS at, v.tenant_id, v.slug, v.name
-                FROM visible v CROSS JOIN ",
-            $table,
-            " r
-                WHERE r.",
-            $id,
-            " IN (
-                    ",
-            $($found)+,
-            ")
-                ORDER BY r.created_ms DESC, r.",
-            $id,
-            " DESC LIMIT ?8)
-             SELECT page.id, page.at, page.slug, page.name, r.source_sha, r.created_ms, r.state,
-                p.trigger, p.ref_name, p.pr_number, d.subject, d.author, page.tenant_id,
-                r.started_ms, r.finished_ms, COALESCE(r.rerun_ms, r.created_ms), r.usual_ms, r.pipeline, q.head_ref
-             FROM page CROSS JOIN runs r ON r.id = page.id
-             LEFT JOIN run_provenance p ON p.run_id = page.id
-             LEFT JOIN webhook_deliveries d ON d.id = p.delivery_id
-             LEFT JOIN pr_deliveries q ON q.delivery_id = p.delivery_id
-             ORDER BY page.at DESC, page.id DESC"
-        )
+            next: behind!(
+                $column,
+                $table,
+                $id,
+                $index,
+                "x.tenant_id = ?1 AND x.repo_id = ?2",
+                $where,
+                "?3"
+            ),
+        }
+    };
+}
+macro_rules! by_provenance {
+    ($index:literal, $where:literal) => {
+        by_repo!("run_provenance", "run_id", ", x.run_id", $index, $where)
     };
 }
 
-const NEWEST: &str = listing!("runs", "id", "runs_by_repo", "TRUE");
-const BY_STATE: &str = listing!("runs", "id", "runs_by_state", "x.state = ?9");
-const BY_REF: &str = listing!(
-    "run_provenance",
-    "run_id",
+/// For a principal who may read every repository of its organizations (see [`READS_ALL`]).
+const NEWEST_OF_ALL: Way = Way {
+    heads: concat!(
+        "SELECT v.tenant_id, NULL, (",
+        behind!(
+            "",
+            "runs",
+            "id",
+            "runs_by_tenant",
+            "x.tenant_id = v.tenant_id",
+            "",
+            "1"
+        ),
+        ") FROM memberships v JOIN users u ON u.id = v.user_id JOIN tenants t ON t.id = v.tenant_id
+         WHERE v.user_id = ?1 AND (?3 IS NULL OR v.tenant_id = ?3)
+           AND v.role = 3 AND u.kind = 0 AND u.active = 1 AND t.active = 1"
+    ),
+    next: behind!(
+        ", x.id",
+        "runs",
+        "id",
+        "runs_by_tenant",
+        "x.tenant_id = ?1",
+        "",
+        "?3"
+    ),
+};
+const READS_ALL: &str = "SELECT NOT EXISTS(
+    SELECT 1 FROM memberships m JOIN users u ON u.id = m.user_id
+    WHERE m.user_id = ?1 AND (?2 IS NULL OR m.tenant_id = ?2) AND NOT (m.role = 3 AND u.kind = 0))";
+const NEWEST: Way = by_repo!("runs", "id", ", x.id", "runs_by_repo", "");
+const BY_STATE: Way = by_repo!("runs", "id", ", x.id", "runs_by_state", " AND x.state = ?8");
+const BY_REF: Way = by_provenance!(
     "provenance_by_ref",
-    "x.ref_name = ?10 AND (?9 IS NULL OR ?9 = (SELECT state FROM runs WHERE id = x.run_id))"
+    " AND x.ref_name = ?9 AND (?8 IS NULL OR ?8 = (SELECT state FROM runs WHERE id = x.run_id))"
 );
-const BY_PR: &str = listing!(
-    "run_provenance",
-    "run_id",
+const BY_PR: Way = by_provenance!(
     "provenance_by_pr",
-    "x.pr_number = ?10 AND (?9 IS NULL OR ?9 = (SELECT state FROM runs WHERE id = x.run_id))"
+    " AND x.pr_number = ?9 AND (?8 IS NULL OR ?8 = (SELECT state FROM runs WHERE id = x.run_id))"
 );
-// Two ways to have started a run, each with a page of its own index.
-const MINE: &str = listing!(
-    "run_provenance",
-    "run_id",
-    concat!(
-        "SELECT id FROM (",
-        newest!(
-            "run_provenance",
-            "run_id",
-            "provenance_by_actor",
-            "x.actor_user_id = ?1 AND (?9 IS NULL OR ?9 = (SELECT state FROM runs WHERE id = x.run_id))"
-        ),
-        ") UNION ALL SELECT id FROM (",
-        newest!(
-            "run_provenance",
-            "run_id",
-            "provenance_by_sender",
-            "x.sender_id = ?10 AND (?9 IS NULL OR ?9 = (SELECT state FROM runs WHERE id = x.run_id))"
-        ),
-        ")"
-    )
+const STARTED: Way = by_provenance!(
+    "provenance_by_actor",
+    " AND x.actor_user_id = ?9 AND (?8 IS NULL OR ?8 = (SELECT state FROM runs WHERE id = x.run_id))"
+);
+const SENT: Way = by_provenance!(
+    "provenance_by_sender",
+    " AND x.sender_id = ?10 AND (?8 IS NULL OR ?8 = (SELECT state FROM runs WHERE id = x.run_id))"
 );
 // Hex digits sort below 'g', so a prefix and the prefix with a 'g' bound every commit it starts.
-const BY_SHA: &str = listing!(
+const BY_SHA: Way = by_repo!(
     "runs",
     "id",
+    ", x.id",
     "runs_by_sha",
-    "x.source_sha >= ?10 AND x.source_sha < ?11 AND (?9 IS NULL OR x.state = ?9)"
+    " AND x.source_sha >= ?9 AND x.source_sha < ?10 AND (?8 IS NULL OR x.state = ?8)"
 );
+
+const LISTED_SQL: &str =
+    "SELECT t.slug, o.name, r.source_sha, r.state, r.started_ms, r.finished_ms,
+        COALESCE(r.rerun_ms, r.created_ms), r.usual_ms, r.pipeline,
+        p.trigger, p.ref_name, p.pr_number, d.subject, d.author, q.head_ref
+    FROM runs r JOIN tenants t ON t.id = r.tenant_id JOIN repos o ON o.id = r.repo_id
+    LEFT JOIN run_provenance p ON p.run_id = r.id
+    LEFT JOIN webhook_deliveries d ON d.id = p.delivery_id
+    LEFT JOIN pr_deliveries q ON q.delivery_id = p.delivery_id
+    WHERE r.id = ?1 AND r.tenant_id = ?2";
 
 pub fn page(
     conn: &Connection,
@@ -213,24 +240,35 @@ pub fn page(
             next: None,
         });
     }
+    let user = principal.user.as_bytes();
+    let tenant = principal.tenant.as_ref().map(TenantId::as_bytes);
     let number;
     let upper;
     let sender;
-    let (sql, by, to): (&str, &dyn ToSql, &dyn ToSql) = match &filter.by {
-        None if filter.state.is_some() => (BY_STATE, &None::<i64>, &None::<i64>),
-        None => (NEWEST, &None::<i64>, &None::<i64>),
+    let none = None::<i64>;
+    let (ways, by, to): (&[Way], &dyn ToSql, &dyn ToSql) = match &filter.by {
+        None if filter.state.is_some() => (&[BY_STATE], &none, &none),
+        None => {
+            let all = filter.repo.is_none()
+                && principal.repo.is_none()
+                && conn
+                    .prepare_cached(READS_ALL)?
+                    .query_row(params![user, tenant], |r| r.get(0))?;
+            let ways: &[Way] = if all { &[NEWEST_OF_ALL] } else { &[NEWEST] };
+            (ways, &none, &none)
+        }
         Some(By::Ref(name)) => {
             if name.is_empty() || name.len() > 1024 {
                 return Err(Error::InvalidInput("ref"));
             }
-            (BY_REF, name, &None::<i64>)
+            (&[BY_REF], name, &none)
         }
         Some(By::Pr(n)) => {
             number = i64::try_from(*n)
                 .ok()
                 .filter(|n| *n > 0)
                 .ok_or(Error::InvalidInput("pull request number"))?;
-            (BY_PR, &number, &None::<i64>)
+            (&[BY_PR], &number, &none)
         }
         Some(By::Sha(prefix)) => {
             if !(7..=64).contains(&prefix.len())
@@ -241,70 +279,126 @@ pub fn page(
                 return Err(Error::InvalidInput("commit prefix"));
             }
             upper = format!("{prefix}g");
-            (BY_SHA, prefix, &upper)
+            (&[BY_SHA], prefix, &upper)
         }
         Some(By::Mine) => {
             sender = conn
                 .prepare_cached(LINKED_SQL)?
-                .query_row([principal.user.as_bytes()], |r| r.get::<_, i64>(0))
+                .query_row([user], |r| r.get::<_, i64>(0))
                 .optional()?;
-            (MINE, &sender, &None::<i64>)
+            (&[STARTED, SENT], &user, &sender)
         }
     };
-    let (at, run) = after.map_or((i64::MAX, [0xff; 16]), |a| (a.at, *a.run.as_bytes()));
-    let tenant = principal.tenant.as_ref().map(TenantId::as_bytes);
+    let after = after.map_or((i64::MAX, [0xff; 16]), |a| (a.at, *a.run.as_bytes()));
     let narrowed = principal.repo.as_ref().map(RepoId::as_bytes);
     let repo = filter.repo.as_ref().map(RepoId::as_bytes);
     let state = filter.state.map(encode_run_state);
-    let params: [&dyn ToSql; 11] = [
-        principal.user.as_bytes(),
-        &Permissions::READ.bits(),
-        &tenant,
-        &narrowed,
-        &repo,
-        &at,
-        &run,
-        &(i64::from(limit) + 1),
-        &state,
-        by,
-        to,
-    ];
-    let mut stmt = conn.prepare_cached(sql)?;
-    let used = stmt.parameter_count();
-    let mut rows = stmt.query(&params[..used])?;
-    let mut runs = Vec::with_capacity(usize::from(limit).min(64));
-    let mut last = None;
-    while let Some(r) = rows.next()? {
-        if runs.len() == usize::from(limit) {
-            return Ok(Page { runs, next: last });
+
+    let mut next = Vec::with_capacity(ways.len());
+    let mut sources = Vec::new();
+    // The newest on top: a run, or below `false` a place behind which its source may hold more.
+    let mut heap = BinaryHeap::new();
+    for (way, sql) in ways.iter().enumerate() {
+        next.push(conn.prepare_cached(sql.next)?);
+        let mut heads = conn.prepare_cached(sql.heads)?;
+        let params: [&dyn ToSql; 10] = [
+            user,
+            &Permissions::READ.bits(),
+            &tenant,
+            &narrowed,
+            &repo,
+            &after.0,
+            &after.1,
+            &state,
+            by,
+            to,
+        ];
+        let used = heads.parameter_count();
+        let mut rows = heads.query(&params[..used])?;
+        while let Some(r) = rows.next()? {
+            if let Some(at) = r.get::<_, Option<i64>>(2)? {
+                heap.push((after.min((at, [0xff; 16])), false, sources.len()));
+                let (tenant, repo): ([u8; 16], Option<[u8; 16]>) = (r.get(0)?, r.get(1)?);
+                sources.push((way, tenant, repo));
+            }
         }
-        let id = RunId::from_bytes(r.get(0)?).map_err(|_| Error::Corrupt("run_id"))?;
-        last = Some(After {
-            at: r.get(1)?,
-            run: id,
-        });
-        runs.push(Listed {
-            id,
-            tenant: r.get(2)?,
-            repository: r.get(3)?,
-            sha: r.get(4)?,
-            created: UnixMillis(r.get(5)?),
-            state: decode_run_state(r.get(6)?).ok_or(Error::Corrupt("run state"))?,
-            tenant_id: TenantId::from_bytes(r.get(12)?).map_err(|_| Error::Corrupt("tenant_id"))?,
-            started: r.get::<_, Option<i64>>(13)?.map(UnixMillis),
-            finished: r.get::<_, Option<i64>>(14)?.map(UnixMillis),
-            queued: UnixMillis(r.get(15)?),
-            usual_ms: r.get(16)?,
-            pipeline: r.get(17)?,
-            head_ref: r.get(18)?,
-            trigger: r.get(7)?,
-            ref_name: r.get(8)?,
-            pr_number: r.get::<_, Option<i64>>(9)?.map(i64::unsigned_abs),
-            subject: r.get(10)?,
-            author: r.get(11)?,
+    }
+
+    let limit = usize::from(limit);
+    let mut listed = conn.prepare_cached(LISTED_SQL)?;
+    let mut page = Page {
+        runs: Vec::with_capacity(limit.min(64)),
+        next: None,
+    };
+    let mut last = None;
+    while let Some((place, is_run, source)) = heap.pop() {
+        let (way, tenant, repo) = &sources[source];
+        if !is_run {
+            // A single source is read in one go, and of many no more than they are likely to give to the page.
+            let rows = (limit + 1 - page.runs.len()).div_ceil(heap.len() + 1);
+            let params: [&dyn ToSql; 10] = [
+                tenant,
+                repo,
+                &(rows as i64),
+                &none,
+                &none,
+                &place.0,
+                &place.1,
+                &state,
+                by,
+                to,
+            ];
+            let next = &mut next[*way];
+            let used = next.parameter_count();
+            let mut found = next.query(&params[..used])?;
+            let (mut count, mut end) = (0, place);
+            while let Some(r) = found.next()? {
+                (count, end) = (count + 1, (r.get(0)?, r.get(1)?));
+                heap.push((end, true, source));
+            }
+            if count == rows {
+                heap.push((end, false, source));
+            }
+            continue;
+        }
+        // Two ways may lead to one run.
+        if last == Some(place) {
+            continue;
+        }
+        if page.runs.len() == limit {
+            page.next = page.runs.last().map(|run| After {
+                at: run.created.0,
+                run: run.id,
+            });
+            break;
+        }
+        last = Some(place);
+        let mut rows = listed.query([place.1, *tenant])?;
+        let Some(r) = rows.next()? else {
+            continue;
+        };
+        page.runs.push(Listed {
+            id: RunId::from_bytes(place.1).map_err(|_| Error::Corrupt("run_id"))?,
+            tenant_id: TenantId::from_bytes(*tenant).map_err(|_| Error::Corrupt("tenant_id"))?,
+            tenant: r.get(0)?,
+            repository: r.get(1)?,
+            sha: r.get(2)?,
+            created: UnixMillis(place.0),
+            state: decode_run_state(r.get(3)?).ok_or(Error::Corrupt("run state"))?,
+            started: r.get::<_, Option<i64>>(4)?.map(UnixMillis),
+            finished: r.get::<_, Option<i64>>(5)?.map(UnixMillis),
+            queued: UnixMillis(r.get(6)?),
+            usual_ms: r.get(7)?,
+            pipeline: r.get(8)?,
+            trigger: r.get(9)?,
+            ref_name: r.get(10)?,
+            pr_number: r.get::<_, Option<i64>>(11)?.map(i64::unsigned_abs),
+            subject: r.get(12)?,
+            author: r.get(13)?,
+            head_ref: r.get(14)?,
         });
     }
-    Ok(Page { runs, next: None })
+    Ok(page)
 }
 
 /// The GitHub account a person signed in with, the newest when there are several.
@@ -342,7 +436,7 @@ pub fn shapes(conn: &Connection, tenant: TenantId, run: RunId) -> Result<Vec<Sha
 
 #[cfg(test)]
 mod tests {
-    use rusqlite::{StatementStatus, params};
+    use rusqlite::StatementStatus;
     use sentinel_core::{JobState, Outcome, TenantId, UserId, aggregate, auth::Role};
 
     use super::*;
@@ -419,92 +513,93 @@ mod tests {
         tx.commit().unwrap();
     }
 
-    #[test]
-    fn a_page_reads_an_index_range_per_repository_whatever_the_number_of_runs() {
-        let mut w = world(20);
-        let work = |w: &World, sql: &str, by: &dyn ToSql, to: &dyn ToSql| {
-            let mut stmt = w.conn.prepare(sql).unwrap();
-            let used = stmt.parameter_count();
-            let none = None::<i64>;
-            let failed = 20;
-            let params: [&dyn ToSql; 11] = [
-                w.admin.user.as_bytes(),
-                &1,
-                &none,
-                &none,
-                &none,
-                &i64::MAX,
-                &[0xffu8; 16],
-                &51,
-                if sql == BY_STATE { &failed } else { &none },
-                by,
-                to,
-            ];
-            let mut rows = stmt.query(&params[..used]).unwrap();
-            let mut n = 0;
-            while rows.next().unwrap().is_some() {
-                n += 1;
-            }
-            drop(rows);
-            (n, stmt.get_status(StatementStatus::VmStep))
+    /// A page of 50 runs, and what SQLite did for it.
+    fn cost(w: &World, who: Principal, filter: &Filter<'_>, ways: &[Way]) -> (Page, i32) {
+        let steps = || -> i32 {
+            ways.iter()
+                .flat_map(|way| [way.heads, way.next])
+                .chain([READS_ALL, LISTED_SQL])
+                .map(|sql| {
+                    let stmt = w.conn.prepare_cached(sql).unwrap();
+                    stmt.reset_status(StatementStatus::VmStep)
+                })
+                .sum()
         };
-        let none = None::<i64>;
-        let (from, to) = (format!("{:036x}", 0), format!("{:036x}g", 0));
-        let cases: [(&str, &str, &dyn ToSql, &dyn ToSql, &str); 5] = [
-            ("newest", NEWEST, &none, &none, "runs_by_repo"),
-            ("state", BY_STATE, &none, &none, "runs_by_state"),
-            (
-                "ref",
-                BY_REF,
-                &"refs/heads/rare",
-                &none,
-                "provenance_by_ref",
-            ),
-            ("pr", BY_PR, &7, &none, "provenance_by_pr"),
-            ("sha", BY_SHA, &from, &to, "runs_by_sha"),
-        ];
+        steps();
+        let page = page(&w.conn, who, filter, None, 50).unwrap();
+        (page, steps())
+    }
+
+    #[test]
+    fn a_page_looks_once_into_an_index_for_each_source_and_each_run_it_holds() {
+        let mut w = world(20);
         fill(&mut w);
-        for (name, sql, by, to, index) in cases {
-            let plan: Vec<String> = w
-                .conn
-                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
-                .unwrap()
-                .query_map(
-                    &vec![&none as &dyn ToSql; w.conn.prepare(sql).unwrap().parameter_count()][..],
-                    |r| r.get(3),
-                )
-                .unwrap()
-                .map(|r| r.unwrap())
-                .collect();
-            let plan = plan.join("\n");
-            assert!(
-                plan.contains(&format!("SEARCH x USING INDEX {index}"))
-                    || plan.contains(&format!("SEARCH x USING COVERING INDEX {index}")),
-                "{name}:\n{plan}"
-            );
-            for scan in [
-                "SCAN runs",
-                "SCAN r",
-                "SCAN x",
-                "SCAN p",
-                "SCAN d",
-                "SCAN u",
-                "SCAN m",
-            ] {
-                assert!(
-                    !plan
-                        .lines()
-                        .any(|l| l == scan || l.starts_with(&format!("{scan} "))),
-                    "{name}:\n{plan}"
-                );
+        let by = |by| Filter {
+            by: Some(by),
+            ..Filter::default()
+        };
+        let failed = Filter {
+            state: Some(RunState::Terminal(Outcome::Failed)),
+            ..Filter::default()
+        };
+        let one = Filter {
+            repo: Some(w.repos[0]),
+            ..Filter::default()
+        };
+        let sha = format!("{:036x}", 0);
+        let cases: [(Filter<'_>, &[Way], &[&str]); 7] = [
+            (Filter::default(), &[NEWEST_OF_ALL], &["runs_by_tenant"]),
+            (one, &[NEWEST], &["runs_by_repo"]),
+            (failed, &[BY_STATE], &["runs_by_state"]),
+            (
+                by(By::Ref("refs/heads/rare")),
+                &[BY_REF],
+                &["provenance_by_ref"],
+            ),
+            (by(By::Pr(7)), &[BY_PR], &["provenance_by_pr"]),
+            (by(By::Sha(&sha)), &[BY_SHA], &["runs_by_sha"]),
+            (
+                by(By::Mine),
+                &[STARTED, SENT],
+                &["provenance_by_actor", "provenance_by_sender"],
+            ),
+        ];
+        for (filter, ways, indexes) in cases {
+            for (way, index) in ways.iter().zip(indexes) {
+                for sql in [way.heads, way.next] {
+                    let plan = plan(&w, sql);
+                    assert!(
+                        plan.contains(&format!("SEARCH x USING INDEX {index}"))
+                            || plan.contains(&format!("SEARCH x USING COVERING INDEX {index}")),
+                        "{plan}"
+                    );
+                    let sorted = plan.contains("TEMP B-TREE");
+                    assert!(!sorted || *index == "runs_by_sha", "{plan}");
+                    for scan in ["SCAN r", "SCAN x", "SCAN u", "SCAN m", "SCAN t"] {
+                        assert!(!plan.contains(scan), "{plan}");
+                    }
+                }
             }
-            let (rows, steps) = work(&w, sql, by, to);
-            assert!(rows > 0, "{name}");
-            if name != "sha" {
-                // Twenty repositories of 51 runs each at most: a walk over all 10,000 would take several times this.
-                assert!(steps < 60_000, "{name}: {steps} steps\n{plan}");
+            let (page, steps) = cost(&w, w.admin, &filter, ways);
+            assert_eq!(page.runs.is_empty(), indexes.len() == 2, "{indexes:?}");
+            if indexes[0] != "runs_by_sha" {
+                assert!(steps < 9_000, "{indexes:?}: {steps} steps");
             }
         }
+        assert!(!plan(&w, LISTED_SQL).contains("SCAN"));
+    }
+
+    fn plan(w: &World, sql: &str) -> String {
+        let mut stmt = w
+            .conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .unwrap();
+        let none: &dyn ToSql = &None::<i64>;
+        let params = vec![none; stmt.parameter_count()];
+        let rows = stmt
+            .query_map(&params[..], |r| r.get::<_, String>(3))
+            .unwrap();
+        rows.map(|line| line.unwrap() + "\n").collect()
     }
 
     #[test]
@@ -619,38 +714,83 @@ mod tests {
         let listed = page(&w.conn, of(w.tenant), &Filter::default(), None, 50).unwrap();
         assert!(listed.runs.iter().all(|run| run.tenant_id == w.tenant));
 
-        let none = None::<i64>;
-        let read = |tenant: TenantId, explain: &str| {
-            let mut stmt = w.conn.prepare(&format!("{explain}{NEWEST}")).unwrap();
-            let params: [&dyn ToSql; 8] = [
-                w.admin.user.as_bytes(),
-                &1,
-                tenant.as_bytes(),
-                &none,
-                &none,
-                &i64::MAX,
-                &[0xffu8; 16],
-                &51,
-            ];
-            let mut rows = stmt.query(&params[..]).unwrap();
-            let mut text = String::new();
-            while let Some(row) = rows.next().unwrap() {
-                if !explain.is_empty() {
-                    text.push_str(&row.get::<_, String>(3).unwrap());
-                    text.push('\n');
-                }
-            }
-            drop(rows);
-            (text, stmt.get_status(StatementStatus::VmStep))
+        // A member goes through the repositories, and only through those of the tenant.
+        let bob = member(&mut w);
+        let of = |tenant| Principal {
+            tenant: Some(tenant),
+            ..bob
         };
-        let (plan, _) = read(other, "EXPLAIN QUERY PLAN ");
-        assert!(
-            plan.contains("INDEX runs_by_repo (tenant_id=? AND repo_id=?"),
-            "{plan}"
-        );
-        // The three runs and a look at the twenty repositories that are left out, whatever they hold.
-        assert!(read(other, "").1 < 3_000, "{} steps", read(other, "").1);
-        assert!(read(w.tenant, "").1 < 60_000);
+        let (listed, none) = cost(&w, of(other), &Filter::default(), &[NEWEST]);
+        assert!(listed.runs.is_empty());
+        let (listed, all) = cost(&w, of(w.tenant), &Filter::default(), &[NEWEST]);
+        assert_eq!(listed.runs.len(), 50);
+        assert!(none < 1_000 && all < 9_000, "{none} and {all} steps");
+    }
+
+    /// Somebody with a grant for every repository.
+    fn member(w: &mut World) -> Principal {
+        let tx = w.conn.transaction().unwrap();
+        let bob = UserId::new();
+        auth::provisioning::insert_human(&tx, bob, "bob", false, UnixMillis(1)).unwrap();
+        auth::set_membership(&tx, w.admin, w.tenant, bob, Role::Reader).unwrap();
+        for repo in &w.repos {
+            auth::set_repo_grant(&tx, w.admin, *repo, bob, Permissions::READ).unwrap();
+        }
+        tx.commit().unwrap();
+        Principal::new(bob, Permissions::READ, None, None)
+    }
+
+    #[test]
+    fn a_page_costs_what_it_holds_and_every_way_to_find_it_finds_the_same() {
+        let mut w = world(300);
+        let bob = member(&mut w);
+        let newest = Filter::default();
+        fill(&mut w);
+        let (_, all) = cost(&w, w.admin, &newest, &[NEWEST_OF_ALL]);
+        let (_, merged) = cost(&w, bob, &newest, &[NEWEST]);
+        assert!(all < 6_000, "{all} steps");
+        assert!(merged < 30_000, "{merged} steps for 300 repositories");
+        fill(&mut w);
+        let (_, twice) = cost(&w, w.admin, &newest, &[NEWEST_OF_ALL]);
+        assert!(twice < all + 200, "{all}, then {twice} steps");
+        let (_, twice) = cost(&w, bob, &newest, &[NEWEST]);
+        assert!(twice < merged + 500, "{merged}, then {twice} steps");
+
+        let mut after = None;
+        for limit in [1, 7, 500, 50] {
+            let of_all = page(&w.conn, w.admin, &Filter::default(), after, limit).unwrap();
+            let merged = page(&w.conn, bob, &Filter::default(), after, limit).unwrap();
+            assert_eq!(merged, of_all);
+            assert_eq!(merged.runs.len(), usize::from(limit));
+            after = merged.next;
+        }
+        // Fewer runs than the page has room for, in fewer repositories than it has rows.
+        let tx = w.conn.transaction().unwrap();
+        for (i, repo) in w.repos.iter().enumerate().take(5) {
+            for at in [i as i64, 100 + i as i64] {
+                tx.execute(
+                    "INSERT INTO runs(id, tenant_id, repo_id, source_sha, created_ms, state)
+                     VALUES (?1, ?2, ?3, 'a', ?4, 1)",
+                    params![
+                        RunId::new().as_bytes(),
+                        w.tenant.as_bytes(),
+                        repo.as_bytes(),
+                        at
+                    ],
+                )
+                .unwrap();
+            }
+        }
+        tx.commit().unwrap();
+        let active = Filter {
+            state: Some(RunState::Active),
+            ..Filter::default()
+        };
+        for (limit, rows) in [(50, 10), (3, 3)] {
+            let page = page(&w.conn, w.admin, &active, None, limit).unwrap();
+            assert_eq!(page.runs.len(), rows);
+            assert_eq!(page.runs[0].created.0, 104);
+        }
     }
 
     #[test]

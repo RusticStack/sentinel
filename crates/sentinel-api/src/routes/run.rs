@@ -1,0 +1,184 @@
+//! A run as the API states it, written straight from the store's view: the page people keep open builds no JSON tree.
+use sentinel_core::{
+    AttemptId, JobId, JobState, RepoId, RunId, TenantId, UnixMillis, UserId, WorkerId,
+};
+use sentinel_store::status::{JobStatus, RunStatus};
+use serde::{Serialize, Serializer};
+use serde_json::Value;
+use std::fmt::Display;
+
+/// `logs`: whether the reader may see what a log says, which the reason of a failure quotes.
+pub(crate) fn run_json(view: &RunStatus, logs: bool) -> impl Serialize {
+    Run {
+        id: Id(view.id),
+        tenant: Id(view.tenant),
+        repo: Id(view.repo),
+        repository: Repository {
+            tenant: &view.tenant_slug,
+            name: &view.repo_name,
+        },
+        sha: &view.sha,
+        ref_name: view.ref_name.as_deref(),
+        head_ref: view.head_ref.as_deref(),
+        pr: view.pr_number,
+        subject: view.subject.as_deref(),
+        author: view.author.as_deref(),
+        created_ms: view.created.0,
+        queued_ms: view.queued.0,
+        started_ms: ms(view.started),
+        finished_ms: ms(view.finished),
+        usual_ms: view.usual_ms,
+        cancel_requested: view.cancel_requested,
+        state: super::run_state(view.state),
+        trigger: view.trigger.as_deref(),
+        pipeline: view.pipeline.as_deref(),
+        actor: view.actor.as_ref().map(|actor| Actor {
+            user_id: Id(actor.user),
+            display_name: actor.display_name.as_deref(),
+        }),
+        jobs: Jobs(&view.jobs, logs),
+    }
+}
+
+fn job_json(job: &JobStatus, logs: bool) -> Job<'_> {
+    let at = &job.timestamps;
+    Job {
+        id: Id(job.id),
+        name: &job.name,
+        state: job.state.as_str(),
+        terminal: matches!(job.state, JobState::Terminal(_)),
+        failure_class: job.failure_class.map(|class| class.as_str()),
+        cancel_requested: job.cancel_requested,
+        attempt: job.attempt.map(Id),
+        log_state: job.log_state.map(|state| state.as_str()),
+        fence: job.fence,
+        outputs: Outputs(&job.outputs),
+        lock_wait: job.lock_wait.as_deref(),
+        timestamps: Timestamps {
+            queued_ms: ms(at.queued),
+            leased_ms: ms(at.leased),
+            preparing_ms: ms(at.preparing),
+            running_ms: ms(at.running),
+            finalizing_ms: ms(at.finalizing),
+            terminal_ms: ms(at.terminal),
+        },
+        worker: job
+            .worker
+            .as_ref()
+            .map(|(id, name)| Worker { id: Id(*id), name }),
+        usual_ms: job.usual_ms,
+        failure_pending: job.failure_pending,
+        failure: logs.then(|| {
+            job.failure
+                .as_deref()
+                .and_then(|body| serde_json::from_str(body).ok())
+        }),
+    }
+}
+
+fn ms(at: Option<UnixMillis>) -> Option<i64> {
+    at.map(|at| at.0)
+}
+
+struct Id<T>(T);
+
+impl<T: Display> Serialize for Id<T> {
+    fn serialize<S: Serializer>(&self, to: S) -> Result<S::Ok, S::Error> {
+        to.collect_str(&self.0)
+    }
+}
+
+struct Jobs<'a>(&'a [JobStatus], bool);
+
+impl Serialize for Jobs<'_> {
+    fn serialize<S: Serializer>(&self, to: S) -> Result<S::Ok, S::Error> {
+        to.collect_seq(self.0.iter().map(|job| job_json(job, self.1)))
+    }
+}
+
+/// Declared outputs are public within the tenant: plain text the worker refused to store if it repeated a delivered
+/// secret ([pipeline schema](../docs/pipeline-schema.md)).
+struct Outputs<'a>(&'a [(String, String)]);
+
+impl Serialize for Outputs<'_> {
+    fn serialize<S: Serializer>(&self, to: S) -> Result<S::Ok, S::Error> {
+        to.collect_map(self.0.iter().map(|(name, value)| (name, value)))
+    }
+}
+
+#[derive(Serialize)]
+struct Run<'a> {
+    id: Id<RunId>,
+    tenant: Id<TenantId>,
+    repo: Id<RepoId>,
+    repository: Repository<'a>,
+    sha: &'a str,
+    #[serde(rename = "ref")]
+    ref_name: Option<&'a str>,
+    head_ref: Option<&'a str>,
+    pr: Option<u64>,
+    subject: Option<&'a str>,
+    author: Option<&'a str>,
+    created_ms: i64,
+    queued_ms: i64,
+    started_ms: Option<i64>,
+    finished_ms: Option<i64>,
+    usual_ms: Option<i64>,
+    cancel_requested: bool,
+    state: &'static str,
+    trigger: Option<&'a str>,
+    pipeline: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    actor: Option<Actor<'a>>,
+    jobs: Jobs<'a>,
+}
+
+#[derive(Serialize)]
+struct Repository<'a> {
+    tenant: &'a str,
+    name: &'a str,
+}
+
+#[derive(Serialize)]
+struct Actor<'a> {
+    user_id: Id<UserId>,
+    display_name: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+struct Job<'a> {
+    id: Id<JobId>,
+    name: &'a str,
+    state: &'static str,
+    terminal: bool,
+    failure_class: Option<&'static str>,
+    cancel_requested: bool,
+    attempt: Option<Id<AttemptId>>,
+    log_state: Option<&'static str>,
+    fence: u64,
+    outputs: Outputs<'a>,
+    lock_wait: Option<&'a str>,
+    timestamps: Timestamps,
+    worker: Option<Worker<'a>>,
+    usual_ms: Option<i64>,
+    failure_pending: bool,
+    /// Absent for a reader who may not see logs, null where there is none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    failure: Option<Option<Value>>,
+}
+
+#[derive(Serialize)]
+struct Timestamps {
+    queued_ms: Option<i64>,
+    leased_ms: Option<i64>,
+    preparing_ms: Option<i64>,
+    running_ms: Option<i64>,
+    finalizing_ms: Option<i64>,
+    terminal_ms: Option<i64>,
+}
+
+#[derive(Serialize)]
+struct Worker<'a> {
+    id: Id<WorkerId>,
+    name: &'a str,
+}

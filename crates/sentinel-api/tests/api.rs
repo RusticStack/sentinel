@@ -206,7 +206,7 @@ fn deployment_with(sessions: local_auth::Policy) -> Deployment {
             permissions: P::ALL,
             tenant: None,
             repo: None,
-            lifetime_ms: 60_000,
+            lifetime_ms: 3_600_000,
         },
         UnixMillis::now(),
     )

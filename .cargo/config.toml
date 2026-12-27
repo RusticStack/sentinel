@@ -23,6 +23,9 @@ dev-worker = "run --locked --package sentinel --features worker -- worker"
 [env]
 # Windows only: the assembled objects aws-lc-sys carries, where no NASM is installed.
 AWS_LC_SYS_PREBUILT_NASM = "1"
+# Seeds TLS from the operating system, as every secret made here is. The default times the CPU instead, which costs each
+# process about a tenth of a second before its first connection.
+AWS_LC_SYS_NO_JITTER_ENTROPY = "1"
 # How the bundled SQLite is built. Its memory statistics put every allocation of every connection behind one lock; the
 # rest takes out what the store never uses: extension loading, full-text and spatial indexes, planner statistics.
 LIBSQLITE3_FLAGS = """

@@ -16,8 +16,10 @@ use std::{
 };
 
 use sentinel_auth::secret::Digest;
-use sentinel_core::{TokenId, UnixMillis};
+use sentinel_core::{TokenId, UnixMillis, hex};
 use sentinel_link::address::{Endpoint, Host, canonical, is_private};
+
+use crate::evidence::sha256_hex;
 
 const TEMPLATE: &str = include_str!("worker_install.sh");
 const BEGIN: &str = "# --- settings begin ---\n";
@@ -183,7 +185,7 @@ impl WorkerSetup {
         WorkerSetup {
             listen,
             address,
-            fingerprint: hex(&fingerprint.0),
+            fingerprint: hex::encode(&fingerprint.0),
             archives,
             script,
             problems,
@@ -365,22 +367,11 @@ fn script(url: &str, archives: &[Archive]) -> Script {
         );
     }
     text.push_str(&TEMPLATE[end..]);
-    let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, text.as_bytes());
     Script {
-        sha256: hex(digest.as_ref()),
+        sha256: sha256_hex(text.as_bytes()),
         url: format!("{url}{SCRIPT_PATH}"),
         text,
     }
-}
-
-fn hex(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        out.push(char::from(HEX[usize::from(byte >> 4)]));
-        out.push(char::from(HEX[usize::from(byte & 15)]));
-    }
-    out
 }
 
 /// A shell word that is safe inside single quotes, and unquoted in the command shown to the administrator.
@@ -502,10 +493,7 @@ mod tests {
         assert!(text.contains("ARCHIVE_URL_AARCH64=''\n"));
         assert!(!text.contains(setup.fingerprint()));
         assert!(!text.contains(sentinel_link::tls::Knock::of(&Digest([0x44; 32])).label()));
-        assert_eq!(
-            script.sha256(),
-            hex(aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, text.as_bytes()).as_ref())
-        );
+        assert_eq!(script.sha256(), sha256_hex(text.as_bytes()));
     }
 
     #[test]
