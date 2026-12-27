@@ -26,10 +26,10 @@ export default async function RunPage({ params }: PageProps<"/runs/[id]">) {
   const run = await readRun(id);
   if (!run.ok) {
     return (
-      <main id="main" className="mx-auto max-w-page px-4 lg:px-6 py-6">
+      <div className="mx-auto max-w-page px-4 lg:px-6 py-6">
         <h1 className="mb-4 text-title">Run {shortId(id).slice(4)}</h1>
         <Problem fault={run.error} what="this run" />
-      </main>
+      </div>
     );
   }
   // Not awaited: the run itself shows at once and its details stream in behind it.

@@ -24,7 +24,7 @@ test("a change has its sign in the text, and one that was not measured none", ()
   assert.equal(changeOf(undefined, 8e9), "—");
   assert.equal(changeOf(2e9, undefined), "+2.0 s");
   assert.equal(nanos(undefined), "—");
-  assert.equal(nanos(0), "0 ms");
+  assert.equal(nanos(0), "0.0 s");
 });
 
 test("a search goes on where the last answer stopped", () => {

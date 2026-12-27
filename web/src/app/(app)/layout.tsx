@@ -1,44 +1,68 @@
+import type { Route } from "next";
+import { cookies, headers } from "next/headers";
 import type { ReactNode } from "react";
-import { Messages } from "@/components/form/messages";
-import { StepUp } from "@/components/form/step-up";
-import { Mark } from "@/components/shell/mark";
-import { ActivityIcon, ChartNoAxesColumnIcon, LayoutDashboardIcon, ListEndIcon, ServerIcon, SettingsIcon } from "@/components/ui/icons";
-import { Link } from "@/components/ui/link";
-import { required, session } from "@/server/controller";
-import { Problem } from "@/components/page/load";
+import { SIDEBAR_COOKIE } from "@/components/shell/cookies";
+import { Host } from "@/components/shell/host";
+import { LiveStanding } from "@/components/shell/live";
+import { type Reader, Sidebar } from "@/components/shell/sidebar";
+import { standing } from "@/components/shell/standing";
+import { placesFor } from "@/lib/nav";
+import { organizationHref } from "@/lib/places";
+import { read, required, session } from "@/server/controller";
+import { scope } from "@/server/scope";
+import { Problem } from "@/ui/load";
+import { Zone, ZONE_COOKIE, zoneOf } from "@/lib/zone";
+import { StepUp } from "@/ui/step-up";
+import { Toaster } from "@/ui/toast";
 
-const PLACES = [
-  { label: "Overview", href: "/", icon: LayoutDashboardIcon },
-  { label: "Runs", href: "/", icon: ActivityIcon },
-  { label: "Queue", href: "/queue", icon: ListEndIcon },
-  { label: "Workers", href: "/workers", icon: ServerIcon },
-  { label: "History", href: "/history", icon: ChartNoAxesColumnIcon },
-  { label: "Settings", href: "/organizations", icon: SettingsIcon },
-] as const;
-
-/* Holds the place of the shell's own until that is here. */
 export default async function AppLayout({ children }: { children: ReactNode }) {
-  const current = await session().then(required);
-  return (
-    <div className="[--side:0px] md:pt-2 md:pr-2 md:pb-2 md:pl-(--side) md:[--side:3rem] lg:[--side:14.5rem]">
-      <div aria-hidden="true" className="pointer-events-none fixed inset-y-2 right-2 left-(--side) z-30 hidden rounded-lg shadow-[0_0_0_100vmax_var(--frame),inset_0_0_0_1px_var(--border)] md:block" />
-      <nav aria-label="Main" className="fixed inset-y-0 left-0 z-40 hidden w-(--side) flex-col gap-0.5 p-2 text-muted-foreground md:flex">
-        <span className="mb-10 flex h-7 items-center gap-2.5 px-2 text-foreground">
-          <Mark />
-          <span className="font-semibold max-lg:hidden">Sentinel</span>
-        </span>
-        {PLACES.map(({ label, href, icon: Icon }) => (
-          <Link key={label} href={href} aria-current={label === "Settings" ? "page" : undefined} className="flex h-7 items-center gap-2.5 rounded-md px-2 hover:bg-accent aria-[current]:bg-accent aria-[current]:text-foreground">
-            <Icon className="size-4" />
-            <span className="max-lg:sr-only">{label}</span>
-          </Link>
-        ))}
-      </nav>
-      <main id="main" className="min-h-[calc(100dvh-1rem)] min-w-0">
-        {current.ok ? children : <Problem fault={current.error} what="your account" />}
+  const [current, chosen, jar, sent] = await Promise.all([session().then(required), scope(), cookies(), headers()]);
+  if (!current.ok) {
+    return (
+      <main id="main" className="mx-auto max-w-xl px-(--gutter) py-16">
+        <h1 className="text-xl">Sentinel is not answering</h1>
+        <div className="mt-4">
+          <Problem fault={current.error} what="your account" />
+        </div>
       </main>
+    );
+  }
+  const { me, tenants } = current.value;
+  const settings: Route = chosen.one ? organizationHref(chosen.one) : "/organizations";
+  const reader: Reader = {
+    name: me.username ?? me.email ?? "Account",
+    email: me.username ? me.email : null,
+    github: me.super_admin || tenants.some(({ role }) => role === "admin"),
+    platform: me.super_admin,
+    tenants,
+    scope: chosen.one,
+    settings,
+    mac: /Mac|iPhone|iPad/.test(sent.get("user-agent") ?? ""),
+  };
+  const reads = { one: chosen.narrow, slugs: chosen.chosen };
+  // One element for both places, so that it travels once.
+  const sidebar = <Sidebar reader={reader} />;
+  return (
+    <div id="shell" className="shell" data-sidebar={jar.get(SIDEBAR_COOKIE)?.value === "collapsed" ? "collapsed" : undefined}>
+      <a href="#main" className="fixed top-2 left-2 z-50 -translate-y-20 rounded-md bg-primary px-3 py-2 font-medium text-primary-foreground focus:translate-y-0">
+        Skip to content
+      </a>
+      <LiveStanding first={standing(read, reads)} chosen={reads}>
+        <aside aria-label="Sidebar" className="sidebar fixed inset-y-0 left-0 z-40 w-(--sidebar-width) max-md:hidden">
+          {sidebar}
+        </aside>
+        <div aria-hidden="true" className="shell-frame" />
+        <div className="md:py-2 md:pr-2 md:pl-(--sidebar-width)">
+          <main id="main" tabIndex={-1} className="flex min-h-svh min-w-0 flex-col outline-none md:min-h-[calc(100svh-1rem)]">
+            {children}
+          </main>
+        </div>
+        <Host serverMs={Date.now()} places={placesFor({ settings, platform: me.super_admin })} mac={reader.mac} tenant={chosen.narrow} slugs={chosen.chosen}>
+          {sidebar}
+        </Host>
+      </LiveStanding>
       <StepUp />
-      <Messages />
+      <Toaster />
     </div>
   );
 }

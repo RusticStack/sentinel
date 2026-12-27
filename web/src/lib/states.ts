@@ -1,41 +1,76 @@
 import type { JobState, RunState, StepOutcome } from "@/api/types.ts";
 import { words } from "./format.ts";
 
-/** How a state reads at a glance. `warn` is for what is not the fault of the code under test. */
-export type Tone = "pass" | "fail" | "busy" | "warn" | "idle";
-export type Shape = "check" | "cross" | "clock" | "triangle" | "running" | "waiting" | "slash" | "skip";
+/** What a state looks like, everywhere: its mark, its colour and its bar. `warning` is a finding and not a state. */
+export type Look = "waiting" | "queued" | "preparing" | "running" | "passed" | "failed" | "timed-out" | "infra" | "canceled" | "skipped" | "warning";
 
 type AnyState = RunState | JobState | StepOutcome;
 
-const LOOK: Record<AnyState, { tone: Tone; shape: Shape; label?: string }> = {
-  passed: { tone: "pass", shape: "check" },
-  failed: { tone: "fail", shape: "cross" },
-  signaled: { tone: "fail", shape: "cross", label: "Killed by a signal" },
-  out_of_memory: { tone: "fail", shape: "cross" },
-  timed_out: { tone: "fail", shape: "clock" },
-  infra_failed: { tone: "warn", shape: "triangle", label: "Infrastructure failed" },
-  runtime: { tone: "warn", shape: "triangle", label: "Runtime failed" },
-  active: { tone: "busy", shape: "running", label: "Running" },
-  running: { tone: "busy", shape: "running" },
-  preparing: { tone: "busy", shape: "running" },
-  finalizing: { tone: "busy", shape: "running" },
-  leased: { tone: "busy", shape: "running", label: "Starting" },
-  offered: { tone: "idle", shape: "waiting", label: "Queued" },
-  queued: { tone: "idle", shape: "waiting" },
-  pending: { tone: "idle", shape: "waiting", label: "Waiting" },
-  blocked: { tone: "idle", shape: "waiting", label: "Waiting for other jobs" },
-  canceled: { tone: "idle", shape: "slash" },
-  skipped: { tone: "idle", shape: "skip" },
-  not_run: { tone: "idle", shape: "skip" },
+const STATES: Record<AnyState, [look: Look, label?: string]> = {
+  passed: ["passed"],
+  failed: ["failed"],
+  signaled: ["failed", "Killed by a signal"],
+  out_of_memory: ["failed"],
+  timed_out: ["timed-out"],
+  infra_failed: ["infra", "Infrastructure failed"],
+  runtime: ["infra", "Infrastructure failed"],
+  active: ["running", "Running"],
+  running: ["running"],
+  finalizing: ["running", "Running"],
+  preparing: ["preparing"],
+  leased: ["preparing", "Preparing"],
+  offered: ["queued", "Queued"],
+  queued: ["queued"],
+  pending: ["queued", "Queued"],
+  blocked: ["waiting", "Waits for other jobs"],
+  canceled: ["canceled"],
+  skipped: ["skipped"],
+  not_run: ["skipped"],
 };
 
 /** A state this version does not know is shown by its own name rather than as something it is not. */
-const look = (state: string) => LOOK[state as AnyState] ?? { tone: "idle" as const, shape: "waiting" as const };
-
-export const toneOf = (state: string): Tone => look(state).tone;
-export const shapeOf = (state: string): Shape => look(state).shape;
+export const lookOf = (state: string): Look => STATES[state as AnyState]?.[0] ?? "queued";
 
 export function stateLabel(state: string): string {
-  const label = look(state).label ?? words(state);
+  const label = STATES[state as AnyState]?.[1] ?? words(state);
   return label.charAt(0).toUpperCase() + label.slice(1);
 }
+
+/** Text in the colour of a state. */
+export const TONE: Record<Look, string> = {
+  waiting: "text-faint",
+  queued: "text-muted-foreground",
+  preparing: "text-live",
+  running: "text-live",
+  passed: "text-pass",
+  failed: "text-fail",
+  "timed-out": "text-fail",
+  infra: "text-warn",
+  canceled: "text-muted-foreground",
+  skipped: "text-faint",
+  warning: "text-warn",
+};
+
+export const isFailure = (state: string) => ["failed", "timed-out", "infra"].includes(lookOf(state));
+export const isLive = (state: string) => ["preparing", "running"].includes(lookOf(state));
+/** Nothing will happen to it any more. */
+export const isOver = (state: string) => ["passed", "failed", "timed_out", "infra_failed", "canceled", "skipped"].includes(state);
+
+/** For the pages that are not rebuilt yet; goes with `src/ui/state.tsx`. */
+export type Tone = "pass" | "fail" | "busy" | "warn" | "idle";
+export type Shape = "check" | "cross" | "clock" | "triangle" | "running" | "waiting" | "slash" | "skip";
+const OLD: Record<Look, [Tone, Shape]> = {
+  waiting: ["idle", "waiting"],
+  queued: ["idle", "waiting"],
+  preparing: ["busy", "running"],
+  running: ["busy", "running"],
+  passed: ["pass", "check"],
+  failed: ["fail", "cross"],
+  "timed-out": ["fail", "clock"],
+  infra: ["warn", "triangle"],
+  canceled: ["idle", "slash"],
+  skipped: ["idle", "skip"],
+  warning: ["warn", "triangle"],
+};
+export const toneOf = (state: string): Tone => OLD[lookOf(state)][0];
+export const shapeOf = (state: string): Shape => OLD[lookOf(state)][1];

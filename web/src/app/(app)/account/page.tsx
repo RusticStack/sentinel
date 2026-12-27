@@ -25,7 +25,7 @@ export default async function AccountPage({ searchParams }: PageProps<"/account"
   const { me } = current.value;
   const name = me.username ?? me.email ?? me.user;
   return (
-    <main id="main" className="mx-auto max-w-page px-4 pt-6 pb-10 lg:px-6">
+    <div className="mx-auto max-w-page px-4 pt-6 pb-10 lg:px-6">
       <h1 className="text-title">Account</h1>
       <dl className="mt-4 mb-7 flex flex-wrap gap-x-10 gap-y-3">
         {me.username ? <Fact label="User name">{me.username}</Fact> : null}
@@ -53,7 +53,7 @@ export default async function AccountPage({ searchParams }: PageProps<"/account"
           {({ grants: list }) => <Apps grants={list} />}
         </Load>
       </Section>
-    </main>
+    </div>
   );
 }
 

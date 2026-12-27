@@ -47,21 +47,25 @@ for (const theme of ["light", "dark"] as const) {
   });
 }
 
+const DIALOG = "dialog[open], [role=dialog], [role=alertdialog]";
+
 test("so do their dialogs", async ({ page, fake }) => {
   await fake("office", { admin: true, platform: true, proven: false });
   const found: string[] = [];
-  for (const [address, opener] of [
+  for (const [address, opener, entry] of [
     [`/workers/${REMOTE_WORKER}`, "Remove build-1"],
-    ["/organizations/acme/members", "Remove rui"],
+    ["/organizations/acme/members", "Add member"],
+    ["/organizations/acme/members", "More about Rui Tavares", "Remove from acme"],
     ["/organizations/acme/secrets", "Repositories that may use NPM_TOKEN"],
     ["/platform/registration", "Save policy"],
-  ] as const) {
+  ] as [string, string, string?][]) {
     await page.setViewportSize({ width: 360, height: 740 });
     await page.goto(address);
     await page.getByRole("button", { name: opener }).click();
-    await expect(page.locator("dialog[open]")).toBeVisible();
+    if (entry) await page.getByRole("menuitem", { name: entry }).click();
+    await expect(page.locator(DIALOG)).toBeVisible();
     await page.waitForTimeout(300);
-    found.push(...(await judge(page, opener, "dialog[open]")));
+    found.push(...(await judge(page, opener, DIALOG)));
   }
   expect(found).toEqual([]);
 });
@@ -89,9 +93,6 @@ test("a form works with the keyboard alone at 360 pixels", async ({ page, fake }
   await fake("office", { admin: true });
   await page.setViewportSize({ width: 360, height: 740 });
   await page.goto("/organizations/acme/members");
-  await page.getByText("Section:").focus();
-  await page.keyboard.press("Enter");
-  await expect(page.getByRole("link", { name: "Service accounts" })).toBeVisible();
   await page.getByRole("link", { name: "Service accounts" }).focus();
   await page.keyboard.press("Enter");
   await expect(page.getByRole("heading", { name: "Create a service account" })).toBeVisible();

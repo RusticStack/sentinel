@@ -39,10 +39,10 @@ export default async function Page({ params, searchParams }: Props) {
   const found = await jobOf(id, attempt);
   if (!found.ok) {
     return (
-      <main id="main" className="mx-auto max-w-page px-4 lg:px-6 py-6">
+      <div className="mx-auto max-w-page px-4 lg:px-6 py-6">
         <h1 className="mb-4 text-title">Log</h1>
         <Problem fault={found.error} what="this attempt" />
-      </main>
+      </div>
     );
   }
   const { job, earlier } = found.value;

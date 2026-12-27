@@ -1,7 +1,7 @@
 import type { Metadata, Viewport } from "next";
 import { cookies, headers } from "next/headers";
 import type { ReactNode } from "react";
-import { THEME_COOKIE, themeOf } from "@/ui/theme";
+import { THEME_COOKIE, themeOf } from "@/components/shell/cookies";
 import { FONTS } from "./fonts";
 import "./globals.css";
 
