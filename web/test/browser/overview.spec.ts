@@ -140,7 +140,15 @@ test("an old address of one repository leads to its runs", async ({ page }) => {
   await expect(page).toHaveURL(/\/runs\?.*app/);
 });
 
-test("the queue says why each run waits, what will not start by itself, and which worker would do", async ({ page, fake }) => {
+test("a platform administrator compares workers by what everybody uses of them", async ({ page, fake }) => {
+  await fake("office", { platform: true });
+  await page.goto(`/queue?run=${LIVE}`);
+  const panel = page.getByRole("complementary", { name: "Selected run" });
+  await expect(panel).toContainText("The workers that could run it are busy");
+  await expect(panel.getByRole("link", { name: /build-1/ })).toContainText("Busy, 4 cores short now");
+});
+
+test("the queue says why each run waits, what will not start by itself, and which worker would do", async ({ page }) => {
   await page.goto("/queue");
   await expect(page.locator(heading).first()).toHaveText("Six jobs wait, one needs somebody");
   const stuck = page.getByRole("region", { name: "Need somebody" }).getByRole("listitem");
@@ -152,12 +160,9 @@ test("the queue says why each run waits, what will not start by itself, and whic
   // The next one, and its address with it.
   await page.keyboard.press("j");
   await expect(panel).toContainText("Workers for build");
-  await expect(panel.getByRole("link", { name: /build-1/ })).toContainText("Large enough");
+  // What others use of it is for platform administrators.
+  await expect(panel.getByRole("link", { name: /build-1/ })).toContainText(/Large enough|Your jobs use it/);
   await expect(page).toHaveURL(new RegExp(`run=${LIVE}`));
-  // That others keep it busy is for platform administrators.
-  await fake("office", { platform: true });
-  await page.reload();
-  await expect(panel.getByRole("link", { name: /build-1/ })).toContainText("Busy, 4 cores short now");
   await panel.getByRole("link", { name: "Open run" }).click();
   await expect(page).toHaveURL(new RegExp(`/runs/${LIVE}`));
 });

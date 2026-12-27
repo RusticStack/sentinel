@@ -54,13 +54,17 @@ type queue struct {
 
 type workers struct {
 	Pools []struct {
-		Workers []struct {
-			ID        string `json:"id"`
-			Connected bool   `json:"connected"`
-			Held      amount `json:"held"`
-			Capacity  amount `json:"capacity"`
-		} `json:"workers"`
+		// Only platform administrators are told it, and only they are told what everybody uses of a worker.
+		Kind    string   `json:"kind"`
+		Workers []worker `json:"workers"`
 	} `json:"pools"`
+}
+
+type worker struct {
+	ID        string `json:"id"`
+	Connected bool   `json:"connected"`
+	Held      amount `json:"held"`
+	Capacity  amount `json:"capacity"`
 }
 
 type amount struct {
@@ -114,27 +118,30 @@ func count(queues []ofOrganization[queue]) Part[map[string]int] {
 
 func sum(answers []ofOrganization[workers]) Part[capacity] {
 	// A worker of a shared pool is in the answer of every organization that may use it.
-	seen := map[string]bool{}
-	var all capacity
+	seen := map[string]worker{}
 	for _, answer := range answers {
 		if !answer.OK {
 			return Part[capacity]{Error: answer.Error}
 		}
 		for _, pool := range answer.Value.Pools {
-			for _, worker := range pool.Workers {
-				if seen[worker.ID] {
-					continue
+			for _, one := range pool.Workers {
+				if known, again := seen[one.ID]; again && pool.Kind == "" {
+					// Each answer has what that organization uses, and what it may use of the machine.
+					one.Held.CPUMillis += known.Held.CPUMillis
+					one.Capacity.CPUMillis = max(one.Capacity.CPUMillis, known.Capacity.CPUMillis, one.Held.CPUMillis)
 				}
-				seen[worker.ID] = true
-				all.Workers++
-				if !worker.Connected {
-					all.Offline++
-					continue
-				}
-				all.BusyMillis += worker.Held.CPUMillis
-				all.AllMillis += worker.Capacity.CPUMillis
+				seen[one.ID] = one
 			}
 		}
+	}
+	all := capacity{Workers: len(seen)}
+	for _, one := range seen {
+		if !one.Connected {
+			all.Offline++
+			continue
+		}
+		all.BusyMillis += one.Held.CPUMillis
+		all.AllMillis += one.Capacity.CPUMillis
 	}
 	return Part[capacity]{OK: true, Value: all}
 }

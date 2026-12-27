@@ -31,7 +31,7 @@ export function Crew({ work, workers }: { work: Work; workers: NonNullable<Work[
   const up = machines.filter(({ machine }) => machine.connected);
   const sum = (list: typeof machines, of: "busy" | "cores") => Math.round(list.reduce((total, each) => total + each[of], 0));
   const largest = Math.max(1, ...shown.map(({ cores }) => cores));
-  const crowded = queueOf(work).filter(({ reason }) => reason.code === "capacity").length;
+  const crowded = queueOf(work).filter(({ reason }) => ["capacity", "free_worker", "own_jobs"].includes(reason.code)).length;
   const inUse = (list: typeof machines) => {
     const of = `${sum(list, "busy").toLocaleString("en")} of ${sum(list, "cores").toLocaleString("en")} cores`;
     return work.hosts ? `${of} busy` : `your jobs use ${of}`;

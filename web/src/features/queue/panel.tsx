@@ -13,18 +13,18 @@ import { buttonVariants } from "@/components/ui/button";
 import { Link } from "@/components/ui/link";
 import { Skeleton } from "@/components/ui/skeleton";
 import { branchOf, titleOf } from "@/features/runs/names";
+import { merge } from "@/features/workers/machines";
 import { cores } from "@/lib/amounts";
 import { bytes, count } from "@/lib/format";
 import { workerHref, workersHref } from "@/lib/places";
 import { runHref } from "@/lib/routes";
 import { cn } from "@/lib/utils";
-import { merge } from "../workers/machines";
 import { fitsOf, kindOf, type Size } from "./fits";
 import type { Waiting } from "./waiting";
 
 const MOST_JOBS = 12;
 const MOST_WORKERS = 10;
-const ABOUT_WORKERS = ["no_worker", "arch_mismatch", "label_missing", "runtime_missing", "no_matching_worker", "disk_short", "worker_offline", "capacity", "drain", "fairness_hold", "locality_wait", "ready"];
+const ABOUT_WORKERS = ["no_worker", "arch_mismatch", "label_missing", "runtime_missing", "no_matching_worker", "disk_short", "worker_offline", "capacity", "free_worker", "own_jobs", "drain", "fairness_hold", "locality_wait", "ready"];
 
 const sizeOf = ({ cpu_millis, memory_bytes }: Size) => `${cores(cpu_millis)}, ${bytes(memory_bytes)}`;
 
@@ -137,9 +137,11 @@ function Workers({ of, name, needs, reason }: { of: NonNullable<Work["workers"]>
       </div>
     );
   }
-  const all = merge(of.flatMap((answer) => (answer.ok ? [answer.value] : [])), null, null).flatMap(({ work }) => work ?? []);
+  const machines = merge(of.flatMap((answer) => (answer.ok ? [answer.value] : [])), null, null);
+  const all = machines.flatMap(({ work }) => (work ? [work] : []));
+  const every = machines.some(({ poolKind }) => poolKind !== null);
   if (!needs) return null;
-  const fits = fitsOf(all, needs, reason);
+  const fits = fitsOf(all, needs, reason, every);
   const shown = fits.slice(0, MOST_WORKERS);
   const largest = Math.max(needs.cpu_millis, ...shown.map(({ worker }) => worker.capacity?.cpu_millis ?? 0));
   return (
