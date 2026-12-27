@@ -4,16 +4,38 @@
  */
 import type { AttemptId, JobId, JobState, LogFrame, Place, RunId } from "./types.ts";
 
-/** Why a job is not running. Only the quantities its `code` speaks of are there. */
+interface Named {
+  id: string;
+  name: string;
+}
+
+/** Why a job is not running. Only the facts its `code` speaks of are there: what was asked, what there is, and who comes nearest. */
 export interface WaitReason {
   code: string;
+  /** The same in words, for the middle of a sentence. */
+  text: string;
   detail?: string;
   resource?: string;
+  /** Of an organization without a worker. */
+  pools?: number;
   os?: string;
   isolation?: string | null;
+  arch?: string | null;
+  labels?: string[];
+  /** Those of `labels` that no worker has. */
+  nowhere?: string[];
+  /** Architectures, or systems with their ways to isolate a job. */
+  have?: string[] | { os: string; isolation: string[] }[];
+  cpu_millis?: number;
+  memory_bytes?: number;
+  disk_bytes?: number;
   cpu_short?: number;
   memory_short?: number;
   disk_short?: number;
+  closest?: (Named & { lacks?: string[]; cpu_millis?: number; memory_bytes?: number; disk_bytes?: number }) | null;
+  /** The ones that could run it and are away or draining, and how many more. */
+  workers?: Named[];
+  more?: number;
 }
 
 export interface QueuedJob {
@@ -61,7 +83,7 @@ export interface Worker {
 }
 
 export interface Workers {
-  pools: { id: string; name: string; active: boolean; kind: "shared" | "dedicated"; workers: Worker[] }[];
+  pools: { id: string; name: string; kind: "shared" | "dedicated"; workers: Worker[] }[];
 }
 
 /** An attempt that held a part of a worker. */

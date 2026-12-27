@@ -1,8 +1,7 @@
 import { now } from "@/lib/now";
 import { cn } from "@/lib/utils";
 import { place } from "./axis";
-import { busyAtOnce, type Lane, outline, WAIT_MS } from "./lanes";
-import { isBad } from "./rows";
+import { busyAtOnce, isBad, type Lane, outline, WAIT_MS } from "./lanes";
 import { RunningBar } from "./running-bar";
 
 const MOST_LANES = 8;

@@ -10,7 +10,7 @@ import { Problem } from "@/components/page/load";
 import { PageHead } from "@/components/page/page-head";
 import { useChanges } from "@/components/shell/changes";
 import { StateGlyph } from "@/components/state";
-import { Elapsed } from "@/components/time";
+import { Elapsed } from "@/components/time/elapsed";
 import { TriangleAlertIcon } from "@/components/ui/icons";
 import { Link } from "@/components/ui/link";
 import { originWidth } from "@/features/feed/columns";
@@ -126,7 +126,7 @@ function Group({ title, of, at, selected }: { title: string; of: Waiting[]; at: 
 function Row({ of: { run, known, jobs, age_ms, stuck }, at, selected }: { of: Waiting; at: number; selected: boolean }) {
   const [first] = jobs;
   const title = known ? titleOf(known) : first!.name;
-  const why = known ? `${first!.name}: ${first!.text}` : capital(first!.text);
+  const why = known ? `${first!.name}: ${first!.reason.text}` : capital(first!.reason.text);
   return (
     <li
       data-run={run}

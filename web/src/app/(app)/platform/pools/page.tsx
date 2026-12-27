@@ -31,7 +31,6 @@ export default async function PoolsPage() {
                   <Row key={pool.id}>
                     <Name>
                       {pool.name}
-                      {pool.active ? null : <span className="font-normal text-warn"> (switched off)</span>}
                     </Name>
                     <Cell label="Workers" number>
                       {pool.workers}

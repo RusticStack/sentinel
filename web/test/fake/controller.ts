@@ -403,7 +403,10 @@ export function fakeController({ ugly }: { ugly?: Ugly } = {}): Fake {
     else if (what === "changes") return send(200, books.changes);
     else if (what === "empty") {
       state.runs.clear();
-      if (input.repositories) state.repositories = Object.fromEntries(Object.keys(state.repositories).map((slug) => [slug, []]));
+      // The repositories and the number of workers that stay.
+      if (input.repositories) state.repositories = Object.fromEntries(Object.entries(state.repositories).map(([slug, names]) => [slug, names.filter(({ name }) => input.repositories.includes(name))]));
+      if (input.workers !== undefined) books.workers = books.workers.slice(0, input.workers);
+      books.queue = Object.fromEntries(Object.keys(books.queue).map((slug) => [slug, { jobs: [], total: 0, paused: null }]));
       touch();
     } else if (what === "log") {
       const log = (state.logs.get(input.attempt) as GrowingLog | undefined) ?? new GrowingLog();

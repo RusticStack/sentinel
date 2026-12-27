@@ -33,6 +33,8 @@ A run for a merge queue publishes the same names on the commit GitHub made for t
 | cancelled | `cancelled` |
 | skipped | `skipped` |
 
+The check of a job that no worker can run says what is missing, such as "test is waiting: no worker has the label arm64-large". It names no worker, since a check can be public, and keeps the words until the job starts, even if a worker is added in the meantime. The [queue](api.md#workers-and-queue) says more.
+
 The check of the run takes the worst result of its jobs: infrastructure failure, then failed, timed out, cancelled, passed. It is skipped only if every job was.
 
 ## Details link contract

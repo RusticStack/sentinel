@@ -7,15 +7,15 @@ import { Problem } from "@/components/page/load";
 import { PageHead } from "@/components/page/page-head";
 import { Section } from "@/components/page/section";
 import { useChanges } from "@/components/shell/changes";
-import { TOPICS } from "@/components/shell/standing";
-import { axisFor, DayBars, dayWords } from "@/components/time";
+import { axisFor } from "@/components/time/axis";
+import { DayBars, dayWords } from "@/components/time/day-bars";
 import { buttonVariants } from "@/components/ui/button";
 import { Link } from "@/components/ui/link";
 import { now } from "@/lib/now";
 import { runsHref } from "@/lib/routes";
 import { tookOf } from "@/features/runs/names";
 import { MORE, NeedRow } from "./need-row";
-import { firstOf, needsOf, PARTS, sentenceOf } from "./needs";
+import { CAUSES, firstOf, needsOf, PARTS, sentenceOf } from "./needs";
 import { Repositories } from "./repositories";
 import { RunningRow } from "./running-row";
 import { Crew } from "./crew";
@@ -33,10 +33,10 @@ export function Overview({ initial, about, at: first, mayRun }: { initial: Work;
   const [queueAt, setQueueAt] = useState(first);
   const [all, setAll] = useState(false);
   const { since, ended } = useChanges(
-    TOPICS,
+    CAUSES,
     first,
     async (of) => {
-      const answer = await get<Work>(workPath(of.flatMap((topic) => PARTS[topic]), about));
+      const answer = await get<Work>(workPath(of.flatMap((cause) => PARTS[cause]).filter((part) => part in initial), about));
       if (!answer.ok) return answer.error;
       setWork((was) => newerWork(was, answer.value));
       setAt(now());
@@ -118,7 +118,7 @@ export function Overview({ initial, about, at: first, mayRun }: { initial: Work;
         ) : null}
         {!list.length && !shown.length && !missing.length ? (
           <div className="border-t px-(--gutter) py-6 text-muted-foreground">
-            <p>No default branch and none of your own has failed, and nothing runs at the moment.</p>
+            <p>No default branch is failing, and nothing of yours is. Nothing runs at the moment.</p>
             <Link href={runsHref()} className={buttonVariants({ size: "sm", className: "mt-3" })}>
               See the last runs
             </Link>

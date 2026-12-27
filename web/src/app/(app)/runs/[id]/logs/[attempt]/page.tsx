@@ -11,7 +11,6 @@ import { TopBar } from "@/components/shell/top-bar";
 import type { LogStep } from "@/features/logs/document";
 import { around } from "@/features/logs/given";
 import type { Given, Spot } from "@/features/logs/store";
-import { isTold } from "@/features/runs/excerpt";
 import { runHref, runsHref } from "@/lib/routes";
 import { read, required } from "@/server/controller";
 import { late } from "@/server/late";
@@ -68,9 +67,13 @@ export default async function LogRoute({ params, searchParams }: Props) {
   const reason = earlier ? null : job.failure;
   const asked = number(seq) ? { seq: number(seq), row: number(row) } : null;
   const failedAt = reason?.log_seq ?? null;
-  const goal = asked ?? (failedAt === null ? null : { seq: failedAt, row: 0 });
-
   const logs = `/api/v1/attempts/${attempt}/logs`;
+  let goal = asked ?? (failedAt === null ? null : { seq: failedAt, row: 0 });
+  if (!goal && reason?.end_line) {
+    // No line states the error, so the page opens where the step that failed stopped, and not where its cleanup did.
+    const end = await read<Page>(`${logs}?line=${reason.end_line}&limit=1`);
+    if (end.ok && end.value.frames[0]) goal = { seq: end.value.frames[0].seq, row: 0 };
+  }
   const first = async () => {
     let after = goal ? Math.max(0, goal.seq - 1 - BEFORE) : 0;
     if (!goal && !live) return null;
@@ -112,8 +115,6 @@ export default async function LogRoute({ params, searchParams }: Props) {
     if (begin.ok && begin.value.frames.length) given = { ...around({ page: begin.value, after: 0 }, 0), step: open[0]! };
   }
   const place = failedAt === null ? null : { seq: failedAt, row: rowOf(given?.page, failedAt, reason!.log_line) };
-  const text = given?.page.frames.find((each) => each.seq === failedAt)?.text.split("\n")[place?.row ?? 0];
-  const error = reason && isTold(reason.kind, text ?? "") ? place : null;
   const last = typeof to === "string" && /^\d{1,15}\.\d{1,9}$/.test(to) ? to.split(".").map(Number) : null;
   const [jar, sent] = await Promise.all([cookies(), headers()]);
   const wrap = jar.get(LOG_WRAP_COOKIE)?.value;
@@ -133,11 +134,11 @@ export default async function LogRoute({ params, searchParams }: Props) {
       given={given}
       nonce={sent.get("x-nonce") ?? undefined}
       open={open}
-      start={asked ?? place ?? (live ? "end" : "start")}
+      start={asked ?? place ?? goal ?? (live ? "end" : "start")}
       selection={asked && !(asked.seq === failedAt && row === undefined) ? { from: asked, to: last ? { seq: last[0]!, row: last[1]! } : asked } : null}
       search={typeof q === "string" ? q.slice(0, 256) : ""}
       reason={reason}
-      error={error}
+      error={place}
       look={{ wrap: wrap ? wrap === "1" : null, times: jar.get(LOG_TIMES_COOKIE)?.value === "1", phone: /Mobi/.test(sent.get("user-agent") ?? "") }}
       findings={report ? findingsOf(report) : []}
     />

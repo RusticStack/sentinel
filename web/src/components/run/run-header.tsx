@@ -1,7 +1,8 @@
 "use client";
 import type { ReactNode } from "react";
 import type { Pipeline, Run } from "@/api/types";
-import { Ago, Elapsed, NowLine, RunningBar } from "@/components/time";
+import { Ago, Elapsed } from "@/components/time/elapsed";
+import { NowLine, RunningBar } from "@/components/time/running-bar";
 import { timeLeft } from "@/components/time/forecast";
 import { LiveGlyph, StateGlyph, StateWord } from "@/components/state";
 import { compared, overUsual } from "@/features/runs/compare";

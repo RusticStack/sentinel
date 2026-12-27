@@ -1,7 +1,9 @@
 "use client";
 import type { RunSummary } from "@/api/types";
 import { LiveGlyph } from "@/components/state";
-import { Elapsed, lanesOf, RunShape } from "@/components/time";
+import { Elapsed } from "@/components/time/elapsed";
+import { lanesOf } from "@/components/time/lanes";
+import { RunShape } from "@/components/time/run-shape";
 import { Link } from "@/components/ui/link";
 import { refOf } from "@/features/feed/describe";
 import { overUsual } from "@/features/runs/compare";

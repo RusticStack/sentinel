@@ -2,7 +2,11 @@
 import { memo } from "react";
 import type { RunSummary } from "@/api/types";
 import { LiveGlyph, StateGlyph } from "@/components/state";
-import { type Axis, AxisGrid, Elapsed, lanesOf, RunShape } from "@/components/time";
+import { type Axis } from "@/components/time/axis";
+import { Elapsed } from "@/components/time/elapsed";
+import { lanesOf } from "@/components/time/lanes";
+import { AxisGrid } from "@/components/time/ruler";
+import { RunShape } from "@/components/time/run-shape";
 import { Link } from "@/components/ui/link";
 import { useOverTime } from "@/lib/clock";
 import { clock, utc } from "@/lib/format";

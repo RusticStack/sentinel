@@ -46,3 +46,5 @@ export function outline(counts: number[], base: number[], height: number): strin
   }
   return path;
 }
+
+export const isBad = (look: Look) => look === "failed" || look === "timed-out" || look === "infra";

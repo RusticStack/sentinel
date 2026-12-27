@@ -39,6 +39,8 @@ for (const theme of ["light", "dark"] as const) {
       for (const width of [360, 768, 1440]) {
         await page.setViewportSize({ width, height: 900 });
         await page.goto(address);
+        // A page without its heading is still being sent.
+        await expect(page.getByRole("heading", { level: 1 })).toBeVisible();
         await page.waitForTimeout(150);
         found.push(...(await judge(page, `${address} at ${width}`)));
       }
@@ -53,7 +55,7 @@ test("so do their dialogs", async ({ page, fake }) => {
   await fake("office", { admin: true, platform: true, proven: false });
   const found: string[] = [];
   for (const [address, opener, entry] of [
-    [`/workers/${REMOTE_WORKER}`, "Remove build-1"],
+    [`/workers/${REMOTE_WORKER}`, "Actions for build-1", "Remove"],
     ["/organizations/acme/members", "Add people"],
     ["/organizations/acme/repositories/app", "Set access"],
     ["/organizations/acme/repositories/storefront-web", "Change"],

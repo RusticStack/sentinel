@@ -25,6 +25,10 @@ export interface Member {
   active: boolean;
   source: "app" | "github";
   synced_ms: number | null;
+  /** The last day (UTC) with a browser session of the account. */
+  last_here: string | null;
+  /** Null for a service account. */
+  second_factor: boolean | null;
 }
 
 export interface Members {
@@ -225,7 +229,6 @@ export interface Pool {
   name: string;
   kind: "shared" | "dedicated";
   owner: string | null;
-  active: boolean;
   grants: string[];
   workers: number;
 }
@@ -303,6 +306,9 @@ export interface PlatformAudit {
   events: { seq: number; at_ms: number; event: string; actor: string | null; subject: string | null; host_local: boolean; detail: string | null }[];
   next: number | null;
 }
+
+/** `egress`: jobs may use the network, and the worker has the label `egress`. */
+export type JobNetwork = "none" | "egress";
 
 /** What the platform approved for a machine. Null is no ceiling. */
 export interface HostPolicy {
