@@ -7,7 +7,8 @@
 # Ships HEAD plus uncommitted and untracked files, then runs the command as the hosts' unprivileged
 # account. <name> picks a persistent checkout and target directory on the host, so repeated runs build
 # incrementally; use one per line of work. -x takes the host lock exclusively, for measurements.
-# -f runs even when the host is under CPU pressure. A name runs one command at a time; -k ends the one
+# -f runs even when the host is under CPU pressure. A machine takes one run per four cores, and the others
+# wait in the order they came. A name runs one command at a time; -k ends the one
 # that is running or waiting. A command that runs longer than SENTINEL_VERIFY_MAX seconds (5400) is ended.
 #
 # The hosts also run production services. Everything here stays in /var/tmp/sv, at idle CPU and I/O
@@ -117,6 +118,20 @@ exec 9</var/tmp/sentinel-verify.lock || exit 92
 exec 8</var/tmp/sentinel-verify.turn || exit 92
 set -e
 flock -x 8
+# So many runs share the machine, and the next one waits with the turn in its hand: more of them only make
+# every test that measures time fail.
+if [ "$lock" = -s ]; then
+  places=$((($(nproc) + 3) / 4))
+  while :; do
+    for place in $(seq "$places"); do
+      place=/var/tmp/sentinel-verify.place.$place
+      [ -e "$place" ] || (umask 0; : >"$place")
+      exec 7<"$place"
+      ! flock -n -x 7 || break 2
+    done
+    sleep 1
+  done
+fi
 flock "$lock" 9
 exec 8<&-
 set +e
@@ -130,8 +145,8 @@ timeout -k 5 "$limit" bash -lc '
   export XDG_RUNTIME_DIR=$1
   [ -S "/run/user/$(id -u)/bus" ] || unset DBUS_SESSION_BUS_ADDRESS
   eval "$2"
-' command "$root/run" "$command" </dev/null >"$root/log" 2>&1 9<&- &
-tail -n +1 -f --pid=$! "$root/log" 9<&-
+' command "$root/run" "$command" </dev/null >"$root/log" 2>&1 9<&- 7<&- &
+tail -n +1 -f --pid=$! "$root/log" 9<&- 7<&-
 wait $!
 REMOTE
 )
@@ -140,7 +155,7 @@ REMOTE
 encoded=$(printf %s "$command" | base64 | tr -d '\n')
 script=$(printf %s "$remote" | base64 | tr -d '\n')
 "${ssh_command[@]}" "$dest" "if systemctl -q is-active $unit; then echo '$name is still running a command: use another name, or end it with -k $name' >&2; exit 75; fi; \
-  $as_root systemd-run -q --pipe --wait --collect --unit=$unit \
+  $as_root systemd-run -q --pipe --wait --collect --unit=$unit --description=$unit \
   -p User=$user -p Delegate=yes -p DelegateSubgroup=command -p TemporaryFileSystem=/dev/shm:mode=1777 -p WorkingDirectory=/var/tmp \
   -p Nice=19 -p CPUWeight=10 -p IOSchedulingClass=idle -p MemoryMax=40% -p TasksMax=16384 -p LimitNOFILE=65536 -p IgnoreSIGPIPE=no -p RuntimeMaxSec=12h -p TimeoutStopSec=5 \
   /bin/bash -c 'eval \"\$(printf %s $script | base64 -d)\"' on-host $name $lock $force ${SENTINEL_VERIFY_MAX:-5400} $encoded" <"$work/bundle"
