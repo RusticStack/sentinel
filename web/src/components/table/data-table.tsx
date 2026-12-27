@@ -81,7 +81,6 @@ export function DataTable<T>({ label, columns, groups, rowKey, mark, selected, b
               {group.count === undefined ? null : <span className="ml-2 text-faint">{group.count}</span>}
               {group.note ? <span className="ml-4 text-faint max-md:ml-0 max-md:block">{group.note}</span> : null}
             </th>
-            {/* A span over a column that left would bring it back, empty. */}
           </tr>
         ) : null}
         {group.rows.map((row) => {
