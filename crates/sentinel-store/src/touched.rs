@@ -429,9 +429,9 @@ pub struct Reach {
     operator: bool,
 }
 
-const REPOS_SQL: &str = repo_query!("r.id", "AND (?5 IS NULL OR r.tenant_id = ?5) ORDER BY r.id");
+const REPOS_SQL: &str = repo_query!("r.id", "ORDER BY r.id");
 
-/// ?1 the user, ?2 and ?3 what narrows the credential, ?4 the organization asked for, ?5 a platform administrator.
+/// ?1 the user, ?2 and ?3 what narrows the principal, ?4 a platform administrator.
 const FLEET_SQL: &str = "WITH home(id) AS MATERIALIZED (
         SELECT t.id FROM memberships m
         JOIN users u ON u.id = m.user_id AND u.active = 1
@@ -439,12 +439,10 @@ const FLEET_SQL: &str = "WITH home(id) AS MATERIALIZED (
         WHERE m.user_id = ?1 AND (u.kind = 0 OR u.service_tenant_id = t.id)
           AND (?2 IS NULL OR t.id = ?2)
           AND (?3 IS NULL OR EXISTS(SELECT 1 FROM repos r WHERE r.id = ?3 AND r.tenant_id = t.id))
-          AND (?4 IS NULL OR t.id = ?4)
-        UNION SELECT id FROM tenants WHERE ?5 AND id = ?4 AND active = 1
      ), reach(id) AS MATERIALIZED (
         SELECT p.id FROM home h CROSS JOIN pools p ON p.kind = 0 AND p.owner_tenant_id = h.id
         UNION SELECT g.pool_id FROM home h CROSS JOIN pool_grants g ON g.tenant_id = h.id
-        UNION SELECT id FROM pools WHERE ?5 AND ?4 IS NULL
+        UNION SELECT id FROM pools WHERE ?4
      )
      SELECT id FROM reach
      UNION ALL
@@ -452,14 +450,12 @@ const FLEET_SQL: &str = "WITH home(id) AS MATERIALIZED (
      ORDER BY 1";
 
 impl Reach {
-    /// `tenant` narrows it to one organization, which the caller has found readable.
-    pub fn of(conn: &Connection, principal: Principal, tenant: Option<TenantId>) -> Result<Reach> {
+    pub fn of(conn: &Connection, principal: Principal) -> Result<Reach> {
         let operator = match require_platform_admin(conn, principal) {
             Ok(()) => true,
             Err(Error::Forbidden) => false,
             Err(e) => return Err(e),
         };
-        let asked = tenant.as_ref().map(TenantId::as_bytes);
         let within = principal.tenant.as_ref().map(TenantId::as_bytes);
         let only = principal.repo.as_ref().map(RepoId::as_bytes);
         let user = principal.user.as_bytes();
@@ -467,19 +463,18 @@ impl Reach {
         if repo_scope(principal, Permissions::READ).is_ok() {
             let mut stmt = conn.prepare_cached(REPOS_SQL)?;
             let read = Permissions::READ.bits();
-            for id in stmt.query_map(params![user, read, within, only, asked], |r| r.get(0))? {
+            for id in stmt.query_map(params![user, read, within, only], |r| r.get(0))? {
                 repos.push(id?);
             }
         }
         let mut stmt = conn.prepare_cached(FLEET_SQL)?;
         let fleet = stmt
-            .query_map(params![user, within, only, asked, operator], |r| r.get(0))?
+            .query_map(params![user, within, only, operator], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?;
         Ok(Reach {
             repos,
             fleet,
-            // In one organization's lists the load others put on a worker does not show.
-            operator: operator && tenant.is_none(),
+            operator,
         })
     }
 

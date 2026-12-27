@@ -682,6 +682,19 @@ fn admin(f: &Fixture) -> Principal {
     Principal::new(f.root, P::ALL, None, None)
 }
 
+/// Waits until the controller has read every failed log: a reason that becomes known is a change of its own.
+fn calm(f: &Fixture) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let waiting = |c: &sentinel_store::Connection| {
+        let sql = "SELECT EXISTS(SELECT 1 FROM test_outcome_queue)";
+        Ok(c.query_row(sql, [], |r| r.get::<_, bool>(0))?)
+    };
+    while f.store.read(waiting).unwrap() {
+        assert!(Instant::now() < deadline, "logs are still being read");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 /// A run of beta, which only beta's members may know of.
 fn beta_run(f: &Fixture) {
     let site = f
@@ -713,6 +726,7 @@ fn dana(f: &Fixture) -> String {
 fn each_kind_of_change_is_told_to_those_who_may_read_it_and_to_nobody_else() {
     type Change = Box<dyn Fn(&Fixture)>;
     let f = Fixture::new(1);
+    calm(&f);
     let dana = dana(&f);
     let (_, jobs) = started(&f, f.acme, f.web);
     let job = jobs[0];
@@ -894,6 +908,7 @@ fn each_kind_of_change_is_told_to_those_who_may_read_it_and_to_nobody_else() {
     let member = f.bearer(reader(&f, "member".into()), P::READ);
     let mut outsider = lists(&f, "/api/v1/events?tenant=beta", &f.auth, None);
     for (what, of, dana_too, change) in &table {
+        calm(&f);
         let mut everything = lists(&f, "/api/v1/events?tenant=acme", &member, None);
         let mut one = lists(&f, LISTS, &dana, None);
         let since = Instant::now();
@@ -932,6 +947,7 @@ fn capacity(cpu_millis: i64, disk_bytes: i64) -> dispatch::Capacity {
 #[test]
 fn what_repeats_without_a_change_is_told_to_nobody() {
     let f = Fixture::new(1);
+    calm(&f);
     let mut sse = lists(&f, LISTS, &f.auth, None);
     let (worker, attempt) = (f.worker, f.live.2);
     write!(f, move |tx| workers::seen(tx, worker, UnixMillis::now()));
@@ -969,6 +985,7 @@ fn what_repeats_without_a_change_is_told_to_nobody() {
 #[test]
 fn changes_are_told_at_once_and_then_joined_to_one_a_second() {
     let f = Fixture::new(1);
+    calm(&f);
     let mut sse = lists(&f, LISTS, &f.auth, None);
     let begun = Instant::now();
     let mut told = vec![];
@@ -1006,11 +1023,13 @@ fn changes_are_told_at_once_and_then_joined_to_one_a_second() {
 #[test]
 fn a_client_that_comes_back_reads_again_only_if_something_changed() {
     let f = Fixture::new(1);
+    calm(&f);
     let dana = dana(&f);
-    let me = |auth: &str| {
-        let (_, me) = get(&f, "/api/v1/me", auth);
+    let place = |f: &Fixture, auth: &str| {
+        let (_, me) = get(f, "/api/v1/me", auth);
         me["changes"].as_str().expect("a position").to_owned()
     };
+    let me = |auth: &str| place(&f, auth);
     let rename = |repo: RepoId, sql| set(&f, sql, *repo.as_bytes());
     let mut sse = lists(&f, LISTS, &dana, None);
     rename(f.app, "UPDATE repos SET default_branch = 'a' WHERE id = ?1");
@@ -1034,7 +1053,11 @@ fn a_client_that_comes_back_reads_again_only_if_something_changed() {
         expect_changed(&mut late, ALL, "missed a change");
     }
     let restarted = Fixture::new(1);
-    for unknown in ["0", "not a position", me(&restarted.auth).as_str()] {
+    for unknown in [
+        "0",
+        "not a position",
+        place(&restarted, &restarted.auth).as_str(),
+    ] {
         let mut sse = lists(&f, LISTS, &dana, Some(unknown));
         expect_changed(&mut sse, ALL, unknown);
     }
@@ -1043,6 +1066,7 @@ fn a_client_that_comes_back_reads_again_only_if_something_changed() {
 #[test]
 fn a_change_of_access_holds_for_an_open_stream() {
     let f = Fixture::new(1);
+    calm(&f);
     let dana_auth = dana(&f);
     let (root, web, app, user) = (admin(&f), f.web, f.app, f.dana);
     let grant = |repo, permissions| {
@@ -1125,32 +1149,44 @@ fn an_organization_that_may_not_be_read_is_not_there() {
     assert_eq!(get(&f, LISTS, &bearer).0, 403);
 }
 
-/// CPU time of the process in clock ticks of 10 ms, and of the thread that serves the streams.
-fn cpu() -> (u64, u64) {
-    let ticks = |path: std::path::PathBuf| -> u64 {
-        let stat = std::fs::read_to_string(path).unwrap_or_default();
+/// The kernel keeps 15 bytes of a thread's name.
+const HUB: &str = "sentinel-api-st";
+
+/// CPU time of the process and of the thread that serves the streams, in clock ticks of 10 ms, and how often that thread
+/// went to sleep.
+fn cpu() -> [u64; 3] {
+    let ticks = |of: &std::path::Path| -> u64 {
+        let stat = std::fs::read_to_string(of.join("stat")).unwrap_or_default();
         let (_, after) = stat.rsplit_once(')').unwrap_or_default();
         let fields: Vec<&str> = after.split_ascii_whitespace().collect();
-        [11, 12]
-            .iter()
-            .filter_map(|n| fields.get(*n)?.parse::<u64>().ok())
-            .sum()
+        let used = |n: usize| fields.get(n)?.parse::<u64>().ok();
+        used(11).unwrap_or(0) + used(12).unwrap_or(0)
     };
-    let hub = std::fs::read_dir("/proc/self/task")
-        .into_iter()
+    let all = ticks(std::path::Path::new("/proc/self"));
+    let threads = std::fs::read_dir("/proc/self/task").into_iter().flatten();
+    let hub = threads
         .flatten()
-        .flatten()
-        .find(|t| {
-            std::fs::read_to_string(t.path().join("comm")).is_ok_and(|name| name.contains("stream"))
-        })
-        .map_or(0, |t| ticks(t.path().join("stat")));
-    (ticks("/proc/self/stat".into()), hub)
+        .map(|t| t.path())
+        .find(|t| std::fs::read_to_string(t.join("comm")).is_ok_and(|name| name.trim_end() == HUB));
+    let Some(hub) = hub else {
+        assert!(cfg!(not(target_os = "linux")), "no thread is called {HUB}");
+        return [all, 0, 0];
+    };
+    let status = std::fs::read_to_string(hub.join("status")).unwrap();
+    let sleeps = status.lines().find_map(|l| {
+        l.strip_prefix("voluntary_ctxt_switches:")?
+            .trim()
+            .parse()
+            .ok()
+    });
+    [all, ticks(&hub), sleeps.unwrap()]
 }
 
 #[test]
-fn two_hundred_streams_of_lists_cost_no_thread_and_a_burst_one_wake_a_second() {
-    const COMMITS: usize = 5_000;
+fn two_hundred_streams_of_lists_cost_no_thread_and_a_burst_one_look_a_second() {
+    const COMMITS: usize = 10_000;
     let f = Fixture::new(1);
+    calm(&f);
     let readers: Vec<String> = (0..8)
         .map(|n| f.bearer(reader(&f, format!("reader {n}")), P::READ))
         .collect();
@@ -1161,29 +1197,37 @@ fn two_hundred_streams_of_lists_cost_no_thread_and_a_burst_one_wake_a_second() {
             set(&f, sql, *f.stuck_run.as_bytes());
         }
         let (took, after) = (begun.elapsed(), cpu());
-        let (all, hub) = (after.0 - before.0, after.1 - before.1);
+        let [all, hub, sleeps] = std::array::from_fn(|n| after[n] - before[n]);
         println!(
-            "{what}: {COMMITS} commits in {took:?}, {} ms of CPU, {} ms of them the streams' thread",
+            "{what}: {COMMITS} commits in {took:?}, {} ms of CPU, {} ms of them and {sleeps} sleeps in the streams' thread",
             all * 10,
             hub * 10
         );
+        (took, sleeps)
     };
     burst("warm-up");
     burst("no stream");
     let mut streams = vec![lists(&f, LISTS, &readers[0], None)];
     let threads = own("Threads:");
     streams.extend((1..200).map(|n| lists(&f, LISTS, &readers[n % 8], None)));
-    burst("200 streams");
-    let idle = cpu();
-    std::thread::sleep(Duration::from_secs(5));
-    println!(
-        "200 idle streams: {} ms of CPU in 5 s",
-        (cpu().1 - idle.1) * 10
-    );
-    let more = own("Threads:").saturating_sub(threads);
-    println!("200 streams: {more} more threads");
-    assert!(more <= 2, "{more} threads for idle streams");
+    let (took, sleeps) = burst("200 streams");
+    if cfg!(target_os = "linux") {
+        let most = 10 * (took.as_secs() + 2);
+        assert!(sleeps <= most, "woken {sleeps} times in {took:?}");
+    }
     for sse in &mut streams {
         expect_changed(sse, &["runs", "repositories"], "the burst");
     }
+    // What was joined goes out a second later; from then on there is nothing to do.
+    std::thread::sleep(Duration::from_millis(1_500));
+    let (idle, threads) = (cpu(), own("Threads:").saturating_sub(threads));
+    std::thread::sleep(Duration::from_secs(4));
+    let [_, hub, sleeps] = cpu();
+    println!(
+        "200 idle streams: {threads} more threads; {} ms of CPU and {} sleeps in 4 s",
+        (hub - idle[1]) * 10,
+        sleeps - idle[2]
+    );
+    assert!(threads <= 2, "{threads} threads for idle streams");
+    assert!(sleeps - idle[2] <= 2, "an idle stream wakes nobody");
 }

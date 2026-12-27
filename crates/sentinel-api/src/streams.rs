@@ -183,14 +183,23 @@ fn reaches(
     }
     let found = match slug {
         None => {
-            let all = Reach::of(conn, principal, None)?;
+            let all = Reach::of(conn, principal)?;
             let print = store.touched().print(&all);
             (Arc::new(all), print)
         }
         Some(slug) => {
-            let tenant = authz::member_tenant_by_slug(conn, principal, slug)?;
+            let tenant = Some(authz::member_tenant_by_slug(conn, principal, slug)?);
             let (_, print) = reaches(conn, store, principal, None, read)?;
-            (Arc::new(Reach::of(conn, principal, Some(tenant))?), print)
+            (
+                Arc::new(Reach::of(
+                    conn,
+                    Principal {
+                        tenant,
+                        ..principal
+                    },
+                )?),
+                print,
+            )
         }
     };
     read.insert(key, found.clone());
@@ -200,7 +209,7 @@ fn reaches(
 /// Where the principal's lists stand now, for the `Last-Event-ID` of a stream opened after they were read.
 pub(crate) fn position(store: &Store, principal: Principal) -> Result<String, StoreError> {
     let touched = store.touched();
-    let reach = store.read(|c| Reach::of(c, principal, None))?;
+    let reach = store.read(|c| Reach::of(c, principal))?;
     Ok(touched.position(touched.newest(&reach), touched.print(&reach)))
 }
 

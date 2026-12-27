@@ -275,7 +275,7 @@ For browser sessions, unless marked. Changes need the `x-sentinel-csrf` header.
 
 | Route | |
 |---|---|
-| `GET /me` | Who this credential is: account, scopes, expiry, `changes` for the [event stream](#live-updates), and `csrf` for a session. Any credential |
+| `GET /me` | Who this credential is: account, scopes, expiry, `changes` for the [event stream](#follow-a-run), and `csrf` for a session. Any credential |
 | `GET /tenants` | Your organizations and your role in each. Any credential with `runs:read` |
 | `GET /me/security` | Password, second factor and linked accounts, as yes or no |
 | `POST /login` | `{username, password}`, or a proven address as `username` → the cookie and `{user, csrf}` |

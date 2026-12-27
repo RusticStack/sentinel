@@ -505,7 +505,19 @@ fn quiet(tx: &Transaction<'_>, attempt: AttemptId) -> Result<()> {
 fn a_position_stands_until_something_its_reader_sees_changes() {
     let fx = fx();
     let (repo, touched) = (fx.repo, fx.store.touched());
-    let reach = |tenant| fx.store.read(|c| Reach::of(c, fx.root(), tenant)).unwrap();
+    let reach = |tenant| {
+        fx.store
+            .read(|c| {
+                Reach::of(
+                    c,
+                    Principal {
+                        tenant,
+                        ..fx.root()
+                    },
+                )
+            })
+            .unwrap()
+    };
     let (all, narrow) = (reach(None), reach(Some(fx.tenant)));
     let reader = touched.print(&all);
     let position = touched.position(touched.newest(&all), reader);
@@ -553,8 +565,19 @@ fn what_a_reader_may_know_of_is_what_they_may_read() {
         authz::set_membership(tx, root, tenant, member, Role::Operator)?;
         authz::set_repo_grant(tx, root, repo, member, Permissions::READ)
     });
-    let reach =
-        |principal: Principal, tenant| fx.store.read(|c| Reach::of(c, principal, tenant)).unwrap();
+    let reach = |principal: Principal, tenant| {
+        fx.store
+            .read(|c| {
+                Reach::of(
+                    c,
+                    Principal {
+                        tenant,
+                        ..principal
+                    },
+                )
+            })
+            .unwrap()
+    };
     let reader = Principal::new(member, Permissions::READ, None, None);
     let of = reach(reader, None);
     assert!(of.sees(&Scope::Repo(*repo.as_bytes())));
