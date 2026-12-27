@@ -54,6 +54,8 @@ func serve(t *testing.T, c *controller, clientHeader string) *httptest.Server {
 	server := New(upstream.URL, clientHeader)
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /run/{id}", server.Run)
+	mux.HandleFunc("GET /shell", server.Shell)
+	mux.HandleFunc("GET /work", server.Work)
 	front := httptest.NewServer(mux)
 	t.Cleanup(front.Close)
 	return front

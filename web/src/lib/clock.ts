@@ -2,7 +2,7 @@
 import { useSyncExternalStore } from "react";
 import { now, setNow } from "./now";
 
-/** The one clock of a page. It ticks once a second while something shows running time, and not at all otherwise. */
+/** The one clock of a page. It ticks once a second while somebody can see running time on it, and not at all otherwise. */
 let second = Date.now();
 let timer: ReturnType<typeof setInterval> | undefined;
 const listeners = new Set<() => void>();
@@ -18,17 +18,34 @@ export function correct(serverMs: number) {
   second = now();
 }
 
+function tick() {
+  second = now();
+  for (const each of listeners) each();
+}
+
+function run() {
+  const wanted = listeners.size > 0 && document.visibilityState !== "hidden";
+  if (wanted && timer === undefined) timer = setInterval(tick, 1000);
+  else if (!wanted) {
+    clearInterval(timer);
+    timer = undefined;
+  }
+}
+
+function seen() {
+  if (document.visibilityState !== "hidden") tick();
+  run();
+}
+
 function subscribe(listener: () => void) {
+  if (!listeners.size) document.addEventListener("visibilitychange", seen);
   listeners.add(listener);
-  timer ??= setInterval(() => {
-    second = now();
-    for (const each of listeners) each();
-  }, 1000);
+  run();
   return () => {
     listeners.delete(listener);
     if (listeners.size) return;
-    clearInterval(timer);
-    timer = undefined;
+    document.removeEventListener("visibilitychange", seen);
+    run();
   };
 }
 

@@ -1,0 +1,153 @@
+"use client";
+import { useRouter } from "next/navigation";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { type Topic, changes, Refused } from "@/api/live";
+import type { Fault } from "@/api/loaded";
+import { now } from "@/lib/now";
+
+/**
+ * The one stream of a tab about the reader's work, and who reads again when it says that something changed. Between two
+ * changes nothing is asked, and nothing at all while nobody can see the tab.
+ */
+
+/** Changes that come together are one read. */
+const JOIN_MS = 100;
+/** A busy installation changes all the time; a page follows it no faster than this. */
+const EVERY_MS = 2_000;
+const AGAIN_MS = 60_000;
+/** The clocks of the server and the browser may differ by this much. */
+const SKEW_MS = 2_000;
+
+export interface Following {
+  /** Since when nothing new arrives. */
+  since: number | null;
+  /** The session is over, so nothing will. */
+  ended: boolean;
+}
+
+interface Reader {
+  topics: readonly Topic[];
+  wants: Set<Topic>;
+  read: (of: Topic[]) => Promise<Fault | null>;
+  failed: (failures: number) => void;
+  failures: number;
+  timer?: ReturnType<typeof setTimeout>;
+  busy: boolean;
+  gone: boolean;
+  /** When the last read ended. */
+  last: number;
+}
+
+const readers = new Set<Reader>();
+/** When something of it last changed. A page read before that and shown after it has missed the event. */
+const newest = new Map<Topic, number>();
+const START: Following = { since: null, ended: false };
+let stream = START;
+const watchers = new Set<() => void>();
+
+function say(next: Partial<Following>) {
+  stream = { ...stream, ...next };
+  for (const each of watchers) each();
+}
+
+function want(reader: Reader, topics: readonly Topic[]) {
+  for (const topic of topics) if (reader.topics.includes(topic)) reader.wants.add(topic);
+  plan(reader);
+}
+
+function plan(reader: Reader) {
+  if (reader.timer !== undefined || reader.busy || reader.gone || !reader.wants.size || document.visibilityState === "hidden") return;
+  const rest = Math.min(EVERY_MS * 2 ** reader.failures, AGAIN_MS);
+  reader.timer = setTimeout(async () => {
+    reader.timer = undefined;
+    if (document.visibilityState === "hidden") return;
+    const of = [...reader.wants];
+    reader.wants.clear();
+    reader.busy = true;
+    const fault = await reader.read(of);
+    reader.busy = false;
+    if (reader.gone) return;
+    reader.last = performance.now();
+    if (fault?.status === 401) return say({ ended: true });
+    reader.failures = fault ? reader.failures + 1 : 0;
+    reader.failed(reader.failures);
+    if (fault) for (const topic of of) reader.wants.add(topic);
+    plan(reader);
+  }, Math.max(JOIN_MS, reader.last + rest - performance.now()));
+}
+
+const seen = () => {
+  for (const each of readers) plan(each);
+};
+
+/** Follows the stream until the returned function is called. `position`: where the page's reads began. */
+export function listen(tenant: string | null, position: string | null): () => void {
+  const over = new AbortController();
+  say(START);
+  document.addEventListener("visibilitychange", seen);
+  void (async () => {
+    try {
+      const options = { signal: over.signal, onLink: (link: string) => say({ since: link === "live" ? null : (stream.since ?? now()) }) };
+      for await (const topics of changes(tenant, position, options)) {
+        for (const topic of topics) newest.set(topic, now());
+        for (const each of readers) want(each, topics);
+      }
+    } catch (error) {
+      if (over.signal.aborted) return;
+      if (!(error instanceof Refused)) throw error;
+      say(error.fault.status === 401 ? { ended: true } : { since: stream.since ?? now() });
+    }
+  })();
+  return () => {
+    over.abort();
+    document.removeEventListener("visibilitychange", seen);
+  };
+}
+
+function watch(watcher: () => void) {
+  watchers.add(watcher);
+  return () => void watchers.delete(watcher);
+}
+
+/**
+ * Calls `read` when something of `topics` changed, with what did. It answers with what went wrong, and is then called
+ * again. `at`: when the server read what the page began with. `topics` is a constant.
+ */
+export function useChanges(topics: readonly Topic[], at: number, read: Reader["read"]): Following {
+  const latest = useRef(read);
+  latest.current = read;
+  const began = useRef(at);
+  const [failing, setFailing] = useState<number | null>(null);
+  useEffect(() => {
+    const reader: Reader = {
+      topics,
+      wants: new Set(),
+      read: (of) => latest.current(of),
+      // One lost answer is mended before anybody would have read about it.
+      failed: (failures) => setFailing((was) => (failures > 1 ? (was ?? now()) : null)),
+      failures: 0,
+      busy: false,
+      gone: false,
+      last: 0,
+    };
+    readers.add(reader);
+    want(reader, topics.filter((topic) => (newest.get(topic) ?? 0) > began.current - SKEW_MS));
+    return () => {
+      reader.gone = true;
+      clearTimeout(reader.timer);
+      readers.delete(reader);
+    };
+  }, [topics]);
+  const { since, ended } = useSyncExternalStore(watch, () => stream, () => START);
+  return { since: since ?? failing, ended };
+}
+
+/** For a page without a part of its own that reads: the server makes it again. */
+export function Refresh({ on, at }: { on: readonly Topic[]; at: number }) {
+  const router = useRouter();
+  useChanges(on, at, async () => {
+    router.refresh();
+    return null;
+  });
+  return null;
+}

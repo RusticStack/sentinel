@@ -8,8 +8,16 @@ export const placeOf = ({ repository }: Pick<Named, "repository">) => `${reposit
 /** The branch the change is on. */
 export const branchOf = ({ head_ref, ref, pr }: Pick<Named, "head_ref" | "ref" | "pr">) => head_ref ?? (pr === null && ref !== null ? refName(ref) : null);
 
-/** What the change calls itself; a run without one is a run of something, and never only a commit. */
-export const titleOf = (run: Named & Partial<Pick<RunSummary, "trigger">>) => run.subject?.trim() || `${run.trigger === "schedule" ? "Scheduled run" : "Run"} of ${run.pipeline ?? branchOf(run) ?? placeOf(run)}`;
+const STARTS: Record<string, string> = { push: "Push to", poll: "New commit on", schedule: "Scheduled run of", merge_group: "Merge queue of", tag: "Tag", manual: "Started by hand on" };
+
+/**
+ * What a run is called everywhere. A scheduled one is known by the pipeline that is scheduled, any other by what its
+ * commit says; without either, how it began and where.
+ */
+export function titleOf(run: Named & Partial<Pick<RunSummary, "trigger">>): string {
+  const own = run.trigger === "schedule" && run.pipeline;
+  return own || run.subject?.trim() || (run.pr === null ? `${STARTS[run.trigger ?? ""] ?? "Run of"} ${branchOf(run) ?? placeOf(run)}` : `Pull request #${run.pr}`);
+}
 
 /** What it is called within its repository: "#128", "main", or its commit. */
 export const refOf = (run: Named & Pick<RunSummary, "sha">) => (run.pr !== null ? `#${run.pr}` : (branchOf(run) ?? shortSha(run.sha)));

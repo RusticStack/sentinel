@@ -43,6 +43,17 @@ export function fakeController({ ugly }: { ugly?: Ugly } = {}): Fake {
   let waiting = new Set<() => void>();
   const streams = new Set<{ response: ServerResponse; emit: Emit }>();
 
+  /** By topic, the change that touched it last. The count goes on over a reset, so that no position comes twice. */
+  const TOPICS = ["runs", "queue", "workers", "repositories"];
+  const touched = new Map<string, number>();
+  let change = 1;
+  const position = () => change.toString(16).padStart(16, "0");
+  const touch = (...topics: string[]) => {
+    change++;
+    for (const topic of topics.length ? topics : TOPICS) touched.set(topic, change);
+    wake();
+  };
+
   const wake = () => {
     const woken = waiting;
     waiting = new Set();
@@ -92,15 +103,16 @@ export function fakeController({ ugly }: { ugly?: Ugly } = {}): Fake {
       state.signedIn = false;
       return send(200, { ok: true });
     }
-    if (path === "/api/v1/me") return send(200, { ...state.me, csrf: state.csrf });
+    if (path === "/api/v1/me") return send(200, { ...state.me, csrf: state.csrf, changes: position() });
     if (path === "/api/v1/tenants") return send(200, { tenants: state.tenants, super_admin: state.me.super_admin });
 
     const asked = { method: request.method!, parts: path.split("/").slice(3).map(decodeURIComponent), query: url.searchParams, body: input as any, headers: request.headers as Record<string, string | undefined>, send, refuse };
     const own = accountRoute(state, key, input);
     if (own) return reply(own);
-    if (read(state, books, asked)) return void (request.method === "GET" || wake());
-    if (handle(state, books, asked)) return;
+    if (read(state, books, asked)) return void (request.method === "GET" || touch());
+    if (handle(state, books, asked)) return void (request.method === "GET" || touch("workers", "repositories"));
     const [, , , kind, id = "", rest = "", name = "", last = ""] = path.split("/").map(decodeURIComponent);
+    if (path === "/api/v1/events") return events(url.searchParams, request, gone.signal, refuse, response);
     if (kind === "tenants") return tenant(id, rest, name, last, url.searchParams, send, refuse, response);
     if (kind === "runs" && !id) return feed(state.repositories, url.searchParams, send, refuse);
     if (kind === "runs") return run(id, rest, name, last, url.searchParams, request, gone.signal, send, refuse, response);
@@ -111,6 +123,22 @@ export function fakeController({ ugly }: { ugly?: Ugly } = {}): Fake {
 
   type Send = (status: number, body: unknown, headers?: Record<string, string>) => void;
   type Refuse = (status: number, code: string, message: string, details?: object) => void;
+
+  /** Not in the controller yet: the contract stands in the interface's requests to it. */
+  function events(query: URLSearchParams, request: IncomingMessage, gone: AbortSignal, refuse: Refuse, response: ServerResponse) {
+    if (query.has("tenant") && !state.repositories[query.get("tenant")!]) return refuse(404, "not_found", "not found");
+    const last = request.headers["last-event-id"] as string | undefined;
+    let at = last ? (last === position() ? change : 0) : change;
+    let begun = false;
+    return stream(response, gone, async (emit) => {
+      if (!begun) await emit("status", { state: "live" });
+      begun = true;
+      const of = at === 0 ? TOPICS : TOPICS.filter((topic) => (touched.get(topic) ?? 0) > at);
+      at = change;
+      if (of.length) await emit("changed", { of }, position());
+      return false;
+    });
+  }
 
   function tenant(slug: string, what: string, name: string, last: string, query: URLSearchParams, send: Send, refuse: Refuse, response: ServerResponse) {
     const repos = state.repositories[slug];
@@ -320,7 +348,7 @@ export function fakeController({ ugly }: { ugly?: Ugly } = {}): Fake {
 
   function bump(id: string) {
     state.runs.get(id)!.version++;
-    wake();
+    touch();
   }
 
   /** Breaks every open stream, as a restarted proxy or a lost network does. */
@@ -336,8 +364,16 @@ export function fakeController({ ugly }: { ugly?: Ugly } = {}): Fake {
       breaks = [];
       slows = [];
       seen = [];
+      touch();
       cut();
-    } else if (what === "ugly") uglify(state, books, input);
+    } else if (what === "ugly") {
+      uglify(state, books, input);
+      touch();
+    } else if (what === "usual") {
+      // Its usual time, and the tenth on top that is still no news, end so many milliseconds from now.
+      const { run } = state.runs.get(input.run)!;
+      state.usual.set(run.id, { run: (Date.now() + input.passed_in_ms - (run.queued_ms ?? run.created_ms)) / 1.1, jobs: {} });
+    } else if (what === "change") touch(...(input.of ?? []));
     else if (what === "cut") cut();
     else if (what === "stop") {
       // As a controller that shuts down says goodbye.
@@ -354,11 +390,15 @@ export function fakeController({ ugly }: { ugly?: Ugly } = {}): Fake {
     else if (what === "me") Object.assign(state.me, input);
     else if (what === "account") Object.assign(state.account, input);
     else if (what === "seen") return send(200, seen);
-    else if (what === "office") arrange(state, books, input);
+    else if (what === "office") {
+      arrange(state, books, input);
+      touch();
+    }
     else if (what === "changes") return send(200, books.changes);
     else if (what === "empty") {
       state.runs.clear();
       if (input.repositories) state.repositories = Object.fromEntries(Object.keys(state.repositories).map((slug) => [slug, []]));
+      touch();
     } else if (what === "log") {
       const log = (state.logs.get(input.attempt) as GrowingLog | undefined) ?? new GrowingLog();
       state.logs.set(input.attempt, log);

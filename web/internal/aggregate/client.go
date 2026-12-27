@@ -5,10 +5,10 @@ package aggregate
 
 import (
 	"context"
-	"encoding/json"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"net/http"
 	"net/netip"
@@ -39,25 +39,15 @@ type Fault struct {
 	Message string `json:"message"`
 }
 
-// Part is one read's answer or its failure, in the shape of the interface's `Loaded` type. The controller's JSON is
-// passed on as it came.
-type Part struct {
-	Value any
-	Error *Fault
+// Part is one read's answer or its failure, in the shape of the interface's `Loaded` type.
+type Part[T any] struct {
+	OK    bool   `json:"ok"`
+	Value T      `json:"value"`
+	Error *Fault `json:"error,omitzero"`
 }
 
-func (p Part) MarshalJSON() ([]byte, error) {
-	if p.Error != nil {
-		return json.Marshal(struct {
-			OK    bool   `json:"ok"`
-			Error *Fault `json:"error"`
-		}{false, p.Error})
-	}
-	return json.Marshal(struct {
-		OK    bool `json:"ok"`
-		Value any  `json:"value"`
-	}{true, p.Value})
-}
+// Raw is the controller's JSON, passed on as it came.
+type Raw = Part[jsontext.Value]
 
 // Server aggregates over one controller.
 type Server struct {
@@ -128,17 +118,19 @@ func (s *Server) address(r *http.Request) string {
 	return last
 }
 
-// get reads one path and returns the body as it came.
-func (r *reader) get(path string) (json.RawMessage, *Fault) {
+var unreadable = &Fault{http.StatusBadGateway, "unexpected", "The controller's answer could not be read."}
+
+// get reads one path into the parts of it that are asked for, or as it came into a `jsontext.Value`.
+func get[T any](r *reader, path string) (value T, fault *Fault) {
 	select {
 	case r.slots <- struct{}{}:
 		defer func() { <-r.slots }()
 	case <-r.ctx.Done():
-		return nil, unreachable(r.ctx.Err())
+		return value, unreachable(r.ctx.Err())
 	}
 	request, err := http.NewRequestWithContext(r.ctx, http.MethodGet, r.controller+path, nil)
 	if err != nil {
-		return nil, unreachable(err)
+		return value, unreachable(err)
 	}
 	request.Header.Set("Accept", "application/json")
 	request.Header.Set("Cookie", sessionCookie+"="+r.session)
@@ -147,54 +139,38 @@ func (r *reader) get(path string) (json.RawMessage, *Fault) {
 	}
 	response, err := r.http.Do(request)
 	if err != nil {
-		return nil, unreachable(err)
+		return value, unreachable(err)
 	}
 	defer response.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(response.Body, maxBody+1))
-	if err != nil {
-		return nil, unreachable(err)
-	}
-	if len(body) > maxBody {
-		return nil, &Fault{http.StatusBadGateway, "too_large", "The controller's answer is too large to show here."}
-	}
+	body := http.MaxBytesReader(nil, response.Body, maxBody)
 	if response.StatusCode != http.StatusOK {
-		fault := Fault{Status: response.StatusCode}
-		if json.Unmarshal(body, &fault) != nil || fault.Code == "" {
-			fault.Code, fault.Message = "unexpected", fmt.Sprintf("The controller answered with status %d.", response.StatusCode)
+		var said Fault
+		if json.UnmarshalRead(body, &said) != nil || said.Code == "" {
+			said.Code, said.Message = "unexpected", fmt.Sprintf("The controller answered with status %d.", response.StatusCode)
 		}
-		fault.Status = response.StatusCode
-		return nil, &fault
+		said.Status = response.StatusCode
+		return value, &said
 	}
-	if !json.Valid(body) {
-		return nil, &Fault{http.StatusBadGateway, "unexpected", "The controller's answer could not be read."}
+	if err := json.UnmarshalRead(body, &value); err != nil {
+		var none T
+		var broken net.Error
+		switch {
+		case errors.As(err, new(*http.MaxBytesError)):
+			return none, &Fault{http.StatusBadGateway, "too_large", "The controller's answer is too large to show here."}
+		case errors.As(err, &broken), r.ctx.Err() != nil:
+			return none, unreachable(err)
+		}
+		return none, unreadable
 	}
-	return body, nil
+	return value, nil
 }
 
-// decode reads one path into a value the aggregate itself needs.
-func decode[T any](r *reader, path string) (T, *Fault) {
-	var value T
-	body, fault := r.get(path)
-	if fault != nil {
-		return value, fault
-	}
-	return value, unmarshal(body, &value)
+func part[T any](r *reader, path string) Part[T] {
+	value, fault := get[T](r, path)
+	return Part[T]{OK: fault == nil, Value: value, Error: fault}
 }
 
-func unmarshal(body json.RawMessage, into any) *Fault {
-	if json.Unmarshal(body, into) != nil {
-		return &Fault{http.StatusBadGateway, "unexpected", "The controller's answer could not be read."}
-	}
-	return nil
-}
-
-func (r *reader) part(path string) Part {
-	body, fault := r.get(path)
-	if fault != nil {
-		return Part{Error: fault}
-	}
-	return Part{Value: body}
-}
+func (r *reader) raw(path string) Raw { return part[jsontext.Value](r, path) }
 
 func unreachable(err error) *Fault {
 	var timeout net.Error
@@ -226,7 +202,7 @@ func (s *Server) answer(w http.ResponseWriter, r *http.Request, build func(*read
 		body = map[string]string{"code": fault.Code, "message": fault.Message}
 	}
 	// A failure here means the caller has gone; there is nobody left to tell.
-	_ = json.NewEncoder(w).Encode(body)
+	_ = json.MarshalWrite(w, body)
 }
 
 func segment(name string) string { return url.PathEscape(name) }
