@@ -105,6 +105,9 @@ test("of several failures one is open, and any other can be", async ({ page, fak
   await expect(why.getByText("playwright in e2e-login, exit code 1")).toBeVisible();
   await expect(why.getByText("checkout › step 3")).toBeVisible();
   await expect(why.getByRole("region", { name: "Output around the failure" })).toContainText("test result: FAILED");
+  await expect(why.getByText("This job had no network.")).toHaveCount(0);
+  await failures.getByRole("button", { name: /e2e-payment/ }).click();
+  await expect(why.getByText("let it run on a worker that allows it: runs_on: { labels: [egress] }")).toBeVisible();
   await failures.getByRole("button", { name: "3 more failed jobs" }).click();
   await expect(page.getByRole("button", { name: "Failed 11" })).toHaveAttribute("aria-pressed", "true");
 });

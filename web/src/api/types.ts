@@ -115,6 +115,8 @@ export interface FailureReason {
   log_line: number | null;
   /** Where the output of the step stopped. */
   end_line: number | null;
+  /** What to do when the job failed for want of the network, as a sentence. Null: that is not known to be why. */
+  no_network: string | null;
   /** Equal for equal failures within one answer. */
   group: string;
 }
