@@ -178,6 +178,10 @@ test.describe("as a platform administrator", () => {
     await create();
     await page.getByRole("button", { name: "Withdraw" }).click();
     await expect(page.getByRole("heading", { level: 1 })).toHaveText("The command was withdrawn");
+    // The first menu after the page was read again still brings its styles past the policy of the document.
+    await page.getByRole("button", { name: /account menu$/ }).click();
+    await expect(page.getByRole("menuitem", { name: "Sign out" })).toBeVisible();
+    await page.keyboard.press("Escape");
     await page.getByRole("button", { name: "New command" }).click();
     await create();
     await fake("office", { enroll: "expired" });
