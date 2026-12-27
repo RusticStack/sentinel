@@ -22,6 +22,31 @@ fn recorded() -> BTreeMap<String, Value> {
 }
 
 #[test]
+fn a_listed_repository_is_read_as_github_describes_one() {
+    let github = FakeGithub::start("unused");
+    install(&github, ACCOUNT, &[]);
+    // GitHub documents the entries of this list as the repository object recorded here.
+    let repository = &recorded()[&format!("/repositories/{REPOSITORY}")];
+    github.replay(
+        "/installation/repositories?per_page=100&page=1",
+        &serde_json::json!({"total_count": 1, "repositories": [repository]}).to_string(),
+    );
+    let app = app(&github);
+    let installed = app.installation(INSTALLATION, now_ms()).unwrap();
+    let token = app.reconciliation_token(&installed, now_ms()).unwrap();
+    let list = app.installation_repositories(&token).unwrap();
+    assert!(!list.truncated);
+    let [found] = &list.repos[..] else {
+        panic!("{list:?}");
+    };
+    assert_eq!((found.id, found.owner), (REPOSITORY, ACCOUNT));
+    assert_eq!(found.clone_url, REMOTE);
+    assert_eq!(found.default_branch.as_deref(), Some("main"));
+    assert!(!found.private && !found.archived && found.pushed_ms.is_some());
+    assert!(found.full_name.ends_with(&format!("/{}", found.name)));
+}
+
+#[test]
 fn the_client_reads_what_github_answers() {
     let github = FakeGithub::start("unused");
     install(&github, ACCOUNT, &[]);
@@ -149,11 +174,17 @@ fn the_fake_answers_in_the_shapes_github_does() {
     let snapshot = app.snapshot(&repository, HEAD).unwrap().unwrap();
     let files = app.workflow_files(&repository, &snapshot).unwrap();
     let about = Description {
+        branch: sentinel_github::workflows::BRANCH,
         title: "t",
         body: "b",
     };
-    app.propose(&repository, &snapshot, &[(&files[0], "on: push\n")], about)
-        .unwrap();
+    app.propose(
+        &repository,
+        &snapshot,
+        &[files[0].with("on: push\n")],
+        about,
+    )
+    .unwrap();
 
     // The token the App minted, used to look at the same answers the client was given.
     let received = github.received();

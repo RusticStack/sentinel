@@ -408,6 +408,12 @@ pub(crate) fn route(
     if let Some(reply) = crate::github_app::route(state, request, method, &parts) {
         return reply;
     }
+    if let Some(reply) = crate::repositories::route(state, request, method, &parts, query) {
+        return reply;
+    }
+    if let Some(reply) = crate::first_pipeline::route(state, request, method, &parts) {
+        return reply;
+    }
     if let Some(reply) = account::route(state, request, method, &parts) {
         return reply;
     }
@@ -660,16 +666,28 @@ pub(crate) fn route(
             let who = identify(state, request, false)?;
             auth::require_scope(&who, Scopes::RUNS_READ)?;
             let run: RunId = id(run, "run")?;
-            let manifest = state
+            let (manifest, images) = state
                 .store
                 .read(|c| {
                     let repo = lookup::run_repo(c, run)?;
                     let tenant = authz::require_repo(c, who.principal, repo, Permissions::READ)?;
-                    sentinel_store::sources::manifest(c, tenant, run)
+                    Ok((
+                        sentinel_store::sources::manifest(c, tenant, run)?,
+                        runs::images(c, tenant, run)?,
+                    ))
                 })
                 .map_err(store_error)?;
             ok(json!({
                 "run": run.to_string(),
+                "images": images
+                    .iter()
+                    .map(|image| json!({
+                        "job": image.job,
+                        "image": image.image,
+                        "digest": image.digest,
+                        "platform": image.platform,
+                    }))
+                    .collect::<Vec<_>>(),
                 "sources": manifest
                     .iter()
                     .map(|source| json!({
@@ -1535,6 +1553,66 @@ fn input_value(
     ))
 }
 
+/// Gives every image named by tag the digest its registry has for it now, which the run records.
+fn resolve_tags(
+    state: &State,
+    request: &Request,
+    who: &auth::Identity,
+    (slug, name): (&str, &str),
+    spec: &mut RunSpec,
+) -> Result<(), ApiError> {
+    use sentinel_intake::images::{Error as Image, Wanted};
+    let mut wanted: Vec<Wanted> = Vec::new();
+    for image in spec.images.iter().filter(|image| !image.is_pinned()) {
+        if !wanted.iter().any(|known| known.image == *image) {
+            wanted.push(Wanted {
+                image: image.clone(),
+                auth: None,
+            });
+        }
+    }
+    if wanted.is_empty() {
+        return Ok(());
+    }
+    // Judged again with the run: this one only decides whether to ask a registry for the caller.
+    state
+        .store
+        .read(|c| {
+            let tenant = lookup::tenant_by_slug(c, slug)?;
+            let repo = lookup::repo_by_name(c, tenant, name)?;
+            authz::require_repo(c, who.principal, repo, Permissions::RUN)
+        })
+        .map_err(store_error)?;
+    let slot = crate::repositories::lookup(state)?;
+    request.yield_handler();
+    let answers = state.images.digests(&wanted);
+    drop(slot);
+    request.resume_handler();
+    for (image, job) in spec.images.iter_mut().zip(&spec.pipeline.jobs) {
+        let Some(at) = wanted.iter().position(|known| known.image == *image) else {
+            continue;
+        };
+        match &answers[at] {
+            Ok(digest) => image
+                .pin(digest)
+                .map_err(|_| err(ErrorCode::Internal, "controller fault"))?,
+            Err(Image::Refused(why)) => {
+                return Err(err(
+                    ErrorCode::InvalidRequest,
+                    format!("pipeline: jobs.{}.image: {why}", job.name),
+                ));
+            }
+            Err(Image::Unavailable(why)) => {
+                return Err(err(
+                    ErrorCode::UpstreamFailed,
+                    format!("jobs.{}.image: {why}; retry shortly", job.name),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn dispatch_run(state: &State, request: &mut Request, slug: &str, name: &str) -> Route {
     let who = identify(state, request, true)?;
     auth::require_scope(&who, Scopes::RUNS_WRITE)?;
@@ -1597,13 +1675,8 @@ fn dispatch_run(state: &State, request: &mut Request, slug: &str, name: &str) ->
     let mut spec = RunSpec::new(source, compiled)
         .map_err(|e| err(ErrorCode::InvalidRequest, format!("spec: {e:?}")))?;
     spec.inputs = inputs;
-    let images = runs::pinned_images(&spec).map_err(|error| match error {
-        StoreError::InvalidInput(_) => err(ErrorCode::InvalidRequest, "image reference"),
-        _ => err(
-            ErrorCode::InvalidRequest,
-            "every image must be pinned by digest",
-        ),
-    })?;
+    resolve_tags(state, request, &who, (slug, name), &mut spec)?;
+    let images = runs::pinned_images(&spec).map_err(store_error)?;
     let digest = spec.pipeline.digest.to_le_bytes();
     let pipeline_sha = spec.source.sha.clone();
     let source_ref = spec.source.ref_name.clone();

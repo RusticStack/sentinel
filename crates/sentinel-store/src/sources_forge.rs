@@ -64,7 +64,7 @@ pub fn refresh(tx: &Transaction<'_>, s: Snapshot<'_>, now: UnixMillis) -> Result
     let old_account = old.as_ref().and_then(|row| row.account);
     if old_account.is_some_and(|old| old != s.account_id as i64) {
         // A transfer never silently reauthorizes old source bindings.
-        tx.execute("UPDATE source_bindings SET revoked=1,credential=x'',version=version+1 WHERE installation_id=?1 AND revoked=0",[id.as_bytes()])?;
+        tx.execute("UPDATE source_bindings SET revoked=1,lost=0,version=version+1 WHERE installation_id=?1 AND (revoked=0 OR lost=1)",[id.as_bytes()])?;
     }
     // A no-op refresh must not bump the version, or every in-flight grant re-check would fail.
     if old.is_some_and(|row| {

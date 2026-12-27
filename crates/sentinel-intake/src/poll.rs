@@ -229,7 +229,7 @@ impl Inner {
             }
             source::Lookup::Unusable(reason) => return self.fail(config, reason).map(Some),
         };
-        if !source::destination_allowed(&self.store, &binding.metadata.binding.remote) {
+        if !source::destination_allowed(&self.store, &binding) {
             return self.fail(config, "destination_refused").map(Some);
         }
 

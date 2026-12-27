@@ -35,20 +35,12 @@ pub fn bind(
     key: &Key,
     now: UnixMillis,
 ) -> Result<u64> {
-    let tenant = match authority.principal() {
-        Some(principal) => {
-            let tenant = crate::auth::require_repo(tx, principal, update.repo, Permissions::READ)?;
-            crate::auth::require_tenant_admin(tx, principal, tenant)?;
-            tenant
-        }
-        None => crate::sources::repo_tenant(tx, update.repo)?,
-    };
-    let destination = sentinel_protocol::source::remote(&update.binding.remote)
-        .ok_or(Error::InvalidInput("source remote"))?;
-    if !destinations.iter().any(|d| d == destination) {
-        return Err(Error::InvalidInput(
-            "remote outside the deployment's source destinations",
-        ));
+    let tenant = administered(tx, authority, update.repo)?;
+    if sentinel_protocol::source::remote(&update.binding.remote).is_none() {
+        return Err(Error::InvalidInput("source remote"));
+    }
+    if !destination_approved(destinations, &update.binding.remote, update.forge.is_some()) {
+        return Err(Error::InvalidInput(DESTINATION));
     }
     if !update.binding.validate() {
         return Err(Error::InvalidInput("source binding"));
@@ -78,7 +70,11 @@ pub fn bind(
         serde_json::to_vec(update.binding).map_err(|_| Error::InvalidInput("source binding"))?;
     let plain = serde_json::to_vec(update.credential)
         .map_err(|_| Error::InvalidInput("source credential"))?;
-    let sealed = key.seal(&context(tenant, update.repo, version), &plain);
+    // GitHub's tokens are minted per use: such a binding has nothing to keep.
+    let sealed = match update.forge {
+        Some(_) => Vec::new(),
+        None => key.seal(&context(tenant, update.repo, version), &plain),
+    };
     if binding.len() > 32768 || sealed.len() > 32768 {
         return Err(Error::InvalidInput("source size"));
     }
@@ -87,7 +83,7 @@ pub fn bind(
             VALUES(?1,?2,?3,?4,?5,?6,?7,?8) ON CONFLICT(repo_id) DO NOTHING",
             params![update.repo.as_bytes(),tenant.as_bytes(),version as i64,binding,sealed,update.forge.as_ref().map(|f|f.0.as_bytes()),update.forge.map(|f|f.1 as i64),now.0])?
     } else {
-        tx.execute("UPDATE source_bindings SET version=?3,binding=?4,credential=?5,installation_id=?6,forge_repo_id=?7,updated_ms=?8,revoked=0 WHERE repo_id=?1 AND tenant_id=?2 AND version=?9",
+        tx.execute("UPDATE source_bindings SET version=?3,binding=?4,credential=?5,installation_id=?6,forge_repo_id=?7,updated_ms=?8,revoked=0,lost=0,former='[]' WHERE repo_id=?1 AND tenant_id=?2 AND version=?9",
             params![update.repo.as_bytes(),tenant.as_bytes(),version as i64,binding,sealed,update.forge.as_ref().map(|f|f.0.as_bytes()),update.forge.map(|f|f.1 as i64),now.0,update.expected as i64])?
     };
     if changed != 1 {
@@ -107,6 +103,130 @@ pub fn bind(
     Ok(version)
 }
 
+/// A change of a binding. What is `None` stays as it is.
+pub struct Edit {
+    pub expected: u64,
+    pub remote: Option<String>,
+    pub allowed_refs: Option<Vec<String>>,
+    pub pipeline_path: Option<String>,
+    pub trust: Option<String>,
+    pub credential: Option<Credential>,
+}
+
+/// Changes a binding under the version it was read at. A GitHub repository's remote and access are GitHub's to say.
+pub fn edit(
+    tx: &Transaction<'_>,
+    authority: Authority,
+    repo: RepoId,
+    edit: Edit,
+    destinations: &[String],
+    key: Option<&Key>,
+    now: UnixMillis,
+) -> Result<u64> {
+    let tenant = administered(tx, authority, repo)?;
+    let held = load_metadata(tx, repo)?;
+    if held.version != edit.expected {
+        return Err(Error::Conflict);
+    }
+    let old_remote = held.binding.remote.clone();
+    let binding = Binding {
+        remote: edit.remote.unwrap_or(held.binding.remote),
+        allowed_refs: edit.allowed_refs.unwrap_or(held.binding.allowed_refs),
+        pipeline_path: edit.pipeline_path.unwrap_or(held.binding.pipeline_path),
+        trust: edit.trust.unwrap_or(held.binding.trust),
+    };
+    if held.forge.is_some() {
+        if held.revoked
+            || edit.credential.is_some()
+            || binding.remote != old_remote
+            || !binding.trust.is_empty()
+            || !binding.validate()
+        {
+            return Err(Error::InvalidInput("change of a GitHub repository"));
+        }
+        let bytes =
+            serde_json::to_vec(&binding).map_err(|_| Error::InvalidInput("source binding"))?;
+        tx.execute(
+            "UPDATE source_bindings SET binding = ?2, version = version + 1, updated_ms = ?3 WHERE repo_id = ?1",
+            params![repo.as_bytes(), bytes, now.0],
+        )?;
+        let version = edit.expected + 1;
+        tx.execute("INSERT INTO source_audit(tenant_id,repo_id,version,actor,action,at_ms) VALUES(?1,?2,?3,?4,'bind',?5)",params![tenant.as_bytes(),repo.as_bytes(),version as i64,authority.actor().map(|user| *user.as_bytes()),now.0])?;
+        return Ok(version);
+    }
+    let key = key.ok_or(Error::InvalidInput("source credential"))?;
+    let credential = match edit.credential {
+        Some(credential) => credential,
+        // Nobody can read the stored one, so nobody may send it to a server it was not given for.
+        None if sentinel_protocol::source::remote(&binding.remote)
+            != sentinel_protocol::source::remote(&old_remote) =>
+        {
+            return Err(Error::InvalidInput(
+                "source: give the credential again for another server",
+            ));
+        }
+        None => stored_credential(tx, tenant, repo, held.version, key)?,
+    };
+    bind(
+        tx,
+        authority,
+        None,
+        Update {
+            repo,
+            expected: edit.expected,
+            binding: &binding,
+            credential: &credential,
+            forge: None,
+        },
+        destinations,
+        key,
+        now,
+    )
+}
+
+fn stored_credential(
+    conn: &Connection,
+    tenant: TenantId,
+    repo: RepoId,
+    version: u64,
+    key: &Key,
+) -> Result<Credential> {
+    let sealed: Vec<u8> = conn.query_row(
+        "SELECT credential FROM source_bindings WHERE repo_id = ?1",
+        [repo.as_bytes()],
+        |r| r.get(0),
+    )?;
+    if sealed.is_empty() {
+        return Err(Error::InvalidInput("source credential"));
+    }
+    let bytes = key
+        .open(&context(tenant, repo, version), &sealed)
+        .map_err(|_| Error::Corrupt("sealed source credential"))?;
+    serde_json::from_slice(&bytes).map_err(|_| Error::Corrupt("source credential"))
+}
+
+/// The tenant of a repository whose source the caller may change.
+fn administered(conn: &Connection, authority: Authority, repo: RepoId) -> Result<TenantId> {
+    match authority.principal() {
+        Some(principal) => {
+            let tenant = crate::auth::require_repo(conn, principal, repo, Permissions::READ)?;
+            crate::auth::require_tenant_admin(conn, principal, tenant)?;
+            Ok(tenant)
+        }
+        None => repo_tenant(conn, repo),
+    }
+}
+
+/// What a refusal of [`bind`] says when the deployment does not approve the server.
+pub const DESTINATION: &str = "remote outside the deployment's source destinations";
+
+/// Whether tenants may have the remote fetched: the deployment's settings approve its server, or it is a repository of the
+/// deployment's own GitHub App.
+pub fn destination_approved(approved: &[String], remote: &str, forge: bool) -> bool {
+    sentinel_protocol::source::remote(remote)
+        .is_some_and(|server| forge || approved.iter().any(|known| known == server))
+}
+
 pub fn revoke(
     tx: &Transaction<'_>,
     authority: Authority,
@@ -115,18 +235,11 @@ pub fn revoke(
     expected: u64,
     now: UnixMillis,
 ) -> Result<()> {
-    let tenant = match authority.principal() {
-        Some(principal) => {
-            let tenant = crate::auth::require_repo(tx, principal, repo, Permissions::READ)?;
-            crate::auth::require_tenant_admin(tx, principal, tenant)?;
-            tenant
-        }
-        None => repo_tenant(tx, repo)?,
-    };
+    let tenant = administered(tx, authority, repo)?;
     if expected >= i64::MAX as u64 {
         return Err(Error::InvalidInput("source version"));
     }
-    if tx.execute("UPDATE source_bindings SET revoked=1,version=version+1,credential=x'',updated_ms=?3 WHERE repo_id=?1 AND version=?2 AND revoked=0",params![repo.as_bytes(),expected as i64,now.0])? != 1 { return Err(Error::Conflict); }
+    if tx.execute("UPDATE source_bindings SET revoked=1,lost=0,version=version+1,credential=x'',updated_ms=?3 WHERE repo_id=?1 AND version=?2 AND (revoked=0 OR lost=1)",params![repo.as_bytes(),expected as i64,now.0])? != 1 { return Err(Error::Conflict); }
     // A revoked binding's hook secret must not keep accepting events.
     tx.execute(
         "DELETE FROM source_intake_tokens WHERE repo_id = ?1",
@@ -162,6 +275,10 @@ pub struct Metadata {
     pub version: u64,
     pub revoked: bool,
     pub forge: Option<(InstallationId, u64)>,
+    /// GitHub withdrew the access, and the binding returns with it.
+    pub lost: bool,
+    /// The remotes the repository had before it was renamed on GitHub.
+    pub former: Vec<String>,
 }
 
 pub fn metadata(conn: &Connection, principal: Principal, repo: RepoId) -> Result<Metadata> {
@@ -175,8 +292,33 @@ pub fn metadata_trusted(conn: &Connection, repo: RepoId) -> Result<Metadata> {
 }
 
 pub fn load_metadata(conn: &Connection, repo: RepoId) -> Result<Metadata> {
-    type Row = (Vec<u8>, i64, bool, Option<[u8; 16]>, Option<i64>);
-    let (bytes, version, revoked, installation, forge): Row = conn.query_row("SELECT binding,version,revoked,installation_id,forge_repo_id FROM source_bindings WHERE repo_id=?1",[repo.as_bytes()],|r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).optional()?.ok_or(Error::NotFound)?;
+    type Row = (
+        Vec<u8>,
+        i64,
+        bool,
+        Option<[u8; 16]>,
+        Option<i64>,
+        bool,
+        String,
+    );
+    let (bytes, version, revoked, installation, forge, lost, former): Row = conn
+        .prepare_cached(
+            "SELECT binding, version, revoked, installation_id, forge_repo_id, lost, former
+             FROM source_bindings WHERE repo_id = ?1",
+        )?
+        .query_row([repo.as_bytes()], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+                r.get(6)?,
+            ))
+        })
+        .optional()?
+        .ok_or(Error::NotFound)?;
     Ok(Metadata {
         binding: serde_json::from_slice(&bytes).map_err(|_| Error::Corrupt("source binding"))?,
         version: version as u64,
@@ -189,6 +331,8 @@ pub fn load_metadata(conn: &Connection, repo: RepoId) -> Result<Metadata> {
             (None, None) => None,
             _ => return Err(Error::Corrupt("forge association")),
         },
+        lost,
+        former: serde_json::from_str(&former).map_err(|_| Error::Corrupt("former remotes"))?,
     })
 }
 
@@ -200,7 +344,7 @@ pub fn validate_source(
     match load_metadata(conn, repo) {
         Ok(m)
             if !m.revoked
-                && m.binding.remote == source.repo
+                && (m.binding.remote == source.repo || m.former.contains(&source.repo))
                 && source.ref_name.as_ref().is_none_or(|r| m.binding.allows(r)) =>
         {
             Ok(())

@@ -12,7 +12,7 @@ use std::{
 
 use sentinel_auth::sealed::Key;
 use sentinel_checks::reconcile::{Config, Reconcile};
-use sentinel_core::{RepoId, TenantId, UnixMillis, UserId};
+use sentinel_core::{InstallationId, RepoId, TenantId, UnixMillis, UserId};
 use sentinel_protocol::source::{Binding, Credential};
 use sentinel_store::{
     Durability, Store, github_events,
@@ -53,7 +53,6 @@ struct Data {
     installation_status: Option<u16>,
     installation: Option<serde_json::Value>,
     listed: Option<Vec<serde_json::Value>>,
-    repository: Option<serde_json::Value>,
     requests: Vec<String>,
 }
 
@@ -193,6 +192,22 @@ fn read_request(stream: &mut TcpStream) -> Option<(String, String)> {
     Some((method, path))
 }
 
+/// The fields of a listed repository that are read, as GitHub documents them for `GET /installation/repositories`.
+fn listed(id: u64, login: &str, owner: u64, name: &str) -> serde_json::Value {
+    serde_json::json!({
+        "id": id,
+        "name": name,
+        "full_name": format!("{login}/{name}"),
+        "owner": {"id": owner, "login": login},
+        "clone_url": format!("https://github.com/{login}/{name}.git"),
+        "default_branch": "main",
+        "private": true,
+        "fork": false,
+        "archived": false,
+        "pushed_at": "2026-12-24T10:00:00Z",
+    })
+}
+
 fn default_reply(data: &Data, method: &str, path: &str) -> (u16, serde_json::Value) {
     let expires = time::OffsetDateTime::now_utc() + time::Duration::hours(1);
     let expires = expires
@@ -226,20 +241,11 @@ fn default_reply(data: &Data, method: &str, path: &str) -> (u16, serde_json::Val
         );
     }
     if method == "GET" && path.contains("/installation/repositories") {
-        let repos = data.listed.clone().unwrap_or_else(|| {
-            vec![serde_json::json!({"id": GITHUB_REPO, "full_name": "account/app", "archived": false})]
-        });
+        let repos = data
+            .listed
+            .clone()
+            .unwrap_or_else(|| vec![listed(GITHUB_REPO, "account", ACCOUNT, "app")]);
         return (200, serde_json::json!({"repositories": repos}));
-    }
-    if method == "GET" && path.contains(&format!("/repositories/{GITHUB_REPO}")) {
-        let body = data.repository.clone().unwrap_or_else(|| {
-            serde_json::json!({
-                "id": GITHUB_REPO,
-                "owner": {"id": ACCOUNT},
-                "clone_url": REMOTE,
-            })
-        });
-        return (200, body);
     }
     (404, serde_json::json!({"message": "not found"}))
 }
@@ -356,7 +362,7 @@ fn start(f: &Fixture, notices: Arc<Mutex<Vec<String>>>) -> Reconcile {
             ..Config::default()
         },
         move |notice| {
-            eprintln!("reconcile[{}]: {}", notice.kind, notice.outcome);
+            eprintln!("reconcile: {}", notice.outcome);
             notices.lock().unwrap().push(notice.outcome.clone());
         },
     )
@@ -411,70 +417,84 @@ fn notices_have(notices: &Arc<Mutex<Vec<String>>>, outcome: &str) -> bool {
     notices.lock().unwrap().iter().any(|o| o == outcome)
 }
 
-#[test]
-fn a_healthy_installation_and_repository_verify() {
-    let f = fixture();
-    let notices = Arc::new(Mutex::new(Vec::new()));
-    let lane = start(&f, Arc::clone(&notices));
-    let f_ref = &f;
-    until_stub(f_ref, "the periodic refresh", || {
-        notices_have(&notices, "refreshed") && notices_have(&notices, "verified")
-    });
-    assert!(!binding_revoked(&f));
-    assert!(
-        f.stub
-            .requests()
-            .iter()
-            .any(|r| r.starts_with("GET") && r.contains("/installation/repositories")),
-        "{:?}",
-        f.stub.requests()
-    );
-    drop(lane);
+fn binding(f: &Fixture) -> (sources::Metadata, String) {
+    let repo = f.repo;
+    f.store
+        .read(move |c| {
+            Ok((
+                sources::load_metadata(c, repo)?,
+                c.query_row(
+                    "SELECT name FROM repos WHERE id=?1",
+                    [repo.as_bytes()],
+                    |r| r.get(0),
+                )?,
+            ))
+        })
+        .unwrap()
+}
+
+/// Asks the lane for another pass, as a webhook does.
+fn nudge(f: &Fixture) {
+    f.store
+        .writer()
+        .write(|tx| {
+            let id: [u8; 16] = tx.query_row("SELECT id FROM installations", [], |r| r.get(0))?;
+            github_events::schedule(
+                tx,
+                InstallationId::from_bytes(id).unwrap(),
+                UnixMillis::now(),
+            )
+        })
+        .unwrap();
 }
 
 #[test]
-fn a_renamed_or_dropped_repository_loses_its_binding() {
+fn one_pass_asks_for_the_installation_once_and_changes_nothing_that_is_in_step() {
     let f = fixture();
-    f.stub.data.lock().unwrap().listed = Some(vec![
-        serde_json::json!({"id": GITHUB_REPO, "full_name": "other/renamed", "archived": false}),
-    ]);
     let notices = Arc::new(Mutex::new(Vec::new()));
     let lane = start(&f, Arc::clone(&notices));
-    until("the rename revoke", || binding_revoked(&f));
-    until("the revoke notice", || {
-        notices
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|o| o.contains("revoked"))
+    until_stub(&f, "the periodic refresh", || {
+        notices_have(&notices, "refreshed")
     });
-    assert!(
-        notices
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|o| o.contains("revoked")),
-        "{:?}",
-        notices.lock().unwrap()
-    );
     drop(lane);
+    let (meta, _) = binding(&f);
+    assert_eq!((meta.revoked, meta.version), (false, 1));
+    let requests = f.stub.requests();
+    assert_eq!(requests.len(), 3, "{requests:?}");
+}
 
+#[test]
+fn a_renamed_repository_is_followed_and_a_dropped_one_returns_when_github_shows_it_again() {
     let f = fixture();
-    f.stub.data.lock().unwrap().listed = Some(Vec::new());
-    let notices = Arc::new(Mutex::new(Vec::new()));
-    let lane = start(&f, Arc::clone(&notices));
-    until("the removal revoke", || binding_revoked(&f));
-    drop(lane);
+    let show = |repos: Vec<serde_json::Value>| {
+        f.stub.data.lock().unwrap().listed = Some(repos);
+        nudge(&f);
+    };
+    show(vec![listed(GITHUB_REPO, "account", ACCOUNT, "renamed")]);
+    let lane = start(&f, Arc::new(Mutex::new(Vec::new())));
+    until("the new remote", || {
+        binding(&f).0.binding.remote == "https://github.com/account/renamed.git"
+    });
+    let (meta, name) = binding(&f);
+    assert!(!meta.revoked);
+    assert_eq!(meta.former, [REMOTE]);
+    assert_eq!(meta.binding.allowed_refs, [REF], "the settings stay");
+    assert_eq!(name, "renamed");
 
-    let f = fixture();
-    f.stub.data.lock().unwrap().repository = Some(serde_json::json!({
-        "id": GITHUB_REPO,
-        "owner": {"id": ACCOUNT},
-        "clone_url": "https://github.com/other/moved.git",
-    }));
-    let notices = Arc::new(Mutex::new(Vec::new()));
-    let lane = start(&f, Arc::clone(&notices));
-    until("the transfer revoke", || binding_revoked(&f));
+    show(Vec::new());
+    until("the lost access", || binding(&f).0.revoked);
+    assert!(binding(&f).0.lost);
+    show(vec![listed(GITHUB_REPO, "account", ACCOUNT, "renamed")]);
+    until("the return", || !binding(&f).0.revoked);
+
+    let mut archived = listed(GITHUB_REPO, "account", ACCOUNT, "renamed");
+    archived["archived"] = true.into();
+    show(vec![archived]);
+    until("the archived repository", || binding(&f).0.revoked);
+    // It went to another account that this installation happens to see: not this tenant's any more.
+    show(vec![listed(GITHUB_REPO, "other", 999, "renamed")]);
+    thread::sleep(Duration::from_millis(300));
+    assert!(binding(&f).0.revoked);
     drop(lane);
 }
 
@@ -505,9 +525,6 @@ fn a_suspended_installation_stays_disabled_until_the_api_clears_it() {
     until("the suspended refresh", || {
         notices_have(&notices, "refreshed")
     });
-    until("the suspended repository pass", || {
-        notices_have(&notices, "installation refresh scheduled")
-    });
     drop(lane);
     let suspended: bool = f
         .store
@@ -522,15 +539,13 @@ fn a_transient_failure_retries_without_revoking() {
     let f = fixture();
     f.stub.script(
         "GET",
-        "/repositories/",
+        "/installation/repositories",
         500,
         serde_json::json!({"message": "boom"}),
     );
     let notices = Arc::new(Mutex::new(Vec::new()));
     let lane = start(&f, Arc::clone(&notices));
-    until("the retried repository pass", || {
-        notices_have(&notices, "verified")
-    });
+    until("the retried pass", || notices_have(&notices, "refreshed"));
     let seen = notices.lock().unwrap().clone();
     assert!(seen.contains(&"retry".to_owned()), "{seen:?}");
     assert!(!binding_revoked(&f), "a 500 is not proof of removal");
@@ -538,20 +553,20 @@ fn a_transient_failure_retries_without_revoking() {
 }
 
 #[test]
-fn a_row_whose_stored_content_cannot_be_read_is_retried_later_and_starves_nobody() {
+fn an_installation_that_cannot_be_read_is_retried_later_and_starves_nobody() {
     let f = fixture();
     f.store
         .writer()
         .write(|tx| {
-            // The repository's installation has no readable account, so its pass fails on the row's content
-            // (not on the database). It is the oldest work; the installation refresh is due right after it.
-            tx.execute("UPDATE installations SET account_id = NULL", [])?;
+            // Its number is not one, so its pass fails on the row's content, not on the database.
             tx.execute(
-                "INSERT INTO github_refresh(id, kind, next_ms) SELECT repo_id, 1, 1 FROM source_bindings",
+                "INSERT INTO installations(id, provider, external_id, account_login, first_seen_ms)
+                 VALUES (randomblob(16), 'github', 'not a number', 'broken', 1)",
                 [],
             )?;
             tx.execute(
-                "INSERT INTO github_refresh(id, kind, next_ms) SELECT id, 0, 2 FROM installations",
+                "INSERT INTO github_refresh(id, next_ms)
+                 SELECT id, external_id != 'not a number' FROM installations",
                 [],
             )?;
             Ok(())
@@ -560,18 +575,10 @@ fn a_row_whose_stored_content_cannot_be_read_is_retried_later_and_starves_nobody
     let notices = Arc::new(Mutex::new(Vec::new()));
     let lane = start(&f, Arc::clone(&notices));
     until("the work behind the unreadable row", || {
-        notices
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|o| o.starts_with("refreshed"))
+        notices_have(&notices, "refreshed")
     });
     let seen = notices.lock().unwrap().clone();
-    assert_eq!(
-        seen.first().map(String::as_str),
-        Some("retry"),
-        "the unreadable row is settled with a retry, not reported as a store outage: {seen:?}"
-    );
+    assert_eq!(seen.first().map(String::as_str), Some("retry"), "{seen:?}");
     assert!(!seen.contains(&"store".to_owned()), "{seen:?}");
     drop(lane);
 }
@@ -594,18 +601,11 @@ fn a_lane_with_nothing_due_wakes_for_a_commit_without_polling() {
         )
     };
     until_stub(&f, "the first passes", || {
-        notices_have(&notices, "refreshed") && notices_have(&notices, "verified")
+        notices_have(&notices, "refreshed")
     });
     thread::sleep(Duration::from_millis(300));
     let before = notices.lock().unwrap().len();
-    f.store
-        .writer()
-        .write(|tx| {
-            let installation: [u8; 16] =
-                tx.query_row("SELECT id FROM installations", [], |r| r.get(0))?;
-            github_events::schedule(tx, &installation, 0, UnixMillis::now())
-        })
-        .unwrap();
+    nudge(&f);
     until("the scheduled refresh", || {
         notices.lock().unwrap().len() > before
     });

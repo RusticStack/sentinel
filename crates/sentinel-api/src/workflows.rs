@@ -10,7 +10,7 @@ use sentinel_core::{RepoId, TenantId, UnixMillis};
 use sentinel_github::{
     app::App,
     workflows::{
-        self as remote, Access, BRANCH, BRANCH_CHANGED, Description, File, MAX_DESCRIPTION,
+        self as remote, Access, BRANCH, BRANCH_CHANGED, Description, Edit, File, MAX_DESCRIPTION,
         MAX_FILES, Repository, Snapshot,
     },
 };
@@ -23,7 +23,7 @@ use sentinel_protocol::{
 };
 use sentinel_store::{
     Connection, Error as StoreError, auth as authz, lookup, runner, sources, sources_forge,
-    workflows::{self as stored, Step},
+    workflows::{self as stored, Change as Recorded, Step},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -36,6 +36,7 @@ use crate::{OutboundSlot, State};
 
 /// The answers' shapes ([compatibility](../../../docs/compatibility.md)).
 const INVENTORY_SCHEMA: &str = "sentinel.workflow-inventory/1";
+const LABELS: Recorded = Recorded::RunnerLabels;
 const LABELS_SCHEMA: &str = "sentinel.runner-labels/1";
 
 /// A commit, and the name of every job a change may choose.
@@ -173,9 +174,9 @@ pub(crate) fn pull_request(state: &State, request: &mut Request, slug: &str, nam
         ));
     }
     let relabelled = change.relabelled()?;
-    let files: Vec<(&File, &str)> = relabelled
+    let files: Vec<Edit<'_>> = relabelled
         .iter()
-        .map(|(file, change)| (*file, change.text.as_str()))
+        .map(|(file, change)| file.with(&change.text))
         .collect();
 
     // Reading took a while: the authority and the binding are judged again in the transaction that
@@ -193,7 +194,7 @@ pub(crate) fn pull_request(state: &State, request: &mut Request, slug: &str, nam
             if bound.missing.is_empty() && bound.runner_mode {
                 let (tenant, repo) = (bound.tenant, bound.repo);
                 let now = UnixMillis::now();
-                stored::record(tx, tenant, repo, who.user, Step::Requested, now)?;
+                stored::record(tx, tenant, repo, who.user, LABELS, Step::Requested, now)?;
             }
             Ok(bound)
         })
@@ -205,6 +206,7 @@ pub(crate) fn pull_request(state: &State, request: &mut Request, slug: &str, nam
         &base,
         &files,
         Description {
+            branch: BRANCH,
             title: "Run jobs on Sentinel runners",
             body: &body,
         },
@@ -212,14 +214,13 @@ pub(crate) fn pull_request(state: &State, request: &mut Request, slug: &str, nam
     let step = match &written {
         Ok(pull) if pull.opened => Step::Opened,
         Ok(_) => Step::Updated,
-        Err(sentinel_github::Error::Refused(_)) => Step::Refused,
-        Err(_) => Step::Failed,
+        Err(error) => step_of(error),
     };
     let (tenant, repo, actor) = (reader.bound.tenant, reader.bound.repo, who.user);
     state
         .store
         .writer()
-        .write(move |tx| stored::record(tx, tenant, repo, actor, step, UnixMillis::now()))
+        .write(move |tx| stored::record(tx, tenant, repo, actor, LABELS, step, UnixMillis::now()))
         .map_err(store_error)?;
     let pull = written.map_err(upstream)?;
     let mut answer = change.json(&base.commit, &relabelled);
@@ -232,6 +233,14 @@ pub(crate) fn pull_request(state: &State, request: &mut Request, slug: &str, nam
         "state": if pull.opened { "opened" } else { "updated" },
     });
     ok(answer)
+}
+
+/// What the audit trail says of a proposal that failed.
+pub(crate) fn step_of(error: &sentinel_github::Error) -> Step {
+    match error {
+        sentinel_github::Error::Refused(_) => Step::Refused,
+        _ => Step::Failed,
+    }
 }
 
 /// [`bound`], for a caller whose session proved itself recently.
@@ -279,7 +288,7 @@ impl<'a> Reader<'a> {
             .store
             .read(move |c| match access {
                 Access::Read => bound(c, &who, &slug, &name),
-                Access::Write => writable(c, &who, &slug, &name),
+                _ => writable(c, &who, &slug, &name),
             })
             .map_err(store_error)?;
         if access == Access::Write {
@@ -633,12 +642,19 @@ fn conflict(reason: &str, message: &str) -> ApiError {
 }
 
 /// GitHub's answer as the API states it. Nothing GitHub said is echoed.
-fn upstream(error: sentinel_github::Error) -> ApiError {
+pub(crate) fn upstream(error: sentinel_github::Error) -> ApiError {
+    upstream_on(BRANCH, error)
+}
+
+/// The same for a change on a branch of its own.
+pub(crate) fn upstream_on(branch: &str, error: sentinel_github::Error) -> ApiError {
     use sentinel_github::Error as Github;
     match error {
         Github::Refused(BRANCH_CHANGED) => conflict(
             "branch_changed",
-            "sentinel/runner-labels holds a commit Sentinel did not write; merge or delete that branch, then try again",
+            &format!(
+                "{branch} holds a commit Sentinel did not write; merge or delete that branch, then try again"
+            ),
         ),
         Github::Refused(what) => conflict(
             "refused",
