@@ -290,7 +290,7 @@ test("details that could not be read are a failure, not an empty run", async ({ 
 test("a run that is not there, or not for this reader, is a 404", async ({ page }) => {
   for (const address of [`/runs/${runId(999)}`, "/runs/nonsense"]) {
     expect((await page.goto(address))!.status()).toBe(404);
-    await expect(page.getByRole("heading", { name: "Nothing here that you can see" })).toBeVisible();
+    await expect(page.getByRole("heading", { name: "There is no such page, or you may not see it" })).toBeVisible();
   }
 });
 

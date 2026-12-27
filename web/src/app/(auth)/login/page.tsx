@@ -3,8 +3,7 @@ import { headers } from "next/headers";
 import { redirect } from "next/navigation";
 import type { Health, SetupStatus } from "@/api/types";
 import { Problem } from "@/components/page/load";
-import { Note, SignedOut } from "@/components/page/signed-out";
-import { Link } from "@/components/ui/link";
+import { HelpLink, Note, SignedOut } from "@/components/page/signed-out";
 import { sameOriginPath } from "@/lib/path";
 import { read } from "@/server/controller";
 import { SignIn } from "./sign-in";
@@ -17,8 +16,6 @@ const REASONS: Record<string, string> = {
   "password-changed": "Your password is changed, and every session and app of your account is signed out. Sign in with the new one.",
   confirmed: "Your address is confirmed. Sign in with it and your password.",
 };
-
-const HELP = "flex min-h-8 items-center transition-colors hover:text-foreground hover:underline";
 
 export default async function LoginPage({ searchParams }: PageProps<"/login">) {
   const { next, reason } = await searchParams;
@@ -52,12 +49,8 @@ export default async function LoginPage({ searchParams }: PageProps<"/login">) {
       }
       help={
         <>
-          <Link href="/register" className={HELP}>
-            Create an account
-          </Link>
-          <Link href="/verify-email" className={HELP}>
-            No confirmation email?
-          </Link>
+          <HelpLink href="/register">Create an account</HelpLink>
+          <HelpLink href="/verify-email">No confirmation email?</HelpLink>
         </>
       }
     >

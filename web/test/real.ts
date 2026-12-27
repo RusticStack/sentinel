@@ -205,8 +205,7 @@ try {
     await section.getByRole("button", { name: "Turn it on" }).click();
     const codes = page.getByRole("dialog", { name: "Save your recovery codes" });
     const recovery = (await codes.getByRole("listitem").first().textContent())!;
-    await codes.getByLabel("I have saved them").check();
-    await codes.getByRole("button", { name: "Done" }).click();
+    await codes.getByRole("button", { name: "I have stored them" }).click();
     await expect(section.getByText("10 recovery codes left.")).toBeVisible();
 
     // A session that has just begun has proved nothing beyond the password.
@@ -221,8 +220,7 @@ try {
     await page.getByRole("button", { name: "Confirm", exact: true }).click();
     const fresh = page.getByRole("dialog", { name: "Your new recovery codes" });
     await expect(fresh.getByRole("listitem")).toHaveCount(10);
-    await fresh.getByLabel("I have saved them").check();
-    await fresh.getByRole("button", { name: "Done" }).click();
+    await fresh.getByRole("button", { name: "I have stored them" }).click();
   });
   await step("the links' pages say what a wrong link is", async () => {
     await page.goto(`/verify-email#token=${"0a".repeat(32)}`);

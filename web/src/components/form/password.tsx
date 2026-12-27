@@ -14,15 +14,16 @@ interface PasswordProps {
   hint?: ReactNode;
   aside?: ReactNode;
   defaultValue?: string;
+  large?: boolean;
 }
 
 /** Tells a password manager which account the password beside it belongs to. */
 export const ForAccount = ({ name }: { name: string }) => <input type="text" name="username" autoComplete="username" value={name} readOnly tabIndex={-1} aria-hidden="true" className="sr-only" />;
 
-export function CurrentPassword({ label, name, error, hint, aside }: PasswordProps) {
+export function CurrentPassword({ label, name, error, hint, aside, large }: PasswordProps) {
   return (
     <Field label={label} error={error} hint={hint} aside={aside}>
-      {(wiring) => <Input {...wiring} name={name} type="password" autoComplete="current-password" />}
+      {(wiring) => <Input large={large} {...wiring} name={name} type="password" autoComplete="current-password" />}
     </Field>
   );
 }

@@ -15,7 +15,7 @@ const next = (page: Page) => page.getByRole("button", { name: "Next" }).click();
 async function token(page: Page) {
   await page.getByLabel("Setup token").fill(SETUP_TOKEN);
   await next(page);
-  await expect(h1(page)).toHaveText("Administrator");
+  await expect(h1(page)).toHaveText("Create the administrator");
 }
 
 async function administrator(page: Page) {
@@ -44,22 +44,21 @@ test("a fresh deployment is set up from sign-in to a protected account", async (
   await expect(page.getByText("Resend took the message.")).toBeVisible();
   await next(page);
 
-  await expect(h1(page)).toHaveText("Review");
+  await expect(h1(page)).toHaveText("Check your answers");
   await expect(page.getByText("Anyone, after your approval")).toBeVisible();
   await page.getByRole("button", { name: "Change administrator" }).click();
   await page.getByLabel("Your name").fill("Robin");
   await page.getByRole("button", { name: "Back to the review" }).click();
   await expect(page.getByText("Robin, root@example.test")).toBeVisible();
-  await page.getByRole("button", { name: "Finish setup" }).click();
+  await page.getByRole("button", { name: "Create all of this" }).click();
 
   await expect(h1(page)).toHaveText("Protect your account");
   await page.getByRole("button", { name: "Set up an app" }).click();
   await page.getByLabel("Code from the app").fill(CODE);
   await page.getByRole("button", { name: "Turn it on" }).click();
-  await page.getByLabel("I have saved them").check();
-  await page.getByRole("button", { name: "Done" }).click();
+  await page.getByRole("button", { name: "I have stored them" }).click();
   await expect(h1(page)).toHaveText("Sentinel is ready");
-  await page.getByRole("link", { name: "Set up the GitHub App" }).click();
+  await page.getByRole("link", { name: "Connect GitHub" }).click();
   await expect(h1(page)).toHaveText("GitHub App");
 });
 
@@ -68,9 +67,9 @@ test("a reload keeps the answers and neither the token nor the password", async 
   await token(page);
   await administrator(page);
   await next(page);
-  await page.getByLabel("Name", { exact: true }).fill("Acme CI");
+  await page.getByLabel("Name of this deployment").fill("Acme CI");
   await next(page);
-  await expect(h1(page)).toHaveText("Email");
+  await expect(h1(page)).toHaveText("Send email");
   const stored = await page.evaluate(() => JSON.stringify(sessionStorage));
   expect(stored).toContain("root@example.test");
   expect(stored).not.toContain(PASSWORD);
@@ -82,7 +81,7 @@ test("a reload keeps the answers and neither the token nor the password", async 
   await expect(page.getByLabel("Email address")).toHaveValue("root@example.test");
   await page.getByLabel("Password", { exact: true }).fill(PASSWORD);
   await next(page);
-  await expect(h1(page)).toHaveText("Email");
+  await expect(h1(page)).toHaveText("Send email");
   await next(page);
   await expect(page.getByText("Acme CI")).toBeVisible();
 });
@@ -96,18 +95,18 @@ test("a refusal at the end leads to the answer that caused it", async ({ page, f
   await page.getByLabel("First organization").fill("taken");
   await next(page);
   await next(page);
-  await page.getByRole("button", { name: "Finish setup" }).click();
-  await expect(h1(page)).toHaveText("Setup token");
+  await page.getByRole("button", { name: "Create all of this" }).click();
+  await expect(h1(page)).toHaveText("Show that this server is yours");
   await expect(page.getByLabel("Setup token")).toHaveAccessibleDescription(/did not accept this token/);
 
   await page.getByLabel("Setup token").fill(SETUP_TOKEN);
   await next(page);
-  await expect(h1(page)).toHaveText("Review");
-  await page.getByRole("button", { name: "Finish setup" }).click();
+  await expect(h1(page)).toHaveText("Check your answers");
+  await page.getByRole("button", { name: "Create all of this" }).click();
   await expect(page.getByRole("alert").filter({ hasText: "One of the names is taken" })).toBeVisible();
 
   await fake("account", { setup: { open: false, mail_configured: false } });
-  await page.getByRole("button", { name: "Finish setup" }).click();
+  await page.getByRole("button", { name: "Create all of this" }).click();
   await expect(h1(page)).toHaveText("Sentinel is set up already");
   expect(await page.evaluate(() => sessionStorage.length)).toBe(0);
 });
@@ -122,7 +121,7 @@ test("a test message that fails says why and stops nothing", async ({ page }) =>
   await page.getByRole("button", { name: "Send" }).click();
   await expect(page.getByText("422 validation_error")).toBeVisible();
   await next(page);
-  await expect(h1(page)).toHaveText("Review");
+  await expect(h1(page)).toHaveText("Check your answers");
 });
 
 test("setup that is over, or cannot be read, offers no form", async ({ page, fake }) => {
@@ -156,7 +155,7 @@ for (const theme of ["light", "dark"] as const) {
         await next(page);
       }
       await see();
-      await page.getByRole("button", { name: "Finish setup" }).click();
+      await page.getByRole("button", { name: "Create all of this" }).click();
       await expect(h1(page)).toHaveText("Protect your account");
       await see();
       await page.getByRole("button", { name: "Not now" }).click();

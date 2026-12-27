@@ -4,10 +4,9 @@ import { useState } from "react";
 import { explain, post } from "@/api/browser";
 import { count } from "@/lib/format";
 import { Button } from "@/ui/button";
-import { ShowOnce } from "@/ui/show-once";
 import { withStepUp } from "@/ui/step-up";
 import { toast } from "@/ui/toast";
-import { Enroll, RECOVERY } from "./enroll";
+import { Enroll, RecoveryCodes } from "./enroll";
 
 export function SecondFactor({
   account,
@@ -55,10 +54,8 @@ export function SecondFactor({
         <code className="font-mono">sentinel admin mfa disable</code>. That signs you out everywhere.
       </p>
       {codes ? (
-        <ShowOnce
-          {...RECOVERY}
-          title="Your new recovery codes"
-          secrets={codes}
+        <RecoveryCodes
+          codes={codes}
           onDone={() => {
             setCodes(null);
             router.refresh();

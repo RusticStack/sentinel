@@ -29,37 +29,3 @@ export function WithPanel({ panel, children }: { panel: ReactNode; children: Rea
     </div>
   );
 }
-
-/** One question after the other. `steps` are the names of all of them; the finished ones lead back. */
-export function Wizard({ steps, at, onBack, title, lead, children }: { steps: string[]; at: number; onBack?: (step: number) => void; title: string; lead?: ReactNode; children: ReactNode }) {
-  return (
-    <div className="max-w-140 px-(--gutter) pt-5 pb-10">
-      <div className="flex flex-wrap items-center gap-x-4 text-xs text-muted-foreground">
-        <p>
-          {at + 1} of {steps.length}, <span className="text-foreground">{steps[at]}</span>
-        </p>
-        {onBack && at > 0 ? (
-          <ol className="flex flex-wrap gap-x-4" aria-label="Finished steps">
-            {steps.slice(0, at).map((step, i) => (
-              <li key={step}>
-                <button type="button" className="min-h-6 underline decoration-line-strong hover:text-foreground hover:decoration-current" onClick={() => onBack(i)}>
-                  {step}
-                </button>
-              </li>
-            ))}
-          </ol>
-        ) : null}
-      </div>
-      <div aria-hidden="true" className="mt-2 grid auto-cols-fr grid-flow-col gap-1">
-        {steps.map((step, i) => (
-          <span key={step} className={cn("h-0.5 rounded-sm", i <= at ? "bg-foreground" : "bg-trace-dim")} />
-        ))}
-      </div>
-      <h1 tabIndex={-1} className="mt-5 text-xl">
-        {title}
-      </h1>
-      {lead ? <div className="mt-1 text-muted-foreground">{lead}</div> : null}
-      <div className="mt-5">{children}</div>
-    </div>
-  );
-}
