@@ -1031,7 +1031,7 @@ impl Inner {
         });
         self.register(worker, Arc::clone(&peer));
         let revoked = || self.store.read(|c| workers::revoked(c, worker));
-        // A revocation committed after the welcome may have been swept before this session was in the fleet, and no
+        // A revocation committed after the admission may have been swept before this session was in the fleet, and no
         // later pass would look for it. The same goes for a shutdown, which closes the sessions it finds there.
         if revoked().is_ok_and(|revoked| !revoked)
             && !self.stop.load(Ordering::Acquire)
