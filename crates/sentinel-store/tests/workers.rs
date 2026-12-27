@@ -20,7 +20,7 @@ fn at(ms: i64) -> UnixMillis {
 fn negotiated() -> Negotiated {
     Negotiated {
         protocol: ProtocolVersion(1),
-        capabilities: Capabilities::REQUIRED,
+        capabilities: Capabilities::REQUIRED.union(Capabilities::OS_LINUX),
         arch: Arch::X86_64,
     }
 }
@@ -564,4 +564,21 @@ fn known_sources_are_stored_refreshed_expired_and_capped() {
         .read(|c| Ok(c.query_row("SELECT COUNT(*) FROM link_known_sources", [], |r| r.get(0))?))
         .unwrap();
     assert_eq!(rows, MAX_SOURCES);
+}
+
+#[test]
+fn a_worker_software_label_is_printable_and_bounded() {
+    assert_eq!(
+        workers::software_label("sentinel-worker 0.1.0").as_deref(),
+        Some("sentinel-worker 0.1.0")
+    );
+    assert_eq!(
+        workers::software_label("a\u{0}b\nc\u{1b}[31m").as_deref(),
+        Some("abc[31m")
+    );
+    assert_eq!(workers::software_label("\u{7}\t").as_deref(), None);
+    assert_eq!(
+        workers::software_label(&"x".repeat(500)).map(|s| s.len()),
+        Some(128)
+    );
 }

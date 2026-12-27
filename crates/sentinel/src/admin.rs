@@ -337,37 +337,15 @@ fn upgrade_check(data: &DataDir) -> Result<(), Error> {
         serde_json::json!({
             "fresh": i.fresh,
             "schema": { "database": i.database, "binary": i.binary },
-            "pending_migrations": i.pending,
-            "newer_database": i.newer,
-            "newer_needs_schema": i.needs,
+            "pending_migrations": i.pending().collect::<Vec<_>>(),
+            "newer_database": i.newer(),
             "integrity": i.integrity,
             "database_bytes": i.bytes,
             "free_bytes": report.free_bytes,
             "needed_bytes": report.needed_bytes,
             "copy": report.copy.as_ref().map(|p| p.display().to_string()),
-            "steps": report.steps.iter().map(|s| serde_json::json!({
-                "migration": s.version,
-                "rewrites": s.rewrites.iter().map(|r| serde_json::json!({
-                    "table": r.table,
-                    "rows": r.rows,
-                })).collect::<Vec<_>>(),
-            })).collect::<Vec<_>>(),
             "sealed_values": report.sealed_values,
             "key_present": report.key_present,
-            "tenant_defaults": {
-                "tenant_quota_bytes": report.tenant_defaults.0,
-                "personal_quota_bytes": report.tenant_defaults.1,
-            },
-            "capped_tenants": {
-                "total": report.capped_total,
-                "listed": report.capped.iter().map(|t| serde_json::json!({
-                    "slug": t.slug,
-                    "personal": t.personal,
-                    "used_bytes": t.used_bytes,
-                    "quota_bytes": t.quota_bytes,
-                    "default_bytes": t.default_bytes,
-                })).collect::<Vec<_>>(),
-            },
             "worker_protocol": {
                 "min": sentinel_protocol::negotiate::SUPPORTED_MIN.0,
                 "max": sentinel_protocol::negotiate::SUPPORTED_MAX.0,
@@ -1670,10 +1648,7 @@ fn session(args: &SessionArgs, now: UnixMillis) -> Result<(), Error> {
             for record in records {
                 sentinel::outln!(
                     "{} created={} idle_until={} until={}{}{}",
-                    record
-                        .id
-                        .map(|id| id.to_string())
-                        .unwrap_or_else(|| "(unnamed)".into()),
+                    record.id,
                     record.created.0,
                     record.idle_deadline.0,
                     record.absolute_deadline.0,
@@ -1902,14 +1877,13 @@ fn pool(args: &PoolArgs, now: UnixMillis) -> Result<(), Error> {
                 .map_err(|error| fail(format!("cannot list pools: {error}")))?;
             for record in pools {
                 sentinel::outln!(
-                    "{} {} {}{}",
+                    "{} {} {}",
                     record.id,
                     record.name,
                     match record.kind {
                         PoolKind::Dedicated(_) => "dedicated",
                         PoolKind::Shared => "shared",
-                    },
-                    if record.active { "" } else { " inactive" }
+                    }
                 );
             }
         }
@@ -2248,15 +2222,12 @@ fn objects(args: &ObjectsArgs) -> Result<(), Error> {
                         let leases = objects.sweep_leases(tx, now)?;
                         let manifests =
                             sentinel_store::artifacts::sweep_expired(tx, &objects, now, 4096)?;
-                        let indexed = objects.index_refs(tx, 4096)?;
                         let reclaimed = objects.reclaim(tx, now, 4096)?;
-                        Ok::<_, sentinel_store::Error>((
-                            uploads, leases, manifests, indexed, reclaimed,
-                        ))
+                        Ok::<_, sentinel_store::Error>((uploads, leases, manifests, reclaimed))
                     }
                 })
                 .map_err(|error| fail(format!("reclaim failed: {error}")))?;
-            let (uploads, leases, manifests, indexed, reclaimed) = report;
+            let (uploads, leases, manifests, reclaimed) = report;
             let manifest_files = manifests.len();
             let (objects_reclaimed, bytes_reclaimed) = (reclaimed.objects, reclaimed.bytes);
             let mut doomed = manifests;
@@ -2282,7 +2253,6 @@ fn objects(args: &ObjectsArgs) -> Result<(), Error> {
                     "expired_uploads": uploads,
                     "expired_leases": leases,
                     "manifest_files_removed": manifest_files,
-                    "manifests_indexed": indexed,
                     "objects_reclaimed": objects_reclaimed,
                     "bytes_reclaimed": bytes_reclaimed,
                     "orphan_files_removed": orphans,
@@ -2354,34 +2324,20 @@ fn logs(data: &DataDir, attempt: &str, follow: bool) -> Result<(), Error> {
         .parse()
         .map_err(|_| fail("expected an att_ attempt identifier"))?;
     let root = data.data_dir.join(sentinel_store::logs::LOGS_DIR);
-    let dir = open(data, true).ok().and_then(|store| {
-        store
-            .read(|c| {
-                let job = sentinel_store::lookup::attempt_job(c, attempt)?;
-                let run = sentinel_store::lookup::job_run(c, job)?;
-                Ok(root
-                    .join(run.to_string())
-                    .join(job.to_string())
-                    .join(attempt.to_string()))
-            })
-            .ok()
-    });
-    let flat = root.join(format!("{attempt}.log"));
+    let dir = open(data, true)?
+        .read(|c| {
+            let job = sentinel_store::lookup::attempt_job(c, attempt)?;
+            let run = sentinel_store::lookup::job_run(c, job)?;
+            Ok(root
+                .join(run.to_string())
+                .join(job.to_string())
+                .join(attempt.to_string()))
+        })
+        .map_err(|_| fail("no log for that attempt on this controller"))?;
     let (mut stdout, mut stderr) = (std::io::stdout().lock(), std::io::stderr().lock());
     let mut after = 0u64;
     loop {
-        let result = match &dir {
-            Some(dir) => {
-                sentinel_store::logs::read_dir(dir, after, 1024, None).or_else(|e| match e {
-                    sentinel_store::Error::NotFound => {
-                        sentinel_store::logs::read_tail(&flat, after, 1024, None)
-                    }
-                    e => Err(e),
-                })
-            }
-            None => sentinel_store::logs::read_tail(&flat, after, 1024, None),
-        };
-        let tail = match result {
+        let tail = match sentinel_store::logs::read_dir(&dir, after, 1024, None) {
             Ok(tail) => tail,
             Err(sentinel_store::Error::NotFound) if follow => {
                 std::thread::sleep(std::time::Duration::from_millis(250));

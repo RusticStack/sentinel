@@ -267,7 +267,7 @@ image = "ghcr.io/rusticstack/sentinel-runner@sha256:0f2c…"
   with nothing to boot it in would never come online. With `"microvm"`, `image` names the runner guest
   image rather than the container one.
 - These keys apply to the worker role only; `[runner]` beside the server role's configuration is
-  refused. An older worker refuses them as unknown rather than ignoring them.
+  refused. A worker that does not know them refuses them as unknown rather than ignoring them.
 
 ### Remote cache
 

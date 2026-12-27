@@ -15,7 +15,7 @@ use sentinel_github::{
     app::{App, Token},
     runner::{Job, Scope, Standing, Status, Unregistered},
 };
-use sentinel_protocol::{negotiate::RUNNER_MIN, secrets::SecretBytes};
+use sentinel_protocol::secrets::SecretBytes;
 use sentinel_store::{
     runner::{self as jobs, JobState, Observed},
     runner_lease::{self as leases, Binding, Placed, Registering},
@@ -797,9 +797,7 @@ impl Inner {
             .unwrap_or_else(|p| p.into_inner())
             .iter()
             .filter(|(worker, peer)| {
-                peer.protocol >= RUNNER_MIN.0
-                    && peer.ranked()
-                    && !resting.as_ref().is_some_and(|r| r.contains(*worker))
+                peer.ranked() && !resting.as_ref().is_some_and(|r| r.contains(*worker))
             })
             .map(|(worker, peer)| (*worker, Arc::clone(peer)))
             .collect()

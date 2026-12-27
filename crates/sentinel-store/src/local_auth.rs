@@ -301,7 +301,7 @@ pub enum Login {
 
 #[derive(Clone, Copy, Debug)]
 pub struct Session {
-    pub id: Option<SessionId>,
+    pub id: SessionId,
     pub user: UserId,
     pub super_admin: bool,
     pub csrf: Digest,
@@ -765,7 +765,7 @@ pub fn authenticate(conn: &Connection, presented: &Secret, now: UnixMillis) -> R
                 r.get::<_, i64>(2)?,
                 r.get::<_, i64>(3)?,
                 r.get::<_, bool>(4)?,
-                r.get::<_, Option<[u8; 16]>>(5)?,
+                r.get::<_, [u8; 16]>(5)?,
                 r.get::<_, Option<i64>>(6)?,
                 r.get::<_, i64>(7)?,
             ))
@@ -773,10 +773,7 @@ pub fn authenticate(conn: &Connection, presented: &Secret, now: UnixMillis) -> R
         .optional()?
         .ok_or(Error::NotFound)?;
     Ok(Session {
-        id: match row.5 {
-            Some(b) => Some(SessionId::from_bytes(b).map_err(|_| Error::Corrupt("session id"))?),
-            None => None,
-        },
+        id: SessionId::from_bytes(row.5).map_err(|_| Error::Corrupt("session id"))?,
         user: UserId::from_bytes(row.0).map_err(|_| Error::Corrupt("user_id"))?,
         super_admin: row.4,
         csrf: Digest(row.1),
@@ -1018,7 +1015,7 @@ pub fn set_active(
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct SessionRecord {
-    pub id: Option<SessionId>,
+    pub id: SessionId,
     pub created: UnixMillis,
     pub idle_deadline: UnixMillis,
     pub absolute_deadline: UnixMillis,
@@ -1051,7 +1048,7 @@ pub fn sessions(
     )?;
     let rows = stmt.query_map(params![user.as_bytes(), limit], |r| {
         Ok((
-            r.get::<_, Option<[u8; 16]>>(0)?,
+            r.get::<_, [u8; 16]>(0)?,
             r.get::<_, i64>(1)?,
             r.get::<_, i64>(2)?,
             r.get::<_, i64>(3)?,
@@ -1062,12 +1059,7 @@ pub fn sessions(
     rows.map(|row| {
         let row = row?;
         Ok(SessionRecord {
-            id: match row.0 {
-                Some(b) => {
-                    Some(SessionId::from_bytes(b).map_err(|_| Error::Corrupt("session id"))?)
-                }
-                None => None,
-            },
+            id: SessionId::from_bytes(row.0).map_err(|_| Error::Corrupt("session id"))?,
             created: UnixMillis(row.1),
             idle_deadline: UnixMillis(row.2),
             absolute_deadline: UnixMillis(row.3),

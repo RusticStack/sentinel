@@ -82,9 +82,7 @@ impl SessionHandler for Controller {
     fn acknowledged(&self, _: WorkerId, _: AttemptId, _: Fence) {}
     fn declined(&self, _: WorkerId, _: AttemptId, _: Fence) {}
     fn reported(&self, _: WorkerId, _: AttemptId, _: Fence, _: Event, _: Option<Vec<u8>>) {}
-    fn spec(&self, _: WorkerId, _: AttemptId) -> Option<(JobContext, Vec<u8>)> {
-        None
-    }
+    fn spec_requested(&self, _: WorkerId, _: AttemptId, _: sentinel_link::session::Sender) {}
     fn log(&self, _: WorkerId, _: AttemptId, _: sentinel_protocol::logs::Frame) -> LogVerdict {
         LogVerdict::Refused
     }
@@ -174,9 +172,9 @@ fn attach(controller: Controller) -> Bed {
         &tls::client(Identity::generate("worker").unwrap(), pin).unwrap(),
         WorkerId::new(),
         Hello {
-            protocol_min: ProtocolVersion(7),
+            protocol_min: ProtocolVersion(1),
             protocol_max: SUPPORTED_MAX,
-            capabilities: Capabilities::REQUIRED,
+            capabilities: Capabilities::REQUIRED.union(Capabilities::OS_LINUX),
             arch: Arch::X86_64,
             software: "test".into(),
         },

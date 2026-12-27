@@ -1,6 +1,6 @@
 //! Per-class storage accounting: what a tenant stores, split by what holds it.
 //!
-//! `artifacts`, `uploads` and `logs` are kept by the triggers of migration 65 (and the log triggers of 46) in the same
+//! `artifacts`, `uploads` and `logs` are kept by triggers in the same
 //! transaction that writes the underlying row, so a class total is never behind a committed fact and a crash cannot
 //! leave it wrong. `remote_cache` and `worker_cache` are reported: the first by the controller's reclamation pass, the
 //! second by the triggers that follow a worker's availability report.
@@ -99,9 +99,9 @@ const REMOTE_CLEAR: &str = "UPDATE tenant_usage SET remote_cache_bytes = 0 WHERE
 const SNAPSHOT_KEYS: &str =
     "SELECT tenant_id FROM tenant_usage WHERE tenant_id > ?1 ORDER BY tenant_id LIMIT ?2";
 const SNAPSHOT_INSERT: &str = "INSERT OR IGNORE INTO storage_class_snapshots(tenant_id, day, taken_ms,
-        artifact_bytes, upload_bytes, log_bytes, remote_cache_bytes, worker_cache_bytes, actions_cache_bytes)
+        artifact_bytes, upload_bytes, log_bytes, remote_cache_bytes, worker_cache_bytes)
         SELECT tenant_id, ?2, ?3, artifact_bytes, upload_bytes, MAX(log_bytes, 0), remote_cache_bytes,
-            worker_cache_bytes, 0 FROM tenant_usage WHERE tenant_id = ?1";
+            worker_cache_bytes FROM tenant_usage WHERE tenant_id = ?1";
 const SNAPSHOTS: &str =
     "SELECT day, taken_ms, artifact_bytes, upload_bytes, log_bytes, remote_cache_bytes,
         worker_cache_bytes FROM storage_class_snapshots
@@ -317,10 +317,9 @@ pub struct Item {
 
 /// The heaviest artifacts a tenant holds, heaviest first. Bounded by `limit`: SQLite sorts the tenant's own rows for
 /// the order and keeps the head of it, which is the one sort this page's reads cannot avoid without an index of its
-/// own (the metadata schema is frozen here), so the walk is the tenant's artifacts and nothing else.
+/// own, so the walk is the tenant's artifacts and nothing else.
 const LARGEST: &str = "SELECT a.id, a.name, a.class, a.bytes, a.retain_until_ms, a.pinned_ms,
-        (SELECT p.name FROM repos p WHERE p.id = COALESCE(a.repo_id,
-            (SELECT r.repo_id FROM runs r WHERE r.id = a.run_id)))
+        (SELECT p.name FROM runs r JOIN repos p ON p.id = r.repo_id WHERE r.id = a.run_id)
      FROM artifacts a INDEXED BY artifacts_by_run
      WHERE a.tenant_id = ?1 AND a.state_code = 0
      ORDER BY a.bytes DESC LIMIT ?2";
@@ -328,8 +327,7 @@ const LARGEST: &str = "SELECT a.id, a.name, a.class, a.bytes, a.retain_until_ms,
 /// The artifacts that expire from `now` to `until` (not the pinned ones, which the sweep keeps), soonest first.
 const EXPIRING_ARTIFACTS: &str =
     "SELECT a.id, a.name, a.class, a.bytes, a.retain_until_ms, a.pinned_ms,
-        (SELECT p.name FROM repos p WHERE p.id = COALESCE(a.repo_id,
-            (SELECT r.repo_id FROM runs r WHERE r.id = a.run_id)))
+        (SELECT p.name FROM runs r JOIN repos p ON p.id = r.repo_id WHERE r.id = a.run_id)
      FROM artifacts a INDEXED BY artifacts_retention
      WHERE a.retain_until_ms <= ?2 AND a.pinned_ms IS NULL AND a.state_code = 0
        AND a.tenant_id = ?1

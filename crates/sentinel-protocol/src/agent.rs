@@ -9,7 +9,7 @@
 use serde::{Deserialize, Serialize};
 
 /// Bumped on any change to these types; the agent states its own in [`Reply::Ready`].
-pub const VERSION: u16 = 3;
+pub const VERSION: u16 = 1;
 
 /// Guest paths, relative to the job root, where a step's secret files and environment file are delivered. The
 /// agent mounts a tmpfs on each at boot, so secret bytes never reach the guest's disk, and

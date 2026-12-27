@@ -32,8 +32,8 @@ writer transaction commits. A redelivery with identical terms is
 `{"duplicate": true}` with the original record ID; the same identity with
 different terms is `conflict`.
 
-Each row also records how it was authenticated (`webhook_deliveries.authentication`,
-migration 58): `2` when the GitHub signature verified, `1` when the hook secret
+Each row also records how it was authenticated (`webhook_deliveries.authentication`):
+`2` when the GitHub signature verified, `1` when the hook secret
 was presented, `0` for a transition the controller observed itself by polling.
 The adapter that checked the credential names the level; nothing later can change
 it. It decides one thing downstream: only a run from a delivery at level 1 or 2
@@ -90,7 +90,7 @@ cancels the run the group produced.
 The delivery records the **base branch** as its ref (`refs/heads/<base.ref>`,
 whose required checks the group is asked to satisfy), with the base commit as
 its old revision and the group's head commit as its new one, and its terms
-(`merge_deliveries`, migration 66) beside it: the action, the queue branch, the
+(`merge_deliveries`) beside it: the action, the queue branch, the
 head and base commits GitHub states, the head repository, and — for `destroyed` —
 GitHub's reason. The terms are immutable and leave with the delivery; they are
 what a redelivery, a cancellation and the run's provenance are decided from.
@@ -122,7 +122,7 @@ closing) is answered `200 {"ignored": "pr_action"}` without a stored row.
 The delivery records what Git refs cannot prove: its ref is the **base**
 branch (`refs/heads/<base.ref>`, the branch whose policy the change targets).
 The head branch, head repository, head tip, base tip and the merge commit the
-payload claims are stored beside it (`pr_deliveries`, migration 19), so fork
+payload claims are stored beside it (`pr_deliveries`), so fork
 provenance is a fact on record rather than an inference.
 
 Trust is decided from those facts, and only those facts:
@@ -155,8 +155,7 @@ delivery never fetches anything). Three of its activities are acted on —
 no Sentinel class is `{"ignored": "runner_label"}`, and an unbound repository is
 `{"ignored": "unbound_repository"}` like every other event.
 
-Ingest stores the delivery with its **terms** (`runner_deliveries`, migration
-67): the activity, GitHub's job and run ids, the label set its `runs-on:` asked
+Ingest stores the delivery with its **terms** (`runner_deliveries`): the activity, GitHub's job and run ids, the label set its `runs-on:` asked
 for, and the runner and conclusion the later activities state. The delivery
 carries no ref — the job names its own commit — so validation settles it `ready`
 without the ref checks and resolution hands it to the runner branch instead of
@@ -363,8 +362,8 @@ first, to eight workers that resolve them. A tenant holds at most two workers
 and a repository one, so a remote that never answers keeps its own tenant's
 deliveries waiting and nobody else's, and a stream is resolved in order. The
 lane is woken immediately by an accepted delivery or a finished one and
-otherwise by a 250 ms tick. An idle tick is two index-backed reads (the `deliveries_open` index,
-migration 33) and no write: the writer — and the commit that wakes every
+otherwise by a 250 ms tick. An idle tick is two index-backed reads (the
+`deliveries_open` index) and no write: the writer — and the commit that wakes every
 parked run watch — is taken only when a pending delivery is due. Faults are
 isolated per delivery: one whose resolution hits a store fault is parked
 under its own retry schedule (`retried:store_fault`, same attempt budget) and
@@ -474,10 +473,9 @@ GitHub's queue decides instead of waiting ([checks](checks.md#check-identity-for
 `ignored:merge_group_duplicate` publishes nothing, because the group's own run
 already has its checks.
 
-Every dispatched run records immutable provenance (`run_provenance`, migration
-19): the trigger kind, the delivery and provider, the ref transition, the
+Every dispatched run records immutable provenance (`run_provenance`): the trigger kind, the delivery and provider, the ref transition, the
 pull-request head/base/merge revisions and number, the merge group's queue branch
-(`group_ref`, migration 66), the pipeline path and the exact revision the
+(`group_ref`), the pipeline path and the exact revision the
 pipeline was read at, and the compiled pipeline digest. The
 worker's expression context is filled from it, so `event.name`, `event.ref`,
 `event.key`, `event.base_ref` and `event.pr_number` are real values rather
@@ -491,14 +489,14 @@ protocol) when it builds its expression context; it never records them.
 
 Provenance records what triggered a run, and for a manual run also who: the
 Sentinel user or service account that called `POST …/runs` is stored in
-`run_provenance.actor_user_id` (migration 64, `provenance::insert_with_actor`).
+`run_provenance.actor_user_id` (`provenance::insert_with_actor`).
 `GET /runs/{id}` (and the `run` of its wait) returns it as `actor`
 (`{user_id, display_name}`), read by `provenance::origin` in the same keyed probe
 that reads the trigger, scoped to the run's tenant, with the name resolved only
 while the account is a member of that tenant ([API](api.md)). A webhook's sender
 is not parsed and not stored as a principal: it is text its author chose, so a
 webhook run has `actor` `NULL`, the API omits the field and the web interface
-shows nothing, as it does for a manual run recorded before migration 64. The
+shows nothing. The
 column is written once with the row.
 
 Settled rows are terminal — the store's trigger refuses reopening one — and

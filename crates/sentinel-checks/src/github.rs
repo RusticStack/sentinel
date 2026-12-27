@@ -181,7 +181,7 @@ impl GithubChecks {
             conclusion,
             title: publication.title.clone(),
             summary: publication.summary.clone(),
-            external_id: publication.created_identity(),
+            external_id: publication.forge_identity(),
             details_url: self.details.of(publication),
             completed_at: (status == api::Status::Completed).then(|| api::timestamp(now.0)),
         })
@@ -272,10 +272,10 @@ impl crate::lane::Publisher for GithubChecks {
             Err(outcome) => return outcome,
         };
         // A create may have landed before its answer was recorded, so the lookup
-        // is owed only when the durable create_started mark says one may exist.
+        // is owed only when the durable `create_seq` says one may exist.
         let existing = match publication.check_run_id {
             Some(id) => Some(id),
-            None if publication.create_started_ms.is_some() => match api::find(
+            None if publication.create_seq.is_some() => match api::find(
                 &self.client,
                 self.app.endpoint(),
                 &token,
@@ -285,7 +285,6 @@ impl crate::lane::Publisher for GithubChecks {
                     head_sha: &publication.head_sha,
                     name: &publication.name,
                     external_id: &check.external_id,
-                    any_status: publication.create_seq.is_some(),
                 },
             ) {
                 Ok(found) => found.map(|found| found.check_run_id),

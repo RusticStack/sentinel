@@ -1,6 +1,6 @@
 # GitHub sign-in and identity linking
 
-Implemented in `sentinel-github` (bounded HTTPS client, authorization-code exchange, verified identity), `sentinel-store::sign_in` (pending state, linking, sign-in resolution), `sentinel-api` (browser routes) and `sentinel admin identity`, with metadata migration **7**.
+Implemented in `sentinel-github` (bounded HTTPS client, authorization-code exchange, verified identity), `sentinel-store::sign_in` (pending state, linking, sign-in resolution), `sentinel-api` (browser routes) and `sentinel admin identity`.
 
 ## Three things kept apart
 
@@ -34,7 +34,7 @@ Sign-in is configured by `github-sign-in.json` ([configuration](configuration.md
 - **Redirect URI.** Always `{issuer}/auth/github/callback`, derived from `public_url` (or the bound loopback address); the GitHub OAuth app must register exactly that. `App::new` also accepts plain HTTP to a loopback host (`127.0.0.1`, `[::1]`, `localhost`) for a controller used directly on its own machine, and refuses userinfo (`@`).
 - **Organizations.** Sign-in has no organization allow-list: admission is the linked identity (an invitation or an approved application), never GitHub membership. Membership of a GitHub-backed tenant is a separate mechanism, below.
 
-`sign_in_states.redirect_to` holds up to 2048 bytes (`sign_in::MAX_REDIRECT_BYTES`, migration **37**), because a consent request's whole query can pass 512 bytes.
+`sign_in_states.redirect_to` holds up to 2048 bytes (`sign_in::MAX_REDIRECT_BYTES`), because a consent request's whole query can pass 512 bytes.
 
 ## A restart between the callback and the finish
 
@@ -71,7 +71,7 @@ sentinel admin identity unlink --data-dir <PATH> --user root --provider github
 
 ## GitHub-backed organizations
 
-A tenant is **app-managed** (membership by invitation or administrator) or **GitHub-backed** (`tenants.membership_source = 1`). Nothing is inferred: a tenant stays app-managed until an administrator converts it (migration **51** added the column). Implemented in `sentinel-store::github_members` (every decision, in the writer), the lane `sentinel-checks::members` (observes GitHub, never decides) and `sentinel-github::app` (the bounded reads).
+A tenant is **app-managed** (membership by invitation or administrator) or **GitHub-backed** (`tenants.membership_source = 1`). Nothing is inferred: a tenant stays app-managed until an administrator converts it. Implemented in `sentinel-store::github_members` (every decision, in the writer), the lane `sentinel-checks::members` (observes GitHub, never decides) and `sentinel-github::app` (the bounded reads).
 
 ### Converting a tenant
 

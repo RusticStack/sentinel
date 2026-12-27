@@ -102,20 +102,6 @@ pub fn delete(key: &str) -> io::Result<()> {
     Ok(())
 }
 
-// Config directories share this legacy entry but not their profile locks, so this mutex stops two of them presenting its refresh token at once.
-pub struct LegacyLock(#[allow(dead_code)] NamedLock);
-
-impl LegacyLock {
-    pub fn acquire(key: &str, deadline: std::time::Duration) -> io::Result<LegacyLock> {
-        let digest = blake3::hash(key.as_bytes()).to_hex();
-        NamedLock::acquire(
-            &format!(r"Local\sentinel-legacy-{}", &digest[..32]),
-            deadline,
-        )
-        .map(LegacyLock)
-    }
-}
-
 struct NamedLock(windows_sys::Win32::Foundation::HANDLE);
 
 impl NamedLock {
@@ -172,24 +158,24 @@ mod tests {
         time::Duration,
     };
 
-    use super::LegacyLock;
+    use super::NamedLock;
 
     #[test]
-    fn a_legacy_entry_is_refreshed_by_one_holder_at_a_time() {
-        let key = format!("sentinel:test-legacy-lock:{}", std::process::id());
-        let held = LegacyLock::acquire(&key, Duration::from_secs(1)).unwrap();
-        let other = LegacyLock::acquire(&format!("{key}:other"), Duration::from_millis(1));
+    fn a_named_lock_has_one_holder_at_a_time() {
+        let key = format!(r"Local\sentinel-test-lock-{}", std::process::id());
+        let held = NamedLock::acquire(&key, Duration::from_secs(1)).unwrap();
+        let other = NamedLock::acquire(&format!("{key}-other"), Duration::from_millis(1));
         assert!(other.is_ok(), "another key is independent");
         drop(other);
         let got = Arc::new(AtomicBool::new(false));
         let (k, flag) = (key.clone(), Arc::clone(&got));
         let waiter = thread::spawn(move || {
-            let timed_out = LegacyLock::acquire(&k, Duration::from_millis(20));
+            let timed_out = NamedLock::acquire(&k, Duration::from_millis(20));
             assert_eq!(
                 timed_out.err().unwrap().kind(),
                 std::io::ErrorKind::TimedOut
             );
-            let lock = LegacyLock::acquire(&k, Duration::from_secs(10)).unwrap();
+            let lock = NamedLock::acquire(&k, Duration::from_secs(10)).unwrap();
             flag.store(true, Ordering::SeqCst);
             drop(lock);
         });

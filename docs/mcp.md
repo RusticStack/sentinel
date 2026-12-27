@@ -114,7 +114,7 @@ additive and idempotent (its idempotency key); `rerun_job` is additive and not
 idempotent (a repeat is `conflict`); `cancel` is the one destructive tool, and
 idempotent. Cancel and rerun, through MCP or any other client, are recorded
 in the append-only `operation_audit` table with the account, how it
-authenticated and, for an OAuth token, the grant and its client (migration 43;
+authenticated and, for an OAuth token, the grant and its client (
 `sentinel_store::operations`).
 
 ## Streamable HTTP

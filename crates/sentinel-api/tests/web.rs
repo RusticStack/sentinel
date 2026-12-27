@@ -265,37 +265,12 @@ fn workers_report_capacity_reservations_labels_and_drain() {
 }
 
 #[test]
-fn zero_disk_is_explicit_for_profile_workers_and_absent_for_legacy_workers() {
+fn a_worker_without_disk_says_so_and_is_counted() {
     let f = Fixture::new(1);
     f.store
         .writer()
         .write(|tx| {
-            tx.execute("UPDATE workers SET protocol = 6, disk_bytes = 0", [])?;
-            Ok(())
-        })
-        .unwrap();
-    let (_, legacy) = get(&f, "/api/v1/workers?tenant=acme", &f.auth);
-    let legacy = &legacy["pools"][0]["workers"][0];
-    assert!(legacy["capacity"].get("disk_bytes").is_none());
-    assert!(legacy["free"].get("disk_bytes").is_none());
-    let (_, _, metrics) = call(
-        &f.base,
-        "GET",
-        "/metrics",
-        None,
-        &[("authorization", &f.auth)],
-    );
-    assert!(
-        metrics
-            .as_str()
-            .unwrap()
-            .contains("sentinel_workers{state=\"no_disk\"} 0")
-    );
-
-    f.store
-        .writer()
-        .write(|tx| {
-            tx.execute("UPDATE workers SET protocol = 7", [])?;
+            tx.execute("UPDATE workers SET disk_bytes = 0", [])?;
             Ok(())
         })
         .unwrap();
