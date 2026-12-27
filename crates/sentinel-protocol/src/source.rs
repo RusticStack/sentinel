@@ -1,5 +1,7 @@
 //! Credentials are ephemeral checkout inputs, never part of a persisted run specification.
 
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
 use serde::{Deserialize, Serialize};
 
 pub const MAX_SOURCE_BYTES: usize = 48 * 1024;
@@ -324,6 +326,46 @@ pub fn public_dns_name(host: &str) -> bool {
     tld_ok && !PRIVATE_TLDS.contains(&tld) && !rest.is_empty() && rest.iter().all(|l| !l.is_empty())
 }
 
+/// Whether an address is one of the public internet, so that a name a tenant chose cannot lead into the deployment's own
+/// network.
+pub fn public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => public_v4(ip),
+        IpAddr::V6(ip) => public_v6(ip),
+    }
+}
+
+fn public_v4(ip: Ipv4Addr) -> bool {
+    let [a, b, c, _] = ip.octets();
+    !(ip.is_private()
+        || ip.is_loopback()
+        || ip.is_link_local()
+        || ip.is_documentation()
+        || a == 0
+        || a >= 224
+        || (a == 100 && b & 0xc0 == 64)
+        || (a == 192 && b == 0 && c == 0)
+        || (a == 192 && b == 88 && c == 99)
+        || (a == 198 && b & 0xfe == 18))
+}
+
+fn public_v6(ip: Ipv6Addr) -> bool {
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return public_v4(v4);
+    }
+    let s = ip.segments();
+    // NAT64 of an IPv4 address.
+    if s[..6] == [0x64, 0xff9b, 0, 0, 0, 0] {
+        let [a, b] = s[6].to_be_bytes();
+        let [c, d] = s[7].to_be_bytes();
+        return public_v4(Ipv4Addr::new(a, b, c, d));
+    }
+    s[0] & 0xe000 == 0x2000
+        && !(s[0] == 0x2001 && (s[1] < 0x0200 || s[1] == 0x0db8))
+        && s[0] != 0x2002
+        && s[0] != 0x3fff
+}
+
 pub fn manual_destination_allowed(remote_url: &str) -> bool {
     https_host_port(remote_url).is_some_and(|(host, _)| public_dns_name(host))
         || (remote_url.starts_with("https://") && manual_destination_listed(remote_url))
@@ -332,6 +374,52 @@ pub fn manual_destination_allowed(remote_url: &str) -> bool {
 #[cfg(test)]
 mod destination_tests {
     use super::*;
+
+    #[test]
+    fn only_global_unicast_addresses_are_public() {
+        for ok in [
+            "93.184.216.34",
+            "140.82.112.3",
+            "8.8.8.8",
+            "2606:4700::6810:85e5",
+            "2001:4860:4860::8888",
+        ] {
+            let ip: IpAddr = ok.parse().unwrap();
+            assert!(public_ip(ip), "{ok}");
+        }
+        for bad in [
+            "127.0.0.1",
+            "0.0.0.0",
+            "10.1.2.3",
+            "172.16.0.9",
+            "192.168.1.1",
+            "169.254.169.254",
+            "100.64.0.1",
+            "192.0.2.4",
+            "203.0.113.2",
+            "192.88.99.1",
+            "198.18.0.1",
+            "224.0.0.1",
+            "255.255.255.255",
+            "240.0.0.1",
+            "::1",
+            "::",
+            "fe80::1",
+            "fd00::1",
+            "ff02::1",
+            "2001:db8::1",
+            "::ffff:127.0.0.1",
+            "::ffff:169.254.169.254",
+            "64:ff9b::7f00:1",
+            "2002:a9fe:a9fe::1",
+        ] {
+            let ip: IpAddr = bad.parse().unwrap();
+            assert!(!public_ip(ip), "{bad}");
+        }
+        for ok in ["1.1.1.1", "64:ff9b::101:101"] {
+            assert!(public_ip(ok.parse().unwrap()), "{ok}");
+        }
+    }
 
     #[test]
     fn a_configured_destination_list_is_validated_strictly() {

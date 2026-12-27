@@ -1,9 +1,9 @@
-//! A repository's workflow files as GitHub holds them, and the one pull request that changes them.
+//! A repository's workflow files as GitHub holds them, and the pull requests that change its files.
 //!
 //! Files are read as Git objects at a commit, so what is analysed is what is changed: a tree names
 //! each file's mode, which the change keeps, and a blob is read by its id, whatever its name is.
-//! [`BRANCH`] is the only ref written, never the default branch, and only while its head is a commit
-//! written here.
+//! Each change has a branch of its own ([`Description::branch`]), the only ref it writes, and only while
+//! that branch's head is a commit written here.
 
 use std::time::{Duration, Instant};
 
@@ -16,8 +16,10 @@ use crate::{
     checks::{percent_encode, repository_path},
 };
 
-/// The one branch the change is committed to.
+/// The branch the runner label change is committed to.
 pub const BRANCH: &str = "sentinel/runner-labels";
+/// The branch a repository's first pipeline is committed to.
+pub const PIPELINE_BRANCH: &str = "sentinel/first-pipeline";
 const DIRECTORY: [&str; 2] = [".github", "workflows"];
 
 /// The workflow files one read covers.
@@ -41,6 +43,7 @@ const MAX_REQUEST: usize = 2 * MAX_TOTAL_BYTES as usize;
 pub const MAX_DESCRIPTION: usize = 60 * 1024;
 
 const READ: &[(&str, &str)] = &[("contents", "read")];
+const WRITE_FILES: &[(&str, &str)] = &[("contents", "write"), ("pull_requests", "write")];
 /// GitHub asks for `workflows` beside `contents` when a commit touches a workflow file.
 const WRITE: &[(&str, &str)] = &[
     ("contents", "write"),
@@ -55,6 +58,8 @@ const TREE_TRAILER: &str = "Sentinel-Tree: ";
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Access {
     Read,
+    /// A pull request that touches no workflow.
+    WriteFiles,
     Write,
 }
 
@@ -85,9 +90,29 @@ pub struct File {
     pub text: std::result::Result<String, &'static str>,
 }
 
-/// What the pull request says.
+/// A file as a change leaves it.
+#[derive(Clone, Copy, Debug)]
+pub struct Edit<'a> {
+    pub path: &'a str,
+    pub mode: &'a str,
+    pub text: &'a str,
+}
+
+impl File {
+    /// The file with another text and the mode it has.
+    pub fn with<'a>(&'a self, text: &'a str) -> Edit<'a> {
+        Edit {
+            path: &self.path,
+            mode: &self.mode,
+            text,
+        }
+    }
+}
+
+/// Where the change goes, and what its pull request says.
 #[derive(Clone, Copy, Debug)]
 pub struct Description<'a> {
+    pub branch: &'a str,
     pub title: &'a str,
     pub body: &'a str,
 }
@@ -96,7 +121,7 @@ pub struct Description<'a> {
 pub struct Pull {
     pub number: u64,
     pub url: String,
-    /// The commit [`BRANCH`] holds.
+    /// The commit the change's branch holds.
     pub head: String,
     /// Whether this call opened it, rather than updating the one the branch had.
     pub opened: bool,
@@ -150,6 +175,7 @@ impl App {
         let (owner, name) = repository_path(remote).ok_or(Error::Config("remote"))?;
         let permissions = match access {
             Access::Read => READ,
+            Access::WriteFiles => WRITE_FILES,
             Access::Write => WRITE,
         };
         let (token, stated) =
@@ -202,6 +228,23 @@ impl App {
         }))
     }
 
+    /// Whether a snapshot has something at a path.
+    pub fn holds(&self, repository: &Repository, snapshot: &Snapshot, path: &str) -> Result<bool> {
+        let mut at = snapshot.tree.clone();
+        let mut parts = path.split('/').peekable();
+        while let Some(name) = parts.next() {
+            let entries = self.tree(repository, &at)?;
+            let Some(entry) = entries.iter().find(|entry| entry["path"] == name) else {
+                return Ok(false);
+            };
+            if parts.peek().is_none() || entry["type"] != "tree" {
+                return Ok(true);
+            }
+            at = id(&entry["sha"])?;
+        }
+        Ok(true)
+    }
+
     /// The workflow files of a snapshot, in path order. One that cannot be read says why, and does
     /// not hide the others.
     pub fn workflow_files(
@@ -252,7 +295,7 @@ impl App {
         Ok(files)
     }
 
-    /// Makes [`BRANCH`] exactly `base` with `changed` in it, in one commit, and opens its pull
+    /// Makes the change's branch exactly `base` with `changed` in it, in one commit, and opens its pull
     /// request or updates the one it has. The same change twice writes one commit.
     ///
     /// A branch whose head was not written here is refused rather than overwritten. GitHub's API
@@ -262,16 +305,17 @@ impl App {
         &self,
         repository: &Repository,
         base: &Snapshot,
-        changed: &[(&File, &str)],
+        changed: &[Edit<'_>],
         description: Description<'_>,
     ) -> Result<Pull> {
-        if repository.default_branch == BRANCH {
+        let branch = description.branch;
+        if repository.default_branch == branch {
             return Err(Error::Refused("the default branch is the change's own"));
         }
         let entries: Vec<Value> = changed
             .iter()
-            .map(|(file, text)| {
-                json!({"path": file.path, "mode": file.mode, "type": "blob", "content": text})
+            .map(|edit| {
+                json!({"path": edit.path, "mode": edit.mode, "type": "blob", "content": edit.text})
             })
             .collect();
         let tree = self.post(
@@ -283,7 +327,7 @@ impl App {
         )?;
         let tree = id(&tree["sha"])?;
 
-        let held = match self.branch(repository, BRANCH)? {
+        let held = match self.branch(repository, branch)? {
             Some(head) => self.commit(repository, &head)?,
             None => None,
         };
@@ -308,7 +352,7 @@ impl App {
                     self.send(
                         repository,
                         "PATCH",
-                        &format!("/git/refs/heads/{BRANCH}"),
+                        &format!("/git/refs/heads/{branch}"),
                         &json!({"sha": commit, "force": true}),
                         BODY,
                         "the branch",
@@ -317,7 +361,7 @@ impl App {
                     self.post(
                         repository,
                         "/git/refs",
-                        &json!({"ref": format!("refs/heads/{BRANCH}"), "sha": commit}),
+                        &json!({"ref": format!("refs/heads/{branch}"), "sha": commit}),
                         BODY,
                         "the branch",
                     )?;
@@ -335,8 +379,8 @@ impl App {
         description: Description<'_>,
     ) -> Result<Pull> {
         let query = format!(
-            "/pulls?state=open&per_page=1&head={}:{BRANCH}",
-            repository.owner
+            "/pulls?state=open&per_page=1&head={}:{}",
+            repository.owner, description.branch
         );
         let open = self
             .get(repository, &query, BODY)?
@@ -365,7 +409,7 @@ impl App {
                 )?
             }
             None => {
-                text["head"] = json!(BRANCH);
+                text["head"] = json!(description.branch);
                 self.post(repository, "/pulls", &text, BODY, "the pull request")?
             }
         };
@@ -473,5 +517,5 @@ impl App {
     }
 }
 
-/// [`Error::Refused`] when [`BRANCH`] holds a commit that was not written here.
+/// [`Error::Refused`] when the change's branch holds a commit that was not written here.
 pub const BRANCH_CHANGED: &str = "the branch holds someone else's commit";

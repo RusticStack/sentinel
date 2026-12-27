@@ -1222,7 +1222,7 @@ fn a_settled_delivery_publishes_a_completed_check() {
             intake::settle(
                 tx,
                 accepted.id(),
-                intake::Resolution::Failed("no_pipeline"),
+                intake::Resolution::Failed("source_unavailable"),
                 UnixMillis::now(),
             )?;
             Ok(accepted.id())
@@ -1245,7 +1245,7 @@ fn a_settled_delivery_publishes_a_completed_check() {
         created[0].body["output"]["summary"]
             .as_str()
             .unwrap()
-            .contains("no_pipeline")
+            .contains("source_unavailable")
     );
     wait_settled_delivery(&f, accepted, "the delivery check");
     let row = f
@@ -1285,7 +1285,7 @@ fn a_lost_answer_to_a_completed_create_is_adopted_not_duplicated() {
             intake::settle(
                 tx,
                 accepted.id(),
-                intake::Resolution::Failed("no_pipeline"),
+                intake::Resolution::Failed("source_unavailable"),
                 UnixMillis::now(),
             )?;
             Ok(accepted.id())
