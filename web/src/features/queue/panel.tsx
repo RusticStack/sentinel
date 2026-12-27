@@ -19,7 +19,7 @@ import { runHref } from "@/lib/routes";
 import { cn } from "@/lib/utils";
 import { fitsOf, type Size, type Waiting } from "./waiting";
 
-const MOST_JOBS = 8;
+const MOST_JOBS = 12;
 const MOST_WORKERS = 10;
 /** What a worker is asked for beyond its size. The controller says what is missing and not what was asked, so each worker's own is shown. */
 const KIND = ["arch_mismatch", "label_missing", "runtime_missing"];
