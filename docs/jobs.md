@@ -20,7 +20,7 @@ These variables are always set and cannot be changed: `CI=true`, `SENTINEL_RUN`,
 | Processes | 4096 in a container | |
 | Time of the job | 1 hour, at most 24 | A step's own timeout never goes past it |
 
-In a container the disk is measured while the job runs, so a fast writer can go over the limit for a moment before it is stopped. The same message, "exceeded the job's disk limit", appears when directories are nested more than 128 deep. In a microVM the disk is simply full.
+In a container every file, directory and link counts as 4 KiB at least, and the disk is measured while the job runs, so a fast writer can go over the limit for a moment before it is stopped. The same message, "exceeded the job's disk limit", appears when directories are nested more than 128 deep. In a microVM the disk is simply full.
 
 Before the first step there are limits too: 10 minutes for all checkouts, 15 for pulling the image, a minute each for creating and starting the container.
 

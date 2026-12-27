@@ -127,7 +127,7 @@ Without the section nothing is sent. An administrator passes on links made with 
 
 ## Host-local administration
 
-`sentinel admin` is for whoever runs the machine the controller is on: root or the service account. While the controller runs it carries the command out itself, asked through a socket in its data directory, so nothing has to be stopped. Without a running controller the command works on the data directory directly. Run as root it acts as the directory's owner. [The CLI](cli.md#host-administration) lists the commands.
+`sentinel admin` is for whoever runs the machine the controller is on: root or the service account. While the controller runs it carries the command out itself, asked through a socket in its data directory, so nothing has to be stopped. Without a running controller the command works on the data directory directly. Run as root it becomes the directory's owner first, so the directory must not belong to root and nobody but root may be able to write above it. [The CLI](cli.md#host-administration) lists the commands.
 
 ### First-run setup without a shell
 

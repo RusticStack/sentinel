@@ -256,6 +256,7 @@ fn answer(mut stream: UnixStream, live: Live) {
         store: live.store,
         objects: live.objects,
         input,
+        key_backup: None.into(),
         say: Box::new(move |to, text| {
             let mut frame = Vec::with_capacity(text.len() + 5);
             frame.push(match to {
