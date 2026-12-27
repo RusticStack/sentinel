@@ -10,7 +10,7 @@ pub enum Role {
 }
 
 /// Bit positions are stored; renumbering silently changes every existing grant.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Permissions(u8);
 
 impl Permissions {
@@ -237,7 +237,7 @@ impl Audience {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Principal {
     pub user: UserId,
     pub permissions: Permissions,

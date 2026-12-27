@@ -7,7 +7,7 @@ use std::{
 };
 
 use crate::http::{BodyErr, Header, Request, Response, StatusCode};
-use crate::streams::{LogTail, Opening, Subject};
+use crate::streams::{Lists, LogTail, Opening, Subject};
 use sentinel_auth::cookie;
 use sentinel_core::{
     ArtifactId, AttemptId, JobId, JobState, RepoId, RunId, RunState, UnixMillis, UploadId, UserId,
@@ -502,6 +502,11 @@ pub(crate) fn route(
                 "stepped_up": who.stepped_up,
                 "mfa": admin::mfa_enrolled(state, who.user)?,
             });
+            if who.scopes.contains(Scopes::RUNS_READ) {
+                reply["changes"] = crate::streams::position(&state.store, who.principal)
+                    .map_err(store_error)?
+                    .into();
+            }
             if let Some(csrf) = session_csrf(request, &who) {
                 reply["csrf"] = csrf.into();
             }
@@ -620,6 +625,7 @@ pub(crate) fn route(
             ],
         ) => crate::workflows::pull_request(state, request, slug, name),
         ("GET", ["api", "v1", "runs"]) => views::feed(state, request, query),
+        ("GET", ["api", "v1", "events"]) => list_events(state, request, query),
         ("GET", ["api", "v1", "runs", "histogram"]) => overview::histogram(state, request, query),
         ("GET", ["api", "v1", "repositories", "summary"]) => {
             overview::repositories(state, request, query)
@@ -2084,7 +2090,6 @@ fn events(
     request: &Request,
     who: &Identity,
     scope: Scopes,
-    (tenant, repo): (sentinel_core::TenantId, RepoId),
     subject: Subject,
 ) -> Route {
     let presented = auth::Presented::of(
@@ -2108,10 +2113,33 @@ fn events(
         _slot: slot,
         who: presented,
         scope,
-        tenant,
-        repo,
         subject,
     })))
+}
+
+/// What changed in the lists, counts and overviews of everything the caller may read.
+fn list_events(state: &State, request: &Request, query: &str) -> Route {
+    let who = identify(state, request, false)?;
+    auth::require_scope(&who, Scopes::RUNS_READ)?;
+    // A filter that is not understood must not be answered as if there were none.
+    if form_urlencoded::parse(query.as_bytes()).any(|(name, _)| name != "tenant") {
+        return Err(err(
+            ErrorCode::InvalidRequest,
+            "the only parameter is tenant",
+        ));
+    }
+    let tenant = decoded(query, "tenant")?;
+    let resume = header_value(request, "last-event-id")
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned);
+    let lists = Lists::open(&state.store, who.principal, tenant, resume).map_err(store_error)?;
+    events(
+        state,
+        request,
+        &who,
+        Scopes::RUNS_READ,
+        Subject::Lists(lists),
+    )
 }
 
 fn run_events(state: &State, request: &Request, run: &str, query: &str) -> Route {
@@ -2130,11 +2158,12 @@ fn run_events(state: &State, request: &Request, run: &str, query: &str) -> Route
         })
         .map_err(store_error)?;
     let subject = Subject::Run {
+        place,
         run,
         version,
         logs: who.scopes.contains(Scopes::LOGS_READ),
     };
-    events(state, request, &who, Scopes::RUNS_READ, place, subject)
+    events(state, request, &who, Scopes::RUNS_READ, subject)
 }
 
 fn log_stream(state: &State, request: &Request, attempt: &str, query: &str) -> Route {
@@ -2168,10 +2197,10 @@ fn log_stream(state: &State, request: &Request, attempt: &str, query: &str) -> R
                 Err(StoreError::NotFound) => return Err(no_log()),
                 Err(e) => return Err(store_error(e)),
             };
-            Subject::Log(LogTail::new((run, job, attempt), after, at))
+            Subject::Log(LogTail::new(place, (run, job, attempt), after, at))
         }
     };
-    events(state, request, &who, Scopes::LOGS_READ, place, subject)
+    events(state, request, &who, Scopes::LOGS_READ, subject)
 }
 
 /// A run's version as its answers write it.

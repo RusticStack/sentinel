@@ -96,7 +96,7 @@ curl -N -H "authorization: Bearer $TOKEN" https://ci.example.com/api/v1/runs/run
 
 There are three ways to learn that something changed. All of them end when you lose access.
 
-**Event streams** (`text/event-stream`) for runs and logs. The first event is `status`.
+**Event streams** (`text/event-stream`) for runs, logs and lists. The first event is `status`.
 
 | Event | Data |
 |---|---|
@@ -105,9 +105,12 @@ There are three ways to learn that something changed. All of them end when you l
 | `finished` | The same with `finished: true`; the stream ends |
 | `frames` | `{first_line, frames: [{seq, step, stream, text}], gaps}` |
 | `complete` | `{attempt, gaps}`: the log is finished; the stream ends |
+| `changed` | `{of}`: which lists to read again, of `runs`, `queue`, `workers` and `repositories` |
 | `refused` | An error as above; the stream ends |
 
 Connect again with the last `id` in `Last-Event-ID` and you miss nothing; a browser's `EventSource` does that by itself. A stream says something at least every 15 seconds.
+
+`GET /events` tells you that a list, a count or an overview you may read is out of date, and you read it again yourself. The first change is told at once, later ones at most once a second, joined. If you come back with an `id` after which something changed, or that the controller no longer knows, one `changed` names all four. The `changes` of `GET /me` is such an `id`: read your pages after it, and open the stream with it.
 
 **Long polls** for clients that cannot stream: `GET /runs/{id}/wait?since=VERSION` answers when the run is no longer at that version, or after 25 seconds. `GET /attempts/{id}/logs?wait=1` does the same for a log.
 
@@ -126,6 +129,7 @@ Connect again with the last `id` in `Last-Event-ID` and you miss nothing; a brow
 | `POST /tenants/{slug}/repos/{name}/runs` | run, `runs:write` | Start a run: `{pipeline, source: {repo, sha, ref}, name?, inputs?, fresh?}` → `201` and the run. `name` picks one of several pipelines; `fresh` reuses no [results](cache.md#reuse-the-result-of-a-whole-job). The pipeline must not use secrets (`manual_run_secrets`) |
 | `GET /runs/{id}` | read | The run and its jobs, [below](#a-run) |
 | `GET /runs/{id}/events?since` | read | Event stream |
+| `GET /events?tenant` | signed in | Event stream of what changed in the lists, for everything you may read or one organization |
 | `GET /runs/{id}/wait?since&timeout_ms` | read | Long poll → `{version, changed, finished, run}`; without `since` it answers at once |
 | `GET /runs/{id}/pipeline` | read | The compiled pipeline it runs, `sentinel.explain/1`, with names of secrets only |
 | `GET /runs/{id}/sources` | read | The commit of every checkout of every job |
@@ -271,7 +275,7 @@ For browser sessions, unless marked. Changes need the `x-sentinel-csrf` header.
 
 | Route | |
 |---|---|
-| `GET /me` | Who this credential is: account, scopes, expiry, and `csrf` for a session. Any credential |
+| `GET /me` | Who this credential is: account, scopes, expiry, `changes` for the [event stream](#live-updates), and `csrf` for a session. Any credential |
 | `GET /tenants` | Your organizations and your role in each. Any credential with `runs:read` |
 | `GET /me/security` | Password, second factor and linked accounts, as yes or no |
 | `POST /login` | `{username, password}`, or a proven address as `username` → the cookie and `{user, csrf}` |
