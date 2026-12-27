@@ -90,6 +90,7 @@ mod tests {
             published_seq: 0,
             state: State::Pending,
             reason: None,
+            waits: None,
         }
     }
 

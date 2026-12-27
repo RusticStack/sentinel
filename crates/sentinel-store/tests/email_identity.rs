@@ -632,7 +632,11 @@ fn a_queued_message_is_sent_after_the_key_it_was_sealed_under_is_retired() {
     let (path, backup) = (f.dir.path().join("master.key"), |name: &str| {
         f.dir.path().join(name)
     });
-    Key::rotate(&path, &backup("pre-rotate.key")).unwrap();
+    Key::rotate(
+        &path,
+        sentinel_auth::sealed::KeyBackup::create(&backup("pre-rotate.key")).unwrap(),
+    )
+    .unwrap();
     let key = f.key();
     assert_eq!(f.store.read(reseal::key_ids).unwrap(), [1].into());
     assert_eq!(f.store.read(|c| reseal::stale(c, &key)).unwrap(), 1);
@@ -640,7 +644,11 @@ fn a_queued_message_is_sent_after_the_key_it_was_sealed_under_is_retired() {
     let moved = reseal::reseal_all(&f.store, Arc::clone(&key)).unwrap();
     assert_eq!((moved.examined, moved.resealed), (1, 1));
     assert_eq!(f.store.read(|c| reseal::stale(c, &key)).unwrap(), 0);
-    Key::retire(&path, &backup("pre-retire.key")).unwrap();
+    Key::retire(
+        &path,
+        sentinel_auth::sealed::KeyBackup::create(&backup("pre-retire.key")).unwrap(),
+    )
+    .unwrap();
     let due = f.store.read(|c| email::due(c, at(10), 10)).unwrap();
     let message = due[0]
         .open(&f.key())

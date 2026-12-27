@@ -83,6 +83,20 @@ fn fixture() -> Fixture {
     }
 }
 
+/// As the command does it: the key is read first.
+fn restore(
+    target: &std::path::Path,
+    id: &str,
+    data_dir: &std::path::Path,
+    key: Option<&std::path::Path>,
+) -> Result<backup::Restored, Error> {
+    let key = key
+        .map(Key::load)
+        .transpose()
+        .map_err(|_| Error::InvalidInput("master key file"))?;
+    backup::restore(&backup::Source::open(target), id, data_dir, key.as_ref())
+}
+
 impl Fixture {
     fn put(&self, body: &[u8]) -> Digest {
         let staged = self
@@ -280,7 +294,7 @@ fn an_online_backup_verifies_and_restores_byte_for_byte_with_its_key() {
     assert_eq!(again.manifests_copied, 0);
 
     let fresh = f.dir.path().join("restored");
-    let refused = backup::restore(&f.target(), &report.id, &fresh, None);
+    let refused = restore(&f.target(), &report.id, &fresh, None);
     assert!(
         matches!(refused, Err(Error::InvalidInput(_))),
         "{refused:?}"
@@ -288,8 +302,8 @@ fn an_online_backup_verifies_and_restores_byte_for_byte_with_its_key() {
     assert!(!fresh.join("metadata.sqlite").exists());
     let other = f.dir.path().join("other.key");
     Key::create(&other).unwrap();
-    assert!(backup::restore(&f.target(), &report.id, &fresh, Some(&other)).is_err());
-    let restored = backup::restore(&f.target(), &report.id, &fresh, Some(&f.key)).unwrap();
+    assert!(restore(&f.target(), &report.id, &fresh, Some(&other)).is_err());
+    let restored = restore(&f.target(), &report.id, &fresh, Some(&f.key)).unwrap();
     assert!(restored.key_checked);
     assert_eq!((restored.objects, restored.manifests), (1, 1));
     assert!(restored.config_files.contains(&"controller.crt".to_owned()));
@@ -312,14 +326,18 @@ fn an_online_backup_verifies_and_restores_byte_for_byte_with_its_key() {
     let tail = logs.tail(run, job, attempt, 0, 10, None).unwrap();
     assert_eq!(tail.frames.len(), 1);
     assert!(tail.complete);
-    assert!(backup::restore(&f.target(), &report.id, &fresh, Some(&f.key)).is_err());
+    assert!(restore(&f.target(), &report.id, &fresh, Some(&f.key)).is_err());
 }
 
 #[test]
 fn rotated_key_restore_requires_the_full_pre_retire_keyring_before_creating_metadata() {
     let f = fixture();
     let rotation_backup = f.dir.path().join("pre-rotate.key");
-    Key::rotate(&f.key, &rotation_backup).unwrap();
+    Key::rotate(
+        &f.key,
+        sentinel_auth::sealed::KeyBackup::create(&rotation_backup).unwrap(),
+    )
+    .unwrap();
     let rotated = Key::load(&f.key).unwrap();
     let other = UserId::new();
     let now = UnixMillis::now();
@@ -339,11 +357,18 @@ fn rotated_key_restore_requires_the_full_pre_retire_keyring_before_creating_meta
     let progress = reseal::reseal_all(&f.store, Arc::new(rotated)).unwrap();
     assert_eq!(progress.resealed, 1);
     let pre_retire = f.dir.path().join("pre-retire.key");
-    assert_eq!(Key::retire(&f.key, &pre_retire).unwrap(), 1);
+    assert_eq!(
+        Key::retire(
+            &f.key,
+            sentinel_auth::sealed::KeyBackup::create(&pre_retire).unwrap()
+        )
+        .unwrap(),
+        1
+    );
     assert_eq!(Key::load(&f.key).unwrap().len(), 1);
 
     let fresh = f.dir.path().join("restored");
-    let refused = backup::restore(&f.target(), &report.id, &fresh, Some(&f.key));
+    let refused = restore(&f.target(), &report.id, &fresh, Some(&f.key));
     assert!(
         matches!(refused, Err(Error::InvalidInput(message)) if message.contains("every key")),
         "{refused:?}"
@@ -353,7 +378,7 @@ fn rotated_key_restore_requires_the_full_pre_retire_keyring_before_creating_meta
         "key validation precedes directory creation"
     );
     let pre_retire_key = Key::load(&pre_retire).unwrap();
-    let restored = backup::restore(&f.target(), &report.id, &fresh, Some(&pre_retire)).unwrap();
+    let restored = restore(&f.target(), &report.id, &fresh, Some(&pre_retire)).unwrap();
     assert!(restored.key_checked);
     assert!(fresh.join("metadata.sqlite").is_file());
     let store = Store::open(fresh.join("metadata.sqlite"), Durability::Normal).unwrap();
@@ -383,7 +408,7 @@ fn verification_catches_rot_and_loss() {
     assert_eq!(check.corrupt.len(), 1);
     let fresh = f.dir.path().join("restored");
     assert!(matches!(
-        backup::restore(&f.target(), &report.id, &fresh, Some(&f.key)),
+        restore(&f.target(), &report.id, &fresh, Some(&f.key)),
         Err(Error::Corrupt(_))
     ));
     fs::remove_file(&object).unwrap();
@@ -677,7 +702,7 @@ fn a_backup_taken_during_commits_never_splits_a_transaction() {
     writer.join().unwrap();
     let last = backup::list(&f.target()).unwrap().pop().unwrap();
     let fresh = f.dir.path().join("restored");
-    backup::restore(&f.target(), &last, &fresh, Some(&f.key)).unwrap();
+    restore(&f.target(), &last, &fresh, Some(&f.key)).unwrap();
     let (rows, distinct) = pairs(&fresh.join("metadata.sqlite"));
     assert_eq!(rows, distinct * 2);
     assert!(distinct <= committed.load(Ordering::Acquire));
@@ -761,6 +786,32 @@ fn find_dir(root: &std::path::Path, name: &str) -> std::path::PathBuf {
     panic!("no directory {name} under {}", root.display());
 }
 
+/// Whoever wrote the backup may have left a link where a log was. It must not lead somebody with more rights to a file.
+#[cfg(target_os = "linux")]
+#[test]
+fn what_is_opened_for_the_owner_of_the_data_is_never_behind_a_link() {
+    let f = fixture();
+    let (_, _, attempt) = f.log();
+    let report = f.backup();
+    let private = f.dir.path().join("private");
+    fs::write(&private, b"of somebody else").unwrap();
+    let log = find_dir(&f.target().join("logs"), &attempt.to_string());
+    std::os::unix::fs::symlink(&private, log.join("seg-000009")).unwrap();
+
+    // Nobody but this process can read the backup.
+    let reader = backup::Reader {
+        uid: u32::MAX - 1,
+        gid: u32::MAX - 1,
+    };
+    let source = backup::Source::open_for(&f.target(), &report.id, reader).unwrap();
+    let fresh = f.dir.path().join("restored");
+    let key = Key::load(&f.key).unwrap();
+    let restored = backup::restore(&source, &report.id, &fresh, Some(&key)).unwrap();
+    assert_eq!(restored.log_files, report.log_files_copied);
+    let copy = find_dir(&fresh.join("logs"), &attempt.to_string());
+    assert!(!copy.join("seg-000009").exists());
+}
+
 // A backup that completed with losses recorded must still bring everything else back.
 #[test]
 fn a_restore_goes_on_without_the_objects_the_backup_recorded_as_lost() {
@@ -781,7 +832,7 @@ fn a_restore_goes_on_without_the_objects_the_backup_recorded_as_lost() {
     assert!(!backup::verify(&f.target(), &report.id).unwrap().ok());
 
     let fresh = f.dir.path().join("restored");
-    let restored = backup::restore(&f.target(), &report.id, &fresh, Some(&f.key)).unwrap();
+    let restored = restore(&f.target(), &report.id, &fresh, Some(&f.key)).unwrap();
     assert_eq!(restored.objects, 1);
     assert_eq!(restored.objects_unavailable, report.objects_missing);
     let store = Store::open(fresh.join("metadata.sqlite"), Durability::Normal).unwrap();
@@ -802,7 +853,7 @@ fn a_restore_goes_on_without_the_objects_the_backup_recorded_as_lost() {
     // An object lost afterwards, which the backup did not record, still stops the restore.
     fs::remove_file(shared_object(&f, kept)).unwrap();
     let second = f.dir.path().join("again");
-    assert!(backup::restore(&f.target(), &report.id, &second, Some(&f.key)).is_err());
+    assert!(restore(&f.target(), &report.id, &second, Some(&f.key)).is_err());
     assert!(!second.join("metadata.sqlite").exists());
 }
 
@@ -819,14 +870,14 @@ fn a_failed_restore_leaves_no_database_and_a_retry_succeeds() {
     fs::write(&shared, &rotten).unwrap();
 
     let fresh = f.dir.path().join("restored");
-    let failed = backup::restore(&f.target(), &report.id, &fresh, Some(&f.key));
+    let failed = restore(&f.target(), &report.id, &fresh, Some(&f.key));
     assert!(matches!(failed, Err(Error::Corrupt(_))), "{failed:?}");
     assert!(
         !fresh.join("metadata.sqlite").exists(),
         "a half-restored directory is never taken for a controller's"
     );
     fs::write(&shared, &good).unwrap();
-    let restored = backup::restore(&f.target(), &report.id, &fresh, Some(&f.key)).unwrap();
+    let restored = restore(&f.target(), &report.id, &fresh, Some(&f.key)).unwrap();
     assert_eq!(restored.objects, 1);
     assert!(fresh.join("metadata.sqlite").is_file());
 }
@@ -853,14 +904,14 @@ fn rot_in_a_backed_up_controller_identity_is_caught_and_refused() {
     assert_eq!(check.corrupt, vec!["config/controller.key".to_owned()]);
 
     let fresh = f.dir.path().join("restored");
-    let refused = backup::restore(&f.target(), &report.id, &fresh, Some(&f.key));
+    let refused = restore(&f.target(), &report.id, &fresh, Some(&f.key));
     assert!(matches!(refused, Err(Error::Corrupt(_))), "{refused:?}");
     assert!(!fresh.join("metadata.sqlite").exists());
 
     fs::remove_file(&copy).unwrap();
     let check = backup::verify(&f.target(), &report.id).unwrap();
     assert_eq!(check.missing, vec!["config/controller.key".to_owned()]);
-    let refused = backup::restore(&f.target(), &report.id, &fresh, Some(&f.key));
+    let refused = restore(&f.target(), &report.id, &fresh, Some(&f.key));
     assert!(matches!(refused, Err(Error::Corrupt(_))), "{refused:?}");
 }
 
@@ -882,7 +933,7 @@ fn a_damaged_backup_directory_fails_verification_instead_of_crashing_it() {
         "{check:?}"
     );
     let fresh = f.dir.path().join("restored");
-    assert!(backup::restore(&f.target(), &report.id, &fresh, Some(&f.key)).is_err());
+    assert!(restore(&f.target(), &report.id, &fresh, Some(&f.key)).is_err());
     assert!(!fresh.join("metadata.sqlite").exists());
 
     // A backup.json that is not the format is an error to name, not a pass.
@@ -918,7 +969,7 @@ fn a_restore_refuses_a_bad_key_file_and_a_leftover_journal_before_writing_anythi
     fs::write(&garbage, b"not a key").unwrap();
     let fresh = f.dir.path().join("restored");
     for key in [None, Some(garbage.as_path())] {
-        let refused = backup::restore(&f.target(), &report.id, &fresh, key);
+        let refused = restore(&f.target(), &report.id, &fresh, key);
         assert!(
             matches!(refused, Err(Error::InvalidInput(_))),
             "{refused:?}"
@@ -932,7 +983,7 @@ fn a_restore_refuses_a_bad_key_file_and_a_leftover_journal_before_writing_anythi
         b"the journal of a database that is gone",
     )
     .unwrap();
-    let refused = backup::restore(&f.target(), &report.id, &fresh, Some(&f.key));
+    let refused = restore(&f.target(), &report.id, &fresh, Some(&f.key));
     assert!(
         matches!(refused, Err(Error::InvalidInput(_))),
         "{refused:?}"
@@ -1071,7 +1122,7 @@ fn backups_killed_at_staggered_points_leave_only_complete_ones() {
         assert!(backup::verify(&target, id).unwrap().ok());
     }
     let fresh = dir.path().join("restored");
-    let restored = backup::restore(&target, &report.id, &fresh, Some(&key)).unwrap();
+    let restored = restore(&target, &report.id, &fresh, Some(&key)).unwrap();
     assert_eq!(restored.objects, 300);
     let reopened = Store::open(fresh.join("metadata.sqlite"), Durability::Normal).unwrap();
     let reobjects = Objects::open(&fresh).unwrap();
@@ -1103,7 +1154,7 @@ fn backup_and_restore_leave_nothing_readable_by_group_or_other() {
             "a target made here is private"
         );
         let fresh = f.dir.path().join("restored").join("nested");
-        let restored = backup::restore(&f.target(), &report.id, &fresh, Some(&f.key)).unwrap();
+        let restored = restore(&f.target(), &report.id, &fresh, Some(&f.key)).unwrap();
         assert!(!restored.data_dir_open_to_others);
 
         let mut seen = 0;
@@ -1137,7 +1188,7 @@ fn backup_and_restore_leave_nothing_readable_by_group_or_other() {
         assert!(again.target_open_to_others);
         let into = f.dir.path().join("open-restore");
         fs::create_dir(&into).unwrap();
-        let restored = backup::restore(&open, &again.id, &into, Some(&f.key)).unwrap();
+        let restored = restore(&open, &again.id, &into, Some(&f.key)).unwrap();
         assert!(restored.data_dir_open_to_others);
         return;
     }
@@ -1259,7 +1310,7 @@ fn restores_killed_at_staggered_points_never_leave_a_database_and_a_rerun_succee
         // Each restore goes to a directory of its own, so a kill never lands in the middle of cleaning one up.
         let mut n = 0u64;
         loop {
-            let _ = backup::restore(&from, &id, &into.join(format!("r{n}")), Some(&key));
+            let _ = restore(&from, &id, &into.join(format!("r{n}")), Some(&key));
             n += 1;
         }
     }
@@ -1306,7 +1357,7 @@ fn restores_killed_at_staggered_points_never_leave_a_database_and_a_rerun_succee
                 finished += 1;
             } else {
                 interrupted += 1;
-                let restored = backup::restore(&target, &report.id, &dir, Some(&key)).unwrap();
+                let restored = restore(&target, &report.id, &dir, Some(&key)).unwrap();
                 assert_eq!(restored.objects, OBJECTS, "{}", dir.display());
             }
             let store = Store::open(dir.join("metadata.sqlite"), Durability::Normal).unwrap();
