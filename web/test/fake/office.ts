@@ -28,7 +28,7 @@ import type {
 } from "../../src/api/administration.ts";
 import { createFrom, installationRoute, type Reply, sourceRoute, type Sources, sources } from "./sources.ts";
 import type { Grant } from "../../src/api/types.ts";
-import type { Comparison, Durations, FlakyTests, JobDurations, QueuedJob, RepositoryMatch, RepositorySync, Sample, Worker } from "../../src/api/work.ts";
+import type { Comparison, Durations, FlakyTests, JobDurations, QueuedJob, RepositoryMatch, RepositorySync, Sample, Sync, Worker } from "../../src/api/work.ts";
 import { attemptId, FAILED, FAILED_ATTEMPT, LIVE, PASSED, runId, type World } from "./data.ts";
 
 const HOUR = 3_600_000;
@@ -66,6 +66,7 @@ export interface Office {
   storage: Storage;
   runner: RunnerMode;
   sync: RepositorySync[];
+  refusals: NonNullable<Sync["refusals"]>;
   activity: OrganizationAudit["events"];
   tenants: PlatformTenant[];
   applications: Applications["pending"];
@@ -300,6 +301,7 @@ export function office(now = Date.now()): Office {
       { id: "repo_web", name: "storefront-web", pending: 3, oldest_pending_ms: now - 9 * 60_000, refused: 1, last_refused_ms: now - 2 * HOUR, last_published_ms: now - HOUR, open_deliveries: 1, oldest_delivery_ms: now - 4000 },
       { id: "repo_infra", name: "infrastructure", pending: 0, oldest_pending_ms: null, refused: 0, last_refused_ms: null, last_published_ms: null, open_deliveries: 0, oldest_delivery_ms: null },
     ],
+    refusals: [{ repository: { id: "repo_web", name: "storefront-web" }, run: FAILED, job: id("job", 22), check: "sentinel / test", reason: "Resource not accessible by integration", at_ms: now - 2 * HOUR }],
     activity: Array.from({ length: 60 }, (_, i) => ({
       seq: 60 - i,
       at_ms: now - i * 7 * HOUR,
@@ -471,7 +473,7 @@ export function handle(state: World, it: Office, { method, parts, query, body, h
 
   function organization(): boolean {
     if (b === "settings") return ok({ ...settings, role: roleIn(a), ...(admin ? { auto_join: { applies: it.domains.length > 0, domains: it.domains } } : null) });
-    if (b === "sync") return ok({ now_ms: now, since_ms: now - DAY, repos: a === "acme" ? it.sync : [], next: null });
+    if (b === "sync") return ok({ now_ms: now, since_ms: now - DAY, repos: a === "acme" ? it.sync : [], refusals: a === "acme" ? it.refusals : [], next: null });
     if (b === "runner-mode") {
       if (!change) return ok(it.runner);
       if (!admin) return denied();
@@ -485,6 +487,10 @@ export function handle(state: World, it: Office, { method, parts, query, body, h
     if (!admin) return denied();
     if (b === "storage") return ok(it.storage);
     if (b === "audit") return page(it.activity);
+    if (b === "members" && d === "access") {
+      if (!it.given) return missing();
+      return ok({ user: c, repositories: Object.entries(it.given).flatMap(([name, grants]) => grants.filter(({ user }) => user === c).map(({ access }) => ({ name, access }))), next: null });
+    }
     if (b === "members") return members();
     if (b === "membership-source") {
       if (body.source === "github" && !settings!.github_installation) return refuse(409, "conflict", "bind an installation of a GitHub organization to the tenant first"), true;
@@ -509,11 +515,7 @@ export function handle(state: World, it: Office, { method, parts, query, body, h
         return ok({ user, name: body.name, role: body.role }, 201);
       }
       if (!it.members[a]!.some(({ user, kind }) => user === c && kind === "service")) return missing();
-      if (d === "repos") {
-        if (method !== "GET") return ok({ user: c, repo: e, access: body.access });
-        if (!it.given) return missing();
-        return ok({ repos: Object.entries(it.given).flatMap(([name, grants]) => grants.filter(({ user }) => user === c).map(({ access }) => ({ name, access }))) });
-      }
+      if (d === "repos") return ok({ user: c, repo: e, access: body.access });
       const grants = (it.grants[c] ??= []);
       if (method === "GET") return ok({ grants });
       const grant: Grant = { id: id("grt", 50 + grants.length), user: c, client_id: "service", kind: "service", scope: body.scope, tenant: "ten_1", repo: body.repo ? `repo_${body.repo}` : null, name: body.name, created_ms: now, expires_ms: now + body.expires_in_ms, last_used_ms: null, revoked: false };

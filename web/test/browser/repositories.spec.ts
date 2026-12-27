@@ -28,6 +28,8 @@ test("what GitHub refused leads to why", async ({ page }) => {
   await page.getByRole("link", { name: "1 result refused in 24 hours" }).click();
   await expect(page).toHaveURL(/storefront-web#refused$/);
   await expect(page.getByText("GitHub refused 1 result in the last 24 hours")).toBeVisible();
+  await expect(page.getByRole("list", { name: "Refused results" })).toContainText("Resource not accessible by integration");
+  await expect(page.getByRole("link", { name: "sentinel / test" })).toHaveAttribute("href", /^\/runs\/run_/);
 });
 
 test.describe("as an administrator", () => {

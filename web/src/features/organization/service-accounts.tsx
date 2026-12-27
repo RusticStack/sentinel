@@ -1,6 +1,6 @@
 "use client";
 import { lazy, Suspense, useState } from "react";
-import type { Member, ServiceRepositories } from "@/api/administration";
+import type { Member, MemberAccess } from "@/api/administration";
 import type { Grant } from "@/api/types";
 import { useChange, why } from "@/components/form/use-change";
 import { type Column, DataTable } from "@/components/table/data-table";
@@ -210,8 +210,8 @@ export function Tokens({ account, grants, repositories, at }: { account: string;
   );
 }
 
-export function ServiceRepositoryTable({ slug, account, repos }: { slug: string; account: string; repos: ServiceRepositories["repos"] }) {
-  const columns: Column<ServiceRepositories["repos"][number]>[] = [
+export function ServiceRepositoryTable({ slug, account, repos }: { slug: string; account: string; repos: MemberAccess["repositories"] }) {
+  const columns: Column<MemberAccess["repositories"][number]>[] = [
     {
       head: "Repository",
       width: "md:w-[50%]",

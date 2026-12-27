@@ -34,14 +34,16 @@ export interface Members {
 
 export type Access = "read" | "run" | "secrets";
 
-/** What was given to each account in one repository, apart from what its role gives. */
-/** What a service account was given, by repository. */
-export interface ServiceRepositories {
-  repos: { name: string; access: Access[] }[];
+/** What one member was given, by repository. */
+export interface MemberAccess {
+  repositories: { name: string; access: Access[] }[];
+  next: string | null;
 }
 
+/** What was given to each account in one repository, apart from what its role gives. */
 export interface RepositoryGrants {
   grants: { user: string; access: Access[] }[];
+  next?: string | null;
 }
 
 export interface Invitation {
