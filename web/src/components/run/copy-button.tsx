@@ -2,7 +2,7 @@
 import { type ReactNode, useEffect, useState } from "react";
 import { CheckIcon } from "@/components/ui/icons";
 import { Button } from "@/components/ui/button";
-import { toast } from "@/ui/toast";
+import { toast } from "@/components/form/messages";
 
 /** Copies a text, or one that is only read when it is asked for. */
 export function CopyButton({ text, children, ...look }: { text: string | (() => Promise<string>); children: ReactNode } & Pick<React.ComponentProps<typeof Button>, "variant" | "size" | "className">) {

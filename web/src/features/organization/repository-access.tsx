@@ -1,10 +1,10 @@
 "use client";
 import { lazy, Suspense, useState } from "react";
-import type { Access, Member, RepositoryGrants } from "@/api/administration";
+import type { Member, RepositoryGrants } from "@/api/administration";
 import { type Column, DataTable } from "@/components/table/data-table";
 import { Button } from "@/components/ui/button";
 import { SquareTerminalIcon, UserIcon } from "@/components/ui/icons";
-import { memberName, roleName } from "./words";
+import { accessWords, memberName, roleName } from "./words";
 
 const load = () => import("./repository-access-dialog");
 const AccessDialog = lazy(load);
@@ -30,8 +30,6 @@ export function GiveAccess(props: GiveAccessProps) {
     </>
   );
 }
-
-const accessWords = (access: Access[]) => [access.includes("run") ? "Read and run" : "Read", access.includes("secrets") ? "set its secrets" : ""].filter(Boolean).join(", ");
 
 /** Those who were given something. Administrators are not among them: they need nothing given. */
 export function AccessTable({ slug, repository, members, grants }: { slug: string; repository: string; members: Member[]; grants: RepositoryGrants["grants"] }) {

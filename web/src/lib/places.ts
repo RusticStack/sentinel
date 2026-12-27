@@ -39,5 +39,5 @@ export const addRepositoriesHref = (slug: string, from?: "git") => address(`/org
 
 export const serviceAccountHref = (slug: string, user: string) => address(`/organizations/${slug}/service-accounts/${user}`);
 
-export type PlatformSection = "" | "applications" | "pools" | "storage" | "registration" | "audit";
+export type PlatformSection = "" | "applications" | "registration" | "pools" | "storage" | "servers" | "audit";
 export const platformHref = (section: PlatformSection = "", query?: Query) => address(`/platform${section && `/${section}`}`, query);

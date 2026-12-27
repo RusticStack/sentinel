@@ -16,8 +16,8 @@ const PAGES = [
   "/history/search?repo=acme/app&q=panicked",
   "/history/flaky?repo=acme/app",
   "/organizations",
-  ...["", "/members", "/invitations", "/repositories", "/add-repositories", "/add-repositories/git", "/repositories/app", "/repositories/infrastructure", "/repositories/storefront-web", "/secrets", "/secrets?repo=app", "/service-accounts", `/service-accounts/${BOT}`, "/storage", "/storage?edit=app", "/runner", "/activity"].map((section) => `/organizations/acme${section}`),
-  ...["", "/applications", "/registration", "/pools", "/storage", "/audit"].map((section) => `/platform${section}`),
+  ...["", "/members", "/invitations", "/repositories", "/add-repositories", "/add-repositories/git", "/repositories/app", "/repositories/infrastructure", "/repositories/storefront-web", "/secrets", "/secrets?repo=app", "/service-accounts", `/service-accounts/${BOT}`, "/storage", "/storage?edit=app", "/runner", "/runner?repo=app", "/activity"].map((section) => `/organizations/acme${section}`),
+  ...["", "/applications", "/registration", "/pools", "/storage", "/servers", "/audit"].map((section) => `/platform${section}`),
 ];
 
 const RULES = ["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa", "best-practice"];
@@ -63,7 +63,11 @@ test("so do their dialogs", async ({ page, fake }) => {
     ["/organizations/acme/secrets", "More about NPM_TOKEN", "Repositories that may use it"],
     ["/organizations/acme/secrets?repo=app", "Add a secret"],
     [`/organizations/acme/service-accounts/${BOT}`, "Issue a token"],
-    ["/platform/registration", "Save policy"],
+    ["/organizations", "Create an organization"],
+    ["/platform", "More about northwind", "Suspend"],
+    ["/platform/pools", "Create a pool"],
+    ["/platform/pools", "Change who may use default"],
+    ["/platform/registration", "Remove example.test"],
   ] as [string, string, string?][]) {
     await page.setViewportSize({ width: 360, height: 740 });
     await page.goto(address);

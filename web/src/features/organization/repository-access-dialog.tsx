@@ -34,7 +34,7 @@ export default function AccessDialog({ slug, repository, members, complete, gran
   const member = members.find((each) => each.user === user);
   const { form, problems } = useForm(async (): Promise<Problems | void> => {
     if (!member || !chosen) return { ...(member ? null : { member: "Choose somebody." }), ...(chosen ? null : { access: "Choose what they may do." }) };
-    const access = [...ACCESS[chosen as keyof typeof ACCESS].access, ...(secrets && member.kind === "person" ? ["secrets"] : [])];
+    const access = [...ACCESS[chosen as keyof typeof ACCESS].access, ...(secrets && chosen !== "none" ? ["secrets"] : [])];
     const tenant = `/api/v1/tenants/${encodeURIComponent(slug)}`;
     const path = member.kind === "service" ? `${tenant}/service-accounts/${member.user}/repos/${encodeURIComponent(repository)}` : `${tenant}/repos/${encodeURIComponent(repository)}/grants/${member.user}`;
     const result = await send("access", path, { method: "PUT", body: { access } }, access.length ? `${memberName(member)} has the new access.` : `${memberName(member)} has no access to ${repository} any more.`);
@@ -71,7 +71,7 @@ export default function AccessDialog({ slug, repository, members, complete, gran
             )}
           </Field>
           <Choices legend="Access from now on" name="access" options={Object.entries(ACCESS).map(([value, { label, hint }]) => ({ value, label, hint }))} chosen={chosen} onChoose={setChosen} error={problems.access} />
-          {member?.kind === "service" ? null : (
+          {chosen === "none" ? null : (
             <label className="flex cursor-pointer items-start gap-2.5">
               <Checkbox name="secrets" checked={secrets} onChange={(event) => setSecrets(event.target.checked)} className="mt-0.5" />
               <span className="min-w-0">

@@ -14,6 +14,7 @@ import type {
   Organization,
   OrganizationAudit,
   PlatformAudit,
+  PlatformSettings,
   PlatformStorage,
   PlatformTenant,
   Pool,
@@ -21,13 +22,16 @@ import type {
   RunnerMode,
   Secret,
   SecretBinding,
+  Settings,
   Storage,
   StorageClasses,
   StorageLimits,
   StoragePolicy,
   WorkerSetup,
 } from "../../src/api/administration.ts";
+import { workflowRoute, workflows } from "./workflows.ts";
 import { createFrom, installationRoute, type Reply, sourceRoute, type Sources, sources } from "./sources.ts";
+import type { Workflows } from "../../src/api/sources.ts";
 import type { Grant } from "../../src/api/types.ts";
 import type { Comparison, Durations, FlakyTests, JobDurations, QueuedJob, RepositoryMatch, RepositorySync, Sample, Sync, Worker, WorkerJob } from "../../src/api/work.ts";
 import { attemptId, FAILED, FAILED_ATTEMPT, LIVE, PASSED, runId, type World } from "./data.ts";
@@ -66,12 +70,16 @@ export interface Office {
   given: Record<string, RepositoryGrants["grants"]> | null;
   storage: Storage;
   runner: RunnerMode;
+  /** Of every repository of GitHub alike. */
+  workflows: Workflows;
   sync: RepositorySync[];
   refusals: NonNullable<Sync["refusals"]>;
   activity: OrganizationAudit["events"];
   tenants: PlatformTenant[];
   applications: Applications["pending"];
   policy: AdmissionPolicy;
+  /** Its Git servers are those of `sources`. */
+  deployment: PlatformSettings;
   platformStorage: PlatformStorage;
   backups: Backups;
   audit: PlatformAudit["events"];
@@ -302,7 +310,8 @@ export function office(now = Date.now()): Office {
         { id: "repo_infra", name: "infrastructure", usage: { artifact_bytes: 0, log_bytes: 0.2 * GIB }, policy: NOTHING_SET, effective: limits() },
       ],
     },
-    runner: { enabled: false, classes: ["sentinel-2x", "sentinel-8x"], missing: [] },
+    runner: { enabled: false, classes: ["sentinel-4vcpu-ubuntu-2404", "sentinel-8vcpu-ubuntu-2404-arm"], missing: [] },
+    workflows: workflows(),
     sync: [
       { id: "repo_app", name: "app", pending: 0, oldest_pending_ms: null, refused: 0, last_refused_ms: null, last_published_ms: now - 26 * 60_000, open_deliveries: 0, oldest_delivery_ms: null },
       { id: "repo_web", name: "storefront-web", pending: 3, oldest_pending_ms: now - 9 * 60_000, refused: 1, last_refused_ms: now - 2 * HOUR, last_published_ms: now - HOUR, open_deliveries: 1, oldest_delivery_ms: now - 4000 },
@@ -330,6 +339,12 @@ export function office(now = Date.now()): Office {
       { user: id("usr", 52), display_name: "Somebody Unknown", email: "ceo@example.test", email_verified: false, applied_ms: now - 3 * HOUR },
     ],
     policy: { registration: "invite_only", tenant_creation: "super_admin_only", installation_binding: "super_admin_only" },
+    deployment: {
+      ...DEFAULTS,
+      auto_join: ["example.test=acme", "partner.example"],
+      runners: { classes: ["sentinel-4vcpu-ubuntu-2404", "sentinel-8vcpu-ubuntu-2404-arm"], group_id: 1 },
+      backup: { interval_secs: 21_600, keep: 14 },
+    },
     platformStorage: {
       filesystem_bytes: 1800 * GIB,
       free_bytes: 1210 * GIB,
@@ -412,7 +427,7 @@ export interface Asked {
 }
 
 /** Changes the controller makes only for somebody who proved again that it is them. */
-const PRIVILEGED = [/\/service-accounts/, /worker-enrollments/, /\/admin\/workers\//, /\/(suspend|reactivate)$/, /\/admin\/(policy|settings)$/, /\/github\/installations\//, /\/source(\/hook-token)?$/, /\/pipeline\/pull-request$/];
+const PRIVILEGED = [/\/service-accounts/, /worker-enrollments/, /\/admin\/workers\//, /\/(suspend|reactivate)$/, /\/admin\/(policy|settings)$/, /\/github\/installations\//, /\/source(\/hook-token)?$/, /\/(pipeline|workflows)\/pull-request$/];
 
 /** Answers a request about this part, or says that it is not for it. */
 export function handle(state: World, it: Office, { method, parts, query, body, headers, send, refuse }: Asked): boolean {
@@ -562,6 +577,7 @@ export function handle(state: World, it: Office, { method, parts, query, body, h
       return ok({ id: `repo_${body.name}`, name: body.name }, 201);
     }
     if (!repos.some(({ name }) => name === c)) return missing();
+    if (d === "workflows") return admin ? answer(workflowRoute({ ...it.workflows, runner_mode: it.runner.enabled }, c, e, body)) : denied();
     const reply = sourceRoute(it.sources, c, method, d, e, body, admin);
     if (reply) return answer(reply);
     if (d === "grants" && method === "GET") return it.given && admin ? ok({ grants: it.given[c] ?? [] } satisfies RepositoryGrants) : missing();
@@ -665,8 +681,16 @@ export function handle(state: World, it: Office, { method, parts, query, body, h
       return ok({ user: b, approved: c === "approve" });
     }
     if (a === "settings") {
-      if (change) it.sources.destinations = body.source_destinations ?? it.sources.destinations;
-      return ok({ settings: { source_destinations: it.sources.destinations } });
+      const shown = (): Settings => ({ settings: { ...it.deployment, source_destinations: it.sources.destinations }, defaults: DEFAULTS, sized: { tenant_quota_bytes: 50 * GIB, personal_quota_bytes: 10 * GIB } });
+      if (!change) return ok(shown());
+      const next = merged(shown().settings, body, DEFAULTS) as PlatformSettings;
+      const { storage } = next;
+      if (storage.soft_percent > storage.hard_percent) return invalid("invalid storage.soft_percent: it must not be above hard_percent");
+      if (next.auto_join.some((entry) => entry.endsWith("=dana"))) return invalid("a personal space takes no members");
+      if (new Set(next.auto_join.map((entry) => entry.split("=")[0])).size < next.auto_join.length) return invalid("domain listed earlier");
+      it.deployment = next;
+      it.sources.destinations = next.source_destinations;
+      return ok(shown());
     }
     if (a === "policy") return change ? ok((it.policy = body)) : ok(it.policy);
     if (a === "storage") return ok(it.platformStorage);
@@ -728,6 +752,22 @@ export function handle(state: World, it: Office, { method, parts, query, body, h
     const shown = events.filter(({ seq }) => seq < before).slice(0, limit);
     return ok({ events: shown, next: shown.length === limit ? shown.at(-1)!.seq : null });
   }
+}
+
+const DEFAULTS: PlatformSettings = {
+  placement_order: "fastest",
+  source_destinations: [],
+  auto_join: [],
+  runners: { classes: [], group_id: 1 },
+  backup: { interval_secs: 3000, keep: 24 },
+  storage: { quota_bytes: 0, tenant_quota_bytes: null, personal_quota_bytes: null, soft_percent: 80, hard_percent: 100, log_retention_secs: 14 * 86_400, artifact_retention_secs: 90 * 86_400, run_artifact_bytes: 16 * GIB },
+};
+
+/** RFC 7396, where null takes a member back to its default. */
+function merged(into: any, patch: any, defaults: any): any {
+  const out = { ...into };
+  for (const [name, value] of Object.entries(patch)) out[name] = value === null ? defaults[name] : typeof value === "object" && !Array.isArray(value) ? merged(into[name], value, defaults[name]) : value;
+  return out;
 }
 
 const ms = (secs: number | null | undefined) => (secs === null || secs === undefined ? null : secs * 1000);
