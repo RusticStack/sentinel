@@ -7,11 +7,13 @@ import { Link } from "@/components/ui/link";
 import { useOverTime } from "@/lib/clock";
 import { clock, utc } from "@/lib/format";
 import { useZone } from "@/lib/zone";
+import { compared, overUsual } from "@/features/runs/compare";
+import { titleOf, tookOf } from "@/features/runs/names";
 import { runHref } from "@/lib/routes";
 import { cn } from "@/lib/utils";
 import { isFailure } from "@/lib/states";
 import { COLUMNS } from "./columns";
-import { comparedOf, isUnderWay, noteOf, overBy, titleOf, tookOf } from "./describe";
+import { isUnderWay, noteOf } from "./describe";
 import { Origin } from "./origin";
 
 export function RunMark({ run, label }: { run: RunSummary; label?: boolean }) {
@@ -33,7 +35,7 @@ function Age({ ms, className }: { ms: number; className?: string }) {
 /** How long it took, or has been going on. Amber once it is well past the usual. */
 export function RunTime({ run, first, className }: { run: RunSummary; /** When the server read the page. */ first?: number; className?: string }) {
   const { state, queued_ms, usual_ms } = run;
-  const late = useOverTime((now) => (overBy(now - queued_ms, usual_ms) ? 1 : 0), state === "active", first);
+  const late = useOverTime((now) => (overUsual(now - queued_ms, usual_ms) ? 1 : 0), state === "active", first);
   const took = tookOf(run);
   if (isUnderWay(run)) {
     return (
@@ -44,7 +46,7 @@ export function RunTime({ run, first, className }: { run: RunSummary; /** When t
     );
   }
   return (
-    <span className={cn(state === "passed" && overBy(took, usual_ms) ? "text-warn" : took === null ? "text-faint" : "", className)} title={comparedOf(took, usual_ms)}>
+    <span className={cn(state === "passed" && overUsual(took, usual_ms) ? "text-warn" : took === null ? "text-faint" : "", className)} title={compared(took, usual_ms) ?? undefined}>
       {clock(took)}
       {took === null ? <span className="sr-only"> not measured</span> : null}
     </span>
@@ -80,7 +82,7 @@ export const RunRow = memo(function RunRow({ run, wait, first, axis, selected, s
         </span>
         <span className="relative flex items-center self-stretch max-lg:hidden">
           <AxisGrid {...axis} className="-inset-y-2! lg:-inset-y-1.5!" />
-          {run.jobs ? <RunShape lanes={lanesOf(run.jobs)} axis={axis.axis} usual={run.usual_ms} since={isUnderWay(run) ? run.queued_ms : null} /> : null}
+          {run.jobs && (isUnderWay(run) || run.jobs.some(([, , , start]) => start !== null)) ? <RunShape lanes={lanesOf(run.jobs)} axis={axis.axis} usual={run.usual_ms} since={isUnderWay(run) ? run.queued_ms : null} /> : null}
         </span>
         <RunTime run={run} first={first} className="text-right" />
         <Age ms={run.created_ms} className="text-right text-xs whitespace-nowrap text-faint max-lg:order-6 max-lg:col-start-3 xl:max-2xl:hidden" />

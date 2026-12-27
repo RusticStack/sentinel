@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { Loaded } from "../../src/api/loaded.ts";
 import type { RunSummary } from "../../src/api/types.ts";
-import { byDay, endOfPath, noteOf, overBy, titleOf } from "../../src/features/feed/describe.ts";
+import { byDay, endOfPath, noteOf } from "../../src/features/feed/describe.ts";
 import { isMatch, parseRunsFilter, searchOf } from "../../src/features/feed/query.ts";
 import { readRuns } from "../../src/features/feed/read.ts";
 
@@ -70,15 +70,6 @@ test("a run says why it did not pass, and nothing it does not know", () => {
   assert.equal(noteOf(row({ state: "canceled", jobs: [["test", "canceled", 0, 1, 2, 3], ["build", "canceled", 0, null, null, 3]] }), undefined), "Stopped in test");
   assert.equal(noteOf(row({ state: "canceled", jobs: [["test", "canceled", 0, null, null, 3]] }), undefined), "Canceled before it began");
   assert.equal(noteOf(row({ state: "pending" }), "image: no worker is large enough"), "image: no worker is large enough");
-  assert.equal(titleOf(row({ subject: null })), "Run of main");
-  assert.equal(titleOf(row({ subject: null, ref: null })), "Run of app");
-});
-
-test("slower than usual starts at a tenth and ten seconds", () => {
-  assert.equal(overBy(69_000, 60_000), null);
-  assert.equal(overBy(609_000, 600_000), null);
-  assert.equal(overBy(71_000, 60_000), 11_000);
-  assert.equal(overBy(71_000, null), null);
 });
 
 test("runs stand under their day on the reader's clock", () => {

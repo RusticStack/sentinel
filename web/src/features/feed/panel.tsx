@@ -6,11 +6,12 @@ import { buttonVariants } from "@/components/ui/button";
 import { Link } from "@/components/ui/link";
 import { cellOf, endOf } from "@/features/runs/failures.ts";
 import { useOverTime } from "@/lib/clock";
-import { clock, count, counter, refName } from "@/lib/format";
+import { branchOf, titleOf, tookOf } from "@/features/runs/names";
+import { clock, count, counter } from "@/lib/format";
 import { runHref } from "@/lib/routes";
 import { isFailure, stateLabel } from "@/lib/states";
 import { cn } from "@/lib/utils";
-import { endOfPath, errorHref, isUnderWay, noteOf, titleOf, tookOf } from "./describe";
+import { endOfPath, errorHref, isUnderWay, noteOf } from "./describe";
 import { RunMark } from "./row";
 
 const MOST_JOBS = 9;
@@ -22,7 +23,7 @@ export function RunPanel({ run, wait, at, first }: { run: RunSummary; wait: stri
   const { state, failure, usual_ms } = run;
   const error = errorHref(run);
   const note = noteOf(run, wait);
-  const branch = run.head_ref ?? (run.ref ? refName(run.ref) : null);
+  const branch = branchOf(run);
   return (
     <aside aria-label="Selected run" className="sticky top-(--sticky-top) flex h-[calc(100svh-4rem)] flex-col overflow-y-auto overscroll-contain max-xl:hidden">
       <header className={cn("border-b px-(--gutter) pt-3.5 pb-4", TINTS[state])}>

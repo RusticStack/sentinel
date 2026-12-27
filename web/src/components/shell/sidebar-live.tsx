@@ -87,10 +87,10 @@ export function Repositories() {
 const WORD: Record<string, string> = { passed: "passed", failed: "failed", timed_out: "timed out", infra_failed: "infrastructure failed", canceled: "canceled", skipped: "skipped" };
 
 const Group = ({ children }: { children: ReactNode }) => (
-  <section aria-label="Repositories">
+  <div>
     <h2 className="flex h-7.5 items-center px-2 text-xs text-faint rail:sr-only">Repositories</h2>
-    <ul className="flex flex-col rail:border-t rail:pt-2">{children}</ul>
-  </section>
+    <ul aria-label="Repositories" className="flex flex-col rail:border-t rail:pt-2">{children}</ul>
+  </div>
 );
 
 export const RepositoriesSoon = () => (
