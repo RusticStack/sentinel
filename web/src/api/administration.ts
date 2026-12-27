@@ -227,7 +227,6 @@ export interface Pool {
   name: string;
   kind: "shared" | "dedicated";
   owner: string | null;
-  active: boolean;
   grants: string[];
   workers: number;
 }

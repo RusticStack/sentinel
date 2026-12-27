@@ -41,7 +41,7 @@ export function fleetOf(work: Work, hosts: Loaded<Hosts> | null, pools: Loaded<P
   if (hosts && !hosts.ok) failed.push({ what: "the platform's record of its workers", fault: hosts.error });
   const machines = merge(lists, hosts?.ok ? hosts.value : null, pools?.ok ? pools.value : null).sort(byNeed);
   const used = new Set(machines.map(({ pool }) => pool));
-  const named = [...lists.flatMap((list) => list.pools), ...(pools?.ok ? pools.value.pools : [])].filter(({ active }) => active).map(({ name }) => name);
+  const named = [...lists.flatMap((list) => list.pools), ...(pools?.ok ? pools.value.pools : [])].map(({ name }) => name);
   return {
     machines,
     failed,

@@ -236,9 +236,9 @@ export function office(now = Date.now()): Office {
       dana: { jobs: [], total: 0, paused: null },
     },
     pools: [
-      { id: "pool_shared", name: "default", kind: "shared", owner: null, active: true, grants: ["acme", "dana"], workers: 2 },
-      { id: "pool_acme", name: "acme-arm", kind: "dedicated", owner: "acme", active: true, grants: [], workers: 1 },
-      { id: "pool_spare", name: "spare", kind: "shared", owner: null, active: true, grants: [], workers: 1 },
+      { id: "pool_shared", name: "default", kind: "shared", owner: null, grants: ["acme", "dana"], workers: 2 },
+      { id: "pool_acme", name: "acme-arm", kind: "dedicated", owner: "acme", grants: [], workers: 1 },
+      { id: "pool_spare", name: "spare", kind: "shared", owner: null, grants: [], workers: 1 },
     ],
     workers,
     hosts: [
@@ -437,7 +437,7 @@ export function handle(state: World, it: Office, { method, parts, query, body, h
       return ok({ jobs, total, truncated: total > jobs.length, placement_paused: paused });
     }
     const pools = it.pools.filter((pool) => pool.owner === slug || pool.grants.includes(slug));
-    return ok({ pools: pools.map(({ id, name, active, kind }) => ({ id, name, active, kind, workers: it.workers.filter(({ pool }) => pool === id).map(({ pool: _, ...worker }) => worker) })) });
+    return ok({ pools: pools.map(({ id, name, kind }) => ({ id, name, kind, workers: it.workers.filter(({ pool }) => pool === id).map(({ pool: _, ...worker }) => worker) })) });
   }
   if (area === "workers" && (b === "drain" || b === "undrain")) {
     if (!state.me.super_admin) return denied();
@@ -677,7 +677,7 @@ export function handle(state: World, it: Office, { method, parts, query, body, h
       if (!b && !change) return ok({ pools: it.pools });
       if (!b) {
         if (it.pools.some(({ name }) => name === body.name)) return refuse(409, "conflict", "pool name already taken"), true;
-        it.pools.push({ id: `pool_${body.name}`, name: body.name, kind: body.kind, owner: body.tenant ?? null, active: true, grants: [], workers: 0 });
+        it.pools.push({ id: `pool_${body.name}`, name: body.name, kind: body.kind, owner: body.tenant ?? null, grants: [], workers: 0 });
         return ok({ id: `pool_${body.name}`, name: body.name }, 201);
       }
       const pool = it.pools.find((each) => each.id === b)!;

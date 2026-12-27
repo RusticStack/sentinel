@@ -83,7 +83,7 @@ export interface Worker {
 }
 
 export interface Workers {
-  pools: { id: string; name: string; active: boolean; kind: "shared" | "dedicated"; workers: Worker[] }[];
+  pools: { id: string; name: string; kind: "shared" | "dedicated"; workers: Worker[] }[];
 }
 
 /** An attempt that held a part of a worker. */
