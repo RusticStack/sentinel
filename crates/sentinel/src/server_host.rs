@@ -355,8 +355,20 @@ fn program(layout: &Layout, release: &str) -> String {
         .to_string()
 }
 
-/// Whether a release can work with the database as it is now; the reason when it cannot.
-fn reads(layout: &Layout, host: &mut dyn Host, release: &str) -> std::result::Result<(), String> {
+/// Why a release cannot work with the database.
+struct Unreadable {
+    why: String,
+    /// A later release migrated it. Only then is the copy from before that migration what this release needs; after any
+    /// other failure it would replace good data with old.
+    migrated: bool,
+}
+
+/// Whether a release can work with the database as it is now.
+fn reads(
+    layout: &Layout,
+    host: &mut dyn Host,
+    release: &str,
+) -> std::result::Result<(), Unreadable> {
     let data = layout.data.display().to_string();
     let program = program(layout, release);
     let ran = host.run(&as_account(
@@ -377,10 +389,17 @@ fn reads(layout: &Layout, host: &mut dyn Host, release: &str) -> std::result::Re
         .flatten()
         .filter_map(|reason| reason.as_str())
         .collect();
-    Err(if blocking.is_empty() {
-        host::tail(&ran.out, 5)
-    } else {
-        blocking.join("; ")
+    Err(Unreadable {
+        migrated: report.as_ref().is_some_and(|report| {
+            let needs = report["newer_needs_schema"].as_u64();
+            report["newer_database"] == true
+                && needs.is_none_or(|needs| report["schema"]["binary"].as_u64() < Some(needs))
+        }),
+        why: if blocking.is_empty() {
+            host::tail(&ran.out, 5)
+        } else {
+            blocking.join("; ")
+        },
     })
 }
 
@@ -430,8 +449,11 @@ impl Service for Controller {
             host,
             &as_account(&program, &["server", "--check", "--config", &config]),
         )?;
-        reads(layout, host, release).map_err(|why| {
-            Failure::refused(format!("{release} cannot work with this database: {why}"))
+        reads(layout, host, release).map_err(|bad| {
+            Failure::refused(format!(
+                "{release} cannot work with this database: {}",
+                bad.why
+            ))
         })
     }
 
@@ -471,10 +493,11 @@ impl Service for Controller {
 
     /// A release that failed after it migrated the database never served, so nothing is lost with the copy.
     fn take_back(&self, layout: &Layout, host: &mut dyn Host, old: &str) -> Result<()> {
-        if reads(layout, host, old).is_ok() {
-            return Ok(());
+        match reads(layout, host, old) {
+            Err(bad) if bad.migrated => unmigrate(layout),
+            // Its start says what is wrong, if anything is.
+            _ => Ok(()),
         }
-        unmigrate(layout)
     }
 }
 
@@ -506,8 +529,13 @@ fn upgrade_to(layout: &Layout, host: &mut dyn Host, source: &Path) -> Result<()>
 fn rollback(layout: &Layout, host: &mut dyn Host, args: &RollbackArgs) -> Result<()> {
     release::installed(layout)?;
     if let Some(previous) = layout.linked("previous")
-        && let Err(why) = reads(layout, host, &previous)
+        && let Err(Unreadable { why, migrated }) = reads(layout, host, &previous)
     {
+        if !migrated {
+            return Err(Failure::refused(format!(
+                "{previous} cannot work with this database: {why}"
+            )));
+        }
         if !args.discard_changes {
             return Err(Failure::refused(format!(
                 "{previous} cannot read this database any more: {why}. With --discard-changes the copy from before the upgrade is put back, and everything that happened since is lost"

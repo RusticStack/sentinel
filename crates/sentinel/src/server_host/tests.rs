@@ -227,7 +227,48 @@ fn migrate(layout: &Layout) {
     write(&layout.data, "metadata.sqlite.v001", "old schema");
 }
 
-const UNREADABLE: &str = "{\"blocking\":[\"needs schema 9\"]}\nerror: 1 blocking finding(s)\n";
+const UNREADABLE: &str =
+    "{\"newer_database\":true,\"blocking\":[\"needs schema 9\"]}\nerror: 1 blocking finding(s)\n";
+
+#[test]
+fn a_check_that_fails_for_another_reason_never_brings_an_old_copy_back() {
+    let (dir, layout, source) = machine();
+    ok(install(&layout, &mut up(), &source, &args(false)));
+    let old = layout.linked("current").unwrap();
+    // The copy is of an upgrade long ago.
+    migrate(&layout);
+    let database = layout.data.join("metadata.sqlite");
+    let old_check: &str = format!(
+        "runuser -u sentinel -- {} admin upgrade check",
+        program(&layout, &old)
+    )
+    .leak();
+    for said in [
+        "the disk did not answer\n",
+        "{\"newer_database\":true,\"newer_needs_schema\":1,\"schema\":{\"binary\":1},\"blocking\":[\"master.key is missing\"]}\n",
+    ] {
+        let two = package(dir.path(), "two");
+        let mut host = up().answer("journalctl", true, "its last words\n");
+        host.answers.insert(0, (old_check, false, said.into()));
+        host.answers
+            .insert(0, ("systemctl show", true, "ActiveState=failed\n".into()));
+        upgrade_to(&layout, &mut host, &two).unwrap_err();
+        assert_eq!(layout.linked("current"), Some(old.clone()));
+        assert_eq!(fs::read_to_string(&database).unwrap(), "new schema");
+        fs::remove_dir_all(two).unwrap();
+    }
+
+    ok(upgrade_to(&layout, &mut up(), &package(dir.path(), "two")));
+    let mut host = up();
+    host.answers
+        .insert(0, (old_check, false, "the disk did not answer\n".into()));
+    let discard = RollbackArgs {
+        discard_changes: true,
+    };
+    let refused = rollback(&layout, &mut host, &discard).unwrap_err();
+    assert_eq!(refused.code, 2, "{}", refused.message);
+    assert_eq!(fs::read_to_string(&database).unwrap(), "new schema");
+}
 
 #[test]
 fn an_upgrade_that_migrates_and_then_fails_is_taken_back_with_the_database() {
