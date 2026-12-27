@@ -586,7 +586,7 @@ fn refresh_narrows_scopes_and_never_widens_them() {
     let who = authenticate(&store, &narrowed.access, at(1_001)).unwrap();
     assert_eq!(who.scopes, Scopes::RUNS_READ);
     assert_eq!(who.principal.permissions, P::READ);
-    for widening in [Scopes::CACHE_WRITE, Scopes::NONE, Scopes::ALL] {
+    for widening in [Scopes::ARTIFACTS_WRITE, Scopes::NONE, Scopes::ALL] {
         assert!(matches!(
             refresh(&store, &narrowed.refresh, Some(widening), at(2_000)),
             Err(RefreshError::InvalidScope)
