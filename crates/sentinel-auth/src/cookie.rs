@@ -66,6 +66,7 @@ pub fn csrf_accepted(expected: &Digest, presented_header: Option<&str>) -> bool 
     digest_eq(&secret.digest(), expected)
 }
 
+/// One per process and never stored: pages open during a restart have to be loaded again.
 #[must_use]
 pub fn form_key() -> [u8; 32] {
     let mut key = [0u8; 32];

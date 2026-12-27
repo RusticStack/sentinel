@@ -1006,6 +1006,8 @@ fn rotate(
             None
         }
         Some(at) if !superseded && now.0.saturating_sub(at) <= ROTATION_GRACE_MS => {
+            // The answer that carried the successor may have been lost, so an unused successor is replaced once. Any other
+            // second use means that two parties hold the token, and ends the grant.
             // Recovery happens once: a superseded sibling means it already happened.
             let children: Vec<(i64, Option<i64>, bool)> = tx
                 .prepare_cached(RECOVERY_CHILDREN)?

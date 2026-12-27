@@ -224,6 +224,7 @@ enum Exchanged {
     Replay,
 }
 
+/// A code presented twice has been seen by somebody else, so the grant it became is revoked.
 pub fn exchange(
     store: &Store,
     client_id: &str,
