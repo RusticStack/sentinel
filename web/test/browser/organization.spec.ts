@@ -268,9 +268,10 @@ test.describe("as an administrator", () => {
     await page.getByRole("button", { name: "Set access" }).click();
     const dialog = page.getByRole("dialog");
     for (const option of await dialog.getByRole("radio").all()) await expect(option).not.toBeChecked();
-    await dialog.getByLabel("Member").selectOption({ label: "Rui Tavares" });
     await dialog.getByRole("button", { name: "Replace access" }).click();
     await expect(dialog.getByText("Choose what they may do.")).toBeVisible();
+    await dialog.getByLabel("Member").selectOption({ label: "Rui Tavares" });
+    await expect(dialog.getByRole("radio", { name: /^None/ })).toBeChecked();
     expect(await fake("changes")).toEqual([]);
     await dialog.getByRole("radio", { name: /^Read and run/ }).check();
     await dialog.getByRole("checkbox", { name: /set the repository's secrets/ }).check();
@@ -414,20 +415,24 @@ test.describe("as an administrator", () => {
     expect(page.url()).toContain(BOT);
   });
 
-  test("a service account shows its repositories where the controller tells them", async ({ page, fake }) => {
+  test("a service account shows its repositories, and what it may do there is replaced", async ({ page, fake }) => {
     await page.goto(org(`/service-accounts/${BOT}`));
-    await expect(page.getByText("Sentinel cannot show yet which those are")).toBeVisible();
-    await fake("office", { set: { given: { app: [{ user: BOT, access: ["read", "run"] }] } } });
-    await page.reload();
     await expect(page.getByRole("table", { name: "Repositories of release-bot" }).getByRole("row", { name: /app/ })).toContainText("Read and run");
     await page.getByRole("button", { name: "Give it a repository" }).click();
     const dialog = page.getByRole("dialog");
     await dialog.getByLabel("Repository", { exact: true }).selectOption("app");
     await expect(dialog.getByRole("radio", { name: /^Read and run/ })).toBeChecked();
-    await dialog.getByRole("radio", { name: /^None/ }).check();
+    await dialog.getByRole("checkbox", { name: /set the repository's secrets/ }).check();
     await dialog.getByRole("button", { name: "Replace access" }).click();
-    await expect(dialog).toHaveCount(0);
-    expect((await fake("changes"))[0].body).toEqual({ access: [] });
+    await expect(page.getByRole("table", { name: "Repositories of release-bot" }).getByRole("row", { name: /app/ })).toContainText("Read and run, set its secrets");
+    expect((await fake("changes"))[0].body).toEqual({ access: ["read", "run", "secrets"] });
+    await page.getByRole("button", { name: "Give it a repository" }).click();
+    await dialog.getByLabel("Repository", { exact: true }).selectOption("app");
+    await dialog.getByRole("radio", { name: /^None/ }).check();
+    await expect(dialog.getByRole("checkbox")).toHaveCount(0);
+    await dialog.getByRole("button", { name: "Replace access" }).click();
+    await expect(page.getByText("None yet, so its tokens reach nothing.")).toBeVisible();
+    expect((await fake("changes")).at(-1).body).toEqual({ access: [] });
   });
 
   test("a repository's limits: a typed 0 is refused, an empty field inherits, a shorter time says what it deletes", async ({ page, fake }) => {
@@ -455,7 +460,7 @@ test.describe("as an administrator", () => {
     storage.notice = { threshold_percent: 80, used_bytes: 81 * 2 ** 30, limit_bytes: 100 * 2 ** 30, delivery: "in_app", notified_ms: Date.now() - 60_000 };
     await fake("office", { set: { storage } });
     await page.goto(org());
-    await expect(main(page).getByText("Storage is running out.")).toBeVisible();
+    await expect(main(page).getByText("Storage is running out", { exact: true })).toBeVisible();
     await expect(main(page).getByText("81 GiB of 100 GiB were used")).toBeVisible();
   });
 
@@ -486,8 +491,7 @@ test.describe("as an administrator", () => {
     await expect(page.getByRole("region", { name: "Change of .github/workflows/ci.yml" })).toContainText("+    runs-on: sentinel-4vcpu-ubuntu-2404");
     await page.getByRole("button", { name: "Open a pull request" }).click();
     await expect(page.getByRole("alert").filter({ hasText: "Turn the runners on first" })).toBeVisible();
-    const { workflows } = await import("../fake/workflows.ts");
-    await fake("office", { set: { workflows: workflows({ runner_mode: true }) } });
+    await fake("office", { set: { runner: { enabled: true, classes: ["sentinel-4vcpu-ubuntu-2404"], missing: [] } } });
     await page.getByRole("button", { name: "Open a pull request" }).click();
     await expect(page.getByRole("link", { name: "Pull request #31" })).toHaveAttribute("href", "https://github.com/acme/app/pull/31");
     expect((await fake("changes")).at(-1).body.jobs).toEqual([{ workflow: ".github/workflows/ci.yml", job: "test" }]);

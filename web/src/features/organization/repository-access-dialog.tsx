@@ -23,10 +23,10 @@ const ACCESS = {
 const levelOf = (access: Access[] | undefined) => (access?.includes("run") ? "run" : access?.includes("read") ? "read" : "none");
 
 /**
- * Opens on what somebody may do here now. Where the controller does not tell (`grants` is null), nothing is chosen
- * beforehand: a form that opened on "read" would quietly take the rest away from somebody who has more.
+ * Opens on what somebody was given here, and on nothing before somebody is chosen: a form that opened on "read" would
+ * quietly take the rest away from somebody who has more.
  */
-export default function AccessDialog({ slug, repository, members, complete, grants, onClose }: { slug: string; repository: string; members: Member[]; complete: boolean; grants: RepositoryGrants["grants"] | null; onClose: () => void }) {
+export default function AccessDialog({ slug, repository, members, complete, grants, onClose }: { slug: string; repository: string; members: Member[]; complete: boolean; grants: RepositoryGrants["grants"]; onClose: () => void }) {
   const { busy, send } = useAccessChange();
   const [chosen, setChosen] = useState("");
   const [user, setUser] = useState("");
@@ -46,14 +46,13 @@ export default function AccessDialog({ slug, repository, members, complete, gran
       <DialogContent>
         <DialogHeader>
           <DialogTitle>Set access to {repository}</DialogTitle>
-          <DialogDescription>{grants ? "This replaces what they may do here now." : "This replaces what they may do here now. Sentinel cannot show yet what that is."}</DialogDescription>
+          <DialogDescription>This replaces what they may do here now.</DialogDescription>
         </DialogHeader>
         <form {...form} className="flex flex-col gap-4">
           <Field label="Member" hint={complete ? undefined : "Only the first 1,000 members are listed."} error={problems.member}>
             {(wiring) => (
               <NativeSelect {...wiring} name="member" value={user} onChange={(event) => {
                   setUser(event.target.value);
-                  if (!grants) return;
                   const now = grants.find((each) => each.user === event.target.value)?.access;
                   setChosen(levelOf(now));
                   setSecrets(now?.includes("secrets") ?? false);

@@ -2,6 +2,8 @@
 
 #[path = "support/web_fixture.rs"]
 mod fixture;
+#[path = "support/web_answers.rs"]
+mod web_answers;
 
 use std::{
     collections::HashMap,

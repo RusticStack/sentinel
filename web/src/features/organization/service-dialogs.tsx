@@ -32,7 +32,7 @@ interface About {
 export type ServiceQuestion =
   | { of: "create"; slug: string }
   | ({ of: "token" } & About)
-  | ({ of: "access"; /** Null where the controller does not tell. */ given: MemberAccess["repositories"] | null } & About);
+  | ({ of: "access"; given: MemberAccess["repositories"] } & About);
 
 type Closing = { onClose: () => void };
 
@@ -176,7 +176,7 @@ const LEVELS = [
   { value: "run", label: "Read and run", hint: "Can also start, cancel and repeat runs.", access: ["read", "run"] },
 ];
 
-function GiveRepository({ slug, user, account, role, repositories, given, onClose }: About & Closing & { given: MemberAccess["repositories"] | null }) {
+function GiveRepository({ slug, user, account, role, repositories, given, onClose }: About & Closing & { given: MemberAccess["repositories"] }) {
   const { busy, send } = useAccessChange();
   const [level, setLevel] = useState("");
   const [secrets, setSecrets] = useState(false);
@@ -192,7 +192,7 @@ function GiveRepository({ slug, user, account, role, repositories, given, onClos
     <form {...form} className="flex flex-col gap-4">
       <DialogHeader>
         <DialogTitle>Give {account} a repository</DialogTitle>
-        <DialogDescription>This replaces what it may do there now.{given ? "" : " Sentinel cannot show yet what that is."}</DialogDescription>
+        <DialogDescription>This replaces what it may do there now.</DialogDescription>
       </DialogHeader>
       <Field label="Repository" error={problems.repo}>
         {(wiring) => (
@@ -202,7 +202,6 @@ function GiveRepository({ slug, user, account, role, repositories, given, onClos
             defaultValue=""
             className="w-full"
             onChange={(event) => {
-              if (!given) return;
               const now = given.find(({ name }) => name === event.target.value)?.access;
               setLevel(now?.includes("run") ? "run" : now?.length ? "read" : "none");
               setSecrets(now?.includes("secrets") ?? false);

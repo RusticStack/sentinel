@@ -65,6 +65,22 @@ const ACCESS: [(&str, Permissions); 3] = [
     ("secrets", Permissions::WRITE_SECRETS),
 ];
 
+/// The names of a request's `access` as permissions.
+pub(crate) fn access_of(names: &[String]) -> Result<Permissions, ApiError> {
+    names.iter().try_fold(Permissions::NONE, |sum, name| {
+        ACCESS
+            .into_iter()
+            .find(|(known, _)| known == name)
+            .map(|(_, bit)| sum.union(bit))
+            .ok_or_else(|| {
+                err(
+                    ErrorCode::InvalidRequest,
+                    "access entries are read, run or secrets",
+                )
+            })
+    })
+}
+
 fn role_name(role: Role) -> &'static str {
     match role {
         Role::Reader => "reader",
@@ -1091,7 +1107,7 @@ fn members(state: &State, request: &Request, slug: &str, query: &str) -> Route {
     }))
 }
 
-fn access_names(permissions: Permissions) -> Vec<&'static str> {
+pub(crate) fn access_names(permissions: Permissions) -> Vec<&'static str> {
     ACCESS
         .into_iter()
         .filter(|(_, bit)| permissions.contains(*bit))
@@ -1308,16 +1324,7 @@ struct GrantBody {
 fn repo_grant(state: &State, request: &mut Request, slug: &str, name: &str, user: &str) -> Route {
     let who = tenant_admin(state, request, true)?;
     let body: GrantBody = parse(&body(request)?)?;
-    let mut permissions = Permissions::NONE;
-    for access in &body.access {
-        let Some((_, bit)) = ACCESS.into_iter().find(|(name, _)| name == access) else {
-            return Err(err(
-                ErrorCode::InvalidRequest,
-                "access entries are read, run or secrets",
-            ));
-        };
-        permissions = permissions.union(bit);
-    }
+    let permissions = access_of(&body.access)?;
     let (principal, authority, reason) = (who.principal, who.authority(), body.reason.clone());
     let (slug, name, user) = (slug.to_owned(), name.to_owned(), user.to_owned());
     let user = state

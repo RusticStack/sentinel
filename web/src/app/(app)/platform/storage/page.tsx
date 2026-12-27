@@ -54,7 +54,7 @@ async function Everything() {
         </Suspense>
         <Section title="Limits for everybody" className="border-t">
           <Load of={settings} what="the limits">
-            {(of) => <AmountsForm key={JSON.stringify(of.settings.storage)} label="Limits for everybody" action="Save limits" rows={STORAGE_ROWS} of={of} />}
+            {(of) => <AmountsForm label="Limits for everybody" action="Save limits" rows={STORAGE_ROWS} of={of} />}
           </Load>
         </Section>
       </WithRail>
@@ -181,7 +181,7 @@ async function BackupList() {
       <Load of={settings} what="how often backups are made">
         {(of) => (
           <div className="-mt-px">
-            <AmountsForm key={JSON.stringify(of.settings.backup)} label="Backups" action="Save schedule" rows={BACKUP_ROWS} of={of} />
+            <AmountsForm label="Backups" action="Save schedule" rows={BACKUP_ROWS} of={of} />
           </div>
         )}
       </Load>

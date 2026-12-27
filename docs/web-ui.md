@@ -31,8 +31,8 @@ No upload, stream or change passes through Next.js, so its limits on bodies and 
 | `/workers`, `/workers/{worker}` | Every worker the reader's organizations may use: state, load, version; for a platform administrator all of them, with isolation, limits, draining and removal |
 | `/workers/add` | One command that adds a machine, and its progress until the worker is connected |
 | `/organizations`, `/organizations/{name}` | The reader's organizations; for one: overview, repositories with their source and access, GitHub sync, members, invitations, service accounts, secrets, storage and its limits, runners for GitHub Actions, activity |
-| `/platform` | For platform administrators: organizations, applications, registration, worker pools, storage and backups, audit |
-| `/account` | The account's address, password, authenticator app and recovery codes, GitHub link, and the apps signed in as it |
+| `/platform` | For platform administrators: organizations, applications, registration and the domains that join by themselves, worker pools and placement, storage limits and backups, Git servers and runner labels, audit |
+| `/account` | The account's address, password, authenticator app and recovery codes, GitHub link, the browsers it is signed in with, and the apps that act as it |
 | `/setup/github` | The deployment's [GitHub App](github-app.md): creating it, and installing it for the organizations the reader administers. GitHub returns to `/setup/github/created` and `/setup/github/installed` |
 | `/login`, `/register`, `/forgot-password` | Password and GitHub sign-in; sign-up as the [registration policy](accounts.md#who-may-come-in) allows; who can set a new password |
 | `/verify-email`, `/invitations/accept` | The pages the mailed links open |
@@ -40,13 +40,13 @@ No upload, stream or change passes through Next.js, so its limits on bodies and 
 
 Somebody in several organizations chooses at the top of the sidebar whether Overview, Runs, Queue, Workers and History are about one of them or about all. The browser remembers it. Without a choice it is one organization, their personal one first, and the names of the others stand only in the open menu.
 
-A read that failed is shown as a failure with a way to try again, never as an empty list (`Loaded<T>` in `src/api/loaded.ts`; `Load` in `src/ui/load.tsx` cannot render a value without its failure).
+A read that failed is shown as a failure with a way to try again, never as an empty list (`Loaded<T>` in `src/api/loaded.ts`; `Load` in `src/components/page/load.tsx` cannot render a value without its failure).
 
 ### Accounts and links
 
 - **One-time links** carry their secret behind the `#`. The page takes it out of the address bar and spends it only when the person presses the button. Confirming an address takes the account's password, or a session of that account in this browser.
 - **An invitation** waits in the tab's session storage, for at most ten minutes, while the person signs in by password or on GitHub.
-- **Step-up** is one dialog for every page: a change goes through `withStepUp` (`src/ui/step-up.tsx`), which asks for the [proof](accounts.md#confirm-it-is-you) only when the controller refuses for want of one, and then makes the change once more.
+- **Step-up** is one dialog for every page: a change goes through `withStepUp` (`src/components/form/step-up.tsx`), which asks for the [proof](accounts.md#confirm-it-is-you) only when the controller refuses for want of one, and then makes the change once more.
 - **Secrets shown once** stay in a dialog that closes only when the person says they are saved.
 - **Refusals** are told apart by `details.reason` ([API](api.md#errors)), never by the message.
 - **GitHub sign-in** that fails ends on a page of the controller. Its link leads to `/login`, which says what to do and keeps the page that was wanted.
@@ -70,7 +70,7 @@ The browser holds one contiguous window of the log, at most 100,000 lines or 16 
 
 ### Changes
 
-A page is rendered on the server; a form or a button on it sends its change straight to the controller (`useChange` in `src/ui/use-change.ts`) and has the page read again. A refusal stands at the field it is about, or in the form or dialog it came from, and what was typed stays. What cannot be undone is asked first, with what it ends.
+A page is rendered on the server; a form or a button on it sends its change straight to the controller (`useChange` in `src/components/form/use-change.ts`) and has the page read again. A refusal stands at the field it is about, or in the form or dialog it came from, and what was typed stays. What cannot be undone is asked first, with what it ends.
 
 - **Reason.** A platform administrator who changes people or access of an organization they do not administer gives a reason, once per visit to it (`src/features/organization/reason.tsx`).
 - **Secrets.** A secret's value is sent and never read. A command, an invitation link or a token that the controller tells once is only in the page that asked for it: not in the address, a cookie or the browser's storage.
@@ -128,7 +128,7 @@ One route is written in Go, Next.js's experimental `goRoutes`: `src/app/aggregat
 | `class-variance-authority` | The variants of a part |
 | Inter and Geist Mono (OFL, 32 and 23 KB; extended Latin apart) | Text, and what a machine wrote. `web/scripts/fonts.py` cuts Inter so that it keeps the forms that tell l, 1 and I apart |
 
-The parts in `web/src/components/ui` come from shadcn/ui and are ours since: a button, a field or a table is a native element that needs no script. The icons are Lucide's, copied into `icons.tsx`. There is no state library, fetch wrapper or library that merges class names.
+The parts in `web/src/components/ui` come from shadcn/ui and are ours since: a button, a field or a table is a native element that needs no script. The icons are Lucide's (ISC), copied into `icons.tsx`; GitHub's mark comes from its Octicons (MIT). There is no state library, fetch wrapper or library that merges class names.
 
 ## Verification
 
@@ -137,7 +137,7 @@ The parts in `web/src/components/ui` come from shadcn/ui and are ours since: a b
 | `pnpm -C web typecheck`, `test:unit` | Types; formats, timeline, log window, event streams, colour contrast, path split |
 | `go -C web test ./internal/...` | The aggregate against a fake controller |
 | `pnpm -C web build && pnpm -C web test:browser` | Flows in Chromium against the fake controller in `web/test/fake` |
-| `pnpm -C web budget` | Client script of every page; the limit for each is 178,823 bytes gzip |
+| `pnpm -C web budget` | Client script of every page, compressed, against the limits in `web/scripts/budget.mjs` |
 | `cargo test -p sentinel-api --test web_browser -- --ignored` | The built interface against a real controller, and every response it reads against the types in `src/api` |
 | `node web/test/deployment.ts BINARY` | A whole deployment with real jobs, from its setup on; [before a release](development.md#tests-that-need-more-than-a-toolchain) |
 
@@ -146,7 +146,6 @@ The parts in `web/src/components/ui` come from shadcn/ui and are ours since: a b
 ## Known limits
 
 - The queue names runs, not jobs: the controller's queue does not carry job names.
-- The access a member has to a repository can be replaced but not shown: the controller has no read for it.
 - A worker that none of a platform administrator's own organizations may use shows no jobs, labels or drain state, for the same reason.
-- The account page lists apps but not the sessions in other browsers, and does not change the display name: the controller has no route for either.
+- The account page can list the browsers somebody is signed in with only once the controller answers `GET /me/sessions`; until then it says that it cannot. The display name cannot be changed.
 - The sign-up page learns that sign-up is closed only when the form is sent.

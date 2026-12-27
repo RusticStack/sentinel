@@ -429,6 +429,55 @@ fn an_agent_grant_is_issued_refreshed_used_listed_and_revoked() {
     assert_eq!(listed.body["grants"][0]["revoked"], true);
 }
 
+/// What a machine that renews credentials needs: it sees and replaces the secrets of the repositories it was given them
+/// in, and nothing of the organization's.
+#[test]
+fn a_service_account_keeps_the_secrets_of_a_repository_it_was_given_them_in() {
+    let d = deployment();
+    let account = create_account(&d);
+    let issued = as_session(
+        &d,
+        "POST",
+        &format!("{ACCOUNTS}/{account}/grants"),
+        &json!({"name": "rotate", "scope": "secrets:metadata secrets:write"}),
+    );
+    assert_eq!(issued.status, 201, "{}", issued.body);
+    let tokens = refresh(&d, issued.body["refresh_token"].as_str().unwrap());
+    let access = format!("Bearer {}", tokens.body["access_token"].as_str().unwrap());
+    let allow = |access: &Value| {
+        let path = format!("{ACCOUNTS}/{account}/repos/app");
+        let allowed = as_session(&d, "PUT", &path, &json!({ "access": access }));
+        assert_eq!(allowed.status, 200, "{}", allowed.body);
+        assert_eq!(&allowed.body["access"], access);
+    };
+    let put = |path: &str, key: &str, version: &str| {
+        send(
+            &d,
+            "PUT",
+            &format!("/api/v1/tenants/acme/secrets/{path}"),
+            Body::Form("a-new-value"),
+            &[
+                ("authorization", &access),
+                ("if-match", version),
+                ("idempotency-key", key),
+            ],
+        )
+        .status
+    };
+    let list = || get(&d, "/api/v1/tenants/acme/secrets?repo=app", &access);
+
+    allow(&json!(["read", "run"]));
+    assert_eq!(list().status, 200, "who reads a repository sees the names");
+    assert_eq!(put("TOKEN?repo=app", "one", "0"), 404);
+    allow(&json!(["read", "secrets"]));
+    assert_eq!(put("TOKEN?repo=app", "two", "0"), 200);
+    assert_eq!(put("TOKEN?repo=app", "three", "1"), 200);
+    let listed = list().body;
+    assert_eq!(listed["secrets"][0]["version"], 2, "{listed}");
+    assert_eq!(listed["secrets"][0]["updated_by"], "deployer");
+    assert_eq!(put("TOKEN", "four", "0"), 404, "the organization's own");
+}
+
 #[test]
 fn only_tenant_administrators_with_the_scope_manage_service_accounts() {
     let d = deployment();

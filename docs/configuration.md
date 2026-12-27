@@ -60,7 +60,7 @@ A worker offers all its cores, its memory less an eighth (512 MiB to 2 GiB), and
 
 ## Settings
 
-On the Settings page, with `GET` and `PATCH /api/v1/admin/settings` ([API](api.md#routes)), or on the controller's machine:
+In the web interface under Platform, with `GET` and `PATCH /api/v1/admin/settings` ([API](api.md#routes)), or on the controller's machine:
 
 ```sh
 sudo sentinel admin settings show

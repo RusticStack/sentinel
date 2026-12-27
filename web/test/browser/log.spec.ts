@@ -241,7 +241,7 @@ test("lines are selected by hand or by keyboard, and the address follows", async
   await page.reload();
   await expect(selected(page)).toContainText("21 to 24, 4 lines");
   await selected(page).getByRole("button", { name: "Copy text" }).click();
-  await expect(selected(page).getByText("Copied")).toBeVisible();
+  await expect(selected(page).getByRole("button", { name: "Copied" })).toBeVisible();
   const copied = await page.evaluate(() => navigator.clipboard.readText());
   expect(copied.split("\n")).toHaveLength(4);
   expect(copied).not.toMatch(/^2[1-4]/m);

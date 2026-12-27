@@ -135,6 +135,7 @@ test("only what was changed of the limits is sent, after saying what goes", asyn
   await form.getByRole("button", { name: "Save limits" }).click();
   await expect(page.getByText("Saved. It holds from now on.")).toBeVisible();
   expect((await fake("changes")).at(-1).body).toEqual({ storage: { personal_quota_bytes: 0, log_retention_secs: 259_200 } });
+  await expect(form.getByRole("button", { name: "Save limits" })).toBeDisabled();
   await form.getByLabel("Keep logs for").fill("");
   await form.getByRole("button", { name: "Save limits" }).click();
   await expect(form.getByRole("button", { name: "Save limits" })).toBeDisabled();
@@ -144,6 +145,7 @@ test("only what was changed of the limits is sent, after saying what goes", asyn
 test("Git servers and runner labels are added and removed one by one", async ({ page, fake }) => {
   await page.goto("/platform/servers");
   const servers = page.getByRole("list", { name: "Git servers" });
+  await expect(servers).toBeVisible();
   const before = await servers.getByRole("listitem").count();
   const field = page.getByLabel("Add a server");
   const add = page.getByRole("form", { name: "Add a Git server" }).getByRole("button", { name: "Add" });

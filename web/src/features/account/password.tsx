@@ -30,39 +30,39 @@ export function ChangePassword({ account, asksForCode }: { account: string; asks
   return (
     <div ref={place}>
       {open ? (
-<form {...form} aria-label="Change password" className={FORM}>
-      <ForAccount name={account} />
-      <CurrentPassword label="Current password" name="current" error={problems.current} />
-      <NewPassword label="New password" name="fresh" error={problems.fresh} context={[account]} />
-      <FormProblem>{problems.form}</FormProblem>
-      <p className="text-xs text-muted-foreground">
-        This signs you out everywhere: every browser, this one too, and every app below.
-        {asksForCode ? " You confirm it with your authenticator app." : ""}
-      </p>
-      <div className="flex flex-wrap gap-2">
-        <BusyButton type="submit" variant="primary" busy={busy}>
-          {busy ? "Changing…" : "Change password"}
-        </BusyButton>
-        <Button
-          onClick={() => {
-            setProblems({});
-            turn(false);
-          }}
+        <form {...form} aria-label="Change password" className={FORM}>
+          <ForAccount name={account} />
+          <CurrentPassword label="Current password" name="current" error={problems.current} />
+          <NewPassword label="New password" name="fresh" error={problems.fresh} context={[account]} />
+          <FormProblem>{problems.form}</FormProblem>
+          <p className="text-xs text-muted-foreground">
+            This signs you out everywhere: every browser, this one too, and every app below.
+            {asksForCode ? " You confirm it with your authenticator app." : ""}
+          </p>
+          <div className="flex flex-wrap gap-2">
+            <BusyButton type="submit" variant="primary" busy={busy}>
+              {busy ? "Changing…" : "Change password"}
+            </BusyButton>
+            <Button
+              onClick={() => {
+                setProblems({});
+                turn(false);
+              }}
+            >
+              Cancel
+            </Button>
+          </div>
+        </form>
+      ) : (
+        <Standing
+          action={
+            <Button size="sm" onClick={() => turn(true)}>
+              Change password
+            </Button>
+          }
         >
-          Cancel
-        </Button>
-      </div>
-    </form>
-) : (
-      <Standing
-        action={
-          <Button size="sm" onClick={() => turn(true)}>
-            Change password
-          </Button>
-        }
-      >
-        <span className="text-muted-foreground">Changing it signs you out everywhere: every browser, this one too, and every app below.</span>
-      </Standing>
+          <span className="text-muted-foreground">Changing it signs you out everywhere: every browser, this one too, and every app below.</span>
+        </Standing>
       )}
     </div>
   );

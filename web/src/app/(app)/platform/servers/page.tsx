@@ -30,7 +30,7 @@ async function Lists() {
           <Section title="Runners for GitHub Actions">
             <p className="max-w-[72ch] px-(--gutter) pb-3 text-muted-foreground">The labels a workflow can name to run on a worker here. Each organization decides for itself whether it uses them.</p>
             <RunnerClasses entries={of.settings.runners.classes} />
-            <AmountsForm key={of.settings.runners.group_id} label="Runner group" action="Save group" rows={GROUP_ROWS} of={of} />
+            <AmountsForm label="Runner group" action="Save group" rows={GROUP_ROWS} of={of} />
           </Section>
         </>
       )}
