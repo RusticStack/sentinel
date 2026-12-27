@@ -1905,3 +1905,34 @@ fn every_route_has_an_access_rule_and_keeps_it() {
     }
     assert!(wrong.is_empty(), "{:#?}", wrong);
 }
+
+#[test]
+fn an_organizations_transfers_leave_a_slot_for_the_others() {
+    use std::io::Write as _;
+    let d = deployment();
+    let addr = d.base.strip_prefix("http://").unwrap();
+    let held: Vec<_> = (0..sentinel_api::TRANSFERS)
+        .map(|_| {
+            let mut socket = std::net::TcpStream::connect(addr).unwrap();
+            write!(
+                socket,
+                "PUT /api/v1/uploads/{}?offset=0 HTTP/1.1\r\nhost: sentinel\r\nauthorization: {}\r\n\
+                 content-length: 4096\r\n\r\nx",
+                d.owner.target.upload, d.owner.bearer
+            )
+            .unwrap();
+            socket
+        })
+        .collect();
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    let download = |camp: &Camp| {
+        let path = format!(
+            "/api/v1/runs/{}/artifacts/{}/archive",
+            camp.target.run, camp.target.artifact
+        );
+        send(&d.base, "GET", &path, &Body::None, Some(&camp.bearer), &[]).0
+    };
+    assert_eq!(download(&d.owner), 429, "its own share is used up");
+    assert_eq!(download(&d.colleague), 200);
+    drop(held);
+}
