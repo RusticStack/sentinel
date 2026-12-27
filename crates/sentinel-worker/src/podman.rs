@@ -267,6 +267,15 @@ pub fn probe() -> Result<Runtime> {
 /// upper layer this account can read: tried once in the user namespace Podman gives containers. A store that mounts
 /// with a program of its own would do the same for these mounts, and such a program may mark removals its own way.
 pub fn mounts_overlays(dir: &Path) -> bool {
+    // These separate the options of a mount, and the layers of one.
+    if dir
+        .as_os_str()
+        .as_encoded_bytes()
+        .iter()
+        .any(|b| b",:\\".contains(b))
+    {
+        return false;
+    }
     let mut info = podman();
     info.args(["info", "--format", "{{json .Store.GraphOptions}}"]);
     let native =
@@ -287,7 +296,7 @@ fn try_overlay(probe: &Path) -> Result<bool> {
     cmd.args([
         "sh",
         "-c",
-        "cd \"$1\" && mount -t overlay overlay -o userxattr,lowerdir=lower,upperdir=upper,workdir=work shown && rm shown/removed && : > shown/made",
+        "cd \"$1\" && mount -t overlay overlay -o userxattr,volatile,lowerdir=lower,upperdir=upper,workdir=work shown && rm shown/removed && : > shown/made",
         "overlay-probe",
     ])
     .arg(probe);
@@ -550,8 +559,7 @@ impl Mount {
     fn volume(&self) -> String {
         let (host, container) = (self.host.display(), &self.container);
         if let Some(overlay) = &self.overlay {
-            let (lower, work) = (overlay.lower.display(), overlay.work.display());
-            return format!("{lower}:{container}:O,upperdir={host},workdir={work}");
+            return format!("{}:{container}:rw", shown(overlay).display());
         }
         let options = match (self.read_only, self.container == TMP_MOUNT) {
             (true, _) => "ro",
@@ -560,6 +568,51 @@ impl Mount {
         };
         format!("{host}:{container}:{options}")
     }
+}
+
+/// Where an overlay is mounted while its container starts.
+fn shown(overlay: &sentinel_cache::attach::Overlay) -> std::path::PathBuf {
+    overlay.work.with_extension("shown")
+}
+
+/// Takes pairs of mount options and a directory up to a `--`, and runs the command after it with those overlays
+/// mounted. It calls itself for the rest after each mount, so every one that was made is taken away again.
+const WITH_OVERLAYS: &str = r#"if [ "$1" = -- ]; then shift; exec "$@"; fi
+mount -t overlay -o "$1" overlay "$2" || exit
+shown=$2; shift 2
+sh -c "$0" "$0" "$@"; code=$?
+umount -l "$shown"; exit $code"#;
+
+/// `podman start`, with the overlays among `mounts` in place. The worker mounts them itself because Podman has no way
+/// to ask for `volatile`, without which the kernel syncs every file to the disk before the job's first change to it.
+/// Nothing here needs that: after a power loss the attempt is over, and a sealed generation is read again before use.
+/// The container keeps its own reference, so the mounts need not outlast the start. One that a killed worker leaves
+/// goes with its directory, which can be removed from outside the namespace the mount is in.
+fn start_command(name: &str, mounts: &[Mount], store: &Store) -> Command {
+    let mut start = podman_in(store);
+    start.args(["start", "--", name]);
+    let mut overlays = mounts
+        .iter()
+        .filter_map(|mount| Some((&mount.host, mount.overlay.as_ref()?)))
+        .peekable();
+    if overlays.peek().is_none() {
+        return start;
+    }
+    let mut cmd = unshare_command();
+    cmd.args(["sh", "-c", WITH_OVERLAYS, WITH_OVERLAYS]);
+    for (upper, overlay) in overlays {
+        cmd.arg(format!(
+            "userxattr,volatile,lowerdir={},upperdir={},workdir={}",
+            overlay.lower.display(),
+            upper.display(),
+            overlay.work.display()
+        ))
+        .arg(shown(overlay));
+    }
+    cmd.arg("--")
+        .arg(start.get_program())
+        .args(start.get_args());
+    cmd
 }
 
 #[derive(Debug)]
@@ -859,6 +912,9 @@ impl Container {
                 .arg(format!("fsize={0}:{0}", limits.disk_bytes));
         }
         for mount in mounts {
+            if let Some(overlay) = &mount.overlay {
+                std::fs::create_dir_all(shown(overlay))?;
+            }
             cmd.arg("--volume").arg(mount.volume());
         }
         cmd.arg("--")
@@ -897,10 +953,8 @@ impl Container {
             let _ = container.remove();
             return Err(Error::Preparation("container create canceled".into()));
         }
-        let mut start = podman_in(store);
-        start.args(["start", "--", &container.name]);
         let started = match process::run_canceled(
-            start,
+            start_command(&container.name, mounts, store),
             deadline(CONTAINER_START_TIMEOUT),
             "podman start",
             None,

@@ -236,6 +236,24 @@ fn a_job_sees_and_leaves_the_same_through_an_overlay_as_in_a_copy() {
     }
 }
 
+/// Without `volatile` the kernel syncs a file to the disk before the first change to it, which takes seconds for the
+/// binaries a compiler replaces.
+#[test]
+#[ignore = "needs rootless Podman (SENTINEL_PODMAN_TESTS=1)"]
+fn a_job_waits_for_no_sync_behind_an_overlay_and_no_mount_outlasts_its_start() {
+    let bench = Bench::new(Class::Compiler);
+    bench.job(false, SEED);
+    let (.., mounted) = bench.job(true, "grep ' /deps overlay ' /proc/mounts");
+    assert!(mounted.contains(",volatile"), "{mounted}");
+    let left = std::process::Command::new("podman")
+        .args(["unshare", "cat", "/proc/self/mountinfo"])
+        .output()
+        .unwrap();
+    assert!(left.status.success());
+    let root = bench.dir.path().to_str().unwrap();
+    assert!(!String::from_utf8_lossy(&left.stdout).contains(root));
+}
+
 /// What a job may try to reach the sealed tree, another path of the host or the next job's restore with. Each attempt
 /// that has to fail says so when it does not.
 const HOSTILE: &str = "cd /deps
