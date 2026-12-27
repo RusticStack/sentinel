@@ -9,6 +9,7 @@ import type {
   Enrollment,
   Host,
   Invitation,
+  JobNetwork,
   Member,
   Organization,
   OrganizationAudit,
@@ -27,7 +28,7 @@ import type {
   WorkerSetup,
 } from "../../src/api/administration.ts";
 import type { Grant } from "../../src/api/types.ts";
-import type { Comparison, Durations, FlakyTests, JobDurations, QueuedJob, RepositoryMatch, RepositorySync, Sample, Worker } from "../../src/api/work.ts";
+import type { Comparison, Durations, FlakyTests, JobDurations, QueuedJob, RepositoryMatch, RepositorySync, Sample, Worker, WorkerJob } from "../../src/api/work.ts";
 import { attemptId, FAILED, FAILED_ATTEMPT, LIVE, PASSED, runId, type World } from "./data.ts";
 
 const HOUR = 3_600_000;
@@ -73,6 +74,10 @@ export interface Office {
   durations: Durations;
   flaky: FlakyTests;
   matches: RepositoryMatch[];
+  /** What the newest enrollment says about the network of jobs. */
+  network: JobNetwork;
+  /** What a worker ran, where a test says so. */
+  ran: Record<string, WorkerJob[]>;
   /** Bodies of changes in the order they came, for tests to look at. */
   changes: { method: string; path: string; body: unknown; headers: Record<string, string | undefined> }[];
 }
@@ -143,6 +148,7 @@ export function office(now = Date.now()): Office {
       ready: from.connected,
       source: from.connected ? "203.0.113.24" : null,
       isolation: ["container", "microvm"],
+      job_network: "none",
       software: from.software,
       outdated: false,
       uninstall_requested_ms: null,
@@ -382,6 +388,8 @@ export function office(now = Date.now()): Office {
       stream: i === 3 ? ("stderr" as const) : ("stdout" as const),
       text: i === 3 ? "thread 'delivery::tests::a_retry_starts_one_run' panicked at crates/intake/src/delivery.rs:214:9:" : `test delivery::tests::a_retry_starts_one_run ... panicked (case ${i})`,
     })),
+    network: "none",
+    ran: {},
     changes: [],
   };
 }
@@ -661,7 +669,7 @@ export function handle(state: World, it: Office, { method, parts, query, body, h
       return ok({ pool: b, granted: method === "PUT" });
     }
     if (a === "workers") {
-      if (!b) return ok({ workers: it.hosts, upgrade_command: "sudo sentinel-worker upgrade" });
+      if (!b) return ok({ workers: it.hosts, upgrade_command: "sudo sentinel-worker upgrade", job_network_commands: { egress: "sudo sentinel-worker network egress", none: "sudo sentinel-worker network none" } });
       const host = it.hosts.find((each) => each.id === b);
       if (!host) return missing();
       if (c === "uninstall") {
@@ -675,11 +683,13 @@ export function handle(state: World, it: Office, { method, parts, query, body, h
     if (a === "worker-enrollments") {
       if (!b && !change) return ok({ enrollments: it.enrollments, next_before: null });
       if (!b) {
+        if (!["none", "egress"].includes(body.job_network)) return invalid("job_network must be none or egress");
+        it.network = body.job_network;
         const issued: Enrollment = { id: id("tok", 1 + it.enrollments.length), pool: body.pool, state: "waiting", created_ms: now, expires_ms: now + body.lifetime_ms, host: { cpu_millis: body.cpu_millis, memory_bytes: body.memory_bytes, disk_bytes: body.disk_bytes, priority: body.priority }, worker: null };
         it.enrollments.unshift(issued);
         const secret = `sntl_${"9d".repeat(32)}`;
         const script = { url: "https://ci.example.test/api/v1/worker/install.sh", sha256: "4f".repeat(32) };
-        const command = `f=$(mktemp) && curl -fsSL ${script.url} -o "$f" \\\n  && echo "${script.sha256}  $f" | sha256sum -c --quiet - \\\n  && $(command -v sudo) sh "$f" install${body.name ? ` --name ${body.name}` : ""} <<'EOF'\n${secret}\nEOF\n`;
+        const command = `f=$(mktemp) && curl -fsSL ${script.url} -o "$f" \\\n  && echo "${script.sha256}  $f" | sha256sum -c --quiet - \\\n  && $(command -v sudo) sh "$f" install${body.name ? ` --name ${body.name}` : ""} --job-network ${body.job_network} <<'EOF'\n${secret}\nEOF\n`;
         return ok({ id: issued.id, pool: issued.pool, expires_ms: issued.expires_ms, host: issued.host, command, secret, script }, 201);
       }
       const enrollment = it.enrollments.find((each) => each.id === b);
@@ -720,8 +730,10 @@ interface Arrangement {
   outside?: boolean;
   /** Every reason a job can wait for and every state a worker can be in. */
   everything?: boolean;
-  /** Moves the newest enrollment on. */
-  enroll?: Enrollment["state"];
+  /** Moves the newest enrollment on. `unfit`: it is connected, but its sandbox does not work. */
+  enroll?: Enrollment["state"] | "unfit";
+  /** The machine of the newest enrollment got its first job, which runs or has passed. */
+  first?: "running" | "passed";
   set?: Partial<Office>;
 }
 
@@ -738,15 +750,26 @@ export function arrange(state: World, it: Office, input: Arrangement) {
   if (input.outside) state.tenants = state.tenants.filter(({ slug }) => slug !== "acme");
   if (input.everything) everything(it);
   if (input.set) Object.assign(it, input.set);
+  if (input.first) {
+    const from_ms = Date.now() - 41_000;
+    it.ran[id("wrk", 9)] = [{ attempt: attemptId(1), job: id("job", 1), name: "build", run: LIVE, repository: { tenant: "acme", name: "app" }, state: input.first, cpu_millis: 4000, memory_bytes: 8 * GIB, from_ms, to_ms: input.first === "passed" ? from_ms + 38_000 : null }];
+  }
   if (input.enroll) {
     const enrollment = it.enrollments[0]!;
-    enrollment.state = input.enroll;
-    if (input.enroll === "enrolled" || input.enroll === "connected") {
+    enrollment.state = input.enroll === "unfit" ? "connected" : input.enroll;
+    if (["enrolled", "connected", "unfit"].includes(input.enroll)) {
       if (!enrollment.worker) {
         enrollment.worker = id("wrk", 9);
         it.hosts.push({ ...structuredClone(it.hosts[0]!), id: enrollment.worker, name: "build-9", pool: enrollment.pool });
       }
-      it.hosts.at(-1)!.connected = it.hosts.at(-1)!.ready = input.enroll === "connected";
+      const host = it.hosts.at(-1)!;
+      host.connected = input.enroll !== "enrolled";
+      host.ready = input.enroll === "connected";
+      host.job_network = it.network;
+      Object.assign(host.host, { reserved: { cpu_millis: 0, memory_bytes: 0, disk_bytes: 0 } });
+      it.ran[host.id] ??= [];
+      const nothing = { cpu_millis: 0, memory_bytes: 0, disk_bytes: 0 };
+      if (host.connected && !it.workers.some((worker) => worker.id === host.id)) it.workers.push({ ...structuredClone(it.workers[0]!), id: host.id, name: host.name, pool: host.pool, held_attempts: 0, held: nothing, free: it.workers[0]!.capacity! });
     }
   }
 }

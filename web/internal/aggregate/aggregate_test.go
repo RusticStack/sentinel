@@ -56,6 +56,7 @@ func serve(t *testing.T, c *controller, clientHeader string) *httptest.Server {
 	mux.HandleFunc("GET /run/{id}", server.Run)
 	mux.HandleFunc("GET /shell", server.Shell)
 	mux.HandleFunc("GET /work", server.Work)
+	mux.HandleFunc("GET /workers", server.Workers)
 	front := httptest.NewServer(mux)
 	t.Cleanup(front.Close)
 	return front

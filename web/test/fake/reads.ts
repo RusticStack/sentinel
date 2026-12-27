@@ -195,7 +195,7 @@ export function read(state: World, books: Office, { method, parts, query, body, 
     const worker = books.workers.find(({ id }) => id === a);
     if (!worker) return no(404, "not_found", "not found");
     const since_ms = Number(query.get("since_ms") ?? now - 30 * MINUTE);
-    const jobs = [...state.runs.values()].flatMap(({ run }) => {
+    const jobs = books.ran[worker.id] ?? [...state.runs.values()].flatMap(({ run }) => {
       const plan = state.pipelines.get(run.id)?.jobs ?? [];
       return run.jobs.flatMap((job): WorkerJob[] => {
         const { leased_ms, terminal_ms } = job.timestamps;

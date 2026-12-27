@@ -299,6 +299,9 @@ export interface PlatformAudit {
   next: number | null;
 }
 
+/** `egress`: jobs may use the network, and the worker has the label `egress`. */
+export type JobNetwork = "none" | "egress";
+
 /** What the platform approved for a machine. Null is no ceiling. */
 export interface HostPolicy {
   cpu_millis: number | null;
@@ -330,6 +333,8 @@ export interface Host {
   last_seen_ms: number | null;
   connected: boolean;
   software: string | null;
+  /** Whether its jobs may use the network. Missing until the worker has said so. */
+  job_network?: JobNetwork;
   /** False while its runtime does not work: it is connected, but no job can run on it. */
   ready: boolean;
   /** The address it connects from. */
@@ -346,6 +351,8 @@ export interface Hosts {
   workers: Host[];
   /** What an administrator runs on an outdated machine. */
   upgrade_command: string;
+  /** What they run on a machine to change whether its jobs may use the network. */
+  job_network_commands?: Record<JobNetwork, string>;
 }
 
 /** Whether machines can be added, and how this controller is reached by them. */
@@ -362,6 +369,8 @@ export interface WorkerSetup {
   archs?: string[];
   script?: { url: string; sha256: string } | null;
   upgrade_command?: string;
+  /** A pipeline of the installation already asks for the label `egress`. */
+  egress_wanted?: boolean;
   /** The controller's own addresses, private networks first. */
   addresses?: { address: string; interface: string; network: "tailscale" | "wireguard" | "private" | "public" }[];
 }
