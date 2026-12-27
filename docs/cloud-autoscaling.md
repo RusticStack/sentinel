@@ -33,7 +33,7 @@ GET /api/v1/admin/demand?pool=NAME
 
 One thing: **mint a worker enrollment for one pool**, under a budget, as an audited actor.
 
-- **A scoped authority, not a browser session.** `POST /admin/worker-enrollments` requires a fresh second factor today and a bearer token never steps up, so an unattended scaler cannot use it as it stands. The design is a service principal holding one new scope — `platform:enroll`, bound to a single pool — whose issuance is an operator action on the controller host, like every other credential ([API credentials](api-credentials.md)). The scope is a new bit in a versioned set, so it is an additive [compatibility](compatibility.md) entry and not a schema change by itself.
+- **A scoped authority, not a browser session.** `POST /admin/worker-enrollments` requires a fresh second factor today and a bearer token never steps up, so an unattended scaler cannot use it as it stands. The design is a service principal holding one new scope — `platform:enroll`, bound to a single pool — whose issuance is an operator action on the controller host, like every other credential ([API credentials](api-credentials.md)). The scope is a new bit in a versioned set, so it is not a schema change by itself.
 - **A budget of its own.** Enrollment issuance is limited to a burst of 5 and one per 6 s per administrator today, which is a human's rate. A scaler gets its own ceiling — a count per hour and a floor to the interval — and a refusal is a stop, not something to retry into. Every mint is audited as `worker-enrollment-issued` with the scaler as actor and the reason recorded.
 - **The secret never lands anywhere readable.** The enrollment secret is returned once and redeemed once. A scaler delivers it through the channel it already controls (cloud-init user-data, a secret store the machine reads at boot) and never into a log, an argument, a template that persists, or a ticket. The install script is checked against its published SHA-256 before it runs, as the pasted command does.
 
@@ -63,7 +63,7 @@ What that costs in wall-clock time is stated, not hidden: a job's timeout may be
 ## Constraints from the platform work
 
 - **The enrollment secret is a credential.** It never reaches a log line, an argument, a diagnostic bundle or a template that persists; the routes that issue and redeem it are already bounded for that reason, and a scaler inherits the rule rather than relaxing it.
-- **A new scope is a versioned contract.** `platform:enroll` is a new bit with a name, an additive [compatibility](compatibility.md) entry, and a re-read of every stored scope column's bound — the surface already learned this when `artifacts:write` needed migration 73 to be storable.
+- **A new scope is a versioned contract.** `platform:enroll` is a new bit with a name, and every stored scope column's bound has to admit it.
 - **A new route is additive and authorized.** `GET /admin/demand` is a read under `platform:admin`; it writes nothing and adds fields, never changes them.
 - **Tenant isolation of capacity.** A scaler bound to one pool can only grow that pool. It must not be able to mint a worker into a tenant's dedicated pool from outside, which is the same rule that refuses a grant on a dedicated pool.
 - **A worker's capability is its own statement**, and host ceilings are the controller's approval. Neither moves because an autoscaler asked.

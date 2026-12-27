@@ -1,6 +1,6 @@
 # One-click GitHub App setup
 
-Implemented in `sentinel-github::manifest` (the manifest, the conversion, webhook reachability), `sentinel-store::github_app` (one-time states, the sealed App, installation binding), `sentinel-api` (`crates/sentinel-api/src/github_app.rs`, the routes below) and the controller's start-up (`crates/sentinel/src/source_admin.rs`, `service.rs`), with metadata migration **56**. The web interface's pages `/setup/github/created` and `/setup/github/installed` relay GitHub's redirects to these routes ([web interface](web-ui.md)).
+Implemented in `sentinel-github::manifest` (the manifest, the conversion, webhook reachability), `sentinel-store::github_app` (one-time states, the sealed App, installation binding), `sentinel-api` (`crates/sentinel-api/src/github_app.rs`, the routes below) and the controller's start-up (`crates/sentinel/src/source_admin.rs`, `service.rs`). The web interface's pages `/setup/github/created` and `/setup/github/installed` relay GitHub's redirects to these routes ([web interface](web-ui.md)).
 
 A self-hosted operator never writes `.env` entries or creates the GitHub App by hand: a platform administrator asks the controller for a [GitHub App manifest](https://docs.github.com/en/apps/sharing-github-apps/registering-a-github-app-from-a-manifest), GitHub registers the App from it, and the controller exchanges the code GitHub hands back for the App's identity and credentials, seals them in the database and puts the App in force at once — checks, installation tokens, source access, membership checks, the webhook and GitHub sign-in — without a restart. Each organization's administrator then installs the App and binds the installation to their organization from the web interface.
 
@@ -72,7 +72,7 @@ Every refusal — unknown, malformed, spent, expired, another purpose, another a
 
 ## What is stored where
 
-`github_app` (one row, migration 56): `app_id`, `slug`, `name`, `owner`, `owner_id`, `html_url`, `client_id`, `created_by`, `created_ms` in plain columns, and `sealed_key`, `sealed_client_secret`, `sealed_webhook_secret` sealed with `master.key` under a context naming the column and the App id, so a value moved to another column or another App does not open. The secrets are sealed before they reach the writer thread. A trigger refuses any change except a forward reseal. `admin key rotate|reseal|retire`, the start-up key check (the controller refuses to start when `master.key` is missing or does not open them) and backups' key-id check include the three columns ([sealed storage](sealed-storage.md)).
+`github_app` (one row): `app_id`, `slug`, `name`, `owner`, `owner_id`, `html_url`, `client_id`, `created_by`, `created_ms` in plain columns, and `sealed_key`, `sealed_client_secret`, `sealed_webhook_secret` sealed with `master.key` under a context naming the column and the App id, so a value moved to another column or another App does not open. The secrets are sealed before they reach the writer thread. A trigger refuses any change except a forward reseal. `admin key rotate|reseal|retire`, the start-up key check (the controller refuses to start when `master.key` is missing or does not open them) and backups' key-id check include the three columns ([sealed storage](sealed-storage.md)).
 
 The private key, client secret and webhook secret never appear in an HTTP answer, an error message, a log line, an audit row or the diagnostic bundle; GitHub's error bodies are never echoed (a failed call is `502 upstream_failed` with a fixed message). The conversion's response text is wiped once parsed, and the in-memory copies are wiped when dropped. `crates/sentinel-api/tests/github_app.rs` asserts it with canary values.
 
@@ -210,7 +210,7 @@ asks the owner of every installation to accept, and an installation that has not
 working as it did. Without them the inventory and the preview still work, and the previewed diff can
 be committed by hand.
 
-What an installation grants is read from its last snapshot (`installations.migration_permissions`),
+What an installation grants is read from its last snapshot (`installations.write_permissions`),
 which a permission change on GitHub refreshes through the `installation` event, so a permission
 withdrawn there stops the next pull request with `409` and `details.missing`. The token is minted for
 the one repository, checked against the binding's remote. Every other token stays narrowed to what

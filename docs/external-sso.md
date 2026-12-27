@@ -14,7 +14,7 @@ So a provider replaces one sign-in proof, exactly as GitHub's does:
 
 ## The provider key is already generic
 
-`external_identities` is keyed by `(provider, subject)` — migration 4 — where `provider` is a short lowercase slug (at most 64 bytes of `a-z 0-9 - _`) and `subject` is the immutable provider identifier, never an email, login or display name. GitHub stores `provider = "github"` with the account's numeric id. A second provider is therefore **one more key in the same table**, not a new identity model: `oidc-acme`, `saml-example`. The credentials that would make that real:
+`external_identities` is keyed by `(provider, subject)` where `provider` is a short lowercase slug (at most 64 bytes of `a-z 0-9 - _`) and `subject` is the immutable provider identifier, never an email, login or display name. GitHub stores `provider = "github"` with the account's numeric id. A second provider is therefore **one more key in the same table**, not a new identity model: `oidc-acme`, `saml-example`. The credentials that would make that real:
 
 - a configuration file beside `github-sign-in.json`, holding the issuer, client id, redirect URI and a client secret read from an operator-owned `0600` file, never from argv, an environment variable or the database ([configuration](configuration.md), [sealed storage](sealed-storage.md));
 - a bounded outbound client with the discipline [GitHub sign-in](github-sign-in.md#bounds-and-configuration) already holds to: a ten-second timeout, bounded headers and body, no redirects, transport failures reported by kind and never with the URL, the secret in the body, and its own slot in the API's outbound pool;
@@ -58,7 +58,7 @@ These are the requirements; each one names the mechanism, because a property wit
 
 **They stay.** Sessions are deployment-wide opaque secrets independent of the proof that minted them ([local authentication](local-authentication.md#sessions)); a person who signed in with a password yesterday keeps a valid session today, and enabling SSO revokes nothing.
 
-What the design adds is provenance and one revocation path, both a schema change with the usual [compatibility](compatibility.md) decision:
+What the design adds is provenance and one revocation path, both a schema change:
 
 - a session would record the provider it was issued under and the assertion's authentication instant, so [step-up](step-up.md) can require a *fresh* assertion for a proof that has one — an SSO session cannot satisfy a step-up with a stale `auth_time`, it redirects the browser through the IdP again;
 - **provider-initiated logout** (an OIDC back-channel logout token, or a SAML single-logout message) would revoke that person's live sessions and nothing else: not memberships, not credentials, not grants. It is authenticated by the provider's own signature against the same key set, is idempotent, and a replay revokes nothing that is already gone. Without it, a session lives to its absolute deadline (seven days) whatever the IdP thinks — a stated limit, not an accident.

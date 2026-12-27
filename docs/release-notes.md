@@ -103,4 +103,4 @@ v0.1 is tagged only when the required correctness and operational gates are met.
 
 ## Upgrading and compatibility
 
-A new deployment starts at the current schema. An upgrade of an existing deployment follows [upgrades](upgrades.md); rollback to an older release is, from the current schema, only possible from the pre-migration copy or a backup. Versioned contracts and their change history are in [compatibility](compatibility.md).
+An upgrade follows [upgrades](upgrades.md). Going back to an older release needs the copy the upgrade made, or a backup.

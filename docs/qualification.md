@@ -46,7 +46,7 @@ A skip is never a pass. In the Podman stages, a test that returns early because 
 | `manifest` | Do the release archives match the manifest, and does the verifier reject tampering? | `scripts/release/test-verify-manifest.sh`, then `scripts/release/verify-manifest.py` over `--dist` ([releasing](releasing.md#verifying-a-download)) |
 | `install-units` | Are the shipped units accepted, and do they start the packaged binaries? | `check-server-unit.sh` and `check-worker-unit.sh` on the packaged binaries ([deployment](deployment.md)) |
 | `local-mode` | Does a fresh install from the packages run a job with no network? | `check-local-mode.sh` inside `unshare -rn`: controller, worker and a generic Git remote on loopback |
-| `upgrade` | Does a database from each earlier schema migrate, keep its copy and roll back as documented? | `sentinel-store` tests `upgrade`, `authorization`, `storage` ([upgrades](upgrades.md#verification)) |
+| `upgrade` | Does an upgrade keep its copy, and is a newer or foreign database refused? | `sentinel-store` unit tests `upgrade`, tests `authorization`, `storage` ([upgrades](upgrades.md)) |
 | `recovery` | Do backup, restore and crash recovery work? | `sentinel-store` `backup`, `backup_drill`; `sentinel-worker` `recovery`, `crash_consistency` ([backup](backup.md), [resilience](resilience.md)) |
 | `revocation` | Do suspension, session, grant and worker revocation take effect, and does nothing cross tenants? | `sentinel-store` `tenancy`, `tenant_access`, `tenancy_isolation`, `cross_tenant`, `local_auth`, `oauth_service`, `oauth_tokens`; `sentinel-api` and `sentinel` `tenant_isolation`; `sentinel-link` `fleet` ([tenancy](tenancy.md), [authorization](authorization.md)) |
 | `worker-loss` | Are lost workers, expired leases and dropped links settled without duplication? | `sentinel-store` `dispatch`, `execution`, `fleet`, `faults`; `sentinel-link` `link`, `hardening`, `listener`, `duplicate` ([workers](workers.md), [reconciliation](reconciliation.md)) |
@@ -54,7 +54,7 @@ A skip is never a pass. In the Podman stages, a test that returns early because 
 | `caches` | Do cache keys, trust scopes, publication and collection hold? | `sentinel-cache`; `sentinel-worker` `compiler_cache`, `k09` ([cache](cache.md)) |
 | `diagnostics` | Do logs, queues and reads stay bounded and report back-pressure? | `sentinel-store` `logs`, `log_search`, `bounds`, `retention`, `store`; `sentinel-worker` `log_write_faults`, `spool_space` ([diagnostics](diagnostics.md), [logs](logs.md)) |
 | `egress` | Does operator-granted egress reach out but never the host loopback, and do executor failures settle? | `sentinel-worker` `podman`, `executor_faults`, `runtime_failures` under rootless Podman ([executor](executor.md)) |
-| `compat` | Do the API, client, pipeline schema and protocol keep their contracts, and do the docs link? | `sentinel-api` `api`, `oauth_core`; `sentinel` `client`, `cli`, `commands`, `examples`; `sentinel-pipeline`; `scripts/check-doc-links.sh` ([compatibility](compatibility.md)) |
+| `compat` | Do the API, client, pipeline schema and protocol keep their contracts, and do the docs link? | `sentinel-api` `api`, `oauth_core`; `sentinel` `client`, `cli`, `commands`, `examples`; `sentinel-pipeline`; `scripts/check-doc-links.sh` |
 
 The `secrets`, `caches`, `egress` and `local-mode` stages need rootless Podman, set `SENTINEL_PODMAN_TESTS=1` and ask nextest for the ignored tests that need it.
 

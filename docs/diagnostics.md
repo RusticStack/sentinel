@@ -26,7 +26,7 @@ as a report file published with the attempt's artifacts (see
 
 Server-authored `DiagnosticReport` values and their nested objects are
 decoded leniently (unknown fields ignored), so v1 readers keep working when a
-v1 server adds an optional field ([compatibility](compatibility.md)).
+v1 server adds an optional field.
 
 ```json
 {

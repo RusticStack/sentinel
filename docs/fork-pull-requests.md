@@ -41,7 +41,7 @@ The same-repository rule is not part of X5 and is unchanged: anyone who can push
 
 - Per repository, on its binding: `fork_prs`, default off. The M09 gate is "a run only for repositories that opt in"; a tenant-wide switch would opt in private repositories that have no outside contributors.
 - Enabling it is refused unless the tenant has a pool marked for fork runs, a new flag on `pools`.
-- Audited like the runner-mode switch. A new column is a migration, and so changes under [compatibility](compatibility.md).
+- Audited like the runner-mode switch. A new column is a migration.
 
 ### Intake
 
@@ -57,7 +57,7 @@ The same-repository rule is not part of X5 and is unchanged: anyone who can push
 
 ### Cache
 
-A fourth trust value, `fork`. The existing `pull_request` scope cannot be reused: same-repository pull-request runs read it and receive secrets, so a fork that writes it could plant a dependency tree a secret-bearing run restores. `fork` reads and writes only its own scope; no other trust reads it. The trust byte is part of the worker protocol, so this is a protocol version bump, and an older worker is never offered a fork job (no downgrade exists that is safe).
+A fourth trust value, `fork`. The existing `pull_request` scope cannot be reused: same-repository pull-request runs read it and receive secrets, so a fork that writes it could plant a dependency tree a secret-bearing run restores. `fork` reads and writes only its own scope; no other trust reads it. The trust byte is part of the worker protocol, so this is a protocol version bump, and a worker that does not speak it is never offered a fork job (no downgrade is safe).
 
 ### The pool (M09)
 

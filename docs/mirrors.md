@@ -172,5 +172,4 @@ The attempt summary carries, beside the total `checkout_ns`:
 - `checkout_route` — `Direct`, `Mirror`, or `MirrorFallback` (whose reason
   sits in `detail`).
 
-All three are `None` when not measured — never zero (summary format 2; see
-[compatibility](compatibility.md)).
+All three are `None` when not measured — never zero.
