@@ -145,10 +145,19 @@ const picture = async (name: string) => {
   if (process.env.PICTURES) await page.screenshot({ path: path.join(process.env.PICTURES, `${name}.png`) });
 };
 
+/** As when another tab lies over it. A browser opens six connections to a server without HTTP/2, and a tab that is seen holds up to three. */
+const turn = (of: Page, state: "hidden" | "visible") =>
+  of.evaluate((state) => {
+    Object.defineProperty(document, "visibilityState", { value: state, configurable: true });
+    document.dispatchEvent(new Event("visibilitychange"));
+  }, state);
+
 async function step(name: string, work: () => Promise<unknown>) {
   await work();
   console.log(`ok: ${name}`);
 }
+
+// A run is called "Push to main" here: the controller knows a commit's subject only from GitHub.
 
 /** The newest run of a branch, once there is one. */
 async function newest(branch: string): Promise<{ id: string; state: string }> {
@@ -252,11 +261,13 @@ public_url = "${origin}"
 
   await step("the first push turns the page into the overview", async () => {
     push("main", "Add the pipeline", { ".sentinel.yml": PASSES, "src/total.rs": SOURCE, "test-output.txt": TEST_OUTPUT });
-    await expect(watcher.getByRole("link", { name: "Add the pipeline" })).toBeVisible({ timeout: 60_000 });
+    await expect(watcher.getByRole("link", { name: "Push to main" })).toBeVisible({ timeout: 60_000 });
     await expect(watcher.getByText("Running now")).toBeVisible();
     await settled("main", "passed");
     await expect(heading(watcher)).toHaveText("Nothing needs you", { timeout: 30_000 });
-    await expect(watcher.locator("main").getByText("ledger").first()).toBeVisible();
+    // It says that the next push shows up, and was not loaded again since.
+    await expect(page.getByRole("row", { name: /main/ })).toBeVisible();
+    await expect(page.getByText(/compiles: 1 job/)).toBeVisible();
     await page.goto("/");
     await expect(heading(page)).toHaveText("Nothing needs you");
     await picture("overview-calm");
@@ -264,25 +275,25 @@ public_url = "${origin}"
 
   await step("the list of runs follows a push from its start to its failure", async () => {
     await page.goto("/runs");
-    await expect(page.getByRole("link", { name: "Add the pipeline" })).toBeVisible();
+    await expect(page.getByRole("link", { name: "Push to main" }).first()).toBeVisible();
     push("round-totals", "Round totals down", { ".sentinel.yml": FAILS });
-    await expect(page.getByRole("link", { name: "Round totals down" })).toBeVisible({ timeout: 30_000 });
+    await expect(page.getByRole("link", { name: "Push to round-totals" }).first()).toBeVisible({ timeout: 30_000 });
     await settled("round-totals", "failed");
-    await expect(page.locator("main").getByText(/a half cent is the customer's/)).toBeVisible({ timeout: 30_000 });
+    await expect(page.locator("main").getByText(/a half cent is the customer's/).first()).toBeVisible({ timeout: 30_000 });
     await picture("runs");
   });
 
   await step("the failed run says why, and its log opens at the line", async () => {
     const { id } = await newest("round-totals");
     await page.goto(`/runs/${id}`);
-    await expect(page.getByRole("heading", { level: 1 })).toHaveText("Round totals down");
+    await expect(page.getByRole("heading", { level: 1 })).toHaveText("Push to round-totals");
     const why = page.getByRole("region", { name: "Why it failed" });
     await expect(why.getByRole("heading", { name: /a half cent is the customer's/ })).toBeVisible();
     await expect(why.getByText("src/total.rs:9").first()).toBeVisible();
     await expect(why.getByRole("region", { name: "Source around the failure" }).locator("[aria-current]")).toContainText("assert_eq!(super::total(1999.5)");
     await picture("run-failed");
     await why.getByRole("link", { name: /^Open log at line/ }).click();
-    await expect(page.getByRole("region", { name: /^Log of/ }).locator("[aria-current]")).toContainText(/panicked|assertion|FAILED/);
+    await expect(page.getByRole("region", { name: /^Log of/ }).getByText(/panicked at src\/total\.rs:9:9/)).toBeInViewport();
     await picture("log-failed");
   });
 
@@ -292,6 +303,7 @@ public_url = "${origin}"
     await page.goto(`/runs/${id}`);
     await expect(page.getByRole("treegrid").getByRole("row", { name: /^Running soak/ })).toBeVisible({ timeout: 60_000 });
     const attempt = ((await json(context, `/api/v1/runs/${id}`)) as { jobs: { attempt: string }[] }).jobs[0]!.attempt;
+    await turn(watcher, "hidden");
     const log = await context.newPage();
     await log.goto(`/runs/${id}/logs/${attempt}`);
     const rounds = log.getByRole("region", { name: /^Log of/ });
@@ -302,20 +314,22 @@ public_url = "${origin}"
       await expect(page.getByRole("dialog")).toBeVisible({ timeout: 500 });
     }).toPass();
     await page.getByRole("dialog").getByRole("button", { name: "Cancel run" }).click();
-    await expect(page).toHaveTitle(/^Canceled: Run until/, { timeout: 60_000 });
+    await expect(page).toHaveTitle(/^Canceled: Push to soak/, { timeout: 60_000 });
     await expect(log.getByRole("button", { name: "Following" })).toHaveCount(0, { timeout: 30_000 });
     await log.close();
+    await turn(watcher, "visible");
     await picture("run-canceled");
   });
 
   await step("the queue names what nobody has", async () => {
     await page.goto("/queue");
     push("render", "Render the brochure", { ".sentinel.yml": NOWHERE });
-    await expect(page.locator("main").getByText("Render the brochure").first()).toBeVisible({ timeout: 30_000 });
+    await expect(page.locator("main").getByText("Push to render").first()).toBeVisible({ timeout: 30_000 });
     await expect(page.locator("main").getByText(/no worker has the label/).first()).toBeVisible();
     await picture("queue");
     await page.goto("/");
     await expect(heading(page)).toHaveText(/failed, one job has nowhere to run/);
+    await expect(heading(watcher)).toHaveText(/failed, one job has nowhere to run/, { timeout: 30_000 });
     await picture("overview");
   });
 
@@ -324,7 +338,7 @@ public_url = "${origin}"
     await expect(page.locator("main").getByText(/admin/i).first()).toBeVisible();
     await picture("members");
     await page.goto("/organizations/acme/repositories/ledger");
-    await expect(page.getByRole("row", { name: /Render the brochure/ })).toBeVisible();
+    await expect(page.getByRole("row", { name: /render/ })).toBeVisible();
     await picture("repository");
     for (const address of ["/workers", "/history?repo=acme/ledger", "/history/flaky?repo=acme/ledger", "/history/search?repo=acme/ledger&q=round", ...["", "/invitations", "/repositories", "/secrets", "/service-accounts", "/storage", "/runner", "/activity"].map((each) => "/organizations/acme" + each), ...["", "/applications", "/registration", "/pools", "/storage", "/audit"].map((each) => "/platform" + each), "/account", "/setup/github"]) {
       const answer = await page.goto(address);
@@ -345,7 +359,7 @@ public_url = "${origin}"
 ${(await page.locator("body").innerText().catch(() => "")).slice(0, 3000)}`);
   if (errors.length) console.error("Errors of the pages:", errors);
   for (const { name } of children) console.error(`--- the end of ${name}.log
-${readFileSync(at(`${name}.log`), "utf8").split("\n").slice(-25).join("\n")}`);
+${readFileSync(at(`${name}.log`), "utf8").split("\n").slice(-12).map((line) => line.slice(0, 300)).join("\n")}`);
   await page.screenshot({ path: path.join(process.env.PICTURES ?? dir, "failed.png") }).catch(() => {});
 }
 if (process.env.KEEP && !failed) {

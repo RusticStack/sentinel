@@ -7,6 +7,7 @@ import { WithRail } from "@/components/page/layouts";
 import { PageHead } from "@/components/page/page-head";
 import { Fact, Facts, Section } from "@/components/page/section";
 import { Note } from "@/components/page/signed-out";
+import { Refresh } from "@/components/shell/changes";
 import { TopBar } from "@/components/shell/top-bar";
 import { StateGlyph } from "@/components/state";
 import { TableSkeleton } from "@/components/table/skeleton";
@@ -250,9 +251,16 @@ async function Pipeline({ slug, name }: { slug: string; name: string }) {
 const Said = ({ children }: { children: ReactNode }) => <p className="max-w-[72ch] px-(--gutter) pb-4 text-muted-foreground">{children}</p>;
 
 async function Arrived({ slug, name }: { slug: string; name: string }) {
+  const at = Date.now();
   const found = await read<Deliveries>(`${repositoryPath(slug, name)}/deliveries?limit=${SHOWN}`);
   if (!found.ok) return <Broken fault={found.error} what="what came for this repository" />;
-  return found.value.deliveries.length ? <DeliveryTable name={name} deliveries={found.value.deliveries} /> : <Said>Nothing has come yet. The next push shows up here, with what became of it.</Said>;
+  if (found.value.deliveries.length) return <DeliveryTable name={name} deliveries={found.value.deliveries} />;
+  return (
+    <>
+      <Refresh on={["runs", "repositories"]} at={at} />
+      <Said>Nothing has come yet. The next push shows up here, with what became of it.</Said>
+    </>
+  );
 }
 
 async function Access({ slug, name }: { slug: string; name: string }) {
