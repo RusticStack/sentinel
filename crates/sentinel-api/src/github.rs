@@ -464,6 +464,7 @@ fn finish(state: &State, github: &Github, request: &Request) -> Reply {
         PROVIDER,
         handoff.user,
         previous.as_ref(),
+        crate::browser::client(state, request),
         state.sessions,
         UnixMillis::now(),
     ) {

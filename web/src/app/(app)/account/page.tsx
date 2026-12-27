@@ -13,7 +13,7 @@ import { ChangePassword } from "@/features/account/password";
 import { SecondFactor } from "@/features/account/second-factor";
 import { Setting, Standing } from "@/features/account/setting";
 import { Apps, Sessions } from "@/features/account/signed-in";
-import { accountName, chosenName } from "@/lib/account-name";
+import { chosenName, signInName } from "@/lib/account-name";
 import { read, session } from "@/server/controller";
 
 export const metadata: Metadata = { title: "Account" };
@@ -32,7 +32,6 @@ export default async function AccountPage({ searchParams }: PageProps<"/account"
   ]);
   if (!current.ok) return null; // The frame says why.
   const { me } = current.value;
-  const name = accountName(me);
   return (
     <>
       <TopBar page="Account" />
@@ -41,6 +40,7 @@ export default async function AccountPage({ searchParams }: PageProps<"/account"
         rail={
           <Section title="Who you are">
             <Facts>
+              <Fact label="Name">{me.display_name}</Fact>
               {chosenName(me) ? <Fact label="User name">{me.username}</Fact> : null}
               <Fact label="Account ID" mono>
                 <span className="break-all">{me.user}</span>
@@ -60,7 +60,7 @@ export default async function AccountPage({ searchParams }: PageProps<"/account"
             <EmailAddress email={me.email} confirmed={me.email_verified} />
           </Setting>
           {security.ok ? (
-            <Protection account={name} security={security.value} returned={query.github === "linked"} />
+            <Protection account={signInName(me)} security={security.value} returned={query.github === "linked"} />
           ) : (
             <Setting title="Password and authenticator app">
               <Problem inside fault={security.error} what="how your account is protected" />
@@ -72,7 +72,7 @@ export default async function AccountPage({ searchParams }: PageProps<"/account"
             <Sessions sessions={sessions.value.sessions} />
           ) : (
             <div className="px-(--gutter) pb-4">
-              {sessions.error.status === 404 ? <p className="max-w-[72ch] text-muted-foreground">Sentinel cannot show yet in which browsers you are signed in. To sign out all of them, change your password.</p> : <Problem inside fault={sessions.error} what="where you are signed in" />}
+              <Problem inside fault={sessions.error} what="where you are signed in" />
             </div>
           )}
         </Section>

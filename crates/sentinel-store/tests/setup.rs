@@ -39,6 +39,7 @@ fn request<'a>(token: &'a Secret, email: &'a str) -> Setup<'a> {
         base_url: Some("https://ci.example.com"),
         personal_namespace: None,
         organization: None,
+        client: local_auth::Client::default(),
     }
 }
 

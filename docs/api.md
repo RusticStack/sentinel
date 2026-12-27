@@ -276,8 +276,10 @@ For browser sessions, unless marked. Changes need the `x-sentinel-csrf` header.
 
 | Route | |
 |---|---|
-| `GET /me` | Who this credential is: account, scopes, expiry, `changes` for the [event stream](#follow-a-run), and `csrf` for a session. Any credential |
+| `GET /me` | Who this credential is: account with its `display_name`, scopes, expiry, `changes` for the [event stream](#follow-a-run), and `csrf` for a session. Any credential |
 | `GET /tenants` | Your organizations and your role in each. Any credential with `runs:read` |
+| `GET /me/sessions` | The browsers you are signed in with, this one first → `{sessions: [{id, created_ms, last_seen_ms, address, agent, current}]}`, at most 50. `last_seen_ms` can be 5 minutes behind; `address` and `agent` ("Firefox on Linux") are `null` when unknown |
+| `DELETE /me/sessions/{ses}` | Sign that browser out → `{ok, signed_out}`. `signed_out` when it was this one. Another one takes the [service tokens](accounts.md#service-accounts-and-tokens) made in it with it |
 | `GET /me/security` | Password, second factor and linked accounts, as yes or no |
 | `POST /login` | `{username, password}`, or a proven address as `username` → the cookie and `{user, csrf}` |
 | `POST /logout` | |

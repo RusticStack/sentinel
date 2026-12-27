@@ -441,3 +441,120 @@ fn with_a_second_factor_a_password_change_asks_for_the_step_up_first() {
     );
     assert_eq!(status, 200, "{body}");
 }
+
+/// A sign-in from that browser, through a proxy that names the client's address.
+fn session_from(f: &Fixture, username: &str, agent: &str, address: &str) -> (String, String) {
+    let (status, headers, body) = call(
+        &f.base,
+        "POST",
+        "/api/v1/login",
+        Some(&json!({ "username": username, "password": PASSWORD })),
+        &[("user-agent", agent), ("x-forwarded-for", address)],
+    );
+    assert_eq!(status, 200, "{body}");
+    let (_, cookie) = headers.iter().find(|(n, _)| n == "set-cookie").unwrap();
+    (
+        cookie.split(';').next().unwrap().to_owned(),
+        body["csrf"].as_str().unwrap().to_owned(),
+    )
+}
+
+const FIREFOX: &str = "Mozilla/5.0 (X11; Linux x86_64; rv:140.0) Gecko/20100101 Firefox/140.0";
+
+fn signed_in(f: &Fixture, s: &(String, String)) -> Vec<Value> {
+    let (status, _, body) = send(f, "GET", "/api/v1/me/sessions", None, s);
+    assert_eq!(status, 200, "{body}");
+    body["sessions"].as_array().unwrap().clone()
+}
+
+#[test]
+fn an_account_sees_where_it_is_signed_in_and_ends_any_of_it() {
+    let f = Fixture::new(1);
+    let here = session_from(&f, "root", FIREFOX, "203.0.113.7");
+    let there = session_from(&f, "root", "curl/8.14.1", "2001:db8::7");
+    let stranger = session(&f, "dev");
+
+    let seen = signed_in(&f, &here);
+    let brief = |each: &Value| {
+        (
+            each["agent"].clone(),
+            each["address"].clone(),
+            each["current"].clone(),
+        )
+    };
+    assert_eq!(
+        seen.iter().map(brief).collect::<Vec<_>>(),
+        [
+            (
+                json!("Firefox on Linux"),
+                json!("203.0.113.7"),
+                json!(true)
+            ),
+            (json!("curl"), json!("2001:db8::7"), json!(false)),
+        ]
+    );
+    assert!(seen[0]["last_seen_ms"].as_i64().unwrap() >= seen[0]["created_ms"].as_i64().unwrap());
+    // Nothing in the list signs anybody in.
+    let secret = here.0.split_once('=').unwrap().1;
+    assert!(!json!(seen).to_string().contains(secret));
+
+    let path = |each: &Value| format!("/api/v1/me/sessions/{}", each["id"].as_str().unwrap());
+    assert_eq!(signed_in(&f, &stranger).len(), 1);
+    let (status, _, _) = send(&f, "DELETE", &path(&seen[1]), None, &stranger);
+    assert_eq!(status, 404);
+    let (status, _, _) = call(
+        &f.base,
+        "DELETE",
+        &path(&seen[1]),
+        None,
+        &[("cookie", &here.0)],
+    );
+    assert_eq!(status, 403, "without the CSRF header");
+    let (status, _, _) = call(
+        &f.base,
+        "GET",
+        "/api/v1/me/sessions",
+        None,
+        &[("authorization", &f.auth)],
+    );
+    assert_eq!(status, 400, "a token has no browsers");
+
+    let (status, headers, body) = send(&f, "DELETE", &path(&seen[1]), None, &here);
+    assert_eq!((status, &body["signed_out"]), (200, &json!(false)));
+    assert!(!headers.iter().any(|(n, _)| n == "set-cookie"));
+    assert_eq!(send(&f, "GET", "/api/v1/me", None, &there).0, 401);
+    assert_eq!(send(&f, "DELETE", &path(&seen[1]), None, &here).0, 404);
+    assert_eq!(signed_in(&f, &here).len(), 1);
+
+    let (status, headers, body) = send(&f, "DELETE", &path(&seen[0]), None, &here);
+    assert_eq!((status, &body["signed_out"]), (200, &json!(true)));
+    assert!(
+        headers
+            .iter()
+            .any(|(n, v)| n == "set-cookie" && v.contains("Max-Age=0"))
+    );
+    assert_eq!(send(&f, "GET", "/api/v1/me", None, &here).0, 401);
+    assert_eq!(send(&f, "GET", "/api/v1/me", None, &stranger).0, 200);
+}
+
+#[test]
+fn a_password_just_given_confirms_unless_the_account_has_a_second_factor() {
+    let f = Fixture::new(1);
+    let confirmed = |s: &(String, String)| {
+        let (status, _, me) = send(&f, "GET", "/api/v1/me", None, s);
+        assert_eq!(status, 200, "{me}");
+        assert_eq!(me["display_name"], "Root");
+        me["stepped_up"].as_bool().unwrap()
+    };
+    let first = session(&f, "root");
+    assert!(confirmed(&first));
+    enroll(&f, &first);
+
+    let second = session(&f, "root");
+    assert!(!confirmed(&second));
+    let (status, body) = post(&f, "/api/v1/mfa/recovery-codes", json!({}), &second);
+    assert_eq!(
+        (status, body["details"]["step_up"].as_bool()),
+        (403, Some(true))
+    );
+}

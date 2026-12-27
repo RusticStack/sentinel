@@ -8,6 +8,7 @@ use sentinel_mail::{Failure, Mail};
 use sentinel_protocol::error::{ApiError, ErrorCode};
 use sentinel_store::{
     Error as StoreError, email,
+    local_auth::Client,
     registration::{Registration, TenantCreation},
     setup::{self, Setup},
 };
@@ -178,12 +179,12 @@ fn tenant_creation_of(text: Option<&str>) -> Result<TenantCreation, ApiError> {
 fn complete(state: &State, request: &mut Request) -> Route {
     let bytes = public_json(state, request, Budget::Setup)?;
     let mut body: SetupBody = parse(&bytes)?;
-    let outcome = complete_with(state, &body);
+    let outcome = complete_with(state, &body, crate::browser::client(state, request));
     wipe_string(&mut body.password);
     outcome
 }
 
-fn complete_with(state: &State, body: &SetupBody) -> Route {
+fn complete_with(state: &State, body: &SetupBody, client: Client) -> Route {
     if body.password.is_empty() || body.password.len() > MAX_PASSWORD_BYTES {
         return Err(err(ErrorCode::InvalidRequest, "invalid password"));
     }
@@ -208,6 +209,7 @@ fn complete_with(state: &State, body: &SetupBody) -> Route {
             base_url: body.base_url.as_deref(),
             personal_namespace: body.personal_namespace.as_deref(),
             organization: body.organization.as_deref(),
+            client,
         },
         state.sessions,
         UnixMillis::now(),

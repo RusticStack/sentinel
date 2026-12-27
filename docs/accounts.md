@@ -149,7 +149,7 @@ sudo sentinel admin identity list --user alice
 sudo sentinel admin identity unlink --user alice --provider github
 ```
 
-A session ends after 8 hours without use, and after 7 days in any case.
+A session ends after 8 hours without use, and after 7 days in any case. The account page lists the browsers you are signed in with, with their address and when they were last seen, and signs any of them out.
 
 ## Second factor
 
@@ -165,7 +165,7 @@ sudo sentinel admin mfa disable --user alice
 
 ### Confirm it is you
 
-Changes that decide who gets in ask for a fresh code, or for the password if the account has no second factor. It counts for 10 minutes. A token can never confirm, so a stolen one cannot make these changes.
+Changes that decide who gets in ask for a fresh code, or for the password if the account has no second factor. It counts for 10 minutes. The password you just signed in with, or set in the first-run setup, counts as given; the code of a second factor is still asked for. After a sign-in with GitHub nothing counts yet. A token can never confirm, so a stolen one cannot make these changes.
 
 | Who | Change |
 |---|---|

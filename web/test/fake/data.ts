@@ -434,6 +434,7 @@ export function world(now = Date.now()): World {
     me: {
       user: "usr_1",
       username: "dana",
+      display_name: "dana",
       email: "dana@example.test",
       email_verified: true,
       super_admin: false,

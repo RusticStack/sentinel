@@ -5,7 +5,7 @@ use sentinel_core::{UnixMillis, UserId};
 use crate::{
     Error, Result, Store,
     auth::Authority,
-    local_auth::{Event, Issued, Policy, audit},
+    local_auth::{Client, Event, Issued, Policy, audit, begin_session},
 };
 
 pub const STATE_TTL_MS: i64 = 10 * 60 * 1000;
@@ -148,6 +148,7 @@ pub fn finish(
     provider: &str,
     user: UserId,
     previous: Option<&Secret>,
+    client: Client,
     policy: Policy,
     now: UnixMillis,
 ) -> Result<Outcome> {
@@ -167,7 +168,7 @@ pub fn finish(
                 audit(tx, Event::Logout, Some(owner), Some(owner), false, None)?;
             }
         }
-        let issued = match crate::local_auth::issue_session(tx, user, policy, now) {
+        let issued = match begin_session(tx, user, &client, false, policy, now) {
             Err(Error::Sqlite(rusqlite::Error::SqliteFailure(code, _)))
                 if code.code == rusqlite::ErrorCode::ConstraintViolation =>
             {

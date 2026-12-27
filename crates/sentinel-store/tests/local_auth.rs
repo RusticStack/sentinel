@@ -226,12 +226,12 @@ fn sessions_expire_on_idle_and_absolute_deadlines_and_refresh_cannot_exceed_them
         .unwrap();
     assert_eq!(session.idle_deadline.0, 1_000);
     assert!(local_auth::refresh_due(&session, policy, at(900)));
-    local_auth::refresh(&store, &issued.session, policy, at(900)).unwrap();
+    local_auth::refresh(&store, &issued.session, None, policy, at(900)).unwrap();
     let session = store
         .read(|conn| local_auth::authenticate(conn, &issued.session, at(1_400)))
         .unwrap();
     assert_eq!(session.idle_deadline.0, 1_900);
-    local_auth::refresh(&store, &issued.session, policy, at(1_800)).unwrap();
+    local_auth::refresh(&store, &issued.session, None, policy, at(1_800)).unwrap();
     let session = store
         .read(|conn| local_auth::authenticate(conn, &issued.session, at(1_800)))
         .unwrap();
@@ -241,7 +241,7 @@ fn sessions_expire_on_idle_and_absolute_deadlines_and_refresh_cannot_exceed_them
         store.read(|conn| local_auth::authenticate(conn, &issued.session, at(2_500))),
         Err(Error::NotFound)
     ));
-    local_auth::refresh(&store, &issued.session, policy, at(2_600)).unwrap();
+    local_auth::refresh(&store, &issued.session, None, policy, at(2_600)).unwrap();
     assert!(matches!(
         store.read(|conn| local_auth::authenticate(conn, &issued.session, at(2_600))),
         Err(Error::NotFound)
@@ -735,12 +735,12 @@ fn a_session_notes_the_day_it_began_and_each_day_it_goes_on() {
     let begins = 3 * DAY - 60_000;
     let issued = accept(local_auth::login(&store, "root", PASSWORD, policy, at(begins)).unwrap());
     assert_eq!(day(), Some(2));
-    local_auth::refresh(&store, &issued.session, policy, at(3 * DAY + 60_000)).unwrap();
+    local_auth::refresh(&store, &issued.session, None, policy, at(3 * DAY + 60_000)).unwrap();
     assert_eq!(day(), Some(3));
     // A clock that went back takes nothing back, and a session that is over says nothing.
-    local_auth::refresh(&store, &issued.session, policy, at(begins)).unwrap();
+    local_auth::refresh(&store, &issued.session, None, policy, at(begins)).unwrap();
     assert_eq!(day(), Some(3));
     local_auth::logout(&store, &issued.session, at(3 * DAY + 70_000)).unwrap();
-    local_auth::refresh(&store, &issued.session, policy, at(4 * DAY)).unwrap();
+    local_auth::refresh(&store, &issued.session, None, policy, at(4 * DAY)).unwrap();
     assert_eq!(day(), Some(3));
 }

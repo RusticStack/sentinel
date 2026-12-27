@@ -1,6 +1,8 @@
 //! Argon2id runs on the caller's thread, never inside the writer: the writer transaction rechecks the
 //! verified credential, so a password change or lockout committed in between cannot be overtaken.
 
+use std::net::IpAddr;
+
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use sentinel_auth::{
     password::{self, Verdict},
@@ -285,6 +287,14 @@ impl Event {
     }
 }
 
+/// Where a sign-in comes from, for its owner to recognize it by.
+#[derive(Clone, Debug, Default)]
+pub struct Client {
+    pub address: Option<IpAddr>,
+    /// A short name of the browser, never what it sent.
+    pub agent: Option<String>,
+}
+
 #[derive(Debug)]
 pub struct Issued {
     pub user: UserId,
@@ -308,6 +318,8 @@ pub struct Session {
     pub idle_deadline: UnixMillis,
     pub absolute_deadline: UnixMillis,
     pub created: UnixMillis,
+    /// When it was last extended.
+    pub seen: UnixMillis,
     pub stepped_up: Option<UnixMillis>,
 }
 
@@ -500,6 +512,12 @@ pub fn username_of(conn: &Connection, user: UserId) -> Result<Option<String>> {
         .optional()?)
 }
 
+pub fn display_name_of(conn: &Connection, user: UserId) -> Result<String> {
+    Ok(conn
+        .prepare_cached("SELECT display_name FROM users WHERE id = ?1")?
+        .query_row([user.as_bytes()], |r| r.get(0))?)
+}
+
 pub fn bootstrap_available(conn: &Connection) -> Result<bool> {
     bootstrap_complete(conn).map(|done| !done)
 }
@@ -582,6 +600,24 @@ pub fn login(
     policy: Policy,
     now: UnixMillis,
 ) -> Result<Login> {
+    login_from(
+        store,
+        login_name,
+        password_bytes,
+        Client::default(),
+        policy,
+        now,
+    )
+}
+
+pub fn login_from(
+    store: &Store,
+    login_name: &str,
+    password_bytes: &[u8],
+    client: Client,
+    policy: Policy,
+    now: UnixMillis,
+) -> Result<Login> {
     let (found, detail) = if login_name.contains('@') {
         let found = match crate::email::normalize(login_name) {
             Ok(email) => store.read(|conn| candidate_by_email(conn, &email))?,
@@ -644,7 +680,7 @@ pub fn login(
              WHERE user_id = ?1",
             params![user.as_bytes(), upgraded, now.0],
         )?;
-        let issued = issue_session(tx, user, policy, now)?;
+        let issued = begin_session(tx, user, &client, true, policy, now)?;
         audit(
             tx,
             Event::LoginAccepted,
@@ -715,6 +751,30 @@ pub(crate) fn password_stands(
         .query_row(params![user.as_bytes(), phc, now.0], |r| r.get(0))?)
 }
 
+/// The session of a sign-in. A password given for it is the proof a step-up would ask for, unless the account has a
+/// second factor: signing in does not ask for its code, so the first change that needs one does.
+pub(crate) fn begin_session(
+    tx: &Transaction<'_>,
+    user: UserId,
+    client: &Client,
+    password_given: bool,
+    policy: Policy,
+    now: UnixMillis,
+) -> Result<Issued> {
+    let issued = issue_session(tx, user, policy, now)?;
+    let proven = password_given && !crate::mfa::enrolled(tx, user)?;
+    tx.execute(
+        "UPDATE sessions SET address = ?2, agent = ?3, stepped_up_ms = ?4 WHERE token_digest = ?1",
+        params![
+            issued.session.digest().0,
+            client.address.map(|address| address.to_string()),
+            client.agent,
+            proven.then_some(now.0),
+        ],
+    )?;
+    Ok(issued)
+}
+
 pub fn issue_session(
     tx: &Transaction<'_>,
     user: UserId,
@@ -726,7 +786,8 @@ pub fn issue_session(
     let absolute = now.0.saturating_add(policy.absolute_ms);
     tx.execute(
         "INSERT INTO sessions(token_digest, user_id, csrf_digest, created_ms,
-            idle_deadline_ms, absolute_deadline_ms, id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            idle_deadline_ms, absolute_deadline_ms, id, seen_ms)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?4)",
         params![
             session.digest().0,
             user.as_bytes(),
@@ -753,7 +814,7 @@ pub fn authenticate(conn: &Connection, presented: &Secret, now: UnixMillis) -> R
     let row = conn
         .prepare_cached(
             "SELECT s.user_id, s.csrf_digest, s.idle_deadline_ms, s.absolute_deadline_ms,
-                    u.super_admin, s.id, s.stepped_up_ms, s.created_ms
+                    u.super_admin, s.id, s.stepped_up_ms, s.created_ms, s.seen_ms
              FROM sessions s JOIN users u ON u.id = s.user_id
              WHERE s.token_digest = ?1 AND s.revoked_ms IS NULL
              AND s.idle_deadline_ms > ?2 AND s.absolute_deadline_ms > ?2
@@ -769,6 +830,7 @@ pub fn authenticate(conn: &Connection, presented: &Secret, now: UnixMillis) -> R
                 r.get::<_, [u8; 16]>(5)?,
                 r.get::<_, Option<i64>>(6)?,
                 r.get::<_, i64>(7)?,
+                r.get::<_, i64>(8)?,
             ))
         })
         .optional()?
@@ -781,25 +843,41 @@ pub fn authenticate(conn: &Connection, presented: &Secret, now: UnixMillis) -> R
         idle_deadline: UnixMillis(row.2),
         absolute_deadline: UnixMillis(row.3),
         created: UnixMillis(row.7),
+        seen: UnixMillis(row.8),
         stepped_up: row.6.map(UnixMillis),
     })
 }
 
 pub fn refresh_due(session: &Session, policy: Policy, now: UnixMillis) -> bool {
-    session.idle_deadline.0.saturating_sub(now.0) <= policy.idle_ms - policy.refresh_after_ms
-        && session.idle_deadline < session.absolute_deadline
+    now.0.saturating_sub(session.seen.0) >= policy.refresh_after_ms
 }
 
-pub fn refresh(store: &Store, presented: &Secret, policy: Policy, now: UnixMillis) -> Result<()> {
+/// Extends the session and notes the use. An unknown `address` leaves the last known one.
+pub fn refresh(
+    store: &Store,
+    presented: &Secret,
+    address: Option<IpAddr>,
+    policy: Policy,
+    now: UnixMillis,
+) -> Result<()> {
     let digest = presented.digest();
     store.writer().write(move |tx| {
         let user: Option<[u8; 16]> = tx
             .prepare_cached(
-                "UPDATE sessions SET idle_deadline_ms = MIN(?2 + ?3, absolute_deadline_ms)
+                "UPDATE sessions SET idle_deadline_ms = MIN(?2 + ?3, absolute_deadline_ms),
+                     seen_ms = MAX(seen_ms, ?2), address = COALESCE(?4, address)
                  WHERE token_digest = ?1 AND revoked_ms IS NULL AND idle_deadline_ms > ?2
                  RETURNING user_id",
             )?
-            .query_row(params![digest.0, now.0, policy.idle_ms], |r| r.get(0))
+            .query_row(
+                params![
+                    digest.0,
+                    now.0,
+                    policy.idle_ms,
+                    address.map(|address| address.to_string())
+                ],
+                |r| r.get(0),
+            )
             .optional()?;
         if let Some(user) = user {
             let user = UserId::from_bytes(user).map_err(|_| Error::Corrupt("user_id"))?;
@@ -1039,6 +1117,62 @@ pub struct SessionRecord {
     pub absolute_deadline: UnixMillis,
     pub stepped_up: Option<UnixMillis>,
     pub revoked: bool,
+}
+
+/// One browser an account is signed in with.
+#[derive(Debug, PartialEq, Eq)]
+pub struct SignedIn {
+    pub id: SessionId,
+    pub created: UnixMillis,
+    pub seen: UnixMillis,
+    pub address: Option<String>,
+    pub agent: Option<String>,
+}
+
+pub const MOST_SIGNED_IN: usize = 50;
+
+/// Served by `sessions_by_user`; the plan is asserted in `tests/local_auth.rs`.
+#[doc(hidden)]
+pub const SIGNED_IN: &str = "SELECT id, created_ms, seen_ms, address, agent FROM sessions
+     WHERE user_id = ?1 AND revoked_ms IS NULL AND idle_deadline_ms > ?3
+     ORDER BY id = ?2 DESC, seen_ms DESC, id LIMIT ?4";
+
+/// The live sessions of an account, `current` first and then the most recently used, at most `MOST_SIGNED_IN`.
+pub fn signed_in(
+    conn: &Connection,
+    user: UserId,
+    current: SessionId,
+    now: UnixMillis,
+) -> Result<Vec<SignedIn>> {
+    let mut stmt = conn.prepare_cached(SIGNED_IN)?;
+    let rows = stmt.query_map(
+        params![
+            user.as_bytes(),
+            current.as_bytes(),
+            now.0,
+            MOST_SIGNED_IN as i64
+        ],
+        |r| {
+            Ok((
+                r.get::<_, [u8; 16]>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get(3)?,
+                r.get(4)?,
+            ))
+        },
+    )?;
+    rows.map(|row| {
+        let (id, created, seen, address, agent) = row?;
+        Ok(SignedIn {
+            id: SessionId::from_bytes(id).map_err(|_| Error::Corrupt("session id"))?,
+            created: UnixMillis(created),
+            seen: UnixMillis(seen),
+            address,
+            agent,
+        })
+    })
+    .collect()
 }
 
 fn may_administer(conn: &Connection, authority: Authority, user: UserId) -> Result<()> {

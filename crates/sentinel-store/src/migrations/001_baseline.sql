@@ -154,7 +154,11 @@ CREATE TABLE sessions(
     revoked_ms INTEGER,
     id BLOB NOT NULL CHECK(length(id) = 16),
     stepped_up_ms INTEGER,
-    step_up_failures INTEGER NOT NULL DEFAULT 0 CHECK(step_up_failures >= 0)
+    step_up_failures INTEGER NOT NULL DEFAULT 0 CHECK(step_up_failures >= 0),
+    -- When it was last extended, which is at most a few minutes behind its last use, and from where.
+    seen_ms INTEGER NOT NULL,
+    address TEXT CHECK(length(address) <= 45),
+    agent TEXT CHECK(length(agent) BETWEEN 1 AND 64)
 ) WITHOUT ROWID;
 CREATE INDEX sessions_by_user ON sessions(user_id) WHERE revoked_ms IS NULL;
 CREATE UNIQUE INDEX sessions_by_id ON sessions(id);

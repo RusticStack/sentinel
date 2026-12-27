@@ -2,6 +2,7 @@
 
 mod archive;
 pub mod auth;
+mod browser;
 mod download_link;
 mod error_line;
 mod evidence;

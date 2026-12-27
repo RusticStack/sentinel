@@ -1,5 +1,5 @@
 use sentinel_auth::cookie;
-use sentinel_core::UnixMillis;
+use sentinel_core::{SessionId, UnixMillis};
 use sentinel_protocol::error::{ApiError, ErrorCode};
 use sentinel_store::{
     Error as StoreError,
@@ -13,7 +13,7 @@ use serde::Deserialize;
 use serde_json::json;
 
 use super::{
-    Reply, Route, body_limit, err, header, header_value, identify, ok, parse, store_error,
+    Reply, Route, body_limit, err, header, header_value, id, identify, ok, parse, store_error,
 };
 use crate::{State, auth::Via, http::Request};
 
@@ -30,6 +30,8 @@ pub(super) fn route(
 ) -> Option<Route> {
     Some(match (method, parts) {
         ("GET", ["api", "v1", "me", "security"]) => security(state, request),
+        ("GET", ["api", "v1", "me", "sessions"]) => sessions(state, request),
+        ("DELETE", ["api", "v1", "me", "sessions", session]) => end(state, request, session),
         ("POST", ["api", "v1", "mfa", "enroll"]) => enroll(state, request),
         ("POST", ["api", "v1", "mfa", "enroll", "confirm"]) => confirm(state, request),
         ("POST", ["api", "v1", "mfa", "recovery-codes"]) => recovery_codes(state, request),
@@ -122,6 +124,45 @@ fn security(state: &State, request: &mut Request) -> Route {
         })).collect::<Vec<_>>(),
         "github_link": state.github.get().is_some(),
     }))
+}
+
+fn sessions(state: &State, request: &mut Request) -> Route {
+    let (_, session, now) = browser_session(state, request, false)?;
+    let found = state
+        .store
+        .read(|c| local_auth::signed_in(c, session.user, session.id, now))
+        .map_err(store_error)?;
+    ok(json!({
+        "sessions": found.iter().map(|each| json!({
+            "id": each.id.to_string(),
+            "created_ms": each.created.0,
+            "last_seen_ms": each.seen.0,
+            "address": each.address,
+            "agent": each.agent,
+            "current": each.id == session.id,
+        })).collect::<Vec<_>>(),
+    }))
+}
+
+/// Needs no step-up: whoever finds a stranger in the list must get rid of them at once.
+fn end(state: &State, request: &mut Request, text: &str) -> Route {
+    let (presented, session, now) = browser_session(state, request, true)?;
+    let wanted: SessionId = id(text, "session")?;
+    if wanted == session.id {
+        local_auth::logout(&state.store, &presented, now).map_err(store_error)?;
+        return Ok(Reply::Json(
+            200,
+            json!({ "ok": true, "signed_out": true }),
+            vec![header("set-cookie", &cookie::clear(cookie::SESSION_COOKIE))],
+        ));
+    }
+    let authority = Authority::session(&session, state.sessions, now);
+    state
+        .store
+        .writer()
+        .write(move |tx| local_auth::revoke_session(tx, authority, session.user, wanted, now))
+        .map_err(store_error)?;
+    ok(json!({ "ok": true, "signed_out": false }))
 }
 
 #[derive(Deserialize, Default)]

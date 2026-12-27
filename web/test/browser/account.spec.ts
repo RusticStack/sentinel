@@ -187,13 +187,6 @@ test("a browser is signed out, and this one leads to signing in", async ({ page 
   await browsers.getByRole("button", { name: "Sign out Firefox on Linux" }).click();
   await page.getByRole("alertdialog", { name: "Sign out here?" }).getByRole("button", { name: "Sign out", exact: true }).click();
   await expect(page).toHaveURL(/\/login/);
-
-});
-
-test("a controller that lists no browsers is not taken for one that failed", async ({ page, fake }) => {
-  await fake("break", { match: "/me/sessions", status: 404, times: 9, body: { code: "not_found", message: "not found" } });
-  await page.goto("/account");
-  await expect(page.getByText("Sentinel cannot show yet in which browsers you are signed in.")).toBeVisible();
 });
 
 test("what cannot be read is not shown as absent", async ({ page, fake }) => {

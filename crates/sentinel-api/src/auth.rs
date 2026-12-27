@@ -1,3 +1,5 @@
+use std::net::IpAddr;
+
 use sentinel_auth::{
     cookie,
     oauth::{self, Bearer},
@@ -58,6 +60,8 @@ fn refused(e: StoreError) -> Refusal {
     }
 }
 
+/// `address` is asked for only when a session is extended, once in some minutes.
+///
 /// A present Authorization header that is not a Sentinel bearer is refused, never falling back to the cookie.
 pub fn identify(
     store: &Store,
@@ -66,6 +70,7 @@ pub fn identify(
     cookie_header: Option<&str>,
     csrf: Option<&str>,
     mutation: bool,
+    address: impl FnOnce() -> Option<IpAddr>,
     now: UnixMillis,
 ) -> Result<Identity, Refusal> {
     if let Some(header) = authorization {
@@ -111,7 +116,7 @@ pub fn identify(
         return Err(Refusal::Csrf);
     }
     if local_auth::refresh_due(&session, sessions, now) {
-        let _ = local_auth::refresh(store, &secret, sessions, now);
+        let _ = local_auth::refresh(store, &secret, address(), sessions, now);
     }
     let principal = session.principal();
     Ok(Identity {

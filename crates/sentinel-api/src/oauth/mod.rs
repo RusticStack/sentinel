@@ -388,6 +388,14 @@ pub(crate) fn client_of(state: &State, request: &Request) -> u128 {
     )
 }
 
+pub(crate) fn address_of(state: &State, request: &Request) -> Option<std::net::IpAddr> {
+    limit::client_address(
+        request.peer(),
+        routes::header_value(request, "x-forwarded-for"),
+        &state.trusted_proxies,
+    )
+}
+
 /// The key for a quota that reconnecting must not mint (client registrations): the proxy's address when
 /// it names no client, so everything behind it shares the quota.
 pub(crate) fn client_of_address(state: &State, request: &Request) -> u128 {
