@@ -81,4 +81,4 @@ Two consequences:
 
 If one leaked, replace it where it was issued, then here. `sentinel secret revoke-version NAME VERSION --tenant acme --repo app` destroys an old version; deleting the secret destroys all of them. Backups keep what they held. A deleted name can be used again, without its old bindings.
 
-Every change and every delivery is recorded with who, which version and which job, never with the value.
+Every change and every delivery is recorded with who, which version and which job, never with the value. The list of secrets shows who set the current version and when a job last got it.
