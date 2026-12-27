@@ -11,7 +11,7 @@ use std::{
     net::{IpAddr, SocketAddr, TcpListener, TcpStream},
     sync::{
         Arc, Condvar, Mutex,
-        atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering},
     },
     thread,
     time::{Duration, Instant},
@@ -21,7 +21,7 @@ use sentinel_auth::secret::Digest;
 use sentinel_cache::remote::{Need, Upload};
 use sentinel_core::{
     AttemptId, Event, Fence, JobId, PoolId, RepoId, RunId, RunnerLeaseId, TenantId, UnixMillis,
-    WorkerId,
+    WorkerId, vital,
 };
 use sentinel_protocol::limits::{MAX_ARTIFACT_BYTES, MAX_ARTIFACT_ENTRIES};
 use sentinel_protocol::logs::Frame;
@@ -30,7 +30,9 @@ use sentinel_store::{
     Store, artifacts, classes, dispatch, locks,
     logs::LogStore,
     objects::{self, Objects},
-    retention, skipped,
+    retention,
+    settings::PlacementOrder,
+    skipped,
     sweep::Swept,
     workers,
 };
@@ -619,7 +621,6 @@ impl<T> SpecDesk<T> {
 
 struct Inner {
     me: std::sync::OnceLock<std::sync::Weak<Inner>>,
-    source_destinations: Mutex<Arc<Vec<String>>>,
     source_app: Mutex<Option<Arc<sentinel_github::app::App>>>,
     specs: SpecDesk<SpecRequest>,
     source_key: Mutex<Option<Arc<sentinel_auth::sealed::Key>>>,
@@ -629,7 +630,6 @@ struct Inner {
     publications: Publications,
     storage: Mutex<Option<StoragePolicy>>,
     remote_budget: AtomicU64,
-    order: AtomicU8,
     last_storage: AtomicI64,
     /// The last UTC day whose per-tenant class snapshot is complete, and where an unfinished day's batches stop.
     snapshot_done: AtomicI64,
@@ -716,36 +716,6 @@ fn rank(standing: Standing) -> (i64, i64, i64) {
         standing.cpu_millis,
         standing.memory_bytes,
     )
-}
-
-/// How the sweep orders the free workers once hard admission has decided what each may take.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum PlacementOrder {
-    /// Earliest expected finish first (the default): the fastest eligible worker.
-    #[default]
-    Fastest,
-    /// Highest operator priority first, then earliest expected finish. The operator's priority
-    /// overrides speed and nothing else: the order only decides which free worker is asked first, and
-    /// a worker is asked to take only work that tenant, pool, architecture, OS, isolation, label,
-    /// disk, CPU and memory admission already let it have ([`dispatch::place_in_fleet`]).
-    Priority,
-}
-
-impl PlacementOrder {
-    pub fn parse(text: &str) -> Option<PlacementOrder> {
-        match text {
-            "fastest" => Some(PlacementOrder::Fastest),
-            "priority" => Some(PlacementOrder::Priority),
-            _ => None,
-        }
-    }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            PlacementOrder::Fastest => "fastest",
-            PlacementOrder::Priority => "priority",
-        }
-    }
 }
 
 /// The first thing that puts one worker ahead of the next in the order.
@@ -1360,11 +1330,7 @@ impl Inner {
     }
 
     fn placement_order(&self) -> PlacementOrder {
-        if self.order.load(Ordering::Relaxed) == PlacementOrder::Priority as u8 {
-            PlacementOrder::Priority
-        } else {
-            PlacementOrder::Fastest
-        }
+        self.store.settings().placement_order
     }
 
     /// The order the next placement round would use, from the same inputs and the same sort key as
@@ -2385,17 +2351,13 @@ impl Inner {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clone();
-        let destinations = self
-            .source_destinations
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone();
+        let settings = self.store.settings();
         for try_no in 0..SPEC_TRIES {
             match resolve_spec(
                 &self.store,
                 key.clone(),
                 app.as_ref(),
-                &destinations,
+                &settings.source_destinations,
                 worker,
                 attempt,
             ) {
@@ -3509,6 +3471,14 @@ impl From<sentinel_store::Error> for SpecFault {
     }
 }
 
+fn approved(destinations: &[String], binding: &sentinel_intake::source::Binding) -> bool {
+    sentinel_store::sources::destination_approved(
+        destinations,
+        &binding.metadata.binding.remote,
+        binding.forge.is_some(),
+    )
+}
+
 fn resolve_spec(
     store: &Store,
     key: Option<Arc<sentinel_auth::sealed::Key>>,
@@ -3528,7 +3498,7 @@ fn resolve_spec(
     let (mut context, bytes, binding, requires_secret_delivery, job) = store.read(|conn| {
         let tx = conn.unchecked_transaction()?;
         let c = dispatch::job_context(&tx, worker, attempt)?;
-        let bytes = dispatch::spec_bytes(&tx, worker, attempt)?;
+        let mut bytes = dispatch::spec_bytes(&tx, worker, attempt)?;
         let context = JobContext {
             source: None,
             source_valid_until: None,
@@ -3553,7 +3523,7 @@ fn resolve_spec(
             outputs: c.outputs,
             reuse_fresh: c.reuse_fresh,
         };
-        let spec = sentinel_pipeline::RunSpec::decode(&bytes)
+        let mut spec = sentinel_pipeline::RunSpec::decode(&bytes)
             .map_err(|_| StoreError::Corrupt("run spec"))?;
         let job_index = spec
             .pipeline
@@ -3561,14 +3531,13 @@ fn resolve_spec(
             .iter()
             .position(|job| job.name == context.job_name)
             .ok_or(StoreError::Corrupt("job spec index"))?;
-        let job_spec = &spec.pipeline.jobs[job_index];
-        let requires_secret_delivery = job_spec.spec.requires_secret_delivery();
+        let requires_secret_delivery = spec.pipeline.jobs[job_index]
+            .spec
+            .requires_secret_delivery();
         let binding = match sentinel_intake::source::lookup_conn(&tx, context.repo)? {
             None => None,
             Some(binding) => {
-                let authority = sentinel_protocol::source::remote(&binding.metadata.binding.remote)
-                    .ok_or(StoreError::Forbidden)?;
-                if !destinations.iter().any(|d| d == authority) {
+                if !approved(destinations, &binding) {
                     return Err(StoreError::Forbidden);
                 }
                 let now = UnixMillis::steady();
@@ -3577,6 +3546,13 @@ fn resolve_spec(
                     return Err(StoreError::Forbidden);
                 }
                 sources::validate_source(&tx, repo, &spec.source)?;
+                // A run recorded before the repository was renamed is fetched from where it is now.
+                if spec.source.repo != binding.metadata.binding.remote {
+                    spec.source
+                        .repo
+                        .clone_from(&binding.metadata.binding.remote);
+                    bytes = spec.encode().map_err(StoreError::Spec)?;
+                }
                 Some(binding)
             }
         };
@@ -3584,6 +3560,7 @@ fn resolve_spec(
         // looked up in the same transaction as the primary's grant: a repository this tenant does not hold,
         // one with no binding, or one the deployment's destination allowlist refuses is a refusal here.
         let (tenant, run) = (c.tenant, c.run);
+        let job_spec = &spec.pipeline.jobs[job_index];
         let history = job_spec.spec.history.label();
         let primary = sources::ResolvedSource {
             job_index: job_index as u32,
@@ -3603,9 +3580,7 @@ fn resolve_spec(
             let repo = sentinel_store::lookup::repo_by_name(&tx, tenant, &declared.repo)?;
             let binding =
                 sentinel_intake::source::lookup_conn(&tx, repo)?.ok_or(StoreError::Forbidden)?;
-            let authority = sentinel_protocol::source::remote(&binding.metadata.binding.remote)
-                .ok_or(StoreError::Forbidden)?;
-            if !destinations.iter().any(|d| d == authority)
+            if !approved(destinations, &binding)
                 || !binding.metadata.binding.allows(&declared.ref_name)
             {
                 return Err(StoreError::Forbidden);
@@ -3828,13 +3803,6 @@ pub struct Controller {
 }
 
 impl Controller {
-    pub fn set_source_destinations(&self, destinations: Vec<String>) {
-        *self
-            .inner
-            .source_destinations
-            .lock()
-            .unwrap_or_else(|p| p.into_inner()) = Arc::new(destinations);
-    }
     pub fn set_source_app(&self, app: Arc<sentinel_github::app::App>) {
         *self
             .inner
@@ -3863,12 +3831,6 @@ impl Controller {
         *self.inner.storage.lock().unwrap_or_else(|p| p.into_inner()) = Some(policy);
     }
 
-    /// Choose how free workers are ordered (default [`PlacementOrder::Fastest`]). Takes effect on the
-    /// next placement pass.
-    pub fn set_placement_order(&self, order: PlacementOrder) {
-        self.inner.order.store(order as u8, Ordering::Relaxed);
-    }
-
     pub fn set_remote_cache_budget(&self, bytes: u64) {
         self.inner.remote_budget.store(bytes, Ordering::Relaxed);
     }
@@ -3885,48 +3847,46 @@ impl Controller {
             return;
         }
         let watched = Arc::downgrade(&self.inner);
-        let _ = thread::Builder::new()
-            .name("sentinel-remote-cache-gc".into())
-            .spawn(move || {
-                loop {
-                    let Some(inner) = watched.upgrade() else {
-                        return;
-                    };
-                    let root = inner
-                        .remote_cache
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .clone();
-                    if let Some(root) = root {
-                        let swept = sentinel_cache::remote::sweep_store(
-                            &root,
-                            inner.remote_budget.load(Ordering::Relaxed),
-                            sentinel_cache::gc::DEFAULT_PASS_WORK,
-                            UnixMillis::now().0,
+        let _ = vital::spawn("sentinel-remote-cache-gc", move || {
+            loop {
+                let Some(inner) = watched.upgrade() else {
+                    return;
+                };
+                let root = inner
+                    .remote_cache
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone();
+                if let Some(root) = root {
+                    let swept = sentinel_cache::remote::sweep_store(
+                        &root,
+                        inner.remote_budget.load(Ordering::Relaxed),
+                        sentinel_cache::gc::DEFAULT_PASS_WORK,
+                        UnixMillis::now().0,
+                    );
+                    inner
+                        .stats
+                        .remote_cache_freed
+                        .fetch_add(swept.bytes_freed, Ordering::Relaxed);
+                    inner
+                        .stats
+                        .remote_cache_bytes
+                        .store(swept.bytes, Ordering::Relaxed);
+                    // A walk that stopped early saw only part of the store: its totals would understate every tenant.
+                    if swept.complete
+                        && let Err(e) = classes::report_remote_cache(&inner.store, &swept.repos)
+                    {
+                        tracing::warn!(
+                            event = "remote_cache_usage_unreported",
+                            error = %e,
+                            "the remote cache store's per-tenant totals were not written; the previous figures stay"
                         );
-                        inner
-                            .stats
-                            .remote_cache_freed
-                            .fetch_add(swept.bytes_freed, Ordering::Relaxed);
-                        inner
-                            .stats
-                            .remote_cache_bytes
-                            .store(swept.bytes, Ordering::Relaxed);
-                        // A walk that stopped early saw only part of the store: its totals would understate every tenant.
-                        if swept.complete
-                            && let Err(e) = classes::report_remote_cache(&inner.store, &swept.repos)
-                        {
-                            tracing::warn!(
-                                event = "remote_cache_usage_unreported",
-                                error = %e,
-                                "the remote cache store's per-tenant totals were not written; the previous figures stay"
-                            );
-                        }
                     }
-                    drop(inner);
-                    thread::sleep(REMOTE_SWEEP_INTERVAL);
                 }
-            });
+                drop(inner);
+                thread::sleep(REMOTE_SWEEP_INTERVAL);
+            }
+        });
     }
     pub fn start(
         store: Arc<Store>,
@@ -3934,6 +3894,17 @@ impl Controller {
         objects: Arc<Objects>,
         identity: Identity,
         listen: SocketAddr,
+    ) -> Result<Controller> {
+        Self::start_on(store, logs, objects, identity, bind(listen)?)
+    }
+
+    /// Starts on a socket from [`bind`], so that a process can claim its address before it changes anything.
+    pub fn start_on(
+        store: Arc<Store>,
+        logs: Arc<LogStore>,
+        objects: Arc<Objects>,
+        identity: Identity,
+        listener: TcpListener,
     ) -> Result<Controller> {
         let session_cap = admission::session_cap(MAX_SESSIONS)?;
         if session_cap < MAX_SESSIONS {
@@ -3962,7 +3933,6 @@ impl Controller {
                 "some attempts could not be settled at start; the dispatcher keeps trying them"
             );
         }
-        let listener = bind(listen)?;
         let addr = listener.local_addr()?;
         let waker = listener.try_clone()?;
         let pending = admission::Pending::default();
@@ -3985,7 +3955,6 @@ impl Controller {
         }
         let inner = Arc::new(Inner {
             me: std::sync::OnceLock::new(),
-            source_destinations: Mutex::new(Arc::new(Vec::new())),
             source_app: Mutex::new(None),
             specs: SpecDesk::new(),
             source_key: Mutex::new(None),
@@ -3995,7 +3964,6 @@ impl Controller {
             publications: Publications::default(),
             storage: Mutex::new(None),
             remote_budget: AtomicU64::new(sentinel_cache::remote::STORE_BUDGET_BYTES),
-            order: AtomicU8::new(PlacementOrder::Fastest as u8),
             last_storage: AtomicI64::new(0),
             snapshot_done: AtomicI64::new(-1),
             snapshot_resume: Mutex::new(None),
@@ -4023,21 +3991,17 @@ impl Controller {
         let _ = inner.me.set(Arc::downgrade(&inner));
         let acceptor = {
             let inner = Arc::clone(&inner);
-            thread::Builder::new()
-                .name("sentinel-link-accept".into())
-                .spawn(move || accept_loop(&inner, &listener))?
+            vital::spawn("sentinel-link-accept", move || {
+                accept_loop(&inner, &listener)
+            })?
         };
         let dispatcher = {
             let inner = Arc::clone(&inner);
-            thread::Builder::new()
-                .name("sentinel-dispatch".into())
-                .spawn(move || inner.dispatch_loop())?
+            vital::spawn("sentinel-dispatch", move || inner.dispatch_loop())?
         };
         let maintainer = {
             let inner = Arc::clone(&inner);
-            thread::Builder::new()
-                .name("sentinel-storage".into())
-                .spawn(move || inner.maintenance_loop())?
+            vital::spawn("sentinel-storage", move || inner.maintenance_loop())?
         };
         Ok(Controller {
             inner,
@@ -4101,14 +4065,6 @@ impl Controller {
         &self.inner.stats
     }
 
-    /// Whether the threads that accept workers, place attempts and maintain storage still run. They end before a
-    /// shutdown only by a panic.
-    pub fn running(&self) -> bool {
-        [&self.acceptor, &self.dispatcher, &self.maintainer]
-            .into_iter()
-            .all(|thread| thread.as_ref().is_some_and(|thread| !thread.is_finished()))
-    }
-
     pub fn shutdown(mut self, timeout: Duration) -> bool {
         self.inner.stop.store(true, Ordering::Release);
         self.inner.wake();
@@ -4125,9 +4081,6 @@ impl Controller {
             *flag.lock().unwrap_or_else(|p| p.into_inner()) = true;
             cv.notify_all();
         }
-        if let Some(handle) = self.maintainer.take() {
-            let _ = handle.join();
-        }
         let peers: Vec<Arc<Peer>> = self
             .inner
             .fleet
@@ -4140,19 +4093,26 @@ impl Controller {
             peer.sender.close();
         }
         let deadline = Instant::now() + timeout;
-        while self.inner.sessions.load(Ordering::Acquire) > 0 {
+        let drained = loop {
+            if self.inner.sessions.load(Ordering::Acquire) == 0 {
+                break true;
+            }
             if Instant::now() >= deadline {
-                return false;
+                break false;
             }
             thread::sleep(Duration::from_millis(5));
+        };
+        // Last: a pass that waits for a backup must not keep the workers from hearing that the controller leaves.
+        if let Some(handle) = self.maintainer.take() {
+            let _ = handle.join();
         }
-        true
+        drained
     }
 }
 
 /// Listens on `listen`. An address this host does not have yet, such as a VPN's before its interface is up at
 /// boot, is listened on all the same: the kernel serves it from the moment it exists.
-fn bind(listen: SocketAddr) -> std::io::Result<TcpListener> {
+pub fn bind(listen: SocketAddr) -> std::io::Result<TcpListener> {
     match TcpListener::bind(listen) {
         #[cfg(target_os = "linux")]
         Err(error) if error.kind() == std::io::ErrorKind::AddrNotAvailable => {

@@ -1,13 +1,11 @@
-# The web interface (docs/web-ui.md) beside `sentinel server`, on loopback
-# behind the reverse proxy that terminates TLS for the public origin (the
-# controller's `public_url`). Built with `pnpm -C web build` on the same
-# architecture; install the contents of web/.next/standalone as /opt/sentinel/web.
+# The web interface (docs/web-ui.md) beside the controller, on loopback behind the reverse proxy that terminates TLS for
+# the public address. `sentinel server install` writes this file as /etc/systemd/system/sentinel-web.service; the server
+# package carries the built interface and its Node. By hand, the account first:
 #
-#   useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin sentinel-web
+#   useradd --system --user-group --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin sentinel-web
 #
-# Its own account, never the controller's: this process parses requests from the
-# Internet and needs nothing on the host but its own code, so a flaw in it must
-# not reach the controller's database, master key or credentials.
+# Its own account, never the controller's: this process parses requests from the Internet and needs nothing on the host
+# but its own code, so a flaw in it must not reach the controller's database, master key or credentials.
 [Unit]
 Description=Sentinel web interface
 After=network.target sentinel-server.service
@@ -22,11 +20,10 @@ Environment=HOST=127.0.0.1
 Environment=PORT=3000
 # The controller's api_listen, as reached from this host.
 Environment=SENTINEL_API=http://127.0.0.1:7080
-# Behind the reverse proxy in examples/sentinel.nginx.conf or Caddyfile, which
-# overwrite X-Forwarded-For, so the controller can limit each client on its own
-# (docs/web-ui.md#client-addresses). Safe only while HOST is loopback:
-# Environment=SENTINEL_CLIENT_IP_HEADER=x-forwarded-for
-ExecStart=/usr/bin/node /opt/sentinel/web/server.mjs
+# The reverse proxy overwrites X-Forwarded-For, so the controller can limit each client on its own
+# (docs/web-ui.md#client-addresses). Safe only while HOST is loopback.
+Environment=SENTINEL_CLIENT_IP_HEADER=x-forwarded-for
+ExecStart=/opt/sentinel/current/web/bin/node /opt/sentinel/current/web/server.mjs
 Restart=on-failure
 RestartSec=2s
 UMask=0077

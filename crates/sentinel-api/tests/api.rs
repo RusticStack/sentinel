@@ -937,7 +937,7 @@ fn dispatch_status_cancel_rerun_and_logs_work_through_the_api() {
     let d = deployment();
     let auth = bearer(&d);
     let unpinned = serde_json::json!({
-        "pipeline": PIPELINE.replace("@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662", ":latest"),
+        "pipeline": PIPELINE.replace("docker.io/library/busybox@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662", "registry.internal/busybox:latest"),
         "source": { "repo": "https://github.com/o/r.git", "sha": "0123456789abcdef0123456789abcdef01234567" }
     });
     let (status, body) = call(
@@ -956,7 +956,7 @@ fn dispatch_status_cancel_rerun_and_logs_work_through_the_api() {
         body["message"]
             .as_str()
             .unwrap()
-            .contains("pinned by digest")
+            .contains("not a public address")
     );
     let broken = serde_json::json!({ "pipeline": "schema: 1\njobs: []", "source": { "repo": "x", "sha": "0123456789abcdef0123456789abcdef01234567" } });
     let (status, body) = call(
@@ -2066,7 +2066,7 @@ fn intake_routes_authenticate_deduplicate_and_report_explicitly() {
     );
     assert_eq!(
         (status, body["controlled"].as_str()),
-        (200, Some("repository_rebind_required")),
+        (200, Some("refresh_pending")),
         "{body}"
     );
     let revoked: bool = d
@@ -2079,7 +2079,7 @@ fn intake_routes_authenticate_deduplicate_and_report_explicitly() {
             )?)
         })
         .unwrap();
-    assert!(revoked, "the rename revoked the binding");
+    assert!(!revoked, "a rename takes nothing away");
     let (status, _) = call(
         &d,
         "POST",

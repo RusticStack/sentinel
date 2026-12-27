@@ -6,7 +6,7 @@
 #
 # Jobs run in containers started by the Podman inside this one, so the
 # container needs to run privileged (examples/compose.worker.yaml; what that
-# means and what was measured: docs/deployment.md#a-worker).
+# means: docs/deployment.md#a-worker).
 # A systemd unit on the host (examples/sentinel-worker.service) is the
 # better-isolated way to run a worker; use this where only containers are
 # allowed. BASE needs the glibc of the host the package was built on, or newer;

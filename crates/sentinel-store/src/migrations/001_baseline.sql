@@ -843,6 +843,8 @@ CREATE TABLE installations(
     lifecycle_version INTEGER NOT NULL DEFAULT 0,
     runner_permissions INTEGER NOT NULL DEFAULT 0 CHECK(runner_permissions BETWEEN 0 AND 3),
     write_permissions INTEGER NOT NULL DEFAULT 0 CHECK(write_permissions BETWEEN 0 AND 7),
+    -- Every repository of the installation, present and future, is added.
+    follow INTEGER NOT NULL DEFAULT 0 CHECK(follow IN (0, 1)),
     CHECK((tenant_id IS NULL) = (bound_ms IS NULL)),
     UNIQUE(provider, external_id)
 ) WITHOUT ROWID;
@@ -870,7 +872,6 @@ CREATE INDEX github_events_by_age ON github_events(created_ms);
 
 CREATE TABLE github_refresh(
     id BLOB PRIMARY KEY NOT NULL CHECK(length(id)=16),
-    kind INTEGER NOT NULL CHECK(kind IN (0,1)),
     seq INTEGER NOT NULL DEFAULT 1,
     next_ms INTEGER NOT NULL,
     attempts INTEGER NOT NULL DEFAULT 0
@@ -900,11 +901,20 @@ CREATE TABLE source_bindings(
     installation_id BLOB REFERENCES installations(id),
     forge_repo_id INTEGER CHECK(forge_repo_id > 0),
     updated_ms INTEGER NOT NULL,
+    -- 1: GitHub withdrew the access, so the binding returns when GitHub shows the repository again. A binding a person
+    -- removed has 0 and stays removed.
+    lost INTEGER NOT NULL DEFAULT 0 CHECK(lost IN (0, 1)),
+    -- The remotes the repository had before it was renamed on GitHub, newest first, as a JSON array: a run recorded
+    -- with one of them is still a run of this repository.
+    former TEXT NOT NULL DEFAULT '[]' CHECK(length(former) <= 4096),
     CHECK((installation_id IS NULL) = (forge_repo_id IS NULL)),
     FOREIGN KEY(tenant_id, repo_id) REFERENCES repos(tenant_id,id)
 ) WITHOUT ROWID;
+-- Only a live binding claims its GitHub repository, so an installation another tenant binds later can be used there.
 CREATE UNIQUE INDEX source_forge_repo ON source_bindings(installation_id,forge_repo_id)
-    WHERE installation_id IS NOT NULL;
+    WHERE installation_id IS NOT NULL AND revoked = 0;
+CREATE INDEX source_bindings_by_forge ON source_bindings(tenant_id, forge_repo_id)
+    WHERE forge_repo_id IS NOT NULL;
 CREATE TRIGGER source_owner_update BEFORE UPDATE ON source_bindings BEGIN
     SELECT RAISE(ABORT,'source ownership is immutable') WHERE
         NEW.repo_id != OLD.repo_id OR NEW.tenant_id != OLD.tenant_id;
@@ -958,6 +968,8 @@ CREATE TABLE webhook_deliveries(
     author TEXT CHECK(author IS NULL OR length(author) BETWEEN 1 AND 128),
     -- The account the webhook names as its sender, so that a person linked to it finds the runs it made.
     sender_id INTEGER CHECK(sender_id IS NULL OR sender_id > 0),
+    -- Why the delivery, or a pipeline it matched, did not run, in words for its author.
+    detail TEXT CHECK(detail IS NULL OR length(detail) BETWEEN 1 AND 1024),
     CHECK((state = 0) = (settled_ms IS NULL)),
     CHECK((state = 4) = (run_id IS NOT NULL)),
     FOREIGN KEY(tenant_id, repo_id) REFERENCES repos(tenant_id, id),
@@ -2282,6 +2294,15 @@ CREATE TABLE repo_usage(
     log_bytes INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY(tenant_id, repo_id)
 ) WITHOUT ROWID;
+
+-- What an administrator decided about the deployment: one JSON document that holds only what differs from the defaults
+-- (`settings::Settings`). `storage_defaults`, `artifact_classes` and `auto_join_domains` are derived from it, for the statements and
+-- triggers that need them in SQL.
+CREATE TABLE settings(
+    id INTEGER PRIMARY KEY CHECK(id = 1),
+    body TEXT NOT NULL CHECK(json_valid(body)),
+    updated_ms INTEGER NOT NULL
+);
 
 CREATE TABLE storage_defaults(
     id INTEGER PRIMARY KEY CHECK(id = 1),

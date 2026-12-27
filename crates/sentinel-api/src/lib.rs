@@ -5,6 +5,7 @@ pub mod auth;
 mod download_link;
 mod evidence;
 mod excerpt;
+mod first_pipeline;
 mod github;
 mod github_app;
 mod http;
@@ -18,6 +19,7 @@ mod outcomes;
 mod preview;
 mod reason;
 mod refresh;
+mod repositories;
 mod routes;
 mod secret_routes;
 mod streams;
@@ -33,7 +35,7 @@ use std::{
     time::Duration,
 };
 
-use sentinel_core::{RunnerClass, UserId};
+use sentinel_core::UserId;
 use sentinel_link::controller::Handle;
 use sentinel_store::{Store, logs::LogStore, objects::Objects};
 
@@ -132,27 +134,18 @@ pub struct Config {
     pub trusted_proxies: Vec<TrustedProxy>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AutoJoinRule {
-    pub domain: String,
-    pub organization: String,
-}
-
 #[derive(Clone, Debug, Default)]
 pub struct Options {
-    pub auto_join: Vec<AutoJoinRule>,
     pub mail: Option<Arc<sentinel_mail::Resend>>,
     /// The GitHub App in force and the one-click manifest flow ([`GithubAppSetup`]).
     pub github_app: GithubAppSetup,
     /// What a machine needs to become a worker of this controller.
     pub worker_setup: Option<Arc<WorkerSetup>>,
-    /// The runner-mode classes this deployment serves (`runner-classes.json`).
-    pub runner_classes: Arc<[RunnerClass]>,
     /// How often the storage-notice pass looks for a threshold crossing (default 60 s); a test shortens it.
     pub notices_every: Option<std::time::Duration>,
     /// How often the test-outcome pass reads finished attempts' reports (default 60 s); a test shortens it.
     pub outcomes_every: Option<std::time::Duration>,
-    /// Reads a source file for an excerpt; without it there are none.
+    /// Reads repositories; without it there are no excerpts and nothing to say of a repository's files.
     pub sources: Option<Sources>,
 }
 
@@ -166,9 +159,10 @@ impl std::fmt::Debug for Sources {
     }
 }
 
+/// Requests that wait for a Git server, GitHub or a registry at once. They hold no handler permit while they wait.
+pub(crate) const LOOKUPS: usize = 4;
+
 pub(crate) struct State {
-    pub auto_join: Vec<AutoJoinRule>,
-    pub runner_classes: Arc<[RunnerClass]>,
     pub mail: Option<Arc<sentinel_mail::Resend>>,
     pub worker_setup: Option<Arc<WorkerSetup>>,
     pub worker_downloads: Arc<AtomicUsize>,
@@ -200,6 +194,10 @@ pub(crate) struct State {
     pub requests: metrics::Requests,
     pub refresh: refresh::Refresh,
     pub excerpts: excerpt::Excerpts,
+    pub lookups: Arc<AtomicUsize>,
+    pub sources: Option<Sources>,
+    /// Shared with the intake, so a tag means one image to both.
+    pub images: Arc<sentinel_intake::Images>,
 }
 
 #[derive(Default)]
@@ -290,6 +288,16 @@ impl Server {
 
     pub fn start_with(config: Config, options: Options) -> std::io::Result<Server> {
         let listener = std::net::TcpListener::bind(config.listen)?;
+        Server::start_on(listener, config, options)
+    }
+
+    /// Starts on a socket the caller bound to `config.listen`, so that a process can claim its address before it
+    /// changes anything.
+    pub fn start_on(
+        listener: std::net::TcpListener,
+        config: Config,
+        options: Options,
+    ) -> std::io::Result<Server> {
         let addr = listener.local_addr()?;
         let issuer = match &config.public_url {
             Some(url) => url.trim_end_matches('/').to_owned(),
@@ -338,9 +346,11 @@ impl Server {
             streams::Tune::DEFAULT,
         )?);
         let goodbye = Goodbye(Arc::clone(&streams));
+        let images = options.sources.as_ref().map_or_else(
+            || Arc::new(sentinel_intake::Images::of_store(Arc::clone(&config.store))),
+            |sources| Arc::clone(sources.0.images()),
+        );
         let state = Arc::new(State {
-            auto_join: options.auto_join,
-            runner_classes: options.runner_classes,
             mail: options.mail,
             worker_setup: options.worker_setup,
             worker_downloads: Arc::default(),
@@ -369,7 +379,10 @@ impl Server {
             exchanges: Outbound::default(),
             requests: metrics::Requests::default(),
             refresh,
-            excerpts: excerpt::Excerpts::new(options.sources),
+            lookups: Arc::default(),
+            images,
+            excerpts: excerpt::Excerpts::new(options.sources.clone()),
+            sources: options.sources,
         });
         let conns = http::listen(
             listener,
@@ -392,11 +405,6 @@ impl Server {
 
     pub fn issuer(&self) -> &str {
         &self.issuer
-    }
-
-    /// Whether connections are still accepted. The acceptor ends before a shutdown only by a panic.
-    pub fn running(&self) -> bool {
-        self.conns.running()
     }
 
     pub fn shutdown(self) {

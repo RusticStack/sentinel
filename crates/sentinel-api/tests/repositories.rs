@@ -1,0 +1,777 @@
+//! From a bound GitHub App to a run without a command line: repositories listed and added, a first pipeline offered and
+//! opened as a pull request, and a compile error read where the person looks. GitHub is the double whose answers have the
+//! shape of its recorded ones; the Git server is a table of what each remote holds.
+
+#[path = "../../sentinel-intake/tests/registry/mod.rs"]
+mod registry;
+
+use std::{
+    assert_matches,
+    collections::HashMap,
+    path::Path,
+    sync::{Arc, Mutex},
+};
+
+use sentinel_core::{
+    DeliveryId, RunnerPermissions, TenantId, UnixMillis, WritePermissions,
+    auth::{Namespace, Permissions, Principal, Role},
+};
+use sentinel_git::{Error as GitError, FetchedFile, Overview, RefTip};
+use sentinel_github::{fake::FakeGithub, workflows::PIPELINE_BRANCH};
+use sentinel_intake::{
+    Fetch, FileRequest, ListRequest, Lister, Outcome, Resolver,
+    poll::TipRequest,
+    resolve::{AncestryRequest, MergeRequest},
+};
+use sentinel_link::{controller::Controller, identity::Identity};
+use sentinel_store::{
+    Durability, Store,
+    auth::{self, NamespaceKind},
+    intake, local_auth, registration, sources_forge,
+};
+use serde_json::{Value, json};
+
+const PASSWORD: &str = "correct horse battery staple";
+const INSTALLATION: u64 = 42;
+const ACCOUNT: u64 = 73;
+const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
+const LATER: &str = "89abcdef0123456789abcdef0123456789abcdef";
+const TENANT: &str = "/api/v1/tenants/acme";
+const SECRET: &str = "s3cret-deploy-token";
+
+/// What each remote's default branch holds.
+#[derive(Default)]
+struct Shown(Mutex<HashMap<String, Overview>>);
+
+impl Shown {
+    fn put(&self, remote: &str, file: Option<&str>, root: &[&str]) {
+        self.0.lock().unwrap().insert(
+            remote.to_owned(),
+            Overview {
+                branch: Some("main".into()),
+                commit: COMMIT.into(),
+                file: file.map(|text| text.as_bytes().to_vec()),
+                root: root.iter().map(|name| (*name).to_owned()).collect(),
+            },
+        );
+    }
+}
+
+struct Remotes(Arc<Shown>);
+
+impl Fetch for Remotes {
+    fn file_at(&self, request: FileRequest<'_>) -> Result<FetchedFile, GitError> {
+        let shown = self.0.0.lock().unwrap();
+        let bytes = shown
+            .get(request.remote)
+            .and_then(|found| found.file.clone());
+        bytes.map_or(Err(GitError::Missing), |bytes| {
+            Ok(FetchedFile {
+                commit: request.sha.to_owned(),
+                bytes,
+            })
+        })
+    }
+
+    fn merge_at(&self, _: MergeRequest<'_>) -> Result<FetchedFile, GitError> {
+        Err(GitError::Merge)
+    }
+
+    fn is_ancestor(&self, _: AncestryRequest<'_>) -> Result<bool, GitError> {
+        Ok(false)
+    }
+
+    fn overview(&self, request: FileRequest<'_>) -> Result<Option<Overview>, GitError> {
+        assert!(request.access.is_some());
+        Ok(self.0.0.lock().unwrap().get(request.remote).cloned())
+    }
+}
+
+struct NoRefs;
+
+impl Lister for NoRefs {
+    fn refs(&self, _: &ListRequest<'_>) -> Result<Vec<RefTip>, GitError> {
+        Ok(Vec::new())
+    }
+
+    fn tip(&self, _: &TipRequest<'_>) -> Result<Option<RefTip>, GitError> {
+        Ok(None)
+    }
+}
+
+struct Deployment {
+    dir: tempfile::TempDir,
+    store: Arc<Store>,
+    _controller: Controller,
+    server: Option<sentinel_api::Server>,
+    github: FakeGithub,
+    registry: registry::Registry,
+    shown: Arc<Shown>,
+    resolver: Arc<Resolver>,
+    base: String,
+}
+
+impl Drop for Deployment {
+    fn drop(&mut self) {
+        if let Some(server) = self.server.take() {
+            server.shutdown();
+        }
+    }
+}
+
+/// A throwaway RSA key: the App only signs a JWT the fake never verifies.
+fn test_key() -> &'static str {
+    static KEY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    KEY.get_or_init(|| {
+        let out = std::process::Command::new("openssl")
+            .args(["genpkey", "-algorithm", "RSA"])
+            .args(["-pkeyopt", "rsa_keygen_bits:2048"])
+            .output()
+            .expect("the openssl CLI must be installed to generate the test-only App key");
+        assert!(out.status.success(), "openssl genpkey failed");
+        String::from_utf8(out.stdout).expect("PEM is ASCII")
+    })
+}
+
+fn key(dir: &Path) -> sentinel_auth::sealed::Key {
+    sentinel_auth::sealed::Key::load(&dir.join("master.key")).unwrap()
+}
+
+/// The organization `account` installed the App with `permissions` and the tenant `acme` holds the installation.
+fn deployment_with(writes: WritePermissions) -> Deployment {
+    let dir = tempfile::tempdir().unwrap();
+    sentinel_auth::sealed::Key::create(&dir.path().join("master.key")).unwrap();
+    let store =
+        Arc::new(Store::open(dir.path().join("metadata.sqlite"), Durability::Normal).unwrap());
+    let logs = Arc::new(sentinel_store::logs::LogStore::open(dir.path().join("logs")).unwrap());
+    let now = UnixMillis::now();
+    let root = local_auth::bootstrap(&store, "root", "Root", PASSWORD.as_bytes(), now).unwrap();
+    let tenant = TenantId::new();
+    let owner = Principal::new(root, Permissions::ALL, None, None);
+    store
+        .writer()
+        .write(move |tx| {
+            let slug = Namespace::parse("acme").unwrap();
+            auth::create_namespace(tx, owner, tenant, slug, NamespaceKind::Organization, now)?;
+            auth::set_membership(tx, owner, tenant, root, Role::TenantAdmin)?;
+            let installation = sources_forge::refresh(
+                tx,
+                sources_forge::Snapshot {
+                    external_id: INSTALLATION,
+                    account_id: ACCOUNT,
+                    login: "account",
+                    personal: false,
+                    suspended: false,
+                    permissions_valid: true,
+                    runner: RunnerPermissions::NONE,
+                    write: writes,
+                    expected: 0,
+                },
+                now,
+            )?;
+            registration::bind_installation_trusted(tx, installation, tenant, now)
+        })
+        .unwrap();
+    sentinel_store::settings::change(
+        &store,
+        registration::Authority::HostLocal,
+        json!({ "source_destinations": ["https://configured.example"] }),
+        now,
+    )
+    .unwrap();
+    let objects = Arc::new(sentinel_store::objects::Objects::open(dir.path()).unwrap());
+    let controller = Controller::start(
+        Arc::clone(&store),
+        Arc::clone(&logs),
+        Arc::clone(&objects),
+        Identity::generate("controller").unwrap(),
+        "127.0.0.1:0".parse().unwrap(),
+    )
+    .unwrap();
+    let github = FakeGithub::start("unused-oauth-secret");
+    github.add_installation(
+        INSTALLATION,
+        &json!({
+            "id": INSTALLATION,
+            "app_id": 1,
+            "account": {"id": ACCOUNT, "login": "account", "type": "Organization"},
+            "suspended_at": null,
+            "permissions": {"checks": "write", "contents": "write", "pull_requests": "write"},
+        })
+        .to_string(),
+    );
+    let app = Arc::new(
+        sentinel_github::app::App::new(1, test_key())
+            .unwrap()
+            .with_endpoint(&github.base())
+            .unwrap(),
+    );
+    let shown = Arc::new(Shown::default());
+    let registry = registry::Registry::start();
+    let resolver = Arc::new(
+        Resolver::new(
+            Arc::clone(&store),
+            Some(Arc::new(key(dir.path()))),
+            Some(Arc::clone(&app)),
+            Arc::new(Remotes(Arc::clone(&shown))),
+            Arc::new(NoRefs),
+            dir.path().join("work"),
+            sentinel_intake::resolve::Config::default(),
+        )
+        .unwrap()
+        .with_images(Arc::new(sentinel_intake::Images::of_origin(
+            &registry.origin,
+        ))),
+    );
+    let server = sentinel_api::Server::start_with(
+        sentinel_api::Config {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            store: Arc::clone(&store),
+            logs,
+            objects,
+            controller: controller.handle(),
+            secret_key: Some(Arc::new(key(dir.path()))),
+            sessions: local_auth::Policy::default(),
+            github_webhook_secret: None,
+            intake: None,
+            public_url: None,
+            github_sign_in: None,
+            trusted_proxies: sentinel_api::TrustedProxy::loopback(),
+        },
+        sentinel_api::Options {
+            github_app: sentinel_api::GithubAppSetup {
+                web_url: github.base(),
+                api_url: github.base(),
+                sign_in_endpoints: github.endpoints(),
+                current: Some(app).into(),
+                source: Some(sentinel_api::AppSource::Files),
+                on_activate: None,
+            },
+            sources: Some(sentinel_api::Sources(Arc::clone(&resolver))),
+            ..sentinel_api::Options::default()
+        },
+    )
+    .unwrap();
+    let base = format!("http://{}", server.local_addr());
+    let deployment = Deployment {
+        dir,
+        store,
+        _controller: controller,
+        server: Some(server),
+        github,
+        registry,
+        shown,
+        resolver,
+        base,
+    };
+    for (id, name, pushed) in [
+        (91, "widget", "2026-12-24T10:00:00Z"),
+        (92, "docs", "2026-12-25T10:00:00Z"),
+        (93, "attic", "2020-01-01T10:00:00Z"),
+    ] {
+        deployment.publish(id, ACCOUNT, name, pushed);
+    }
+    // Something of another account that GitHub lists for the installation all the same.
+    deployment.publish(94, 999, "foreign", "2026-12-25T10:00:00Z");
+    deployment
+}
+
+fn deployment() -> Deployment {
+    deployment_with(WritePermissions::ALL)
+}
+
+impl Deployment {
+    fn publish(&self, id: u64, owner: u64, name: &str, pushed: &str) {
+        let login = if owner == ACCOUNT { "account" } else { "other" };
+        self.github.add_repository(
+            id,
+            &json!({
+                "id": id,
+                "name": name,
+                "full_name": format!("{login}/{name}"),
+                "owner": {"id": owner, "login": login},
+                "clone_url": remote(name),
+                "default_branch": "main",
+                "private": true,
+                "fork": false,
+                "archived": name == "attic",
+                "pushed_at": pushed,
+            })
+            .to_string(),
+        );
+    }
+
+    fn call(&self, who: &Session, method: &str, path: &str, body: Value) -> (u16, Value) {
+        let (status, _, body) = self.exchange(who.headers(), method, path, &body);
+        (status, body)
+    }
+
+    fn get(&self, who: &Session, path: &str) -> (u16, Value) {
+        self.call(who, "GET", path, Value::Null)
+    }
+
+    fn exchange(
+        &self,
+        headers: [(&str, &str); 2],
+        method: &str,
+        path: &str,
+        body: &Value,
+    ) -> (u16, Option<String>, Value) {
+        let agent = ureq::Agent::new_with_config(
+            ureq::Agent::config_builder()
+                .http_status_as_error(false)
+                .allow_non_standard_methods(true)
+                .build(),
+        );
+        let mut request = ureq::http::Request::builder()
+            .uri(format!("{}{path}", self.base))
+            .method(method)
+            .header("content-type", "application/json");
+        for (name, value) in headers.into_iter().filter(|(_, value)| !value.is_empty()) {
+            request = request.header(name, value);
+        }
+        let body = if body.is_null() {
+            String::new()
+        } else {
+            body.to_string()
+        };
+        let response = agent.run(request.body(body).unwrap()).unwrap();
+        let status = response.status().as_u16();
+        let cookie = response
+            .headers()
+            .get("set-cookie")
+            .map(|value| value.to_str().unwrap().to_owned());
+        let text = response.into_body().read_to_string().unwrap();
+        assert!(!text.contains(SECRET), "an answer holds the credential");
+        (
+            status,
+            cookie,
+            serde_json::from_str(&text).unwrap_or(Value::Null),
+        )
+    }
+
+    fn sign_in(&self) -> Session {
+        let login = json!({"username": "root", "password": PASSWORD});
+        let none = [("cookie", ""), ("x-sentinel-csrf", "")];
+        let (status, cookie, body) = self.exchange(none, "POST", "/api/v1/login", &login);
+        assert_eq!(status, 200, "{body}");
+        Session(
+            cookie.unwrap().split(';').next().unwrap().to_owned(),
+            body["csrf"].as_str().unwrap().to_owned(),
+        )
+    }
+
+    fn step_up(&self, who: &Session) {
+        let proof = json!({"method": "password", "code": PASSWORD});
+        let (status, body) = self.call(who, "POST", "/api/v1/step-up", proof);
+        assert_eq!(status, 200, "{body}");
+    }
+
+    fn installation(&self, who: &Session) -> String {
+        let (status, body) = self.get(who, &format!("{TENANT}/github/installations"));
+        assert_eq!(status, 200, "{body}");
+        body["installations"][0]["id"].as_str().unwrap().to_owned()
+    }
+
+    fn add(&self, who: &Session, ids: &[u64]) -> (u16, Value) {
+        let body = json!({"installation": self.installation(who), "repositories": ids});
+        self.call(who, "POST", &format!("{TENANT}/github/repositories"), body)
+    }
+
+    /// A signed push GitHub delivers, resolved as the intake lane does.
+    fn push(&self, id: u64, commit: &str) -> Outcome {
+        let store = &self.store;
+        let push = json!({
+            "ref": "refs/heads/main",
+            "before": "0".repeat(40),
+            "after": commit,
+            "installation": {"id": INSTALLATION},
+            "repository": {"id": id},
+            "head_commit": {"message": "Add CI", "author": {"name": "Ada"}},
+        })
+        .to_string();
+        let secret = b"a-webhook-secret-value";
+        let tag = aws_lc_rs::hmac::sign(
+            &aws_lc_rs::hmac::Key::new(aws_lc_rs::hmac::HMAC_SHA256, secret),
+            push.as_bytes(),
+        );
+        let hex: String = tag.as_ref().iter().map(|b| format!("{b:02x}")).collect();
+        let accepted = sentinel_intake::ingest::github(
+            store,
+            secret,
+            "push",
+            Some(&format!("push-{commit}-{id}")),
+            Some(&format!("sha256={hex}")),
+            push.as_bytes(),
+            UnixMillis::now(),
+        )
+        .unwrap();
+        let sentinel_intake::Github::Ingested(accepted) = accepted else {
+            panic!("{accepted:?}");
+        };
+        let id: DeliveryId = accepted.id;
+        store
+            .writer()
+            .write(move |tx| intake::resolve_due(tx, UnixMillis::now(), 10))
+            .unwrap();
+        let delivery = store.read(move |c| intake::get(c, id)).unwrap();
+        self.resolver.resolve(&delivery, UnixMillis::now()).unwrap()
+    }
+}
+
+fn remote(name: &str) -> String {
+    let login = if name == "foreign" {
+        "other"
+    } else {
+        "account"
+    };
+    format!("https://github.com/{login}/{name}.git")
+}
+
+/// A browser session, its CSRF token beside it.
+struct Session(String, String);
+
+impl Session {
+    fn headers(&self) -> [(&str, &str); 2] {
+        [("cookie", &self.0), ("x-sentinel-csrf", &self.1)]
+    }
+}
+
+fn reason(body: &Value) -> &str {
+    body["details"]["reason"].as_str().unwrap_or_default()
+}
+
+#[test]
+fn a_repository_goes_from_the_list_to_a_run_through_the_interface() {
+    let d = deployment();
+    let who = d.sign_in();
+    let list = format!("{TENANT}/github/repositories");
+    let (status, body) = d.get(&who, &list);
+    assert_eq!(status, 200, "{body}");
+    let names: Vec<&str> = body["repositories"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|repo| repo["full_name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["account/docs", "account/widget", "account/attic"]);
+    assert!(body["repositories"][1]["added"].is_null());
+
+    let (status, body) = d.add(&who, &[91]);
+    assert_eq!(
+        (status, &body["repositories"][0]["name"]),
+        (200, &json!("widget"))
+    );
+    assert_eq!(d.add(&who, &[91]).1["repositories"][0]["state"], "already");
+    assert_eq!(d.get(&who, &list).1["repositories"][1]["added"], "widget");
+    let (status, body) = d.add(&who, &[93]);
+    assert_eq!((status, reason(&body)), (409, "archived"));
+    let (status, body) = d.add(&who, &[94]);
+    assert_eq!((status, reason(&body)), (409, "not_visible"));
+
+    // What it lacks is said, with something that fits.
+    d.shown.put(&remote("widget"), None, &["Cargo.toml", "src"]);
+    d.github.commit_files(
+        "account",
+        "widget",
+        COMMIT,
+        &[("Cargo.toml", "100644", b"[package]")],
+    );
+    d.github.push("account", "widget", "main", COMMIT);
+    let page = format!("{TENANT}/repos/widget/pipeline");
+    let (status, body) = d.get(&who, &page);
+    assert_eq!((status, &body["state"]), (200, &json!("missing")));
+    assert_eq!(body["starters"][0]["id"], "rust");
+    assert_eq!(
+        body["network"], false,
+        "no worker gives jobs the network yet"
+    );
+    assert_eq!(
+        body["pull_request"],
+        json!({"allowed": true, "missing": []})
+    );
+    assert_eq!(
+        body["new_file_url"],
+        "https://github.com/account/widget/new/main?filename=.sentinel.yml"
+    );
+    let text = body["starters"][0]["text"].as_str().unwrap().to_owned();
+
+    // The pull request, once the person proved who they are; a second one updates it.
+    let propose = format!("{page}/pull-request");
+    let (status, body) = d.call(&who, "POST", &propose, json!({ "text": text }));
+    assert_eq!((status, &body["details"]["step_up"]), (403, &json!(true)));
+    d.step_up(&who);
+    let (status, body) = d.call(&who, "POST", &propose, json!({ "text": text }));
+    assert_eq!(
+        (status, &body["pull_request"]["state"]),
+        (200, &json!("opened")),
+        "{body}"
+    );
+    let edited = text.replace("--workspace", "--all");
+    let (_, body) = d.call(&who, "POST", &propose, json!({ "text": edited }));
+    assert_eq!(body["pull_request"]["state"], "updated");
+    let head = d
+        .github
+        .branch("account", "widget", PIPELINE_BRANCH)
+        .unwrap();
+    let files = d.github.files(&head);
+    assert!(
+        files
+            .iter()
+            .any(|(path, _, text)| path == ".sentinel.yml" && *text == edited)
+    );
+    assert!(
+        files
+            .iter()
+            .any(|(path, _, _)| path == ".github/workflows/Cargo.toml"),
+        "the rest stays"
+    );
+    assert_eq!(d.github.pull_requests().len(), 1);
+
+    // Merged: the push becomes a run whose image is the one the tag named then.
+    let digest = format!("sha256:{}", "a".repeat(64));
+    d.registry.tag("library/rust:1", &digest);
+    d.shown.put(
+        &remote("widget"),
+        Some(&edited),
+        &["Cargo.toml", ".sentinel.yml"],
+    );
+    let Outcome::Dispatched { run, .. } = d.push(91, LATER) else {
+        panic!("no run");
+    };
+    let (_, body) = d.get(&who, &format!("/api/v1/runs/{run}/sources"));
+    assert_eq!(body["images"][0]["image"], "rust:1");
+    assert_eq!(body["images"][0]["digest"], digest);
+    let (_, body) = d.get(&who, &page);
+    assert_eq!(body["state"], "valid");
+    assert_eq!(body["pipelines"], json!([{"name": null, "jobs": ["test"]}]));
+}
+
+#[test]
+fn a_compile_error_is_read_with_its_line_in_the_interface() {
+    let d = deployment();
+    let who = d.sign_in();
+    d.add(&who, &[91]);
+    let broken = "schema: 1\non: [push]\njobs:\n  test:\n    image: busybox:1\n    steps: [{id: s, run: 'true'}]\n    timeuot: 5m\n";
+    d.shown
+        .put(&remote("widget"), Some(broken), &[".sentinel.yml"]);
+    let (_, body) = d.get(&who, &format!("{TENANT}/repos/widget/pipeline"));
+    assert_eq!(body["state"], "invalid");
+    assert_eq!(body["error"]["line"], 7);
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("timeuot")
+    );
+
+    assert_matches!(
+        d.push(91, LATER),
+        Outcome::Failed {
+            reason: "pipeline_invalid",
+            ..
+        }
+    );
+    let (status, body) = d.get(&who, &format!("{TENANT}/repos/widget/deliveries"));
+    let row = &body["deliveries"][0];
+    assert_eq!((status, &row["reason"]), (200, &json!("pipeline_invalid")));
+    assert!(
+        row["detail"].as_str().unwrap().starts_with("line 7: "),
+        "{row}"
+    );
+    assert_eq!(row["subject"], "Add CI");
+
+    let propose = format!("{TENANT}/repos/widget/pipeline/pull-request");
+    d.step_up(&who);
+    let (status, body) = d.call(&who, "POST", &propose, json!({ "text": broken }));
+    assert_eq!(
+        (status, &body["details"]["line"]),
+        (400, &json!(7)),
+        "{body}"
+    );
+}
+
+#[test]
+fn a_removed_repository_returns_with_its_name_and_a_followed_account_says_so() {
+    let d = deployment();
+    let who = d.sign_in();
+    let (_, added) = d.add(&who, &[91, 92]);
+    let source = format!("{TENANT}/repos/widget/source");
+    let (status, body) = d.call(&who, "DELETE", &source, Value::Null);
+    assert_eq!(status, 200, "{body}");
+    let (_, body) = d.get(&who, &source);
+    assert_eq!(
+        (&body["revoked"], &body["removed"]),
+        (&json!(true), &json!("removed"))
+    );
+    let (_, listed) = d.get(&who, &format!("{TENANT}/github/repositories"));
+    assert_eq!(listed["repositories"][1]["known"], "widget");
+    assert!(listed["repositories"][1]["added"].is_null());
+    let (_, again) = d.add(&who, &[91]);
+    assert_eq!(
+        again["repositories"][0]["repository"],
+        added["repositories"][0]["repository"]
+    );
+
+    let installation = format!("{TENANT}/github/installations/{}", d.installation(&who));
+    let (status, body) = d.call(&who, "PUT", &installation, json!({"follow": true}));
+    assert_eq!((status, &body["follow"]), (200, &json!(true)));
+    assert_eq!(body["repositories"], 2);
+    let due = d
+        .store
+        .read(|c| sentinel_store::github_events::due(c, UnixMillis::now()))
+        .unwrap();
+    assert!(
+        due.is_some(),
+        "GitHub is asked at once, not in five minutes"
+    );
+
+    let (status, _) = d.call(&who, "DELETE", &installation, Value::Null);
+    assert_eq!(status, 403, "releasing an account needs a fresh proof");
+    d.step_up(&who);
+    let (status, body) = d.call(&who, "DELETE", &installation, Value::Null);
+    assert_eq!(status, 200, "{body}");
+    let (_, body) = d.get(&who, &source);
+    assert_eq!(body["removed"], "access_lost");
+}
+
+#[test]
+fn a_repository_of_any_git_server_is_added_with_a_credential_nobody_reads_back() {
+    let d = deployment();
+    let who = d.sign_in();
+    let repos = format!("{TENANT}/repos");
+    let body = json!({"name": "tool", "source": {
+        "remote": "https://git.example.com/team/tool.git",
+        "credential": {"kind": "https", "username": "deploy", "secret": SECRET},
+        "polling": {"interval_ms": 60_000, "refs": ["refs/heads/main"]},
+    }});
+    let (status, refused) = d.call(&who, "POST", &repos, body.clone());
+    assert_eq!(
+        (status, &refused["details"]["step_up"]),
+        (403, &json!(true))
+    );
+    d.step_up(&who);
+    let (status, refused) = d.call(&who, "POST", &repos, body.clone());
+    assert_eq!((status, reason(&refused)), (409, "destination_not_allowed"));
+    let destination = refused["details"]["destination"].clone();
+    assert_eq!(destination, "https://git.example.com");
+    let approved = json!({ "source_destinations": ["https://configured.example", destination] });
+    let (status, changed) = d.call(&who, "PATCH", "/api/v1/admin/settings", approved);
+    assert_eq!(status, 200, "{changed}");
+    let (status, created) = d.call(&who, "POST", &repos, body.clone());
+    assert_eq!(status, 201, "{created}");
+    let (status, taken) = d.call(&who, "POST", &repos, body);
+    assert_eq!((status, taken["code"].as_str()), (409, Some("conflict")));
+
+    let source = format!("{repos}/tool/source");
+    let (_, held) = d.get(&who, &source);
+    assert_eq!(held["polling"]["interval_ms"], 60_000);
+    assert_eq!(held["allowed_refs"], json!(["refs/heads/*", "refs/tags/*"]));
+
+    // The stored credential stays through a change, except to another server.
+    let change = json!({"version": 1, "allowed_refs": ["refs/heads/main"], "polling": null});
+    let (status, held) = d.call(&who, "PUT", &source, change.clone());
+    assert_eq!((status, &held["version"]), (200, &json!(2)), "{held}");
+    assert!(held["polling"].is_null());
+    let (status, stale) = d.call(&who, "PUT", &source, change);
+    assert_eq!((status, reason(&stale)), (409, "version"));
+    let moved = json!({"version": 2, "remote": "https://configured.example/team/tool.git"});
+    let (status, refused) = d.call(&who, "PUT", &source, moved);
+    assert_eq!(status, 400, "{refused}");
+    let access = d.store.read(|c| {
+        let repo = created["id"].as_str().unwrap().parse().unwrap();
+        let tenant = sentinel_store::sources::repo_tenant(c, repo)?;
+        sentinel_store::sources::issue(c, tenant, repo, &key(d.dir.path()), UnixMillis::now())
+    });
+    let sentinel_protocol::source::Credential::Https { secret, .. } = &access.unwrap().credential
+    else {
+        panic!("the credential is gone");
+    };
+    assert_eq!(secret, SECRET);
+
+    let (_, token) = d.call(&who, "POST", &format!("{source}/hook-token"), Value::Null);
+    assert!(
+        token["url"]
+            .as_str()
+            .unwrap()
+            .contains("/api/v1/intake/rep_"),
+        "{token}"
+    );
+    let page = format!("{repos}/tool/pipeline");
+    d.shown
+        .put("https://git.example.com/team/tool.git", None, &["go.mod"]);
+    let (_, body) = d.get(&who, &page);
+    assert_eq!(body["starters"][0]["id"], "go");
+    assert!(
+        body["starters"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("on: [push]")
+    );
+    assert!(body["pull_request"].is_null());
+    let text = body["starters"][0]["text"].clone();
+    let (status, body) = d.call(
+        &who,
+        "POST",
+        &format!("{page}/pull-request"),
+        json!({ "text": text }),
+    );
+    assert_eq!((status, reason(&body)), (409, "not_github"));
+
+    // Allowed no more: what was added from it is not read either.
+    let fewer = json!({ "source_destinations": ["https://configured.example"] });
+    let (status, _) = d.call(&who, "PATCH", "/api/v1/admin/settings", fewer);
+    assert_eq!(status, 200);
+    let (status, body) = d.get(&who, &page);
+    assert_eq!((status, reason(&body)), (409, "no_source"));
+}
+
+#[test]
+fn an_installation_that_may_not_write_offers_the_text_alone() {
+    let d = deployment_with(WritePermissions::grants(true, false, false));
+    let who = d.sign_in();
+    d.step_up(&who);
+    d.add(&who, &[91]);
+    d.shown.put(&remote("widget"), None, &["README.md"]);
+    let page = format!("{TENANT}/repos/widget/pipeline");
+    let (_, body) = d.get(&who, &page);
+    assert_eq!(
+        body["pull_request"],
+        json!({"allowed": false, "missing": ["pull_requests"]})
+    );
+    let text = body["starters"][0]["text"].clone();
+    let (status, body) = d.call(
+        &who,
+        "POST",
+        &format!("{page}/pull-request"),
+        json!({ "text": text }),
+    );
+    assert_eq!((status, reason(&body)), (409, "permissions"));
+    assert!(d.github.pull_requests().is_empty());
+}
+
+#[test]
+fn a_run_started_by_hand_may_name_an_image_by_tag() {
+    let d = deployment();
+    let who = d.sign_in();
+    d.add(&who, &[91]);
+    let runs = format!("{TENANT}/repos/widget/runs");
+    let pipeline = "schema: 1\non: [manual]\njobs:\n  a: {image: \"busybox:1\", steps: [{id: s, run: 'true'}]}\n";
+    let body = json!({"pipeline": pipeline, "source": {"repo": remote("widget"), "sha": COMMIT}});
+    let (status, refused) = d.call(&who, "POST", &runs, body.clone());
+    assert_eq!(status, 400, "{refused}");
+    assert!(
+        refused["message"]
+            .as_str()
+            .unwrap()
+            .contains("jobs.a.image"),
+        "{refused}"
+    );
+    d.registry.down(Some(503));
+    assert_eq!(d.call(&who, "POST", &runs, body.clone()).0, 502);
+    d.registry.down(None);
+    d.registry
+        .tag("library/busybox:1", &format!("sha256:{}", "b".repeat(64)));
+    let (status, created) = d.call(&who, "POST", &runs, body);
+    assert_eq!(status, 201, "{created}");
+}

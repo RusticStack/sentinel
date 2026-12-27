@@ -157,7 +157,13 @@ jobs:
     )
     .unwrap();
     controller.set_source_key(Arc::new(sealing));
-    controller.set_source_destinations(vec!["https://git.example:8443".into()]);
+    sentinel_store::settings::change(
+        &store,
+        sentinel_store::registration::Authority::HostLocal,
+        serde_json::json!({ "source_destinations": ["https://git.example:8443"] }),
+        UnixMillis::now(),
+    )
+    .unwrap();
     Deployment {
         _dir: dir,
         store,
@@ -340,4 +346,31 @@ fn a_bound_source_reaches_a_current_worker_with_its_credential_and_event() {
     assert_eq!(context.event.key, "manual");
     assert!(context.event.base_ref.is_none());
     assert!(context.event.pr_number.is_none());
+}
+
+#[test]
+fn a_run_from_before_a_rename_is_fetched_from_where_the_repository_is_now() {
+    let d = deployment();
+    let moved = REMOTE.replace("/repo.git", "/renamed.git");
+    assert_ne!(moved, REMOTE);
+    let (now, before) = (moved.clone(), format!("[\"{REMOTE}\"]"));
+    d.store
+        .writer()
+        .write(move |tx| {
+            tx.execute(
+                "UPDATE source_bindings SET former = ?2,
+                    binding = CAST(json_set(CAST(binding AS TEXT), '$.remote', ?1) AS BLOB)",
+                [now, before],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let (context, bytes) = first_spec(&d);
+    let access = context.expect("the job starts").source.unwrap();
+    let spec = RunSpec::decode(&bytes).unwrap();
+    assert_eq!(access.binding.remote, moved);
+    assert_eq!(
+        spec.source.repo, moved,
+        "the worker fetches only the bound remote"
+    );
 }

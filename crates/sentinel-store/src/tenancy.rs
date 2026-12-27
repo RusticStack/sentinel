@@ -19,6 +19,8 @@ pub fn epoch(conn: &Connection, tenant: TenantId) -> Result<i64> {
         .ok_or(Error::NotFound)
 }
 
+/// Belongs in every transaction that changes who may act in the tenant: a stream authorizes once and looks again only
+/// when this number moves.
 pub(crate) fn bump_epoch(tx: &Transaction<'_>, tenant: TenantId) -> Result<()> {
     let changed = tx.execute(
         "UPDATE tenants SET authz_epoch = authz_epoch + 1 WHERE id = ?1",
@@ -96,6 +98,7 @@ pub fn suspend(
             )?;
             done.jobs_canceled += 1;
         } else {
+            // A worker holds it: only that worker's report may end it.
             done.jobs_cancel_requested += 1;
         }
     }

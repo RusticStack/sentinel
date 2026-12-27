@@ -1,171 +1,75 @@
-# Onboarding
+# From an empty machine to the first run
 
-The path from an empty host to a first run, a first failure read and a first restore, in the order an operator meets them. Each step names the command or page, links the document that holds its contract, and says what has been verified. This is V03's text; the end-to-end walk on a fresh host is **not run yet** ([Verification](#verification)).
+You need a Linux machine with systemd for the controller, a name that leads to it (`ci.example.com` below), and a machine for jobs, which can be the same one.
 
-Two ways through the first steps exist and are equivalent: the host-local `sentinel admin` commands (authority is filesystem access to the controller's data directory, Linux `server` binary only) and the web interface. `D` below is the controller's data directory (`/var/lib/sentinel` under the shipped unit).
+## 1. Install the controller
 
-| Step | What | Contract |
-|---|---|---|
-| [1](#1-install-and-start-the-controller) | Install and start the controller | [deployment](deployment.md) |
-| [2](#2-first-administrator) | First administrator | [admission](admission.md#first-run-setup) |
-| [3](#3-tenant-pool-and-members) | Tenant, pool and members | [tenancy](tenancy.md) |
-| [4](#4-github-app-and-repositories) | GitHub App and repositories, or a generic Git source | [GitHub App](github-app.md), [sources](sources.md) |
-| [5](#5-enroll-a-worker) | Enroll a worker | [workers](workers.md) |
-| [6](#6-sign-in-from-the-cli-and-mcp) | Sign in from the CLI and MCP | [CLI](cli.md#authentication-and-profiles), [MCP](mcp.md) |
-| [7](#7-a-secret) | A secret | [secrets](secrets.md) |
-| [8](#8-a-run) | A run | [pipeline schema](pipeline-schema.md), [intake](intake.md) |
-| [9](#9-inspect-a-failure) | Inspect a failure | [CLI](cli.md#commands) |
-| [10](#10-back-up-and-restore) | Back up and restore | [backup](backup.md) |
-
-## 1. Install and start the controller
-
-Verify the release archive ([releasing](releasing.md)), then install it as [a systemd service](deployment.md#the-controller-as-a-systemd-service) or [a container](deployment.md#the-controller). Before the first start, create the master key as the service account: it seals source credentials, secrets and the GitHub App's keys, and it is backed up separately from the database ([backup](backup.md#the-master-key)).
+Download the server package of the release for the machine's architecture and check it ([releasing](releasing.md)). Then:
 
 ```sh
-runuser -u sentinel -- /opt/sentinel/bin/sentinel admin key create --data-dir /var/lib/sentinel
-# validates the configuration and every file it names, starts nothing; run it as the account that owns them
-runuser -u sentinel -- /opt/sentinel/bin/sentinel server --config /etc/sentinel/server.toml --data-dir /var/lib/sentinel --check
-systemctl enable --now sentinel-server
+tar -xzf sentinel-<version>-x86_64-linux-server.tar.gz
+sudo sentinel-*/bin/sentinel server install --public-url https://ci.example.com --caddy
 ```
 
-For anything beyond a loopback trial, put the controller behind [a TLS reverse proxy](deployment.md#tls-and-a-reverse-proxy) and set `public_url` to that origin: the session cookie, OAuth sign-in and the GitHub App all depend on it. A deployment with no public name follows [fully local operation](deployment.md#fully-local-operation) instead and skips the GitHub parts of step 4.
+```text
+checked   Ubuntu 24.04, x86_64, systemd, git, ports free
+placed    sentinel 0.2.0-1f0c…
+started   sentinel-server.service
+started   sentinel-web.service
+proxy     Caddy answers for ci.example.com. It obtains the certificate once the name leads here and ports 80 and 443 are open
+workers   connect to port 7443; open it in this machine's firewall
+backup    none yet: name a directory on another disk in /etc/sentinel/server.toml (docs/backup.md)
+setup     https://ci.example.com/setup
+token     5f0e…   (works for an hour; a restart of the service writes a new one to /var/lib/sentinel/setup-token)
+```
 
-## 2. First administrator
+Leave `--caddy` out if you have a reverse proxy already: the installer then prints what to put into it. [Deployment](deployment.md) says what is on the machine and what the options are.
 
-A controller with no super administrator is in setup mode. Pick one:
+## 2. Set it up
 
-- **Web wizard.** The controller writes a one-time token to `D/setup-token` (mode `0600`) and logs one `setup_required` line. Open the web interface, paste the token and choose the administrator, the registration policy and the instance name ([first-run setup without a shell](configuration.md#first-run-setup-without-a-shell)).
-- **Host.** `printf '%s' "$PASSWORD" | sentinel admin bootstrap --data-dir D --username root`. The password is read from standard input; no subcommand takes one as an argument. It closes the same latch and voids an open wizard token.
-
-`sentinel admin status --data-dir D` reports the super administrators and their `usr_` identifiers, which later `--actor` flags need. `sentinel admin recover --data-dir D --username root` resets a lost password on the host.
-
-## 3. Tenant, pool and members
+Open the setup link, paste the token, and choose the administrator, who may register, and the first organization. From a shell instead:
 
 ```sh
-sentinel admin tenant create --data-dir D --slug acme                 # prints the tnt_ identifier
-sentinel admin pool create   --data-dir D --name default --tenant acme
-sentinel admin invite create --data-dir D --tenant acme --role admin  # reader, operator or admin; prints the secret once
+printf '%s' "$PASSWORD" | sudo sentinel admin bootstrap --username root
+sudo sentinel admin tenant create --slug acme
 ```
 
-A super administrator is **not** a member of a tenant: API reads under `/tenants/acme/…` answer `not_found` for it until the account joins, so issue yourself an invitation (or use the tenant's own administrator) before step 6. With mail delivery configured, `--email ADDRESS` queues the message instead of printing the secret ([admission](admission.md)). Who may register and who may create organizations is `sentinel admin policy show|set` (`invite-only` is the default registration policy).
+## 3. Connect repositories
 
-## 4. GitHub App and repositories
+**GitHub.** Under GitHub App, one click registers an App of your own, and installing it on GitHub brings its repositories in ([GitHub App](github-app.md#the-flow)). GitHub has to reach `https://ci.example.com`.
 
-**GitHub.** With `public_url` set, the master key present and none of `github-app.json`, `github-webhook.json` or `github-sign-in.json` in `D`, a platform administrator with a recent [step-up](step-up.md) creates the App from the web interface: GitHub registers it from a manifest, the controller seals its key, client secret and webhook secret, and the installation is bound to the tenant ([one-click GitHub App setup](github-app.md#the-flow)). The file-based alternative, and the only one for GitHub Enterprise Server, is [GitHub ingress](deployment.md#github-ingress). Repositories of a bound installation are then bound to sources ([sources](sources.md)).
-
-**Any other Git remote.** A source is created and bound on the host, and its events arrive through the `post-receive` hook or bounded polling:
+**Any other Git server.** Approve its host, then bind each repository; the binding is described in [sources](sources.md#commands):
 
 ```sh
-sentinel admin source create --data-dir D --actor usr_… --tenant tnt_… --name app
-sentinel admin source bind --data-dir D --actor usr_… --repo rep_… --expected 0 < binding.json
-sentinel admin source hook-token --data-dir D --actor usr_… --repo rep_…
+sudo sentinel admin settings set source_destinations '["https://git.example.com"]'
+sudo sentinel admin source create --tenant tnt_… --name app
+sudo sentinel admin source bind --repo rep_… --expected 0 < binding.json
+sudo sentinel admin source hook-token --repo rep_…      # for examples/hooks/post-receive
 ```
 
-The binding JSON (remote, allowed refs, pipeline path, trust and credential) is described in [sources](sources.md#commands); a remote is `https://` or `ssh://` only. [`examples/hooks/post-receive`](../examples/hooks/post-receive) is the hook.
+## 4. Add a machine
 
-A pull request from a fork is ignored by native intake (`fork_pr`); that is a [support limit](../README.md#what-it-does), not a setting to change during onboarding.
+On the Workers page choose **Add worker** and paste the command it shows on the machine. The page says when it is ready ([workers](workers.md)). The organization needs a pool; the page makes one, or `sudo sentinel admin pool create --name default --tenant acme`.
 
-## 5. Enroll a worker
+## 5. Run something
 
-On the Workers page choose **Add worker**, a pool and a name, and paste the command it shows on the machine that will run jobs. It installs the worker as a systemd service, connects it and says when it is ready ([workers](workers.md)). Without the page:
+Commit a `.sentinel.yml` ([pipelines](pipeline-schema.md)) and push:
 
-```sh
-sentinel admin worker enroll --data-dir D --pool default > secret-file   # on the controller
-
-curl -fsSLo install.sh https://ci.example.com/api/v1/worker/install.sh                                     # on the machine
-sudo sh install.sh install --name build-1 < secret-file
+```yaml
+schema: 1
+on: [push, pull_request]
+jobs:
+  test:
+    image: docker.io/library/rust:1-slim@sha256:…
+    steps:
+      - run: cargo test
 ```
 
-Confirm with `sentinel admin worker list --data-dir D --pool default` or, once signed in, `sentinel workers list`. `systemctl status sentinel-worker` on the machine says why it cannot run jobs, if it cannot.
+`sentinel pipeline validate .sentinel.yml` checks it on any machine. The run is on the first page a few seconds after the push. If it is not, `sudo sentinel admin intake list --repo rep_…` says what became of the push.
 
-Jobs have no network unless the worker sets `job_network = "egress"`.
+## 6. Before you rely on it
 
-## 6. Sign in from the CLI and MCP
-
-```sh
-sentinel auth login --server https://ci.example.com          # browser, authorization code with PKCE
-sentinel auth login --server https://ci.example.com --device # approve a short code on another device
-sentinel context use acme
-sentinel auth status
-sentinel doctor
-```
-
-The default scopes are `runs:read runs:write logs:read artifacts:read cache:read`; ask for others with `--scope` (step 7 needs `secrets:write`). Automation uses a [service account](cli.md#service-accounts) grant, or a host-issued credential: `sentinel admin token issue --data-dir D --user root --name ci --scope read,run --tenant acme` prints the secret once.
-
-MCP over stdio reuses the profile: sign in, then have the MCP client start `sentinel mcp`. Stdio never opens a browser itself. Remote clients use the deployment's `{issuer}/mcp` endpoint with OAuth ([MCP](mcp.md#streamable-http)); which client registrations are accepted is `sentinel admin policy set --data-dir D --oauth-client-registration off|metadata|open` (`metadata` is the default).
-
-## 7. A secret
-
-```sh
-sentinel auth login --server https://ci.example.com --scope "runs:read runs:write logs:read secrets:write"
-sentinel secret set DEPLOY_TOKEN --repo app --file ./token     # or --stdin, or the hidden prompt
-sentinel secret bind DEPLOY_TOKEN --repo app --job deploy
-```
-
-A value is never an argument and cannot be read back. A job receives a secret only through a binding; `--from-tenant` binds a tenant-wide secret (one set without `--repo`), which must first be allowed in the repository with `sentinel secret allow NAME --repo REPO`. Which runs receive bound secrets is in [secrets](secrets.md#who-may-cause-a-delivery): a manual dispatch whose pipeline declares secrets is refused.
-
-## 8. A run
-
-Commit a `.sentinel.yml` and check it offline on any platform:
-
-```sh
-sentinel pipeline validate .sentinel.yml
-sentinel pipeline explain .sentinel.yml
-```
-
-A push or pull request on a bound repository starts a run through intake. A manual run is:
-
-```sh
-sentinel run dispatch --repo app --pipeline .sentinel.yml --source https://git.example.com/acme/app.git --sha <commit>
-sentinel wait RUN          # exit 0 passed, 8 finished otherwise, 7 deadline
-```
-
-Images are pinned `name@sha256:…`; a host without outbound network needs them in the worker account's Podman store beforehand ([fully local operation](deployment.md#fully-local-operation)).
-
-## 9. Inspect a failure
-
-```sh
-sentinel status RUN                         # the run and its jobs
-sentinel log show ATTEMPT [--step N]        # the log as the job wrote it
-sentinel log search ATTEMPT --text "error"
-sentinel cache show ATTEMPT                 # hit or miss reason per cache record
-sentinel queue                              # waiting jobs and why each is waiting
-sentinel job rerun JOB
-```
-
-The same views are on the run page of the web interface, and through MCP's bounded diagnosis tools ([MCP](mcp.md#bounded-diagnosis-and-rerun)). On the controller host, without a session, `sentinel admin logs --data-dir D --attempt ATTEMPT` prints an attempt's log, and `sentinel admin diagnostics --data-dir D` prints a sanitized bundle of a stopped controller's data directory.
-
-## 10. Back up and restore
-
-A running controller backs itself up on its `[backup]` schedule (`dir` outside the data directory); a stopped one is backed up from the host. Keep `master.key` somewhere else:
-
-```sh
-sentinel admin backup create --data-dir D --to /mnt/backup/sentinel   # controller stopped
-sentinel admin backup verify --dir /mnt/backup/sentinel
-sentinel admin backup rpo    --dir /mnt/backup/sentinel               # exit 2 when the newest is older than --limit-secs (3600)
-```
-
-Rehearse a restore on a replacement directory before relying on it. The target must be empty and the controller must not run:
-
-```sh
-sentinel admin restore --from /mnt/backup/sentinel --key /secure/master.key --data-dir /var/lib/sentinel
-sentinel server --config /etc/sentinel/server.toml
-```
-
-What a restore keeps and loses is in [restoring](backup.md#restoring). Upgrades follow [upgrades](upgrades.md): `sentinel admin upgrade check --data-dir D` first, on a stopped controller.
-
-## Verification
-
-**The whole path has not been walked end to end on a fresh host.** That walk closes V03 in Wave 6; until then this page is a guide assembled from the per-area documents, and each step's evidence is the evidence of the document it links.
-
-| Step | Recorded evidence | Not run |
-|---|---|---|
-| 1, 3, 5, 8 (host commands, generic Git source over SSH, one worker, one run) | The local-mode check on the reference host ([fully local operation](deployment.md#checking-it)) | A second machine, an `https://` source |
-| 2 (web wizard) | [web interface](web-ui.md#verification) | On a deployed controller behind the shipped proxy configuration |
-| 4 (GitHub App) | Tests against a loopback GitHub double ([GitHub App](github-app.md#verification)) | The real github.com pages (owner prerequisite X3) |
-| 5 (install command) | `crates/sentinel/tests/worker_install`, `crates/sentinel-api/tests/worker_enrollment.rs` | A real systemd host per distribution |
-| 6 (CLI and MCP sign-in) | [CLI](cli.md#verification) | A desktop browser launch and real MCP clients (X7) |
-| 10 (restore) | [backup](backup.md#tests) | The drill at the 100 GiB objective (R04, Wave 2) |
-| 1 to 10 as one sequence | **None. Blocked by: Wave 6's needs (every earlier wave)** | Everything |
-
-Limits an operator meets on this path are collected in [support limits](../README.md#what-it-does).
+- **Back up** to another disk or machine, keep `master.key` somewhere else, and restore once to see that it works ([backup](operate.md#back-up)).
+- **Watch** `/api/v1/ready` and the metrics ([monitoring](operate.md#metrics)).
+- **Sign in from the command line** with `sentinel auth login --server https://ci.example.com` ([CLI](cli.md#authentication-and-profiles)), and from an MCP client ([MCP](mcp.md)).
+- **Know the limits**: [support limits](../README.md#what-it-does).

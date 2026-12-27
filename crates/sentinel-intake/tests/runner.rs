@@ -127,17 +127,20 @@ fn fixture() -> Fixture {
             Ok(())
         })
         .unwrap();
-    let classes: Arc<[RunnerClass]> = vec![
-        RunnerClass::parse(CLASS).unwrap(),
-        RunnerClass::parse("sentinel-4vcpu-ubuntu-2404-arm").unwrap(),
-    ]
-    .into();
+    sentinel_store::settings::change(
+        &store,
+        sentinel_store::registration::Authority::HostLocal,
+        serde_json::json!({
+            "source_destinations": ["https://github.com"],
+            "runners": { "classes": [CLASS, "sentinel-4vcpu-ubuntu-2404-arm"] },
+        }),
+        UnixMillis::now(),
+    )
+    .unwrap();
     let resolver = Resolver::new(
         Arc::clone(&store),
         Some(key),
         None,
-        Arc::from(vec!["https://github.com".to_owned()]),
-        classes,
         Arc::new(NoFetch),
         Arc::new(sentinel_intake::GitLister),
         dir.path().join("work"),

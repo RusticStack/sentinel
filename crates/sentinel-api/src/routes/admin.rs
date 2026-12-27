@@ -1,5 +1,5 @@
 use sentinel_core::{
-    PoolId, RepoId, TenantId, UnixMillis, UserId,
+    PoolId, TenantId, UnixMillis, UserId,
     auth::{Namespace, Permissions, Role, Scopes},
 };
 use sentinel_protocol::{
@@ -9,7 +9,7 @@ use sentinel_protocol::{
 use sentinel_store::{
     auth as authz, classes, local_auth, lookup, mfa, notices, operations,
     registration::{self, DeploymentPolicy, InstallationBinding, Registration, TenantCreation},
-    retention, sources, tenancy, views,
+    retention, settings, tenancy, views,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -131,6 +131,8 @@ pub(super) fn route(
         ) => decide(state, request, user, *action == "approve"),
         ("GET", ["api", "v1", "admin", "policy"]) => get_policy(state, request),
         ("PUT", ["api", "v1", "admin", "policy"]) => set_policy(state, request),
+        ("GET", ["api", "v1", "admin", "settings"]) => get_settings(state, request),
+        ("PATCH", ["api", "v1", "admin", "settings"]) => change_settings(state, request),
         ("GET", ["api", "v1", "admin", "pools"]) => list_pools(state, request),
         ("POST", ["api", "v1", "admin", "pools"]) => create_pool(state, request),
         ("PUT" | "DELETE", ["api", "v1", "admin", "pools", pool, "grants", slug]) => {
@@ -143,10 +145,6 @@ pub(super) fn route(
         }
         ("PUT", ["api", "v1", "tenants", slug, "membership-source"]) => {
             set_backing(state, request, slug)
-        }
-        ("POST", ["api", "v1", "tenants", slug, "repos"]) => create_repo(state, request, slug),
-        ("GET", ["api", "v1", "tenants", slug, "repos", name, "source"]) => {
-            source(state, request, slug, name)
         }
         ("PUT", ["api", "v1", "tenants", slug, "repos", name, "grants", user]) => {
             repo_grant(state, request, slug, name, user)
@@ -905,6 +903,33 @@ fn set_policy(state: &State, request: &mut Request) -> Route {
     ok(policy_json(policy))
 }
 
+fn get_settings(state: &State, request: &Request) -> Route {
+    platform(state, request, false)?;
+    ok(settings_json(state))
+}
+
+fn change_settings(state: &State, request: &mut Request) -> Route {
+    let who = platform(state, request, true)?;
+    let patch: Value = parse(&body(request)?)?;
+    let limits = settings::change(&state.store, who.authority(), patch, UnixMillis::now())
+        .map_err(store_error)?;
+    state.objects.set_deployment(limits);
+    ok(settings_json(state))
+}
+
+/// `sized` is what a quota nobody stated is on this disk, also while one is stated: a form shows it as what an empty field means.
+fn settings_json(state: &State) -> Value {
+    let (tenant, personal) = settings::sized(&state.store);
+    json!({
+        "settings": *state.store.settings(),
+        "defaults": settings::Settings::default(),
+        "sized": {
+            "tenant_quota_bytes": tenant,
+            "personal_quota_bytes": personal,
+        },
+    })
+}
+
 fn list_pools(state: &State, request: &Request) -> Route {
     let who = platform(state, request, false)?;
     let pools = state
@@ -1163,84 +1188,6 @@ fn set_member(state: &State, request: &mut Request, slug: &str, user: &str, put:
         "user": member.to_string(),
         "role": role.map(role_name),
     }))
-}
-
-#[derive(Deserialize)]
-struct RepoBody {
-    name: String,
-}
-
-/// Hook secrets are set host-locally, so their credentials never cross the API.
-fn create_repo(state: &State, request: &mut Request, slug: &str) -> Route {
-    let who = tenant_admin(state, request, true)?;
-    let body: RepoBody = parse(&body(request)?)?;
-    let valid = !body.name.is_empty()
-        && body.name.len() <= 128
-        && body
-            .name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
-    if !valid {
-        return Err(err(
-            ErrorCode::InvalidRequest,
-            "name must be 1-128 letters, digits, '-', '_' or '.'",
-        ));
-    }
-    let repo = RepoId::new();
-    let principal = who.principal;
-    let (slug, name) = (slug.to_owned(), body.name.clone());
-    state
-        .store
-        .writer()
-        .write(move |tx| {
-            let tenant = authz::member_tenant_by_slug(tx, principal, &slug)?;
-            authz::create_repo(tx, principal, tenant, repo, &name, UnixMillis::now())
-        })
-        .map_err(|e| match e {
-            sentinel_store::Error::Sqlite(_) => {
-                err(ErrorCode::Conflict, "repository name already taken")
-            }
-            e => store_error(e),
-        })?;
-    Ok(Reply::Json(
-        201,
-        json!({ "id": repo.to_string(), "name": body.name }),
-        Vec::new(),
-    ))
-}
-
-fn source(state: &State, request: &Request, slug: &str, name: &str) -> Route {
-    let who = identify(state, request, false)?;
-    auth::require_scope(&who, Scopes::RUNS_READ)?;
-    let (slug, name) = (slug.to_owned(), name.to_owned());
-    let meta = state
-        .store
-        .read(|c| {
-            let tenant = lookup::tenant_by_slug(c, &slug)?;
-            let repo = lookup::repo_by_name(c, tenant, &name)?;
-            match sources::metadata(c, who.principal, repo) {
-                Ok(meta) => Ok(Some(meta)),
-                Err(sentinel_store::Error::NotFound) => {
-                    authz::require_repo(c, who.principal, repo, Permissions::READ)?;
-                    Ok(None)
-                }
-                Err(e) => Err(e),
-            }
-        })
-        .map_err(store_error)?;
-    ok(match meta {
-        None => json!({ "bound": false }),
-        Some(m) => json!({
-            "bound": true,
-            "remote": m.binding.remote,
-            "allowed_refs": m.binding.allowed_refs,
-            "pipeline_path": m.binding.pipeline_path,
-            "trust_pinned": !m.binding.trust.is_empty(),
-            "version": m.version,
-            "revoked": m.revoked,
-            "github_repository_id": m.forge.map(|(_, id)| id),
-        }),
-    })
 }
 
 #[derive(Deserialize)]
