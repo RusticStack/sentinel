@@ -197,7 +197,7 @@ that `needs` the producer read them from their own context ([worker protocol](pr
 ## Streaming publication
 
 An artifact declared `when: step:<id>` publishes at the end of that step, under the attempt's own lease, while the
-steps after it keep running ([pipeline schema](pipeline-schema.md#bindings-and-offline-validation)). The worker
+steps after it keep running ([pipeline schema](pipeline-schema.md#artifacts)). The worker
 captures the declared paths on its own thread when the step completes and joins that thread before finalization, so
 the workspace it reads and the lease that fences it are the attempt's, and a required artifact's outcome is known
 before the attempt reports. One publication per attempt uploads at a time: the controller admits one, so the worker

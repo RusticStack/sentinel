@@ -162,7 +162,7 @@ What a restore keeps and loses is in [restoring](backup.md#restoring). Upgrades 
 |---|---|---|
 | 1, 3, 5, 8 (host commands, generic Git source over SSH, one worker, one run) | The local-mode check on the reference host ([fully local operation](deployment.md#checking-it)) | A second machine, an `https://` source |
 | 2 (web wizard) | [web interface](web-ui.md#verification) | On a deployed controller behind the shipped proxy configuration |
-| 4 (GitHub App) | Tests against a loopback GitHub double ([GitHub App](github-app.md#verification)) | The real github.com pages (owner prerequisite X3) |
+| 4 (GitHub App) | Tests against a loopback GitHub double ([GitHub App](github-app.md)) | The real github.com pages (owner prerequisite X3) |
 | 5 (install command) | `crates/sentinel/tests/worker_install`, `crates/sentinel-api/tests/worker_enrollment.rs` | A real systemd host per distribution |
 | 6 (CLI and MCP sign-in) | [CLI](cli.md#verification) | A desktop browser launch and real MCP clients (X7) |
 | 10 (restore) | [backup](backup.md#tests) | The drill at the 100 GiB objective (R04, Wave 2) |

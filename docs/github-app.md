@@ -1,260 +1,122 @@
-# One-click GitHub App setup
+# GitHub App
 
-Implemented in `sentinel-github::manifest` (the manifest, the conversion, webhook reachability), `sentinel-store::github_app` (one-time states, the sealed App, installation binding), `sentinel-api` (`crates/sentinel-api/src/github_app.rs`, the routes below) and the controller's start-up (`crates/sentinel/src/source_admin.rs`, `service.rs`), with metadata migration **56**. The web interface's pages `/setup/github/created` and `/setup/github/installed` relay GitHub's redirects to these routes ([web interface](web-ui.md)).
+Sentinel talks to GitHub through one GitHub App per deployment. A platform administrator creates it from the web interface; nothing is copied by hand. Each organization's administrator then installs it on a GitHub account and chooses [repositories](sources.md#repositories-of-a-github-installation).
 
-A self-hosted operator never writes `.env` entries or creates the GitHub App by hand: a platform administrator asks the controller for a [GitHub App manifest](https://docs.github.com/en/apps/sharing-github-apps/registering-a-github-app-from-a-manifest), GitHub registers the App from it, and the controller exchanges the code GitHub hands back for the App's identity and credentials, seals them in the database and puts the App in force at once — checks, installation tokens, source access, membership checks, the webhook and GitHub sign-in — without a restart. Each organization's administrator then installs the App and binds the installation to their organization from the web interface.
+The App reads source code, receives events, publishes [checks](checks.md), confirms who belongs to a GitHub organization and, if you use [runner mode](runner-mode.md), registers runners. People can sign in with it too ([GitHub sign-in](github-sign-in.md)).
 
 ## Before you start
 
-| Needs | Why | Without it |
-|---|---|---|
-| `public_url` set, as the web interface's origin with no path ([configuration](configuration.md)) | GitHub sends the browser back to `{public_url}/setup/github/created` and `/setup/github/installed`, and delivers webhooks to `{public_url}/api/v1/hooks/github` | `can_create: false`, `create_refusal: "no_public_url"` or `"public_url_has_path"`; the manifest route answers `409` |
-| `<data_dir>/master.key` (`sentinel admin key create`) | the App's private key, client secret and webhook secret are sealed with it ([sealed storage](sealed-storage.md)) | `create_refusal: "no_master_key"`, `409` |
-| none of `github-app.json`, `github-webhook.json`, `github-sign-in.json` in the data directory | files take precedence (below) | `create_refusal: "files"`, `409` |
-| a platform administrator's browser session with a recent [step-up](step-up.md) | creating the deployment's GitHub identity is a privileged platform change | `403` (`details.step_up` when only the step-up is missing) |
+| Needed | Why |
+|---|---|
+| `public_url` in `server.toml`: the address of the web interface, without a path | GitHub sends the browser and its webhooks there |
+| `<data_dir>/master.key` (`sentinel admin key create`) | The App's private key and secrets are [sealed](sealed-storage.md) with it |
+| None of `github-app.json`, `github-webhook.json` and `github-sign-in.json` in the data directory | Files take precedence over an App created here |
+| Platform administrator, signed in, with a recent [step-up](step-up.md) | It is the deployment's identity on GitHub |
 
-GitHub Enterprise Server is not supported by one-click setup yet: the routes always address `github.com` and `api.github.com`. (`GithubAppSetup.web_url` and `api_url` in `sentinel-api` hold those origins; the shipped controller never sets them, and they exist so tests can point the flow at the loopback GitHub double. Making them configuration would be the Enterprise Server feature.) A GHES deployment keeps configuring the App by files (`api_url` in `github-app.json`, `web_url`/`api_url` in `github-sign-in.json`).
+Only github.com is supported this way. For GitHub Enterprise Server, make the App by hand and [configure it with files](deployment.md#github-ingress).
 
 ## The flow
 
-1. **Ask for a manifest.** `POST /api/v1/github/app/manifest` with `{"owner": {"kind": "user"}}` (the administrator's own GitHub account) or `{"owner": {"kind": "organization", "login": "<org>"}}`, and optionally `"public": true` (default `false`). The controller mints a state (below) and answers `{action_url, manifest, state, expires_ms}`. `action_url` is `https://github.com/settings/apps/new?state=S` or `https://github.com/organizations/<org>/settings/apps/new?state=S`; the web page posts a form there whose field `manifest` is the `manifest` text. The manifest names the App `<instance name> <6 hex>` (the instance name from first-run setup reduced to letters, digits and spaces, `Sentinel` without one; at most 34 characters, GitHub's limit; the suffix keeps it unique on GitHub), and sets:
+1. **Create.** Choose the GitHub account that will own the App, your own or an organization's, and confirm on GitHub's page. A private App can be installed only on the account that owns it: choose *public* when the deployment serves several GitHub accounts.
+2. GitHub sends you back. The controller fetches the App's key and secrets, seals them and puts the App in force. No restart is needed.
+3. **Install.** An administrator of the organization in Sentinel follows the installation link and picks the account and its repositories on GitHub.
+4. GitHub sends the browser back, and Sentinel binds the installation to that organization.
 
-   | Field | Value |
-   |---|---|
-   | `url` | `public_url` |
-   | `hook_attributes` | `{"url": "{public_url}/api/v1/hooks/github", "active": <webhook reachable>}` |
-   | `redirect_url` | `{public_url}/setup/github/created` |
-   | `callback_urls` | `["{public_url}/auth/github/callback"]` — sign-in through the App's OAuth client ([GitHub sign-in](github-sign-in.md#browser-routes)) |
-   | `setup_url`, `setup_on_update` | `{public_url}/setup/github/installed`, `true` |
-   | `public` | `false` unless asked; a private App can be installed only on the account that owns it, so a deployment serving several GitHub accounts asks for `true` (or flips it later in the App's settings) |
-   | `default_permissions`, `default_events` | the table below; events only with an active webhook |
+Each trip to GitHub must be finished within 10 minutes, in the session that started it, and works once.
 
-2. **GitHub registers the App** under the chosen account after the person confirms, and redirects the browser to `{public_url}/setup/github/created?code=C&state=S`. That navigation comes from github.com, so the browser withholds the `SameSite=Strict` session cookie; the page is sentinel-web's, and it calls the controller same-origin, where the cookie and the CSRF header are sent.
-3. **Convert.** `POST /api/v1/github/app/conversion {"code": C, "state": S}` (optionally `"tenant": "<slug>"` and `"reason"`, below). The controller spends the state, then — and only the controller, never sentinel-web — calls `POST https://api.github.com/app-manifests/{code}/conversions` through the bounded GitHub client (10 s, 64 KiB, no redirects, unauthenticated as GitHub requires). GitHub returns the App's id, slug, name, owner, page, OAuth client id and secret, webhook secret and private key, once. The controller validates them, seals the three secrets and stores the row in one writer transaction (audited `github-app-created`, detail `app <id> <slug>`), then puts the App in force (below). The answer is `{"app": {id, slug, name, html_url, owner}, "install_url"}`: public facts only.
-4. **Install.** `install_url` is `https://github.com/apps/<slug>/installations/new`; with `"tenant"` in the conversion body, or from `POST /api/v1/tenants/{slug}/github/installation-url {}` (optionally `{"reason"}`), it carries a state minted for that tenant: `…/installations/new?state=S2`, `{install_url, expires_ms}`. The person picks the account and repositories on GitHub; GitHub redirects to `{public_url}/setup/github/installed?installation_id=I&setup_action=install&state=S2` (`update` when an installation's settings change).
-5. **Bind.** The page posts `POST /api/v1/github/app/installation {"installation_id": I, "state": S2, "setup_action": "install"|"update"}`. The controller spends S2, reads `GET /app/installations/I` **as the App** (its JWT), proves the person may bind it (below), records the fresh snapshot and binds the installation to the tenant S2 was minted for through the existing binding rule ([admission](admission.md)): `{"tenant": "<slug>", "account": "<GitHub login>"}`. Repositories are then bound to sources as before ([sources](sources.md)).
+GitHub's redirect names an installation, but anyone could type that address, so binding needs proof:
 
-## Who may do each step
-
-| Step | Who | Notes |
-|---|---|---|
-| `GET /github/app` | anyone signed in | a platform administrator also sees `public_url`, `webhook_url` and `create_refusal`; everyone else gets them as `null` and `can_create: false`. No secret is in either view |
-| manifest | platform administrator, browser session, fresh step-up | the step-up is checked in the writer transaction that mints the state (`Authority::require_privileged`) |
-| conversion | platform administrator, browser session, **the same session** that asked for the manifest | the state carries the step-up forward: a person who stepped up and was sent to GitHub is not asked again on return |
-| installation link | the tenant's administrator; a platform administrator outside the tenant gives a `reason` and a fresh step-up (`platform-override`, as for membership changes) | `installation_binding = super-admin-only` ([admission](admission.md)) leaves only platform administrators able to bind |
-| binding | the person who minted S2, in the same session | plus the account proof below |
-
-A bearer credential or OAuth token gets `invalid_request` from every mutation here: the states are bound to a browser session.
-
-### Proving the installation
-
-GitHub's redirect names an installation, but anyone can type `installation_id=I` into that URL. The controller believes nothing from it:
-
-- `GET /app/installations/I` must answer for **this** App (another App's installation, or none, is `403` `details.reason: "foreign_installation"`);
-- an installation on a **personal** account binds only for a person whose linked GitHub identity ([GitHub sign-in](github-sign-in.md#linking-from-a-signed-in-session)) has that account's numeric id (`cross_account`);
-- an installation on an **organization** binds only for an active **owner** of that organization, asked through the installation with the same membership token, login and organization-id checks the membership lane uses (`not_org_owner`; `link_github` when the person has no linked GitHub identity), and only to an organization tenant, never a personal namespace (`tenant_mismatch`);
-- an installation already bound to another tenant stays there (`409`, `bound_elsewhere`): unbind it first; the same tenant again (`setup_action=update`) is `200` and changes nothing.
-
-A platform administrator is exempt from the GitHub-account proof (they may already bind any installation host-locally), not from the tenant rules. The tenant always comes from the state, never from the request, so a state minted for one organization cannot bind into another.
-
-## States
-
-| Rule | Value |
+| The installation is on | Who may bind it |
 |---|---|
-| Entropy | 256 bits (`Secret::generate`, the OS generator; panics rather than falling back) |
-| Stored | its BLAKE3 digest only (`github_app_states`), with the purpose, account, session id, tenant (installations), creation and expiry |
-| Lifetime | 10 minutes. Enough to read GitHub's form and confirm it; short enough that a state left in a browser history is dead soon after. GitHub's own code lives an hour, so the state is the tighter bound |
-| Use | once: spending sets `used_ms` in the writer, and a trigger refuses to clear it or change anything else |
-| Bound to | the purpose (manifest or installation), the account, the session that minted it and, for an installation, the tenant |
-| Bounds | at most 16 per account (minting more drops the oldest); expired rows are purged by the maintenance tick, 1,000 per pass |
+| A personal account | The person whose linked GitHub identity is that account |
+| An organization | An active owner of that GitHub organization, and only to an organization in Sentinel, not to a personal namespace |
 
-Every refusal — unknown, malformed, spent, expired, another purpose, another account or another session — is the same `404 not_found` with one message, and is audited as `github-app-state-refused` with the detail `<manifest|installation> <unknown|foreign|replayed|expired>` (at most five rows per account in ten seconds). A refused state never reaches GitHub. The outbound slot is taken before the state is spent, so a `rate_limited` answer (another GitHub call in flight) never burns one; a GitHub failure after the state was spent does, and the person starts again.
+A platform administrator is exempt from this proof, but gives a reason and a recent step-up for an organization they do not belong to. An installation belongs to one organization at a time: [release it](sources.md#repositories-of-a-github-installation) before another binds it.
 
-## What is stored where
+## Webhooks
 
-`github_app` (one row, migration 56): `app_id`, `slug`, `name`, `owner`, `owner_id`, `html_url`, `client_id`, `created_by`, `created_ms` in plain columns, and `sealed_key`, `sealed_client_secret`, `sealed_webhook_secret` sealed with `master.key` under a context naming the column and the App id, so a value moved to another column or another App does not open. The secrets are sealed before they reach the writer thread. A trigger refuses any change except a forward reseal. `admin key rotate|reseal|retire`, the start-up key check (the controller refuses to start when `master.key` is missing or does not open them) and backups' key-id check include the three columns ([sealed storage](sealed-storage.md)).
+GitHub delivers events from the internet to `https://YOUR-HOST/api/v1/hooks/github`. When `public_url` cannot be reached from there, the setup page says so, with the reason:
 
-The private key, client secret and webhook secret never appear in an HTTP answer, an error message, a log line, an audit row or the diagnostic bundle; GitHub's error bodies are never echoed (a failed call is `502 upstream_failed` with a fixed message). The conversion's response text is wiped once parsed, and the in-memory copies are wiped when dropped. `crates/sentinel-api/tests/github_app.rs` asserts it with canary values.
-
-**Installation tokens on the wire.** An installation token (held in a type that wipes itself) is sent as `authorization: Bearer <token>`. That header value is built into one exactly sized buffer (`sentinel_github::http`, `BearerBuffer`) that is overwritten with zeros the moment the request has copied it, with a wipe on drop as well, so the token's text never survives in a freed formatted string. The wipe stops where Sentinel's code does: the request holds its own `HeaderValue` (a copy the `http` crate makes and frees without clearing), the HTTP client (`ureq`) serializes the request into its connection's reused output buffer, which keeps the header until the next request overwrites it, and TLS keeps record buffers; none of these is wiped, and none can be without replacing the HTTP stack. The header value is marked sensitive so a debug print of the request never shows it, `ureq`'s own request logging redacts every header outside a short allow-list, and no Sentinel log line, error or diagnostic includes it. A token that is not a valid header value is refused as `authorization` without being echoed. The unit tests prove the buffer holds no token byte after its wipe; what the client's internal buffers retain is read from its source, not measured, and a memory-forensics check on a verification host is not part of this repository's evidence.
-
-## Precedence and activation
-
-**Files win.** When any of `github-app.json`, `github-webhook.json` or `github-sign-in.json` exists in the data directory, the deployment is configured by files exactly as before: every component reads the files at start, `GET /github/app` reports `source: "files"`, and the manifest and conversion routes answer `409 conflict` with `details.reason: "files"`. A stored App is then not used (start-up logs `github_app_stored_ignored`). To move from files to one-click setup, stop the controller, remove the three files and start it again. A fresh install without files uses the manifest flow.
-
-**In force without a restart.** The App lives in one shared holder (`sentinel_github::app::Current`, set at most once, read with one atomic load), which installation tokens, source access for intake and polling, and the controller's spec resolution read on every use. A conversion sets it, the webhook secret (the hook route reads it with one atomic load per delivery; no database round trip) and sign-in through the App's OAuth client, then starts the check publisher, the reconciliation lane and the membership lane, and logs `github_app_activated` (the App id and slug). Membership timing uses the defaults (`member_recheck_secs` 3,600, `member_grace_secs` 86,400). On the next start the controller opens the stored App with `master.key` and puts it in force the same way. Check links (`details_url`) use the controller's `public_url`.
-
-There is no route to replace or delete a stored App: a second manifest is `409` (`configured`). Rotating the App's private key or webhook secret is done on GitHub and, today, needs the files path.
-
-## Webhook reachability
-
-GitHub delivers webhooks from the internet, so it must reach `{public_url}/api/v1/hooks/github` over HTTPS. `GET /github/app` reports `webhook_reachable` and, when false, `reason`, judged from `public_url` alone (no name is resolved):
-
-| `reason` | When |
+| Reason | Meaning |
 |---|---|
-| `no_public_url` | `public_url` is not set (`webhook_url` is `null`; the manifest is refused) |
-| `not_https` | `public_url` is `http://` (only allowed for a loopback host) |
-| `private_address` | a loopback, private (RFC 1918, IPv6 unique-local), link-local or unspecified address; `localhost`, `*.localhost`, `*.local`, `*.internal`, `*.lan`, `*.home.arpa` |
-| `tailnet_only` | a Tailscale name (`*.ts.net`) or address (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`). |
-| `single_label_host` | a host name without a dot |
+| `no_public_url` | `public_url` is not set; the App cannot be created |
+| `not_https` | It is an `http://` address |
+| `private_address` | A loopback, private or link-local address, or a name such as `*.local`, `*.internal`, `*.lan` |
+| `tailnet_only` | A Tailscale name or address |
+| `single_label_host` | A name without a dot |
 
-A public name that resolves to a private address is not caught here; GitHub's delivery log for the App shows those failures.
+A public name that resolves to a private address is not noticed; GitHub's list of deliveries in the App's settings shows it.
 
-An unreachable controller can still create the App: everything outbound works — check runs publish, installation tokens and source access work, sign-in works, membership is re-checked on its schedule. The manifest then registers the webhook **inactive** and subscribes to no events (GitHub offers events only with an active webhook), and the web page must say plainly that GitHub cannot deliver events: pushes and pull requests will not trigger runs, rerequested checks and membership changes are not seen at once. Bind repositories with [ref polling](intake.md#ref-polling) instead (`sentinel admin source poll`), or put the controller behind a public HTTPS origin and then, in the App's settings on GitHub, enable the webhook (its URL and secret are already set) and subscribe to the events below. GitHub's form takes an `http://` webhook URL, but Sentinel never registers one: `not_https` only arises for a loopback host, which GitHub cannot reach either.
+The App can be created anyway. Checks, source access and sign-in work, because the controller makes those calls. Pushes and pull requests start nothing: use [polling](intake.md#ref-polling) for pushes. After you put the controller behind a public HTTPS address, enable the webhook in the App's settings on GitHub and subscribe to the events below.
 
 ## Permissions and events
 
-The App is one App, as the plan decided (16.10): runner mode's permissions are in its manifest, so a
-deployment stays one click and one binding, and they are verified only for a tenant that turns it on
-([runner mode](#runner-mode-permissions)). Nothing in the manifest can write to a repository's
-files; the features that do are [the runner label pull request](#the-runner-label-pull-request) and the [first pipeline's](sources.md#the-first-pipeline), and the change of both can be committed by hand instead.
-
-| Permission | Access | Why |
+| Permission | Access | For |
 |---|---|---|
-| `actions` | read | required to receive `workflow_job` events, which is how a runner-mode job arrives ([intake](intake.md#runner-mode-jobs)); verified only for a tenant with runner mode on |
-| `administration` | write | register a just-in-time self-hosted runner in a **personal** namespace, which has no organization ([runner mode](#runner-mode-permissions)); verified only with runner mode on |
-| `checks` | write | publish check runs and suites ([checks](checks.md)); also what `check_run`/`check_suite` events need |
-| `contents` | read | source tokens for resolution, jobs and polling, and reconciliation ([intake](intake.md), [sources](sources.md)), and the [workflow inventory](workflow-analysis.md); also what `push` events need |
-| `metadata` | read | GitHub's mandatory baseline; the repository and collaborator-permission reads of membership derivation |
-| `organization_self_hosted_runners` (organization) | write | register a just-in-time self-hosted runner in an organization ([runner mode](#runner-mode-permissions)); verified only with runner mode on |
-| `pull_requests` | read | required to receive `pull_request` events (intake) |
-| `merge_queues` | read | **not requested by the manifest**: GitHub delivers `merge_group` events only to an App that holds it, and it is granted on GitHub to a deployment whose repositories use a merge queue (intake, [sources](sources.md#merge-groups)). A repository without a queue never emits the event, so nothing needs it until then ([CLAUDE.md](../CLAUDE.md): a feature that needs more asks for it only when a tenant turns it on) |
-| `members` (organization) | read | membership of GitHub-backed organizations ([GitHub sign-in](github-sign-in.md#github-backed-organizations)) and the owner proof when binding an organization's installation |
+| `checks` | write | Publishing checks |
+| `contents` | read | Reading pipelines and source code |
+| `pull_requests` | read | Pull request events |
+| `metadata` | read | Required by GitHub |
+| `members` (organization) | read | Members of [GitHub-backed organizations](github-sign-in.md#github-backed-organizations), and the proof when an installation is bound |
+| `actions` | read | Runner mode: which jobs wait |
+| `organization_self_hosted_runners` (organization) | write | Runner mode: registering a runner in an organization |
+| `administration` | write | Runner mode: registering a runner for a personal account, which has no organization |
 
-Sign-in reads only the numeric account id (`GET /user`) and asks no scope or account permission; email is never an identity.
+Events: `push`, `pull_request`, `check_run`, `check_suite`, `repository`, `organization`, `membership`, `member`, `team`, `workflow_job`. GitHub sends `installation` and `installation_repositories` to every App.
 
-Events the manifest subscribes to: `push`, `pull_request`, `check_run`, `check_suite`, `repository`, `organization`, `membership`, `member`, `team`, `workflow_job`. `installation` and `installation_repositories` reach every App without a subscription.
+None of these lets Sentinel change a repository's files. Three features need more. Add the permission in the App's settings on GitHub; the owner of each installation is then asked to accept it, and until they do everything else keeps working.
 
-`merge_group` is the one intake event the manifest does not ask for, because it
-needs the repository permission **Merge queues: read** and a repository that uses
-no merge queue never emits it. A deployment whose repositories do use one grants
-that permission to the App on GitHub (Settings → Developer settings → the App →
-Permissions) and subscribes to the event there; without both, GitHub delivers
-nothing for a queued group and the queue sees no Sentinel checks — the App's
-delivery log shows no `merge_group` deliveries, which is how to tell this apart
-from a refused delivery (`admin intake list` shows none). Existing installations
-get the permission with their next accepted permission change; GitHub does not
-deliver the event until an owner approves it.
+| Feature | Add |
+|---|---|
+| Runs for a [merge queue](intake.md#merge-groups) | `merge_queues` read, and the event `merge_group` |
+| [First pipeline](sources.md#the-first-pipeline) as a pull request | `contents` write, `pull_requests` write |
+| [Runner label change](#the-runner-label-pull-request) as a pull request | the same two, and `workflows` write |
 
 ## Runner mode permissions
 
-Runner mode needs two permissions the base App does not ([plan 16.10](../plan.md#1610-github-actions-runner-mode)):
+The App has them from the start, but Sentinel checks them only for an organization that turns [runner mode](runner-mode.md) on. Turning it on is refused while one of its installations lacks one, and the answer names what is missing:
 
-| Need | Organization namespace | Personal namespace |
+| | Organization | Personal namespace |
 |---|---|---|
-| `workflow_job` deliveries | `actions` read | `actions` read |
-| Register a just-in-time runner | `organization_self_hosted_runners` write | `administration` write |
+| Learn of waiting jobs | `actions` read | `actions` read |
+| Register a runner | `organization_self_hosted_runners` write | `administration` write |
 
-They live in the one App's manifest, and the controller **verifies** them per installation, only
-for a tenant that turned runner mode on. Nothing here reads a secret: the delivery names the job, the registration call issues the runner's own configuration, and Sentinel never
-asks for an Actions secret ([runner mode](runner-mode.md#actions-secrets-are-githubs)). Enabling is refused while any of the tenant's live
-installations lacks one — every installation it administers, whether or not a repository is bound
-through it yet — and the answer names exactly what is missing:
-
-```json
-{"schema": "sentinel.error/1", "code": "conflict", "retryable": false,
- "message": "the GitHub App's installations do not grant what runner mode needs",
- "details": {"missing": ["actions", "organization_self_hosted_runners"]}}
-```
-
-`GET /tenants/{slug}/runner-mode` states the same thing before anyone tries: the classes this
-deployment serves ([configuration](configuration.md#runner-classes)) and the names still missing.
-Granting a permission is a change on GitHub's side (the App's settings, then the installation's
-approval); the next installation snapshot the controller reads records it, and the switch is
-accepted. **Withdrawing** one is the same path in reverse and needs no restart: the snapshot drops
-the bit and the next queued job is refused at once with `failed:runner_permissions` and an audit
-row ([intake](intake.md#runner-mode-jobs)).
-
-Removing the App is stronger: `installation` `deleted` (or `suspend`) suspends the installation and
-clears every runner permission in the same transaction, so the repositories it authorized are no
-longer delivery targets at all — GitHub's next `workflow_job` is answered
-`{"ignored": "unbound_repository"}` before a row exists, and nothing is provisioned. An installation
-abandoned by a `repository` rename loses only that repository's binding the same way.
-
-The manifest now subscribes to `workflow_job`, so an installation approved before this release
-receives no such event and grants none of the three permissions until an owner approves the
-change; until then enabling runner mode is refused naming them.
-
-What those permissions are used for, once runner mode is on
-([intake](intake.md#demand-provisioning-and-reconciliation)):
-
-| Call | Credential | What it does |
-|---|---|---|
-| `POST /orgs/{org}/actions/runners/generate-jitconfig` | installation token, `organization_self_hosted_runners: write` | registers one ephemeral runner in the deployment's runner group (`runner_group_id`) with the class label, and returns the runner object and `encoded_jit_config` |
-| `POST /repos/{owner}/{repo}/actions/runners/generate-jitconfig` | installation token, `administration: write` | the same for a personal namespace, which has no organization |
-| `GET` and `DELETE .../actions/runners/{id}`, `GET .../actions/runners?name=` | the same as above | asks whether a runner has a job, removes a registration whose lease is over, and finds one whose answer was lost |
-| `GET /orgs/{org}/actions/runner-groups/{id}` | the same as above | refuses a group that admits public repositories |
-| `GET /repositories/{id}`, `GET /installation/repositories` | installation token | whether a repository is private, before each registration and when runner mode is turned on |
-| `GET /repos/{owner}/{repo}/actions/runs?status=queued` and `=in_progress`, `GET .../runs/{id}/jobs`, `GET .../jobs/{id}` | installation token, `actions: read` | the comparison that repairs missed deliveries |
-
-The owner and repository of a personal namespace come from the binding's remote
-(`https://github.com/owner/repository.git`); a remote on another host is not one this build can
-register a runner for. The configuration is never stored or logged; it goes from GitHub's answer to the worker's frame
-([runner mode](runner-mode.md#the-configuration-is-a-credential)).
+When a permission is withdrawn on GitHub, the next queued job is refused with `runner_permissions`. Nothing has to be restarted in either direction.
 
 ## The runner label pull request
 
-Moving a repository's jobs to Sentinel runners is one pull request that edits `runs-on` labels
-([workflow analysis](workflow-analysis.md#the-pull-request)). Opening it needs three permissions the
-App is not created with:
+Moving a repository's GitHub Actions jobs to Sentinel's runners changes their `runs-on` labels, in one pull request on the branch `sentinel/runner-labels` ([workflow analysis](workflow-analysis.md#the-pull-request)). Without the write permissions above you still see the change and can commit it by hand.
 
-| Need | Permission |
-|---|---|
-| Commit to the branch `sentinel/runner-labels` | `contents` write |
-| Open and update the pull request | `pull_requests` write |
-| Commit under `.github/workflows/` | `workflows` write |
+A token made for a pull request is good for that one repository. All other tokens stay as narrow as their use: reading source code uses `contents: read`.
 
-They are repository permissions, the same for an organization and a personal namespace. To allow it,
-add them in the App's settings on GitHub (Permissions & events, Repository permissions); GitHub then
-asks the owner of every installation to accept, and an installation that has not accepted keeps
-working as it did. Without them the inventory and the preview still work, and the previewed diff can
-be committed by hand. A repository's [first pipeline](sources.md#the-first-pipeline) is opened as a pull request with the first two.
+## What is stored where
 
-What an installation grants is read from its last snapshot (`installations.migration_permissions`),
-which a permission change on GitHub refreshes through the `installation` event, so a permission
-withdrawn there stops the next pull request with `409` and `details.missing`. The token is minted for
-the one repository, checked against the binding's remote. Every other token stays narrowed to what
-its path needs: the inventory's is `contents: read`.
+The App's private key, client secret and webhook secret are in the database, sealed with `master.key`. They are part of a [backup](backup.md) only together with that key. No answer, log line, audit entry or diagnostic bundle contains them.
+
+An App made here cannot be replaced or deleted through the interface. To rotate its private key or webhook secret, change it on GitHub and configure the App with files. To go from files to an App made here, stop the controller, remove the three files and start it again.
 
 ## Failure modes and recovery
 
-| What happened | What the person sees | Recovery |
-|---|---|---|
-| The person closed GitHub's page, or waited past ten minutes | the page's call answers `404` | start again; nothing was created |
-| GitHub created the App, but the conversion failed (network, GitHub error) | `502 upstream_failed` | delete the half-created App in its settings on GitHub (Settings → Developer settings → GitHub Apps, or the organization's), then start again |
-| GitHub returned a key Sentinel cannot use | `502 upstream_failed` | delete the new App on GitHub, start again |
-| Two administrators converted at once | the second gets `409` (`configured`) | delete the second App on GitHub |
-| The controller restarted between manifest and conversion | nothing: states are durable | continue |
-| `master.key` lost | the controller refuses to start (sealed values present) | restore the key; or restore a backup taken before setup; or, on a fresh deployment, delete the App on GitHub and the database row with the controller stopped |
-| The webhook is unreachable | `webhook_reachable: false` and a `reason` | see above |
-| An installation was requested by a member and awaits an owner's approval (`setup_action=request`) | `400` | the owner approves on GitHub, then binds from the organization's settings |
+| What happened | What to do |
+|---|---|
+| `404` after returning from GitHub | The attempt is older than 10 minutes, was used, or belongs to another session: start again |
+| `502 upstream_failed` while creating | GitHub may have made the App already. Delete it in its settings on GitHub, then start again |
+| `409`, reason `configured` | Someone else was faster. Delete the second App on GitHub |
+| `409`, reason `files` | A file in the data directory configures the App |
+| `403`, reason `link_github` | Link your GitHub account to your Sentinel account first |
+| `400` after asking to install | An owner of the GitHub organization has to approve the request; then bind it from the organization's settings |
+| The controller does not start: `master.key` is missing or does not match | Restore the key, or a backup made before the App was created |
 
 ## HTTP contract
 
-All under `/api/v1`, JSON, session cookie; `POST`s need the CSRF header. Errors use the uniform body ([protocol](protocol.md#structured-errors)).
+Paths are under `/api/v1`. All need a browser session, not an API credential; a `POST` needs the CSRF header. `details.reason` tells refusals apart.
 
 | Route | Body | Answer |
 |---|---|---|
-| `GET /github/app` | — | `{"configured": bool, "source": "files"\|"manifest"\|null, "app": null\|{"id", "slug", "name", "html_url", "owner"}, "public_url": string\|null, "webhook_url": string\|null, "webhook_reachable": bool, "reason": null\|"no_public_url"\|"not_https"\|"private_address"\|"tailnet_only"\|"single_label_host", "can_create": bool, "create_refusal": null\|"files"\|"configured"\|"no_public_url"\|"public_url_has_path"\|"no_master_key"\|"forbidden", "install_url": string\|null}`. For a file-configured App, `app` names only `id` (the rest `null`) until an installation link has read the App from GitHub; `install_url` carries no state |
-| `POST /github/app/manifest` | `{"owner": {"kind": "user"} \| {"kind": "organization", "login"}, "public"?: bool}` | `{"action_url", "manifest", "state", "expires_ms"}`; `409` (`details.reason` as `create_refusal`), `403` (+`details.step_up`), `400` |
-| `POST /github/app/conversion` | `{"code", "state", "tenant"?, "reason"?}` | `{"app": {...}, "install_url"}`; `404` refused state, `409`, `502 upstream_failed` |
-| `POST /tenants/{slug}/github/installation-url` | `{}` or `{"reason"}` | `{"install_url", "expires_ms"}`; `404` unknown tenant, `403`, `400` reason missing, `409` (`not_configured`) |
-| `POST /github/app/installation` | `{"installation_id", "state", "setup_action"}` | `{"tenant", "account"}`; `404` refused state, `403` with `details.reason` (`foreign_installation`, `cross_account`, `not_org_owner`, `link_github`, `tenant_mismatch`), `409` (`bound_elsewhere`, `not_configured`), `502 upstream_failed` |
+| `GET /github/app` | | `{configured, source, app: {id, slug, name, html_url, owner}, public_url, webhook_url, webhook_reachable, reason, can_create, create_refusal, install_url}`. `source` is `files`, `manifest` or `null`. Only a platform administrator sees the two addresses and `create_refusal` (`files`, `configured`, `no_public_url`, `public_url_has_path`, `no_master_key`, `forbidden`) |
+| `POST /github/app/manifest` | `{"owner": {"kind": "user"}}` or `{"owner": {"kind": "organization", "login"}}`, optional `public` | `{action_url, manifest, state, expires_ms}`. The page posts a form with the field `manifest` to `action_url` |
+| `POST /github/app/conversion` | `{code, state}`, optional `tenant`, `reason` | `{app, install_url}` |
+| `POST /tenants/{slug}/github/installation-url` | `{}` or `{reason}` | `{install_url, expires_ms}` |
+| `POST /github/app/installation` | `{installation_id, state, setup_action}` | `{tenant, account}`; `403` with `foreign_installation`, `cross_account`, `not_org_owner`, `link_github` or `tenant_mismatch`; `409` with `bound_elsewhere` or `not_configured` |
 
-Calls to GitHub from these routes take one outbound slot of their own (`rate_limited` with `details.retry_after_ms` when busy), so they never hold more than one handler permit.
-
-## Returning from GitHub
-
-GitHub sends the browser back to `/setup/github/created` and `/setup/github/installed` with a navigation that starts on github.com. The controller's session cookie is `SameSite=Strict`, so a cross-site navigation carries no session and the server render of any signed-in page would send the person to the sign-in page, where a fresh sign-in is a new session that cannot spend a state bound to the old one. `sentinel-web` therefore answers a cross-site document navigation (`Sec-Fetch-Site: cross-site`, `Sec-Fetch-Dest: document`) to exactly these two paths with a small page that refreshes to the same path, carrying only the values the page reads (`code`, `state`, or `installation_id`, `setup_action`, `state`, each checked against the shape the page requires and re-encoded). That second request is started by sentinel-web's own document, so the cookie is sent and the page renders as the person who started the setup. A navigation that says it is same-origin or says nothing is never answered this way, so the refresh cannot loop; a browser too old to send fetch metadata keeps the sign-in redirect. The page then takes the code or state out of the address bar at once.
-
-## Verification
-
-- `crates/sentinel-github/src/manifest.rs` unit tests: reachability for every reason, the manifest's exact permissions (runner mode's two included, and nothing that writes to a repository's files), events and URLs (active and inactive webhook), name length and state encoding, a conversion that never prints its secrets and refuses malformed ones. `app.rs` unit tests read runner mode's and the label change's bits from one installation snapshot in both account kinds, and keep `permissions_valid` about the base set.
-- `crates/sentinel-store/tests/workflows.rs`: a write permission withdrawn through the installation webhook's own refresh path is missing at the next look, and the App removed leaves nothing to write through.
-- `crates/sentinel-github/tests/recorded.rs`: the client reads GitHub's recorded answers, and the double's own have the same shape.
-- `crates/sentinel-store/tests/github_app.rs`: states single-use, expiring and bound to account, session and purpose; refusals audited and flood-bounded; the per-account bound and the purge; the App stored once, sealed (the canaries absent from the database file), opening only under its own column context; immutability triggers; rotation, `stale`, `reseal_all` and key ids; binding rules (organization installation never into a personal namespace, bound elsewhere refused, same tenant idempotent, non-administrator refused).
-- `crates/sentinel-github/tests/fake_web.rs` (feature `fake`): the double's GitHub web pages in isolation — a posted manifest renders its confirm page, the confirm click returns to the manifest's `redirect_url` with a code and the state, the code converts once, a malformed, incomplete or oversized manifest is refused, an unknown confirm token is refused, the install page registers an installation or only requests one, and one idle connection never stalls another request.
-- `web/test/browser/github-app.spec.ts`: the pages in a browser against a fake controller — the manifest posted to github.com after a step-up, the return through the refresh above, a replayed return refused, installing for an organization, and the refusals.
-- Recorded with the previous web interface: the whole flow in a real browser against the double's web pages, which listen on `localhost` and so are another site than the `127.0.0.1` controller, as github.com is: step-up, the manifest posted to the organization's page, the confirm click, the return signed in (through the refresh above), the per-namespace install and binding, a request to install, another session's state refused, a replayed return refused, and a control showing the cookie is withheld from a cross-site navigation. Afterwards the App is in force in the controller process (the activation hook ran once, a webhook signed with the App's secret is accepted and one signed with another is not), the manifest the double received has exactly the permissions of the table above, and no canary is in the web process's output, any page, script or answer the browser received, its DOM, storage or cookies, an audit row or a database file. It does not cover expiry (the API test above does, without faking the clock), a state bound to another user or tenant (also API level), or anything about the real github.com.
-- `crates/sentinel/src/service.rs` `the_activation_hook_logs_one_line_and_no_secret`: the hook the controller installs, run against a real conversion over HTTP with its log captured — one `github_app_activated` line carrying only the App's id and slug, and no canary anywhere in the capture. The real binary cannot be made to do this against a double (GitHub's origins are fixed), so the hook is the function under test.
-- `crates/sentinel-api/tests/github_app.rs`, over loopback HTTP against `sentinel_github::fake` (manifest conversions, App installation reads and tokens, users and organization memberships): the whole flow with the App in force at once (a webhook signed with the new secret accepted, sign-in enabled, the activation hook called once); replayed, wrong, malformed, other-session, other-administrator and expired states refused uniformly, audited, and never sent to GitHub; a GitHub failure after the state was spent; non-administrator and missing step-up; installation binding for an organization owner, refusals for a member, another account, a foreign installation, an installation bound elsewhere, another person's state, a non-administrator, a platform administrator without a reason or step-up, and an organization installation into a personal namespace; a file configuration that keeps working and blocks one-click setup with `409`; a Tailscale-only and an unset `public_url`; and a canary scan of every answer's status line, headers and body, the audit log and the database files. The private-key canary is a run of the generated test key (`tests/support/github_app.rs`), with that key's `BEGIN PRIVATE KEY` marker also scanned and a positive control that the canaries are in what the double serves; `crates/sentinel/tests/github_app_e2e.rs` scans the real binary's log the same way.
+GitHub returns the browser to `/setup/github/created` and `/setup/github/installed` in the web interface, which make the last two kinds of call.

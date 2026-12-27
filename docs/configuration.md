@@ -188,7 +188,7 @@ SENTINEL_AUTO_JOIN_DOMAINS="example.com=engineering, example.org, bücher.exampl
 ### Runner classes
 
 `<data_dir>/runner-classes.json` states which GitHub Actions runner classes this deployment serves
-([plan 16.10](../plan.md#1610-github-actions-runner-mode), [sources](sources.md#workflow-jobs)):
+([plan 16.10](../plan.md#1610-github-actions-runner-mode), [sources](intake.md#runner-mode-jobs)):
 
 ```json
 {
@@ -225,7 +225,7 @@ SENTINEL_AUTO_JOIN_DOMAINS="example.com=engineering, example.org, bücher.exampl
 - Every class reserves 1,000 millicores of CPU and 2 GiB of memory per vCPU when the scheduler
   leases a worker's capacity. The sandbox itself gets what
   the class names; the reservation is what stops a worker being handed more runners than it has
-  room for ([intake](intake.md#demand-provisioning-and-reconciliation)).
+  room for ([intake](runner-mode.md#a-runners-life)).
 
 ### Runner image
 
