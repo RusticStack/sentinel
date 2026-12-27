@@ -1,6 +1,7 @@
 import type { WaitReason } from "@/api/work.ts";
 import { cores } from "../../lib/amounts.ts";
 import { bytes, words } from "../../lib/format.ts";
+import { isStuck } from "./stuck.ts";
 
 export interface Reason {
   text: string;
@@ -25,32 +26,35 @@ export const pauseText = (code: string) => PAUSES[code] ?? words(code);
 const listed = (parts: (string | false | undefined | 0)[]) => parts.filter(Boolean).join(" and ");
 
 export function reasonOf(reason: WaitReason): Reason {
-  const stuck = (text: string) => ({ text, stuck: true });
+  return { text: textOf(reason), stuck: isStuck(reason.code) };
+}
+
+function textOf(reason: WaitReason): string {
   switch (reason.code) {
     case "no_matching_worker": {
       const short = listed([reason.cpu_short && cores(reason.cpu_short), reason.memory_short && `${bytes(reason.memory_short)} of memory`]);
-      return stuck(`no worker is large enough${short ? `, the closest is ${short} short` : ""}`);
+      return `no worker is large enough${short ? `, the closest is ${short} short` : ""}`;
     }
     case "disk_short":
-      return stuck(`no worker has enough scratch disk${reason.disk_short ? `, the closest is ${bytes(reason.disk_short)} short` : ""}`);
+      return `no worker has enough scratch disk${reason.disk_short ? `, the closest is ${bytes(reason.disk_short)} short` : ""}`;
     case "worker_offline":
-      return stuck("the workers that could run it are offline");
+      return "the workers that could run it are offline";
     case "arch_mismatch":
-      return stuck("no worker has its processor architecture");
+      return "no worker has its processor architecture";
     case "label_missing":
-      return stuck("no worker has the labels it asks for");
+      return "no worker has the labels it asks for";
     case "runtime_missing": {
       const os = reason.os === "windows" ? "Windows" : "Linux";
       const inside = { container: " in a container", microvm: " in a microVM", native: " without isolation" }[reason.isolation ?? ""] ?? "";
-      return stuck(`no worker offers ${os}${inside}`);
+      return `no worker offers ${os}${inside}`;
     }
     case "policy":
-      return stuck(`held back by policy${reason.detail ? `: ${reason.detail}` : ""}`);
+      return `held back by policy${reason.detail ? `: ${reason.detail}` : ""}`;
     case "resource_lock":
-      return { text: `waiting for ${reason.resource ?? "a resource"}, which another job is using`, stuck: false };
+      return `waiting for ${reason.resource ?? "a resource"}, which another job is using`;
     case "storage":
-      return { text: `nothing new starts: ${pauseText(reason.detail ?? "storage")}`, stuck: false };
+      return `nothing new starts: ${pauseText(reason.detail ?? "storage")}`;
     default:
-      return { text: WAITS[reason.code] ?? words(reason.code), stuck: false };
+      return WAITS[reason.code] ?? words(reason.code);
   }
 }

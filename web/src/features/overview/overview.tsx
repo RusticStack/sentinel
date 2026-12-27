@@ -13,13 +13,14 @@ import { buttonVariants } from "@/components/ui/button";
 import { Link } from "@/components/ui/link";
 import { now } from "@/lib/now";
 import { runsHref } from "@/lib/routes";
-import { listed, tookOf } from "@/features/runs/names";
+import { tookOf } from "@/features/runs/names";
 import { MORE, NeedRow } from "./need-row";
 import { firstOf, needsOf, PARTS, sentenceOf } from "./needs";
 import { Repositories } from "./repositories";
 import { RunningRow } from "./running-row";
 import { Crew } from "./crew";
 
+const ALL = new Intl.ListFormat("en-GB");
 const MOST_NEEDS = 5;
 const MOST_RUNNING = 6;
 /** It is looked at from across the room, and its reads are of everything. */
@@ -58,13 +59,14 @@ export function Overview({ initial, about, at: first, mayRun }: { initial: Work;
   // Without these, that nothing is said here means nothing.
   const missing = [
     { what: "the runs that failed", part: [...(work.failed ?? []), work.mine].find((part) => part && !part.ok) },
+    { what: "the runs in progress", part: active },
     { what: "the state of your repositories", part: repositories },
     { what: "the queue", part: work.queue?.find(({ ok }) => !ok) },
   ].flatMap(({ what, part }) => (part && !part.ok ? [{ what, fault: part.error }] : []));
   const total = repositories?.ok ? repositories.value.total : null;
 
   return (
-    <div data-stale={since || ended ? "" : undefined} className="-mt-px">
+    <div data-stale={since || ended ? "" : undefined} className={repositories?.ok && total! > 1 ? "-mt-px" : "-mt-px border-b"}>
       <WithRail
         layout="dashboard"
         rail={
@@ -83,7 +85,7 @@ export function Overview({ initial, about, at: first, mayRun }: { initial: Work;
         }
       >
         <PageHead title={sentenceOf(needs, active?.ok ? { count: running.length, more: active.value.next !== null } : null, missing.length > 0)} facts={ended ? <Gone /> : since ? <span className="text-warn">Not live since {new Date(since).toTimeString().slice(0, 5)}. Connecting again.</span> : null} />
-        {missing[0] ? <Problem fault={missing[0].fault} what={listed(missing.map(({ what }) => what))} /> : null}
+        {missing[0] ? <Problem fault={missing[0].fault} what={ALL.format(missing.map(({ what }) => what))} /> : null}
         {list.length ? (
           <ul aria-label="Needs you" className={missing.length ? "" : "border-t"}>
             {list.map((need, i) => (
@@ -97,11 +99,6 @@ export function Overview({ initial, about, at: first, mayRun }: { initial: Work;
               </li>
             ) : null}
           </ul>
-        ) : null}
-        {active && !active.ok ? (
-          <div className="-mb-px">
-            <Problem fault={active.error} what="the runs in progress" />
-          </div>
         ) : null}
         {shown.length ? (
           <Section
@@ -120,8 +117,8 @@ export function Overview({ initial, about, at: first, mayRun }: { initial: Work;
           </Section>
         ) : null}
         {!list.length && !shown.length && !missing.length ? (
-          <div className="border-t px-(--gutter) py-10 text-muted-foreground">
-            <p>Every branch that was run last has passed, and nothing runs at the moment.</p>
+          <div className="border-t px-(--gutter) py-6 text-muted-foreground">
+            <p>No default branch and none of your own has failed, and nothing runs at the moment.</p>
             <Link href={runsHref()} className={buttonVariants({ size: "sm", className: "mt-3" })}>
               See the last runs
             </Link>

@@ -17,7 +17,7 @@ import { originWidth } from "@/features/feed/columns";
 import { Origin } from "@/features/feed/origin";
 import { useRows } from "@/features/feed/use-rows";
 import { capital } from "@/features/overview/needs";
-import { titleOf } from "@/features/runs/names";
+import { listed, titleOf } from "@/features/runs/names";
 import { now } from "@/lib/now";
 import { queueHref } from "@/lib/places";
 import { runHref } from "@/lib/routes";
@@ -48,7 +48,7 @@ export function QueueList({ initial, about, at: first, pipeline }: { initial: Wo
   const { queue = [], workers = [] } = work;
   const answers = queue.flatMap((answer) => (answer.ok ? [answer.value] : []));
   const total = answers.reduce((sum, answer) => sum + answer.total, 0);
-  const listed = answers.reduce((sum, { jobs }) => sum + jobs.length, 0);
+  const inHand = answers.reduce((sum, { jobs }) => sum + jobs.length, 0);
   const paused = answers.find(({ placement_paused }) => placement_paused)?.placement_paused;
   const failed = queue.flatMap((answer) => (answer.ok ? [] : [answer]));
   const selected = waiting.find(({ run }) => run === chosen) ?? waiting[0];
@@ -61,7 +61,7 @@ export function QueueList({ initial, about, at: first, pipeline }: { initial: Wo
     <div className={cn("grid flex-1 grid-cols-[minmax(0,1fr)]", selected && "xl:grid-cols-[minmax(0,1fr)_23rem]")} style={{ "--origin": `${origin}px` } as CSSProperties} data-stale={since || ended ? "" : undefined}>
       <div className={cn("min-w-0", selected && "xl:border-r")}>
         <PageHead
-          title={failed.length && !total ? "The queue could not be read" : sentenceOf(total, waiting)}
+          title={failed.length && !total ? "The queue could not be read" : sentenceOf(total, waiting, failed.length > 0)}
           facts={
             ended ? (
               <span className="text-warn">
@@ -69,8 +69,8 @@ export function QueueList({ initial, about, at: first, pipeline }: { initial: Wo
               </span>
             ) : since ? (
               <span className="text-warn">Not live since {new Date(since).toTimeString().slice(0, 5)}. Connecting again.</span>
-            ) : listed < total ? (
-              `The ${listed} oldest are listed.`
+            ) : inHand < total ? (
+              `The ${inHand} oldest are listed.`
             ) : waiting.length || failed.length ? null : (
               "A job that waits more than a moment is listed here with its reason."
             )
@@ -84,9 +84,11 @@ export function QueueList({ initial, about, at: first, pipeline }: { initial: Wo
             </span>
           </p>
         ) : null}
-        {failed.map(({ organization, error }) => (
-          <Problem key={organization} fault={error} what={`the queue of ${organization}`} />
-        ))}
+        {failed[0] ? (
+          <div className="-mb-px">
+            <Problem fault={failed[0].error} what={`the queue of ${listed(failed.map(({ organization }) => organization))}`} />
+          </div>
+        ) : null}
         {waiting.length ? (
           <div className={cn("sticky top-(--sticky-top) z-10 grid h-7 items-center gap-x-4 border-y bg-well px-(--gutter) text-2xs text-faint max-lg:hidden", COLUMNS)} aria-hidden="true">
             <span className="col-start-2">Repository</span>

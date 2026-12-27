@@ -73,7 +73,7 @@ test("workers are listed once with their state and load", async ({ page }) => {
   await expect(page.getByRole("row", { name: /arm-1/ })).toContainText("Offline");
   await expect(page.getByRole("link", { name: "Add worker" })).toHaveCount(0);
   await page.getByRole("link", { name: "build-2" }).click();
-  await expect(page.getByText("Draining")).toBeVisible();
+  await expect(page.getByRole("main").getByText("Draining")).toBeVisible();
   // Its controls and limits are the platform's.
   await expect(page.getByRole("button", { name: "Resume" })).toHaveCount(0);
   await expect(page.getByRole("heading", { name: "Limits" })).toHaveCount(0);
@@ -204,9 +204,11 @@ test("adding workers is not there for anybody else", async ({ page }) => {
 test("every reason to wait and every state of a worker has words", async ({ page, fake }) => {
   await fake("office", { platform: true, everything: true });
   await page.goto("/queue");
-  for (const words of ["is large enough", "enough scratch disk", "are offline", "processor architecture", "labels it asks for", "Linux in a microVM", "held back by policy", "staging-database", "short of disk space", "its concurrency group is full", "next to start"]) {
+  for (const words of ["is large enough", "enough scratch disk", "are offline", "processor architecture", "labels it asks for", "Linux in a microVM", "held back by policy", "staging-database", "short of disk space"]) {
     await expect(page.getByRole("main").getByText(words).first()).toBeVisible();
   }
+  await page.getByRole("region", { name: "Start by themselves" }).getByRole("listitem").click({ position: { x: 300, y: 4 } });
+  for (const words of ["its concurrency group is full", "next to start"]) await expect(page.getByRole("main").getByText(words)).toBeVisible();
   await page.goto("/workers");
   for (const name of ["unfit-1", "leaving-1", "capped-1", "older-1", "silent-1"]) {
     await page.getByRole("link", { name, exact: true }).click();

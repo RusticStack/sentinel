@@ -30,11 +30,11 @@ export function NeedRow({ need, large, axis, at, mayRun }: { need: Need; /** The
     <li className={cn("grid items-center border-b py-2.5 last:border-b-0", COLUMNS)}>
       <StateGlyph state={mark} label={mark === "warning" ? "Warning" : true} />
       <div className="min-w-0">
-        <h3 className="truncate font-medium" title={typeof title === "string" ? title : undefined}>
-          <Link href={href} className="hover:underline">
+        <h2 className="truncate font-medium" title={typeof title === "string" ? title : undefined}>
+          <Link href={href} className="-my-0.5 block truncate py-0.5 hover:underline">
             {title}
           </Link>
-        </h3>
+        </h2>
         <p className="line-clamp-2 text-xs break-words text-muted-foreground">
           {detail}{" "}
           {action ? (
@@ -67,7 +67,7 @@ function lineOf(need: Need, axis: number, at: number): Line {
       const place = `${repository.tenant}/${repository.name}`;
       if (!run) {
         const href = runsHref({ repository: place });
-        return { mark: state, title: `${place}${branch ? ` ${branch}` : ""}`, detail: `${stateLabel(state)}, and the run is not among the newest.`, href, action: { say: "See its runs", href } };
+        return { mark: state, title: `${place}${branch ? ` ${branch}` : ""}`, detail: `${stateLabel(state)}.`, href, action: { say: "See its runs", href } };
       }
       const error = errorHref(run);
       return {
@@ -166,11 +166,11 @@ function Failure({ run, axis, mayRun }: { run: RunSummary; axis: number; mayRun:
     <li className={cn("grid items-start border-b py-3.5 last:border-b-0", COLUMNS, infra ? "bg-warn-tint" : "border-fail-line bg-fail-tint")}>
       <StateGlyph state={state} label className="mt-[5px]" />
       <div className="min-w-0">
-        <h3 className="line-clamp-3 text-base text-pretty break-words">
+        <h2 className="line-clamp-3 text-base text-pretty break-words">
           <Link href={runHref(run.id)} className="hover:underline">
             {message ? message.split("\n", 1)[0] : (noteOf(run, undefined) ?? stateLabel(state))}
           </Link>
-        </h3>
+        </h2>
         <p className="mt-0.5 text-xs break-words text-muted-foreground">
           <span className="text-foreground">{titleOf(run)}</span>, {placeWords(run)}, <Ago ms={run.finished_ms ?? run.created_ms} className="whitespace-nowrap" />
         </p>
