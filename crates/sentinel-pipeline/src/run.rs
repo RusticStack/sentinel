@@ -1,4 +1,4 @@
-use std::fmt;
+use std::{borrow::Cow, fmt};
 
 use serde::{Deserialize, Serialize};
 
@@ -101,6 +101,20 @@ impl ImageRef {
             tag,
             digest,
         })
+    }
+
+    /// The repository with its registry, as a registry client needs it: `rust` is `docker.io/library/rust`.
+    pub fn repository(&self) -> Cow<'_, str> {
+        match self.name.split_once('/') {
+            None => Cow::Owned(format!("docker.io/library/{}", self.name)),
+            Some(("docker.io", image)) if !image.contains('/') => {
+                Cow::Owned(format!("docker.io/library/{image}"))
+            }
+            Some((host, _)) if host == "localhost" || host.contains(['.', ':']) => {
+                Cow::Borrowed(&self.name)
+            }
+            Some(_) => Cow::Owned(format!("docker.io/{}", self.name)),
+        }
     }
 
     pub fn is_pinned(&self) -> bool {

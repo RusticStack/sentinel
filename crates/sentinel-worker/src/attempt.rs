@@ -846,7 +846,7 @@ fn prepare(
         .ok_or_else(|| Error::Preparation("job index outside the spec".into()))?;
     let image = sentinel_pipeline::run::ImageRef::parse(&compiled.spec.image)
         .map_err(|_| Error::Preparation("image reference".into()))?;
-    let image = format!("{}@{}", image.name, job.digest);
+    let image = format!("{}@{}", image.repository(), job.digest);
     let declared = compiled.spec.cache.clone();
     // The job's additional checkouts: what the pipeline declares, matched to the accesses the controller
     // delivered by the index it sent.

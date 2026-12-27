@@ -1,546 +1,337 @@
-# Pipeline schema 1
+# Pipelines
 
-`crates/sentinel-pipeline` turns a `.sentinel.yml` into a compiled, immutable pipeline in three stages, each strict: bounded YAML loading, typed decoding, deterministic compilation. Anything the schema does not define is an error, never a silent no-op, so a repository can only rely on behaviour Sentinel implements. Fixtures live under [`fixtures/pipelines`](../fixtures/pipelines); every valid one must compile and every invalid one must fail with the message in its `# expect:` header.
-
-## Loading limits
-
-The YAML event stream feeds a receiver that enforces limits as events arrive, so hostile input is rejected before it is materialised.
-
-| Limit | Value |
-|---|---|
-| File size | 256 KiB (`MAX_PIPELINE_FILE_BYTES`) |
-| Nesting depth | 16 |
-| Nodes | 10,000 |
-| Key length | 128 bytes |
-| Scalar length | 4,096 bytes |
-| Documents | exactly one |
-
-Anchors, aliases, tags, non-string keys and duplicate keys are errors with line and column; the duplicate-key message names the position, never the key (diagnostics do not echo parser payloads). Plain scalars resolve only `null`, `true`/`false` and decimal integers; `yes`, `on`, octal, hex and floats stay strings, so nothing is coerced behind the author's back.
-
-## Document shape
-
-The document is one mapping with three keys — `schema`, `on` and `jobs` — plus the optional `concurrency`.
+A pipeline is a file in your repository, `.sentinel.yml` unless the repository's settings name another. It says which events start it and which jobs run. A key Sentinel does not know is an error with its line, never ignored.
 
 ```yaml
-schema: 1                       # required, exactly 1
-on: [push, pull_request, merge_group, tag, manual, schedule]   # 1–6 distinct kinds
-# or the filtered form:
-# on:
-#   push: {branches: [main, "release/*"]}
-#   tag: {tags: ["v*"]}
-#   pull_request: {branches: [main]}
-#   merge_group: {branches: [main]}
-#   manual: true
-concurrency:                    # optional
-  group: "${{ repo.id }}:${{ event.key }}"
-  cancel_in_progress: true
-jobs:                           # 1–64, names [a-z0-9][a-z0-9_-]{0,63}
+schema: 1
+on:
+  push: {branches: [main]}
+  pull_request: {branches: [main]}
+jobs:
   test:
-    image: rust:1-bookworm      # required OCI reference
-    needs: [other]              # ≤ 32 job names
-    matrix:                     # optional: one job per combination, see below
-      jdk: ["17", "21"]         # ≤ 4 axes of ≤ 16 values each, ≤ 32 combinations
-    runs_on: {arch: amd64|arm64, labels: [linux], os: linux|windows, isolation: container|microvm|native}   # ≤ 8 labels; os and isolation optional, see below
-    resources: {cpu: 4, memory: 8GiB, disk: 20GiB}  # see policy
-    timeout: 20m                # default 1h, max 24h
-    env: {NAME: value}          # ≤ 64, names [A-Za-z_][A-Za-z0-9_]*
-    workdir: crates/app         # relative, normalised
-    checkout:                   # optional: history for the run's own checkout, and more repositories
-      history: shallow|full|{depth: N}          # default shallow (the pinned commit alone)
-      repositories:                             # ≤ 8 additional checkouts
-        - {repo: shared, path: vendor/shared, ref: refs/heads/main, history: {depth: 50}}
-    steps:                      # required, 1–64
-      - id: test                # unique within the job
-        run: cargo test         # ≤ 4 KiB
-        shell: sh|bash          # default sh
-        env: {…}
-        workdir: …
-        timeout: 5m             # ≤ job timeout
-        outputs: [version]      # ≤ 8 names per step, ≤ 16 per job
-    cache:                      # ≤ 8, unique names
-      - {name: cargo, key: "cargo-${{ hash_files('Cargo.lock') }}", paths: [/usr/local/cargo/registry, target]}
-      - {name: registry, class: downloads, key: "dl-${{ hash_files('Cargo.lock') }}", paths: [/usr/local/cargo/registry]}
-    artifacts:                  # ≤ 8, unique names
-      - {name: release, paths: [target/release/app], when: success|failure|always|step:<step id>, retain: 7d, required: false, class: standard}
-    outputs: [version]          # ≤ 8 step outputs re-exported to the jobs that need this one
-    handoff:                    # ≤ 8 artifacts of jobs in `needs`, taken before the steps run
-      - {from: build, artifact: release, into: dist}
-    finalize:                   # optional, runs when the job ends, never changes its verdict
-      run: ./notify.sh
-      shell: sh|bash            # default sh
-      env: {…}
-      workdir: …
-      timeout: 30s              # default 1m, at most 5m
-    locks: [db/staging]         # ≤ 4 named external resources; see below
-    repeatable: true            # default false: the steps may run again after an infrastructure fault; see below
-    secrets: [DEPLOY_TOKEN]     # ≤ 16 names [A-Z_][A-Z0-9_]*; values never appear in YAML
+    image: rust:1
+    steps:
+      - id: test
+        run: cargo test --locked
 ```
 
-A document may also declare *named* pipelines and typed *inputs* beside the pipeline above — see
-[named pipelines](#named-pipelines) and [inputs](#inputs). The shape above is the document's unnamed
-pipeline, and a document that declares no named pipeline compiles, digests and publishes exactly as it
-did before those keys existed.
+`sentinel pipeline validate FILE` checks a file on any machine with the same compiler the server uses. [Recipes](recipes.md) shows caches for common toolchains, and a repository without a pipeline is offered [one that fits](sources.md#the-first-pipeline).
+
+## All keys
+
+```yaml
+schema: 1                       # required
+on: [push, pull_request, merge_group, tag, manual, schedule]   # required; one or more
+concurrency:
+  group: "${{ repo.id }}:${{ event.key }}"
+  cancel_in_progress: true
+inputs: {}                      # values for a manual run
+jobs:                           # 1 to 64; names [a-z0-9][a-z0-9_-]*, at most 64 characters
+  test:
+    image: rust:1-bookworm      # required
+    needs: [other]              # at most 32 jobs that must finish first
+    if: event.name == 'push'
+    matrix: {jdk: ["17", "21"]} # one job per combination
+    runs_on:
+      arch: amd64               # or arm64
+      labels: [egress]          # at most 8; the worker must have all of them
+      isolation: container      # or microvm; unstated, the worker's default
+      os: linux
+    resources: {cpu: 4, memory: 8GiB, disk: 20GiB}
+    timeout: 20m                # default 1h, at most 24h
+    env: {NAME: value}          # at most 64
+    workdir: crates/app
+    checkout:
+      history: shallow          # or full, or {depth: 50}
+      repositories: []
+    secrets: [DEPLOY_TOKEN, CERT, OCI_AUTH]   # everything the job uses; at most 16
+    registry_auth: OCI_AUTH     # the secret that opens the image's registry
+    locks: [db/staging]         # at most 4
+    repeatable: true            # default false; its steps may run twice after a fault
+    cache: []                   # at most 8
+    steps:                      # required; 1 to 64, in order, in one container and workspace
+      - id: test                # required, unique in the job
+        run: cargo test         # required; at most 4 KiB
+        if: event.ref == 'refs/heads/main'
+        shell: sh               # or bash
+        env: {NAME: value}
+        workdir: tests          # below the job's
+        timeout: 5m             # at most the job's
+        secrets: [DEPLOY_TOKEN] # as an environment variable of that name
+        secret_files: {CERT: tls/client.pem}   # as /run/sentinel-secrets/tls/client.pem
+        outputs: [version]
+    outputs: [version]          # step outputs that other jobs may read
+    artifacts: []               # at most 8
+    handoff: []                 # at most 8 artifacts of other jobs
+    reuse: {}                   # serve an earlier result instead of running
+    finalize: {run: ./clean.sh, timeout: 30s}
+pipelines: {}                   # more pipelines in the same file
+```
 
 ### Job keys
 
-Unknown keys anywhere are rejected with their path, for example `jobs.test: unknown key `imgae``. Durations are `<int>s|m|h` sums such as `1h30m`. Sizes use binary units only, `MiB` or `GiB`. CPU is whole cores or a quoted decimal such as `"0.5"`, stored as millicores: plain digits only (no sign), at most three decimals, so `"+4"`, `"0.+5"` and `"0.5555"` are errors rather than being read or truncated. Paths are normalised relative paths with no `..`, `//`, leading `./` or trailing `/`; cache paths may also be absolute inside the container but never `/`. `concurrency.group` and cache `key` are templates; job and step `if` are expressions (see below).
+| Value | Form |
+|---|---|
+| Duration | `30s`, `20m`, `1h30m` |
+| Size | `512MiB`, `8GiB` |
+| CPU | Whole cores, or a quoted decimal with at most three places: `"0.5"` |
+| Path | Relative, without `..`, `//`, a leading `./` or a trailing `/`. A cache path may be absolute |
+| Environment name | `[A-Za-z_][A-Za-z0-9_]*` |
+| Secret name | `[A-Z_][A-Z0-9_]*` |
 
-**`on.merge_group`.** A merge-queue group: `checks_requested` when GitHub builds a
-group out of queued pull requests and asks for its checks, and `destroyed` when it
-discards one. Its filter matches the **base branch** exactly as `on.pull_request`
-does, and the run is the commit GitHub merged into its queue branch, which the
-pipeline reads at that object id ([sources](sources.md#merge-groups)). A
-repository that requires `sentinel / ci` on its merge queue needs a pipeline with
-this trigger as well as `on.pull_request`, because GitHub asks for the checks
-under the `merge_group` event, not under the pull request's. `destroyed` never
-runs anything: it cancels the run the group produced ([intake](intake.md#merge-groups)).
+| Resource | Default | Minimum | Maximum |
+|---|---|---|---|
+| `cpu` | 2 | 0.25 | 64 |
+| `memory` | 4 GiB | 128 MiB | 256 GiB |
+| `disk` | 10 GiB | 1 GiB | 1000 GiB |
 
-**`checkout`.** A job's workspace is its run's own repository at the run's pinned commit; `checkout.history` says how much of that commit's past the job needs — `shallow` fetches only the pinned tree, `{depth: N}` fetches `N` commits of it (`N` ≤ 10,000) and `full` fetches everything reachable from it.
+Only `true`, `false`, `null` and decimal integers have a type in YAML here; `yes`, `on` and `1.0` are text. Anchors, aliases, tags and duplicate keys are errors. A file has at most 256 KiB, 16 levels, 10,000 values and 1,024 steps in all.
 
-`checkout.repositories` adds up to eight further repositories beside it. Each names a repository of the run's tenant (`repo`, the name the repository has there, never a remote or URL), where it lands (`path`, a normalised relative path inside the workspace, so nothing can leave it), the branch or tag it resolves (`ref`, an exact `refs/heads/…` or `refs/tags/…` name its binding must allow) and optionally its own `history`. Paths must be distinct and must not nest inside one another, and no checkout may be placed in the workspace's own `.git`; the workspace root is the run's own checkout, so `path` is always inside it. An additional checkout is authorized exactly as the run's own is: the repository must belong to the run's tenant, hold a binding, and that binding's remote must be on the deployment's destination allowlist ([sources](sources.md#additional-checkouts)). A pipeline cannot authorize a repository; naming one it may not read fails closed, and nothing is fetched.
-
-The `ref` is resolved to a commit once, when the run's first attempt for that job starts, and the commit — never the ref — is what every attempt checks out. The run's [source manifest](sources.md#additional-checkouts) records that commit beside the run's own, so a rerun of a past run builds the same revisions even after the branch has moved.
-
-**`runs_on.os` and `runs_on.isolation`.** Unstated, a job is a Linux job run on whatever executor its worker uses by default (rootless Podman, or a microVM on a KVM host once that executor is set up), and any Linux worker may take it. Stated, the job goes only to a worker that states it runs that OS and isolation; otherwise it waits with the reason `runtime_missing` ([API](api.md)). Linux jobs take `container` or `microvm`; Windows jobs take `microvm` (a Windows guest) or `native`, so `os: linux` with `native` and `os: windows` with `container` are errors. 
-
-## External resources (`locks:`)
-
-A job may need a thing outside Sentinel to itself while it runs: a staging database, a host, a device.
-`locks:` declares those names, at most four, each either a plain name or a mapping with a `wait` bound:
-
-```yaml
-jobs:
-  migrate:
-    image: postgres:16
-    locks:
-      - db/staging                 # waits the default ten minutes
-      - {name: "device:rig-1", wait: 30m}
-    steps: [{id: migrate, run: ./migrate.sh}]
-```
-
-A name is literal — `[A-Za-z0-9._:/-]`, at most 128 bytes, with no leading, trailing or doubled `/`, and
-no template expansion — because it identifies something outside Sentinel rather than a value Sentinel
-computes. `wait` is a positive duration up to 24 hours and defaults to `10m`. Duplicate names, a name
-outside that set and a bound that is not a positive duration are each a schema error naming the path.
-
-The lock is held from the moment a job is leased to a worker, released when its attempt ends — passed,
-failed, cancelled, or with its lease lapsed, at which point another job may take it — and it is scoped to
-the tenant: every repository of a tenant shares the names, and no other tenant can hold one of them. It is
-**not** a concurrency group. A group (`concurrency:`, above) is a key inside Sentinel that orders one
-repository's runs and can supersede them; a resource is a thing outside Sentinel that one job of any
-repository holds, and a job the group cancelled gives it back when its attempt is released rather than when
-the next run arrives ([storage](architecture.md#how-a-job-travels)).
-
-A job that cannot take a resource waits at most its `wait` bound, measured from the moment it became
-ready, and is then failed with the failure class `resource_lock` naming the resource in the job's
-`lock_wait`; while it waits, the queue lists it with the reason `resource_lock` and the name
-([API](api.md), [core contracts](architecture.md#the-state-of-a-job)).
-
-## Running again after a fault (`repeatable:`)
-
-A job that Sentinel itself lost, because a worker died, a registry did not answer or an artifact could not be stored,
-is run again by itself, at most twice, when that is safe:
-
-- When its worker reports that preparation failed, none of its steps ran, so it always runs again.
-- When steps ran, or a silent worker leaves it unknown whether they did, it runs again only if the job says
-  `repeatable: true`. Say so for a build or a test. Leave it out for a job that deploys, publishes or notifies: its steps
-  could do that twice.
-
-For ten seconds only other workers may take the job; after that the worker that lost it may as well. A step that failed, a
-timeout, a cancelled job and a job that may not have the secrets it asks for are never run again by themselves. Each lost
-attempt keeps its log and its reason, and the run lists them as `lost` on the job ([API](api.md)). After the third attempt
-the job ends `infra_failed`.
+A job without a matching worker waits; the queue shows why. Jobs have no network unless they run on a worker with the label `egress`. `os: windows` with `isolation: microvm` or `native` is valid, but no worker offers it yet.
 
 ## Source policies (`on:`)
 
-`on:` is either the list form above (every ref of those kinds) or a mapping
-that names kinds with optional ref filters:
+The list form takes every branch or tag. The mapping form filters:
 
 ```yaml
-on:                                  # every branch, every tag, manual only
-  push:                              # `branches` patterns; empty = every branch
-    branches: [main, "release/*"]
-  tag:
-    tags: ["v*"]                     # `tags` patterns; empty = every tag
-  pull_request:
-    branches: [main]                 # matched against the base branch
-  manual: true                       # `true` or the key is omitted
-  schedule: true                     # a stored schedule may run this pipeline
+on:
+  push: {branches: [main, "release/*"]}
+  tag: {tags: ["v*"]}
+  pull_request: {branches: [main]}     # the base branch
+  merge_group: {branches: [main]}      # the base branch
+  manual: true                         # a person or the API starts it
+  schedule: true                       # a schedule may start it
 ```
 
-Filter rules, enforced strictly:
+`*` matches within one part of a name, `**` across parts: `release/*` does not match `release/1.0/x`, `release/**` does. A filter has at most 32 patterns; leave the key out to take every ref.
 
-- the list form takes 1–6 distinct kinds and no filters; the mapping form names
-  at most those six kinds, and at least one must be present;
-- a kind takes only its own key (`branches` for `push` and `pull_request`,
-  `tags` for `tag`); the other is an unknown key;
-- at most 32 patterns of at most 256 bytes each. `*` matches any run of
-  characters inside one path segment and `**` matches zero or more whole
-  segments, anchored to the whole branch or tag name (`release/*` does not
-  match `release/1.0/x`; `release/**` does). An empty list is an error — omit
-  the key to admit every ref;
-- `manual: true` declares the trigger the API's explicit dispatch uses; an
-  event-driven delivery never matches it, and a `manual` pipeline never runs
-  from a push.
-- `schedule: true` declares that a stored schedule may run this pipeline. The
-  crons are not part of the pipeline: they are a per-repository row an operator
-  configures, and its occurrences are UTC instants ([schedules](schedules.md)).
-  A pipeline that does not state it is not run by a schedule, and the occurrence
-  is recorded `failed` with reason `no_trigger`.
+When a schedule fires is set for the repository, not in the file ([schedules](schedules.md)). If GitHub's merge queue requires the check, declare `merge_group` beside `pull_request` ([merge groups](intake.md#merge-groups)).
 
-Which ref a policy is judged against is fixed by the event: a push is judged
-against its branch, a tag against its tag, and a pull request against its
-**base** branch. An event whose kind and ref disagree (a tag ref arriving as a
-push) never matches, and neither does an event the pipeline does not declare.
-The decision is made by the controller when it resolves the delivery
-([intake](intake.md)); a mismatch is `ignored:no_trigger`, not a failure.
+## Images
 
-## Resource policy
+Name an image as in Docker: `rust:1` is `docker.io/library/rust:1`, and no tag means `latest`. When a run is created, Sentinel asks the registry which digest the tag names and records it. All jobs, attempts and reruns of that run use that digest; a new run asks again. `GET /runs/{id}/sources` shows the digests. To use the same image in every run, name it by digest.
 
-Absent resource fields take the policy defaults so every compiled job has a finite, enforceable budget; explicit values must fall inside the policy bounds.
+- An answer is used for 60 seconds. If the registry is down or limits requests, the last answer of the past 24 hours counts. Without one, the event is tried again for about a minute, and then the pipelines that need the image fail with `image_unresolved`.
+- A private image needs `registry_auth`, a [secret](secrets.md) the job also lists under `secrets`. Runs started by hand and other runs without secrets can use public images only.
+- Registries are asked over HTTPS at public addresses. An internal registry has to be approved in the setting `source_destinations`, as `https://host[:port]` ([settings](configuration.md#settings)); otherwise name its images by digest.
 
-| Field | Default | Minimum | Maximum |
-|---|---|---|---|
-| cpu | 2 cores | 0.25 | 64 |
-| memory | 4 GiB | 128 MiB | 256 GiB |
-| disk | 10 GiB | 1 GiB | 1000 GiB |
+## Steps and shells
 
-The policy is a value passed to `compile_with`, so tenants or pools can carry their own without changing the parser.
+`sh` runs as `/bin/sh -e -c`, so the first failing command fails the step. `bash` runs as `bash -e -o pipefail -c` and has to be in the image. Exit status 0 passes. After a failed step no further step runs, whatever its `if`; use [`finalize`](#bounded-finalizers) or another job to clean up.
 
-## Compilation
+A step's `env` overrides the job's. Sentinel's own `SENTINEL_*` variables cannot be overridden. The root file system is read-only; the workspace, `/tmp` and cache paths are writable.
 
-The compiler validates cross-job references and produces a canonical form:
-
-- `needs` must name existing, distinct, other jobs; cycles are reported with the jobs involved.
-- Step IDs, cache names and artifact names are unique per job; a step timeout cannot exceed its job's timeout; at most 1,024 steps in total.
-- Jobs are sorted by name, then ordered by Kahn's algorithm with a name-ordered ready set, so the execution order is a pure function of the DAG and does not change when unrelated jobs are edited. `needs` become ascending indices into that order, every one smaller than the job's own index.
-- A 128-bit digest over the canonical form identifies the compiled pipeline. Reordering job declarations or `needs` lists yields the same digest; any semantic change yields a different one. The digest is FNV-1a, for equality only, never for trust.
-
-## Run specification
-
-> Execution admission: a job's image digest **and** platform must be durably recorded on the job (`runs::resolve_image`) before `jobs::lease` will hand it to a worker; a tag-only or digest-only reference is not executable.
-
-`RunSpec` binds one compiled pipeline to one exact source and is written once per run, never edited. It holds a `PinnedSource` (repository, full lowercase hex SHA-1 or SHA-256, optional ref name kept as provenance only), the `CompiledPipeline`, and one `ImageRef` per job. An image reference is parsed into name, tag and digest; it is *pinned* when it carries a `sha256` digest. Tag-only references are resolved by the first worker to pull them and the digest is recorded on the run, so every later attempt uses the same bytes; a pin can be set once and never changed.
-
-The spec is persisted as one format byte plus a postcard-encoded blob in the store's `run_specs` table alongside the run, in the same transaction that creates the job rows. Jobs with no dependencies and no `if` are created `Queued`, the rest `Blocked` (a job with an `if` waits even with nothing to depend on, because its condition reads the run's event, which is recorded after the run row); dependency indices are read from the spec, not duplicated in rows. `get_run_spec` returns exactly what was written and rejects blobs with an unknown format byte instead of misreading them.
-
-**Rerun versus new dispatch.** A rerun is a new attempt of an existing job under the same spec: the job goes from any terminal state back to `Queued`, its attempt history and failure class are cleared, and the fence is kept so the next lease advances it and any late report from the old attempt is stale. A job with cancellation desired cannot be rerun. A rerun also resumes the run it belongs to: the run's own cancel flag is cleared, and every job downstream of the rerun job that ended `skipped` (following a chain of skipped jobs only) goes back to `Blocked` and is decided again when the new attempt finishes, so a dependent skipped for a failure that a passing rerun replaces runs, and one skipped by its own `if` is evaluated again. A dependent that already ran keeps its result. Without this, a passed rerun would leave a required downstream job skipped and the run `passed`. This revival is a controller-only store operation (it is not a state-machine edge; see [core contracts](architecture.md#the-state-of-a-job)). A different source revision or pipeline is a new run with its own spec and its own IDs.
-
-`RunSpec::step_command(job, step)` derives the exact process a worker runs: argv, merged environment and working directory, plus the effective timeout (step timeout, else job timeout).
+Before and after a step that uses secrets, every process that earlier steps left running is stopped.
 
 ## Expressions
 
-`${{ … }}` in templates and the `if:` keys use one bounded grammar, parsed once at compile time into an AST stored with the run spec:
+`if` takes an expression, with or without `${{ }}`. `concurrency.group` and a cache `key` are text with `${{ }}` in it. In `run`, `env` and `image` only `${{ matrix.NAME }}` is replaced.
 
-- Literals: `'single quoted'` (`''` escapes a quote), integers, `true`, `false`, `null`.
-- Context paths: `event.name|ref|base_ref|sha|key|pr_number`, `repo.id|name`, `run.id`, `job.id|name`, `needs.<job>.result`, `inputs.<name>`, `matrix.<axis>`. Any other root or field is a compile error, so a typo cannot evaluate to null, `inputs.<name>` must name an input the pipeline declares, and `matrix.<axis>` must name an axis the job declares.
-- Operators: `==`, `!=` (same-type only, `null` compares with anything), `!`, `&&`, `||` (short-circuit, boolean operands only), parentheses. Comparisons do not chain.
-- Functions: `success()`, `failure()`, `always()`, `cancelled()`, `contains(a, b)`, `starts_with(a, b)`, `ends_with(a, b)`, `hash_files('pattern', …)`. Nothing else: no arithmetic, no string building, no user functions, no network.
-- Limits: 1,024 bytes, 256 tokens, depth 16, 8 arguments, 4 path segments.
-
-The event paths are real values recorded as the run's immutable provenance
-([intake](intake.md)), not defaults:
-
-| Path | Value |
+| Value | Meaning |
 |---|---|
 | `event.name` | `push`, `tag`, `pull_request`, `merge_group`, `manual` or `schedule` |
-| `event.sha` | the checked-out revision (the pushed commit, the peeled tag commit, the tested merge, or the merge group's head commit) |
-| `event.ref` | the pushed ref, the tag ref, `refs/pull/<n>/merge` for a pull request, or the queue branch for a merge group |
-| `event.base_ref` | the pull request's or merge group's base branch (`main`); `null` for anything else |
-| `event.pr_number` | the pull request number; `null` for anything else, including a merge group, which may hold several |
-| `event.key` | a short, stable key: the branch or tag name, `pr-<n>`, the queue branch's path for a merge group, `manual`, or the ref a scheduled occurrence read |
-| `inputs.<name>` | the value this run was given for a declared input: a string, a choice's string, a boolean or an integer |
+| `event.sha` | The commit that is built; for a pull request, its merge into the base branch |
+| `event.ref` | The full ref: `refs/heads/main`, `refs/tags/v1`, `refs/pull/7/merge` |
+| `event.base_ref` | The base branch of a pull request or merge group (`main`), else `null` |
+| `event.pr_number` | The number of the pull request, else `null` |
+| `event.key` | A short name for the event's stream: the branch, the tag, `pr-7`, `manual` |
+| `repo.id`, `repo.name`, `run.id`, `job.id`, `job.name` | |
+| `needs.JOB.result` | How a job in `needs` ended |
+| `inputs.NAME`, `matrix.NAME` | See [inputs](#inputs) and [matrices](#matrices) |
 
-Evaluation is phased. Each path and function has a minimum phase, and an expression evaluated earlier yields an `Unresolved` error rather than a default: `matrix.*` at **compile** (a cell's value is the declaration's, resolved before any run); `event`, `repo`, `run`, `job`, `inputs.*` and `cancelled()` at **dispatch**; `needs.*`, `success()`, `failure()`, `always()` at **schedule** (once every dependency is terminal); `hash_files` at **worker** (after the pinned checkout). The compiler enforces placement: `concurrency.group` may only use dispatch context; a job `if` may not use `hash_files` and may only name jobs in its own `needs`; step `if` and cache keys may use everything but also only name jobs in `needs`. A condition must be a boolean: the compiler types every `if` — with `inputs.<name>` typed by its declaration — and rejects, with the path of the key, a comparison between types that can never match (`event.ref == 7`, `event.pr_number == 'x'`, `inputs.count == 'x'`), a boolean operator or function over a value that is not always a boolean (`!event.ref`, `event.base_ref || true`), and a result that is not a boolean (`if: event.ref`). `null` compares with anything. A condition that compiled therefore cannot fail with a type error when it is evaluated. `success()` and `failure()` summarise dependency outcomes (`failure()` is true when any dependency did not succeed, `success()` when all passed or were skipped by their own condition); `always()` is true unless the run is cancelled.
+Operators are `==`, `!=`, `!`, `&&`, `||` and parentheses. Text is in single quotes. Functions are `success()`, `failure()`, `always()`, `cancelled()`, `contains(a, b)`, `starts_with(a, b)`, `ends_with(a, b)` and `hash_files('pattern', ...)`. A misspelled name, a comparison that can never be true and a condition that is not a boolean are errors when the file is compiled.
 
-**Job conditions.** A job's `if` is evaluated by the controller at the schedule phase, once every job in `needs` is terminal, with the run's event, repository, run and job facts, `needs.<job>.result` and the dependency summary (the same values the worker later gives a step's `if`; `hash_files` is a compile error there). A job with an `if` always starts `Blocked`, even with no `needs`, and is decided as soon as its event is recorded. The decision:
+`hash_files` hashes the matching files of the checkout ([details](hash-files.md)). It works in step conditions and cache keys, not in a job's `if` or in `concurrency`. No match is an error. `null` in text is an error too.
 
-| Job | Starts when | Otherwise |
-|---|---|---|
-| no `if` (policy `on_success`) | every dependency passed or was skipped by its own condition | skipped as soon as one dependency did not succeed |
-| `if` without a status function | the dependencies all succeeded **and** the condition is true | skipped |
-| `if` that calls `success()`, `failure()` or `always()` | the condition is true, whatever the dependencies did | skipped |
+### When a job runs
 
-So `cleanup: {needs: [test], if: always()}` runs after a failed `test` and `notify: {needs: [test], if: failure()}` runs only after one, while `deploy: {needs: [test], if: event.ref == 'refs/heads/main'}` runs only on `main` and only when `test` succeeded. `always()` and `failure()` are false once the run's cancel flag is set, and a cancelled run's unstarted jobs end `canceled` anyway. The core policies map as `on_success` = no `if`, `always` = `if: always()`, `on_failure` = `if: failure()`. A skip caused by a failure upstream is a failure for what follows: a job skipped because its dependency failed does not satisfy `on_success` for its own dependents, whereas a job skipped by its own false condition does (an optional branch not taken does not drag the DAG); the worker's step conditions see each dependency's recorded outcome (`skipped`), not this propagation. A condition that nevertheless cannot be evaluated when the dependencies finish ends the job `infra_failed` with failure class `preparation` and never runs or skips it on a guess.
+In a step, `success()` and `failure()` also speak of the jobs in `needs`, not of earlier steps.
 
-Templates render each interpolation as string, integer or boolean; `null` is an error, and output is bounded (256 bytes for concurrency keys and cache keys).
+| Condition | The job runs when |
+|---|---|
+| None | Every job in `needs` passed, or was skipped by its own `if` |
+| Without a status function | The same, and the condition is true |
+| With `success()`, `failure()` or `always()` | The condition is true, however `needs` ended |
 
-`hash_files(root, patterns)` resolves on Linux workers against a pinned checkout root: segments may contain `*` or be `**` (zero or more directories); a terminal `**` includes regular files recursively. Unique matches are sorted by UTF-8 path bytes; the result remains the BLAKE3 hex of `path \0 little-endian-u64-length content` records. No match is an error, not an empty key. Overlapping patterns do not consume the unique-file budget twice.
+```yaml
+deploy:  {needs: [test], if: "event.ref == 'refs/heads/main'"}   # with image and steps
+notify:  {needs: [test], if: failure()}
+cleanup: {needs: [test], if: always()}
+```
 
-The [resolver contract](hash-files.md) provides streaming directory enumeration, shared traversal and depth budgets, actual read accounting, and descriptor-rooted no-symlink/no-mount access. Matching symlinks and special files fail closed; filesystem failures are not silently treated as absent input. Secure resolution requires Linux `openat2` and host procfs; other platforms return `UnsupportedPlatform`. Portable offline validation/explanation still reports runtime hashes as unresolved.
+Otherwise it is skipped. Nothing new starts in a cancelled run, `always()` included.
+
+## Concurrency
+
+A run waits until the older runs of its repository with the same `group` have ended. With `cancel_in_progress: true` a newer run cancels the older one.
+
+## External resources (`locks:`)
+
+A lock gives a job something outside Sentinel for itself: a database, a host, a device. The names are shared by all repositories of the tenant.
+
+```yaml
+locks:
+  - db/staging                      # waits at most 10 minutes
+  - {name: "device:rig-1", wait: 30m}   # at most 24h
+```
+
+The job holds its locks from the moment it goes to a worker until its attempt ends. If it cannot have them in time, it fails with `resource_lock`. A name has at most 128 characters from `A-Z a-z 0-9 . _ : / -`.
+
+## Running again after a fault (`repeatable:`)
+
+A job that Sentinel lost, because a worker died, a registry did not answer or an artifact could not be stored, runs again by itself at most twice, if that is safe:
+
+- If its worker reports that preparation failed, no step has run. It always runs again.
+- If steps ran, or a worker fell silent and nobody knows, it runs again only with `repeatable: true`. Say so for a build or a test, not for a job that deploys, publishes or notifies: its steps could do that twice.
+
+For ten seconds only other workers may take it. A failed step, a timeout, a cancelled job and a job that is refused its secrets never run again by themselves. Each lost attempt keeps its log and is listed as `lost` on the job ([API](api.md#a-run)).
+
+## Checkout
+
+The workspace holds the repository at the run's commit, without history. `history: full` or `{depth: N}` (at most 10,000) fetches more.
+
+```yaml
+checkout:
+  history: full
+  repositories:                     # at most 8
+    - {repo: shared, path: vendor/shared, ref: refs/heads/main, history: {depth: 50}}
+```
+
+`repo` is the name of another repository of the same tenant. `ref` is a full branch or tag name that its source allows. The paths must not contain one another. The commit is chosen once per run, so a rerun builds the same one ([repositories](sources.md#additional-checkouts)).
+
+## Caches
+
+```yaml
+cache:
+  - name: crates
+    class: downloads                # or dependencies (default), compiler
+    key: "crates-${{ hash_files('Cargo.lock') }}"
+    paths: [/cache/cargo]           # at most 32
+```
+
+The class decides when an entry may be used: `dependencies` only under exactly the same key, the other two also when the hash at the end of the key changed. [Recipes](recipes.md) says which to pick, [cache](cache.md) how it works.
+
+## Artifacts
+
+```yaml
+artifacts:
+  - name: release
+    paths: ["target/release/app", "dist/**"]
+    when: success                   # default; or failure, always, step:ID
+    retain: 7d                      # default; 1d to 365d
+    required: true                  # default false
+    class: standard
+```
+
+`when: step:ID` publishes as soon as that step passes, while later steps run. A `required` artifact that is missing or cannot be published fails the job; an optional one never does. `class` is one of the deployment's [retention classes](operate.md#storage), which can shorten `retain`.
+
+### Artifact handoff
+
+```yaml
+package:
+  needs: [build]
+  handoff:
+    - {from: build, artifact: release, into: dist}
+```
+
+The files are in `dist` before the first step runs. If the artifact is missing, expired or damaged, the job fails without running. Each may have at most 1 GiB.
 
 ## Declared outputs
 
-A step declares the names it writes values under, and writes them into the file `SENTINEL_OUTPUT` names, one
-`name=value` line each. A later step of the same job sees them as `SENTINEL_OUTPUT_<NAME>`; a job's own `outputs`
-re-export the ones the jobs that need it read, as `SENTINEL_OUTPUT_<JOB>_<NAME>`, with `-` written as `_` and
-everything upper case. The bounds are the schema's: at most 8 names per step and 16 across a job's steps, one value
-of at most 1 KiB each, a written file of at most `1 KiB × 16 + 4 KiB`, and a declared output the step never wrote is
-absent rather than empty. A step that writes a name it did not declare, writes one twice, writes a value past the
-bound, writes something that is not text, or repeats a value the attempt was given as a secret fails with
-`command_failed` and a message naming the name and the limit, never the value.
+A step writes short values to the file `$SENTINEL_OUTPUT`, one `name=value` per line, for names in its `outputs`:
 
-An output is **plain text in the run's record and public within the tenant**: the controller stores what the worker
-accepted in the job's row, the jobs that need it read it from their context, `GET /runs/{id}` serves it as each job's
-`outputs` map ([API](api.md#routes)), the run page lists it under Outputs, and nothing redacts it. That is why the
-worker refuses one that repeats a delivered secret, and why a value is never a place for one. An output name is an
-id (`[a-z0-9][a-z0-9_-]*`), so two steps of one job cannot write the same name and a later step's read is never
-ambiguous.
+```yaml
+version:
+  outputs: [version]
+  steps:
+    - id: read
+      run: echo "version=$(cat VERSION)" >> "$SENTINEL_OUTPUT"
+      outputs: [version]
+    - id: show
+      run: echo "$SENTINEL_OUTPUT_VERSION"
+publish:
+  needs: [version]
+  steps:
+    - id: push
+      run: ./publish.sh "$SENTINEL_OUTPUT_VERSION_VERSION"   # job name, then output name
+```
 
-## Artifact handoff
-
-`handoff` names artifacts of jobs the job `needs` — `from` must be in `needs` and `artifact` must be one that job
-declares — and the directory each is placed under, before the job's first step runs. The bytes are the producer's own
-publication: the controller streams the artifact's manifest entries and the worker verifies each against the digest
-the publication recorded, so a handoff makes no second copy, keeps the artifact's class, retention and record as the
-publication set them, and honours the same per-artifact and per-run budgets. A declared handoff that is absent,
-expired, refused or damaged fails preparation, because it is an input the job declared rather than an optional
-result; nothing about it is optional and no step of the consuming job starts. Up to 8 artifacts may be taken, up to
-1 GiB each.
+In variable names letters are upper case and `-` becomes `_`. A value has at most 1 KiB, a step at most 8 outputs, a job 16. Everyone who may read the run sees them, so a step that writes one of its secrets fails.
 
 ## Bounded finalizers
 
-`finalize` is a step that runs once the job's steps have ended, in the same container and workspace, whatever the
-verdict was. It is bounded twice: by its own `timeout` (default 1m, at most 5m) and by what is left of the job's own
-budget, so it can never run the job past its `timeout`. It takes no `outputs`, no `secrets` and no `if`, and it
-cannot change the job's conclusion: what it did is an annotation on the attempt's record — its outcome, how long it
-took and one bounded line naming an exit status or a bound — and a job that passes with a failing finalizer still
-passes. A cancelled attempt does not run it at all, so a finalizer can never extend a cancelled job's life, and the
-worker's own cancel and lease-expiry paths still end the job exactly as they did ([executor](architecture.md#how-a-job-travels)).
+`finalize` runs after the steps, in the same container, whether they passed or not, but not when the job was cancelled. It takes `run`, `shell`, `env`, `workdir` and `timeout` (default 1m, at most 5m and never beyond the job's), and no secrets. Its result is shown but does not change the job's.
 
-## Bindings and offline validation
+## Task results
 
-Three kinds of binding connect a job to state outside its container, and each is declared by name so grants can be checked before anything runs:
-
-- **cache**: a name, an optional `class`, a key template and container paths. The worker materialises the named cache scope for the rendered key; the key is unknown offline whenever it interpolates runtime context. `class` is `downloads`, `dependencies` or `compiler` (default `dependencies`); the class chooses the validity rule the entry follows — see [cache classes](cache.md).
-- **artifacts**: named path sets published under a `when` policy, with a `retain` period of `1d`–`365d` (default `7d`). `when: success`, `failure` or `always` matches the job's verdict and the artifact is captured once every step has finished; `when: step:<id>` names one of the job's own steps and publishes when that step completes successfully, while the steps after it keep running, so a large output uploads during the rest of the job instead of after it. A step trigger neither waits for nor depends on the job's verdict, publishes nothing when its step is skipped by its own `if` or ends with a failure (use `failure` for an artifact that records why), and publishes once: a redelivery or a second publication of the same name for the same attempt is a conflict, never a second record. Required coverage at finalization treats a step trigger as `success` does — a passing attempt that never published a `required: true` artifact behind a step fails with class `publication`. `class` names one of the deployment's retention classes (1–32 lowercase letters, digits, `_` or `-`); unstated, the artifact takes the deployment's default class. A class the deployment does not define is refused before a run exists (`failed:artifact_class_unknown` from a delivery, `invalid_request` from a manual dispatch), so the loader accepts any well-formed name and the deployment decides which ones exist ([retention](operate.md#storage)). The class's maximum age shortens `retain`; `paths` use the `hash_files` pattern language resolved against the job workspace: a declaration that resolves to no files is recorded `absent`; one that cannot resolve or publish is recorded `failed`. `required: true` (default `false`) turns an absent or failed outcome into a publication-class job failure; an optional artifact never changes the verdict. Each artifact publishes as an immutable manifest of content-addressed objects (D03); per-artifact and per-run byte and entry budgets are enforced during capture.
-- **secrets**: names only. A job declares the names it may use; each step selects environment or file targets, while optional `registry_auth` selects a host-only OCI auth value for that job's image pull. The file never carries a value. A missing or revoked binding fails preparation instead of starting with an empty variable.
-
-### Task results
-
-`reuse:` opts a job into serving its own result from the worker's store instead of running ([cache](cache.md#reuse-the-result-of-a-whole-job)). It is the only way to enable it: a job that states none always executes, and nothing in this schema makes an arbitrary command's success reusable.
+`reuse` lets a job take the result of an earlier, identical one instead of running. No job does this unless it says so.
 
 ```yaml
-jobs:
-  test:
-    image: rust:1-bookworm
-    env: {RUSTFLAGS: -Dwarnings}
-    steps:
-      - {id: run, run: cargo test --release}
-    reuse:
-      inputs: [Cargo.toml, Cargo.lock, "crates/**/src/**.rs", "crates/**/Cargo.toml"]
-      paths: [target/release]
+reuse:
+  inputs: [Cargo.toml, Cargo.lock, "crates/**/*.rs"]   # 1 to 16 patterns
+  paths: [target/release]                              # 1 to 8 directories that are the result
 ```
 
-- **`inputs`** — 1–16 `hash_files` patterns, resolved against the pinned checkout. Each pattern's digest is part of the key, so adding, removing or rewriting a matched file, and renaming a pattern, are different tasks. A pattern that matches nothing does not fail the run: the key cannot be built, so that run is not reusable and seals nothing.
-- **`paths`** — 1–8 normalised relative workspace directories, captured recursively exactly as a `cache:` path is, and never inside `.sentinel-cache`, which the worker owns. They are what a served result restores into the checkout and what the key records, so changing them is a different task; a result that captured nothing publishes nothing. They are not the [`outputs`](#declared-outputs) values a step writes and a dependent job reads.
-- **Refused on the same job**, because a key could not then be complete or a served result could not behave as the declaration says: **`secrets`** and `registry_auth` (a secret value is never read into a key), a job **`if`** and any step **`if`** (nothing of a served job runs, so no condition is re-decided), step or job **`outputs`** (no step of a served job writes one), **`handoff`** (the bytes another job's artifact brings are not in the key), **`checkout.repositories`** (the commit an additional repository resolves to is not in the key) and **`finalize`** (a served job runs no finalizer), and a step-triggered artifact (**`when: step:<id>`** — it publishes at a completion a served result never reaches). Artifacts on a verdict trigger still publish from the restored trees.
-- Every step runs in a fresh container with the declared environment; there is no shared state between jobs to account for, so the key is exactly what the job declares. The key's components are enumerated in the [cache contract](cache.md#reuse-the-result-of-a-whole-job); changing any of them forces a fresh run.
-- A run may ask for fresh execution of all its tasks (`fresh: true` on a manual dispatch, and every rerun — [API](api.md#routes)), which bypasses the store and seals nothing.
+**List every file the job reads.** The result is found again by those files, the commands, the environment, the image and the rest of the job's declaration. A file you forget can change without the job running again. A pattern that matches nothing turns reuse off for that run.
 
-`sentinel pipeline validate <file>` runs the same loader, decoder and compiler as the server on any platform, prints nothing on success, and on failure prints `<file>: <stage>: <path>: <message>` and exits 1. `sentinel pipeline explain <file> [--json]` prints the compiled view: digest, triggers (with their ref filters), concurrency, every job in execution order with its dependencies, image and pin status, condition, budgets, steps, caches, artifacts, secrets and any `reuse` declaration; a **requires** section (repository read, secret names to grant, cache scopes, artifact storage, registry access for unpinned images); and an **unresolved until runtime** list naming each expression with the phase that resolves it. Nothing unresolved is given a value: `hash_files` keys are shown as their template, secrets as names, and unpinned images as needing resolution at first pull. `--json` emits the `sentinel.explain/1` shape for tools and agents; `trigger_filters` lists each declared kind's patterns (empty for an unfiltered kind).
-
-## Named pipelines
-
-A document may declare several named pipelines beside its unnamed one. Each is a whole pipeline —
-its own `on:`, `concurrency:`, `inputs:` and `jobs:` — and each compiles into its own immutable
-spec, its own runs and its own checks:
-
-```yaml
-schema: 1                    # still 1: `pipelines`, `inputs` and `inputs.<name>` are additive keys
-on: [push]                   # the unnamed pipeline, unchanged
-jobs: {…}
-pipelines:                   # 1–16 names, [a-z0-9][a-z0-9_-]{0,63}
-  acceptance:
-    on:
-      pull_request: {branches: [main]}
-    concurrency: {group: "${{ repo.id }}:acceptance", cancel_in_progress: true}
-    jobs: {…}
-  release:
-    on:
-      tag: {tags: ["v*"]}
-    jobs: {…}
-```
-
-- **One event, one run per matching pipeline.** A delivery runs every pipeline whose `on:` admits it,
-  in the document's order (the unnamed pipeline first, then the named ones by name), and each run is
-  created with its own spec, its own jobs and its own provenance naming the delivery. A pipeline no
-  trigger of which matches is not run; a delivery none of them matches settles `ignored:no_trigger`
-  as before. A pipeline that cannot run (an image without a digest, an artifact class the deployment
-  does not define) is refused alone and publishes a failed check; the others run. Their runs are
-  created in one transaction, so a crash leaves all of them or none, and every run's provenance names the delivery it came from
-  ([intake](intake.md#resolution)).
-- **One schedule, one run per schedule-enabled pipeline.** An occurrence runs every pipeline that
-  states `on.schedule: true` the same way ([schedules](schedules.md)).
-- **Check identity is namespaced by the pipeline.** The unnamed pipeline publishes `sentinel / ci`
-  and `sentinel / <job>`, exactly the names it always has. A named pipeline publishes
-  `sentinel / <name>` and `sentinel / <name> / <job>` ([checks](checks.md#what-is-published)). The
-  identity is the name and the job name and nothing else, so it is the same on every run: a
-  repository protects `sentinel / acceptance` and gets that check from the `acceptance` pipeline.
-- **No name is reserved.** Sentinel ships no list of pipeline names and no rule that reads a name's
-  spelling: `ci`, `release` and `deploy` are a repository's to use, and the only names Sentinel
-  derives are the namespaced check names above. Nothing a repository calls a pipeline is a Sentinel
-  concept; a GitHub workflow's names never decide anything here.
-- **One name, one check.** A document that gives one check name two meanings is refused, naming
-  both: a named pipeline `acceptance` beside an unnamed job `acceptance` (both publish
-  `sentinel / acceptance`) is `pipelines.acceptance: check `sentinel / acceptance` is also the
-  unnamed pipeline's job `acceptance`; name one of them differently`. Because a job or pipeline name
-  cannot contain `/` or a space, namespaces can only collide where the document itself makes them.
-  The unnamed pipeline keeps the names it always published, a job called `ci` included: nothing an
-  older document declared changes meaning.
-- **Concurrency groups are scoped by the pipeline.** A named pipeline's rendered group is
-  `<name>: <group>`, so two pipelines never share a group even when their templates render to the
-  same text, and one pipeline's `cancel_in_progress` replaces its own previous run and never
-  another pipeline's ([dispatch](architecture.md#the-state-of-a-job)). The unnamed pipeline's group is the rendered
-  template, byte for byte as before.
-- **Reports stay per pipeline.** A refused *delivery* publishes the single `sentinel / ci` it always
-  has, because it produced no run to carry a pipeline name; a named pipeline's own aggregate is
-  published by its runs.
-
-## Inputs
-
-A pipeline may declare inputs: typed values a **manual dispatch** passes, each with a bound that a
-request must respect.
-
-```yaml
-pipelines:
-  focus:
-    on: [manual]
-    inputs:                          # 1–16, names [a-z][a-z0-9_]{0,31}
-      target:                        # required: no default
-        type: string
-        min_length: 1                # optional, 0..max_length
-        max_length: 40               # required, 1–1024
-      worker_count:
-        type: integer
-        min: 1                       # required
-        max: 8                       # required, greater than min
-        default: 2                   # optional; within the bound
-      full: {type: boolean, default: false}      # bounded by construction
-      profile:
-        type: choice
-        values: [debug, release]     # required, 1–32 distinct values of at most 128 bytes
-        default: debug               # must be one of `values`
-```
-
-- **Every type carries a bound**, and a declaration that states none is refused:
-  `inputs.target.max_length: required`, `inputs.a.max: must be greater than the minimum`,
-  `inputs.a.default: must be one of x`.
-- **A value outside its bound is refused before a run exists**, naming the input and the bound:
-  `inputs.target: 1 to 4 bytes`, `inputs.count: 1 to 8, found 9`,
-  `inputs.profile: one of debug, release`, `inputs.full: expected a boolean, found a string`,
-  `inputs.target: required`, `inputs.extra: no input of this pipeline has that name`. A refusal
-  echoes no value, only the figure its bound compares. The manual dispatch route answers
-  `400 invalid_request` with that message ([API](api.md#routes)).
-- **A required input needs a default unless the pipeline runs only from a manual dispatch**, because
-  no event or schedule can supply one: `inputs.target: a required input needs a default unless the
-  pipeline runs only from a manual dispatch`. A pipeline with a default for every input runs from any
-  trigger with those defaults.
-- **Where a value appears.** An input reads as `inputs.<name>` — at the dispatch phase, and with the
-  type its declaration states — in `concurrency.group`, job and step `if`, and cache keys. Nothing
-  reads an input the pipeline does not declare.
-- **A value is in no identity.** It is not in the compiled digest, not in a check name, and not in a
-  cache key or concurrency group unless the pipeline names it there: two runs of one pipeline with
-  different values publish the same checks and have the same digest, and a cache key that reads
-  `${{ inputs.target }}` differs between them while a key that does not is the same
-  ([cache](cache.md#see-whether-it-helps)).
+It cannot be combined with `secrets`, any `if`, `outputs`, `handoff`, `finalize`, `checkout.repositories` or an artifact with `when: step:ID`. A rerun, and a manual run with `fresh: true`, always executes. More is in [cache](cache.md#reuse-the-result-of-a-whole-job).
 
 ## Matrices
 
-A job may declare a matrix: named axes, and the values each takes. The job compiles into one job per
-combination, and `matrix.<axis>` reads the combination's value.
-
 ```yaml
-jobs:
-  build:
-    matrix:
-      jdk: ["17", "21", "25"]        # ≤ 4 axes, ≤ 16 values each, ≤ 32 combinations
-      target: [x86_64, aarch64]
-    image: "docker.io/library/maven:3.9-eclipse-temurin-${{ matrix.jdk }}"
-    env:
-      BUILD_TARGET: "${{ matrix.target }}"
-    cache:
-      - {name: m2, key: "m2-${{ matrix.jdk }}-${{ matrix.target }}", paths: [/cache/m2]}
-    steps:
-      - id: build
-        run: mvn verify -Dtarget=${{ matrix.target }}
-        if: ${{ matrix.jdk == '21' }}
+build:
+  matrix:
+    jdk: ["17", "21", "25"]         # at most 4 axes of 16 values, 32 combinations
+    target: [x86_64, aarch64]
+  image: "maven:3.9-eclipse-temurin-${{ matrix.jdk }}"
+  steps:
+    - {id: build, run: "mvn verify -Dtarget=${{ matrix.target }}"}
 ```
 
-- **The bound.** A job expands into its axes' product: at most 32 cells (`MAX_CELLS_PER_JOB`), inside a
-  pipeline of at most 64 jobs (`MAX_JOBS`) and 1,024 steps in total. Past a bound the document is
-  refused — `jobs.build.matrix: 64 combinations exceeds the bound of 32` — never cut down, because a cell
-  dropped to fit is a check that never reports.
-- **One cell, one job, one check.** A cell is an ordinary compiled job named `<job> (<values>)`, the
-  values in the order the axes are declared (`build (17, x86_64)`), and it publishes
-  `sentinel / build (17, x86_64)` — `sentinel / <pipeline> / build (17, x86_64)` in a named pipeline
-  ([checks](checks.md#what-is-published)). The name is the declaration's values and nothing else, so it
-  is the same on every run. A declared job name is an id (`[a-z0-9][a-z0-9_-]*`), which holds no space
-  and no bracket, so no document can write a cell's name and two cells cannot share a check; two
-  combinations that would render the same name — one value stating the `, ` another splits on — are
-  refused instead.
-- **Where a value reads.** `matrix.<axis>` is a compile-phase value. It renders in a job's `image`, `env`
-  values and `run`, in a job's and a step's `if`, and in a cache `key`; anywhere else — `secrets`,
-  `registry_auth`, `workdir`, `runs_on.labels`, artifact and cache names, paths and classes, `checkout`,
-  `locks`, `finalize`, `reuse`, step ids and outputs — the document is refused with the path, because a
-  field that would take the value as text is a value nobody reads. In `image`, `env` and `run` it renders
-  only as the bare `${{ matrix.<axis> }}`: a comparison there is an `if`, not a command. Every other
-  `${{ … }}` in those fields stays the text the shell sees, exactly as before.
-- **A dependency on a matrix is a dependency on every cell.** `needs: [build]` waits for every cell of
-  `build`, and each cell is an ordinary job in the order, so nothing else about the DAG changes. A matrix
-  job is several jobs and so has no single result or artifact to address: `needs.build.result` in an
-  expression and `handoff.from: build` are refused, naming the cells, because naming one of them is what
-  the document would have to do.
-- **A cell is exactly the declared job.** Its container, isolation, resources, secrets, locks and cache
-  names, classes and paths are the ones the declaration states, byte for byte: a matrix gives a cell
-  nothing the declaration did not already give it, adds no way to reach another tenant's cache or another
-  repository's secret, and takes no sandbox the caller does not have. Only the fields the document
-  rendered and `needs` read differently.
-- **Cells are ordinary jobs.** They compile into the jobs a hand-written document would state, so the store and the
-  worker never see a matrix.
+Every combination is a job of its own with its own check, such as `build (17, x86_64)`. They count towards the 64 jobs of a pipeline.
 
-Task-result reuse keeps one directory per job, so a cell that opts into `reuse` is named there by an id
-derived from its own name (`.sentinel-cache` directory names are ids).
-See [cache](cache.md#reuse-the-result-of-a-whole-job).
+`matrix.NAME` works in `image`, `env`, `run`, `if` and a cache `key`, and is an error anywhere else. `needs: [build]` waits for all combinations. `needs.build.result` and `handoff` from `build` are errors, because they would mean several jobs.
 
-## Shell semantics
+## Named pipelines
 
-`sh` runs `/bin/sh -e -c <script>` so the first failing command fails the step. `bash` runs `bash -e -o pipefail -c <script>` and requires an image that provides bash. Failure classes are identical for both: exit 0 passes; any other exit status is `command_failed`; death by signal is `command_signaled`; exceeding the step or job timeout is `execution_timeout`; a cgroup memory kill is `out_of_memory`. Output is captured for diagnostics and never interpreted for the verdict. Environment precedence is job `env`, then step `env` overriding by name, then the worker's own `SENTINEL_*` context variables appended last so a pipeline cannot spoof them. A step `workdir` is joined under the job `workdir`; both are validated relative paths so the join cannot escape the workspace. Steps of one job run sequentially in one container and workspace; jobs share nothing implicitly.
+One file may hold up to 16 more pipelines, each with its own `on`, `concurrency`, `inputs` and `jobs`:
 
-## GitHub Actions workflows
+```yaml
+schema: 1
+on: [push]
+jobs: {}                            # the unnamed pipeline; may be left out with its on
+pipelines:
+  release:
+    on: {tag: {tags: ["v*"]}}
+    jobs: {}
+```
 
-A repository's GitHub Actions workflows are read by a separate, bounded analyzer in the same crate, [`sentinel-pipeline::workflow`](runner-mode.md#move-the-jobs), which says what each job uses and whether it can run on a Sentinel runner. It does not translate a workflow to this schema.
+An event starts a run of every pipeline that wants it. The unnamed one publishes the checks `sentinel / ci` and `sentinel / JOB`, a named one `sentinel / NAME` and `sentinel / NAME / JOB`. A pipeline therefore cannot have the name of a job of the unnamed one. Concurrency groups are separate for each pipeline.
 
-## Verification
+## Inputs
 
-`crates/sentinel-pipeline/tests/locks.rs` covers the declaration: a name's default bound and a declared one, the resource in the digest while the spec's bytes stay what a pipeline without one writes and a decoded spec carries none, and the explanation naming each resource with its bound.
+Values that a person or the API gives a manual run:
 
-Unit tests cover secret-name validation, registry-auth delivery requirements, and the explanation model (requirements, unresolved inputs, no invented values), the expression grammar (precedence, rejected constructs, phase gating, typing, templates), the `hash_files` resolver (globbing, ordering, sensitivity, cross-root stability), scalar resolution, source SHA validation, image reference parsing and single pinning, spec encode/decode round trip with format-byte rejection, step command derivation and environment override, every rejected YAML construct, each loading limit, error positions, duration and size parsing, and identifier, path and image validation. Fixture tests compile every valid fixture, check the invalid fixtures against their expected messages, evaluate the conditions example across dispatch, schedule and worker phases, decode every field of the full example, and prove determinism on a diamond DAG under reordering. `crates/sentinel-pipeline/tests/named.rs` covers two named pipelines of one repository keeping their own triggers, concurrency policies, digests and check namespaces; the refusal of a document that gives one check name two meanings while any name a repository chooses is otherwise accepted; every input type's bound and refusal message; the loading bounds of a declaration; the required-input rule; the typing of `inputs.<name>`; the digest covering declarations and not values; a cache key changing with an input only when it names one; and an unnamed pipeline keeping its check names and digest.
+```yaml
+on: [manual]
+inputs:                             # at most 16; names [a-z][a-z0-9_]*, at most 32 characters
+  target: {type: string, max_length: 40}             # max_length is required, at most 1024
+  workers: {type: integer, min: 1, max: 8, default: 2}
+  full: {type: boolean, default: false}
+  profile: {type: choice, values: [debug, release], default: debug}
+```
 
-`crates/sentinel-pipeline/tests/matrix.rs` covers the expansion: one job per combination named after its values, the check identity stable across compilations and namespaced by pipeline, cell names that cannot collide with a declared job or with each other, a cell equal field for field to the declared job (sandbox, resources, secrets, locks, cache scopes) with two cells differing only in the rendered key, a dependency read as every cell, a condition reading its own cell's value, the combination and job bounds refused rather than truncated, a matrix value refused outside the five fields that render it, and a matrix job refused as a single result or a single handoff artifact. Its fixtures are `matrix.yml` (valid) and one invalid fixture per refusal: the combination bound, the pipeline's job bound, an axis no matrix declares, a value in a field that cannot hold one, a comparison in a `run`, a handoff and a `needs.<job>.result` from a matrix, two combinations with one name, a value past its byte bound, a null value and an over-wide axis.
+Read them as `inputs.NAME` in `concurrency.group`, `if` and cache keys. A value outside its bounds is refused before the run exists. An input without a default is required, which is only allowed when `manual` is the pipeline's only event.
 
-Not in this schema version: service containers, a call to a pipeline in another repository,
-deployment environments with OIDC tokens, and multi-arch build orchestration. Each is left out
-because a repository can already do it, and each states below what would have to be true to build
-it; a `.sentinel.yml` that writes `services:`, `uses:` or `environment:` fails at `unknown key`.
+## Reruns
 
-- **Service containers.** A step can start a daemon in its own container and reach it on `localhost`, so
-  a job that needs a database beside it runs one inside the job. A second container needs a Docker
-  daemon, which only a microVM sandbox serves ([executor](architecture.md#how-a-job-travels)),
-  so a declarative `services:` entry would have to publish ports into a job's network namespace and be
-  part of the sandbox contract. Build it when a pilot lane declares one.
-- **Reusable pipelines.** A job already runs another repository's code at a pinned revision:
-  `checkout.repositories` places it in the workspace ([sources](sources.md#additional-checkouts)). Calling
-  another repository's *pipeline* is a second authority — its inputs, secrets and cache scopes checked on
-  the caller's side as well as the callee's, a run that belongs to two repositories — and no repository in
-  this tree invokes one. Build it when a pilot's workflow calls one (`jobs.<id>.uses`,
-  `on: workflow_call`).
-- **Deployment environments and OIDC.** Sentinel issues no ambient publishing token: a job publishes with
-  a secret the repository was granted ([secrets](secrets.md)). An OIDC token a cloud provider trusts is a
-  credential minted per job and bound to a named environment — a new authority to review, not a schema
-  key — and every pilot's release lane is external today ([pilots](performance.md)).
-- **Multi-arch builds.** `runs_on.arch` already routes a job to an `amd64` or an `arm64` worker, and an
-  image build is a repository command inside that job (`buildx build --platform`, `podman build
-  --manifest`).
-  Orchestrating a manifest natively would need to join two jobs' publications into one registry write;
-  no pilot publishes images.
+A rerun repeats jobs of the same run: the same commit, pipeline, images, inputs and additional checkouts. Jobs that were skipped because the job had failed are decided again. To pick up a change, push it or start a new run.
+
+## Check a file
+
+| Command | Does |
+|---|---|
+| `sentinel pipeline validate FILE` | Prints nothing and exits 0, or prints where and why it does not compile and exits 1 |
+| `sentinel pipeline explain FILE [--json]` | Shows the jobs in order with everything that applies to them, the secrets and registries they need, and which expressions are only known at run time |
+
+Not in the schema: service containers (start the service in a step and use `localhost`), calling a pipeline of another repository (check that repository out and run its scripts), and OIDC tokens for cloud providers (use a secret).

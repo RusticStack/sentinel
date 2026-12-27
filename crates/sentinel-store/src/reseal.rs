@@ -18,7 +18,7 @@ pub const BATCH: u32 = 256;
 pub fn sealed_rows_exist(conn: &Connection) -> Result<bool> {
     Ok(conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM secret_versions WHERE revoked=0) OR EXISTS(SELECT 1 FROM mfa_totp)
-             OR EXISTS(SELECT 1 FROM source_bindings) OR EXISTS(SELECT 1 FROM github_app)",
+             OR EXISTS(SELECT 1 FROM source_bindings WHERE credential!=x'') OR EXISTS(SELECT 1 FROM github_app)",
         [],
         |r| r.get(0),
     )?)
@@ -29,7 +29,7 @@ pub fn key_ids(conn: &Connection) -> Result<std::collections::BTreeSet<u32>> {
     for sql in [
         "SELECT sealed FROM secret_versions WHERE revoked=0",
         "SELECT sealed_seed FROM mfa_totp",
-        "SELECT credential FROM source_bindings",
+        "SELECT credential FROM source_bindings WHERE credential!=x''",
         "SELECT sealed_key FROM github_app",
         "SELECT sealed_client_secret FROM github_app",
         "SELECT sealed_webhook_secret FROM github_app",
@@ -78,7 +78,7 @@ pub fn verify_key(conn: &Connection, key: &Key) -> Result<()> {
     let source: Option<SourceRow> = conn
         .query_row(
             "SELECT repo_id,tenant_id,version,credential FROM source_bindings
-             ORDER BY updated_ms DESC LIMIT 1",
+             WHERE credential!=x'' ORDER BY updated_ms DESC LIMIT 1",
             [],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
@@ -194,7 +194,7 @@ pub fn stale(conn: &Connection, key: &Key) -> Result<u64> {
          WHERE substr(sealed_seed,2,4)!=?1",
     )? + count(
         "SELECT count(*) FROM source_bindings
-         WHERE substr(credential,2,4)!=?1",
+         WHERE credential!=x'' AND substr(credential,2,4)!=?1",
     )? + count(
         "SELECT COALESCE((SELECT
                 (substr(sealed_key,2,4)!=?1)
@@ -367,7 +367,7 @@ fn reseal_sources(
     let rows = tx
         .prepare_cached(
             "SELECT repo_id,tenant_id,version,credential FROM source_bindings
-             WHERE repo_id>?1 ORDER BY repo_id LIMIT ?2",
+             WHERE repo_id>?1 AND credential!=x'' ORDER BY repo_id LIMIT ?2",
         )?
         .query_map(params![after, BATCH], |r| {
             Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))

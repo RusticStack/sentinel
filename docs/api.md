@@ -128,7 +128,7 @@ Connect again with the last `id` in `Last-Event-ID` and you miss nothing; a brow
 | `GET /runs/{id}/events?since` | read | Event stream |
 | `GET /runs/{id}/wait?since&timeout_ms` | read | Long poll → `{version, changed, finished, run}`; without `since` it answers at once |
 | `GET /runs/{id}/pipeline` | read | The compiled pipeline it runs, `sentinel.explain/1`, with names of secrets only |
-| `GET /runs/{id}/sources` | read | The commit of every checkout of every job |
+| `GET /runs/{id}/sources` | read | The commit of every checkout of every job, and the digest of every job's image |
 | `POST /runs/{id}/cancel` | run, `runs:write` | Cancel all of it |
 | `POST /jobs/{id}/cancel` | run, `runs:write` | → `terminal`, `requested` or `alreadyterminal` |
 | `POST /jobs/{id}/rerun` | run, `runs:write` | A new attempt of a finished job. Jobs after it that were skipped are decided again. `conflict` while it runs |

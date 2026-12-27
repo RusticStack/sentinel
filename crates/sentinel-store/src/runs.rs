@@ -86,8 +86,9 @@ pub fn create_run(
                     .saturating_mul(1000),
             ])?;
         }
-        if let Ok(image) = sentinel_pipeline::run::ImageRef::parse(&job.spec.image) {
-            let name = dispatch::prefetch_name(&image.name).then_some(image.name.as_str());
+        if let Some(image) = spec.images.get(index) {
+            let name = image.repository();
+            let name = dispatch::prefetch_name(&name).then_some(name);
             if image.digest.is_some() || name.is_some() {
                 tx.prepare_cached(
                     "UPDATE jobs SET image_digest = COALESCE(?1, image_digest), image_name = ?2
@@ -361,12 +362,11 @@ pub fn resolve_image(
     Ok(())
 }
 
+/// Each job's digest and platform, in job order. A tag has to be resolved into `RunSpec::images` before.
 pub fn pinned_images(spec: &RunSpec) -> Result<Vec<(String, String)>> {
     let mut out = Vec::with_capacity(spec.pipeline.jobs.len());
-    for job in &spec.pipeline.jobs {
-        let image = sentinel_pipeline::ImageRef::parse(&job.spec.image)
-            .map_err(|_| Error::InvalidInput("image reference"))?;
-        let digest = image.digest.ok_or(Error::Unresolved)?;
+    for (job, image) in spec.pipeline.jobs.iter().zip(&spec.images) {
+        let digest = image.digest.clone().ok_or(Error::Unresolved)?;
         let platform = match job.spec.runs_on.arch {
             Some(sentinel_pipeline::schema::Arch::Arm64) => "linux/arm64".to_owned(),
             _ => "linux/amd64".to_owned(),
@@ -390,6 +390,41 @@ pub fn resolved_image(conn: &Connection, tenant: TenantId, job: JobId) -> Result
         Some((Some(digest), Some(platform))) => Ok(ResolvedImage { digest, platform }),
         Some(_) => Err(Error::Unresolved),
     }
+}
+
+/// What a job's image name meant when its run was created.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JobImage {
+    pub job: String,
+    /// As the pipeline names it.
+    pub image: String,
+    pub digest: Option<String>,
+    pub platform: Option<String>,
+}
+
+pub fn images(conn: &Connection, tenant: TenantId, run: RunId) -> Result<Vec<JobImage>> {
+    let spec = get_run_spec(conn, tenant, run)?;
+    let mut stmt = conn.prepare_cached(
+        "SELECT name, spec_index, image_digest, image_platform FROM jobs
+         WHERE run_id = ?1 AND tenant_id = ?2 ORDER BY spec_index",
+    )?;
+    let mut rows = stmt.query(params![run.as_bytes(), tenant.as_bytes()])?;
+    let mut images = Vec::with_capacity(spec.pipeline.jobs.len());
+    while let Some(row) = rows.next()? {
+        let index = usize::try_from(row.get::<_, i64>(1)?).unwrap_or(usize::MAX);
+        let job = spec
+            .pipeline
+            .jobs
+            .get(index)
+            .ok_or(Error::Corrupt("job spec index"))?;
+        images.push(JobImage {
+            job: row.get(0)?,
+            image: job.spec.image.clone(),
+            digest: row.get(2)?,
+            platform: row.get(3)?,
+        });
+    }
+    Ok(images)
 }
 
 pub fn get_run_spec(conn: &Connection, tenant: TenantId, run: RunId) -> Result<RunSpec> {

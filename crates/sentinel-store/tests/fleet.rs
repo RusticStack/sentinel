@@ -1781,7 +1781,7 @@ jobs:
     assert_eq!(place(&f, warm, pool, at(2_200)).unwrap().job, filler[0]);
     assert_eq!(place(&f, cold, pool, at(2_300)), None, "held for locality");
 
-    let reference = format!("alpine@{DIGEST}");
+    let reference = format!("docker.io/library/alpine@{DIGEST}");
     assert_eq!(
         hints(&f, &[warm, cold]),
         vec![(warm, vec![]), (cold, vec![reference])],

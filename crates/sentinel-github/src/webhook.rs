@@ -477,9 +477,11 @@ pub enum Control {
         installation: u64,
         removed: Vec<u64>,
     },
+    /// `gone`: the installation cannot use the repository any more.
     Repository {
         installation: u64,
         repository: u64,
+        gone: bool,
     },
     /// The repository was made public.
     Publicized {
@@ -558,10 +560,16 @@ pub fn parse_control(event: &str, body: &[u8]) -> Result<Option<Control>> {
                 removed,
             })
         }
-        "repository" if matches!(action, "renamed" | "transferred" | "deleted" | "archived") => {
+        "repository"
+            if matches!(
+                action,
+                "renamed" | "transferred" | "deleted" | "archived" | "unarchived"
+            ) =>
+        {
             Some(Control::Repository {
                 installation,
                 repository: number(&v["repository"]["id"])?,
+                gone: matches!(action, "transferred" | "deleted" | "archived"),
             })
         }
         "repository" if action == "publicized" => Some(Control::Publicized {
@@ -1074,7 +1082,13 @@ mod tests {
                 .unwrap(),
             Control::Repositories { ref removed, .. } if removed.is_empty()
         ));
-        for action in ["renamed", "transferred", "deleted", "archived"] {
+        for (action, lost) in [
+            ("renamed", false),
+            ("unarchived", false),
+            ("transferred", true),
+            ("deleted", true),
+            ("archived", true),
+        ] {
             let body = serde_json::json!({
                 "action": action,
                 "installation": {"id": 42},
@@ -1086,8 +1100,9 @@ mod tests {
                     .unwrap(),
                 Control::Repository {
                     installation: 42,
-                    repository: 91
-                }
+                    repository: 91,
+                    gone,
+                } if gone == lost
             ));
         }
         for (action, public) in [("publicized", true), ("privatized", false)] {

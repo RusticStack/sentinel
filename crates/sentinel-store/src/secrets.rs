@@ -1069,14 +1069,14 @@ pub fn audit_use(
     if resolve(tx, repo, &job, step, &resolved.name)? != *resolved {
         return Err(Error::Conflict);
     }
-    record_use(tx, tenant, repo, attempt, step, resolved, now)
+    record_use(tx, tenant, repo, Some(attempt), step, resolved, now)
 }
 
 fn record_use(
     tx: &Transaction<'_>,
     tenant: TenantId,
     repo: RepoId,
-    attempt: AttemptId,
+    attempt: Option<AttemptId>,
     step: &str,
     resolved: &Resolved,
     now: UnixMillis,
@@ -1090,7 +1090,7 @@ fn record_use(
         repo.as_bytes(),
         resolved.secret.as_bytes(),
         resolved.version as i64,
-        attempt.as_bytes(),
+        attempt.map(|attempt| *attempt.as_bytes()),
         step,
         now.0
     ])?;
@@ -1292,7 +1292,7 @@ fn prepare(
                 index
             }
         };
-        record_use(tx, tenant, repo, attempt, "", &resolved, now)?;
+        record_use(tx, tenant, repo, Some(attempt), "", &resolved, now)?;
         bundle.targets.push(DeliveryTarget {
             step: 0,
             name: name.clone(),
@@ -1329,7 +1329,7 @@ fn prepare(
                         index
                     }
                 };
-                record_use(tx, tenant, repo, attempt, &step.id, &resolved, now)?;
+                record_use(tx, tenant, repo, Some(attempt), &step.id, &resolved, now)?;
                 step_values.push((name.to_owned(), value_index));
                 value_index
             };
@@ -1366,6 +1366,25 @@ fn prepare(
         fence: Fence(fence as u64),
         encoded: encoded(&bundle)?,
     })
+}
+
+/// The registry credential the job names, for asking the registry which image its tag means before the job exists. The
+/// caller has proved that the event may use secrets. `None` when no binding gives the job that secret.
+pub fn registry_auth(
+    tx: &Transaction<'_>,
+    key: &Key,
+    repo: RepoId,
+    job: &str,
+    name: &str,
+    now: UnixMillis,
+) -> Result<Option<Vec<u8>>> {
+    let Ok(resolved) = resolve_detail(tx, repo, job, "", name)? else {
+        return Ok(None);
+    };
+    let value = open_value(tx, key, &resolved)?;
+    let tenant = crate::sources::repo_tenant(tx, repo)?;
+    record_use(tx, tenant, repo, None, "", &resolved, now)?;
+    Ok(Some(value))
 }
 
 fn declared_targets(
