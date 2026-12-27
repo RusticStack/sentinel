@@ -5,6 +5,7 @@
 //! Everything here works on frames the worker already redacted: nothing opens an artifact, and no
 //! unredacted byte enters either answer.
 
+use memchr::{memchr, memmem, memrchr};
 use sentinel_core::{AttemptId, JobId, RunId};
 use sentinel_protocol::{
     diagnostics::{
@@ -245,15 +246,19 @@ pub(crate) fn detect_diagnostic_format(input: &[u8]) -> Option<ReportFormat> {
         #[serde(borrow)]
         reason: Option<std::borrow::Cow<'a, str>>,
     }
-    const MARKERS: [&[u8]; 3] = [b"\"Action\"", b"\"$message_type\"", b"\"reason\""];
-    for line in input.split(|byte| *byte == b'\n') {
-        if line.len() > diag::MAX_PARSER_RECORD_BYTES
-            || line.iter().all(u8::is_ascii_whitespace)
-            || !MARKERS.iter().any(|marker| {
-                line.windows(marker.len())
-                    .any(|candidate| candidate == *marker)
-            })
-        {
+    // Almost every line has none of these, so the lines are found by them and not the other way round.
+    let markers = ["\"Action\"", "\"$message_type\"", "\"reason\""].map(memmem::Finder::new);
+    let mut hits = markers.each_ref().map(|marker| marker.find(input));
+    while let Some(at) = hits.iter().flatten().min().copied() {
+        let start = memrchr(b'\n', &input[..at]).map_or(0, |n| n + 1);
+        let end = memchr(b'\n', &input[at..]).map_or(input.len(), |n| at + n);
+        for (hit, marker) in hits.iter_mut().zip(&markers) {
+            if hit.is_some_and(|at| at < end) {
+                *hit = marker.find(&input[end..]).map(|n| end + n);
+            }
+        }
+        let line = &input[start..end];
+        if line.len() > diag::MAX_PARSER_RECORD_BYTES {
             continue;
         }
         let Ok(probe) = serde_json::from_slice::<Probe<'_>>(line) else {

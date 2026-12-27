@@ -18,6 +18,7 @@ mod oauth;
 mod outcomes;
 mod preview;
 mod reason;
+mod recent;
 mod refresh;
 mod repositories;
 mod routes;
@@ -194,6 +195,7 @@ pub(crate) struct State {
     pub requests: metrics::Requests,
     pub refresh: refresh::Refresh,
     pub excerpts: excerpt::Excerpts,
+    pub failures: routes::Failures,
     pub lookups: Arc<AtomicUsize>,
     pub sources: Option<Sources>,
     /// Shared with the intake, so a tag means one image to both.
@@ -381,6 +383,7 @@ impl Server {
             refresh,
             lookups: Arc::default(),
             images,
+            failures: routes::Failures::default(),
             excerpts: excerpt::Excerpts::new(options.sources.clone()),
             sources: options.sources,
         });

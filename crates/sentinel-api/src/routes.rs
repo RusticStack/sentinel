@@ -53,6 +53,7 @@ mod worker_enrollment;
 
 pub(crate) use admin::prove;
 use evidence::attempt_evidence;
+pub(crate) use failure::Failures;
 use failure::attempt_failure;
 use views::decoded;
 
