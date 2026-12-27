@@ -60,7 +60,7 @@ test("a recovery code confirms as well, and the proof lasts", async ({ page, fak
   await page.reload();
   await expect(page.getByText("3 recovery codes left.")).toBeVisible();
   await page.getByRole("button", { name: "Replace the codes" }).click();
-  await page.getByRole("button", { name: "Use a recovery code instead" }).click();
+  await page.getByRole("button", { name: "Use a recovery code" }).click();
   await expect(page.getByLabel("Recovery code")).toBeFocused();
   await page.getByLabel("Recovery code").fill("K7WM0-9QXT0");
   await page.getByRole("button", { name: "Confirm", exact: true }).click();

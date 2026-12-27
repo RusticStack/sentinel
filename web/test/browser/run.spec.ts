@@ -108,7 +108,8 @@ test("of several failures one is open, and any other can be", async ({ page, fak
 test("a failure that nobody recognised shows where the output ends", async ({ page, fake }) => {
   await fake("ugly", { workers: 1 });
   await page.goto(`/runs/${UGLY.exitCode}`);
-  await expect(page.getByRole("heading", { name: "No test or compiler error was recognized. These are its last lines." })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "No test or compiler error was recognized" })).toBeVisible();
+  await expect(page.getByText("Log of apply, its last lines")).toBeVisible();
   await expect(page.getByRole("region", { name: "Output around the failure" }).locator("[aria-current]")).toContainText("error: operation error S3");
   await page.goto(`/runs/${UGLY.timedOut}`);
   await expect(page.getByRole("heading", { name: /Stopped after its limit of 10 min/ })).toBeVisible();
@@ -141,6 +142,19 @@ test("the timeline is walked with the keys", async ({ page }) => {
   await expect(page).toHaveURL(new RegExp(`/logs/${FAILED_ATTEMPT}\\?seq=25`));
 });
 
+/** How far things have moved since the page began. */
+const shifted = (page: Page) =>
+  page.evaluate(
+    () =>
+      new Promise<number>((resolve) => {
+        let total = 0;
+        new PerformanceObserver((list) => {
+          for (const entry of list.getEntries() as (PerformanceEntry & { value: number })[]) total += entry.value;
+        }).observe({ type: "layout-shift", buffered: true });
+        setTimeout(() => resolve(total), 100);
+      }),
+  );
+
 test("what is slow to come has its place, and nothing moves", async ({ page, fake }) => {
   for (const width of [390, 1024, 1440]) {
     await page.setViewportSize({ width, height: 900 });
@@ -151,18 +165,15 @@ test("what is slow to come has its place, and nothing moves", async ({ page, fak
       await expect(page.getByText("On 9 of 80 commits")).toBeVisible();
       await expect(page.getByText("assert_eq!(store.runs_for")).toBeVisible();
       await page.waitForTimeout(200);
-      const shift = await page.evaluate(
-        () =>
-          new Promise<number>((resolve) => {
-            let total = 0;
-            new PerformanceObserver((list) => {
-              for (const entry of list.getEntries() as (PerformanceEntry & { value: number })[]) total += entry.value;
-            }).observe({ type: "layout-shift", buffered: true });
-            setTimeout(() => resolve(total), 100);
-          }),
-      );
-      expect(shift, `${match} at ${width}`).toBeLessThan(0.02);
+      expect(await shifted(page), `${match} at ${width}`).toBeLessThan(0.02);
     }
+    await fake("reset");
+    await fake("ugly", { workers: 1 });
+    await fake("slow", { match: "/log", ms: 900 });
+    await page.goto(`/runs/${UGLY.timedOut}`);
+    await expect(page.getByText("waits for the bank's page")).toBeVisible();
+    await page.waitForTimeout(200);
+    expect(await shifted(page), `the last lines at ${width}`).toBeLessThan(0.02);
   }
 });
 
