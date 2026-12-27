@@ -69,7 +69,7 @@ export function RunList({ initial, at: serverAt, filter, narrow }: { initial: Fe
   const rows = useMemo(() => (words && words !== filter.q ? feed.runs.filter((run) => isMatch(run, words)) : feed.runs), [feed.runs, words, filter.q]);
   const run = rows.find(({ id }) => id === chosen) ?? rows[0];
   const axis = useMemo(() => {
-    const lengths = rows.map((row) => Math.max(tookOf(row) ?? 0, row.usual_ms ?? 0, row.state === "active" ? at - row.queued_ms : 0)).filter((length) => length > 0);
+    const lengths = rows.map((row) => Math.max(tookOf(row) ?? 0, row.usual_ms ?? 0, row.state === "active" && row.jobs?.some(([, , , start]) => start !== null) ? at - row.queued_ms : 0)).filter((length) => length > 0);
     // The longest tenth runs past the end, and in a short list at least the longest one.
     lengths.sort((a, b) => a - b);
     return axisFor(lengths.length < 5 ? lengths : lengths.slice(0, -Math.ceil(lengths.length / 10)), { ticks: 4 });
@@ -210,7 +210,7 @@ export function RunList({ initial, at: serverAt, filter, narrow }: { initial: Fe
               </h2>
               <ul>
                 {runs.map((each) => (
-                  <RunRow key={each.id} run={each} wait={feed.waits[each.id]} axis={axis} selected={each === run} single={single} fresh={fresh.has(each.id)} />
+                  <RunRow key={each.id} run={each} wait={feed.waits[each.id]} first={serverAt} axis={axis} selected={each === run} single={single} fresh={fresh.has(each.id)} />
                 ))}
               </ul>
             </section>
@@ -241,7 +241,7 @@ export function RunList({ initial, at: serverAt, filter, narrow }: { initial: Fe
           )}
         </div>
       </div>
-      {run ? <RunPanel key={run.id} run={run} wait={feed.waits[run.id]} at={at} /> : <div className="max-xl:hidden" />}
+      {run ? <RunPanel key={run.id} run={run} wait={feed.waits[run.id]} at={at} first={serverAt} /> : <div className="max-xl:hidden" />}
     </div>
   );
 }

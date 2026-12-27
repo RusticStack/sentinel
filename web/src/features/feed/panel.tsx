@@ -18,7 +18,7 @@ const MOST_NAME = 20;
 const TINTS: Record<string, string> = { failed: "border-fail-line bg-fail-tint", timed_out: "border-fail-line bg-fail-tint", active: "bg-live-tint", passed: "bg-pass-tint" };
 
 /** The answer without leaving the list. */
-export function RunPanel({ run, wait, at }: { run: RunSummary; wait: string | undefined; /** The time of the last answer. */ at: number }) {
+export function RunPanel({ run, wait, at, first }: { run: RunSummary; wait: string | undefined; /** The time of the last answer. */ at: number; /** When the server read the page. */ first: number }) {
   const { state, failure, usual_ms } = run;
   const error = errorHref(run);
   const note = noteOf(run, wait);
@@ -30,7 +30,7 @@ export function RunPanel({ run, wait, at }: { run: RunSummary; wait: string | un
           <RunMark run={run} />
           <StateWord state={state} />
           <span className="ml-auto text-muted-foreground">
-            <Length run={run} />
+            <Length run={run} first={first} />
           </span>
         </p>
         <h2 className="mt-1.5 line-clamp-3 text-base text-pretty break-words">
@@ -70,9 +70,9 @@ export function RunPanel({ run, wait, at }: { run: RunSummary; wait: string | un
   );
 }
 
-function Length({ run }: { run: RunSummary }) {
+function Length({ run, first }: { run: RunSummary; first: number }) {
   const { state, queued_ms, usual_ms } = run;
-  const left = useOverTime((now) => (usual_ms === null ? 0 : Math.round((queued_ms + usual_ms - now) / 1000)), state === "active");
+  const left = useOverTime((now) => (usual_ms === null ? 0 : Math.round((queued_ms + usual_ms - now) / 1000)), state === "active", first);
   if (state === "pending") {
     return (
       <>

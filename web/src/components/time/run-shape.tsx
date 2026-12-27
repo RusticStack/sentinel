@@ -36,7 +36,8 @@ export function RunShape({ lanes, axis, usual, since, size = "md", className }: 
             ) : null,
           )
         : null}
-      {over ? <span className="absolute -inset-y-1 right-1.5 w-[5px] -skew-x-12 border-x border-line-strong bg-background" /> : null}
+      {/* A live one passes the end at any moment, also between the server's answer and the browser's. */}
+      {over || since ? <span hidden={!over} suppressHydrationWarning className="absolute -inset-y-1 right-1.5 w-[5px] -skew-x-12 border-x border-line-strong bg-background" /> : null}
     </span>
   );
 }

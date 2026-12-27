@@ -31,9 +31,9 @@ function Age({ ms, className }: { ms: number; className?: string }) {
 }
 
 /** How long it took, or has been going on. Amber once it is well past the usual. */
-export function RunTime({ run, className }: { run: RunSummary; className?: string }) {
+export function RunTime({ run, first, className }: { run: RunSummary; /** When the server read the page. */ first?: number; className?: string }) {
   const { state, queued_ms, usual_ms } = run;
-  const late = useOverTime((now) => (overBy(now - queued_ms, usual_ms) ? 1 : 0), state === "active");
+  const late = useOverTime((now) => (overBy(now - queued_ms, usual_ms) ? 1 : 0), state === "active", first);
   const took = tookOf(run);
   if (isUnderWay(run)) {
     return (
@@ -51,7 +51,7 @@ export function RunTime({ run, className }: { run: RunSummary; className?: strin
   );
 }
 
-export const RunRow = memo(function RunRow({ run, wait, axis, selected, single, fresh }: { run: RunSummary; wait: string | undefined; axis: Axis; selected: boolean; /** Every row is of one repository, which then goes without saying. */ single: boolean; /** Came while the list was open. */ fresh: boolean }) {
+export const RunRow = memo(function RunRow({ run, wait, first, axis, selected, single, fresh }: { run: RunSummary; wait: string | undefined; /** When the server read the page. */ first: number; axis: Axis; selected: boolean; /** Every row is of one repository, which then goes without saying. */ single: boolean; /** Came while the list was open. */ fresh: boolean }) {
   const title = titleOf(run);
   const note = noteOf(run, wait);
   const failed = isFailure(run.state);
@@ -82,7 +82,7 @@ export const RunRow = memo(function RunRow({ run, wait, axis, selected, single, 
           <AxisGrid {...axis} className="-inset-y-2! lg:-inset-y-1.5!" />
           {run.jobs ? <RunShape lanes={lanesOf(run.jobs)} axis={axis.axis} usual={run.usual_ms} since={isUnderWay(run) ? run.queued_ms : null} /> : null}
         </span>
-        <RunTime run={run} className="text-right" />
+        <RunTime run={run} first={first} className="text-right" />
         <Age ms={run.created_ms} className="text-right text-xs whitespace-nowrap text-faint max-lg:order-6 max-lg:col-start-3 xl:max-2xl:hidden" />
       </div>
     </li>
