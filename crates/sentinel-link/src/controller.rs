@@ -1025,8 +1025,8 @@ impl Inner {
         self.register(worker, Arc::clone(&peer));
         let revoked = || self.store.read(|c| workers::revoked(c, worker));
         // A revocation committed after the welcome may have been swept before this session was in the fleet, and no
-        // later pass would look for it.
-        if revoked().is_ok_and(|revoked| !revoked) {
+        // later pass would look for it. A controller that stops closes the sessions it finds there only once, too.
+        if !self.stop.load(Ordering::Acquire) && revoked().is_ok_and(|revoked| !revoked) {
             self.wake();
             let _ = session.serve(&**self);
         }
@@ -1067,7 +1067,10 @@ impl Inner {
             self.peer(worker)
                 .is_some_and(|live| Arc::ptr_eq(&live, &peer))
         };
-        let _ = bulk.serve(&**self, &alive);
+        // A session that ended before this connection was in its peer could not close it.
+        if alive() {
+            let _ = bulk.serve(&**self, &alive);
+        }
         sender.close();
         self.stats.sessions_ended.fetch_add(1, Ordering::Relaxed);
     }

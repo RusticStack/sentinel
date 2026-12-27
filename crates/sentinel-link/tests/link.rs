@@ -1109,6 +1109,36 @@ jobs:
     assert_eq!(d.state(ids[0]), JobState::Leased);
 }
 
+/// Such a session is in no list yet when the controller looks for those it has to close.
+#[test]
+fn a_session_welcomed_while_the_controller_stops_does_not_hold_it_up() {
+    let mut d = deployment();
+    for _ in 0..40 {
+        let secret = d.enrollment(60_000);
+        let link = d
+            .connect(
+                Identity::generate("w").unwrap(),
+                WorkerId::new(),
+                Some(&secret),
+            )
+            .unwrap();
+        let stopped = d.controller.take().unwrap();
+        // Shorter than the silence a session nobody closed would wait out.
+        assert!(stopped.shutdown(session::HEARTBEAT_DEADLINE - Duration::from_secs(1)));
+        drop(link);
+        d.controller = Some(
+            Controller::start(
+                Arc::clone(&d.store),
+                Arc::clone(&d.logs),
+                Arc::clone(&d.objects),
+                Identity::load(&d.identity_files.0, &d.identity_files.1).unwrap(),
+                "127.0.0.1:0".parse().unwrap(),
+            )
+            .unwrap(),
+        );
+    }
+}
+
 #[test]
 fn a_worker_reconnects_with_backoff_after_the_controller_restarts() {
     let mut d = deployment();
