@@ -138,9 +138,13 @@ pub(super) fn repositories(state: &State, request: &Request, query: &str) -> Rou
     let who = identify(state, request, false)?;
     auth::require_scope(&who, Scopes::RUNS_READ)?;
     let limit = number(query, "limit", DEFAULT_REPOSITORIES, 1, 100)?;
+    let tenant = super::decoded(query, "tenant")?;
     let (rows, total) = state
         .store
-        .read(|c| overview::summary(c, who.principal, limit, UnixMillis::now()))
+        .read(|c| {
+            let principal = super::views::within(c, who.principal, tenant.as_deref())?;
+            overview::summary(c, principal, limit, UnixMillis::now())
+        })
         .map_err(store_error)?;
     ok(json!({
         "repositories": rows.iter().map(|r| json!({
@@ -180,18 +184,13 @@ pub(super) fn histogram(state: &State, request: &Request, query: &str) -> Route 
     let buckets = number(query, "buckets", DEFAULT_BUCKETS, 1, MAX_BUCKETS)?;
     let bucket_ms = (now - since - 1).div_euclid(buckets as i64) + 1;
     let repository = super::views::repository(query)?;
+    let tenant = super::decoded(query, "tenant")?;
     let counts = state
         .store
         .read(|c| {
-            let repo = super::views::readable(c, who.principal, repository.as_ref())?;
-            overview::histogram(
-                c,
-                who.principal,
-                repo,
-                UnixMillis(since),
-                bucket_ms,
-                buckets,
-            )
+            let principal = super::views::within(c, who.principal, tenant.as_deref())?;
+            let repo = super::views::readable(c, principal, repository.as_ref())?;
+            overview::histogram(c, principal, repo, UnixMillis(since), bucket_ms, buckets)
         })
         .map_err(store_error)?;
     ok(json!({
