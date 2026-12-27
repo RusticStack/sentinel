@@ -168,6 +168,7 @@ pub struct Stats {
     pub bytes_reclaimed: AtomicU64,
     pub prefetch_hints: AtomicU64,
     pub cancels_pushed: AtomicU64,
+    /// Sessions that ended with their worker revoked or uninstalled.
     pub revoked_sessions: AtomicU64,
     /// Hellos refused because the certificate belongs to a revoked or uninstalled worker.
     pub revoked_refused: AtomicU64,
@@ -1066,6 +1067,15 @@ impl Inner {
         self.register(worker, Arc::clone(&peer));
         self.wake();
         let _ = session.serve(&**self);
+        // Counted here because a revocation ends a session in two ways: the dispatcher closes it, or its next heartbeat
+        // is refused first.
+        if self
+            .store
+            .read(move |c| workers::revoked(c, worker))
+            .unwrap_or(false)
+        {
+            self.stats.revoked_sessions.fetch_add(1, Ordering::Relaxed);
+        }
         self.unregister(worker, generation);
         peer.sender.close();
         if let Some(bulk) = peer.bulk.lock().unwrap_or_else(|p| p.into_inner()).take() {
@@ -1338,7 +1348,6 @@ impl Inner {
                 for worker in revoked {
                     if let Some(peer) = self.peer(worker) {
                         peer.sender.close();
-                        self.stats.revoked_sessions.fetch_add(1, Ordering::Relaxed);
                     }
                 }
             }
