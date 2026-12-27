@@ -43,7 +43,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::{
-    STREAMS, STREAMS_PER_USER, SubscriberRefusal,
+    STREAMS, STREAMS_PER_USER, Seat, SeatRefusal, Seats,
     auth::Presented,
     http::{Detached, Pace},
     routes::{self, err, run_json, store_error, stream_name},
@@ -95,7 +95,7 @@ const STORE_RETRY: Duration = Duration::from_millis(250);
 /// A stream admitted by its route.
 pub(crate) struct Opening {
     /// Held for as long as the stream is.
-    pub _slot: Slot,
+    pub _seat: Seat,
     pub who: Presented,
     pub scope: Scopes,
     pub subject: Subject,
@@ -117,6 +117,18 @@ pub(crate) enum Subject {
         at: UnixMillis,
     },
     Lists(Lists),
+}
+
+impl Subject {
+    /// The organization whose run or log is shown.
+    pub(crate) fn tenant(&self) -> Option<TenantId> {
+        match self {
+            Subject::Run { place, .. } => Some(place.0),
+            Subject::Log(log) => Some(log.place.0),
+            // They may be of several, and an expired log is told at once.
+            Subject::Lists(_) | Subject::Expired { .. } => None,
+        }
+    }
 }
 
 /// Where the run of a stream is.
@@ -508,30 +520,12 @@ impl Stream {
 struct Shared {
     closing: AtomicBool,
     inbox: Mutex<Vec<Stream>>,
-    held: Mutex<HashMap<UserId, usize>>,
+    seats: Arc<Seats>,
     waker: poll::Waker,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|p| p.into_inner())
-}
-
-/// One stream's place among all of them and among its user's.
-pub(crate) struct Slot {
-    shared: Arc<Shared>,
-    user: UserId,
-}
-
-impl Drop for Slot {
-    fn drop(&mut self) {
-        let mut held = lock(&self.shared.held);
-        if let Some(count) = held.get_mut(&self.user) {
-            *count -= 1;
-            if *count == 0 {
-                held.remove(&self.user);
-            }
-        }
-    }
 }
 
 pub(crate) struct Streams {
@@ -550,7 +544,7 @@ impl Streams {
         let shared = Arc::new(Shared {
             closing: AtomicBool::new(false),
             inbox: Mutex::new(Vec::new()),
-            held: Mutex::new(HashMap::new()),
+            seats: Seats::new(STREAMS, STREAMS_PER_USER),
             waker: waker.clone(),
         });
         let wake: Arc<Wake> = Arc::new(move || waker.wake());
@@ -591,23 +585,18 @@ impl Streams {
     }
 
     pub(crate) fn held(&self) -> usize {
-        lock(&self.shared.held).values().sum()
+        self.shared.seats.held()
     }
 
-    pub(crate) fn admit(&self, user: UserId) -> Result<Slot, SubscriberRefusal> {
-        let mut held = lock(&self.shared.held);
-        if self.shared.closing.load(Ordering::Acquire) || held.values().sum::<usize>() >= STREAMS {
-            return Err(SubscriberRefusal::Full);
+    pub(crate) fn admit(
+        &self,
+        user: UserId,
+        tenant: Option<TenantId>,
+    ) -> Result<Seat, SeatRefusal> {
+        if self.shared.closing.load(Ordering::Acquire) {
+            return Err(SeatRefusal::Full);
         }
-        let count = held.entry(user).or_insert(0);
-        if *count >= STREAMS_PER_USER {
-            return Err(SubscriberRefusal::UserFull);
-        }
-        *count += 1;
-        Ok(Slot {
-            shared: Arc::clone(&self.shared),
-            user,
-        })
+        self.shared.seats.take(user, tenant)
     }
 
     /// Takes the connection over; its first bytes are the response head and one `status` event.
@@ -1364,7 +1353,7 @@ mod tests {
             let (run, job, attempt) = self.log;
             let at = self.logs.position(run, job, attempt, 0).ok();
             let open = Opening {
-                _slot: self.streams.admit(self.user).unwrap(),
+                _seat: self.streams.admit(self.user, None).unwrap(),
                 who: Presented::of(Some(&self.secret), None).unwrap(),
                 scope: Scopes::LOGS_READ,
                 subject: Subject::Log(LogTail::new((self.tenant, self.repo), self.log, 0, at)),
