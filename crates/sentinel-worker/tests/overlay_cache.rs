@@ -254,6 +254,29 @@ fn a_job_waits_for_no_sync_behind_an_overlay_and_no_mount_outlasts_its_start() {
     assert!(!String::from_utf8_lossy(&left.stdout).contains(root));
 }
 
+/// A build tool links its results into place again unless both names are one file already, and a new link to a file of
+/// the lower layer copies all of it up.
+#[test]
+#[ignore = "needs rootless Podman (SENTINEL_PODMAN_TESTS=1)"]
+fn names_of_one_file_are_one_file_behind_an_overlay_until_the_job_writes_to_one() {
+    let bench = Bench::new(Class::Compiler);
+    bench.job(
+        false,
+        "cd /deps; mkdir out; echo binary > out/rg-1; ln out/rg-1 rg",
+    );
+    let (_, idle, _) = bench.job(true, "cd /deps; test rg -ef out/rg-1");
+    assert_eq!(idle, Published::Skipped(publish::SkipReason::Unchanged));
+    let write = "cd /deps; echo more >> rg; cat out/rg-1 rg";
+    let (_, sealed, seen) = bench.job(true, write);
+    assert_eq!(seen, "binary\nbinary\nmore\n");
+    let generation = bench.generation(&sealed);
+    let read = |rel| fs::read_to_string(generation.join("payload/0").join(rel)).unwrap();
+    assert_eq!(
+        (read("out/rg-1"), read("rg")),
+        ("binary\n".into(), "binary\nmore\n".into())
+    );
+}
+
 /// What a job may try to reach the sealed tree, another path of the host or the next job's restore with. Each attempt
 /// that has to fail says so when it does not.
 const HOSTILE: &str = "cd /deps

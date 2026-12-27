@@ -1179,6 +1179,32 @@ fn a_generation_sealed_from_an_overlay_shares_the_files_it_did_not_change() {
     drop(l.tmp);
 }
 
+/// Files that only happen to be equal stay apart: a job that copies one over the other would be told they are one.
+#[cfg(target_os = "linux")]
+#[test]
+fn names_of_one_file_are_sealed_as_one_file_and_equal_files_are_not() {
+    use std::os::unix::fs::MetadataExt;
+    let l = Layered::new(&["same"]);
+    for rel in ["deps/rg-1", "equal"] {
+        put(l.upper(), rel, b"binary");
+        touch(&l.upper().join(rel), 2_000);
+    }
+    fs::hard_link(l.upper().join("deps/rg-1"), l.upper().join("rg")).unwrap();
+    let Published::Sealed {
+        generation, bytes, ..
+    } = commit(&l.root, &l.at, 2).unwrap()
+    else {
+        panic!("not sealed");
+    };
+    assert_eq!(bytes, 4 + 3 * 6, "every name counts");
+    let sealed = entry_of(&l.root, &l.at).join(generation).join("payload/0");
+    let inode = |rel: &str| fs::metadata(sealed.join(rel)).unwrap().ino();
+    assert_eq!(inode("rg"), inode("deps/rg-1"));
+    assert_ne!(inode("equal"), inode("rg"));
+    assert_eq!(fs::read(sealed.join("rg")).unwrap(), b"binary");
+    assert_eq!(fs::metadata(sealed.join("rg")).unwrap().mtime(), 2_000);
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn a_target_in_the_workspace_is_copied_for_the_host_to_read() {

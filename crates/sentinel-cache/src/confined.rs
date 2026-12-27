@@ -23,6 +23,8 @@ pub(crate) struct Meta {
     pub mode: u32,
     pub mtime: i64,
     pub allocated: Option<u64>,
+    /// Which file this is, where it has more than one name.
+    pub shared: Option<(u64, u64)>,
 }
 
 impl Meta {
@@ -72,12 +74,17 @@ mod imp {
             .saturating_add(stat.st_mtime_nsec as i64)
     }
 
+    #[allow(
+        clippy::unnecessary_cast,
+        reason = "the field types differ per architecture"
+    )]
     fn meta(stat: &Stat) -> Meta {
         Meta {
             size: stat.st_size as u64,
             mode: stat.st_mode & 0o7777,
             mtime: mtime(stat),
             allocated: Some((stat.st_blocks as u64).saturating_mul(512)),
+            shared: (stat.st_nlink > 1).then_some((stat.st_dev as u64, stat.st_ino as u64)),
         }
     }
 
@@ -259,6 +266,7 @@ mod imp {
             mode: crate::publish::file_mode(m),
             mtime: m.modified().map_or(0, crate::times::to_ns),
             allocated: None,
+            shared: None,
         }
     }
 

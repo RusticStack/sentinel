@@ -289,6 +289,7 @@ struct Planned {
     size: u64,
     mode: u32,
     mtime: i64,
+    shared: Option<(u64, u64)>,
     sparse: bool,
     digest: Option<[u8; 32]>,
 }
@@ -597,6 +598,7 @@ impl Plan<'_> {
                 size: entry.size,
                 mode: entry.mode,
                 mtime: entry.mtime,
+                shared: None,
                 sparse: false,
                 digest: Some(entry.digest),
             });
@@ -751,12 +753,16 @@ impl Plan<'_> {
             size,
             mode,
             mtime: meta.mtime,
+            shared: meta.shared,
             sparse: meta.sparse(),
             digest,
         });
         self.tick(deadline, cancel)
     }
 }
+
+/// Digest, size, mode and modification time of a file that is in place.
+type Staged = ([u8; 32], u64, u32, i64);
 
 fn materialize(
     plan: &mut Plan<'_>,
@@ -772,6 +778,9 @@ fn materialize(
     let mut bytes = 0u64;
     let mut reused = 0u64;
     let mut made: Option<PathBuf> = None;
+    // Names the job gave one file stay names of one file. A build tool that finds them so has nothing to link again,
+    // and behind an overlay every link it makes first copies the whole file up.
+    let mut shared: HashMap<(u64, u64), (PathBuf, Staged)> = HashMap::new();
     for planned in planned {
         plan.tick(deadline, cancel)?;
         let dst = staging.join(&planned.entry);
@@ -782,8 +791,16 @@ fn materialize(
             made = Some(parent.to_path_buf());
         }
         let listed = plan.listed.get(planned.entry.as_str()).copied();
-        let mut staged: Option<([u8; 32], u64, u32, i64)> = None;
-        if let (Some(source_dir), Some(proof), Some(listed)) = (source_dir, planned.digest, listed)
+        let mut staged: Option<Staged> = None;
+        if let Some((first, sealed)) = planned.shared.and_then(|file| shared.get(&file))
+            && fs::hard_link(first, &dst).is_ok()
+        {
+            staged = Some(*sealed);
+            reused += sealed.1;
+        }
+        if staged.is_none()
+            && let (Some(source_dir), Some(proof), Some(listed)) =
+                (source_dir, planned.digest, listed)
             && reusable(&planned, listed)
             && fs::hard_link(source_dir.join(&listed.path), &dst).is_ok()
         {
@@ -818,6 +835,7 @@ fn materialize(
                             mode: planned.mode,
                             mtime: planned.mtime,
                             allocated: None,
+                            shared: None,
                         };
                         Some((file, meta))
                     }
@@ -838,6 +856,11 @@ fn materialize(
                 (digest, written, opened.mode, opened.mtime)
             }
         };
+        if let Some(file) = planned.shared {
+            shared
+                .entry(file)
+                .or_insert_with(|| (dst, (digest, size, mode, mtime)));
+        }
         bytes += size;
         entries.push(FileEntry {
             path: planned.entry,
