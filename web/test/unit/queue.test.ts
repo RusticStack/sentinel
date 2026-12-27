@@ -32,7 +32,7 @@ test("runs that waiting will not start come first, then the oldest, each with it
 test("the queue in one sentence counts what is not listed too", () => {
   assert.equal(sentenceOf(0, []), "Nothing waits");
   assert.equal(sentenceOf(1, waitingOf(queue(waits("a", 1, { code: "capacity" })))), "One job waits");
-  assert.equal(sentenceOf(340, waitingOf(queue(waits("a", 1, { code: "worker_offline" })))), "340 jobs wait, one needs somebody");
+  assert.equal(sentenceOf(340, waitingOf(queue(waits("a", 1, { code: "worker_offline" })))), "340 jobs wait, at least one needs somebody");
 });
 
 const GIB = 2 ** 30;

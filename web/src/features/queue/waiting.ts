@@ -37,7 +37,9 @@ export function waitingOf({ queue = [], pending, active }: Work): Waiting[] {
 export function sentenceOf(total: number, waiting: Waiting[]): string {
   if (!total) return "Nothing waits";
   const stuck = waiting.reduce((sum, { jobs }) => sum + jobs.filter((job) => job.stuck).length, 0);
-  return `${capital(inWords(total))} ${total === 1 ? "job waits" : "jobs wait"}${stuck ? `, ${inWords(stuck)} ${stuck === 1 ? "needs" : "need"} somebody` : ""}`;
+  // The answer is cut at its oldest jobs, so there may be more of these.
+  const least = waiting.reduce((sum, { jobs }) => sum + jobs.length, 0) < total ? "at least " : "";
+  return `${capital(inWords(total))} ${total === 1 ? "job waits" : "jobs wait"}${stuck ? `, ${least}${inWords(stuck)} ${stuck === 1 ? "needs" : "need"} somebody` : ""}`;
 }
 
 export interface Size {

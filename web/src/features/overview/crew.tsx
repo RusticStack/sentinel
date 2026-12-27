@@ -47,9 +47,9 @@ export function Crew({ work, workers }: { work: Work; workers: NonNullable<Work[
         <ul className="pb-2">
           {shown.map(({ machine, standing, busy, cores }) => (
             <li key={machine.id}>
-              <Link href={workerHref(machine.id)} title={machine.name} className="grid grid-cols-[minmax(0,1fr)_auto] gap-x-3 gap-y-1.5 px-(--gutter) py-2 text-xs hover:bg-muted focus-visible:outline-offset-[-2px]">
-                <span className="truncate font-medium">{machine.name}</span>
-                <span className="order-1 col-span-2" style={{ width: `${Math.max(6, (cores / largest) * 100)}%` }}>
+              <Link href={workerHref(machine.id)} title={machine.name} className="grid grid-cols-[minmax(0,1fr)_4.5rem] items-center gap-x-3 px-(--gutter) py-2 text-xs hover:bg-muted focus-visible:outline-offset-[-2px]">
+                <span className="col-span-2 truncate font-medium">{machine.name}</span>
+                <span style={{ width: `${Math.max(6, (cores / largest) * 100)}%` }}>
                   <CoreTicks cores={cores} busy={busy} state={standing === "offline" || standing === "unfit" ? "offline" : standing === "ready" ? "online" : "draining"} solid={largest > TICKS} />
                 </span>
                 <span className={standing === "offline" || standing === "unfit" ? "text-right text-warn" : "text-right text-faint"}>{standing === "ready" && busy ? `${Math.round(busy)} of ${Math.round(cores)}` : WORDS[standing]}</span>

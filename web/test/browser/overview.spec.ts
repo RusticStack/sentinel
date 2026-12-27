@@ -1,4 +1,5 @@
 import { FAILED, LIVE, runId } from "../fake/data.ts";
+import { audit } from "./audit.ts";
 import { expect, test } from "./base.ts";
 
 const heading = "main h1, main h2";
@@ -32,7 +33,35 @@ test("the overview never says that all is well when it could not read everything
 test("an installation without runs is told how the first one starts", async ({ page, fake }) => {
   await fake("empty");
   await page.goto("/");
-  await expect(page.getByText(/next push/)).toBeVisible();
+  await expect(page.locator(heading).first()).toHaveText("No runs yet");
+  await expect(page.getByText("Push to a connected repository")).toBeVisible();
+  await fake("empty", { repositories: true });
+  await page.reload();
+  await expect(page.getByText("its next push is the first run")).toBeVisible();
+});
+
+test("the overview and the queue hold with awkward data", async ({ page, fake }) => {
+  test.setTimeout(120_000);
+  await fake("ugly");
+  const found: string[] = [];
+  for (const [address, there] of [["/", "Running now"], ["/queue", "Start by themselves"]] as const) {
+    for (const width of [320, 768, 1280, 1920]) {
+      await page.setViewportSize({ width, height: 900 });
+      await page.goto(address);
+      await expect(page.locator("main").getByText(there)).toBeVisible();
+      found.push(...(await audit(page, `awkward ${address}`)));
+    }
+  }
+  expect(found).toEqual([]);
+});
+
+test("somebody who may only read is offered no new run", async ({ page, fake }) => {
+  await page.goto("/");
+  await expect(page.getByRole("button", { name: "Run failed jobs again" })).toBeVisible();
+  await fake("session", { tenants: [{ slug: "acme", role: "reader", kind: "organization", membership: "app" }] });
+  await page.reload();
+  await expect(page.getByRole("list", { name: "Needs you" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Run failed jobs again" })).toHaveCount(0);
 });
 
 test("an old address of one repository leads to its runs", async ({ page }) => {
@@ -50,7 +79,6 @@ test("the queue says why each run waits, what will not start by itself, and whic
   await expect(panel).toContainText("It needs 32 cores, 16 GiB.");
   await expect(panel.getByRole("link", { name: /build-1/ })).toContainText("16 cores short");
   // The next one, and its address with it.
-  await page.keyboard.press("j");
   await page.keyboard.press("j");
   await expect(panel).toContainText("Workers for build");
   await expect(panel.getByRole("link", { name: /build-1/ })).toContainText("Busy, 4 cores short now");
@@ -77,7 +105,7 @@ test("the queue follows, and an empty one says what it would show", async ({ pag
 });
 
 test("a queue that could not be read is named and the others are shown", async ({ page, fake }) => {
-  await fake("break", { match: "queue?tenant=dana", times: 99 });
+  await fake("break", { match: "/queue?limit=100&tenant=dana", times: 99 });
   await page.goto("/queue");
   await expect(page.getByText("Could not read the queue of dana.")).toBeVisible();
   await expect(page.getByText("lint: no worker is large enough")).toBeVisible();

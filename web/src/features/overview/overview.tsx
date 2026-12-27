@@ -58,6 +58,7 @@ export function Overview({ initial, about, at: first, mayRun }: { initial: Work;
   // Without these, that nothing is said here means nothing.
   const missing = [
     { what: "the runs that failed", part: [...(work.failed ?? []), work.mine].find((part) => part && !part.ok) },
+    { what: "the runs in progress", part: active },
     { what: "the state of your repositories", part: repositories },
     { what: "the queue", part: work.queue?.find(({ ok }) => !ok) },
   ].flatMap(({ what, part }) => (part && !part.ok ? [{ what, fault: part.error }] : []));
@@ -98,11 +99,6 @@ export function Overview({ initial, about, at: first, mayRun }: { initial: Work;
             ) : null}
           </ul>
         ) : null}
-        {active && !active.ok ? (
-          <div className="-mb-px">
-            <Problem fault={active.error} what="the runs in progress" />
-          </div>
-        ) : null}
         {shown.length ? (
           <Section
             title="Running now"
@@ -120,8 +116,8 @@ export function Overview({ initial, about, at: first, mayRun }: { initial: Work;
           </Section>
         ) : null}
         {!list.length && !shown.length && !missing.length ? (
-          <div className="border-t px-(--gutter) py-10 text-muted-foreground">
-            <p>Every branch that was run last has passed, and nothing runs at the moment.</p>
+          <div className="border-t px-(--gutter) py-6 text-muted-foreground">
+            <p>No default branch and none of your own has failed, and nothing runs at the moment.</p>
             <Link href={runsHref()} className={buttonVariants({ size: "sm", className: "mt-3" })}>
               See the last runs
             </Link>

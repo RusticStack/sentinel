@@ -165,7 +165,8 @@ test("the list holds with awkward runs", async ({ page, fake }) => {
   for (const width of [320, 768, 1280, 1920]) {
     await page.setViewportSize({ width, height: 900 });
     await page.goto(`/runs?run=${UGLY.matrix}`);
-    await expect(page.locator(`[data-run="${UGLY.matrix}"]`)).toContainText("test, 3 of 32 failed");
+    // The streamed copy is in the document, hidden, until React has taken it.
+    await expect(page.locator(`main [data-run="${UGLY.matrix}"]`)).toContainText("test, 3 of 32 failed");
     found.push(...(await audit(page, "awkward runs")));
     // No row grows with what is in it.
     const tallest = await page.locator(rows).evaluateAll((all) => Math.max(...all.map((row) => row.getBoundingClientRect().height)));

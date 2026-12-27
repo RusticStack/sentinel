@@ -26,6 +26,16 @@ test("the frame stands although the sidebar's reads fail", async ({ page, fake }
   await expect(page.getByRole("list", { name: "Repositories" })).toHaveCount(0);
 });
 
+test("on a phone the bar begins with a name and shows the page's own whole", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 800 });
+  await page.goto(`/runs/${FAILED}`);
+  const way = page.getByRole("navigation", { name: "Breadcrumb" });
+  await expect(way.locator("li:visible").first()).toContainText("app");
+  const last = way.locator("[aria-current] > *");
+  await expect(last).toBeVisible();
+  expect(await last.evaluate((name) => name.scrollWidth <= name.clientWidth)).toBe(true);
+});
+
 test("the sidebar folds, and stays so from the first byte", async ({ page }) => {
   await page.goto("/runs");
   await listening(page);
