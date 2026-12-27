@@ -1,10 +1,11 @@
 //! The data directory: backups, restoring, upgrades, the key and the stored objects.
 
-use std::{os::unix::fs::MetadataExt, path::Path};
+use std::path::Path;
 
+use sentinel_auth::sealed::{Key, KeyBackup};
 use sentinel_store::{MASTER_KEY_FILE, backup};
 
-use super::{Error, Host, fail, note, out};
+use super::{Error, Host, Owner, fail, note, out};
 use crate::cli::{KeyArgs, KeyCommand, ObjectsArgs, ObjectsCommand};
 
 pub fn diagnostics(data_dir: &Path, integrity: bool) -> Result<(), Error> {
@@ -165,22 +166,71 @@ pub fn backup_verify(dir: &Path, id: Option<&str>) -> Result<(), Error> {
     Ok(())
 }
 
-pub fn restore(
+/// What a restore reads, open.
+pub struct Restoring {
+    id: String,
+    source: backup::Source,
+    key: Option<Key>,
+}
+
+pub fn restoring(
     from: &Path,
     id: Option<&str>,
     key: Option<&Path>,
-    data_dir: &Path,
-) -> Result<(), Error> {
-    if !data_dir.is_absolute() || !from.is_absolute() {
-        return Err(fail("--from and --data-dir must be absolute paths"));
+    reader: Option<&Owner>,
+) -> Result<Restoring, Error> {
+    if !from.is_absolute() {
+        return Err(fail("--from must be an absolute path"));
     }
     let id = backup_id(from, id)?;
-    // SAFETY: `geteuid` has no preconditions and cannot fail.
-    let owner = std::fs::metadata(data_dir)
+    let key = key
+        .map(|path| {
+            Key::load(path)
+                .map_err(|error| fail(format!("cannot read {}: {error:?}", path.display())))
+        })
+        .transpose()?;
+    let source = match reader {
+        None => backup::Source::open(from),
+        Some(owner) => {
+            allow_many_files();
+            let reader = backup::Reader {
+                uid: owner.uid,
+                gid: owner.gid,
+            };
+            backup::Source::open_for(from, &id, reader).map_err(|error| {
+                fail(match error.raw_os_error() {
+                    Some(libc::EMFILE | libc::ENFILE) => format!(
+                        "{} holds more files that only root can read than can be open at once; make them readable to the owner of the data directory first",
+                        from.display()
+                    ),
+                    _ => format!("cannot open {}: {error}", from.display()),
+                })
+            })?
+        }
+    };
+    Ok(Restoring { id, source, key })
+}
+
+/// Every file of the backup that only root can read stays open until it is copied.
+fn allow_many_files() {
+    let most = std::fs::read_to_string("/proc/sys/fs/nr_open")
         .ok()
-        .filter(|owner| owner.uid() != 0 && unsafe { libc::geteuid() } == 0);
+        .and_then(|text| text.trim().parse().ok());
+    if let Some(most) = most {
+        let _ = rustix::process::setrlimit(
+            rustix::process::Resource::Nofile,
+            rustix::process::Rlimit {
+                current: Some(most),
+                maximum: Some(most),
+            },
+        );
+    }
+}
+
+pub fn restore(restoring: &Restoring, data_dir: &Path) -> Result<(), Error> {
+    let Restoring { id, source, key } = restoring;
     let started = std::time::Instant::now();
-    let restored = sentinel_store::backup::restore(from, &id, data_dir, key)
+    let restored = backup::restore(source, id, data_dir, key.as_ref())
         .map_err(|error| fail(format!("cannot restore {id}: {error}")))?;
     let copied = started.elapsed();
     let store = super::open(data_dir, false)?;
@@ -221,34 +271,48 @@ pub fn restore(
             restored.objects_unavailable.len()
         );
     }
-    drop(store);
-    if let Some(owner) = owner {
-        crate::host::hand_over(
-            data_dir,
-            crate::host::Account {
-                uid: owner.uid(),
-                gid: owner.gid(),
-            },
-        )
-        .map_err(|error| {
-            fail(format!(
-                "restored, but {} cannot be given back to its owner: {error}",
-                data_dir.display()
-            ))
-        })?;
-    }
     Ok(())
+}
+
+/// The file a key command copies the key file to, open.
+pub fn key_backup(data_dir: &Path, args: &KeyArgs) -> Result<Option<KeyBackup>, Error> {
+    let path = match &args.command {
+        KeyCommand::Rotate { backup } => backup,
+        KeyCommand::Reseal {
+            retire: true,
+            backup: Some(backup),
+        } => backup,
+        KeyCommand::Reseal { .. } => return Ok(None),
+    };
+    let inside = path
+        .parent()
+        .and_then(|dir| dir.canonicalize().ok())
+        .zip(data_dir.canonicalize().ok())
+        .is_some_and(|(dir, data)| dir.starts_with(data));
+    if !path.is_absolute() || inside {
+        return Err(fail(
+            "--backup must be an absolute path outside the data directory",
+        ));
+    }
+    KeyBackup::create(path)
+        .map(Some)
+        .map_err(|error| fail(format!("cannot create {}: {error:?}", path.display())))
+}
+
+fn opened_backup(host: &Host) -> Result<KeyBackup, Error> {
+    host.key_backup
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .take()
+        .ok_or_else(super::elsewhere)
 }
 
 pub fn key(host: &Host, args: &KeyArgs) -> Result<(), Error> {
     match &args.command {
         KeyCommand::Reseal { retire, backup } => reseal(host, *retire, backup.as_deref()),
         KeyCommand::Rotate { backup } => {
-            if !backup.is_absolute() {
-                return Err(fail("--backup must be an absolute path"));
-            }
             let path = host.data_dir.join(MASTER_KEY_FILE);
-            let id = sentinel_auth::sealed::Key::rotate(&path, backup)
+            let id = Key::rotate(&path, opened_backup(host)?)
                 .map_err(|error| fail(format!("cannot rotate the key: {error:?}")))?;
             note!(
                 host,
@@ -262,13 +326,10 @@ pub fn key(host: &Host, args: &KeyArgs) -> Result<(), Error> {
 }
 
 fn reseal(host: &Host, retire: bool, backup: Option<&Path>) -> Result<(), Error> {
-    if backup.is_some_and(|b| !b.is_absolute()) {
-        return Err(fail("--backup must be an absolute path"));
-    }
     let path = host.data_dir.join(MASTER_KEY_FILE);
     let store = &host.store;
     let key = std::sync::Arc::new(
-        sentinel_auth::sealed::Key::load(&path)
+        Key::load(&path)
             .map_err(|error| fail(format!("cannot load {}: {error:?}", path.display())))?,
     );
     let progress = sentinel_store::reseal::reseal_all(store, std::sync::Arc::clone(&key)).map_err(
@@ -297,7 +358,7 @@ fn reseal(host: &Host, retire: bool, backup: Option<&Path>) -> Result<(), Error>
             "{stale} sealed values still need an older key; nothing was retired"
         )));
     }
-    let retired = sentinel_auth::sealed::Key::retire(&path, backup)
+    let retired = Key::retire(&path, opened_backup(host)?)
         .map_err(|error| fail(format!("cannot retire keys: {error:?}")))?;
     if retired == 0 {
         note!(host, "only the active key remains; nothing to retire");
