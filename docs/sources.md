@@ -17,7 +17,7 @@ A pipeline or an event can never point a job at another address than the source'
 
 **Allowed refs** are names under `refs/heads/` or `refs/tags/`, or a prefix with `*` at the end (`refs/tags/v*`). They decide which events build. They do not hide commits: whoever may run a repository can run any commit its credential can read.
 
-Give Sentinel a **read-only** credential. It is [sealed](sealed-storage.md) with `master.key`, can be replaced but never read back, and is sent to a worker only for an attempt that worker holds. It does not appear in URLs, `.git/config`, job environments or logs. An SSH source needs the server's host key lines; an HTTPS server with its own certificate authority needs that certificate.
+Give Sentinel a **read-only** credential. It is [sealed](operate.md#the-key) with `master.key`, can be replaced but never read back, and is sent to a worker only for an attempt that worker holds. It does not appear in URLs, `.git/config`, job environments or logs. An SSH source needs the server's host key lines; an HTTPS server with its own certificate authority needs that certificate.
 
 ## Repositories of a GitHub installation
 
@@ -62,31 +62,31 @@ The worker fetches with Git into the workspace, usually through a local [mirror]
 
 A run of a repository without a source names its own remote. The worker fetches it from inside your network, so only `https://` addresses with a public DNS name are accepted, without a user name or password; IP addresses, bare host names and names such as `*.internal` are refused. The worker checks again that the name resolves only to public addresses and connects to exactly those. This needs Git 2.37 and `getent` on the worker.
 
-To allow an internal server, list it as `manual_destinations` ([configuration](configuration.md)) on the controller **and** the workers.
+To allow an internal server, approve it in the controller's setting `source_destinations` **and** list it as `manual_destinations` in the workers' files ([configuration](configuration.md)).
 
 ## Git servers
 
-Tenants may add repositories only from servers the deployment approves: the transport, host and port, such as `https://git.example.com:8443`. A platform administrator allows one in the interface, with `POST /admin/source-destinations`, or in `<data_dir>/source-destinations.json`. When a server is no longer approved, its repositories stop building with the reason `destination_refused`.
+Tenants may add repositories only from servers the deployment approves: the transport, host and port, such as `https://git.example.com:8443`. A platform administrator lists them in the setting `source_destinations` ([settings](configuration.md#settings)). When a server is no longer approved, its repositories stop building with the reason `destination_refused`.
 
 ## Commands
 
-On the controller's host, for a deployment without the interface. They act on the database directly: whoever can open it is authorized, and `--actor` only names the account in the audit trail.
+On the controller's machine, for a deployment without the interface. They work through the running controller.
 
 ```sh
-sentinel admin source create --data-dir "$DATA" --actor usr_... --tenant tnt_... --name app
-sentinel admin source bind   --data-dir "$DATA" --actor usr_... --repo rep_... --expected 0 < source.json
-sentinel admin source show   --data-dir "$DATA" --actor usr_... --repo rep_...
-sentinel admin source revoke --data-dir "$DATA" --actor usr_... --repo rep_... --expected 1
+sentinel admin source create --tenant tnt_... --name app
+sentinel admin source bind   --repo rep_... --expected 0 < source.json
+sentinel admin source show   --repo rep_...
+sentinel admin source revoke --repo rep_... --expected 1
 
-sentinel admin source hook-token --data-dir "$DATA" --actor usr_... --repo rep_... [--revoke]
-sentinel admin source poll       --data-dir "$DATA" --actor usr_... --repo rep_... --interval 60s --refs 'refs/heads/main,refs/tags/v*'
-sentinel admin source poll       --data-dir "$DATA" --actor usr_... --repo rep_... --disable
+sentinel admin source hook-token --repo rep_... [--revoke]
+sentinel admin source poll       --repo rep_... --interval 60s --refs 'refs/heads/main,refs/tags/v*'
+sentinel admin source poll       --repo rep_... --disable
 
-sentinel admin source refresh-installation --data-dir "$DATA" --actor usr_... --external-id 12345678 --expected 0
-sentinel admin source bind-installation    --data-dir "$DATA" --actor usr_... --installation ins_... --tenant tnt_...
-sentinel admin source unbind-installation  --data-dir "$DATA" --actor usr_... --installation ins_...
-sentinel admin source remove-installation  --data-dir "$DATA" --actor usr_... --installation ins_...
-sentinel admin source github-backing       --data-dir "$DATA" --actor usr_... --tenant tnt_... [--off]
+sentinel admin source refresh-installation --external-id 12345678 --expected 0
+sentinel admin source bind-installation    --installation ins_... --tenant tnt_...
+sentinel admin source unbind-installation  --installation ins_...
+sentinel admin source remove-installation  --installation ins_...
+sentinel admin source github-backing       --tenant tnt_... [--off]
 ```
 
 `source.json`:

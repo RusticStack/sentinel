@@ -3,14 +3,15 @@
 
 use std::{
     collections::HashMap,
-    sync::Mutex,
+    sync::{Arc, Mutex},
     thread,
     time::{Duration, Instant},
 };
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use sentinel_pipeline::ImageRef;
-use sentinel_protocol::source::{manual_destination_listed, public_dns_name};
+use sentinel_protocol::source::public_dns_name;
+use sentinel_store::Store;
 use ureq::{http::Response, unversioned::transport::DefaultConnector};
 
 use crate::outbound::{self, PublicResolver};
@@ -43,6 +44,8 @@ pub enum Error {
 
 pub struct Images {
     agent: ureq::Agent,
+    /// Its settings say which registries inside the network may be asked.
+    approving: Option<Arc<Store>>,
     /// Stands for every registry, in tests.
     origin: Option<String>,
     known: Mutex<HashMap<Key, (String, Instant)>>,
@@ -69,13 +72,15 @@ impl Drop for Wanted {
     }
 }
 
-impl Default for Images {
-    fn default() -> Self {
-        Self::with(PublicResolver::with_listed(), None)
-    }
-}
-
 impl Images {
+    pub fn of_store(store: Arc<Store>) -> Self {
+        let resolver = PublicResolver::approving(Arc::clone(&store));
+        Self {
+            approving: Some(store),
+            ..Self::with(resolver, None)
+        }
+    }
+
     fn with(resolver: impl ureq::unversioned::resolver::Resolver, origin: Option<String>) -> Self {
         let config = ureq::Agent::config_builder()
             .https_only(origin.is_none())
@@ -91,6 +96,7 @@ impl Images {
             .build();
         Self {
             agent: ureq::Agent::with_parts(config, DefaultConnector::default(), resolver),
+            approving: None,
             origin,
             known: Mutex::default(),
         }
@@ -133,7 +139,7 @@ impl Images {
             return Ok(digest.clone());
         }
         let place = Place::of(&wanted.image)?;
-        if self.origin.is_none() && !reachable(&place.host) {
+        if self.origin.is_none() && !self.reachable(&place.host) {
             return Err(internal(&place.host));
         }
         let credential = wanted
@@ -158,6 +164,14 @@ impl Images {
             (Err(Error::Unavailable(_)), Some((digest, at))) if at.elapsed() < STALE => Ok(digest),
             (Err(error), _) => Err(error),
         }
+    }
+
+    fn reachable(&self, host: &str) -> bool {
+        public_dns_name(host.split(':').next().unwrap_or_default())
+            || self
+                .approving
+                .as_ref()
+                .is_some_and(|store| outbound::approved(store, host))
     }
 
     fn known(&self) -> std::sync::MutexGuard<'_, HashMap<Key, (String, Instant)>> {
@@ -358,14 +372,9 @@ impl Place {
     }
 }
 
-fn reachable(host: &str) -> bool {
-    let name = host.split(':').next().unwrap_or_default();
-    public_dns_name(name) || manual_destination_listed(&format!("https://{host}/image"))
-}
-
 fn internal(host: &str) -> Error {
     Error::Refused(format!(
-        "{host} is not a public address; an operator can allow it with `manual_destinations`, or pin the image by digest"
+        "{host} is not a public address; a platform administrator can approve https://{host} in the settings, or pin the image by digest"
     ))
 }
 
@@ -514,7 +523,13 @@ mod tests {
 
     #[test]
     fn a_registry_inside_the_network_is_refused_without_a_request() {
-        let images = Images::default();
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(
+            dir.path().join("metadata.sqlite"),
+            sentinel_store::Durability::Normal,
+        );
+        let store = Arc::new(store.unwrap());
+        let images = Images::of_store(Arc::clone(&store));
         for name in [
             "localhost/x",
             "localhost:5000/x",
@@ -530,6 +545,21 @@ mod tests {
             };
             assert!(why.contains("not a public address"), "{why}");
         }
+
+        // Port 1 answers nobody: what changes is that the registry is asked at all.
+        sentinel_store::settings::change(
+            &store,
+            sentinel_store::registration::Authority::HostLocal,
+            serde_json::json!({ "source_destinations": ["https://localhost:1"] }),
+            sentinel_core::UnixMillis::now(),
+        )
+        .unwrap();
+        let wanted = Wanted {
+            image: image("localhost:1/x"),
+            auth: None,
+        };
+        let answer = images.digest(&wanted);
+        assert!(matches!(answer, Err(Error::Unavailable(_))), "{answer:?}");
     }
 
     #[test]

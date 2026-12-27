@@ -1,9 +1,10 @@
 //! Requests to a host that a tenant named: only to addresses of the public internet, whatever the name resolves to at the
 //! moment of the connection.
 
-use std::io;
+use std::{io, sync::Arc};
 
-use sentinel_protocol::source::{manual_destination_listed, public_dns_name, public_ip};
+use sentinel_protocol::source::{public_dns_name, public_ip};
+use sentinel_store::Store;
 use ureq::unversioned::{
     resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver},
     transport::NextTimeout,
@@ -11,17 +12,30 @@ use ureq::unversioned::{
 
 /// Resolves a name for the connection that follows, so that no second answer can lead elsewhere, and refuses it unless
 /// every address is public.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct PublicResolver {
     system: DefaultResolver,
-    listed: bool,
+    approving: Option<Arc<Store>>,
+}
+
+impl std::fmt::Debug for PublicResolver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PublicResolver").finish_non_exhaustive()
+    }
+}
+
+/// Whether the deployment's settings approve the `host[:port]`, public or not.
+pub fn approved(store: &Store, authority: &str) -> bool {
+    let settings = store.settings();
+    let mut known = settings.source_destinations.iter();
+    known.any(|server| server.strip_prefix("https://") == Some(authority))
 }
 
 impl PublicResolver {
-    /// Also reaches the internal servers the deployment lists in `manual_destinations`.
-    pub fn with_listed() -> Self {
+    /// Also reaches the internal servers the settings of `store` approve.
+    pub fn approving(store: Arc<Store>) -> Self {
         Self {
-            listed: true,
+            approving: Some(store),
             ..Self::default()
         }
     }
@@ -41,7 +55,9 @@ impl Resolver for PublicResolver {
     ) -> Result<ResolvedSocketAddrs, ureq::Error> {
         let refusal = || ureq::Error::Io(io::ErrorKind::PermissionDenied.into());
         let authority = uri.authority().ok_or_else(refusal)?;
-        if self.listed && manual_destination_listed(&format!("https://{authority}/any")) {
+        if let Some(store) = &self.approving
+            && approved(store, authority.as_str())
+        {
             return self.system.resolve(uri, config, timeout);
         }
         if !public_dns_name(authority.host()) {

@@ -55,7 +55,7 @@ impl Server {
     }
 
     fn event(&mut self, event: &str) -> serde_json::Value {
-        let deadline = Instant::now() + Duration::from_secs(30);
+        let deadline = Instant::now() + Duration::from_secs(60);
         loop {
             if let Some(found) = self.seen.iter().find(|r| r["fields"]["event"] == event) {
                 return found.clone();

@@ -63,10 +63,4 @@ pub enum LogLevel {
 }
 
 #[cfg(all(target_os = "linux", any(feature = "server", feature = "worker")))]
-pub mod correlation;
-#[cfg(all(target_os = "linux", any(feature = "server", feature = "worker")))]
 pub mod diagnostics;
-#[cfg(all(target_os = "linux", any(feature = "server", feature = "worker")))]
-pub mod timing;
-#[cfg(all(target_os = "linux", any(feature = "server", feature = "worker")))]
-pub mod work;

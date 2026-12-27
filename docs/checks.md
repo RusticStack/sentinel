@@ -39,7 +39,7 @@ The check of the run takes the worst result of its jobs: infrastructure failure,
 
 A check links to its run in the web interface: `<public_url>/runs/<run>`, and for a job `<public_url>/runs/<run>?job=<job>`. GitHub keeps these links for good, so the interface has to keep serving both. A check for an event that did not run has no link.
 
-The address is `public_url` of `github-app.json` if set, otherwise that of `server.toml`. It must be the origin of the web interface, without a path; with a path, or with no address at all, checks have no link.
+The address is `public_url` in `server.toml`. It must be the origin of the web interface, without a path; with a path, or with no address at all, checks have no link.
 
 ## Rerequests and lifecycle reconciliation
 
@@ -59,4 +59,4 @@ Checks wait in the database and are sent when GitHub is back. Only the newest st
 
 If a request was sent but its answer was lost, Sentinel looks for the check on GitHub before it creates another.
 
-Checks need the App's permission `checks: write` ([GitHub App](github-app.md#permissions-and-events)). What to watch is in [monitoring](monitoring.md).
+Checks need the App's permission `checks: write` ([GitHub App](github-app.md#permissions-and-events)). What to watch is in [monitoring](operate.md#metrics).

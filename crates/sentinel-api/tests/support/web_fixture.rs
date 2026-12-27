@@ -1120,6 +1120,7 @@ pub fn call(
         _ => {
             let mut r = match method {
                 "PUT" => agent.put(&url),
+                "PATCH" => agent.patch(&url),
                 _ => agent.post(&url),
             };
             r = r.header("content-type", "application/json");

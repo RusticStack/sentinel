@@ -102,7 +102,6 @@ impl Drop for Server {
 struct Fixture {
     registry: registry::Registry,
     dir: tempfile::TempDir,
-    destinations: Arc<[String]>,
     store: Arc<Store>,
     key: Arc<Key>,
     resolver: Resolver,
@@ -332,14 +331,18 @@ fn fixture() -> Fixture {
             }
         })
         .unwrap();
-    let destinations: Arc<[String]> = vec![authority(&remote), "https://github.com".into()].into();
+    sentinel_store::settings::change(
+        &store,
+        sentinel_store::registration::Authority::HostLocal,
+        serde_json::json!({ "source_destinations": [authority(&remote), "https://github.com"] }),
+        UnixMillis::now(),
+    )
+    .unwrap();
     let registry = registry::Registry::start();
     let resolver = Resolver::new(
         Arc::clone(&store),
         Some(Arc::clone(&key)),
         None,
-        Arc::clone(&destinations),
-        Arc::from(Vec::new()),
         Arc::new(sentinel_intake::resolve::GitFetch),
         Arc::new(sentinel_intake::GitLister),
         dir.path().join("work"),
@@ -355,7 +358,6 @@ fn fixture() -> Fixture {
     )));
     Fixture {
         registry,
-        destinations,
         dir,
         store,
         key,
@@ -1038,8 +1040,6 @@ fn a_private_image_is_resolved_with_the_job_s_credential_for_an_authenticated_ev
         Arc::clone(&f.store),
         Some(Arc::clone(&f.key)),
         None,
-        Arc::clone(&f.destinations),
-        Arc::from(Vec::new()),
         Arc::new(Text(
             "schema: 1\non: [push]\njobs:\n  build:\n    image: ghcr.io/acme/ci:1\n    secrets: [REGISTRY]\n    registry_auth: REGISTRY\n    steps: [{ id: s, run: 'true' }]\n",
         )),
@@ -1418,8 +1418,6 @@ fn app_resolver(f: &Fixture, name: &str, fetch: Arc<dyn Fetch>) -> (Resolver, Gi
         Arc::clone(&f.store),
         None,
         Some(app),
-        Arc::clone(&f.destinations),
-        Arc::from(Vec::new()),
         fetch,
         Arc::new(sentinel_intake::GitLister),
         f.dir.path().join(format!("work-{name}")),
@@ -1942,7 +1940,6 @@ fn a_polled_ref_observation_becomes_a_real_dispatch() {
         Arc::clone(&f.store),
         Some(Arc::clone(&f.key)),
         None,
-        Arc::clone(&f.destinations),
         Arc::new(sentinel_intake::GitLister),
         work,
         sentinel_intake::poll::Config {

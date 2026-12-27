@@ -1,20 +1,27 @@
-# Controller data directory; the --data-dir flag overrides it.
+# What `sentinel server install` writes, and what may be added. Everything an administrator changes while the controller
+# runs, such as retention, backups' schedule or placement, is on the Settings page (docs/configuration.md).
 data_dir = "/var/lib/sentinel"
-log_format = "text"
-log_level = "info"
+# The address people and machines use. The reverse proxy answers there with TLS.
+# public_url = "https://ci.example.com"
 # Where workers connect. Loopback serves workers on this machine only; "0.0.0.0:7443" serves every address, and one
 # address of a private network (Tailscale, WireGuard, a LAN) serves only machines on it (docs/workers.md).
 listen = "127.0.0.1:7443"
-# API address, proxied by sentinel-web; put TLS in front before exposing it.
+# The API, for the web interface and the reverse proxy.
 api_listen = "127.0.0.1:7080"
-# How free workers are ordered once hard admission has decided what each may take:
-# "fastest" (default) offers work to the earliest expected finish; "priority" puts the operator's
-# host priority (sentinel admin worker policy --priority) first and speed second.
-# placement_order = "fastest"
-# Internal https authorities that a manual remote may name (default: none, public hosts only).
-# manual_destinations = ["https://git.corp.internal:8443"]
+# The reverse proxies whose X-Forwarded-For is believed; loopback without this.
+# trusted_proxies = ["127.0.0.1"]
+# log_format = "json"
+# log_level = "info"
 
-# How machines are enrolled as workers; the defaults fit a controller whose public_url name reaches `listen`.
+# A directory on another disk. Without it the controller takes no backups.
+# [backup]
+# dir = "/mnt/backup/sentinel"
+
+# Mail through Resend, for verification links and invitations.
+# [mail]
+# api_key_file = "/etc/sentinel/resend-key"
+# from = "Sentinel <sentinel@example.com>"
+
 # [workers]
 # address = "ci.example.com:7443"          # where workers dial, if that is not public_url's host and listen's port
 # releases = "/opt/sentinel/workers"       # the worker archives and their SHA256SUMS

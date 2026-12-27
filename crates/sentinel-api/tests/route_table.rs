@@ -272,7 +272,9 @@ fn methods_of(text: &str) -> Option<Vec<String>> {
 fn documented() -> BTreeSet<String> {
     let docs = read("../../docs/api.md");
     let start = docs.find("\n## Routes").expect("Routes section");
-    let end = docs.find("\n## The CLI").expect("CLI section");
+    let end = docs[start + 1..]
+        .find("\n## ")
+        .map_or(docs.len(), |at| start + 1 + at);
     let mut routes = BTreeSet::new();
     for line in docs[start..end].lines() {
         let Some(cell) = line

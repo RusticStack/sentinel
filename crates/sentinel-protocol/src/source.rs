@@ -253,28 +253,13 @@ impl Access {
     }
 }
 
-pub const MANUAL_DESTINATIONS_ENV: &str = "SENTINEL_MANUAL_DESTINATIONS";
-
 const MAX_MANUAL_DESTINATIONS: usize = 128;
 
+/// What the worker's configuration allows its jobs to be fetched from besides public names.
 static LISTED: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
 
-fn listed_manual_destinations() -> &'static [String] {
-    LISTED.get_or_init(|| {
-        std::env::var(MANUAL_DESTINATIONS_ENV)
-            .map(|v| {
-                v.split(',')
-                    .map(str::trim)
-                    .filter(|a| !a.is_empty())
-                    .map(str::to_owned)
-                    .collect()
-            })
-            .unwrap_or_default()
-    })
-}
-
 /// Checks a configured manual-destination list: at most 128 distinct exact `https://host[:port]`
-/// authorities. Unlike the environment variable, a malformed entry is an error, not skipped.
+/// authorities.
 pub fn validate_manual_destinations(list: &[String]) -> Result<(), String> {
     if list.len() > MAX_MANUAL_DESTINATIONS {
         return Err(format!(
@@ -297,15 +282,15 @@ pub fn validate_manual_destinations(list: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-/// Installs the configured list for this process; it replaces the environment variable, which is
-/// then ignored. Returns false when the list was already read or set (the first one stands).
-pub fn set_manual_destinations(list: Vec<String>) -> bool {
-    LISTED.set(list).is_ok()
+/// Installs the configured list for this process. Without one, only public names are fetched.
+pub fn set_manual_destinations(list: Vec<String>) {
+    let _ = LISTED.set(list);
 }
 
 pub fn manual_destination_listed(remote_url: &str) -> bool {
     remote(remote_url)
-        .is_some_and(|authority| listed_manual_destinations().iter().any(|a| a == authority))
+        .zip(LISTED.get())
+        .is_some_and(|(authority, listed)| listed.iter().any(|a| a == authority))
 }
 
 pub fn https_host_port(remote_url: &str) -> Option<(&str, u16)> {

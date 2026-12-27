@@ -71,7 +71,7 @@ Authorization: Bearer sentinel_hook_...
 
 Make one on the repository's page, or with `sentinel admin source hook-token`. It is shown once, and a new one replaces the old at once. Removing the repository's source removes it too.
 
-Keep it on the server. Whoever has it can start a run for any commit the repository has, under any allowed ref, with the repository's [secrets](secrets.md#who-may-cause-a-delivery): Sentinel does not ask the Git server whether the push really happened. Send it over TLS.
+Keep it on the server. Whoever has it can start a run for any commit the repository has, under any allowed ref, with the repository's [secrets](secrets.md#which-runs-get-secrets): Sentinel does not ask the Git server whether the push really happened. Send it over TLS.
 
 ## Ref polling
 
@@ -123,11 +123,6 @@ While a delivery is being retried its reason is the fault, for example `source_u
 
 ## Bounds and retention
 
-A repository may have 1,024 unfinished deliveries; further events are answered `429`. On the controller's host:
+A repository may have 1,024 unfinished deliveries; further events are answered `429`. Finished ones that made no run are deleted after 7 days. Receipts of GitHub's other events are kept at least 30 days, because a repeated one must not act twice.
 
-```sh
-sentinel admin intake list  --data-dir "$DATA" --repo rep_... [--state failed]
-sentinel admin intake purge --data-dir "$DATA" --older-than 7d
-```
-
-`purge` deletes finished deliveries that made no run. Receipts of GitHub's other events are kept at least 30 days, because a repeated one must not act twice.
+On the controller's machine, `sentinel admin intake list --repo rep_... [--state failed]` lists a repository's newest deliveries.

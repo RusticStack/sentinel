@@ -66,13 +66,11 @@ impl Reconcile {
         let handle = Arc::clone(&store);
         let thread = {
             let (stop, settled) = (Arc::clone(&stop), Arc::clone(&settled));
-            thread::Builder::new()
-                .name("sentinel-github-reconcile".into())
-                .spawn(move || {
-                    let worker = Worker { store, app };
-                    run(&worker, &config, &stop, &settled, &notice)
-                })
-                .expect("spawn github reconcile lane")
+            sentinel_core::vital::spawn("sentinel-github-reconcile", move || {
+                let worker = Worker { store, app };
+                run(&worker, &config, &stop, &settled, &notice)
+            })
+            .expect("spawn github reconcile lane")
         };
         Reconcile {
             store: handle,
@@ -80,13 +78,6 @@ impl Reconcile {
             settled,
             thread: Some(thread),
         }
-    }
-
-    /// Whether the lane's thread still runs. It ends before a shutdown only by a panic.
-    pub fn running(&self) -> bool {
-        self.thread
-            .as_ref()
-            .is_some_and(|thread| !thread.is_finished())
     }
 }
 

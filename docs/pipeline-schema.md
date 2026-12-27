@@ -112,7 +112,7 @@ Name an image as in Docker: `rust:1` is `docker.io/library/rust:1`, and no tag m
 
 - An answer is used for 60 seconds. If the registry is down or limits requests, the last answer of the past 24 hours counts. Without one, the event is tried again for about a minute, and then the pipelines that need the image fail with `image_unresolved`.
 - A private image needs `registry_auth`, a [secret](secrets.md) the job also lists under `secrets`. Runs started by hand and other runs without secrets can use public images only.
-- Registries are asked over HTTPS at public addresses. An internal registry has to be in `manual_destinations` on the controller ([configuration](configuration.md)); otherwise name its images by digest.
+- Registries are asked over HTTPS at public addresses. An internal registry has to be approved in the setting `source_destinations`, as `https://host[:port]` ([settings](configuration.md#settings)); otherwise name its images by digest.
 
 ## Steps and shells
 
@@ -213,7 +213,7 @@ artifacts:
     class: standard
 ```
 
-`when: step:ID` publishes as soon as that step passes, while later steps run. A `required` artifact that is missing or cannot be published fails the job; an optional one never does. `class` is one of the deployment's [retention classes](retention.md#artifact-classes-and-pins), which can shorten `retain`.
+`when: step:ID` publishes as soon as that step passes, while later steps run. A `required` artifact that is missing or cannot be published fails the job; an optional one never does. `class` is one of the deployment's [retention classes](operate.md#storage), which can shorten `retain`.
 
 ### Artifact handoff
 
@@ -264,7 +264,7 @@ reuse:
 
 **List every file the job reads.** The result is found again by those files, the commands, the environment, the image and the rest of the job's declaration. A file you forget can change without the job running again. A pattern that matches nothing turns reuse off for that run.
 
-It cannot be combined with `secrets`, any `if`, `outputs`, `handoff`, `finalize`, `checkout.repositories` or an artifact with `when: step:ID`. A rerun, and a manual run with `fresh: true`, always executes. More is in [cache](cache.md#task-results).
+It cannot be combined with `secrets`, any `if`, `outputs`, `handoff`, `finalize`, `checkout.repositories` or an artifact with `when: step:ID`. A rerun, and a manual run with `fresh: true`, always executes. More is in [cache](cache.md#reuse-the-result-of-a-whole-job).
 
 ## Matrices
 

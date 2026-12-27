@@ -316,6 +316,8 @@ fn submit(state: &State, request: &mut Request, who: &Identity, csrf: &Digest) -
             let (tenant, repo) = match narrowing(state, who.user, &form) {
                 Ok(narrowing) => narrowing,
                 Err(Narrowing::Refused) => {
+                    // One answer for what is missing and what is not visible, and it counts as a guess: the form must
+                    // not tell which organizations or repositories exist.
                     wrong_code(state, who.user, clock);
                     return refused_terms();
                 }

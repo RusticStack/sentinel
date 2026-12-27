@@ -9,6 +9,8 @@ pub const CSRF_HEADER: &str = "x-sentinel-csrf";
 
 const ATTRIBUTES: &str = "; Path=/; Secure; HttpOnly; SameSite=Strict";
 
+/// `Lax`, because the provider's redirect back is a cross-site navigation, on which a `Strict` cookie is not sent. It
+/// authenticates no request.
 const SIGN_IN_ATTRIBUTES: &str = "; Path=/; Secure; HttpOnly; SameSite=Lax";
 
 pub fn issue(name: &str, secret: &Secret, max_age_secs: u32) -> String {
@@ -64,6 +66,7 @@ pub fn csrf_accepted(expected: &Digest, presented_header: Option<&str>) -> bool 
     digest_eq(&secret.digest(), expected)
 }
 
+/// One per process and never stored: pages open during a restart have to be loaded again.
 #[must_use]
 pub fn form_key() -> [u8; 32] {
     let mut key = [0u8; 32];

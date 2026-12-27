@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Build the runner-mode image and publish it, then print the reference a worker pins
-# (docs/runner-mode.md#the-runner-image-and-its-update-policy).
+# (docs/runner-images.md#keep-it-current).
 #
 #   scripts/release/publish-runner-image.sh ghcr.io/rusticstack/sentinel-runner
 #   scripts/release/publish-runner-image.sh 127.0.0.1:5000/sentinel/sentinel-runner --tls-verify=false

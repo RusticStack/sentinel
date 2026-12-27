@@ -12,14 +12,7 @@ fn sentinel(args: &[&str]) -> std::process::Output {
 }
 
 fn sealed_database(data: &std::path::Path) {
-    let created = sentinel(&[
-        "admin",
-        "key",
-        "create",
-        "--data-dir",
-        data.to_str().unwrap(),
-    ]);
-    assert!(created.status.success());
+    Key::create(&data.join("master.key")).unwrap();
     let key = Key::load(&data.join("master.key")).unwrap();
     let store = sentinel_store::Store::open(
         data.join(sentinel_store::METADATA_FILE),
@@ -62,11 +55,7 @@ fn the_server_refuses_to_start_without_the_key_its_sealed_values_need() {
     assert_eq!(missing.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&missing.stderr).contains("master.key is missing"));
 
-    assert!(
-        sentinel(&["admin", "key", "create", "--data-dir", data_arg])
-            .status
-            .success()
-    );
+    Key::create(&data.join("master.key")).unwrap();
     let wrong = sentinel(&["server", "--data-dir", data_arg]);
     assert_eq!(wrong.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&wrong.stderr).contains("does not open"));
@@ -143,13 +132,8 @@ fn admin_rotation_keeps_earlier_ciphertext_readable_and_refuses_backup_reuse() {
             .output()
             .unwrap()
     };
-    let created = invoke(&["admin", "key", "create", "--data-dir", data_arg]);
-    assert!(
-        created.status.success(),
-        "{}",
-        String::from_utf8_lossy(&created.stderr)
-    );
     let key_path = data.join("master.key");
+    Key::create(&key_path).unwrap();
     let before = Key::load(&key_path).unwrap().seal(b"owner", b"old");
     let args = [
         "admin",

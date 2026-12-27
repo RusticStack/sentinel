@@ -172,6 +172,13 @@ fn deployment_with(writes: WritePermissions) -> Deployment {
             registration::bind_installation_trusted(tx, installation, tenant, now)
         })
         .unwrap();
+    sentinel_store::settings::change(
+        &store,
+        registration::Authority::HostLocal,
+        json!({ "source_destinations": ["https://configured.example"] }),
+        now,
+    )
+    .unwrap();
     let objects = Arc::new(sentinel_store::objects::Objects::open(dir.path()).unwrap());
     let controller = Controller::start(
         Arc::clone(&store),
@@ -206,8 +213,6 @@ fn deployment_with(writes: WritePermissions) -> Deployment {
             Arc::clone(&store),
             Some(Arc::new(key(dir.path()))),
             Some(Arc::clone(&app)),
-            Arc::from(vec!["https://configured.example".to_owned()]),
-            Arc::from(Vec::new()),
             Arc::new(Remotes(Arc::clone(&shown))),
             Arc::new(NoRefs),
             dir.path().join("work"),
@@ -650,12 +655,9 @@ fn a_repository_of_any_git_server_is_added_with_a_credential_nobody_reads_back()
     assert_eq!((status, reason(&refused)), (409, "destination_not_allowed"));
     let destination = refused["details"]["destination"].clone();
     assert_eq!(destination, "https://git.example.com");
-    let allow = "/api/v1/admin/source-destinations";
-    let (status, _) = d.call(&who, "POST", allow, json!({ "destination": destination }));
-    assert_eq!(status, 200);
-    let (_, listed) = d.get(&who, allow);
-    assert_eq!(listed["destinations"][0]["removable"], false);
-    assert_eq!(listed["destinations"][1]["destination"], destination);
+    let approved = json!({ "source_destinations": ["https://configured.example", destination] });
+    let (status, changed) = d.call(&who, "PATCH", "/api/v1/admin/settings", approved);
+    assert_eq!(status, 200, "{changed}");
     let (status, created) = d.call(&who, "POST", &repos, body.clone());
     assert_eq!(status, 201, "{created}");
     let (status, taken) = d.call(&who, "POST", &repos, body);
@@ -717,7 +719,8 @@ fn a_repository_of_any_git_server_is_added_with_a_credential_nobody_reads_back()
     assert_eq!((status, reason(&body)), (409, "not_github"));
 
     // Allowed no more: what was added from it is not read either.
-    let (status, _) = d.call(&who, "DELETE", allow, json!({ "destination": destination }));
+    let fewer = json!({ "source_destinations": ["https://configured.example"] });
+    let (status, _) = d.call(&who, "PATCH", "/api/v1/admin/settings", fewer);
     assert_eq!(status, 200);
     let (status, body) = d.get(&who, &page);
     assert_eq!((status, reason(&body)), (409, "no_source"));

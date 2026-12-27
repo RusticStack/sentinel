@@ -19,7 +19,7 @@ Each has one module with one encoder and one decoder, and states its version fir
 | Backup | `sentinel-store/src/backup.rs` | Refuses to verify or restore it |
 | Cursors | `sentinel-protocol/src/cursor.rs` | Answers `invalid_cursor` |
 | Worker cache entries | `sentinel-cache/src/manifest.rs` | Misses, and builds the entry again |
-| HTTP API, errors | [API](api.md), [protocol](protocol.md#structured-errors) | Ignores fields it does not know |
+| HTTP API, errors | [API](api.md), [protocol](api.md#errors) | Ignores fields it does not know |
 
 ## Rules
 

@@ -2,16 +2,16 @@
 
 Sentinel talks to GitHub through one GitHub App per deployment. A platform administrator creates it from the web interface; nothing is copied by hand. Each organization's administrator then installs it on a GitHub account and chooses [repositories](sources.md#repositories-of-a-github-installation).
 
-The App reads source code, receives events, publishes [checks](checks.md), confirms who belongs to a GitHub organization and, if you use [runner mode](runner-mode.md), registers runners. People can sign in with it too ([GitHub sign-in](github-sign-in.md)).
+The App reads source code, receives events, publishes [checks](checks.md), confirms who belongs to a GitHub organization and, if you use [runner mode](runner-mode.md), registers runners. People can sign in with it too ([GitHub sign-in](accounts.md#sign-in)).
 
 ## Before you start
 
 | Needed | Why |
 |---|---|
 | `public_url` in `server.toml`: the address of the web interface, without a path | GitHub sends the browser and its webhooks there |
-| `<data_dir>/master.key` (`sentinel admin key create`) | The App's private key and secrets are [sealed](sealed-storage.md) with it |
+| `<data_dir>/master.key` (made at the first start) | The App's private key and secrets are [sealed](operate.md#the-key) with it |
 | None of `github-app.json`, `github-webhook.json` and `github-sign-in.json` in the data directory | Files take precedence over an App created here |
-| Platform administrator, signed in, with a recent [step-up](step-up.md) | It is the deployment's identity on GitHub |
+| Platform administrator, signed in, with a recent [step-up](accounts.md#confirm-it-is-you) | It is the deployment's identity on GitHub |
 
 Only github.com is supported this way. For GitHub Enterprise Server, make the App by hand and [configure it with files](deployment.md#github-ingress).
 
@@ -57,7 +57,7 @@ The App can be created anyway. Checks, source access and sign-in work, because t
 | `contents` | read | Reading pipelines and source code |
 | `pull_requests` | read | Pull request events |
 | `metadata` | read | Required by GitHub |
-| `members` (organization) | read | Members of [GitHub-backed organizations](github-sign-in.md#github-backed-organizations), and the proof when an installation is bound |
+| `members` (organization) | read | Members of [GitHub-backed organizations](accounts.md#take-the-members-from-github), and the proof when an installation is bound |
 | `actions` | read | Runner mode: which jobs wait |
 | `organization_self_hosted_runners` (organization) | write | Runner mode: registering a runner in an organization |
 | `administration` | write | Runner mode: registering a runner for a personal account, which has no organization |
@@ -85,13 +85,13 @@ When a permission is withdrawn on GitHub, the next queued job is refused with `r
 
 ## The runner label pull request
 
-Moving a repository's GitHub Actions jobs to Sentinel's runners changes their `runs-on` labels, in one pull request on the branch `sentinel/runner-labels` ([workflow analysis](workflow-analysis.md#the-pull-request)). Without the write permissions above you still see the change and can commit it by hand.
+Moving a repository's GitHub Actions jobs to Sentinel's runners changes their `runs-on` labels, in one pull request on the branch `sentinel/runner-labels` ([workflow analysis](runner-mode.md#move-the-jobs)). Without the write permissions above you still see the change and can commit it by hand.
 
 A token made for a pull request is good for that one repository. All other tokens stay as narrow as their use: reading source code uses `contents: read`.
 
 ## What is stored where
 
-The App's private key, client secret and webhook secret are in the database, sealed with `master.key`. They are part of a [backup](backup.md) only together with that key. No answer, log line, audit entry or diagnostic bundle contains them.
+The App's private key, client secret and webhook secret are in the database, sealed with `master.key`. They are part of a [backup](operate.md#back-up) only together with that key. No answer, log line, audit entry or diagnostic bundle contains them.
 
 An App made here cannot be replaced or deleted through the interface. To rotate its private key or webhook secret, change it on GitHub and configure the App with files. To go from files to an App made here, stop the controller, remove the three files and start it again.
 

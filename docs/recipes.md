@@ -21,7 +21,7 @@ cache:
 | `dependencies` | Installed dependencies: `node_modules`, `vendor`, `.venv` | Not used; installed again |
 | `compiler` | Compiled output the tool checks per input: `target`, Go's build cache | Used; the tool rebuilds what changed |
 
-A `downloads` or `compiler` key is a fixed start and a hash at the end. Give builds that must not share output different starts, such as `cc-race-` and `cc-coverage-`. A new image digest starts with empty caches, so two toolchains never mix. File times are restored, so tools that compare times work ([cache](cache.md#file-times)).
+A `downloads` or `compiler` key is a fixed start and a hash at the end. Give builds that must not share output different starts, such as `cc-race-` and `cc-coverage-`. A new image digest starts with empty caches, so two toolchains never mix. File times are restored, so tools that compare times work ([cache](cache.md#what-happens-in-a-job)).
 
 ## Toolchains
 

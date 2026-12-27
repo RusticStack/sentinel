@@ -39,12 +39,7 @@ pub fn bind(
     if sentinel_protocol::source::remote(&update.binding.remote).is_none() {
         return Err(Error::InvalidInput("source remote"));
     }
-    if !destination_approved(
-        tx,
-        destinations,
-        &update.binding.remote,
-        update.forge.is_some(),
-    )? {
+    if !destination_approved(destinations, &update.binding.remote, update.forge.is_some()) {
         return Err(Error::InvalidInput(DESTINATION));
     }
     if !update.binding.validate() {
@@ -225,77 +220,11 @@ fn administered(conn: &Connection, authority: Authority, repo: RepoId) -> Result
 /// What a refusal of [`bind`] says when the deployment does not approve the server.
 pub const DESTINATION: &str = "remote outside the deployment's source destinations";
 
-const MAX_DESTINATIONS: i64 = 128;
-
-/// Whether tenants may have the remote fetched: its server is named by the deployment's file or was allowed by a
-/// platform administrator, or it is a repository of the deployment's own GitHub App.
-pub fn destination_approved(
-    conn: &Connection,
-    configured: &[String],
-    remote: &str,
-    forge: bool,
-) -> Result<bool> {
-    let Some(destination) = sentinel_protocol::source::remote(remote) else {
-        return Ok(false);
-    };
-    if forge || configured.iter().any(|known| known == destination) {
-        return Ok(true);
-    }
-    Ok(conn
-        .prepare_cached("SELECT EXISTS(SELECT 1 FROM source_destinations WHERE destination = ?1)")?
-        .query_row([destination], |r| r.get(0))?)
-}
-
-/// The servers a platform administrator allowed, in name order.
-pub fn destinations(conn: &Connection) -> Result<Vec<String>> {
-    let mut stmt =
-        conn.prepare_cached("SELECT destination FROM source_destinations ORDER BY destination")?;
-    let rows = stmt.query_map([], |r| r.get(0))?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
-}
-
-pub fn allow_destination(
-    tx: &Transaction<'_>,
-    authority: Authority,
-    destination: &str,
-    now: UnixMillis,
-) -> Result<()> {
-    authority.require_privileged(tx)?;
-    if destination.len() > 300
-        || sentinel_protocol::source::remote(&format!("{destination}/repository"))
-            != Some(destination)
-    {
-        return Err(Error::InvalidInput("source destination"));
-    }
-    let held: i64 = tx.query_row("SELECT COUNT(*) FROM source_destinations", [], |r| r.get(0))?;
-    if held >= MAX_DESTINATIONS {
-        return Err(Error::Conflict);
-    }
-    tx.execute(
-        "INSERT OR IGNORE INTO source_destinations(destination, added_by, added_ms) VALUES (?1, ?2, ?3)",
-        params![
-            destination,
-            authority.actor().map(|user| *user.as_bytes()),
-            now.0
-        ],
-    )?;
-    Ok(())
-}
-
-/// Repositories already added from it stop building at their next fetch.
-pub fn forbid_destination(
-    tx: &Transaction<'_>,
-    authority: Authority,
-    destination: &str,
-) -> Result<()> {
-    authority.require_privileged(tx)?;
-    match tx.execute(
-        "DELETE FROM source_destinations WHERE destination = ?1",
-        [destination],
-    )? {
-        1 => Ok(()),
-        _ => Err(Error::NotFound),
-    }
+/// Whether tenants may have the remote fetched: the deployment's settings approve its server, or it is a repository of the
+/// deployment's own GitHub App.
+pub fn destination_approved(approved: &[String], remote: &str, forge: bool) -> bool {
+    sentinel_protocol::source::remote(remote)
+        .is_some_and(|server| forge || approved.iter().any(|known| known == server))
 }
 
 pub fn revoke(
@@ -448,6 +377,17 @@ pub fn permit_any_manual_source_for_tests() {
     LOCAL_MANUAL_SOURCES.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Whether the remote is on an https host the administrators approved, public or not.
+fn approved(conn: &Connection, remote: &str) -> Result<bool> {
+    let Some(host) =
+        sentinel_protocol::source::remote(remote).filter(|h| h.starts_with("https://"))
+    else {
+        return Ok(false);
+    };
+    let settings = crate::settings::load(conn)?;
+    Ok(settings.source_destinations.iter().any(|d| d == host))
+}
+
 pub fn validate_manual(
     conn: &Connection,
     repo: RepoId,
@@ -455,7 +395,11 @@ pub fn validate_manual(
 ) -> Result<()> {
     match load_metadata(conn, repo) {
         Ok(_) => validate_source(conn, repo, source),
-        Err(Error::NotFound) if manual_remote_allowed(&source.repo) => Ok(()),
+        Err(Error::NotFound)
+            if manual_remote_allowed(&source.repo) || approved(conn, &source.repo)? =>
+        {
+            Ok(())
+        }
         Err(Error::NotFound) => Err(Error::InvalidInput("manual source remote")),
         Err(e) => Err(e),
     }

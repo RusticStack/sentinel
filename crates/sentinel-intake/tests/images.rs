@@ -144,7 +144,10 @@ fn several_images_are_answered_in_order() {
 #[test]
 #[ignore = "asks public registries over the internet"]
 fn the_public_registries_answer() {
-    let images = Images::default();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("metadata.sqlite");
+    let store = sentinel_store::Store::open(path, sentinel_store::Durability::Normal).unwrap();
+    let images = Images::of_store(std::sync::Arc::new(store));
     for image in [
         "rust:1",
         "oven/bun:1",

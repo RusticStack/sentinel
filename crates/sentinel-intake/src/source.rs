@@ -94,15 +94,10 @@ pub fn lookup_conn(
 }
 
 /// Bind time checks the policy too, but it can be narrowed later, so every fetch rechecks it.
-pub fn destination_allowed(
-    store: &Store,
-    destinations: &[String],
-    binding: &Binding,
-) -> Result<bool, StoreError> {
+pub fn destination_allowed(store: &Store, binding: &Binding) -> bool {
+    let approved = &store.settings().source_destinations;
     let remote = &binding.metadata.binding.remote;
-    store.read(|conn| {
-        sources::destination_approved(conn, destinations, remote, binding.forge.is_some())
-    })
+    sources::destination_approved(approved, remote, binding.forge.is_some())
 }
 
 /// NotFound/Forbidden here means the binding changed after the lookup, so it is transient.

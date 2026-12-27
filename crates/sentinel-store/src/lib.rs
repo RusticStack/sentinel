@@ -46,6 +46,7 @@ pub mod runs;
 pub mod schedule;
 pub mod schema;
 pub mod secrets;
+pub mod settings;
 pub mod setup;
 pub mod sign_in;
 pub mod skipped;
@@ -67,7 +68,7 @@ use std::{
     fmt,
     path::{Path, PathBuf},
     sync::{
-        Arc, Condvar, Mutex, Weak,
+        Arc, Condvar, Mutex, RwLock, Weak,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         mpsc::{self, RecvTimeoutError, SyncSender, TrySendError},
     },
@@ -439,20 +440,18 @@ impl Writer {
         let signal = Arc::clone(&drained);
         let changes = Arc::new(Changes::default());
         let notifier = Arc::clone(&changes);
-        let thread = thread::Builder::new()
-            .name("sentinel-store-writer".into())
-            .spawn(move || {
-                for message in receiver {
-                    match message {
-                        Message::Run(job) => job(&mut conn, &notifier),
-                        Message::Stop => break,
-                    }
+        let thread = sentinel_core::vital::spawn("sentinel-store-writer", move || {
+            for message in receiver {
+                match message {
+                    Message::Run(job) => job(&mut conn, &notifier),
+                    Message::Stop => break,
                 }
-                let (flag, wake) = &*signal;
-                *flag.lock().unwrap_or_else(|p| p.into_inner()) = true;
-                wake.notify_all();
-            })
-            .expect("spawn writer thread");
+            }
+            let (flag, wake) = &*signal;
+            *flag.lock().unwrap_or_else(|p| p.into_inner()) = true;
+            wake.notify_all();
+        })
+        .expect("spawn writer thread");
         Writer {
             sender,
             thread: Mutex::new(Some(thread)),
@@ -573,6 +572,8 @@ pub struct Store {
     /// shutdown can give it up through a shared handle: a drained store releases ownership, and a
     /// stalled one keeps it.
     owner: Mutex<Option<std::fs::File>>,
+    settings: RwLock<Arc<settings::Settings>>,
+    changing: Mutex<()>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -661,6 +662,7 @@ impl Store {
         };
         configure(&conn, durability)?;
         apply(&mut conn, migrations)?;
+        let settings = settings::load(&conn)?;
         Ok(Store {
             path,
             durability,
@@ -672,7 +674,22 @@ impl Store {
             }),
             freed: Condvar::new(),
             owner: Mutex::new(Some(owner)),
+            settings: RwLock::new(Arc::new(settings)),
+            changing: Mutex::new(()),
         })
+    }
+
+    /// What the administrators decided, as it is in force now ([`settings::change`] changes it).
+    pub fn settings(&self) -> Arc<settings::Settings> {
+        Arc::clone(&self.settings.read().unwrap_or_else(|p| p.into_inner()))
+    }
+
+    /// The size of the file system the database is on; 0 when it cannot be measured.
+    fn disk_bytes(&self) -> u64 {
+        self.path
+            .parent()
+            .and_then(|dir| space::total_bytes(dir).ok())
+            .unwrap_or(0)
     }
 
     pub fn writer(&self) -> &Writer {

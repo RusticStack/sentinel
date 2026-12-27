@@ -6,14 +6,14 @@ For whoever builds a release, and for whoever wants to check one. There has been
 
 | Archive | Contents |
 |---|---|
-| `sentinel-VERSION-ARCH-linux-server.tar.gz` | the controller, its service files and examples, and in `workers/` the worker packages it hands to machines that join |
+| `sentinel-VERSION-ARCH-linux-server.tar.gz` | the controller, which [installs itself](deployment.md#install-the-controller); in `web/` the web interface with the Node that runs it; its service files and examples; and in `workers/` the worker packages it hands to machines that join |
 | `sentinel-VERSION-ARCH-linux-worker.tar.gz` | the worker and its service file; on x86_64 also `microvm/` |
 | `sentinel-VERSION-ARCH-linux-cli.tar.gz` | the command line alone |
 | `sentinel-agent-VERSION-ARCH-linux-musl.tar.gz` | the static first process of a microVM guest |
 | `sentinel-VERSION-x86_64-windows-cli.zip` | the command line for Windows |
 | `SHA256SUMS`, `release-manifest.json` | the digests, for people and for programs |
 
-`ARCH` is `x86_64` or `aarch64`. The packages are different binaries: a worker's machine carries no controller code. Every archive has `LICENSE`, `THIRD-PARTY-LICENSES.md` and a `BUILD-INFO` with the version, commit and compiler. The web interface is built from the source with [`Containerfile.web`](../examples/Containerfile.web).
+`ARCH` is `x86_64` or `aarch64`. The packages are different binaries: a worker's machine carries no controller code. Every archive has `LICENSE`, `THIRD-PARTY-LICENSES.md` and a `BUILD-INFO` with the version, commit and compiler.
 
 ## Build
 
@@ -24,7 +24,7 @@ rustup target add "$(uname -m)-unknown-linux-musl"
 scripts/release/package.sh build --out dist
 ```
 
-On x86_64 this needs the [microVM assets](#microvm-assets) first. For a test build, `--allow-dirty`, `--skip-agent` and `--skip-microvm` leave requirements out. On Windows:
+On x86_64 this needs the [microVM assets](#microvm-assets) first, and on both the pinned Node, which the same `fetch-assets` downloads. The web interface is built with pnpm and Go. For a test build, `--allow-dirty`, `--skip-agent`, `--skip-microvm` and `--skip-web` leave requirements out; `sentinel server install` refuses a package without the web interface. On Windows:
 
 ```powershell
 scripts\release\package.ps1 -Out dist
@@ -97,7 +97,7 @@ The arm64 package has none: the guest kernel is configured for x86_64 only. `sen
 To build them:
 
 ```sh
-scripts/release/package.sh fetch-assets --assets assets   # downloads Firecracker and checks it
+scripts/release/package.sh fetch-assets --assets assets   # downloads Node and Firecracker and checks them
 bench/microvm/build-kernel.sh assets                      # builds the kernel in a container
 scripts/release/package.sh build --out dist --assets assets
 ```
@@ -120,4 +120,4 @@ These need `cargo-deny` and `cargo-about` in the versions that [CI](../.github/w
 
 ### Bundled binaries
 
-Firecracker (Apache-2.0) and the Linux kernel (GPL-2.0-only) are the only programs in a release that are not built from this repository. A new one needs its pin in `pins.env`, an entry in the manifest's `helpers` and a line here.
+Firecracker (Apache-2.0), Node (MIT and the licences of its parts, in `web/NODE-LICENSE`) and the Linux kernel (GPL-2.0-only) are the only programs in a release that are not built from this repository. A new one needs its pin in `pins.env`, an entry in the manifest's `helpers` and a line here.

@@ -117,10 +117,6 @@ pub(crate) fn route(
         ("GET", ["api", "v1", "tenants", slug, "repos", name, "deliveries"]) => {
             deliveries(state, request, slug, name, query)
         }
-        ("GET", ["api", "v1", "admin", "source-destinations"]) => destinations(state, request),
-        ("POST" | "DELETE", ["api", "v1", "admin", "source-destinations"]) => {
-            set_destination(state, request, method == "POST")
-        }
         _ => return None,
     })
 }
@@ -563,7 +559,7 @@ fn create(state: &State, request: &mut Request, slug: &str) -> Route {
         .as_ref()
         .map(|source| source.remote.clone())
         .unwrap_or_default();
-    let approved = state.destinations();
+    let settings = state.store.settings();
     let repo = RepoId::new();
     let (slug, asked) = (slug.to_owned(), name.clone());
     state
@@ -600,7 +596,7 @@ fn create(state: &State, request: &mut Request, slug: &str) -> Route {
                         credential: &credential,
                         forge: None,
                     },
-                    &approved,
+                    &settings.source_destinations,
                     &key,
                     now,
                 )?;
@@ -713,7 +709,7 @@ fn change(state: &State, request: &mut Request, slug: &str, name: &str) -> Route
     let who = administrator(state, request, true)?;
     let body: ChangeBody = parse(&body_limit(request, MAX_SOURCE_BYTES)?)?;
     let key = state.secret_key.clone();
-    let approved = state.destinations();
+    let settings = state.store.settings();
     let remote = body.remote.clone().unwrap_or_default();
     let (slug, name) = (slug.to_owned(), name.to_owned());
     let changed = state
@@ -736,7 +732,7 @@ fn change(state: &State, request: &mut Request, slug: &str, name: &str) -> Route
                     trust: body.trust,
                     credential,
                 },
-                &approved,
+                &settings.source_destinations,
                 key.as_deref(),
                 now,
             )?;
@@ -844,60 +840,4 @@ fn deliveries(state: &State, request: &Request, slug: &str, name: &str, query: &
         })
         .collect();
     ok(json!({ "deliveries": rows }))
-}
-
-/// `GET /admin/source-destinations`: the Git servers tenants may add repositories from.
-fn destinations(state: &State, request: &Request) -> Route {
-    let who = identify(state, request, false)?;
-    auth::require_scope(&who, Scopes::PLATFORM_ADMIN)?;
-    let allowed = state
-        .store
-        .read(|c| {
-            who.authority().require_platform(c)?;
-            sources::destinations(c)
-        })
-        .map_err(store_error)?;
-    let configured = state.destinations();
-    let rows: Vec<Value> = configured
-        .iter()
-        .map(|destination| json!({ "destination": destination, "removable": false }))
-        .chain(
-            allowed
-                .iter()
-                .filter(|destination| !configured.contains(destination))
-                .map(|destination| json!({ "destination": destination, "removable": true })),
-        )
-        .collect();
-    ok(json!({ "destinations": rows }))
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct DestinationBody {
-    destination: String,
-}
-
-fn set_destination(state: &State, request: &mut Request, allow: bool) -> Route {
-    let who = identify(state, request, true)?;
-    auth::require_scope(&who, Scopes::PLATFORM_ADMIN)?;
-    let body: DestinationBody = parse(&body_limit(request, MAX_BODY_BYTES)?)?;
-    let destination = body.destination.clone();
-    state
-        .store
-        .writer()
-        .write(move |tx| {
-            if allow {
-                sources::allow_destination(tx, who.authority(), &destination, UnixMillis::now())
-            } else {
-                sources::forbid_destination(tx, who.authority(), &destination)
-            }
-        })
-        .map_err(|error| match error {
-            StoreError::InvalidInput(_) => err(
-                ErrorCode::InvalidRequest,
-                "destination must be https://host[:port] or ssh://user@host[:port], in lower case",
-            ),
-            other => store_error(other),
-        })?;
-    ok(json!({ "destination": body.destination, "allowed": allow }))
 }

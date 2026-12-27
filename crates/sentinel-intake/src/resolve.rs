@@ -4,7 +4,7 @@
 use std::{fs, path::PathBuf, sync::Arc, time::Duration};
 
 use sentinel_auth::sealed::Key;
-use sentinel_core::{Labelled, RunId, RunnerClass, UnixMillis};
+use sentinel_core::{Labelled, RunId, UnixMillis};
 use sentinel_github::app::Current;
 use sentinel_pipeline::{CompiledPipeline, Event, EventKind, PinnedSource, RunSpec};
 use sentinel_store::{
@@ -205,10 +205,6 @@ pub struct Resolver {
     store: Arc<Store>,
     key: Option<Arc<Key>>,
     app: Current,
-    destinations: Arc<[String]>,
-    /// The resource classes this deployment serves, from its own configuration. A label
-    /// naming any other class is refused visibly, never silently run elsewhere.
-    runner_classes: Arc<[RunnerClass]>,
     fetch: Arc<dyn Fetch>,
     lister: Arc<dyn Lister>,
     images: Arc<Images>,
@@ -226,8 +222,6 @@ impl Resolver {
         store: Arc<Store>,
         key: Option<Arc<Key>>,
         app: impl Into<Current>,
-        destinations: Arc<[String]>,
-        runner_classes: Arc<[RunnerClass]>,
         fetch: Arc<dyn Fetch>,
         lister: Arc<dyn Lister>,
         work_root: PathBuf,
@@ -240,14 +234,12 @@ impl Resolver {
             }
         }
         Ok(Resolver {
-            store,
             key,
             app: app.into(),
-            destinations,
-            runner_classes,
             fetch,
             lister,
-            images: Arc::default(),
+            images: Arc::new(Images::of_store(Arc::clone(&store))),
+            store,
             work_root,
             config,
         })
@@ -260,7 +252,7 @@ impl Resolver {
     ) -> Result<Option<source::Binding>, StoreError> {
         Ok(match source::classify(&self.store, repo)? {
             source::Lookup::Bound(binding)
-                if source::destination_allowed(&self.store, &self.destinations, &binding)? =>
+                if source::destination_allowed(&self.store, &binding) =>
             {
                 Some(*binding)
             }
@@ -340,11 +332,6 @@ impl Resolver {
         &self.images
     }
 
-    /// The Git servers the deployment's own policy approves.
-    pub fn destinations(&self) -> &Arc<[String]> {
-        &self.destinations
-    }
-
     /// Shares what is known of images with whoever else creates runs.
     #[must_use]
     pub fn with_images(mut self, images: Arc<Images>) -> Resolver {
@@ -379,7 +366,7 @@ impl Resolver {
                 );
             }
         };
-        if !source::destination_allowed(&self.store, &self.destinations, &binding)? {
+        if !source::destination_allowed(&self.store, &binding) {
             return self.settle(
                 delivery,
                 Outcome::Failed {
@@ -853,7 +840,7 @@ impl Resolver {
             source::Lookup::Unbound => return self.settle_scheduled(claim, "binding_revoked", now),
             source::Lookup::Unusable(reason) => return self.settle_scheduled(claim, reason, now),
         };
-        if !source::destination_allowed(&self.store, &self.destinations, &binding)? {
+        if !source::destination_allowed(&self.store, &binding) {
             return self.settle_scheduled(claim, "destination_refused", now);
         }
         let access = match source::issue(
@@ -1069,7 +1056,8 @@ impl Resolver {
             if !access.permissions.missing(access.personal).is_empty() {
                 return self.refuse(delivery, "runner_permissions", now);
             }
-            if !self.runner_classes.contains(&class) {
+            // A label naming a class the deployment does not serve is refused visibly, never run elsewhere.
+            if !self.store.settings().runners.parsed().contains(&class) {
                 return self.refuse(delivery, "runner_class_unavailable", now);
             }
         }

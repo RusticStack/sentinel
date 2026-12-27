@@ -115,6 +115,13 @@ fn fixture() -> Fixture {
     let bind_key = Key::load(&key_path).unwrap();
     let store =
         Arc::new(Store::open(dir.path().join("metadata.sqlite"), Durability::Normal).unwrap());
+    sentinel_store::settings::change(
+        &store,
+        sentinel_store::registration::Authority::HostLocal,
+        serde_json::json!({ "source_destinations": ["https://git.example:8443"] }),
+        UnixMillis::now(),
+    )
+    .unwrap();
     let alice = Principal::new(UserId::new(), Permissions::ALL, None, None);
     let (tenant, repo) = (TenantId::new(), RepoId::new());
     let binding = Binding {
@@ -204,10 +211,6 @@ fn config(f: &Fixture) -> Option<store_poll::Config> {
     f.store.read(|c| store_poll::of_repo(c, f.repo)).unwrap()
 }
 
-fn destinations() -> Arc<[String]> {
-    vec!["https://git.example:8443".to_owned()].into()
-}
-
 fn lane_config() -> poll::Config {
     poll::Config {
         idle: Duration::from_millis(10),
@@ -226,7 +229,6 @@ fn an_observed_push_becomes_a_delivery_and_dispatches_a_run() {
         Arc::clone(&f.store),
         Some(Arc::clone(&f.key)),
         None,
-        destinations(),
         Arc::clone(&lister) as Arc<dyn Lister>,
         work,
         lane_config(),
@@ -251,8 +253,6 @@ fn an_observed_push_becomes_a_delivery_and_dispatches_a_run() {
         Arc::clone(&f.store),
         Some(Arc::clone(&f.key)),
         None,
-        destinations(),
-        Arc::from(Vec::new()),
         Arc::new(FakeFetch),
         Arc::new(FakeLister {
             answer: std::sync::Mutex::new(Ok(Vec::new())),
@@ -290,7 +290,6 @@ fn remote_failures_back_the_schedule_off_and_revocation_retires_it() {
         Arc::clone(&f.store),
         Some(Arc::clone(&f.key)),
         None,
-        destinations(),
         Arc::clone(&lister) as Arc<dyn Lister>,
         f.dir.path().join("poll-work"),
         lane_config(),
@@ -333,7 +332,6 @@ fn a_binding_that_vanished_mid_schedule_drops_the_configuration() {
         Arc::clone(&f.store),
         Some(Arc::clone(&f.key)),
         None,
-        destinations(),
         Arc::clone(&lister) as Arc<dyn Lister>,
         f.dir.path().join("poll-work"),
         lane_config(),

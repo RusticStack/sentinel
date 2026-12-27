@@ -891,13 +891,6 @@ CREATE TABLE github_member_checks(
 CREATE INDEX github_member_checks_due ON github_member_checks(next_ms);
 CREATE INDEX github_member_checks_user ON github_member_checks(user_id);
 
--- Git servers a platform administrator allowed, beside those the deployment's file names.
-CREATE TABLE source_destinations(
-    destination TEXT PRIMARY KEY NOT NULL CHECK(length(destination) BETWEEN 9 AND 300),
-    added_by BLOB REFERENCES users(id),
-    added_ms INTEGER NOT NULL
-) WITHOUT ROWID;
-
 CREATE TABLE source_bindings(
     repo_id BLOB PRIMARY KEY NOT NULL,
     tenant_id BLOB NOT NULL,
@@ -2301,6 +2294,15 @@ CREATE TABLE repo_usage(
     log_bytes INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY(tenant_id, repo_id)
 ) WITHOUT ROWID;
+
+-- What an administrator decided about the deployment: one JSON document that holds only what differs from the defaults
+-- (`settings::Settings`). `storage_defaults`, `artifact_classes` and `auto_join_domains` are derived from it, for the statements and
+-- triggers that need them in SQL.
+CREATE TABLE settings(
+    id INTEGER PRIMARY KEY CHECK(id = 1),
+    body TEXT NOT NULL CHECK(json_valid(body)),
+    updated_ms INTEGER NOT NULL
+);
 
 CREATE TABLE storage_defaults(
     id INTEGER PRIMARY KEY CHECK(id = 1),

@@ -1,0 +1,338 @@
+use std::collections::BTreeMap;
+
+use super::*;
+use crate::host::testing::Fake;
+
+fn write(root: &Path, path: &str, text: &str) {
+    let path = root.join(path);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, text).unwrap();
+}
+
+/// A machine every check passes on, and an unpacked package beside it.
+fn machine() -> (tempfile::TempDir, Layout, PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("machine");
+    fs::create_dir_all(root.join("run/systemd/system")).unwrap();
+    fs::create_dir_all(root.join("etc/systemd/system")).unwrap();
+    fs::create_dir_all(root.join("opt")).unwrap();
+    fs::create_dir_all(root.join("var/lib")).unwrap();
+    fs::create_dir_all(root.join("usr/local/bin")).unwrap();
+    for (path, text) in [
+        ("etc/os-release", "ID=debian\nPRETTY_NAME=\"Debian 13\"\n"),
+        ("etc/caddy/Caddyfile", "old.example.com {\n}\n"),
+        ("usr/bin/git", ""),
+        ("usr/bin/ssh", ""),
+        ("usr/bin/caddy", ""),
+    ] {
+        write(&root, path, text);
+    }
+    let layout = Layout::under(&root, &PRODUCT);
+    let source = package(dir.path(), "one");
+    (dir, layout, source)
+}
+
+fn package(dir: &Path, mark: &str) -> PathBuf {
+    let source = dir.join(mark);
+    for (path, text) in [
+        ("bin/sentinel", mark),
+        ("web/server.mjs", "web"),
+        ("web/bin/node", "node"),
+        ("workers/SHA256SUMS", ""),
+    ] {
+        write(&source, path, text);
+    }
+    std::os::unix::fs::symlink("server.mjs", source.join("web/link")).unwrap();
+    source
+}
+
+const ACTIVE: &str = "ActiveState=active\nStatusText=serving\nNRestarts=0\n";
+
+fn up() -> Fake {
+    // SAFETY: neither call has preconditions or can fail.
+    let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+    Fake::default()
+        .answer("getent passwd", false, "")
+        .answer("id -u", true, &format!("{uid}\n"))
+        .answer("id -g", true, &format!("{gid}\n"))
+        .answer("systemctl show", true, ACTIVE)
+}
+
+fn args(caddy: bool) -> ServerInstallArgs {
+    ServerInstallArgs {
+        public_url: "https://ci.example.com".into(),
+        listen: "0.0.0.0:7443".parse().unwrap(),
+        caddy,
+        with_packages: false,
+    }
+}
+
+/// Every path under a directory with what it holds.
+fn state(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    let mut found = BTreeMap::new();
+    let mut todo = vec![root.to_owned()];
+    while let Some(dir) = todo.pop() {
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            let kind = fs::symlink_metadata(&path).unwrap();
+            if kind.is_dir() {
+                todo.push(path.clone());
+            }
+            found.insert(path.clone(), fs::read(&path).unwrap_or_default());
+        }
+    }
+    found
+}
+
+fn ok<T>(result: Result<T>) -> T {
+    result.map_err(|failure| failure.message).unwrap()
+}
+
+#[test]
+fn an_installation_that_fails_or_is_interrupted_at_any_step_leaves_nothing() {
+    for stop in [
+        (|host: &mut Fake, n| host.fail_at = Some(n)) as fn(&mut Fake, usize),
+        |host, n| host.interrupt_after = Some(n),
+    ] {
+        let mut step = 0;
+        loop {
+            let (_dir, layout, source) = machine();
+            let before = state(&layout.root);
+            let mut host = up();
+            stop(&mut host, step);
+            let done = install(&layout, &mut host, &source, &args(true));
+            if done.is_ok() && host.ran.len() <= step {
+                break;
+            }
+            step += 1;
+            // Some commands may fail: a check whose answer is no, or a wait that is over before the signal.
+            if done.is_ok() {
+                continue;
+            }
+            assert_eq!(state(&layout.root), before, "after {:?}", host.ran.last());
+        }
+        assert!(step > 12, "only {step} steps were tried");
+    }
+}
+
+#[test]
+fn an_installation_is_complete_and_uninstall_takes_all_of_it_away() {
+    let (_dir, layout, source) = machine();
+    let before = state(&layout.root);
+    let mut host = up();
+    ok(install(&layout, &mut host, &source, &args(true)));
+    let text = fs::read_to_string(config(&layout)).unwrap();
+    assert!(
+        text.contains("public_url = \"https://ci.example.com\"\n"),
+        "{text}"
+    );
+    for service in PRODUCT.services {
+        assert!(layout.unit(service).exists(), "{service}");
+    }
+    let web = layout.prefix.join("current/web/link");
+    assert_eq!(
+        fs::read_to_string(web).unwrap(),
+        "web",
+        "links inside a release stay links"
+    );
+    let caddy = fs::read_to_string(layout.root.join("etc/caddy/Caddyfile")).unwrap();
+    assert_eq!(caddy, "old.example.com {\n}\nimport sentinel.caddyfile\n");
+    let nginx = fs::read_to_string(layout.conf.join("proxy/nginx.conf")).unwrap();
+    assert!(nginx.contains("server_name ci.example.com;"), "{nginx}");
+
+    let again = install(&layout, &mut up(), &source, &args(true)).unwrap_err();
+    assert_eq!(again.code, 2);
+    assert!(
+        again.message.contains("sentinel server upgrade"),
+        "{}",
+        again.message
+    );
+
+    ok(uninstall(&layout, &mut up(), false));
+    assert_eq!(state(&layout.root), before);
+}
+
+#[test]
+fn data_that_is_there_is_taken_over_and_survives_a_failure_and_an_uninstall() {
+    let (_dir, layout, source) = machine();
+    write(&layout.data, "metadata.sqlite", "a database");
+    let kept = || fs::read_to_string(layout.data.join("metadata.sqlite")).unwrap();
+    let mut host = up();
+    host.answers
+        .insert(0, ("systemctl start", false, "no".into()));
+    assert!(install(&layout, &mut host, &source, &args(false)).is_err());
+    assert_eq!(kept(), "a database");
+    ok(install(&layout, &mut up(), &source, &args(false)));
+    ok(uninstall(&layout, &mut up(), true));
+    assert_eq!(kept(), "a database");
+    ok(install(&layout, &mut up(), &source, &args(false)));
+    ok(uninstall(&layout, &mut up(), false));
+    assert!(!layout.data.exists());
+}
+
+#[test]
+fn what_cannot_work_is_refused_untouched() {
+    type Change = fn(&Path, &mut Fake, &mut ServerInstallArgs);
+    let cases: [(Change, &str); 8] = [
+        (
+            |r, _, _| fs::remove_dir_all(r.join("run/systemd")).unwrap(),
+            "systemd",
+        ),
+        (
+            |r, _, _| fs::remove_file(r.join("usr/bin/git")).unwrap(),
+            "apt-get install --yes --no-remove git",
+        ),
+        (|_, h, _| h.taken.push(7080), "127.0.0.1:7080"),
+        (|_, h, _| h.taken.push(7443), "--listen"),
+        (
+            |r, _, _| write(r, "etc/sentinel/server.toml", ""),
+            "etc/sentinel exists",
+        ),
+        (
+            |_, h, _| {
+                h.answers
+                    .insert(0, ("getent passwd sentinel-web", true, "x".into()))
+            },
+            "sentinel-web",
+        ),
+        (
+            |_, _, a| a.public_url = "http://ci.example.com".into(),
+            "--public-url",
+        ),
+        (
+            |_, _, a| a.public_url = "https://ci.example.com/sentinel".into(),
+            "--public-url",
+        ),
+    ];
+    for (change, reason) in cases {
+        let (_dir, layout, source) = machine();
+        let (mut host, mut args) = (up(), args(false));
+        change(&layout.root, &mut host, &mut args);
+        let before = state(&layout.root);
+        let refused = install(&layout, &mut host, &source, &args).unwrap_err();
+        assert_eq!(refused.code, 2, "{reason}: {}", refused.message);
+        assert!(
+            refused.message.contains(reason),
+            "{reason}: {}",
+            refused.message
+        );
+        assert_eq!(state(&layout.root), before, "{reason}");
+    }
+}
+
+/// The database and the copy an upgrade made of it.
+fn migrate(layout: &Layout) {
+    write(&layout.data, "metadata.sqlite", "new schema");
+    write(&layout.data, "metadata.sqlite-wal", "of the new schema");
+    write(&layout.data, "metadata.sqlite.v001", "old schema");
+}
+
+const UNREADABLE: &str =
+    "{\"newer_database\":true,\"blocking\":[\"needs schema 9\"]}\nerror: 1 blocking finding(s)\n";
+
+#[test]
+fn a_check_that_fails_for_another_reason_never_brings_an_old_copy_back() {
+    let (dir, layout, source) = machine();
+    ok(install(&layout, &mut up(), &source, &args(false)));
+    let old = layout.linked("current").unwrap();
+    // The copy is of an upgrade long ago.
+    migrate(&layout);
+    let database = layout.data.join("metadata.sqlite");
+    let old_check: &str = format!(
+        "runuser -u sentinel -- {} admin upgrade check",
+        program(&layout, &old)
+    )
+    .leak();
+    for said in [
+        "the disk did not answer\n",
+        "{\"newer_database\":false,\"blocking\":[\"master.key is missing\"]}\n",
+    ] {
+        let two = package(dir.path(), "two");
+        let mut host = up().answer("journalctl", true, "its last words\n");
+        host.answers.insert(0, (old_check, false, said.into()));
+        host.answers
+            .insert(0, ("systemctl show", true, "ActiveState=failed\n".into()));
+        upgrade_to(&layout, &mut host, &two).unwrap_err();
+        assert_eq!(layout.linked("current"), Some(old.clone()));
+        assert_eq!(fs::read_to_string(&database).unwrap(), "new schema");
+        fs::remove_dir_all(two).unwrap();
+    }
+
+    ok(upgrade_to(&layout, &mut up(), &package(dir.path(), "two")));
+    let mut host = up();
+    host.answers
+        .insert(0, (old_check, false, "the disk did not answer\n".into()));
+    let discard = RollbackArgs {
+        discard_changes: true,
+    };
+    let refused = rollback(&layout, &mut host, &discard).unwrap_err();
+    assert_eq!(refused.code, 2, "{}", refused.message);
+    assert_eq!(fs::read_to_string(&database).unwrap(), "new schema");
+}
+
+#[test]
+fn an_upgrade_that_migrates_and_then_fails_is_taken_back_with_the_database() {
+    let (dir, layout, source) = machine();
+    ok(install(&layout, &mut up(), &source, &args(false)));
+    let old = layout.linked("current").unwrap();
+    let database = layout.data.join("metadata.sqlite");
+
+    // Refused by the new release before anything stops.
+    let two = package(dir.path(), "two");
+    let mut host = up();
+    host.answers
+        .insert(0, ("runuser", false, UNREADABLE.into()));
+    let refused = upgrade_to(&layout, &mut host, &two).unwrap_err();
+    assert_eq!(refused.code, 1, "{}", refused.message);
+    assert!(!host.did("systemctl stop"));
+    assert_eq!(layout.linked("current"), Some(old.clone()));
+
+    // It starts, migrates and dies; the old release cannot read what it left.
+    migrate(&layout);
+    let mut host = up().answer("journalctl", true, "its last words\n");
+    let old_check = format!(
+        "runuser -u sentinel -- {} admin upgrade check",
+        program(&layout, &old)
+    );
+    host.answers
+        .insert(0, (old_check.leak(), false, UNREADABLE.into()));
+    host.answers
+        .insert(0, ("systemctl show", true, "ActiveState=failed\n".into()));
+    let failed = upgrade_to(&layout, &mut host, &two).unwrap_err();
+    assert!(
+        failed.message.contains("its last words"),
+        "{}",
+        failed.message
+    );
+    assert_eq!(layout.linked("current"), Some(old.clone()));
+    assert_eq!(fs::read_to_string(&database).unwrap(), "old schema");
+    assert!(!layout.data.join("metadata.sqlite-wal").exists());
+    let aside = layout.data.join("metadata.sqlite.discarded");
+    assert_eq!(fs::read_to_string(aside).unwrap(), "new schema");
+
+    // It works, and going back later costs what happened since, which has to be said.
+    ok(upgrade_to(&layout, &mut up(), &two));
+    let new = layout.linked("current").unwrap();
+    assert_ne!(new, old);
+    migrate(&layout);
+    let unreadable = || {
+        let mut host = up();
+        host.answers
+            .insert(0, ("runuser", false, UNREADABLE.into()));
+        host
+    };
+    let keep = RollbackArgs {
+        discard_changes: false,
+    };
+    let refused = rollback(&layout, &mut unreadable(), &keep).unwrap_err();
+    assert_eq!(refused.code, 2);
+    assert!(
+        refused.message.contains("needs schema 9"),
+        "{}",
+        refused.message
+    );
+    assert_eq!(fs::read_to_string(&database).unwrap(), "new schema");
+    ok(rollback(&layout, &mut up(), &keep));
+    assert_eq!(layout.linked("current"), Some(old));
+    assert_eq!(layout.linked("previous"), Some(new));
+}
