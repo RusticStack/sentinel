@@ -118,12 +118,10 @@ fn a_failed_enrollment_leaves_no_identity_and_an_unreachable_link_spends_nothing
             let _ = (&socket).write_all(b"SSH-2.0-other\r\n");
         }
     });
-    let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let closed = free.local_addr().unwrap().to_string();
-    drop(free);
     for (address, reason) in [
         (taken.as_str(), "it is not this controller"),
-        (closed.as_str(), "Open TCP"),
+        // A port given back would be taken by a test beside this one. This one takes privileges to open.
+        ("127.0.0.1:1", "Open TCP"),
         ("10.255.255.1:1", "only on a private network"),
         ("no-such-host.invalid:7443", "cannot resolve"),
     ] {

@@ -131,7 +131,7 @@ jobs:
       - { id: flood, run: 'true' }
 ";
 
-const STUCK: &str = "schema: 1
+pub const STUCK: &str = "schema: 1
 on: [push]
 jobs:
   enormous:
@@ -151,7 +151,7 @@ fn spec(pipeline_text: &str, sha: &str, ref_name: &str) -> RunSpec {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn create_run(
+pub fn create_run(
     store: &Store,
     root: UserId,
     tenant: TenantId,
