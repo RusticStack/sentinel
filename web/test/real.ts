@@ -138,18 +138,21 @@ try {
   await step("a password change is refused for what it is, and a new address waits for its link", async () => {
     await page.goto("/account");
     const password = page.getByRole("region", { name: "Password" });
+    await password.getByRole("button", { name: "Change password" }).click();
     await password.getByLabel("Current password").fill("not the password");
     await password.getByLabel("New password").fill("twelve unrelated otters");
     await password.getByRole("button", { name: "Change password" }).click();
     await expect(password.getByText("That is not your current password.")).toBeVisible();
     const email = page.getByRole("region", { name: "Email address" });
+    await email.getByRole("button", { name: "Add an address" }).click();
     await email.getByRole("textbox").fill("root@example.com");
-    await email.getByRole("button", { name: /address$/ }).click();
+    await email.getByRole("button", { name: "Send the link" }).click();
     await expect(email.getByText("root@example.com").first()).toBeVisible();
     await expect(email.getByText("not confirmed")).toBeVisible();
   });
   await step("an authenticator app is set up, and a cold change asks for it", async () => {
     const section = page.getByRole("region", { name: "Authenticator app" });
+    await section.getByRole("button", { name: "Set up an app" }).click();
     await section.getByLabel("Your password").fill(config.password);
     await section.getByRole("button", { name: "Set up an app" }).click();
     const key = (await section.getByText(/^([A-Z2-7]{4} )+[A-Z2-7]{1,4}$/).textContent())!.replaceAll(" ", "");
