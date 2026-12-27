@@ -170,6 +170,7 @@ export function RunView({ initial, details: late, excerpt: lateExcerpt }: { init
               <Jobs run={run} finished={finished}>
                 {(length) => (
                   <Timeline
+                    key={filter}
                     run={run}
                     pipeline={pipeline}
                     steps={steps}

@@ -29,7 +29,7 @@ export default function ArtifactDialog({ run, artifact, onClose }: { run: string
     <Dialog open onOpenChange={(open) => open || onClose()}>
       <DialogContent className="h-[min(44rem,calc(100dvh-2rem))]! max-w-5xl! gap-0! overflow-hidden! p-0!">
         <div className="flex flex-wrap items-center gap-x-4 gap-y-2 border-b py-3 pr-14 pl-4">
-          <div className="min-w-0 flex-1 basis-48">
+          <div className="min-w-0 flex-1 max-sm:basis-full">
             <DialogTitle className="truncate font-mono text-sm! font-medium!">{artifact.name}</DialogTitle>
             <DialogDescription className="text-xs">
               {count(artifact.entries, "file")}, {bytes(artifact.bytes)}

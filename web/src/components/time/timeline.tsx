@@ -1,5 +1,4 @@
 "use client";
-import { Waterfall, WaterfallBar, WaterfallCell, WaterfallColumnHeader, WaterfallHeaderRow, WaterfallIndicator, WaterfallRow, WaterfallRowHeader, type WaterfallData } from "@ui-sdk/react/waterfall";
 import { type ReactNode, useMemo, useState } from "react";
 import type { AttemptId, AttemptSteps, Job, Pipeline, Run } from "@/api/types";
 import { LiveGlyph, StateGlyph } from "@/components/state";
@@ -18,6 +17,7 @@ import { type Bar, type Filter, isBad, neededBy, PAGE, type Row, rowsOf, type Sp
 import { AxisGrid, Ruler } from "./ruler";
 import { Silhouette } from "./run-shape";
 import { NowLine, RunningBar } from "./running-bar";
+import { TreeGrid, TreeGridRow, type TreeRow, useStop } from "./tree-grid";
 
 const JOB_PX = 36;
 const SPAN_PX = 26;
@@ -31,6 +31,7 @@ export interface TimelineProps {
   run: Run;
   pipeline: Pipeline | null;
   steps: ReadonlyMap<AttemptId, AttemptSteps>;
+  /** Each has rows and open rows of its own: it is the `key` too. */
   filter: Filter;
   /** The whole axis, in milliseconds. */
   length: number;
@@ -46,11 +47,11 @@ export interface TimelineProps {
 
 /** Every job of a run on one axis: what ran together, what waited, and what held the run up. */
 export function Timeline({ run, pipeline, steps, filter, length, live, open: first, onOpen, onRerun, onCancel, onLog }: TimelineProps) {
-  const [open, setOpen] = useState(first);
+  // Looking for the failed ones means wanting to see them.
+  const [open, setOpen] = useState(() => (filter === "all" ? first : rowsOf(run, pipeline, steps, { filter }).flatMap((row) => (row.kind === "group" ? [row.value] : []))));
   const [shown, setShown] = useState<Record<string, number>>({});
   const tree = useMemo(() => rowsOf(run, pipeline, steps, { filter, shown }), [run, pipeline, steps, filter, shown]);
-  // Looking for the failed ones means wanting to see them.
-  const opened = useMemo(() => new Set(filter === "all" ? open : [...open, ...tree.flatMap((row) => (row.kind === "group" ? [row.value] : []))]), [open, filter, tree]);
+  const opened = useMemo(() => new Set(open), [open]);
   const rows = visible(tree, opened);
   const needed = useMemo(() => neededBy(run, pipeline), [run, pipeline]);
   const axis = axisFor([length / 1.02]);
@@ -69,59 +70,48 @@ export function Timeline({ run, pipeline, steps, filter, length, live, open: fir
     return [...(before ? of(before.job.id, before.at) : []), ...[...needed].flatMap(([id, { job: need, at }]) => (need.id === job.id ? of(id, at) : []))];
   };
 
-  const byValue = new Map<string, Row>();
-  const items = (list: Row[]): WaterfallData =>
-    list.map((row) => {
-      byValue.set(row.value, row);
-      const [from, to] = reach(row);
-      return { value: row.value, label: labelOf(row), start: from, duration: Math.max(0, to - from), ...(row.children ? { children: items(row.children) } : null) };
-    });
-  const data = items(tree);
+  const byValue = new Map(rows.map((row) => [row.value, row]));
+  const lines: TreeRow[] = placed(tree, opened);
 
-  function choose(value: string | null, event: Event | undefined) {
-    const row = value === null ? undefined : byValue.get(value);
-    if (!row) return;
-    if (row.kind === "more") return setShown((all) => ({ ...all, [row.group]: (all[row.group] ?? PAGE) + PAGE }));
-    const key = event instanceof KeyboardEvent;
-    if (key && row.kind === "job" && row.job.attempt) return onLog(row.job);
-    if (row.children) toggle(open.includes(row.value) ? open.filter((each) => each !== row.value) : [...open, row.value]);
+  function toggle(value: string) {
+    const row = byValue.get(value);
+    if (row?.kind === "more") return setShown((all) => ({ ...all, [row.group]: (all[row.group] ?? PAGE) + PAGE }));
+    if (!row?.children) return;
+    const closes = open.includes(value);
+    if (!closes && row.kind === "job") onOpen(row.job);
+    setOpen(closes ? open.filter((each) => each !== value) : [...open, value]);
   }
-  function toggle(next: string[]) {
-    for (const value of next) {
-      const row = byValue.get(value);
-      if (row?.kind === "job" && !open.includes(value)) onOpen(row.job);
-    }
-    setOpen(next);
+  function enter(value: string) {
+    const row = byValue.get(value);
+    if ((row?.kind === "job" || row?.kind === "span") && row.job.attempt) onLog(row.job);
+    else toggle(value);
   }
 
   return (
-    <Waterfall
-      aria-label="Jobs on a time axis"
-      items={data}
-      range={[0, axis.axis]}
-      expanded={[...opened]}
-      onExpandedChange={toggle}
-      value={null}
-      onValueChange={(value, details) => choose(value, details.event as Event | undefined)}
-      getBarLabel={(item) => said(byValue.get(item.value))}
-      className={cn("[--time:4.5rem]", tree.some(({ kind }) => kind === "group") ? "[--name:14rem] lg:[--name:19rem]" : "[--name:11rem] lg:[--name:14.5rem]")}
+    <TreeGrid
+      label="Jobs on a time axis"
+      rows={lines}
+      onToggle={toggle}
+      onEnter={enter}
+      className={cn("[--time:4.5rem]", tree.some(({ kind }) => kind === "group") ? "[--name:14rem] lg:[--name:20.75rem]" : "[--name:11rem] lg:[--name:14.5rem]")}
     >
-      <WaterfallHeaderRow className={cn(COLUMNS, "@container sticky top-(--sticky-top) z-10 h-7 border-b bg-well text-2xs text-faint")}>
-        <WaterfallColumnHeader className="pl-(--gutter) max-md:sr-only">Job</WaterfallColumnHeader>
-        <WaterfallColumnHeader aria-label="Timeline" className="h-full max-md:col-span-2 max-md:mx-(--gutter)">
+      <div role="row" className={cn(COLUMNS, "@container sticky top-(--sticky-top) z-10 h-7 border-b bg-well text-2xs text-faint")}>
+        <div role="columnheader" className="pl-(--gutter) max-md:sr-only">Job</div>
+        <div role="columnheader" aria-label="Timeline" className="h-full max-md:col-span-2 max-md:mx-(--gutter)">
           <Ruler {...axis} />
-        </WaterfallColumnHeader>
-        <WaterfallColumnHeader className="pr-(--gutter) text-right max-md:sr-only">Time</WaterfallColumnHeader>
-      </WaterfallHeaderRow>
+        </div>
+        <div role="columnheader" className="pr-(--gutter) text-right max-md:sr-only">Time</div>
+      </div>
       <div role="presentation" className="relative">
         <div aria-hidden="true" className={cn(AXIS, "max-md:hidden")}>
           <AxisGrid {...axis} />
         </div>
-        {rows.map((row) => {
-          if (row.kind === "span") return <SpanRow key={row.value} row={row} span={row.span} run={run} axis={axis.axis} />;
-          if (row.kind === "more") return <MoreRow key={row.value} value={row.value} left={row.left} />;
-          if (row.kind === "group") return <GroupRow key={row.value} row={row} axis={axis.axis} since={live ? run.queued_ms : null} />;
-          return <JobRow key={row.value} row={row} run={run} axis={axis.axis} lines={linesOf(row.job)} onRerun={onRerun} onCancel={onCancel} />;
+        {rows.map((row, i) => {
+          const line = lines[i]!;
+          if (row.kind === "span") return <SpanRow key={row.value} line={line} row={row} span={row.span} run={run} axis={axis.axis} />;
+          if (row.kind === "more") return <MoreRow key={row.value} line={line} left={row.left} />;
+          if (row.kind === "group") return <GroupRow key={row.value} line={line} row={row} axis={axis.axis} since={live ? run.queued_ms : null} />;
+          return <JobRow key={row.value} line={line} row={row} run={run} axis={axis.axis} lines={linesOf(row.job)} onRerun={onRerun} onCancel={onCancel} />;
         })}
         <div aria-hidden="true" className={cn(AXIS, "pointer-events-none overflow-x-clip max-md:hidden")}>
           {run.usual_ms !== null && run.usual_ms <= axis.axis ? <span className="absolute inset-y-0 border-l border-dashed border-muted-foreground/60" style={{ left: place(run.usual_ms, axis.axis) }} /> : null}
@@ -135,7 +125,7 @@ export function Timeline({ run, pipeline, steps, filter, length, live, open: fir
           </div>
         </div>
       ) : null}
-    </Waterfall>
+    </TreeGrid>
   );
 }
 
@@ -149,18 +139,18 @@ function Under({ at, children }: { at: number; children: ReactNode }) {
   );
 }
 
-function reach(row: Row): [number, number] {
-  if (row.kind === "job") return [row.bar.start ?? row.bar.ready ?? 0, row.bar.end ?? row.bar.start ?? 0];
-  if (row.kind === "span") return [row.span.from ?? 0, row.span.to ?? row.span.from ?? 0];
-  if (row.kind === "group") return [Math.min(...row.lanes.map(({ start }) => start ?? Infinity), 1e15) % 1e15, Math.max(0, ...row.lanes.map(({ end }) => end ?? 0))];
-  return [0, 0];
+/** The rows on screen with their places in the tree, in the order of `visible`. */
+function placed(rows: Row[], open: ReadonlySet<string>): TreeRow[] {
+  return rows.flatMap((row, i) => {
+    const { value, level, children } = row;
+    const line: TreeRow = { value, level, ...(children ? { open: open.has(value) } : null), place: i + 1, of: rows.length };
+    return line.open ? [line, ...placed(children!, open)] : [line];
+  });
 }
 
-const labelOf = (row: Row) => (row.kind === "job" ? row.label : row.kind === "group" ? row.name : row.kind === "span" ? row.span.name : "Show more");
-
 /** The bar in words. */
-function said(row: Row | undefined): string {
-  if (!row || row.kind === "more") return "";
+function said(row: Row): string {
+  if (row.kind === "more") return "";
   if (row.kind === "group") return `${row.jobs.length} jobs, ${row.failed} failed`;
   if (row.kind === "span") {
     const { from, to, outcome } = row.span;
@@ -178,7 +168,9 @@ const TIME = "pr-(--gutter) text-right whitespace-nowrap max-md:leading-9";
 /** On a phone the bar has a line of its own under the name. */
 const BAR = "relative max-md:order-last max-md:col-span-2 max-md:mx-(--gutter)";
 
-function JobRow({ row: { value, job, bar, label, cell, note, children }, run, axis, lines, onRerun, onCancel }: { row: Row & { kind: "job" }; run: Run; axis: number; lines: { id: string; at: number; by: number }[]; onRerun?: (job: Job) => void; onCancel?: (job: Job) => void }) {
+function JobRow({ line, row, run, axis, lines, onRerun, onCancel }: { line: TreeRow; row: Row & { kind: "job" }; run: Run; axis: number; lines: { id: string; at: number; by: number }[]; onRerun?: (job: Job) => void; onCancel?: (job: Job) => void }) {
+  const { job, bar, label, cell, note, children } = row;
+  const stop = useStop(line.value);
   const bad = isFailure(job.state);
   const live = isLive(job.state) && bar.start !== null;
   const since = run.queued_ms + (bar.start ?? 0);
@@ -186,9 +178,9 @@ function JobRow({ row: { value, job, bar, label, cell, note, children }, run, ax
   const over = job.state === "passed" ? overUsual(took, job.usual_ms) : null;
   const act = job.terminal ? onRerun && job.attempt && !["passed", "skipped"].includes(job.state) && (() => onRerun(job)) : onCancel && !job.cancel_requested && (() => onCancel(job));
   return (
-    <WaterfallRow value={value} className={cn(ROW, COLUMNS, "min-h-9 cursor-default md:h-9")}>
-      <WaterfallRowHeader className={cn("flex h-9 min-w-0 items-center gap-2 pr-2 md:pr-3", cell ? "pl-[calc(var(--gutter)+0.75rem)]" : "pl-[calc(var(--gutter)-0.5rem)]")}>
-        {children ? <Indicator name={label} /> : <span className="w-5 shrink-0" />}
+    <TreeGridRow row={line} className={cn(ROW, COLUMNS, "min-h-9 cursor-default md:h-9")}>
+      <div role="rowheader" className={cn("flex h-9 min-w-0 items-center gap-2 pr-2 md:pr-3", cell ? "pl-[calc(var(--gutter)+0.75rem)]" : "pl-[calc(var(--gutter)-0.5rem)]")}>
+        {children ? <Indicator /> : <span className="w-5 shrink-0" />}
         {live ? <LiveGlyph state={job.state} since={since} usual={job.usual_ms} label /> : <StateGlyph state={job.state} label />}
         {/* What does not fit beside the name goes to a second line that nobody sees. */}
         <span className="flex h-5 min-w-0 flex-1 flex-wrap items-center gap-x-2 overflow-hidden">
@@ -214,27 +206,25 @@ function JobRow({ row: { value, job, bar, label, cell, note, children }, run, ax
             size="icon-sm"
             aria-label={job.terminal ? `Run ${job.name} again` : `Cancel ${job.name}`}
             data-tip={job.terminal ? "Run again" : "Cancel"}
-            onClick={(event) => {
-              event.stopPropagation();
-              act();
-            }}
-            onKeyDown={(event) => event.stopPropagation()}
+            onClick={act}
+            tabIndex={stop}
             className="absolute left-[calc(var(--name)-2.25rem)] opacity-0 group-focus-within/row:opacity-100 group-hover/row:opacity-100 max-md:static max-md:-my-0.5 max-md:-mr-2 max-md:opacity-100 pointer-coarse:opacity-100"
           >
             {job.terminal ? <RotateCcwIcon className="size-3.5" /> : <XIcon className="size-3.5" />}
           </Button>
         ) : null}
-      </WaterfallRowHeader>
-      <WaterfallBar className={cn(BAR, note ? "max-md:-mt-2 max-md:mb-1.5 max-md:h-5" : "max-md:mb-2.5 max-md:h-2", "md:h-full")}>
+      </div>
+      <div role="gridcell" className={cn(BAR, note ? "max-md:-mt-2 max-md:mb-1.5 max-md:h-5" : "max-md:mb-2.5 max-md:h-2", "md:h-full")}>
+        {note ? null : <span className="sr-only">{said(row)}</span>}
         {note ? <span className="absolute inset-0 flex items-center text-xs text-faint max-md:pl-11 md:pl-2"><span className="truncate">{note}</span></span> : <JobBar bar={bar} run={run} axis={axis} />}
         {lines.map(({ id, at, by }) => (
           <span key={id} aria-hidden="true" className="pointer-events-none absolute z-5 w-px bg-muted-foreground opacity-0 group-focus-within/row:opacity-100 group-hover/row:opacity-100 max-md:hidden" style={{ left: place(at, axis), height: Math.abs(by), ...(by < 0 ? { bottom: "50%" } : { top: "50%" }) }} />
         ))}
-      </WaterfallBar>
-      <WaterfallCell className={cn(TIME, bad ? cn("font-medium", TONE[bar.look]) : live ? "text-live" : over ? "text-warn" : took === null ? "text-faint" : "")} title={job.usual_ms !== null && took !== null ? `Usually ${clock(job.usual_ms)}` : undefined}>
+      </div>
+      <div role="gridcell" className={cn(TIME, bad ? cn("font-medium", TONE[bar.look]) : live ? "text-live" : over ? "text-warn" : took === null ? "text-faint" : "")} title={job.usual_ms !== null && took !== null ? `Usually ${clock(job.usual_ms)}` : undefined}>
         {live ? <Elapsed since={since} /> : took === null ? <Unknown state={job.state} /> : clock(took)}
-      </WaterfallCell>
-    </WaterfallRow>
+      </div>
+    </TreeGridRow>
   );
 }
 
@@ -244,8 +234,8 @@ function Cell({ label }: { label: string }) {
   if (at < 0) return <span className="truncate">{label}</span>;
   return (
     <>
-      <span className="min-w-0 truncate">{label.slice(0, at)}</span>
-      <span className="max-w-3/4 shrink-0 truncate whitespace-pre">, {label.slice(at + 2)}</span>
+      <span className="min-w-0 truncate">{label.slice(0, at + 1)}</span>
+      <span className="max-w-3/4 shrink-0 truncate pl-1">{label.slice(at + 2)}</span>
     </>
   );
 }
@@ -257,10 +247,11 @@ const Unknown = ({ state }: { state: string }) => (
   </>
 );
 
-const Indicator = ({ name }: { name: string }) => (
-  <WaterfallIndicator aria-label={`Parts of ${name}`} className="flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-md text-faint -mr-1 hover:bg-accent hover:text-foreground data-expanded:[&>svg]:rotate-90">
+/** The row itself opens; this shows that it can. */
+const Indicator = () => (
+  <span aria-hidden="true" className="-mr-1 flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-md text-faint hover:bg-accent hover:text-foreground group-data-open/row:[&>svg]:rotate-90">
     <ChevronRightIcon className="size-3.5" />
-  </WaterfallIndicator>
+  </span>
 );
 
 const span = (from: number, to: number, axis: number) => ({ left: place(from, axis), width: `max(2px, ${place(to, axis)} - ${place(from, axis)})` });
@@ -294,47 +285,48 @@ function JobBar({ bar: { look, ready, start, work, wrap, end }, run, axis }: { b
   );
 }
 
-function GroupRow({ row: { value, name, jobs, lanes, failed, state }, axis, since }: { row: Row & { kind: "group" }; axis: number; since: number | null }) {
+function GroupRow({ line, row: { name, jobs, lanes, failed, state }, axis, since }: { line: TreeRow; row: Row & { kind: "group" }; axis: number; since: number | null }) {
   const from = Math.min(...lanes.map(({ start }) => start ?? Infinity));
   const to = lanes.every(({ end, start }) => end !== null || start === null) ? Math.max(...lanes.map(({ end }) => end ?? 0)) : null;
   return (
-    <WaterfallRow value={value} className={cn(ROW, COLUMNS, "min-h-9 cursor-default md:h-9")}>
-      <WaterfallRowHeader className="flex h-9 min-w-0 items-center gap-2 pr-3 pl-[calc(var(--gutter)-0.5rem)]">
-        <Indicator name={name} />
+    <TreeGridRow row={line} className={cn(ROW, COLUMNS, "min-h-9 cursor-default md:h-9")}>
+      <div role="rowheader" className="flex h-9 min-w-0 items-center gap-2 pr-3 pl-[calc(var(--gutter)-0.5rem)]">
+        <Indicator />
         <StateGlyph state={state} label />
         <span className="min-w-0 truncate font-medium">{name}</span>
         <span className="shrink-0 text-xs text-faint">
           {count(jobs.length, "job")}
           {failed ? <span className="text-fail">, {failed} failed</span> : null}
         </span>
-      </WaterfallRowHeader>
-      <WaterfallBar className={cn(BAR, "max-md:mb-2.5 max-md:h-6 md:h-full")}>
+      </div>
+      <div role="gridcell" className={cn(BAR, "max-md:mb-2.5 max-md:h-6 md:h-full")}>
         <span className="absolute inset-x-0 inset-y-0 md:inset-y-1.5">
           <Silhouette lanes={lanes} axis={axis} since={since} />
         </span>
-      </WaterfallBar>
-      <WaterfallCell className={TIME}>{Number.isFinite(from) && to !== null ? clock(to - from) : ""}</WaterfallCell>
-    </WaterfallRow>
+      </div>
+      <div role="gridcell" className={TIME}>{Number.isFinite(from) && to !== null ? clock(to - from) : ""}</div>
+    </TreeGridRow>
   );
 }
 
-function MoreRow({ value, left }: { value: string; left: number }) {
+function MoreRow({ line, left }: { line: TreeRow; left: number }) {
   return (
-    <WaterfallRow value={value} className={cn(ROW, "flex h-9 cursor-pointer items-center")}>
-      <WaterfallRowHeader className="pl-[calc(var(--gutter)+2.5rem)] text-xs text-muted-foreground group-hover/row:text-foreground">
+    <TreeGridRow row={line} className={cn(ROW, "flex h-9 cursor-pointer items-center")}>
+      <div role="rowheader" className="pl-[calc(var(--gutter)+2.5rem)] text-xs text-muted-foreground group-hover/row:text-foreground">
         Show {Math.min(PAGE, left)} more <span className="text-faint">of {left}</span>
-      </WaterfallRowHeader>
-    </WaterfallRow>
+      </div>
+    </TreeGridRow>
   );
 }
 
-function SpanRow({ row: { value, job, level }, span: { kind, name, from, to, outcome, parts = [] }, run, axis }: { row: Row & { kind: "span" }; span: Span; run: Run; axis: number }) {
+function SpanRow({ line, row, span: { kind, name, from, to, outcome, parts = [] }, run, axis }: { line: TreeRow; row: Row & { kind: "span" }; span: Span; run: Run; axis: number }) {
+  const { job, level } = row;
   const bad = outcome !== null && isFailure(outcome);
   const never = outcome === "not_run" || outcome === "skipped";
   const inside = parts.map((part) => `${part.name} ${clock(part.ms)}`).join(", ");
   return (
-    <WaterfallRow value={value} className={cn("group/row relative cursor-default text-xs outline-offset-[-2px]! hover:bg-muted/70", COLUMNS, "h-6.5")}>
-      <WaterfallRowHeader className={cn("flex h-full min-w-0 items-center pr-3", level === 3 ? "pl-[calc(var(--gutter)+3.875rem)]" : "pl-[calc(var(--gutter)+2.625rem)]")}>
+    <TreeGridRow row={line} className={cn("group/row relative cursor-default text-xs outline-offset-[-2px]! hover:bg-muted/70", COLUMNS, "h-6.5")}>
+      <div role="rowheader" className={cn("flex h-full min-w-0 items-center pr-3", level === 3 ? "pl-[calc(var(--gutter)+3.875rem)]" : "pl-[calc(var(--gutter)+2.625rem)]")}>
         {bad && job.attempt ? (
           <Link href={logHref(run.id, job.attempt, job.failure?.log_seq ? { seq: job.failure.log_seq } : undefined)} tabIndex={-1} title={name} className="min-w-0 truncate font-medium text-fail underline-offset-3 hover:underline">
             {name}
@@ -344,8 +336,9 @@ function SpanRow({ row: { value, job, level }, span: { kind, name, from, to, out
             {name}
           </span>
         )}
-      </WaterfallRowHeader>
-      <WaterfallBar className="relative h-full max-md:hidden">
+      </div>
+      <div role="gridcell" className="relative h-full max-md:hidden">
+        {never ? null : <span className="sr-only">{said(row)}</span>}
         {never ? (
           <span className="absolute inset-0 flex items-center pl-2 text-faint">{stateLabel(outcome)}</span>
         ) : from === null || to === null ? null : kind === "wait" ? (
@@ -360,8 +353,8 @@ function SpanRow({ row: { value, job, level }, span: { kind, name, from, to, out
             ) : null}
           </>
         )}
-      </WaterfallBar>
-      <WaterfallCell className={cn(TIME, bad ? "text-fail" : "text-faint")}>{from !== null && to !== null ? clock(to - from) : <Unknown state={never ? "skipped" : ""} />}</WaterfallCell>
-    </WaterfallRow>
+      </div>
+      <div role="gridcell" className={cn(TIME, bad ? "text-fail" : "text-faint")}>{from !== null && to !== null ? clock(to - from) : <Unknown state={never ? "skipped" : ""} />}</div>
+    </TreeGridRow>
   );
 }
