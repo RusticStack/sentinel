@@ -428,11 +428,8 @@ pub fn images(conn: &Connection, tenant: TenantId, run: RunId) -> Result<Vec<Job
 
 pub fn get_run_spec(conn: &Connection, tenant: TenantId, run: RunId) -> Result<RunSpec> {
     let bytes: Vec<u8> = conn
-        .query_row(
-            "SELECT spec FROM run_specs WHERE run_id = ?1 AND tenant_id = ?2",
-            params![run.as_bytes(), tenant.as_bytes()],
-            |r| r.get(0),
-        )
+        .prepare_cached("SELECT spec FROM run_specs WHERE run_id = ?1 AND tenant_id = ?2")?
+        .query_row(params![run.as_bytes(), tenant.as_bytes()], |r| r.get(0))
         .optional()?
         .ok_or(Error::NotFound)?;
     RunSpec::decode(&bytes).map_err(|_| Error::Corrupt("run_specs.spec"))

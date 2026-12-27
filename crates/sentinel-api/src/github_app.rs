@@ -31,7 +31,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::{
-    Outbound, OutboundSlot, State,
+    Outbound, State,
     auth::{Identity, Via},
     http::Request,
     routes::{Route, body_limit, err, identify, ok, parse, store_error},
@@ -138,7 +138,7 @@ impl Runtime {
     }
 
     /// One outbound call to GitHub, so a route's own calls share the App's bound.
-    pub(crate) fn take_call(&self) -> Option<OutboundSlot<'_>> {
+    pub(crate) fn take_call(&self) -> Option<crate::routes::Slot> {
         self.calls.take()
     }
 
@@ -822,8 +822,7 @@ fn install(state: &State, request: &mut Request) -> Route {
                 },
                 now,
             )?;
-            Ok(tx.query_row(
-                "SELECT slug FROM tenants WHERE id = ?1",
+            Ok(tx.prepare_cached("SELECT slug FROM tenants WHERE id = ?1")?.query_row(
                 [tenant.as_bytes()],
                 |r| r.get::<_, String>(0),
             )?)

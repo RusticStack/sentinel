@@ -450,13 +450,8 @@ pub fn parse_workflow_job(body: &[u8]) -> Result<WorkflowJob> {
 }
 
 fn decode_hex32(hex: &str) -> Option<[u8; 32]> {
-    if hex.len() != 64 {
-        return None;
-    }
     let mut out = [0u8; 32];
-    for (byte, pair) in out.iter_mut().zip(hex.as_bytes().as_chunks::<2>().0) {
-        *byte = (nibble(pair[0])? << 4) | nibble(pair[1])?;
-    }
+    sentinel_core::hex::decode(hex.as_bytes(), &mut out)?;
     Some(out)
 }
 
@@ -620,14 +615,6 @@ pub fn control_digest(event: &str, body: &[u8]) -> [u8; 32] {
     digest.update(&[0]);
     digest.update(body);
     digest.finish().as_ref().try_into().expect("SHA256 length")
-}
-
-const fn nibble(c: u8) -> Option<u8> {
-    match c {
-        b'0'..=b'9' => Some(c - b'0'),
-        b'a'..=b'f' => Some(c - b'a' + 10),
-        _ => None,
-    }
 }
 
 #[cfg(test)]
