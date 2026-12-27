@@ -1,4 +1,4 @@
-//! The event streams of a run and of a log over real connections: resuming, waiting, refusing, idling and ending.
+//! The event streams of a run, of a log and of the lists over real connections: resuming, waiting, refusing, idling and ending.
 
 #[path = "support/web_fixture.rs"]
 mod fixture;
@@ -9,13 +9,14 @@ use std::{
     time::{Duration, Instant},
 };
 
-use fixture::{Fixture, PASSWORD, call};
+use fixture::{Fixture, PASSWORD, STUCK, call, create_run};
 use sentinel_core::{
-    Actor, AttemptId, Event as JobEvent, JobId, RunId, UnixMillis, UserId,
+    Actor, AttemptId, Event as JobEvent, JobId, RepoId, RunId, TenantId, UnixMillis, UserId,
+    WorkerId,
     auth::{Permissions as P, Principal, Role},
 };
 use sentinel_protocol::logs::{Frame, Stream};
-use sentinel_store::{auth as authz, dispatch, jobs};
+use sentinel_store::{auth as authz, dispatch, jobs, space, tenancy, workers};
 use serde_json::{Value, json};
 
 #[derive(Debug)]
@@ -640,4 +641,596 @@ fn the_feed_lists_the_runs_of_every_readable_repository() {
             "{query}"
         );
     }
+}
+
+const LISTS: &str = "/api/v1/events";
+const ALL: &[&str] = &["runs", "queue", "workers", "repositories"];
+
+/// A stream of the lists that has said it is live.
+fn lists(f: &Fixture, path: &str, auth: &str, last: Option<&str>) -> Sse {
+    let resume: Vec<_> = last.map(|id| ("last-event-id", id)).into_iter().collect();
+    let mut sse = open(f, path, auth, &resume);
+    sse.expect_state("live");
+    sse
+}
+
+fn expect_changed(sse: &mut Sse, of: &[&str], what: &str) -> String {
+    let event = sse
+        .next()
+        .unwrap_or_else(|| panic!("the end before: {what}"));
+    assert_eq!(event.name, "changed", "{what}: {event:?}");
+    assert_eq!(event.data, json!({ "of": of }), "{what}");
+    event.id.expect("a position")
+}
+
+/// One commit.
+macro_rules! write {
+    ($f:expr, $commit:expr) => {
+        $f.store.writer().write($commit).unwrap()
+    };
+}
+
+/// One statement about one row.
+fn set(f: &Fixture, sql: &'static str, id: [u8; 16]) {
+    write!(f, move |tx| {
+        assert_eq!(tx.execute(sql, [id])?, 1, "{sql}");
+        Ok(())
+    });
+}
+
+fn admin(f: &Fixture) -> Principal {
+    Principal::new(f.root, P::ALL, None, None)
+}
+
+/// Waits until the controller has read every failed log: a reason that becomes known is a change of its own.
+fn calm(f: &Fixture) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let waiting = |c: &sentinel_store::Connection| {
+        let sql = "SELECT EXISTS(SELECT 1 FROM test_outcome_queue)";
+        Ok(c.query_row(sql, [], |r| r.get::<_, bool>(0))?)
+    };
+    while f.store.read(waiting).unwrap() {
+        assert!(Instant::now() < deadline, "logs are still being read");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// A run of beta, which only beta's members may know of.
+fn beta_run(f: &Fixture) {
+    let site = f
+        .store
+        .read(|c| Ok(authz::list_repos(c, admin(f), f.beta, None, 10)?[0].id))
+        .unwrap();
+    started(f, f.beta, site);
+}
+
+fn started(f: &Fixture, tenant: TenantId, repo: RepoId) -> (RunId, Vec<JobId>) {
+    let sha = "4444444444444444444444444444444444444444";
+    let main = "refs/heads/main";
+    create_run(
+        &f.store, f.root, tenant, repo, STUCK, sha, main, "push", None,
+    )
+}
+
+/// Dana may read app and nothing else.
+fn dana(f: &Fixture) -> String {
+    let (root, app, dana) = (admin(f), f.app, f.dana);
+    write!(f, move |tx| {
+        authz::set_repo_grant(tx, root, app, dana, P::READ)
+    });
+    f.bearer(f.dana, P::READ)
+}
+
+/// Every kind of change with what it is told as, one commit each. A new kind of change gets its row here.
+#[test]
+fn each_kind_of_change_is_told_to_those_who_may_read_it_and_to_nobody_else() {
+    type Change = Box<dyn Fn(&Fixture)>;
+    let f = Fixture::new(1);
+    calm(&f);
+    let dana = dana(&f);
+    let (_, jobs) = started(&f, f.acme, f.web);
+    let job = jobs[0];
+    let run = f.stuck_run;
+    let worker = f.worker;
+    let (tenant, web) = (f.acme, f.web);
+    // The third column: whether dana, who may read another repository of the organization, hears of it.
+    let table: Vec<(&str, &[&str], bool, Change)> = vec![
+        (
+            "a run began",
+            &["runs", "queue", "repositories"],
+            false,
+            Box::new(move |f| drop(started(f, tenant, web))),
+        ),
+        (
+            "a job waits for another reason",
+            &["queue"],
+            false,
+            Box::new(move |f| {
+                set(
+                    f,
+                    "UPDATE jobs SET lock_wait = 'deploy' WHERE id = ?1",
+                    *job.as_bytes(),
+                );
+            }),
+        ),
+        ("a job was placed", ALL, false, Box::new(|f| _ = begin(f))),
+        (
+            "a job is over",
+            ALL,
+            false,
+            Box::new(move |f| {
+                write!(f, move |tx| {
+                    let attempt: [u8; 16] = tx.query_row(
+                        "SELECT a.id FROM attempts a JOIN jobs j ON j.id = a.job_id WHERE j.run_id = ?1",
+                        [run.as_bytes()],
+                        |r| r.get(0),
+                    )?;
+                    let attempt = AttemptId::from_bytes(attempt).unwrap();
+                    let now = UnixMillis::steady();
+                    let lost = JobEvent::WorkerLost;
+                    dispatch::finish(tx, attempt, Actor::Controller, lost, now, None)?;
+                    Ok(())
+                });
+            }),
+        ),
+        (
+            "the reason of a failure became known",
+            &["runs"],
+            false,
+            Box::new(move |f| {
+                write!(f, move |tx| {
+                    tx.execute(
+                        "INSERT INTO attempt_failures(run_id, attempt_id, tenant_id, body)
+                         VALUES (?1, ?1, ?2, '{}')",
+                        [run.as_bytes(), tenant.as_bytes()],
+                    )?;
+                    Ok(())
+                });
+            }),
+        ),
+        (
+            "a run was canceled",
+            &["runs", "queue", "repositories"],
+            false,
+            Box::new(move |f| {
+                let of: [u8; 16] = f
+                    .store
+                    .read(|c| {
+                        let sql = "SELECT run_id FROM jobs WHERE id = ?1";
+                        Ok(c.query_row(sql, [job.as_bytes()], |r| r.get(0))?)
+                    })
+                    .unwrap();
+                cancel(f, RunId::from_bytes(of).unwrap());
+            }),
+        ),
+        (
+            "a worker came or left",
+            &["queue", "workers"],
+            true,
+            Box::new(move |f| f.store.touched().worker(worker)),
+        ),
+        (
+            "a worker drains",
+            &["queue", "workers"],
+            true,
+            Box::new(move |f| {
+                write!(f, move |tx| {
+                    let platform = authz::Authority::HostLocal;
+                    workers::drain(tx, platform, worker, UnixMillis::now())
+                });
+            }),
+        ),
+        (
+            "a worker offers another amount",
+            &["queue", "workers"],
+            true,
+            Box::new(move |f| {
+                write!(f, move |tx| dispatch::report_capacity(
+                    tx,
+                    worker,
+                    capacity(4_000, 100 << 30)
+                ))
+            }),
+        ),
+        (
+            "placement was paused",
+            &["queue"],
+            true,
+            Box::new(|f| {
+                let full = space::Watermarks {
+                    reserve: 1 << 20,
+                    low: 1 << 20,
+                    high: 2 << 20,
+                    floor: 1 << 17,
+                };
+                let full = space::Admission::with_probe(full, || Ok(1 << 20)).unwrap();
+                f.objects.set_admission(std::sync::Arc::new(full));
+                // Room is measured, not told: any change makes the thread look, or else its heartbeat.
+                f.store.touched().worker(WorkerId::new());
+            }),
+        ),
+        (
+            "the default branch changed",
+            &["repositories"],
+            false,
+            Box::new(move |f| {
+                let sql = "UPDATE repos SET default_branch = 'trunk' WHERE id = ?1";
+                set(f, sql, *web.as_bytes());
+            }),
+        ),
+        (
+            "the numbers of a day were counted",
+            &["repositories"],
+            false,
+            Box::new(move |f| {
+                let sql = "INSERT INTO repo_days(repo_id, pipeline, day, passed, failed)
+                           VALUES (?1, 'other', 1, 1, 0)";
+                set(f, sql, *web.as_bytes());
+            }),
+        ),
+        (
+            "a repository was added",
+            ALL,
+            false,
+            Box::new(move |f| {
+                let root = admin(f);
+                write!(f, move |tx| {
+                    authz::create_repo(tx, root, tenant, RepoId::new(), "new", UnixMillis::now())
+                });
+            }),
+        ),
+        (
+            "a pool is shared",
+            &["queue", "workers"],
+            true,
+            Box::new(move |f| {
+                write!(f, move |tx| {
+                    let (platform, now) = (authz::Authority::HostLocal, UnixMillis::now());
+                    let pool = sentinel_core::PoolId::new();
+                    let kind = tenancy::PoolKind::Shared;
+                    tenancy::create_pool(tx, platform, pool, "shared", kind, now)?;
+                    tenancy::grant_pool(tx, platform, pool, tenant, now)
+                });
+            }),
+        ),
+        (
+            "a worker was removed",
+            &["queue", "workers"],
+            true,
+            Box::new(move |f| {
+                write!(f, move |tx| {
+                    let platform = authz::Authority::HostLocal;
+                    workers::revoke(tx, platform, worker, UnixMillis::now())
+                });
+            }),
+        ),
+    ];
+    let member = f.bearer(reader(&f, "member".into()), P::READ);
+    let mut outsider = lists(&f, "/api/v1/events?tenant=beta", &f.auth, None);
+    for (what, of, dana_too, change) in &table {
+        calm(&f);
+        let mut everything = lists(&f, "/api/v1/events?tenant=acme", &member, None);
+        let mut one = lists(&f, LISTS, &dana, None);
+        let since = Instant::now();
+        change(&f);
+        expect_changed(&mut everything, of, what);
+        let took = since.elapsed();
+        assert!(took < Duration::from_millis(700), "{what}: {took:?}");
+        if *dana_too {
+            expect_changed(&mut one, of, what);
+        } else {
+            // The next thing dana hears is a change of the repository that may be read, and only that.
+            let sql = "UPDATE repos SET default_branch = COALESCE(default_branch, '') || 'x' WHERE id = ?1";
+            set(&f, sql, *f.app.as_bytes());
+            expect_changed(&mut one, &["repositories"], what);
+        }
+    }
+    // Room is everybody's, so beta heard of the pause and of nothing before it; whoever administers acme and beta alike
+    // still hears only beta in a stream of beta.
+    expect_changed(&mut outsider, &["queue"], "placement was paused");
+    beta_run(&f);
+    expect_changed(
+        &mut outsider,
+        &["runs", "queue", "repositories"],
+        "beta's own run",
+    );
+}
+
+fn capacity(cpu_millis: i64, disk_bytes: i64) -> dispatch::Capacity {
+    dispatch::Capacity {
+        cpu_millis,
+        memory_bytes: 16 << 30,
+        disk_bytes,
+    }
+}
+
+#[test]
+fn what_repeats_without_a_change_is_told_to_nobody() {
+    let f = Fixture::new(1);
+    calm(&f);
+    let mut sse = lists(&f, LISTS, &f.auth, None);
+    let (worker, attempt) = (f.worker, f.live.2);
+    write!(f, move |tx| workers::seen(tx, worker, UnixMillis::now()));
+    write!(f, move |tx| dispatch::report_capacity(
+        tx,
+        worker,
+        capacity(8_000, 90 << 30)
+    ));
+    write!(f, move |tx| {
+        let labels = ["linux".to_owned(), "ssd".to_owned()];
+        let profile = dispatch::ReportedProfile {
+            labels: &labels,
+            host_id: Some([7; 16]),
+            avail_images: &[],
+            cache_bytes: Some(6 << 30),
+            load_ns: Some(5),
+        };
+        dispatch::report_profile(tx, worker, &profile)
+    });
+    write!(f, move |tx| {
+        dispatch::renew(tx, worker, &[attempt], 60_000, UnixMillis::steady())?;
+        Ok(())
+    });
+    f.live_line(1, "one more line");
+    get(&f, "/api/v1/me", &f.auth);
+    std::thread::sleep(Duration::from_millis(300));
+    set(
+        &f,
+        "UPDATE repos SET default_branch = 'z' WHERE id = ?1",
+        *f.web.as_bytes(),
+    );
+    expect_changed(&mut sse, &["repositories"], "the first real change");
+}
+
+#[test]
+fn changes_are_told_at_once_and_then_joined_to_one_a_second() {
+    let f = Fixture::new(1);
+    calm(&f);
+    let mut sse = lists(&f, LISTS, &f.auth, None);
+    let begun = Instant::now();
+    let mut told = vec![];
+    std::thread::scope(|scope| {
+        let burst = scope.spawn(|| {
+            while begun.elapsed() < Duration::from_millis(2_500) {
+                let sql = "UPDATE repos SET default_branch = COALESCE(default_branch, '') || 'x' WHERE id = ?1";
+                set(&f, sql, *f.web.as_bytes());
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            // The last change of a burst must not be the one that is lost.
+            f.store.touched().worker(f.worker);
+        });
+        loop {
+            let event = sse.expect("changed");
+            told.push(begun.elapsed());
+            if event.data["of"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("workers"))
+            {
+                break;
+            }
+        }
+        burst.join().unwrap();
+    });
+    assert!(told[0] < Duration::from_millis(300), "{told:?}");
+    assert_eq!(told.len(), 4, "{told:?}");
+    for pair in told.windows(2) {
+        // What the client's own clock saw may be off by how long an event travelled.
+        assert!(pair[1] - pair[0] > Duration::from_millis(900), "{told:?}");
+    }
+}
+
+#[test]
+fn a_client_that_comes_back_reads_again_only_if_something_changed() {
+    let f = Fixture::new(1);
+    calm(&f);
+    let dana = dana(&f);
+    let place = |f: &Fixture, auth: &str| {
+        let (_, me) = get(f, "/api/v1/me", auth);
+        me["changes"].as_str().expect("a position").to_owned()
+    };
+    let me = |auth: &str| place(&f, auth);
+    let rename = |repo: RepoId, sql| set(&f, sql, *repo.as_bytes());
+    let mut sse = lists(&f, LISTS, &dana, None);
+    rename(f.app, "UPDATE repos SET default_branch = 'a' WHERE id = ?1");
+    let last = expect_changed(&mut sse, &["repositories"], "app");
+    assert_eq!(me(&dana), last, "the page and the stream name one place");
+
+    // Another repository's change neither moves that place nor shows in it.
+    rename(f.web, "UPDATE repos SET default_branch = 'a' WHERE id = ?1");
+    assert_eq!(me(&dana), last);
+    for path in [LISTS, "/api/v1/events?tenant=acme"] {
+        let last = me(&dana);
+        let mut current = lists(&f, path, &dana, Some(&last));
+        rename(
+            f.app,
+            "UPDATE repos SET default_branch = default_branch || 'b' WHERE id = ?1",
+        );
+        // One event of its own, not the four of a client that has to read everything.
+        expect_changed(&mut current, &["repositories"], path);
+        drop(current);
+        let mut late = lists(&f, path, &dana, Some(&last));
+        expect_changed(&mut late, ALL, "missed a change");
+    }
+    let restarted = Fixture::new(1);
+    for unknown in [
+        "0",
+        "not a position",
+        place(&restarted, &restarted.auth).as_str(),
+    ] {
+        let mut sse = lists(&f, LISTS, &dana, Some(unknown));
+        expect_changed(&mut sse, ALL, unknown);
+    }
+}
+
+#[test]
+fn a_change_of_access_holds_for_an_open_stream() {
+    let f = Fixture::new(1);
+    calm(&f);
+    let dana_auth = dana(&f);
+    let (root, web, app, user) = (admin(&f), f.web, f.app, f.dana);
+    let grant = |repo, permissions| {
+        write!(f, move |tx| {
+            authz::set_repo_grant(tx, root, repo, user, permissions)
+        });
+    };
+    let mut sse = lists(&f, LISTS, &dana_auth, None);
+    grant(web, P::READ);
+    expect_changed(&mut sse, ALL, "web may be read");
+    let web_sql =
+        "UPDATE repos SET default_branch = COALESCE(default_branch, '') || 'x' WHERE id = ?1";
+    set(&f, web_sql, *web.as_bytes());
+    expect_changed(&mut sse, &["repositories"], "web is told");
+    std::thread::sleep(Duration::from_millis(1_100));
+    write!(f, move |tx| {
+        tx.execute(
+            "DELETE FROM repo_grants WHERE repo_id = ?1 AND user_id = ?2",
+            [web.as_bytes(), user.as_bytes()],
+        )?;
+        // In the commit that takes the access away: what it changes is no longer dana's to know.
+        tx.execute(
+            "UPDATE repos SET name = 'secret' WHERE id = ?1",
+            [web.as_bytes()],
+        )?;
+        Ok(())
+    });
+    expect_changed(&mut sse, ALL, "web is gone");
+    set(&f, web_sql, *web.as_bytes());
+    std::thread::sleep(Duration::from_millis(1_300));
+    set(&f, web_sql, *app.as_bytes());
+    let last = expect_changed(&mut sse, &["repositories"], "app is told, web was not");
+    let mut again = lists(&f, LISTS, &dana_auth, Some(&last));
+    drop(sse);
+
+    let refused = |sse: &mut Sse, code: &str| {
+        let since = Instant::now();
+        let refusal = std::iter::from_fn(|| sse.next())
+            .find(|e| e.name == "refused")
+            .expect("a refusal");
+        assert_eq!(refusal.data["code"], code);
+        sse.expect_end();
+        assert!(since.elapsed() < Duration::from_secs(3));
+    };
+    let mut acme = lists(&f, "/api/v1/events?tenant=acme", &dana_auth, None);
+    let tenant = f.acme;
+    write!(f, move |tx| {
+        authz::remove_membership(tx, root, tenant, user, UnixMillis::now())
+    });
+    refused(&mut acme, "not_found");
+    expect_changed(&mut again, ALL, "nothing is left to read");
+    set(
+        &f,
+        "UPDATE api_tokens SET revoked_ms = 1 WHERE user_id = ?1",
+        *user.as_bytes(),
+    );
+    refused(&mut again, "unauthenticated");
+}
+
+#[test]
+fn an_organization_that_may_not_be_read_is_not_there() {
+    let f = Fixture::new(1);
+    let dana = dana(&f);
+    for path in ["?tenant=beta", "?tenant=nobody", "?tenant=", "?tenant=%00"] {
+        let (status, body) = get(&f, &format!("{LISTS}{path}"), &dana);
+        assert_eq!(
+            (status, body["code"].as_str()),
+            (404, Some("not_found")),
+            "{path}"
+        );
+    }
+    for query in [
+        "?tennant=acme",
+        "?tenant=acme&since=1",
+        "?tenant=acme&tenant=beta",
+    ] {
+        assert_eq!(get(&f, &format!("{LISTS}{query}"), &dana).0, 400, "{query}");
+    }
+    let bearer = f.bearer(f.root, P::TENANT_ADMIN);
+    assert_eq!(get(&f, LISTS, &bearer).0, 403);
+}
+
+/// The kernel keeps 15 bytes of a thread's name.
+const HUB: &str = "sentinel-api-st";
+
+/// CPU time of the process and of the thread that serves the streams, in clock ticks of 10 ms, and how often that thread
+/// went to sleep.
+fn cpu() -> [u64; 3] {
+    let ticks = |of: &std::path::Path| -> u64 {
+        let stat = std::fs::read_to_string(of.join("stat")).unwrap_or_default();
+        let (_, after) = stat.rsplit_once(')').unwrap_or_default();
+        let fields: Vec<&str> = after.split_ascii_whitespace().collect();
+        let used = |n: usize| fields.get(n)?.parse::<u64>().ok();
+        used(11).unwrap_or(0) + used(12).unwrap_or(0)
+    };
+    let all = ticks(std::path::Path::new("/proc/self"));
+    // The kernel cuts the name, so another thread of the server may share it: that one is counted too.
+    let (mut found, mut hub, mut sleeps) = (false, 0, 0);
+    for thread in std::fs::read_dir("/proc/self/task").into_iter().flatten() {
+        let of = thread.unwrap().path();
+        if !std::fs::read_to_string(of.join("comm")).is_ok_and(|name| name.trim_end() == HUB) {
+            continue;
+        }
+        let status = std::fs::read_to_string(of.join("status")).unwrap_or_default();
+        let slept = status.lines().find_map(|l| {
+            l.strip_prefix("voluntary_ctxt_switches:")?
+                .trim()
+                .parse::<u64>()
+                .ok()
+        });
+        (found, hub, sleeps) = (true, hub + ticks(&of), sleeps + slept.unwrap_or(0));
+    }
+    if cfg!(target_os = "linux") && !found {
+        panic!("no thread is called {HUB}");
+    }
+    [all, hub, sleeps]
+}
+
+#[test]
+fn two_hundred_streams_of_lists_cost_no_thread_and_a_burst_one_look_a_second() {
+    const COMMITS: usize = 10_000;
+    let f = Fixture::new(1);
+    calm(&f);
+    let readers: Vec<String> = (0..8)
+        .map(|n| f.bearer(reader(&f, format!("reader {n}")), P::READ))
+        .collect();
+    let burst = |what: &str| {
+        let (before, begun) = (cpu(), Instant::now());
+        for _ in 0..COMMITS {
+            let sql = "UPDATE runs SET usual_ms = COALESCE(usual_ms, 0) + 1 WHERE id = ?1";
+            set(&f, sql, *f.stuck_run.as_bytes());
+        }
+        let (took, after) = (begun.elapsed(), cpu());
+        let [all, hub, sleeps] = std::array::from_fn(|n| after[n] - before[n]);
+        println!(
+            "{what}: {COMMITS} commits in {took:?}, {} ms of CPU, {} ms of them and {sleeps} sleeps in the streams' thread",
+            all * 10,
+            hub * 10
+        );
+        (took, sleeps)
+    };
+    burst("warm-up");
+    burst("no stream");
+    let mut streams = vec![lists(&f, LISTS, &readers[0], None)];
+    let threads = own("Threads:");
+    streams.extend((1..200).map(|n| lists(&f, LISTS, &readers[n % 8], None)));
+    let (took, sleeps) = burst("200 streams");
+    if cfg!(target_os = "linux") {
+        let most = 10 * (took.as_secs() + 2);
+        assert!(sleeps <= most, "woken {sleeps} times in {took:?}");
+    }
+    for sse in &mut streams {
+        expect_changed(sse, &["runs", "repositories"], "the burst");
+    }
+    // What was joined goes out a second later; from then on there is nothing to do.
+    std::thread::sleep(Duration::from_millis(1_500));
+    let (idle, threads) = (cpu(), own("Threads:").saturating_sub(threads));
+    std::thread::sleep(Duration::from_secs(4));
+    let [_, hub, sleeps] = cpu();
+    println!(
+        "200 idle streams: {threads} more threads; {} ms of CPU and {} sleeps in 4 s",
+        (hub - idle[1]) * 10,
+        sleeps - idle[2]
+    );
+    assert!(threads <= 2, "{threads} threads for idle streams");
+    assert!(sleeps - idle[2] <= 2, "an idle stream wakes nobody");
 }

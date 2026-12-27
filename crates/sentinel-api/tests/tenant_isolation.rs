@@ -1504,6 +1504,7 @@ const ACCESS: &[(Who, &[&str])] = &[
             "DELETE /api/v1/grants/{}",
             "GET /api/v1/tenants",
             "GET /api/v1/runs",
+            "GET /api/v1/events",
             "GET /api/v1/runs/histogram",
             "GET /api/v1/repositories/summary",
             "GET /api/v1/github/app",
