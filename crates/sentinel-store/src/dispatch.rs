@@ -205,14 +205,8 @@ pub fn labels_subset(job: &[u8], worker: &[u8]) -> bool {
 
 fn image_key(digest: &str) -> Option<[u8; IMAGE_KEY_BYTES]> {
     let hex = digest.strip_prefix("sha256:")?.as_bytes();
-    if hex.len() < IMAGE_KEY_BYTES * 2 {
-        return None;
-    }
     let mut key = [0u8; IMAGE_KEY_BYTES];
-    for (i, slot) in key.iter_mut().enumerate() {
-        let pair = std::str::from_utf8(&hex[i * 2..i * 2 + 2]).ok()?;
-        *slot = u8::from_str_radix(pair, 16).ok()?;
-    }
+    sentinel_core::hex::decode(hex.get(..IMAGE_KEY_BYTES * 2)?, &mut key)?;
     Some(key)
 }
 
@@ -569,6 +563,8 @@ const READY_REPOS_SQL: &str = "WITH RECURSIVE ready(repo) AS (
              ORDER BY j.priority, j.queued_ms, j.created_seq LIMIT 1)
      FROM ready WHERE ready.repo IS NOT NULL";
 
+/// How many attempts take up a worker, those still putting their work away among them.
+pub const HELD_COUNT_SQL: &str = "SELECT COUNT(*) FROM attempts WHERE freed_ms IS NULL";
 const TENANT_HELD_SQL: &str = "SELECT COALESCE(SUM(cpu_millis), 0) FROM attempts
      WHERE tenant_id = ?1 AND freed_ms IS NULL";
 const REPO_HELD_SQL: &str = "SELECT COALESCE(SUM(cpu_millis), 0) FROM attempts
@@ -3408,6 +3404,7 @@ mod tests {
         ("pull-request probe", PR_WAITING_SQL, "jobs_ready_pr"),
         ("ready tenants", READY_TENANTS_SQL, "jobs_ready_repo"),
         ("ready repositories", READY_REPOS_SQL, "jobs_ready_repo"),
+        ("held count", HELD_COUNT_SQL, "attempts_held_by_"),
         ("tenant held", TENANT_HELD_SQL, "attempts_held_by_repo"),
         ("repository held", REPO_HELD_SQL, "attempts_held_by_repo"),
         (

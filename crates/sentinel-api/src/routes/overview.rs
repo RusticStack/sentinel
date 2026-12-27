@@ -130,7 +130,7 @@ fn first_failure(failed: &[failures::FailedJob]) -> Value {
 }
 
 /// A stored failure as part of an answer.
-pub(super) fn body_json(body: &str) -> Option<Value> {
+fn body_json(body: &str) -> Option<Value> {
     serde_json::from_str(body).ok()
 }
 

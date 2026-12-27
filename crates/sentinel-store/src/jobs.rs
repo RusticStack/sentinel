@@ -17,10 +17,8 @@ pub fn insert_tenant(
     slug: &str,
     now: UnixMillis,
 ) -> Result<()> {
-    tx.execute(
-        "INSERT INTO tenants(id, slug, created_ms) VALUES (?1, ?2, ?3)",
-        params![id.as_bytes(), slug, now.0],
-    )?;
+    tx.prepare_cached("INSERT INTO tenants(id, slug, created_ms) VALUES (?1, ?2, ?3)")?
+        .execute(params![id.as_bytes(), slug, now.0])?;
     Ok(())
 }
 
@@ -31,10 +29,10 @@ pub fn insert_repo(
     name: &str,
     now: UnixMillis,
 ) -> Result<()> {
-    tx.execute(
+    tx.prepare_cached(
         "INSERT INTO repos(id, tenant_id, name, created_ms) VALUES (?1, ?2, ?3, ?4)",
-        params![id.as_bytes(), tenant.as_bytes(), name, now.0],
-    )?;
+    )?
+    .execute(params![id.as_bytes(), tenant.as_bytes(), name, now.0])?;
     Ok(())
 }
 

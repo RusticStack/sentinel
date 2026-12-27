@@ -137,10 +137,9 @@ pub fn issue_enrollment_with(
     let id = TokenId::new();
     let secret = Secret::generate();
     let expires = UnixMillis(now.0.saturating_add(lifetime_ms));
-    tx.execute(
-        "INSERT INTO worker_enrollments(token_digest, id, pool_id, created_by, created_ms, expires_ms,
+    tx.prepare_cached("INSERT INTO worker_enrollments(token_digest, id, pool_id, created_by, created_ms, expires_ms,
                 cpu_ceiling_millis, memory_ceiling_bytes, disk_ceiling_bytes, priority)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)")?.execute(
         params![
             secret.digest().0,
             id.as_bytes(),
@@ -178,11 +177,12 @@ pub fn revoke_enrollment(
     now: UnixMillis,
 ) -> Result<()> {
     authority.require_platform(tx)?;
-    let changed = tx.execute(
-        "UPDATE worker_enrollments SET revoked_ms = ?2
+    let changed = tx
+        .prepare_cached(
+            "UPDATE worker_enrollments SET revoked_ms = ?2
          WHERE id = ?1 AND revoked_ms IS NULL AND redeemed_ms IS NULL",
-        params![id.as_bytes(), now.0],
-    )?;
+        )?
+        .execute(params![id.as_bytes(), now.0])?;
     if changed == 0 {
         return Err(Error::NotFound);
     }
@@ -433,10 +433,9 @@ pub fn redeem(
         }
     };
     let pool = PoolId::from_bytes(pool).map_err(|_| Error::Corrupt("pool id"))?;
-    let inserted = tx.execute(
-        "INSERT INTO workers(id, pool_id, fingerprint, name, arch, capabilities, protocol, enrolled_ms,
+    let inserted = tx.prepare_cached("INSERT INTO workers(id, pool_id, fingerprint, name, arch, capabilities, protocol, enrolled_ms,
                 cpu_ceiling_millis, memory_ceiling_bytes, disk_ceiling_bytes, priority)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)")?.execute(
         params![
             presentation.worker.as_bytes(),
             pool.as_bytes(),
@@ -459,8 +458,7 @@ pub fn redeem(
         return Err(Error::Conflict);
     }
     inserted?;
-    tx.execute(
-        "UPDATE worker_enrollments SET redeemed_ms = ?2, redeemed_worker = ?3 WHERE token_digest = ?1",
+    tx.prepare_cached("UPDATE worker_enrollments SET redeemed_ms = ?2, redeemed_worker = ?3 WHERE token_digest = ?1")?.execute(
         params![digest.0, now.0, presentation.worker.as_bytes()],
     )?;
     audit(
@@ -563,12 +561,12 @@ pub fn record_refusal(tx: &Transaction<'_>, peer: Peer, now: UnixMillis) -> Resu
 
 /// Refusals over the kept windows: `(with an audit row, counted only)`.
 pub fn refusal_counts(conn: &Connection) -> Result<(i64, i64)> {
-    Ok(conn.query_row(
-        "SELECT COALESCE(SUM(recorded), 0), COALESCE(SUM(suppressed), 0)
+    Ok(conn
+        .prepare_cached(
+            "SELECT COALESCE(SUM(recorded), 0), COALESCE(SUM(suppressed), 0)
          FROM worker_enrollment_refusals",
-        [],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )?)
+        )?
+        .query_row([], |r| Ok((r.get(0)?, r.get(1)?)))?)
 }
 
 type PoolBytes = [u8; 16];
@@ -709,8 +707,7 @@ pub fn set_policy(
 ) -> Result<()> {
     authority.require_platform(tx)?;
     policy.validate()?;
-    let changed = tx.execute(
-        "UPDATE workers SET cpu_ceiling_millis = ?2, memory_ceiling_bytes = ?3,
+    let changed = tx.prepare_cached("UPDATE workers SET cpu_ceiling_millis = ?2, memory_ceiling_bytes = ?3,
                 disk_ceiling_bytes = ?4, priority = ?5,
                 cpu_millis = CASE
                     WHEN reported_cpu_millis > 0 THEN MIN(reported_cpu_millis, COALESCE(?2, reported_cpu_millis))
@@ -724,7 +721,7 @@ pub fn set_policy(
                     WHEN reported_disk_bytes > 0 THEN MIN(reported_disk_bytes, COALESCE(?4, reported_disk_bytes))
                     WHEN ?4 IS NOT NULL THEN ?4
                     ELSE 0 END
-         WHERE id = ?1 AND revoked_ms IS NULL",
+         WHERE id = ?1 AND revoked_ms IS NULL")?.execute(
         params![
             worker.as_bytes(),
             policy.cpu_millis,
@@ -854,12 +851,13 @@ pub fn request_uninstall(
     now: UnixMillis,
 ) -> Result<()> {
     authority.require_platform(tx)?;
-    let changed = tx.execute(
-        "UPDATE workers SET uninstall_ms = COALESCE(uninstall_ms, ?2),
+    let changed = tx
+        .prepare_cached(
+            "UPDATE workers SET uninstall_ms = COALESCE(uninstall_ms, ?2),
                 drain_ms = COALESCE(drain_ms, ?2)
          WHERE id = ?1 AND revoked_ms IS NULL",
-        params![worker.as_bytes(), now.0],
-    )?;
+        )?
+        .execute(params![worker.as_bytes(), now.0])?;
     if changed == 0 {
         return Err(Error::NotFound);
     }
@@ -900,10 +898,10 @@ pub fn settle_uninstalls(tx: &Transaction<'_>, now: UnixMillis) -> Result<Vec<Wo
             .collect::<Result<_>>()?
     };
     for worker in &ready {
-        tx.execute(
+        tx.prepare_cached(
             "UPDATE workers SET revoked_ms = ?2 WHERE id = ?1 AND revoked_ms IS NULL",
-            params![worker.as_bytes(), now.0],
-        )?;
+        )?
+        .execute(params![worker.as_bytes(), now.0])?;
         audit(tx, Event::WorkerUninstalled, None, None, false, None)?;
     }
     Ok(ready)
@@ -916,11 +914,11 @@ pub fn seen_due(worker: &Worker, now: UnixMillis) -> bool {
 }
 
 pub fn seen(tx: &Transaction<'_>, worker: WorkerId, now: UnixMillis) -> Result<()> {
-    tx.execute(
+    tx.prepare_cached(
         "UPDATE workers SET last_seen_ms = ?2 WHERE id = ?1 AND revoked_ms IS NULL
          AND (last_seen_ms IS NULL OR last_seen_ms < ?2)",
-        params![worker.as_bytes(), now.0],
-    )?;
+    )?
+    .execute(params![worker.as_bytes(), now.0])?;
     Ok(())
 }
 
@@ -931,10 +929,9 @@ pub fn revoke(
     now: UnixMillis,
 ) -> Result<()> {
     authority.require_platform(tx)?;
-    let changed = tx.execute(
-        "UPDATE workers SET revoked_ms = ?2 WHERE id = ?1 AND revoked_ms IS NULL",
-        params![worker.as_bytes(), now.0],
-    )?;
+    let changed = tx
+        .prepare_cached("UPDATE workers SET revoked_ms = ?2 WHERE id = ?1 AND revoked_ms IS NULL")?
+        .execute(params![worker.as_bytes(), now.0])?;
     if changed == 0 {
         return Err(Error::NotFound);
     }
@@ -957,11 +954,12 @@ pub fn drain(
     now: UnixMillis,
 ) -> Result<()> {
     authority.require_platform(tx)?;
-    let changed = tx.execute(
-        "UPDATE workers SET drain_ms = COALESCE(drain_ms, ?2)
+    let changed = tx
+        .prepare_cached(
+            "UPDATE workers SET drain_ms = COALESCE(drain_ms, ?2)
          WHERE id = ?1 AND revoked_ms IS NULL",
-        params![worker.as_bytes(), now.0],
-    )?;
+        )?
+        .execute(params![worker.as_bytes(), now.0])?;
     if changed == 0 {
         return Err(Error::NotFound);
     }
@@ -970,8 +968,7 @@ pub fn drain(
 
 pub fn undrain(tx: &Transaction<'_>, authority: Authority, worker: WorkerId) -> Result<()> {
     authority.require_platform(tx)?;
-    let changed = tx.execute(
-        "UPDATE workers SET drain_ms = NULL WHERE id = ?1 AND revoked_ms IS NULL AND drain_ms IS NOT NULL",
+    let changed = tx.prepare_cached("UPDATE workers SET drain_ms = NULL WHERE id = ?1 AND revoked_ms IS NULL AND drain_ms IS NOT NULL")?.execute(
         [worker.as_bytes()],
     )?;
     let known: bool = tx

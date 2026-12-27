@@ -234,11 +234,12 @@ pub(crate) fn render(state: &State) -> String {
     );
 
     let queue = state.store.read(|c| {
-        let count =
-            |sql: &str| -> sentinel_store::Result<i64> { Ok(c.query_row(sql, [], |r| r.get(0))?) };
+        let count = |sql: &str| -> sentinel_store::Result<i64> {
+            Ok(c.prepare_cached(sql)?.query_row([], |r| r.get(0))?)
+        };
         Ok((
             sentinel_store::status::waiting(c)?,
-            count("SELECT COUNT(*) FROM attempts WHERE released_ms IS NULL")?,
+            count(sentinel_store::dispatch::HELD_COUNT_SQL)?,
             count("SELECT COUNT(*) FROM workers WHERE revoked_ms IS NULL")?,
             count(
                 "SELECT COUNT(*) FROM workers WHERE revoked_ms IS NULL AND drain_ms IS NOT NULL",
@@ -479,21 +480,12 @@ pub(crate) fn render(state: &State) -> String {
 
     if let Ok((pending, refused, oldest)) = state.store.read(|c| {
         Ok((
-            c.query_row(
-                "SELECT COUNT(*) FROM check_publications WHERE state = 0",
-                [],
-                |r| r.get::<_, i64>(0),
-            )?,
-            c.query_row(
-                "SELECT COUNT(*) FROM check_publications WHERE state = 2",
-                [],
-                |r| r.get::<_, i64>(0),
-            )?,
-            c.query_row(
-                "SELECT MIN(updated_ms) FROM check_publications WHERE state = 0",
-                [],
-                |r| r.get::<_, Option<i64>>(0),
-            )?,
+            c.prepare_cached("SELECT COUNT(*) FROM check_publications WHERE state = 0")?
+                .query_row([], |r| r.get::<_, i64>(0))?,
+            c.prepare_cached("SELECT COUNT(*) FROM check_publications WHERE state = 2")?
+                .query_row([], |r| r.get::<_, i64>(0))?,
+            c.prepare_cached("SELECT MIN(updated_ms) FROM check_publications WHERE state = 0")?
+                .query_row([], |r| r.get::<_, Option<i64>>(0))?,
         ))
     }) {
         out.family(

@@ -45,6 +45,7 @@ use std::{
 };
 
 use sentinel_core::{RunnerLeaseId, WorkerId};
+use sentinel_protocol::agent::{HOST_NAME, HOSTS};
 
 use crate::{
     Error, Result,
@@ -311,6 +312,9 @@ impl Plan {
             text(&mut args, net::DNS.to_string());
         }
         for pair in [
+            "--hostname",
+            HOST_NAME,
+            "--no-hosts",
             "--cap-drop",
             "ALL",
             "--security-opt",
@@ -345,6 +349,11 @@ impl Plan {
         text(
             &mut args,
             format!("{}:{WORK_MOUNT}:rw", work_dir(&dir).display()),
+        );
+        text(&mut args, "--volume".to_owned());
+        text(
+            &mut args,
+            format!("{}:/etc/hosts:ro", dir.join("hosts").display()),
         );
         text(&mut args, "--".to_owned());
         text(&mut args, image.as_str().to_owned());
@@ -397,6 +406,11 @@ impl Plan {
             fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
                 .map_err(|e| Error::Preparation(format!("runner dir: {e}")))?;
         }
+        // Podman would copy the machine's own, with every name in it.
+        let hosts = self.dir.join("hosts");
+        fs::write(&hosts, HOSTS)
+            .and_then(|()| fs::set_permissions(&hosts, fs::Permissions::from_mode(0o644)))
+            .map_err(|e| Error::Preparation(format!("runner hosts: {e}")))?;
         if let Some(rules) = &self.rules {
             let path = self.dir.join("egress.nft");
             fs::write(&path, rules)
@@ -866,7 +880,7 @@ mod tests {
     }
 
     #[test]
-    fn nothing_of_the_host_is_mounted_but_the_leases_own_scratch() {
+    fn nothing_of_the_host_is_mounted_but_the_leases_own_directory() {
         let plan = plan(Network::None, &guard());
         let volumes: Vec<&String> = plan
             .args()
@@ -875,12 +889,16 @@ mod tests {
             .filter(|(i, _)| plan.args()[i.saturating_sub(1)] == "--volume")
             .map(|(_, v)| v)
             .collect();
-        assert_eq!(volumes.len(), 1, "{volumes:?}");
+        assert_eq!(volumes.len(), 2, "{volumes:?}");
         assert!(
             volumes[0].ends_with(&format!(":{WORK_MOUNT}:rw")),
             "{volumes:?}"
         );
         assert!(volumes[0].starts_with(plan.dir().join("work").to_str().unwrap()));
+        assert_eq!(
+            *volumes[1],
+            format!("{}:/etc/hosts:ro", plan.dir().join("hosts").display())
+        );
     }
 
     #[test]
@@ -937,7 +955,7 @@ mod tests {
     }
 
     #[test]
-    fn staging_makes_only_the_leases_scratch_and_the_rules_it_will_load() {
+    fn staging_makes_only_the_leases_scratch_its_hosts_and_the_rules_it_will_load() {
         let dir = tempfile::tempdir().unwrap();
         let lease = RunnerLeaseId::new();
         let created = Plan::new(
@@ -959,13 +977,17 @@ mod tests {
             0o700
         );
         assert!(created.dir().join("egress.nft").is_file());
+        assert_eq!(
+            fs::read_to_string(created.dir().join("hosts")).unwrap(),
+            HOSTS
+        );
         // Nothing else: no configuration, no environment file, no host directory.
         let entries: Vec<String> = fs::read_dir(created.dir())
             .unwrap()
             .flatten()
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .collect();
-        assert_eq!(entries.len(), 2, "{entries:?}");
+        assert_eq!(entries.len(), 3, "{entries:?}");
         assert!(created.name().starts_with("sentinel-runner-"));
         assert!(created.name().ends_with(&hex16(lease)));
     }

@@ -320,7 +320,7 @@ Org admin, unless marked.
 | `POST /tenants/{slug}/invitations` | `{email, role?, expires_in_secs?}`; the answer has a `token` to pass on when no mail is sent. Step-up for `admin` |
 | `DELETE /tenants/{slug}/invitations/{inv}` | |
 | `POST /tenants/{slug}/service-accounts` | `{name, role?}` → `{user, name, role}`. Step-up |
-| `PUT /tenants/{slug}/service-accounts/{usr}/repos/{name}` | `{access: ["read", "run"]}`. Step-up |
+| `PUT /tenants/{slug}/service-accounts/{usr}/repos/{name}` | `{access}`, any of `read`, `run` and `secrets` → `{user, repo, access}`. Step-up |
 | `POST /tenants/{slug}/service-accounts/{usr}/grants` | `{name, scope, repo?, expires_in_ms?}` → `{grant, refresh_token, expires_ms, scope}`, the token once. Step-up |
 | `GET /tenants/{slug}/service-accounts/{usr}/grants` | |
 | `GET /tenants/{slug}/storage?days` | Use against the quota, by kind and repository, over time, what is largest and what expires soon |

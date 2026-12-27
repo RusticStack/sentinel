@@ -70,16 +70,13 @@ pub fn configure(
         return Err(Error::InvalidInput("poll spec"));
     }
     let refs = serde_json::to_string(&spec.refs).map_err(|_| Error::InvalidInput("poll refs"))?;
-    tx.execute(
-        "INSERT INTO poll_configs(repo_id,tenant_id,interval_ms,refs,next_poll_ms,failures,baseline_ms,updated_ms)
+    tx.prepare_cached("INSERT INTO poll_configs(repo_id,tenant_id,interval_ms,refs,next_poll_ms,failures,baseline_ms,updated_ms)
          VALUES(?1,?2,?3,?4,?5,0,NULL,?6)
-         ON CONFLICT(repo_id) DO UPDATE SET interval_ms=?3,refs=?4,next_poll_ms=?5,failures=0,last_error=NULL,baseline_ms=NULL,updated_ms=?6",
+         ON CONFLICT(repo_id) DO UPDATE SET interval_ms=?3,refs=?4,next_poll_ms=?5,failures=0,last_error=NULL,baseline_ms=NULL,updated_ms=?6")?.execute(
         params![repo.as_bytes(), tenant.as_bytes(), spec.interval_ms, refs, now.0, now.0],
     )?;
-    tx.execute(
-        "DELETE FROM poll_observations WHERE repo_id=?1",
-        [repo.as_bytes()],
-    )?;
+    tx.prepare_cached("DELETE FROM poll_observations WHERE repo_id=?1")?
+        .execute([repo.as_bytes()])?;
     audit(
         tx,
         tenant,
@@ -99,17 +96,15 @@ pub fn disable(
     now: UnixMillis,
 ) -> Result<()> {
     let tenant = tenant_admin_of(tx, authority, repo)?;
-    if tx.execute(
-        "DELETE FROM poll_configs WHERE repo_id=?1",
-        [repo.as_bytes()],
-    )? != 1
+    if tx
+        .prepare_cached("DELETE FROM poll_configs WHERE repo_id=?1")?
+        .execute([repo.as_bytes()])?
+        != 1
     {
         return Err(Error::NotFound);
     }
-    tx.execute(
-        "DELETE FROM poll_observations WHERE repo_id=?1",
-        [repo.as_bytes()],
-    )?;
+    tx.prepare_cached("DELETE FROM poll_observations WHERE repo_id=?1")?
+        .execute([repo.as_bytes()])?;
     audit(
         tx,
         tenant,
@@ -122,14 +117,10 @@ pub fn disable(
 }
 
 pub fn drop_config(tx: &Transaction, repo: RepoId) -> Result<()> {
-    tx.execute(
-        "DELETE FROM poll_configs WHERE repo_id=?1",
-        [repo.as_bytes()],
-    )?;
-    tx.execute(
-        "DELETE FROM poll_observations WHERE repo_id=?1",
-        [repo.as_bytes()],
-    )?;
+    tx.prepare_cached("DELETE FROM poll_configs WHERE repo_id=?1")?
+        .execute([repo.as_bytes()])?;
+    tx.prepare_cached("DELETE FROM poll_observations WHERE repo_id=?1")?
+        .execute([repo.as_bytes()])?;
     Ok(())
 }
 
@@ -258,10 +249,8 @@ pub fn admit(
             observe(tx, repo, tenant, tip, None, now)?;
             out.baseline += 1;
         }
-        tx.execute(
-            "UPDATE poll_configs SET baseline_ms=?2,updated_ms=?2 WHERE repo_id=?1",
-            params![repo.as_bytes(), now.0],
-        )?;
+        tx.prepare_cached("UPDATE poll_configs SET baseline_ms=?2,updated_ms=?2 WHERE repo_id=?1")?
+            .execute(params![repo.as_bytes(), now.0])?;
         return Ok(Some(out));
     }
 

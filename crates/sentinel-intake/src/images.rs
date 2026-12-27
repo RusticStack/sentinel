@@ -9,6 +9,7 @@ use std::{
 };
 
 use base64::{Engine, engine::general_purpose::STANDARD};
+use sentinel_core::hex;
 use sentinel_pipeline::ImageRef;
 use sentinel_protocol::source::public_dns_name;
 use sentinel_store::Store;
@@ -228,8 +229,7 @@ impl Images {
                 .read_to_vec()
                 .map_err(|error| place.unreachable(&error))?;
             let hash = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &body);
-            let hex: String = hash.as_ref().iter().map(|b| format!("{b:02x}")).collect();
-            return Ok(format!("sha256:{hex}"));
+            return Ok(format!("sha256:{}", hex::encode(hash.as_ref())));
         }
         Err(place.failure(answer.status().as_u16(), credential.is_some()))
     }

@@ -32,7 +32,7 @@ Before the first step there are limits too: 10 minutes for all checkouts, 15 for
     runs_on: { labels: [egress] }
 ```
 
-On such a worker a job can also reach other machines on the worker's network, unless a firewall stops it. In a microVM it cannot reach the worker itself, cloud metadata addresses or the controller, and has no IPv6.
+On such a worker a job can also reach other machines on the worker's network, unless a firewall stops it. Names from the worker's own `/etc/hosts` do not work in a job; put them in a name server. In a microVM it cannot reach the worker itself, cloud metadata addresses or the controller, and has no IPv6.
 
 A step that fails on a worker without network, with a line such as "Could not resolve host" at its end, is marked with that reason and these two lines in the run and in `sentinel status`.
 

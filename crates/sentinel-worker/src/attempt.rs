@@ -1097,6 +1097,7 @@ fn prepare(
                 read_only: false,
                 overlay: None,
             });
+            mounts.push(podman::hosts_mount(root)?);
         }
         let started = Instant::now();
         let limits = Limits {

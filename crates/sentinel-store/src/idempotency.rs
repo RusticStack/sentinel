@@ -96,9 +96,11 @@ pub(crate) const PURGE_SQL: &str = "WITH due AS MATERIALIZED (
 
 pub fn purge_expired(store: &crate::Store, now: UnixMillis, limit: u32) -> Result<usize> {
     let cutoff = now.0 - sentinel_protocol::idempotency::IDEMPOTENCY_TTL_MS;
-    store
-        .writer()
-        .write(move |tx| Ok(tx.execute(PURGE_SQL, params![cutoff, limit])?))
+    store.writer().write(move |tx| {
+        Ok(tx
+            .prepare_cached(PURGE_SQL)?
+            .execute(params![cutoff, limit])?)
+    })
 }
 
 #[cfg(test)]

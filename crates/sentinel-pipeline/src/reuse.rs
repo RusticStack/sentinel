@@ -40,13 +40,7 @@ impl Key {
 
     /// Lower-case hex, the text a manifest records and a report names.
     pub fn render(&self) -> String {
-        const HEX: &[u8; 16] = b"0123456789abcdef";
-        let mut out = String::with_capacity(64);
-        for byte in self.0 {
-            out.push(HEX[(byte >> 4) as usize] as char);
-            out.push(HEX[(byte & 0xf) as usize] as char);
-        }
-        out
+        sentinel_core::hex::encode(&self.0)
     }
 }
 
