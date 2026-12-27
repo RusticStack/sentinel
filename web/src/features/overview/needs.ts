@@ -7,6 +7,7 @@ import { reasonOf } from "../queue/reasons.ts";
 import { differs } from "../runs/compare.ts";
 import { branchOf, placeOf } from "../runs/names.ts";
 import { type Machine, merge, standingOf } from "../workers/machines.ts";
+import { capital, inWords } from "../../lib/in-words.ts";
 import { isFailure } from "../../lib/states.ts";
 
 /** What the page reads again when something of a topic changed. */
@@ -97,10 +98,6 @@ export function firstOf(needs: Need[], most: number): Need[] {
   const rest = needs.filter((need) => !firsts.includes(need)).slice(0, most - firsts.length);
   return needs.filter((need) => firsts.includes(need) || rest.includes(need));
 }
-
-const NUMBERS = ["no", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve"];
-export const capital = (text: string) => text.charAt(0).toUpperCase() + text.slice(1);
-export const inWords = (n: number) => NUMBERS[n] ?? n.toLocaleString("en");
 
 /** The page in one sentence. */
 export function sentenceOf(needs: Need[], running: { count: number; more: boolean } | null, unread: boolean): string {

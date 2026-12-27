@@ -1,7 +1,7 @@
 import type { Work } from "@/api/aggregate.ts";
 import type { RunSummary } from "@/api/types.ts";
 import type { QueuedJob, Worker } from "@/api/work.ts";
-import { capital, inWords } from "../overview/needs.ts";
+import { capital, inWords } from "../../lib/in-words.ts";
 import { cores } from "../../lib/amounts.ts";
 import { bytes } from "../../lib/format.ts";
 import { type Reason, reasonOf } from "./reasons.ts";

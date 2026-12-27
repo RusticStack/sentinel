@@ -49,7 +49,7 @@ sudo sentinel admin source hook-token --repo rep_…      # for examples/hooks/p
 
 ## 4. Add a machine
 
-On the Workers page choose **Add worker** and paste the command it shows on the machine. The page says when it is ready ([workers](workers.md)). The organization needs a pool; the page makes one, or `sudo sentinel admin pool create --name default --tenant acme`.
+On the Workers page choose **Add a worker** and paste the command it shows on the machine. The page says when it is ready ([workers](workers.md)). The organization needs a pool; the page makes one, or `sudo sentinel admin pool create --name default --tenant acme`.
 
 ## 5. Run something
 

@@ -1,7 +1,7 @@
 import type { Host, Hosts, Pools } from "@/api/administration.ts";
 import type { Worker, Workers } from "@/api/work.ts";
 import { bytes } from "../../lib/format.ts";
-import { inWords } from "../overview/needs.ts";
+import { inWords } from "../../lib/in-words.ts";
 
 /** A worker as the pages show it, from what its users and, for a platform administrator, its operators may read. */
 export interface Machine {
@@ -40,14 +40,17 @@ export const hasNetwork = ({ work }: Machine): boolean | null => (work ? work.la
 
 export const isWorking = (machine: Machine) => machine.connected && standingOf(machine) !== "unfit";
 
-/** The page in one sentence: what is missing, how much is in use, and what finds no place. `stuck`: jobs that no worker can run. */
-export function sentenceOf(machines: Machine[], stuck: number): string {
+/**
+ * The page in one sentence: what is missing, how much is in use, and what finds no place. `stuck`: jobs that no worker
+ * can run. `all`: every organization's jobs are in it; otherwise the rest of a machine may be in use, which nobody says.
+ */
+export function sentenceOf(machines: Machine[], stuck: number, all: boolean): string {
   const connected = machines.filter(({ connected }) => connected);
   if (!connected.length) return machines.length ? `${machines.length === 1 ? "The only worker is" : `All ${machines.length} workers are`} offline, so nothing can run` : "No worker is connected, so nothing can run";
   const working = connected.filter(isWorking);
   const sums = working.map((machine) => loadOf(machine).cpu ?? [0, 0]);
-  const [busy, all] = [0, 1].map((i) => Math.round(sums.reduce((sum, pair) => sum + pair[i]!, 0) / 1000));
-  const parts = [`${busy!.toLocaleString("en")} of ${all!.toLocaleString("en")} cores are busy`];
+  const [busy, whole] = [0, 1].map((i) => Math.round(sums.reduce((sum, pair) => sum + pair[i]!, 0) / 1000));
+  const parts = [all ? `${busy!.toLocaleString("en")} of ${whole!.toLocaleString("en")} cores are busy` : `your jobs use ${busy!.toLocaleString("en")} of ${whole!.toLocaleString("en")} cores`];
   const offline = machines.length - connected.length;
   const unfit = connected.length - working.length;
   if (offline) parts.push(`${inWords(offline)} ${offline === 1 ? "worker is" : "workers are"} offline`);

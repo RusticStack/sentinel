@@ -18,9 +18,14 @@ const machine = (connected: boolean, busy: number, cores: number, host: Partial<
 });
 
 test("the workers in one sentence", () => {
-  assert.equal(sentenceOf([], 0), "No worker is connected, so nothing can run");
-  assert.equal(sentenceOf([machine(false, 0, 8)], 2), "The only worker is offline, so nothing can run");
-  assert.equal(sentenceOf([machine(true, 9, 16), machine(true, 0, 8)], 0), "9 of 24 cores are busy");
+  assert.equal(sentenceOf([], 0, true), "No worker is connected, so nothing can run");
+  assert.equal(sentenceOf([machine(false, 0, 8)], 2, true), "The only worker is offline, so nothing can run");
+  assert.equal(sentenceOf([machine(true, 9, 16), machine(true, 0, 8)], 0, true), "9 of 24 cores are busy");
   // The cores of a machine that is away are not there to be used.
-  assert.equal(sentenceOf([machine(true, 9, 16), machine(false, 0, 8)], 1), "9 of 16 cores are busy, one worker is offline and one job has nowhere to run");
+  assert.equal(sentenceOf([machine(true, 9, 16), machine(false, 0, 8)], 1, true), "9 of 16 cores are busy, one worker is offline and one job has nowhere to run");
+});
+
+test("a member reads what the own jobs use, and nothing of what the rest does", () => {
+  assert.equal(sentenceOf([machine(true, 9, 16)], 0, false), "your jobs use 9 of 16 cores");
+  assert.equal(sentenceOf([machine(false, 0, 8)], 0, false), "The only worker is offline, so nothing can run");
 });
