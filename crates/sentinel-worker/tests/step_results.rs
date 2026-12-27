@@ -492,16 +492,26 @@ fn a_kill_for_memory_that_a_step_survived_is_reported_and_belongs_to_that_step()
 #[ignore = "needs rootless Podman (SENTINEL_PODMAN_TESTS=1) or a KVM host (SENTINEL_MICROVM_TESTS=1)"]
 fn a_step_that_hangs_after_a_kill_for_memory_says_so_when_it_times_out() {
     isolation::require();
-    let temp = tempfile::tempdir().unwrap();
-    let ran = run_steps(
-        temp.path(),
-        &format!(
-            r#"    steps:
-      - {{id: outgrow, run: '{OUTGROW}; sleep 60', timeout: 15s}}
+    // The step says when it is past the kill. On a slow machine it may not get there in time, and then it has nothing
+    // to report yet.
+    for seconds in [15, 45, 120] {
+        let temp = tempfile::tempdir().unwrap();
+        let ran = run_steps(
+            temp.path(),
+            &format!(
+                r#"    artifacts:
+      - {{name: report, paths: ['dist/*'], when: always}}
+    steps:
+      - {{id: outgrow, run: '{OUTGROW}; echo outgrown > dist/stale.txt; sleep 600', timeout: {seconds}s}}
 "#
-        ),
-    );
-    let (class, why) = ran.failure();
-    assert_eq!(class, FailureClass::ExecutionTimeout, "{why}");
-    assert!(why.contains("for memory"), "{why}");
+            ),
+        );
+        let (class, why) = ran.failure();
+        assert_eq!(class, FailureClass::ExecutionTimeout, "{why}");
+        if ran.sink.stored.lock().unwrap()["report"]["dist/stale.txt"] == b"outgrown\n" {
+            assert!(why.contains("for memory"), "{why}");
+            return;
+        }
+    }
+    panic!("the step never outgrew its memory");
 }
