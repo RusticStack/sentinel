@@ -148,7 +148,7 @@ export function RunView({ initial, details: late, excerpt: lateExcerpt, tails }:
       </TopBar>
 
       <div ref={band} className={cn("scroll-mt-14 border-b", failed ? "border-fail-line bg-fail-tint" : finished && look === "passed" ? "bg-pass-tint" : "")}>
-        <RunHeader run={run} finished={finished} notice={outage(link, finished)} />
+        <RunHeader run={run} pipeline={pipeline} finished={finished} notice={outage(link, finished)} />
         {failed ? (
           <FailurePanel run={run} group={group!} pipeline={pipeline} excerpt={lines} />
         ) : finished && groups.length ? (

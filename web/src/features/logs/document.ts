@@ -3,6 +3,7 @@
  * not measured, so a place in a log of any length is found without drawing it.
  */
 import { plain, settled } from "./ansi.ts";
+import { rowEnds, widthAt } from "./wrap.ts";
 import type { Line, LogWindow } from "./window.ts";
 
 export const ROW = 20;
@@ -67,7 +68,6 @@ export interface Anchor {
   by: number;
 }
 
-const WIDE = /[\u1100-\u115f\u2e80-\ua4cf\uac00-\ud7a3\uf900-\ufaff\ufe30-\ufe6f\uff00-\uff60\uffe0-\uffe6]|[\ud83c-\ud83e][\udc00-\udfff]/g;
 /** What the text of a cut line has after it, in columns. */
 const MORE = 28;
 
@@ -76,7 +76,7 @@ export function columns(text: string): { columns: number; sure: boolean } {
   // biome-ignore lint/suspicious/noControlCharactersInRegex: everything but plain ASCII
   if (!/[^\x20-\x7e]/.test(text)) return { columns: text.length, sure: true };
   let columns = 0;
-  for (const part of text.split("\t")) columns += (columns ? 8 - (columns % 8) : 0) + part.length + (part.match(WIDE)?.length ?? 0);
+  for (let i = 0; i < text.length; i++) columns += widthAt(text, i, columns);
   return { columns, sure: false };
 }
 
@@ -85,8 +85,9 @@ interface Size {
   whole: boolean;
   columns: number;
   sure: boolean;
-  /** Rows as they were measured at a width. */
-  measured: { at: number; rows: number } | null;
+  cut: boolean;
+  /** The rows at a width, and whether they were measured there. */
+  rows: { at: number; count: number; measured: boolean } | null;
 }
 
 export class LogDocument {
@@ -117,11 +118,9 @@ export class LogDocument {
     if (known && known.chars === line.text.length && known.whole === whole) return known;
     const text = plain(settled(line.text));
     const cut = text.length > SHOWN && !whole;
-    const size: Size = { ...columns(cut ? text.slice(0, SHOWN) : text), chars: line.text.length, whole, measured: null };
-    if (cut) {
-      size.columns += MORE;
-      size.sure = false;
-    }
+    const size: Size = { ...columns(cut ? text.slice(0, SHOWN) : text), chars: line.text.length, whole, cut, rows: null };
+    // The browser breaks what is that long, which spares a page thousands of elements.
+    if (text.length > SHOWN) size.sure = false;
     this.#sizes.set(line, size);
     return size;
   }
@@ -129,14 +128,23 @@ export class LogDocument {
   rowsOf(line: Line): number {
     if (this.columns === Number.POSITIVE_INFINITY) return 1;
     const size = this.#size(line);
-    return size.measured?.at === this.columns ? size.measured.rows : Math.max(1, Math.ceil(size.columns / this.columns));
+    if (size.rows?.at === this.columns) return size.rows.count;
+    if (size.columns + (size.cut ? MORE : 0) <= this.columns) return 1;
+    let text = plain(settled(line.text));
+    if (size.cut) text = text.slice(0, SHOWN) + "0".repeat(MORE);
+    size.rows = { at: this.columns, count: rowEnds(text, this.columns).length, measured: false };
+    return size.rows.count;
   }
 
   /** Whether the rows of a line were worked out from text that a font may draw wider. */
-  isSure = (line: Line) => this.columns === Number.POSITIVE_INFINITY || this.#size(line).sure || this.#size(line).measured?.at === this.columns;
+  isSure = (line: Line) => {
+    if (this.columns === Number.POSITIVE_INFINITY) return true;
+    const { sure, rows } = this.#size(line);
+    return sure || (rows?.at === this.columns && rows.measured);
+  };
 
   measured(line: Line, rows: number) {
-    this.#size(line).measured = { at: this.columns, rows };
+    this.#size(line).rows = { at: this.columns, count: rows, measured: true };
   }
 
   layout() {

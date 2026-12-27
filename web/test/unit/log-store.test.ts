@@ -7,6 +7,7 @@ import { around } from "../../src/features/logs/given.ts";
 import { beforeStep, density, frameAt, linesOf, type Points, storedAt } from "../../src/features/logs/outline.ts";
 import { LogStore, type StoreOptions, stepOf } from "../../src/features/logs/store.ts";
 import { LogWindow } from "../../src/features/logs/window.ts";
+import { rowEnds } from "../../src/features/logs/wrap.ts";
 import { GrowingLog, page, stretch } from "../fake/log.ts";
 
 const POINTS: Points = [[1, 1, 20, 1000, 0], [2, 2, 40, 2000, 0], [10, 90, 900, 3000, 1], [50, 490, 9000, 13_000, 1], [51, 491, 9100, 13_100, 2]];
@@ -28,6 +29,20 @@ test("columns are counted as a terminal counts them", () => {
   assert.deepEqual(columns("abc"), { columns: 3, sure: true });
   assert.deepEqual(columns("ab\tc"), { columns: 9, sure: false });
   assert.equal(columns("日本").columns, 4);
+});
+
+test("a line goes on after a space or a part of a name, and inside a word only when it must", () => {
+  const rows = (text: string, columns: number) => rowEnds(text, columns).map((end, i, all) => text.slice(all[i - 1] ?? 0, end));
+  assert.deepEqual(rows("a retried delivery", 12), ["a retried ", "delivery"]);
+  assert.deepEqual(rows("crates/intake/src/delivery.rs:214:9", 14), ["crates/intake/", "src/delivery.", "rs:214:9"]);
+  assert.deepEqual(rows("store::dispatch::offer_lease", 12), ["store::", "dispatch::", "offer_lease"]);
+  assert.deepEqual(rows("run --no-cache-from", 9), ["run --no-", "cache-", "from"]);
+  assert.deepEqual(rows("took 12.75 s", 8), ["took ", "12.75 s"]);
+  assert.deepEqual(rows("x".repeat(25), 10), ["x".repeat(10), "x".repeat(10), "x".repeat(5)]);
+  // Spaces stay behind the word before them, however many there are.
+  assert.deepEqual(rows("ab      cd", 4), ["ab      ", "cd"]);
+  assert.deepEqual(rows("日本語 text", 6), ["日本語 ", "text"]);
+  assert.deepEqual(rows("", 6), [""]);
 });
 
 const frame = (seq: number, step: number, text: string): LogFrame => ({ seq, step, stream: "stdout", text });

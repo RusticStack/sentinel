@@ -189,7 +189,7 @@ export function LogView({ opens, nonce, store, label, steps, running, error, wra
         before = said || before;
       }
       const chosen = from !== null && isOutput(line) && compare(line, from) >= 0 && compare(line, to) <= 0;
-      return <LogLine key={`${line.seq}.${line.row}`} line={line} chars={line.text.length} href={hrefOf(line)} wrap={wrap} whole={doc.isWhole(line)} selected={chosen} marked={error !== null && line.number === error} time={time} unsure={!doc.isSure(line)} onWhole={onWhole} />;
+      return <LogLine key={`${line.seq}.${line.row}`} line={line} chars={line.text.length} href={hrefOf(line)} wrap={wrap} columns={doc.columns} whole={doc.isWhole(line)} selected={chosen} marked={error !== null && line.number === error} time={time} unsure={!doc.isSure(line)} onWhole={onWhole} />;
     });
   }
 }
