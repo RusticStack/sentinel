@@ -3,6 +3,7 @@
 mod archive;
 pub mod auth;
 mod download_link;
+mod error_line;
 mod evidence;
 mod excerpt;
 mod first_pipeline;
@@ -13,6 +14,7 @@ mod interfaces;
 mod login_guard;
 mod mcp;
 mod metrics;
+mod no_network;
 mod notices;
 mod oauth;
 mod outcomes;

@@ -47,6 +47,10 @@ pub struct Member {
     pub role: Role,
     pub active: bool,
     pub synced: Option<UnixMillis>,
+    /// The last day (UTC, `2026-12-27`) with a browser session; `None` when there was none.
+    pub last_here: Option<String>,
+    /// Whether signing in asks for a second factor of Sentinel's own; `None` for a service account, which never signs in.
+    pub second_factor: Option<bool>,
 }
 
 pub fn members(
@@ -59,7 +63,9 @@ pub fn members(
     auth::require_tenant_admin(conn, principal, tenant)?;
     let limit = page(limit)?;
     let mut stmt = conn.prepare_cached(
-        "SELECT m.user_id, u.display_name, c.username, u.kind, m.role, u.active, m.synced_ms
+        "SELECT m.user_id, u.display_name, c.username, u.kind, m.role, u.active, m.synced_ms,
+                date(u.last_here_day * 86400, 'unixepoch'),
+                EXISTS(SELECT 1 FROM mfa_totp f WHERE f.user_id = u.id AND f.confirmed_ms IS NOT NULL)
          FROM memberships m JOIN users u ON u.id = m.user_id
          LEFT JOIN local_credentials c ON c.user_id = m.user_id
          WHERE m.tenant_id = ?1 AND m.user_id > ?2
@@ -75,10 +81,12 @@ pub fn members(
             r.get::<_, u8>(4)?,
             r.get::<_, bool>(5)?,
             r.get::<_, Option<i64>>(6)?,
+            r.get::<_, Option<String>>(7)?,
+            r.get::<_, bool>(8)?,
         ))
     })?;
     rows.map(|row| {
-        let (user, display_name, username, kind, code, active, synced) = row?;
+        let (user, display_name, username, kind, code, active, synced, last_here, factor) = row?;
         Ok(Member {
             user: user_id(user)?,
             display_name,
@@ -87,9 +95,140 @@ pub fn members(
             role: role(code)?,
             active,
             synced: synced.map(UnixMillis),
+            last_here,
+            second_factor: (kind == 0).then_some(factor),
         })
     })
     .collect()
+}
+
+/// What a member may do with a repository. An administrator needs no grant, and a reader starts no runs even with one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Access {
+    /// What was given; nothing for an administrator who was given nothing.
+    pub granted: Permissions,
+    /// What that comes to with the member's role, by the rule of `repo_query`.
+    pub may: Permissions,
+    /// Whether the grant follows GitHub.
+    pub synced: bool,
+}
+
+impl Access {
+    fn new(role: Role, active: bool, granted: Option<u8>, synced: bool) -> Result<Access> {
+        let grant =
+            |bits| Permissions::from_bits(bits).ok_or(Error::Corrupt("repo_grants.permissions"));
+        let bits = granted.unwrap_or(0);
+        Ok(Access {
+            granted: grant(bits)?,
+            may: match role {
+                _ if !active => Permissions::NONE,
+                Role::TenantAdmin => Permissions::REPOSITORY,
+                Role::Operator => grant(bits)?,
+                Role::Reader => grant(bits & !Permissions::RUN.bits())?,
+            },
+            synced,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RepoMember {
+    pub user: UserId,
+    pub display_name: String,
+    pub username: Option<String>,
+    pub service: bool,
+    pub role: Role,
+    pub active: bool,
+    pub access: Access,
+}
+
+/// Everybody who may use a repository: its organization's administrators and the members with a grant.
+pub fn repo_members(
+    conn: &Connection,
+    principal: Principal,
+    tenant: TenantId,
+    repo: RepoId,
+    after: Option<UserId>,
+    limit: u16,
+) -> Result<Vec<RepoMember>> {
+    auth::require_tenant_admin(conn, principal, tenant)?;
+    let limit = page(limit)?;
+    let mut stmt = conn.prepare_cached(
+        "SELECT m.user_id, u.display_name, c.username, u.kind, m.role, u.active, g.permissions,
+                g.synced_ms IS NOT NULL
+         FROM memberships m JOIN users u ON u.id = m.user_id
+         LEFT JOIN local_credentials c ON c.user_id = m.user_id
+         LEFT JOIN repo_grants g ON g.tenant_id = m.tenant_id AND g.user_id = m.user_id AND g.repo_id = ?2
+         WHERE m.tenant_id = ?1 AND m.user_id > ?3 AND (m.role = 3 OR g.permissions IS NOT NULL)
+         ORDER BY m.user_id LIMIT ?4",
+    )?;
+    let after = after.map_or([0u8; 16], |u| *u.as_bytes());
+    let mut rows = stmt.query(params![
+        tenant.as_bytes(),
+        repo.as_bytes(),
+        &after[..],
+        limit
+    ])?;
+    let mut out = Vec::new();
+    while let Some(r) = rows.next()? {
+        let (role, active) = (role(r.get(4)?)?, r.get(5)?);
+        out.push(RepoMember {
+            user: user_id(r.get(0)?)?,
+            display_name: r.get(1)?,
+            username: r.get(2)?,
+            service: r.get::<_, i64>(3)? == 1,
+            role,
+            active,
+            access: Access::new(role, active, r.get(6)?, r.get(7)?)?,
+        });
+    }
+    Ok(out)
+}
+
+/// The repositories a member may use, by name, for an administrator and for the member.
+pub fn member_repos(
+    conn: &Connection,
+    principal: Principal,
+    tenant: TenantId,
+    user: UserId,
+    after: Option<&str>,
+    limit: u16,
+) -> Result<(Role, Vec<(String, Access)>)> {
+    if principal.user == user {
+        auth::require_tenant_member(conn, principal, tenant, false)?;
+    } else {
+        auth::require_tenant_admin(conn, principal, tenant)?;
+    }
+    let limit = page(limit)?;
+    let (code, active) = conn
+        .prepare_cached(
+            "SELECT m.role, u.active FROM memberships m JOIN users u ON u.id = m.user_id
+             WHERE m.tenant_id = ?1 AND m.user_id = ?2",
+        )?
+        .query_row(params![tenant.as_bytes(), user.as_bytes()], |r| {
+            Ok((r.get::<_, u8>(0)?, r.get::<_, bool>(1)?))
+        })
+        .optional()?
+        .ok_or(Error::NotFound)?;
+    let role = role(code)?;
+    let mut stmt = conn.prepare_cached(
+        "SELECT r.name, g.permissions, g.synced_ms IS NOT NULL FROM repos r
+         LEFT JOIN repo_grants g ON g.tenant_id = r.tenant_id AND g.user_id = ?2 AND g.repo_id = r.id
+         WHERE r.tenant_id = ?1 AND r.name > ?3 AND (?4 OR g.permissions IS NOT NULL)
+         ORDER BY r.name LIMIT ?5",
+    )?;
+    let mut rows = stmt.query(params![
+        tenant.as_bytes(),
+        user.as_bytes(),
+        after.unwrap_or(""),
+        role == Role::TenantAdmin,
+        limit
+    ])?;
+    let mut out = Vec::new();
+    while let Some(r) = rows.next()? {
+        out.push((r.get(0)?, Access::new(role, active, r.get(1)?, r.get(2)?)?));
+    }
+    Ok((role, out))
 }
 
 pub fn user_by_username(conn: &Connection, username: &str) -> Result<Option<UserId>> {
@@ -327,6 +466,64 @@ pub fn sync(
     Ok(out)
 }
 
+/// A result that GitHub did not take.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Refusal {
+    pub repo: RepoId,
+    pub repo_name: String,
+    /// `None` for a push that never became a run.
+    pub run: Option<RunId>,
+    /// `None` for the check of the whole run.
+    pub job: Option<JobId>,
+    pub check: String,
+    /// Partly GitHub's words, bounded when they were stored.
+    pub reason: String,
+    pub at_ms: i64,
+}
+
+pub const MAX_REFUSALS: usize = 10;
+
+const REFUSALS_SQL: &str = "SELECT run_id, scope, name, reason, settled_ms FROM check_publications
+     WHERE tenant_id = ?1 AND repo_id = ?2 AND state = 2 AND settled_ms >= ?3
+     ORDER BY settled_ms DESC LIMIT ?4";
+
+/// The newest refusals of the repositories that [`sync`] answered for the same reader and time.
+pub fn refusals(
+    conn: &Connection,
+    tenant: TenantId,
+    since: UnixMillis,
+    repos: &[RepoSync],
+) -> Result<Vec<Refusal>> {
+    let mut stmt = conn.prepare_cached(REFUSALS_SQL)?;
+    let mut out = Vec::new();
+    for repo in repos.iter().filter(|repo| repo.refused > 0) {
+        let mut rows = stmt.query(params![
+            tenant.as_bytes(),
+            repo.repo.as_bytes(),
+            since.0,
+            MAX_REFUSALS as i64
+        ])?;
+        while let Some(row) = rows.next()? {
+            out.push(Refusal {
+                repo: repo.repo,
+                repo_name: repo.name.clone(),
+                run: row
+                    .get::<_, Option<[u8; 16]>>(0)?
+                    .map(RunId::from_bytes)
+                    .transpose()
+                    .map_err(|_| Error::Corrupt("run_id"))?,
+                job: row.get::<_, String>(1)?.parse().ok(),
+                check: row.get(2)?,
+                reason: row.get::<_, Option<String>>(3)?.unwrap_or_default(),
+                at_ms: row.get(4)?,
+            });
+        }
+        out.sort_by_key(|refusal| std::cmp::Reverse(refusal.at_ms));
+        out.truncate(MAX_REFUSALS);
+    }
+    Ok(out)
+}
+
 /// An attempt that held a worker's capacity, of a repository the reader may read.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WorkerJob {
@@ -555,4 +752,26 @@ pub fn worker_load(conn: &Connection, worker: WorkerId) -> Result<WorkerLoad> {
         cache_bytes: u64::try_from(row.5).ok().filter(|b| *b > 0),
         host_workers: row.6.and_then(|n| u64::try_from(n).ok()),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_newest_refusals_are_read_from_their_index_in_order() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        crate::migrate(&mut conn).unwrap();
+        let mut stmt = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {REFUSALS_SQL}"))
+            .unwrap();
+        let values = vec![rusqlite::types::Value::Null; stmt.parameter_count()];
+        let plan: Vec<String> = stmt
+            .query_map(rusqlite::params_from_iter(values), |r| r.get(3))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(plan.len(), 1, "{plan:?}");
+        assert!(plan[0].contains("check_publications_refused"), "{plan:?}");
+    }
 }

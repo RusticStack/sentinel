@@ -31,6 +31,11 @@ use crate::{
     sweep::{self, Swept},
 };
 
+mod waiting;
+
+use waiting::Reachable;
+pub use waiting::{Machine, Machines, NETWORK_LABEL, WaitReason, runtime_names};
+
 /// Workers time their own lease from their heartbeat, never by comparing wall clocks.
 pub const DEFAULT_LEASE_MS: i64 = sentinel_protocol::limits::LEASE_MS;
 /// Without the acknowledgement no run spec was served, so nothing ran and the job can be queued again.
@@ -415,51 +420,6 @@ fn worker_facts(conn: &Connection, worker: WorkerId) -> Result<Option<(WorkerId,
     )))
 }
 
-fn pool_workers(conn: &Connection, tenant: TenantId) -> Result<Vec<(WorkerId, WorkerFacts)>> {
-    let mut stmt = conn.prepare_cached(
-        "SELECT w.id, w.pool_id, w.arch, w.labels, w.drain_ms IS NOT NULL, w.disk_bytes,
-                w.avail_images, w.cpu_millis, w.memory_bytes, w.capabilities
-         FROM workers w
-         JOIN pools p ON p.id = w.pool_id
-         JOIN tenants t ON t.id = ?1 AND t.active = 1
-         LEFT JOIN pool_grants g ON g.pool_id = p.id AND g.tenant_id = t.id
-         WHERE w.revoked_ms IS NULL AND (p.owner_tenant_id = t.id OR g.tenant_id IS NOT NULL)",
-    )?;
-    let rows = stmt.query_map([tenant.as_bytes()], |r| {
-        Ok((
-            r.get::<_, [u8; 16]>(0)?,
-            r.get::<_, [u8; 16]>(1)?,
-            r.get::<_, String>(2)?,
-            r.get::<_, Vec<u8>>(3)?,
-            r.get::<_, bool>(4)?,
-            r.get::<_, i64>(5)?,
-            r.get::<_, Vec<u8>>(6)?,
-            r.get::<_, i64>(7)?,
-            r.get::<_, i64>(8)?,
-            r.get::<_, i64>(9)?,
-        ))
-    })?;
-    let mut out = Vec::new();
-    for row in rows {
-        let (id, pool, arch, labels, draining, disk, images, cpu, memory, capabilities) = row?;
-        out.push((
-            WorkerId::from_bytes(id).map_err(|_| Error::Corrupt("worker id"))?,
-            WorkerFacts {
-                pool: PoolId::from_bytes(pool).map_err(|_| Error::Corrupt("pool id"))?,
-                arch,
-                labels,
-                draining,
-                avail_images: images,
-                cpu_millis: cpu,
-                memory_bytes: memory,
-                disk_bytes: disk,
-                runtime: worker_runtime(capabilities),
-            },
-        ));
-    }
-    Ok(out)
-}
-
 /// What a worker must have to run a job, labels included. Filtered after the page limit instead, a page of jobs it cannot
 /// run would hide one it can.
 macro_rules! eligible_sql {
@@ -686,6 +646,9 @@ const LARGE_WAITING_SQL: &str = concat!(
        AND ",
     group_free_sql!(),
     "
+       AND ",
+    locks_free_sql!(),
+    "
      ORDER BY j.cpu_millis DESC LIMIT 1"
 );
 
@@ -704,11 +667,20 @@ const PR_WAITING_SQL: &str = concat!(
        AND (p.owner_tenant_id = j.tenant_id OR g.tenant_id IS NOT NULL)
        AND ",
     group_free_sql!(),
+    "
+       AND ",
+    locks_free_sql!(),
     ")"
 );
 
-/// Judged against the worker's size, not its free room: a path is reserved for a job that does not fit yet.
-fn waiting_fairness(conn: &Connection, pool: PoolId, facts: &WorkerFacts) -> Result<Fairness> {
+/// Judged against the worker's size, not its free room: a path is reserved for a job that does not fit yet. One that
+/// could not start in that room either, because its group or a resource it needs is taken, reserves nothing.
+fn waiting_fairness(
+    conn: &Connection,
+    pool: PoolId,
+    facts: &WorkerFacts,
+    now: UnixMillis,
+) -> Result<Fairness> {
     let bounds = named_params! {
         ":pool": pool.as_bytes(),
         ":arch": facts.arch,
@@ -717,6 +689,7 @@ fn waiting_fairness(conn: &Connection, pool: PoolId, facts: &WorkerFacts) -> Res
         ":disk": facts.disk_bytes,
         ":labels": facts.labels,
         ":worker_runtime": facts.runtime,
+        ":now": now.0,
     };
     let large: Option<(i64, i64)> = conn
         .prepare_cached(LARGE_WAITING_SQL)?
@@ -1067,7 +1040,7 @@ pub fn place_in_fleet(
     if tenants.is_empty() {
         return Ok(None);
     }
-    let fairness = waiting_fairness(tx, pool, &facts)?;
+    let fairness = waiting_fairness(tx, pool, &facts, now)?;
     let streams = streams(tx, &tenants)?;
     let exclusive = elsewhere.filter(|far| {
         free.cpu_millis > far.cpu_millis
@@ -3002,37 +2975,6 @@ impl Context for ScheduleContext<'_> {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum WaitReason {
-    Dependency,
-    Policy(&'static str),
-    NoMatchingWorker {
-        cpu_short: i64,
-        memory_short: i64,
-    },
-    DiskShort {
-        disk_short: i64,
-    },
-    ArchMismatch,
-    LabelMissing,
-    /// No worker in reach runs the OS or isolation the job states; the bits it requires.
-    RuntimeMissing {
-        runtime: i64,
-    },
-    ConcurrencyLimit,
-    /// A named external resource the job needs is held by another job's live attempt.
-    ResourceLock {
-        resource: String,
-    },
-    WorkerOffline,
-    Capacity,
-    Drain,
-    FairnessHold,
-    LocalityWait,
-    Ready,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct QueuedJob {
     pub job: JobId,
     pub name: String,
@@ -3179,7 +3121,7 @@ struct Explainer<'c> {
     tenant: TenantId,
     connected: &'c [WorkerId],
     now: UnixMillis,
-    workers: Option<Vec<(WorkerId, WorkerFacts)>>,
+    workers: Option<Vec<Reachable>>,
     free: HashMap<WorkerId, Capacity>,
     fairness: HashMap<WorkerId, Fairness>,
     condition_only: HashMap<RunId, Vec<bool>>,
@@ -3266,56 +3208,21 @@ impl<'c> Explainer<'c> {
         let pick = &w.pick;
         let workers = match self.workers.take() {
             Some(workers) => workers,
-            None => pool_workers(self.conn, self.tenant)?,
+            None => waiting::reachable(self.conn, self.tenant)?,
         };
         let reason = self.against(&workers, pick);
         self.workers = Some(workers);
         reason
     }
 
-    fn against(&mut self, workers: &[(WorkerId, WorkerFacts)], pick: &Pick) -> Result<WaitReason> {
-        let (mut best_cpu, mut best_memory, mut best_disk) = (0i64, 0i64, 0i64);
-        let (mut arch_ok, mut labels_ok, mut runtime_ok, mut fits_compute, mut fits_disk) =
-            (false, false, false, false, false);
-        let (mut draining_fit, mut offline_fit) = (false, false);
+    fn against(&mut self, workers: &[Reachable], pick: &Pick) -> Result<WaitReason> {
+        let fitting: Vec<&Reachable> = workers.iter().filter(|w| waiting::fits(pick, w)).collect();
+        if fitting.is_empty() {
+            return waiting::misfit(self.conn, self.tenant, workers, pick, self.connected);
+        }
         let (mut any_connected, mut held_fairness, mut held_locality) = (false, false, false);
-        for (id, facts) in workers {
-            let arch_matches = pick
-                .arch
-                .as_deref()
-                .is_none_or(|arch| arch == facts.arch.as_str());
-            let labels_match = labels_subset(&pick.labels, &facts.labels);
-            if arch_matches && labels_match {
-                best_cpu = best_cpu.max(facts.cpu_millis);
-                best_memory = best_memory.max(facts.memory_bytes);
-            }
-            if !arch_matches {
-                continue;
-            }
-            arch_ok = true;
-            if !labels_match {
-                continue;
-            }
-            labels_ok = true;
-            if !runtime_fits(pick.runtime, facts.runtime) {
-                continue;
-            }
-            runtime_ok = true;
-            if facts.cpu_millis < pick.cpu_millis || facts.memory_bytes < pick.memory_bytes {
-                continue;
-            }
-            fits_compute = true;
-            best_disk = best_disk.max(facts.disk_bytes);
-            if facts.disk_bytes < pick.disk_bytes {
-                continue;
-            }
-            fits_disk = true;
-            if facts.draining {
-                draining_fit = true;
-                continue;
-            }
-            if !self.connected.contains(id) {
-                offline_fit = true;
+        for Reachable { id, facts, .. } in &fitting {
+            if facts.draining || !self.connected.contains(id) {
                 continue;
             }
             any_connected = true;
@@ -3336,7 +3243,7 @@ impl<'c> Explainer<'c> {
             let fairness = match self.fairness.get(id) {
                 Some(fairness) => *fairness,
                 None => {
-                    let fairness = waiting_fairness(self.conn, facts.pool, facts)?;
+                    let fairness = waiting_fairness(self.conn, facts.pool, facts, self.now)?;
                     self.fairness.insert(*id, fairness);
                     fairness
                 }
@@ -3351,51 +3258,17 @@ impl<'c> Explainer<'c> {
             }
             return Ok(WaitReason::Ready);
         }
-        if !arch_ok {
-            return Ok(if workers.is_empty() {
-                WaitReason::NoMatchingWorker {
-                    cpu_short: pick.cpu_millis,
-                    memory_short: pick.memory_bytes,
-                }
-            } else {
-                WaitReason::ArchMismatch
-            });
-        }
-        if !labels_ok {
-            return Ok(WaitReason::LabelMissing);
-        }
-        if !runtime_ok {
-            return Ok(WaitReason::RuntimeMissing {
-                runtime: pick.runtime,
-            });
-        }
-        if !fits_compute {
-            return Ok(WaitReason::NoMatchingWorker {
-                cpu_short: (pick.cpu_millis - best_cpu).max(0),
-                memory_short: (pick.memory_bytes - best_memory).max(0),
-            });
-        }
-        if !fits_disk {
-            return Ok(WaitReason::DiskShort {
-                disk_short: (pick.disk_bytes - best_disk).max(0),
-            });
-        }
-        if held_fairness {
-            return Ok(WaitReason::FairnessHold);
-        }
-        if held_locality {
-            return Ok(WaitReason::LocalityWait);
-        }
-        if any_connected {
-            return Ok(WaitReason::Capacity);
-        }
-        if draining_fit {
-            return Ok(WaitReason::Drain);
-        }
-        if offline_fit {
-            return Ok(WaitReason::WorkerOffline);
-        }
-        Ok(WaitReason::Capacity)
+        Ok(if held_fairness {
+            WaitReason::FairnessHold
+        } else if held_locality {
+            WaitReason::LocalityWait
+        } else if any_connected {
+            WaitReason::Capacity
+        } else if fitting.iter().any(|w| w.facts.draining) {
+            WaitReason::Drain(Machines::of(fitting.iter().filter(|w| w.facts.draining)))
+        } else {
+            WaitReason::WorkerOffline(Machines::of(fitting.iter()))
+        })
     }
 }
 
@@ -3474,6 +3347,34 @@ pub fn wait_reason(
         .optional()?
         .ok_or(Error::NotFound)??;
     Explainer::new(conn, tenant, connected).explain(&row)
+}
+
+/// Why no worker in the job's reach can ever run it, for a job that waits; `None` when one can. It asks nothing of who is
+/// connected or busy, so the answer holds until a worker or the job changes.
+pub fn never_fits(
+    conn: &Connection,
+    tenant: TenantId,
+    job: JobId,
+) -> Result<Option<(String, WaitReason)>> {
+    let Some(row) = conn
+        .prepare_cached(WAITING_ONE_SQL)?
+        .query_row(params![job.as_bytes(), tenant.as_bytes()], |r| {
+            waiting_row(tenant, r)
+        })
+        .optional()?
+    else {
+        return Ok(None);
+    };
+    let row = row?;
+    if row.state > READY || row.cancel {
+        return Ok(None);
+    }
+    let workers = waiting::reachable(conn, tenant)?;
+    if workers.iter().any(|w| waiting::fits(&row.pick, w)) {
+        return Ok(None);
+    }
+    let reason = waiting::misfit(conn, tenant, &workers, &row.pick, &[])?;
+    Ok(Some((row.name, reason)))
 }
 
 #[cfg(test)]

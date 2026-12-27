@@ -569,7 +569,10 @@ pub fn run(
 ) -> (Verdict, AttemptSummary) {
     report.event(job.attempt, job.fence, Event::PreparationStarted);
     let remote = report.remote();
-    let mut summary = AttemptSummary::default();
+    let mut summary = AttemptSummary {
+        network: Some(job.network == podman::Network::Egress),
+        ..AttemptSummary::default()
+    };
     let prepared = prepare(root, job, report, cancel, &mut summary, remote.as_deref());
     // Judged once, before publication rewrites the carrier's stats, so the notice and the summary agree.
     let costly: Vec<Option<sentinel_cache::Costly>> = job

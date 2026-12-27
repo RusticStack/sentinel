@@ -456,11 +456,13 @@ pub(super) fn sync(
     let limit = page_size(query_param(query, "limit").and_then(|v| v.parse().ok()))
         .min(views::MAX_PAGE as usize) as u16;
     let slug = slug.to_owned();
-    let rows = state
+    let (rows, refusals) = state
         .store
         .read(|c| {
             let tenant = authz::member_tenant_by_slug(c, who.principal, &slug)?;
-            views::sync(c, who.principal, tenant, since, after, limit)
+            let rows = views::sync(c, who.principal, tenant, since, after, limit)?;
+            let refusals = views::refusals(c, tenant, since, &rows)?;
+            Ok((rows, refusals))
         })
         .map_err(store_error)?;
     let next = (rows.len() == usize::from(limit))
@@ -479,6 +481,14 @@ pub(super) fn sync(
             "last_published_ms": r.last_published_ms,
             "open_deliveries": r.open_deliveries,
             "oldest_delivery_ms": r.oldest_delivery_ms,
+        })).collect::<Vec<_>>(),
+        "refusals": refusals.iter().map(|r| json!({
+            "repository": { "id": r.repo.to_string(), "name": r.repo_name },
+            "run": r.run.map(|run| run.to_string()),
+            "job": r.job.map(|job| job.to_string()),
+            "check": r.check,
+            "reason": r.reason,
+            "at_ms": r.at_ms,
         })).collect::<Vec<_>>(),
         "next": next,
     }))

@@ -839,6 +839,55 @@ fn a_workspace_that_passes_its_declared_disk_stops_the_container() {
     let _ = sandbox.destroy();
 }
 
+/// Runs `script` against a disk of `limit` bytes and says what the guard measured when it stopped the job, if it did.
+fn stopped_at(limit: u64, script: &str) -> Option<u64> {
+    require_podman();
+    let temp = tempfile::tempdir().unwrap();
+    let (sandbox, ws) = started_sandbox(temp.path(), limit);
+    let guard = sandbox.guard_storage(ws.path(), limit).unwrap();
+    if let Ok(exit) = sandbox.exec(&sh(script, 60), &[]) {
+        eprintln!(
+            "{:?} {} {}",
+            exit.code,
+            String::from_utf8_lossy(&exit.stdout),
+            exit.stderr_excerpt()
+        );
+    }
+    let used = guard.exceeded();
+    drop(guard);
+    let _ = sandbox.destroy();
+    ws.destroy().unwrap();
+    used
+}
+
+#[test]
+#[ignore = "needs rootless Podman: SENTINEL_PODMAN_TESTS=1"]
+fn empty_files_count_against_the_declared_disk() {
+    let limit = 16 << 20;
+    let used = stopped_at(
+        limit,
+        "i=0; while [ $i -lt 6000 ]; do : >/workspace/f$i; i=$((i+1)); done; echo MADE; sleep 20",
+    );
+    assert!(used.is_some_and(|used| used > limit), "{used:?}");
+}
+
+#[test]
+#[ignore = "needs rootless Podman: SENTINEL_PODMAN_TESTS=1"]
+fn bytes_behind_many_closed_directories_count_against_the_declared_disk() {
+    let limit = 200 << 20;
+    // Closed before a byte is written, so no sample sees them on the way.
+    let used = stopped_at(
+        limit,
+        "i=0; while [ $i -lt 4000 ]; do mkdir /workspace/d$i; i=$((i+1)); done
+         exec 3>/workspace/d1/x 4>/workspace/d700/x 5>/workspace/d1400/x 6>/workspace/d2100/x \\
+              7>/workspace/d2800/x 8>/workspace/d3500/x 9>/workspace/d3999/x
+         find /workspace -mindepth 1 -type d -exec chmod 000 {} + 2>/dev/null || true
+         for fd in 3 4 5 6 7 8 9; do dd if=/dev/zero bs=1M count=32 >&$fd 2>/dev/null; done
+         echo MADE; sleep 25",
+    );
+    assert!(used.is_some_and(|used| used > limit), "{used:?}");
+}
+
 #[test]
 #[ignore = "needs rootless Podman: SENTINEL_PODMAN_TESTS=1"]
 fn a_workspace_under_its_declared_disk_is_left_alone() {

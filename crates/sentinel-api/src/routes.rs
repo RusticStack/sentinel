@@ -49,12 +49,14 @@ mod history;
 mod overview;
 mod setup;
 mod views;
+mod waiting;
 mod worker_enrollment;
 
 pub(crate) use admin::prove;
 use evidence::attempt_evidence;
 use failure::attempt_failure;
 use views::decoded;
+use waiting::wait_reason_json;
 
 pub(crate) enum Reply {
     Json(u16, Value, Vec<Header>),
@@ -932,7 +934,11 @@ pub(crate) fn route(
                     if let Some(detail) = storage
                         && matches!(row.reason, dispatch::WaitReason::Ready | dispatch::WaitReason::Capacity)
                     {
-                        job["reason"] = json!({ "code": "storage", "detail": detail });
+                        job["reason"] = json!({
+                            "code": "storage",
+                            "detail": detail,
+                            "text": "the controller is short of disk space",
+                        });
                     }
                     job
                 }).collect::<Vec<_>>(),
@@ -1360,106 +1366,6 @@ fn queued_json(row: &dispatch::QueuedJob) -> Value {
         "age_ms": row.age_ms,
         "reason": wait_reason_json(&row.reason),
     })
-}
-
-fn wait_reason_json(reason: &dispatch::WaitReason) -> Value {
-    use dispatch::WaitReason as R;
-    match reason {
-        R::Dependency => json!({ "code": "dependency" }),
-        R::Policy(what) => json!({ "code": "policy", "detail": what }),
-        R::NoMatchingWorker {
-            cpu_short,
-            memory_short,
-        } => json!({
-            "code": "no_matching_worker",
-            "cpu_short": cpu_short,
-            "memory_short": memory_short,
-        }),
-        R::DiskShort { disk_short } => json!({ "code": "disk_short", "disk_short": disk_short }),
-        R::ArchMismatch => json!({ "code": "arch_mismatch" }),
-        R::LabelMissing => json!({ "code": "label_missing" }),
-        R::RuntimeMissing { runtime } => runtime_missing_json(*runtime),
-        R::ConcurrencyLimit => json!({ "code": "concurrency_limit" }),
-        R::ResourceLock { resource } => json!({ "code": "resource_lock", "resource": resource }),
-        R::WorkerOffline => json!({ "code": "worker_offline" }),
-        R::Capacity => json!({ "code": "capacity" }),
-        R::Drain => json!({ "code": "drain" }),
-        R::FairnessHold => json!({ "code": "fairness_hold" }),
-        R::LocalityWait => json!({ "code": "locality_wait" }),
-        R::Ready => json!({ "code": "ready" }),
-        other => debug_reason_json(&format!("{other:?}")),
-    }
-}
-
-/// The OS and isolation a job states, from the capability bits it requires.
-fn runtime_missing_json(runtime: i64) -> Value {
-    use sentinel_protocol::negotiate::Capabilities as C;
-    let bits = C(runtime as u64);
-    let os = if bits.contains(C::OS_WINDOWS) {
-        "windows"
-    } else {
-        "linux"
-    };
-    let isolation = [
-        (C::ISOLATION_CONTAINER, "container"),
-        (C::ISOLATION_MICROVM, "microvm"),
-        (C::ISOLATION_NATIVE, "native"),
-    ]
-    .into_iter()
-    .find(|(bit, _)| bits.contains(*bit))
-    .map(|(_, name)| name);
-    json!({ "code": "runtime_missing", "os": os, "isolation": isolation })
-}
-
-fn debug_reason_json(text: &str) -> Value {
-    let end = text.find([' ', '(']).unwrap_or(text.len());
-    let (name, rest) = text.split_at(end);
-    let mut out = json!({ "code": reason_code(name) });
-    let rest = rest.trim();
-    if let Some(fields) = rest.strip_prefix('{').and_then(|r| r.strip_suffix('}')) {
-        for field in fields.split(',') {
-            if let Some((key, value)) = field.split_once(':') {
-                out[key.trim()] = debug_value(value.trim());
-            }
-        }
-    } else if let Some(value) = rest.strip_prefix('(').and_then(|r| r.strip_suffix(')')) {
-        out["detail"] = debug_value(value.trim());
-    }
-    out
-}
-
-fn debug_value(value: &str) -> Value {
-    if let Ok(n) = value.parse::<i64>() {
-        return json!(n);
-    }
-    if let Ok(n) = value.parse::<u64>() {
-        return json!(n);
-    }
-    match value {
-        "true" => Value::Bool(true),
-        "false" => Value::Bool(false),
-        _ => json!(
-            value
-                .strip_prefix('"')
-                .and_then(|v| v.strip_suffix('"'))
-                .unwrap_or(value)
-        ),
-    }
-}
-
-fn reason_code(variant: &str) -> String {
-    let mut out = String::with_capacity(variant.len() + 4);
-    for (index, ch) in variant.char_indices() {
-        if ch.is_ascii_uppercase() {
-            if index != 0 {
-                out.push('_');
-            }
-            out.push(ch.to_ascii_lowercase());
-        } else {
-            out.push(ch);
-        }
-    }
-    out
 }
 
 #[derive(Deserialize)]
@@ -3384,75 +3290,6 @@ mod tests {
                 .as_ref()
                 .and_then(|d| d.get("retry_with_idempotency_key")),
             Some(&Value::Bool(true))
-        );
-    }
-
-    #[test]
-    fn queue_reasons_carry_their_quantities_as_numeric_fields() {
-        use dispatch::WaitReason as R;
-        let disk = wait_reason_json(&R::DiskShort {
-            disk_short: 5_368_709_120,
-        });
-        assert_eq!(
-            disk,
-            json!({ "code": "disk_short", "disk_short": 5_368_709_120_i64 })
-        );
-        assert_eq!(
-            wait_reason_json(&R::NoMatchingWorker {
-                cpu_short: 2_000,
-                memory_short: 0,
-            }),
-            json!({ "code": "no_matching_worker", "cpu_short": 2_000, "memory_short": 0 })
-        );
-        assert_eq!(
-            wait_reason_json(&R::Policy("image unresolved")),
-            json!({ "code": "policy", "detail": "image unresolved" })
-        );
-        use sentinel_protocol::negotiate::Capabilities as C;
-        assert_eq!(
-            wait_reason_json(&R::RuntimeMissing {
-                runtime: C::OS_LINUX.union(C::ISOLATION_MICROVM).0 as i64
-            }),
-            json!({ "code": "runtime_missing", "os": "linux", "isolation": "microvm" })
-        );
-        assert_eq!(
-            wait_reason_json(&R::RuntimeMissing {
-                runtime: C::OS_WINDOWS.0 as i64
-            }),
-            json!({ "code": "runtime_missing", "os": "windows", "isolation": null })
-        );
-        for (reason, code) in [
-            (R::ArchMismatch, "arch_mismatch"),
-            (R::LabelMissing, "label_missing"),
-            (R::ConcurrencyLimit, "concurrency_limit"),
-            (R::Drain, "drain"),
-            (R::FairnessHold, "fairness_hold"),
-            (R::LocalityWait, "locality_wait"),
-        ] {
-            assert_eq!(wait_reason_json(&reason), json!({ "code": code }));
-        }
-        assert_eq!(
-            wait_reason_json(&R::ResourceLock {
-                resource: "db/staging".to_owned()
-            }),
-            json!({ "code": "resource_lock", "resource": "db/staging" }),
-            "a job waiting for an external resource names it, so an operator knows which one"
-        );
-    }
-
-    #[test]
-    fn an_unnamed_reason_still_reports_structured_fields() {
-        assert_eq!(
-            debug_reason_json("GpuShort { gpus: 2, vram_short: 1024, shared: false }"),
-            json!({ "code": "gpu_short", "gpus": 2, "vram_short": 1024, "shared": false })
-        );
-        assert_eq!(
-            debug_reason_json("QuotaHold(\"tenant minutes\")"),
-            json!({ "code": "quota_hold", "detail": "tenant minutes" })
-        );
-        assert_eq!(
-            debug_reason_json("MaintenanceWindow"),
-            json!({ "code": "maintenance_window" })
         );
     }
 

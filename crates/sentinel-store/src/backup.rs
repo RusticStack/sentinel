@@ -18,6 +18,7 @@ use std::{
 };
 
 use rusqlite::{Connection, OpenFlags};
+use sentinel_auth::sealed::Key;
 use sentinel_core::{AttemptId, TenantId, UnixMillis};
 use serde_json::{Value, json};
 
@@ -26,9 +27,17 @@ use crate::{
     objects::{Digest, Objects, manifest_relpath, object_relpath, sync_dir},
 };
 
+mod source;
+
+#[cfg(target_os = "linux")]
+pub use source::Reader;
+pub use source::Source;
+
 pub const FORMAT: &str = "sentinel.backup/1";
 const METADATA: &str = "metadata.sqlite";
 const MANIFEST: &str = "backup.json";
+/// The database while the rest of a restore is on its way.
+const STAGED: &str = "metadata.sqlite.restoring";
 const CONFIG_DIR: &str = "config";
 pub const CONFIG_FILES: &[&str] = &[
     "controller.crt",
@@ -121,7 +130,7 @@ fn copy_file_into(
     root: &Path,
     dirty: &mut BTreeSet<PathBuf>,
 ) -> Result<(Digest, u64)> {
-    copy_file_into_mode(src, dst, root, dirty, true)
+    copy_into(open_named(src)?, dst, root, dirty, true)
 }
 
 fn copy_file_into_bulk(
@@ -130,17 +139,26 @@ fn copy_file_into_bulk(
     root: &Path,
     dirty: &mut BTreeSet<PathBuf>,
 ) -> Result<(Digest, u64)> {
-    copy_file_into_mode(src, dst, root, dirty, !cfg!(target_os = "linux"))
+    copy_into(
+        open_named(src)?,
+        dst,
+        root,
+        dirty,
+        !cfg!(target_os = "linux"),
+    )
 }
 
-fn copy_file_into_mode(
-    src: &Path,
+fn open_named(path: &Path) -> Result<File> {
+    File::open(path).map_err(|e| io(&path.display().to_string(), e))
+}
+
+fn copy_into(
+    mut input: File,
     dst: &Path,
     root: &Path,
     dirty: &mut BTreeSet<PathBuf>,
     sync_file: bool,
 ) -> Result<(Digest, u64)> {
-    let mut input = File::open(src).map_err(|e| io(&src.display().to_string(), e))?;
     if let Some(parent) = dst.parent() {
         private_dir_all(parent)?;
         note_dirs(dirty, parent, root);
@@ -188,7 +206,7 @@ fn lock_target(target: &Path) -> Result<File> {
 }
 
 fn hash_file(path: &Path) -> Result<(Digest, u64)> {
-    let mut input = File::open(path).map_err(|e| io(&path.display().to_string(), e))?;
+    let mut input = open_named(path)?;
     let mut hasher = blake3::Hasher::new();
     let mut buf = vec![0u8; CHUNK];
     let mut len = 0u64;
@@ -581,8 +599,12 @@ pub fn manifest(target: &Path, id: &str) -> Result<Value> {
         return Err(Error::InvalidInput("backup id"));
     }
     let body = fs::read(target.join(id).join(MANIFEST)).map_err(|_| Error::NotFound)?;
+    parse_manifest(&body)
+}
+
+fn parse_manifest(body: &[u8]) -> Result<Value> {
     let value: Value =
-        serde_json::from_slice(&body).map_err(|_| Error::Corrupt("backup manifest"))?;
+        serde_json::from_slice(body).map_err(|_| Error::Corrupt("backup manifest"))?;
     if value["format"] != FORMAT {
         return Err(Error::Corrupt("backup format"));
     }
@@ -856,20 +878,25 @@ fn back_up_object(row: &ObjectRow, data_dir: &Path, target: &Path, out: &mut Cop
 
 fn restore_object(
     row: &ObjectRow,
-    target: &Path,
+    source: &Source,
     data_dir: &Path,
     acknowledged: &HashSet<&str>,
     out: &mut Copies,
 ) -> Result<()> {
-    let src = target.join(&row.rel);
-    if !acknowledged.is_empty() && !src.exists() {
+    if !acknowledged.is_empty() && !source.has(&row.rel) {
         let shown = row.rel.display().to_string();
         if acknowledged.contains(shown.as_str()) {
             out.lost.push(shown);
             return Ok(());
         }
     }
-    let (got, len) = copy_file_into_bulk(&src, &data_dir.join(&row.rel), data_dir, &mut out.dirty)?;
+    let (got, len) = copy_into(
+        open_in(source, &row.rel)?,
+        &data_dir.join(&row.rel),
+        data_dir,
+        &mut out.dirty,
+        !cfg!(target_os = "linux"),
+    )?;
     if got != row.digest || len != row.len {
         return Err(Error::Corrupt("backup object content"));
     }
@@ -993,8 +1020,38 @@ fn mirror_log_file(
     }
 }
 
-pub fn restore(target: &Path, id: &str, data_dir: &Path, key: Option<&Path>) -> Result<Restored> {
-    let manifest = manifest(target, id)?;
+fn open_in(source: &Source, rel: &Path) -> Result<File> {
+    source
+        .file(rel)
+        .map_err(|e| io(&rel.display().to_string(), e))
+}
+
+/// The snapshot, checked against what the backup says about itself and against the key.
+fn check_snapshot(path: &Path, key: Option<&Key>) -> Result<Connection> {
+    let snapshot = open_snapshot(path)?;
+    if let Some(key) = key {
+        let required = crate::reseal::key_ids(&snapshot)?;
+        if !required.iter().all(|id| key.contains(*id)) {
+            return Err(Error::InvalidInput(
+                "the master key file does not contain every key the backup needs",
+            ));
+        }
+        crate::reseal::verify_key(&snapshot, key)?;
+    }
+    Ok(snapshot)
+}
+
+pub fn restore(source: &Source, id: &str, data_dir: &Path, key: Option<&Key>) -> Result<Restored> {
+    if !valid_id(id) {
+        return Err(Error::InvalidInput("backup id"));
+    }
+    let dir = Path::new(id);
+    let mut body = Vec::new();
+    source
+        .file(&dir.join(MANIFEST))
+        .and_then(|mut file| file.read_to_end(&mut body))
+        .map_err(|_| Error::NotFound)?;
+    let manifest = parse_manifest(&body)?;
     if data_dir.join(METADATA).exists() {
         return Err(Error::InvalidInput(
             "the data directory already holds a database",
@@ -1008,42 +1065,38 @@ pub fn restore(target: &Path, id: &str, data_dir: &Path, key: Option<&Path>) -> 
             ));
         }
     }
-    let dir = target.join(id);
-    let (got, _) = hash_file(&dir.join(METADATA))?;
-    if manifest["metadata"]["blake3"].as_str() != Some(got.to_string().as_str()) {
-        return Err(Error::Corrupt("backup metadata checksum"));
-    }
-    let required = manifest["key"]["required"].as_bool().unwrap_or(false);
-    if required && key.is_none() {
+    if key.is_none() && manifest["key"]["required"].as_bool().unwrap_or(false) {
         return Err(Error::InvalidInput(
             "the backup holds sealed values: give the master key file that opens them",
         ));
     }
-    let loaded = match key {
-        Some(path) => Some(
-            sentinel_auth::sealed::Key::load(path)
-                .map_err(|_| Error::InvalidInput("master key file"))?,
-        ),
-        None => None,
-    };
-    let snapshot = open_snapshot(&dir.join(METADATA))?;
-    if let Some(key) = &loaded {
-        let required = crate::reseal::key_ids(&snapshot)?;
-        if !required.iter().all(|id| key.contains(*id)) {
-            return Err(Error::InvalidInput(
-                "the master key file does not contain every key the backup needs",
-            ));
-        }
-        crate::reseal::verify_key(&snapshot, key)?;
-    }
     let existed = data_dir.exists();
-    private_dir_all(data_dir)?;
+    let mut dirty = BTreeSet::new();
+    // SQLite opens a file by its name, which the source may not have for this process, so it reads the copy.
+    let staged = data_dir.join(STAGED);
+    let copied = open_in(source, &dir.join(METADATA))
+        .and_then(|input| copy_into(input, &staged, data_dir, &mut dirty, true))
+        .and_then(|(got, _)| {
+            if manifest["metadata"]["blake3"].as_str() != Some(got.to_string().as_str()) {
+                return Err(Error::Corrupt("backup metadata checksum"));
+            }
+            check_snapshot(&staged, key)
+        });
+    let snapshot = match copied {
+        Ok(snapshot) => snapshot,
+        Err(refused) => {
+            let _ = fs::remove_file(&staged);
+            if !existed {
+                let _ = fs::remove_dir(data_dir);
+            }
+            return Err(refused);
+        }
+    };
     let mut out = Restored {
-        key_checked: loaded.is_some(),
+        key_checked: key.is_some(),
         data_dir_open_to_others: existed && open_to_others(data_dir),
         ..Restored::default()
     };
-    let mut dirty = BTreeSet::new();
     // What the backup itself recorded as lost at the source. Restoring everything else beats refusing to restore at all.
     let acknowledged: HashSet<&str> = ["missing", "corrupt"]
         .iter()
@@ -1054,7 +1107,7 @@ pub fn restore(target: &Path, id: &str, data_dir: &Path, key: Option<&Path>) -> 
     let mut copies = Copies::default();
     each_object_batch(&snapshot, |rows| {
         copies.absorb(in_parallel(rows, |row, copies| {
-            restore_object(row, target, data_dir, &acknowledged, copies)
+            restore_object(row, source, data_dir, &acknowledged, copies)
         })?);
         Ok(())
     })?;
@@ -1065,13 +1118,17 @@ pub fn restore(target: &Path, id: &str, data_dir: &Path, key: Option<&Path>) -> 
     out.objects = copies.copied;
     out.objects_unavailable = copies.lost;
     dirty.append(&mut copies.dirty);
-    each_manifest_row(&snapshot, |rel, want| {
-        let (d, _) = copy_file_into(
-            &target.join(&rel),
-            &data_dir.join(&rel),
+    let mut copy = |from: &Path, to: &Path| {
+        copy_into(
+            open_in(source, from)?,
+            &data_dir.join(to),
             data_dir,
             &mut dirty,
-        )?;
+            true,
+        )
+    };
+    each_manifest_row(&snapshot, |rel, want| {
+        let (d, _) = copy(&rel, &rel)?;
         if d != want {
             return Err(Error::Corrupt("backup manifest content"));
         }
@@ -1080,69 +1137,46 @@ pub fn restore(target: &Path, id: &str, data_dir: &Path, key: Option<&Path>) -> 
     })?;
     let kept = kept_logs(&snapshot)?;
     drop(snapshot);
-    let logs = target.join(crate::logs::LOGS_DIR);
-    if logs.exists() {
-        let mut stack = vec![(logs.clone(), false)];
-        while let Some((dir, keep)) = stack.pop() {
-            for entry in fs::read_dir(&dir)?.flatten() {
-                let path = entry.path();
-                let name = entry.file_name().to_string_lossy().into_owned();
-                let is_dir = entry.metadata().is_ok_and(|m| m.is_dir());
-                let attempt = name.trim_end_matches(".log").parse::<AttemptId>().ok();
-                let keep_here = keep || attempt.is_some_and(|a| kept.contains(&a));
-                if is_dir {
-                    stack.push((path, keep_here));
-                } else if keep_here {
-                    let rel = path
-                        .strip_prefix(target)
-                        .map_err(|_| Error::Corrupt("log path"))?;
-                    copy_file_into(&path, &data_dir.join(rel), data_dir, &mut dirty)?;
-                    out.log_files += 1;
-                }
-            }
+    source.each_file(Path::new(crate::logs::LOGS_DIR), |rel| {
+        let keep = rel.iter().filter_map(|part| part.to_str()).any(|part| {
+            part.trim_end_matches(".log")
+                .parse::<AttemptId>()
+                .is_ok_and(|attempt| kept.contains(&attempt))
+        });
+        if keep {
+            copy(rel, rel)?;
+            out.log_files += 1;
         }
-    }
+        Ok(())
+    })?;
     let config = dir.join(CONFIG_DIR);
     let mut sums = config_sums(&manifest);
-    if config.exists() {
-        let mut stack = vec![config.clone()];
-        while let Some(d) = stack.pop() {
-            for entry in fs::read_dir(&d)?.flatten() {
-                let path = entry.path();
-                if entry.metadata().is_ok_and(|m| m.is_dir()) {
-                    stack.push(path);
-                    continue;
-                }
-                let rel = path
-                    .strip_prefix(&config)
-                    .map_err(|_| Error::Corrupt("config path"))?;
-                let (sum, _) = copy_file(&path, &data_dir.join(rel))?;
-                let name = rel.to_string_lossy().replace('\\', "/");
-                if sums
-                    .remove(&name)
-                    .is_some_and(|want| want != sum.to_string())
-                {
-                    return Err(Error::Corrupt("backup config content"));
-                }
-                restrict(&data_dir.join(rel))?;
-                out.config_files.push(name);
-            }
+    source.each_file(&config, |path| {
+        let rel = path
+            .strip_prefix(&config)
+            .map_err(|_| Error::Corrupt("config path"))?;
+        let (sum, _) = copy(path, rel)?;
+        let name = rel.to_string_lossy().replace('\\', "/");
+        if sums
+            .remove(&name)
+            .is_some_and(|want| want != sum.to_string())
+        {
+            return Err(Error::Corrupt("backup config content"));
         }
-    }
+        restrict(&data_dir.join(rel))?;
+        out.config_files.push(name);
+        Ok(())
+    })?;
     if !sums.is_empty() {
         return Err(Error::Corrupt("backup config content"));
     }
-    if let Some(path) = key {
-        let dst = data_dir.join(crate::MASTER_KEY_FILE);
-        copy_file(path, &dst)?;
-        restrict(&dst)?;
+    if let Some(key) = key {
+        key.save(&data_dir.join(crate::MASTER_KEY_FILE))
+            .map_err(|_| Error::InvalidInput("the master key cannot be written"))?;
     }
     sync_dirs(&dirty)?;
     // The database lands last, so a half-restored directory is never taken for a controller's.
-    let (d, _) = copy_file(&dir.join(METADATA), &data_dir.join(METADATA))?;
-    if d != got {
-        return Err(Error::Corrupt("backup metadata checksum"));
-    }
+    fs::rename(&staged, data_dir.join(METADATA))?;
     sync_dir(data_dir)?;
     Ok(out)
 }

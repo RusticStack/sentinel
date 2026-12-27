@@ -13,7 +13,7 @@ use sentinel_protocol::summary::{AttemptSummary, StepOutcome, StepRecord};
 use sentinel_store::{
     Durability, Error, Store,
     auth::{self, Authority, NamespaceKind, provisioning},
-    dispatch::{self, Capacity, WaitReason},
+    dispatch::{self, Capacity, Machine, Machines, WaitReason},
     provenance::{self, Provenance},
     runs, status,
     tenancy::{self, PoolKind},
@@ -197,7 +197,13 @@ fn placement_is_pool_scoped_capacity_checked_and_reserves_with_the_lease() {
         f.store
             .read(|c| dispatch::wait_reason(c, f.tenant, big, &[]))
             .unwrap(),
-        WaitReason::WorkerOffline
+        WaitReason::WorkerOffline(Machines {
+            named: vec![Machine {
+                id: w,
+                name: "w".into()
+            }],
+            more: 0,
+        })
     );
 
     let other = PoolId::new();
@@ -263,8 +269,16 @@ jobs:
             .read(|c| dispatch::wait_reason(c, f.tenant, huge[0], &[w]))
             .unwrap(),
         WaitReason::NoMatchingWorker {
-            cpu_short: 28_000,
-            memory_short: 56 << 30
+            cpu_millis: 32_000,
+            memory_bytes: 64 << 30,
+            closest: Some((
+                Machine {
+                    id: w,
+                    name: "w".into()
+                },
+                4_000,
+                8 << 30
+            )),
         }
     );
     assert_eq!(place(&f, w, f.pool, at(2_900)), None);

@@ -419,7 +419,11 @@ fn every_sealed_row_is_resealed_so_old_keys_can_be_retired() {
         })
         .unwrap();
 
-    Key::rotate(&s.key_path(), &s.dir.path().join("pre-rotation.key")).unwrap();
+    Key::rotate(
+        &s.key_path(),
+        sentinel_auth::sealed::KeyBackup::create(&s.dir.path().join("pre-rotation.key")).unwrap(),
+    )
+    .unwrap();
     let rotated = Arc::new(Key::load(&s.key_path()).unwrap());
     put_with(
         &s.store,
@@ -444,7 +448,11 @@ fn every_sealed_row_is_resealed_so_old_keys_can_be_retired() {
     );
 
     assert_eq!(
-        Key::retire(&s.key_path(), &s.dir.path().join("pre-retire.key")).unwrap(),
+        Key::retire(
+            &s.key_path(),
+            sentinel_auth::sealed::KeyBackup::create(&s.dir.path().join("pre-retire.key")).unwrap()
+        )
+        .unwrap(),
         1
     );
     let retired = Key::load(&s.key_path()).unwrap();

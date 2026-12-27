@@ -130,6 +130,8 @@ pub struct AttemptSummary {
     pub caches: Vec<CacheRecord>,
     /// Present for microVM attempts only.
     pub guest_image: Option<GuestImageRecord>,
+    /// Whether the job could reach the network; absent from an attempt that ended before that was decided.
+    pub network: Option<bool>,
     pub detail: String,
     /// The job's declared outputs, by name, in declaration order. Plain text: they are public within
     /// the tenant the attempt belongs to.
@@ -311,6 +313,7 @@ mod tests {
                 built: true,
                 build_ns: Some(9_000_000_000),
             }),
+            network: Some(false),
             detail: "step 1 exited with 3".into(),
             outputs: vec![
                 ("version".into(), "1.4.0".into()),

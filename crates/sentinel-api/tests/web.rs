@@ -308,6 +308,71 @@ fn sync_reports_pending_check_lag_per_repository() {
         (web["pending"].as_u64(), web["oldest_pending_ms"].as_i64()),
         (Some(0), None)
     );
+    assert_eq!(body["refusals"], json!([]));
+
+    // A dozen refusals in the reader's repositories, one older than a day.
+    let job = *f.jobs.values().next().unwrap();
+    let (tenant, app, web, run, stuck) = (f.acme, f.app, f.web, f.diamond, f.stuck_run);
+    let now = body["now_ms"].as_i64().unwrap();
+    f.store
+        .writer()
+        .write(move |tx| {
+            for n in 0..12i64 {
+                let (repo, run, scope) = match n {
+                    0 => (app, run, job.to_string()),
+                    1 => (web, stuck, "aggregate".to_owned()),
+                    _ => (web, stuck, format!("check-{n}")),
+                };
+                let at = now - n * 1_000 - if n == 3 { 25 * 60 * 60 * 1000 } else { 0 };
+                tx.execute(
+                    "INSERT INTO check_publications(id, tenant_id, repo_id, run_id, scope, name, head_sha,
+                        external_id, status, title, summary, seq, state, reason, created_ms, updated_ms,
+                        settled_ms)
+                     VALUES (?1, ?2, ?3, ?4, ?5, 'sentinel / ' || ?6, ?7, 'ext', 'in_progress', 't', 's',
+                        1, 2, 'reason ' || ?6, ?8, ?8, ?8)",
+                    (
+                        [100 + n as u8; 16],
+                        tenant.as_bytes(),
+                        repo.as_bytes(),
+                        run.as_bytes(),
+                        scope,
+                        n,
+                        "1".repeat(40),
+                        at,
+                    ),
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let (_, body) = get(&f, "/api/v1/tenants/acme/sync", &f.auth);
+    let refusals = body["refusals"].as_array().unwrap();
+    let reasons: Vec<&str> = refusals
+        .iter()
+        .map(|r| r["reason"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        reasons,
+        [0, 1, 2, 4, 5, 6, 7, 8, 9, 10].map(|n| format!("reason {n}")),
+        "the newest ten of a day"
+    );
+    assert_eq!(
+        refusals[0],
+        json!({
+            "repository": { "id": f.app.to_string(), "name": "app" },
+            "run": f.diamond.to_string(),
+            "job": job.to_string(),
+            "check": "sentinel / 0",
+            "reason": "reason 0",
+            "at_ms": now,
+        })
+    );
+    assert_eq!(
+        refusals[1]["job"],
+        Value::Null,
+        "the check of the whole run"
+    );
+
     let stranger = f.member(f.dana);
     let (status, _) = get(&f, "/api/v1/tenants/beta/sync", &stranger);
     assert_eq!(status, 404);

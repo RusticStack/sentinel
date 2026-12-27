@@ -2,6 +2,7 @@ use std::path::Path;
 
 use sentinel::bounded;
 use sentinel::client::{self, Client, Error, Output};
+use sentinel::commands::jobs_text;
 use serde_json::{Value, json};
 
 use crate::cli::{ApiArgs, ApiCommand};
@@ -185,17 +186,7 @@ pub fn run(args: ApiArgs) -> Result<(), Error> {
             let view = client.get(&format!("/api/v1/queue?tenant={tenant}&limit={limit}"))?;
             let mut text = String::new();
             for job in view["jobs"].as_array().into_iter().flatten() {
-                text.push_str(&format!(
-                    "{} {:<12} {:>7} {}{}\n",
-                    job["job"].as_str().unwrap_or(""),
-                    job["repo"].as_str().unwrap_or(""),
-                    age_text(job["age_ms"].as_u64().unwrap_or(0)),
-                    job["reason"]["code"].as_str().unwrap_or(""),
-                    job["reason"]["detail"]
-                        .as_str()
-                        .map(|detail| format!(" ({detail})"))
-                        .unwrap_or_default(),
-                ));
+                text.push_str(&client::waiting_line(job));
             }
             if view["truncated"] == true {
                 text.push_str(&format!(
@@ -230,31 +221,4 @@ pub fn run(args: ApiArgs) -> Result<(), Error> {
         }
     }
     Ok(())
-}
-
-fn jobs_text(run: &Value) -> String {
-    let mut text = String::new();
-    for job in run["jobs"].as_array().into_iter().flatten() {
-        text.push_str(&format!(
-            "  {:<24} {:<12} {}{}\n",
-            job["name"].as_str().unwrap_or(""),
-            job["state"].as_str().unwrap_or(""),
-            job["failure_class"].as_str().unwrap_or(""),
-            job["attempt"]
-                .as_str()
-                .map(|a| format!(" {a}"))
-                .unwrap_or_default()
-        ));
-    }
-    text
-}
-
-/// A waiting age as a person reads it: seconds, then minutes, then hours.
-fn age_text(age_ms: u64) -> String {
-    let secs = age_ms / 1000;
-    match secs {
-        0..=59 => format!("{secs}s"),
-        60..=3599 => format!("{}m{}s", secs / 60, secs % 60),
-        _ => format!("{}h{}m", secs / 3600, (secs % 3600) / 60),
-    }
 }
