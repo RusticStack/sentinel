@@ -94,6 +94,25 @@ func TestThePagesGetThePartsTheyNameAndNoOthers(t *testing.T) {
 	}
 }
 
+func TestWhatAnAdministratorHasToPutRight(t *testing.T) {
+	upstream := office()
+	upstream.answers["/api/v1/tenants/acme/storage"] = `{"usage":{"object_bytes":90,"log_bytes":5},"effective":{"tenant_quota_bytes":100},"thresholds":{"state":"soft"}}`
+	upstream.answers["/api/v1/tenants/acme/sync"] = `{"repos":[{"refused":2},{"refused":1}]}`
+	upstream.answers["/api/v1/admin/workers"] = `{"workers":[{"outdated":true},{"outdated":false}]}`
+	front := serve(t, upstream, "")
+	_, all, _ := ask(t, front.URL+"/work?of=care,hosts&admin=acme&admin=gone", nil)
+	acme := value(t, all["care"].([]any)[0])
+	if acme["storage"] != "soft" || acme["used_bytes"] != 95.0 || acme["quota_bytes"] != 100.0 || acme["refused"] != 3.0 {
+		t.Errorf("care: %v", acme)
+	}
+	if gone := all["care"].([]any)[1].(map[string]any); gone["organization"] != "gone" || gone["ok"] != false {
+		t.Errorf("care of an unknown organization: %v", gone)
+	}
+	if got := value(t, all["hosts"]); got["outdated"] != 1.0 {
+		t.Errorf("hosts: %v", got)
+	}
+}
+
 func TestASlugCannotReachAnotherParameter(t *testing.T) {
 	upstream := office()
 	front := serve(t, upstream, "")

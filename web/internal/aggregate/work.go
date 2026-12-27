@@ -33,14 +33,14 @@ type ofOrganization[T any] struct {
 }
 
 // asked is what a page wants to know: `of` names the parts, `org` the organizations with a queue and workers to
-// read, and `tenant` narrows the reads over everything to one of several.
+// read, `admin` those the reader looks after, and `tenant` narrows the reads over everything to one of several.
 type asked struct {
-	of, organizations []string
-	tenant            string
+	of, organizations, administered []string
+	tenant                          string
 }
 
 func (r *reader) asked(query url.Values) asked {
-	return asked{strings.Split(query.Get("of"), ","), query["org"], query.Get("tenant")}
+	return asked{strings.Split(query.Get("of"), ","), query["org"], query["admin"], query.Get("tenant")}
 }
 
 func (a asked) narrow(path string) string {
@@ -51,7 +51,7 @@ func (a asked) narrow(path string) string {
 }
 
 func (a asked) fault() *Fault {
-	if len(a.organizations) > maxOrganizations {
+	if max(len(a.organizations), len(a.administered)) > maxOrganizations {
 		return &Fault{http.StatusBadRequest, "too_many_organizations", fmt.Sprintf("Choose one organization: more than %d are not read at once.", maxOrganizations)}
 	}
 	return nil
@@ -79,6 +79,23 @@ type work struct {
 	Repositories *Raw                             `json:"repositories,omitzero"`
 	Queue        []ofOrganization[jsontext.Value] `json:"queue,omitzero"`
 	Workers      []ofOrganization[jsontext.Value] `json:"workers,omitzero"`
+	Care         []ofOrganization[care]           `json:"care,omitzero"`
+	Hosts        *Part[hosts]                     `json:"hosts,omitzero"`
+}
+
+// care is what only an administrator of an organization can put right.
+type care struct {
+	// ok, soft or hard.
+	Storage    string `json:"storage"`
+	UsedBytes  int64  `json:"used_bytes"`
+	QuotaBytes int64  `json:"quota_bytes"`
+	// Checks that GitHub did not take in the last day.
+	Refused int `json:"refused"`
+}
+
+// hosts counts the workers that a platform administrator has to update.
+type hosts struct {
+	Outdated int `json:"outdated"`
 }
 
 // Work answers with the parts that a page about work names.
@@ -115,6 +132,15 @@ func (r *reader) work(a asked) (out work) {
 			out.Queue = each[jsontext.Value](r, a, fmt.Sprintf("/api/v1/queue?limit=%d&tenant=", maxWaiting))
 		},
 		"workers": func() { out.Workers = each[jsontext.Value](r, a, "/api/v1/workers?tenant=") },
+		"care": func() {
+			out.Care = make([]ofOrganization[care], len(a.administered))
+			var group sync.WaitGroup
+			for i, slug := range a.administered {
+				group.Go(func() { out.Care[i] = ofOrganization[care]{slug, r.care(slug)} })
+			}
+			group.Wait()
+		},
+		"hosts": func() { out.Hosts = new(r.hosts()) },
 	}
 	var group sync.WaitGroup
 	for name, read := range parts {
@@ -124,4 +150,58 @@ func (r *reader) work(a asked) (out work) {
 	}
 	group.Wait()
 	return out
+}
+
+func (r *reader) care(slug string) Part[care] {
+	path := "/api/v1/tenants/" + segment(slug)
+	var storage struct {
+		Usage struct {
+			Objects int64 `json:"object_bytes"`
+			Logs    int64 `json:"log_bytes"`
+		} `json:"usage"`
+		Effective struct {
+			Quota int64 `json:"tenant_quota_bytes"`
+		} `json:"effective"`
+		Thresholds struct {
+			State string `json:"state"`
+		} `json:"thresholds"`
+	}
+	var checks struct {
+		Repos []struct {
+			Refused int `json:"refused"`
+		} `json:"repos"`
+	}
+	var faults [2]*Fault
+	var group sync.WaitGroup
+	group.Go(func() { faults[0] = r.into(path+"/storage?days=1", &storage) })
+	group.Go(func() { faults[1] = r.into(path+"/sync?limit=100", &checks) })
+	group.Wait()
+	for _, fault := range faults {
+		if fault != nil {
+			return Part[care]{Error: fault}
+		}
+	}
+	out := care{Storage: storage.Thresholds.State, UsedBytes: storage.Usage.Objects + storage.Usage.Logs, QuotaBytes: storage.Effective.Quota}
+	for _, repository := range checks.Repos {
+		out.Refused += repository.Refused
+	}
+	return Part[care]{OK: true, Value: out}
+}
+
+func (r *reader) hosts() Part[hosts] {
+	var all struct {
+		Workers []struct {
+			Outdated bool `json:"outdated"`
+		} `json:"workers"`
+	}
+	if fault := r.into("/api/v1/admin/workers", &all); fault != nil {
+		return Part[hosts]{Error: fault}
+	}
+	var out hosts
+	for _, worker := range all.Workers {
+		if worker.Outdated {
+			out.Outdated++
+		}
+	}
+	return Part[hosts]{OK: true, Value: out}
 }

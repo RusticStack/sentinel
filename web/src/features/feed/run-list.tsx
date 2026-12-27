@@ -1,6 +1,6 @@
 "use client";
 import { useRouter, useSearchParams } from "next/navigation";
-import { type CSSProperties, type MouseEvent, useCallback, useDeferredValue, useMemo, useRef, useState, useTransition } from "react";
+import { type CSSProperties, useCallback, useDeferredValue, useMemo, useRef, useState, useTransition } from "react";
 import { get } from "@/api/browser";
 import type { RunSummary } from "@/api/types";
 import type { Topic } from "@/api/live";
@@ -26,6 +26,7 @@ import { type Feed, readRuns } from "./read";
 import { COLUMNS, originWidth } from "./columns";
 import { RunRow } from "./row";
 import { SearchField } from "./search-field";
+import { useRows } from "./use-rows";
 
 /** More stay out of the document: the list then goes on at an address of its own. */
 const MOST = 300;
@@ -33,7 +34,6 @@ const TOPICS: readonly Topic[] = ["runs", "queue"];
 /** Near enough to the top to see a row come in. */
 const TOP_PX = 120;
 
-const wide = () => matchMedia("(width >= 80rem)").matches;
 const same = (a: RunSummary, b: RunSummary) => JSON.stringify(a) === JSON.stringify(b);
 
 /** Puts an answer about the first page into the rows in hand. Rows that did not change stay the same objects. */
@@ -62,7 +62,6 @@ export function RunList({ initial, at: serverAt, filter, narrow }: { initial: Fe
   const [chosen, setChosen] = useState(() => params.get("run"));
   const [typed, setTyped] = useState("");
   const [older, startOlder] = useTransition();
-  const list = useRef<HTMLDivElement>(null);
   const feedNow = useRef(feed);
   feedNow.current = feed;
 
@@ -106,40 +105,13 @@ export function RunList({ initial, at: serverAt, filter, narrow }: { initial: Fe
     return null;
   });
 
-  function choose(id: string) {
-    setChosen(id);
-    history.replaceState(null, "", runsHref({ ...filter, run: id }));
-  }
-
-  function move(by: number) {
-    // In the order they are shown in, which is not the order of time.
-    const shown = [...(list.current?.querySelectorAll<HTMLElement>("[data-run]") ?? [])];
-    const from = document.activeElement?.closest<HTMLElement>("[data-run]") ?? (wide() ? shown.find((row) => row.dataset.run === run?.id) : undefined);
-    const next = shown[Math.min(shown.length - 1, Math.max(0, from ? shown.indexOf(from) + by : 0))];
-    if (!next) return;
-    next.querySelector("a")?.focus({ preventScroll: true });
-    next.scrollIntoView({ block: "nearest" });
-    if (wide()) choose(next.dataset.run!);
-  }
-  useShortcut("j", "Next run", () => move(1), { action: false });
-  useShortcut("k", "Previous run", () => move(-1), { action: false });
-  useShortcut("ArrowDown", null, () => move(1));
-  useShortcut("ArrowUp", null, () => move(-1));
+  const { list, press } = useRows({ selected: run?.id, choose: setChosen, hrefOf: runHref, addressOf: (id) => runsHref({ ...filter, run: id }) });
   const error = run && errorHref(run);
   useShortcut("e", "Open the error of the selected run", () => {
     if (!error) return;
     going();
     router.push(error);
   }, { on: Boolean(error) });
-
-  function press(event: MouseEvent) {
-    const row = (event.target as Element).closest<HTMLElement>("[data-run]");
-    // Links do what links do, and somebody who marks text wants the text.
-    if (!row || (event.target as Element).closest("a, button") || getSelection()?.toString()) return;
-    if (wide()) return choose(row.dataset.run!);
-    going();
-    router.push(runHref(row.dataset.run!));
-  }
 
   const more = feed.next && runsHref({ ...filter, run: undefined, after: feed.next });
   const showOlder = () =>

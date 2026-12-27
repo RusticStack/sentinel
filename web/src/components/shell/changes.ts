@@ -12,7 +12,7 @@ import { now } from "@/lib/now";
 
 /** Changes that come together are one read. */
 const JOIN_MS = 100;
-/** A busy installation changes all the time; a page follows it no faster than this. */
+/** A busy installation changes all the time; a page follows it no faster than this, unless it says otherwise. */
 const EVERY_MS = 2_000;
 const AGAIN_MS = 60_000;
 /** The clocks of the server and the browser may differ by this much. */
@@ -29,6 +29,7 @@ interface Reader {
   topics: readonly Topic[];
   wants: Set<Topic>;
   read: (of: Topic[]) => Promise<Fault | null>;
+  every: number;
   failed: (failures: number) => void;
   failures: number;
   timer?: ReturnType<typeof setTimeout>;
@@ -57,7 +58,7 @@ function want(reader: Reader, topics: readonly Topic[]) {
 
 function plan(reader: Reader) {
   if (reader.timer !== undefined || reader.busy || reader.gone || !reader.wants.size || document.visibilityState === "hidden") return;
-  const rest = Math.min(EVERY_MS * 2 ** reader.failures, AGAIN_MS);
+  const rest = Math.min(reader.every * 2 ** reader.failures, AGAIN_MS);
   reader.timer = setTimeout(async () => {
     reader.timer = undefined;
     if (document.visibilityState === "hidden") return;
@@ -113,7 +114,7 @@ function watch(watcher: () => void) {
  * Calls `read` when something of `topics` changed, with what did. It answers with what went wrong, and is then called
  * again. `at`: when the server read what the page began with. `topics` is a constant.
  */
-export function useChanges(topics: readonly Topic[], at: number, read: Reader["read"]): Following {
+export function useChanges(topics: readonly Topic[], at: number, read: Reader["read"], every = EVERY_MS): Following {
   const latest = useRef(read);
   latest.current = read;
   const began = useRef(at);
@@ -123,6 +124,7 @@ export function useChanges(topics: readonly Topic[], at: number, read: Reader["r
       topics,
       wants: new Set(),
       read: (of) => latest.current(of),
+      every,
       // One lost answer is mended before anybody would have read about it.
       failed: (failures) => setFailing((was) => (failures > 1 ? (was ?? now()) : null)),
       failures: 0,
@@ -137,7 +139,7 @@ export function useChanges(topics: readonly Topic[], at: number, read: Reader["r
       clearTimeout(reader.timer);
       readers.delete(reader);
     };
-  }, [topics]);
+  }, [topics, every]);
   const { since, ended } = useSyncExternalStore(watch, () => stream, () => START);
   return { since: since ?? failing, ended };
 }

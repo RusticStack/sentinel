@@ -1,4 +1,4 @@
-import type { QueuedJob, WaitReason } from "@/api/work.ts";
+import type { WaitReason } from "@/api/work.ts";
 import { cores } from "../../lib/amounts.ts";
 import { bytes, words } from "../../lib/format.ts";
 
@@ -53,28 +53,4 @@ export function reasonOf(reason: WaitReason): Reason {
     default:
       return { text: WAITS[reason.code] ?? words(reason.code), stuck: false };
   }
-}
-
-export interface WaitingRun {
-  run: string;
-  repo: string;
-  age_ms: number;
-  reasons: (Reason & { jobs: number })[];
-}
-
-/** The queue by run, oldest first, with equal reasons counted: a run of forty jobs mostly waits for itself. */
-export function byRun(jobs: QueuedJob[]): WaitingRun[] {
-  const runs = new Map<string, WaitingRun>();
-  for (const { run, repo, age_ms, reason } of jobs) {
-    let waiting = runs.get(run);
-    if (!waiting) runs.set(run, (waiting = { run, repo, age_ms, reasons: [] }));
-    waiting.age_ms = Math.max(waiting.age_ms, age_ms);
-    const { text, stuck } = reasonOf(reason);
-    const same = waiting.reasons.find((each) => each.text === text);
-    if (same) same.jobs++;
-    else waiting.reasons.push({ text, stuck, jobs: 1 });
-  }
-  // What needs somebody comes first.
-  for (const { reasons } of runs.values()) reasons.sort((a, b) => Number(b.stuck) - Number(a.stuck));
-  return [...runs.values()].sort((a, b) => b.age_ms - a.age_ms);
 }

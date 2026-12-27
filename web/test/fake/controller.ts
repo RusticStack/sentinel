@@ -389,7 +389,13 @@ export function fakeController({ ugly }: { ugly?: Ugly } = {}): Fake {
     }
     else if (what === "me") Object.assign(state.me, input);
     else if (what === "account") Object.assign(state.account, input);
-    else if (what === "seen") return send(200, seen);
+    else if (what === "calm") {
+      // Nothing failed, everything has a machine, and nothing runs.
+      for (const [id, { run }] of state.runs) if (run.state !== "passed") state.runs.delete(id);
+      books.queue = Object.fromEntries(Object.keys(books.queue).map((slug) => [slug, { jobs: [], total: 0, paused: null }]));
+      books.workers = books.workers.filter((worker) => worker.connected);
+      touch();
+    } else if (what === "seen") return send(200, seen);
     else if (what === "office") {
       arrange(state, books, input);
       touch();

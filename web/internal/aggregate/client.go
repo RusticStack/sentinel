@@ -121,16 +121,25 @@ func (s *Server) address(r *http.Request) string {
 var unreadable = &Fault{http.StatusBadGateway, "unexpected", "The controller's answer could not be read."}
 
 // get reads one path into the parts of it that are asked for, or as it came into a `jsontext.Value`.
-func get[T any](r *reader, path string) (value T, fault *Fault) {
+func get[T any](r *reader, path string) (T, *Fault) {
+	var value, none T
+	if fault := r.into(path, &value); fault != nil {
+		return none, fault
+	}
+	return value, nil
+}
+
+// into is get for a value that is there already.
+func (r *reader) into(path string, value any) *Fault {
 	select {
 	case r.slots <- struct{}{}:
 		defer func() { <-r.slots }()
 	case <-r.ctx.Done():
-		return value, unreachable(r.ctx.Err())
+		return unreachable(r.ctx.Err())
 	}
 	request, err := http.NewRequestWithContext(r.ctx, http.MethodGet, r.controller+path, nil)
 	if err != nil {
-		return value, unreachable(err)
+		return unreachable(err)
 	}
 	request.Header.Set("Accept", "application/json")
 	request.Header.Set("Cookie", sessionCookie+"="+r.session)
@@ -139,7 +148,7 @@ func get[T any](r *reader, path string) (value T, fault *Fault) {
 	}
 	response, err := r.http.Do(request)
 	if err != nil {
-		return value, unreachable(err)
+		return unreachable(err)
 	}
 	defer response.Body.Close()
 	body := http.MaxBytesReader(nil, response.Body, maxBody)
@@ -149,20 +158,19 @@ func get[T any](r *reader, path string) (value T, fault *Fault) {
 			said.Code, said.Message = "unexpected", fmt.Sprintf("The controller answered with status %d.", response.StatusCode)
 		}
 		said.Status = response.StatusCode
-		return value, &said
+		return &said
 	}
-	if err := json.UnmarshalRead(body, &value); err != nil {
-		var none T
+	if err := json.UnmarshalRead(body, value); err != nil {
 		var broken net.Error
 		switch {
 		case errors.As(err, new(*http.MaxBytesError)):
-			return none, &Fault{http.StatusBadGateway, "too_large", "The controller's answer is too large to show here."}
+			return &Fault{http.StatusBadGateway, "too_large", "The controller's answer is too large to show here."}
 		case errors.As(err, &broken), r.ctx.Err() != nil:
-			return none, unreachable(err)
+			return unreachable(err)
 		}
-		return none, unreadable
+		return unreadable
 	}
-	return value, nil
+	return nil
 }
 
 func part[T any](r *reader, path string) Part[T] {

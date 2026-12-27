@@ -2,41 +2,6 @@ import { attemptId, FAILED, FAILED_ATTEMPT } from "../fake/data.ts";
 import { DRAINING_WORKER, HIDDEN_WORKER, REMOTE_WORKER } from "../fake/office.ts";
 import { expect, test } from "./base.ts";
 
-test("the queue says for every run why it waits, and what will not start by itself", async ({ page }) => {
-  await page.goto("/queue");
-  const row = page.getByRole("row", { name: /acme\/storefront-web/ });
-  await expect(row).toContainText("no worker is large enough, the closest is 16 cores short");
-  await expect(row).toContainText("2 jobs: waiting for other jobs of the run");
-  await expect(page.getByText("6 jobs waiting in 3 runs.")).toBeVisible();
-  await page.getByLabel("Organization").selectOption("dana");
-  await page.getByRole("button", { name: "Show" }).click();
-  await expect(page.getByText("Nothing is waiting.")).toBeVisible();
-  await expect(page).toHaveURL(/org=dana/);
-});
-
-test("a queue that could not be read is named and the others are shown", async ({ page, fake }) => {
-  // The sidebar reads the same queue.
-  await fake("break", { match: "queue?tenant=dana", times: 99 });
-  await page.goto("/queue");
-  await expect(page.getByText("Could not read the queue of dana.")).toBeVisible();
-  await expect(page.getByRole("row", { name: /acme\/app/ })).toBeVisible();
-  await fake("mend");
-  await page.getByRole("button", { name: "Try again" }).click();
-  await expect(page.getByText("Could not read")).toHaveCount(0);
-
-  await fake("break", { match: "/queue", times: 99 });
-  await page.reload();
-  await expect(page.getByText("Could not read the queue of acme.")).toBeVisible();
-  await expect(page.getByText("Nothing is waiting.")).toHaveCount(0);
-});
-
-test("a pause is said", async ({ page, fake }) => {
-  await fake("office", { set: { queue: { acme: { jobs: [], total: 0, paused: "disk_below_watermark" }, dana: { jobs: [], total: 0, paused: null } } } });
-  await page.goto("/queue");
-  await expect(page.getByText("No new work starts at the moment.")).toBeVisible();
-  await expect(page.getByText("the controller is short of disk space")).toBeVisible();
-});
-
 test("job durations lead to one job, and two of its attempts to a comparison", async ({ page }) => {
   await page.goto("/history");
   await page.getByLabel("Repository").selectOption("acme/app");
