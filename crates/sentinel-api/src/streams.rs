@@ -1432,8 +1432,8 @@ mod tests {
     #[test]
     fn a_silent_stream_says_that_it_lives() {
         let hub = Hub::new(QUICK);
-        let mut client = hub.open();
         let begun = Instant::now();
+        let mut client = hub.open();
         let text = read_until(&mut client, &["waiting", "\n:\n\n:\n\n"]);
         assert!(text.starts_with("HEAD\nevent: status\ndata: {\"state\":\"waiting\"}\n\n"));
         assert!(
