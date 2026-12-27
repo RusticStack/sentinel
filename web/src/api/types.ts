@@ -110,7 +110,7 @@ export interface FailureReason {
   line: number | null;
   /** With the labels the tool printed. */
   values: { label: string; value: string }[];
-  /** The line that states the error, counted from 1 in the whole log, and the frame it starts in. Null when no line does. */
+  /** The frame and the line, from 1 in the whole log, that state the error. Null when no line does. */
   log_seq: number | null;
   log_line: number | null;
   /** Where the output of the step stopped. */

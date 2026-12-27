@@ -131,7 +131,7 @@ export function uglify(state: World, books: Office, { workers = 40, repositories
     state.artifacts.set(made.id, []);
   };
 
-  const equal: Partial<FailureReason> = { kind: "values", step: { index: 1, id: "unit tests", outcome: "failed", exit_code: 101, signal: null }, message: "assertion `left == right` failed: a retried delivery must not start a second run", test: "delivery::tests::a_retry_starts_one_run", path: "crates/intake/src/delivery.rs", line: 214, values: [{ label: "left", value: "2" }, { label: "right", value: "1" }], log_seq: long.seq, log_line: long.line, group: "matrix" };
+  const equal: Partial<FailureReason> = { kind: "values", step: { index: 1, id: "unit tests", outcome: "failed", exit_code: 101, signal: null }, message: "assertion `left == right` failed: a retried delivery must not start a second run", test: "delivery::tests::a_retry_starts_one_run", path: "crates/intake/src/delivery.rs", line: 214, values: [{ label: "left", value: "2" }, { label: "right", value: "1" }], log_seq: long.seq, log_line: long.line, end_line: long.line, group: "matrix" };
   const cells = Array.from({ length: 32 }, (_, i): Planned => {
     const failed = [4, 11, 27].includes(i);
     const start = 41 + Math.floor(i / 6) * 22 + (i % 6);
@@ -244,6 +244,7 @@ export function uglify(state: World, books: Office, { workers = 40, repositories
       ...{ held_attempts: offline ? 0 : Math.ceil(busy / 4), held: part(offline ? 0 : busy), free: part(offline ? 0 : cores - busy), capacity: part(cores) },
     };
   });
+  for (const worker of books.workers) if (worker.capacity!.cpu_millis === 128_000 && worker.connected && worker.held.cpu_millis < 12_000) Object.assign(worker, { held: { cpu_millis: 32_000, memory_bytes: 128 * GIB, disk_bytes: 320 * GIB }, free: { cpu_millis: 96_000, memory_bytes: 384 * GIB, disk_bytes: 960 * GIB } });
   books.hosts = books.workers.map((worker): Host => {
     const size = { cpu_millis: worker.capacity!.cpu_millis, memory_bytes: worker.capacity!.memory_bytes, disk_bytes: worker.capacity!.disk_bytes! };
     return {
@@ -261,6 +262,5 @@ export function uglify(state: World, books: Office, { workers = 40, repositories
   // The machines are larger here, and the largest are taken.
   state.pipelines.set(LIVE, structuredClone(state.pipelines.get(LIVE)!));
   Object.assign(state.pipelines.get(LIVE)!.jobs.find(({ name }) => name === "build")!, { cpu_millis: 120_000, memory_bytes: 128 * GIB });
-  for (const worker of books.workers) if (worker.capacity!.cpu_millis === 128_000 && worker.connected && worker.held.cpu_millis < 12_000) Object.assign(worker, { held: { cpu_millis: 32_000, memory_bytes: 128 * GIB, disk_bytes: 320 * GIB }, free: { cpu_millis: 96_000, memory_bytes: 384 * GIB, disk_bytes: 960 * GIB } });
   state.pipelines.get(runId(4))!.jobs[0]!.cpu_millis = 144_000;
 }

@@ -55,7 +55,7 @@ test("so do their dialogs", async ({ page, fake }) => {
   await fake("office", { admin: true, platform: true, proven: false });
   const found: string[] = [];
   for (const [address, opener, entry] of [
-    [`/workers/${REMOTE_WORKER}`, "Remove build-1"],
+    [`/workers/${REMOTE_WORKER}`, "Actions for build-1", "Remove"],
     ["/organizations/acme/members", "Add people"],
     ["/organizations/acme/repositories/app", "Set access"],
     ["/organizations/acme/repositories/storefront-web", "Change"],

@@ -1,0 +1,213 @@
+import { DRAINING_WORKER, HIDDEN_WORKER, REMOTE_WORKER } from "../fake/office.ts";
+import { expect, test } from "./base.ts";
+
+test("workers are listed once with their state and load, and what no worker can run stands above them", async ({ page }) => {
+  await page.goto("/workers");
+  // acme and dana share the pool, so both organizations' answers have build-1.
+  await expect(page.getByRole("heading", { level: 1 })).toHaveText("16 of 32 cores are busy, one worker is offline and one job has nowhere to run");
+  await expect(page.getByRole("row", { name: /build-1/ })).toHaveCount(1);
+  await expect(page.getByRole("row", { name: /build-1/ })).toContainText("12 of 16");
+  await expect(page.getByRole("row", { name: /arm-1/ })).toContainText("Offline");
+  await expect(page.getByRole("list", { name: "Jobs that no worker can run" })).toContainText("No worker is large enough, the closest is 16 cores short");
+  await expect(page.getByRole("link", { name: "Add a worker" })).toHaveCount(0);
+  await page.getByRole("link", { name: "build-2" }).click();
+  await expect(page.locator("#main").getByText("Draining, 1 job left")).toBeVisible();
+  // Its controls and limits are the platform's.
+  await expect(page.getByRole("button", { name: "Take jobs again" })).toHaveCount(0);
+  await expect(page.getByRole("heading", { name: "Limits" })).toHaveCount(0);
+});
+
+test("workers that could not be read are not missing workers", async ({ page, fake }) => {
+  await fake("break", { match: "/workers", times: 99 });
+  await page.goto("/workers");
+  await expect(page.locator("#main").getByText("Could not read the workers of acme.")).toBeVisible();
+  await expect(page.getByText("No worker is connected")).toHaveCount(0);
+  await page.goto(`/workers/${REMOTE_WORKER}`);
+  await expect(page.locator("#main").getByText("Could not read the workers of acme.")).toBeVisible();
+});
+
+test("forty workers stay a small page", async ({ page, fake }) => {
+  await fake("ugly", { workers: 40 });
+  await page.goto("/workers");
+  await expect(page.getByRole("row")).toHaveCount(43);
+  expect(await page.locator("*").count()).toBeLessThan(1500);
+});
+
+test("the list follows its workers without a reload", async ({ page, fake }) => {
+  await page.goto("/workers");
+  await expect(page.getByRole("row", { name: /build-1/ })).toContainText("0.2.0");
+  await fake("calm", {});
+  await expect(page.getByRole("heading", { level: 1 })).toHaveText("16 of 32 cores are busy");
+  await expect(page.getByRole("row", { name: /arm-1/ })).toHaveCount(0);
+});
+
+test.describe("as a platform administrator", () => {
+  test.beforeEach(({ fake }) => fake("office", { admin: true, platform: true }));
+
+  test("a worker is drained and takes jobs again, from its page and from the list", async ({ page }) => {
+    await page.goto(`/workers/${REMOTE_WORKER}`);
+    await page.getByRole("button", { name: "Drain" }).click();
+    await expect(page.getByText("build-1 takes no new jobs.")).toBeVisible();
+    await expect(page.locator("#main").getByText("Draining, 3 jobs left")).toBeVisible();
+    await page.getByRole("button", { name: "Take jobs again" }).click();
+    await expect(page.getByRole("button", { name: "Drain" })).toBeVisible();
+    await page.goto("/workers");
+    await page.getByRole("button", { name: "Actions for build-1" }).click();
+    await page.getByRole("menuitem", { name: "Drain" }).click();
+    await expect(page.getByRole("row", { name: /build-1/ })).toContainText("Draining, 3 jobs left");
+  });
+
+  test("a refused drain says that nothing changed", async ({ page, fake }) => {
+    await page.goto(`/workers/${DRAINING_WORKER}`);
+    await fake("break", { match: "/undrain", status: 429, body: { code: "rate_limited", message: "controller busy; retry" } });
+    await page.getByRole("button", { name: "Take jobs again" }).click();
+    await expect(page.getByText("build-2 is still draining. The controller is busy.")).toBeVisible();
+  });
+
+  test("limits keep what was typed when they are refused", async ({ page, fake }) => {
+    await page.goto(`/workers/${REMOTE_WORKER}`);
+    const memory = page.getByLabel("Memory", { exact: true });
+    await memory.fill("lots");
+    await page.getByRole("button", { name: "Save limits" }).click();
+    await expect(memory).toBeFocused();
+    await expect(memory).toHaveAccessibleDescription(/Enter a number/);
+    expect(await fake("changes")).toEqual([]);
+    await memory.fill("32");
+    await page.getByLabel("Priority").fill("-5");
+    await page.getByRole("button", { name: "Save limits" }).click();
+    await expect(page.getByText("The limits of build-1 are saved.")).toBeVisible();
+    expect((await fake("changes"))[0].body).toEqual({ cpu_millis: null, memory_bytes: 32 * 2 ** 30, disk_bytes: null, priority: -5 });
+    await expect(page.getByRole("button", { name: "Save limits" })).toBeDisabled();
+    await page.reload();
+    await expect(memory).toHaveValue("32");
+  });
+
+  test("removing a worker says what it ends, and then what is left to do", async ({ page }) => {
+    await page.goto(`/workers/${REMOTE_WORKER}`);
+    await page.getByRole("button", { name: "Actions for build-1" }).click();
+    await page.getByRole("menuitem", { name: "Remove" }).click();
+    const dialog = page.getByRole("alertdialog");
+    await expect(dialog).toContainText("The 3 jobs it has are finished first. Then its identity is revoked for good");
+    await dialog.getByRole("button", { name: "Remove worker" }).click();
+    await expect(page.getByText("This worker is being removed")).toBeVisible();
+    await expect(page.getByRole("button", { name: "Drain" })).toHaveCount(0);
+  });
+
+  test("an outdated machine shows how to upgrade it, and any machine what changes its network", async ({ page }) => {
+    await page.goto(`/workers/${HIDDEN_WORKER}`);
+    await expect(page.locator("#main").getByText("sudo sentinel-worker upgrade")).toBeVisible();
+    await expect(page.locator("#main").getByText("can be seen by members of an organization that may use it")).toBeVisible();
+    await page.goto(`/workers/${REMOTE_WORKER}`);
+    await expect(page.getByRole("region", { name: "Network for jobs" })).toContainText("sudo sentinel-worker job-network egress --with-packages");
+  });
+
+  test("a machine is added with one command and followed to its first job", async ({ page, fake }) => {
+    await fake("office", { proven: false });
+    await page.goto("/workers");
+    await page.getByRole("link", { name: "Add a worker" }).click();
+    await page.getByLabel("Name").fill("build-9");
+    // Both answers have a price, so there is none before somebody gives it.
+    const create = page.getByRole("button", { name: "Create command" });
+    await expect(create).toBeDisabled();
+    await page.getByRole("radio", { name: /^Yes/ }).check();
+    await create.click();
+    const proof = page.getByRole("dialog", { name: "Confirm that it is you" });
+    await proof.getByLabel("Your password").fill("correct horse");
+    await proof.getByRole("button", { name: "Confirm" }).click();
+    const title = page.getByRole("heading", { level: 1 });
+    await expect(title).toHaveText("Run this command on the machine");
+    await expect(title).toBeFocused();
+    await expect(page.getByRole("region", { name: "Command that adds the worker" })).toContainText("install --name build-9 --job-network egress --with-packages <<'EOF'");
+    await expect(page.getByText("Waiting for the machine.")).toBeVisible();
+    await page.getByText("I prefer files").click();
+    await expect(page.getByRole("region", { name: "Commands for the files" })).toContainText("sudo sh install.sh install --name build-9 --job-network egress --with-packages < enrollment");
+    // The secret is on the page only: not in its address, not kept, and gone once it is of no use.
+    expect(page.url()).not.toContain("sntl_");
+    expect(await page.evaluate(() => JSON.stringify({ ...localStorage, ...sessionStorage }))).not.toContain("sntl_");
+    await fake("office", { enroll: "installing" });
+    await expect(title).toHaveText("The machine is installing the worker");
+    await expect(page.getByText("sntl_")).toHaveCount(0);
+    await fake("office", { enroll: "enrolled" });
+    await expect(title).toHaveText("Waiting for build-9 to connect");
+    await fake("office", { enroll: "unfit" });
+    await expect(title).toHaveText("build-9 is connected, but cannot run jobs");
+    await expect(page.locator("#main").getByText("systemctl status sentinel-worker")).toBeVisible();
+    await fake("office", { enroll: "connected" });
+    await expect(title).toHaveText("build-9 is ready for jobs");
+    await fake("office", { first: "running" });
+    await expect(page.getByText("build of acme/app is running")).toBeVisible();
+    await page.getByRole("link", { name: "Open worker" }).click();
+    await expect(title).toHaveText("build-9");
+    await expect(page.getByRole("region", { name: "Network for jobs" })).toContainText("Allowed");
+  });
+
+  test("a machine that does not come within a minute gets help", async ({ page }) => {
+    await page.clock.install();
+    await page.goto("/workers/add");
+    await page.getByRole("radio", { name: /^No/ }).check();
+    await page.getByRole("button", { name: "Create command" }).click();
+    await expect(page.getByText("Waiting for the machine.")).toBeVisible();
+    await expect(page.getByText("Nothing has come from the machine yet.")).toHaveCount(0);
+    await page.clock.runFor(65_000);
+    await expect(page.getByText("Nothing has come from the machine yet.")).toBeVisible();
+  });
+
+  test("an unused command can be withdrawn, and one that expired is replaced", async ({ page, fake }) => {
+    await page.goto("/workers/add");
+    const create = async () => {
+      await page.getByRole("radio", { name: /^No/ }).check();
+      await page.getByRole("button", { name: "Create command" }).click();
+      await expect(page.getByText("Waiting for the machine.")).toBeVisible();
+    };
+    await create();
+    await page.getByRole("button", { name: "Withdraw" }).click();
+    await expect(page.getByRole("heading", { level: 1 })).toHaveText("The command was withdrawn");
+    await page.getByRole("button", { name: "New command" }).click();
+    await create();
+    await fake("office", { enroll: "expired" });
+    await expect(page.getByRole("heading", { level: 1 })).toHaveText("The command expired unused");
+  });
+
+  test("a job that waits for the network answers the question", async ({ page, fake }) => {
+    await fake("office", { everything: true });
+    await page.goto("/workers/add");
+    await expect(page.getByRole("radio", { name: /^Yes/ })).toBeChecked();
+    await expect(page.getByRole("button", { name: "Create command" })).toBeEnabled();
+  });
+
+  test("the first worker brings its pool along", async ({ page, fake }) => {
+    await fake("office", { set: { pools: [], workers: [], hosts: [] } });
+    await page.goto("/workers");
+    await expect(page.getByRole("heading", { level: 1 })).toContainText("No worker is connected, so nothing can run");
+    await page.getByRole("link", { name: "Add a worker" }).click();
+    await expect(page.getByText("It will run the jobs of acme and dana")).toBeVisible();
+    await page.getByRole("radio", { name: /^No/ }).check();
+    await page.getByRole("button", { name: "Create command" }).click();
+    await expect(page.getByRole("heading", { level: 1 })).toHaveText("Run this command on the machine");
+    const paths = (await fake("changes")).map(({ path }: { path: string }) => path);
+    expect(paths).toEqual(["/admin/pools", "/admin/pools/pool_default/grants/acme", "/admin/pools/pool_default/grants/dana", "/admin/worker-enrollments"]);
+  });
+
+  test("wrong options are shown even when they are folded away", async ({ page }) => {
+    await page.goto("/workers/add");
+    await page.getByRole("radio", { name: /^No/ }).check();
+    await page.getByText("Limits, priority and expiry").click();
+    await page.getByLabel("Priority").fill("900");
+    await page.getByText("Limits, priority and expiry").click();
+    await page.getByRole("button", { name: "Create command" }).click();
+    await expect(page.getByLabel("Priority")).toBeFocused();
+    await expect(page.getByLabel("Priority")).toHaveAccessibleDescription(/The most is 100/);
+  });
+
+  test("a controller that is not ready for workers says what to change", async ({ page, fake }) => {
+    await fake("office", { set: { setup: { ready: false, problems: [{ code: "public_url", message: "set public_url to the controller's https:// address" }] } } });
+    await page.goto("/workers/add");
+    await expect(page.locator("#main").getByText("Set public_url to the controller's https:// address.")).toBeVisible();
+    await expect(page.getByRole("button", { name: "Create command" })).toHaveCount(0);
+  });
+});
+
+test("adding workers is not there for anybody else", async ({ page }) => {
+  expect((await page.goto("/workers/add"))!.status()).toBe(404);
+  expect((await page.goto("/platform"))!.status()).toBe(404);
+});

@@ -290,6 +290,9 @@ export interface PlatformAudit {
   next: number | null;
 }
 
+/** `egress`: jobs may use the network, and the worker has the label `egress`. */
+export type JobNetwork = "none" | "egress";
+
 /** What the platform approved for a machine. Null is no ceiling. */
 export interface HostPolicy {
   cpu_millis: number | null;

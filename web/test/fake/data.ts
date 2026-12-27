@@ -413,7 +413,7 @@ export function world(now = Date.now()): World {
       ],
       log_seq: 25,
       log_line: 30,
-      end_line: 38,
+      end_line: 34,
       group: "9f3c1a0be2d44c17",
     },
   ];

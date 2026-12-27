@@ -67,10 +67,10 @@ export function aroundLog({ frames, first_line, next_after }: LogPage, { step, l
     while (to > from && steps[to - 1] !== step.index) to--;
     if (from === to) [from, to] = [0, lines.length];
   }
-  const place = log_line ?? end_line;
-  const at = place === null ? to - 1 : Math.min(to - 1, Math.max(from, place - first_line));
+  const line = log_line ?? end_line;
+  const middle = line === null ? to - 1 : Math.min(to - 1, Math.max(from, line - first_line));
   // Most of what follows an error is what it led to; what came before it says where it was.
-  const end = Math.min(to, Math.max(from + count, at + 1 + Math.floor(count / 2)));
+  const end = Math.min(to, Math.max(from + count, middle + 1 + Math.floor(count / 2)));
   const start = Math.max(from, end - count);
   return {
     of: "log",
