@@ -99,6 +99,15 @@ scripts/verify/on-host.sh NAME '
   cargo test --locked --all-features -p sentinel-api --test web_browser -- --ignored the_web_interface'
 ```
 
+The fake controller only confirms what its authors believe. Before a release, and after a change of the API or of the pages that follow a run, drive a whole deployment as well: a new controller is set up in the browser, a worker with rootless Podman joins, and jobs that pass, fail, are canceled and find no worker come from pushes to a Git server over SSH. It needs the built interface, rootless Podman, `git`, `curl` and `sshd`, and removes everything it made. `KEEP=1` leaves it running at the end, to look around.
+
+```sh
+scripts/verify/on-host.sh NAME '
+  pnpm -C web install --frozen-lockfile && pnpm -C web build
+  cargo build --locked --all-features -p sentinel
+  node web/test/deployment.ts "$CARGO_TARGET_DIR/debug/sentinel"'
+```
+
 There is no Chromium for Linux on arm64 that they could use.
 
 ## What CI proves

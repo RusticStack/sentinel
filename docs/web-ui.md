@@ -80,7 +80,7 @@ A page is rendered on the server; a form or a button on it sends its change stra
 
 ## Running it
 
-Build on the architecture it runs on, with Node 22.18 or newer, pnpm and Go 1.25 or newer:
+Build on the architecture it runs on, with Node 22.18 or newer, pnpm and Go 1.27 or newer:
 
 ```sh
 pnpm install --frozen-lockfile
@@ -136,7 +136,8 @@ The parts in `web/src/components/ui` come from shadcn/ui and are ours since: a b
 | `go -C web test ./internal/...` | The aggregate against a fake controller |
 | `pnpm -C web build && pnpm -C web test:browser` | Flows in Chromium against the fake controller in `web/test/fake` |
 | `pnpm -C web budget` | Client script of every page; the limit for each is 178,823 bytes gzip |
-| `cargo test -p sentinel-api --test web_browser -- --ignored` | The built interface against a real controller, and every response it reads against `src/api/types.ts` |
+| `cargo test -p sentinel-api --test web_browser -- --ignored` | The built interface against a real controller, and every response it reads against the types in `src/api` |
+| `node web/test/deployment.ts BINARY` | A whole deployment with real jobs, from its setup on; [before a release](development.md#tests-that-need-more-than-a-toolchain) |
 
 `node web/test/serve.ts` serves the built interface with the fake controller for a look around, `node web/test/dev.ts` does so with `next dev`, `UGLY=1` gives either of them the data that pages break on, and `node web/test/shots.ts <directory>` takes pictures of every page.
 
