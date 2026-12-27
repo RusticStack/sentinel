@@ -4,7 +4,7 @@ import type { GithubApp } from "@/api/types";
 import { Problem } from "@/components/page/load";
 import { PageHead } from "@/components/page/page-head";
 import { Fact, Facts, Section } from "@/components/page/section";
-import { Note } from "@/components/page/signed-out";
+import { Note } from "@/components/page/note";
 import { Wizard } from "@/components/page/wizard";
 import { TopBar } from "@/components/shell/top-bar";
 import { CreateApp } from "@/features/github-app/create";

@@ -9,7 +9,7 @@ import { FormProblem } from "@/components/form/form-problem";
 import { ForAccount, NewPassword } from "@/components/form/password";
 import { type Problems, useForm } from "@/components/form/use-form";
 import { Phase } from "@/components/page/phase";
-import { Note } from "@/components/page/signed-out";
+import { Note } from "@/components/page/note";
 import { Wizard } from "@/components/page/wizard";
 import { Button, buttonVariants } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";

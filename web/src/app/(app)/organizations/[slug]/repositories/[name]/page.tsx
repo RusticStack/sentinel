@@ -7,7 +7,7 @@ import { Problem, sentence } from "@/components/page/load";
 import { WithRail } from "@/components/page/layouts";
 import { PageHead } from "@/components/page/page-head";
 import { Fact, Facts, Section } from "@/components/page/section";
-import { Note } from "@/components/page/signed-out";
+import { Note } from "@/components/page/note";
 import { Refresh } from "@/components/shell/changes";
 import { TopBar } from "@/components/shell/top-bar";
 import { StateGlyph } from "@/components/state";
