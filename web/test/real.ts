@@ -122,7 +122,7 @@ try {
       ["/history?repo=acme/app", "Job durations"],
       ["/history/flaky?repo=acme/app", "Flaky tests"],
       ["/history/search?repo=acme/app&q=line", "Log search"],
-      ...["members", "invitations", "repositories", "repositories/app", "secrets", "secrets?repo=app", "service-accounts", "storage", "runner", "sync", "activity"].map((section) => [`/organizations/acme/${section}`, "acme"]),
+      ...["members", "invitations", "repositories", "repositories/app", "secrets", "secrets?repo=app", "service-accounts", "storage", "runner", "activity"].map((section) => [`/organizations/acme/${section}`, "acme"]),
       ...["", "/applications", "/registration", "/pools", "/storage", "/audit"].map((section) => [`/platform${section}`, "Platform"]),
     ] as [string, string][]) {
       await page.goto(address);
@@ -205,8 +205,7 @@ try {
     await section.getByRole("button", { name: "Turn it on" }).click();
     const codes = page.getByRole("dialog", { name: "Save your recovery codes" });
     const recovery = (await codes.getByRole("listitem").first().textContent())!;
-    await codes.getByLabel("I have saved them").check();
-    await codes.getByRole("button", { name: "Done" }).click();
+    await codes.getByRole("button", { name: "I have stored them" }).click();
     await expect(section.getByText("10 recovery codes left.")).toBeVisible();
 
     // A session that has just begun has proved nothing beyond the password.
@@ -221,8 +220,7 @@ try {
     await page.getByRole("button", { name: "Confirm", exact: true }).click();
     const fresh = page.getByRole("dialog", { name: "Your new recovery codes" });
     await expect(fresh.getByRole("listitem")).toHaveCount(10);
-    await fresh.getByLabel("I have saved them").check();
-    await fresh.getByRole("button", { name: "Done" }).click();
+    await fresh.getByRole("button", { name: "I have stored them" }).click();
   });
   await step("the links' pages say what a wrong link is", async () => {
     await page.goto(`/verify-email#token=${"0a".repeat(32)}`);
@@ -289,7 +287,7 @@ async function contract() {
     ["LogPage", `/attempts/${config.failed_attempt}/logs?line=9007199254740991&limit=1`],
     ["LogMatches", `/attempts/${config.failed_attempt}/logs/search?q=TestNoise1&limit=2`],
   ];
-  // The shapes of `work.ts` and `administration.ts`.
+  // The shapes of `work.ts`, `administration.ts` and `sources.ts`.
   const repo = "/tenants/acme/repos/app";
   const work: [type: string, path: string][] = [
     ["Queue", "/queue?tenant=acme"],
@@ -305,7 +303,6 @@ async function contract() {
     ["Organization", "/tenants/acme/settings"],
     ["Members", "/tenants/acme/members"],
     ["Invitations", "/tenants/acme/invitations"],
-    ["Source", `${repo}/source`],
     ["Secrets", "/tenants/acme/secrets"],
     ["SecretBindings", "/tenants/acme/secret-bindings?repo=app"],
     ["Storage", "/tenants/acme/storage"],
@@ -322,6 +319,11 @@ async function contract() {
     ["Backups", "/admin/backups"],
     ["PlatformAudit", "/admin/audit?limit=5"],
   ];
+  const sources: [type: string, path: string][] = [
+    ["Source", `${repo}/source`],
+    ["Installations", "/tenants/acme/github/installations"],
+    ["Deliveries", `${repo}/deliveries?limit=5`],
+  ];
   const read = (module: string, list: [string, string][]) => Promise.all(list.map(async ([type, at]): Promise<Answer> => [module, type, await json(`/api/v1${at}`)]));
   const told = [
     ...(await events(`/runs/${run}/events`, "run")),
@@ -332,6 +334,7 @@ async function contract() {
     ...(await read("types", reads)),
     ...(await read("work", work)),
     ...(await read("administration", administration)),
+    ...(await read("sources", sources)),
     ["aggregate", "RunDetails", await json(`/aggregate/run/${run}`)],
     ...told.map(([name, data]): Answer => ["types", EVENTS[name]!, JSON.parse(data)]),
   ]);

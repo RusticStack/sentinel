@@ -44,19 +44,6 @@ export interface Invitations {
   invitations: Invitation[];
 }
 
-export type Source =
-  | { bound: false }
-  | {
-      bound: true;
-      remote: string;
-      allowed_refs: string[];
-      pipeline_path: string;
-      trust_pinned: boolean;
-      version: number;
-      revoked: boolean;
-      github_repository_id: number | null;
-    };
-
 export interface Secret {
   id: string;
   tenant: string;

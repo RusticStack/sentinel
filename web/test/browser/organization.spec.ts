@@ -1,7 +1,10 @@
+import type { Page } from "@playwright/test";
 import { BOT, NEWCOMER } from "../fake/office.ts";
 import { expect, test } from "./base.ts";
 
 const org = (section = "") => `/organizations/acme${section}`;
+/** The page as it is seen: what a server streams stands outside of it until it is put in its place. */
+const main = (page: Page) => page.locator("#main");
 
 test("a member sees the pages that are for members", async ({ page }) => {
   await page.goto("/organizations");
@@ -37,10 +40,13 @@ test("an organization is created, and a refused name is told at the field", asyn
   await expect(page.getByRole("heading", { name: "my-team", level: 1 })).toBeVisible();
 });
 
-test("the sync state shows what is behind", async ({ page }) => {
+test("the repositories say what GitHub has not been told, and the page for that alone leads to them", async ({ page }) => {
   await page.goto(org("/sync"));
-  await expect(page.getByText("1 repository is more than a minute behind.")).toBeVisible();
-  await expect(page.getByRole("row", { name: /storefront-web/ })).toContainText("3 waiting, the oldest for 9 min");
+  await expect(page).toHaveURL(/\/organizations\/acme\/repositories$/);
+  await expect(main(page).getByText("1 more than a minute behind on GitHub.")).toBeVisible();
+  await expect(page.getByRole("row", { name: /storefront-web/ })).toContainText("3 results and 1 event waiting for 9 min");
+  // The one that waits stands above the others.
+  await expect(page.getByRole("row").nth(2)).toContainText("storefront-web");
 });
 
 test.describe("as an administrator", () => {
@@ -55,13 +61,12 @@ test.describe("as an administrator", () => {
       ["/secrets", "/secrets", "the secrets"],
       ["/storage", "/storage", "the storage of acme"],
       ["/runner", "/runner-mode", "whether it is on"],
-      ["/sync", "/sync", "the sync state of acme"],
       ["/activity", "/audit", "the activity of acme"],
     ] as const) {
       await fake("mend");
       await fake("break", { match, times: 9 });
       await page.goto(org(section));
-      await expect(page.getByText(`Could not read ${what}.`)).toBeVisible();
+      await expect(main(page).getByText(`Could not read ${what}.`)).toBeVisible();
     }
   });
 
@@ -231,7 +236,7 @@ test.describe("as an administrator", () => {
   test("the members can come from GitHub once it is connected", async ({ page, fake }) => {
     await fake("office", { set: { domains: ["example.test"] } });
     await page.goto(org("/members"));
-    await expect(page.getByText("Whoever confirms an address at example.test joins as a reader.")).toBeVisible();
+    await expect(main(page).getByText("Whoever confirms an address at example.test joins as a reader.")).toBeVisible();
     const choose = async () => {
       await page.getByRole("button", { name: "Change who may join" }).click();
       await page.getByRole("radio", { name: /^GitHub decides/ }).check();
@@ -248,29 +253,19 @@ test.describe("as an administrator", () => {
 
   test("access to a repository starts from nothing chosen", async ({ page, fake }) => {
     await page.goto(org("/repositories"));
-    await page.getByRole("link", { name: "app", exact: true }).click();
-    await expect(page.getByText("https://github.com/acme/app.git")).toBeVisible();
-    for (const option of await page.getByRole("radio").all()) await expect(option).not.toBeChecked();
-    await page.getByLabel("Member").selectOption({ label: "Rui Tavares" });
-    await page.getByRole("button", { name: "Replace access" }).click();
-    await expect(page.getByText("Choose what they may do.")).toBeVisible();
+    await page.getByRole("table").getByRole("link", { name: "app", exact: true }).click();
+    await page.getByRole("button", { name: "Set access" }).click();
+    const dialog = page.getByRole("dialog");
+    for (const option of await dialog.getByRole("radio").all()) await expect(option).not.toBeChecked();
+    await dialog.getByLabel("Member").selectOption({ label: "Rui Tavares" });
+    await dialog.getByRole("button", { name: "Replace access" }).click();
+    await expect(dialog.getByText("Choose what they may do.")).toBeVisible();
     expect(await fake("changes")).toEqual([]);
-    await page.getByRole("radio", { name: /^Read and run/ }).check();
-    await page.getByRole("checkbox", { name: /set the repository's secrets/ }).check();
-    await page.getByRole("button", { name: "Replace access" }).click();
+    await dialog.getByRole("radio", { name: /^Read and run/ }).check();
+    await dialog.getByRole("checkbox", { name: /set the repository's secrets/ }).check();
+    await dialog.getByRole("button", { name: "Replace access" }).click();
     await expect(page.getByText("Rui Tavares has the new access.")).toBeVisible();
     expect((await fake("changes"))[0].body).toEqual({ access: ["read", "run", "secrets"] });
-  });
-
-  test("a repository that is not connected, or no longer, says so", async ({ page }) => {
-    await page.goto(org("/repositories/storefront-web"));
-    await expect(page.getByText("This connection was revoked.")).toBeVisible();
-    await page.goto(org("/repositories/infrastructure"));
-    await expect(page.getByText("It is not connected to a Git server yet")).toBeVisible();
-    await page.goto(org("/repositories"));
-    await page.getByLabel("Name").fill("app");
-    await page.getByRole("button", { name: "Add repository" }).click();
-    await expect(page.getByLabel("Name")).toHaveAccessibleDescription(/There is a repository with this name already/);
   });
 
   test("a secret goes in and never comes out", async ({ page, fake }) => {
@@ -376,8 +371,8 @@ test.describe("as an administrator", () => {
     storage.notice = { threshold_percent: 80, used_bytes: 81 * 2 ** 30, limit_bytes: 100 * 2 ** 30, delivery: "in_app", notified_ms: Date.now() - 60_000 };
     await fake("office", { set: { storage } });
     await page.goto(org());
-    await expect(page.getByText("Storage is running out.")).toBeVisible();
-    await expect(page.getByText("81 GiB of 100 GiB were used")).toBeVisible();
+    await expect(main(page).getByText("Storage is running out.")).toBeVisible();
+    await expect(main(page).getByText("81 GiB of 100 GiB were used")).toBeVisible();
   });
 
   test("runner mode is turned on, off, and refused with what is missing", async ({ page, fake }) => {

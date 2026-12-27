@@ -19,13 +19,13 @@ import type {
   RunnerMode,
   Secret,
   SecretBinding,
-  Source,
   Storage,
   StorageClasses,
   StorageLimits,
   StoragePolicy,
   WorkerSetup,
 } from "../../src/api/administration.ts";
+import { createFrom, installationRoute, type Reply, sourceRoute, type Sources, sources } from "./sources.ts";
 import type { Grant } from "../../src/api/types.ts";
 import type { Comparison, Durations, FlakyTests, JobDurations, QueuedJob, RepositoryMatch, RepositorySync, Sample, Worker } from "../../src/api/work.ts";
 import { attemptId, FAILED, FAILED_ATTEMPT, LIVE, PASSED, runId, type World } from "./data.ts";
@@ -55,7 +55,7 @@ export interface Office {
   /** Of addresses whose people join acme by themselves. */
   domains: string[];
   settings: Record<string, Omit<Organization, "role">>;
-  sources: Record<string, Source>;
+  sources: Sources;
   secrets: Record<string, Secret[]>;
   allowed: Record<string, string[]>;
   bindings: SecretBinding[];
@@ -258,10 +258,7 @@ export function office(now = Date.now()): Office {
       acme: { slug: "acme", kind: "organization", membership: "app", github_installation: false, created_ms: now - 200 * DAY },
       dana: { slug: "dana", kind: "personal", membership: "app", github_installation: false, created_ms: now - 190 * DAY },
     },
-    sources: {
-      app: { bound: true, remote: "https://github.com/acme/app.git", allowed_refs: ["refs/heads/*", "refs/tags/v*"], pipeline_path: ".sentinel.yml", trust_pinned: true, version: 3, revoked: false, github_repository_id: 41_002 },
-      "storefront-web": { bound: true, remote: "ssh://git@git.example.test/acme/storefront-web.git", allowed_refs: ["refs/heads/main"], pipeline_path: ".sentinel.yml", trust_pinned: true, version: 1, revoked: true, github_repository_id: null },
-    },
+    sources: sources(now),
     secrets: {
       "": [secret(1, "NPM_TOKEN", null, 4), secret(2, "REGISTRY_LOGIN", null)],
       app: [secret(3, "DEPLOY_KEY", "repo_app", 2), secret(4, "OLD_TOKEN", "repo_app", 6, false)],
@@ -400,7 +397,7 @@ export interface Asked {
 }
 
 /** Changes the controller makes only for somebody who proved again that it is them. */
-const PRIVILEGED = [/\/service-accounts/, /worker-enrollments/, /\/admin\/workers\//, /\/(suspend|reactivate)$/, /\/admin\/policy$/];
+const PRIVILEGED = [/\/service-accounts/, /worker-enrollments/, /\/admin\/workers\//, /\/(suspend|reactivate)$/, /\/admin\/(policy|settings)$/, /\/github\/installations\//, /\/source(\/hook-token)?$/, /\/pipeline\/pull-request$/];
 
 /** Answers a request about this part, or says that it is not for it. */
 export function handle(state: World, it: Office, { method, parts, query, body, headers, send, refuse }: Asked): boolean {
@@ -413,9 +410,11 @@ export function handle(state: World, it: Office, { method, parts, query, body, h
   const ok = (value: unknown = { ok: true }, status = 200) => (send(status, value), true);
   const invalid = (message: string) => (refuse(400, "invalid_request", message), true);
 
+  const answer = ({ status, body: said }: Reply) => (send(status, said), true);
+
   const change = method !== "GET";
   if (change) it.changes.push({ method, path, body, headers: { "if-match": headers["if-match"], "idempotency-key": headers["idempotency-key"] } });
-  const needsProof = change && (PRIVILEGED.some((each) => each.test(path)) || body?.role === "admin" || (area === "tenants" && state.me.super_admin && roleIn(a) !== "admin" && ["members", "invitations", "membership-source"].includes(b)));
+  const needsProof = change && ((PRIVILEGED.some((each) => each.test(path)) && !(b === "github" && method === "PUT") && !(d === "source" && !e && method === "DELETE")) || (b === "repos" && !c && Boolean(body?.source)) || body?.role === "admin" || (area === "tenants" && state.me.super_admin && roleIn(a) !== "admin" && ["members", "invitations", "membership-source"].includes(b)));
 
   if (area === "queue" || (area === "workers" && !a)) {
     const slug = query.get("tenant")!;
@@ -477,6 +476,7 @@ export function handle(state: World, it: Office, { method, parts, query, body, h
       return ok({ enabled: body.enabled, refused: body.enabled ? ["https://github.com/acme/handbook"] : [] });
     }
     if (b === "repos") return repository();
+    if (b === "github" && c !== "installation-url") return !admin ? denied() : a !== "acme" ? ok({ installations: [], repositories: [], truncated: false }) : answer(installationRoute(it.sources, state.repositories[a]!, method, c, d, query, body));
     if (b === "secrets" || b === "secret-bindings") return secrets();
     if (!admin) return denied();
     if (b === "storage") return ok(it.storage);
@@ -537,11 +537,14 @@ export function handle(state: World, it: Office, { method, parts, query, body, h
     if (!c) {
       if (!admin) return denied();
       if (repos.some(({ name }) => name === body.name)) return refuse(409, "conflict", "repository name already taken"), true;
+      const refused = body.source ? createFrom(it.sources, body.name, body.source) : null;
+      if (refused) return answer(refused);
       repos.push({ id: `repo_${body.name}`, name: body.name });
       return ok({ id: `repo_${body.name}`, name: body.name }, 201);
     }
     if (!repos.some(({ name }) => name === c)) return missing();
-    if (d === "source") return ok(it.sources[c] ?? { bound: false });
+    const reply = sourceRoute(it.sources, c, method, d, e, body, admin);
+    if (reply) return answer(reply);
     if (d === "grants") return admin ? ok({ user: e, access: body.access }) : missing();
     if (d === "storage") {
       const repo = it.storage.repos.find(({ name }) => name === c)!;
@@ -640,6 +643,10 @@ export function handle(state: World, it: Office, { method, parts, query, body, h
       if (!b) return ok({ pending: it.applications });
       it.applications = it.applications.filter(({ user }) => user !== b);
       return ok({ user: b, approved: c === "approve" });
+    }
+    if (a === "settings") {
+      if (change) it.sources.destinations = body.source_destinations ?? it.sources.destinations;
+      return ok({ settings: { source_destinations: it.sources.destinations } });
     }
     if (a === "policy") return change ? ok((it.policy = body)) : ok(it.policy);
     if (a === "storage") return ok(it.platformStorage);

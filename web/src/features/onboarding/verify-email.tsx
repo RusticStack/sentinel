@@ -2,20 +2,23 @@
 import { useEffect, useRef, useState } from "react";
 import { explain, post, postPublic } from "@/api/browser";
 import type { Accepted, Delivery } from "@/api/types";
+import { BusyButton } from "@/components/form/busy-button";
+import { Field } from "@/components/form/field";
+import { FormProblem } from "@/components/form/form-problem";
+import { CurrentPassword } from "@/components/form/password";
+import { useForm } from "@/components/form/use-form";
+import { Lead, Phase, Reading } from "@/components/page/phase";
+import { buttonVariants } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { Link } from "@/components/ui/link";
 import { emailProblem } from "@/lib/fields";
 import { tooMany } from "@/lib/format";
 import { takeFragmentToken } from "@/lib/one-time";
-import { Button, buttonLook } from "@/ui/button";
-import { Callout } from "@/ui/callout";
-import { Field } from "@/ui/field";
-import { CurrentPassword, FormProblem, useForm } from "@/ui/form";
-import { Link } from "@/ui/link";
-import { PhaseTitle } from "@/ui/phase-title";
 import { CheckEmail } from "./check-email";
 
-type Phase = "reading" | "ready" | "confirmed" | "joined" | "spent" | "ask";
+type Stage = "reading" | "ready" | "confirmed" | "joined" | "spent" | "ask";
 
-const TITLES: Record<Phase, string> = {
+const TITLES: Record<Stage, string> = {
   reading: "Confirm your address",
   ready: "Confirm your address",
   confirmed: "Your address is confirmed",
@@ -28,43 +31,36 @@ const TITLES: Record<Phase, string> = {
 export type Reader = { name: string; pending: string | null } | null;
 
 export function VerifyEmail({ me }: { me: Reader }) {
-  const [phase, setPhase] = useState<Phase>("reading");
+  const [phase, setPhase] = useState<Stage>("reading");
   const token = useRef<string | null>(null);
   useEffect(() => {
     token.current = takeFragmentToken("verification") ?? token.current;
     setPhase(token.current ? "ready" : "ask");
   }, []);
   return (
-    <>
-      <PhaseTitle>{TITLES[phase]}</PhaseTitle>
-      <div className="mt-3 space-y-4">
+    <Phase title={TITLES[phase]}>
         {phase === "ready" ? (
           <ConfirmForm me={me} token={token} onDone={setPhase} />
         ) : phase === "confirmed" || phase === "joined" ? (
           <>
             <p>{phase === "joined" ? "The address is confirmed and the invitation is accepted. You now belong to the organization." : "It is now how you sign in and receive invitations."}</p>
-            <Link href={me ? "/" : "/login?reason=confirmed"} className={buttonLook("primary", "w-full")}>
-              {me ? "Go to runs" : "Sign in"}
+            <Link href={me ? "/" : "/login?reason=confirmed"} className={buttonVariants({ variant: "primary", size: "lg", className: "w-full" })}>
+              {me ? "Go to the overview" : "Sign in"}
             </Link>
           </>
         ) : phase === "reading" ? (
-          <p role="status" className="text-quiet">
-            Reading the link…
-          </p>
+          <Reading>Reading the link…</Reading>
         ) : (
           <>
-            {phase === "spent" ? (
-              <p>A link works once and for 24 hours, and a newer one replaces it. If you confirmed the address already, sign in. Otherwise ask for a new link.</p>
-            ) : null}
+            {phase === "spent" ? <Lead>A link works once and for 24 hours, and a newer one replaces it. If you confirmed the address already, sign in. Otherwise ask for a new link.</Lead> : null}
             <Resend me={me} />
           </>
         )}
-      </div>
-    </>
+    </Phase>
   );
 }
 
-function ConfirmForm({ me, token, onDone }: { me: Reader; token: { current: string | null }; onDone: (phase: Phase) => void }) {
+function ConfirmForm({ me, token, onDone }: { me: Reader; token: { current: string | null }; onDone: (phase: Stage) => void }) {
   // A mailbox alone proves nothing: anybody can sign up with somebody else's address. The account's own session does.
   const [asks, setAsks] = useState(!me);
   const { form, busy, problems } = useForm(async ({ password = "" }) => {
@@ -84,21 +80,21 @@ function ConfirmForm({ me, token, onDone }: { me: Reader; token: { current: stri
     return { form: "This link belongs to another account than the one you are signed in to. Enter that account's password to confirm its address." };
   });
   return (
-    <form {...form} className="space-y-4">
+    <form {...form} className="flex flex-col gap-4">
       {asks ? (
         <>
-          <p>Enter the password you chose for this account. It shows that the account is yours, and not only the mailbox.</p>
-          <CurrentPassword label="Password" name="password" error={problems.password} />
+          <Lead>Enter the password you chose for this account. It shows that the account is yours, and not only the mailbox.</Lead>
+          <CurrentPassword large label="Password" name="password" error={problems.password} />
         </>
       ) : (
-        <p>
-          Confirm the address for the account you are signed in to, <strong className="break-words">{me?.name}</strong>.
-        </p>
+        <Lead>
+          Confirm the address for the account you are signed in to, <strong className="font-medium text-foreground wrap-anywhere">{me?.name}</strong>.
+        </Lead>
       )}
       <FormProblem>{problems.form}</FormProblem>
-      <Button type="submit" look="primary" busy={busy} className="w-full">
+      <BusyButton type="submit" variant="primary" size="lg" busy={busy} className="mt-1 w-full">
         {busy ? "Confirming…" : "Confirm my address"}
-      </Button>
+      </BusyButton>
     </form>
   );
 }
@@ -120,31 +116,31 @@ function Resend({ me }: { me: Reader }) {
   });
   if (sent) {
     return (
-      <Callout role="status">
+      <div role="status" className="border-t pt-4">
         <CheckEmail {...sent} />
-      </Callout>
+      </div>
     );
   }
   if (me && !me.pending) return <p>No address of the account you are signed in to is waiting for confirmation.</p>;
   return (
-    <form {...form} className="space-y-4">
+    <form {...form} className="flex flex-col gap-4">
       {me ? (
-        <p>
-          A new link goes to <strong className="break-words">{me.pending}</strong>.
-        </p>
+        <Lead>
+          A new link goes to <strong className="font-medium text-foreground wrap-anywhere">{me.pending}</strong>.
+        </Lead>
       ) : (
         <>
-          <p>Enter what you signed up with. The link goes to that address.</p>
+          <Lead>Enter what you signed up with. The link goes to that address.</Lead>
           <Field label="Email address" error={problems.email}>
-            {(wiring) => <input {...wiring} name="email" type="email" autoComplete="username" autoCapitalize="none" spellCheck={false} className="field" />}
+            {(wiring) => <Input large {...wiring} name="email" type="email" autoComplete="username" autoCapitalize="none" spellCheck={false} />}
           </Field>
-          <CurrentPassword label="Password" name="password" error={problems.password} />
+          <CurrentPassword large label="Password" name="password" error={problems.password} />
         </>
       )}
       <FormProblem>{problems.form}</FormProblem>
-      <Button type="submit" look="primary" busy={busy} className="w-full">
+      <BusyButton type="submit" variant="primary" size="lg" busy={busy} className="mt-1 w-full">
         {busy ? "Sending…" : "Send a new link"}
-      </Button>
+      </BusyButton>
     </form>
   );
 }

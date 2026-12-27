@@ -28,7 +28,7 @@ export function ShowOnce({ secrets, file, done, onDone }: ShowOnceProps) {
 
   return (
     <div className="flex flex-col gap-4">
-      <ul className={`rounded-md border bg-well px-3 py-2.5 font-mono text-xs leading-5 select-all ${secrets.length > 1 ? "grid grid-cols-2 gap-x-6" : ""}`}>
+      <ul className={`rounded-md border bg-well px-3 py-2.5 font-mono text-xs leading-5 select-all ${secrets.length > 1 && secrets.every(({ length }) => length <= 24) ? "grid grid-cols-2 gap-x-6" : ""}`}>
         {secrets.map((secret) => (
           <li key={secret} className="break-all whitespace-pre-wrap">
             {secret}

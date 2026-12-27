@@ -2,7 +2,7 @@
 import { useState } from "react";
 import { FormRow } from "@/components/form/form-row";
 import { SaveBar } from "@/components/form/save-bar";
-import { Wizard } from "@/components/page/layouts";
+import { Wizard } from "@/components/page/wizard";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";

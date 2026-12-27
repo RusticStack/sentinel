@@ -7,7 +7,7 @@ export async function get<T>(path: string, signal?: AbortSignal): Promise<Loaded
 }
 
 export interface Change {
-  method?: "POST" | "PUT" | "DELETE";
+  method?: "POST" | "PUT" | "PATCH" | "DELETE";
   body?: unknown;
   /** Sent as it is instead of `body`: the value of a secret. */
   raw?: string;

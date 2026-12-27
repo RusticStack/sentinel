@@ -65,17 +65,13 @@ test("a recovery code confirms as well, and the proof lasts", async ({ page, fak
   await page.getByLabel("Recovery code").fill("K7WM0-9QXT0");
   await page.getByRole("button", { name: "Confirm", exact: true }).click();
 
-  const codes = page.getByRole("dialog", { name: "Your new recovery codes" });
+  const codes = page.getByRole("region", { name: "Store your recovery codes" });
   await expect(codes.getByRole("listitem")).toHaveCount(10);
-  for (let i = 0; i < 3; i++) await page.keyboard.press("Escape");
-  await expect(codes).toBeVisible();
-  await codes.getByRole("button", { name: "Done" }).click();
-  await expect(codes.getByText("Save them first.")).toBeVisible();
+  await expect(codes.getByRole("heading")).toBeFocused();
   const download = page.waitForEvent("download");
   await codes.getByRole("button", { name: "Download" }).click();
   expect((await download).suggestedFilename()).toBe("sentinel-recovery-codes.txt");
-  await codes.getByLabel("I have saved them").check();
-  await codes.getByRole("button", { name: "Done" }).click();
+  await codes.getByRole("button", { name: "I have stored them" }).click();
   await expect(codes).toBeHidden();
   await expect(page.getByText("10 recovery codes left.")).toBeVisible();
 
@@ -99,9 +95,8 @@ test("an authenticator app is set up with its key and a first code", async ({ pa
   await expect(code).toHaveAccessibleDescription(/not accepted/);
   await code.fill(CODE);
   await page.keyboard.press("Enter");
-  const codes = page.getByRole("dialog", { name: "Save your recovery codes" });
-  await codes.getByLabel("I have saved them").check();
-  await codes.getByRole("button", { name: "Done" }).click();
+  const codes = page.getByRole("region", { name: "Store your recovery codes" });
+  await codes.getByRole("button", { name: "I have stored them" }).click();
   await expect(section.getByText("10 recovery codes left.")).toBeVisible();
 });
 
@@ -202,7 +197,7 @@ for (const theme of ["light", "dark"] as const) {
       found.push(...(await audit(page, "key")));
       await page.getByLabel("Code from the app").fill(CODE);
       await page.getByRole("button", { name: "Turn it on" }).click();
-      await expect(page.getByRole("dialog")).toBeVisible();
+      await expect(page.getByRole("region", { name: "Store your recovery codes" })).toBeVisible();
       found.push(...(await audit(page, "recovery codes")));
       await fake("me", { stepped_up: false });
       await page.reload();
