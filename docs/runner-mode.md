@@ -20,10 +20,10 @@ In a private repository the same risk remains if its Actions settings let workfl
    job_network = "egress"
 
    [runner]
-   image = "ghcr.io/rusticstack/sentinel-runner-ubuntu-2404@sha256:<digest>"
+   image = "ghcr.io/acme/sentinel-runner-ubuntu-2404@sha256:<digest>"
    ```
 
-   The [runner images](runner-images.md) page says which tools an image has and how to build one. The worker fetches it when it starts; `runner_image_ready` in its log says that it can take jobs.
+   The [runner images](runner-images.md) page says which tools an image has and how to build one; there is no published one yet. The worker fetches it when it starts; `runner_image_ready` in its log says that it can take jobs.
 3. **Allow it on GitHub.** The [GitHub App](github-app.md#runner-mode-permissions) needs two more permissions. If one is missing, the next step names it.
 4. **Switch it on** on the organization's runner page. It is refused when none of its repositories is private, and lists the ones it will not serve.
 5. **Change the workflows**, below.
