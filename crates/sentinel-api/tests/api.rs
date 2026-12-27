@@ -2608,7 +2608,13 @@ fn publish_report_artifact(
     let offer = d
         .store
         .writer()
-        .write(move |tx| dispatch::place(tx, worker, pool, dispatch::DEFAULT_LEASE_MS, now))
+        .write(move |tx| {
+            let offer = dispatch::place(tx, worker, pool, dispatch::DEFAULT_LEASE_MS, now)?;
+            if let Some(offer) = &offer {
+                dispatch::acknowledge(tx, worker, offer.attempt, offer.fence, now)?;
+            }
+            Ok(offer)
+        })
         .unwrap()
         .expect("the queued job was placed");
     assert_eq!((offer.run, offer.job), (run, job));
@@ -3305,7 +3311,13 @@ fn attempt_for(d: &Deployment, job: sentinel_core::JobId) -> AttemptId {
     let offer = d
         .store
         .writer()
-        .write(move |tx| dispatch::place(tx, worker, pool, dispatch::DEFAULT_LEASE_MS, now))
+        .write(move |tx| {
+            let offer = dispatch::place(tx, worker, pool, dispatch::DEFAULT_LEASE_MS, now)?;
+            if let Some(offer) = &offer {
+                dispatch::acknowledge(tx, worker, offer.attempt, offer.fence, now)?;
+            }
+            Ok(offer)
+        })
         .unwrap()
         .expect("the queued job was placed");
     assert_eq!(offer.job, job);
