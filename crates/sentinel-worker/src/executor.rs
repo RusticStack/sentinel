@@ -3426,16 +3426,18 @@ mod bookkeeping_tests {
                 },
             );
             let state = executor.state();
-            let (_, _, event, summary) = state
+            let (_, _, word) = state
                 .pending
                 .iter()
                 .find(|(id, ..)| *id == attempt)
                 .expect("the attempt was reported");
+            let Word::Report(event, Some(summary)) = word else {
+                panic!("the failure says why and leaves nothing to put away: {word:?}");
+            };
             assert_eq!(
                 *event,
                 Event::Failed(sentinel_core::FailureClass::Preparation)
             );
-            let summary = summary.as_ref().expect("the failure says why");
             let summary = AttemptSummary::decode(summary).unwrap();
             assert_eq!(summary.detail, reason);
         }
