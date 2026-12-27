@@ -422,7 +422,7 @@ fn resume(entropy: &[u8], realtime_ns: u64) -> io::Result<()> {
         }
     }
     let at = libc::timespec {
-        tv_sec: (realtime_ns / 1_000_000_000) as libc::time_t,
+        tv_sec: (realtime_ns / 1_000_000_000) as _,
         tv_nsec: (realtime_ns % 1_000_000_000) as libc::c_long,
     };
     // SAFETY: at is a valid timespec for the call.

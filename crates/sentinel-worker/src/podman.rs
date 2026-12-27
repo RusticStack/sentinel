@@ -114,9 +114,6 @@ fn private_dirs(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// The runtime's own warnings would otherwise land in the job's stderr frames, where they read as the job's output
-/// (a host without a systemd user session makes podman warn about its cgroup manager on every invocation). Errors
-/// still print, and the worker's own diagnostics are read from the command it ran, never from the job's stream.
 /// What Podman finds its programs, storage and service manager by. It gets nothing else of the worker's environment:
 /// Podman hands proxy settings, a service's notify socket and, before 5.8.4, any variable an image names to the
 /// container.
@@ -135,6 +132,9 @@ const PODMAN_ENV: [&str; 12] = [
     "CONTAINERS_REGISTRIES_CONF",
 ];
 
+/// The runtime's own warnings would otherwise land in the job's stderr frames, where they read as the job's output
+/// (a host without a systemd user session makes podman warn about its cgroup manager on every invocation). Errors
+/// still print, and the worker's own diagnostics are read from the command it ran, never from the job's stream.
 fn podman() -> Command {
     let mut cmd = Command::new("podman");
     cmd.arg("--log-level=error");
