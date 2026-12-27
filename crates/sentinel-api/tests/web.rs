@@ -855,6 +855,23 @@ fn tenant_audit_pages_run_control_actions() {
     assert_eq!(get(&f, "/api/v1/tenants/acme/audit", &dana).0, 403);
 }
 
+/// The diamond run's version once the pass behind it has written why its jobs failed, which changes the version.
+fn settled_version(f: &Fixture, auth: &str) -> String {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        let (_, now) = get(f, &format!("/api/v1/runs/{}/wait", f.diamond), auth);
+        let pending = |job: &serde_json::Value| job["failure_pending"] == true;
+        if !now["run"]["jobs"].as_array().unwrap().iter().any(pending) {
+            return now["version"].as_str().unwrap().to_owned();
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no failure was written"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
 #[test]
 fn a_parked_poll_ends_as_soon_as_its_reader_loses_the_tenant() {
     let f = Fixture::new(1);
@@ -867,8 +884,7 @@ fn a_parked_poll_ends_as_soon_as_its_reader_loses_the_tenant() {
     );
     assert_eq!(grant.0, 200);
     let dana = f.member(f.dana);
-    let (_, now) = get(&f, &format!("/api/v1/runs/{}/wait", f.diamond), &dana);
-    let version = now["version"].as_str().unwrap().to_owned();
+    let version = settled_version(&f, &dana);
     let (_, page) = get(&f, &format!("/api/v1/attempts/{}/logs", f.live.2), &dana);
     let after = page["next_after"]
         .as_u64()
@@ -920,8 +936,7 @@ fn a_parked_poll_ends_as_soon_as_its_reader_loses_the_tenant() {
 fn a_parked_poll_whose_client_left_frees_its_slot() {
     use std::io::Write;
     let f = Fixture::new(1);
-    let (_, now) = get(&f, &format!("/api/v1/runs/{}/wait", f.diamond), &f.auth);
-    let version = now["version"].as_str().unwrap().to_owned();
+    let version = settled_version(&f, &f.auth);
     let addr = f.base.trim_start_matches("http://").to_owned();
     let wait = format!(
         "/api/v1/runs/{}/wait?since={version}&timeout_ms=20000",
@@ -980,8 +995,7 @@ fn parked_polls_leave_every_handler_for_work() {
             200
         );
     }
-    let (_, now) = get(&f, &format!("/api/v1/runs/{}/wait", f.diamond), &f.auth);
-    let version = now["version"].as_str().unwrap().to_owned();
+    let version = settled_version(&f, &f.auth);
     let addr = f.base.trim_start_matches("http://").to_owned();
     let people = [f.auth.clone(), f.member(f.dana), f.member(f.rui)];
     assert!(people.len() * sentinel_api::SUBSCRIBERS_PER_USER > sentinel_api::WORKERS);
