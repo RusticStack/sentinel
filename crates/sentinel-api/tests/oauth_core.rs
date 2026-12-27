@@ -390,7 +390,7 @@ fn an_access_token_reads_runs_and_me_reports_the_grant() {
     assert_eq!(root.body["username"], "root");
     assert_eq!(root.body["via"], "bearer");
     assert_eq!(root.body["grant"], Value::Null);
-    assert_eq!(root.body["scopes"].as_array().unwrap().len(), 11);
+    assert_eq!(root.body["scopes"].as_array().unwrap().len(), 10);
 }
 
 #[test]
