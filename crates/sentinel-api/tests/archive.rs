@@ -1067,6 +1067,7 @@ fn retention_is_rechecked_when_the_archive_is_requested() {
 }
 
 #[test]
+#[ignore = "measures latency: needs a verification host to itself (on-host.sh -x)"]
 fn local_entry_time_to_first_byte_p95_is_under_a_hundred_milliseconds() {
     let d = deployment();
     let bodies: Vec<(&str, Vec<u8>)> = (0..8)
