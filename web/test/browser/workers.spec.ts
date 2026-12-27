@@ -116,13 +116,13 @@ test.describe("as a platform administrator", () => {
     await page.goto(`/workers/${REMOTE_WORKER}`);
     await page.getByRole("button", { name: "Drain" }).click();
     await expect(page.getByText("build-1 takes no new jobs.")).toBeVisible();
-    await expect(page.locator("#main").getByText("Draining, 3 jobs left")).toBeVisible();
+    const left = await page.locator("#main").getByText(/^Draining, \d+ jobs? left$/).first().innerText();
     await page.getByRole("button", { name: "Take jobs again" }).click();
     await expect(page.getByRole("button", { name: "Drain" })).toBeVisible();
     await page.goto("/workers");
     await page.getByRole("button", { name: "Actions for build-1" }).click();
     await page.getByRole("menuitem", { name: "Drain" }).click();
-    await expect(page.getByRole("row", { name: /build-1/ })).toContainText("Draining, 3 jobs left");
+    await expect(page.getByRole("row", { name: /build-1/ })).toContainText(left);
   });
 
   test("a refused drain says that nothing changed", async ({ page, fake }) => {

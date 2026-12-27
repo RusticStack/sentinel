@@ -3,6 +3,7 @@
  * platform: what it holds, and the routes that read and change it.
  */
 import type {
+  Access,
   AdmissionPolicy,
   Applications,
   Backups,
@@ -11,6 +12,7 @@ import type {
   Invitation,
   JobNetwork,
   Member,
+  MemberAccess,
   Organization,
   OrganizationAudit,
   PlatformAudit,
@@ -19,6 +21,7 @@ import type {
   PlatformTenant,
   Pool,
   RepositoryGrants,
+  Role,
   RunnerMode,
   Secret,
   SecretBinding,
@@ -70,8 +73,8 @@ export interface Office {
   allowed: Record<string, string[]>;
   bindings: SecretBinding[];
   grants: Record<string, Grant[]>;
-  /** What was given in each repository, or null for a controller that cannot tell. */
-  given: Record<string, RepositoryGrants["grants"]> | null;
+  /** What was given in each repository. */
+  given: Record<string, { user: string; access: Access[] }[]>;
   storage: Storage;
   runner: RunnerMode;
   /** Of every repository of GitHub alike. */
@@ -133,6 +136,8 @@ export function office(now = Date.now()): Office {
     active,
     created_ms: now - 90 * DAY,
     updated_ms: now - n * 9 * DAY,
+    updated_by: n % 2 ? "Dana Okafor" : "Rui Tavares",
+    last_used_ms: active ? now - n * 5 * 3_600_000 : null,
   });
   const waits = (n: number, name: string, run: string, repo: string, seconds: number, reason: QueuedJob["reason"]): QueuedJob => ({ job: id("job", n), name, run, repo, age_ms: seconds * 1000, reason });
   // What a worker holds and has free is worked out from its jobs, when it is read.
@@ -269,7 +274,7 @@ export function office(now = Date.now()): Office {
         { id: id("grt", 2), user: BOT, client_id: "service", kind: "service", scope: "runs:read", tenant: "ten_1", repo: null, name: "old laptop", created_ms: now - 80 * DAY, expires_ms: now + 3 * DAY, last_used_ms: null, revoked: true },
       ],
     },
-    given: null,
+    given: { app: [{ user: BOT, access: ["read", "run"] }] },
     storage: {
       usage: { object_bytes: 61.4 * GIB, log_bytes: 9.2 * GIB },
       classes,
@@ -386,6 +391,19 @@ export function office(now = Date.now()): Office {
 type Send = (status: number, body: unknown) => void;
 type Refuse = (status: number, code: string, message: string, details?: object) => void;
 
+/** What was given, and what it comes to: a reader only reads, and an administrator needs nothing given. */
+function comesTo(access: Access[], role: Role) {
+  const may: Access[] = role === "admin" ? ["read", "run", "secrets"] : role === "reader" ? access.filter((each) => each === "read") : access;
+  return { access, may, source: "app" as const };
+}
+
+function grantsOf(members: Member[], given: { user: string; access: Access[] }[]): RepositoryGrants["grants"] {
+  return members.flatMap(({ user, display_name, username, kind, role, active }) => {
+    const access = given.find((each) => each.user === user)?.access ?? [];
+    return access.length || role === "admin" ? [{ user, display_name, username, kind, role, active, ...comesTo(access, role) }] : [];
+  });
+}
+
 export interface Asked {
   method: string;
   parts: string[];
@@ -492,8 +510,9 @@ export function handle(state: World, it: Office, { method, parts, query, body, h
     if (b === "storage") return ok(it.storage);
     if (b === "audit") return page(it.activity);
     if (b === "members" && d === "access") {
-      if (!it.given) return missing();
-      return ok({ user: c, repositories: Object.entries(it.given).flatMap(([name, grants]) => grants.filter(({ user }) => user === c).map(({ access }) => ({ name, access }))), next: null });
+      const { user, role } = it.members[a]!.find(({ user }) => user === (c === "me" ? state.me.user : c)) ?? { user: c, role: "reader" as const };
+      const repositories = Object.entries(it.given).flatMap(([name, grants]) => grants.filter((each) => each.user === user).map(({ access }) => ({ name, ...comesTo(access, role) })));
+      return ok({ user, role, repositories, next: null } satisfies MemberAccess);
     }
     if (b === "members") return members();
     if (b === "membership-source") {
@@ -519,7 +538,7 @@ export function handle(state: World, it: Office, { method, parts, query, body, h
         return ok({ user, name: body.name, role: body.role }, 201);
       }
       if (!it.members[a]!.some(({ user, kind }) => user === c && kind === "service")) return missing();
-      if (d === "repos") return ok({ user: c, repo: e, access: body.access });
+      if (d === "repos") return give(e!, c);
       const grants = (it.grants[c] ??= []);
       if (method === "GET") return ok({ grants });
       const grant: Grant = { id: id("grt", 50 + grants.length), user: c, client_id: "service", kind: "service", scope: body.scope, tenant: "ten_1", repo: body.repo ? `repo_${body.repo}` : null, name: body.name, created_ms: now, expires_ms: now + body.expires_in_ms, last_used_ms: null, revoked: false };
@@ -527,6 +546,11 @@ export function handle(state: World, it: Office, { method, parts, query, body, h
       return ok({ grant: grant.id, refresh_token: `sntl_rt_${"7c".repeat(32)}`, expires_ms: grant.expires_ms, scope: body.scope }, 201);
     }
     return missing();
+  }
+
+  function give(repo: string, user: string): boolean {
+    it.given[repo] = [...(it.given[repo] ?? []).filter((each) => each.user !== user), { user, access: body.access }];
+    return ok({ user, repo, access: body.access });
   }
 
   function members(): boolean {
@@ -560,8 +584,8 @@ export function handle(state: World, it: Office, { method, parts, query, body, h
     if (d === "workflows") return admin ? answer(workflowRoute({ ...it.workflows, runner_mode: it.runner.enabled }, c, e, body)) : denied();
     const reply = sourceRoute(it.sources, c, method, d, e, body, admin);
     if (reply) return answer(reply);
-    if (d === "grants" && method === "GET") return it.given && admin ? ok({ grants: it.given[c] ?? [] } satisfies RepositoryGrants) : missing();
-    if (d === "grants") return admin ? ok({ user: e, access: body.access }) : missing();
+    if (d === "grants" && method === "GET") return admin ? ok({ grants: grantsOf(it.members[a]!, it.given[c] ?? []), next: null } satisfies RepositoryGrants) : missing();
+    if (d === "grants") return admin ? give(c, e!) : missing();
     if (d === "storage") {
       const repo = it.storage.repos.find(({ name }) => name === c)!;
       if (body.quota_bytes === 0) return invalid("invalid quota");
@@ -621,8 +645,8 @@ export function handle(state: World, it: Office, { method, parts, query, body, h
     if (!headers["idempotency-key"]) return invalid("Idempotency-Key is required");
     if (expected !== (known?.active ? known.version : 0)) return refuse(409, "conflict", "not allowed from the current state"), true;
     if (method === "DELETE") known!.active = false;
-    else if (known) Object.assign(known, { active: true, version: known.version + 1, updated_ms: now });
-    else list.push({ id: id("sec", 20 + list.length), tenant: "ten_1", repo: repo || null, name: c, version: 1, active: true, created_ms: now, updated_ms: now });
+    else if (known) Object.assign(known, { active: true, version: known.version + 1, updated_ms: now, updated_by: "Dana Okafor" });
+    else list.push({ id: id("sec", 20 + list.length), tenant: "ten_1", repo: repo || null, name: c, version: 1, active: true, created_ms: now, updated_ms: now, updated_by: "Dana Okafor", last_used_ms: null });
     return ok({ tenant: "ten_1", secret: list.find(({ name }) => name === c) });
   }
 

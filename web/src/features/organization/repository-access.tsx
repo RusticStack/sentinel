@@ -14,8 +14,7 @@ interface GiveAccessProps {
   repository: string;
   members: Member[];
   complete: boolean;
-  /** Null when the controller does not tell. */
-  grants: RepositoryGrants["grants"] | null;
+  grants: RepositoryGrants["grants"];
 }
 
 /** Leads to the question who, and what they may do. */

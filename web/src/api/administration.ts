@@ -38,16 +38,25 @@ export interface Members {
 
 export type Access = "read" | "run" | "secrets";
 
+/** What an account may do in a repository: what it was given, and what that comes to with its role. */
+interface Given {
+  access: Access[];
+  may: Access[];
+  source: "app" | "github";
+}
+
 /** What one member was given, by repository. */
 export interface MemberAccess {
-  repositories: { name: string; access: Access[] }[];
+  user: string;
+  role: Role;
+  repositories: (Given & { name: string })[];
   next: string | null;
 }
 
-/** What was given to each account in one repository, apart from what its role gives. */
+/** What each member was given in one repository. Administrators are among them, whatever they were given. */
 export interface RepositoryGrants {
-  grants: { user: string; access: Access[] }[];
-  next?: string | null;
+  grants: (Given & Pick<Member, "user" | "display_name" | "username" | "kind" | "role" | "active">)[];
+  next: string | null;
 }
 
 export interface Invitation {
@@ -72,10 +81,10 @@ export interface Secret {
   active: boolean;
   created_ms: number;
   updated_ms: number;
-  /** Who set the version that is there now. Missing, like the next one, from a controller that does not tell. */
-  updated_by?: string | null;
+  /** Who set the version that is there now; null when that is not recorded. */
+  updated_by: string | null;
   /** When a job last got it; null for never. */
-  last_used_ms?: number | null;
+  last_used_ms: number | null;
 }
 
 export interface Secrets {

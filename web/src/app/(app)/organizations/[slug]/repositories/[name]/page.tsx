@@ -7,7 +7,7 @@ import { Problem, sentence } from "@/components/page/load";
 import { WithRail } from "@/components/page/layouts";
 import { PageHead } from "@/components/page/page-head";
 import { Fact, Facts, Section } from "@/components/page/section";
-import { Note } from "@/components/page/signed-out";
+import { Note } from "@/components/page/note";
 import { Refresh } from "@/components/shell/changes";
 import { TopBar } from "@/components/shell/top-bar";
 import { StateGlyph } from "@/components/state";
@@ -346,10 +346,8 @@ async function Access({ slug, name }: { slug: string; name: string }) {
   const [members, found, given] = await Promise.all([membersOf(slug), organization(slug), readAll(`${repositoryPath(slug, name)}/grants`, ({ grants }: RepositoryGrants) => grants)]);
   const open = members.ok ? members.value.members.filter(({ role, source }) => role !== "admin" && source === "app") : [];
   const github = found.ok && found.value.membership === "github";
-  // A controller that cannot tell answers 404. Then nothing is claimed about who has access.
-  const grants = given.ok ? given.value : null;
   return (
-    <Section title="Who may use it" aside={members.ok && open.length ? <GiveAccess slug={slug} repository={name} members={open} complete={members.value.complete} grants={grants} /> : null}>
+    <Section title="Who may use it" aside={members.ok && given.ok && open.length ? <GiveAccess slug={slug} repository={name} members={open} complete={members.value.complete} grants={given.value} /> : null}>
       <ReasonField />
       {members.ok ? (
         <Said>
@@ -359,8 +357,8 @@ async function Access({ slug, name }: { slug: string; name: string }) {
       ) : (
         <Broken fault={members.error} what={`the members of ${slug}`} />
       )}
-      {members.ok && grants ? <AccessTable slug={slug} repository={name} members={members.value.members} grants={grants} /> : null}
-      {!given.ok && given.error.status !== 404 ? <Broken fault={given.error} what="who has access" /> : null}
+      {members.ok && given.ok ? <AccessTable slug={slug} repository={name} members={members.value.members} grants={given.value} /> : null}
+      {!given.ok ? <Broken fault={given.error} what="who has access" /> : null}
     </Section>
   );
 }

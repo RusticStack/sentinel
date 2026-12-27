@@ -32,7 +32,7 @@ test("a failure can be handed on", async ({ page, context, fake }) => {
   await context.grantPermissions(["clipboard-read", "clipboard-write"]);
   await page.goto(`/runs/${FAILED}`);
   await page.getByRole("button", { name: "Copy", exact: true }).click();
-  await expect(page.getByText("Copied")).toBeVisible();
+  await expect(page.getByRole("button", { name: "Copied" })).toBeVisible();
   expect(await page.evaluate(() => navigator.clipboard.readText().then((text) => text.replaceAll("\r\n", "\n")))).toMatch(/^crates\/intake\/src\/delivery\.rs:214\nassertion .*\nleft: 2\nright: 1$/);
   await fake("break", { match: "/evidence", status: 503, times: 1 });
   await page.getByRole("button", { name: "Copy for an agent" }).click();

@@ -33,8 +33,8 @@ No upload, stream or change passes through Next.js, so its limits on bodies and 
 | `/workers`, `/workers/{worker}` | Every worker the reader's organizations may use: state, load, version; for a platform administrator all of them, with isolation, limits, draining and removal |
 | `/workers/add` | One command that adds a machine, and its progress until the worker is connected |
 | `/organizations`, `/organizations/{name}` | The reader's organizations; for one: overview, repositories with their source and access, GitHub sync, members, invitations, service accounts, secrets, storage and its limits, runners for GitHub Actions, activity |
-| `/platform` | For platform administrators: organizations, applications, registration, worker pools, storage and backups, audit |
-| `/account` | The account's address, password, authenticator app and recovery codes, GitHub link, and the apps signed in as it |
+| `/platform` | For platform administrators: organizations, applications, registration and the domains that join by themselves, worker pools and placement, storage limits and backups, Git servers and runner labels, audit |
+| `/account` | The account's address, password, authenticator app and recovery codes, GitHub link, the browsers it is signed in with, and the apps that act as it |
 | `/setup/github` | The deployment's [GitHub App](github-app.md): creating it, and installing it for the organizations the reader administers. GitHub returns to `/setup/github/created` and `/setup/github/installed` |
 | `/login`, `/register`, `/forgot-password` | Password and GitHub sign-in; sign-up as the [registration policy](accounts.md#who-may-come-in) allows; who can set a new password |
 | `/verify-email`, `/invitations/accept` | The pages the mailed links open |
@@ -138,7 +138,7 @@ One route is written in Go, Next.js's experimental `goRoutes`: `src/app/aggregat
 | `class-variance-authority` | The variants of a part |
 | Inter and Geist Mono (OFL, 32 and 23 KB; extended Latin apart) | Text, and what a machine wrote. `web/scripts/fonts.py` cuts Inter so that it keeps the forms that tell l, 1 and I apart |
 
-The parts in `web/src/components/ui` come from shadcn/ui and are ours since: a button, a field or a table is a native element that needs no script. The icons are Lucide's, copied into `icons.tsx`. There is no state library, fetch wrapper or library that merges class names.
+The parts in `web/src/components/ui` come from shadcn/ui and are ours since: a button, a field or a table is a native element that needs no script. The icons are Lucide's (ISC), copied into `icons.tsx`; GitHub's mark comes from its Octicons (MIT). There is no state library, fetch wrapper or library that merges class names.
 
 ## Verification
 
@@ -147,7 +147,7 @@ The parts in `web/src/components/ui` come from shadcn/ui and are ours since: a b
 | `pnpm -C web typecheck`, `test:unit` | Types; formats, timeline, log window, event streams, colour contrast, path split |
 | `go -C web test ./internal/...` | The aggregate against a fake controller |
 | `pnpm -C web build && pnpm -C web test:browser` | Flows in Chromium against the fake controller in `web/test/fake` |
-| `pnpm -C web budget` | Client script of every page; the limit for each is 178,823 bytes gzip |
+| `pnpm -C web budget` | Client script of every page, compressed, against the limits in `web/scripts/budget.mjs` |
 | `cargo test -p sentinel-api --test web_browser -- --ignored` | The built interface against a real controller, and every response it reads against the types in `src/api` |
 | `node web/test/deployment.ts BINARY` | A whole deployment with real jobs, from its setup on; [before a release](development.md#tests-that-need-more-than-a-toolchain) |
 
@@ -156,7 +156,6 @@ The parts in `web/src/components/ui` come from shadcn/ui and are ours since: a b
 ## Known limits
 
 - The queue names runs, not jobs: the controller's queue does not carry job names.
-- The access a member has to a repository can be replaced but not shown: the controller has no read for it.
 - A worker that none of a platform administrator's own organizations may use shows no jobs, labels or drain state, for the same reason.
-- The account page lists apps but not the sessions in other browsers, and does not change the display name: the controller has no route for either.
+- The account page can list the browsers somebody is signed in with only once the controller answers `GET /me/sessions`; until then it says that it cannot. The display name cannot be changed.
 - The sign-up page learns that sign-up is closed only when the form is sent.

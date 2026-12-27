@@ -25,7 +25,7 @@ export function addPast(state: World, { runs = 100, cells = 0 }: Past = {}) {
   const now = Date.now();
   for (const [id, { run }] of state.runs) if (run.repo === "repo_app" && run.created_ms < now - 4 * HOUR) state.runs.delete(id);
   // Slower from the run that brought these tests.
-  const slower = runs - Math.round(runs * 0.3);
+  const slower = runs - Math.round(runs * 0.4);
   for (let i = 0; i < runs; i++) {
     const n = 2000 + i;
     const created = now - 5 * HOUR - (runs - 1 - i) * 3.1 * HOUR;
