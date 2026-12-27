@@ -2044,7 +2044,7 @@ fn settling() -> Settling {
     let room = Capacity {
         cpu_millis: 1_000,
         memory_bytes: 1 << 30,
-        disk_bytes: 0,
+        disk_bytes: 64 << 30,
     };
     let w = worker(&f, f.pool, room);
     let yaml = "schema: 1\non: {push: {}}\njobs:\n  first:\n    image: a@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n    resources: {cpu: 1, memory: 1GiB}\n    steps: [{id: a, run: ./a}]\n  second:\n    needs: [first]\n    image: a@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n    resources: {cpu: 1, memory: 1GiB}\n    steps: [{id: b, run: ./b}]\n";
