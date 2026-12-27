@@ -586,6 +586,7 @@ pub(crate) fn hosts_mount(root: &Path) -> Result<Mount> {
         host: path,
         container: "/etc/hosts".into(),
         read_only: true,
+        overlay: None,
     })
 }
 
