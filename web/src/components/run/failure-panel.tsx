@@ -109,7 +109,7 @@ function ending({ state, reason, pending }: FailureGroup, pipeline: Pipeline | n
   const { step } = reason ?? {};
   if (lookOf(state) === "timed-out") {
     const limit = pipeline?.jobs.find(({ name }) => name === job)?.steps.find(({ id }) => id === step?.id)?.timeout_secs;
-    return limit ? `Stopped after its limit of ${duration(limit * 1000)}` : "Stopped at its time limit";
+    return limit ? `Stopped after its limit of ${duration(limit * 1000).replaceAll(" ", "\u00a0")}` : "Stopped at its time limit";
   }
   if (step?.outcome === "out_of_memory") return "It used more memory than the job may have";
   if (reason) return "No test or compiler error was recognized";
@@ -136,10 +136,7 @@ function Detail({ run, group, pipeline, excerpt }: { run: Run; group: FailureGro
       {message ? (
         <Message text={message} />
       ) : (
-        <h2 className="mt-1 text-lg">
-          {ending(group, pipeline, job!.name)}
-          {reason?.kind === "output" && excerpt ? <span className="text-muted-foreground">. {excerpt.last ? "These are its last lines." : "The marked line is the last with an error in it."}</span> : null}
-        </h2>
+        <h2 className="mt-1 text-lg">{ending(group, pipeline, job!.name)}</h2>
       )}
       {test ? <p className="mt-0.5 font-mono text-xs text-muted-foreground [overflow-wrap:anywhere]">{test}</p> : null}
       {jobs.length > 1 ? <Cells run={run} jobs={jobs} /> : null}
@@ -242,7 +239,11 @@ function Well({ job, reason, excerpt }: { job: string; reason: FailureReason | n
             </span>
           </span>
         ) : (
-          <span className="truncate text-muted-foreground">Log of {job}</span>
+          <span className="truncate text-muted-foreground">
+            Log of {job}
+            {/* Here and not in the heading: it is only known with the lines, and must not wrap what stands above them. */}
+            {reason?.kind === "output" && excerpt ? (excerpt.last ? ", its last lines" : ", around the last error in it") : null}
+          </span>
         )}
         {path && excerpt?.of === "log" ? <span className="shrink-0 text-faint">from the log</span> : null}
         {reason ? (

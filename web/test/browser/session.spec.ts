@@ -34,13 +34,13 @@ test.describe("signed out", () => {
     await expect(page.getByRole("alert").filter({ hasText: "Too many attempts" })).toBeVisible();
   });
 
-  test("the way back never leaves this site", async ({ page }) => {
+  test("the way back never leaves this site", async ({ page, baseURL }) => {
     await page.goto("/login?next=//evil.test/x");
     await page.getByLabel("User name").fill("dana");
     await page.getByLabel("Password").fill("correct horse");
     await page.getByRole("button", { name: "Sign in", exact: true }).click();
     await expect(page.getByRole("heading", { name: "Runs", level: 1 })).toBeVisible();
-    expect(new URL(page.url()).host).toBe("127.0.0.1:4310");
+    expect(new URL(page.url()).origin).toBe(baseURL);
   });
 });
 

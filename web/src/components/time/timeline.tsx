@@ -354,7 +354,7 @@ function SpanRow({ line, row, span: { kind, name, from, to, outcome, parts = [] 
           </>
         )}
       </div>
-      <div role="gridcell" className={cn(TIME, bad ? "text-fail" : "text-faint")}>{from !== null && to !== null ? clock(to - from) : <Unknown state={never ? "skipped" : ""} />}</div>
+      <div role="gridcell" className={cn("pr-(--gutter) text-right leading-6.5 whitespace-nowrap", bad ? "text-fail" : "text-faint")}>{from !== null && to !== null ? clock(to - from) : <Unknown state={never ? "skipped" : ""} />}</div>
     </TreeGridRow>
   );
 }

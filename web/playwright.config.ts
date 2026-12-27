@@ -1,5 +1,8 @@
 import { defineConfig, devices } from "@playwright/test";
 
+/** `PORT` picks another one where several checkouts are tested on one machine. */
+const origin = `http://127.0.0.1:${process.env.PORT ?? 4310}`;
+
 export default defineConfig({
   testDir: "test/browser",
   // One fake controller serves them all, and each test resets it.
@@ -8,6 +11,6 @@ export default defineConfig({
   timeout: 30_000,
   expect: { timeout: 7_000 },
   reporter: "line",
-  use: { ...devices["Desktop Chrome"], baseURL: "http://127.0.0.1:4310", trace: "retain-on-failure" },
-  webServer: { command: "node test/serve.ts", url: "http://127.0.0.1:4310/healthz", stdout: "ignore", env: { NODE_OPTIONS: "--max-old-space-size=80" } },
+  use: { ...devices["Desktop Chrome"], baseURL: origin, trace: "retain-on-failure" },
+  webServer: { command: "node test/serve.ts", url: `${origin}/healthz`, stdout: "ignore", env: { NODE_OPTIONS: "--max-old-space-size=80" } },
 });
