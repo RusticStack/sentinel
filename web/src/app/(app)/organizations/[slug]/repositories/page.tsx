@@ -1,8 +1,5 @@
 import type { Metadata } from "next";
-import { cache } from "react";
-import type { Loaded } from "@/api/loaded";
 import type { RepositoriesSummary } from "@/api/types";
-import type { RepositorySync, Sync } from "@/api/work";
 import { Problem } from "@/components/page/load";
 import { Refresh } from "@/components/shell/changes";
 import { TableSkeleton } from "@/components/table/skeleton";
@@ -10,10 +7,11 @@ import { buttonVariants } from "@/components/ui/button";
 import { Empty } from "@/components/ui/empty";
 import { Link } from "@/components/ui/link";
 import { OrganizationPage } from "@/features/organization/page";
-import { type Reported, type RepositoryRow, RepositoryTable } from "@/features/organization/repository-table";
-import { count, duration } from "@/lib/format";
+import { type RepositoryRow, RepositoryTable } from "@/features/organization/repository-table";
+import { count } from "@/lib/format";
 import { addRepositoriesHref } from "@/lib/places";
 import { read } from "@/server/controller";
+import { reported, syncOf } from "@/server/exchange";
 import { repositoriesOf, standing, tenantPath } from "@/server/organizations";
 
 export const metadata: Metadata = { title: "Repositories" };
@@ -39,38 +37,6 @@ export default async function RepositoriesPage({ params }: PageProps<"/organizat
       <RepositoryList slug={slug} admin={admin} />
     </OrganizationPage>
   );
-}
-
-/** From here on a result or an event that waits is worth a look; most take seconds. */
-const LATE_MS = 60_000;
-/** Pages of 100 repositories whose exchange with GitHub is read. */
-const SYNC_PAGES = 5;
-
-/** What waits between Sentinel and GitHub, by repository; null when it could not be read. */
-const syncOf = cache(async (slug: string): Promise<{ now: number; of: Map<string, RepositorySync> } | null> => {
-  const of = new Map<string, RepositorySync>();
-  let after: string | null = null;
-  let now = 0;
-  for (let i = 0; i < SYNC_PAGES; i++) {
-    const page: Loaded<Sync> = await read<Sync>(`${tenantPath(slug)}/sync?limit=100${after ? `&after=${after}` : ""}`);
-    if (!page.ok) return null;
-    now = page.value.now_ms;
-    for (const each of page.value.repos) of.set(each.name, each);
-    after = page.value.next;
-    if (!after) break;
-  }
-  return { now, of };
-});
-
-function reported({ pending, oldest_pending_ms, open_deliveries, oldest_delivery_ms, refused, last_published_ms }: RepositorySync, now: number): Reported {
-  const oldest = Math.min(oldest_pending_ms ?? now, oldest_delivery_ms ?? now);
-  const waiting = [pending ? count(pending, "result") : "", open_deliveries ? count(open_deliveries, "event") : ""].filter(Boolean).join(" and ");
-  const since = now - oldest;
-  return {
-    late: since > LATE_MS,
-    text: [waiting ? `${waiting} waiting${since >= 1000 ? ` for ${duration(since)}` : ""}` : "", refused ? `${count(refused, "result")} refused in 24 hours` : ""].filter(Boolean).join(", "),
-    published_ms: last_published_ms,
-  };
 }
 
 async function RepositoryFacts({ slug, admin }: { slug: string; admin: boolean }) {

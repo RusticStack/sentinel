@@ -12,6 +12,24 @@ test("somebody who administers nothing reads a repository and changes nothing", 
   expect((await page.goto(ADD))?.status()).toBe(404);
 });
 
+test("a repository says first whether its default branch is well", async ({ page }) => {
+  await page.goto(at("/app"));
+  const health = page.getByRole("region", { name: "How main does" });
+  await expect(health.getByText("Running")).toBeVisible();
+  await expect(health.getByText(/^Before it: Passed/)).toBeVisible();
+  await expect(health.getByRole("img", { name: /of the last \d+ runs failed/ })).toBeVisible();
+  await expect(health.getByText(/^usually /)).toBeVisible();
+  expect((await health.boundingBox())!.y).toBeLessThan((await page.getByRole("heading", { name: "Pushes and pull requests" }).boundingBox())!.y);
+});
+
+test("what GitHub refused leads to why", async ({ page }) => {
+  await page.goto(at());
+  await expect(page.getByRole("row", { name: /storefront-web/ }).getByText(/^3 results and 1 event waiting for 9 min/)).toBeVisible();
+  await page.getByRole("link", { name: "1 result refused in 24 hours" }).click();
+  await expect(page).toHaveURL(/storefront-web#refused$/);
+  await expect(page.getByText("GitHub refused 1 result in the last 24 hours")).toBeVisible();
+});
+
 test.describe("as an administrator", () => {
   test.beforeEach(({ fake }) => fake("office", { admin: true }));
 
@@ -45,6 +63,19 @@ test.describe("as an administrator", () => {
     expect((await fake("changes")).at(-1).body.text).toContain("debian:stable-slim");
   });
 
+  test("access opens on what somebody has, once the controller tells", async ({ page, fake }) => {
+    const { office } = await import("../fake/office.ts");
+    const { user } = office().members.acme!.find(({ display_name }) => display_name === "Rui Tavares")!;
+    await fake("office", { set: { given: { app: [{ user, access: ["read", "run", "secrets"] }] } } });
+    await page.goto(at("/app"));
+    await expect(page.getByRole("table", { name: "Who was given access to app" }).getByRole("row", { name: /Rui Tavares/ })).toContainText("Read and run, set its secrets");
+    await page.getByRole("button", { name: "Set access" }).click();
+    const dialog = page.getByRole("dialog", { name: "Set access to app" });
+    await dialog.getByLabel("Member").selectOption({ label: "Rui Tavares" });
+    await expect(dialog.getByRole("radio", { name: /^Read and run/ })).toBeChecked();
+    await expect(dialog.getByRole("checkbox")).toBeChecked();
+  });
+
   test("an App that may not write leaves the commit to the person, on GitHub's page", async ({ page, fake }) => {
     const { sources } = await import("../fake/sources.ts");
     const all = sources(Date.now());
@@ -53,7 +84,7 @@ test.describe("as an administrator", () => {
     await page.goto(at("/infrastructure"));
     await expect(page.getByRole("button", { name: "Open a pull request" })).toHaveCount(0);
     await expect(page.getByRole("link", { name: "Commit it on GitHub" })).toHaveAttribute("href", /new\/main\?filename=\.sentinel\.yml&value=schema%3A%201/);
-    await expect(page.locator("#main").getByText("no worker gives jobs the network yet")).toBeVisible();
+    await expect(page.locator("#main").getByText("No worker allows its jobs the network yet, so this would wait.")).toBeVisible();
   });
 
   test("every repository of an account is added, now and later", async ({ page, fake }) => {

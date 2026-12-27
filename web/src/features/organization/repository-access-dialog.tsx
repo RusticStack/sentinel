@@ -1,6 +1,6 @@
 "use client";
 import { useState } from "react";
-import type { Member } from "@/api/administration";
+import type { Access, Member, RepositoryGrants } from "@/api/administration";
 import { BusyButton } from "@/components/form/busy-button";
 import { Choices } from "@/components/form/choices";
 import { Field } from "@/components/form/field";
@@ -20,16 +20,19 @@ const ACCESS = {
   run: { label: "Read and run", hint: "Can also start, cancel and repeat runs. For a reader this has no effect until they become an operator.", access: ["read", "run"] },
 } as const;
 
+const levelOf = (access: Access[] | undefined) => (access?.includes("run") ? "run" : access?.includes("read") ? "read" : "none");
+
 /**
- * The controller does not tell what a member may do in a repository now, so nothing is chosen beforehand: a form that
- * opened on "read" would quietly take the rest away from somebody who has more.
+ * Opens on what somebody may do here now. Where the controller does not tell (`grants` is null), nothing is chosen
+ * beforehand: a form that opened on "read" would quietly take the rest away from somebody who has more.
  */
-export default function AccessDialog({ slug, repository, members, complete, onClose }: { slug: string; repository: string; members: Member[]; complete: boolean; onClose: () => void }) {
+export default function AccessDialog({ slug, repository, members, complete, grants, onClose }: { slug: string; repository: string; members: Member[]; complete: boolean; grants: RepositoryGrants["grants"] | null; onClose: () => void }) {
   const { busy, send } = useAccessChange();
   const [chosen, setChosen] = useState("");
   const [user, setUser] = useState("");
+  const [secrets, setSecrets] = useState(false);
   const member = members.find((each) => each.user === user);
-  const { form, problems } = useForm(async ({ secrets }): Promise<Problems | void> => {
+  const { form, problems } = useForm(async (): Promise<Problems | void> => {
     if (!member || !chosen) return { ...(member ? null : { member: "Choose somebody." }), ...(chosen ? null : { access: "Choose what they may do." }) };
     const access = [...ACCESS[chosen as keyof typeof ACCESS].access, ...(secrets && member.kind === "person" ? ["secrets"] : [])];
     const tenant = `/api/v1/tenants/${encodeURIComponent(slug)}`;
@@ -43,12 +46,18 @@ export default function AccessDialog({ slug, repository, members, complete, onCl
       <DialogContent>
         <DialogHeader>
           <DialogTitle>Set access to {repository}</DialogTitle>
-          <DialogDescription>This replaces what they may do here now. Sentinel cannot show yet what that is.</DialogDescription>
+          <DialogDescription>{grants ? "This replaces what they may do here now." : "This replaces what they may do here now. Sentinel cannot show yet what that is."}</DialogDescription>
         </DialogHeader>
         <form {...form} className="flex flex-col gap-4">
           <Field label="Member" hint={complete ? undefined : "Only the first 1,000 members are listed."} error={problems.member}>
             {(wiring) => (
-              <NativeSelect {...wiring} name="member" value={user} onChange={(event) => setUser(event.target.value)} className="w-full">
+              <NativeSelect {...wiring} name="member" value={user} onChange={(event) => {
+                  setUser(event.target.value);
+                  if (!grants) return;
+                  const now = grants.find((each) => each.user === event.target.value)?.access;
+                  setChosen(levelOf(now));
+                  setSecrets(now?.includes("secrets") ?? false);
+                }} className="w-full">
                 <option value="" disabled>
                   Choose one
                 </option>
@@ -64,7 +73,7 @@ export default function AccessDialog({ slug, repository, members, complete, onCl
           <Choices legend="Access from now on" name="access" options={Object.entries(ACCESS).map(([value, { label, hint }]) => ({ value, label, hint }))} chosen={chosen} onChoose={setChosen} error={problems.access} />
           {member?.kind === "service" ? null : (
             <label className="flex cursor-pointer items-start gap-2.5">
-              <Checkbox name="secrets" className="mt-0.5" />
+              <Checkbox name="secrets" checked={secrets} onChange={(event) => setSecrets(event.target.checked)} className="mt-0.5" />
               <span className="min-w-0">
                 May also set the repository&apos;s secrets
                 <span className="block text-xs text-muted-foreground">Nobody can read a secret back, with this or without.</span>

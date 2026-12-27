@@ -16,6 +16,7 @@ import type {
   PlatformStorage,
   PlatformTenant,
   Pool,
+  RepositoryGrants,
   RunnerMode,
   Secret,
   SecretBinding,
@@ -60,6 +61,8 @@ export interface Office {
   allowed: Record<string, string[]>;
   bindings: SecretBinding[];
   grants: Record<string, Grant[]>;
+  /** What was given in each repository, or null for a controller that cannot tell. */
+  given: Record<string, RepositoryGrants["grants"]> | null;
   storage: Storage;
   runner: RunnerMode;
   sync: RepositorySync[];
@@ -271,6 +274,7 @@ export function office(now = Date.now()): Office {
         { id: id("grt", 2), user: BOT, client_id: "service", kind: "service", scope: "runs:read", tenant: "ten_1", repo: null, name: "old laptop", created_ms: now - 80 * DAY, expires_ms: now + 3 * DAY, last_used_ms: null, revoked: true },
       ],
     },
+    given: null,
     storage: {
       usage: { object_bytes: 61.4 * GIB, log_bytes: 9.2 * GIB },
       classes,
@@ -545,6 +549,7 @@ export function handle(state: World, it: Office, { method, parts, query, body, h
     if (!repos.some(({ name }) => name === c)) return missing();
     const reply = sourceRoute(it.sources, c, method, d, e, body, admin);
     if (reply) return answer(reply);
+    if (d === "grants" && method === "GET") return it.given && admin ? ok({ grants: it.given[c] ?? [] } satisfies RepositoryGrants) : missing();
     if (d === "grants") return admin ? ok({ user: e, access: body.access }) : missing();
     if (d === "storage") {
       const repo = it.storage.repos.find(({ name }) => name === c)!;

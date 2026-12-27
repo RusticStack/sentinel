@@ -32,6 +32,13 @@ export interface Members {
   next: string | null;
 }
 
+export type Access = "read" | "run" | "secrets";
+
+/** What was given to each account in one repository, apart from what its role gives. */
+export interface RepositoryGrants {
+  grants: { user: string; access: Access[] }[];
+}
+
 export interface Invitation {
   id: string;
   email: string | null;
