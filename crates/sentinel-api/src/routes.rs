@@ -2509,6 +2509,12 @@ fn artifact_pin(state: &State, request: &mut Request, run: &str, art: &str, pin:
         .writer()
         .write(move |tx| {
             let tenant = lookup::run_tenant(tx, run)?;
+            if authz::require_tenant_admin(tx, who.principal, tenant).is_err() {
+                // Only somebody who can read the run learns that it is there.
+                let repo = lookup::run_repo(tx, run)?;
+                authz::require_repo(tx, who.principal, repo, Permissions::READ)?;
+                return Err(StoreError::Forbidden);
+            }
             if pin {
                 Ok(Some(sentinel_store::retention::pin(
                     tx,
