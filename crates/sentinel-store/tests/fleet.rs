@@ -100,7 +100,6 @@ fn other_tenant(f: &Fixture, slug: &str) -> (TenantId, RepoId) {
     (tenant, repo)
 }
 
-// Disk 0 means not reported (protocol 6), so the worker is not disk-admitted.
 #[allow(clippy::too_many_arguments)]
 fn worker(
     f: &Fixture,
@@ -119,11 +118,11 @@ fn worker(
         labels,
         host_id,
         avail_images,
-        Capabilities::REQUIRED,
+        Capabilities::REQUIRED.union(Capabilities::OS_LINUX),
     )
 }
 
-/// A worker on protocol 12 stating `capabilities` (with `REQUIRED`).
+/// A worker stating `capabilities` besides what every worker must.
 fn runtime_worker(f: &Fixture, capabilities: Capabilities) -> WorkerId {
     worker_with(
         f,
@@ -186,7 +185,7 @@ fn worker_on(
                     fingerprint: fp,
                     name: "w",
                     negotiated: Negotiated {
-                        protocol: ProtocolVersion(7),
+                        protocol: ProtocolVersion(1),
                         capabilities,
                         arch,
                     },
@@ -830,7 +829,7 @@ fn identities_stating_one_machine_on_different_architectures_are_different_hosts
         &[],
         Some(HOST),
         &[],
-        Capabilities::REQUIRED,
+        Capabilities::REQUIRED.union(Capabilities::OS_LINUX),
         Arch::X86_64,
     );
     let arm = worker_on(
@@ -840,7 +839,7 @@ fn identities_stating_one_machine_on_different_architectures_are_different_hosts
         &[],
         Some(HOST),
         &[],
-        Capabilities::REQUIRED,
+        Capabilities::REQUIRED.union(Capabilities::OS_LINUX),
         Arch::Aarch64,
     );
     // The same machine id on both is a cloned image or a claim, not one machine: neither pays for the other.
@@ -1399,11 +1398,14 @@ jobs:
         reason(&f, job("linux"), &[windows]),
         WaitReason::RuntimeMissing { runtime: linux }
     );
-    // A worker that predates the runtime bits runs unstated jobs only: it could not read a stated spec.
-    let legacy = worker(&f, f.pool, 8_000, 16 << 30, 20 << 30, &[], None, &[]);
-    assert_eq!(reason(&f, job("plain"), &[legacy]), WaitReason::Ready);
+    // A worker that names no system is offered nothing.
+    let silent = runtime_worker(&f, Capabilities::NONE);
     assert_eq!(
-        reason(&f, job("linux"), &[legacy]),
+        reason(&f, job("plain"), &[silent]),
+        WaitReason::RuntimeMissing { runtime: 0 }
+    );
+    assert_eq!(
+        reason(&f, job("linux"), &[silent]),
         WaitReason::RuntimeMissing { runtime: linux }
     );
     let podman = runtime_worker(
@@ -1413,13 +1415,13 @@ jobs:
     assert_eq!(reason(&f, job("plain"), &[podman]), WaitReason::Ready);
     assert_eq!(reason(&f, job("linux"), &[podman]), WaitReason::Ready);
     assert_eq!(
-        reason(&f, job("vm"), &[legacy, podman, windows]),
+        reason(&f, job("vm"), &[silent, podman, windows]),
         WaitReason::RuntimeMissing { runtime: microvm }
     );
     // Placement agrees: none of these takes the microVM or the Windows job.
-    for w in [legacy, podman, windows] {
+    for w in [silent, podman, windows] {
         while let Some(offer) = place(&f, w, f.pool, at(3_000)) {
-            assert!(w != windows, "a Windows-only worker took a Linux job");
+            assert!(w == podman, "a worker without Linux took a Linux job");
             assert_ne!(offer.job, job("vm"));
             assert_ne!(offer.job, job("win"));
         }

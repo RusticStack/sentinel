@@ -88,7 +88,7 @@ fn worker(f: &Fixture, pool: PoolId, capacity: Capacity) -> WorkerId {
                     name: "w",
                     negotiated: Negotiated {
                         protocol: ProtocolVersion(1),
-                        capabilities: Capabilities::REQUIRED,
+                        capabilities: Capabilities::REQUIRED.union(Capabilities::OS_LINUX),
                         arch: Arch::X86_64,
                     },
                 },
@@ -159,7 +159,7 @@ fn placement_is_pool_scoped_capacity_checked_and_reserves_with_the_lease() {
     let cap = Capacity {
         cpu_millis: 4_000,
         memory_bytes: 8 << 30,
-        disk_bytes: 0,
+        disk_bytes: 64 << 30,
     };
     let w = worker(&f, f.pool, cap);
     assert_eq!(place(&f, w, f.pool, at(2_000)), None);
@@ -181,7 +181,7 @@ fn placement_is_pool_scoped_capacity_checked_and_reserves_with_the_lease() {
         Capacity {
             cpu_millis: 3_000,
             memory_bytes: 7 << 30,
-            disk_bytes: 0
+            disk_bytes: 54 << 30
         }
     );
     assert_eq!(place(&f, w, f.pool, at(2_200)), None);
@@ -218,7 +218,7 @@ fn placement_is_pool_scoped_capacity_checked_and_reserves_with_the_lease() {
         Capacity {
             cpu_millis: 64_000,
             memory_bytes: 256 << 30,
-            disk_bytes: 0,
+            disk_bytes: 64 << 30,
         },
     );
     assert_eq!(place(&f, outsider, other, at(2_300)), None);
@@ -277,7 +277,7 @@ fn offers_lapse_back_to_the_queue_and_stale_acknowledgements_are_refused() {
         Capacity {
             cpu_millis: 8_000,
             memory_bytes: 16 << 30,
-            disk_bytes: 0,
+            disk_bytes: 64 << 30,
         },
     );
     let (_, ids) = run(&f, TWO_JOBS, at(2_000));
@@ -377,7 +377,7 @@ fn renewal_is_fenced_per_attempt_and_names_what_to_stop() {
         Capacity {
             cpu_millis: 8_000,
             memory_bytes: 16 << 30,
-            disk_bytes: 0,
+            disk_bytes: 64 << 30,
         },
     );
     let (_, ids) = run(&f, TWO_JOBS, at(2_000));
@@ -459,7 +459,7 @@ fn a_report_carries_the_job_context_and_writes_the_summary_once() {
         Capacity {
             cpu_millis: 8_000,
             memory_bytes: 16 << 30,
-            disk_bytes: 0,
+            disk_bytes: 64 << 30,
         },
     );
     let (_, ids) = run(
@@ -606,7 +606,7 @@ fn declared_outputs_are_plain_text_in_the_run_record_and_reach_the_job_that_need
         Capacity {
             cpu_millis: 8_000,
             memory_bytes: 16 << 30,
-            disk_bytes: 0,
+            disk_bytes: 64 << 30,
         },
     );
     let (run, ids) = run(
@@ -755,7 +755,7 @@ fn job_context_derives_cache_trust_from_recorded_provenance() {
         Capacity {
             cpu_millis: 8_000,
             memory_bytes: 16 << 30,
-            disk_bytes: 0,
+            disk_bytes: 64 << 30,
         },
     );
     let yaml = "schema: 1
@@ -844,7 +844,7 @@ fn cancellation_is_desired_state_immediate_before_start_and_delivered_while_owne
         Capacity {
             cpu_millis: 8_000,
             memory_bytes: 16 << 30,
-            disk_bytes: 0,
+            disk_bytes: 64 << 30,
         },
     );
     let (run_id, ids) = run(&f, TWO_JOBS, at(2_000));
@@ -958,7 +958,7 @@ fn expired_leases_and_overrun_attempts_are_infra_failures_that_are_never_replaye
         Capacity {
             cpu_millis: 8_000,
             memory_bytes: 16 << 30,
-            disk_bytes: 0,
+            disk_bytes: 64 << 30,
         },
     );
     let (_, ids) = run(
@@ -1083,7 +1083,7 @@ fn a_controller_start_settles_what_the_last_one_left_and_abandonment_is_fenced()
         Capacity {
             cpu_millis: 8_000,
             memory_bytes: 16 << 30,
-            disk_bytes: 0,
+            disk_bytes: 64 << 30,
         },
     );
     let gone = worker(
@@ -1092,7 +1092,7 @@ fn a_controller_start_settles_what_the_last_one_left_and_abandonment_is_fenced()
         Capacity {
             cpu_millis: 8_000,
             memory_bytes: 16 << 30,
-            disk_bytes: 0,
+            disk_bytes: 64 << 30,
         },
     );
     let (first_run, ids) = run(
@@ -1169,7 +1169,7 @@ jobs:
         Capacity {
             cpu_millis: 8_000,
             memory_bytes: 16 << 30,
-            disk_bytes: 0,
+            disk_bytes: 64 << 30,
         },
     );
     let o1 = place(&f, gone2, f.pool, at(50_100)).unwrap();
@@ -1367,7 +1367,7 @@ fn finishing_releases_capacity_and_decides_dependents_in_the_same_transaction() 
         Capacity {
             cpu_millis: 8_000,
             memory_bytes: 16 << 30,
-            disk_bytes: 0,
+            disk_bytes: 64 << 30,
         },
     );
     let (_, ids) = run(
@@ -1504,7 +1504,7 @@ fn a_lapsed_attempt_never_inherits_the_queued_jobs_later_verdict() {
         Capacity {
             cpu_millis: 8_000,
             memory_bytes: 16 << 30,
-            disk_bytes: 0,
+            disk_bytes: 64 << 30,
         },
     );
     let (_, ids) = run(&f, TWO_JOBS, at(2_000));
@@ -1594,7 +1594,7 @@ fn a_finished_attempt_is_queued_for_the_test_outcome_pass_and_running_one_is_not
         Capacity {
             cpu_millis: 8_000,
             memory_bytes: 16 << 30,
-            disk_bytes: 0,
+            disk_bytes: 64 << 30,
         },
     );
     let (run, ids) = run(
@@ -1681,7 +1681,7 @@ fn a_forced_run_carries_its_fresh_request_into_every_job_context() {
         Capacity {
             cpu_millis: 8_000,
             memory_bytes: 16 << 30,
-            disk_bytes: 0,
+            disk_bytes: 64 << 30,
         },
     );
     let yaml = "schema: 1
@@ -1812,7 +1812,7 @@ fn damage(f: &Fixture, run: RunId) {
 const ROOMY: Capacity = Capacity {
     cpu_millis: 8_000,
     memory_bytes: 16 << 30,
-    disk_bytes: 0,
+    disk_bytes: 64 << 30,
 };
 
 /// Places the only waiting job and acknowledges it at once.

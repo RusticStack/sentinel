@@ -4,7 +4,7 @@ pub const MAX_CONTROL_MESSAGE_BYTES: usize = 64 << 10;
 pub const MAX_LOG_FRAME_BYTES: usize = 32 << 10;
 pub const MAX_UNACKED_LOG_FRAMES: usize = 256;
 // The worker times its lease from its own heartbeat send, on a monotonic clock.
-// Lowering it breaks older workers, which would act too late.
+// Lowering it makes a worker that is not upgraded yet act too late.
 pub const LEASE_MS: i64 = 30_000;
 pub const MAX_PAGE_ITEMS: usize = 500;
 pub const DEFAULT_PAGE_ITEMS: usize = 100;

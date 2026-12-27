@@ -7,7 +7,7 @@ use sentinel_auth::{
     secret::Secret,
 };
 use sentinel_core::{
-    AttemptId, GrantId, RepoId, TenantId, UnixMillis, UserId,
+    AttemptId, RepoId, TenantId, UnixMillis, UserId,
     auth::{Audience, Namespace, Permissions as P, Principal, Role, Scopes},
 };
 use sentinel_link::{controller::Controller, identity::Identity};
@@ -458,29 +458,7 @@ fn unusable_bearers_are_401_with_a_resource_metadata_challenge() {
     let minted = grant(&d, d.dev, Scopes::CLI_DEFAULT);
     let mut hex = String::new();
     Secret::generate().expose(&mut hex);
-    let foreign = Secret::generate();
-    let (digest, grant_id, dev) = (foreign.digest().0, GrantId::new(), d.dev);
-    let now = UnixMillis::now().0;
-    d.store
-        .writer()
-        .raw(move |c| {
-            c.execute_batch("PRAGMA ignore_check_constraints = ON")?;
-            c.execute(
-                "INSERT INTO oauth_grants(id, user_id, client_id, kind, scopes, audience,
-                    created_ms, expires_ms) VALUES (?1, ?2, 'sentinel-cli', 1, 1, 2, ?3, ?4)",
-                rusqlite_params(grant_id.as_bytes(), dev.as_bytes(), now),
-            )?;
-            c.execute(
-                "INSERT INTO oauth_access_tokens(token_digest, grant_id, generation, scopes,
-                    created_ms, expires_ms) VALUES (?1, ?2, 1, 1, ?3, ?4)",
-                (digest, grant_id.as_bytes().as_slice(), now, now + 600_000),
-            )?;
-            c.execute_batch("PRAGMA ignore_check_constraints = OFF")?;
-            Ok(())
-        })
-        .unwrap();
     for presented in [
-        bearer(&foreign),
         format!("Bearer {}", forms::format(Kind::Refresh, &minted.refresh)),
         format!("Bearer gho_{}", &hex[..36]),
         format!("Bearer ghp_{}", &hex[..36]),
@@ -500,14 +478,6 @@ fn unusable_bearers_are_401_with_a_resource_metadata_challenge() {
             "{presented}"
         );
     }
-}
-
-fn rusqlite_params<'a>(
-    grant: &'a [u8; 16],
-    user: &'a [u8; 16],
-    now: i64,
-) -> (&'a [u8], &'a [u8], i64, i64) {
-    (grant.as_slice(), user.as_slice(), now, now + 600_000)
 }
 
 #[test]

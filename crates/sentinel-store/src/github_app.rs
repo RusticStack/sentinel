@@ -1,5 +1,5 @@
 //! The GitHub App registered through the manifest flow, and the one-time states that carry a
-//! person from Sentinel to GitHub and back (migration 56).
+//! person from Sentinel to GitHub and back.
 //!
 //! The App's private key, OAuth client secret and webhook secret are sealed with `master.key`;
 //! nothing here ever returns them except [`load`], which the controller calls to put the App in
@@ -429,7 +429,7 @@ pub struct Observed<'a> {
     /// What runner mode needs, as this snapshot states it.
     pub runner: sentinel_core::RunnerPermissions,
     /// Which write permissions of the runner label pull request it grants.
-    pub migration: sentinel_core::MigrationPermissions,
+    pub write: sentinel_core::WritePermissions,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -475,7 +475,7 @@ pub fn bind(
             suspended: observed.suspended,
             permissions_valid: observed.permissions_valid,
             runner: observed.runner,
-            migration: observed.migration,
+            write: observed.write,
             expected: existing.map_or(0, |(_, version)| version as u64),
         },
         now,

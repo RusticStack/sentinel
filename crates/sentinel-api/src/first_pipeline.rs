@@ -91,8 +91,7 @@ fn place(c: &Connection, who: &Identity, slug: &str, name: &str) -> Result<Place
 /// Whether some worker the tenant's jobs can reach gives them the network.
 fn network(c: &Connection, tenant: TenantId) -> Result<bool, StoreError> {
     let mut stmt = c.prepare_cached(
-        "SELECT w.labels FROM workers w JOIN pools p ON p.id = w.pool_id AND p.active = 1
-         LEFT JOIN pool_grants g ON g.pool_id = p.id AND g.tenant_id = ?1
+        "SELECT w.labels FROM workers w JOIN pools p ON p.id = w.pool_id         LEFT JOIN pool_grants g ON g.pool_id = p.id AND g.tenant_id = ?1
          WHERE w.revoked_ms IS NULL AND (p.owner_tenant_id = ?1 OR g.tenant_id IS NOT NULL)",
     )?;
     let mut rows = stmt.query([tenant.as_bytes()])?;

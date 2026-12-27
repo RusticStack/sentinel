@@ -437,13 +437,11 @@ fn session_provenance_isolates_concurrent_sessions_and_is_immutable() {
     let first_id = store
         .read(|c| local_auth::authenticate(c, &first_cookie, now))
         .unwrap()
-        .id
-        .unwrap();
+        .id;
     let second_id = store
         .read(|c| local_auth::authenticate(c, &second_cookie, now))
         .unwrap()
-        .id
-        .unwrap();
+        .id;
     let mut first_issue = Issue::with(i, first);
     first_issue.now = now;
     let first_grant = issue(&store, first_issue).unwrap().0;
@@ -891,7 +889,7 @@ fn revoking_minted_grants_seeks_the_minter_by_key_and_never_walks_other_users_gr
              (created_by=? AND created_session>?)",
         ),
         (
-            oauth::REVOKE_MINTED_LEGACY,
+            oauth::REVOKE_MINTED_UNATTRIBUTED,
             "SEARCH oauth_grants USING INDEX oauth_grants_by_unattributed_minter \
              (created_by=? AND created_ms>? AND created_ms<?)",
         ),

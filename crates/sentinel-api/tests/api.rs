@@ -154,7 +154,7 @@ fn deployment_with(sessions: local_auth::Policy) -> Deployment {
                     suspended: false,
                     permissions_valid: true,
                     runner: sentinel_core::RunnerPermissions::ALL,
-                    migration: sentinel_core::MigrationPermissions::ALL,
+                    write: sentinel_core::WritePermissions::ALL,
                     expected: 0,
                 },
                 now,
@@ -2587,8 +2587,8 @@ fn publish_report_artifact(
                     fingerprint: sentinel_auth::secret::Secret::generate().digest(),
                     name: "w",
                     negotiated: Negotiated {
-                        protocol: ProtocolVersion(4),
-                        capabilities: Capabilities::REQUIRED,
+                        protocol: ProtocolVersion(1),
+                        capabilities: Capabilities::REQUIRED.union(Capabilities::OS_LINUX),
                         arch: Arch::X86_64,
                     },
                 },
@@ -2600,7 +2600,7 @@ fn publish_report_artifact(
                 Capacity {
                     cpu_millis: 4_000,
                     memory_bytes: 8 << 30,
-                    disk_bytes: 0,
+                    disk_bytes: 64 << 30,
                 },
             )
         })
@@ -3284,8 +3284,8 @@ fn attempt_for(d: &Deployment, job: sentinel_core::JobId) -> AttemptId {
                     fingerprint: sentinel_auth::secret::Secret::generate().digest(),
                     name: "w",
                     negotiated: Negotiated {
-                        protocol: ProtocolVersion(4),
-                        capabilities: Capabilities::REQUIRED,
+                        protocol: ProtocolVersion(1),
+                        capabilities: Capabilities::REQUIRED.union(Capabilities::OS_LINUX),
                         arch: Arch::X86_64,
                     },
                 },
@@ -3297,7 +3297,7 @@ fn attempt_for(d: &Deployment, job: sentinel_core::JobId) -> AttemptId {
                 Capacity {
                     cpu_millis: 4_000,
                     memory_bytes: 8 << 30,
-                    disk_bytes: 0,
+                    disk_bytes: 64 << 30,
                 },
             )
         })
@@ -4279,6 +4279,8 @@ fn mcp_session(
     )
     .unwrap();
     let authorization = format!("Bearer {}", auth_oauth::format(Kind::Access, &grant.access));
+    let (status, _) = call(d, "GET", "/api/v1/me", None, Some(&authorization), &[]);
+    assert_eq!(status, 401, "a token for the MCP server opens nothing else");
     let (status, headers, body) = mcp_post(
         d,
         &serde_json::json!({

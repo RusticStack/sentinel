@@ -5,7 +5,7 @@ use std::{
     fmt,
     fs::{File, TryLockError},
     path::{Path, PathBuf},
-    sync::{Mutex, OnceLock},
+    sync::Mutex,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -66,15 +66,8 @@ pub struct Profile {
 }
 
 impl Profile {
-    pub fn os_key(&self, name: &str) -> String {
-        match &self.key {
-            Some(key) => key.clone(),
-            None => keystore::key(&self.issuer, name),
-        }
-    }
-
-    pub fn is_legacy(&self) -> bool {
-        self.store == Backend::Os && self.key.is_none()
+    pub fn os_key(&self) -> &str {
+        self.key.as_deref().unwrap_or_default()
     }
 
     // profiles.json chooses where refresh tokens go and which OS-store entry is deleted, so a changed file must not steer either.
@@ -90,6 +83,9 @@ impl Profile {
             || self.issuer != self.server
         {
             return Err(tampered("an issuer that is not its server"));
+        }
+        if self.store == Backend::Os && self.key.is_none() {
+            return Err(tampered("no credential-store key"));
         }
         if let Some(key) = &self.key {
             let scoped = key
@@ -134,8 +130,6 @@ pub struct Credentials {
     pub access: String,
     pub access_expires_ms: u64,
     pub refresh_expires_ms: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub grant: Option<String>,
 }
 
 impl fmt::Debug for Credentials {
@@ -145,7 +139,6 @@ impl fmt::Debug for Credentials {
             .field("access", &"redacted")
             .field("access_expires_ms", &self.access_expires_ms)
             .field("refresh_expires_ms", &self.refresh_expires_ms)
-            .field("grant", &self.grant)
             .finish()
     }
 }
@@ -165,7 +158,6 @@ impl Credentials {
             access_expires_ms: sent_ms.saturating_add(response.expires_in.saturating_mul(1000)),
             refresh_expires_ms: sent_ms
                 .saturating_add(response.sentinel_refresh_expires_in.saturating_mul(1000)),
-            grant: Some(response.sentinel_grant.clone()),
         })
     }
 
@@ -358,57 +350,7 @@ impl Config {
             name,
             profile,
             cached: Mutex::new(None),
-            migrated: OnceLock::new(),
         }))))
-    }
-
-    pub fn legacy_owner(&self, agent: &ureq::Agent, name: &str, profile: &Profile) -> Owner {
-        let stored = match self.read_credentials(name, profile) {
-            Ok(Some(stored)) => stored,
-            Ok(None) => return Owner::Absent,
-            Err(_) => return Owner::Unknown,
-        };
-        let ours = |grant: &str| grant == profile.grant;
-        if let Some(grant) = &stored.grant {
-            return if ours(grant) {
-                Owner::Ours(stored)
-            } else {
-                Owner::Theirs
-            };
-        }
-        let now = now_ms();
-        if stored.access_expires_ms > now + REFRESH_MARGIN_MS {
-            let url = format!("{}/api/v1/me", profile.server);
-            if let Ok((200, body)) = get(agent, &url, Some(&stored.access)) {
-                let me: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
-                return match me["grant"].as_str() {
-                    Some(grant) if ours(grant) => Owner::Ours(stored),
-                    Some(_) => Owner::Theirs,
-                    None => Owner::Unknown,
-                };
-            }
-        }
-        if stored.refresh_expires_ms <= now {
-            return Owner::Ours(stored);
-        }
-        let form = form(&[
-            ("grant_type", GRANT_REFRESH_TOKEN),
-            ("refresh_token", &stored.refresh),
-            ("client_id", &profile.client_id),
-        ]);
-        let answer = token_call(agent, &format!("{}{TOKEN_PATH}", profile.issuer), &form);
-        let Ok(Ok(response)) = answer else {
-            return Owner::Unknown;
-        };
-        let Ok(fresh) = Credentials::from_response(&response, now) else {
-            return Owner::Unknown;
-        };
-        if ours(&response.sentinel_grant) {
-            Owner::Ours(fresh)
-        } else {
-            let _ = self.write_credentials(name, profile, &fresh);
-            Owner::Theirs
-        }
     }
 
     pub fn read_credentials(
@@ -429,7 +371,7 @@ impl Config {
     ) -> Result<Option<Credentials>, ReadFailure> {
         validate_name(name).map_err(ReadFailure::Store)?;
         profile.check(name).map_err(ReadFailure::Store)?;
-        let blob = keystore::read(profile.store, &self.dir, &profile.os_key(name), name)
+        let blob = keystore::read(profile.store, &self.dir, profile.os_key(), name)
             .map_err(ReadFailure::Store)?;
         parse_stored(blob)
     }
@@ -443,7 +385,7 @@ impl Config {
         validate_name(name)?;
         profile.check(name)?;
         let blob = serde_json::to_vec(credentials).expect("credentials serialize");
-        keystore::write(profile.store, &self.dir, &profile.os_key(name), name, &blob)
+        keystore::write(profile.store, &self.dir, profile.os_key(), name, &blob)
     }
 
     pub fn store_credentials(
@@ -474,16 +416,8 @@ impl Config {
     pub fn delete_credentials(&self, name: &str, profile: &Profile) -> Result<(), Error> {
         validate_name(name)?;
         profile.check(name)?;
-        keystore::delete(profile.store, &self.dir, &profile.os_key(name), name)
+        keystore::delete(profile.store, &self.dir, profile.os_key(), name)
     }
-}
-
-#[derive(Debug)]
-pub enum Owner {
-    Absent,
-    Ours(Credentials),
-    Theirs,
-    Unknown,
 }
 
 pub fn resolve(name: Option<&str>) -> Result<Option<Handle>, client::Error> {
@@ -497,7 +431,6 @@ struct Inner {
     name: String,
     profile: Profile,
     cached: Mutex<Option<(String, u64)>>,
-    migrated: OnceLock<String>,
 }
 
 impl fmt::Debug for Handle {
@@ -544,75 +477,11 @@ impl Handle {
         access
     }
 
-    fn location(&self) -> std::borrow::Cow<'_, Profile> {
-        match self.0.migrated.get() {
-            Some(key) => std::borrow::Cow::Owned(Profile {
-                key: Some(key.clone()),
-                ..self.0.profile.clone()
-            }),
-            None => std::borrow::Cow::Borrowed(&self.0.profile),
-        }
-    }
-
-    fn legacy(&self) -> bool {
-        self.0.profile.is_legacy() && self.0.migrated.get().is_none()
-    }
-
     fn stored(&self) -> Result<Credentials, Error> {
-        let config = &self.0.config;
-        let mut stored = config.read_credentials(&self.0.name, &self.location())?;
-        if stored.is_none() && self.legacy() {
-            let moved = config
-                .load()?
-                .profiles
-                .remove(&self.0.name)
-                .filter(|p| p.grant == self.0.profile.grant && p.store == Backend::Os)
-                .and_then(|p| p.check(&self.0.name).ok().and(p.key));
-            if let Some(key) = moved {
-                let _ = self.0.migrated.set(key);
-                stored = config.read_credentials(&self.0.name, &self.location())?;
-            }
-        }
-        let stored = stored.ok_or_else(|| self.not_signed_in("no stored credential"))?;
-        if self.legacy()
-            && stored
-                .grant
-                .as_ref()
-                .is_some_and(|g| *g != self.0.profile.grant)
-        {
-            return Err(self.not_signed_in(
-                "the shared credential entry now holds another configuration directory's sign-in",
-            ));
-        }
-        Ok(stored)
-    }
-
-    fn migrate(&self, fresh: &Credentials) -> Result<(), Error> {
-        let (config, name, profile) = (&self.0.config, &self.0.name, &self.0.profile);
-        config.write_credentials(name, profile, fresh)?;
-        if fresh.grant.as_deref() != Some(profile.grant.as_str()) {
-            return Err(self.not_signed_in(
-                "the shared credential entry held another configuration directory's sign-in",
-            ));
-        }
-        let key = keystore::scoped_key(config.dir(), &profile.issuer, name);
-        let moved = Profile {
-            key: Some(key.clone()),
-            ..profile.clone()
-        };
-        config.write_credentials(name, &moved, fresh)?;
-        config.update(|profiles| {
-            if let Some(entry) = profiles.profiles.get_mut(name)
-                && entry.is_legacy()
-                && entry.grant == profile.grant
-            {
-                entry.key = Some(key.clone());
-            }
-            Ok(())
-        })?;
-        let _ = self.0.migrated.set(key);
-        let _ = config.delete_credentials(name, profile);
-        Ok(())
+        self.0
+            .config
+            .read_credentials(&self.0.name, &self.0.profile)?
+            .ok_or_else(|| self.not_signed_in("no stored credential"))
     }
 
     pub fn access_token(&self, agent: &ureq::Agent) -> Result<String, client::Error> {
@@ -643,20 +512,6 @@ impl Handle {
         newer: impl Fn(&Credentials) -> bool,
     ) -> Result<String, Error> {
         let _lock = self.0.config.lock(&self.0.name)?;
-        #[cfg(windows)]
-        let _legacy = if self.legacy() {
-            let key = keystore::key(&self.0.profile.issuer, &self.0.name);
-            Some(
-                keystore::windows::LegacyLock::acquire(&key, LOCK_DEADLINE).map_err(|e| {
-                    Error::new(
-                        Exit::Busy,
-                        format!("another sentinel process holds the shared credential entry: {e}"),
-                    )
-                })?,
-            )
-        } else {
-            None
-        };
         let stored = self.stored()?;
         let now = now_ms();
         if stored.access_expires_ms > now + REFRESH_MARGIN_MS && newer(&stored) {
@@ -687,13 +542,9 @@ impl Handle {
             Err(oauth) => return Err(oauth_failure(&oauth)),
         };
         let fresh = Credentials::from_response(&response, now)?;
-        if self.legacy() {
-            self.migrate(&fresh)?;
-        } else {
-            self.0
-                .config
-                .write_credentials(&self.0.name, &self.location(), &fresh)?;
-        }
+        self.0
+            .config
+            .write_credentials(&self.0.name, &self.0.profile, &fresh)?;
         Ok(self.remember(&fresh))
     }
 }

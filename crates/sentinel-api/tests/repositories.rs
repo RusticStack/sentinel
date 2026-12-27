@@ -13,7 +13,7 @@ use std::{
 };
 
 use sentinel_core::{
-    DeliveryId, MigrationPermissions, RunnerPermissions, TenantId, UnixMillis,
+    DeliveryId, RunnerPermissions, TenantId, UnixMillis, WritePermissions,
     auth::{Namespace, Permissions, Principal, Role},
 };
 use sentinel_git::{Error as GitError, FetchedFile, Overview, RefTip};
@@ -138,7 +138,7 @@ fn key(dir: &Path) -> sentinel_auth::sealed::Key {
 }
 
 /// The organization `account` installed the App with `permissions` and the tenant `acme` holds the installation.
-fn deployment_with(writes: MigrationPermissions) -> Deployment {
+fn deployment_with(writes: WritePermissions) -> Deployment {
     let dir = tempfile::tempdir().unwrap();
     sentinel_auth::sealed::Key::create(&dir.path().join("master.key")).unwrap();
     let store =
@@ -164,7 +164,7 @@ fn deployment_with(writes: MigrationPermissions) -> Deployment {
                     suspended: false,
                     permissions_valid: true,
                     runner: RunnerPermissions::NONE,
-                    migration: writes,
+                    write: writes,
                     expected: 0,
                 },
                 now,
@@ -272,7 +272,7 @@ fn deployment_with(writes: MigrationPermissions) -> Deployment {
 }
 
 fn deployment() -> Deployment {
-    deployment_with(MigrationPermissions::ALL)
+    deployment_with(WritePermissions::ALL)
 }
 
 impl Deployment {
@@ -725,7 +725,7 @@ fn a_repository_of_any_git_server_is_added_with_a_credential_nobody_reads_back()
 
 #[test]
 fn an_installation_that_may_not_write_offers_the_text_alone() {
-    let d = deployment_with(MigrationPermissions::grants(true, false, false));
+    let d = deployment_with(WritePermissions::grants(true, false, false));
     let who = d.sign_in();
     d.step_up(&who);
     d.add(&who, &[91]);

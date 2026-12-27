@@ -1,7 +1,7 @@
 //! Whether Sentinel may write a pull request to a repository, and what became of each one.
 
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
-use sentinel_core::{MigrationPermissions, RepoId, TenantId, UnixMillis, UserId};
+use sentinel_core::{RepoId, TenantId, UnixMillis, UserId, WritePermissions};
 
 use crate::{Error, Result, intake};
 
@@ -15,7 +15,7 @@ pub fn missing(
 ) -> Result<&'static [&'static str]> {
     let bits: i64 = conn
         .prepare_cached(
-            "SELECT i.migration_permissions
+            "SELECT i.write_permissions
              FROM source_bindings b
              JOIN installations i ON i.id = b.installation_id AND i.tenant_id = b.tenant_id
              WHERE b.repo_id = ?1 AND b.tenant_id = ?2 AND b.revoked = 0
@@ -26,7 +26,7 @@ pub fn missing(
         .ok_or(Error::NotFound)?;
     let granted = u8::try_from(bits)
         .ok()
-        .and_then(MigrationPermissions::from_bits)
+        .and_then(WritePermissions::from_bits)
         .ok_or(Error::Corrupt("installation write permissions"))?;
     Ok(granted.missing())
 }

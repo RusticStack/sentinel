@@ -1,6 +1,6 @@
 # Identity and authorization
 
-Implemented in `sentinel-core::auth` and `sentinel-store::auth` (metadata migration **4**). It is the durable authorization layer behind every API route. [Local authentication](local-authentication.md) (host-local bootstrap, password credentials, opaque sessions) and [API credentials](api-credentials.md) produce the `Principal` this layer authorizes, and [GitHub sign-in](github-sign-in.md) produces an ordinary session once a verified provider identity resolves to an admitted account. There is no unauthenticated development endpoint.
+Implemented in `sentinel-core::auth` and `sentinel-store::auth`. It is the durable authorization layer behind every API route. [Local authentication](local-authentication.md) (host-local bootstrap, password credentials, opaque sessions) and [API credentials](api-credentials.md) produce the `Principal` this layer authorizes, and [GitHub sign-in](github-sign-in.md) produces an ordinary session once a verified provider identity resolves to an admitted account. There is no unauthenticated development endpoint.
 
 ## Durable identities and namespaces
 
@@ -9,7 +9,7 @@ Implemented in `sentinel-core::auth` and `sentinel-store::auth` (metadata migrat
 - External identity keys are `(configured provider key, immutable verified provider subject)`. They are unique across the deployment, linked to one human and never silently reassigned. Provider subject is not an email/login/display name. Separate providers can have the same subject text. This module stores verified links; [GitHub sign-in](github-sign-in.md) verifies provider proof and requires an authenticated session as linking intent.
 - Organization and personal namespaces share a unique canonical slug space: 1–63 lowercase ASCII letters/digits/hyphens, alphanumeric at both ends. Validation borrows the input; it never silently lowercases a conflicting name.
 - Personal namespaces bind one human owner, at most one personal namespace per owner, and create the required tenant-admin membership in the same transaction. The owner membership cannot be removed or downgraded: the membership paths refuse it as `forbidden` before touching a row, and a database trigger keeps a hand-written statement from doing it behind their back. Organization creation grants no implicit memberships. Namespace identity and ownership are immutable.
-- Migration preserves existing v3 organization tenants and their data without creating users or granting access. Previously admitted legacy slugs are preserved, not silently renamed; new namespace creation uses canonical validation.
+- Migration preserves existing v3 organization tenants and their data without creating users or granting access. new namespace creation uses canonical validation.
 
 ## Authority model
 
@@ -66,9 +66,9 @@ A tenant with `membership_source = 1` takes its people from GitHub ([GitHub sign
 
 ## Storage defenses and upgrade
 
-Migration 4 adds users, immutable external identity links, memberships, repo grants, namespace type/owner and active flags. Grants have composite foreign keys to both owning repo and membership. Service-account shape and membership ceilings have database checks/triggers as well as API validation.
+The store holds users, immutable external identity links, memberships, repo grants, namespace type/owner and active flags. Grants have composite foreign keys to both owning repo and membership. Service-account shape and membership ceilings have database checks/triggers as well as API validation.
 
-Earlier parent foreign keys did not enforce equal tenant IDs (Parts 01–02 audit). Migration 4 adds ownership triggers for existing runs/jobs/attempts/specs/idempotency references and forbids changing a repo/run/job's owning tenant. This preserves old tables/blobs and fails inconsistent upgrades atomically instead of assigning an arbitrary owner. Unknown newer database versions are rejected. Normal controller updates still use the existing fenced transition contracts.
+Earlier parent foreign keys did not enforce equal tenant IDs (Parts 01–02 audit). Ownership triggers on runs, jobs, attempts, specs and idempotency records refuse a parent of another tenant, and forbid changing a repo/run/job's owning tenant. This preserves old tables/blobs and fails inconsistent upgrades atomically instead of assigning an arbitrary owner. Unknown newer database versions are rejected. Normal controller updates still use the existing fenced transition contracts.
 
 ## Cost and bounds
 

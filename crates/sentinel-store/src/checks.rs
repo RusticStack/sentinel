@@ -23,7 +23,7 @@ macro_rules! columns {
     () => {
         "id, tenant_id, repo_id, run_id, delivery_id, scope, name, head_sha,
     external_id, status, conclusion, title, summary, check_run_id, seq, published_seq, state, reason,
-    check_suite_id, create_started_ms, create_seq"
+    check_suite_id, create_seq"
     };
 }
 const COLUMNS: &str = columns!();
@@ -160,7 +160,6 @@ pub struct Publication {
     pub summary: String,
     pub check_run_id: Option<i64>,
     pub check_suite_id: Option<i64>,
-    pub create_started_ms: Option<i64>,
     pub create_seq: Option<i64>,
     pub seq: i64,
     pub published_seq: i64,
@@ -187,11 +186,9 @@ pub fn create_identity(external_id: &str, seq: i64) -> String {
 }
 
 impl Publication {
-    pub fn created_identity(&self) -> String {
-        match self.create_seq {
-            Some(seq) => create_identity(&self.external_id, seq),
-            None => self.external_id.clone(),
-        }
+    /// What the forge knows this publication by, or will when it is created now.
+    pub fn forge_identity(&self) -> String {
+        create_identity(&self.external_id, self.create_seq.unwrap_or(self.seq))
     }
 }
 
@@ -392,9 +389,6 @@ fn upsert(tx: &Transaction<'_>, draft: Draft<'_>, now: UnixMillis) -> Result<()>
             check_run_id = CASE WHEN check_publications.status = 'completed'
                 AND check_publications.seq IN (check_publications.published_seq, check_publications.create_seq)
                 THEN NULL ELSE check_publications.check_run_id END,
-            create_started_ms = CASE WHEN check_publications.status = 'completed'
-                AND check_publications.seq IN (check_publications.published_seq, check_publications.create_seq)
-                THEN NULL ELSE check_publications.create_started_ms END,
             create_seq = CASE WHEN check_publications.status = 'completed'
                 AND check_publications.seq IN (check_publications.published_seq, check_publications.create_seq)
                 THEN NULL ELSE check_publications.create_seq END,
@@ -485,7 +479,7 @@ pub fn qualified_name(job: &str) -> String {
 }
 
 /// The check a job of a run publishes: namespaced by its pipeline when that pipeline is named, and
-/// exactly the name schema 1 published when it is not.
+/// the bare name when it is not.
 pub fn qualified_name_for(pipeline: Option<&str>, job: &str) -> String {
     sentinel_pipeline::job_check_name(pipeline, job)
 }
@@ -813,7 +807,6 @@ type Fields = (
     Option<String>,
     Option<i64>,
     Option<i64>,
-    Option<i64>,
 );
 
 fn decode_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Fields> {
@@ -838,7 +831,6 @@ fn decode_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Fields> {
         r.get(17)?,
         r.get(18)?,
         r.get(19)?,
-        r.get(20)?,
     ))
 }
 
@@ -863,7 +855,6 @@ fn decode(row: Fields) -> Result<Publication> {
         state,
         reason,
         check_suite_id,
-        create_started_ms,
         create_seq,
     ) = row;
     Ok(Publication {
@@ -889,7 +880,6 @@ fn decode(row: Fields) -> Result<Publication> {
         summary,
         check_run_id,
         check_suite_id,
-        create_started_ms,
         create_seq,
         seq,
         published_seq,
@@ -924,7 +914,7 @@ fn started(
 ) -> Result<()> {
     let changed = tx
         .prepare_cached(
-            "UPDATE check_publications SET create_started_ms = ?3, create_seq = ?2,
+            "UPDATE check_publications SET create_seq = ?2,
                 check_run_id = COALESCE(?4, check_run_id), updated_ms = ?3
              WHERE id = ?1 AND seq = ?2",
         )?

@@ -188,23 +188,22 @@ pub fn stale(conn: &Connection, key: &Key) -> Result<u64> {
     };
     Ok(count(
         "SELECT count(*) FROM secret_versions
-         WHERE revoked=0 AND (substr(sealed,1,1)!=x'02' OR substr(sealed,2,4)!=?1)",
+         WHERE revoked=0 AND (substr(sealed,2,4)!=?1)",
     )? + count(
         "SELECT count(*) FROM mfa_totp
-         WHERE substr(sealed_seed,1,1)!=x'02' OR substr(sealed_seed,2,4)!=?1",
+         WHERE substr(sealed_seed,2,4)!=?1",
     )? + count(
         "SELECT count(*) FROM source_bindings
-         WHERE credential!=x'' AND (substr(credential,1,1)!=x'02' OR substr(credential,2,4)!=?1)",
+         WHERE credential!=x'' AND substr(credential,2,4)!=?1",
     )? + count(
         "SELECT COALESCE((SELECT
-                (substr(sealed_key,1,1)!=x'02' OR substr(sealed_key,2,4)!=?1)
-              + (substr(sealed_client_secret,1,1)!=x'02' OR substr(sealed_client_secret,2,4)!=?1)
-              + COALESCE(substr(sealed_webhook_secret,1,1)!=x'02'
-                         OR substr(sealed_webhook_secret,2,4)!=?1, 0)
+                (substr(sealed_key,2,4)!=?1)
+              + (substr(sealed_client_secret,2,4)!=?1)
+              + COALESCE(substr(sealed_webhook_secret,2,4)!=?1, 0)
              FROM github_app WHERE id = 1), 0)",
     )? + count(
         "SELECT count(*) FROM mail_outbox
-         WHERE state = 0 AND (substr(body,1,1)!=x'02' OR substr(body,2,4)!=?1)",
+         WHERE state = 0 AND (substr(body,2,4)!=?1)",
     )?)
 }
 

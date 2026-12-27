@@ -308,7 +308,7 @@ struct ImageMeta {
     user: String,
 }
 
-const META_FORMAT: u64 = 2;
+const META_FORMAT: u64 = 1;
 
 impl ImageMeta {
     fn to_json(&self) -> Vec<u8> {
@@ -3354,7 +3354,7 @@ mod tests {
         };
         let attempt = AttemptId::new();
         let dir = vm_files(&root, attempt);
-        // The files a start leaves: a link to the cached image (what older workers made), sockets, the saved state.
+        // The files a start leaves: the image, sockets, the saved state.
         std::os::unix::fs::symlink(&rootfs, dir.join("image.ext4")).unwrap();
         for file in ["state", "mem", "netns.pid", "uplink"] {
             fs::write(dir.join(file), b"x").unwrap();

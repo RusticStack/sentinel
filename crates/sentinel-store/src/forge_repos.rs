@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet};
 
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
-use sentinel_core::{InstallationId, MigrationPermissions, RepoId, TenantId, UnixMillis, UserId};
+use sentinel_core::{InstallationId, RepoId, TenantId, UnixMillis, UserId, WritePermissions};
 use sentinel_protocol::source::Binding;
 
 use crate::{Error, Result, auth::Authority, github_events, local_auth};
@@ -591,7 +591,7 @@ pub struct Installation {
     pub suspended: bool,
     pub permissions_valid: bool,
     pub follow: bool,
-    pub writes: MigrationPermissions,
+    pub writes: WritePermissions,
     /// Repositories of it that are added now.
     pub repositories: u64,
 }
@@ -599,7 +599,7 @@ pub struct Installation {
 pub fn installations(conn: &Connection, tenant: TenantId) -> Result<Vec<Installation>> {
     let mut stmt = conn.prepare_cached(
         "SELECT id, external_id, account_login, COALESCE(account_personal, 0), suspended, permissions_valid, follow,
-                migration_permissions,
+                write_permissions,
                 (SELECT COUNT(*) FROM source_bindings b WHERE b.installation_id = i.id AND b.revoked = 0)
          FROM installations i WHERE tenant_id = ?1 AND provider = 'github' ORDER BY account_login, id LIMIT 100",
     )?;
@@ -621,7 +621,7 @@ pub fn installations(conn: &Connection, tenant: TenantId) -> Result<Vec<Installa
             writes: row
                 .get::<_, u8>(7)
                 .ok()
-                .and_then(MigrationPermissions::from_bits)
+                .and_then(WritePermissions::from_bits)
                 .ok_or(Error::Corrupt("installation write permissions"))?,
             repositories: row.get::<_, i64>(8)? as u64,
         });

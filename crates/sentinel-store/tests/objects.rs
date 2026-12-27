@@ -326,13 +326,9 @@ fn manifests_and_objects_are_immutable() {
         "UPDATE objects SET len = 0",
         "UPDATE manifests SET version = 9",
         "UPDATE manifests SET digest = X'00'",
-        "UPDATE manifests SET refs_indexed = 0",
     ] {
         assert!(fx.conn.execute_batch(sql).is_err(), "{sql} must fail");
     }
-    fx.conn
-        .execute_batch("UPDATE manifests SET refs_indexed = 1")
-        .unwrap();
 }
 
 #[test]
@@ -1337,8 +1333,8 @@ fn a_manifest_file_under_another_name_is_corrupt_even_when_its_bytes_verify() {
         .unwrap();
     tx.execute(
         "INSERT INTO manifests(tenant_id, kind, name, version, digest, entries, payload_len,
-             created_ms, refs_indexed)
-         VALUES (?1, 0, X'62657461', 1, ?2, 1, 10, 1, 1)",
+             created_ms)
+         VALUES (?1, 0, X'62657461', 1, ?2, 1, 10, 1)",
         rusqlite::params![fx.tenant.as_bytes().as_slice(), stored],
     )
     .unwrap();

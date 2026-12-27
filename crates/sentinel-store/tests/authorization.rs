@@ -6,7 +6,6 @@ use sentinel_core::{
 use sentinel_store::{
     Durability, Error, Store,
     auth::{self, NamespaceKind, provisioning},
-    jobs,
 };
 
 const NOW: UnixMillis = UnixMillis(123);
@@ -694,97 +693,6 @@ fn schema_rejects_cross_tenant_rows_even_through_raw_sql() {
             Ok(())
         })
         .unwrap();
-}
-
-#[test]
-fn migration_preserves_v3_data_and_rejects_future_versions_and_inconsistent_ownership() {
-    for corrupt in [false, true] {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("old.sqlite");
-        let mut conn = Connection::open(&path).unwrap();
-        conn.execute_batch("PRAGMA foreign_keys=ON; CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY, applied_ms INTEGER NOT NULL);").unwrap();
-        for &(version, sql) in &sentinel_store::schema::MIGRATIONS[..3] {
-            conn.execute_batch(sql).unwrap();
-            conn.execute("INSERT INTO schema_migrations VALUES (?1, 1)", [version])
-                .unwrap();
-        }
-        let (a, b, repo, run) = (
-            TenantId::new(),
-            TenantId::new(),
-            RepoId::new(),
-            RunId::new(),
-        );
-        let tx = conn.transaction().unwrap();
-        jobs::insert_tenant(&tx, a, "legacy", NOW).unwrap();
-        jobs::insert_tenant(&tx, b, "other", NOW).unwrap();
-        jobs::insert_repo(&tx, a, repo, "app", NOW).unwrap();
-        jobs::insert_run(&tx, a, repo, run, "sha", NOW).unwrap();
-        if corrupt {
-            tx.execute(
-                "UPDATE runs SET tenant_id=?1 WHERE id=?2",
-                params![b.as_bytes(), run.as_bytes()],
-            )
-            .unwrap();
-        }
-        tx.commit().unwrap();
-        drop(conn);
-        let opened = Store::open(&path, Durability::Full);
-        if corrupt {
-            assert!(opened.is_err());
-            let conn = Connection::open(&path).unwrap();
-            assert_eq!(
-                conn.query_row("SELECT MAX(version) FROM schema_migrations", [], |r| r
-                    .get::<_, i64>(0))
-                    .unwrap(),
-                3
-            );
-            assert_eq!(
-                conn.query_row(
-                    "SELECT count(*) FROM sqlite_master WHERE name='users'",
-                    [],
-                    |r| r.get::<_, i64>(0)
-                )
-                .unwrap(),
-                0
-            );
-        } else {
-            let store = opened.unwrap();
-            store
-                .read(|c| {
-                    assert_eq!(
-                        c.query_row(
-                            "SELECT repo_id FROM runs WHERE id=?1",
-                            [run.as_bytes()],
-                            |r| r.get::<_, [u8; 16]>(0)
-                        )?,
-                        *repo.as_bytes()
-                    );
-                    assert_eq!(
-                        c.query_row("SELECT count(*) FROM memberships", [], |r| r
-                            .get::<_, i64>(0))?,
-                        0
-                    );
-                    Ok(())
-                })
-                .unwrap();
-            drop(store);
-            let conn = Connection::open(&path).unwrap();
-            conn.execute(
-                "INSERT INTO schema_migrations(version, applied_ms) VALUES (999, 1)",
-                [],
-            )
-            .unwrap();
-            drop(conn);
-            assert!(matches!(
-                Store::open(path, Durability::Full),
-                Err(Error::SchemaNewer {
-                    database: 999,
-                    needs: 999,
-                    ..
-                })
-            ));
-        }
-    }
 }
 
 #[test]

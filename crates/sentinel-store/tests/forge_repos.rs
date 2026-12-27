@@ -4,7 +4,7 @@ use std::assert_matches;
 
 use rusqlite::Connection;
 use sentinel_core::{
-    InstallationId, MigrationPermissions, RepoId, RunnerPermissions, TenantId, UnixMillis, UserId,
+    InstallationId, RepoId, RunnerPermissions, TenantId, UnixMillis, UserId, WritePermissions,
     auth::{Namespace, Permissions, Principal},
 };
 use sentinel_pipeline::PinnedSource;
@@ -37,7 +37,7 @@ fn installed(tx: &rusqlite::Transaction<'_>, external: u64, tenant: TenantId) ->
             suspended: false,
             permissions_valid: true,
             runner: RunnerPermissions::NONE,
-            migration: MigrationPermissions::grants(true, true, false),
+            write: WritePermissions::grants(true, true, false),
             expected: 0,
         },
         NOW,
@@ -152,7 +152,7 @@ impl Fixture {
                     suspended: false,
                     permissions_valid: true,
                     runner: RunnerPermissions::NONE,
-                    migration: MigrationPermissions::grants(true, true, false),
+                    write: WritePermissions::grants(true, true, false),
                     expected,
                 },
                 changes,

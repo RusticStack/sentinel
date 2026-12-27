@@ -224,7 +224,7 @@ pub fn purge_receipts(
 pub const RERUN_CANDIDATES_SQL: &str = "SELECT DISTINCT run_id FROM check_publications
      WHERE repo_id = ?1 AND head_sha = ?2 AND run_id IS NOT NULL
        AND ((?3 IS NOT NULL AND check_run_id = ?3
-             AND (external_id = ?4 OR (create_seq IS NOT NULL AND ?4 = external_id || ':' || create_seq)))
+             AND ?4 = external_id || ':' || create_seq)
             OR (?3 IS NULL AND (check_suite_id = ?5 OR check_suite_id IS NULL)))
      LIMIT 65";
 
@@ -348,11 +348,11 @@ fn rerequest(
 
 /// Asks GitHub about the installation and its repositories as soon as the lane can.
 pub fn schedule(tx: &Transaction<'_>, id: InstallationId, now: UnixMillis) -> Result<()> {
-    tx.execute("INSERT INTO github_refresh(id,kind,next_ms) VALUES(?1,0,?2) ON CONFLICT(id) DO UPDATE SET seq=seq+1,next_ms=excluded.next_ms,attempts=0",params![id.as_bytes(),now.0])?;
+    tx.execute("INSERT INTO github_refresh(id,next_ms) VALUES(?1,?2) ON CONFLICT(id) DO UPDATE SET seq=seq+1,next_ms=excluded.next_ms,attempts=0",params![id.as_bytes(),now.0])?;
     Ok(())
 }
 pub fn seed(tx: &Transaction<'_>, now: UnixMillis) -> Result<()> {
-    tx.execute("INSERT OR IGNORE INTO github_refresh(id,kind,next_ms) SELECT id,0,?1 FROM installations WHERE provider='github'",[now.0])?;
+    tx.execute("INSERT OR IGNORE INTO github_refresh(id,next_ms) SELECT id,?1 FROM installations WHERE provider='github'",[now.0])?;
     Ok(())
 }
 #[derive(Clone, Copy, Debug)]

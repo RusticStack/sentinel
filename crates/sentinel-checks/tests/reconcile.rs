@@ -315,7 +315,7 @@ fn fixture() -> Fixture {
                     suspended: false,
                     permissions_valid: true,
                     runner: sentinel_core::RunnerPermissions::ALL,
-                    migration: sentinel_core::MigrationPermissions::ALL,
+                    write: sentinel_core::WritePermissions::ALL,
                     expected: 0,
                 },
                 now,
@@ -565,8 +565,8 @@ fn an_installation_that_cannot_be_read_is_retried_later_and_starves_nobody() {
                 [],
             )?;
             tx.execute(
-                "INSERT INTO github_refresh(id, kind, next_ms)
-                 SELECT id, 0, external_id != 'not a number' FROM installations",
+                "INSERT INTO github_refresh(id, next_ms)
+                 SELECT id, external_id != 'not a number' FROM installations",
                 [],
             )?;
             Ok(())

@@ -13,10 +13,7 @@ fn count(conn: &Connection, sql: &str) -> i64 {
 
 /// `integrity` runs `PRAGMA quick_check`, a full read that takes seconds on a large database.
 pub fn collect(conn: &Connection, now_ms: i64, integrity: bool) -> Result<Value> {
-    let schema: i64 = count(
-        conn,
-        "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
-    );
+    let schema = crate::schema::version(conn)?;
     let by_state = |table: &str, column: &str| -> Value {
         let sql =
             format!("SELECT {column}, COUNT(*) FROM {table} GROUP BY {column} ORDER BY {column}");
@@ -31,13 +28,10 @@ pub fn collect(conn: &Connection, now_ms: i64, integrity: bool) -> Result<Value>
         Value::Object(out)
     };
     let mut workers = Vec::new();
-    let with_software = conn.prepare("SELECT software FROM workers LIMIT 0").is_ok();
-    let sql = format!(
-        "SELECT name, arch, protocol, {}, enrolled_ms, last_seen_ms, drain_ms IS NOT NULL
-         FROM workers WHERE revoked_ms IS NULL ORDER BY name LIMIT 1000",
-        if with_software { "software" } else { "NULL" }
-    );
-    if let Ok(mut stmt) = conn.prepare(&sql)
+    let sql =
+        "SELECT name, arch, protocol, software, enrolled_ms, last_seen_ms, drain_ms IS NOT NULL
+         FROM workers WHERE revoked_ms IS NULL ORDER BY name LIMIT 1000";
+    if let Ok(mut stmt) = conn.prepare(sql)
         && let Ok(rows) = stmt.query_map([], |r| {
             Ok(json!({
                 "name": r.get::<_, String>(0)?,

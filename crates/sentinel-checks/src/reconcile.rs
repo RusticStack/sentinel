@@ -253,7 +253,7 @@ impl Worker {
                 installed.actions_read,
                 installed.registers_runners,
             ),
-            migration: sentinel_core::MigrationPermissions::grants(
+            write: sentinel_core::WritePermissions::grants(
                 installed.contents_write,
                 installed.pull_requests_write,
                 installed.workflows_write,

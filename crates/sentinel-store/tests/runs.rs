@@ -81,10 +81,6 @@ fn create_run_persists_spec_and_seeds_job_states() {
         (ids[1], JobState::Blocked),
         "needs test: blocked"
     );
-    assert_eq!(
-        f.store.read(jobs::pick_ready).unwrap(),
-        Some((tenant, ids[0]))
-    );
     let other = TenantId::new();
     assert!(matches!(
         f.store.read(|c| runs::get_run_spec(c, other, run)),
@@ -262,8 +258,6 @@ fn a_stored_run_spec_cannot_be_rewritten_even_by_raw_sql() {
         .unwrap();
     for sql in [
         "UPDATE run_specs SET spec = x'04' WHERE run_id = ?1",
-        "UPDATE run_specs SET digest = zeroblob(16) WHERE run_id = ?1",
-        "UPDATE run_specs SET format = 3 WHERE run_id = ?1",
         "UPDATE run_specs SET spec = spec WHERE run_id = ?1",
     ] {
         let raw = f.store.writer().write(move |tx| {

@@ -100,7 +100,7 @@ fn worker(f: &Fixture, capacity: Capacity) -> WorkerId {
                     name: "w",
                     negotiated: Negotiated {
                         protocol: ProtocolVersion(1),
-                        capabilities: Capabilities::REQUIRED,
+                        capabilities: Capabilities::REQUIRED.union(Capabilities::OS_LINUX),
                         arch: Arch::X86_64,
                     },
                 },
@@ -206,7 +206,7 @@ fn frame(seq: u64) -> Frame {
 const CAP: Capacity = Capacity {
     cpu_millis: 4_000,
     memory_bytes: 8 << 30,
-    disk_bytes: 0,
+    disk_bytes: 64 << 30,
 };
 
 const ONE_JOB: &str = "schema: 1

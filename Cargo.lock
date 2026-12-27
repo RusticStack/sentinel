@@ -1412,7 +1412,6 @@ dependencies = [
  "blake3",
  "idna",
  "memchr",
- "postcard",
  "rusqlite",
  "rustix",
  "sentinel-auth",
@@ -1431,7 +1430,6 @@ version = "0.1.0-dev"
 dependencies = [
  "blake3",
  "libc",
- "postcard",
  "rusqlite",
  "sentinel-api",
  "sentinel-auth",
