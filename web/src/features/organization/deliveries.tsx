@@ -28,6 +28,7 @@ const columns: Column<Delivery>[] = [
         </span>
       ) : null,
   },
+  { head: "When", width: "md:w-28", cell: ({ received_ms }) => <Ago ms={received_ms} /> },
   {
     head: "Became",
     cell: (delivery) =>
@@ -52,7 +53,6 @@ const columns: Column<Delivery>[] = [
         </span>
       ),
   },
-  { head: "When", width: "md:w-28", align: "end", cell: ({ received_ms }) => <Ago ms={received_ms} /> },
 ];
 
 /** What each push or webhook became. The section after it draws the line under its last row. */

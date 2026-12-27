@@ -1,5 +1,6 @@
 import type { Metadata } from "next";
 import { type ReactNode, Suspense } from "react";
+import type { Fault } from "@/api/loaded";
 import type { BoundSource, Deliveries, PipelineState, Source } from "@/api/sources";
 import { Problem } from "@/components/page/load";
 import { WithRail } from "@/components/page/layouts";
@@ -65,12 +66,12 @@ export default async function RepositoryPage({ params }: PageProps<"/organizatio
               ) : found.ok ? (
                 <p className="px-(--gutter) pb-4 text-muted-foreground">None.{admin ? " A repository with a source is added under a name of its own." : ""}</p>
               ) : (
-                <Problem fault={found.error} what={`where the code of ${name} comes from`} />
+                <Broken fault={found.error} what={`where the code of ${name} comes from`} />
               )}
             </Section>
             <Section title="More about it">
               <ul className="flex flex-col gap-2 px-(--gutter) pb-4">
-                {linksOf(slug, name, admin).map(({ label, href }) => (
+                {linksOf(slug, name, admin).slice(1).map(({ label, href }) => (
                   <li key={label}>
                     <Link href={href} className="text-muted-foreground hover:text-foreground hover:underline">
                       {label}
@@ -105,6 +106,13 @@ export default async function RepositoryPage({ params }: PageProps<"/organizatio
     </>
   );
 }
+
+/** A failure under a section's heading, whose lines are enough. */
+const Broken = (props: { fault: Fault; what: string }) => (
+  <div className="px-(--gutter) pb-5">
+    <Problem inside {...props} />
+  </div>
+);
 
 const Waiting = ({ children }: { children: string }) => (
   <div role="status" className="px-(--gutter) pb-5">
@@ -185,7 +193,7 @@ function SourceFacts({ source: { kind, remote, polling, hook_token_ms, allowed_r
 
 async function Pipeline({ slug, name }: { slug: string; name: string }) {
   const found = await read<PipelineState>(`${repositoryPath(slug, name)}/pipeline`);
-  if (!found.ok) return <Problem fault={found.error} what="the pipeline" />;
+  if (!found.ok) return <Broken fault={found.error} what="the pipeline" />;
   const { state, path, branch, commit, error, pipelines } = found.value;
   const at = (
     <>
@@ -243,7 +251,7 @@ const Said = ({ children }: { children: ReactNode }) => <p className="max-w-[72c
 
 async function Arrived({ slug, name }: { slug: string; name: string }) {
   const found = await read<Deliveries>(`${repositoryPath(slug, name)}/deliveries?limit=${SHOWN}`);
-  if (!found.ok) return <Problem fault={found.error} what="what came for this repository" />;
+  if (!found.ok) return <Broken fault={found.error} what="what came for this repository" />;
   return found.value.deliveries.length ? <DeliveryTable name={name} deliveries={found.value.deliveries} /> : <Said>Nothing has come yet. The next push shows up here, with what became of it.</Said>;
 }
 
@@ -260,7 +268,7 @@ async function Access({ slug, name }: { slug: string; name: string }) {
           {open.length ? (github ? "Service accounts need access given one by one." : "Everybody else needs access given one by one.") : github ? "" : `Everybody in ${slug} is an administrator, so there is nobody to give access to.`}
         </Said>
       ) : (
-        <Problem fault={members.error} what={`the members of ${slug}`} />
+        <Broken fault={members.error} what={`the members of ${slug}`} />
       )}
     </Section>
   );

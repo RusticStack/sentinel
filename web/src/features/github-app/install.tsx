@@ -51,7 +51,7 @@ export function Install({ organizations }: { organizations: Connectable[] }) {
                   <p className="text-muted-foreground">{installations ? (kind === "personal" ? "Your own namespace, for your GitHub account" : "Not connected") : "Its connections could not be read"}</p>
                 )}
               </div>
-              <div className="flex gap-2 max-sm:flex-row-reverse">
+              <div className="flex gap-2">
               {connected ? (
                 <Link href={addRepositoriesHref(slug)} className={buttonVariants()}>
                   Add repositories<span className="sr-only"> to {slug}</span>

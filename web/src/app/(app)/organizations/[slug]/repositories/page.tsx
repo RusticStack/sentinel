@@ -88,7 +88,7 @@ async function RepositoryFacts({ slug, admin }: { slug: string; admin: boolean }
 
 async function RepositoryList({ slug, admin }: { slug: string; admin: boolean }) {
   const [{ repositories, fault }, summary, sync] = await Promise.all([repositoriesOf(slug), read<RepositoriesSummary>(`/api/v1/repositories/summary?limit=100&tenant=${encodeURIComponent(slug)}`), syncOf(slug)]);
-  const known = new Map(summary.ok ? summary.value.repositories.map((each) => [each.repository.name, each]) : []);
+  const known = new Map(summary.ok ? summary.value.repositories.filter(({ repository }) => repository.tenant === slug).map((each) => [each.repository.name, each]) : []);
   const rows = repositories.map(({ id, name }): RepositoryRow => {
     const of = known.get(name);
     const github = sync?.of.get(name);
