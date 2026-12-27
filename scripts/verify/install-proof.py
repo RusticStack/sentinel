@@ -708,8 +708,8 @@ class Proof:
         return self.server.ok("readlink /opt/sentinel/current").strip().rsplit("/", 1)[-1]
 
     def schema(self) -> str:
-        # Bytes 60 to 63 of a SQLite file are its user_version.
-        return self.server.ok("sudo od -An -tu1 -j63 -N1 /var/lib/sentinel/metadata.sqlite").strip()
+        text = self.server.run("sudo runuser -u sentinel -- /opt/sentinel/current/bin/sentinel admin upgrade check --data-dir /var/lib/sentinel")[1]
+        return re.search(r'"schema":(\{[^}]*\})', text)[1]
 
     def intact(self, run: str) -> bool:
         def look():
