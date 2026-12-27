@@ -1,0 +1,60 @@
+# Several organizations on one deployment
+
+For whoever runs Sentinel for organizations, or people, that must not know of each other, and has to decide what they may share.
+
+Nobody but a platform administrator is told that another organization exists. It is in no list, no count, no error and no event, and a name that belongs to it answers like one that belongs to nobody. A person who is a member of two organizations sees both; each of them sees only what that person does in it.
+
+What remains is what one can work out from a machine or a service that both use. This page names it, and says what ends it.
+
+## Choose what is shared
+
+| | What one organization can notice of another | What it costs |
+|---|---|---|
+| A [dedicated pool](accounts.md#which-workers-an-organization-uses) for each | Nothing on the workers | A machine for each |
+| A shared pool with a [share](#give-each-a-share) for each | How fast its jobs run on a machine others work on | What nobody uses of a share stays idle |
+| A shared pool | Also that a job waits although the machines look free | Nothing: every job gets whatever is free |
+
+A deployment for each organization is the only arrangement in which nothing at all is shared.
+
+## Give each a share
+
+A shared pool can be opened with a share: so many cores, so much memory and disk of **every** machine in it are this organization's alone.
+
+```sh
+curl -X PUT https://ci.example.com/api/v1/admin/pools/pol_.../grants/acme \
+  -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"cpu_millis": 8000, "memory_bytes": 17179869184, "disk_bytes": 107374182400}'
+```
+
+The organization then sees machines of exactly that size. Its jobs are placed within the share, a job that is larger is told that no worker is large enough, and "busy" can only mean its own jobs.
+
+- In one pool every organization has a share or none has. To change over, close the pool to all but one of them, give that one its share, and open it to the others again.
+- Together the shares may not be larger than the smallest machine of the pool. A machine that is added later and is smaller, or a limit lowered later, is not refused, but then the shares overlap there.
+- What one does not use stays idle; no other organization borrows it. Two that share a machine half and half and are never busy at the same time each have half the speed they could have.
+- A share limits what is reserved, not how fast the machine is.
+
+## What one organization can notice of another
+
+**On a shared pool without shares**
+
+- A job waits although the organization's own jobs leave room. The reason it is given is "waiting for a free worker", which is the same for everything others can cause.
+- Free disk moves without its doing, so a job that asks for much disk can be told that no worker has as much.
+
+**On any machine that others use, with shares too**
+
+- Jobs run slower or faster than usual: processor caches, the disk and the network are not divided.
+- An image it never used is there already, and its job starts sooner.
+
+**In what the controller does for all**
+
+- Names are used once in a deployment. Only platform administrators create organizations, pools and workers, so nobody else is told that one is taken. The organization reads the names of its own pools and machines: do not call them after a customer, nor "shared".
+- When the controller's disk is short, placement stops and uploads are refused for everybody.
+- When too many requests, streams or messages wait at once, the controller answers "busy" or offers a link instead of a mail.
+- Sign-ins and registrations are limited for each address on the network, so people behind the same one use up one allowance.
+- A mailbox gets a few messages an hour, whoever sends them. A message that is too many arrives later; the sender is not told.
+- A GitHub App installation belongs to one organization.
+
+**About a person who is in both**
+
+- The display name, whether the account is active, and whether it has a second factor belong to the account, not to the membership.
+- The account's identifier is the same in both. Somebody who knows it from one can use it to add the person to the other.

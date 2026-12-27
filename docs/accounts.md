@@ -49,14 +49,13 @@ sudo sentinel admin account promote --user bob     # signs bob out; demote withd
 | Registration | `invite-only` | An account needs an invitation, which is also the approval |
 | | `approval-required` | Anybody may apply. Without an invitation the account waits for a platform administrator |
 | | `closed` | No new accounts, not even with an invitation. Existing ones keep working |
-| Organizations | `super-admin-only`, `approved-users` | Who may create an organization or a personal namespace |
 | GitHub installations | `tenant-admins`, `super-admin-only` | Who may connect a GitHub App installation to an organization |
 
 Change them on the registration page or on the machine:
 
 ```sh
 sudo sentinel admin policy show
-sudo sentinel admin policy set --registration approval-required --tenant-creation approved-users
+sudo sentinel admin policy set --registration approval-required
 ```
 
 A waiting account can do nothing. Approving lets it sign in. Rejecting is final: the name and the identity stay taken, so the same person cannot apply again. To keep somebody out for a while, [suspend](#shut-somebody-out) them.
@@ -98,7 +97,7 @@ sudo sentinel admin account email-verify --user alice       # you vouch for the 
 
 ## Organizations
 
-A platform administrator creates organizations. Under `approved-users` everybody with an account can: 3 an hour, 10 in all, and the creator administers it. Names are 2 to 63 lower-case letters, digits and hyphens and cannot be changed. The name of a GitHub organization that has the App installed is kept for it; one that has not installed the App is unknown to Sentinel, so create the names that matter first.
+Only platform administrators create organizations, for others too. A name is used once in a deployment, so whoever could choose one would learn from "taken" [which others there are](tenancy.md). Names are 2 to 63 lower-case letters, digits and hyphens and cannot be changed.
 
 ```sh
 sudo sentinel admin tenant create --slug acme
@@ -136,7 +135,7 @@ sudo sentinel admin pool create --name shared-linux
 sudo sentinel admin pool create --name acme-builders --tenant acme
 ```
 
-Open a shared pool to an organization on the pools page.
+Open a shared pool to an organization on the pools page. What organizations that share machines can notice of each other, and how to give each a fixed share, is in [several organizations](tenancy.md).
 
 ## Sign in
 

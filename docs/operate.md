@@ -16,7 +16,7 @@ For whoever keeps Sentinel running: is it healthy, what to watch, how much it st
   "degraded": ["no_workers_connected"] }
 ```
 
-`degraded` lists what works but needs attention:
+`degraded` lists what works but needs attention. It is there only for a platform administrator, with a session or a token, because it depends on every organization:
 
 | Code | Meaning | Do |
 |---|---|---|
