@@ -72,7 +72,7 @@ Only repeat a request by itself when `retryable` is true.
 - **Unchanged.** `GET /runs/{id}` has an `ETag`; with `If-None-Match` it answers `304`.
 - **Bodies.** At most 1 MiB, a pipeline 256 KiB. Upload chunks 8 MiB, webhooks 4 MiB, a secret 64 KiB, forms without a sign-in 2 to 16 KiB.
 - **Artifacts.** One holds at most 4 GiB in 4,096 files, all of a run together 16 GiB. A name has at most 64 bytes, a path in it 1,024.
-- **At once.** 16 connections from one address that is not a trusted proxy, 8 waiting polls and 32 event streams per user, 3 downloads in all. Past a limit the answer is `rate_limited`.
+- **At once.** 16 connections from one address that is not a trusted proxy, 8 waiting polls and 32 event streams per user, and 4 uploads and downloads in all, of which one organization gets 3. Past a limit the answer is `rate_limited`.
 - **Without a sign-in** there are limits per client address, for example 10 sign-ins and then one every 3 seconds. A reverse proxy has to pass that address on ([deployment](deployment.md)).
 
 ## Follow a run
