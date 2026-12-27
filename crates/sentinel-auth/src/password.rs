@@ -1,5 +1,7 @@
 //! Hashing costs ~19 MiB and tens of milliseconds: never run it inside a database write transaction.
 
+use std::sync::LazyLock;
+
 use argon2::{
     Algorithm, Argon2, Params, Version,
     password_hash::phc::{Output, ParamsString, PasswordHash, Salt},
@@ -139,13 +141,12 @@ pub fn spend_equal_work(password: &[u8]) {
 }
 
 fn placeholder() -> &'static str {
-    use std::sync::OnceLock;
-    static PLACEHOLDER: OnceLock<String> = OnceLock::new();
-    PLACEHOLDER.get_or_init(|| {
+    static PLACEHOLDER: LazyLock<String> = LazyLock::new(|| {
         let mut unknown = [0u8; 32];
         getrandom::fill(&mut unknown).expect("operating system entropy");
         hash(&unknown).expect("placeholder record")
-    })
+    });
+    &PLACEHOLDER
 }
 
 #[cfg(test)]

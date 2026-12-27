@@ -813,7 +813,7 @@ impl TestOutput {
         let first = self.ring_len.min(MAX_TEST_OUTPUT_BYTES - self.ring_start);
         bytes.extend_from_slice(&self.ring[self.ring_start..self.ring_start + first]);
         bytes.extend_from_slice(&self.ring[..self.ring_len - first]);
-        String::from_utf8_lossy(&bytes).into_owned()
+        String::from_utf8_lossy_owned(bytes)
     }
 }
 

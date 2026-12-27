@@ -257,10 +257,8 @@ impl Redactor {
 
     pub fn excerpt(&self, tail: &[u8], wrapped: bool) -> String {
         let tail = if wrapped {
-            match tail.iter().position(|b| *b == b'\n') {
-                Some(end) => &tail[end + 1..],
-                None => &[][..],
-            }
+            tail.split_once(|b| *b == b'\n')
+                .map_or(&[][..], |(_, rest)| rest)
         } else {
             tail
         };
