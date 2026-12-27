@@ -310,7 +310,42 @@ fn run(
                 continue;
             }
             // Without the reason the check still says that the job waits.
-            let _ = store.read(|c| checks::say_why(c, &mut publication));
+            let why = store.read(|c| checks::why(c, &publication)).unwrap_or(None);
+            if let (Some(said), Some(run)) = (&publication.waits, publication.check_run_id)
+                && why.as_ref() == Some(said)
+            {
+                // The workers changed and the words are still true: nothing is sent.
+                let now = UnixMillis::now();
+                let kept = store.writer().write(move |tx| {
+                    checks::published(tx, id, seq, run, None, now, created_status)
+                });
+                match kept {
+                    Ok(_) => {
+                        poison.strikes.remove(&id);
+                        continue;
+                    }
+                    Err(error) => match store_fault(store, &mut poison, id, seq, &error) {
+                        Fault::Moved => continue,
+                        Fault::Quarantined | Fault::Skipped => {
+                            batch.quarantined += 1;
+                            continue;
+                        }
+                        Fault::Down => {
+                            write_failed = true;
+                            break;
+                        }
+                    },
+                }
+            }
+            // Words that were sent are taken back once and not replaced, so a job costs one more request at most.
+            let waits = match (&publication.waits, why) {
+                (Some(_), _) => Some(String::new()),
+                (None, why) => why,
+            };
+            if let Some(words) = waits.as_ref().filter(|words| !words.is_empty()) {
+                publication.title = checks::NO_WORKER_FITS.into();
+                publication.summary.clone_from(words);
+            }
             let outcome: Result<String, StoreError> = match publisher.publish(&publication) {
                 Publish::Published {
                     check_run_id,
@@ -320,7 +355,7 @@ fn run(
                     store
                         .writer()
                         .write(move |tx| {
-                            checks::published(
+                            let current = checks::published(
                                 tx,
                                 id,
                                 seq,
@@ -328,7 +363,11 @@ fn run(
                                 check_suite_id,
                                 now,
                                 created_status,
-                            )
+                            )?;
+                            if let Some(waits) = &waits {
+                                checks::waits_said(tx, id, seq, waits, now)?;
+                            }
+                            Ok(current)
                         })
                         .map(|current| {
                             batch.delivered += 1;

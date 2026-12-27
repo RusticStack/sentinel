@@ -30,6 +30,7 @@ use crate::{
     },
     recent::Recent,
 };
+use crate::no_network;
 
 use super::{
     ApiError, Reply, Request, Route, State, auth, err, id, identify, query_param, store_error,
@@ -416,6 +417,7 @@ pub(super) fn attempt_failure(
                 _ => None,
             },
         })),
+        "no_network": no_network::of(&summary, &log_view.frames),
         "timings_ns": {
             "checkout": summary.checkout_ns,
             "image_pull": summary.image_pull_ns,

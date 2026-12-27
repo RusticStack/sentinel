@@ -140,7 +140,7 @@ REMOTE
 encoded=$(printf %s "$command" | base64 | tr -d '\n')
 script=$(printf %s "$remote" | base64 | tr -d '\n')
 "${ssh_command[@]}" "$dest" "if systemctl -q is-active $unit; then echo '$name is still running a command: use another name, or end it with -k $name' >&2; exit 75; fi; \
-  $as_root systemd-run -q --pipe --wait --collect --unit=$unit \
+  $as_root systemd-run -q --pipe --wait --collect --unit=$unit --description=$unit \
   -p User=$user -p Delegate=yes -p DelegateSubgroup=command -p TemporaryFileSystem=/dev/shm:mode=1777 -p WorkingDirectory=/var/tmp \
   -p Nice=19 -p CPUWeight=10 -p IOSchedulingClass=idle -p MemoryMax=40% -p TasksMax=16384 -p LimitNOFILE=65536 -p IgnoreSIGPIPE=no -p RuntimeMaxSec=12h -p TimeoutStopSec=5 \
   /bin/bash -c 'eval \"\$(printf %s $script | base64 -d)\"' on-host $name $lock $force ${SENTINEL_VERIFY_MAX:-5400} $encoded" <"$work/bundle"

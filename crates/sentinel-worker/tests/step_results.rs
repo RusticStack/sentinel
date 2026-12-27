@@ -505,3 +505,111 @@ fn a_step_that_hangs_after_a_kill_for_memory_says_so_when_it_times_out() {
     assert_eq!(class, FailureClass::ExecutionTimeout, "{why}");
     assert!(why.contains("for memory"), "{why}");
 }
+
+/// Whether anything that was sent, also in a publication that failed later, came from the file of the host.
+fn sent_host_bytes(sink: &Published) -> bool {
+    let secret = |bytes: &[u8]| bytes.starts_with(b"host-only");
+    sink.open.lock().unwrap().iter().any(|(_, b)| secret(b))
+        || sink
+            .stored
+            .lock()
+            .unwrap()
+            .values()
+            .flatten()
+            .any(|(_, b)| secret(b))
+}
+
+/// Whatever stands where the artifact should be: links to a file and to a directory of the host, a FIFO nobody writes.
+#[test]
+#[ignore = "needs rootless Podman (SENTINEL_PODMAN_TESTS=1) or a KVM host (SENTINEL_MICROVM_TESTS=1)"]
+fn an_artifact_that_is_a_link_or_a_fifo_is_not_published_and_holds_nothing_up() {
+    isolation::require();
+    let host = tempfile::tempdir().unwrap();
+    fs::write(host.path().join("secret.txt"), "host-only").unwrap();
+    let at = host.path().display();
+    for (plant, path) in [
+        (format!("ln -s {at}/secret.txt out/secret.txt"), "out/*"),
+        (format!("rmdir out; ln -s {at} out"), "out/*"),
+        (format!("rmdir out; ln -s {at} out"), "out/secret.txt"),
+        ("mkfifo out/pipe".to_owned(), "out/*"),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let ran = run_steps(
+            temp.path(),
+            &format!(
+                r#"    artifacts:
+      - {{name: report, paths: ['{path}'], when: always, required: true}}
+    steps:
+      - {{id: plant, run: 'mkdir out; {plant}'}}
+"#
+            ),
+        );
+        assert!(!sent_host_bytes(&ran.sink), "{plant}");
+        assert!(ran.sink.stored.lock().unwrap().is_empty(), "{plant}");
+        assert_eq!(ran.failure().0, FailureClass::Publication, "{plant}");
+    }
+}
+
+/// A process of the job goes on after its step and changes the directory under the worker while artifacts are read
+/// from it.
+#[test]
+#[ignore = "needs rootless Podman (SENTINEL_PODMAN_TESTS=1) or a KVM host (SENTINEL_MICROVM_TESTS=1)"]
+fn a_directory_that_becomes_a_link_while_it_is_read_leads_nowhere() {
+    isolation::require();
+    let host = tempfile::tempdir().unwrap();
+    for i in 0..3 {
+        fs::write(host.path().join(format!("f{i}")), "host-only").unwrap();
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let artifacts: String = (0..8)
+        .map(|i| format!("      - {{name: a{i}, paths: ['out/*'], when: 'step:s{i}'}}\n"))
+        .collect();
+    let steps: String = (1..8)
+        .map(|i| format!("      - {{id: s{i}, run: 'sleep 0.2'}}\n"))
+        .collect();
+    let at = host.path().display();
+    let ran = run_steps(
+        temp.path(),
+        &format!(
+            r#"    artifacts:
+{artifacts}    steps:
+      - id: s0
+        run: |
+          mkdir out
+          for i in 0 1 2; do echo mine > out/f$i; done
+          (while :; do mv out real; ln -s {at} out; rm out; mv real out; done) > /dev/null 2>&1 &
+{steps}"#
+        ),
+    );
+    assert_eq!(ran.verdict, Verdict::Passed, "{:?}", ran.summary);
+    assert!(!sent_host_bytes(&ran.sink));
+}
+
+fn peak_memory() -> u64 {
+    let status = fs::read_to_string("/proc/self/status").unwrap();
+    let peak = status.lines().find_map(|l| l.strip_prefix("VmHWM:"));
+    let kib = peak.unwrap().trim().trim_end_matches(" kB");
+    kib.parse::<u64>().unwrap() << 10
+}
+
+#[test]
+#[ignore = "needs rootless Podman (SENTINEL_PODMAN_TESTS=1) or a KVM host (SENTINEL_MICROVM_TESTS=1)"]
+fn a_flood_of_output_and_of_files_costs_the_worker_little_memory() {
+    isolation::require();
+    let temp = tempfile::tempdir().unwrap();
+    let before = peak_memory();
+    let ran = run_steps(
+        temp.path(),
+        r#"    artifacts:
+      - {name: many, paths: ['out/*'], when: always}
+    steps:
+      - {id: lines, run: 'yes | head -c 400000000'}
+      - {id: one-line, run: 'head -c 400000000 /dev/zero >&2'}
+      - {id: files, run: 'mkdir out; cd out; seq 1 20000 | xargs touch'}
+"#,
+    );
+    let grown = peak_memory() - before;
+    assert_eq!(ran.verdict, Verdict::Passed, "{:?}", ran.summary);
+    assert_eq!(*ran.sink.absent.lock().unwrap(), [("many".to_owned(), 1)]);
+    assert!(grown < 64 << 20, "{} MiB", grown >> 20);
+}

@@ -2599,12 +2599,15 @@ pub(crate) fn sync_dir(_dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// A job chooses these names. They become paths on whatever system downloads the artifact, Windows included, and lines on
+/// the terminal of whoever lists it.
 pub fn valid_entry_path(path: &str) -> bool {
     if path.is_empty() || path.len() > MAX_ENTRY_PATH || path.starts_with('/') {
         return false;
     }
     path.split('/').all(|part| {
-        !part.is_empty() && part != "." && part != ".." && !part.contains(['\\', ':', '\0'])
+        let unsafe_char = |c: char| c.is_control() || matches!(c, '\\' | ':');
+        !part.is_empty() && part != "." && part != ".." && !part.contains(unsafe_char)
     })
 }
 

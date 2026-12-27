@@ -1595,6 +1595,8 @@ CREATE TABLE check_publications(
     -- The generation whose create, or completion, was last sent. It is written first, so a run whose answer was lost is
     -- looked up instead of created twice.
     create_seq INTEGER,
+    -- What the check says on GitHub of why no worker can run its waiting job. NULL: nothing yet, empty: taken back.
+    waits TEXT CHECK(waits IS NULL OR length(waits) <= 1024),
     CHECK((conclusion IS NULL) = (status != 'completed')),
     CHECK((state = 0) = (settled_ms IS NULL)),
     CHECK((run_id IS NULL) != (delivery_id IS NULL)),
@@ -1607,6 +1609,8 @@ CREATE INDEX check_publications_due ON check_publications(next_attempt_ms) WHERE
 CREATE INDEX check_publications_pending ON check_publications(tenant_id, repo_id, updated_ms) WHERE state = 0;
 CREATE INDEX check_publications_refused ON check_publications(tenant_id, repo_id, settled_ms) WHERE state = 2;
 CREATE INDEX check_publications_settled ON check_publications(tenant_id, repo_id, settled_ms) WHERE state = 1;
+CREATE INDEX check_publications_waits ON check_publications(tenant_id)
+    WHERE state = 1 AND status = 'queued' AND waits != '';
 CREATE INDEX check_publications_head ON check_publications(repo_id, head_sha) WHERE run_id IS NOT NULL;
 CREATE TRIGGER check_identity_immutable BEFORE UPDATE ON check_publications
 WHEN NEW.id != OLD.id OR NEW.tenant_id != OLD.tenant_id OR NEW.repo_id != OLD.repo_id
@@ -1754,6 +1758,40 @@ CREATE TRIGGER class_usage_worker_cache AFTER UPDATE OF cache_bytes, revoked_ms 
         + (CASE WHEN NEW.revoked_ms IS NULL THEN MAX(NEW.cache_bytes, 0) ELSE 0 END)
         - (CASE WHEN OLD.revoked_ms IS NULL THEN MAX(OLD.cache_bytes, 0) ELSE 0 END)
     WHERE tenant_id = (SELECT owner_tenant_id FROM pools WHERE id = NEW.pool_id);
+END;
+
+-- A check that says what no worker has is looked at again when the workers its job could run on change, and is sent
+-- again only when the words are no longer true. Disk counts from the first report only: it is measured with every
+-- heartbeat. The limit bounds one write; the next change of a worker reaches the rest.
+CREATE TRIGGER check_waits_worker_added AFTER INSERT ON workers BEGIN
+    UPDATE check_publications SET seq = seq + 1, state = 0, attempts = 0, next_attempt_ms = NULL, settled_ms = NULL,
+        updated_ms = CAST(unixepoch('subsec') * 1000 AS INTEGER)
+    WHERE id IN (SELECT id FROM check_publications
+        WHERE tenant_id IN (SELECT owner_tenant_id FROM pools WHERE id = NEW.pool_id AND kind = 0
+            UNION ALL SELECT tenant_id FROM pool_grants WHERE pool_id = NEW.pool_id)
+          AND state = 1 AND status = 'queued' AND waits != ''
+        LIMIT 500);
+END;
+CREATE TRIGGER check_waits_worker_changed
+AFTER UPDATE OF labels, capabilities, cpu_millis, memory_bytes, disk_bytes ON workers
+WHEN NEW.revoked_ms IS NULL AND (NEW.labels != OLD.labels OR NEW.capabilities != OLD.capabilities
+    OR NEW.cpu_millis > OLD.cpu_millis OR NEW.memory_bytes > OLD.memory_bytes
+    OR (OLD.disk_bytes = 0 AND NEW.disk_bytes > 0)) BEGIN
+    UPDATE check_publications SET seq = seq + 1, state = 0, attempts = 0, next_attempt_ms = NULL, settled_ms = NULL,
+        updated_ms = CAST(unixepoch('subsec') * 1000 AS INTEGER)
+    WHERE id IN (SELECT id FROM check_publications
+        WHERE tenant_id IN (SELECT owner_tenant_id FROM pools WHERE id = NEW.pool_id AND kind = 0
+            UNION ALL SELECT tenant_id FROM pool_grants WHERE pool_id = NEW.pool_id)
+          AND state = 1 AND status = 'queued' AND waits != ''
+        LIMIT 500);
+END;
+CREATE TRIGGER check_waits_pool_granted AFTER INSERT ON pool_grants BEGIN
+    UPDATE check_publications SET seq = seq + 1, state = 0, attempts = 0, next_attempt_ms = NULL, settled_ms = NULL,
+        updated_ms = CAST(unixepoch('subsec') * 1000 AS INTEGER)
+    WHERE id IN (SELECT id FROM check_publications
+        WHERE tenant_id IN (NEW.tenant_id)
+          AND state = 1 AND status = 'queued' AND waits != ''
+        LIMIT 500);
 END;
 
 -- Addresses workers connected from before, which keep a place when the listener is flooded.
@@ -1999,6 +2037,8 @@ CREATE TABLE secret_audit(
     CHECK(secret_id IS NOT NULL OR (action='use' AND result!='ok' AND name IS NOT NULL))
 );
 CREATE INDEX secret_audit_by_secret ON secret_audit(secret_id,seq);
+CREATE INDEX secret_audit_set ON secret_audit(secret_id,version) WHERE action IN ('create','rotate');
+CREATE INDEX secret_audit_used ON secret_audit(secret_id,at_ms) WHERE action='use' AND result='ok';
 CREATE TRIGGER secret_audit_immutable BEFORE UPDATE ON secret_audit BEGIN
     SELECT RAISE(ABORT,'secret audit is append-only');
 END;

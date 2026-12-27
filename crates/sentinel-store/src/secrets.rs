@@ -478,6 +478,35 @@ pub fn describe(
     lookup(conn, tenant, repo, name)
 }
 
+/// What the audit says of a secret, for a list of them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Recorded {
+    /// The display name of who set the current version.
+    pub updated_by: Option<String>,
+    /// When a job was last given any version of it.
+    pub last_used_ms: Option<i64>,
+}
+
+const SET_BY_SQL: &str = "SELECT u.display_name FROM secret_audit a JOIN users u ON u.id = a.actor
+     WHERE a.secret_id = ?1 AND a.version = ?2 AND a.action IN ('create', 'rotate')";
+const LAST_USED_SQL: &str = "SELECT MAX(at_ms) FROM secret_audit
+     WHERE secret_id = ?1 AND action = 'use' AND result = 'ok'";
+
+/// Whoever holds the metadata was allowed to read it, and learns only a time about jobs of other repositories.
+pub fn recorded(conn: &Connection, meta: &Metadata) -> Result<Recorded> {
+    Ok(Recorded {
+        updated_by: conn
+            .prepare_cached(SET_BY_SQL)?
+            .query_row(params![meta.id.as_bytes(), meta.version as i64], |r| {
+                r.get(0)
+            })
+            .optional()?,
+        last_used_ms: conn
+            .prepare_cached(LAST_USED_SQL)?
+            .query_row([meta.id.as_bytes()], |r| r.get(0))?,
+    })
+}
+
 fn lookup(
     conn: &Connection,
     tenant: TenantId,
@@ -1642,4 +1671,33 @@ fn open_value(conn: &Connection, key: &Key, resolved: &Resolved) -> Result<Vec<u
         return Err(Error::Corrupt("secret value length"));
     }
     Ok(plaintext)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_of_growing_tables_use_their_index() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        crate::migrate(&mut conn).unwrap();
+        for (sql, index) in [
+            (SET_BY_SQL, "secret_audit_set"),
+            (LAST_USED_SQL, "secret_audit_used"),
+        ] {
+            let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            let values = vec![rusqlite::types::Value::Null; stmt.parameter_count()];
+            let plan: Vec<String> = stmt
+                .query_map(rusqlite::params_from_iter(values), |r| r.get(3))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect();
+            assert!(plan.iter().any(|p| p.contains(index)), "{plan:?}");
+            assert!(
+                plan.iter()
+                    .all(|p| !p.starts_with("SCAN ") && !p.contains("TEMP B-TREE")),
+                "{plan:?}"
+            );
+        }
+    }
 }
