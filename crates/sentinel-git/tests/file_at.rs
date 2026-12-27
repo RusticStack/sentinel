@@ -416,6 +416,35 @@ fn a_filtering_server_sends_only_the_pipeline_blob_of_a_merge_ref() {
 }
 
 #[test]
+fn a_repository_whose_path_git_would_quote_is_read() {
+    let repo = repository();
+    let odd = repo.dir.path().join("a \"b\" \\ #c;d");
+    fs::rename(&repo.path, &odd).unwrap();
+    let fetched = file_at(
+        &work(&repo, "odd"),
+        odd.to_str().unwrap(),
+        None,
+        &repo.second,
+        ".sentinel.yml",
+        64 * 1024,
+        Duration::from_secs(30),
+    )
+    .unwrap();
+    assert_eq!(fetched.bytes, b"schema: 1 # second\n");
+    let planted = format!("{}\n[core]\n\tsshCommand = true", odd.display());
+    let refused = file_at(
+        &work(&repo, "planted"),
+        &planted,
+        None,
+        &repo.second,
+        ".sentinel.yml",
+        64 * 1024,
+        Duration::from_secs(30),
+    );
+    assert!(matches!(refused, Err(Error::Preparation(_))), "{refused:?}");
+}
+
+#[test]
 fn a_link_is_never_followed_inside_the_repository_or_out_of_it() {
     use std::os::unix::fs::symlink;
     let repo = repository();
