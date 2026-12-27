@@ -3260,10 +3260,10 @@ mod bookkeeping_tests {
         ] {
             let dir = tempfile::tempdir().unwrap();
             let (executor, _) = executor(dir.path());
-            let attempt = AttemptId::new();
+            let (attempt, tenant) = (AttemptId::new(), TenantId::new());
             let offer = Offer {
                 attempt,
-                tenant: TenantId::new(),
+                tenant,
                 run: RunId::new(),
                 job: JobId::new(),
                 fence: Fence(1),
@@ -3287,7 +3287,7 @@ mod bookkeeping_tests {
             );
             executor.accept_spec(
                 attempt,
-                context(None),
+                context(tenant),
                 spec.clone(),
                 DeliveryBundle {
                     values: vec![DeliveryValue::new(value.to_vec())],

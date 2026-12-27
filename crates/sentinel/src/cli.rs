@@ -31,7 +31,7 @@ pub enum Command {
     Context(sentinel::auth_cmd::ContextArgs),
     /// Check configuration, credentials and connectivity, with a fix for each failure
     Doctor(sentinel::doctor::DoctorArgs),
-    /// Create service accounts, allow them repositories, and issue or revoke their grants
+    /// List and revoke the grants of a service account
     ServiceAccount(sentinel::service_accounts::ServiceAccountArgs),
     /// Dispatch, list, inspect, cancel and wait for runs
     Run(sentinel::commands::RunArgs),

@@ -296,6 +296,7 @@ fn secret_delivery_holds_its_boundaries_in_rootless_podman() {
         format!("FROM {IMAGE}@{DIGEST}\nRUN echo {marker} > /private.txt\nUSER 65534:65534\n"),
     )
     .unwrap();
+    podman_ok(&["pull", "-q", &format!("{IMAGE}@{DIGEST}")]);
     let tag = format!("127.0.0.1:{port}/acme/private:1");
     podman_ok(&[
         "build",
