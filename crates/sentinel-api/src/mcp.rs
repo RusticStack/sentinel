@@ -525,6 +525,10 @@ impl Backend for ApiBackend<'_, '_> {
         );
         match routes::route(self.state, &mut child, call.method, path, query) {
             Ok(Reply::Json(status, value, _)) if (200..300).contains(&status) => Ok(value),
+            Ok(Reply::JsonText(status, text, _)) if (200..300).contains(&status) => {
+                serde_json::from_str(&text)
+                    .map_err(|_| api_error_value(ErrorCode::Internal, "controller fault"))
+            }
             Ok(Reply::Empty(status, _)) if (200..300).contains(&status) => Ok(json!({})),
             Ok(_) => Err(api_error_value(
                 ErrorCode::Internal,

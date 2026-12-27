@@ -712,7 +712,8 @@ impl List {
     }
 }
 
-fn jobs_text(run: &Value) -> String {
+/// The jobs of a run, one a line, and below a job what would have kept it from failing.
+pub fn jobs_text(run: &Value) -> String {
     let mut out = String::new();
     for job in run["jobs"].as_array().into_iter().flatten() {
         out.push_str(&format!(
@@ -725,6 +726,9 @@ fn jobs_text(run: &Value) -> String {
                 .map(|a| format!(" {a}"))
                 .unwrap_or_default()
         ));
+        if let Some(hint) = job["failure"]["no_network"].as_str() {
+            out.push_str(&format!("    {hint}\n"));
+        }
     }
     out
 }
@@ -737,6 +741,20 @@ fn passed(run: &Value) -> bool {
 mod tests {
     use super::*;
     use crate::client::Exit;
+
+    #[test]
+    fn a_job_that_lacked_the_network_is_followed_by_the_server_s_words() {
+        let run = serde_json::json!({ "jobs": [
+            { "name": "deps", "state": "failed", "failure_class": "command_failed",
+              "failure": { "no_network": "This job had no network." } },
+            { "name": "lint", "state": "failed", "failure_class": "command_failed",
+              "failure": { "no_network": null } },
+        ] });
+        let text = jobs_text(&run);
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 3, "{text}");
+        assert_eq!(lines[1], "    This job had no network.");
+    }
 
     #[test]
     fn durations_parse_with_units_and_refuse_nonsense() {

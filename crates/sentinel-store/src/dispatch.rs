@@ -277,14 +277,8 @@ pub fn labels_subset(job: &[u8], worker: &[u8]) -> bool {
 
 fn image_key(digest: &str) -> Option<[u8; IMAGE_KEY_BYTES]> {
     let hex = digest.strip_prefix("sha256:")?.as_bytes();
-    if hex.len() < IMAGE_KEY_BYTES * 2 {
-        return None;
-    }
     let mut key = [0u8; IMAGE_KEY_BYTES];
-    for (i, slot) in key.iter_mut().enumerate() {
-        let pair = std::str::from_utf8(&hex[i * 2..i * 2 + 2]).ok()?;
-        *slot = u8::from_str_radix(pair, 16).ok()?;
-    }
+    sentinel_core::hex::decode(hex.get(..IMAGE_KEY_BYTES * 2)?, &mut key)?;
     Some(key)
 }
 
@@ -740,6 +734,9 @@ const LARGE_WAITING_SQL: &str = concat!(
        AND ",
     group_free_sql!(),
     "
+       AND ",
+    locks_free_sql!(),
+    "
      ORDER BY j.cpu_millis DESC LIMIT 1"
 );
 
@@ -759,10 +756,14 @@ const PR_WAITING_SQL: &str = concat!(
        AND (:own IS NULL OR j.tenant_id = :own)
        AND ",
     group_free_sql!(),
+    "
+       AND ",
+    locks_free_sql!(),
     ")"
 );
 
-/// Judged against the worker's size, not its free room: a path is reserved for a job that does not fit yet. Within a
+/// Judged against the worker's size, not its free room: a path is reserved for a job that does not fit yet. One that
+/// could not start in that room either, because its group or a resource it needs is taken, reserves nothing. Within a
 /// share, which is `own` and its size, only the organization's own jobs make room for each other.
 fn waiting_fairness(
     conn: &Connection,
@@ -770,6 +771,7 @@ fn waiting_fairness(
     facts: &WorkerFacts,
     size: Capacity,
     own: Option<TenantId>,
+    now: UnixMillis,
 ) -> Result<Fairness> {
     let bounds = named_params! {
         ":pool": pool.as_bytes(),
@@ -780,6 +782,7 @@ fn waiting_fairness(
         ":labels": facts.labels,
         ":worker_runtime": facts.runtime,
         ":own": own.as_ref().map(TenantId::as_bytes),
+        ":now": now.0,
     };
     let large: Option<(i64, i64)> = conn
         .prepare_cached(LARGE_WAITING_SQL)?
@@ -1146,7 +1149,7 @@ pub fn place_in_fleet(
                 worker,
                 facts: &facts,
                 free: room,
-                fairness: waiting_fairness(tx, pool, &facts, own, Some(tenant.id))?,
+                fairness: waiting_fairness(tx, pool, &facts, own, Some(tenant.id), now)?,
                 locality: None,
                 now,
             };
@@ -1157,7 +1160,7 @@ pub fn place_in_fleet(
         }
         return Ok(None);
     }
-    let fairness = waiting_fairness(tx, pool, &facts, size, None)?;
+    let fairness = waiting_fairness(tx, pool, &facts, size, None, now)?;
     let streams = streams(tx, &tenants)?;
     let exclusive = elsewhere.filter(|far| {
         free.cpu_millis > far.cpu_millis
@@ -3165,8 +3168,14 @@ impl<'c> Explainer<'c> {
             let fairness = match self.fairness.get(id) {
                 Some(fairness) => *fairness,
                 None => {
-                    let fairness =
-                        waiting_fairness(self.conn, facts.pool, facts, facts.size(), own)?;
+                    let fairness = waiting_fairness(
+                        self.conn,
+                        facts.pool,
+                        facts,
+                        facts.size(),
+                        own,
+                        self.now,
+                    )?;
                     self.fairness.insert(*id, fairness);
                     fairness
                 }
@@ -3345,6 +3354,11 @@ mod tests {
         (
             "free capacity",
             FREE_CAPACITY_SQL,
+            "attempts_held_by_worker",
+        ),
+        (
+            "held within a share",
+            HELD_BY_TENANT_SQL,
             "attempts_held_by_worker",
         ),
         ("queued page", QUEUED_PAGE_SQL, "jobs_waiting"),

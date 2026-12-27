@@ -388,7 +388,8 @@ fn worker_listings_show_each_workers_transport_and_json_stays_the_server_documen
          "transport":{"rtt_ns":1234567,"reconnects":0,"bytes_in":1,"bytes_out":2}},
         {"id":"wrk_b","name":"beta","arch":"aarch64","connected":true,
          "transport":{"reconnects":3,"bytes_in":0,"bytes_out":0}},
-        {"id":"wrk_c","name":"gamma","arch":"x86_64","connected":false,"transport":null}]}]}"#;
+        {"id":"wrk_c","name":"gamma","arch":"x86_64","connected":false,"transport":null}]},
+        {"name":"small","workers":[{"id":"wrk_d","name":"delta","arch":"x86_64","connected":true}]}]}"#;
     let fake = Fake::start(200, body);
     let dir = tempfile::tempdir().unwrap();
     let token = token_file(&dir);
@@ -429,7 +430,9 @@ fn worker_listings_show_each_workers_transport_and_json_stays_the_server_documen
     let expected = "pool linux (shared)\n\
                     \x20 wrk_a alpha x86_64 connected rtt=1.2ms\n\
                     \x20 wrk_b beta aarch64 connected rtt=-\n\
-                    \x20 wrk_c gamma x86_64 offline\n";
+                    \x20 wrk_c gamma x86_64 offline\n\
+                    pool small\n\
+                    \x20 wrk_d delta x86_64 connected\n";
     assert_eq!(list(&[]), expected);
     assert_eq!(legacy(&[]), expected);
 

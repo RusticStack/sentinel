@@ -81,12 +81,11 @@ pub fn insert_with_actor(
     actor: Option<UserId>,
 ) -> Result<()> {
     provenance.check()?;
-    tx.execute(
-        "INSERT INTO run_provenance(run_id, tenant_id, repo_id, trigger, delivery_id, provider,
+    tx.prepare_cached("INSERT INTO run_provenance(run_id, tenant_id, repo_id, trigger, delivery_id, provider,
             ref_name, old_sha, new_sha, head_sha, base_sha, merge_sha, pipeline_sha,
             pipeline_path, pipeline_digest, pr_number, created_ms, actor_user_id, group_ref, sender_id)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19,
-            (SELECT sender_id FROM webhook_deliveries WHERE id = ?5))",
+            (SELECT sender_id FROM webhook_deliveries WHERE id = ?5))")?.execute(
         params![
             run.as_bytes(),
             provenance.tenant.as_bytes(),

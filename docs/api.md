@@ -156,14 +156,14 @@ Connect again with the last `id` in `Last-Event-ID` and you miss nothing; a brow
     "outputs": {}, "lock_wait": null, "failure_pending": false,
     "failure": { "kind": "values", "message": "assertion failed", "test": "parser::empty", "path": "src/parser.rs",
                  "line": 41, "values": [{ "label": "left", "value": "1" }, { "label": "right", "value": "2" }],
-                 "log_line": 212, "end_line": 230 }
+                 "log_line": 212, "end_line": 230, "no_network": null }
   }]
 }
 ```
 
 A job goes from `blocked` (waits for others) or `queued` through `offered`, `leased`, `preparing`, `running` and `finalizing` to its end. A rerun gives it a new `attempt` and raises `fence`. `usual_ms` is the median of the last passed runs of the kind. `subject`, `author` and the failure are text from outside. `actor` is there on runs a Sentinel account started.
 
-`failure` is a short account of why the job failed; `failure_pending` is true for the moment until the log was read. `kind` is `values` (compared values are known), `message` (an error was recognized) or `output` (only the log is there). `log_line` is the line that states the error, counted from 1, and null when no line does; `end_line` is where the step's output stopped. A line counts as the error only when it has a form that shells, compilers and build tools use for one, among the last 20 lines of a step that failed by its exit code. `group` is equal for failures that look the same.
+`failure` is a short account of why the job failed; `failure_pending` is true for the moment until the log was read. `kind` is `values` (compared values are known), `message` (an error was recognized) or `output` (only the log is there). `log_line` is the line that states the error, counted from 1, and null when no line does; `end_line` is where the step's output stopped. A line counts as the error only when it has a form that shells, compilers and build tools use for one, among the last 20 lines of a step that failed by its exit code. `group` is equal for failures that look the same. `no_network` is null, or a sentence that says the job had no network and what to write to give it one: when a step failed by its exit code on a worker without network for jobs, and one of its last 20 lines says that a name or a network could not be reached. It is a hint beside the failure and changes nothing else. `GET /attempts/{id}/failure` and `…/evidence` have it at the top level, and the command line prints it.
 
 ### Logs and failures
 
@@ -246,7 +246,7 @@ To add files to a run, upload each one, then name them. Needs run access, `runs:
 | `GET /tenants/{slug}/repos/{name}/grants?after&limit` | org admin | Who may use the repository → `{grants, next}`, administrators included. `access` is what a member was given, `may` what that comes to with the role: an administrator may do everything, a reader starts no runs. `source` says whether the grant follows `github` |
 | `PUT /tenants/{slug}/repos/{name}/grants/{user}` | org admin | `{access: ["read", "run", "secrets"]}` replaces a member's access; `[]` withdraws it |
 | `PUT /tenants/{slug}/repos/{name}/storage` | org admin | `{quota_bytes?, log_retention_secs?, artifact_retention_secs?}`, never above the organization's |
-| `GET /tenants/{slug}/sync?since_ms&after&limit` | member | Per repository: results that wait to reach GitHub, and webhooks that wait to be handled |
+| `GET /tenants/{slug}/sync?since_ms&after&limit` | member | Per repository: results that wait to reach GitHub, and webhooks that wait to be handled. `refusals` has the newest 10 results of these repositories that GitHub refused since `since_ms`, by default 24 hours: `{repository: {id, name}, run, job, check, reason, at_ms}`. `run` is null for a push that never became a run, `job` for the check of a whole run; `reason` has at most 120 characters and is partly GitHub's text |
 | `GET /tenants/{slug}/repos/{name}/workflows?commit` | org admin | Its GitHub Actions workflows, and which jobs could [run here](runner-mode.md#move-the-jobs) (`sentinel.workflow-inventory/1`) |
 | `POST /tenants/{slug}/repos/{name}/workflows/preview` | org admin | `{commit?, jobs?: [{workflow, job}]}` → the change as diffs, and the jobs `held` back. Writes nothing |
 | `POST /tenants/{slug}/repos/{name}/workflows/pull-request` | org admin, step-up | `{commit, jobs}` → the pull request. `409` reasons: `runner_mode_off`, `permissions`, `public`, `stale`, `no_change`, `branch_changed`, `refused` |
@@ -257,7 +257,7 @@ Needs `secrets:metadata` to read and `secrets:write` to change. A value is never
 
 | Route | |
 |---|---|
-| `GET /tenants/{slug}/secrets?repo&after&limit` | Names, versions and dates |
+| `GET /tenants/{slug}/secrets?repo&after&limit` | Names, versions and dates; `updated_by`, the display name of who set the current version; `last_used_ms`, when a job was last given the secret, or null for never |
 | `GET /tenants/{slug}/secrets/{name}?repo` | One of them |
 | `PUT /tenants/{slug}/secrets/{name}?repo` | The value as the raw body. `If-Match` has the current version, `0` to create |
 | `DELETE /tenants/{slug}/secrets/{name}?repo` | Also with `If-Match`; destroys every version |
@@ -319,7 +319,7 @@ Org admin, unless marked.
 | `POST /tenants/{slug}/invitations` | `{email, role?, expires_in_secs?}`; the answer has a `token` to pass on when no mail is sent. Step-up for `admin` |
 | `DELETE /tenants/{slug}/invitations/{inv}` | |
 | `POST /tenants/{slug}/service-accounts` | `{name, role?}` → `{user, name, role}`. Step-up |
-| `PUT /tenants/{slug}/service-accounts/{usr}/repos/{name}` | `{access: ["read", "run"]}`. Step-up |
+| `PUT /tenants/{slug}/service-accounts/{usr}/repos/{name}` | `{access}`, any of `read`, `run` and `secrets` → `{user, repo, access}`. Step-up |
 | `POST /tenants/{slug}/service-accounts/{usr}/grants` | `{name, scope, repo?, expires_in_ms?}` → `{grant, refresh_token, expires_ms, scope}`, the token once. Step-up |
 | `GET /tenants/{slug}/service-accounts/{usr}/grants` | |
 | `GET /tenants/{slug}/storage?days` | Use against the quota, by kind and repository, over time, what is largest and what expires soon |

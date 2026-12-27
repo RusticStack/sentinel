@@ -1,4 +1,5 @@
 pub mod auth;
+pub mod hex;
 pub mod id;
 pub mod process;
 pub mod runner;

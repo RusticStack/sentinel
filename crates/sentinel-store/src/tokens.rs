@@ -85,22 +85,22 @@ pub(crate) fn insert(tx: &Transaction<'_>, grant: &Grant<'_>, now: UnixMillis) -
     let id = TokenId::new();
     let secret = Secret::generate();
     let expires = UnixMillis(now.0.saturating_add(grant.lifetime_ms));
-    tx.execute(
+    tx.prepare_cached(
         "INSERT INTO api_tokens(token_digest, id, user_id, name, permissions,
             tenant_id, repo_id, created_ms, expires_ms)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-        params![
-            secret.digest().0,
-            id.as_bytes(),
-            grant.user.as_bytes(),
-            grant.name,
-            grant.permissions.bits(),
-            grant.tenant.as_ref().map(TenantId::as_bytes),
-            grant.repo.as_ref().map(RepoId::as_bytes),
-            now.0,
-            expires.0
-        ],
-    )?;
+    )?
+    .execute(params![
+        secret.digest().0,
+        id.as_bytes(),
+        grant.user.as_bytes(),
+        grant.name,
+        grant.permissions.bits(),
+        grant.tenant.as_ref().map(TenantId::as_bytes),
+        grant.repo.as_ref().map(RepoId::as_bytes),
+        now.0,
+        expires.0
+    ])?;
     Ok(Granted {
         id,
         secret,
@@ -243,10 +243,10 @@ pub fn authenticate(
 
 pub fn record_use(store: &Store, token: TokenId, now: UnixMillis) -> Result<()> {
     store.writer().write(move |tx| {
-        tx.execute(
+        tx.prepare_cached(
             "UPDATE api_tokens SET last_used_ms = ?2 WHERE id = ?1 AND revoked_ms IS NULL",
-            params![token.as_bytes(), now.0],
-        )?;
+        )?
+        .execute(params![token.as_bytes(), now.0])?;
         Ok(())
     })
 }
@@ -293,18 +293,19 @@ pub fn revoke_host_local(store: &Store, token: TokenId, now: UnixMillis) -> Resu
 }
 
 fn revoke_row(tx: &Transaction<'_>, token: TokenId, now: UnixMillis) -> Result<()> {
-    tx.execute(
+    tx.prepare_cached(
         "UPDATE api_tokens SET revoked_ms = ?2 WHERE id = ?1 AND revoked_ms IS NULL",
-        params![token.as_bytes(), now.0],
-    )?;
+    )?
+    .execute(params![token.as_bytes(), now.0])?;
     Ok(())
 }
 
 pub fn revoke_all_for_user(tx: &Transaction<'_>, user: UserId, now: UnixMillis) -> Result<usize> {
-    let revoked = tx.execute(
-        "UPDATE api_tokens SET revoked_ms = ?2 WHERE user_id = ?1 AND revoked_ms IS NULL",
-        params![user.as_bytes(), now.0],
-    )?;
+    let revoked = tx
+        .prepare_cached(
+            "UPDATE api_tokens SET revoked_ms = ?2 WHERE user_id = ?1 AND revoked_ms IS NULL",
+        )?
+        .execute(params![user.as_bytes(), now.0])?;
     Ok(revoked)
 }
 
@@ -386,9 +387,11 @@ pub(crate) const PURGE_TOKENS: &str = "DELETE FROM api_tokens WHERE token_digest
       UNION ALL SELECT token_digest FROM api_tokens WHERE revoked_ms IS NOT NULL LIMIT ?2)";
 
 pub fn purge_expired(store: &Store, now: UnixMillis, limit: u32) -> Result<usize> {
-    store
-        .writer()
-        .write(move |tx| Ok(tx.execute(PURGE_TOKENS, params![now.0, limit])?))
+    store.writer().write(move |tx| {
+        Ok(tx
+            .prepare_cached(PURGE_TOKENS)?
+            .execute(params![now.0, limit])?)
+    })
 }
 
 #[cfg(test)]

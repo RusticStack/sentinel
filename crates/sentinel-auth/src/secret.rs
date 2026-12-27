@@ -2,6 +2,8 @@
 
 use core::fmt;
 
+use sentinel_core::hex;
+
 pub struct Secret([u8; Secret::LEN]);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -19,14 +21,8 @@ impl Secret {
     }
 
     pub fn parse(text: &str) -> Option<Secret> {
-        let text = text.as_bytes();
-        if text.len() != Secret::TEXT_LEN {
-            return None;
-        }
         let mut bytes = [0u8; Secret::LEN];
-        for (byte, pair) in bytes.iter_mut().zip(text.as_chunks::<2>().0) {
-            *byte = (nibble(pair[0])? << 4) | nibble(pair[1])?;
-        }
+        hex::decode(text.as_bytes(), &mut bytes)?;
         Some(Secret(bytes))
     }
 
@@ -54,20 +50,7 @@ impl Secret {
     }
 
     pub fn expose(&self, out: &mut String) {
-        const HEX: &[u8; 16] = b"0123456789abcdef";
-        out.reserve(Secret::TEXT_LEN);
-        for byte in self.0 {
-            out.push(HEX[usize::from(byte >> 4)] as char);
-            out.push(HEX[usize::from(byte & 0x0f)] as char);
-        }
-    }
-}
-
-const fn nibble(c: u8) -> Option<u8> {
-    match c {
-        b'0'..=b'9' => Some(c - b'0'),
-        b'a'..=b'f' => Some(c - b'a' + 10),
-        _ => None,
+        hex::push(out, &self.0);
     }
 }
 

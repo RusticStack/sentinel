@@ -478,6 +478,64 @@ pub fn sync(
     Ok(out)
 }
 
+/// A result that GitHub did not take.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Refusal {
+    pub repo: RepoId,
+    pub repo_name: String,
+    /// `None` for a push that never became a run.
+    pub run: Option<RunId>,
+    /// `None` for the check of the whole run.
+    pub job: Option<JobId>,
+    pub check: String,
+    /// Partly GitHub's words, bounded when they were stored.
+    pub reason: String,
+    pub at_ms: i64,
+}
+
+pub const MAX_REFUSALS: usize = 10;
+
+const REFUSALS_SQL: &str = "SELECT run_id, scope, name, reason, settled_ms FROM check_publications
+     WHERE tenant_id = ?1 AND repo_id = ?2 AND state = 2 AND settled_ms >= ?3
+     ORDER BY settled_ms DESC LIMIT ?4";
+
+/// The newest refusals of the repositories that [`sync`] answered for the same reader and time.
+pub fn refusals(
+    conn: &Connection,
+    tenant: TenantId,
+    since: UnixMillis,
+    repos: &[RepoSync],
+) -> Result<Vec<Refusal>> {
+    let mut stmt = conn.prepare_cached(REFUSALS_SQL)?;
+    let mut out = Vec::new();
+    for repo in repos.iter().filter(|repo| repo.refused > 0) {
+        let mut rows = stmt.query(params![
+            tenant.as_bytes(),
+            repo.repo.as_bytes(),
+            since.0,
+            MAX_REFUSALS as i64
+        ])?;
+        while let Some(row) = rows.next()? {
+            out.push(Refusal {
+                repo: repo.repo,
+                repo_name: repo.name.clone(),
+                run: row
+                    .get::<_, Option<[u8; 16]>>(0)?
+                    .map(RunId::from_bytes)
+                    .transpose()
+                    .map_err(|_| Error::Corrupt("run_id"))?,
+                job: row.get::<_, String>(1)?.parse().ok(),
+                check: row.get(2)?,
+                reason: row.get::<_, Option<String>>(3)?.unwrap_or_default(),
+                at_ms: row.get(4)?,
+            });
+        }
+        out.sort_by_key(|refusal| std::cmp::Reverse(refusal.at_ms));
+        out.truncate(MAX_REFUSALS);
+    }
+    Ok(out)
+}
+
 /// An attempt that held a worker's capacity, of a repository the reader may read.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WorkerJob {
@@ -740,4 +798,26 @@ pub fn worker_load(
             .and_then(|n| u64::try_from(n).ok())
             .filter(|_| member.is_none()),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_newest_refusals_are_read_from_their_index_in_order() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        crate::migrate(&mut conn).unwrap();
+        let mut stmt = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {REFUSALS_SQL}"))
+            .unwrap();
+        let values = vec![rusqlite::types::Value::Null; stmt.parameter_count()];
+        let plan: Vec<String> = stmt
+            .query_map(rusqlite::params_from_iter(values), |r| r.get(3))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(plan.len(), 1, "{plan:?}");
+        assert!(plan[0].contains("check_publications_refused"), "{plan:?}");
+    }
 }

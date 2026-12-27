@@ -762,14 +762,7 @@ pub fn register(
 }
 
 pub(crate) fn generated_username(user: UserId) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut name = String::with_capacity(17);
-    name.push_str("user-");
-    for byte in &user.as_bytes()[..6] {
-        name.push(HEX[usize::from(byte >> 4)] as char);
-        name.push(HEX[usize::from(byte & 15)] as char);
-    }
-    name
+    format!("user-{}", sentinel_core::hex::encode(&user.as_bytes()[..6]))
 }
 
 struct Admissible {

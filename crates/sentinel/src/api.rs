@@ -2,6 +2,7 @@ use std::path::Path;
 
 use sentinel::bounded;
 use sentinel::client::{self, Client, Error, Output};
+use sentinel::commands::jobs_text;
 use serde_json::{Value, json};
 
 use crate::cli::{ApiArgs, ApiCommand};
@@ -216,21 +217,4 @@ pub fn run(args: ApiArgs) -> Result<(), Error> {
         }
     }
     Ok(())
-}
-
-fn jobs_text(run: &Value) -> String {
-    let mut text = String::new();
-    for job in run["jobs"].as_array().into_iter().flatten() {
-        text.push_str(&format!(
-            "  {:<24} {:<12} {}{}\n",
-            job["name"].as_str().unwrap_or(""),
-            job["state"].as_str().unwrap_or(""),
-            job["failure_class"].as_str().unwrap_or(""),
-            job["attempt"]
-                .as_str()
-                .map(|a| format!(" {a}"))
-                .unwrap_or_default()
-        ));
-    }
-    text
 }

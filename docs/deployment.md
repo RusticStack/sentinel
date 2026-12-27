@@ -50,7 +50,7 @@ It asks the new release whether it can work with the configuration and the datab
 sudo sentinel server uninstall --keep-data     # or --delete-data
 ```
 
-This removes the services, the accounts, the files and what `--caddy` added. With `--keep-data` the data directory stays, readable to root, and a later installation takes it over. That is also how a controller moves: restore a [backup](operate.md#back-up) into an empty `/var/lib/sentinel` on the new machine, then install.
+This removes the services, the accounts, the files and what `--caddy` added. With `--keep-data` the data directory stays, readable to root, and a later installation takes it over. To move a controller, install it on the new machine and [restore a backup](operate.md#restore) there.
 
 ### By hand
 

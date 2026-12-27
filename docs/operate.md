@@ -146,16 +146,18 @@ Run `verify` every week and after every problem with a disk. Copy the directory 
 
 ## Restore
 
-On the same machine after a loss, or on a new one, into a data directory without a database:
+On the same machine after a loss, or on a new one after `sentinel server install`, into a data directory without a database:
 
 ```sh
 sudo systemctl stop sentinel-server
-sudo mv /var/lib/sentinel /var/lib/sentinel.broken              # these two only on the same machine
+sudo mv /var/lib/sentinel /var/lib/sentinel.broken
 sudo install -d -m 700 -o sentinel -g sentinel /var/lib/sentinel
 sudo sentinel admin restore --from /mnt/backup/sentinel --key /secure/master.key
 ```
 
-`--id` picks a backup other than the newest. Then start the controller, or on a new machine run `sentinel server install`, which takes the restored directory over ([deployment](deployment.md)).
+`--id` picks a backup other than the newest. Then start the controller.
+
+Root may read the backup and the key, but the restore itself runs as the account that owns the data directory. That directory must therefore exist, must not belong to root, and nobody but root may be able to write to the directories above it; the command stops and says so otherwise. Files of the backup that only root can read are all opened first, so a very large backup should be readable to the account.
 
 Every file is checked while it is copied, and the database comes last, so an interrupted restore can simply be run again. A file that was already lost when the backup was made is named and left out.
 
@@ -174,7 +176,7 @@ sudo sentinel admin key reseal --retire --backup /secure/master.key.both
 sudo systemctl start sentinel-server
 ```
 
-`rotate` adds a new key and keeps the old one for what it encrypted. `reseal` encrypts everything again, and `--retire` then drops the old key. It can be interrupted and run again. Keep the old key file as long as you keep backups from before; those can still be opened with it, so after a real leak also replace the secrets themselves. Every download link that is out stops working.
+`rotate` adds a new key and keeps the old one for what it encrypted. `reseal` encrypts everything again, and `--retire` then drops the old key. It can be interrupted and run again. Root can put the copies where only root can read; the rest runs as the owner of the data directory, as a restore does. A copy goes to a new file outside the data directory; an empty one that a failed attempt left is used again. Keep the old key file as long as you keep backups from before; those can still be opened with it, so after a real leak also replace the secrets themselves. Every download link that is out stops working.
 
 ## Ask for help
 
