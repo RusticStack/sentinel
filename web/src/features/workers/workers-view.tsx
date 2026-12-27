@@ -40,7 +40,7 @@ export const WorkersBar = ({ add }: { add: boolean }) => (
   </TopBar>
 );
 
-export function WorkersView(props: FleetProps & { /** The reader administers the platform. */ platform: boolean }) {
+export function WorkersView(props: FleetProps) {
   const { fleet, ran, read, following, reread } = useFleet(props);
   const { machines, stuck, failed, empty, upgrade } = fleet;
   const { busy, entriesOf, dialog } = useWorkerActions(reread);
@@ -131,7 +131,7 @@ export function WorkersView(props: FleetProps & { /** The reader administers the
 
   return (
     <div data-stale={following.since || following.ended ? "" : undefined}>
-      <WorkersBar add={props.platform && !none} />
+      <WorkersBar add={props.all && !none} />
       <PageHead
         title={failed.length && !machines.length ? "The workers could not be read" : capital(sentenceOf(machines, stuck.length, props.all))}
         facts={
@@ -154,7 +154,7 @@ export function WorkersView(props: FleetProps & { /** The reader administers the
           )
         }
       />
-      {none && props.platform ? (
+      {none && props.all ? (
         <div className="px-(--gutter) pb-5">
           <Link href="/workers/add" className={buttonVariants({ variant: "primary" })}>
             <PlusIcon />

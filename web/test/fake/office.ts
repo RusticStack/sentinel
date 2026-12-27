@@ -40,6 +40,7 @@ const id = (prefix: string, n: number) => `${prefix}_019b4c7e-${String(n).padSta
 
 export const REMOTE_WORKER = id("wrk", 1);
 export const DRAINING_WORKER = id("wrk", 2);
+export const ARM_WORKER = id("wrk", 3);
 export const HIDDEN_WORKER = id("wrk", 4);
 export const BOT = id("usr", 7);
 export const NEWCOMER = id("usr", 42);

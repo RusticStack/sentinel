@@ -1,4 +1,4 @@
-import { DRAINING_WORKER, HIDDEN_WORKER, REMOTE_WORKER } from "../fake/office.ts";
+import { ARM_WORKER, DRAINING_WORKER, HIDDEN_WORKER, REMOTE_WORKER } from "../fake/office.ts";
 import { expect, test } from "./base.ts";
 
 test("workers are listed once with their state and load, and what no worker can run stands above them", async ({ page }) => {
@@ -40,6 +40,25 @@ test("the list follows its workers without a reload", async ({ page, fake }) => 
   await fake("calm", {});
   await expect(page.getByRole("heading", { level: 1 })).toHaveText("Your jobs use 12 of 32 cores");
   await expect(page.getByRole("row", { name: /arm-1/ })).toHaveCount(0);
+});
+
+test("the workers are about the chosen organization, and a platform administrator reads all of them", async ({ page, context, fake }) => {
+  const choose = (value: string) => context.addCookies([{ name: "sentinel-scope", value, url: new URL(page.url()).origin }]);
+  await page.goto("/workers");
+  await choose("dana");
+  for (const [address, title] of [["/workers", "Your jobs use 0 of 32 cores"], [`/workers/${REMOTE_WORKER}`, "build-1"]] as const) {
+    await page.goto(address);
+    await expect(page.getByRole("heading", { level: 1 })).toHaveText(title);
+    await expect(page.locator("body")).not.toHaveText(/acme/, { useInnerText: true });
+    await expect(page.locator("#main").getByText("test", { exact: true })).toHaveCount(0);
+  }
+  // Only acme uses this one: its address still leads to it.
+  await page.goto(`/workers/${ARM_WORKER}`);
+  await expect(page.getByRole("heading", { level: 1 })).toHaveText("arm-1");
+  await fake("office", { platform: true });
+  await page.goto("/workers");
+  await expect(page.locator("#main")).toContainText("Administrator's view: every organization counts here.");
+  await expect(page.getByRole("heading", { level: 1 })).toContainText(/^\d+ of \d+ cores are busy/);
 });
 
 test("only a platform administrator learns that anybody else uses a worker", async ({ page, fake }) => {

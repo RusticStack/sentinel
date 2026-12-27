@@ -213,7 +213,7 @@ function Rail({ of }: { of: Machine }) {
           {cpu ? <CoreTicks cores={Math.round(cpu[1] / 1000)} busy={of.connected ? cpu[0] / 1000 : 0} state={!of.connected ? "offline" : work?.draining ? "draining" : "online"} className="mb-1" /> : null}
           <Fact label="Cores">{cpu ? `${Math.round(cpu[0] / 100) / 10} of ${Math.round(cpu[1] / 100) / 10}` : "Not known"}</Fact>
           <Fact label="Memory">{share(memory)}</Fact>
-          <Fact label="Scratch disk">{share(disk)}</Fact>
+          {host || disk ? <Fact label="Scratch disk">{share(disk)}</Fact> : null}
           {host && work ? <Fact label="Caches it holds">{bytes(work.cache_bytes)}</Fact> : null}
         </Facts>
       </Section>

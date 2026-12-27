@@ -28,8 +28,11 @@ export default async function WorkerPage({ params }: PageProps<"/workers/[id]">)
 }
 
 async function One({ id }: { id: string }) {
-  const answer = await readFleet(true);
-  const machine = answer.ok ? answer.value.fleet.machines.find((each) => each.id === id) : null;
+  const find = (from: Awaited<ReturnType<typeof readFleet>>) => (from.ok ? from.value.fleet.machines.find((each) => each.id === id) : null);
+  let answer = await readFleet();
+  // The address may be that of a worker which only another organization of the reader uses.
+  if (answer.ok && !find(answer)) answer = await readFleet(true);
+  const machine = find(answer);
   if (!answer.ok || !machine) {
     const failed = answer.ok ? answer.value.fleet.failed : [{ what: "the workers", fault: answer.error }];
     if (!failed.length) notFound();
@@ -43,9 +46,9 @@ async function One({ id }: { id: string }) {
       </>
     );
   }
-  const { fleet, about, all, at } = answer.value;
+  const { fleet, about, platform, at } = answer.value;
   // Whether it is slow shows only beside the others. Of them nothing else is needed here.
-  const { past, jobs, paces } = await readRan(machine.work ? [id, ...fleet.machines.filter((each) => each.work && each.id !== id).map((each) => each.id)] : [], true);
+  const { past, jobs, paces } = await readRan(answer.value, machine.work ? [id, ...fleet.machines.filter((each) => each.work && each.id !== id).map((each) => each.id)] : [], true);
   const own = <T,>(of: Record<string, T>) => (of[id] ? { [id]: of[id] } : {});
-  return <WorkerView id={id} initial={{ fleet: { ...fleet, machines: [machine], stuck: [] }, ran: { past: own(past), jobs: own(jobs), paces: own(paces) } }} about={about} all={all} at={at} />;
+  return <WorkerView key={about.slugs.join()} id={id} initial={{ fleet: { ...fleet, machines: [machine], stuck: [] }, ran: { past: own(past), jobs: own(jobs), paces: own(paces) } }} about={about} all={platform} at={at} />;
 }

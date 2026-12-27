@@ -43,7 +43,7 @@ test("the busy cores of a minute are an average over it", () => {
 });
 
 test("a machine that loses jobs is named, and one that lost a single job is not", () => {
-  const of = (...states: WorkerJob["state"][]) => ranOf({ workers: [{ worker: "w", ok: true, value: ran(states.map((state, i) => job("a", 20 - i, 19 - i, 2, state))) }] }, false);
+  const of = (...states: WorkerJob["state"][]) => ranOf({ workers: [{ worker: "w", ok: true, value: ran(states.map((state, i) => job("a", 20 - i, 19 - i, 2, state))) }] }, false, null);
   assert.match(troubleOf("w", of("infra_failed", "passed", "infra_failed"))!, /^2 of its last 3 jobs/);
   assert.equal(troubleOf("w", of("infra_failed", "passed", "failed", "failed")), null);
 });

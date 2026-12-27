@@ -17,7 +17,7 @@ const SELDOM_MS = 15_000;
 export interface FleetProps {
   initial: { fleet: Fleet; ran: Ran };
   about: About;
-  /** The reader sees the platform's own record of the workers too. */
+  /** The reader administers the platform: every organization's jobs count, and the platform's own record is there. */
   all: boolean;
   /** When the server read it. */
   at: number;
@@ -47,7 +47,7 @@ export function useFleet({ initial, about, all, at }: FleetProps, only?: string)
     if (!ids.length) return null;
     const answer = await get<RanAnswer>(ranPath(ids));
     if (!answer.ok) return answer.error;
-    const next = ranOf(answer.value, only !== undefined || fleet.machines.length <= FEW);
+    const next = ranOf(answer.value, only !== undefined || fleet.machines.length <= FEW, all ? null : about.slugs);
     // A comparison needs all of them; a part of them leaves the one there was.
     setRan(({ of }) => ({ of: { past: { ...of.past, ...next.past }, jobs: { ...of.jobs, ...next.jobs }, paces: only ? of.paces : { ...of.paces, ...next.paces } }, read: now() }));
     return null;

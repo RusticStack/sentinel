@@ -36,7 +36,7 @@ async function Fleet() {
       </>
     );
   }
-  const { fleet, about, all, platform, at } = answer.value;
-  const ran = await readRan(fleet.machines.filter(({ work }) => work).map(({ id }) => id));
-  return <WorkersView key={about.slugs.join()} initial={{ fleet, ran }} about={about} all={all} platform={platform} at={at} />;
+  const { fleet, about, platform, at } = answer.value;
+  const ran = await readRan(answer.value, fleet.machines.filter(({ work }) => work).map(({ id }) => id));
+  return <WorkersView key={about.slugs.join()} initial={{ fleet, ran }} about={about} all={platform} at={at} />;
 }

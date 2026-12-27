@@ -80,8 +80,10 @@ export const MOST_READ = 64;
 /** With at most so many machines every one shows its cores. */
 export const FEW = 4;
 
-export function ranOf({ workers }: RanAnswer, full: boolean): Ran {
-  const read = workers.flatMap((answer) => (answer.ok ? [[answer.worker, answer.value] as const] : []));
+/** `slugs`: the organizations the page is about. The answers have the jobs of all of the reader's. Null leaves every job. */
+export function ranOf({ workers }: RanAnswer, full: boolean, slugs: string[] | null): Ran {
+  const kept = (value: WorkerJobs) => (slugs ? { ...value, jobs: value.jobs.filter(({ repository }) => slugs.includes(repository.tenant)) } : value);
+  const read = workers.flatMap((answer) => (answer.ok ? [[answer.worker, kept(answer.value)] as const] : []));
   return {
     past: Object.fromEntries(read.map(([id, value]) => [id, pastOf(value)])),
     jobs: full ? Object.fromEntries(read) : {},
