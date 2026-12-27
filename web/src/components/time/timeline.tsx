@@ -197,7 +197,7 @@ function JobRow({ line, row, run, axis, at, plan, lines, onRerun, onCancel }: { 
   const took = bar.end !== null && bar.start !== null ? bar.end - bar.start : null;
   const late = useOverTime((now) => (live && overUsual(now - since, job.usual_ms) !== null ? 1 : 0), live) === 1;
   const over = late || (job.state === "passed" && overUsual(took, job.usual_ms) !== null);
-  const act = job.terminal ? onRerun && job.attempt && !["passed", "skipped"].includes(job.state) && (() => onRerun(job)) : onCancel && !job.cancel_requested && (() => onCancel(job));
+  const act = job.terminal ? onRerun && job.attempt && !["passed", "skipped"].includes(job.state) && (() => onRerun(job)) : onCancel && (() => onCancel(job));
   return (
     <TreeGridRow row={line} className={cn(ROW, COLUMNS, "min-h-9 cursor-default md:h-9")}>
       <div role="rowheader" className={cn("flex h-9 min-w-0 items-center gap-2 pr-2 md:pr-3", cell ? "pl-[calc(var(--gutter)+0.75rem)]" : "pl-[calc(var(--gutter)-0.5rem)]")}>
@@ -228,6 +228,7 @@ function JobRow({ line, row, run, axis, at, plan, lines, onRerun, onCancel }: { 
             aria-label={job.terminal ? `Run ${job.name} again` : `Cancel ${job.name}`}
             data-tip={job.terminal ? "Run again" : "Cancel"}
             onClick={act}
+            disabled={!job.terminal && job.cancel_requested}
             tabIndex={stop}
             className="absolute left-[calc(var(--name)-2.25rem)] opacity-0 group-focus-within/row:opacity-100 group-hover/row:opacity-100 max-md:static max-md:-my-0.5 max-md:-mr-2 max-md:opacity-100 pointer-coarse:opacity-100"
           >

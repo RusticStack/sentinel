@@ -9,7 +9,9 @@ import { Problem } from "@/components/page/load";
 import { LOG_TIMES_COOKIE, LOG_WRAP_COOKIE } from "@/components/shell/cookies";
 import { TopBar } from "@/components/shell/top-bar";
 import type { LogStep } from "@/features/logs/document";
+import { around } from "@/features/logs/given";
 import type { Given, Spot } from "@/features/logs/store";
+import { isTold } from "@/features/runs/excerpt";
 import { runHref, runsHref } from "@/lib/routes";
 import { read, required } from "@/server/controller";
 import { late } from "@/server/late";
@@ -78,7 +80,7 @@ export default async function LogRoute({ params, searchParams }: Props) {
       after = Math.max(0, end.value.seek.after - LAST);
     }
     const page = await read<Page>(`${logs}?after=${after}&limit=${FIRST}`);
-    return page.ok ? { page: page.value, after } : null;
+    return page.ok ? around({ page: page.value, after }, goal?.seq ?? null) : null;
   };
   const [settled, pipeline, outline, page, account] = await Promise.all([
     read<AttemptSteps>(`/api/v1/attempts/${attempt}/steps`),
@@ -107,9 +109,11 @@ export default async function LogRoute({ params, searchParams }: Props) {
   if (!given && !live && open.length) {
     // Otherwise what is below it moves down when its lines come.
     const begin = await read<Page>(`${logs}?step=${open[0]}&after=0&limit=${FIRST}`);
-    if (begin.ok && begin.value.frames.length) given = { page: begin.value, after: 0, step: open[0]! };
+    if (begin.ok && begin.value.frames.length) given = { ...around({ page: begin.value, after: 0 }, 0), step: open[0]! };
   }
-  const error = failedAt === null ? null : { seq: failedAt, row: rowOf(given?.page, failedAt, reason!.log_line) };
+  const place = failedAt === null ? null : { seq: failedAt, row: rowOf(given?.page, failedAt, reason!.log_line) };
+  const text = given?.page.frames.find((each) => each.seq === failedAt)?.text.split("\n")[place?.row ?? 0];
+  const error = reason && isTold(reason.kind, text ?? "") ? place : null;
   const last = typeof to === "string" && /^\d{1,15}\.\d{1,9}$/.test(to) ? to.split(".").map(Number) : null;
   const [jar, sent] = await Promise.all([cookies(), headers()]);
   const wrap = jar.get(LOG_WRAP_COOKIE)?.value;
@@ -129,7 +133,7 @@ export default async function LogRoute({ params, searchParams }: Props) {
       given={given}
       nonce={sent.get("x-nonce") ?? undefined}
       open={open}
-      start={asked ?? error ?? (live ? "end" : "start")}
+      start={asked ?? place ?? (live ? "end" : "start")}
       selection={asked && !(asked.seq === failedAt && row === undefined) ? { from: asked, to: last ? { seq: last[0]!, row: last[1]! } : asked } : null}
       search={typeof q === "string" ? q.slice(0, 256) : ""}
       reason={reason}

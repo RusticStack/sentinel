@@ -87,6 +87,8 @@ test("a log without its end, with a gap, or past its time says which", async ({ 
   await page.goto(`/runs/${runId(5)}/logs/${attemptId(51)}`);
   await expect(log(page).getByText("store::case_009")).toBeVisible();
   await expect(page.getByText("The worker was lost. Its log has no end.")).toBeVisible();
+  // Its last line is not what went wrong.
+  await expect(page.getByRole("button", { name: "Jump to the error" })).toHaveCount(0);
   await page.goto(`/runs/${runId(8)}/logs/${attemptId(81)}`);
   await expect(page.getByText("Some of it was lost")).toBeVisible();
   await expect(log(page).getByText("Frames 10 to 13 were lost")).toBeVisible();

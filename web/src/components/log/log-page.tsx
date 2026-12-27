@@ -183,7 +183,7 @@ export function LogPage({ initial, attempt, job: name, earlier, steps, points, c
                 label={`Log of ${name}`}
                 steps={steps}
                 running={running}
-                error={reason?.log_line ?? null}
+                error={error && reason ? reason.log_line : null}
                 wrap={wrap}
                 times={times}
                 since={Number.isFinite(since) ? since : null}
@@ -244,7 +244,7 @@ function Selected({ store }: { store: LogStore }) {
   const lines = first && last ? last - first + 1 : null;
   return (
     <section aria-label="Selected lines" className={cn(BAR, "bottom-4 gap-1 py-1! pr-1! text-xs")}>
-      <span className="mr-2 min-w-0 truncate">{!first ? "Selected lines" : lines === 1 || !last ? `Line ${first.toLocaleString("en")}` : `${first.toLocaleString("en")} to ${last.toLocaleString("en")}, ${count(lines!, "line")}`}</span>
+      <span className="mr-2 min-w-0 truncate">{!first ? "Selected lines" : lines === 1 || !last ? `Line ${first.toLocaleString("en")}` : `${first.toLocaleString("en")} to ${last.toLocaleString("en")}`}{lines && lines > 1 ? <span className="max-sm:hidden">, {count(lines, "line")}</span> : null}</span>
       <CopyButton
         size="sm"
         variant="ghost"

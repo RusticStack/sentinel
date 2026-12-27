@@ -3,6 +3,7 @@ import { test } from "node:test";
 import type { LogChunk } from "../../src/api/live.ts";
 import type { LogFrame, LogPage } from "../../src/api/types.ts";
 import { columns, HEAD, LogDocument, ROW } from "../../src/features/logs/document.ts";
+import { around } from "../../src/features/logs/given.ts";
 import { beforeStep, density, frameAt, linesOf, type Points, storedAt } from "../../src/features/logs/outline.ts";
 import { LogStore, type StoreOptions, stepOf } from "../../src/features/logs/store.ts";
 import { LogWindow } from "../../src/features/logs/window.ts";
@@ -49,6 +50,18 @@ test("a place is found and kept whether lines wrap or not", () => {
   assert.equal(doc.height, 2 * HEAD + 7 * ROW);
   assert.deepEqual([0, 2, 3, 4, 5, 6].map((row) => doc.at(HEAD + row * ROW)!.index), [0, 0, 1, 2, 2, 3]);
   assert.equal(doc.place(anchor), doc.topOf(section, 1) - HEAD + 5);
+});
+
+test("a page sends the text around a line and says where the rest goes on", () => {
+  const frames = Array.from({ length: 100 }, (_, i) => frame(i + 11, 0, `${"x".repeat(999)}\n`));
+  const read = { page: { frames, first_line: 11, next_after: null, complete: true, gaps: [], step_done: true } as never as LogPage, after: 10 };
+  const middle = around(read, 60);
+  assert.deepEqual([middle.after, middle.page.first_line, middle.page.frames.at(0)!.seq, middle.page.frames.at(-1)!.seq, middle.page.next_after], [47, 48, 48, 84, 84]);
+  const end = around(read, null);
+  assert.deepEqual([end.after, end.page.frames.at(-1)!.seq, end.page.next_after], [85, 110, null]);
+  assert.deepEqual(around({ ...read, page: { ...read.page, frames: [] } }, 60).page.frames, []);
+  // One frame of any size is sent whole.
+  assert.equal(around({ page: { ...read.page, frames: [frame(1, 0, "y".repeat(1e5))] }, after: 0 }, 1).page.frames.length, 1);
 });
 
 test("a page is cut to one step with the right line numbers", () => {

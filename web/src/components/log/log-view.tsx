@@ -196,7 +196,7 @@ export function LogView({ opens, nonce, store, label, steps, running, error, wra
 /** Stays at the top while its lines pass under it. */
 function Head({ section, step, running, store }: { section: Section; step: LogStep | undefined; running: boolean; store: LogStore }) {
   const wrote = linesOf(store.points, section.step);
-  const held = section.begun && section.ended && section.window ? section.window.lines.filter(isOutput) : null;
+  const held = section.begun && (section.ended || section.tail) && section.window ? section.window.lines.filter(isOutput) : null;
   const lines = held ? (held.length ? held.at(-1)!.number - held[0]!.number + 1 : 0) : null;
   const state = step?.outcome ?? (running ? "running" : store.complete ? null : wrote ? "passed" : "blocked");
   // The outline passes over a step that wrote little: without a point it is not known to have written nothing.
