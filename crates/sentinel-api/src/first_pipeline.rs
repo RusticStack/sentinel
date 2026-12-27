@@ -13,7 +13,7 @@ use sentinel_protocol::{
     limits::MAX_PIPELINE_FILE_BYTES,
 };
 use sentinel_store::{
-    Connection, Error as StoreError, auth as authz, lookup, sources_forge,
+    Connection, Error as StoreError, auth as authz, dispatch, lookup, sources_forge,
     workflows::{self as stored, Change, Step},
 };
 use serde::Deserialize;
@@ -27,8 +27,6 @@ use crate::routes::{Route, body_limit, err, identify, ok, parse, store_error};
 use crate::workflows::{step_of, upstream_on};
 
 const READ_BUDGET: Duration = Duration::from_secs(20);
-/// The label a worker has whose jobs may use the network.
-const EGRESS: &[u8] = b"egress";
 const TITLE: &str = "Add a Sentinel pipeline";
 
 pub(crate) fn route(
@@ -97,7 +95,10 @@ fn network(c: &Connection, tenant: TenantId) -> Result<bool, StoreError> {
     let mut rows = stmt.query([tenant.as_bytes()])?;
     while let Some(row) = rows.next()? {
         let labels: Vec<u8> = row.get(0)?;
-        if labels.split(|&b| b == b'\n').any(|label| label == EGRESS) {
+        if labels
+            .split(|&b| b == b'\n')
+            .any(|label| label == dispatch::NETWORK_LABEL.as_bytes())
+        {
             return Ok(true);
         }
     }

@@ -743,6 +743,38 @@ fn all_published(rows: &[checks::Publication]) -> bool {
     !rows.is_empty() && rows.iter().all(|r| r.state == State::Published)
 }
 
+struct Keep(mpsc::Sender<checks::Publication>);
+
+impl Publisher for Keep {
+    fn publish(&mut self, publication: &checks::Publication) -> Publish {
+        let _ = self.0.send(publication.clone());
+        Publish::Published {
+            check_run_id: 9,
+            check_suite_id: None,
+        }
+    }
+}
+
+#[test]
+fn the_check_of_a_job_no_worker_can_run_says_what_is_missing() {
+    let f = fixture();
+    event_run(&f);
+    let (tx, sent) = mpsc::channel();
+    let lane = start_with(&f, Keep(tx));
+    let job = loop {
+        let publication = sent.recv_timeout(Duration::from_secs(10)).unwrap();
+        if publication.scope.parse::<sentinel_core::JobId>().is_ok() {
+            break publication;
+        }
+    };
+    assert_eq!(job.title, "No worker fits");
+    assert_eq!(
+        job.summary,
+        "build is waiting: its organization has no worker"
+    );
+    drop(lane);
+}
+
 #[test]
 fn a_publication_committed_to_an_idle_lane_is_delivered_without_polling() {
     let f = fixture();

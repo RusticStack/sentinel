@@ -59,6 +59,12 @@ pub(super) fn before(query: &str) -> Result<Option<i64>, ApiError> {
         .transpose()
 }
 
+const ACCESS: [(&str, Permissions); 3] = [
+    ("read", Permissions::READ),
+    ("run", Permissions::RUN),
+    ("secrets", Permissions::WRITE_SECRETS),
+];
+
 fn role_name(role: Role) -> &'static str {
     match role {
         Role::Reader => "reader",
@@ -145,6 +151,12 @@ pub(super) fn route(
         }
         ("PUT", ["api", "v1", "tenants", slug, "membership-source"]) => {
             set_backing(state, request, slug)
+        }
+        ("GET", ["api", "v1", "tenants", slug, "members", user, "access"]) => {
+            member_access(state, request, slug, user, query)
+        }
+        ("GET", ["api", "v1", "tenants", slug, "repos", name, "grants"]) => {
+            repo_grants(state, request, slug, name, query)
         }
         ("PUT", ["api", "v1", "tenants", slug, "repos", name, "grants", user]) => {
             repo_grant(state, request, slug, name, user)
@@ -1072,7 +1084,103 @@ fn members(state: &State, request: &Request, slug: &str, query: &str) -> Route {
             "active": m.active,
             "source": if m.synced.is_some() { "github" } else { "app" },
             "synced_ms": m.synced.map(|t| t.0),
+            "last_here": m.last_here,
+            "second_factor": m.second_factor,
         })).collect::<Vec<_>>(),
+        "next": next,
+    }))
+}
+
+fn access_names(permissions: Permissions) -> Vec<&'static str> {
+    ACCESS
+        .into_iter()
+        .filter(|(_, bit)| permissions.contains(*bit))
+        .map(|(name, _)| name)
+        .collect()
+}
+
+/// `access` is what was given, which `PUT …/grants/{user}` replaces, and `may` what it comes to with the role.
+fn put_access(out: &mut Value, access: &views::Access) {
+    out["access"] = json!(access_names(access.granted));
+    out["may"] = json!(access_names(access.may));
+    out["source"] = json!(if access.synced { "github" } else { "app" });
+}
+
+fn repo_grants(state: &State, request: &Request, slug: &str, name: &str, query: &str) -> Route {
+    let who = tenant_admin(state, request, false)?;
+    let after: Option<UserId> = query_param(query, "after")
+        .map(|v| id(v, "user"))
+        .transpose()?;
+    let limit = limit(query);
+    let rows = state
+        .store
+        .read(|c| {
+            let tenant = authz::member_tenant_by_slug(c, who.principal, slug)?;
+            // Before the name is looked up: a member who is no administrator does not learn which repositories exist.
+            authz::require_tenant_admin(c, who.principal, tenant)?;
+            let repo = lookup::repo_by_name(c, tenant, name)?;
+            views::repo_members(c, who.principal, tenant, repo, after, limit)
+        })
+        .map_err(store_error)?;
+    let next = (rows.len() == usize::from(limit))
+        .then(|| rows.last().map(|m| m.user.to_string()))
+        .flatten();
+    ok(json!({
+        "grants": rows.iter().map(|m| {
+            let mut out = json!({
+                "user": m.user.to_string(),
+                "display_name": m.display_name,
+                "username": m.username,
+                "kind": if m.service { "service" } else { "person" },
+                "role": role_name(m.role),
+                "active": m.active,
+            });
+            put_access(&mut out, &m.access);
+            out
+        }).collect::<Vec<_>>(),
+        "next": next,
+    }))
+}
+
+fn member_access(state: &State, request: &Request, slug: &str, user: &str, query: &str) -> Route {
+    let who = identify(state, request, false)?;
+    let own = user == "me" || user.parse() == Ok(who.user);
+    auth::require_scope(
+        &who,
+        if own {
+            Scopes::RUNS_READ
+        } else {
+            Scopes::TENANT_ADMIN
+        },
+    )?;
+    let after = query_param(query, "after");
+    let limit = limit(query);
+    let (user, role, rows) = state
+        .store
+        .read(|c| {
+            let tenant = authz::member_tenant_by_slug(c, who.principal, slug)?;
+            let user = if own {
+                who.user
+            } else {
+                // Before the name is looked up, which would tell who is a member.
+                authz::require_tenant_admin(c, who.principal, tenant)?;
+                authz::resolve_member(c, tenant, user)?
+            };
+            let (role, rows) = views::member_repos(c, who.principal, tenant, user, after, limit)?;
+            Ok((user, role, rows))
+        })
+        .map_err(store_error)?;
+    let next = (rows.len() == usize::from(limit))
+        .then(|| rows.last().map(|(name, _)| name.clone()))
+        .flatten();
+    ok(json!({
+        "user": user.to_string(),
+        "role": role_name(role),
+        "repositories": rows.iter().map(|(name, access)| {
+            let mut out = json!({ "name": name });
+            put_access(&mut out, access);
+            out
+        }).collect::<Vec<_>>(),
         "next": next,
     }))
 }
@@ -1202,16 +1310,11 @@ fn repo_grant(state: &State, request: &mut Request, slug: &str, name: &str, user
     let body: GrantBody = parse(&body(request)?)?;
     let mut permissions = Permissions::NONE;
     for access in &body.access {
-        let bit = match access.as_str() {
-            "read" => Permissions::READ,
-            "run" => Permissions::RUN,
-            "secrets" => Permissions::WRITE_SECRETS,
-            _ => {
-                return Err(err(
-                    ErrorCode::InvalidRequest,
-                    "access entries are read, run or secrets",
-                ));
-            }
+        let Some((_, bit)) = ACCESS.into_iter().find(|(name, _)| name == access) else {
+            return Err(err(
+                ErrorCode::InvalidRequest,
+                "access entries are read, run or secrets",
+            ));
         };
         permissions = permissions.union(bit);
     }

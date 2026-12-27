@@ -3,6 +3,7 @@
 mod archive;
 pub mod auth;
 mod download_link;
+mod error_line;
 mod evidence;
 mod excerpt;
 mod first_pipeline;
