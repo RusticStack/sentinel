@@ -1,8 +1,9 @@
 # The controller as a container: `podman compose -f compose.server.yaml up -d`
 # (or `docker compose`). Build the image first (Containerfile.server). The
-# data volume holds the database and the master key; create the key once:
+# data volume holds the database and the master key, which the first start makes.
+# Administration works in the running container:
 #
-#   podman compose -f compose.server.yaml run --rm --no-deps server admin key create --data-dir /var/lib/sentinel
+#   podman compose -f compose.server.yaml exec server sentinel admin status
 #
 # The web interface is the `web` profile: build localhost/sentinel-web first
 # (Containerfile.web), then `podman compose -f compose.server.yaml --profile web up -d`.

@@ -51,6 +51,13 @@ fn fixture() -> Fixture {
     let bind_key = Key::load(&key_path).unwrap();
     let store =
         Arc::new(Store::open(dir.path().join("metadata.sqlite"), Durability::Normal).unwrap());
+    sentinel_store::settings::change(
+        &store,
+        sentinel_store::registration::Authority::HostLocal,
+        serde_json::json!({ "source_destinations": ["https://git.example:8443"] }),
+        UnixMillis::now(),
+    )
+    .unwrap();
     let alice = Principal::new(UserId::new(), Permissions::ALL, None, None);
     let (tenant, repo) = (TenantId::new(), RepoId::new());
     let binding = Binding {
@@ -200,15 +207,6 @@ fn resolver(f: &Fixture, fetch: Arc<Pipelines>, lister: Arc<dyn Lister>) -> Reso
         Arc::clone(&f.store),
         Some(Arc::clone(&f.key)),
         None,
-        vec![
-            REMOTE
-                .trim_end_matches("/team/repo.git")
-                .split_once("https://")
-                .map(|_| "https://git.example:8443".to_owned())
-                .unwrap(),
-        ]
-        .into(),
-        Arc::from(Vec::new()),
         fetch,
         lister,
         f.dir.path().join("schedule-work"),

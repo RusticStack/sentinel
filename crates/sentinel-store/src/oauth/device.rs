@@ -238,6 +238,8 @@ pub enum Poll {
     Issued(Minted),
 }
 
+/// Unlike a replayed authorization code, a second redemption leaves the grant alone: the device code only ever travelled
+/// between the server and this client, which has lost an answer.
 pub fn poll(
     store: &Store,
     client_id: &str,

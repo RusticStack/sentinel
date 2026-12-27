@@ -1,4 +1,4 @@
-# The runner guest image (docs/runner-mode.md#a-runner-in-a-microvm): a runner image plus the Docker
+# The runner guest image (docs/runner-images.md): a runner image plus the Docker
 # engine and the guest entry point, for workers that run runners in a Firecracker guest
 # (`[runner] sandbox = "microvm"`). The worker turns it into the guest's root filesystem as it does a
 # job's microVM image.

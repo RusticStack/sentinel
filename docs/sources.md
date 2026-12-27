@@ -40,11 +40,10 @@ remaining checkout deadline capped at 15 seconds and a 256 KiB output cap. A
 resolver that hangs, floods, exits non-zero or prints a line that is not an
 address is killed and refused; no resolver thread or process outlives the
 call. A deployment that really
-needs an internal manual destination lists its exact authorities,
-comma-separated, in `SENTINEL_MANUAL_DESTINATIONS` or as `manual_destinations`
-(configuration key and `--manual-destinations` flag, which take precedence;
-for example `https://git.corp.internal:8443`) for **both** the controller and
-the worker; a listed authority skips the check and the pin. Every
+needs an internal manual destination approves its exact authority (for example
+`https://git.corp.internal:8443`) on **both** sides: under `source_destinations`
+in the controller's [settings](configuration.md#settings), and as
+`manual_destinations` in the worker's file; a listed authority skips the check and the pin. Every
 refusal or failure of an unbound remote surfaces as one message ("the manual
 remote was refused or could not be fetched") — never Git's own stderr — so
 neither the policy nor the worker's network is an oracle. A bound
@@ -64,7 +63,7 @@ the API could not reach `ssh`, `git://` or plain HTTP.
 | Lifecycle | explicit bind/rotate/revoke with compare-and-set versions | App + installation lifecycle, checked live |
 
 Both paths are approved by the same deployment destination allowlist
-(`<data_dir>/source-destinations.json`): transport, host and explicit port,
+(`source_destinations` in the [settings](configuration.md#settings)): transport, host and explicit port,
 with no userinfo, query or fragment. A run's spec can never substitute a
 remote that is not the binding's exact URL, so neither pipeline YAML nor an
 event can point a job at somebody else's server.
@@ -81,7 +80,7 @@ binding's credential, so holding `RUN` on a bound repository is effectively
 read access to any commit that credential can fetch by hash, whether or not a
 ref is named (a caller who holds `RUN` could already submit a pipeline that
 reads the checkout). Manual runs never receive secrets
-([secrets](secrets.md#who-may-cause-a-delivery)). An ancestry check against
+([secrets](secrets.md#which-runs-get-secrets)). An ancestry check against
 the ref tip would be bypassed by omitting the ref and would refuse reruns of
 older commits, so none is made; enforcing it would be a separate,
 compatibility-reviewed change that also requires a ref on bound dispatch.
@@ -89,15 +88,14 @@ compatibility-reviewed change that also requires a ref on bound dispatch.
 ## Credentials are sealed, delivered per attempt, and never persisted
 
 The credential reference is **not** a run-spec field. It is sealed with the
-key-outside-database mechanism ([sealed storage](sealed-storage.md), the same
-`master.key` as [second-factor seeds](local-authentication.md)) and its associated data binds the ciphertext to
+key-outside-database mechanism ([sealed storage](operate.md#the-key), the same
+`master.key` as [second-factor seeds](accounts.md#sign-in)) and its associated data binds the ciphertext to
 *(tenant, repository, version)*: a row copied to another repository or tenant
 fails to open. The **version** advances on every bind, rotate and revoke, and
 mutations are compare-and-set, so two administrators cannot silently overwrite
 each other.
 
-`admin key create` provisions `<data_dir>/master.key`; a deployment that
-never binds a credential never needs it. A stolen database therefore yields no deploy token and no private key, and a
+The key is `<data_dir>/master.key`, which the first start makes. A stolen database therefore yields no deploy token and no private key, and a
 rotated credential's ciphertext is replaced, not appended to.
 
 Delivery is scoped to one attempt:
@@ -240,7 +238,7 @@ App, and a forge-associated one never falls back to a generic credential.
 
 Every controller-side fetch — worker spec delivery, event resolution and ref
 polling — rechecks the binding against the destination allowlist as it is
-*now*, not only at bind time: narrowing `source-destinations.json` stops
+*now*, not only at bind time: narrowing `source_destinations` stops
 resolution with `failed:destination_refused` and backs a poll off with the
 same reason, before any credential is minted or remote contacted. A binding
 that authorizes nothing any more — its tenant suspended, its installation
@@ -302,9 +300,8 @@ proves about it is only which tenant and repository the job belongs to:
   job meant for another runner must never start a Sentinel machine. A label set
   that names two of Sentinel's classes satisfies no one runner and is refused
   with its own reason;
-- a class is only a **request**: what the deployment actually serves is its own
-  configuration (`<data_dir>/runner-classes.json`,
-  [configuration](configuration.md#runner-classes)), and a class it does not
+- a class is only a **request**: what the deployment actually serves is a
+  [setting](configuration.md#runner-classes), and a class it does not
   serve is refused visibly rather than quietly run elsewhere.
 
 A repository therefore needs nothing new: the App association it already has is
@@ -314,7 +311,7 @@ what makes its jobs attributable, and workers with
 
 ## The one write to a repository
 
-The [runner label pull request](workflow-analysis.md#the-pull-request) is the one thing Sentinel
+The [runner label pull request](runner-mode.md#move-the-jobs) is the one thing Sentinel
 writes to a tenant's repository. The binding authorizes it as it authorizes reading: the repository
 must be bound through a live installation, and what that installation grants is read from its last
 snapshot in the transaction that records the write
@@ -327,51 +324,50 @@ These host-local commands are authorized by holding the database file, not by `-
 
 ```sh
 # A tenant-owned repository row, then its binding
-sentinel admin source create --data-dir "$DATA" --actor usr_... \
+sentinel admin source create \
   --tenant tnt_... --name app
 printf '%s' '{"binding":{"remote":"https://git.example:8443/team/repo.git",
   "allowed_refs":["refs/heads/main"],"pipeline_path":".sentinel.yml",
   "trust":"<pem>"},"credential":{"Https":{"username":"deploy","secret":"..."}},
-  "forge":null}' | sentinel admin source bind --data-dir "$DATA" \
-  --actor usr_... --repo rep_... --expected 0
-sentinel admin source show   --data-dir "$DATA" --actor usr_... --repo rep_...
-sentinel admin source revoke --data-dir "$DATA" --actor usr_... --repo rep_... --expected 1
+  "forge":null}' | sentinel admin source bind \
+  --repo rep_... --expected 0
+sentinel admin source show   --repo rep_...
+sentinel admin source revoke --repo rep_... --expected 1
 
 # The repository's intake hook secret (shown once; rotates on the next call)
-sentinel admin source hook-token --data-dir "$DATA" --actor usr_... --repo rep_...
-sentinel admin source hook-token --data-dir "$DATA" --actor usr_... --repo rep_... --revoke
+sentinel admin source hook-token --repo rep_...
+sentinel admin source hook-token --repo rep_... --revoke
 
 # Opt-in ref polling; the first poll records a baseline and admits nothing
-sentinel admin source poll --data-dir "$DATA" --actor usr_... --repo rep_... \
+sentinel admin source poll --repo rep_... \
   --interval 60s --refs 'refs/heads/main,refs/tags/v*'
-sentinel admin source poll --data-dir "$DATA" --actor usr_... --repo rep_... --disable
+sentinel admin source poll --repo rep_... --disable
 
 # GitHub App lifecycle (platform administration)
-sentinel admin source refresh-installation --data-dir "$DATA" --actor usr_... \
+sentinel admin source refresh-installation \
   --external-id 12345678 --expected 0
-sentinel admin source bind-installation   --data-dir "$DATA" --actor usr_... \
+sentinel admin source bind-installation   \
   --installation ins_... --tenant tnt_...
 # Release an installation so another tenant can bind it
-sentinel admin source unbind-installation --data-dir "$DATA" --actor usr_... \
+sentinel admin source unbind-installation \
   --installation ins_...
-sentinel admin source remove-installation --data-dir "$DATA" --actor usr_... \
+sentinel admin source remove-installation \
   --installation ins_...
 # Make an organization tenant GitHub-backed (members = whoever GitHub confirms
 # for their linked account), or app-managed again with --off
-sentinel admin source github-backing --data-dir "$DATA" --actor usr_... \
+sentinel admin source github-backing \
   --tenant tnt_... [--off]
 ```
 
 A tenant whose installation is a GitHub **organization** can be made
 GitHub-backed: its members and their per-repository access then come from
 GitHub rather than from invitations
-([GitHub sign-in](github-sign-in.md#github-backed-organizations)). That needs
+([GitHub sign-in](accounts.md#take-the-members-from-github)). That needs
 the organization permission **Members: read** on the App and the
 `organization`, `membership`, `member` and `team` webhook events.
 
-`sentinel admin intake list --data-dir "$DATA" --repo rep_… [--state …]` shows
-the newest event deliveries and `admin intake purge --older-than 7d` retires
-settled ones ([intake](intake.md)). The `post-receive` hook and its relay live
+`sentinel admin intake list --repo rep_… [--state …]` shows
+the newest event deliveries ([intake](intake.md)). The `post-receive` hook and its relay live
 in `examples/hooks/`, and `admin source poll` opts a bound repository into
 `git ls-remote` observation where no hook can be installed
 ([intake](intake.md#ref-polling)). A GitHub App installation is bound with

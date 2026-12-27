@@ -4,6 +4,7 @@ pub mod process;
 pub mod runner;
 pub mod state;
 pub mod time;
+pub mod vital;
 mod write_permissions;
 
 pub use id::{

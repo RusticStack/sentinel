@@ -17,7 +17,7 @@ use sentinel_core::{
 };
 use sentinel_link::{
     Error,
-    controller::{Controller, OrderFactor, PlacementOrder, RECONCILE_INTERVAL},
+    controller::{Controller, OrderFactor, RECONCILE_INTERVAL},
     identity::Identity,
     session::{self, Capacity, Executor, Offer},
     tls, worker,
@@ -28,6 +28,7 @@ use sentinel_store::{
     Durability, Store,
     auth::{self, Authority, NamespaceKind, provisioning},
     dispatch, runs,
+    settings::{self, PlacementOrder},
     tenancy::{self, PoolKind},
     workers,
 };
@@ -217,6 +218,16 @@ fn deployment() -> Deployment {
 }
 
 impl Deployment {
+    fn place_by(&self, order: PlacementOrder) {
+        settings::change(
+            &self.store,
+            sentinel_store::registration::Authority::HostLocal,
+            serde_json::json!({ "placement_order": order.as_str() }),
+            UnixMillis::now(),
+        )
+        .unwrap();
+    }
+
     fn controller(&self) -> &Controller {
         self.controller.as_ref().unwrap()
     }
@@ -1591,7 +1602,7 @@ fn priority_orders_free_workers_ahead_of_speed_only_when_the_policy_is_on() {
         (PlacementOrder::Priority, true),
     ] {
         let d = deployment();
-        d.controller().set_placement_order(order);
+        d.place_by(order);
         // Host 100 is idle and neutral; host 101 is saturated by work we did not place and has priority 20.
         let (ids, recorders, processes) = start_members(
             &d,
@@ -1660,7 +1671,7 @@ fn priority_orders_free_workers_ahead_of_speed_only_when_the_policy_is_on() {
 #[test]
 fn priority_cannot_bypass_ownership_capabilities_or_capacity() {
     let d = deployment();
-    d.controller().set_placement_order(PlacementOrder::Priority);
+    d.place_by(PlacementOrder::Priority);
 
     // A private pool only tenant A may use.
     let private = PoolId::new();
@@ -1804,7 +1815,7 @@ const LINUX_CONTAINER: Capabilities =
 #[test]
 fn priority_cannot_lend_a_host_the_kvm_architecture_or_os_it_lacks() {
     let d = deployment();
-    d.controller().set_placement_order(PlacementOrder::Priority);
+    d.place_by(PlacementOrder::Priority);
     let kvm = LINUX_CONTAINER
         .union(Capabilities::ISOLATION_MICROVM)
         .union(Capabilities::KVM);
@@ -1904,7 +1915,7 @@ fn the_default_picks_the_fastest_eligible_host_and_priority_never_widens_the_set
         (PlacementOrder::Priority, vec![0, 0, 1]),
     ] {
         let d = deployment();
-        d.controller().set_placement_order(order);
+        d.place_by(order);
         let (ids, recorders, processes) = start_hosts(
             &d,
             vec![

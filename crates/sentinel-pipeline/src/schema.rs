@@ -170,7 +170,7 @@ pub struct Job {
 /// A job's opt-in to reusing its own result. The key covers every declared input, the command, the declared
 /// environment, the resolved image digest and the toolchain identity, so editing anything the pipeline
 /// declares for the job changes the key; anything it does not declare is refused by the loader rather than
-/// guessed at ([cache](docs/cache.md#task-results)).
+/// guessed at.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Reuse {
     /// `hash_files` patterns: the job's declared inputs, by digest.

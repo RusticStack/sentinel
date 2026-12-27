@@ -257,7 +257,7 @@ fn mail_test(state: &State, request: &mut Request) -> Route {
     let Some(resend) = state.mail.as_ref() else {
         return not_sent(
             "not_configured",
-            "email delivery is not configured: set SENTINEL_RESEND_API_KEY_FILE and SENTINEL_EMAIL_FROM, then restart".into(),
+            "email delivery is not configured: set [mail] api_key_file and from in the controller's configuration, then restart".into(),
         );
     };
     let Some(_slot) = state.setup_mail.take() else {
@@ -372,10 +372,11 @@ fn settings(state: &State, request: &mut Request, slug: &str) -> Route {
         );
     }
     if administers && let Value::Object(map) = &mut value {
-        let domains: Vec<&str> = state
-            .auto_join
+        let rules =
+            sentinel_store::auto_join::parse(&state.store.settings().auto_join.join(",")).rules;
+        let domains: Vec<&str> = rules
             .iter()
-            .filter(|rule| rule.organization == found.slug)
+            .filter(|rule| rule.slug == found.slug)
             .map(|rule| rule.domain.as_str())
             .collect();
         map.insert(

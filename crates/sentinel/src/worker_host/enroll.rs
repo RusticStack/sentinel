@@ -24,8 +24,10 @@ use sentinel_link::{
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
-use super::{Failure, Result, at, replace, say};
-use crate::cli::EnrollArgs;
+use crate::{
+    cli::EnrollArgs,
+    host::{Failure, Result, at, replace, say},
+};
 
 const SECRET_INPUT_MAX: u64 = 4096;
 const RESPONSE_MAX: u64 = 64 << 10;

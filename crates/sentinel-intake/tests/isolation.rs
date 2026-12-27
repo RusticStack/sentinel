@@ -255,6 +255,16 @@ fn fixture() -> Fixture {
     }
 }
 
+fn approve(store: &Store, destinations: &[String]) {
+    sentinel_store::settings::change(
+        store,
+        sentinel_store::registration::Authority::HostLocal,
+        serde_json::json!({ "source_destinations": destinations }),
+        UnixMillis::now(),
+    )
+    .unwrap();
+}
+
 fn everything() -> Arc<[String]> {
     vec![AUTHORITY.to_owned(), "https://github.com".to_owned()].into()
 }
@@ -265,12 +275,11 @@ impl Fixture {
     }
 
     fn resolver_with(&self, destinations: Arc<[String]>, fetch: Arc<dyn Fetch>) -> Resolver {
+        approve(&self.store, &destinations);
         Resolver::new(
             Arc::clone(&self.store),
             Some(Arc::clone(&self.key)),
             None,
-            destinations,
-            Arc::from(Vec::new()),
             fetch,
             Arc::new(sentinel_intake::GitLister),
             self.dir.path().join(format!("work-{}", DeliveryId::new())),
@@ -602,11 +611,11 @@ fn start_poll_with(
     destinations: Arc<[String]>,
     lister: Arc<dyn Lister>,
 ) -> poll::Poll {
+    approve(&f.store, &destinations);
     sentinel_intake::Poll::start(
         Arc::clone(&f.store),
         Some(Arc::clone(&f.key)),
         None,
-        destinations,
         lister,
         f.dir.path().join(format!("poll-{}", DeliveryId::new())),
         poll::Config {

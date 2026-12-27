@@ -271,7 +271,7 @@ fn runner_mode(state: &State, request: &mut Request, slug: &str) -> Route {
         .map_err(store_error)?;
     ok(json!({
         "enabled": enabled,
-        "classes": state.runner_classes.iter().map(ToString::to_string).collect::<Vec<_>>(),
+        "classes": state.store.settings().runners.classes,
         "missing": missing,
     }))
 }
@@ -432,7 +432,7 @@ fn refused_to_create(reason: &'static str) -> ApiError {
             "one-click setup needs the web interface at the root of public_url, without a path"
         }
         _ => {
-            "create master.key (sentinel admin key create) first: the App's credentials are sealed with it"
+            "master.key is missing, and the App's credentials are sealed with it; restart the controller, which makes one"
         }
     };
     err(ErrorCode::Conflict, message).with_detail("reason", reason)

@@ -192,46 +192,48 @@ fn target(tx: &Transaction<'_>, slug: &str) -> Result<Target> {
     })
 }
 
-/// Records the rules in force. The controller calls it at every start; the stored rules, and the
-/// generation that decides who is checked again at sign-in, change only when the effective set does.
 pub fn set_rules(store: &Store, rules: &Rules) -> Result<Vec<Ignored>> {
     let rules = rules.clone();
-    store.writer().write(move |tx| {
-        let mut refused = Vec::new();
-        let mut accepted: Vec<(&str, &str)> = Vec::with_capacity(rules.len());
-        for rule in rules.iter() {
-            if let Target::Refused(reason) = target(tx, &rule.slug)? {
-                refused.push(Ignored {
-                    index: rule.index,
-                    reason,
-                });
-                continue;
-            }
-            accepted.push((rule.domain.as_str(), rule.slug.as_str()));
+    store.writer().write(move |tx| record(tx, &rules))
+}
+
+/// Records the rules in force and returns those no organization can follow. The generation that decides who is checked
+/// again at sign-in changes only when the effective set does.
+pub(crate) fn record(tx: &Transaction<'_>, rules: &Rules) -> Result<Vec<Ignored>> {
+    let mut refused = Vec::new();
+    let mut accepted: Vec<(&str, &str)> = Vec::with_capacity(rules.len());
+    for rule in rules.iter() {
+        if let Target::Refused(reason) = target(tx, &rule.slug)? {
+            refused.push(Ignored {
+                index: rule.index,
+                reason,
+            });
+            continue;
         }
-        accepted.sort_unstable();
-        let stored: Vec<(String, String)> = tx
-            .prepare_cached("SELECT domain, slug FROM auto_join_domains ORDER BY domain")?
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
-            .collect::<std::result::Result<_, _>>()?;
-        let unchanged = stored.len() == accepted.len()
-            && stored
-                .iter()
-                .zip(&accepted)
-                .all(|((d, s), (ad, asl))| d == ad && s == asl);
-        if unchanged {
-            return Ok(refused);
-        }
-        tx.execute("DELETE FROM auto_join_domains", [])?;
-        for (domain, slug) in accepted {
-            tx.execute(
-                "INSERT INTO auto_join_domains(domain, slug) VALUES (?1, ?2)",
-                params![domain, slug],
-            )?;
-        }
-        tx.execute("UPDATE auto_join_state SET generation = generation + 1", [])?;
-        Ok(refused)
-    })
+        accepted.push((rule.domain.as_str(), rule.slug.as_str()));
+    }
+    accepted.sort_unstable();
+    let stored: Vec<(String, String)> = tx
+        .prepare_cached("SELECT domain, slug FROM auto_join_domains ORDER BY domain")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<std::result::Result<_, _>>()?;
+    let unchanged = stored.len() == accepted.len()
+        && stored
+            .iter()
+            .zip(&accepted)
+            .all(|((d, s), (ad, asl))| d == ad && s == asl);
+    if unchanged {
+        return Ok(refused);
+    }
+    tx.execute("DELETE FROM auto_join_domains", [])?;
+    for (domain, slug) in accepted {
+        tx.execute(
+            "INSERT INTO auto_join_domains(domain, slug) VALUES (?1, ?2)",
+            params![domain, slug],
+        )?;
+    }
+    tx.execute("UPDATE auto_join_state SET generation = generation + 1", [])?;
+    Ok(refused)
 }
 
 const JOINED_ROLE: Role = Role::Reader;

@@ -46,7 +46,7 @@ invalidation*:
   hits while the tool decides per input what to rebuild. Tools that
   decide by time (Cargo, Maven, make) can, because restored files and
   unchanged sources get the times they had
-  ([file times](cache.md#file-times)).
+  ([file times](cache.md#what-happens-in-a-job)).
 
 ## Environment wiring
 

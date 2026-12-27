@@ -9,7 +9,7 @@ use sentinel_protocol::{
 use sentinel_store::{
     auth as authz, classes, local_auth, lookup, mfa, notices, operations,
     registration::{self, DeploymentPolicy, InstallationBinding, Registration, TenantCreation},
-    retention, sources, tenancy, views,
+    retention, settings, sources, tenancy, views,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -131,6 +131,8 @@ pub(super) fn route(
         ) => decide(state, request, user, *action == "approve"),
         ("GET", ["api", "v1", "admin", "policy"]) => get_policy(state, request),
         ("PUT", ["api", "v1", "admin", "policy"]) => set_policy(state, request),
+        ("GET", ["api", "v1", "admin", "settings"]) => get_settings(state, request),
+        ("PATCH", ["api", "v1", "admin", "settings"]) => change_settings(state, request),
         ("GET", ["api", "v1", "admin", "pools"]) => list_pools(state, request),
         ("POST", ["api", "v1", "admin", "pools"]) => create_pool(state, request),
         ("PUT" | "DELETE", ["api", "v1", "admin", "pools", pool, "grants", slug]) => {
@@ -903,6 +905,33 @@ fn set_policy(state: &State, request: &mut Request) -> Route {
         .write(move |tx| registration::set_policy(tx, authority, policy, UnixMillis::now()))
         .map_err(store_error)?;
     ok(policy_json(policy))
+}
+
+fn get_settings(state: &State, request: &Request) -> Route {
+    platform(state, request, false)?;
+    ok(settings_json(state))
+}
+
+fn change_settings(state: &State, request: &mut Request) -> Route {
+    let who = platform(state, request, true)?;
+    let patch: Value = parse(&body(request)?)?;
+    let limits = settings::change(&state.store, who.authority(), patch, UnixMillis::now())
+        .map_err(store_error)?;
+    state.objects.set_deployment(limits);
+    ok(settings_json(state))
+}
+
+/// `sized` is what a quota nobody stated is on this disk, also while one is stated: a form shows it as what an empty field means.
+fn settings_json(state: &State) -> Value {
+    let (tenant, personal) = settings::sized(&state.store);
+    json!({
+        "settings": *state.store.settings(),
+        "defaults": settings::Settings::default(),
+        "sized": {
+            "tenant_quota_bytes": tenant,
+            "personal_quota_bytes": personal,
+        },
+    })
 }
 
 fn list_pools(state: &State, request: &Request) -> Route {
