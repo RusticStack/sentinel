@@ -2,11 +2,14 @@
 import { createContext, type ReactNode, use, useCallback, useMemo, useRef, useState } from "react";
 import type { Change } from "@/api/browser";
 import type { Loaded } from "@/api/loaded";
-import { Field } from "@/ui/field";
-import { useChange, why } from "@/ui/use-change";
-import { toast } from "@/ui/toast";
+import { Field } from "@/components/form/field";
+import { toast } from "@/components/form/messages";
+import { useChange, why } from "@/components/form/use-change";
+import { ShieldIcon } from "@/components/ui/icons";
+import { Input } from "@/components/ui/input";
 
 interface Outside {
+  slug: string;
   /** The reader administers the platform, but not this organization. */
   needed: boolean;
   read: () => string;
@@ -18,11 +21,12 @@ interface Outside {
 const Context = createContext<Outside | null>(null);
 
 /** Keeps the reason while a platform administrator goes through one organization's pages. */
-export function ReasonKeeper({ needed, children }: { needed: boolean; children: ReactNode }) {
+export function ReasonKeeper({ slug, needed, children }: { slug: string; needed: boolean; children: ReactNode }) {
   const reason = useRef("");
   const input = useRef<HTMLInputElement | null>(null);
   const value = useMemo<Outside>(
     () => ({
+      slug,
       needed,
       read: () => reason.current.trim(),
       write: (next) => {
@@ -33,7 +37,7 @@ export function ReasonKeeper({ needed, children }: { needed: boolean; children: 
         input.current = next;
       },
     }),
-    [needed],
+    [slug, needed],
   );
   return <Context value={value}>{children}</Context>;
 }
@@ -43,13 +47,19 @@ export function ReasonField() {
   const outside = use(Context);
   if (!outside?.needed) return null;
   return (
-    <div className="mb-6 max-w-2xl rounded-panel bg-warn-wash px-4 py-3">
-      <Field label="Your reason" hint="Kept in the audit with every change you make here.">
-        {(wiring) => (
-          <input {...wiring} ref={outside.register} name="reason" autoComplete="off" maxLength={100} defaultValue={outside.read()} onChange={(event) => outside.write(event.target.value)} className="field" />
-        )}
-      </Field>
-      <p className="mt-2 text-small">You administer the platform, not this organization. That is why a change here needs a reason, and a fresh proof that it is you.</p>
+    <div className="flex items-start gap-2.5 border-t bg-warn-tint px-(--gutter) py-3">
+      <ShieldIcon className="mt-0.5 size-4 shrink-0 text-warn" />
+      <div className="grid min-w-0 flex-1 gap-x-8 gap-y-3 lg:grid-cols-[minmax(0,1fr)_minmax(0,24rem)]">
+        <div className="max-w-[72ch]">
+          <p className="font-medium">You administer the platform, not {outside.slug}</p>
+          <p className="text-muted-foreground">Every change here needs your reason, which the audit keeps, and a fresh proof that it is you.</p>
+        </div>
+        <Field label="Your reason">
+          {(wiring) => (
+            <Input {...wiring} ref={outside.register} name="reason" autoComplete="off" maxLength={100} defaultValue={outside.read()} onChange={(event) => outside.write(event.target.value)} />
+          )}
+        </Field>
+      </div>
     </div>
   );
 }

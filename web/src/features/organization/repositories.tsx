@@ -8,7 +8,7 @@ import { Field } from "@/ui/field";
 import { type Problems, useForm } from "@/ui/form";
 import { Choices, Form } from "@/ui/form-parts";
 import { useChange, why } from "@/ui/use-change";
-import { memberName } from "./members";
+import { memberName } from "./words";
 import { useAccessChange } from "./reason";
 
 export function CreateRepository({ slug }: { slug: string }) {
