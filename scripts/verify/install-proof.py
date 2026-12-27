@@ -399,7 +399,7 @@ class Proof:
             os.chmod(work, 0o755)
             self.git_server()
             both = (self.work, self.record, base)
-            self.server = Machine(*both, "controller", SERVER, 2210, self.args.tcg, forwards=[(443, 443), (7443, 7443)])
+            self.server = Machine(*both, "controller", SERVER, 2210, self.args.tcg, forwards=[(443, 443), (7443, 7443)], memory=1536 if self.args.tcg else 4096)
             # QEMU makes the network when the first machine starts.
             time.sleep(1)
             memory = 2048 if self.args.tcg else 6144
@@ -702,7 +702,7 @@ class Proof:
     def unpack(self, name: str):
         archive = next((Path("/data") / name).glob("*-linux-server.tar.gz"))
         self.server.put(archive, archive.name)
-        self.server.ok(f"rm -rf {name} && mkdir {name} && tar -xzf {archive.name} -C {name} --strip-components=1")
+        self.server.ok(f"rm -rf {name} && mkdir {name} && tar -xzf {archive.name} -C {name} --strip-components=1 && sync")
 
     def release(self) -> str:
         return self.server.ok("readlink /opt/sentinel/current").strip().rsplit("/", 1)[-1]
