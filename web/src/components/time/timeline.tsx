@@ -197,14 +197,14 @@ function JobRow({ line, row, run, axis, at, plan, lines, onRerun, onCancel }: { 
   const took = bar.end !== null && bar.start !== null ? bar.end - bar.start : null;
   const late = useOverTime((now) => (live && overUsual(now - since, job.usual_ms) !== null ? 1 : 0), live) === 1;
   const over = late || (job.state === "passed" && overUsual(took, job.usual_ms) !== null);
-  const act = job.terminal ? onRerun && job.attempt && !["passed", "skipped"].includes(job.state) && (() => onRerun(job)) : onCancel && !job.cancel_requested && (() => onCancel(job));
+  const act = job.terminal ? onRerun && job.attempt && !["passed", "skipped"].includes(job.state) && (() => onRerun(job)) : onCancel && (() => onCancel(job));
   return (
     <TreeGridRow row={line} className={cn(ROW, COLUMNS, "min-h-9 cursor-default md:h-9")}>
       <div role="rowheader" className={cn("flex h-9 min-w-0 items-center gap-2 pr-2 md:pr-3", cell ? "pl-[calc(var(--gutter)+0.75rem)]" : "pl-[calc(var(--gutter)-0.5rem)]")}>
         {children ? <Indicator /> : <span className="w-5 shrink-0" />}
         {live ? <LiveGlyph state={job.state} since={since} usual={job.usual_ms} label /> : <StateGlyph state={job.state} label />}
         {/* What does not fit beside the name goes to a second line that nobody sees. */}
-        <span className="flex h-5 min-w-0 flex-1 flex-wrap items-center gap-x-2 overflow-hidden">
+        <span className={cn("flex h-5 min-w-0 flex-1 flex-wrap items-center gap-x-2 overflow-hidden", act ? "md:group-focus-within/row:mr-6 md:group-hover/row:mr-6" : "")}>
           {job.attempt ? (
             <Link href={logHref(run.id, job.attempt, job.failure?.log_seq ? { seq: job.failure.log_seq } : undefined)} tabIndex={-1} title={job.name} className={cn("h-5 max-w-full underline-offset-3 hover:underline", cell ? "flex text-xs leading-5" : "truncate font-medium")}>
               {cell ? <Cell label={label} /> : label}
@@ -214,6 +214,7 @@ function JobRow({ line, row, run, axis, at, plan, lines, onRerun, onCancel }: { 
               {cell ? <Cell label={label} /> : label}
             </span>
           )}
+          {job.cancel_requested && live ? <span className="h-5 text-xs leading-5 text-faint">canceling</span> : null}
           {job.fence > 1 && job.attempt ? <span className="h-5 text-xs leading-5 text-faint">attempt {job.fence}</span> : null}
           {!cell && job.worker ? (
             <span className={cn("ml-auto h-5 max-w-full truncate text-xs leading-5 text-faint max-lg:hidden", act ? "group-focus-within/row:invisible group-hover/row:invisible" : "")} title={`Ran on ${job.worker.name}`}>
@@ -228,6 +229,7 @@ function JobRow({ line, row, run, axis, at, plan, lines, onRerun, onCancel }: { 
             aria-label={job.terminal ? `Run ${job.name} again` : `Cancel ${job.name}`}
             data-tip={job.terminal ? "Run again" : "Cancel"}
             onClick={act}
+            disabled={!job.terminal && job.cancel_requested}
             tabIndex={stop}
             className="absolute left-[calc(var(--name)-2.25rem)] opacity-0 group-focus-within/row:opacity-100 group-hover/row:opacity-100 max-md:static max-md:-my-0.5 max-md:-mr-2 max-md:opacity-100 pointer-coarse:opacity-100"
           >

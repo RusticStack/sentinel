@@ -64,9 +64,11 @@ TasksMax=4096
 LimitNOFILE=65536
 LimitCORE=0
 
-# Sandbox. Only what rootless Podman provably tolerates (docs/deployment.md lists
-# each directive left out and what broke). Seccomp-based directives are not set
-# on purpose: the filter would be inherited by every job process through conmon.
+# Sandbox. Only what rootless Podman tolerates. NoNewPrivileges would disable the
+# setuid helpers, PrivateDevices, the Protect* kernel switches and
+# RestrictNamespaces break its namespaces, and ProtectHome=yes hides /run/user.
+# SystemCallFilter, MemoryDenyWriteExecute and RestrictAddressFamilies are seccomp
+# filters, which every job process would inherit through conmon.
 # The bounding set holds what the setuid newuidmap/newgidmap helpers need to
 # write a user namespace's id maps, and nothing else.
 CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_DAC_OVERRIDE CAP_SYS_ADMIN

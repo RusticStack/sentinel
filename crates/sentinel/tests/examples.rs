@@ -20,10 +20,11 @@ fn sentinel(args: &[&str]) -> std::process::Output {
 }
 
 fn enabled(role: &str) -> bool {
-    match role {
-        "server" => cfg!(feature = "server"),
-        _ => cfg!(feature = "worker"),
-    }
+    [
+        ("server", cfg!(feature = "server")),
+        ("worker", cfg!(feature = "worker")),
+    ]
+    .contains(&(role, true))
 }
 
 /// Checks `text` as a configuration for `role` and returns the diagnostic on failure.
@@ -90,7 +91,7 @@ fn every_commented_setting_in_the_examples_is_a_known_key() {
         let text = enable_commented_settings(&fs::read_to_string(example(file)).unwrap());
         if let Err(error) = check(role, &text) {
             assert!(
-                !error.contains("invalid configuration"),
+                !error.contains("configuration file, line"),
                 "examples/{file} has a commented setting the parser rejects: {error}"
             );
         }
@@ -753,11 +754,14 @@ fn check_containerfile_web(
     }
     let script = unit
         .lines()
-        .find_map(|line| line.strip_prefix("ExecStart=/usr/bin/node "))
-        .ok_or("the unit has no ExecStart through node")?;
-    if last("ENTRYPOINT ")
-        != Some(format!("ENTRYPOINT [\"/usr/local/bin/node\", \"{script}\"]").as_str())
-    {
+        .find_map(|line| {
+            line.strip_prefix(
+                "ExecStart=/opt/sentinel/current/web/bin/node /opt/sentinel/current/web/",
+            )
+        })
+        .ok_or("the unit has no ExecStart through the release's node")?;
+    let entry = format!("ENTRYPOINT [\"/usr/local/bin/node\", \"/opt/sentinel/web/{script}\"]");
+    if last("ENTRYPOINT ") != Some(entry.as_str()) {
         return Err(format!("ENTRYPOINT does not run {script} like the unit"));
     }
     let ignored: Vec<&str> = dockerignore.lines().map(str::trim).collect();
@@ -790,7 +794,7 @@ fn the_server_package_ships_every_web_example() {
     let script = repo_file("scripts/release/package.sh");
     let expected = script
         .lines()
-        .find(|line| line.trim_start().starts_with("server) echo"))
+        .find(|line| line.contains("echo") && line.contains("examples/server.toml"))
         .expect("the expected-entries line of the server package");
     let call = script
         .lines()
@@ -966,12 +970,12 @@ fn a_loosened_containerfile_web_is_refused() {
         file.replacen(from, to, 1)
     };
     refused(
-        &change("node:22.22.1-slim", "node:latest"),
+        &change("node:26.15.1-slim", "node:latest"),
         &ignore,
         "exact",
     );
     refused(
-        &change("node:22.22.1-slim", "node:20.11.0-slim"),
+        &change("node:26.15.1-slim", "node:20.11.0-slim"),
         &ignore,
         "older than 22",
     );

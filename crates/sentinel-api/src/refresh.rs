@@ -41,9 +41,7 @@ impl Refresh {
     pub(crate) fn start(store: Weak<Store>) -> std::io::Result<Refresh> {
         let shared = Arc::new(Shared::default());
         let thread = Arc::clone(&shared);
-        std::thread::Builder::new()
-            .name("sentinel-api-member-refresh".into())
-            .spawn(move || run(&thread, &store))?;
+        sentinel_core::vital::spawn("sentinel-api-member-refresh", move || run(&thread, &store))?;
         Ok(Refresh { shared })
     }
 

@@ -1,7 +1,7 @@
 #![cfg(target_os = "linux")]
 
 //! The vertical slice under the isolation of the run: rootless containers, or Firecracker microVMs with
-//! `SENTINEL_MICROVM_TESTS=1` (see `support/isolation.rs`; TODO M04's gate).
+//! `SENTINEL_MICROVM_TESTS=1` (see `support/isolation.rs`).
 
 #[path = "support/isolation.rs"]
 mod isolation;
@@ -287,8 +287,8 @@ fn the_vertical_slice_survives_cancel_network_loss_and_controller_restart() {
             worker: worker_id,
             hello: Hello {
                 protocol_min: ProtocolVersion(1),
-                protocol_max: ProtocolVersion(4),
-                capabilities: Capabilities::REQUIRED,
+                protocol_max: sentinel_protocol::negotiate::SUPPORTED_MAX,
+                capabilities: Capabilities::REQUIRED.union(Capabilities::OS_LINUX),
                 arch: Arch::X86_64,
                 software: "test".into(),
             },

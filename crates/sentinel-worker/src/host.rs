@@ -1,4 +1,4 @@
-//! What the worker's host can run (plan 16.8, runtime selection).
+//! What the worker's host can run.
 
 use std::fmt;
 

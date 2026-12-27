@@ -195,6 +195,7 @@ pub fn finish(
 // Linking needs recent proof of presence: a stolen cookie must not attach an attacker's account. The proof is
 // the session row itself, read in the transaction that links, so a session revoked or stamped out of its window
 // after the request was identified attaches nothing (`Authority::require_fresh`).
+// There is no host-local counterpart on purpose: whoever could name a subject could sign in as anybody.
 pub fn link(
     store: &Store,
     authority: Authority,

@@ -1,3 +1,6 @@
+//! Rootless Podman, the container side of [`crate::sandbox`]. No pipeline key loosens the baseline every container gets.
+//! The main process is a keepalive and steps are `podman exec`s beside it, so an image has to provide `/bin/sh`.
+
 use std::{
     os::unix::process::CommandExt,
     path::Path,
@@ -114,14 +117,36 @@ fn private_dirs(dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// What Podman finds its programs, storage and service manager by. It gets nothing else of the worker's environment:
+/// Podman hands proxy settings, a service's notify socket and, before 5.8.4, any variable an image names to the
+/// container.
+const PODMAN_ENV: [&str; 12] = [
+    "PATH",
+    "HOME",
+    "USER",
+    "TMPDIR",
+    "XDG_RUNTIME_DIR",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "DBUS_SESSION_BUS_ADDRESS",
+    "CONTAINERS_CONF",
+    "CONTAINERS_CONF_OVERRIDE",
+    "CONTAINERS_STORAGE_CONF",
+    "CONTAINERS_REGISTRIES_CONF",
+];
+
 /// The runtime's own warnings would otherwise land in the job's stderr frames, where they read as the job's output
 /// (a host without a systemd user session makes podman warn about its cgroup manager on every invocation). Errors
 /// still print, and the worker's own diagnostics are read from the command it ran, never from the job's stream.
 fn podman() -> Command {
     let mut cmd = Command::new("podman");
     cmd.arg("--log-level=error");
-    cmd.env_remove("DOCKER_HOST");
-    cmd.env_remove("REGISTRY_AUTH_FILE");
+    cmd.env_clear();
+    cmd.envs(
+        PODMAN_ENV
+            .iter()
+            .filter_map(|name| Some((name, std::env::var_os(name)?))),
+    );
     cmd
 }
 
@@ -372,6 +397,8 @@ pub fn pull(
     pull_checked(image, authfile, store, timeout, cancel, true)
 }
 
+/// A credentialed pull, and any into a private store, asks the registry even for an image it holds: a warm digest must
+/// not skip the tenant's authorization. For an anonymous one that would only spend a round trip and the rate limit.
 pub fn registry_check_needed(anonymous: bool, store: &Store) -> bool {
     !(anonymous && *store == Store::Shared)
 }
@@ -413,6 +440,8 @@ pub fn pull_checked(
 /// A job container's network. `None` is loopback only. `Egress` is outbound through rootless pasta with the
 /// gateway-to-host mapping off, so the container cannot reach the worker host's loopback services; an
 /// operator grants it per worker (`job_network = "egress"`) for trusted code that fetches dependencies.
+/// Every other address the worker account can reach stays reachable, other hosts on its networks included. A microVM
+/// also refuses the host's own addresses and the controller's link ([`crate::microvm::net`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Network {
     #[default]
@@ -450,6 +479,7 @@ impl Limits {
 /// A container's main process: ends on `TERM`, or `$1` seconds after it started. It waits in one `sleep` for all of
 /// that time, because a shell that has to fork while the job holds every process slot exits, and takes the container
 /// with it. `Container::clear_strays` kills that `sleep` with the rest, so it is started again for what is left.
+/// The time bound ends a container whose worker died and did not come back to remove it.
 pub(crate) const KEEPALIVE: &str = "trap 'exit 0' TERM INT; \
     read -r now _ </proc/uptime; end=$((${now%%.*}+$1)); \
     while read -r now _ </proc/uptime; left=$((end-${now%%.*})); [ \"$left\" -gt 0 ]; do \
@@ -628,6 +658,8 @@ impl Container {
     }
 }
 
+/// `TERM` to the steps, then the whole container after `grace`. The keepalive is spared: when it ends the runtime kills
+/// everything at once, and no step would have its grace period.
 pub fn terminate_named(name: &str, store: &Store, grace: Duration) -> Result<Terminated> {
     let (init, cgroup) = match inspect_named(name, store) {
         Ok(found) => found,
@@ -759,6 +791,7 @@ impl Container {
                 "no-new-privileges",
                 "--ulimit",
                 "core=0:0",
+                // An image's own entry point would take the keepalive for its arguments.
                 "--entrypoint",
                 "/bin/sh",
                 "--workdir",
@@ -885,6 +918,8 @@ impl Container {
             Some(dir) => format!("{WORKSPACE_MOUNT}/{dir}"),
             None => WORKSPACE_MOUNT.to_owned(),
         });
+        // The worker's variables come last and win, so a pipeline cannot spoof them. No secret may come this way:
+        // Podman writes the environment of an exec to disk.
         for (k, v) in step.env.iter().chain(extra) {
             cmd.arg("--env").arg(format!("{k}={v}"));
         }
@@ -893,6 +928,7 @@ impl Container {
         let timeout = Duration::from_secs(step.timeout_secs.max(1));
         match process::run_with(cmd, deadline(timeout), "step", sink) {
             Ok(mut output) => Ok(Exit {
+                // Podman reports a signal as 128 + n, so a step that exits with such a code itself reads as signaled.
                 signal: output.code.filter(|c| *c > 128).map(|c| c - 128),
                 code: output.code.filter(|c| *c <= 128),
                 timed_out: false,
@@ -900,6 +936,8 @@ impl Container {
                 stderr: std::mem::take(&mut output.stderr),
             }),
             Err(Error::Timeout(_)) => {
+                // Ending the `podman exec` client does not end the step, so the container is stopped. Nothing runs in
+                // it after that, a finalizer included.
                 if let Ok(kills) = self.oom_kills() {
                     let _ = self.oom_at_stop.set(kills);
                 }
@@ -918,6 +956,8 @@ impl Container {
 
     /// How many processes the kernel killed for memory so far. A container that ended with one of them has no count
     /// left: it answers more than any earlier count.
+    /// Read on the host where its cgroup is visible: the memory that caused a kill can still be charged, and a process
+    /// started inside to read the count could be the next victim.
     pub fn oom_kills(&self) -> Result<u64> {
         if let Some(kills) = self.oom_at_stop.get() {
             return Ok(*kills);
@@ -1199,27 +1239,6 @@ mod tests {
             args,
             vec!["--log-level=error".to_owned()],
             "the global flag precedes every subcommand, so no invocation warns into the step's stream"
-        );
-    }
-
-    #[test]
-    fn ordinary_podman_commands_remove_daemon_override() {
-        let cmd = podman();
-        let overrides: Vec<(String, Option<String>)> = cmd
-            .get_envs()
-            .map(|(name, value)| {
-                (
-                    name.to_string_lossy().into_owned(),
-                    value.map(|v| v.to_string_lossy().into_owned()),
-                )
-            })
-            .collect();
-        assert_eq!(
-            overrides,
-            vec![
-                ("DOCKER_HOST".to_owned(), None),
-                ("REGISTRY_AUTH_FILE".to_owned(), None),
-            ]
         );
     }
 

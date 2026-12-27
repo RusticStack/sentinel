@@ -151,8 +151,8 @@ impl StoreFixture {
                         fingerprint: Secret::generate().digest(),
                         name: "w",
                         negotiated: Negotiated {
-                            protocol: ProtocolVersion(4),
-                            capabilities: Capabilities::REQUIRED,
+                            protocol: ProtocolVersion(1),
+                            capabilities: Capabilities::REQUIRED.union(Capabilities::OS_LINUX),
                             arch: Arch::X86_64,
                         },
                     },
@@ -164,7 +164,7 @@ impl StoreFixture {
                     Capacity {
                         cpu_millis: 4_000,
                         memory_bytes: 8 << 30,
-                        disk_bytes: 0,
+                        disk_bytes: 64 << 30,
                     },
                 )
             })
@@ -227,21 +227,6 @@ fn refresh() {
 fn age(path: &std::path::Path, by: Duration) {
     let file = fs::File::options().write(true).open(path).unwrap();
     file.set_modified(SystemTime::now() - by).unwrap();
-}
-
-fn find_manifest_file(root: &std::path::Path) -> std::path::PathBuf {
-    let mut stack = vec![root.join("manifests")];
-    while let Some(dir) = stack.pop() {
-        for entry in fs::read_dir(&dir).unwrap().flatten() {
-            let path = entry.path();
-            if entry.file_type().unwrap().is_dir() {
-                stack.push(path);
-            } else {
-                return path;
-            }
-        }
-    }
-    panic!("no manifest file found");
 }
 
 #[test]
@@ -700,93 +685,35 @@ fn an_active_reader_keeps_the_object_alive() {
 }
 
 #[test]
-fn an_unindexed_manifest_suspends_the_tenants_reclaim() {
-    let mut fx = fixture();
-    fx.put(b"suspended");
-    fx.conn
-        .execute(
-            "INSERT INTO manifests(tenant_id, kind, name, version, digest, entries,
-                 payload_len, created_ms, refs_indexed)
-             VALUES (?1, 0, ?2, 1, ?3, 0, 0, ?4, 0)",
-            rusqlite::params![
-                fx.tenant.as_bytes().as_slice(),
-                b"ghost".as_slice(),
-                vec![0u8; 32],
-                NOW.0,
-            ],
-        )
-        .unwrap();
-    let later = UnixMillis(UnixMillis::now().0 + objects::UNREFERENCED_GRACE_MS + 1);
-    let tx = fx.conn.transaction().unwrap();
-    assert_eq!(fx.objects.index_refs(&tx, 256).unwrap(), 0);
-    assert_eq!(fx.objects.reclaim(&tx, later, 256).unwrap().objects, 0);
-    tx.commit().unwrap();
-    fx.conn
-        .execute("DELETE FROM manifests WHERE refs_indexed = 0", [])
-        .unwrap();
-    let tx = fx.conn.transaction().unwrap();
-    assert_eq!(fx.objects.reclaim(&tx, later, 256).unwrap().objects, 1);
-    tx.commit().unwrap();
-}
-
-#[test]
-fn index_refs_backfills_edges_and_retirement_releases_them() {
+fn an_object_is_reclaimed_once_the_last_manifest_naming_it_is_retired() {
     let mut fx = fixture();
     let digest = fx.put(b"manifest body");
     let tx = fx.conn.transaction().unwrap();
-    fx.objects
-        .commit_manifest(
-            &tx,
-            fx.tenant,
-            Kind::Artifact,
-            "m",
-            &[entry("f", digest, 13)],
-        )
-        .unwrap();
-    tx.commit().unwrap();
-
-    let v1 = find_manifest_file(fx.dir.path());
-    let v2 = v1.with_file_name("2");
-    fs::copy(&v1, &v2).unwrap();
-    fx.conn
-        .execute(
-            "INSERT INTO manifests(tenant_id, kind, name, version, digest, entries,
-                 payload_len, created_ms, refs_indexed)
-             SELECT tenant_id, kind, name, 2, digest, entries, payload_len,
-                    created_ms, 0 FROM manifests WHERE version = 1",
-            [],
-        )
-        .unwrap();
-
+    for _ in 0..2 {
+        fx.objects
+            .commit_manifest(
+                &tx,
+                fx.tenant,
+                Kind::Artifact,
+                "m",
+                &[entry("f", digest, 13)],
+            )
+            .unwrap();
+    }
     let later = UnixMillis(UnixMillis::now().0 + objects::UNREFERENCED_GRACE_MS + 1);
-    let tx = fx.conn.transaction().unwrap();
-    assert_eq!(fx.objects.reclaim(&tx, later, 256).unwrap().objects, 0);
-    tx.commit().unwrap();
-
-    let tx = fx.conn.transaction().unwrap();
-    assert_eq!(fx.objects.index_refs(&tx, 256).unwrap(), 1);
-    tx.commit().unwrap();
-    let edges: i64 = fx
-        .conn
-        .query_row("SELECT COUNT(*) FROM manifest_refs", [], |r| r.get(0))
-        .unwrap();
-    assert_eq!(edges, 2);
-
-    let tx = fx.conn.transaction().unwrap();
-    assert_eq!(fx.objects.reclaim(&tx, later, 256).unwrap().objects, 0);
-    for version in [1u64, 2] {
-        let path = fx
+    for (version, reclaimed) in [(1u64, 0), (2, 1)] {
+        assert_eq!(fx.objects.reclaim(&tx, later, 256).unwrap().objects, 0);
+        let retired = fx
             .objects
             .retire_manifest(&tx, fx.tenant, Kind::Artifact, "m", version)
             .unwrap()
             .unwrap();
-        fs::remove_file(path.path()).unwrap();
+        fs::remove_file(retired.path()).unwrap();
+        assert_eq!(
+            fx.objects.reclaim(&tx, later, 256).unwrap().objects,
+            reclaimed
+        );
     }
-    let edges: i64 = tx
-        .query_row("SELECT COUNT(*) FROM manifest_refs", [], |r| r.get(0))
-        .unwrap();
-    assert_eq!(edges, 0);
-    assert_eq!(fx.objects.reclaim(&tx, later, 256).unwrap().objects, 1);
     tx.commit().unwrap();
 }
 
@@ -967,14 +894,10 @@ fn log_sweep_removes_released_logs_and_spares_open_writers() {
     logs.append(run, job, done, &frame).unwrap();
     logs.finish(run, job, done, 1, &[]).unwrap();
     logs.append(run, job, held, &frame).unwrap();
-    let legacy_id = sentinel_core::AttemptId::new();
-    let legacy = temp.path().join("logs").join(format!("{legacy_id}.log"));
-    fs::write(&legacy, b"old flat log").unwrap();
 
     let swept = logs.sweep_dirs(256, |_| true).unwrap();
-    assert_eq!(swept, 2);
+    assert_eq!(swept, 1);
     assert!(!logs.attempt_dir(run, job, done).exists());
-    assert!(!legacy.exists());
     assert!(logs.attempt_dir(run, job, held).exists());
 }
 
@@ -1089,130 +1012,6 @@ fn a_seal_recovers_the_renamed_but_uncommitted_upload() {
         .read(&fx.conn, fx.tenant, digest, &mut out)
         .unwrap();
     assert_eq!(out, body);
-}
-
-#[test]
-fn migration_27_upgrades_a_populated_database() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut conn = Connection::open(dir.path().join("m.sqlite")).unwrap();
-    conn.execute_batch("PRAGMA foreign_keys=ON").unwrap();
-    conn.execute_batch(
-        "CREATE TABLE schema_migrations(
-            version INTEGER PRIMARY KEY, applied_ms INTEGER NOT NULL)",
-    )
-    .unwrap();
-    for &(version, sql) in sentinel_store::schema::MIGRATIONS {
-        if version > 26 {
-            break;
-        }
-        let tx = conn.transaction().unwrap();
-        tx.execute_batch(sql).unwrap();
-        tx.execute(
-            "INSERT INTO schema_migrations(version, applied_ms) VALUES (?1, 0)",
-            [version],
-        )
-        .unwrap();
-        tx.commit().unwrap();
-    }
-
-    let tenant = TenantId::new();
-    let tid = tenant.as_bytes().to_vec();
-    let object = [9u8; 32];
-    let open_upload = sentinel_core::UploadId::new().as_bytes().to_vec();
-    let done_upload = sentinel_core::UploadId::new().as_bytes().to_vec();
-    let tx = conn.transaction().unwrap();
-    tx.execute(
-        "INSERT INTO tenants(id, slug, created_ms) VALUES (?1, 'acme', 0)",
-        [&tid],
-    )
-    .unwrap();
-    tx.execute(
-        "INSERT INTO objects(tenant_id, digest, len, created_ms)
-         VALUES (?1, ?2, 40, 0)",
-        rusqlite::params![tid, object.as_slice()],
-    )
-    .unwrap();
-    for (id, declared, state) in [
-        (open_upload.as_slice(), 70i64, 0i64),
-        (done_upload.as_slice(), 999, 1),
-    ] {
-        tx.execute(
-            "INSERT INTO uploads(id, tenant_id, declared_len, state_code, ranges,
-                 received, expires_ms, created_ms)
-             VALUES (?1, ?2, ?3, ?4, X'', 0, 0, 0)",
-            rusqlite::params![id, tid, declared, state],
-        )
-        .unwrap();
-    }
-    tx.execute(
-        "INSERT INTO manifests(tenant_id, kind, name, version, digest, entries,
-             payload_len, created_ms)
-         VALUES (?1, 0, 'm', 1, ?2, 1, 40, 0)",
-        rusqlite::params![tid, object.as_slice()],
-    )
-    .unwrap();
-    assert!(
-        tx.execute("DELETE FROM objects WHERE tenant_id = ?1", [&tid])
-            .is_err()
-    );
-    tx.commit().unwrap();
-
-    sentinel_store::migrate(&mut conn).unwrap();
-
-    let owed: i64 = conn
-        .query_row(
-            "SELECT bytes FROM tenant_usage WHERE tenant_id = ?1",
-            [&tid],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(owed, 110);
-    let flagged: i64 = conn
-        .query_row(
-            "SELECT refs_indexed FROM manifests WHERE tenant_id = ?1",
-            [&tid],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(flagged, 0);
-    conn.execute(
-        "UPDATE manifests SET refs_indexed = 1 WHERE tenant_id = ?1",
-        [&tid],
-    )
-    .unwrap();
-    assert!(
-        conn.execute(
-            "UPDATE manifests SET payload_len = 0 WHERE tenant_id = ?1",
-            [&tid]
-        )
-        .is_err()
-    );
-    assert!(
-        conn.execute("UPDATE objects SET len = 0 WHERE tenant_id = ?1", [&tid])
-            .is_err()
-    );
-    conn.execute(
-        "INSERT INTO object_leases(tenant_id, digest, holder, until_ms,
-             created_ms) VALUES (?1, ?2, 'h', 0, 0)",
-        rusqlite::params![tid, object.as_slice()],
-    )
-    .unwrap();
-    conn.execute("DELETE FROM objects WHERE tenant_id = ?1", [&tid])
-        .unwrap();
-    let leases: i64 = conn
-        .query_row("SELECT COUNT(*) FROM object_leases", [], |r| r.get(0))
-        .unwrap();
-    assert_eq!(leases, 0);
-    let owed: i64 = conn
-        .query_row(
-            "SELECT bytes FROM tenant_usage WHERE tenant_id = ?1",
-            [&tid],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(owed, 70);
-    conn.execute("DELETE FROM manifests WHERE tenant_id = ?1", [&tid])
-        .unwrap();
 }
 
 #[test]

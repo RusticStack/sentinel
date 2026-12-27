@@ -1,6 +1,6 @@
 "use client";
 import { useRouter } from "next/navigation";
-import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
+import { lazy, type ReactNode, Suspense, useEffect, useMemo, useRef, useState } from "react";
 import type { RunDetails } from "@/api/aggregate";
 import { explain, post } from "@/api/browser";
 import type { Loaded } from "@/api/loaded";
@@ -8,6 +8,7 @@ import type { Artifact, Job, Pipeline, Rerun, Run, RunEvent } from "@/api/types"
 import { going } from "@/components/shell/going";
 import { useShortcut } from "@/components/shell/keys";
 import { TopBar } from "@/components/shell/top-bar";
+import { NotLive } from "@/components/time/elapsed";
 import { forecast } from "@/components/time/forecast";
 import type { Filter } from "@/components/time/rows";
 import { countOf } from "@/components/time/rows";
@@ -20,6 +21,7 @@ import type { Excerpt } from "@/features/runs/excerpt";
 import { cellOf, failureGroups, MATRIX } from "@/features/runs/failures";
 import { placeOf, refOf, titleOf, tookOf } from "@/features/runs/names";
 import type { Tail } from "@/features/runs/tail";
+import type { Late } from "@/server/late";
 import { type RunLink, useFreshDetails, useRun, useSteps } from "@/features/runs/use-run";
 import { useOverTime } from "@/lib/clock";
 import { duration } from "@/lib/format";
@@ -37,12 +39,6 @@ import { Section } from "./section";
 
 const Confirm = lazy(() => import("@/ui/confirm"));
 const ArtifactDialog = lazy(() => import("./artifact-dialog"));
-
-/** What the server had in time is in `now`; what it had not comes after the page, in `later`. */
-export interface Late<T> {
-  now: T | null;
-  later: Promise<T> | null;
-}
 
 function useLate<T>({ now, later }: Late<T>): T | null {
   const [came, setCame] = useState(now);
@@ -133,7 +129,7 @@ export function RunView({ initial, details: late, excerpt: lateExcerpt, tails }:
   const many = run.jobs.length > 12;
   // Whoever saw it end still has the last lines before them.
   const watched = !finished || !initial.finished;
-  const stale = typeof link === "object" || link === "offline" || link === "busy";
+  const stale = "refused" in link || link.since !== null;
   return (
     <div data-stale={!finished && stale ? "" : undefined} className="flex flex-1 flex-col">
       <TopBar trail={[{ label: "Runs", href: runsHref() }, { label: placeOf(run), href: runsHref({ repository: placeOf(run) }) }]} page={refOf(run)}>
@@ -152,8 +148,7 @@ export function RunView({ initial, details: late, excerpt: lateExcerpt, tails }:
       </TopBar>
 
       <div ref={band} className={cn("scroll-mt-14 border-b", failed ? "border-fail-line bg-fail-tint" : finished && look === "passed" ? "bg-pass-tint" : "")}>
-        <RunHeader run={run} finished={finished} />
-        <LinkNotice link={link} finished={finished} />
+        <RunHeader run={run} pipeline={pipeline} finished={finished} notice={outage(link, finished)} />
         {failed ? (
           <FailurePanel run={run} group={group!} pipeline={pipeline} excerpt={lines} />
         ) : finished && groups.length ? (
@@ -328,15 +323,9 @@ function Filters({ jobs, filter, onFilter }: { jobs: Job[]; filter: Filter; onFi
   );
 }
 
-function LinkNotice({ link, finished }: { link: RunLink; finished: boolean }) {
-  let text = "";
-  if (typeof link === "object") {
-    text = link.refused.status === 401 ? "Updates have stopped: your session has ended. Reload the page to sign in again." : `Updates have stopped: ${link.refused.message}.`;
-  } else if (!finished && link === "busy") text = "The controller is busy. Updates continue on their own.";
-  else if (!finished && link === "offline") text = "The controller does not answer. Connecting again; what you see may be out of date.";
-  return (
-    <p role="status" className="px-(--gutter) pb-3 text-xs text-warn empty:hidden md:pl-[calc(var(--gutter)+1.5rem)]">
-      {text}
-    </p>
-  );
+/** Why the page may be out of date. Null while it is not. */
+function outage(link: RunLink, finished: boolean): ReactNode {
+  if ("refused" in link) return link.refused.status === 401 ? "Updates have stopped: your session has ended. Reload the page to sign in again." : `Updates have stopped: ${link.refused.message}.`;
+  if (finished || link.since === null) return null;
+  return <NotLive since={link.since} busy={link.state === "busy"} />;
 }

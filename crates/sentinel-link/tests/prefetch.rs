@@ -20,7 +20,7 @@ use sentinel_link::{
 };
 use sentinel_pipeline::{PinnedSource, RunSpec, compile_str};
 use sentinel_protocol::negotiate::{
-    Arch, Availability, Capabilities, Hello, PREFETCH_MIN, Profile, ProtocolVersion,
+    Arch, Availability, Capabilities, Hello, Profile, ProtocolVersion,
 };
 use sentinel_store::{
     Durability, Store,
@@ -243,7 +243,6 @@ struct WorkerProcess {
 impl WorkerProcess {
     fn start(
         d: &Deployment,
-        protocol_max: u16,
         cpu_millis: u64,
         executor: Arc<Recorder>,
     ) -> (WorkerProcess, WorkerId) {
@@ -257,8 +256,8 @@ impl WorkerProcess {
             worker: id,
             hello: Hello {
                 protocol_min: ProtocolVersion(1),
-                protocol_max: ProtocolVersion(protocol_max),
-                capabilities: Capabilities::REQUIRED,
+                protocol_max: sentinel_protocol::negotiate::SUPPORTED_MAX,
+                capabilities: Capabilities::REQUIRED.union(Capabilities::OS_LINUX),
                 arch: Arch::X86_64,
                 software: "prefetch".into(),
             },
@@ -306,12 +305,9 @@ fn eventually(what: &str, within: Duration, mut predicate: impl FnMut() -> bool)
     }
 }
 
-fn held_for_locality(
-    d: &Deployment,
-    protocol_max: u16,
-) -> (Arc<Recorder>, JobId, Instant, Vec<WorkerProcess>) {
+fn held_for_locality(d: &Deployment) -> (Arc<Recorder>, JobId, Instant, Vec<WorkerProcess>) {
     let warm = Recorder::new(&[KEY], Duration::ZERO);
-    let (warm_process, _) = WorkerProcess::start(d, 9, 1_000, Arc::clone(&warm));
+    let (warm_process, _) = WorkerProcess::start(d, 1_000, Arc::clone(&warm));
     let filler = d.run(FILLER);
     eventually(
         "the warm worker takes the filler",
@@ -319,7 +315,7 @@ fn held_for_locality(
         || warm.offered_job(filler).is_some(),
     );
     let cold = Recorder::new(&[], Duration::from_millis(300));
-    let (cold_process, cold_id) = WorkerProcess::start(d, protocol_max, 4_000, Arc::clone(&cold));
+    let (cold_process, cold_id) = WorkerProcess::start(d, 4_000, Arc::clone(&cold));
     eventually("the cold worker connected", Duration::from_secs(20), || {
         d.controller.connected().contains(&cold_id)
     });
@@ -331,13 +327,13 @@ fn held_for_locality(
 #[test]
 fn a_hinted_worker_prefetches_and_takes_the_job_a_locality_hold_kept_from_it() {
     let d = deployment();
-    let (cold, target, queued, _processes) = held_for_locality(&d, PREFETCH_MIN.0);
+    let (cold, target, queued, _processes) = held_for_locality(&d);
     eventually("the hint", Duration::from_secs(10), || {
         !cold.hints.lock().unwrap().is_empty()
     });
     assert_eq!(
         cold.hints.lock().unwrap()[0],
-        vec![format!("alpine@{DIGEST}")],
+        vec![format!("docker.io/library/alpine@{DIGEST}")],
         "the queued job's image, name and digest"
     );
     eventually(
@@ -352,18 +348,4 @@ fn a_hinted_worker_prefetches_and_takes_the_job_a_locality_hold_kept_from_it() {
         "{waited:?}"
     );
     assert!(d.controller.stats().prefetch_hints.load(Ordering::Relaxed) >= 1);
-}
-
-#[test]
-fn a_protocol_8_worker_is_never_hinted() {
-    let d = deployment();
-    let (cold, target, _, _processes) = held_for_locality(&d, 8);
-    thread::sleep(Duration::from_secs(7));
-    assert!(cold.hints.lock().unwrap().is_empty());
-    assert!(cold.offered_job(target).is_none());
-    assert_eq!(
-        d.controller.stats().prefetch_hints.load(Ordering::Relaxed),
-        1,
-        "only the warm protocol-9 worker's opening (empty) set"
-    );
 }

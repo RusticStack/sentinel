@@ -7,7 +7,7 @@
 //! pass that looks for crossings is the API's (`sentinel_api::notices`), off the request path: usage is written
 //! by triggers from many places, so nothing on a request path can notice it without paying for every request.
 //!
-//! The line a crossing is judged against is the tenant's own soft threshold (L03's `retention::standing`), never a
+//! The line a crossing is judged against is the tenant's own soft threshold (`retention::standing`), never a
 //! second definition of it, and nothing is refused here: the thresholds themselves are the store's policy.
 
 use rusqlite::{Connection, OptionalExtension, Transaction, params};

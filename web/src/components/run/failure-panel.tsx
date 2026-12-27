@@ -132,7 +132,7 @@ function Detail({ run, group, pipeline, excerpt }: { run: Run; group: FailureGro
       ) : (
         <h2 className="mt-1 text-lg">{ending(group, pipeline, job!.name)}</h2>
       )}
-      {test ? <p className="mt-0.5 font-mono text-xs text-muted-foreground [overflow-wrap:anywhere]">{test}</p> : null}
+      {test ? <p className="mt-0.5 font-mono text-xs text-muted-foreground [font-size-adjust:ch-width_0.6] [overflow-wrap:anywhere]">{test}</p> : null}
       {jobs.length > 1 ? <Cells run={run} jobs={jobs} /> : null}
       {pending || (reason && excerpt !== null) ? <Well job={job!.name} reason={reason} excerpt={excerpt} /> : null}
       <div className="mt-3 flex flex-wrap gap-2">
@@ -194,7 +194,7 @@ function Message({ text }: { text: string }) {
       {/* The first line says it. What follows are its circumstances, in the tool's own layout. */}
       <div ref={box} className={cn("mt-1 max-w-[110ch] [overflow-wrap:anywhere]", all ? "" : "line-clamp-6")}>
         <h2 className={cn("[text-wrap:pretty]", first.length > LONG ? "text-sm font-medium" : "text-lg")}>{first}</h2>
-        {rest ? <p className="mt-0.5 font-mono text-xs leading-5 whitespace-pre-wrap text-muted-foreground">{rest}</p> : null}
+        {rest ? <p className="mt-0.5 font-mono text-xs leading-5 whitespace-pre-wrap text-muted-foreground [font-size-adjust:ch-width_0.6]">{rest}</p> : null}
       </div>
       {cut ? (
         <button type="button" className="mt-1 text-xs text-muted-foreground underline underline-offset-3 hover:text-foreground" onClick={() => setAll(!all)}>
@@ -271,7 +271,7 @@ function Well({ job, reason, excerpt }: { job: string; reason: FailureReason | n
         tabIndex={0}
         role="region"
         aria-label={excerpt?.of === "source" ? "Source around the failure" : "Output around the failure"}
-        className={cn("overflow-auto py-1.5 font-mono text-xs leading-5 -outline-offset-2!", late ? "max-md:h-44 md:min-h-(--lines)" : "")}
+        className={cn("overflow-auto py-1.5 font-mono [font-size-adjust:ch-width_0.6] text-xs leading-5 -outline-offset-2!", late ? "max-md:h-44 md:min-h-(--lines)" : "")}
         style={{ "--lines": `${count * 1.25 + 0.75}rem` } as React.CSSProperties}
       >
         {excerpt

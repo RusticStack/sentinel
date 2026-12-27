@@ -15,7 +15,7 @@ use std::{
 
 use sentinel_auth::secret::Digest;
 use sentinel_core::WorkerId;
-use sentinel_protocol::negotiate::{Hello, PROFILE_MIN, Profile};
+use sentinel_protocol::negotiate::{Hello, Profile};
 
 use crate::{
     Error, Result,
@@ -128,25 +128,23 @@ pub fn session(
         .sessions
         .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     link.set_remote_cache(config.remote_cache);
-    if link.negotiated.protocol.0 >= PROFILE_MIN.0 {
-        let mut profile = config.profile.clone();
-        if let Some((version, availability)) = executor.availability() {
-            profile.availability.images = availability.images;
-            profile.availability.cache_bytes = availability.cache_bytes;
-            link.set_availability_sent(version);
-        }
-        if let Some(source) = handle.load_source() {
-            if let Some(load) = source() {
-                profile.availability.load_ns = load;
-            }
-            link.set_load_source(source);
-        }
-        link.send_profile(&profile)?;
-        link.report_transport(&TransportStats {
-            reconnects: handle.sessions().saturating_sub(1),
-            ..TransportStats::default()
-        })?;
+    let mut profile = config.profile.clone();
+    if let Some((version, availability)) = executor.availability() {
+        profile.availability.images = availability.images;
+        profile.availability.cache_bytes = availability.cache_bytes;
+        link.set_availability_sent(version);
     }
+    if let Some(source) = handle.load_source() {
+        if let Some(load) = source() {
+            profile.availability.load_ns = load;
+        }
+        link.set_load_source(source);
+    }
+    link.send_profile(&profile)?;
+    link.report_transport(&TransportStats {
+        reconnects: handle.sessions().saturating_sub(1),
+        ..TransportStats::default()
+    })?;
     welcomed.store(true, Ordering::Release);
     *handle.link.lock().unwrap_or_else(|p| p.into_inner()) = Some(link.sender());
     if handle.stopped() {
@@ -156,11 +154,11 @@ pub fn session(
         worker: link.worker,
     });
     let dialer = link.bulk_dialer();
-    let bulk = dialer.as_ref().and_then(|dialer| dialer.open().ok());
+    let bulk = dialer.open().ok();
     let bulk_close = bulk.as_ref().map(|bulk| bulk.sender());
     let stop_bulk = Arc::new(AtomicBool::new(false));
     let outcome = std::thread::scope(|scope| {
-        if let (Some(dialer), Some(bulk)) = (dialer, bulk) {
+        if let Some(bulk) = bulk {
             let gate = Arc::clone(&stop_bulk);
             let seed = 0xD1B5_4A32_D192_ED03
                 ^ u64::from_le_bytes(config.worker.as_bytes()[8..].try_into().expect("8 bytes"));

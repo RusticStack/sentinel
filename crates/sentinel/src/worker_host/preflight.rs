@@ -2,88 +2,17 @@
 
 use std::{fs, path::Path};
 
-use super::{ACCOUNT, Failure, Host, Layout, Result, State, remove, say, tail};
+use crate::host::{
+    self, Failure, Host, Layout, Result,
+    packages::{self, Lack, Packager},
+    say,
+};
 
 /// What the checks found, for the installer and for the operator to read.
 pub struct Machine {
     pub kvm: bool,
     /// Packages the operator let this run install.
     pub installed: Vec<&'static str>,
-}
-
-/// A package manager and what it calls the packages a worker needs.
-struct Packager {
-    command: &'static [&'static str],
-    podman: &'static [&'static str],
-    uidmap: &'static str,
-    user_bus: &'static str,
-}
-
-/// Each of these fails, rather than replace a package that is installed, when a new one conflicts with it.
-fn packager(os_release: &str) -> Option<Packager> {
-    let field = |name: &str| {
-        os_release
-            .lines()
-            .find_map(|line| line.strip_prefix(name)?.strip_prefix('='))
-            .map(|value| value.trim_matches('"').to_owned())
-            .unwrap_or_default()
-    };
-    let ids = format!("{} {}", field("ID"), field("ID_LIKE"));
-    let is = |names: &[&str]| ids.split_whitespace().any(|id| names.contains(&id));
-    if is(&["debian", "ubuntu"]) {
-        Some(Packager {
-            command: &["apt-get", "install", "--yes", "--no-remove"],
-            podman: &["podman"],
-            uidmap: "uidmap",
-            user_bus: "dbus-user-session",
-        })
-    } else if is(&["fedora", "rhel", "centos"]) {
-        Some(Packager {
-            command: &["dnf", "install", "--assumeyes"],
-            podman: &["podman"],
-            uidmap: "shadow-utils",
-            user_bus: "dbus-broker",
-        })
-    } else if is(&["suse", "opensuse"]) {
-        Some(Packager {
-            command: &[
-                "zypper",
-                "--non-interactive",
-                "install",
-                "--no-force-resolution",
-            ],
-            podman: &["podman"],
-            uidmap: "shadow",
-            user_bus: "dbus-1",
-        })
-    } else if is(&["arch"]) {
-        Some(Packager {
-            command: &["pacman", "-S", "--needed", "--noconfirm"],
-            podman: &["podman", "crun"],
-            uidmap: "shadow",
-            user_bus: "dbus",
-        })
-    } else {
-        None
-    }
-}
-
-fn read(layout: &Layout, path: &str) -> String {
-    fs::read_to_string(layout.root.join(path)).unwrap_or_default()
-}
-
-/// Whether a directory of the usual search path holds `tool`.
-fn has(layout: &Layout, tool: &str) -> bool {
-    [
-        "usr/local/sbin",
-        "usr/local/bin",
-        "usr/sbin",
-        "usr/bin",
-        "sbin",
-        "bin",
-    ]
-    .iter()
-    .any(|dir| layout.root.join(dir).join(tool).is_file())
 }
 
 fn podman_version(host: &mut dyn Host) -> Option<(u32, String)> {
@@ -123,28 +52,30 @@ pub fn check(layout: &Layout, host: &mut dyn Host, with_packages: bool) -> Resul
             "kernel.unprivileged_userns_clone",
         ),
     ] {
-        if read(layout, path).trim() == "0" {
+        if packages::read(layout, path).trim() == "0" {
             return refuse(format!(
                 "user namespaces are switched off ({setting} is 0), and rootless Podman needs them"
             ));
         }
     }
-    leftovers(layout, host)?;
+    host::leftovers(layout, host, false)?;
 
-    let os_release = read(layout, "etc/os-release");
-    let packager = packager(&os_release);
-    let mut missing: Vec<&'static str> = Vec::new();
-    let mut names = Vec::new();
-    let packages = |select: fn(&Packager) -> Vec<&'static str>| {
+    let packager = packages::of(layout);
+    let named = |select: fn(&Packager) -> Vec<&'static str>| {
         packager.as_ref().map(select).unwrap_or_default()
     };
-    if !has(layout, "podman") {
-        names.push("Podman");
-        missing.extend(packages(|p| p.podman.to_vec()));
+    let mut lacks = Vec::new();
+    if !packages::has(layout, "podman") {
+        lacks.push(Lack {
+            name: "Podman",
+            packages: named(|p| p.podman.to_vec()),
+        });
     }
-    if !has(layout, "newuidmap") || !has(layout, "newgidmap") {
-        names.push("newuidmap");
-        missing.extend(packages(|p| vec![p.uidmap]));
+    if !packages::has(layout, "newuidmap") || !packages::has(layout, "newgidmap") {
+        lacks.push(Lack {
+            name: "newuidmap",
+            packages: named(|p| vec![p.uidmap]),
+        });
     }
     if ![
         "usr/lib/systemd/user",
@@ -154,32 +85,12 @@ pub fn check(layout: &Layout, host: &mut dyn Host, with_packages: bool) -> Resul
     .iter()
     .any(|dir| layout.root.join(dir).join("dbus.socket").exists())
     {
-        names.push("the D-Bus user session");
-        missing.extend(packages(|p| vec![p.user_bus]));
+        lacks.push(Lack {
+            name: "the D-Bus user session",
+            packages: named(|p| vec![p.user_bus]),
+        });
     }
-    if !names.is_empty() {
-        let names = names.join(", ");
-        let Some(packager) = packager.filter(|_| !missing.is_empty()) else {
-            return refuse(format!(
-                "this machine lacks {names}; install it with the distribution's packages, then run the same command again"
-            ));
-        };
-        let command: Vec<&str> = packager.command.iter().chain(&missing).copied().collect();
-        if !with_packages {
-            return refuse(format!(
-                "this machine lacks {names}. Install it and run the same command again:\n  {}\nor add --with-packages to have it done",
-                command.join(" ")
-            ));
-        }
-        say("packages", missing.join(" "));
-        let ran = host.run(&command);
-        if !ran.ok {
-            return refuse(format!(
-                "the package manager did not install {names}. If it names a conflict with an installed package, such as Docker's, that is for you to resolve; no package was replaced:\n{}",
-                tail(&ran.out, 12)
-            ));
-        }
-    }
+    let installed = packages::provide(layout, host, lacks, with_packages)?;
     let podman = match podman_version(host) {
         Some((major, version)) if major >= 4 => version,
         Some((_, version)) => {
@@ -190,56 +101,16 @@ pub fn check(layout: &Layout, host: &mut dyn Host, with_packages: bool) -> Resul
         None => return refuse("`podman --version` does not work on this machine".into()),
     };
     let kvm = layout.root.join("dev/kvm").exists();
-    let pretty = os_release
-        .lines()
-        .find_map(|line| line.strip_prefix("PRETTY_NAME="))
-        .map_or("Linux", |name| name.trim_matches('"'));
     say(
         "checked",
         format_args!(
-            "{pretty}, {}, Podman {podman}, cgroup v2, {}",
+            "{}, {}, Podman {podman}, cgroup v2, {}",
+            packages::system(layout),
             std::env::consts::ARCH,
             if kvm { "KVM available" } else { "no KVM" }
         ),
     );
-    Ok(Machine {
-        kvm,
-        installed: missing,
-    })
-}
-
-/// Refuses a machine that has a worker, and clears what an unfinished run left.
-fn leftovers(layout: &Layout, host: &mut dyn Host) -> Result<()> {
-    if let Some(state) = State::load(layout)? {
-        if state.get(State::COMPLETE).is_some() {
-            return Err(Failure::refused(
-                "a worker is installed here already. Upgrade it with `sentinel-worker upgrade`, or remove it first with `sentinel-worker uninstall`",
-            ));
-        }
-        say("cleaning", "an unfinished installation of an earlier run");
-        remove::everything(layout, host, &state, false)?;
-    }
-    if host.run(&["getent", "passwd", ACCOUNT]).ok {
-        return Err(Failure::refused(format!(
-            "an account named {ACCOUNT} exists that this installer did not create; remove it first with `userdel {ACCOUNT}` if nothing uses it"
-        )));
-    }
-    let unit = layout.unit();
-    for path in [
-        &layout.prefix,
-        &layout.conf,
-        &layout.data,
-        &unit,
-        &layout.command,
-    ] {
-        if path.symlink_metadata().is_ok() {
-            return Err(Failure::refused(format!(
-                "{path} exists, but no installation record does. It may hold the identity of a worker that was removed; delete it first with `rm -r {path}`",
-                path = path.display()
-            )));
-        }
-    }
-    Ok(())
+    Ok(Machine { kvm, installed })
 }
 
 /// The group that may open `/dev/kvm`, unless everybody or only root may.
@@ -258,7 +129,8 @@ pub fn kvm_group(device: &Path, host: &mut dyn Host) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{super::testing::Fake, *};
+    use super::*;
+    use crate::{host::testing::Fake, worker_host::PRODUCT};
 
     fn write(root: &Path, path: &str, text: &str) {
         let path = root.join(path);
@@ -292,7 +164,7 @@ mod tests {
     }
 
     fn refusal(dir: &tempfile::TempDir, host: &mut Fake, with_packages: bool) -> String {
-        let failure = check(&Layout::under(dir.path()), host, with_packages)
+        let failure = check(&Layout::under(dir.path(), &PRODUCT), host, with_packages)
             .err()
             .expect("a refusal");
         assert_eq!(failure.code, 2, "{}", failure.message);
@@ -302,7 +174,7 @@ mod tests {
     #[test]
     fn a_machine_that_has_everything_passes() {
         let dir = machine();
-        let found = check(&Layout::under(dir.path()), &mut fake(), false)
+        let found = check(&Layout::under(dir.path(), &PRODUCT), &mut fake(), false)
             .map_err(|f| f.message)
             .unwrap();
         assert!(!found.kvm && found.installed.is_empty());
@@ -370,7 +242,7 @@ mod tests {
             assert!(!host.did(command));
 
             let mut host = fake();
-            let found = check(&Layout::under(dir.path()), &mut host, true)
+            let found = check(&Layout::under(dir.path(), &PRODUCT), &mut host, true)
                 .map_err(|f| f.message)
                 .unwrap();
             assert!(host.did(command));
@@ -391,10 +263,10 @@ mod tests {
         write(
             dir.path(),
             "opt/sentinel-worker/install.state",
-            "created_account=1\n",
+            "accounts=sentinel-worker\n",
         );
         write(dir.path(), "var/lib/sentinel-worker/worker.key", "KEY");
-        check(&Layout::under(dir.path()), &mut fake(), false)
+        check(&Layout::under(dir.path(), &PRODUCT), &mut fake(), false)
             .map_err(|f| f.message)
             .unwrap();
         for path in ["opt/sentinel-worker", "var/lib/sentinel-worker"] {

@@ -42,6 +42,9 @@ export function aroundSource({ first_line, line, lines }: SourceExcerpt): Excerp
   return { of: "source", first: from, marked: line, lines: cut.map((text) => text.slice(depth)), last: false };
 }
 
+/** Whether a line is the error, and not only where the output ends. */
+export const isTold = (kind: FailureReason["kind"], line: string) => kind !== "output" || /error/i.test(line);
+
 /** What the marked line says, for a heading: "error: " is what the page says already. */
 export function saying({ first, marked, lines }: Excerpt): string | null {
   return (marked !== null && lines[marked - first]?.trim().replace(/^error:\s*/i, "")) || null;
@@ -67,7 +70,7 @@ export function aroundLog({ frames, first_line, next_after }: LogPage, { kind, s
   }
   const marked = log_line === null ? to - 1 : Math.min(to - 1, Math.max(from, log_line - first_line));
   // Without a report the controller names the last line that has an error in it, or else the last line, which says nothing.
-  const says = log_line !== null && (kind !== "output" || /error/i.test(lines[marked]!));
+  const says = log_line !== null && isTold(kind, lines[marked]!);
   // Most of what follows an error is what it led to; what came before it says where it was.
   const end = Math.min(to, Math.max(from + count, marked + 1 + Math.floor(count / 2)));
   const start = Math.max(from, end - count);

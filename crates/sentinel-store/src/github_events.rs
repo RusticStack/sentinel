@@ -1,5 +1,5 @@
 //! Receipt, revocation and rerequest commit together; network refreshes never run on the writer.
-use crate::{Error, Result, checks, intake, runs, sources_forge};
+use crate::{Error, Result, checks, forge_repos, intake, runs, sources_forge};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use sentinel_core::{InstallationId, JobState, RepoId, RunId, TenantId, UnixMillis};
 
@@ -20,9 +20,11 @@ pub enum Event {
         installation: u64,
         removed: Vec<u64>,
     },
+    /// Something about the repository changed that only GitHub can tell. `gone`: the installation cannot use it any more.
     Repository {
         installation: u64,
         repository: u64,
+        gone: bool,
     },
     /// The repository was made public.
     Publicized {
@@ -95,7 +97,7 @@ pub fn accept(
             )?,
             Event::Installation { disable, .. } => {
                 sources_forge::remove(tx, id)?;
-                schedule(tx, id.as_bytes(), 0, now)?;
+                schedule(tx, id, now)?;
                 if *disable {
                     "installation_disabled"
                 } else {
@@ -105,23 +107,23 @@ pub fn accept(
             }
             Event::Repositories { removed, .. } => {
                 for repo in removed {
-                    let repo =
-                        i64::try_from(*repo).map_err(|_| Error::InvalidInput("repository"))?;
-                    tx.execute("UPDATE source_bindings SET revoked=1,credential=x'',version=version+1 WHERE installation_id=?1 AND forge_repo_id=?2 AND revoked=0",params![id.as_bytes(),repo])?;
+                    forge_repos::lose_where(tx, id.as_bytes(), Some(*repo), now)?;
                 }
                 tx.execute(
                     "UPDATE installations SET lifecycle_version=lifecycle_version+1 WHERE id=?1",
                     [id.as_bytes()],
                 )?;
-                schedule(tx, id.as_bytes(), 0, now)?;
-                seed_repos(tx, id, now)?;
+                schedule(tx, id, now)?;
                 "repository_access_changed".into()
             }
-            Event::Repository { repository, .. } => {
-                let repository =
-                    i64::try_from(*repository).map_err(|_| Error::InvalidInput("repository"))?;
-                tx.execute("UPDATE source_bindings SET revoked=1,credential=x'',version=version+1 WHERE installation_id=?1 AND forge_repo_id=?2 AND revoked=0",params![id.as_bytes(),repository])?;
-                "repository_rebind_required".into()
+            Event::Repository {
+                repository, gone, ..
+            } => {
+                if *gone {
+                    forge_repos::lose_where(tx, id.as_bytes(), Some(*repository), now)?;
+                }
+                schedule(tx, id, now)?;
+                "refresh_pending".into()
             }
             Event::Publicized { repository, .. } => publicized(tx, id, *repository)?,
             Event::Members { user, removed, .. } => members(tx, id, *user, *removed, now)?,
@@ -222,7 +224,7 @@ pub fn purge_receipts(
 pub const RERUN_CANDIDATES_SQL: &str = "SELECT DISTINCT run_id FROM check_publications
      WHERE repo_id = ?1 AND head_sha = ?2 AND run_id IS NOT NULL
        AND ((?3 IS NOT NULL AND check_run_id = ?3
-             AND (external_id = ?4 OR (create_seq IS NOT NULL AND ?4 = external_id || ':' || create_seq)))
+             AND ?4 = external_id || ':' || create_seq)
             OR (?3 IS NULL AND (check_suite_id = ?5 OR check_suite_id IS NULL)))
      LIMIT 65";
 
@@ -344,28 +346,23 @@ fn rerequest(
     .into())
 }
 
-pub fn schedule(tx: &Transaction<'_>, id: &[u8; 16], kind: i64, now: UnixMillis) -> Result<()> {
-    tx.execute("INSERT INTO github_refresh(id,kind,next_ms) VALUES(?1,?2,?3) ON CONFLICT(id) DO UPDATE SET seq=seq+1,next_ms=excluded.next_ms,attempts=0",params![id,kind,now.0])?;
+/// Asks GitHub about the installation and its repositories as soon as the lane can.
+pub fn schedule(tx: &Transaction<'_>, id: InstallationId, now: UnixMillis) -> Result<()> {
+    tx.execute("INSERT INTO github_refresh(id,next_ms) VALUES(?1,?2) ON CONFLICT(id) DO UPDATE SET seq=seq+1,next_ms=excluded.next_ms,attempts=0",params![id.as_bytes(),now.0])?;
     Ok(())
 }
 pub fn seed(tx: &Transaction<'_>, now: UnixMillis) -> Result<()> {
-    tx.execute("INSERT OR IGNORE INTO github_refresh(id,kind,next_ms) SELECT id,0,?1 FROM installations WHERE provider='github'",[now.0])?;
-    tx.execute("INSERT OR IGNORE INTO github_refresh(id,kind,next_ms) SELECT repo_id,1,?1 FROM source_bindings WHERE installation_id IS NOT NULL AND revoked=0",[now.0])?;
-    Ok(())
-}
-fn seed_repos(tx: &Transaction<'_>, id: InstallationId, now: UnixMillis) -> Result<()> {
-    tx.execute("INSERT INTO github_refresh(id,kind,next_ms) SELECT repo_id,1,?2 FROM source_bindings WHERE installation_id=?1 AND revoked=0 ON CONFLICT(id) DO UPDATE SET seq=seq+1,next_ms=excluded.next_ms,attempts=0",params![id.as_bytes(),now.0])?;
+    tx.execute("INSERT OR IGNORE INTO github_refresh(id,next_ms) SELECT id,?1 FROM installations WHERE provider='github'",[now.0])?;
     Ok(())
 }
 #[derive(Clone, Copy, Debug)]
 pub struct Refresh {
     pub id: [u8; 16],
-    pub kind: i64,
     pub seq: i64,
     pub attempts: u32,
 }
 pub fn due(conn: &Connection, now: UnixMillis) -> Result<Option<Refresh>> {
-    Ok(conn.query_row("SELECT id,kind,seq,attempts FROM github_refresh WHERE next_ms<=?1 ORDER BY next_ms,id LIMIT 1",[now.0],|r|Ok(Refresh{id:r.get(0)?,kind:r.get(1)?,seq:r.get(2)?,attempts:r.get(3)?})).optional()?)
+    Ok(conn.query_row("SELECT id,seq,attempts FROM github_refresh WHERE next_ms<=?1 ORDER BY next_ms,id LIMIT 1",[now.0],|r|Ok(Refresh{id:r.get(0)?,seq:r.get(1)?,attempts:r.get(2)?})).optional()?)
 }
 /// The earliest `next_ms` of any refresh row, or `None` when nothing is queued.
 pub fn next_due_ms(conn: &Connection) -> Result<Option<i64>> {
@@ -375,6 +372,8 @@ pub fn next_due_ms(conn: &Connection) -> Result<Option<i64>> {
 }
 pub const QUARANTINE_AFTER: u32 = 12;
 const QUARANTINE_MS: i64 = 60 * 60 * 1000;
+/// How often GitHub is asked about an installation nobody reported a change of.
+const REFRESH_EVERY_MS: i64 = 300_000;
 
 /// Every outcome moves `next_ms` forward, so a poison row cannot spin the lane.
 pub fn settled(tx: &Transaction<'_>, work: &Refresh, now: UnixMillis, retry: bool) -> Result<()> {
@@ -384,15 +383,25 @@ pub fn settled(tx: &Transaction<'_>, work: &Refresh, now: UnixMillis, retry: boo
         0
     };
     let delay = if !retry {
-        300_000
+        REFRESH_EVERY_MS
     } else if attempts >= QUARANTINE_AFTER {
         QUARANTINE_MS
     } else {
         checks::backoff_ms(attempts)
     };
+    after(tx, work, attempts, now, delay)
+}
+
+fn after(
+    tx: &Transaction<'_>,
+    work: &Refresh,
+    attempts: u32,
+    now: UnixMillis,
+    delay_ms: i64,
+) -> Result<()> {
     tx.execute(
         "UPDATE github_refresh SET attempts=?3,next_ms=?4 WHERE id=?1 AND seq=?2",
-        params![work.id, work.seq, attempts, now.0.saturating_add(delay)],
+        params![work.id, work.seq, attempts, now.0.saturating_add(delay_ms)],
     )?;
     Ok(())
 }
@@ -415,105 +424,30 @@ pub fn install_target(conn: &Connection, id: &[u8; 16]) -> Result<Option<Install
     .transpose()
 }
 
-pub struct RepoTarget {
-    pub repo: RepoId,
-    pub forge_repo: u64,
-    pub remote: String,
-    pub installation: [u8; 16],
-    pub installation_external: u64,
-    pub account: u64,
-    pub version: i64,
-}
-
-pub fn repo_target(conn: &Connection, id: &[u8; 16]) -> Result<Option<RepoTarget>> {
-    type Row = ([u8; 16], i64, Vec<u8>, [u8; 16], String, i64, i64);
-    let row:Option<Row>=conn.query_row("SELECT b.repo_id,b.forge_repo_id,b.binding,i.id,i.external_id,i.account_id,b.version FROM source_bindings b JOIN installations i ON i.id=b.installation_id WHERE b.repo_id=?1 AND b.revoked=0",[id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?))).optional()?;
-    row.map(
-        |(repo, forge, binding, installation, external, account, version)| {
-            let binding: sentinel_protocol::source::Binding =
-                serde_json::from_slice(&binding).map_err(|_| Error::Corrupt("source binding"))?;
-            Ok(RepoTarget {
-                repo: RepoId::from_bytes(repo).map_err(|_| Error::Corrupt("repo_id"))?,
-                forge_repo: u64::try_from(forge).map_err(|_| Error::Corrupt("forge repo"))?,
-                remote: binding.remote,
-                installation,
-                installation_external: external
-                    .parse()
-                    .map_err(|_| Error::Corrupt("installation id"))?,
-                account: u64::try_from(account).map_err(|_| Error::Corrupt("account"))?,
-                version,
-            })
-        },
-    )
-    .transpose()
-}
-
-pub fn bound_repositories(
-    conn: &Connection,
-    installation: &[u8; 16],
-) -> Result<Vec<(RepoId, u64, String, i64)>> {
-    let mut stmt=conn.prepare_cached("SELECT repo_id,forge_repo_id,binding,version FROM source_bindings WHERE installation_id=?1 AND revoked=0")?;
-    let rows = stmt.query_map([installation], |r| {
-        Ok((
-            r.get::<_, [u8; 16]>(0)?,
-            r.get::<_, i64>(1)?,
-            r.get::<_, Vec<u8>>(2)?,
-            r.get::<_, i64>(3)?,
-        ))
-    })?;
-    let mut out = Vec::new();
-    for row in rows {
-        let (repo, forge, binding, version) = row?;
-        let binding: sentinel_protocol::source::Binding =
-            serde_json::from_slice(&binding).map_err(|_| Error::Corrupt("source binding"))?;
-        out.push((
-            RepoId::from_bytes(repo).map_err(|_| Error::Corrupt("repo_id"))?,
-            u64::try_from(forge).map_err(|_| Error::Corrupt("forge repo"))?,
-            binding.remote,
-            version,
-        ));
-    }
-    Ok(out)
-}
-
-fn revoke_binding(tx: &Transaction<'_>, repo: RepoId, version: i64) -> Result<()> {
-    tx.execute("UPDATE source_bindings SET revoked=1,credential=x'',version=version+1 WHERE repo_id=?1 AND version=?2 AND revoked=0",params![repo.as_bytes(),version])?;
-    Ok(())
-}
-
+/// Records what GitHub said of the installation and brings its repositories in step. `more` says that changes were left out,
+/// so the next pass comes at once.
 pub fn apply_installation(
     tx: &Transaction<'_>,
     work: &Refresh,
     snapshot: sources_forge::Snapshot<'_>,
-    revoked: &[(RepoId, i64)],
+    changes: &[forge_repos::Change],
+    more: bool,
     now: UnixMillis,
 ) -> Result<()> {
     sources_forge::refresh(tx, snapshot, now)?;
-    for (repo, version) in revoked {
-        revoke_binding(tx, *repo, *version)?;
+    forge_repos::apply(tx, &work.id, changes, now)?;
+    if more {
+        after(tx, work, 0, now, 0)
+    } else {
+        settled(tx, work, now, false)
     }
-    settled(tx, work, now, false)
 }
 
-pub fn installation_gone(tx: &Transaction<'_>, work: &Refresh, id: &[u8; 16]) -> Result<()> {
-    let id = InstallationId::from_bytes(*id).map_err(|_| Error::Corrupt("installation"))?;
+pub fn installation_gone(tx: &Transaction<'_>, work: &Refresh, now: UnixMillis) -> Result<()> {
+    let id = InstallationId::from_bytes(work.id).map_err(|_| Error::Corrupt("installation"))?;
     sources_forge::remove(tx, id)?;
-    tx.execute("UPDATE source_bindings SET revoked=1,credential=x'',version=version+1 WHERE installation_id=?1 AND revoked=0",[id.as_bytes()])?;
+    forge_repos::lose_where(tx, id.as_bytes(), None, now)?;
     finished(tx, work)
-}
-
-pub fn apply_repository(
-    tx: &Transaction<'_>,
-    work: &Refresh,
-    repo: RepoId,
-    version: i64,
-    revoke: bool,
-    now: UnixMillis,
-) -> Result<()> {
-    if revoke {
-        revoke_binding(tx, repo, version)?;
-    }
-    settled(tx, work, now, false)
 }
 
 pub fn finished(tx: &Transaction<'_>, work: &Refresh) -> Result<()> {

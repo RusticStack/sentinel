@@ -47,6 +47,7 @@ let stream = START;
 const watchers = new Set<() => void>();
 
 function say(next: Partial<Following>) {
+  if (Object.entries(next).every(([name, value]) => stream[name as keyof Following] === value)) return;
   stream = { ...stream, ...next };
   for (const each of watchers) each();
 }

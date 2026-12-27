@@ -1,6 +1,6 @@
 # Open work
 
-What stands between this tree and a first release, most important first. Finished work is not listed: it is in the Git history. Ideas nobody has started are in the [backlog](docs/backlog.md).
+What stands between this tree and a first release, most important first. Finished work is not listed: it is in the Git history. Larger things nobody has planned are in [ideas](docs/ideas.md).
 
 ## Release gates
 
@@ -21,13 +21,22 @@ The four gates and their latest results are in [performance](docs/performance.md
 
 ## To prove outside the tests
 
-- [ ] Runner mode with a real private GitHub repository ([what it has to show](docs/runner-mode.md#not-proven-yet)).
+- [ ] Runner mode with a real private GitHub repository ([what it has to show](docs/runner-mode.md)).
 - [ ] The worker installer on real machines: install, reboot, upgrade, uninstall, on x86_64 and arm64.
 - [ ] MicroVM start times and capacity, and the pilot lanes in microVMs beside containers.
 - [ ] A backup and restore of 100 GiB, and what an idle controller and worker use.
 
 ## Before the release
 
-- [ ] Documentation: one page per kind of reader, and a short architecture page in place of [plan.md](plan.md).
+- [ ] Documentation: one page per kind of reader.
 - [ ] Split the largest modules of the worker link and the store.
-- [ ] Release qualification on a disposable machine ([qualification](docs/qualification.md)).
+- [ ] Release qualification on a disposable machine ([how](docs/releasing.md#qualify-a-release)).
+- [ ] Polling a generic Git repository: find out why a run once kept retrying `source_unreachable` for a commit that could be fetched by hand (`scripts/git-fixtures/controller-run.sh` sets the scene).
+
+## Later
+
+- Runner mode: start guests from a snapshot, and measure from GitHub's event to the job against GitHub's own runners.
+- Signed releases.
+- Git fixtures for GitLab over HTTPS and Forgejo over SSH.
+- A power cut in the middle of a backup, tested the way the log is.
+- The Windows CLI tested on Windows.

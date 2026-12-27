@@ -154,7 +154,7 @@ fn deployment_with(sessions: local_auth::Policy) -> Deployment {
                     suspended: false,
                     permissions_valid: true,
                     runner: sentinel_core::RunnerPermissions::ALL,
-                    migration: sentinel_core::MigrationPermissions::ALL,
+                    write: sentinel_core::WritePermissions::ALL,
                     expected: 0,
                 },
                 now,
@@ -937,7 +937,7 @@ fn dispatch_status_cancel_rerun_and_logs_work_through_the_api() {
     let d = deployment();
     let auth = bearer(&d);
     let unpinned = serde_json::json!({
-        "pipeline": PIPELINE.replace("@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662", ":latest"),
+        "pipeline": PIPELINE.replace("docker.io/library/busybox@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662", "registry.internal/busybox:latest"),
         "source": { "repo": "https://github.com/o/r.git", "sha": "0123456789abcdef0123456789abcdef01234567" }
     });
     let (status, body) = call(
@@ -956,7 +956,7 @@ fn dispatch_status_cancel_rerun_and_logs_work_through_the_api() {
         body["message"]
             .as_str()
             .unwrap()
-            .contains("pinned by digest")
+            .contains("not a public address")
     );
     let broken = serde_json::json!({ "pipeline": "schema: 1\njobs: []", "source": { "repo": "x", "sha": "0123456789abcdef0123456789abcdef01234567" } });
     let (status, body) = call(
@@ -2066,7 +2066,7 @@ fn intake_routes_authenticate_deduplicate_and_report_explicitly() {
     );
     assert_eq!(
         (status, body["controlled"].as_str()),
-        (200, Some("repository_rebind_required")),
+        (200, Some("refresh_pending")),
         "{body}"
     );
     let revoked: bool = d
@@ -2079,7 +2079,7 @@ fn intake_routes_authenticate_deduplicate_and_report_explicitly() {
             )?)
         })
         .unwrap();
-    assert!(revoked, "the rename revoked the binding");
+    assert!(!revoked, "a rename takes nothing away");
     let (status, _) = call(
         &d,
         "POST",
@@ -2587,8 +2587,8 @@ fn publish_report_artifact(
                     fingerprint: sentinel_auth::secret::Secret::generate().digest(),
                     name: "w",
                     negotiated: Negotiated {
-                        protocol: ProtocolVersion(4),
-                        capabilities: Capabilities::REQUIRED,
+                        protocol: ProtocolVersion(1),
+                        capabilities: Capabilities::REQUIRED.union(Capabilities::OS_LINUX),
                         arch: Arch::X86_64,
                     },
                 },
@@ -2600,7 +2600,7 @@ fn publish_report_artifact(
                 Capacity {
                     cpu_millis: 4_000,
                     memory_bytes: 8 << 30,
-                    disk_bytes: 0,
+                    disk_bytes: 64 << 30,
                 },
             )
         })
@@ -2608,7 +2608,13 @@ fn publish_report_artifact(
     let offer = d
         .store
         .writer()
-        .write(move |tx| dispatch::place(tx, worker, pool, dispatch::DEFAULT_LEASE_MS, now))
+        .write(move |tx| {
+            let offer = dispatch::place(tx, worker, pool, dispatch::DEFAULT_LEASE_MS, now)?;
+            if let Some(offer) = &offer {
+                dispatch::acknowledge(tx, worker, offer.attempt, offer.fence, now)?;
+            }
+            Ok(offer)
+        })
         .unwrap()
         .expect("the queued job was placed");
     assert_eq!((offer.run, offer.job), (run, job));
@@ -3284,8 +3290,8 @@ fn attempt_for(d: &Deployment, job: sentinel_core::JobId) -> AttemptId {
                     fingerprint: sentinel_auth::secret::Secret::generate().digest(),
                     name: "w",
                     negotiated: Negotiated {
-                        protocol: ProtocolVersion(4),
-                        capabilities: Capabilities::REQUIRED,
+                        protocol: ProtocolVersion(1),
+                        capabilities: Capabilities::REQUIRED.union(Capabilities::OS_LINUX),
                         arch: Arch::X86_64,
                     },
                 },
@@ -3297,7 +3303,7 @@ fn attempt_for(d: &Deployment, job: sentinel_core::JobId) -> AttemptId {
                 Capacity {
                     cpu_millis: 4_000,
                     memory_bytes: 8 << 30,
-                    disk_bytes: 0,
+                    disk_bytes: 64 << 30,
                 },
             )
         })
@@ -3305,7 +3311,13 @@ fn attempt_for(d: &Deployment, job: sentinel_core::JobId) -> AttemptId {
     let offer = d
         .store
         .writer()
-        .write(move |tx| dispatch::place(tx, worker, pool, dispatch::DEFAULT_LEASE_MS, now))
+        .write(move |tx| {
+            let offer = dispatch::place(tx, worker, pool, dispatch::DEFAULT_LEASE_MS, now)?;
+            if let Some(offer) = &offer {
+                dispatch::acknowledge(tx, worker, offer.attempt, offer.fence, now)?;
+            }
+            Ok(offer)
+        })
         .unwrap()
         .expect("the queued job was placed");
     assert_eq!(offer.job, job);
@@ -4279,6 +4291,8 @@ fn mcp_session(
     )
     .unwrap();
     let authorization = format!("Bearer {}", auth_oauth::format(Kind::Access, &grant.access));
+    let (status, _) = call(d, "GET", "/api/v1/me", None, Some(&authorization), &[]);
+    assert_eq!(status, 401, "a token for the MCP server opens nothing else");
     let (status, headers, body) = mcp_post(
         d,
         &serde_json::json!({

@@ -10,7 +10,7 @@ pub enum Role {
 }
 
 /// Bit positions are stored; renumbering silently changes every existing grant.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Permissions(u8);
 
 impl Permissions {
@@ -62,13 +62,12 @@ impl Scopes {
     pub const LOGS_READ: Self = Self(1 << 2);
     pub const ARTIFACTS_READ: Self = Self(1 << 3);
     pub const CACHE_READ: Self = Self(1 << 4);
-    pub const CACHE_WRITE: Self = Self(1 << 5);
+    pub const ARTIFACTS_WRITE: Self = Self(1 << 5);
     pub const SECRETS_METADATA: Self = Self(1 << 6);
     pub const SECRETS_WRITE: Self = Self(1 << 7);
     pub const TENANT_ADMIN: Self = Self(1 << 8);
     pub const PLATFORM_ADMIN: Self = Self(1 << 9);
-    pub const ARTIFACTS_WRITE: Self = Self(1 << 10);
-    pub const ALL: Self = Self(0x7FF);
+    pub const ALL: Self = Self(0x3FF);
     pub const MCP: Self = Self(
         Self::RUNS_READ.0
             | Self::RUNS_WRITE.0
@@ -91,18 +90,17 @@ impl Scopes {
             | Self::ARTIFACTS_READ.0
             | Self::CACHE_READ.0,
     );
-    pub const NAMES: [&'static str; 11] = [
+    pub const NAMES: [&'static str; 10] = [
         "runs:read",
         "runs:write",
         "logs:read",
         "artifacts:read",
         "cache:read",
-        "cache:write",
+        "artifacts:write",
         "secrets:metadata",
         "secrets:write",
         "tenant:admin",
         "platform:admin",
-        "artifacts:write",
     ];
     const READS: Self = Self(
         Self::RUNS_READ.0
@@ -111,7 +109,7 @@ impl Scopes {
             | Self::CACHE_READ.0
             | Self::SECRETS_METADATA.0,
     );
-    const RUNS: Self = Self(Self::RUNS_WRITE.0 | Self::CACHE_WRITE.0 | Self::ARTIFACTS_WRITE.0);
+    const RUNS: Self = Self(Self::RUNS_WRITE.0 | Self::ARTIFACTS_WRITE.0);
 
     pub const fn bits(self) -> u32 {
         self.0
@@ -237,7 +235,7 @@ impl Audience {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Principal {
     pub user: UserId,
     pub permissions: Permissions,
@@ -300,7 +298,7 @@ mod tests {
         assert_eq!(parsed.to_names(), "runs:read logs:read platform:admin");
         assert_eq!(Scopes::parse(&parsed.to_names()), Ok(parsed));
         assert_eq!(Scopes::parse(&Scopes::ALL.to_names()), Ok(Scopes::ALL));
-        assert_eq!(Scopes::ALL.names().count(), 11);
+        assert_eq!(Scopes::ALL.names().count(), 10);
         assert_eq!(Scopes::parse(""), Ok(Scopes::NONE));
         assert_eq!(
             Scopes::CLI_DEFAULT.to_names(),
@@ -312,9 +310,10 @@ mod tests {
     fn unknown_names_and_undefined_bits_are_refused() {
         assert_eq!(Scopes::parse("runs:read admin"), Err(UnknownScope));
         assert_eq!(Scopes::parse("RUNS:READ"), Err(UnknownScope));
+        assert_eq!(Scopes::parse("cache:write"), Err(UnknownScope));
         assert_eq!(Scopes::parse("runs:read,logs:read"), Err(UnknownScope));
-        assert_eq!(Scopes::from_bits(0x7FF), Some(Scopes::ALL));
-        assert_eq!(Scopes::from_bits(0x800), None);
+        assert_eq!(Scopes::from_bits(0x3FF), Some(Scopes::ALL));
+        assert_eq!(Scopes::from_bits(0x400), None);
         assert_eq!(Scopes::from_bits(u32::MAX), None);
     }
 
@@ -330,7 +329,6 @@ mod tests {
             assert_eq!(scope.ceiling(), Permissions::READ, "{scope:?}");
         }
         assert_eq!(Scopes::RUNS_WRITE.ceiling(), Permissions::RUN);
-        assert_eq!(Scopes::CACHE_WRITE.ceiling(), Permissions::RUN);
         assert_eq!(Scopes::ARTIFACTS_WRITE.ceiling(), Permissions::RUN);
         assert_eq!(Scopes::SECRETS_WRITE.ceiling(), Permissions::WRITE_SECRETS);
         assert_eq!(Scopes::TENANT_ADMIN.ceiling(), Permissions::TENANT_ADMIN);

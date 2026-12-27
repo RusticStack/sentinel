@@ -131,7 +131,7 @@ jobs:
       - { id: flood, run: 'true' }
 ";
 
-const STUCK: &str = "schema: 1
+pub const STUCK: &str = "schema: 1
 on: [push]
 jobs:
   enormous:
@@ -151,7 +151,7 @@ fn spec(pipeline_text: &str, sha: &str, ref_name: &str) -> RunSpec {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn create_run(
+pub fn create_run(
     store: &Store,
     root: UserId,
     tenant: TenantId,
@@ -469,8 +469,8 @@ impl Fixture {
                         fingerprint: sentinel_auth::secret::Secret::generate().digest(),
                         name: "builder-1",
                         negotiated: Negotiated {
-                            protocol: ProtocolVersion(4),
-                            capabilities: Capabilities::REQUIRED,
+                            protocol: ProtocolVersion(1),
+                            capabilities: Capabilities::REQUIRED.union(Capabilities::OS_LINUX),
                             arch: Arch::X86_64,
                         },
                     },
@@ -1120,6 +1120,7 @@ pub fn call(
         _ => {
             let mut r = match method {
                 "PUT" => agent.put(&url),
+                "PATCH" => agent.patch(&url),
                 _ => agent.post(&url),
             };
             r = r.header("content-type", "application/json");

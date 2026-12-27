@@ -1,7 +1,7 @@
 /** Terminal escapes: SGR sequences colour the text, every other one is dropped. */
 const ESCAPE = /\x1b\[([0-?]*)[ -/]*([@-~])|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[ -/]*[0-~]/g;
 
-const COLORS = ["ansi-black", "ansi-red", "ansi-green", "ansi-yellow", "ansi-blue", "ansi-magenta", "ansi-cyan", "ansi-white"];
+const COLORS = ["text-faint", "text-ansi-red", "text-ansi-green", "text-ansi-yellow", "text-ansi-blue", "text-ansi-magenta", "text-ansi-cyan", ""];
 
 export interface Span {
   text: string;
@@ -27,7 +27,7 @@ export function spans(text: string): Span[] {
   let from = 0;
   const flush = (to: number) => {
     if (to > from) {
-      out.push({ text: text.slice(from, to), look: [color, bold && "ansi-bold", dim && "ansi-dim"].filter(Boolean).join(" ") });
+      out.push({ text: text.slice(from, to), look: [color, bold && "font-semibold", dim && "opacity-60"].filter(Boolean).join(" ") });
     }
   };
   for (const match of text.matchAll(ESCAPE)) {

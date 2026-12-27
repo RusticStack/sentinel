@@ -7,7 +7,7 @@
 #   systemctl --user daemon-reload && systemctl --user start sentinel-server.service
 #
 # (a system-wide install uses /etc/containers/systemd/ and systemctl without
-# --user). Create the master key once, as in docs/deployment.md#container-examples.
+# --user).
 # The web interface joins it with sentinel-web.container and sentinel.network.
 # loginctl enable-linger <account> keeps a rootless service running after logout.
 [Unit]

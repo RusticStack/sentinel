@@ -97,7 +97,7 @@ fn fixture() -> Fixture {
                     suspended: false,
                     permissions_valid: true,
                     runner: sentinel_core::RunnerPermissions::ALL,
-                    migration: sentinel_core::MigrationPermissions::ALL,
+                    write: sentinel_core::WritePermissions::ALL,
                     expected: 0,
                 },
                 now,
@@ -127,17 +127,20 @@ fn fixture() -> Fixture {
             Ok(())
         })
         .unwrap();
-    let classes: Arc<[RunnerClass]> = vec![
-        RunnerClass::parse(CLASS).unwrap(),
-        RunnerClass::parse("sentinel-4vcpu-ubuntu-2404-arm").unwrap(),
-    ]
-    .into();
+    sentinel_store::settings::change(
+        &store,
+        sentinel_store::registration::Authority::HostLocal,
+        serde_json::json!({
+            "source_destinations": ["https://github.com"],
+            "runners": { "classes": [CLASS, "sentinel-4vcpu-ubuntu-2404-arm"] },
+        }),
+        UnixMillis::now(),
+    )
+    .unwrap();
     let resolver = Resolver::new(
         Arc::clone(&store),
         Some(key),
         None,
-        Arc::from(vec!["https://github.com".to_owned()]),
-        classes,
         Arc::new(NoFetch),
         Arc::new(sentinel_intake::GitLister),
         dir.path().join("work"),
@@ -560,7 +563,7 @@ fn a_withdrawn_permission_or_a_removed_app_refuses_the_next_queued_job() {
                     suspended: false,
                     permissions_valid: true,
                     runner: sentinel_core::RunnerPermissions::grants(true, false),
-                    migration: sentinel_core::MigrationPermissions::ALL,
+                    write: sentinel_core::WritePermissions::ALL,
                     expected: 1,
                 },
                 UnixMillis::now(),

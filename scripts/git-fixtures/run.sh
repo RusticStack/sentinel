@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The G08 fixture matrix: raise the forges, push through their hooks, tear them down.
+# The Git fixtures: raise the forges, push through their hooks, tear them down.
 #
 #   scripts/git-fixtures/run.sh up [fixture ...]
 #   scripts/git-fixtures/run.sh down [fixture ...]

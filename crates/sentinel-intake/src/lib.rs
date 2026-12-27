@@ -1,6 +1,8 @@
 //! Requests are acknowledged only after the delivery commits; no pipeline runs on the request path.
+pub mod images;
 pub mod ingest;
 pub mod lane;
+pub mod outbound;
 pub mod poll;
 mod pool;
 pub mod resolve;
@@ -8,6 +10,7 @@ pub mod runner;
 pub mod schedules;
 pub mod source;
 
+pub use images::Images;
 pub use ingest::{Error, Github, Ingested};
 pub use lane::{Batch, Lane, Settled};
 pub use poll::{GitLister, ListRequest, Lister, Notice, Poll};

@@ -154,10 +154,10 @@ fn a_literal_split_across_a_sealed_segment_is_found_once_single_or_paged() {
         .search(b"needle", last_of_seg0, SEARCH_SCAN_BYTES, Some(&carry))
         .unwrap();
     assert_eq!(summary(&second.matches), expected[..1]);
-    let legacy = log
+    let uncarried = log
         .search(b"needle", last_of_seg0, SEARCH_SCAN_BYTES, None)
         .unwrap();
-    assert_eq!(summary(&legacy.matches), expected[..1]);
+    assert_eq!(summary(&uncarried.matches), expected[..1]);
 
     for frames in [128u64, 37] {
         let budget = frames * PAYLOAD as u64;

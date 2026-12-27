@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Measures G08's committed generic-Git fixtures through a real controller and worker.
+# Runs the Git fixtures through a real controller and worker, and times each stage.
 #
 #   scripts/git-fixtures/controller-run.sh <server-package-dir> <worker-package-dir> <work-dir> [fixture ...]
 #
@@ -73,12 +73,11 @@ for name in $NAMES; do
     . "$(fx_state "$name")/bindings.sh"
     printf '%s\n' "$FIXTURE_REMOTE" >>"$WORK/remotes"
 done
-python3 - "$WORK/remotes" "$DATA/source-destinations.json" <<'PY'
+DESTINATIONS=$(python3 - "$WORK/remotes" <<'PY'
 import json, sys
 from urllib.parse import urlsplit
-src, out = sys.argv[1:3]
 authorities = []
-for line in open(src, encoding="utf8"):
+for line in open(sys.argv[1], encoding="utf8"):
     u = urlsplit(line.strip())
     host = u.hostname or ""
     if u.scheme not in ("https", "ssh") or not host:
@@ -91,16 +90,14 @@ for line in open(src, encoding="utf8"):
         authority += f":{u.port}"
     if authority not in authorities:
         authorities.append(authority)
-with open(out, "w", encoding="utf8") as f:
-    json.dump(authorities, f)
-    f.write("\n")
+print(json.dumps(authorities))
 PY
-chmod 600 "$DATA/source-destinations.json"
-cat "$DATA/source-destinations.json"
+)
+echo "$DESTINATIONS"
 
 step "admin setup"
 adm bootstrap --username root >/dev/null
-adm "key create" >/dev/null
+adm "settings set" source_destinations "$DESTINATIONS"
 TENANT=$(adm "tenant create" --slug acme | tr -d '\n')
 ACTOR=$(adm status | sed -n 's/.*subject=\([^ ]*\).*/\1/p' | head -1)
 [ -n "$TENANT" ] && [ -n "$ACTOR" ] || fx_die "admin setup did not produce a tenant and actor"

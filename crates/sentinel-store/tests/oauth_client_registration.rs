@@ -394,10 +394,10 @@ fn registration_policy_defaults_to_metadata_documents_and_names_are_not_imperson
     }
 }
 
-/// A registered MCP client may be capped at `artifacts:read` (bit 3) since migration 71 — the mask
-/// migration 42 wrote refused it — and the trigger still refuses a scope the MCP set does not hold.
+/// A registered MCP client may be capped at `artifacts:read` (bit 3), and the trigger refuses a scope the MCP set
+/// does not hold.
 #[test]
-fn a_client_cap_may_now_name_artifacts_read_and_nothing_outside_its_mask() {
+fn a_client_cap_may_name_artifacts_read_and_nothing_outside_its_mask() {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path().join("metadata.sqlite"), Durability::Normal).unwrap();
     let id = format!("m_{}", "c".repeat(62));
@@ -414,8 +414,8 @@ fn a_client_cap_may_now_name_artifacts_read_and_nothing_outside_its_mask() {
         .read(|connection| oauth::client(connection, &id))
         .unwrap();
     assert_eq!(stored.max_scopes, Scopes::MCP);
-    // `cache:write` is not an MCP scope, and asking for it is refused before a row exists.
-    assert!(!Scopes::MCP.contains(Scopes::CACHE_WRITE));
+    // `artifacts:write` is not an MCP scope, and asking for it is refused before a row exists.
+    assert!(!Scopes::MCP.contains(Scopes::ARTIFACTS_WRITE));
     // The trigger is the backstop for a row written without that check.
     let raw = store.writer().write(|tx| {
         for (client, mask) in [("m_raw_ok", 79), ("m_raw_bad", 1023)] {

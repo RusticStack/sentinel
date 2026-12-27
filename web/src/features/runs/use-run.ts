@@ -7,7 +7,8 @@ import type { Link } from "@/api/live";
 import type { Fault, Loaded } from "@/api/loaded";
 import type { AttemptId, AttemptSteps, Run, RunEvent, RunSnapshot } from "@/api/types";
 
-export type RunLink = Link | { refused: Fault };
+/** `since`: when the updates stopped, for as long as they do. */
+export type RunLink = { state: Link; since: number | null } | { refused: Fault };
 
 /** A log that is late is given up after ten seconds; this is well past it. */
 const PENDING_TRIES = 30;
@@ -18,7 +19,7 @@ const PENDING_TRIES = 30;
  */
 export function useRun(initial: RunEvent) {
   const [snapshot, setSnapshot] = useState(initial);
-  const [link, setLink] = useState<RunLink>("live");
+  const [link, setLink] = useState<RunLink>({ state: "live", since: null });
   const [generation, setGeneration] = useState(0);
   const version = useRef(initial.version);
   const { id } = initial.run;
@@ -27,11 +28,17 @@ export function useRun(initial: RunEvent) {
   useEffect(() => {
     if (settled) return;
     const stop = new AbortController();
+    const onLink = (state: Link) =>
+      setLink((before) => {
+        const since = state === "live" ? null : (("since" in before && before.since) || Date.now());
+        return "state" in before && before.state === state && before.since === since ? before : { state, since };
+      });
     void (async () => {
       // Most runs that are looked at are over, and need none of this.
       const { Refused, runChanges } = await import("@/api/live");
       try {
-        for await (const next of runChanges(id, version.current, { signal: stop.signal, onLink: setLink })) {
+        for await (const next of runChanges(id, version.current, { signal: stop.signal, onLink })) {
+          onLink("live");
           version.current = next.version;
           setSnapshot(next);
         }

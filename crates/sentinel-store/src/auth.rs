@@ -128,9 +128,9 @@ pub fn get_run_spec(
     run: sentinel_core::RunId,
 ) -> Result<sentinel_pipeline::run::RunSpec> {
     repo_scope(principal, Permissions::READ)?;
-    let (format, bytes) = conn
+    let bytes: Vec<u8> = conn
         .prepare_cached(repo_query!(
-            "s.format, s.spec",
+            "s.spec",
             "JOIN runs x ON x.repo_id = r.id AND x.tenant_id = r.tenant_id
          JOIN run_specs s ON s.run_id = x.id AND s.tenant_id = x.tenant_id",
             "AND x.id = ?5"
@@ -143,16 +143,10 @@ pub fn get_run_spec(
                 principal.repo.as_ref().map(RepoId::as_bytes),
                 run.as_bytes()
             ],
-            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?)),
+            |r| r.get(0),
         )
         .optional()?
         .ok_or(Error::NotFound)?;
-    // Older formats stay readable (`RunSpec::decode`), and a spec that states no runtime is still written as 6.
-    let readable = sentinel_pipeline::run::SPEC_FORMAT_READ_MIN as i64
-        ..=sentinel_pipeline::run::SPEC_FORMAT as i64;
-    if !readable.contains(&format) {
-        return Err(Error::Corrupt("run_specs.format"));
-    }
     sentinel_pipeline::run::RunSpec::decode(&bytes).map_err(|_| Error::Corrupt("run_specs.spec"))
 }
 
@@ -235,7 +229,7 @@ pub enum Authority {
     Session {
         principal: Principal,
         token: Digest,
-        id: Option<SessionId>,
+        id: SessionId,
         step_up_ms: i64,
     },
     HostLocal,
@@ -370,7 +364,7 @@ impl Authority {
 
     pub const fn created_session(&self) -> Option<SessionId> {
         match self {
-            Authority::Session { id, .. } => *id,
+            Authority::Session { id, .. } => Some(*id),
             _ => None,
         }
     }
@@ -708,6 +702,8 @@ fn keep_the_owner(tx: &Transaction<'_>, tenant: TenantId, user: UserId) -> Resul
     Ok(())
 }
 
+/// Resolves a name only among the tenant's own members, so the member routes do not tell which accounts exist. Adding
+/// somebody by `usr_` identifier is the one exception: that it worked cannot be hidden from whoever holds the identifier.
 pub fn resolve_member(conn: &Connection, tenant: TenantId, text: &str) -> Result<UserId> {
     if let Ok(user) = text.parse::<UserId>() {
         return Ok(user);
@@ -1048,6 +1044,7 @@ fn bounded_text(value: &str, max: usize, field: &'static str) -> Result<()> {
 pub mod provisioning {
     use super::*;
 
+    /// Admits whoever it is given, platform administrators included: no route may lead here.
     pub fn insert_human(
         tx: &Transaction<'_>,
         user: UserId,

@@ -7,11 +7,11 @@ use std::{
 };
 
 use crate::http::{BodyErr, Header, Request, Response, StatusCode};
-use crate::streams::{LogTail, Opening, Subject};
+use crate::streams::{Lists, LogTail, Opening, Subject};
 use sentinel_auth::cookie;
 use sentinel_core::{
-    ArtifactId, AttemptId, JobId, JobState, RepoId, RunId, RunState, UnixMillis, UploadId, UserId,
-    WorkerId,
+    ArtifactId, AttemptId, JobId, JobState, RepoId, RunId, RunState, TenantId, UnixMillis,
+    UploadId, UserId, WorkerId,
     auth::{Permissions, Principal, Scopes},
 };
 use sentinel_intake::ingest;
@@ -34,7 +34,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::{
-    LOG_WAIT, MAX_UPLOAD_CHUNK, State, TRANSFERS,
+    LOG_WAIT, MAX_UPLOAD_CHUNK, Share, State,
     archive::{Archive, Format},
     auth::{self, Identity, Refusal, Via},
     download_link,
@@ -84,18 +84,6 @@ pub(crate) fn ok(value: Value) -> Route {
 
 pub(crate) fn err(code: ErrorCode, message: impl Into<String>) -> ApiError {
     ApiError::new(code, message)
-}
-
-/// A line or wall-clock lookup is promised for the segmented store only: a legacy flat log has no index and no
-/// checkpoints to seek, so the client is told the log it asked cannot answer instead of a position that is not one.
-fn seek_error(e: StoreError) -> ApiError {
-    match e {
-        StoreError::NotFound => err(
-            ErrorCode::InvalidRequest,
-            "line and at need a segmented log; page this attempt by after",
-        ),
-        e => store_error(e),
-    }
 }
 
 pub(crate) fn store_error(e: StoreError) -> ApiError {
@@ -420,6 +408,12 @@ pub(crate) fn route(
     if let Some(reply) = crate::github_app::route(state, request, method, &parts) {
         return reply;
     }
+    if let Some(reply) = crate::repositories::route(state, request, method, &parts, query) {
+        return reply;
+    }
+    if let Some(reply) = crate::first_pipeline::route(state, request, method, &parts) {
+        return reply;
+    }
     if let Some(reply) = account::route(state, request, method, &parts) {
         return reply;
     }
@@ -452,15 +446,9 @@ pub(crate) fn route(
         }
         ("GET", ["api", "v1", "version"]) => {
             identify(state, request, false)?;
-            let schema: i64 = state
+            let schema = state
                 .store
-                .read(|c| {
-                    Ok(c.query_row(
-                        "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
-                        [],
-                        |r| r.get(0),
-                    )?)
-                })
+                .read(sentinel_store::schema::version)
                 .map_err(store_error)?;
             ok(json!({
                 "version": env!("CARGO_PKG_VERSION"),
@@ -473,7 +461,14 @@ pub(crate) fn route(
             }))
         }
         ("GET", ["api", "v1", "health"]) => {
-            ok(json!({ "ok": true, "github_sign_in": state.github.get().is_some() }))
+            // The process ends when it loses a thread it needs; until it has, it must not pass for healthy.
+            let whole =
+                !state.stop.load(Ordering::Acquire) && sentinel_core::vital::ended().is_none();
+            Ok(Reply::Json(
+                if whole { 200 } else { 503 },
+                json!({ "ok": whole, "github_sign_in": state.github.get().is_some() }),
+                Vec::new(),
+            ))
         }
         ("GET", ["api", "v1", "ready"]) => ready(state),
         ("POST", ["mcp"]) => crate::mcp::post(state, request),
@@ -513,6 +508,11 @@ pub(crate) fn route(
                 "stepped_up": who.stepped_up,
                 "mfa": admin::mfa_enrolled(state, who.user)?,
             });
+            if who.scopes.contains(Scopes::RUNS_READ) {
+                reply["changes"] = crate::streams::position(&state.store, who.principal)
+                    .map_err(store_error)?
+                    .into();
+            }
             if let Some(csrf) = session_csrf(request, &who) {
                 reply["csrf"] = csrf.into();
             }
@@ -631,6 +631,7 @@ pub(crate) fn route(
             ],
         ) => crate::workflows::pull_request(state, request, slug, name),
         ("GET", ["api", "v1", "runs"]) => views::feed(state, request, query),
+        ("GET", ["api", "v1", "events"]) => list_events(state, request, query),
         ("GET", ["api", "v1", "runs", "histogram"]) => overview::histogram(state, request, query),
         ("GET", ["api", "v1", "repositories", "summary"]) => {
             overview::repositories(state, request, query)
@@ -665,16 +666,28 @@ pub(crate) fn route(
             let who = identify(state, request, false)?;
             auth::require_scope(&who, Scopes::RUNS_READ)?;
             let run: RunId = id(run, "run")?;
-            let manifest = state
+            let (manifest, images) = state
                 .store
                 .read(|c| {
                     let repo = lookup::run_repo(c, run)?;
                     let tenant = authz::require_repo(c, who.principal, repo, Permissions::READ)?;
-                    sentinel_store::sources::manifest(c, tenant, run)
+                    Ok((
+                        sentinel_store::sources::manifest(c, tenant, run)?,
+                        runs::images(c, tenant, run)?,
+                    ))
                 })
                 .map_err(store_error)?;
             ok(json!({
                 "run": run.to_string(),
+                "images": images
+                    .iter()
+                    .map(|image| json!({
+                        "job": image.job,
+                        "image": image.image,
+                        "digest": image.digest,
+                        "platform": image.platform,
+                    }))
+                    .collect::<Vec<_>>(),
                 "sources": manifest
                     .iter()
                     .map(|source| json!({
@@ -1049,7 +1062,7 @@ fn authorize_run(
     principal: Principal,
     run: RunId,
     required: Permissions,
-) -> Result<sentinel_core::TenantId, ApiError> {
+) -> Result<TenantId, ApiError> {
     state
         .store
         .read(|c| {
@@ -1064,7 +1077,7 @@ fn authorize_job(
     principal: Principal,
     job: JobId,
     required: Permissions,
-) -> Result<sentinel_core::TenantId, ApiError> {
+) -> Result<TenantId, ApiError> {
     state
         .store
         .read(|c| {
@@ -1540,6 +1553,66 @@ fn input_value(
     ))
 }
 
+/// Gives every image named by tag the digest its registry has for it now, which the run records.
+fn resolve_tags(
+    state: &State,
+    request: &Request,
+    who: &auth::Identity,
+    (slug, name): (&str, &str),
+    spec: &mut RunSpec,
+) -> Result<(), ApiError> {
+    use sentinel_intake::images::{Error as Image, Wanted};
+    let mut wanted: Vec<Wanted> = Vec::new();
+    for image in spec.images.iter().filter(|image| !image.is_pinned()) {
+        if !wanted.iter().any(|known| known.image == *image) {
+            wanted.push(Wanted {
+                image: image.clone(),
+                auth: None,
+            });
+        }
+    }
+    if wanted.is_empty() {
+        return Ok(());
+    }
+    // Judged again with the run: this one only decides whether to ask a registry for the caller.
+    let tenant = state
+        .store
+        .read(|c| {
+            let tenant = lookup::tenant_by_slug(c, slug)?;
+            let repo = lookup::repo_by_name(c, tenant, name)?;
+            authz::require_repo(c, who.principal, repo, Permissions::RUN)
+        })
+        .map_err(store_error)?;
+    let slot = crate::repositories::lookup(state, tenant)?;
+    request.yield_handler();
+    let answers = state.images.digests(&wanted);
+    drop(slot);
+    request.resume_handler();
+    for (image, job) in spec.images.iter_mut().zip(&spec.pipeline.jobs) {
+        let Some(at) = wanted.iter().position(|known| known.image == *image) else {
+            continue;
+        };
+        match &answers[at] {
+            Ok(digest) => image
+                .pin(digest)
+                .map_err(|_| err(ErrorCode::Internal, "controller fault"))?,
+            Err(Image::Refused(why)) => {
+                return Err(err(
+                    ErrorCode::InvalidRequest,
+                    format!("pipeline: jobs.{}.image: {why}", job.name),
+                ));
+            }
+            Err(Image::Unavailable(why)) => {
+                return Err(err(
+                    ErrorCode::UpstreamFailed,
+                    format!("jobs.{}.image: {why}; retry shortly", job.name),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn dispatch_run(state: &State, request: &mut Request, slug: &str, name: &str) -> Route {
     let who = identify(state, request, true)?;
     auth::require_scope(&who, Scopes::RUNS_WRITE)?;
@@ -1602,13 +1675,8 @@ fn dispatch_run(state: &State, request: &mut Request, slug: &str, name: &str) ->
     let mut spec = RunSpec::new(source, compiled)
         .map_err(|e| err(ErrorCode::InvalidRequest, format!("spec: {e:?}")))?;
     spec.inputs = inputs;
-    let images = runs::pinned_images(&spec).map_err(|error| match error {
-        StoreError::InvalidInput(_) => err(ErrorCode::InvalidRequest, "image reference"),
-        _ => err(
-            ErrorCode::InvalidRequest,
-            "every image must be pinned by digest",
-        ),
-    })?;
+    resolve_tags(state, request, &who, (slug, name), &mut spec)?;
+    let images = runs::pinned_images(&spec).map_err(store_error)?;
     let digest = spec.pipeline.digest.to_le_bytes();
     let pipeline_sha = spec.source.sha.clone();
     let source_ref = spec.source.ref_name.clone();
@@ -1630,11 +1698,10 @@ fn dispatch_run(state: &State, request: &mut Request, slug: &str, name: &str) ->
             let now = UnixMillis::now();
             let steady = UnixMillis::steady();
             if let Some(key) = key {
-                match idempotency::begin(tx, scope, key, fingerprint, steady)? {
-                    idempotency::Begin::Execute => {}
-                    idempotency::Begin::Replay(run) => return Ok(Err(Some(run))),
-                    idempotency::Begin::Mismatch => return Ok(Err(None)),
-                    idempotency::Begin::InFlight => return Err(StoreError::WriteAmbiguous),
+                match idempotency::recall(tx, scope, key, fingerprint, steady)? {
+                    idempotency::Recall::New => {}
+                    idempotency::Recall::Replay(run) => return Ok(Err(Some(run))),
+                    idempotency::Recall::Mismatch => return Ok(Err(None)),
                 }
             }
             let run = RunId::new();
@@ -1672,7 +1739,7 @@ fn dispatch_run(state: &State, request: &mut Request, slug: &str, name: &str) ->
             // A manual run publishes nothing: it must never satisfy the required aggregate.
             checks::record_run(tx, tenant, run, now)?;
             if let Some(key) = key {
-                idempotency::complete(tx, scope, key, run)?;
+                idempotency::record(tx, scope, key, fingerprint, run, steady)?;
             }
             Ok(Ok((tenant, run, jobs)))
         })
@@ -1725,8 +1792,10 @@ fn take_slot(counter: &Arc<AtomicUsize>, cap: usize) -> Option<Slot> {
     }
 }
 
-pub(crate) fn slot(state: &State) -> Result<Slot, ApiError> {
-    take_slot(&state.transfers, TRANSFERS)
+pub(crate) fn slot(state: &State, tenant: TenantId) -> Result<Share, ApiError> {
+    state
+        .transfers
+        .take(tenant)
         .ok_or_else(|| err(ErrorCode::RateLimited, "transfer slots exhausted; retry"))
 }
 
@@ -1736,13 +1805,13 @@ const RECHECK: std::time::Duration = std::time::Duration::from_millis(10);
 const STOP_SLICE: std::time::Duration = std::time::Duration::from_millis(250);
 
 struct Standing {
-    tenant: sentinel_core::TenantId,
+    tenant: TenantId,
     epoch: i64,
     checked: std::time::Instant,
 }
 
 impl Standing {
-    fn new(state: &State, tenant: sentinel_core::TenantId) -> Result<Standing, ApiError> {
+    fn new(state: &State, tenant: TenantId) -> Result<Standing, ApiError> {
         let epoch = state
             .store
             .read(|c| sentinel_store::tenancy::epoch(c, tenant))
@@ -1796,7 +1865,7 @@ fn attempt_log(
     state: &State,
     principal: Principal,
     attempt: AttemptId,
-) -> Result<(sentinel_core::TenantId, RunId, JobId), ApiError> {
+) -> Result<(TenantId, RunId, JobId), ApiError> {
     state
         .store
         .read(|c| {
@@ -1875,7 +1944,7 @@ fn attempt_logs(state: &State, request: &mut Request, attempt: &str, query: &str
             let seek = state
                 .logs
                 .seek_line(run, job, attempt, line)
-                .map_err(seek_error)?;
+                .map_err(store_error)?;
             (
                 seek.after,
                 json!({
@@ -1891,7 +1960,7 @@ fn attempt_logs(state: &State, request: &mut Request, attempt: &str, query: &str
             let seek = state
                 .logs
                 .seek_time(run, job, attempt, UnixMillis(at as i64))
-                .map_err(seek_error)?;
+                .map_err(store_error)?;
             (
                 seek.after,
                 json!({
@@ -1939,10 +2008,6 @@ fn attempt_logs(state: &State, request: &mut Request, attempt: &str, query: &str
         state
             .logs
             .tail_page(run, job, attempt, after, page, step)
-            .or_else(|e| match e {
-                StoreError::NotFound => state.logs.tail_legacy_page(attempt, after, page, step),
-                e => Err(e),
-            })
             .or_else(|e| match e {
                 // A log that has not begun is waited for like the next line of one that has. Once its attempt is
                 // over there is nothing to wait for.
@@ -2058,12 +2123,18 @@ fn ready(state: &State) -> Route {
     if state.controller.connected().is_empty() {
         degraded.push("no_workers_connected");
     }
-    let ready = !stopping && reads && commits;
+    let ended = sentinel_core::vital::ended();
+    let ready = !stopping && reads && commits && ended.is_none();
     Ok(Reply::Json(
         if ready { 200 } else { 503 },
         json!({
             "ready": ready,
-            "checks": { "stopping": stopping, "store_reads": reads, "store_commits": commits },
+            "checks": {
+                "stopping": stopping,
+                "store_reads": reads,
+                "store_commits": commits,
+                "ended_thread": ended,
+            },
             "degraded": degraded,
         }),
         Vec::new(),
@@ -2094,7 +2165,6 @@ fn events(
     request: &Request,
     who: &Identity,
     scope: Scopes,
-    (tenant, repo): (sentinel_core::TenantId, RepoId),
     subject: Subject,
 ) -> Route {
     let presented = auth::Presented::of(
@@ -2118,10 +2188,33 @@ fn events(
         _slot: slot,
         who: presented,
         scope,
-        tenant,
-        repo,
         subject,
     })))
+}
+
+/// What changed in the lists, counts and overviews of everything the caller may read.
+fn list_events(state: &State, request: &Request, query: &str) -> Route {
+    let who = identify(state, request, false)?;
+    auth::require_scope(&who, Scopes::RUNS_READ)?;
+    // A filter that is not understood must not be answered as if there were none.
+    if form_urlencoded::parse(query.as_bytes()).any(|(name, _)| name != "tenant") {
+        return Err(err(
+            ErrorCode::InvalidRequest,
+            "the only parameter is tenant",
+        ));
+    }
+    let tenant = decoded(query, "tenant")?;
+    let resume = header_value(request, "last-event-id")
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned);
+    let lists = Lists::open(&state.store, who.principal, tenant, resume).map_err(store_error)?;
+    events(
+        state,
+        request,
+        &who,
+        Scopes::RUNS_READ,
+        Subject::Lists(lists),
+    )
 }
 
 fn run_events(state: &State, request: &Request, run: &str, query: &str) -> Route {
@@ -2140,11 +2233,12 @@ fn run_events(state: &State, request: &Request, run: &str, query: &str) -> Route
         })
         .map_err(store_error)?;
     let subject = Subject::Run {
+        place,
         run,
         version,
         logs: who.scopes.contains(Scopes::LOGS_READ),
     };
-    events(state, request, &who, Scopes::RUNS_READ, place, subject)
+    events(state, request, &who, Scopes::RUNS_READ, subject)
 }
 
 fn log_stream(state: &State, request: &Request, attempt: &str, query: &str) -> Route {
@@ -2178,10 +2272,10 @@ fn log_stream(state: &State, request: &Request, attempt: &str, query: &str) -> R
                 Err(StoreError::NotFound) => return Err(no_log()),
                 Err(e) => return Err(store_error(e)),
             };
-            Subject::Log(LogTail::new((run, job, attempt), after, at))
+            Subject::Log(LogTail::new(place, (run, job, attempt), after, at))
         }
     };
-    events(state, request, &who, Scopes::LOGS_READ, place, subject)
+    events(state, request, &who, Scopes::LOGS_READ, subject)
 }
 
 /// A run's version as its answers write it.
@@ -2328,10 +2422,6 @@ fn log_search(state: &State, request: &Request, attempt: &str, query: &str) -> R
     let found = state
         .logs
         .search(run, job, attempt, search)
-        .or_else(|e| match e {
-            StoreError::NotFound => state.logs.search_legacy(attempt, search),
-            e => Err(e),
-        })
         .map_err(store_error)?;
     ok(json!({
         "attempt": attempt.to_string(),
@@ -2397,7 +2487,7 @@ fn upload_tenant(
     principal: Principal,
     upload: UploadId,
     write: bool,
-) -> Result<sentinel_core::TenantId, ApiError> {
+) -> Result<TenantId, ApiError> {
     state
         .store
         .read(|c| {
@@ -2450,6 +2540,12 @@ fn artifact_pin(state: &State, request: &mut Request, run: &str, art: &str, pin:
         .writer()
         .write(move |tx| {
             let tenant = lookup::run_tenant(tx, run)?;
+            if authz::require_tenant_admin(tx, who.principal, tenant).is_err() {
+                // Only somebody who can read the run learns that it is there.
+                let repo = lookup::run_repo(tx, run)?;
+                authz::require_repo(tx, who.principal, repo, Permissions::READ)?;
+                return Err(StoreError::Forbidden);
+            }
             if pin {
                 Ok(Some(sentinel_store::retention::pin(
                     tx,
@@ -2552,7 +2648,7 @@ fn upload_chunk(state: &State, request: &mut Request, upload: &str, query: &str)
     let offset: u64 = query_param(query, "offset")
         .and_then(|v| v.parse().ok())
         .ok_or_else(|| err(ErrorCode::InvalidRequest, "offset query parameter required"))?;
-    let _slot = slot(state)?;
+    let _slot = slot(state, tenant)?;
     let bytes = body_limit(request, MAX_UPLOAD_CHUNK)?;
     if bytes.is_empty() {
         return Err(err(ErrorCode::InvalidRequest, "empty chunk"));
@@ -2580,7 +2676,7 @@ fn upload_chunk(state: &State, request: &mut Request, upload: &str, query: &str)
 }
 
 /// Retire in its own transaction: inside the refused request's, it would roll back.
-fn retire_expired(state: &State, tenant: sentinel_core::TenantId, upload: UploadId) -> ApiError {
+fn retire_expired(state: &State, tenant: TenantId, upload: UploadId) -> ApiError {
     let objects = Arc::clone(&state.objects);
     if let Ok(true) = state
         .store
@@ -2597,7 +2693,7 @@ fn upload_commit(state: &State, request: &mut Request, upload: &str) -> Route {
     auth::require_scope(&who, Scopes::RUNS_WRITE)?;
     let upload: UploadId = id(upload, "upload")?;
     let tenant = upload_tenant(state, who.principal, upload, true)?;
-    let _slot = slot(state)?;
+    let _slot = slot(state, tenant)?;
     let prepared = state
         .store
         .read(|c| state.objects.upload_session(c, tenant, upload))
@@ -2692,7 +2788,7 @@ fn attach_scope(
     principal: Principal,
     run: RunId,
     name: &str,
-) -> sentinel_store::Result<(sentinel_core::TenantId, RepoId)> {
+) -> sentinel_store::Result<(TenantId, RepoId)> {
     let repo = lookup::run_repo(c, run)?;
     let tenant = authz::require_repo(c, principal, repo, Permissions::RUN)?;
     if artifacts::run_upload_exists(c, run, name)? {
@@ -2885,7 +2981,7 @@ fn artifact_archive(
 /// Streams one artifact's archive, from the manifest alone.
 fn archive_reply(
     state: &State,
-    tenant: sentinel_core::TenantId,
+    tenant: TenantId,
     row: &artifacts::Row,
     manifest: sentinel_store::objects::Manifest,
     format: Format,
@@ -2907,7 +3003,7 @@ fn archive_reply(
         .prime()
         .map_err(|_| err(ErrorCode::Internal, "controller fault"))?;
     let len = archive.len();
-    let slot = slot(state)?;
+    let slot = slot(state, tenant)?;
     let headers = vec![
         header("content-type", format.content_type()),
         header(
@@ -3101,16 +3197,12 @@ fn redeem_link(state: &State, token: &str) -> Route {
 }
 
 /// One entry's bytes, verified while they stream exactly as a whole-object download is.
-fn entry_reply(
-    state: &State,
-    tenant: sentinel_core::TenantId,
-    entry: &sentinel_store::objects::Entry,
-) -> Route {
+fn entry_reply(state: &State, tenant: TenantId, entry: &sentinel_store::objects::Entry) -> Route {
     let reader = state
         .objects
         .open_entry(tenant, entry.digest)
         .map_err(|_| err(ErrorCode::Internal, "controller fault"))?;
-    let slot = slot(state)?;
+    let slot = slot(state, tenant)?;
     let headers = vec![
         header(
             "content-disposition",
@@ -3171,15 +3263,15 @@ fn object_download(state: &State, request: &mut Request, slug: &str, digest: &st
     let digest =
         Digest::parse(digest).map_err(|_| err(ErrorCode::InvalidRequest, "malformed digest"))?;
     let (slug, principal) = (slug.to_owned(), who.principal);
-    let (mut reader, len) = state
+    let (tenant, (mut reader, len)) = state
         .store
         .read(|c| {
             let tenant = lookup::tenant_by_slug(c, &slug)?;
             authz::require_object_read(c, principal, tenant, digest.as_bytes())?;
-            state.objects.open_read(c, tenant, digest)
+            Ok((tenant, state.objects.open_read(c, tenant, digest)?))
         })
         .map_err(store_error)?;
-    let slot = slot(state)?;
+    let slot = slot(state, tenant)?;
     let tag = digest.to_string();
     let mut headers = vec![
         header("accept-ranges", "bytes"),
@@ -3220,12 +3312,12 @@ fn object_download(state: &State, request: &mut Request, slug: &str, digest: &st
     }
 }
 
-pub(crate) struct Held<R> {
+pub(crate) struct Held<R, S> {
     pub(crate) inner: R,
-    pub(crate) _slot: Slot,
+    pub(crate) _slot: S,
 }
 
-impl<R: Read> Read for Held<R> {
+impl<R: Read, S> Read for Held<R, S> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         self.inner.read(buf)
     }
@@ -3236,7 +3328,7 @@ struct Verified<R> {
     left: u64,
     hasher: blake3::Hasher,
     digest: Digest,
-    _slot: Slot,
+    _slot: Share,
 }
 
 impl<R: Read> Read for Verified<R> {
