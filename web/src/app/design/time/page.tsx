@@ -1,7 +1,13 @@
 import type { ReactNode } from "react";
 import type { JobShape } from "@/api/types";
 import { StateGlyph, StateWord } from "@/components/state";
-import { AxisGrid, axisFor, CoreTicks, Elapsed, lanesOf, NowLine, Ruler, RunningBar, RunShape } from "@/components/time";
+import { axisFor } from "@/components/time/axis";
+import { CoreTicks } from "@/components/time/core-ticks";
+import { Elapsed } from "@/components/time/elapsed";
+import { lanesOf } from "@/components/time/lanes";
+import { AxisGrid, Ruler } from "@/components/time/ruler";
+import { RunShape } from "@/components/time/run-shape";
+import { NowLine, RunningBar } from "@/components/time/running-bar";
 import { clock, duration } from "@/lib/format";
 
 export const dynamic = "force-dynamic";

@@ -8,7 +8,7 @@ import { CopyButton } from "@/components/run/copy-button";
 import { LOG_TIMES_COOKIE as TIMES_COOKIE, LOG_WRAP_COOKIE as WRAP_COOKIE, remember } from "@/components/shell/cookies";
 import { TopBar } from "@/components/shell/top-bar";
 import { LiveGlyph, StateGlyph, StateWord } from "@/components/state";
-import { Elapsed, NotLive } from "@/components/time";
+import { Elapsed, NotLive } from "@/components/time/elapsed";
 import { Button } from "@/components/ui/button";
 import { XIcon } from "@/components/ui/icons";
 import type { MenuEntry } from "@/components/ui/menu-button";

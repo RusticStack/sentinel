@@ -39,6 +39,8 @@ for (const theme of ["light", "dark"] as const) {
       for (const width of [360, 768, 1440]) {
         await page.setViewportSize({ width, height: 900 });
         await page.goto(address);
+        // A page without its heading is still being sent.
+        await expect(page.getByRole("heading", { level: 1 })).toBeVisible();
         await page.waitForTimeout(150);
         found.push(...(await judge(page, `${address} at ${width}`)));
       }

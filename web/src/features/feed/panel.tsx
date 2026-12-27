@@ -1,7 +1,9 @@
 "use client";
 import type { RunSummary } from "@/api/types";
 import { StateGlyph, StateWord } from "@/components/state";
-import { Ago, Elapsed, lanesOf, RunShape } from "@/components/time";
+import { Ago, Elapsed } from "@/components/time/elapsed";
+import { lanesOf } from "@/components/time/lanes";
+import { RunShape } from "@/components/time/run-shape";
 import { buttonVariants } from "@/components/ui/button";
 import { Link } from "@/components/ui/link";
 import { cellOf, endOf } from "@/features/runs/failures.ts";
