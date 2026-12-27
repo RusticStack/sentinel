@@ -302,6 +302,16 @@ fn delivery(
 #[test]
 fn preparation_is_acknowledgement_fenced_and_reruns_use_current_versions() {
     let f = fixture();
+    let last_used = || {
+        let reader = Principal::new(f.root, Permissions::ALL, None, None);
+        f.store
+            .read(|conn| {
+                let meta = secrets::describe(conn, reader, Scope::Repo(f.repo), "TOKEN")?;
+                Ok(secrets::recorded(conn, &meta)?.last_used_ms)
+            })
+            .unwrap()
+    };
+    assert_eq!(last_used(), None);
     let (_, job) = create_run(&f, UnixMillis(2_000));
     let first = next_offer(&f, UnixMillis(2_100));
     assert_eq!(first.job, job);
@@ -318,6 +328,7 @@ fn preparation_is_acknowledgement_fenced_and_reruns_use_current_versions() {
     ));
     acknowledge(&f, &first, UnixMillis(2_120));
     let (first_fence, first_bundle) = delivery(&f, &first, UnixMillis(2_130));
+    assert_eq!(last_used(), Some(2_130));
     assert_eq!(first_fence, Fence(first.fence.0));
     assert_eq!(first_bundle.targets.len(), 3);
     assert_eq!(
@@ -445,6 +456,7 @@ fn preparation_is_acknowledgement_fenced_and_reruns_use_current_versions() {
             "TOKEN".into()
         )]
     );
+    assert_eq!(last_used(), Some(2_820), "a refused delivery is no use");
     let ok_uses: i64 = f
         .store
         .read(|conn| {
