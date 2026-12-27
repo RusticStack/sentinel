@@ -126,6 +126,7 @@ pub fn create_run(
     Ok(ids)
 }
 
+/// Spelled as `workers.arch` is, because placement compares the two as text.
 fn job_arch(arch: Option<sentinel_pipeline::schema::Arch>) -> Option<&'static str> {
     match arch {
         Some(sentinel_pipeline::schema::Arch::Amd64) => Some("x86_64"),
@@ -219,6 +220,7 @@ fn render_group(
         event,
         inputs: &spec.inputs,
     };
+    // A template that does not evaluate leaves the run without a group: it neither waits for a run nor supersedes one.
     let Ok(rendered) = concurrency.group.render(&context, MAX_GROUP_BYTES) else {
         return Ok(None);
     };
@@ -237,6 +239,8 @@ fn render_group(
     })
 }
 
+/// A run created before its event is recorded has no `event.*` to render a group from. The group stays unset rather than
+/// guessed until [`apply_concurrency`].
 fn create_group(
     conn: &Connection,
     tenant: TenantId,

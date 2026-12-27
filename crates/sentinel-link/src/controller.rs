@@ -339,6 +339,7 @@ fn retry_with(
     }
 }
 
+/// An attempt whose report waits for the database must not be expired before that report is applied.
 fn shield(due: &mut Vec<(AttemptId, RunId, JobId)>, waiting: &HashSet<AttemptId>) {
     if !waiting.is_empty() {
         due.retain(|(attempt, _, _)| !waiting.contains(attempt));
@@ -1422,6 +1423,7 @@ impl Inner {
     }
 
     fn placement_pass(&self) {
+        // A job whose output cannot be stored would only use capacity to find that out.
         if !self.objects.admission().is_none_or(|a| a.is_open()) {
             return;
         }
@@ -2012,6 +2014,7 @@ impl Inner {
             Deferred::Report { event, summary } => {
                 let event = *event;
                 let summary = summary.clone();
+                // The marker on disk decides, not the worker. Read here, so the writer touches no file.
                 let ended = matches!(event, Event::Passed | Event::Failed(_))
                     && self.log_has_end(worker, attempt);
                 let state = self.write_store(move |tx| {
@@ -2871,6 +2874,7 @@ impl SessionHandler for Inner {
         };
         match self.logs.finish(run, job, attempt, last_seq, gaps) {
             Ok(()) => {
+                // Answered only once this committed: the worker drops its copy of the log on the acknowledgement.
                 if self
                     .write(move |tx| dispatch::log_ended(tx, attempt))
                     .is_err()

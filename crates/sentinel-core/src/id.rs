@@ -103,6 +103,8 @@ identifier!(RunnerLeaseId, "rsl");
 #[repr(transparent)]
 pub struct StepIndex(pub u16);
 
+/// Counts a job's leases; 0 means never leased. A worker names it in every report, so an attempt that a newer lease
+/// replaced cannot touch the job.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(transparent)]
 pub struct Fence(pub u64);
