@@ -962,6 +962,17 @@ pub fn due_where(
     })
 }
 
+pub(crate) const NEXT_DUE_SQL: &str =
+    "SELECT MIN(COALESCE(next_attempt_ms, 0)) FROM webhook_deliveries WHERE state IN (0, 1)";
+
+/// When the next open delivery is due; one that was never put off is due at once.
+pub fn next_due(conn: &Connection) -> Result<Option<UnixMillis>> {
+    let at: Option<i64> = conn
+        .prepare_cached(NEXT_DUE_SQL)?
+        .query_row([], |r| r.get(0))?;
+    Ok(at.map(UnixMillis))
+}
+
 pub fn any_due(conn: &Connection, state: State, now: UnixMillis) -> Result<bool> {
     if !state.is_open() {
         return Ok(false);

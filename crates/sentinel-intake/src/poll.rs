@@ -16,7 +16,7 @@ use sentinel_auth::sealed::Key;
 use sentinel_core::{RepoId, TenantId, UnixMillis};
 use sentinel_github::app::Current;
 use sentinel_protocol::source::{Access, ref_matches};
-use sentinel_store::{Error as StoreError, Store, poll};
+use sentinel_store::{Changes, Error as StoreError, Store, poll};
 
 use crate::{
     pool::{Busy, Next, Pace, Pool, Share, Work},
@@ -173,20 +173,26 @@ impl Work for Inner {
         (config.tenant, config.repo)
     }
 
+    fn changes(&self) -> &Changes {
+        self.store.changes()
+    }
+
     fn next(&self, mut busy: Busy) -> Result<Next<poll::Config>, StoreError> {
         let free = busy.free();
-        let items = if free == 0 {
-            Vec::new()
-        } else {
-            self.store.read(|conn| {
-                poll::due_where(conn, UnixMillis::now(), free, |tenant, repo| {
-                    busy.admit(tenant, repo)
-                })
-            })?
-        };
+        let (items, due) = self.store.read(|conn| {
+            let now = UnixMillis::now();
+            let due = poll::next_due(conn)?;
+            let items = if free == 0 || due.is_none_or(|due| due > now) {
+                Vec::new()
+            } else {
+                poll::due_where(conn, now, free, |tenant, repo| busy.admit(tenant, repo))?
+            };
+            Ok((items, due))
+        })?;
         Ok(Next {
             items,
             again: false,
+            due,
         })
     }
 

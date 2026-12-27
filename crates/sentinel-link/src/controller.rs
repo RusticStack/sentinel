@@ -74,7 +74,15 @@ const ORPHAN_SCAN_BUDGET: u32 = 4096;
 const LOG_STAMP_ROUNDS: u32 = 16;
 const LOG_EXPIRE_ROUNDS: u32 = 16;
 const STORAGE_ROUNDS: u32 = 16;
-const MAINTENANCE_TICK: Duration = Duration::from_millis(250);
+const MAINTENANCE_RETRY_MS: i64 = 250;
+/// The longest rest between two storage passes: they go by the wall clock, which can be set.
+const MAINTENANCE_REST: Duration = Duration::from_secs(60);
+
+#[derive(Default)]
+struct Upkeep {
+    policy: Option<StoragePolicy>,
+    stopped: bool,
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct StoragePolicy {
@@ -628,13 +636,11 @@ struct Inner {
     logs: Arc<LogStore>,
     objects: Arc<Objects>,
     publications: Publications,
-    storage: Mutex<Option<StoragePolicy>>,
     remote_budget: AtomicU64,
-    last_storage: AtomicI64,
     /// The last UTC day whose per-tenant class snapshot is complete, and where an unfinished day's batches stop.
     snapshot_done: AtomicI64,
     snapshot_resume: Mutex<Option<(i64, [u8; 16])>>,
-    maintenance: (Mutex<bool>, Condvar),
+    maintenance: (Mutex<Upkeep>, Condvar),
     remote_cache: Mutex<Option<std::path::PathBuf>>,
     tls: tls::Server,
     fleet: Mutex<HashMap<WorkerId, Arc<Peer>>>,
@@ -1803,27 +1809,33 @@ impl Inner {
     }
 
     fn maintenance_loop(&self) {
-        let (flag, cv) = &self.maintenance;
-        loop {
-            {
-                let stopped = flag.lock().unwrap_or_else(|p| p.into_inner());
-                let _ = cv
-                    .wait_timeout_while(stopped, MAINTENANCE_TICK, |stopped| !*stopped)
-                    .unwrap_or_else(|p| p.into_inner());
-            }
-            if self.stop.load(Ordering::Acquire) {
-                return;
-            }
-            let Some(policy) = *self.storage.lock().unwrap_or_else(|p| p.into_inner()) else {
-                continue;
+        let (upkeep, changed) = &self.maintenance;
+        let mut last = 0;
+        let mut now = upkeep.lock().unwrap_or_else(|p| p.into_inner());
+        while !now.stopped && !self.stop.load(Ordering::Acquire) {
+            let rest = if let Some(policy) = now.policy {
+                let interval = policy.interval_ms.max(MAINTENANCE_RETRY_MS);
+                let at = UnixMillis::now().0;
+                let left = last + interval - at;
+                if left <= 0 {
+                    drop(now);
+                    // A pass a backup kept out did not happen: it is tried again soon instead of a whole interval later.
+                    last = if self.storage_pass(UnixMillis(at)) {
+                        at
+                    } else {
+                        at - interval + MAINTENANCE_RETRY_MS
+                    };
+                    now = upkeep.lock().unwrap_or_else(|p| p.into_inner());
+                    continue;
+                }
+                Duration::from_millis(left.unsigned_abs()).min(MAINTENANCE_REST)
+            } else {
+                MAINTENANCE_REST
             };
-            let now = UnixMillis::now();
-            if now.0 - self.last_storage.load(Ordering::Relaxed) >= policy.interval_ms
-                // A pass a backup kept out did not happen: the next tick tries again instead of waiting a whole interval.
-                && self.storage_pass(now)
-            {
-                self.last_storage.store(now.0, Ordering::Relaxed);
-            }
+            now = changed
+                .wait_timeout(now, rest)
+                .unwrap_or_else(|p| p.into_inner())
+                .0;
         }
     }
 
@@ -3837,7 +3849,9 @@ impl Controller {
     }
 
     pub fn set_storage_policy(&self, policy: StoragePolicy) {
-        *self.inner.storage.lock().unwrap_or_else(|p| p.into_inner()) = Some(policy);
+        let (upkeep, changed) = &self.inner.maintenance;
+        upkeep.lock().unwrap_or_else(|p| p.into_inner()).policy = Some(policy);
+        changed.notify_all();
     }
 
     pub fn set_remote_cache_budget(&self, bytes: u64) {
@@ -3971,12 +3985,10 @@ impl Controller {
             logs,
             objects,
             publications: Publications::default(),
-            storage: Mutex::new(None),
             remote_budget: AtomicU64::new(sentinel_cache::remote::STORE_BUDGET_BYTES),
-            last_storage: AtomicI64::new(0),
             snapshot_done: AtomicI64::new(-1),
             snapshot_resume: Mutex::new(None),
-            maintenance: (Mutex::new(false), Condvar::new()),
+            maintenance: Default::default(),
             remote_cache: Mutex::new(None),
             tls,
             fleet: Mutex::new(HashMap::new()),
@@ -4086,9 +4098,9 @@ impl Controller {
             let _ = handle.join();
         }
         {
-            let (flag, cv) = &self.inner.maintenance;
-            *flag.lock().unwrap_or_else(|p| p.into_inner()) = true;
-            cv.notify_all();
+            let (upkeep, changed) = &self.inner.maintenance;
+            upkeep.lock().unwrap_or_else(|p| p.into_inner()).stopped = true;
+            changed.notify_all();
         }
         let peers: Vec<Arc<Peer>> = self
             .inner
