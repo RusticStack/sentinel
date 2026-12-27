@@ -119,6 +119,8 @@ test.describe("as a platform administrator", () => {
     await expect(title).toBeFocused();
     await expect(page.getByRole("region", { name: "Command that adds the worker" })).toContainText("install --name build-9 --job-network egress --with-packages <<'EOF'");
     await expect(page.getByText("Waiting for the machine.")).toBeVisible();
+    await page.getByText("I prefer files").click();
+    await expect(page.getByRole("region", { name: "Commands for the files" })).toContainText("sudo sh install.sh install --name build-9 --job-network egress --with-packages < enrollment");
     // The secret is on the page only: not in its address, not kept, and gone once it is of no use.
     expect(page.url()).not.toContain("sntl_");
     expect(await page.evaluate(() => JSON.stringify({ ...localStorage, ...sessionStorage }))).not.toContain("sntl_");
