@@ -1,4 +1,8 @@
 //! A frame is acknowledged only after it is written and fdatasynced; the worker may then drop it from its spool.
+//!
+//! In `<run>/<job>/<attempt>`, `seg-NNNNNN` hold the records (`.z` once compressed), `holes` the open holes of a live
+//! log, `jump` the first sequence ever missing, `end` the mark that the log is complete. `index` only saves time and is
+//! rebuilt when damaged. A frame that will never arrive is part of a declared gap: a log never reads as whole over a loss.
 
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
@@ -9,7 +13,7 @@ use std::{
         Arc, Condvar, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    thread::{self, JoinHandle},
+    thread::JoinHandle,
     time::{Duration, Instant},
 };
 
@@ -28,6 +32,8 @@ const INDEX_MAGIC: &[u8; 4] = b"SNLI";
 const INDEX_FORMAT: u16 = 1;
 const INDEX_ENTRY_BYTES: usize = 41;
 const KIND_CHECKPOINT: u8 = 1;
+/// The entry of a closed segment, written once its bytes are on disk. Checkpoints after the last one are provisional:
+/// a reopen drops them and decodes the segments they name again.
 const KIND_SEAL: u8 = 2;
 
 const COMPRESSED_MAGIC: &[u8; 4] = b"SNLZ";
@@ -49,6 +55,8 @@ const JUMP_MAGIC: &[u8; 4] = b"SNLJ";
 const JUMP_FORMAT: u16 = 1;
 const JUMP_BYTES: usize = 14;
 
+/// Two descriptors each. An attempt whose end never comes (a lost worker, a lapsed lease) would hold its writer for
+/// the life of the process; one that was closed is reopened from disk by the next frame.
 pub const MAX_OPEN_WRITERS: usize = 1024;
 pub const WRITER_IDLE: Duration = Duration::from_secs(600);
 const SWEEP_BUDGET: u32 = 4096;
@@ -154,6 +162,7 @@ impl Compressor {
     }
 }
 
+/// Each attempt has its own lock, so one log's `fdatasync` never delays another's frame. The map's lock only finds it.
 struct Slot {
     open: Mutex<Option<Open>>,
     touched: AtomicU64,
@@ -207,9 +216,7 @@ impl LogStore {
         });
         let worker = {
             let compressor = Arc::clone(&compressor);
-            thread::Builder::new()
-                .name("sentinel-logzip".into())
-                .spawn(move || compressor.run())?
+            sentinel_core::vital::spawn("sentinel-logzip", move || compressor.run())?
         };
         let store = LogStore {
             dir,
@@ -333,18 +340,7 @@ impl LogStore {
         let mut seen = 0u32;
         let mut stopped = None;
         for (name, run_path) in runs {
-            if run_path.is_file() {
-                seen += 1;
-                if let Some(id) = name
-                    .strip_suffix(".log")
-                    .and_then(|stem| stem.parse::<AttemptId>().ok())
-                    && !held.contains(&id)
-                    && gone(id)
-                    && fs::remove_file(&run_path).is_ok()
-                {
-                    swept += 1;
-                }
-            } else if let Ok(jobs) = fs::read_dir(&run_path) {
+            if let Ok(jobs) = fs::read_dir(&run_path) {
                 for job in jobs.flatten() {
                     let Ok(attempts) = fs::read_dir(job.path()) else {
                         continue;
@@ -385,7 +381,7 @@ impl LogStore {
                 .filter(|m| m.is_file())
                 .map(|m| m.len())
                 .sum(),
-            Err(_) => fs::metadata(self.dir.join(format!("{attempt}.log"))).map_or(0, |m| m.len()),
+            Err(_) => 0,
         }
     }
 
@@ -403,11 +399,7 @@ impl LogStore {
                 let _ = fs::remove_dir(run_dir);
             }
         }
-        match fs::remove_file(self.dir.join(format!("{attempt}.log"))) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(e.into()),
-        }
+        Ok(())
     }
 
     pub fn attempt_dir(&self, run: RunId, job: JobId, attempt: AttemptId) -> PathBuf {
@@ -417,6 +409,7 @@ impl LogStore {
             .join(attempt.to_string())
     }
 
+    /// Takes the writer's lock, so it can wait for a flush: ask before the store's writer transaction, not inside it.
     pub fn has_end(&self, run: RunId, job: JobId, attempt: AttemptId) -> bool {
         let slot = self
             .open
@@ -481,6 +474,8 @@ impl LogStore {
     fn open_attempt(&self, run: RunId, job: JobId, attempt: AttemptId) -> Result<Open> {
         let dir = self.attempt_dir(run, job, attempt);
         fs::create_dir_all(&dir)?;
+        // Every directory entry that leads to the files is synced, or a power cut could take an acknowledged frame
+        // with the directory it is in.
         let mut at = dir.as_path();
         while let Some(parent) = at.parent() {
             sync_dir(parent)?;
@@ -634,6 +629,8 @@ impl LogStore {
                 w.file = Some(file);
             }
         }
+        // A finished log whose `end` file was lost must not come back as a live one: its end record is in the last
+        // closed segment.
         if w.ended.is_none()
             && let Some(n) = top
             && covered == Some(n)
@@ -689,6 +686,7 @@ impl LogStore {
         Ok(appended)
     }
 
+    /// The frame is not on disk yet: it may be acknowledged only after `sync`.
     pub fn append_deferred(
         &self,
         run: RunId,
@@ -802,6 +800,7 @@ impl LogStore {
         w.len += record_len;
         w.lines += memchr::memchr_iter(b'\n', &frame.bytes).count() as u64;
         if frame.seq <= w.last_seq {
+            // A late frame gets no index entry: every seek relies on entries in sequence order.
             fill_hole(&mut w.holes, frame.seq);
             w.holes_dirty = true;
         } else {
@@ -847,6 +846,7 @@ impl LogStore {
         Ok(())
     }
 
+    /// Repeating it with the same `last_seq` succeeds, so a worker that missed the answer can send the end again.
     pub fn finish(
         &self,
         run: RunId,
@@ -1043,6 +1043,7 @@ impl LogStore {
         let mut encoded = [0u8; INDEX_ENTRY_BYTES];
         file.read_exact(&mut encoded)?;
         let entry = Entry::decode(&encoded).ok_or(Error::Corrupt("log index"))?;
+        // Up to `INDEX_EVERY` frames were stored after the last checkpoint, so it is where to start and not the answer.
         let mut last = entry.seq;
         let start = seek_start(std::slice::from_ref(&entry), entry.seq, false);
         'decode: for (n, compressed) in segs(&dir)?.range(start..) {
@@ -1062,26 +1063,6 @@ impl LogStore {
         Ok(Some(last))
     }
 
-    pub fn tail_legacy(
-        &self,
-        attempt: AttemptId,
-        after: u64,
-        limit: usize,
-        step: Option<u32>,
-    ) -> Result<Tail> {
-        read_tail(&self.dir.join(format!("{attempt}.log")), after, limit, step)
-    }
-
-    pub fn tail_legacy_page(
-        &self,
-        attempt: AttemptId,
-        after: u64,
-        page: Page,
-        step: Option<u32>,
-    ) -> Result<Tail> {
-        read_tail_page(&self.dir.join(format!("{attempt}.log")), after, page, step)
-    }
-
     pub fn search(
         &self,
         run: RunId,
@@ -1091,37 +1072,6 @@ impl LogStore {
     ) -> Result<Search> {
         let mut scanner = Scanner::new(query)?;
         search_dir(&self.attempt_dir(run, job, attempt), &mut scanner)
-    }
-
-    pub fn search_legacy(&self, attempt: AttemptId, query: SearchQuery<'_>) -> Result<Search> {
-        let mut scanner = Scanner::new(query)?;
-        let file = match File::open(self.dir.join(format!("{attempt}.log"))) {
-            Ok(file) => file,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(Error::NotFound),
-            Err(e) => return Err(e.into()),
-        };
-        let mut decoder = Decoder {
-            reader: Box::new(file),
-            buf: Vec::new(),
-            at: 0,
-            complete: 0,
-            plain: true,
-        };
-        let mut ended = false;
-        while let Some(record) = decoder.next()? {
-            match record {
-                Record::Frame(frame) => {
-                    if !scanner.frame(&frame) {
-                        return Ok(scanner.finish(false));
-                    }
-                }
-                Record::End { .. } => {
-                    ended = true;
-                    break;
-                }
-            }
-        }
-        Ok(scanner.finish(ended))
     }
 }
 
@@ -1165,6 +1115,8 @@ pub struct Search {
     pub scanned: u64,
 }
 
+/// What a search keeps of a stream's unfinished line, so a needle split across frames, segments or requests is found,
+/// and its line reported, once. A needle with a newline in it is only found within one frame.
 #[derive(Clone, Copy)]
 struct Carry {
     open: bool,
@@ -1531,6 +1483,7 @@ impl Page {
 }
 
 pub const PAGE_BYTES: u64 = 1 << 20;
+/// Decoded past `after` for one page: a step filter over a long log answers with `next_after` instead of reading on.
 pub const PAGE_SCAN_BYTES: u64 = 16 << 20;
 
 fn seg_path(dir: &Path, seg: u32, compressed: bool) -> PathBuf {
@@ -1612,6 +1565,8 @@ fn end_marker(dir: &Path) -> Option<(u64, Vec<(u64, u64)>)> {
     Some((last_seq, gaps))
 }
 
+/// What makes a log complete for `has_end`, a follower and a reopen. An end record without it is a finish that was cut
+/// short, and the next open writes it.
 fn write_end_marker(dir: &Path, last_seq: u64, gaps: &[(u64, u64)]) -> Result<()> {
     let mut bytes = Vec::with_capacity(18 + gaps.len() * 16);
     bytes.extend_from_slice(END_MAGIC);
@@ -1642,6 +1597,8 @@ fn sync_dirty(w: &mut Open) -> Result<()> {
     Ok(())
 }
 
+/// Syncs the frames first: a hole that is closed on disk while the frame that closed it is not would have the resend
+/// answered as a duplicate, and the loss could never be filled.
 fn persist_holes(w: &mut Open) -> Result<()> {
     if !w.holes_dirty {
         return Ok(());
@@ -1900,6 +1857,7 @@ fn merged_gaps(w: &Open, last_seq: u64, declared: &[(u64, u64)]) -> Vec<(u64, u6
     if last_seq > w.last_seq {
         add_hole(&mut gaps, w.last_seq + 1, last_seq);
     }
+    // Joining two gaps may call stored frames missing, never the reverse.
     while gaps.len() > MAX_MARKER_GAPS {
         let mut best = 0;
         for i in 1..gaps.len() - 1 {
@@ -2043,6 +2001,7 @@ fn listed_seg_decoder(dir: &Path, seg: u32, compressed: bool) -> Result<Option<D
     }
 }
 
+/// The plain segment goes only once the compressed one is durable; where both exist the compressed one counts.
 fn compress(path: &Path) -> Result<()> {
     let tmp = path.with_extension("z.tmp");
     let done = path.with_extension("z");
@@ -2113,6 +2072,8 @@ pub fn read_page(dir: &Path, after: u64, page: Page, step: Option<u32>) -> Resul
         while let Some(record) = decoder.next()? {
             match record {
                 Record::Frame(frame) => {
+                    // A read from the middle cannot tell a jump from a hole that was filled earlier: only the marker
+                    // or the `holes` file names its gaps.
                     if from_start {
                         if prev_seq > 0 && frame.seq > prev_seq + 1 {
                             add_hole(&mut tail.gaps, prev_seq + 1, frame.seq - 1);
@@ -2671,65 +2632,6 @@ fn usable_index(dir: &Path) -> Vec<Entry> {
     } else {
         Vec::new()
     }
-}
-
-pub fn read_tail(path: &Path, after: u64, limit: usize, step: Option<u32>) -> Result<Tail> {
-    read_tail_page(path, after, Page::frames(limit), step)
-}
-
-pub fn read_tail_page(path: &Path, after: u64, page: Page, step: Option<u32>) -> Result<Tail> {
-    let file = match File::open(path) {
-        Ok(file) => file,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(Error::NotFound),
-        Err(e) => return Err(e.into()),
-    };
-    let mut tail = Tail {
-        frames: Vec::new(),
-        first_line: None,
-        complete: false,
-        gaps: Vec::new(),
-        next_after: None,
-        step_done: false,
-    };
-    let mut decoder = Decoder {
-        reader: Box::new(file),
-        buf: Vec::new(),
-        at: 0,
-        complete: 0,
-        plain: true,
-    };
-    let (mut taken, mut lines) = (0u64, 0u64);
-    while let Some(record) = decoder.next()? {
-        match record {
-            Record::Frame(f) => {
-                if f.seq <= after || !step.is_none_or(|s| f.step == s) {
-                    lines += newlines(&f);
-                    continue;
-                }
-                if tail.next_after.is_some() {
-                    continue;
-                }
-                let len = f.bytes.len() as u64;
-                if tail.frames.len() >= page.limit
-                    || (!tail.frames.is_empty() && taken.saturating_add(len) > page.bytes)
-                {
-                    tail.next_after = Some(tail.frames.last().map_or(after, |l| l.seq));
-                    continue;
-                }
-                if tail.frames.is_empty() {
-                    tail.first_line = Some(lines + 1);
-                }
-                taken += len;
-                tail.frames.push(f);
-            }
-            Record::End { gaps, .. } => {
-                tail.complete = true;
-                tail.gaps = gaps;
-                break;
-            }
-        }
-    }
-    Ok(tail)
 }
 
 #[cfg(all(test, windows))]

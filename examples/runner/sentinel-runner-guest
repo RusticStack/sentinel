@@ -1,5 +1,5 @@
 #!/bin/sh
-# Runner mode's entry point inside a microVM guest (docs/runner-mode.md#a-runner-in-a-microvm). The
+# Runner mode's entry point inside a microVM guest (docs/runner-mode.md#set-it-up). The
 # worker's guest agent starts this as root with no input and no argument, after it has put the job's
 # just-in-time configuration in the guest's in-memory secret directory; SENTINEL_RUNNER_CONFIG names
 # that file. This starts the guest's own Docker daemon, so `container:` jobs and service containers

@@ -7,7 +7,7 @@ use std::{
 
 use sentinel_cache::remote::{Chunk, Grant, Need, Refusal, Sink, Upload};
 use sentinel_core::{
-    AttemptId, Event, JobId, PoolId, RepoId, RunId, TenantId, UnixMillis, UserId, WorkerId,
+    AttemptId, Event, PoolId, RepoId, RunId, TenantId, UnixMillis, UserId, WorkerId,
     auth::{Namespace, Permissions as P, Principal},
 };
 use sentinel_link::{
@@ -205,7 +205,7 @@ impl WorkerProcess {
             hello: Hello {
                 protocol_min: ProtocolVersion(1),
                 protocol_max: sentinel_protocol::negotiate::SUPPORTED_MAX,
-                capabilities: Capabilities::REQUIRED,
+                capabilities: Capabilities::REQUIRED.union(Capabilities::OS_LINUX),
                 arch: Arch::X86_64,
                 software: "test".into(),
             },
@@ -264,7 +264,6 @@ fn upload(d: &Deployment, attempt: AttemptId, stream: &[u8]) -> Upload {
         name: "deps".into(),
         key: "deps-remote".into(),
         total: stream.len() as u64,
-        digest: *blake3::hash(stream).as_bytes(),
     }
 }
 
@@ -357,9 +356,7 @@ fn an_offer_after_the_terminal_report_is_stored_and_serves_the_next_attempt() {
             })
             .unwrap_or(false)
     });
-    let remote = reporter
-        .remote_cache()
-        .expect("protocol 8 exposes the cache");
+    let remote = reporter.remote_cache().expect("a remote cache");
     let stream: Vec<u8> = (0..600_000u32).map(|i| (i % 251) as u8).collect();
     let offered = upload(&d, first, &stream);
     remote
@@ -458,30 +455,6 @@ fn an_offer_after_the_terminal_report_is_stored_and_serves_the_next_attempt() {
             .load(std::sync::atomic::Ordering::Relaxed)
             > opened_before
     );
-
-    assert!(remote.digest_at_end());
-    let restream: Vec<u8> = (0..300_000u32).map(|i| (i % 239) as u8).collect();
-    let mut late = upload(&d, first, &restream);
-    late.digest = sentinel_cache::remote::DIGEST_AT_END;
-    let stored = remote
-        .offer(
-            &late,
-            Instant::now() + Duration::from_secs(20),
-            &mut Cursor::new(restream.clone()),
-        )
-        .expect("a digest-at-end offer is stored");
-    assert_eq!(stored, *blake3::hash(&restream).as_bytes());
-    let mut refetched = Collect::default();
-    remote
-        .fetch(
-            &need(&late, second),
-            Instant::now() + Duration::from_secs(20),
-            &mut refetched,
-        )
-        .unwrap();
-    assert_eq!(refetched.bytes, restream);
-    assert_eq!(refetched.grant.unwrap().digest, stored);
-    let _ = JobId::new();
 }
 
 #[test]

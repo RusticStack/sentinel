@@ -34,7 +34,7 @@ It listens nowhere else. The address may appear after the server started, for ex
 
 ## Add a machine
 
-It needs Linux on x86_64 or arm64 with systemd and cgroup v2, root for the installation, and Podman 4 or newer with `newuidmap` and a D-Bus user session. The installer checks all of it before it changes anything and prints the package command for what is missing.
+It needs Linux on x86_64 or arm64 with systemd and cgroup v2, root for the installation, and Podman 4 or newer with `newuidmap` and a D-Bus user session. The installer checks all of it before it changes anything and prints the package command for what is missing. Keep Podman current through your distribution: jobs choose their images, and its 2026 releases (5.8.11 and 6.1.3 onwards) fix ways a hostile image could reach past its container.
 
 1. On the Workers page choose **Add worker**, a pool and a name. Limits (CPU, memory, disk) and a priority are optional.
 2. Paste the command on the machine. It downloads a script from your controller, checks it, and runs it with `sudo`.
@@ -82,13 +82,9 @@ It runs as the account `sentinel-worker`, which has no login, its own range of s
 
 ## Limits and priority
 
-The controller decides how much of a machine it uses. A machine reports its size; the limits you set cap it, and it is never offered more than the smaller of the two. Change them on the Workers page, with `PUT /api/v1/admin/workers/{id}/policy` or on the controller:
+The controller decides how much of a machine it uses. A machine reports its size; the limits you set cap it, and it is never offered more than the smaller of the two. Change them on the Workers page or with `PUT /api/v1/admin/workers/{id}/policy`.
 
-```sh
-sentinel admin worker policy --data-dir DIR --id wrk_... --cpu-millis 4000 --memory-bytes 8589934592 --priority 10
-```
-
-A lower limit never stops running work: the machine gets nothing new until what it holds fits. By default the machine expected to finish first gets the job. With `placement_order = "priority"` in `server.toml` a higher priority goes first. Neither gives a job to a machine that lacks its architecture, isolation, labels, pool or room. `GET /api/v1/admin/placement` shows the order and what decided it.
+A lower limit never stops running work: the machine gets nothing new until what it holds fits. By default the machine expected to finish first gets the job. With `placement_order` set to `priority` in the [settings](configuration.md#settings) a higher priority goes first. Neither gives a job to a machine that lacks its architecture, isolation, labels, pool or room. `GET /api/v1/admin/placement` shows the order and what decided it.
 
 ## Upgrade
 
@@ -130,8 +126,8 @@ Workers trust exactly the certificates they are told to, so the new one has to r
 2. Put the new files in the controller's data directory and restart it. Workers find it within a few attempts.
 3. Make the new fingerprint `controller_fingerprint` and remove the old one.
 
-The fingerprint is in the server's log line `link_listening`. Losing the old key before step 1 means enrolling every worker again; it is part of the [backup](backup.md).
+The fingerprint is in the server's log line `link_listening`. Losing the old key before step 1 means enrolling every worker again; it is part of the [backup](operate.md#back-up).
 
 ## Bounds
 
-At most 1,024 sessions, fewer when the open-files limit is lower (the server logs `session_cap_lowered`). 256 connections may be in their handshake, each for at most 10 seconds; an unknown address holds at most 8 of them, and a quarter is kept for addresses that workers came from in the last day. A connection that says nothing for 15 seconds is dead: the worker dials again, and its jobs survive as long as their lease of 30 seconds does. Refused enrollments write at most 20 audit rows an hour. The counters are in [monitoring](monitoring.md); the protocol's messages and versions are in [protocol](protocol.md), and how each part works is documented in the crate `sentinel-link`.
+At most 1,024 sessions, fewer when the open-files limit is lower (the server logs `session_cap_lowered`). 256 connections may be in their handshake, each for at most 10 seconds; an unknown address holds at most 8 of them, and a quarter is kept for addresses that workers came from in the last day. A connection that says nothing for 15 seconds is dead: the worker dials again, and its jobs survive as long as their lease of 30 seconds does. Refused enrollments write at most 20 audit rows an hour. The counters are in [monitoring](operate.md#metrics); the messages are documented in the crate `sentinel-protocol`, and how each part works in the crate `sentinel-link`.

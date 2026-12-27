@@ -8,6 +8,7 @@
 pub mod address;
 #[cfg(feature = "controller")]
 mod admission;
+mod codec;
 #[cfg(feature = "controller")]
 pub mod controller;
 pub mod identity;

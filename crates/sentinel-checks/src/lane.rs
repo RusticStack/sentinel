@@ -111,10 +111,10 @@ impl Lane {
             let (stop, settled) = (Arc::clone(&stop), Arc::clone(&settled));
             let notice = Arc::clone(&notice);
             let store = Arc::clone(&store);
-            thread::Builder::new()
-                .name("sentinel-checks".into())
-                .spawn(move || run(&store, publisher, &config, &stop, &settled, &*notice))
-                .expect("spawn checks lane")
+            sentinel_core::vital::spawn("sentinel-checks", move || {
+                run(&store, publisher, &config, &stop, &settled, &*notice)
+            })
+            .expect("spawn checks lane")
         };
         Lane {
             store,
@@ -122,13 +122,6 @@ impl Lane {
             settled,
             thread: Some(thread),
         }
-    }
-
-    /// Whether the lane's thread still runs. It ends before a shutdown only by a panic.
-    pub fn running(&self) -> bool {
-        self.thread
-            .as_ref()
-            .is_some_and(|thread| !thread.is_finished())
     }
 }
 

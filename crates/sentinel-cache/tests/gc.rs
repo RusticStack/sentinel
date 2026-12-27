@@ -415,7 +415,7 @@ fn a_reader_mid_clone_keeps_its_generation_through_budget_eviction() {
 #[test]
 fn a_generation_at_the_publish_cap_survives_a_sweep_at_the_same_budget() {
     // A publish takes a quarter of the budget, and an entry keeps the current generation and one spare.
-    for budget in [gc::MIN_BUDGET_BYTES, 1 << 30, gc::DEFAULT_BUDGET_BYTES] {
+    for budget in [64 << 20, 1 << 30, gc::DEFAULT_BUDGET_BYTES] {
         let cap = budget / 4;
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("cache");

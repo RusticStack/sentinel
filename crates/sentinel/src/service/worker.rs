@@ -1,0 +1,744 @@
+//! The worker: an executor for jobs and one link to the controller.
+
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    sync::{Arc, mpsc},
+    time::{Duration, Instant},
+};
+
+use sentinel_core::vital;
+use sentinel_link::{address::Endpoint, session::Capacity};
+use sentinel_worker::{
+    executor::{Executor, Notice},
+    host::Selection,
+    microvm::{Setup, net::Guard},
+    podman::Network,
+    runner::Sandbox,
+};
+
+use super::{
+    Error,
+    config::WorkerConfig,
+    hex32, identity,
+    supervisor::{self, Part, Reason, Supervisor},
+};
+use crate::worker_metrics::Metrics;
+
+/// How the status line starts while the controller answers; the installer waits for it.
+pub const CONNECTED: &str = "connected";
+/// How long running jobs have to be handed back when the service stops, and how long everything has.
+const JOBS_LIMIT: Duration = Duration::from_secs(20);
+const STOP_LIMIT: Duration = Duration::from_secs(45);
+/// The exit status of a worker its controller does not take. The service manager does not start it to be refused again.
+const NOT_TAKEN: u8 = 3;
+
+/// What `--check` says about this machine under this configuration.
+pub fn describe(config: &WorkerConfig) -> Result<String, Error> {
+    let setup = setup(config, Guard::default());
+    let (virtualization, absent) = sentinel_worker::host::detect();
+    let microvm = setup
+        .as_ref()
+        .map(|setup| match (setup.check(), virtualization.kvm) {
+            (Ok(()), true) => "ready".to_owned(),
+            (Ok(()), false) => format!(
+                "unavailable: no usable /dev/kvm ({})",
+                absent.as_ref().map_or("reason unknown", |a| a.0.as_str())
+            ),
+            (Err(why), _) => format!("unavailable: {why}"),
+        });
+    let selection = select(config, setup.as_ref())?;
+    Ok(format!(
+        "controller={} controller_fingerprint={}{}; {}",
+        config.controller,
+        hex32(&config.fingerprint),
+        microvm.map_or_else(String::new, |status| format!(" microvm={status}")),
+        sentinel_worker::host::report(&selection, absent.as_ref())
+    ))
+}
+
+pub fn run(config: &WorkerConfig, supervisor: &Supervisor) -> Result<(), Error> {
+    sentinel_protocol::source::set_manual_destinations(config.manual_destinations.clone());
+    let running = start(config)?;
+    supervisor.started();
+    let reason = supervisor.wait();
+    stop(running, reason)
+}
+
+struct Running {
+    handle: Arc<sentinel_link::worker::Handle>,
+    link: std::thread::JoinHandle<sentinel_link::Result<()>>,
+    executor: Executor,
+}
+
+/// Hands the jobs back while the session is up: their containers must be gone before the controller gives their room to
+/// somebody else.
+fn stop(running: Running, reason: Reason) -> Result<(), Error> {
+    let (tell, told) = mpsc::channel();
+    supervisor::stop(
+        vec![Part::new("worker", move || {
+            running.executor.shutdown(JOBS_LIMIT);
+            running.handle.stop();
+            let _ = tell.send(running.link.join());
+        })],
+        STOP_LIMIT,
+    );
+    let link = told.try_recv();
+    tracing::info!(event = "link_stopped", joined = matches!(link, Ok(Ok(_))));
+    match link {
+        Ok(Ok(Err(error @ sentinel_link::Error::Rejected(_)))) => Err(Error {
+            code: NOT_TAKEN,
+            ..Error::runtime(error.to_string())
+        }),
+        Ok(Ok(Err(error))) => Err(Error::runtime(format!("the worker link failed: {error}"))),
+        _ => reason.outcome(),
+    }
+}
+
+fn setup(config: &WorkerConfig, guard: Guard) -> Option<Setup> {
+    config.microvm.as_ref().map(|files| Setup {
+        firecracker: files.firecracker.clone(),
+        kernel: files.kernel.clone(),
+        agent: files.agent.clone(),
+        snapshots: true,
+        guard,
+    })
+}
+
+/// Detects the machine's virtualization and picks the default executor.
+fn select(config: &WorkerConfig, setup: Option<&Setup>) -> Result<Selection, Error> {
+    let (virtualization, absent) = sentinel_worker::host::detect();
+    let microvm_ready = match setup {
+        Some(setup) => setup.check(),
+        None => Err("no [microvm] section in the worker configuration".to_owned()),
+    };
+    let selection = sentinel_worker::host::select(
+        config.isolation,
+        virtualization,
+        absent.as_ref(),
+        microvm_ready,
+    )
+    .map_err(Error::config)?;
+    tracing::info!(
+        event = "runtime_selected",
+        default = selection.default.as_str(),
+        microvm = selection.microvm,
+        kvm = virtualization.kvm,
+        nested = virtualization.nested,
+        kvm_absent = absent.as_ref().map(|a| a.0.as_str())
+    );
+    Ok(selection)
+}
+
+/// The whole machine, less what it needs for itself. How much of it the controller uses is decided there.
+fn capacity() -> Capacity {
+    let cores = std::thread::available_parallelism().map_or(1, |n| n.get() as u64);
+    let total = fs::read_to_string("/proc/meminfo")
+        .ok()
+        .and_then(|text| {
+            text.lines()
+                .find_map(|line| line.strip_prefix("MemTotal:"))
+                .and_then(|rest| rest.trim().split(' ').next())
+                .and_then(|kb| kb.parse::<u64>().ok())
+        })
+        .map_or(1 << 30, |kb| kb * 1024);
+    // Only a container has a limit at the top of the hierarchy it sees. The limit of a systemd unit is further down, and
+    // is not the jobs': they run in scopes outside the unit.
+    let limit = fs::read_to_string("/sys/fs/cgroup/memory.max")
+        .ok()
+        .and_then(|text| text.trim().parse::<u64>().ok());
+    let total = limit.map_or(total, |limit| limit.min(total));
+    let reserve = (total / 8).clamp(512 << 20, 2 << 30);
+    Capacity {
+        cpu_millis: cores * 1000,
+        memory_bytes: total.saturating_sub(reserve).max(256 << 20),
+    }
+}
+
+fn start(config: &WorkerConfig) -> Result<Running, Error> {
+    let data_dir = &config.common.data_dir;
+    let identity = identity(data_dir, "worker")?;
+    let worker = worker_id(data_dir)?;
+    let status = Arc::new(Status::new(&config.controller));
+    let dialed = sentinel_link::address::Dialed::default();
+    // A guest granted egress never reaches the controller's link.
+    let guard = Guard {
+        link: dialed.clone(),
+    };
+    let capacity = capacity();
+    let load = load_source();
+    std::thread::sleep(LOAD_WINDOW);
+    let profile = sentinel_protocol::negotiate::Profile {
+        labels: config.labels.clone(),
+        host_id: sentinel_link::session::host_id(),
+        disk_bytes: sentinel_worker::executor::job_disk_room(disk_free(data_dir)),
+        availability: sentinel_protocol::negotiate::Availability {
+            images: Vec::new(),
+            cache_bytes: 0,
+            load_ns: load().unwrap_or(0),
+        },
+    };
+    let mut capabilities = sentinel_protocol::negotiate::Capabilities::REQUIRED;
+    if sentinel_worker::cache_reflink(data_dir) {
+        capabilities = capabilities.union(sentinel_protocol::negotiate::Capabilities::REFLINK);
+    }
+    let setup = setup(config, guard.clone());
+    let selection = select(config, setup.as_ref())?;
+    capabilities = capabilities.union(sentinel_worker::host::capabilities(&selection));
+    let runtime = sentinel_worker::attempt::Runtime {
+        default: Some(selection.default),
+        microvm: setup.filter(|_| selection.microvm).map(Arc::new),
+    };
+    let settings = sentinel_link::worker::Config {
+        controller: config.controller.clone(),
+        dialed: dialed.clone(),
+        server: sentinel_auth::secret::Digest(config.fingerprint),
+        also_pinned: config
+            .also_fingerprints
+            .iter()
+            .map(|f| sentinel_auth::secret::Digest(*f))
+            .collect(),
+        worker,
+        hello: sentinel_protocol::negotiate::Hello {
+            protocol_min: sentinel_protocol::negotiate::SUPPORTED_MIN,
+            protocol_max: sentinel_protocol::negotiate::SUPPORTED_MAX,
+            capabilities,
+            arch: if cfg!(target_arch = "aarch64") {
+                sentinel_protocol::negotiate::Arch::Aarch64
+            } else {
+                sentinel_protocol::negotiate::Arch::X86_64
+            },
+            software: format!("sentinel {}", env!("CARGO_PKG_VERSION")),
+        },
+        capacity,
+        profile,
+        remote_cache: true,
+    };
+    tracing::info!(
+        event = "link_configured",
+        controller = %config.controller,
+        worker = %worker,
+        cpu_millis = capacity.cpu_millis,
+        memory_bytes = capacity.memory_bytes,
+        labels = settings.profile.labels.len(),
+        disk_bytes = settings.profile.disk_bytes
+    );
+    let handle = Arc::new(sentinel_link::worker::Handle::new());
+    handle.set_load_source(load);
+    let metrics = Arc::new(Metrics::default());
+    let executor = executor(
+        config,
+        worker,
+        guard,
+        runtime,
+        &metrics,
+        Arc::clone(&status),
+    )?;
+    if let Some(listen) = config.metrics_listen {
+        let bound =
+            crate::worker_metrics::serve(listen, Arc::clone(&metrics), data_dir.clone(), disk_free)
+                .map_err(|error| {
+                    Error::runtime(format!("cannot listen for metrics on {listen}: {error}"))
+                })?;
+        tracing::info!(event = "metrics_listening", address = %bound);
+    }
+    let peer = config.controller.to_string();
+    let (jobs, grip) = (executor.clone(), Arc::clone(&handle));
+    let events = metrics;
+    let link = vital::spawn("sentinel-worker-link", move || {
+        let outcome = sentinel_link::worker::run(
+            settings,
+            identity,
+            &jobs,
+            &grip,
+                        &|event| match event {
+                            sentinel_link::worker::Event::Connected { worker } => {
+                                events.connected.store(true, std::sync::atomic::Ordering::Relaxed);
+                                events.connects.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                status.link(format!("{} to {peer}", CONNECTED));
+                                tracing::info!(event = "link_connected", worker = %worker);
+                            }
+                            sentinel_link::worker::Event::Disconnected(error) => {
+                                events.connected.store(false, std::sync::atomic::Ordering::Relaxed);
+                                events.disconnects.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                status.link(format!("retrying {peer}: {error}"));
+                                tracing::warn!(event = "link_lost", error = %error);
+                            }
+                            sentinel_link::worker::Event::Backoff(wait) => {
+                                tracing::info!(event = "link_backoff", wait_ms = wait.as_millis() as u64);
+                            }
+                        },
+        );
+        if let Err(error) = &outcome {
+            tracing::error!(event = "link_failed", error = %error, "the controller will not take this worker, however often it asks");
+        }
+        outcome
+    })
+    .map_err(|error| Error::runtime(format!("cannot start the link thread: {error}")))?;
+    Ok(Running {
+        handle,
+        link,
+        executor,
+    })
+}
+
+fn executor(
+    config: &WorkerConfig,
+    worker: sentinel_core::WorkerId,
+    guard: Guard,
+    runtime: sentinel_worker::attempt::Runtime,
+    metrics: &Arc<Metrics>,
+    status: Arc<Status>,
+) -> Result<Executor, Error> {
+    let counted = Arc::clone(metrics);
+    let notify = move |notice: Notice| {
+        counted.count(&notice);
+        match notice {
+            Notice::Ready { runtime, recovered } => {
+                status.runtime(None);
+                tracing::info!(
+                    event = "executor_ready",
+                    podman = %runtime.version,
+                    oci_runtime = %runtime.oci_runtime,
+                    cgroup_manager = %runtime.cgroup_manager,
+                    leftovers = recovered.leftovers.len(),
+                    containers_removed = recovered.containers_removed,
+                    workspaces_removed = recovered.workspaces_removed
+                );
+            }
+            Notice::NotReady { error, retry } => {
+                status.runtime(Some(error.clone()));
+                tracing::warn!(event = "executor_unavailable", error = %error, retry_ms = retry.as_millis() as u64, "this worker states no capacity and takes no work until this is resolved");
+            }
+            Notice::Started(attempt) => {
+                tracing::info!(event = "attempt_started", attempt = %attempt);
+            }
+            Notice::Finished(attempt, verdict) => {
+                tracing::info!(event = "attempt_finished", attempt = %attempt, verdict = ?verdict);
+            }
+            Notice::SpecRefused(attempt) => {
+                tracing::warn!(event = "attempt_spec_refused", attempt = %attempt);
+            }
+            Notice::HandedBack(attempt) => {
+                tracing::warn!(event = "attempt_handed_back", attempt = %attempt, "the run spec never arrived; the attempt was returned to the queue unstarted");
+            }
+            Notice::Stopped(attempt) => {
+                tracing::info!(event = "attempt_stopped", attempt = %attempt);
+            }
+            Notice::Canceled { attempt, forced } => {
+                tracing::info!(event = "attempt_canceled", attempt = %attempt, forced);
+            }
+            Notice::Abandoned {
+                attempt,
+                log_delivered,
+            } => {
+                tracing::warn!(event = "attempt_abandoned", attempt = %attempt, log_delivered, "left by the previous worker process; reconciled by the controller");
+            }
+            Notice::LeaseLost(attempts) => {
+                tracing::warn!(event = "lease_lost", attempts = ?attempts, "no renewal before the deadline; attempts ended without a report");
+            }
+            Notice::MirrorsUnavailable(why) => {
+                tracing::warn!(event = "mirrors_unavailable", reason = %why, "checkouts will fetch directly for this process");
+            }
+            Notice::SpoolRefused { attempt, refused } => {
+                tracing::warn!(event = "spool_refused", attempt = %attempt, cap = refused.cap, quota = refused.quota, low_space = refused.low_space, failed_writes = refused.failed, gap_limit = refused.gap_limit, "output the spool could not hold is declared as gaps in the attempt's log");
+            }
+            Notice::CachePublished { attempt, note } => {
+                tracing::info!(event = "cache_published", attempt = %attempt, cache = %note.name, outcome = ?note.outcome);
+            }
+            Notice::CacheSwept(stats) => {
+                tracing::info!(event = "cache_swept", stats = ?stats);
+            }
+            Notice::ImagesReclaimed(removed) => {
+                tracing::info!(event = "images_reclaimed", removed);
+            }
+            Notice::CostlyCacheHit {
+                attempt,
+                name,
+                costly,
+                stats,
+            } => {
+                tracing::warn!(event = "cache_costly_hit", attempt = %attempt, cache = %name, reason = costly.as_str(), copied_bytes = stats.copied_bytes, bytes = stats.bytes, lock_wait_ns = ?stats.lock_wait_ns, clone_ns = ?stats.clone_ns, "nominal hit paid rebuild-scale restore cost (docs/cache.md)");
+            }
+            Notice::OfferRefused {
+                attempt,
+                free_bytes,
+                floor_bytes,
+            } => {
+                tracing::warn!(event = "offer_refused_low_disk", attempt = %attempt, free_bytes, floor_bytes, "the data directory's disk is below the admission floor; offers are refused until it recovers");
+            }
+            Notice::ShutDown {
+                ended,
+                left,
+                handed_back,
+            } => {
+                tracing::info!(event = "attempts_shut_down", ended, left, handed_back);
+            }
+            Notice::CleanupFailed {
+                attempt,
+                what,
+                error,
+            } => {
+                tracing::warn!(event = "attempt_cleanup_failed", attempt = %attempt, what, error = %error, "a tree the attempt left could not be removed; the worker retries while it runs, and its disk stays held until it succeeds");
+            }
+            Notice::RunnerStarted { lease, start } => {
+                tracing::info!(
+                    event = "runner_started",
+                    lease = %lease,
+                    mode = start.mode.as_str(),
+                    ready_ns = start.ready_ns,
+                    snapshot_built = start.snapshot_built,
+                    fallback = start.fallback.as_deref(),
+                );
+            }
+            Notice::RunnerImageReady(took) => {
+                tracing::info!(
+                    event = "runner_image_ready",
+                    took_ms = took.as_millis() as u64
+                );
+            }
+            Notice::RunnerImageUnusable { error, retry } => {
+                tracing::warn!(event = "runner_image_unusable", error = %error, retry_secs = retry.as_secs(), "no runner can start from the configured image: this worker declines every runner offer");
+            }
+            Notice::RunnerEnded {
+                lease,
+                code,
+                canceled,
+            } => {
+                tracing::info!(event = "runner_ended", lease = %lease, code = ?code, canceled);
+            }
+            Notice::RunnerFailed { lease, error } => {
+                tracing::warn!(event = "runner_failed", lease = %lease, error = %error, "a runner sandbox did not run to a clean end; its lease ends once nothing of it is left");
+            }
+            Notice::WorkspacesReaped(removed) => {
+                tracing::info!(event = "workspaces_reaped", removed);
+            }
+            Notice::StorageUnmeasured {
+                attempt,
+                unreadable,
+                timed_out,
+            } => {
+                tracing::warn!(event = "storage_unmeasured", attempt = %attempt, unreadable, timed_out, "the storage guard did not see all of the job's storage; its figures were lower bounds");
+            }
+            Notice::CacheFigures(_) => {}
+            Notice::Availability(snapshot) => {
+                tracing::info!(
+                    event = "availability",
+                    images_held = snapshot.images_held.len(),
+                    images_in_flight = snapshot.images_in_flight,
+                    cache_entries = snapshot.cache_entries,
+                    cache_generations = snapshot.cache_generations,
+                    cache_bytes = snapshot.cache_bytes,
+                    truncated = snapshot.truncated
+                );
+            }
+        }
+    };
+    let data_dir = &config.common.data_dir;
+    let executor = Executor::start(data_dir.clone(), worker, notify, true)
+        .map_err(|error| Error::runtime(format!("cannot start the executor: {error}")))?;
+    let budgets = sentinel_worker::executor::StorageBudgets::sized(
+        sentinel_worker::spool::filesystem_bytes(data_dir).unwrap_or(0),
+    );
+    tracing::info!(
+        event = "worker_budgets",
+        cache_bytes = budgets.cache_bytes,
+        mirror_bytes = budgets.mirror_bytes,
+        image_bytes = budgets.image_bytes
+    );
+    executor.set_storage_budgets(budgets);
+    executor.set_measured_disk(true);
+    let egress = config.job_network == Network::Egress;
+    executor.set_job_network(config.job_network);
+    let (image, sandbox) = match &config.runner {
+        Some((image, sandbox)) => (Some(image.clone()), *sandbox),
+        None => (None, Sandbox::Container),
+    };
+    if image.is_some() && sandbox == Sandbox::Microvm && runtime.microvm.is_none() {
+        tracing::warn!(
+            event = "runner_microvm_unavailable",
+            "runner.sandbox = \"microvm\" but the microVM setup is not ready: this worker declines every runner offer"
+        );
+    }
+    executor.set_runner_policy(sentinel_worker::runner::Policy {
+        image: image.clone(),
+        guard,
+        sandbox,
+    });
+    let microvm_egress = egress && runtime.microvm.is_some();
+    executor.set_runtime(runtime);
+    if egress {
+        tracing::warn!(
+            event = "job_egress_enabled",
+            "job containers on this worker have outbound network (job_network = \"egress\")"
+        );
+    }
+    if let Some(image) = image {
+        tracing::info!(
+            event = "runner_mode_configured",
+            image = image.as_str(),
+            sandbox = sandbox.as_str(),
+            egress,
+            "this worker starts one ephemeral GitHub Actions runner per leased job"
+        );
+        executor.prepare_runner_image();
+    }
+    if microvm_egress {
+        let missing = sentinel_worker::microvm::net::missing_prerequisites();
+        if !missing.is_empty() {
+            tracing::warn!(
+                event = "microvm_egress_unavailable",
+                missing = %missing.join(", "),
+                "microVM jobs on this worker cannot get network until these are installed"
+            );
+        }
+    }
+    let _ = metrics.executor.set(executor.clone());
+    Ok(executor)
+}
+
+fn disk_free(path: &Path) -> u64 {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(cpath) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+        return 0;
+    };
+    // SAFETY: `statvfs` is a plain C struct of integers, for which the
+    // all-zero bit pattern is valid.
+    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `cpath` is a valid NUL-terminated path and `stat` is a
+    // writable, properly aligned statvfs.
+    if unsafe { libc::statvfs(cpath.as_ptr(), &mut stat) } != 0 {
+        return 0;
+    }
+    (stat.f_bavail as u64).saturating_mul(stat.f_frsize as u64)
+}
+
+/// The span `Availability::load_ns` counts busy time over.
+const LOAD_WINDOW: Duration = Duration::from_millis(100);
+
+/// The CPU time this host has spent busy since it booted, all cores together.
+fn busy_time() -> Option<Duration> {
+    const TICK_MS: u64 = 10;
+    let text = fs::read_to_string("/proc/stat").ok()?;
+    let mut ticks = text
+        .lines()
+        .next()?
+        .strip_prefix("cpu")?
+        .split_whitespace()
+        .map_while(|value| value.parse::<u64>().ok());
+    let [user, nice, system, _idle, _iowait, irq, softirq, steal] =
+        std::array::from_fn(|_| ticks.next());
+    let busy = user? + nice? + system? + irq? + softirq? + steal?;
+    Some(Duration::from_millis(busy * TICK_MS))
+}
+
+/// Measures the host's load between calls, so a worker states how busy its machine is now and not how busy it was
+/// when the worker started.
+fn load_source() -> sentinel_link::session::LoadSource {
+    let read = || busy_time().map(|busy| (Instant::now(), busy));
+    let last = std::sync::Mutex::new(read());
+    Arc::new(move || {
+        let now = read()?;
+        let mut last = last.lock().unwrap_or_else(|p| p.into_inner());
+        let since = *last.get_or_insert(now);
+        let elapsed = now.0.duration_since(since.0);
+        if elapsed < LOAD_WINDOW {
+            return None;
+        }
+        *last = Some(now);
+        Some(load_ns(now.1.saturating_sub(since.1), elapsed))
+    })
+}
+
+/// Zero on the wire is "not measured", so an idle host states the least above it.
+fn load_ns(busy: Duration, elapsed: Duration) -> u64 {
+    let window = busy.as_nanos() * LOAD_WINDOW.as_nanos() / elapsed.as_nanos().max(1);
+    u64::try_from(window).unwrap_or(u64::MAX).max(1)
+}
+
+#[cfg(test)]
+mod load_tests {
+    use super::*;
+
+    #[test]
+    fn a_reading_covers_the_time_since_the_last_one() {
+        let second = Duration::from_secs(1);
+        assert_eq!(
+            load_ns(second * 6, second * 2),
+            300_000_000,
+            "three busy cores"
+        );
+        assert_eq!(load_ns(Duration::ZERO, second), 1, "idle is not unmeasured");
+
+        let load = load_source();
+        assert_eq!(load(), None, "nothing to compare with yet");
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_millis(400) {
+            std::hint::spin_loop();
+        }
+        assert!(load().unwrap() > 1);
+        assert_eq!(load(), None, "the next reading starts over");
+    }
+}
+
+/// What the service tells its manager. It is ready once it can run jobs; whether the controller answers is only
+/// in the status line, or an outage of the controller would fail every worker that boots during it.
+struct Status {
+    notifier: crate::notify::Notifier,
+    state: std::sync::Mutex<StatusState>,
+}
+
+struct StatusState {
+    /// Why no job could run now.
+    broken: Option<String>,
+    link: String,
+    announced: bool,
+}
+
+impl Status {
+    fn new(controller: &Endpoint) -> Status {
+        Status {
+            notifier: crate::notify::Notifier::from_env(),
+            state: std::sync::Mutex::new(StatusState {
+                broken: Some("the container runtime has not been checked yet".into()),
+                link: format!("connecting to {controller}"),
+                announced: false,
+            }),
+        }
+    }
+
+    fn runtime(&self, broken: Option<String>) {
+        self.update(|state| state.broken = broken);
+    }
+
+    fn link(&self, link: String) {
+        self.update(|state| state.link = link);
+    }
+
+    fn update(&self, change: impl FnOnce(&mut StatusState)) {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        change(&mut state);
+        let mut message = String::new();
+        if state.broken.is_none() && !state.announced {
+            state.announced = true;
+            message.push_str("READY=1\n");
+        }
+        message.push_str("STATUS=");
+        match &state.broken {
+            Some(why) => {
+                message.push_str("cannot run jobs: ");
+                message.push_str(&why.replace('\n', " "));
+            }
+            None => message.push_str(&state.link),
+        }
+        self.notifier.send(&message);
+    }
+}
+
+/// Writes `worker.id` so that a reader sees all of it or none of it: staged beside it, flushed, renamed into
+/// place, and the directory flushed. A torn file would fail every later start ("not a wrk_ identifier"), and
+/// deleting it by hand mints a new id that no leftover container of the old one carries.
+fn save_worker_id(path: &Path, id: sentinel_core::WorkerId) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut staged = path.as_os_str().to_owned();
+    staged.push(".new");
+    let staged = PathBuf::from(staged);
+    // A leftover from a crashed start is never reused.
+    match fs::remove_file(&staged) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    let written = (|| {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&staged)?;
+        file.write_all(format!("{id}\n").as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&staged, path)
+    })();
+    if let Err(error) = written {
+        let _ = fs::remove_file(&staged);
+        return Err(error);
+    }
+    match path.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => fs::File::open(dir)?.sync_all(),
+        _ => fs::File::open(".")?.sync_all(),
+    }
+}
+
+fn worker_id(data_dir: &Path) -> Result<sentinel_core::WorkerId, Error> {
+    let path = data_dir.join("worker.id");
+    match sentinel::bounded::text(&path, 4 << 10) {
+        Ok(text) => text
+            .trim()
+            .parse()
+            .map_err(|_| Error::runtime("worker.id is not a wrk_ identifier")),
+        Err(sentinel::bounded::ReadError::Io(error))
+            if error.kind() == std::io::ErrorKind::NotFound =>
+        {
+            let id = sentinel_core::WorkerId::new();
+            save_worker_id(&path, id)
+                .map_err(|error| Error::runtime(format!("cannot save worker.id: {error}")))?;
+            Ok(id)
+        }
+        Err(error) => Err(Error::runtime(format!("cannot read worker.id: {error}"))),
+    }
+}
+
+#[cfg(test)]
+mod worker_id_tests {
+    use super::*;
+
+    fn id_of(dir: &Path) -> sentinel_core::WorkerId {
+        match worker_id(dir) {
+            Ok(id) => id,
+            Err(error) => panic!("{}", error.message),
+        }
+    }
+
+    #[test]
+    fn the_worker_id_is_written_whole_with_no_staging_file_left() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let first = id_of(dir.path());
+        let path = dir.path().join("worker.id");
+        assert_eq!(fs::read_to_string(&path).unwrap(), format!("{first}\n"));
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let names: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(names.len(), 1, "only worker.id remains: {names:?}");
+        assert_eq!(id_of(dir.path()), first, "the id is stable across starts");
+    }
+
+    #[test]
+    fn a_staging_file_from_a_crashed_start_neither_blocks_nor_leaks_into_the_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("worker.id");
+        // A crash between the staging write and the rename leaves a partial staged file and no worker.id.
+        fs::write(dir.path().join("worker.id.new"), b"wrk_tor").unwrap();
+        let id = id_of(dir.path());
+        assert_eq!(fs::read_to_string(&path).unwrap(), format!("{id}\n"));
+        assert!(!dir.path().join("worker.id.new").exists());
+        assert_eq!(id_of(dir.path()), id);
+    }
+
+    #[test]
+    fn a_failed_save_leaves_neither_worker_id_nor_a_staging_file() {
+        let dir = tempfile::tempdir().unwrap();
+        // The data directory is missing, so staging fails whoever runs the test.
+        let gone = dir.path().join("absent");
+        assert!(save_worker_id(&gone.join("worker.id"), sentinel_core::WorkerId::new()).is_err());
+        assert!(!gone.exists());
+    }
+}

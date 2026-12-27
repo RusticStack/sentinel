@@ -1,6 +1,6 @@
 import type { Care, Work } from "@/api/aggregate.ts";
 import type { Loaded } from "@/api/loaded.ts";
-import type { Topic } from "@/api/live.ts";
+import type { Cause } from "@/components/shell/changes";
 import type { Place, RepositorySummary, RunSummary } from "@/api/types.ts";
 import type { QueuedJob } from "@/api/work.ts";
 import { reasonOf } from "../queue/reasons.ts";
@@ -10,12 +10,15 @@ import { type Machine, merge, standingOf } from "../workers/machines.ts";
 import { isFailure } from "../../lib/states.ts";
 
 /** What the page reads again when something of a topic changed. */
-export const PARTS: Record<Topic, (keyof Work)[]> = {
+export const PARTS: Record<Cause, (keyof Work)[]> = {
   runs: ["active", "pending", "failed", "mine", "day"],
   queue: ["queue"],
   workers: ["workers"],
   repositories: ["repositories"],
+  // No change of these is told.
+  shown: ["care", "hosts"],
 };
+export const CAUSES = Object.keys(PARTS) as Cause[];
 
 export type Need =
   | { kind: "failed"; key: string; /** Null when only the state of its branch is known. */ run: RunSummary | null; repository: Place; branch: string | null; state: string; own: boolean }

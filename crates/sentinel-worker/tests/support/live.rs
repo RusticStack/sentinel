@@ -108,7 +108,12 @@ impl Live {
     pub fn start<E: Executor + Send + Sync + 'static>(
         make: impl FnOnce(&Path, WorkerId) -> E,
     ) -> (Live, Arc<E>) {
-        Self::start_with(make, 5, Capabilities::REQUIRED, None)
+        Self::start_with(
+            make,
+            5,
+            Capabilities::REQUIRED.union(Capabilities::OS_LINUX),
+            None,
+        )
     }
 
     pub fn start_with<E: Executor + Send + Sync + 'static>(

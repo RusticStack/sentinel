@@ -1,190 +1,124 @@
-# Developing Sentinel
+# Development
 
-Run the commands below from the **repository root**. The shared shortcuts live in [`.cargo/config.toml`](../.cargo/config.toml); they use Cargo directly, with no additional task runner or scripting runtime.
+For people who change Sentinel. [Architecture](architecture.md) explains the parts, `CLAUDE.md` and the files beside the code hold the rules, for people as much as for agents.
 
-## Prerequisites
+## Set up
 
-### All contributors
+- Git and rustup. `rust-toolchain.toml` pins the compiler, and rustup installs it on the first Cargo command.
+- A C toolchain. On Windows: the Visual Studio Build Tools with the C++ workload and a Windows SDK.
+- `cargo-nextest` for tests.
+- For the web interface: Node 22.18 or newer, pnpm (its version is in `web/package.json`) and Go 1.25 or newer.
 
-- Git and rustup. The repository pins Rust 1.101.0 and requests rustfmt/Clippy in `rust-toolchain.toml`; rustup installs missing components when a Cargo command runs.
-- A native linker/toolchain: Linux C toolchain and libc development files; Windows Visual Studio Build Tools with the C++ workload and matching Windows SDK.
-- Network access for initial toolchain and locked dependency downloads. No GitHub App, cloud account, database service, Node/Deno process, or container engine is required for the Rust lifecycle tests.
-- For the web interface only: Node 22.18+, pnpm, Go 1.25+ and Playwright's Chromium for its browser tests ([web interface](web-ui.md)).
+The controller and the worker run on Linux only, x86_64 or arm64. The CLI also builds on Windows. macOS is not supported, and WSL is not a place to test the worker.
 
-See [Rust foundation](rust-foundation.md) for the architecture/target matrix. Use a Linux host or Linux VM for server/worker work. Windows builds the portable CLI; macOS is not supported ([supported platforms](../README.md)). WSL2's filesystem and container isolation do not qualify for executor benchmarks.
+A worker needs rootless Podman on cgroup v2, an account of its own with ranges in `/etc/subuid` and `/etc/subgid`, and a local file system. `sentinel worker --check --config FILE` says what a machine lacks.
 
-### Linux executor work
+## Build and check
 
-Prepare a dedicated Linux x86_64 or arm64 environment before running the executor, its tests or its benchmarks:
+Aliases are in [`.cargo/config.toml`](../.cargo/config.toml).
 
-- Rootless Podman and its distribution-supported OCI runtime, with unprivileged user namespaces enabled.
-- A non-root worker account with non-overlapping subordinate UID/GID ranges in `/etc/subuid` and `/etc/subgid`, and the `newuidmap`/`newgidmap` helpers.
-- cgroup v2 with CPU/memory controller delegation to that account. Detecting v2 is not enough: check that limits are actually enforced.
-- Supported rootless networking and overlay storage helpers for the installed Podman/kernel combination. Keep worker images, workspaces and caches on a local Linux filesystem; do not use a network home or Windows-mounted tree as the performance reference.
-- Git, sufficient local disk capacity/inodes, and the standard `kill` executable used by lifecycle tests.
+| Command | Checks |
+|---|---|
+| `cargo fmt-check` | formatting |
+| `cargo lint` | the portable CLI, on Linux and Windows |
+| `cargo lint-linux` | everything, with both roles |
+| `cargo test-linux` | the whole suite with both roles |
+| `cargo test-server`, `cargo test-worker`, `cargo test-cli` | one role, or none |
+| `cargo licenses`, `cargo advisories` | the policy for dependencies, and known vulnerabilities |
+| `scripts/check-doc-links.sh` | links in the documentation, also to headings; on Linux, as it takes minutes on Windows |
+| `python3 -m unittest discover -s bench -p 'test_*.py'` | the benchmark scripts and their records |
 
-Use the distribution's maintained packages and the [Podman rootless documentation](https://docs.podman.io/en/latest/markdown/podman.1.html). As the intended worker account, inspect:
+A green `cargo lint` on Windows says nothing about the server or the worker: most of their code is not compiled there.
 
-```sh
-podman info --debug
-podman unshare cat /proc/self/uid_map /proc/self/gid_map
-```
+The binary of every build is `target/release/sentinel` or `target/debug/sentinel`. Which roles it has depends on the last build, and a role it was built without ends with an error that says so.
 
-The executor's own tests (`crates/sentinel-worker/tests/podman.rs`, `tests/end_to_end.rs`) run real containers and therefore only as such an account: they are `#[ignore]`d with the reason, so an ordinary run reports them as skipped and never as passed. Build them as usual, then ask for them with `SENTINEL_PODMAN_TESTS=1` from a login shell of the worker account (for example `sudo -iu benchmark env SENTINEL_PODMAN_TESTS=1 <target>/debug/deps/podman-<hash> --include-ignored`, or `cargo nextest run --run-ignored all`); asked for without the variable, they fail. The same holds for every other test file that reads the variable (`grep -rl SENTINEL_PODMAN_TESTS crates`) and for the executor's unit test `executor::tests::a_panicking_attempt_is_torn_down_and_reported` (run the lib's test binary with that filter). `tests/prefetch.rs` also needs the registry: it pulls `hello-world` and `python:3.12-slim` from Docker Hub by digest and removes only those two images, so it can share the account's store with the other suites. The checkout tests need only `git`. The live-controller support (`crates/sentinel-worker/tests/support/live.rs`) force-removes every container carrying its worker's label when it is dropped: a failing test can end while its attempts' threads still run and the process can exit before they tear their containers down, and no later worker start reconciles a test's one-off worker id, so without that cleanup failed runs leave containers behind.
-
-On a KVM verification host the same job suites (`end_to_end`, `slice`, `k09`, `secret_isolation`) run under Firecracker microVMs when `SENTINEL_MICROVM_TESTS=1` is set together with `SENTINEL_FIRECRACKER`, `SENTINEL_GUEST_KERNEL` and `SENTINEL_GUEST_AGENT` (the account still needs rootless Podman, which pulls the image the guest root file system is built from); run each binary once per executor, with `--include-ignored` ([executor](executor.md#microvms)). Run them on the verification host as the worker account with `nice -n 19 ionice -c3` and a bounded `taskset` under `flock -o /var/tmp/sentinel-verify.lock` (`-o` keeps a leaked Firecracker from holding the lock), with `CARGO_TARGET_DIR` and `TMPDIR` on the host's scratch and `XDG_RUNTIME_DIR`/`DBUS_SESSION_BUS_ADDRESS` of the account's user session set (`systemd-run --user` scopes need them); build the agent with `cargo build --release -p sentinel-agent --target x86_64-unknown-linux-musl` and point `SENTINEL_GUEST_AGENT` at it.
-
-The log path's crash-consistency checks (`tests/crash_consistency.rs`, [logs](logs.md#bounds)) are `#[ignore]`d too. With `--ignored`, `SENTINEL_CRASH_TESTS=1` runs the POSIX-strict crash model; it needs `strace` and nothing else (about a minute in a debug build, with scratch in `/dev/shm`). `SENTINEL_POWER_LOSS_TESTS=1` runs the power cuts on ext4 and XFS; it needs root, the `dm-flakey` target (`modprobe dm-flakey`), `losetup`, `dmsetup`, `mkfs.ext4` and `mkfs.xfs`, and takes a few minutes: `sudo env SENTINEL_POWER_LOSS_TESTS=1 cargo test -p sentinel-worker --test crash_consistency -- --ignored power_cut_on_dm_flakey --nocapture`.
-
-Podman is a worker execution prerequisite, not a dependency for the controller lifecycle or portable CLI.
-
-## Daily checks
-
-The `test-*` commands below run on the verification hosts ([Where tests run](#where-tests-run)); `fmt-check`, `lint` and `release-*` are the local ones. On Linux and Windows:
+## Run it
 
 ```sh
-cargo fmt-check
-cargo lint
-cargo test-cli
-cargo release-cli
+cargo dev-server --config .local/server.toml
+cargo dev-worker --config .local/worker.toml
 ```
 
-To apply formatting, run `cargo fmt --all`, then repeat `cargo fmt-check`. All compiling aliases use `--locked`; intentional dependency changes must update and commit `Cargo.lock`.
-
-For Linux role changes, also run:
+Start from [`examples/server.toml`](../examples/server.toml) and give both a data directory under `data/`, which Git ignores, as it does `.local/`. With `--check` they only check their configuration. Without a `public_url` a worker can enroll over plain HTTP on the loopback address:
 
 ```sh
-cargo lint-linux
-cargo test-server
-cargo test-worker
-cargo test-linux
-cargo release-linux
+sentinel worker enroll --controller-url http://127.0.0.1:7080 --name local --config .local/worker.toml --data-dir "$PWD/data/worker" < secret-file
 ```
 
-`cargo run -p sentinel -- pipeline validate <file>` and `pipeline explain <file> [--json]` check a `.sentinel.yml` offline on any platform (see [pipeline schema](pipeline-schema.md#bindings-and-offline-validation)).
+[Onboarding](onboarding.md) has the steps in between. [`scripts/release/check-local-mode.sh`](../scripts/release/check-local-mode.sh) is the shortest complete example: controller, worker and Git remote on one machine, up to a finished job.
 
-After renaming a heading or moving a file under `docs/`, run `scripts/check-doc-links.sh` (no build needed): it fails on any Markdown link to a missing file or heading anchor in `README.md`, `CLAUDE.md`, `plan.md`, `TODO.md` and `docs/*.md`. Name headings for what they describe, not for the tracker item that introduced them; anchors are public.
+For the web interface, `pnpm -C web dev` with `SENTINEL_API` set to a controller's address. To look at it with data in it and no set-up:
 
-The role tests cover each feature independently and together, including unavailable-role errors in single-role builds. `test-cli` runs with default features, which currently exclude both roles. `--all-targets` in the lint aliases checks package tests/examples as well as the binary; it does not cross-compile for every operating system. Cross-target checks are documented in [Rust foundation](rust-foundation.md).
+```sh
+node web/test/serve.ts                # with a fake controller
+cargo test --all-features -p sentinel-api --test web_browser -- --ignored --nocapture serve_the_fixture   # with a real one; needs pnpm -C web build
+```
 
-For web interface changes (`web/`):
+## Where tests run
+
+Maintainers run tests on Linux verification hosts, not on their own machines:
+
+```sh
+scripts/verify/on-host.sh NAME 'cargo nextest run --locked --all-features -p sentinel-store --test dispatch'
+```
+
+The script ships the working tree, uncommitted changes included, and runs the command as an unprivileged account at idle priority. `NAME` keeps its own incremental build. `-H` picks the host, `-x` waits for it alone, for measurements. The addresses are in `.env`, which Git ignores; [`.env.example`](../.env.example) lists the names. The hosts also run production services, so nothing on them is touched any other way.
+
+| `-H` | Host |
+|---|---|
+| `kvm` (default) | x86_64 with KVM: everything, microVMs included |
+| `reference` | x86_64 without KVM |
+| `arm64` | arm64 without KVM |
+
+[`bench/hosts/align-toolchain.sh`](../bench/hosts/align-toolchain.sh) prepares a host.
+
+### Tests that need more than a toolchain
+
+They are `#[ignore]`d with the reason, so a normal run reports them as skipped. Ask for them with `--run-ignored only` where their needs are met; then a missing one is a failure, not a skip.
+
+| Tests | Need |
+|---|---|
+| jobs in containers and microVMs (`sentinel-worker`) | [`crates/sentinel-worker/CLAUDE.md`](../crates/sentinel-worker/CLAUDE.md) has the commands |
+| `-p sentinel --test worker_install` | rootless Podman, `SENTINEL_PODMAN_TESTS=1`: the installer in a throw-away machine |
+| `-p sentinel-link --test netns` | unprivileged user namespaces and `ip`: broken networks |
+| `-p sentinel-worker --test crash_consistency` | `strace` and `SENTINEL_CRASH_TESTS=1`: a crash at every point of a log's life |
+| the same, `power_cut_on_dm_flakey` | root, `dm-flakey` and `SENTINEL_POWER_LOSS_TESTS=1`: real power cuts, on a machine of your own |
+| `-p sentinel-api --test history` | a host to itself (`-x`): a latency budget |
+| `scripts/git-fixtures/run.sh exercise` | rootless Podman: hooks of real [Git forges](../scripts/git-fixtures/README.md) |
+| browser tests | below |
+
+The web interface's own tests:
 
 ```sh
 pnpm -C web install --frozen-lockfile
-pnpm -C web typecheck
-pnpm -C web test:unit
-go -C web test ./internal/...
-pnpm -C web build
-pnpm -C web exec playwright install chromium-headless-shell
-pnpm -C web test:browser
-pnpm -C web budget
-cargo test -p sentinel-api --test web_browser -- --ignored --nocapture the_web_interface
-cargo test -p sentinel-github --features fake --test fake_web
+pnpm -C web typecheck && pnpm -C web test:unit && go -C web test ./internal/...
+scripts/verify/on-host.sh NAME '
+  pnpm -C web install --frozen-lockfile && pnpm -C web build && pnpm -C web budget
+  pnpm -C web exec playwright install chromium-headless-shell
+  pnpm -C web test:browser
+  cargo test --locked --all-features -p sentinel-api --test web_browser -- --ignored the_web_interface'
 ```
 
-The last command starts a seeded real controller and the built interface; `serve_the_fixture` (same test binary) serves them for a person to look at (`SENTINEL_SERVE_SECS`, default 600), and `node web/test/serve.ts` does the same with a fake controller. For live editing, run `pnpm -C web dev` with `SENTINEL_API` pointing at a controller: the development server forwards the controller's paths, as the reverse proxy does in a deployment. Sign in on the origin the controller names as `public_url`, whose session cookie the development server shares (cookies ignore the port).
-
-Each command returns Cargo's exit status. Stop and fix failures before proceeding. There is no aggregate alias hiding intermediate failures. Extra test arguments can be appended, for example `cargo test-linux -- --nocapture`.
-
-Release output is `target/release/sentinel` (`sentinel.exe` on Windows). CLI and role builds have the same binary name: the most recent build for that profile/target determines the available roles. `release-linux` produces the combined Linux distribution. Setting `CARGO_TARGET_DIR` changes output locations normally. The distributable packages (server, worker, CLI, the static guest agent and the Windows CLI, with `SHA256SUMS` and a digest manifest) are built and verified by `scripts/release/package.sh` and `package.ps1` ([releasing](releasing.md)), the third-party inventory is checked by `cargo licenses` and `scripts/release/check-inventory.sh`, and the server unit by `scripts/release/check-server-unit.sh` ([deployment](deployment.md)).
+There is no Chromium for Linux on arm64 that they could use.
 
 ## What CI proves
 
-`.github/workflows/ci.yml` runs on every pull request and on every push to `main`, as three jobs:
+[`ci.yml`](../.github/workflows/ci.yml) runs on pull requests and again on `main`:
 
-| Job | What it runs |
+| Job | Runs |
 |---|---|
-| `checks` | `cargo fmt`, clippy with all features and with the default ones, the [dependency gate](releasing.md#dependency-and-license-inventory) (`scripts/release/check-inventory.sh` and `cargo deny check advisories`), `scripts/check-doc-links.sh`, shellcheck, the release manifest verifier's own test and the benchmark harnesses' Python tests |
-| `Linux tests` | the workspace suite once, with every role compiled in, under nextest's `ci` profile; then the release build and a start of the built binary |
-| `Node` | `pnpm -C web` `typecheck`, `test:unit`, `build` and `budget`, and the Go tests in `web/internal` |
+| `checks` | formatting, both lints, licences and the third-party list, documentation links, shell scripts, the release manifest's verifier, the benchmark scripts, advisories |
+| `Linux tests` | the whole suite once, then the release build and a start of the binary |
+| `Node` | types, unit tests, build and size budget of the web interface, and its Go tests |
 
-A newer push to a pull request cancels its older run; a run on `main` always finishes. Actions are pinned by
-commit, tools by version, the toolchain by `rust-toolchain.toml`, and every cargo command is `--locked`.
-[Dependabot](../.github/dependabot.yml) proposes updates weekly. There is no Windows leg: no Windows host runs the
-`x86_64-pc-windows-msvc` build yet ([backlog](backlog.md) N01), so a leg here would prove nothing.
+It does not replace the hosts: whatever needs Podman, KVM, a browser or root is skipped there. Nothing is retried, so a test that depends on timing fails. Two more workflows check advisories every day and rebuild the image for [runner mode](runner-mode.md) every week.
 
-**CI does not replace the verification hosts.** The suites that need rootless Podman, KVM, a browser, root or a
-live service are `#[ignore]`d with the prerequisite as the reason, and nextest counts them as skipped; [where tests
-run](../CLAUDE.md#checking-work) says which host runs them. The `ci` profile in `.config/nextest.toml` leaves out one
-more, `the_history_routes_answer_within_200_ms_p95_on_ten_thousand_runs`: a latency budget measured on a shared runner
-says nothing about the code. Nothing is retried, so a test that depends on timing fails instead of passing on a second
-try.
+Actions are pinned by commit, tools by version, and every Cargo command uses `--locked`.
 
-## Local two-process workflow
+## Habits
 
-Open two Linux terminals at the repository root. Use separate writable directories, with no elevated privileges:
-
-```sh
-cargo dev-server --data-dir "$PWD/data/controller" --check
-cargo dev-worker --data-dir "$PWD/data/worker" --check
-```
-
-These validate configuration without creating state. Then, in terminal one:
-
-```sh
-cargo dev-server --data-dir "$PWD/data/controller"
-```
-
-In terminal two:
-
-```sh
-cargo dev-worker --data-dir "$PWD/data/worker"
-```
-
-The aliases already contain Cargo's `--` separator; append Sentinel arguments directly. Each alias selects its own role feature explicitly. Initial builds may briefly wait on Cargo's build lock; the running process does not retain that lock. Configuration and startup output identify the role and resolved path.
-
-The server answers the API and the worker link; a worker connects only when its configuration names a controller ([configuration](configuration.md#run-the-processes)). Stop each with Ctrl+C; it reports shutdown and exits successfully. Existing directory contents remain. `SIGTERM` and `SIGHUP` also request shutdown; SIGHUP does not reload configuration.
-
-For file-based configuration, copy the appropriate [server](../examples/server.toml) or [worker](../examples/worker.toml) example into `.local/` and supply `--config .local/server.toml` or `--config .local/worker.toml`. Create `.local/` first and set an absolute writable `data_dir`, or override it on the command line. See [configuration](configuration.md) for precedence, size limits, and exit codes.
-
-### Operator first run
-
-A fresh controller has no administrator. Pick one way to create the first:
-
-1. **Web wizard (no shell for the person doing it).** Start the controller (`cargo dev-server --data-dir "$PWD/data/controller"`). Its console prints one `setup_required` line with a token, and the same token is in `data/controller/setup-token` (mode `0600`). Open the web interface, which shows the wizard while setup is open, paste the token, and choose the administrator's address and password, the registration policy (`invite-only` is the default; `approval-required` lets anyone apply; `closed` admits nobody new), whether approved users may create organizations, the instance name and base URL, optionally a first organization, and optionally send a test message through the configured Resend sender (a failed test blocks nothing). The token lives an hour and a restart issues a new one; five wrong guesses lock setup for five minutes. To try email delivery on a development host, put a Resend API key in an owner-only file and start the controller with `SENTINEL_RESEND_API_KEY_FILE=<file> SENTINEL_EMAIL_FROM='Sentinel <you@your-verified-domain>'` (plus `public_url` and a master key); without them the host-local `sentinel admin` commands print the links. Tests never reach Resend: `sentinel-mail`'s `test-endpoint` feature, enabled only by dev-dependencies, points the client at a local scripted server.
-2. **CLI.** `printf '%s' "$PASSWORD" | sentinel admin bootstrap --data-dir … --username root`. It closes the same latch and invalidates any open wizard token.
-
-Either way the administrator can then enroll a second factor from the account page, invite people by address, and (under `approved-users`) let approved accounts create their own organizations. [Admission](admission.md#first-run-setup) describes the guarantees; [configuration](configuration.md#first-run-setup-without-a-shell) the files and log line.
-
-### Where tests run
-
-Maintainers run test suites, browser tests and benchmarks on designated Linux verification hosts rather than a workstation or WSL. Local checks are limited to formatting, `cargo check`/lint and `pnpm -C web typecheck`. Host addresses, accounts and keys belong in git-ignored local configuration; [`.env.example`](../.env.example) documents the variable names without providing credentials.
-
-| Host class | Role |
-|---|---|
-| x86_64 with KVM | Default verification, multi-host controller and microVM tests |
-| x86_64 without nested KVM | Same-hardware reference benchmarks and rootless-Podman workers |
-| arm64 without nested KVM | arm64 rootless-Podman worker tests |
-
-Use an unprivileged test account with subuid/subgid allocation, systemd user lingering and the permissions required by the test role. KVM tests also need access to `/dev/kvm`. Install the pinned Rust toolchain, `cargo-nextest`, a C toolchain, `pkg-config` and `uidmap`; [`bench/hosts/align-toolchain.sh`](../bench/hosts/align-toolchain.sh) and [`bench/hosts/build-podman.sh`](../bench/hosts/build-podman.sh) describe the aligned container, Node and pnpm toolchain. Browser tests additionally need Chrome for Testing's `chrome-headless-shell`; set `SENTINEL_BROWSER` to its executable or wrapper. There is no Linux arm64 Chrome for Testing build, so browser tests require an x86_64 host.
-
-Run from a disposable checkout on the verification host. Do not use a production checkout or alter production data and services. On a shared host, run under `nice -n 19 ionice -c3`, limit `CARGO_BUILD_JOBS`, check `/proc/pressure/cpu` first and postpone the run when the host is busy. Fault injection must stay inside Sentinel's own processes, network namespaces and loop devices. Stop test processes by PID, never by a command-line pattern.
-
-How to measure, and what has been measured, is in [performance](performance.md). Set `SENTINEL_BENCH_HOST_LABEL` to a stable anonymized value for public records; the harnesses do not capture machine or account names. Record load and CPU pressure with every sample, and never combine measurements from different hosts into one series. A contended host is not a baseline.
-
-The `test-*` aliases use cargo-nextest with `--no-fail-fast`, running every test of every binary in parallel and in separate processes. The workspace has no doctests. `tests/browser.rs` supplies its own libtest-compatible entry point for nextest discovery and filtering. The `sentinel-link` fleet binaries are the exception: they drive real controller and worker sessions and several of them assert on placement order and throughput, which a shared CPU distorts, so `.config/nextest.toml` runs `fleet` and `fleet_sessions` one test at a time.
-
-The benchmark harnesses' own tests need only Python: `python3 -m unittest discover -s bench -p 'test_*.py'`.
-
-The Wave 1 verification gate is scripted: [`scripts/verify/wave1.sh`](../scripts/verify/wave1.sh) runs each host's share of it under these rules and leaves a record ([the Wave 1 gate](wave1-gate.md)).
-
-## Panicking calls in production code
-
-`clippy::unwrap_used` and `clippy::expect_used` are **not** enabled in `[workspace.lints]`: a lint at `warn` fails `cargo lint` (which denies warnings) until every call outside test code is converted, and many are deliberate invariants (a fixed-size slice conversion, a `Mutex` poison, a value checked a line earlier) whose rewrite into error paths would add branches to hot paths for cases that cannot happen. Blanket `#[allow]`s would hide the real decisions. When touching a file, convert a site whose failure is reachable from input; justify each remaining one with `#[expect(clippy::expect_used, reason = "...")]`. List the sites with a search for `.unwrap(` and `.expect(` outside test modules.
-
-## Generated data and credentials
-
-The repository ignores:
-
-| Location | Purpose |
-|---|---|
-| `target/` | Build output |
-| `data/` | Development controller and worker state |
-| `.local/` | Local configuration, captures and temporary developer files |
-| `.env`, `.env.*` | Local environment files; `.env.example` remains shareable |
-| `.cargo/credentials`, `.cargo/credentials.toml` | Accidental repository-local Cargo credential files |
-| `*.sqlite`, `*.sqlite-wal`, `*.sqlite-shm` | Runtime metadata and sidecars |
-
-Sentinel does not load dotenv files. Keep actual credentials in an OS credential store or protected files outside the checkout; `.local/` is ignored, not encrypted. Current TOML examples contain only paths. Commit sanitized examples and the lockfile, not generated state or tokens. Use `git status --short` and `git diff --cached --check` before committing; review the staged content as well.
-
-Command verification is recorded in [TODO.md](../TODO.md). See [runtime foundations](runtime-foundation.md) for tracing, IDs, the timing contract and bounded work lanes.
+- After changing dependencies, run `scripts/release/check-inventory.sh --write` and commit the result ([releasing](releasing.md#dependency-and-license-inventory)).
+- Renaming a heading in `docs/` breaks links from code and scripts, which the link check does not see. Search for the old name.
+- `.unwrap()` and `.expect()` are for what cannot happen. Where input can reach one, return an error.
+- Do not set `target-cpu` or a build target in the repository: packages have to run on other machines than the one that built them.
+- Measure with the scripts in `bench/` and commit the record; [performance](performance.md) says how.

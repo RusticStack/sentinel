@@ -1,4 +1,4 @@
-//! The guest's `/init` for microVM jobs (plan 16.8, TODO M04).
+//! The guest's `/init` for microVM jobs.
 //!
 //! Boot: mount the job image (`/dev/vda`, read-only ext4) under a writable overlay on the attempt's scratch
 //! disk (`/dev/vdb`), give it `/proc`, `/sys`, `/dev` and a `/tmp` sized to the scratch disk as a container has, then serve

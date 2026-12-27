@@ -1,7 +1,7 @@
 #![cfg(target_os = "linux")]
 
 //! The worker end to end under the isolation of the run: rootless containers, or Firecracker microVMs with
-//! `SENTINEL_MICROVM_TESTS=1` (see `support/isolation.rs`; TODO M04's gate).
+//! `SENTINEL_MICROVM_TESTS=1` (see `support/isolation.rs`).
 
 #[path = "support/isolation.rs"]
 mod isolation;
@@ -277,10 +277,8 @@ fn a_job_runs_in_a_rootless_container_and_its_verdict_reaches_the_controller() {
             worker: worker_id,
             hello: Hello {
                 protocol_min: ProtocolVersion(1),
-                protocol_max: ProtocolVersion(10),
-                capabilities: Capabilities(
-                    Capabilities::REQUIRED.0 | Capabilities::SECRET_DELIVERY.0,
-                ),
+                protocol_max: sentinel_protocol::negotiate::SUPPORTED_MAX,
+                capabilities: Capabilities::REQUIRED.union(Capabilities::OS_LINUX),
                 arch: Arch::X86_64,
                 software: "test".into(),
             },
@@ -920,8 +918,8 @@ jobs:
             worker: worker_id,
             hello: Hello {
                 protocol_min: ProtocolVersion(1),
-                protocol_max: ProtocolVersion(3),
-                capabilities: Capabilities::REQUIRED,
+                protocol_max: sentinel_protocol::negotiate::SUPPORTED_MAX,
+                capabilities: Capabilities::REQUIRED.union(Capabilities::OS_LINUX),
                 arch: Arch::X86_64,
                 software: "test".into(),
             },

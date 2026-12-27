@@ -1134,12 +1134,6 @@ pub(crate) struct Conns {
 const WAKE_BY_CONNECT: Duration = Duration::from_secs(2);
 
 impl Conns {
-    pub(crate) fn running(&self) -> bool {
-        self.acceptor
-            .as_ref()
-            .is_some_and(|acceptor| !acceptor.is_finished())
-    }
-
     pub(crate) fn close(mut self) {
         self.shutdown();
     }
@@ -1242,16 +1236,14 @@ pub(crate) fn listen(
         exempt,
         held: Mutex::new(HashMap::new()),
     });
-    let acceptor = thread::Builder::new()
-        .name("sentinel-api-accept".into())
-        .spawn({
-            let (stop, sockets, permits) = (
-                Arc::clone(&stop),
-                Arc::clone(&sockets),
-                Arc::clone(&permits),
-            );
-            move || accept_loop(listener, serve, stop, sockets, permits, gate, peers, tune)
-        })?;
+    let acceptor = sentinel_core::vital::spawn("sentinel-api-accept", {
+        let (stop, sockets, permits) = (
+            Arc::clone(&stop),
+            Arc::clone(&sockets),
+            Arc::clone(&permits),
+        );
+        move || accept_loop(listener, serve, stop, sockets, permits, gate, peers, tune)
+    })?;
     Ok(Conns {
         stop,
         sockets,

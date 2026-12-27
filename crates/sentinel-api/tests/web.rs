@@ -265,37 +265,12 @@ fn workers_report_capacity_reservations_labels_and_drain() {
 }
 
 #[test]
-fn zero_disk_is_explicit_for_profile_workers_and_absent_for_legacy_workers() {
+fn a_worker_without_disk_says_so_and_is_counted() {
     let f = Fixture::new(1);
     f.store
         .writer()
         .write(|tx| {
-            tx.execute("UPDATE workers SET protocol = 6, disk_bytes = 0", [])?;
-            Ok(())
-        })
-        .unwrap();
-    let (_, legacy) = get(&f, "/api/v1/workers?tenant=acme", &f.auth);
-    let legacy = &legacy["pools"][0]["workers"][0];
-    assert!(legacy["capacity"].get("disk_bytes").is_none());
-    assert!(legacy["free"].get("disk_bytes").is_none());
-    let (_, _, metrics) = call(
-        &f.base,
-        "GET",
-        "/metrics",
-        None,
-        &[("authorization", &f.auth)],
-    );
-    assert!(
-        metrics
-            .as_str()
-            .unwrap()
-            .contains("sentinel_workers{state=\"no_disk\"} 0")
-    );
-
-    f.store
-        .writer()
-        .write(|tx| {
-            tx.execute("UPDATE workers SET protocol = 7", [])?;
+            tx.execute("UPDATE workers SET disk_bytes = 0", [])?;
             Ok(())
         })
         .unwrap();
@@ -604,6 +579,38 @@ fn platform_administration_needs_the_platform_and_privileged_changes_a_step_up()
         (200, Some("closed"))
     );
 
+    let settings = "/api/v1/admin/settings";
+    let (status, before) = get(&f, settings, &f.auth);
+    assert_eq!(status, 200, "{before}");
+    assert_eq!(before["settings"], before["defaults"]);
+    let change = json!({
+        "placement_order": "priority",
+        "storage": { "tenant_quota_bytes": 4096 },
+    });
+    assert_eq!(send(&f, "PATCH", settings, change.clone(), &f.auth).0, 403);
+    let (status, body) = with_session(&f, "PATCH", settings, Some(change), &root);
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["settings"]["placement_order"], "priority");
+    assert_eq!(body["settings"]["storage"]["tenant_quota_bytes"], 4096);
+    assert_eq!(
+        body["sized"], before["sized"],
+        "what an empty field means does not follow what is stated"
+    );
+    // In force without a restart.
+    let (_, storage) = get(&f, "/api/v1/admin/storage", &f.auth);
+    assert_eq!(storage["tenant_quota_bytes"], 4096);
+    let (_, placement) = get(&f, "/api/v1/admin/placement", &f.auth);
+    assert_eq!(placement["order"], "priority", "{placement}");
+    let wrong = json!({ "backup": { "keep": 0 } });
+    let (status, body) = with_session(&f, "PATCH", settings, Some(wrong), &root);
+    assert_eq!(status, 400);
+    assert!(
+        body["message"].as_str().unwrap().contains("backup.keep"),
+        "{body}"
+    );
+    let (_, after) = get(&f, settings, &f.auth);
+    assert_eq!(after["settings"]["backup"], before["settings"]["backup"]);
+
     let (_, body) = get(&f, "/api/v1/admin/registrations", &f.auth);
     assert_eq!(body["pending"][0]["user"], f.pat.to_string());
     let (status, _) = send(
@@ -855,6 +862,23 @@ fn tenant_audit_pages_run_control_actions() {
     assert_eq!(get(&f, "/api/v1/tenants/acme/audit", &dana).0, 403);
 }
 
+/// The diamond run's version once the pass behind it has written why its jobs failed, which changes the version.
+fn settled_version(f: &Fixture, auth: &str) -> String {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        let (_, now) = get(f, &format!("/api/v1/runs/{}/wait", f.diamond), auth);
+        let pending = |job: &serde_json::Value| job["failure_pending"] == true;
+        if !now["run"]["jobs"].as_array().unwrap().iter().any(pending) {
+            return now["version"].as_str().unwrap().to_owned();
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no failure was written"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
 #[test]
 fn a_parked_poll_ends_as_soon_as_its_reader_loses_the_tenant() {
     let f = Fixture::new(1);
@@ -867,8 +891,7 @@ fn a_parked_poll_ends_as_soon_as_its_reader_loses_the_tenant() {
     );
     assert_eq!(grant.0, 200);
     let dana = f.member(f.dana);
-    let (_, now) = get(&f, &format!("/api/v1/runs/{}/wait", f.diamond), &dana);
-    let version = now["version"].as_str().unwrap().to_owned();
+    let version = settled_version(&f, &dana);
     let (_, page) = get(&f, &format!("/api/v1/attempts/{}/logs", f.live.2), &dana);
     let after = page["next_after"]
         .as_u64()
@@ -920,8 +943,7 @@ fn a_parked_poll_ends_as_soon_as_its_reader_loses_the_tenant() {
 fn a_parked_poll_whose_client_left_frees_its_slot() {
     use std::io::Write;
     let f = Fixture::new(1);
-    let (_, now) = get(&f, &format!("/api/v1/runs/{}/wait", f.diamond), &f.auth);
-    let version = now["version"].as_str().unwrap().to_owned();
+    let version = settled_version(&f, &f.auth);
     let addr = f.base.trim_start_matches("http://").to_owned();
     let wait = format!(
         "/api/v1/runs/{}/wait?since={version}&timeout_ms=20000",
@@ -980,8 +1002,7 @@ fn parked_polls_leave_every_handler_for_work() {
             200
         );
     }
-    let (_, now) = get(&f, &format!("/api/v1/runs/{}/wait", f.diamond), &f.auth);
-    let version = now["version"].as_str().unwrap().to_owned();
+    let version = settled_version(&f, &f.auth);
     let addr = f.base.trim_start_matches("http://").to_owned();
     let people = [f.auth.clone(), f.member(f.dana), f.member(f.rui)];
     assert!(people.len() * sentinel_api::SUBSCRIBERS_PER_USER > sentinel_api::WORKERS);
@@ -1457,6 +1478,22 @@ impl sentinel_store::backup::Control for LostObjects {
     fn target(&self) -> &std::path::Path {
         std::path::Path::new("backups")
     }
+}
+
+/// The process ends when it loses a thread it needs. Until it has, nobody may take it for healthy.
+#[test]
+fn a_controller_that_lost_a_thread_is_neither_healthy_nor_ready() {
+    let f = Fixture::new(1);
+    assert!(sentinel_core::vital::watch(|_| ()));
+    let (status, _, body) = call(&f.base, "GET", "/api/v1/health", None, &[]);
+    assert_eq!((status, &body["ok"]), (200, &json!(true)));
+    let lost = sentinel_core::vital::spawn("sentinel-dispatch", || panic!("a defect")).unwrap();
+    assert!(lost.join().is_err());
+    let (status, _, body) = call(&f.base, "GET", "/api/v1/health", None, &[]);
+    assert_eq!((status, &body["ok"]), (503, &json!(false)));
+    let (status, _, body) = call(&f.base, "GET", "/api/v1/ready", None, &[]);
+    assert_eq!(status, 503, "{body}");
+    assert_eq!(body["checks"]["ended_thread"], "sentinel-dispatch");
 }
 
 /// A backup that finished but recorded objects it could not copy is still a recovery point with a hole in it.

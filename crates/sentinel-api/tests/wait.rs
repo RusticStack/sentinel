@@ -245,6 +245,8 @@ fn lease(d: &Deployment, job: JobId) -> (WorkerId, AttemptId, Fence) {
             let worker = enrolled_worker(tx, tenant, now)?;
             let (attempt, fence) =
                 jobs::lease(tx, tenant, job, worker, UnixMillis(i64::MAX / 2), now)?;
+            // An offer nobody acknowledges lapses after a few seconds, which a slow test would run into.
+            dispatch::acknowledge(tx, worker, attempt, fence, now)?;
             Ok((worker, attempt, fence))
         })
         .unwrap()
@@ -281,8 +283,8 @@ fn enrolled_worker(
             fingerprint: sentinel_auth::secret::Secret::generate().digest(),
             name: "w",
             negotiated: Negotiated {
-                protocol: ProtocolVersion(4),
-                capabilities: Capabilities::REQUIRED,
+                protocol: ProtocolVersion(1),
+                capabilities: Capabilities::REQUIRED.union(Capabilities::OS_LINUX),
                 arch: Arch::X86_64,
             },
         },
@@ -297,7 +299,6 @@ fn pass(d: &Deployment, lease: (WorkerId, AttemptId, Fence), summary: Vec<u8>) {
         .writer()
         .write(move |tx| {
             let now = UnixMillis::now();
-            dispatch::acknowledge(tx, worker, attempt, fence, now)?;
             for event in [Event::StepsStarted, Event::FinalizationStarted] {
                 dispatch::report(tx, worker, attempt, fence, event, None, now, None)?;
             }
@@ -950,7 +951,6 @@ fn failure_view_parses_attempt_logs_with_stable_evidence_and_a_hard_budget() {
         .writer()
         .write(move |tx| {
             let now = UnixMillis::now();
-            dispatch::acknowledge(tx, leased.0, attempt, leased.2, now)?;
             for event in [Event::StepsStarted, Event::FinalizationStarted] {
                 dispatch::report(tx, leased.0, attempt, leased.2, event, None, now, None)?;
             }
@@ -1052,7 +1052,6 @@ fn start(d: &Deployment, leased: (WorkerId, AttemptId, Fence)) {
         .writer()
         .write(move |tx| {
             let now = UnixMillis::now();
-            dispatch::acknowledge(tx, worker, attempt, fence, now)?;
             for event in [Event::PreparationStarted, Event::StepsStarted] {
                 dispatch::report(tx, worker, attempt, fence, event, None, now, None)?;
             }

@@ -41,8 +41,8 @@ struct Scripted {
     verdict: ArtifactCode,
     capable: bool,
     data_fail_at: Option<u32>,
-    /// `None` keeps the bodies-only path every protocol below 12 uses.
-    digest_first: Option<Vec<u32>>,
+    /// What the peer says it holds already.
+    held: Vec<u32>,
     offer_refused: bool,
     file_refused: bool,
     held_refused: Option<ArtifactCode>,
@@ -56,17 +56,11 @@ impl Scripted {
             verdict: ArtifactCode::Stored,
             capable: true,
             data_fail_at: None,
-            digest_first: None,
+            held: Vec::new(),
             offer_refused: false,
             file_refused: false,
             held_refused: None,
             calls: Mutex::new(Vec::new()),
-        }
-    }
-    fn digests(held: Vec<u32>) -> Scripted {
-        Scripted {
-            digest_first: Some(held),
-            ..Scripted::stored()
         }
     }
     fn calls(&self) -> Vec<Call> {
@@ -85,9 +79,6 @@ impl Sink for Scripted {
             .push(Call::Begin(name.to_owned()));
         self.grant
     }
-    fn digests(&self) -> bool {
-        self.digest_first.is_some()
-    }
     fn offer(&self, _a: AttemptId, _name: &str, entries: &[Offered], last: bool) -> bool {
         self.calls.lock().unwrap().push(Call::Offer {
             entries: entries
@@ -102,7 +93,7 @@ impl Sink for Scripted {
         self.calls.lock().unwrap().push(Call::Held);
         match self.held_refused {
             Some(code) => Err(code),
-            None => Ok(self.digest_first.clone().unwrap_or_default()),
+            None => Ok(self.held.clone()),
         }
     }
     fn file(&self, _a: AttemptId, path: &str, len: u64, mode: u32) -> bool {
@@ -186,6 +177,12 @@ impl Sink for Gated {
         self.reached.send(()).unwrap();
         self.go.lock().unwrap().recv().unwrap();
         None
+    }
+    fn offer(&self, _a: AttemptId, _name: &str, _entries: &[Offered], _last: bool) -> bool {
+        true
+    }
+    fn held(&self, _a: AttemptId, _name: &str) -> Result<Vec<u32>, ArtifactCode> {
+        Ok(Vec::new())
     }
     fn file(&self, _a: AttemptId, _path: &str, _len: u64, _mode: u32) -> bool {
         true
@@ -452,9 +449,11 @@ fn a_failed_frame_settles_instead_of_streaming_on() {
     assert_eq!(outcome, Outcome::Failed);
     let calls = sink.calls();
     assert!(matches!(&calls[0], Call::Begin(_)));
-    assert!(matches!(&calls[1], Call::File { .. }));
-    assert!(matches!(&calls[2], Call::Settle(n) if n == "a"));
-    assert_eq!(calls.len(), 3);
+    assert!(matches!(&calls[1], Call::Offer { .. }));
+    assert!(matches!(&calls[2], Call::Held));
+    assert!(matches!(&calls[3], Call::File { .. }));
+    assert!(matches!(&calls[4], Call::Settle(n) if n == "a"));
+    assert_eq!(calls.len(), 5);
 }
 
 #[test]
@@ -465,23 +464,19 @@ fn a_quota_verdict_that_interrupts_a_publication_is_the_outcome() {
         verdict: ArtifactCode::QuotaExceeded,
         ..Scripted::stored()
     };
-    let digests = || Scripted {
-        digest_first: Some(Vec::new()),
-        ..quota()
-    };
     let interrupted = [
         (
             "offer",
             Scripted {
                 offer_refused: true,
-                ..digests()
+                ..quota()
             },
         ),
         (
             "held",
             Scripted {
                 held_refused: Some(ArtifactCode::QuotaExceeded),
-                ..digests()
+                ..quota()
             },
         ),
         (
@@ -595,7 +590,10 @@ fn capture_offers_every_file_by_content_and_sends_only_the_missing_bodies() {
     fs::write(dir.path().join("out/m.txt"), "middle").unwrap();
     fs::write(dir.path().join("out/z.txt"), "zeta").unwrap();
 
-    let sink = Scripted::digests(vec![1]);
+    let sink = Scripted {
+        held: vec![1],
+        ..Scripted::stored()
+    };
     let outcome = artifacts::capture(
         dir.path(),
         &decl("dist", &["out/**"], ArtifactWhen::Always, false),
@@ -631,7 +629,6 @@ fn capture_offers_every_file_by_content_and_sends_only_the_missing_bodies() {
         })
         .collect();
     assert_eq!(paths, ["out/a.txt", "out/z.txt"]);
-    // Everything else is the body path protocol 11 already used.
     assert!(matches!(calls.last(), Some(Call::End(name)) if name == "dist"));
 }
 
@@ -642,7 +639,7 @@ fn capture_fails_when_the_offer_or_its_answer_does_not_come() {
 
     let refused = Scripted {
         offer_refused: true,
-        ..Scripted::digests(Vec::new())
+        ..Scripted::stored()
     };
     assert_eq!(
         artifacts::capture(
@@ -658,7 +655,7 @@ fn capture_fails_when_the_offer_or_its_answer_does_not_come() {
 
     let silent = Scripted {
         held_refused: Some(ArtifactCode::Store),
-        ..Scripted::digests(Vec::new())
+        ..Scripted::stored()
     };
     assert_eq!(
         artifacts::capture(

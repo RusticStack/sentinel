@@ -24,7 +24,10 @@ export function Repositories({ of: { repositories, total } }: { of: Repositories
       </div>
       <div aria-hidden="true" className={cn("grid h-7 items-center gap-x-4 border-t bg-well px-(--gutter) text-2xs text-faint max-lg:hidden", COLUMNS)}>
         <span className="col-start-2">Default branch</span>
-        <span>Last 60 runs</span>
+        <span className="flex justify-between">
+          <span>60 runs ago</span>
+          <span>Now</span>
+        </span>
         <span className="text-right">Usual</span>
         <span>14 days</span>
         <span className="text-right">Change</span>

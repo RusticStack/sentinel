@@ -116,14 +116,13 @@ pub struct Notice {
 }
 
 pub struct Poll {
-    pool: Pool,
+    _pool: Pool,
 }
 
 struct Inner {
     store: Arc<Store>,
     key: Option<Arc<Key>>,
     app: Current,
-    destinations: Arc<[String]>,
     lister: Arc<dyn Lister>,
     work_root: PathBuf,
     config: Config,
@@ -136,7 +135,6 @@ impl Poll {
         store: Arc<Store>,
         key: Option<Arc<Key>>,
         app: impl Into<Current>,
-        destinations: Arc<[String]>,
         lister: Arc<dyn Lister>,
         work_root: PathBuf,
         config: Config,
@@ -157,20 +155,14 @@ impl Poll {
             store,
             key,
             app: app.into(),
-            destinations,
             lister,
             work_root,
             config,
             notice: Box::new(notice),
         };
         Ok(Poll {
-            pool: Pool::start("sentinel-poll", inner, config.share, pace)?,
+            _pool: Pool::start("sentinel-poll", inner, config.share, pace)?,
         })
-    }
-
-    /// Whether the lane's threads still run.
-    pub fn running(&self) -> bool {
-        self.pool.running()
     }
 }
 
@@ -237,7 +229,7 @@ impl Inner {
             }
             source::Lookup::Unusable(reason) => return self.fail(config, reason).map(Some),
         };
-        if !source::destination_allowed(&self.destinations, &binding.metadata.binding.remote) {
+        if !source::destination_allowed(&self.store, &binding) {
             return self.fail(config, "destination_refused").map(Some);
         }
 

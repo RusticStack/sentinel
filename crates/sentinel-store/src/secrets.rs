@@ -339,10 +339,10 @@ pub fn put_all<'a>(
     Ok(out)
 }
 
-/// What a destroyed value is overwritten with; migration 92's triggers hold every revoked version to it.
+/// What a destroyed value is overwritten with; the schema's triggers hold every revoked version to it.
 const DESTROYED: [u8; 46] = {
     let mut marker = [0; 46];
-    marker[0] = 2;
+    marker[0] = 1;
     marker
 };
 
@@ -1069,14 +1069,14 @@ pub fn audit_use(
     if resolve(tx, repo, &job, step, &resolved.name)? != *resolved {
         return Err(Error::Conflict);
     }
-    record_use(tx, tenant, repo, attempt, step, resolved, now)
+    record_use(tx, tenant, repo, Some(attempt), step, resolved, now)
 }
 
 fn record_use(
     tx: &Transaction<'_>,
     tenant: TenantId,
     repo: RepoId,
-    attempt: AttemptId,
+    attempt: Option<AttemptId>,
     step: &str,
     resolved: &Resolved,
     now: UnixMillis,
@@ -1090,7 +1090,7 @@ fn record_use(
         repo.as_bytes(),
         resolved.secret.as_bytes(),
         resolved.version as i64,
-        attempt.as_bytes(),
+        attempt.map(|attempt| *attempt.as_bytes()),
         step,
         now.0
     ])?;
@@ -1170,34 +1170,12 @@ fn prepare_recorded(
     }
 }
 
-struct Wiped(Vec<u8>);
-
-impl Drop for Wiped {
-    fn drop(&mut self) {
-        self.0.fill(0);
-        core::hint::black_box(&mut self.0);
-    }
-}
-
-// Sized once so no reallocation leaves an unwiped copy of serialized values.
-fn encode_bundle(
+fn encoded(
     bundle: &sentinel_protocol::secrets::DeliveryBundle,
 ) -> Result<sentinel_protocol::secrets::SecretBytes> {
-    let size = postcard::experimental::serialized_size(bundle)
-        .map_err(|_| Error::Corrupt("secret delivery encoding"))?;
-    if size > sentinel_protocol::secrets::MAX_DELIVERY_BYTES {
-        return Err(Error::InvalidInput("secret delivery size"));
-    }
-    let mut buffer = Wiped(vec![0; size]);
-    let written = postcard::to_slice(bundle, &mut buffer.0)
-        .map_err(|_| Error::Corrupt("secret delivery encoding"))?
-        .len();
-    if written != size {
-        return Err(Error::Corrupt("secret delivery encoding"));
-    }
-    Ok(sentinel_protocol::secrets::SecretBytes::new(
-        std::mem::take(&mut buffer.0),
-    ))
+    bundle
+        .encode()
+        .ok_or(Error::InvalidInput("secret delivery size"))
 }
 
 fn prepare(
@@ -1249,7 +1227,7 @@ fn prepare(
     if !compiled.spec.requires_secret_delivery() {
         return Ok(PreparedDelivery {
             fence: Fence(fence as u64),
-            encoded: encode_bundle(&DeliveryBundle::empty())?,
+            encoded: encoded(&DeliveryBundle::empty())?,
         });
     }
     // Bindings match any job and step, so only a verified delivery keeps caller-authored and polled runs from receiving secrets.
@@ -1271,19 +1249,6 @@ fn prepare(
         });
         return Err(Error::Forbidden);
     }
-    let (protocol, capabilities): (i64, i64) = tx
-        .prepare_cached(
-            "SELECT protocol,capabilities FROM workers WHERE id=?1 AND revoked_ms IS NULL",
-        )?
-        .query_row([worker.as_bytes()], |row| Ok((row.get(0)?, row.get(1)?)))
-        .optional()?
-        .ok_or(Error::NotFound)?;
-    if protocol < 10
-        || capabilities as u64 & sentinel_protocol::negotiate::Capabilities::SECRET_DELIVERY.0 == 0
-    {
-        return Err(Error::Forbidden);
-    }
-
     let mut resolve_target = |step: &str, name: &str| -> Result<Resolved> {
         match resolve_detail(tx, repo, &job_name, step, name)? {
             Ok(resolved) => Ok(resolved),
@@ -1327,7 +1292,7 @@ fn prepare(
                 index
             }
         };
-        record_use(tx, tenant, repo, attempt, "", &resolved, now)?;
+        record_use(tx, tenant, repo, Some(attempt), "", &resolved, now)?;
         bundle.targets.push(DeliveryTarget {
             step: 0,
             name: name.clone(),
@@ -1364,7 +1329,7 @@ fn prepare(
                         index
                     }
                 };
-                record_use(tx, tenant, repo, attempt, &step.id, &resolved, now)?;
+                record_use(tx, tenant, repo, Some(attempt), &step.id, &resolved, now)?;
                 step_values.push((name.to_owned(), value_index));
                 value_index
             };
@@ -1399,8 +1364,27 @@ fn prepare(
     }
     Ok(PreparedDelivery {
         fence: Fence(fence as u64),
-        encoded: encode_bundle(&bundle)?,
+        encoded: encoded(&bundle)?,
     })
+}
+
+/// The registry credential the job names, for asking the registry which image its tag means before the job exists. The
+/// caller has proved that the event may use secrets. `None` when no binding gives the job that secret.
+pub fn registry_auth(
+    tx: &Transaction<'_>,
+    key: &Key,
+    repo: RepoId,
+    job: &str,
+    name: &str,
+    now: UnixMillis,
+) -> Result<Option<Vec<u8>>> {
+    let Ok(resolved) = resolve_detail(tx, repo, job, "", name)? else {
+        return Ok(None);
+    };
+    let value = open_value(tx, key, &resolved)?;
+    let tenant = crate::sources::repo_tenant(tx, repo)?;
+    record_use(tx, tenant, repo, None, "", &resolved, now)?;
+    Ok(Some(value))
 }
 
 fn declared_targets(

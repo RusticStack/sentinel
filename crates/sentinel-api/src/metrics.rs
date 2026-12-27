@@ -137,15 +137,9 @@ fn process(out: &mut Out) {
 
 pub(crate) fn render(state: &State) -> String {
     let mut out = Out(String::with_capacity(8 * 1024));
-    let schema: i64 = state
+    let schema = state
         .store
-        .read(|c| {
-            Ok(c.query_row(
-                "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
-                [],
-                |r| r.get(0),
-            )?)
-        })
+        .read(sentinel_store::schema::version)
         .unwrap_or(0);
     out.family(
         "sentinel_build_info",
@@ -249,12 +243,7 @@ pub(crate) fn render(state: &State) -> String {
             count(
                 "SELECT COUNT(*) FROM workers WHERE revoked_ms IS NULL AND drain_ms IS NOT NULL",
             )?,
-            c.query_row(
-                "SELECT COUNT(*) FROM workers
-                 WHERE revoked_ms IS NULL AND protocol >= ?1 AND disk_bytes = 0",
-                [i64::from(sentinel_protocol::PROFILE_MIN.0)],
-                |r| r.get::<_, i64>(0),
-            )?,
+            count("SELECT COUNT(*) FROM workers WHERE revoked_ms IS NULL AND disk_bytes = 0")?,
         ))
     });
     if let Ok((waiting, held, enrolled, draining, no_disk)) = queue {

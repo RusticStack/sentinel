@@ -9,7 +9,7 @@ use sentinel_pipeline::{PinnedSource, RunSpec, compile_str};
 use sentinel_protocol::idempotency::{Fingerprint, IDEMPOTENCY_TTL_MS, IdempotencyKey};
 use sentinel_store::{
     Durability, Error, Store,
-    idempotency::{self, Begin, Scope},
+    idempotency::{self, Recall, Scope},
     jobs, runs,
 };
 
@@ -60,14 +60,13 @@ fn dispatch(
             principal: "user-1",
             route: "POST /runs",
         };
-        match idempotency::begin(tx, scope, key, fp, UnixMillis(now))? {
-            Begin::Replay(run) => Ok((run, true)),
-            Begin::Mismatch => Err(Error::Conflict),
-            Begin::InFlight => Err(Error::WriterUnavailable),
-            Begin::Execute => {
+        match idempotency::recall(tx, scope, key, fp, UnixMillis(now))? {
+            Recall::Replay(run) => Ok((run, true)),
+            Recall::Mismatch => Err(Error::Conflict),
+            Recall::New => {
                 let run = RunId::new();
                 runs::create_run(tx, tenant, repo, run, &s, UnixMillis(now))?;
-                idempotency::complete(tx, scope, key, run)?;
+                idempotency::record(tx, scope, key, fp, run, UnixMillis(now))?;
                 Ok((run, false))
             }
         }
@@ -180,8 +179,8 @@ fn failed_transaction_leaves_no_partial_rows() {
             route: "r",
         };
         assert_eq!(
-            idempotency::begin(tx, scope, key, Fingerprint::of(b"x"), UnixMillis(5))?,
-            Begin::Execute
+            idempotency::recall(tx, scope, key, Fingerprint::of(b"x"), UnixMillis(5))?,
+            Recall::New
         );
         runs::create_run(tx, tenant, foreign_repo, run, &s, UnixMillis(5))
     });

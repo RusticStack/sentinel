@@ -1,3 +1,6 @@
+//! The controller's metadata: SQLite in WAL mode, one thread that owns the only write connection and a small pool of
+//! read-only connections.
+
 pub mod artifacts;
 pub mod auth;
 pub mod auto_join;
@@ -10,6 +13,7 @@ pub mod dispatch;
 pub mod email;
 pub mod failures;
 pub mod feed;
+pub mod forge_repos;
 pub mod github_app;
 pub mod github_events;
 pub mod github_members;
@@ -42,6 +46,7 @@ pub mod runs;
 pub mod schedule;
 pub mod schema;
 pub mod secrets;
+pub mod settings;
 pub mod setup;
 pub mod sign_in;
 pub mod skipped;
@@ -53,6 +58,7 @@ pub mod sweep;
 pub mod switch;
 pub mod tenancy;
 pub mod tokens;
+pub mod touched;
 pub mod upgrade;
 mod usual;
 pub mod views;
@@ -63,7 +69,7 @@ use std::{
     fmt,
     path::{Path, PathBuf},
     sync::{
-        Arc, Condvar, Mutex, Weak,
+        Arc, Condvar, Mutex, RwLock, Weak,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         mpsc::{self, RecvTimeoutError, SyncSender, TrySendError},
     },
@@ -88,7 +94,9 @@ pub enum Error {
     Transition(sentinel_core::TransitionError),
     Corrupt(&'static str),
     Spec(sentinel_pipeline::run::SpecError),
+    /// Refused before anything ran, so a retry is safe.
     WriterUnavailable,
+    /// No answer within [`WRITE_WAIT`]: the work is still queued or running and may yet commit.
     WriteAmbiguous,
     WriterPanicked,
     Overloaded,
@@ -104,13 +112,13 @@ pub enum Error {
         snapshot: Option<String>,
         cause: String,
     },
-    /// The database was migrated by a newer release and every migration this binary does not know
-    /// declares it cannot read the result.
+    /// A newer release migrated the database, and an older one cannot run on the result.
     SchemaNewer {
         database: u32,
         binary: u32,
-        needs: u32,
     },
+    /// The file is not a database a release of Sentinel made.
+    SchemaForeign,
 }
 
 impl fmt::Display for Error {
@@ -146,7 +154,7 @@ impl fmt::Display for Error {
             } => {
                 write!(
                     f,
-                    "upgrading the database from schema {from} failed at migration {}: {cause};                      it is at schema {reached}",
+                    "upgrading the database from schema {from} failed at migration {}: {cause}; it is at schema {reached}",
                     reached + 1
                 )?;
                 match snapshot {
@@ -157,13 +165,12 @@ impl fmt::Display for Error {
                     None => f.write_str("; restore the last backup to roll back"),
                 }
             }
-            Self::SchemaNewer {
-                database,
-                binary,
-                needs,
-            } => write!(
+            Self::SchemaNewer { database, binary } => write!(
                 f,
-                "the database is at schema {database} and this build reads {binary}: it needs schema {needs} to run; start that release, or restore the copy taken before its upgrade (metadata.sqlite.vNNN) or a backup"
+                "the database is at schema {database} and this build reads up to {binary}; start the release that upgraded it, or restore the copy taken before that upgrade (metadata.sqlite.vNNN) or a backup"
+            ),
+            Self::SchemaForeign => f.write_str(
+                "the database was not made by a release of Sentinel (development builds from before the first release format cannot be upgraded); start with an empty data directory",
             ),
         }
     }
@@ -222,6 +229,7 @@ impl Error {
             Self::Io(_) => "io",
             Self::MigrationFailed { .. } => "migration_failed",
             Self::SchemaNewer { .. } => "schema_newer",
+            Self::SchemaForeign => "schema_foreign",
         }
     }
 }
@@ -272,6 +280,8 @@ fn configure(conn: &Connection, durability: Durability) -> Result<()> {
     register_functions(conn)
 }
 
+/// Readers need these too: explaining why a job waits runs placement's own statements, and a statement that names an
+/// unknown function does not prepare.
 pub fn register_functions(conn: &Connection) -> Result<()> {
     use rusqlite::functions::FunctionFlags;
     conn.create_scalar_function(
@@ -287,62 +297,37 @@ pub fn register_functions(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-pub fn migrate(conn: &mut Connection) -> Result<u32> {
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS schema_migrations(
-            version INTEGER PRIMARY KEY, applied_ms INTEGER NOT NULL)",
-    )?;
-    let mut current: u32 = conn.query_row(
-        "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
-        [],
-        |r| r.get(0),
-    )?;
-    if current > schema::LATEST {
-        let needs: Option<u32> = conn
-            .query_row(
-                "SELECT MAX(COALESCE(readable_by, version)) FROM schema_migrations
-                 WHERE version > ?1",
-                [schema::LATEST],
-                |r| r.get(0),
-            )
-            .ok()
-            .flatten();
-        return match needs {
-            Some(needs) if needs <= schema::LATEST => Ok(current),
-            _ => Err(Error::SchemaNewer {
-                database: current,
-                binary: schema::LATEST,
-                needs: needs.unwrap_or(current),
-            }),
-        };
-    }
-    for &(version, sql) in schema::MIGRATIONS {
-        if version <= current {
-            continue;
-        }
-        if version != current + 1 {
-            return Err(Error::Corrupt("migration order"));
-        }
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute_batch(sql)?;
-        if version >= schema::READABLE_BY_SINCE {
-            tx.execute(
-                "INSERT INTO schema_migrations(version, applied_ms, readable_by) VALUES (?1, ?2, ?3)",
-                (version, sentinel_core::UnixMillis::now().0, schema::readable_by(version)),
-            )?;
-        } else {
-            tx.execute(
-                "INSERT INTO schema_migrations(version, applied_ms) VALUES (?1, ?2)",
-                (version, sentinel_core::UnixMillis::now().0),
-            )?;
-        }
-        tx.commit()?;
-        current = version;
-    }
-    Ok(current)
+/// Brings an open database to the newest schema.
+pub fn migrate(conn: &mut Connection) -> Result<()> {
+    apply(conn, schema::MIGRATIONS)
 }
 
-type Job = Box<dyn FnOnce(&mut Connection, &Changes) + Send>;
+fn apply(conn: &mut Connection, migrations: &[&str]) -> Result<()> {
+    let binary = migrations.len() as u32;
+    let database = schema::version(conn)?;
+    if database > binary {
+        return Err(Error::SchemaNewer { database, binary });
+    }
+    for (version, sql) in (1u32..).zip(migrations).skip(database as usize) {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute_batch(sql)?;
+        tx.execute_batch(&format!(
+            "PRAGMA application_id = {}; PRAGMA user_version = {version};",
+            schema::APPLICATION_ID
+        ))?;
+        tx.commit()?;
+    }
+    Ok(())
+}
+
+type Job = Box<dyn FnOnce(&mut Connection, &Told) + Send>;
+
+/// Who hears of a commit, and what the open transaction has for them.
+struct Told {
+    changes: Arc<Changes>,
+    touched: Arc<touched::Touched>,
+    noted: touched::Noted,
+}
 
 /// What the writer thread takes from its queue: one unit of work, or the end of the queue. A stop
 /// travels behind the work already queued, so a drain finishes that work before the thread exits.
@@ -454,38 +439,45 @@ pub struct Writer {
     stopping: AtomicBool,
     drained: Arc<(Mutex<bool>, Condvar)>,
     changes: Arc<Changes>,
+    touched: Arc<touched::Touched>,
 }
 
 impl Writer {
-    fn start(mut conn: Connection, capacity: usize) -> Writer {
+    fn start(mut conn: Connection, noted: touched::Noted, capacity: usize) -> Writer {
         let (sender, receiver) = mpsc::sync_channel::<Message>(capacity);
         let drained = Arc::new((Mutex::new(false), Condvar::new()));
         let signal = Arc::clone(&drained);
         let changes = Arc::new(Changes::default());
-        let notifier = Arc::clone(&changes);
-        let thread = thread::Builder::new()
-            .name("sentinel-store-writer".into())
-            .spawn(move || {
-                for message in receiver {
-                    match message {
-                        Message::Run(job) => job(&mut conn, &notifier),
-                        Message::Stop => break,
-                    }
+        let touched = Arc::new(touched::Touched::default());
+        let told = Told {
+            changes: Arc::clone(&changes),
+            touched: Arc::clone(&touched),
+            noted,
+        };
+        let thread = sentinel_core::vital::spawn("sentinel-store-writer", move || {
+            for message in receiver {
+                match message {
+                    Message::Run(job) => job(&mut conn, &told),
+                    Message::Stop => break,
                 }
-                let (flag, wake) = &*signal;
-                *flag.lock().unwrap_or_else(|p| p.into_inner()) = true;
-                wake.notify_all();
-            })
-            .expect("spawn writer thread");
+            }
+            let (flag, wake) = &*signal;
+            *flag.lock().unwrap_or_else(|p| p.into_inner()) = true;
+            wake.notify_all();
+        })
+        .expect("spawn writer thread");
         Writer {
             sender,
             thread: Mutex::new(Some(thread)),
             stopping: AtomicBool::new(false),
             drained,
             changes,
+            touched,
         }
     }
 
+    /// `Ok` means committed, and with [`Durability::Full`] also synced to disk: worker acknowledgements, lease grants and
+    /// cancels are answered on the strength of it.
     pub fn write<T, F>(&self, f: F) -> Result<T>
     where
         T: Send + 'static,
@@ -505,13 +497,14 @@ impl Writer {
         F: FnOnce(&mut Connection) -> Result<T> + Send + 'static,
     {
         let (reply, done) = mpsc::sync_channel::<Result<T>>(1);
-        let job: Job = Box::new(move |conn, changes| {
+        let job: Job = Box::new(move |conn, told| {
             let before = conn.total_changes();
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(conn)))
                 .unwrap_or(Err(Error::WriterPanicked));
             // Notify before the reply: a caller must never see a generation older than its own write.
+            told.noted.settle(result.is_ok(), &told.touched);
             if result.is_ok() && conn.total_changes() != before {
-                changes.committed();
+                told.changes.committed();
             }
             let _ = reply.send(result);
         });
@@ -595,6 +588,8 @@ pub struct Store {
     /// shutdown can give it up through a shared handle: a drained store releases ownership, and a
     /// stalled one keeps it.
     owner: Mutex<Option<std::fs::File>>,
+    settings: RwLock<Arc<settings::Settings>>,
+    changing: Mutex<()>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -604,6 +599,7 @@ pub enum Shutdown {
 }
 
 impl Store {
+    /// Copies on a connection of its own, so a large database does not hold the writer for as long as the copy takes.
     pub fn snapshot_into(&self, dest: &Path) -> Result<()> {
         let dest = dest
             .to_str()
@@ -640,7 +636,7 @@ impl Store {
     }
 
     fn open_through(path: &Path, durability: Durability, vfs: Option<&str>) -> Result<Store> {
-        Self::open_owned(path, durability, vfs, Self::own(path)?)
+        Self::open_owned(path, durability, vfs, Self::own(path)?, schema::MIGRATIONS)
     }
 
     /// Takes the lock that makes this process the database's only owner. Whatever changes the database or the files beside
@@ -670,6 +666,7 @@ impl Store {
         durability: Durability,
         vfs: Option<&str>,
         owner: std::fs::File,
+        migrations: &[&str],
     ) -> Result<Store> {
         let path = path.to_path_buf();
         let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
@@ -680,19 +677,36 @@ impl Store {
             None => Connection::open_with_flags(&path, flags)?,
         };
         configure(&conn, durability)?;
-        migrate(&mut conn)?;
+        apply(&mut conn, migrations)?;
+        let settings = settings::load(&conn)?;
+        let noted = touched::Noted::install(&conn)?;
         Ok(Store {
             path,
             durability,
             vfs: vfs.map(str::to_owned),
-            writer: Writer::start(conn, WRITER_QUEUE),
+            writer: Writer::start(conn, noted, WRITER_QUEUE),
             readers: Mutex::new(Readers {
                 idle: Vec::new(),
                 open: 0,
             }),
             freed: Condvar::new(),
             owner: Mutex::new(Some(owner)),
+            settings: RwLock::new(Arc::new(settings)),
+            changing: Mutex::new(()),
         })
+    }
+
+    /// What the administrators decided, as it is in force now ([`settings::change`] changes it).
+    pub fn settings(&self) -> Arc<settings::Settings> {
+        Arc::clone(&self.settings.read().unwrap_or_else(|p| p.into_inner()))
+    }
+
+    /// The size of the file system the database is on; 0 when it cannot be measured.
+    fn disk_bytes(&self) -> u64 {
+        self.path
+            .parent()
+            .and_then(|dir| space::total_bytes(dir).ok())
+            .unwrap_or(0)
     }
 
     pub fn writer(&self) -> &Writer {
@@ -701,6 +715,10 @@ impl Store {
 
     pub fn changes(&self) -> &Changes {
         &self.writer.changes
+    }
+
+    pub fn touched(&self) -> &touched::Touched {
+        &self.writer.touched
     }
 
     pub fn read<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
@@ -792,6 +810,7 @@ impl Store {
     }
 }
 
+/// How long a checkpoint waits for readers. It holds the only writer meanwhile.
 pub const CHECKPOINT_BUDGET: Duration = Duration::from_millis(200);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

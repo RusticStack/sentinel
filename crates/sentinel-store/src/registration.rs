@@ -1220,6 +1220,16 @@ pub fn unbind_installation_trusted(
     installation: InstallationId,
     now: UnixMillis,
 ) -> Result<()> {
+    release_installation(tx, installation, None, now)?;
+    audit(tx, Event::InstallationUnbound, None, None, true, None)
+}
+
+pub(crate) fn release_installation(
+    tx: &Transaction<'_>,
+    installation: InstallationId,
+    actor: Option<UserId>,
+    now: UnixMillis,
+) -> Result<()> {
     let tenant: Option<[u8; 16]> = tx
         .prepare_cached("SELECT tenant_id FROM installations WHERE id = ?1")?
         .query_row([installation.as_bytes()], |r| r.get(0))
@@ -1227,12 +1237,12 @@ pub fn unbind_installation_trusted(
         .ok_or(Error::NotFound)?;
     let tenant = TenantId::from_bytes(tenant.ok_or(Error::NotFound)?)
         .map_err(|_| Error::Corrupt("tenant_id"))?;
+    crate::forge_repos::lose_where(tx, installation.as_bytes(), None, now)?;
     tx.execute(
-        "UPDATE installations SET tenant_id = NULL, bound_by = NULL, bound_ms = NULL WHERE id = ?1",
+        "UPDATE installations SET tenant_id = NULL, bound_by = NULL, bound_ms = NULL, follow = 0 WHERE id = ?1",
         [installation.as_bytes()],
     )?;
-    crate::github_members::installation_released(tx, tenant, None, now)?;
-    audit(tx, Event::InstallationUnbound, None, None, true, None)
+    crate::github_members::installation_released(tx, tenant, actor, now)
 }
 
 #[derive(Debug, PartialEq, Eq)]

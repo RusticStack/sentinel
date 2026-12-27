@@ -189,38 +189,12 @@ fn an_access_token_authenticates_through_the_live_authorization_layer() {
 }
 
 #[test]
-fn expiry_revocation_and_audience_are_predicates_of_validation() {
+fn expiry_and_revocation_are_predicates_of_validation() {
     let (_dir, store, i) = fixture();
     let minted = issue(&store, login_grant(i.dev, Scopes::RUNS_READ));
     assert!(authenticate(&store, &minted.access, at(oauth::ACCESS_LIFETIME_MS - 1)).is_ok());
     assert!(matches!(
         authenticate(&store, &minted.access, at(oauth::ACCESS_LIFETIME_MS)),
-        Err(Error::NotFound)
-    ));
-
-    let foreign = Secret::generate();
-    let digest = foreign.digest().0;
-    let (grant, dev) = (GrantId::new(), i.dev);
-    store
-        .writer()
-        .raw(move |c| {
-            c.execute_batch("PRAGMA ignore_check_constraints = ON")?;
-            c.execute(
-                "INSERT INTO oauth_grants(id, user_id, client_id, kind, scopes, audience,
-                    created_ms, expires_ms) VALUES (?1, ?2, 'sentinel-cli', 1, 1, 2, ?3, ?4)",
-                rusqlite::params![grant.as_bytes(), dev.as_bytes(), NOW.0, at(60_000).0],
-            )?;
-            c.execute(
-                "INSERT INTO oauth_access_tokens(token_digest, grant_id, generation, scopes,
-                    created_ms, expires_ms) VALUES (?1, ?2, 1, 1, ?3, ?4)",
-                rusqlite::params![digest, grant.as_bytes(), NOW.0, at(60_000).0],
-            )?;
-            c.execute_batch("PRAGMA ignore_check_constraints = OFF")?;
-            Ok(())
-        })
-        .unwrap();
-    assert!(matches!(
-        authenticate(&store, &foreign, at(1)),
         Err(Error::NotFound)
     ));
 
@@ -586,7 +560,7 @@ fn refresh_narrows_scopes_and_never_widens_them() {
     let who = authenticate(&store, &narrowed.access, at(1_001)).unwrap();
     assert_eq!(who.scopes, Scopes::RUNS_READ);
     assert_eq!(who.principal.permissions, P::READ);
-    for widening in [Scopes::CACHE_WRITE, Scopes::NONE, Scopes::ALL] {
+    for widening in [Scopes::ARTIFACTS_WRITE, Scopes::NONE, Scopes::ALL] {
         assert!(matches!(
             refresh(&store, &narrowed.refresh, Some(widening), at(2_000)),
             Err(RefreshError::InvalidScope)

@@ -1,3 +1,6 @@
+//! Output is redacted, then spooled, then sent, so a slow controller costs disk and not memory. The spool stays until the
+//! controller has confirmed the end of the log.
+
 use std::{
     path::Path,
     sync::{Arc, Condvar, Mutex},
@@ -18,7 +21,9 @@ use crate::{
     spool::{MAX_SPOOL_BYTES, Refused, Spool, SpoolSpace},
 };
 
+/// How long an ended attempt waits for its log to be delivered. One that would have passed then fails as `Publication`.
 pub const LOG_FLUSH_TIMEOUT: Duration = Duration::from_secs(60);
+/// Writes between two syncs, which is what a power cut can take. A crash of the process alone loses none.
 pub const SYNC_EVERY: u32 = 32;
 
 struct PipeState {
@@ -33,7 +38,6 @@ struct PipeState {
     ended: bool,
     end_sent: bool,
     end_acked: bool,
-    end_acked_protocol: bool,
     refused: bool,
     last_step: Option<u32>,
     cut: bool,
@@ -132,6 +136,8 @@ impl LogPipe {
         Ok(Self::with(attempt, spool, redactor, reporter, false))
     }
 
+    /// For a spool a previous process left. An end record in it is sent again as it is; without one the crash cut the
+    /// output short, and the end that is sent declares so.
     pub fn recover(
         space: &Arc<SpoolSpace>,
         attempt: AttemptId,
@@ -150,7 +156,6 @@ impl LogPipe {
         cut: bool,
     ) -> LogPipe {
         let sent = spool.acked();
-        let end_acked_protocol = reporter.as_ref().is_some_and(|r| r.protocol() >= 5);
         LogPipe {
             attempt,
             state: Mutex::new(PipeState {
@@ -164,7 +169,6 @@ impl LogPipe {
                 ended: false,
                 end_sent: false,
                 end_acked: false,
-                end_acked_protocol,
                 refused: false,
                 last_step: None,
                 cut,
@@ -228,6 +232,7 @@ impl LogPipe {
             }
         }
         let spool = st.spool.as_mut().expect("checked above");
+        // The last stored sequence, not the last one spent: no acknowledgement comes for a refused tail.
         if st.ended && !st.end_sent && spool.acked() >= spool.last_stored() {
             if !spool.ended() {
                 if std::mem::take(&mut st.cut) {
@@ -283,7 +288,6 @@ impl LogPipe {
 
     pub fn attached(&self, reporter: Reporter) {
         let mut st = self.lock();
-        st.end_acked_protocol = reporter.protocol() >= 5;
         st.route = Some(reporter.route());
         st.stuck = None;
         st.reporter = Some(reporter);
@@ -408,7 +412,7 @@ impl Output for LogPipe {
         }
         self.pump(&mut st);
         let deadline = Instant::now() + LOG_FLUSH_TIMEOUT;
-        while !(st.end_acked || (st.end_sent && !st.end_acked_protocol)) && !st.refused {
+        while !st.end_acked && !st.refused {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 break;
@@ -420,7 +424,7 @@ impl Output for LogPipe {
                 .0;
             self.pump(&mut st);
         }
-        if (st.end_acked || (st.end_sent && !st.end_acked_protocol))
+        if st.end_acked
             && let Some(spool) = st.spool.take()
         {
             let _ = spool.remove();

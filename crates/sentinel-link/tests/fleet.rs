@@ -17,7 +17,7 @@ use sentinel_core::{
 };
 use sentinel_link::{
     Error,
-    controller::{Controller, OrderFactor, PlacementOrder, RECONCILE_INTERVAL},
+    controller::{Controller, OrderFactor, RECONCILE_INTERVAL},
     identity::Identity,
     session::{self, Capacity, Executor, Offer},
     tls, worker,
@@ -28,6 +28,7 @@ use sentinel_store::{
     Durability, Store,
     auth::{self, Authority, NamespaceKind, provisioning},
     dispatch, runs,
+    settings::{self, PlacementOrder},
     tenancy::{self, PoolKind},
     workers,
 };
@@ -126,8 +127,8 @@ fn profile(host: u8, disk_bytes: u64) -> Profile {
 fn hello() -> Hello {
     Hello {
         protocol_min: ProtocolVersion(1),
-        protocol_max: ProtocolVersion(7),
-        capabilities: Capabilities::REQUIRED,
+        protocol_max: sentinel_protocol::negotiate::SUPPORTED_MAX,
+        capabilities: Capabilities::REQUIRED.union(Capabilities::OS_LINUX),
         arch: Arch::X86_64,
         software: "fleet".into(),
     }
@@ -217,6 +218,16 @@ fn deployment() -> Deployment {
 }
 
 impl Deployment {
+    fn place_by(&self, order: PlacementOrder) {
+        settings::change(
+            &self.store,
+            sentinel_store::registration::Authority::HostLocal,
+            serde_json::json!({ "placement_order": order.as_str() }),
+            UnixMillis::now(),
+        )
+        .unwrap();
+    }
+
     fn controller(&self) -> &Controller {
         self.controller.as_ref().unwrap()
     }
@@ -404,6 +415,8 @@ struct Recorder {
     stopped: Mutex<Vec<AttemptId>>,
     renewed: AtomicI64,
     reporter: Mutex<Option<session::Reporter>>,
+    /// Run once, just before the next heartbeat leaves.
+    before_beat: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl Recorder {
@@ -414,6 +427,7 @@ impl Recorder {
             stopped: Mutex::new(Vec::new()),
             renewed: AtomicI64::new(0),
             reporter: Mutex::new(None),
+            before_beat: Mutex::new(None),
         })
     }
 
@@ -438,6 +452,9 @@ impl Executor for Recorder {
     }
     fn cancel(&self, _: AttemptId) {}
     fn held(&self) -> Vec<AttemptId> {
+        if let Some(run) = self.before_beat.lock().unwrap().take() {
+            run();
+        }
         self.held.lock().unwrap().clone()
     }
     fn renewed(&self, until: UnixMillis) {
@@ -1038,6 +1055,36 @@ fn revoking_a_connected_worker_ends_its_session_and_fences_its_work() {
     );
 }
 
+/// The first heartbeat of a session renews its leases, which a revoked worker is refused. It ends the session before
+/// the dispatcher looks, and the session counts as revoked all the same.
+#[test]
+fn a_revocation_the_heartbeat_meets_first_is_counted() {
+    let d = deployment();
+    let (id, recorder) = (WorkerId::new(), Recorder::new());
+    let store = Arc::clone(&d.store);
+    *recorder.before_beat.lock().unwrap() = Some(Box::new(move || {
+        store
+            .writer()
+            .write(move |tx| workers::revoke(tx, Authority::HostLocal, id, UnixMillis::now()))
+            .unwrap();
+    }));
+    let process = WorkerProcess::start(
+        &d,
+        Identity::generate("beaten").unwrap(),
+        id,
+        d.enrollment(),
+        STANDARD,
+        profile(71, 128 << 30),
+        recorder,
+    );
+    let stats = d.controller().stats();
+    eventually("the redial refused as revoked", || {
+        stats.revoked_refused.load(Ordering::SeqCst) == 1
+    });
+    assert_eq!(stats.revoked_sessions.load(Ordering::SeqCst), 1);
+    let _ = process.stop();
+}
+
 fn noise_of(n: usize) -> String {
     let mut yaml = String::from("schema: 1\non: [push]\njobs:\n");
     for i in 0..n {
@@ -1220,7 +1267,7 @@ fn finish(mut d: Deployment, processes: Vec<WorkerProcess>) {
 
 /// A session takes part in placement only once it has stated its profile: the machine it shares with
 /// sibling identities, the load it measured and the cache it holds all arrive with that message. A
-/// reconnect keeps the disk its last session stated (only a hello below protocol 7 clears it), so hard
+/// reconnect keeps the disk its last session stated, so hard
 /// admission on its own would let placement put work on a peer whose machine it has not learned yet.
 #[test]
 fn a_session_is_ranked_only_once_it_has_stated_its_profile() {
@@ -1555,7 +1602,7 @@ fn priority_orders_free_workers_ahead_of_speed_only_when_the_policy_is_on() {
         (PlacementOrder::Priority, true),
     ] {
         let d = deployment();
-        d.controller().set_placement_order(order);
+        d.place_by(order);
         // Host 100 is idle and neutral; host 101 is saturated by work we did not place and has priority 20.
         let (ids, recorders, processes) = start_members(
             &d,
@@ -1624,7 +1671,7 @@ fn priority_orders_free_workers_ahead_of_speed_only_when_the_policy_is_on() {
 #[test]
 fn priority_cannot_bypass_ownership_capabilities_or_capacity() {
     let d = deployment();
-    d.controller().set_placement_order(PlacementOrder::Priority);
+    d.place_by(PlacementOrder::Priority);
 
     // A private pool only tenant A may use.
     let private = PoolId::new();
@@ -1768,7 +1815,7 @@ const LINUX_CONTAINER: Capabilities =
 #[test]
 fn priority_cannot_lend_a_host_the_kvm_architecture_or_os_it_lacks() {
     let d = deployment();
-    d.controller().set_placement_order(PlacementOrder::Priority);
+    d.place_by(PlacementOrder::Priority);
     let kvm = LINUX_CONTAINER
         .union(Capabilities::ISOLATION_MICROVM)
         .union(Capabilities::KVM);
@@ -1868,7 +1915,7 @@ fn the_default_picks_the_fastest_eligible_host_and_priority_never_widens_the_set
         (PlacementOrder::Priority, vec![0, 0, 1]),
     ] {
         let d = deployment();
-        d.controller().set_placement_order(order);
+        d.place_by(order);
         let (ids, recorders, processes) = start_hosts(
             &d,
             vec![

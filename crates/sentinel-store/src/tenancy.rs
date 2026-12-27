@@ -19,6 +19,8 @@ pub fn epoch(conn: &Connection, tenant: TenantId) -> Result<i64> {
         .ok_or(Error::NotFound)
 }
 
+/// Belongs in every transaction that changes who may act in the tenant: a stream authorizes once and looks again only
+/// when this number moves.
 pub(crate) fn bump_epoch(tx: &Transaction<'_>, tenant: TenantId) -> Result<()> {
     let changed = tx.execute(
         "UPDATE tenants SET authz_epoch = authz_epoch + 1 WHERE id = ?1",
@@ -96,6 +98,7 @@ pub fn suspend(
             )?;
             done.jobs_canceled += 1;
         } else {
+            // A worker holds it: only that worker's report may end it.
             done.jobs_cancel_requested += 1;
         }
     }
@@ -277,7 +280,7 @@ pub fn require_pool_access(conn: &Connection, tenant: TenantId, pool: PoolId) ->
             "SELECT EXISTS(
                 SELECT 1 FROM pools p JOIN tenants t ON t.id = ?2
                 LEFT JOIN pool_grants g ON g.pool_id = p.id AND g.tenant_id = t.id
-                WHERE p.id = ?1 AND p.active = 1 AND t.active = 1
+                WHERE p.id = ?1 AND t.active = 1
                 AND (p.owner_tenant_id = t.id OR g.tenant_id IS NOT NULL))",
         )?
         .query_row(params![pool.as_bytes(), tenant.as_bytes()], |r| r.get(0))?;
@@ -293,7 +296,6 @@ pub struct PoolRecord {
     pub id: PoolId,
     pub name: String,
     pub kind: PoolKind,
-    pub active: bool,
 }
 
 pub fn pools_for_tenant(
@@ -306,7 +308,7 @@ pub fn pools_for_tenant(
         crate::auth::get_namespace_by_id(conn, principal, tenant).map_err(|_| Error::NotFound)?;
     }
     let mut stmt = conn.prepare_cached(
-        "SELECT p.id, p.name, p.kind, p.owner_tenant_id, p.active FROM pools p
+        "SELECT p.id, p.name, p.kind, p.owner_tenant_id FROM pools p
          LEFT JOIN pool_grants g ON g.pool_id = p.id AND g.tenant_id = ?1
          WHERE p.owner_tenant_id = ?1 OR g.tenant_id IS NOT NULL
          ORDER BY p.name",
@@ -317,7 +319,6 @@ pub fn pools_for_tenant(
             r.get::<_, String>(1)?,
             r.get::<_, i64>(2)?,
             r.get::<_, Option<[u8; 16]>>(3)?,
-            r.get::<_, bool>(4)?,
         ))
     })?;
     rows.map(|row| {
@@ -332,7 +333,6 @@ pub fn pools_for_tenant(
                 (1, None) => PoolKind::Shared,
                 _ => return Err(Error::Corrupt("pools.kind")),
             },
-            active: row.4,
         })
     })
     .collect()

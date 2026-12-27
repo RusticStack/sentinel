@@ -4,7 +4,7 @@ use sentinel_core::{
 };
 use sentinel_pipeline::{
     expr::{Context, DependencySummary, HashFilesError, Lookup, Phase, Value},
-    run::{RunSpec, SPEC_FORMAT, SPEC_FORMAT_READ_MIN},
+    run::RunSpec,
 };
 
 use crate::{
@@ -32,23 +32,14 @@ pub fn create_run(
             .execute(params![run.as_bytes(), name])?;
     }
     let bytes = spec.encode().map_err(Error::Spec)?;
-    tx.prepare_cached(
-        "INSERT INTO run_specs(run_id, tenant_id, digest, format, spec)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-    )?
-    .execute(params![
-        run.as_bytes(),
-        tenant.as_bytes(),
-        spec.pipeline.digest.to_le_bytes(),
-        i64::from(spec.format()),
-        bytes
-    ])?;
+    tx.prepare_cached("INSERT INTO run_specs(run_id, tenant_id, spec) VALUES (?1, ?2, ?3)")?
+        .execute(params![run.as_bytes(), tenant.as_bytes(), bytes])?;
     let mut ids = Vec::with_capacity(spec.pipeline.jobs.len());
     let group = create_group(tx, tenant, repo, run, spec)?;
     let mut mark_index = tx.prepare_cached(
         "UPDATE jobs SET spec_index = ?1, cpu_millis = ?3, memory_bytes = ?4, timeout_ms = ?5,
                 disk_bytes = ?6, arch = ?7, labels = ?8, concurrency_group = ?9,
-                requires_secret_delivery = ?10, runtime = ?11, locks = ?12
+                runtime = ?10, locks = ?11
          WHERE id = ?2",
     )?;
     let mut insert_lock = tx.prepare_cached(
@@ -79,7 +70,6 @@ pub fn create_run(
             job_arch(job.spec.runs_on.arch),
             dispatch::encode_labels(&job.spec.runs_on.labels)?,
             group,
-            job.spec.requires_secret_delivery(),
             dispatch::job_runtime(&job.spec.runs_on),
             job.spec.locks.len() as i64,
         ])?;
@@ -95,8 +85,9 @@ pub fn create_run(
                     .saturating_mul(1000),
             ])?;
         }
-        if let Ok(image) = sentinel_pipeline::run::ImageRef::parse(&job.spec.image) {
-            let name = dispatch::prefetch_name(&image.name).then_some(image.name.as_str());
+        if let Some(image) = spec.images.get(index) {
+            let name = image.repository();
+            let name = dispatch::prefetch_name(&name).then_some(name);
             if image.digest.is_some() || name.is_some() {
                 tx.prepare_cached(
                     "UPDATE jobs SET image_digest = COALESCE(?1, image_digest), image_name = ?2
@@ -126,6 +117,7 @@ pub fn create_run(
     Ok(ids)
 }
 
+/// Spelled as `workers.arch` is, because placement compares the two as text.
 fn job_arch(arch: Option<sentinel_pipeline::schema::Arch>) -> Option<&'static str> {
     match arch {
         Some(sentinel_pipeline::schema::Arch::Amd64) => Some("x86_64"),
@@ -219,6 +211,7 @@ fn render_group(
         event,
         inputs: &spec.inputs,
     };
+    // A template that does not evaluate leaves the run without a group: it neither waits for a run nor supersedes one.
     let Ok(rendered) = concurrency.group.render(&context, MAX_GROUP_BYTES) else {
         return Ok(None);
     };
@@ -237,6 +230,8 @@ fn render_group(
     })
 }
 
+/// A run created before its event is recorded has no `event.*` to render a group from. The group stays unset rather than
+/// guessed until [`apply_concurrency`].
 fn create_group(
     conn: &Connection,
     tenant: TenantId,
@@ -287,19 +282,16 @@ pub fn apply_concurrency(
     Ok(())
 }
 
-/// The unfinished older runs of one concurrency group. A job that has not ended is either waiting or held by a live attempt,
-/// and both have an index of live rows only, so the cost follows the work in flight and never the repository's history.
-/// `INDEXED BY` keeps the planner off `jobs_conc`, which lists every run the group ever had.
-const SUPERSEDED_SQL: &str = "SELECT r.id FROM (
-         SELECT j.run_id FROM jobs j INDEXED BY jobs_waiting
-          WHERE j.tenant_id = ?1 AND j.state_code IN (0, 1) AND j.repo_id = ?2
-            AND j.concurrency_group = ?4
-         UNION
-         SELECT j.run_id FROM attempts a JOIN jobs j ON j.id = a.job_id
-          WHERE a.tenant_id = ?1 AND a.repo_id = ?2 AND a.released_ms IS NULL
-            AND j.concurrency_group = ?4 AND j.state_code < ?5
-     ) live JOIN runs r ON r.id = live.run_id
-     WHERE r.id <> ?3 AND r.created_ms <= (SELECT created_ms FROM runs WHERE id = ?3)";
+/// The unfinished older runs of one concurrency group. The index holds live jobs only, so the cost follows the work in
+/// flight and never the repository's history.
+const SUPERSEDED_SQL: &str =
+    "SELECT DISTINCT r.id FROM jobs j INDEXED BY jobs_live_group JOIN runs r ON r.id = j.run_id
+     WHERE j.tenant_id = ?1 AND j.repo_id = ?2 AND j.concurrency_group = ?4 AND j.state_code < 16
+       AND r.id <> ?3 AND r.created_ms <= (SELECT created_ms FROM runs WHERE id = ?3)";
+const _: () = assert!(
+    TERMINAL_BASE == 16,
+    "SUPERSEDED_SQL hardcodes the first terminal state, as the index it reads does"
+);
 
 // `<=`, not `<`: runs created in the same millisecond must still supersede one another.
 fn supersede(
@@ -313,13 +305,7 @@ fn supersede(
     let live: Vec<[u8; 16]> = tx
         .prepare_cached(SUPERSEDED_SQL)?
         .query_map(
-            params![
-                tenant.as_bytes(),
-                repo.as_bytes(),
-                run.as_bytes(),
-                group,
-                TERMINAL_BASE
-            ],
+            params![tenant.as_bytes(), repo.as_bytes(), run.as_bytes(), group],
             |r| r.get::<_, [u8; 16]>(0),
         )?
         .collect::<std::result::Result<_, _>>()?;
@@ -375,12 +361,11 @@ pub fn resolve_image(
     Ok(())
 }
 
+/// Each job's digest and platform, in job order. A tag has to be resolved into `RunSpec::images` before.
 pub fn pinned_images(spec: &RunSpec) -> Result<Vec<(String, String)>> {
     let mut out = Vec::with_capacity(spec.pipeline.jobs.len());
-    for job in &spec.pipeline.jobs {
-        let image = sentinel_pipeline::ImageRef::parse(&job.spec.image)
-            .map_err(|_| Error::InvalidInput("image reference"))?;
-        let digest = image.digest.ok_or(Error::Unresolved)?;
+    for (job, image) in spec.pipeline.jobs.iter().zip(&spec.images) {
+        let digest = image.digest.clone().ok_or(Error::Unresolved)?;
         let platform = match job.spec.runs_on.arch {
             Some(sentinel_pipeline::schema::Arch::Arm64) => "linux/arm64".to_owned(),
             _ => "linux/amd64".to_owned(),
@@ -406,18 +391,50 @@ pub fn resolved_image(conn: &Connection, tenant: TenantId, job: JobId) -> Result
     }
 }
 
+/// What a job's image name meant when its run was created.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JobImage {
+    pub job: String,
+    /// As the pipeline names it.
+    pub image: String,
+    pub digest: Option<String>,
+    pub platform: Option<String>,
+}
+
+pub fn images(conn: &Connection, tenant: TenantId, run: RunId) -> Result<Vec<JobImage>> {
+    let spec = get_run_spec(conn, tenant, run)?;
+    let mut stmt = conn.prepare_cached(
+        "SELECT name, spec_index, image_digest, image_platform FROM jobs
+         WHERE run_id = ?1 AND tenant_id = ?2 ORDER BY spec_index",
+    )?;
+    let mut rows = stmt.query(params![run.as_bytes(), tenant.as_bytes()])?;
+    let mut images = Vec::with_capacity(spec.pipeline.jobs.len());
+    while let Some(row) = rows.next()? {
+        let index = usize::try_from(row.get::<_, i64>(1)?).unwrap_or(usize::MAX);
+        let job = spec
+            .pipeline
+            .jobs
+            .get(index)
+            .ok_or(Error::Corrupt("job spec index"))?;
+        images.push(JobImage {
+            job: row.get(0)?,
+            image: job.spec.image.clone(),
+            digest: row.get(2)?,
+            platform: row.get(3)?,
+        });
+    }
+    Ok(images)
+}
+
 pub fn get_run_spec(conn: &Connection, tenant: TenantId, run: RunId) -> Result<RunSpec> {
-    let (format, bytes): (i64, Vec<u8>) = conn
+    let bytes: Vec<u8> = conn
         .query_row(
-            "SELECT format, spec FROM run_specs WHERE run_id = ?1 AND tenant_id = ?2",
+            "SELECT spec FROM run_specs WHERE run_id = ?1 AND tenant_id = ?2",
             params![run.as_bytes(), tenant.as_bytes()],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| r.get(0),
         )
         .optional()?
         .ok_or(Error::NotFound)?;
-    if !(SPEC_FORMAT_READ_MIN as i64..=SPEC_FORMAT as i64).contains(&format) {
-        return Err(Error::Corrupt("run_specs.format"));
-    }
     RunSpec::decode(&bytes).map_err(|_| Error::Corrupt("run_specs.spec"))
 }
 
@@ -668,10 +685,11 @@ mod tests {
             .unwrap()
             .map(|r| r.unwrap())
             .collect();
-        for index in ["jobs_waiting", "attempts_held_by_repo"] {
-            assert!(plan.iter().any(|p| p.contains(index)), "{plan:?}");
-        }
-        for history in ["runs_by_repo", "jobs_conc", "SCAN r", "SCAN j", "SCAN a"] {
+        assert!(
+            plan.iter().any(|p| p.contains("jobs_live_group")),
+            "{plan:?}"
+        );
+        for history in ["runs_by_repo", "SCAN r", "SCAN j"] {
             assert!(plan.iter().all(|p| !p.contains(history)), "{plan:?}");
         }
     }

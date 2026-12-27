@@ -83,9 +83,7 @@ impl SessionHandler for Counting {
         _summary: Option<Vec<u8>>,
     ) {
     }
-    fn spec(&self, _worker: WorkerId, _attempt: AttemptId) -> Option<(JobContext, Vec<u8>)> {
-        None
-    }
+    fn spec_requested(&self, _: WorkerId, _: AttemptId, _: sentinel_link::session::Sender) {}
     fn log(&self, _worker: WorkerId, _attempt: AttemptId, frame: Frame) -> LogVerdict {
         self.logs.fetch_add(1, Ordering::AcqRel);
         LogVerdict::Acked(frame.seq)
@@ -133,7 +131,7 @@ fn hello() -> Hello {
     Hello {
         protocol_min: ProtocolVersion(1),
         protocol_max: sentinel_protocol::negotiate::SUPPORTED_MAX,
-        capabilities: Capabilities::REQUIRED,
+        capabilities: Capabilities::REQUIRED.union(Capabilities::OS_LINUX),
         arch: Arch::X86_64,
         software: "sentinel-link-test".into(),
     }
@@ -194,11 +192,7 @@ fn stalled_bulk_never_holds_up_the_control_beat() {
             while !drain.load(Ordering::Acquire) {
                 thread::sleep(Duration::from_millis(20));
             }
-            let _ = bulk.serve(
-                &*handler,
-                sentinel_protocol::negotiate::SUPPORTED_MAX.0,
-                &|| !serving.is_finished(),
-            );
+            let _ = bulk.serve(&*handler, &|| !serving.is_finished());
             let _ = serving.join();
         })
     };
@@ -220,11 +214,7 @@ fn stalled_bulk_never_holds_up_the_control_beat() {
         sentinel_protocol::negotiate::SUPPORTED_MAX
     );
     link.send_profile(&Profile::default()).unwrap();
-    let bulk = link
-        .bulk_dialer()
-        .expect("protocol 7 has a bulk dialer")
-        .open()
-        .unwrap();
+    let bulk = link.bulk_dialer().open().unwrap();
     let bulk_closer = bulk.sender();
     let bulk_reader = {
         let executor = Arc::clone(&executor);

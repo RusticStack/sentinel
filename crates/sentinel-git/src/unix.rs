@@ -188,6 +188,8 @@ pub struct FetchedFile {
     pub bytes: Vec<u8>,
 }
 
+/// Names no directory, so a `.gitconfig` a repository commits cannot configure a later Git command. Git before 2.32
+/// ignores `GIT_CONFIG_GLOBAL` and is covered by this alone.
 const NO_HOME: &str = "/nonexistent-sentinel-git-home";
 
 pub(crate) fn git(dir: &Path) -> Command {
@@ -243,6 +245,8 @@ fn drain(mut stream: impl Read + Send + 'static, capture: Capture) -> thread::Jo
     })
 }
 
+/// The signal follows the thread that spawns the helper, not the process: the thread that spawns it has to wait for it.
+/// It reaches the helper itself and not what the helper starts.
 pub fn die_with_parent(command: &mut Command) {
     #[cfg(target_os = "linux")]
     {
@@ -694,6 +698,8 @@ pub fn checkout_authorized_at(
     checkout_inner(workspace, source, None, Some(access), depth, timeout)
 }
 
+/// Fetches the pinned commit by its id and compares `HEAD` with it afterwards. The ref name is provenance and never
+/// decides what is checked out.
 fn checkout_inner(
     workspace: &Path,
     source: &PinnedSource,
@@ -840,6 +846,82 @@ pub fn file_at(
     drop(private);
     let bytes = read_path(work, &commit, path, max_bytes, deadline, &secrets)?;
     Ok(FetchedFile { commit, bytes })
+}
+
+/// The remote's default branch now. `None` for a repository without a commit.
+pub fn overview(
+    work: &Path,
+    remote: &str,
+    access: Option<&Access>,
+    path: &str,
+    max_bytes: usize,
+    timeout: Duration,
+) -> Result<Option<crate::Overview>> {
+    let deadline = Instant::now() + timeout;
+    if remote.starts_with('-') {
+        return Err(Error::Preparation("repository looks like an option".into()));
+    }
+    if let Some(access) = access
+        && (!access.validate(UnixMillis::now().0) || access.binding.remote != remote)
+    {
+        return Err(Error::Preparation("source access refused".into()));
+    }
+    let private = access.map(|a| Private::install(work, a)).transpose()?;
+    let secrets = private.as_ref().map(|p| p.secrets()).unwrap_or_default();
+    let mut ask = git(work);
+    transport(&mut ask, private.as_ref());
+    ask.args(["ls-remote", "--symref", "--", remote, "HEAD"]);
+    let output = run_capped(ask, deadline, "git ls-remote", Some(64 * 1024))?;
+    drop(private);
+    if !output.success() {
+        return Err(remote_failure(&output, "git ls-remote", &secrets));
+    }
+    let Some((branch, tip)) = parse_head(&String::from_utf8_lossy(&output.stdout)) else {
+        return Ok(None);
+    };
+    let left = deadline.saturating_duration_since(Instant::now());
+    let (commit, file) = match file_at(work, remote, access, &tip, path, max_bytes, left) {
+        Ok(found) => (found.commit, Some(found.bytes)),
+        Err(Error::Missing) => (tip, None),
+        Err(error) => return Err(error),
+    };
+    let mut list = git(work);
+    list.env("GIT_NO_LAZY_FETCH", "1");
+    list.args(["ls-tree", "-z", "--name-only", &commit]);
+    let listed = run_capped(list, deadline, "git ls-tree", Some(MAX_ROOT_BYTES))?;
+    let root = listed
+        .stdout
+        .split(|&b| b == 0)
+        .filter_map(|name| std::str::from_utf8(name).ok())
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned)
+        .collect();
+    Ok(Some(crate::Overview {
+        branch,
+        commit,
+        file,
+        root,
+    }))
+}
+
+/// The names of a root directory; one with more than this is no source tree.
+const MAX_ROOT_BYTES: usize = 1 << 20;
+
+/// What `ls-remote --symref HEAD` prints: `ref: refs/heads/main TAB HEAD` and `<oid> TAB HEAD`. The first line is missing
+/// when HEAD names no branch.
+fn parse_head(text: &str) -> Option<(Option<String>, String)> {
+    let mut branch = None;
+    for line in text.lines() {
+        let Some((value, "HEAD")) = line.split_once('\t') else {
+            continue;
+        };
+        if let Some(name) = value.strip_prefix("ref: refs/heads/") {
+            branch = Some(name.to_owned());
+        } else if valid_sha(value) {
+            return Some((branch, value.to_owned()));
+        }
+    }
+    None
 }
 
 const PARTIAL_REMOTE: &str = "origin";

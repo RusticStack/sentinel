@@ -68,16 +68,18 @@ test("a sign-out that failed does not look like one that worked", async ({ page,
 
 test("a sign-in in another tab does not break the changes of this one", async ({ page, fake }) => {
   await page.goto(`/runs/${LIVE}`);
-  const cancel = async (name: string) => {
-    await page.getByRole("button", { name }).click();
-    await page.getByRole("dialog").getByRole("button", { name: "Cancel job" }).click();
+  const cancel = async (opener: string, action: string) => {
+    await expect(async () => {
+      await page.getByRole("button", { name: opener }).click({ timeout: 500 });
+      await expect(page.getByRole("dialog")).toBeVisible({ timeout: 500 });
+    }).toPass();
+    await page.getByRole("dialog").getByRole("button", { name: action }).click();
     await expect(page.getByRole("dialog")).toBeHidden();
   };
-  await expect(page.getByRole("heading", { name: "Caches" })).toBeVisible();
-  await cancel("Cancel test");
+  await cancel("Cancel test", "Cancel job");
   await fake("session", { csrf: "another-secret" });
-  await cancel("Cancel build");
-  await expect(page.getByRole("button", { name: "Cancel build" })).toBeDisabled();
+  await cancel("Cancel run", "Cancel run");
+  await expect(page.getByRole("button", { name: "Canceling…" })).toBeDisabled();
 });
 
 test("the theme is chosen once and is there from the first byte", async ({ page }) => {

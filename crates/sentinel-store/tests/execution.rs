@@ -81,10 +81,10 @@ fn fixture() -> Fixture {
     }
 }
 
-fn negotiated(protocol: u16) -> Negotiated {
+fn negotiated(capabilities: Capabilities) -> Negotiated {
     Negotiated {
-        protocol: ProtocolVersion(protocol),
-        capabilities: Capabilities::REQUIRED,
+        protocol: ProtocolVersion(1),
+        capabilities,
         arch: Arch::X86_64,
     }
 }
@@ -104,7 +104,7 @@ fn worker(f: &Fixture) -> WorkerId {
                     worker: id,
                     fingerprint: fp,
                     name: "w",
-                    negotiated: negotiated(6),
+                    negotiated: negotiated(Capabilities::REQUIRED.union(Capabilities::OS_LINUX)),
                 },
                 NOW,
             )?;
@@ -114,7 +114,7 @@ fn worker(f: &Fixture) -> WorkerId {
                 Capacity {
                     cpu_millis: 8_000,
                     memory_bytes: 16 << 30,
-                    disk_bytes: 0,
+                    disk_bytes: 64 << 30,
                 },
             )
         })
@@ -430,8 +430,6 @@ fn a_canceled_report_without_a_request_is_not_recorded_as_a_cancel() {
     assert_eq!(row.failure_class, Some(FailureClass::Runtime));
 }
 
-// A profile-protocol worker reporting zero disk offers none; a worker too old to report disk is admitted on CPU and memory alone.
-// A rollback below the profile protocol forgets the disk figure it can no longer refresh.
 // A ready row this store could not have written must not hold the queue behind it: placement passes it
 // over, counts and names it, and the next worker still gets work.
 #[test]
@@ -480,14 +478,24 @@ fn a_damaged_ready_row_is_passed_over_and_the_jobs_behind_it_are_placed() {
 }
 
 #[test]
-fn zero_disk_from_a_profile_worker_is_none_not_unlimited() {
+fn a_worker_with_no_disk_is_offered_nothing() {
     let f = fixture();
     let w = worker(&f);
     run(&f, CHAIN);
     let pool = f.pool;
     f.store
         .writer()
-        .write(move |tx| workers::renegotiate(tx, w, negotiated(7)))
+        .write(move |tx| {
+            dispatch::report_capacity(
+                tx,
+                w,
+                Capacity {
+                    cpu_millis: 8_000,
+                    memory_bytes: 16 << 30,
+                    disk_bytes: 0,
+                },
+            )
+        })
         .unwrap();
     let offered = f
         .store
@@ -510,18 +518,6 @@ fn zero_disk_from_a_profile_worker_is_none_not_unlimited() {
         })
         .unwrap();
     place(&f, w, at(2_200));
-    f.store
-        .writer()
-        .write(move |tx| workers::renegotiate(tx, w, negotiated(6)))
-        .unwrap();
-    let free = f
-        .store
-        .read(move |c| dispatch::free_capacity(c, w))
-        .unwrap();
-    assert_eq!(
-        free.disk_bytes, 0,
-        "a figure that can no longer be refreshed is dropped"
-    );
 }
 
 #[test]
@@ -633,46 +629,32 @@ fn a_duplicate_report_is_refused_and_leaves_the_job_where_it_was() {
 }
 
 #[test]
-fn renegotiation_records_upgrades_and_rollbacks_but_not_a_new_architecture() {
+fn renegotiation_records_what_the_worker_states_now_but_not_a_new_architecture() {
     let f = fixture();
     let w = worker(&f);
-    let read = |f: &Fixture| -> (i64, Vec<u8>) {
+    let more = Capabilities::REQUIRED
+        .union(Capabilities::OS_LINUX)
+        .union(Capabilities::KVM);
+    for stated in [more, Capabilities::REQUIRED.union(Capabilities::OS_LINUX)] {
         f.store
+            .writer()
+            .write(move |tx| workers::renegotiate(tx, w, negotiated(stated)))
+            .unwrap();
+        let stored: i64 = f
+            .store
             .read(move |c| {
                 Ok(c.query_row(
-                    "SELECT protocol, labels FROM workers WHERE id = ?1",
+                    "SELECT capabilities FROM workers WHERE id = ?1",
                     [w.as_bytes()],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
+                    |r| r.get(0),
                 )?)
             })
-            .unwrap()
-    };
-    f.store
-        .writer()
-        .write(move |tx| {
-            workers::renegotiate(tx, w, negotiated(7))?;
-            dispatch::report_profile(
-                tx,
-                w,
-                &dispatch::ReportedProfile {
-                    labels: &["gpu".to_owned()],
-                    host_id: None,
-                    avail_images: &[],
-                    cache_bytes: None,
-                    load_ns: None,
-                },
-            )
-        })
-        .unwrap();
-    assert_eq!(read(&f), (7, b"gpu".to_vec()));
-    f.store
-        .writer()
-        .write(move |tx| workers::renegotiate(tx, w, negotiated(6)))
-        .unwrap();
-    assert_eq!(read(&f), (6, Vec::new()));
+            .unwrap();
+        assert_eq!(stored as u64, stated.0);
+    }
     let arm = Negotiated {
         arch: Arch::Aarch64,
-        ..negotiated(7)
+        ..negotiated(more)
     };
     assert!(matches!(
         f.store
@@ -681,9 +663,11 @@ fn renegotiation_records_upgrades_and_rollbacks_but_not_a_new_architecture() {
         Err(Error::Conflict)
     ));
     assert!(matches!(
-        f.store
-            .writer()
-            .write(move |tx| workers::renegotiate(tx, WorkerId::new(), negotiated(7))),
+        f.store.writer().write(move |tx| workers::renegotiate(
+            tx,
+            WorkerId::new(),
+            negotiated(more)
+        )),
         Err(Error::NotFound)
     ));
 }
@@ -702,7 +686,7 @@ fn a_refused_enrollment_is_audited() {
                     worker: WorkerId::new(),
                     fingerprint: Secret::generate().digest(),
                     name: "w",
-                    negotiated: negotiated(6),
+                    negotiated: negotiated(Capabilities::REQUIRED.union(Capabilities::OS_LINUX)),
                 },
                 NOW,
                 workers::UNATTRIBUTED,

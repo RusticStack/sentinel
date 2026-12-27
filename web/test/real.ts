@@ -3,11 +3,10 @@
  * `crates/sentinel-api/tests/web_browser.rs` with the fixture's ids. It checks two things: that every response the
  * interface reads has the shape `src/api/types.ts` says, and that the main pages work on them.
  */
-import { spawnSync } from "node:child_process";
 import { createHmac } from "node:crypto";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
-import path from "node:path";
+import { readFile } from "node:fs/promises";
 import { chromium, expect } from "@playwright/test";
+import { type Answer, events, json, judge } from "./contract.ts";
 
 interface Config {
   origin: string;
@@ -23,7 +22,6 @@ interface Config {
 
 const config: Config = JSON.parse(await readFile(process.argv[2]!, "utf8"));
 const { origin, run } = config;
-const web = path.join(import.meta.dirname, "..");
 
 /** The type of each stream event's data. */
 const EVENTS: Record<string, string> = { status: "StatusEvent", run: "RunEvent", finished: "RunEvent", frames: "FramesEvent", complete: "CompleteEvent" };
@@ -122,7 +120,7 @@ try {
       ["/history?repo=acme/app", "Job durations"],
       ["/history/flaky?repo=acme/app", "Flaky tests"],
       ["/history/search?repo=acme/app&q=line", "Log search"],
-      ...["members", "invitations", "repositories", "repositories/app", "secrets", "secrets?repo=app", "service-accounts", "storage", "runner", "sync", "activity"].map((section) => [`/organizations/acme/${section}`, "acme"]),
+      ...["members", "invitations", "repositories", "repositories/app", "secrets", "secrets?repo=app", "service-accounts", "storage", "runner", "activity"].map((section) => [`/organizations/acme/${section}`, "acme"]),
       ...["", "/applications", "/registration", "/pools", "/storage", "/audit"].map((section) => [`/platform${section}`, "Platform"]),
     ] as [string, string][]) {
       await page.goto(address);
@@ -153,8 +151,8 @@ try {
     await expect(page.getByText("Waiting for you to run the command")).toBeVisible();
     await judge([
       ["administration", "IssuedEnrollment", issued],
-      ["administration", "EnrollmentDetail", await json(`/api/v1/admin/worker-enrollments/${issued.id}`)],
-      ["administration", "Enrollments", await json("/api/v1/admin/worker-enrollments")],
+      ["administration", "EnrollmentDetail", await json(context, `/api/v1/admin/worker-enrollments/${issued.id}`)],
+      ["administration", "Enrollments", await json(context, "/api/v1/admin/worker-enrollments")],
     ]);
     await page.getByRole("button", { name: /^Withdraw/ }).click();
     await expect(page.getByText("The command was withdrawn. No machine was added.")).toBeVisible();
@@ -205,8 +203,7 @@ try {
     await section.getByRole("button", { name: "Turn it on" }).click();
     const codes = page.getByRole("dialog", { name: "Save your recovery codes" });
     const recovery = (await codes.getByRole("listitem").first().textContent())!;
-    await codes.getByLabel("I have saved them").check();
-    await codes.getByRole("button", { name: "Done" }).click();
+    await codes.getByRole("button", { name: "I have stored them" }).click();
     await expect(section.getByText("10 recovery codes left.")).toBeVisible();
 
     // A session that has just begun has proved nothing beyond the password.
@@ -221,8 +218,7 @@ try {
     await page.getByRole("button", { name: "Confirm", exact: true }).click();
     const fresh = page.getByRole("dialog", { name: "Your new recovery codes" });
     await expect(fresh.getByRole("listitem")).toHaveCount(10);
-    await fresh.getByLabel("I have saved them").check();
-    await fresh.getByRole("button", { name: "Done" }).click();
+    await fresh.getByRole("button", { name: "I have stored them" }).click();
   });
   await step("the links' pages say what a wrong link is", async () => {
     await page.goto(`/verify-email#token=${"0a".repeat(32)}`);
@@ -258,12 +254,8 @@ function totp(key: string): string {
   return String((mac.readUInt32BE(mac.at(-1)! & 15) & 0x7fffffff) % 1_000_000).padStart(6, "0");
 }
 
-/**
- * Writes the real responses down as literals that must satisfy their types, and lets the compiler judge. A literal is
- * checked in both directions: a field the type lacks is as much an error as one the response lacks.
- */
 async function contract() {
-  const artifacts = (await json(`/api/v1/runs/${run}/artifacts`)) as { artifacts: { id: string }[] };
+  const artifacts = (await json(context, `/api/v1/runs/${run}/artifacts`)) as { artifacts: { id: string }[] };
   const reads: [type: string, path: string][] = [
     ["Me", "/me"],
     ["Tenants", "/tenants"],
@@ -289,7 +281,7 @@ async function contract() {
     ["LogPage", `/attempts/${config.failed_attempt}/logs?line=9007199254740991&limit=1`],
     ["LogMatches", `/attempts/${config.failed_attempt}/logs/search?q=TestNoise1&limit=2`],
   ];
-  // The shapes of `work.ts` and `administration.ts`.
+  // The shapes of `work.ts`, `administration.ts` and `sources.ts`.
   const repo = "/tenants/acme/repos/app";
   const work: [type: string, path: string][] = [
     ["Queue", "/queue?tenant=acme"],
@@ -305,7 +297,6 @@ async function contract() {
     ["Organization", "/tenants/acme/settings"],
     ["Members", "/tenants/acme/members"],
     ["Invitations", "/tenants/acme/invitations"],
-    ["Source", `${repo}/source`],
     ["Secrets", "/tenants/acme/secrets"],
     ["SecretBindings", "/tenants/acme/secret-bindings?repo=app"],
     ["Storage", "/tenants/acme/storage"],
@@ -322,50 +313,23 @@ async function contract() {
     ["Backups", "/admin/backups"],
     ["PlatformAudit", "/admin/audit?limit=5"],
   ];
-  const read = (module: string, list: [string, string][]) => Promise.all(list.map(async ([type, at]): Promise<Answer> => [module, type, await json(`/api/v1${at}`)]));
+  const sources: [type: string, path: string][] = [
+    ["Source", `${repo}/source`],
+    ["Installations", "/tenants/acme/github/installations"],
+    ["Deliveries", `${repo}/deliveries?limit=5`],
+  ];
+  const read = (module: string, list: [string, string][]) => Promise.all(list.map(async ([type, at]): Promise<Answer> => [module, type, await json(context, `/api/v1${at}`)]));
   const told = [
-    ...(await events(`/runs/${run}/events`, "run")),
-    ...(await events(`/runs/${config.bulk}/events`, "finished")),
-    ...(await events(`/attempts/${config.failed_attempt}/logs/stream`, "complete")),
+    ...(await events(context, origin, `/runs/${run}/events`, "run")),
+    ...(await events(context, origin, `/runs/${config.bulk}/events`, "finished")),
+    ...(await events(context, origin, `/attempts/${config.failed_attempt}/logs/stream`, "complete")),
   ];
   await judge([
     ...(await read("types", reads)),
     ...(await read("work", work)),
     ...(await read("administration", administration)),
-    ["aggregate", "RunDetails", await json(`/aggregate/run/${run}`)],
+    ...(await read("sources", sources)),
+    ["aggregate", "RunDetails", await json(context, `/aggregate/run/${run}`)],
     ...told.map(([name, data]): Answer => ["types", EVENTS[name]!, JSON.parse(data)]),
   ]);
-}
-
-type Answer = [module: string, type: string, value: unknown];
-
-async function judge(answers: Answer[]) {
-  const source = answers.map(([module, type, value]) => `(${JSON.stringify(value, null, 1)}) satisfies import("../../src/api/${module}.ts").${type};`).join("\n");
-  const into = path.join(web, ".next/contract");
-  await mkdir(into, { recursive: true });
-  await writeFile(path.join(into, "responses.ts"), `export {};\n${source}\n`);
-  await writeFile(path.join(into, "tsconfig.json"), JSON.stringify({ extends: "../../tsconfig.json", include: ["responses.ts"], exclude: [], compilerOptions: { incremental: false, plugins: [] } }));
-  const checked = spawnSync(process.execPath, [path.join(web, "node_modules/typescript/bin/tsc"), "-p", into], { encoding: "utf8", timeout: 120_000 });
-  if (checked.status !== 0) throw new Error(`a response does not match its type:\n${checked.stdout}${checked.stderr}`);
-}
-
-/** The first events of a stream, up to one called `last`. */
-async function events(at: string, last: string): Promise<[name: string, data: string][]> {
-  const cookie = (await context.cookies()).map(({ name, value }) => `${name}=${value}`).join("; ");
-  const response = await fetch(`${origin}/api/v1${at}`, { headers: { cookie }, signal: AbortSignal.timeout(20_000) });
-  if (response.headers.get("content-type") !== "text/event-stream") throw new Error(`${at}: status ${response.status}`);
-  let text = "";
-  for await (const piece of response.body!.pipeThrough(new TextDecoderStream())) {
-    text += piece;
-    const found = [...text.matchAll(/event: (.+)\n(?:id: .+\n)?data: (.+)\n\n/g)].map(([, name, data]): [string, string] => [name!, data!]);
-    const end = found.findIndex(([name]) => name === last);
-    if (end >= 0) return found.slice(0, end + 1);
-  }
-  throw new Error(`${at}: no ${last} event came`);
-}
-
-async function json(at: string): Promise<unknown> {
-  const response = await context.request.get(at);
-  if (!response.ok()) throw new Error(`${at}: status ${response.status()}`);
-  return response.json();
 }

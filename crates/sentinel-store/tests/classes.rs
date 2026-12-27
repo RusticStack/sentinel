@@ -18,7 +18,6 @@ use sentinel_store::{
     retention::{self, Deployment},
     runs,
     tenancy::{self, PoolKind},
-    upgrade,
     workers::{self, Presentation},
 };
 
@@ -273,8 +272,8 @@ impl Fixture {
                         fingerprint: Secret::generate().digest(),
                         name: "w",
                         negotiated: Negotiated {
-                            protocol: ProtocolVersion(4),
-                            capabilities: Capabilities::REQUIRED,
+                            protocol: ProtocolVersion(1),
+                            capabilities: Capabilities::REQUIRED.union(Capabilities::OS_LINUX),
                             arch: Arch::X86_64,
                         },
                     },
@@ -286,7 +285,7 @@ impl Fixture {
                     Capacity {
                         cpu_millis: 4_000,
                         memory_bytes: 8 << 30,
-                        disk_bytes: 0,
+                        disk_bytes: 64 << 30,
                     },
                 )
             })
@@ -676,209 +675,6 @@ fn a_seeded_walk_of_mixed_operations_never_leaves_a_class_off_the_recount_or_bel
     }
 }
 
-/// A database at the last schema before per-class accounting (64): the class
-/// objects are gone and so is every migration after them, so the upgrade has real
-/// work to do.
-fn database_at_latest_without_classes(path: &Path) {
-    let db = Connection::open(path).unwrap();
-    db.execute_batch(
-        "PRAGMA foreign_keys = ON;
-         DROP TRIGGER artifacts_class_known;
-         DROP TRIGGER repo_usage_artifact_reweigh;
-         DROP TRIGGER repo_usage_artifact_ins;
-         DROP TRIGGER repo_usage_artifact_del;
-         DROP TRIGGER artifacts_retention_cap;
-         DROP INDEX artifacts_class_reapply;
-         DROP TABLE artifact_classes;
-         ALTER TABLE artifacts DROP COLUMN class;
-         ALTER TABLE artifacts DROP COLUMN charged_bytes;
-         ALTER TABLE artifacts DROP COLUMN pinned_ms;
-         ALTER TABLE storage_defaults DROP COLUMN default_class;
-         CREATE TRIGGER repo_usage_artifact_ins AFTER INSERT ON artifacts
-             WHEN NEW.bytes > 0 BEGIN
-             INSERT OR IGNORE INTO repo_usage(tenant_id, repo_id)
-                 SELECT NEW.tenant_id, repo_id FROM runs WHERE id = NEW.run_id;
-             UPDATE repo_usage SET artifact_bytes = artifact_bytes + NEW.bytes
-                 WHERE tenant_id = NEW.tenant_id
-                   AND repo_id = (SELECT repo_id FROM runs WHERE id = NEW.run_id);
-         END;
-         CREATE TRIGGER repo_usage_artifact_del AFTER DELETE ON artifacts
-             WHEN OLD.bytes > 0 BEGIN
-             UPDATE repo_usage SET artifact_bytes = artifact_bytes - OLD.bytes
-                 WHERE tenant_id = OLD.tenant_id
-                   AND repo_id = (SELECT repo_id FROM runs WHERE id = OLD.run_id);
-         END;
-         CREATE TRIGGER artifacts_retention_cap AFTER INSERT ON artifacts BEGIN
-             UPDATE artifacts SET retain_until_ms = MIN(retain_until_ms, COALESCE(created_ms + (
-                 SELECT MIN(COALESCE(rp.artifact_retention_ms, tp.ms), tp.ms) FROM
-                     (SELECT COALESCE(
-                         (SELECT artifact_retention_ms FROM storage_policies
-                          WHERE tenant_id = NEW.tenant_id AND repo_id = X''),
-                         (SELECT artifact_retention_ms FROM storage_defaults WHERE id = 1)) AS ms) tp
-                     LEFT JOIN storage_policies rp ON rp.tenant_id = NEW.tenant_id
-                         AND rp.repo_id = (SELECT repo_id FROM runs WHERE id = NEW.run_id)),
-                 retain_until_ms))
-             WHERE id = NEW.id;
-         END;
-         DROP TRIGGER class_usage_object_ins; DROP TRIGGER class_usage_object_del;
-         DROP TRIGGER class_usage_ref_ins; DROP TRIGGER class_usage_ref_del;
-         DROP TRIGGER class_usage_upload_ins; DROP TRIGGER class_usage_upload_close;
-         DROP TRIGGER class_usage_worker_cache; DROP TRIGGER storage_class_snapshots_bound;
-         DROP INDEX worker_actions_cache_repo; DROP TABLE worker_actions_cache;
-         DROP TABLE storage_class_snapshots;
-         DROP INDEX tenant_usage_remote; DROP INDEX uploads_open;
-         ALTER TABLE tenant_usage DROP COLUMN artifact_bytes;
-         ALTER TABLE tenant_usage DROP COLUMN upload_bytes;
-         ALTER TABLE tenant_usage DROP COLUMN remote_cache_bytes;
-         ALTER TABLE tenant_usage DROP COLUMN actions_cache_bytes;
-         ALTER TABLE tenant_usage DROP COLUMN worker_cache_bytes;
-         DROP INDEX provenance_by_group_ref;
-         ALTER TABLE run_provenance DROP COLUMN group_ref;
-         DROP TABLE merge_deliveries;
-         ALTER TABLE jobs DROP COLUMN outputs;
-         DROP TRIGGER run_sources_immutable;
-         DROP INDEX run_sources_by_run;
-         DROP TABLE run_sources;
-         DROP INDEX ai_requests_automatic;
-         DROP INDEX ai_requests_by_attempt;
-         DROP INDEX jobs_failed_on;
-         ALTER TABLE ai_requests DROP COLUMN origin;
-         ALTER TABLE tenant_ai DROP COLUMN auto_analysis;
-         DROP TABLE tenant_ai;
-         ALTER TABLE deployment_policy DROP COLUMN ai_providers;
-         ALTER TABLE deployment_policy DROP COLUMN ai_enabled;
-         DROP TRIGGER runner_terms_insert; DROP TRIGGER runner_terms_immutable;
-         DROP TRIGGER runner_job_identity;
-         DROP TRIGGER runner_lease_identity; DROP TRIGGER runner_lease_jit_once;
-         DROP TRIGGER runner_lease_binding; DROP TRIGGER runner_lease_owner;
-         DROP TABLE runner_leases;
-         DROP TABLE runner_deliveries; DROP TABLE runner_jobs;
-         ALTER TABLE installations DROP COLUMN runner_permissions;
-         ALTER TABLE pools DROP COLUMN fork_prs;
-         ALTER TABLE tenants DROP COLUMN runner_fork_prs;
-         ALTER TABLE tenants DROP COLUMN runner_mode;
-         ALTER TABLE installations DROP COLUMN migration_permissions;
-         ALTER TABLE tenants DROP COLUMN migration_mode;
-         ALTER TABLE tenants DROP COLUMN migration_settings;
-         ALTER TABLE storage_defaults DROP COLUMN personal_quota_bytes;
-         ALTER TABLE storage_defaults DROP COLUMN soft_percent;
-         ALTER TABLE storage_defaults DROP COLUMN hard_percent;
-         ALTER TABLE storage_policies DROP COLUMN soft_percent;
-         ALTER TABLE storage_policies DROP COLUMN hard_percent;
-         ALTER TABLE artifacts DROP COLUMN failure;
-         DROP TABLE storage_notices;
-         DROP TABLE ai_analyses;
-         DROP TABLE ai_reservations;
-         DROP TABLE ai_ledger;
-         DROP TABLE ai_requests;
-         DROP TABLE test_outcomes;
-         DROP TABLE test_outcome_queue;
-         DROP INDEX schedule_occurrences_by_run;
-         DROP INDEX schedule_occurrences_by_age;
-         DROP INDEX schedule_occurrences_by_claim;
-         DROP TABLE schedule_occurrences;
-         DROP INDEX schedules_due;
-         DROP TABLE schedules;
-         DROP INDEX provenance_by_delivery;
-         DROP TRIGGER attempt_failure_expired; DROP TABLE attempt_failures; DROP TABLE repo_days;
-         DROP INDEX attempts_released_by_worker;
-         DROP INDEX provenance_by_sender; DROP INDEX provenance_by_actor; DROP INDEX provenance_by_branch;
-         ALTER TABLE run_provenance DROP COLUMN sender_id;
-         ALTER TABLE webhook_deliveries DROP COLUMN sender_id;
-         ALTER TABLE repos DROP COLUMN default_branch;
-         DROP TRIGGER run_state_started; DROP TRIGGER run_state_settled;
-         DROP INDEX runs_usual;
-         ALTER TABLE runs DROP COLUMN started_ms;
-         ALTER TABLE runs DROP COLUMN finished_ms;
-         ALTER TABLE runs DROP COLUMN rerun_ms;
-         ALTER TABLE runs DROP COLUMN usual_ms;
-         ALTER TABLE runs DROP COLUMN trigger;
-         ALTER TABLE jobs DROP COLUMN usual_ms;
-         ALTER TABLE runs DROP COLUMN pipeline;
-         DROP INDEX job_locks_by_name;
-         DROP TABLE job_locks;
-         DROP TABLE resource_locks;
-         ALTER TABLE jobs DROP COLUMN locks;
-         ALTER TABLE jobs DROP COLUMN lock_wait;
-         ALTER TABLE runs DROP COLUMN reuse_fresh;
-         DROP TRIGGER run_state_added;
-         DROP INDEX runs_by_state;
-         ALTER TABLE runs DROP COLUMN state;
-         ALTER TABLE webhook_deliveries DROP COLUMN subject;
-         ALTER TABLE webhook_deliveries DROP COLUMN author;
-         DROP TRIGGER secret_version_destroyed;
-         DROP TRIGGER oauth_grant_family;
-         DROP INDEX oauth_grants_by_family;
-         ALTER TABLE oauth_grants DROP COLUMN refresh_family;
-         DROP INDEX sessions_by_idle_deadline;
-         CREATE INDEX sessions_by_deadline ON sessions(absolute_deadline_ms);
-         DROP INDEX sessions_revoked;
-         DROP INDEX tokens_revoked;
-         DROP INDEX sign_in_states_consumed;
-         DROP INDEX invitations_by_identity;
-         DELETE FROM schema_migrations WHERE version >= 65;",
-    )
-    .unwrap();
-}
-
-fn schema_objects(db: &Connection) -> Vec<(String, String)> {
-    let mut stmt = db
-        .prepare("SELECT type, name FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name")
-        .unwrap();
-    stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
-        .unwrap()
-        .map(|r| r.unwrap())
-        .collect()
-}
-
-#[test]
-fn a_database_upgraded_from_064_agrees_with_one_the_triggers_kept() {
-    let f = fixture();
-    let (a, b) = (f.a, f.b);
-    let (one, len_one) = f.put(a, b"referenced and shared");
-    let (_two, len_two) = f.put(a, b"unreferenced");
-    let (three, len_three) = f.put(b, b"the other tenant");
-    f.manifest(a, "p/q", &[(one, len_one)]);
-    f.manifest(a, "p/r", &[(one, len_one)]);
-    f.manifest(b, "p/q", &[(three, len_three)]);
-    f.begin(a, 21);
-    let sealed = f.begin(b, 4);
-    f.seal(b, sealed, b"abcd");
-    let aborted = f.begin(b, 8);
-    f.abort(b, aborted);
-    f.attempt(a);
-    f.stamp(1_234);
-    let live = f.worker(a.pool);
-    f.cache(live, 555);
-    let revoked = f.worker(a.pool);
-    f.cache(revoked, 99);
-    f.revoke(revoked);
-    f.cache(f.worker(f.shared), 12_345);
-    f.check("before the downgrade");
-    assert!(len_two > 0);
-    let kept: Vec<Classes> = f.tenants().iter().map(|t| f.classes(*t)).collect();
-    let fresh_schema = f.store.read(|c| Ok(schema_objects(c))).unwrap();
-    let path = f.dir.path().join("metadata.sqlite");
-    let Fixture { store, dir, .. } = f;
-    drop(store);
-
-    database_at_latest_without_classes(&path);
-    let (upgraded, copy) = upgrade::open_upgrading(&path, Durability::Normal).unwrap();
-    assert!(copy.is_some(), "a pending migration takes a copy first");
-    check(&upgraded, &[a.id, b.id], "after the upgrade");
-    let again: Vec<Classes> = [a.id, b.id]
-        .iter()
-        .map(|t| upgraded.read(|c| classes::tenant(c, *t)).unwrap())
-        .collect();
-    assert_eq!(again, kept, "the backfill equals what the triggers kept");
-    assert_eq!(
-        upgraded.read(|c| Ok(schema_objects(c))).unwrap(),
-        fresh_schema,
-        "the upgraded database has the schema a fresh one has"
-    );
-    drop(dir);
-}
-
 #[test]
 fn snapshots_keep_ninety_days_a_tenant_and_never_mix_tenants() {
     let f = fixture();
@@ -950,7 +746,7 @@ fn snapshots_keep_ninety_days_a_tenant_and_never_mix_tenants() {
         .write(move |tx| {
             for day in 1_000..1_200i64 {
                 tx.execute(
-                    "INSERT INTO storage_class_snapshots VALUES (?1, ?2, 0, 0, 0, 0, 0, 0, 0)",
+                    "INSERT INTO storage_class_snapshots VALUES (?1, ?2, 0, 0, 0, 0, 0, 0)",
                     params![tenant.as_bytes().as_slice(), day],
                 )?;
             }
@@ -1079,8 +875,8 @@ fn a_class_update_costs_the_same_however_much_the_tenant_already_holds() {
                         params![t.as_slice(), digest.as_bytes().as_slice()],
                     )?;
                     tx.execute(
-                        "INSERT INTO manifests(tenant_id, kind, name, version, digest, entries, payload_len, created_ms, refs_indexed)
-                         VALUES (?1, 0, ?2, 1, ?3, 1, 10, 1, 1)",
+                        "INSERT INTO manifests(tenant_id, kind, name, version, digest, entries, payload_len, created_ms)
+                         VALUES (?1, 0, ?2, 1, ?3, 1, 10, 1)",
                         params![t.as_slice(), format!("m{rows}_{i}").as_bytes(), digest.as_bytes().as_slice()],
                     )?;
                     tx.execute(
@@ -1108,8 +904,8 @@ fn a_class_update_costs_the_same_however_much_the_tenant_already_holds() {
                     params![t.as_slice(), fresh.as_bytes().as_slice()],
                 );
                 tx.execute(
-                    "INSERT INTO manifests(tenant_id, kind, name, version, digest, entries, payload_len, created_ms, refs_indexed)
-                     VALUES (?1, 0, ?3, 1, ?2, 1, 10, 1, 1)",
+                    "INSERT INTO manifests(tenant_id, kind, name, version, digest, entries, payload_len, created_ms)
+                     VALUES (?1, 0, ?3, 1, ?2, 1, 10, 1)",
                     params![t.as_slice(), fresh.as_bytes().as_slice(), late.as_bytes()],
                 )?;
                 let first_edge = steps(
@@ -1118,8 +914,8 @@ fn a_class_update_costs_the_same_however_much_the_tenant_already_holds() {
                     params![t.as_slice(), fresh.as_bytes().as_slice(), late.as_bytes()],
                 );
                 tx.execute(
-                    "INSERT INTO manifests(tenant_id, kind, name, version, digest, entries, payload_len, created_ms, refs_indexed)
-                     VALUES (?1, 0, ?3, 1, ?2, 1, 10, 1, 1)",
+                    "INSERT INTO manifests(tenant_id, kind, name, version, digest, entries, payload_len, created_ms)
+                     VALUES (?1, 0, ?3, 1, ?2, 1, 10, 1)",
                     params![t.as_slice(), popular.as_bytes().as_slice(), later.as_bytes()],
                 )?;
                 let shared_edge = steps(

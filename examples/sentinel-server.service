@@ -1,24 +1,16 @@
-# The controller (`sentinel server`, docs/deployment.md). Installed as
-# /etc/systemd/system/sentinel-server.service beside examples/sentinel-web.service,
-# which orders itself after this unit.
+# The controller. `sentinel server install` writes this file as /etc/systemd/system/sentinel-server.service, beside the
+# one of the web interface (docs/deployment.md). By hand:
 #
-#   useradd --system --home-dir /var/lib/sentinel --shell /usr/sbin/nologin sentinel
-#   install -d -o sentinel -g sentinel -m 0700 /var/lib/sentinel
+#   useradd --system --user-group --no-create-home --home-dir /var/lib/sentinel --shell /usr/sbin/nologin sentinel
 #   install -d -o root -g sentinel -m 0750 /etc/sentinel
 #   install -o root -g sentinel -m 0640 server.toml /etc/sentinel/server.toml
-#   # the binary comes from the release package: /opt/sentinel/bin/sentinel
+#   # the unpacked server package: /opt/sentinel/current
 #
-# Files the controller reads as secrets (the GitHub App key, the sign-in client
-# secret, mail credentials) must be owned by `sentinel` with no group or
-# other access (mode 0600): the controller refuses anything else. Keep them in
-# a directory the service can read but, under ProtectSystem=strict, not change,
-# for example /etc/sentinel/credentials (owner sentinel, mode 0700). The master
-# key is created by `sentinel admin key create --data-dir /var/lib/sentinel`
-# (run as the sentinel user, with the service stopped); it lives at
-# /var/lib/sentinel/master.key because the controller reads it from there only.
+# Files the controller reads as secrets (the GitHub App key, the sign-in client secret, the mail key) must be owned by
+# `sentinel` with no group or other access: the controller refuses anything else. The key that seals its own secrets is
+# /var/lib/sentinel/master.key, which the first start makes.
 #
-# The worker is a separate unit and a separate account; its data directory
-# (/var/lib/sentinel-worker) is never this one.
+# The worker is a separate unit and a separate account; its data directory is never this one.
 [Unit]
 Description=Sentinel controller
 Documentation=https://github.com/RusticStack/sentinel/blob/main/docs/deployment.md
@@ -30,14 +22,17 @@ StartLimitIntervalSec=300
 StartLimitBurst=5
 
 [Service]
-Type=simple
+# Ready when it serves. The first start of a new release copies and migrates the database before that; the status line
+# says so.
+Type=notify
+TimeoutStartSec=1800s
 User=sentinel
 Group=sentinel
-ExecStart=/opt/sentinel/bin/sentinel server --config /etc/sentinel/server.toml --data-dir /var/lib/sentinel
+ExecStart=/opt/sentinel/current/bin/sentinel server --config /etc/sentinel/server.toml --data-dir /var/lib/sentinel
 Restart=on-failure
 RestartSec=2s
 RestartPreventExitStatus=2
-# SIGTERM is a clean shutdown: sessions close in 2 s and the store drains in 5 s.
+# SIGTERM is a clean stop that takes 25 s at most, whatever the controller is doing.
 TimeoutStopSec=30s
 
 # The controller's data directory: database, master key, logs, objects, TLS
@@ -63,6 +58,9 @@ ProtectHome=yes
 PrivateTmp=yes
 PrivateDevices=yes
 PrivateMounts=yes
+PrivateIPC=yes
+# Root and other accounts are nobody in here.
+PrivateUsers=yes
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
 ProtectKernelLogs=yes
@@ -82,8 +80,8 @@ RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
 SystemCallArchitectures=native
 SystemCallFilter=@system-service
 SystemCallFilter=~@privileged @resources
-# A [backup] dir or other writable location outside the data directory:
-#ReadWritePaths=/var/backups/sentinel
+# Where a [backup] dir is expected: mount another disk there. For another place, `systemctl edit sentinel-server`.
+ReadWritePaths=-/var/backups/sentinel
 
 [Install]
 WantedBy=multi-user.target

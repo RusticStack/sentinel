@@ -112,13 +112,18 @@ impl World {
                 )
             })
             .unwrap();
+        sentinel_store::settings::change(
+            &f.store,
+            Authority::HostLocal,
+            serde_json::json!({ "source_destinations": [ORIGIN] }),
+            UnixMillis::now(),
+        )
+        .unwrap();
         let forge = Arc::new(Forge::default());
         let resolver = Resolver::new(
             Arc::clone(&f.store),
             Some(Arc::clone(&key)),
             None,
-            Arc::from([ORIGIN.to_owned()]),
-            Arc::from([]),
             Arc::clone(&forge) as Arc<dyn Fetch>,
             Arc::new(sentinel_intake::GitLister),
             f.dir.path().join("files"),
@@ -193,7 +198,12 @@ impl World {
         )
         .unwrap();
         let images = runs::pinned_images(&spec).unwrap();
-        let (tenant, run) = (self.f.acme, RunId::new());
+        let tenant = if [self.f.app, self.f.web].contains(&repo) {
+            self.f.acme
+        } else {
+            self.f.beta
+        };
+        let run = RunId::new();
         let ids = self
             .f
             .store
@@ -817,6 +827,110 @@ fn a_home_page_covers_what_its_reader_may_read_and_nothing_else() {
     assert_eq!(w.get(&outsider, &path).0, 404);
     assert_eq!(w.get(&w.oauth(Scopes::RUNS_READ), &path).0, 403);
     assert_eq!(w.get(&w.f.auth, &format!("{path}?points=15")).0, 400);
+}
+
+#[test]
+fn a_tenant_narrows_the_lists_of_every_repository_and_never_widens_them() {
+    let w = World::new();
+    let beta = w.f.beta;
+    let site =
+        w.f.store
+            .read(|c| sentinel_store::lookup::repo_by_name(c, beta, "site"))
+            .unwrap();
+    w.run(site, &["build"]);
+    let tenants = |body: &Value, list: &str| -> Vec<String> {
+        let mut slugs: Vec<String> = body[list]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["repository"]["tenant"].as_str().unwrap().to_owned())
+            .collect();
+        slugs.sort();
+        slugs.dedup();
+        slugs
+    };
+    let sum = |path: &str| -> i64 {
+        w.read(path)["buckets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|b| b.as_object().unwrap().values())
+            .map(|n| n.as_i64().unwrap())
+            .sum()
+    };
+    let every = w.read("/runs?limit=500");
+    assert_eq!(tenants(&every, "runs"), ["acme", "beta"]);
+    let mut parts = 0;
+    for (slug, repositories) in [("acme", 2), ("beta", 1)] {
+        let listed = w.read(&format!("/runs?limit=500&tenant={slug}"));
+        assert_eq!(tenants(&listed, "runs"), [slug]);
+        let count = listed["runs"].as_array().unwrap().len();
+        assert_eq!(sum(&format!("/runs/histogram?tenant={slug}")), count as i64);
+        parts += count;
+        let summary = w.read(&format!("/repositories/summary?tenant={slug}"));
+        assert_eq!(tenants(&summary, "repositories"), [slug]);
+        assert_eq!(summary["total"], repositories);
+    }
+    assert_eq!(parts, every["runs"].as_array().unwrap().len());
+
+    // Page by page, and with the other filters.
+    let ids = |body: &Value| -> Vec<String> {
+        let runs = body["runs"].as_array().unwrap();
+        runs.iter()
+            .map(|run| run["id"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let whole = ids(&w.read("/runs?limit=500&tenant=acme"));
+    let (mut seen, mut path) = (Vec::new(), "/runs?limit=2&tenant=acme".to_owned());
+    loop {
+        let page = w.read(&path);
+        seen.extend(ids(&page));
+        match page["next"].as_str() {
+            Some(next) => path = format!("/runs?limit=2&tenant=acme&after={next}"),
+            None => break,
+        }
+    }
+    assert_eq!(seen, whole);
+    for filter in [
+        "state=active",
+        "branch=main",
+        "mine=1",
+        "repository=acme/web",
+    ] {
+        let alone = w.read(&format!("/runs?limit=500&{filter}"));
+        let expected: Vec<String> = ids(&alone)
+            .into_iter()
+            .filter(|id| whole.contains(id))
+            .collect();
+        let both = w.read(&format!("/runs?limit=500&{filter}&tenant=acme"));
+        assert_eq!(ids(&both), expected, "{filter}");
+    }
+
+    let stranger = stranger(&w.f);
+    let outsider = w.outsider();
+    for path in ["/runs", "/runs/histogram", "/repositories/summary"] {
+        let foreign = w.get(&stranger, &format!("{path}?tenant=acme"));
+        assert_eq!(foreign.0, 404, "{path}");
+        for nobody in ["nowhere", "", "No%20Slug"] {
+            let unknown = w.get(&stranger, &format!("{path}?tenant={nobody}"));
+            assert_eq!(
+                (unknown.0, &unknown.1["code"], &unknown.1["message"]),
+                (404, &foreign.1["code"], &foreign.1["message"]),
+                "{path} {nobody}"
+            );
+        }
+        assert_eq!(
+            w.get(&w.f.auth, &format!("{path}?tenant=acme&tenant=beta"))
+                .0,
+            400
+        );
+    }
+    for path in ["/runs", "/runs/histogram"] {
+        let elsewhere = format!("{path}?tenant=beta&repository=acme/web");
+        assert_eq!(w.get(&w.f.auth, &elsewhere).0, 404, "{path}");
+    }
+    let (status, none) = w.get(&outsider, "/runs?tenant=acme");
+    assert_eq!((status, &none["runs"]), (200, &json!([])));
 }
 
 /// Somebody of an organization that may use no pool.

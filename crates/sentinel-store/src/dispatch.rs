@@ -1,4 +1,7 @@
 //! The link authenticates the worker before any of this runs; nothing here authorizes a client.
+//!
+//! The tenant that holds the least CPU goes first, then its repository that holds the least, so a long backlog takes
+//! turns. The attempt row is the reservation: what a worker holds is the sum over its unreleased attempts.
 
 use std::collections::HashMap;
 
@@ -27,14 +30,21 @@ use crate::{
 
 /// Workers time their own lease from their heartbeat, never by comparing wall clocks.
 pub const DEFAULT_LEASE_MS: i64 = sentinel_protocol::limits::LEASE_MS;
+/// Without the acknowledgement no run spec was served, so nothing ran and the job can be queued again.
 pub const OFFER_ACK_MS: i64 = 5_000;
 pub const MAX_HELD_ATTEMPTS: usize = MAX_LIST_ITEMS;
+/// Also ends a job no worker can run: a worker that fits may enroll later, so it is not refused when it is created.
 pub const QUEUE_TIMEOUT_MS: i64 = 6 * 60 * 60 * 1000;
+/// After the job's own timeout, for a worker that keeps renewing without enforcing it: a failure of the infrastructure.
 pub const EXECUTION_GRACE_MS: i64 = 10 * 60 * 1000;
 const SWEEP_BATCH: usize = 256;
 
+/// In thousandths of a core. A waiting job of at least this size reserves a path: a worker that could run it takes no
+/// younger, smaller job that would leave too little room for it.
 pub const LARGE_JOB_CPU: i64 = 8_000;
+/// The part of a host's CPU kept free while a pull-request job waits that it could run.
 pub const PR_RESERVE_DIVISOR: i64 = 4;
+/// The longest a job waits for a worker that already has its image, so a warm cache never strands work.
 pub const LOCALITY_WAIT_MS: i64 = 30_000;
 
 /// Codes are ordered: the attempt_update trigger refuses any regression.
@@ -67,7 +77,7 @@ impl LogState {
     }
 }
 
-/// Zero disk means not reported only from workers older than protocol 7; from newer workers it is a real limit.
+/// Zero disk is a real limit: a worker with none free takes no job that asks for some.
 /// `report_capacity` stores the reported size under the worker's approved ceilings (`workers::HostPolicy`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Capacity {
@@ -103,6 +113,8 @@ pub fn report_capacity(tx: &Transaction<'_>, worker: WorkerId, capacity: Capacit
     Ok(())
 }
 
+/// Counted per machine: every identity on a host reports the whole host. A running job's bytes are missing from the
+/// measured disk and in its reservation, so disk errs towards offering less. Negative when a report shrinks below it.
 const FREE_CAPACITY_SQL: &str = "SELECT w.cpu_millis - COALESCE(s.cpu, 0) - COALESCE(l.cpu, 0),
             w.memory_bytes - COALESCE(s.memory, 0) - COALESCE(l.memory, 0),
             CASE WHEN w.disk_bytes = 0 THEN 0 ELSE w.disk_bytes - COALESCE(s.disk, 0) END
@@ -124,10 +136,6 @@ const FREE_CAPACITY_SQL: &str = "SELECT w.cpu_millis - COALESCE(s.cpu, 0) - COAL
            WHERE me.id = ?1) l
      WHERE w.id = ?1 AND w.revoked_ms IS NULL";
 
-fn disk_reported(protocol: i64) -> bool {
-    protocol >= i64::from(sentinel_protocol::negotiate::PROFILE_MIN.0)
-}
-
 pub fn free_capacity(conn: &Connection, worker: WorkerId) -> Result<Capacity> {
     conn.prepare_cached(FREE_CAPACITY_SQL)?
         .query_row([worker.as_bytes()], |r| {
@@ -143,6 +151,7 @@ pub fn free_capacity(conn: &Connection, worker: WorkerId) -> Result<Capacity> {
 
 pub const MAX_LABELS: usize = 16;
 pub const MAX_LABEL_BYTES: usize = 64;
+/// The key only steers placement and prefetch; an image is pulled by its whole digest.
 pub const IMAGE_KEY_BYTES: usize = 8;
 
 pub fn encode_labels(labels: &[String]) -> Result<Vec<u8>> {
@@ -224,6 +233,7 @@ pub struct ReportedProfile<'a> {
     pub load_ns: Option<i64>,
 }
 
+/// A fact the worker does not state keeps its last value: absent is not zero.
 pub fn report_profile(
     tx: &Transaction<'_>,
     worker: WorkerId,
@@ -304,7 +314,6 @@ struct Pick {
     arch: Option<String>,
     labels: Vec<u8>,
     pull_request: bool,
-    requires_secret_delivery: bool,
     /// The capability bits the job requires (`job_runtime`); 0 when it states no OS or isolation.
     runtime: i64,
     queued_ms: i64,
@@ -318,31 +327,17 @@ struct WorkerFacts {
     arch: String,
     labels: Vec<u8>,
     draining: bool,
-    disk_reported: bool,
     avail_images: Vec<u8>,
     cpu_millis: i64,
     memory_bytes: i64,
     disk_bytes: i64,
-    secret_delivery: bool,
-    /// The worker's `Capabilities::RUNTIME` bits; 0 for a worker that predates them.
+    /// The worker's `Capabilities::RUNTIME` bits; 0 when it states none, which means Linux containers.
     runtime: i64,
 }
-type WorkerFactsRow = (
-    [u8; 16],
-    String,
-    Vec<u8>,
-    bool,
-    i64,
-    Vec<u8>,
-    i64,
-    i64,
-    i64,
-    i64,
-);
+type WorkerFactsRow = ([u8; 16], String, Vec<u8>, bool, i64, Vec<u8>, i64, i64, i64);
 
 /// The capability bits a job's `runs_on` requires of a worker: its OS (Linux unless stated) and, when stated,
-/// its isolation. 0 for a job that states neither, which any Linux worker, including one that predates these
-/// bits, may run on its default executor.
+/// its isolation. 0 for a job that states neither, which any Linux worker may run on its default executor.
 pub fn job_runtime(runs_on: &sentinel_pipeline::schema::RunsOn) -> i64 {
     use sentinel_pipeline::schema::{Isolation, Os};
     use sentinel_protocol::negotiate::Capabilities as C;
@@ -369,22 +364,17 @@ fn worker_runtime(capabilities: i64) -> i64 {
 /// Whether a worker with these runtime bits may run a job that requires `job` (the SQL in `eligible_sql`).
 fn runtime_fits(job: i64, worker: i64) -> bool {
     if job == 0 {
-        worker == 0 || worker & sentinel_protocol::negotiate::Capabilities::OS_LINUX.0 as i64 != 0
+        worker & sentinel_protocol::negotiate::Capabilities::OS_LINUX.0 as i64 != 0
     } else {
         worker & job == job
     }
-}
-
-fn secret_capable(capabilities: i64, protocol: i64) -> bool {
-    protocol >= 10
-        && capabilities as u64 & sentinel_protocol::negotiate::Capabilities::SECRET_DELIVERY.0 != 0
 }
 
 fn worker_facts(conn: &Connection, worker: WorkerId) -> Result<Option<(WorkerId, WorkerFacts)>> {
     let row: Option<WorkerFactsRow> = conn
         .prepare_cached(
             "SELECT pool_id, arch, labels, drain_ms IS NOT NULL, disk_bytes, avail_images,
-                    cpu_millis, memory_bytes, capabilities, protocol
+                    cpu_millis, memory_bytes, capabilities
              FROM workers WHERE id = ?1 AND revoked_ms IS NULL",
         )?
         .query_row([worker.as_bytes()], |r| {
@@ -398,22 +388,11 @@ fn worker_facts(conn: &Connection, worker: WorkerId) -> Result<Option<(WorkerId,
                 r.get(6)?,
                 r.get(7)?,
                 r.get(8)?,
-                r.get(9)?,
             ))
         })
         .optional()?;
-    let Some((
-        pool,
-        arch,
-        labels,
-        draining,
-        disk_bytes,
-        avail_images,
-        cpu,
-        memory,
-        capabilities,
-        protocol,
-    )) = row
+    let Some((pool, arch, labels, draining, disk_bytes, avail_images, cpu, memory, capabilities)) =
+        row
     else {
         return Ok(None);
     };
@@ -424,12 +403,10 @@ fn worker_facts(conn: &Connection, worker: WorkerId) -> Result<Option<(WorkerId,
             arch,
             labels,
             draining,
-            disk_reported: disk_reported(protocol),
             avail_images,
             cpu_millis: cpu,
             memory_bytes: memory,
             disk_bytes,
-            secret_delivery: secret_capable(capabilities, protocol),
             runtime: worker_runtime(capabilities),
         },
     )))
@@ -438,9 +415,9 @@ fn worker_facts(conn: &Connection, worker: WorkerId) -> Result<Option<(WorkerId,
 fn pool_workers(conn: &Connection, tenant: TenantId) -> Result<Vec<(WorkerId, WorkerFacts)>> {
     let mut stmt = conn.prepare_cached(
         "SELECT w.id, w.pool_id, w.arch, w.labels, w.drain_ms IS NOT NULL, w.disk_bytes,
-                w.avail_images, w.cpu_millis, w.memory_bytes, w.capabilities, w.protocol
+                w.avail_images, w.cpu_millis, w.memory_bytes, w.capabilities
          FROM workers w
-         JOIN pools p ON p.id = w.pool_id AND p.active = 1
+         JOIN pools p ON p.id = w.pool_id
          JOIN tenants t ON t.id = ?1 AND t.active = 1
          LEFT JOIN pool_grants g ON g.pool_id = p.id AND g.tenant_id = t.id
          WHERE w.revoked_ms IS NULL AND (p.owner_tenant_id = t.id OR g.tenant_id IS NOT NULL)",
@@ -457,13 +434,11 @@ fn pool_workers(conn: &Connection, tenant: TenantId) -> Result<Vec<(WorkerId, Wo
             r.get::<_, i64>(7)?,
             r.get::<_, i64>(8)?,
             r.get::<_, i64>(9)?,
-            r.get::<_, i64>(10)?,
         ))
     })?;
     let mut out = Vec::new();
     for row in rows {
-        let (id, pool, arch, labels, draining, disk, images, cpu, memory, capabilities, protocol) =
-            row?;
+        let (id, pool, arch, labels, draining, disk, images, cpu, memory, capabilities) = row?;
         out.push((
             WorkerId::from_bytes(id).map_err(|_| Error::Corrupt("worker id"))?,
             WorkerFacts {
@@ -471,12 +446,10 @@ fn pool_workers(conn: &Connection, tenant: TenantId) -> Result<Vec<(WorkerId, Wo
                 arch,
                 labels,
                 draining,
-                disk_reported: disk_reported(protocol),
                 avail_images: images,
                 cpu_millis: cpu,
                 memory_bytes: memory,
                 disk_bytes: disk,
-                secret_delivery: secret_capable(capabilities, protocol),
                 runtime: worker_runtime(capabilities),
             },
         ));
@@ -484,25 +457,28 @@ fn pool_workers(conn: &Connection, tenant: TenantId) -> Result<Vec<(WorkerId, Wo
     Ok(out)
 }
 
+/// What a worker must have to run a job, labels included. Filtered after the page limit instead, a page of jobs it cannot
+/// run would hide one it can.
 macro_rules! eligible_sql {
     () => {
         "j.state_code = 1 AND j.cancel_requested = 0
            AND j.image_digest IS NOT NULL AND j.image_platform IS NOT NULL
            AND (j.arch IS NULL OR j.arch = :arch)
            AND j.cpu_millis <= :cpu AND j.memory_bytes <= :memory
-           AND (j.disk_bytes = 0 OR :disk_reported = 0 OR j.disk_bytes <= :disk)
-           AND (j.requires_secret_delivery = 0 OR :worker_secret_delivery = 1)
+           AND (j.disk_bytes = 0 OR j.disk_bytes <= :disk)
            AND (j.labels = X'' OR sentinel_labels_subset(j.labels, :labels))
-           AND (CASE WHEN j.runtime = 0 THEN :worker_runtime = 0 OR (:worker_runtime & 32768) <> 0
+           AND (CASE WHEN j.runtime = 0 THEN (:worker_runtime & 1024) <> 0
                 ELSE (:worker_runtime & j.runtime) = j.runtime END)"
     };
 }
 
 const _: () = assert!(
-    sentinel_protocol::negotiate::Capabilities::OS_LINUX.0 == 32768,
+    sentinel_protocol::negotiate::Capabilities::OS_LINUX.0 == 1024,
     "eligible_sql hardcodes OS_LINUX; runtime_fits is the same rule"
 );
 
+/// A group is free when no other run has a job on a worker and no older run has a live one. Runs are ordered by
+/// `(created_ms, id)`, a total order, so two queued runs never wait for each other.
 macro_rules! group_free_sql {
     () => {
         "(j.concurrency_group IS NULL OR NOT EXISTS (
@@ -533,7 +509,7 @@ macro_rules! locks_free_sql {
 macro_rules! pool_access_sql {
     () => {
         "JOIN tenants t ON t.id = j.tenant_id AND t.active = 1
-         JOIN pools p ON p.id = :pool AND p.active = 1
+         JOIN pools p ON p.id = :pool
          LEFT JOIN pool_grants g ON g.pool_id = p.id AND g.tenant_id = j.tenant_id"
     };
 }
@@ -548,6 +524,8 @@ const _: () = assert!(
 );
 
 const PAGE: usize = 16;
+/// Only the locality hold passes over a row the statement admitted, so this bounds how far one stream is read past held
+/// jobs.
 const MAX_PAGES: usize = 8;
 
 macro_rules! candidates_sql {
@@ -555,7 +533,7 @@ macro_rules! candidates_sql {
         concat!(
             "SELECT j.id, j.run_id, j.cpu_millis, j.memory_bytes, j.disk_bytes, j.image_digest,
                     j.image_platform, j.spec_index, j.arch, j.labels, j.queued_ms,
-                    j.pull_request, j.priority, j.created_seq, j.requires_secret_delivery, j.runtime
+                    j.pull_request, j.priority, j.created_seq, j.runtime
              FROM ",
             $from,
             "
@@ -582,6 +560,8 @@ macro_rules! candidates_sql {
     };
 }
 
+/// `INDEXED BY` makes a statement whose index stopped fitting fail to prepare instead of scanning the queue. A partial
+/// index matches only literals, so its predicates are not parameters.
 const CANDIDATES_SQL: &str = candidates_sql!("jobs j INDEXED BY jobs_ready_repo", "");
 
 const PR_CANDIDATES_SQL: &str =
@@ -590,7 +570,7 @@ const PR_CANDIDATES_SQL: &str =
 const _: () = assert!(PAGE == 16, "CANDIDATES_SQL hardcodes the page size");
 
 const READY_TENANTS_SQL: &str = "SELECT t.id FROM tenants t
-     JOIN pools p ON p.id = ?1 AND p.active = 1
+     JOIN pools p ON p.id = ?1
      LEFT JOIN pool_grants g ON g.pool_id = p.id AND g.tenant_id = t.id
      WHERE t.active = 1 AND (p.owner_tenant_id = t.id OR g.tenant_id IS NOT NULL)
        AND EXISTS(
@@ -707,7 +687,7 @@ const LARGE_WAITING_SQL: &str = concat!(
 
 const _: () = assert!(
     LARGE_JOB_CPU == 8000,
-    "LARGE_WAITING_SQL hardcodes the large-job threshold; migration 028's jobs_ready_large index does too"
+    "LARGE_WAITING_SQL hardcodes the large-job threshold; the jobs_ready_large index does too"
 );
 
 const PR_WAITING_SQL: &str = concat!(
@@ -723,17 +703,15 @@ const PR_WAITING_SQL: &str = concat!(
     ")"
 );
 
+/// Judged against the worker's size, not its free room: a path is reserved for a job that does not fit yet.
 fn waiting_fairness(conn: &Connection, pool: PoolId, facts: &WorkerFacts) -> Result<Fairness> {
-    let reported = i64::from(facts.disk_reported);
     let bounds = named_params! {
         ":pool": pool.as_bytes(),
         ":arch": facts.arch,
         ":cpu": facts.cpu_millis,
         ":memory": facts.memory_bytes,
-        ":disk_reported": reported,
         ":disk": facts.disk_bytes,
         ":labels": facts.labels,
-        ":worker_secret_delivery": i64::from(facts.secret_delivery),
         ":worker_runtime": facts.runtime,
     };
     let large: Option<(i64, i64)> = conn
@@ -753,6 +731,7 @@ fn waiting_fairness(conn: &Connection, pool: PoolId, facts: &WorkerFacts) -> Res
     })
 }
 
+/// The two holds of the candidate statement, for explaining a wait: both must say the same.
 fn fairness_hold(fairness: &Fairness, pick: &Pick, free_cpu: i64) -> bool {
     let after = free_cpu.saturating_sub(pick.cpu_millis);
     if let Some((need, since)) = fairness.large
@@ -772,7 +751,6 @@ struct LocalityWorker {
     cpu_millis: i64,
     memory_bytes: i64,
     disk_bytes: i64,
-    disk_reported: bool,
     avail_images: Vec<u8>,
     /// An upper bound on completion, never the lease deadline: renewal would keep busy warm workers looking about to free.
     frees_by: Option<i64>,
@@ -781,12 +759,12 @@ struct LocalityWorker {
 fn locality_view(conn: &Connection, tenant: TenantId) -> Result<Vec<LocalityWorker>> {
     let mut stmt = conn.prepare_cached(
         "SELECT w.id, w.arch, w.labels, w.cpu_millis, w.memory_bytes, w.disk_bytes,
-                w.avail_images, w.protocol,
+                w.avail_images,
                 (SELECT MIN(a.offered_ms + j.timeout_ms) FROM attempts a
                  JOIN jobs j ON j.id = a.job_id
                  WHERE a.worker_id = w.id AND a.released_ms IS NULL)
          FROM workers w
-         JOIN pools p ON p.id = w.pool_id AND p.active = 1
+         JOIN pools p ON p.id = w.pool_id
          JOIN tenants t ON t.id = ?1 AND t.active = 1
          LEFT JOIN pool_grants g ON g.pool_id = p.id AND g.tenant_id = t.id
          WHERE w.revoked_ms IS NULL AND w.drain_ms IS NULL AND w.avail_images <> X''
@@ -803,21 +781,13 @@ fn locality_view(conn: &Connection, tenant: TenantId) -> Result<Vec<LocalityWork
                 r.get::<_, i64>(5)?,
             ),
             r.get::<_, Vec<u8>>(6)?,
-            r.get::<_, i64>(7)?,
-            r.get::<_, Option<i64>>(8)?,
+            r.get::<_, Option<i64>>(7)?,
         ))
     })?;
     let mut out = Vec::new();
     for row in rows {
-        let (
-            id,
-            arch,
-            labels,
-            (cpu_millis, memory_bytes, disk_bytes),
-            avail_images,
-            protocol,
-            frees_by,
-        ) = row?;
+        let (id, arch, labels, (cpu_millis, memory_bytes, disk_bytes), avail_images, frees_by) =
+            row?;
         out.push(LocalityWorker {
             id: WorkerId::from_bytes(id).map_err(|_| Error::Corrupt("worker id"))?,
             arch,
@@ -825,7 +795,6 @@ fn locality_view(conn: &Connection, tenant: TenantId) -> Result<Vec<LocalityWork
             cpu_millis,
             memory_bytes,
             disk_bytes,
-            disk_reported: disk_reported(protocol),
             avail_images,
             frees_by,
         });
@@ -850,7 +819,7 @@ fn locality_hold(view: &[LocalityWorker], exclude: WorkerId, pick: &Pick, now: U
             && labels_subset(&pick.labels, &worker.labels)
             && worker.cpu_millis >= pick.cpu_millis
             && worker.memory_bytes >= pick.memory_bytes
-            && !(pick.disk_bytes > 0 && worker.disk_reported && worker.disk_bytes < pick.disk_bytes)
+            && worker.disk_bytes >= pick.disk_bytes
             && caches_image(&worker.avail_images, &key)
             && worker.frees_by.is_none_or(|until| until <= bound)
     })
@@ -941,7 +910,7 @@ fn pool_admits(conn: &Connection, tenant: TenantId, pool: PoolId) -> Result<bool
     Ok(conn
         .prepare_cached(
             "SELECT EXISTS(SELECT 1 FROM tenants t
-               JOIN pools p ON p.id = ?2 AND p.active = 1
+               JOIN pools p ON p.id = ?2
                LEFT JOIN pool_grants g ON g.pool_id = p.id AND g.tenant_id = t.id
                WHERE t.id = ?1 AND t.active = 1
                  AND (p.owner_tenant_id = t.id OR g.tenant_id IS NOT NULL))",
@@ -990,7 +959,7 @@ pub fn prefetch_hints(
                 || !labels_subset(&job.labels, &facts.labels)
                 || job.cpu_millis > facts.cpu_millis
                 || job.memory_bytes > facts.memory_bytes
-                || (job.disk_bytes > 0 && facts.disk_reported && job.disk_bytes > facts.disk_bytes)
+                || job.disk_bytes > facts.disk_bytes
             {
                 continue;
             }
@@ -1070,6 +1039,8 @@ pub fn place(
     place_in_fleet(tx, worker, pool, None, lease_ms, now)
 }
 
+/// `elsewhere` is the most any other connected worker of the pool has of each resource. A job that exceeds it can run
+/// only here and is offered first, but one that does not fit now is not waited for.
 pub fn place_in_fleet(
     tx: &Transaction<'_>,
     worker: WorkerId,
@@ -1085,10 +1056,7 @@ pub fn place_in_fleet(
         return Ok(None);
     }
     let free = free_capacity(tx, worker)?;
-    if free.cpu_millis <= 0 || free.memory_bytes <= 0 {
-        return Ok(None);
-    }
-    if facts.disk_reported && free.disk_bytes <= 0 {
+    if free.cpu_millis <= 0 || free.memory_bytes <= 0 || free.disk_bytes <= 0 {
         return Ok(None);
     }
     let tenants = ready_tenants(tx, pool)?;
@@ -1097,15 +1065,10 @@ pub fn place_in_fleet(
     }
     let fairness = waiting_fairness(tx, pool, &facts)?;
     let streams = streams(tx, &tenants)?;
-    let free_disk = if facts.disk_reported {
-        free.disk_bytes
-    } else {
-        i64::MAX
-    };
     let exclusive = elsewhere.filter(|far| {
         free.cpu_millis > far.cpu_millis
             || free.memory_bytes > far.memory_bytes
-            || free_disk > far.disk_bytes
+            || free.disk_bytes > far.disk_bytes
     });
     let mut placement = Placement {
         tx,
@@ -1191,10 +1154,8 @@ impl Placement<'_, '_> {
             ":arch": self.facts.arch,
             ":cpu": self.free.cpu_millis,
             ":memory": self.free.memory_bytes,
-            ":disk_reported": i64::from(self.facts.disk_reported),
             ":disk": self.free.disk_bytes,
             ":labels": self.facts.labels,
-            ":worker_secret_delivery": i64::from(self.facts.secret_delivery),
             ":worker_runtime": self.facts.runtime,
             ":after_priority": after.0,
             ":after_queued": after.1,
@@ -1229,8 +1190,7 @@ impl Placement<'_, '_> {
                 pull_request: r.get(11)?,
                 priority: order.0,
                 created_seq: order.1,
-                requires_secret_delivery: r.get(14)?,
-                runtime: r.get(15)?,
+                runtime: r.get(14)?,
             };
             *after = (pick.priority, pick.queued_ms, pick.created_seq);
             if !self
@@ -1366,6 +1326,7 @@ pub fn reserved_on_host(conn: &Connection, worker: WorkerId) -> Result<Capacity>
     .map_err(Error::from)
 }
 
+/// A change shows a revocation by any process, the host-local admin command included.
 pub fn revocations(conn: &Connection) -> Result<(i64, i64)> {
     Ok(conn
         .prepare_cached(
@@ -1489,6 +1450,7 @@ fn give_back(
         .execute(params![job.as_bytes(), tenant.as_bytes()])?;
     tx.prepare_cached("UPDATE attempts SET released_ms = ?2 WHERE id = ?1")?
         .execute(params![attempt.as_bytes(), now.0])?;
+    // Placement passes a cancelled job over, so in the queue it would wait until the queue timeout.
     if current.cancel_requested {
         next = jobs::transition(
             tx,
@@ -1668,6 +1630,7 @@ pub fn renew(
     Ok((until, stop))
 }
 
+/// Judged by the stored run spec, never by what the worker says it published.
 fn due_coverage(
     tx: &Transaction<'_>,
     spec: &sentinel_pipeline::RunSpec,
@@ -1709,6 +1672,8 @@ fn due_coverage(
     Ok((missing, required_lost))
 }
 
+/// Ends or advances an attempt with everything that follows from it. `logs` is asked under the writer transaction and
+/// can wait for a log's flush there: on a path that runs often, ask before the transaction and pass `None`.
 pub fn finish(
     tx: &Transaction<'_>,
     attempt: AttemptId,
@@ -1815,6 +1780,8 @@ pub enum Cancelled {
     AlreadyTerminal,
 }
 
+/// A started job stays its worker's until that reports. A cancelled job cannot be rerun; only a re-request on GitHub
+/// clears the flag.
 pub fn cancel(
     tx: &Transaction<'_>,
     tenant: TenantId,
@@ -1873,6 +1840,7 @@ pub fn cancel_run(
     Ok(count)
 }
 
+/// Asked on every heartbeat until the worker reports, so a push or an answer that got lost changes nothing.
 pub fn cancel_requested(
     conn: &Connection,
     worker: WorkerId,
@@ -1947,6 +1915,8 @@ pub fn expired_scoped(
     Ok(out)
 }
 
+/// Ends the job; it is never queued again, because what the attempt already did is unknown.
+///
 /// The deadline is re-checked here, in the same transaction as the transition, so a renewal
 /// that committed after the sweep read the lease as due wins.
 pub fn expire(
@@ -2017,6 +1987,8 @@ pub fn lapse_due(
     })
 }
 
+/// A restarted worker gives up what its previous process held. An acknowledged attempt may have run, so its job ends
+/// and is not queued again.
 pub fn abandon(
     tx: &Transaction<'_>,
     worker: WorkerId,
@@ -2063,6 +2035,8 @@ pub struct Reconciled {
     pub error: Option<&'static str>,
 }
 
+/// Settles what time alone decided while no controller ran. It has to run before any worker can connect. An attempt
+/// whose lease still holds is left alone: its worker may come back and go on.
 pub fn reconcile_startup(
     tx: &Transaction<'_>,
     now: UnixMillis,
@@ -2159,11 +2133,13 @@ pub fn report(
         return Err(Error::NotFound);
     };
     let event = match event {
+        // The worker ended the attempt on its own: only a cancel that somebody asked for is recorded as one.
         Event::Failed(FailureClass::Canceled) if !cancel_requested => {
             Event::Failed(FailureClass::Runtime)
         }
         event => event,
     };
+    // Dropped before the transition: an error after it would roll a finished job back and leave it to its lease.
     let summary = summary.filter(|s| s.len() <= MAX_SUMMARY_BYTES);
     let next = finish(tx, attempt, Actor::Worker(fence), event, now, logs)?;
     if let Some(summary) = summary
@@ -2462,6 +2438,8 @@ pub fn cache_scope(
     ))
 }
 
+/// Holds after the attempt was released, so that a late log end still completes the log. Artifacts are part of the
+/// verdict and need [`is_held`].
 pub fn attempt_log_scope(
     conn: &Connection,
     worker: WorkerId,
@@ -2644,6 +2622,8 @@ fn effective_state(states: &[(JobId, JobState)], by_failure: &[bool], index: usi
     }
 }
 
+/// Jobs skipped because something before them failed count as failed for those behind them, so a skip never hides a
+/// failure.
 fn failure_skips(
     states: &[(JobId, JobState)],
     spec: &sentinel_pipeline::RunSpec,
@@ -2815,7 +2795,7 @@ macro_rules! waiting_columns {
                 j.memory_bytes, j.disk_bytes, j.cancel_requested, j.arch, j.labels,
                 j.image_digest, j.image_platform IS NOT NULL,
                 j.concurrency_group IS NOT NULL, j.pull_request, j.spec_index,
-                j.requires_secret_delivery, j.runtime, j.locks, j.name
+                j.runtime, j.locks, j.name
          FROM jobs j "
     };
 }
@@ -2885,8 +2865,7 @@ fn waiting_row(tenant: TenantId, r: &rusqlite::Row<'_>) -> rusqlite::Result<Resu
         r.get::<_, Vec<u8>>(10)?,
         r.get::<_, bool>(14)?,
         r.get::<_, i64>(15)?,
-        r.get::<_, bool>(16)?,
-        r.get::<_, i64>(17)?,
+        r.get::<_, i64>(16)?,
     );
     let (state, cancel, resolved, grouped) = (
         r.get::<_, i64>(4)?,
@@ -2894,22 +2873,13 @@ fn waiting_row(tenant: TenantId, r: &rusqlite::Row<'_>) -> rusqlite::Result<Resu
         r.get::<_, bool>(12)?,
         r.get::<_, bool>(13)?,
     );
-    let locks = r.get::<_, i64>(18)?;
-    let name = r.get(19)?;
+    let locks = r.get::<_, i64>(17)?;
+    let name = r.get(18)?;
     Ok((|| {
         let job = JobId::from_bytes(job).map_err(|_| Error::Corrupt("job_id"))?;
         let run = RunId::from_bytes(run).map_err(|_| Error::Corrupt("run_id"))?;
-        let (
-            cpu_millis,
-            memory_bytes,
-            disk_bytes,
-            arch,
-            labels,
-            pull_request,
-            spec_index,
-            requires_secret_delivery,
-            runtime,
-        ) = pick;
+        let (cpu_millis, memory_bytes, disk_bytes, arch, labels, pull_request, spec_index, runtime) =
+            pick;
         Ok(Waiting {
             job,
             name,
@@ -2935,7 +2905,6 @@ fn waiting_row(tenant: TenantId, r: &rusqlite::Row<'_>) -> rusqlite::Result<Resu
                 arch,
                 labels,
                 pull_request,
-                requires_secret_delivery,
                 runtime,
                 queued_ms: queued.unwrap_or(0),
                 priority: 0,
@@ -2945,6 +2914,7 @@ fn waiting_row(tenant: TenantId, r: &rusqlite::Row<'_>) -> rusqlite::Result<Resu
     })())
 }
 
+/// Asks placement's own questions, so its answer changes with placement.
 struct Explainer<'c> {
     conn: &'c Connection,
     tenant: TenantId,
@@ -3039,21 +3009,6 @@ impl<'c> Explainer<'c> {
             Some(workers) => workers,
             None => pool_workers(self.conn, self.tenant)?,
         };
-        if pick.requires_secret_delivery
-            && !workers.iter().any(|(_, facts)| {
-                facts.secret_delivery
-                    && pick
-                        .arch
-                        .as_deref()
-                        .is_none_or(|arch| arch == facts.arch.as_str())
-                    && labels_subset(&pick.labels, &facts.labels)
-            })
-        {
-            self.workers = Some(workers);
-            return Ok(WaitReason::Policy(
-                "no matching worker supports secret delivery",
-            ));
-        }
         let reason = self.against(&workers, pick);
         self.workers = Some(workers);
         reason
@@ -3066,9 +3021,6 @@ impl<'c> Explainer<'c> {
         let (mut draining_fit, mut offline_fit) = (false, false);
         let (mut any_connected, mut held_fairness, mut held_locality) = (false, false, false);
         for (id, facts) in workers {
-            if pick.requires_secret_delivery && !facts.secret_delivery {
-                continue;
-            }
             let arch_matches = pick
                 .arch
                 .as_deref()
@@ -3095,7 +3047,7 @@ impl<'c> Explainer<'c> {
             }
             fits_compute = true;
             best_disk = best_disk.max(facts.disk_bytes);
-            if pick.disk_bytes > 0 && facts.disk_reported && facts.disk_bytes < pick.disk_bytes {
+            if facts.disk_bytes < pick.disk_bytes {
                 continue;
             }
             fits_disk = true;
@@ -3118,9 +3070,7 @@ impl<'c> Explainer<'c> {
             };
             let fits_now = free.cpu_millis >= pick.cpu_millis
                 && free.memory_bytes >= pick.memory_bytes
-                && (pick.disk_bytes == 0
-                    || !facts.disk_reported
-                    || free.disk_bytes >= pick.disk_bytes);
+                && (pick.disk_bytes == 0 || free.disk_bytes >= pick.disk_bytes);
             if !fits_now {
                 continue;
             }
@@ -3284,7 +3234,11 @@ mod tests {
 
     const STATEMENTS: &[(&str, &str, &str)] = &[
         ("candidate page", CANDIDATES_SQL, "jobs_ready_repo"),
-        ("candidate page group check", CANDIDATES_SQL, "jobs_conc"),
+        (
+            "candidate page group check",
+            CANDIDATES_SQL,
+            "jobs_live_group",
+        ),
         (
             "pull-request candidate page",
             PR_CANDIDATES_SQL,
@@ -3304,7 +3258,7 @@ mod tests {
         ("queued page", QUEUED_PAGE_SQL, "jobs_waiting"),
         ("blocked page", BLOCKED_PAGE_SQL, "jobs_waiting"),
         ("waiting count", WAITING_COUNT_SQL, "jobs_waiting"),
-        ("group held", GROUP_HELD_SQL, "jobs_conc"),
+        ("group held", GROUP_HELD_SQL, "jobs_live_group"),
         ("prefetch head", PREFETCH_HEAD_SQL, "jobs_queued_since"),
     ];
 
@@ -3422,8 +3376,8 @@ mod tests {
                         fingerprint: Secret::generate().digest(),
                         name: "w",
                         negotiated: Negotiated {
-                            protocol: ProtocolVersion(7),
-                            capabilities: Capabilities::REQUIRED,
+                            protocol: ProtocolVersion(1),
+                            capabilities: Capabilities::REQUIRED.union(Capabilities::OS_LINUX),
                             arch: Arch::X86_64,
                         },
                     },
@@ -3470,11 +3424,9 @@ mod tests {
             ":arch": "x86_64",
             ":cpu": 8_000i64,
             ":memory": 8i64 << 30,
-            ":disk_reported": 1i64,
             ":disk": 64i64 << 30,
             ":labels": Vec::<u8>::new(),
-            ":worker_secret_delivery": 0i64,
-            ":worker_runtime": 0i64,
+            ":worker_runtime": 1024i64,
         };
         let page = named_params! {
             ":tenant": tenant.as_bytes(),
@@ -3482,11 +3434,9 @@ mod tests {
             ":arch": "x86_64",
             ":cpu": 8_000i64,
             ":memory": 8i64 << 30,
-            ":disk_reported": 1i64,
             ":disk": 64i64 << 30,
             ":labels": Vec::<u8>::new(),
-            ":worker_secret_delivery": 0i64,
-            ":worker_runtime": 0i64,
+            ":worker_runtime": 1024i64,
             ":after_priority": i64::MIN,
             ":after_queued": i64::MIN,
             ":after_seq": i64::MIN,

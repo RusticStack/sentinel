@@ -154,7 +154,7 @@ test("a list that could not be read is not an empty list", async ({ page, fake }
 test("a place or repository that the controller does not know is not found", async ({ page }) => {
   for (const address of ["/runs?after=made-up", "/runs?repository=acme/not-mine"]) {
     await page.goto(address);
-    await expect(page.getByRole("heading", { name: "Nothing here that you can see" })).toBeVisible();
+    await expect(page.getByRole("heading", { name: "There is no such page, or you may not see it" })).toBeVisible();
   }
 });
 

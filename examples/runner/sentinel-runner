@@ -1,5 +1,5 @@
 #!/bin/sh
-# Runner mode's entry point (docs/runner-mode.md#the-configuration-is-a-credential): the worker execs
+# Runner mode's entry point (docs/runner-mode.md#what-a-job-gets): the worker execs
 # this with exactly one line of the just-in-time configuration on standard input and nothing else —
 # no arguments, no environment value, no terminal and no host file.
 set -eu

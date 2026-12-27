@@ -1,7 +1,6 @@
 use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
-    net::{IpAddr, Ipv4Addr, Ipv6Addr},
     sync::{Mutex, OnceLock},
     time::{Duration, Instant},
 };
@@ -11,6 +10,7 @@ use sentinel_core::{
     UnixMillis,
     auth::{Audience, Scopes},
 };
+use sentinel_intake::outbound::PublicResolver;
 use sentinel_protocol::oauth::{
     GRANT_AUTHORIZATION_CODE, GRANT_DEVICE_CODE, GRANT_REFRESH_TOKEN, OAuthErrorCode,
 };
@@ -19,10 +19,7 @@ use sentinel_store::oauth::{
 };
 use serde::Deserialize;
 use serde_json::json;
-use ureq::unversioned::{
-    resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver},
-    transport::{DefaultConnector, NextTimeout},
-};
+use ureq::unversioned::transport::DefaultConnector;
 use url::{Host, Url};
 
 use super::{Budget, admit, error, error_status, no_cache};
@@ -262,65 +259,6 @@ fn valid_redirects(uris: &[String]) -> bool {
     let mut unique = HashSet::with_capacity(uris.len());
     uris.iter()
         .all(|uri| valid_redirect_uri(uri) && unique.insert(uri))
-}
-
-#[derive(Debug, Default)]
-struct PublicResolver {
-    system: DefaultResolver,
-}
-
-impl Resolver for PublicResolver {
-    fn resolve(
-        &self,
-        uri: &ureq::http::Uri,
-        config: &ureq::config::Config,
-        timeout: NextTimeout,
-    ) -> Result<ResolvedSocketAddrs, ureq::Error> {
-        let addresses = self.system.resolve(uri, config, timeout)?;
-        if addresses.is_empty() || addresses.iter().any(|addr| !public_ip(addr.ip())) {
-            return Err(ureq::Error::HostNotFound);
-        }
-        Ok(addresses)
-    }
-}
-
-fn public_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(ip) => public_ipv4(ip),
-        IpAddr::V6(ip) => public_ipv6(ip),
-    }
-}
-
-fn public_ipv4(ip: Ipv4Addr) -> bool {
-    let [a, b, c, d] = ip.octets();
-    !(ip.is_private()
-        || ip.is_loopback()
-        || ip.is_link_local()
-        || ip.is_multicast()
-        || ip.is_broadcast()
-        || ip.is_unspecified()
-        || a == 0
-        || a >= 240
-        || (a == 100 && (64..=127).contains(&b))
-        || (a == 192 && b == 0 && c == 0)
-        || (a == 192 && b == 0 && c == 2)
-        || (a == 192 && b == 88 && c == 99)
-        || (a == 198 && b == 18)
-        || (a == 198 && b == 19)
-        || (a == 198 && b == 51 && c == 100)
-        || (a == 203 && b == 0 && c == 113)
-        || (a == 255 && b == 255 && c == 255 && d == 255))
-}
-
-fn public_ipv6(ip: Ipv6Addr) -> bool {
-    let [a, b, ..] = ip.segments();
-    a & 0xe000 == 0x2000
-        && !(a == 0x2001 && b < 0x0200)
-        && !(a == 0x2001 && b == 0x0db8)
-        && a != 0x2002
-        && a != 0x3fff
-        && !ip.is_unspecified()
-        && !ip.is_loopback()
 }
 
 const METADATA_TIMEOUT: Duration = Duration::from_secs(2);
@@ -809,27 +747,6 @@ mod tests {
             "https://vscode.dev/redirect".to_owned(),
             "https://vscode.dev/redirect".to_owned(),
         ]));
-    }
-
-    #[test]
-    fn network_filter_rejects_reserved_addresses_and_pins_public_only() {
-        for ip in [
-            "127.0.0.1",
-            "10.1.2.3",
-            "100.64.0.1",
-            "192.0.2.4",
-            "198.18.0.1",
-            "203.0.113.2",
-            "::1",
-            "fc00::1",
-            "fe80::1",
-            "2001:db8::1",
-            "::ffff:127.0.0.1",
-        ] {
-            assert!(!public_ip(ip.parse().unwrap()), "{ip}");
-        }
-        assert!(public_ip("8.8.8.8".parse().unwrap()));
-        assert!(public_ip("2001:4860:4860::8888".parse().unwrap()));
     }
 
     #[test]

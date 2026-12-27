@@ -4,7 +4,7 @@
 use rusqlite::Connection;
 use sentinel_auth::sealed::Key;
 use sentinel_core::{
-    MigrationPermissions, RepoId, RunnerPermissions, TenantId, UnixMillis, UserId,
+    InstallationId, RepoId, RunnerPermissions, TenantId, UnixMillis, UserId, WritePermissions,
     auth::{Namespace, Permissions, Principal},
 };
 use sentinel_protocol::source::{Binding, Credential};
@@ -15,7 +15,7 @@ use sentinel_store::{
     registration::Authority,
     sources::{self, Update},
     sources_forge,
-    workflows::{self, Step},
+    workflows::{self, Change, Step},
 };
 
 const NOW: UnixMillis = UnixMillis(1_000);
@@ -65,7 +65,7 @@ fn fixture() -> Fixture {
     }
 }
 
-fn snapshot(expected: u64, migration: MigrationPermissions) -> sources_forge::Snapshot<'static> {
+fn snapshot(expected: u64, write: WritePermissions) -> sources_forge::Snapshot<'static> {
     sources_forge::Snapshot {
         external_id: EXTERNAL,
         account_id: ACCOUNT,
@@ -74,15 +74,15 @@ fn snapshot(expected: u64, migration: MigrationPermissions) -> sources_forge::Sn
         suspended: false,
         permissions_valid: true,
         runner: RunnerPermissions::NONE,
-        migration,
+        write,
         expected,
     }
 }
 
 /// Binds the repository through an installation that grants these.
-fn bind(f: &mut Fixture, migration: MigrationPermissions) {
+fn bind(f: &mut Fixture, write: WritePermissions) {
     let tx = f.conn.transaction().unwrap();
-    let id = sources_forge::refresh(&tx, snapshot(0, migration), NOW).unwrap();
+    let id = sources_forge::refresh(&tx, snapshot(0, write), NOW).unwrap();
     sentinel_store::registration::bind_installation_trusted(&tx, id, f.tenant, NOW).unwrap();
     let binding = Binding {
         remote: "https://github.com/account/app.git".into(),
@@ -111,7 +111,7 @@ fn bind(f: &mut Fixture, migration: MigrationPermissions) {
 
 /// The installation webhook's own path: the delivery queues a refresh, and the lane applies the
 /// snapshot GitHub reports through `github_events::apply_installation`.
-fn reported(f: &mut Fixture, migration: MigrationPermissions) {
+fn reported(f: &mut Fixture, write: WritePermissions) {
     let tx = f.conn.transaction().unwrap();
     let id: [u8; 16] = tx
         .query_row(
@@ -120,7 +120,7 @@ fn reported(f: &mut Fixture, migration: MigrationPermissions) {
             |r| r.get(0),
         )
         .unwrap();
-    github_events::schedule(&tx, &id, 0, NOW).unwrap();
+    github_events::schedule(&tx, InstallationId::from_bytes(id).unwrap(), NOW).unwrap();
     tx.commit().unwrap();
     let work = github_events::due(&f.conn, NOW).unwrap().unwrap();
     let expected = github_events::install_target(&f.conn, &work.id)
@@ -128,7 +128,8 @@ fn reported(f: &mut Fixture, migration: MigrationPermissions) {
         .unwrap()
         .expected;
     let tx = f.conn.transaction().unwrap();
-    github_events::apply_installation(&tx, &work, snapshot(expected, migration), &[], NOW).unwrap();
+    github_events::apply_installation(&tx, &work, snapshot(expected, write), &[], false, NOW)
+        .unwrap();
     tx.commit().unwrap();
 }
 fn missing(f: &Fixture) -> Result<&'static [&'static str], Error> {
@@ -139,14 +140,14 @@ fn missing(f: &Fixture) -> Result<&'static [&'static str], Error> {
 fn a_permission_withdrawn_on_github_is_missing_at_the_next_look() {
     let mut f = fixture();
     assert!(matches!(missing(&f), Err(Error::NotFound)));
-    bind(&mut f, MigrationPermissions::NONE);
+    bind(&mut f, WritePermissions::NONE);
     assert_eq!(
         missing(&f).unwrap(),
         ["contents", "pull_requests", "workflows"]
     );
-    reported(&mut f, MigrationPermissions::ALL);
+    reported(&mut f, WritePermissions::ALL);
     assert!(missing(&f).unwrap().is_empty());
-    reported(&mut f, MigrationPermissions::grants(true, true, false));
+    reported(&mut f, WritePermissions::grants(true, true, false));
     assert_eq!(missing(&f).unwrap(), ["workflows"]);
     // Another tenant learns nothing about the repository.
     assert!(matches!(
@@ -158,19 +159,18 @@ fn a_permission_withdrawn_on_github_is_missing_at_the_next_look() {
 #[test]
 fn removing_the_app_leaves_nothing_to_write_through() {
     let mut f = fixture();
-    bind(&mut f, MigrationPermissions::ALL);
+    bind(&mut f, WritePermissions::ALL);
     let id: [u8; 16] = f
         .conn
         .query_row("SELECT id FROM installations", [], |r| r.get(0))
         .unwrap();
     let work = github_events::Refresh {
         id,
-        kind: 0,
         seq: 0,
         attempts: 0,
     };
     let tx = f.conn.transaction().unwrap();
-    github_events::installation_gone(&tx, &work, &id).unwrap();
+    github_events::installation_gone(&tx, &work, NOW).unwrap();
     tx.commit().unwrap();
     assert!(matches!(missing(&f), Err(Error::NotFound)));
 }
@@ -179,15 +179,27 @@ fn removing_the_app_leaves_nothing_to_write_through() {
 fn every_step_is_its_own_row_with_the_person_who_asked() {
     let mut f = fixture();
     let steps = [
-        Step::Requested,
-        Step::Opened,
-        Step::Updated,
-        Step::Refused,
-        Step::Failed,
+        (
+            Change::RunnerLabels,
+            Step::Requested,
+            "runner_labels_requested",
+        ),
+        (Change::RunnerLabels, Step::Opened, "runner_labels_opened"),
+        (
+            Change::FirstPipeline,
+            Step::Updated,
+            "first_pipeline_updated",
+        ),
+        (
+            Change::FirstPipeline,
+            Step::Refused,
+            "first_pipeline_refused",
+        ),
+        (Change::RunnerLabels, Step::Failed, "runner_labels_failed"),
     ];
     let tx = f.conn.transaction().unwrap();
-    for step in steps {
-        workflows::record(&tx, f.tenant, f.repo, f.owner.user, step, NOW).unwrap();
+    for (change, step, _) in steps {
+        workflows::record(&tx, f.tenant, f.repo, f.owner.user, change, step, NOW).unwrap();
     }
     tx.commit().unwrap();
     let rows: Vec<(String, Vec<u8>)> = f
@@ -199,8 +211,8 @@ fn every_step_is_its_own_row_with_the_person_who_asked() {
         .collect::<Result<_, _>>()
         .unwrap();
     assert_eq!(rows.len(), steps.len());
-    for ((action, actor), step) in rows.iter().zip(steps) {
-        assert_eq!(action, step.as_str());
+    for ((action, actor), (_, _, written)) in rows.iter().zip(steps) {
+        assert_eq!(action, written);
         assert_eq!(actor, f.owner.user.as_bytes());
     }
 }

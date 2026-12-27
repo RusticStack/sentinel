@@ -6,7 +6,7 @@ export function Section({ title, aside, id, className, children }: { title: stri
   const heading = id ?? title.toLowerCase().replaceAll(/[^a-z0-9]+/g, "-");
   return (
     <section aria-labelledby={heading} className={cn("not-first:border-t", className)}>
-      <div className="flex min-h-10 items-center justify-between gap-4 px-(--gutter)">
+      <div className="flex min-h-10 items-center justify-between gap-4 px-(--gutter) py-1">
         <h2 id={heading} className="min-w-0 truncate text-sm font-medium">
           {title}
         </h2>

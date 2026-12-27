@@ -2169,10 +2169,8 @@ mod secret_runtime {
             worker: worker_id,
             hello: Hello {
                 protocol_min: ProtocolVersion(1),
-                protocol_max: ProtocolVersion(10),
-                capabilities: Capabilities(
-                    Capabilities::REQUIRED.0 | Capabilities::SECRET_DELIVERY.0,
-                ),
+                protocol_max: sentinel_protocol::negotiate::SUPPORTED_MAX,
+                capabilities: Capabilities::REQUIRED.union(Capabilities::OS_LINUX),
                 arch: Arch::X86_64,
                 software: "test".into(),
             },

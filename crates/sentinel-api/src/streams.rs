@@ -4,6 +4,9 @@
 //! ends. One thread serves every stream: it sleeps until a commit, stored log output, a socket or a timer needs it,
 //! reads the store once for all of them, and sends each what it lacks. Between events a stream is a socket and one
 //! `Stream`: no thread, no buffer, no handler permit, no database reader and no open file.
+//!
+//! What changed for the streams of lists is not read at all: the store's writer notes it ([`sentinel_store::touched`]),
+//! and what each of their readers may know of is kept until somebody's access changes.
 
 mod poll;
 
@@ -17,22 +20,24 @@ use std::{
         Arc, Mutex, MutexGuard,
         atomic::{AtomicBool, Ordering},
     },
-    thread::{self, JoinHandle},
+    thread::JoinHandle,
     time::{Duration, Instant},
 };
 
 use sentinel_core::{
     AttemptId, JobId, RepoId, RunId, TenantId, UnixMillis, UserId,
-    auth::{Permissions, Scopes},
+    auth::{Permissions, Principal, Scopes},
 };
 use sentinel_protocol::{
     error::{ApiError, ErrorCode},
     logs::Frame,
 };
 use sentinel_store::{
-    Connection, Error as StoreError, Store, Wake, auth as authz,
+    Changes, Connection, Error as StoreError, Store, Wake, auth as authz,
     logs::{Followed, LogStore, Position},
+    objects::Objects,
     retention, status,
+    touched::{self, Mark, Print, Reach, Scope},
 };
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -58,6 +63,8 @@ pub(crate) struct Tune {
     pub recheck: Duration,
     /// How long after its attempt ended a log may still arrive without a word about it.
     pub grace: Duration,
+    /// The shortest time between two `changed` events of one stream.
+    pub join: Duration,
 }
 
 impl Tune {
@@ -68,6 +75,7 @@ impl Tune {
         rest: Duration::from_millis(20),
         recheck: Duration::from_secs(1),
         grace: Duration::from_secs(10),
+        join: Duration::from_secs(1),
     };
 }
 
@@ -90,13 +98,12 @@ pub(crate) struct Opening {
     pub _slot: Slot,
     pub who: Presented,
     pub scope: Scopes,
-    pub tenant: TenantId,
-    pub repo: RepoId,
     pub subject: Subject,
 }
 
 pub(crate) enum Subject {
     Run {
+        place: Place,
         run: RunId,
         /// The version the client has.
         version: Option<u64>,
@@ -109,9 +116,116 @@ pub(crate) enum Subject {
         attempt: AttemptId,
         at: UnixMillis,
     },
+    Lists(Lists),
+}
+
+/// Where the run of a stream is.
+pub(crate) type Place = (TenantId, RepoId);
+
+/// Everything the reader sees of an organization, or of all of theirs, told by its kinds of change.
+pub(crate) struct Lists {
+    tenant: Option<String>,
+    principal: Principal,
+    reach: Arc<Reach>,
+    /// Of everything the principal may read, whatever the stream was narrowed to.
+    reader: Print,
+    /// The id the client had last.
+    resume: Option<String>,
+    /// Changes up to here are not told: they are older than the stream.
+    since: u64,
+    /// Kinds that changed and were not told yet, and the place of the newest change.
+    owed: u8,
+    at: u64,
+    /// When the next event may go out.
+    next: Instant,
+}
+
+impl Lists {
+    pub(crate) fn open(
+        store: &Store,
+        principal: Principal,
+        tenant: Option<String>,
+        resume: Option<String>,
+    ) -> Result<Lists, StoreError> {
+        // Before the reach is read, so that a change of it is not missed.
+        let since = store.touched().now();
+        let mut read = Reaches::new();
+        let (reach, reader) =
+            store.read(|c| reaches(c, store, principal, tenant.as_deref(), &mut read))?;
+        Ok(Lists {
+            tenant,
+            principal,
+            reach,
+            reader,
+            resume,
+            since,
+            owed: 0,
+            at: 0,
+            next: Instant::now(),
+        })
+    }
+}
+
+/// The reaches read in one pass: tabs of one person share theirs.
+type Reaches = HashMap<(Principal, Option<String>), (Arc<Reach>, Print)>;
+
+/// What the principal may read of that organization, and the print of all they may read.
+fn reaches(
+    conn: &Connection,
+    store: &Store,
+    principal: Principal,
+    slug: Option<&str>,
+    read: &mut Reaches,
+) -> Result<(Arc<Reach>, Print), StoreError> {
+    let key = (principal, slug.map(str::to_owned));
+    if let Some(known) = read.get(&key) {
+        return Ok(known.clone());
+    }
+    let found = match slug {
+        None => {
+            let all = Reach::of(conn, principal)?;
+            let print = store.touched().print(&all);
+            (Arc::new(all), print)
+        }
+        Some(slug) => {
+            let tenant = Some(authz::member_tenant_by_slug(conn, principal, slug)?);
+            let (_, print) = reaches(conn, store, principal, None, read)?;
+            (
+                Arc::new(Reach::of(
+                    conn,
+                    Principal {
+                        tenant,
+                        ..principal
+                    },
+                )?),
+                print,
+            )
+        }
+    };
+    read.insert(key, found.clone());
+    Ok(found)
+}
+
+/// Where the principal's lists stand now, for the `Last-Event-ID` of a stream opened after they were read.
+pub(crate) fn position(store: &Store, principal: Principal) -> Result<String, StoreError> {
+    let touched = store.touched();
+    let reach = store.read(|c| Reach::of(c, principal))?;
+    Ok(touched.position(touched.newest(&reach), touched.print(&reach)))
+}
+
+fn kinds(bits: u8) -> Vec<&'static str> {
+    let names = [
+        (touched::RUNS, "runs"),
+        (touched::QUEUE, "queue"),
+        (touched::WORKERS, "workers"),
+        (touched::REPOSITORIES, "repositories"),
+    ];
+    let of = names.into_iter().filter(|(kind, _)| bits & kind != 0);
+    of.map(|(_, name)| name).collect()
 }
 
 pub(crate) struct LogTail {
+    place: Place,
     run: RunId,
     job: JobId,
     attempt: AttemptId,
@@ -129,11 +243,13 @@ pub(crate) struct LogTail {
 impl LogTail {
     /// `at` is where the log stood at admission, `None` when it held nothing yet.
     pub(crate) fn new(
+        place: Place,
         (run, job, attempt): (RunId, JobId, AttemptId),
         after: u64,
         at: Option<Position>,
     ) -> LogTail {
         LogTail {
+            place,
             run,
             job,
             attempt,
@@ -309,7 +425,7 @@ struct Stream {
     pace: Pace,
     /// Since when the client has not taken a byte that was offered.
     blocked: Option<Instant>,
-    /// A look at the runs passed this stream over because it still had something to send.
+    /// A look passed this stream over because it still had something to send.
     passed: bool,
     spoke: Instant,
 }
@@ -384,7 +500,7 @@ impl Stream {
 
     fn wants(&self, run: RunId, logs: bool, now: status::RunVersion) -> bool {
         self.idle()
-            && matches!(self.open.subject, Subject::Run { run: r, version, logs: l }
+            && matches!(self.open.subject, Subject::Run { run: r, version, logs: l, .. }
                 if r == run && l == logs && (now.finished || version != Some(now.version)))
     }
 }
@@ -424,7 +540,12 @@ pub(crate) struct Streams {
 }
 
 impl Streams {
-    pub(crate) fn start(store: Arc<Store>, logs: Arc<LogStore>, tune: Tune) -> io::Result<Streams> {
+    pub(crate) fn start(
+        store: Arc<Store>,
+        logs: Arc<LogStore>,
+        objects: Arc<Objects>,
+        tune: Tune,
+    ) -> io::Result<Streams> {
         let (poller, waker) = poll::Poller::new()?;
         let shared = Arc::new(Shared {
             closing: AtomicBool::new(false),
@@ -435,10 +556,12 @@ impl Streams {
         let wake: Arc<Wake> = Arc::new(move || waker.wake());
         store.changes().watch(&wake);
         logs.changes().watch(&wake);
+        store.touched().changes().watch(&wake);
         let now = Instant::now();
         let mut server = Server {
             store,
             logs,
+            objects,
             tune,
             shared: Arc::clone(&shared),
             poller,
@@ -450,14 +573,17 @@ impl Streams {
             next_look: now,
             vetted: now,
             vetted_commits: 0,
+            readers_vetted: now,
+            access: false,
+            marks: Vec::new(),
+            touches: 0,
+            paused: false,
         };
-        let thread = thread::Builder::new()
-            .name("sentinel-api-streams".into())
-            .spawn(move || {
-                // Whatever ends the thread, nobody is admitted to a stream it would not serve.
-                let _closed = Closed(Arc::clone(&server.shared));
-                server.run();
-            })?;
+        let thread = sentinel_core::vital::spawn("sentinel-api-streams", move || {
+            // Whatever ends the thread, nobody is admitted to a stream it would not serve.
+            let _closed = Closed(Arc::clone(&server.shared));
+            server.run();
+        })?;
         Ok(Streams {
             shared,
             thread: Mutex::new(Some(thread)),
@@ -561,6 +687,8 @@ impl Drop for Closed {
 
 enum Verdict {
     Keep,
+    /// The reader of lists stands, and may read this.
+    Reach(Principal, Arc<Reach>, Print),
     Refuse(ApiError),
     /// The attempt is over and its log has no end yet.
     Overdue,
@@ -570,6 +698,7 @@ enum Verdict {
 struct Server {
     store: Arc<Store>,
     logs: Arc<LogStore>,
+    objects: Arc<Objects>,
     tune: Tune,
     shared: Arc<Shared>,
     poller: poll::Poller,
@@ -585,6 +714,17 @@ struct Server {
     /// When every stream's access was last confirmed, and the store's generation then.
     vetted: Instant,
     vetted_commits: u64,
+    /// The same for the streams of lists. What ends one of them is itself told as a change, so they are asked again when
+    /// that happens and at the heartbeat, not after every commit.
+    readers_vetted: Instant,
+    /// Somebody's access changed since: nothing is told to a list before everybody's was asked again.
+    access: bool,
+    /// What changed and was not told yet.
+    marks: Vec<Mark>,
+    /// The generation of `Store::touched` at the last look.
+    touches: u64,
+    /// Placement stood still for want of room at the last look.
+    paused: bool,
 }
 
 impl Server {
@@ -618,19 +758,34 @@ impl Server {
             return (None, false);
         }
         let mut until = self.vet_due().max(self.next_look);
-        let (mut pending, mut tails, mut blocked) = (self.again, false, false);
+        let (mut pending, mut tails, mut blocked) = (self.again || self.access, false, false);
+        let mut listening = false;
+        let now = Instant::now();
         for stream in self.streams.values() {
             until = until.min(stream.due(&self.tune));
             blocked |= stream.blocked.is_some();
-            if let Subject::Log(log) = &stream.open.subject {
-                tails = true;
-                pending |= log.more && stream.idle();
+            match &stream.open.subject {
+                Subject::Log(log) => {
+                    tails = true;
+                    pending |= log.more && stream.idle();
+                }
+                // Until its next event may go out a stream need not hear of changes: a burst wakes this thread once a
+                // second when everybody who may know of it was just told.
+                Subject::Lists(lists) if lists.next > now => {
+                    until = until.min(lists.next.max(self.next_look));
+                }
+                Subject::Lists(lists) => {
+                    listening = true;
+                    pending |= lists.owed != 0 && stream.idle();
+                }
+                Subject::Run { .. } | Subject::Expired { .. } => {}
             }
         }
         // Armed before the generation is compared: a change from here on ends the sleep. While a look is due anyway
         // nothing is armed, so a burst of commits makes one wake and one look.
         pending = pending
-            || self.store.changes().arm() != self.commits
+            || (self.follows() && moved(self.store.changes(), self.commits))
+            || (listening && moved(self.store.touched().changes(), self.touches))
             || (tails && {
                 let appends = self.logs.changes().arm();
                 self.streams.values().any(|s| {
@@ -645,9 +800,16 @@ impl Server {
         (Some(until.saturating_duration_since(now)), blocked)
     }
 
+    /// Some stream is of a run or a log, which every commit may concern.
+    fn follows(&self) -> bool {
+        self.streams
+            .values()
+            .any(|s| !matches!(s.open.subject, Subject::Lists(_)))
+    }
+
     fn vet_due(&self) -> Instant {
         self.vetted
-            + if self.commits == self.vetted_commits {
+            + if self.commits == self.vetted_commits || !self.follows() {
                 self.tune.heartbeat
             } else {
                 self.tune.recheck
@@ -659,8 +821,24 @@ impl Server {
         if self.streams.is_empty() {
             // Access was confirmed at admission.
             self.vetted = Instant::now();
+            self.readers_vetted = self.vetted;
         }
-        for stream in new {
+        for mut stream in new {
+            if let Subject::Lists(lists) = &mut stream.open.subject {
+                let touched = self.store.touched();
+                lists.at = touched.newest(&lists.reach);
+                let known = lists
+                    .resume
+                    .take()
+                    .is_none_or(|id| touched.is_current(&id, &lists.reach, lists.reader));
+                // A change since the request came is told, although the client may read what it changed only later.
+                if !known || lists.at > lists.since {
+                    lists.owed = touched::ALL;
+                }
+                // It may have been taken off the store's hands before this stream was here.
+                self.access |= touched.access_changed_since(lists.since);
+                lists.since = lists.since.max(lists.at);
+            }
             self.last_id += 1;
             if self.poller.watch(&stream.socket, self.last_id).is_ok() {
                 self.streams.insert(self.last_id, stream);
@@ -678,10 +856,65 @@ impl Server {
                 self.next_look = now + STORE_RETRY;
             }
         }
-        if now >= self.vet_due() {
+        self.gather();
+        if self.access || now >= self.vet_due() {
             self.vet(now);
         }
+        if !self.access {
+            self.tell(now);
+        }
         self.tail(now);
+    }
+
+    /// Takes what changed. Without a stream of lists it stays with the store, joined.
+    fn gather(&mut self) {
+        let lists = |s: &Stream| matches!(s.open.subject, Subject::Lists(_));
+        if !self.streams.values().any(lists) {
+            self.marks.clear();
+            self.access = false;
+            return;
+        }
+        // Nothing tells when the room comes or goes: it is measured, here at least once in a heartbeat.
+        let paused = self.objects.admission().is_some_and(|a| !a.is_open());
+        if std::mem::replace(&mut self.paused, paused) != paused {
+            self.store.touched().placement();
+        }
+        // What a failed look left is told first: its access was not asked again yet, and it must not pile up.
+        if self.marks.is_empty() {
+            self.touches = self.store.touched().changes().generation();
+            self.store.touched().take(&mut self.marks);
+        }
+        self.access |= self.marks.iter().any(|mark| mark.scope == Scope::Access);
+    }
+
+    /// Tells every stream of lists the kinds of change its reader may know of.
+    fn tell(&mut self, now: Instant) {
+        for stream in self.streams.values_mut() {
+            let idle = stream.idle();
+            let Subject::Lists(lists) = &mut stream.open.subject else {
+                continue;
+            };
+            for mark in &self.marks {
+                if mark.at > lists.since && lists.reach.sees(&mark.scope) {
+                    lists.owed |= mark.kinds;
+                    lists.at = lists.at.max(mark.at);
+                }
+            }
+            if lists.owed == 0 || lists.next > now {
+                continue;
+            }
+            if !idle {
+                stream.passed = true;
+                continue;
+            }
+            let of = kinds(std::mem::take(&mut lists.owed));
+            lists.next = now + self.tune.join;
+            let id = self.store.touched().position(lists.at, lists.reader);
+            let mut batch = Batch::new(stream.chunked);
+            batch.event("changed", Some(&id), &json!({ "of": of }));
+            stream.queue(batch.finish(false), false, now);
+        }
+        self.marks.clear();
     }
 
     /// Sends every run stream the newest version of its run. A client that has not taken the last one is passed over:
@@ -698,10 +931,13 @@ impl Server {
         }
         let mut asked: Vec<(TenantId, RunId, bool)> = Vec::new();
         for stream in self.streams.values_mut() {
-            if let Subject::Run { run, logs, .. } = stream.open.subject {
+            if let Subject::Run {
+                place, run, logs, ..
+            } = stream.open.subject
+            {
                 stream.passed = !stream.idle();
                 if !stream.passed {
-                    asked.push((stream.open.tenant, run, logs));
+                    asked.push((place.0, run, logs));
                 }
             }
         }
@@ -782,10 +1018,18 @@ impl Server {
         let commits = self.store.changes().generation();
         let (wall, steady) = (UnixMillis::now(), UnixMillis::steady());
         let grace = self.tune.grace.as_millis() as i64;
+        let access = self.access;
+        let readers = access || now.duration_since(self.readers_vetted) >= self.tune.heartbeat;
         let verdicts = self.store.read(|c| {
+            let mut reaches = access.then(Reaches::new);
             self.streams
                 .iter()
-                .map(|(id, s)| Ok((*id, verdict(c, &s.open, wall, steady.0 - grace)?)))
+                .filter(|(_, s)| readers || !matches!(s.open.subject, Subject::Lists(_)))
+                .map(|(id, s)| {
+                    let over = steady.0 - grace;
+                    let verdict = verdict(c, &self.store, &s.open, wall, over, &mut reaches)?;
+                    Ok((*id, verdict))
+                })
                 .collect::<Result<Vec<_>, StoreError>>()
         });
         let Ok(verdicts) = verdicts else {
@@ -798,12 +1042,26 @@ impl Server {
             return;
         };
         (self.vetted, self.vetted_commits) = (now, commits);
+        if readers {
+            self.readers_vetted = now;
+            self.access = false;
+        }
         for (id, verdict) in verdicts {
             let Some(stream) = self.streams.get_mut(&id) else {
                 continue;
             };
             match verdict {
                 Verdict::Keep => {}
+                Verdict::Reach(principal, reach, reader) => {
+                    if let Subject::Lists(lists) = &mut stream.open.subject {
+                        let kinds = reach.since(&lists.reach);
+                        (lists.principal, lists.reach, lists.reader) = (principal, reach, reader);
+                        if kinds != 0 {
+                            lists.owed |= kinds;
+                            lists.at = self.store.touched().newest(&lists.reach);
+                        }
+                    }
+                }
                 // Half an event is on its way: nothing can be said, and nothing more may be sent.
                 Verdict::Refuse(_) if !stream.idle() => {
                     self.streams.remove(&id);
@@ -924,12 +1182,20 @@ impl Server {
     }
 }
 
-/// `over` is the latest end of an attempt whose log is late.
+/// Whether something changed since. Only if nothing did is the next change armed to end the sleep: one that is known
+/// already would let every commit until the next look wake this thread for nothing.
+fn moved(changes: &Changes, since: u64) -> bool {
+    changes.generation() != since || changes.arm() != since
+}
+
+/// `over` is the latest end of an attempt whose log is late. `known` is there when somebody's access changed.
 fn verdict(
     conn: &Connection,
+    store: &Store,
     open: &Opening,
     now: UnixMillis,
     over: i64,
+    known: &mut Option<Reaches>,
 ) -> Result<Verdict, StoreError> {
     let (principal, scopes) = match open.who.principal(conn, now) {
         Ok(found) => found,
@@ -944,8 +1210,26 @@ fn verdict(
     if !scopes.contains(open.scope) {
         return Ok(Verdict::Refuse(store_error(StoreError::Forbidden)));
     }
-    match authz::require_repo(conn, principal, open.repo, Permissions::READ) {
-        Ok(tenant) if tenant == open.tenant => {}
+    let (tenant, repo) = match &open.subject {
+        Subject::Run { place, .. } => *place,
+        Subject::Log(log) => log.place,
+        // Its one event is on its way.
+        Subject::Expired { .. } => return Ok(Verdict::Keep),
+        Subject::Lists(lists) => {
+            if known.is_none() && principal == lists.principal {
+                return Ok(Verdict::Keep);
+            }
+            let mut once = Reaches::new();
+            let read = known.as_mut().unwrap_or(&mut once);
+            return match reaches(conn, store, principal, lists.tenant.as_deref(), read) {
+                Ok((reach, reader)) => Ok(Verdict::Reach(principal, reach, reader)),
+                Err(StoreError::NotFound) => Ok(Verdict::Refuse(store_error(StoreError::NotFound))),
+                Err(e) => Err(e),
+            };
+        }
+    };
+    match authz::require_repo(conn, principal, repo, Permissions::READ) {
+        Ok(found) if found == tenant => {}
         Ok(_) | Err(StoreError::NotFound) => {
             return Ok(Verdict::Refuse(store_error(StoreError::NotFound)));
         }
@@ -1042,7 +1326,13 @@ mod tests {
             let grant = Grant::new(user, "test", P::READ);
             let granted = tokens::provision(&store, grant, UnixMillis::now()).unwrap();
             Hub {
-                streams: Streams::start(Arc::clone(&store), Arc::clone(&logs), tune).unwrap(),
+                streams: Streams::start(
+                    Arc::clone(&store),
+                    Arc::clone(&logs),
+                    Arc::new(Objects::open(dir.path()).unwrap()),
+                    tune,
+                )
+                .unwrap(),
                 _dir: dir,
                 store,
                 logs,
@@ -1077,9 +1367,7 @@ mod tests {
                 _slot: self.streams.admit(self.user).unwrap(),
                 who: Presented::of(Some(&self.secret), None).unwrap(),
                 scope: Scopes::LOGS_READ,
-                tenant: self.tenant,
-                repo: self.repo,
-                subject: Subject::Log(LogTail::new(self.log, 0, at)),
+                subject: Subject::Log(LogTail::new((self.tenant, self.repo), self.log, 0, at)),
             };
             let connection = Detached {
                 socket: listener.accept().unwrap().0,
@@ -1109,7 +1397,7 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(10);
         while !done() {
             assert!(Instant::now() < deadline, "{what}");
-            thread::sleep(Duration::from_millis(10));
+            std::thread::sleep(Duration::from_millis(10));
         }
     }
 

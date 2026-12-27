@@ -12,7 +12,7 @@ use std::{
 
 use sentinel_auth::secret::Secret;
 use sentinel_core::{
-    MigrationPermissions, RunnerPermissions, SessionId, TenantId, UnixMillis, UserId, auth::Scopes,
+    RunnerPermissions, SessionId, TenantId, UnixMillis, UserId, WritePermissions, auth::Scopes,
 };
 use sentinel_github::{
     app::{Answer, App, Current, Described, OrgRole},
@@ -271,7 +271,7 @@ fn runner_mode(state: &State, request: &mut Request, slug: &str) -> Route {
         .map_err(store_error)?;
     ok(json!({
         "enabled": enabled,
-        "classes": state.runner_classes.iter().map(ToString::to_string).collect::<Vec<_>>(),
+        "classes": state.store.settings().runners.classes,
         "missing": missing,
     }))
 }
@@ -432,7 +432,7 @@ fn refused_to_create(reason: &'static str) -> ApiError {
             "one-click setup needs the web interface at the root of public_url, without a path"
         }
         _ => {
-            "create master.key (sentinel admin key create) first: the App's credentials are sealed with it"
+            "master.key is missing, and the App's credentials are sealed with it; restart the controller, which makes one"
         }
     };
     err(ErrorCode::Conflict, message).with_detail("reason", reason)
@@ -680,6 +680,14 @@ fn mint_install(
     reason: Option<&str>,
 ) -> Result<(String, UnixMillis), ApiError> {
     let runtime = &state.github_app;
+    // Before GitHub is asked for the caller; judged again where the state is written.
+    state
+        .store
+        .read(|c| {
+            let tenant = authz::member_tenant_by_slug(c, who.principal, slug)?;
+            authz::require_tenant_admin(c, who.principal, tenant)
+        })
+        .map_err(store_error)?;
     if runtime.setup.current.get().is_none() {
         return Err(err(ErrorCode::Conflict, "no GitHub App is configured")
             .with_detail("reason", "not_configured"));
@@ -787,7 +795,7 @@ fn install(state: &State, request: &mut Request) -> Route {
             installed.suspended,
             installed.permissions_valid,
             RunnerPermissions::grants(installed.actions_read, installed.registers_runners),
-            MigrationPermissions::grants(
+            WritePermissions::grants(
                 installed.contents_write,
                 installed.pull_requests_write,
                 installed.workflows_write,
@@ -810,7 +818,7 @@ fn install(state: &State, request: &mut Request) -> Route {
                     suspended: observed.4,
                     permissions_valid: observed.5,
                     runner: observed.6,
-                    migration: observed.7,
+                    write: observed.7,
                 },
                 now,
             )?;

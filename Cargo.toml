@@ -64,3 +64,28 @@ panic = "unwind"
 strip = "debuginfo"
 # No build directory or account name in a shipped binary, and the same bytes from another checkout.
 trim-paths = "object"
+
+# Code that waits for a person or the network is built small.
+[profile.release.package]
+sentinel.opt-level = "s"
+sentinel-checks.opt-level = "s"
+sentinel-github.opt-level = "s"
+sentinel-mail.opt-level = "s"
+clap_builder.opt-level = "s"
+idna.opt-level = "s"
+rcgen.opt-level = "s"
+toml.opt-level = "s"
+toml_parser.opt-level = "s"
+ureq.opt-level = "s"
+ureq-proto.opt-level = "s"
+url.opt-level = "s"
+yaml-rust2.opt-level = "s"
+
+# The tests spend their time in these, and nobody debugs them.
+[profile.dev.package]
+argon2.opt-level = 3
+aws-lc-sys.opt-level = 3
+blake2.opt-level = 3
+blake3.opt-level = 3
+libsqlite3-sys.opt-level = 3
+zstd-sys.opt-level = 3

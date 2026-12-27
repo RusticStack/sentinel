@@ -1,5 +1,4 @@
-//! The G08 fixtures are the committed form of the generic Git verification matrix, so the page
-//! and the scripts must keep naming the same rows and the same hook locations, and a script must
+//! The Git fixtures' README and their scripts have to name the same forges and hook locations, and a script must
 //! fail cleanly where a verification host has no container runtime.
 #![cfg(target_os = "linux")]
 
@@ -41,7 +40,7 @@ fn the_fixture_scripts_fail_cleanly_without_a_runtime() {
 
 #[test]
 fn the_page_and_the_scripts_name_the_same_fixtures_and_hooks() {
-    let page = read("docs/generic-git-verification.md");
+    let page = read("scripts/git-fixtures/README.md");
     let runner = read("scripts/git-fixtures/run.sh");
     let lib = read("scripts/git-fixtures/lib.sh");
     assert!(
@@ -56,7 +55,7 @@ fn the_page_and_the_scripts_name_the_same_fixtures_and_hooks() {
         );
         assert!(
             page.contains(&format!("{name}.sh")),
-            "docs/generic-git-verification.md does not name {script}"
+            "scripts/git-fixtures/README.md does not name {script}"
         );
         assert!(
             lib.contains(name),

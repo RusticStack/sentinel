@@ -68,7 +68,7 @@ fn fixture() -> Fixture {
             suspended: false,
             permissions_valid: true,
             runner: sentinel_core::RunnerPermissions::ALL,
-            migration: sentinel_core::MigrationPermissions::ALL,
+            write: sentinel_core::WritePermissions::ALL,
             expected: 0,
         },
         NOW,
@@ -705,12 +705,20 @@ fn a_settled_event_owes_a_completed_check_unless_nothing_can_be_told() {
     let mut f2 = fixture();
     let failed = {
         let repo = f2.repo;
-        accept(&mut f2, repo, "no-pipeline", REF)
+        accept(&mut f2, repo, "no-source", REF)
     };
-    settle(&mut f2, failed, intake::Resolution::Failed("no_pipeline"));
+    settle(
+        &mut f2,
+        failed,
+        intake::Resolution::Failed("source_unavailable"),
+    );
     let row = checks::of_delivery(&f2.conn, failed).unwrap().unwrap();
     assert_eq!(row.conclusion, Some(Conclusion::Failure));
-    assert!(row.summary.contains("no_pipeline"), "{}", row.summary);
+    assert!(
+        row.summary.contains("source_unavailable"),
+        "{}",
+        row.summary
+    );
     let duplicate = {
         let repo = f2.repo;
         accept(&mut f2, repo, "duplicate", REF)
@@ -719,6 +727,15 @@ fn a_settled_event_owes_a_completed_check_unless_nothing_can_be_told() {
     assert!(
         checks::of_delivery(&f2.conn, duplicate).unwrap().is_none(),
         "a duplicate tells nobody anything"
+    );
+    let without = {
+        let repo = f2.repo;
+        accept(&mut f2, repo, "no-pipeline", REF)
+    };
+    settle(&mut f2, without, intake::Resolution::Ignored("no_pipeline"));
+    assert!(
+        checks::of_delivery(&f2.conn, without).unwrap().is_none(),
+        "a repository without a pipeline asked for no check"
     );
     let no_trigger = {
         let repo = f2.repo;
@@ -741,7 +758,11 @@ fn a_settled_event_owes_a_completed_check_unless_nothing_can_be_told() {
         let generic = f2.generic;
         accept(&mut f2, generic, "plain", REF)
     };
-    settle(&mut f2, plain, intake::Resolution::Failed("no_pipeline"));
+    settle(
+        &mut f2,
+        plain,
+        intake::Resolution::Failed("source_unavailable"),
+    );
     assert!(checks::of_delivery(&f2.conn, plain).unwrap().is_none());
 
     let mut f3 = fixture();
@@ -754,14 +775,22 @@ fn a_settled_event_owes_a_completed_check_unless_nothing_can_be_told() {
     let tx = f3.conn.transaction().unwrap();
     sources::revoke(&tx, Authority::HostLocal, Some(actor), repo, 1, NOW).unwrap();
     tx.commit().unwrap();
-    settle(&mut f3, revoked, intake::Resolution::Failed("no_pipeline"));
+    settle(
+        &mut f3,
+        revoked,
+        intake::Resolution::Failed("source_unavailable"),
+    );
     assert!(checks::of_delivery(&f3.conn, revoked).unwrap().is_none());
     let mut f4 = fixture();
     let tag = {
         let repo = f4.repo;
         accept(&mut f4, repo, "tag-1", "refs/tags/v1")
     };
-    settle(&mut f4, tag, intake::Resolution::Failed("no_pipeline"));
+    settle(
+        &mut f4,
+        tag,
+        intake::Resolution::Failed("source_unavailable"),
+    );
     assert!(
         checks::of_delivery(&f4.conn, tag).unwrap().is_none(),
         "a tag object is not a commit"
@@ -1042,7 +1071,7 @@ fn the_remote_run_is_dropped_only_after_a_completed_state_was_delivered() {
     let kept = publication(&f, run, &job.to_string());
     assert_eq!(kept.seq, done.seq + 1);
     assert_eq!(kept.check_run_id, Some(77));
-    assert!(kept.create_started_ms.is_some());
+    assert!(kept.create_seq.is_some());
 
     let tx = f.conn.transaction().unwrap();
     assert!(checks::published(&tx, kept.id, kept.seq, 77, None, NOW, kept.status).unwrap());
@@ -1058,7 +1087,7 @@ fn the_remote_run_is_dropped_only_after_a_completed_state_was_delivered() {
     tx.commit().unwrap();
     let fresh = publication(&f, run, &job.to_string());
     assert_eq!(fresh.check_run_id, None);
-    assert!(fresh.create_started_ms.is_none());
+    assert!(fresh.create_seq.is_none());
 }
 
 #[test]
@@ -1305,7 +1334,7 @@ fn a_refused_pipeline_publishes_its_own_check_beside_the_runs() {
     intake::settle_dispatched(&tx, delivery, run, NOW).unwrap();
     let refusal = intake::Refusal {
         pipeline: Some("release".into()),
-        reason: "image_unpinned",
+        reason: "image_unresolved",
         detail: "jobs.publish.image: not pinned by digest".into(),
     };
     intake::refuse_pipelines(&tx, delivery, &[refusal], NOW).unwrap();

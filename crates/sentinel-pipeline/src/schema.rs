@@ -142,11 +142,8 @@ pub struct Job {
     pub steps: Vec<Step>,
     pub cache: Vec<Cache>,
     pub artifacts: Vec<Artifact>,
-    /// Named things outside Sentinel this job needs to itself while it runs. Deliberately absent from
-    /// the run spec's bytes: the store writes one `job_locks` row per resource when it creates the run,
-    /// so a spec is what a release without external resources writes for the same document and no
-    /// worker has to understand a lock. The digest covers the declaration, which is the pipeline's
-    /// identity; a decoded spec states none, and nothing after run creation reads them.
+    /// Named things outside Sentinel this job needs to itself while it runs. Not in the encoded spec: the store writes
+    /// one `job_locks` row per resource when it creates the run, and no worker has to understand a lock.
     #[serde(skip)]
     pub locks: Vec<Lock>,
     /// Values never appear in YAML; the worker injects a secret only if the repository was granted it.
@@ -162,17 +159,14 @@ pub struct Job {
     pub history: History,
     /// Additional repositories fetched into the workspace beside the run's own checkout.
     pub checkouts: Vec<Checkout>,
-    /// Opt-in task-result reuse. Absent, the job always executes. Not part of the job graph a spec
-    /// carries: the declaration rides beside it in the format that states one, so a worker below that
-    /// format reads the same jobs byte for byte.
-    #[serde(skip)]
+    /// Opt-in task-result reuse. Absent, the job always executes.
     pub reuse: Option<Reuse>,
 }
 
 /// A job's opt-in to reusing its own result. The key covers every declared input, the command, the declared
 /// environment, the resolved image digest and the toolchain identity, so editing anything the pipeline
 /// declares for the job changes the key; anything it does not declare is refused by the loader rather than
-/// guessed at ([cache](docs/cache.md#task-results)).
+/// guessed at.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Reuse {
     /// `hash_files` patterns: the job's declared inputs, by digest.

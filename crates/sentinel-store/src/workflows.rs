@@ -1,7 +1,7 @@
-//! Whether the runner label pull request may be written for a repository, and what became of each one.
+//! Whether Sentinel may write a pull request to a repository, and what became of each one.
 
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
-use sentinel_core::{MigrationPermissions, RepoId, TenantId, UnixMillis, UserId};
+use sentinel_core::{RepoId, TenantId, UnixMillis, UserId, WritePermissions};
 
 use crate::{Error, Result, intake};
 
@@ -15,7 +15,7 @@ pub fn missing(
 ) -> Result<&'static [&'static str]> {
     let bits: i64 = conn
         .prepare_cached(
-            "SELECT i.migration_permissions
+            "SELECT i.write_permissions
              FROM source_bindings b
              JOIN installations i ON i.id = b.installation_id AND i.tenant_id = b.tenant_id
              WHERE b.repo_id = ?1 AND b.tenant_id = ?2 AND b.revoked = 0
@@ -26,12 +26,19 @@ pub fn missing(
         .ok_or(Error::NotFound)?;
     let granted = u8::try_from(bits)
         .ok()
-        .and_then(MigrationPermissions::from_bits)
+        .and_then(WritePermissions::from_bits)
         .ok_or(Error::Corrupt("installation write permissions"))?;
     Ok(granted.missing())
 }
 
-/// One step of a runner label pull request, as the repository's source audit trail records it.
+/// What a pull request changes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Change {
+    RunnerLabels,
+    FirstPipeline,
+}
+
+/// One step of a pull request, as the repository's source audit trail records it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Step {
     /// Written before the first request that changes anything, so no write goes unrecorded.
@@ -44,14 +51,19 @@ pub enum Step {
     Failed,
 }
 
-impl Step {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Requested => "runner_labels_requested",
-            Self::Opened => "runner_labels_opened",
-            Self::Updated => "runner_labels_updated",
-            Self::Refused => "runner_labels_refused",
-            Self::Failed => "runner_labels_failed",
+impl Change {
+    const fn action(self, step: Step) -> &'static str {
+        match (self, step) {
+            (Self::RunnerLabels, Step::Requested) => "runner_labels_requested",
+            (Self::RunnerLabels, Step::Opened) => "runner_labels_opened",
+            (Self::RunnerLabels, Step::Updated) => "runner_labels_updated",
+            (Self::RunnerLabels, Step::Refused) => "runner_labels_refused",
+            (Self::RunnerLabels, Step::Failed) => "runner_labels_failed",
+            (Self::FirstPipeline, Step::Requested) => "first_pipeline_requested",
+            (Self::FirstPipeline, Step::Opened) => "first_pipeline_opened",
+            (Self::FirstPipeline, Step::Updated) => "first_pipeline_updated",
+            (Self::FirstPipeline, Step::Refused) => "first_pipeline_refused",
+            (Self::FirstPipeline, Step::Failed) => "first_pipeline_failed",
         }
     }
 }
@@ -61,8 +73,9 @@ pub fn record(
     tenant: TenantId,
     repo: RepoId,
     actor: UserId,
+    change: Change,
     step: Step,
     now: UnixMillis,
 ) -> Result<()> {
-    intake::audit(tx, tenant, repo, Some(actor), step.as_str(), now)
+    intake::audit(tx, tenant, repo, Some(actor), change.action(step), now)
 }

@@ -1,5 +1,5 @@
 #![cfg(target_os = "linux")]
-//! The microVM executor end to end (TODO M04): a Firecracker guest per attempt on a KVM host.
+//! The microVM executor end to end: a Firecracker guest per attempt on a KVM host.
 //! Runs only with SENTINEL_MICROVM_TESTS=1 and the setup in SENTINEL_FIRECRACKER, SENTINEL_GUEST_KERNEL and
 //! SENTINEL_GUEST_AGENT, as an account that can use /dev/kvm and rootless Podman.
 
@@ -447,7 +447,7 @@ fn a_steps_secrets_live_in_guest_memory_and_are_gone_after_it() {
     let (files, env) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     fs::create_dir(files.path().join("deep")).unwrap();
     fs::write(files.path().join("deep/token"), "file-secret").unwrap();
-    fs::write(env.path().join("step-0.sh"), "export TOKEN='env-secret'\n").unwrap();
+    fs::write(env.path().join("step-0.sh"), "export TOKEN='env\nsecret'\n").unwrap();
     vm.deliver_secrets(&[
         (files.path(), "/run/sentinel-secrets"),
         (env.path(), "/run/sentinel-env"),
@@ -465,7 +465,7 @@ fn a_steps_secrets_live_in_guest_memory_and_are_gone_after_it() {
         .unwrap();
     assert_eq!(
         text(&seen.stdout),
-        "env-secret file-secret\n2",
+        "env\nsecret file-secret\n2",
         "{}",
         text(&seen.stderr)
     );
@@ -581,7 +581,7 @@ fn a_cancel_during_the_start_leaves_no_vm() {
     assert_scope_gone(root.path(), attempt);
 }
 
-// ---------------------------------------------------------------- M04: lifecycle (cancel, lease loss, crashes)
+// ---------------------------------------------------------------- lifecycle (cancel, lease loss, crashes)
 
 /// Records a functional observation: on stderr, and as a JSON line in `SENTINEL_MICROVM_LIFECYCLE_OUT` when set.
 /// These are single runs on a host that does other work, not benchmarks.
@@ -1073,7 +1073,7 @@ fn a_worker_killed_at_any_point_of_a_vm_start_leaves_nothing_after_recovery() {
     }
 }
 
-// ---------------------------------------------------------------- M06: snapshot warm start
+// ---------------------------------------------------------------- snapshot warm start
 
 fn start_net(
     root: &std::path::Path,
@@ -1325,7 +1325,7 @@ fn vm_image_bytes(root: &std::path::Path) -> u64 {
         .sum()
 }
 
-// ---------------------------------------------------------------- M06: isolation between restored attempts
+// ---------------------------------------------------------------- isolation between restored attempts
 
 /// A random marker no file of the guest or the host has any reason to hold.
 fn marker() -> String {
@@ -1594,7 +1594,7 @@ fn a_changed_agent_or_kernel_makes_a_new_snapshot_and_never_a_stale_hit() {
     nothing_left(root.path(), &[a_id, b_id, c_id, d_id]);
 }
 
-// ---------------------------------------------------------------- M05: network
+// ---------------------------------------------------------------- network
 
 /// A listener the guest must never reach; it records whether anything connected.
 fn listener(addr: &str) -> (std::net::TcpListener, std::net::SocketAddr) {
@@ -1755,7 +1755,7 @@ fn a_restored_guest_keeps_its_network_and_its_policy() {
     nothing_left(root.path(), &[a_id, b_id]);
 }
 
-// ---------------------------------------------------------------- M05: the boundary, probed from inside
+// ---------------------------------------------------------------- the boundary, probed from inside
 
 /// The pids of a VM's network namespace holder, as the launch script recorded them (see [`network_pids`]).
 fn netns_id(root: &std::path::Path, attempt: AttemptId) -> String {

@@ -19,7 +19,7 @@ It needs no database server, message broker or hosted account. It works with Git
 
 Built, but not proven outside its tests: the worker installer on real machines, and [running GitHub Actions jobs](docs/runner-mode.md) of private repositories on Sentinel workers.
 
-Not available: jobs on Windows or macOS, runs for pull requests from forks, more than one active controller. [Support limits](docs/support-limits.md) has the details.
+Not available: jobs on Windows or macOS, runs for pull requests from forks, more than one active controller. [Ideas](docs/ideas.md) says what they would take, and [Security](SECURITY.md) what is protected and what is not.
 
 ## How fast it is
 
@@ -41,7 +41,7 @@ jobs:
         run: cargo test --locked
 ```
 
-The [pipeline reference](docs/pipeline-schema.md) covers the rest, and [recipes](docs/recipes.md) has caches for common languages. The CLI checks a file without a server, on Linux and Windows:
+A job has no network by default, so this one needs its crates in the repository or a worker that [allows network](docs/jobs.md#network). The [pipeline reference](docs/pipeline-schema.md) covers the rest, and [recipes](docs/recipes.md) has caches for common languages. The CLI checks a file without a server, on Linux and Windows:
 
 ```sh
 cargo run -p sentinel -- pipeline validate fixtures/pipelines/valid/minimal.yml
@@ -49,10 +49,10 @@ cargo run -p sentinel -- pipeline validate fixtures/pipelines/valid/minimal.yml
 
 ## Documentation
 
-- **Run it:** [onboarding](docs/onboarding.md), [deployment](docs/deployment.md), [configuration](docs/configuration.md), [workers](docs/workers.md), [GitHub App](docs/github-app.md), [backup](docs/backup.md)
-- **Write pipelines:** [reference](docs/pipeline-schema.md), [recipes](docs/recipes.md), [secrets](docs/secrets.md), [schedules](docs/schedules.md)
+- **Run it:** [onboarding](docs/onboarding.md), [deployment](docs/deployment.md), [configuration](docs/configuration.md), [workers](docs/workers.md), [accounts](docs/accounts.md), [GitHub App](docs/github-app.md), [operate it](docs/operate.md)
+- **Write pipelines:** [reference](docs/pipeline-schema.md), [what a job runs in](docs/jobs.md), [recipes](docs/recipes.md), [caches](docs/cache.md), [secrets](docs/secrets.md), [schedules](docs/schedules.md), [flaky tests](docs/flaky-tests.md)
 - **Integrate:** [CLI](docs/cli.md), [HTTP API](docs/api.md), [MCP](docs/mcp.md)
-- **Contribute:** [development](docs/development.md), [open work](TODO.md)
+- **Contribute:** [architecture](docs/architecture.md), [development](docs/development.md), [open work](TODO.md)
 
 ## Contributing
 

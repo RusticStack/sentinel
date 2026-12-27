@@ -1,7 +1,7 @@
 "use client";
 import { useRouter } from "next/navigation";
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
-import { type Topic, changes, Refused } from "@/api/live";
+import type { Topic } from "@/api/live";
 import type { Fault } from "@/api/loaded";
 import { now } from "@/lib/now";
 
@@ -18,6 +18,9 @@ const AGAIN_MS = 60_000;
 /** The clocks of the server and the browser may differ by this much. */
 const SKEW_MS = 2_000;
 
+/** What makes a page read again. `shown`: its tab can be seen again, for what the stream does not tell of. */
+export type Cause = Topic | "shown";
+
 export interface Following {
   /** Since when nothing new arrives. */
   since: number | null;
@@ -26,9 +29,9 @@ export interface Following {
 }
 
 interface Reader {
-  topics: readonly Topic[];
-  wants: Set<Topic>;
-  read: (of: Topic[]) => Promise<Fault | null>;
+  topics: readonly Cause[];
+  wants: Set<Cause>;
+  read: (of: Cause[]) => Promise<Fault | null>;
   every: number;
   failed: (failures: number) => void;
   failures: number;
@@ -41,17 +44,18 @@ interface Reader {
 
 const readers = new Set<Reader>();
 /** When something of it last changed. A page read before that and shown after it has missed the event. */
-const newest = new Map<Topic, number>();
+const newest = new Map<Cause, number>();
 const START: Following = { since: null, ended: false };
 let stream = START;
 const watchers = new Set<() => void>();
 
 function say(next: Partial<Following>) {
+  if (Object.entries(next).every(([name, value]) => stream[name as keyof Following] === value)) return;
   stream = { ...stream, ...next };
   for (const each of watchers) each();
 }
 
-function want(reader: Reader, topics: readonly Topic[]) {
+function want(reader: Reader, topics: readonly Cause[]) {
   for (const topic of topics) if (reader.topics.includes(topic)) reader.wants.add(topic);
   plan(reader);
 }
@@ -78,7 +82,8 @@ function plan(reader: Reader) {
 }
 
 const seen = () => {
-  for (const each of readers) plan(each);
+  if (document.visibilityState === "hidden") return;
+  for (const each of readers) want(each, ["shown"]);
 };
 
 /** Follows the stream until the returned function is called. `position`: where the page's reads began. */
@@ -87,15 +92,19 @@ export function listen(tenant: string | null, position: string | null): () => vo
   say(START);
   document.addEventListener("visibilitychange", seen);
   void (async () => {
+    // After the page has come: what changed meanwhile, the first answer says.
+    const live = await import("@/api/live").catch(() => null);
+    if (over.signal.aborted) return;
+    if (!live) return say({ since: now() });
     try {
       const options = { signal: over.signal, onLink: (link: string) => say({ since: link === "live" ? null : (stream.since ?? now()) }) };
-      for await (const topics of changes(tenant, position, options)) {
+      for await (const topics of live.changes(tenant, position, options)) {
         for (const topic of topics) newest.set(topic, now());
         for (const each of readers) want(each, topics);
       }
     } catch (error) {
       if (over.signal.aborted) return;
-      if (!(error instanceof Refused)) throw error;
+      if (!(error instanceof live.Refused)) throw error;
       say(error.fault.status === 401 ? { ended: true } : { since: stream.since ?? now() });
     }
   })();
@@ -114,7 +123,7 @@ function watch(watcher: () => void) {
  * Calls `read` when something of `topics` changed, with what did. It answers with what went wrong, and is then called
  * again. `at`: when the server read what the page began with. `topics` is a constant.
  */
-export function useChanges(topics: readonly Topic[], at: number, read: Reader["read"], every = EVERY_MS): Following {
+export function useChanges<C extends Cause>(topics: readonly C[], at: number, read: (of: C[]) => Promise<Fault | null>, every = EVERY_MS): Following {
   const latest = useRef(read);
   latest.current = read;
   const began = useRef(at);
@@ -123,7 +132,8 @@ export function useChanges(topics: readonly Topic[], at: number, read: Reader["r
     const reader: Reader = {
       topics,
       wants: new Set(),
-      read: (of) => latest.current(of),
+      // Only what is in `topics` is ever wanted.
+      read: (of) => latest.current(of as C[]),
       every,
       // One lost answer is mended before anybody would have read about it.
       failed: (failures) => setFailing((was) => (failures > 1 ? (was ?? now()) : null)),
@@ -145,7 +155,7 @@ export function useChanges(topics: readonly Topic[], at: number, read: Reader["r
 }
 
 /** For a page without a part of its own that reads: the server makes it again. */
-export function Refresh({ on, at }: { on: readonly Topic[]; at: number }) {
+export function Refresh({ on, at }: { on: readonly Cause[]; at: number }) {
   const router = useRouter();
   useChanges(on, at, async () => {
     router.refresh();
