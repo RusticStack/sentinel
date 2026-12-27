@@ -40,6 +40,8 @@ export interface Me {
   mfa: boolean;
   /** What a browser session must send with every change. Absent for other credentials and for older sessions. */
   csrf?: string;
+  /** Where in the controller's changes this answer stands: what follows it is new to a page that reads this first. */
+  changes?: string;
 }
 
 export interface Tenant {

@@ -304,6 +304,7 @@ export function world(now = Date.now()): World {
   ];
   const others = [
     usual(4, "repo_web", "pending", ago(0.5), push("checkout/one-page-with-saved-addresses", "Check out on one page, with saved addresses", "Ines Carvalho")),
+    usual(12, "repo_infra", "pending", ago(0.7), push("main", "Give the staging database a second replica", "Rui Tavares")),
     usual(5, "repo_infra", "infra_failed", ago(41), schedule),
     usual(6, "repo_web", "passed", ago(58), push("main", "Fix the total when a voucher covers all of it", "Ines Carvalho"), 412),
     usual(7, "repo_dots", "canceled", ago(72), push("wip", "wip", "Dana Okafor"), 9),
@@ -459,6 +460,7 @@ export function world(now = Date.now()): World {
     runs: new Map([live, failed, passed, ...others].map((value) => [value.id, { run: value, version: 1 }])),
     pipelines: new Map([
       ...others.map(({ id }): [string, Pipeline] => [id, { jobs: PLAN.jobs.slice(0, 2) }]),
+      [runId(4), { jobs: [{ ...PLAN.jobs[0]!, cpu_millis: 32_000, memory_bytes: 16 * 2 ** 30 }, PLAN.jobs[1]!, { ...PLAN.jobs[1]!, name: "end-to-end", needs: ["test"] }] }],
       [LIVE, PLAN],
       [FAILED, PLAN],
       [PASSED, { jobs: [{ ...PLAN.jobs[1]!, needs: [] }] }],

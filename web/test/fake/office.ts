@@ -213,12 +213,12 @@ export function office(now = Date.now()): Office {
     queue: {
       acme: {
         jobs: [
-          waits(1, "lint", runId(4), "repo_web", 1860, { code: "no_matching_worker", cpu_short: 16_000, memory_short: 0 }),
-          waits(2, "test", runId(4), "repo_web", 1860, { code: "dependency" }),
-          waits(3, "end-to-end", runId(4), "repo_web", 1858, { code: "dependency" }),
+          waits(1, "lint", runId(4), "repo_web", 50, { code: "no_matching_worker", cpu_short: 16_000, memory_short: 0 }),
+          waits(2, "test", runId(4), "repo_web", 50, { code: "dependency" }),
+          waits(3, "end-to-end", runId(4), "repo_web", 50, { code: "dependency" }),
           waits(4, "build", LIVE, "repo_app", 95, { code: "capacity" }),
           waits(5, "deploy-to-staging-environment", LIVE, "repo_app", 95, { code: "dependency" }),
-          waits(6, "apply", runId(5), "repo_infra", 41, { code: "resource_lock", resource: "staging-database" }),
+          waits(6, "apply", runId(12), "repo_infra", 41, { code: "resource_lock", resource: "staging-database" }),
         ],
         total: 6,
         paused: null,

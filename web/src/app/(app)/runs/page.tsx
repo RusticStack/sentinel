@@ -1,6 +1,7 @@
 import type { Metadata } from "next";
 import { type ReactNode, Suspense } from "react";
 import { Problem } from "@/components/page/load";
+import { Refresh } from "@/components/shell/changes";
 import { TopBar } from "@/components/shell/top-bar";
 import { buttonVariants } from "@/components/ui/button";
 import { Empty } from "@/components/ui/empty";
@@ -33,12 +34,18 @@ export default async function RunsPage({ searchParams }: PageProps<"/runs">) {
 
 async function Runs({ filter }: { filter: RunsFilter }) {
   const { narrow } = await scope();
+  const at = Date.now();
   const feed = await required(await readRuns(read, filter, narrow));
-  if (feed.ok && feed.value.runs.length) return <RunList key={JSON.stringify({ ...filter, run: undefined, narrow })} initial={feed.value} at={Date.now()} filter={filter} narrow={narrow} />;
+  if (feed.ok && feed.value.runs.length) return <RunList key={JSON.stringify({ ...filter, run: undefined, narrow })} initial={feed.value} at={at} filter={filter} narrow={narrow} />;
   return (
     <>
       <SearchField filter={filter} />
-      {feed.ok ? <Nothing filter={filter} among={feed.value.among} /> : <Problem fault={feed.error} what="your runs" />}
+      {feed.ok ? (
+        <>
+          <Refresh on={["runs"]} at={at} />
+          <Nothing filter={filter} among={feed.value.among} />
+        </>
+      ) : <Problem fault={feed.error} what="your runs" />}
     </>
   );
 }

@@ -1,8 +1,10 @@
 "use client";
 import { useRouter, useSearchParams } from "next/navigation";
-import { type MouseEvent, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState, useTransition } from "react";
+import { type CSSProperties, useCallback, useDeferredValue, useMemo, useRef, useState, useTransition } from "react";
 import { get } from "@/api/browser";
 import type { RunSummary } from "@/api/types";
+import type { Topic } from "@/api/live";
+import { useChanges } from "@/components/shell/changes";
 import { going } from "@/components/shell/going";
 import { useShortcut } from "@/components/shell/keys";
 import { axisFor, Ruler } from "@/components/time";
@@ -12,26 +14,26 @@ import { Link } from "@/components/ui/link";
 import { count } from "@/lib/format";
 import { now } from "@/lib/now";
 import { runHref, type RunsFilter, runsHref } from "@/lib/routes";
+import { isFailure } from "@/lib/states";
 import { cn } from "@/lib/utils";
 import { useZone } from "@/lib/zone";
 import { toast } from "@/components/form/messages";
-import { byDay, errorHref, isUnderWay } from "./describe";
+import { byDay, errorHref } from "./describe";
 import { tookOf } from "@/features/runs/names";
 import { RunPanel } from "./panel";
 import { isMatch } from "./query";
 import { type Feed, readRuns } from "./read";
-import { COLUMNS } from "./columns";
+import { COLUMNS, originWidth } from "./columns";
 import { RunRow } from "./row";
 import { SearchField } from "./search-field";
+import { useRows } from "./use-rows";
 
 /** More stay out of the document: the list then goes on at an address of its own. */
 const MOST = 300;
-const SOON_MS = 5_000;
-const LATER_MS = 30_000;
+const TOPICS: readonly Topic[] = ["runs", "queue"];
 /** Near enough to the top to see a row come in. */
 const TOP_PX = 120;
 
-const wide = () => matchMedia("(width >= 80rem)").matches;
 const same = (a: RunSummary, b: RunSummary) => JSON.stringify(a) === JSON.stringify(b);
 
 /** Puts an answer about the first page into the rows in hand. Rows that did not change stay the same objects. */
@@ -55,20 +57,20 @@ export function RunList({ initial, at: serverAt, filter, narrow }: { initial: Fe
   /** An answer with runs that are not in the list yet, while the reader is further down. */
   const [waiting, setWaiting] = useState<Feed | null>(null);
   const [fresh, setFresh] = useState<ReadonlySet<string>>(new Set());
-  const [since, setSince] = useState<number | null>(null);
-  const [ended, setEnded] = useState(false);
   // The address and not `filter`: what Back brings again is the page as the server made it, before the choice.
   const params = useSearchParams();
   const [chosen, setChosen] = useState(() => params.get("run"));
   const [typed, setTyped] = useState("");
   const [older, startOlder] = useTransition();
-  const list = useRef<HTMLDivElement>(null);
   const feedNow = useRef(feed);
   feedNow.current = feed;
 
   const words = useDeferredValue(typed.trim());
   const rows = useMemo(() => (words && words !== filter.q ? feed.runs.filter((run) => isMatch(run, words)) : feed.runs), [feed.runs, words, filter.q]);
-  const run = rows.find(({ id }) => id === chosen) ?? rows[0];
+  const days = useMemo(() => byDay(rows, at, zone), [rows, at, zone]);
+  // What somebody comes for is the newest failure. It stays the one until they choose, whatever comes in meanwhile.
+  const [start] = useState(() => rows.find(({ state }) => isFailure(state))?.id);
+  const run = rows.find(({ id }) => id === chosen) ?? rows.find(({ id }) => id === start) ?? rows.find(({ state }) => isFailure(state)) ?? days[0]?.runs[0];
   const axis = useMemo(() => {
     const lengths = rows.map((row) => Math.max(tookOf(row) ?? 0, row.usual_ms ?? 0, row.state === "active" && row.jobs?.some(([, , , start]) => start !== null) ? at - row.queued_ms : 0)).filter((length) => length > 0);
     // The longest tenth runs past the end, and in a short list at least the longest one.
@@ -76,7 +78,7 @@ export function RunList({ initial, at: serverAt, filter, narrow }: { initial: Fe
     return axisFor(lengths.length < 5 ? lengths : lengths.slice(0, -Math.ceil(lengths.length / 10)), { ticks: 4 });
   }, [rows, at]);
   const single = Boolean(filter.repository);
-  const live = feed.runs.some(isUnderWay);
+  const origin = useMemo(() => originWidth(rows, single), [rows, single]);
 
   const take = useCallback((next: Feed) => {
     const known = new Set(feedNow.current.runs.map(({ id }) => id));
@@ -85,83 +87,31 @@ export function RunList({ initial, at: serverAt, filter, narrow }: { initial: Fe
     setWaiting(null);
   }, []);
 
-  useEffect(() => {
-    if (ended) return;
-    let gone = false;
-    let failures = 0;
-    let timer: ReturnType<typeof setTimeout>;
-    const look = async () => {
-      if (document.visibilityState !== "visible") return;
-      const answer = await readRuns(get, filter, narrow);
-      if (gone) return;
-      if (answer.ok) {
-        failures = 0;
-        setSince(null);
-        setAt(now());
-        const known = new Set(feedNow.current.runs.map(({ id }) => id));
-        const news = answer.value.runs.some(({ id }) => !known.has(id));
-        if (!news || scrollY < TOP_PX) take(answer.value);
-        else {
-          // What is on the screen goes on; the new ones wait above.
-          setWaiting(answer.value);
-          setFeed((was) => ({ ...was, runs: mergeInto(was.runs, { ...answer.value, runs: answer.value.runs.filter(({ id }) => known.has(id)) }), waits: { ...was.waits, ...answer.value.waits } }));
-        }
-      } else if (answer.error.status === 401) return setEnded(true);
-      // One lost answer is mended before anybody would have read about it.
-      else if (++failures > 1) setSince((was) => was ?? now());
-      plan();
-    };
-    const plan = () => {
-      clearTimeout(timer);
-      timer = setTimeout(look, feedNow.current.runs.some(isUnderWay) ? SOON_MS : LATER_MS);
-    };
-    const seen = () => {
-      clearTimeout(timer);
-      void look();
-    };
-    plan();
-    document.addEventListener("visibilitychange", seen);
-    return () => {
-      gone = true;
-      clearTimeout(timer);
-      document.removeEventListener("visibilitychange", seen);
-    };
-  }, [filter, narrow, live, ended, take]);
+  const { since, ended } = useChanges(TOPICS, serverAt, async (of) => {
+    const { runs } = feedNow.current;
+    // The queue only says why a run in this list does not start.
+    if (!of.includes("runs") && !runs.some(({ state }) => state === "pending")) return null;
+    const answer = await readRuns(get, filter, narrow);
+    if (!answer.ok) return answer.error;
+    setAt(now());
+    const known = new Set(feedNow.current.runs.map(({ id }) => id));
+    const news = answer.value.runs.some(({ id }) => !known.has(id));
+    if (!news || scrollY < TOP_PX) take(answer.value);
+    else {
+      // What is on the screen goes on; the new ones wait above.
+      setWaiting(answer.value);
+      setFeed((was) => ({ ...was, runs: mergeInto(was.runs, { ...answer.value, runs: answer.value.runs.filter(({ id }) => known.has(id)) }), waits: { ...was.waits, ...answer.value.waits } }));
+    }
+    return null;
+  });
 
-  function choose(id: string) {
-    setChosen(id);
-    history.replaceState(null, "", runsHref({ ...filter, run: id }));
-  }
-
-  function move(by: number) {
-    // In the order they are shown in, which is not the order of time.
-    const shown = [...(list.current?.querySelectorAll<HTMLElement>("[data-run]") ?? [])];
-    const from = document.activeElement?.closest<HTMLElement>("[data-run]") ?? (wide() ? shown.find((row) => row.dataset.run === run?.id) : undefined);
-    const next = shown[Math.min(shown.length - 1, Math.max(0, from ? shown.indexOf(from) + by : 0))];
-    if (!next) return;
-    next.querySelector("a")?.focus({ preventScroll: true });
-    next.scrollIntoView({ block: "nearest" });
-    if (wide()) choose(next.dataset.run!);
-  }
-  useShortcut("j", "Next run", () => move(1), { action: false });
-  useShortcut("k", "Previous run", () => move(-1), { action: false });
-  useShortcut("ArrowDown", null, () => move(1));
-  useShortcut("ArrowUp", null, () => move(-1));
+  const { list, press } = useRows({ selected: run?.id, choose: setChosen, hrefOf: runHref, addressOf: (id) => runsHref({ ...filter, run: id }) });
   const error = run && errorHref(run);
   useShortcut("e", "Open the error of the selected run", () => {
     if (!error) return;
     going();
     router.push(error);
   }, { on: Boolean(error) });
-
-  function press(event: MouseEvent) {
-    const row = (event.target as Element).closest<HTMLElement>("[data-run]");
-    // Links do what links do, and somebody who marks text wants the text.
-    if (!row || (event.target as Element).closest("a, button") || getSelection()?.toString()) return;
-    if (wide()) return choose(row.dataset.run!);
-    going();
-    router.push(runHref(row.dataset.run!));
-  }
 
   const more = feed.next && runsHref({ ...filter, run: undefined, after: feed.next });
   const showOlder = () =>
@@ -175,7 +125,7 @@ export function RunList({ initial, at: serverAt, filter, narrow }: { initial: Fe
   const news = waiting ? waiting.runs.filter(({ id }) => !feed.runs.some((each) => each.id === id)).length : 0;
 
   return (
-    <div className="grid flex-1 grid-cols-[minmax(0,1fr)] xl:grid-cols-[minmax(0,1fr)_23rem]" data-stale={since || ended ? "" : undefined}>
+    <div className="grid flex-1 grid-cols-[minmax(0,1fr)] xl:grid-cols-[minmax(0,1fr)_23rem]" style={{ "--origin": `${origin}px` } as CSSProperties} data-stale={since || ended ? "" : undefined}>
       <div className="flex min-w-0 flex-col xl:border-r">
         <SearchField filter={filter} onType={setTyped} />
         <Says filter={filter} among={feed.among} found={rows.length} typed={words && words !== filter.q ? words : ""} of={feed.runs.length} since={since} ended={ended} />
@@ -204,14 +154,14 @@ export function RunList({ initial, at: serverAt, filter, narrow }: { initial: Fe
           </div>
         ) : null}
         <div ref={list} onClick={press} className="max-lg:border-t">
-          {byDay(rows, at, zone).map(({ label, runs }) => (
+          {days.map(({ label, runs }) => (
             <section key={label} aria-label={label} className={rows.length > 50 ? "[contain-intrinsic-size:auto_2000px] [content-visibility:auto]" : ""}>
               <h2 className="flex h-8 items-center gap-2 border-b px-(--gutter) text-xs text-muted-foreground">
                 {label} <span className="text-faint">{runs.length}</span>
               </h2>
               <ul>
                 {runs.map((each) => (
-                  <RunRow key={each.id} run={each} wait={feed.waits[each.id]} first={serverAt} axis={axis} selected={each === run} single={single} fresh={fresh.has(each.id)} />
+                  <RunRow key={each.id} run={each} wait={feed.waits[each.id]} first={serverAt} axis={axis} selected={each === run} single={single} calm={filter.state === "failed"} fresh={fresh.has(each.id)} />
                 ))}
               </ul>
             </section>

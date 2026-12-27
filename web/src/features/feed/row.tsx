@@ -53,7 +53,7 @@ export function RunTime({ run, first, className }: { run: RunSummary; /** When t
   );
 }
 
-export const RunRow = memo(function RunRow({ run, wait, first, axis, selected, single, fresh }: { run: RunSummary; wait: string | undefined; /** When the server read the page. */ first: number; axis: Axis; selected: boolean; /** Every row is of one repository, which then goes without saying. */ single: boolean; /** Came while the list was open. */ fresh: boolean }) {
+export const RunRow = memo(function RunRow({ run, wait, first, axis, selected, single, calm, fresh }: { run: RunSummary; wait: string | undefined; /** When the server read the page. */ first: number; axis: Axis; selected: boolean; /** Every row is of one repository, which then goes without saying. */ single: boolean; /** Every row failed, so that red on each reason would say nothing. */ calm: boolean; /** Came while the list was open. */ fresh: boolean }) {
   const title = titleOf(run);
   const note = noteOf(run, wait);
   const failed = isFailure(run.state);
@@ -75,7 +75,7 @@ export const RunRow = memo(function RunRow({ run, wait, first, axis, selected, s
             {title}
           </Link>
           {note ? (
-            <span className={cn("block truncate text-xs", failed ? (run.state === "infra_failed" ? "text-warn" : "text-fail") : "text-muted-foreground")} title={note}>
+            <span className={cn("block truncate text-xs", failed && calm ? "" : failed ? (run.state === "infra_failed" ? "text-warn" : "text-fail") : "text-muted-foreground")} title={note}>
               {note}
             </span>
           ) : null}

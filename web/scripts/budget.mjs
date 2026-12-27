@@ -9,6 +9,10 @@ import { gzipSync } from "node:zlib";
 import { serving } from "../test/serving.ts";
 
 const LIMIT = 178_823;
+/** The pages that stay open all day, in a world of ordinary size: script and document in bytes on the wire, and elements. */
+/** @type {Record<string, number>} */
+const LIMITS = { overview: 175_000, queue: 175_000, runs: 200_000 };
+const DOCUMENT = { bytes: 60_000, elements: 1_500 };
 const web = path.join(import.meta.dirname, "..");
 const { origin, stop } = await serving(4390, { SENTINEL_API: "" });
 /** @param {RequestInit} [init] */
@@ -33,7 +37,7 @@ try {
     ...Object.fromEntries(["", "/members", "/invitations", "/repositories", "/repositories/add", "/repositories/add?from=git", "/repositories/app", "/repositories/infrastructure", "/secrets?repo=app", "/service-accounts", "/service-accounts/usr_019b4c7e-0007-4000-8000-000000043057", "/storage", "/runner", "/activity"].map((section) => [`organization${section.replace(/usr_.*/, "one")}`, org + section])),
     ...Object.fromEntries(["", "/applications", "/registration", "/pools", "/storage", "/audit"].map((section) => [`platform${section}`, `/platform${section}`])),
   };
-  const pages = { "run page": `/runs/${run}`, "log page": `/runs/${run}/logs/${attempt}`, runs: "/runs", "sign-in": "/login", "sign-up": "/register", "confirm address": "/verify-email", invitation: "/invitations/accept", account: "/account", "GitHub App": "/setup/github", "from GitHub": "/setup/github/created", ...office, setup: "/setup" };
+  const pages = { "run page": `/runs/${run}`, "log page": `/runs/${run}/logs/${attempt}`, overview: "/", runs: "/runs", "sign-in": "/login", "sign-up": "/register", "confirm address": "/verify-email", invitation: "/invitations/accept", account: "/account", "GitHub App": "/setup/github", "from GitHub": "/setup/github/created", ...office, setup: "/setup" };
   const signedOut = ["sign-in", "sign-up", "confirm address", "invitation", "setup"];
   let over = false;
   for (const [name, address] of Object.entries(pages)) {
@@ -53,11 +57,14 @@ try {
       if (process.argv.includes("--files")) console.log(`  ${size} ${file}`);
       bytes += size;
     }
-    console.log(`${name}: ${bytes} bytes in ${files.size} files`);
-    over ||= bytes > LIMIT;
+    const sent = gzipSync(html, { level: 9 }).length;
+    // What stands in scripts is text until it is drawn.
+    const elements = html.replace(/<script[^>]*>[^]*?<\/script>/g, "").match(/<[a-z]/g)?.length ?? 0;
+    console.log(`${name}: ${bytes} bytes in ${files.size} files, document ${sent} bytes, ${elements} elements`);
+    over ||= bytes > (LIMITS[name] ?? LIMIT) || (name in LIMITS && (sent > DOCUMENT.bytes || elements > DOCUMENT.elements));
   }
   if (over) {
-    console.error(`over the limit of ${LIMIT} bytes`);
+    console.error("over a limit");
     process.exitCode = 1;
   }
 } finally {
