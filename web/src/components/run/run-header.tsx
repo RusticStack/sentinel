@@ -1,7 +1,8 @@
 "use client";
 import type { ReactNode } from "react";
-import type { Run } from "@/api/types";
+import type { Pipeline, Run } from "@/api/types";
 import { Ago, Elapsed, NowLine, RunningBar } from "@/components/time";
+import { timeLeft } from "@/components/time/forecast";
 import { LiveGlyph, StateGlyph, StateWord } from "@/components/state";
 import { compared, overUsual } from "@/features/runs/compare";
 import { branchOf, listed, tallyOf, titleOf, tookOf, triggerOf } from "@/features/runs/names";
@@ -11,7 +12,7 @@ import { isFailure, isLive, lookOf } from "@/lib/states";
 import { cn } from "@/lib/utils";
 
 /** The head of a run: what it is, how it stands and how long it took. */
-export function RunHeader({ run, finished }: { run: Run; finished: boolean }) {
+export function RunHeader({ run, pipeline, finished, notice }: { run: Run; /** Null until it is read. */ pipeline: Pipeline | null; finished: boolean; /** Takes the place of the sentence, which may no longer be true. */ notice?: ReactNode }) {
   const took = tookOf(run);
   const live = !finished && run.started_ms !== null;
   const late = useOverTime((now) => (live && overUsual(now - run.queued_ms, run.usual_ms) !== null ? 1 : 0), live) === 1;
@@ -24,7 +25,7 @@ export function RunHeader({ run, finished }: { run: Run; finished: boolean }) {
     ) : null;
   return (
     <header className="relative isolate px-(--gutter) py-4">
-      {live ? <RunFill since={run.queued_ms} usual={run.usual_ms} /> : null}
+      {live ? <RunFill run={run} pipeline={pipeline} /> : null}
       <div className="flex items-start gap-x-8">
         <div className="min-w-0 flex-1">
           <h1 title={run.subject ?? undefined} className="flex items-start gap-2.5 text-xl [overflow-wrap:anywhere]">
@@ -35,7 +36,7 @@ export function RunHeader({ run, finished }: { run: Run; finished: boolean }) {
           </h1>
           <p className="mt-1 flex items-baseline gap-4 text-muted-foreground md:pl-6">
             <span className="min-w-0 flex-1 text-pretty">
-              <Sentence run={run} finished={finished} took={took} />
+              {notice ? <span role="alert" className="text-warn">{notice}</span> : <Sentence run={run} pipeline={pipeline} finished={finished} took={took} />}
             </span>
             {time ? <span className="flex shrink-0 items-baseline gap-2 md:hidden">{time}</span> : null}
           </p>
@@ -47,25 +48,34 @@ export function RunHeader({ run, finished }: { run: Run; finished: boolean }) {
   );
 }
 
-/** A live run's head is its own time axis: tinted up to now, and what is left of it is what usually remains. */
-function RunFill({ since, usual }: { since: number; usual: number | null }) {
-  const past = useOverTime((now) => (usual === null || now - since >= usual ? 1 : 0)) === 1;
+/** What is left at `now` in whole seconds, or -1 for what nobody knows. */
+const secondsLeft = (run: Run, pipeline: Pipeline | null, now: number) => {
+  const left = timeLeft(run, pipeline, Math.max(0, now - run.queued_ms));
+  return left === null ? -1 : Math.round(left / 1000);
+};
+
+/** A live run's head is its own time axis: tinted up to now, and what is left of it is what is still planned. */
+function RunFill({ run, pipeline }: { run: Run; pipeline: Pipeline | null }) {
+  const since = run.queued_ms;
+  // In whole seconds, so that the axis keeps still while the plan does.
+  const span = useOverTime((now) => {
+    const at = Math.max(0, now - since);
+    const left = timeLeft(run, pipeline, at);
+    return left ? Math.round((at + left) / 1000) : 0;
+  });
   return (
     <span aria-hidden="true" className="absolute inset-0 -z-10 overflow-hidden">
-      {past ? (
-        <span className="absolute inset-0 bg-live-tint" />
-      ) : (
-        <>
-          <RunningBar since={since} span={usual!} className="bg-live-tint" />
-          <NowLine since={since} span={usual!} />
-        </>
-      )}
+      {/* The same elements at any time: the server drew them a moment earlier. */}
+      <RunningBar since={since} span={span * 1000} className="bg-live-tint" />
+      <span suppressHydrationWarning className={span ? undefined : "hidden"}>
+        <NowLine since={since} span={span * 1000} />
+      </span>
     </span>
   );
 }
 
-function Sentence({ run, finished, took }: { run: Run; finished: boolean; took: number | null }) {
-  if (!finished) return run.started_ms === null ? <Queued run={run} /> : <Running run={run} />;
+function Sentence({ run, pipeline, finished, took }: { run: Run; pipeline: Pipeline | null; finished: boolean; took: number | null }) {
+  if (!finished) return run.started_ms === null ? <Queued run={run} /> : <Running run={run} pipeline={pipeline} />;
   const how = compared(took, run.usual_ms);
   switch (lookOf(run.state)) {
     case "passed":
@@ -97,17 +107,20 @@ const Queued = ({ run }: { run: Run }) => (
   </>
 );
 
-function Running({ run }: { run: Run }) {
+function Running({ run, pipeline }: { run: Run; pipeline: Pipeline | null }) {
   const { usual_ms: usual } = run;
   // Whole seconds, so that this text changes with the one beside it.
   const spent = useOverTime((now) => Math.round((now - run.queued_ms) / 1000)) * 1000;
+  const left = useOverTime((now) => secondsLeft(run, pipeline, now));
   const over = overUsual(spent, usual);
   const now = run.jobs.filter(({ state }) => isLive(state)).map(({ name }) => name);
   const failed = run.jobs.filter(({ state }) => isFailure(state)).map(({ name }) => name);
   return (
     <span suppressHydrationWarning>
       <StateWord state={run.state} />
-      {usual === null ? ". There is no usual time yet." : spent < usual ? `, about ${duration(usual - spent).replace(".0", "")} left.` : over ? <span className="text-warn" suppressHydrationWarning>{`, ${duration(over)} longer than usual.`}</span> : ", about as long as usual."}
+      <span suppressHydrationWarning className={left <= 0 && over ? "text-warn" : undefined}>
+        {left > 0 ? `, about ${duration(left * 1000).replace(".0", "")} left.` : usual === null ? ". There is no usual time yet." : left < 0 && spent < usual ? "." : over ? `, ${duration(over)} longer than usual.` : ", about as long as usual."}
+      </span>
       {failed.length ? <span className="text-fail"> {listed(failed)} failed.</span> : null}
       {now.length ? ` Now in ${listed(now)}.` : null}
     </span>

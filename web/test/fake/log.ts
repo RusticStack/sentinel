@@ -100,7 +100,8 @@ export function page(log: FakeLog, attempt: string, query: URLSearchParams): Log
     gaps: log.gaps,
     next_after,
     next: "cursor",
-    step_done: false,
+    // As the controller says it: the log has moved past the step.
+    step_done: step !== null && (log.frame(log.last())?.step ?? 0) > step,
     seek: line ? { line: Number(line), after, found: false, exact: true, complete: log.complete } : null,
   };
 }

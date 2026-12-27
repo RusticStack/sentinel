@@ -12,7 +12,7 @@ export function Section({ ref, id, title, lead, legend, aside, className, childr
         {lead ? <p className="min-w-0 flex-auto text-xs text-muted-foreground max-md:order-last max-md:basis-full max-md:pb-2.5 empty:hidden md:py-2.5">{lead}</p> : null}
         {/* Without a height it adds none to a second line, where it is cut off. */}
         {legend ? <div aria-hidden="true" className="ml-auto h-0 shrink-0 self-start text-xs leading-10 text-faint max-md:hidden">{legend}</div> : null}
-        {aside ? <div className="ml-auto flex shrink-0 items-center gap-4 text-xs text-faint">{aside}</div> : null}
+        {aside ? <div className="ml-auto flex h-10 shrink-0 items-center gap-4 text-xs text-faint">{aside}</div> : null}
       </div>
       {children}
     </section>

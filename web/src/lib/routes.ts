@@ -6,6 +6,8 @@ export const runHref = (run: string) => `/runs/${run}` as Route;
 export interface LogSpot {
   seq: number;
   row?: number;
+  /** The last line, where several are named. */
+  to?: { seq: number; row: number };
   /** A search text to mark. */
   q?: string;
 }
@@ -15,9 +17,13 @@ export function logHref(run: string, attempt: string, spot?: LogSpot): Route {
   const query = new URLSearchParams();
   if (spot) query.set("seq", String(spot.seq));
   if (spot?.row) query.set("row", String(spot.row));
+  if (spot?.to) query.set("to", `${spot.to.seq}.${spot.to.row}`);
   if (spot?.q) query.set("q", spot.q);
   return `/runs/${run}/logs/${attempt}${query.size ? `?${query}` : ""}` as Route;
 }
+
+/** The whole log as text. */
+export const logDownloadHref = (run: string, attempt: string) => `/runs/${run}/logs/${attempt}/download`;
 
 export interface RunsFilter {
   /** `organization/repository`. */
