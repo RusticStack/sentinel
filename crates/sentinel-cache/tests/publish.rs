@@ -1128,6 +1128,25 @@ fn a_generation_sealed_from_an_overlay_is_what_the_job_saw() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn an_overlay_with_a_directory_nobody_can_read_is_not_sealed() {
+    use std::os::unix::fs::PermissionsExt;
+    let l = Layered::new(&["a", "shut/gone", "shut/kept"]);
+    l.remove("shut/gone");
+    let shut = l.upper().join("shut");
+    let mode = |mode| fs::set_permissions(&shut, fs::Permissions::from_mode(mode)).unwrap();
+    mode(0);
+    if fs::read_dir(&shut).is_ok() {
+        return; // Root reads it all the same.
+    }
+    // What it removed is unknown, and a generation that brought it back would not be what the job saw.
+    assert!(commit(&l.root, &l.at, 2).is_err());
+    mode(0o755);
+    let current = fs::read_to_string(entry_of(&l.root, &l.at).join("current"));
+    assert_eq!(current.unwrap().trim(), l.first);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn a_generation_sealed_from_an_overlay_shares_the_files_it_did_not_change() {
     use std::os::unix::fs::MetadataExt;
     let l = Layered::new(&["same", "changed", "d/same"]);

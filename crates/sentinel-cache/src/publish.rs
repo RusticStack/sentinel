@@ -667,6 +667,8 @@ impl Plan<'_> {
                         self.walk(&child, base, prefix, rel, depth + 1, deadline, cancel)
                     }
                     None => {
+                        // What it holds, removals included, is unknown, so nothing of the layer under it may show.
+                        self.hide(|| format!("{prefix}/{rel}"));
                         self.skipped += 1;
                         Ok(())
                     }

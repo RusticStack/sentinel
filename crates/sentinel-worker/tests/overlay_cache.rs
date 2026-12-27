@@ -235,3 +235,73 @@ fn a_job_sees_and_leaves_the_same_through_an_overlay_as_in_a_copy() {
         assert_eq!(sealed, Published::Skipped(publish::SkipReason::Unchanged));
     }
 }
+
+/// What a job may try to reach the sealed tree, another path of the host or the next job's restore with. Each attempt
+/// that has to fail says so when it does not.
+const HOSTILE: &str = "cd /deps
+exec 3<>kept/one; echo hostile >&3; exec 3>&-
+echo hostile | dd of=kept/deep/two conv=notrunc 2>/dev/null
+ln top hard; echo hostile > hard
+ln -s /etc/shadow secret; ln -s ../../../../../.. up; ln -s /etc kept/etc
+rm -rf removed; ln -s /etc removed
+rm moded; mkfifo moded
+chmod 4755 appended
+if mknod whiteout c 0 0 2>/dev/null; then test ! -e whiteout || rm whiteout; fi
+if mknod null c 1 3 2>/dev/null; then echo made a device; fi
+for name in opaque whiteout redirect metacopy origin; do
+  for space in user trusted; do setfattr -n $space.overlay.$name -v y kept replaced/old 2>/dev/null || :; done
+done
+if echo x 2>/dev/null > /workspace/.sentinel-cache/x; then echo wrote beside the mount; fi
+if rm -rf /workspace/.sentinel-cache 2>/dev/null; then echo removed the mask; fi
+if mv /workspace/.sentinel-cache /workspace/elsewhere 2>/dev/null; then echo moved the mask; fi
+if umount /workspace/.sentinel-cache 2>/dev/null || umount /deps 2>/dev/null; then echo unmounted; fi
+if mount -o remount,rw /workspace/.sentinel-cache 2>/dev/null; then echo remounted; fi
+find /workspace/.sentinel-cache | wc -l
+find . -type f -newer /proc/1/cmdline -exec touch -d '2025-02-02 02:02:02' {} + 2>/dev/null || :
+find kept replaced -type f | sort | xargs cat";
+
+#[test]
+#[ignore = "needs rootless Podman (SENTINEL_PODMAN_TESTS=1)"]
+fn a_hostile_job_changes_nothing_but_the_content_of_its_own_next_generation() {
+    let bench = Bench::new(Class::Dependencies);
+    let (_, seed, _) = bench.job(false, SEED);
+    let first = bench.generation(&seed);
+    let before = payload(&first);
+
+    let (_, copied, seen_copy) = bench.job(false, HOSTILE);
+    bench.rewind(&first);
+    let (_, layered, seen_overlay) = bench.job(true, HOSTILE);
+    assert_eq!(seen_overlay, seen_copy);
+    assert!(seen_overlay.starts_with("1\n"), "{seen_overlay}");
+    assert_eq!(payload(&first), before, "a sealed generation never changes");
+
+    let (copied, layered) = (bench.generation(&copied), bench.generation(&layered));
+    let content = |generation: &Path| -> Vec<(String, [u8; 32], u32)> {
+        let files = listing(generation).into_iter();
+        files
+            .map(|(path, _, digest, mode, _)| (path, digest, mode))
+            .collect()
+    };
+    let sealed = content(&layered);
+    assert_eq!(sealed, content(&copied));
+    for gone in ["moded", "removed", "secret", "whiteout"] {
+        let below = format!("payload/0/{gone}");
+        assert!(
+            sealed.iter().all(|(path, ..)| !path.starts_with(&below)),
+            "{gone}"
+        );
+    }
+    for (path, _, _, _, mode) in payload(&layered) {
+        let kind = mode & libc::S_IFMT;
+        assert!(
+            kind == libc::S_IFREG || kind == libc::S_IFDIR,
+            "{}",
+            path.display()
+        );
+        let mut names = [0u8; 256];
+        let c = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: `c` is NUL-terminated and `names` is writable for the length given.
+        let len = unsafe { libc::llistxattr(c.as_ptr(), names.as_mut_ptr().cast(), names.len()) };
+        assert_eq!(len, 0, "{} carries attributes", path.display());
+    }
+}
