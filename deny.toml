@@ -32,11 +32,18 @@ allow = [
     "CDLA-Permissive-2.0",
 ]
 confidence-threshold = 0.9
+unused-allowed-license = "deny"
 
 [bans]
-multiple-versions = "warn"
+# One version of each crate. A second one that cannot be avoided yet gets a `skip` entry with its reason.
+multiple-versions = "deny"
 wildcards = "deny"
 allow-wildcard-paths = true
+workspace-dependencies = { duplicates = "deny", include-path-dependencies = false, unused = "deny" }
+deny = [
+    { crate = "openssl-sys", reason = "rustls with aws-lc-rs is the one TLS stack" },
+    { crate = "ring", reason = "aws-lc-rs is the one crypto provider: ring has no post-quantum key exchange" },
+]
 
 [sources]
 unknown-registry = "deny"
@@ -44,9 +51,13 @@ unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
 allow-git = []
 
-# Checked by `cargo advisories` (CI on every pull request and daily on main). An
-# entry here is an accepted advisory: its reason, and what removes it.
+# Checked by `cargo advisories` (CI on every pull request and daily on main).
 [advisories]
 version = 2
-yanked = "warn"
+yanked = "deny"
+unmaintained = "all"
+unsound = "all"
+# An accepted advisory needs an entry { id, reason } that says what removes it, and comes back after this long.
 ignore = []
+ignore-expiry = "P90D"
+unused-ignored-advisory = "deny"

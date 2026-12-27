@@ -970,12 +970,12 @@ fn a_loosened_containerfile_web_is_refused() {
         file.replacen(from, to, 1)
     };
     refused(
-        &change("node:22.22.1-slim", "node:latest"),
+        &change("node:26.15.1-slim", "node:latest"),
         &ignore,
         "exact",
     );
     refused(
-        &change("node:22.22.1-slim", "node:20.11.0-slim"),
+        &change("node:26.15.1-slim", "node:20.11.0-slim"),
         &ignore,
         "older than 22",
     );

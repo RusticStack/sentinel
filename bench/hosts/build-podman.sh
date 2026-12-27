@@ -4,8 +4,8 @@
 # and its conmon has no journald). Points ACCOUNT's containers.conf and PATH at them. Run as root; never removes a package.
 #   sudo bash build-podman.sh ACCOUNT [PODMAN_VERSION] [CONMON_VERSION]
 set -euo pipefail
-ACCOUNT=$1 VERSION=${2:-v5.7.0} CONMON=${3:-v2.1.13}
-GO=1.25.5
+ACCOUNT=$1 VERSION=${2:-v5.8.11} CONMON=${3:-v2.2.1}
+GO=1.27.5
 OPT=/opt/sentinel/toolchain
 ARCH=$(dpkg --print-architecture)
 export DEBIAN_FRONTEND=noninteractive
