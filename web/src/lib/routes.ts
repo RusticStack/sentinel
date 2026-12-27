@@ -19,18 +19,22 @@ export function logHref(run: string, attempt: string, spot?: LogSpot): Route {
   return `/runs/${run}/logs/${attempt}${query.size ? `?${query}` : ""}` as Route;
 }
 
-export interface FeedFilter {
+export interface RunsFilter {
   /** `organization/repository`. */
-  repo?: string;
-  by?: "ref" | "pr" | "sha";
-  q?: string;
+  repository?: string;
   state?: string;
-  /** Where the page goes on from. */
+  /** Only what the reader started. */
+  mine?: boolean;
+  /** `#482`, the beginning of a commit, a branch, or any text. */
+  q?: string;
+  /** Where the list goes on from. */
   after?: string;
+  /** The run whose panel is open. */
+  run?: string;
 }
 
-export function feedHref(filter: FeedFilter = {}): Route {
+export function runsHref({ repository, state, mine, q, after, run }: RunsFilter = {}): Route {
   const query = new URLSearchParams();
-  for (const [name, value] of Object.entries(filter)) if (value) query.set(name, value);
-  return (query.size ? `/?${query}` : "/") as Route;
+  for (const [name, value] of Object.entries({ repository, state, mine: mine && "1", q, after, run })) if (value) query.set(name, value);
+  return (query.size ? `/runs?${query}` : "/runs") as Route;
 }

@@ -1,60 +1,67 @@
-import { cookies } from "next/headers";
-import { Link } from "@/ui/link";
+import type { Route } from "next";
+import { cookies, headers } from "next/headers";
 import type { ReactNode } from "react";
-import { required, session } from "@/server/controller";
+import { SIDEBAR_COOKIE } from "@/components/shell/cookies";
+import { Host } from "@/components/shell/host";
+import { LiveStanding } from "@/components/shell/live";
+import { type Reader, Sidebar } from "@/components/shell/sidebar";
+import { standing } from "@/components/shell/standing";
+import { placesFor } from "@/lib/nav";
+import { organizationHref } from "@/lib/places";
+import { read, required, session } from "@/server/controller";
+import { scope } from "@/server/scope";
 import { Problem } from "@/ui/load";
-import { MainNav, Menu } from "@/ui/menu";
-import { Shortcuts } from "@/ui/shortcuts";
 import { StepUp } from "@/ui/step-up";
-import { THEME_COOKIE, themeOf } from "@/ui/theme";
 import { Toaster } from "@/ui/toast";
 
 export default async function AppLayout({ children }: { children: ReactNode }) {
-  const [current, jar] = await Promise.all([session().then(required), cookies()]);
-  const admin = current.ok && current.value.me.super_admin;
+  const [current, chosen, jar, sent] = await Promise.all([session().then(required), scope(), cookies(), headers()]);
+  if (!current.ok) {
+    return (
+      <main id="main" className="mx-auto max-w-xl px-(--gutter) py-16">
+        <h1 className="text-xl">Sentinel is not answering</h1>
+        <div className="mt-4">
+          <Problem fault={current.error} what="your account" />
+        </div>
+      </main>
+    );
+  }
+  const { me, tenants } = current.value;
+  const settings: Route = chosen.one ? organizationHref(chosen.one) : "/organizations";
+  const reader: Reader = {
+    name: me.username ?? me.email ?? "Account",
+    email: me.username ? me.email : null,
+    github: me.super_admin || tenants.some(({ role }) => role === "admin"),
+    platform: me.super_admin,
+    tenants,
+    scope: chosen.one,
+    settings,
+    mac: /Mac|iPhone|iPad/.test(sent.get("user-agent") ?? ""),
+  };
+  const reads = { one: chosen.narrow, slugs: chosen.chosen };
+  // One element for both places, so that it travels once.
+  const sidebar = <Sidebar reader={reader} />;
   return (
-    <>
-      <a
-        href="#main"
-        className="absolute left-2 z-30 -translate-y-20 rounded-control bg-ink px-3 py-2 text-on-ink focus:top-2 focus:translate-y-0"
-      >
+    <div id="shell" className="shell" data-sidebar={jar.get(SIDEBAR_COOKIE)?.value === "collapsed" ? "collapsed" : undefined}>
+      <a href="#main" className="fixed top-2 left-2 z-50 -translate-y-20 rounded-md bg-primary px-3 py-2 font-medium text-primary-foreground focus:translate-y-0">
         Skip to content
       </a>
-      <header className="sticky top-0 z-10 border-b border-line bg-ground">
-        <div className="mx-auto flex h-12 max-w-page items-center gap-2 px-4 lg:px-6">
-          <Link href="/" className="mr-3 flex min-h-8 items-center gap-2 font-bold">
-            <svg viewBox="0 0 32 32" className="size-5" fill="currentColor" fillRule="evenodd" aria-hidden="true">
-              <path d="M16 2a14 14 0 1 0 0 28 14 14 0 0 0 0-28Zm0 4a10 10 0 1 1 0 20 10 10 0 0 1 0-20Zm0 4a6 6 0 0 1 0 12Z" />
-            </svg>
-            Sentinel
-          </Link>
-          <MainNav className="hidden gap-1 md:flex" admin={admin} />
-          <div className="ml-auto flex min-w-0 items-center gap-2">
-            <Shortcuts admin={admin} />
-            {current.ok ? (
-              <Menu
-                name={current.value.me.username ?? "Account"}
-                email={current.value.me.email}
-                admin={admin}
-                github={current.value.me.super_admin || current.value.tenants.some(({ role }) => role === "admin")}
-                theme={themeOf(jar.get(THEME_COOKIE)?.value)}
-              />
-            ) : null}
-          </div>
+      <LiveStanding first={standing(read, reads)} chosen={reads}>
+        <aside aria-label="Sidebar" className="sidebar fixed inset-y-0 left-0 z-40 w-(--sidebar-width) max-md:hidden">
+          {sidebar}
+        </aside>
+        <div aria-hidden="true" className="shell-frame" />
+        <div className="md:py-2 md:pr-2 md:pl-(--sidebar-width)">
+          <main id="main" tabIndex={-1} className="flex min-h-svh min-w-0 flex-col outline-none md:min-h-[calc(100svh-1rem)]">
+            {children}
+          </main>
         </div>
-      </header>
-      {current.ok ? (
-        children
-      ) : (
-        <main id="main" className="mx-auto max-w-page px-4 lg:px-6 py-8">
-          <h1 className="text-title">Sentinel is not answering</h1>
-          <div className="mt-4">
-            <Problem fault={current.error} what="your account" />
-          </div>
-        </main>
-      )}
+        <Host serverMs={Date.now()} places={placesFor({ settings, platform: me.super_admin })} mac={reader.mac} tenant={chosen.narrow}>
+          {sidebar}
+        </Host>
+      </LiveStanding>
       <StepUp />
       <Toaster />
-    </>
+    </div>
   );
 }

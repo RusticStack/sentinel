@@ -205,6 +205,20 @@
   --ease-out: cubic-bezier(0.2, 0, 0, 1);
 }
 
+/* What stands in the sidebar while it shows icons only: collapsed, or in a window too narrow for its words. */
+@custom-variant rail {
+  @media (48rem <= width < 64rem) {
+    .sidebar & {
+      @slot;
+    }
+  }
+  @media (width >= 64rem) {
+    [data-sidebar="collapsed"] .sidebar & {
+      @slot;
+    }
+  }
+}
+
 @layer base {
   * {
     border-color: var(--border);
@@ -317,6 +331,54 @@
   ::after {
     transition-duration: 1ms !important;
   }
+}
+
+/*
+ * The frame. The page scrolls as a document, so that finding in it, going back to a place and phones work as anywhere,
+ * under a fixed hole with round corners that paints everything around itself.
+ */
+.shell {
+  --sidebar-width: 0px;
+}
+.shell-frame {
+  display: none;
+}
+@media (width >= 48rem) {
+  .shell {
+    --sidebar-width: 3rem;
+  }
+  .shell-frame {
+    position: fixed;
+    inset: 0.5rem 0.5rem 0.5rem var(--sidebar-width);
+    z-index: 30;
+    display: block;
+    border-radius: var(--radius-lg);
+    box-shadow:
+      0 0 0 100vmax var(--frame),
+      inset 0 0 0 1px var(--border);
+    pointer-events: none;
+  }
+}
+@media (width >= 64rem) {
+  .shell:not([data-sidebar="collapsed"]) {
+    --sidebar-width: 14.5rem;
+  }
+}
+/* A page that takes longer than a moment to come. */
+@keyframes going {
+  from {
+    transform: scaleX(0);
+  }
+  30% {
+    transform: scaleX(0.55);
+  }
+  to {
+    transform: scaleX(0.94);
+  }
+}
+@utility going {
+  transform-origin: 0 50%;
+  animation: going 8s var(--ease-out) 300ms both;
 }
 
 ::highlight(log-hit) {
