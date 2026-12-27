@@ -295,7 +295,8 @@ fn drill() {
 
     let restored = temp.path().join("restored");
     let t = Instant::now();
-    let report = backup::restore(&target, &full.id, &restored, None).unwrap();
+    let report =
+        backup::restore(&backup::Source::open(&target), &full.id, &restored, None).unwrap();
     let restore_ms = t.elapsed().as_millis();
     let t = Instant::now();
     let reopened = Store::open(restored.join("metadata.sqlite"), Durability::Full).unwrap();
