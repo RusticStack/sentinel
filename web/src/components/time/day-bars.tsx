@@ -8,6 +8,8 @@ import { useZone } from "@/lib/zone";
 
 const HEIGHT = 60;
 const GAP = 2;
+/** The scale ends here or higher, so that one run on a quiet day is a small bar. */
+const LEAST = 4;
 
 const failedIn = (bucket: RunHistogram["buckets"][number]) => Object.entries(bucket).reduce((sum, [state, n]) => sum + (isFailure(state) ? n : 0), 0);
 const sum = (numbers: number[]) => numbers.reduce((a, b) => a + b, 0);
@@ -31,8 +33,8 @@ export function DayBars({ of }: { of: RunHistogram }) {
   const down = buckets.map(failedIn);
   const most = Math.max(...up);
   const worst = Math.max(...down);
-  const scale = (HEIGHT - GAP) / Math.max(1, most + worst);
-  const line = most * scale;
+  const scale = (HEIGHT - GAP) / Math.max(LEAST, most + worst);
+  const line = HEIGHT - GAP - worst * scale;
   const bars = (counts: number[], from: number, to: 1 | -1) => counts.map((n, i) => (n ? `M${i * 10 + 1} ${from}h8v${(to * Math.max(1.5, n * scale)).toFixed(1)}h-8z` : "")).join("");
   const clockAt = (ms: number) => new Date(ms - zone * 60_000).toISOString().slice(11, 16);
   const day = (ms: number) => Math.floor((ms - zone * 60_000) / 86_400_000);
