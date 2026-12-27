@@ -126,6 +126,50 @@ fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).trim().to_owned()
 }
 
+/// What the files of the VMs under `root` occupy, without their scratch disks: those have a size of their own.
+fn occupied(root: &std::path::Path) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    let mut bytes = 0;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+            let meta = entry.metadata().unwrap();
+            if meta.is_dir() {
+                stack.push(entry.path());
+            } else if entry.file_name() != "scratch.ext4" {
+                bytes += meta.blocks() * 512;
+            }
+        }
+    }
+    bytes
+}
+
+#[test]
+#[ignore = "needs a KVM host: SENTINEL_MICROVM_TESTS=1"]
+fn what_a_guest_writes_to_its_console_takes_no_disk_of_the_worker() {
+    let setup = setup();
+    pull();
+    let root = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let (_, vm) = start(root.path(), &setup, workspace.path(), &[]);
+    let before = occupied(root.path());
+    let started = Instant::now();
+    let exit = vm
+        .exec(
+            &sh(
+                "dd if=/dev/zero of=/dev/ttyS0 bs=4096 count=200; echo written",
+                120,
+            ),
+            &[],
+        )
+        .unwrap();
+    eprintln!("{:?} {}", started.elapsed(), text(&exit.stderr));
+    assert_eq!(text(&exit.stdout), "written");
+    let grown = occupied(root.path()).saturating_sub(before);
+    assert!(grown < 64 << 10, "{grown}");
+    vm.destroy().unwrap();
+}
+
 #[test]
 #[ignore = "needs a KVM host: SENTINEL_MICROVM_TESTS=1"]
 fn a_guest_runs_steps_with_the_workspace_and_brings_back_what_the_host_reads() {
@@ -651,8 +695,8 @@ fn pid_alive(pid: u32) -> bool {
     std::path::Path::new(&format!("/proc/{pid}")).exists()
 }
 
-/// Everything a VM can leave behind, checked after its removal: no directory (so no scratch overlay, console
-/// log, rules or socket), no scope, no process of the VM's (VMM, namespace holder, `pasta`), hence no tap and
+/// Everything a VM can leave behind, checked after its removal: no directory (so no scratch overlay,
+/// rules or socket), no scope, no process of the VM's (VMM, namespace holder, `pasta`), hence no tap and
 /// no network namespace and no `vmtap` on the host.
 fn assert_vm_left_nothing(root: &std::path::Path, attempt: AttemptId, pids: &[u32]) {
     assert!(!microvm::exists(root, attempt), "the VM directory remains");
