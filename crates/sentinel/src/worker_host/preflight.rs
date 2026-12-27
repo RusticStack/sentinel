@@ -2,10 +2,13 @@
 
 use std::{fs, path::Path};
 
-use crate::host::{
-    self, Failure, Host, Layout, Result,
-    packages::{self, Lack, Packager},
-    say,
+use crate::{
+    cli::JobNetwork,
+    host::{
+        self, Failure, Host, Layout, Result,
+        packages::{self, Lack, Packager},
+        say,
+    },
 };
 
 /// What the checks found, for the installer and for the operator to read.
@@ -24,8 +27,27 @@ fn podman_version(host: &mut dyn Host) -> Option<(u32, String)> {
     Some((major, version.to_owned()))
 }
 
+/// What jobs with a network need besides: the tap and the address of a microVM, its rules, and the way out.
+pub fn network_lacks(layout: &Layout) -> Vec<Lack> {
+    let ip = packages::of(layout).map_or_default(|p| vec![p.ip]);
+    [
+        ("ip", ip),
+        ("nft", vec![Packager::NFTABLES]),
+        ("pasta", vec![Packager::PASST]),
+    ]
+    .into_iter()
+    .filter(|(tool, _)| !packages::has(layout, tool))
+    .map(|(name, packages)| Lack { name, packages })
+    .collect()
+}
+
 /// Judges the machine and prints the line that sums it up. Installs missing packages only with `with_packages`.
-pub fn check(layout: &Layout, host: &mut dyn Host, with_packages: bool) -> Result<Machine> {
+pub fn check(
+    layout: &Layout,
+    host: &mut dyn Host,
+    network: JobNetwork,
+    with_packages: bool,
+) -> Result<Machine> {
     let refuse = |why: String| Err(Failure::refused(why));
     if !layout.root.join("run/systemd/system").is_dir() {
         return refuse(
@@ -90,6 +112,22 @@ pub fn check(layout: &Layout, host: &mut dyn Host, with_packages: bool) -> Resul
             packages: named(|p| vec![p.user_bus]),
         });
     }
+    // The worker fetches a job's source itself.
+    if !packages::has(layout, "git") {
+        lacks.push(Lack {
+            name: "git",
+            packages: vec![Packager::GIT],
+        });
+    }
+    if !packages::has(layout, "ssh") {
+        lacks.push(Lack {
+            name: "an SSH client",
+            packages: named(|p| vec![p.ssh]),
+        });
+    }
+    if network == JobNetwork::Egress {
+        lacks.extend(network_lacks(layout));
+    }
     let installed = packages::provide(layout, host, lacks, with_packages)?;
     let podman = match podman_version(host) {
         Some((major, version)) if major >= 4 => version,
@@ -150,6 +188,8 @@ mod tests {
             ("usr/bin/podman", ""),
             ("usr/bin/newuidmap", ""),
             ("usr/bin/newgidmap", ""),
+            ("usr/bin/git", ""),
+            ("usr/bin/ssh", ""),
             ("usr/lib/systemd/user/dbus.socket", ""),
         ] {
             write(root, path, text);
@@ -164,7 +204,8 @@ mod tests {
     }
 
     fn refusal(dir: &tempfile::TempDir, host: &mut Fake, with_packages: bool) -> String {
-        let failure = check(&Layout::under(dir.path(), &PRODUCT), host, with_packages)
+        let layout = Layout::under(dir.path(), &PRODUCT);
+        let failure = check(&layout, host, JobNetwork::None, with_packages)
             .err()
             .expect("a refusal");
         assert_eq!(failure.code, 2, "{}", failure.message);
@@ -174,9 +215,14 @@ mod tests {
     #[test]
     fn a_machine_that_has_everything_passes() {
         let dir = machine();
-        let found = check(&Layout::under(dir.path(), &PRODUCT), &mut fake(), false)
-            .map_err(|f| f.message)
-            .unwrap();
+        let found = check(
+            &Layout::under(dir.path(), &PRODUCT),
+            &mut fake(),
+            JobNetwork::None,
+            false,
+        )
+        .map_err(|f| f.message)
+        .unwrap();
         assert!(!found.kvm && found.installed.is_empty());
     }
 
@@ -221,13 +267,15 @@ mod tests {
 
     #[test]
     fn missing_packages_are_named_for_the_distribution_and_installed_only_on_request() {
-        for (os, command) in [
+        for (os, refresh, command) in [
             (
                 "ID=ubuntu\nID_LIKE=debian\n",
+                true,
                 "apt-get install --yes --no-remove podman uidmap",
             ),
             (
                 "ID=\"almalinux\"\nID_LIKE=\"rhel centos fedora\"\n",
+                false,
                 "dnf install --assumeyes podman shadow-utils",
             ),
         ] {
@@ -239,13 +287,20 @@ mod tests {
             let mut host = fake();
             let message = refusal(&dir, &mut host, false);
             assert!(message.contains(command), "{message}");
+            assert_eq!(message.contains("apt-get update && "), refresh, "{message}");
             assert!(!host.did(command));
 
             let mut host = fake();
-            let found = check(&Layout::under(dir.path(), &PRODUCT), &mut host, true)
-                .map_err(|f| f.message)
-                .unwrap();
+            let found = check(
+                &Layout::under(dir.path(), &PRODUCT),
+                &mut host,
+                JobNetwork::None,
+                true,
+            )
+            .map_err(|f| f.message)
+            .unwrap();
             assert!(host.did(command));
+            assert_eq!(host.did("apt-get update"), refresh);
             assert_eq!(found.installed[0], "podman");
 
             let mut host = fake().answer(command, false, "podman : Conflicts: containerd.io");
@@ -258,6 +313,28 @@ mod tests {
     }
 
     #[test]
+    fn what_fetches_the_source_is_asked_for_and_what_the_network_needs_only_with_it() {
+        let dir = machine();
+        let layout = Layout::under(dir.path(), &PRODUCT);
+        for tool in ["git", "ssh"] {
+            fs::remove_file(dir.path().join("usr/bin").join(tool)).unwrap();
+        }
+        let message = refusal(&dir, &mut fake(), false);
+        assert!(
+            message.contains("--no-remove git openssh-client\n"),
+            "{message}"
+        );
+        let mut host = fake();
+        let found = check(&layout, &mut host, JobNetwork::Egress, true)
+            .map_err(|f| f.message)
+            .unwrap();
+        assert_eq!(
+            found.installed,
+            ["git", "openssh-client", "iproute2", "nftables", "passt"]
+        );
+    }
+
+    #[test]
     fn an_unfinished_installation_is_cleared_and_the_checks_go_on() {
         let dir = machine();
         write(
@@ -266,9 +343,14 @@ mod tests {
             "accounts=sentinel-worker\n",
         );
         write(dir.path(), "var/lib/sentinel-worker/worker.key", "KEY");
-        check(&Layout::under(dir.path(), &PRODUCT), &mut fake(), false)
-            .map_err(|f| f.message)
-            .unwrap();
+        check(
+            &Layout::under(dir.path(), &PRODUCT),
+            &mut fake(),
+            JobNetwork::None,
+            false,
+        )
+        .map_err(|f| f.message)
+        .unwrap();
         for path in ["opt/sentinel-worker", "var/lib/sentinel-worker"] {
             assert!(!dir.path().join(path).exists(), "{path}");
         }

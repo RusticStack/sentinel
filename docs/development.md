@@ -84,6 +84,7 @@ They are `#[ignore]`d with the reason, so a normal run reports them as skipped. 
 | `-p sentinel-worker --test crash_consistency` | `strace` and `SENTINEL_CRASH_TESTS=1`: a crash at every point of a log's life |
 | the same, `power_cut_on_dm_flakey` | root, `dm-flakey` and `SENTINEL_POWER_LOSS_TESTS=1`: real power cuts, on a machine of your own |
 | `-p sentinel-api --test history` | a host to itself (`-x`): a latency budget |
+| `scripts/verify/install-proof.py` | `/dev/kvm` and rootless Podman: the installers on [fresh virtual machines](releasing.md#on-fresh-machines) |
 | `scripts/git-fixtures/run.sh exercise` | rootless Podman: hooks of real [Git forges](../scripts/git-fixtures/README.md) |
 | browser tests | below |
 

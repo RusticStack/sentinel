@@ -23,7 +23,7 @@ A database is refused, and left as it was, when a newer release has already upgr
 
 Before it changes a database, the controller copies it beside the original: `metadata.sqlite.v001` is the database as it was at schema 1. The copy takes its name only once it is durable, and the newest two are kept. The log line `schema_upgraded` names it. Objects, logs and keys are not copied, because an upgrade does not change them.
 
-Each step of the upgrade is one transaction. When one fails, the controller does not start, and the message names the schema the database stands at and the copy to go back to.
+The whole upgrade of the database is one transaction. When any part of it fails, the controller does not start and the database is still at its old schema, so the older release starts again without the copy.
 
 ## Going back
 

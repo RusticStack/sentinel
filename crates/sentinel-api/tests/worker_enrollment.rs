@@ -327,6 +327,7 @@ fn issuing_needs_a_fresh_step_up_and_the_secret_is_returned_once() {
     let d = deployment();
     let body = json!({
         "pool": d.pool.to_string(),
+        "job_network": "egress",
         "cpu_millis": 4000,
         "memory_bytes": 8_589_934_592u64,
         "priority": 5,
@@ -377,6 +378,11 @@ fn issuing_needs_a_fresh_step_up_and_the_secret_is_returned_once() {
         command.contains(&secret) && command.contains(&format!("{WEB}/api/v1/worker/install.sh"))
     );
     assert!(command.contains(issued["script"]["sha256"].as_str().unwrap()));
+    // No distribution comes with Podman, and the command has to do on a new machine.
+    assert!(
+        command.contains("install --job-network egress --with-packages <<"),
+        "{command}"
+    );
     // The secret goes to standard input: it is on a line of its own and in no word of a command.
     assert!(command.lines().any(|line| line == secret));
     assert_eq!(issued["host"]["cpu_millis"], 4000);
@@ -421,6 +427,7 @@ fn issuing_refuses_what_cannot_work_with_a_stated_reason() {
         (json!({ "pool": pool, "cpu_millis": 0 }), 400),
         (json!({ "pool": pool, "priority": 101 }), 400),
         (json!({ "pool": pool, "name": "a; reboot" }), 400),
+        (json!({ "pool": pool, "job_network": "all" }), 400),
         (json!({ "pool": "not-a-pool" }), 400),
         (json!({ "pool": PoolId::new().to_string() }), 404),
     ] {

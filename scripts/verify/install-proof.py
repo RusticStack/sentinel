@@ -1,0 +1,802 @@
+#!/usr/bin/env python3
+"""Proves the installers on real machines: disposable virtual machines with the distributions' own cloud images.
+
+    scripts/verify/install-proof.py packages DIR
+    scripts/verify/install-proof.py run DIR [--distro NAME]... [--only STEP,..] [--tcg]
+
+"packages" builds the packages the proof installs, from the commit that is checked out: DIR/one is this release, DIR/two
+the next one, with a migration more, and DIR/half one whose second migration fails after the first was applied. The
+inputs of a release (docs/releasing.md#microvm-assets) have to be in DIR/assets.
+
+"run" starts a controller's machine and a worker's machine per distribution and takes them through installation, a first
+run, a reboot, upgrades and removal, the way docs/onboarding.md tells an owner to. It needs rootless Podman and
+/dev/kvm. QEMU and the other tools are in a container, so the host gets no package, no bridge and no root process. The
+machines share a network of their own and reach the internet through QEMU. --tcg emulates the processor where there is no
+/dev/kvm, which is many times slower.
+
+Images are checked against the checksums their distribution publishes and kept in DIR/images, 6 GiB at most. What every
+command answered is in DIR/record.
+
+Caddy signs with an authority of its own here, because a public one gives no certificate to a machine without a public
+name.
+"""
+
+import argparse
+import contextlib
+import hashlib
+import http.client
+import json
+import os
+import platform
+import re
+import shlex
+import shutil
+import signal
+import socket
+import ssl
+import subprocess
+import sys
+import tempfile
+import textwrap
+import time
+import traceback
+import urllib.request
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+ARCH = platform.machine()
+DEB = {"x86_64": "amd64", "aarch64": "arm64"}[ARCH]
+# name: directory, image, file with the checksums. {} is the architecture as the distribution writes it.
+IMAGES = {
+    "debian-13": ("https://cloud.debian.org/images/cloud/trixie/latest/", f"debian-13-genericcloud-{DEB}.qcow2", "SHA512SUMS"),
+    "ubuntu-24.04": ("https://cloud-images.ubuntu.com/releases/noble/release/", f"ubuntu-24.04-server-cloudimg-{DEB}.img", "SHA256SUMS"),
+    "ubuntu-26.04": ("https://cloud-images.ubuntu.com/releases/resolute/release/", f"ubuntu-26.04-server-cloudimg-{DEB}.img", "SHA256SUMS"),
+    "fedora": (f"https://dl.fedoraproject.org/pub/fedora/linux/releases/45/Cloud/{ARCH}/images/", rf"Fedora-Cloud-Base-Generic-45-[0-9.]+\.{ARCH}\.qcow2", rf"Fedora-Cloud-45-[0-9.]+-{ARCH}-CHECKSUM"),
+    "rocky-10": (f"https://dl.rockylinux.org/pub/rocky/10/images/{ARCH}/", f"Rocky-10-GenericCloud-Base.latest.{ARCH}.qcow2", f"Rocky-10-GenericCloud-Base.latest.{ARCH}.qcow2.CHECKSUM"),
+}
+IMAGE_CACHE_BYTES = 6 << 30
+TOOLS = """
+FROM docker.io/library/debian:13
+RUN apt-get update && apt-get install --yes --no-install-recommends \\
+      qemu-system-x86 qemu-system-arm qemu-efi-aarch64 qemu-utils xorriso openssh-client openssh-server git curl \\
+      ca-certificates python3 \\
+    && rm -rf /var/lib/apt/lists/* && useradd --create-home --shell /bin/sh git && usermod -p '*' git && mkdir -p /run/sshd
+"""
+NAME = "ci.example.com"
+SERVER, WORKER = "192.168.77.10", "192.168.77.11"
+KVM = 3
+PASSWORD = "correct horse battery staple"
+
+
+def sh(*command, **options):
+    return subprocess.run([str(c) for c in command], check=True, text=True, **options)
+
+
+# --- the packages -----------------------------------------------------------------------------------------------------
+
+
+def packages(out: Path):
+    out.mkdir(parents=True, exist_ok=True)
+    assets = ["--assets", out / "assets"]
+    if not any((out / "assets").glob("node-*")):
+        sh("scripts/release/package.sh", "fetch-assets", *assets, cwd=ROOT)
+    build = ["scripts/release/package.sh", "build", *assets]
+    if ARCH != "x86_64":
+        build += ["--skip-microvm", "--skip-agent"]
+    sh(*build, "--out", out / "one", cwd=ROOT)
+    source = out / "source"
+    shutil.rmtree(source, ignore_errors=True)
+    sh("git", "clone", "--quiet", ROOT, source)
+    version = change(source, "1", "CREATE TABLE proof(id INTEGER PRIMARY KEY) STRICT;")
+    sh(*build, "--out", out / "two", cwd=source)
+    change(source, "2", "CREATE TABLE proof_too(id INTEGER) STRICT; INSERT INTO missing VALUES (1);")
+    sh("cargo", "build", "--locked", "--release", "-p", "sentinel", "--features", "server", cwd=source)
+    half = out / "half"
+    shutil.rmtree(half, ignore_errors=True)
+    half.mkdir()
+    name = f"sentinel-{version}-{ARCH}-linux-server"
+    sh("tar", "-xzf", out / "two" / f"{name}.tar.gz", "-C", half)
+    target = Path(os.environ.get("CARGO_TARGET_DIR", source / "target"))
+    shutil.copy(target / "release/sentinel", half / name / "bin/sentinel")
+    sh("tar", "-czf", half / f"{name}.tar.gz", "-C", half, name)
+    shutil.rmtree(half / name)
+    print("packages are in", out)
+
+
+def change(source: Path, patch: str, sql: str) -> str:
+    """Makes the checkout the release after this one, with one more migration."""
+    schema = source / "crates/sentinel-store/src/schema.rs"
+    text = schema.read_text()
+    changed = re.sub(r"(MIGRATIONS: &\[&str\] = &\[.*?)\];", lambda m: f"{m[1]}, {json.dumps(sql)}];", text, count=1, flags=re.S)
+    assert changed != text
+    schema.write_text(changed)
+    cargo = source / "Cargo.toml"
+    text = cargo.read_text()
+    version = re.search(r'\[workspace\.package\][^\[]*?\nversion *= *"([0-9.]+)', text)[1]
+    new = f"{version.rsplit('.', 1)[0]}.{int(version.rsplit('.', 1)[1]) + 1}"
+    text = re.sub(r'(\[workspace\.package\][^\[]*?\nversion *= *")[^"]*', lambda m: m[1] + new, text, count=1)
+    cargo.write_text(text)
+    sh("cargo", "update", "--workspace", "--offline", cwd=source)
+    sh("git", "-c", "user.name=proof", "-c", "user.email=proof@example.invalid", "commit", "--quiet", "--all", "-m", f"proof {patch}", cwd=source)
+    return new
+
+
+# --- the host ---------------------------------------------------------------------------------------------------------
+
+
+def launch(args):
+    """Runs this file again in a container that has the tools."""
+    data = args.dir.resolve()
+    for name in ("images", "record"):
+        (data / name).mkdir(exist_ok=True)
+    if not args.tcg and not os.access("/dev/kvm", os.R_OK | os.W_OK):
+        sys.exit("/dev/kvm cannot be used by this account; --tcg goes without it")
+    sh("podman", "build", "--quiet", "--tag", "localhost/install-proof", "-", input=TOOLS)
+    # Handed over open: the account may use it through a group, which runc does not take into a container.
+    if not args.tcg:
+        os.dup2(os.open("/dev/kvm", os.O_RDWR), KVM)
+    kvm = [] if args.tcg else [f"--preserve-fds={KVM - 2}"]
+    inside = [a for a in sys.argv[1:] if a != str(args.dir)]
+    ran = subprocess.run(
+        ["podman", "run", "--rm", *kvm, f"--volume={ROOT}:/repo:ro", f"--volume={data}:/data",
+         "--security-opt=label=disable", "--pids-limit=-1", "--shm-size=256m", "--env=INSIDE=1", "localhost/install-proof",
+         "python3", "-I", "/repo/scripts/verify/install-proof.py", inside[0], "/data", *inside[1:]],
+        pass_fds=[] if args.tcg else [KVM],
+    )
+    sys.exit(ran.returncode)
+
+
+# --- images -----------------------------------------------------------------------------------------------------------
+
+
+def fetch(url: str) -> bytes:
+    with urllib.request.urlopen(url, timeout=60) as answer:
+        return answer.read()
+
+
+def image(distro: str) -> Path:
+    base, pattern, sums = IMAGES[distro]
+    if "[" in pattern:
+        index = fetch(base).decode()
+        pattern, sums = re.search(pattern, index)[0], re.search(sums, index)[0]
+    text = fetch(base + sums).decode()
+    # "digest  file", "digest *file" or "SHA256 (file) = digest".
+    name = re.escape(pattern)
+    found = re.search(rf"^([0-9a-f]{{64,128}}) [ *]{name}$|^SHA256 \({name}\) = ([0-9a-f]{{64}})$", text, re.M)
+    if not found:
+        raise RuntimeError(f"{base}{sums} has no checksum for {pattern}")
+    digest = found[1] or found[2]
+    cache = Path("/data/images")
+    path = cache / f"{distro}-{digest[:16]}.qcow2"
+    if not path.exists():
+        part = path.with_suffix(".part")
+        sh("curl", "--fail", "--silent", "--show-error", "--location", "--retry", "3", "--output", part, base + pattern)
+        with part.open("rb") as f:
+            actual = hashlib.file_digest(f, "sha512" if len(digest) == 128 else "sha256").hexdigest()
+        if actual != digest:
+            part.unlink()
+            raise RuntimeError(f"{pattern} is not what {sums} says")
+        part.rename(path)
+    os.utime(path)
+    kept = sorted(cache.glob("*.qcow2"), key=lambda p: p.stat().st_mtime, reverse=True)
+    while sum(p.stat().st_size for p in kept) > IMAGE_CACHE_BYTES and len(kept) > 1:
+        kept.pop().unlink()
+    say(f"{distro}: {pattern}, {digest[:16]}… as published")
+    return path
+
+
+# --- machines ---------------------------------------------------------------------------------------------------------
+
+
+class Failed(Exception):
+    pass
+
+
+def say(text: str):
+    print(f"[{time.strftime('%H:%M:%S')}] {text}", flush=True)
+
+
+class Machine:
+    """One virtual machine, with an owner who may use sudo, as cloud images come."""
+
+    def __init__(self, work: Path, record: Path, image: Path, name: str, address: str, port: int, tcg: bool, forwards=(), cpus=2, memory=4096):
+        self.name, self.port, self.record, self.tcg = name, port, record, tcg
+        self.dir = work / name
+        self.dir.mkdir()
+        self.key = work / "owner"
+        if not self.key.exists():
+            sh("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", self.key)
+        disk, seed = self.dir / "disk.qcow2", self.dir / "seed.iso"
+        sh("qemu-img", "create", "-q", "-f", "qcow2", "-F", "qcow2", "-b", image, disk, "30G")
+        number = address.rsplit(".", 1)[1]
+        out, lan = f"52:54:00:77:01:{number}", f"52:54:00:77:02:{number}"
+        (self.dir / "meta-data").write_text(f"instance-id: {name}\nlocal-hostname: {name}\n")
+        (self.dir / "user-data").write_text("#cloud-config\n" + json.dumps({
+            "users": [{"name": "owner", "shell": "/bin/bash", "sudo": "ALL=(ALL) NOPASSWD:ALL",
+                       "ssh_authorized_keys": [self.key.with_suffix(".pub").read_text().strip()]}],
+            "ssh_pwauth": False,
+            # Stands in for the DNS records an owner makes. git.example.com is this container.
+            "bootcmd": [f"grep -q {NAME} /etc/hosts || printf '{SERVER} {NAME}\\n10.0.2.2 git.example.com\\n' >>/etc/hosts"],
+        }))
+        (self.dir / "network-config").write_text(json.dumps({"version": 2, "ethernets": {
+            "out": {"match": {"macaddress": out}, "set-name": "out", "dhcp4": True},
+            "lan": {"match": {"macaddress": lan}, "set-name": "lan", "addresses": [f"{address}/24"]},
+        }}))
+        sh("xorriso", "-as", "mkisofs", "-quiet", "-volid", "cidata", "-joliet", "-rock", "-output", seed,
+           *(self.dir / f for f in ("meta-data", "user-data", "network-config")), stderr=subprocess.DEVNULL)
+        link = work / "lan"
+        end = ("stream,id=lan,server=on" if address == SERVER else "stream,id=lan,server=off,reconnect-ms=1000")
+        forward = "".join(f",hostfwd=tcp:127.0.0.1:{a}-:{b}" for a, b in [(port, 22), *forwards])
+        if ARCH == "x86_64":
+            command = ["qemu-system-x86_64", "-machine", "q35"]
+        else:
+            command = ["qemu-system-aarch64", "-machine", "virt", "-bios", "/usr/share/qemu-efi-aarch64/QEMU_EFI.fd"]
+        command += ["-accel", "tcg,thread=multi", "-cpu", "max"] if tcg else ["-add-fd", f"fd={KVM},set=1", "-accel", "kvm,device=/dev/fdset/1", "-cpu", "host"]
+        command += [
+            "-smp", str(cpus), "-m", str(memory), "-display", "none", "-serial", f"file:{record / (name + '.console')}",
+            "-drive", f"file={disk},if=virtio,discard=unmap", "-drive", f"file={seed},if=virtio,format=raw,readonly=on",
+            "-netdev", f"user,id=out{forward}", "-device", f"virtio-net-pci,netdev=out,mac={out}",
+            "-netdev", f"{end},addr.type=unix,addr.path={link}", "-device", f"virtio-net-pci,netdev=lan,mac={lan}",
+            "-device", "virtio-rng-pci", "-qmp", f"unix:{self.dir / 'qmp'},server=on,wait=off",
+        ]
+        self.started = time.monotonic()
+        self.process = subprocess.Popen(command, stdin=subprocess.DEVNULL, pass_fds=[] if tcg else [KVM])
+
+    def ssh(self, *command):
+        return ["ssh", "-q", "-i", str(self.key), "-p", str(self.port), "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
+                "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=10", "-o", "ServerAliveCountMax=6", "owner@127.0.0.1", *command]
+
+    def run(self, command: str, stdin: str | bytes = "", timeout=1800, quiet=False):
+        """Runs what an owner types. Returns the status and everything that was printed."""
+        data = stdin.encode() if isinstance(stdin, str) else stdin
+        began = time.monotonic()
+        try:
+            ran = subprocess.run(self.ssh(command), input=data, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=timeout)
+            code, text = ran.returncode, ran.stdout.decode(errors="replace")
+        except subprocess.TimeoutExpired as late:
+            code, text = 124, (late.stdout or b"").decode(errors="replace")
+        if not quiet:
+            with (self.record / "transcript").open("a") as f:
+                f.write(f"\n{self.name}$ {command}\n{text}[{code}, {time.monotonic() - began:.1f} s]\n")
+        return code, text
+
+    def ok(self, command: str, stdin: str | bytes = "", timeout=1800) -> str:
+        code, text = self.run(command, stdin, timeout)
+        if code != 0:
+            raise Failed(f"{self.name}$ {command}\n{text[-3000:]}[{code}]")
+        return text
+
+    def boot_id(self):
+        code, text = self.run("cat /proc/sys/kernel/random/boot_id", timeout=30, quiet=True)
+        return text.strip() if code == 0 else None
+
+    def up(self, after=None, limit=300):
+        """Waits until the machine lets its owner in, after another boot than the one named."""
+        deadline = time.monotonic() + limit * (10 if self.tcg else 1)
+        while time.monotonic() < deadline:
+            if self.process.poll() is not None:
+                raise Failed(f"QEMU of {self.name} ended with {self.process.returncode}")
+            now = self.boot_id()
+            if now and now != after:
+                return now
+            time.sleep(1)
+        raise Failed(f"{self.name} did not come up; see its console in the record")
+
+    def put(self, source: Path, name: str):
+        with source.open("rb") as f:
+            subprocess.run(self.ssh(f"cat >{shlex.quote(name)}"), stdin=f, check=True, timeout=900)
+
+    def power(self, command: str):
+        """system_reset is the reset button, system_powerdown the power button."""
+        with socket.socket(socket.AF_UNIX) as s:
+            s.connect(str(self.dir / "qmp"))
+            f = s.makefile("rw")
+            f.readline()
+            for execute in ("qmp_capabilities", command):
+                f.write(json.dumps({"execute": execute}) + "\n")
+                f.flush()
+                f.readline()
+
+    def files(self) -> set[str]:
+        """What an administrator may care about: every file outside the places that change by themselves, the accounts and
+        the units that start by themselves."""
+        text = self.run(
+            "sudo find / -xdev \\( -path /proc -o -path /sys -o -path /dev -o -path /tmp -o -path /run -o -path /var/tmp -o -path /var/log "
+            "-o -path /var/cache -o -path /var/lib/apt -o -path /var/lib/dpkg -o -path /var/lib/dnf -o -path /usr/lib/sysimage "
+            "-o -path /var/lib/systemd -o -path /home -o -path /root -o -path /var/lib/cloud \\) -prune -o -print; "
+            "for f in passwd group subuid subgid; do sudo sed \"s|^|$f: |\" /etc/$f; done; "
+            "systemctl list-unit-files --state=enabled --no-legend | sed 's/^/enabled: /'; ls -d /home/* /run/user/* /var/lib/systemd/linger/* 2>/dev/null",
+            quiet=True)[1]
+        return {line.rstrip() for line in text.splitlines()}
+
+    def stop(self):
+        self.process.terminate()
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            self.process.wait(20)
+        self.process.kill()
+
+
+# --- the controller, as the pages use it --------------------------------------------------------------------------------
+
+
+class Api:
+    def __init__(self, ca: str):
+        self.tls = ssl.create_default_context(cadata=ca)
+        self.cookie = self.csrf = None
+
+    def call(self, method: str, path: str, body=None, want=(200, 201, 202)):
+        connection = http.client.HTTPSConnection(NAME, 443, context=self.tls, timeout=60)
+        headers = {}
+        if self.cookie:
+            headers["cookie"] = self.cookie
+        if body is not None or method != "GET":
+            headers |= {"content-type": "application/json", "origin": f"https://{NAME}"}
+            if self.csrf:
+                headers["x-sentinel-csrf"] = self.csrf
+        connection.request(method, path, json.dumps(body) if body is not None else ("{}" if method == "POST" else None), headers)
+        answer = connection.getresponse()
+        text = answer.read().decode(errors="replace")
+        for value in answer.headers.get_all("set-cookie") or []:
+            self.cookie = value.split(";")[0]
+        if want and answer.status not in want:
+            raise Failed(f"{method} {path}: {answer.status} {text[:1500]}")
+        if not (answer.headers.get("content-type") or "").startswith("application/json"):
+            return text
+        value = json.loads(text)
+        if isinstance(value, dict) and "csrf" in value:
+            self.csrf = value["csrf"]
+        return value
+
+
+# --- the proof --------------------------------------------------------------------------------------------------------
+
+
+# What the first pipeline tests.
+PROJECT = ("https://github.com/sharkdp/hexyl", "v0.16.0")
+
+
+class Proof:
+    def __init__(self, distro: str, args):
+        self.distro, self.args = distro, args
+        self.record = Path("/data/record") / f"{distro}-{ARCH}"
+        shutil.rmtree(self.record, ignore_errors=True)
+        self.record.mkdir(parents=True)
+        self.shown: list[tuple[str, bool, str]] = []
+        self.minutes: dict[str, float] = {}
+        self.slow = 10 if args.tcg else 1
+
+    def show(self, what: str, good: bool, seen: str):
+        seen = " ".join(str(seen).split())
+        self.shown.append((what, good, seen))
+        say(f"{'ok  ' if good else 'FAIL'} {self.distro}: {what}: {seen[:700]}")
+
+    def step(self, name, function):
+        if self.args.only and name not in self.args.only and name not in ("start", "server", "worker"):
+            return True
+        say(f"---- {self.distro}: {name}")
+        began = time.monotonic()
+        try:
+            function()
+            return True
+        except Exception as error:  # noqa: BLE001 - whatever went wrong belongs in the table
+            self.show(name, False, f"{type(error).__name__}: {error}"[-1800:])
+            with (self.record / "transcript").open("a") as f:
+                f.write(f"\n!!!! {name}\n{traceback.format_exc()}")
+            self.journals()
+            return False
+        finally:
+            say(f"---- {self.distro}: {name} took {time.monotonic() - began:.0f} s")
+
+    def journals(self):
+        for machine, units in ((self.server, "-u sentinel-server -u sentinel-web"), (self.worker, "-u sentinel-worker")):
+            text = machine.run(f"sudo journalctl --no-pager -n 60 -o short-monotonic {units}; sudo dmesg | grep -iE 'denied|audit' | tail -20", timeout=60)[1]
+            print(textwrap.indent(text[-6000:], f"  {machine.name}| "), flush=True)
+
+    def all(self) -> bool:
+        base = image(self.distro)
+        with tempfile.TemporaryDirectory(dir="/data") as work:
+            self.work = Path(work)
+            os.chmod(work, 0o755)
+            self.git_server()
+            both = (self.work, self.record, base)
+            self.server = Machine(*both, "controller", SERVER, 2210, self.args.tcg, forwards=[(443, 443), (7443, 7443)], memory=1536 if self.args.tcg else 4096)
+            # QEMU makes the network when the first machine starts.
+            time.sleep(1)
+            memory = 2048 if self.args.tcg else 6144
+            self.worker = Machine(*both, "build-1", WORKER, 2211, self.args.tcg, cpus=2 if self.args.tcg else 4, memory=memory)
+            try:
+                if self.step("start", self.start) and self.step("server", self.install_server) and self.step("worker", self.install_worker):
+                    for name in ("job", "network", "microvm", "reboot", "upgrade", "remove"):
+                        self.step(name, getattr(self, name))
+            finally:
+                self.server.stop()
+                self.worker.stop()
+                self.sshd.terminate()
+        (self.record / "shown.json").write_text(json.dumps({"distro": self.distro, "arch": ARCH, "shown": self.shown, "minutes": self.minutes}, indent=1))
+        return all(good for _, good, _ in self.shown)
+
+    # The Git server of the owner: this container, over SSH.
+    def git_server(self):
+        home = Path("/home/git")
+        shutil.rmtree(home / "app.git", ignore_errors=True)
+        (home / ".ssh").mkdir(exist_ok=True)
+        for name in ("host", "deploy"):
+            sh("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", name, "-f", self.work / name)
+        shutil.copy(self.work / "deploy.pub", home / ".ssh/authorized_keys")
+        sh("git", "init", "--quiet", "--bare", "--initial-branch=main", home / "app.git")
+        # A small project of the kind people have: a program with a lock file, dependencies and tests.
+        tree = self.work / "tree"
+        sh("git", "clone", "--quiet", "--depth=1", f"--branch={PROJECT[1]}", PROJECT[0], tree, stderr=subprocess.DEVNULL)
+        shutil.rmtree(tree / ".git")
+        sh("git", "init", "--quiet", "--initial-branch=main", tree)
+        self.commit("the project")
+        sh("git", "push", "--quiet", home / "app.git", "main", cwd=tree)
+        sh("chown", "-R", "git:git", home)
+        self.sshd = subprocess.Popen(["/usr/sbin/sshd", "-D", "-e", "-p", "2222", "-h", str(self.work / "host"), "-o", "PasswordAuthentication=no", "-o", "PidFile=none"],
+                                     stderr=(self.record / "sshd.log").open("w"))
+        with open("/etc/hosts", "a") as f:
+            f.write(f"127.0.0.1 {NAME}\n")
+
+    def start(self):
+        for machine in (self.server, self.worker):
+            machine.up()
+            # What the distribution does on its first boot ends by itself.
+            machine.run("cloud-init status --wait >/dev/null 2>&1", timeout=600 * self.slow)
+            say(f"{machine.name} answers {time.monotonic() - machine.started:.0f} s after its start")
+        self.system = self.server.ok("uname -r; systemctl --version | head -1; ldd --version 2>&1 | head -1; getenforce 2>/dev/null || true; systemd-detect-virt")
+        self.show("a fresh machine, systemd as PID 1", self.server.ok("cat /proc/1/comm").strip() == "systemd", self.system)
+        self.clean = {m.name: m.files() for m in (self.server, self.worker)}
+        archive = next((Path("/data") / "one").glob("*-linux-server.tar.gz"))
+        self.archive = archive.name
+        self.server.put(archive, archive.name)
+        self.clock = time.monotonic()
+
+    def lap(self, what: str):
+        self.minutes[what] = round((time.monotonic() - self.clock) / 60, 2)
+        say(f"clock: {what} after {self.minutes[what]} min")
+
+    def refused(self, command: str) -> tuple[bool, str]:
+        code, text = self.server.run(command)
+        left = [line for line in self.left(self.server) if "sentinel" in line]
+        return code == 2 and "Install it and run the same command again" in text and not left, f"exit {code}: {text}"
+
+    def install_server(self):
+        s = self.server
+        page = Path("/repo/docs/onboarding.md").read_text()
+        unpack, install = re.search(r"```sh\n(tar .*)\n(sudo .*)\n```", page).groups()
+        s.ok(re.sub(r"tar -xzf \S+", f"tar -xzf {self.archive}", unpack))
+        self.show("a refusal names what is missing and changes nothing", *self.refused(install.replace(" --with-packages", "")))
+        text = s.ok(install)
+        self.show("server install", "setup " in text, text)
+        self.lap("controller installed")
+        # A public authority gives no certificate here, so Caddy signs with its own; the machines trust it as they would a public one.
+        s.ok("sudo sed -i '1i {\\n\\tlocal_certs\\n}' /etc/caddy/Caddyfile && sudo systemctl restart caddy")
+        find = "sudo sh -c 'cat $(find / -xdev -path \"*pki/authorities/local/root.crt\" 2>/dev/null | head -1)'"
+        for _ in range(60 * self.slow):
+            self.ca = s.run(find, quiet=True)[1]
+            if "BEGIN CERTIFICATE" in self.ca:
+                break
+            time.sleep(1)
+        else:
+            raise Failed("Caddy made no authority")
+        self.api = Api(self.ca)
+        for machine in (self.server, self.worker):
+            machine.ok("if [ -d /usr/local/share/ca-certificates ]; then sudo tee /usr/local/share/ca-certificates/proof.crt >/dev/null && sudo update-ca-certificates; "
+                       "else sudo tee /etc/pki/ca-trust/source/anchors/proof.crt >/dev/null && sudo update-ca-trust; fi", self.ca)
+        self.clean["build-1"] = self.worker.files()
+        page = self.retry(lambda: self.api.call("GET", "/setup"))
+        title = re.search(r"<h1[^>]*>(.*?)</h1>", page, re.S)
+        self.show("/setup answers over HTTPS", bool(title), re.sub(r"<[^>]+>", "", title[1]) if title else page[:300])
+        self.services()
+        token = re.search(r"^token +(\S+)", text, re.M)[1]
+        # What the page sends.
+        self.api.call("POST", "/api/v1/setup", {"token": token, "email": "owner@example.com", "password": PASSWORD, "registration": "invite-only",
+                                                "instance_name": "Example", "organization": "acme"})
+        self.show("setup from the page's own request", self.api.call("GET", "/api/v1/setup")["open"] is False, s.ok("sudo sentinel admin status"))
+        self.lap("administrator and organization")
+
+    def retry(self, call, limit=60):
+        deadline = time.monotonic() + limit * self.slow
+        while True:
+            try:
+                return call()
+            except Exception:  # noqa: BLE001 - the last one is raised
+                if time.monotonic() > deadline:
+                    raise
+                time.sleep(1)
+
+    def services(self):
+        s = self.server
+        for unit in ("sentinel-server", "sentinel-web", "caddy"):
+            state = s.ok(f"systemctl show {unit} -p ActiveState,SubState,Type,StatusText,User,NRestarts,ProtectSystem,NoNewPrivileges,UnitFileState")
+            facts = dict(line.split("=", 1) for line in state.splitlines())
+            wanted = {"ActiveState": "active", "UnitFileState": "enabled"}
+            if unit != "caddy":
+                wanted |= {"NRestarts": "0", "ProtectSystem": "strict", "NoNewPrivileges": "yes"}
+            if unit == "sentinel-server":
+                wanted |= {"Type": "notify", "User": "sentinel"}
+            self.show(f"{unit} is active under its sandbox" if unit != "caddy" else "caddy is active", all(facts.get(k) == v for k, v in wanted.items()), state)
+        exposure = s.run("systemd-analyze security --no-pager sentinel-server sentinel-web")[1]
+        self.show("systemd's own rating of the sandboxes", True, "; ".join(line for line in exposure.splitlines() if "exposure level" in line))
+        socket_path = "/var/lib/sentinel/admin.sock"
+        facts = s.ok(f"sudo stat -c '%A %U:%G' /var/lib/sentinel {socket_path}")
+        code = {}
+        for account in ("root", "sentinel", "sentinel-web", "nobody", "owner"):
+            code[account] = s.run(f"sudo runuser -u {account} -- sentinel admin status")[0]
+        self.show("admin.sock is for root and the service account", [a for a, c in code.items() if c == 0] == ["root", "sentinel"], f"{facts}; exit status by account: {code}")
+        denied = s.run("sudo journalctl -k --no-pager | grep -iE 'avc: +denied|type=1326|apparmor=\"DENIED\"' | grep -E 'sentinel|caddy|node' | tail -5")[1]
+        self.show("the kernel refused the services nothing", not denied.strip(), denied or "no denial in the kernel's log")
+
+    def install_worker(self):
+        a, s, w = self.api, self.server, self.worker
+        remote = "ssh://git@git.example.com:2222"
+        s.ok(f"sudo sentinel admin settings set source_destinations '[\"{remote}\"]'")
+        a.call("POST", "/api/v1/step-up", {"method": "password", "code": PASSWORD})
+        host_key = " ".join((self.work / "host.pub").read_text().split()[:2])
+        a.call("POST", "/api/v1/tenants/acme/repos", {"name": "app", "source": {
+            "remote": f"{remote}/home/git/app.git", "trust": f"[git.example.com]:2222 {host_key}\n",
+            "credential": {"kind": "ssh", "private_key": (self.work / "deploy").read_text()}}})
+        hook = a.call("POST", "/api/v1/tenants/acme/repos/app/source/hook-token")
+        hooks = Path("/home/git/app.git/hooks")
+        shutil.copy("/repo/examples/hooks/post-receive", hooks / "post-receive")
+        (hooks / "sentinel-hook.env").write_text(f"SENTINEL_INTAKE_URL={hook['url']}\nSENTINEL_HOOK_SECRET={hook['token']}\n")
+        ca = Path("/usr/local/share/ca-certificates/proof.crt")
+        ca.write_text(self.ca)
+        sh("update-ca-certificates", stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        sh("chmod", "755", hooks / "post-receive")
+        sh("chmod", "600", hooks / "sentinel-hook.env")
+        sh("chown", "-R", "git:git", "/home/git")
+        self.lap("repository connected")
+
+        pools = a.call("GET", "/api/v1/admin/pools")
+        pools = pools["pools"] if isinstance(pools, dict) else pools
+        if not pools:
+            a.call("POST", "/api/v1/admin/pools", {"name": "default", "kind": "dedicated", "tenant": "acme"})
+            pools = a.call("GET", "/api/v1/admin/pools")
+            pools = pools["pools"] if isinstance(pools, dict) else pools
+        issued = a.call("POST", "/api/v1/admin/worker-enrollments", {"pool": pools[0]["id"], "name": "build-1", "job_network": "egress"})
+        code, text = w.run(issued["command"].replace(" --with-packages", ""))
+        self.show("the worker names what is missing and changes nothing", code == 2 and w.files() == self.clean["build-1"], f"exit {code}: {text}")
+        code, text = w.run(issued["command"])
+        self.show("worker from the one pasted command", code == 0 and "is ready for jobs" in text, text)
+        if code != 0:
+            raise Failed("the worker is not ready")
+        self.lap("worker ready")
+        state = w.ok("systemctl show sentinel-worker -p ActiveState,Type,StatusText,User,UnitFileState,NRestarts")
+        self.show("sentinel-worker is active", "ActiveState=active" in state and "Type=notify" in state, state)
+        self.show("the page sees the machine", True, json.dumps(a.call("GET", "/api/v1/workers?tenant=acme"))[:600])
+
+    def commit(self, message: str):
+        tree = self.work / "tree"
+        sh("git", "add", "--all", cwd=tree)
+        sh("git", "-c", "user.name=proof", "-c", "user.email=proof@example.invalid", "commit", "--quiet", "--allow-empty", "-m", message, cwd=tree)
+
+    def push(self, pipeline: str, message: str) -> str:
+        """Commits a pipeline and pushes it, and returns the run that follows."""
+        before = {run["id"] for run in self.runs()}
+        tree = self.work / "tree"
+        env = os.environ | {"GIT_SSH_COMMAND": f"ssh -q -i {self.work / 'deploy'} -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null"}
+        (tree / ".sentinel.yml").write_text(pipeline)
+        self.commit(message)
+        pushed = sh("git", "push", "ssh://git@127.0.0.1:2222/home/git/app.git", "main", cwd=tree, env=env, capture_output=True)
+        with (self.record / "transcript").open("a") as f:
+            f.write(f"\ngit push: {pushed.stdout}{pushed.stderr}\n")
+
+        def new():
+            for run in self.runs():
+                if run["id"] not in before:
+                    return run["id"]
+            raise Failed(f"the push started no run: {json.dumps(self.api.call('GET', '/api/v1/tenants/acme/repos/app/deliveries'))[:1500]}")
+
+        return self.retry(new, 40)
+
+    def runs(self):
+        return self.api.call("GET", "/api/v1/runs?repository=acme/app")["runs"]
+
+    def wait(self, run: str, states=None, limit=900):
+        deadline = time.monotonic() + limit * self.slow
+        while time.monotonic() < deadline:
+            with contextlib.suppress(OSError, http.client.HTTPException, Failed):
+                seen = self.api.call("GET", f"/api/v1/runs/{run}")
+                state = seen["state"] if states is None else seen["jobs"][0]["state"]
+                if state in (states or ("passed", "failed", "infra_failed", "timed_out", "canceled", "skipped")):
+                    return seen
+            time.sleep(1)
+        raise Failed(f"{run} did not get there: {json.dumps(self.api.call('GET', f'/api/v1/runs/{run}'))[:1500]}; queue {json.dumps(self.api.call('GET', '/api/v1/queue?tenant=acme'))[:600]}")
+
+    def ended(self, run) -> str:
+        """How a run ended, with its reason, and the end of its log."""
+        failure = run["jobs"][0].get("failure") or {}
+        return f"{run['state']} {run['jobs'][0].get('failure_class') or ''} {failure.get('message') or ''}; log: {self.log(run)[-400:]}"
+
+    def log(self, run) -> str:
+        page = self.api.call("GET", f"/api/v1/attempts/{run['jobs'][0]['attempt']}/logs")
+        return "".join(str(frame.get("text", "")) for frame in page["frames"])
+
+    def job(self):
+        page = (Path("/repo/docs/onboarding.md")).read_text()
+        pipeline = re.search(r"```yaml\n(schema: 1.*?)```", page, re.S)[1]
+        self.server.put(self.write("page.yml", pipeline), "page.yml")
+        code, text = self.server.run("sentinel pipeline validate page.yml")
+        self.show("the pipeline of the page is valid", code == 0, text)
+        offered = self.api.call("GET", "/api/v1/tenants/acme/repos/app/pipeline")
+        starter = offered["starters"][0]
+        self.show("the repository's page offers a pipeline and knows of the network", starter["id"] == "rust" and offered["network"] is True,
+                  f"network {offered['network']}; {starter['because']}; {starter['text']}")
+        run = self.wait(self.push(starter["text"], "the pipeline the page offers"), limit=1800)
+        self.lap("first green run" if run["state"] == "passed" else f"first run {run['state']}")
+        self.show(f"the offered pipeline tests {PROJECT[0]} {PROJECT[1]}", run["state"] == "passed", self.ended(run))
+
+    def write(self, name: str, text: str) -> Path:
+        path = self.work / name
+        path.write_text(text)
+        return path
+
+    PIPELINE = "schema: 1\non: [push]\njobs:\n  test:\n    image: docker.io/library/busybox:1\n    runs_on: {{isolation: {}{}}}\n    steps:\n      - id: say\n        run: {}\n"
+
+    EGRESS = ", labels: [egress]"
+
+    def quick(self, isolation="container", command="uname -r && echo it ran", labels=""):
+        return self.wait(self.push(self.PIPELINE.format(isolation, labels, command), command))
+
+    def network(self):
+        w = self.worker
+        reach = "wget -q -O /dev/null https://index.crates.io/config.json"
+        kinds = ["container"] + (["microvm"] if w.run("test -c /dev/kvm")[0] == 0 else [])
+        for kind in kinds:
+            run = self.quick(kind, f"{reach} && echo reached", self.EGRESS)
+            self.show(f"a job with the network, in a {kind}", run["state"] == "passed", self.ended(run))
+        text = w.ok("sudo sentinel-worker job-network none")
+        self.show("the owner takes the network away", "from \"egress\" to \"none\"" in text and "have no network" in text, text)
+        for kind in kinds:
+            run = self.quick(kind, f"if {reach}; then exit 1; fi; echo cut off")
+            self.show(f"a job without the network, in a {kind}", run["state"] == "passed", self.ended(run))
+        waits = self.push(self.PIPELINE.format("container", self.EGRESS, f"{reach} && echo reached"), "waits")
+        time.sleep(5)
+        queue = json.dumps(self.api.call("GET", "/api/v1/queue?tenant=acme"))
+        self.show("a job that wants the network waits, and the queue says why", waits in queue and "label_missing" in queue, queue)
+        text = w.ok("sudo sentinel-worker job-network egress --with-packages")
+        run = self.wait(waits)
+        self.show("the owner allows it, and the job runs", run["state"] == "passed", f"{text}; {self.ended(run)}")
+
+    def microvm(self):
+        code, text = self.worker.run("ls -l /dev/kvm; sudo /opt/sentinel-worker/current/sentinel worker --check --config /etc/sentinel-worker/worker.toml")
+        if self.worker.run("test -c /dev/kvm")[0] != 0:
+            self.show("no microVM here: the machine has no /dev/kvm (nested virtualization)", True, text)
+            return
+        run = self.quick("microvm")
+        inside, outside = self.log(run), self.worker.ok("uname -r")
+        self.show("a job in a microVM", run["state"] == "passed" and outside.strip() not in inside, f"{run['state']}; kernel and output in the job: {inside}; kernel of the machine: {outside}")
+
+    def reboot(self):
+        s, w = self.server, self.worker
+        finished = self.quick()
+        self.show("a job in a container", finished["state"] == "passed", self.ended(finished))
+        long = self.push(self.PIPELINE.format("container", "", "sleep 45 && echo slept"), "long")
+        self.wait(long, ("running",))
+        before = {m.name: m.boot_id() for m in (s, w)}
+        for m in (s, w):
+            m.run("sudo systemctl reboot", timeout=30)
+        for m in (s, w):
+            m.up(before[m.name])
+        began = time.monotonic()
+        self.retry(lambda: self.api.call("GET", "/api/v1/ready"), 120)
+        self.show("the controller comes back by itself", True, f"ready {time.monotonic() - began:.0f} s after both let their owner in")
+
+        def ready():
+            text = w.ok("systemctl show sentinel-worker -p ActiveState,StatusText")
+            if "ActiveState=active" not in text or "connected to" not in text:
+                raise Failed(text)
+            return text
+
+        self.show("the worker comes back by itself", True, self.retry(ready, 120))
+        kept = self.api.call("GET", f"/api/v1/runs/{finished['id']}")
+        self.show("a finished run is as it was", kept["state"] == "passed" and kept["finished_ms"] == finished["finished_ms"], f"{kept['state']}, finished_ms unchanged; log: {self.log(kept)}")
+        cut = self.wait(long)
+        attempts = cut["jobs"][0]
+        truthful = (cut["state"] == "passed" and "slept" in self.log(cut)) or cut["state"] == "infra_failed"
+        self.show("the job the reboot cut off is not green unless it ran", truthful, f"{cut['state']}, fence {attempts['fence']}, class {attempts.get('failure_class')}; log: {self.log(cut)}")
+        again = self.quick()
+        self.show("a job after the reboot", again["state"] == "passed", self.ended(again))
+
+    def unpack(self, name: str):
+        archive = next((Path("/data") / name).glob("*-linux-server.tar.gz"))
+        self.server.put(archive, archive.name)
+        self.server.ok(f"rm -rf {name} && mkdir {name} && tar -xzf {archive.name} -C {name} --strip-components=1 && sync")
+
+    def release(self) -> str:
+        return self.server.ok("readlink /opt/sentinel/current").strip().rsplit("/", 1)[-1]
+
+    def schema(self) -> str:
+        # Bytes 60 to 63 of a SQLite file are its user_version.
+        return self.server.ok("sudo od -An -tu1 -j63 -N1 /var/lib/sentinel/metadata.sqlite").strip()
+
+    def intact(self, run: str) -> bool:
+        def look():
+            return self.api.call("GET", f"/api/v1/runs/{run}")["state"] == "passed"
+
+        return self.retry(look, 120)
+
+    def upgrade(self):
+        s = self.server
+        one, kept = self.release(), self.quick()["id"]
+        self.unpack("half")
+        code, text = s.run("sudo half/bin/sentinel server upgrade")
+        self.show("an upgrade that fails halfway through its migrations is taken back", code == 1 and self.release() == one and self.intact(kept),
+                  f"exit {code}: {text[-900:]}; now {self.release()}, schema {self.schema()}")
+        ran = self.quick()
+        self.show("a job after the failed upgrade", ran["state"] == "passed", self.ended(ran))
+
+        self.unpack("two")
+        # The reset button, once the new release is the current one.
+        boot = s.boot_id()
+        s.run(f"sudo setsid sh -c 'two/bin/sentinel server upgrade >/tmp/upgrade.log 2>&1' </dev/null >/dev/null 2>&1 & "
+              f"for i in $(seq 3000); do readlink /opt/sentinel/current | grep -q {one} || break; sleep 0.02; done", timeout=600)
+        s.power("system_reset")
+        s.up(boot)
+        self.show("power lost in the middle of an upgrade: nothing is lost", self.intact(kept), f"now {self.release()}, schema {self.schema()}")
+        code, text = s.run("sudo two/bin/sentinel server upgrade")
+        two = self.release()
+        self.show("upgrade to a release with a migration", code in (0, 2) and two != one and self.intact(kept), f"exit {code}: {text}; {one} -> {two}, schema {self.schema()}")
+        ran = self.quick()
+        self.show("the old worker runs a job for the new controller", ran["state"] == "passed", self.ended(ran))
+        text = self.worker.ok("sudo sentinel-worker upgrade")
+        ran = self.quick()
+        self.show("worker upgrade", ran["state"] == "passed", text)
+        code, text = s.run("sudo sentinel server rollback")
+        self.show("rollback says what it would lose", code == 2 and self.release() == two, f"exit {code}: {text}")
+        text = s.ok("sudo sentinel server rollback --discard-changes")
+        self.show("rollback --discard-changes", self.release() == one and self.intact(kept), f"{text}; now {self.release()}, schema {self.schema()}")
+        text = self.worker.ok("sudo sentinel-worker rollback")
+        ran = self.quick()
+        self.show("a job after the rollback of both", ran["state"] == "passed", f"{text}; {self.ended(ran)}")
+
+    def left(self, machine: Machine) -> list[str]:
+        """What is there now and was not before, and the reverse."""
+        now, before = machine.files(), self.clean[machine.name]
+        return sorted([f"+ {line}" for line in now - before] + [f"- {line}" for line in before - now])
+
+    def remove(self):
+        s, w = self.server, self.worker
+        kept = self.quick()["id"]
+        text = w.ok("sudo sentinel-worker uninstall")
+        left = [line for line in self.left(w) if "sentinel" in line]
+        (self.record / "worker.left").write_text("\n".join(self.left(w)))
+        self.show("worker uninstall leaves nothing of Sentinel", not left, f"{text}; left: {left or 'nothing'}")
+        text = s.ok("sudo sentinel server uninstall --keep-data")
+        left = [line for line in self.left(s) if "sentinel" in line and "/var/lib/sentinel" not in line]
+        owner = s.ok("sudo stat -c '%A %U:%G %n' /var/lib/sentinel /var/lib/sentinel/master.key")
+        self.show("uninstall --keep-data keeps the data alone, for root", not left and "root:root" in owner, f"{text}; {owner}; left: {left or 'nothing'}")
+        s.ok(f"rm -rf two half && sudo sentinel-*/bin/sentinel server install --public-url https://{NAME} --caddy")
+        s.ok("sudo grep -q local_certs /etc/caddy/Caddyfile")
+        self.show("a new installation takes the data over", self.intact(kept), "the run from before is there")
+        text = s.ok("sudo sentinel server uninstall --delete-data")
+        (self.record / "controller.left").write_text("\n".join(self.left(s)))
+        left = [line for line in self.left(s) if "sentinel" in line]
+        self.show("uninstall --delete-data leaves nothing of Sentinel", not left, f"{text}; left: {left or 'nothing'}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("mode", choices=("packages", "run"))
+    parser.add_argument("dir", type=Path)
+    parser.add_argument("--distro", action="append", choices=list(IMAGES))
+    parser.add_argument("--only", type=lambda text: text.split(","), default=[])
+    parser.add_argument("--tcg", action="store_true")
+    args = parser.parse_args()
+    if args.mode == "packages":
+        return packages(args.dir.resolve())
+    if "INSIDE" not in os.environ:
+        return launch(args)
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))
+    proofs = [Proof(distro, args) for distro in args.distro or ("debian-13", "ubuntu-24.04", "fedora")]
+    good = [proof.all() for proof in proofs]
+    for proof in proofs:
+        print(f"\n{proof.distro} on {ARCH}: minutes {proof.minutes}")
+        for what, fine, _ in proof.shown:
+            print(f"  {'ok  ' if fine else 'FAIL'} {what}")
+    sys.exit(0 if all(good) else 1)
+
+
+if __name__ == "__main__":
+    main()
