@@ -325,7 +325,14 @@ fn publish(d: &Deployment, name: &str, bodies: &[(&str, Vec<u8>)], retain_ms: i6
         .unwrap();
     let offer = store
         .writer()
-        .write(move |tx| dispatch::place(tx, worker, pool_id, dispatch::DEFAULT_LEASE_MS, now))
+        .write(move |tx| {
+            // Held for the whole test: a job that went back to the queue would be placed again instead of the next one.
+            let offer = dispatch::place(tx, worker, pool_id, 3_600_000, now)?;
+            if let Some(offer) = &offer {
+                dispatch::acknowledge(tx, worker, offer.attempt, offer.fence, now)?;
+            }
+            Ok(offer)
+        })
         .unwrap()
         .expect("the queued job was placed");
     let mut entries = Vec::with_capacity(bodies.len());

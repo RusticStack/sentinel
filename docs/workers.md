@@ -82,13 +82,9 @@ It runs as the account `sentinel-worker`, which has no login, its own range of s
 
 ## Limits and priority
 
-The controller decides how much of a machine it uses. A machine reports its size; the limits you set cap it, and it is never offered more than the smaller of the two. Change them on the Workers page, with `PUT /api/v1/admin/workers/{id}/policy` or on the controller:
+The controller decides how much of a machine it uses. A machine reports its size; the limits you set cap it, and it is never offered more than the smaller of the two. Change them on the Workers page or with `PUT /api/v1/admin/workers/{id}/policy`.
 
-```sh
-sentinel admin worker policy --data-dir DIR --id wrk_... --cpu-millis 4000 --memory-bytes 8589934592 --priority 10
-```
-
-A lower limit never stops running work: the machine gets nothing new until what it holds fits. By default the machine expected to finish first gets the job. With `placement_order = "priority"` in `server.toml` a higher priority goes first. Neither gives a job to a machine that lacks its architecture, isolation, labels, pool or room. `GET /api/v1/admin/placement` shows the order and what decided it.
+A lower limit never stops running work: the machine gets nothing new until what it holds fits. By default the machine expected to finish first gets the job. With `placement_order` set to `priority` in the [settings](configuration.md#settings) a higher priority goes first. Neither gives a job to a machine that lacks its architecture, isolation, labels, pool or room. `GET /api/v1/admin/placement` shows the order and what decided it.
 
 ## Upgrade
 

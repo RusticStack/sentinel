@@ -77,11 +77,10 @@ C
 step "admin setup (controller stopped)"
 mkdir -p $DATA $WDATA
 adm bootstrap --username root || exit 1
-adm "key create" || exit 1
 TENANT=$(adm "tenant create" --slug acme | tr -d '\n'); echo "tenant=$TENANT"
 ACTOR=$(adm status | sed -n 's/.*subject=\([^ ]*\).*/\1/p' | head -1); echo "actor=$ACTOR"
 adm "pool create" --name local --tenant acme || exit 1
-printf '["ssh://%s@127.0.0.1:42222"]' "$ME" > $DATA/source-destinations.json
+$S admin settings set source_destinations "[\"ssh://$ME@127.0.0.1:42222\"]" --data-dir $DATA || exit 1
 REPOID=$(srcadm create --tenant $TENANT --name app | sed -n 's/.*"repo":"\([^"]*\)".*/\1/p'); echo "repo=$REPOID"
 PUB=$(cut -d' ' -f1,2 $R/ssh/host.pub)
 python3 - "$R" "$REPO" "$PUB" > $R/bind.json <<'PY'
@@ -137,6 +136,5 @@ step "stop"
 kill -TERM $WP; wait $WP; WRC=$?; echo "worker exit=$WRC"
 kill -TERM $SP; wait $SP; SRC=$?; echo "controller exit=$SRC"
 PIDS=$SSHD
-[ -n "$ATT" ] && adm logs --attempt $ATT
 $S admin intake --data-dir $DATA list --repo $REPOID
 if grep -q "\"verdict\":\"Passed\"" "$R/worker.log" && [ "$WRC" = 0 ] && [ "$SRC" = 0 ]; then echo "ok  a push ran a job to Passed with no outbound network"; else echo "FAIL" >&2; exit 1; fi

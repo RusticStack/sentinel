@@ -17,7 +17,7 @@ use std::{
         Arc, Mutex, MutexGuard,
         atomic::{AtomicBool, Ordering},
     },
-    thread::{self, JoinHandle},
+    thread::JoinHandle,
     time::{Duration, Instant},
 };
 
@@ -451,13 +451,11 @@ impl Streams {
             vetted: now,
             vetted_commits: 0,
         };
-        let thread = thread::Builder::new()
-            .name("sentinel-api-streams".into())
-            .spawn(move || {
-                // Whatever ends the thread, nobody is admitted to a stream it would not serve.
-                let _closed = Closed(Arc::clone(&server.shared));
-                server.run();
-            })?;
+        let thread = sentinel_core::vital::spawn("sentinel-api-streams", move || {
+            // Whatever ends the thread, nobody is admitted to a stream it would not serve.
+            let _closed = Closed(Arc::clone(&server.shared));
+            server.run();
+        })?;
         Ok(Streams {
             shared,
             thread: Mutex::new(Some(thread)),
@@ -1109,7 +1107,7 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(10);
         while !done() {
             assert!(Instant::now() < deadline, "{what}");
-            thread::sleep(Duration::from_millis(10));
+            std::thread::sleep(Duration::from_millis(10));
         }
     }
 

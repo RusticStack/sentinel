@@ -43,7 +43,7 @@ trap cleanup EXIT
 
 # 1. The shipped unit, with the binary where this machine has it. Diagnostics
 # about other units on the host are not this unit's.
-sed "s|/opt/sentinel/bin/sentinel|$bin|" "$unit" >"$work/sentinel-server.service"
+sed "s|/opt/sentinel/current/bin/sentinel|$bin|" "$unit" >"$work/sentinel-server.service"
 verify_output=$(systemd-analyze verify "$work/sentinel-server.service" 2>&1 | grep -F "sentinel-server" || true)
 if [ -n "$verify_output" ]; then
   echo "$verify_output" >&2
@@ -69,7 +69,7 @@ sed \
   -e '/^User=/d' -e '/^Group=/d' -e '/^CapabilityBoundingSet=/d' -e '/^AmbientCapabilities=/d' \
   -e '/^PrivateDevices=/d' -e '/^ProtectClock=/d' -e '/^ProtectKernelModules=/d' -e '/^ProtectKernelLogs=/d' \
   -e "s|^StateDirectory=.*|StateDirectory=$name|" \
-  -e "s|/opt/sentinel/bin/sentinel|%S/$name/sentinel|" \
+  -e "s|/opt/sentinel/current/bin/sentinel|%S/$name/sentinel|" \
   -e "s|/etc/sentinel/server.toml|%S/$name/server.toml|" \
   -e "s|/var/lib/sentinel\$|%S/$name/data|" \
   -e "s|^WantedBy=.*|WantedBy=default.target|" \

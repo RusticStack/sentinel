@@ -1,0 +1,147 @@
+//! Programs that come from the distribution.
+
+use std::fs;
+
+use super::{Failure, Host, Layout, Result, say, tail};
+
+/// A package manager and what it calls the packages an installer may ask for.
+pub struct Packager {
+    command: &'static [&'static str],
+    pub podman: &'static [&'static str],
+    pub uidmap: &'static str,
+    pub user_bus: &'static str,
+    pub ssh: &'static str,
+}
+
+impl Packager {
+    /// Packages that have the name of their program everywhere.
+    pub const GIT: &str = "git";
+    pub const CADDY: &str = "caddy";
+}
+
+/// Something the machine lacks: its name for people, and the packages that bring it.
+pub struct Lack {
+    pub name: &'static str,
+    pub packages: Vec<&'static str>,
+}
+
+/// Each of these fails, rather than replace a package that is installed, when a new one conflicts with it.
+fn packager(os_release: &str) -> Option<Packager> {
+    let field = |name: &str| {
+        os_release
+            .lines()
+            .find_map(|line| line.strip_prefix(name)?.strip_prefix('='))
+            .map(|value| value.trim_matches('"').to_owned())
+            .unwrap_or_default()
+    };
+    let ids = format!("{} {}", field("ID"), field("ID_LIKE"));
+    let is = |names: &[&str]| ids.split_whitespace().any(|id| names.contains(&id));
+    if is(&["debian", "ubuntu"]) {
+        Some(Packager {
+            command: &["apt-get", "install", "--yes", "--no-remove"],
+            podman: &["podman"],
+            uidmap: "uidmap",
+            user_bus: "dbus-user-session",
+            ssh: "openssh-client",
+        })
+    } else if is(&["fedora", "rhel", "centos"]) {
+        Some(Packager {
+            command: &["dnf", "install", "--assumeyes"],
+            podman: &["podman"],
+            uidmap: "shadow-utils",
+            user_bus: "dbus-broker",
+            ssh: "openssh-clients",
+        })
+    } else if is(&["suse", "opensuse"]) {
+        Some(Packager {
+            command: &[
+                "zypper",
+                "--non-interactive",
+                "install",
+                "--no-force-resolution",
+            ],
+            podman: &["podman"],
+            uidmap: "shadow",
+            user_bus: "dbus-1",
+            ssh: "openssh-clients",
+        })
+    } else if is(&["arch"]) {
+        Some(Packager {
+            command: &["pacman", "-S", "--needed", "--noconfirm"],
+            podman: &["podman", "crun"],
+            uidmap: "shadow",
+            user_bus: "dbus",
+            ssh: "openssh",
+        })
+    } else {
+        None
+    }
+}
+
+/// The package manager of this machine, when it is a known one.
+pub fn of(layout: &Layout) -> Option<Packager> {
+    packager(&read(layout, "etc/os-release"))
+}
+
+pub fn read(layout: &Layout, path: &str) -> String {
+    fs::read_to_string(layout.root.join(path)).unwrap_or_default()
+}
+
+/// Whether a directory of the usual search path holds `tool`.
+pub fn has(layout: &Layout, tool: &str) -> bool {
+    [
+        "usr/local/sbin",
+        "usr/local/bin",
+        "usr/sbin",
+        "usr/bin",
+        "sbin",
+        "bin",
+    ]
+    .iter()
+    .any(|dir| layout.root.join(dir).join(tool).is_file())
+}
+
+/// How the machine calls itself.
+pub fn system(layout: &Layout) -> String {
+    read(layout, "etc/os-release")
+        .lines()
+        .find_map(|line| line.strip_prefix("PRETTY_NAME="))
+        .map_or("Linux", |name| name.trim_matches('"'))
+        .to_owned()
+}
+
+/// Installs what is lacking, or says how to. Returns the packages it installed.
+pub fn provide(
+    layout: &Layout,
+    host: &mut dyn Host,
+    lacks: Vec<Lack>,
+    with_packages: bool,
+) -> Result<Vec<&'static str>> {
+    if lacks.is_empty() {
+        return Ok(Vec::new());
+    }
+    let names: Vec<&str> = lacks.iter().map(|lack| lack.name).collect();
+    let names = names.join(", ");
+    let packages: Vec<&'static str> = lacks.into_iter().flat_map(|lack| lack.packages).collect();
+    let Some(packager) = of(layout).filter(|_| !packages.is_empty()) else {
+        return Err(Failure::refused(format!(
+            "this machine lacks {names}; install it with the distribution's packages, then run the same command again"
+        )));
+    };
+    let command: Vec<&str> = packager.command.iter().chain(&packages).copied().collect();
+    if !with_packages {
+        return Err(Failure::refused(format!(
+            "this machine lacks {names}. Install it and run the same command again:\n  {}\nor add --with-packages to have it done",
+            command.join(" ")
+        )));
+    }
+    say("packages", packages.join(" "));
+    let ran = host.run(&command);
+    if !ran.ok {
+        return Err(Failure::refused(format!(
+            "the package manager did not install {names}. If it names a conflict with an installed package, such as Docker's, that is for you to resolve; no package was replaced:\n{}",
+            tail(&ran.out, 12)
+        )));
+    }
+    Ok(packages)
+}

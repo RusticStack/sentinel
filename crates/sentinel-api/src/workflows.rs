@@ -359,9 +359,10 @@ type Analyzed<'a> = Vec<(&'a File, Result<Workflow, String>)>;
 
 impl Read {
     fn analyze(&self, state: &State) -> Result<Analyzed<'_>, ApiError> {
+        let classes = state.store.settings().runners.parsed();
         let deployment = Deployment {
             docker: docker_hosts(state)?,
-            classes: &state.runner_classes,
+            classes: &classes,
         };
         Ok(self
             .files

@@ -42,10 +42,10 @@ Revocation is immediate and final, available to the credential's owner, a platfo
 ## Host-local provisioning
 
 ```sh
-sentinel admin token issue --data-dir <PATH> --user root --name "laptop cli" \
+sentinel admin token issue --user root --name "laptop cli" \
     --scope read,run --tenant acme --repo app --expires-in 7d > credential
-sentinel admin token list --data-dir <PATH> --user root
-sentinel admin token revoke --data-dir <PATH> --id tok_...
+sentinel admin token list --user root
+sentinel admin token revoke --id tok_...
 ```
 
 The secret is the only thing written to stdout, so a redirect captures exactly the credential and nothing else; the identifier, scope and expiry an operator reads go to stderr. `--user` accepts a local username or a `usr_` identifier, `--tenant`/`--repo` take operator-facing names, and every refusal — unknown scope name, lifetime beyond the maximum, unknown account, tenant or repository, `--repo` without `--tenant`, malformed or unknown `tok_` identifier — exits 2 with a plain message. `token list` prints metadata only; no command can print an existing secret.
