@@ -14,6 +14,7 @@ mod interfaces;
 mod login_guard;
 mod mcp;
 mod metrics;
+mod no_network;
 mod notices;
 mod oauth;
 mod outcomes;

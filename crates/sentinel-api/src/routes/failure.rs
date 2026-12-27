@@ -27,6 +27,7 @@ use crate::evidence::{
     LogScope, Reports, bounded_log_suffix, json_len, log_reports, looks_binary, sha256_hex,
     step_outcome_name,
 };
+use crate::no_network;
 
 use super::{
     ApiError, Request, Route, State, auth, err, id, identify, ok, query_param, store_error,
@@ -371,6 +372,7 @@ pub(super) fn attempt_failure(
                 _ => None,
             },
         })),
+        "no_network": no_network::of(&summary, &log_view.frames),
         "timings_ns": {
             "checkout": summary.checkout_ns,
             "image_pull": summary.image_pull_ns,
