@@ -3007,12 +3007,14 @@ fn downloads_hold_their_slot_and_control_requests_keep_handlers() {
         "holder-0", "holder-1", "holder-2", "holder-3", "holder-4", "holder-5", "holder-6",
         "holder-7",
     ];
-    let users = sentinel_api::SUBSCRIBERS.div_ceil(sentinel_api::SUBSCRIBERS_PER_USER);
+    // One organization's share.
+    let share = sentinel_api::SUBSCRIBERS - sentinel_api::SUBSCRIBERS_PER_USER;
+    let users = share.div_ceil(sentinel_api::SUBSCRIBERS_PER_USER);
     let holders: Vec<String> = NAMES[..users]
         .iter()
         .map(|n| member_bearer(&d, n))
         .collect();
-    let waits: Vec<_> = (0..sentinel_api::SUBSCRIBERS)
+    let waits: Vec<_> = (0..share)
         .map(|i| {
             let who = &holders[i / sentinel_api::SUBSCRIBERS_PER_USER];
             let (base, auth, run, version) =
