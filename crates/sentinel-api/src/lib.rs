@@ -206,7 +206,7 @@ pub(crate) struct State {
     pub github_webhook_secret: std::sync::OnceLock<Arc<[u8]>>,
     pub intake: Option<sentinel_intake::Waker>,
     pub transfers: Arc<Shares>,
-    pub subscribers: Subscribers,
+    pub subscribers: Arc<Seats>,
     pub streams: Arc<streams::Streams>,
     pub stop: Arc<AtomicBool>,
     pub oauth: oauth::OAuthState,
@@ -227,68 +227,77 @@ pub(crate) struct State {
     pub images: Arc<sentinel_intake::Images>,
 }
 
-#[derive(Default)]
-pub(crate) struct Subscribers {
-    held: Mutex<[(Option<UserId>, u8); SUBSCRIBERS]>,
+/// Seats that waiting clients hold for as long as they like. What one more user may hold is always left by an
+/// organization, which makes as many accounts for its services as it wants.
+pub(crate) struct Seats {
+    total: usize,
+    per_user: usize,
+    held: Mutex<Vec<(UserId, Option<TenantId>)>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum SubscriberRefusal {
+pub(crate) enum SeatRefusal {
     Full,
     UserFull,
+    TenantFull,
 }
 
-impl Subscribers {
+impl Seats {
+    pub(crate) fn new(total: usize, per_user: usize) -> Arc<Self> {
+        Arc::new(Self {
+            total,
+            per_user,
+            held: Mutex::default(),
+        })
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Vec<(UserId, Option<TenantId>)>> {
+        self.held.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
     pub(crate) fn held(&self) -> usize {
-        self.held
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
+        self.lock().len()
+    }
+
+    /// `tenant` is whose data is waited for, or whose the credential is; `None` for a person who waits for all of theirs.
+    pub(crate) fn take(
+        self: &Arc<Self>,
+        user: UserId,
+        tenant: Option<TenantId>,
+    ) -> Result<Seat, SeatRefusal> {
+        let mut held = self.lock();
+        if held.len() >= self.total {
+            return Err(SeatRefusal::Full);
+        }
+        if held.iter().filter(|(holder, _)| *holder == user).count() >= self.per_user {
+            return Err(SeatRefusal::UserFull);
+        }
+        let own = held
             .iter()
-            .map(|(_, n)| usize::from(*n))
-            .sum()
-    }
-
-    pub(crate) fn take(&self, user: UserId) -> Result<Subscriber<'_>, SubscriberRefusal> {
-        let mut held = self.held.lock().unwrap_or_else(|p| p.into_inner());
-        let total: usize = held.iter().map(|(_, n)| usize::from(*n)).sum();
-        if total >= SUBSCRIBERS {
-            return Err(SubscriberRefusal::Full);
+            .filter(|(_, of)| tenant.is_some() && *of == tenant);
+        if own.count() >= self.total - self.per_user {
+            return Err(SeatRefusal::TenantFull);
         }
-        let entry = match held.iter().position(|(u, _)| *u == Some(user)) {
-            Some(i) => i,
-            None => held
-                .iter()
-                .position(|(_, n)| *n == 0)
-                .ok_or(SubscriberRefusal::Full)?,
-        };
-        let (holder, count) = &mut held[entry];
-        if usize::from(*count) >= SUBSCRIBERS_PER_USER {
-            return Err(SubscriberRefusal::UserFull);
-        }
-        *holder = Some(user);
-        *count += 1;
-        Ok(Subscriber { table: self, user })
-    }
-
-    fn release(&self, user: UserId) {
-        let mut held = self.held.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some((holder, count)) = held.iter_mut().find(|(u, _)| *u == Some(user)) {
-            *count -= 1;
-            if *count == 0 {
-                *holder = None;
-            }
-        }
+        held.push((user, tenant));
+        Ok(Seat {
+            table: Arc::clone(self),
+            holder: (user, tenant),
+        })
     }
 }
 
-pub(crate) struct Subscriber<'a> {
-    table: &'a Subscribers,
-    user: UserId,
+/// Given back when dropped.
+pub(crate) struct Seat {
+    table: Arc<Seats>,
+    holder: (UserId, Option<TenantId>),
 }
 
-impl Drop for Subscriber<'_> {
+impl Drop for Seat {
     fn drop(&mut self) {
-        self.table.release(self.user);
+        let mut held = self.table.lock();
+        if let Some(at) = held.iter().position(|holder| *holder == self.holder) {
+            held.swap_remove(at);
+        }
     }
 }
 
@@ -394,7 +403,7 @@ impl Server {
             github_webhook_secret,
             intake: config.intake,
             transfers: Shares::new(TRANSFERS),
-            subscribers: Subscribers::default(),
+            subscribers: Seats::new(SUBSCRIBERS, SUBSCRIBERS_PER_USER),
             streams,
             stop: Arc::clone(&stop),
             oauth: oauth::OAuthState::new(issuer.clone()),
