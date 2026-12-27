@@ -340,7 +340,7 @@ Tests: `crates/sentinel-store/tests/oauth_device.rs` and `oauth_service.rs` (sto
 
 ## End-to-end verification and known limits
 
-`crates/sentinel/tests/oauth_e2e.rs` drives the real CLI binary through every flow above against an in-process controller: browser login (consent with a password session, the `303` followed to the CLI's loopback listener), device login, the refusals, concurrent refresh, lost-response recovery and replay, cascading revocation, server/profile confusion, logout, service-grant import and `sentinel doctor`, scanning every output for token material ([CLI](cli.md#verification) lists each case). On Linux, `crates/sentinel/tests/cli.rs` adds a device login against a real `sentinel server` process.
+`crates/sentinel/tests/oauth_e2e.rs` drives the real CLI binary through every flow above against an in-process controller: browser login (consent with a password session, the `303` followed to the CLI's loopback listener), device login, the refusals, concurrent refresh, lost-response recovery and replay, cascading revocation, server/profile confusion, logout, service-grant import and `sentinel doctor`, scanning every output for token material. On Linux, `crates/sentinel/tests/cli.rs` adds a device login against a real `sentinel server` process.
 
 Known limits:
 

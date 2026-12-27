@@ -12,14 +12,14 @@ A self-hosted, Rust CI engine with a controller (`sentinel server`), workers (`s
 |---|---|---|
 | Native pipelines, Linux, rootless Podman worker | Supported target. Verified on the x86_64 and arm64 Linux verification hosts for the pieces named in [releasing](releasing.md#verification-record) (packages, units, container, local operation) | End-to-end release qualification is not yet recorded; see [qualification](qualification.md) and [Open blockers](#open-blockers) |
 | Controller and worker packages | x86_64 and arm64 Linux archives with a digest manifest, license inventory and manifest verifier | [releasing](releasing.md) |
-| Deployment | systemd units, container and Podman Quadlet examples for the controller, the web interface and a worker, nginx and Caddy configurations, fully local operation without network. The web container example is checked by parsing only | [deployment](deployment.md#the-shipped-examples), [onboarding](onboarding.md) |
+| Deployment | systemd units, container and Podman Quadlet examples for the controller, the web interface and a worker, nginx and Caddy configurations, fully local operation without network. The web container example is checked by parsing only | [deployment](deployment.md#container-examples), [onboarding](onboarding.md) |
 | Git sources | GitHub App ingress and checks, and a generic Git remote through a hook | [sources](sources.md), [generic Git verification](generic-git-verification.md) |
 | Caches, secrets, tenants, OAuth CLI and MCP | Implemented; revalidation continues in the correctness pass | Per-area tests listed in [qualification](qualification.md#stages) |
 | Linux microVMs (Firecracker) | **Not a v0.1 support claim.** The executor and its gated tests exist, the x86_64 worker package carries the pinned Firecracker, guest kernel and agent, and `worker --check` reports each missing piece. No run closes the microVM executor's end-to-end gate, and per-attempt snapshot restore and microVM network policy are not verified | Needs a KVM host; hosts without KVM keep rootless Podman |
 | GitHub Actions runner mode | **Not a v0.1 support claim.** Private repositories only; no real GitHub job has run through it yet ([runner mode](runner-mode.md#not-proven-yet)) | After v0.1 ([backlog](backlog.md)) |
 | Windows | The CLI is packaged for Windows. **No Windows worker or Windows job execution exists**; a job that requires `runs_on.os: windows` is refused with an explanation by placement | Planned after v0.1 |
 | Hostile fork pull requests | Not supported. A fork pull request is ignored. Rootless containers alone are not a sufficient boundary | Needs the microVM pool |
-| Web interface | Optional separate process (`sentinel-web`); the controller, CLI and MCP work without it. Its container example has not been built or started on a verification host | [web interface](web-ui.md#known-limits), [deployment](deployment.md#what-was-verified) |
+| Web interface | Optional separate process (`sentinel-web`); the controller, CLI and MCP work without it. | [web interface](web-ui.md#known-limits), [deployment](deployment.md#the-web-interface) |
 
 ## Measured performance
 
