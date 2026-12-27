@@ -53,7 +53,7 @@ test.describe("as an administrator", () => {
     await page.goto(at("/infrastructure"));
     await expect(page.getByRole("button", { name: "Open a pull request" })).toHaveCount(0);
     await expect(page.getByRole("link", { name: "Commit it on GitHub" })).toHaveAttribute("href", /new\/main\?filename=\.sentinel\.yml&value=schema%3A%201/);
-    await expect(page.getByText("no worker gives jobs the network yet")).toBeVisible();
+    await expect(page.locator("#main").getByText("no worker gives jobs the network yet")).toBeVisible();
   });
 
   test("every repository of an account is added, now and later", async ({ page, fake }) => {
