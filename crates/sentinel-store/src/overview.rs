@@ -422,14 +422,18 @@ pub fn record_day(tx: &Transaction<'_>, day: i64, rows: &[RepoDay]) -> Result<()
 
 const HISTOGRAM_SQL: &str = concat!(
     "WITH visible(tenant_id, repo_id) AS MATERIALIZED (",
-    repo_query!("r.tenant_id, r.id", "AND (?5 IS NULL OR r.id = ?5)"),
+    repo_query!(
+        "r.tenant_id, r.id",
+        "AND (?5 IS NULL OR r.id = ?5)
+            AND EXISTS(SELECT 1 FROM runs n INDEXED BY runs_by_repo
+                       WHERE n.tenant_id = r.tenant_id AND n.repo_id = r.id AND n.created_ms >= ?6)"
+    ),
     "), states(state) AS (VALUES (0), (1), (16), (17), (18), (19), (20), (21))
-     SELECT MIN((x.created_ms - ?6) / ?7, ?8 - 1), x.state, COUNT(*)
+     SELECT x.created_ms, x.state
      FROM visible v CROSS JOIN states s
      CROSS JOIN runs x INDEXED BY runs_by_state
      WHERE x.tenant_id = v.tenant_id AND x.repo_id = v.repo_id AND x.state = s.state
-       AND x.created_ms >= ?6
-     GROUP BY 1, 2"
+       AND x.created_ms >= ?6"
 );
 
 /// How many runs of each state were created in each of `buckets` equal parts of the time from `since`, by the part.
@@ -442,13 +446,14 @@ pub fn histogram(
     bucket_ms: i64,
     buckets: usize,
 ) -> Result<Vec<Vec<(RunState, u32)>>> {
-    let mut out = vec![Vec::new(); buckets];
     if bucket_ms <= 0 || buckets == 0 {
         return Err(Error::InvalidInput("buckets"));
     }
     if repo_scope(principal, Permissions::READ).is_err() {
-        return Ok(out);
+        return Ok(vec![Vec::new(); buckets]);
     }
+    // Counted here: a GROUP BY sorts every run of the time by its part first.
+    let mut counts = vec![[0u32; 22]; buckets];
     let mut stmt = conn.prepare_cached(HISTOGRAM_SQL)?;
     let mut rows = stmt.query(params![
         principal.user.as_bytes(),
@@ -456,20 +461,27 @@ pub fn histogram(
         principal.tenant.as_ref().map(TenantId::as_bytes),
         principal.repo.as_ref().map(RepoId::as_bytes),
         repo.as_ref().map(RepoId::as_bytes),
-        since.0,
-        bucket_ms,
-        buckets as i64
+        since.0
     ])?;
     while let Some(r) = rows.next()? {
-        let state = decode_run_state(r.get(1)?).ok_or(Error::Corrupt("run state"))?;
-        if let Some(bucket) = usize::try_from(r.get::<_, i64>(0)?)
-            .ok()
-            .and_then(|at| out.get_mut(at))
-        {
-            bucket.push((state, r.get(2)?));
-        }
+        let bucket = (r.get::<_, i64>(0)? - since.0) / bucket_ms;
+        let bucket = usize::try_from(bucket).unwrap_or(0).min(buckets - 1);
+        let state = usize::try_from(r.get::<_, i64>(1)?).ok();
+        *state
+            .and_then(|state| counts[bucket].get_mut(state))
+            .ok_or(Error::Corrupt("run state"))? += 1;
     }
-    Ok(out)
+    let states = |counts: &[u32; 22]| {
+        (0..)
+            .zip(counts)
+            .filter(|(_, n)| **n > 0)
+            .map(|(code, n)| {
+                let state = decode_run_state(code).ok_or(Error::Corrupt("run state"))?;
+                Ok((state, *n))
+            })
+            .collect()
+    };
+    counts.iter().map(states).collect()
 }
 
 /// Where the source of an attempt's run is.

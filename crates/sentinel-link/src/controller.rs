@@ -843,7 +843,8 @@ impl Peer {
     /// Whether the next placement round may rank this session. Everything placement reads about a
     /// machine — which identities share it, how busy it measured, what cache it holds — is stated in
     /// its profile, so a session that has not sent one yet would be ranked as an idle machine of its own, and a
-    /// second identity on that machine would take work in the same round.
+    /// second identity on that machine would take work in the same round. A worker sends its profile once it has
+    /// read its welcome, so this is also what the other pushes wait for: none may overtake the welcome.
     fn ranked(&self) -> bool {
         self.profiled.load(Ordering::Acquire)
     }
@@ -1025,8 +1026,11 @@ impl Inner {
         self.register(worker, Arc::clone(&peer));
         let revoked = || self.store.read(|c| workers::revoked(c, worker));
         // A revocation committed after the welcome may have been swept before this session was in the fleet, and no
-        // later pass would look for it.
-        if revoked().is_ok_and(|revoked| !revoked) {
+        // later pass would look for it. The same goes for a shutdown, which closes the sessions it finds there.
+        if revoked().is_ok_and(|revoked| !revoked)
+            && !self.stop.load(Ordering::Acquire)
+            && session.welcome().is_ok()
+        {
             self.wake();
             let _ = session.serve(&**self);
         }
@@ -1193,6 +1197,7 @@ impl Inner {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .iter()
+            .filter(|(_, p)| p.ranked())
             .map(|(w, p)| (*w, Arc::clone(p)))
             .collect();
         if peers.is_empty() {
@@ -1225,6 +1230,7 @@ impl Inner {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .iter()
+            .filter(|(_, p)| p.ranked())
             .map(|(w, p)| (*w, Arc::clone(p)))
             .collect();
         if peers.is_empty() {
@@ -4400,7 +4406,7 @@ mod tests {
 
     /// The sweep that saw the revocation ran before the session was in the fleet, and it looks for it no more.
     #[test]
-    fn a_worker_revoked_between_its_welcome_and_its_registration_keeps_no_session() {
+    fn a_worker_revoked_between_its_admission_and_its_registration_keeps_no_session() {
         use sentinel_protocol::negotiate::{Arch, Capabilities, SUPPORTED_MAX, SUPPORTED_MIN};
         use sentinel_store::{
             Durability,
@@ -4439,23 +4445,31 @@ mod tests {
         )
         .unwrap();
 
-        // Registration needs the fleet, so the session stops between its welcome and there.
+        // Registration needs the fleet, so the session stops between its admission and there.
         let fleet = controller.inner.fleet.lock().unwrap();
-        let link = session::connect(
-            &controller.local_addr().into(),
-            &Default::default(),
-            &crate::tls::client(identity, controller.fingerprint()).unwrap(),
-            worker,
-            Hello {
-                protocol_min: SUPPORTED_MIN,
-                protocol_max: SUPPORTED_MAX,
-                capabilities: Capabilities::REQUIRED.union(Capabilities::OS_LINUX),
-                arch: Arch::X86_64,
-                software: "test".into(),
-            },
-            Capacity::default(),
-        )
-        .unwrap();
+        let endpoint = controller.local_addr().into();
+        let client = crate::tls::client(identity, controller.fingerprint()).unwrap();
+        let link = thread::spawn(move || {
+            session::connect(
+                &endpoint,
+                &Default::default(),
+                &client,
+                worker,
+                Hello {
+                    protocol_min: SUPPORTED_MIN,
+                    protocol_max: SUPPORTED_MAX,
+                    capabilities: Capabilities::REQUIRED.union(Capabilities::OS_LINUX),
+                    arch: Arch::X86_64,
+                    software: "test".into(),
+                },
+                Capacity::default(),
+            )
+        });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while controller.stats().admitted.load(Ordering::SeqCst) == 0 {
+            assert!(Instant::now() < deadline, "the worker was never admitted");
+            thread::sleep(Duration::from_millis(1));
+        }
         store
             .writer()
             .write(move |tx| workers::revoke(tx, Authority::HostLocal, worker, UnixMillis::now()))
@@ -4469,7 +4483,7 @@ mod tests {
             thread::sleep(Duration::from_millis(10));
         }
         assert!(ended(), "the revoked worker still holds its session");
-        drop(link);
+        assert!(link.join().unwrap().is_err());
     }
 
     #[test]

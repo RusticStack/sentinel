@@ -32,7 +32,7 @@ use crate::auth::{self, Identity};
 use crate::github_app::busy;
 use crate::http::Request;
 use crate::routes::{Route, body_limit, err, identify, ok, parse, query_param, store_error};
-use crate::{OutboundSlot, State};
+use crate::{State, routes::Slot};
 
 /// The answers' shapes ([compatibility](../../../docs/compatibility.md)).
 const INVENTORY_SCHEMA: &str = "sentinel.workflow-inventory/1";
@@ -272,7 +272,7 @@ struct Reader<'a> {
     app: &'a App,
     bound: Bound,
     repository: Repository,
-    _slot: OutboundSlot<'a>,
+    _slot: Slot,
 }
 
 impl<'a> Reader<'a> {
@@ -393,8 +393,7 @@ fn docker_hosts(state: &State) -> Result<DockerHosts, ApiError> {
     let microvm = state
         .store
         .read(|c| {
-            Ok(c.query_row(
-                "SELECT EXISTS(SELECT 1 FROM workers WHERE revoked_ms IS NULL AND (capabilities & ?1) != 0)",
+            Ok(c.prepare_cached("SELECT EXISTS(SELECT 1 FROM workers WHERE revoked_ms IS NULL AND (capabilities & ?1) != 0)")?.query_row(
                 [Capabilities::ISOLATION_MICROVM.0 as i64],
                 |row| row.get::<_, bool>(0),
             )?)

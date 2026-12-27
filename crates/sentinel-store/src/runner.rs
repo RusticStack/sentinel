@@ -111,37 +111,37 @@ pub fn accept(
         return Err(Error::Overloaded);
     }
     let id = DeliveryId::new();
-    tx.execute(
+    tx.prepare_cached(
         "INSERT INTO webhook_deliveries(id, tenant_id, repo_id, provider, external_id,
             event, ref_name, old_sha, new_sha, state, received_ms, authentication)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, NULL, NULL, 0, ?7, ?8)",
-        params![
-            id.as_bytes(),
-            tenant.as_bytes(),
-            repo.as_bytes(),
-            delivery.provider,
-            delivery.external_id,
-            EVENT,
-            now.0,
-            delivery.authentication as i64
-        ],
-    )?;
-    tx.execute(
+    )?
+    .execute(params![
+        id.as_bytes(),
+        tenant.as_bytes(),
+        repo.as_bytes(),
+        delivery.provider,
+        delivery.external_id,
+        EVENT,
+        now.0,
+        delivery.authentication as i64
+    ])?;
+    tx.prepare_cached(
         "INSERT INTO runner_deliveries(delivery_id, tenant_id, repo_id, action, job_id, run_id,
             labels, runner, conclusion)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-        params![
-            id.as_bytes(),
-            tenant.as_bytes(),
-            repo.as_bytes(),
-            delivery.action,
-            delivery.job as i64,
-            delivery.run as i64,
-            delivery.labels,
-            delivery.runner,
-            delivery.conclusion
-        ],
-    )?;
+    )?
+    .execute(params![
+        id.as_bytes(),
+        tenant.as_bytes(),
+        repo.as_bytes(),
+        delivery.action,
+        delivery.job as i64,
+        delivery.run as i64,
+        delivery.labels,
+        delivery.runner,
+        delivery.conclusion
+    ])?;
     if delivery.action == QUEUED && !delivery.private {
         runner_lease::withdraw(tx, tenant, Some(repo), runner_lease::PUBLIC)?;
         intake::settle(tx, id, intake::Resolution::Failed(PUBLIC_REPOSITORY), now)?;
@@ -405,11 +405,11 @@ pub fn forget(
     now: UnixMillis,
 ) -> Result<()> {
     let job = i64::try_from(job).map_err(|_| Error::InvalidInput("runner job"))?;
-    tx.execute(
+    tx.prepare_cached(
         "UPDATE runner_jobs SET state_code = 2, completed_ms = MAX(queued_ms, ?4)
          WHERE tenant_id = ?1 AND repo_id = ?2 AND job_id = ?3 AND state_code < 2",
-        params![tenant.as_bytes(), repo.as_bytes(), job, now.0],
-    )?;
+    )?
+    .execute(params![tenant.as_bytes(), repo.as_bytes(), job, now.0])?;
     runner_lease::complete(tx, tenant, job, false)
 }
 
@@ -494,10 +494,9 @@ pub fn set_mode(
     if let Some(judged) = judge(tx, tenant, enabled)? {
         return Ok(judged);
     }
-    let changed = tx.execute(
-        "UPDATE tenants SET runner_mode = ?2 WHERE id = ?1 AND active = 1",
-        params![tenant.as_bytes(), enabled],
-    )?;
+    let changed = tx
+        .prepare_cached("UPDATE tenants SET runner_mode = ?2 WHERE id = ?1 AND active = 1")?
+        .execute(params![tenant.as_bytes(), enabled])?;
     if changed != 1 {
         return Err(Error::Conflict);
     }

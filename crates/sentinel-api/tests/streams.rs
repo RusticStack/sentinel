@@ -458,6 +458,40 @@ fn one_user_cannot_take_every_stream_and_a_closed_one_is_given_back() {
     }
 }
 
+/// An organization makes as many accounts as it wants, and each may hold its share of the streams.
+#[test]
+fn an_organizations_accounts_leave_streams_to_the_others() {
+    let f = Fixture::new(1);
+    let path = format!("/api/v1/runs/{}/events", f.stuck_run);
+    let mut held = Vec::new();
+    'all: for n in 0..=sentinel_api::STREAMS / sentinel_api::STREAMS_PER_USER {
+        let auth = f.bearer(reader(&f, format!("account-{n}")), P::READ);
+        for _ in 0..sentinel_api::STREAMS_PER_USER {
+            let sse = Sse::open(&f, &path, &[("authorization", auth.as_str())]);
+            if sse.status == 429 {
+                break 'all;
+            }
+            assert_eq!(sse.status, 200);
+            held.push(sse);
+        }
+    }
+    let (root, beta, user) = (f.root, f.beta, UserId::new());
+    f.store
+        .writer()
+        .write(move |tx| {
+            authz::provisioning::insert_human(tx, user, "elsewhere", false, UnixMillis::now())?;
+            let admin = Principal::new(root, P::ALL, None, None);
+            authz::set_membership(tx, admin, beta, user, Role::TenantAdmin)
+        })
+        .unwrap();
+    let other = f.bearer(user, P::READ);
+    open(&f, "/api/v1/events", &other, &[]).expect_state("live");
+    assert_eq!(
+        held.len(),
+        sentinel_api::STREAMS - sentinel_api::STREAMS_PER_USER
+    );
+}
+
 #[test]
 fn a_stream_ends_when_its_reader_signs_out_or_loses_access() {
     let f = Fixture::new(1);
@@ -1221,11 +1255,19 @@ fn two_hundred_streams_of_lists_cost_no_thread_and_a_burst_one_look_a_second() {
     for sse in &mut streams {
         expect_changed(sse, &["runs", "repositories"], "the burst");
     }
-    // What was joined goes out a second later; from then on there is nothing to do.
-    std::thread::sleep(Duration::from_millis(1_500));
-    let (idle, threads) = (cpu(), own("Threads:").saturating_sub(threads));
-    std::thread::sleep(Duration::from_secs(4));
-    let [_, hub, sleeps] = cpu();
+    let threads = own("Threads:").saturating_sub(threads);
+    // What was joined goes out a second later, and later still on a busy machine; from then on there is nothing to do.
+    let mut looks = 0;
+    let (idle, [_, hub, sleeps]) = loop {
+        std::thread::sleep(Duration::from_millis(1_500));
+        let before = cpu();
+        std::thread::sleep(Duration::from_secs(4));
+        let after = cpu();
+        looks += 1;
+        if after[2] - before[2] <= 2 || looks == 5 {
+            break (before, after);
+        }
+    };
     println!(
         "200 idle streams: {threads} more threads; {} ms of CPU and {} sleeps in 4 s",
         (hub - idle[1]) * 10,

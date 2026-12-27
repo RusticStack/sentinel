@@ -440,9 +440,11 @@ fn a_parked_subscriber_past_the_cap_is_rate_limited_and_log_follows_share_it() {
         "holder-0", "holder-1", "holder-2", "holder-3", "holder-4", "holder-5", "holder-6",
         "holder-7",
     ];
-    let users = sentinel_api::SUBSCRIBERS.div_ceil(sentinel_api::SUBSCRIBERS_PER_USER);
+    // One organization's share.
+    let share = sentinel_api::SUBSCRIBERS - sentinel_api::SUBSCRIBERS_PER_USER;
+    let users = share.div_ceil(sentinel_api::SUBSCRIBERS_PER_USER);
     let holders: Vec<String> = NAMES[..users].iter().map(|n| second_user(&d, n)).collect();
-    let parked: Vec<_> = (0..sentinel_api::SUBSCRIBERS)
+    let parked: Vec<_> = (0..share)
         .map(|i| {
             park(
                 &d,
@@ -1617,6 +1619,23 @@ fn failure_view_keeps_coloured_reports_and_the_failed_steps_own_tail() {
     assert!(!tail.is_empty(), "{body}");
     assert!(tail.iter().all(|frame| frame["step"] == 0));
     assert_eq!(tail.last().unwrap()["sequence"], failed_last);
+
+    // The log is complete, so the answer stands without another look at its segments.
+    let path = format!("/api/v1/attempts/{attempt}/failure");
+    for entry in std::fs::read_dir(d.logs.attempt_dir(run, job, attempt)).unwrap() {
+        let entry = entry.unwrap();
+        if entry.file_name().to_string_lossy().starts_with("seg-") {
+            std::fs::remove_file(entry.path()).unwrap();
+        }
+    }
+    assert_eq!(get(&d, &path), (200, body));
+    // Other bounds are another answer, and so is a log that retention has removed.
+    let (_, one) = get(&d, &format!("{path}?limit=1"));
+    assert!(one["tail"]["frames"].as_array().unwrap().is_empty());
+    d.logs.remove(run, job, attempt).unwrap();
+    let (status, gone) = get(&d, &path);
+    assert_eq!(status, 200, "{gone}");
+    assert!(gone["tail"]["frames"].as_array().unwrap().is_empty());
 }
 
 #[test]

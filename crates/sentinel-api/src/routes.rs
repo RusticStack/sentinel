@@ -10,8 +10,8 @@ use crate::http::{BodyErr, Header, Request, Response, StatusCode};
 use crate::streams::{Lists, LogTail, Opening, Subject};
 use sentinel_auth::cookie;
 use sentinel_core::{
-    ArtifactId, AttemptId, JobId, JobState, RepoId, RunId, RunState, TenantId, UnixMillis,
-    UploadId, UserId, WorkerId,
+    ArtifactId, AttemptId, JobId, RepoId, RunId, RunState, TenantId, UnixMillis, UploadId, UserId,
+    WorkerId,
     auth::{Permissions, Principal, Scopes},
 };
 use sentinel_intake::ingest;
@@ -30,7 +30,7 @@ use sentinel_store::{
     objects::{Digest, Touch},
     operations, provenance, runs, status, workers,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::{
@@ -47,6 +47,7 @@ mod evidence;
 mod failure;
 mod history;
 mod overview;
+mod run;
 mod setup;
 mod views;
 mod waiting;
@@ -54,7 +55,9 @@ mod worker_enrollment;
 
 pub(crate) use admin::prove;
 use evidence::attempt_evidence;
+pub(crate) use failure::Failures;
 use failure::attempt_failure;
+pub(crate) use run::run_json;
 use views::decoded;
 use waiting::wait_reason_json;
 
@@ -78,6 +81,13 @@ const MAX_LOGIN_BODY_BYTES: usize = 16 << 10;
 
 pub(crate) fn header(name: &str, value: &str) -> Header {
     Header::from_bytes(name.as_bytes(), value.as_bytes()).expect("static header")
+}
+
+/// An answer written out as it is read, without a [`Value`] in between.
+fn json_text(status: u16, body: &impl Serialize, headers: Vec<Header>) -> Route {
+    serde_json::to_string(body)
+        .map(|text| Reply::JsonText(status, text, headers))
+        .map_err(|_| err(ErrorCode::Internal, "controller fault"))
 }
 
 pub(crate) fn ok(value: Value) -> Route {
@@ -744,7 +754,7 @@ pub(crate) fn route(
             Ok(match view {
                 Some(view) => {
                     let logs = who.scopes.contains(Scopes::LOGS_READ);
-                    Reply::Json(200, run_json(&view, logs), tag)
+                    json_text(200, &run_json(&view, logs), tag)?
                 }
                 None => Reply::Empty(304, tag),
             })
@@ -1121,73 +1131,6 @@ fn parse_run_state(name: &str) -> Option<RunState> {
 }
 
 /// `logs`: the reader may read logs, and with them why a job failed.
-pub(crate) fn run_json(view: &status::RunStatus, logs: bool) -> Value {
-    let mut run = json!({
-        "id": view.id.to_string(),
-        "tenant": view.tenant.to_string(),
-        "repo": view.repo.to_string(),
-        "repository": { "tenant": view.tenant_slug, "name": view.repo_name },
-        "sha": view.sha,
-        "ref": view.ref_name,
-        "head_ref": view.head_ref,
-        "pr": view.pr_number,
-        "subject": view.subject,
-        "author": view.author,
-        "created_ms": view.created.0,
-        "queued_ms": view.queued.0,
-        "started_ms": view.started.map(|at| at.0),
-        "finished_ms": view.finished.map(|at| at.0),
-        "usual_ms": view.usual_ms,
-        "cancel_requested": view.cancel_requested,
-        "state": run_state(view.state),
-        "trigger": view.trigger,
-        "pipeline": view.pipeline,
-        "jobs": view.jobs.iter().map(|j| {
-            let mut job = json!({
-            "id": j.id.to_string(),
-            "name": j.name,
-            "state": j.state.as_str(),
-            "terminal": matches!(j.state, JobState::Terminal(_)),
-            "failure_class": j.failure_class.map(|c| c.as_str()),
-            "cancel_requested": j.cancel_requested,
-            "attempt": j.attempt.map(|a| a.to_string()),
-            "log_state": j.log_state.map(|s| s.as_str()),
-            "fence": j.fence,
-            // Declared outputs are public within the tenant: plain text the worker refused to store
-            // if it repeated a delivered secret ([pipeline schema](../docs/pipeline-schema.md)).
-            "outputs": j.outputs.iter().map(|(name, value)| (name.clone(), Value::String(value.clone())))
-                .collect::<serde_json::Map<String, Value>>(),
-            "lock_wait": j.lock_wait,
-            "timestamps": {
-                "queued_ms": j.timestamps.queued.map(|t| t.0),
-                "leased_ms": j.timestamps.leased.map(|t| t.0),
-                "preparing_ms": j.timestamps.preparing.map(|t| t.0),
-                "running_ms": j.timestamps.running.map(|t| t.0),
-                "finalizing_ms": j.timestamps.finalizing.map(|t| t.0),
-                "terminal_ms": j.timestamps.terminal.map(|t| t.0),
-            },
-            "worker": j.worker.as_ref()
-                .map(|(id, name)| json!({ "id": id.to_string(), "name": name })),
-            "usual_ms": j.usual_ms,
-            "failure_pending": j.failure_pending,
-        });
-            if logs {
-                job["failure"] = j.failure.as_deref()
-                    .and_then(overview::body_json)
-                    .unwrap_or(Value::Null);
-            }
-            job
-        }).collect::<Vec<_>>(),
-    });
-    if let Some(actor) = &view.actor {
-        run["actor"] = json!({
-            "user_id": actor.user.to_string(),
-            "display_name": actor.display_name,
-        });
-    }
-    run
-}
-
 #[derive(Deserialize)]
 struct LoginBody {
     username: String,
@@ -1657,7 +1600,7 @@ fn dispatch_run(state: &State, request: &mut Request, slug: &str, name: &str) ->
                 .store
                 .read(|c| status::run(c, tenant, run))
                 .map_err(store_error)?;
-            Ok(Reply::Json(201, run_json(&view, logs), Vec::new()))
+            json_text(201, &run_json(&view, logs), Vec::new())
         }
         Err(Some(run)) => {
             let view = state
@@ -1668,7 +1611,7 @@ fn dispatch_run(state: &State, request: &mut Request, slug: &str, name: &str) ->
                     status::run(c, tenant, run)
                 })
                 .map_err(store_error)?;
-            Ok(Reply::Json(200, run_json(&view, logs), Vec::new()))
+            json_text(200, &run_json(&view, logs), Vec::new())
         }
         Err(None) => Err(err(
             ErrorCode::IdempotencyMismatch,
@@ -1685,17 +1628,13 @@ impl Drop for Slot {
     }
 }
 
-fn take_slot(counter: &Arc<AtomicUsize>, cap: usize) -> Option<Slot> {
-    let mut held = counter.load(Ordering::Acquire);
-    loop {
-        if held >= cap {
-            return None;
-        }
-        match counter.compare_exchange_weak(held, held + 1, Ordering::AcqRel, Ordering::Acquire) {
-            Ok(_) => return Some(Slot(Arc::clone(counter))),
-            Err(next) => held = next,
-        }
-    }
+pub(crate) fn take_slot(counter: &Arc<AtomicUsize>, cap: usize) -> Option<Slot> {
+    counter
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |held| {
+            (held < cap).then_some(held + 1)
+        })
+        .ok()?;
+    Some(Slot(Arc::clone(counter)))
 }
 
 pub(crate) fn slot(state: &State, tenant: TenantId) -> Result<Share, ApiError> {
@@ -1755,16 +1694,24 @@ impl Standing {
     }
 }
 
-fn subscriber(state: &State, user: UserId) -> Result<crate::Subscriber<'_>, ApiError> {
-    state.subscribers.take(user).map_err(|refusal| {
-        let message = match refusal {
-            crate::SubscriberRefusal::Full => "too many parked subscribers; retry",
-            crate::SubscriberRefusal::UserFull => {
-                "too many parked subscribers for this user; retry"
-            }
-        };
-        err(ErrorCode::RateLimited, message).with_detail("retry_after_ms", SUBSCRIBER_RETRY_MS)
-    })
+fn subscriber(state: &State, user: UserId, tenant: TenantId) -> Result<crate::Seat, ApiError> {
+    state
+        .subscribers
+        .take(user, Some(tenant))
+        .map_err(|refusal| no_seat("parked subscribers", refusal))
+}
+
+fn no_seat(what: &str, refusal: crate::SeatRefusal) -> ApiError {
+    let whose = match refusal {
+        crate::SeatRefusal::Full => "",
+        crate::SeatRefusal::UserFull => " for this user",
+        crate::SeatRefusal::TenantFull => " for this organization",
+    };
+    err(
+        ErrorCode::RateLimited,
+        format!("too many {what}{whose}; retry"),
+    )
+    .with_detail("retry_after_ms", SUBSCRIBER_RETRY_MS)
 }
 
 fn attempt_log(
@@ -1935,7 +1882,7 @@ fn attempt_logs(state: &State, request: &mut Request, attempt: &str, query: &str
     let mut frontier = state.logs.frontier(attempt);
     let mut tail = read()?;
     let deadline = std::time::Instant::now() + LOG_WAIT;
-    let mut parked: Option<crate::Subscriber<'_>> = None;
+    let mut parked: Option<crate::Seat> = None;
     let mut standing: Option<Standing> = None;
     while wait
         && tail.frames.is_empty()
@@ -1944,7 +1891,7 @@ fn attempt_logs(state: &State, request: &mut Request, attempt: &str, query: &str
         && tail.next_after.is_none()
     {
         if parked.is_none() {
-            parked = Some(subscriber(state, who.principal.user)?);
+            parked = Some(subscriber(state, who.principal.user, tenant)?);
             standing = Some(Standing::new(state, tenant)?);
             request.yield_handler();
         }
@@ -2008,7 +1955,10 @@ fn ready(state: &State) -> Route {
     let stopping = state.stop.load(Ordering::Acquire);
     let reads = state
         .store
-        .read(|c| Ok(c.query_row("SELECT 1", [], |r| r.get::<_, i64>(0))?))
+        .read(|c| {
+            Ok(c.prepare_cached("SELECT 1")?
+                .query_row([], |r| r.get::<_, i64>(0))?)
+        })
         .is_ok();
     let commits = !stopping && state.store.writer().write(|_| Ok(())).is_ok();
     let mut degraded: Vec<&str> = Vec::new();
@@ -2083,15 +2033,15 @@ fn events(
             "a stream needs its own credential",
         )
     })?;
-    let slot = state.streams.admit(who.principal.user).map_err(|refusal| {
-        let message = match refusal {
-            crate::SubscriberRefusal::Full => "too many open streams; retry",
-            crate::SubscriberRefusal::UserFull => "too many open streams for this user; retry",
-        };
-        err(ErrorCode::RateLimited, message).with_detail("retry_after_ms", SUBSCRIBER_RETRY_MS)
-    })?;
+    let seat = state
+        .streams
+        .admit(
+            who.principal.user,
+            subject.tenant().or(who.principal.tenant),
+        )
+        .map_err(|refusal| no_seat("open streams", refusal))?;
     Ok(Reply::Events(Box::new(Opening {
-        _slot: slot,
+        _seat: seat,
         who: presented,
         scope,
         subject,
@@ -2223,11 +2173,11 @@ fn run_wait(state: &State, request: &mut Request, run: &str, query: &str) -> Rou
     let mut seen = changes.generation();
     let mut current = version()?;
     let mut checked = std::time::Instant::now();
-    let mut parked: Option<crate::Subscriber<'_>> = None;
+    let mut parked: Option<crate::Seat> = None;
     let mut standing: Option<Standing> = None;
     while since == Some(current.version) && !current.finished {
         if parked.is_none() {
-            parked = Some(subscriber(state, who.principal.user)?);
+            parked = Some(subscriber(state, who.principal.user, tenant)?);
             standing = Some(Standing::new(state, tenant)?);
             request.yield_handler();
         }

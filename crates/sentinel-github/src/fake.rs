@@ -907,7 +907,7 @@ fn serve(
             &mut std::io::sink(),
         );
     }
-    let body = String::from_utf8_lossy(&body).into_owned();
+    let body = String::from_utf8_lossy_owned(body);
     let request_line = head.lines().next().unwrap_or_default().to_owned();
     let mut state = inner.lock().unwrap_or_else(|p| p.into_inner());
     state.received.push(format!("{head}{body}"));

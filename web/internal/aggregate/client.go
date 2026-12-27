@@ -55,7 +55,7 @@ type Server struct {
 	// The header the operator's reverse proxy names the browser in; empty when none is trusted.
 	clientHeader string
 	http         *http.Client
-	slots        chan struct{}
+	slots        *shares
 }
 
 // Default reads the same settings as the rest of the interface.
@@ -72,7 +72,7 @@ func New(controller, clientHeader string) *Server {
 	return &Server{
 		controller:   strings.TrimSuffix(controller, "/"),
 		clientHeader: clientHeader,
-		slots:        make(chan struct{}, readsAtOnce),
+		slots:        newShares(readsAtOnce),
 		http: &http.Client{
 			Timeout: readTimeout,
 			Transport: &http.Transport{
@@ -131,12 +131,11 @@ func get[T any](r *reader, path string) (T, *Fault) {
 
 // into is get for a value that is there already.
 func (r *reader) into(path string, value any) *Fault {
-	select {
-	case r.slots <- struct{}{}:
-		defer func() { <-r.slots }()
-	case <-r.ctx.Done():
-		return unreachable(r.ctx.Err())
+	giveBack, err := r.slots.take(r.ctx, r.session)
+	if err != nil {
+		return unreachable(err)
 	}
+	defer giveBack()
 	request, err := http.NewRequestWithContext(r.ctx, http.MethodGet, r.controller+path, nil)
 	if err != nil {
 		return unreachable(err)

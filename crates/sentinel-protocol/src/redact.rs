@@ -257,10 +257,8 @@ impl Redactor {
 
     pub fn excerpt(&self, tail: &[u8], wrapped: bool) -> String {
         let tail = if wrapped {
-            match tail.iter().position(|b| *b == b'\n') {
-                Some(end) => &tail[end + 1..],
-                None => &[][..],
-            }
+            tail.split_once(|b| *b == b'\n')
+                .map_or(&[][..], |(_, rest)| rest)
         } else {
             tail
         };
@@ -477,7 +475,6 @@ fn json_escapings(value: &[u8], mut each: impl FnMut(&[u8])) {
     if !needs {
         return;
     }
-    const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut seen: Vec<Vec<u8>> = Vec::with_capacity(4);
     for (short, html) in [(true, false), (false, false), (true, true), (false, true)] {
         let mut out = Vec::with_capacity(value.len() + 16);
@@ -495,13 +492,11 @@ fn json_escapings(value: &[u8], mut each: impl FnMut(&[u8])) {
                 0x0c if short => out.extend_from_slice(b"\\f"),
                 b'<' | b'>' | b'&' if html => {
                     out.extend_from_slice(b"\\u00");
-                    out.push(HEX[usize::from(byte >> 4)]);
-                    out.push(HEX[usize::from(byte & 15)]);
+                    out.extend(sentinel_core::hex::pair(byte));
                 }
                 0..=0x1f => {
                     out.extend_from_slice(b"\\u00");
-                    out.push(HEX[usize::from(byte >> 4)]);
-                    out.push(HEX[usize::from(byte & 15)]);
+                    out.extend(sentinel_core::hex::pair(byte));
                 }
                 0xe2 if html && matches!(value.get(at..at + 2), Some([0x80, 0xa8 | 0xa9])) => {
                     out.extend_from_slice(if value[at + 1] == 0xa8 {

@@ -49,11 +49,8 @@ pub fn accept(
         return Err(Error::InvalidInput("delivery"));
     }
     let old: Option<(Vec<u8>, String)> = tx
-        .query_row(
-            "SELECT digest,outcome FROM github_events WHERE delivery=?1",
-            [delivery],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
+        .prepare_cached("SELECT digest,outcome FROM github_events WHERE delivery=?1")?
+        .query_row([delivery], |r| Ok((r.get(0)?, r.get(1)?)))
         .optional()?;
     if let Some((old, outcome)) = old {
         return if old == digest {
@@ -71,11 +68,8 @@ pub fn accept(
         | Event::Members { installation, .. } => *installation,
     };
     let installed: Option<[u8; 16]> = tx
-        .query_row(
-            "SELECT id FROM installations WHERE provider='github' AND external_id=?1",
-            [installation.to_string()],
-            |r| r.get(0),
-        )
+        .prepare_cached("SELECT id FROM installations WHERE provider='github' AND external_id=?1")?
+        .query_row([installation.to_string()], |r| r.get(0))
         .optional()?;
     let outcome = if let Some(id) = installed {
         let id = InstallationId::from_bytes(id).map_err(|_| Error::Corrupt("installation"))?;
@@ -109,10 +103,10 @@ pub fn accept(
                 for repo in removed {
                     forge_repos::lose_where(tx, id.as_bytes(), Some(*repo), now)?;
                 }
-                tx.execute(
+                tx.prepare_cached(
                     "UPDATE installations SET lifecycle_version=lifecycle_version+1 WHERE id=?1",
-                    [id.as_bytes()],
-                )?;
+                )?
+                .execute([id.as_bytes()])?;
                 schedule(tx, id, now)?;
                 "repository_access_changed".into()
             }
@@ -131,10 +125,10 @@ pub fn accept(
     } else {
         "unbound_installation".into()
     };
-    tx.execute(
+    tx.prepare_cached(
         "INSERT INTO github_events(delivery,digest,outcome,created_ms) VALUES(?1,?2,?3,?4)",
-        params![delivery, digest, outcome, now.0],
-    )?;
+    )?
+    .execute(params![delivery, digest, outcome, now.0])?;
     Ok((outcome, false))
 }
 
@@ -173,12 +167,11 @@ fn members(
     now: UnixMillis,
 ) -> Result<String> {
     let tenant: Option<[u8; 16]> = tx
-        .query_row(
+        .prepare_cached(
             "SELECT i.tenant_id FROM installations i JOIN tenants t ON t.id = i.tenant_id
              WHERE i.id = ?1 AND i.account_personal = 0 AND t.membership_source = 1",
-            [installation.as_bytes()],
-            |r| r.get(0),
-        )
+        )?
+        .query_row([installation.as_bytes()], |r| r.get(0))
         .optional()?;
     let Some(tenant) = tenant else {
         return Ok("not_github_backed".into());
@@ -211,12 +204,13 @@ pub fn purge_receipts(
     limit: u32,
 ) -> Result<usize> {
     let before = before.0.min(now.0.saturating_sub(MIN_RECEIPT_RETENTION_MS));
-    Ok(tx.execute(
-        "DELETE FROM github_events WHERE delivery IN (
+    Ok(tx
+        .prepare_cached(
+            "DELETE FROM github_events WHERE delivery IN (
             SELECT delivery FROM github_events WHERE created_ms <= ?1
             ORDER BY created_ms LIMIT ?2)",
-        params![before, limit],
-    )?)
+        )?
+        .execute(params![before, limit])?)
 }
 
 /// The runs a rerequested check or suite may rerun: one repository's publications for a head, on
@@ -229,11 +223,11 @@ pub const RERUN_CANDIDATES_SQL: &str = "SELECT DISTINCT run_id FROM check_public
      LIMIT 65";
 
 /// Whether a newer run of the same repository, trigger, ref and pull request exists. The tenant bound lets
-/// the repository's `provenance_by_repo` range serve the join instead of a scan of every run.
+/// the repository's `runs_by_repo` range serve the join instead of a scan of every run.
 pub const RERUN_STALE_SQL: &str = "SELECT EXISTS(SELECT 1 FROM run_provenance p
-     JOIN run_provenance newer ON newer.tenant_id = p.tenant_id AND newer.repo_id = p.repo_id
+     JOIN runs r ON r.tenant_id = p.tenant_id AND r.repo_id = p.repo_id AND r.created_ms > p.created_ms
+     CROSS JOIN run_provenance newer ON newer.run_id = r.id
        AND newer.trigger = p.trigger AND newer.ref_name IS p.ref_name AND newer.pr_number IS p.pr_number
-       AND newer.created_ms > p.created_ms
      WHERE p.run_id = ?1)";
 
 fn rerequest(
@@ -307,11 +301,9 @@ fn rerequest(
         if jobs.len() != spec.pipeline.jobs.len() {
             return Err(Error::Corrupt("run jobs"));
         }
-        let run_cancel: bool = tx.query_row(
-            "SELECT cancel_requested FROM runs WHERE id=?1 AND tenant_id=?2",
-            params![run.as_bytes(), tenant.as_bytes()],
-            |row| row.get(0),
-        )?;
+        let run_cancel: bool = tx
+            .prepare_cached("SELECT cancel_requested FROM runs WHERE id=?1 AND tenant_id=?2")?
+            .query_row(params![run.as_bytes(), tenant.as_bytes()], |row| row.get(0))?;
         // Queued on the steady clock that queue timeouts are judged against, not `now`.
         let queued = UnixMillis::steady();
         runs::begin_again(tx, tenant, run, queued)?;
@@ -324,11 +316,12 @@ fn rerequest(
             };
             runs::reset_terminal_job(tx, tenant, *job, row, state, queued, true)?;
         }
-        let cleared = tx.execute(
-            "UPDATE runs SET cancel_requested=0
+        let cleared = tx
+            .prepare_cached(
+                "UPDATE runs SET cancel_requested=0
              WHERE id=?1 AND tenant_id=?2 AND cancel_requested=?3",
-            params![run.as_bytes(), tenant.as_bytes(), run_cancel],
-        )?;
+            )?
+            .execute(params![run.as_bytes(), tenant.as_bytes(), run_cancel])?;
         if cleared != 1 {
             return Err(Error::Conflict);
         }
@@ -348,11 +341,11 @@ fn rerequest(
 
 /// Asks GitHub about the installation and its repositories as soon as the lane can.
 pub fn schedule(tx: &Transaction<'_>, id: InstallationId, now: UnixMillis) -> Result<()> {
-    tx.execute("INSERT INTO github_refresh(id,next_ms) VALUES(?1,?2) ON CONFLICT(id) DO UPDATE SET seq=seq+1,next_ms=excluded.next_ms,attempts=0",params![id.as_bytes(),now.0])?;
+    tx.prepare_cached("INSERT INTO github_refresh(id,next_ms) VALUES(?1,?2) ON CONFLICT(id) DO UPDATE SET seq=seq+1,next_ms=excluded.next_ms,attempts=0")?.execute(params![id.as_bytes(),now.0])?;
     Ok(())
 }
 pub fn seed(tx: &Transaction<'_>, now: UnixMillis) -> Result<()> {
-    tx.execute("INSERT OR IGNORE INTO github_refresh(id,next_ms) SELECT id,?1 FROM installations WHERE provider='github'",[now.0])?;
+    tx.prepare_cached("INSERT OR IGNORE INTO github_refresh(id,next_ms) SELECT id,?1 FROM installations WHERE provider='github'")?.execute([now.0])?;
     Ok(())
 }
 #[derive(Clone, Copy, Debug)]
@@ -362,7 +355,7 @@ pub struct Refresh {
     pub attempts: u32,
 }
 pub fn due(conn: &Connection, now: UnixMillis) -> Result<Option<Refresh>> {
-    Ok(conn.query_row("SELECT id,seq,attempts FROM github_refresh WHERE next_ms<=?1 ORDER BY next_ms,id LIMIT 1",[now.0],|r|Ok(Refresh{id:r.get(0)?,seq:r.get(1)?,attempts:r.get(2)?})).optional()?)
+    Ok(conn.prepare_cached("SELECT id,seq,attempts FROM github_refresh WHERE next_ms<=?1 ORDER BY next_ms,id LIMIT 1")?.query_row([now.0],|r|Ok(Refresh{id:r.get(0)?,seq:r.get(1)?,attempts:r.get(2)?})).optional()?)
 }
 /// The earliest `next_ms` of any refresh row, or `None` when nothing is queued.
 pub fn next_due_ms(conn: &Connection) -> Result<Option<i64>> {
@@ -399,10 +392,13 @@ fn after(
     now: UnixMillis,
     delay_ms: i64,
 ) -> Result<()> {
-    tx.execute(
-        "UPDATE github_refresh SET attempts=?3,next_ms=?4 WHERE id=?1 AND seq=?2",
-        params![work.id, work.seq, attempts, now.0.saturating_add(delay_ms)],
-    )?;
+    tx.prepare_cached("UPDATE github_refresh SET attempts=?3,next_ms=?4 WHERE id=?1 AND seq=?2")?
+        .execute(params![
+            work.id,
+            work.seq,
+            attempts,
+            now.0.saturating_add(delay_ms)
+        ])?;
     Ok(())
 }
 
@@ -412,7 +408,7 @@ pub struct InstallTarget {
 }
 
 pub fn install_target(conn: &Connection, id: &[u8; 16]) -> Result<Option<InstallTarget>> {
-    let row:Option<(String,i64)>=conn.query_row("SELECT external_id,lifecycle_version FROM installations WHERE id=?1 AND provider='github'",[id],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+    let row:Option<(String,i64)>=conn.prepare_cached("SELECT external_id,lifecycle_version FROM installations WHERE id=?1 AND provider='github'")?.query_row([id],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
     row.map(|(external, version)| {
         Ok(InstallTarget {
             external: external
@@ -451,9 +447,7 @@ pub fn installation_gone(tx: &Transaction<'_>, work: &Refresh, now: UnixMillis) 
 }
 
 pub fn finished(tx: &Transaction<'_>, work: &Refresh) -> Result<()> {
-    tx.execute(
-        "DELETE FROM github_refresh WHERE id=?1 AND seq=?2",
-        params![work.id, work.seq],
-    )?;
+    tx.prepare_cached("DELETE FROM github_refresh WHERE id=?1 AND seq=?2")?
+        .execute(params![work.id, work.seq])?;
     Ok(())
 }
