@@ -4,7 +4,7 @@ use sentinel_core::{
 };
 use sentinel_store::status::{JobStatus, RunStatus};
 use serde::{Serialize, Serializer};
-use serde_json::value::RawValue;
+use serde_json::Value;
 use std::fmt::Display;
 
 /// `logs`: whether the reader may see what a log says, which the reason of a failure quotes.
@@ -164,7 +164,7 @@ struct Job<'a> {
     failure_pending: bool,
     /// Absent for a reader who may not see logs, null where there is none.
     #[serde(skip_serializing_if = "Option::is_none")]
-    failure: Option<Option<&'a RawValue>>,
+    failure: Option<Option<Value>>,
 }
 
 #[derive(Serialize)]
