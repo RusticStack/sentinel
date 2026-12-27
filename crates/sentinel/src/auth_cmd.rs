@@ -480,7 +480,7 @@ fn save_login(
     // Read before the store: a file-store write replaces the previous credential in place.
     let superseded = previous
         .as_ref()
-        .map(|old| (old, previous_credential(config, name, old)));
+        .map(|old| (old, config.read_credentials(name, old).ok().flatten()));
     let (store, key) = match config.store_credentials(name, server, backend, &credentials) {
         Ok(stored) => stored,
         Err(error) => {
@@ -526,7 +526,7 @@ fn save_login(
     });
     if let Err(error) = updated {
         // The write above already replaced the previous credential in a file store: this is the last chance to revoke its grant.
-        if let Some((old, (Some(stored), _))) = &superseded
+        if let Some((old, Some(stored))) = &superseded
             && old.grant != response.sentinel_grant
         {
             let _ = revoke(&quick_agent(), &old.issuer, &stored.refresh);
@@ -536,7 +536,7 @@ fn save_login(
         );
         return Err(error);
     }
-    if let Some((old, (stored, ours))) = superseded {
+    if let Some((old, stored)) = superseded {
         if let Some(stored) = stored
             && old.grant != response.sentinel_grant
         {
@@ -544,7 +544,7 @@ fn save_login(
         }
         // A file entry is keyed by profile name alone, so it was replaced by the write above.
         let replaced = old.store == store && (store == keystore::Backend::File || old.key == key);
-        if ours && !replaced {
+        if !replaced {
             let _ = config.delete_credentials(name, old);
         }
     }
@@ -558,30 +558,6 @@ fn save_login(
         store.as_str()
     );
     Ok(())
-}
-
-// The previous sign-in's credential, and whether this configuration directory owns its store entry.
-fn previous_credential(config: &Config, name: &str, old: &Profile) -> (Option<Credentials>, bool) {
-    if !old.is_legacy() {
-        return (config.read_credentials(name, old).ok().flatten(), true);
-    }
-    // A legacy shared store entry may now hold another config directory's sign-in: revoke only ours.
-    match config.legacy_owner(&quick_agent(), name, old) {
-        profile::Owner::Ours(stored) => (Some(stored), true),
-        profile::Owner::Absent => (None, false),
-        profile::Owner::Theirs => {
-            eprintln!(
-                "notice: the previous sign-in's shared credential entry now belongs to another configuration directory; it is left alone"
-            );
-            (None, false)
-        }
-        profile::Owner::Unknown => {
-            eprintln!(
-                "notice: could not tell whose sign-in the previous shared credential entry holds; it is left in place and expires on its own"
-            );
-            (None, false)
-        }
-    }
 }
 
 fn pick(
@@ -822,48 +798,26 @@ fn run_logout(args: &LogoutArgs) -> Result<(), Error> {
         let Some(entry) = config.load()?.profiles.remove(name) else {
             continue;
         };
-        let stored = if entry.is_legacy() {
-            match config.legacy_owner(&agent, name, &entry) {
-                profile::Owner::Ours(stored) => Some(stored),
-                profile::Owner::Absent => None,
-                profile::Owner::Theirs => {
-                    eprintln!(
-                        "Signed out of {} (profile {name}); the shared credential entry holds another configuration directory's sign-in and is left alone",
-                        entry.server
-                    );
-                    continue;
-                }
-                profile::Owner::Unknown => {
-                    eprintln!(
-                        "warning: could not tell whose sign-in the shared credential entry of profile {name} holds ({} is unreachable); nothing was deleted",
-                        entry.server
-                    );
-                    undecided.push(name.clone());
-                    continue;
-                }
+        let stored = match logout_read(
+            entry.store,
+            config.read_credentials_classified(name, &entry),
+        ) {
+            LogoutRead::Stored(stored) => stored,
+            LogoutRead::Undecided(e) => {
+                eprintln!(
+                    "warning: {}; nothing was deleted (profile {name})",
+                    e.message
+                );
+                undecided.push(name.clone());
+                continue;
             }
-        } else {
-            match logout_read(
-                entry.store,
-                config.read_credentials_classified(name, &entry),
-            ) {
-                LogoutRead::Stored(stored) => stored,
-                LogoutRead::Undecided(e) => {
-                    eprintln!(
-                        "warning: {}; nothing was deleted (profile {name})",
-                        e.message
-                    );
-                    undecided.push(name.clone());
-                    continue;
-                }
-                LogoutRead::Unreadable(e) => {
-                    eprintln!(
-                        "warning: {}; its grant cannot be revoked from this credential, and the unusable credential is deleted",
-                        e.message
-                    );
-                    unreadable.push(name.clone());
-                    None
-                }
+            LogoutRead::Unreadable(e) => {
+                eprintln!(
+                    "warning: {}; its grant cannot be revoked from this credential, and the unusable credential is deleted",
+                    e.message
+                );
+                unreadable.push(name.clone());
+                None
             }
         };
         if let Some(stored) = stored

@@ -50,6 +50,12 @@ jobs:
       - { id: run, run: ./target/debug/app }
 "#;
 
+/// Every attempt of one test is the same tenant's: a cache entry is never served across tenants.
+fn tenant() -> sentinel_core::TenantId {
+    static TENANT: std::sync::OnceLock<sentinel_core::TenantId> = std::sync::OnceLock::new();
+    *TENANT.get_or_init(sentinel_core::TenantId::new)
+}
+
 fn git(dir: &Path, args: &[&str]) -> String {
     let output = Command::new("git")
         .args(["-c", "user.name=t", "-c", "user.email=t@example.test"])
@@ -126,7 +132,7 @@ fn build(recipe: &Recipe, worker_dir: &Path, repo_dir: &Path, sha: &str, repo: R
             },
             cancelled: false,
             needs: Vec::new(),
-            tenant: None,
+            tenant: tenant(),
             trust: Trust::Protected,
             outputs: Vec::new(),
             checkouts: Vec::new(),

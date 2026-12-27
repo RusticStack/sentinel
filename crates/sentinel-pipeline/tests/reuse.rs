@@ -1,7 +1,6 @@
-//! A job's opt-in reuse declaration is part of the compiled pipeline and its run spec: an older worker must
-//! refuse a spec that states one rather than run it without knowing it may be served a result.
+//! A job's opt-in reuse declaration is part of the compiled pipeline and its run spec.
 
-use sentinel_pipeline::{PinnedSource, RunSpec, compile_document, compile_str, run::SPEC_FORMAT};
+use sentinel_pipeline::{PinnedSource, RunSpec, compile_str};
 
 const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
 
@@ -23,10 +22,7 @@ fn declared_yaml(inputs: &str) -> String {
 fn a_spec_that_opts_in_round_trips_and_names_its_job() {
     let yaml = "schema: 1\non: [push]\njobs:\n  build:\n    image: busybox\n    steps: [{id: s, run: echo hi}]\n    reuse: {inputs: [src/**], paths: [out, dist]}\n  report:\n    image: busybox\n    needs: [build]\n    steps: [{id: s, run: echo done}]\n";
     let spec = spec_of(yaml);
-    assert_eq!(spec.format(), SPEC_FORMAT);
-    let bytes = spec.encode().unwrap();
-    assert_eq!(bytes[0], SPEC_FORMAT);
-    let decoded = RunSpec::decode(&bytes).unwrap();
+    let decoded = RunSpec::decode(&spec.encode().unwrap()).unwrap();
     assert_eq!(decoded, spec);
     let build = &decoded.pipeline.jobs[0].spec.reuse;
     assert_eq!(build.as_ref().unwrap().inputs, vec!["src/**".to_string()]);
@@ -36,29 +32,6 @@ fn a_spec_that_opts_in_round_trips_and_names_its_job() {
     );
     // A job that did not opt in carries none, so nothing serves a result for it.
     assert!(decoded.pipeline.jobs[1].spec.reuse.is_none());
-}
-
-#[test]
-fn a_spec_that_states_no_reuse_keeps_the_format_an_older_worker_reads() {
-    let plain = spec_of(
-        "schema: 1\non: [push]\njobs:\n  build:\n    image: busybox\n    steps: [{id: s, run: echo hi}]\n",
-    );
-    // Format 6 is the lowest this spec needs, byte for byte what a controller wrote before any of the
-    // newer fields existed; stating `reuse` is what moves it.
-    assert_eq!(plain.encode().unwrap()[0], 6);
-    let named = compile_document(
-        "schema: 1\non: [push]\njobs:\n  ci:\n    image: busybox\n    steps: [{id: s, run: echo hi}]\npipelines:\n  acceptance:\n    on: [push]\n    jobs:\n      build:\n        image: busybox\n        steps: [{id: s, run: echo hi}]\n",
-    )
-    .unwrap();
-    let spec = RunSpec::new(
-        PinnedSource::new("file:///nowhere", SHA, None).unwrap(),
-        named
-            .into_iter()
-            .find(|p| p.name.as_deref() == Some("acceptance"))
-            .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(spec.encode().unwrap()[0], 11);
 }
 
 #[test]

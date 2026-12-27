@@ -156,8 +156,6 @@ struct Fake {
     fetches: AtomicUsize,
     offers: AtomicUsize,
     transfers: Mutex<Vec<(u64, u64)>>,
-    at_end: bool,
-    offered: Mutex<Vec<[u8; 32]>>,
     outlast: Mutex<bool>,
 }
 
@@ -278,18 +276,12 @@ impl Remote for Fake {
         source: &mut dyn Read,
     ) -> Result<[u8; 32], Refusal> {
         self.offers.fetch_add(1, Ordering::SeqCst);
-        self.offered.lock().unwrap().push(upload.digest);
         let mut stream = Vec::new();
         source
             .read_to_end(&mut stream)
             .map_err(|_| Refusal::Store)?;
         let digest = *blake3::hash(&stream).as_bytes();
-        let stated = if upload.digest == remote::DIGEST_AT_END && self.at_end {
-            digest
-        } else {
-            upload.digest
-        };
-        if stream.len() as u64 != upload.total || digest != stated {
+        if stream.len() as u64 != upload.total {
             return Err(Refusal::Store);
         }
         let id = entry_id(upload.repo, &upload.name, &upload.key);
@@ -298,10 +290,6 @@ impl Remote for Fake {
             .unwrap_or_else(|p| p.into_inner())
             .insert(id, stream);
         Ok(digest)
-    }
-
-    fn digest_at_end(&self) -> bool {
-        self.at_end
     }
 }
 
@@ -868,19 +856,17 @@ fn upload_for(scope: &Scope, stream: &[u8]) -> Upload {
         scope,
         KEY,
         stream.len() as u64,
-        *blake3::hash(stream).as_bytes(),
     )
 }
 
 fn receive(store: &Path, scope: &Scope, stream: &[u8]) {
     let upload = upload_for(scope, stream);
-    let mut receiving = remote::Receiving::begin(store, &upload, remote::STORE_BUDGET_BYTES)
-        .unwrap()
-        .expect("not stored yet");
+    let mut receiving =
+        remote::Receiving::begin(store, &upload, remote::STORE_BUDGET_BYTES).unwrap();
     for (i, piece) in stream.chunks(1000).enumerate() {
         receiving.push((i * 1000) as u64, piece).unwrap();
     }
-    receiving.end(upload.digest).unwrap();
+    receiving.end(*blake3::hash(stream).as_bytes()).unwrap();
 }
 
 fn bundles(entry: &Path) -> Vec<String> {
@@ -937,9 +923,8 @@ fn an_abandoned_upload_leaves_nothing_behind() {
     let scope = test_scope(Trust::Protected);
     let stream = vec![4u8; 4000];
     let upload = upload_for(&scope, &stream);
-    let mut receiving = remote::Receiving::begin(&store, &upload, remote::STORE_BUDGET_BYTES)
-        .unwrap()
-        .unwrap();
+    let mut receiving =
+        remote::Receiving::begin(&store, &upload, remote::STORE_BUDGET_BYTES).unwrap();
     receiving.push(0, &stream[..1000]).unwrap();
     let writing = entry_of(&store, &scope).join(scope::WRITING_NAME);
     assert!(fs::read_dir(&writing).unwrap().count() > 0);
@@ -961,14 +946,15 @@ fn uploads_verify_as_they_land_and_serves_resume_only_proven_prefixes() {
     let scope = test_scope(Trust::Protected);
     let stream: Vec<u8> = (0..200_000u32).map(|i| (i % 253) as u8).collect();
     let upload = upload_for(&scope, &stream);
-    let mut lying = remote::Receiving::begin(&store, &upload, remote::STORE_BUDGET_BYTES)
-        .unwrap()
-        .unwrap();
+    let mut lying = remote::Receiving::begin(&store, &upload, remote::STORE_BUDGET_BYTES).unwrap();
     let mut forged = stream.clone();
     forged[100] ^= 1;
     lying.push(0, &forged[..100_000]).unwrap();
     lying.push(100_000, &forged[100_000..]).unwrap();
-    assert_eq!(lying.end(upload.digest), Err(Refusal::Store));
+    assert_eq!(
+        lying.end(*blake3::hash(&stream).as_bytes()),
+        Err(Refusal::Store)
+    );
     drop(lying);
     assert!(bundles(&entry_of(&store, &scope)).is_empty());
 
@@ -995,36 +981,7 @@ fn uploads_verify_as_they_land_and_serves_resume_only_proven_prefixes() {
 }
 
 #[test]
-fn an_offer_to_a_protocol_9_controller_states_its_digest_at_the_end() {
-    let temp = tempfile::tempdir().unwrap();
-    let (root_a, root_b) = (temp.path().join("a"), temp.path().join("b"));
-    let ws = temp.path().join("ws");
-    let scope = test_scope(Trust::Protected);
-    fs::create_dir_all(&root_b).unwrap();
-    let generation = seal_generation(
-        &root_a,
-        &scope,
-        &[("lib", b"payload-one"), ("sub/tool", b"tool-bytes")],
-        "gen-1500000-0000abd4",
-    );
-    let first = Fake::default();
-    let up_front = offer(&first, &root_a, &scope, &generation);
-    let at_end = Fake {
-        at_end: true,
-        ..Fake::default()
-    };
-    let stated = offer(&at_end, &root_a, &scope, &generation);
-    assert_eq!(stated, up_front);
-    assert_eq!(*first.offered.lock().unwrap(), vec![up_front]);
-    assert_eq!(*at_end.offered.lock().unwrap(), vec![remote::DIGEST_AT_END]);
-    assert_eq!(at_end.stored(&scope), first.stored(&scope));
-    let served = hydrate(&root_b, &ws, &scope, &at_end);
-    assert!(served.outcome.is_hit(), "{:?}", served.outcome);
-    assert_eq!(fs::read(ws.join("vendor/lib")).unwrap(), b"payload-one");
-}
-
-#[test]
-fn the_store_takes_a_digest_at_the_end_only_when_the_bytes_prove_it() {
+fn the_store_takes_a_digest_only_when_the_bytes_prove_it() {
     let temp = tempfile::tempdir().unwrap();
     let store = temp.path().join("remote-cache");
     let scope = test_scope(Trust::Protected);
@@ -1035,20 +992,17 @@ fn the_store_takes_a_digest_at_the_end_only_when_the_bytes_prove_it() {
         &scope,
         KEY,
         stream.len() as u64,
-        remote::DIGEST_AT_END,
     );
-    for wrong in [remote::DIGEST_AT_END, *blake3::hash(b"other").as_bytes()] {
-        let mut receiving = remote::Receiving::begin(&store, &late, remote::STORE_BUDGET_BYTES)
-            .unwrap()
-            .unwrap();
+    for wrong in [[0; 32], *blake3::hash(b"other").as_bytes()] {
+        let mut receiving =
+            remote::Receiving::begin(&store, &late, remote::STORE_BUDGET_BYTES).unwrap();
         receiving.push(0, &stream).unwrap();
         assert_eq!(receiving.end(wrong), Err(Refusal::Store));
         drop(receiving);
         assert!(bundles(&entry_of(&store, &scope)).is_empty());
     }
-    let mut receiving = remote::Receiving::begin(&store, &late, remote::STORE_BUDGET_BYTES)
-        .unwrap()
-        .unwrap();
+    let mut receiving =
+        remote::Receiving::begin(&store, &late, remote::STORE_BUDGET_BYTES).unwrap();
     for (i, piece) in stream.chunks(40_000).enumerate() {
         receiving.push((i * 40_000) as u64, piece).unwrap();
     }
@@ -1236,40 +1190,14 @@ fn the_store_refuses_a_bundle_past_its_budget_cap_and_sweeps_an_oversize_one_fir
     let budget = 64 << 20;
     let cap = remote::max_bundle_bytes(budget);
 
-    let too_big = Upload::of(
-        *AttemptId::new().as_bytes(),
-        &scope,
-        KEY,
-        cap + 1,
-        *blake3::hash(b"never sent").as_bytes(),
-    );
+    let too_big = Upload::of(*AttemptId::new().as_bytes(), &scope, KEY, cap + 1);
     assert_eq!(
         remote::Receiving::begin(&store, &too_big, budget).err(),
         Some(Refusal::TooLarge)
     );
-    let at_end = Upload::of(
-        *AttemptId::new().as_bytes(),
-        &scope,
-        KEY,
-        cap + 1,
-        remote::DIGEST_AT_END,
-    );
-    assert_eq!(
-        remote::Receiving::begin(&store, &at_end, budget).err(),
-        Some(Refusal::TooLarge),
-        "a digest stated at the end changes nothing about the size bound"
-    );
-    let at_cap = Upload::of(
-        *AttemptId::new().as_bytes(),
-        &scope,
-        KEY,
-        cap,
-        *blake3::hash(b"never sent").as_bytes(),
-    );
+    let at_cap = Upload::of(*AttemptId::new().as_bytes(), &scope, KEY, cap);
     assert!(
-        remote::Receiving::begin(&store, &at_cap, budget)
-            .unwrap()
-            .is_some(),
+        remote::Receiving::begin(&store, &at_cap, budget).is_ok(),
         "the cap itself is allowed"
     );
     assert!(
@@ -1430,9 +1358,8 @@ fn a_tenant_eviction_never_removes_a_bundle_a_transfer_is_using() {
     // even as the least recently served of the tenant's entries.
     let stream = vec![5u8; 4000];
     let upload = upload_for(&in_use, &stream);
-    let mut uploading = remote::Receiving::begin(&store, &upload, remote::STORE_BUDGET_BYTES)
-        .unwrap()
-        .expect("not stored yet");
+    let mut uploading =
+        remote::Receiving::begin(&store, &upload, remote::STORE_BUDGET_BYTES).unwrap();
     uploading.push(0, &stream[..1000]).unwrap();
 
     let evicted = remote::evict_repos(&store, &[repo], 0, 1000, UnixMillis::now().0);

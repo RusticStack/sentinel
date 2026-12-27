@@ -8,7 +8,7 @@ use sentinel_core::{
 
 use crate::{
     Error, Result,
-    codec::{READY, decode_fence, decode_flag, decode_state, encode_failure, encode_state},
+    codec::{decode_fence, decode_flag, decode_state, encode_failure, encode_state},
 };
 
 pub fn insert_tenant(
@@ -278,23 +278,6 @@ pub fn request_cancel(tx: &Transaction<'_>, tenant: TenantId, job: JobId) -> Res
     }
     let row = read_job(tx, tenant, job)?;
     Ok(matches!(row.state, JobState::Blocked | JobState::Queued))
-}
-
-pub fn pick_ready(conn: &Connection) -> Result<Option<(TenantId, JobId)>> {
-    conn.query_row(
-        "SELECT tenant_id, id FROM jobs WHERE state_code = ?1
-         ORDER BY priority, created_seq LIMIT 1",
-        [READY],
-        |r| Ok((r.get::<_, [u8; 16]>(0)?, r.get::<_, [u8; 16]>(1)?)),
-    )
-    .optional()?
-    .map(|(t, j)| {
-        Ok((
-            TenantId::from_bytes(t).map_err(|_| Error::Corrupt("tenant_id"))?,
-            JobId::from_bytes(j).map_err(|_| Error::Corrupt("job_id"))?,
-        ))
-    })
-    .transpose()
 }
 
 pub fn lease(

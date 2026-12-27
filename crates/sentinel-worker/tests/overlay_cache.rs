@@ -12,7 +12,7 @@ use std::{
 
 use sentinel_cache::{
     Attached, FilesBlob, Os, Platform, Scope,
-    attach::{UNKNOWN_TENANT, entry_key},
+    attach::entry_key,
     clone::Backend,
     manifest::read_files,
     publish::{self, Published},
@@ -56,7 +56,7 @@ impl Bench {
         Self {
             dir,
             scope: Scope::new(
-                UNKNOWN_TENANT,
+                sentinel_core::TenantId::new(),
                 repo,
                 class,
                 trust,

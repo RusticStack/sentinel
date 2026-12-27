@@ -1,6 +1,5 @@
 use std::path::PathBuf;
 
-use sentinel_core::TenantId;
 use sentinel_pipeline::schema::Cache;
 use sentinel_protocol::cache::Class;
 
@@ -13,14 +12,6 @@ use crate::{
     outcome::Outcome,
     publish::SkipReason,
     scope::{Platform, Scope},
-};
-
-/// Fixed, never random: tenant-less jobs share one scope path and never collide with a real tenant.
-pub const UNKNOWN_TENANT: TenantId = match TenantId::from_bytes([
-    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x40, 0x00, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-]) {
-    Ok(tenant) => tenant,
-    Err(_) => panic!("constant is a valid v4 uuid"),
 };
 
 pub const MAX_KEY_BYTES: usize = 1024;
@@ -210,6 +201,7 @@ pub struct Stats {
 #[cfg(test)]
 mod tests {
     use sentinel_core::RepoId;
+    use sentinel_core::TenantId;
     use sentinel_protocol::{cache::Trust, negotiate::Arch};
 
     use super::*;

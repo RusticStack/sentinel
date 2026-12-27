@@ -27,7 +27,7 @@ use sentinel_link::{
 use sentinel_protocol::handoff::{Entry, Refusal};
 use sentinel_protocol::logs::{Frame, Stream};
 use sentinel_protocol::negotiate::{
-    Arch, Capabilities, Hello, Negotiated, Profile, ProtocolVersion, negotiate,
+    Arch, Capabilities, Hello, Negotiated, Profile, ProtocolVersion, SUPPORTED_MAX, negotiate,
 };
 use sentinel_store::{
     Durability, Store,
@@ -38,11 +38,11 @@ use sentinel_store::{
     workers,
 };
 
-fn hello(max: u16) -> Hello {
+fn hello() -> Hello {
     Hello {
         protocol_min: ProtocolVersion(1),
-        protocol_max: ProtocolVersion(max),
-        capabilities: Capabilities::REQUIRED,
+        protocol_max: SUPPORTED_MAX,
+        capabilities: Capabilities::REQUIRED.union(Capabilities::OS_LINUX),
         arch: Arch::X86_64,
         software: "hardening".into(),
     }
@@ -88,9 +88,19 @@ impl SessionHandler for Scripted {
     fn acknowledged(&self, _: WorkerId, _: AttemptId, _: Fence) {}
     fn declined(&self, _: WorkerId, _: AttemptId, _: Fence) {}
     fn reported(&self, _: WorkerId, _: AttemptId, _: Fence, _: Event, _: Option<Vec<u8>>) {}
-    fn spec(&self, _: WorkerId, _: AttemptId) -> Option<(JobContext, Vec<u8>)> {
-        let context = self.spec.lock().unwrap().clone()?;
-        Some((context, b"spec".to_vec()))
+    fn spec_requested(&self, _: WorkerId, attempt: AttemptId, sender: session::Sender) {
+        let Some(mut context) = self.spec.lock().unwrap().clone() else {
+            return;
+        };
+        session::send_context(&sender, &mut context, attempt).unwrap();
+        sender
+            .send(&session::ServerMessage::Spec {
+                attempt: *attempt.as_bytes(),
+                seq: 0,
+                last: true,
+                bytes: b"spec".to_vec(),
+            })
+            .unwrap();
     }
     fn handoff_need(
         &self,
@@ -228,11 +238,7 @@ fn stand_in(
                         control.sender().close();
                     }
                     Ok(Accepted::Bulk(mut bulk)) => {
-                        let _ = bulk.serve(
-                            &*handler,
-                            sentinel_protocol::negotiate::SUPPORTED_MAX.0,
-                            &|| alive.load(Ordering::SeqCst),
-                        );
+                        let _ = bulk.serve(&*handler, &|| alive.load(Ordering::SeqCst));
                         ended.fetch_add(1, Ordering::SeqCst);
                     }
                     Err(_) => {}
@@ -253,7 +259,7 @@ fn config(
         server,
         also_pinned: Vec::new(),
         worker: WorkerId::new(),
-        hello: hello(6),
+        hello: hello(),
         capacity: capacity(),
         profile: Profile::default(),
         remote_cache: false,
@@ -285,11 +291,11 @@ fn with_session(handler: Arc<Scripted>, body: impl FnOnce(&Reporter, &Quiet, &se
         &Default::default(),
         &tls::client(Identity::generate("w").unwrap(), fingerprint).unwrap(),
         WorkerId::new(),
-        hello(sentinel_protocol::negotiate::SUPPORTED_MAX.0),
+        hello(),
         capacity(),
     )
     .unwrap();
-    let mut bulk = link.bulk_dialer().unwrap().open().unwrap();
+    let mut bulk = link.bulk_dialer().open().unwrap();
     let carrier = bulk.sender();
     let executor = Quiet::default();
     let stop = AtomicBool::new(false);
@@ -531,7 +537,7 @@ fn a_context_reaches_the_worker_whatever_its_dependencies_declared() {
         },
         cancelled: false,
         needs: Vec::new(),
-        tenant: Some(TenantId::new()),
+        tenant: TenantId::new(),
         trust: sentinel_protocol::cache::Trust::Protected,
         outputs,
         reuse_fresh: true,
@@ -744,8 +750,8 @@ fn a_worker_states_no_capacity_until_it_can_run_and_then_all_of_it() {
 #[test]
 fn a_welcome_outside_the_hellos_range_is_refused() {
     let forced = Negotiated {
-        protocol: ProtocolVersion(7),
-        capabilities: Capabilities::REQUIRED,
+        protocol: ProtocolVersion(SUPPORTED_MAX.0 + 1),
+        capabilities: Capabilities::REQUIRED.union(Capabilities::OS_LINUX),
         arch: Arch::X86_64,
     };
     let (addr, fingerprint, _) = stand_in(
@@ -762,7 +768,7 @@ fn a_welcome_outside_the_hellos_range_is_refused() {
         &Default::default(),
         &tls::client(Identity::generate("w").unwrap(), fingerprint).unwrap(),
         WorkerId::new(),
-        hello(6),
+        hello(),
         capacity(),
     )
     .unwrap_err();
@@ -790,7 +796,7 @@ fn a_transient_log_fault_closes_the_connection_instead_of_refusing() {
         &Default::default(),
         &client,
         WorkerId::new(),
-        hello(6),
+        hello(),
         capacity(),
     )
     .unwrap();
@@ -838,11 +844,11 @@ fn an_idle_bulk_connection_lives_as_long_as_its_session() {
         &Default::default(),
         &client,
         WorkerId::new(),
-        hello(7),
+        hello(),
         capacity(),
     )
     .unwrap();
-    let bulk = link.bulk_dialer().unwrap().open().unwrap();
+    let bulk = link.bulk_dialer().open().unwrap();
     thread::sleep(session::HEARTBEAT_DEADLINE + Duration::from_secs(2));
     assert_eq!(bulk_ended.load(Ordering::SeqCst), 0);
     alive.store(false, Ordering::SeqCst);
@@ -925,7 +931,7 @@ impl Deployment {
         identity: Identity,
         worker: WorkerId,
         enrollment: Option<&Secret>,
-        max: u16,
+        capabilities: Capabilities,
     ) -> Result<session::Link, Error> {
         if let Some(secret) = enrollment {
             sentinel_link::testing::enroll(&self.store, secret, worker, &identity).unwrap();
@@ -935,7 +941,10 @@ impl Deployment {
             &Default::default(),
             &tls::client(identity, self.controller.fingerprint()).unwrap(),
             worker,
-            hello(max),
+            Hello {
+                capabilities,
+                ..hello()
+            },
             capacity(),
         )
     }
@@ -954,15 +963,24 @@ fn a_reconnecting_worker_is_renegotiated_and_recorded() {
             .read(|c| workers::authenticate(c, &load().fingerprint()))
             .unwrap()
             .negotiated
-            .protocol
+            .capabilities
     };
-    let link = d.connect(load(), worker, Some(&secret), 6).unwrap();
-    assert_eq!(link.negotiated.protocol, ProtocolVersion(6));
-    drop(link);
+    let more = Capabilities::REQUIRED
+        .union(Capabilities::OS_LINUX)
+        .union(Capabilities::REFLINK);
+    drop(
+        d.connect(
+            load(),
+            worker,
+            Some(&secret),
+            Capabilities::REQUIRED.union(Capabilities::OS_LINUX),
+        )
+        .unwrap(),
+    );
 
-    let mut link = d.connect(load(), worker, None, 7).unwrap();
-    assert_eq!(link.negotiated.protocol, ProtocolVersion(7));
-    assert_eq!(stored(&d), ProtocolVersion(7));
+    let mut link = d.connect(load(), worker, None, more).unwrap();
+    assert_eq!(link.negotiated.capabilities, more);
+    assert_eq!(stored(&d), more);
     link.send_profile(&Profile {
         disk_bytes: 64 << 30,
         ..Profile::default()
@@ -981,9 +999,19 @@ fn a_reconnecting_worker_is_renegotiated_and_recorded() {
         let _ = running.join();
     });
 
-    let link = d.connect(load(), worker, None, 5).unwrap();
-    assert_eq!(link.negotiated.protocol, ProtocolVersion(5));
-    assert_eq!(stored(&d), ProtocolVersion(5));
+    drop(
+        d.connect(
+            load(),
+            worker,
+            None,
+            Capabilities::REQUIRED.union(Capabilities::OS_LINUX),
+        )
+        .unwrap(),
+    );
+    assert_eq!(
+        stored(&d),
+        Capabilities::REQUIRED.union(Capabilities::OS_LINUX)
+    );
 }
 
 #[test]
@@ -1007,13 +1035,27 @@ fn stalled_handshakes_are_cut_at_their_deadline_and_cannot_lock_workers_out() {
         started.elapsed()
     });
     thread::sleep(Duration::from_millis(100));
-    assert!(d.connect(load(), worker, None, 6).is_err());
+    assert!(
+        d.connect(
+            load(),
+            worker,
+            None,
+            Capabilities::REQUIRED.union(Capabilities::OS_LINUX)
+        )
+        .is_err()
+    );
     assert!(d.controller.stats().shed.load(Ordering::SeqCst) >= 1);
     let cut = dripping.join().unwrap();
     assert!(cut < Duration::from_secs(3), "drip survived {cut:?}");
     drop(idle);
     eventually("a worker admitted", Duration::from_secs(5), || {
-        d.connect(load(), worker, None, 6).is_ok()
+        d.connect(
+            load(),
+            worker,
+            None,
+            Capabilities::REQUIRED.union(Capabilities::OS_LINUX),
+        )
+        .is_ok()
     });
 }
 
@@ -1038,7 +1080,7 @@ fn deferred_log_frames_are_acknowledged_only_after_a_sync() {
         &Default::default(),
         &client,
         WorkerId::new(),
-        hello(6),
+        hello(),
         capacity(),
     )
     .unwrap();
@@ -1103,7 +1145,7 @@ fn full_size_log_frames_share_their_syncs() {
         &Default::default(),
         &client,
         WorkerId::new(),
-        hello(6),
+        hello(),
         capacity(),
     )
     .unwrap();
@@ -1160,7 +1202,7 @@ fn a_failed_log_sync_closes_the_connection_without_an_acknowledgement() {
         &Default::default(),
         &client,
         WorkerId::new(),
-        hello(6),
+        hello(),
         capacity(),
     )
     .unwrap();

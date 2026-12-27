@@ -6,9 +6,9 @@
 /// Which of them an installation grants, as a bitset so an installation snapshot carries it in one
 /// column and a write path reads it in one statement.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct MigrationPermissions(u8);
+pub struct WritePermissions(u8);
 
-impl MigrationPermissions {
+impl WritePermissions {
     /// Bit 0: contents write. Bit 1: pull requests write. Bit 2: workflows write.
     const CONTENTS: u8 = 0b001;
     const PULL_REQUESTS: u8 = 0b010;
@@ -78,35 +78,30 @@ mod tests {
 
     #[test]
     fn the_missing_writes_are_named_as_the_app_settings_name_them() {
-        assert!(MigrationPermissions::ALL.missing().is_empty());
+        assert!(WritePermissions::ALL.missing().is_empty());
         assert_eq!(
-            MigrationPermissions::NONE.missing(),
+            WritePermissions::NONE.missing(),
             ["contents", "pull_requests", "workflows"]
         );
         assert_eq!(
-            MigrationPermissions::grants(true, true, false).missing(),
+            WritePermissions::grants(true, true, false).missing(),
             ["workflows"]
         );
         assert_eq!(
-            MigrationPermissions::grants(false, true, true).missing(),
+            WritePermissions::grants(false, true, true).missing(),
             ["contents"]
         );
         assert_eq!(
-            MigrationPermissions::grants(true, false, true).missing(),
+            WritePermissions::grants(true, false, true).missing(),
             ["pull_requests"]
         );
         assert_eq!(
-            MigrationPermissions::grants(false, false, true).missing(),
+            WritePermissions::grants(false, false, true).missing(),
             ["contents", "pull_requests"]
         );
-        assert_eq!(MigrationPermissions::from_bits(8), None);
-        assert_eq!(
-            MigrationPermissions::from_bits(7),
-            Some(MigrationPermissions::ALL)
-        );
-        assert!(MigrationPermissions::ALL.contains(MigrationPermissions::ALL));
-        assert!(
-            !MigrationPermissions::grants(true, true, false).contains(MigrationPermissions::ALL)
-        );
+        assert_eq!(WritePermissions::from_bits(8), None);
+        assert_eq!(WritePermissions::from_bits(7), Some(WritePermissions::ALL));
+        assert!(WritePermissions::ALL.contains(WritePermissions::ALL));
+        assert!(!WritePermissions::grants(true, true, false).contains(WritePermissions::ALL));
     }
 }

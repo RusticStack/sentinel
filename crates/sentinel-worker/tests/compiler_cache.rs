@@ -9,9 +9,7 @@ use std::{
 };
 
 use sentinel_cache::{
-    Miss, Os, Outcome, Platform, Scope,
-    attach::UNKNOWN_TENANT,
-    clone,
+    Miss, Os, Outcome, Platform, Scope, clone,
     publish::{self, Published},
     restore::{self, Context},
 };
@@ -45,9 +43,15 @@ fn decl() -> Cache {
     }
 }
 
+/// Every attempt of one test is the same tenant's: a cache entry is never served across tenants.
+fn tenant() -> sentinel_core::TenantId {
+    static TENANT: std::sync::OnceLock<sentinel_core::TenantId> = std::sync::OnceLock::new();
+    *TENANT.get_or_init(sentinel_core::TenantId::new)
+}
+
 fn scope(repo: RepoId) -> Scope {
     Scope::new(
-        UNKNOWN_TENANT,
+        tenant(),
         repo,
         Class::Compiler,
         Trust::Protected,

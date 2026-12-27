@@ -8,7 +8,7 @@
 use std::path::Path;
 
 use sentinel_cache::{
-    attach::{self, Attached},
+    attach::Attached,
     outcome::Outcome,
     restore::{self, Context},
     scope::{Platform, Scope},
@@ -123,7 +123,7 @@ pub fn prepare(
         platform: &platform.component(),
         inputs: &inputs,
     });
-    let tenant = job.context.tenant.unwrap_or(attach::UNKNOWN_TENANT);
+    let tenant = job.context.tenant;
     let name = entry_id(&job.context.job_name);
     let Ok(scope) = Scope::new(
         tenant,
@@ -293,7 +293,7 @@ mod tests {
                 },
                 cancelled: false,
                 needs: Vec::new(),
-                tenant: Some(tenant),
+                tenant,
                 trust: Trust::Protected,
                 outputs: Vec::new(),
                 checkouts: Vec::new(),

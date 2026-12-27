@@ -142,11 +142,8 @@ pub struct Job {
     pub steps: Vec<Step>,
     pub cache: Vec<Cache>,
     pub artifacts: Vec<Artifact>,
-    /// Named things outside Sentinel this job needs to itself while it runs. Deliberately absent from
-    /// the run spec's bytes: the store writes one `job_locks` row per resource when it creates the run,
-    /// so a spec is what a release without external resources writes for the same document and no
-    /// worker has to understand a lock. The digest covers the declaration, which is the pipeline's
-    /// identity; a decoded spec states none, and nothing after run creation reads them.
+    /// Named things outside Sentinel this job needs to itself while it runs. Not in the encoded spec: the store writes
+    /// one `job_locks` row per resource when it creates the run, and no worker has to understand a lock.
     #[serde(skip)]
     pub locks: Vec<Lock>,
     /// The steps may run again after an infrastructure fault cut them off or lost their result. Kept as `locks` are:
@@ -166,10 +163,7 @@ pub struct Job {
     pub history: History,
     /// Additional repositories fetched into the workspace beside the run's own checkout.
     pub checkouts: Vec<Checkout>,
-    /// Opt-in task-result reuse. Absent, the job always executes. Not part of the job graph a spec
-    /// carries: the declaration rides beside it in the format that states one, so a worker below that
-    /// format reads the same jobs byte for byte.
-    #[serde(skip)]
+    /// Opt-in task-result reuse. Absent, the job always executes.
     pub reuse: Option<Reuse>,
 }
 

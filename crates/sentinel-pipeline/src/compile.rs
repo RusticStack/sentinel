@@ -13,7 +13,7 @@ pub const MAX_STEPS_TOTAL: usize = 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompiledPipeline {
-    /// `None` is the document's unnamed pipeline, whose check identity is the one schema 1 published.
+    /// `None` is the document's unnamed pipeline, whose checks are named without one.
     pub name: Option<String>,
     pub on: Triggers,
     pub concurrency: Option<crate::schema::Concurrency>,
@@ -35,8 +35,7 @@ impl CompiledPipeline {
     }
 }
 
-/// `sentinel / ci` — the aggregate schema 1 has always published, kept byte for byte for a document
-/// that declares no named pipelines.
+/// The aggregate check of a document that declares no named pipelines. Branch protection rules name it.
 pub const AGGREGATE_PREFIX: &str = "sentinel / ";
 pub const DEFAULT_AGGREGATE: &str = "sentinel / ci";
 

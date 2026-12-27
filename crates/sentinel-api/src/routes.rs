@@ -86,18 +86,6 @@ pub(crate) fn err(code: ErrorCode, message: impl Into<String>) -> ApiError {
     ApiError::new(code, message)
 }
 
-/// A line or wall-clock lookup is promised for the segmented store only: a legacy flat log has no index and no
-/// checkpoints to seek, so the client is told the log it asked cannot answer instead of a position that is not one.
-fn seek_error(e: StoreError) -> ApiError {
-    match e {
-        StoreError::NotFound => err(
-            ErrorCode::InvalidRequest,
-            "line and at need a segmented log; page this attempt by after",
-        ),
-        e => store_error(e),
-    }
-}
-
 pub(crate) fn store_error(e: StoreError) -> ApiError {
     match e {
         StoreError::NotFound => err(ErrorCode::NotFound, "not found"),
@@ -452,15 +440,9 @@ pub(crate) fn route(
         }
         ("GET", ["api", "v1", "version"]) => {
             identify(state, request, false)?;
-            let schema: i64 = state
+            let schema = state
                 .store
-                .read(|c| {
-                    Ok(c.query_row(
-                        "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
-                        [],
-                        |r| r.get(0),
-                    )?)
-                })
+                .read(sentinel_store::schema::version)
                 .map_err(store_error)?;
             ok(json!({
                 "version": env!("CARGO_PKG_VERSION"),
@@ -1633,11 +1615,10 @@ fn dispatch_run(state: &State, request: &mut Request, slug: &str, name: &str) ->
             let now = UnixMillis::now();
             let steady = UnixMillis::steady();
             if let Some(key) = key {
-                match idempotency::begin(tx, scope, key, fingerprint, steady)? {
-                    idempotency::Begin::Execute => {}
-                    idempotency::Begin::Replay(run) => return Ok(Err(Some(run))),
-                    idempotency::Begin::Mismatch => return Ok(Err(None)),
-                    idempotency::Begin::InFlight => return Err(StoreError::WriteAmbiguous),
+                match idempotency::recall(tx, scope, key, fingerprint, steady)? {
+                    idempotency::Recall::New => {}
+                    idempotency::Recall::Replay(run) => return Ok(Err(Some(run))),
+                    idempotency::Recall::Mismatch => return Ok(Err(None)),
                 }
             }
             let run = RunId::new();
@@ -1675,7 +1656,7 @@ fn dispatch_run(state: &State, request: &mut Request, slug: &str, name: &str) ->
             // A manual run publishes nothing: it must never satisfy the required aggregate.
             checks::record_run(tx, tenant, run, now)?;
             if let Some(key) = key {
-                idempotency::complete(tx, scope, key, run)?;
+                idempotency::record(tx, scope, key, fingerprint, run, steady)?;
             }
             Ok(Ok((tenant, run, jobs)))
         })
@@ -1878,7 +1859,7 @@ fn attempt_logs(state: &State, request: &mut Request, attempt: &str, query: &str
             let seek = state
                 .logs
                 .seek_line(run, job, attempt, line)
-                .map_err(seek_error)?;
+                .map_err(store_error)?;
             (
                 seek.after,
                 json!({
@@ -1894,7 +1875,7 @@ fn attempt_logs(state: &State, request: &mut Request, attempt: &str, query: &str
             let seek = state
                 .logs
                 .seek_time(run, job, attempt, UnixMillis(at as i64))
-                .map_err(seek_error)?;
+                .map_err(store_error)?;
             (
                 seek.after,
                 json!({
@@ -1942,10 +1923,6 @@ fn attempt_logs(state: &State, request: &mut Request, attempt: &str, query: &str
         state
             .logs
             .tail_page(run, job, attempt, after, page, step)
-            .or_else(|e| match e {
-                StoreError::NotFound => state.logs.tail_legacy_page(attempt, after, page, step),
-                e => Err(e),
-            })
             .or_else(|e| match e {
                 // A log that has not begun is waited for like the next line of one that has. Once its attempt is
                 // over there is nothing to wait for.
@@ -2331,10 +2308,6 @@ fn log_search(state: &State, request: &Request, attempt: &str, query: &str) -> R
     let found = state
         .logs
         .search(run, job, attempt, search)
-        .or_else(|e| match e {
-            StoreError::NotFound => state.logs.search_legacy(attempt, search),
-            e => Err(e),
-        })
         .map_err(store_error)?;
     ok(json!({
         "attempt": attempt.to_string(),
