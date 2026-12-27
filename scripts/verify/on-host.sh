@@ -2,11 +2,13 @@
 # Runs a command against this checkout on a Linux verification host.
 #
 #   scripts/verify/on-host.sh [-H kvm|reference|arm64] [-x] [-f] <name> '<command>'
+#   scripts/verify/on-host.sh [-H kvm|reference|arm64] -k <name>
 #
 # Ships HEAD plus uncommitted and untracked files, then runs the command as the hosts' unprivileged
 # account. <name> picks a persistent checkout and target directory on the host, so repeated runs build
 # incrementally; use one per line of work. -x takes the host lock exclusively, for measurements.
-# -f runs even when the host is under CPU pressure.
+# -f runs even when the host is under CPU pressure. A name runs one command at a time; -k ends the one
+# that is running or waiting.
 #
 # The hosts also run production services. Everything here stays in /var/tmp/sv, at idle CPU and I/O
 # priority, under a memory limit, and never as root.
@@ -17,13 +19,13 @@ set -euo pipefail
 
 usage() { sed -n '2,/^set -euo/p' "$0" | sed '$d; s/^# \{0,1\}//' >&2; exit 2; }
 
-host=kvm lock=-s force=0
-while getopts H:xfh opt; do
-  case $opt in H) host=$OPTARG ;; x) lock=-x ;; f) force=1 ;; *) usage ;; esac
+host=kvm lock=-s force=0 end=0
+while getopts H:xfkh opt; do
+  case $opt in H) host=$OPTARG ;; x) lock=-x ;; f) force=1 ;; k) end=1 ;; *) usage ;; esac
 done
 shift $((OPTIND - 1))
-[ $# -eq 2 ] || usage
-name=$1 command=$2
+[ $# -eq $((2 - end)) ] || usage
+name=$1 command=${2:-}
 case $name in *[!a-z0-9-]* | '') echo "name: lower-case letters, digits and dashes" >&2; exit 2 ;; esac
 
 cd "$(git rev-parse --show-toplevel)"
@@ -40,6 +42,15 @@ case $host in
 esac
 [ -n "$dest" ] || { echo "no ssh destination for '$host' in $env_file" >&2; exit 2; }
 user=${SENTINEL_VERIFY_USER:-sentinel-verify}
+ssh_command=(ssh -o ServerAliveInterval=30 -o ServerAliveCountMax=4)
+[ -z "${SENTINEL_SSH_CONFIG:-}" ] || ssh_command+=(-F "$SENTINEL_SSH_CONFIG")
+unit=sentinel-verify-$name.service
+as_root='$([ "$(id -u)" = 0 ] || echo sudo -n)'
+
+if [ $end = 1 ]; then
+  "${ssh_command[@]}" "$dest" "systemctl -q is-active $unit || { echo 'nothing runs under that name'; exit 0; }; $as_root systemctl stop $unit && echo ended"
+  exit
+fi
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
@@ -125,11 +136,10 @@ REMOTE
 )
 
 # Without the keepalive a connection that died under a long run is waited for until someone notices.
-ssh_command=(ssh -o ServerAliveInterval=30 -o ServerAliveCountMax=4)
-[ -z "${SENTINEL_SSH_CONFIG:-}" ] || ssh_command+=(-F "$SENTINEL_SSH_CONFIG")
 encoded=$(printf %s "$command" | base64 | tr -d '\n')
 script=$(printf %s "$remote" | base64 | tr -d '\n')
-"${ssh_command[@]}" "$dest" "\$([ \"\$(id -u)\" = 0 ] || echo sudo -n) systemd-run -q --pipe --wait --collect \
+"${ssh_command[@]}" "$dest" "if systemctl -q is-active $unit; then echo '$name is still running a command: use another name, or end it with -k $name' >&2; exit 75; fi; \
+  $as_root systemd-run -q --pipe --wait --collect --unit=$unit \
   -p User=$user -p Delegate=yes -p DelegateSubgroup=command -p TemporaryFileSystem=/dev/shm:mode=1777 -p WorkingDirectory=/var/tmp \
   -p Nice=19 -p CPUWeight=10 -p IOSchedulingClass=idle -p MemoryMax=40% -p TasksMax=16384 -p LimitNOFILE=65536 -p IgnoreSIGPIPE=no -p RuntimeMaxSec=${SENTINEL_VERIFY_MAX:-5400} -p TimeoutStopSec=5 \
   /bin/bash -c 'eval \"\$(printf %s $script | base64 -d)\"' on-host $name $lock $force $encoded" <"$work/bundle"
