@@ -1,15 +1,23 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { ago, bytes, count, duration, NONE, refName, shortId } from "../../src/lib/format.ts";
+import { ago, bytes, clock, count, counter, duration, mark, NONE, refName, shortId } from "../../src/lib/format.ts";
 
 test("a duration never reads 60 of a unit", () => {
   assert.equal(duration(59_499), "59 s");
-  assert.equal(duration(59_500), "1 min 0 s");
-  assert.equal(duration(119_600), "2 min 0 s");
-  assert.equal(duration(3_599_700), "1 h 0 min");
+  assert.equal(duration(59_500), "1 min");
+  assert.equal(duration(119_600), "2 min");
+  assert.equal(duration(3_599_700), "1 h");
   assert.equal(duration(9_949), "9.9 s");
   assert.equal(duration(9_950), "10 s");
-  assert.equal(duration(0), "0 ms");
+  assert.equal(duration(0), "0.0 s");
+  assert.equal(duration(204_000), "3 min 24 s");
+});
+
+test("a column keeps one form", () => {
+  assert.deepEqual([340, 8_400, 9_950, 42_000, 204_000, 3_599_700, 3_730_000].map(clock), ["0.3 s", "8.4 s", "0:10", "0:42", "3:24", "1:00:00", "1:02:10"]);
+  assert.equal(clock(null), NONE);
+  assert.equal(counter(8_400), "0:08");
+  assert.deepEqual([0, 30_000, 300_000, 3_600_000, 5_400_000].map(mark), ["0:00", "0:30", "5:00", "1 h", "1 h 30"]);
 });
 
 test("what was not measured is not shown as zero", () => {
@@ -30,7 +38,8 @@ test("times", () => {
   assert.equal(ago(now + 5000, now), "just now");
   assert.equal(ago(now - 42_000, now), "42 s ago");
   assert.equal(ago(now - 23 * 3_600_000, now), "23 h ago");
-  assert.equal(ago(now - 48 * 3_600_000, now), "12 Jul 2026");
+  assert.equal(ago(now - 48 * 3_600_000, now), "12 Jul, 12:00");
+  assert.equal(ago(now - 400 * 86_400_000, now), "9 Jun 2025");
 });
 
 test("names", () => {

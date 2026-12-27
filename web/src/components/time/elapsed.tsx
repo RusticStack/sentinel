@@ -1,0 +1,31 @@
+"use client";
+import { useSyncExternalStore } from "react";
+import { useNow, useOverTime } from "@/lib/clock";
+import { ago, counter, duration, utc } from "@/lib/format";
+
+/** How long something has been going on, by the second. Only this text changes. */
+export function Elapsed({ since, words, className }: { since: number; /** For a sentence: "1 min 36 s". */ words?: boolean; className?: string }) {
+  const time = useNow();
+  const ms = Math.max(0, time - since);
+  return (
+    <span className={className} suppressHydrationWarning>
+      {words ? duration(Math.max(1000, Math.round(ms / 1000) * 1000)).replace(".0", "") : counter(ms)}
+    </span>
+  );
+}
+
+const never = () => () => {};
+
+/** "8 min ago", and after a day the date in the reader's own time zone. The title has the full time. */
+export function Ago({ ms, className }: { ms: number; className?: string }) {
+  // To the half minute: nobody reads it faster.
+  const at = useOverTime((time) => (time - ms < 60_000 ? Math.floor(time / 5000) * 5000 : Math.floor(time / 30_000) * 30_000));
+  // The server does not know the zone. The browser puts its own in once it has taken the page over.
+  const local = useSyncExternalStore(never, () => true, () => false);
+  const zone = local ? new Date(ms).getTimezoneOffset() * -60_000 : 0;
+  return (
+    <time dateTime={new Date(ms).toISOString()} title={local ? new Date(ms).toLocaleString("en-GB", { dateStyle: "medium", timeStyle: "long" }) : utc(ms)} className={className} suppressHydrationWarning>
+      {ago(ms + zone, at + zone)}
+    </time>
+  );
+}
