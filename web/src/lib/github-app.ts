@@ -54,6 +54,6 @@ export const INSTALL_REFUSAL: Record<string, string> = {
   not_org_owner: "Only an owner of the GitHub organization can connect it.",
   link_github: "Link your GitHub account first, so that Sentinel can see the installation is yours.",
   tenant_mismatch: "A GitHub organization can only be connected to an organization you administer, not to a personal namespace.",
-  bound_elsewhere: "That installation is already connected to another organization.",
+  bound_elsewhere: "It cannot be connected here. Ask the platform administrator.",
   not_configured: "This deployment has no GitHub App.",
 };

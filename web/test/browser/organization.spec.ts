@@ -34,7 +34,7 @@ test("an organization is created, and a refused name is told at the field", asyn
   await fake("office", { set: { policy: { registration: "closed", tenant_creation: "approved_users", installation_binding: "tenant_admins" } } });
   await name.fill("acme");
   await create.click();
-  await expect(name).toHaveAccessibleDescription(/This name is taken/);
+  await expect(name).toHaveAccessibleDescription(/This name cannot be used/);
   await name.fill("my-team");
   await create.click();
   await expect(page.getByRole("heading", { name: "my-team", level: 1 })).toBeVisible();
