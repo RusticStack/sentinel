@@ -16,7 +16,7 @@ import { RotateCcwIcon } from "@/components/ui/icons";
 import { Kbd } from "@/components/ui/kbd";
 import { overUsual } from "@/features/runs/compare";
 import type { Excerpt } from "@/features/runs/excerpt";
-import { cellOf, failureGroups } from "@/features/runs/failures";
+import { cellOf, failureGroups, MATRIX } from "@/features/runs/failures";
 import { titleOf, tookOf, whereOf } from "@/features/runs/names";
 import { type RunLink, useFreshDetails, useRun, useSteps } from "@/features/runs/use-run";
 import { useOverTime } from "@/lib/clock";
@@ -177,7 +177,7 @@ export function RunView({ initial, details: late, excerpt: lateExcerpt }: { init
                     filter={filter}
                     length={length}
                     live={!finished && run.started_ms !== null}
-                    open={failed && details ? openAtFirst(run, worst!.jobs[0]!.id) : []}
+                    open={failed ? openAtFirst(run, worst!.jobs[0]!.id, details !== null) : []}
                     onOpen={(job) => job.attempt && job.terminal && want(job.attempt)}
                     onRerun={finished || run.jobs.some(({ terminal }) => terminal) ? (job) => void rerun(job) : undefined}
                     onCancel={(job) => setQuestion({ ask: "cancel", job })}
@@ -214,12 +214,11 @@ export function RunView({ initial, details: late, excerpt: lateExcerpt }: { init
   );
 }
 
-/** The job itself, or the matrix it is a cell of. */
-function openAtFirst(run: Run, id: string): string[] {
-  const { name } = run.jobs.find((job) => job.id === id)!;
-  const group = name.slice(0, name.indexOf(" ("));
-  const cells = name.includes(" (") ? run.jobs.filter((job) => job.name.startsWith(`${group} (`)).length : 0;
-  return [cells >= 3 ? `group/${group}` : id];
+/** The job itself, or the matrix it is a cell of. A job only with its steps: they would move the jobs under it when they come. */
+function openAtFirst(run: Run, id: string, steps: boolean): string[] {
+  const { group, values } = cellOf(run.jobs.find((job) => job.id === id)!.name);
+  if (values !== null && run.jobs.filter((job) => cellOf(job.name).values !== null && cellOf(job.name).group === group).length >= MATRIX) return [`group/${group}`];
+  return steps ? [id] : [];
 }
 
 /** Gives the timeline its length: of a run past its usual time it grows in few large steps, so that the bars seldom jump. */

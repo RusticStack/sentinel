@@ -40,7 +40,7 @@ const UNREAD = "This could not be read.";
 function Slot({ title, kept, waiting, children }: { title: string; kept: boolean; waiting: boolean; children: ReactNode }) {
   if (!children && !waiting && !kept) return null;
   return (
-    <div className={kept ? "min-h-18.5" : ""}>
+    <div className={kept ? "max-xl:min-h-18.5" : ""}>
       {children || waiting ? <h3 className="font-medium">{title}</h3> : null}
       {children ? <p className="mt-1 text-muted-foreground">{children}</p> : null}
       {waiting ? (

@@ -6,7 +6,7 @@ export function Section({ id, title, lead, aside, className, children }: { id: s
   return (
     <section aria-labelledby={id} className={cn("min-w-0", className)}>
       <div className="flex min-h-10 flex-wrap items-center gap-x-3 px-(--gutter) md:flex-nowrap">
-        <h2 id={id} className="shrink-0 font-medium">
+        <h2 id={id} className="shrink-0 leading-10 font-medium">
           {title}
         </h2>
         {lead ? <p className="min-w-0 text-xs text-muted-foreground max-md:order-last max-md:basis-full max-md:pb-2.5 max-md:empty:hidden md:flex-1 md:truncate">{lead}</p> : null}
