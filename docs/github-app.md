@@ -122,7 +122,7 @@ sudo sentinel admin github remove --app gha_...
 ```
 
 ```json
-{"app_id": 1234, "private_key": "-----BEGIN RSA PRIVATE KEY-----\n…", "webhook_secret": "16 to 256 printable ASCII characters",
+{"app_id": 1234, "private_key": "the .pem file GitHub gave you, line ends as \n", "webhook_secret": "16 to 256 printable ASCII characters",
  "client_id": "Iv23…", "client_secret": "…", "web_url": "https://github.example", "api_url": "https://github.example/api/v3"}
 ```
 

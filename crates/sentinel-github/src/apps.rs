@@ -79,10 +79,6 @@ impl Apps {
         self.held().values().cloned().collect()
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.held().is_empty()
-    }
-
     /// Puts an App in force, or its new credentials.
     pub fn put(&self, app: Registered) {
         self.0
