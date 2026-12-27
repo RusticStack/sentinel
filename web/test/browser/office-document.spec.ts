@@ -53,7 +53,7 @@ test("so do their dialogs", async ({ page, fake }) => {
   await fake("office", { admin: true, platform: true, proven: false });
   const found: string[] = [];
   for (const [address, opener, entry] of [
-    [`/workers/${REMOTE_WORKER}`, "Remove build-1"],
+    [`/workers/${REMOTE_WORKER}`, "Actions for build-1", "Remove"],
     ["/organizations/acme/members", "Add member"],
     ["/organizations/acme/members", "More about Rui Tavares", "Remove from acme"],
     ["/organizations/acme/secrets", "Repositories that may use NPM_TOKEN"],
