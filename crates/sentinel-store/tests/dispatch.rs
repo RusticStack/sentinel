@@ -17,6 +17,7 @@ use sentinel_store::{
     provenance::{self, Provenance},
     runs, status,
     tenancy::{self, PoolKind},
+    views,
     workers::{self, Presentation},
 };
 
@@ -2325,11 +2326,17 @@ fn a_job_that_never_began_runs_again_elsewhere_first_and_at_most_twice() {
         .read(|c| dispatch::attempt_summary(c, tenant, first.attempt))
         .unwrap();
     assert!(summary.is_some(), "why it was lost can still be read");
-    assert_eq!(place(&f, broken, f.pool, at(3_000)), None);
+    let rests = |now: i64| {
+        assert_eq!(place(&f, broken, f.pool, at(now)), None);
+        assert_eq!(place(&f, other, f.pool, at(now)), None);
+    };
+    let rested = 3_000 + dispatch::LOST_PAUSE_MS;
+    rests(rested - 1);
+    assert_eq!(place(&f, broken, f.pool, at(rested)), None);
 
-    let second = hold(&f, other, at(3_000));
+    let second = hold(&f, other, at(rested));
     assert!(second.fence > first.fence);
-    let next = end_with(&f, other, &second, &preparing, UNPREPARED, at(4_000));
+    let next = end_with(&f, other, &second, &preparing, UNPREPARED, at(7_000));
     assert_eq!(next, JobState::Queued);
     let lost = || {
         let run = f.store.read(|c| status::run(c, tenant, run_id)).unwrap();
@@ -2338,8 +2345,9 @@ fn a_job_that_never_began_runs_again_elsewhere_first_and_at_most_twice() {
     let class = FailureClass::Preparation;
     assert_eq!(lost(), [(second.attempt, class), (first.attempt, class)]);
 
-    // The worker that lost it last gets it when nobody else has taken it.
-    let later = 4_000 + dispatch::LOST_ELSEWHERE_MS;
+    // The second pause is longer, and the worker that lost it last gets it when nobody else has taken it.
+    rests(7_000 + 4 * dispatch::LOST_PAUSE_MS - 1);
+    let later = 7_000 + 4 * dispatch::LOST_PAUSE_MS + dispatch::LOST_ELSEWHERE_MS;
     assert_eq!(place(&f, other, f.pool, at(later - 1)), None);
     let third = hold(&f, other, at(later));
     let next = end_with(&f, other, &third, &preparing, UNPREPARED, at(later + 1));
@@ -2368,26 +2376,54 @@ fn a_job_whose_steps_may_have_run_runs_again_only_when_the_pipeline_says_they_ma
         Event::StepsStarted,
         Event::FinalizationStarted,
     ];
-    let cases: [(&str, &[Event], Event); 7] = [
+    // What a worker reports of a job whose steps ran, a step may have brought about.
+    let cases: [(&str, &[Event], Event, JobState); 7] = [
         // The word that the steps started may be what was lost.
-        ("silent before it said more", &[], Event::LeaseExpired),
-        ("silent while preparing", &running[..1], Event::LeaseExpired),
-        ("lost at a step", &running, Event::WorkerLost),
-        ("restarted at a step", &running, Event::Reconciled),
+        (
+            "silent before it said more",
+            &[],
+            Event::LeaseExpired,
+            JobState::Queued,
+        ),
+        (
+            "silent while preparing",
+            &running[..1],
+            Event::LeaseExpired,
+            JobState::Queued,
+        ),
+        (
+            "lost at a step",
+            &running,
+            Event::WorkerLost,
+            JobState::Queued,
+        ),
+        (
+            "restarted at a step",
+            &running,
+            Event::Reconciled,
+            JobState::Queued,
+        ),
         (
             "runtime fault",
             &running,
             Event::Failed(FailureClass::Runtime),
+            INFRA,
         ),
-        ("a later step could not be prepared", &running, UNPREPARED),
+        (
+            "a later step could not be prepared",
+            &running,
+            UNPREPARED,
+            INFRA,
+        ),
         (
             "result lost",
             &finalizing,
             Event::Failed(FailureClass::Publication),
+            INFRA,
         ),
     ];
-    for (why, phases, end) in cases {
-        for (yaml, expected) in [(CHAIN, INFRA), (&repeatable, JobState::Queued)] {
+    for (why, phases, end, allowed) in cases {
+        for (yaml, expected) in [(CHAIN, INFRA), (&repeatable, allowed)] {
             let f = fixture();
             let w = worker(&f, f.pool, ROOMY);
             run(&f, yaml, at(1_000));
@@ -2434,6 +2470,14 @@ fn a_failure_of_the_job_a_cancel_and_a_refusal_are_not_run_again() {
         INFRA
     );
 
+    // A worker that lets a job run far past its time limit is at fault, but the job may have seen to that.
+    let (f, w, _, offer) = setup();
+    let overdue = at(2_000 + 366 * 86_400_000);
+    assert_eq!(
+        end_with(&f, w, &offer, &running, Event::LeaseExpired, overdue),
+        INFRA
+    );
+
     let (f, w, _, offer) = setup();
     let (attempt, fence) = (offer.attempt, offer.fence);
     let summary = AttemptSummary::default().encode().unwrap();
@@ -2442,4 +2486,233 @@ fn a_failure_of_the_job_a_cancel_and_a_refusal_are_not_run_again() {
         .writer()
         .write(move |tx| dispatch::refuse(tx, w, attempt, fence, &summary, at(3_000)));
     assert_eq!(refused.unwrap(), INFRA);
+}
+
+const ONE: &str = "schema: 1\non: {push: {}}\njobs:\n  one:\n    image: a@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n    resources: {cpu: 1, memory: 1GiB}\n    steps: [{id: a, run: ./a}]\n";
+
+fn phase(f: &Fixture, w: WorkerId, offer: &dispatch::Offer, event: Event, now: UnixMillis) {
+    let (attempt, fence) = (offer.attempt, offer.fence);
+    f.store
+        .writer()
+        .write(move |tx| dispatch::report(tx, w, attempt, fence, event, None, now, None))
+        .unwrap();
+}
+
+fn pass(f: &Fixture, w: WorkerId, offer: &dispatch::Offer, now: UnixMillis) {
+    for event in [
+        Event::PreparationStarted,
+        Event::StepsStarted,
+        Event::FinalizationStarted,
+        Event::Passed,
+    ] {
+        phase(f, w, offer, event, now);
+    }
+}
+
+fn held_off(f: &Fixture, w: WorkerId) -> Option<i64> {
+    f.store
+        .read(|c| views::worker_load(c, w))
+        .unwrap()
+        .held_off_until
+}
+
+/// `broken` loses a new job; with `proven`, `sound` then starts and finishes it. Returns the time it was all over.
+fn lose_one(f: &Fixture, broken: WorkerId, sound: WorkerId, proven: bool, now: i64) -> i64 {
+    run(f, ONE, at(now));
+    let offer = hold(f, broken, at(now));
+    end_with(
+        f,
+        broken,
+        &offer,
+        &[Event::PreparationStarted],
+        UNPREPARED,
+        at(now + 1),
+    );
+    let next = now + 1 + dispatch::LOST_PAUSE_MS;
+    if proven {
+        let offer = hold(f, sound, at(next));
+        pass(f, sound, &offer, at(next));
+    }
+    next
+}
+
+#[test]
+fn a_worker_that_loses_jobs_others_run_is_held_off_until_one_starts_there() {
+    use dispatch::health::{FAULTS, HOLD_MS};
+    let f = fixture();
+    let (broken, sound) = (worker(&f, f.pool, ROOMY), worker(&f, f.pool, ROOMY));
+    let mut now = 1_000;
+    for _ in 0..FAULTS {
+        assert_eq!(held_off(&f, broken), None);
+        now = lose_one(&f, broken, sound, true, now);
+    }
+    let until = now + HOLD_MS;
+    assert_eq!(held_off(&f, broken), Some(until));
+    assert_eq!(held_off(&f, sound), None);
+
+    let (_, first) = run(&f, ONE, at(now));
+    run(&f, ONE, at(now));
+    assert_eq!(place(&f, broken, f.pool, at(until - 1)), None);
+    // Its time is over: one job, and no second beside it.
+    let trial = hold(&f, broken, at(until));
+    assert_eq!(trial.job, first[0]);
+    assert_eq!(place(&f, broken, f.pool, at(until)), None);
+    // Lost as well: it waits again, although nobody has run that job yet.
+    end_with(
+        &f,
+        broken,
+        &trial,
+        &[Event::PreparationStarted],
+        UNPREPARED,
+        at(until + 1),
+    );
+    assert_eq!(place(&f, broken, f.pool, at(until + HOLD_MS)), None);
+
+    let later = at(until + 1 + HOLD_MS);
+    let trial = hold(&f, broken, later);
+    phase(&f, broken, &trial, Event::PreparationStarted, later);
+    assert!(held_off(&f, broken).is_some());
+    phase(&f, broken, &trial, Event::StepsStarted, later);
+    assert_eq!(held_off(&f, broken), None);
+    assert!(place(&f, broken, f.pool, later).is_some());
+}
+
+#[test]
+fn a_lost_job_is_no_fault_of_its_worker_until_another_one_runs_it() {
+    let f = fixture();
+    let (w, other) = (worker(&f, f.pool, ROOMY), worker(&f, f.pool, ROOMY));
+    let mut now = 1_000;
+    // An image nobody has, say: the job is lost wherever it runs.
+    for _ in 0..5 {
+        run(&f, ONE, at(now));
+        for (w, wait) in [(w, 1), (other, 20_000), (w, 40_000)] {
+            let offer = hold(&f, w, at(now + wait));
+            end_with(
+                &f,
+                w,
+                &offer,
+                &[Event::PreparationStarted],
+                UNPREPARED,
+                at(now + wait + 1),
+            );
+        }
+        now += 100_000;
+    }
+    assert_eq!((held_off(&f, w), held_off(&f, other)), (None, None));
+
+    // Jobs lost in one moment are one fault.
+    let lost: Vec<_> = (0..4)
+        .map(|_| {
+            run(&f, ONE, at(now));
+            hold(&f, w, at(now))
+        })
+        .collect();
+    for offer in &lost {
+        end_with(
+            &f,
+            w,
+            offer,
+            &[Event::PreparationStarted],
+            UNPREPARED,
+            at(now + 1),
+        );
+    }
+    for _ in &lost {
+        let at = at(now + 1 + dispatch::LOST_PAUSE_MS);
+        let offer = hold(&f, other, at);
+        pass(&f, other, &offer, at);
+    }
+    assert_eq!(held_off(&f, w), None);
+}
+
+#[test]
+fn an_organization_alone_cannot_have_a_worker_held_off_that_is_not_its_own() {
+    let f = fixture();
+    let (pool, tenant) = (PoolId::new(), f.tenant);
+    f.store
+        .writer()
+        .write(move |tx| {
+            tenancy::create_pool(
+                tx,
+                Authority::HostLocal,
+                pool,
+                "shared",
+                PoolKind::Shared,
+                NOW,
+            )?;
+            tenancy::grant_pool(tx, Authority::HostLocal, pool, tenant, NOW)
+        })
+        .unwrap();
+    let (w, other) = (worker(&f, pool, ROOMY), worker(&f, f.pool, ROOMY));
+    let mut now = 1_000;
+    for _ in 0..6 {
+        run(&f, ONE, at(now));
+        let offer = place(&f, w, pool, at(now)).unwrap();
+        now += 1;
+        let (attempt, fence) = (offer.attempt, offer.fence);
+        f.store
+            .writer()
+            .write(move |tx| dispatch::acknowledge(tx, w, attempt, fence, at(now)))
+            .unwrap();
+        end_with(
+            &f,
+            w,
+            &offer,
+            &[Event::PreparationStarted],
+            UNPREPARED,
+            at(now),
+        );
+        now += dispatch::LOST_PAUSE_MS;
+        let offer = hold(&f, other, at(now));
+        pass(&f, other, &offer, at(now));
+    }
+    assert_eq!(held_off(&f, w), None);
+}
+
+#[test]
+fn a_waiting_job_says_that_it_runs_again_or_that_its_workers_are_held_off() {
+    let f = fixture();
+    let w = worker(&f, f.pool, ROOMY);
+    let tenant = f.tenant;
+    let now = UnixMillis::steady();
+    let (_, jobs) = run(&f, ONE, now);
+    let offer = hold(&f, w, now);
+    end_with(&f, w, &offer, &[Event::PreparationStarted], UNPREPARED, now);
+    let reason = |job: JobId| {
+        f.store
+            .read(|c| dispatch::wait_reason(c, tenant, job, &[w]))
+            .unwrap()
+    };
+    assert_eq!(reason(jobs[0]), WaitReason::RunsAgain);
+    // Rested, but the only worker is the one that lost it.
+    let set = |sql: &'static str, value: i64| {
+        f.store
+            .writer()
+            .write(move |tx| Ok(tx.execute(sql, [value])?))
+            .unwrap()
+    };
+    let queued = "UPDATE jobs SET queued_ms = ?1 WHERE lost_reruns > 0";
+    set(queued, now.0 - dispatch::LOST_PAUSE_MS);
+    assert_eq!(reason(jobs[0]), WaitReason::RunsAgain);
+    set(queued, now.0 - 60_000);
+    assert_eq!(reason(jobs[0]), WaitReason::Ready);
+    set(
+        "UPDATE workers SET faults = 3, held_off_until_ms = ?1",
+        now.0 + 60_000,
+    );
+    assert_eq!(
+        reason(jobs[0]),
+        WaitReason::HeldOff(Machines {
+            named: vec![Machine {
+                id: w,
+                name: "w".into()
+            }],
+            more: 0,
+        })
+    );
+    f.store
+        .writer()
+        .write(move |tx| workers::undrain(tx, Authority::HostLocal, w))
+        .unwrap();
+    assert_eq!(reason(jobs[0]), WaitReason::Ready);
 }

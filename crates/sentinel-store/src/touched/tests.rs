@@ -289,6 +289,9 @@ const QUIET_COLUMNS: &[(&str, &[&str])] = &[
             "reported_cpu_millis",
             "reported_memory_bytes",
             "reported_disk_bytes",
+            "faults",
+            "fault_ms",
+            "fault_tenant",
         ],
     ),
     (

@@ -49,6 +49,8 @@ export interface Worker {
   transport: { reconnects: number; bytes_in: number; bytes_out: number; rtt_ns?: number } | null;
   draining: boolean;
   draining_since_ms?: number;
+  /** It lost several jobs in a row that others then ran. Until this time it gets none, then one at a time until one starts. */
+  held_off_until_ms?: number;
   labels: string[];
   held_attempts: number;
   held: Capacity;

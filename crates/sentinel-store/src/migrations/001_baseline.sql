@@ -1716,7 +1716,9 @@ CREATE INDEX worker_enrollment_refusals_unsummarized ON worker_enrollment_refusa
     WHERE suppressed > 0 AND summarized = 0;
 
 -- The certificate is made on the worker; only its fingerprint is known here. cpu_millis, memory_bytes and disk_bytes are
--- what placement may use: the reported size under the ceilings of the enrollment.
+-- what placement may use: the reported size under the ceilings of the enrollment. faults counts the jobs in a row that the
+-- worker lost and another one ran, fault_ms and fault_tenant say when the last was lost and whose it was, and
+-- held_off_until_ms is set while the worker has to prove itself.
 CREATE TABLE workers(
     id BLOB PRIMARY KEY NOT NULL CHECK(length(id) = 16),
     pool_id BLOB NOT NULL REFERENCES pools(id),
@@ -1745,7 +1747,11 @@ CREATE TABLE workers(
     uninstall_ms INTEGER,
     reported_cpu_millis INTEGER NOT NULL DEFAULT 0 CHECK(reported_cpu_millis >= 0),
     reported_memory_bytes INTEGER NOT NULL DEFAULT 0 CHECK(reported_memory_bytes >= 0),
-    reported_disk_bytes INTEGER NOT NULL DEFAULT 0 CHECK(reported_disk_bytes >= 0)
+    reported_disk_bytes INTEGER NOT NULL DEFAULT 0 CHECK(reported_disk_bytes >= 0),
+    faults INTEGER NOT NULL DEFAULT 0 CHECK(faults >= 0),
+    fault_ms INTEGER,
+    fault_tenant BLOB CHECK(fault_tenant IS NULL OR length(fault_tenant) = 16),
+    held_off_until_ms INTEGER
 ) WITHOUT ROWID;
 CREATE INDEX workers_by_pool ON workers(pool_id) WHERE revoked_ms IS NULL;
 CREATE INDEX workers_host ON workers(host_id) WHERE host_id IS NOT NULL;

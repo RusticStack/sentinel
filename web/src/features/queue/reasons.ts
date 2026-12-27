@@ -15,6 +15,8 @@ const WAITS: Record<string, string> = {
   concurrency_limit: "its concurrency group is full",
   fairness_hold: "other work goes first, so that everybody gets a share",
   locality_wait: "waiting a moment for a worker that holds its caches",
+  runs_again: "a fault ended its last attempt, and it runs again in a moment",
+  held_off: "the workers that could run it have lost several jobs in a row and are held off",
   ready: "next to start",
 };
 

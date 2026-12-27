@@ -31,6 +31,7 @@ use crate::{
     sweep::{self, Swept},
 };
 
+pub mod health;
 mod waiting;
 
 use waiting::Reachable;
@@ -329,6 +330,7 @@ struct WorkerFacts {
     arch: String,
     labels: Vec<u8>,
     draining: bool,
+    held_off: Option<UnixMillis>,
     avail_images: Vec<u8>,
     cpu_millis: i64,
     memory_bytes: i64,
@@ -336,7 +338,18 @@ struct WorkerFacts {
     /// The worker's `Capabilities::RUNTIME` bits; 0 when it states none, which means Linux containers.
     runtime: i64,
 }
-type WorkerFactsRow = ([u8; 16], String, Vec<u8>, bool, i64, Vec<u8>, i64, i64, i64);
+type WorkerFactsRow = (
+    [u8; 16],
+    String,
+    Vec<u8>,
+    bool,
+    i64,
+    Vec<u8>,
+    i64,
+    i64,
+    i64,
+    Option<i64>,
+);
 
 /// The capability bits a job's `runs_on` requires of a worker: its OS (Linux unless stated) and, when stated,
 /// its isolation. 0 for a job that states neither, which any Linux worker may run on its default executor.
@@ -376,7 +389,7 @@ fn worker_facts(conn: &Connection, worker: WorkerId) -> Result<Option<(WorkerId,
     let row: Option<WorkerFactsRow> = conn
         .prepare_cached(
             "SELECT pool_id, arch, labels, drain_ms IS NOT NULL, disk_bytes, avail_images,
-                    cpu_millis, memory_bytes, capabilities
+                    cpu_millis, memory_bytes, capabilities, held_off_until_ms
              FROM workers WHERE id = ?1 AND revoked_ms IS NULL",
         )?
         .query_row([worker.as_bytes()], |r| {
@@ -390,11 +403,22 @@ fn worker_facts(conn: &Connection, worker: WorkerId) -> Result<Option<(WorkerId,
                 r.get(6)?,
                 r.get(7)?,
                 r.get(8)?,
+                r.get(9)?,
             ))
         })
         .optional()?;
-    let Some((pool, arch, labels, draining, disk_bytes, avail_images, cpu, memory, capabilities)) =
-        row
+    let Some((
+        pool,
+        arch,
+        labels,
+        draining,
+        disk_bytes,
+        avail_images,
+        cpu,
+        memory,
+        capabilities,
+        held_off,
+    )) = row
     else {
         return Ok(None);
     };
@@ -405,6 +429,7 @@ fn worker_facts(conn: &Connection, worker: WorkerId) -> Result<Option<(WorkerId,
             arch,
             labels,
             draining,
+            held_off: held_off.map(UnixMillis),
             avail_images,
             cpu_millis: cpu,
             memory_bytes: memory,
@@ -508,7 +533,9 @@ macro_rules! candidates_sql {
                AND ",
             group_free_sql!(),
             "
-               AND (j.lost_worker IS NULL OR j.lost_worker <> :worker OR j.queued_ms <= :lost_before)
+               AND (j.lost_reruns = 0
+                    OR j.queued_ms + :lost_pause * j.lost_reruns * j.lost_reruns
+                       + CASE WHEN j.lost_worker IS :worker THEN :lost_elsewhere ELSE 0 END <= :now)
                AND ",
             locks_free_sql!(),
             "
@@ -738,7 +765,7 @@ fn locality_view(conn: &Connection, tenant: TenantId) -> Result<Vec<LocalityWork
          JOIN pools p ON p.id = w.pool_id
          JOIN tenants t ON t.id = ?1 AND t.active = 1
          LEFT JOIN pool_grants g ON g.pool_id = p.id AND g.tenant_id = t.id
-         WHERE w.revoked_ms IS NULL AND w.drain_ms IS NULL AND w.avail_images <> X''
+         WHERE w.revoked_ms IS NULL AND w.drain_ms IS NULL AND w.held_off_until_ms IS NULL AND w.avail_images <> X''
            AND (p.owner_tenant_id = t.id OR g.tenant_id IS NOT NULL)",
     )?;
     let rows = stmt.query_map([tenant.as_bytes()], |r| {
@@ -904,7 +931,7 @@ pub fn prefetch_hints(
             continue;
         };
         let free = facts.cpu_millis - held.get(worker).copied().unwrap_or(0);
-        if facts.draining || free <= 0 {
+        if facts.draining || facts.held_off.is_some() || free <= 0 {
             continue;
         }
         eligible.push((index, facts, free));
@@ -1023,7 +1050,7 @@ pub fn place_in_fleet(
     let Some((_, facts)) = worker_facts(tx, worker)? else {
         return Ok(None);
     };
-    if facts.pool != pool || facts.draining {
+    if facts.pool != pool || facts.draining || health::refuses(tx, worker, facts.held_off, now)? {
         return Ok(None);
     }
     let free = free_capacity(tx, worker)?;
@@ -1140,7 +1167,8 @@ impl Placement<'_, '_> {
             ":far_disk": far.disk_bytes,
             ":now": self.now.0,
             ":worker": self.worker.as_bytes(),
-            ":lost_before": self.now.0.saturating_sub(LOST_ELSEWHERE_MS),
+            ":lost_pause": LOST_PAUSE_MS,
+            ":lost_elsewhere": LOST_ELSEWHERE_MS,
         })?;
         let mut seen = 0;
         while let Some(r) = rows.next()? {
@@ -1668,22 +1696,39 @@ pub fn finish(
 /// How often a job lost to an infrastructure fault runs again by itself before it ends `infra_failed`.
 pub const MAX_LOST_RERUNS: i64 = 2;
 
-/// How long only other workers may take a job from the one that just lost it. A broken worker would otherwise be the
-/// first with room for it, and a registry that is away for a moment is asked again when it may be back.
+/// How long a lost job rests before the first rerun; the second waits four times as long. A registry or a network that
+/// is away for a moment is asked again when it may be back.
+pub const LOST_PAUSE_MS: i64 = 3_000;
+
+/// How much longer the worker that lost it has to leave a job to others. A broken worker would otherwise be the first
+/// with room for it.
 pub const LOST_ELSEWHERE_MS: i64 = 10_000;
+
+/// When a job that was lost `reruns` times and queued at `queued` may start again, on any worker but the one that lost
+/// it last. `candidates_sql` says the same.
+fn rests_until(queued: i64, reruns: i64) -> i64 {
+    queued.saturating_add(LOST_PAUSE_MS * reruns * reruns)
+}
 
 /// Whether an attempt that ends like this is followed by another one without anybody asking.
 ///
-/// The fault has to be Sentinel's (`infra_failed`), nobody may have asked for a cancel, and running the job again has
-/// to be safe. It is when none of its steps ran, which only the worker knows: it reports `Preparation` as the whole end
-/// of an attempt ([`Reserved::Free`]) from before the first step. Of a worker that fell silent nobody knows how far it
-/// came, because the word that the steps started may be what was lost. Then, and when the steps did run, the pipeline
-/// has to say that they are `repeatable`.
+/// Nobody may have asked for a cancel, and one of two things has to hold:
+///
+/// - No step ran, which only the worker knows: it reports `Preparation` as the whole end of an attempt
+///   ([`Reserved::Free`]) from before the first step. Nothing of the job had a say in that.
+/// - The controller itself found the worker gone, and the pipeline calls the steps `repeatable`. How far a silent worker
+///   came is unknown, because the word that the steps started may be what was lost.
+///
+/// A fault that a worker reports once steps ran does not count, whatever its class: a step can write what makes its exit
+/// look like one of the runtime (`Runtime`), leave out an artifact (`Publication`) and spoil the next step
+/// (`Preparation`). Nor does an attempt that outlived the job's time limit, which a job can bring about too.
 fn runs_again(
     tx: &Transaction<'_>,
     job: JobId,
+    attempt: AttemptId,
     event: Event,
     machine: Reserved,
+    now: UnixMillis,
 ) -> Result<Option<FailureClass>> {
     let Some(class) = jobs::failure_of(event)
         .filter(|class| class.outcome() == sentinel_core::Outcome::InfraFailed)
@@ -1691,20 +1736,30 @@ fn runs_again(
         return Ok(None);
     };
     let untouched = class == FailureClass::Preparation && machine == Reserved::Free;
+    let gone = matches!(
+        event,
+        Event::LeaseExpired | Event::WorkerLost | Event::Reconciled
+    );
+    if !untouched && !gone {
+        return Ok(None);
+    }
     let again: bool = tx
         .prepare_cached(
-            "SELECT cancel_requested = 0 AND lost_reruns < ?2
-                    AND (repeatable = 1 OR (?3 AND state_code IN (?4, ?5))) AND NOT ?6
-             FROM jobs WHERE id = ?1",
+            "SELECT j.cancel_requested = 0 AND j.lost_reruns < ?3
+                    AND CASE WHEN ?4 THEN j.state_code IN (?5, ?6)
+                             ELSE j.repeatable = 1 AND a.acked_ms + j.timeout_ms + ?8 >= ?7 END
+             FROM jobs j JOIN attempts a ON a.id = ?2 WHERE j.id = ?1",
         )?
         .query_row(
             params![
                 job.as_bytes(),
+                attempt.as_bytes(),
                 MAX_LOST_RERUNS,
                 untouched,
                 encode_state(JobState::Leased),
                 encode_state(JobState::Preparing),
-                machine == Reserved::Refused,
+                now.0,
+                EXECUTION_GRACE_MS,
             ],
             |r| r.get(0),
         )?;
@@ -1806,7 +1861,7 @@ fn advance(
             event = Event::Failed(FailureClass::Publication);
         }
     }
-    let again = runs_again(tx, job, event, machine)?;
+    let again = runs_again(tx, job, attempt, event, machine, now)?;
     let next = if let Some(class) = again {
         // The times are the lost attempt's; the job waits from now.
         tx.prepare_cached(
@@ -1816,10 +1871,14 @@ fn advance(
              WHERE id = ?1",
         )?
         .execute(params![job.as_bytes(), attempt.as_bytes()])?;
+        health::lost(tx, attempt, now)?;
         jobs::transition(tx, tenant, job, actor, Event::Requeued(class), now)?
     } else {
         jobs::transition(tx, tenant, job, actor, event, now)?
     };
+    if event == Event::StepsStarted {
+        health::started(tx, tenant, job, attempt, now)?;
+    }
     if !finishing {
         return Ok(next);
     }
@@ -2990,7 +3049,7 @@ macro_rules! waiting_columns {
                 j.memory_bytes, j.disk_bytes, j.cancel_requested, j.arch, j.labels,
                 j.image_digest, j.image_platform IS NOT NULL,
                 j.concurrency_group IS NOT NULL, j.pull_request, j.spec_index,
-                j.runtime, j.locks, j.name
+                j.runtime, j.locks, j.name, j.lost_reruns, j.lost_worker
          FROM jobs j "
     };
 }
@@ -3043,6 +3102,9 @@ struct Waiting {
     grouped: bool,
     /// How many external resources the job declares; zero for the overwhelming majority.
     locks: i64,
+    /// How often the job was lost since it was last put to work, and which worker lost it last.
+    lost: i64,
+    lost_worker: Option<[u8; 16]>,
     pick: Pick,
 }
 
@@ -3070,6 +3132,7 @@ fn waiting_row(tenant: TenantId, r: &rusqlite::Row<'_>) -> rusqlite::Result<Resu
     );
     let locks = r.get::<_, i64>(17)?;
     let name = r.get(18)?;
+    let (lost, lost_worker) = (r.get(19)?, r.get(20)?);
     Ok((|| {
         let job = JobId::from_bytes(job).map_err(|_| Error::Corrupt("job_id"))?;
         let run = RunId::from_bytes(run).map_err(|_| Error::Corrupt("run_id"))?;
@@ -3086,6 +3149,8 @@ fn waiting_row(tenant: TenantId, r: &rusqlite::Row<'_>) -> rusqlite::Result<Resu
             resolved: resolved && digest.is_some(),
             grouped,
             locks,
+            lost,
+            lost_worker,
             pick: Pick {
                 tenant,
                 repo,
@@ -3199,24 +3264,46 @@ impl<'c> Explainer<'c> {
         {
             return Ok(WaitReason::ResourceLock { resource });
         }
+        let ready_at = rests_until(w.pick.queued_ms, w.lost);
+        if w.lost > 0 && self.now.0 < ready_at {
+            return Ok(WaitReason::RunsAgain);
+        }
+        let loser = w
+            .lost_worker
+            .filter(|_| self.now.0 < ready_at.saturating_add(LOST_ELSEWHERE_MS));
         let pick = &w.pick;
         let workers = match self.workers.take() {
             Some(workers) => workers,
             None => waiting::reachable(self.conn, self.tenant)?,
         };
-        let reason = self.against(&workers, pick);
+        let reason = self.against(&workers, pick, loser);
         self.workers = Some(workers);
         reason
     }
 
-    fn against(&mut self, workers: &[Reachable], pick: &Pick) -> Result<WaitReason> {
+    /// `loser` is the worker that lost the job and has to leave it to others for now.
+    fn against(
+        &mut self,
+        workers: &[Reachable],
+        pick: &Pick,
+        loser: Option<[u8; 16]>,
+    ) -> Result<WaitReason> {
         let fitting: Vec<&Reachable> = workers.iter().filter(|w| waiting::fits(pick, w)).collect();
         if fitting.is_empty() {
             return waiting::misfit(self.conn, self.tenant, workers, pick, self.connected);
         }
         let (mut any_connected, mut held_fairness, mut held_locality) = (false, false, false);
+        let (mut any_held_off, mut lost_here) = (false, false);
         for Reachable { id, facts, .. } in &fitting {
             if facts.draining || !self.connected.contains(id) {
+                continue;
+            }
+            if health::refuses(self.conn, *id, facts.held_off, self.now)? {
+                any_held_off = true;
+                continue;
+            }
+            if loser == Some(*id.as_bytes()) {
+                lost_here = true;
                 continue;
             }
             any_connected = true;
@@ -3258,6 +3345,12 @@ impl<'c> Explainer<'c> {
             WaitReason::LocalityWait
         } else if any_connected {
             WaitReason::Capacity
+        } else if lost_here {
+            WaitReason::RunsAgain
+        } else if any_held_off {
+            WaitReason::HeldOff(Machines::of(
+                fitting.iter().filter(|w| w.facts.held_off.is_some()),
+            ))
         } else if fitting.iter().any(|w| w.facts.draining) {
             WaitReason::Drain(Machines::of(fitting.iter().filter(|w| w.facts.draining)))
         } else {

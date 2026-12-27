@@ -1357,3 +1357,37 @@ fn a_refused_pipeline_publishes_its_own_check_beside_the_runs() {
     assert_eq!(stored.state, intake::State::Dispatched);
     assert_eq!(stored.reason.as_deref(), Some(intake::PIPELINES_REFUSED));
 }
+
+#[test]
+fn a_job_that_runs_again_after_a_fault_keeps_its_checks_in_progress() {
+    let mut f = fixture();
+    let (run, jobs) = {
+        let repo = f.repo;
+        create_run(&mut f, repo, true)
+    };
+    let build = jobs[0];
+    let seen = |f: &Fixture, title: &str| {
+        for scope in [build.to_string(), checks::AGGREGATE_SCOPE.to_owned()] {
+            let check = publication(f, run, &scope);
+            assert_eq!((check.status, check.conclusion), (Status::InProgress, None));
+            assert_eq!(check.title, title, "{scope}");
+        }
+    };
+    step(&mut f, build, Event::Leased(Fence(1)), NOW.0 + 1);
+    seen(&f, "Running");
+    f.conn
+        .execute(
+            "UPDATE jobs SET lost_reruns = 1 WHERE id = ?1",
+            [build.as_bytes()],
+        )
+        .unwrap();
+    let lost = Event::Requeued(FailureClass::LeaseExpired);
+    assert_eq!(step(&mut f, build, lost, NOW.0 + 2), JobState::Queued);
+    seen(&f, checks::RUNNING_AGAIN);
+    step(&mut f, build, Event::Leased(Fence(2)), NOW.0 + 3);
+    let check = publication(&f, run, &build.to_string());
+    assert_eq!(
+        (check.status, check.title.as_str()),
+        (Status::InProgress, checks::RUNNING_AGAIN)
+    );
+}

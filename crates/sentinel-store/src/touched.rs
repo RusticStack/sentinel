@@ -158,6 +158,7 @@ const RULES: &[Rule] = &[
             "labels",
             "host_id",
             "drain_ms",
+            "held_off_until_ms",
             "uninstall_ms",
             "priority",
             "cpu_ceiling_millis",
