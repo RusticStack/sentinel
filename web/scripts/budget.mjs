@@ -33,7 +33,7 @@ try {
     ...Object.fromEntries(["", "/members", "/invitations", "/repositories", "/repositories/app", "/secrets?repo=app", "/service-accounts", "/service-accounts/usr_019b4c7e-0007-4000-8000-000000043057", "/storage", "/runner", "/sync", "/activity"].map((section) => [`organization${section.replace(/usr_.*/, "one")}`, org + section])),
     ...Object.fromEntries(["", "/applications", "/registration", "/pools", "/storage", "/audit"].map((section) => [`platform${section}`, `/platform${section}`])),
   };
-  const pages = { "run page": `/runs/${run}`, "log page": `/runs/${run}/logs/${attempt}`, "run feed": "/", "sign-in": "/login", "sign-up": "/register", "confirm address": "/verify-email", invitation: "/invitations/accept", account: "/account", "GitHub App": "/setup/github", "from GitHub": "/setup/github/created", ...office, setup: "/setup" };
+  const pages = { "run page": `/runs/${run}`, "log page": `/runs/${run}/logs/${attempt}`, runs: "/runs", "sign-in": "/login", "sign-up": "/register", "confirm address": "/verify-email", invitation: "/invitations/accept", account: "/account", "GitHub App": "/setup/github", "from GitHub": "/setup/github/created", ...office, setup: "/setup" };
   const signedOut = ["sign-in", "sign-up", "confirm address", "invitation", "setup"];
   let over = false;
   for (const [name, address] of Object.entries(pages)) {

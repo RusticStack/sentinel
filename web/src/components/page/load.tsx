@@ -8,6 +8,8 @@ interface Failing {
   what: string;
   /** Who may read it, for the reader who may not: "It takes the role administrator in acme." */
   needs?: string;
+  /** Inside a form or a dialog, which has edges of its own. */
+  inside?: boolean;
   onRetry?: () => void;
 }
 
@@ -17,11 +19,11 @@ export function Load<T>({ of, children, ...failing }: Failing & { of: Loaded<T>;
 }
 
 /** Stands in the place of what could not be read. The rest of the page stays. */
-export function Problem({ fault, what, needs, onRetry }: Failing & { fault: Fault }) {
+export function Problem({ fault, what, needs, inside, onRetry }: Failing & { fault: Fault }) {
   const refused = fault.status === 403;
   const Icon = refused ? LockIcon : TriangleAlertIcon;
   return (
-    <div className="flex items-start gap-2.5 border-y px-(--gutter) py-4">
+    <div className={`flex items-start gap-2.5 ${inside ? "" : "border-y px-(--gutter) py-4"}`}>
       <Icon className={`mt-0.5 size-4 shrink-0 ${refused ? "text-faint" : "text-warn"}`} />
       <div className="flex min-w-0 flex-1 flex-col items-start gap-3">
         <div className="max-w-[72ch]">

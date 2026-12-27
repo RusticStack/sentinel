@@ -8,6 +8,10 @@ export const SCOPE_COOKIE = "sentinel-scope";
 /** "collapsed", or nothing. */
 export const SIDEBAR_COOKIE = "sentinel-sidebar";
 
+/** Minutes the reader's clock is behind UTC, for the hours and days the server writes. */
+export const ZONE_COOKIE = "sentinel-zone";
+export const zoneOf = (value: string | undefined) => (value && /^-?\d{1,3}$/.test(value) ? Number(value) : 0);
+
 /** In the browser. An empty value forgets it. */
 export function remember(name: string, value: string) {
   const secure = location.protocol === "https:" ? "; Secure" : "";

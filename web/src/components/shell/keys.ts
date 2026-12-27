@@ -10,26 +10,28 @@ const OFF = "sentinel-shortcuts-off";
 export interface PageKey {
   label: string;
   run: () => void;
+  /** Something the page can do, and not only a way to move on it: the palette offers it. */
+  action: boolean;
 }
 
-/** What the page that is shown can do; the palette and the list of keys show it too. */
+/** The keys of the page that is shown. */
 const keys = new Map<string, PageKey>();
 export const pageKeys: ReadonlyMap<string, PageKey> = keys;
 
 /** Takes a key for as long as the component is on the page. `label` null: a second key for something listed already. */
-export function useShortcut(key: string, label: string | null, run: () => void, on = true) {
+export function useShortcut(key: string, label: string | null, run: () => void, { on = true, action = true }: { on?: boolean; action?: boolean } = {}) {
   const latest = useRef(run);
   useEffect(() => {
     latest.current = run;
   });
   useEffect(() => {
     if (!on) return;
-    const entry: PageKey = { label: label ?? "", run: () => latest.current() };
+    const entry: PageKey = { label: label ?? "", run: () => latest.current(), action };
     keys.set(key, entry);
     return () => {
       if (keys.get(key) === entry) keys.delete(key);
     };
-  }, [key, label, on]);
+  }, [key, label, on, action]);
 }
 
 const listeners = new Set<() => void>();

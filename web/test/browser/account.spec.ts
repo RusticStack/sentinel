@@ -9,8 +9,8 @@ test.beforeEach(({ page }) => page.goto("/account"));
 
 test("the menu leads to the account", async ({ page }) => {
   await page.goto("/");
-  await page.getByRole("button", { name: "dana" }).click();
-  await page.getByRole("link", { name: "Account" }).click();
+  await page.getByRole("button", { name: "dana account menu" }).click();
+  await page.getByRole("menuitem", { name: "Account" }).click();
   await expect(page.getByRole("heading", { level: 1, name: "Account" })).toBeVisible();
   await expect(page.getByText("usr_1")).toBeVisible();
 });
@@ -60,7 +60,7 @@ test("a recovery code confirms as well, and the proof lasts", async ({ page, fak
   await page.reload();
   await expect(page.getByText("3 recovery codes left.")).toBeVisible();
   await page.getByRole("button", { name: "Replace the codes" }).click();
-  await page.getByRole("button", { name: "Use a recovery code instead" }).click();
+  await page.getByRole("button", { name: "Use a recovery code" }).click();
   await expect(page.getByLabel("Recovery code")).toBeFocused();
   await page.getByLabel("Recovery code").fill("K7WM0-9QXT0");
   await page.getByRole("button", { name: "Confirm", exact: true }).click();

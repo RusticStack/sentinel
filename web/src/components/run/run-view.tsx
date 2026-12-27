@@ -120,9 +120,9 @@ export function RunView({ initial, details: late, excerpt: lateExcerpt }: { init
 
   const again = finished && groups.length > 0;
   // A key is pressed by accident more easily than a button, and what is on a branch may deploy.
-  useShortcut("r", "Run failed jobs again", () => (run.pr === null ? setQuestion({ ask: "rerun" }) : void rerunFailed()), again);
+  useShortcut("r", "Run failed jobs again", () => (run.pr === null ? setQuestion({ ask: "rerun" }) : void rerunFailed()), { on: again });
   const worstJob = worst?.jobs[0];
-  useShortcut("e", "Open the error in the log", () => openLog(worstJob!.attempt!, worstJob!.logSeq), Boolean(worstJob?.attempt));
+  useShortcut("e", "Open the error in the log", () => openLog(worstJob!.attempt!, worstJob!.logSeq), { on: Boolean(worstJob?.attempt) });
 
   const stale = typeof link === "object" || link === "offline" || link === "busy";
   return (
