@@ -1,0 +1,55 @@
+# What a job runs in
+
+For people who write pipelines: what is there when a step starts, what it may do, and what ends it. How to write the file is in the [reference](pipeline-schema.md).
+
+A job runs in a fresh container, or in a virtual machine of its own (a microVM) on workers that have KVM. The first step finds the repository checked out in `/workspace`. Afterwards everything is removed; what should stay has to be an [artifact](pipeline-schema.md), an output or a [cache](cache.md).
+
+## The image
+
+It needs `/bin/sh`, and `bash` for steps with `shell: bash`. Name it by digest; the root file system is read-only. A job can write to `/workspace`, `/tmp` and its cache paths.
+
+These variables are always set and cannot be changed: `CI=true`, `SENTINEL_RUN`, `SENTINEL_JOB`, `SENTINEL_ATTEMPT`, `SENTINEL_SHA`, `SENTINEL_WORKSPACE`.
+
+## Size and time
+
+| | Unless you say otherwise | |
+|---|---|---|
+| CPU | 2 | A microVM gets whole CPUs, rounded up |
+| Memory | 4 GiB | No swap. In a microVM `/tmp` is part of it |
+| Disk | 10 GiB, 1 to 1000 | The workspace, `/tmp`, outputs and restored caches together. No single file can be larger |
+| Processes | 4096 in a container | |
+| Time of the job | 1 hour, at most 24 | A step's own timeout never goes past it |
+
+In a container the disk is measured while the job runs, so a fast writer can go over the limit for a moment before it is stopped. The same message, "exceeded the job's disk limit", appears when directories are nested more than 128 deep. In a microVM the disk is simply full.
+
+Before the first step there are limits too: 10 minutes for all checkouts, 15 for pulling the image, a minute each for creating and starting the container.
+
+## Network
+
+**A job has no network** unless the owner of the worker allows it. Those workers have the label `egress`:
+
+```yaml
+    runs_on: { labels: [egress] }
+```
+
+On such a worker a job can also reach other machines on the worker's network, unless a firewall stops it. In a microVM it cannot reach the worker itself, cloud metadata addresses or the controller, and has no IPv6.
+
+Without network, bring dependencies along: in the image, in the repository, or as [recipes](recipes.md) shows.
+
+## How a step ends
+
+Exit code 0 passes. Every other one fails the job, and the steps after it are left out unless they say `if: always()`.
+
+| You see | Meaning |
+|---|---|
+| `command_failed` | The command returned another code |
+| `command_signaled` | It was killed. In a container codes above 128 are shown this way, in a microVM as plain codes |
+| `out_of_memory` | It needed more memory than the job has |
+| `execution_timeout` | The step or the job took too long |
+| An infrastructure failure | Not your code: the worker, the image or the registry. A command that itself exits with 125 to 127 after a last line that begins with `Error:` looks the same |
+
+A canceled job gets 30 seconds to end by itself.
+
+**Outputs.** A step can export up to 8 values and a job 8, each text of at most 1 KiB. One that repeats a [secret](secrets.md) fails the step.
+
+**`finalize`** runs a last command after the steps, for example to delete something in the cloud. It has 60 seconds, at most 5 minutes, gets no secrets, and never changes the result. Its output is not in the log. It does not run after a cancellation, nor after a step's timeout in a container.

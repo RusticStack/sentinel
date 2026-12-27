@@ -1,37 +1,21 @@
-//! Runner mode's policy, and where a repository's runners are registered. The provisioning itself is the
-//! controller's `runners` module.
+//! How often runner mode looks around, and where a repository's runners are registered. The provisioning itself is the
+//! controller's `runners` module; what the deployment serves is in its settings.
 
-use std::sync::Arc;
-
-use sentinel_core::RunnerClass;
 use sentinel_github::runner::Scope;
 
-/// A runner that no job took within this bound is retired.
-pub const DEFAULT_IDLE_MS: i64 = 120_000;
-
-/// How often repositories are compared with GitHub, for the deliveries that never came.
-pub const DEFAULT_RECONCILE_MS: i64 = 60_000;
-
-/// GitHub's default runner group.
-pub const DEFAULT_RUNNER_GROUP: u64 = 1;
-
-/// What the deployment states about runner mode.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Policy {
-    pub classes: Arc<[RunnerClass]>,
-    /// The organization runner group runners join. It must not admit public repositories.
-    pub runner_group: u64,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Pace {
+    /// A runner that no job took within this bound is retired.
     pub idle_ms: i64,
+    /// How often repositories are compared with GitHub, for the deliveries that never came.
     pub reconcile_ms: i64,
 }
 
-impl Policy {
-    pub fn new(classes: Arc<[RunnerClass]>) -> Self {
+impl Default for Pace {
+    fn default() -> Self {
         Self {
-            classes,
-            runner_group: DEFAULT_RUNNER_GROUP,
-            idle_ms: DEFAULT_IDLE_MS,
-            reconcile_ms: DEFAULT_RECONCILE_MS,
+            idle_ms: 120_000,
+            reconcile_ms: 60_000,
         }
     }
 }

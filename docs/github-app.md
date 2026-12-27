@@ -9,9 +9,9 @@ A self-hosted operator never writes `.env` entries or creates the GitHub App by 
 | Needs | Why | Without it |
 |---|---|---|
 | `public_url` set, as the web interface's origin with no path ([configuration](configuration.md)) | GitHub sends the browser back to `{public_url}/setup/github/created` and `/setup/github/installed`, and delivers webhooks to `{public_url}/api/v1/hooks/github` | `can_create: false`, `create_refusal: "no_public_url"` or `"public_url_has_path"`; the manifest route answers `409` |
-| `<data_dir>/master.key` (`sentinel admin key create`) | the App's private key, client secret and webhook secret are sealed with it ([sealed storage](sealed-storage.md)) | `create_refusal: "no_master_key"`, `409` |
+| `<data_dir>/master.key` (made by the first start) | the App's private key, client secret and webhook secret are sealed with it ([sealed storage](operate.md#the-key)) | `create_refusal: "no_master_key"`, `409` |
 | none of `github-app.json`, `github-webhook.json`, `github-sign-in.json` in the data directory | files take precedence (below) | `create_refusal: "files"`, `409` |
-| a platform administrator's browser session with a recent [step-up](step-up.md) | creating the deployment's GitHub identity is a privileged platform change | `403` (`details.step_up` when only the step-up is missing) |
+| a platform administrator's browser session with a recent [step-up](accounts.md#confirm-it-is-you) | creating the deployment's GitHub identity is a privileged platform change | `403` (`details.step_up` when only the step-up is missing) |
 
 GitHub Enterprise Server is not supported by one-click setup yet: the routes always address `github.com` and `api.github.com`. (`GithubAppSetup.web_url` and `api_url` in `sentinel-api` hold those origins; the shipped controller never sets them, and they exist so tests can point the flow at the loopback GitHub double. Making them configuration would be the Enterprise Server feature.) A GHES deployment keeps configuring the App by files (`api_url` in `github-app.json`, `web_url`/`api_url` in `github-sign-in.json`).
 
@@ -24,7 +24,7 @@ GitHub Enterprise Server is not supported by one-click setup yet: the routes alw
    | `url` | `public_url` |
    | `hook_attributes` | `{"url": "{public_url}/api/v1/hooks/github", "active": <webhook reachable>}` |
    | `redirect_url` | `{public_url}/setup/github/created` |
-   | `callback_urls` | `["{public_url}/auth/github/callback"]` — sign-in through the App's OAuth client ([GitHub sign-in](github-sign-in.md#browser-routes)) |
+   | `callback_urls` | `["{public_url}/auth/github/callback"]` — sign-in through the App's OAuth client ([GitHub sign-in](accounts.md#sign-in)) |
    | `setup_url`, `setup_on_update` | `{public_url}/setup/github/installed`, `true` |
    | `public` | `false` unless asked; a private App can be installed only on the account that owns it, so a deployment serving several GitHub accounts asks for `true` (or flips it later in the App's settings) |
    | `default_permissions`, `default_events` | the table below; events only with an active webhook |
@@ -32,7 +32,7 @@ GitHub Enterprise Server is not supported by one-click setup yet: the routes alw
 2. **GitHub registers the App** under the chosen account after the person confirms, and redirects the browser to `{public_url}/setup/github/created?code=C&state=S`. That navigation comes from github.com, so the browser withholds the `SameSite=Strict` session cookie; the page is sentinel-web's, and it calls the controller same-origin, where the cookie and the CSRF header are sent.
 3. **Convert.** `POST /api/v1/github/app/conversion {"code": C, "state": S}` (optionally `"tenant": "<slug>"` and `"reason"`, below). The controller spends the state, then — and only the controller, never sentinel-web — calls `POST https://api.github.com/app-manifests/{code}/conversions` through the bounded GitHub client (10 s, 64 KiB, no redirects, unauthenticated as GitHub requires). GitHub returns the App's id, slug, name, owner, page, OAuth client id and secret, webhook secret and private key, once. The controller validates them, seals the three secrets and stores the row in one writer transaction (audited `github-app-created`, detail `app <id> <slug>`), then puts the App in force (below). The answer is `{"app": {id, slug, name, html_url, owner}, "install_url"}`: public facts only.
 4. **Install.** `install_url` is `https://github.com/apps/<slug>/installations/new`; with `"tenant"` in the conversion body, or from `POST /api/v1/tenants/{slug}/github/installation-url {}` (optionally `{"reason"}`), it carries a state minted for that tenant: `…/installations/new?state=S2`, `{install_url, expires_ms}`. The person picks the account and repositories on GitHub; GitHub redirects to `{public_url}/setup/github/installed?installation_id=I&setup_action=install&state=S2` (`update` when an installation's settings change).
-5. **Bind.** The page posts `POST /api/v1/github/app/installation {"installation_id": I, "state": S2, "setup_action": "install"|"update"}`. The controller spends S2, reads `GET /app/installations/I` **as the App** (its JWT), proves the person may bind it (below), records the fresh snapshot and binds the installation to the tenant S2 was minted for through the existing binding rule ([admission](admission.md)): `{"tenant": "<slug>", "account": "<GitHub login>"}`. Repositories are then bound to sources as before ([sources](sources.md)).
+5. **Bind.** The page posts `POST /api/v1/github/app/installation {"installation_id": I, "state": S2, "setup_action": "install"|"update"}`. The controller spends S2, reads `GET /app/installations/I` **as the App** (its JWT), proves the person may bind it (below), records the fresh snapshot and binds the installation to the tenant S2 was minted for through the existing binding rule ([admission](accounts.md#who-may-come-in)): `{"tenant": "<slug>", "account": "<GitHub login>"}`. Repositories are then bound to sources as before ([sources](sources.md)).
 
 ## Who may do each step
 
@@ -41,7 +41,7 @@ GitHub Enterprise Server is not supported by one-click setup yet: the routes alw
 | `GET /github/app` | anyone signed in | a platform administrator also sees `public_url`, `webhook_url` and `create_refusal`; everyone else gets them as `null` and `can_create: false`. No secret is in either view |
 | manifest | platform administrator, browser session, fresh step-up | the step-up is checked in the writer transaction that mints the state (`Authority::require_privileged`) |
 | conversion | platform administrator, browser session, **the same session** that asked for the manifest | the state carries the step-up forward: a person who stepped up and was sent to GitHub is not asked again on return |
-| installation link | the tenant's administrator; a platform administrator outside the tenant gives a `reason` and a fresh step-up (`platform-override`, as for membership changes) | `installation_binding = super-admin-only` ([admission](admission.md)) leaves only platform administrators able to bind |
+| installation link | the tenant's administrator; a platform administrator outside the tenant gives a `reason` and a fresh step-up (`platform-override`, as for membership changes) | `installation_binding = super-admin-only` ([admission](accounts.md#who-may-come-in)) leaves only platform administrators able to bind |
 | binding | the person who minted S2, in the same session | plus the account proof below |
 
 A bearer credential or OAuth token gets `invalid_request` from every mutation here: the states are bound to a browser session.
@@ -51,7 +51,7 @@ A bearer credential or OAuth token gets `invalid_request` from every mutation he
 GitHub's redirect names an installation, but anyone can type `installation_id=I` into that URL. The controller believes nothing from it:
 
 - `GET /app/installations/I` must answer for **this** App (another App's installation, or none, is `403` `details.reason: "foreign_installation"`);
-- an installation on a **personal** account binds only for a person whose linked GitHub identity ([GitHub sign-in](github-sign-in.md#linking-from-a-signed-in-session)) has that account's numeric id (`cross_account`);
+- an installation on a **personal** account binds only for a person whose linked GitHub identity ([GitHub sign-in](accounts.md#sign-in)) has that account's numeric id (`cross_account`);
 - an installation on an **organization** binds only for an active **owner** of that organization, asked through the installation with the same membership token, login and organization-id checks the membership lane uses (`not_org_owner`; `link_github` when the person has no linked GitHub identity), and only to an organization tenant, never a personal namespace (`tenant_mismatch`);
 - an installation already bound to another tenant stays there (`409`, `bound_elsewhere`): unbind it first; the same tenant again (`setup_action=update`) is `200` and changes nothing.
 
@@ -72,7 +72,7 @@ Every refusal — unknown, malformed, spent, expired, another purpose, another a
 
 ## What is stored where
 
-`github_app` (one row): `app_id`, `slug`, `name`, `owner`, `owner_id`, `html_url`, `client_id`, `created_by`, `created_ms` in plain columns, and `sealed_key`, `sealed_client_secret`, `sealed_webhook_secret` sealed with `master.key` under a context naming the column and the App id, so a value moved to another column or another App does not open. The secrets are sealed before they reach the writer thread. A trigger refuses any change except a forward reseal. `admin key rotate|reseal|retire`, the start-up key check (the controller refuses to start when `master.key` is missing or does not open them) and backups' key-id check include the three columns ([sealed storage](sealed-storage.md)).
+`github_app` (one row): `app_id`, `slug`, `name`, `owner`, `owner_id`, `html_url`, `client_id`, `created_by`, `created_ms` in plain columns, and `sealed_key`, `sealed_client_secret`, `sealed_webhook_secret` sealed with `master.key` under a context naming the column and the App id, so a value moved to another column or another App does not open. The secrets are sealed before they reach the writer thread. A trigger refuses any change except a forward reseal. `admin key rotate|reseal|retire`, the start-up key check (the controller refuses to start when `master.key` is missing or does not open them) and backups' key-id check include the three columns ([sealed storage](operate.md#the-key)).
 
 The private key, client secret and webhook secret never appear in an HTTP answer, an error message, a log line, an audit row or the diagnostic bundle; GitHub's error bodies are never echoed (a failed call is `502 upstream_failed` with a fixed message). The conversion's response text is wiped once parsed, and the in-memory copies are wiped when dropped. `crates/sentinel-api/tests/github_app.rs` asserts it with canary values.
 
@@ -82,7 +82,7 @@ The private key, client secret and webhook secret never appear in an HTTP answer
 
 **Files win.** When any of `github-app.json`, `github-webhook.json` or `github-sign-in.json` exists in the data directory, the deployment is configured by files exactly as before: every component reads the files at start, `GET /github/app` reports `source: "files"`, and the manifest and conversion routes answer `409 conflict` with `details.reason: "files"`. A stored App is then not used (start-up logs `github_app_stored_ignored`). To move from files to one-click setup, stop the controller, remove the three files and start it again. A fresh install without files uses the manifest flow.
 
-**In force without a restart.** The App lives in one shared holder (`sentinel_github::app::Current`, set at most once, read with one atomic load), which installation tokens, source access for intake and polling, and the controller's spec resolution read on every use. A conversion sets it, the webhook secret (the hook route reads it with one atomic load per delivery; no database round trip) and sign-in through the App's OAuth client, then starts the check publisher, the reconciliation lane and the membership lane, and logs `github_app_activated` (the App id and slug). Membership timing uses the defaults (`member_recheck_secs` 3,600, `member_grace_secs` 86,400). On the next start the controller opens the stored App with `master.key` and puts it in force the same way. Check links (`details_url`) use the controller's `public_url`.
+**In force without a restart.** The App lives in one shared holder (`sentinel_github::app::Current`, set at most once, read with one atomic load), which installation tokens, source access for intake and polling, and the controller's spec resolution read on every use. A conversion sets it, the webhook secret (the hook route reads it with one atomic load per delivery; no database round trip) and sign-in through the App's OAuth client, then starts the check publisher, the reconciliation lane and the membership lane, and logs `github_app_activated` (the App id and slug). Settled members are confirmed every hour, and access outlives an unanswered confirmation by at most a day. On the next start the controller opens the stored App with `master.key` and puts it in force the same way. Check links (`details_url`) use the controller's `public_url`.
 
 There is no route to replace or delete a stored App: a second manifest is `409` (`configured`). Rotating the App's private key or webhook secret is done on GitHub and, today, needs the files path.
 
@@ -114,12 +114,12 @@ files; the one feature that does is [the runner label pull request](#the-runner-
 | `actions` | read | required to receive `workflow_job` events, which is how a runner-mode job arrives ([intake](intake.md#runner-mode-jobs)); verified only for a tenant with runner mode on |
 | `administration` | write | register a just-in-time self-hosted runner in a **personal** namespace, which has no organization ([runner mode](#runner-mode-permissions)); verified only with runner mode on |
 | `checks` | write | publish check runs and suites ([checks](checks.md)); also what `check_run`/`check_suite` events need |
-| `contents` | read | source tokens for resolution, jobs and polling, and reconciliation ([intake](intake.md), [sources](sources.md)), and the [workflow inventory](workflow-analysis.md); also what `push` events need |
+| `contents` | read | source tokens for resolution, jobs and polling, and reconciliation ([intake](intake.md), [sources](sources.md)), and the [workflow inventory](runner-mode.md#move-the-jobs); also what `push` events need |
 | `metadata` | read | GitHub's mandatory baseline; the repository and collaborator-permission reads of membership derivation |
 | `organization_self_hosted_runners` (organization) | write | register a just-in-time self-hosted runner in an organization ([runner mode](#runner-mode-permissions)); verified only with runner mode on |
 | `pull_requests` | read | required to receive `pull_request` events (intake) |
 | `merge_queues` | read | **not requested by the manifest**: GitHub delivers `merge_group` events only to an App that holds it, and it is granted on GitHub to a deployment whose repositories use a merge queue (intake, [sources](sources.md#merge-groups)). A repository without a queue never emits the event, so nothing needs it until then ([CLAUDE.md](../CLAUDE.md): a feature that needs more asks for it only when a tenant turns it on) |
-| `members` (organization) | read | membership of GitHub-backed organizations ([GitHub sign-in](github-sign-in.md#github-backed-organizations)) and the owner proof when binding an organization's installation |
+| `members` (organization) | read | membership of GitHub-backed organizations ([GitHub sign-in](accounts.md#take-the-members-from-github)) and the owner proof when binding an organization's installation |
 
 Sign-in reads only the numeric account id (`GET /user`) and asks no scope or account permission; email is never an identity.
 
@@ -147,7 +147,7 @@ Runner mode needs two permissions the base App does not ([runner mode](runner-mo
 
 They live in the one App's manifest, and the controller **verifies** them per installation, only
 for a tenant that turned runner mode on. Nothing here reads a secret: the delivery names the job, the registration call issues the runner's own configuration, and Sentinel never
-asks for an Actions secret ([runner mode](runner-mode.md#actions-secrets-are-githubs)). Enabling is refused while any of the tenant's live
+asks for an Actions secret ([runner mode](runner-mode.md#what-a-job-gets)). Enabling is refused while any of the tenant's live
 installations lacks one — every installation it administers, whether or not a repository is bound
 through it yet — and the answer names exactly what is missing:
 
@@ -190,12 +190,12 @@ What those permissions are used for, once runner mode is on
 The owner and repository of a personal namespace come from the binding's remote
 (`https://github.com/owner/repository.git`); a remote on another host is not one this build can
 register a runner for. The configuration is never stored or logged; it goes from GitHub's answer to the worker's frame
-([runner mode](runner-mode.md#the-configuration-is-a-credential)).
+([runner mode](runner-mode.md#what-a-job-gets)).
 
 ## The runner label pull request
 
 Moving a repository's jobs to Sentinel runners is one pull request that edits `runs-on` labels
-([workflow analysis](workflow-analysis.md#the-pull-request)). Opening it needs three permissions the
+([workflow analysis](runner-mode.md#move-the-jobs)). Opening it needs three permissions the
 App is not created with:
 
 | Need | Permission |
@@ -231,7 +231,7 @@ its path needs: the inventory's is `contents: read`.
 
 ## HTTP contract
 
-All under `/api/v1`, JSON, session cookie; `POST`s need the CSRF header. Errors use the uniform body ([protocol](protocol.md#structured-errors)).
+All under `/api/v1`, JSON, session cookie; `POST`s need the CSRF header. Errors use the uniform body ([protocol](api.md#errors)).
 
 | Route | Body | Answer |
 |---|---|---|

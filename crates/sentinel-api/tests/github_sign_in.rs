@@ -1483,7 +1483,7 @@ fn without_github_configured_no_page_offers_it_and_the_routes_do_not_exist() {
     }
 }
 
-/// Hand-offs live in controller memory (docs/github-sign-in.md, "A restart between the callback and the finish").
+/// Hand-offs live in controller memory.
 /// The loss is accepted: the state was spent at the callback, so the browser must start over, and nothing is issued.
 #[test]
 fn a_restart_between_the_callback_and_the_finish_issues_nothing_and_a_new_sign_in_works() {

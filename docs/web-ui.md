@@ -34,7 +34,7 @@ No upload, stream or change passes through Next.js, so its limits on bodies and 
 | `/platform` | For platform administrators: organizations, applications, registration, worker pools, storage and backups, audit |
 | `/account` | The account's address, password, authenticator app and recovery codes, GitHub link, and the apps signed in as it |
 | `/setup/github` | The deployment's [GitHub App](github-app.md): creating it, and installing it for the organizations the reader administers. GitHub returns to `/setup/github/created` and `/setup/github/installed` |
-| `/login`, `/register`, `/forgot-password` | Password and GitHub sign-in; sign-up as the [registration policy](admission.md#registration-policy) allows; who can set a new password |
+| `/login`, `/register`, `/forgot-password` | Password and GitHub sign-in; sign-up as the [registration policy](accounts.md#who-may-come-in) allows; who can set a new password |
 | `/verify-email`, `/invitations/accept` | The pages the mailed links open |
 | `/setup` | [First-run setup](#first-run-setup) |
 
@@ -44,9 +44,9 @@ A read that failed is shown as a failure with a way to try again, never as an em
 
 - **One-time links** carry their secret behind the `#`. The page takes it out of the address bar and spends it only when the person presses the button. Confirming an address takes the account's password, or a session of that account in this browser.
 - **An invitation** waits in the tab's session storage, for at most ten minutes, while the person signs in by password or on GitHub.
-- **Step-up** is one dialog for every page: a change goes through `withStepUp` (`src/ui/step-up.tsx`), which asks for the [proof](step-up.md) only when the controller refuses for want of one, and then makes the change once more.
+- **Step-up** is one dialog for every page: a change goes through `withStepUp` (`src/ui/step-up.tsx`), which asks for the [proof](accounts.md#confirm-it-is-you) only when the controller refuses for want of one, and then makes the change once more.
 - **Secrets shown once** stay in a dialog that closes only when the person says they are saved.
-- **Refusals** are told apart by `details.reason` ([API](api.md#refusal-reasons)), never by the message.
+- **Refusals** are told apart by `details.reason` ([API](api.md#errors)), never by the message.
 - **GitHub sign-in** that fails ends on a page of the controller. Its link leads to `/login`, which says what to do and keeps the page that was wanted.
 - **The controller's own pages**, `/device` and `/oauth/authorize`, share the session both ways: a sign-in on either side holds on the other, and `/login?next=` may name them.
 
@@ -56,7 +56,7 @@ While `GET /setup` says that setup is open, sign-in leads to the wizard: the [se
 
 ### Live updates
 
-`src/api/live.ts` is the only module that knows how updates arrive. It offers two async generators, the versions of a run and the stretches of a log, over the controller's [event streams](api.md#live-updates). Asking for the next value is what reads on, so a slow reader slows the source down. The run version and the frame number are the resume tokens: a reconnect repeats and loses nothing.
+`src/api/live.ts` is the only module that knows how updates arrive. It offers two async generators, the versions of a run and the stretches of a log, over the controller's [event streams](api.md#follow-a-run). Asking for the next value is what reads on, so a slow reader slows the source down. The run version and the frame number are the resume tokens: a reconnect repeats and loses nothing.
 
 - **A cut** is mended without a word. When the controller does not answer or asks to wait, the page says so and goes on trying, at most 15 s apart. 40 s without a sign of life count as a cut.
 - **A refusal**, before or during a stream, ends it: the page says why and asks for nothing more.
@@ -72,7 +72,7 @@ A page is rendered on the server; a form or a button on it sends its change stra
 
 - **Reason.** A platform administrator who changes people or access of an organization they do not administer gives a reason, once per visit to it (`src/features/organization/reason.tsx`).
 - **Secrets.** A secret's value is sent and never read. A command, an invitation link or a token that the controller tells once is only in the page that asked for it: not in the address, a cookie or the browser's storage.
-- **Limits.** An empty field inherits. "No limit" is a choice of its own, stored as 0, and a typed 0 is refused ([retention](retention.md)).
+- **Limits.** An empty field inherits. "No limit" is a choice of its own, stored as 0, and a typed 0 is refused ([retention](operate.md#storage)).
 
 #### Worker enrollment
 

@@ -1,5 +1,5 @@
 # The runner image a worker starts in runner mode: the pinned official `actions/runner` and the
-# entry point the sandbox execs (docs/runner-mode.md#the-runner-image-and-its-update-policy).
+# entry point the sandbox execs (docs/runner-images.md#keep-it-current).
 #
 #   podman build -f examples/Containerfile.runner -t sentinel-runner:2.339.1 .
 #

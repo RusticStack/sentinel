@@ -11,19 +11,14 @@
 
 mod controller;
 mod enroll;
+#[path = "../machine/mod.rs"]
+mod machine;
 
-use std::{
-    fs,
-    io::Write,
-    path::{Path, PathBuf},
-    process::{Command, Stdio},
-    sync::OnceLock,
-};
+use std::{fs, path::Path, process::Command, sync::OnceLock};
 
 use controller::{Deployment, deploy};
+use machine::{BASE, Machine, copy_program, podman};
 
-/// The tested binary runs in it, so its C library must not be older than the build machine's.
-const BASE: &str = "docker.io/library/ubuntu:24.04";
 const SHELLCHECK: &str = "docker.io/koalaman/shellcheck:v0.10.0";
 
 const SYSTEMCTL: &str = r#"#!/bin/sh
@@ -62,168 +57,40 @@ const SETTLED: [&str; 7] = [
     "/var/tmp/sentinel-worker.*",
 ];
 
-fn podman(args: &[&str]) -> Said {
-    said(Command::new("podman").args(args))
-}
-
-struct Said {
-    code: Option<i32>,
-    text: String,
-}
-
-fn said(command: &mut Command) -> Said {
-    let output = command.stdin(Stdio::null()).output().unwrap();
-    Said {
-        code: output.status.code(),
-        text: format!(
-            "{}{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        ),
-    }
-}
-
 /// An image of a machine that has everything a worker needs, stand-ins included.
 fn image() -> &'static str {
     static IMAGE: OnceLock<String> = OnceLock::new();
     IMAGE.get_or_init(|| {
-        let dir = tempfile::tempdir().unwrap();
-        for (name, text) in [
-            ("systemctl", SYSTEMCTL),
-            ("loginctl", LOGINCTL),
-            ("podman", PODMAN),
-            ("journalctl", JOURNALCTL),
-        ] {
-            fs::write(dir.path().join(name), text).unwrap();
-        }
-        fs::write(
-            dir.path().join("Containerfile"),
-            format!(
+        machine::image(
+            "sentinel-install-test",
+            &format!(
                 "FROM {BASE}\n\
                  RUN apt-get update && apt-get install -y --no-install-recommends curl uidmap dbus-user-session\n\
                  COPY --chmod=0755 systemctl loginctl podman journalctl /usr/local/bin/\n\
                  RUN mkdir -p /run/systemd/system /etc/systemd/system /stub\n"
             ),
+            &[
+                ("systemctl", SYSTEMCTL),
+                ("loginctl", LOGINCTL),
+                ("podman", PODMAN),
+                ("journalctl", JOURNALCTL),
+            ],
         )
-        .unwrap();
-        let tag = "localhost/sentinel-install-test".to_owned();
-        let built = podman(&["build", "--quiet", "--tag", &tag, &dir.path().display().to_string()]);
-        assert_eq!(built.code, Some(0), "{}", built.text);
-        tag
     })
 }
 
-struct Machine {
-    id: String,
-}
-
-impl Machine {
-    fn new() -> Machine {
-        let run = Command::new("podman")
-            .args([
-                "run",
-                "--detach",
-                "--network=host",
-                image(),
-                "sleep",
-                "3600",
-            ])
-            .output()
-            .unwrap();
-        assert!(
-            run.status.success(),
-            "{}",
-            String::from_utf8_lossy(&run.stderr)
-        );
-        let machine = Machine {
-            id: String::from_utf8(run.stdout).unwrap().trim().to_owned(),
-        };
-        machine.write("/stub/show", CONNECTED);
-        // A range another account holds.
-        machine.ok("echo podman:100000:65536 | tee /etc/subuid >/etc/subgid");
-        machine
-    }
-
-    fn sh(&self, script: &str) -> Said {
-        said(Command::new("podman").args(["exec", &self.id, "sh", "-c", script]))
-    }
-
-    fn ok(&self, script: &str) -> String {
-        let said = self.sh(script);
-        assert_eq!(said.code, Some(0), "{script}: {}", said.text);
-        said.text
-    }
-
-    fn write(&self, path: &str, text: &str) {
-        let mut child = Command::new("podman")
-            .args(["exec", "--interactive", &self.id, "tee", path])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .spawn()
-            .unwrap();
-        let mut stdin = child.stdin.take().unwrap();
-        stdin.write_all(text.as_bytes()).unwrap();
-        drop(stdin);
-        assert!(child.wait().unwrap().success());
-    }
-
-    /// What an administrator may care about: every file outside the pseudo file systems, and the account databases.
-    fn state(&self) -> String {
-        self.ok(
-            "find / -xdev \\( -path /proc -o -path /sys -o -path /dev -o -path /stub -o -path /tmp \\) -prune -o -print | sort; \
-             cat /etc/passwd /etc/group /etc/shadow /etc/gshadow /etc/subuid /etc/subgid",
-        )
-    }
-
-    fn assert_clean(&self, before: &str) {
-        for path in SETTLED {
-            assert_eq!(self.sh(&format!("ls -d {path}")).code, Some(2), "{path}");
-        }
-        let after = self.state();
-        // The account tools keep a backup of each file they change.
-        let changed: Vec<&str> = after
-            .lines()
-            .filter(|line| !before.lines().any(|had| had == *line))
-            .filter(|line| !matches!(*line, "/etc/subuid-" | "/etc/subgid-" | "/run/user"))
-            .collect();
-        assert!(changed.is_empty(), "{changed:?}");
-        let lost: Vec<&str> = before
-            .lines()
-            .filter(|line| !after.lines().any(|has| has == *line))
-            .collect();
-        assert!(lost.is_empty(), "{lost:?}");
-    }
-}
-
-impl Drop for Machine {
-    fn drop(&mut self) {
-        podman(&["rm", "--force", "--time=0", &self.id]);
-    }
+fn machine() -> Machine {
+    let machine = Machine::start(image(), "--network=host");
+    machine.write("/stub/show", CONNECTED);
+    // A range another account holds.
+    machine.ok("echo podman:100000:65536 | tee /etc/subuid >/etc/subgid");
+    machine
 }
 
 /// A worker release as the packaging makes it, from the binary under test. `mark` tells one from another.
 fn release(dir: &Path, mark: &str) -> Vec<u8> {
-    static STRIPPED: OnceLock<(tempfile::TempDir, PathBuf)> = OnceLock::new();
-    let (_, binary) = STRIPPED.get_or_init(|| {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("sentinel");
-        let stripped = Command::new("strip")
-            .args(["-o"])
-            .args([path.as_path(), Path::new(env!("CARGO_BIN_EXE_sentinel"))])
-            .status();
-        assert!(stripped.is_ok_and(|status| status.success()));
-        (dir, path)
-    });
     let top = dir.join(format!("release-{mark}/sentinel-worker"));
-    fs::create_dir_all(top.join("bin")).unwrap();
-    fs::copy(binary, top.join("bin/sentinel")).unwrap();
-    // Bytes behind an executable change its digest and not what it does.
-    fs::OpenOptions::new()
-        .append(true)
-        .open(top.join("bin/sentinel"))
-        .unwrap()
-        .write_all(mark.as_bytes())
-        .unwrap();
+    copy_program(&top.join("bin/sentinel"), mark);
     fs::write(top.join("LICENSE"), "licence\n").unwrap();
     let archive = dir.join(format!("{mark}.tar.gz"));
     let packed = Command::new("tar")
@@ -254,7 +121,7 @@ fn site(address: Option<&str>) -> Site {
 fn the_pasted_command_makes_a_worker_and_uninstall_leaves_nothing() {
     let site = site(None);
     let d = &site.controller;
-    let machine = Machine::new();
+    let machine = self::machine();
     let before = machine.state();
     let secret = d.secret();
     let done = machine.sh(&format!("umask 077; {}", d.command(&secret)));
@@ -317,7 +184,7 @@ fn the_pasted_command_makes_a_worker_and_uninstall_leaves_nothing() {
         "{}",
         gone.text
     );
-    machine.assert_clean(&before);
+    machine.assert_clean(&before, &SETTLED);
 }
 
 /// Everything that can be known before the machine changes is refused with the secret unspent.
@@ -359,7 +226,7 @@ fn a_machine_or_path_that_cannot_work_is_refused_untouched() {
             "rm -r /var/lib/sentinel-worker",
         ),
     ];
-    let machine = Machine::new();
+    let machine = self::machine();
     let secret = d.secret();
     for (what, make, unmake, reason) in cases {
         machine.ok(make);
@@ -437,7 +304,7 @@ fn a_machine_or_path_that_cannot_work_is_refused_untouched() {
 fn a_failed_installation_is_taken_back() {
     let site = site(None);
     let d = &site.controller;
-    let machine = Machine::new();
+    let machine = self::machine();
     let before = machine.state();
 
     let secret = d.secret();
@@ -446,7 +313,7 @@ fn a_failed_installation_is_taken_back() {
     assert_eq!(failed.code, Some(1), "{}", failed.text);
     assert!(failed.text.contains("user manager"), "{}", failed.text);
     assert!(d.unspent(&secret));
-    machine.assert_clean(&before);
+    machine.assert_clean(&before, &SETTLED);
     machine.ok("rm /stub/no-bus");
 
     machine.ok("touch /stub/start-fails");
@@ -459,7 +326,7 @@ fn a_failed_installation_is_taken_back() {
         failed.text
     );
     assert!(!d.unspent(&secret));
-    machine.assert_clean(&before);
+    machine.assert_clean(&before, &SETTLED);
     machine.ok("rm /stub/start-fails");
 
     // It starts and ends again: the operator reads its last words.
@@ -474,7 +341,7 @@ fn a_failed_installation_is_taken_back() {
         "{}",
         failed.text
     );
-    machine.assert_clean(&before);
+    machine.assert_clean(&before, &SETTLED);
 
     // It runs and no job could: it stays, and is not called a success.
     machine.write(
@@ -497,7 +364,7 @@ fn an_interrupted_installation_is_cleared_by_itself_or_by_the_next_run() {
     let site = site(None);
     let d = &site.controller;
     for signal in ["INT", "KILL"] {
-        let machine = Machine::new();
+        let machine = self::machine();
         let before = machine.state();
         let secret = d.secret();
         machine.write("/stub/command", &d.command(&secret));
@@ -512,7 +379,7 @@ fn an_interrupted_installation_is_cleared_by_itself_or_by_the_next_run() {
         assert!(d.unspent(&secret), "{signal}");
         if signal == "INT" {
             machine.ok("for i in $(seq 100); do pgrep -f '[/]stub/command' >/dev/null || exit 0; sleep 0.1; done; exit 1");
-            machine.assert_clean(&before);
+            machine.assert_clean(&before, &SETTLED);
             continue;
         }
         machine.ok("test -s /opt/sentinel-worker/install.state");
@@ -525,7 +392,7 @@ fn an_interrupted_installation_is_cleared_by_itself_or_by_the_next_run() {
         );
         machine.ok("sentinel-worker uninstall");
         machine.ok("rm -rf /var/tmp/sentinel-worker.*");
-        machine.assert_clean(&before);
+        machine.assert_clean(&before, &SETTLED);
     }
 }
 
@@ -533,7 +400,7 @@ fn an_interrupted_installation_is_cleared_by_itself_or_by_the_next_run() {
 #[ignore = "needs rootless Podman: SENTINEL_PODMAN_TESTS=1"]
 fn an_upgrade_that_works_can_be_rolled_back_and_one_that_does_not_is() {
     let site = site(None);
-    let machine = Machine::new();
+    let machine = self::machine();
     let installed = machine.sh(&site.controller.command(&site.controller.secret()));
     assert_eq!(installed.code, Some(0), "{}", installed.text);
     let current = || machine.ok("readlink /opt/sentinel-worker/current");
