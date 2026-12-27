@@ -164,6 +164,22 @@ pub(super) fn readable(
     Ok(Some(repo))
 }
 
+/// The caller within the `tenant` a query names, so that every read is narrowed by the condition that already bounds a
+/// credential of one tenant. A tenant the caller has no part in is one that does not exist.
+pub(super) fn within(
+    conn: &sentinel_store::Connection,
+    principal: Principal,
+    tenant: Option<&str>,
+) -> sentinel_store::Result<Principal> {
+    let Some(slug) = tenant else {
+        return Ok(principal);
+    };
+    Ok(Principal {
+        tenant: Some(authz::member_tenant_by_slug(conn, principal, slug)?),
+        ..principal
+    })
+}
+
 /// The newest runs of every repository the caller may read.
 pub(super) fn feed(state: &State, request: &crate::http::Request, query: &str) -> Route {
     let who = identify(state, request, false)?;
@@ -176,6 +192,7 @@ pub(super) fn feed(state: &State, request: &crate::http::Request, query: &str) -
         })
         .transpose()?;
     let repository = repository(query)?;
+    let tenant = decoded(query, "tenant")?;
     let include = Include::of(query, &who)?;
     let branch = decoded(query, "branch")?.map(full_ref);
     let by = match (&branch, decoded(query, "mine")?.as_deref()) {
@@ -192,12 +209,13 @@ pub(super) fn feed(state: &State, request: &crate::http::Request, query: &str) -
     let page = state
         .store
         .read(|c| {
+            let principal = within(c, who.principal, tenant.as_deref())?;
             let filter = feed::Filter {
-                repo: readable(c, who.principal, repository.as_ref())?,
+                repo: readable(c, principal, repository.as_ref())?,
                 state: run_state,
                 by,
             };
-            let page = feed::page(c, who.principal, &filter, after, limit)?;
+            let page = feed::page(c, principal, &filter, after, limit)?;
             page_json(c, &page, include)
         })
         .map_err(store_error)?;

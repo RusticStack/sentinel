@@ -171,9 +171,8 @@ impl Redactor {
         }
         self.insert(secret);
         json_escapings(secret, |escaped| self.insert(escaped));
-        if secret.contains(&b'\n') {
-            for line in secret.split(|byte| *byte == b'\n') {
-                let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if secret.iter().any(|byte| matches!(*byte, b'\n' | b'\r')) {
+            for line in secret.split(|byte| matches!(*byte, b'\n' | b'\r')) {
                 if carries_material(line) {
                     self.insert(line);
                     json_escapings(line, |escaped| self.insert(escaped));
@@ -653,6 +652,11 @@ mod tests {
             run(&mut r, &[b"{\"Output\":\"p\\\"w\\n\"}"]),
             b"{\"Output\":\"***\\n\"}".to_vec()
         );
+        let mut r = Redactor::new();
+        r.register(b"line one\rpw two\r");
+        assert_eq!(run(&mut r, &[b"pw two\n"]), b"***\n".to_vec());
+        let mut r = Redactor::new();
+        r.register(b"line one\np\"w\n");
         let known = r.secrets.len();
         r.register(b"line one\np\"w\n");
         assert_eq!(r.secrets.len(), known);

@@ -414,8 +414,8 @@ fn a_client_cap_may_name_artifacts_read_and_nothing_outside_its_mask() {
         .read(|connection| oauth::client(connection, &id))
         .unwrap();
     assert_eq!(stored.max_scopes, Scopes::MCP);
-    // `cache:write` is not an MCP scope, and asking for it is refused before a row exists.
-    assert!(!Scopes::MCP.contains(Scopes::CACHE_WRITE));
+    // `artifacts:write` is not an MCP scope, and asking for it is refused before a row exists.
+    assert!(!Scopes::MCP.contains(Scopes::ARTIFACTS_WRITE));
     // The trigger is the backstop for a row written without that check.
     let raw = store.writer().write(|tx| {
         for (client, mask) in [("m_raw_ok", 79), ("m_raw_bad", 1023)] {

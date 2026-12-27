@@ -8,7 +8,7 @@
 # account. <name> picks a persistent checkout and target directory on the host, so repeated runs build
 # incrementally; use one per line of work. -x takes the host lock exclusively, for measurements.
 # -f runs even when the host is under CPU pressure. A name runs one command at a time; -k ends the one
-# that is running or waiting.
+# that is running or waiting. A command that runs longer than SENTINEL_VERIFY_MAX seconds (5400) is ended.
 #
 # The hosts also run production services. Everything here stays in /var/tmp/sv, at idle CPU and I/O
 # priority, under a memory limit, and never as root.
@@ -65,8 +65,8 @@ git bundle create -q "$work/bundle" "refs/verify/$name"
 
 remote=$(cat <<'REMOTE'
 set -uo pipefail
-root=/var/tmp/sv/$1 lock=$2 force=$3
-command=$(printf %s "$4" | base64 -d)
+root=/var/tmp/sv/$1 lock=$2 force=$3 limit=$4
+command=$(printf %s "$5" | base64 -d)
 umask 022
 mkdir -p "$root/tmp" || exit 90
 cat >"$root/bundle" || exit 90
@@ -122,7 +122,8 @@ exec 8<&-
 set +e
 # Through a file: a container the command leaves behind would hold a pipe, and this connection, open.
 : >"$root/log"
-bash -lc '
+# The limit counts from here, so that waiting for the machine costs a run nothing.
+timeout -k 5 "$limit" bash -lc '
   # After the profile, which may name the runtime directory of a login session.
   PATH=$HOME/.cargo/bin:$HOME/.local/bin:$PATH
   for go in "$HOME"/.local/go-*/bin; do [ ! -d "$go" ] || PATH=$go:$PATH; done
@@ -141,5 +142,5 @@ script=$(printf %s "$remote" | base64 | tr -d '\n')
 "${ssh_command[@]}" "$dest" "if systemctl -q is-active $unit; then echo '$name is still running a command: use another name, or end it with -k $name' >&2; exit 75; fi; \
   $as_root systemd-run -q --pipe --wait --collect --unit=$unit \
   -p User=$user -p Delegate=yes -p DelegateSubgroup=command -p TemporaryFileSystem=/dev/shm:mode=1777 -p WorkingDirectory=/var/tmp \
-  -p Nice=19 -p CPUWeight=10 -p IOSchedulingClass=idle -p MemoryMax=40% -p TasksMax=16384 -p LimitNOFILE=65536 -p IgnoreSIGPIPE=no -p RuntimeMaxSec=${SENTINEL_VERIFY_MAX:-5400} -p TimeoutStopSec=5 \
-  /bin/bash -c 'eval \"\$(printf %s $script | base64 -d)\"' on-host $name $lock $force $encoded" <"$work/bundle"
+  -p Nice=19 -p CPUWeight=10 -p IOSchedulingClass=idle -p MemoryMax=40% -p TasksMax=16384 -p LimitNOFILE=65536 -p IgnoreSIGPIPE=no -p RuntimeMaxSec=12h -p TimeoutStopSec=5 \
+  /bin/bash -c 'eval \"\$(printf %s $script | base64 -d)\"' on-host $name $lock $force ${SENTINEL_VERIFY_MAX:-5400} $encoded" <"$work/bundle"

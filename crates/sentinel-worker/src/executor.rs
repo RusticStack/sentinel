@@ -17,7 +17,7 @@ use sentinel_link::session::{
     ArtifactCode, Executor as LinkExecutor, JobContext, Offer, Offered, Reporter,
 };
 use sentinel_pipeline::RunSpec;
-use sentinel_protocol::limits::MAX_LIST_ITEMS;
+use sentinel_protocol::{limits::MAX_LIST_ITEMS, summary::AttemptSummary};
 
 use crate::{
     Result,
@@ -236,24 +236,19 @@ struct Awaiting {
     secrets: Vec<sentinel_protocol::secrets::SecretBytes>,
 }
 
-pub(crate) fn valid_delivery(
+/// Why a delivery cannot be used, or `None`. It names the secret and never shows its value.
+pub(crate) fn refused_delivery(
     spec: &RunSpec,
     job_index: usize,
     bundle: &sentinel_protocol::secrets::DeliveryBundle,
-) -> bool {
+) -> Option<String> {
     use sentinel_protocol::secrets::TargetKind;
+    let mismatch = || Some("the delivered secrets are not the ones the job declares".to_owned());
     let Some(job) = spec.pipeline.jobs.get(job_index).map(|job| &job.spec) else {
-        return false;
+        return mismatch();
     };
     if !bundle.valid() {
-        return false;
-    }
-    if bundle
-        .values
-        .iter()
-        .any(|value| value.expose().len() < crate::redact::MIN_SECRET_BYTES)
-    {
-        return false;
+        return mismatch();
     }
     let mut expected = HashSet::with_capacity(
         job.steps
@@ -280,44 +275,60 @@ pub(crate) fn valid_delivery(
         expected.insert((0, name.clone(), TargetKind::RegistryAuth));
     }
     if expected.len() != bundle.targets.len() {
-        return false;
+        return mismatch();
     }
     let mut seen = HashSet::with_capacity(expected.len());
     let mut referenced = vec![false; bundle.values.len()];
     for target in &bundle.targets {
         let key = (target.step, target.name.clone(), target.target.clone());
         if !expected.contains(&key) || !seen.insert(key) {
-            return false;
+            return mismatch();
         }
         let Some(value) = bundle.values.get(target.value as usize) else {
-            return false;
+            return mismatch();
         };
         referenced[target.value as usize] = true;
-        match &target.target {
-            TargetKind::Environment => {
-                let bytes = value.expose();
-                if std::str::from_utf8(bytes).is_err()
-                    || bytes.iter().any(|b| matches!(*b, 0 | b'\n' | b'\r'))
+        let bytes = value.expose();
+        let fault = if bytes.len() < crate::redact::MIN_SECRET_BYTES {
+            Some(format!(
+                "shorter than {} bytes",
+                crate::redact::MIN_SECRET_BYTES
+            ))
+        } else {
+            match &target.target {
+                // Line breaks are safe: the value reaches the step between single quotes (`write_export`).
+                TargetKind::Environment
+                    if bytes.contains(&0) || std::str::from_utf8(bytes).is_err() =>
                 {
-                    return false;
+                    Some("not text, which only a secret file can hold".to_owned())
+                }
+                TargetKind::RegistryAuth if !registry_auth_shape(bytes) => {
+                    Some("not a registry login of the form {\"auths\": {…}}".to_owned())
+                }
+                TargetKind::Environment | TargetKind::File { .. } | TargetKind::RegistryAuth => {
+                    None
                 }
             }
-            TargetKind::File { .. } => {}
-            TargetKind::RegistryAuth => {
-                let Ok(auth) = serde_json::from_slice::<serde_json::Value>(value.expose()) else {
-                    return false;
-                };
-                let Some(auth) = auth.as_object() else {
-                    return false;
-                };
-                // Credential helpers and Docker config extensions could run helpers or add auth sources, so only the explicit auths map is accepted.
-                if auth.len() != 1 || !auth.get("auths").is_some_and(serde_json::Value::is_object) {
-                    return false;
-                }
-            }
+        };
+        if let Some(fault) = fault {
+            return Some(format!("secret {}: {fault}", target.name));
         }
     }
-    referenced.into_iter().all(|used| used)
+    if referenced.into_iter().all(|used| used) {
+        None
+    } else {
+        mismatch()
+    }
+}
+
+/// Credential helpers and Docker config extensions could run helpers or add auth sources, so only the explicit auths
+/// map is accepted.
+fn registry_auth_shape(bytes: &[u8]) -> bool {
+    serde_json::from_slice::<serde_json::Value>(bytes).is_ok_and(|auth| {
+        auth.as_object().is_some_and(|auth| {
+            auth.len() == 1 && auth.get("auths").is_some_and(serde_json::Value::is_object)
+        })
+    })
 }
 
 #[cfg(test)]
@@ -368,26 +379,27 @@ mod secret_delivery_tests {
         DeliveryBundle { values, targets }
     }
 
+    fn accepted(spec: &RunSpec, bundle: &DeliveryBundle) -> bool {
+        refused_delivery(spec, 0, bundle).is_none()
+    }
+
     #[test]
     fn only_the_exact_declared_targets_and_oci_auth_shape_are_accepted() {
         let spec = spec();
         let auth = br#"{"auths":{"ghcr.io":{"auth":"dG9rZW4="}}}"#;
-        assert!(valid_delivery(&spec, 0, &bundle(b"token", auth, true)));
-        assert!(!valid_delivery(&spec, 0, &bundle(b"token", auth, false)));
-        assert!(!valid_delivery(&spec, 0, &bundle(b"123", auth, true)));
-        assert!(!valid_delivery(
+        assert!(accepted(&spec, &bundle(b"token", auth, true)));
+        assert!(!accepted(&spec, &bundle(b"token", auth, false)));
+        assert!(!accepted(&spec, &bundle(b"123", auth, true)));
+        assert!(accepted(
             &spec,
-            0,
-            &bundle(b"token\nINJECTED=x", auth, true)
+            &bundle(b"-----BEGIN KEY-----\r\nAAAA\n", auth, true)
         ));
-        assert!(!valid_delivery(
+        assert!(!accepted(
             &spec,
-            0,
             &bundle(b"token", br#"{"auths":[]}"#, true)
         ));
-        assert!(!valid_delivery(
+        assert!(!accepted(
             &spec,
-            0,
             &bundle(
                 b"token",
                 br#"{"auths":{},"credHelpers":{"ghcr.io":"secretservice"}}"#,
@@ -402,17 +414,17 @@ mod secret_delivery_tests {
             value: 1,
             target: TargetKind::Environment,
         });
-        assert!(!valid_delivery(&spec, 0, &extra));
+        assert!(!accepted(&spec, &extra));
 
         let mut duplicate = bundle(b"token", auth, true);
         duplicate.targets.push(duplicate.targets[1].clone());
-        assert!(!valid_delivery(&spec, 0, &duplicate));
+        assert!(!accepted(&spec, &duplicate));
 
         let mut unreferenced = bundle(b"token", auth, true);
         unreferenced
             .values
             .push(DeliveryValue::new(b"extra".to_vec()));
-        assert!(!valid_delivery(&spec, 0, &unreferenced));
+        assert!(!accepted(&spec, &unreferenced));
     }
 }
 
@@ -1025,8 +1037,12 @@ impl Executor {
         let offer = waiting.offer;
         let job_index = offer.job_index as usize;
         let decoded = RunSpec::decode(&bytes);
-        match decoded {
-            Ok(spec) if valid_delivery(&spec, job_index, &secret_bundle) => {
+        let detail = match &decoded {
+            Ok(spec) => refused_delivery(spec, job_index, &secret_bundle),
+            Err(_) => Some("this worker cannot read the run spec".to_owned()),
+        };
+        match (decoded, detail) {
+            (Ok(spec), None) => {
                 self.spawn(
                     offer,
                     spec,
@@ -1036,13 +1052,17 @@ impl Executor {
                     secret_bundle,
                 );
             }
-            _ => {
+            (_, detail) => {
                 self.state().starting.remove(&attempt);
+                let summary = AttemptSummary {
+                    detail: detail.unwrap_or_default(),
+                    ..AttemptSummary::default()
+                };
                 self.send(
                     attempt,
                     offer.fence,
                     Event::Failed(sentinel_core::FailureClass::Preparation),
-                    None,
+                    summary.encode().ok(),
                 )
             }
         }
@@ -3203,6 +3223,84 @@ mod bookkeeping_tests {
                 .is_empty(),
             "the spool of an attempt that never started stayed until the next process start"
         );
+    }
+
+    #[test]
+    fn a_secret_that_cannot_be_delivered_fails_the_attempt_by_its_name_and_never_shows_its_value() {
+        let yaml = "schema: 1\non: [push]\njobs:\n  build:\n    image: busybox\n    secrets: [TOKEN]\n    steps:\n      - { id: test, run: echo test, secrets: [TOKEN] }\n";
+        let spec = RunSpec::new(
+            PinnedSource::new("file:///nowhere", &"a".repeat(40), None).unwrap(),
+            compile_str(yaml).unwrap(),
+        )
+        .unwrap()
+        .encode()
+        .unwrap();
+        for (value, reason) in [
+            (&b"xyz"[..], "secret TOKEN: shorter than 4 bytes"),
+            (
+                b"xyz\0xyz",
+                "secret TOKEN: not text, which only a secret file can hold",
+            ),
+            (
+                b"xyz\xffxyz",
+                "secret TOKEN: not text, which only a secret file can hold",
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let (executor, _) = executor(dir.path());
+            let (attempt, tenant) = (AttemptId::new(), TenantId::new());
+            let offer = Offer {
+                attempt,
+                tenant,
+                run: RunId::new(),
+                job: JobId::new(),
+                fence: Fence(1),
+                lease_until: UnixMillis(i64::MAX),
+                cpu_millis: 1000,
+                memory_bytes: 128 << 20,
+                image_digest: format!("sha256:{}", "0".repeat(64)),
+                image_platform: "linux/amd64".into(),
+                job_index: 0,
+            };
+            executor.state().awaiting.insert(
+                attempt,
+                Awaiting {
+                    offer,
+                    since: Instant::now(),
+                    asked: Instant::now(),
+                    declining: false,
+                    canceled: false,
+                    secrets: Vec::new(),
+                },
+            );
+            executor.accept_spec(
+                attempt,
+                context(tenant),
+                spec.clone(),
+                DeliveryBundle {
+                    values: vec![DeliveryValue::new(value.to_vec())],
+                    targets: vec![DeliveryTarget {
+                        step: 0,
+                        name: "TOKEN".into(),
+                        value: 0,
+                        target: TargetKind::Environment,
+                    }],
+                },
+            );
+            let state = executor.state();
+            let (_, _, event, summary) = state
+                .pending
+                .iter()
+                .find(|(id, ..)| *id == attempt)
+                .expect("the attempt was reported");
+            assert_eq!(
+                *event,
+                Event::Failed(sentinel_core::FailureClass::Preparation)
+            );
+            let summary = summary.as_ref().expect("the failure says why");
+            let summary = AttemptSummary::decode(summary).unwrap();
+            assert_eq!(summary.detail, reason);
+        }
     }
 
     #[test]
