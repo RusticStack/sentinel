@@ -65,6 +65,18 @@ test.describe("before the first run", () => {
     await expect(page.locator(heading).first()).toHaveText(/failed, .*in progress$/, { timeout: 15_000 });
   });
 
+  test("one change makes the page once more, and not again and again", async ({ page, fake }) => {
+    await fake("empty", { repositories: [], workers: 0 });
+    await page.goto("/");
+    await expect(steps(page)).toHaveCount(3);
+    let made = 0;
+    page.on("request", (request) => (made += Number(request.url().includes("_rsc") && new URL(request.url()).pathname === "/")));
+    await fake("change", { of: ["repositories"] });
+    await expect.poll(() => made).toBeGreaterThan(0);
+    await page.waitForTimeout(3000);
+    expect(made).toBeLessThanOrEqual(2);
+  });
+
   test("somebody who may do none of it is told who does", async ({ page, fake }) => {
     await fake("session", { tenants: [{ slug: "acme", role: "developer", kind: "organization", membership: "app" }] });
     await fake("empty", { repositories: [], workers: 0 });

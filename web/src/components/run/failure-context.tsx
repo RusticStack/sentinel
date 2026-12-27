@@ -1,7 +1,7 @@
 import { type ReactNode, useState } from "react";
 import type { RunDetails } from "@/api/aggregate";
 import type { Run, RunSummary } from "@/api/types";
-import { Ago } from "@/components/time";
+import { Ago } from "@/components/time/elapsed";
 import { Link } from "@/components/ui/link";
 import { Skeleton } from "@/components/ui/skeleton";
 import { count, refName, shortSha } from "@/lib/format";

@@ -10,7 +10,7 @@ import { Problem } from "@/components/page/load";
 import { PageHead } from "@/components/page/page-head";
 import { useChanges } from "@/components/shell/changes";
 import { StateGlyph } from "@/components/state";
-import { Elapsed } from "@/components/time";
+import { Elapsed } from "@/components/time/elapsed";
 import { TriangleAlertIcon } from "@/components/ui/icons";
 import { Link } from "@/components/ui/link";
 import { originWidth } from "@/features/feed/columns";

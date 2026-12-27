@@ -1,6 +1,6 @@
 import type { RepositoriesSummary, RepositorySummary } from "@/api/types";
 import { StateGlyph } from "@/components/state";
-import { passedOf, Stems, StepLine } from "@/components/time";
+import { passedOf, Stems, StepLine } from "@/components/time/stems";
 import { Link } from "@/components/ui/link";
 import { clock, count, percent } from "@/lib/format";
 import { runsHref } from "@/lib/routes";

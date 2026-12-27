@@ -3,16 +3,17 @@ import { cookies, headers } from "next/headers";
 import type { ReactNode } from "react";
 import { Messages } from "@/components/form/messages";
 import { StepUp } from "@/components/form/step-up";
+import { Problem } from "@/components/page/load";
 import { SIDEBAR_COOKIE, ZONE_COOKIE, zoneOf } from "@/components/shell/cookies";
 import { Host } from "@/components/shell/host";
 import { LiveStanding } from "@/components/shell/live";
 import { type Reader, Sidebar } from "@/components/shell/sidebar";
 import { type ShellParts, shellPath, TOPICS } from "@/components/shell/standing";
+import { accountName, chosenName } from "@/lib/account-name";
 import { placesFor } from "@/lib/nav";
 import { organizationHref } from "@/lib/places";
 import { readAggregate, required, session } from "@/server/controller";
 import { scope } from "@/server/scope";
-import { Problem } from "@/ui/load";
 import { ZoneOf } from "@/lib/zone";
 
 export default async function AppLayout({ children }: { children: ReactNode }) {
@@ -30,8 +31,8 @@ export default async function AppLayout({ children }: { children: ReactNode }) {
   const { me, tenants } = current.value;
   const settings: Route = chosen.one ? organizationHref(chosen.one) : "/organizations";
   const reader: Reader = {
-    name: me.username ?? me.email ?? "Account",
-    email: me.username ? me.email : null,
+    name: accountName(me),
+    email: chosenName(me) ? me.email : null,
     github: me.super_admin || tenants.some(({ role }) => role === "admin"),
     platform: me.super_admin,
     tenants,

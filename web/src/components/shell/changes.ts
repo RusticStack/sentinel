@@ -157,7 +157,9 @@ export function useChanges<C extends Cause>(topics: readonly C[], at: number, re
 /** For a page without a part of its own that reads: the server makes it again. */
 export function Refresh({ on, at }: { on: readonly Cause[]; at: number }) {
   const router = useRouter();
-  useChanges(on, at, async () => {
+  // The server sends the same list as a new one each time, and following it anew would read again at once.
+  const [topics] = useState(on);
+  useChanges(topics, at, async () => {
     router.refresh();
     return null;
   });

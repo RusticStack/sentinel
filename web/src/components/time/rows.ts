@@ -176,5 +176,3 @@ export function neededBy(run: Run, pipeline: Pipeline | null): Map<string, { job
   }
   return out;
 }
-
-export const isBad = (look: Look) => look === "failed" || look === "timed-out" || look === "infra";

@@ -162,6 +162,8 @@ const settled = (branch: string, state: string) => expect.poll(async () => (awai
 
 let web: Awaited<ReturnType<typeof serving>> | null = null;
 let failed = false;
+const asked: string[] = [];
+const watcher = await context.newPage();
 try {
   mkdirSync(at("ssh"), { mode: 0o700 });
   for (const name of ["host", "deploy"]) run("ssh-keygen", ["-q", "-t", "ed25519", "-N", "", "-C", "", "-f", at("ssh", name)]);
@@ -208,7 +210,8 @@ public_url = "${origin}"
   });
 
   // Stays open and is never loaded again: what it shows, it was told.
-  const watcher = await context.newPage();
+  watcher.on("requestfinished", (request) => asked.push(`${((Date.now() - begun) / 1000).toFixed(1)} ${request.method()} ${request.url().replace(origin, "")} ${Math.round(request.timing().responseEnd)}`));
+  const begun = Date.now();
   await watcher.goto("/");
 
   await step("a repository on another Git server is added in the browser", async () => {
@@ -219,11 +222,15 @@ public_url = "${origin}"
     await page.getByLabel("Host key").fill(`[127.0.0.1]:${sshPort} ${readFileSync(at("ssh/host.pub"), "utf8").trim()}`);
     await page.getByLabel("Runs start").selectOption({ label: "When the Git server reports a push" });
     await page.getByRole("button", { name: "Add repository" }).click();
+    const proof = page.getByRole("dialog", { name: "Confirm that it is you" });
+    await proof.getByLabel("Your password").fill(PASSWORD);
+    await proof.getByRole("button", { name: "Confirm" }).click();
     await page.getByRole("button", { name: "Allow it and add the repository" }).click();
-    const hook = (await page.getByText(/SENTINEL_HOOK_SECRET=/).textContent({ timeout: 30_000 }))!;
+    await expect(page.getByText(/^SENTINEL_HOOK_SECRET=/)).toBeVisible({ timeout: 30_000 });
+    const hook = await page.getByText(/^SENTINEL_(INTAKE_URL|HOOK_SECRET)=/).allTextContents();
     copyFileSync(path.join(import.meta.dirname, "../../examples/hooks/post-receive"), at("origin.git/hooks/post-receive"));
     chmodSync(at("origin.git/hooks/post-receive"), 0o755);
-    writeFileSync(at("origin.git/hooks/sentinel-hook.env"), hook.trim() + "\n", { mode: 0o600 });
+    writeFileSync(at("origin.git/hooks/sentinel-hook.env"), hook.join("\n") + "\n", { mode: 0o600 });
     await page.getByRole("button", { name: "I have stored it" }).click();
     await expect(page.getByRole("heading", { name: "ledger", level: 1 })).toBeVisible();
     await expect(page.getByText("The repository has no commit yet.")).toBeVisible();
@@ -240,6 +247,7 @@ public_url = "${origin}"
     await says("worker", "executor_ready");
     await expect(heading(watcher)).toHaveText("One step to the first run", { timeout: 30_000 });
     await expect(watcher.getByText("local-1 is ready")).toBeVisible();
+    await expect(watcher.getByText(/has no commit yet/)).toBeVisible({ timeout: 15_000 });
   });
 
   await step("the first push turns the page into the overview", async () => {
@@ -330,7 +338,9 @@ public_url = "${origin}"
   expect(errors).toEqual([]);
 } catch (error) {
   failed = true;
-  console.error(error);
+  console.error(error instanceof Error ? error.stack!.slice(0, 2000) : error);
+  console.error(asked.slice(-60).join("\n"), "\n", (await watcher.locator("main").innerText()).slice(0, 1500));
+  console.error(JSON.stringify(await json(context, "/api/v1/runs?limit=2").catch(String)).slice(0, 1500));
   console.error(`The page was ${page.url()} and said:
 ${(await page.locator("body").innerText().catch(() => "")).slice(0, 3000)}`);
   if (errors.length) console.error("Errors of the pages:", errors);

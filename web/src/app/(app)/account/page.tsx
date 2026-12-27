@@ -6,6 +6,7 @@ import { EmailAddress } from "@/features/account/email";
 import { GithubLink } from "@/features/account/github";
 import { ChangePassword } from "@/features/account/password";
 import { SecondFactor } from "@/features/account/second-factor";
+import { accountName, chosenName } from "@/lib/account-name";
 import { read, session } from "@/server/controller";
 import { Copy } from "@/ui/copy";
 import { Load, Problem } from "@/ui/load";
@@ -23,12 +24,12 @@ export default async function AccountPage({ searchParams }: PageProps<"/account"
   // The layout has shown why.
   if (!current.ok) return null;
   const { me } = current.value;
-  const name = me.username ?? me.email ?? me.user;
+  const name = accountName(me);
   return (
     <div className="mx-auto max-w-page px-4 pt-6 pb-10 lg:px-6">
       <h1 className="text-title">Account</h1>
       <dl className="mt-4 mb-7 flex flex-wrap gap-x-10 gap-y-3">
-        {me.username ? <Fact label="User name">{me.username}</Fact> : null}
+        {chosenName(me) ? <Fact label="User name">{me.username}</Fact> : null}
         {me.super_admin ? <Fact label="Role">Platform administrator</Fact> : null}
         <Fact label="Account ID, for an administrator who adds you to an organization">
           <span className="flex flex-wrap items-center gap-x-3 gap-y-1">

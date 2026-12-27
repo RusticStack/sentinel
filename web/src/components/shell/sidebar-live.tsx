@@ -2,7 +2,7 @@
 import { usePathname, useSearchParams } from "next/navigation";
 import type { ReactNode } from "react";
 import { StateGlyph } from "@/components/state";
-import { CoreTicks } from "@/components/time";
+import { CoreTicks } from "@/components/time/core-ticks";
 import { Link } from "@/components/ui/link";
 import { Skeleton } from "@/components/ui/skeleton";
 import { clock } from "@/lib/format";

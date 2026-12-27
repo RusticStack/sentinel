@@ -2,7 +2,7 @@
 import type { Work } from "@/api/aggregate";
 import { Problem } from "@/components/page/load";
 import { Section } from "@/components/page/section";
-import { CoreTicks } from "@/components/time";
+import { CoreTicks } from "@/components/time/core-ticks";
 import { buttonVariants } from "@/components/ui/button";
 import { Link } from "@/components/ui/link";
 import { loadOf, standingOf } from "@/features/workers/machines";
