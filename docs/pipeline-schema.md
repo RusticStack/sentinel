@@ -47,6 +47,7 @@ jobs:                           # 1 to 64; names [a-z0-9][a-z0-9_-]*, at most 64
     secrets: [DEPLOY_TOKEN, CERT, OCI_AUTH]   # everything the job uses; at most 16
     registry_auth: OCI_AUTH     # the secret that opens the image's registry
     locks: [db/staging]         # at most 4
+    repeatable: true            # default false; its steps may run twice after a fault
     cache: []                   # at most 8
     steps:                      # required; 1 to 64, in order, in one container and workspace
       - id: test                # required, unique in the job
@@ -175,6 +176,15 @@ locks:
 ```
 
 The job holds its locks from the moment it goes to a worker until its attempt ends. If it cannot have them in time, it fails with `resource_lock`. A name has at most 128 characters from `A-Z a-z 0-9 . _ : / -`.
+
+## Running again after a fault (`repeatable:`)
+
+A job that Sentinel lost, because a worker died, a registry did not answer or an artifact could not be stored, runs again by itself at most twice, if that is safe:
+
+- If its worker reports that preparation failed, no step has run. It always runs again.
+- If steps ran, or a worker fell silent and nobody knows, it runs again only with `repeatable: true`. Say so for a build or a test, not for a job that deploys, publishes or notifies: its steps could do that twice.
+
+For ten seconds only other workers may take it. A failed step, a timeout, a cancelled job and a job that is refused its secrets never run again by themselves. Each lost attempt keeps its log and is listed as `lost` on the job ([API](api.md#a-run)).
 
 ## Checkout
 

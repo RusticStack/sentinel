@@ -86,7 +86,7 @@ The whole burst was placed in 4.6 s over seven waves.
 
 ### Verdicts under faults
 
-The rehearsal in [`gates.jsonl`](../bench/records/gates.jsonl) ran 500 jobs in 462 s on three worker processes of one host, through three kills of a worker, three of the controller, and nine cut links, three of which outlasted the 30-second lease. No verdict was wrong, no log had a missing or repeated line, and no push made two runs. 47 jobs ended `infra_failed`, each with a fault on its worker or the controller to explain it; nothing runs such a job again by itself.
+The rehearsal in [`gates.jsonl`](../bench/records/gates.jsonl) ran 500 jobs in 462 s on three worker processes of one host, through three kills of a worker, three of the controller, and nine cut links, three of which outlasted the 30-second lease. No verdict was wrong, no log had a missing or repeated line, and no push made two runs. 47 jobs ended `infra_failed`, each with a fault on its worker or the controller to explain it. None of these pipelines said its job was [repeatable](pipeline-schema.md#running-again-after-a-fault-repeatable), and nothing ran them again.
 
 ## How to run it
 

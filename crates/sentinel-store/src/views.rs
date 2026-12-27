@@ -575,7 +575,7 @@ macro_rules! worker_jobs {
 }
 pub(crate) const WORKER_HOLDS_SQL: &str = worker_jobs!(
     "attempts_held_by_worker",
-    "a.released_ms IS NULL AND ?6 IS NOT NULL"
+    "a.freed_ms IS NULL AND a.released_ms IS NULL AND ?6 IS NOT NULL"
 );
 pub(crate) const WORKER_RAN_SQL: &str = worker_jobs!(
     "attempts_released_by_worker",
@@ -586,7 +586,8 @@ pub(crate) const WORKER_OTHERS_SQL: &str = concat!(
     repo_query!("r.id", ""),
     ")
      SELECT COUNT(*), COALESCE(SUM(a.cpu_millis), 0) FROM attempts a INDEXED BY attempts_held_by_worker
-     WHERE a.worker_id = ?5 AND a.released_ms IS NULL AND a.repo_id NOT IN (SELECT repo_id FROM visible)"
+     WHERE a.worker_id = ?5 AND a.freed_ms IS NULL AND a.released_ms IS NULL
+       AND a.repo_id NOT IN (SELECT repo_id FROM visible)"
 );
 
 /// What a worker ran since `since`. The worker is one of a pool some organization of the reader may use, or the reader
@@ -721,7 +722,7 @@ pub fn worker_load(conn: &Connection, worker: WorkerId) -> Result<WorkerLoad> {
         .prepare_cached(
             "SELECT COUNT(*), COALESCE(SUM(cpu_millis), 0), COALESCE(SUM(memory_bytes), 0),
                 COALESCE(SUM(disk_bytes), 0)
-             FROM attempts WHERE worker_id = ?1 AND released_ms IS NULL",
+             FROM attempts WHERE worker_id = ?1 AND freed_ms IS NULL",
         )?
         .query_row([worker.as_bytes()], |r| {
             Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))

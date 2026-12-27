@@ -21,7 +21,9 @@ use sentinel_protocol::{
     cache::Class,
     logs::Stream,
     negotiate::Arch,
-    summary::{AttemptSummary, CacheRecord, MAX_CACHE_RECORDS, StepOutcome, StepRecord},
+    summary::{
+        AttemptSummary, CacheRecord, MAX_CACHE_RECORDS, Settlement, StepOutcome, StepRecord,
+    },
 };
 
 #[path = "attempt/output_exchange.rs"]
@@ -39,6 +41,7 @@ use crate::{
     podman::{self, Container, DEFAULT_PIDS_LIMIT, Limits},
     recovery,
     sandbox::Sandbox,
+    seals::Seals,
     sources::Checkout,
     workspace::Workspace,
 };
@@ -76,6 +79,8 @@ pub struct Job {
 pub struct Runtime {
     pub default: Option<Isolation>,
     pub microvm: Option<Arc<microvm::Setup>>,
+    /// Whether containers here can be shown a sealed cache through an overlay ([`podman::mounts_overlays`]).
+    pub overlays: bool,
 }
 
 impl Runtime {
@@ -452,7 +457,22 @@ fn materialize_step_secrets(
 
 pub trait Report: Send + Sync {
     fn event(&self, attempt: AttemptId, fence: Fence, event: Event);
+    /// The end of an attempt this worker has nothing left of.
     fn finish(&self, attempt: AttemptId, fence: Fence, event: Event, summary: Vec<u8>);
+    /// The outcome of an attempt, as soon as it is decided: the job's processes are gone, its log is delivered and
+    /// its artifacts are settled. The attempt goes on reserving its share of the machine until [`Report::settled`].
+    fn verdict(&self, attempt: AttemptId, fence: Fence, event: Event, summary: Option<Vec<u8>>) {
+        match summary {
+            Some(summary) => self.finish(attempt, fence, event, summary),
+            None => self.event(attempt, fence, event),
+        }
+    }
+    /// The sandbox and the workspace are gone and the caches are sealed.
+    fn settled(&self, _attempt: AttemptId, _fence: Fence, _settlement: Settlement) {}
+    /// Which cache entries finished attempts are still publishing.
+    fn seals(&self) -> Option<&Seals> {
+        None
+    }
     fn cache_note(&self, _attempt: AttemptId, _note: CacheNote) {}
     fn costly_hit(
         &self,
@@ -573,32 +593,35 @@ pub fn run(
             verdict
         })
         .collect();
-    let mut sealed: Vec<SealedCache> = Vec::new();
-    let verdict = match prepared {
-        Err(_) if cancel.load(Ordering::Acquire) => {
-            if output.complete() {
-                recovery::mark_ended(root, job.attempt);
-            }
-            Verdict::Failed(FailureClass::Canceled, "canceled during preparation".into())
-        }
+    let (verdict, remains) = match prepared {
         Err(e) => {
             if output.complete() {
                 recovery::mark_ended(root, job.attempt);
             }
-            Verdict::Failed(FailureClass::Preparation, e.to_string())
+            let verdict = if cancel.load(Ordering::Acquire) {
+                Verdict::Failed(FailureClass::Canceled, "canceled during preparation".into())
+            } else {
+                Verdict::Failed(FailureClass::Preparation, e.to_string())
+            };
+            (verdict, None)
         }
         Ok(prepared) => {
             report.event(job.attempt, job.fence, Event::StepsStarted);
             let started = Instant::now();
             let mut publications = artifacts::StepPublications::default();
-            let mut sources = None;
-            let (verdict, workspace, sandbox, secret_directory, served) = match prepared {
+            let (verdict, mut remains) = match prepared {
                 // A served result runs nothing: no step, no container, no cache restore. The declared trees
                 // are already in the workspace, so finalization publishes artifacts from them.
                 Prepared::Served { workspace, record } => {
                     summary.reuse = Some(record);
-                    summary.steps_ns = ns(started);
-                    (Verdict::Passed, workspace, None, None, true)
+                    let remains = Remains {
+                        workspace,
+                        sandbox: None,
+                        sources: None,
+                        served: true,
+                        synced: true,
+                    };
+                    (Verdict::Passed, remains)
                 }
                 Prepared::Executed(executed) => {
                     let verdict = execute(
@@ -614,7 +637,6 @@ pub fn run(
                         cancel,
                         &mut summary,
                     );
-                    summary.steps_ns = ns(started);
                     let PreparedExecution {
                         workspace,
                         sandbox,
@@ -622,10 +644,18 @@ pub fn run(
                         outputs: _,
                         checkout,
                     } = *executed;
-                    sources = checkout;
-                    (verdict, workspace, Some(sandbox), secret_directory, false)
+                    drop(secret_directory);
+                    let remains = Remains {
+                        workspace,
+                        sandbox: Some(sandbox),
+                        sources: checkout,
+                        served: false,
+                        synced: true,
+                    };
+                    (verdict, remains)
                 }
             };
+            summary.steps_ns = ns(started);
             report.event(job.attempt, job.fence, Event::FinalizationStarted);
             let started = Instant::now();
             let declared = job
@@ -635,81 +665,75 @@ pub fn run(
                 .get(job.job_index)
                 .map(|j| j.spec.artifacts.as_slice())
                 .unwrap_or(&[]);
-            let paths: Vec<String> = declared
-                .iter()
-                .flat_map(|a| a.paths.iter().cloned())
-                .collect();
-            // The cache views declared by a relative path live in the workspace: a VM works on a copy, so they
-            // are brought back whole before publication reads them.
-            let views: Vec<String> = job
-                .caches
-                .iter()
-                .chain(job.reuse_seal.iter().map(Box::as_ref))
-                .flat_map(|attached| attached.targets.iter())
-                .filter(|target| !target.mount)
-                .filter_map(|target| target.dir.strip_prefix(&target.root).ok())
-                .filter(|rel| !rel.as_os_str().is_empty())
-                .filter_map(|rel| rel.to_str().map(str::to_owned))
-                .collect();
+            let workspace = remains.workspace.path();
             // A step-triggered publication reads the workspace, so it is joined before either the sync-out or
             // the sandbox teardown can move what it is reading.
+            let mut running = false;
             let step_failure = publications.settle(
                 declared,
                 &job.spec.pipeline.jobs[job.job_index].spec.steps,
                 matches!(verdict, Verdict::Passed),
             );
-            // A cache sealed from a view that could not be brought back would hold a truncated tree, so
-            // none is published then.
-            let synced = match &sandbox {
-                Some(sandbox) => match sandbox.sync_out(workspace.path(), &paths, &views) {
-                    Ok(()) => true,
-                    Err(e) => {
-                        add_note(
-                            &mut summary.detail,
-                            &format!("copying results out of the microVM: {e}"),
-                        );
-                        false
-                    }
-                },
-                None => true,
-            };
+            if let Some(sandbox) = &remains.sandbox {
+                let paths: Vec<String> = declared
+                    .iter()
+                    .flat_map(|a| a.paths.iter().cloned())
+                    .collect();
+                // The cache views declared by a relative path live in the workspace: a VM works on a copy, so they
+                // are brought back whole before publication reads them.
+                let views: Vec<String> = job
+                    .caches
+                    .iter()
+                    .chain(job.reuse_seal.iter().map(Box::as_ref))
+                    .flat_map(|attached| attached.targets.iter())
+                    .filter(|target| !target.mount)
+                    .filter_map(|target| target.dir.strip_prefix(&target.root).ok())
+                    .filter(|rel| !rel.as_os_str().is_empty())
+                    .filter_map(|rel| rel.to_str().map(str::to_owned))
+                    .collect();
+                if let Err(e) = sandbox.sync_out(workspace, &paths, &views) {
+                    remains.synced = false;
+                    add_note(
+                        &mut summary.detail,
+                        &format!("copying results out of the microVM: {e}"),
+                    );
+                }
+                // From here nothing of the job runs: what is published is what its last step left, and a verdict
+                // never overtakes a process that could still act for the job.
+                if let Err(error) = sandbox.halt() {
+                    report.cleanup_failed(job.attempt, "sandbox", &error.to_string());
+                    remains.synced = false;
+                    running = true;
+                }
+            }
             // Both run: a step-triggered publication that failed says nothing about the declarations the verdict
             // decides, and they publish here whether or not it did.
             let passed = matches!(verdict, Verdict::Passed);
-            let captured = if synced {
-                capture_artifacts(job.attempt, workspace.path(), declared, passed, &*sink)
+            let captured = if remains.synced {
+                capture_artifacts(job.attempt, workspace, declared, passed, &*sink)
             } else {
                 settle_artifacts(declared, passed, |decl| {
                     artifacts::withhold(decl, &*sink, job.attempt)
                 })
             };
-            let artifact_failure = step_failure.or(captured);
-            sealed = finalize(
-                root,
-                job,
-                &verdict,
-                synced,
-                report,
-                workspace,
-                sandbox,
-                secret_directory,
-                sources,
-                served,
-                cancel,
-            );
             let published = output.complete();
             if published {
                 recovery::mark_ended(root, job.attempt);
             }
             summary.finalize_ns = ns(started);
-            match (verdict, published, artifact_failure) {
+            let verdict = match (verdict, published, step_failure.or(captured)) {
                 (Verdict::Passed, false, _) => Verdict::Failed(
                     FailureClass::Publication,
                     "log frames were not acknowledged in time".into(),
                 ),
                 (Verdict::Passed, _, Some(why)) => Verdict::Failed(FailureClass::Publication, why),
+                (Verdict::Passed, _, None) if running => Verdict::Failed(
+                    FailureClass::Runtime,
+                    "the job's processes could not be stopped".into(),
+                ),
                 (verdict, _, _) => verdict,
-            }
+            };
+            (verdict, Some(remains))
         }
     };
     // Job-printed values can reach these strings: redact them before they leave the attempt.
@@ -732,27 +756,61 @@ pub fn run(
             Event::Failed(*class)
         }
     };
-    summary.caches = job
-        .caches
-        .iter()
-        .zip(&costly)
-        .take(MAX_CACHE_RECORDS)
-        .map(|(attached, costly)| cache_record(attached, costly.is_some()))
-        .collect();
+    summary.caches = cache_figures(job, &costly);
     if let Some(book) = report.cost_book()
         && matches!(verdict, Verdict::Passed)
     {
         book.observe_run(&job.caches, summary.steps_ns.unwrap_or(0));
     }
+    let encoded = summary.encode();
+    let Some(remains) = remains else {
+        if !summary.caches.is_empty() {
+            report.cache_records(job.attempt, &summary.caches);
+        }
+        match encoded {
+            Ok(bytes) => report.finish(job.attempt, job.fence, event, bytes),
+            Err(_) => report.event(job.attempt, job.fence, event),
+        }
+        return (verdict, summary);
+    };
+    // Announced before the verdict, which lets the jobs that need this one start.
+    let sealing = report.seals().map(|seals| {
+        let entries = job
+            .caches
+            .iter()
+            .filter(|attached| remains.synced && cache_worthy(&verdict, attached.scope.class))
+            .map(|attached| attached.entry_dir(&root.join(sentinel_cache::CACHE_DIR)))
+            .collect();
+        seals.announce(job.attempt, job.context.run, &job.context.job_name, entries)
+    });
+    report.verdict(job.attempt, job.fence, event, encoded.ok());
+    let started = Instant::now();
+    let sealed = settle(root, job, &verdict, report, remains, cancel);
+    drop(sealing);
+    summary.settle_ns = ns(started);
+    summary.caches = cache_figures(job, &costly);
     if !summary.caches.is_empty() {
         report.cache_records(job.attempt, &summary.caches);
     }
-    match summary.encode() {
-        Ok(bytes) => report.finish(job.attempt, job.fence, event, bytes),
-        Err(_) => report.event(job.attempt, job.fence, event),
-    }
+    report.settled(
+        job.attempt,
+        job.fence,
+        Settlement {
+            caches: summary.caches.clone(),
+            settle_ns: summary.settle_ns,
+        },
+    );
     offer_caches(root, job, &sealed, remote.as_deref(), cancel);
     (verdict, summary)
+}
+
+fn cache_figures(job: &Job, costly: &[Option<sentinel_cache::Costly>]) -> Vec<CacheRecord> {
+    job.caches
+        .iter()
+        .zip(costly)
+        .take(MAX_CACHE_RECORDS)
+        .map(|(attached, costly)| cache_record(attached, costly.is_some()))
+        .collect()
 }
 
 /// Adds to what the summary says beside the verdict; an earlier note stays.
@@ -986,6 +1044,9 @@ fn prepare(
             checkout_began,
             &image,
             remote,
+            report.seals(),
+            job.runtime.overlays && matches!(isolation, Isolation::Container),
+            cancel,
         );
         if matches!(isolation, Isolation::Container) {
             checkout = date_sources(&job.caches, workspace.path());
@@ -1007,6 +1068,7 @@ fn prepare(
                     host: directory.files_dir.clone(),
                     container: SECRET_FILES_MOUNT.into(),
                     read_only: true,
+                    overlay: None,
                 });
             }
             if env {
@@ -1014,6 +1076,7 @@ fn prepare(
                     host: directory.env_dir.clone(),
                     container: SECRET_ENV_MOUNT.into(),
                     read_only: true,
+                    overlay: None,
                 });
             }
         }
@@ -1032,6 +1095,7 @@ fn prepare(
                 host: workspace.create_tmp()?,
                 container: podman::TMP_MOUNT.into(),
                 read_only: false,
+                overlay: None,
             });
         }
         let started = Instant::now();
@@ -1123,6 +1187,7 @@ fn join_checkout(co: &mut Option<CheckoutThread>, summary: &mut AttemptSummary) 
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn restore_caches(
     root: &Path,
     job: &mut Job,
@@ -1131,6 +1196,9 @@ fn restore_caches(
     checkout_began: SystemTime,
     image: &str,
     remote: Option<&dyn sentinel_cache::remote::Remote>,
+    seals: Option<&Seals>,
+    overlays: bool,
+    cancel: &Cancel,
 ) -> Vec<podman::Mount> {
     if declared.is_empty() {
         return Vec::new();
@@ -1150,6 +1218,7 @@ fn restore_caches(
     });
     let context = WorkerContext::new(&job.context, &job.spec, workspace);
     let cache_root = root.join(sentinel_cache::attach::ROOT_DIR);
+    let overlay = overlays.then(|| crate::workspace::overlays_beside(workspace));
     let env = sentinel_cache::restore::Context {
         cache_root: &cache_root,
         workspace,
@@ -1157,6 +1226,7 @@ fn restore_caches(
         backend: sentinel_cache::clone::detect(&cache_root),
         checkout_began,
         compiled: &[],
+        overlay: overlay.as_deref(),
     };
     let tenant = job.context.tenant;
     let platform = sentinel_cache::Platform {
@@ -1185,6 +1255,15 @@ fn restore_caches(
             .key
             .render(&context, sentinel_cache::attach::MAX_KEY_BYTES)
             .ok();
+        if let (Some(seals), Some(key)) = (seals, &key) {
+            let entry = scope.entry_dir(
+                &cache_root,
+                sentinel_cache::attach::entry_key(decl.class, key),
+            );
+            let needs = job.context.needs.iter().map(|(name, _)| name.as_str());
+            let until = Instant::now() + sentinel_cache::publish::CACHE_PUBLISH_TIMEOUT;
+            seals.wait(job.context.run, needs, &entry, until, cancel);
+        }
         Some(sentinel_cache::restore::restore_remote(
             env, decl, key, scope, &owner, remote,
         ))
@@ -1223,6 +1302,7 @@ fn restore_caches(
             host: t.dir.clone(),
             container: t.container.clone(),
             read_only: false,
+            overlay: t.overlay.clone(),
         })
         .collect()
 }
@@ -2041,27 +2121,40 @@ enum Prepared {
     },
 }
 
-#[allow(clippy::too_many_arguments)]
-fn finalize(
+/// What an attempt leaves behind when its verdict is decided.
+struct Remains {
+    workspace: Workspace,
+    sandbox: Option<Sandbox>,
+    sources: Option<Checkout>,
+    /// The declared trees were restored from a sealed result, so there is nothing to seal again.
+    served: bool,
+    /// The host has what the steps left. A cache sealed from a view that could not be brought back would hold a
+    /// truncated tree, so none is published then.
+    synced: bool,
+}
+
+/// Puts away what the job left, after its verdict: nothing here can change the outcome, and a crash costs a cache
+/// entry and leaves a workspace for the next start to remove.
+fn settle(
     root: &Path,
     job: &mut Job,
     verdict: &Verdict,
-    synced: bool,
     report: &dyn Report,
-    workspace: Workspace,
-    sandbox: Option<Sandbox>,
-    secret_directory: Option<SecretDirectory>,
-    sources: Option<Checkout>,
-    served: bool,
+    remains: Remains,
     cancel: &Cancel,
 ) -> Vec<SealedCache> {
-    // Stop the sandbox first: no job process may rewrite the views publication reads.
+    let Remains {
+        workspace,
+        sandbox,
+        sources,
+        served,
+        synced,
+    } = remains;
     if let Some(sandbox) = sandbox
         && let Err(error) = sandbox.destroy()
     {
         report.cleanup_failed(job.attempt, "sandbox", &error.to_string());
     }
-    drop(secret_directory);
     let sealed = if synced {
         let sources = sources
             .filter(|_| cache_worthy(verdict, Class::Compiler))
@@ -2070,13 +2163,11 @@ fn finalize(
     } else {
         Vec::new()
     };
-    // A served result is already sealed; re-sealing it would walk the trees it just restored to learn
-    // nothing. A result that ran is sealed here, over the same declared trees, for the next run.
+    // A result that ran is sealed here, over the declared trees, for the next run. A failed attempt seals none, so
+    // it leaves nothing a later run could mistake for a passing result.
     if synced && !served && cache_worthy(verdict, Class::Results) {
         publish_result(root, job, report, cancel);
     } else {
-        // A failed attempt seals no result: the entry it may have served is untouched, and a job that ran
-        // and failed leaves nothing a later run could mistake for a passing result.
         job.reuse_seal = None;
     }
     discard_workspace(report, job.attempt, workspace);
@@ -2447,6 +2538,9 @@ mod tests {
             SystemTime::now(),
             &image,
             None,
+            None,
+            false,
+            &Cancel::default(),
         );
 
         assert_eq!(job.caches.len(), 1);
@@ -2640,6 +2734,9 @@ mod tests {
             SystemTime::now(),
             &image,
             None,
+            None,
+            false,
+            &Cancel::default(),
         );
         fs::write(ws.join("vendor/lib"), b"new").unwrap();
         let notes = Notes::default();
@@ -2692,6 +2789,9 @@ mod tests {
             SystemTime::now(),
             &image,
             None,
+            None,
+            false,
+            &Cancel::default(),
         );
         let huge = fs::File::create(ws.join("vendor/lib")).unwrap();
         huge.set_len(BUDGET / 4 + 1).unwrap();
@@ -2773,6 +2873,9 @@ mod tests {
                 SystemTime::now(),
                 &image,
                 Some(&source),
+                None,
+                false,
+                &Cancel::default(),
             );
             assert_eq!(job.caches[0].outcome, want, "budget {budget}");
         }
@@ -2795,6 +2898,9 @@ mod tests {
             SystemTime::now(),
             &image,
             None,
+            None,
+            false,
+            &Cancel::default(),
         );
         fs::write(ws.join("vendor/lib"), b"new").unwrap();
         let notes = Notes::default();
@@ -2876,7 +2982,18 @@ mod tests {
         let mut run = |ws: &str, body: &str, build: bool, publish: &[Class]| {
             let began = SystemTime::now();
             let ws = built(temp.path(), ws, body);
-            restore_caches(&root, &mut job, &declared, &ws, began, &image, None);
+            restore_caches(
+                &root,
+                &mut job,
+                &declared,
+                &ws,
+                began,
+                &image,
+                None,
+                None,
+                false,
+                &Cancel::default(),
+            );
             let names: Vec<_> = job.caches.iter().map(|c| c.name.as_str()).collect();
             assert_eq!(names, ["out", "deps"], "declaration order is kept");
             let checkout = date_sources(&job.caches, &ws).unwrap();
@@ -2922,12 +3039,34 @@ mod tests {
         let declared = job.spec.pipeline.jobs[0].spec.cache.clone();
         let image = format!("example.test/i@{}", job.digest);
         let now = SystemTime::now();
-        restore_caches(&root, &mut job, &declared, &ws, now, &image, None);
+        restore_caches(
+            &root,
+            &mut job,
+            &declared,
+            &ws,
+            now,
+            &image,
+            None,
+            None,
+            false,
+            &Cancel::default(),
+        );
         fs::write(ws.join("vendor/lib"), b"half an install").unwrap();
         let (notes, flag) = (Notes::default(), Cancel::default());
         let failed = Verdict::Failed(FailureClass::CommandFailed, String::new());
         assert!(publish_caches(&root, &mut job, &failed, None, &notes, &flag).is_empty());
-        restore_caches(&root, &mut job, &declared, &ws, now, &image, None);
+        restore_caches(
+            &root,
+            &mut job,
+            &declared,
+            &ws,
+            now,
+            &image,
+            None,
+            None,
+            false,
+            &Cancel::default(),
+        );
         assert_eq!(
             job.caches[0].outcome,
             sentinel_cache::Outcome::Miss(sentinel_cache::Miss::Absent)
@@ -2951,6 +3090,9 @@ mod tests {
             SystemTime::now(),
             &image,
             None,
+            None,
+            false,
+            &Cancel::default(),
         );
         let attached = &mut job.caches[0];
         attached.outcome = sentinel_cache::Outcome::Hit(Box::new(sentinel_cache::Hit {
@@ -3183,6 +3325,9 @@ mod tests {
             SystemTime::now(),
             &image,
             None,
+            None,
+            false,
+            &Cancel::default(),
         );
 
         assert_eq!(job.caches.len(), 1);

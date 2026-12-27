@@ -67,6 +67,7 @@ fn target(dir: PathBuf) -> Target {
         dir,
         container: "/workspace/view".to_owned(),
         mount: false,
+        overlay: None,
     }
 }
 
@@ -95,6 +96,7 @@ fn env<'a>(root: &'a Path, ws: &'a Path) -> Context<'a> {
         backend: clone::detect(root),
         checkout_began: std::time::SystemTime::now(),
         compiled: &[],
+        overlay: None,
     }
 }
 

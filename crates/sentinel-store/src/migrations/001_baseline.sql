@@ -1290,7 +1290,9 @@ END;
 -- What placement reads is copied here from the spec when the run is created, so the queue never decodes one. state_code 0
 -- blocked, 1 queued, 2 leased, 3 preparing, 4 running, 5 finalizing, then 16 passed, 17 skipped, 18 canceled, 19 timed
 -- out, 20 failed, 21 failed by the infrastructure. The image columns are written once: every attempt runs the
--- same bytes. runtime holds the capability bits the job asks for.
+-- same bytes. runtime holds the capability bits the job asks for. repeatable says the pipeline allows its steps to run
+-- twice, lost_reruns how often it ran again after an infrastructure fault since it was last put to work, lost_worker which
+-- worker lost it.
 CREATE TABLE jobs(
     id BLOB PRIMARY KEY NOT NULL CHECK(length(id) = 16),
     tenant_id BLOB NOT NULL REFERENCES tenants(id),
@@ -1326,6 +1328,9 @@ CREATE TABLE jobs(
     locks INTEGER NOT NULL DEFAULT 0 CHECK(locks >= 0),
     lock_wait TEXT CHECK(lock_wait IS NULL OR length(lock_wait) BETWEEN 1 AND 128),
     usual_ms INTEGER CHECK(usual_ms IS NULL OR usual_ms >= 0),
+    repeatable INTEGER NOT NULL DEFAULT 0 CHECK(repeatable IN (0, 1)),
+    lost_reruns INTEGER NOT NULL DEFAULT 0 CHECK(lost_reruns >= 0),
+    lost_worker BLOB CHECK(lost_worker IS NULL OR length(lost_worker) = 16),
     UNIQUE(run_id, name)
 ) WITHOUT ROWID;
 CREATE INDEX jobs_by_run ON jobs(run_id);
@@ -1401,7 +1406,8 @@ CREATE TABLE resource_locks(
     PRIMARY KEY(tenant_id, name)
 ) WITHOUT ROWID;
 
--- The attempt is the reservation: until released_ms is set it holds its share of the worker. log_state 0 pending,
+-- An attempt is over at released_ms: nothing more is accepted from it. The attempt is also the reservation, and the
+-- machine may still be putting away what it left, so it holds its share of the worker until freed_ms. log_state 0 pending,
 -- 1 incomplete, 2 complete.
 CREATE TABLE attempts(
     id BLOB PRIMARY KEY NOT NULL CHECK(length(id) = 16),
@@ -1415,6 +1421,8 @@ CREATE TABLE attempts(
     offered_ms INTEGER NOT NULL DEFAULT 0,
     acked_ms INTEGER,
     released_ms INTEGER,
+    freed_ms INTEGER,
+    failure_class INTEGER,
     summary BLOB CHECK(summary IS NULL OR length(summary) <= 32768),
     log_state INTEGER NOT NULL DEFAULT 0 CHECK(log_state IN (0, 1, 2)),
     disk_bytes INTEGER NOT NULL DEFAULT 0 CHECK(disk_bytes >= 0),
@@ -1425,12 +1433,12 @@ CREATE TABLE attempts(
     UNIQUE(job_id, fence)
 ) WITHOUT ROWID;
 CREATE INDEX attempts_pending_ack ON attempts(offered_ms) WHERE acked_ms IS NULL AND released_ms IS NULL;
-CREATE INDEX attempts_held_by_lease ON attempts(lease_until_ms) WHERE released_ms IS NULL;
+CREATE INDEX attempts_held_by_lease ON attempts(lease_until_ms) WHERE freed_ms IS NULL;
 CREATE INDEX attempts_held_by_worker ON attempts(worker_id, cpu_millis, memory_bytes, disk_bytes)
-    WHERE released_ms IS NULL;
+    WHERE freed_ms IS NULL;
 -- What a worker ran in a stretch of time.
 CREATE INDEX attempts_released_by_worker ON attempts(worker_id, released_ms) WHERE released_ms IS NOT NULL;
-CREATE INDEX attempts_held_by_repo ON attempts(tenant_id, repo_id, cpu_millis) WHERE released_ms IS NULL;
+CREATE INDEX attempts_held_by_repo ON attempts(tenant_id, repo_id, cpu_millis) WHERE freed_ms IS NULL;
 CREATE INDEX attempts_log_unstamped ON attempts(released_ms)
     WHERE released_ms IS NOT NULL AND log_expires_ms IS NULL;
 CREATE INDEX attempts_log_expiry ON attempts(log_expires_ms)
@@ -1461,8 +1469,11 @@ CREATE TRIGGER attempt_update BEFORE UPDATE ON attempts BEGIN
         NEW.offered_ms != OLD.offered_ms OR
         (OLD.acked_ms IS NOT NULL AND NEW.acked_ms IS NOT OLD.acked_ms) OR
         (OLD.released_ms IS NOT NULL AND NEW.released_ms IS NOT OLD.released_ms) OR
-        (OLD.released_ms IS NOT NULL AND NEW.lease_until_ms != OLD.lease_until_ms) OR
-        (OLD.summary IS NOT NULL AND NEW.summary IS NOT OLD.summary) OR
+        (OLD.freed_ms IS NOT NULL AND NEW.freed_ms IS NOT OLD.freed_ms) OR
+        (OLD.released_ms IS NOT NULL AND NEW.failure_class IS NOT OLD.failure_class) OR
+        (NEW.freed_ms IS NOT NULL AND NEW.released_ms IS NULL) OR
+        (OLD.freed_ms IS NOT NULL AND NEW.lease_until_ms != OLD.lease_until_ms) OR
+        (OLD.summary IS NOT NULL AND OLD.freed_ms IS NOT NULL AND NEW.summary IS NOT OLD.summary) OR
         NEW.log_state < OLD.log_state OR
         (OLD.log_expired_ms IS NOT NULL AND NEW.log_expired_ms IS NOT OLD.log_expired_ms);
 END;
