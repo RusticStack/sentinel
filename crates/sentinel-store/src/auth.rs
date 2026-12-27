@@ -708,6 +708,8 @@ fn keep_the_owner(tx: &Transaction<'_>, tenant: TenantId, user: UserId) -> Resul
     Ok(())
 }
 
+/// Resolves a name only among the tenant's own members, so the member routes do not tell which accounts exist. Adding
+/// somebody by `usr_` identifier is the one exception: that it worked cannot be hidden from whoever holds the identifier.
 pub fn resolve_member(conn: &Connection, tenant: TenantId, text: &str) -> Result<UserId> {
     if let Ok(user) = text.parse::<UserId>() {
         return Ok(user);
@@ -1048,6 +1050,7 @@ fn bounded_text(value: &str, max: usize, field: &'static str) -> Result<()> {
 pub mod provisioning {
     use super::*;
 
+    /// Admits whoever it is given, platform administrators included: no route may lead here.
     pub fn insert_human(
         tx: &Transaction<'_>,
         user: UserId,

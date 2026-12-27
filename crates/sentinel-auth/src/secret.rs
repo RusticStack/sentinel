@@ -11,6 +11,7 @@ impl Secret {
     pub const LEN: usize = 32;
     pub const TEXT_LEN: usize = Secret::LEN * 2;
 
+    /// Panics when the system has no entropy: a guessable credential is worse than a stopped process.
     pub fn generate() -> Secret {
         let mut bytes = [0u8; Secret::LEN];
         getrandom::fill(&mut bytes).expect("operating system entropy");

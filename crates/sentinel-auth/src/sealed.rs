@@ -16,6 +16,7 @@ const MAGIC: &[u8; 8] = b"SNTLKEY2";
 const MAX_KEYS: usize = 32;
 const MAX_KEY_FILE: usize = 13 + MAX_KEYS * 36;
 const TAG_LEN: usize = 16;
+/// Changing it makes every retained retry record of a secret write unusable; no sealed value depends on it.
 const FINGERPRINT_CONTEXT: &str = "sentinel 2026-09-26 stored request fingerprint v1";
 const LINK_CONTEXT: &str = "sentinel 2026-11-19 short-lived download link v1";
 

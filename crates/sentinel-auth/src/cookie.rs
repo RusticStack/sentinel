@@ -9,6 +9,8 @@ pub const CSRF_HEADER: &str = "x-sentinel-csrf";
 
 const ATTRIBUTES: &str = "; Path=/; Secure; HttpOnly; SameSite=Strict";
 
+/// `Lax`, because the provider's redirect back is a cross-site navigation, on which a `Strict` cookie is not sent. It
+/// authenticates no request.
 const SIGN_IN_ATTRIBUTES: &str = "; Path=/; Secure; HttpOnly; SameSite=Lax";
 
 pub fn issue(name: &str, secret: &Secret, max_age_secs: u32) -> String {

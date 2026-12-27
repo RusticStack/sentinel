@@ -48,7 +48,7 @@ Without `jobs` the preview takes every movable job except those with a `delivers
 
 ## The pull request
 
-`POST …/workflows/pull-request` takes the commit that was previewed and the jobs to move. It needs a [step-up](step-up.md), runner mode on, a private repository (runner mode serves no other), and three permissions the App is not created with ([GitHub App](github-app.md#the-runner-label-pull-request)).
+`POST …/workflows/pull-request` takes the commit that was previewed and the jobs to move. It needs a [step-up](accounts.md#confirm-it-is-you), runner mode on, a private repository (runner mode serves no other), and three permissions the App is not created with ([GitHub App](github-app.md#the-runner-label-pull-request)).
 
 - The change is one commit on `sentinel/runner-labels`, made from the default branch as it is now. The default branch is never written.
 - If the default branch's workflows are not the ones previewed, the answer is `stale` and nothing is written. Other files moving on does not matter.

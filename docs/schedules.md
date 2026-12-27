@@ -14,7 +14,7 @@ run does not ([checks](checks.md)). Two consequences follow from having no
 authenticated delivery behind it, and both are deliberate: its cache trust is
 `unprotected`, so it reads no `protected` cache scope, and it may receive no
 secrets — the same rule a manual dispatch follows
-([secrets](secrets.md#who-may-cause-a-delivery)). A pipeline that needs a secret
+([secrets](secrets.md#which-runs-get-secrets)). A pipeline that needs a secret
 cannot be driven by a schedule today.
 
 ## UTC only, and what that means for local time
@@ -156,7 +156,7 @@ same way a missed gap is), and moves the cursor past it. Reactivating the tenant
 resumes at the next occurrence; the suspended window is not replayed, and it is
 not counted as missed — the reason it did not run is recorded, so an operator
 reading the row sees a suspension, not a controller outage
-([tenancy](tenancy.md)).
+([tenancy](accounts.md#organizations)).
 
 ## What the schedule lane is, and is not
 
