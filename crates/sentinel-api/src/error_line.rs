@@ -13,15 +13,24 @@ pub(crate) enum States {
     Consequence,
 }
 
-pub(crate) fn of(line: &[u8]) -> Option<States> {
+/// What is seen of a line on a terminal, up to a bound.
+pub(crate) fn readable(line: &[u8]) -> String {
+    let line = seen(line);
+    plain(&line[..line.len().min(READ_BYTES)])
+}
+
+fn seen(line: &[u8]) -> &[u8] {
     let line = line.trim_ascii();
     // A progress bar is overwritten in place: what is seen is what came last.
-    let line = match line.iter().rposition(|b| *b == b'\r') {
+    match line.iter().rposition(|b| *b == b'\r') {
         Some(at) => &line[at + 1..],
         None => line,
-    };
-    let whole = line.len() <= READ_BYTES;
-    let text = plain(&line[..line.len().min(READ_BYTES)]);
+    }
+}
+
+pub(crate) fn of(line: &[u8]) -> Option<States> {
+    let whole = seen(line).len() <= READ_BYTES;
+    let text = readable(line);
     let text = after_time(text.trim());
     if consequence(text) {
         return Some(States::Consequence);

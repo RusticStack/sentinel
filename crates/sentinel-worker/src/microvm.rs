@@ -1313,6 +1313,7 @@ pub struct Vm {
     guest: GuestImageRecord,
     start: StartReport,
     child: Mutex<Child>,
+    console: Console,
     client: Client,
     env: Vec<(String, String)>,
     user: String,
@@ -1382,17 +1383,13 @@ impl Plan<'_> {
         snapshot: Option<&Path>,
         tap: Option<(&str, bool)>,
         args: &[OsString],
-    ) -> Result<Child> {
+    ) -> Result<Vmm> {
         net::install(
             dir,
             tap.map(|(rules, _)| rules),
             tap.is_some_and(|(_, uplink)| uplink),
         )?;
-        let console = fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .mode(0o600)
-            .open(dir.join("console.log"))?;
+        let (console, output) = Console::open()?;
         // Held by `systemd-run` until the launch script runs in the scope and lets go of its input. Killed before
         // that, this worker leaves a process no scope names yet ([`stop_vm`]).
         let launching = fs::File::open(net::launch_script(dir))?;
@@ -1416,36 +1413,36 @@ impl Plan<'_> {
             .arg(&self.setup.firecracker)
             .args(args)
             .stdin(launching)
-            .stdout(console.try_clone()?)
-            .stderr(console);
-        command
+            .stdout(output.try_clone()?)
+            .stderr(output);
+        let child = command
             .spawn()
-            .map_err(|e| Error::Preparation(format!("firecracker: {e}")))
+            .map_err(|e| Error::Preparation(format!("firecracker: {e}")))?;
+        Ok(Vmm { child, console })
     }
 
     /// Connects to the guest agent of a VMM just started in `dir`; a VMM that ends or a cancel stops the wait
     /// and the VM with it.
-    fn await_agent(&self, child: &mut Child, dir: &Path, unit: &str) -> Result<Client> {
+    fn await_agent(&self, vmm: &mut Vmm, dir: &Path, unit: &str) -> Result<Client> {
         let deadline = Instant::now() + BOOT_TIMEOUT;
         let client = connect(&dir.join("vsock.sock"), deadline, &mut || {
-            matches!(child.try_wait(), Ok(None)) && !self.cancel.load(Ordering::Acquire)
+            matches!(vmm.child.try_wait(), Ok(None)) && !self.cancel.load(Ordering::Acquire)
         });
         client.map_err(|e| {
-            let tail = console_tail(dir);
-            kill_vmm(child, unit);
+            kill_vmm(&mut vmm.child, unit);
             if self.cancel.load(Ordering::Acquire) {
                 return canceled_start();
             }
-            Error::Preparation(format!("{e}; console: {tail}"))
+            Error::Preparation(format!("{e}; console: {}", vmm.console.tail()))
         })
     }
 
     /// The cold boot: the pinned kernel, the initramfs, the image and a fresh scratch disk.
-    fn cold(&self) -> Result<(Child, Client)> {
+    fn cold(&self) -> Result<(Vmm, Client)> {
         scratch_disk(&self.dir.join("scratch.ext4"), self.shape.scratch_bytes)?;
         self.write_config(self.dir)?;
         let rules = self.rules()?;
-        let mut child = self.spawn(
+        let mut vmm = self.spawn(
             self.dir,
             self.unit,
             self.limits,
@@ -1458,8 +1455,8 @@ impl Plan<'_> {
                 JAIL_CONFIG.into(),
             ],
         )?;
-        let client = self.await_agent(&mut child, self.dir, self.unit)?;
-        Ok((child, client))
+        let client = self.await_agent(&mut vmm, self.dir, self.unit)?;
+        Ok((vmm, client))
     }
 
     /// The VMM's configuration and CPU template, as files of the VM directory (the chroot).
@@ -1474,7 +1471,7 @@ impl Plan<'_> {
 
     /// The warm start. `Ok(None)` when no snapshot is usable right now and the VM should boot cold without
     /// it being a failure (another attempt is building the snapshot, or a build failed lately).
-    fn warm(&self, report: &mut StartReport) -> Result<Option<(Child, Client)>> {
+    fn warm(&self, report: &mut StartReport) -> Result<Option<(Vmm, Client)>> {
         let rootfs_id = snapshot::file_identity(&self.guest.rootfs)?;
         let image_key = self
             .guest
@@ -1585,7 +1582,7 @@ impl Plan<'_> {
             memory_bytes: self.shape.mib << 20,
             ..self.limits
         };
-        let mut child = self.spawn(
+        let mut vmm = self.spawn(
             dir,
             unit,
             limits,
@@ -1599,7 +1596,7 @@ impl Plan<'_> {
             ],
         )?;
         let saved = (|| -> Result<()> {
-            let client = self.await_agent(&mut child, dir, unit)?;
+            let client = self.await_agent(&mut vmm, dir, unit)?;
             // The snapshot holds no connection: the host side closes its own and the guest sees the end.
             client.close();
             thread::sleep(Duration::from_millis(20));
@@ -1624,7 +1621,7 @@ impl Plan<'_> {
             )?;
             Ok(())
         })();
-        kill_vmm(&mut child, unit);
+        kill_vmm(&mut vmm.child, unit);
         saved?;
         stop_unit(OsStr::new(SYSTEMCTL), unit)?;
         let staged = snapshot::staging(self.root, name, &builder.to_string())?;
@@ -1643,10 +1640,10 @@ impl Plan<'_> {
 
     /// Restores a VM from `snap`: the snapshot's scratch disk cloned for this attempt, the image bound into its chroot, a VMM
     /// with no configuration that loads the snapshot, then the agent told the time and given fresh entropy.
-    fn restore(&self, snap: &snapshot::Snapshot) -> Result<(Child, Client)> {
+    fn restore(&self, snap: &snapshot::Snapshot) -> Result<(Vmm, Client)> {
         snapshot::clone_file(&snap.scratch, &self.dir.join("scratch.ext4"))?;
         let rules = self.rules()?;
-        let mut child = self.spawn(
+        let mut vmm = self.spawn(
             self.dir,
             self.unit,
             self.limits,
@@ -1655,7 +1652,7 @@ impl Plan<'_> {
             &["--api-sock".into(), JAIL_API.into()],
         )?;
         let resumed = (|| -> Result<Client> {
-            self.await_api(&mut child)?;
+            self.await_api(&mut vmm)?;
             fcapi::call(
                 &self.dir.join("api.sock"),
                 "PUT",
@@ -1667,7 +1664,7 @@ impl Plan<'_> {
                 })),
                 RESTORE_TIMEOUT,
             )?;
-            let client = self.await_agent(&mut child, self.dir, self.unit)?;
+            let client = self.await_agent(&mut vmm, self.dir, self.unit)?;
             let mut entropy = vec![0u8; 64];
             fs::File::open("/dev/urandom")?.read_exact(&mut entropy)?;
             let now = SystemTime::now()
@@ -1681,16 +1678,16 @@ impl Plan<'_> {
             Ok(client)
         })();
         match resumed {
-            Ok(client) => Ok((child, client)),
+            Ok(client) => Ok((vmm, client)),
             Err(e) => {
-                kill_vmm(&mut child, self.unit);
+                kill_vmm(&mut vmm.child, self.unit);
                 Err(e)
             }
         }
     }
 
     /// Waits for the restored VMM's API socket to accept a connection.
-    fn await_api(&self, child: &mut Child) -> Result<()> {
+    fn await_api(&self, vmm: &mut Vmm) -> Result<()> {
         let api = self.dir.join("api.sock");
         let deadline = Instant::now() + RESTORE_TIMEOUT;
         loop {
@@ -1700,10 +1697,10 @@ impl Plan<'_> {
             if self.cancel.load(Ordering::Acquire) {
                 return Err(canceled_start());
             }
-            if !matches!(child.try_wait(), Ok(None)) {
+            if !matches!(vmm.child.try_wait(), Ok(None)) {
                 return Err(Error::Preparation(format!(
                     "the VMM ended before its API was up; console: {}",
-                    console_tail(self.dir)
+                    vmm.console.tail()
                 )));
             }
             if Instant::now() >= deadline {
@@ -1845,7 +1842,7 @@ impl Vm {
                 }
             }
         }
-        let (child, client) = match launched {
+        let (vmm, client) = match launched {
             Some(started) => started,
             None => plan.cold()?,
         };
@@ -1856,7 +1853,8 @@ impl Vm {
             unit,
             guest: guest.record,
             start: report,
-            child: Mutex::new(child),
+            child: Mutex::new(vmm.child),
+            console: vmm.console,
             client,
             env: guest.env,
             user: guest.user,
@@ -2005,7 +2003,7 @@ impl Vm {
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
                     return Err(Error::Runtime(format!(
                         "the guest agent closed the connection; console: {}",
-                        console_tail(&self.dir)
+                        self.console.tail()
                     )));
                 }
             }
@@ -2405,12 +2403,64 @@ fn scratch_disk(path: &Path, bytes: u64) -> Result<()> {
     Ok(())
 }
 
-/// The last lines the VMM and the launch scripts wrote to the VM's console log: one line is rarely enough to
-/// say why a VM did not come up (`mount` and `nft` print their reason before their last line).
-fn console_tail(dir: &Path) -> String {
-    let text = fs::read(dir.join("console.log")).unwrap_or_default();
-    let start = text.len().saturating_sub(2048);
-    let text = String::from_utf8_lossy(&text[start..]);
+struct Vmm {
+    child: Child,
+    console: Console,
+}
+
+const CONSOLE_BYTES: usize = 2 << 10;
+/// Between two reads, so that a guest that writes to its console without end waits for the worker and not the other way
+/// round.
+const CONSOLE_PACE: Duration = Duration::from_millis(5);
+
+/// The end of what the VMM and the launch scripts print and the guest writes to its serial port. It stays in memory: the
+/// job can open that port, and a file would grow for as long as it writes.
+struct Console {
+    text: Arc<Mutex<Vec<u8>>>,
+    reader: thread::JoinHandle<()>,
+}
+
+impl Console {
+    fn open() -> io::Result<(Console, io::PipeWriter)> {
+        let (mut from, to) = io::pipe()?;
+        let text = Arc::new(Mutex::new(Vec::new()));
+        let kept = Arc::clone(&text);
+        let reader = thread::Builder::new()
+            .name("sentinel-vm-console".into())
+            .spawn(move || {
+                let mut bytes = [0; 16 << 10];
+                loop {
+                    let read = match from.read(&mut bytes) {
+                        Ok(0) => return,
+                        Ok(read) => read,
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(_) => return,
+                    };
+                    {
+                        let mut kept = kept.lock().unwrap_or_else(|p| p.into_inner());
+                        kept.extend_from_slice(&bytes[..read]);
+                        let over = kept.len().saturating_sub(CONSOLE_BYTES);
+                        kept.drain(..over);
+                    }
+                    thread::sleep(CONSOLE_PACE);
+                }
+            })?;
+        Ok((Console { text, reader }, to))
+    }
+
+    /// The last lines: one is rarely enough to say why a VM did not come up (`mount` and `nft` print their reason
+    /// before their last line). Asked when the VM has ended or is about to, so its last words are waited for.
+    fn tail(&self) -> String {
+        let until = Instant::now() + Duration::from_millis(200);
+        while !self.reader.is_finished() && Instant::now() < until {
+            thread::sleep(CONSOLE_PACE);
+        }
+        last_lines(&self.text.lock().unwrap_or_else(|p| p.into_inner()))
+    }
+}
+
+fn last_lines(text: &[u8]) -> String {
+    let text = String::from_utf8_lossy(text);
     let mut lines: Vec<String> = text
         .lines()
         .rev()
@@ -2638,7 +2688,7 @@ fn listed_units(systemctl: &OsStr, root: &Path) -> Result<Vec<AttemptId>> {
 }
 
 /// Startup reconciliation: every VM this data root left behind, whether it has a directory, a scope or both,
-/// is stopped and its files (scratch disk, console log, sockets) removed. The count of VMs removed. A host that
+/// is stopped and its files (scratch disk, sockets) removed. The count of VMs removed. A host that
 /// never ran a microVM (no `microvm` directory) is not asked about scopes at all.
 pub fn reconcile(root: &Path) -> Result<usize> {
     reconcile_with(OsStr::new(SYSTEMCTL), root)
@@ -3566,10 +3616,29 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_console_keeps_the_last_lines_of_a_flood() {
+        let (console, mut output) = Console::open().unwrap();
+        for _ in 0..64 {
+            output.write_all(&[b'x'; 4096]).unwrap();
+        }
+        output
+            .write_all(b"\nmount: no such device\nboot failed\n")
+            .unwrap();
+        drop(output);
+        while !console.reader.is_finished() {
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(console.text.lock().unwrap().len() <= CONSOLE_BYTES);
+        let tail = console.tail();
+        assert!(tail.contains("mount: no such device"), "{tail}");
+        assert!(tail.contains("boot failed"), "{tail}");
+    }
+
     fn vm_files(root: &Path, attempt: AttemptId) -> PathBuf {
         let dir = vm_dir(root, attempt);
         fs::create_dir_all(&dir).unwrap();
-        for file in ["scratch.ext4", "console.log", "vm.json"] {
+        for file in ["scratch.ext4", "vm.json"] {
             fs::write(dir.join(file), b"x").unwrap();
         }
         dir
@@ -3616,7 +3685,7 @@ mod tests {
         );
         assert!(
             !dir.exists(),
-            "the scratch disk and console log go with the VM's directory"
+            "the scratch disk goes with the VM's directory"
         );
         assert!(owned(&root).is_empty());
         let calls = systemctl.calls();
