@@ -31,6 +31,9 @@ use sentinel_store::{
 };
 use serde_json::{Value, json};
 
+#[path = "support/served.rs"]
+mod served;
+
 const PASSWORD: &str = "an acceptable member password";
 const PIPELINE: &str = "schema: 1
 on: [push]
@@ -69,6 +72,7 @@ fn send(
         "GET" => agent.get(&url).force_send_body(),
         "POST" => agent.post(&url),
         "PUT" => agent.put(&url),
+        "PATCH" => agent.patch(&url),
         "DELETE" => agent.delete(&url).force_send_body(),
         other => unreachable!("{other}"),
     };
@@ -373,7 +377,11 @@ fn deployment() -> Deployment {
         github_webhook_secret: None,
         intake: None,
         public_url: None,
-        github_sign_in: None,
+        github_sign_in: Some(sentinel_api::GithubSignIn {
+            client_id: "Iv1.0123456789abcdef".into(),
+            client_secret: "not-a-real-secret".into(),
+            endpoints: sentinel_github::oauth::Endpoints::github(),
+        }),
         trusted_proxies: sentinel_api::TrustedProxy::loopback(),
     })
     .unwrap();
@@ -1200,6 +1208,10 @@ fn a_sign_in_name_is_never_resolved_outside_the_tenant() {
 }
 
 fn session(d: &Deployment, username: &str) -> (String, String) {
+    session_with(d, username, PASSWORD)
+}
+
+fn session_with(d: &Deployment, username: &str, password: &str) -> (String, String) {
     let agent = ureq::Agent::new_with_config(
         ureq::Agent::config_builder()
             .http_status_as_error(false)
@@ -1210,7 +1222,7 @@ fn session(d: &Deployment, username: &str) -> (String, String) {
         .post(&format!("{}/api/v1/login", d.base))
         .header("content-type", "application/json")
         .send(
-            json!({ "username": username, "password": PASSWORD })
+            json!({ "username": username, "password": password })
                 .to_string()
                 .as_bytes(),
         )
@@ -1410,4 +1422,523 @@ fn setup_and_registration_say_the_same_thing_to_everyone() {
     let fresh = signup("never-seen@example.com");
     assert_eq!(first, again);
     assert_eq!(first, fresh);
+}
+
+/// The least that opens a route.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Who {
+    /// No credential, or one the route checks itself: a signature, a secret, a link.
+    Anybody,
+    /// Any account. What it answers is the caller's own, or nobody's.
+    SignedIn,
+    /// Belonging to the organization, or reading the repository.
+    Reader,
+    /// Starting and stopping runs, or changing secrets, in a repository.
+    Operator,
+    OrgAdmin,
+    /// The same, in a session that proved itself again.
+    OrgAdminAgain,
+    Platform,
+    PlatformAgain,
+}
+
+/// Who may call each route. A new route has no place here until somebody decides that.
+const ACCESS: &[(Who, &[&str])] = &[
+    (
+        Who::Anybody,
+        &[
+            "GET /.well-known/oauth-authorization-server",
+            "GET /.well-known/oauth-protected-resource/api/v1",
+            "GET /.well-known/oauth-protected-resource/mcp",
+            "GET /oauth/authorize",
+            "POST /oauth/authorize",
+            "POST /oauth/token",
+            "POST /oauth/revoke",
+            "POST /oauth/register",
+            "POST /oauth/device_authorization",
+            "GET /device",
+            "POST /device",
+            "GET /auth/github/start",
+            "GET /auth/github/callback",
+            "GET /auth/github/finish",
+            "GET /dl/{}",
+            "GET /api/v1/health",
+            "GET /api/v1/ready",
+            "POST /api/v1/hooks/github",
+            "POST /api/v1/intake/{}",
+            "GET /api/v1/worker/install.sh",
+            "GET /api/v1/worker/release",
+            "GET /api/v1/worker/releases/{}",
+            "POST /api/v1/worker-enrollments/inspect",
+            "POST /api/v1/worker-enrollments/redeem",
+            "POST /api/v1/login",
+            "POST /api/v1/register",
+            "POST /api/v1/email/verify",
+            "POST /api/v1/email/resend",
+            "GET /api/v1/setup",
+            "POST /api/v1/setup",
+            "POST /api/v1/setup/mail-test",
+        ],
+    ),
+    (
+        Who::SignedIn,
+        &[
+            "GET /mcp",
+            "POST /mcp",
+            "DELETE /mcp",
+            "GET /api/v1/version",
+            "POST /api/v1/logout",
+            "GET /api/v1/me",
+            "GET /api/v1/me/security",
+            "POST /api/v1/me/email",
+            "POST /api/v1/me/email/resend",
+            "POST /api/v1/step-up",
+            "POST /api/v1/password",
+            "POST /api/v1/mfa/enroll",
+            "POST /api/v1/mfa/enroll/confirm",
+            "POST /api/v1/mfa/recovery-codes",
+            "POST /api/v1/identities/github/link",
+            "POST /api/v1/invitations/accept",
+            "POST /api/v1/orgs",
+            "GET /api/v1/grants",
+            "DELETE /api/v1/grants/{}",
+            "GET /api/v1/tenants",
+            "GET /api/v1/runs",
+            "GET /api/v1/runs/histogram",
+            "GET /api/v1/repositories/summary",
+            "GET /api/v1/github/app",
+            "POST /api/v1/github/app/installation",
+        ],
+    ),
+    (
+        Who::Reader,
+        &[
+            "GET /api/v1/workers",
+            "GET /api/v1/workers/{}/jobs",
+            "GET /api/v1/queue",
+            "GET /api/v1/tenants/{}/settings",
+            "GET /api/v1/tenants/{}/sync",
+            "GET /api/v1/tenants/{}/runner-mode",
+            "GET /api/v1/tenants/{}/repos",
+            "GET /api/v1/tenants/{}/repos/{}/source",
+            "GET /api/v1/tenants/{}/repos/{}/deliveries",
+            "GET /api/v1/tenants/{}/repos/{}/runs",
+            "GET /api/v1/tenants/{}/repos/{}/durations",
+            "GET /api/v1/tenants/{}/repos/{}/compare",
+            "GET /api/v1/tenants/{}/repos/{}/flakes",
+            "GET /api/v1/tenants/{}/repos/{}/logs/search",
+            "GET /api/v1/tenants/{}/objects/{}",
+            "GET /api/v1/tenants/{}/secrets",
+            "GET /api/v1/tenants/{}/secrets/{}",
+            "GET /api/v1/tenants/{}/secret-bindings",
+            "GET /api/v1/runs/{}",
+            "GET /api/v1/runs/{}/events",
+            "GET /api/v1/runs/{}/wait",
+            "GET /api/v1/runs/{}/pipeline",
+            "GET /api/v1/runs/{}/sources",
+            "GET /api/v1/runs/{}/artifacts",
+            "GET /api/v1/runs/{}/artifacts/{}",
+            "GET /api/v1/runs/{}/artifacts/{}/archive",
+            "GET /api/v1/runs/{}/artifacts/{}/preview",
+            "POST /api/v1/runs/{}/artifacts/{}/link",
+            "GET /api/v1/attempts/{}/logs",
+            "GET /api/v1/attempts/{}/logs/stream",
+            "GET /api/v1/attempts/{}/logs/search",
+            "GET /api/v1/attempts/{}/logs/outline",
+            "GET /api/v1/attempts/{}/steps",
+            "GET /api/v1/attempts/{}/summary",
+            "GET /api/v1/attempts/{}/failure",
+            "GET /api/v1/attempts/{}/evidence",
+            "GET /api/v1/attempts/{}/source",
+        ],
+    ),
+    (
+        Who::Operator,
+        &[
+            "POST /api/v1/tenants/{}/repos/{}/runs",
+            "POST /api/v1/runs/{}/cancel",
+            "POST /api/v1/runs/{}/rerun",
+            "POST /api/v1/runs/{}/artifacts",
+            "POST /api/v1/jobs/{}/cancel",
+            "POST /api/v1/jobs/{}/rerun",
+            "POST /api/v1/tenants/{}/uploads",
+            "GET /api/v1/uploads/{}",
+            "PUT /api/v1/uploads/{}",
+            "POST /api/v1/uploads/{}/commit",
+            "DELETE /api/v1/uploads/{}",
+            "PUT /api/v1/tenants/{}/secrets/{}",
+            "DELETE /api/v1/tenants/{}/secrets/{}",
+            "POST /api/v1/tenants/{}/secrets/import",
+            "POST /api/v1/tenants/{}/secrets/{}/versions/{}/revoke",
+            "GET /api/v1/tenants/{}/secrets/{}/allow",
+            "PUT /api/v1/tenants/{}/secrets/{}/allow",
+            "DELETE /api/v1/tenants/{}/secrets/{}/allow",
+            "PUT /api/v1/tenants/{}/secret-bindings/{}",
+            "DELETE /api/v1/tenants/{}/secret-bindings/{}",
+        ],
+    ),
+    (
+        Who::OrgAdmin,
+        &[
+            "PUT /api/v1/runs/{}/artifacts/{}/pin",
+            "DELETE /api/v1/runs/{}/artifacts/{}/pin",
+            "POST /api/v1/tenants/{}/repos",
+            "DELETE /api/v1/tenants/{}/repos/{}/source",
+            "DELETE /api/v1/tenants/{}/repos/{}/source/hook-token",
+            "GET /api/v1/tenants/{}/repos/{}/pipeline",
+            "GET /api/v1/tenants/{}/repos/{}/workflows",
+            "POST /api/v1/tenants/{}/repos/{}/workflows/preview",
+            "PUT /api/v1/tenants/{}/repos/{}/grants/{}",
+            "PUT /api/v1/tenants/{}/repos/{}/storage",
+            "GET /api/v1/tenants/{}/github/installations",
+            "PUT /api/v1/tenants/{}/github/installations/{}",
+            "GET /api/v1/tenants/{}/github/repositories",
+            "POST /api/v1/tenants/{}/github/repositories",
+            "POST /api/v1/tenants/{}/github/installation-url",
+            "GET /api/v1/tenants/{}/members",
+            "PUT /api/v1/tenants/{}/members/{}",
+            "DELETE /api/v1/tenants/{}/members/{}",
+            "GET /api/v1/tenants/{}/invitations",
+            "POST /api/v1/tenants/{}/invitations",
+            "DELETE /api/v1/tenants/{}/invitations/{}",
+            "GET /api/v1/tenants/{}/service-accounts/{}/grants",
+            "GET /api/v1/tenants/{}/storage",
+            "GET /api/v1/tenants/{}/audit",
+            "POST /api/v1/tenants/{}/runner-mode",
+        ],
+    ),
+    (
+        Who::OrgAdminAgain,
+        &[
+            "PUT /api/v1/tenants/{}/repos/{}/source",
+            "POST /api/v1/tenants/{}/repos/{}/source/hook-token",
+            "POST /api/v1/tenants/{}/repos/{}/pipeline/pull-request",
+            "POST /api/v1/tenants/{}/repos/{}/workflows/pull-request",
+            "DELETE /api/v1/tenants/{}/github/installations/{}",
+            "PUT /api/v1/tenants/{}/membership-source",
+            "POST /api/v1/tenants/{}/service-accounts",
+            "PUT /api/v1/tenants/{}/service-accounts/{}/repos/{}",
+            "POST /api/v1/tenants/{}/service-accounts/{}/grants",
+        ],
+    ),
+    (
+        Who::Platform,
+        &[
+            "GET /metrics",
+            "GET /api/v1/metrics",
+            "POST /api/v1/workers/{}/drain",
+            "POST /api/v1/workers/{}/undrain",
+            "GET /api/v1/admin/tenants",
+            "POST /api/v1/admin/tenants",
+            "PUT /api/v1/admin/tenants/{}/quota",
+            "DELETE /api/v1/admin/tenants/{}/quota",
+            "PUT /api/v1/admin/tenants/{}/storage",
+            "GET /api/v1/admin/registrations",
+            "POST /api/v1/admin/registrations/{}/approve",
+            "POST /api/v1/admin/registrations/{}/reject",
+            "GET /api/v1/admin/policy",
+            "GET /api/v1/admin/settings",
+            "GET /api/v1/admin/audit",
+            "GET /api/v1/admin/storage",
+            "GET /api/v1/admin/backups",
+            "POST /api/v1/admin/backups",
+            "GET /api/v1/admin/diagnostics",
+            "GET /api/v1/admin/pools",
+            "POST /api/v1/admin/pools",
+            "PUT /api/v1/admin/pools/{}/grants/{}",
+            "DELETE /api/v1/admin/pools/{}/grants/{}",
+            "GET /api/v1/admin/workers",
+            "GET /api/v1/admin/workers/{}/policy",
+            "GET /api/v1/admin/placement",
+            "GET /api/v1/admin/worker-setup",
+            "GET /api/v1/admin/worker-enrollments",
+            "GET /api/v1/admin/worker-enrollments/{}",
+            "DELETE /api/v1/admin/worker-enrollments/{}",
+            "POST /api/v1/github/app/conversion",
+        ],
+    ),
+    (
+        Who::PlatformAgain,
+        &[
+            "POST /api/v1/admin/tenants/{}/suspend",
+            "POST /api/v1/admin/tenants/{}/reactivate",
+            "PUT /api/v1/admin/policy",
+            "PATCH /api/v1/admin/settings",
+            "PUT /api/v1/admin/workers/{}/policy",
+            "POST /api/v1/admin/workers/{}/uninstall",
+            "POST /api/v1/admin/worker-enrollments",
+            "POST /api/v1/github/app/manifest",
+        ],
+    ),
+];
+
+/// What these need before they ask for the step-up is not here: a GitHub App, a public URL. Their own suites prove it.
+const NOT_CONFIGURED: &[&str] = &[
+    "POST /api/v1/admin/worker-enrollments",
+    "POST /api/v1/github/app/manifest",
+    "POST /api/v1/tenants/{}/repos/{}/workflows/pull-request",
+];
+
+/// The path of a route with every parameter filled in from `t`.
+fn filled(route: &str, t: &Target) -> String {
+    let (_, path) = route.split_once(' ').expect("METHOD /path");
+    let segments: Vec<&str> = path.split('/').collect();
+    let mut out = Vec::new();
+    for (at, segment) in segments.iter().enumerate() {
+        let value = match (*segment, segments.get(at.wrapping_sub(1)).copied()) {
+            ("{}", Some("tenants")) => t.org.clone(),
+            ("{}", Some("repos")) => t.repo.clone(),
+            ("{}", Some("runs")) => t.run.clone(),
+            ("{}", Some("jobs")) => t.job.clone(),
+            ("{}", Some("attempts")) => t.attempt.clone(),
+            ("{}", Some("artifacts")) => t.artifact.clone(),
+            ("{}", Some("objects" | "releases")) => t.digest.clone(),
+            ("{}", Some("uploads")) => t.upload.clone(),
+            ("{}", Some("workers")) => t.worker.clone(),
+            ("{}", Some("pools")) => t.pool.clone(),
+            ("{}", Some("grants")) if path.contains("/pools/") => t.org.clone(),
+            ("{}", Some("grants")) if path.starts_with("/api/v1/grants") => {
+                sentinel_core::GrantId::new().to_string()
+            }
+            ("{}", Some("grants" | "members" | "service-accounts" | "registrations")) => {
+                t.user.clone()
+            }
+            ("{}", Some("secrets" | "secret-bindings")) => "TOKEN".into(),
+            ("{}", Some("versions")) => "1".into(),
+            ("{}", Some("invitations")) => sentinel_core::InvitationId::new().to_string(),
+            ("{}", Some("installations")) => sentinel_core::InstallationId::new().to_string(),
+            ("{}", Some("worker-enrollments")) => sentinel_core::TokenId::new().to_string(),
+            ("{}", before) => panic!("{route}: what is the parameter after {before:?}?"),
+            (literal, _) => literal.to_owned(),
+        };
+        out.push(value);
+    }
+    let query = match path {
+        "/api/v1/workers" | "/api/v1/queue" => format!("?tenant={}", t.org),
+        p if p.ends_with("/logs/search") => "?q=hello".into(),
+        p if p.ends_with("/compare") => format!("?base={0}&head={0}", t.attempt),
+        p if p.ends_with("/preview") && p.contains("/artifacts/") => "?path=out/report.txt".into(),
+        p if p.ends_with("/github/repositories") => {
+            format!("?installation={}", sentinel_core::InstallationId::new())
+        }
+        p if p.contains("/secret-bindings/") => format!("?repo={}&job=build&step=s", t.repo),
+        p if p.contains("/secret") => format!("?repo={}", t.repo),
+        p if p.starts_with("/api/v1/uploads/") => "?offset=0".into(),
+        _ => String::new(),
+    };
+    out.join("/") + &query
+}
+
+/// A body the route accepts, so that a refusal is about the caller.
+fn accepted_body(route: &str) -> Body {
+    let commit = "0123456789abcdef0123456789abcdef01234567";
+    let (method, path) = route.split_once(' ').expect("METHOD /path");
+    if method == "GET" {
+        return Body::None;
+    }
+    let body = match path.trim_start_matches("/api/v1") {
+        "/tenants/{}/repos/{}/runs" => json!({
+            "pipeline": PIPELINE,
+            "source": { "repo": "https://github.com/o/r.git", "sha": commit, "ref": "main" },
+        }),
+        "/tenants/{}/secrets/{}" | "/uploads/{}" if method == "PUT" => return Body::Raw(b"abcd"),
+        "/tenants/{}/secrets/import" => return Body::Raw(b"TOKEN=abcd\n"),
+        "/tenants/{}/uploads" => json!({ "len": 4 }),
+        "/runs/{}/rerun" => json!({ "jobs": "failed" }),
+        "/runs/{}/artifacts" => json!({
+            "name": "extra",
+            "entries": [{ "path": "a", "digest": "0".repeat(64), "len": 1 }],
+        }),
+        "/tenants/{}/repos" => json!({ "name": "planted" }),
+        "/tenants/{}/repos/{}/source" if method == "PUT" => json!({ "version": 1 }),
+        "/tenants/{}/repos/{}/pipeline/pull-request" => json!({ "text": PIPELINE }),
+        "/tenants/{}/repos/{}/workflows/pull-request" => json!({
+            "commit": commit,
+            "jobs": [{ "workflow": ".github/workflows/ci.yml", "job": "build" }],
+        }),
+        "/tenants/{}/repos/{}/grants/{}" | "/tenants/{}/service-accounts/{}/repos/{}" => {
+            json!({ "access": ["read"] })
+        }
+        "/tenants/{}/github/installations/{}" if method == "PUT" => json!({ "follow": true }),
+        "/tenants/{}/github/repositories" => json!({
+            "installation": sentinel_core::InstallationId::new().to_string(),
+            "repositories": [1],
+        }),
+        "/tenants/{}/members/{}" if method == "PUT" => json!({ "role": "reader" }),
+        "/tenants/{}/membership-source" => json!({ "source": "app" }),
+        "/tenants/{}/invitations" => json!({ "email": "planted@example.com" }),
+        "/tenants/{}/service-accounts" => json!({ "name": "planted-bot" }),
+        "/tenants/{}/service-accounts/{}/grants" => {
+            json!({ "name": "planted", "scope": "runs:read" })
+        }
+        "/tenants/{}/runner-mode" => json!({ "enabled": true }),
+        "/admin/policy" => json!({
+            "registration": "closed",
+            "tenant_creation": "super_admin_only",
+            "installation_binding": "super_admin_only",
+        }),
+        "/admin/worker-enrollments" => {
+            json!({ "pool": PoolId::new().to_string() })
+        }
+        "/github/app/manifest" => json!({ "owner": { "kind": "user" } }),
+        _ => json!({}),
+    };
+    Body::Json(body)
+}
+
+#[test]
+fn every_route_has_an_access_rule_and_keeps_it() {
+    let declared: std::collections::BTreeMap<&str, Who> = ACCESS
+        .iter()
+        .flat_map(|(who, routes)| routes.iter().map(move |route| (*route, *who)))
+        .collect();
+    let served = served::served();
+    let undeclared: Vec<_> = served
+        .iter()
+        .filter(|route| !declared.contains_key(route.as_str()))
+        .collect();
+    let gone: Vec<_> = declared
+        .keys()
+        .filter(|route| !served.contains(**route))
+        .collect();
+    assert!(
+        undeclared.is_empty() && gone.is_empty(),
+        "without an access rule: {undeclared:#?}\nrules for no route: {gone:#?}"
+    );
+
+    let d = deployment();
+    let reader = local_user(&d.store, "reader");
+    let (org, repo) = (d.owner.org, d.owner.target.repo.clone());
+    let admin = Principal::new(d.owner.user, P::ALL, None, None);
+    d.store
+        .writer()
+        .write(move |tx| {
+            auth::set_membership(tx, admin, org, reader, Role::Reader)?;
+            let repo = sentinel_store::lookup::repo_by_name(tx, org, &repo)?;
+            auth::set_repo_grant(tx, admin, repo, reader, P::READ)
+        })
+        .unwrap();
+    // Browser sessions: they carry every scope, so what refuses them is the account's own standing.
+    let outsider = session(&d, d.colleague.username);
+    let member = session(&d, "reader");
+    let owner = session(&d, d.owner.username);
+    let root = session_with(&d, "root", "an operator password, long enough");
+    let ask = |route: &str, t: &Target, who: Option<&(String, String)>| {
+        let (method, _) = route.split_once(' ').unwrap();
+        let expected = if route.ends_with("/import") {
+            "TOKEN=1"
+        } else {
+            "1"
+        };
+        let mut headers = vec![("if-match", expected), ("idempotency-key", "access")];
+        if let Some((cookie, csrf)) = who {
+            headers.extend([("cookie", cookie.as_str()), ("x-sentinel-csrf", csrf)]);
+        }
+        send(
+            &d.base,
+            method,
+            &filled(route, t),
+            &accepted_body(route),
+            None,
+            &headers,
+        )
+    };
+    let real = &d.owner.target;
+    let guess = Target::guess();
+    let mut wrong = Vec::new();
+    for (route, who) in &declared {
+        let mut expect = |caller: &str, holds: bool, answer: &(u16, Value)| {
+            if !holds {
+                wrong.push(format!("{who:?} {route}, asked by {caller}: {answer:?}"));
+            }
+        };
+        if *who == Who::Anybody {
+            continue;
+        }
+        let answer = ask(route, real, None);
+        expect("nobody", answer.0 == 401, &answer);
+        if *who == Who::SignedIn {
+            continue;
+        }
+        let step_up = |answer: &(u16, Value)| {
+            answer.0 == 403 && answer.1["details"]["step_up"] == Value::Bool(true)
+        };
+        if matches!(who, Who::Platform | Who::PlatformAgain) {
+            let answer = ask(route, real, Some(&owner));
+            expect(
+                "an organization's administrator",
+                answer.0 == 403 && !step_up(&answer),
+                &answer,
+            );
+        } else {
+            let answer = ask(route, real, Some(&outsider));
+            let guessed = ask(route, &guess, Some(&outsider));
+            expect(
+                "an outsider",
+                matches!(answer.0, 403 | 404) && !step_up(&answer),
+                &answer,
+            );
+            expect(
+                &format!("an outsider, who guessing gets {guessed:?}"),
+                answer.0 == guessed.0
+                    && normalized(&answer.1, real, &guess) == normalized(&guessed.1, real, &guess),
+                &answer,
+            );
+        }
+        if matches!(who, Who::Operator | Who::OrgAdmin | Who::OrgAdminAgain) {
+            let answer = ask(route, real, Some(&member));
+            expect(
+                "a reader",
+                matches!(answer.0, 403 | 404) && !step_up(&answer),
+                &answer,
+            );
+        }
+        if NOT_CONFIGURED.contains(route) {
+            continue;
+        }
+        if *who == Who::OrgAdminAgain {
+            let answer = ask(route, real, Some(&owner));
+            expect(
+                "an administrator without step-up",
+                step_up(&answer),
+                &answer,
+            );
+        }
+        if *who == Who::PlatformAgain {
+            let answer = ask(route, real, Some(&root));
+            expect("the platform without step-up", step_up(&answer), &answer);
+        }
+    }
+    assert!(wrong.is_empty(), "{:#?}", wrong);
+}
+
+#[test]
+fn an_organizations_transfers_leave_a_slot_for_the_others() {
+    use std::io::Write as _;
+    let d = deployment();
+    let addr = d.base.strip_prefix("http://").unwrap();
+    let held: Vec<_> = (0..sentinel_api::TRANSFERS)
+        .map(|_| {
+            let mut socket = std::net::TcpStream::connect(addr).unwrap();
+            write!(
+                socket,
+                "PUT /api/v1/uploads/{}?offset=0 HTTP/1.1\r\nhost: sentinel\r\nauthorization: {}\r\n\
+                 content-length: 4096\r\n\r\nx",
+                d.owner.target.upload, d.owner.bearer
+            )
+            .unwrap();
+            socket
+        })
+        .collect();
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    let download = |camp: &Camp| {
+        let path = format!(
+            "/api/v1/runs/{}/artifacts/{}/archive",
+            camp.target.run, camp.target.artifact
+        );
+        send(&d.base, "GET", &path, &Body::None, Some(&camp.bearer), &[]).0
+    };
+    assert_eq!(download(&d.owner), 429, "its own share is used up");
+    assert_eq!(download(&d.colleague), 200);
+    drop(held);
 }
