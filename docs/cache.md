@@ -62,7 +62,7 @@ Name the default branch exactly in the repository's [allowed refs](sources.md), 
 
 ## On another worker
 
-A worker that lacks a cache asks the controller, which keeps a copy of what workers stored. That may take at most 5 seconds of a job, or a quarter of its timeout if that is less; past it the job starts without. Nothing needs to be set up. The copies count towards nobody's quota but are the first thing to go when an organization reaches its own.
+A worker that lacks a cache asks the controller, which keeps a copy of what workers stored. A cache in which only the times of files changed is not sent again for a day. That may take at most 5 seconds of a job, or a quarter of its timeout if that is less; past it the job starts without. Nothing needs to be set up. The copies count towards nobody's quota but are the first thing to go when an organization reaches its own.
 
 ## Reuse the result of a whole job
 
