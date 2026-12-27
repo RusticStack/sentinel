@@ -17,7 +17,7 @@ sentinel secret delete DEPLOY_TOKEN --tenant acme --repo app --if-version 3
 | | |
 |---|---|
 | Name | `A-Z`, `0-9` and `_`, not starting with a digit, at most 64 characters |
-| Value | 4 bytes to 64 KiB. A trailing newline from a file or a pipe is part of it. As an environment variable it must be one line of text; use a file for keys and certificates |
+| Value | 4 bytes to 64 KiB. A trailing newline from a file or a pipe is part of it. As an environment variable it must be text without a NUL byte, and may have several lines, such as a key; use a file for anything binary |
 | All values of one job | At most 1 MiB, 16 names |
 
 An env file is read literally: `A="x"` stores the quotes, and nothing is expanded.
@@ -53,7 +53,7 @@ jobs:
 - The binding for a step wins over the one for its job, and that over the repository's. If a repository and its organization both have a secret of the bound name, delivery fails until the binding says which: `--override-tenant` for the repository's.
 - Every attempt, a rerun included, gets the version that is current when it starts.
 
-If a secret cannot be delivered, the job fails before its first step with `secret NAME: reason`: not bound, deleted, revoked or ambiguous. A value that breaks a rule above, such as a line break in an environment variable, fails it without naming the secret.
+If a secret cannot be delivered, the job fails before its first step with `secret NAME: reason`: not bound, deleted, revoked or ambiguous. A value that breaks a rule above, such as a binary one in an environment variable, gives the same message with that rule.
 
 ## Which runs get secrets
 

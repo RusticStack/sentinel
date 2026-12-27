@@ -22,7 +22,7 @@ use sentinel_store::{
     Durability, Store, artifacts,
     auth::{self, Authority, NamespaceKind, provisioning},
     dispatch::{self, Capacity},
-    local_auth,
+    jobs, local_auth,
     logs::LogStore,
     objects::{self, Digest, Entry, Expect, Kind, Objects},
     retention, runs, tenancy,
@@ -204,7 +204,7 @@ fn publish(d: &Deployment, name: &str, bodies: &[(&str, Vec<u8>)], retain_ms: i6
         .unwrap();
     let (pool, worker) = (PoolId::new(), WorkerId::new());
     let pool_name = format!("pool-{name}");
-    let pool_id = store
+    store
         .writer()
         .write(move |tx| {
             tenancy::create_pool(
@@ -241,22 +241,20 @@ fn publish(d: &Deployment, name: &str, bodies: &[(&str, Vec<u8>)], retain_ms: i6
                     memory_bytes: 8 << 30,
                     disk_bytes: 64 << 30,
                 },
-            )?;
-            Ok(pool)
+            )
         })
         .unwrap();
-    let offer = store
+    // Leased by name and acknowledged at once: an offer nobody acknowledges lapses after seconds, and the queue then
+    // hands its job, not this one, to whoever asks next.
+    let attempt = store
         .writer()
         .write(move |tx| {
-            // Held for the whole test: a job that went back to the queue would be placed again instead of the next one.
-            let offer = dispatch::place(tx, worker, pool_id, 3_600_000, now)?;
-            if let Some(offer) = &offer {
-                dispatch::acknowledge(tx, worker, offer.attempt, offer.fence, now)?;
-            }
-            Ok(offer)
+            let (attempt, fence) =
+                jobs::lease(tx, tenant, job, worker, UnixMillis(i64::MAX / 2), now)?;
+            dispatch::acknowledge(tx, worker, attempt, fence, now)?;
+            Ok(attempt)
         })
-        .unwrap()
-        .expect("the queued job was placed");
+        .unwrap();
     let mut entries = Vec::with_capacity(bodies.len());
     let mut payload_len = 0;
     let mut staged = Vec::with_capacity(bodies.len());
@@ -292,7 +290,7 @@ fn publish(d: &Deployment, name: &str, bodies: &[(&str, Vec<u8>)], retain_ms: i6
                 tenant,
                 run,
                 job,
-                offer.attempt,
+                attempt,
                 &name,
                 artifacts::State::Captured,
                 Some(version),

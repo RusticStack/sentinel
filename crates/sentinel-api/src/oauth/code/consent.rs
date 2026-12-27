@@ -162,7 +162,6 @@ fn describe(scope: &str) -> &'static str {
         "artifacts:read" => "download artifacts",
         "artifacts:write" => "attach files to runs",
         "cache:read" => "read cache records",
-        "cache:write" => "write to caches",
         "secrets:metadata" => "list secret names (never values)",
         "secrets:write" => "create and change secrets",
         "tenant:admin" => "administer tenants you administer",
