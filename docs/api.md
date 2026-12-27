@@ -29,7 +29,7 @@ A credential never allows more than its account may do at that moment. Each requ
 | `runs:read`, `runs:write` | See runs, repositories, workers and queue; start, cancel and rerun |
 | `logs:read` | Read logs and failures |
 | `artifacts:read`, `artifacts:write` | Download artifacts; attach some to a run |
-| `cache:read`, `cache:write` | Read cache reports; `cache:write` is not used by a route yet |
+| `cache:read` | Read cache reports |
 | `secrets:metadata`, `secrets:write` | See names of secrets; write and bind them |
 | `tenant:admin` | Administer the organizations the account administers |
 | `platform:admin` | Administer the deployment |
