@@ -14,14 +14,14 @@ export const metadata: Metadata = { title: "Add a worker" };
 
 export default async function AddWorkerPage() {
   await platformOnly();
-  const [current, setup, pools, enrollments, queue] = await Promise.all([
+  const [current, setup, pools, enrollments, queues] = await Promise.all([
     session(),
     read<WorkerSetup>("/api/v1/admin/worker-setup").then(required),
     read<Pools>("/api/v1/admin/pools"),
     read<Enrollments>("/api/v1/admin/worker-enrollments?limit=100"),
-    read<Queue>("/api/v1/queue"),
+    session().then((found) => Promise.all((found.ok ? found.value.tenants : []).map(({ slug }) => read<Queue>(`/api/v1/queue?tenant=${encodeURIComponent(slug)}`)))),
   ]);
-  const wanted = queue.ok && queue.value.jobs.some(({ reason }) => reason.labels?.includes("egress"));
+  const wanted = queues.some((queue) => queue.ok && queue.value.jobs.some(({ reason }) => reason.labels?.includes("egress")));
   const organizations = current.ok ? current.value.tenants.map(({ slug }) => slug) : [];
   const unused = enrollments.ok ? enrollments.value.enrollments.filter(({ state }) => state === "waiting" || state === "installing") : [];
   const known = pools.ok ? pools.value.pools : [];
