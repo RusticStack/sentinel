@@ -71,6 +71,7 @@ export async function Flaky({ where, days }: { where: Where; days: string }) {
           <>
             {tests.length ? "A test is flaky when it failed and then passed on the same commit: only another attempt made the difference." : window.rows ? `${window.rows.toLocaleString("en")} test results were read, and none failed and then passed on the same commit.` : null}
             {broken ? ` ${count(broken, "more test")} failed on every attempt, so ${broken === 1 ? "it is" : "they are"} broken rather than flaky.` : null}
+            {window.days < Number(days) ? ` Test results are kept for ${count(window.days, "day")}.` : null}
           </>
         }
       />

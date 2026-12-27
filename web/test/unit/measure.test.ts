@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { JobShape, RepositorySummary, RunSummary } from "../../src/api/types.ts";
 import type { Comparison, FlakyTests } from "../../src/api/work.ts";
-import { type Point, passedOf, pipelinesOf, speedOf, troublesOf, turnOf, waitsOf, withinOf } from "../../src/features/history/measure.ts";
+import { causeOf, type Point, passedOf, pipelinesOf, speedOf, troublesOf, turnOf, waitsOf, withinOf } from "../../src/features/history/measure.ts";
 import { comparisonSentence, failuresSentence, flakySentence, repositoriesSentence, speedSentence, standingWords, turnedWords, waitsSentence } from "../../src/features/history/words.ts";
 import { branchOf } from "../../src/features/runs/names.ts";
 
@@ -34,6 +34,15 @@ test("is it getting slower, in one sentence", () => {
   assert.equal(speedSentence("acme/app", [], null), "acme/app has not passed in these runs");
   const jobs = speedOf(Array.from({ length: 40 }, (_, i) => (i < 20 ? 100 : 150)).map((seconds) => run("passed", [["test", "passed", 0, 0, 5000, seconds * 1000], ["lint", "passed", 0, 0, 1000, 30_000]])));
   assert.equal(turnedWords(jobs), "test got 50 s longer");
+  assert.equal(jobs[0]!.median, 150_000);
+});
+
+test("the job that got longer names the run, not the wait beside it", () => {
+  // The run before the change waited, so that the runs seem to have turned one sooner.
+  const runs = times(40, (i) => run("passed", [["test", "passed", 0, i === 19 ? 60_000 : 0, null, (i === 19 ? 60_000 : 0) + (i < 20 ? 100_000 : 150_000)]], { finished_ms: i === 19 ? 160_000 : i < 20 ? 100_000 : 150_000 }));
+  const whole = turnOf(passedOf(runs))!;
+  assert.deepEqual([whole.at.run, causeOf(whole, speedOf(runs), runs).at.run], [runs[19], runs[20]]);
+  assert.equal(causeOf(whole, [], runs), whole);
 });
 
 test("jobs are measured from their worker on, when they passed, slowest first", () => {
@@ -43,7 +52,7 @@ test("jobs are measured from their worker on, when they passed, slowest first", 
     // Not of this round, and one that did not say when its steps began.
     run("passed", [["lint", "passed", null, null, null, null], ["test", "passed", 0, 0, null, 100_000]]),
   ]);
-  assert.deepEqual(jobs.map(({ name, points: of, median, within, ready, steps }) => [name, of.length, median, within, ready, steps]), [["test", 2, 100_000, 100_000, 8000, 92_000], ["lint", 2, 20_000, 30_000, 2000, 18_000]]);
+  assert.deepEqual(jobs.map(({ name, points: of, median, within, ready }) => [name, of.length, median, within, ready]), [["test", 2, 100_000, 100_000, 8000], ["lint", 2, 20_000, 30_000, 2000]]);
   assert.equal(passedOf([run("failed"), run("passed"), run("active", [], { finished_ms: null })]).length, 1);
   assert.deepEqual(pipelinesOf([run("passed"), run("passed", [], { pipeline: "nightly" }), run("passed")]), [null, "nightly"]);
   assert.equal(withinOf(times(20, (i) => i + 1), 0.95), 19);
@@ -80,12 +89,12 @@ test("equal failures are one, and each says since when and whether it is over", 
 test("what the other pages say on top", () => {
   const of = (name: string, usual_ms: number | null, change_ms: number | null) => ({ repository: { tenant: "acme", name }, usual_ms, change_ms }) as RepositorySummary;
   const [app, web] = [of("app", 180_000, 40_000), of("web", 60_000, 1000)];
-  assert.equal(repositoriesSentence([app, web], 31, [app]), "one of 31 repositories got slower in the last week: app");
-  assert.equal(repositoriesSentence([web], 2, []), "none of 2 repositories got slower in the last week");
+  assert.equal(repositoriesSentence([app, web], 31, [app]), "one of 31 repositories is slower than the week before: app");
+  assert.equal(repositoriesSentence([web], 2, []), "None of 2 repositories is slower than the week before");
   assert.equal(repositoriesSentence([of("new", null, null)], 1, []), "No repository has run often enough to compare yet");
   const flaky = (tests: number, days: number) => flakySentence({ tests: Array(tests).fill(null), window: { days } } as unknown as FlakyTests, 100);
   assert.deepEqual([flaky(0, 30), flaky(1, 7), flaky(100, 30)], ["No flaky test in 30 days", "1 flaky test in 7 days", "At least 100 flaky tests in 30 days"]);
   const compared = (before: number, after: number) => comparisonSentence({ job: "test", base: { present: true, total_ns: before * 1e9 }, head: { present: true, total_ns: after * 1e9 } } as Comparison);
-  assert.equal(compared(120, 167), "test took 2 min 47 s, 47 s longer than the attempt before");
-  assert.equal(compared(120, 121), "test took 2 min 1 s, about as long as the attempt before");
+  assert.equal(compared(120, 167), "test took 2 min 47 s, 47 s longer than before");
+  assert.equal(compared(120, 121), "test took 2 min 1 s, about as long as before");
 });

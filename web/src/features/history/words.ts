@@ -33,9 +33,9 @@ export function turnedWords(jobs: JobSpeed[]): string | null {
 /** Which repositories got slower? */
 export function repositoriesSentence(all: RepositorySummary[], total: number, slower: RepositorySummary[]): string {
   if (!all.some(({ usual_ms }) => usual_ms !== null)) return "No repository has run often enough to compare yet";
-  const of = total === 1 ? "The only repository" : `${slower.length ? inWords(slower.length) : "none"} of ${total} repositories`;
-  if (total === 1) return slower.length ? `${of} got slower in the last week` : `${of} is as fast as the week before`;
-  return `${of} got slower in the last week${slower.length ? `: ${listed(slower.map(({ repository }) => repository.name))}` : ""}`;
+  if (total === 1) return slower.length ? "The only repository is slower than the week before" : "The only repository is as fast as the week before";
+  if (!slower.length) return `None of ${total} repositories is slower than the week before`;
+  return `${inWords(slower.length)} of ${total} repositories ${slower.length === 1 ? "is" : "are"} slower than the week before: ${listed(slower.map(({ repository }) => repository.name))}`;
 }
 
 /** What fails most often? */
@@ -85,5 +85,5 @@ export function comparisonSentence({ job, base, head }: Comparison): string {
   const [before, after] = [base.total_ns, head.total_ns].map((ns) => (ns === undefined ? null : ns / 1e6));
   if (!base.present || !head.present || before === null || after === null) return `Two attempts of ${job}, of which not both have ended`;
   const by = differs(after!, before!);
-  return by === null ? `${job} took ${duration(after!)}, about as long as the attempt before` : `${job} took ${duration(after!)}, ${byWords(by)} than the attempt before`;
+  return by === null ? `${job} took ${duration(after!)}, about as long as before` : `${job} took ${duration(after!)}, ${byWords(by)} than before`;
 }

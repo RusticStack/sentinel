@@ -5,15 +5,15 @@ import { Problem } from "@/components/page/load";
 import { PageHead } from "@/components/page/page-head";
 import { TopBar } from "@/components/shell/top-bar";
 import { DataTable } from "@/components/table/data-table";
-import { axisFor, place } from "@/components/time/axis";
+import { axisFor } from "@/components/time/axis";
 import { Ago } from "@/components/time/elapsed";
 import { buttonVariants } from "@/components/ui/button";
 import { Link } from "@/components/ui/link";
+import { TwoBars } from "@/features/history/charts";
 import { changeOf, nanos, PHASES, timeOf } from "@/features/history/phases";
 import { attemptOf, repositoryOf } from "@/features/history/query";
 import { comparisonSentence } from "@/features/history/words";
 import { shortId } from "@/lib/format";
-import { capital } from "@/lib/in-words";
 import { compareHref, durationsHref } from "@/lib/places";
 import { logHref, runHref } from "@/lib/routes";
 import { read, required } from "@/server/controller";
@@ -63,11 +63,10 @@ function Compared({ of, swap }: { of: Comparison; swap: ReturnType<typeof compar
   // What changed most is what somebody came for.
   const rows = PHASES.toSorted((a, b) => Math.abs(delta_ns[b.key] ?? 0) - Math.abs(delta_ns[a.key] ?? 0)).map((phase) => ({ ...phase, before: timeOf(base, phase.key), after: timeOf(head, phase.key), delta: delta_ns[phase.key] }));
   const { axis } = axisFor(rows.flatMap(({ before, after }) => [(before ?? 0) / 1e6, (after ?? 0) / 1e6]));
-  const width = (ns: number | undefined) => ({ width: ns === undefined ? 0 : place(ns / 1e6, axis) });
   return (
     <>
       <PageHead
-        title={capital(comparisonSentence(of))}
+        title={comparisonSentence(of)}
         facts={
           <>
             Before: <Side of={base} />. After: <Side of={head} />.
@@ -84,16 +83,11 @@ function Compared({ of, swap }: { of: Comparison; swap: ReturnType<typeof compar
         rowKey={({ key }) => key}
         groups={[{ key: "all", rows }]}
         columns={[
-          { head: "Phase", width: "w-52", cell: ({ label, part }) => <>{label}{part ? <span className="font-normal text-muted-foreground">, part of checkout</span> : null}</> },
+          { head: "Phase", width: "w-60", cell: ({ label, part }) => <>{label}{part ? <span className="font-normal text-muted-foreground">, part of checkout</span> : null}</> },
           {
             head: "Before, and after under it",
             phone: "off",
-            cell: ({ before, after, delta }) => (
-              <span aria-hidden="true" className="flex flex-col gap-0.5 py-1">
-                <span className="h-2 bg-trace-dim" style={width(before)} />
-                <span className={`h-2 ${delta !== undefined && delta > 0 ? "bg-warn" : "bg-trace"}`} style={width(after)} />
-              </span>
-            ),
+            cell: ({ before, after }) => <TwoBars before={before === undefined ? null : before / 1e6} after={after === undefined ? null : after / 1e6} axis={axis} />,
           },
           { head: "Before", width: "w-24", align: "end", cell: ({ before }) => <span className="text-muted-foreground"><span className="md:hidden">before </span>{nanos(before)}</span> },
           { head: "After", width: "w-24", align: "end", cell: ({ after }) => <><span className="md:hidden">after </span>{nanos(after)}</> },

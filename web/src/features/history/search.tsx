@@ -17,7 +17,7 @@ export async function Search({ where, runs, q, tooLong }: { where: Where; runs: 
   const repository = repositoryPath(where.tenant, where.name);
   const found = q ? await required(await read<RepositoryMatches>(searchPath(repository, q, runs, null))) : null;
   const filters = (
-    <Filters action={searchLogsHref()} repo={where.repo}>
+    <Filters action={searchLogsHref()} repo={where.repo} submit="Search">
       <WindowSelect name="runs" label="In how many runs" value={runs} options={WINDOWS} of="run" />
       <Input key={q} name="q" type="search" aria-label="Text" placeholder="Text, exactly as it was printed" required defaultValue={q} autoComplete="off" autoCapitalize="none" spellCheck={false} maxLength={256} className="flex-1! min-w-48 max-w-96 font-mono" />
     </Filters>

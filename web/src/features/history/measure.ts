@@ -97,35 +97,39 @@ export function pipelinesOf(runs: RunSummary[]): (string | null)[] {
 export interface JobSpeed {
   name: string;
   points: Point[];
+  turn: Turn | null;
+  /** What it takes now: since the turn, if there was one. */
   median: number;
   within: number;
-  /** Medians of what the worker did before the first step, and from there on. */
+  /** The median of what the worker did before the first step. */
   ready: number | null;
-  steps: number | null;
-  turn: Turn | null;
 }
 
 /** Of each job that passed, slowest first: one that failed ended early. `runs` are the oldest first. */
 export function speedOf(runs: RunSummary[]): JobSpeed[] {
-  const jobs = new Map<string, { points: Point[]; ready: number[]; steps: number[] }>();
+  const jobs = new Map<string, { points: Point[]; ready: (number | null)[] }>();
   for (const run of runs) {
     for (const [name, state, , start, work, end] of run.jobs ?? []) {
       if (state !== "passed" || start === null || end === null) continue;
-      const job = jobs.get(name) ?? { points: [], ready: [], steps: [] };
+      const job = jobs.get(name) ?? { points: [], ready: [] };
       job.points.push({ run, ms: end - start });
-      if (work !== null) {
-        job.ready.push(work - start);
-        job.steps.push(end - work);
-      }
+      job.ready.push(work === null ? null : work - start);
       jobs.set(name, job);
     }
   }
   return [...jobs]
-    .map(([name, { points, ready, steps }]) => {
-      const lengths = points.map(({ ms }) => ms);
-      return { name, points, median: medianOf(lengths)!, within: withinOf(lengths, 0.95)!, ready: medianOf(ready), steps: medianOf(steps), turn: turnOf(points) };
+    .map(([name, { points, ready }]) => {
+      const turn = turnOf(points);
+      const now = points.slice(turn?.index ?? 0).map(({ ms }) => ms);
+      return { name, points, turn, median: medianOf(now)!, within: withinOf(now, 0.95)!, ready: medianOf(ready.slice(turn?.index ?? 0).filter((ms) => ms !== null)) };
     })
     .sort((a, b) => b.median - a.median);
+}
+
+/** The turn of the job that made the runs turn. A job is measured without its wait for a worker, which comes and goes, so it tells the run where it began more exactly than the whole does. */
+export function causeOf(turn: Turn, jobs: JobSpeed[], runs: RunSummary[]): Turn {
+  const near = jobs.flatMap(({ turn: own }) => (own && own.by > 0 === turn.by > 0 && Math.abs(runs.indexOf(own.at.run) - runs.indexOf(turn.at.run)) <= LEAST ? [own] : []));
+  return near.sort((a, b) => Math.abs(b.by) - Math.abs(a.by))[0] ?? turn;
 }
 
 /** From its queue to its last job, of each run that passed. */
@@ -157,7 +161,9 @@ export function waitsOf(runs: RunSummary[]): Waits {
       if (ready === null || start === null) continue;
       const ms = Math.max(0, start - ready);
       most = Math.max(most ?? 0, ms);
-      jobs.set(name, [...(jobs.get(name) ?? []), { run, ms }]);
+      const points = jobs.get(name);
+      if (points) points.push({ run, ms });
+      else jobs.set(name, [{ run, ms }]);
     }
     if (most !== null) longest.push({ run, ms: most });
   }

@@ -41,7 +41,7 @@ export async function Failures({ where, runs }: { where: Where; runs: string }) 
     { head: "What failed", cell: (of) => <What of={of} /> },
     { head: "Runs", width: "w-28", align: "end", phone: "side", cell: ({ runs: own }) => <span>{own.length} <span className="text-faint">({percent(own.length / judged.length)})</span></span> },
     { head: "When, oldest run first", width: "w-52", priority: 2, phone: "off", cell: ({ runs: own }) => <Strip all={judged} own={own} /> },
-    { head: "Since", width: "w-[32%]", flows: true, cell: (of) => <Since of={of} /> },
+    { head: "Where, and since when", width: "w-[32%]", flows: true, cell: (of) => <Since of={of} /> },
   ];
   return (
     <>
@@ -112,9 +112,10 @@ function Since({ of: { standing, runs } }: { of: Trouble }) {
   const at = standing.is === "failing" ? standing.since : standing.is === "over" ? standing.by : null;
   return (
     <span>
-      <span className={open ? "text-warn" : "text-foreground"}>{text}</span>{" "}
+      <span className={open ? "text-warn" : "text-foreground"}>{text}</span>
       {at ? (
         <>
+          {" "}
           <RunLink run={at} />
           {at.author ? ` by ${at.author}` : ""}, <Ago ms={at.created_ms} />
           {standing.is === "failing" && standing.before ? <span className="block text-xs text-muted-foreground max-md:inline max-md:before:content-['._']">Passed before in <RunLink run={standing.before} /></span> : null}

@@ -196,13 +196,18 @@ function summaries(state: World): RepositorySummary[] {
           const good = on.filter((run) => run.state === "passed").map((run) => took(run)!);
           return on.length ? [{ day_ms, median_ms: good.length < 3 ? null : median(good), passed: good.length, failed: on.filter((run) => ["failed", "timed_out"].includes(run.state)).length }] : [];
         });
+        // Like the controller: the median of the days' medians of one week against the week before.
+        const week = (from: number, to: number) => {
+          const medians = days.flatMap(({ day_ms, median_ms }) => (day_ms >= today - from * DAY && day_ms < today - to * DAY && median_ms !== null ? [median_ms] : []));
+          return medians.length ? median(medians) : null;
+        };
         return {
           ...{ id, repository: { tenant, name }, branch: all.length ? "main" : null, pipeline: main.at(-1)?.pipeline ?? null, state: (main.at(-1)?.state as Outcome) ?? null },
           last_run_ms: all.at(-1)?.created_ms ?? null,
           usual_ms: passed.length < 3 ? null : median(passed.slice(-20)),
           results: main.slice(-60).map((run) => [run.state as Outcome, took(run)]),
           days,
-          change_ms: null,
+          change_ms: week(7, 0) === null || week(14, 7) === null ? null : week(7, 0)! - week(14, 7)!,
         };
       }),
     )

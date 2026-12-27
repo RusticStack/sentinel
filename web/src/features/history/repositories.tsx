@@ -26,7 +26,7 @@ const COLUMNS: Column<RepositorySummary>[] = [
       if (of.change_ms === null) return null;
       const by = Math.abs(of.change_ms);
       if (isSlower(of)) return <span className="text-warn">{duration(by)} longer</span>;
-      return isSlower({ ...of, change_ms: by }) ? `${duration(by)} shorter` : <span className="text-faint">About the same</span>;
+      return isSlower({ ...of, usual_ms: of.usual_ms! + by, change_ms: by }) ? `${duration(by)} shorter` : <span className="text-faint">About the same</span>;
     },
   },
   { head: "Median of each day", width: "w-48", priority: 2, phone: "off", cell: (of) => <StepLine days={of.days} slower={isSlower(of)} /> },
@@ -64,7 +64,7 @@ export async function Repositories() {
   return (
     <>
       <PageHead title={capital(repositoriesSentence(repositories, total, slower))} facts="From when a run was queued until its last job ended, on each repository's default branch. Open one to see which job it is." />
-      <DataTable label="Repositories, slower ones first" columns={COLUMNS} rowKey={({ id }) => id} groups={[{ key: "all", rows: [...slower, ...repositories.filter((of) => !slower.includes(of))] }]} />
+      <DataTable label="Repositories, slower ones first" columns={COLUMNS} rowKey={({ id }) => id} groups={[{ key: "all", rows: [...slower, ...repositories.filter((of) => !slower.includes(of) && of.usual_ms !== null), ...repositories.filter((of) => of.usual_ms === null)] }]} />
       {total > repositories.length ? <p className="px-(--gutter) py-3 text-xs text-muted-foreground">The {count(repositories.length, "repository", "repositories")} that ran last are listed.</p> : null}
     </>
   );

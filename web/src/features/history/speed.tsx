@@ -14,16 +14,15 @@ import { Link } from "@/components/ui/link";
 import { NativeSelect } from "@/components/ui/native-select";
 import { titleOf } from "@/features/runs/names";
 import { count, duration, NONE, shortSha } from "@/lib/format";
-import { capital } from "@/lib/in-words";
 import { compareHref, durationsHref } from "@/lib/places";
 import { logHref, runHref } from "@/lib/routes";
 import { read, required } from "@/server/controller";
 import { runsOf, type Where } from "@/server/history";
 import { repositoryPath } from "@/server/organizations";
-import { LengthBar, RunBars } from "./charts";
+import { LengthBar, RunBars, TwoBars } from "./charts";
 import { Filters, WindowSelect } from "./frame";
-import { type JobSpeed, passedOf, pipelinesOf, speedOf, type Turn, turnOf } from "./measure";
-import { nanos, PHASES } from "./phases";
+import { causeOf, type JobSpeed, medianOf, passedOf, pipelinesOf, speedOf, type Turn, turnOf, withinOf } from "./measure";
+import { changeOf, nanos, PHASES } from "./phases";
 import { dateOf, speedSentence, turnedWords } from "./words";
 
 export const WINDOWS = ["50", "100", "200", "500"];
@@ -57,7 +56,8 @@ export async function Speed({ where, runs, job, pipeline }: Asked) {
   const jobs = speedOf(all);
   const of = job ? jobs.find(({ name }) => name === job) : undefined;
   const points = job ? (of?.points ?? []) : passedOf(all);
-  const turn = job ? (of?.turn ?? null) : turnOf(points);
+  const turned = job ? (of?.turn ?? null) : turnOf(points);
+  const turn = turned && (job ? turned : { ...turned, at: causeOf(turned, jobs, all).at });
   const query = { repo, runs, pipeline: pipelines.length > 1 ? (chosen ?? "") : undefined };
   const filters = (
     <Filters action="/history" repo={repo}>
@@ -78,9 +78,10 @@ export async function Speed({ where, runs, job, pipeline }: Asked) {
   return (
     <>
       <PageHead
-        title={capital(speedSentence(job ? `${job} of ${repo}` : repo, points, turn))}
+        title={speedSentence(job ? `${job} of ${repo}` : repo, points, turn)}
         facts={
           <>
+            {!turn && !job && turnedWords(jobs) ? <span className="mb-1 block text-foreground">{turnedWords(jobs)}, which the whole run does not show.</span> : null}
             {turn ? <Change turn={turn}>{job ? null : turnedWords(jobs)}</Change> : null}
             {points.length ? `The median of ${count(points.length, "run")} that passed${job ? ", from the worker until the job ended" : ", from when they were queued until their last job ended"}.` : "Only runs that passed are measured: one that failed ended early."}
           </>
@@ -95,7 +96,7 @@ export async function Speed({ where, runs, job, pipeline }: Asked) {
       />
       {filters}
       <RunBars points={points} turn={turn} label={`${count(points.length, "run")} one after the other. ${label}.`} />
-      {job ? <Attempts where={where} runs={runs} job={job} turn={turn} /> : <Jobs jobs={jobs} query={query} all={all} />}
+      {job ? <Attempts where={where} runs={runs} job={job} turn={turn} passed={new Set(points.map(({ run }) => run.id))} /> : <Jobs jobs={jobs} query={query} all={all} />}
     </>
   );
 }
@@ -105,7 +106,7 @@ function Change({ turn, children }: { turn: Turn; children: ReactNode }) {
   const { run } = turn.at;
   return (
     <span className="mb-1 block text-foreground">
-      {children ? <>{capital(String(children))}. </> : null}The first at the new length was{" "}
+      {children ? <>{children}. </> : null}The first at the new length was{" "}
       <Link href={runHref(run.id)} className="underline decoration-line-strong hover:decoration-current">
         {titleOf(run)}
       </Link>{" "}
@@ -120,10 +121,10 @@ function Jobs({ jobs, query, all }: { jobs: JobSpeed[]; query: Record<string, st
   const { axis } = axisFor(jobs.map(({ within }) => within));
   const columns: Column<JobSpeed>[] = [
     { head: "Job", width: "w-[28%]", cell: ({ name }) => <Link href={durationsHref({ ...query, job: name })} title={name} className="block truncate hover:underline">{name}</Link> },
-    { head: "Median", width: "w-24", align: "end", phone: "side", cell: ({ median }) => duration(median) },
+    { head: "Takes", width: "w-24", align: "end", phone: "side", cell: ({ median }) => duration(median) },
     { head: "Getting ready, then its steps", phone: "off", cell: ({ ready, median, within, turn }) => <LengthBar ready={ready} whole={median} within={within} axis={axis} slower={Boolean(turn && turn.by > 0)} /> },
     { head: "19 of 20 within", width: "w-32", align: "end", priority: 2, phone: "off", cell: ({ within }) => <span className="text-muted-foreground">{duration(within)}</span> },
-    { head: "Change", width: "w-56", cell: ({ turn }) => <Changed turn={turn} /> },
+    { head: "Than before", width: "w-56", cell: ({ turn }) => <Changed turn={turn} /> },
     { head: "Passed", width: "w-20", align: "end", priority: 3, phone: "off", cell: ({ points }) => <span className="text-muted-foreground">{points.length}</span> },
   ];
   return (
@@ -135,10 +136,10 @@ function Jobs({ jobs, query, all }: { jobs: JobSpeed[]; query: Record<string, st
 }
 
 const Changed = ({ turn }: { turn: Turn | null }) =>
-  turn ? <span className={turn.by > 0 ? "text-warn" : "text-pass"}>{`${duration(Math.abs(turn.by))} ${turn.by > 0 ? "longer" : "shorter"} since ${dateOf(turn.at.run.created_ms)}`}</span> : <span className="text-faint">None</span>;
+  turn ? <span className={turn.by > 0 ? "text-warn" : "text-pass"}>{`${duration(Math.abs(turn.by))} ${turn.by > 0 ? "longer" : "shorter"} since ${dateOf(turn.at.run.created_ms)}`}</span> : <span className="text-faint">About the same</span>;
 
 /** Where the time of one job goes, and its attempts, two of which can be compared. */
-async function Attempts({ where, runs, job, turn }: { where: Where; runs: string; job: string; turn: Turn | null }) {
+async function Attempts({ where, runs, job, turn, passed }: { where: Where; runs: string; job: string; turn: Turn | null; /** The runs in which it did. */ passed: Set<string> }) {
   const durations = await required(await read<Durations>(`${repositoryPath(where.tenant, where.name)}/durations?${new URLSearchParams({ runs, job })}`));
   return (
     <Load of={durations} what={`the attempts of ${job}`}>
@@ -148,7 +149,7 @@ async function Attempts({ where, runs, job, turn }: { where: Where; runs: string
         if (!found || !samples.length) return <Empty title={`No run in this window has a finished attempt of ${job}.`} className="border-t" />;
         return (
           <>
-            <Phases of={found} />
+            <Phases of={found} turn={turn} passed={passed} />
             <Section title="Attempts" aside={samples.length > MOST_ATTEMPTS ? `The newest ${MOST_ATTEMPTS} of ${samples.length}` : null}>
               <Pick repo={where.repo} samples={samples} turn={turn} />
               {unreadable ? <p className="px-(--gutter) py-3 text-xs text-warn">{count(unreadable, "attempt")} could not be read and {unreadable === 1 ? "is" : "are"} left out.</p> : null}
@@ -160,25 +161,39 @@ async function Attempts({ where, runs, job, turn }: { where: Where; runs: string
   );
 }
 
-function Phases({ of }: { of: JobDurations }) {
+/** Once the job turned, the medians on both sides of it: which phase it was is the next question. */
+function Phases({ of, turn, passed }: { of: JobDurations; turn: Turn | null; passed: Set<string> }) {
+  const samples = (of.samples ?? []).filter(({ run }) => passed.has(run));
+  const since = turn?.at.run.created_ms ?? 0;
   const rows = SHOWN.flatMap((phase) => {
-    const it = of.phases[phase.key];
-    return it ? [{ ...phase, p50: it.p50_ns / 1e6, p95: it.p95_ns / 1e6 }] : [];
+    const took = (from: number, to: number) => samples.flatMap(({ created_ms, timings_ns }) => (created_ms >= from && created_ms < to && timings_ns[phase.key] !== undefined ? [timings_ns[phase.key]! / 1e6] : []));
+    const now = took(since, Infinity);
+    return now.length ? [{ ...phase, before: medianOf(took(0, since)), now: medianOf(now)!, within: withinOf(now, 0.95)! }] : [];
   });
-  const { axis } = axisFor(rows.map(({ p95 }) => p95));
+  if (!rows.length) return null;
+  const { axis } = axisFor(rows.flatMap(({ before, within }) => [before ?? 0, within]));
+  const sinceDate = turn ? dateOf(since) : "";
+  const columns: Column<(typeof rows)[number]>[] = [
+    { head: "Phase", width: "w-32", cell: ({ label }) => label },
+    ...(turn ? [{ head: `Before ${sinceDate}`, width: "w-32", align: "end", cell: ({ before }) => <span className="text-muted-foreground"><span className="md:hidden">before </span>{before === null ? NONE : duration(before)}</span> } satisfies Column<(typeof rows)[number]>] : []),
+    { head: turn ? `Since ${sinceDate}` : "Median", width: "w-32", align: "end", phone: "side", cell: ({ now }) => duration(now) },
+    {
+      head: turn ? "Before, and since under it" : "On one scale",
+      phone: "off",
+      cell: ({ before, now, within }) =>
+        before === null ? (
+          <LengthBar ready={null} whole={now} within={within} axis={axis} />
+        ) : (
+          <TwoBars before={before} after={now} axis={axis} />
+        ),
+    },
+    turn
+      ? { head: "Change", width: "w-40", align: "end", cell: ({ before, now }) => (before === null ? NONE : changeOf((now - before) * 1e6, before * 1e6)) }
+      : { head: "19 of 20 within", width: "w-32", align: "end", cell: ({ within }) => <span className="text-muted-foreground"><span className="md:hidden">19 of 20 within </span>{duration(within)}</span> },
+  ];
   return (
-    <Section title="Where its time goes" aside="Every attempt that ended">
-      <DataTable
-        label="Phases of the job"
-        rowKey={({ key }) => key}
-        groups={[{ key: "all", rows }]}
-        columns={[
-          { head: "Phase", width: "w-40", cell: ({ label }) => label },
-          { head: "Median", width: "w-24", align: "end", phone: "side", cell: ({ p50 }) => duration(p50) },
-          { head: "On one scale", phone: "off", cell: ({ p50, p95 }) => <LengthBar ready={null} whole={p50} within={p95} axis={axis} /> },
-          { head: "19 of 20 within", width: "w-32", align: "end", cell: ({ p95 }) => <span className="text-muted-foreground"><span className="md:hidden">19 of 20 within </span>{duration(p95)}</span> },
-        ]}
-      />
+    <Section title={turn ? "Which phase it is" : "Where its time goes"} aside="Medians of the attempts that passed">
+      <DataTable label="Phases of the job" rowKey={({ key }) => key} groups={[{ key: "all", rows }]} columns={columns} />
       <p className="px-(--gutter) pt-2 pb-4 text-xs text-faint">Checkout and image pull run side by side, so the phases can add up to more than the job took.</p>
     </Section>
   );

@@ -27,7 +27,9 @@ No upload, stream or change passes through Next.js, so its limits on bodies and 
 | `/runs/{run}` | State, origin, why jobs failed, all jobs on one time axis, artifacts with file previews, caches; canceling and running again |
 | `/runs/{run}/logs/{attempt}` | The log of any attempt; `?seq=N&row=K` names line K of frame N |
 | `/queue` | The waiting jobs of the reader's organizations by run, each with why it waits, and whether waiting will end it |
-| `/history`, `/history/compare`, `/history/flaky`, `/history/search` | A repository's job durations by phase, two attempts side by side, its [flaky tests](flaky-tests.md), and a text search over the logs of its newest runs |
+| `/history` | Which repositories got slower; of one, since which run, in which job and phase; `/history/compare` sets two attempts side by side |
+| `/history/failures`, `/history/waits` | What fails most often and since which commit; how long jobs waited for a worker |
+| `/history/flaky`, `/history/search` | A repository's [flaky tests](flaky-tests.md), and a text search over the logs of its newest runs |
 | `/workers`, `/workers/{worker}` | Every worker the reader's organizations may use: state, load, version; for a platform administrator all of them, with isolation, limits, draining and removal |
 | `/workers/add` | One command that adds a machine, and its progress until the worker is connected |
 | `/organizations`, `/organizations/{name}` | The reader's organizations; for one: overview, repositories with their source and access, GitHub sync, members, invitations, service accounts, secrets, storage and its limits, runners for GitHub Actions, activity |
@@ -40,13 +42,13 @@ No upload, stream or change passes through Next.js, so its limits on bodies and 
 
 Somebody in several organizations chooses at the top of the sidebar whether Overview, Runs, Queue, Workers and History are about one of them or about all. The browser remembers it. Without a choice it is one organization, their personal one first, and the names of the others stand only in the open menu.
 
-A read that failed is shown as a failure with a way to try again, never as an empty list (`Loaded<T>` in `src/api/loaded.ts`; `Load` in `src/ui/load.tsx` cannot render a value without its failure).
+A read that failed is shown as a failure with a way to try again, never as an empty list (`Loaded<T>` in `src/api/loaded.ts`; `Load` in `src/components/page/load.tsx` cannot render a value without its failure).
 
 ### Accounts and links
 
 - **One-time links** carry their secret behind the `#`. The page takes it out of the address bar and spends it only when the person presses the button. Confirming an address takes the account's password, or a session of that account in this browser.
 - **An invitation** waits in the tab's session storage, for at most ten minutes, while the person signs in by password or on GitHub.
-- **Step-up** is one dialog for every page: a change goes through `withStepUp` (`src/ui/step-up.tsx`), which asks for the [proof](accounts.md#confirm-it-is-you) only when the controller refuses for want of one, and then makes the change once more.
+- **Step-up** is one dialog for every page: a change goes through `withStepUp` (`src/components/form/step-up.tsx`), which asks for the [proof](accounts.md#confirm-it-is-you) only when the controller refuses for want of one, and then makes the change once more.
 - **Secrets shown once** stay in a dialog that closes only when the person says they are saved.
 - **Refusals** are told apart by `details.reason` ([API](api.md#errors)), never by the message.
 - **GitHub sign-in** that fails ends on a page of the controller. Its link leads to `/login`, which says what to do and keeps the page that was wanted.
@@ -68,9 +70,17 @@ While `GET /setup` says that setup is open, sign-in leads to the wizard: the [se
 
 The browser holds one contiguous window of the log, at most 100,000 lines or 16 Mi characters, and draws only the rows on screen. It grows at the end the reader approaches and gives up lines at the other. Lines are numbered by the newlines before them in the whole log, whichever stream wrote them, so a number is right after a jump into the middle too; two streams that write into one line share its number.
 
+### History
+
+The pages count the runs that the controller lists, at most 500 (`src/features/history/measure.ts`); nothing is stored for them.
+
+- **Slower.** A length changed where cutting the row of runs in two leaves the least spread on both sides, with at least eight runs on each and medians that differ by at least a tenth and ten seconds. Only runs and jobs that passed are measured.
+- **Failures** are equal when the controller says so (`failure.group`) and the same job failed first.
+- **A wait** begins when the jobs before it have ended.
+
 ### Changes
 
-A page is rendered on the server; a form or a button on it sends its change straight to the controller (`useChange` in `src/ui/use-change.ts`) and has the page read again. A refusal stands at the field it is about, or in the form or dialog it came from, and what was typed stays. What cannot be undone is asked first, with what it ends.
+A page is rendered on the server; a form or a button on it sends its change straight to the controller (`useChange` in `src/components/form/use-change.ts`) and has the page read again. A refusal stands at the field it is about, or in the form or dialog it came from, and what was typed stays. What cannot be undone is asked first, with what it ends.
 
 - **Reason.** A platform administrator who changes people or access of an organization they do not administer gives a reason, once per visit to it (`src/features/organization/reason.tsx`).
 - **Secrets.** A secret's value is sent and never read. A command, an invitation link or a token that the controller tells once is only in the page that asked for it: not in the address, a cookie or the browser's storage.

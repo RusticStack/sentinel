@@ -52,7 +52,7 @@ export const NoRepository = () => (
 const MOST_LISTED = 30;
 
 /** A plain form, so that every view is an address. `children` are the fields of one view beside the repository. */
-export async function Filters({ action, repo, children }: { action: Route; repo: string; children?: ReactNode }) {
+export async function Filters({ action, repo, submit = "Show", children }: { action: Route; repo: string; submit?: string; children?: ReactNode }) {
   const names = await repositoryNames();
   const all = names.includes(repo) ? names : [repo, ...names];
   return (
@@ -74,7 +74,7 @@ export async function Filters({ action, repo, children }: { action: Route; repo:
         </NativeSelect>
       )}
       {children}
-      <Button type="submit">Show</Button>
+      <Button type="submit">{submit}</Button>
     </Form>
   );
 }
