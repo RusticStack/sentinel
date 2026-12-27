@@ -23,6 +23,7 @@ use sentinel_store::{
 };
 use serde_json::{Value, json};
 
+use crate::no_network;
 use crate::{
     evidence::{
         LogScope, Reports, bounded_log_suffix, json_len, log_reports, looks_binary, sha256_hex,
@@ -30,7 +31,6 @@ use crate::{
     },
     recent::Recent,
 };
-use crate::no_network;
 
 use super::{
     ApiError, Reply, Request, Route, State, auth, err, id, identify, query_param, store_error,
