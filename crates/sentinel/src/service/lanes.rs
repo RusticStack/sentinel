@@ -185,7 +185,6 @@ impl Github {
             move |notice| {
                 tracing::info!(
                     event = "github_reconciled",
-                    kind = notice.kind,
                     outcome = %notice.outcome
                 );
             },

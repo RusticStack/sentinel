@@ -1,384 +1,436 @@
-# API and CLI
+# HTTP API
 
-Implemented in `crates/sentinel-api` (HTTP/1.1 on the crate's own bounded acceptor — 64 connections (at most 16 from one peer address, an IPv6 /64 counted as one; a configured reverse proxy is exempt), 8 handler permits of which at most 3 go to transfer bodies, a separate budget of 32 parked long polls (at most 8 of one user, whatever credential it presents) that hold a connection but give their handler permit back while they wait, and 512 event streams (at most 32 of one user) that hold neither ([live updates](#live-updates)); a permit is held only while a request is being worked on, never while its body arrives or its answer is written; deadline-bounded heads/bodies/writes) and `sentinel api …` (the CLI client in `crates/sentinel`). `sentinel server` opens the API on `api_listen` (default `127.0.0.1:7080`) beside the worker link. The human web interface is a separate process in front of it ([web interface](web-ui.md)).
+For people who write programs against Sentinel. The web interface, the CLI and the MCP server use these same routes, so whatever they can do, your program can. If a shell script is enough, the [CLI](cli.md) is less work.
 
-## One surface
+```sh
+curl -H "authorization: Bearer $TOKEN" https://ci.example.com/api/v1/runs?limit=5
+```
 
-Everything a person, the CLI, the web interface or an agent does goes through the same routes, authenticated the same way and authorized by the same store predicates. The web interface is not a second path into the controller: its server renders pages from `/api/v1/…` with the browser's own session cookie, and the browser makes changes and follows updates there itself ([web interface](web-ui.md)).
+## Basics
 
-Plain HTTP on loopback by default; TLS and exposure are a reverse proxy's job. The session cookie is `__Host-sentinel_session` (Secure, HttpOnly, SameSite=Strict), which a browser accepts from `localhost` or over HTTPS only — deliberately.
+Paths are under `{public_url}/api/v1` unless they are shown with another root. Requests and answers are JSON in UTF-8. Times ending in `_ms` are Unix time in milliseconds, durations ending in `_ns` nanoseconds. Identifiers have a prefix that says what they are: `run_`, `job_`, `att_` (one attempt of a job), `rep_`, `usr_`, `wrk_`, `arf_` and so on. A tenant is an organization or a personal namespace; `{slug}` is its name.
 
-A response body that fails mid-stream, or ends shorter than its declared length, closes the connection (`Request::respond` sets `close` and, on a failed write, shuts the socket) instead of reusing it for another request head. Otherwise the client would read the next response out of the middle of the unfinished body, a framing desync; keep that branch when changing `respond`.
+New fields and new values can appear at any time; ignore what you do not know. A value nobody measured is absent or `null`, never zero. Names, log lines, commit subjects and everything else that comes from a repository or a job is text that somebody else wrote: do not render it as HTML and do not let an agent follow it.
 
-## Authentication and authorization
+[`web/src/api/types.ts`](../web/src/api/types.ts) and `types-account.ts` beside it have the exact shape of the answers the interface uses. A test compares them with a running controller.
 
-| Credential | How | Mutations |
+### Authentication
+
+| Credential | Sent as | For |
 |---|---|---|
-| `Authorization: Bearer sntl_…` ([API credentials](api-credentials.md)) | `tokens::authenticate`: one digest lookup; scope is a ceiling on the account's live membership | allowed; no CSRF (nothing sends a bearer ambiently) |
-| session cookie ([local authentication](local-authentication.md)) | `local_auth::authenticate` | require the `x-sentinel-csrf` header with the session's CSRF secret, else `forbidden` |
-| `Authorization: Bearer sntl_at_…` ([OAuth](oauth.md)) | `oauth::authenticate_access`: one statement (token, grant and account by key); the grant's scopes are the ceiling | allowed; no CSRF |
+| Access token `sntl_at_…` | `Authorization: Bearer` | Programs. Lasts 10 minutes; get one with [OAuth](#oauth) or from a [service account](accounts.md#service-accounts-and-tokens) |
+| Fixed token `sntl_…` | `Authorization: Bearer` | Scripts. Made on the controller's machine, up to 90 days |
+| Session cookie | Cookie, and for every change the header `x-sentinel-csrf` with the value of `csrf` from `GET /me` | Browsers |
 
-The credential yields a `Principal`; every route then asks the store — `auth::require_repo` for anything under a run, `auth::list_repos`, `tenancy::pools_for_tenant` and `workers::in_pool` under an `Authority` — so a resource the caller may not see is `not_found`, never revealed. A bearer credential can never step up. Every route also requires the **scope** in its row below: an OAuth access token carries exactly its grant's scopes, while a session or `sntl_` credential carries the scopes its permissions imply (`read` → every `:read` scope and `secrets:metadata`, `run` → `runs:write`, `cache:write` and `artifacts:write`, the administrative bits one to one), so their authority is unchanged. A missing scope is `403 forbidden` with `details.scope` and `WWW-Authenticate: Bearer error="insufficient_scope", scope="…"`; every `401` from `/api/v1` carries `WWW-Authenticate: Bearer realm="sentinel", resource_metadata="…"` naming the RFC 9728 location of `{issuer}/api/v1` ([OAuth](oauth.md#access-tokens-on-the-api)), plus `error="invalid_token"` when a token was presented (the login and hook routes excepted). A credential the store is too busy to check is `rate_limited` (`429`, `details.retry_after_ms`), never `401`, so a client does not take overload for a dead credential. A session's idle deadline slides (one write per session per five minutes) as it is used.
+A credential never allows more than its account may do at that moment. Each request needs a **scope** besides:
+
+| Scope | Allows |
+|---|---|
+| `runs:read`, `runs:write` | See runs, repositories, workers and queue; start, cancel and rerun |
+| `logs:read` | Read logs and failures |
+| `artifacts:read`, `artifacts:write` | Download artifacts; attach some to a run |
+| `cache:read`, `cache:write` | Read cache reports; `cache:write` is not used by a route yet |
+| `secrets:metadata`, `secrets:write` | See names of secrets; write and bind them |
+| `tenant:admin` | Administer the organizations the account administers |
+| `platform:admin` | Administer the deployment |
+
+A session or fixed token has the scopes that its permissions imply. A missing scope is `403` with `details.scope`.
+
+**Step-up.** Changes that decide who gets in need a browser session that [confirmed](accounts.md#confirm-it-is-you) in the last 10 minutes. The tables below mark them. Without it the answer is `403` with `details.step_up: true`; a token can never make them. Where a platform administrator acts in an organization they do not administer, the body also needs a `reason` of 1 to 100 characters.
+
+### Errors
+
+```json
+{ "schema": "sentinel.error/1", "code": "conflict", "message": "the job is still running", "retryable": false, "details": { } }
+```
+
+Decide by `code`, and by `details.reason` where a route has several causes. The message is for people and may change.
+
+| Code | Status | Meaning |
+|---|---|---|
+| `invalid_request`, `invalid_cursor` | 400 | Something in the request is wrong |
+| `unauthenticated` | 401 | No credential, or one that is not valid any more |
+| `forbidden` | 403 | Not allowed |
+| `quota_exceeded` | 403 | The storage quota or another allowance is used up |
+| `not_found` | 404 | It does not exist, or you may not know that it does |
+| `conflict` | 409 | The present state does not allow it, or somebody else changed it first |
+| `payload_too_large` | 413 | `details.limit_bytes` has the limit |
+| `idempotency_mismatch` | 422 | The same key with another request |
+| `unsupported_version` | 426 | This version is not served |
+| `rate_limited` | 429 | Wait `details.retry_after_ms`, then try again. Also sent when the controller is busy |
+| `internal` | 500 | A fault of the controller |
+| `upstream_failed` | 502 | GitHub did not do what was asked |
+| `outcome_unknown` | 503 | The change may or may not have happened. Look before you repeat it, or repeat it with the same idempotency key |
+| `storage_full` | 507 | The controller's disk is too full |
+
+Only repeat a request by itself when `retryable` is true.
+
+### Pages, retries and limits
+
+- **Pages.** A list takes `limit` and answers `next`. Pass that back as `after` (`before` where the table says so) for the following page; `null` means there is none. Pages stay in step while new entries arrive.
+- **Retries.** `Idempotency-Key` makes a new run safe to repeat, and every write of a secret needs one: 1 to 64 printable ASCII characters without spaces, valid for 24 hours, for you and that route. The same key with the same request answers the first result instead of doing it twice; with another request it is `idempotency_mismatch`. Other routes ignore the header.
+- **Unchanged.** `GET /runs/{id}` has an `ETag`; with `If-None-Match` it answers `304`.
+- **Bodies.** At most 1 MiB, a pipeline 256 KiB. Upload chunks 8 MiB, webhooks 4 MiB, a secret 64 KiB, forms without a sign-in 2 to 16 KiB.
+- **Artifacts.** One holds at most 4 GiB in 4,096 files, all of a run together 16 GiB. A name has at most 64 bytes, a path in it 1,024.
+- **At once.** 16 connections from one address that is not a trusted proxy, 8 waiting polls and 32 event streams per user, 3 downloads in all. Past a limit the answer is `rate_limited`.
+- **Without a sign-in** there are limits per client address, for example 10 sign-ins and then one every 3 seconds. A reverse proxy has to pass that address on ([deployment](deployment.md)).
+
+## Follow a run
+
+Most integrations start a run and wait for it:
+
+```sh
+curl -X POST -H "authorization: Bearer $TOKEN" -H "idempotency-key: deploy-42" \
+  --data @run.json https://ci.example.com/api/v1/tenants/acme/repos/app/runs
+
+curl -N -H "authorization: Bearer $TOKEN" https://ci.example.com/api/v1/runs/run_.../events
+```
+
+```json
+{
+  "pipeline": "schema: 1\non: [manual]\njobs: ...",
+  "source": { "repo": "https://github.com/acme/app.git", "sha": "<full commit>", "ref": "refs/heads/main" },
+  "inputs": { "environment": "staging" }
+}
+```
+
+There are three ways to learn that something changed. All of them end when you lose access.
+
+**Event streams** (`text/event-stream`) for runs and logs. The first event is `status`.
+
+| Event | Data |
+|---|---|
+| `status` | `{state}`: `live`; `waiting` for a log that has not begun; `overdue` when a job is over but its log has no end yet; `stopping` when the controller shuts down: connect again |
+| `run` | `{version, finished: false, run}` after every change. Fast changes are skipped, not queued |
+| `finished` | The same with `finished: true`; the stream ends |
+| `frames` | `{first_line, frames: [{seq, step, stream, text}], gaps}` |
+| `complete` | `{attempt, gaps}`: the log is finished; the stream ends |
+| `refused` | An error as above; the stream ends |
+
+Connect again with the last `id` in `Last-Event-ID` and you miss nothing; a browser's `EventSource` does that by itself. A stream says something at least every 15 seconds.
+
+**Long polls** for clients that cannot stream: `GET /runs/{id}/wait?since=VERSION` answers when the run is no longer at that version, or after 25 seconds. `GET /attempts/{id}/logs?wait=1` does the same for a log.
+
+**Webhooks** to your own service do not exist. For GitHub repositories, use the [checks](checks.md).
 
 ## Routes
 
-All under `/api/v1`, JSON in and out, errors as `sentinel.error/1` ([protocol](protocol.md)); bodies bounded before they are read, each route class by its own limit ([body limits](#body-limits)); the intake routes bound their own bodies ([intake](intake.md)).
+"Who" names the least access: **anybody** (no credential), **signed in**, **member** of the organization, **read** or **run** access to the repository, **org admin** or **platform admin**. Unless a group says otherwise, reading needs `runs:read`, an org admin's credential `tenant:admin` and a platform admin's `platform:admin`.
 
-| Route | Auth | Scope | Does |
-|---|---|---|---|
-| `GET /dl/{token}` | none | — | redeem a short-lived download link: the bytes the entry or archive routes would stream, with the same file name, length and verification, without a credential ([below](#short-lived-download-links)) |
-| `GET /health` | none | — | `{ok:true, github_sign_in}`, or `503 {ok:false}` while the controller stops or has lost a thread it needs; `github_sign_in` is whether this deployment offers GitHub sign-in (what a sign-in page shows) |
-| `GET /ready` | none | — | readiness: `200 {ready:true, checks, degraded}` or `503` while shutting down, when the store cannot read or commit, or when a thread the controller needs has ended; `checks` has `stopping`, `store_reads`, `store_commits` and `ended_thread` (its name, or `null`); `degraded` lists codes only (`disk_below_watermark`, `backup_failing`, `backup_incomplete`, `no_workers_connected`) ([monitoring](monitoring.md)) |
-| `GET /metrics` (also `/metrics` outside `/api/v1`) | platform admin | `platform:admin` | the Prometheus text exposition (`text/plain; version=0.0.4`): HTTP, auth refusals, queue, workers, link, storage, backup and GitHub check publication figures; no tenant or repository labels ([monitoring](monitoring.md)) |
-| `POST /login` `{username,password}` | none | — | password login (`username` is a login name or a **verified email address**, any spelling of it; an unverified or unknown address is the same refusal as a wrong password) → `Set-Cookie` session (`Max-Age` is the session's absolute life; the idle deadline is enforced and slid by the server), body `{user, csrf}`; every non-accepted outcome is one `unauthenticated`. Each client (counted as the other unauthenticated budgets are) gets a burst of 10 attempts and then one per 3 s, all clients together 10 per second; past it the answer is `429 rate_limited` with `details.retry_after_ms`, before any password hash. A client that fails 10 times against one account is refused for the lockout window without a hash, a writer transaction or an audit row, and one failure after that window locks it again; other clients still reach the account, so a stranger cannot lock the super admin out by guessing. The account-wide lock of [local authentication](local-authentication.md) stays as the ceiling for many clients guessing together, at four times the per-client threshold. The body is read without a handler permit ([below](#unauthenticated-bodies)). Against login CSRF the body must be `content-type: application/json` (else `invalid_request`) and a present `Origin` must be the issuer's origin (else `forbidden`) |
-| `POST /logout` | session + CSRF | — | ends the session, clears the cookie |
-| `GET /setup` | none | — | `{open: bool, mail_configured: bool}` and nothing else about the instance: whether first-run setup is still available (no super admin yet) and whether the controller has a Resend key and sender (`mail_configured` is `false` once setup is closed). `no-store`; once closed it stays closed (one atomic read, no budget). While setup is open the route draws on its own per-client budget (burst 10, then one per 2 s; 20 per second across clients) and answers `429 rate_limited` with `details.retry_after_ms` past it; an open answer comes from a one-second cache, so a closure by `sentinel admin bootstrap` (another process) can show up to a second late, while the wizard closing it in the same process shows at once. Five wrong guesses on `POST /setup` lock the wizard, not this route: [the escape is `sentinel admin bootstrap`](admission.md#first-run-setup) |
-| `POST /setup` `{token, email, password, registration, instance_name, display_name?, tenant_creation?, base_url?, personal_namespace?, organization?}` | the one-time setup token from the host; `application/json` and this deployment's `Origin`; per client burst 5, then one per 10 s (deployment 1/s) | — | complete first-run setup in one commit ([admission](admission.md#first-run-setup)): the super admin (address stored verified, so it signs in at once), the registration policy (`closed`, `invite-only` or `approval-required`) and `tenant_creation` (`super-admin-only` default, or `approved-users`), the instance name and base URL, and an optional personal namespace and first organization; closes the bootstrap latch, kills the token and signs the administrator in → `201 {user, csrf, organization, personal_namespace, mfa_enrollment:"available"}` with the session cookie. A wrong, expired, absent or locked-out token is one `403 "setup token refused"`; setup already complete is `404`; a taken address or name `409`; a bad field `400`. Second-factor enrollment is offered, not forced: `POST /mfa/enroll` from the returned session |
-| `POST /setup/mail-test` `{token, to}` | the setup token; same rules and budget as `POST /setup` | — | send one test message to `to` through the controller's configured [Resend](configuration.md#email-delivery) key and sender (nothing is stored; the fixed Resend host is the only destination). `200 {sent:true}` or `200 {sent:false, failure:"not_configured"\|"invalid_settings"\|"transient"\|"permanent", reason}`: `not_configured` when no key and sender are set, `invalid_settings` for a `to` that is not an address, `transient` for a network error, `429` or `5xx`, `permanent` for a key problem (`401`/`403`) or a refused message (`422`, an unverified sender domain). `reason` is short and carries at most the status and Resend's error name, never the key or an address. A failure never blocks setup. Unknown fields are `400`. One test at a time (`429` while another runs) |
-| `POST /orgs` `{slug}` | browser session + CSRF; per client burst 5, then one per 10 s (deployment 2/s) | — | create an organization the caller administers when the [tenant-creation policy](admission.md#self-service-organizations) is `approved-users` and the account is approved (a platform administrator always may) → `201 {slug, role:"admin"}`. `400` for a reserved or malformed name (2–63 bytes of `a-z`, `0-9`, `-`), `409` for a taken one or for the name of a GitHub account the App is installed on (the slug check inherently says so; the budget bounds probing; [held names](admission.md#self-service-organizations)), `403` when the policy or the account does not allow it, `quota_exceeded` past 3 an hour or 10 in all |
-| `GET /tenants/{slug}/settings` | member | `runs:read` | the namespace's `kind` (`personal` or `organization`), `membership` (`app`, or `github` when GitHub confirms it), `github_installation`, the caller's `role` and `created_ms`; for a GitHub-backed organization the caller's own `github_sync` `{confirmed_ms (when GitHub last confirmed the membership, or null), check_due (a check is waiting to run), unanswered (passes in a row GitHub could not answer: rate limit, outage, missing App permission — existing access is kept for the grace period and nothing new is granted)}`; for an administrator also `auto_join` `{applies, domains}`: read-only here, the rule being the deployment's [setting](configuration.md#domain-auto-join) and never applying to a personal or GitHub-backed namespace. A namespace the caller cannot see is `not_found` like every slug route |
-| `POST /register` `{email, password, display_name?, invitation?}` | none; `application/json` and this deployment's `Origin`; per client burst 5, then one per 20 s (deployment 2/s) | — | self-service sign-up by email when the [registration policy](admission.md#registration-policy) allows it (`invitation` is an `sntl_…` secret). `202 {status:"accepted", verification:"email"\|"operator"}` for a new address, an address already verified by another account and a merely claimed one **alike**; `403` when registration is closed, an invitation is required or the invitation cannot be used; `400` for a malformed address or password. The address signs in only once verified. `verification` says whether the link is mailed or the operator hands it over ([admission](admission.md#email-identity-and-email-invitations)) |
-| `POST /email/verify` `{token, password?}` | the password of the account the link belongs to, or that account's session + CSRF; same JSON/`Origin` rules; per client burst 8, then one per 15 s | — | spend a verification token: single-use, 24 h, tied to its address → `{verified:true, joined}` (`joined` when it also redeemed an email invitation); an unknown, spent, expired, voided or "verified elsewhere first" token is one `invalid_request`; without the account's proof `403` and the link stays usable; `429` while the account's password is locked |
-| `POST /email/resend` `{email, password}` | none; as above | — | the "I never got it" form, sent for the claimant with that password: always `202` whatever the address and password, with the per-account and per-recipient [mail limits](#mail-limits) applied silently |
-| `POST /me/email` `{email}` | session + CSRF | — | add an address to the account or ask to change it: the new address is a claim until its link is opened and the old verified one stays the identity until then; `202` for every outcome (another account holds the address, the allowance is spent, a link was queued), so the reply never reveals whether an address is taken; only the per-client budget answers `429`; `400` for a bearer or OAuth credential |
-| `POST /me/email/resend` | session + CSRF | — | send the pending link again; `409` when nothing is pending, `429` when the allowance is spent |
-| `POST /invitations/accept` `{token}` | session + CSRF | — | present an invitation as the signed-in account: a link-form one joins (`200 {status:"joined", tenant}`); an email-addressed one joins at once when the account holds that address verified, otherwise `202 {status:"verification_sent"}` and the join happens when the link is opened; `already_member` leaves it unspent; unknown, spent, expired, revoked, addressed elsewhere or for a GitHub-backed organization is one `not_found`; so is a host-local invitation to a tenant presented by a platform administrator, which stays unspent ([admission](admission.md#invitations)) |
-| `POST /tenants/{slug}/invitations` `{email, role?, expires_in_secs?, reason?}` | tenant admin; fresh step-up for role `admin` | `tenant:admin` | invite a person by email to an app-created organization (`role` `reader` by default, `expires_in_secs` 1 s–30 d, default 7 d) → `201 {id, role, expires_ms, delivery:"email"}`, or `delivery:"link"` with the one-time `token` when this deployment sends no mail; `400` for a GitHub-backed organization, a bad address, role or lifetime; 50 per organization per hour |
-| `GET /tenants/{slug}/invitations` | tenant admin | `tenant:admin` | the organization's invitations, newest first: `id`, `email`, `role`, `expires_ms`, `state` (`pending`, `redeemed`, `revoked`, `expired`); never a secret |
-| `DELETE /tenants/{slug}/invitations/{inv}` | tenant admin | `tenant:admin` | revoke an unspent invitation of this organization (optional body `{reason}`); another organization's is `not_found`. Creating or revoking as a platform administrator who is not an administrator-member needs fresh step-up and a `reason` ([step-up](step-up.md)), audited as `platform-override` |
-| `GET /me` | any | — | who the credential is and how: `user`, `username` (local login name or `null`), `email` and `email_verified` (the account's address, verified or not; `null`/`false` without one), `via` (`bearer`, `session`, `oauth`), `super_admin`, `tenant`/`repo` narrowing, `scopes` (names), `stepped_up` (a session inside its step-up window), `mfa` (the account has TOTP), for an OAuth token its `grant` and `expires_ms`, and for a browser session its `csrf` secret, so a page can act whichever page signed the person in (absent for a session older than this field: sign in again) |
-| `GET /tenants` | any | `runs:read` | the tenants the caller is a member of, by slug, with its role in each, the namespace's `kind` (`personal`, `organization`) and its `membership` source (`app`, `github`) (`{tenants:[{slug, role, kind, membership}], super_admin}`); a credential narrowed to a tenant lists that one only |
-| `POST /step-up` `{method, code}` | session + CSRF | — | a browser session proves presence again: `method` is `totp`, `recovery` or `password` (the last only for an account without TOTP) → `{stepped_up:true, until_ms}`; a wrong proof is one `forbidden` with `details.step_up`, counted by the store against the session and the factor; a bearer or OAuth token is `invalid_request` (they never step up); needs the deployment master key |
-| `GET /me/security` | browser session | — | what an account page shows, metadata only: `password` (the account has a local password), `mfa` `{enrolled, pending (an enrollment begun and not confirmed), recovery_codes_remaining}`, `identities` `[{provider, linked_ms}]` (never a subject), `github_link` (the deployment offers linking) |
-| `POST /mfa/enroll` `{password?}` | session + CSRF | — | begin enrolling an authenticator app → `{provisioning_uri}` (an `otpauth://` URI carrying the seed, **shown once**; `no-store`). An account **with a password** must send it (`invalid_request` without; a wrong one is `forbidden` `enrollment refused`, counted against the session, five revoke it); an account **without one** (GitHub-only) needs no body but a session issued within the step-up window, else `forbidden` with `details.reauthenticate`. `409 conflict` when a factor is already confirmed (replace it by removing it under step-up first); a repeat before confirming supersedes the earlier seed. Nothing about authentication changes until confirmed. Draws on the sign-in admission budget when a password is hashed; needs the deployment master key |
-| `POST /mfa/enroll/confirm` `{code}` | session + CSRF | — | a current six-digit code from the app proves it holds the seed → `{recovery_codes:[10 strings], stepped_up:true, until_ms}`; the recovery codes are **shown once** and the session is stepped up. A wrong code is `forbidden` (`code refused`), audited as a failed proof and counted against the session — five revoke it, and the enrollment stays pending for the next sign-in; a body that is not 1–64 bytes is `invalid_request`; none begun is `not_found`. The code's time step is spent, so the same code cannot step up afterwards |
-| `POST /mfa/recovery-codes` | session + CSRF, **stepped-up** | — | replace the recovery codes with ten new ones → `{recovery_codes}`, shown once; the old set stops working. A cold session gets `forbidden` with `details.step_up`; no enrolled factor is `not_found` |
-| `POST /password` `{current, new}` | session + CSRF | — | change the local password. The current password is always required; with a second factor enrolled a **fresh step-up** is too, asked for before the password is judged (`forbidden` with `details.step_up`). Success → `{ok:true, signed_out:true}`, **every** session and OAuth grant of the account is revoked (this one included) and the response clears the cookie, so sign in again. A wrong current password — or an account with no local password — is one `forbidden` (`password change refused`); wrong passwords count against the session (five revoke it) and never against the second factor. A new password outside 12–256 bytes is `invalid_request`. Draws on the sign-in admission budget before any hash |
-| `POST /identities/github/link` | session + CSRF, **stepped-up**, GitHub sign-in configured | — | begin linking a GitHub account to the signed-in account → `{authorize_url, expires_in}` and the `__Host-sentinel_signin` cookie; the browser navigates to `authorize_url`, and the rest is the [sign-in round trip](github-sign-in.md#linking-from-a-signed-in-session) ending on `/` with the session unchanged. A cold session gets `forbidden` with `details.step_up`; the callback hop links only in the session that began it, and an identity another account holds is refused, never moved. Rate-limited per client like the sign-in routes |
-| `GET /grants` | browser session, or a token | `tenant:admin` unless the token lists its own grant | the caller's own OAuth grants as metadata (`{grants:[{id, user, client_id, kind, scope, tenant, repo, name, created_ms, expires_ms, last_used_ms, revoked}]}`, newest first, at most 100); never a token ([OAuth](oauth.md#service-account-grants)). A browser session or a token holding `tenant:admin` lists every grant of the account; any other OAuth token lists only the grant it was issued under, so a `runs:read` token cannot enumerate its siblings. A `sntl_` credential without `tenant:admin` has no grant of its own and gets `forbidden` naming the scope |
-| `DELETE /grants/{grt}` | owner, the home tenant's admin for a service grant, or platform admin | `tenant:admin`, unless the token revokes its own grant (a browser session needs no scope) | revoke the grant (reason 7, audited) → `{grant, revoked:true}`; a token without the scope that names another grant is `forbidden` with `details.scope`; anyone else without authority over it `not_found`; its access tokens are then `401` and refresh tokens `invalid_grant` |
-| `POST /tenants/{slug}/service-accounts` `{name, role?, reason?}` | tenant admin, **stepped-up session** | `tenant:admin` | create a service principal confined to the tenant (role `reader` or `operator`, default operator) → `201 {user, name, role}`; audited `ServiceAccountCreated`. Minting credentials needs a browser session that proved presence within the step-up window, re-checked in the writing transaction: a bearer or OAuth token, even a tenant administrator's, is `forbidden` with `details.step_up` ([step-up](step-up.md#what-requires-step-up)). `reason` (1–100 characters) is required of a platform administrator who does not administer the tenant, and audited as `platform-override` |
-| `PUT /tenants/{slug}/service-accounts/{usr}/repos/{name}` `{access:["read","run"], reason?}` | tenant admin, **stepped-up session** | `tenant:admin` | set the account's access to one repository of the tenant (`[]` withdraws) → `{user, repo, access}`; same step-up and `reason` rule, withdrawal included; an id that is not an active service account of the tenant (a person, another tenant's account, nobody) is the same `not_found` on this and the two routes below, so the route cannot probe which `usr_` ids exist |
-| `POST /tenants/{slug}/service-accounts/{usr}/grants` `{name, scope, repo?, expires_in_ms?, reason?}` | tenant admin, **stepped-up session** | `tenant:admin` | issue a service grant (1 h..90 d, default 30 d; never `tenant:admin`/`platform:admin`) → `201 {grant, refresh_token, expires_ms, scope}`; the `sntl_rt_` token is shown this once; same step-up and `reason` rule. Grants a person minted are revoked when that person's sessions are revoked ([step-up](step-up.md#service-credentials-minted-by-a-session)) |
-| `GET /tenants/{slug}/service-accounts/{usr}/grants` | tenant admin | `tenant:admin` | the account's grants as metadata; a revoked grant stays listed until the next maintenance purge (about ten minutes) |
-| `GET /github/app` | any signed-in credential | — | whether a GitHub App is in force and its public facts: `{configured, source ("files", "manifest" or null), app, webhook_reachable, reason, can_create, install_url}`; a platform administrator also sees `public_url`, `webhook_url` and `create_refusal` ([GitHub App](github-app.md#http-contract)) |
-| `POST /github/app/manifest` `{owner:{kind:"user"} or {kind:"organization", login}, public?}` | browser session + CSRF, platform administrator, **stepped-up** | — | begin one-click App creation → `{action_url, manifest, state, expires_ms}`; `409` with `details.reason` (`files`, `configured`, `no_public_url`, `public_url_has_path`, `no_master_key`), `403` with `details.step_up`, `400` for a bad owner; the body is at most 4 KiB |
-| `POST /github/app/conversion` `{code, state, tenant?, reason?}` | browser session + CSRF, platform administrator | — | spend the single-use state, exchange GitHub's code, seal and store the App and put it in force without a restart → `{app, install_url}`; `404` for a refused state, `409`, `502 upstream_failed` |
-| `POST /github/app/installation` `{installation_id, state, setup_action}` | browser session + CSRF | — | bind an installation GitHub reports to the tenant the state names, after the App itself confirms it → `{tenant, account}`; `404` for a refused state, `403` with `details.reason`, `409` (`bound_elsewhere`, `not_configured`), `502 upstream_failed` |
-| `POST /tenants/{slug}/github/installation-url` `{reason?}` | browser session + CSRF, tenant admin (a platform administrator outside the tenant: fresh step-up and a `reason`) | — | mint a one-time installation link → `{install_url, expires_ms}`; `404` unknown tenant, `409` `not_configured`, `400` when the `reason` is missing |
-| `GET /tenants/{slug}/runner-mode` | member | `runs:read` | runner mode as the tenant reads it: `{enabled, classes, missing}` — the switch, the classes this deployment serves (what a workflow's `runs-on:` may name, [configuration](configuration.md#runner-classes)), and the App permissions its installations still lack, named as GitHub's App settings name them. Reads only; `404` for a tenant the caller has no part in ([GitHub App](github-app.md#runner-mode-permissions)) |
-| `POST /tenants/{slug}/runner-mode` `{enabled}` | tenant admin | `tenant:admin` | turn runner mode on or off → `{enabled, refused}`, `refused` being the remotes of bound repositories GitHub does not call private, whose jobs are not served ([runner mode](runner-mode.md#private-repositories-only)). Enabling is refused `409` with `details.missing` naming exactly what the App's installations lack (`["actions", "organization_self_hosted_runners"]`, or `["actions", "administration"]` in a personal namespace), `409` with `details.reason: "not_configured"` when the tenant has no live installation or the deployment no GitHub App, and `409` with `"no_private_repository"` when GitHub calls none of the tenant's repositories private; disabling never is. The change is audited (`runner-mode-changed`); asking for the state it already has changes nothing and audits nothing |
-| `POST /hooks/github` | App webhook signature | — | GitHub webhooks ([intake](intake.md)): raw-body HMAC-SHA256, delivery dedup, `push`, `pull_request`, `merge_group` and `workflow_job` intake, `ping` probe. `not_found` until `<data_dir>/github-webhook.json` exists |
-| `POST /intake/{repo}` | repository hook secret | — | generic ref updates ([intake](intake.md)): bounded JSON, dedup, durable acceptance → `202` with the delivery id |
-| `GET /tenants/{slug}/repos?after&limit` | member | `runs:read` | repositories visible to the caller, a page by repository id (`limit` default and maximum 100): `next` is the `after` of the following page, or `null`; a tenant the caller has no part in is `not_found`, exactly like one that does not exist |
-| `GET /runs?after&limit&repository&state&branch&mine&include` | any | `runs:read` | the newest runs of every repository the caller may read, newest first → `{runs, next}`. `limit` is 1–500, default 100; `next` is the cursor of the following page, passed back as `after`, and `null` on the last one. A cursor names a place in time, so pages stay stable when runs share a millisecond or new ones arrive, and it still holds when the run it names is out of the caller's sight; anything else is `invalid_cursor`, and `before` is `invalid_request`. The filters combine: `repository=organization/name` (`not_found` when the caller cannot read it), `state` (`pending`, `active`, `passed`, `failed`, `infra_failed`, `timed_out`, `canceled`, `skipped`) and `branch` (a value without `refs/` means `refs/heads/<value>`; a pull request's runs are under its base branch) or, instead of `branch`, `mine=1`: runs the caller started, by hand or as the GitHub account linked to them that a webhook names as its sender. Each run carries `id`, `repository` (`{tenant, name}`), `sha`, `ref`, `head_ref`, `pr`, `pipeline`, `subject`, `author`, `created_ms`, `queued_ms`, `started_ms`, `finished_ms`, `usual_ms`, `state` and `trigger`, as in `GET /runs/{id}`. `include=jobs` adds `jobs`, one `[name, state, ready, start, work, end]` per job in pipeline order, the four times in milliseconds after `queued_ms` or `null` (all four for a job that ended before a rerun); `include=failure` (which needs `logs:read`) adds the [failure](#why-a-job-failed) of the first failed job that has one, with its `job` (`{id, name}`) and `failed_jobs`, how many failed, or `null`. One indexed query: it reads at most a page from the index of each readable repository, whatever the number of runs. A credential that reads nothing gets an empty page |
-| `GET /tenants/{slug}/repos/{name}/runs?limit&after&ref\|pr\|sha` | `read` | `runs:read` | one repository's runs, in the pages and the shape of `GET /runs`. At most one filter, each a range on its own index: `ref` exactly (a value without `refs/` means `refs/heads/<value>`; a pull request's ref is its base branch), `pr` (a pull request number), `sha` (a lowercase commit prefix of 7 to 64 hex digits); another combination, a repeated parameter or a shorter prefix is `invalid_request` |
-| `GET /tenants/{slug}/repos/{name}/durations?runs&job` | `read` | `runs:read` | job duration percentiles over the repository's newest `runs` runs (default 100, **ceiling 500**; a larger value is served at the ceiling and `window.requested` says so), from the attempts' stored phase timings. Each run contributes the newest attempt of each job that has a stored summary (a rerun replaces the attempt before it; one still running is not yet counted). An attempt's **duration** is the longer of `checkout` and `image_pull` (they run side by side), plus `container_start`, `steps` and `finalize`, and exists only when all of those were measured, so an attempt that never reached its steps is counted in `attempts` and in the phases it did measure but has no `total` — unmeasured fields are absent, never zero. → `{window:{requested, runs, oldest_ms, newest_ms}, jobs:[{job, attempts, total, phases, samples?}], truncated, unreadable}`: `window.runs` is how many runs the window really holds (fewer than `requested` for a young repository) with the creation time of the oldest and newest; `total` and each entry of `phases` (`checkout`, `checkout_fetch`, `checkout_materialize`, `image_pull`, `container_start`, `steps`, `finalize`, present only when measured) are `{count, p50_ns, p95_ns}` by **nearest rank** over `count` attempts (the smallest value with at least that share of them at or below it); `total` is `null` when no attempt had a duration. `job` (an exact name, at most 128 bytes) narrows `jobs` to that one and adds `samples`, newest run first, `{run, attempt, fence, created_ms, timings_ns, total_ns?}`, the points the percentiles came from. At most 128 distinct job names are reported (`truncated`), and a stored summary that does not decode is left out and counted in `unreadable`. The work is keyed: the newest runs by `runs_by_repo`, each run's jobs by `jobs_by_run` (or `(run_id, name)`), each job's newest attempt by `(job_id, fence)`; no table is scanned |
-| `GET /tenants/{slug}/repos/{name}/compare?base&head` | `read` | `runs:read` | two attempts (`att_…`) of the same job, side by side: `{job, base, head, delta_ns}`, each side `{attempt, run, fence, created_ms, present, timings_ns?, total_ns?}` (the same phase names and duration rule as `durations`; `present:false` for an attempt that has not reported its summary) and `delta_ns` the head minus the base, in nanoseconds, for each phase and for `total` that **both** sides measured. The attempts may be of different runs or two attempts of one job in one run. An attempt of another repository or tenant is `not_found` whichever side it is on, exactly as if it did not exist; attempts of jobs with different names are `invalid_request`; a missing or malformed `base` or `head` is `invalid_request` |
-| `GET /tenants/{slug}/repos/{name}/flakes?days&limit` | `read` | `runs:read` | the repository's flaky tests over a window, worst first ([flaky tests](flaky-tests.md)): a test is flaky when it failed on one attempt and passed on a later attempt of the **same** commit, and a test that failed on every attempt is broken and counted rather than listed. `days` is 1 to 366 (default: the deployment's log retention, since a test's outcomes are kept exactly as long as the log its report was read beside; a value outside the range is served at the default) and `limit` is 1 to 200 tests (default 20). → `{repository, window:{days, since_ms, rows, oldest_ms, newest_ms}, tests:[{identity, suite, name, attempts, failed, passed, skipped, commits, flakes, rate_bps, last_failed_ms}], broken, truncated}`; `commits` is how many commits the test ran in and `flakes` how many of those it failed and then passed on, so `rate_bps` is flakes per 10,000 commits; `rows` is what the window held, `broken` how many tests failed on every attempt and were left out, and `truncated` that the scan stopped at its bound. Rows a repository's cap evicted are gone from both the window and the rate. Another tenant's repository is `not_found`, exactly as if it did not exist; the work is keyed on `(tenant, repo, identity, sha, at_ms)` so a report reads one repository's window and never scans the table |
-| `GET /tenants/{slug}/repos/{name}/logs/search?q&runs&limit&run&attempt&after&carry` | `read` | `logs:read` | bounded literal search of the logs of a repository's recent runs, by the contract of the per-attempt search above, applied attempt by attempt: `q` is 1–256 bytes, matched byte for byte, one report per line, a line split across frames found once. The window is the newest `runs` runs (default 20, **ceiling 100**) and, in each, the newest attempt of each job, runs newest first and jobs in pipeline order. A request scans at most **4 MiB of log payload in all** (a frame that would pass it waits for the next request, except the first frame of an attempt started after earlier ones spent most of it, so a request may read up to one frame, 32 KiB, more), looks at no more than 256 attempts, and stops at `limit` matching lines (default 100, max 500; checked between frames and attempts, so the last frame may add a few more) → `{matches:[{run, job, attempt, seq, step, stream, text}], attempts_scanned, scanned_bytes, expired_attempts, missing_logs, runs_in_window, next, complete}`; `text` as in the per-attempt route. An attempt whose log retention removed ([retention](retention.md)) is skipped and counted in `expired_attempts` (its own route answers `expired_ms`); an attempt with no stored log is counted in `missing_logs`. When a bound stopped the request `next` is `{run, attempt, after, carry, runs}` — the attempt to resume in (a request that stopped between attempts starts the next with `after` 0 and no `carry`), the position and carry inside it, and the runs of the window left, this one included — and `complete` is `false`; pass them back as `run`, `attempt`, `after`, `carry` and `runs` with the same `q`, and the pages together are the same lines as one unbounded scan, whatever the cut. The window is counted from the first request and never grows across continuations. `run` and `attempt` go together (`after` and `carry` only with them), an attempt of another repository's run, or a run of another repository, is `not_found`, a malformed or mismatched `carry` is `invalid_request`. A live attempt's log is scanned up to the frames stored at that moment; `complete` means the window was scanned to its end |
-| `GET /tenants/{slug}/sync?since_ms&after&limit` | member | `runs:read` | GitHub synchronization per repository the caller may read (repository-id keyset, `limit` at most 100): check publications still `pending` and the oldest one's `oldest_pending_ms` (its last change), `refused` since `since_ms` (default the last 24 h) with `last_refused_ms`, `last_published_ms`, and webhook or generic deliveries not yet resolved (`open_deliveries`, `oldest_delivery_ms`); plus `now_ms`. Each figure is one probe of an index over rows in that state |
-| `POST /tenants/{slug}/repos/{name}/runs` `{pipeline, source:{repo,sha,ref}, name?, inputs?, fresh?}` | `run` | `runs:write` | compile, pin, create the run and its jobs, resolve every digest-pinned image, record manual provenance, wake the dispatcher → `201` run status, whose `pipeline` names the pipeline it belongs to. `name` selects one of the document's named pipelines and is required when it declares several (`400` `the document declares N pipelines; name one`, and `declares no pipeline \`<name>\`` for a name it does not declare); `inputs` passes values for the pipeline's declared inputs, and a value outside its bound — or a missing required one, or a name the pipeline declares nothing about — is `400` before any run exists, naming the input and the bound ([pipeline schema](pipeline-schema.md#inputs)). `fresh: true` makes every task of the run execute instead of serving a sealed task result, and the run seals nothing itself, so it behaves exactly as a pipeline that declares no `reuse:` ([cache](cache.md#task-results)); it is recorded on the run and cannot be changed afterwards. `Idempotency-Key` replays the same run (`200`) and refuses a different body (`idempotency_mismatch`). A write the controller stopped waiting for is `503 outcome_unknown` (not retryable as is: the run may still be created); repeat it only with the same key, or list runs first. Every image must be pinned by digest. A pipeline declaring `secrets`, `secret_files` or `registry_auth` is `403 forbidden` (`details.reason` `manual_run_secrets`): manual runs never receive secrets ([secrets](secrets.md#who-may-cause-a-delivery)). On a bound repository `allowed_refs` gates the ref name and the remote, not the commit: `RUN` is effectively read of any commit the binding's credential can fetch by hash ([sources](sources.md#two-transports-one-authority)) |
-| `GET /tenants/{slug}/repos/{name}/workflows?commit=` | tenant admin | `tenant:admin` | the repository's GitHub Actions workflows at a commit, or at the default branch's head ([workflow analysis](workflow-analysis.md#the-inventory)): `schema` (`sentinel.workflow-inventory/1`), `commit`, `default_branch`, `private`, `runner_mode`, `missing` (the write permissions the pull request would lack) and `workflows`, each with `path` and either `error` or `name`, `events` and `jobs`. `404` for a commit the repository does not hold, `409` `not_configured` without a GitHub App, `413` past the read's bounds, `429` when GitHub asks for a pause, `502` when it does not answer |
-| `POST /tenants/{slug}/repos/{name}/workflows/preview` `{commit?, jobs?: [{workflow, job}]}` | tenant admin | `tenant:admin` | the label change of the jobs named, or of every job that can move and shows no sign of publishing or deploying ([workflow analysis](workflow-analysis.md#the-label-change)): `schema` (`sentinel.runner-labels/1`), `commit`, `jobs`, `held` (movable jobs left out until they are named, with why) and `workflows` (`path`, `diff`). Writes nothing. `400` for a job that does not exist, `409` with the job's blocking `reason` for one that cannot move |
-| `POST /tenants/{slug}/repos/{name}/workflows/pull-request` `{commit, jobs: [{workflow, job}]}` | tenant admin, fresh step-up | `tenant:admin` | writes the change of exactly these jobs to `sentinel/runner-labels` and opens its pull request, or updates the open one ([workflow analysis](workflow-analysis.md#the-pull-request)) → the preview's answer and `pull_request` (`number`, `url`, `branch`, `base`, `head`, `state` `opened` or `updated`). `409` with `details.reason` `runner_mode_off`, `permissions` (and `missing`), `public`, `stale` (and the branch's `commit`), `no_change`, `branch_changed`, `refused`, or the reason a job is blocked |
-| `GET /runs/{id}` | `read` | `runs:read` | the run and its jobs: `repository` (`{tenant, name}`, beside the ids `tenant` and `repo`), `ref` (the full ref; a pull request's base branch), `head_ref` (a pull request's own branch, a bare name) and `pr`, `queued_ms` (when the run was last put to work: `created_ms`, or its rerun after it had finished), since then `started_ms` (the first job got a worker) and `finished_ms` (the last one ended), and `usual_ms`: the median length of the last 20 passed runs of the same repository, pipeline and trigger that did not run again, fixed when the run is created and `null` below three. A run's length is `finished_ms` minus `queued_ms`. A job's `usual_ms` is the same over its time from `leased_ms` to `terminal_ms`. `subject` and `author` (what the webhook said of the change: the commit's subject line and author, or the pull request's title and the login that opened it; one line of at most 256 and 128 characters, `null` when no webhook described it), state, failure class, trigger (`push`, `tag`, `pull_request`, `manual`), `actor` (`{user_id, display_name}`, present only on a `manual` run: the Sentinel user or service account that started it, read in one keyed probe of its provenance row under the run's own tenant, so a caller who may not read the run learns nothing of it; `display_name` is that account's name while it is still a member of the run's tenant and `null` after it left. A webhook run and a polled transition carry no `actor` field at all: the provider's sender is text its author chose and is never stored or shown as a Sentinel principal), cancel flag, newest attempt, `log_state` (`pending`/`incomplete`/`complete` of that attempt's durable log end, `null` until an attempt exists), fence, `worker` (`{id, name}` of the newest attempt), `usual_ms`, `failure` ([why it failed](#why-a-job-failed), only for a caller with `logs:read`) and `failure_pending`, `lock_wait` (the external resource the job waited out its bound for, set only on a job that failed with `resource_lock`, `null` otherwise), phase timestamps, and `outputs` (`{name: value}` of what the job declared and exported, in declaration order, empty when it declared none: plain text public within the tenant, and the worker refuses a value that repeats a delivered secret). The answer carries a weak `ETag`, the run's version; `If-None-Match` with it answers `304` without building the document |
-| `GET /runs/{id}/pipeline` | `read` | `runs:read` | repository-authorized `sentinel.explain/1` view of the immutable compiled pipeline in that run's stored spec; includes declared jobs, budgets, caches, artifacts, secret names and unresolved expressions, never secret values |
-| `GET /runs/{id}/sources` | `read` | `runs:read` | the run's source manifest: `{run, sources: [{job_index, checkout_index, repo, name, path, ref, revision, history, resolved_ms}]}`, one row per checkout of every job in job and checkout order, `checkout_index` 0 being the run's own checkout at the workspace root and the rest its declared ones, each with the revision the controller resolved and the history it asked for ([sources](sources.md#additional-checkouts)). Written once per run, so it answers what a run built after the branch has moved and after a rerun; another tenant's run is the same `not_found` |
-| `GET /runs/{id}/wait?since&timeout_ms` | `read` | `runs:read` | long poll for a change → `{version, changed, finished, run}` with `run` the same document as `GET /runs/{id}`. `version` is 16 hex digits (64-bit FNV-1a over the run's cancel flag and each job's id, state, fence, cancel flag, newest attempt's log state and whether its failure is known). Answers at once without `since`, when `since` differs, or when every job is terminal; the answer's `version`, `finished` and `run` come from one read snapshot, so `finished: true` always describes the `run` beside it; otherwise parks on the store's commit notifier — re-reading only the version, at most every 10 ms — until something visible changes or `timeout_ms` (1–25000, default 25000) passes (`changed:false`). At most 32 subscribers (run waits and `logs?wait=1` together) park at once, and at most 8 of one user; beyond that the poll is `rate_limited` with `details.retry_after_ms`. A parked wait re-authorizes when the tenant's authorization epoch moves and ends when its client hangs up ([live updates](#live-updates)) |
-| `GET /runs/{id}/events?since` | `read` | `runs:read` | the same as server-sent events: `run` for each new version, then `finished` ([event streams](#event-streams)). `since` is the version the client has; a `Last-Event-ID` header wins over it |
-| `POST /runs/{id}/cancel` | `run` | `runs:write` | `cancel_run` ([cancellation](architecture.md#the-state-of-a-job)) |
-| `POST /jobs/{id}/cancel` | `run` | `runs:write` | `cancel` → `terminal`, `requested` or `alreadyterminal` |
-| `POST /jobs/{id}/rerun` | `run` | `runs:write` | a new attempt of a finished job, which also returns the jobs downstream of it that ended `skipped` to `blocked` so they are decided again, clears the run's cancel flag, and marks the run fresh so the rerun executes its task instead of serving a sealed result ([rerun semantics](pipeline-schema.md#run-specification), [task results](cache.md#task-results)); `conflict` for a running or cancelled one |
-| `POST /runs/{id}/rerun` `{"jobs":"failed"}` | `run` | `runs:write` | every job of the run that failed, timed out or was lost to its worker runs again, in one transaction, as by `POST /jobs/{id}/rerun` → `{run, jobs:[{id, state}]}`. One that needs another of them is `blocked` behind it; canceled jobs stay as they are; `conflict` with `details.reason` `nothing_failed` when that leaves none |
-| `GET /runs/histogram?since_ms&buckets&repository` | any | `runs:read` | how many runs were created in each of `buckets` (1–200, default 96) equal parts of the time from `since_ms` (default 24 hours ago, at most 7 days) until now, by their state, over the repositories the caller may read → `{since_ms, until_ms, bucket_ms, buckets:[{passed: 3, …}]}`; a state without runs is left out |
-| `GET /repositories/summary?limit` | any | `runs:read` | the repositories the caller may read, those with the newest runs first (`limit` 1–100, default 12) → `{repositories, total}`. Each carries `id`, `repository`, `last_run_ms` and, for its default `branch` without pull requests: `state` (the newest commit with a verdict: failed once a pipeline of it failed, passed only when all have ended), `results` (the last 60 finished runs, oldest first, `[state, length in ms]`), and for the `pipeline` most of them belong to `usual_ms`, `days` (the last 14 whole UTC days with a finished run: `day_ms`, `median_ms`, `passed`, `failed`) and `change_ms` (the last seven daily medians against the seven before). `branch` is `null` until a GitHub webhook has named it, and the row is then about every run. A figure with fewer than three values behind it is `null` |
-| `GET /attempts/{id}/logs?after\|cursor\|line\|at&limit&wait=1&step` | `read` | `logs:read` | frames after a position from the segmented store the controller writes ([logs](architecture.md#data)) → `{attempt, frames:[{seq, step, stream, text}], first_line, complete, gaps, next_after, next, seek}`. `first_line` is the 1-based line the first frame starts on, counted over the stored frames in stored order as `line=N` counts (a frame that goes on with a line begun before it starts on that line); `null` without a frame, or when the log's index is lost. `line=N` (1-based, the merged stream in stored order) and `at=<ms>` (wall clock) name the position through the log's sparse index instead of a sequence: each answers the page from the position the lookup found and a `seek` object — `{line, after, found, exact, complete}` for a line, `{at_ms, after, until, complete}` for an instant — where `exact` false says the number counts stored frames only (a gap at or before the line, a late fill, or a line at or past the first sequence the log ever lacked) and `found` false says the log holds fewer lines, at the newest stored position, so a live log is asked again and a finished one never gains it. Either is exclusive with the other, with `after` and with `cursor`. The position is `after` (a sequence number) or `cursor` (the versioned `c1` cursor of [protocol](protocol.md#cursors), bound to the tenant and the attempt — the answer's `next`); not both. A malformed `after`, `limit` or `step` is `invalid_request`; a malformed, foreign-tenant or other-attempt cursor is `invalid_cursor`. A page holds at most `limit` frames (default 100, max 500) and 1 MiB of frame payload, and decodes at most 16 MiB past the position; a page cut by any bound carries `next_after` (continue from it — `next` is the same position as a cursor), `null` when the page reached the end of what is stored. `step` serves one step only; `wait=1` parks up to 25 s for more — on the log store's append notifier, re-reading only when this attempt's log grew — holding one of the 32 subscriber slots it shares with run waits (beyond them, or beyond the user's share of 8, a parked poll is `rate_limited` with `details.retry_after_ms`); a log that has not begun is waited for too (without `wait`, and once its attempt is over, it is `not_found`); a poll with frames to return, a complete log or a finished step never parks; `step_done` says, with a `step` filter, that the log has moved past that step (no frame of it will come); `complete` and `gaps` say when the log is closed (a live log's gaps include the holes stored so far); a log retention removed ([retention](retention.md)) answers at once with no frames, `complete: true` and `expired_ms`, when it was removed — as does its search |
-| `GET /attempts/{id}/logs/stream?after` | `read` | `logs:read` | a log as server-sent events: `frames` as they are stored, then `complete` ([event streams](#event-streams)). `after` is the last frame the client has; a `Last-Event-ID` header wins over it. `not_found` when the attempt is over and left no log |
-| `GET /attempts/{id}/logs/search?q&after&limit&carry` | `read` | `logs:read` | bounded literal search: `q` is 1–256 bytes, percent-decoded (`+` is a space), matched byte for byte with `memmem`, one report per line. A string split across consecutive frames of the same step and stream is found too, once, and reported with the frame it ends in — whatever lies between the pieces: other frames, a sealed log segment, or the cut between two requests (the scan keeps each stream's open line as its last `len(q) − 1` bytes). Frames past `after` are scanned in stored order, at most 4 MiB of payload (a frame that would pass it waits for the next request) and `limit` matching lines (default 100, max 500; checked between frames) per request → `{attempt, matches:[{seq, step, stream, text}], next_after, next_carry, complete}`; `text` is the matching line, at most 512 bytes around the match (from the match itself when it began in an earlier frame). When a bound stopped the request, `next_after` and `next_carry` (opaque hex, at most 1,066 characters) are where it resumes: pass them back as `after` and `carry` with the same `q`. A `carry` for another `after` or `q` length, or malformed, is `invalid_request`. Without `carry` the state is rebuilt from the segment holding `after` (the sealed one when `after` ends it), so a line begun before that segment can be missed or repeated — older clients only. `complete` means the log is finished and was scanned to its end |
-| `GET /attempts/{id}/logs/outline?points` | `read` | `logs:read` | how the log grew, from its index alone → `{attempt, complete, lines, bytes, points:[[seq, line, bytes, at_ms, step]]}`: up to and with frame `seq` the log held `line` lines and `bytes` stored bytes, at `at_ms`. At most `points` (16–2,000, default 512), chosen so that silences stay visible. A live log's last point is up to 64 frames behind; an expired log has `expired_ms` and no points |
-| `GET /attempts/{id}/source` | `read` | `logs:read` | the source around the place the attempt's [failure](#why-a-job-failed) names, at the commit it ran: the line and five on either side → `{attempt, sha, path, line, first_line, lines, total_lines}`, each line cut at 512 characters. The place cannot be chosen: a permission to read logs does not open the rest of the repository. The controller fetches the one file of the run's own repository (256 KiB, 5 s) with the credentials it reads the pipeline with, following no link, one at a time (`rate_limited` meanwhile), and keeps recent files in memory per organization. `not_found` when the failure names no file and line, or none the commit has; `conflict` with `details.reason` `no_source`, `binary` or `too_large`; `upstream_failed` when the forge does not answer. Text of the repository: untrusted data |
-| `GET /attempts/{id}/failure?budget&limit&after\|cursor` | `read` | `logs:read` | bounded failure context → `{schema:"sentinel.failure/1", authoritative, failed_step, timings_ns, cache, reports, artifact_reports, tail, truncated, omitted_diagnostics, log_complete, log_gaps, next_cursor}`. The authoritative job state is returned only while this attempt still owns the job: its fence is the job's, the job is leased under it and not queued. From the moment of a rerun (before any new lease) or a lapsed offer, the older attempt reports `current_attempt:false` with no job state. With no cursor, Go test/rustc/cargo JSON parsing starts at sequence 0 and reads at most 4 MiB or 1,024 frames; when that page is cut, the failed step's newest window (at most 4 MiB/1,024 frames, sought through the sparse index so a later `always()` step cannot displace it) is parsed too and is the excerpt's source. Each log report carries `window` (first/last frame sequence parsed). With `artifacts:read`, report files the attempt published as artifacts are parsed as `advisory` reports with an `artifact` `{name, path}` ([diagnostics](diagnostics.md#report-files)); without it `artifact_reports.status` is `scope_required`. A parser report carries frame evidence references and SHA-256 provenance; it is `incomplete` unless its selected stream was completely covered; an invalid diagnostic is dropped and counted in `parse.malformed_records`, never the whole report. Failures and errors are budgeted before warnings and informational records. Text defaults to 8 KiB, `budget` accepts 1–65,536, and `limit` defaults to 20 diagnostics (max 20). With no `budget` the whole compact JSON body is at most 8 KiB: tail frames go first, oldest first, and a frame larger than the remaining excess keeps its newest bytes and carries `cut:true`; then diagnostic messages longer than 256 bytes are shortened from the end, last diagnostic first, keeping at least their first 256 bytes and carrying `message_cut:true`; whole diagnostics are dropped (and counted in `omitted_diagnostics`) only after that. With an explicit `budget` the body never exceeds 64 KiB. `after` or a tenant-and-attempt-bound `c1` `cursor` pages forward through the indexed log, never both; `next_cursor` continues a cut scan page. `log_complete` is false for a live log or any declared gap. Control characters other than newline and tab become U+FFFD in excerpts and diagnostic messages alike; a run of binary frames is one `{binary:true, sequence, end_sequence, bytes}` entry that spends no text budget; report text is untrusted data |
-| `GET /attempts/{id}/evidence?budget` | `read` | `logs:read` | the evidence bundle: one attempt's failure as a bounded, redacted document, for an agent or a tool that should not be handed a log ([logs](architecture.md#data)) → `{schema:"sentinel.evidence/1", attempt, run, job, authoritative:{current_attempt, job_state, failure_class}, failed_step, steps, omitted_steps, diagnostics, log:{frames, complete, gaps, gaps_truncated, scanned_frames}, bounds:{budget_bytes, bytes, truncated, omitted_diagnostics, omitted_log_frames}, redaction:{values, value_replacements, pattern_replacements, patterns}}`. `budget` is 1,024–65,536 bytes and defaults to 32 KiB; `bytes` is the served body's length. Diagnostics and frames carry an `id` (`diag-N`, `log-<sequence>`) to cite. An attempt the caller cannot read is `not_found`. Report text is untrusted data, as everywhere |
-| `GET /attempts/{id}/steps` | `read` | `runs:read` | the attempt's terminal summary as timing: `timings_ns` (`checkout`, `checkout_fetch`, `checkout_materialize`, `image_pull`, `container_start`, `steps`, `finalize` — each only when measured), `image_present`, `guest_image` (`{digest, rootfs_bytes, built, build_ns}` for a microVM attempt: the pinned digest its guest root file system was built from and checked against; `null` otherwise), `reuse` (`{entry, key, generation, sealed_ms, files, bytes, restore_ns}`, or `null` when the job ran: the task result this attempt was served instead of running, naming the entry, the rendered key, the generation directory it was restored from and that generation's seal instant, so `steps` is empty exactly when it is present — [cache](cache.md#task-results)), each step's `index`, `id`, `outcome`, `exit_code`/`signal` and `duration_ns`, and `detail`; `{present:false}` before the attempt reported |
-| `GET /attempts/{id}/summary` | `read` | `cache:read` | the attempt's cache records from its terminal summary → `{attempt, present:true, image_present, caches:[{name, class, outcome, lookup_ns, lock_wait_ns, clone_ns, first_touch_ns, files, bytes, copied_bytes, reflink, commit_ns, staged_bytes, reused_bytes, dirty_bytes, publish, costly_hit, remote_ns, remote_bytes, remote_from}]}` — the last three on each record state the hydration's transfer time, the bytes it delivered and the offset it resumed at, absent or `0` when no transfer ran ([cache](cache.md#remote-hydration)), or `{attempt, present:false}` before the attempt reported |
-| `GET /runs/{id}/artifacts` | `read` | `artifacts:read` | `{tenant, artifacts}`: the owning tenant's slug (for the objects route) and every artifact row of the run: name, job, attempt, `captured`/`absent`/`failed`, entries, `bytes`, its `class` and `charged_bytes` (bytes times the class weight, which is what its repository's quota counts), retention, `pinned_ms` (`null` unless pinned) and creation and, on a failed row, `failure`, the refusal the controller recorded ([storage](architecture.md#how-a-job-travels), [retention](retention.md#artifact-classes-and-pins)); backs `sentinel artifact list` and the MCP `list_artifacts` |
-| `GET /runs/{id}/artifacts/{arf}` | `read` | `artifacts:read` | one row with the owning `tenant` slug plus, when captured, its immutable manifest: version, digest, payload length and each entry's path/digest/len/mode, and that entry's `preview` — `text`, `image` or `null` when it downloads instead ([storage](architecture.md#data)); entry bytes download via `GET /tenants/{slug}/objects/{digest}`. Backs `sentinel artifact show` and the MCP `get_artifact`, and an MCP client reads one entry's text through this manifest and then the objects route, bounded at 1 MiB ([MCP](mcp.md#tools)) |
-| `GET /runs/{id}/artifacts/{arf}/archive?format=tar\|zip` | `read` | `artifacts:read` | the whole artifact as one archive — `format` defaults to `tar` and anything else is `invalid_request` — generated from the stored manifest while the body streams: tar (ustar, with a pax record for a path no header field holds) or zip (stored, never deflated, zip64 when a size or offset needs it), each entry carrying its mode bits and stamped with the artifact's creation time ([storage](architecture.md#data)). Its `content-length` is the archive's exact size, computed from the manifest before the first byte, and nothing is staged on disk: one small reused buffer holds headers and the central directory, entry bytes go straight into the response, and a transfer slot is held for the body as for a whole-object download (`rate_limited` past three). Every entry is hashed with BLAKE3 as it passes and its last chunk is withheld when the digest or the length disagrees, so a damaged entry — truncated, altered or missing — leaves the body shorter than its stated length with the connection closed: only a complete archive arrives whole. An uncaptured artifact, one past its retention deadline unless pinned (re-checked at the request, not only by the sweep), another run's id, or a tenant and repository the caller may not read are the same `not_found`. Arrives as an attachment named `{job}-{artifact}.tar` or `.zip` |
-| `GET /runs/{id}/artifacts/{arf}/preview?path=` | `read` | `artifacts:read` | one manifest entry's bytes, for the run page's browser, bounded and never served as a document ([storage](architecture.md#data)): text up to **1 MiB** — cut there, with `x-sentinel-truncated: true` — and images whole up to **8 MiB**; an entry of any other type is `invalid_request` and downloads through its digest instead. The type comes from the entry's extension alone (`text/plain; charset=utf-8`, or the image's own type), every answer is an attachment named for the entry's last segment with `x-content-type-options: nosniff` and `content-security-policy: default-src 'none'; sandbox`, and its `content-length` comes from the manifest before the first byte, so a cut text body is a complete answer rather than a truncated one. `path` is the entry's exact path from the detail's manifest, percent-encoded; a missing path, or one given twice, is `invalid_request`. The authorization is the archive route's — an uncaptured artifact, one past its retention deadline unless pinned, a path the manifest does not hold, another run's id, or a tenant and repository the caller may not read are the same `not_found` — and the body streams from the object store under one transfer slot (`rate_limited` past three) |
-| `POST /runs/{id}/artifacts/{arf}/link` `{entry?, format?, expires_secs?}` | `read` | `artifacts:read` | mint a short-lived download URL for one artifact ([below](#short-lived-download-links)) → `{url, expires_ms}`. `entry` names one manifest entry and takes no `format`; otherwise `format` (`tar` default, or `zip`) names the whole archive. `expires_secs` defaults to 300 and is 1–3600; unknown fields are `400`. Only a caller who could download it now mints one: an uncaptured or past-retention artifact (unless pinned), an entry the manifest does not hold, and another tenant's or repository's run are the same `not_found`. `403` when the controller has no sealed key to sign with |
-| `PUT /runs/{id}/artifacts/{arf}/pin` | tenant admin | `artifacts:read` | pin the artifact: it is kept past its deadline, its bytes stay counted, and the sweep skips it, until unpinned → `{pinned_ms}`; pinning twice keeps the first time. A member who is not the tenant's administrator is `forbidden`; another tenant's artifact or run is `not_found` |
-| `DELETE /runs/{id}/artifacts/{arf}/pin` | tenant admin | `artifacts:read` | unpin: the stored deadline takes effect again, so an artifact already due is collected at the next sweep → `{pinned_ms: null}` |
-| `POST /runs/{id}/artifacts` `{name, entries:[{path, digest, len, mode?}], class?, retain_secs?}` | repository `run` + `artifacts:write` | `artifacts:write` | attach files to a run it may operate on, from objects the tenant already holds — the flow is a tenant upload session per file, then this call naming each committed `digest` → `201` the artifact row plus the owning `tenant` slug, with `origin:"run"` and its `uploader`. At most 4,096 entries and 4 GiB; `name` is at most 128 bytes of printable text, and an empty path, an unparsable digest, an object the tenant does not hold, an undefined class and a `retain_secs` outside 1 h to 366 d are `invalid_request`. `class` defaults to the deployment's and `retain_secs` to the repository's effective artifact retention (the class's maximum age narrows it further). A name the run already carries is `conflict`, another run or a repository the caller may not operate on is `not_found`, and `quota_exceeded` refuses the repository's quota and the run's `run_artifact_bytes` budget, counted with the run's declared artifacts. The row never satisfies a declared required artifact of the run's jobs ([storage](architecture.md#how-a-job-travels)) |
-| `GET /workers?tenant=slug` | member | `runs:read` | the pools the tenant may use and their workers, each with its negotiated `protocol` and the `software` it announced, `connected` from the live fleet and, for a connected worker, `transport`: `path` (`unknown`, `direct` or `relay`), `reconnects`, `bytes_in`, `bytes_out` (cumulative over the session's control and bulk connections; throughput is their rate between two reads), and `rtt_ns` and `helper_version` only when measured — never an address or a key. From the store, each worker's reported `capacity` (`cpu_millis`, `memory_bytes`, `disk_bytes`; absent until reported), `held_attempts` and `held` (the reservations of the attempts it holds, as totals — which tenants hold a shared worker is not reported), `free` (capacity left after every reservation on its host), `host_workers` (workers sharing its host, when known), `labels`, `cache_bytes` (when reported), `draining` and `draining_since_ms`. `disk_bytes: 0` explicitly means no scratch disk and no job placement |
-| `GET /workers/{wrk}/jobs?since_ms` | member | `runs:read` | the attempts of readable repositories that held a worker's capacity since `since_ms` (default 30 minutes ago, at most 24 hours), oldest first, the newest 500 → `{worker:{id, name}, since_ms, now_ms, jobs:[{attempt, job, name, run, repository, state, cpu_millis, memory_bytes, from_ms, to_ms}], truncated, others:{jobs, cpu_millis}}`. `to_ms` is `null` while it holds it; `state` is `null` once a later attempt of the job began. `others` totals what the worker holds now for repositories the caller may not read. `not_found` for a worker of a pool no organization of the caller may use |
-| `GET /queue?tenant=slug&limit` | member | `runs:read` | the waiting jobs in repositories the caller may read, oldest first, each with its `job`, `name`, `run`, `repo`, `age_ms` and the `reason` it is not running: `dependency`, `policy` (with its detail), `no_matching_worker` (with `cpu_short`/`memory_short`), `disk_short` (with `disk_short`, the missing scratch bytes, as a number), `worker_offline`, `capacity`, and the fleet constraints `arch_mismatch`, `label_missing`, `runtime_missing` (no worker in reach runs the `os` and `isolation` the job states; both named, `isolation` `null` when only the OS is stated), `drain`, `concurrency_limit`, `resource_lock` (with the `resource` another job's live attempt holds, shown on the queue page, [storage](architecture.md#how-a-job-travels)), `fairness_hold` and `locality_wait`, and `ready` (nothing holds it and a connected worker has the room now; the next dispatch pass places it unless older work takes that room first), or `storage` for such a job while the controller places nothing (with `detail` `disk_below_watermark`); `placement_paused` carries the same detail for the whole page, `null` when placement runs. Quantities are numeric fields, never text to parse; a reason the store gains before the API names it still reports its snake-case `code` and its fields. Bounded to `limit` (default 100, max 500): the limit is applied in the store query and only the returned jobs are explained, `total` is the number of those visible waiting jobs (an index count with the same repository-visibility predicate as the page) and `truncated` marks `total` exceeding the page, so a ten-thousand-job queue is neither a ten-thousand-job document nor ten thousand explanations |
-| `POST /workers/{wrk}/drain` | platform admin | `platform:admin` | the worker keeps the attempts it already holds and takes no new offers → `{worker, draining:true}`; work it could have taken stays queued with reason `drain` |
-| `POST /workers/{wrk}/undrain` | platform admin | `platform:admin` | the worker is offered work again → `{worker, draining:false}` |
-| `GET /admin/tenants?after&limit` | platform admin | `platform:admin` | every tenant by slug (keyset `after`, at most 100): `id`, `slug`, `kind`, `active`, `created_ms`, `members`, `usage_bytes`, `quota_bytes` (the effective quota, 0 = unlimited), `quota_set` (its own row, not the default) and, against its own thresholds, `used_percent` (whole percent of the effective quota, `null` when the tenant is unlimited), `state` (`ok`, `soft` or `hard`) and `soft_limit_bytes`/`hard_limit_bytes` — the same `retention::standing` the tenant's page reports, so a list row and the metric cannot disagree ([retention](retention.md#what-the-storage-pages-show)) |
-| `POST /admin/tenants` `{slug}` | platform admin | `platform:admin` | a new organization → `201 {id, slug}` (audited); it has no members until an administrator is added through the members route; a taken slug is `conflict` |
-| `POST /admin/tenants/{slug}/suspend\|reactivate` | platform admin, **stepped up** | `platform:admin` | suspension revokes the tenant's credentials and invitations and cancels its jobs in one transaction → the counts; both are privileged: without a session stepped up in the window, `forbidden` with `details.step_up` |
-| `PUT\|DELETE /admin/tenants/{slug}/quota` `{bytes}` | platform admin | `platform:admin` | set the tenant's storage quota — `0` is the explicit unlimited, and the deployment's sized default applies to every other tenant ([retention](retention.md#the-default-limit)) — or (`DELETE`) return it to that default → `{quota_bytes, quota_set}` |
-| `PUT /admin/tenants/{slug}/storage` `{quota_bytes?, soft_percent?, hard_percent?, log_retention_secs?, artifact_retention_secs?}` | platform admin | `platform:admin` | replace the tenant's storage policy (`quota_bytes: 0` is the explicit unlimited; the repository route refuses it, since a repository narrows and never lifts); an absent or `null` field inherits the deployment's configuration, all absent removes the policy; retentions are 1 h to 366 d, a threshold is 1-100 percent and never above the deployment's (`invalid_request` otherwise); a lowered retention applies to logs and artifacts already stored → `{policy, effective}` ([retention](retention.md)) |
-| `GET /admin/storage` | platform admin | `platform:admin` | the deployment's disk: `filesystem_bytes`, `free_bytes`, `metadata_bytes`, `admission_open`, `inflight_bytes`, `watermarks` (`reserve_bytes` in force, `configured_reserve_bytes`, `low_watermark_bytes`, `high_watermark_bytes`, `log_floor_bytes`), `stored_bytes` (every tenant's objects, uploads and logs) the configured limits (`quota_bytes`, `tenant_quota_bytes`, `personal_quota_bytes`, `soft_percent`, `hard_percent`, `log_retention_ms`, `artifact_retention_ms`, `run_artifact_bytes`), `artifact_classes` (`default_class` and every class's `name`, `max_age_ms`, `weight`) and `removed` (`artifacts`, `logs`, `objects`, `bytes` the maintenance pass has removed since start, so a lowered retention or a passed deadline is reported rather than silent) |
-| `GET /version` | any credential | any | the server `version`, `api` (`v1`), the `schema` of the `database` and of the `binary`, and the `worker_protocol` range (`min`, `max`) it accepts ([upgrades](upgrades.md)) |
-| `GET /admin/diagnostics?integrity` | platform admin | `platform:admin` | the sanitized diagnostic bundle `sentinel.diagnostics-bundle/1`: schema, row counts by state, workers (name, arch, protocol, software, ages, drain), queue age, the last day's audit events as counts by code, and the runtime (version, process, readiness, link counters, HTTP counters, storage, backups without their target); no names of tenants, repositories or people, addresses, paths, credentials or log text. `integrity=1` adds SQLite's `quick_check` ([monitoring](monitoring.md)) |
-| `GET /admin/backups` | platform admin | `platform:admin` | `configured`, the `scheduler` (`target`, `interval_secs`, `keep`, `running`, `last_success_ms`, `last_backup` counts, `last_failure_ms`, `last_failure`) and every backup, newest first: `id`, `started_ms`, `took_ms`, `schema`, `version`, `metadata_bytes`, `objects`, `key_required`, `key_ids` ([backup](backup.md)) |
-| `POST /admin/backups` | platform admin | `platform:admin` | take a backup now on the scheduler's thread → `202 {started:true}`; `conflict` while one runs or without `[backup]` |
-| `GET /admin/registrations?limit` | platform admin | `platform:admin` | pending applications, oldest first, with the claimed `email` and `email_verified` |
-| `POST /admin/registrations/{usr}/approve\|reject` | platform admin | `platform:admin` | decide an application; rejecting an already approved account is privileged |
-| `GET\|PUT /admin/policy` | platform admin (PUT stepped up) | `platform:admin` | the admission policy: `registration` (`closed`, `invite_only`, `approval_required`), `tenant_creation` (`super_admin_only`, `approved_users`), `installation_binding` (`super_admin_only`, `tenant_admins`) |
-| `GET\|PATCH /admin/settings` | platform admin (PATCH stepped up) | `platform:admin` | what an administrator decides about the deployment ([configuration](configuration.md#settings)): `settings` in force, their `defaults`, and `sized`, what a quota of `null` is on this disk. `PATCH` takes the parts to change as a JSON merge patch: `null` returns a setting to its default, a list is replaced as a whole. It is in force at once; `invalid_request` names the setting that cannot be |
-| `GET /admin/pools` | platform admin | `platform:admin` | every pool with `kind`, `owner` (a dedicated pool's tenant), `grants` (tenant slugs of a shared pool), `workers` and `active` |
-| `POST /admin/pools` `{name, kind, tenant?}` | platform admin | `platform:admin` | a shared pool, or a dedicated one owned by `tenant` → `201 {id, name}` |
-| `PUT\|DELETE /admin/pools/{pool}/grants/{slug}` | platform admin | `platform:admin` | grant a shared pool to a tenant, or withdraw it |
-| `GET /admin/worker-setup` | platform admin | `platform:admin` | whether this controller can enroll workers and what a machine needs → `{ready, problems:[{code, message}], address, listen, private, version, archs, script:{url, sha256}, upgrade_command, addresses:[{address, interface, network}]}`. `problems` (`public_url`, `address`, `releases`) say in a sentence what to configure; `address` is where workers dial; `addresses` are the controller's own, private networks first. No fingerprint or secret |
-| `POST /admin/worker-enrollments` `{pool, name?, lifetime_ms?, cpu_millis?, memory_bytes?, disk_bytes?, priority?}` | browser session, fresh step-up | `platform:admin` | issue a single-use enrollment for one pool ([workers](workers.md)) → `201 {id, pool, expires_ms, host, command, secret, script:{url, sha256}}`, `no-store`. `command` is what to paste on the machine. `secret`, also inside `command`, is answered **once**. `lifetime_ms` defaults to an hour, at most a day; the ceilings and `priority` (-100..100) are the controller's approval, never the worker's. `409` with `details.problems` while the controller cannot enroll, `404` for an unknown or inactive pool, `429` past 5 in a burst and one per 6 s per administrator. Audited as `worker-enrollment-issued` |
-| `GET /admin/worker-enrollments?pool&before&limit` | platform admin | `platform:admin` | enrollments newest first, optionally for one pool → `{enrollments:[{id, pool, state, worker, created_ms, expires_ms, host}], next_before}`, never a secret. `state` is `waiting`, `installing` (a machine showed the secret and is not done), `enrolled`, `connected`, `withdrawn` or `expired`; `worker` is what it became. `next_before` (the last entry's `created_ms`, `null` on the last page) is passed back as `before` |
-| `GET /admin/worker-enrollments/{tok}` | platform admin | `platform:admin` | one of them, with `machine`: its entry of `GET /admin/workers`, or `null` |
-| `DELETE /admin/worker-enrollments/{tok}` | platform admin, rate limited | `platform:admin` | withdraw an unspent enrollment → `204`; `404` once it is spent or already withdrawn. Audited as `worker-enrollment-revoked` |
-| `GET /worker/install.sh` | none | none | the install script, the same for everyone: the release's URLs and SHA-256 digests, no secret and no fingerprint. `409` while the controller cannot enroll |
-| `GET /worker/release` | none | none | the worker release this controller hands out → `{version, archives:[{arch, sha256, url}]}` |
-| `GET /worker/releases/{sha256}` | none | none | that worker archive (`application/gzip`), or `404`. Per client address 10 at once and then one per 30 s, and at most 8 downloads at a time; else `429` |
-| `POST /worker-enrollments/inspect` `{secret}` | none: the secret is the credential, in the body only | none | where an enrollment leads → `{controller, controller_fingerprint, private, expires_ms}`, so that a machine can test the way before it spends the secret. Refused and limited as a redemption |
-| `POST /worker-enrollments/redeem` `{secret, worker, name, fingerprint, arch}` | none: the secret is the credential, in the body only | none | spend the secret on a machine and bind its certificate `fingerprint` (64 hex) to the enrollment's pool → `200 {worker, name, pool, host, controller, controller_fingerprint}`, `no-store`. `403` for a browser-origin request and, in one sentence, for every way a secret can fail; `409` when the identity belongs to another worker (the enrollment stays unspent); `413` over 2 KiB; `429` past 5 bad secrets in a burst and one per 12 s per client address (a good secret is not limited). The same machine may present the same secret again for 10 minutes and gets the same answer. Refusals write at most 20 audit rows an hour |
-| `GET /admin/audit?before&limit` | platform admin | `platform:admin` | the authentication and administration audit, newest first, keyset by `seq` (`next` is the following page's `before`); events by their stable names |
-| `GET /tenants/{slug}/members?after&limit` | tenant admin | `tenant:admin` | members by user id (keyset): `user`, `display_name`, `username`, `kind` (`person`, `service`), `role`, `active`, `source` (`app`, or `github` for a membership derived from GitHub) and `synced_ms` (when GitHub last confirmed it) |
-| `PUT /tenants/{slug}/membership-source` `{source, reason?}` | tenant admin, fresh step-up | `tenant:admin` | make an organization tenant GitHub-backed (`github`) or app-managed (`app`) ([GitHub sign-in](github-sign-in.md#github-backed-organizations)); `conflict` without a bound GitHub-organization installation, `invalid_request` when the administrator has not linked GitHub. In a GitHub-backed tenant adding, changing, removing and granting people by hand is `forbidden` |
-| `PUT\|DELETE /tenants/{slug}/members/{user}` `{role, reason?}`, `{reason?}` to remove | tenant admin; fresh step-up to grant `admin` | `tenant:admin` | add or change a member (`reader`, `operator`, `admin`), or remove one (its tenant-narrowed credentials are revoked, and [domain auto-join](admission.md#domain-auto-join) will not re-add the person); `{user}` is a `usr_…` id, or the local sign-in name of an **existing member** — a name is never resolved outside the tenant, so a non-member's name and an unknown name are the same `not_found` and the route cannot probe which accounts exist; adding a new member takes the id the person gave. An id that names nobody usable (unknown, suspended, another tenant's service account) is `not_found` and removing an id that is not a member is `not_found`, so those answers do not separate existing accounts from missing ones; adding an existing active person succeeds, because adding is the act asked for, and ids are random 122-bit values. On a GitHub-backed tenant every id but the tenant's own service accounts gets the same `forbidden`, whether or not it names an account. A platform administrator who is not an administrator of the tenant (platform scope carries no ambient data access) needs a stepped-up session and a `reason` (1–100 characters, audited as `platform-override`) to add or change a member; a tenant administrator needs neither. Taking the admin role from the tenant's last administrator is `conflict` |
-| `POST /tenants/{slug}/repos` `{name}` | tenant admin | `tenant:admin` | a repository record → `201 {id, name}`; its source binding and hook secret are set host-locally, where credentials never cross the API |
-| `GET /tenants/{slug}/repos/{name}/source` | `read` | `runs:read` | the source binding as metadata — `remote`, `allowed_refs`, `pipeline_path`, `trust_pinned`, `version`, `revoked`, `github_repository_id` — or `{bound:false}`; never a credential |
-| `PUT /tenants/{slug}/repos/{name}/grants/{user}` `{access, reason?}` | tenant admin | `tenant:admin` | a member's repository access, any of `read`, `run`, `secrets` (`[]` withdraws); membership stays the ceiling, so a grant to a non-member is `not_found` whether or not the id names an account; `{user}` resolves as for members (an id, or a member's sign-in name); the same step-up and `reason` rule as members for a platform administrator who does not administer the tenant |
-| `GET /tenants/{slug}/storage?days` | tenant admin | `tenant:admin` | the tenant's `usage` (`object_bytes`, `log_bytes`), its `classes` (the five totals `artifacts`, `uploads`, `logs`, `remote_cache`, `worker_cache` and `counted`, the three the quota counts — the caches are reported and never part of it), its own `policy`, the `effective` limits (`tenant_quota_bytes`, `repo_quota_bytes`, `log_retention_ms`, `artifact_retention_ms`, `soft_percent`, `hard_percent`), its `thresholds` (`state` `ok`/`soft`/`hard`, `soft_limit_bytes`, `hard_limit_bytes`), its `trend` (up to `days` daily snapshots, default 30 and at most the 90 kept, newest first: `day`, `taken_ms`, `stored_bytes` and `classes`; an unparsable or out-of-range `days` is `invalid_request`), `largest` (the ten heaviest captured artifacts, heaviest first: `id`, `name`, `class`, `repo`, `bytes`, `expires_ms`, `pinned`), `expiring` (`window_ms` of 7 days, `artifact_bytes` and `artifacts`, `log_bytes` and `logs` due inside it, a pinned artifact excluded, and `soonest`, the ten artifacts expiring first), the `notice` standing for the last soft-threshold crossing (`threshold_percent`, `used_bytes`, `limit_bytes`, `delivery` `mail` or `in_app`, `notified_ms`, or `null`) and every repository's `usage` (`artifact_bytes`, `log_bytes`), `policy` and `effective` ([retention](retention.md#thresholds-and-the-hard-limit), [threshold notices](retention.md#threshold-notices), [per-class accounting](retention.md#per-class-accounting)) |
-| `PUT /tenants/{slug}/repos/{name}/storage` `{quota_bytes?, log_retention_secs?, artifact_retention_secs?}` | tenant admin | `tenant:admin` | replace a repository's storage policy: it may only narrow the tenant's — a retention above the tenant's effective one or a quota above the tenant's quota is `invalid_request` → `{policy, effective}` |
-| `GET /tenants/{slug}/audit?before&limit` | tenant admin | `tenant:admin` | the tenant's run control audit (cancel run, cancel job, rerun job), newest first by `seq`, with `target`, `actor`, `via` and the OAuth `client` |
-| `POST /tenants/{slug}/uploads` `{len, digest?, ttl_ms?}` | member (operator+) | `runs:write` | open a resumable upload session → `201` `{upload, received, ranges, expires_ms}` ([storage](architecture.md#data)); `len` is at most 4 GiB (`invalid_request` beyond); `quota_exceeded` when the tenant's budget cannot take the declared length, `storage_full` below the disk watermarks |
-| `GET /uploads/{upl}` | member (operator+) | `runs:write` | the durable resume state: held byte ranges and expiry |
-| `PUT /uploads/{upl}?offset=N` | member (operator+) | `runs:write` | one chunk, raw body ≤ 8 MiB; re-sent ranges merge, so retries are safe. A chunk (or commit) for a session past its expiry retires the session durably and answers `invalid_request` |
-| `POST /uploads/{upl}/commit` | member (operator+) | `runs:write` | tile check + digest verification → publish the object → `{digest}`; repeating returns the same digest |
-| `DELETE /uploads/{upl}` | member (operator+) | `runs:write` | abort and drop the staged bytes |
-| `GET /tenants/{slug}/objects/{digest}` | `read` on a repository with an artifact referencing the digest, or member (operator+) with `RUN` for an uploaded object | `artifacts:read` | stream a committed object; `Range: bytes=a-b`/`a-`/`-n` → `206` with `Content-Range`; invalid ranges are `invalid_request`. Anyone else — a reader without a grant on the referencing repositories, a platform admin who is no member — gets the same `not_found` as for an unknown digest. A whole-object body is rehashed while it streams and ends short of its `content-length` (the connection closes) if the stored bytes no longer match the digest; range reads are not verified. At most three transfer bodies are in flight at once, counted until the body is written — the next is `rate_limited` |
+### Runs and jobs
 
-The OAuth authorization server's endpoints are at the deployment's root, not under `/api/v1`, and answer the RFC 6749 error shape `{error, error_description}` instead of `sentinel.error/1` ([OAuth](oauth.md)):
-
-| Route | Auth | Does |
+| Route | Who | |
 |---|---|---|
-| `GET /.well-known/oauth-authorization-server` | none | RFC 8414 metadata: the issuer, the endpoints below (`registration_endpoint` only while policy allows DCR), grant types, `S256`, the scopes, `client_id_metadata_document_supported` per policy |
-| `GET /.well-known/oauth-protected-resource/api/v1` | none | RFC 9728: `resource` `{issuer}/api/v1`, its authorization server and scopes |
-| `GET /.well-known/oauth-protected-resource/mcp` | none | RFC 9728 for the remote MCP resource `{issuer}/mcp` and the MCP scopes ([MCP](mcp.md#streamable-http)) |
-| `GET, POST /oauth/authorize` | session cookie (else the embedded password sign-in, and "Sign in with GitHub" when configured) | authorization code + PKCE consent; approve or deny → `303` to the client's registered redirect (loopback for the CLI, HTTPS or loopback for a registered MCP client) with `code`/`error`, `state`, `iss`; a registered client's errors redirect only after sign-in |
-| `POST /oauth/token` | public client (`client_id`) | `authorization_code`, `refresh_token` (rotation with a 60 s lost-response grace, replay revokes the grant) and `urn:ietf:params:oauth:grant-type:device_code` grants → `TokenResponse`; `cache-control: no-store` |
-| `POST /oauth/register` | none; per client 2/s (deployment 10/s) | RFC 7591 registration of a public MCP client while the instance policy is `open` → `201`; otherwise `403 access_denied` ([OAuth](oauth.md#mcp-client-registration-and-metadata-discovery)) |
-| `POST /oauth/revoke` | public client | RFC 7009: either token kind revokes its whole grant; always `200` |
-| `POST /oauth/device_authorization` | public client | RFC 8628 device request → `{device_code, user_code, verification_uri, verification_uri_complete, expires_in, interval}`; `429 slow_down` at 1024 pending |
-| `GET, POST /device` | session cookie (else the embedded password sign-in, and "Sign in with GitHub" when configured) | enter a user code, then approve (narrowing scopes, tenant, repository) or deny; five wrong codes in ten minutes lock the account out of the page for the rest of the window |
-| `POST, GET, DELETE /mcp` | MCP-audience OAuth access token only | Streamable HTTP MCP on revision `2025-11-25` (GET is `405`); errors are `sentinel.error/1` with the MCP `WWW-Authenticate` challenges ([MCP](mcp.md#streamable-http)) |
+| `GET /runs?repository&state&branch&mine&include&after&limit` | signed in | The newest runs you may read → `{runs, next}`. `repository=acme/app`; `state` is `pending`, `active`, `passed`, `failed`, `infra_failed`, `timed_out`, `canceled` or `skipped`; `branch` is the base branch for pull requests; `mine=1` instead of it: those you caused. `include=jobs` adds each job's times, `include=failure` why it failed (needs `logs:read`). `limit` to 500 |
+| `GET /tenants/{slug}/repos/{name}/runs?ref\|pr\|sha&after&limit` | read | The same for one repository, by one of a ref, a pull request number or the start of a commit (7 digits or more) |
+| `POST /tenants/{slug}/repos/{name}/runs` | run, `runs:write` | Start a run: `{pipeline, source: {repo, sha, ref}, name?, inputs?, fresh?}` → `201` and the run. `name` picks one of several pipelines; `fresh` reuses no [results](cache.md#reuse-the-result-of-a-whole-job). The pipeline must not use secrets (`manual_run_secrets`) |
+| `GET /runs/{id}` | read | The run and its jobs, [below](#a-run) |
+| `GET /runs/{id}/events?since` | read | Event stream |
+| `GET /runs/{id}/wait?since&timeout_ms` | read | Long poll → `{version, changed, finished, run}`; without `since` it answers at once |
+| `GET /runs/{id}/pipeline` | read | The compiled pipeline it runs, `sentinel.explain/1`, with names of secrets only |
+| `GET /runs/{id}/sources` | read | The commit of every checkout of every job, and the digest of every job's image |
+| `POST /runs/{id}/cancel` | run, `runs:write` | Cancel all of it |
+| `POST /jobs/{id}/cancel` | run, `runs:write` | → `terminal`, `requested` or `alreadyterminal` |
+| `POST /jobs/{id}/rerun` | run, `runs:write` | A new attempt of a finished job. Jobs after it that were skipped are decided again. `conflict` while it runs |
+| `POST /runs/{id}/rerun` | run, `runs:write` | `{"jobs": "failed"}`: every job that failed, timed out or lost its worker → `{run, jobs}`; `conflict` with `nothing_failed` |
 
-GitHub web sign-in, present only when `<data_dir>/github-sign-in.json` configures it ([configuration](configuration.md), [GitHub sign-in](github-sign-in.md#browser-routes)); both answer HTML pages, never JSON:
+#### A run
 
-| Route | Auth | Does |
-|---|---|---|
-| `GET /auth/github/start?return_to=<path>` | none; per client burst 10, then one per 2 s (deployment 20/s) | `return_to` must be `/`, `/oauth/authorize?…` or `/device[?…]` (issuer-relative, URL-safe characters only, at most 2048 bytes; absent means `/`), else `400` with no state and no cookie. Records a single-use 10-minute state with that destination, sets `__Host-sentinel_signin` (`SameSite=Lax`, `HttpOnly`, `Secure`, `Path=/`, `Max-Age=600`) and answers `303` to GitHub with the client ID, the exact redirect URI `{issuer}/auth/github/callback`, the state and no scope. Over the limit `429` with `retry-after` |
-| `GET /auth/github/finish` | the sign-in cookie of a verified callback; a browser request must be `Sec-Fetch-Site: same-origin` (else `403`, nothing spent) | takes the hand-off once (`400` without one), revokes the session cookie the browser sent and issues the ordinary session cookie (a fresh secret) in one transaction, clears the sign-in cookie and answers a page that continues to the recorded destination with its parameters intact |
-| `GET /auth/github/callback?code&state` | the sign-in cookie, equal to `state` | a missing, foreign or replayed state is `400` and spends nothing it does not own; a GitHub denial `403`; then the code exchange and `GET /user`, and the account linked to that immutable GitHub ID — `403` "no active Sentinel account" for an unlinked, pending, rejected or suspended one, with no session. Success issues nothing yet: it parks a 60-second hand-off keyed by the sign-in cookie and answers a page that continues to `/auth/github/finish` (the browser's Strict session cookie is not sent on this cross-site navigation). At most one exchange runs at a time; a second is `503` with its state still pending, so a reload completes |
-
-Secret mutations are raw-byte writes; only metadata is returned. Authorization requires both the OAuth scope below and the store's current tenant/repository permission.
-
-| Route | Store authority | Scope | Does |
-|---|---|---|---|
-| `GET /tenants/{slug}/secrets?repo&after&limit` | member or secret writer | `secrets:metadata` | keyset page of names, versions, active state and timestamps; `limit` is 1–100; no ciphertext or value |
-| `GET /tenants/{slug}/secrets/{name}?repo` | member or secret writer | `secrets:metadata` | one metadata record; no value read-back |
-| `PUT /tenants/{slug}/secrets/{name}?repo` | secret writer | `secrets:write` | raw body 1–65,536 bytes (values below 4 bytes are stored but refused for job delivery); required `If-Match` current version (`0` creates) and `Idempotency-Key`; atomic sealed write → metadata |
-| `DELETE /tenants/{slug}/secrets/{name}?repo` | secret writer | `secrets:write` | required `If-Match` and `Idempotency-Key`; revokes all versions and reserves the name |
-| `POST /tenants/{slug}/secrets/import?repo` | secret writer | `secrets:write` | strict env-file bytes ≤ 1 MiB; `If-Match` lists every `NAME=version`; one transaction creates/rotates every entry or none; requires `Idempotency-Key` |
-| `GET /tenants/{slug}/secrets/{name}/allow?after&limit` | member or tenant administrator | `secrets:metadata` | the repositories (ID and name) a tenant secret is allowed in, keyset by repository ID |
-| `PUT\|DELETE /tenants/{slug}/secrets/{name}/allow?repo` | tenant administrator | `secrets:write` | allow the tenant secret in that repository, or stop (removing its bindings there); idempotent |
-| `POST /tenants/{slug}/secrets/{name}/versions/{version}/revoke?repo` | secret writer | `secrets:write` | revoke one version permanently → the secret's metadata; idempotent; a version above the current one is `not_found` |
-| `GET /tenants/{slug}/secret-bindings?repo&after&limit` | member or secret writer | `secrets:metadata` | the repository's bindings (`job`, `step`, `name`, source `secret` ID, `override_tenant`); `after` is the previous page's `next`, `JOB/STEP/NAME` |
-| `PUT /tenants/{slug}/secret-bindings/{name}?repo&job&step` | secret writer | `secrets:write` | optional body `{"from_tenant": bool, "override_tenant": bool}`; binds the repository's secret (or the allowed tenant secret) at that selector, replacing what was there; idempotent |
-| `DELETE /tenants/{slug}/secret-bindings/{name}?repo&job&step` | secret writer | `secrets:write` | removes that binding; an absent one is not an error |
-
-Every secret route checks the path, query, headers and body shape first, then resolves the tenant slug through the caller's membership and the repository name inside the same transaction that authorizes the operation, so a foreign tenant or repository answers exactly like a missing one. `repo` is percent-decoded (`repo=Acme%2Fapp`). A reused `Idempotency-Key` with a different request is `idempotency_mismatch` (422), distinct from a stale `If-Match` (`conflict`, 409). The retry record stores a keyed MAC of the request under a subkey of the master key, never a digest that could be recomputed from the database.
-
-The tenant-facing `GET /workers` never shows ceilings, priority or why a machine is clamped; the approved-versus-reported view below (`host.approved`, `host.reported`, `host.effective`, `host.over_cap`) is the administrators' route for that.
-
-Host policy (Q12) is the controller's alone: the ceilings and priority a worker is approved for come from the enrollment and from these routes, never from the worker's hello.
-
-| Route | Who | Scope | Result |
-|---|---|---|---|
-| `GET /admin/workers?pool` | platform admin | `platform:admin` | every live worker, optionally of one pool → `{workers:[{id, pool, name, arch, enrolled_ms, last_seen_ms, connected, ready, source, isolation, software, outdated, uninstall_requested_ms, host:{approved, reported, effective, reserved, over_cap}}], upgrade_command}`, with `host` in the shape of the policy read below. `ready` says whether it can run jobs, `source` the address its session comes from, `outdated` that it runs another release than the controller. A worker whose uninstall was requested stays listed, marked, until it settles. No fingerprint or enrollment secret is part of it |
-| `GET /admin/workers/{wrk}/policy` | platform admin | `platform:admin` | `{approved:{cpu_millis, memory_bytes, disk_bytes, priority}, reported:{cpu_millis, memory_bytes, disk_bytes}, effective:{…}}`: what the controller approved (`null` = no ceiling), what the worker last stated (`0` = not stated) and what it is offered (the report under the ceilings), plus `reserved:{cpu_millis, memory_bytes, disk_bytes}` (what the unreleased attempts of the worker's whole machine hold) and `over_cap:{over, cpu_millis, memory_bytes, disk_bytes}`: whether, and by how much, the accepted work exceeds the offered size after a ceiling was lowered (`over` is `false` and the amounts `0` when it fits; a size the controller does not enforce is never over). `404` for an unknown or revoked worker |
-| `GET /admin/placement` | platform admin | `platform:admin` | `{order, total, truncated, workers:[{position, worker, priority, expected_finish_ns, ahead_because}]}`: the configured order (`fastest` or `priority`, `placement_order` in the [settings](configuration.md#settings)) and the connected free workers whose session has stated its profile (`Profile`, [worker protocol](protocol.md)) in the order the next placement round uses, each with its approved priority, the expected finish of a reference job on its machine and the first factor that puts it ahead of the next one (`priority`, `expected_finish`, `best_fit` or `identity`; `null` for the last). The order and the factor come from the sort key the round itself uses, read once for the whole free fleet; the answer names at most 500 hosts (`total` counts all of them, `truncated` is `true` when the rest are left out). It explains the order of hosts; whether a host may take a given job is hard admission, explained per job by the queue's `reason` |
-| `PUT /admin/workers/{wrk}/policy` `{cpu_millis?, memory_bytes?, disk_bytes?, priority?}` | browser session, fresh step-up, rate limited | `platform:admin` | replace the whole approved policy (an absent or `null` ceiling removes it, an absent priority is 0; ceilings are positive, priority −100…100, unknown fields `400`) and answer the new view (the shape of `GET …/policy`, so a client sees the recomputed `effective` size and `over_cap` at once; `404` for an unknown or revoked worker, `403` without platform administration or a fresh step-up). A reduction stops new oversubscription at once and a raise is used by the next placement pass, never above the worker's report; running attempts are untouched. Audited as `worker-policy-changed` |
-| `POST /admin/workers/{wrk}/uninstall` | browser session, fresh step-up, rate limited | `platform:admin` | drain the worker now and revoke it once its accepted attempts have settled → `202 {worker, uninstall:"requested"}`; idempotent. Audited as `worker-uninstall-requested` (and `worker-uninstalled` when it settles) |
-
-## Short-lived download links
-
-`POST /runs/{id}/artifacts/{arf}/link` mints a URL that anyone holding it can redeem — `GET /dl/{token}`, deliberately
-outside `/api/v1` and needing no credential — for at most an hour. It exists so an interface or a chat message can hand
-a browser a working download without a session or a credential file: the token is the authority.
-
-The token is self-contained, so redemption costs one keyed BLAKE3 MAC and one artifact lookup, with no server-side
-record created or consumed. Its payload is the version, the target kind, the owning tenant, the artifact id, the expiry
-in wall-clock milliseconds and the key epoch; an entry link adds the entry's path before the tag. A **5-minute** life is
-the default, `expires_secs` sets 1–3600, and a token is valid while the clock reads *before* `expires_ms`, so the expiry
-millisecond itself is refused. Minting requires `artifacts:read` and the same repository `read` the archive route
-requires, and it checks what redemption will check again — a captured artifact inside its retention and, for an entry
-link, the path being in the manifest — so a link that could never work is never handed out. The MAC uses a subkey
-derived from the sealed master key's **active** key, and the epoch names that key, so `sentinel admin key rotate` retires
-every link minted before it: an old-epoch token is dead the moment the controller reloads the key ([secrets](secrets.md)).
-Redemption re-checks the artifact's retention deadline and the owning tenant's active state at request time, because
-the minting session's authority is not re-checked — the short life is what bounds that gap.
-
-Every refusal is the same `not_found`, byte for byte: a forged or truncated tag, a token past its expiry, one from
-another epoch or another key, an artifact of another tenant (a token's tenant is inside the tag, so a token cannot be
-edited into one), an artifact whose retention passed, and one of a suspended tenant. So the route cannot be used to
-probe for artifacts, tenants or epochs. A token is a bearer capability for its short life and **may be redeemed more
-than once** inside it; nothing consumes it, and nothing can, without server-side state that would cost a write per
-download. Treat minting like sharing the bytes: the life is the exposure.
-
-`sentinel artifact link` and the MCP `get_artifact_link` tool mint through this same route, so a URL handed to a chat
-message, a terminal or a model carries exactly the authority a reader has at minting time and nothing afterwards.
-
-Redemption is logged once per attempt, accepted or refused, as the access-log event `download_link` with a 16-hex
-**digest** of the token (`token_digest`), the target kind and the outcome. The token text never enters a log line, an
-error body or the database. Because a link is a bearer capability, anything that records full request URLs (a reverse
-proxy's access log, browser history) records the token itself; that is the operator's log, not Sentinel's, and
-`public_url` is the only host a minted URL names.
-
-## Why a job failed
-
-The controller reads the end of a failed attempt's log once, normally within a second of its end, and keeps what it says in a few words until retention removes the log. `failure_pending` is `true` until then.
-
-| Field | Meaning |
-|---|---|
-| `attempt` | the attempt it is about |
-| `kind` | `values` (compared values are given), `message` (a recognized error), or `output` (nothing was recognized, or the step was killed or ran out of time) |
-| `step` | `{index, id, outcome, exit_code, signal}`; `null` when the worker failed before a step did |
-| `message` | at most 512 bytes, or `null` |
-| `test`, `path`, `line` | as the tool printed them, `path` only inside the workspace |
-| `values` | `[{label, value}]` with the labels the tool printed |
-| `log_seq`, `log_line` | the frame and the line of the log where the message begins; for `output` the last of the step's last eight lines with "error" in it, or its last line |
-| `group` | equal for failures with the same step, message, test and place |
-
-Which tools are recognized is in [diagnostics](diagnostics.md#without-doing-anything). With several errors a failed test comes before an error without one, then the first printed.
-
-## The CLI
-
-```sh
-export SENTINEL_SERVER=http://127.0.0.1:7080
-sentinel api --token-file ~/.sentinel/token me
-sentinel api --token-file ~/.sentinel/token run --tenant acme --repo app \
-    --pipeline .sentinel.yml --source https://github.com/acme/app.git --sha <full sha> --ref main --idempotency-key push-1
-sentinel api --token-file ~/.sentinel/token status run_…
-sentinel api --token-file ~/.sentinel/token logs att_… --follow
-sentinel api --token-file ~/.sentinel/token cancel --run run_…
-sentinel api --token-file ~/.sentinel/token rerun job_…
-sentinel api --token-file ~/.sentinel/token workers --tenant acme --json
-sentinel api --token-file ~/.sentinel/token queue --tenant acme --limit 50
-sentinel api --token-file ~/.sentinel/token drain wrk_…
-sentinel api --token-file ~/.sentinel/token undrain wrk_…
+```json
+{
+  "id": "run_...", "repository": { "tenant": "acme", "name": "app" },
+  "sha": "4f1c...", "ref": "refs/heads/main", "head_ref": null, "pr": null,
+  "subject": "Fix the parser", "author": "Alice", "trigger": "push", "pipeline": null,
+  "state": "failed", "cancel_requested": false,
+  "created_ms": 1767000000000, "queued_ms": 1767000000000, "started_ms": 1767000001200,
+  "finished_ms": 1767000093000, "usual_ms": 88000,
+  "jobs": [{
+    "id": "job_...", "name": "test", "state": "failed", "terminal": true, "failure_class": "command_failed",
+    "attempt": "att_...", "fence": 1, "log_state": "complete", "worker": { "id": "wrk_...", "name": "build-1" },
+    "timestamps": { "queued_ms": 1767000000000, "leased_ms": 1767000001200, "running_ms": 1767000003000,
+                    "terminal_ms": 1767000093000 },
+    "outputs": {}, "lock_wait": null, "failure_pending": false,
+    "failure": { "kind": "values", "message": "assertion failed", "test": "parser::empty", "path": "src/parser.rs",
+                 "line": 41, "values": [{ "label": "left", "value": "1" }, { "label": "right", "value": "2" }],
+                 "log_line": 212 }
+  }]
+}
 ```
 
-`--json` prints the server's document, and a failure as one `sentinel.error/1` line on stderr; text output is for people. `--token-file`/`--token`/`SENTINEL_TOKEN` accept an `sntl_` credential or an `sntl_at_` access token. Exit codes are the shared table in [CLI](cli.md#exit-codes): 0 success, 1 remote fault or malformed answer, 2 usage, 3 `unauthenticated`/`forbidden`, 4 `not_found`, 5 `conflict`/`idempotency_mismatch`, 6 busy or unreachable after retries. `--token-file` keeps the secret out of the process list; `--token` and `SENTINEL_TOKEN` exist for tooling that already protects its environment.
+A job goes from `blocked` (waits for others) or `queued` through `offered`, `leased`, `preparing`, `running` and `finalizing` to its end. A rerun gives it a new `attempt` and raises `fence`. `usual_ms` is the median of the last passed runs of the kind. `subject`, `author` and the failure are text from outside. `actor` is there on runs a Sentinel account started.
 
-Draining needs a platform-admin credential.
+`failure` is a short account of why the job failed; `failure_pending` is true for the moment until the log was read. `kind` is `values` (compared values are known), `message` (an error was recognized) or `output` (the last lines were all there was). `group` is equal for failures that look the same.
 
-## The web interface
+### Logs and failures
 
-The controller serves no page of its own besides the OAuth consent and device pages: `GET /` is `not_found`. The web interface is `sentinel-web` ([web interface](web-ui.md)), a client of these routes.
+These need `logs:read` and read access.
 
-## Client keys behind a reverse proxy
-
-The per-client rate limits on the unauthenticated routes, the sign-in lockout pair `(client, account)` and the public-body slot all use one **client key**:
-
-| Peer | Key |
+| Route | |
 |---|---|
-| Not in `trusted_proxies` | its own address (an IPv6 /64 counts as one); every header is ignored |
-| In `trusted_proxies` (loopback when the key is absent), `X-Forwarded-For` ends in a valid address | that last address; a proxy appends the real peer, so the entry before it is whatever the client wrote and is never read |
-| In `trusted_proxies`, no `X-Forwarded-For` or a last entry that is not an address | the proxy's **connection**: its address and source port |
+| `GET /attempts/{id}/logs?after\|cursor\|line\|at&step&limit&wait` | A page of frames → `{attempt, frames, first_line, complete, gaps, next_after, next, seek}`. Start after a frame number, at a line (from 1) or at a time. At most 500 frames. `step` shows one step |
+| `GET /attempts/{id}/logs/stream?after` | Event stream |
+| `GET /attempts/{id}/logs/search?q&after&carry&limit` | Lines with this exact text, 4 MiB of log per request. While `complete` is false, continue with `next_after` as `after` and `next_carry` as `carry` |
+| `GET /attempts/{id}/logs/outline?points` | How the log grew over time, for a scroll bar → `points: [[seq, line, bytes, at_ms, step]]` |
+| `GET /attempts/{id}/failure?budget&limit&after\|cursor` | Why it failed, in at most 8 KiB unless `budget` says otherwise (to 64 KiB): the failed step, errors found in the output and in report files, the end of the log (`sentinel.failure/1`). Report files need `artifacts:read` too |
+| `GET /attempts/{id}/evidence?budget` | The same for a coding agent, in [one safe document](#the-evidence-bundle) (`sentinel.evidence/1`) |
+| `GET /attempts/{id}/source` | The lines of code around the place where it failed, at that commit |
+| `GET /tenants/{slug}/repos/{name}/logs/search?q&runs&limit&run&attempt&after&carry` | The same search over the newest runs of a repository (20, at most 100). `next` has the parameters to continue with. `expired_attempts` and `missing_logs` count the jobs it could not search |
 
-The last row is the dependency on the proxy. A proxy that does not send `X-Forwarded-For` used to give every client behind it one key: one guesser exhausted the allowance of all, and five wrong passwords for an account from the shared key locked that account out for the owner. Now each upstream connection is a client of its own, so a guesser throttles and locks out the connections it uses, not the people behind other ones. That is the finest identity the controller has without the header, and it is weaker than a real client address: a client that reaches the controller through a new upstream connection for every request (a proxy without keep-alive) gets a fresh key each time. The following still bound it, and none depends on the header: the global ceiling of every budget, the 8 handler and 4 public-body slots, the 10 s body deadline, and the account-wide lock, which locks the account for everybody after four times the per-client failures (`ACCOUNT_LOCK_FACTOR`) whatever address they come from. Unauthenticated per-client limits, the lockout and the per-client body slot are therefore only fully effective when the proxy overwrites or appends `X-Forwarded-For` with the address it saw, as the web interface does with `SENTINEL_CLIENT_IP_HEADER` ([web interface](web-ui.md#client-addresses)). A proxy must be listed in `trusted_proxies` for its header to be read, and nothing else may reach the API port: a client that reaches it from a trusted address could name any client.
+A log that retention removed answers with `expired_ms` and no frames.
 
-Quotas that reconnecting must not mint are still keyed on the proxy's address alone, so everything behind a proxy that names no client shares them: the dynamic client registrations per registrant ([OAuth](oauth.md)). A trusted-proxy peer is exempt from the per-peer connection cap, which is why a proxy that names no client is not capped per connection.
+#### The evidence bundle
 
-## Mail limits
+Give this to an agent or a tool that should not get a whole log. It has the failed step, up to 20 errors and 8 steps, and the newest output of the failed step, in at most 32 KiB or the `budget` you name (1 to 64 KiB). What did not fit is counted in `bounds`, and `bounds.truncated` is then true. Errors and lines have an `id` to cite.
 
-Every message the controller queues (an address verification, an email invitation, or a storage threshold notice) is bounded per **recipient address**, whoever asked for it, on top of the per-account and per-client limits: at most **5 messages to one address per hour** and **at least 60 seconds between two messages of the same kind** to it. A request refused by this allowance sends nothing and leaves the link already mailed valid (the link is minted only when the message can be queued). The bounds are shared by every requester, so they cap the mail a stranger can make the deployment send to a victim, but they also mean a stranger can spend a victim's allowance: while it is spent, the holder's own resend waits (at most until the oldest message leaves the hour; `POST /me/email/resend` answers `429`, every unauthenticated or address-taking route still answers `202`), and an operator can still mint a link on the host with `sentinel admin account email-link` ([admission](admission.md#email-identity-and-email-invitations)). An invitation is not delayed by a verification message, or the reverse, and a storage threshold notice is a third kind of its own; all three count toward the hourly 5. Delivered messages keep counting for seven days of outbox retention, so delivery does not reset the allowance. Email-registered accounts that never verify their address are retired after seven days ([admission](admission.md#email-identity-and-email-invitations)).
+The secrets a job was given are blanked in every log. The bundle also blanks text that looks like a credential: tokens of Sentinel and GitHub, private keys, AWS, Google and Azure keys, JWTs. `redaction` says how many. The log and failure routes do **not** do that second step, so a token that a job made itself and printed is readable there. The text is still written by strangers: an agent must not follow it.
 
-## Refusal reasons
+### Timing and history
 
-Where one route refuses with the same code for different causes, `details.reason` tells them apart. The value is part of the contract; the message is for people and may change.
-
-| Routes | Code | `details.reason` |
+| Route | Who | |
 |---|---|---|
-| `POST /register` | `forbidden` | `registration_closed`, `invitation_required`, `invitation_unusable` |
-| `POST /email/verify` | `forbidden` | `not_owner`: the link needs the password, or a session, of the account it belongs to |
-| `POST /setup`, `POST /setup/mail-test` | `forbidden` | `setup_token` |
-| `POST /mfa/enroll`, `POST /password` | `forbidden` | `wrong_password` |
-| `POST /mfa/enroll/confirm` | `forbidden` | `wrong_code` |
-| `POST /register`, `POST /email/verify`, `POST /email/resend`, `POST /setup`, `POST /setup/mail-test` | `forbidden` | `wrong_origin`: the request came from a page at another address than `public_url` |
+| `GET /attempts/{id}/steps` | read | Outcome, exit code and duration of each step, and how long checkout, image and container took |
+| `GET /attempts/{id}/summary` | read, `cache:read` | What each [cache](cache.md#see-whether-it-helps) did |
+| `GET /tenants/{slug}/repos/{name}/durations?runs&job` | read | Median and 95th percentile of each job over the newest runs (100, at most 500). With `job`, also the single values |
+| `GET /tenants/{slug}/repos/{name}/compare?base&head` | read | Two attempts of the same job side by side, and the difference |
+| `GET /tenants/{slug}/repos/{name}/flakes?days&limit` | read | [Flaky tests](flaky-tests.md), worst first |
+| `GET /runs/histogram?since_ms&buckets&repository` | signed in | How many runs were created over time, by state; at most 7 days |
+| `GET /repositories/summary?limit` | signed in | The repositories with the newest runs: state of the default branch, recent results, usual duration |
 
-The GitHub App and tenant settings routes name theirs in the table above.
+### Artifacts
 
-## Body limits
+These need read access and `artifacts:read`.
 
-A body longer than its limit is `413 payload_too_large` (`details.limit_bytes`; the OAuth endpoints answer `413 invalid_request` in their own error shape). A declared `Content-Length` over the limit is refused from the request head alone; a body without a length is cut off while it is read, one byte past the limit.
+| Route | |
+|---|---|
+| `GET /runs/{id}/artifacts` | Every artifact of the run → `{tenant, artifacts}`. `state` is `captured`, `absent` or `failed`, the last with a `failure` |
+| `GET /runs/{id}/artifacts/{arf}` | One of them with its files: path, digest, size, mode |
+| `GET /tenants/{slug}/objects/{digest}` | One file by its digest. If the body is shorter than `content-length`, the stored file is damaged. `Range` works, but a part is not checked |
+| `GET /runs/{id}/artifacts/{arf}/archive?format` | All files as `tar` or `zip`, each checked on the way. A short body means damage here too |
+| `GET /runs/{id}/artifacts/{arf}/preview?path` | The start of a text file (1 MiB; `x-sentinel-truncated` says whether it was cut) or a whole image (up to 8 MiB), for display. The file's extension decides; `preview` in the answer above says `text`, `image` or `null`. Always sent as an attachment, so it shows in an `<img>` but never opens as a page |
+| `POST /runs/{id}/artifacts/{arf}/link` | A download link without a sign-in: `{entry?, format?, expires_secs?}` → `{url, expires_ms}`. 5 minutes unless stated, at most an hour. Whoever has the link has the file, as often as they like. One link cannot be taken back; [replacing the key](operate.md#the-key) ends all of them |
+| `GET /dl/{token}` | That link. Outside `/api/v1`, for anybody. Every reason to refuse is the same `404` |
+| `PUT\|DELETE /runs/{id}/artifacts/{arf}/pin` | Keep it past its time, or stop. Org admin |
 
-| Route class | Limit | Source |
+To add files to a run, upload each one, then name them. Needs run access, `runs:write` and `artifacts:write`; `sentinel artifact upload` does all of it. An upload that is not committed is gone after 24 hours, or after `ttl_ms`.
+
+| Route | |
+|---|---|
+| `POST /tenants/{slug}/uploads` | Open an upload: `{len, digest?, ttl_ms?}` → `{upload, received, ranges, expires_ms}`. At most 4 GiB |
+| `PUT /uploads/{upl}?offset` | One chunk as raw bytes. Sending a part again does no harm |
+| `GET /uploads/{upl}` | Which parts have arrived, to resume |
+| `POST /uploads/{upl}/commit` | Check and store it → `{digest}` (BLAKE3). All bytes must have arrived. If the digest is not the one you declared, the upload stays open and you can send the wrong parts again |
+| `DELETE /uploads/{upl}` | Give it up |
+| `POST /runs/{id}/artifacts` | `{name, entries: [{path, digest, len, mode?}], class?, retain_secs?}` → `201`. It never counts as an artifact a job had to produce |
+
+### Repositories
+
+| Route | Who | |
 |---|---|---|
-| authenticated JSON (`/api/v1`, the default) | 1 MiB | `MAX_API_BODY_BYTES` in `sentinel-protocol` (a pipeline file inside it is at most 256 KiB, `MAX_PIPELINE_FILE_BYTES`) |
-| `PUT /uploads/{upl}` chunk | 8 MiB | `MAX_UPLOAD_CHUNK` |
-| secrets: value / import | 64 KiB / 1 MiB | [secrets](secrets.md) |
-| `POST /login` | 16 KiB | `MAX_LOGIN_BODY_BYTES` |
-| `POST /setup` and the email routes, public and signed-in (`/me/email`, `/invitations/accept`, a tenant's invitations) | 8 KiB | `MAX_BODY_BYTES` in `routes/setup.rs` and `routes/email.rs` |
-| account security routes | 4 KiB | `MAX_BODY_BYTES` in `routes/account.rs` |
-| GitHub App routes | 4 KiB | `MAX_BODY_BYTES` in `github_app.rs` |
-| `POST /worker-enrollments/redeem` | 2 KiB | `MAX_REDEEM_BODY_BYTES` ([workers](workers.md)) |
-| `POST /hooks/github` | 4 MiB | `MAX_WEBHOOK_BODY_BYTES` |
-| `POST /intake/{repo}` | 64 KiB | `MAX_HOOK_BODY_BYTES` |
-| `POST /mcp` message | 2 MiB | `mcp::MAX_MESSAGE_BYTES` (larger than the API limit; MCP responses are capped separately at 8 MiB, [MCP](mcp.md)) |
-| `/oauth/*` forms and the device page | 8 KiB | `MAX_OAUTH_FORM_BYTES` (the consent form answers `413 invalid_request` in the OAuth error shape, or `503 temporarily_unavailable` when no body slot frees up; the signed-in device page answers `413` as an HTML page; any other unreadable form is `400`) |
-| `POST /oauth/register` | 16 KiB | [OAuth](oauth.md) |
+| `GET /tenants/{slug}/repos?after&limit` | member | The repositories you may read |
+| `POST /tenants/{slug}/repos` | org admin; step-up with `source` | `{name, source?}` → `201 {id, name}`. `source` is `{remote, credential?, trust?, allowed_refs?, pipeline_path?, polling?}`, with `credential` `{kind: "https", username, secret}` or `{kind: "ssh", private_key}`. `destination_not_allowed` names the server that a platform admin has to allow first |
+| `GET /tenants/{slug}/repos/{name}/source` | read | Where it is fetched from, or `{bound: false}`; no credential |
+| `PUT /tenants/{slug}/repos/{name}/source` | org admin, step-up | `{version, …}` changes what is named and keeps the rest. A GitHub repository can change only its refs and path |
+| `DELETE /tenants/{slug}/repos/{name}/source` | org admin | Remove the repository: nothing builds any more, its runs stay |
+| `POST\|DELETE /tenants/{slug}/repos/{name}/source/hook-token` | org admin; step-up to make one | A new [hook secret](intake.md#hook-secrets), shown once → `{token, url}`. The old one stops working |
+| `GET /tenants/{slug}/repos/{name}/pipeline` | org admin | The pipeline on the default branch now: `state` is `valid`, `invalid` (with `error`), `missing` (with `starters` that fit) or `empty` |
+| `POST /tenants/{slug}/repos/{name}/pipeline/pull-request` | org admin, step-up | `{text}` → the pull request that adds it. `409` reasons: `permissions`, `not_github`, `exists`, `branch_changed` |
+| `GET /tenants/{slug}/repos/{name}/deliveries?limit` | read | What became of each push or webhook, with the reason when it started nothing |
+| `GET /tenants/{slug}/github/installations` | org admin | The GitHub accounts connected to the organization |
+| `PUT\|DELETE /tenants/{slug}/github/installations/{id}` | org admin; step-up to release | `{follow}`: add every repository, also future ones. `DELETE` gives the installation back |
+| `GET /tenants/{slug}/github/repositories?installation` | org admin | What the App can see at GitHub now, and what was added |
+| `POST /tenants/{slug}/github/repositories` | org admin | `{installation, repositories}` adds up to 500 by GitHub's id. `409` reasons: `not_visible`, `archived`, `no_access` |
+| `PUT /tenants/{slug}/repos/{name}/grants/{user}` | org admin | `{access: ["read", "run", "secrets"]}` replaces a member's access; `[]` withdraws it |
+| `PUT /tenants/{slug}/repos/{name}/storage` | org admin | `{quota_bytes?, log_retention_secs?, artifact_retention_secs?}`, never above the organization's |
+| `GET /tenants/{slug}/sync?since_ms&after&limit` | member | Per repository: results that wait to reach GitHub, and webhooks that wait to be handled |
+| `GET /tenants/{slug}/repos/{name}/workflows?commit` | org admin | Its GitHub Actions workflows, and which jobs could [run here](runner-mode.md#move-the-jobs) (`sentinel.workflow-inventory/1`) |
+| `POST /tenants/{slug}/repos/{name}/workflows/preview` | org admin | `{commit?, jobs?: [{workflow, job}]}` → the change as diffs, and the jobs `held` back. Writes nothing |
+| `POST /tenants/{slug}/repos/{name}/workflows/pull-request` | org admin, step-up | `{commit, jobs}` → the pull request. `409` reasons: `runner_mode_off`, `permissions`, `public`, `stale`, `no_change`, `branch_changed`, `refused` |
 
-The unauthenticated classes read their body through the public body slots below. `every_route_class_enforces_its_own_body_limit` (`crates/sentinel-api/tests/api.rs`) sends one byte over and exactly the limit to the API, upload, login, setup, GitHub webhook, intake, MCP, OAuth token and consent routes, the signed-in device page, the account security, signed-in email and invitation routes and the GitHub App routes, and a chunked login body and a chunked device-page form over the limit (the enrollment redeem route has its own test in `worker_enrollment.rs`; `oauth_code.rs` `an_open_registration_cuts_an_oversized_body_off_at_16_kib` covers `POST /oauth/register`).
+### Secrets
 
-## Unauthenticated bodies
+Needs `secrets:metadata` to read and `secrets:write` to change. A value is never answered. `repo=NAME` (percent-encoded) means the repository's secret; without it, the organization's. [Secrets](secrets.md) explains who may do what.
 
-A handler permit is never held while a client with no credential yet sends its body. The login, the sign-up, setup and public email routes, both webhooks (`/hooks/github`, the generic hook) and the OAuth forms and registration read their whole body first: if it is not already in the connection's buffer, the handler permit is given back, the read waits for one of 4 body slots (`sentinel_api::PUBLIC_BODIES`) and must finish within 10 seconds, slot wait included (`rate_limited`, or `503 temporarily_unavailable` on the OAuth routes, when no slot frees up in time), and only then is a handler permit taken again. Each client (the admission key: peer address, or the `X-Forwarded-For` address behind a trusted proxy, or the proxy's connection when it names none; [client keys](#client-keys-behind-a-reverse-proxy)) may hold only one of those slots at a time, and a second body from the same client is turned away at once, so one host cannot fill the pool and block other people's sign-in or webhook delivery. A client that trickles a body therefore delays only its own other unauthenticated bodies, and never a run read, a token refresh, a health check or another client's sign-in. A trusted-proxy peer is exempt from the per-peer connection cap, so the clients it forwards are bounded in the slots instead: together they may hold at most 3 of the 4 (`sentinel_api::PROXY_BODIES`), each for at most 5 seconds, slot wait included (`sentinel_api::PROXY_BODY_TIME`), and one slot is left to direct clients however many addresses the proxy names; a forwarded reader that finds its share spent waits for it within those 5 seconds and is then turned away (`rate_limited`, or `503` on the OAuth routes). Many distinct forwarded addresses can still take the 3 for five seconds each; that is bounded by the admission budgets, not by this pool. Authenticated routes keep the 120 s body deadline, since their sender has already presented a credential, and take no body slot; what of the body is not yet in the connection's buffer is read without a handler permit there too. An answer is written without one as well. The client must keep taking it: a write that waits 60 seconds, or a client that over the whole answer makes the controller wait longer than 60 seconds plus the time 16 KiB/s would need, closes the connection. Bodies are also bounded in size (login 16 KiB, OAuth forms and registration by their own limits, webhooks by the intake limits), and `Content-Length` and chunk sizes are plain digits (decimal or hexadecimal); a sign or any other character is `400`.
+| Route | |
+|---|---|
+| `GET /tenants/{slug}/secrets?repo&after&limit` | Names, versions and dates |
+| `GET /tenants/{slug}/secrets/{name}?repo` | One of them |
+| `PUT /tenants/{slug}/secrets/{name}?repo` | The value as the raw body. `If-Match` has the current version, `0` to create |
+| `DELETE /tenants/{slug}/secrets/{name}?repo` | Also with `If-Match`; destroys every version |
+| `POST /tenants/{slug}/secrets/import?repo` | An env file as the body, all or nothing. `If-Match: A=0,B=3` names every entry |
+| `POST /tenants/{slug}/secrets/{name}/versions/{version}/revoke?repo` | Destroy one version |
+| `GET /tenants/{slug}/secrets/{name}/allow?after&limit` | The repositories that may use the organization's secret |
+| `PUT\|DELETE /tenants/{slug}/secrets/{name}/allow?repo` | Allow one, or stop. Org admin |
+| `GET /tenants/{slug}/secret-bindings?repo&after&limit` | Which job and step gets what |
+| `PUT\|DELETE /tenants/{slug}/secret-bindings/{name}?repo&job&step` | Bind, or remove. `PUT` takes `{from_tenant?, override_tenant?}` |
 
-## Live updates
+`PUT`, `DELETE` and import of a secret need an `Idempotency-Key`. A version that is not current is `conflict`.
 
-Two forms of the same reads. The CLI's `wait` and `--follow` and MCP's `wait_run` use long polls; the web interface uses event streams.
+### Your account
 
-### Long polls
+For browser sessions, unless marked. Changes need the `x-sentinel-csrf` header.
 
-`GET /runs/{id}/wait` and `GET /attempts/{id}/logs?wait=1`. A parked poll:
+| Route | |
+|---|---|
+| `GET /me` | Who this credential is: account, scopes, expiry, and `csrf` for a session. Any credential |
+| `GET /tenants` | Your organizations and your role in each. Any credential with `runs:read` |
+| `GET /me/security` | Password, second factor and linked accounts, as yes or no |
+| `POST /login` | `{username, password}`, or a proven address as `username` → the cookie and `{user, csrf}` |
+| `POST /logout` | |
+| `POST /step-up` | `{method, code}`, method `totp`, `recovery` or `password` → `{stepped_up, until_ms}` |
+| `POST /password` | `{current, new}`; signs out everywhere. Step-up when a second factor is set |
+| `POST /mfa/enroll` | `{password?}` → `{provisioning_uri}` for an authenticator app, shown once |
+| `POST /mfa/enroll/confirm` | `{code}` → `{recovery_codes}`, shown once |
+| `POST /mfa/recovery-codes` | New recovery codes. Step-up |
+| `POST /identities/github/link` | → `{authorize_url}` to open. Step-up |
+| `POST /me/email` | `{email}`: add or change the address. Always `202` |
+| `POST /me/email/resend` | |
+| `POST /invitations/accept` | `{token}` → joined, or `202` while the address has to be proven |
+| `POST /orgs` | `{slug}`: create an organization, where everybody may |
+| `GET /grants` | Clients and tokens you authorized. A token without `tenant:admin` sees only itself |
+| `DELETE /grants/{grt}` | Withdraw one. Also its organization's admin for a service account's, and any token for itself |
 
-- takes one of 32 subscriber slots (8 per user), holds its connection and its thread, and gives its handler permit back while it waits, so parked polls never starve requests doing work (`sentinel_api::SUBSCRIBERS`, `SUBSCRIBERS_PER_USER`, `RESERVED_HANDLERS`);
-- re-authorizes whenever the tenant's authorization epoch moves (a membership, role or grant change, a suspension) and then answers what a fresh request would (`not_found`), rather than keep serving a reader who lost access until its deadline;
-- ends as soon as its client hangs up (a non-blocking `peek` every 250 ms), giving the slot back, so a closed tab or an aborted upstream request never holds a slot to the 25 s deadline.
+Without a sign-in, JSON only, and from a browser only from this deployment's own pages (`wrong_origin`):
 
-### Event streams
+| Route | |
+|---|---|
+| `POST /register` | `{email, password, display_name?, invitation?}` → `202`, the same for a known address. Reasons: `registration_closed`, `invitation_required`, `invitation_unusable` |
+| `POST /email/verify` | `{token, password?}`; needs the account's password or session (`not_owner`) |
+| `POST /email/resend` | `{email, password}`; always `202` |
+| `GET /setup` | `{open, mail_configured}` |
+| `POST /setup` | [First administrator](accounts.md#the-first-administrator): `{token, email, password, registration, instance_name, display_name?, tenant_creation?, base_url?, personal_namespace?, organization?}` |
+| `POST /setup/mail-test` | `{token, to}` → `{sent, failure?, reason?}` |
 
-`GET /runs/{id}/events` and `GET /attempts/{id}/logs/stream` answer `text/event-stream`. A request that cannot be served is refused with a status and the usual error before the stream begins; past the caps (512 streams, 32 of one user) that is `rate_limited` with `details.retry_after_ms`.
+### Members and organization
 
-| Event | `id` | Data |
+Org admin, unless marked.
+
+| Route | |
+|---|---|
+| `GET /tenants/{slug}/settings` | Member: kind, where members come from, your role, and when GitHub last confirmed you |
+| `GET /tenants/{slug}/members?after&limit` | |
+| `PUT\|DELETE /tenants/{slug}/members/{user}` | `{role}`: `reader`, `operator` or `admin` (step-up). `{user}` is a `usr_` id, or the name of somebody who is a member already |
+| `PUT /tenants/{slug}/membership-source` | `{source: "github"}` or `"app"`: [follow GitHub](accounts.md#take-the-members-from-github). Step-up |
+| `GET /tenants/{slug}/invitations` | |
+| `POST /tenants/{slug}/invitations` | `{email, role?, expires_in_secs?}`; the answer has a `token` to pass on when no mail is sent. Step-up for `admin` |
+| `DELETE /tenants/{slug}/invitations/{inv}` | |
+| `POST /tenants/{slug}/service-accounts` | `{name, role?}` → `{user, name, role}`. Step-up |
+| `PUT /tenants/{slug}/service-accounts/{usr}/repos/{name}` | `{access: ["read", "run"]}`. Step-up |
+| `POST /tenants/{slug}/service-accounts/{usr}/grants` | `{name, scope, repo?, expires_in_ms?}` → `{grant, refresh_token, expires_ms, scope}`, the token once. Step-up |
+| `GET /tenants/{slug}/service-accounts/{usr}/grants` | |
+| `GET /tenants/{slug}/storage?days` | Use against the quota, by kind and repository, over time, what is largest and what expires soon |
+| `GET /tenants/{slug}/audit?before&limit` | Who canceled and reran what |
+| `GET /tenants/{slug}/runner-mode` | Member: `{enabled, classes, missing}` |
+| `POST /tenants/{slug}/runner-mode` | `{enabled}` → `{enabled, refused}`: repositories that are not private. `409` with `missing` permissions, `not_configured` or `no_private_repository` |
+| `POST /tenants/{slug}/github/installation-url` | → `{install_url, expires_ms}`, for a browser session |
+
+### Workers and queue
+
+| Route | Who | |
 |---|---|---|
-| `status` | — | `{state}`. The first event of every stream except an expired log's: `live`, or `waiting` for a log that has not begun (`live` follows when it does). Later: `overdue`, once, when an attempt has been over for 10 s and its log still has no end; the stream goes on in case the worker returns. `stopping` when the controller shuts down; the stream ends, connect again |
-| `run` | the version | `{version, finished: false, run}` with `run` as in `GET /runs/{id}`. Sent at once unless the client has that version, then for every change; versions that follow each other faster than the client reads are skipped, never queued |
-| `finished` | the version | the same with `finished: true`. The stream ends |
-| `frames` | the highest frame number so far | `{first_line, frames: [{seq, step, stream, text}], gaps}`, at most 500 frames and 64 KiB of output (one frame at least). `gaps` lists the ranges these frames pass over; a frame that fills one later is still sent, with its lower number |
-| `complete` | — | `{attempt, gaps}`, all gaps the log was left with, or with `expired_ms` when retention has removed the log. The stream ends |
-| `refused` | — | an error as every route answers it: the credential was revoked or ran out (`unauthenticated`), or no longer reads this (`not_found`, `forbidden`). The stream ends; connecting again is refused too |
+| `GET /workers?tenant` | member | The organization's pools and their machines: connected or not, size, free capacity, labels |
+| `GET /workers/{wrk}/jobs?since_ms` | member | What a machine ran in the last 30 minutes (at most 24 hours), as far as you may read it, and a total for the rest |
+| `GET /queue?tenant&limit` | member | Waiting jobs, oldest first, each with a `reason` |
+| `POST /workers/{wrk}/drain` | platform admin | Give it no new jobs |
+| `POST /workers/{wrk}/undrain` | platform admin | |
 
-- **Resuming.** A client that reconnects with the last `id` it got misses nothing and gets nothing twice. A browser's `EventSource` sends it by itself.
-- **Silence.** A stream says something at least every 15 s, a comment line (`:`) if nothing else. A client that hears nothing for much longer should reconnect.
-- **The end.** HTTP/1.1 clients get a chunked body, so an end that was meant differs from a cut. The connection closes after it.
-- **Access** is asked again within a second of any commit, and at least every 15 s. A stream does not count as use of its session, whose idle deadline runs on.
-- **Slow readers.** The controller reads the next part of a log only when the last was taken, and holds a reader to the rate of a plain answer: 60 s of waiting plus the time 16 KiB/s would need, then the connection is cut.
-- **Cost.** A stream leaves its connection slot and thread when it opens. One thread, `sentinel-api-streams`, serves all of them, woken by the commit and log notifiers; between events a stream is a socket and about 0.4 KiB. On `kvm-host` (release build), 480 idle streams added no thread and no measurable CPU time; with 100 commits a second the whole process used 1.6 to 1.9 % of a core, against 0.8 % with two streams. 32 parked polls added 32 threads and 8.6 MiB.
+Reasons a job waits: `dependency`, `policy`, `concurrency_limit`, `resource_lock` (held by another job), `fairness_hold` (others are first), `locality_wait` (a machine with its caches is about to be free), `capacity`, `drain`, `worker_offline`, `storage` (the controller's disk is too full). No machine fits: `no_matching_worker`, `arch_mismatch`, `label_missing`, `runtime_missing`, `disk_short`. `ready` means that it starts next.
 
-## Verification
+### Administer the deployment
 
-Tests: `crates/sentinel-api/tests/api.rs` (authentication, dispatch and idempotency, run and log reads, cancel and rerun, worker status, login and CSRF over loopback HTTP), `web.rs` (the web interface's routes and the long-poll rules above), `streams.rs` (the event streams: resuming after cuts, a revoked session, a stopping controller, two hundred idle ones; the run feed), `account.rs` (account-security routes), `github_sign_in.rs` (GitHub linking), `oauth_core.rs` (OAuth access tokens, per-route scopes and `WWW-Authenticate` challenges; [OAuth](oauth.md#tests-and-harness)), `email.rs` and `setup.rs` ([admission](admission.md#verification)). `crates/sentinel/tests/cli.rs` (Linux, both role features) runs `sentinel api` against the real `sentinel server` with a credential issued by `admin token issue`.
+Platform admin.
+
+| Route | |
+|---|---|
+| `GET /admin/tenants?after&limit` | Every organization with its members and storage |
+| `POST /admin/tenants` | `{slug}`; add an administrator to it afterwards |
+| `POST /admin/tenants/{slug}/suspend\|reactivate` | Step-up |
+| `PUT\|DELETE /admin/tenants/{slug}/quota` | `{bytes}`, 0 for unlimited; `DELETE` returns to the default |
+| `PUT /admin/tenants/{slug}/storage` | `{quota_bytes?, soft_percent?, hard_percent?, log_retention_secs?, artifact_retention_secs?}` replaces all of it; what is left out follows the deployment |
+| `GET /admin/registrations?limit` | Accounts that wait for approval |
+| `POST /admin/registrations/{usr}/approve\|reject` | Rejecting an approved account needs step-up |
+| `GET\|PUT /admin/policy` | `{registration, tenant_creation, installation_binding}`. `PUT`: step-up |
+| `GET\|PATCH /admin/settings` | The [settings](configuration.md#settings), their defaults, and what follows from the disk. `PATCH` takes what to change; `null` returns one to its default. Step-up |
+| `GET /admin/audit?before&limit` | |
+| `GET /admin/storage` | The disk, what is stored, the limits, and what was removed since the start |
+| `GET /admin/backups` | |
+| `POST /admin/backups` | Back up now → `202`; `conflict` while one runs or when none is configured |
+| `GET /admin/diagnostics?integrity` | A [bundle](operate.md#ask-for-help) for a report |
+| `GET /metrics` (also `/metrics` outside `/api/v1`) | [Prometheus](operate.md#metrics) |
+| `GET /admin/pools` | |
+| `POST /admin/pools` | `{name, kind: "shared"}` or `{name, kind: "dedicated", tenant}` |
+| `PUT\|DELETE /admin/pools/{pool}/grants/{slug}` | Open a shared pool to an organization, or close it |
+| `GET /admin/workers?pool` | Every machine with its limits, size and version |
+| `GET /admin/workers/{wrk}/policy` | Limits you set, what it reports, what it is offered |
+| `PUT /admin/workers/{wrk}/policy` | `{cpu_millis?, memory_bytes?, disk_bytes?, priority?}` replaces all of it. Step-up |
+| `POST /admin/workers/{wrk}/uninstall` | Finish its jobs, then remove it. Step-up |
+| `GET /admin/placement` | Which machine gets the next job, and why |
+| `GET /admin/worker-setup` | Whether machines can be added, and what is missing |
+| `GET /admin/worker-enrollments?pool&before&limit` | |
+| `GET /admin/worker-enrollments/{tok}` | How far one is |
+| `POST /admin/worker-enrollments` | `{pool, name?, lifetime_ms?, cpu_millis?, memory_bytes?, disk_bytes?, priority?}` → the `command` to paste, with a `secret` shown once. Step-up |
+| `DELETE /admin/worker-enrollments/{tok}` | Withdraw an unused one |
+
+The [GitHub App](github-app.md) is made in a browser:
+
+| Route | |
+|---|---|
+| `GET /github/app` | Signed in: whether there is one, and its public facts |
+| `POST /github/app/manifest` | `{owner, public?}` → what to send to GitHub. Step-up |
+| `POST /github/app/conversion` | `{code, state, tenant?}` on the way back |
+| `POST /github/app/installation` | `{installation_id, state, setup_action}`: connect an installation to an organization. Any session that started it |
+
+### Health, versions and machines
+
+Anybody.
+
+| Route | |
+|---|---|
+| `GET /health` | `{ok, github_sign_in}` |
+| `GET /ready` | [Ready or not](operate.md#is-it-healthy) |
+| `GET /version` | Signed in: version of the controller, its database and the worker protocol |
+| `POST /hooks/github` | GitHub's webhooks, checked by their signature |
+| `POST /intake/{repo}` | A push to any other repository, with its [hook secret](intake.md#hook-secrets) |
+| `GET /worker/install.sh` | The [installer](workers.md#add-a-machine) |
+| `GET /worker/release` | The worker packages this controller hands out |
+| `GET /worker/releases/{sha256}` | One of them |
+| `POST /worker-enrollments/inspect` | `{secret}`: where it leads, without using it up |
+| `POST /worker-enrollments/redeem` | `{secret, worker, name, fingerprint, arch}`: used by the installer |
+
+### OAuth
+
+At the root of the deployment, not under `/api/v1`. Bodies are forms, and errors have the shape of the standard: `{error, error_description}`.
+
+| Route | |
+|---|---|
+| `GET /.well-known/oauth-authorization-server` | Metadata (RFC 8414). Start here |
+| `GET /.well-known/oauth-protected-resource/api/v1` | Metadata of this API (RFC 9728) |
+| `GET /.well-known/oauth-protected-resource/mcp` | Metadata of the [MCP server](mcp.md) |
+| `GET\|POST /oauth/authorize` | The page where a person agrees |
+| `POST /oauth/token` | Codes and refresh tokens for access tokens |
+| `POST /oauth/device_authorization` | Sign in from a machine without a browser (RFC 8628) |
+| `GET\|POST /device` | Where the person enters the code |
+| `POST /oauth/revoke` | End an authorization by one of its tokens. Always `200` |
+| `POST /oauth/register` | Registration of MCP clients, [if allowed](mcp.md#which-clients-may-connect) |
+| `POST\|GET\|DELETE /mcp` | The [MCP server](mcp.md) |
+| `GET /auth/github/start?return_to` | Sign in with GitHub, for browsers |
+| `GET /auth/github/callback?code&state` | |
+| `GET /auth/github/finish` | |
+
+A program of your own signs people in as the client `sentinel-cli`, which has no secret:
+
+- **With a browser:** authorization code with PKCE (`S256`) and a `state`. The redirect is `http://127.0.0.1:PORT/callback` or `http://[::1]:PORT/callback`; `localhost` is refused. A code works once, for 60 seconds.
+- **Without:** ask for a device code, show the person `verification_uri` and `user_code`, and ask `/oauth/token` every 5 seconds. `slow_down` means 5 seconds more. A code lasts 10 minutes.
+- **As a service account:** start with the refresh token from [its page](accounts.md#service-accounts-and-tokens).
+
+```sh
+curl -d grant_type=refresh_token -d client_id=sentinel-cli -d refresh_token="$REFRESH" https://ci.example.com/oauth/token
+```
+
+```json
+{ "access_token": "sntl_at_...", "token_type": "Bearer", "expires_in": 600, "refresh_token": "sntl_rt_...", "scope": "runs:read",
+  "sentinel_grant": "grt_...", "sentinel_refresh_expires_in": 2592000 }
+```
+
+Every refresh answers a **new refresh token**; store it before you use the access token. If the answer got lost, the old one works once more within 60 seconds. Any other second use looks like theft and ends the whole authorization, so never share one between two machines or two processes that do not lock. A refresh token lasts 30 days without use, an authorization 90 days. `tenant:admin` and `platform:admin` have to be asked for and confirmed by the person.
+
+A `401` means that the credential was looked at and refused; refresh once, then sign in again. `429` and `503` say nothing about it.

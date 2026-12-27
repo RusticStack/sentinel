@@ -81,6 +81,9 @@ enum Purpose {
 pub(crate) const HANDOFF_TTL: Duration = Duration::from_secs(60);
 const MAX_HANDOFFS: usize = 1024;
 
+/// A verified callback on its way to `finish`. The callback is a cross-site navigation, so the browser withholds the
+/// `Strict` session cookie there and the session it holds can only be replaced one same-origin hop later. Kept in memory:
+/// a restart loses the few sign-ins between the two pages, and those people start again.
 struct Handoff {
     cookie: sentinel_auth::secret::Digest,
     user: UserId,

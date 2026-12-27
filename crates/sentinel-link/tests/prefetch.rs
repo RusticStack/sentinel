@@ -333,7 +333,7 @@ fn a_hinted_worker_prefetches_and_takes_the_job_a_locality_hold_kept_from_it() {
     });
     assert_eq!(
         cold.hints.lock().unwrap()[0],
-        vec![format!("alpine@{DIGEST}")],
+        vec![format!("docker.io/library/alpine@{DIGEST}")],
         "the queued job's image, name and digest"
     );
     eventually(
