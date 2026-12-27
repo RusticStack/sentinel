@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use super::*;
-use crate::host::testing::Fake;
+use crate::host::{staged, testing::Fake};
 
 fn write(root: &Path, path: &str, text: &str) {
     let path = root.join(path);
@@ -148,6 +148,13 @@ fn an_installation_is_complete_and_uninstall_takes_all_of_it_away() {
         again.message
     );
 
+    // What a power cut leaves while a file is replaced.
+    for path in [
+        layout.unit(PRODUCT.services[0]),
+        layout.root.join("etc/caddy/sentinel.caddyfile"),
+    ] {
+        fs::write(staged(&path), "half").unwrap();
+    }
     ok(uninstall(&layout, &mut up(), false));
     assert_eq!(state(&layout.root), before);
 }
