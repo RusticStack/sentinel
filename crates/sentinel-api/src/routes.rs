@@ -362,6 +362,7 @@ pub(crate) fn identify(
     if let Some(identity) = request.trusted_identity() {
         return Ok(identity);
     }
+    let now = UnixMillis::now();
     auth::identify(
         &state.store,
         state.sessions,
@@ -369,8 +370,15 @@ pub(crate) fn identify(
         header_value(request, "cookie"),
         header_value(request, cookie::CSRF_HEADER),
         mutation,
-        UnixMillis::now(),
+        now,
     )
+    .inspect(|who| {
+        if who.via == auth::Via::Session {
+            state
+                .visits
+                .note(&state.store, who.user, request.url(), now);
+        }
+    })
     .map_err(|refusal| match refusal {
         Refusal::Unauthenticated => err(
             ErrorCode::Unauthenticated,
@@ -472,7 +480,7 @@ pub(crate) fn route(
                 Vec::new(),
             ))
         }
-        ("GET", ["api", "v1", "ready"]) => ready(state),
+        ("GET", ["api", "v1", "ready"]) => ready(state, request),
         ("POST", ["mcp"]) => crate::mcp::post(state, request),
         ("GET", ["mcp"]) => crate::mcp::get(state, request),
         ("DELETE", ["mcp"]) => crate::mcp::delete(state, request),
@@ -915,18 +923,22 @@ pub(crate) fn route(
                 .to_owned();
             let limit = page_size(query_param(query, "limit").and_then(|v| v.parse().ok()));
             let connected = state.controller.connected();
-            let page = state
+            let (platform, page) = state
                 .store
                 .read(|c| {
                     let tenant = lookup::tenant_by_slug(c, &slug)?;
                     authz::require_tenant_member(c, who.principal, tenant, false)?;
-                    dispatch::list_queue(c, who.principal, tenant, &connected, limit)
+                    Ok((
+                        sentinel_store::auth::is_platform_admin(c, who.principal)?,
+                        dispatch::list_queue(c, who.principal, tenant, &connected, limit)?,
+                    ))
                 })
                 .map_err(store_error)?;
+            // The disk is everybody's, so its state would tell a member of the others.
             let storage = state
                 .objects
                 .admission()
-                .filter(|a| !a.is_open())
+                .filter(|a| platform && !a.is_open())
                 .map(|_| "disk_below_watermark");
             ok(json!({
                 "jobs": page.jobs.iter().map(|row| {
@@ -2004,13 +2016,21 @@ fn attempt_logs(state: &State, request: &mut Request, attempt: &str, query: &str
     ok(body)
 }
 
-fn ready(state: &State) -> Route {
+fn ready(state: &State, request: &Request) -> Route {
     let stopping = state.stop.load(Ordering::Acquire);
     let reads = state
         .store
         .read(|c| Ok(c.query_row("SELECT 1", [], |r| r.get::<_, i64>(0))?))
         .is_ok();
     let commits = !stopping && state.store.writer().write(|_| Ok(())).is_ok();
+    // Whether any worker is connected or the disk is full depends on every organization, so only a platform administrator
+    // is told.
+    let platform = identify(state, request, false).is_ok_and(|who| {
+        state
+            .store
+            .read(|c| sentinel_store::auth::is_platform_admin(c, who.principal))
+            .unwrap_or(false)
+    });
     let mut degraded: Vec<&str> = Vec::new();
     if let Some(a) = state.objects.admission()
         && !a.is_open()
@@ -2031,18 +2051,21 @@ fn ready(state: &State) -> Route {
     }
     let ended = sentinel_core::vital::ended();
     let ready = !stopping && reads && commits && ended.is_none();
+    let mut answer = json!({
+        "ready": ready,
+        "checks": {
+            "stopping": stopping,
+            "store_reads": reads,
+            "store_commits": commits,
+            "ended_thread": ended,
+        },
+    });
+    if platform {
+        answer["degraded"] = json!(degraded);
+    }
     Ok(Reply::Json(
         if ready { 200 } else { 503 },
-        json!({
-            "ready": ready,
-            "checks": {
-                "stopping": stopping,
-                "store_reads": reads,
-                "store_commits": commits,
-                "ended_thread": ended,
-            },
-            "degraded": degraded,
-        }),
+        answer,
         Vec::new(),
     ))
 }

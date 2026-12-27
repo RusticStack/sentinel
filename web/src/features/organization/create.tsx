@@ -8,8 +8,8 @@ import { type Problems, useForm } from "@/ui/form";
 import { Form } from "@/ui/form-parts";
 import { useChange, why } from "@/ui/use-change";
 
-/** `platform`: created by an administrator of the platform for somebody else, so it starts without members. */
-export function CreateOrganization({ platform = false }: { platform?: boolean }) {
+/** Created by an administrator of the platform for somebody else, so it starts without members. */
+export function CreateOrganization() {
   const router = useRouter();
   const { busy, send } = useChange();
   const { form, problems } = useForm(submit);
@@ -18,13 +18,11 @@ export function CreateOrganization({ platform = false }: { platform?: boolean })
     const slug = (values.slug ?? "").trim();
     const wrong = slugProblem(slug);
     if (wrong) return { slug: wrong };
-    const result = await send("create", platform ? "/api/v1/admin/tenants" : "/api/v1/orgs", { body: { slug } }, `${slug} is created.`);
-    if (result.ok) return router.push(organizationHref(slug, platform ? "members" : ""));
+    const result = await send("create", "/api/v1/admin/tenants", { body: { slug } }, `${slug} is created.`);
+    if (result.ok) return router.push(organizationHref(slug, "members"));
     const { error } = result;
     if (error.status === 409) return { slug: "This name is taken." };
     if (error.status === 400) return { slug: "This name is reserved or not allowed." };
-    if (error.status === 403 && error.code !== "declined") return { form: "You may not create organizations here. Ask a platform administrator to create one for you." };
-    if (error.code === "quota_exceeded") return { form: "You have created as many organizations as you may for now: 3 in an hour, 10 in all." };
     return { form: why(error) };
   }
 

@@ -613,7 +613,8 @@ fn a_worker_shows_what_it_ran_and_only_counts_what_the_reader_may_not_see() {
     assert_eq!(read(w.admin, NOON + 300, 500).unwrap().jobs[0].state, None);
 
     let theirs = read(w.stranger, NOON, 500).unwrap();
-    assert_eq!((theirs.jobs.len(), theirs.others), (2, (1, 2000)));
+    // Only a platform administrator is told of another organization's.
+    assert_eq!((theirs.jobs.len(), theirs.others), (2, (0, 0)));
     w.conn
         .execute(
             "DELETE FROM pool_grants WHERE tenant_id = ?1",

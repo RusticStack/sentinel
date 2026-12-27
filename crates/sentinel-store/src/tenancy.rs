@@ -9,6 +9,7 @@ use crate::{
     Error, Result,
     auth::Authority,
     codec::TERMINAL_BASE,
+    dispatch::{Capacity, share_of},
     local_auth::{Event, audit},
 };
 
@@ -218,6 +219,11 @@ pub fn create_pool(
     )
 }
 
+/// `InvalidInput` of a grant that would leave a pool partly shared out.
+pub const SHARE_FOR_ALL: &str = "share: every organization of a pool has one, or none has";
+/// `InvalidInput` of a grant with which the shares no longer fit the pool's smallest worker.
+pub const SHARES_TOO_LARGE: &str = "share: together they are larger than the smallest worker";
+
 pub fn grant_pool(
     tx: &Transaction<'_>,
     authority: Authority,
@@ -225,14 +231,67 @@ pub fn grant_pool(
     tenant: TenantId,
     now: UnixMillis,
 ) -> Result<()> {
+    grant_pool_share(tx, authority, pool, tenant, None, now)
+}
+
+/// Opens a shared pool to an organization, with a share of every worker in it or without. A grant that is there is
+/// replaced.
+pub fn grant_pool_share(
+    tx: &Transaction<'_>,
+    authority: Authority,
+    pool: PoolId,
+    tenant: TenantId,
+    share: Option<Capacity>,
+    now: UnixMillis,
+) -> Result<()> {
     authority.require_platform(tx)?;
+    let (others, sharing, cpu, memory, disk): (i64, i64, i64, i64, i64) = tx.query_row(
+        "SELECT COUNT(*), COUNT(share_cpu_millis), COALESCE(SUM(share_cpu_millis), 0),
+                COALESCE(SUM(share_memory_bytes), 0), COALESCE(SUM(share_disk_bytes), 0)
+         FROM pool_grants WHERE pool_id = ?1 AND tenant_id <> ?2",
+        params![pool.as_bytes(), tenant.as_bytes()],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+    )?;
+    // Somebody without a share would fill the room of those who have one.
+    if others > 0 && (sharing > 0) != share.is_some() {
+        return Err(Error::InvalidInput(SHARE_FOR_ALL));
+    }
+    if let Some(share) = share {
+        if share.cpu_millis <= 0 || share.memory_bytes <= 0 || share.disk_bytes <= 0 {
+            return Err(Error::InvalidInput("share"));
+        }
+        let fits: bool = tx.query_row(
+            "SELECT NOT EXISTS(SELECT 1 FROM workers
+               WHERE pool_id = ?1 AND revoked_ms IS NULL AND cpu_millis > 0
+                 AND (cpu_millis < ?2 OR memory_bytes < ?3 OR (disk_bytes > 0 AND disk_bytes < ?4)))",
+            params![
+                pool.as_bytes(),
+                cpu.saturating_add(share.cpu_millis),
+                memory.saturating_add(share.memory_bytes),
+                disk.saturating_add(share.disk_bytes)
+            ],
+            |r| r.get(0),
+        )?;
+        if !fits {
+            return Err(Error::InvalidInput(SHARES_TOO_LARGE));
+        }
+    }
     tx.execute(
-        "INSERT INTO pool_grants(pool_id, tenant_id, granted_by, granted_ms) VALUES (?1, ?2, ?3, ?4)",
+        "DELETE FROM pool_grants WHERE pool_id = ?1 AND tenant_id = ?2",
+        params![pool.as_bytes(), tenant.as_bytes()],
+    )?;
+    tx.execute(
+        "INSERT INTO pool_grants(pool_id, tenant_id, granted_by, granted_ms, share_cpu_millis,
+            share_memory_bytes, share_disk_bytes)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         params![
             pool.as_bytes(),
             tenant.as_bytes(),
             authority.actor().as_ref().map(UserId::as_bytes),
-            now.0
+            now.0,
+            share.map(|s| s.cpu_millis),
+            share.map(|s| s.memory_bytes),
+            share.map(|s| s.disk_bytes)
         ],
     )?;
     bump_epoch(tx, tenant)?;
@@ -296,6 +355,8 @@ pub struct PoolRecord {
     pub id: PoolId,
     pub name: String,
     pub kind: PoolKind,
+    /// What of each worker is this organization's alone.
+    pub share: Option<Capacity>,
 }
 
 pub fn pools_for_tenant(
@@ -308,7 +369,8 @@ pub fn pools_for_tenant(
         crate::auth::get_namespace_by_id(conn, principal, tenant).map_err(|_| Error::NotFound)?;
     }
     let mut stmt = conn.prepare_cached(
-        "SELECT p.id, p.name, p.kind, p.owner_tenant_id FROM pools p
+        "SELECT p.id, p.name, p.kind, p.owner_tenant_id, g.share_cpu_millis,
+                g.share_memory_bytes, g.share_disk_bytes FROM pools p
          LEFT JOIN pool_grants g ON g.pool_id = p.id AND g.tenant_id = ?1
          WHERE p.owner_tenant_id = ?1 OR g.tenant_id IS NOT NULL
          ORDER BY p.name",
@@ -319,11 +381,13 @@ pub fn pools_for_tenant(
             r.get::<_, String>(1)?,
             r.get::<_, i64>(2)?,
             r.get::<_, Option<[u8; 16]>>(3)?,
+            share_of(r.get(4)?, r.get(5)?, r.get(6)?),
         ))
     })?;
     rows.map(|row| {
         let row = row?;
         Ok(PoolRecord {
+            share: row.4,
             id: PoolId::from_bytes(row.0).map_err(|_| Error::Corrupt("pool id"))?,
             name: row.1,
             kind: match (row.2, row.3) {

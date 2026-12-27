@@ -22,7 +22,6 @@ CREATE TABLE users(
     email_verified_ms INTEGER,
     auto_join_gen INTEGER NOT NULL DEFAULT 0,
     -- The last day, in days since 1970 in UTC, on which a browser session of the account began or was extended.
-    last_here_day INTEGER,
     CHECK((kind = 0 AND service_tenant_id IS NULL) OR (kind = 1 AND service_tenant_id IS NOT NULL AND super_admin = 0))
 ) WITHOUT ROWID;
 CREATE UNIQUE INDEX users_verified_email ON users(email) WHERE email_verified_ms IS NOT NULL;
@@ -280,12 +279,10 @@ CREATE TABLE tenants(
     active INTEGER NOT NULL DEFAULT 1 CHECK(active IN (0, 1)),
     authz_epoch INTEGER NOT NULL DEFAULT 0 CHECK(authz_epoch >= 0),
     membership_source INTEGER NOT NULL DEFAULT 0 CHECK(membership_source IN (0, 1)),
-    created_by BLOB REFERENCES users(id),
     runner_mode INTEGER NOT NULL DEFAULT 0 CHECK(runner_mode IN (0, 1))
 ) WITHOUT ROWID;
 CREATE UNIQUE INDEX personal_namespace_owner ON tenants(owner_user_id) WHERE kind = 1;
 CREATE INDEX tenants_github_backed ON tenants(id) WHERE membership_source = 1;
-CREATE INDEX tenants_by_creator ON tenants(created_by, created_ms) WHERE created_by IS NOT NULL;
 CREATE TRIGGER namespace_insert BEFORE INSERT ON tenants BEGIN
     SELECT RAISE(ABORT, 'invalid namespace') WHERE
         length(NEW.slug) NOT BETWEEN 1 AND 63 OR NEW.slug GLOB '*[^a-z0-9-]*' OR
@@ -311,6 +308,9 @@ CREATE TABLE memberships(
     user_id BLOB NOT NULL REFERENCES users(id),
     role INTEGER NOT NULL CHECK(role IN (1, 2, 3)),
     synced_ms INTEGER,
+    -- The last day (UTC, counted from 1970) the member looked at this organization. A day for the whole account would
+    -- tell its administrators of visits to others.
+    last_here_day INTEGER,
     PRIMARY KEY(tenant_id, user_id)
 ) WITHOUT ROWID;
 CREATE INDEX memberships_by_user ON memberships(user_id, tenant_id);
@@ -460,15 +460,13 @@ END;
 CREATE TABLE deployment_policy(
     id INTEGER PRIMARY KEY CHECK(id = 1),
     registration INTEGER NOT NULL CHECK(registration IN (0, 1, 2)),
-    tenant_creation INTEGER NOT NULL CHECK(tenant_creation IN (0, 1)),
     installation_binding INTEGER NOT NULL CHECK(installation_binding IN (0, 1)),
     updated_ms INTEGER NOT NULL,
     updated_by BLOB REFERENCES users(id),
     oauth_client_registration INTEGER NOT NULL DEFAULT 1 CHECK(oauth_client_registration IN (0, 1, 2))
 );
--- New accounts need an invitation, only a super admin creates organizations, and a tenant's administrator may bind a
--- GitHub installation to it.
-INSERT INTO deployment_policy(id, registration, tenant_creation, installation_binding, updated_ms) VALUES (1, 1, 0, 1, 0);
+-- New accounts need an invitation, and a tenant's administrator may bind a GitHub installation to it.
+INSERT INTO deployment_policy(id, registration, installation_binding, updated_ms) VALUES (1, 1, 1, 0);
 CREATE TRIGGER policy_single_row BEFORE INSERT ON deployment_policy BEGIN
     SELECT RAISE(ABORT, 'deployment policy is a single row');
 END;
@@ -851,7 +849,6 @@ CREATE TABLE installations(
     UNIQUE(provider, external_id)
 ) WITHOUT ROWID;
 CREATE INDEX installations_by_tenant ON installations(tenant_id) WHERE tenant_id IS NOT NULL;
-CREATE INDEX installations_by_github_login ON installations(lower(account_login)) WHERE provider = 'github';
 CREATE TRIGGER installation_update BEFORE UPDATE ON installations BEGIN
     SELECT RAISE(ABORT, 'installation identity is immutable') WHERE
         NEW.id != OLD.id OR NEW.provider != OLD.provider OR
@@ -1487,9 +1484,10 @@ END;
 
 -- action 1 cancels a run, 2 cancels a job, 3 reruns a job. via 0 the host, 1 an API token, 2 a session, 3 an OAuth grant.
 CREATE TABLE operation_audit(
-    seq INTEGER PRIMARY KEY AUTOINCREMENT,
-    at_ms INTEGER NOT NULL,
+    -- Counted per organization: a number they all shared would tell each how much the others do.
     tenant_id BLOB NOT NULL REFERENCES tenants(id),
+    seq INTEGER NOT NULL CHECK(seq > 0),
+    at_ms INTEGER NOT NULL,
     action INTEGER NOT NULL CHECK(action IN (1, 2, 3)),
     target BLOB NOT NULL CHECK(length(target) = 16),
     actor_user_id BLOB CHECK(actor_user_id IS NULL OR length(actor_user_id) = 16),
@@ -1497,9 +1495,9 @@ CREATE TABLE operation_audit(
     grant_id BLOB CHECK(grant_id IS NULL OR length(grant_id) = 16),
     client_id TEXT CHECK(client_id IS NULL OR length(client_id) BETWEEN 1 AND 64),
     CHECK((via = 3) = (grant_id IS NOT NULL)),
-    CHECK((via = 0) = (actor_user_id IS NULL))
-);
-CREATE INDEX operation_audit_by_tenant ON operation_audit(tenant_id, seq);
+    CHECK((via = 0) = (actor_user_id IS NULL)),
+    PRIMARY KEY(tenant_id, seq)
+) WITHOUT ROWID;
 CREATE TRIGGER operation_audit_immutable BEFORE UPDATE ON operation_audit BEGIN
     SELECT RAISE(ABORT, 'audit records are append-only');
 END;
@@ -1648,7 +1646,13 @@ CREATE TABLE pool_grants(
     tenant_id BLOB NOT NULL REFERENCES tenants(id),
     granted_by BLOB REFERENCES users(id),
     granted_ms INTEGER NOT NULL,
-    PRIMARY KEY(pool_id, tenant_id)
+    -- What of each worker of the pool the organization has for itself. Without it, it competes for all of them.
+    share_cpu_millis INTEGER CHECK(share_cpu_millis > 0),
+    share_memory_bytes INTEGER CHECK(share_memory_bytes > 0),
+    share_disk_bytes INTEGER CHECK(share_disk_bytes > 0),
+    PRIMARY KEY(pool_id, tenant_id),
+    CHECK((share_cpu_millis IS NULL) = (share_memory_bytes IS NULL)
+      AND (share_cpu_millis IS NULL) = (share_disk_bytes IS NULL))
 ) WITHOUT ROWID;
 CREATE INDEX pool_grants_by_tenant ON pool_grants(tenant_id);
 CREATE TRIGGER pool_grant_insert BEFORE INSERT ON pool_grants BEGIN

@@ -211,7 +211,6 @@ export interface Applications {
 
 export interface AdmissionPolicy {
   registration: "closed" | "invite_only" | "approval_required";
-  tenant_creation: "super_admin_only" | "approved_users";
   installation_binding: "super_admin_only" | "tenant_admins";
 }
 

@@ -1,10 +1,9 @@
 import type { Metadata } from "next";
-import { CreateOrganization } from "@/features/organization/create";
 import { roleName } from "@/features/organization/words";
 import { organizationHref } from "@/lib/places";
 import { session } from "@/server/controller";
 import { Link } from "@/ui/link";
-import { Nothing, Page, Part } from "@/ui/page";
+import { Nothing, Page } from "@/ui/page";
 import { Cell, Name, Row, Table } from "@/ui/table";
 
 export const metadata: Metadata = { title: "Organizations" };
@@ -31,13 +30,10 @@ export default async function OrganizationsPage() {
             ))}
           </Table>
         ) : (
-          <Nothing>You are not in an organization yet. Open the link in an invitation, ask an administrator to add you, or create an organization.</Nothing>
+          <Nothing>You are not in an organization yet. Open the link in an invitation, or ask a platform administrator to create an organization for you.</Nothing>
         )}
         <p className="mt-4 max-w-prose text-quiet">An organization that takes its members from GitHub appears here once GitHub confirms that you belong to it. Sentinel asks at every sign-in.</p>
       </div>
-      <Part title="Create an organization" lead="You become its administrator. Whether you may create one is decided by the platform's administrators.">
-        <CreateOrganization />
-      </Part>
     </Page>
   );
 }

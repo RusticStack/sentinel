@@ -17,8 +17,8 @@ use sentinel_core::{
 };
 
 use crate::{
-    Changes, Error, Result,
-    auth::{repo_query, repo_scope, require_platform_admin},
+    Changes, Result,
+    auth::{is_platform_admin, repo_query, repo_scope},
 };
 
 /// Kinds of change, as bits.
@@ -35,9 +35,8 @@ pub enum Scope {
     Repo([u8; 16]),
     /// Those whose jobs this worker could run.
     Worker([u8; 16]),
-    /// Platform administrators: a worker holds another amount, whoever's job it is.
+    /// Platform administrators: a worker holds another amount, whoever's job it is, or placement stopped for everybody.
     Load,
-    Everyone,
     /// Nobody: what somebody may read, or whether a credential stands, has to be asked again.
     Access,
 }
@@ -333,7 +332,7 @@ impl Touched {
 
     /// Placement stopped for want of room, or goes on.
     pub fn placement(&self) {
-        self.record([(Scope::Everyone, QUEUE)].into_iter());
+        self.record([(Scope::Load, QUEUE)].into_iter());
     }
 
     /// Whether anybody's access changed after that place.
@@ -406,11 +405,7 @@ impl Touched {
         let repos = reach.repos.iter().map(|id| of(&Scope::Repo(*id)));
         let fleet = reach.fleet.iter().map(|id| of(&Scope::Worker(*id)));
         let load = if reach.operator { of(&Scope::Load) } else { 0 };
-        repos
-            .chain(fleet)
-            .chain([load, of(&Scope::Everyone)])
-            .max()
-            .unwrap_or(0)
+        repos.chain(fleet).chain([load]).max().unwrap_or(0)
     }
 }
 
@@ -451,11 +446,7 @@ const FLEET_SQL: &str = "WITH home(id) AS MATERIALIZED (
 
 impl Reach {
     pub fn of(conn: &Connection, principal: Principal) -> Result<Reach> {
-        let operator = match require_platform_admin(conn, principal) {
-            Ok(()) => true,
-            Err(Error::Forbidden) => false,
-            Err(e) => return Err(e),
-        };
+        let operator = is_platform_admin(conn, principal)?;
         let within = principal.tenant.as_ref().map(TenantId::as_bytes);
         let only = principal.repo.as_ref().map(RepoId::as_bytes);
         let user = principal.user.as_bytes();
@@ -483,7 +474,6 @@ impl Reach {
             Scope::Repo(id) => self.repos.binary_search(id).is_ok(),
             Scope::Worker(id) => self.fleet.binary_search(id).is_ok(),
             Scope::Load => self.operator,
-            Scope::Everyone => true,
             Scope::Access => false,
         }
     }

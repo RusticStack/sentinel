@@ -6,7 +6,7 @@ use rusqlite::Connection;
 use sentinel_core::{PoolId, TenantId, WorkerId};
 use sentinel_protocol::negotiate::Capabilities as C;
 
-use super::{Pick, WorkerFacts, labels_subset, runtime_fits, worker_runtime};
+use super::{Capacity, Pick, WorkerFacts, labels_subset, runtime_fits, share_of, worker_runtime};
 use crate::{Error, Result};
 
 /// The label a worker has when its owner lets jobs use the network.
@@ -83,9 +83,15 @@ pub enum WaitReason {
     },
     /// Every worker that could run it is offline.
     WorkerOffline(Machines),
-    Capacity,
+    /// The organization's own jobs leave no connected worker that could run it the room.
+    OwnJobs,
+    /// Something else is ahead of it, which a reader who does not administer the platform is not told: what it is may be
+    /// another organization's.
+    FreeWorker,
     /// Every connected worker that could run it is draining.
     Drain(Machines),
+    /// The reasons from here on compare the organization with the others, and are for platform administrators.
+    Capacity,
     FairnessHold,
     LocalityWait,
     Ready,
@@ -251,6 +257,8 @@ impl WaitReason {
                 format!("another job is using {resource}")
             }
             Self::WorkerOffline(_) => "the workers that could run it are offline".into(),
+            Self::OwnJobs => "its organization's own jobs use the workers that could run it".into(),
+            Self::FreeWorker => "waiting for a free worker".into(),
             Self::Capacity => "the workers that could run it are busy".into(),
             Self::Drain(_) => "the workers that could run it are draining".into(),
             Self::FairnessHold => "other work goes first, so that everybody gets a share".into(),
@@ -320,7 +328,10 @@ fn tenths(amount: i64, unit: i64) -> String {
 pub(super) struct Reachable {
     pub(super) id: WorkerId,
     name: String,
+    /// Sized as the organization has it, so no larger than its share.
     pub(super) facts: WorkerFacts,
+    /// The organization has a share of it.
+    pub(super) shared: bool,
 }
 
 impl Reachable {
@@ -335,7 +346,8 @@ impl Reachable {
 pub(super) fn reachable(conn: &Connection, tenant: TenantId) -> Result<Vec<Reachable>> {
     let mut stmt = conn.prepare_cached(
         "SELECT w.id, w.pool_id, w.arch, w.labels, w.drain_ms IS NOT NULL, w.disk_bytes,
-                w.avail_images, w.cpu_millis, w.memory_bytes, w.capabilities, w.name
+                w.avail_images, w.cpu_millis, w.memory_bytes, w.capabilities, w.name,
+                g.share_cpu_millis, g.share_memory_bytes, g.share_disk_bytes
          FROM workers w
          JOIN pools p ON p.id = w.pool_id
          JOIN tenants t ON t.id = ?1 AND t.active = 1
@@ -345,6 +357,13 @@ pub(super) fn reachable(conn: &Connection, tenant: TenantId) -> Result<Vec<Reach
     let mut rows = stmt.query([tenant.as_bytes()])?;
     let mut out = Vec::new();
     while let Some(r) = rows.next()? {
+        let share = share_of(r.get(11)?, r.get(12)?, r.get(13)?);
+        let size = Capacity {
+            cpu_millis: r.get(7)?,
+            memory_bytes: r.get(8)?,
+            disk_bytes: r.get(5)?,
+        }
+        .within(share);
         out.push(Reachable {
             id: WorkerId::from_bytes(r.get(0)?).map_err(|_| Error::Corrupt("worker id"))?,
             name: r.get(10)?,
@@ -353,12 +372,13 @@ pub(super) fn reachable(conn: &Connection, tenant: TenantId) -> Result<Vec<Reach
                 arch: r.get(2)?,
                 labels: r.get(3)?,
                 draining: r.get(4)?,
-                disk_bytes: r.get(5)?,
+                disk_bytes: size.disk_bytes,
                 avail_images: r.get(6)?,
-                cpu_millis: r.get(7)?,
-                memory_bytes: r.get(8)?,
+                cpu_millis: size.cpu_millis,
+                memory_bytes: size.memory_bytes,
                 runtime: worker_runtime(r.get(9)?),
             },
+            shared: share.is_some(),
         });
     }
     Ok(out)

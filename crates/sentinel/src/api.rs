@@ -170,11 +170,7 @@ pub fn run(args: ApiArgs) -> Result<(), Error> {
             let view = client.get(&format!("/api/v1/workers?tenant={tenant}"))?;
             let mut text = String::new();
             for pool in view["pools"].as_array().into_iter().flatten() {
-                text.push_str(&format!(
-                    "pool {} ({})\n",
-                    pool["name"].as_str().unwrap_or(""),
-                    pool["kind"].as_str().unwrap_or("")
-                ));
+                text.push_str(&client::pool_line(pool));
                 for worker in pool["workers"].as_array().into_iter().flatten() {
                     client::push_worker_line(&mut text, worker);
                 }

@@ -91,6 +91,44 @@ pub struct Capacity {
     pub disk_bytes: i64,
 }
 
+impl Capacity {
+    /// No more than `limit` of anything; without a limit, as it is.
+    pub fn within(self, limit: Option<Capacity>) -> Capacity {
+        limit.map_or(self, |limit| Capacity {
+            cpu_millis: self.cpu_millis.min(limit.cpu_millis),
+            memory_bytes: self.memory_bytes.min(limit.memory_bytes),
+            disk_bytes: self.disk_bytes.min(limit.disk_bytes),
+        })
+    }
+
+    pub fn without(self, held: Capacity) -> Capacity {
+        Capacity {
+            cpu_millis: self.cpu_millis - held.cpu_millis,
+            memory_bytes: self.memory_bytes - held.memory_bytes,
+            disk_bytes: self.disk_bytes - held.disk_bytes,
+        }
+    }
+
+    fn holds(self, pick: &Pick) -> bool {
+        self.cpu_millis >= pick.cpu_millis
+            && self.memory_bytes >= pick.memory_bytes
+            && (pick.disk_bytes == 0 || self.disk_bytes >= pick.disk_bytes)
+    }
+}
+
+/// The `share_*` columns of a grant.
+pub(crate) fn share_of(
+    cpu_millis: Option<i64>,
+    memory_bytes: Option<i64>,
+    disk_bytes: Option<i64>,
+) -> Option<Capacity> {
+    Some(Capacity {
+        cpu_millis: cpu_millis?,
+        memory_bytes: memory_bytes?,
+        disk_bytes: disk_bytes?,
+    })
+}
+
 pub fn report_capacity(tx: &Transaction<'_>, worker: WorkerId, capacity: Capacity) -> Result<()> {
     if capacity.cpu_millis < 0 || capacity.memory_bytes < 0 || capacity.disk_bytes < 0 {
         return Err(Error::InvalidInput("capacity"));
@@ -152,6 +190,43 @@ pub fn free_capacity(conn: &Connection, worker: WorkerId) -> Result<Capacity> {
         })
         .optional()?
         .ok_or(Error::NotFound)
+}
+
+const HELD_BY_TENANT_SQL: &str =
+    "SELECT COALESCE(SUM(cpu), 0), COALESCE(SUM(memory), 0), COALESCE(SUM(disk), 0) FROM (
+         SELECT cpu_millis AS cpu, memory_bytes AS memory, disk_bytes AS disk
+         FROM attempts INDEXED BY attempts_held_by_worker
+         WHERE worker_id = ?1 AND tenant_id = ?2 AND released_ms IS NULL
+         UNION ALL
+         SELECT cpu_millis, memory_bytes, 0 FROM runner_leases INDEXED BY runner_leases_held
+         WHERE worker_id = ?1 AND tenant_id = ?2 AND released_ms IS NULL)";
+
+/// What the jobs and runners of one organization hold of a worker.
+pub fn held_by_tenant(conn: &Connection, worker: WorkerId, tenant: TenantId) -> Result<Capacity> {
+    Ok(conn.prepare_cached(HELD_BY_TENANT_SQL)?.query_row(
+        params![worker.as_bytes(), tenant.as_bytes()],
+        |r| {
+            Ok(Capacity {
+                cpu_millis: r.get(0)?,
+                memory_bytes: r.get(1)?,
+                disk_bytes: r.get(2)?,
+            })
+        },
+    )?)
+}
+
+/// The room a share leaves the organization on a worker of this size with this much free. Nothing the others do changes
+/// it as long as the shares of a pool fit its workers.
+pub(crate) fn room_in_share(
+    conn: &Connection,
+    worker: WorkerId,
+    tenant: TenantId,
+    size: Capacity,
+    free: Capacity,
+    share: Capacity,
+) -> Result<Capacity> {
+    let held = held_by_tenant(conn, worker, tenant)?;
+    Ok(free.within(Some(size.within(Some(share)).without(held))))
 }
 
 pub const MAX_LABELS: usize = 16;
@@ -339,6 +414,17 @@ struct WorkerFacts {
     /// The worker's `Capabilities::RUNTIME` bits; 0 when it states none, which means Linux containers.
     runtime: i64,
 }
+
+impl WorkerFacts {
+    fn size(&self) -> Capacity {
+        Capacity {
+            cpu_millis: self.cpu_millis,
+            memory_bytes: self.memory_bytes,
+            disk_bytes: self.disk_bytes,
+        }
+    }
+}
+
 type WorkerFactsRow = ([u8; 16], String, Vec<u8>, bool, i64, Vec<u8>, i64, i64, i64);
 
 /// The capability bits a job's `runs_on` requires of a worker: its OS (Linux unless stated) and, when stated,
@@ -529,7 +615,9 @@ const PR_CANDIDATES_SQL: &str =
 
 const _: () = assert!(PAGE == 16, "CANDIDATES_SQL hardcodes the page size");
 
-const READY_TENANTS_SQL: &str = "SELECT t.id FROM tenants t
+const READY_TENANTS_SQL: &str =
+    "SELECT t.id, g.share_cpu_millis, g.share_memory_bytes, g.share_disk_bytes
+     FROM tenants t
      JOIN pools p ON p.id = ?1
      LEFT JOIN pool_grants g ON g.pool_id = p.id AND g.tenant_id = t.id
      WHERE t.active = 1 AND (p.owner_tenant_id = t.id OR g.tenant_id IS NOT NULL)
@@ -539,12 +627,21 @@ const READY_TENANTS_SQL: &str = "SELECT t.id FROM tenants t
            AND j.cancel_requested = 0 AND j.image_digest IS NOT NULL
          LIMIT 1)";
 
-fn ready_tenants(conn: &Connection, pool: PoolId) -> Result<Vec<TenantId>> {
+#[derive(Clone, Copy)]
+struct ReadyTenant {
+    id: TenantId,
+    share: Option<Capacity>,
+}
+
+fn ready_tenants(conn: &Connection, pool: PoolId) -> Result<Vec<ReadyTenant>> {
     let mut stmt = conn.prepare_cached(READY_TENANTS_SQL)?;
-    let rows = stmt.query_map([pool.as_bytes()], |r| r.get::<_, [u8; 16]>(0))?;
+    let mut rows = stmt.query([pool.as_bytes()])?;
     let mut out = Vec::new();
-    for row in rows {
-        out.push(TenantId::from_bytes(row?).map_err(|_| Error::Corrupt("tenant_id"))?);
+    while let Some(r) = rows.next()? {
+        out.push(ReadyTenant {
+            id: TenantId::from_bytes(r.get(0)?).map_err(|_| Error::Corrupt("tenant_id"))?,
+            share: share_of(r.get(1)?, r.get(2)?, r.get(3)?),
+        });
     }
     Ok(out)
 }
@@ -577,10 +674,10 @@ struct Stream {
     key: (i64, i64, i64, i64),
 }
 
-fn streams(conn: &Connection, tenants: &[TenantId]) -> Result<Vec<Stream>> {
+fn streams(conn: &Connection, tenants: &[ReadyTenant]) -> Result<Vec<Stream>> {
     let mut repos_stmt = conn.prepare_cached(READY_REPOS_SQL)?;
     let mut out = Vec::new();
-    for tenant in tenants {
+    for ReadyTenant { id: tenant, .. } in tenants {
         let tenant_held: i64 = if tenants.len() > 1 {
             conn.prepare_cached(TENANT_HELD_SQL)?
                 .query_row([tenant.as_bytes()], |r| r.get(0))?
@@ -639,6 +736,7 @@ const LARGE_WAITING_SQL: &str = concat!(
     eligible_sql!(),
     "
        AND (p.owner_tenant_id = j.tenant_id OR g.tenant_id IS NOT NULL)
+       AND (:own IS NULL OR j.tenant_id = :own)
        AND ",
     group_free_sql!(),
     "
@@ -658,21 +756,30 @@ const PR_WAITING_SQL: &str = concat!(
     eligible_sql!(),
     "
        AND (p.owner_tenant_id = j.tenant_id OR g.tenant_id IS NOT NULL)
+       AND (:own IS NULL OR j.tenant_id = :own)
        AND ",
     group_free_sql!(),
     ")"
 );
 
-/// Judged against the worker's size, not its free room: a path is reserved for a job that does not fit yet.
-fn waiting_fairness(conn: &Connection, pool: PoolId, facts: &WorkerFacts) -> Result<Fairness> {
+/// Judged against the worker's size, not its free room: a path is reserved for a job that does not fit yet. Within a
+/// share, which is `own` and its size, only the organization's own jobs make room for each other.
+fn waiting_fairness(
+    conn: &Connection,
+    pool: PoolId,
+    facts: &WorkerFacts,
+    size: Capacity,
+    own: Option<TenantId>,
+) -> Result<Fairness> {
     let bounds = named_params! {
         ":pool": pool.as_bytes(),
         ":arch": facts.arch,
-        ":cpu": facts.cpu_millis,
-        ":memory": facts.memory_bytes,
-        ":disk": facts.disk_bytes,
+        ":cpu": size.cpu_millis,
+        ":memory": size.memory_bytes,
+        ":disk": size.disk_bytes,
         ":labels": facts.labels,
         ":worker_runtime": facts.runtime,
+        ":own": own.as_ref().map(TenantId::as_bytes),
     };
     let large: Option<(i64, i64)> = conn
         .prepare_cached(LARGE_WAITING_SQL)?
@@ -684,7 +791,7 @@ fn waiting_fairness(conn: &Connection, pool: PoolId, facts: &WorkerFacts) -> Res
     Ok(Fairness {
         large,
         pr_reserve: if pr {
-            facts.cpu_millis / PR_RESERVE_DIVISOR
+            size.cpu_millis / PR_RESERVE_DIVISOR
         } else {
             0
         },
@@ -1023,7 +1130,34 @@ pub fn place_in_fleet(
     if tenants.is_empty() {
         return Ok(None);
     }
-    let fairness = waiting_fairness(tx, pool, &facts)?;
+    let size = facts.size();
+    if tenants.iter().any(|t| t.share.is_some()) {
+        for tenant in &tenants {
+            let Some(share) = tenant.share else {
+                continue;
+            };
+            let room = room_in_share(tx, worker, tenant.id, size, free, share)?;
+            if room.cpu_millis <= 0 || room.memory_bytes <= 0 || room.disk_bytes <= 0 {
+                continue;
+            }
+            let own = size.within(Some(share));
+            let mut placement = Placement {
+                tx,
+                worker,
+                facts: &facts,
+                free: room,
+                fairness: waiting_fairness(tx, pool, &facts, own, Some(tenant.id))?,
+                locality: None,
+                now,
+            };
+            let streams = streams(tx, std::slice::from_ref(tenant))?;
+            if let Some(offer) = placement.place_from_streams(&streams, None, lease_ms)? {
+                return Ok(Some(offer));
+            }
+        }
+        return Ok(None);
+    }
+    let fairness = waiting_fairness(tx, pool, &facts, size, None)?;
     let streams = streams(tx, &tenants)?;
     let exclusive = elsewhere.filter(|far| {
         free.cpu_millis > far.cpu_millis
@@ -1036,7 +1170,7 @@ pub fn place_in_fleet(
         facts: &facts,
         free,
         fairness,
-        locality: LocalityCache::default(),
+        locality: Some(LocalityCache::default()),
         now,
     };
     if let Some(far) = exclusive
@@ -1053,7 +1187,9 @@ struct Placement<'a, 't> {
     facts: &'a WorkerFacts,
     free: Capacity,
     fairness: Fairness,
-    locality: LocalityCache,
+    /// `None` within a share: the machine that is about to be free is one others make free, so waiting for it would tell
+    /// of them.
+    locality: Option<LocalityCache>,
     now: UnixMillis,
 }
 
@@ -1153,10 +1289,11 @@ impl Placement<'_, '_> {
                 runtime: r.get(14)?,
             };
             *after = (pick.priority, pick.queued_ms, pick.created_seq);
-            if !self
-                .locality
-                .holds(tx, self.worker, self.facts, &pick, self.now)?
-            {
+            let held = match &mut self.locality {
+                Some(locality) => locality.holds(tx, self.worker, self.facts, &pick, self.now)?,
+                None => false,
+            };
+            if !held {
                 return Ok((Some(pick), true));
             }
         }
@@ -2849,6 +2986,8 @@ struct Explainer<'c> {
     tenant: TenantId,
     connected: &'c [WorkerId],
     now: UnixMillis,
+    /// The reader administers the platform, and may know of every organization.
+    platform: bool,
     workers: Option<Vec<Reachable>>,
     free: HashMap<WorkerId, Capacity>,
     fairness: HashMap<WorkerId, Fairness>,
@@ -2857,13 +2996,19 @@ struct Explainer<'c> {
 }
 
 impl<'c> Explainer<'c> {
-    fn new(conn: &'c Connection, tenant: TenantId, connected: &'c [WorkerId]) -> Self {
+    fn new(
+        conn: &'c Connection,
+        tenant: TenantId,
+        connected: &'c [WorkerId],
+        platform: bool,
+    ) -> Self {
         Explainer {
             conn,
             tenant,
             connected,
             // Leases and queue times are on the steady clock, and placement judges them on it.
             now: UnixMillis::steady(),
+            platform,
             workers: None,
             free: HashMap::new(),
             fairness: HashMap::new(),
@@ -2938,9 +3083,53 @@ impl<'c> Explainer<'c> {
             Some(workers) => workers,
             None => waiting::reachable(self.conn, self.tenant)?,
         };
-        let reason = self.against(&workers, pick);
+        let reason = if self.platform {
+            self.against(&workers, pick)
+        } else {
+            self.among_own(&workers, pick)
+        };
         self.workers = Some(workers);
         reason
+    }
+
+    /// The same for a reader who must not learn that other organizations are there: machines and the organization's own
+    /// jobs are named, everything else that holds a job up is one and the same answer.
+    fn among_own(&mut self, workers: &[Reachable], pick: &Pick) -> Result<WaitReason> {
+        let fitting: Vec<&Reachable> = workers.iter().filter(|w| waiting::fits(pick, w)).collect();
+        if fitting.is_empty() {
+            let mut reason =
+                waiting::misfit(self.conn, self.tenant, workers, pick, self.connected)?;
+            // Measured on the machine, so it moves with whatever else runs there.
+            if let WaitReason::DiskShort { closest, .. } = &mut reason {
+                *closest = None;
+            }
+            return Ok(reason);
+        }
+        let mut own = false;
+        for Reachable { id, facts, .. } in &fitting {
+            if facts.draining || !self.connected.contains(id) {
+                continue;
+            }
+            let left = match self.free.get(id) {
+                Some(left) => *left,
+                None => {
+                    let left = facts
+                        .size()
+                        .without(held_by_tenant(self.conn, *id, self.tenant)?);
+                    self.free.insert(*id, left);
+                    left
+                }
+            };
+            if left.holds(pick) {
+                return Ok(WaitReason::FreeWorker);
+            }
+            own = true;
+        }
+        Ok(if own {
+            WaitReason::OwnJobs
+        } else {
+            unavailable(&fitting)
+        })
     }
 
     fn against(&mut self, workers: &[Reachable], pick: &Pick) -> Result<WaitReason> {
@@ -2949,29 +3138,35 @@ impl<'c> Explainer<'c> {
             return waiting::misfit(self.conn, self.tenant, workers, pick, self.connected);
         }
         let (mut any_connected, mut held_fairness, mut held_locality) = (false, false, false);
-        for Reachable { id, facts, .. } in &fitting {
+        for Reachable {
+            id, facts, shared, ..
+        } in &fitting
+        {
             if facts.draining || !self.connected.contains(id) {
                 continue;
             }
             any_connected = true;
+            let own = shared.then_some(self.tenant);
             let free = match self.free.get(id) {
                 Some(free) => *free,
                 None => {
-                    let free = free_capacity(self.conn, *id)?;
+                    let mut free = free_capacity(self.conn, *id)?;
+                    if let Some(tenant) = own {
+                        let size = facts.size();
+                        free = room_in_share(self.conn, *id, tenant, size, free, size)?;
+                    }
                     self.free.insert(*id, free);
                     free
                 }
             };
-            let fits_now = free.cpu_millis >= pick.cpu_millis
-                && free.memory_bytes >= pick.memory_bytes
-                && (pick.disk_bytes == 0 || free.disk_bytes >= pick.disk_bytes);
-            if !fits_now {
+            if !free.holds(pick) {
                 continue;
             }
             let fairness = match self.fairness.get(id) {
                 Some(fairness) => *fairness,
                 None => {
-                    let fairness = waiting_fairness(self.conn, facts.pool, facts)?;
+                    let fairness =
+                        waiting_fairness(self.conn, facts.pool, facts, facts.size(), own)?;
                     self.fairness.insert(*id, fairness);
                     fairness
                 }
@@ -2980,7 +3175,7 @@ impl<'c> Explainer<'c> {
                 held_fairness = true;
                 continue;
             }
-            if self.locality.holds(self.conn, *id, facts, pick, self.now)? {
+            if !shared && self.locality.holds(self.conn, *id, facts, pick, self.now)? {
                 held_locality = true;
                 continue;
             }
@@ -2992,11 +3187,18 @@ impl<'c> Explainer<'c> {
             WaitReason::LocalityWait
         } else if any_connected {
             WaitReason::Capacity
-        } else if fitting.iter().any(|w| w.facts.draining) {
-            WaitReason::Drain(Machines::of(fitting.iter().filter(|w| w.facts.draining)))
         } else {
-            WaitReason::WorkerOffline(Machines::of(fitting.iter()))
+            unavailable(&fitting)
         })
+    }
+}
+
+/// Of workers none of which is connected and takes jobs.
+fn unavailable(fitting: &[&Reachable]) -> WaitReason {
+    if fitting.iter().any(|w| w.facts.draining) {
+        WaitReason::Drain(Machines::of(fitting.iter().filter(|w| w.facts.draining)))
+    } else {
+        WaitReason::WorkerOffline(Machines::of(fitting.iter()))
     }
 }
 
@@ -3040,7 +3242,8 @@ pub fn list_queue(
             rows.push(row??);
         }
     }
-    let mut explainer = Explainer::new(conn, tenant, connected);
+    let platform = crate::auth::is_platform_admin(conn, principal)?;
+    let mut explainer = Explainer::new(conn, tenant, connected, platform);
     let mut jobs = Vec::with_capacity(rows.len());
     for row in rows {
         jobs.push(QueuedJob {
@@ -3061,6 +3264,7 @@ pub fn list_queue(
     })
 }
 
+/// As a platform administrator reads it.
 pub fn wait_reason(
     conn: &Connection,
     tenant: TenantId,
@@ -3074,7 +3278,7 @@ pub fn wait_reason(
         })
         .optional()?
         .ok_or(Error::NotFound)??;
-    Explainer::new(conn, tenant, connected).explain(&row)
+    Explainer::new(conn, tenant, connected, true).explain(&row)
 }
 
 /// Why no worker in the job's reach can ever run it, for a job that waits; `None` when one can. It asks nothing of who is

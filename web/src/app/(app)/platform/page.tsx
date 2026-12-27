@@ -92,7 +92,7 @@ export default async function TenantsPage({ searchParams }: PageProps<"/platform
         </Load>
       </Part>
       <Part title="Create an organization" lead="It starts without members. Add its first administrator on the page you come to next.">
-        <CreateOrganization platform />
+        <CreateOrganization />
       </Part>
     </>
   );

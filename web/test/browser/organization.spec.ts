@@ -14,27 +14,6 @@ test("a member sees the pages that are for members", async ({ page }) => {
   await expect(page.getByText("Could not read the members of acme.")).toBeVisible();
 });
 
-test("an organization is created, and a refused name is told at the field", async ({ page, fake }) => {
-  await page.goto("/organizations");
-  const name = page.getByLabel("Name");
-  const create = page.getByRole("button", { name: "Create organization" });
-  await name.fill("My Team");
-  await create.click();
-  await expect(name).toBeFocused();
-  await expect(name).toHaveAccessibleDescription(/^Use lowercase letters, digits and hyphens/);
-  await name.fill("my-team");
-  await create.click();
-  await expect(page.getByText("You may not create organizations here.")).toBeVisible();
-  await expect(name).toHaveValue("my-team");
-  await fake("office", { set: { policy: { registration: "closed", tenant_creation: "approved_users", installation_binding: "tenant_admins" } } });
-  await name.fill("acme");
-  await create.click();
-  await expect(name).toHaveAccessibleDescription(/This name is taken/);
-  await name.fill("my-team");
-  await create.click();
-  await expect(page.getByRole("heading", { name: "my-team", level: 1 })).toBeVisible();
-});
-
 test("the sync state shows what is behind", async ({ page }) => {
   await page.goto(org("/sync"));
   await expect(page.getByText("1 repository is more than a minute behind.")).toBeVisible();

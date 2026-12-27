@@ -833,23 +833,6 @@ fn each_kind_of_change_is_told_to_those_who_may_read_it_and_to_nobody_else() {
             }),
         ),
         (
-            "placement was paused",
-            &["queue"],
-            true,
-            Box::new(|f| {
-                let full = space::Watermarks {
-                    reserve: 1 << 20,
-                    low: 1 << 20,
-                    high: 2 << 20,
-                    floor: 1 << 17,
-                };
-                let full = space::Admission::with_probe(full, || Ok(1 << 20)).unwrap();
-                f.objects.set_admission(std::sync::Arc::new(full));
-                // Room is measured, not told: any change makes the thread look, or else its heartbeat.
-                f.store.touched().worker(WorkerId::new());
-            }),
-        ),
-        (
             "the default branch changed",
             &["repositories"],
             false,
@@ -925,15 +908,37 @@ fn each_kind_of_change_is_told_to_those_who_may_read_it_and_to_nobody_else() {
             expect_changed(&mut one, &["repositories"], what);
         }
     }
-    // Room is everybody's, so beta heard of the pause and of nothing before it; whoever administers acme and beta alike
-    // still hears only beta in a stream of beta.
-    expect_changed(&mut outsider, &["queue"], "placement was paused");
+    // Beta heard of nothing; whoever administers acme and beta alike still hears only beta in a stream of beta.
     beta_run(&f);
     expect_changed(
         &mut outsider,
         &["runs", "queue", "repositories"],
         "beta's own run",
     );
+}
+
+/// The disk is everybody's, so what happens to it would tell a member of the others.
+#[test]
+fn a_pause_of_placement_is_told_to_platform_administrators_only() {
+    let f = Fixture::new(1);
+    calm(&f);
+    let mut platform = lists(&f, LISTS, &f.auth, None);
+    let member = f.bearer(reader(&f, "member".into()), P::READ);
+    let mut member = lists(&f, LISTS, &member, None);
+    let full = space::Watermarks {
+        reserve: 1 << 20,
+        low: 1 << 20,
+        high: 2 << 20,
+        floor: 1 << 17,
+    };
+    let full = space::Admission::with_probe(full, || Ok(1 << 20)).unwrap();
+    f.objects.set_admission(std::sync::Arc::new(full));
+    // Room is measured, not told: any change makes the thread look, or else its heartbeat.
+    f.store.touched().worker(WorkerId::new());
+    expect_changed(&mut platform, &["queue"], "placement was paused");
+    let sql = "UPDATE repos SET default_branch = 'z' WHERE id = ?1";
+    set(&f, sql, *f.web.as_bytes());
+    expect_changed(&mut member, &["repositories"], "the first it hears");
 }
 
 fn capacity(cpu_millis: i64, disk_bytes: i64) -> dispatch::Capacity {

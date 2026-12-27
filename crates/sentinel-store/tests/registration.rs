@@ -9,7 +9,7 @@ use sentinel_store::{
     local_auth::{self, Event, Login, Policy},
     registration::{
         self, Admission, Applicant, Authority, DeploymentPolicy, InstallationBinding, Refusal,
-        Registration, TenantCreation, Terms,
+        Registration, Terms,
     },
     sign_in,
 };
@@ -129,7 +129,6 @@ fn the_default_policy_is_invite_only_and_an_uninvited_application_is_refused() {
     let f = fixture();
     let policy = f.store.read(registration::policy).unwrap();
     assert_eq!(policy.registration, Registration::InviteOnly);
-    assert_eq!(policy.tenant_creation, TenantCreation::SuperAdminOnly);
     assert_eq!(
         policy.installation_binding,
         InstallationBinding::TenantAdmins
@@ -450,7 +449,6 @@ fn only_a_platform_admin_sets_policy_approves_or_rejects() {
             stepped(theirs),
             DeploymentPolicy {
                 registration: Registration::ApprovalRequired,
-                tenant_creation: TenantCreation::ApprovedUsers,
                 installation_binding: InstallationBinding::TenantAdmins,
             },
             at(20),
@@ -549,81 +547,6 @@ fn a_tenant_admin_may_invite_only_into_the_tenant_they_administer() {
             at(23),
         )
         .map(|_| ())
-    });
-    assert!(matches!(refused, Err(Error::Forbidden)));
-}
-
-#[test]
-fn creating_a_namespace_is_a_separate_decision_from_being_admitted() {
-    let f = fixture();
-    let invitation = f.invite(Terms::default());
-    let member = admitted(f.apply_local("member", Some(&invitation.secret)));
-    let theirs = Principal::new(member, P::ALL, None, None);
-
-    let refused = f.store.writer().write(move |tx| {
-        registration::create_personal_namespace(
-            tx,
-            theirs,
-            TenantId::new(),
-            Namespace::parse("member").unwrap(),
-            at(20),
-        )
-    });
-    assert!(matches!(refused, Err(Error::Forbidden)));
-
-    let admin = f.admin;
-    let policy = DeploymentPolicy {
-        tenant_creation: TenantCreation::ApprovedUsers,
-        ..f.store.read(registration::policy).unwrap()
-    };
-    f.store
-        .writer()
-        .write(move |tx| registration::set_policy(tx, stepped(admin), policy, at(21)))
-        .unwrap();
-
-    let personal = TenantId::new();
-    f.store
-        .writer()
-        .write(move |tx| {
-            registration::create_personal_namespace(
-                tx,
-                theirs,
-                personal,
-                Namespace::parse("member").unwrap(),
-                at(22),
-            )
-        })
-        .unwrap();
-    assert_eq!(
-        f.store
-            .read(move |conn| auth::get_namespace(
-                conn,
-                theirs,
-                Namespace::parse("member").unwrap()
-            ))
-            .unwrap()
-            .id,
-        personal
-    );
-    let second = f.store.writer().write(move |tx| {
-        registration::create_personal_namespace(
-            tx,
-            theirs,
-            TenantId::new(),
-            Namespace::parse("member-two").unwrap(),
-            at(23),
-        )
-    });
-    assert!(matches!(second, Err(Error::Sqlite(_))));
-    let scoped = Principal::new(member, P::ALL, Some(personal), None);
-    let refused = f.store.writer().write(move |tx| {
-        registration::create_personal_namespace(
-            tx,
-            scoped,
-            TenantId::new(),
-            Namespace::parse("member-three").unwrap(),
-            at(24),
-        )
     });
     assert!(matches!(refused, Err(Error::Forbidden)));
 }

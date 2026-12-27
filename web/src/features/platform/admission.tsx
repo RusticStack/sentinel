@@ -27,15 +27,6 @@ export function PolicyForm({ policy }: { policy: AdmissionPolicy }) {
         ]}
       />
       <Choices
-        legend="Who can create organizations"
-        name="tenant_creation"
-        chosen={policy.tenant_creation}
-        options={[
-          { value: "super_admin_only", label: "Administrators of the platform" },
-          { value: "approved_users", label: "Every approved account", hint: "They can also have a personal space." },
-        ]}
-      />
-      <Choices
         legend="Who can connect a GitHub App installation to an organization"
         name="installation_binding"
         chosen={policy.installation_binding}

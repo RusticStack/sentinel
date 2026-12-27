@@ -315,7 +315,7 @@ export function office(now = Date.now()): Office {
       { user: id("usr", 51), display_name: "Ines Carvalho", email: "ines@example.test", email_verified: true, applied_ms: now - 2 * DAY },
       { user: id("usr", 52), display_name: "Somebody Unknown", email: "ceo@example.test", email_verified: false, applied_ms: now - 3 * HOUR },
     ],
-    policy: { registration: "invite_only", tenant_creation: "super_admin_only", installation_binding: "super_admin_only" },
+    policy: { registration: "invite_only", installation_binding: "super_admin_only" },
     platformStorage: {
       filesystem_bytes: 1800 * GIB,
       free_bytes: 1210 * GIB,
@@ -429,16 +429,6 @@ export function handle(state: World, it: Office, { method, parts, query, body, h
     if (!worker) return missing();
     worker.draining = b === "drain";
     return ok({ worker: a, draining: worker.draining });
-  }
-  if (area === "orgs" && change) {
-    if (it.policy.tenant_creation === "super_admin_only" && !state.me.super_admin) return denied();
-    if (state.tenants.some(({ slug }) => slug === body.slug)) return refuse(409, "conflict", "slug already taken"), true;
-    state.tenants.push({ slug: body.slug, role: "admin", kind: "organization", membership: "app" });
-    state.repositories[body.slug] = [];
-    it.members[body.slug] = [];
-    it.settings[body.slug] = { ...it.settings.acme!, slug: body.slug, created_ms: now };
-    it.queue[body.slug] = { jobs: [], total: 0, paused: null };
-    return ok({ slug: body.slug, role: "admin" }, 201);
   }
   if (area === "grants" && method === "DELETE") {
     const grant = Object.values(it.grants).flat().find((each) => each.id === a);

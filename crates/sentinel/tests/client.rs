@@ -429,7 +429,7 @@ fn worker_listings_show_each_workers_transport_and_json_stays_the_server_documen
     let expected = "pool linux (shared)\n\
                     \x20 wrk_a alpha x86_64 connected rtt=1.2ms\n\
                     \x20 wrk_b beta aarch64 connected rtt=-\n\
-                    \x20 wrk_c gamma x86_64 offline transport=-\n";
+                    \x20 wrk_c gamma x86_64 offline\n";
     assert_eq!(list(&[]), expected);
     assert_eq!(legacy(&[]), expected);
 

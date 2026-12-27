@@ -752,7 +752,7 @@ fn a_retry_after_pushes_the_next_attempt_out_but_is_bounded() {
 }
 
 #[test]
-fn a_mailbox_cannot_be_buried_in_messages() {
+fn a_mailbox_cannot_be_buried_in_messages_and_no_requester_learns_of_the_others() {
     let f = fixture();
     let key = f.key();
     email::set_delivery(&f.store, true, Some("https://ci.example.com"), at(1)).unwrap();
@@ -773,7 +773,14 @@ fn a_mailbox_cannot_be_buried_in_messages() {
         assert!(matches!(admission, Admission::Admitted(_)));
     }
     let queued = f.store.read(email::counts).unwrap().0;
-    assert_eq!(queued, email::RECIPIENT_PER_WINDOW);
+    assert_eq!(queued, email::RECIPIENT_PER_WINDOW + 3);
+    let within = |ms: i64| {
+        let due = f.store.read(|c| email::due(c, at(ms), 100)).unwrap();
+        due.len() as i64
+    };
+    let window = email::RESEND_WINDOW_MS;
+    assert_eq!(within(9 + window), email::RECIPIENT_PER_WINDOW);
+    assert_eq!(within(9 + 2 * window), email::RECIPIENT_PER_WINDOW + 3);
 }
 
 fn link_in(message: &email::Pending, key: &Key) -> Secret {
@@ -801,7 +808,7 @@ fn a_mailbox_gets_one_message_a_minute_whoever_asks_and_a_refusal_keeps_the_mail
     assert_eq!(due.len(), 1);
     let mailed = link_in(&due[0], &key);
 
-    // Another account, a resend and a second registration inside the minute all add nothing.
+    // Another account's message waits its turn, and asking again inside the minute adds nothing.
     let other = f.user_of(f.sign_up("victim@example.com", &f.admission(), Some(Arc::clone(&key))));
     let again = |user: UserId, now: i64| {
         let key = Arc::clone(&key);
@@ -813,7 +820,8 @@ fn a_mailbox_gets_one_message_a_minute_whoever_asks_and_a_refusal_keeps_the_mail
     let soon = 10 + email::RECIPIENT_COOLDOWN_MS - 1;
     assert_eq!(again(stranger, soon), Requested::Throttled);
     assert_eq!(again(other, soon), Requested::Throttled);
-    assert_eq!(f.store.read(email::counts).unwrap().0, 1);
+    let due = |now| f.store.read(|c| email::due(c, at(now), 10)).unwrap().len();
+    assert_eq!((due(soon), due(soon + 1)), (1, 2));
 
     // The refused requests did not void the link already mailed.
     assert!(matches!(
@@ -843,7 +851,7 @@ fn a_mailbox_gets_one_message_a_minute_whoever_asks_and_a_refusal_keeps_the_mail
             .unwrap()
     };
     assert!(invited.queued);
-    assert_eq!(f.store.read(email::counts).unwrap().0, 2);
+    assert_eq!(due(soon), 2);
 }
 
 #[test]

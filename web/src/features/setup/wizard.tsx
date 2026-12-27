@@ -25,10 +25,6 @@ const REGISTRATION: { value: Answers["registration"]; label: string; description
   { value: "approval-required", label: "Anyone, after your approval", description: "Everyone who can open this address can ask for an account. It waits until you approve it." },
   { value: "closed", label: "Nobody", description: "No new accounts, not even with an invitation. You can open it later." },
 ];
-const CREATION: { value: Answers["tenant_creation"]; label: string; description: string }[] = [
-  { value: "super-admin-only", label: "Platform administrators", description: "You create them and add people." },
-  { value: "approved-users", label: "Everyone with an account", description: "Each person can create up to 10 and administers those." },
-];
 
 export function Wizard({ mail }: { mail: boolean }) {
   const [step, setStep] = useState(TOKEN!);
@@ -114,7 +110,6 @@ export function Wizard({ mail }: { mail: boolean }) {
       password,
       email: answers.email.trim(),
       registration: answers.registration,
-      tenant_creation: answers.tenant_creation,
       instance_name: answers.instance_name.trim(),
       ...optional("display_name"),
       ...(answers.base_url.trim() ? { base_url: answers.base_url.trim().replace(/\/+$/, "") } : null),
@@ -184,8 +179,7 @@ export function Wizard({ mail }: { mail: boolean }) {
             {step === ACCOUNTS ? (
               <>
                 <Choices name="registration" legend="Who can get an account?" options={REGISTRATION} value={answers.registration} onChange={(registration) => setAnswers({ ...answers, registration })} />
-                <Choices name="tenant_creation" legend="Who can create organizations?" options={CREATION} value={answers.tenant_creation} onChange={(tenant_creation) => setAnswers({ ...answers, tenant_creation })} />
-                <p className="text-small text-quiet">Everyone sees only the organizations they belong to, whatever you choose. You can change both later.</p>
+                <p className="text-small text-quiet">Everyone sees only the organizations they belong to, whatever you choose. You can change it later. Only platform administrators create organizations.</p>
               </>
             ) : null}
             {step === DEPLOYMENT ? (
@@ -318,7 +312,6 @@ function Review({ answers, onChange }: { answers: Answers; onChange: (step: numb
   const rows: [step: number, label: string, value: string][] = [
     [ADMINISTRATOR!, "Administrator", answers.display_name.trim() ? `${answers.display_name.trim()}, ${answers.email}` : answers.email],
     [ACCOUNTS!, "Accounts for", REGISTRATION.find(({ value }) => value === answers.registration)!.label],
-    [ACCOUNTS!, "Organizations created by", CREATION.find(({ value }) => value === answers.tenant_creation)!.label],
     [DEPLOYMENT!, "Name", answers.instance_name],
     [DEPLOYMENT!, "Address", answers.base_url || "Not set"],
     [DEPLOYMENT!, "First organization", answers.organization || "None"],

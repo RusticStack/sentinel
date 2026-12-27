@@ -24,6 +24,7 @@ mod repositories;
 mod routes;
 mod secret_routes;
 mod streams;
+mod visits;
 mod worker_setup;
 mod workflows;
 
@@ -235,6 +236,7 @@ pub(crate) struct State {
     pub trusted_proxies: Vec<TrustedProxy>,
     pub fetches: Outbound,
     pub logins: login_guard::LoginGuard,
+    pub visits: visits::Visits,
     pub exchanges: Outbound,
     pub requests: metrics::Requests,
     pub refresh: refresh::Refresh,
@@ -422,6 +424,7 @@ impl Server {
             trusted_proxies: config.trusted_proxies,
             fetches: Outbound::default(),
             logins: login_guard::LoginGuard::default(),
+            visits: visits::Visits::default(),
             exchanges: Outbound::default(),
             requests: metrics::Requests::default(),
             refresh,
