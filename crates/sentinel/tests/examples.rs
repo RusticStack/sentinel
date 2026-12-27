@@ -20,11 +20,11 @@ fn sentinel(args: &[&str]) -> std::process::Output {
 }
 
 fn enabled(role: &str) -> bool {
-    if role == "server" {
-        cfg!(feature = "server")
-    } else {
-        cfg!(feature = "worker")
-    }
+    [
+        ("server", cfg!(feature = "server")),
+        ("worker", cfg!(feature = "worker")),
+    ]
+    .contains(&(role, true))
 }
 
 /// Checks `text` as a configuration for `role` and returns the diagnostic on failure.

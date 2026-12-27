@@ -6,6 +6,7 @@
 
 use std::{
     io,
+    mem::DropGuard,
     sync::OnceLock,
     thread::{Builder, JoinHandle},
 };
@@ -32,22 +33,16 @@ pub fn spawn<T: Send + 'static>(
     work: impl FnOnce() -> T + Send + 'static,
 ) -> io::Result<JoinHandle<T>> {
     let name = name.into();
-    let end = End(name.clone());
+    let end = name.clone();
     Builder::new().name(name).spawn(move || {
-        let _end = end;
+        let _end = DropGuard::new(end, |name| {
+            if let Some(told) = WATCHER.get() {
+                let _ = ENDED.set(name.clone());
+                told(&name);
+            }
+        });
         work()
     })
-}
-
-struct End(String);
-
-impl Drop for End {
-    fn drop(&mut self) {
-        if let Some(told) = WATCHER.get() {
-            let _ = ENDED.set(self.0.clone());
-            told(&self.0);
-        }
-    }
 }
 
 #[cfg(test)]

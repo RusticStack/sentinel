@@ -537,7 +537,7 @@ fn revoking_or_deleting_a_secret_erases_its_ciphertext_from_the_database_file() 
     let bytes = std::fs::read(&database).unwrap();
     for sealed in &ciphertexts {
         // A long value is stored in page-sized pieces, so look for pieces well inside one.
-        for piece in sealed[5..].chunks_exact(16).step_by(16) {
+        for piece in sealed[5..].as_chunks::<16>().0.iter().step_by(16) {
             assert!(
                 !bytes.windows(piece.len()).any(|w| w == piece),
                 "ciphertext is left in the database file"

@@ -304,7 +304,7 @@ const DAY_MS: i64 = 24 * 60 * 60 * 1000;
 
 fn duration_ms(text: &str, max_ms: i64) -> Result<i64, Error> {
     // Split on the last character boundary; a byte offset could land inside a multibyte unit.
-    let (digits, unit) = text.split_at(text.char_indices().last().map_or(0, |(at, _)| at));
+    let (digits, unit) = text.split_at(text.char_indices().last().map_or_default(|(at, _)| at));
     let scale = match unit {
         "d" => DAY_MS,
         "h" => 60 * 60 * 1000,

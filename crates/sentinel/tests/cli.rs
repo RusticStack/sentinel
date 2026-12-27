@@ -179,7 +179,6 @@ mod linux {
     use std::{
         fs,
         io::{BufRead, BufReader},
-        os::unix::fs::PermissionsExt,
         process::{Child, Stdio},
         sync::mpsc,
         thread,
@@ -298,7 +297,8 @@ mod linux {
         ] {
             let path = data.join(name);
             fs::write(&path, "not valid").unwrap();
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+            fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+                .unwrap();
             refused("", None, expected);
             fs::remove_file(&path).unwrap();
         }

@@ -1,0 +1,124 @@
+============================= test session starts ==============================
+platform linux -- Python 3.12.3, pytest-9.2.0, pluggy-1.7.0
+rootdir: /workspace
+collected 7 items / 5 deselected / 2 selected
+
+tests/test_claims.py FF                                                  [100%]
+
+=================================== FAILURES ===================================
+_______________________________ test_claims_once _______________________________
+Traceback (most recent call last):
+  File "/workspace/w/_pytest/runner.py", line 361, in from_call
+    result: TResult | None = func()
+                             ^^^^^^
+  File "/workspace/w/_pytest/runner.py", line 250, in <lambda>
+    lambda: runtest_hook(item=item, **kwds),
+            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/workspace/w/pluggy/_caller.py", line 197, in __call__
+    return self._hookexec(
+           ^^^^^^^^^^^^^^^
+  File "/workspace/w/pluggy/_manager.py", line 183, in _hookexec
+    return self._inner_hookexec(hook_name, methods, kwargs, firstresult)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/workspace/w/pluggy/_execution.py", line 195, in _multicall
+    raise exception
+  File "/workspace/w/pluggy/_execution.py", line 167, in _multicall
+    teardown.throw(exception)
+  File "/workspace/w/_pytest/logging.py", line 878, in pytest_runtest_call
+    yield
+  File "/workspace/w/pluggy/_execution.py", line 167, in _multicall
+    teardown.throw(exception)
+  File "/workspace/w/_pytest/capture.py", line 906, in pytest_runtest_call
+    return (yield)
+            ^^^^^
+  File "/workspace/w/pluggy/_execution.py", line 167, in _multicall
+    teardown.throw(exception)
+  File "/workspace/w/_pytest/skipping.py", line 268, in pytest_runtest_call
+    return (yield)
+            ^^^^^
+  File "/workspace/w/pluggy/_execution.py", line 147, in _multicall
+    res = hook_impl.function(*args)
+          ^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/workspace/w/_pytest/runner.py", line 184, in pytest_runtest_call
+    item.runtest()
+  File "/workspace/w/_pytest/python.py", line 1798, in runtest
+    self.ihook.pytest_pyfunc_call(pyfuncitem=self)
+  File "/workspace/w/pluggy/_caller.py", line 197, in __call__
+    return self._hookexec(
+           ^^^^^^^^^^^^^^^
+  File "/workspace/w/pluggy/_manager.py", line 183, in _hookexec
+    return self._inner_hookexec(hook_name, methods, kwargs, firstresult)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/workspace/w/pluggy/_execution.py", line 195, in _multicall
+    raise exception
+  File "/workspace/w/pluggy/_execution.py", line 147, in _multicall
+    res = hook_impl.function(*args)
+          ^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/workspace/w/_pytest/python.py", line 187, in pytest_pyfunc_call
+    result = testfunction(**testargs)
+             ^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/workspace/tests/test_claims.py", line 13, in test_claims_once
+    assert claim(1) == 1, "claimed twice"
+AssertionError: claimed twice
+assert 2 == 1
+ +  where 2 = claim(1)
+_________________________________ test_raises __________________________________
+Traceback (most recent call last):
+  File "/workspace/w/_pytest/runner.py", line 361, in from_call
+    result: TResult | None = func()
+                             ^^^^^^
+  File "/workspace/w/_pytest/runner.py", line 250, in <lambda>
+    lambda: runtest_hook(item=item, **kwds),
+            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/workspace/w/pluggy/_caller.py", line 197, in __call__
+    return self._hookexec(
+           ^^^^^^^^^^^^^^^
+  File "/workspace/w/pluggy/_manager.py", line 183, in _hookexec
+    return self._inner_hookexec(hook_name, methods, kwargs, firstresult)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/workspace/w/pluggy/_execution.py", line 195, in _multicall
+    raise exception
+  File "/workspace/w/pluggy/_execution.py", line 167, in _multicall
+    teardown.throw(exception)
+  File "/workspace/w/_pytest/logging.py", line 878, in pytest_runtest_call
+    yield
+  File "/workspace/w/pluggy/_execution.py", line 167, in _multicall
+    teardown.throw(exception)
+  File "/workspace/w/_pytest/capture.py", line 906, in pytest_runtest_call
+    return (yield)
+            ^^^^^
+  File "/workspace/w/pluggy/_execution.py", line 167, in _multicall
+    teardown.throw(exception)
+  File "/workspace/w/_pytest/skipping.py", line 268, in pytest_runtest_call
+    return (yield)
+            ^^^^^
+  File "/workspace/w/pluggy/_execution.py", line 147, in _multicall
+    res = hook_impl.function(*args)
+          ^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/workspace/w/_pytest/runner.py", line 184, in pytest_runtest_call
+    item.runtest()
+  File "/workspace/w/_pytest/python.py", line 1798, in runtest
+    self.ihook.pytest_pyfunc_call(pyfuncitem=self)
+  File "/workspace/w/pluggy/_caller.py", line 197, in __call__
+    return self._hookexec(
+           ^^^^^^^^^^^^^^^
+  File "/workspace/w/pluggy/_manager.py", line 183, in _hookexec
+    return self._inner_hookexec(hook_name, methods, kwargs, firstresult)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/workspace/w/pluggy/_execution.py", line 195, in _multicall
+    raise exception
+  File "/workspace/w/pluggy/_execution.py", line 147, in _multicall
+    res = hook_impl.function(*args)
+          ^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/workspace/w/_pytest/python.py", line 187, in pytest_pyfunc_call
+    result = testfunction(**testargs)
+             ^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/workspace/tests/test_claims.py", line 21, in test_raises
+    raise RuntimeError("no lease")
+RuntimeError: no lease
+=========================== short test summary info ============================
+FAILED tests/test_claims.py::test_claims_once - AssertionError: claimed twice
+assert 2 == 1
+ +  where 2 = claim(1)
+FAILED tests/test_claims.py::test_raises - RuntimeError: no lease
+======================= 2 failed, 5 deselected in 0.01s ========================

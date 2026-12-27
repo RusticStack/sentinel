@@ -921,15 +921,15 @@ fn change_settings(state: &State, request: &mut Request) -> Route {
     ok(settings_json(state))
 }
 
-/// `sized` is what a quota nobody stated is on this disk.
+/// `sized` is what a quota nobody stated is on this disk, also while one is stated: a form shows it as what an empty field means.
 fn settings_json(state: &State) -> Value {
-    let limits = state.objects.deployment();
+    let (tenant, personal) = settings::sized(&state.store);
     json!({
         "settings": *state.store.settings(),
         "defaults": settings::Settings::default(),
         "sized": {
-            "tenant_quota_bytes": limits.tenant_quota_bytes,
-            "personal_quota_bytes": limits.personal_quota_bytes,
+            "tenant_quota_bytes": tenant,
+            "personal_quota_bytes": personal,
         },
     })
 }

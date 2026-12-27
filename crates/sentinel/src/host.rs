@@ -361,7 +361,7 @@ impl Host for System {
         match ran {
             Ok(output) => Ran {
                 ok: output.status.success(),
-                out: String::from_utf8_lossy(&output.stdout).into_owned()
+                out: String::from_utf8_lossy_owned(output.stdout)
                     + &String::from_utf8_lossy(&output.stderr),
             },
             Err(error) => Ran {

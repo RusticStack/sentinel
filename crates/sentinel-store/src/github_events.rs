@@ -312,6 +312,7 @@ fn rerequest(
         )?;
         // Queued on the steady clock that queue timeouts are judged against, not `now`.
         let queued = UnixMillis::steady();
+        runs::begin_again(tx, tenant, run, queued)?;
         for ((job, row), compiled) in jobs.iter().zip(&spec.pipeline.jobs) {
             let ready = compiled.needs.is_empty() && compiled.spec.condition.is_none();
             let state = if ready {

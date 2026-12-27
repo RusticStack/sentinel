@@ -337,6 +337,11 @@ pub fn start(store: &Store) -> Result<Deployment> {
     Ok(installed.0)
 }
 
+/// What an organization and a personal namespace may store on this disk while no quota is stated.
+pub fn sized(store: &Store) -> (u64, u64) {
+    retention::sized_quota(store.disk_bytes())
+}
+
 type Installed = (Deployment, Vec<String>);
 
 fn install(tx: &Transaction<'_>, settings: &Settings, total: u64) -> Result<Installed> {

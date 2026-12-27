@@ -1,0 +1,10 @@
+   Compiling claims v0.1.0 (/workspace)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.08s
+     Running unittests src/lib.rs (/workspace/target/debug/deps/claims-07d64520ac1cf3a3)
+error: test failed, to rerun pass `--lib`
+     Running tests/flow.rs (/workspace/target/debug/deps/flow-1ce0cd017850987f)
+error: test failed, to rerun pass `--test flow`
+   Doc-tests claims
+error: 2 targets failed:
+    `--lib`
+    `--test flow`

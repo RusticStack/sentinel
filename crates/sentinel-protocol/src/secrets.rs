@@ -13,7 +13,7 @@ const DELIVERY_TARGET_WIRE_UPPER_BOUND: usize = 384;
 
 #[derive(Serialize, Deserialize, PartialEq, Eq)]
 #[serde(transparent)]
-pub struct SecretBytes(Vec<u8>);
+pub struct SecretBytes(#[serde(with = "crate::bytes")] Vec<u8>);
 
 impl SecretBytes {
     pub fn new(bytes: Vec<u8>) -> Self {

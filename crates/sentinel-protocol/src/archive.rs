@@ -4,13 +4,11 @@
 
 use std::{
     cell::Cell,
-    fs,
+    fs::{self, FileTimes},
     io::{self, Read, Write},
     path::{Component, Path, PathBuf},
-    time::UNIX_EPOCH,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
-
-use filetime::FileTime;
 
 /// The most a `mtime` record adds to one entry: its header and its one block of data.
 pub const TIME_RECORD_BYTES: u64 = 1024;
@@ -142,7 +140,7 @@ pub fn unpack(stream: impl Read, root: &Path) -> io::Result<()> {
         };
         if !kind.is_dir() {
             if entry.unpack_in(root)? {
-                filetime::set_symlink_file_times(&path, time, time)?;
+                set_times(&path, time)?;
             }
         } else if directories.len() < MAX_STREAM_DIRS {
             directories.push((path, time, entry));
@@ -154,7 +152,7 @@ pub fn unpack(stream: impl Read, root: &Path) -> io::Result<()> {
     directories.sort_by(|a, b| b.0.cmp(&a.0));
     for (path, time, mut entry) in directories {
         if entry.unpack_in(root)? {
-            filetime::set_symlink_file_times(&path, time, time)?;
+            set_times(&path, time)?;
         }
     }
     Ok(())
@@ -213,7 +211,11 @@ fn destination(root: &Path, name: &Path) -> Option<PathBuf> {
     Some(path)
 }
 
-fn time_of(entry: &mut tar::Entry<'_, impl Read>) -> io::Result<FileTime> {
+fn set_times(path: &Path, time: SystemTime) -> io::Result<()> {
+    fs::set_times_nofollow(path, FileTimes::new().set_accessed(time).set_modified(time))
+}
+
+fn time_of(entry: &mut tar::Entry<'_, impl Read>) -> io::Result<SystemTime> {
     if let Some(records) = entry.pax_extensions()? {
         for record in records {
             let record = record?;
@@ -224,20 +226,23 @@ fn time_of(entry: &mut tar::Entry<'_, impl Read>) -> io::Result<FileTime> {
             }
         }
     }
-    let seconds = entry.header().mtime().unwrap_or(0);
-    Ok(FileTime::from_unix_time(
-        i64::try_from(seconds).unwrap_or(0),
-        0,
-    ))
+    Ok(at(entry.header().mtime().unwrap_or(0), 0))
 }
 
-fn parse(text: &str) -> Option<FileTime> {
+/// A time past what the clock can hold is not one a file left with.
+fn at(seconds: u64, nanos: u32) -> SystemTime {
+    UNIX_EPOCH
+        .checked_add(Duration::new(seconds, nanos))
+        .unwrap_or(UNIX_EPOCH)
+}
+
+fn parse(text: &str) -> Option<SystemTime> {
     let (seconds, fraction) = text.split_once('.').unwrap_or((text, ""));
     if fraction.len() > 9 || !fraction.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
     let nanos = format!("{fraction:0<9}").parse().ok()?;
-    Some(FileTime::from_unix_time(seconds.parse().ok()?, nanos))
+    Some(at(seconds.parse().ok()?, nanos))
 }
 
 #[cfg(all(test, unix))]
@@ -252,8 +257,8 @@ mod tests {
         out
     }
 
-    fn time(path: &Path) -> FileTime {
-        FileTime::from_last_modification_time(&fs::symlink_metadata(path).unwrap())
+    fn time(path: &Path) -> SystemTime {
+        fs::symlink_metadata(path).unwrap().modified().unwrap()
     }
 
     fn entry(kind: tar::EntryType, size: u64, content: impl Read) -> Vec<u8> {
@@ -314,8 +319,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("step.out");
         fs::write(&path, b"version=1").unwrap();
-        let at = FileTime::from_unix_time(1_600_000_000, 1);
-        filetime::set_file_mtime(&path, at).unwrap();
+        set_times(&path, at(1_600_000_000, 1)).unwrap();
         assert_eq!(
             read(packed(Path::new("step.out"), &path)).unwrap(),
             Single::File(b"version=1".to_vec())
@@ -337,8 +341,8 @@ mod tests {
         std::os::unix::fs::symlink("file", from.join("sub/link")).unwrap();
         let entries = ["sub/file", &long, "sub/link", "sub/empty", "sub", "."];
         for (index, rel) in entries.iter().enumerate() {
-            let at = FileTime::from_unix_time(1_600_000_000, 100_000_007 * index as u32);
-            filetime::set_symlink_file_times(from.join(rel), at, at).unwrap();
+            let time = at(1_600_000_000, 100_000_007 * index as u32);
+            set_times(&from.join(rel), time).unwrap();
         }
         let to = temp.path().join("to");
         unpack(packed(Path::new("."), &from).as_slice(), &to).unwrap();
@@ -360,8 +364,7 @@ mod tests {
         let mut builder = tar::Builder::new(Vec::new());
         builder.append_data(&mut header, "a", &b"x"[..]).unwrap();
         unpack(builder.into_inner().unwrap().as_slice(), temp.path()).unwrap();
-        let expected = FileTime::from_unix_time(1_600_000_000, 0);
-        assert_eq!(time(&temp.path().join("a")), expected);
+        assert_eq!(time(&temp.path().join("a")), at(1_600_000_000, 0));
     }
 
     #[test]
@@ -387,9 +390,9 @@ mod tests {
 
     #[test]
     fn only_a_decimal_time_is_a_time() {
-        let at = |s, n| Some(FileTime::from_unix_time(s, n));
-        assert_eq!(parse("12.5"), at(12, 500_000_000));
-        assert_eq!(parse("12"), at(12, 0));
+        assert_eq!(parse("12.5"), Some(at(12, 500_000_000)));
+        assert_eq!(parse("12"), Some(at(12, 0)));
+        assert_eq!(parse("18446744073709551615"), Some(UNIX_EPOCH));
         for text in ["", "x", "1.x", "1.0000000001", "1.-5"] {
             assert_eq!(parse(text), None, "{text:?}");
         }

@@ -216,6 +216,59 @@ impl Resolver {
         })
     }
 
+    /// The repository's source, if this controller may read it now.
+    pub fn source(
+        &self,
+        repo: sentinel_core::RepoId,
+    ) -> Result<Option<source::Binding>, StoreError> {
+        Ok(match source::classify(&self.store, repo)? {
+            source::Lookup::Bound(binding)
+                if source::destination_allowed(&self.store, &binding.metadata.binding.remote) =>
+            {
+                Some(binding)
+            }
+            _ => None,
+        })
+    }
+
+    /// One file at a commit, as [`Fetch::file_at`] reads the pipeline file: over the network, in `budget` at most.
+    pub fn source_file(
+        &self,
+        binding: &source::Binding,
+        sha: &str,
+        path: &str,
+        max_bytes: usize,
+        budget: Duration,
+    ) -> Result<Vec<u8>, sentinel_git::Error> {
+        let access = source::issue(
+            &self.store,
+            self.key.as_deref(),
+            self.app.get(),
+            binding,
+            UnixMillis::now(),
+        )
+        .map_err(|e| sentinel_git::Error::Remote {
+            cause: sentinel_git::Cause::Auth,
+            what: e.to_string(),
+        })?;
+        let work = self
+            .work_root
+            .join(format!("file-{}", sentinel_core::RunId::new()));
+        let _scratch = Scratch(work.clone());
+        fs::create_dir(&work).map_err(sentinel_git::Error::Io)?;
+        self.fetch
+            .file_at(FileRequest {
+                work: &work,
+                remote: &binding.metadata.binding.remote,
+                access: Some(&access),
+                sha,
+                path,
+                max_bytes,
+                budget,
+            })
+            .map(|fetched| fetched.bytes)
+    }
+
     pub fn resolve(&self, delivery: &Delivery, now: UnixMillis) -> Result<Outcome, StoreError> {
         if delivery.state != intake::State::Ready {
             return Ok(Outcome::Skipped);

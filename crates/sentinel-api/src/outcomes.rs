@@ -1,4 +1,5 @@
-//! Reads a finished attempt's own test reports once, off the request path, and keeps one row per test.
+//! Reads a finished attempt's own test reports and log once, off the request path: one row per test, and why it failed.
+//! The same pass writes each repository's figures of the day that has ended.
 //!
 //! The controller does this here rather than on a request because the flaky list must not depend on anyone
 //! opening a failure view: the attempt's queue row is written in its terminal transaction, and this pass
@@ -10,29 +11,35 @@
 use std::{
     collections::HashMap,
     io::Read,
-    sync::{Arc, Weak},
-    time::Duration,
+    sync::{Arc, Condvar, Mutex, Weak},
+    time::{Duration, Instant},
 };
 
-use sentinel_core::UnixMillis;
+use sentinel_core::{JobState, Outcome, UnixMillis};
 use sentinel_protocol::diagnostics::{
     self as diag, MAX_PARSER_TEST_OUTCOMES, ReportFormat, StepReference, TestOutcome, TestStatus,
 };
 use sentinel_protocol::logs::Stream;
+use sentinel_protocol::summary::AttemptSummary;
 use sentinel_store::{
-    Store, artifacts,
+    Store, Wake, artifacts, dispatch, failures,
     logs::{LogStore, Page},
     objects::{Kind, Objects},
-    outcomes,
+    outcomes, overview, status,
 };
 
-use crate::evidence::detect_diagnostic_format;
+use crate::{evidence::detect_diagnostic_format, reason};
 
 /// How often an idle controller looks. Nothing is read when the queue is empty and nothing has expired.
 pub(crate) const EVERY: Duration = Duration::from_secs(60);
 /// Rounds one pass takes while it finds a full batch, so a burst catches up without holding the writer for
 /// a whole backlog.
 const ROUNDS: u32 = 8;
+/// The least time between two looks, so that a busy controller's commits are answered together.
+const GAP: Duration = Duration::from_millis(200);
+/// How long to wait for the end of a log that has not come, and how soon to look again.
+const LOG_GRACE_MS: i64 = 10_000;
+const UNREADY: Duration = Duration::from_secs(1);
 const EXPIRY_BATCH: u32 = 2_000;
 const MAX_REPORT_ARTIFACTS: usize = 8;
 /// Report files one attempt may contribute.
@@ -54,37 +61,104 @@ pub(crate) fn start(
     Ok(())
 }
 
+/// Woken by the first commit after it looked, so a failure is explained within a moment of its end; a wake that finds
+/// nothing costs one read of the queue.
+struct Bell {
+    rung: Mutex<bool>,
+    ring: Condvar,
+}
+
+impl Bell {
+    fn wait(&self, for_at_most: Duration) {
+        let rung = self.rung.lock().unwrap_or_else(|p| p.into_inner());
+        let (mut rung, _) = self
+            .ring
+            .wait_timeout_while(rung, for_at_most, |rung| !*rung)
+            .unwrap_or_else(|p| p.into_inner());
+        *rung = false;
+    }
+}
+
 fn run(store: &Weak<Store>, logs: &LogStore, objects: &Objects, every: Duration) {
+    let bell = Arc::new(Bell {
+        rung: Mutex::new(false),
+        ring: Condvar::new(),
+    });
+    let wake: Arc<Wake> = {
+        let bell = Arc::clone(&bell);
+        Arc::new(move || {
+            *bell.rung.lock().unwrap_or_else(|p| p.into_inner()) = true;
+            bell.ring.notify_one();
+        })
+    };
+    match store.upgrade() {
+        Some(store) => store.changes().watch(&wake),
+        None => return,
+    }
+    let mut swept: Option<Instant> = None;
+    let mut closed_day = None;
     loop {
-        std::thread::sleep(every);
         let Some(store) = store.upgrade() else {
             return;
         };
-        if let Err(error) = pass(&store, logs, objects) {
+        store.changes().arm();
+        let mut waiting = false;
+        let mut outcome = ingest(&store, logs, objects).map(|unready| waiting = unready);
+        if swept.is_none_or(|at| at.elapsed() >= every) {
+            swept = Some(Instant::now());
+            // Expiry never depends on what the queue holds: it is what bounds the table.
+            outcome = outcome
+                .and(expire(&store, objects))
+                .and(close_days(&store, &mut closed_day));
+        }
+        drop(store);
+        if let Err(error) = outcome {
             tracing::warn!(
                 event = "test_outcomes_failed",
                 %error,
                 "the test-outcome pass failed; the queue keeps what it could not read"
             );
         }
+        std::thread::sleep(GAP.min(every));
+        bell.wait(if waiting { every.min(UNREADY) } else { every });
     }
 }
 
-fn pass(store: &Store, logs: &LogStore, objects: &Objects) -> sentinel_store::Result<()> {
-    let ingested = ingest(store, logs, objects);
-    // Expiry never depends on what the queue holds: it is what bounds the table.
-    ingested.and(expire(store, objects))
+/// Writes the figures of every past day that has none yet.
+fn close_days(store: &Store, closed: &mut Option<i64>) -> sentinel_store::Result<()> {
+    let now = UnixMillis::now();
+    if *closed == Some(overview::last_whole_day(now)) {
+        return Ok(());
+    }
+    for day in store.read(|c| overview::days_missing(c, now))? {
+        let rows = store.read(|c| overview::day_of_all(c, day))?;
+        store
+            .writer()
+            .write(move |tx| overview::record_day(tx, day, &rows))?;
+    }
+    *closed = Some(overview::last_whole_day(now));
+    Ok(())
 }
 
 /// Takes the queue oldest first. An attempt that fails stays queued for the next pass and is stepped over in this
-/// one, so it delays no attempt behind it; the last such failure is returned.
-fn ingest(store: &Store, logs: &LogStore, objects: &Objects) -> sentinel_store::Result<()> {
+/// one, so it delays no attempt behind it; the last such failure is returned. One whose log is still arriving waits a
+/// little too: `true` when there is one.
+fn ingest(store: &Store, logs: &LogStore, objects: &Objects) -> sentinel_store::Result<bool> {
     let mut failed = Ok(());
+    let mut unready = false;
     let mut left = 0u32;
     for _ in 0..ROUNDS {
         let due = store.read(|c| outcomes::queued(c, left, outcomes::MAX_QUEUE_BATCH))?;
         let full = due.len() as u32 >= outcomes::MAX_QUEUE_BATCH;
         for (queued, sha) in due {
+            let waited = UnixMillis::now().0.saturating_sub(queued.at_ms);
+            if (0..LOG_GRACE_MS).contains(&waited)
+                && !logs.has_end(queued.run, queued.job, queued.attempt)
+            {
+                left += 1;
+                unready = true;
+                continue;
+            }
             if let Err(error) = ingest_one(store, logs, objects, queued, sha) {
                 left += 1;
                 failed = Err(error);
@@ -94,7 +168,31 @@ fn ingest(store: &Store, logs: &LogStore, objects: &Objects) -> sentinel_store::
             break;
         }
     }
-    failed
+    failed.map(|()| unready)
+}
+
+/// What the attempt's list row says of its failure; `None` for one that did not fail.
+fn explain(
+    store: &Store,
+    logs: &LogStore,
+    queued: &outcomes::Queued,
+) -> sentinel_store::Result<Option<String>> {
+    let (summary, status) = store.read(|c| {
+        Ok((
+            dispatch::attempt_summary(c, queued.tenant, queued.attempt)?,
+            status::attempt_job_status(c, queued.tenant, queued.attempt)?,
+        ))
+    })?;
+    // The state is the job's: once the job runs again it says nothing of this attempt, and the summary has to.
+    if let Some(JobState::Terminal(Outcome::Passed | Outcome::Canceled | Outcome::Skipped)) =
+        status.state
+    {
+        return Ok(None);
+    }
+    match summary.as_deref().map(AttemptSummary::decode) {
+        Some(Ok(summary)) => reason::of(logs, queued, &summary),
+        _ => Ok(None),
+    }
 }
 
 fn ingest_one(
@@ -105,7 +203,11 @@ fn ingest_one(
     sha: String,
 ) -> sentinel_store::Result<()> {
     let found = reports(store, logs, objects, &queued)?;
+    let reason = explain(store, logs, &queued)?;
     store.writer().write(move |tx| {
+        if let Some(body) = &reason {
+            failures::record(tx, queued.tenant, queued.run, queued.attempt, body)?;
+        }
         let rows: Vec<outcomes::Outcome<'_>> = found
             .iter()
             .map(|outcome| outcomes::Outcome {

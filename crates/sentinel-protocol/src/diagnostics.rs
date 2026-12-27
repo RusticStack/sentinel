@@ -6,8 +6,8 @@ use std::{borrow::Cow, str::FromStr};
 mod parse;
 pub use parse::{
     CustomInputError, MAX_PARSER_INPUT_BYTES, MAX_PARSER_RECORD_BYTES, ParseResult,
-    ParsedDiagnostic, parse_custom_json, parse_custom_report, parse_go_test_json, parse_junit_xml,
-    parse_rust_compiler_json,
+    ParsedDiagnostic, TextReport, parse_custom_json, parse_custom_report, parse_go_test_json,
+    parse_junit_xml, parse_rust_compiler_json, parse_text,
 };
 
 pub const REPORT_SCHEMA_VERSION: u16 = 1;
@@ -16,6 +16,8 @@ pub const MAX_REPORT_EVIDENCE_PER_DIAGNOSTIC: usize = 8;
 pub const MAX_DIAGNOSTIC_MESSAGE_BYTES: usize = 16 * 1024;
 pub const MAX_DIAGNOSTIC_LABEL_BYTES: usize = 256;
 pub const MAX_DIAGNOSTIC_PATH_BYTES: usize = 4 * 1024;
+pub const MAX_DIAGNOSTIC_VALUES: usize = 8;
+pub const MAX_DIAGNOSTIC_VALUE_BYTES: usize = 512;
 pub const MAX_EVIDENCE_FRAME_OFFSET: u32 = 1 << 20;
 /// Named outcomes one report keeps: a repository with more tests than this still gets its diagnostics and its
 /// counts, and the flaky list learns nothing about the tests past the bound.
@@ -63,6 +65,8 @@ pub struct Provenance {
 pub enum ReportFormat {
     GoTestJson,
     RustCompilerJson,
+    /// What a tool printed for people.
+    PlainText,
     JunitXml,
     SentinelJson,
     CustomJson,
@@ -73,6 +77,7 @@ impl ReportFormat {
         match self {
             Self::GoTestJson => "go_test_json",
             Self::RustCompilerJson => "rust_compiler_json",
+            Self::PlainText => "plain_text",
             Self::JunitXml => "junit_xml",
             Self::SentinelJson => "sentinel_json",
             Self::CustomJson => "custom_json",
@@ -190,6 +195,15 @@ pub struct Diagnostic {
     pub test: Option<TestReference>,
     pub step: Option<StepReference>,
     pub evidence: Vec<EvidenceReference>,
+    /// The values an assertion compared, under the names its tool printed. Only the server's own parsers fill it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub values: Vec<LabeledValue>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LabeledValue {
+    pub label: String,
+    pub value: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -403,6 +417,7 @@ mod strict {
                         end: reference.end.into(),
                     })
                     .collect(),
+                values: Vec::new(),
             }
         }
     }
@@ -429,6 +444,7 @@ pub enum ValidationError {
     InvalidLocation,
     InvalidStep,
     InvalidEvidenceRange,
+    InvalidValue,
     InvalidProvenance,
 }
 
@@ -536,6 +552,14 @@ impl Diagnostic {
                 return Err(ValidationError::InvalidEvidenceRange);
             }
         }
+        if self.values.len() > MAX_DIAGNOSTIC_VALUES
+            || self.values.iter().any(|value| {
+                validate_label(&value.label).is_err()
+                    || value.value.len() > MAX_DIAGNOSTIC_VALUE_BYTES
+            })
+        {
+            return Err(ValidationError::InvalidValue);
+        }
         Ok(())
     }
 }
@@ -630,6 +654,7 @@ mod tests {
                         payload_offset: 22,
                     },
                 }],
+                values: Vec::new(),
             }],
         }
     }

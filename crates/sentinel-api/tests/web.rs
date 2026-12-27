@@ -616,7 +616,11 @@ fn platform_administration_needs_the_platform_and_privileged_changes_a_step_up()
     let (status, body) = with_session(&f, "PATCH", settings, Some(change), &root);
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["settings"]["placement_order"], "priority");
-    assert_eq!(body["sized"]["tenant_quota_bytes"], 4096);
+    assert_eq!(body["settings"]["storage"]["tenant_quota_bytes"], 4096);
+    assert_eq!(
+        body["sized"], before["sized"],
+        "what an empty field means does not follow what is stated"
+    );
     // In force without a restart.
     let (_, storage) = get(&f, "/api/v1/admin/storage", &f.auth);
     assert_eq!(storage["tenant_quota_bytes"], 4096);

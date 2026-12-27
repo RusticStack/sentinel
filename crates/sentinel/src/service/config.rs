@@ -88,7 +88,10 @@ fn read<T: DeserializeOwned + Default>(path: Option<&Path>) -> Result<T, Error> 
 /// Where the file is wrong and what belongs there. Never what is there: it can be a credential pasted into the wrong
 /// place.
 fn complaint(text: &str, error: &toml::de::Error) -> String {
-    let at = error.span().map_or(0, |span| span.start).min(text.len());
+    let at = error
+        .span()
+        .map_or_default(|span| span.start)
+        .min(text.len());
     let before = text.get(..at).unwrap_or("");
     let line = before.matches('\n').count() + 1;
     let column = before.chars().rev().take_while(|c| *c != '\n').count() + 1;
@@ -614,7 +617,7 @@ mod worker {
             return None;
         }
         let mut out = [0u8; 32];
-        for (byte, pair) in out.iter_mut().zip(text.chunks_exact(2)) {
+        for (byte, pair) in out.iter_mut().zip(text.as_chunks::<2>().0) {
             *byte = (nibble(pair[0])? << 4) | nibble(pair[1])?;
         }
         Some(out)

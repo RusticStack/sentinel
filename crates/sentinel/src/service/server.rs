@@ -285,7 +285,7 @@ fn start(checked: Checked, link: TcpListener, api: TcpListener) -> Result<Runnin
         data_dir.join("poll-work"),
     )
     .map_err(|error| Error::runtime(format!("cannot prepare poll-work: {error}")))?;
-    let schedules = lanes::schedules(&store, resolver);
+    let schedules = lanes::schedules(&store, Arc::clone(&resolver));
     let slot = GithubSlot::default();
     let app = github.current.get().map(Arc::clone);
     tracing::info!(
@@ -376,6 +376,7 @@ fn start(checked: Checked, link: TcpListener, api: TcpListener) -> Result<Runnin
             },
             notices_every: None,
             outcomes_every: None,
+            sources: Some(sentinel_api::Sources(resolver)),
         },
     )
     .map_err(|error| Error::runtime(format!("cannot start the API: {error}")))?;

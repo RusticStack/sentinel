@@ -10,6 +10,7 @@
 use std::{
     fs,
     io::{self, Read, Write},
+    mem::DropGuard,
     os::{
         fd::{AsRawFd, OwnedFd},
         unix::{
@@ -193,7 +194,9 @@ fn serve(listener: &UnixListener, live: &Live, stop: &AtomicBool) {
             );
             continue;
         }
-        let slot = Slot(Arc::clone(&busy));
+        let slot = DropGuard::new(Arc::clone(&busy), |busy| {
+            busy.fetch_sub(1, Ordering::AcqRel);
+        });
         let live = live.clone();
         let _ = std::thread::Builder::new()
             .name("sentinel-admin-command".into())
@@ -201,14 +204,6 @@ fn serve(listener: &UnixListener, live: &Live, stop: &AtomicBool) {
                 let _slot = slot;
                 answer(stream, live);
             });
-    }
-}
-
-struct Slot(Arc<AtomicUsize>);
-
-impl Drop for Slot {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
     }
 }
 

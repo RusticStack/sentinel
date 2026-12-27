@@ -3,7 +3,8 @@
 use std::{
     fs,
     io::{Read, Write},
-    os::unix::fs::chown,
+    mem::DropGuard,
+    os::unix::fs::{DirBuilderExt, chown},
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -241,6 +242,7 @@ fn isolation(layout: &Layout, host: &mut dyn Host, release: &str) -> Result<&'st
 }
 
 /// What the started service says about itself.
+#[cfg_attr(test, derive(Debug))]
 enum Readiness {
     Ready,
     /// It can run jobs and has no controller.
@@ -354,8 +356,8 @@ fn fetch(state: &State) -> Result<()> {
                 std::env::consts::ARCH
             ))
         })?;
-    let stage = Stage::new()?;
-    let file = stage.0.join("worker.tar.gz");
+    let stage = stage()?;
+    let file = stage.join("worker.tar.gz");
     download(archive, &file)?;
     say(
         "download",
@@ -365,14 +367,14 @@ fn fetch(state: &State) -> Result<()> {
         .args(["--strip-components=1", "--no-same-owner", "-xzf"])
         .arg(&file)
         .arg("-C")
-        .arg(&stage.0)
+        .arg(stage.as_path())
         .status();
     if !unpacked.is_ok_and(|status| status.success()) {
         return Err(Failure::failed("the downloaded worker cannot be unpacked"));
     }
-    let status = std::process::Command::new(stage.0.join("bin/sentinel"))
+    let status = std::process::Command::new(stage.join("bin/sentinel"))
         .args(["worker", "upgrade", "--source"])
-        .arg(&stage.0)
+        .arg(stage.as_path())
         .status()
         .map_err(|error| Failure::failed(format!("the downloaded worker does not run: {error}")))?;
     match status.code() {
@@ -386,24 +388,13 @@ fn fetch(state: &State) -> Result<()> {
 }
 
 /// A directory of its own under `/var/tmp`, which unlike `/tmp` is seldom mounted `noexec`.
-struct Stage(PathBuf);
-
-impl Stage {
-    fn new() -> Result<Stage> {
-        use std::os::unix::fs::DirBuilderExt;
-        let path = PathBuf::from(format!("/var/tmp/sentinel-worker.{}", uuid::Uuid::new_v4()));
-        fs::DirBuilder::new()
-            .mode(0o700)
-            .create(&path)
-            .map_err(at("create", &path))?;
-        Ok(Stage(path))
-    }
-}
-
-impl Drop for Stage {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
+fn stage() -> Result<DropGuard<PathBuf, impl FnOnce(PathBuf)>> {
+    let path = PathBuf::from(format!("/var/tmp/sentinel-worker.{}", uuid::Uuid::new_v4()));
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&path)
+        .map_err(at("create", &path))?;
+    Ok(DropGuard::new(path, |path| drop(fs::remove_dir_all(path))))
 }
 
 fn download(archive: &Archive, to: &Path) -> Result<()> {
@@ -421,7 +412,7 @@ fn download(archive: &Archive, to: &Path) -> Result<()> {
         .map_err(|error| failed(error.to_string()))?;
     let mut body = response.body_mut().as_reader().take(MAX_ARCHIVE_BYTES);
     let mut file = fs::File::create(to).map_err(at("create", to))?;
-    let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
+    let mut digest = aws_lc_rs::digest::Context::new(&aws_lc_rs::digest::SHA256);
     let mut buf = vec![0u8; 256 << 10];
     loop {
         let n = body
@@ -450,6 +441,8 @@ fn download(archive: &Archive, to: &Path) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use super::*;
     use crate::{
         host::{
@@ -565,18 +558,18 @@ mod tests {
     #[test]
     fn readiness_is_what_the_service_says_and_not_that_it_runs() {
         let of = |out: &str| readiness(&mut Fake::default().answer(SHOW, true, out), 2);
-        assert!(matches!(
+        assert_matches!(
             of("ActiveState=active\nStatusText=retrying ci:7443: refused\nNRestarts=0\n"),
             Readiness::Disconnected(why) if why.contains("refused")
-        ));
-        assert!(matches!(
+        );
+        assert_matches!(
             of("ActiveState=activating\nStatusText=cannot run jobs: no bus\nNRestarts=0\n"),
             Readiness::Broken(why) if why.contains("no bus")
-        ));
-        assert!(matches!(
+        );
+        assert_matches!(
             of("ActiveState=active\nStatusText=\n"),
             Readiness::Disconnected(_)
-        ));
+        );
     }
 
     #[test]

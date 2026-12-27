@@ -2,6 +2,7 @@
 //! what has not stopped in time is left behind.
 
 use std::{
+    mem::DropGuard,
     process,
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -151,7 +152,11 @@ pub fn stop(parts: Vec<Part>, limit: Duration) -> Vec<&'static str> {
     let (tell, told) = mpsc::channel();
     let mut running: Vec<&'static str> = Vec::with_capacity(parts.len());
     for part in parts {
-        let done = Done(part.name, tell.clone());
+        let tell = tell.clone();
+        // Also when stopping it panics.
+        let done = DropGuard::new(part.name, move |name| {
+            let _ = tell.send(name);
+        });
         let spawned = thread::Builder::new()
             .name(format!("stop-{}", part.name))
             .spawn(move || {
@@ -179,15 +184,6 @@ pub fn stop(parts: Vec<Part>, limit: Duration) -> Vec<&'static str> {
         );
     }
     running
-}
-
-/// Tells that a part has stopped, also when stopping it panicked.
-struct Done(&'static str, mpsc::Sender<&'static str>);
-
-impl Drop for Done {
-    fn drop(&mut self) {
-        let _ = self.1.send(self.0);
-    }
 }
 
 #[cfg(test)]

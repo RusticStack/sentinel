@@ -257,7 +257,7 @@ fn mail_test(state: &State, request: &mut Request) -> Route {
     let Some(resend) = state.mail.as_ref() else {
         return not_sent(
             "not_configured",
-            "email delivery is not configured: set SENTINEL_RESEND_API_KEY_FILE and SENTINEL_EMAIL_FROM, then restart".into(),
+            "email delivery is not configured: set [mail] api_key_file and from in the controller's configuration, then restart".into(),
         );
     };
     let Some(_slot) = state.setup_mail.take() else {

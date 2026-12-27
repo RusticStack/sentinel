@@ -136,7 +136,7 @@ impl Site {
 
     /// The host of the public address, without a port.
     fn name(&self) -> &str {
-        let authority = self.url.split_once("://").map_or("", |(_, rest)| rest);
+        let authority = self.url.split_once("://").map_or_default(|(_, rest)| rest);
         match authority.rsplit_once(':') {
             Some((name, port)) if port.bytes().all(|b| b.is_ascii_digit()) => name,
             _ => authority,
@@ -167,7 +167,7 @@ fn check(
     if !packages::has(layout, "ssh") {
         lacks.push(Lack {
             name: "an SSH client",
-            packages: packages::of(layout).map_or(Vec::new(), |p| vec![p.ssh]),
+            packages: packages::of(layout).map_or_default(|p| vec![p.ssh]),
         });
     }
     if args.caddy && !packages::has(layout, "caddy") {
