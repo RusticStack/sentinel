@@ -1,6 +1,6 @@
 import type { Metadata } from "next";
 import { cache, Suspense } from "react";
-import type { AllowedRepositories, Secret, SecretBinding, SecretBindings, Secrets } from "@/api/administration";
+import type { AllowedRepositories, SecretBindings, Secrets } from "@/api/administration";
 import { type Loaded, loaded } from "@/api/loaded";
 import type { Source } from "@/api/sources";
 import { WithRail } from "@/components/page/layouts";
@@ -16,28 +16,13 @@ import { secretPath } from "@/features/organization/secret-paths";
 import { AddSecret, SecretScope, SecretTable, type SecretsView } from "@/features/organization/secrets";
 import { repositoryHref } from "@/lib/places";
 import { read, required } from "@/server/controller";
+import { readAll } from "@/server/pages";
 import { repositoriesOf, repositoryPath, standing, tenantPath } from "@/server/organizations";
 
 export const metadata: Metadata = { title: "Secrets" };
 
-/** Pages of 100 read for one list. */
-const PAGES = 5;
 /** Of so many of the organization's secrets it is read who may use them: each is a read of its own. */
 const ASKED = 30;
-
-async function all<T>(path: string, pick: (page: { next: string | null }) => T[]): Promise<Loaded<T[]>> {
-  const found: T[] = [];
-  let after: string | null = null;
-  for (let i = 0; i < PAGES; i++) {
-    const page: Loaded<{ next: string | null }> = await read(`${path}${path.includes("?") ? "&" : "?"}limit=100${after ? `&after=${encodeURIComponent(after)}` : ""}`);
-    // Part of the list would pass for all of it.
-    if (!page.ok) return page;
-    found.push(...pick(page.value));
-    after = page.value.next;
-    if (!after) break;
-  }
-  return loaded(found);
-}
 
 /** Read once per page render: the button in the bar and the table ask for the same. */
 const viewOf = cache(async (slug: string, repo: string | null): Promise<Loaded<SecretsView>> => {
@@ -45,10 +30,10 @@ const viewOf = cache(async (slug: string, repo: string | null): Promise<Loaded<S
   const of = repo ? `?repo=${encodeURIComponent(repo)}` : "";
   const [{ admin }, { repositories }] = await Promise.all([standing(slug), repositoriesOf(slug)]);
   const [secrets, bindings, shared] = await Promise.all([
-    all<Secret>(`${base}/secrets${of}`, (page) => (page as Secrets).secrets),
-    repo ? all<SecretBinding>(`${base}/secret-bindings${of}`, (page) => (page as SecretBindings).bindings) : loaded([]),
+    readAll(`${base}/secrets${of}`, ({ secrets }: Secrets) => secrets),
+    repo ? readAll(`${base}/secret-bindings${of}`, ({ bindings }: SecretBindings) => bindings) : loaded([]),
     // Only an administrator can read which the organization has.
-    repo && admin ? all<Secret>(`${base}/secrets`, (page) => (page as Secrets).secrets) : loaded([]),
+    repo && admin ? readAll(`${base}/secrets`, ({ secrets }: Secrets) => secrets) : loaded([]),
   ]);
   if (!secrets.ok) return secrets;
   if (!bindings.ok) return bindings;

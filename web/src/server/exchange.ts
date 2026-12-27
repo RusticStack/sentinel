@@ -13,8 +13,9 @@ const LATE_MS = 60_000;
 const SYNC_PAGES = 5;
 
 /** What waits between Sentinel and GitHub, by repository; null when it could not be read. */
-export const syncOf = cache(async (slug: string): Promise<{ now: number; of: Map<string, RepositorySync> } | null> => {
+export const syncOf = cache(async (slug: string): Promise<{ now: number; of: Map<string, RepositorySync>; refusals: NonNullable<Sync["refusals"]> } | null> => {
   const of = new Map<string, RepositorySync>();
+  const refusals: NonNullable<Sync["refusals"]> = [];
   let after: string | null = null;
   let now = 0;
   for (let i = 0; i < SYNC_PAGES; i++) {
@@ -22,10 +23,11 @@ export const syncOf = cache(async (slug: string): Promise<{ now: number; of: Map
     if (!page.ok) return null;
     now = page.value.now_ms;
     for (const each of page.value.repos) of.set(each.name, each);
+    refusals.push(...(page.value.refusals ?? []));
     after = page.value.next;
     if (!after) break;
   }
-  return { now, of };
+  return { now, of, refusals };
 });
 
 export function reported({ pending, oldest_pending_ms, open_deliveries, oldest_delivery_ms, refused, last_published_ms }: RepositorySync, now: number): Reported {

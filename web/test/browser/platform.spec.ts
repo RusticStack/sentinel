@@ -28,16 +28,16 @@ test("a new organization leads to its members", async ({ page }) => {
 
 test("an organization can have no limit, which is not the platform's", async ({ page, fake }) => {
   await page.goto("/organizations/acme/storage");
-  await page.getByLabel("Most it may store").selectOption({ label: "No limit" });
-  await page.getByLabel("Warn at").fill("90");
+  await page.getByLabel("Most it may store", { exact: true }).selectOption({ label: "No limit" });
+  await page.getByLabel("Warn at", { exact: true }).fill("90");
   await page.getByRole("button", { name: "Save limits" }).click();
-  await expect(page.getByLabel("Warn at")).toHaveAccessibleDescription(/The most is 80/);
-  await page.getByLabel("Warn at").fill("");
+  await expect(page.getByLabel("Warn at", { exact: true })).toHaveAccessibleDescription(/The most is 80/);
+  await page.getByLabel("Warn at", { exact: true }).fill("");
   await page.getByRole("button", { name: "Save limits" }).click();
   await expect(page.getByText("The limits of acme are saved.")).toBeVisible();
   expect((await fake("changes"))[0].body).toEqual({ quota_bytes: 0, log_retention_secs: null, artifact_retention_secs: null, soft_percent: null, hard_percent: null });
   await page.reload();
-  await expect(page.getByLabel("Most it may store")).toHaveValue("none");
+  await expect(page.getByLabel("Most it may store", { exact: true })).toHaveValue("none");
 });
 
 test("applications are approved at once and rejected after a warning", async ({ page }) => {

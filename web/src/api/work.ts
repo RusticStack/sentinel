@@ -130,6 +130,8 @@ export interface Sync {
   now_ms: number;
   since_ms: number;
   repos: RepositorySync[];
+  /** The newest results GitHub did not take, among these repositories. `reason` is GitHub's own text. */
+  refusals?: { repository: { id: string; name: string }; run: string | null; job: string | null; check: string; reason: string; at_ms: number }[];
   next: string | null;
 }
 

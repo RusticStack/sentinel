@@ -150,7 +150,7 @@ export function GithubRepositories({ slug, installations, repositories }: { slug
               return result.ok ? null : why(result.error);
             }}
           >
-            <p>{releasing.repositories ? `Its ${count(releasing.repositories, "added repository stops", "added repositories stop")} building at once.` : "None of its repositories is added."} Another organization here can then connect it.</p>
+            <p>{releasing.repositories ? `Its ${count(releasing.repositories, "added repository stops", "added repositories stop")} building at once.` : "None of its repositories is added."} It can be connected again later.</p>
             <p>Runs, secrets and settings stay. Connecting it again brings the repositories back.</p>
           </Confirm>
         ) : null}
