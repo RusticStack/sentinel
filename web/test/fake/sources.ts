@@ -205,6 +205,7 @@ export function sourceRoute(it: Sources, name: string, method: string, what: str
   if (what === "pipeline") {
     if (!admin) return refuse(403, "forbidden", "not permitted");
     if (!source?.bound) return refuse(409, "conflict", "the repository has no source", { reason: "no_source" });
+    if (source.polling?.failures) return refuse(502, "unavailable", source.polling.last_error!);
     const state = (it.pipelines[name] ??= pipeline());
     if (more !== "pull-request") return ok(state);
     if (!body.text.startsWith("schema: 1")) return refuse(400, "invalid_request", "line 1: the first key must be `schema: 1`", { line: 1 });
@@ -216,15 +217,15 @@ export function sourceRoute(it: Sources, name: string, method: string, what: str
   if (!source?.bound) return missing;
   if (more === "hook-token") {
     source.hook_token_ms = method === "DELETE" ? null : Date.now();
-    return ok(method === "DELETE" ? { revoked: true } : { token: `sntl_hook_${"3d".repeat(24)}`, url: `https://ci.example.test/api/v1/hooks/git/repo_${name}` });
+    return ok(method === "DELETE" ? { revoked: true } : { token: `sntl_hook_${"3d".repeat(24)}`, url: `https://ci.example.test/api/v1/intake/rep_${name}` });
   }
   if (method === "DELETE") {
-    source.removed = "removed";
+    Object.assign(source, { removed: "removed", revoked: true, polling: null, hook_token_ms: null });
     return ok({ removed: true });
   }
   if (body.version !== source.version) return refuse(409, "conflict", "the source changed meanwhile", { reason: "version" });
   const { version: _, credential: __, trust, polling, ...rest } = body;
-  Object.assign(source, rest, { version: source.version + 1, removed: null, ...(trust === undefined ? null : { trust_pinned: Boolean(trust) }) });
+  Object.assign(source, rest, { version: source.version + 1, removed: null, revoked: false, ...(trust === undefined ? null : { trust_pinned: Boolean(trust) }) });
   if (polling !== undefined) source.polling = polling && { ...polling, failures: 0, last_error: null, next_poll_ms: Date.now() + polling.interval_ms };
   return ok(source);
 }

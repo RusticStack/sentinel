@@ -70,6 +70,8 @@ export interface BoundSource {
   version: number;
 }
 
+export type Credential = { kind: "none" } | { kind: "https"; username: string; secret: string } | { kind: "ssh"; private_key: string };
+
 export type Source = { bound: false } | BoundSource;
 
 export interface Starter {

@@ -16,7 +16,7 @@ const PAGES = [
   "/history/search?repo=acme/app&q=panicked",
   "/history/flaky?repo=acme/app",
   "/organizations",
-  ...["", "/members", "/invitations", "/repositories", "/repositories/app", "/secrets", "/secrets?repo=app", "/service-accounts", `/service-accounts/${BOT}`, "/storage", "/storage?edit=app", "/runner", "/sync", "/activity"].map((section) => `/organizations/acme${section}`),
+  ...["", "/members", "/invitations", "/repositories", "/repositories/add", "/repositories/add?from=git", "/repositories/app", "/repositories/infrastructure", "/repositories/storefront-web", "/secrets", "/secrets?repo=app", "/service-accounts", `/service-accounts/${BOT}`, "/storage", "/storage?edit=app", "/runner", "/activity"].map((section) => `/organizations/acme${section}`),
   ...["", "/applications", "/registration", "/pools", "/storage", "/audit"].map((section) => `/platform${section}`),
 ];
 
@@ -54,7 +54,9 @@ test("so do their dialogs", async ({ page, fake }) => {
   const found: string[] = [];
   for (const [address, opener, entry] of [
     [`/workers/${REMOTE_WORKER}`, "Remove build-1"],
-    ["/organizations/acme/members", "Add member"],
+    ["/organizations/acme/members", "Add people"],
+    ["/organizations/acme/repositories/app", "Set access"],
+    ["/organizations/acme/repositories/storefront-web", "Change"],
     ["/organizations/acme/members", "More about Rui Tavares", "Remove from acme"],
     ["/organizations/acme/secrets", "Repositories that may use NPM_TOKEN"],
     ["/platform/registration", "Save policy"],
