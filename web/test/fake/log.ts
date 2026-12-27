@@ -77,8 +77,16 @@ export function page(log: FakeLog, attempt: string, query: URLSearchParams): Log
   const limit = Math.min(500, Number(query.get("limit") ?? 100));
   const step = query.has("step") ? Number(query.get("step")) : null;
   const line = query.get("line");
-  // The fake looks up only the one line the interface asks for: one past the end.
-  const after = line ? log.last() : Number(query.get("after") ?? 0);
+  let after = Number(query.get("after") ?? 0);
+  let found = false;
+  if (line) {
+    after = log.last();
+    const end = log.frame(after);
+    const lines = end ? log.lineAt(after) + end.text.replace(/\n$/, "").split("\n").length - 1 : 0;
+    found = Number(line) <= lines;
+    if (found) while (after > 0 && log.lineAt(after) > Number(line)) after--;
+    if (found) after--;
+  }
   const frames: LogFrame[] = [];
   let size = 0;
   let next_after: number | null = null;
@@ -102,7 +110,7 @@ export function page(log: FakeLog, attempt: string, query: URLSearchParams): Log
     next: "cursor",
     // As the controller says it: the log has moved past the step.
     step_done: step !== null && (log.frame(log.last())?.step ?? 0) > step,
-    seek: line ? { line: Number(line), after, found: false, exact: true, complete: log.complete } : null,
+    seek: line ? { line: Number(line), after, found, exact: true, complete: log.complete } : null,
   };
 }
 

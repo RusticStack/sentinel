@@ -11,7 +11,6 @@ import { TopBar } from "@/components/shell/top-bar";
 import type { LogStep } from "@/features/logs/document";
 import { around } from "@/features/logs/given";
 import type { Given, Spot } from "@/features/logs/store";
-import { isTold } from "@/features/runs/excerpt";
 import { runHref, runsHref } from "@/lib/routes";
 import { read, required } from "@/server/controller";
 import { late } from "@/server/late";
@@ -68,17 +67,21 @@ export default async function LogRoute({ params, searchParams }: Props) {
   const reason = earlier ? null : job.failure;
   const asked = number(seq) ? { seq: number(seq), row: number(row) } : null;
   const failedAt = reason?.log_seq ?? null;
-  const goal = asked ?? (failedAt === null ? null : { seq: failedAt, row: 0 });
+  // Without a line that states the error the page opens where the step stopped: later steps may have written since.
+  const endLine = failedAt === null ? (reason?.end_line ?? null) : null;
+  let goal: Spot | null = asked ?? (failedAt === null ? null : { seq: failedAt, row: 0 });
 
   const logs = `/api/v1/attempts/${attempt}/logs`;
   const first = async () => {
-    let after = goal ? Math.max(0, goal.seq - 1 - BEFORE) : 0;
-    if (!goal && !live) return null;
+    let after = 0;
     if (!goal) {
-      const end = await read<Page>(`${logs}?line=${BEYOND}&limit=1`);
+      if (!live && endLine === null) return null;
+      const end = await read<Page>(`${logs}?line=${endLine ?? BEYOND}&limit=1`);
       if (!end.ok || !end.value.seek) return null;
-      after = Math.max(0, end.value.seek.after - LAST);
+      if (endLine === null) after = Math.max(0, end.value.seek.after - LAST);
+      else goal = { seq: end.value.seek.after + 1, row: 0 };
     }
+    if (goal) after = Math.max(0, goal.seq - 1 - BEFORE);
     const page = await read<Page>(`${logs}?after=${after}&limit=${FIRST}`);
     return page.ok ? around({ page: page.value, after }, goal?.seq ?? null) : null;
   };
@@ -103,7 +106,8 @@ export default async function LogRoute({ params, searchParams }: Props) {
 
   // The line that is looked for, or else the newest, says which step the page opens in.
   const frames = page?.page.frames ?? [];
-  const frame = goal ? (frames.findLast((each) => each.seq <= goal.seq) ?? frames[0]) : frames.at(-1);
+  const sought = goal?.seq ?? Infinity;
+  const frame = frames.findLast((each) => each.seq <= sought) ?? frames[0];
   const open = frame ? [frame.step] : steps.length === 1 ? [steps[0]!.index] : steps.filter(({ outcome }) => outcome && outcome !== "passed" && outcome !== "not_run" && outcome !== "skipped").map(({ index }) => index);
   let given: Given | null = page && frame ? { ...page, step: frame.step } : null;
   if (!given && !live && open.length) {
@@ -111,9 +115,8 @@ export default async function LogRoute({ params, searchParams }: Props) {
     const begin = await read<Page>(`${logs}?step=${open[0]}&after=0&limit=${FIRST}`);
     if (begin.ok && begin.value.frames.length) given = { ...around({ page: begin.value, after: 0 }, 0), step: open[0]! };
   }
-  const place = failedAt === null ? null : { seq: failedAt, row: rowOf(given?.page, failedAt, reason!.log_line) };
-  const text = given?.page.frames.find((each) => each.seq === failedAt)?.text.split("\n")[place?.row ?? 0];
-  const error = reason && isTold(reason.kind, text ?? "") ? place : null;
+  const error = failedAt === null ? null : { seq: failedAt, row: rowOf(given?.page, failedAt, reason!.log_line) };
+  const stopped = endLine !== null && goal ? { seq: goal.seq, row: rowOf(given?.page, goal.seq, endLine) } : null;
   const last = typeof to === "string" && /^\d{1,15}\.\d{1,9}$/.test(to) ? to.split(".").map(Number) : null;
   const [jar, sent] = await Promise.all([cookies(), headers()]);
   const wrap = jar.get(LOG_WRAP_COOKIE)?.value;
@@ -133,7 +136,7 @@ export default async function LogRoute({ params, searchParams }: Props) {
       given={given}
       nonce={sent.get("x-nonce") ?? undefined}
       open={open}
-      start={asked ?? place ?? (live ? "end" : "start")}
+      start={asked ?? error ?? stopped ?? (live ? "end" : "start")}
       selection={asked && !(asked.seq === failedAt && row === undefined) ? { from: asked, to: last ? { seq: last[0]!, row: last[1]! } : asked } : null}
       search={typeof q === "string" ? q.slice(0, 256) : ""}
       reason={reason}

@@ -17,7 +17,7 @@ test("the list says how each run did, why it did not pass and how long it took",
   await expect(failed.getByRole("img", { name: "Failed" })).toBeVisible();
   // What goes on stands first, with the reason of the one that does not start.
   const now = page.getByRole("region", { name: "Now" });
-  await expect(now.locator("li").first()).toContainText("no worker is large enough, the closest is 16 cores short");
+  await expect(now.locator("li").first()).toContainText("no worker is large enough for 32 cores and 16 GiB of memory; the closest, build-1, has 16 cores and 64 GiB");
   await failed.getByRole("link").click();
   await expect(page).toHaveURL(new RegExp(`/runs/${FAILED}$`));
 });

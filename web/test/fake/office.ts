@@ -98,6 +98,8 @@ export function office(now = Date.now()): Office {
     active: true,
     source: "app",
     synced_ms: null,
+    last_here: extra.kind === "service" ? null : new Date(now - n * DAY).toISOString().slice(0, 10),
+    second_factor: extra.kind === "service" ? null : n < 3,
     ...extra,
   });
   const secret = (n: number, name: string, repo: string | null, version = 1, active = true): Secret => ({
@@ -213,12 +215,12 @@ export function office(now = Date.now()): Office {
     queue: {
       acme: {
         jobs: [
-          waits(1, "lint", runId(4), "repo_web", 50, { code: "no_matching_worker", cpu_short: 16_000, memory_short: 0 }),
-          waits(2, "test", runId(4), "repo_web", 50, { code: "dependency" }),
-          waits(3, "end-to-end", runId(4), "repo_web", 50, { code: "dependency" }),
-          waits(4, "build", LIVE, "repo_app", 95, { code: "capacity" }),
-          waits(5, "deploy-to-staging-environment", LIVE, "repo_app", 95, { code: "dependency" }),
-          waits(6, "apply", runId(12), "repo_infra", 41, { code: "resource_lock", resource: "staging-database" }),
+          waits(1, "lint", runId(4), "repo_web", 50, { code: "no_matching_worker", cpu_millis: 32_000, memory_bytes: 16 * GIB, cpu_short: 16_000, memory_short: 0, closest: { id: id("wrk", 1), name: "build-1", cpu_millis: 16_000, memory_bytes: 64 * GIB }, text: "no worker is large enough for 32 cores and 16 GiB of memory; the closest, build-1, has 16 cores and 64 GiB" }),
+          waits(2, "test", runId(4), "repo_web", 50, { code: "dependency", text: "other jobs of the run have to end first" }),
+          waits(3, "end-to-end", runId(4), "repo_web", 50, { code: "dependency", text: "other jobs of the run have to end first" }),
+          waits(4, "build", LIVE, "repo_app", 95, { code: "capacity", text: "the workers that could run it are busy" }),
+          waits(5, "deploy-to-staging-environment", LIVE, "repo_app", 95, { code: "dependency", text: "other jobs of the run have to end first" }),
+          waits(6, "apply", runId(12), "repo_infra", 41, { code: "resource_lock", resource: "staging-database", text: "another job is using staging-database" }),
         ],
         total: 6,
         paused: null,
@@ -501,7 +503,7 @@ export function handle(state: World, it: Office, { method, parts, query, body, h
     if (b === "service-accounts") {
       if (!c) {
         const user = id("usr", 70 + it.members[a]!.length);
-        it.members[a]!.push({ user, display_name: body.name, username: null, kind: "service", role: body.role, active: true, source: "app", synced_ms: null });
+        it.members[a]!.push({ user, display_name: body.name, username: null, kind: "service", role: body.role, active: true, source: "app", synced_ms: null, last_here: null, second_factor: null });
         return ok({ user, name: body.name, role: body.role }, 201);
       }
       if (!it.members[a]!.some(({ user, kind }) => user === c && kind === "service")) return missing();
@@ -527,7 +529,7 @@ export function handle(state: World, it: Office, { method, parts, query, body, h
     const admins = list.filter(({ role }) => role === "admin");
     if (found && admins.length === 1 && admins[0] === found && body.role !== "admin") return refuse(409, "conflict", "the tenant's last administrator keeps the admin role"), true;
     if (found) found.role = body.role;
-    else if (c === NEWCOMER) list.push({ user: c, display_name: "New Person", username: null, kind: "person", role: body.role, active: true, source: "app", synced_ms: null });
+    else if (c === NEWCOMER) list.push({ user: c, display_name: "New Person", username: null, kind: "person", role: body.role, active: true, source: "app", synced_ms: null, last_here: null, second_factor: false });
     else return missing();
     return ok({ user: c, role: body.role });
   }
@@ -760,24 +762,25 @@ export function arrange(state: World, it: Office, input: Arrangement) {
 
 function everything(it: Office, now = Date.now()) {
   const reasons: QueuedJob["reason"][] = [
-    { code: "no_matching_worker", cpu_short: 16_000, memory_short: 32 * GIB },
-    { code: "disk_short", disk_short: 80 * GIB },
-    { code: "worker_offline" },
-    { code: "arch_mismatch" },
-    { code: "label_missing" },
-    { code: "runtime_missing", os: "linux", isolation: "microvm" },
-    { code: "policy", detail: "unapproved image" },
-    { code: "resource_lock", resource: "staging-database" },
-    { code: "storage", detail: "disk_below_watermark" },
-    { code: "dependency" },
-    { code: "capacity" },
-    { code: "drain" },
-    { code: "concurrency_limit" },
-    { code: "fairness_hold" },
-    { code: "locality_wait" },
-    { code: "ready" },
+    { code: "no_matching_worker", cpu_millis: 32_000, memory_bytes: 96 * GIB, cpu_short: 16_000, memory_short: 32 * GIB, closest: { id: id("wrk", 1), name: "build-1", cpu_millis: 16_000, memory_bytes: 64 * GIB }, text: "no worker is large enough for 32 cores and 96 GiB of memory; the closest, build-1, has 16 cores and 64 GiB" },
+    { code: "disk_short", disk_bytes: 200 * GIB, disk_short: 80 * GIB, closest: { id: id("wrk", 1), name: "build-1", disk_bytes: 120 * GIB }, text: "no worker has 200 GiB of scratch disk; the closest, build-1, has 120 GiB" },
+    { code: "worker_offline", workers: [{ id: id("wrk", 3), name: "arm-1" }], more: 0, text: "the workers that could run it are offline: arm-1" },
+    { code: "arch_mismatch", arch: "riscv64", have: ["aarch64", "x86_64"], text: "no worker is riscv64; the workers are amd64 and arm64" },
+    { code: "label_missing", arch: null, labels: ["gpu", "ssd"], nowhere: ["gpu"], closest: { id: id("wrk", 1), name: "build-1", lacks: ["gpu"] }, text: "no worker has the label gpu" },
+    { code: "runtime_missing", os: "linux", isolation: "microvm", have: [{ os: "linux", isolation: ["container"] }], text: "no worker runs Linux in a microVM; there is Linux in a container" },
+    { code: "no_worker", pools: 1, text: "its organization has no worker" },
+    { code: "policy", detail: "image unresolved", text: "its image is being looked up" },
+    { code: "resource_lock", resource: "staging-database", text: "another job is using staging-database" },
+    { code: "storage", detail: "disk_below_watermark", text: "the controller is short of disk space" },
+    { code: "dependency", text: "other jobs of the run have to end first" },
+    { code: "capacity", text: "the workers that could run it are busy" },
+    { code: "drain", workers: [{ id: id("wrk", 1), name: "build-1" }], more: 0, text: "the workers that could run it are draining: build-1" },
+    { code: "concurrency_limit", text: "its concurrency group is full" },
+    { code: "fairness_hold", text: "other work goes first, so that everybody gets a share" },
+    { code: "locality_wait", text: "a worker that holds its caches is about to be free" },
+    { code: "ready", text: "it starts next" },
   ];
-  const jobs = reasons.map((reason, i): QueuedJob => ({ job: id("job", 100 + i), name: `job-${i + 1}`, run: runId(i < 9 ? 4 : 1), repo: i < 9 ? "repo_web" : "repo_app", age_ms: (reasons.length - i) * 61_000, reason }));
+  const jobs = reasons.map((reason, i): QueuedJob => ({ job: id("job", 100 + i), name: `job-${i + 1}`, run: runId(i < 10 ? 4 : 1), repo: i < 10 ? "repo_web" : "repo_app", age_ms: (reasons.length - i) * 61_000, reason }));
   it.queue.acme = { jobs, total: 340, paused: "disk_below_watermark" };
 
   const [worker, host] = [it.workers[0]!, it.hosts[0]!];

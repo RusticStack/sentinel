@@ -107,7 +107,7 @@ export function uglify(state: World, books: Office, { workers = 40, repositories
       const step = { index: 1, id: reason?.step?.id ?? "test", outcome: outcome === "timed_out" ? ("timed_out" as const) : ("failed" as const), exit_code: outcome === "timed_out" ? null : (reason?.step?.exit_code ?? 1), signal: null };
       if (reason) {
         const { step: _, ...rest } = reason;
-        state.reasons.set(made.attempt, { attempt: made.attempt, kind: "message", step, message: null, test: null, path: null, line: null, values: [], log_seq: log?.last() ?? null, log_line: log ? log.lineAt(log.last()) : null, group: `${n}-${i}`, ...rest });
+        state.reasons.set(made.attempt, { attempt: made.attempt, kind: "message", step, message: null, test: null, path: null, line: null, values: [], log_seq: log?.last() ?? null, log_line: log ? log.lineAt(log.last()) : null, end_line: log ? log.lineAt(log.last()) : null, group: `${n}-${i}`, ...rest });
       }
       if (outcome === "failed" || outcome === "timed_out") {
         const known = state.failures.get(FAILED_ATTEMPT)!;
@@ -254,8 +254,8 @@ export function uglify(state: World, books: Office, { workers = 40, repositories
   });
   const waiting = state.runs.get(UGLY.waiting)!.run;
   books.queue.acme!.jobs.unshift(
-    { job: waiting.jobs[0]!.id, name: "image", run: waiting.id, repo: "repo_infra", age_ms: 6 * MINUTE, reason: { code: "label_missing" } },
-    { job: waiting.jobs[1]!.id, name: "publish", run: waiting.id, repo: "repo_infra", age_ms: 6 * MINUTE, reason: { code: "dependency" } },
+    { job: waiting.jobs[0]!.id, name: "image", run: waiting.id, repo: "repo_infra", age_ms: 6 * MINUTE, reason: { code: "label_missing", arch: "aarch64", labels: ["machine-room-2-with-the-signing-hardware", "gpu", "release"], nowhere: ["machine-room-2-with-the-signing-hardware"], closest: { id: id(0), name: "build-1", lacks: ["machine-room-2-with-the-signing-hardware", "release"] }, text: "no worker has the label machine-room-2-with-the-signing-hardware; the closest, build-1, lacks machine-room-2-with-the-signing-hardware and release" } },
+    { job: waiting.jobs[1]!.id, name: "publish", run: waiting.id, repo: "repo_infra", age_ms: 6 * MINUTE, reason: { code: "dependency", text: "other jobs of the run have to end first" } },
   );
   books.queue.acme!.total += 2;
   // The machines are larger here, and the largest are taken.

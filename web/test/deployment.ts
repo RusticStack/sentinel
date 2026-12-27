@@ -145,13 +145,6 @@ const picture = async (name: string) => {
   if (process.env.PICTURES) await page.screenshot({ path: path.join(process.env.PICTURES, `${name}.png`) });
 };
 
-/** As when another tab lies over it. A browser opens six connections to a server without HTTP/2, and a tab that is seen holds up to three. */
-const turn = (of: Page, state: "hidden" | "visible") =>
-  of.evaluate((state) => {
-    Object.defineProperty(document, "visibilityState", { value: state, configurable: true });
-    document.dispatchEvent(new Event("visibilitychange"));
-  }, state);
-
 async function step(name: string, work: () => Promise<unknown>) {
   await work();
   console.log(`ok: ${name}`);
@@ -303,8 +296,9 @@ public_url = "${origin}"
     await page.goto(`/runs/${id}`);
     await expect(page.getByRole("treegrid").getByRole("row", { name: /^Running soak/ })).toBeVisible({ timeout: 60_000 });
     const attempt = ((await json(context, `/api/v1/runs/${id}`)) as { jobs: { attempt: string }[] }).jobs[0]!.attempt;
-    await turn(watcher, "hidden");
-    const log = await context.newPage();
+    // A browser of its own: one opens six connections to a server without HTTP/2, and each tab in view holds up to four.
+    const other = await browser.newContext({ baseURL: origin, storageState: await context.storageState() });
+    const log = await other.newPage();
     await log.goto(`/runs/${id}/logs/${attempt}`);
     const rounds = log.getByRole("region", { name: /^Log of/ });
     await expect(rounds.getByText("round 3", { exact: true })).toBeVisible({ timeout: 30_000 });
@@ -312,12 +306,11 @@ public_url = "${origin}"
     await expect(async () => {
       await page.getByRole("button", { name: "Cancel run" }).click({ timeout: 500 });
       await expect(page.getByRole("dialog")).toBeVisible({ timeout: 500 });
-    }).toPass();
+    }).toPass({ timeout: 20_000 });
     await page.getByRole("dialog").getByRole("button", { name: "Cancel run" }).click();
     await expect(page).toHaveTitle(/^Canceled: Push to soak/, { timeout: 60_000 });
     await expect(log.getByRole("button", { name: "Following" })).toHaveCount(0, { timeout: 30_000 });
-    await log.close();
-    await turn(watcher, "visible");
+    await other.close();
     await picture("run-canceled");
   });
 
@@ -391,7 +384,7 @@ async function contract() {
   const of = async (branch: string) => {
     const { id } = await newest(branch);
     const { jobs } = (await json(context, `/api/v1/runs/${id}`)) as { jobs: { name: string; attempt: string | null }[] };
-    return { id, attempt: jobs.findLast(({ attempt }) => attempt)?.attempt };
+    return { id, attempt: jobs.findLast(({ attempt }) => attempt)?.attempt, build: jobs.find(({ name }) => name === "build")?.attempt };
   };
   const [good, bad, stopped, waiting] = [await of("main"), await of("round-totals"), await of("soak"), await of("render")];
   const { artifacts } = (await json(context, `/api/v1/runs/${good.id}/artifacts`)) as { artifacts: { id: string }[] };
@@ -423,12 +416,13 @@ async function contract() {
     ["work", "Queue", "/queue?tenant=acme"],
     ["work", "Workers", "/workers?tenant=acme"],
     ["work", "Durations", `${repo}/durations?runs=25`],
-    ["work", "Comparison", `${repo}/compare?base=${good.attempt}&head=${bad.attempt}`],
+    ["work", "Comparison", `${repo}/compare?base=${good.build}&head=${bad.build}`],
     ["work", "FlakyTests", `${repo}/flakes?days=14`],
     ["work", "RepositoryMatches", `${repo}/logs/search?q=round&limit=2`],
     ["sources", "Source", `${repo}/source`],
     ["sources", "Deliveries", `${repo}/deliveries?limit=5`],
     ["sources", "PipelineState", `${repo}/pipeline`],
+    ["administration", "Members", "/tenants/acme/members"],
     ["administration", "Hosts", "/admin/workers"],
     ["administration", "Pools", "/admin/pools"],
   ];

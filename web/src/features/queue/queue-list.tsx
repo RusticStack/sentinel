@@ -126,7 +126,7 @@ function Group({ title, of, at, selected }: { title: string; of: Waiting[]; at: 
 function Row({ of: { run, known, jobs, age_ms, stuck }, at, selected }: { of: Waiting; at: number; selected: boolean }) {
   const [first] = jobs;
   const title = known ? titleOf(known) : first!.name;
-  const why = known ? `${first!.name}: ${first!.text}` : capital(first!.text);
+  const why = known ? `${first!.name}: ${first!.reason.text}` : capital(first!.reason.text);
   return (
     <li
       data-run={run}

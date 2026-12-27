@@ -25,6 +25,10 @@ export interface Member {
   active: boolean;
   source: "app" | "github";
   synced_ms: number | null;
+  /** The last day (UTC) with a browser session of the account. */
+  last_here: string | null;
+  /** Null for a service account. */
+  second_factor: boolean | null;
 }
 
 export interface Members {

@@ -99,7 +99,7 @@ export type JobShape = [name: string, state: JobState, ready: number | null, sta
 /** The reason an attempt failed, as far as its output says. */
 export interface FailureReason {
   attempt: AttemptId;
-  /** `output`: nothing in it was recognised, and only the step and the place in the log are known. */
+  /** `output`: no report was recognised, and only the step and its place in the log are known. */
   kind: "values" | "message" | "output";
   /** Null when the worker or the setup failed instead of a step. */
   step: { index: number; id: string; outcome: StepOutcome; exit_code: number | null; signal: number | null } | null;
@@ -110,9 +110,11 @@ export interface FailureReason {
   line: number | null;
   /** With the labels the tool printed. */
   values: { label: string; value: string }[];
+  /** The line that states the error, counted from 1 in the whole log, and the frame it starts in. Null when no line does. */
   log_seq: number | null;
-  /** From 1, in the whole log. */
   log_line: number | null;
+  /** Where the output of the step stopped. */
+  end_line: number | null;
   /** Equal for equal failures within one answer. */
   group: string;
 }
