@@ -6,6 +6,7 @@ import { type Fault, faultOf, type Loaded, loaded, UNREACHABLE } from "@/api/loa
 import type { Me, Tenants } from "@/api/types";
 import { loginPath } from "@/lib/path";
 import { clientAddress } from "./address";
+import { shares } from "./shares";
 
 const CONTROLLER = process.env.SENTINEL_API || "http://127.0.0.1:7080";
 export const SESSION = "__Host-sentinel_session";
@@ -13,21 +14,7 @@ const TIMEOUT_MS = 10_000;
 /** The controller serves 64 connections in all; page renders may not take them from browsers and workers. */
 const AT_ONCE = 16;
 
-let running = 0;
-const waiting: (() => void)[] = [];
-
-async function slot<T>(work: () => Promise<T>): Promise<T> {
-  if (running >= AT_ONCE) await new Promise<void>((resolve) => waiting.push(resolve));
-  else running++;
-  try {
-    return await work();
-  } finally {
-    // The slot passes straight to the next in line, so a newcomer cannot overtake it.
-    const next = waiting.shift();
-    if (next) next();
-    else running--;
-  }
-}
+const slot = shares(AT_ONCE);
 
 /** `forward` names the header that tells the receiver which browser this is for. */
 async function send<T>(url: string, forward: string | undefined): Promise<Loaded<T>> {
@@ -35,7 +22,7 @@ async function send<T>(url: string, forward: string | undefined): Promise<Loaded
   const session = jar.get(SESSION)?.value;
   const address = forward && clientAddress(incoming);
   try {
-    return await slot(async () => {
+    return await slot(session ?? "", async () => {
       // Not `AbortSignal.timeout`: its timer runs on after the answer, and holds the whole page render until it ends.
       const stop = new AbortController();
       const timer = setTimeout(() => stop.abort(), TIMEOUT_MS);

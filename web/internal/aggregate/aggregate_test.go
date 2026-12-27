@@ -1,6 +1,7 @@
 package aggregate
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -222,4 +223,32 @@ func TestARunOfManyJobsIsBounded(t *testing.T) {
 	if top := c.top.Load(); top > readsAtOnce {
 		t.Errorf("%d reads at once, at most %d are allowed", top, readsAtOnce)
 	}
+}
+
+func TestOneSessionLeavesASlotToTheOthers(t *testing.T) {
+	slots := newShares(readsAtOnce)
+	stalled, stop := context.WithCancel(t.Context())
+	var asked sync.WaitGroup
+	held := make(chan struct{}, 3*readsAtOnce)
+	for range 3 * readsAtOnce {
+		asked.Go(func() {
+			if _, err := slots.take(stalled, "a"); err == nil {
+				held <- struct{}{}
+			}
+		})
+	}
+	for range readsAtOnce - 1 {
+		<-held
+	}
+	short, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	giveBack, err := slots.take(short, "b")
+	if err != nil {
+		t.Fatal("another session waits for the one that took every slot")
+	}
+	giveBack()
+	stop()
+	asked.Wait()
+	equal(t, "more slots of one session", len(held), 0)
+	equal(t, "sessions kept", len(slots.sessions), 1)
 }
