@@ -9,10 +9,10 @@ export function around({ page, after }: { page: LogPage; after: number }, seq: n
   const { frames } = page;
   const found = seq === null ? frames.length - 1 : frames.findLastIndex((frame) => frame.seq <= seq);
   const at = Math.max(0, found);
-  // One frame before it always: a line is read with what led to it.
+  // One frame before and one after it always: a line is read with what led to it, and what follows the step stays below.
   let from = Math.max(0, at - 1);
   for (let left = seq === null ? AFTER : BEFORE; from > 0 && (left -= frames[from - 1]!.text.length) >= 0; ) from--;
-  let to = Math.min(frames.length, at + 1);
+  let to = Math.min(frames.length, at + 2);
   for (let left = AFTER; to < frames.length && (left -= frames[to]!.text.length) >= 0; ) to++;
   const dropped = frames.slice(0, from).reduce((lines, { text }) => lines + text.split("\n").length - 1, 0);
   return {

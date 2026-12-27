@@ -127,6 +127,7 @@ export function LogView({ opens, nonce, store, label, steps, running, error, wra
     port.current!.focus({ preventScroll: true });
   }
 
+  // `font-size-adjust`: until the font has come another one stands in, and lines must not wrap elsewhere by then.
   return (
     <>
     {/* biome-ignore lint/a11y/useKeyWithClickEvents: the arrow keys select */}
@@ -147,7 +148,7 @@ export function LogView({ opens, nonce, store, label, steps, running, error, wra
       onMouseDown={(event) => event.shiftKey && (event.target as Element).closest("a.log-number") && event.preventDefault()}
       onCopy={copyMarked}
       style={{ "--number": `calc(${digits}ch + 1.25rem)`, "--time": "7ch" } as CSSProperties}
-      className="log-port @container relative min-h-0 min-w-0 flex-1 overflow-auto overscroll-contain bg-well font-mono text-xs leading-5 text-log -outline-offset-2! [overflow-anchor:none]"
+      className="log-port @container relative min-h-0 min-w-0 flex-1 overflow-auto overscroll-contain bg-well font-mono text-xs leading-5 text-log [font-size-adjust:ch-width_0.6] -outline-offset-2! [overflow-anchor:none]"
     >
       <div aria-hidden="true" className="flex h-0 overflow-hidden">
         <span className="w-(--number) shrink-0" />

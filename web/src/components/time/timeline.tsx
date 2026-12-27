@@ -204,7 +204,7 @@ function JobRow({ line, row, run, axis, at, plan, lines, onRerun, onCancel }: { 
         {children ? <Indicator /> : <span className="w-5 shrink-0" />}
         {live ? <LiveGlyph state={job.state} since={since} usual={job.usual_ms} label /> : <StateGlyph state={job.state} label />}
         {/* What does not fit beside the name goes to a second line that nobody sees. */}
-        <span className="flex h-5 min-w-0 flex-1 flex-wrap items-center gap-x-2 overflow-hidden">
+        <span className={cn("flex h-5 min-w-0 flex-1 flex-wrap items-center gap-x-2 overflow-hidden", act ? "md:group-focus-within/row:mr-6 md:group-hover/row:mr-6" : "")}>
           {job.attempt ? (
             <Link href={logHref(run.id, job.attempt, job.failure?.log_seq ? { seq: job.failure.log_seq } : undefined)} tabIndex={-1} title={job.name} className={cn("h-5 max-w-full underline-offset-3 hover:underline", cell ? "flex text-xs leading-5" : "truncate font-medium")}>
               {cell ? <Cell label={label} /> : label}
@@ -214,6 +214,7 @@ function JobRow({ line, row, run, axis, at, plan, lines, onRerun, onCancel }: { 
               {cell ? <Cell label={label} /> : label}
             </span>
           )}
+          {job.cancel_requested && live ? <span className="h-5 text-xs leading-5 text-faint">canceling</span> : null}
           {job.fence > 1 && job.attempt ? <span className="h-5 text-xs leading-5 text-faint">attempt {job.fence}</span> : null}
           {!cell && job.worker ? (
             <span className={cn("ml-auto h-5 max-w-full truncate text-xs leading-5 text-faint max-lg:hidden", act ? "group-focus-within/row:invisible group-hover/row:invisible" : "")} title={`Ran on ${job.worker.name}`}>

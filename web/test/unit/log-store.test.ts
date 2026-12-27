@@ -56,9 +56,9 @@ test("a page sends the text around a line and says where the rest goes on", () =
   const frames = Array.from({ length: 100 }, (_, i) => frame(i + 11, 0, `${"x".repeat(999)}\n`));
   const read = { page: { frames, first_line: 11, next_after: null, complete: true, gaps: [], step_done: true } as never as LogPage, after: 10 };
   const middle = around(read, 60);
-  assert.deepEqual([middle.after, middle.page.first_line, middle.page.frames.at(0)!.seq, middle.page.frames.at(-1)!.seq, middle.page.next_after], [47, 48, 48, 84, 84]);
+  assert.deepEqual([middle.after, middle.page.first_line, middle.page.frames.at(0)!.seq, middle.page.frames.at(-1)!.seq, middle.page.next_after], [46, 47, 47, 85, 85]);
   const end = around(read, null);
-  assert.deepEqual([end.after, end.page.frames.at(-1)!.seq, end.page.next_after], [85, 110, null]);
+  assert.deepEqual([end.after, end.page.frames.at(-1)!.seq, end.page.next_after], [84, 110, null]);
   assert.deepEqual(around({ ...read, page: { ...read.page, frames: [] } }, 60).page.frames, []);
   // One frame of any size is sent whole.
   assert.equal(around({ page: { ...read.page, frames: [frame(1, 0, "y".repeat(1e5))] }, after: 0 }, 1).page.frames.length, 1);
