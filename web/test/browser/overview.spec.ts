@@ -158,6 +158,14 @@ test("the queue says why each run waits, what will not start by itself, and whic
   await expect(page).toHaveURL(new RegExp(`/runs/${LIVE}`));
 });
 
+test("a job that asks for labels compares the workers by what they lack", async ({ page, fake }) => {
+  await fake("ugly");
+  await page.goto("/queue");
+  const panel = page.getByRole("complementary", { name: "Selected run" });
+  await expect(panel).toContainText("It needs 16 cores, 16 GiB, arm64, and the labels machine-room-2-with-the-signing-hardware and release.");
+  await expect(panel.getByRole("link", { name: /^arm-/ }).first()).toContainText("Lacks machine-room-2-with-the-signing-hardware and release");
+});
+
 test("below the width of the panel a press opens the run", async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 800 });
   await page.goto("/queue");

@@ -50,7 +50,7 @@ export async function FirstSteps({ work, tenants, platform, at }: { work: Work; 
             <Pipeline repositories={repositories} tenants={tenants} />
           </Suspense>
         ) : (
-          <Row step={{ ...PUSH, says: "The file .sentinel.yml in the repository says what to run. Its push starts the first run, and Sentinel offers one that fits.", act: null }} number={3} next={false} />
+          <Row step={{ ...PUSH, says: "The file .sentinel.yml in the repository says what to run. Sentinel offers one that fits, and its push starts the first run.", act: null }} number={3} next={false} />
         )}
       </ol>
     </>

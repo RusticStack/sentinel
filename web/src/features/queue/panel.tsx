@@ -26,6 +26,8 @@ const ABOUT_WORKERS = ["no_worker", "arch_mismatch", "label_missing", "runtime_m
 
 const sizeOf = ({ cpu_millis, memory_bytes }: Size) => `${cores(cpu_millis)}, ${bytes(memory_bytes)}`;
 
+const needsOf = (parts: string[]) => (parts.length > 1 ? `${parts.slice(0, -1).join(", ")}, and ${parts.at(-1)}` : parts[0]);
+
 /** Compiled once for a commit, so it is read once. */
 function usePipeline(run: string, given: Loaded<Pipeline> | null) {
   const [pipeline, setPipeline] = useState(given);
@@ -145,7 +147,7 @@ function Workers({ of, name, needs, reason }: { of: NonNullable<Work["workers"]>
         Workers for {name}
       </h3>
       <p className="px-(--gutter) pt-0.5 pb-2 text-muted-foreground">
-        It needs {[sizeOf(needs), ...kindOf(reason)].join(", ")}.
+        It needs {needsOf([sizeOf(needs), ...kindOf(reason)])}.
       </p>
       {all.length ? (
         <ul>
@@ -153,10 +155,16 @@ function Workers({ of, name, needs, reason }: { of: NonNullable<Work["workers"]>
             <li key={worker.id}>
               <Link href={workerHref(worker.id)} title={worker.name} className="grid grid-cols-[minmax(0,1fr)_7rem] items-center gap-x-3 gap-y-0.5 px-(--gutter) py-1.5 hover:bg-muted focus-visible:outline-offset-[-2px]">
                 <span className="col-span-2 truncate">{worker.name}</span>
-                <span title={fit.text} className={cn("min-w-0 truncate", fit.is === "fits" ? "text-pass" : fit.is === "small" || fit.is === "other" ? "text-warn" : "text-faint")}>
-                  {fit.text}
-                </span>
-                <Room worker={worker} largest={largest} needs={needs} />
+                {fit.is === "other" ? (
+                  <span className="col-span-2 break-words text-warn">{fit.text}</span>
+                ) : (
+                  <>
+                    <span className={cn("min-w-0 truncate", fit.is === "fits" ? "text-pass" : fit.is === "small" ? "text-warn" : "text-faint")} title={fit.text}>
+                      {fit.text}
+                    </span>
+                    <Room worker={worker} largest={largest} needs={needs} />
+                  </>
+                )}
               </Link>
             </li>
           ))}

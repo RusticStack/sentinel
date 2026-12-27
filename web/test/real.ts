@@ -57,8 +57,7 @@ try {
   });
   await step("the list holds both repositories", async () => {
     await page.goto("/runs");
-    await expect(page.locator("#main").getByText("acme/web").first()).toBeVisible();
-    await expect(page.locator("#main").getByText("acme/app").first()).toBeVisible();
+    for (const name of ["app", "web"]) await expect(page.locator("#main").getByRole("listitem").filter({ hasText: new RegExp(`^${name}`) }).first()).toBeVisible();
   });
   await step("a live log is followed", async () => {
     await page.goto(`/runs/${run}/logs/${config.live_attempt}`);
@@ -92,7 +91,6 @@ try {
   });
   await step("one line in a large log is a step away", async () => {
     await page.goto(`/runs/${config.bulk}/logs/${config.bulk_attempt}`);
-    await expect(page.locator(".log-row").first()).toBeVisible();
     await page.getByRole("searchbox").fill("needle-7f3a");
     await expect(page.locator(".log-row", { hasText: "needle-7f3a" })).toBeInViewport({ timeout: 60_000 });
   });
@@ -110,29 +108,9 @@ try {
     await proof.getByRole("button", { name: "Confirm" }).click();
     await expect(page.getByText("The policy is saved.")).toBeVisible();
   });
-  await step("a machine's command is given out, followed and withdrawn", async () => {
-    await page.goto("/workers/add");
-    await page.getByLabel("Name").fill("build-9");
-    await page.getByRole("radio", { name: /^No/ }).check();
-    const [answer] = await Promise.all([
-      page.waitForResponse((response) => response.request().method() === "POST" && response.url().endsWith("/admin/worker-enrollments")),
-      page.getByRole("button", { name: "Create command" }).click(),
-    ]);
-    expect(answer.status()).toBe(201);
-    const issued = (await answer.json()) as { id: string };
-    await expect(page.getByRole("region", { name: "Command that adds the worker" })).toContainText("--name build-9");
-    await expect(page.getByText("Waiting for the machine.")).toBeVisible();
-    await judge([
-      ["administration", "IssuedEnrollment", issued],
-      ["administration", "EnrollmentDetail", await json(context, `/api/v1/admin/worker-enrollments/${issued.id}`)],
-      ["administration", "Enrollments", await json(context, "/api/v1/admin/worker-enrollments")],
-    ]);
-    await page.getByRole("button", { name: "Withdraw" }).click();
-    await expect(page.getByRole("heading", { level: 1 })).toHaveText("The command was withdrawn");
-  });
   await step("a secret is set, given to a job and deleted", async () => {
     await page.goto("/organizations/acme/secrets?repo=app");
-    await page.getByRole("button", { name: "Add a secret" }).click();
+    await page.getByRole("button", { name: "Add a secret" }).first().click();
     const dialog = page.getByRole("dialog", { name: "Add a secret to app" });
     await dialog.getByLabel("Name", { exact: true }).fill("WEB_TEST");
     await dialog.getByLabel("Value", { exact: true }).fill("not a real secret");
@@ -203,6 +181,26 @@ try {
     await page.goto("/setup");
     await expect(page.getByRole("heading", { name: "Sentinel is set up" })).toBeVisible();
     await page.goto("/");
+  });
+  await step("a machine's command is given out, followed and withdrawn", async () => {
+    await page.goto("/workers/add");
+    await page.getByLabel("Name").fill("build-9");
+    await page.getByRole("radio", { name: /^No/ }).check();
+    const [answer] = await Promise.all([
+      page.waitForResponse((response) => response.request().method() === "POST" && response.url().endsWith("/admin/worker-enrollments")),
+      page.getByRole("button", { name: "Create command" }).click(),
+    ]);
+    expect(answer.status()).toBe(201);
+    const issued = (await answer.json()) as { id: string };
+    await expect(page.getByRole("region", { name: "Command that adds the worker" })).toContainText("--name build-9");
+    await expect(page.getByText("Waiting for the machine.")).toBeVisible();
+    await judge([
+      ["administration", "IssuedEnrollment", issued],
+      ["administration", "EnrollmentDetail", await json(context, `/api/v1/admin/worker-enrollments/${issued.id}`)],
+      ["administration", "Enrollments", await json(context, "/api/v1/admin/worker-enrollments")],
+    ]);
+    await page.getByRole("button", { name: "Withdraw" }).click();
+    await expect(page.getByRole("heading", { level: 1 })).toHaveText("The command was withdrawn");
   });
   await step("signing out ends the session", async () => {
     await page.getByRole("button", { name: /account menu$/ }).click();
