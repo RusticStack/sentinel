@@ -10,13 +10,13 @@ import { isFailure } from "@/lib/states";
 
 /** What other runs say about a failure: whether the test is known to flake, and since when it fails. */
 export function FailureContext({ run, test, details, unread }: { run: Run; test: string | null; details: RunDetails | null; /** The details could not be read. */ unread: boolean }) {
-  // What comes after the page has the place that was kept for it: below this the jobs begin.
+  // What comes after the page has the place that was kept for it: the jobs begin below.
   const [late] = useState(details === null);
   const flaky = details && test ? flakiness(details, test) : unread ? UNREAD : null;
   const since = details ? sinceWhen(run, details) : unread ? [UNREAD] : [];
   const waiting = !details && !unread;
   return (
-    <>
+    <div className="grid gap-x-8 gap-y-4 border-b px-(--gutter) py-4 text-xs empty:hidden md:grid-cols-2">
       {test ? (
         <Slot kept={late} title="Is it flaky?" waiting={waiting}>
           {flaky}
@@ -31,7 +31,7 @@ export function FailureContext({ run, test, details, unread }: { run: Run; test:
             ))
           : null}
       </Slot>
-    </>
+    </div>
   );
 }
 
@@ -40,13 +40,13 @@ const UNREAD = "This could not be read.";
 function Slot({ title, kept, waiting, children }: { title: string; kept: boolean; waiting: boolean; children: ReactNode }) {
   if (!children && !waiting && !kept) return null;
   return (
-    <div className={kept ? "max-xl:min-h-18.5" : ""}>
+    <div className={kept ? "min-h-14.5" : ""}>
       {children || waiting ? <h3 className="font-medium">{title}</h3> : null}
       {children ? <p className="mt-1 text-muted-foreground">{children}</p> : null}
       {waiting ? (
         <div className="mt-1 flex h-9 flex-col justify-around py-1">
-          <Skeleton className="h-2 w-4/5 bg-fail-line" />
-          <Skeleton className="h-2 w-3/5 bg-fail-line" />
+          <Skeleton className="h-2 w-4/5" />
+          <Skeleton className="h-2 w-3/5" />
         </div>
       ) : null}
     </div>

@@ -26,7 +26,7 @@ export function RunShape({ lanes, axis, usual, since, size = "md", className }: 
   return (
     <span aria-hidden="true" className={cn("relative block w-full", className)} style={{ height }} suppressHydrationWarning>
       {usual !== null && usual <= axis ? <span className="absolute -inset-y-1 w-px bg-line-strong" style={{ left: place(usual, axis) }} /> : null}
-      {drawn.length === 0 ? <span className="dotted-line absolute inset-0" /> : many ? <Silhouette lanes={drawn} axis={axis} since={since} /> : <Lanes lanes={drawn} axis={axis} bar={bar} gap={gap} height={height} least={axis / (size === "sm" ? 64 : 180)} />}
+      {drawn.length === 0 ? <span className="dotted-line absolute inset-0" /> : many ? <Silhouette lanes={drawn} axis={axis} since={since} /> : <Lanes lanes={drawn} axis={axis} until={elapsed} bar={bar} gap={gap} height={height} least={axis / (size === "sm" ? 64 : 180)} />}
       {since && !many
         ? drawn.map((lane, i) =>
             isOpen(lane) && lane.start! < axis ? (
@@ -42,7 +42,7 @@ export function RunShape({ lanes, axis, usual, since, size = "md", className }: 
   );
 }
 
-function Lanes({ lanes, axis, bar, gap, height, least }: { lanes: Lane[]; axis: number; bar: number; gap: number; height: number; /** What a pixel is at least. */ least: number }) {
+function Lanes({ lanes, axis, until, bar, gap, height, least }: { lanes: Lane[]; axis: number; /** Where the present is. */ until: number; bar: number; gap: number; height: number; /** What a pixel is at least. */ least: number }) {
   const paths = { setup: "", work: "", bad: "", lost: "", stopped: "", waited: "" };
   lanes.forEach(({ look, ready, start, work, end }, i) => {
     const top = i * (bar + gap);
@@ -51,33 +51,39 @@ function Lanes({ lanes, axis, bar, gap, height, least }: { lanes: Lane[]; axis: 
       const width = Math.min(axis, Math.max(to, x + min)) - x;
       return width > 0 ? `M${x} ${top}h${width}v${bar}h${-width}z` : "";
     };
-    if (ready !== null && ready < axis && (start === null || start - ready > WAIT_MS)) paths.waited += `M${ready} ${top + bar / 2}H${Math.min(axis, start ?? axis)}`;
+    if (ready !== null && ready < axis && (start === null || start - ready > WAIT_MS)) paths.waited += `M${ready} ${top + bar / 2}H${Math.min(axis, start ?? Math.max(ready, until))}`;
     if (start === null || end === null) return;
     const from = work ?? end;
     paths.setup += box(start, from, work === null ? least : 0);
     if (work !== null) paths[look === "infra" ? "lost" : isBad(look) ? "bad" : look === "canceled" ? "stopped" : "work"] += box(from, end, least);
   });
   return (
-    <svg viewBox={`0 0 ${axis} ${height}`} preserveAspectRatio="none" shapeRendering="crispEdges" className="absolute inset-0 size-full">
+    <svg viewBox={`0 0 ${axis} ${height}`} preserveAspectRatio="none" shapeRendering="crispEdges" className="absolute inset-0 size-full" suppressHydrationWarning>
       <path d={paths.setup} className="fill-trace-dim" />
       <path d={paths.work} className="fill-trace" />
       <path d={paths.stopped} className="fill-trace opacity-50" />
       <path d={paths.bad} className="fill-fail" />
       <path d={paths.lost} className="fill-warn" />
-      <path d={paths.waited} className="stroke-trace" strokeDasharray="2 2" vectorEffect="non-scaling-stroke" />
+      <path d={paths.waited} suppressHydrationWarning className="stroke-trace" strokeDasharray="2 2" vectorEffect="non-scaling-stroke" />
     </svg>
   );
 }
 
+const LAYERS = ["fill-trace", "fill-live", "fill-warn", "fill-fail"];
+
 /** How many lanes were busy at once, over the whole of its box. */
 export function Silhouette({ lanes, axis, since }: { lanes: Lane[]; axis: number; /** While some of them go on. */ since?: number | null }) {
   const until = since ? now() - since : 0;
-  const counts = busyAtOnce(lanes, axis, BINS, until, (lane) => isBad(lane.look));
-  const highest = Math.max(1, ...counts.rest.map((n, i) => n + counts.apart[i]!));
+  const layers = busyAtOnce(lanes, axis, BINS, until, LAYERS.length, (lane) => (since && isOpen(lane) ? 1 : lane.look === "infra" ? 2 : isBad(lane.look) ? 3 : 0));
+  // Each layer stands on the ones before it.
+  const bases = [Array<number>(BINS).fill(0)];
+  for (const layer of layers) bases.push(layer.map((n, i) => n + bases.at(-1)![i]!));
+  const highest = Math.max(1, ...bases.at(-1)!);
   return (
     <svg viewBox={`0 0 ${BINS} ${highest}`} preserveAspectRatio="none" shapeRendering="crispEdges" className="absolute inset-0 size-full" suppressHydrationWarning>
-      <path d={outline(counts.rest, counts.rest.map(() => 0), highest)} className="fill-trace" suppressHydrationWarning />
-      <path d={outline(counts.apart, counts.rest, highest)} className="fill-fail" suppressHydrationWarning />
+      {layers.map((layer, i) => (
+        <path key={LAYERS[i]} d={outline(layer, bases[i]!, highest)} className={LAYERS[i]} suppressHydrationWarning />
+      ))}
     </svg>
   );
 }

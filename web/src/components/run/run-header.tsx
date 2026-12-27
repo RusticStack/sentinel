@@ -1,19 +1,27 @@
 "use client";
 import type { ReactNode } from "react";
-import type { Job, Run } from "@/api/types";
+import type { Run } from "@/api/types";
 import { Ago, Elapsed, NowLine, RunningBar } from "@/components/time";
 import { LiveGlyph, StateGlyph, StateWord } from "@/components/state";
 import { compared, overUsual } from "@/features/runs/compare";
-import { branchOf, titleOf, tookOf, triggerOf } from "@/features/runs/names";
+import { branchOf, listed, tallyOf, titleOf, tookOf, triggerOf } from "@/features/runs/names";
 import { useOverTime } from "@/lib/clock";
 import { clock, duration, shortSha } from "@/lib/format";
-import { isLive, lookOf } from "@/lib/states";
+import { isFailure, isLive, lookOf } from "@/lib/states";
 import { cn } from "@/lib/utils";
 
 /** The head of a run: what it is, how it stands and how long it took. */
 export function RunHeader({ run, finished }: { run: Run; finished: boolean }) {
   const took = tookOf(run);
   const live = !finished && run.started_ms !== null;
+  const late = useOverTime((now) => (live && overUsual(now - run.queued_ms, run.usual_ms) !== null ? 1 : 0), live) === 1;
+  const time =
+    took !== null || live ? (
+      <>
+        <span className={cn("md:text-xl", late ? "text-warn" : live ? "text-live" : "text-foreground")}>{live ? <Elapsed since={run.queued_ms} /> : clock(took)}</span>
+        {run.usual_ms !== null ? <span className="text-xs text-muted-foreground">usually {clock(run.usual_ms)}</span> : null}
+      </>
+    ) : null;
   return (
     <header className="relative isolate px-(--gutter) py-4">
       {live ? <RunFill since={run.queued_ms} usual={run.usual_ms} /> : null}
@@ -25,17 +33,15 @@ export function RunHeader({ run, finished }: { run: Run; finished: boolean }) {
             </span>
             <span className="line-clamp-3 max-w-[64ch]">{titleOf(run)}</span>
           </h1>
-          <p className="mt-1 text-pretty text-muted-foreground md:pl-6">
-            <Sentence run={run} finished={finished} took={took} />
+          <p className="mt-1 flex items-baseline gap-4 text-muted-foreground md:pl-6">
+            <span className="min-w-0 flex-1 text-pretty">
+              <Sentence run={run} finished={finished} took={took} />
+            </span>
+            {time ? <span className="flex shrink-0 items-baseline gap-2 md:hidden">{time}</span> : null}
           </p>
           <Change run={run} />
         </div>
-        {took !== null || live ? (
-          <p className="flex shrink-0 items-baseline gap-3 max-md:hidden">
-            <span className={cn("text-xl", live ? "text-live" : "")}>{live ? <Elapsed since={run.queued_ms} /> : clock(took)}</span>
-            {run.usual_ms !== null ? <span className="text-xs text-muted-foreground">usually {clock(run.usual_ms)}</span> : null}
-          </p>
-        ) : null}
+        {time ? <p className="flex shrink-0 items-baseline gap-3 max-md:hidden">{time}</p> : null}
       </div>
     </header>
   );
@@ -66,20 +72,20 @@ function Sentence({ run, finished, took }: { run: Run; finished: boolean; took: 
       return (
         <>
           <StateWord state="passed" />
-          {took === null ? "." : ` in ${duration(took)}${how ? `, ${how}` : ""}.`}
+          {how ? `, ${how}` : null}
         </>
       );
     case "skipped":
       return (
         <>
-          <StateWord state="skipped" />. None of its jobs had to run.
+          <StateWord state="skipped" />, none of its jobs had to run
         </>
       );
     default:
       return (
         <>
           <StateWord state={run.state} />
-          {took === null ? "." : ` after ${duration(took)}.`}
+          {tallyOf(run.jobs)}
         </>
       );
   }
@@ -87,26 +93,23 @@ function Sentence({ run, finished, took }: { run: Run; finished: boolean; took: 
 
 const Queued = ({ run }: { run: Run }) => (
   <>
-    <StateWord state="queued" /> for <Elapsed since={run.queued_ms} words />.
+    <StateWord state="queued" /> for <Elapsed since={run.queued_ms} words />
   </>
 );
-
-const names = (jobs: Job[]) => {
-  const all = jobs.map(({ name }) => name);
-  return all.length > 3 ? `${all.slice(0, 2).join(", ")} and ${all.length - 2} more jobs` : all.join(", ").replace(/, ([^,]*)$/, " and $1");
-};
 
 function Running({ run }: { run: Run }) {
   const { usual_ms: usual } = run;
   // Whole seconds, so that this text changes with the one beside it.
   const spent = useOverTime((now) => Math.round((now - run.queued_ms) / 1000)) * 1000;
   const over = overUsual(spent, usual);
-  const now = run.jobs.filter(({ state }) => isLive(state));
+  const now = run.jobs.filter(({ state }) => isLive(state)).map(({ name }) => name);
+  const failed = run.jobs.filter(({ state }) => isFailure(state)).map(({ name }) => name);
   return (
     <span suppressHydrationWarning>
-      <StateWord state={run.state} /> for {duration(Math.max(1000, spent)).replace(".0", "")}
-      {usual === null ? ". There is no usual time yet." : spent < usual ? `, about ${duration(usual - spent).replace(".0", "")} left.` : over ? <span className="text-warn">, {duration(over)} longer than usual.</span> : ", about as long as usual."}
-      {now.length ? ` Now in ${names(now)}.` : null}
+      <StateWord state={run.state} />
+      {usual === null ? ". There is no usual time yet." : spent < usual ? `, about ${duration(usual - spent).replace(".0", "")} left.` : over ? <span className="text-warn" suppressHydrationWarning>{`, ${duration(over)} longer than usual.`}</span> : ", about as long as usual."}
+      {failed.length ? <span className="text-fail"> {listed(failed)} failed.</span> : null}
+      {now.length ? ` Now in ${listed(now)}.` : null}
     </span>
   );
 }

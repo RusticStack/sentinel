@@ -1,5 +1,6 @@
-import type { Run, RunSummary } from "@/api/types.ts";
-import { refName, words } from "../../lib/format.ts";
+import type { Job, Run, RunSummary } from "@/api/types.ts";
+import { refName, shortSha, words } from "../../lib/format.ts";
+import { isFailure } from "../../lib/states.ts";
 
 type Named = Pick<RunSummary, "subject" | "pipeline" | "ref" | "head_ref" | "pr" | "repository">;
 
@@ -8,12 +9,21 @@ export const placeOf = ({ repository }: Pick<Named, "repository">) => `${reposit
 export const branchOf = ({ head_ref, ref, pr }: Pick<Named, "head_ref" | "ref" | "pr">) => head_ref ?? (pr === null && ref !== null ? refName(ref) : null);
 
 /** What the change calls itself; a run without one is a run of something, and never only a commit. */
-export const titleOf = (run: Named) => run.subject?.trim() || `Run of ${run.pipeline ?? branchOf(run) ?? placeOf(run)}`;
+export const titleOf = (run: Named & Partial<Pick<RunSummary, "trigger">>) => run.subject?.trim() || `${run.trigger === "schedule" ? "Scheduled run" : "Run"} of ${run.pipeline ?? branchOf(run) ?? placeOf(run)}`;
 
-/** Where it belongs: "acme/app #128", "acme/app main". */
-export function whereOf(run: Named): string {
-  const of = run.pr !== null ? `#${run.pr}` : branchOf(run);
-  return of === null ? placeOf(run) : `${placeOf(run)} ${of}`;
+/** What it is called within its repository: "#128", "main", or its commit. */
+export const refOf = (run: Named & Pick<RunSummary, "sha">) => (run.pr !== null ? `#${run.pr}` : (branchOf(run) ?? shortSha(run.sha)));
+
+/** "test, build and 3 more". */
+export const listed = (names: string[]) => (names.length > 3 ? `${names.slice(0, 2).join(", ")} and ${names.length - 2} more` : names.join(", ").replace(/, ([^,]*)$/, " and $1"));
+
+/** What became of the jobs of a run that did not pass: "in 1 of 4 jobs, 1 skipped". Empty when it had only one. */
+export function tallyOf(jobs: Pick<Job, "state">[]): string {
+  if (jobs.length < 2) return "";
+  const count = (is: (state: string) => boolean) => jobs.filter(({ state }) => is(state)).length;
+  const [failed, passed, skipped, canceled] = [count(isFailure), count((state) => state === "passed"), count((state) => state === "skipped"), count((state) => state === "canceled")];
+  const first = failed ? ` in ${failed} of ${jobs.length} jobs` : passed ? ` after ${passed} of ${jobs.length} jobs had passed` : "";
+  return [first, failed && canceled ? `${canceled} canceled` : "", failed && skipped ? `${skipped} skipped` : ""].filter(Boolean).join(", ");
 }
 
 const TRIGGERS: Record<string, string> = { push: "Push", pull_request: "Pull request", schedule: "Schedule", manual: "By hand", poll: "New commit" };
