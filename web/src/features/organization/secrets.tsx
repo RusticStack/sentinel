@@ -88,7 +88,6 @@ export function SecretTable({ given: allowed, ...view }: SecretsView & { /** For
   const used: Line[] = [...new Set(foreign.map(({ name }) => name))].map((name) => ({ key: `shared ${name}`, name, secret: shared.find((each) => each.name === name) ?? null, given: of(name, foreign) }));
   const gone: Line[] = secrets.filter(({ active }) => !active).map((secret) => ({ key: secret.id, name: secret.name, secret, given: bindings.filter((each) => each.secret === secret.id) }));
   const chosen = [...lines, ...used].find(({ key }) => key === menu.at?.key);
-  const tells = secrets.some(({ last_used_ms }) => last_used_ms !== undefined);
 
   const columns: Column<Line>[] = [
     {
@@ -126,24 +125,20 @@ export function SecretTable({ given: allowed, ...view }: SecretsView & { /** For
           </>
         ) : null,
     },
-    ...(tells
-      ? [
-          {
-            head: "Last used",
-            flows: true,
-            width: "md:w-28",
-            cell: ({ secret }: Line) =>
-              !secret?.active || secret.last_used_ms === undefined ? null : secret.last_used_ms === null ? (
-                <span className="text-faint">Never<span className="md:hidden"> used</span></span>
-              ) : (
-                <>
-                  <span className="md:hidden">used </span>
-                  <Ago ms={secret.last_used_ms} />
-                </>
-              ),
-          } satisfies Column<Line>,
-        ]
-      : []),
+    {
+      head: "Last used",
+      flows: true,
+      width: "md:w-28",
+      cell: ({ secret }) =>
+        !secret?.active ? null : secret.last_used_ms === null ? (
+          <span className="text-faint">Never<span className="md:hidden"> used</span></span>
+        ) : (
+          <>
+            <span className="md:hidden">used </span>
+            <Ago ms={secret.last_used_ms} />
+          </>
+        ),
+    },
     {
       head: "Actions",
       silent: true,

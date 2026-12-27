@@ -81,10 +81,10 @@ export interface Secret {
   active: boolean;
   created_ms: number;
   updated_ms: number;
-  /** Who set the version that is there now. Missing, like the next one, from a controller that does not tell. */
-  updated_by?: string | null;
+  /** Who set the version that is there now; null when that is not recorded. */
+  updated_by: string | null;
   /** When a job last got it; null for never. */
-  last_used_ms?: number | null;
+  last_used_ms: number | null;
 }
 
 export interface Secrets {

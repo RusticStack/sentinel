@@ -32,10 +32,7 @@ export default async function ServiceAccountPage({ params }: PageProps<"/organiz
   const member = members.ok ? members.value.members.find((each) => each.user === user) : undefined;
   const name = member ? memberName(member) : "Service account";
   const about = { slug, user, account: name, role: member?.role ?? "operator", repositories: repositories.map((each) => each.name) };
-  const given = repos.ok ? repos.value : null;
-  // A controller without this read answers 404; anything else is a failure.
-  const silent = !repos.ok && repos.error.status === 404;
-  const setRepository = (primary: boolean) => <AskService of="access" {...about} given={given} label="Give it a repository" size="sm" primary={primary} />;
+  const giveOne = repos.ok ? <AskService of="access" {...about} given={repos.value} label="Give it a repository" size="sm" /> : null;
   return (
     <>
       <TopBar
@@ -89,21 +86,17 @@ export default async function ServiceAccountPage({ params }: PageProps<"/organiz
             <p className="px-(--gutter) pb-5 text-muted-foreground">None yet, so nothing can sign in as {name}.</p>
           )}
         </Section>
-        <Section title="Repositories" aside={given?.length || silent ? setRepository(false) : null}>
-          {given ? (
-            given.length ? (
-              <ServiceRepositoryTable slug={slug} account={name} repos={given} />
-            ) : (
-              <div className="flex flex-col items-start gap-3 px-(--gutter) pb-5">
-                <p className="text-muted-foreground">None yet, so its tokens reach nothing.</p>
-                {setRepository(false)}
-              </div>
-            )
-          ) : silent ? (
-            <p className="max-w-[72ch] px-(--gutter) pb-5 text-muted-foreground">It reaches only the repositories it was given. Sentinel cannot show yet which those are, but it can set them.</p>
-          ) : repos.ok ? null : (
+        <Section title="Repositories" aside={repos.ok && repos.value.length ? giveOne : null}>
+          {!repos.ok ? (
             <div className="px-(--gutter) pb-5">
               <Problem inside fault={repos.error} what="its repositories" />
+            </div>
+          ) : repos.value.length ? (
+            <ServiceRepositoryTable slug={slug} account={name} repos={repos.value} />
+          ) : (
+            <div className="flex flex-col items-start gap-3 px-(--gutter) pb-5">
+              <p className="text-muted-foreground">None yet, so its tokens reach nothing.</p>
+              {giveOne}
             </div>
           )}
         </Section>
