@@ -1,9 +1,9 @@
 //! The messages of a worker's session and the two ends that exchange them.
 //!
-//! A session is one or two TLS connections of one worker. A frame is a big-endian `u32` length and a postcard message;
-//! the length is checked against [`MAX_CONTROL_MESSAGE_BYTES`] before anything is allocated. Messages are enums that only
-//! grow at the end, and a message is sent only on a session that negotiated the protocol version that added it. A postcard
-//! struct decodes exactly the fields its reader knows, so a message never gains a field: it gets a new variant.
+//! A session is one or two TLS connections of one worker. A frame is a big-endian `u32` length and one encoded message;
+//! the length is checked against [`MAX_CONTROL_MESSAGE_BYTES`] before anything is allocated. Once a release exists, a
+//! message never gains a field and a variant is only appended, and a new one is sent only to a peer that negotiated the
+//! protocol version it came with.
 //!
 //! **Opening.** The worker sends its [`Hello`] with its identifier and is answered with the negotiated version or a
 //! [`Rejection`]. TLS handshake and hello share one absolute [`HANDSHAKE_DEADLINE`], so a peer that drips bytes gains
@@ -38,9 +38,7 @@ use std::{
 };
 
 use sentinel_auth::secret::Digest;
-use sentinel_cache::remote::{
-    Chunk, DIGEST_AT_END, End, Grant, Need, Push, Refusal, Refused, Serving, Upload,
-};
+use sentinel_cache::remote::{Chunk, End, Grant, Need, Push, Refusal, Refused, Serving, Upload};
 use sentinel_core::{
     AttemptId, Event, FailureClass, Fence, JobId, Outcome, RepoId, RunId, RunnerLeaseId, TenantId,
     UnixMillis, WorkerId,
@@ -55,10 +53,8 @@ use sentinel_protocol::{
     },
     logs::{Frame, MAX_GAPS, Stream},
     negotiate::{
-        CACHE_CANCEL_MIN, CANCEL_PUSH_MIN, CONTEXT_OUTPUTS_MIN, DIGEST_AT_END_MIN,
-        DIGEST_FIRST_MIN, HANDOFF_CREDIT_MIN, Hello, MAX_CANCEL_PUSH, MAX_PREFETCH_IMAGES,
-        MAX_PREFETCH_REFERENCE_BYTES, Negotiated, PREFETCH_MIN, PROFILE_MIN, Profile, RUNNER_MIN,
-        Rejected,
+        Hello, MAX_CANCEL_PUSH, MAX_PREFETCH_IMAGES, MAX_PREFETCH_REFERENCE_BYTES, Negotiated,
+        Profile, Rejected,
     },
     summary::MAX_SUMMARY_BYTES,
 };
@@ -67,6 +63,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     Error, Result,
     address::{Dialed, Endpoint, Host},
+    codec,
     identity::fingerprint_of,
     tls,
 };
@@ -113,17 +110,28 @@ pub struct Capacity {
     pub memory_bytes: u64,
 }
 
+/// What a worker sends. Postcard numbers variants by position, so from the first release on a variant is only ever
+/// appended.
 #[derive(Debug, Serialize, Deserialize)]
 pub enum ClientMessage {
+    /// The first frame of the control connection.
     Hello {
         hello: Hello,
         worker: [u8; 16],
         capacity: Capacity,
     },
+    /// The first frame of a bulk connection.
+    BulkHello {
+        worker: [u8; 16],
+    },
+    Profile(Profile),
+    Transport(TransportStats),
     Ping {
         seq: u64,
         held: Vec<[u8; 16]>,
     },
+    Bye,
+
     Ack {
         attempt: [u8; 16],
         fence: u64,
@@ -132,15 +140,20 @@ pub enum ClientMessage {
         attempt: [u8; 16],
         fence: u64,
     },
+    NeedSpec {
+        attempt: [u8; 16],
+    },
     Report {
         attempt: [u8; 16],
         fence: u64,
         event: WireEvent,
         summary: Option<Vec<u8>>,
     },
-    NeedSpec {
+    Abandon {
         attempt: [u8; 16],
+        fence: u64,
     },
+
     Log {
         attempt: [u8; 16],
         seq: u64,
@@ -154,13 +167,17 @@ pub enum ClientMessage {
         last_seq: u64,
         gaps: Vec<(u64, u64)>,
     },
-    Abandon {
-        attempt: [u8; 16],
-        fence: u64,
-    },
+
     ArtifactBegin {
         attempt: [u8; 16],
         name: String,
+    },
+    /// What the artifact will carry, by content, before any body travels.
+    ArtifactOffer {
+        attempt: [u8; 16],
+        name: String,
+        entries: Vec<Offered>,
+        last: bool,
     },
     ArtifactFile {
         attempt: [u8; 16],
@@ -183,12 +200,20 @@ pub enum ClientMessage {
         name: String,
         reason: u8,
     },
-    Bye,
-    Profile(Profile),
-    BulkHello {
-        worker: [u8; 16],
+
+    /// One artifact of a job this attempt needs, by its producing job and name.
+    HandoffNeed {
+        attempt: [u8; 16],
+        from: String,
+        artifact: String,
     },
-    Transport(TransportStats),
+    /// How many more frames of the attempt's handoff the worker has room for, beyond `HANDOFF_WINDOW` at the start.
+    /// Zero ends the stream.
+    HandoffCredit {
+        attempt: [u8; 16],
+        frames: u32,
+    },
+
     CacheNeed(Need),
     CacheOffer(Upload),
     CachePush(Push),
@@ -196,32 +221,12 @@ pub enum ClientMessage {
     CacheCancel {
         attempt: [u8; 16],
     },
-    /// Protocol 12, appended last so every earlier variant keeps its index: what an artifact will carry, by
-    /// content, before any body travels.
-    ArtifactOffer {
-        attempt: [u8; 16],
-        name: String,
-        entries: Vec<Offered>,
-        last: bool,
-    },
-    /// Protocol 13: the worker's answer to a runner lease — whether it can host one ephemeral runner of
-    /// that class. A refusal costs nothing: no configuration has been asked of GitHub yet.
+
+    /// Whether this worker takes a runner lease. A refusal costs nothing: no configuration has been asked of GitHub
+    /// yet.
     RunnerAck {
         lease: [u8; 16],
         accepted: bool,
-    },
-    /// Protocol 14, appended last so every earlier variant keeps its index: one artifact of a job this attempt
-    /// needs, by its producing job and name.
-    HandoffNeed {
-        attempt: [u8; 16],
-        from: String,
-        artifact: String,
-    },
-    /// Protocol 20, appended last so every earlier variant keeps its index: how many more frames of the attempt's
-    /// handoff the worker has room for, beyond `HANDOFF_WINDOW` at the start. Zero ends the stream.
-    HandoffCredit {
-        attempt: [u8; 16],
-        frames: u32,
     },
     /// Nothing of the lease's sandbox is left on this worker, or it never started one: the lease is over.
     RunnerEnded {
@@ -243,7 +248,7 @@ struct LogRef<'a> {
     bytes: &'a [u8],
 }
 
-const LOG_VARIANT: u32 = 6;
+const LOG_VARIANT: u32 = 11;
 
 struct PushRef<'a> {
     attempt: &'a [u8; 16],
@@ -251,7 +256,7 @@ struct PushRef<'a> {
     bytes: &'a [u8],
 }
 
-const CACHE_PUSH_VARIANT: u32 = 20;
+const CACHE_PUSH_VARIANT: u32 = 23;
 
 impl Serialize for PushRef<'_> {
     fn serialize<S: serde::Serializer>(
@@ -354,6 +359,7 @@ pub struct WireOffer {
     pub job_index: u32,
 }
 
+/// What the controller sends; the rule for variants is `ClientMessage`'s.
 #[derive(Debug, Serialize, Deserialize)]
 pub enum ServerMessage {
     Welcome {
@@ -368,50 +374,41 @@ pub enum ServerMessage {
         stop: Vec<[u8; 16]>,
         cancel: Vec<[u8; 16]>,
     },
-    Offer(WireOffer),
-    Spec {
-        attempt: [u8; 16],
-        seq: u32,
-        last: bool,
-        #[serde(with = "sentinel_protocol::bytes")]
-        bytes: Vec<u8>,
+    /// Cancellation pushed when it commits; the heartbeat's `cancel` still repeats it.
+    Cancel {
+        attempts: Vec<[u8; 16]>,
     },
+    Prefetch {
+        images: Vec<String>,
+    },
+
+    Offer(WireOffer),
     NoSpec {
         attempt: [u8; 16],
     },
     Context(WireContext),
-    LogAck {
+    /// Some of the outputs that belong to the context sent just before, by producing job and name: all of them need
+    /// not fit one frame. They are plain text and public within the tenant, so nothing redacts them.
+    ContextOutputs {
         attempt: [u8; 16],
-        through: u64,
-    },
-    LogRefused {
-        attempt: [u8; 16],
-    },
-    LogEndAck {
-        attempt: [u8; 16],
+        outputs: Vec<(String, String, String)>,
     },
     Source {
         attempt: [u8; 16],
         access: sentinel_protocol::source::Access,
     },
-    ArtifactGrant {
+    /// One additional checkout of the attempt's job: the checkout's index in the job's spec, the repository the
+    /// worker's mirror is keyed by, the revision the controller resolved for it and the access that fetch runs under.
+    /// One frame per checkout, in index order, after the context and ahead of the spec.
+    CheckoutSource {
         attempt: [u8; 16],
-        name: String,
-    },
-    ArtifactVerdict {
-        attempt: [u8; 16],
-        name: String,
-        code: u8,
-    },
-    /// Appended last: postcard encodes enum variants positionally.
-    Context2(WireContext2),
-
-    CacheGrant(Grant),
-    CacheChunk(Chunk),
-    CacheEnd(End),
-    CacheRefused(Refused),
-    Prefetch {
-        images: Vec<String>,
+        index: u32,
+        repo: [u8; 16],
+        revision: String,
+        /// True when `revision` is the manifest's recorded one, so a fetch that cannot find it is reported
+        /// as a vanished recorded revision rather than an unknown one.
+        recorded: bool,
+        access: sentinel_protocol::source::Access,
     },
     SecretBegin {
         attempt: [u8; 16],
@@ -425,60 +422,63 @@ pub enum ServerMessage {
         last: bool,
         bytes: sentinel_protocol::secrets::SecretBytes,
     },
-    /// Protocol 11: cancellation pushed when it commits; the heartbeat's `cancel` still repeats it.
-    Cancel {
-        attempts: Vec<[u8; 16]>,
+    Spec {
+        attempt: [u8; 16],
+        seq: u32,
+        last: bool,
+        #[serde(with = "sentinel_protocol::bytes")]
+        bytes: Vec<u8>,
     },
-    /// Protocol 12: the offered entries whose bytes this tenant already holds, by index into the offer.
+
+    LogAck {
+        attempt: [u8; 16],
+        through: u64,
+    },
+    LogRefused {
+        attempt: [u8; 16],
+    },
+    LogEndAck {
+        attempt: [u8; 16],
+    },
+
+    ArtifactGrant {
+        attempt: [u8; 16],
+        name: String,
+    },
+    /// The offered entries whose bytes this tenant already holds, by index into the offer.
     ArtifactHeld {
         attempt: [u8; 16],
         name: String,
         held: Vec<u32>,
     },
-    /// Protocol 13: one ephemeral runner this worker is offered the capacity for. The lease id is minted
-    /// for this offer and never reused; the class is the label set it satisfies.
-    RunnerOffer(RunnerLeaseWire),
-    /// Protocol 13: the just-in-time configuration of an accepted runner lease, delivered once. It is a
-    /// credential: the frame is wiped after it is sent and never logged.
-    RunnerConfig {
-        lease: [u8; 16],
-        config: sentinel_protocol::secrets::SecretBytes,
+    ArtifactVerdict {
+        attempt: [u8; 16],
+        name: String,
+        code: u8,
     },
-    /// Protocol 13: leases to end. The worker removes each sandbox and answers `RunnerEnded` once it is gone.
-    RunnerStop {
-        leases: Vec<[u8; 16]>,
-    },
-    /// Protocol 14, appended last so every earlier variant keeps its index: the job's context with the declared
-    /// outputs of the jobs it needs.
-    Context3(WireContext3),
-    /// One frame of a handoff artifact's stream (protocol 14 and later).
+    /// One frame of a handoff artifact's stream.
     Handoff {
         attempt: [u8; 16],
         part: sentinel_protocol::handoff::Part,
     },
-    /// Protocol 15, appended last so every earlier variant keeps its index: one additional checkout of the
-    /// attempt's job — the checkout's index in the job's spec, the repository the worker's mirror is keyed by,
-    /// the revision the controller resolved for it and the access that fetch runs under. One frame per
-    /// checkout, in index order, so an access never has to share a 64 KiB frame with another; sent after the
-    /// context, ahead of the spec.
-    CheckoutSource {
-        attempt: [u8; 16],
-        index: u32,
-        repo: [u8; 16],
-        revision: String,
-        /// True when `revision` is the manifest's recorded one, so a fetch that cannot find it is reported
-        /// as a vanished recorded revision rather than an unknown one.
-        recorded: bool,
-        access: sentinel_protocol::source::Access,
+
+    CacheGrant(Grant),
+    CacheChunk(Chunk),
+    CacheEnd(End),
+    CacheRefused(Refused),
+
+    /// One ephemeral runner this worker is offered the capacity for. The lease id is minted for this offer and never
+    /// reused; the class is the label set it satisfies.
+    RunnerOffer(RunnerLeaseWire),
+    /// The just-in-time configuration of an accepted runner lease, delivered once. It is a credential: the frame is
+    /// wiped after it is sent and never logged.
+    RunnerConfig {
+        lease: [u8; 16],
+        config: sentinel_protocol::secrets::SecretBytes,
     },
-    /// Protocol 16, appended last so every earlier variant keeps its index: `Context3` plus the run's
-    /// forced-refresh flag for task-result reuse.
-    Context4(WireContext4),
-    /// Protocol 20, appended last so every earlier variant keeps its index: some of the outputs that belong to the
-    /// context sent just before, by producing job and name.
-    ContextOutputs {
-        attempt: [u8; 16],
-        outputs: Vec<(String, String, String)>,
+    /// Leases to end. The worker removes each sandbox and answers `RunnerEnded` once it is gone.
+    RunnerStop {
+        leases: Vec<[u8; 16]>,
     },
 }
 
@@ -522,6 +522,8 @@ pub enum LogVerdict {
     Acked(u64),
     /// Not yet durable: the session calls log_sync before acknowledging, so one fsync covers a burst of frames.
     Stored(u64),
+    /// For what no resend can repair: the worker stops sending this log. A fault that may pass is `Retry`, which
+    /// closes the connection and has the worker send again from its last acknowledgement.
     Refused,
     Retry,
 }
@@ -541,8 +543,7 @@ pub enum ArtifactCode {
     Stale,
     Store,
     /// The tenant is at its hard storage threshold: its caches were evicted first and the artifact was refused
-    /// (the row records used, limit and the largest classes). Code 9, which an older worker reads as `stale` and
-    /// so fails the artifact rather than storing it.
+    /// (the row records used, limit and the largest classes).
     QuotaExceeded,
 }
 
@@ -625,58 +626,27 @@ pub enum ArtifactOfferReply {
     Verdict(ArtifactCode),
 }
 
+/// `trust` is never defaulted: an undecodable byte is a protocol error, not a guessed cache boundary.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct WireContext {
     pub attempt: [u8; 16],
-    pub run: [u8; 16],
-    pub repo: [u8; 16],
-    pub repo_name: String,
-    pub job: [u8; 16],
-    pub job_name: String,
-    pub sha: String,
-    pub cancelled: bool,
-    pub needs: Vec<(String, u8)>,
-    pub event: String,
-    pub event_ref: String,
-    pub base_ref: Option<String>,
-    pub pr_number: Option<u64>,
-    pub event_key: String,
-}
-
-/// `trust` is never defaulted: an undecodable byte is a protocol error, not a guessed cache boundary.
-#[derive(Debug, Serialize, Deserialize)]
-pub struct WireContext2 {
-    pub attempt: [u8; 16],
-    pub run: [u8; 16],
-    pub repo: [u8; 16],
-    pub repo_name: String,
-    pub job: [u8; 16],
-    pub job_name: String,
-    pub sha: String,
-    pub cancelled: bool,
-    pub needs: Vec<(String, u8)>,
-    pub event: String,
-    pub event_ref: String,
-    pub base_ref: Option<String>,
-    pub pr_number: Option<u64>,
-    pub event_key: String,
     pub tenant: [u8; 16],
+    pub run: [u8; 16],
+    pub repo: [u8; 16],
+    pub repo_name: String,
+    pub job: [u8; 16],
+    pub job_name: String,
+    pub sha: String,
     pub trust: u8,
-}
-
-/// `outputs` arrives at protocol 14 and later: the declared outputs of the jobs this job needs, as
-/// `(producing job, name, value)`. They are plain text and public within the tenant, so nothing redacts them.
-#[derive(Debug, Serialize, Deserialize)]
-pub struct WireContext3 {
-    pub base: WireContext2,
-    pub outputs: Vec<(String, String, String)>,
-}
-
-/// Protocol 15: `Context3` plus the run's forced-refresh flag for task-result reuse.
-#[derive(Debug, Serialize, Deserialize)]
-pub struct WireContext4 {
-    pub base: WireContext3,
+    pub cancelled: bool,
+    /// The run asked for fresh execution of every reusable task.
     pub reuse_fresh: bool,
+    pub needs: Vec<(String, u8)>,
+    pub event: String,
+    pub event_ref: String,
+    pub base_ref: Option<String>,
+    pub pr_number: Option<u64>,
+    pub event_key: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -694,8 +664,7 @@ pub struct JobContext {
     /// Worker-local, never on the wire: the monotonic instant at which `source` stops being usable, stamped
     /// when the access arrives. The wall-clock `expires_ms` inside the access can be stepped by the host clock.
     pub source_valid_until: Option<std::time::Instant>,
-    /// The job's additional checkouts, in the job spec's declaration order. Empty for every job that
-    /// declares none, which is what a session below protocol 14 can be given.
+    /// The job's additional checkouts, in the job spec's declaration order.
     pub checkouts: Vec<CheckoutSource>,
     pub run: RunId,
     pub repo: RepoId,
@@ -706,7 +675,7 @@ pub struct JobContext {
     pub event: EventContext,
     pub cancelled: bool,
     pub needs: Vec<(String, Outcome)>,
-    pub tenant: Option<TenantId>,
+    pub tenant: TenantId,
     pub trust: Trust,
     /// The declared outputs of the jobs in `needs`, by producing job and name: bounded, plain text, never secrets.
     pub outputs: Vec<(String, String, String)>,
@@ -785,65 +754,30 @@ const fn outcome_from_code(code: u8) -> Option<Outcome> {
 }
 
 impl JobContext {
+    /// Everything but the outputs, which travel in frames of their own.
     pub(crate) fn to_wire(&self, attempt: AttemptId) -> WireContext {
         WireContext {
             attempt: *attempt.as_bytes(),
+            tenant: *self.tenant.as_bytes(),
             run: *self.run.as_bytes(),
             repo: *self.repo.as_bytes(),
             repo_name: self.repo_name.clone(),
             job: *self.job.as_bytes(),
             job_name: self.job_name.clone(),
             sha: self.sha.clone(),
-            cancelled: self.cancelled,
-            needs: self
-                .needs
-                .iter()
-                .map(|(name, outcome)| (name.clone(), outcome_code(*outcome)))
-                .collect(),
-            event: self.event.name.clone(),
-            event_ref: self.event.ref_name.clone(),
-            base_ref: self.event.base_ref.clone(),
-            pr_number: self.event.pr_number,
-            event_key: self.event.key.clone(),
-        }
-    }
-
-    pub(crate) fn to_wire2(&self, attempt: AttemptId) -> WireContext2 {
-        WireContext2 {
-            attempt: *attempt.as_bytes(),
-            run: *self.run.as_bytes(),
-            repo: *self.repo.as_bytes(),
-            repo_name: self.repo_name.clone(),
-            job: *self.job.as_bytes(),
-            job_name: self.job_name.clone(),
-            sha: self.sha.clone(),
-            cancelled: self.cancelled,
-            needs: self
-                .needs
-                .iter()
-                .map(|(name, outcome)| (name.clone(), outcome_code(*outcome)))
-                .collect(),
-            event: self.event.name.clone(),
-            event_ref: self.event.ref_name.clone(),
-            base_ref: self.event.base_ref.clone(),
-            pr_number: self.event.pr_number,
-            event_key: self.event.key.clone(),
-            tenant: self.tenant.map(|id| *id.as_bytes()).unwrap_or([0; 16]),
             trust: self.trust.to_u8(),
-        }
-    }
-
-    pub(crate) fn to_wire3(&self, attempt: AttemptId) -> WireContext3 {
-        WireContext3 {
-            base: self.to_wire2(attempt),
-            outputs: self.outputs.clone(),
-        }
-    }
-
-    pub(crate) fn to_wire4(&self, attempt: AttemptId) -> WireContext4 {
-        WireContext4 {
-            base: self.to_wire3(attempt),
+            cancelled: self.cancelled,
             reuse_fresh: self.reuse_fresh,
+            needs: self
+                .needs
+                .iter()
+                .map(|(name, outcome)| (name.clone(), outcome_code(*outcome)))
+                .collect(),
+            event: self.event.name.clone(),
+            event_ref: self.event.ref_name.clone(),
+            base_ref: self.event.base_ref.clone(),
+            pr_number: self.event.pr_number,
+            event_key: self.event.key.clone(),
         }
     }
 
@@ -869,82 +803,34 @@ impl JobContext {
                 },
                 cancelled: wire.cancelled,
                 needs: decode_needs(wire.needs)?,
-                // The wire could not say it: the safest scope is the one a pull request would get.
-                tenant: None,
-                trust: Trust::PullRequest,
+                tenant: TenantId::from_bytes(wire.tenant).map_err(|_| Error::Protocol("id"))?,
+                trust: Trust::from_u8(wire.trust).ok_or(Error::Protocol("trust"))?,
                 outputs: Vec::new(),
-                // A format that cannot state it never asked for a fresh run.
-                reuse_fresh: false,
-            },
-        ))
-    }
-
-    fn from_wire2(wire: WireContext2) -> Result<(AttemptId, JobContext)> {
-        let trust = Trust::from_u8(wire.trust).ok_or(Error::Protocol("trust"))?;
-        let tenant = if wire.tenant == [0; 16] {
-            None
-        } else {
-            Some(TenantId::from_bytes(wire.tenant).map_err(|_| Error::Protocol("id"))?)
-        };
-        Ok((
-            AttemptId::from_bytes(wire.attempt).map_err(|_| Error::Protocol("id"))?,
-            JobContext {
-                source: None,
-                source_valid_until: None,
-                checkouts: Vec::new(),
-                run: RunId::from_bytes(wire.run).map_err(|_| Error::Protocol("id"))?,
-                repo: RepoId::from_bytes(wire.repo).map_err(|_| Error::Protocol("id"))?,
-                repo_name: wire.repo_name,
-                job: JobId::from_bytes(wire.job).map_err(|_| Error::Protocol("id"))?,
-                job_name: wire.job_name,
-                sha: wire.sha,
-                event: EventContext {
-                    name: wire.event,
-                    ref_name: wire.event_ref,
-                    base_ref: wire.base_ref,
-                    pr_number: wire.pr_number,
-                    key: wire.event_key,
-                },
-                cancelled: wire.cancelled,
-                needs: decode_needs(wire.needs)?,
-                tenant,
-                trust,
-                outputs: Vec::new(),
-                // A format below 15 cannot state the run's forced refresh, so it never asked for one.
-                reuse_fresh: false,
+                reuse_fresh: wire.reuse_fresh,
             },
         ))
     }
 }
 
-impl JobContext {
-    fn from_wire3(wire: WireContext3) -> Result<(AttemptId, JobContext)> {
-        let (attempt, mut context) = JobContext::from_wire2(wire.base)?;
-        context.outputs = decode_outputs(wire.outputs)?;
-        Ok((attempt, context))
-    }
-
-    fn from_wire4(wire: WireContext4) -> Result<(AttemptId, JobContext)> {
-        let (attempt, mut context) = JobContext::from_wire3(wire.base)?;
-        context.reuse_fresh = wire.reuse_fresh;
-        Ok((attempt, context))
-    }
-}
-
-/// The outputs a context may carry: every job in `needs` at its declared maximum, each value at the schema's own
-/// bound. A frame past this did not come from a controller this worker talks to, and is refused as a whole.
-fn decode_outputs(wire: Vec<(String, String, String)>) -> Result<Vec<(String, String, String)>> {
+/// Adds a frame of outputs to a context: at most every job in `needs` at its declared maximum, each value at the
+/// schema's own bound. Outputs past this did not come from a controller this worker talks to, and are refused as a
+/// whole.
+fn append_outputs(
+    held: &mut Vec<(String, String, String)>,
+    more: Vec<(String, String, String)>,
+) -> Result<()> {
     use sentinel_protocol::summary::{MAX_OUTPUT_RECORD_BYTES, MAX_OUTPUT_RECORDS};
-    if wire.len() > MAX_LIST_ITEMS * MAX_OUTPUT_RECORDS {
+    if held.len() + more.len() > MAX_LIST_ITEMS * MAX_OUTPUT_RECORDS {
         return Err(Error::Protocol("outputs list"));
     }
-    if wire
+    if more
         .iter()
         .any(|(job, name, value)| job.len() + name.len() + value.len() > MAX_OUTPUT_RECORD_BYTES)
     {
         return Err(Error::Protocol("output size"));
     }
-    Ok(wire)
+    held.extend(more);
+    Ok(())
 }
 
 fn decode_needs(wire: Vec<(String, u8)>) -> Result<Vec<(String, Outcome)>> {
@@ -961,43 +847,11 @@ fn decode_needs(wire: Vec<(String, u8)>) -> Result<Vec<(String, Outcome)>> {
     Ok(needs)
 }
 
-pub(crate) fn context_message(
-    protocol: u16,
-    context: &JobContext,
-    attempt: AttemptId,
-) -> ServerMessage {
-    if protocol >= 16 {
-        let mut wire = context.to_wire4(attempt);
-        wire.base.base.trust = context.trust.for_protocol(protocol).to_u8();
-        ServerMessage::Context4(wire)
-    } else if protocol >= 14 {
-        let mut wire = context.to_wire3(attempt);
-        wire.base.trust = context.trust.for_protocol(protocol).to_u8();
-        ServerMessage::Context3(wire)
-    } else if protocol >= 6 {
-        let mut wire = context.to_wire2(attempt);
-        wire.trust = context.trust.for_protocol(protocol).to_u8();
-        ServerMessage::Context2(wire)
-    } else {
-        ServerMessage::Context(context.to_wire(attempt))
-    }
-}
-
 /// Sends a job's context, its outputs in as many frames as they need: a job that depends on many others can be owed
 /// more of them than one frame holds.
-pub(crate) fn send_context(
-    sender: &Sender,
-    protocol: u16,
-    context: &mut JobContext,
-    attempt: AttemptId,
-) -> Result<()> {
-    let outputs = if protocol >= CONTEXT_OUTPUTS_MIN.0 {
-        std::mem::take(&mut context.outputs)
-    } else {
-        Vec::new()
-    };
-    sender.send(&context_message(protocol, context, attempt))?;
-    let mut outputs = outputs.into_iter().peekable();
+pub fn send_context(sender: &Sender, context: &mut JobContext, attempt: AttemptId) -> Result<()> {
+    sender.send(&ServerMessage::Context(context.to_wire(attempt)))?;
+    let mut outputs = std::mem::take(&mut context.outputs).into_iter().peekable();
     while outputs.peek().is_some() {
         let mut batch = Vec::new();
         let mut bytes = 0;
@@ -1174,15 +1028,9 @@ pub struct Beat {
 }
 
 pub trait SessionHandler: Send + Sync {
-    fn spec_requested(
-        &self,
-        _worker: WorkerId,
-        _attempt: AttemptId,
-        _sender: Sender,
-        _protocol: u16,
-    ) -> bool {
-        false
-    }
+    /// The worker is ready for the attempt's context, source, secrets and spec, which the handler sends through
+    /// `sender` when it has them, or `NoSpec`.
+    fn spec_requested(&self, worker: WorkerId, attempt: AttemptId, sender: Sender);
     fn ping(&self, worker: WorkerId, held: &[AttemptId]) -> Result<Beat>;
     fn acknowledged(&self, worker: WorkerId, attempt: AttemptId, fence: Fence);
     fn declined(&self, worker: WorkerId, attempt: AttemptId, fence: Fence);
@@ -1194,7 +1042,6 @@ pub trait SessionHandler: Send + Sync {
         event: Event,
         summary: Option<Vec<u8>>,
     );
-    fn spec(&self, worker: WorkerId, attempt: AttemptId) -> Option<(JobContext, Vec<u8>)>;
     fn log(&self, worker: WorkerId, attempt: AttemptId, frame: Frame) -> LogVerdict;
     fn log_sync(&self, _worker: WorkerId, _attempt: AttemptId) -> bool {
         true
@@ -1368,7 +1215,7 @@ thread_local! {
 }
 
 impl Sender {
-    pub(crate) fn send<M: Serialize>(&self, message: &M) -> Result<()> {
+    pub fn send<M: Serialize>(&self, message: &M) -> Result<()> {
         self.send_inner(message, false, None)
     }
 
@@ -1392,35 +1239,17 @@ impl Sender {
             let mut scratch = scratch.borrow_mut();
             scratch.clear();
             scratch.extend_from_slice(&[0; 4]);
-            let mut buffer = std::mem::take(&mut *scratch);
-            let outcome = if sensitive {
-                match postcard::to_allocvec(message) {
-                    Err(_) => Err(Error::Protocol("encode")),
-                    Ok(mut payload) => {
-                        buffer.extend_from_slice(&payload);
-                        payload.fill(0);
-                        let len = buffer.len() - 4;
-                        if len > MAX_CONTROL_MESSAGE_BYTES {
-                            Err(Error::Protocol("frame too large"))
-                        } else {
-                            buffer[..4].copy_from_slice(&(len as u32).to_be_bytes());
-                            self.write_frame(&buffer, bound)
-                        }
-                    }
-                }
+            if sensitive {
+                // A buffer that grows leaves its old bytes behind, and nothing wipes those.
+                scratch.reserve(MAX_CONTROL_MESSAGE_BYTES);
+            }
+            let mut buffer = codec::append(message, std::mem::take(&mut *scratch))?;
+            let len = buffer.len() - 4;
+            let outcome = if len > MAX_CONTROL_MESSAGE_BYTES {
+                Err(Error::Protocol("frame too large"))
             } else {
-                let encoded = postcard::to_extend(message, buffer);
-                buffer = match encoded {
-                    Ok(encoded) => encoded,
-                    Err(_) => return Err(Error::Protocol("encode")),
-                };
-                let len = buffer.len() - 4;
-                if len > MAX_CONTROL_MESSAGE_BYTES {
-                    Err(Error::Protocol("frame too large"))
-                } else {
-                    buffer[..4].copy_from_slice(&(len as u32).to_be_bytes());
-                    self.write_frame(&buffer, bound)
-                }
+                buffer[..4].copy_from_slice(&(len as u32).to_be_bytes());
+                self.write_frame(&buffer, bound)
             };
             if sensitive {
                 buffer.fill(0);
@@ -1514,8 +1343,7 @@ impl Receiver {
         if self.plain.len() < 4 + len {
             return Ok(None);
         }
-        let message: M =
-            postcard::from_bytes(&self.plain[4..4 + len]).map_err(|_| Error::Protocol("decode"))?;
+        let message: M = codec::decode(&self.plain[4..4 + len])?;
         if message.is_sensitive() {
             self.plain[..4 + len].fill(0);
         }
@@ -1872,7 +1700,6 @@ pub struct LinkRemote {
     router: Router<CacheAnswer>,
     handoffs: Router<sentinel_protocol::handoff::Part>,
     artifacts: Mutex<Pins>,
-    protocol: u16,
 }
 
 /// The connection each artifact in flight was begun on. The controller keeps an artifact's state with its
@@ -2120,12 +1947,10 @@ impl LinkRemote {
 
     /// Tells the controller of room for `frames` more, or with none that the stream is over.
     fn credit(&self, via: &Sender, attempt: AttemptId, frames: u32) {
-        if self.protocol >= HANDOFF_CREDIT_MIN.0 {
-            let _ = via.send(&ClientMessage::HandoffCredit {
-                attempt: *attempt.as_bytes(),
-                frames,
-            });
-        }
+        let _ = via.send(&ClientMessage::HandoffCredit {
+            attempt: *attempt.as_bytes(),
+            frames,
+        });
     }
 
     fn receive_handoff(
@@ -2239,10 +2064,6 @@ impl sentinel_cache::remote::Remote for LinkRemote {
         deadline: Instant,
         source: &mut dyn Read,
     ) -> std::result::Result<[u8; 32], Refusal> {
-        let at_end = upload.digest == DIGEST_AT_END;
-        if at_end && !self.digest_at_end() {
-            return Err(Refusal::Store);
-        }
         let attempt = AttemptId::from_bytes(upload.attempt).map_err(|_| Refusal::Denied)?;
         let (mut claim, answers) = Claim::register(self, attempt)?;
         claim
@@ -2254,10 +2075,6 @@ impl sentinel_cache::remote::Remote for LinkRemote {
                 claim.terminal = true;
                 return Err(Refusal::from_code(refused.code).unwrap_or(Refusal::Denied));
             }
-            CacheAnswer::End if !at_end => {
-                claim.terminal = true;
-                return Ok(upload.digest);
-            }
             CacheAnswer::Grant(grant) => grant,
             CacheAnswer::End | CacheAnswer::Chunk(_) => return Err(Refusal::Store),
         };
@@ -2265,7 +2082,7 @@ impl sentinel_cache::remote::Remote for LinkRemote {
         let mut skip = start.offset;
         let mut buffer = vec![0u8; MAX_CACHE_CHUNK_BYTES];
         let mut sent = 0u64;
-        let mut hasher = at_end.then(blake3::Hasher::new);
+        let mut hasher = blake3::Hasher::new();
         loop {
             if Instant::now() >= deadline {
                 return Err(Refusal::Aborted);
@@ -2275,9 +2092,7 @@ impl sentinel_cache::remote::Remote for LinkRemote {
                 break;
             }
             let mut piece = &buffer[..read];
-            if let Some(hasher) = hasher.as_mut() {
-                hasher.update(piece);
-            }
+            hasher.update(piece);
             if skip > 0 {
                 let drop = skip.min(piece.len() as u64) as usize;
                 skip -= drop as u64;
@@ -2303,10 +2118,7 @@ impl sentinel_cache::remote::Remote for LinkRemote {
         if sent != upload.total {
             return Err(Refusal::Aborted);
         }
-        let digest = match hasher {
-            Some(hasher) => *hasher.finalize().as_bytes(),
-            None => upload.digest,
-        };
+        let digest = *hasher.finalize().as_bytes();
         claim
             .via
             .send(&ClientMessage::CachePushEnd(End {
@@ -2323,10 +2135,6 @@ impl sentinel_cache::remote::Remote for LinkRemote {
             }
             CacheAnswer::Grant(_) | CacheAnswer::Chunk(_) => Err(Refusal::Store),
         }
-    }
-
-    fn digest_at_end(&self) -> bool {
-        self.protocol >= DIGEST_AT_END_MIN.0
     }
 }
 
@@ -2376,7 +2184,7 @@ impl<'a> Claim<'a> {
 
 impl Drop for Claim<'_> {
     fn drop(&mut self) {
-        if !self.terminal && self.remote.protocol >= CACHE_CANCEL_MIN.0 {
+        if !self.terminal {
             let _ = self.via.send(&ClientMessage::CacheCancel {
                 attempt: *self.attempt.as_bytes(),
             });
@@ -2557,17 +2365,11 @@ impl BulkSession {
         self.tx.clone()
     }
 
-    pub fn serve(
-        &mut self,
-        handler: &dyn SessionHandler,
-        protocol: u16,
-        alive: &dyn Fn() -> bool,
-    ) -> Result<()> {
+    pub fn serve(&mut self, handler: &dyn SessionHandler, alive: &dyn Fn() -> bool) -> Result<()> {
         let mut profiled = true;
         serve_connection(
             handler,
             self.worker,
-            protocol,
             Some(alive),
             &mut profiled,
             Capacity::default(),
@@ -2588,11 +2390,9 @@ impl WorkerSession {
 
     pub fn serve(&mut self, handler: &dyn SessionHandler) -> Result<()> {
         let worker = self.admitted.worker;
-        let protocol = self.admitted.negotiated.protocol.0;
         serve_connection(
             handler,
             worker,
-            protocol,
             None,
             &mut self.profiled,
             self.capacity,
@@ -2602,6 +2402,8 @@ impl WorkerSession {
     }
 }
 
+/// Well below the worker's window (`MAX_UNACKED_LOG_FRAMES`), so a full window never waits for an acknowledgement that
+/// is held back here.
 const LOG_SYNC_FRAMES: usize = 64;
 
 fn flush_log_acks(
@@ -2680,7 +2482,6 @@ fn send_artifact_verdict(
 fn serve_connection(
     handler: &dyn SessionHandler,
     worker: WorkerId,
-    protocol: u16,
     bulk: Option<&dyn Fn() -> bool>,
     profiled: &mut bool,
     capacity: Capacity,
@@ -2693,7 +2494,7 @@ fn serve_connection(
         worker,
         attempts: HashMap::new(),
     };
-    let mut handoffs = Handoffs::new(tx.clone(), protocol);
+    let mut handoffs = Handoffs::new(tx.clone());
     let mut uploads: HashMap<AttemptId, (sentinel_cache::remote::Receiving, Instant)> =
         HashMap::new();
     let transfers = Arc::new(AtomicUsize::new(0));
@@ -2753,9 +2554,6 @@ fn serve_connection(
                 if !control {
                     return Err(Error::Protocol("control message on bulk"));
                 }
-                if protocol < RUNNER_MIN.0 {
-                    return Err(Error::Protocol("runner ack needs protocol 13"));
-                }
                 let lease = RunnerLeaseId::from_bytes(lease).map_err(|_| Error::Protocol("id"))?;
                 handler.runner_acked(worker, lease, accepted);
             }
@@ -2803,53 +2601,7 @@ fn serve_connection(
             }
             ClientMessage::NeedSpec { attempt } => {
                 let id = AttemptId::from_bytes(attempt).map_err(|_| Error::Protocol("id"))?;
-                if handler.spec_requested(worker, id, tx.clone(), protocol) {
-                    continue;
-                }
-                if protocol < 3 {
-                    tx.send(&ServerMessage::NoSpec { attempt })?;
-                    continue;
-                }
-                match handler.spec(worker, id) {
-                    Some((mut context, bytes)) if bytes.len() <= MAX_SPEC_BYTES => {
-                        let requires_secrets = sentinel_pipeline::RunSpec::decode(&bytes)
-                            .ok()
-                            .is_some_and(|spec| {
-                                spec.pipeline
-                                    .jobs
-                                    .iter()
-                                    .find(|job| job.name == context.job_name)
-                                    .is_some_and(|job| job.spec.requires_secret_delivery())
-                            });
-                        if requires_secrets {
-                            tx.send(&ServerMessage::NoSpec { attempt })?;
-                            continue;
-                        }
-                        send_context(tx, protocol, &mut context, id)?;
-                        if let Some(access) = context.source {
-                            tx.send(&ServerMessage::Source { attempt, access })?;
-                        }
-                        let chunks = bytes.chunks(SPEC_CHUNK_BYTES);
-                        let count = chunks.len().max(1);
-                        if bytes.is_empty() {
-                            tx.send(&ServerMessage::Spec {
-                                attempt,
-                                seq: 0,
-                                last: true,
-                                bytes: Vec::new(),
-                            })?;
-                        }
-                        for (seq, chunk) in chunks.enumerate() {
-                            tx.send(&ServerMessage::Spec {
-                                attempt,
-                                seq: seq as u32,
-                                last: seq + 1 == count,
-                                bytes: chunk.to_vec(),
-                            })?;
-                        }
-                    }
-                    _ => tx.send(&ServerMessage::NoSpec { attempt })?,
-                }
+                handler.spec_requested(worker, id, tx.clone());
             }
             ClientMessage::Log {
                 attempt,
@@ -2907,10 +2659,9 @@ fn serve_connection(
                 }
                 let id = AttemptId::from_bytes(attempt).map_err(|_| Error::Protocol("id"))?;
                 match handler.log_end(worker, id, last_seq, &gaps) {
-                    LogVerdict::Acked(_) if protocol >= 5 => {
+                    LogVerdict::Acked(_) => {
                         tx.send(&ServerMessage::LogEndAck { attempt })?;
                     }
-                    LogVerdict::Acked(_) => {}
                     LogVerdict::Refused => {
                         tx.send(&ServerMessage::LogRefused { attempt })?;
                     }
@@ -2927,9 +2678,6 @@ fn serve_connection(
                 handler.abandoned(worker, attempt, Fence(fence));
             }
             ClientMessage::ArtifactBegin { attempt, name } => {
-                if protocol < 4 {
-                    return Err(Error::Protocol("artifact needs protocol 4"));
-                }
                 if name.is_empty() || name.len() > MAX_ARTIFACT_NAME_BYTES {
                     return Err(Error::Protocol("artifact name"));
                 }
@@ -3036,9 +2784,6 @@ fn serve_connection(
                 entries,
                 last,
             } => {
-                if protocol < DIGEST_FIRST_MIN.0 {
-                    return Err(Error::Protocol("artifact offer needs protocol 12"));
-                }
                 let id = attempt_id(attempt)?;
                 if let Some(what) = Offered::invalid(&entries, "") {
                     return Err(Error::Protocol(what));
@@ -3073,12 +2818,6 @@ fn serve_connection(
                 if !control {
                     return Err(Error::Protocol("control message on bulk"));
                 }
-                if protocol < PROFILE_MIN.0 {
-                    return Err(Error::Protocol("profile needs protocol 7"));
-                }
-                if *profiled && protocol < CACHE_CANCEL_MIN.0 {
-                    return Err(Error::Protocol("second profile"));
-                }
                 if let Some(what) = profile.invalid() {
                     return Err(Error::Protocol(what));
                 }
@@ -3088,9 +2827,6 @@ fn serve_connection(
             ClientMessage::Transport(stats) => {
                 if !control {
                     return Err(Error::Protocol("control message on bulk"));
-                }
-                if protocol < PROFILE_MIN.0 {
-                    return Err(Error::Protocol("transport needs protocol 7"));
                 }
                 handler.transport(worker, &stats);
             }
@@ -3102,9 +2838,6 @@ fn serve_connection(
                 }));
             }
             ClientMessage::CacheNeed(need) => {
-                if protocol < PROFILE_MIN.0 {
-                    return Err(Error::Protocol("cache needs protocol 7"));
-                }
                 let attempt = need.attempt;
                 match handler.cache_need(worker, &need) {
                     None => send_cache_refused(tx, attempt, Refusal::Denied)?,
@@ -3150,9 +2883,6 @@ fn serve_connection(
                 from,
                 artifact,
             } => {
-                if protocol < sentinel_protocol::negotiate::HANDOFF_MIN.0 {
-                    return Err(Error::Protocol("handoff needs protocol 14"));
-                }
                 let Some(attempt) = well_formed_attempt(&attempt) else {
                     continue;
                 };
@@ -3165,25 +2895,15 @@ fn serve_connection(
                 handoffs.start(attempt, plan);
             }
             ClientMessage::HandoffCredit { attempt, frames } => {
-                if protocol < HANDOFF_CREDIT_MIN.0 {
-                    return Err(Error::Protocol("handoff credit needs protocol 20"));
-                }
                 if let Some(attempt) = well_formed_attempt(&attempt) {
                     handoffs.credit(attempt, frames);
                 }
             }
             ClientMessage::CacheOffer(upload) => {
-                if protocol < PROFILE_MIN.0 {
-                    return Err(Error::Protocol("cache needs protocol 7"));
-                }
                 let attempt = upload.attempt;
                 let id = attempt_id(attempt)?;
                 if uploads.contains_key(&id) || uploads.len() >= MAX_CACHE_TRANSFERS {
                     send_cache_refused(tx, attempt, Refusal::Busy)?;
-                    continue;
-                }
-                if upload.digest == DIGEST_AT_END && protocol < DIGEST_AT_END_MIN.0 {
-                    send_cache_refused(tx, attempt, Refusal::Store)?;
                     continue;
                 }
                 match handler.cache_offer(worker, &upload) {
@@ -3193,13 +2913,7 @@ fn serve_connection(
                         &upload,
                         handler.cache_budget(),
                     ) {
-                        Ok(None) => {
-                            tx.send(&ServerMessage::CacheEnd(End {
-                                attempt,
-                                digest: upload.digest,
-                            }))?;
-                        }
-                        Ok(Some(receiving)) => {
+                        Ok(receiving) => {
                             tx.send(&ServerMessage::CacheGrant(receiving.grant(&upload)))?;
                             uploads.insert(id, (receiving, Instant::now()));
                         }
@@ -3208,9 +2922,6 @@ fn serve_connection(
                 }
             }
             ClientMessage::CachePush(push) => {
-                if protocol < PROFILE_MIN.0 {
-                    return Err(Error::Protocol("cache needs protocol 7"));
-                }
                 let attempt = push.attempt;
                 let Some(id) = well_formed_attempt(&attempt) else {
                     send_cache_refused(tx, attempt, Refusal::Store)?;
@@ -3229,9 +2940,6 @@ fn serve_connection(
                 }
             }
             ClientMessage::CachePushEnd(end) => {
-                if protocol < PROFILE_MIN.0 {
-                    return Err(Error::Protocol("cache needs protocol 7"));
-                }
                 let attempt = end.attempt;
                 let digest = end.digest;
                 let Some(id) = well_formed_attempt(&attempt) else {
@@ -3250,9 +2958,6 @@ fn serve_connection(
                 }
             }
             ClientMessage::CacheCancel { attempt } => {
-                if protocol < CACHE_CANCEL_MIN.0 {
-                    return Err(Error::Protocol("cache cancel needs protocol 8"));
-                }
                 let Some(id) = well_formed_attempt(&attempt) else {
                     continue;
                 };
@@ -3355,21 +3060,14 @@ struct HandoffQueue {
 /// The handoffs one connection streams; they end with it.
 struct Handoffs {
     sender: Sender,
-    window: u32,
     live: HashMap<AttemptId, Arc<Flow>>,
     queue: Arc<Mutex<HandoffQueue>>,
 }
 
 impl Handoffs {
-    fn new(sender: Sender, protocol: u16) -> Self {
+    fn new(sender: Sender) -> Self {
         Self {
             sender,
-            // A session without credit is sent the whole artifact at once.
-            window: if protocol >= HANDOFF_CREDIT_MIN.0 {
-                HANDOFF_WINDOW
-            } else {
-                u32::MAX
-            },
             live: HashMap::new(),
             queue: Arc::default(),
         }
@@ -3378,7 +3076,7 @@ impl Handoffs {
     fn start(&mut self, attempt: AttemptId, plan: PlannedHandoff) {
         let flow = Arc::new(Flow {
             credit: Mutex::new(Credit {
-                frames: self.window,
+                frames: HANDOFF_WINDOW,
                 ended: false,
             }),
             granted: Condvar::new(),
@@ -3749,7 +3447,6 @@ pub fn connect(
                 router: Router::default(),
                 handoffs: Router::default(),
                 artifacts: Mutex::default(),
-                protocol: negotiated.protocol.0,
             }),
             transport: None,
             load_source: None,
@@ -3768,8 +3465,6 @@ pub fn connect(
         | ServerMessage::Spec { .. }
         | ServerMessage::NoSpec { .. }
         | ServerMessage::Context(_)
-        | ServerMessage::Context2(_)
-        | ServerMessage::Context3(_)
         | ServerMessage::Source { .. }
         | ServerMessage::CheckoutSource { .. }
         | ServerMessage::LogAck { .. }
@@ -3787,7 +3482,6 @@ pub fn connect(
         | ServerMessage::SecretChunk { .. }
         | ServerMessage::Handoff { .. }
         | ServerMessage::Cancel { .. }
-        | ServerMessage::Context4(_)
         | ServerMessage::ContextOutputs { .. } => Err(Error::Protocol("message before welcome")),
     }
 }
@@ -3795,9 +3489,8 @@ pub fn connect(
 #[derive(Clone)]
 pub struct Reporter {
     control: Sender,
-    bulk: Option<Arc<LinkRemote>>,
+    remote: Arc<LinkRemote>,
     remote_cache: bool,
-    protocol: u16,
 }
 
 impl Reporter {
@@ -3806,36 +3499,14 @@ impl Reporter {
     }
 
     fn bulk_routed(&self, message: &impl Serialize) -> Result<Route> {
-        match &self.bulk {
-            Some(remote) => remote.send(message),
-            None => self.control.send(message).map(|()| Route::default()),
-        }
-    }
-
-    fn begin_artifact(
-        &self,
-        attempt: AttemptId,
-        name: &str,
-        message: &ClientMessage,
-    ) -> Result<()> {
-        match &self.bulk {
-            Some(remote) => remote.begin_artifact(attempt, name, message),
-            None => self.control.send(message),
-        }
-    }
-
-    fn send_artifact(&self, attempt: AttemptId, message: &ClientMessage) -> Result<()> {
-        match &self.bulk {
-            Some(remote) => remote.send_artifact(attempt, message),
-            None => self.control.send(message),
-        }
+        self.remote.send(message)
     }
 
     pub fn route(&self) -> Route {
-        self.bulk.as_ref().map(|r| r.route()).unwrap_or_default()
+        self.remote.route()
     }
 
-    /// Fetches one handoff artifact from the controller into `sink`; a session without a bulk channel has none.
+    /// Fetches one handoff artifact from the controller into `sink`.
     pub fn fetch_handoff(
         &self,
         attempt: AttemptId,
@@ -3844,22 +3515,13 @@ impl Reporter {
         deadline: Instant,
         sink: &mut dyn HandoffSink,
     ) -> std::result::Result<(), HandoffError> {
-        if self.protocol < sentinel_protocol::negotiate::HANDOFF_MIN.0 {
-            return Err(HandoffError::Aborted);
-        }
-        match &self.bulk {
-            Some(remote) => remote.fetch_handoff(attempt, from, artifact, deadline, sink),
-            None => Err(HandoffError::Aborted),
-        }
+        self.remote
+            .fetch_handoff(attempt, from, artifact, deadline, sink)
     }
 
     pub fn remote_cache(&self) -> Option<Arc<dyn sentinel_cache::remote::Remote>> {
-        if !self.remote_cache {
-            return None;
-        }
-        self.bulk
-            .as_ref()
-            .map(|remote| Arc::clone(remote) as Arc<dyn sentinel_cache::remote::Remote>)
+        self.remote_cache
+            .then(|| Arc::clone(&self.remote) as Arc<dyn sentinel_cache::remote::Remote>)
     }
 
     pub fn report(&self, attempt: AttemptId, fence: Fence, event: Event) -> Result<()> {
@@ -3929,10 +3591,6 @@ impl Reporter {
         })
     }
 
-    pub fn protocol(&self) -> u16 {
-        self.protocol
-    }
-
     pub fn abandon(&self, attempt: AttemptId, fence: Fence) -> Result<()> {
         self.control.send(&ClientMessage::Abandon {
             attempt: *attempt.as_bytes(),
@@ -3948,23 +3606,11 @@ impl Reporter {
         })
     }
 
-    pub fn artifacts(&self) -> bool {
-        self.protocol >= 4
-    }
-
-    /// Whether this session may offer digests before bodies; a body below protocol 12 is the only way to publish.
-    pub fn digests(&self) -> bool {
-        self.protocol >= DIGEST_FIRST_MIN.0
-    }
-
     pub fn artifact_begin(&self, attempt: AttemptId, name: &str) -> Result<()> {
-        if self.protocol < 4 {
-            return Err(Error::Protocol("artifact needs protocol 4"));
-        }
         if name.is_empty() || name.len() > MAX_ARTIFACT_NAME_BYTES {
             return Err(Error::Protocol("artifact name"));
         }
-        self.begin_artifact(
+        self.remote.begin_artifact(
             attempt,
             name,
             &ClientMessage::ArtifactBegin {
@@ -3983,16 +3629,13 @@ impl Reporter {
         entries: &[Offered],
         last: bool,
     ) -> Result<()> {
-        if self.protocol < DIGEST_FIRST_MIN.0 {
-            return Err(Error::Protocol("artifact offer needs protocol 12"));
-        }
         if name.is_empty() || name.len() > MAX_ARTIFACT_NAME_BYTES {
             return Err(Error::Protocol("artifact name"));
         }
         if let Some(what) = Offered::invalid(entries, "") {
             return Err(Error::Protocol(what));
         }
-        self.send_artifact(
+        self.remote.send_artifact(
             attempt,
             &ClientMessage::ArtifactOffer {
                 attempt: *attempt.as_bytes(),
@@ -4007,7 +3650,7 @@ impl Reporter {
         if path.is_empty() || path.len() > MAX_ARTIFACT_PATH_BYTES || len > MAX_ARTIFACT_BYTES {
             return Err(Error::Protocol("artifact file"));
         }
-        self.send_artifact(
+        self.remote.send_artifact(
             attempt,
             &ClientMessage::ArtifactFile {
                 attempt: *attempt.as_bytes(),
@@ -4022,7 +3665,7 @@ impl Reporter {
         if bytes.len() > MAX_ARTIFACT_CHUNK_BYTES {
             return Err(Error::Protocol("artifact chunk"));
         }
-        self.send_artifact(
+        self.remote.send_artifact(
             attempt,
             &ClientMessage::ArtifactData {
                 attempt: *attempt.as_bytes(),
@@ -4033,7 +3676,7 @@ impl Reporter {
     }
 
     pub fn artifact_end(&self, attempt: AttemptId, name: &str) -> Result<()> {
-        self.send_artifact(
+        self.remote.send_artifact(
             attempt,
             &ClientMessage::ArtifactEnd {
                 attempt: *attempt.as_bytes(),
@@ -4048,19 +3691,15 @@ impl Reporter {
     }
 
     pub fn artifact_absent(&self, attempt: AttemptId, name: &str, reason: u8) -> Result<()> {
-        if self.protocol < 4 {
-            return Err(Error::Protocol("artifact needs protocol 4"));
-        }
         let message = ClientMessage::ArtifactAbsent {
             attempt: *attempt.as_bytes(),
             name: name.to_string(),
             reason,
         };
-        match &self.bulk {
-            Some(remote) if remote.pinned(attempt, name).is_none() => {
-                remote.begin_artifact(attempt, name, &message)
-            }
-            _ => self.send_artifact(attempt, &message),
+        if self.remote.pinned(attempt, name).is_none() {
+            self.remote.begin_artifact(attempt, name, &message)
+        } else {
+            self.remote.send_artifact(attempt, &message)
         }
     }
 }
@@ -4139,9 +3778,6 @@ impl Link {
     }
 
     pub fn send_profile(&mut self, profile: &Profile) -> Result<()> {
-        if self.negotiated.protocol.0 < PROFILE_MIN.0 {
-            return Ok(());
-        }
         if let Some(what) = profile.invalid() {
             return Err(Error::Protocol(what));
         }
@@ -4155,9 +3791,6 @@ impl Link {
     }
 
     fn refresh_profile(&mut self, executor: &dyn Executor) -> Result<()> {
-        if self.negotiated.protocol.0 < CACHE_CANCEL_MIN.0 {
-            return Ok(());
-        }
         let availability = executor
             .availability()
             .filter(|(version, _)| *version != self.availability_sent);
@@ -4204,9 +3837,6 @@ impl Link {
     }
 
     pub fn report_transport(&mut self, stats: &TransportStats) -> Result<()> {
-        if self.negotiated.protocol.0 < PROFILE_MIN.0 {
-            return Ok(());
-        }
         self.transport = Some(stats.clone());
         self.tx.send(&ClientMessage::Transport(stats.clone()))
     }
@@ -4223,14 +3853,14 @@ impl Link {
         self.remote_cache = enabled;
     }
 
-    pub fn bulk_dialer(&self) -> Option<BulkDialer> {
-        (self.negotiated.protocol.0 >= PROFILE_MIN.0).then(|| BulkDialer {
+    pub fn bulk_dialer(&self) -> BulkDialer {
+        BulkDialer {
             addr: self.addr,
             host: self.host.clone(),
             client: self.client.clone(),
             worker: self.worker,
             remote: Arc::clone(&self.remote),
-        })
+        }
     }
 
     fn ping(&mut self, executor: &dyn Executor) -> Result<()> {
@@ -4316,9 +3946,7 @@ impl Link {
             }
             ServerMessage::Offer(wire) => {
                 let offer = Offer::from_wire(wire)?;
-                if self.negotiated.protocol.0 >= 10 {
-                    self.remote.set_fence(offer.attempt, offer.fence);
-                }
+                self.remote.set_fence(offer.attempt, offer.fence);
                 let seen = &mut state.seen;
                 let take = if seen.insert(offer.attempt) {
                     executor.offered(&offer)
@@ -4337,9 +3965,6 @@ impl Link {
                 Ok(false)
             }
             ServerMessage::Prefetch { images } => {
-                if self.negotiated.protocol.0 < PREFETCH_MIN.0 {
-                    return Err(Error::Protocol("prefetch needs protocol 9"));
-                }
                 if images.len() > MAX_PREFETCH_IMAGES
                     || images
                         .iter()
@@ -4351,9 +3976,6 @@ impl Link {
                 Ok(false)
             }
             ServerMessage::Cancel { attempts } => {
-                if self.negotiated.protocol.0 < CANCEL_PUSH_MIN.0 {
-                    return Err(Error::Protocol("cancel push needs protocol 11"));
-                }
                 if attempts.is_empty() || attempts.len() > MAX_CANCEL_PUSH {
                     return Err(Error::Protocol("cancel push"));
                 }
@@ -4363,9 +3985,6 @@ impl Link {
                 Ok(false)
             }
             ServerMessage::RunnerOffer(wire) => {
-                if self.negotiated.protocol.0 < RUNNER_MIN.0 {
-                    return Err(Error::Protocol("runner offer needs protocol 13"));
-                }
                 if wire.class.len() > 40 || wire.cpu_millis == 0 || wire.memory_bytes == 0 {
                     return Err(Error::Protocol("runner lease"));
                 }
@@ -4377,9 +3996,6 @@ impl Link {
                 Ok(false)
             }
             ServerMessage::RunnerConfig { lease, config } => {
-                if self.negotiated.protocol.0 < RUNNER_MIN.0 {
-                    return Err(Error::Protocol("runner configuration needs protocol 13"));
-                }
                 if config.is_empty() || config.len() > MAX_RUNNER_CONFIG_BYTES {
                     return Err(Error::Protocol("runner configuration"));
                 }
@@ -4387,9 +4003,6 @@ impl Link {
                 Ok(false)
             }
             ServerMessage::RunnerStop { leases } => {
-                if self.negotiated.protocol.0 < RUNNER_MIN.0 {
-                    return Err(Error::Protocol("runner stop needs protocol 13"));
-                }
                 if leases.is_empty() || leases.len() > MAX_LIST_ITEMS {
                     return Err(Error::Protocol("runner stop list"));
                 }
@@ -4416,9 +4029,8 @@ impl Link {
     pub fn run(&mut self, executor: &dyn Executor, mut until: impl FnMut() -> bool) -> Result<()> {
         executor.attached(Reporter {
             control: self.tx.clone(),
-            bulk: (self.negotiated.protocol.0 >= PROFILE_MIN.0).then(|| Arc::clone(&self.remote)),
-            remote_cache: self.remote_cache && self.negotiated.protocol.0 >= PROFILE_MIN.0,
-            protocol: self.negotiated.protocol.0,
+            remote: Arc::clone(&self.remote),
+            remote_cache: self.remote_cache,
         });
         let outcome = self.serve(executor, &mut until);
         if outcome.is_err() {
@@ -4460,9 +4072,7 @@ impl Link {
                 awaiting = None;
                 let held = executor.held();
                 state.seen.retain(|a| held.contains(a));
-                if self.negotiated.protocol.0 >= 10 {
-                    self.remote.retain_fences(&held);
-                }
+                self.remote.retain_fences(&held);
             }
         }
         self.tx.send(&ClientMessage::Bye)
@@ -4516,9 +4126,6 @@ fn handle_bulk_message(
             fence,
             length,
         } => {
-            if remote.protocol < 10 {
-                return Err(Error::Protocol("secret delivery needs protocol 10"));
-            }
             let attempt = AttemptId::from_bytes(attempt).map_err(|_| Error::Protocol("id"))?;
             let length = length as usize;
             if length == 0
@@ -4553,9 +4160,6 @@ fn handle_bulk_message(
             last,
             bytes,
         } => {
-            if remote.protocol < 10 {
-                return Err(Error::Protocol("secret delivery needs protocol 10"));
-            }
             let attempt = AttemptId::from_bytes(attempt).map_err(|_| Error::Protocol("id"))?;
             if bytes.len() > SPEC_CHUNK_BYTES {
                 return Err(Error::Protocol("secret chunk size"));
@@ -4581,12 +4185,10 @@ fn handle_bulk_message(
                 if assembly.bytes.len() != assembly.length {
                     return Err(Error::Protocol("secret bundle incomplete"));
                 }
-                let bundle: sentinel_protocol::secrets::DeliveryBundle =
-                    postcard::from_bytes(assembly.bytes.as_slice())
-                        .map_err(|_| Error::Protocol("secret bundle encoding"))?;
-                if !bundle.valid() || bundle.is_empty() {
-                    return Err(Error::Protocol("secret bundle invalid"));
-                }
+                let bundle =
+                    sentinel_protocol::secrets::DeliveryBundle::decode(assembly.bytes.as_slice())
+                        .filter(|bundle| !bundle.is_empty())
+                        .ok_or(Error::Protocol("secret bundle invalid"))?;
                 state
                     .secret_bundles
                     .insert(attempt, (bundle, assembly.length));
@@ -4598,26 +4200,13 @@ fn handle_bulk_message(
             let (attempt, context) = JobContext::from_wire(wire)?;
             state.contexts.insert(attempt, context);
         }
-        ServerMessage::Context2(wire) => {
-            let (attempt, context) = JobContext::from_wire2(wire)?;
-            state.contexts.insert(attempt, context);
-        }
-        ServerMessage::Context3(wire) => {
-            let (attempt, context) = JobContext::from_wire3(wire)?;
-            state.contexts.insert(attempt, context);
-        }
-        ServerMessage::Context4(wire) => {
-            let (attempt, context) = JobContext::from_wire4(wire)?;
-            state.contexts.insert(attempt, context);
-        }
         ServerMessage::ContextOutputs { attempt, outputs } => {
             let attempt = AttemptId::from_bytes(attempt).map_err(|_| Error::Protocol("id"))?;
             let context = state
                 .contexts
                 .get_mut(&attempt)
                 .ok_or(Error::Protocol("outputs without context"))?;
-            context.outputs.extend(outputs);
-            context.outputs = decode_outputs(std::mem::take(&mut context.outputs))?;
+            append_outputs(&mut context.outputs, outputs)?;
         }
         ServerMessage::Handoff { attempt, part } => {
             let attempt = AttemptId::from_bytes(attempt).map_err(|_| Error::Protocol("id"))?;
@@ -4894,7 +4483,8 @@ pub fn host_id() -> [u8; 16] {
     )
 }
 
-/// `host_id` over already-read machine and boot ids.
+/// The boot id tells a cloned image, which kept its `machine-id`, from the original. Without either file the worker
+/// states no host and is accounted for alone.
 pub fn host_id_from(machine: Option<&str>, boot: Option<&str>) -> [u8; 16] {
     let mut out = [0u8; 16];
     let digest = match (machine, boot) {
@@ -4925,6 +4515,10 @@ pub fn listen(addr: SocketAddr) -> Result<TcpListener> {
 mod tests {
     use super::*;
 
+    fn encoded<M: Serialize>(message: &M) -> Result<Vec<u8>> {
+        codec::append(message, Vec::new())
+    }
+
     #[test]
     fn an_announced_heartbeat_interval_is_clamped() {
         assert_eq!(clamp_heartbeat(0), HEARTBEAT_MIN_INTERVAL);
@@ -4953,8 +4547,7 @@ mod tests {
         assert_eq!(one, host_id_from(machine, Some("boot-a")));
         // A clone keeps the machine id but boots its own kernel.
         assert_ne!(one, host_id_from(machine, Some("boot-b")));
-        // A machine id alone is the key older workers stated; a boot id alone covers a container with no
-        // machine id, and the two never collide with each other or with the joined key.
+        // A container may show only one of the two, and neither alone collides with the other or with the joined key.
         let keys = [
             one,
             host_id_from(machine, None),
@@ -5061,7 +4654,6 @@ mod tests {
             router: Router::default(),
             handoffs: Router::default(),
             artifacts: Mutex::default(),
-            protocol: CACHE_CANCEL_MIN.0,
         };
         let cancel = ClientMessage::CacheCancel { attempt: [3; 16] };
         let (first, _first_peer) = tls_pair();
@@ -5087,13 +4679,13 @@ mod tests {
     fn a_borrowed_cache_push_encodes_exactly_like_the_owned_message() {
         let attempt = AttemptId::new();
         let bytes: Vec<u8> = (0..MAX_CACHE_CHUNK_BYTES as u32).map(|i| i as u8).collect();
-        let owned = postcard::to_allocvec(&ClientMessage::CachePush(Push {
+        let owned = encoded(&ClientMessage::CachePush(Push {
             attempt: *attempt.as_bytes(),
             offset: 3 << 33,
             bytes: bytes.clone(),
         }))
         .unwrap();
-        let borrowed = postcard::to_allocvec(&PushRef {
+        let borrowed = encoded(&PushRef {
             attempt: attempt.as_bytes(),
             offset: 3 << 33,
             bytes: &bytes,
@@ -5101,7 +4693,7 @@ mod tests {
         .unwrap();
         assert_eq!(owned, borrowed);
         assert!(matches!(
-            postcard::from_bytes::<ClientMessage>(&borrowed).unwrap(),
+            codec::decode::<ClientMessage>(&borrowed).unwrap(),
             ClientMessage::CachePush(push) if push.offset == 3 << 33 && push.bytes == bytes
         ));
     }
@@ -5110,7 +4702,7 @@ mod tests {
     fn a_borrowed_log_frame_encodes_exactly_like_the_owned_message() {
         let attempt = AttemptId::new();
         let bytes = vec![7u8; 300];
-        let owned = postcard::to_allocvec(&ClientMessage::Log {
+        let owned = encoded(&ClientMessage::Log {
             attempt: *attempt.as_bytes(),
             seq: 1 << 40,
             step: 3,
@@ -5118,7 +4710,7 @@ mod tests {
             bytes: bytes.clone(),
         })
         .unwrap();
-        let borrowed = postcard::to_allocvec(&LogRef {
+        let borrowed = encoded(&LogRef {
             attempt: attempt.as_bytes(),
             seq: 1 << 40,
             step: 3,
@@ -5128,7 +4720,7 @@ mod tests {
         .unwrap();
         assert_eq!(owned, borrowed);
         assert!(matches!(
-            postcard::from_bytes::<ClientMessage>(&borrowed).unwrap(),
+            codec::decode::<ClientMessage>(&borrowed).unwrap(),
             ClientMessage::Log { seq, .. } if seq == 1 << 40
         ));
     }
@@ -5305,7 +4897,7 @@ mod tests {
         assert_eq!(Offer::from_wire(wire).unwrap(), expected);
     }
 
-    fn context(tenant: Option<TenantId>, trust: Trust) -> JobContext {
+    fn context(trust: Trust) -> JobContext {
         JobContext {
             outputs: Vec::new(),
             source: None,
@@ -5326,160 +4918,58 @@ mod tests {
             },
             cancelled: false,
             needs: vec![("build".to_string(), Outcome::Passed)],
-            tenant,
+            tenant: TenantId::new(),
             trust,
             reuse_fresh: false,
         }
     }
 
     #[test]
-    fn context2_round_trip_keeps_tenant_and_trust() {
+    fn a_context_survives_the_wire_without_its_outputs() {
         let attempt = AttemptId::new();
-        let tenant = TenantId::new();
         for trust in Trust::ALL {
-            let expected = context(Some(tenant), trust);
-            let (decoded_attempt, decoded) =
-                JobContext::from_wire2(expected.to_wire2(attempt)).unwrap();
-            assert_eq!(decoded_attempt, attempt);
-            assert_eq!(decoded, expected);
-        }
-    }
-
-    #[test]
-    fn unprotected_jobs_downgrade_for_older_peers() {
-        let job = context(None, Trust::Unprotected);
-        for (protocol, want) in [
-            (8u16, Trust::Unprotected),
-            (7, Trust::PullRequest),
-            (6, Trust::PullRequest),
-        ] {
-            let ServerMessage::Context2(wire) = context_message(protocol, &job, AttemptId::new())
-            else {
-                panic!("protocol {protocol} sends Context2");
+            let expected = JobContext {
+                reuse_fresh: true,
+                ..context(trust)
             };
-            assert_eq!(wire.trust, want.to_u8(), "protocol {protocol}");
+            let sent = JobContext {
+                outputs: vec![("build".into(), "version".into(), "1.2.3".into())],
+                ..expected.clone()
+            };
+            let bytes = encoded(&ServerMessage::Context(sent.to_wire(attempt))).unwrap();
+            let ServerMessage::Context(wire) = codec::decode(&bytes).unwrap() else {
+                panic!("a context decodes as one");
+            };
+            assert_eq!(JobContext::from_wire(wire).unwrap(), (attempt, expected));
         }
     }
 
     #[test]
-    fn context2_absent_tenant_stays_absent() {
-        let (.., decoded) =
-            JobContext::from_wire2(context(None, Trust::PullRequest).to_wire2(AttemptId::new()))
-                .unwrap();
-        assert_eq!(decoded.tenant, None);
-        assert_eq!(decoded.trust, Trust::PullRequest);
-    }
-
-    #[test]
-    fn context2_rejects_unknown_trust_code() {
+    fn a_context_with_an_unknown_trust_code_or_too_many_needs_is_refused() {
         let attempt = AttemptId::new();
         for bad in [3u8, 9, 255] {
-            let mut wire = context(Some(TenantId::new()), Trust::Protected).to_wire2(attempt);
+            let mut wire = context(Trust::Protected).to_wire(attempt);
             wire.trust = bad;
-            assert!(
-                JobContext::from_wire2(wire).is_err(),
-                "trust {bad} must not decode"
-            );
+            assert!(JobContext::from_wire(wire).is_err(), "trust {bad}");
         }
-    }
-
-    #[test]
-    fn context2_rejects_oversized_needs() {
-        let mut wire = context(None, Trust::Protected).to_wire2(AttemptId::new());
+        let mut wire = context(Trust::Protected).to_wire(attempt);
         wire.needs = vec![("x".to_string(), 0); MAX_LIST_ITEMS + 1];
-        assert!(JobContext::from_wire2(wire).is_err());
+        assert!(JobContext::from_wire(wire).is_err());
     }
 
     #[test]
-    fn context_v5_decode_defaults_to_pr_scope() {
-        let wire_attempt = AttemptId::new();
-        let (attempt, decoded) = JobContext::from_wire(
-            context(Some(TenantId::new()), Trust::Protected).to_wire(wire_attempt),
-        )
-        .unwrap();
-        assert_eq!(attempt, wire_attempt);
-        assert_eq!(decoded.tenant, None);
-        assert_eq!(decoded.trust, Trust::PullRequest);
-        assert_eq!(decoded.needs, vec![("build".to_string(), Outcome::Passed)]);
-    }
-
-    #[test]
-    fn context_message_follows_the_negotiated_protocol() {
-        let attempt = AttemptId::new();
-        let context = context(Some(TenantId::new()), Trust::Protected);
-        for protocol in 1..=5 {
-            assert!(
-                matches!(
-                    context_message(protocol, &context, attempt),
-                    ServerMessage::Context(_)
-                ),
-                "protocol {protocol}"
-            );
-        }
-        assert!(matches!(
-            context_message(6, &context, attempt),
-            ServerMessage::Context2(_)
-        ));
-        assert!(matches!(
-            context_message(7, &context, attempt),
-            ServerMessage::Context2(_)
-        ));
-        assert!(matches!(
-            context_message(13, &context, attempt),
-            ServerMessage::Context2(_)
-        ));
-        assert!(
-            matches!(
-                context_message(14, &context, attempt),
-                ServerMessage::Context3(_)
-            ),
-            "protocol 14 carries the dependencies' declared outputs"
-        );
-    }
-
-    #[test]
-    fn a_context_past_the_output_bounds_is_refused_by_the_worker() {
+    fn outputs_past_their_bounds_are_refused_by_the_worker() {
         use sentinel_protocol::summary::{MAX_OUTPUT_RECORD_BYTES, MAX_OUTPUT_RECORDS};
-        let attempt = AttemptId::new();
-        let mut context = context(Some(TenantId::new()), Trust::Protected);
-        context.outputs = vec![("build".into(), "version".into(), "1.2.3".into())];
-        let ServerMessage::Context3(wire) = context_message(14, &context, attempt) else {
-            panic!("protocol 14 sends Context3");
-        };
-        let (decoded_attempt, decoded) = JobContext::from_wire3(wire).unwrap();
-        assert_eq!(decoded_attempt, attempt);
-        assert_eq!(decoded.outputs, context.outputs);
-
-        let too_big = vec![(
-            "build".to_owned(),
-            "version".to_owned(),
-            "v".repeat(MAX_OUTPUT_RECORD_BYTES),
-        )];
-        assert!(decode_outputs(too_big).is_err(), "one value past its bound");
-        let too_many: Vec<(String, String, String)> = (0..MAX_LIST_ITEMS * MAX_OUTPUT_RECORDS + 1)
-            .map(|i| ("build".to_owned(), format!("n{i}"), "v".to_owned()))
+        let output = |name: String, value: String| ("build".to_owned(), name, value);
+        let mut held = Vec::new();
+        let too_big = output("version".into(), "v".repeat(MAX_OUTPUT_RECORD_BYTES));
+        assert!(append_outputs(&mut held, vec![too_big]).is_err());
+        let most: Vec<_> = (0..MAX_LIST_ITEMS * MAX_OUTPUT_RECORDS)
+            .map(|i| output(format!("n{i}"), "v".into()))
             .collect();
-        assert!(decode_outputs(too_many).is_err(), "a list past its bound");
-    }
-
-    #[test]
-    fn wire_context2_survives_postcard() {
-        let attempt = AttemptId::new();
-        let message = context_message(
-            6,
-            &context(Some(TenantId::new()), Trust::Protected),
-            attempt,
-        );
-        let bytes = postcard::to_allocvec(&message).unwrap();
-        match postcard::from_bytes::<ServerMessage>(&bytes).unwrap() {
-            ServerMessage::Context2(wire) => {
-                let (decoded_attempt, decoded) = JobContext::from_wire2(wire).unwrap();
-                assert_eq!(decoded_attempt, attempt);
-                assert_eq!(decoded.trust, Trust::Protected);
-                assert!(decoded.tenant.is_some());
-            }
-            _ => panic!("Context2 must decode"),
-        }
+        append_outputs(&mut held, most).unwrap();
+        // The bound is on the context, however many frames its outputs arrive in.
+        assert!(append_outputs(&mut held, vec![output("one".into(), "v".into())]).is_err());
     }
 
     struct Awaiting {
@@ -5535,13 +5025,9 @@ mod tests {
                 target: TargetKind::Environment,
             }],
         };
-        let payload = postcard::to_allocvec(&bundle).unwrap();
+        let payload = bundle.encode().unwrap();
         vec![
-            context_message(
-                10,
-                &context(Some(TenantId::new()), Trust::Protected),
-                attempt,
-            ),
+            ServerMessage::Context(context(Trust::Protected).to_wire(attempt)),
             ServerMessage::SecretBegin {
                 attempt: *attempt.as_bytes(),
                 fence,
@@ -5552,7 +5038,7 @@ mod tests {
                 fence,
                 seq: 0,
                 last: true,
-                bytes: SecretBytes::copy_from(&payload),
+                bytes: SecretBytes::copy_from(payload.as_slice()),
             },
             ServerMessage::Spec {
                 attempt: *attempt.as_bytes(),
@@ -5573,7 +5059,6 @@ mod tests {
             router: Router::default(),
             handoffs: Router::default(),
             artifacts: Mutex::default(),
-            protocol: 10,
         };
         let attempt = AttemptId::new();
         let executor = Awaiting {
@@ -5597,8 +5082,8 @@ mod tests {
         assert_eq!(state.secret_bytes, 0);
     }
     // What a peer may send, and what a session ends over. A frame length
-    // outside the bound, a second hello, a held list past its bound, a pong out of sequence and a push below
-    // its protocol or past its bound are protocol violations, so the tests drive the wire themselves: the
+    // outside the bound, a second hello, a held list past its bound, a pong out of sequence and a push past
+    // its bound are protocol violations, so the tests drive the wire themselves: the
     // Hello the worker would send, then what it never would.
 
     const MAX: u16 = sentinel_protocol::negotiate::SUPPORTED_MAX.0;
@@ -5607,7 +5092,8 @@ mod tests {
         Hello {
             protocol_min: sentinel_protocol::negotiate::ProtocolVersion(min),
             protocol_max: sentinel_protocol::negotiate::ProtocolVersion(max),
-            capabilities: sentinel_protocol::negotiate::Capabilities::REQUIRED,
+            capabilities: sentinel_protocol::negotiate::Capabilities::REQUIRED
+                .union(sentinel_protocol::negotiate::Capabilities::OS_LINUX),
             arch: sentinel_protocol::negotiate::Arch::X86_64,
             software: "boundary".into(),
         }
@@ -5651,7 +5137,7 @@ mod tests {
         }
 
         fn send<M: Serialize>(&mut self, message: &M) {
-            let body = postcard::to_allocvec(message).unwrap();
+            let body = encoded(message).unwrap();
             self.frame(body.len() as u32, &body);
         }
     }
@@ -5673,9 +5159,7 @@ mod tests {
         fn acknowledged(&self, _: WorkerId, _: AttemptId, _: Fence) {}
         fn declined(&self, _: WorkerId, _: AttemptId, _: Fence) {}
         fn reported(&self, _: WorkerId, _: AttemptId, _: Fence, _: Event, _: Option<Vec<u8>>) {}
-        fn spec(&self, _: WorkerId, _: AttemptId) -> Option<(JobContext, Vec<u8>)> {
-            None
-        }
+        fn spec_requested(&self, _: WorkerId, _: AttemptId, _: Sender) {}
         fn log(&self, _: WorkerId, _: AttemptId, _: Frame) -> LogVerdict {
             LogVerdict::Refused
         }
@@ -5730,7 +5214,7 @@ mod tests {
             let (mut raw, counted, served) = controller_side();
             raw.send(&worker_hello());
             // The body is a well-formed Ping: only the declared length is wrong.
-            let ping = postcard::to_allocvec(&ClientMessage::Ping {
+            let ping = encoded(&ClientMessage::Ping {
                 seq: 1,
                 held: Vec::new(),
             })
@@ -5837,7 +5321,8 @@ mod tests {
                 worker: *WorkerId::new().as_bytes(),
                 negotiated: Negotiated {
                     protocol: sentinel_protocol::negotiate::ProtocolVersion(protocol),
-                    capabilities: sentinel_protocol::negotiate::Capabilities::REQUIRED,
+                    capabilities: sentinel_protocol::negotiate::Capabilities::REQUIRED
+                        .union(sentinel_protocol::negotiate::Capabilities::OS_LINUX),
                     arch: sentinel_protocol::negotiate::Arch::X86_64,
                 },
                 heartbeat_interval_ms: HEARTBEAT_INTERVAL.as_millis() as u32,
@@ -5897,15 +5382,10 @@ mod tests {
     }
 
     #[test]
-    fn a_prefetch_below_its_protocol_or_past_the_bound_ends_the_worker_session() {
+    fn a_prefetch_past_the_bound_ends_the_worker_session() {
         let hint = |count: usize| ServerMessage::Prefetch {
             images: vec!["alpine@sha256:0".into(); count],
         };
-        let below = worker_outcome(PREFETCH_MIN.0 - 1, vec![hint(1)]);
-        assert!(
-            matches!(&below, Error::Protocol(what) if *what == "prefetch needs protocol 9"),
-            "{below}"
-        );
         let over = worker_outcome(MAX, vec![hint(MAX_PREFETCH_IMAGES + 1)]);
         assert!(
             matches!(&over, Error::Protocol(what) if *what == "prefetch hint"),
@@ -5933,22 +5413,6 @@ mod tests {
         );
         assert!(
             matches!(&error, Error::Protocol(what) if *what == "cancel push"),
-            "{error}"
-        );
-    }
-
-    #[test]
-    fn a_runner_lease_below_its_protocol_ends_the_worker_session() {
-        let offer = ServerMessage::RunnerOffer(RunnerLeaseWire {
-            lease: [1; 16],
-            class: "linux".into(),
-            lifetime_secs: 60,
-            cpu_millis: 1_000,
-            memory_bytes: 1 << 30,
-        });
-        let error = worker_outcome(RUNNER_MIN.0 - 1, vec![offer]);
-        assert!(
-            matches!(&error, Error::Protocol(what) if *what == "runner offer needs protocol 13"),
             "{error}"
         );
     }

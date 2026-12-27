@@ -569,7 +569,7 @@ fn deployment() -> Deployment {
                         suspended: false,
                         permissions_valid: true,
                         runner: sentinel_core::RunnerPermissions::ALL,
-                        migration: sentinel_core::MigrationPermissions::ALL,
+                        write: sentinel_core::WritePermissions::ALL,
                         expected: 0,
                     },
                     at(1),
@@ -857,7 +857,7 @@ impl Machine {
             hello: Hello {
                 protocol_min: ProtocolVersion(1),
                 protocol_max: SUPPORTED_MAX,
-                capabilities: Capabilities::REQUIRED,
+                capabilities: Capabilities::REQUIRED.union(Capabilities::OS_LINUX),
                 arch: Arch::X86_64,
                 software: "runner".into(),
             },
@@ -1268,22 +1268,19 @@ fn a_github_that_does_not_answer_holds_up_neither_dispatch_nor_a_runner() {
     d.github.model().delay = Duration::from_secs(8);
     d.queued(2);
     thread::sleep(Duration::from_secs(2));
-    // Ending a revoked worker's session is the dispatcher's work, unless the worker still dials: the handshake would
-    // tell it first.
-    let bulk = &d.controller.stats().bulk_attached;
-    let before = bulk.load(Ordering::Relaxed);
-    let other = Machine::start(&d, &["egress"]);
-    eventually("its second connection", || {
-        bulk.load(Ordering::Relaxed) > before
-    });
-    let (id, revoked) = (other.id, &d.controller.stats().revoked_sessions);
+    // Only the dispatcher settles an uninstall.
+    let id = Machine::start(&d, &["egress"]).id;
     d.store
         .writer()
-        .write(move |tx| workers::revoke(tx, Authority::HostLocal, id, UnixMillis::now()))
+        .write(move |tx| {
+            workers::request_uninstall(tx, Authority::HostLocal, id, UnixMillis::now())
+        })
         .unwrap();
     d.controller.wake();
     let asked = Instant::now();
-    eventually("the dispatcher", || revoked.load(Ordering::Relaxed) == 1);
+    eventually("the dispatcher", || {
+        d.store.read(move |c| workers::revoked(c, id)).unwrap()
+    });
     assert!(asked.elapsed() < Duration::from_secs(4), "it waited");
     assert!(machine.runners.stopped().is_empty());
     assert_eq!(d.leases()[0].reason, None);

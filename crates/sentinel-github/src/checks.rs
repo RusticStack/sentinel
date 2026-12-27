@@ -251,7 +251,6 @@ pub struct Lookup<'a> {
     pub head_sha: &'a str,
     pub name: &'a str,
     pub external_id: &'a str,
-    pub any_status: bool,
 }
 
 const FIND_PER_PAGE: usize = 100;
@@ -283,7 +282,7 @@ pub fn find(
                         reason: "unreadable list".into(),
                     });
                 };
-                if let Some(found) = select(list, external_id, lookup.any_status) {
+                if let Some(found) = select(list, external_id) {
                     return Ok(Some(found));
                 }
                 if list.len() < FIND_PER_PAGE {
@@ -303,14 +302,9 @@ pub fn find(
     Ok(None)
 }
 
-/// A legacy identity is shared by every generation, and GitHub silently ignores a PATCH
-/// that reopens an older completed run, so a completed match is adopted only with `any_status`.
-fn select(list: &[Value], external_id: &str, any_status: bool) -> Option<Published> {
+fn select(list: &[Value], external_id: &str) -> Option<Published> {
     list.iter()
-        .find(|run| {
-            run["external_id"].as_str() == Some(external_id)
-                && (any_status || run["status"].as_str() != Some("completed"))
-        })
+        .find(|run| run["external_id"].as_str() == Some(external_id))
         .and_then(|run| {
             run["id"]
                 .as_i64()
@@ -466,26 +460,6 @@ mod tests {
     }
 
     #[test]
-    fn a_legacy_identity_adopts_only_a_live_run() {
-        let ext = "sentinel:run_1:aggregate";
-        let list = serde_json::json!([
-            {"id": 7, "external_id": ext, "status": "completed",
-             "check_suite": {"id": 90}},
-            {"id": 8, "external_id": ext, "status": "in_progress",
-             "check_suite": {"id": 91}},
-            {"id": 9, "external_id": "sentinel:other", "status": "in_progress"},
-        ]);
-        let found = select(list.as_array().unwrap(), ext, false).unwrap();
-        assert_eq!(found.check_run_id, 8);
-        assert_eq!(found.check_suite_id, Some(91));
-        let done = serde_json::json!([
-            {"id": 7, "external_id": ext, "status": "completed"},
-        ]);
-        assert!(select(done.as_array().unwrap(), ext, false).is_none());
-        assert!(select(&[], ext, false).is_none());
-    }
-
-    #[test]
     fn a_per_create_identity_adopts_its_run_whatever_its_status() {
         let ext = "sentinel:run_1:aggregate:3";
         let list = serde_json::json!([
@@ -493,9 +467,9 @@ mod tests {
             {"id": 7, "external_id": ext, "status": "completed",
              "check_suite": {"id": 90}},
         ]);
-        let found = select(list.as_array().unwrap(), ext, true).unwrap();
+        let found = select(list.as_array().unwrap(), ext).unwrap();
         assert_eq!(found.check_run_id, 7);
         assert_eq!(found.check_suite_id, Some(90));
-        assert!(select(list.as_array().unwrap(), "sentinel:run_1:aggregate:2", true).is_none());
+        assert!(select(list.as_array().unwrap(), "sentinel:run_1:aggregate:2").is_none());
     }
 }

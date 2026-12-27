@@ -129,14 +129,14 @@ struct RunnerFile {
     sandbox: Option<String>,
 }
 
-/// The microVM executor's setup (plan 16.8): Firecracker, the pinned guest kernel, the static guest agent.
+/// The microVM executor's setup: Firecracker, the pinned guest kernel, the static guest agent.
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct MicrovmFile {
     firecracker: PathBuf,
     kernel: PathBuf,
     agent: PathBuf,
-    /// Start VMs from snapshots of a booted guest (default true, M06).
+    /// Start VMs from snapshots of a booted guest (default true).
     snapshots: Option<bool>,
 }
 
@@ -1859,23 +1859,6 @@ fn start_server(
     if let Some(snapshot) = &snapshot {
         tracing::info!(event = "schema_upgraded", schema = sentinel_store::schema::LATEST, snapshot = %snapshot.display(), "the database before this upgrade is kept for a rollback");
     }
-    let database: u32 = store
-        .read(|c| {
-            Ok(
-                c.query_row("SELECT MAX(version) FROM schema_migrations", [], |r| {
-                    r.get(0)
-                })?,
-            )
-        })
-        .unwrap_or(0);
-    if database > sentinel_store::schema::LATEST {
-        tracing::warn!(
-            event = "schema_newer",
-            database,
-            binary = sentinel_store::schema::LATEST,
-            "running on a database a newer release migrated; it declares itself readable by this one"
-        );
-    }
     let store = Arc::new(store);
     let key = master_key(&config.data_dir, &store)?;
     let identity = identity(&config.data_dir, "controller")?;
@@ -1896,7 +1879,7 @@ fn start_server(
     admission.set_metadata_bytes(store.metadata_bytes());
     // The per-tenant defaults the configuration leaves unstated are sized from the data file system this
     // controller just measured: the default a tenant inherits is a property of the disk it fills, not a
-    // constant, and the same arithmetic the upgrade preflight reports.
+    // constant.
     let mut deployment = config.storage.deployment;
     let (tenant_default, personal_default) = sentinel_store::retention::sized_quota(total);
     if config.storage.tenant_quota.is_none() {
@@ -2698,7 +2681,7 @@ mod worker_role {
         Ok(sentinel_worker::host::report(&selection, absent.as_ref()))
     }
 
-    /// Detects the host's virtualization and picks the default executor (plan 16.8, runtime selection).
+    /// Detects the host's virtualization and picks the default executor.
     fn runtime_selection(
         preference: sentinel_worker::host::Preference,
         setup: Option<&sentinel_worker::microvm::Setup>,
@@ -2985,8 +2968,7 @@ mod worker_role {
         let load = load_source();
         std::thread::sleep(LOAD_WINDOW);
         let profile = profile(link, &config.data_dir, load().unwrap_or(0));
-        let mut capabilities = sentinel_protocol::negotiate::Capabilities::REQUIRED
-            .union(sentinel_protocol::negotiate::Capabilities::SECRET_DELIVERY);
+        let mut capabilities = sentinel_protocol::negotiate::Capabilities::REQUIRED;
         if sentinel_worker::cache_reflink(&config.data_dir) {
             capabilities = capabilities.union(sentinel_protocol::negotiate::Capabilities::REFLINK);
         }
@@ -3025,7 +3007,7 @@ mod worker_role {
                 .collect(),
             worker,
             hello: sentinel_protocol::negotiate::Hello {
-                protocol_min: sentinel_protocol::negotiate::ProtocolVersion(1),
+                protocol_min: sentinel_protocol::negotiate::SUPPORTED_MIN,
                 protocol_max: sentinel_protocol::negotiate::SUPPORTED_MAX,
                 capabilities,
                 arch: if cfg!(target_arch = "aarch64") {
@@ -3454,12 +3436,16 @@ mod tests {
         store
             .writer()
             .write(move |tx| {
-                sentinel_store::jobs::insert_tenant(tx, tenant, "acme", sentinel_core::UnixMillis(1))?;
+                let (repo, run) = (sentinel_core::RepoId::new(), sentinel_core::RunId::new());
+                let first = sentinel_core::UnixMillis(1);
+                sentinel_store::jobs::insert_tenant(tx, tenant, "acme", first)?;
+                sentinel_store::jobs::insert_repo(tx, tenant, repo, "app", first)?;
+                sentinel_store::jobs::insert_run(tx, tenant, repo, run, "sha", first)?;
                 for (key, created) in [("a", 0), ("b", 0), ("c", 0), ("live", now)] {
                     tx.execute(
-                        "INSERT INTO idempotency_keys(tenant_id, principal, route, key, fingerprint, created_ms)
-                         VALUES (?1, 'p', 'r', ?2, zeroblob(16), ?3)",
-                        (tenant.as_bytes().as_slice(), key, created),
+                        "INSERT INTO idempotency_keys(tenant_id, principal, route, key, fingerprint, created_ms, run_id)
+                         VALUES (?1, 'p', 'r', ?2, zeroblob(16), ?3, ?4)",
+                        (tenant.as_bytes().as_slice(), key, created, run.as_bytes().as_slice()),
                     )?;
                 }
                 Ok(())

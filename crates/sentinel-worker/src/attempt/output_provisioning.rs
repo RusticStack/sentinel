@@ -91,7 +91,7 @@ fn job(text: &str, outputs: Vec<(String, String, String)>) -> Job {
             },
             cancelled: false,
             needs: Vec::new(),
-            tenant: None,
+            tenant: sentinel_core::TenantId::new(),
             trust: Trust::Protected,
             outputs,
             checkouts: Vec::new(),

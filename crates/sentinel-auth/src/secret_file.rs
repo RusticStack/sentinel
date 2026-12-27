@@ -37,6 +37,7 @@ pub fn open(path: &Path) -> Result<File, Refusal> {
     Ok(file)
 }
 
+/// The buffer has its full size before the read: growing it would leave an unwiped copy of the secret in freed memory.
 pub fn read(file: &mut File, limit: usize) -> io::Result<Option<Vec<u8>>> {
     let mut bytes = Vec::with_capacity(limit + 1);
     let read = file.take(limit as u64 + 1).read_to_end(&mut bytes);

@@ -109,11 +109,7 @@ Delivery is scoped to one attempt:
    the job is preparing or running, that cancellation is not desired, and that
    the tenant and pool may still run it. Any failure is `NoSpec`.
 3. The credential is opened and sent as a `Source` message ahead of the spec
-   chunks, together with the event facts the spec's expressions may read —
-   **protocol 3**. A worker below protocol 3 is served `NoSpec` instead:
-   checking out a bound repository without its credential would either fail
-   or, worse, succeed against a public mirror, and a worker that cannot decode
-   the context must not misread it.
+   chunks, together with the event facts the spec's expressions may read.
 
 The token never reaches a URL, `.git/config`, the job environment or a log
 line. Errors carry one bounded, control-character-free line of Git/SSH output
@@ -160,7 +156,7 @@ remote, allowed ref) before starting Git, then:
 Everything the checkout installs lives in a sibling `*-askpass` directory
 created `0700` and removed on every path, including failure. On the worker
 the fetch itself usually runs against the repository's [local
-mirror](mirrors.md) — the same access object authorizes it, fetched under
+mirror](architecture.md#caches) — the same access object authorizes it, fetched under
 the mirror's serialized writer lock, with only the binding's allowed refs
 ever becoming mirror refs. A checkout that asks for more than its pinned
 commit ([`checkout.history`](pipeline-schema.md#job-keys)) fetches from the
@@ -279,7 +275,7 @@ points at, so no separate transport, credential or trust exists for a queue:
   whose head repository is no longer the bound one is refused
   (`ignored:merge_group_repository`);
 - a `destroyed` action cancels the run the group produced rather than starting
-  one ([intake](intake.md#merge-groups), [cancellation](cancellation.md)).
+  one ([intake](intake.md#merge-groups), [cancellation](architecture.md#the-state-of-a-job)).
 
 The worker needs nothing new: a merge-group run is an ordinary run of a pinned
 commit with a ref name for its expression context, and the App token minted for
@@ -287,7 +283,7 @@ resolution is the same narrowed `contents: read` token a push uses.
 
 ## Workflow jobs
 
-Runner mode ([plan 16.10](../plan.md#1610-github-actions-runner-mode), [GitHub App](github-app.md#runner-mode-permissions))
+Runner mode ([runner mode](runner-mode.md), [GitHub App](github-app.md#runner-mode-permissions))
 has no pipeline to resolve and no source to read: GitHub orchestrates the
 workflow and Sentinel supplies the machine. What arrives through the same
 signed webhook route is a `workflow_job` **delivery**, and what the binding
@@ -396,19 +392,6 @@ both.
 Deploy credentials must be provisioned **read-only** at the Git provider.
 Sentinel stores and delivers them, and cannot make a write-capable token safe.
 
-## Compatibility
-
-Migration 017 adds `source_bindings` and `source_audit` and extends
-`installations`; migration 018 adds `source_intake_tokens` and
-`webhook_deliveries` ([intake](intake.md)); migration 019 adds the resolved
-delivery states and per-run provenance ([intake](intake.md)); migration 66 adds
-`merge_deliveries` and `run_provenance.group_ref` for merge-queue groups
-([merge groups](#merge-groups)). Repositories
-stay unbound until bound. Protocol 2 adds the `Source` message and protocol 3
-the event context; a worker below protocol 3 is served `NoSpec`. Intake uses
-`POST /api/v1/hooks/github` and `POST /api/v1/intake/{repo}`. See
-[compatibility](compatibility.md).
-
 ## Verification
 
 - `crates/sentinel-store/tests/sources.rs`: binding without a forge row;
@@ -428,10 +411,9 @@ the event context; a worker below protocol 3 is served `NoSpec`. Intake uses
   fallback routes before any file, credential or connection (a loopback
   listener sees no connection), and a remaining validity of seconds caps a
   60 s checkout or fallback deadline against a remote that never answers.
-- `crates/sentinel-link/tests/source_delivery.rs`: a bound source reaches a
-  protocol-2 worker with its credential only after acknowledgement, its
-  validity restated on the worker's clock to cover a whole checkout, and a
-  protocol-1 worker receives `NoSpec` rather than running without it.
+- `crates/sentinel-link/tests/source_delivery.rs`: a bound source reaches the
+  worker with its credential only after acknowledgement, its
+  validity restated on the worker's clock to cover a whole checkout.
 - `crates/sentinel-store/tests/sources.rs`, `crates/sentinel-protocol`
   (`source.rs` unit tests) and `crates/sentinel-git/tests/manual_destination.rs`:
   manual remotes naming IP literals, bare hostnames or private suffixes are

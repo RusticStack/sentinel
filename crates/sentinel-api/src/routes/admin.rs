@@ -917,7 +917,6 @@ fn list_pools(state: &State, request: &Request) -> Route {
             "name": p.name,
             "kind": match p.kind { tenancy::PoolKind::Shared => "shared", tenancy::PoolKind::Dedicated(_) => "dedicated" },
             "owner": p.owner,
-            "active": p.active,
             "grants": p.grants,
             "workers": p.workers,
         })).collect::<Vec<_>>(),

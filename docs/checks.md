@@ -41,7 +41,7 @@ know which pipeline answers it. A refused *delivery* publishes the single
 runner-mode job and no Sentinel check, at any outcome and refusals included:
 GitHub reports that job under the workflow's own name, and a second check from
 Sentinel would be a required check no workflow owns ([intake](intake.md#runner-mode-jobs),
-[plan 16.10](../plan.md#1610-github-actions-runner-mode)).
+[runner mode](runner-mode.md)).
 
 ### Check identity for merge groups
 
@@ -152,12 +152,11 @@ whose cancellation is a state change on the run's own checks.
 Each check row has a stable id `sentinel:<run id>:<aggregate|job id>` (or
 `sentinel:dlv:<delivery id>`), and every create sends it suffixed with the
 generation that performed the create — `sentinel:<run id>:<scope>:<seq>`,
-recorded as `create_seq` (migration 33) — so each create names exactly one
+recorded as `create_seq` — so each create names exactly one
 GitHub run. Updates keep sending the identity the run was created with, except
 the one that completes it: that update moves the run to its own generation's
 identity and `create_seq` with it ([below](#stale-writes-never-win)). That
-identity is what rerequests resolve back to a run (a bare legacy id still
-matches rows created before migration 33), and what reconciles a create
+identity is what rerequests resolve back to a run, and what reconciles a create
 GitHub accepted that we never recorded. The
 forge's suite handle (`check_suite.id`) is stored beside the check-run handle
 so a suite rerequest can find every publication of a run.
@@ -268,7 +267,7 @@ live, so its handle is kept and the next attempt updates that run; dropping it
 would orphan an in-progress run and create a duplicate.
 
 A create is ambiguous by nature: the request can land while its answer never
-does. The durable answer to that is `create_started_ms`, written **before** the
+does. The durable answer to that is `create_seq`, written **before** the
 create request goes out. A first attempt skips the lookup entirely — no mark
 means no remote run can exist that we started — and a retry after a lost
 answer finds the mark, asks GitHub for a run on that commit carrying the
@@ -278,8 +277,7 @@ settled delivery's aggregate, a job that finished before its first
 publication); because the identity carries the create's generation, an exact
 match can only be the run that create made, never an older generation's
 terminal run, so adopting it is safe and a lost answer never produces a
-duplicate. A row created before migration 33 keeps the old rule for its
-bare id: only a live run is adopted. The lookup is paged (100 runs a page,
+duplicate. The lookup is paged (100 runs a page,
 at most ten pages, each answer bounded to 1 MiB), so a commit with many
 reruns neither overflows one bounded answer nor hides the run past the first
 page. A check run that has vanished during the lookup is reported as refused
@@ -314,7 +312,7 @@ changes only enqueue durable refresh work.
 
 A **rerequest** resolves through the publications themselves: a check-run
 rerequest must match both the stored check-run handle and its `external_id`,
-and a suite rerequest matches the stored suite ID, with a legacy `NULL` suite
+and a suite rerequest matches the stored suite ID, with an unknown suite
 still resolving when the run is otherwise eligible. Only a terminal,
 non-superseded run of the still-bound repository reruns, as a full immutable
 DAG reset — attempts, fences and image pins are preserved, the run's own
@@ -461,7 +459,7 @@ holds at most 1024 repository tokens, evicting the earliest expiry at capacity.
   settled delivery's completed check, and a prompt lane stop.
 - `crates/sentinel-store/tests/github_events.rs`: receipt replay and
   changed-body conflict, check-run and suite rerequests requeueing only a
-  terminal non-superseded run (legacy `NULL` suite rows included), a canceled
+  terminal non-superseded run (also when its suite is unknown), a canceled
   previously leased run keeping its attempt history and advancing its fence on
   the next lease, the candidate cap, unbound/revoked refusals, installation
   disable and repository-set revocation with credentials destroyed, refresh-row

@@ -1,3 +1,8 @@
+//! Keyed by the repository's id and never by its URL, so two tenants with the same remote share nothing. Objects are
+//! deleted only under the writer's `<id>.lock` when no reader's lease in `<id>.leases` is live.
+//!
+//! After `Error::Mirror` a direct checkout may still succeed; `Preparation` and `Remote` it would only repeat.
+
 use std::{
     ffi::OsStr,
     fs::{self, File, OpenOptions},
@@ -26,12 +31,16 @@ use crate::{
 
 pub const MIRRORS_DIR: &str = "mirrors";
 pub const LOCK_WAIT: Duration = Duration::from_secs(120);
+/// How old a lease that cannot be read has to be before it is ignored. A readable one states its own expiry.
 pub const LEASE_TTL: Duration = Duration::from_secs(20 * 60);
+/// Past either count the store is repacked: a reflinked workspace costs per file, not per byte.
 pub const GC_MAX_PACKS: usize = 16;
 pub const GC_MAX_LOOSE: usize = 4096;
 const MAX_OBJECT_FILES: u64 = 2_000_000;
+/// Without reflinks a store up to this size is copied whole. From a larger one it is cheaper to fetch only the commit.
 const COPY_MAX_BYTES: u64 = 48 << 20;
 const WAIT_POLL: Duration = Duration::from_millis(25);
+/// Added to the reader's own deadline, so a lease never ends before the copy it protects.
 const LEASE_MARGIN: Duration = Duration::from_secs(60);
 const REMOTE_FILE: &str = "sentinel-remote";
 /// Present in a store whose first fetch finished; until then every fetch asks for all history.
@@ -258,6 +267,7 @@ impl Mirrors {
                 return Err(e);
             }
         };
+        // Garbage collection keeps only what a ref reaches, and the commit may have come without one.
         let mut pin = git(&dir);
         pin.args(["update-ref", "refs/sentinel/pin", &commit]);
         step(pin, deadline, "git update-ref", &secrets).map_err(|e| match e {
@@ -265,6 +275,7 @@ impl Mirrors {
             other => other,
         })?;
         let store_bytes = self.gc_if_due(&dir, &leases, deadline)?;
+        // Before the lock goes, or the next writer could collect what this reader is about to copy.
         let lease = self.lease(&leases, lease_name, deadline)?;
         let fetch_ns = elapsed_ns(fetch_started);
         drop(lock);
@@ -346,6 +357,7 @@ impl Mirrors {
         dir.join("HEAD").is_file() && dir.join("objects").is_dir() && dir.join("refs").is_dir()
     }
 
+    /// Reads every ref's commit too: a bare repository with a truncated pack still passes for one.
     fn healthy(&self, dir: &Path, deadline: Instant) -> bool {
         let mut probe = git(dir);
         probe.args(["rev-parse", "--is-bare-repository"]);
@@ -472,6 +484,7 @@ impl Mirrors {
     fn fetch(&self, dir: &Path, remote: &str, wants: &[String], ctx: &Ctx<'_>) -> Result<()> {
         let mut fetch = git(dir);
         transport(&mut fetch, ctx.private);
+        // Git knows nothing of the leases, so it must not collect on its own.
         fetch.args(["-c", "gc.auto=0", "-c", "maintenance.auto=0"]);
         fetch.args(["fetch", "-q", "--no-tags", "--", remote]);
         fetch.args(wants);
@@ -490,6 +503,7 @@ impl Mirrors {
         output.map(|_| ())
     }
 
+    /// The pinned commit or an error, never another revision in its place.
     fn verify(&self, dir: &Path, sha: &str, deadline: Instant) -> Result<String> {
         let mut verify = git(dir);
         verify.args([
@@ -645,6 +659,8 @@ impl Mirrors {
         Ok(Lease(path))
     }
 
+    /// The workspace gets object files of its own, neither hard links nor `alternates`: a job can change what is in its
+    /// `.git`, and that must not reach the mirror.
     fn materialize(
         &self,
         mirror: &Path,
@@ -740,6 +756,7 @@ impl Mirrors {
                 }
                 let entry = entry?;
                 let name = entry.file_name();
+                // Left by an interrupted fetch: Git renames an object into place once it is whole.
                 if name.as_bytes().starts_with(b"tmp_") {
                     continue;
                 }
@@ -820,6 +837,8 @@ impl Mirrors {
             let Some(guard) = self.try_lock(&path) else {
                 continue;
             };
+            // Every checkout rewrites the lock file, so its time is the mirror's last use. The file stays when the
+            // mirror goes: two writers could otherwise each hold a lock on a file of the same name.
             let used = guard.metadata().and_then(|m| m.modified()).unwrap_or(now);
             let leases = path.with_extension("leases");
             let idle = now.duration_since(used).is_ok_and(|age| age > MIRROR_IDLE);

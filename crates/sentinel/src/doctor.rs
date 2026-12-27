@@ -440,7 +440,7 @@ fn credential_store(
             "the file store ({})",
             file::path(config.dir(), name).display()
         ),
-        Backend::Os => format!("the OS store (key {})", entry.os_key(name)),
+        Backend::Os => format!("the OS store (key {})", entry.os_key()),
     };
     match config.read_credentials(name, entry) {
         Ok(Some(stored)) => {

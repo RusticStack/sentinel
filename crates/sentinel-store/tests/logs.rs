@@ -1,7 +1,7 @@
 use std::time::{Duration, Instant};
 
 use sentinel_core::{AttemptId, JobId, RunId, UnixMillis};
-use sentinel_protocol::logs::{Frame, Record, Stream};
+use sentinel_protocol::logs::{Frame, Stream};
 use sentinel_store::{
     Error,
     logs::{Appended, LineSeek, LogStore, TimeSeek, read_dir, seek_line, seek_time},
@@ -361,36 +361,6 @@ fn reopen_resumes_the_sequence_and_the_cap() {
     let dir = logs.attempt_dir(run(), job(), attempt);
     let tail = read_dir(&dir, 0, 10, None).unwrap();
     assert_eq!(tail.gaps, vec![(3, 3)]);
-}
-
-#[test]
-fn pre_d04_flat_logs_still_read() {
-    let temp = tempfile::tempdir().unwrap();
-    let logs = LogStore::open(temp.path().join("logs")).unwrap();
-    let attempt = AttemptId::new();
-    let mut bytes = Vec::new();
-    Record::Frame(frame(1, "old\n")).encode(&mut bytes).unwrap();
-    Record::End {
-        last_seq: 3,
-        gaps: vec![(2, 2)],
-    }
-    .encode(&mut bytes)
-    .unwrap();
-    std::fs::write(
-        temp.path().join("logs").join(format!("{attempt}.log")),
-        &bytes,
-    )
-    .unwrap();
-    let tail = logs.tail_legacy(attempt, 0, 10, None).unwrap();
-    assert!(tail.complete);
-    assert_eq!(tail.gaps, vec![(2, 2)]);
-    assert_eq!(tail.frames.len(), 1);
-    assert!(
-        logs.tail_legacy(attempt, 0, 10, Some(7))
-            .unwrap()
-            .frames
-            .is_empty()
-    );
 }
 
 #[test]
@@ -1128,7 +1098,7 @@ fn an_unreadable_first_hole_makes_lines_inexact_and_an_in_order_log_writes_none(
 }
 
 /// A log written before the sidecar existed cannot say it healed a hole; it answers from what is stored. This pins
-/// the documented limit (docs/logs.md), so a change to it is deliberate.
+/// that limit, so a change to it is deliberate.
 #[test]
 fn a_log_without_a_first_hole_record_answers_from_what_is_stored() {
     let temp = tempfile::tempdir().unwrap();

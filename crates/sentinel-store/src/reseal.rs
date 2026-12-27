@@ -1,5 +1,9 @@
 //! A revoked secret version holds no ciphertext, so every statement here passes it over.
 //! Each row's context is derived from its own columns, exactly as the writer that sealed it derived it.
+//!
+//! A new sealed column belongs in `key_ids`, `stale` and `reseal_all`: retiring the old keys loses every value that
+//! `stale` does not count. It belongs in `sealed_rows_exist` and `verify_key` too, which keep a controller
+//! from starting with the wrong key file, unless its values may be lost, as queued mail may.
 
 use std::sync::Arc;
 
@@ -46,6 +50,7 @@ pub fn key_ids(conn: &Connection) -> Result<std::collections::BTreeSet<u32>> {
     Ok(ids)
 }
 
+/// Opens the newest value of each table. An old one would also open with a key file from before the last rotation.
 pub fn verify_key(conn: &Connection, key: &Key) -> Result<()> {
     let secret: Option<Row> = conn
         .query_row(
@@ -183,23 +188,22 @@ pub fn stale(conn: &Connection, key: &Key) -> Result<u64> {
     };
     Ok(count(
         "SELECT count(*) FROM secret_versions
-         WHERE revoked=0 AND (substr(sealed,1,1)!=x'02' OR substr(sealed,2,4)!=?1)",
+         WHERE revoked=0 AND (substr(sealed,2,4)!=?1)",
     )? + count(
         "SELECT count(*) FROM mfa_totp
-         WHERE substr(sealed_seed,1,1)!=x'02' OR substr(sealed_seed,2,4)!=?1",
+         WHERE substr(sealed_seed,2,4)!=?1",
     )? + count(
         "SELECT count(*) FROM source_bindings
-         WHERE substr(credential,1,1)!=x'02' OR substr(credential,2,4)!=?1",
+         WHERE substr(credential,2,4)!=?1",
     )? + count(
         "SELECT COALESCE((SELECT
-                (substr(sealed_key,1,1)!=x'02' OR substr(sealed_key,2,4)!=?1)
-              + (substr(sealed_client_secret,1,1)!=x'02' OR substr(sealed_client_secret,2,4)!=?1)
-              + COALESCE(substr(sealed_webhook_secret,1,1)!=x'02'
-                         OR substr(sealed_webhook_secret,2,4)!=?1, 0)
+                (substr(sealed_key,2,4)!=?1)
+              + (substr(sealed_client_secret,2,4)!=?1)
+              + COALESCE(substr(sealed_webhook_secret,2,4)!=?1, 0)
              FROM github_app WHERE id = 1), 0)",
     )? + count(
         "SELECT count(*) FROM mail_outbox
-         WHERE state = 0 AND (substr(body,1,1)!=x'02' OR substr(body,2,4)!=?1)",
+         WHERE state = 0 AND (substr(body,2,4)!=?1)",
     )?)
 }
 

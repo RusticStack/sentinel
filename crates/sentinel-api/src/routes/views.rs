@@ -3,7 +3,6 @@ use sentinel_core::{
     auth::{Permissions, Principal, Scopes},
 };
 use sentinel_protocol::{
-    PROFILE_MIN,
     error::ErrorCode,
     limits::{MAX_PAGE_ITEMS, page_size},
     summary::{AttemptSummary, StepOutcome},
@@ -367,7 +366,7 @@ pub(super) fn workers_view(state: &State, request: &crate::http::Request, query:
         .map_err(store_error)?;
     ok(json!({
         "pools": pools.iter().map(|(pool, live, loads)| json!({
-            "id": pool.id.to_string(), "name": pool.name, "active": pool.active,
+            "id": pool.id.to_string(), "name": pool.name,
             "kind": match pool.kind { tenancy::PoolKind::Shared => "shared", tenancy::PoolKind::Dedicated(_) => "dedicated" },
             "workers": live.iter().zip(loads).map(|(w, load)| {
                 let mut worker = json!({
@@ -382,14 +381,11 @@ pub(super) fn workers_view(state: &State, request: &crate::http::Request, query:
                     "labels": load.labels,
                     "held_attempts": load.held_attempts,
                     "held": capacity_json(&load.held, false),
-                    "free": capacity_json(&load.free, w.negotiated.protocol >= PROFILE_MIN),
+                    "free": capacity_json(&load.free, true),
                 });
                 // A capacity the worker never reported is absent, not zero.
                 if load.capacity.cpu_millis > 0 || load.capacity.memory_bytes > 0 {
-                    worker["capacity"] = capacity_json(
-                        &load.capacity,
-                        w.negotiated.protocol >= PROFILE_MIN,
-                    );
+                    worker["capacity"] = capacity_json(&load.capacity, true);
                 }
                 if let Some(since) = load.draining_since {
                     worker["draining_since_ms"] = json!(since);

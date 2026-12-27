@@ -4,7 +4,7 @@
 //! and reads the host's `registries.conf` instead (a host's environment must not decide which registries are
 //! trusted), so a run of this test installs a removable drop-in beside it.
 //! It runs under the isolation of the run: rootless containers, or Firecracker microVMs with
-//! `SENTINEL_MICROVM_TESTS=1` (see `support/isolation.rs`; TODO M04's gate).
+//! `SENTINEL_MICROVM_TESTS=1` (see `support/isolation.rs`).
 
 #![cfg(target_os = "linux")]
 
@@ -459,7 +459,7 @@ fn secret_delivery_holds_its_boundaries_in_rootless_podman() {
             executor
         },
         10,
-        Capabilities(Capabilities::REQUIRED.0 | Capabilities::SECRET_DELIVERY.0),
+        Capabilities::REQUIRED.union(Capabilities::OS_LINUX),
         Some(Arc::clone(&key)),
     );
     let big = "v".repeat(65_000);

@@ -1,4 +1,6 @@
 //! Durations are local monotonic measurements, never differences of wall clocks.
+//! An `Instant` means nothing on another host, so an interval that spans two hosts is measured by the
+//! one observer that sees both ends. Phases overlap: their durations do not add up to elapsed time.
 use std::time::Instant;
 
 #[derive(Clone, Copy, Debug)]

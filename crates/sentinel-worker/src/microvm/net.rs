@@ -1,4 +1,4 @@
-//! The network of a microVM job (plan 16.8, TODO M05).
+//! The network of a microVM job.
 //!
 //! A job has no network unless the worker's operator sets `job_network = "egress"`, as for containers. Then
 //! the VM gets one virtio-net interface backed by a tap device, all of it inside the VM's own network
@@ -164,6 +164,7 @@ impl Policy {
             out,
             "\t\tiifname \"{TAP}\" ip saddr {GUEST} ip daddr {DNS} meta l4proto {{ udp, tcp }} th dport 53 accept"
         );
+        // The first verdict ends the chain, so the refusals have to come before the accept that lets the rest out.
         let _ = writeln!(out, "\t\tiifname \"{TAP}\" ip daddr @denied_nets drop");
         let _ = writeln!(
             out,

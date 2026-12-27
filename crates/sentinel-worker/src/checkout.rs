@@ -195,6 +195,7 @@ fn mirror_or_direct(
         None => timeout,
     };
     let deadline = Instant::now() + timeout;
+    // The other half is for the direct checkout when the mirror fails or runs out of its own.
     let share = timeout / 2;
     let attempted = match access {
         Some(access) => mirrors.checkout_authorized(workspace, repo, source, access, lease, share),

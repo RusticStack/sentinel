@@ -113,7 +113,8 @@ fn host_policy_is_shown_changed_and_validated_through_the_admin_commands() {
                     name: "builder",
                     negotiated: sentinel_protocol::negotiate::Negotiated {
                         protocol: sentinel_protocol::negotiate::ProtocolVersion(1),
-                        capabilities: sentinel_protocol::negotiate::Capabilities::REQUIRED,
+                        capabilities: sentinel_protocol::negotiate::Capabilities::REQUIRED
+                            .union(sentinel_protocol::negotiate::Capabilities::OS_LINUX),
                         arch: sentinel_protocol::negotiate::Arch::X86_64,
                     },
                 },
@@ -131,7 +132,7 @@ fn host_policy_is_shown_changed_and_validated_through_the_admin_commands() {
                 sentinel_store::dispatch::Capacity {
                     cpu_millis: 16_000,
                     memory_bytes: 64 << 30,
-                    disk_bytes: 0,
+                    disk_bytes: 64 << 30,
                 },
             )
         })
@@ -253,7 +254,8 @@ fn a_reduction_under_running_work_prints_the_over_cap_state_and_a_raise_stays_un
                     name: "builder",
                     negotiated: sentinel_protocol::negotiate::Negotiated {
                         protocol: sentinel_protocol::negotiate::ProtocolVersion(1),
-                        capabilities: sentinel_protocol::negotiate::Capabilities::REQUIRED,
+                        capabilities: sentinel_protocol::negotiate::Capabilities::REQUIRED
+                            .union(sentinel_protocol::negotiate::Capabilities::OS_LINUX),
                         arch: sentinel_protocol::negotiate::Arch::X86_64,
                     },
                 },
@@ -304,7 +306,7 @@ fn a_reduction_under_running_work_prints_the_over_cap_state_and_a_raise_stays_un
                 Capacity {
                     cpu_millis: 16_000,
                     memory_bytes: 64 << 30,
-                    disk_bytes: 0,
+                    disk_bytes: 64 << 30,
                 },
             )
         })

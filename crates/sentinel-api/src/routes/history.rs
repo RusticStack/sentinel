@@ -367,13 +367,7 @@ pub(super) fn log_search(
                 budget: logs::SEARCH_SCAN_BYTES - scanned,
                 carry: if carried { resume_carry } else { None },
             };
-            let found = match state
-                .logs
-                .search(*run, target.job, target.attempt, search)
-                .or_else(|e| match e {
-                    StoreError::NotFound => state.logs.search_legacy(target.attempt, search),
-                    e => Err(e),
-                }) {
+            let found = match state.logs.search(*run, target.job, target.attempt, search) {
                 Ok(found) => found,
                 Err(StoreError::NotFound) => {
                     missing += 1;

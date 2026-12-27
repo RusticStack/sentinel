@@ -4,57 +4,19 @@ use serde::{Deserialize, Serialize};
 #[repr(transparent)]
 pub struct ProtocolVersion(pub u16);
 
+/// The worker protocol this build speaks. There is one version until a release exists whose peers an incompatible
+/// change must keep serving; from then on `SUPPORTED_MIN` trails `SUPPORTED_MAX` by what is still served.
 pub const SUPPORTED_MIN: ProtocolVersion = ProtocolVersion(1);
-pub const SUPPORTED_MAX: ProtocolVersion = ProtocolVersion(20);
-
-/// Declared outputs in the job context, and artifact handoff between jobs: a worker below this version is never
-/// offered a job whose context holds outputs or whose job declares a handoff, so its sessions behave as before.
-pub const OUTPUTS_MIN: ProtocolVersion = ProtocolVersion(14);
-pub const HANDOFF_MIN: ProtocolVersion = ProtocolVersion(14);
-
-/// The job context's outputs travel in frames of their own (`ContextOutputs`), because the largest set a job may
-/// depend on does not fit one.
-pub const CONTEXT_OUTPUTS_MIN: ProtocolVersion = ProtocolVersion(20);
-
-/// A handoff is sent only as fast as its worker takes it: `HandoffCredit` grants frames, or ends the stream.
-pub const HANDOFF_CREDIT_MIN: ProtocolVersion = ProtocolVersion(20);
-
-/// Digest-first artifact transfer: the worker offers every file's digest and length before a body travels and
-/// the controller answers the ones the tenant already holds. A session below this version has no offer at all.
-pub const DIGEST_FIRST_MIN: ProtocolVersion = ProtocolVersion(12);
-
-pub const DIGEST_AT_END_MIN: ProtocolVersion = ProtocolVersion(9);
-
-pub const PREFETCH_MIN: ProtocolVersion = ProtocolVersion(9);
-
-/// The controller may push `Cancel` the moment a cancel commits instead of waiting for the next heartbeat.
-pub const CANCEL_PUSH_MIN: ProtocolVersion = ProtocolVersion(11);
-
-/// Runner-mode leases: the offer, the single-use configuration and the stop list. A worker below
-/// this version is never offered a runner, so its sessions behave exactly as before.
-pub const RUNNER_MIN: ProtocolVersion = ProtocolVersion(13);
-
-/// A job's additional repository checkouts: one `CheckoutSource` frame per checkout, naming the
-/// revision and the access of each declared checkout. A worker below this version is served no spec for
-/// a job that declares one, so it never checks out a repository it cannot be told about.
-pub const EXTRA_CHECKOUTS_MIN: ProtocolVersion = ProtocolVersion(15);
+pub const SUPPORTED_MAX: ProtocolVersion = ProtocolVersion(1);
 
 /// The most additional checkouts one job may declare, `sentinel_pipeline::schema::MAX_CHECKOUTS`.
 pub const MAX_CHECKOUT_SOURCES: usize = 8;
 pub const MAX_CHECKOUT_REVISION_BYTES: usize = 64;
 
-/// Task-result reuse: the context carries the run's forced-refresh flag. A worker below this version is
-/// sent `Context3`, which cannot state it, so it never learns a run asked for fresh execution.
-pub const REUSE_MIN: ProtocolVersion = ProtocolVersion(16);
-
 pub const MAX_CANCEL_PUSH: usize = 1024;
 
 pub const MAX_PREFETCH_IMAGES: usize = 8;
 pub const MAX_PREFETCH_REFERENCE_BYTES: usize = 512;
-
-pub const CACHE_CANCEL_MIN: ProtocolVersion = ProtocolVersion(8);
-
-pub const PROFILE_MIN: ProtocolVersion = ProtocolVersion(7);
 
 pub const MAX_PROFILE_LABELS: usize = 16;
 
@@ -68,21 +30,17 @@ impl Capabilities {
     pub const CGROUP_CPU: Capabilities = Capabilities(1 << 1);
     pub const CGROUP_MEMORY: Capabilities = Capabilities(1 << 2);
     pub const CGROUP_PIDS: Capabilities = Capabilities(1 << 3);
-    pub const CGROUP_IO: Capabilities = Capabilities(1 << 4);
-    pub const REFLINK: Capabilities = Capabilities(1 << 5);
-    pub const NETWORK_NONE: Capabilities = Capabilities(1 << 7);
-    pub const SECRET_DELIVERY: Capabilities = Capabilities(1 << 9);
+    pub const REFLINK: Capabilities = Capabilities(1 << 4);
     /// `/dev/kvm` opened by the worker account and a throwaway VM created.
-    pub const KVM: Capabilities = Capabilities(1 << 10);
+    pub const KVM: Capabilities = Capabilities(1 << 5);
     /// The worker's host is itself a guest (KVM reached through nested virtualization).
-    pub const KVM_NESTED: Capabilities = Capabilities(1 << 11);
-    pub const ISOLATION_CONTAINER: Capabilities = Capabilities(1 << 12);
-    pub const ISOLATION_MICROVM: Capabilities = Capabilities(1 << 13);
-    pub const ISOLATION_NATIVE: Capabilities = Capabilities(1 << 14);
-    pub const OS_LINUX: Capabilities = Capabilities(1 << 15);
-    pub const OS_WINDOWS: Capabilities = Capabilities(1 << 16);
-    /// The bits a worker states about what it can run. A worker that states none of them predates them
-    /// and runs Linux jobs in containers; jobs that state an OS or isolation need a worker that states it.
+    pub const KVM_NESTED: Capabilities = Capabilities(1 << 6);
+    pub const ISOLATION_CONTAINER: Capabilities = Capabilities(1 << 7);
+    pub const ISOLATION_MICROVM: Capabilities = Capabilities(1 << 8);
+    pub const ISOLATION_NATIVE: Capabilities = Capabilities(1 << 9);
+    pub const OS_LINUX: Capabilities = Capabilities(1 << 10);
+    pub const OS_WINDOWS: Capabilities = Capabilities(1 << 11);
+    /// The bits a worker states about what it can run. A worker that states no system is offered no job.
     pub const RUNTIME: Capabilities = Capabilities(
         Self::ISOLATION_CONTAINER.0
             | Self::ISOLATION_MICROVM.0
@@ -107,7 +65,7 @@ impl Capabilities {
     pub const fn difference(self, other: Capabilities) -> Capabilities {
         Capabilities(self.0 & !other.0)
     }
-    pub const KNOWN: Capabilities = Capabilities((1 << 17) - 1);
+    pub const KNOWN: Capabilities = Capabilities((1 << 12) - 1);
 
     /// The names of the host-runtime bits set here (`kvm`, `kvm.nested`, `isolation.*`, `os.*`), as the plan
     /// and `worker --check` spell them.
@@ -144,7 +102,7 @@ impl Arch {
     }
 }
 
-// Postcard is not self-describing: a new trailing Hello field breaks older workers, so extras go in ClientMessage::Profile.
+/// The one message whose layout can never change: it is read before either side knows the other's version.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Hello {
     pub protocol_min: ProtocolVersion,
@@ -270,18 +228,9 @@ mod tests {
         );
         let n = negotiate(&h).unwrap();
         assert_eq!(n.protocol, SUPPORTED_MAX);
-        assert_eq!(
-            negotiate(&hello(1, 2, Capabilities::REQUIRED))
-                .unwrap()
-                .protocol,
-            ProtocolVersion(2)
-        );
-        assert_eq!(
-            negotiate(&hello(1, 1, Capabilities::REQUIRED))
-                .unwrap()
-                .protocol,
-            ProtocolVersion(1)
-        );
+        // A later worker that still speaks this build's version is met there.
+        let newer = hello(1, SUPPORTED_MAX.0 + 3, Capabilities::REQUIRED);
+        assert_eq!(negotiate(&newer).unwrap().protocol, SUPPORTED_MAX);
         assert!(n.capabilities.contains(Capabilities::REFLINK));
         assert!(!n.capabilities.contains(future_bit));
     }
@@ -294,7 +243,7 @@ mod tests {
             .union(Capabilities::ISOLATION_CONTAINER)
             .union(Capabilities::ISOLATION_MICROVM)
             .union(Capabilities::OS_LINUX);
-        let n = negotiate(&hello(1, 11, kvm)).unwrap();
+        let n = negotiate(&hello(1, 1, kvm)).unwrap();
         assert_eq!(
             n.capabilities.runtime_names(),
             [
@@ -305,8 +254,8 @@ mod tests {
                 "os.linux"
             ]
         );
-        // A worker with no KVM, or one that predates the bits, still negotiates: they are placement facts.
-        assert!(negotiate(&hello(1, 11, Capabilities::REQUIRED)).is_ok());
+        // A worker with no KVM still negotiates: the bits are placement facts.
+        assert!(negotiate(&hello(1, 1, Capabilities::REQUIRED)).is_ok());
         assert_eq!(
             Capabilities::REQUIRED.intersection(Capabilities::RUNTIME),
             Capabilities::NONE
@@ -350,29 +299,6 @@ mod tests {
         assert_eq!(
             negotiate(&hello(2, 1, Capabilities::REQUIRED)),
             Err(Rejected::InvalidRange)
-        );
-    }
-
-    #[test]
-    fn digest_first_is_negotiated_and_never_assumed() {
-        // A peer that stops at 11 is welcomed at 11, and its session has no offer: the version is the promise.
-        let old = negotiate(&hello(1, 11, Capabilities::REQUIRED)).unwrap();
-        assert_eq!(old.protocol, ProtocolVersion(11));
-        assert!(old.protocol < DIGEST_FIRST_MIN);
-        let current = negotiate(&hello(1, SUPPORTED_MAX.0, Capabilities::REQUIRED)).unwrap();
-        assert_eq!(current.protocol, SUPPORTED_MAX);
-        assert!(current.protocol >= DIGEST_FIRST_MIN);
-        // A worker that offers nothing below 12 is met at 12, never at a version in between: the session a
-        // digest-first worker sends offers on is the one it asked for.
-        assert_eq!(
-            negotiate(&hello(
-                DIGEST_FIRST_MIN.0,
-                DIGEST_FIRST_MIN.0,
-                Capabilities::REQUIRED
-            ))
-            .unwrap()
-            .protocol,
-            DIGEST_FIRST_MIN
         );
     }
 
@@ -425,11 +351,11 @@ mod tests {
     #[test]
     fn wire_shapes_are_stable() {
         let r = Rejected::MissingCapabilities {
-            missing: Capabilities::CGROUP_IO,
+            missing: Capabilities::CGROUP_PIDS,
         };
         assert_eq!(
             serde_json::to_string(&r).unwrap(),
-            r#"{"reason":"missing_capabilities","missing":16}"#
+            r#"{"reason":"missing_capabilities","missing":8}"#
         );
         let h = hello(1, 1, Capabilities::REQUIRED);
         let json = serde_json::to_string(&h).unwrap();

@@ -727,7 +727,7 @@ fn redeem(state: &State, request: &mut Request) -> Route {
                 name: &name,
                 negotiated: Negotiated {
                     protocol: ProtocolVersion(1),
-                    capabilities: Capabilities::REQUIRED,
+                    capabilities: Capabilities::REQUIRED.union(Capabilities::OS_LINUX),
                     arch,
                 },
             };

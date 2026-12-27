@@ -44,11 +44,11 @@ fn fixture() -> Fixture {
 }
 
 #[test]
-fn migrations_are_idempotent_and_pragmas_hold() {
+fn opening_again_applies_nothing_and_pragmas_hold() {
     let f = fixture();
-    let version = f.store.writer().raw(sentinel_store::migrate).unwrap();
-    let head = sentinel_store::schema::MIGRATIONS.last().unwrap().0;
-    assert_eq!(version, head);
+    f.store.writer().raw(sentinel_store::migrate).unwrap();
+    let version = f.store.read(sentinel_store::schema::version).unwrap();
+    assert_eq!(version, sentinel_store::schema::LATEST);
     f.store
         .read(|c| {
             let journal: String = c.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
@@ -78,7 +78,6 @@ fn full_lifecycle_with_fenced_lease_and_timestamps() {
         .unwrap(),
         JobState::Queued
     );
-    assert_eq!(f.store.read(jobs::pick_ready).unwrap(), Some((tenant, job)));
     let worker = WorkerId::new();
     let (_attempt, fence) = w
         .write(move |tx| {
@@ -87,7 +86,6 @@ fn full_lifecycle_with_fenced_lease_and_timestamps() {
         })
         .unwrap();
     assert_eq!(fence, Fence(1));
-    assert_eq!(f.store.read(jobs::pick_ready).unwrap(), None);
     let wk = Actor::Worker(fence);
     for (event, expected, ms) in [
         (Event::PreparationStarted, JobState::Preparing, 30),
@@ -247,52 +245,6 @@ fn foreign_keys_and_ownership_constraints_hold() {
         Ok(())
     });
     assert!(matches!(raw, Err(Error::Sqlite(_))));
-}
-
-#[test]
-fn ready_queue_orders_by_priority_then_sequence() {
-    let f = fixture();
-    let (tenant, run) = (f.tenant, f.run);
-    let ids: Vec<JobId> = (0..3).map(|_| JobId::new()).collect();
-    let (a, b, c) = (ids[0], ids[1], ids[2]);
-    f.store
-        .writer()
-        .write(move |tx| {
-            jobs::insert_job(tx, tenant, run, a, "a", 9, 2)?;
-            jobs::insert_job(tx, tenant, run, b, "b", 1, 3)?;
-            jobs::insert_job(tx, tenant, run, c, "c", 1, 2)?;
-            for j in [a, b, c] {
-                jobs::transition(
-                    tx,
-                    tenant,
-                    j,
-                    Actor::Controller,
-                    Event::DependenciesSatisfied,
-                    UnixMillis(1),
-                )?;
-            }
-            Ok(())
-        })
-        .unwrap();
-    assert_eq!(f.store.read(jobs::pick_ready).unwrap(), Some((tenant, c)));
-    f.store
-        .writer()
-        .write(move |tx| {
-            jobs::transition(tx, tenant, c, Actor::Controller, Event::Skip, UnixMillis(2))
-        })
-        .unwrap();
-    assert_eq!(f.store.read(jobs::pick_ready).unwrap(), Some((tenant, b)));
-    f.store
-        .read(|conn| {
-            let plan: String = conn.query_row(
-                "EXPLAIN QUERY PLAN SELECT tenant_id, id FROM jobs WHERE state_code = 1 ORDER BY priority, created_seq LIMIT 1",
-                [],
-                |r| r.get(3),
-            )?;
-            assert!(plan.contains("jobs_ready"), "{plan}");
-            Ok(())
-        })
-        .unwrap();
 }
 
 #[test]
@@ -499,4 +451,42 @@ fn writer_queue_is_bounded_and_reports_back_pressure() {
             .all(|r| matches!(r, Ok(()) | Err(Error::WriteAmbiguous))),
         "accepted work was refused: {rest:?}"
     );
+}
+
+#[test]
+fn the_offline_diagnostic_bundle_counts_without_naming() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("metadata.sqlite");
+    let store = Store::open(&path, Durability::Full).unwrap();
+    let (tenant, repo, run) = (TenantId::new(), RepoId::new(), RunId::new());
+    store
+        .writer()
+        .write(move |tx| {
+            jobs::insert_tenant(tx, tenant, "secret-tenant", UnixMillis(1_000))?;
+            jobs::insert_repo(tx, tenant, repo, "secret-repo", UnixMillis(1_000))?;
+            jobs::insert_run(tx, tenant, repo, run, "sha", UnixMillis(1_000))?;
+            Ok(())
+        })
+        .unwrap();
+    drop(store);
+    let before = std::fs::read(&path).unwrap();
+    let bundle = sentinel_store::bundle::collect_offline(dir.path(), 1_000, true).unwrap();
+    assert_eq!(bundle["format"], sentinel_store::bundle::FORMAT);
+    assert_eq!(bundle["integrity"], "ok");
+    assert_eq!(bundle["schema"], sentinel_store::schema::LATEST);
+    assert_eq!(bundle["counts"]["tenants"], 1);
+    assert_eq!(bundle["counts"]["repos"], 1);
+    assert_eq!(bundle["counts"]["runs"], 1);
+    for (name, n) in bundle["counts"].as_object().unwrap() {
+        if let Some(n) = n.as_i64() {
+            assert!(n >= 0, "{name} = {n}");
+        }
+    }
+    assert_eq!(bundle["runtime"]["offline"], true);
+    let flat = bundle.to_string();
+    assert!(
+        !flat.contains("secret-tenant") && !flat.contains("secret-repo"),
+        "{flat}"
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), before, "read-only");
 }

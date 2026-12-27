@@ -2,9 +2,8 @@
 //! conversion of the code GitHub hands back into the App's identity and credentials.
 //!
 //! The App carries what the controller needs day to day, runner mode's permissions included, so a
-//! deployment stays one App, one click and one binding
-//! ([plan 16.10](../../../plan.md#1610-github-actions-runner-mode)). Runner mode's two are verified
-//! only for a tenant that turns it on.
+//! deployment stays one App, one click and one binding. Runner mode's two are verified only for a
+//! tenant that turns it on.
 
 use std::{fmt, net::IpAddr};
 

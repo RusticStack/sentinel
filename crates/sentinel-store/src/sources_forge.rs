@@ -1,7 +1,7 @@
 use crate::{Error, Result};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use sentinel_core::{
-    InstallationId, MigrationPermissions, RepoId, RunnerPermissions, TenantId, UnixMillis,
+    InstallationId, RepoId, RunnerPermissions, TenantId, UnixMillis, WritePermissions,
 };
 
 pub struct Snapshot<'a> {
@@ -15,7 +15,7 @@ pub struct Snapshot<'a> {
     /// gone from here at the next refresh, which is what refuses a queued job at once.
     pub runner: RunnerPermissions,
     /// What the runner label pull request is written with, withdrawn the same way.
-    pub migration: MigrationPermissions,
+    pub write: WritePermissions,
     pub expected: u64,
 }
 
@@ -26,7 +26,7 @@ struct Row {
     suspended: i64,
     permissions_valid: i64,
     runner: i64,
-    migration: i64,
+    write: i64,
 }
 
 pub fn refresh(tx: &Transaction<'_>, s: Snapshot<'_>, now: UnixMillis) -> Result<InstallationId> {
@@ -46,7 +46,7 @@ pub fn refresh(tx: &Transaction<'_>, s: Snapshot<'_>, now: UnixMillis) -> Result
     )?;
     let old = tx
         .query_row(
-            "SELECT account_id,account_personal,account_login,suspended,permissions_valid,runner_permissions,migration_permissions FROM installations WHERE id=?1",
+            "SELECT account_id,account_personal,account_login,suspended,permissions_valid,runner_permissions,write_permissions FROM installations WHERE id=?1",
             [id.as_bytes()],
             |r| {
                 Ok(Row {
@@ -56,7 +56,7 @@ pub fn refresh(tx: &Transaction<'_>, s: Snapshot<'_>, now: UnixMillis) -> Result
                     suspended: r.get(3)?,
                     permissions_valid: r.get(4)?,
                     runner: r.get(5)?,
-                    migration: r.get(6)?,
+                    write: r.get(6)?,
                 })
             },
         )
@@ -74,17 +74,17 @@ pub fn refresh(tx: &Transaction<'_>, s: Snapshot<'_>, now: UnixMillis) -> Result
             && row.suspended == i64::from(s.suspended)
             && row.permissions_valid == i64::from(s.permissions_valid)
             && row.runner == i64::from(s.runner.bits())
-            && row.migration == i64::from(s.migration.bits())
+            && row.write == i64::from(s.write.bits())
     }) {
         return Ok(id);
     }
-    if tx.execute("UPDATE installations SET account_id=?2,account_personal=?3,account_login=?4,suspended=?5,permissions_valid=?6,runner_permissions=?8,migration_permissions=?9,lifecycle_version=lifecycle_version+1 WHERE id=?1 AND lifecycle_version=?7",params![id.as_bytes(),s.account_id as i64,s.personal,s.login,s.suspended,s.permissions_valid,s.expected as i64,i64::from(s.runner.bits()),i64::from(s.migration.bits())])? != 1 { return Err(Error::Conflict); }
+    if tx.execute("UPDATE installations SET account_id=?2,account_personal=?3,account_login=?4,suspended=?5,permissions_valid=?6,runner_permissions=?8,write_permissions=?9,lifecycle_version=lifecycle_version+1 WHERE id=?1 AND lifecycle_version=?7",params![id.as_bytes(),s.account_id as i64,s.personal,s.login,s.suspended,s.permissions_valid,s.expected as i64,i64::from(s.runner.bits()),i64::from(s.write.bits())])? != 1 { return Err(Error::Conflict); }
     Ok(id)
 }
 
 // Removal disables issuance at once; only a fresh API snapshot may re-enable it.
 pub fn remove(tx: &Transaction<'_>, id: InstallationId) -> Result<()> {
-    if tx.execute("UPDATE installations SET suspended=1,permissions_valid=0,runner_permissions=0,migration_permissions=0,lifecycle_version=lifecycle_version+1 WHERE id=?1",[id.as_bytes()])? != 1 { return Err(Error::NotFound); }
+    if tx.execute("UPDATE installations SET suspended=1,permissions_valid=0,runner_permissions=0,write_permissions=0,lifecycle_version=lifecycle_version+1 WHERE id=?1",[id.as_bytes()])? != 1 { return Err(Error::NotFound); }
     Ok(())
 }
 
