@@ -192,16 +192,25 @@ pub fn free_capacity(conn: &Connection, worker: WorkerId) -> Result<Capacity> {
         .ok_or(Error::NotFound)
 }
 
-const HELD_BY_TENANT_SQL: &str =
-    "SELECT COALESCE(SUM(cpu), 0), COALESCE(SUM(memory), 0), COALESCE(SUM(disk), 0) FROM (
-         SELECT cpu_millis AS cpu, memory_bytes AS memory, disk_bytes AS disk
-         FROM attempts INDEXED BY attempts_held_by_worker
-         WHERE worker_id = ?1 AND tenant_id = ?2 AND released_ms IS NULL
+/// Counted per machine, as [`FREE_CAPACITY_SQL`] is: with a share on every identity of a host, one organization would hold
+/// another's share too.
+const HELD_BY_TENANT_SQL: &str = "WITH machine(id) AS (
+         SELECT h.id FROM workers me JOIN workers h
+              ON ((me.host_id IS NOT NULL AND h.host_id = me.host_id)
+                  OR (me.host_id IS NULL AND h.id = me.id))
+         WHERE me.id = ?1)
+     SELECT COALESCE(SUM(cpu), 0), COALESCE(SUM(memory), 0), COALESCE(SUM(disk), 0) FROM (
+         SELECT a.cpu_millis AS cpu, a.memory_bytes AS memory, a.disk_bytes AS disk
+         FROM machine m CROSS JOIN attempts a INDEXED BY attempts_held_by_worker
+              ON a.worker_id = m.id AND a.released_ms IS NULL
+         WHERE a.tenant_id = ?2
          UNION ALL
-         SELECT cpu_millis, memory_bytes, 0 FROM runner_leases INDEXED BY runner_leases_held
-         WHERE worker_id = ?1 AND tenant_id = ?2 AND released_ms IS NULL)";
+         SELECT r.cpu_millis, r.memory_bytes, 0
+         FROM machine m CROSS JOIN runner_leases r INDEXED BY runner_leases_held
+              ON r.worker_id = m.id AND r.released_ms IS NULL
+         WHERE r.tenant_id = ?2)";
 
-/// What the jobs and runners of one organization hold of a worker.
+/// What the jobs and runners of one organization hold of the machine of a worker.
 pub fn held_by_tenant(conn: &Connection, worker: WorkerId, tenant: TenantId) -> Result<Capacity> {
     Ok(conn.prepare_cached(HELD_BY_TENANT_SQL)?.query_row(
         params![worker.as_bytes(), tenant.as_bytes()],

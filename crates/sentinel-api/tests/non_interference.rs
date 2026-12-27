@@ -39,7 +39,7 @@ use sentinel_store::{
     logs::LogStore,
     objects::{Digest, Entry, Expect, Kind, Objects},
     registration::{self, Admission, Applicant, DeploymentPolicy, Terms},
-    runs,
+    runs, space,
     tenancy::{self, PoolKind},
     tokens::{self, Grant},
     workers,
@@ -1588,10 +1588,40 @@ fn what_another_organization_does_is_heard_by_nobody_else() {
             ))
         })
         .unwrap();
+    let shown = || -> Vec<String> {
+        [
+            format!("/api/v1/workers?tenant={}", world.own.org),
+            format!("/api/v1/workers/{}/jobs", world.worker),
+            format!("/api/v1/queue?tenant={}", world.own.org),
+        ]
+        .iter()
+        .map(|path| world.plain(&world.ask(&world.callers[1], "GET", path, &Body::None)))
+        .collect()
+    };
+    let before = shown();
     let (run, jobs) = world.run(tenant, repo, world.root_member(tenant), 1);
     let (attempt, fence) = world.placed(tenant, jobs[0]);
     world.log(run, jobs[0], attempt, "somebody else's line\n");
+    assert_eq!(shown(), before, "while its job runs on the machine of both");
     world.fail(attempt, fence);
+    assert_eq!(shown(), before, "after it");
+    // Somebody fills the disk of all.
+    let disk = |free: u64| {
+        let marks = space::Watermarks {
+            reserve: 1 << 20,
+            low: 1 << 20,
+            high: 2 << 20,
+            floor: 1 << 17,
+        };
+        let disk = space::Admission::with_probe(marks, move || Ok(free)).unwrap();
+        world.objects.set_admission(Arc::new(disk));
+        // Room is measured, not told: any change makes the thread look.
+        world.store.touched().worker(WorkerId::new());
+    };
+    disk(1 << 20);
+    thread::sleep(Duration::from_millis(500));
+    assert_eq!(shown(), before, "while placement is paused");
+    disk(1 << 40);
     let (pool, now) = (world.pool, UnixMillis::now());
     world.write(move |tx| {
         tenancy::revoke_pool_grant(tx, Authority::HostLocal, pool, tenant, now)?;

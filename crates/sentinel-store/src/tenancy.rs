@@ -350,6 +350,34 @@ pub fn require_pool_access(conn: &Connection, tenant: TenantId, pool: PoolId) ->
     }
 }
 
+/// Whether the caller belongs to another organization with a share of the pool, and may read for it: only then may an answer
+/// say that a machine is shared, because only then does its reader know.
+pub fn has_another_share(
+    conn: &Connection,
+    principal: Principal,
+    pool: PoolId,
+    tenant: TenantId,
+) -> Result<bool> {
+    if principal.tenant.is_some() {
+        return Ok(false);
+    }
+    Ok(conn
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM pool_grants g
+             JOIN memberships m ON m.tenant_id = g.tenant_id AND m.user_id = ?1
+             JOIN tenants t ON t.id = g.tenant_id AND t.active = 1
+             WHERE g.pool_id = ?2 AND g.tenant_id <> ?3 AND g.share_cpu_millis IS NOT NULL)",
+        )?
+        .query_row(
+            params![
+                principal.user.as_bytes(),
+                pool.as_bytes(),
+                tenant.as_bytes()
+            ],
+            |r| r.get(0),
+        )?)
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct PoolRecord {
     pub id: PoolId,

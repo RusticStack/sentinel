@@ -332,7 +332,7 @@ Org admin, unless marked.
 
 | Route | Who | |
 |---|---|---|
-| `GET /workers?tenant` | member | The organization's pools and their machines: connected or not, size, labels, and what its own jobs hold and leave. With a [share](tenancy.md#give-each-a-share) the size is the share. Platform admins get the whole machine: every job, `kind` of the pool, `transport`, `cache_bytes`, `host_workers` |
+| `GET /workers?tenant` | member | The organization's pools and their machines: connected or not, size, labels, and what its own jobs hold and leave. With a [share](tenancy.md#give-each-a-share) the size is the share, and a pool says `share: true` to somebody who has another organization's share of it too, so that both can be added up. Platform admins get the whole machine: every job, its disk, `kind` of the pool, `transport`, `cache_bytes`, `host_workers` |
 | `GET /workers/{wrk}/jobs?since_ms` | member | What a machine ran in the last 30 minutes (at most 24 hours), as far as you may read it, and a total for the rest of your organizations |
 | `GET /queue?tenant&limit` | member | Waiting jobs, oldest first, each with a `reason` |
 | `POST /workers/{wrk}/drain` | platform admin | Give it no new jobs |

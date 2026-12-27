@@ -379,15 +379,18 @@ pub(super) fn workers_view(state: &State, request: &crate::http::Request, query:
                     let member = (!platform).then_some((tenant, pool.share));
                     loads.push(views::worker_load(c, worker.id, member)?);
                 }
-                out.push((pool, live, loads));
+                let share = !platform
+                    && pool.share.is_some()
+                    && tenancy::has_another_share(c, who.principal, pool.id, tenant)?;
+                out.push((pool, live, loads, share));
             }
             Ok((platform, out))
         })
         .map_err(store_error)?;
     ok(json!({
-        "pools": pools.iter().map(|(pool, live, loads)| {
-            // Without a share the disk is what the machine measures, whoever fills it.
-            let disk = platform || pool.share.is_some();
+        "pools": pools.iter().map(|(pool, live, loads, share)| {
+            // The disk is what the machine measures, whoever fills it. That it is there for a share only would tell of one.
+            let disk = platform;
             let mut out = json!({
             "id": pool.id.to_string(), "name": pool.name,
             "workers": live.iter().zip(loads).map(|(w, load)| {
@@ -424,6 +427,9 @@ pub(super) fn workers_view(state: &State, request: &crate::http::Request, query:
                 worker
             }).collect::<Vec<_>>(),
             });
+            if *share {
+                out["share"] = json!(true);
+            }
             // Who else uses the pool is not a member's to know, nor that somebody does.
             if platform {
                 out["kind"] = json!(match pool.kind {

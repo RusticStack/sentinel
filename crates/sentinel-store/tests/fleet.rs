@@ -935,6 +935,72 @@ fn a_share_is_there_whatever_the_others_run_and_is_never_exceeded() {
     assert_eq!((seen.held_attempts, seen.held.cpu_millis), (3, 3_000));
 }
 
+#[test]
+fn a_share_is_one_of_the_machine_however_many_workers_run_on_it() {
+    let f = fixture();
+    let on_host = || worker(&f, f.pool, 8_000, 16 << 30, 20 << 30, &[], Some(HOST), &[]);
+    let (w1, w2) = (on_host(), on_host());
+    let (other, other_repo) = other_tenant(&f, "beta");
+    let (pool, tenant) = (f.pool, f.tenant);
+    f.store
+        .writer()
+        .write(move |tx| tenancy::revoke_pool_grant(tx, Authority::HostLocal, pool, tenant, NOW))
+        .unwrap();
+    for tenant in [other, tenant] {
+        grant_share(&f, tenant, Some(share(4, 8, 10))).unwrap();
+    }
+    let one = single_job(1, "1GiB", "1GiB");
+    for ms in 0..8 {
+        run(&f, other, other_repo, &one, at(2_000 + ms));
+    }
+    let fill = || {
+        [w1, w2]
+            .iter()
+            .flat_map(|w| std::iter::from_fn(|| place(&f, *w, f.pool, at(4_000))))
+            .count()
+    };
+    assert_eq!(fill(), 4, "one share, not one for each worker");
+    for ms in 0..8 {
+        run(&f, f.tenant, f.repo, &one, at(3_000 + ms));
+    }
+    assert_eq!(fill(), 4, "the other half is still there");
+}
+
+#[test]
+fn that_a_machine_is_shared_is_said_only_to_who_has_two_shares_of_it() {
+    let f = fixture();
+    let (other, _) = other_tenant(&f, "beta");
+    let (pool, tenant, root) = (f.pool, f.tenant, f.root);
+    let (one, both) = (UserId::new(), UserId::new());
+    f.store
+        .writer()
+        .write(move |tx| {
+            tenancy::revoke_pool_grant(tx, Authority::HostLocal, pool, tenant, NOW)?;
+            let admin = Principal::new(root, P::ALL, None, None);
+            for (user, name) in [(one, "One"), (both, "Both")] {
+                provisioning::insert_human(tx, user, name, false, NOW)?;
+                auth::set_membership(tx, admin, tenant, user, Role::Reader)?;
+            }
+            auth::set_membership(tx, admin, other, both, Role::Reader)
+        })
+        .unwrap();
+    for tenant in [other, tenant] {
+        grant_share(&f, tenant, Some(share(4, 8, 10))).unwrap();
+    }
+    let knows = |user, only| {
+        let reader = Principal::new(user, P::ALL, only, None);
+        f.store
+            .read(|c| tenancy::has_another_share(c, reader, pool, tenant))
+            .unwrap()
+    };
+    assert!(knows(both, None));
+    assert!(!knows(one, None));
+    assert!(
+        !knows(both, Some(tenant)),
+        "a credential of one organization"
+    );
+}
+
 /// A large job of one organization reserves a path in its own share only.
 #[test]
 fn a_large_job_holds_back_nobody_with_a_share_of_their_own() {
