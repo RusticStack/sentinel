@@ -3,7 +3,7 @@ import { type ReactNode, Suspense } from "react";
 import type { Fault } from "@/api/loaded";
 import type { RepositoryGrants } from "@/api/administration";
 import type { BoundSource, Deliveries, Installations, PipelineState, Source } from "@/api/sources";
-import { Problem } from "@/components/page/load";
+import { Problem, sentence } from "@/components/page/load";
 import { WithRail } from "@/components/page/layouts";
 import { PageHead } from "@/components/page/page-head";
 import { Fact, Facts, Section } from "@/components/page/section";
@@ -183,48 +183,60 @@ async function Refused({ slug, name, admin }: { slug: string; name: string; admi
   const refusals = sync.refusals.filter(({ repository }) => repository.id === of.id);
   const found = admin ? await read<Installations>(`${tenantPath(slug)}/github/installations`) : null;
   const lacking = found?.ok ? found.value.installations.filter(({ missing }) => missing.length) : [];
+  const strong = "font-medium text-foreground";
+  const link = "text-foreground underline decoration-line-strong hover:decoration-current";
+  const named = ({ run, check }: (typeof refusals)[number]) =>
+    run ? (
+      <Link href={runHref(run)} className={link}>
+        {check}
+      </Link>
+    ) : (
+      <span className="text-foreground">{check}</span>
+    );
+  const [only] = of.refused === 1 ? refusals : [];
   return (
     <div id="refused" className="flex items-start gap-2.5 border-t bg-warn-tint px-(--gutter) py-3 text-muted-foreground">
       <TriangleAlertIcon className="mt-0.5 size-4 shrink-0 text-warn" />
       <div className="max-w-[96ch] min-w-0">
-      <p>
-        <strong className="font-medium text-foreground">
-          GitHub refused {count(of.refused, "result")} in the last 24 hours{of.last_refused_ms ? <>, the last one <Ago ms={of.last_refused_ms} /></> : null}.
-        </strong>{" "}
-        The commit there may lack its check or show an older one; the run here is right.{" "}
-        {lacking.length ? (
-          <>
-            The App lacks {lacking.flatMap(({ missing }) => missing).filter((each, i, all) => all.indexOf(each) === i).join(", ")}:{" "}
-            <a href={lacking[0]!.settings_url} className="text-foreground underline decoration-line-strong hover:decoration-current">
-              accept it on GitHub
-            </a>
-            , and results are sent again within the hour.
-          </>
-        ) : (
-          <>
-            <Link href={feedHref({ repo: `${slug}/${name}` })} className="text-foreground underline decoration-line-strong hover:decoration-current">
-              Compare its runs
-            </Link>{" "}
-            with the commits on GitHub.
-          </>
-        )}
-      </p>
-      {refusals.length ? (
-        <ul aria-label="Refused results" className="mt-2 flex flex-col gap-1">
-          {refusals.map(({ run, job, check, reason, at_ms }) => (
-            <li key={`${at_ms} ${run} ${job} ${check}`} className="break-words">
-              {run ? (
-                <Link href={runHref(run)} className="text-foreground underline decoration-line-strong hover:decoration-current">
-                  {check}
-                </Link>
-              ) : (
-                <span className="text-foreground">{check}</span>
-              )}
-              , <Ago ms={at_ms} />: {reason}
-            </li>
-          ))}
-        </ul>
-      ) : null}
+        <p className="break-words">
+          {only ? (
+            <>
+              <strong className={strong}>GitHub refused a result</strong> <Ago ms={only.at_ms} />, {named(only)}: {sentence(only.reason)}{" "}
+            </>
+          ) : (
+            <>
+              <strong className={strong}>
+                GitHub refused {count(of.refused, "result")} in the last 24 hours{of.last_refused_ms ? <>, the last one <Ago ms={of.last_refused_ms} /></> : null}.
+              </strong>{" "}
+            </>
+          )}
+          The commit there may lack its check or show an older one; the run here is right.{" "}
+          {lacking.length ? (
+            <>
+              The App lacks {lacking.flatMap(({ missing }) => missing).filter((each, i, all) => all.indexOf(each) === i).join(", ")}:{" "}
+              <a href={lacking[0]!.settings_url} className={link}>
+                accept it on GitHub
+              </a>
+              , and results are sent again within the hour.
+            </>
+          ) : refusals.length ? null : (
+            <>
+              <Link href={feedHref({ repo: `${slug}/${name}` })} className={link}>
+                Compare its runs
+              </Link>{" "}
+              with the commits on GitHub.
+            </>
+          )}
+        </p>
+        {!only && refusals.length ? (
+          <ul aria-label="Refused results" className="mt-2 flex flex-col gap-1">
+            {refusals.map((each) => (
+              <li key={`${each.at_ms} ${each.run} ${each.job} ${each.check}`} className="break-words">
+                {named(each)}, <Ago ms={each.at_ms} />: {sentence(each.reason)}
+              </li>
+            ))}
+          </ul>
+        ) : null}
       </div>
     </div>
   );

@@ -35,7 +35,7 @@ export default async function ServiceAccountPage({ params }: PageProps<"/organiz
   const given = repos.ok ? repos.value : null;
   // A controller without this read answers 404; anything else is a failure.
   const silent = !repos.ok && repos.error.status === 404;
-  const setRepository = (primary: boolean) => <AskService of="access" {...about} given={given} label="Set a repository" size="sm" primary={primary} />;
+  const setRepository = (primary: boolean) => <AskService of="access" {...about} given={given} label="Give it a repository" size="sm" primary={primary} />;
   return (
     <>
       <TopBar
@@ -60,7 +60,7 @@ export default async function ServiceAccountPage({ params }: PageProps<"/organiz
                 </Fact>
               </Facts>
               <p className="px-(--gutter) pb-4 text-muted-foreground">
-                Its role is changed, and it is removed, under{" "}
+                Change its role or remove it under{" "}
                 <Link href={organizationHref(slug, "members", { q: name })} className="underline decoration-line-strong hover:text-foreground">
                   Members
                 </Link>

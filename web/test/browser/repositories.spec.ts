@@ -27,8 +27,8 @@ test("what GitHub refused leads to why", async ({ page }) => {
   await expect(page.getByRole("row", { name: /storefront-web/ }).getByText(/^3 results and 1 event waiting for 9 min/)).toBeVisible();
   await page.getByRole("link", { name: "1 result refused in 24 hours" }).click();
   await expect(page).toHaveURL(/storefront-web#refused$/);
-  await expect(page.getByText("GitHub refused 1 result in the last 24 hours")).toBeVisible();
-  await expect(page.getByRole("list", { name: "Refused results" })).toContainText("Resource not accessible by integration");
+  await expect(page.locator("#refused")).toContainText(/GitHub refused a result 2 h ago, sentinel \/ test: Resource not accessible by integration\./);
+  await expect(page.getByRole("list", { name: "Refused results" })).toHaveCount(0);
   await expect(page.getByRole("link", { name: "sentinel / test" })).toHaveAttribute("href", /^\/runs\/run_/);
 });
 

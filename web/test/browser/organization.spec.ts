@@ -295,13 +295,23 @@ test.describe("as an administrator", () => {
     const dialog = page.getByRole("dialog", { name: "Add a secret to app" });
     await dialog.getByLabel("Name", { exact: true }).fill("SENTRY_DSN");
     await dialog.getByLabel("Value", { exact: true }).fill("a value");
-    await dialog.getByLabel("Step", { exact: true }).fill("push");
+    // The jobs there are, and a name that no job has yet.
+    const job = dialog.getByLabel("Job", { exact: true });
+    await expect(job.getByRole("option", { name: "clippy" })).toHaveCount(1);
+    await job.selectOption("Another job…");
+    const other = dialog.getByLabel("Another job", { exact: true });
     await dialog.getByRole("button", { name: "Add secret" }).click();
-    await expect(dialog.getByRole("combobox", { name: "Job" }).or(dialog.getByRole("textbox", { name: "Job" }))).toHaveAccessibleDescription(/Name the job this step belongs to/);
+    await expect(other).toHaveAccessibleDescription(/Enter the job's name/);
     expect(await fake("changes")).toEqual([]);
-    await dialog.getByLabel("Job", { exact: true }).fill("deploy");
+    await other.fill("deploy");
+    await expect(dialog.getByText("No job of that name yet.")).toBeVisible();
+    await dialog.getByLabel("Step", { exact: true }).selectOption("Another step…");
+    await dialog.getByLabel("Another step", { exact: true }).fill("push");
     await dialog.getByRole("button", { name: "Add secret" }).click();
     await expect(page.getByRole("row", { name: /SENTRY_DSN/ })).toContainText("deploy, step push");
+    await page.getByRole("button", { name: "More about SENTRY_DSN" }).click();
+    await page.getByRole("menuitem", { name: "Jobs that get it" }).click();
+    await expect(page.getByRole("dialog").getByRole("listitem")).toContainText("No job of that name yet");
   });
 
   test("a deleted secret says which job still expects it, and is not taken for one of the organization", async ({ page }) => {
@@ -310,7 +320,8 @@ test.describe("as an administrator", () => {
     const dialog = page.getByRole("dialog", { name: "Add a secret to app" });
     await dialog.getByLabel("Name", { exact: true }).fill("SENTRY_DSN");
     await dialog.getByLabel("Value", { exact: true }).fill("a value");
-    await dialog.getByLabel("Job", { exact: true }).fill("deploy");
+    await dialog.getByLabel("Job", { exact: true }).selectOption("Another job…");
+    await dialog.getByLabel("Another job", { exact: true }).fill("deploy");
     await dialog.getByRole("button", { name: "Add secret" }).click();
     await page.getByRole("button", { name: "More about SENTRY_DSN" }).click();
     await page.getByRole("menuitem", { name: "Delete" }).click();
@@ -347,14 +358,14 @@ test.describe("as an administrator", () => {
     await page.getByRole("button", { name: "Use a secret of acme" }).click();
     const use = page.getByRole("dialog", { name: "Use a secret of acme in app" });
     await use.getByLabel("Secret", { exact: true }).selectOption("REGISTRY_LOGIN");
-    await use.getByLabel("Job", { exact: true }).fill("build");
+    await use.getByLabel("Job", { exact: true }).selectOption("test");
     await use.getByRole("button", { name: "Allow and give" }).click();
     const row = page.getByRole("row", { name: /REGISTRY_LOGIN/ });
-    await expect(row).toContainText("build");
+    await expect(row).toContainText("test");
     expect((await fake("changes")).map(({ path }: { path: string }) => path.replace(/\?.*/, ""))).toEqual(["/tenants/acme/secrets/REGISTRY_LOGIN/allow", "/tenants/acme/secret-bindings/REGISTRY_LOGIN"]);
     await page.getByRole("button", { name: "More about REGISTRY_LOGIN" }).click();
     await page.getByRole("menuitem", { name: "Jobs that get it" }).click();
-    await page.getByRole("dialog").getByRole("button", { name: "Take away from build" }).click();
+    await page.getByRole("dialog").getByRole("button", { name: "Take away from test" }).click();
     await expect(page.getByRole("dialog")).toContainText("No job gets it yet.");
   });
 
@@ -399,7 +410,7 @@ test.describe("as an administrator", () => {
     await fake("office", { set: { given: { app: [{ user: BOT, access: ["read", "run"] }] } } });
     await page.reload();
     await expect(page.getByRole("table", { name: "Repositories of release-bot" }).getByRole("row", { name: /app/ })).toContainText("Read and run");
-    await page.getByRole("button", { name: "Set a repository" }).click();
+    await page.getByRole("button", { name: "Give it a repository" }).click();
     const dialog = page.getByRole("dialog");
     await dialog.getByLabel("Repository", { exact: true }).selectOption("app");
     await expect(dialog.getByRole("radio", { name: /^Read and run/ })).toBeChecked();

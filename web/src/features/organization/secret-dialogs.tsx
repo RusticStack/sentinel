@@ -18,7 +18,7 @@ import { Input } from "@/components/ui/input";
 import { NativeSelect } from "@/components/ui/native-select";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Textarea } from "@/components/ui/textarea";
-import { JobFields, readJob } from "./secret-job-fields";
+import { JobFields, readJob, useKnownJobs } from "./secret-job-fields";
 import { bindingPath, MOVED, once, receiver, secretPath } from "./secret-paths";
 import { expectedVersion, nameProblem, valueProblem } from "./secret-rules";
 
@@ -86,7 +86,7 @@ function SetSecret({ slug, repo, secrets, replaces, onClose, onAsk }: SecretDial
       <Field label="Value" hint="Stored exactly as it is here, line breaks included." error={problems.value}>
         {(wiring) => <Textarea {...wiring} name="value" rows={4} autoComplete="off" autoCapitalize="none" spellCheck={false} className="font-mono text-xs!" />}
       </Field>
-      {repo && !version ? <JobFields slug={slug} repo={repo} problems={problems} /> : null}
+      {repo && !version ? <RepositoryJobs slug={slug} repo={repo} problems={problems} /> : null}
       <FormProblem>{problems.form}</FormProblem>
       <DialogFooter>
         <Button onClick={onClose}>Cancel</Button>
@@ -98,17 +98,19 @@ function SetSecret({ slug, repo, secrets, replaces, onClose, onAsk }: SecretDial
   );
 }
 
+const RepositoryJobs = ({ slug, repo, problems }: { slug: string; repo: string; problems: Problems }) => <JobFields known={useKnownJobs(slug, repo)} problems={problems} />;
+
 /** Which jobs of a repository get a secret. */
 function Jobs({ slug, repo, bindings, name, from, onClose }: SecretDialogProps & { repo: string; name: string; from: boolean }) {
   const { busy, send, press } = useChange();
+  const known = useKnownJobs(slug, repo);
   const given = bindings.filter((each) => each.name === name);
-  const { form, problems } = useForm(async (values, target): Promise<Problems | void> => {
+  const { form, problems } = useForm(async (values): Promise<Problems | void> => {
     const { job, step, wrong } = readJob(values);
     if (Object.keys(wrong).length) return wrong;
     // A repository's own secret is meant even where the organization has one of the same name.
     const result = await send("bind", bindingPath(slug, repo, { name, job, step }), { method: "PUT", body: from ? { from_tenant: true } : { override_tenant: true } }, `${receiver({ job, step }).replace(/^e/, "E")} gets ${name}.`);
     if (!result.ok) return { form: why(result.error) };
-    target.reset();
   });
   return (
     <>
@@ -122,7 +124,10 @@ function Jobs({ slug, repo, bindings, name, from, onClose }: SecretDialogProps &
             const key = `${job} ${step}`;
             return (
               <li key={key} className="flex min-h-10 items-center justify-between gap-4 py-1 pr-1.5 pl-3">
-                <span className="min-w-0 break-words">{receiver({ job, step }).replace(/^e/, "E")}</span>
+                <span className="min-w-0 break-words">
+                  {receiver({ job, step }).replace(/^e/, "E")}
+                  {job && known.all && !known.jobs.has(job) ? <span className="block text-xs text-warn">No job of that name yet</span> : null}
+                </span>
                 <BusyButton variant="ghost" size="sm" busy={busy === key} onClick={() => press(key, bindingPath(slug, repo, { name, job, step }), { method: "DELETE" }, `${name} no longer goes to ${receiver({ job, step })}. The secret stays.`, `${name} still goes there.`)}>
                   Take away<span className="sr-only"> from {receiver({ job, step })}</span>
                 </BusyButton>
@@ -134,7 +139,7 @@ function Jobs({ slug, repo, bindings, name, from, onClose }: SecretDialogProps &
         <p className="text-warn">No job gets it yet. One that names it fails before its first step.</p>
       )}
       <form {...form} aria-label="Give it to a job" className="flex flex-col gap-4">
-        <JobFields slug={slug} repo={repo} problems={problems} />
+        <JobFields key={given.length} known={known} problems={problems} />
         <FormProblem>{problems.form}</FormProblem>
         <BusyButton type="submit" busy={busy === "bind"} className="self-start">
           {busy === "bind" ? "Giving…" : "Give it to this job"}
@@ -186,7 +191,7 @@ function UseShared({ slug, repo, secrets, shared, onClose }: SecretDialogProps &
           </NativeSelect>
         )}
       </Field>
-      <JobFields slug={slug} repo={repo} problems={problems} />
+      <RepositoryJobs slug={slug} repo={repo} problems={problems} />
       <FormProblem>{problems.form}</FormProblem>
       <DialogFooter>
         <Button onClick={onClose}>Cancel</Button>
