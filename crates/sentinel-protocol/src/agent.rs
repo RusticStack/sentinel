@@ -55,7 +55,7 @@ pub enum Request {
     SignalAll {
         signal: i32,
     },
-    /// Kills every process except the agent: what earlier steps left running. Answers `Done`.
+    /// Kills every process except the agent: what earlier steps left running. Answers `Done` once they are gone.
     KillStrays,
     /// Answers `OomKills` with the guest kernel's OOM-kill count.
     OomKills,
