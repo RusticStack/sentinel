@@ -61,9 +61,7 @@ impl SessionHandler for Logs {
     fn acknowledged(&self, _: WorkerId, _: AttemptId, _: Fence) {}
     fn declined(&self, _: WorkerId, _: AttemptId, _: Fence) {}
     fn reported(&self, _: WorkerId, _: AttemptId, _: Fence, _: Event, _: Option<Vec<u8>>) {}
-    fn spec(&self, _: WorkerId, _: AttemptId) -> Option<(JobContext, Vec<u8>)> {
-        None
-    }
+    fn spec_requested(&self, _: WorkerId, _: AttemptId, _: sentinel_link::session::Sender) {}
     fn log(&self, _: WorkerId, attempt: AttemptId, frame: Frame) -> LogVerdict {
         match self.store.append(self.run, self.job, attempt, &frame) {
             Ok(
@@ -163,8 +161,8 @@ fn a_spool_refusing_its_tail_still_closes_the_log_with_the_gaps_declared() {
         WorkerId::new(),
         Hello {
             protocol_min: ProtocolVersion(1),
-            protocol_max: ProtocolVersion(6),
-            capabilities: Capabilities::REQUIRED,
+            protocol_max: sentinel_protocol::negotiate::SUPPORTED_MAX,
+            capabilities: Capabilities::REQUIRED.union(Capabilities::OS_LINUX),
             arch: Arch::X86_64,
             software: "test".into(),
         },

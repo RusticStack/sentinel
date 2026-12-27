@@ -107,11 +107,7 @@ Delivery is scoped to one attempt:
    the job is preparing or running, that cancellation is not desired, and that
    the tenant and pool may still run it. Any failure is `NoSpec`.
 3. The credential is opened and sent as a `Source` message ahead of the spec
-   chunks, together with the event facts the spec's expressions may read —
-   **protocol 3**. A worker below protocol 3 is served `NoSpec` instead:
-   checking out a bound repository without its credential would either fail
-   or, worse, succeed against a public mirror, and a worker that cannot decode
-   the context must not misread it.
+   chunks, together with the event facts the spec's expressions may read.
 
 The token never reaches a URL, `.git/config`, the job environment or a log
 line. Errors carry one bounded, control-character-free line of Git/SSH output
@@ -392,19 +388,6 @@ both.
 Deploy credentials must be provisioned **read-only** at the Git provider.
 Sentinel stores and delivers them, and cannot make a write-capable token safe.
 
-## Compatibility
-
-Migration 017 adds `source_bindings` and `source_audit` and extends
-`installations`; migration 018 adds `source_intake_tokens` and
-`webhook_deliveries` ([intake](intake.md)); migration 019 adds the resolved
-delivery states and per-run provenance ([intake](intake.md)); migration 66 adds
-`merge_deliveries` and `run_provenance.group_ref` for merge-queue groups
-([merge groups](#merge-groups)). Repositories
-stay unbound until bound. Protocol 2 adds the `Source` message and protocol 3
-the event context; a worker below protocol 3 is served `NoSpec`. Intake uses
-`POST /api/v1/hooks/github` and `POST /api/v1/intake/{repo}`. See
-[compatibility](compatibility.md).
-
 ## Verification
 
 - `crates/sentinel-store/tests/sources.rs`: binding without a forge row;
@@ -424,10 +407,9 @@ the event context; a worker below protocol 3 is served `NoSpec`. Intake uses
   fallback routes before any file, credential or connection (a loopback
   listener sees no connection), and a remaining validity of seconds caps a
   60 s checkout or fallback deadline against a remote that never answers.
-- `crates/sentinel-link/tests/source_delivery.rs`: a bound source reaches a
-  protocol-2 worker with its credential only after acknowledgement, its
-  validity restated on the worker's clock to cover a whole checkout, and a
-  protocol-1 worker receives `NoSpec` rather than running without it.
+- `crates/sentinel-link/tests/source_delivery.rs`: a bound source reaches the
+  worker with its credential only after acknowledgement, its
+  validity restated on the worker's clock to cover a whole checkout.
 - `crates/sentinel-store/tests/sources.rs`, `crates/sentinel-protocol`
   (`source.rs` unit tests) and `crates/sentinel-git/tests/manual_destination.rs`:
   manual remotes naming IP literals, bare hostnames or private suffixes are

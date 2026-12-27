@@ -36,10 +36,6 @@ struct Fixture {
 }
 
 fn fixture() -> Fixture {
-    fixture_at(10)
-}
-
-fn fixture_at(protocol: u16) -> Fixture {
     let dir = tempfile::tempdir().unwrap();
     let key_path = dir.path().join("master.key");
     Key::create(&key_path).unwrap();
@@ -90,10 +86,8 @@ fn fixture_at(protocol: u16) -> Fixture {
                         fingerprint,
                         name: "secret-test-worker",
                         negotiated: Negotiated {
-                            protocol: ProtocolVersion(protocol),
-                            capabilities: Capabilities(
-                                Capabilities::REQUIRED.0 | Capabilities::SECRET_DELIVERY.0,
-                            ),
+                            protocol: ProtocolVersion(1),
+                            capabilities: Capabilities::REQUIRED.union(Capabilities::OS_LINUX),
                             arch: Arch::X86_64,
                         },
                     },
@@ -300,7 +294,8 @@ fn delivery(
             move |tx| secrets::prepare_delivery(tx, &key, worker, attempt, now)
         })
         .unwrap();
-    let bundle = postcard::from_bytes(prepared.encoded.as_slice()).unwrap();
+    let bundle =
+        sentinel_protocol::secrets::DeliveryBundle::decode(prepared.encoded.as_slice()).unwrap();
     (prepared.fence, bundle)
 }
 
@@ -519,30 +514,6 @@ fn preparation_is_acknowledgement_fenced_and_reruns_use_current_versions() {
             ("TOKEN".into(), 2)
         ]
     );
-}
-
-#[test]
-fn a_secret_job_is_never_placed_on_a_worker_below_protocol_10() {
-    let f = fixture_at(9);
-    create_run(&f, UnixMillis(2_000));
-    let (worker, pool) = (f.worker, f.pool);
-    let offer = f
-        .store
-        .writer()
-        .write(move |tx| {
-            dispatch::place(
-                tx,
-                worker,
-                pool,
-                dispatch::DEFAULT_LEASE_MS,
-                UnixMillis(2_100),
-            )
-        })
-        .unwrap();
-    assert!(offer.is_none(), "placed on a protocol-9 worker");
-    let f = fixture();
-    create_run(&f, UnixMillis(2_000));
-    next_offer(&f, UnixMillis(2_100));
 }
 
 fn use_audit(f: &Fixture, attempt: sentinel_core::AttemptId) -> Vec<(String, String)> {

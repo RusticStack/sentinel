@@ -69,7 +69,7 @@ fn fixture() -> Fixture {
             suspended: false,
             permissions_valid: true,
             runner: sentinel_core::RunnerPermissions::ALL,
-            migration: sentinel_core::MigrationPermissions::ALL,
+            write: sentinel_core::WritePermissions::ALL,
             expected: 0,
         },
         NOW,
@@ -270,6 +270,7 @@ fn a_check_run_rerequest_requeues_the_terminal_run() {
         .find(|row| row.scope == jobs[0].to_string())
         .unwrap();
     let tx = f.conn.transaction().unwrap();
+    checks::create_started(&tx, publication.id, publication.seq, NOW).unwrap();
     checks::published(
         &tx,
         publication.id,
@@ -289,7 +290,10 @@ fn a_check_run_rerequest_requeues_the_terminal_run() {
             installation: INSTALLATION,
             repository: GITHUB_REPO_ID,
             head: SHA_B.into(),
-            check: Some((4242, publication.external_id.clone())),
+            check: Some((
+                4242,
+                checks::create_identity(&publication.external_id, publication.seq),
+            )),
             suite: 9001,
         },
     );
@@ -546,7 +550,7 @@ fn receipts_are_purged_by_age_but_never_inside_the_replay_window() {
 }
 
 #[test]
-fn a_check_suite_rerequest_resolves_by_suite_including_legacy_rows() {
+fn a_check_suite_rerequest_also_reaches_checks_whose_suite_is_unknown() {
     let mut f = fixture();
     let (run, jobs) = create_run(&mut f, NOW);
     finish(&mut f, &jobs);
@@ -1014,7 +1018,7 @@ fn a_revocation_never_lands_on_a_binding_that_changed_since_it_was_read() {
             suspended: false,
             permissions_valid: true,
             runner: sentinel_core::RunnerPermissions::ALL,
-            migration: sentinel_core::MigrationPermissions::ALL,
+            write: sentinel_core::WritePermissions::ALL,
             expected: 0,
         },
         &[(repo, version)],

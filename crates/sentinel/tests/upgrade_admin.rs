@@ -5,60 +5,23 @@
 
 use std::{path::Path, process::Command};
 
-use sentinel_store::{Connection, schema};
-
-fn sentinel(args: &[&str]) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_sentinel"))
-        .args(args)
-        .output()
-        .unwrap()
-}
+use sentinel_store::{Connection, Durability, Store, schema};
 
 fn check(data: &Path) -> (std::process::Output, serde_json::Value) {
-    let output = sentinel(&[
-        "admin",
-        "upgrade",
-        "check",
-        "--data-dir",
-        data.to_str().unwrap(),
-    ]);
+    let output = Command::new(env!("CARGO_BIN_EXE_sentinel"))
+        .args(["admin", "upgrade", "check", "--data-dir"])
+        .arg(data)
+        .output()
+        .unwrap();
     let report = serde_json::from_slice(&output.stdout)
         .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&output.stdout)));
     (output, report)
 }
 
-/// A database one migration behind this build, holding a tenant and a worker that enrolled from a
-/// newer release: what an operator inspecting a populated deployment finds.
-fn populated_one_behind(data: &Path) {
-    std::fs::create_dir_all(data).unwrap();
-    let mut conn = Connection::open(data.join(sentinel_store::METADATA_FILE)).unwrap();
-    conn.execute_batch(
-        "CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY, applied_ms INTEGER NOT NULL);",
-    )
-    .unwrap();
-    for &(version, sql) in schema::MIGRATIONS
-        .iter()
-        .take((schema::LATEST - 1) as usize)
-    {
-        let tx = conn.transaction().unwrap();
-        tx.execute_batch(sql).unwrap();
-        if version >= schema::READABLE_BY_SINCE {
-            tx.execute(
-                "INSERT INTO schema_migrations VALUES (?1, 1, ?2)",
-                (version, schema::readable_by(version)),
-            )
-            .unwrap();
-        } else {
-            tx.execute("INSERT INTO schema_migrations VALUES (?1, 1)", [version])
-                .unwrap();
-        }
-        tx.commit().unwrap();
-    }
-    conn.execute(
-        "INSERT INTO tenants(id, slug, created_ms) VALUES(?1, 'acme', 1)",
-        [[1_u8; 16].as_slice()],
-    )
-    .unwrap();
+/// A database at this build's schema with a worker that enrolled from a newer release.
+fn populate(path: &Path) {
+    drop(Store::open(path, Durability::Normal).unwrap());
+    let conn = Connection::open(path).unwrap();
     conn.execute(
         "INSERT INTO pools(id, name, kind, created_ms) VALUES(?1, 'builders', 1, 1)",
         [[2_u8; 16].as_slice()],
@@ -78,12 +41,21 @@ fn populated_one_behind(data: &Path) {
     .unwrap();
 }
 
+/// Says the database is at another schema, as a release with fewer or more migrations would have left it.
+fn restate(path: &Path, version: u32) {
+    let conn = Connection::open(path).unwrap();
+    conn.pragma_update(None, "user_version", version).unwrap();
+    conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+        .unwrap();
+}
+
 #[test]
 fn the_check_reports_the_upgrade_without_migrating_and_exits_two_when_it_blocks() {
     let root = tempfile::tempdir().unwrap();
     let data = root.path().join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let path = data.join(sentinel_store::METADATA_FILE);
 
-    // Nothing there yet: a fresh deployment, every migration pending, nothing blocking.
     let (output, fresh) = check(&data);
     assert_eq!(output.status.code(), Some(0), "{fresh}");
     assert_eq!(fresh["fresh"], true);
@@ -91,82 +63,40 @@ fn the_check_reports_the_upgrade_without_migrating_and_exits_two_when_it_blocks(
         fresh["pending_migrations"].as_array().unwrap().len(),
         schema::MIGRATIONS.len()
     );
-    assert!(
-        fresh["copy"].is_null(),
-        "nothing is copied for fresh: {fresh}"
-    );
+    assert!(fresh["copy"].is_null(), "{fresh}");
 
-    populated_one_behind(&data);
-    let before = std::fs::read(data.join(sentinel_store::METADATA_FILE)).unwrap();
+    populate(&path);
+    restate(&path, schema::LATEST - 1);
+    let before = std::fs::read(&path).unwrap();
     let (output, report) = check(&data);
     assert_eq!(output.status.code(), Some(0), "{report}");
     assert_eq!(report["fresh"], false);
     assert_eq!(report["schema"]["database"], schema::LATEST - 1);
     assert_eq!(report["schema"]["binary"], schema::LATEST);
-    assert_eq!(report["integrity"], "ok");
     assert_eq!(
-        report["copy"].as_str().unwrap(),
-        sentinel_store::upgrade::snapshot_path(
-            &data.join(sentinel_store::METADATA_FILE),
-            schema::LATEST - 1
-        )
-        .to_str()
-        .unwrap(),
-        "the rollback point is named before it exists"
+        report["pending_migrations"],
+        serde_json::json!([schema::LATEST])
     );
-    assert!(
-        report["blocking"].as_array().unwrap().is_empty(),
-        "{report}"
-    );
-    // The newest migration adds columns and tables and rewrites no row.
-    let steps = report["steps"].as_array().unwrap();
-    assert_eq!(steps.len(), 1, "{report}");
-    assert_eq!(steps[0]["migration"], schema::LATEST);
-    assert_eq!(steps[0]["rewrites"], serde_json::json!([]), "{report}");
-    // The per-tenant defaults the upgrade applies are sized from the data file system and reported, and
-    // this tenant is under them, so nothing is capped.
-    let defaults = &report["tenant_defaults"];
-    assert!(
-        defaults["tenant_quota_bytes"].as_u64().unwrap()
-            > defaults["personal_quota_bytes"].as_u64().unwrap(),
-        "{report}"
-    );
-    assert_eq!(report["capped_tenants"]["total"], 0, "{report}");
-    assert!(
-        report["capped_tenants"]["listed"]
-            .as_array()
-            .unwrap()
-            .is_empty(),
-        "{report}"
-    );
-    // A worker from a newer release is listed and marked rather than dropped.
+    assert_eq!(report["integrity"], "ok");
+    let copy = sentinel_store::upgrade::snapshot_path(&path, schema::LATEST - 1);
+    assert_eq!(report["copy"].as_str(), copy.to_str(), "the way back");
+    assert_eq!(report["blocking"], serde_json::json!([]));
     let workers = report["workers"].as_array().unwrap();
     assert_eq!(workers.len(), 1, "{report}");
     assert_eq!(workers[0]["name"], "future");
     assert_eq!(workers[0]["software"], "sentinel-worker 9.9.9");
     assert_eq!(workers[0]["refused_after_upgrade"], true);
-    assert_eq!(
-        std::fs::read(data.join(sentinel_store::METADATA_FILE)).unwrap(),
-        before,
-        "the check never writes to the database"
-    );
+    assert_eq!(std::fs::read(&path).unwrap(), before);
 
-    // A database a newer release migrated beyond this build's reading exits 2 and says why.
-    Connection::open(data.join(sentinel_store::METADATA_FILE))
-        .unwrap()
-        .execute(
-            "INSERT INTO schema_migrations VALUES (?1, 1, ?1)",
-            [schema::LATEST + 2],
-        )
-        .unwrap();
+    restate(&path, schema::LATEST + 1);
     let (output, report) = check(&data);
     assert_eq!(output.status.code(), Some(2), "{report}");
     assert_eq!(report["newer_database"], true);
-    assert_eq!(report["newer_needs_schema"], schema::LATEST + 2);
+    assert!(report["copy"].is_null(), "{report}");
     let blocking = report["blocking"].as_array().unwrap();
     assert_eq!(blocking.len(), 1, "{report}");
     assert!(
-        blocking[0].as_str().unwrap().contains("needs schema"),
+        blocking[0].as_str().unwrap().contains("restore the copy"),
         "{report}"
     );
 }

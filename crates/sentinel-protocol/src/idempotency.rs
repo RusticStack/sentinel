@@ -71,14 +71,12 @@ pub enum Decision {
     Execute,
     Replay,
     Mismatch,
-    InFlight,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Stored {
     pub fingerprint: Fingerprint,
     pub stored_at_ms: i64,
-    pub completed: bool,
 }
 
 pub const fn decide(stored: Option<Stored>, fingerprint: Fingerprint, now_ms: i64) -> Decision {
@@ -86,7 +84,6 @@ pub const fn decide(stored: Option<Stored>, fingerprint: Fingerprint, now_ms: i6
         None => Decision::Execute,
         Some(s) if now_ms - s.stored_at_ms > IDEMPOTENCY_TTL_MS => Decision::Execute,
         Some(s) if s.fingerprint.0 != fingerprint.0 => Decision::Mismatch,
-        Some(s) if !s.completed => Decision::InFlight,
         Some(_) => Decision::Replay,
     }
 }
@@ -130,24 +127,19 @@ mod tests {
     }
 
     #[test]
-    fn decisions_follow_body_ttl_and_completion() {
+    fn decisions_follow_body_and_ttl() {
         let f = Fingerprint::of(b"a");
-        let rec = |completed, at| {
+        let rec = |at| {
             Some(Stored {
                 fingerprint: f,
                 stored_at_ms: at,
-                completed,
             })
         };
         assert_eq!(decide(None, f, 0), Decision::Execute);
-        assert_eq!(decide(rec(true, 0), f, 1), Decision::Replay);
-        assert_eq!(decide(rec(false, 0), f, 1), Decision::InFlight);
+        assert_eq!(decide(rec(0), f, 1), Decision::Replay);
+        assert_eq!(decide(rec(0), Fingerprint::of(b"b"), 1), Decision::Mismatch);
         assert_eq!(
-            decide(rec(true, 0), Fingerprint::of(b"b"), 1),
-            Decision::Mismatch
-        );
-        assert_eq!(
-            decide(rec(true, 0), Fingerprint::of(b"b"), IDEMPOTENCY_TTL_MS + 1),
+            decide(rec(0), Fingerprint::of(b"b"), IDEMPOTENCY_TTL_MS + 1),
             Decision::Execute
         );
     }

@@ -1,21 +1,21 @@
 pub mod auth;
 pub mod id;
-pub mod migration;
 pub mod process;
 pub mod runner;
 pub mod state;
 pub mod time;
 pub mod vital;
+mod write_permissions;
 
 pub use id::{
     ArtifactId, AttemptId, CheckId, DeliveryId, Fence, GrantId, InstallationId, InvalidId,
     InvitationId, JobId, MailId, PoolId, RepoId, RunId, RunnerLeaseId, SecretId, SessionId,
     StepIndex, TenantId, TokenId, UploadId, UserId, WorkerId,
 };
-pub use migration::MigrationPermissions;
 pub use runner::{Labelled, RunnerClass, RunnerOs, RunnerPermissions};
 pub use state::{
     Actor, DependencyPolicy, Event, FailureClass, JobControl, JobState, Outcome, RunState,
     TransitionError, aggregate, dependency_decision,
 };
 pub use time::{AttemptTimestamps, UnixMillis};
+pub use write_permissions::WritePermissions;

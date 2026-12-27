@@ -636,10 +636,7 @@ pub fn session(host: &Host, args: &SessionArgs, now: UnixMillis) -> Result<(), E
                 out!(
                     host,
                     "{} created={} idle_until={} until={}{}{}",
-                    record
-                        .id
-                        .map(|id| id.to_string())
-                        .unwrap_or_else(|| "(unnamed)".into()),
+                    record.id,
                     record.created.0,
                     record.idle_deadline.0,
                     record.absolute_deadline.0,

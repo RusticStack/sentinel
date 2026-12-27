@@ -133,12 +133,16 @@ mod tests {
         store
             .writer()
             .write(move |tx| {
-                sentinel_store::jobs::insert_tenant(tx, tenant, "acme", sentinel_core::UnixMillis(1))?;
+                let (repo, run) = (sentinel_core::RepoId::new(), sentinel_core::RunId::new());
+                let first = sentinel_core::UnixMillis(1);
+                sentinel_store::jobs::insert_tenant(tx, tenant, "acme", first)?;
+                sentinel_store::jobs::insert_repo(tx, tenant, repo, "app", first)?;
+                sentinel_store::jobs::insert_run(tx, tenant, repo, run, "sha", first)?;
                 for (key, created) in [("a", 0), ("b", 0), ("c", 0), ("live", now)] {
                     tx.execute(
-                        "INSERT INTO idempotency_keys(tenant_id, principal, route, key, fingerprint, created_ms)
-                         VALUES (?1, 'p', 'r', ?2, zeroblob(16), ?3)",
-                        (tenant.as_bytes().as_slice(), key, created),
+                        "INSERT INTO idempotency_keys(tenant_id, principal, route, key, fingerprint, created_ms, run_id)
+                         VALUES (?1, 'p', 'r', ?2, zeroblob(16), ?3, ?4)",
+                        (tenant.as_bytes().as_slice(), key, created, run.as_bytes().as_slice()),
                     )?;
                 }
                 Ok(())

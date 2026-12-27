@@ -1960,30 +1960,20 @@ impl Inner {
 
 impl artifacts::Sink for Inner {
     fn capable(&self) -> bool {
-        self.state()
-            .reporter
-            .as_ref()
-            .is_some_and(Reporter::artifacts)
+        self.state().reporter.is_some()
     }
 
     fn begin(&self, attempt: AttemptId, name: &str) -> Option<ArtifactCode> {
         let watch = Watch::new(name);
         let reporter = {
             let mut state = self.state();
-            let reporter = state.reporter.clone();
-            match &reporter {
-                Some(r) if r.artifacts() => {
-                    state.artifact_waits.insert(attempt, Arc::clone(&watch));
-                }
-                _ => return Some(ArtifactCode::Stale),
-            }
+            let Some(reporter) = state.reporter.clone() else {
+                return Some(ArtifactCode::Stale);
+            };
+            state.artifact_waits.insert(attempt, Arc::clone(&watch));
             reporter
         };
-        if reporter
-            .expect("capability checked")
-            .artifact_begin(attempt, name)
-            .is_err()
-        {
+        if reporter.artifact_begin(attempt, name).is_err() {
             self.state().artifact_waits.remove(&attempt);
             return Some(ArtifactCode::Store);
         }
@@ -1998,13 +1988,6 @@ impl artifacts::Sink for Inner {
                 Some(ArtifactCode::Store)
             }
         }
-    }
-
-    fn digests(&self) -> bool {
-        self.state()
-            .reporter
-            .as_ref()
-            .is_some_and(Reporter::digests)
     }
 
     fn offer(&self, attempt: AttemptId, name: &str, entries: &[Offered], last: bool) -> bool {
@@ -3130,7 +3113,7 @@ mod bookkeeping_tests {
         .unwrap()
     }
 
-    fn context(tenant: Option<TenantId>) -> JobContext {
+    fn context(tenant: TenantId) -> JobContext {
         JobContext {
             outputs: Vec::new(),
             source: None,
@@ -3187,11 +3170,12 @@ mod bookkeeping_tests {
             job_index: 0,
         };
         let attempt = offer.attempt;
-        // Registry credentials need the tenant's own store, and this job's context names no tenant.
+        // Registry credentials need the tenant's own store, and a file stands where its directory belongs.
+        std::fs::write(dir.path().join(crate::podman::STORES_DIR), b"").unwrap();
         executor.spawn(
             offer,
             spec(),
-            context(None),
+            context(TenantId::new()),
             0,
             Vec::new(),
             registry_bundle(),
@@ -3242,7 +3226,7 @@ mod bookkeeping_tests {
         executor.spawn(
             offer,
             spec(),
-            context(None),
+            context(TenantId::new()),
             0,
             Vec::new(),
             registry_bundle(),

@@ -176,8 +176,8 @@ pub fn approve(store: &Store, a: &Approval<'_>, now: UnixMillis) -> Result<Secre
         super::require_consent_proof(tx, authority, scopes)?;
         tx.prepare_cached(
             "INSERT INTO oauth_codes(code_digest, client_id, redirect_uri, code_challenge,
-                user_id, scopes, tenant_id, repo_id, audience, created_ms, expires_ms, resource)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1, ?9, ?10, ?11)",
+                user_id, scopes, tenant_id, repo_id, created_ms, expires_ms, resource)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
         )?
         .execute(params![
             digest.0,

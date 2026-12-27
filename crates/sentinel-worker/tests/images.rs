@@ -138,7 +138,7 @@ fn the_pull_overlaps_the_checkout() {
             },
             cancelled: false,
             needs: Vec::new(),
-            tenant: None,
+            tenant: sentinel_core::TenantId::new(),
             trust: sentinel_protocol::cache::Trust::Protected,
             reuse_fresh: false,
         },

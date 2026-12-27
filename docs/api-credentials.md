@@ -1,6 +1,6 @@
 # API credentials
 
-Implemented in `sentinel-auth::token` (text form), `sentinel-store::tokens` (issuance, validation, revocation) and `sentinel admin token`, with append-only metadata migration **6**.
+Implemented in `sentinel-auth::token` (text form), `sentinel-store::tokens` (issuance, validation, revocation) and `sentinel admin token`.
 
 `sntl_` credentials are the long-lived bearer form for the CLI and tooling, provisioned host-locally; [OAuth](oauth.md) is the other. They are deliberately not a development mode: a credential produces the same `Principal` a browser session does, and every tenant, repository and administrative decision is still the live check in [authorization](authorization.md). There is no unauthenticated endpoint, no local-request exemption, and nothing that constructs full authority because a caller looked trusted.
 

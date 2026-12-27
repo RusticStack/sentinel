@@ -419,10 +419,7 @@ fn create_unless(
             Ok(())
         })?;
         let pins = objects.pin_objects(keys);
-        let schema: i64 =
-            snapshot.query_row("SELECT MAX(version) FROM schema_migrations", [], |r| {
-                r.get(0)
-            })?;
+        let schema = crate::schema::version(&snapshot)?;
         let mut report = Report {
             id: id.clone(),
             metadata_bytes,

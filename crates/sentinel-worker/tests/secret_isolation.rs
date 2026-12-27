@@ -459,7 +459,7 @@ fn secret_delivery_holds_its_boundaries_in_rootless_podman() {
             executor
         },
         10,
-        Capabilities(Capabilities::REQUIRED.0 | Capabilities::SECRET_DELIVERY.0),
+        Capabilities::REQUIRED.union(Capabilities::OS_LINUX),
         Some(Arc::clone(&key)),
     );
     let big = "v".repeat(65_000);

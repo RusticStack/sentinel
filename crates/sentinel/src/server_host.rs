@@ -390,11 +390,9 @@ fn reads(
         .filter_map(|reason| reason.as_str())
         .collect();
     Err(Unreadable {
-        migrated: report.as_ref().is_some_and(|report| {
-            let needs = report["newer_needs_schema"].as_u64();
-            report["newer_database"] == true
-                && needs.is_none_or(|needs| report["schema"]["binary"].as_u64() < Some(needs))
-        }),
+        migrated: report
+            .as_ref()
+            .is_some_and(|report| report["newer_database"] == true),
         why: if blocking.is_empty() {
             host::tail(&ran.out, 5)
         } else {

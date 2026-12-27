@@ -123,7 +123,9 @@ fn deployment(shared: Shared, pipeline: &str, recorded: Option<&str>) -> Deploym
                 now,
             )?;
             auth::create_repo(tx, principal, tenant, repo, "app", now)?;
-            auth::create_repo(tx, principal, tenant, other, "shared", now)?;
+            if shared != Shared::Absent {
+                auth::create_repo(tx, principal, tenant, other, "shared", now)?;
+            }
             auth::set_membership(
                 tx,
                 principal,
@@ -225,7 +227,7 @@ fn deployment(shared: Shared, pipeline: &str, recorded: Option<&str>) -> Deploym
     sentinel_store::settings::change(
         &store,
         sentinel_store::registration::Authority::HostLocal,
-        serde_json::json!({ "source_destinations": ["https://git.example:8443", "https://elsewhere.example"] }),
+        serde_json::json!({ "source_destinations": ["https://git.example:8443"] }),
         UnixMillis::now(),
     )
     .unwrap();
@@ -240,11 +242,11 @@ fn deployment(shared: Shared, pipeline: &str, recorded: Option<&str>) -> Deploym
     }
 }
 
-fn hello(protocol_max: u16) -> Hello {
+fn hello() -> Hello {
     Hello {
         protocol_min: ProtocolVersion(1),
-        protocol_max: ProtocolVersion(protocol_max),
-        capabilities: Capabilities::REQUIRED,
+        protocol_max: sentinel_protocol::negotiate::SUPPORTED_MAX,
+        capabilities: Capabilities::REQUIRED.union(Capabilities::OS_LINUX),
         arch: Arch::X86_64,
         software: "test".into(),
     }
@@ -302,7 +304,7 @@ struct WorkerProcess {
 }
 
 impl WorkerProcess {
-    fn start(d: &Deployment, protocol: u16, executor: Arc<Captured>) -> WorkerProcess {
+    fn start(d: &Deployment, executor: Arc<Captured>) -> WorkerProcess {
         let identity = Identity::generate("worker").unwrap();
         let id = WorkerId::new();
         let enrollment = {
@@ -328,7 +330,7 @@ impl WorkerProcess {
             server: d.controller().fingerprint(),
             also_pinned: Vec::new(),
             worker: id,
-            hello: hello(protocol),
+            hello: hello(),
             capacity: CAPACITY,
             profile: sentinel_protocol::negotiate::Profile {
                 disk_bytes: 64 << 30,
@@ -363,10 +365,10 @@ impl Drop for WorkerProcess {
 }
 
 /// The first spec answer the worker receives, or `None` when the controller refused the attempt.
-fn first_spec(d: &Deployment, protocol: u16) -> (Option<session::JobContext>, Vec<u8>) {
+fn first_spec(d: &Deployment) -> (Option<session::JobContext>, Vec<u8>) {
     d.controller().wake();
     let attempts = Arc::new(Captured::default());
-    let worker = WorkerProcess::start(d, protocol, Arc::clone(&attempts));
+    let worker = WorkerProcess::start(d, Arc::clone(&attempts));
     thread::sleep(Duration::from_millis(100));
     let deadline = Instant::now() + Duration::from_secs(15);
     let answer = loop {
@@ -406,7 +408,7 @@ fn an_unauthorized_additional_repository_is_refused_rather_than_fetched() {
         ),
     ] {
         let d = deployment(shared, pipeline, None);
-        let (context, bytes) = first_spec(&d, 14);
+        let (context, bytes) = first_spec(&d);
         assert!(context.is_none(), "{shared:?}: a spec was delivered");
         assert!(bytes.is_empty());
         // Nothing was recorded for a job that never started: the manifest stays answerable and empty.
@@ -425,11 +427,9 @@ fn an_unauthorized_additional_repository_is_refused_rather_than_fetched() {
 fn a_job_with_additional_checkouts_is_told_the_recorded_revision_and_its_manifest_is_complete() {
     let recorded = "2".repeat(40);
     let d = deployment(Shared::MainOnly, PIPELINE, Some(&recorded));
-    let (context, bytes) = first_spec(&d, 15);
-    let context = context.expect("protocol 15 must receive the spec");
-    // The spec itself still states the declaration, and names the format that carries it.
+    let (context, bytes) = first_spec(&d);
+    let context = context.expect("the worker receives the spec");
     let spec = RunSpec::decode(&bytes).unwrap();
-    assert_eq!(bytes[0], 13);
     assert_eq!(spec.pipeline.jobs[0].spec.checkouts[0].repo, "shared");
     assert_eq!(context.checkouts.len(), 1);
     let checkout = &context.checkouts[0];
@@ -465,15 +465,4 @@ fn a_job_with_additional_checkouts_is_told_the_recorded_revision_and_its_manifes
         [(0, SHA, ""), (1, recorded.as_str(), "vendor/shared")]
     );
     assert_eq!(manifest[1].repo, d.shared);
-}
-
-#[test]
-fn a_worker_below_the_additional_checkout_protocol_is_refused() {
-    let d = deployment(Shared::MainOnly, PIPELINE, Some(&"2".repeat(40)));
-    let (context, bytes) = first_spec(&d, 14);
-    assert!(
-        context.is_none(),
-        "protocol 14 cannot be told about an additional checkout"
-    );
-    assert!(bytes.is_empty());
 }

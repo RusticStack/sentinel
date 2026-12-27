@@ -60,8 +60,8 @@ pub fn begin(
         let expires = now.0.saturating_add(DEVICE_LIFETIME_MS);
         let mut insert = tx.prepare_cached(
             "INSERT INTO oauth_device_codes(device_digest, user_code, client_id, scopes,
-                audience, created_ms, expires_ms, resource)
-             VALUES (?1, ?2, ?3, ?4, 1, ?5, ?6, ?7) ON CONFLICT(user_code) DO NOTHING",
+                created_ms, expires_ms, resource)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) ON CONFLICT(user_code) DO NOTHING",
         )?;
         for _ in 0..USER_CODE_ATTEMPTS {
             let user_code = forms::user_code();

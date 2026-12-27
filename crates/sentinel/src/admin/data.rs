@@ -27,37 +27,15 @@ pub fn upgrade_check(data_dir: &Path) -> Result<(), Error> {
         serde_json::json!({
             "fresh": i.fresh,
             "schema": { "database": i.database, "binary": i.binary },
-            "pending_migrations": i.pending,
-            "newer_database": i.newer,
-            "newer_needs_schema": i.needs,
+            "pending_migrations": i.pending().collect::<Vec<_>>(),
+            "newer_database": i.newer(),
             "integrity": i.integrity,
             "database_bytes": i.bytes,
             "free_bytes": report.free_bytes,
             "needed_bytes": report.needed_bytes,
             "copy": report.copy.as_ref().map(|p| p.display().to_string()),
-            "steps": report.steps.iter().map(|s| serde_json::json!({
-                "migration": s.version,
-                "rewrites": s.rewrites.iter().map(|r| serde_json::json!({
-                    "table": r.table,
-                    "rows": r.rows,
-                })).collect::<Vec<_>>(),
-            })).collect::<Vec<_>>(),
             "sealed_values": report.sealed_values,
             "key_present": report.key_present,
-            "tenant_defaults": {
-                "tenant_quota_bytes": report.tenant_defaults.0,
-                "personal_quota_bytes": report.tenant_defaults.1,
-            },
-            "capped_tenants": {
-                "total": report.capped_total,
-                "listed": report.capped.iter().map(|t| serde_json::json!({
-                    "slug": t.slug,
-                    "personal": t.personal,
-                    "used_bytes": t.used_bytes,
-                    "quota_bytes": t.quota_bytes,
-                    "default_bytes": t.default_bytes,
-                })).collect::<Vec<_>>(),
-            },
             "worker_protocol": {
                 "min": sentinel_protocol::negotiate::SUPPORTED_MIN.0,
                 "max": sentinel_protocol::negotiate::SUPPORTED_MAX.0,

@@ -12,7 +12,7 @@ use std::{
 
 use sentinel_auth::secret::Secret;
 use sentinel_core::{
-    MigrationPermissions, RunnerPermissions, SessionId, TenantId, UnixMillis, UserId, auth::Scopes,
+    RunnerPermissions, SessionId, TenantId, UnixMillis, UserId, WritePermissions, auth::Scopes,
 };
 use sentinel_github::{
     app::{Answer, App, Current, Described, OrgRole},
@@ -787,7 +787,7 @@ fn install(state: &State, request: &mut Request) -> Route {
             installed.suspended,
             installed.permissions_valid,
             RunnerPermissions::grants(installed.actions_read, installed.registers_runners),
-            MigrationPermissions::grants(
+            WritePermissions::grants(
                 installed.contents_write,
                 installed.pull_requests_write,
                 installed.workflows_write,
@@ -810,7 +810,7 @@ fn install(state: &State, request: &mut Request) -> Route {
                     suspended: observed.4,
                     permissions_valid: observed.5,
                     runner: observed.6,
-                    migration: observed.7,
+                    write: observed.7,
                 },
                 now,
             )?;

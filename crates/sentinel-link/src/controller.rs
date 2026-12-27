@@ -25,10 +25,7 @@ use sentinel_core::{
 };
 use sentinel_protocol::limits::{MAX_ARTIFACT_BYTES, MAX_ARTIFACT_ENTRIES};
 use sentinel_protocol::logs::Frame;
-use sentinel_protocol::negotiate::{
-    CANCEL_PUSH_MIN, Hello, MAX_CANCEL_PUSH, MAX_PREFETCH_IMAGES, PREFETCH_MIN, PROFILE_MIN,
-    Profile,
-};
+use sentinel_protocol::negotiate::{Hello, MAX_CANCEL_PUSH, MAX_PREFETCH_IMAGES, Profile};
 use sentinel_store::{
     Store, artifacts, classes, dispatch, locks,
     logs::LogStore,
@@ -371,7 +368,6 @@ struct Peer {
     profiled: AtomicBool,
     seen_recorded_ms: AtomicI64,
     fingerprint: Digest,
-    protocol: u16,
     arch: sentinel_protocol::negotiate::Arch,
     transport: Mutex<Option<TransportStats>>,
     logging: Mutex<HashMap<AttemptId, (RunId, JobId)>>,
@@ -385,13 +381,12 @@ struct OpenFile {
     staging: objects::Staging,
 }
 
-/// One file of an in-flight artifact: its declared shape, the digest the worker offered when it offered one, and
-/// where its bytes came from.
+/// One file of an in-flight artifact: the shape and digest the worker offered, and where its bytes came from.
 struct Planned {
     path: String,
     mode: u32,
     len: u64,
-    digest: Option<objects::Digest>,
+    digest: objects::Digest,
     body: Captured,
 }
 
@@ -540,7 +535,6 @@ struct SpecRequest {
     worker: WorkerId,
     attempt: AttemptId,
     sender: Sender,
-    protocol: u16,
 }
 
 struct SpecDesk<T> {
@@ -810,11 +804,7 @@ fn effective_size(peer: &Peer, approved: Option<&dispatch::Approved>) -> dispatc
         Some(a) => dispatch::Capacity {
             cpu_millis: a.size.cpu_millis,
             memory_bytes: a.size.memory_bytes,
-            disk_bytes: if peer.protocol >= PROFILE_MIN.0 {
-                a.size.disk_bytes
-            } else {
-                i64::MAX
-            },
+            disk_bytes: a.size.disk_bytes,
         },
         None => peer.size(),
     }
@@ -852,11 +842,10 @@ impl Peer {
 
     /// Whether the next placement round may rank this session. Everything placement reads about a
     /// machine — which identities share it, how busy it measured, what cache it holds — is stated in
-    /// its profile, so a protocol-7 session that has not sent one yet would be ranked as an idle
-    /// machine of its own, and a second identity on that machine would take work in the same round.
-    /// A legacy session states no profile: it is ranked on what its hello said, as before.
+    /// its profile, so a session that has not sent one yet would be ranked as an idle machine of its own, and a
+    /// second identity on that machine would take work in the same round.
     fn ranked(&self) -> bool {
-        self.profiled.load(Ordering::Acquire) || self.protocol < PROFILE_MIN.0
+        self.profiled.load(Ordering::Acquire)
     }
 }
 
@@ -889,11 +878,7 @@ impl Peer {
         dispatch::Capacity {
             cpu_millis: self.cpu_millis,
             memory_bytes: self.memory_bytes,
-            disk_bytes: if self.protocol >= PROFILE_MIN.0 {
-                self.disk_bytes.load(Ordering::Relaxed)
-            } else {
-                i64::MAX
-            },
+            disk_bytes: self.disk_bytes.load(Ordering::Relaxed),
         }
     }
 }
@@ -1028,7 +1013,6 @@ impl Inner {
             profiled: AtomicBool::new(false),
             seen_recorded_ms: AtomicI64::new(0),
             fingerprint: session.fingerprint,
-            protocol: session.admitted.negotiated.protocol.0,
             arch: session.admitted.negotiated.arch,
             transport: Mutex::new(None),
             logging: Mutex::new(HashMap::new()),
@@ -1036,15 +1020,16 @@ impl Inner {
             prefetch_sent: Mutex::new(None),
         });
         self.register(worker, Arc::clone(&peer));
-        self.wake();
-        let _ = session.serve(&**self);
-        // Counted here because a revocation ends a session in two ways: the dispatcher closes it, or its next heartbeat
-        // is refused first.
-        if self
-            .store
-            .read(move |c| workers::revoked(c, worker))
-            .unwrap_or(false)
-        {
+        let revoked = || self.store.read(|c| workers::revoked(c, worker));
+        // A revocation committed after the welcome may have been swept before this session was in the fleet, and no
+        // later pass would look for it.
+        if revoked().is_ok_and(|revoked| !revoked) {
+            self.wake();
+            let _ = session.serve(&**self);
+        }
+        // Counted here because a revocation ends a session in several ways: the dispatcher closes it, its next heartbeat
+        // is refused first, or it is never served.
+        if revoked().unwrap_or(false) {
             self.stats.revoked_sessions.fetch_add(1, Ordering::Relaxed);
         }
         self.unregister(worker, generation);
@@ -1079,7 +1064,7 @@ impl Inner {
             self.peer(worker)
                 .is_some_and(|live| Arc::ptr_eq(&live, &peer))
         };
-        let _ = bulk.serve(&**self, peer.protocol, &alive);
+        let _ = bulk.serve(&**self, &alive);
         sender.close();
         self.stats.sessions_ended.fetch_add(1, Ordering::Relaxed);
     }
@@ -1197,7 +1182,7 @@ impl Inner {
         self.prefetch_pass();
     }
 
-    /// One read for every connected worker that speaks protocol 11; a failed read or send is left to the
+    /// One read for every connected worker; a failed read or send is left to the
     /// heartbeat, which repeats every pending cancel anyway.
     fn cancel_push_pass(&self) {
         let peers: Vec<(WorkerId, Arc<Peer>)> = self
@@ -1205,7 +1190,6 @@ impl Inner {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .iter()
-            .filter(|(_, p)| p.protocol >= CANCEL_PUSH_MIN.0)
             .map(|(w, p)| (*w, Arc::clone(p)))
             .collect();
         if peers.is_empty() {
@@ -1238,7 +1222,6 @@ impl Inner {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .iter()
-            .filter(|(_, p)| p.protocol >= PREFETCH_MIN.0)
             .map(|(w, p)| (*w, Arc::clone(p)))
             .collect();
         if peers.is_empty() {
@@ -1619,12 +1602,10 @@ impl Inner {
                 let leases = objects.sweep_leases(tx, now)?;
                 let (mut doomed, artifacts) =
                     artifacts::sweep_expired_counted(tx, &objects, now, STORAGE_BATCH)?;
-                let indexed = objects.index_refs(tx, STORAGE_BATCH)?;
                 let reclaimed = objects.reclaim(tx, now, STORAGE_BATCH)?;
                 let more = uploads >= batch
                     || leases >= batch
                     || artifacts as i64 >= STORAGE_BATCH
-                    || indexed >= batch
                     || i64::from(reclaimed.objects) >= STORAGE_BATCH;
                 doomed.extend(reclaimed.doomed);
                 Ok((
@@ -2196,10 +2177,8 @@ impl Inner {
         let found = self.store.read(|c| {
             let mut found = Vec::new();
             for (index, planned) in f.done.iter().enumerate() {
-                if let Some(digest) = planned.digest
-                    && Objects::holds(c, tenant, digest, planned.len)?
-                {
-                    found.push((index as u32, digest, planned.len));
+                if Objects::holds(c, tenant, planned.digest, planned.len)? {
+                    found.push((index as u32, planned.digest, planned.len));
                 }
             }
             Ok(found)
@@ -2239,8 +2218,7 @@ impl Inner {
                         objects.discard(tx, staged)?;
                     }
                     Captured::Held => {
-                        let digest = planned.digest.expect("a held entry was offered");
-                        objects.release_lease(tx, tenant, digest, &holder)?;
+                        objects.release_lease(tx, tenant, planned.digest, &holder)?;
                     }
                     Captured::Pending => {}
                 }
@@ -2382,13 +2360,12 @@ impl Inner {
                 &settings.source_destinations,
                 worker,
                 attempt,
-                request.protocol,
             ) {
                 Ok(spec) => {
                     // What cannot be put on the wire never will be: the worker is told so at once, or it would ask
                     // again until it hands the attempt back, and the job would be placed over and over.
                     if let Err(Error::Protocol(what)) =
-                        send_resolved(&request.sender, attempt, request.protocol, Some(spec))
+                        send_resolved(&request.sender, attempt, spec)
                     {
                         tracing::warn!(
                             event = "spec_not_sent",
@@ -2450,12 +2427,12 @@ impl Admission for Inner {
         capacity: Capacity,
     ) -> std::result::Result<Admitted, Rejection> {
         let negotiated = sentinel_protocol::negotiate::negotiate(hello).map_err(Rejection::from)?;
-        let deferred = negotiated.protocol.0 >= PROFILE_MIN.0;
-        let capacity = dispatch::Capacity {
-            cpu_millis: i64::try_from(capacity.cpu_millis).map_err(|_| Rejection::Capacity)?,
-            memory_bytes: i64::try_from(capacity.memory_bytes).map_err(|_| Rejection::Capacity)?,
-            disk_bytes: 0,
-        };
+        // The size itself is recorded with the profile.
+        if i64::try_from(capacity.cpu_millis).is_err()
+            || i64::try_from(capacity.memory_bytes).is_err()
+        {
+            return Err(Rejection::Capacity);
+        }
         let known = match self.store.read(|c| workers::authenticate(c, fingerprint)) {
             Ok(known) => known,
             // The handshake found this certificate enrolled: it was revoked since, or its pool is not active.
@@ -2477,16 +2454,12 @@ impl Admission for Inner {
         }
         let id = known.id;
         let renegotiated = (known.negotiated != negotiated).then_some(negotiated);
-        let immediate = (!deferred).then_some(capacity);
         let software = workers::software_label(&hello.software)
             .filter(|s| known.software.as_deref() != Some(s.as_str()));
-        if renegotiated.is_some() || immediate.is_some() || software.is_some() {
+        if renegotiated.is_some() || software.is_some() {
             self.write(move |tx| {
                 if let Some(negotiated) = renegotiated {
                     workers::renegotiate(tx, id, negotiated)?;
-                }
-                if let Some(capacity) = immediate {
-                    dispatch::report_capacity(tx, id, capacity)?;
                 }
                 if let Some(software) = &software {
                     workers::record_software(tx, id, software)?;
@@ -2504,18 +2477,11 @@ impl Admission for Inner {
 }
 
 impl SessionHandler for Inner {
-    fn spec_requested(
-        &self,
-        worker: WorkerId,
-        attempt: AttemptId,
-        sender: Sender,
-        protocol: u16,
-    ) -> bool {
+    fn spec_requested(&self, worker: WorkerId, attempt: AttemptId, sender: Sender) {
         let request = SpecRequest {
             worker,
             attempt,
             sender,
-            protocol,
         };
         if self.specs.submit((worker, attempt), request) == Submitted::Start {
             let me = self.me.get().and_then(std::sync::Weak::upgrade);
@@ -2529,7 +2495,6 @@ impl SessionHandler for Inner {
                 self.specs.not_started();
             }
         }
-        true
     }
     fn ping(&self, worker: WorkerId, held: &[AttemptId]) -> Result<Beat> {
         let now = UnixMillis::steady();
@@ -2629,10 +2594,6 @@ impl SessionHandler for Inner {
 
     fn runner_held(&self, worker: WorkerId, leases: &[RunnerLeaseId]) {
         Inner::runner_held(self, worker, leases);
-    }
-
-    fn spec(&self, _worker: WorkerId, _attempt: AttemptId) -> Option<(JobContext, Vec<u8>)> {
-        None
     }
 
     fn profiled(&self, worker: WorkerId, profile: &Profile, capacity: Capacity) -> Result<()> {
@@ -3008,7 +2969,7 @@ impl SessionHandler for Inner {
             path: entry.path.clone(),
             mode: entry.mode & crate::session::ARTIFACT_MODE_BITS,
             len: entry.len,
-            digest: Some(objects::Digest::from_bytes(entry.digest)),
+            digest: objects::Digest::from_bytes(entry.digest),
             body: Captured::Pending,
         }));
         if let Some(entry) = entries.last() {
@@ -3076,51 +3037,16 @@ impl SessionHandler for Inner {
             return Some(self.artifact_fail(f, attempt, ArtifactCode::Invalid));
         }
         let mode = mode & crate::session::ARTIFACT_MODE_BITS;
-        if f.offer_closed {
-            // An offered artifact has promised exactly these entries in this order, and its size is charged.
-            let matches = f.done.get(f.sending).is_some_and(|planned| {
+        // The offer has promised exactly these entries in this order, and its size is charged.
+        let offered = f.offer_closed
+            && f.done.get(f.sending).is_some_and(|planned| {
                 planned.path == path
                     && planned.len == len
                     && planned.mode == mode
                     && matches!(planned.body, Captured::Pending)
             });
-            if !matches {
-                return Some(self.artifact_fail(f, attempt, ArtifactCode::Invalid));
-            }
-        } else {
-            if f.done.len() >= MAX_ARTIFACT_ENTRIES
-                || (!f.last_path.is_empty() && path <= f.last_path.as_str())
-            {
-                return Some(self.artifact_fail(f, attempt, ArtifactCode::Invalid));
-            }
-            let committed = self
-                .store
-                .read(|c| artifacts::run_bytes(c, f.tenant, f.run))
-                .unwrap_or(u64::MAX);
-            let fits = f.accounted.saturating_add(len) <= MAX_ARTIFACT_BYTES
-                && self
-                    .objects
-                    .admission()
-                    .is_none_or(|a| a.check(len).is_ok())
-                && self.publications.charge(
-                    f.run,
-                    len,
-                    committed,
-                    self.objects.deployment().run_artifact_bytes,
-                );
-            if !fits {
-                return Some(self.artifact_fail(f, attempt, ArtifactCode::TooLarge));
-            }
-            f.accounted += len;
-            f.last_path = path.to_string();
-            f.done.push(Planned {
-                path: path.to_string(),
-                mode,
-                len,
-                digest: None,
-                body: Captured::Pending,
-            });
-            f.sending = f.done.len() - 1;
+        if !offered {
+            return Some(self.artifact_fail(f, attempt, ArtifactCode::Invalid));
         }
         let staging = match self.objects.stage_begin(f.tenant, len) {
             Ok(staging) => staging,
@@ -3185,10 +3111,7 @@ impl SessionHandler for Inner {
             let index = f.sending;
             // The digest is verified against the offer, so a body that is not what the worker promised is
             // refused before any manifest can reference it.
-            if f.done[index]
-                .digest
-                .is_some_and(|digest| staged.digest() != digest)
-            {
+            if f.done[index].digest != staged.digest() {
                 f.done[index].body = Captured::Sent(staged);
                 return Some(self.artifact_fail(f, attempt, ArtifactCode::Invalid));
             }
@@ -3220,7 +3143,7 @@ impl SessionHandler for Inner {
         if f.settled {
             return ArtifactCode::Stale;
         }
-        if f.name != name || f.file.is_some() {
+        if f.name != name || !f.offer_closed || f.file.is_some() {
             return self.artifact_fail(f, attempt, ArtifactCode::Invalid);
         }
         // An offered body that never arrived is an incomplete artifact, not a short one.
@@ -3238,12 +3161,7 @@ impl SessionHandler for Inner {
             .iter()
             .map(|planned| objects::Entry {
                 path: planned.path.clone(),
-                digest: match &planned.body {
-                    Captured::Sent(staged) => staged.digest(),
-                    _ => planned
-                        .digest
-                        .expect("a held entry carries the digest it was offered with"),
-                },
+                digest: planned.digest,
                 len: planned.len,
                 mode: planned.mode,
             })
@@ -3259,7 +3177,7 @@ impl SessionHandler for Inner {
         for planned in done {
             match planned.body {
                 Captured::Sent(stage) => staged.push(stage),
-                _ => leased.extend(planned.digest),
+                _ => leased.push(planned.digest),
             }
         }
         let objects = Arc::clone(&self.objects);
@@ -3560,7 +3478,6 @@ fn resolve_spec(
     destinations: &[String],
     worker: WorkerId,
     attempt: AttemptId,
-    protocol: u16,
 ) -> std::result::Result<
     (
         JobContext,
@@ -3593,7 +3510,7 @@ fn resolve_spec(
             },
             cancelled: c.cancelled,
             needs: c.needs,
-            tenant: Some(c.tenant),
+            tenant: c.tenant,
             trust: c.trust,
             outputs: c.outputs,
             reuse_fresh: c.reuse_fresh,
@@ -3704,10 +3621,6 @@ fn resolve_spec(
         context.source = Some(access);
     }
     if !job.pending.is_empty() {
-        // A worker below the version that carries these never checks out a repository it was not told about.
-        if protocol < sentinel_protocol::negotiate::EXTRA_CHECKOUTS_MIN.0 {
-            return Err(SpecFault::Refused);
-        }
         let mut resolved = Vec::with_capacity(job.pending.len());
         let mut fresh = Vec::with_capacity(job.pending.len());
         for checkout in &job.pending {
@@ -3772,9 +3685,6 @@ fn resolve_spec(
         context.checkouts = resolved;
     }
     let prepared = if requires_secret_delivery {
-        if protocol < 10 {
-            return Err(SpecFault::Refused);
-        }
         let Some(key) = key else {
             return Err(SpecFault::Refused);
         };
@@ -3791,26 +3701,17 @@ fn resolve_spec(
 fn send_resolved(
     sender: &Sender,
     attempt: AttemptId,
-    protocol: u16,
-    spec: Option<(
+    (mut context, bytes, delivery): (
         JobContext,
         Vec<u8>,
         Option<sentinel_store::secrets::PreparedDelivery>,
-    )>,
+    ),
 ) -> Result<()> {
     use session::ServerMessage;
-    let Some((mut context, bytes, delivery)) = spec.filter(|(context, b, delivery)| {
-        protocol >= 3
-            && b.len() <= session::MAX_SPEC_BYTES
-            && (delivery.is_none() || protocol >= 10)
-            && (context.checkouts.is_empty()
-                || protocol >= sentinel_protocol::negotiate::EXTRA_CHECKOUTS_MIN.0)
-    }) else {
-        return sender.send(&ServerMessage::NoSpec {
-            attempt: *attempt.as_bytes(),
-        });
-    };
-    session::send_context(sender, protocol, &mut context, attempt)?;
+    if bytes.len() > session::MAX_SPEC_BYTES {
+        return Err(Error::Protocol("spec size"));
+    }
+    session::send_context(sender, &mut context, attempt)?;
     if let Some(access) = context.source {
         sender.send(&ServerMessage::Source {
             attempt: *attempt.as_bytes(),
@@ -4480,6 +4381,80 @@ impl std::fmt::Debug for Controller {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The sweep that saw the revocation ran before the session was in the fleet, and it looks for it no more.
+    #[test]
+    fn a_worker_revoked_between_its_welcome_and_its_registration_keeps_no_session() {
+        use sentinel_protocol::negotiate::{Arch, Capabilities, SUPPORTED_MAX, SUPPORTED_MIN};
+        use sentinel_store::{
+            Durability,
+            auth::Authority,
+            tenancy::{self, PoolKind},
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let store =
+            Arc::new(Store::open(dir.path().join("metadata.sqlite"), Durability::Normal).unwrap());
+        let pool = PoolId::new();
+        let secret = store
+            .writer()
+            .write(move |tx| {
+                let now = UnixMillis::now();
+                tenancy::create_pool(
+                    tx,
+                    Authority::HostLocal,
+                    pool,
+                    "builders",
+                    PoolKind::Shared,
+                    now,
+                )?;
+                workers::issue_enrollment(tx, Authority::HostLocal, pool, 60_000, now)
+            })
+            .unwrap()
+            .secret;
+        let (worker, identity) = (WorkerId::new(), Identity::generate("w").unwrap());
+        crate::testing::enroll(&store, &secret, worker, &identity).unwrap();
+        let controller = Controller::start(
+            Arc::clone(&store),
+            Arc::new(LogStore::open(dir.path().join("logs")).unwrap()),
+            Arc::new(Objects::open(dir.path().join("objects")).unwrap()),
+            Identity::generate("controller").unwrap(),
+            "127.0.0.1:0".parse().unwrap(),
+        )
+        .unwrap();
+
+        // Registration needs the fleet, so the session stops between its welcome and there.
+        let fleet = controller.inner.fleet.lock().unwrap();
+        let link = session::connect(
+            &controller.local_addr().into(),
+            &Default::default(),
+            &crate::tls::client(identity, controller.fingerprint()).unwrap(),
+            worker,
+            Hello {
+                protocol_min: SUPPORTED_MIN,
+                protocol_max: SUPPORTED_MAX,
+                capabilities: Capabilities::REQUIRED.union(Capabilities::OS_LINUX),
+                arch: Arch::X86_64,
+                software: "test".into(),
+            },
+            Capacity::default(),
+        )
+        .unwrap();
+        store
+            .writer()
+            .write(move |tx| workers::revoke(tx, Authority::HostLocal, worker, UnixMillis::now()))
+            .unwrap();
+        *controller.inner.revocations.lock().unwrap() = store.read(dispatch::revocations).unwrap();
+        drop(fleet);
+
+        let ended = || controller.stats().sessions_ended.load(Ordering::SeqCst) == 1;
+        let deadline = Instant::now() + session::HEARTBEAT_DEADLINE / 3;
+        while !ended() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(ended(), "the revoked worker still holds its session");
+        drop(link);
+    }
 
     #[test]
     fn only_an_unreachable_remote_is_asked_again_for_a_checkout() {

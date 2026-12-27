@@ -20,13 +20,6 @@ use crate::{
 const MAX_DESTINATIONS: usize = 128;
 const MAX_RUNNER_CLASSES: usize = 32;
 
-/// Made at every open until it is part of the schema's baseline: no other statement depends on it.
-pub(crate) const TABLE: &str = "CREATE TABLE IF NOT EXISTS settings(
-    id INTEGER PRIMARY KEY CHECK(id = 1),
-    body TEXT NOT NULL CHECK(json_valid(body)),
-    updated_ms INTEGER NOT NULL
-)";
-
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Settings {

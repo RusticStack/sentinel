@@ -245,7 +245,7 @@ fn a_check_that_fails_for_another_reason_never_brings_an_old_copy_back() {
     .leak();
     for said in [
         "the disk did not answer\n",
-        "{\"newer_database\":true,\"newer_needs_schema\":1,\"schema\":{\"binary\":1},\"blocking\":[\"master.key is missing\"]}\n",
+        "{\"newer_database\":false,\"blocking\":[\"master.key is missing\"]}\n",
     ] {
         let two = package(dir.path(), "two");
         let mut host = up().answer("journalctl", true, "its last words\n");

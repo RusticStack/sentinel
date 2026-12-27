@@ -178,8 +178,7 @@ fn start(config: &WorkerConfig) -> Result<Running, Error> {
             load_ns: load().unwrap_or(0),
         },
     };
-    let mut capabilities = sentinel_protocol::negotiate::Capabilities::REQUIRED
-        .union(sentinel_protocol::negotiate::Capabilities::SECRET_DELIVERY);
+    let mut capabilities = sentinel_protocol::negotiate::Capabilities::REQUIRED;
     if sentinel_worker::cache_reflink(data_dir) {
         capabilities = capabilities.union(sentinel_protocol::negotiate::Capabilities::REFLINK);
     }
@@ -201,7 +200,7 @@ fn start(config: &WorkerConfig) -> Result<Running, Error> {
             .collect(),
         worker,
         hello: sentinel_protocol::negotiate::Hello {
-            protocol_min: sentinel_protocol::negotiate::ProtocolVersion(1),
+            protocol_min: sentinel_protocol::negotiate::SUPPORTED_MIN,
             protocol_max: sentinel_protocol::negotiate::SUPPORTED_MAX,
             capabilities,
             arch: if cfg!(target_arch = "aarch64") {

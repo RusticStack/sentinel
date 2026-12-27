@@ -22,7 +22,6 @@ blake3.workspace = true
 libc.workspace = true
 
 [dev-dependencies]
-postcard.workspace = true
 sentinel-api = { path = "../sentinel-api" }
 sentinel-auth = { path = "../sentinel-auth" }
 sentinel-link = { path = "../sentinel-link", features = ["testing"] }

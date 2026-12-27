@@ -172,11 +172,11 @@ jobs:
     }
 }
 
-fn hello(protocol_max: u16) -> Hello {
+fn hello() -> Hello {
     Hello {
         protocol_min: ProtocolVersion(1),
-        protocol_max: ProtocolVersion(protocol_max),
-        capabilities: Capabilities::REQUIRED,
+        protocol_max: sentinel_protocol::negotiate::SUPPORTED_MAX,
+        capabilities: Capabilities::REQUIRED.union(Capabilities::OS_LINUX),
         arch: Arch::X86_64,
         software: "test".into(),
     }
@@ -236,7 +236,7 @@ struct WorkerProcess {
 }
 
 impl WorkerProcess {
-    fn start(d: &Deployment, protocol: u16, executor: Arc<Captured>) -> WorkerProcess {
+    fn start(d: &Deployment, executor: Arc<Captured>) -> WorkerProcess {
         let identity = Identity::generate("worker").unwrap();
         let id = WorkerId::new();
         let enrollment = {
@@ -262,10 +262,10 @@ impl WorkerProcess {
             server: d.controller().fingerprint(),
             also_pinned: Vec::new(),
             worker: id,
-            hello: hello(protocol),
+            hello: hello(),
             capacity: CAPACITY,
             profile: sentinel_protocol::negotiate::Profile {
-                // A profile-protocol worker states its scratch disk; zero offers none,
+                // A worker states its scratch disk; zero offers none,
                 // and every job declares some.
                 disk_bytes: 64 << 30,
                 ..sentinel_protocol::negotiate::Profile::default()
@@ -298,10 +298,10 @@ impl Drop for WorkerProcess {
     }
 }
 
-fn first_spec(d: &Deployment, protocol: u16) -> (Option<session::JobContext>, Vec<u8>) {
+fn first_spec(d: &Deployment) -> (Option<session::JobContext>, Vec<u8>) {
     d.controller().wake();
     let attempts = Arc::new(Captured::default());
-    let worker = WorkerProcess::start(d, protocol, Arc::clone(&attempts));
+    let worker = WorkerProcess::start(d, Arc::clone(&attempts));
     thread::sleep(Duration::from_millis(100));
     let deadline = Instant::now() + Duration::from_secs(10);
     let answer = loop {
@@ -327,8 +327,8 @@ fn first_spec(d: &Deployment, protocol: u16) -> (Option<session::JobContext>, Ve
 #[test]
 fn a_bound_source_reaches_a_current_worker_with_its_credential_and_event() {
     let d = deployment();
-    let (context, bytes) = first_spec(&d, 3);
-    let context = context.expect("protocol 3 must receive the spec");
+    let (context, bytes) = first_spec(&d);
+    let context = context.expect("the worker receives the spec");
     assert!(RunSpec::decode(&bytes).is_ok());
     let access = context.source.expect("bound source must be delivered");
     assert_eq!(access.binding.remote, REMOTE);
@@ -346,17 +346,4 @@ fn a_bound_source_reaches_a_current_worker_with_its_credential_and_event() {
     assert_eq!(context.event.key, "manual");
     assert!(context.event.base_ref.is_none());
     assert!(context.event.pr_number.is_none());
-}
-
-#[test]
-fn a_worker_below_the_context_protocol_is_refused_rather_than_misreading_it() {
-    for protocol in [1, 2] {
-        let d = deployment();
-        let (context, bytes) = first_spec(&d, protocol);
-        assert!(
-            context.is_none(),
-            "protocol {protocol} must not see a context it cannot decode"
-        );
-        assert!(bytes.is_empty());
-    }
 }

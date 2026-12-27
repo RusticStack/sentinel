@@ -127,23 +127,6 @@ fn open_store(data_dir: &Path) -> Result<Store, Error> {
     if let Some(snapshot) = &snapshot {
         tracing::info!(event = "schema_upgraded", schema = sentinel_store::schema::LATEST, snapshot = %snapshot.display(), "the database before this upgrade is kept for a rollback");
     }
-    let database: u32 = store
-        .read(|c| {
-            Ok(
-                c.query_row("SELECT MAX(version) FROM schema_migrations", [], |r| {
-                    r.get(0)
-                })?,
-            )
-        })
-        .unwrap_or(0);
-    if database > sentinel_store::schema::LATEST {
-        tracing::warn!(
-            event = "schema_newer",
-            database,
-            binary = sentinel_store::schema::LATEST,
-            "running on a database a newer release migrated; it declares itself readable by this one"
-        );
-    }
     Ok(store)
 }
 

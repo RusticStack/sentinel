@@ -1,6 +1,6 @@
 # Tenant suspension, revocation and pool grants
 
-Implemented in `sentinel-store::tenancy`, the audited membership and grant mutations in `sentinel-store::auth`, and `sentinel admin tenant|pool` (migration **11**).
+Implemented in `sentinel-store::tenancy`, the audited membership and grant mutations in `sentinel-store::auth`, and `sentinel admin tenant|pool`.
 
 Revoking authority also has to settle the work and connections that already hold it. Both happen in one transaction.
 

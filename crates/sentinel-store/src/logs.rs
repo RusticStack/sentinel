@@ -340,18 +340,7 @@ impl LogStore {
         let mut seen = 0u32;
         let mut stopped = None;
         for (name, run_path) in runs {
-            if run_path.is_file() {
-                seen += 1;
-                if let Some(id) = name
-                    .strip_suffix(".log")
-                    .and_then(|stem| stem.parse::<AttemptId>().ok())
-                    && !held.contains(&id)
-                    && gone(id)
-                    && fs::remove_file(&run_path).is_ok()
-                {
-                    swept += 1;
-                }
-            } else if let Ok(jobs) = fs::read_dir(&run_path) {
+            if let Ok(jobs) = fs::read_dir(&run_path) {
                 for job in jobs.flatten() {
                     let Ok(attempts) = fs::read_dir(job.path()) else {
                         continue;
@@ -392,7 +381,7 @@ impl LogStore {
                 .filter(|m| m.is_file())
                 .map(|m| m.len())
                 .sum(),
-            Err(_) => fs::metadata(self.dir.join(format!("{attempt}.log"))).map_or(0, |m| m.len()),
+            Err(_) => 0,
         }
     }
 
@@ -410,11 +399,7 @@ impl LogStore {
                 let _ = fs::remove_dir(run_dir);
             }
         }
-        match fs::remove_file(self.dir.join(format!("{attempt}.log"))) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(e.into()),
-        }
+        Ok(())
     }
 
     pub fn attempt_dir(&self, run: RunId, job: JobId, attempt: AttemptId) -> PathBuf {
@@ -1078,26 +1063,6 @@ impl LogStore {
         Ok(Some(last))
     }
 
-    pub fn tail_legacy(
-        &self,
-        attempt: AttemptId,
-        after: u64,
-        limit: usize,
-        step: Option<u32>,
-    ) -> Result<Tail> {
-        read_tail(&self.dir.join(format!("{attempt}.log")), after, limit, step)
-    }
-
-    pub fn tail_legacy_page(
-        &self,
-        attempt: AttemptId,
-        after: u64,
-        page: Page,
-        step: Option<u32>,
-    ) -> Result<Tail> {
-        read_tail_page(&self.dir.join(format!("{attempt}.log")), after, page, step)
-    }
-
     pub fn search(
         &self,
         run: RunId,
@@ -1107,37 +1072,6 @@ impl LogStore {
     ) -> Result<Search> {
         let mut scanner = Scanner::new(query)?;
         search_dir(&self.attempt_dir(run, job, attempt), &mut scanner)
-    }
-
-    pub fn search_legacy(&self, attempt: AttemptId, query: SearchQuery<'_>) -> Result<Search> {
-        let mut scanner = Scanner::new(query)?;
-        let file = match File::open(self.dir.join(format!("{attempt}.log"))) {
-            Ok(file) => file,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(Error::NotFound),
-            Err(e) => return Err(e.into()),
-        };
-        let mut decoder = Decoder {
-            reader: Box::new(file),
-            buf: Vec::new(),
-            at: 0,
-            complete: 0,
-            plain: true,
-        };
-        let mut ended = false;
-        while let Some(record) = decoder.next()? {
-            match record {
-                Record::Frame(frame) => {
-                    if !scanner.frame(&frame) {
-                        return Ok(scanner.finish(false));
-                    }
-                }
-                Record::End { .. } => {
-                    ended = true;
-                    break;
-                }
-            }
-        }
-        Ok(scanner.finish(ended))
     }
 }
 
@@ -2698,65 +2632,6 @@ fn usable_index(dir: &Path) -> Vec<Entry> {
     } else {
         Vec::new()
     }
-}
-
-pub fn read_tail(path: &Path, after: u64, limit: usize, step: Option<u32>) -> Result<Tail> {
-    read_tail_page(path, after, Page::frames(limit), step)
-}
-
-pub fn read_tail_page(path: &Path, after: u64, page: Page, step: Option<u32>) -> Result<Tail> {
-    let file = match File::open(path) {
-        Ok(file) => file,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(Error::NotFound),
-        Err(e) => return Err(e.into()),
-    };
-    let mut tail = Tail {
-        frames: Vec::new(),
-        first_line: None,
-        complete: false,
-        gaps: Vec::new(),
-        next_after: None,
-        step_done: false,
-    };
-    let mut decoder = Decoder {
-        reader: Box::new(file),
-        buf: Vec::new(),
-        at: 0,
-        complete: 0,
-        plain: true,
-    };
-    let (mut taken, mut lines) = (0u64, 0u64);
-    while let Some(record) = decoder.next()? {
-        match record {
-            Record::Frame(f) => {
-                if f.seq <= after || !step.is_none_or(|s| f.step == s) {
-                    lines += newlines(&f);
-                    continue;
-                }
-                if tail.next_after.is_some() {
-                    continue;
-                }
-                let len = f.bytes.len() as u64;
-                if tail.frames.len() >= page.limit
-                    || (!tail.frames.is_empty() && taken.saturating_add(len) > page.bytes)
-                {
-                    tail.next_after = Some(tail.frames.last().map_or(after, |l| l.seq));
-                    continue;
-                }
-                if tail.frames.is_empty() {
-                    tail.first_line = Some(lines + 1);
-                }
-                taken += len;
-                tail.frames.push(f);
-            }
-            Record::End { gaps, .. } => {
-                tail.complete = true;
-                tail.gaps = gaps;
-                break;
-            }
-        }
-    }
-    Ok(tail)
 }
 
 #[cfg(all(test, windows))]

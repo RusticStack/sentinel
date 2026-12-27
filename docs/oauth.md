@@ -2,7 +2,7 @@
 
 Sentinel is its own OAuth 2.0 authorization server for its API and remote MCP endpoint. The CLI (`sentinel auth login`), MCP clients, and agents sign in through it instead of pasting long-lived `sntl_` credentials; the result is a **grant** — one refresh-token family bound to an account, a client, a scope set, an optional tenant/repository narrowing and an audience — from which short-lived access tokens are minted. Service accounts receive grants the same way. Remote MCP uses its own resource indicator and audience; see [MCP](mcp.md#streamable-http).
 
-Implemented in `sentinel-core::auth` (`Scopes`, `Audience`), `sentinel-auth::oauth` (token text forms, PKCE, user codes, loopback redirects), `sentinel-protocol::oauth` (wire types), `sentinel-store::oauth` (migration 30, grants and tokens) and `sentinel-api` (`oauth/` router, bearer authentication and scope checks). The API routes it protects are in [API](api.md); the CLI side is in [CLI](cli.md).
+Implemented in `sentinel-core::auth` (`Scopes`, `Audience`), `sentinel-auth::oauth` (token text forms, PKCE, user codes, loopback redirects), `sentinel-protocol::oauth` (wire types), `sentinel-store::oauth` (grants and tokens) and `sentinel-api` (`oauth/` router, bearer authentication and scope checks). The API routes it protects are in [API](api.md); the CLI side is in [CLI](cli.md).
 
 ## Issuer and metadata
 
@@ -21,13 +21,13 @@ The issuer is `public_url` from the server configuration ([configuration](config
 | `/device` | GET, POST | session cookie | enter and approve a user code |
 | `/mcp` | POST, DELETE | MCP-audience bearer token | pinned Streamable HTTP transport; GET returns 405 ([MCP](mcp.md#streamable-http)) |
 
-Metadata members only ever become optional or are added: a client reads `registration_endpoint` and `client_id_metadata_document_supported` as absent/false when an older controller omits them.
+Metadata members only ever become optional or are added: a client reads `registration_endpoint` and `client_id_metadata_document_supported` as absent/false when a controller omits them.
 
-Only public clients exist; there are no client secrets. Migration 30 seeds the first-party API client `sentinel-cli` (loopback redirects to `/callback`, device flow allowed, every API scope). Migration 42 adds separate public MCP client records for Dynamic Client Registration (DCR) and Client ID Metadata Documents (CIMD); registering an OAuth client does not create a Sentinel user, add tenant membership, or issue a grant.
+Only public clients exist; there are no client secrets. The database is seeded with the first-party API client `sentinel-cli` (loopback redirects to `/callback`, device flow allowed, every API scope). There are separate public MCP client records for Dynamic Client Registration (DCR) and Client ID Metadata Documents (CIMD); registering an OAuth client does not create a Sentinel user, add tenant membership, or issue a grant.
 
 ### MCP client registration and metadata discovery
 
-**Instance policy.** Which registration mechanisms exist is a deployment setting (`deployment_policy.oauth_client_registration`, migration 43), changed host-locally with `sentinel admin policy set --oauth-client-registration off|metadata|open` (stepped-up platform administration in the store API) and audited as `PolicyChanged`:
+**Instance policy.** Which registration mechanisms exist is a deployment setting (`deployment_policy.oauth_client_registration`), changed host-locally with `sentinel admin policy set --oauth-client-registration off|metadata|open` (stepped-up platform administration in the store API) and audited as `PolicyChanged`:
 
 | Mode | Client ID Metadata Documents | RFC 7591 DCR |
 |---|---|---|
@@ -95,7 +95,7 @@ Scopes are stored bits (`sentinel_core::auth::Scopes`) and a ceiling on the acco
 | 512 | `platform:admin` | platform admin (only a super admin; dropped at authentication once demoted; a bearer never steps up) |
 | 1024 | `artifacts:write` | run |
 
-`artifacts:write` lets a client attach files to a run it may operate on ([API](api.md#routes), [storage](architecture.md#how-a-job-travels)). Migration 73 makes it grantable through OAuth: every stored scope column (`oauth_clients.max_scopes` and the `scopes` of grants, codes, device codes and access tokens) holds any scope set a `Scopes` can be, bounded at `0xFFFF_FFFF` rather than at the 1023 migration 30 set, so a client cap, an authorization code, a device authorization, the grant it becomes and its access tokens all carry it. A bit `Scopes` does not define is refused on every read (`Scopes::from_bits`) and on every request by name, so the wider column grants no authority; the client cap still decides who may request the bit. The shipped `sentinel-cli` client is capped at every scope, so the CLI receives through OAuth the artifact authority an `sntl_` API credential or a browser session carries from live permissions (the `run` permission implies it). A registered MCP client's cap may include `artifacts:read` (bit 8), which migration 42's mask refused.
+`artifacts:write` lets a client attach files to a run it may operate on ([API](api.md#routes), [storage](architecture.md#how-a-job-travels)). It is grantable through OAuth: every stored scope column (`oauth_clients.max_scopes` and the `scopes` of grants, codes, device codes and access tokens) holds any scope set a `Scopes` can be, bounded at `0xFFFF_FFFF`, so a client cap, an authorization code, a device authorization, the grant it becomes and its access tokens all carry it. A bit `Scopes` does not define is refused on every read (`Scopes::from_bits`) and on every request by name, so the wider column grants no authority; the client cap still decides who may request the bit. The shipped `sentinel-cli` client is capped at every scope, so the CLI receives through OAuth the artifact authority an `sntl_` API credential or a browser session carries from live permissions (the `run` permission implies it). A registered MCP client's cap may include `artifacts:read` (bit 8).
 
 The CLI asks for `runs:read runs:write logs:read artifacts:read cache:read` by default (`Scopes::CLI_DEFAULT`). The audience (`Audience::Api` = 1, `{issuer}/api/v1`) or MCP resource (`{issuer}/mcp`) is stored with every grant, code and device request; MCP uses resource code 2.
 
@@ -114,7 +114,7 @@ Every `/api/v1` route requires a scope ([API](api.md#routes)); a missing one is 
 3. **Lost response.** A token rotated at most 60 s ago (`ROTATION_GRACE_MS`) whose one and only successor was never used and never superseded recovers once: the successor is superseded and its access token deleted, and a new successor is minted.
 4. **Replay.** Any other reuse — after the grace window, after the successor was used, of a superseded token, or a third presentation of the same token (its first successor is now superseded, so it has already been recovered) — revokes the whole grant (reason 2), audits `OAuthRefreshReplay`, and answers `invalid_grant`.
 
-Two machines sharing one profile will therefore revoke it; the CLI serializes refresh across processes on one machine with a lock ([CLI](cli.md)). A rotated token's row is kept a day (`ROTATED_RETENTION_MS`). After that a replay is still recognized for the life of the grant: every refresh token of a grant begins with the same random half, whose digest the grant keeps (`refresh_family`, migration 92), so a token without a row but with a live family revokes the grant and is audited like any replay. The halves that differ carry 128 random bits, so one token says nothing about its successor. `POST /oauth/revoke` finds the grant the same way.
+Two machines sharing one profile will therefore revoke it; the CLI serializes refresh across processes on one machine with a lock ([CLI](cli.md)). A rotated token's row is kept a day (`ROTATED_RETENTION_MS`). After that a replay is still recognized for the life of the grant: every refresh token of a grant begins with the same random half, whose digest the grant keeps (`refresh_family`), so a token without a row but with a live family revokes the grant and is audited like any replay. The halves that differ carry 128 random bits, so one token says nothing about its successor. `POST /oauth/revoke` finds the grant the same way.
 
 The answer is `{access_token, token_type: "Bearer", expires_in, refresh_token, scope, sentinel_grant: "grt_…", sentinel_refresh_expires_in}` (`TokenResponse`, whose `Debug` redacts both tokens).
 
@@ -141,7 +141,7 @@ Tests: `crates/sentinel-store/tests/oauth_code.rs` (approval and exchange mint a
 
 `POST /oauth/revoke` with `client_id` and `token` (either kind; `token_type_hint` is ignored) revokes the token's grant (reason 1) and answers `200 {}` whether or not the token was known, malformed or another client's. Grants are also revoked in the same transaction as the decisions that end their authority: account suspension (`local_auth::set_active`), rejection (`registration::reject`), password change and host-local recovery (reason 4); removal of a membership revokes the grants narrowed to that tenant (reason 5); tenant suspension revokes every grant narrowed to the tenant, service grants included (reason 6, counted in `Suspension::tokens_revoked`); an owner or administrator revoking by handle is reason 7. Revocation is final: the database refuses to clear or rewrite it.
 
-Expired and revoked rows are purged in bounded batches by the server's ten-minute maintenance tick (`oauth::purge_expired`, beside the session, API-credential and sign-in purges); nothing depends on the purge for correctness. Session-minted service grants retain the session's public identifier after that session is purged, so logout-all still revokes them; legacy grants without that provenance retain the timestamp-window fallback ([step-up](step-up.md#service-credentials-minted-by-a-session)).
+Expired and revoked rows are purged in bounded batches by the server's ten-minute maintenance tick (`oauth::purge_expired`, beside the session, API-credential and sign-in purges); nothing depends on the purge for correctness. Session-minted service grants retain the session's public identifier after that session is purged, so logout-all still revokes them; grants without that provenance use the timestamp-window fallback ([step-up](step-up.md#service-credentials-minted-by-a-session)).
 
 ## Store API (`sentinel_store::oauth`)
 
@@ -228,7 +228,7 @@ pub fn allow_repo(tx: &Transaction<'_>, authority: Authority, tenant: TenantId, 
   permissions: Permissions, reason: Option<&str>) -> Result<()> // NONE withdraws; step-up and reason as for issuing
 ```
 
-Migration 30 details the flows rely on: `oauth_device_codes.status` moves only 0→1|2 and 1→3, the approver may narrow `scopes` once in the 0→1 update, and `user_id`/`tenant_id`/`repo_id`/`decided_ms` are written once; `oauth_codes.consumed_ms` and `grant_id` are set once; the partial index `oauth_device_pending(expires_ms) WHERE status = 0` serves the pending cap; `oauth_codes_by_grant` and `oauth_device_by_grant` index the grant links.
+Schema details the flows rely on: `oauth_device_codes.status` moves only 0→1|2 and 1→3, the approver may narrow `scopes` once in the 0→1 update, and `user_id`/`tenant_id`/`repo_id`/`decided_ms` are written once; `oauth_codes.consumed_ms` and `grant_id` are set once; the partial index `oauth_device_pending(expires_ms) WHERE status = 0` serves the pending cap; `oauth_codes_by_grant` and `oauth_device_by_grant` index the grant links.
 
 ## Device authorization
 

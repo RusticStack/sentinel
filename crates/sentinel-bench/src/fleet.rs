@@ -113,8 +113,8 @@ fn fleet(dir: &Path, fleet: usize, queued_runs: usize) -> Result<Fleet, String> 
                         fingerprint: Secret::generate().digest(),
                         name: "bench",
                         negotiated: Negotiated {
-                            protocol: ProtocolVersion(7),
-                            capabilities: Capabilities::REQUIRED,
+                            protocol: ProtocolVersion(1),
+                            capabilities: Capabilities::REQUIRED.union(Capabilities::OS_LINUX),
                             arch: Arch::X86_64,
                         },
                     },

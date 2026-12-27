@@ -281,8 +281,8 @@ fn enrolled_worker(
             fingerprint: sentinel_auth::secret::Secret::generate().digest(),
             name: "w",
             negotiated: Negotiated {
-                protocol: ProtocolVersion(4),
-                capabilities: Capabilities::REQUIRED,
+                protocol: ProtocolVersion(1),
+                capabilities: Capabilities::REQUIRED.union(Capabilities::OS_LINUX),
                 arch: Arch::X86_64,
             },
         },
