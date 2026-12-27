@@ -19,7 +19,7 @@ export function scopeWords(scope: string): string {
 /** The roles, in words for something that is not a person. It can never be an administrator. */
 export const SERVICE_ROLES = [
   { value: "reader", label: "Reader", hint: "Sees the runs of the repositories it is given." },
-  { value: "operator", label: "Operator", hint: "Also starts and cancels runs, where its access includes it." },
+  { value: "operator", label: "Operator", hint: "Sees the repositories it is given, and starts and cancels runs where its access includes it." },
 ];
 
 /** Days a token can last. The controller takes up to 90. */

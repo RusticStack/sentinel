@@ -58,7 +58,7 @@ test.describe("as an administrator", () => {
       ["/invitations", "/invitations", "the invitations of acme"],
       ["/repositories", "/repos", "the repositories"],
       ["/service-accounts", "/members", "the service accounts"],
-      ["/secrets", "/secrets", "the secrets"],
+      ["/secrets", "/secrets", "the secrets of acme"],
       ["/storage", "/storage", "the storage of acme"],
       ["/runner", "/runner-mode", "whether it is on"],
       ["/activity", "/audit", "the activity of acme"],
@@ -115,9 +115,9 @@ test.describe("as an administrator", () => {
   test("a second factor can be proved with a recovery code or an app", async ({ page, fake }) => {
     await fake("office", { proven: false, mfa: true });
     await page.goto(org("/service-accounts"));
-    await page.getByRole("button", { name: "Create a service account" }).click();
-    await page.getByLabel("Name", { exact: true }).fill("deploy-bot");
     await page.getByRole("button", { name: "Create account" }).click();
+    await page.getByLabel("Name", { exact: true }).fill("deploy-bot");
+    await page.getByRole("dialog").getByRole("button", { name: "Create account" }).click();
     const proof = page.getByRole("dialog", { name: "Confirm that it is you" });
     await proof.getByRole("button", { name: /recovery code/ }).click();
     await expect(proof.getByLabel("Recovery code")).toBeFocused();
@@ -336,7 +336,7 @@ test.describe("as an administrator", () => {
     await use.getByRole("button", { name: "Allow and give" }).click();
     const row = page.getByRole("row", { name: /REGISTRY_LOGIN/ });
     await expect(row).toContainText("build");
-    expect((await fake("changes")).map(({ path }: { path: string }) => path.replace(/\?.*/, ""))).toEqual(["/api/v1/tenants/acme/secrets/REGISTRY_LOGIN/allow", "/api/v1/tenants/acme/secret-bindings/REGISTRY_LOGIN"]);
+    expect((await fake("changes")).map(({ path }: { path: string }) => path.replace(/\?.*/, ""))).toEqual(["/tenants/acme/secrets/REGISTRY_LOGIN/allow", "/tenants/acme/secret-bindings/REGISTRY_LOGIN"]);
     await page.getByRole("button", { name: "More about REGISTRY_LOGIN" }).click();
     await page.getByRole("menuitem", { name: "Jobs that get it" }).click();
     await page.getByRole("dialog").getByRole("button", { name: "Take away from build" }).click();

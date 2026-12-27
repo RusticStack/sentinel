@@ -1,4 +1,3 @@
-"use client";
 import type { Storage } from "@/api/administration";
 import { type Column, DataTable } from "@/components/table/data-table";
 import { buttonVariants } from "@/components/ui/button";
