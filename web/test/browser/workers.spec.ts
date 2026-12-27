@@ -4,9 +4,10 @@ import { expect, test } from "./base.ts";
 test("workers are listed once with their state and load, and what no worker can run stands above them", async ({ page }) => {
   await page.goto("/workers");
   // acme and dana share the pool, so both organizations' answers have build-1.
-  await expect(page.getByRole("heading", { level: 1 })).toHaveText("Your jobs use 16 of 32 cores, one worker is offline and one job has nowhere to run");
+  await expect(page.getByRole("heading", { level: 1 })).toHaveText("Your jobs use 12 of 32 cores, one worker is offline and one job has nowhere to run");
   await expect(page.getByRole("row", { name: /build-1/ })).toHaveCount(1);
-  await expect(page.getByRole("row", { name: /build-1/ })).toContainText("12 of 16");
+  // Of the 12 that are taken, 8 are theirs.
+  await expect(page.getByRole("row", { name: /build-1/ })).toContainText("8 of 16");
   await expect(page.getByRole("row", { name: /arm-1/ })).toContainText("Offline");
   await expect(page.getByRole("list", { name: "Jobs that no worker can run" })).toContainText("No worker is large enough for 32 cores and 16 GiB of memory; the closest, build-1, has 16 cores and 64 GiB");
   await expect(page.getByRole("link", { name: "Add a worker" })).toHaveCount(0);
@@ -37,7 +38,7 @@ test("the list follows its workers without a reload", async ({ page, fake }) => 
   await page.goto("/workers");
   await expect(page.getByRole("row", { name: /build-1/ })).toContainText("0.2.0");
   await fake("calm", {});
-  await expect(page.getByRole("heading", { level: 1 })).toHaveText("Your jobs use 16 of 32 cores");
+  await expect(page.getByRole("heading", { level: 1 })).toHaveText("Your jobs use 12 of 32 cores");
   await expect(page.getByRole("row", { name: /arm-1/ })).toHaveCount(0);
 });
 

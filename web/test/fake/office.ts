@@ -31,6 +31,7 @@ import { createFrom, installationRoute, type Reply, sourceRoute, type Sources, s
 import type { Grant } from "../../src/api/types.ts";
 import type { Comparison, Durations, FlakyTests, JobDurations, QueuedJob, RepositoryMatch, RepositorySync, Sample, Sync, Worker, WorkerJob } from "../../src/api/work.ts";
 import { attemptId, FAILED, FAILED_ATTEMPT, LIVE, PASSED, runId, type World } from "./data.ts";
+import { ownPart } from "./reads.ts";
 
 const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
@@ -439,7 +440,16 @@ export function handle(state: World, it: Office, { method, parts, query, body, h
       return ok({ jobs, total, truncated: total > jobs.length, placement_paused: paused });
     }
     const pools = it.pools.filter((pool) => pool.owner === slug || pool.grants.includes(slug));
-    return ok({ pools: pools.map(({ id, name, kind }) => ({ id, name, kind, workers: it.workers.filter(({ pool }) => pool === id).map(({ pool: _, ...worker }) => worker) })) });
+    const all = state.me.super_admin;
+    return ok({
+      pools: pools.map(({ id, name, kind }) => ({
+        ...{ id, name, ...(all ? { kind } : {}) },
+        workers: it.workers.filter(({ pool }) => pool === id).map((each) => {
+          const { pool: _, ...worker } = each;
+          return all ? worker : ownPart(state, it, each, slug);
+        }),
+      })),
+    });
   }
   if (area === "workers" && (b === "drain" || b === "undrain")) {
     if (!state.me.super_admin) return denied();

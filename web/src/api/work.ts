@@ -69,10 +69,12 @@ export interface Worker {
   software: string | null;
   connected: boolean;
   last_seen_ms: number | null;
-  transport: { reconnects: number; bytes_in: number; bytes_out: number; rtt_ns?: number } | null;
+  /** Platform administrators alone are told, as of the next ones that may be missing. */
+  transport?: { reconnects: number; bytes_in: number; bytes_out: number; rtt_ns?: number } | null;
   draining: boolean;
   draining_since_ms?: number;
   labels: string[];
+  /** Of the asked organization alone, unless a platform administrator asks. */
   held_attempts: number;
   held: Capacity;
   /** Left out for a reader who is not to know how much others use. */
@@ -84,7 +86,8 @@ export interface Worker {
 }
 
 export interface Workers {
-  pools: { id: string; name: string; kind: "shared" | "dedicated"; workers: Worker[] }[];
+  /** `kind` is there for platform administrators only. */
+  pools: { id: string; name: string; kind?: "shared" | "dedicated"; workers: Worker[] }[];
 }
 
 /** An attempt that held a part of a worker. */

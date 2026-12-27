@@ -28,8 +28,7 @@ export const EverythingShown = () => <span className="block text-xs">Administrat
 /** What a machine does now, in a few words. */
 export function Doing({ of, past }: { of: Machine; past?: Past }): ReactNode {
   const { work, last_seen_ms } = of;
-  // What anybody else runs is for platform administrators alone, and not even counted for the reader otherwise.
-  const jobs = of.host || !past ? (work?.held_attempts ?? 0) : past.now.length;
+  const jobs = work?.held_attempts ?? 0;
   const left = `, ${jobs ? count(jobs, "job") : "no job"} left`;
   switch (standingOf(of)) {
     case "offline":
