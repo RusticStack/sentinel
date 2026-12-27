@@ -17,14 +17,14 @@ export const lanesOf = (jobs: JobShape[]): Lane[] => jobs.map(([name, state, rea
 export const WAIT_MS = 1500;
 
 /**
- * How many lanes were busy at once, in `bins` equal parts of the axis: the ones for `apart` separately. `until` is
+ * How many lanes were busy at once, in `bins` equal parts of the axis, separately for each of `kinds` kinds. `until` is
  * where the lanes without an end stand now.
  */
-export function busyAtOnce(lanes: Lane[], axis: number, bins: number, until: number, apart: (lane: Lane) => boolean): { rest: number[]; apart: number[] } {
-  const out = { rest: Array<number>(bins).fill(0), apart: Array<number>(bins).fill(0) };
+export function busyAtOnce(lanes: Lane[], axis: number, bins: number, until: number, kinds: number, kindOf: (lane: Lane) => number): number[][] {
+  const out = Array.from({ length: kinds }, () => Array<number>(bins).fill(0));
   for (const lane of lanes) {
     if (lane.start === null) continue;
-    const row = apart(lane) ? out.apart : out.rest;
+    const row = out[kindOf(lane)]!;
     // The bin of its middle at least, so that a short job is seen.
     const end = Math.max(lane.start, lane.end ?? until);
     const first = Math.floor((lane.start / axis) * bins);

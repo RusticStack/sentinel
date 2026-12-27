@@ -4,10 +4,11 @@ import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
 import type { RunDetails } from "@/api/aggregate";
 import { explain, post } from "@/api/browser";
 import type { Loaded } from "@/api/loaded";
-import type { Artifact, Job, Rerun, Run, RunEvent } from "@/api/types";
+import type { Artifact, Job, Pipeline, Rerun, Run, RunEvent } from "@/api/types";
 import { going } from "@/components/shell/going";
 import { useShortcut } from "@/components/shell/keys";
 import { TopBar } from "@/components/shell/top-bar";
+import { forecast } from "@/components/time/forecast";
 import type { Filter } from "@/components/time/rows";
 import { countOf } from "@/components/time/rows";
 import { Timeline } from "@/components/time/timeline";
@@ -17,17 +18,19 @@ import { Kbd } from "@/components/ui/kbd";
 import { overUsual } from "@/features/runs/compare";
 import type { Excerpt } from "@/features/runs/excerpt";
 import { cellOf, failureGroups, MATRIX } from "@/features/runs/failures";
-import { titleOf, tookOf, whereOf } from "@/features/runs/names";
+import { placeOf, refOf, titleOf, tookOf } from "@/features/runs/names";
+import type { Tail } from "@/features/runs/tail";
 import { type RunLink, useFreshDetails, useRun, useSteps } from "@/features/runs/use-run";
 import { useOverTime } from "@/lib/clock";
 import { duration } from "@/lib/format";
 import { logHref, runsHref } from "@/lib/routes";
-import { lookOf, stateLabel } from "@/lib/states";
+import { isFailure, lookOf, stateLabel } from "@/lib/states";
 import { cn } from "@/lib/utils";
 import { say, toast } from "@/ui/toast";
 import { FailureContext } from "./failure-context";
-import { FailurePanel } from "./failure-panel";
+import { FailurePanel, Failures } from "./failure-panel";
 import { InfraNote } from "./infra-note";
+import { LiveJobs } from "./live-jobs";
 import { Rail } from "./rail";
 import { RunHeader } from "./run-header";
 import { Section } from "./section";
@@ -55,7 +58,7 @@ function useLate<T>({ now, later }: Late<T>): T | null {
 
 type Question = { ask: "cancel"; job: Job | null } | { ask: "rerun" };
 
-export function RunView({ initial, details: late, excerpt: lateExcerpt }: { initial: RunEvent; details: Late<Loaded<RunDetails>>; /** The lines around the first failure. */ excerpt: (Late<{ lines: Excerpt | null }> & { of: string }) | null }) {
+export function RunView({ initial, details: late, excerpt: lateExcerpt, tails }: { initial: RunEvent; details: Late<Loaded<RunDetails>>; /** The lines around the first failure. */ excerpt: (Late<{ lines: Excerpt | null }> & { of: string }) | null; /** The ends of the logs of the jobs that run, by attempt. */ tails: Record<string, Tail> }) {
   const router = useRouter();
   const { snapshot, link, reopen } = useRun(initial);
   const { run, finished } = snapshot;
@@ -68,6 +71,7 @@ export function RunView({ initial, details: late, excerpt: lateExcerpt }: { init
   const [artifact, setArtifact] = useState<Artifact | null>(null);
   const [filter, setFilter] = useState<Filter>("all");
   const jobs = useRef<HTMLDivElement>(null);
+  const band = useRef<HTMLDivElement>(null);
 
   const label = stateLabel(run.state);
   const title = titleOf(run);
@@ -75,6 +79,8 @@ export function RunView({ initial, details: late, excerpt: lateExcerpt }: { init
   const look = lookOf(run.state);
   const failed = finished && (look === "failed" || look === "timed-out") && groups.length > 0;
   const [worst] = groups;
+  const [chosen, choose] = useState<string | null>(null);
+  const group = groups.find(({ key }) => key === chosen) ?? worst;
   const pipeline = details?.pipeline.ok ? details.pipeline.value : null;
 
   useEffect(() => {
@@ -116,18 +122,21 @@ export function RunView({ initial, details: late, excerpt: lateExcerpt }: { init
 
   // Only of the attempt it was read for: after another run of the job the panel reads its own.
   const given = useLate(lateExcerpt ?? { now: null, later: null });
-  const lines = !worst?.reason ? (worst?.pending ? undefined : null) : lateExcerpt && lateExcerpt.of === worst.reason.attempt ? (given ? given.lines : undefined) : "own";
+  const lines = !group?.reason ? (group?.pending ? undefined : null) : lateExcerpt && lateExcerpt.of === group.reason.attempt ? (given ? given.lines : undefined) : "own";
 
   const again = finished && groups.length > 0;
   // A key is pressed by accident more easily than a button, and what is on a branch may deploy.
   useShortcut("r", "Run failed jobs again", () => (run.pr === null ? setQuestion({ ask: "rerun" }) : void rerunFailed()), { on: again });
-  const worstJob = worst?.jobs[0];
+  const worstJob = group?.jobs[0] ?? firstFailed(run.jobs);
   useShortcut("e", "Open the error in the log", () => openLog(worstJob!.attempt!, worstJob!.logSeq), { on: Boolean(worstJob?.attempt) });
 
+  const many = run.jobs.length > 12;
+  // Whoever saw it end still has the last lines before them.
+  const watched = !finished || !initial.finished;
   const stale = typeof link === "object" || link === "offline" || link === "busy";
   return (
     <div data-stale={!finished && stale ? "" : undefined} className="flex flex-1 flex-col">
-      <TopBar trail={[{ label: "Runs", href: runsHref() }]} page={whereOf(run)}>
+      <TopBar trail={[{ label: "Runs", href: runsHref() }, { label: placeOf(run), href: runsHref({ repository: placeOf(run) }) }]} page={refOf(run)}>
         {again ? (
           <Button size="sm" onClick={() => void rerunFailed()} aria-keyshortcuts="r">
             <RotateCcwIcon className="size-3.5 sm:hidden" />
@@ -142,32 +151,40 @@ export function RunView({ initial, details: late, excerpt: lateExcerpt }: { init
         )}
       </TopBar>
 
-      <div className={cn("border-b", failed ? "border-fail-line bg-fail-tint" : finished && look === "passed" ? "bg-pass-tint" : "")}>
+      <div ref={band} className={cn("scroll-mt-14 border-b", failed ? "border-fail-line bg-fail-tint" : finished && look === "passed" ? "bg-pass-tint" : "")}>
         <RunHeader run={run} finished={finished} />
         <LinkNotice link={link} finished={finished} />
         {failed ? (
-          <FailurePanel
-            run={run}
-            groups={groups}
-            pipeline={pipeline}
-            excerpt={lines}
-            onShowFailed={() => {
-              setFilter("failed");
-              jobs.current?.scrollIntoView({ block: "start" });
-            }}
-          >
-            <FailureContext run={run} test={worst!.reason?.test ?? null} details={details} unread={answer !== null && !answer.ok} />
-          </FailurePanel>
+          <FailurePanel run={run} group={group!} pipeline={pipeline} excerpt={lines} />
         ) : finished && groups.length ? (
           <InfraNote run={run.id} group={worst!} />
         ) : null}
       </div>
 
+      {watched && !failed ? <LiveJobs run={run} pipeline={pipeline} tails={tails} /> : null}
+
       <div className="grid flex-1 grid-cols-[minmax(0,1fr)] max-xl:content-start xl:grid-cols-[minmax(0,1fr)_20rem]">
-        <div ref={jobs} className="min-w-0 scroll-mt-14 xl:pb-10">
-          <Section id="jobs" title="Jobs" lead={<Slower run={run} />} aside={run.jobs.length > 12 ? <Filters jobs={run.jobs} filter={filter} onFilter={setFilter} /> : <Legend />}>
+        <div className="min-w-0 xl:pb-10">
+          {failed ? <FailureContext key={group!.key} run={run} test={group!.reason?.test ?? null} details={details} unread={answer !== null && !answer.ok} /> : null}
+          {failed && groups.length > 1 ? (
+            <Failures
+              run={run}
+              groups={groups}
+              chosen={group!}
+              pipeline={pipeline}
+              onChoose={(key) => {
+                choose(key);
+                band.current?.scrollIntoView({ block: "nearest" });
+              }}
+              onShowFailed={() => {
+                setFilter("failed");
+                jobs.current?.scrollIntoView({ block: "start" });
+              }}
+            />
+          ) : null}
+          <Section ref={jobs} className="scroll-mt-14" id="jobs" title="Jobs" lead={<Slower run={run} />} legend={many ? null : <Legend />} aside={many ? <Filters jobs={run.jobs} filter={filter} onFilter={setFilter} /> : null}>
             <div className="border-t">
-              <Jobs run={run} finished={finished}>
+              <Jobs run={run} pipeline={pipeline} finished={finished}>
                 {(length) => (
                   <Timeline
                     key={filter}
@@ -214,6 +231,12 @@ export function RunView({ initial, details: late, excerpt: lateExcerpt }: { init
   );
 }
 
+/** Of a run that goes on: the first job that has failed already. */
+function firstFailed(jobs: Job[]) {
+  const failed = jobs.find(({ state }) => isFailure(state));
+  return failed && { attempt: failed.attempt, logSeq: failed.failure?.log_seq ?? null };
+}
+
 /** The job itself, or the matrix it is a cell of. A job only with its steps: they would move the jobs under it when they come. */
 function openAtFirst(run: Run, id: string, steps: boolean): string[] {
   const { group, values } = cellOf(run.jobs.find((job) => job.id === id)!.name);
@@ -222,13 +245,16 @@ function openAtFirst(run: Run, id: string, steps: boolean): string[] {
 }
 
 /** Gives the timeline its length: of a run past its usual time it grows in few large steps, so that the bars seldom jump. */
-function Jobs({ run, finished, children }: { run: Run; finished: boolean; children: (length: number) => React.ReactNode }) {
+function Jobs({ run, pipeline, finished, children }: { run: Run; pipeline: Pipeline | null; finished: boolean; children: (length: number) => React.ReactNode }) {
   const usual = run.usual_ms ?? 0;
   const took = tookOf(run) ?? Math.max(0, ...run.jobs.map(({ timestamps }) => (timestamps.terminal_ms ?? run.queued_ms) - run.queued_ms));
-  const least = Math.max(usual, took, 1000);
+  const least = finished ? Math.max(usual, took, 1000) : usual || 30_000;
   const length = useOverTime((now) => {
     let length = least;
-    while (!finished && length < now - run.queued_ms) length = Math.round(length * 1.25);
+    if (finished) return length;
+    const at = Math.max(0, now - run.queued_ms);
+    const end = Math.max(at, ...[...forecast(run, pipeline, at).values()].map(({ to }) => to));
+    while (length < end) length = Math.round(length * 1.25);
     return length;
   }, !finished);
   return children(length);
@@ -264,7 +290,7 @@ function Slower({ run }: { run: Run }) {
 }
 
 const Legend = () => (
-  <span aria-hidden="true" className="flex items-center gap-4 max-md:hidden">
+  <span className="flex items-center gap-4">
     {(
       [
         ["dotted-line h-1", "Waiting"],

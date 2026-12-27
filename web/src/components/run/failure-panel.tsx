@@ -7,7 +7,7 @@ import { Button, buttonVariants } from "@/components/ui/button";
 import { ChevronRightIcon } from "@/components/ui/icons";
 import { Link } from "@/components/ui/link";
 import { Skeleton } from "@/components/ui/skeleton";
-import { type Excerpt, linesOf, readExcerpt } from "@/features/runs/excerpt";
+import { type Excerpt, linesOf, readExcerpt, saying } from "@/features/runs/excerpt";
 import { cellOf, endOf, type FailureGroup, jobsOf } from "@/features/runs/failures";
 import { duration } from "@/lib/format";
 import { logHref } from "@/lib/routes";
@@ -22,71 +22,61 @@ const LONG = 160;
 
 export interface FailurePanelProps {
   run: Run;
-  groups: FailureGroup[];
+  group: FailureGroup;
   pipeline: Pipeline | null;
-  /** The lines of the first failure: null when there are none, undefined while they are read, "own" when the panel has to read them. */
+  /** Its lines: null when there are none, undefined while they are read, "own" when the panel has to read them. */
   excerpt: Excerpt | null | undefined | "own";
-  /** What is known about it from other runs. */
-  children: ReactNode;
-  onShowFailed: () => void;
 }
 
 /** Why a run failed: the step, what it said, where, and the lines around it. */
-export function FailurePanel({ run, groups, pipeline, excerpt, children, onShowFailed }: FailurePanelProps) {
-  const [chosen, choose] = useState<string | null>(null);
-  const [first] = groups;
-  const group = groups.find(({ key }) => key === chosen) ?? first!;
-  const lines = useExcerpt(group.reason, excerpt, group !== first || excerpt === "own");
-  const top = useRef<HTMLDivElement>(null);
-  const listed = groups.slice(0, LISTED);
-  const left = groups.slice(LISTED).reduce((sum, { jobs }) => sum + jobs.length, 0);
+export function FailurePanel({ run, group, pipeline, excerpt }: FailurePanelProps) {
+  const lines = useExcerpt(group.reason, excerpt);
   return (
-    <section aria-label="Why it failed" className="grid xl:grid-cols-[minmax(0,1fr)_20rem]">
-      <div className="min-w-0 pb-4">
-        <div ref={top} className="scroll-mt-20 px-(--gutter)">
-          <Detail key={group.key} run={run} group={group} pipeline={pipeline} excerpt={lines} />
-        </div>
-        {groups.length > 1 ? (
-          <div className="mt-4 border-t border-fail-line pt-2">
-            <h2 className="px-(--gutter) py-1 text-xs text-muted-foreground">{groups.length} different failures</h2>
-            <ul>
-              {listed.map((each) => (
-                <li key={each.key}>
-                  <button
-                    type="button"
-                    aria-current={each === group ? "true" : undefined}
-                    onClick={() => {
-                      choose(each.key);
-                      top.current?.scrollIntoView({ block: "nearest" });
-                    }}
-                    className="flex min-h-8 w-full items-center gap-2.5 px-(--gutter) text-left text-xs -outline-offset-2! transition-colors hover:bg-fail-line/40 aria-[current]:bg-fail-line/60 aria-[current]:shadow-[inset_2px_0_0_var(--fail)] pointer-coarse:min-h-11"
-                  >
-                    <StateGlyph state={each.state} size={12} />
-                    <span className="max-w-[40%] shrink-0 truncate font-medium">{jobsOf(each, run.jobs)}</span>
-                    <span className="min-w-0 flex-1 truncate text-muted-foreground">{each.reason?.message?.split("\n")[0] ?? ending(each, pipeline)}</span>
-                    {each.reason?.path ? <span className="max-w-[30%] shrink-0 truncate font-mono text-muted-foreground max-md:hidden">{fileOf(each.reason)}</span> : null}
-                    <ChevronRightIcon className="size-3.5 text-muted-foreground" />
-                  </button>
-                </li>
-              ))}
-            </ul>
-            {left ? (
-              <Button variant="ghost" size="sm" className="ml-[calc(var(--gutter)-0.625rem)] text-xs" onClick={onShowFailed}>
-                {left} more failed {left === 1 ? "job" : "jobs"}
-              </Button>
-            ) : null}
-          </div>
-        ) : null}
-      </div>
-      <div className="flex flex-col gap-5 px-(--gutter) pb-5 text-xs empty:hidden md:max-xl:grid md:max-xl:grid-cols-2 xl:border-l xl:border-fail-line">{children}</div>
+    <section aria-label="Why it failed" className="px-(--gutter) pb-4">
+      <Detail key={group.key} run={run} group={group} pipeline={pipeline} excerpt={lines} />
     </section>
   );
 }
 
-/** The lines of a failure that was not the first: read when it is looked at. */
-function useExcerpt(reason: FailureReason | null, given: FailurePanelProps["excerpt"], own: boolean): Excerpt | null | undefined {
+/** All failures of a run that has several, to look at one after the other. */
+export function Failures({ run, groups, chosen, pipeline, onChoose, onShowFailed }: { run: Run; groups: FailureGroup[]; chosen: FailureGroup; pipeline: Pipeline | null; onChoose: (key: string) => void; onShowFailed: () => void }) {
+  const left = groups.slice(LISTED).reduce((sum, { jobs }) => sum + jobs.length, 0);
+  return (
+    <section aria-labelledby="failures" className="border-b pb-2">
+      <h2 id="failures" className="px-(--gutter) font-medium leading-10">
+        {groups.length} different failures
+      </h2>
+      <ul className="border-t">
+        {groups.slice(0, LISTED).map((each) => (
+          <li key={each.key}>
+            <button
+              type="button"
+              aria-current={each === chosen ? "true" : undefined}
+              onClick={() => onChoose(each.key)}
+              className="flex min-h-8 w-full items-center gap-2.5 px-(--gutter) text-left text-xs -outline-offset-2! transition-colors hover:bg-muted aria-[current]:bg-accent aria-[current]:shadow-[inset_2px_0_0_var(--foreground)] pointer-coarse:min-h-11"
+            >
+              <StateGlyph state={each.state} size={12} />
+              <span className="max-w-[40%] shrink-0 truncate font-medium">{jobsOf(each, run.jobs)}</span>
+              <span className="min-w-0 flex-1 truncate text-muted-foreground">{each.reason?.message?.split("\n")[0] ?? ending(each, pipeline)}</span>
+              {each.reason?.path ? <span className="max-w-[30%] shrink-0 truncate font-mono text-muted-foreground max-md:hidden">{fileOf(each.reason)}</span> : null}
+              <ChevronRightIcon className="size-3.5 text-muted-foreground" />
+            </button>
+          </li>
+        ))}
+      </ul>
+      {left ? (
+        <Button variant="ghost" size="sm" className="ml-[calc(var(--gutter)-0.625rem)] text-xs" onClick={onShowFailed}>
+          {left} more failed {left === 1 ? "job" : "jobs"}
+        </Button>
+      ) : null}
+    </section>
+  );
+}
+
+/** The lines of a failure that the server has not read: read when it is looked at. */
+function useExcerpt(reason: FailureReason | null, given: FailurePanelProps["excerpt"]): Excerpt | null | undefined {
   const [read, setRead] = useState<{ of: string; excerpt: Excerpt | null } | null>(null);
-  const attempt = own ? reason?.attempt : undefined;
+  const attempt = given === "own" ? reason?.attempt : undefined;
   const latest = useRef(reason);
   latest.current = reason;
   useEffect(() => {
@@ -97,7 +87,7 @@ function useExcerpt(reason: FailureReason | null, given: FailurePanelProps["exce
       gone = true;
     };
   }, [attempt]);
-  if (!own && given !== "own") return given;
+  if (given !== "own") return given;
   return reason === null ? null : read?.of === attempt ? read?.excerpt : undefined;
 }
 
@@ -122,6 +112,8 @@ function Detail({ run, group, pipeline, excerpt }: { run: Run; group: FailureGro
   const { step, message, test } = reason ?? {};
   // The heading says it of a job that was stopped.
   const how = step?.outcome === "timed_out" ? null : endOf(step ?? null);
+  // Such a job did not end because of what it wrote.
+  const stopped = lookOf(group.state) === "timed-out" || (step && step.outcome !== "failed");
   return (
     <>
       <p className="text-xs text-muted-foreground">
@@ -135,6 +127,8 @@ function Detail({ run, group, pipeline, excerpt }: { run: Run; group: FailureGro
       </p>
       {message ? (
         <Message text={message} />
+      ) : reason && !stopped && excerpt !== null ? (
+        <Found excerpt={excerpt} otherwise={ending(group, pipeline, job!.name)} />
       ) : (
         <h2 className="mt-1 text-lg">{ending(group, pipeline, job!.name)}</h2>
       )}
@@ -153,6 +147,27 @@ function Detail({ run, group, pipeline, excerpt }: { run: Run; group: FailureGro
           </CopyButton>
         ) : null}
       </div>
+    </>
+  );
+}
+
+/** Where no report names the error, the line of the log that does. Its place is kept while the log is read. */
+function Found({ excerpt, otherwise }: { excerpt: Excerpt | undefined; otherwise: string }) {
+  const [late] = useState(excerpt === undefined);
+  const said = excerpt ? saying(excerpt) : null;
+  const cut = late ? "h-[2lh] line-clamp-2 md:h-[1lh] md:line-clamp-1" : "line-clamp-6";
+  return (
+    <>
+      {excerpt ? (
+        <h2 title={said ?? undefined} className={cn("mt-1 max-w-[110ch] [overflow-wrap:anywhere]", cut, !late && said && said.length > LONG ? "text-sm font-medium" : "text-lg")}>
+          {said ?? otherwise}
+        </h2>
+      ) : (
+        <div className="mt-1 flex h-13 items-center text-lg md:h-6.5">
+          <Skeleton className="h-3.5 w-3/5 bg-fail-line" />
+        </div>
+      )}
+      {late || said ? <p className="mt-0.5 min-h-4.5 text-xs text-muted-foreground">{said ? "Found in the log. No test or compiler format was recognized." : null}</p> : null}
     </>
   );
 }
