@@ -2,6 +2,7 @@ import type { Metadata, Viewport } from "next";
 import { cookies, headers } from "next/headers";
 import type { ReactNode } from "react";
 import { THEME_COOKIE, themeOf } from "@/components/shell/cookies";
+import { Nonce } from "@/components/shell/nonce";
 import { FONTS } from "./fonts";
 import "./globals.css";
 
@@ -27,8 +28,7 @@ export default async function RootLayout({ children }: { children: ReactNode }) 
   return (
     <html lang="en" className={`${FONTS} ${theme === "system" ? "" : theme}`} suppressHydrationWarning>
       <head>
-        {/* UI SDK reads it for the few style rules it adds. A browser hides the value from React, which would complain. */}
-        <meta property="csp-nonce" nonce={sent.get("x-nonce") ?? undefined} suppressHydrationWarning />
+        <Nonce value={sent.get("x-nonce") ?? undefined} />
       </head>
       <body>{children}</body>
     </html>

@@ -1,6 +1,6 @@
 import { DAY } from "@/lib/amounts";
 
-/** What a token may be given. `secrets:*` is not among them: no service account can be given a secret, so it would promise what never works. */
+/** What a token may be given. */
 export const SCOPES = [
   { value: "runs:read", label: "See runs", short: "see runs" },
   { value: "runs:write", label: "Start and cancel runs", short: "start and cancel runs" },
@@ -8,6 +8,8 @@ export const SCOPES = [
   { value: "artifacts:read", label: "Download artifacts", short: "download artifacts" },
   { value: "artifacts:write", label: "Store artifacts", short: "store artifacts" },
   { value: "cache:read", label: "See cache use", short: "see cache use" },
+  { value: "secrets:metadata", label: "See names of secrets", short: "see the names of secrets" },
+  { value: "secrets:write", label: "Set secrets", short: "set secrets" },
 ];
 
 /** "See runs, read logs". A scope without words here keeps its name. */

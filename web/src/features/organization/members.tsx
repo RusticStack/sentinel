@@ -11,6 +11,7 @@ import { ChevronDownIcon, CopyIcon, EllipsisIcon, KeyRoundIcon, LogOutIcon, Sear
 import { InputGroup, InputGroupInput } from "@/components/ui/input-group";
 import { Link } from "@/components/ui/link";
 import { Ago } from "@/components/time/elapsed";
+import { day } from "@/lib/format";
 import { serviceAccountHref } from "@/lib/places";
 
 import { ReasonQuestion, useAccessChange } from "./reason";
@@ -66,7 +67,7 @@ export function MemberTable({ slug, members, me, q }: MemberTableProps) {
   const columns: Column<Member>[] = [
     {
       head: "Name",
-      width: synced ? "md:w-[32%]" : "md:w-[38%]",
+      width: synced ? "md:w-[24%]" : "md:w-[28%]",
       cell: (member) => {
         const name = memberName(member);
         return (
@@ -88,7 +89,7 @@ export function MemberTable({ slug, members, me, q }: MemberTableProps) {
     },
     {
       head: "Sign-in",
-      width: synced ? "md:w-[26%]" : "md:w-[30%]",
+      width: synced ? "md:w-[18%]" : "md:w-[22%]",
       cell: ({ username, kind, active }) => (
         <span className="flex min-w-0">
           {username ? (
@@ -104,7 +105,7 @@ export function MemberTable({ slug, members, me, q }: MemberTableProps) {
     },
     {
       head: "Role",
-      width: synced ? "xl:w-40" : undefined,
+      width: "md:w-40",
       phone: "side",
       cell: (member) =>
         member.source === "github" ? (
@@ -115,6 +116,19 @@ export function MemberTable({ slug, members, me, q }: MemberTableProps) {
             <ChevronDownIcon className="size-3.5 text-faint" />
           </Button>
         ),
+    },
+    {
+      head: "Last here",
+      width: synced ? "md:w-32" : undefined,
+      priority: 2,
+      cell: ({ kind, last_here }) => (kind === "service" ? null : last_here ? <span title="The last day they opened Sentinel"><span className="md:hidden">here </span>{day(last_here)}</span> : <span className="text-faint">Never<span className="md:hidden"> here</span></span>),
+    },
+    {
+      head: "Second factor",
+      width: "md:w-32",
+      priority: 3,
+      // Who may give away everything here is worth a warning; for the others it is a fact.
+      cell: ({ second_factor, role }) => (second_factor === null ? null : <span className={!second_factor && role === "admin" ? "text-warn" : second_factor ? "" : "text-faint"}>{second_factor ? <><span className="max-md:hidden">On</span><span className="md:hidden">second factor</span></> : <><span className="max-md:hidden">Off</span><span className="md:hidden">no second factor</span></>}</span>),
     },
     // A column that says the same in every row says nothing.
     ...(synced

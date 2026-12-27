@@ -224,6 +224,35 @@ export interface AdmissionPolicy {
   installation_binding: "super_admin_only" | "tenant_admins";
 }
 
+/** The deployment's settings that take effect without a restart. */
+export interface PlatformSettings {
+  placement_order: "fastest" | "priority";
+  source_destinations: string[];
+  /** "example.com=acme", or a domain whose organization is named after it. */
+  auto_join: string[];
+  runners: { classes: string[]; group_id: number };
+  backup: { interval_secs: number; keep: number };
+  storage: {
+    /** 0 is no limit. */
+    quota_bytes: number;
+    /** Null follows the size of the disk, 0 is no limit. */
+    tenant_quota_bytes: number | null;
+    personal_quota_bytes: number | null;
+    soft_percent: number;
+    hard_percent: number;
+    log_retention_secs: number;
+    artifact_retention_secs: number;
+    run_artifact_bytes: number;
+  };
+}
+
+export interface Settings {
+  settings: PlatformSettings;
+  defaults: PlatformSettings;
+  /** What a quota of null means on this disk. */
+  sized: { tenant_quota_bytes: number; personal_quota_bytes: number };
+}
+
 export interface Pool {
   id: string;
   name: string;
@@ -303,7 +332,7 @@ export interface Backups {
 }
 
 export interface PlatformAudit {
-  events: { seq: number; at_ms: number; event: string; actor: string | null; subject: string | null; host_local: boolean; detail: string | null }[];
+  events: { seq: number; at_ms: number; event: string; actor: string | null; subject: string | null; /** Missing from a controller that tells only the IDs. */ actor_name?: string | null; subject_name?: string | null; host_local: boolean; detail: string | null }[];
   next: number | null;
 }
 

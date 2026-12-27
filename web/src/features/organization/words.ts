@@ -11,3 +11,6 @@ export const roleName = (role: string | null) => ROLES.find(({ value }) => value
 export const memberName = (member: Member) => member.display_name || member.username || member.user;
 export const invitationsPath = (slug: string) => `/api/v1/tenants/${encodeURIComponent(slug)}/invitations`;
 export const memberPath = (slug: string, user: string) => `/api/v1/tenants/${encodeURIComponent(slug)}/members/${user}`;
+
+/** What somebody was given in a repository. */
+export const accessWords = (access: string[]) => [access.includes("run") ? "Read and run" : "Read", access.includes("secrets") ? "set its secrets" : ""].filter(Boolean).join(", ");

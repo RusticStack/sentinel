@@ -33,7 +33,7 @@ const context = await browser.newContext({ baseURL: origin });
 const page = await context.newPage();
 const errors: string[] = [];
 page.on("pageerror", (error) => errors.push(error.message));
-page.on("console", (message) => message.type() === "error" && errors.push(message.text()));
+page.on("console", (message) => message.type() === "error" && errors.push(`${page.url()}: ${message.text()}`));
 
 async function step(name: string, work: () => Promise<unknown>) {
   await work();
@@ -212,9 +212,10 @@ try {
     await page.goto("/");
     await expect(page).toHaveURL(/\/login/);
   });
-  expect(errors.filter((message) => !message.startsWith("Failed to load resource"))).toEqual([]);
+  expect(errors.filter((message) => !message.includes(": Failed to load resource"))).toEqual([]);
 } catch (error) {
   console.error(`The page was ${page.url()} and said:\n${(await page.locator("body").innerText().catch(() => "")).slice(0, 3000)}`);
+  if (errors.length) console.error("Errors of the pages:", errors);
   throw error;
 } finally {
   await browser.close();

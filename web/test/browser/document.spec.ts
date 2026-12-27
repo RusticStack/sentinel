@@ -28,8 +28,8 @@ test("the dialogs pass them too", async ({ page }) => {
   await page.goto(`/runs/${LIVE}`);
   for (const opener of ["Cancel run"]) {
     await page.getByRole("button", { name: opener }).click();
-    await expect(page.locator("dialog[open]")).toBeVisible();
-    const { violations } = await new AxeBuilder({ page }).include("dialog[open]").analyze();
+    await expect(page.locator("[role=alertdialog]")).toBeVisible();
+    const { violations } = await new AxeBuilder({ page }).include("[role=alertdialog]").analyze();
     expect(violations.map(({ id, nodes }) => `${opener}: ${id}: ${nodes[0]!.html}`)).toEqual([]);
     await page.keyboard.press("Escape");
   }

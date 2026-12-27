@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { ago, bytes, clock, count, counter, duration, mark, NONE, refName, shortId } from "../../src/lib/format.ts";
+import { ago, bytes, clock, count, counter, day, duration, mark, NONE, refName, shortId } from "../../src/lib/format.ts";
 
 test("a duration never reads 60 of a unit", () => {
   assert.equal(duration(59_499), "59 s");
@@ -32,6 +32,8 @@ test("sizes use binary units", () => {
   assert.equal(bytes(1536), "1.5 KiB");
   assert.equal(bytes(256 * 2 ** 20), "256 MiB");
 });
+
+test("a day is written without a zone", () => assert.equal(day("2026-02-03"), "3 Feb 2026"));
 
 test("times", () => {
   const now = Date.UTC(2026, 6, 14, 12);
