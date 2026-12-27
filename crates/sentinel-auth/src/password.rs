@@ -198,6 +198,25 @@ mod tests {
         assert!(needs_rehash("not a phc string"));
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn hashing_leaves_no_memory_behind() {
+        let resident = || {
+            let status = std::fs::read_to_string("/proc/self/status").unwrap();
+            let line = status.lines().find_map(|l| l.strip_prefix("RssAnon:"));
+            let kib = line.unwrap().trim().trim_suffix(" kB");
+            kib.parse::<u64>().unwrap()
+        };
+        let before = resident();
+        // The allocator keeps a freed block from the second time on that it is asked for one as large.
+        for _ in 0..3 {
+            let stored = hash(b"same password here").unwrap();
+            assert_eq!(verify(&stored, b"same password here"), Verdict::Accepted);
+        }
+        let kept = resident().saturating_sub(before);
+        assert!(kept < 4 * 1024, "{kept} KiB");
+    }
+
     #[test]
     fn unacceptable_passwords_never_reach_the_kdf() {
         assert_eq!(hash(b"short").unwrap_err(), PasswordError::Unacceptable);
