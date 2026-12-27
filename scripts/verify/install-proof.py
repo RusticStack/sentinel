@@ -77,9 +77,12 @@ def sh(*command, **options):
 
 def packages(out: Path):
     out.mkdir(parents=True, exist_ok=True)
-    build = ["scripts/release/package.sh", "build", "--assets", out / "assets"]
+    assets = ["--assets", out / "assets"]
+    if not any((out / "assets").glob("node-*")):
+        sh("scripts/release/package.sh", "fetch-assets", *assets, cwd=ROOT)
+    build = ["scripts/release/package.sh", "build", *assets]
     if ARCH != "x86_64":
-        build.append("--skip-microvm")
+        build += ["--skip-microvm", "--skip-agent"]
     sh(*build, "--out", out / "one", cwd=ROOT)
     source = out / "source"
     shutil.rmtree(source, ignore_errors=True)

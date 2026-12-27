@@ -257,7 +257,7 @@ fn job_network(text: &str) -> Result<JobNetwork> {
 
 /// `text` with another `job_network` and everything else as its owner wrote it.
 fn with_job_network(text: &str, network: JobNetwork) -> String {
-    let line = format!("job_network = \"{}\"", network.as_str());
+    let line = &*format!("job_network = \"{}\"", network.as_str());
     let is_key = |line: &str| {
         line.split_once('=')
             .is_some_and(|(key, _)| key.trim() == "job_network")
@@ -269,8 +269,8 @@ fn with_job_network(text: &str, network: JobNetwork) -> String {
         .position(|line| line.trim_start().starts_with('['))
         .unwrap_or(lines.len());
     match lines[..top].iter().position(|line| is_key(line)) {
-        Some(at) => lines[at] = &line,
-        None => lines.insert(top, &line),
+        Some(at) => lines[at] = line,
+        None => lines.insert(top, line),
     }
     lines.join("\n") + "\n"
 }

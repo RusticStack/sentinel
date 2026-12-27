@@ -1045,6 +1045,7 @@ pub enum JobNetwork {
     Egress,
 }
 
+#[cfg(feature = "worker")]
 impl JobNetwork {
     pub fn as_str(self) -> &'static str {
         match self {
