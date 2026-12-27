@@ -72,7 +72,7 @@ test("every reason to wait and every state of a worker has words", async ({ page
     await expect(page.getByRole("main").getByText(words).first()).toBeVisible();
   }
   await page.getByRole("region", { name: "Start by themselves" }).getByRole("listitem").click({ position: { x: 300, y: 4 } });
-  for (const words of ["its concurrency group is full", "next to start"]) await expect(page.getByRole("main").getByText(words)).toBeVisible();
+  for (const words of ["its concurrency group is full", "it starts next"]) await expect(page.getByRole("main").getByText(words)).toBeVisible();
   await page.goto("/workers");
   for (const name of ["unfit-1", "leaving-1", "capped-1", "older-1", "silent-1"]) {
     await page.getByRole("link", { name, exact: true }).click();

@@ -28,7 +28,7 @@ import { Doing, EverythingShown } from "./standing";
 import { type FleetProps, useFleet } from "./use-fleet";
 
 /** Below everything else, and for administrators: its script comes after the page's. */
-const Limits = lazy(() => import("./limits").then(({ Limits }) => ({ default: Limits })));
+const Operating = lazy(() => import("./operating"));
 const ISOLATION: Record<string, string> = { container: "containers", microvm: "microVMs", native: "none, on the machine itself" };
 const TRAIL = [{ label: "Workers", href: workersHref() }];
 const MOST_JOBS = 50;
@@ -109,33 +109,15 @@ export function WorkerView({ id, ...props }: FleetProps & { id: string }) {
         ) : (
           <p className="px-(--gutter) py-4 text-muted-foreground">{work ? "What it ran of late could not be read." : "Its jobs can be seen by members of an organization that may use it."}</p>
         )}
-        {host ? <Network of={machine} /> : null}
         {host ? (
-          // As high as the form, since the rail stands under it on a phone.
-          <Suspense fallback={<div className="h-[434px] max-md:h-[637px]" />}>
-            <Limits id={id} name={name} host={host.host} onSaved={reread} />
+          // As high as it will be, since the rail stands under it on a phone.
+          <Suspense fallback={<div className="h-[593px] max-md:h-[879px]" />}>
+            <Operating of={machine} host={host} onSaved={reread} />
           </Suspense>
         ) : null}
       </WithRail>
       {dialog}
     </div>
-  );
-}
-
-/** Set on the machine and nowhere else: its operator decides what the code of others may reach from there. */
-function Network({ of }: { of: Machine }) {
-  const has = hasNetwork(of);
-  if (has === null) return null;
-  return (
-    <Section title="Network for jobs" aside={has ? "Allowed" : "Not allowed"}>
-      <div className="px-(--gutter) pb-4 text-muted-foreground">
-        <p className="max-w-[72ch]">{has ? "Its jobs may use the network, and it takes jobs that ask for the label egress. That is for code you trust." : "Its jobs only see what is in the repository and the image. Jobs that ask for the label egress wait for another worker."}</p>
-        <div className="mt-2">
-          To {has ? "take it away" : "allow it"}, run this on the machine:
-          <Command text={has ? "sudo sentinel-worker job-network none" : "sudo sentinel-worker job-network egress --with-packages"} />
-        </div>
-      </div>
-    </Section>
   );
 }
 

@@ -8,7 +8,7 @@ test("workers are listed once with their state and load, and what no worker can 
   await expect(page.getByRole("row", { name: /build-1/ })).toHaveCount(1);
   await expect(page.getByRole("row", { name: /build-1/ })).toContainText("12 of 16");
   await expect(page.getByRole("row", { name: /arm-1/ })).toContainText("Offline");
-  await expect(page.getByRole("list", { name: "Jobs that no worker can run" })).toContainText("No worker is large enough, the closest is 16 cores short");
+  await expect(page.getByRole("list", { name: "Jobs that no worker can run" })).toContainText("No worker is large enough for 32 cores and 16 GiB of memory; the closest, build-1, has 16 cores and 64 GiB");
   await expect(page.getByRole("link", { name: "Add a worker" })).toHaveCount(0);
   await page.getByRole("link", { name: "build-2" }).click();
   await expect(page.locator("#main").getByText("Draining, 1 job left")).toBeVisible();
