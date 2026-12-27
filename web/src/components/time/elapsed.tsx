@@ -29,3 +29,6 @@ export function Ago({ ms, className }: { ms: number; className?: string }) {
     </time>
   );
 }
+
+/** Since when nothing has come from the controller. Only a browser can say so. */
+export const NotLive = ({ since, busy }: { since: number; busy: boolean }) => <>{`Not live since ${new Date(since).toTimeString().slice(0, 5)}. ${busy ? "The controller is busy. This goes on by itself." : "Connecting again."}`}</>;

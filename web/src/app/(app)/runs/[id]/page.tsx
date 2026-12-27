@@ -3,7 +3,7 @@ import { notFound } from "next/navigation";
 import { cache } from "react";
 import { type RunDetails, runDetailsPath } from "@/api/aggregate";
 import type { RunSnapshot } from "@/api/types";
-import { type Late, RunView } from "@/components/run/run-view";
+import { RunView } from "@/components/run/run-view";
 import { TopBar } from "@/components/shell/top-bar";
 import { readExcerpt } from "@/features/runs/excerpt";
 import { failureGroups } from "@/features/runs/failures";
@@ -14,6 +14,7 @@ import { shortId } from "@/lib/format";
 import { runsHref } from "@/lib/routes";
 import { stateLabel } from "@/lib/states";
 import { read, readAggregate, required } from "@/server/controller";
+import { late } from "@/server/late";
 import { Problem } from "@/components/page/load";
 
 /** Without `since` the controller answers at once, and with the version the browser goes on from. */
@@ -25,19 +26,6 @@ const readRun = cache((id: string) => {
 export async function generateMetadata({ params }: PageProps<"/runs/[id]">): Promise<Metadata> {
   const run = await readRun((await params).id);
   return { title: run.ok ? `${stateLabel(run.value.run.state)}: ${titleOf(run.value.run)}` : "Run" };
-}
-
-/**
- * How long the page waits for what stands beside the run. These reads mostly take a few milliseconds, and a page that is
- * whole when it comes does not move. What takes longer is sent after it, into a place that is kept for it.
- */
-const PATIENCE_MS = 250;
-
-async function late<T>(reading: Promise<T>): Promise<Late<T>> {
-  let timer: ReturnType<typeof setTimeout>;
-  const patience = new Promise<null>((resolve) => (timer = setTimeout(resolve, PATIENCE_MS, null)));
-  const now = await Promise.race([reading, patience]).finally(() => clearTimeout(timer));
-  return now === null ? { now, later: reading } : { now, later: null };
 }
 
 export default async function RunPage({ params }: PageProps<"/runs/[id]">) {

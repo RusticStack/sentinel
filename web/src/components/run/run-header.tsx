@@ -11,7 +11,7 @@ import { isFailure, isLive, lookOf } from "@/lib/states";
 import { cn } from "@/lib/utils";
 
 /** The head of a run: what it is, how it stands and how long it took. */
-export function RunHeader({ run, finished }: { run: Run; finished: boolean }) {
+export function RunHeader({ run, finished, notice }: { run: Run; finished: boolean; /** Takes the place of the sentence, which may no longer be true. */ notice?: ReactNode }) {
   const took = tookOf(run);
   const live = !finished && run.started_ms !== null;
   const late = useOverTime((now) => (live && overUsual(now - run.queued_ms, run.usual_ms) !== null ? 1 : 0), live) === 1;
@@ -35,7 +35,7 @@ export function RunHeader({ run, finished }: { run: Run; finished: boolean }) {
           </h1>
           <p className="mt-1 flex items-baseline gap-4 text-muted-foreground md:pl-6">
             <span className="min-w-0 flex-1 text-pretty">
-              <Sentence run={run} finished={finished} took={took} />
+              {notice ? <span role="alert" className="text-warn">{notice}</span> : <Sentence run={run} finished={finished} took={took} />}
             </span>
             {time ? <span className="flex shrink-0 items-baseline gap-2 md:hidden">{time}</span> : null}
           </p>

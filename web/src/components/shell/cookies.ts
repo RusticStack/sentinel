@@ -8,6 +8,10 @@ export const SCOPE_COOKIE = "sentinel-scope";
 /** "collapsed", or nothing. */
 export const SIDEBAR_COOKIE = "sentinel-sidebar";
 
+/** How the lines of a log are shown: "1" or "0". */
+export const LOG_WRAP_COOKIE = "sentinel-log-wrap";
+export const LOG_TIMES_COOKIE = "sentinel-log-times";
+
 /** Minutes the reader's clock is behind UTC, for the hours and days the server writes. */
 export const ZONE_COOKIE = "sentinel-zone";
 export const zoneOf = (value: string | undefined) => (value && /^-?\d{1,3}$/.test(value) ? Number(value) : 0);
