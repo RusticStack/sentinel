@@ -509,7 +509,11 @@ export function handle(state: World, it: Office, { method, parts, query, body, h
         return ok({ user, name: body.name, role: body.role }, 201);
       }
       if (!it.members[a]!.some(({ user, kind }) => user === c && kind === "service")) return missing();
-      if (d === "repos") return ok({ user: c, repo: e, access: body.access });
+      if (d === "repos") {
+        if (method !== "GET") return ok({ user: c, repo: e, access: body.access });
+        if (!it.given) return missing();
+        return ok({ repos: Object.entries(it.given).flatMap(([name, grants]) => grants.filter(({ user }) => user === c).map(({ access }) => ({ name, access }))) });
+      }
       const grants = (it.grants[c] ??= []);
       if (method === "GET") return ok({ grants });
       const grant: Grant = { id: id("grt", 50 + grants.length), user: c, client_id: "service", kind: "service", scope: body.scope, tenant: "ten_1", repo: body.repo ? `repo_${body.repo}` : null, name: body.name, created_ms: now, expires_ms: now + body.expires_in_ms, last_used_ms: null, revoked: false };

@@ -68,7 +68,7 @@ export function officeShots(fake: (what: string, body?: object) => Promise<unkno
     "org-repository-errors": org("/repositories/app", admin, press("Set access")),
     "org-secrets": org("/secrets"),
     "org-secrets-repository": org("/secrets?repo=app"),
-    "org-secrets-allow": { path: "/organizations/acme/secrets", before: admin, then: press("Repositories that may use NPM_TOKEN") },
+    "org-secrets-allow": { path: "/organizations/acme/secrets", before: admin, then: press("More about NPM_TOKEN") },
     "org-service-accounts": org("/service-accounts"),
     "org-service-account": org(`/service-accounts/${BOT}`),
     "org-storage": org("/storage", platform),
