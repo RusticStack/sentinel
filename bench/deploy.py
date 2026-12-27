@@ -221,7 +221,9 @@ class Deployment:
             run(["git", "-C", self.work, "add", "-f", ".sentinel.yml"])
             run([*GIT, "-C", self.work, "commit", "-q", "-m", "bench: pipeline"])
         run(["git", "init", "-q", "--bare", self.bare + ".new"])
-        run(["git", "-C", self.bare + ".new", "config", "uploadpack.allowAnySHA1InWant", "true"])
+        # As GitHub answers: any commit by its hash, and without the files when the client wants none.
+        for key in ("allowAnySHA1InWant", "allowFilter"):
+            run(["git", "-C", self.bare + ".new", "config", "uploadpack." + key, "true"])
         run(["git", "-C", self.work, "push", "-q", self.bare + ".new", *branches])
         os.rename(self.bare + ".new", self.bare)
 
