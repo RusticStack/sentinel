@@ -1,3 +1,6 @@
+//! Each attempt has a marker with its fence, written before it starts and removed once its terminal report was sent.
+//! One found at start is never run again: its spooled log is delivered and the controller told it was abandoned.
+
 use std::{
     fs::{self, OpenOptions},
     io::Write,
@@ -53,6 +56,7 @@ pub fn mark(root: &Path, attempt: AttemptId, fence: Fence) -> Result<()> {
     Ok(())
 }
 
+/// The log's end is with the controller. Without this line a marker that has no spool means the log was lost.
 pub fn mark_ended(root: &Path, attempt: AttemptId) {
     if let Ok(mut marker) = OpenOptions::new()
         .append(true)
@@ -153,6 +157,7 @@ pub fn recover(root: &Path, worker: WorkerId) -> Result<(Recovered, Vec<Leftover
         });
     }
     for attempt in spooled {
+        // Without a marker the attempt's report was sent, and only the removal of its spool was cut short.
         if !markers.iter().any(|m| m.attempt == attempt)
             && let Ok(spool) = Spool::open(root, attempt)
         {

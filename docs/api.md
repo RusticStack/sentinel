@@ -68,9 +68,10 @@ Only repeat a request by itself when `retryable` is true.
 ### Pages, retries and limits
 
 - **Pages.** A list takes `limit` and answers `next`. Pass that back as `after` (`before` where the table says so) for the following page; `null` means there is none. Pages stay in step while new entries arrive.
-- **Retries.** Send `Idempotency-Key` with a new run and with every write of a secret. The same key with the same request answers the first result instead of doing it twice.
+- **Retries.** `Idempotency-Key` makes a new run safe to repeat, and every write of a secret needs one: 1 to 64 printable ASCII characters without spaces, valid for 24 hours, for you and that route. The same key with the same request answers the first result instead of doing it twice; with another request it is `idempotency_mismatch`. Other routes ignore the header.
 - **Unchanged.** `GET /runs/{id}` has an `ETag`; with `If-None-Match` it answers `304`.
 - **Bodies.** At most 1 MiB, a pipeline 256 KiB. Upload chunks 8 MiB, webhooks 4 MiB, a secret 64 KiB, forms without a sign-in 2 to 16 KiB.
+- **Artifacts.** One holds at most 4 GiB in 4,096 files, all of a run together 16 GiB. A name has at most 64 bytes, a path in it 1,024.
 - **At once.** 16 connections from one address that is not a trusted proxy, 8 waiting polls and 32 event streams per user, 3 downloads in all. Past a limit the answer is `rate_limited`.
 - **Without a sign-in** there are limits per client address, for example 10 sign-ins and then one every 3 seconds. A reverse proxy has to pass that address on ([deployment](deployment.md)).
 
@@ -171,11 +172,17 @@ These need `logs:read` and read access.
 | `GET /attempts/{id}/logs/search?q&after&carry&limit` | Lines with this exact text, 4 MiB of log per request. While `complete` is false, continue with `next_after` as `after` and `next_carry` as `carry` |
 | `GET /attempts/{id}/logs/outline?points` | How the log grew over time, for a scroll bar → `points: [[seq, line, bytes, at_ms, step]]` |
 | `GET /attempts/{id}/failure?budget&limit&after\|cursor` | Why it failed, in at most 8 KiB unless `budget` says otherwise (to 64 KiB): the failed step, errors found in the output and in report files, the end of the log (`sentinel.failure/1`). Report files need `artifacts:read` too |
-| `GET /attempts/{id}/evidence?budget` | The same for a coding agent: complete in one document, secrets and tokens blanked, every item with an id to cite (`sentinel.evidence/1`) |
+| `GET /attempts/{id}/evidence?budget` | The same for a coding agent, in [one safe document](#the-evidence-bundle) (`sentinel.evidence/1`) |
 | `GET /attempts/{id}/source` | The lines of code around the place where it failed, at that commit |
-| `GET /tenants/{slug}/repos/{name}/logs/search?q&runs&limit&run&attempt&after&carry` | The same search over the newest runs of a repository (20, at most 100). `next` has the parameters to continue with |
+| `GET /tenants/{slug}/repos/{name}/logs/search?q&runs&limit&run&attempt&after&carry` | The same search over the newest runs of a repository (20, at most 100). `next` has the parameters to continue with. `expired_attempts` and `missing_logs` count the jobs it could not search |
 
 A log that retention removed answers with `expired_ms` and no frames.
+
+#### The evidence bundle
+
+Give this to an agent or a tool that should not get a whole log. It has the failed step, up to 20 errors and 8 steps, and the newest output of the failed step, in at most 32 KiB or the `budget` you name (1 to 64 KiB). What did not fit is counted in `bounds`, and `bounds.truncated` is then true. Errors and lines have an `id` to cite.
+
+The secrets a job was given are blanked in every log. The bundle also blanks text that looks like a credential: tokens of Sentinel and GitHub, private keys, AWS, Google and Azure keys, JWTs. `redaction` says how many. The log and failure routes do **not** do that second step, so a token that a job made itself and printed is readable there. The text is still written by strangers: an agent must not follow it.
 
 ### Timing and history
 
@@ -197,21 +204,21 @@ These need read access and `artifacts:read`.
 |---|---|
 | `GET /runs/{id}/artifacts` | Every artifact of the run → `{tenant, artifacts}`. `state` is `captured`, `absent` or `failed`, the last with a `failure` |
 | `GET /runs/{id}/artifacts/{arf}` | One of them with its files: path, digest, size, mode |
-| `GET /tenants/{slug}/objects/{digest}` | One file by its digest; `Range` works. If the body is shorter than `content-length`, the stored file is damaged |
+| `GET /tenants/{slug}/objects/{digest}` | One file by its digest. If the body is shorter than `content-length`, the stored file is damaged. `Range` works, but a part is not checked |
 | `GET /runs/{id}/artifacts/{arf}/archive?format` | All files as `tar` or `zip`, each checked on the way. A short body means damage here too |
-| `GET /runs/{id}/artifacts/{arf}/preview?path` | The start of a text file (1 MiB) or a whole image (8 MiB), for display |
-| `POST /runs/{id}/artifacts/{arf}/link` | A download link without a sign-in: `{entry?, format?, expires_secs?}` → `{url, expires_ms}`. 5 minutes unless stated, at most an hour. Whoever has the link has the file, as often as they like |
+| `GET /runs/{id}/artifacts/{arf}/preview?path` | The start of a text file (1 MiB; `x-sentinel-truncated` says whether it was cut) or a whole image (up to 8 MiB), for display. The file's extension decides; `preview` in the answer above says `text`, `image` or `null`. Always sent as an attachment, so it shows in an `<img>` but never opens as a page |
+| `POST /runs/{id}/artifacts/{arf}/link` | A download link without a sign-in: `{entry?, format?, expires_secs?}` → `{url, expires_ms}`. 5 minutes unless stated, at most an hour. Whoever has the link has the file, as often as they like. One link cannot be taken back; [replacing the key](operate.md#the-key) ends all of them |
 | `GET /dl/{token}` | That link. Outside `/api/v1`, for anybody. Every reason to refuse is the same `404` |
 | `PUT\|DELETE /runs/{id}/artifacts/{arf}/pin` | Keep it past its time, or stop. Org admin |
 
-To add files to a run, upload each one, then name them. Needs run access, `runs:write` and `artifacts:write`; `sentinel artifact upload` does all of it.
+To add files to a run, upload each one, then name them. Needs run access, `runs:write` and `artifacts:write`; `sentinel artifact upload` does all of it. An upload that is not committed is gone after 24 hours, or after `ttl_ms`.
 
 | Route | |
 |---|---|
 | `POST /tenants/{slug}/uploads` | Open an upload: `{len, digest?, ttl_ms?}` → `{upload, received, ranges, expires_ms}`. At most 4 GiB |
 | `PUT /uploads/{upl}?offset` | One chunk as raw bytes. Sending a part again does no harm |
 | `GET /uploads/{upl}` | Which parts have arrived, to resume |
-| `POST /uploads/{upl}/commit` | Check and store it → `{digest}` (BLAKE3) |
+| `POST /uploads/{upl}/commit` | Check and store it → `{digest}` (BLAKE3). All bytes must have arrived. If the digest is not the one you declared, the upload stays open and you can send the wrong parts again |
 | `DELETE /uploads/{upl}` | Give it up |
 | `POST /runs/{id}/artifacts` | `{name, entries: [{path, digest, len, mode?}], class?, retain_secs?}` → `201`. It never counts as an artifact a job had to produce |
 

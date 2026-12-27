@@ -835,8 +835,8 @@ const RESOURCES: &[Resource] = &[
     },
     Resource {
         uri: "sentinel://pipeline/expressions",
-        name: "Pipeline expressions",
-        description: "Pipeline expressions and hash_files semantics.",
+        name: "hash_files",
+        description: "What hash_files matches, its limits and its errors. The expression grammar is in the pipeline schema.",
         text: include_str!("../../../docs/hash-files.md"),
     },
 ];

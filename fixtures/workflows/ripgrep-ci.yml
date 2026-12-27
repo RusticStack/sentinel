@@ -1,4 +1,4 @@
-# The ripgrep `ci.yml` shape from docs/pilot-repositories.md: a `test` job over an OS
+# The shape of ripgrep's `ci.yml`: a `test` job over an OS
 # matrix with a toolchain matrix beside it, and one job per extra check.
 name: ci
 on:

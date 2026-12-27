@@ -1,4 +1,5 @@
 //! Queue depth is not a byte quota: callers must bound captured payload sizes.
+//! A running closure cannot be stopped, so nothing of a job may run here.
 use std::{
     fmt,
     panic::{AssertUnwindSafe, catch_unwind},
@@ -47,6 +48,8 @@ pub struct Task<T> {
     result: Receiver<Result<T, WorkError>>,
 }
 impl<T> Task<T> {
+    /// Blocks the calling thread: for start-up and shutdown, never in an async task or a scheduling
+    /// loop. After a timeout the closure still runs and still holds its lane.
     pub fn wait(self, timeout: Duration) -> Result<T, WorkError> {
         self.result
             .recv_timeout(timeout)
@@ -137,6 +140,7 @@ impl Executor {
         Ok(Task { result })
     }
 
+    /// Drops the waiting work. False when the running closure did not end in time: not a clean stop.
     pub fn shutdown(&mut self, timeout: Duration) -> bool {
         self.stopping.store(true, Ordering::Release);
         self.sender.take();

@@ -383,7 +383,9 @@ pub struct Corrupt {
     pub path: PathBuf,
 }
 
+/// How long a client has to attach what it uploaded. An upload sealed onto the same bytes starts it again.
 pub const UNREFERENCED_GRACE_MS: i64 = 24 * 3_600_000;
+/// A file without a row may belong to a stage that has not committed yet.
 pub const FILE_ORPHAN_GRACE_MS: i64 = 3_600_000;
 pub const MAX_LEASE_TTL_MS: i64 = 30 * 24 * 3_600_000;
 const RECLAIM_BATCH: i64 = 256;
@@ -774,6 +776,8 @@ impl Objects {
         let path = self.object_path(tenant, &digest);
         let dir = path.parent().expect("object path has a parent");
         self.ensure_dir(dir)?;
+        // Looked up and pinned under one lock, so no removal can take the file between the two. The pin lasts until the
+        // stage is dropped, after its row committed.
         let exists = {
             let mut pins = lock_pins(&self.pins);
             let exists = path.exists();
@@ -870,6 +874,7 @@ impl Objects {
                 UnixMillis::now().0,
             ),
         )?;
+        // A sealed upload swaps its reservation for the object: a check would count the bytes twice.
         if changed == 1 && staged.charge.is_some() {
             let owned = self.owed(tx, staged.tenant)?.saturating_sub(staged.len);
             crate::retention::check_tenant(tx, &self.deployment(), staged.tenant, owned, 0)?;
@@ -1090,6 +1095,7 @@ impl Objects {
                 return Err(Error::InvalidInput("duplicate entry path"));
             }
         }
+        // A path that is also a directory of another entry would fail an extract halfway.
         for entry in entries {
             let mut end = 0;
             while let Some(slash) = entry.path[end..].find('/') {
@@ -1267,6 +1273,7 @@ impl Objects {
     }
 
     /// Orphans are reported, never deleted: staged and leaked files look identical.
+    /// Hashes every stored object, so what it costs at start grows with the bytes held.
     pub fn recover(&self, conn: &Connection) -> Result<Recovery> {
         let mut report = Recovery::default();
         let tmp = self.root.join(TMP_DIR);
@@ -1610,6 +1617,7 @@ impl Objects {
         };
         {
             let _io = self.in_flight.enter(id);
+            // Synced before the range is recorded, so a recorded range is always on disk.
             let mut file = OpenOptions::new().write(true).open(self.upload_path(id))?;
             file.seek(SeekFrom::Start(offset))?;
             file.write_all(bytes)?;
@@ -1660,6 +1668,7 @@ impl Objects {
         }
     }
 
+    /// For a transaction of its own: inside the one that refuses the request it would roll back with it.
     pub fn retire_expired(
         &self,
         tx: &Transaction<'_>,
@@ -1711,7 +1720,10 @@ impl Objects {
             return Err(Error::InvalidInput("upload incomplete"));
         }
         let path = self.upload_path(id);
+        // A chunk sent again must not change bytes that were already hashed.
         let _io = self.in_flight.enter(id);
+        // Gone when an earlier seal renamed it and its transaction never committed: the object then lies under the
+        // digest the client declared.
         let recovered = !path.exists();
         let digest = if recovered {
             row.digest.ok_or(Error::Corrupt("upload file"))?
@@ -1989,6 +2001,7 @@ impl Objects {
         Ok(reclaimed)
     }
 
+    /// Stops after a bounded number of directory entries; the next call goes on behind the last shard.
     pub fn orphans(
         &self,
         conn: &Connection,

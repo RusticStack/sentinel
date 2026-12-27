@@ -1,6 +1,6 @@
 #![cfg(unix)]
 
-//! R07: writes that are refused — a database with no room, an object store that cannot write, and a wall clock
+//! Writes that are refused — a database with no room, an object store that cannot write, and a wall clock
 //! stepped backwards — leave no acknowledged state behind, serve nothing unverifiable, and settle exactly once when
 //! the cause is gone.
 

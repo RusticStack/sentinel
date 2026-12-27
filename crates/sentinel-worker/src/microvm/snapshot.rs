@@ -1,4 +1,4 @@
-//! Snapshots of booted guests (plan 16.8, TODO M06): what is stored, when it may be used and how it is
+//! Snapshots of booted guests: what is stored, when it may be used and how it is
 //! reclaimed. The VM-driving flows (building a snapshot, restoring one) are in the parent module.
 //!
 //! A snapshot is a booted, idle guest of one *shape* (image, vCPUs, memory, scratch size, network or not)

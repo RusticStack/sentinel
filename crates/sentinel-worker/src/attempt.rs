@@ -1,3 +1,7 @@
+//! One attempt, from its workspace to its verdict. What follows the steps has an order: artifacts are captured while
+//! the workspace is there, the sandbox ends before its caches are sealed, and the terminal report comes after both,
+//! so the controller knows every artifact's fate when the attempt ends.
+
 use std::{
     fs::{self, OpenOptions},
     io::Write,
@@ -275,6 +279,8 @@ fn create_secret_file(path: &Path) -> Result<std::fs::File> {
     create_file_mode(path, 0o600)
 }
 
+/// Readable by everyone, because a step may run as the image's own user. The attempt's directory above it is the
+/// worker's alone, so no other account of the host gets this far.
 fn create_mounted_file(path: &Path) -> Result<std::fs::File> {
     create_file_mode(path, 0o644)
 }
@@ -1324,7 +1330,7 @@ fn execute(
     let mut oom_seen = container.oom_kills().unwrap_or(0);
     let mut failure: Option<(FailureClass, String)> = None;
     // A container's workspace has no kernel quota: the guard measures it and stops the container once it passes
-    // the declared disk (docs/executor.md#disk). A microVM's scratch disk is the bound there.
+    // the declared disk. A microVM's scratch disk is the bound there.
     let guard = container.guard_storage_with(
         workspace,
         compiled.resources.disk_bytes,
@@ -2168,7 +2174,7 @@ fn offer_caches(
 #[cfg(all(test, target_os = "linux"))]
 #[path = "attempt/output_provisioning.rs"]
 mod output_provisioning;
-/// S07's end-to-end gate: one canary through bind, deliver, stage, run, log, diagnostic and teardown.
+/// One canary through bind, deliver, stage, run, log, diagnostic and teardown.
 #[cfg(all(test, target_os = "linux"))]
 #[path = "attempt/secret_provisioning.rs"]
 mod secret_provisioning;
