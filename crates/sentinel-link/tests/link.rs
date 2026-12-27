@@ -32,7 +32,7 @@ use sentinel_store::{
     logs::LogStore,
     runs,
     tenancy::{self, PoolKind},
-    workers,
+    touched, workers,
 };
 
 const DIGEST: &str = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -496,6 +496,35 @@ fn an_enrolled_worker_heartbeats_reconnects_and_is_refused_after_revocation() {
             .load(Ordering::SeqCst),
         1
     );
+}
+
+/// No table says who is connected, so the lists of workers learn it from the session itself.
+#[test]
+fn a_worker_that_leaves_or_comes_back_is_a_change_of_that_worker() {
+    let d = deployment();
+    let secret = d.enrollment(60_000);
+    let (worker, identity) = (WorkerId::new(), Identity::generate("worker-1").unwrap());
+    let (cert, key) = (d._dir.path().join("w.crt"), d._dir.path().join("w.key"));
+    identity.save(&cert, &key).unwrap();
+    let load = || Identity::load(&cert, &key).unwrap();
+    let told = || {
+        let mut marks = Vec::new();
+        d.store.touched().take(&mut marks);
+        marks
+            .iter()
+            .any(|m| m.scope == touched::Scope::Worker(*worker.as_bytes()))
+    };
+    let connected = || d.controller().connected() == vec![worker];
+    let mut link = d.connect(load(), worker, Some(&secret)).unwrap();
+    link.beat(&Idle).unwrap();
+    eventually("fleet registration", connected);
+    eventually("the first session", told);
+    link.beat(&Idle).unwrap();
+    assert!(!told(), "a heartbeat is no change");
+    drop(link);
+    eventually("the end of the session", told);
+    let _again = d.connect(load(), worker, None).unwrap();
+    eventually("the next session", told);
 }
 
 /// One certificate is one worker: presenting it under another worker's identifier is refused as an identity
