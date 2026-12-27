@@ -3,7 +3,7 @@ name: ci
 # What a merge must prove (docs/development.md#what-ci-proves): the static and dependency checks, one
 # run of the whole Rust suite with every role compiled in, and the web interface. It runs on pull
 # requests and again on main, because two green pull requests can still break each other.
-# There is no Windows leg: nothing runs the Windows build on a Windows host yet (docs/backlog.md N01).
+# There is no Windows leg: nothing runs the Windows build on a Windows host yet.
 on:
   pull_request:
   push:

@@ -20,7 +20,7 @@ scripts/verify/on-host.sh NAME 'cargo nextest run --locked --all-features -p sen
 scripts/verify/on-host.sh NAME 'cargo test-linux'     # the whole suite: once, at the end
 ```
 
-`on-host.sh` runs the command on a Linux verification host against this checkout, uncommitted changes included, and returns its output and exit code. Each NAME keeps its own incremental build. `-H reference` and `-H arm64` pick another host, `-x` waits for the machine to itself for a measurement. Those hosts also run production services: this script is the only way to use them, and nothing on them is to be started, stopped or changed outside it. On a Linux machine the quoted commands also run directly.
+`on-host.sh` runs the command on a Linux verification host against this checkout, uncommitted changes included, and returns its output and exit code. Each NAME keeps its own incremental build and runs one command at a time; `-k NAME` ends the one that is running or waiting. `-H reference` and `-H arm64` pick another host, `-x` waits for the machine to itself for a measurement. Those hosts also run production services: this script is the only way to use them, and nothing on them is to be started, stopped or changed outside it. On a Linux machine the quoted commands also run directly.
 
 - A green build elsewhere proves little: off Linux most of the worker is compiled out, and without `--all-features` only the portable CLI is built.
 - Tests that need Podman, KVM or a browser are `#[ignore]`d, so a green suite says nothing about running jobs. `crates/sentinel-worker/CLAUDE.md` says how to run the first two, `docs/development.md` the browser ones.

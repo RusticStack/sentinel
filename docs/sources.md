@@ -56,7 +56,7 @@ The branch or tag is resolved to a commit when the job first starts. The run rec
 
 ## Checkout on the worker
 
-The worker fetches with Git into the workspace, usually through a local [mirror](mirrors.md) of the repository. A checkout has 10 minutes. Git uses no configuration, credential helper or SSH agent of the machine, follows no redirect, and speaks only the source's own protocol.
+The worker fetches with Git into the workspace, usually through a local [mirror](architecture.md#caches) of the repository. A checkout has 10 minutes. Git uses no configuration, credential helper or SSH agent of the machine, follows no redirect, and speaks only the source's own protocol.
 
 ## Runs without a source
 

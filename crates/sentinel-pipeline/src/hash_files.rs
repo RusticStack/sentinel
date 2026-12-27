@@ -1,3 +1,7 @@
+//! Every open is relative to the pinned root and refuses links and mounts (`openat2`). Where that is not available the
+//! result is an error, never a weaker walk, and a failure never yields a partial digest. This is confinement and not a
+//! snapshot: hash before the job can write.
+
 use crate::expr::HashFilesError;
 
 pub const MAX_HASH_VISITS: usize = 100_000;

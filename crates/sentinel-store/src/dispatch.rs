@@ -1,4 +1,7 @@
 //! The link authenticates the worker before any of this runs; nothing here authorizes a client.
+//!
+//! The tenant that holds the least CPU goes first, then its repository that holds the least, so a long backlog takes
+//! turns. The attempt row is the reservation: what a worker holds is the sum over its unreleased attempts.
 
 use std::collections::HashMap;
 
@@ -27,14 +30,21 @@ use crate::{
 
 /// Workers time their own lease from their heartbeat, never by comparing wall clocks.
 pub const DEFAULT_LEASE_MS: i64 = sentinel_protocol::limits::LEASE_MS;
+/// Without the acknowledgement no run spec was served, so nothing ran and the job can be queued again.
 pub const OFFER_ACK_MS: i64 = 5_000;
 pub const MAX_HELD_ATTEMPTS: usize = MAX_LIST_ITEMS;
+/// Also ends a job no worker can run: a worker that fits may enroll later, so it is not refused when it is created.
 pub const QUEUE_TIMEOUT_MS: i64 = 6 * 60 * 60 * 1000;
+/// After the job's own timeout, for a worker that keeps renewing without enforcing it: a failure of the infrastructure.
 pub const EXECUTION_GRACE_MS: i64 = 10 * 60 * 1000;
 const SWEEP_BATCH: usize = 256;
 
+/// In thousandths of a core. A waiting job of at least this size reserves a path: a worker that could run it takes no
+/// younger, smaller job that would leave too little room for it.
 pub const LARGE_JOB_CPU: i64 = 8_000;
+/// The part of a host's CPU kept free while a pull-request job waits that it could run.
 pub const PR_RESERVE_DIVISOR: i64 = 4;
+/// The longest a job waits for a worker that already has its image, so a warm cache never strands work.
 pub const LOCALITY_WAIT_MS: i64 = 30_000;
 
 /// Codes are ordered: the attempt_update trigger refuses any regression.
@@ -103,6 +113,8 @@ pub fn report_capacity(tx: &Transaction<'_>, worker: WorkerId, capacity: Capacit
     Ok(())
 }
 
+/// Counted per machine: every identity on a host reports the whole host. A running job's bytes are missing from the
+/// measured disk and in its reservation, so disk errs towards offering less. Negative when a report shrinks below it.
 const FREE_CAPACITY_SQL: &str = "SELECT w.cpu_millis - COALESCE(s.cpu, 0) - COALESCE(l.cpu, 0),
             w.memory_bytes - COALESCE(s.memory, 0) - COALESCE(l.memory, 0),
             CASE WHEN w.disk_bytes = 0 THEN 0 ELSE w.disk_bytes - COALESCE(s.disk, 0) END
@@ -143,6 +155,7 @@ pub fn free_capacity(conn: &Connection, worker: WorkerId) -> Result<Capacity> {
 
 pub const MAX_LABELS: usize = 16;
 pub const MAX_LABEL_BYTES: usize = 64;
+/// The key only steers placement and prefetch; an image is pulled by its whole digest.
 pub const IMAGE_KEY_BYTES: usize = 8;
 
 pub fn encode_labels(labels: &[String]) -> Result<Vec<u8>> {
@@ -224,6 +237,7 @@ pub struct ReportedProfile<'a> {
     pub load_ns: Option<i64>,
 }
 
+/// A fact the worker does not state keeps its last value: absent is not zero.
 pub fn report_profile(
     tx: &Transaction<'_>,
     worker: WorkerId,
@@ -484,6 +498,8 @@ fn pool_workers(conn: &Connection, tenant: TenantId) -> Result<Vec<(WorkerId, Wo
     Ok(out)
 }
 
+/// What a worker must have to run a job, labels included. Filtered after the page limit instead, a page of jobs it cannot
+/// run would hide one it can.
 macro_rules! eligible_sql {
     () => {
         "j.state_code = 1 AND j.cancel_requested = 0
@@ -503,6 +519,8 @@ const _: () = assert!(
     "eligible_sql hardcodes OS_LINUX; runtime_fits is the same rule"
 );
 
+/// A group is free when no other run has a job on a worker and no older run has a live one. Runs are ordered by
+/// `(created_ms, id)`, a total order, so two queued runs never wait for each other.
 macro_rules! group_free_sql {
     () => {
         "(j.concurrency_group IS NULL OR NOT EXISTS (
@@ -548,6 +566,8 @@ const _: () = assert!(
 );
 
 const PAGE: usize = 16;
+/// Only the locality hold passes over a row the statement admitted, so this bounds how far one stream is read past held
+/// jobs.
 const MAX_PAGES: usize = 8;
 
 macro_rules! candidates_sql {
@@ -582,6 +602,8 @@ macro_rules! candidates_sql {
     };
 }
 
+/// `INDEXED BY` makes a statement whose index stopped fitting fail to prepare instead of scanning the queue. A partial
+/// index matches only literals, so its predicates are not parameters.
 const CANDIDATES_SQL: &str = candidates_sql!("jobs j INDEXED BY jobs_ready_repo", "");
 
 const PR_CANDIDATES_SQL: &str =
@@ -723,6 +745,7 @@ const PR_WAITING_SQL: &str = concat!(
     ")"
 );
 
+/// Judged against the worker's size, not its free room: a path is reserved for a job that does not fit yet.
 fn waiting_fairness(conn: &Connection, pool: PoolId, facts: &WorkerFacts) -> Result<Fairness> {
     let reported = i64::from(facts.disk_reported);
     let bounds = named_params! {
@@ -753,6 +776,7 @@ fn waiting_fairness(conn: &Connection, pool: PoolId, facts: &WorkerFacts) -> Res
     })
 }
 
+/// The two holds of the candidate statement, for explaining a wait: both must say the same.
 fn fairness_hold(fairness: &Fairness, pick: &Pick, free_cpu: i64) -> bool {
     let after = free_cpu.saturating_sub(pick.cpu_millis);
     if let Some((need, since)) = fairness.large
@@ -1070,6 +1094,8 @@ pub fn place(
     place_in_fleet(tx, worker, pool, None, lease_ms, now)
 }
 
+/// `elsewhere` is the most any other connected worker of the pool has of each resource. A job that exceeds it can run
+/// only here and is offered first, but one that does not fit now is not waited for.
 pub fn place_in_fleet(
     tx: &Transaction<'_>,
     worker: WorkerId,
@@ -1366,6 +1392,7 @@ pub fn reserved_on_host(conn: &Connection, worker: WorkerId) -> Result<Capacity>
     .map_err(Error::from)
 }
 
+/// A change shows a revocation by any process, the host-local admin command included.
 pub fn revocations(conn: &Connection) -> Result<(i64, i64)> {
     Ok(conn
         .prepare_cached(
@@ -1489,6 +1516,7 @@ fn give_back(
         .execute(params![job.as_bytes(), tenant.as_bytes()])?;
     tx.prepare_cached("UPDATE attempts SET released_ms = ?2 WHERE id = ?1")?
         .execute(params![attempt.as_bytes(), now.0])?;
+    // Placement passes a cancelled job over, so in the queue it would wait until the queue timeout.
     if current.cancel_requested {
         next = jobs::transition(
             tx,
@@ -1668,6 +1696,7 @@ pub fn renew(
     Ok((until, stop))
 }
 
+/// Judged by the stored run spec, never by what the worker says it published.
 fn due_coverage(
     tx: &Transaction<'_>,
     spec: &sentinel_pipeline::RunSpec,
@@ -1709,6 +1738,8 @@ fn due_coverage(
     Ok((missing, required_lost))
 }
 
+/// Ends or advances an attempt with everything that follows from it. `logs` is asked under the writer transaction and
+/// can wait for a log's flush there: on a path that runs often, ask before the transaction and pass `None`.
 pub fn finish(
     tx: &Transaction<'_>,
     attempt: AttemptId,
@@ -1815,6 +1846,8 @@ pub enum Cancelled {
     AlreadyTerminal,
 }
 
+/// A started job stays its worker's until that reports. A cancelled job cannot be rerun; only a re-request on GitHub
+/// clears the flag.
 pub fn cancel(
     tx: &Transaction<'_>,
     tenant: TenantId,
@@ -1873,6 +1906,7 @@ pub fn cancel_run(
     Ok(count)
 }
 
+/// Asked on every heartbeat until the worker reports, so a push or an answer that got lost changes nothing.
 pub fn cancel_requested(
     conn: &Connection,
     worker: WorkerId,
@@ -1947,6 +1981,8 @@ pub fn expired_scoped(
     Ok(out)
 }
 
+/// Ends the job; it is never queued again, because what the attempt already did is unknown.
+///
 /// The deadline is re-checked here, in the same transaction as the transition, so a renewal
 /// that committed after the sweep read the lease as due wins.
 pub fn expire(
@@ -2017,6 +2053,8 @@ pub fn lapse_due(
     })
 }
 
+/// A restarted worker gives up what its previous process held. An acknowledged attempt may have run, so its job ends
+/// and is not queued again.
 pub fn abandon(
     tx: &Transaction<'_>,
     worker: WorkerId,
@@ -2063,6 +2101,8 @@ pub struct Reconciled {
     pub error: Option<&'static str>,
 }
 
+/// Settles what time alone decided while no controller ran. It has to run before any worker can connect. An attempt
+/// whose lease still holds is left alone: its worker may come back and go on.
 pub fn reconcile_startup(
     tx: &Transaction<'_>,
     now: UnixMillis,
@@ -2159,11 +2199,13 @@ pub fn report(
         return Err(Error::NotFound);
     };
     let event = match event {
+        // The worker ended the attempt on its own: only a cancel that somebody asked for is recorded as one.
         Event::Failed(FailureClass::Canceled) if !cancel_requested => {
             Event::Failed(FailureClass::Runtime)
         }
         event => event,
     };
+    // Dropped before the transition: an error after it would roll a finished job back and leave it to its lease.
     let summary = summary.filter(|s| s.len() <= MAX_SUMMARY_BYTES);
     let next = finish(tx, attempt, Actor::Worker(fence), event, now, logs)?;
     if let Some(summary) = summary
@@ -2462,6 +2504,8 @@ pub fn cache_scope(
     ))
 }
 
+/// Holds after the attempt was released, so that a late log end still completes the log. Artifacts are part of the
+/// verdict and need [`is_held`].
 pub fn attempt_log_scope(
     conn: &Connection,
     worker: WorkerId,
@@ -2644,6 +2688,8 @@ fn effective_state(states: &[(JobId, JobState)], by_failure: &[bool], index: usi
     }
 }
 
+/// Jobs skipped because something before them failed count as failed for those behind them, so a skip never hides a
+/// failure.
 fn failure_skips(
     states: &[(JobId, JobState)],
     spec: &sentinel_pipeline::RunSpec,
@@ -2945,6 +2991,7 @@ fn waiting_row(tenant: TenantId, r: &rusqlite::Row<'_>) -> rusqlite::Result<Resu
     })())
 }
 
+/// Asks placement's own questions, so its answer changes with placement.
 struct Explainer<'c> {
     conn: &'c Connection,
     tenant: TenantId,

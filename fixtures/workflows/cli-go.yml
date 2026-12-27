@@ -1,4 +1,4 @@
-# The cli `go.yml` shape from docs/pilot-repositories.md: a matrix build across Linux,
+# The shape of the GitHub CLI's `go.yml`: a matrix build across Linux,
 # Windows and macOS, and an integration job that needs a repository secret.
 name: go
 on:

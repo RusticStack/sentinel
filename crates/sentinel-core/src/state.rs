@@ -2,6 +2,8 @@
 //! so a stale worker or a duplicate message can never move a job backwards.
 use crate::id::Fence;
 
+/// Declaration order is precedence: [`aggregate`] gives a run the greatest outcome of its jobs. The numbers are
+/// stored, and the SQL triggers that keep `runs.state` repeat both the numbers and the order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(u8)]
 pub enum Outcome {
@@ -24,11 +26,15 @@ impl Outcome {
             Self::InfraFailed => "infra_failed",
         }
     }
+    /// True for every skip. A caller judging a dependency first turns a skip that an upstream failure caused into a
+    /// failure, or that failure is bypassed.
     pub const fn is_success(self) -> bool {
         matches!(self, Self::Passed | Self::Skipped)
     }
 }
 
+/// The numbers are stored. A class decides its outcome, so a stored pair cannot contradict itself. A class whose
+/// outcome is `InfraFailed` is never the repository's fault.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum FailureClass {
@@ -43,6 +49,7 @@ pub enum FailureClass {
     WorkerLost = 8,
     Reconciled = 9,
     Publication = 10,
+    /// The container runtime could not run the step, as opposed to the command failing.
     Runtime = 11,
     ResourceLock = 12,
 }
@@ -131,6 +138,7 @@ pub enum Event {
     /// A broken condition ends infra_failed, never a silent skip or a silent run.
     ConditionFailed,
     Leased(Fence),
+    /// Declined or never acknowledged. The fence is not rewound, so the next lease still passes the lapsed attempt's.
     OfferLapsed,
     PreparationStarted,
     StepsStarted,
@@ -144,6 +152,7 @@ pub enum Event {
     LeaseExpired,
     WorkerLost,
     Reconciled,
+    /// The only way out of a terminal state. The fence stays, so the next lease makes the previous attempt stale.
     Rerun,
 }
 
@@ -171,11 +180,15 @@ impl JobControl {
         }
     }
 
+    /// Records the wish and returns whether no worker owns the job, so that the caller may end it at once. No event
+    /// clears the flag.
     pub const fn request_cancel(&mut self) -> bool {
         self.cancel_requested = true;
         matches!(self.state, JobState::Blocked | JobState::Queued)
     }
 
+    /// For a job that has not ended, the actor is checked first, then the fence, then the edge, so a stale worker is
+    /// told so whatever it reports. An error leaves `self` as it was.
     pub const fn apply(&mut self, actor: Actor, event: Event) -> Result<JobState, TransitionError> {
         if let JobState::Terminal(o) = self.state {
             return match (actor, event) {
@@ -349,6 +362,7 @@ pub enum DependencyPolicy {
     OnFailure = 2,
 }
 
+/// `None` means keep waiting. `Always` does not start behind a cancelled job.
 pub const fn dependency_decision(policy: DependencyPolicy, upstream: JobState) -> Option<bool> {
     let JobState::Terminal(o) = upstream else {
         return None;

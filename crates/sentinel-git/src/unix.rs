@@ -188,6 +188,8 @@ pub struct FetchedFile {
     pub bytes: Vec<u8>,
 }
 
+/// Names no directory, so a `.gitconfig` a repository commits cannot configure a later Git command. Git before 2.32
+/// ignores `GIT_CONFIG_GLOBAL` and is covered by this alone.
 const NO_HOME: &str = "/nonexistent-sentinel-git-home";
 
 pub(crate) fn git(dir: &Path) -> Command {
@@ -243,6 +245,8 @@ fn drain(mut stream: impl Read + Send + 'static, capture: Capture) -> thread::Jo
     })
 }
 
+/// The signal follows the thread that spawns the helper, not the process: the thread that spawns it has to wait for it.
+/// It reaches the helper itself and not what the helper starts.
 pub fn die_with_parent(command: &mut Command) {
     #[cfg(target_os = "linux")]
     {
@@ -694,6 +698,8 @@ pub fn checkout_authorized_at(
     checkout_inner(workspace, source, None, Some(access), depth, timeout)
 }
 
+/// Fetches the pinned commit by its id and compares `HEAD` with it afterwards. The ref name is provenance and never
+/// decides what is checked out.
 fn checkout_inner(
     workspace: &Path,
     source: &PinnedSource,

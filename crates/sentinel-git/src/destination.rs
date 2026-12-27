@@ -337,12 +337,10 @@ not-an-ip STREAM
     #[cfg(target_os = "linux")]
     fn alive(pid: i32) -> bool {
         match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
-            Ok(stat) => !stat
-                .rsplit(')')
-                .next()
-                .unwrap_or("")
-                .trim_start()
-                .starts_with('Z'),
+            // Z has ended and waits for its parent, X is being removed.
+            Ok(stat) => stat
+                .rsplit_once(')')
+                .is_some_and(|(_, rest)| !rest.trim_start().starts_with(['Z', 'X'])),
             Err(_) => false,
         }
     }
@@ -375,8 +373,9 @@ not-an-ip STREAM
         while children.iter().any(|pid| alive(*pid)) && Instant::now() < until {
             std::thread::sleep(Duration::from_millis(50));
         }
+        children.retain(|pid| alive(*pid));
         assert!(
-            children.iter().all(|pid| !alive(*pid)),
+            children.is_empty(),
             "resolver descendants survived: {children:?}"
         );
         let grown = threads().saturating_sub(before);

@@ -1,4 +1,4 @@
-# The gson `build.yml` shape from docs/pilot-repositories.md: a JDK matrix with an
+# The shape of gson's `build.yml`: a JDK matrix with an
 # include and an exclude, a container job, a service container and a published artifact.
 name: Build
 on:

@@ -1,4 +1,5 @@
 //! Internal diagnostics, not durable job stdout/stderr. A slow sink may lose events.
+//! No field may hold a secret, a configuration body, an environment or what a command printed.
 use std::{
     io::{self, Write},
     sync::{
@@ -15,6 +16,7 @@ use tracing_subscriber::fmt::MakeWriter;
 
 use crate::{LogFormat, LogLevel};
 
+/// Records that may wait for the sink. A full queue drops the new one: logging never blocks a caller.
 pub const LOG_QUEUE_CAPACITY: usize = 256;
 pub const MAX_RECORD_BYTES: usize = 16 * 1024;
 
@@ -26,6 +28,8 @@ struct Counters {
     io_errors: AtomicU64,
 }
 
+/// Records lost since the start. Only these counters are complete: an event that reports them takes
+/// the same queue and can be lost or filtered out itself.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct LossSnapshot {
     pub full: u64,

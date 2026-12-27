@@ -19,6 +19,7 @@ use sentinel_core::{TenantId, UploadId};
 
 use crate::{Error, Result};
 
+/// Between two probes only the charges in flight keep writers from promising the same free bytes twice.
 const PROBE_TTL: Duration = Duration::from_secs(1);
 
 #[cfg(unix)]
@@ -255,6 +256,7 @@ impl Admission {
         }
     }
 
+    /// Left out of the tenant's bytes in flight: an open upload's declared length already counts in what the tenant stores.
     pub fn admit_untracked(&self, upload: UploadId, bytes: u64) -> Result<()> {
         if bytes == 0 {
             return Ok(());

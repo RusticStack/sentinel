@@ -1,3 +1,6 @@
+//! A hint names the whole wanted set: a pull that left it is killed, unless an attempt has joined it. Pulls here are
+//! anonymous, so they authorize nothing for an attempt.
+
 use std::{
     sync::{
         Arc, Condvar, Mutex, MutexGuard,
