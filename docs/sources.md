@@ -160,7 +160,7 @@ remote, allowed ref) before starting Git, then:
 Everything the checkout installs lives in a sibling `*-askpass` directory
 created `0700` and removed on every path, including failure. On the worker
 the fetch itself usually runs against the repository's [local
-mirror](mirrors.md) — the same access object authorizes it, fetched under
+mirror](architecture.md#caches) — the same access object authorizes it, fetched under
 the mirror's serialized writer lock, with only the binding's allowed refs
 ever becoming mirror refs. A checkout that asks for more than its pinned
 commit ([`checkout.history`](pipeline-schema.md#job-keys)) fetches from the
@@ -279,7 +279,7 @@ points at, so no separate transport, credential or trust exists for a queue:
   whose head repository is no longer the bound one is refused
   (`ignored:merge_group_repository`);
 - a `destroyed` action cancels the run the group produced rather than starting
-  one ([intake](intake.md#merge-groups), [cancellation](cancellation.md)).
+  one ([intake](intake.md#merge-groups), [cancellation](architecture.md#the-state-of-a-job)).
 
 The worker needs nothing new: a merge-group run is an ordinary run of a pinned
 commit with a ref name for its expression context, and the App token minted for
@@ -287,7 +287,7 @@ resolution is the same narrowed `contents: read` token a push uses.
 
 ## Workflow jobs
 
-Runner mode ([plan 16.10](../plan.md#1610-github-actions-runner-mode), [GitHub App](github-app.md#runner-mode-permissions))
+Runner mode ([runner mode](runner-mode.md), [GitHub App](github-app.md#runner-mode-permissions))
 has no pipeline to resolve and no source to read: GitHub orchestrates the
 workflow and Sentinel supplies the machine. What arrives through the same
 signed webhook route is a `workflow_job` **delivery**, and what the binding
