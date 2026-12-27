@@ -178,7 +178,7 @@ export class LogStore {
 
   /** Changes what there is without moving what is on the screen. `to` moves it all the same. */
   change(work: () => void, to?: () => number) {
-    const anchor: Anchor | null = this.doc.anchor(this.top);
+    const anchor: Anchor | null = this.doc.anchor(this.top, this.viewport);
     work();
     this.doc.layout();
     if (to) this.#go(to());
@@ -254,10 +254,18 @@ export class LogStore {
   /** The port has a size, or another one. */
   sized(viewport: number, columns: number) {
     if (viewport === this.viewport && columns === this.doc.columns) return;
-    this.change(() => {
-      this.viewport = viewport;
-      this.doc.columns = columns;
-    });
+    // Every line above may take another height: what the reader has chosen stays where it is, if it is on the screen.
+    const spot = this.selection?.to ?? this.current;
+    const found = spot && this.#find(spot);
+    const y = found?.section.open ? this.doc.topOf(found.section, found.index) - this.top : -1;
+    const held = found && y >= 0 && y < this.viewport && !this.following;
+    this.change(
+      () => {
+        this.viewport = viewport;
+        this.doc.columns = columns;
+      },
+      held ? () => this.doc.topOf(found.section, found.index) - Math.min(y, viewport - 2 * ROW) : undefined,
+    );
   }
 
   /** What was drawn is higher than it was worked out to be. */
@@ -333,7 +341,11 @@ export class LogStore {
     if (last?.open && last.ended) return pin();
     const end = await this.#read(`line=${BEYOND}&limit=1`);
     if (jump !== this.#jump) return;
-    if (!end) return this.#emit();
+    if (!end) {
+      // A log that has not begun is waited for. Whatever else was wrong may be over in a moment.
+      if (!this.#absent && !this.refused) setTimeout(() => jump === this.#jump && this.#started && void this.toEnd(), 2000);
+      return this.change(() => {});
+    }
     const newest = end.seek?.after ?? 0;
     if (last?.open && last.tail && last.at + PAGE >= newest) return pin();
     const after = Math.max(0, newest - TAIL);
@@ -358,7 +370,7 @@ export class LogStore {
   async show({ seq, row }: Spot, { select, find }: { select?: Selection | null; /** The `nth` line of the frame that has the text. */ find?: { needle: string; nth: number } } = {}) {
     const jump = ++this.#jump;
     this.following = false;
-    let section = this.doc.sections.find((each) => each.open && each.window && seq > each.window.from && seq <= each.window.to);
+    let section = this.doc.sections.find(({ open, window }) => open && window?.lines.length && seq >= window.lines[0]!.seq && seq <= window.to);
     if (!section) {
       const after = Math.max(0, seq - 1 - CONTEXT);
       const pages = await this.#pages(after, seq, jump);
@@ -505,12 +517,14 @@ export class LogStore {
     if (status === 401 || status === 403) this.refused = result.error;
     // A log that has not begun has nothing to look up. The stream waits for its first line.
     else if (status === 404 || status === 400) {
+      this.#absent = true;
       if (this.complete) this.refused = result.error;
     } else this.#o.say(message);
     this.#error = message;
     return null;
   }
   #error = "";
+  #absent = false;
 
   /** All frames after `after` up to `to` at least. */
   async #pages(after: number, to: number, jump: number): Promise<LogPage[] | null> {
@@ -571,7 +585,7 @@ export class LogStore {
       if (!section.ended && !section.tail && end < to + NEAR) return void this.#work(section, () => this.#on(section));
     }
     const tail = this.doc.sections.find((section) => section.tail);
-    if (!this.complete && !this.#feed && (tail || !this.doc.sections.some(({ window }) => window))) this.#listen(tail?.at ?? 0);
+    if (!this.complete && !this.#feed && (tail || (this.#absent && !this.doc.sections.some(({ window }) => window)))) this.#listen(tail?.at ?? 0);
   }
 
   async #work(section: Section, read: () => Promise<(() => void) | null>) {
@@ -588,7 +602,7 @@ export class LogStore {
     if (section.turn !== turn) return this.#pump();
     this.change(() => {
       if (take) take();
-      else if (this.complete || this.doc.sections.some(({ window }) => window)) section.failed = this.#error;
+      else if (this.complete || !this.#absent) section.failed = this.#error;
       else {
         // The log has not begun.
         section.reset(new LogWindow());

@@ -19,7 +19,7 @@ test("a failed run says why, where and since when, and leads to the line", async
   // The band is about the failure alone; what is known around it stands below.
   await expect(why.getByRole("button")).toHaveText(["Copy", "Copy for an agent"]);
   await expect(page.getByText("On 9 of 80 commits")).toBeVisible();
-  await expect(page.getByRole("main").getByRole("link", { name: "passed" })).toHaveCount(2);
+  await expect(page.getByRole("link", { name: "passed", exact: true })).toHaveCount(2);
   await expect(page.getByText("Failed in 1 of 4 jobs, 1 skipped")).toBeVisible();
   await expect(page.getByRole("navigation", { name: "Breadcrumb" }).getByRole("link", { name: "acme/app" })).toHaveAttribute("href", /^\/runs\?repository=acme/);
   await expect(why.getByRole("link", { name: "Open log at line 30" })).toHaveAttribute("href", `/runs/${FAILED}/logs/${FAILED_ATTEMPT}?seq=25`);

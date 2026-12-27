@@ -192,12 +192,18 @@ export class LogDocument {
     return { section, index: low };
   }
 
-  anchor(y: number): Anchor | null {
+  anchor(y: number, viewport = 0): Anchor | null {
     // Under the head that stays at the top of the screen.
     const found = this.at(y + HEAD);
     if (!found) return null;
     const { section, index } = found;
     const line = section.window?.lines[index];
+    if (!line || section.top >= y) {
+      // Earlier lines will come between a head and the lines below it. Those are being read, and not the head.
+      const waits = this.sections.find((each) => each.open && each.lead && each.window!.lines.length && this.topOf(each) >= y && this.topOf(each) < y + viewport);
+      const first = waits?.window!.lines[0];
+      if (waits && first) return { step: waits.step, line: { seq: first.seq, row: first.row }, by: y - this.topOf(waits) };
+    }
     // A step whose head is still on the screen is held by it.
     if (!line || section.top >= y) return { step: section.step, line: null, by: y - section.top };
     return { step: section.step, line: { seq: line.seq, row: line.row }, by: y - this.topOf(section, index) };
