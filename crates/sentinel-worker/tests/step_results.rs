@@ -457,6 +457,25 @@ fn a_condition_does_not_hash_the_checkout_when_the_copy_failed() {
     assert!(why.contains("could not be copied out"), "{why}");
 }
 
+/// What the machine calls itself and its neighbours is none of a job's business; its own names still work, for a
+/// service that one step starts and another one asks.
+#[test]
+#[ignore = "needs rootless Podman (SENTINEL_PODMAN_TESTS=1) or a KVM host (SENTINEL_MICROVM_TESTS=1)"]
+fn a_job_finds_itself_by_name_and_no_machine() {
+    isolation::require();
+    let temp = tempfile::tempdir().unwrap();
+    let ran = run_steps(
+        temp.path(),
+        r#"    outputs: [others]
+    steps:
+      - {id: names, run: 'echo "others=$(grep -cv "^127[.]\|^::1" /etc/hosts)" > "$SENTINEL_OUTPUT"', outputs: [others]}
+      - {id: serve, run: 'echo here > /tmp/x; httpd -p 127.0.0.1:4000 -h /tmp; for name in localhost "$(hostname)"; do wget -qO- "http://$name:4000/x" || exit 1; done'}
+"#,
+    );
+    assert_eq!(ran.summary.outputs, [("others".to_owned(), "0".to_owned())]);
+    assert_eq!(ran.verdict, Verdict::Passed, "{:?}", ran.summary);
+}
+
 /// Outgrows the job's memory in a child, whose death the shell survives. Some kernels kill once more before what the
 /// first kill freed is counted, and among small processes any may be next, so the children are made to go first.
 const OUTGROW: &str = "(echo 1000 > /proc/self/oom_score_adj; head -c 1000000000 /dev/zero | tail > /dev/null) || true";

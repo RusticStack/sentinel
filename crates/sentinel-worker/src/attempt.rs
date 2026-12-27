@@ -1033,6 +1033,7 @@ fn prepare(
                 container: podman::TMP_MOUNT.into(),
                 read_only: false,
             });
+            mounts.push(podman::hosts_mount(root)?);
         }
         let started = Instant::now();
         let limits = Limits {

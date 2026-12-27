@@ -16,6 +16,12 @@ pub const VERSION: u16 = 1;
 /// [`Request::Wipe`] empties them after the step.
 pub const SECRET_MOUNTS: [&str; 2] = ["/run/sentinel-secrets", "/run/sentinel-env"];
 
+/// What every sandbox calls itself, and its whole `/etc/hosts`: the machine's own file names that machine and whatever
+/// else its operator wrote there.
+pub const HOST_NAME: &str = "sentinel";
+pub const HOSTS: &str =
+    "127.0.0.1\tlocalhost sentinel\n::1\tlocalhost ip6-localhost ip6-loopback\n";
+
 /// The vsock port the agent listens on.
 pub const PORT: u32 = 1024;
 

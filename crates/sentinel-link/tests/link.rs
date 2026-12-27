@@ -1109,34 +1109,77 @@ jobs:
     assert_eq!(d.state(ids[0]), JobState::Leased);
 }
 
-/// Such a session is in no list yet when the controller looks for those it has to close.
+/// A shutdown closes the sessions the controller knows, and a bulk connection is refused without one.
 #[test]
-fn a_session_welcomed_while_the_controller_stops_does_not_hold_it_up() {
+fn a_worker_is_welcomed_only_once_the_controller_knows_its_session() {
     let mut d = deployment();
-    for _ in 0..40 {
-        let secret = d.enrollment(60_000);
-        let link = d
-            .connect(
-                Identity::generate("w").unwrap(),
-                WorkerId::new(),
-                Some(&secret),
-            )
-            .unwrap();
-        let stopped = d.controller.take().unwrap();
-        // Shorter than the silence a session nobody closed would wait out.
-        assert!(stopped.shutdown(session::HEARTBEAT_DEADLINE - Duration::from_secs(1)));
-        drop(link);
-        d.controller = Some(
-            Controller::start(
-                Arc::clone(&d.store),
-                Arc::clone(&d.logs),
-                Arc::clone(&d.objects),
-                Identity::load(&d.identity_files.0, &d.identity_files.1).unwrap(),
-                "127.0.0.1:0".parse().unwrap(),
-            )
-            .unwrap(),
-        );
-    }
+    let identity = Identity::generate("w").unwrap();
+    let id = WorkerId::new();
+    sentinel_link::testing::enroll(&d.store, &d.enrollment(60_000), id, &identity).unwrap();
+    let client = tls::client(identity, d.controller().fingerprint()).unwrap();
+    let link = session::connect(
+        &d.controller().local_addr().into(),
+        &Default::default(),
+        &client,
+        id,
+        hello(),
+        CAPACITY,
+    )
+    .unwrap();
+    assert_eq!(d.controller().connected(), [id]);
+    let _bulk = link.bulk_dialer().open().unwrap();
+    eventually("the bulk connection attached", || {
+        d.controller().stats().bulk_attached.load(Ordering::SeqCst) == 1
+    });
+    assert!(
+        d.controller
+            .take()
+            .unwrap()
+            .shutdown(Duration::from_secs(5))
+    );
+}
+
+#[test]
+fn a_worker_that_connects_during_a_shutdown_does_not_hold_it_up() {
+    let mut d = deployment();
+    let identity = Identity::generate("w").unwrap();
+    let id = WorkerId::new();
+    sentinel_link::testing::enroll(&d.store, &d.enrollment(60_000), id, &identity).unwrap();
+    let client = tls::client(identity, d.controller().fingerprint()).unwrap();
+    // Between the two, so that the connection is accepted before the shutdown and its first byte arrives after.
+    let between = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = between.local_addr().unwrap();
+    let (accepted, begun) = mpsc::channel();
+    let (go, gate) = mpsc::channel::<()>();
+    let controller = d.controller().local_addr();
+    thread::spawn(move || {
+        let (near, _) = between.accept().unwrap();
+        let far = std::net::TcpStream::connect(controller).unwrap();
+        accepted.send(()).unwrap();
+        gate.recv().unwrap();
+        let (mut from, mut to) = (near.try_clone().unwrap(), far.try_clone().unwrap());
+        thread::spawn(move || std::io::copy(&mut from, &mut to));
+        let _ = std::io::copy(&mut &far, &mut &near);
+        let _ = near.shutdown(std::net::Shutdown::Both);
+    });
+    let worker = thread::spawn(move || {
+        session::connect(
+            &addr.into(),
+            &Default::default(),
+            &client,
+            id,
+            hello(),
+            CAPACITY,
+        )
+    });
+    begun.recv().unwrap();
+    thread::sleep(Duration::from_millis(200));
+    let running = d.controller.take().unwrap();
+    let stopping = thread::spawn(move || running.shutdown(Duration::from_secs(5)));
+    thread::sleep(Duration::from_millis(200));
+    go.send(()).unwrap();
+    assert!(stopping.join().unwrap(), "a session outlived the shutdown");
+    assert!(worker.join().unwrap().is_err());
 }
 
 #[test]

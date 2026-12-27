@@ -247,12 +247,17 @@ fn boot() -> io::Result<()> {
         )?;
     }
     std::fs::create_dir_all("/job/workspace")?;
+    // SAFETY: the pointer and the length are those of one live string.
+    if unsafe { libc::sethostname(agent::HOST_NAME.as_ptr().cast(), agent::HOST_NAME.len()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    std::fs::create_dir_all("/job/etc")?;
+    std::fs::write("/job/etc/hosts", agent::HOSTS)?;
     loopback_up()?;
     if let Some(net) = parse_net(&std::fs::read_to_string("/proc/cmdline").unwrap_or_default()) {
         configure_net(&net)?;
     }
     if let Some(dns) = cmdline_value("sentinel.dns") {
-        std::fs::create_dir_all("/job/etc")?;
         std::fs::write("/job/etc/resolv.conf", format!("nameserver {dns}\n"))?;
     }
     Ok(())
@@ -334,6 +339,8 @@ const SIOCSIFNETMASK: libc::c_ulong = 0x891C;
 const SIOCSIFFLAGS: libc::c_ulong = 0x8914;
 /// `RNDADDENTROPY`: `_IOW('R', 0x03, int[2])`.
 const RNDADDENTROPY: libc::c_ulong = 0x4008_5203;
+/// `RNDRESEEDCRNG`: `_IO('R', 0x07)`.
+const RNDRESEEDCRNG: libc::c_ulong = 0x5207;
 
 fn ifreq(name: &str) -> libc::ifreq {
     // SAFETY: ifreq is plain data; zeroed is a valid value.
@@ -418,6 +425,12 @@ fn resume(entropy: &[u8], realtime_ns: u64) -> io::Result<()> {
         let pool = File::options().write(true).open("/dev/urandom")?;
         // SAFETY: info is a rand_pool_info header followed by n bytes, as RNDADDENTROPY reads.
         if unsafe { libc::ioctl(pool.as_raw_fd(), RNDADDENTROPY as _, info.as_ptr()) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // A pool that was ready before takes the bytes in but keeps its key for up to a minute, the same key in every
+        // guest restored from this snapshot. The VMM's own notice of the restore may be handled only after a step began.
+        // SAFETY: the request takes no argument.
+        if unsafe { libc::ioctl(pool.as_raw_fd(), RNDRESEEDCRNG as _) } < 0 {
             return Err(io::Error::last_os_error());
         }
     }
