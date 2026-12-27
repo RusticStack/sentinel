@@ -65,14 +65,11 @@ function RunFill({ run, pipeline }: { run: Run; pipeline: Pipeline | null }) {
   });
   return (
     <span aria-hidden="true" className="absolute inset-0 -z-10 overflow-hidden">
-      {!span ? (
-        <span className="absolute inset-0 bg-live-tint" />
-      ) : (
-        <>
-          <RunningBar since={since} span={span * 1000} className="bg-live-tint" />
-          <NowLine since={since} span={span * 1000} />
-        </>
-      )}
+      {/* The same elements at any time: the server drew them a moment earlier. */}
+      <RunningBar since={since} span={span * 1000} className="bg-live-tint" />
+      <span suppressHydrationWarning className={span ? undefined : "hidden"}>
+        <NowLine since={since} span={span * 1000} />
+      </span>
     </span>
   );
 }
@@ -121,7 +118,9 @@ function Running({ run, pipeline }: { run: Run; pipeline: Pipeline | null }) {
   return (
     <span suppressHydrationWarning>
       <StateWord state={run.state} />
-      {left > 0 ? `, about ${duration(left * 1000).replace(".0", "")} left.` : usual === null ? ". There is no usual time yet." : left < 0 && spent < usual ? "." : over ? <span className="text-warn" suppressHydrationWarning>{`, ${duration(over)} longer than usual.`}</span> : ", about as long as usual."}
+      <span suppressHydrationWarning className={left <= 0 && over ? "text-warn" : undefined}>
+        {left > 0 ? `, about ${duration(left * 1000).replace(".0", "")} left.` : usual === null ? ". There is no usual time yet." : left < 0 && spent < usual ? "." : over ? `, ${duration(over)} longer than usual.` : ", about as long as usual."}
+      </span>
       {failed.length ? <span className="text-fail"> {listed(failed)} failed.</span> : null}
       {now.length ? ` Now in ${listed(now)}.` : null}
     </span>

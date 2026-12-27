@@ -65,6 +65,22 @@ export const FOOT = 56;
 /** So much stays drawn while text is marked with the pointer, because what is not drawn cannot be marked. */
 const HELD_ROWS = 600;
 
+/** Lines are drawn at most this often, and by a slow device so seldom that it has nine tenths of its time for the reader. */
+const TOGETHER_MS = 250;
+const SELDOM_MS = 1000;
+
+interface Feed {
+  stop: AbortController;
+  /** The last frame that was taken. */
+  at: number;
+  /** What has come and is not drawn yet. */
+  late: LogChunk | null;
+  drawn: number;
+  /** How long the last drawing kept the page busy. */
+  took: number;
+  timer: ReturnType<typeof setTimeout> | undefined;
+}
+
 export const compare = (a: Spot, b: Spot) => a.seq - b.seq || a.row - b.row;
 export const isOutput = (line: Line) => line.row >= 0;
 export const textOf = (line: Line) => plain(settled(line.text));
@@ -105,7 +121,7 @@ export class LogStore {
   #busy = false;
   /** A jump that was overtaken by another gives up. */
   #jump = 0;
-  #feed: { stop: AbortController; at: number } | null = null;
+  #feed: Feed | null = null;
   #wanted: (() => void) | null = null;
   #version = 0;
   #listeners = new Set<() => void>();
@@ -690,6 +706,7 @@ export class LogStore {
 
   #drop() {
     this.#feed?.stop.abort();
+    clearTimeout(this.#feed?.timer);
     this.#feed = null;
     this.#wanted = null;
   }
@@ -698,7 +715,7 @@ export class LogStore {
     this.#drop();
     if (this.complete) return;
     const stop = new AbortController();
-    const feed = { stop, at: after };
+    const feed: Feed = { stop, at: after, late: null, drawn: Number.NEGATIVE_INFINITY, took: 0, timer: undefined };
     this.#feed = feed;
     const signal = AbortSignal.any([stop.signal, this.#life.signal]);
     const onLink = (link: Link) => {
@@ -713,7 +730,7 @@ export class LogStore {
         for await (const chunk of this.#o.follow(this.#o.attempt, after, { signal, onLink })) {
           if (signal.aborted) return;
           onLink("live");
-          this.#take(chunk, feed);
+          this.#gather(chunk, feed);
           // Whoever reads further up does not need it yet, and the controller keeps it.
           while (!this.#near() && !signal.aborted) await new Promise<void>((resolve) => (this.#wanted = resolve));
         }
@@ -729,6 +746,28 @@ export class LogStore {
   }
 
   #near = () => this.following || this.height < this.top + this.viewport + NEAR;
+
+  /** Chunks that come faster than anybody reads are drawn together. The first after a quiet time is drawn at once. */
+  #gather(chunk: LogChunk, feed: Feed) {
+    const { late } = feed;
+    feed.late = late
+      ? { ...chunk, frames: late.frames.concat(chunk.frames), first_line: late.first_line ?? chunk.first_line, gaps: chunk.complete ? chunk.gaps : late.gaps.concat(chunk.gaps) }
+      : chunk;
+    const rest = chunk.complete ? 0 : feed.drawn + Math.min(SELDOM_MS, Math.max(TOGETHER_MS, 10 * feed.took)) - performance.now();
+    const draw = () => {
+      clearTimeout(feed.timer);
+      feed.timer = undefined;
+      const { late } = feed;
+      feed.late = null;
+      const from = (feed.drawn = performance.now());
+      if (!late || feed.stop.signal.aborted || this.#life.signal.aborted) return;
+      this.#take(late, feed);
+      // By then what listens to the store has been drawn.
+      setTimeout(() => (feed.took = performance.now() - from));
+    };
+    if (rest <= 0 || feed.late.frames.length > PAGE) draw();
+    else feed.timer ??= setTimeout(draw, rest);
+  }
 
   #take(chunk: LogChunk, feed: { at: number }) {
     this.change(() => {

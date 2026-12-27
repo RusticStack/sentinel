@@ -123,13 +123,16 @@ export function LogPage({ initial, attempt, job: name, earlier, steps, points, c
   const since = Math.min(leased ?? Number.POSITIVE_INFINITY, store.points[0]?.[3] ?? Number.POSITIVE_INFINITY);
   const empty = store.complete && !store.points.length && store.doc.sections.every(({ window }) => !window?.lines.length);
   const toError = error && (() => void store.show(error));
-  const onStep = (step: number) => {
-    store.toStep(step);
-    port.current?.focus({ preventScroll: true });
-  };
+  const onStep = useCallback(
+    (step: number) => {
+      store.toStep(step);
+      port.current?.focus({ preventScroll: true });
+    },
+    [store],
+  );
   /** The failure itself: its own reason knows its line better. */
-  const isError = (finding: Finding) => finding.seq === error?.seq || (reason?.path != null && finding.place === `${reason.path}:${reason.line}`);
-  const onFinding = (finding: Finding) => void store.show(error && isError(finding) ? error : { seq: finding.seq, row: 0 });
+  const isError = useCallback((finding: Finding) => finding.seq === error?.seq || (reason?.path != null && finding.place === `${reason.path}:${reason.line}`), [error, reason]);
+  const onFinding = useCallback((finding: Finding) => void store.show(error && isError(finding) ? error : { seq: finding.seq, row: 0 }), [store, error, isError]);
   const errors = [...(error ? [error.seq] : []), ...findings.flatMap((finding) => (finding.severity === "error" && !(error && isError(finding)) ? [finding.seq] : []))];
   const matches = useMemo(() => search.found?.matches.map(({ seq }) => seq) ?? [], [search.found]);
 

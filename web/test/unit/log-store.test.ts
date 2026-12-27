@@ -153,6 +153,24 @@ test("a followed log goes from step to step without losing or repeating a line",
   store.stop();
 });
 
+test("lines that come fast are drawn together, and none is lost", async () => {
+  const log = threeSteps();
+  const { store, texts } = over(log, { start: "end" });
+  store.start();
+  await settle();
+  let drawn = 0;
+  store.subscribe(() => void drawn++);
+  const words = Array.from({ length: 40 }, (_, i) => `line ${i}`);
+  for (const word of words) {
+    log.add(2, `${word}\n`);
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  assert.ok(drawn >= 1 && drawn <= 5, `${drawn} times`);
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  assert.deepEqual(texts().at(-1), ["c", ...words]);
+  store.stop();
+});
+
 test("a line is brought to the screen in whatever step it is, and a range is read as text", async () => {
   const { store } = over(threeSteps().finish());
   store.start();

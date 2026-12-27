@@ -1,3 +1,4 @@
+import { memo } from "react";
 import type { AttemptId, Job } from "@/api/types";
 import { StateGlyph } from "@/components/state";
 import { place } from "@/components/time/axis";
@@ -20,8 +21,8 @@ export interface Finding {
 const ROW = "flex w-full items-center gap-2 px-(--gutter) py-1 text-left text-xs -outline-offset-2! transition-colors hover:bg-muted aria-[current]:bg-accent";
 const tookOf = ({ timestamps: { leased_ms, terminal_ms } }: Job) => (leased_ms !== null && terminal_ms !== null ? terminal_ms - leased_ms : null);
 
-/** What there is beside this log: the other jobs, its own steps, and what was found in it. */
-export function LogRail({ run, jobs, attempt, steps, running, current, findings, onStep, onFinding }: { run: string; jobs: Job[]; attempt: AttemptId; steps: LogStep[]; running: number | null; /** The step that is on the screen. */ current: number | null; findings: Finding[]; onStep: (step: number) => void; onFinding: (finding: Finding) => void }) {
+/** What there is beside this log: the other jobs, its own steps, and what was found in it. New lines do not concern it. */
+export const LogRail = memo(function LogRail({ run, jobs, attempt, steps, running, current, findings, onStep, onFinding }: { run: string; jobs: Job[]; attempt: AttemptId; steps: LogStep[]; running: number | null; /** The step that is on the screen. */ current: number | null; findings: Finding[]; onStep: (step: number) => void; onFinding: (finding: Finding) => void }) {
   let all = 0;
   const starts = steps.map(({ duration_ns = 0 }) => (all += duration_ns) - duration_ns);
   return (
@@ -90,7 +91,7 @@ export function LogRail({ run, jobs, attempt, steps, running, current, findings,
       ) : null}
     </aside>
   );
-}
+});
 
 function JobLine({ job }: { job: Job }) {
   const took = tookOf(job);
