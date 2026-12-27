@@ -14,14 +14,17 @@ import { tooMany } from "@/lib/format";
 import { encodeQr, qrPath } from "@/lib/qr";
 import { totpKey } from "@/lib/totp";
 
+const takeFocus = (heading: HTMLElement | null) => heading?.focus();
+
+/** Takes the place of the form that made them, and the focus with it. */
 export const RecoveryCodes = ({ codes, onDone }: { codes: string[]; onDone: () => void }) => (
-  <div className="flex max-w-120 flex-col gap-3">
+  <section aria-labelledby="recovery-codes" className="flex max-w-120 flex-col gap-3">
     <div>
-      <h2 className="text-base font-medium">Store your recovery codes</h2>
+      <h2 id="recovery-codes" tabIndex={-1} ref={takeFocus} className="text-base font-medium outline-none">Store your recovery codes</h2>
       <p className="text-muted-foreground">Each of them confirms once that it is you when the app is not at hand. Keep them apart from the device with the app. They are not shown again.</p>
     </div>
     <ShowOnce secrets={codes} file="sentinel-recovery-codes.txt" done="I have stored them" onDone={onDone} />
-  </div>
+  </section>
 );
 
 /** Sets up an authenticator app: proof of the account, the key, and a first code that shows the app has it. */

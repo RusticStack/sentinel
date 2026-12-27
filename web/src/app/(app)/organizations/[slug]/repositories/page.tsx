@@ -4,6 +4,7 @@ import type { Loaded } from "@/api/loaded";
 import type { RepositoriesSummary } from "@/api/types";
 import type { RepositorySync, Sync } from "@/api/work";
 import { Problem } from "@/components/page/load";
+import { Refresh } from "@/components/shell/changes";
 import { TableSkeleton } from "@/components/table/skeleton";
 import { buttonVariants } from "@/components/ui/button";
 import { Empty } from "@/components/ui/empty";
@@ -87,6 +88,7 @@ async function RepositoryFacts({ slug, admin }: { slug: string; admin: boolean }
 }
 
 async function RepositoryList({ slug, admin }: { slug: string; admin: boolean }) {
+  const at = Date.now();
   const [{ repositories, fault }, summary, sync] = await Promise.all([repositoriesOf(slug), read<RepositoriesSummary>(`/api/v1/repositories/summary?limit=100&tenant=${encodeURIComponent(slug)}`), syncOf(slug)]);
   const known = new Map(summary.ok ? summary.value.repositories.filter(({ repository }) => repository.tenant === slug).map((each) => [each.repository.name, each]) : []);
   const rows = repositories.map(({ id, name }): RepositoryRow => {
@@ -97,6 +99,7 @@ async function RepositoryList({ slug, admin }: { slug: string; admin: boolean })
   rows.sort((a, b) => a.name.localeCompare(b.name, "en", { numeric: true }));
   return (
     <>
+      <Refresh on={["repositories"]} at={at} />
       {fault ? <Problem fault={fault} what={rows.length ? "the rest of the repositories" : "the repositories"} /> : null}
       {rows.length ? (
         <RepositoryTable slug={slug} admin={admin} repositories={rows} />

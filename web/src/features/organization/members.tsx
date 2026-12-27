@@ -72,7 +72,7 @@ export function MemberTable({ slug, members, me, q }: MemberTableProps) {
         return (
           <span className="flex min-w-0 items-center gap-2">
             {member.kind === "service" ? (
-              <Link href={serviceAccountHref(slug, member.user)} title={name} className="truncate decoration-line-strong hover:underline">
+              <Link href={serviceAccountHref(slug, member.user)} title={name} className="-my-1 truncate py-1 decoration-line-strong hover:underline">
                 {name}
               </Link>
             ) : (

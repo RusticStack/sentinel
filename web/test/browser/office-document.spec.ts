@@ -16,7 +16,7 @@ const PAGES = [
   "/history/search?repo=acme/app&q=panicked",
   "/history/flaky?repo=acme/app",
   "/organizations",
-  ...["", "/members", "/invitations", "/repositories", "/repositories/add", "/repositories/add?from=git", "/repositories/app", "/repositories/infrastructure", "/repositories/storefront-web", "/secrets", "/secrets?repo=app", "/service-accounts", `/service-accounts/${BOT}`, "/storage", "/storage?edit=app", "/runner", "/activity"].map((section) => `/organizations/acme${section}`),
+  ...["", "/members", "/invitations", "/repositories", "/add-repositories", "/add-repositories/git", "/repositories/app", "/repositories/infrastructure", "/repositories/storefront-web", "/secrets", "/secrets?repo=app", "/service-accounts", `/service-accounts/${BOT}`, "/storage", "/storage?edit=app", "/runner", "/activity"].map((section) => `/organizations/acme${section}`),
   ...["", "/applications", "/registration", "/pools", "/storage", "/audit"].map((section) => `/platform${section}`),
 ];
 

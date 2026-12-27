@@ -127,7 +127,7 @@ function lineOf(need: Need, axis: number, at: number): Line {
       };
     }
     case "refused":
-      return { mark: "warning", title: `GitHub refused ${count(need.count, "result")} of ${need.organization}`, detail: "In the last 24 hours. A pull request may still show an older state.", href: organizationHref(need.organization, "sync") };
+      return { mark: "warning", title: `GitHub refused ${count(need.count, "result")} of ${need.organization}`, detail: "In the last 24 hours. A pull request may still show an older state.", href: organizationHref(need.organization, "repositories") };
     case "slower": {
       const { repository, change_ms, usual_ms, days } = need.of;
       return {

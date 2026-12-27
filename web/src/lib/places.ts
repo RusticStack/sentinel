@@ -32,8 +32,8 @@ export const organizationHref = (slug: string, section: OrganizationSection = ""
   address(`/organizations/${slug}${section && `/${section}`}`, query);
 export const repositoryHref = (slug: string, name: string) => address(`/organizations/${slug}/repositories/${encodeURIComponent(name)}`);
 
-/** `from`: another Git server than GitHub. */
-export const addRepositoriesHref = (slug: string, from?: "git") => address(`/organizations/${slug}/repositories/add`, { from });
+/** Not under the repositories, where one may be called "add". `from`: another Git server than GitHub. */
+export const addRepositoriesHref = (slug: string, from?: "git") => address(`/organizations/${slug}/add-repositories${from ? `/${from}` : ""}`);
 
 export const serviceAccountHref = (slug: string, user: string) => address(`/organizations/${slug}/service-accounts/${user}`);
 

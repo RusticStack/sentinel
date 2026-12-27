@@ -11,7 +11,6 @@ import { InputGroup, InputGroupInput } from "@/components/ui/input-group";
 import { Link } from "@/components/ui/link";
 import { duration } from "@/lib/format";
 import { repositoryHref } from "@/lib/places";
-import { feedHref } from "@/lib/routes";
 import { linksOf } from "./repository-links";
 
 export interface RepositoryRow {
@@ -52,7 +51,7 @@ export function RepositoryTable({ slug, admin, repositories }: { slug: string; a
       head: "Repository",
       width: "md:w-[38%]",
       cell: ({ name }) => (
-        <Link href={repositoryHref(slug, name)} title={name} className="truncate decoration-line-strong hover:underline">
+        <Link href={repositoryHref(slug, name)} title={name} className="-my-1 truncate py-1 decoration-line-strong hover:underline">
           {name}
         </Link>
       ),
@@ -60,11 +59,9 @@ export function RepositoryTable({ slug, admin, repositories }: { slug: string; a
     {
       head: "Last run",
       width: "md:w-36",
-      cell: ({ name, state, last_run_ms }) =>
+      cell: ({ state, last_run_ms }) =>
         last_run_ms ? (
-          <Link href={feedHref({ repo: `${slug}/${name}` })} className="decoration-line-strong hover:text-foreground hover:underline">
-            <Ago ms={last_run_ms} />
-          </Link>
+          <Ago ms={last_run_ms} />
         ) : state === undefined ? null : (
           <span className="text-faint">No run yet</span>
         ),

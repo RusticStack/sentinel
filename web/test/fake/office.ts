@@ -476,7 +476,7 @@ export function handle(state: World, it: Office, { method, parts, query, body, h
       return ok({ enabled: body.enabled, refused: body.enabled ? ["https://github.com/acme/handbook"] : [] });
     }
     if (b === "repos") return repository();
-    if (b === "github" && c !== "installation-url") return admin ? answer(installationRoute(it.sources, state.repositories[a]!, method, c, d, query, body)) : denied();
+    if (b === "github" && c !== "installation-url") return !admin ? denied() : a !== "acme" ? ok({ installations: [], repositories: [], truncated: false }) : answer(installationRoute(it.sources, state.repositories[a]!, method, c, d, query, body));
     if (b === "secrets" || b === "secret-bindings") return secrets();
     if (!admin) return denied();
     if (b === "storage") return ok(it.storage);

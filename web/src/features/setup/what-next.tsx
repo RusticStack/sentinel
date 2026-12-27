@@ -2,6 +2,7 @@ import type { Route } from "next";
 import { Phase } from "@/components/page/phase";
 import { buttonVariants } from "@/components/ui/button";
 import { Link } from "@/components/ui/link";
+import { addRepositoriesHref } from "@/lib/places";
 
 /** What a deployment still needs before its first run, in the order that works. */
 export function WhatNext({ organization }: { organization: string | null }) {
@@ -14,7 +15,7 @@ export function WhatNext({ organization }: { organization: string | null }) {
     },
     { title: "Add a worker", text: "A machine that does the jobs. Until there is one, runs wait in the queue.", href: "/workers/add", action: "Add a worker" },
     organization
-      ? { title: "Add a repository", text: "From GitHub or any other Git server. Its pipeline is the file .sentinel.yml.", href: `/organizations/${encodeURIComponent(organization)}/repositories/add` as Route, action: "Add a repository" }
+      ? { title: "Add a repository", text: "From GitHub or any other Git server. Its pipeline is the file .sentinel.yml.", href: addRepositoriesHref(organization), action: "Add a repository" }
       : { title: "Create an organization", text: "Repositories and their runs belong to one.", href: "/organizations", action: "See organizations" },
   ];
   return (

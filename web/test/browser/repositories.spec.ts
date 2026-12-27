@@ -1,6 +1,7 @@
 import { expect, test } from "./base.ts";
 
 const at = (rest = "") => `/organizations/acme/repositories${rest}`;
+const ADD = "/organizations/acme/add-repositories";
 const table = "table";
 
 test("somebody who administers nothing reads a repository and changes nothing", async ({ page }) => {
@@ -8,7 +9,7 @@ test("somebody who administers nothing reads a repository and changes nothing", 
   await expect(page.getByRole("heading", { name: "app", level: 1 })).toBeVisible();
   await expect(page.getByRole("row", { name: /Give the tests ten minutes/ })).toContainText("line 7: jobs.test: unknown key");
   for (const name of ["Change", "Remove", "Set access"]) await expect(page.getByRole("button", { name, exact: true })).toHaveCount(0);
-  expect((await page.goto(at("/add")))?.status()).toBe(404);
+  expect((await page.goto(ADD))?.status()).toBe(404);
 });
 
 test.describe("as an administrator", () => {
@@ -28,7 +29,7 @@ test.describe("as an administrator", () => {
   });
 
   test("a single one leads to its first pipeline, which becomes a pull request", async ({ page, fake }) => {
-    await page.goto(at("/add"));
+    await page.goto(ADD);
     await page.getByRole("checkbox", { name: /^docs/ }).check();
     await page.getByRole("button", { name: "Add 1 repository" }).click();
     await expect(page.getByRole("heading", { name: "docs", level: 1 })).toBeVisible();
@@ -56,7 +57,7 @@ test.describe("as an administrator", () => {
   });
 
   test("every repository of an account is added, now and later", async ({ page, fake }) => {
-    await page.goto(at("/add"));
+    await page.goto(ADD);
     await page.getByRole("switch", { name: /^Add every repository/ }).click();
     await expect(page.getByText("Every repository of acme is being added.")).toBeVisible();
     await expect(page.getByRole("switch")).toBeChecked();
@@ -64,7 +65,7 @@ test.describe("as an administrator", () => {
   });
 
   test("disconnecting an account says what stops", async ({ page }) => {
-    await page.goto(at("/add"));
+    await page.goto(ADD);
     await page.getByRole("button", { name: "Disconnect acme" }).click();
     const dialog = page.getByRole("alertdialog");
     await expect(dialog).toContainText("Its 2 added repositories stop building at once.");
@@ -74,7 +75,7 @@ test.describe("as an administrator", () => {
   });
 
   test("a repository on another Git server is added by its SSH address", async ({ page, fake }) => {
-    await page.goto(at("/add"));
+    await page.goto(ADD);
     await page.getByRole("link", { name: "Another Git server" }).click();
     await page.getByLabel("Address").fill("git@git.example.test:team/ledger.git");
     await expect(page.getByLabel("Name here")).toHaveValue("ledger");
@@ -101,7 +102,7 @@ test.describe("as an administrator", () => {
   });
 
   test("a name that is taken is told at the field, and a new server needs a platform administrator", async ({ page }) => {
-    await page.goto(at("/add?from=git"));
+    await page.goto(ADD + "/git");
     await page.getByLabel("Address").fill("https://git.example.test/team/app.git");
     await page.getByRole("button", { name: "Add repository" }).click();
     await expect(page.getByLabel("Name here")).toHaveAccessibleDescription(/There is a repository with this name already/);
@@ -137,7 +138,7 @@ test.describe("as an administrator", () => {
 
 test("a platform administrator allows a new Git server beside the ones that are allowed", async ({ page, fake }) => {
   await fake("office", { admin: true, platform: true });
-  await page.goto(at("/add?from=git"));
+  await page.goto(ADD + "/git");
   await page.getByLabel("Address").fill("https://code.example.test/team/ledger.git");
   await page.getByRole("button", { name: "Add repository" }).click();
   await page.getByRole("button", { name: "Allow it and add the repository" }).click();

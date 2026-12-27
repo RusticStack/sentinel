@@ -57,7 +57,7 @@ test("an organization is connected, once GitHub knows the person", async ({ page
   await fake("account", { security: linked });
   await page.goto(back);
   await expect(page.getByRole("heading", { name: "acme-inc is connected" })).toBeVisible();
-  await expect(page.getByRole("link", { name: "Choose repositories" })).toHaveAttribute("href", "/organizations/acme/repositories/add");
+  await expect(page.getByRole("link", { name: "Choose repositories" })).toHaveAttribute("href", "/organizations/acme/add-repositories");
   await page.goto("/setup/github/installed?setup_action=request");
   await expect(page.getByRole("heading", { name: "Waiting for an owner on GitHub" })).toBeVisible();
 });
@@ -67,8 +67,9 @@ test("a connected organization leads to its repositories, and one that GitHub ho
   await fake("account", { app: APP });
   await page.goto("/setup/github");
   const acme = page.getByRole("listitem").filter({ hasText: "acme on GitHub" });
+  await expect(page.getByRole("button", { name: "Install on GitHub for dana" })).toBeVisible();
   await expect(acme).toContainText("2 repositories added");
-  await expect(acme.getByRole("link", { name: "Add repositories to acme" })).toHaveAttribute("href", "/organizations/acme/repositories/add");
+  await expect(acme.getByRole("link", { name: "Add repositories to acme" })).toHaveAttribute("href", "/organizations/acme/add-repositories");
   await fake("break", { match: "/github/installations", times: 2 });
   await page.reload();
   await expect(page.getByText("Its connections could not be read")).toHaveCount(2);
