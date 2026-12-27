@@ -38,7 +38,10 @@ const read = () => second;
 /** The time by the second while `ticking`. Whoever shows it says `suppressHydrationWarning`: the server was earlier. */
 export const useNow = (ticking = true) => useSyncExternalStore(ticking ? subscribe : never, read, onServer ? now : read);
 
-/** A number worked out from the time. The component renders again only when the number changes. */
-export function useOverTime(work: (now: number) => number, ticking = true) {
-  return useSyncExternalStore(ticking ? subscribe : never, () => work(second), () => work(onServer ? now() : second));
+/**
+ * A number worked out from the time. The component renders again only when the number changes. Where it decides which
+ * words or elements there are, `first` is the time the server read the page at: both then write the same.
+ */
+export function useOverTime(work: (now: number) => number, ticking = true, first?: number) {
+  return useSyncExternalStore(ticking ? subscribe : never, () => work(second), () => work(first ?? (onServer ? now() : second)));
 }

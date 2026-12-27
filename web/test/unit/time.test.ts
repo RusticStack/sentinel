@@ -43,7 +43,7 @@ test("a silhouette counts what ran at once, and a short job is seen", () => {
     ["never", "skipped", null, null, null, null],
     ["open", "running", 0, 70, 71, null],
   ]);
-  const { rest, apart } = busyAtOnce(lanes, 100, 10, 100, ({ look }) => look === "failed");
+  const [rest, apart] = busyAtOnce(lanes, 100, 10, 100, 2, ({ look }) => (look === "failed" ? 1 : 0));
   assert.deepEqual(rest, [1, 1, 1, 1, 1, 0, 0, 1, 1, 2]);
   assert.deepEqual(apart, [0, 0, 0, 0, 1, 1, 1, 1, 0, 0]);
   assert.equal(outline([1, 1, 0, 2], [0, 0, 0, 1], 3), "M0 3H2V2H0ZM3 2H4V0H3Z");

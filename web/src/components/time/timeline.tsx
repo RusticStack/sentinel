@@ -1,17 +1,19 @@
 "use client";
-import { type ReactNode, useMemo, useState } from "react";
+import { type CSSProperties, type ReactNode, useMemo, useState } from "react";
 import type { AttemptId, AttemptSteps, Job, Pipeline, Run } from "@/api/types";
 import { LiveGlyph, StateGlyph } from "@/components/state";
 import { Button } from "@/components/ui/button";
 import { ChevronRightIcon, RotateCcwIcon, XIcon } from "@/components/ui/icons";
 import { Link } from "@/components/ui/link";
 import { overUsual } from "@/features/runs/compare";
+import { useOverTime } from "@/lib/clock";
 import { clock, count, duration, NONE } from "@/lib/format";
 import { logHref } from "@/lib/routes";
-import { isFailure, isLive, stateLabel, TONE } from "@/lib/states";
+import { isFailure, isLive, isOver, stateLabel, TONE } from "@/lib/states";
 import { cn } from "@/lib/utils";
 import { axisFor, place } from "./axis";
 import { Elapsed } from "./elapsed";
+import { forecast, type Plan } from "./forecast";
 import { WAIT_MS } from "./lanes";
 import { type Bar, type Filter, isBad, neededBy, PAGE, type Row, rowsOf, type Span, visible } from "./rows";
 import { AxisGrid, Ruler } from "./ruler";
@@ -22,6 +24,16 @@ import { TreeGrid, TreeGridRow, type TreeRow, useStop } from "./tree-grid";
 const JOB_PX = 36;
 const SPAN_PX = 26;
 const heightOf = (row: Row) => (row.kind === "span" ? SPAN_PX : JOB_PX);
+
+/**
+ * About how wide a name is with all that stands before it. Worked out from its letters and not measured, so that the
+ * server draws the same columns and none of them moves while a run goes on.
+ */
+function widthOf(row: Row): number {
+  if (row.kind === "group") return Math.max(74 + 7.8 * row.name.length + 130, ...row.children!.map(widthOf));
+  if (row.kind !== "job") return 0;
+  return row.cell ? 98 + 6.6 * row.label.length : 74 + 7.8 * row.label.length + (row.job.fence > 1 ? 66 : 0);
+}
 
 const COLUMNS = "grid grid-cols-[minmax(0,1fr)_auto] md:grid-cols-[var(--name)_minmax(0,1fr)_var(--time)] md:items-center";
 /** Where the axis is: beside the names, and on a phone under them. */
@@ -55,6 +67,11 @@ export function Timeline({ run, pipeline, steps, filter, length, live, open: fir
   const rows = visible(tree, opened);
   const needed = useMemo(() => neededBy(run, pipeline), [run, pipeline]);
   const axis = axisFor([length / 1.02]);
+  const goes = !isOver(run.state);
+  // In few steps, so that what is late or waits for a worker does not creep.
+  const grain = axis.axis / 40;
+  const at = useOverTime((now) => (goes ? Math.ceil((now - run.queued_ms) / grain) * grain : 0), goes);
+  const plans = useMemo(() => (goes ? forecast(run, pipeline, at) : null), [goes, run, pipeline, at]);
 
   const middle = new Map<string, number>();
   let y = 0;
@@ -70,6 +87,7 @@ export function Timeline({ run, pipeline, steps, filter, length, live, open: fir
     return [...(before ? of(before.job.id, before.at) : []), ...[...needed].flatMap(([id, { job: need, at }]) => (need.id === job.id ? of(id, at) : []))];
   };
 
+  const wide = useMemo(() => Math.max(...rowsOf(run, pipeline, steps).map(widthOf)), [run, pipeline, steps]);
   const byValue = new Map(rows.map((row) => [row.value, row]));
   const lines: TreeRow[] = placed(tree, opened);
 
@@ -93,11 +111,13 @@ export function Timeline({ run, pipeline, steps, filter, length, live, open: fir
       rows={lines}
       onToggle={toggle}
       onEnter={enter}
-      className={cn("[--time:4.5rem]", tree.some(({ kind }) => kind === "group") ? "[--name:14rem] lg:[--name:20.75rem]" : "[--name:11rem] lg:[--name:14.5rem]")}
+      style={{ "--longest": `${wide}px` } as CSSProperties}
+      className="[--name:clamp(11rem,var(--longest),15rem)] [--time:4.5rem] lg:[--name:clamp(14.5rem,var(--longest),20.5rem)]"
     >
       <div role="row" className={cn(COLUMNS, "@container sticky top-(--sticky-top) z-10 h-7 border-b bg-well text-2xs text-faint")}>
         <div role="columnheader" className="pl-(--gutter) max-md:sr-only">Job</div>
-        <div role="columnheader" aria-label="Timeline" className="h-full max-md:col-span-2 max-md:mx-(--gutter)">
+        <div role="columnheader" className="h-full max-md:col-span-2 max-md:mx-(--gutter)">
+          <span className="sr-only">Timeline</span>
           <Ruler {...axis} />
         </div>
         <div role="columnheader" className="pr-(--gutter) text-right max-md:sr-only">Time</div>
@@ -111,7 +131,7 @@ export function Timeline({ run, pipeline, steps, filter, length, live, open: fir
           if (row.kind === "span") return <SpanRow key={row.value} line={line} row={row} span={row.span} run={run} axis={axis.axis} />;
           if (row.kind === "more") return <MoreRow key={row.value} line={line} left={row.left} />;
           if (row.kind === "group") return <GroupRow key={row.value} line={line} row={row} axis={axis.axis} since={live ? run.queued_ms : null} />;
-          return <JobRow key={row.value} line={line} row={row} run={run} axis={axis.axis} lines={linesOf(row.job)} onRerun={onRerun} onCancel={onCancel} />;
+          return <JobRow key={row.value} line={line} row={row} run={run} axis={axis.axis} at={at} plan={plans?.get(row.job.id)} lines={linesOf(row.job)} onRerun={onRerun} onCancel={onCancel} />;
         })}
         <div aria-hidden="true" className={cn(AXIS, "pointer-events-none overflow-x-clip max-md:hidden")}>
           {run.usual_ms !== null && run.usual_ms <= axis.axis ? <span className="absolute inset-y-0 border-l border-dashed border-muted-foreground/60" style={{ left: place(run.usual_ms, axis.axis) }} /> : null}
@@ -168,14 +188,15 @@ const TIME = "pr-(--gutter) text-right whitespace-nowrap max-md:leading-9";
 /** On a phone the bar has a line of its own under the name. */
 const BAR = "relative max-md:order-last max-md:col-span-2 max-md:mx-(--gutter)";
 
-function JobRow({ line, row, run, axis, lines, onRerun, onCancel }: { line: TreeRow; row: Row & { kind: "job" }; run: Run; axis: number; lines: { id: string; at: number; by: number }[]; onRerun?: (job: Job) => void; onCancel?: (job: Job) => void }) {
+function JobRow({ line, row, run, axis, at, plan, lines, onRerun, onCancel }: { line: TreeRow; row: Row & { kind: "job" }; run: Run; axis: number; /** The present, in large steps. */ at: number; plan: Plan | undefined; lines: { id: string; at: number; by: number }[]; onRerun?: (job: Job) => void; onCancel?: (job: Job) => void }) {
   const { job, bar, label, cell, note, children } = row;
   const stop = useStop(line.value);
   const bad = isFailure(job.state);
   const live = isLive(job.state) && bar.start !== null;
   const since = run.queued_ms + (bar.start ?? 0);
   const took = bar.end !== null && bar.start !== null ? bar.end - bar.start : null;
-  const over = job.state === "passed" ? overUsual(took, job.usual_ms) : null;
+  const late = useOverTime((now) => (live && overUsual(now - since, job.usual_ms) !== null ? 1 : 0), live) === 1;
+  const over = late || (job.state === "passed" && overUsual(took, job.usual_ms) !== null);
   const act = job.terminal ? onRerun && job.attempt && !["passed", "skipped"].includes(job.state) && (() => onRerun(job)) : onCancel && !job.cancel_requested && (() => onCancel(job));
   return (
     <TreeGridRow row={line} className={cn(ROW, COLUMNS, "min-h-9 cursor-default md:h-9")}>
@@ -216,13 +237,18 @@ function JobRow({ line, row, run, axis, lines, onRerun, onCancel }: { line: Tree
       </div>
       <div role="gridcell" className={cn(BAR, note ? "max-md:-mt-2 max-md:mb-1.5 max-md:h-5" : "max-md:mb-2.5 max-md:h-2", "md:h-full")}>
         {note ? null : <span className="sr-only">{said(row)}</span>}
-        {note ? <span className="absolute inset-0 flex items-center text-xs text-faint max-md:pl-11 md:pl-2"><span className="truncate">{note}</span></span> : <JobBar bar={bar} run={run} axis={axis} />}
+        {plan || !note ? <JobBar bar={bar} plan={plan} run={run} axis={axis} at={at} beside={note !== null} /> : null}
+        {note ? (
+          <span className="absolute inset-0 flex items-center text-xs text-faint max-md:pl-11 md:right-(--right) md:left-(--left) md:px-2" style={plan ? beside(plan, axis) : ({ "--left": 0, "--right": 0 } as CSSProperties)}>
+            <span title={note} className="truncate">{note}</span>
+          </span>
+        ) : null}
         {lines.map(({ id, at, by }) => (
           <span key={id} aria-hidden="true" className="pointer-events-none absolute z-5 w-px bg-muted-foreground opacity-0 group-focus-within/row:opacity-100 group-hover/row:opacity-100 max-md:hidden" style={{ left: place(at, axis), height: Math.abs(by), ...(by < 0 ? { bottom: "50%" } : { top: "50%" }) }} />
         ))}
       </div>
-      <div role="gridcell" className={cn(TIME, bad ? cn("font-medium", TONE[bar.look]) : live ? "text-live" : over ? "text-warn" : took === null ? "text-faint" : "")} title={job.usual_ms !== null && took !== null ? `Usually ${clock(job.usual_ms)}` : undefined}>
-        {live ? <Elapsed since={since} /> : took === null ? <Unknown state={job.state} /> : clock(took)}
+      <div role="gridcell" className={cn(TIME, bad ? cn("font-medium", TONE[bar.look]) : over ? "text-warn" : live ? "text-live" : took === null ? "text-faint" : "")} title={job.usual_ms !== null && (took !== null || !job.terminal) ? `Usually ${clock(job.usual_ms)}` : undefined}>
+        {live ? <Elapsed since={since} /> : took !== null ? clock(took) : plan ? <><span className="sr-only">Usually </span>{clock(plan.to - plan.from)}</> : <Unknown state={job.state} />}
       </div>
     </TreeGridRow>
   );
@@ -256,19 +282,26 @@ const Indicator = () => (
 
 const span = (from: number, to: number, axis: number) => ({ left: place(from, axis), width: `max(2px, ${place(to, axis)} - ${place(from, axis)})` });
 
-/** A bar is its setup, its steps and what followed them, and before it the wait for a worker. */
-function JobBar({ bar: { look, ready, start, work, wrap, end }, run, axis }: { bar: Bar; run: Run; axis: number }) {
-  const pieces: [number, number, string][] = [];
+/** The larger room before or after a planned bar, for a note. */
+const beside = ({ from, to }: Plan, axis: number) => {
+  const before = from >= axis - to;
+  return { "--left": before ? 0 : place(to, axis), "--right": before ? `calc(100% - ${place(from, axis)})` : 0 } as CSSProperties;
+};
+
+/** A bar is its setup, its steps and what followed them, before it the wait for a worker, and under it the plan. */
+function JobBar({ bar: { look, ready, start, work, wrap, end }, plan, run, axis, at, beside }: { bar: Bar; plan: Plan | undefined; run: Run; axis: number; at: number; /** A note has the only line of a phone. */ beside: boolean }) {
+  const pieces: [from: number, to: number, look: string, name: string][] = [];
   if (start !== null && end !== null) {
-    if (work !== null && work > start) pieces.push([start, work, "bg-trace-dim"]);
+    if (work !== null && work > start) pieces.push([start, work, "bg-trace-dim", "Setup and caches"]);
     const over = wrap ?? end;
-    pieces.push([work ?? start, over, look === "infra" ? "bg-warn" : isBad(look) ? "bg-fail" : look === "canceled" ? "hatch" : "bg-trace"]);
-    if (end > over) pieces.push([over, end, "bg-trace-dim"]);
+    pieces.push([work ?? start, over, look === "infra" ? "bg-warn" : isBad(look) ? "bg-fail" : look === "canceled" ? "hatch" : "bg-trace", work === null ? "Setup" : "Steps"]);
+    if (end > over) pieces.push([over, end, "bg-trace-dim", "Caches and artifacts"]);
   }
   return (
     <>
       {run.usual_ms !== null && run.usual_ms <= axis ? <span className="absolute -inset-y-1 w-px bg-line-strong md:hidden" style={{ left: place(run.usual_ms, axis) }} /> : null}
-      {ready !== null && (start === null || start - ready > WAIT_MS) ? <span className="dotted-line absolute inset-y-0" style={start === null ? { left: place(ready, axis), right: 0 } : span(ready, start, axis)} /> : null}
+      {ready !== null && (start === null || start - ready > WAIT_MS) ? <span title={start === null ? "Waiting" : `Waiting ${clock(start - ready)}`} className="dotted-line absolute inset-y-0" style={span(ready, start ?? Math.max(ready, at), axis)} suppressHydrationWarning /> : null}
+      {plan ? <span className={cn("absolute inset-y-0 rounded-sm bg-trace-dim/55 md:inset-y-3", beside ? "max-md:hidden" : "")} style={span(plan.from, plan.to, axis)} suppressHydrationWarning /> : null}
       {start !== null && end === null ? (
         <span className="absolute inset-y-0 right-0 overflow-hidden rounded-sm md:inset-y-3" style={{ left: place(start, axis) }}>
           <RunningBar since={run.queued_ms + start} span={axis - start} />
@@ -276,8 +309,8 @@ function JobBar({ bar: { look, ready, start, work, wrap, end }, run, axis }: { b
       ) : null}
       {pieces.length ? (
         <span className="absolute inset-y-0 flex gap-px overflow-hidden rounded-sm md:inset-y-3" style={span(start!, end!, axis)}>
-          {pieces.map(([from, to, look]) => (
-            <span key={from} className={cn("h-full min-w-px", look)} style={{ flex: `${Math.max(1, to - from)} 0 0` }} />
+          {pieces.map(([from, to, look, name]) => (
+            <span key={from} title={`${name} ${clock(to - from)}`} className={cn("h-full min-w-px", look)} style={{ flex: `${Math.max(1, to - from)} 0 0` }} />
           ))}
         </span>
       ) : null}
@@ -354,7 +387,7 @@ function SpanRow({ line, row, span: { kind, name, from, to, outcome, parts = [] 
           </>
         )}
       </div>
-      <div role="gridcell" className={cn(TIME, bad ? "text-fail" : "text-faint")}>{from !== null && to !== null ? clock(to - from) : <Unknown state={never ? "skipped" : ""} />}</div>
+      <div role="gridcell" className={cn("pr-(--gutter) text-right leading-6.5 whitespace-nowrap", bad ? "text-fail" : "text-faint")}>{from !== null && to !== null ? clock(to - from) : <Unknown state={never ? "skipped" : ""} />}</div>
     </TreeGridRow>
   );
 }

@@ -11,7 +11,7 @@ test("the sidebar says what runs, what is stuck and how the repositories do", as
   const bar = page.getByRole("complementary", { name: "Sidebar" });
   await expect(bar.getByRole("link", { name: /^Runs \d+ running$/ })).toHaveAttribute("aria-current", "page");
   await expect(bar.getByRole("link", { name: /^Queue \d+ that will not start by themselves$/ })).toBeVisible();
-  await expect(bar.getByRole("region", { name: "Repositories" }).getByRole("link", { name: /storefront-web/ })).toBeVisible();
+  await expect(bar.getByRole("list", { name: "Repositories" }).getByRole("link", { name: /storefront-web/ })).toBeVisible();
   await bar.getByRole("link", { name: /storefront-web/ }).click();
   await expect(page).toHaveURL("/runs?repository=acme%2Fstorefront-web");
   await expect(page.getByRole("heading", { level: 1 })).toHaveText("acme/storefront-web");
@@ -23,7 +23,7 @@ test("the frame stands although the sidebar's reads fail", async ({ page, fake }
   await page.goto("/runs");
   await expect(page.locator("main li[data-run]").first()).toBeVisible();
   await expect(page.getByText("Cores busy")).toHaveCount(0);
-  await expect(page.getByRole("region", { name: "Repositories" })).toHaveCount(0);
+  await expect(page.getByRole("list", { name: "Repositories" })).toHaveCount(0);
 });
 
 test("the sidebar folds, and stays so from the first byte", async ({ page }) => {

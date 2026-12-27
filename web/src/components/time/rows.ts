@@ -1,6 +1,7 @@
 /** What the timeline of a run shows, worked out from the run: rows, the time each covers, and what they waited for. */
 import type { AttemptId, AttemptSteps, Job, Pipeline, Run, StepOutcome } from "@/api/types.ts";
 import { cellOf, MATRIX } from "../../features/runs/failures.ts";
+import { listed } from "../../features/runs/names.ts";
 import { type Look, isFailure, isLive, isOver, lookOf } from "../../lib/states.ts";
 import type { Lane } from "./lanes.ts";
 
@@ -79,10 +80,8 @@ export function heldBy(job: Job, run: Run, pipeline: Pipeline | null): string[] 
   return [...new Set(held.map((name, i) => (groups.filter((group) => group === groups[i]).length >= MATRIX ? groups[i]! : name)))];
 }
 
-const listed = (names: string[]) => (names.length > 3 ? `${names.slice(0, 2).join(", ")} and ${names.length - 2} more` : names.join(", ").replace(/, ([^,]*)$/, " and $1"));
-
-/** Why there is no bar. */
-function noteOf(job: Job, bar: Bar, run: Run, pipeline: Pipeline | null): string | null {
+/** Why a job has not begun, or never will. */
+export function noteOf(job: Job, bar: Bar, run: Run, pipeline: Pipeline | null): string | null {
   if (bar.start !== null) return null;
   const held = heldBy(job, run, pipeline);
   if (job.state === "blocked") return held.length ? `Waits for ${listed(held)}` : "Waits for other jobs";

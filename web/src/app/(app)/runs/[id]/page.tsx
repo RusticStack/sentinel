@@ -8,6 +8,8 @@ import { TopBar } from "@/components/shell/top-bar";
 import { readExcerpt } from "@/features/runs/excerpt";
 import { failureGroups } from "@/features/runs/failures";
 import { titleOf } from "@/features/runs/names";
+import { slotsOf } from "@/features/runs/slots";
+import { readTail } from "@/features/runs/tail";
 import { shortId } from "@/lib/format";
 import { runsHref } from "@/lib/routes";
 import { stateLabel } from "@/lib/states";
@@ -53,5 +55,8 @@ export default async function RunPage({ params }: PageProps<"/runs/[id]">) {
   }
   const reason = run.value.finished ? failureGroups(run.value.run.jobs)[0]?.reason : null;
   const excerpt = reason ? late(readExcerpt(read, reason).then((lines) => ({ lines }))) : null;
-  return <RunView key={id} initial={run.value} details={await details} excerpt={excerpt && reason ? { ...(await excerpt), of: reason.attempt } : null} />;
+  const running = run.value.finished ? [] : slotsOf(run.value.run.jobs, []).flatMap((slot) => run.value.run.jobs.find((job) => job.id === slot)?.attempt ?? []);
+  // What is late here the browser reads for itself: it has a place, and is out of date when it comes.
+  const tails = running.length ? (await late(Promise.all(running.map(async (attempt) => [attempt, await readTail(read, attempt)] as const)))).now : null;
+  return <RunView key={id} initial={run.value} tails={Object.fromEntries(tails ?? [])} details={await details} excerpt={excerpt && reason ? { ...(await excerpt), of: reason.attempt } : null} />;
 }

@@ -1,5 +1,5 @@
 "use client";
-import { createContext, type KeyboardEvent, type MouseEvent, type ReactNode, use, useRef, useState } from "react";
+import { createContext, type CSSProperties, type KeyboardEvent, type MouseEvent, type ReactNode, use, useRef, useState } from "react";
 
 /* Not UI SDK's Waterfall, whose core alone is a tenth of what the page may load. */
 
@@ -19,7 +19,7 @@ export interface TreeRow {
  * Rows that open and close, with one tab stop: the arrow keys go up and down, right opens or enters, left closes or
  * leaves, Home and End go to the ends. A click anywhere but on a control toggles a row; Enter does what `onEnter` does.
  */
-export function TreeGrid({ label, rows, onToggle, onEnter, className, children }: { label: string; rows: TreeRow[]; onToggle: (value: string) => void; onEnter: (value: string) => void; className?: string; children: ReactNode }) {
+export function TreeGrid({ label, rows, onToggle, onEnter, className, style, children }: { label: string; rows: TreeRow[]; onToggle: (value: string) => void; onEnter: (value: string) => void; className?: string; style?: CSSProperties; children: ReactNode }) {
   const [current, setCurrent] = useState<string | null>(null);
   const grid = useRef<HTMLDivElement>(null);
   const stop = rows.some(({ value }) => value === current) ? current : (rows[0]?.value ?? null);
@@ -70,6 +70,7 @@ export function TreeGrid({ label, rows, onToggle, onEnter, className, children }
         if (row) setCurrent(row.dataset.value!);
       }}
       className={className}
+      style={style}
     >
       <Current value={stop}>{children}</Current>
     </div>
