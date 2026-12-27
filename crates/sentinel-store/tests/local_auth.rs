@@ -714,3 +714,33 @@ fn the_cookie_and_csrf_policy_binds_a_state_change_to_its_own_session() {
     issued.session.expose(&mut cookie_value);
     assert!(!cookie::csrf_accepted(&session.csrf, Some(&cookie_value)));
 }
+
+#[test]
+fn a_session_notes_the_day_it_began_and_each_day_it_goes_on() {
+    const DAY: i64 = 86_400_000;
+    let (_dir, store) = store();
+    local_auth::bootstrap(&store, "root", "Root", PASSWORD, at(0)).unwrap();
+    let day = || {
+        store
+            .read(|c| {
+                c.query_row("SELECT last_here_day FROM users", [], |r| {
+                    r.get::<_, Option<i64>>(0)
+                })
+                .map_err(Error::from)
+            })
+            .unwrap()
+    };
+    assert_eq!(day(), None);
+    let policy = Policy::default();
+    let begins = 3 * DAY - 60_000;
+    let issued = accept(local_auth::login(&store, "root", PASSWORD, policy, at(begins)).unwrap());
+    assert_eq!(day(), Some(2));
+    local_auth::refresh(&store, &issued.session, policy, at(3 * DAY + 60_000)).unwrap();
+    assert_eq!(day(), Some(3));
+    // A clock that went back takes nothing back, and a session that is over says nothing.
+    local_auth::refresh(&store, &issued.session, policy, at(begins)).unwrap();
+    assert_eq!(day(), Some(3));
+    local_auth::logout(&store, &issued.session, at(3 * DAY + 70_000)).unwrap();
+    local_auth::refresh(&store, &issued.session, policy, at(4 * DAY)).unwrap();
+    assert_eq!(day(), Some(3));
+}

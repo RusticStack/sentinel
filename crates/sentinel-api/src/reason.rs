@@ -12,6 +12,7 @@ use sentinel_store::{
 };
 use serde::Serialize;
 
+use crate::error_line;
 use crate::evidence::{LogScope, Reports, log_reports, sha256_hex, step_outcome_name};
 
 const MAX_MESSAGE_BYTES: usize = 512;
@@ -20,8 +21,8 @@ const MAX_TEXT_BYTES: usize = 1024;
 const PAGE_BYTES: u64 = 4 << 20;
 const PAGE_SCAN_BYTES: u64 = 16 << 20;
 const PAGE_FRAMES: usize = 64 << 10;
-/// Without a recognised error, the last lines of the step.
-const LAST_LINES: usize = 8;
+/// Where a line that states an error is looked for when no matcher knows the output: the last lines of the step.
+const LAST_LINES: usize = 20;
 const LAST_BYTES: usize = 64 << 10;
 
 #[derive(Serialize)]
@@ -36,6 +37,7 @@ struct Failure<'a> {
     values: Vec<LabeledValue>,
     log_seq: Option<u64>,
     log_line: Option<u64>,
+    end_line: Option<u64>,
     group: String,
 }
 
@@ -83,6 +85,7 @@ pub(crate) fn of(
         values: Vec::new(),
         log_seq: None,
         log_line: None,
+        end_line: None,
         group: String::new(),
     };
     match failed {
@@ -119,6 +122,10 @@ pub(crate) fn of(
                         first_error(queued, page, step)
                     })
                     .flatten();
+                let mut ends = ending(&page.frames);
+                if !matches!(record.outcome, StepOutcome::Failed { .. }) {
+                    ends.error = None;
+                }
                 let at = match stated {
                     Some(diagnostic) => {
                         let at = diagnostic
@@ -128,11 +135,14 @@ pub(crate) fn of(
                         state(&mut out, diagnostic);
                         at
                     }
-                    None => last_words(&page.frames),
+                    None => ends.error,
                 };
                 if let Some((seq, offset)) = at {
                     out.log_seq = Some(seq);
                     out.log_line = line_of(logs, queued, page, seq, offset);
+                }
+                if let Some((seq, offset)) = ends.last {
+                    out.end_line = line_of(logs, queued, page, seq, offset);
                 }
             }
         }
@@ -217,8 +227,16 @@ fn shown(text: &str, max: usize) -> String {
     text[..text.floor_char_boundary(max)].to_owned()
 }
 
-/// The last of the step's last lines with "error" in it, else its last line, as a frame and an offset in it.
-fn last_words(frames: &[Frame]) -> Option<(u64, usize)> {
+/// Places in the log, each a frame and an offset in it.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Ending {
+    /// The line that states the error; `None` when no line does.
+    error: Option<(u64, usize)>,
+    /// The last line that is not blank.
+    last: Option<(u64, usize)>,
+}
+
+fn ending(frames: &[Frame]) -> Ending {
     let mut first = frames.len();
     let mut held = 0;
     while first > 0 && held < LAST_BYTES {
@@ -232,9 +250,8 @@ fn last_words(frames: &[Frame]) -> Option<(u64, usize)> {
         bytes.extend_from_slice(&frame.bytes);
     }
     let mut end = bytes.len();
-    let mut last = None;
+    let (mut last, mut cause, mut consequence) = (None, None, None);
     let mut seen = 0;
-    let mut found = None;
     while end > 0 && seen < LAST_LINES {
         let start = bytes[..end - 1]
             .iter()
@@ -247,17 +264,23 @@ fn last_words(frames: &[Frame]) -> Option<(u64, usize)> {
         }
         seen += 1;
         last = last.or(Some(start));
-        if line
-            .windows(5)
-            .any(|word| word.eq_ignore_ascii_case(b"error"))
-        {
-            found = Some(start);
-            break;
+        match error_line::of(line) {
+            Some(error_line::States::Cause) => {
+                cause = Some(start);
+                break;
+            }
+            Some(error_line::States::Consequence) => consequence = consequence.or(Some(start)),
+            None => {}
         }
     }
-    let at = found.or(last)?;
-    let (start, seq) = starts[starts.partition_point(|(start, _)| *start <= at) - 1];
-    Some((seq, at - start))
+    let place = |at: usize| {
+        let (start, seq) = starts[starts.partition_point(|(start, _)| *start <= at) - 1];
+        (seq, at - start)
+    };
+    Ending {
+        error: cause.or(consequence).map(place),
+        last: last.map(place),
+    }
 }
 
 /// The 1-based line of a byte, counted as every log answer counts them.
@@ -327,15 +350,43 @@ mod tests {
     }
 
     #[test]
-    fn an_unrecognised_failure_points_at_its_last_error_or_its_last_line() {
-        let at = |frames: &[Frame]| last_words(frames);
-        assert_eq!(at(&[]), None);
-        assert_eq!(at(&[frame(1, "\n \n")]), None);
-        assert_eq!(at(&[frame(1, "one\ntwo\n"), frame(2, "\n")]), Some((1, 4)));
-        // Split over frames, and more than eight lines from the end.
+    fn the_line_that_states_the_error_is_told_from_where_the_output_stopped() {
+        let at = |frames: &[Frame]| {
+            let ending = ending(frames);
+            (ending.error, ending.last)
+        };
+        assert_eq!(at(&[]), (None, None));
+        assert_eq!(at(&[frame(1, "\n \n")]), (None, None));
+        assert_eq!(
+            at(&[frame(1, "one\ntwo\n"), frame(2, "\n")]),
+            (None, Some((1, 4)))
+        );
+        // Split over frames.
         let split = [frame(3, "fine\nER"), frame(4, "ROR: no space\nbye\n")];
-        assert_eq!(at(&split), Some((3, 5)));
-        let far = [frame(1, "error\n"), frame(2, "1\n2\n3\n4\n5\n6\n7\n8\n")];
-        assert_eq!(at(&far), Some((2, 14)));
+        assert_eq!(at(&split), (Some((3, 5)), Some((4, 14))));
+        // The cause is told from what follows from it, wherever that stands.
+        let made = [frame(
+            1,
+            "sh: 1: pnpm: not found\nmake: *** [Makefile:12: test] Error 127\n",
+        )];
+        assert_eq!(at(&made), (Some((1, 0)), Some((1, 23))));
+        // Too far from the end to be why the step ended.
+        let far = [
+            frame(1, "error: x\n"),
+            frame(2, &"still going\n".repeat(20)),
+        ];
+        assert_eq!(at(&far), (None, Some((2, 19 * 12))));
+    }
+
+    #[test]
+    fn one_line_without_an_end_costs_no_more_than_the_part_that_is_read() {
+        let long = frame(1, &"error".repeat(1 << 20));
+        assert_eq!(
+            ending(&[long]),
+            Ending {
+                error: None,
+                last: Some((1, 0))
+            }
+        );
     }
 }

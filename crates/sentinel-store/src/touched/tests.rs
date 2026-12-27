@@ -97,6 +97,7 @@ const QUIET_COLUMNS: &[(&str, &[&str])] = &[
             "email",
             "email_verified_ms",
             "auto_join_gen",
+            "last_here_day",
         ],
     ),
     (

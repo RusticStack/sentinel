@@ -12,6 +12,7 @@ use sentinel_store::{
     runs,
     tenancy::{self, PoolKind},
     tokens::{self, Grant},
+    views,
 };
 
 const NOW: UnixMillis = UnixMillis(1_000);
@@ -576,4 +577,140 @@ fn pool_access_is_ownership_or_an_explicit_grant_and_never_crosses_tenants() {
     ] {
         assert!(events.contains(&expected), "{expected:?} missing");
     }
+}
+
+#[test]
+fn what_a_member_is_said_to_be_able_to_do_is_what_every_check_lets_them_do() {
+    let f = fixture();
+    let admin = Principal::new(f.root, P::ALL, None, None);
+    let (acme, repo, dev) = (f.acme, f.repo, f.dev);
+    let bits = [P::READ, P::RUN, P::WRITE_SECRETS];
+    f.store
+        .writer()
+        .write(move |tx| auth::set_membership(tx, admin, acme, f.root, Role::TenantAdmin))
+        .unwrap();
+    for role in [Role::Reader, Role::Operator, Role::TenantAdmin] {
+        for grant in 0..8u8 {
+            let grant = P::from_bits(grant).unwrap();
+            f.store
+                .writer()
+                .write(move |tx| {
+                    auth::set_membership(tx, admin, acme, dev, role)?;
+                    auth::set_repo_grant(tx, admin, repo, dev, grant)
+                })
+                .unwrap();
+            for active in [false, true] {
+                f.store
+                    .writer()
+                    .write(move |tx| {
+                        tx.execute(
+                            "UPDATE users SET active = ?2 WHERE id = ?1",
+                            rusqlite::params![dev.as_bytes(), active],
+                        )?;
+                        Ok(())
+                    })
+                    .unwrap();
+                let whoever = Principal::new(dev, P::ALL, None, None);
+                let may = f
+                    .store
+                    .read(|c| {
+                        Ok(bits
+                            .into_iter()
+                            .filter(|bit| auth::require_repo(c, whoever, repo, *bit).is_ok())
+                            .fold(P::NONE, P::union))
+                    })
+                    .unwrap();
+                let (of_repo, (_, of_member)) = f
+                    .store
+                    .read(|c| {
+                        Ok((
+                            views::repo_members(c, admin, acme, repo, None, 100)?,
+                            views::member_repos(c, admin, acme, dev, None, 100)?,
+                        ))
+                    })
+                    .unwrap();
+                let listed = of_repo.iter().find(|m| m.user == dev).map(|m| &m.access);
+                assert_eq!(listed, of_member.first().map(|(_, access)| access));
+                let told = listed.map_or(P::NONE, |access| access.may);
+                assert_eq!(told, may, "{role:?} {grant:?} active={active}");
+                assert_eq!(listed.map_or(P::NONE, |access| access.granted), grant);
+            }
+        }
+    }
+}
+
+#[test]
+fn who_may_use_a_repository_is_for_administrators_and_for_the_person() {
+    let f = fixture();
+    let admin = Principal::new(f.root, P::ALL, None, None);
+    let (acme, repo, dev, root) = (f.acme, f.repo, f.dev, f.root);
+    f.store
+        .writer()
+        .write(move |tx| {
+            auth::set_membership(tx, admin, acme, root, Role::TenantAdmin)?;
+            auth::set_membership(tx, admin, acme, dev, Role::Operator)?;
+            auth::set_repo_grant(tx, admin, repo, dev, P::READ)
+        })
+        .unwrap();
+    let whoever = Principal::new(dev, P::ALL, None, None);
+    let read = |who, user| {
+        f.store
+            .read(|c| views::member_repos(c, who, acme, user, None, 100))
+    };
+    assert_eq!(read(whoever, dev).unwrap().1.len(), 1);
+    assert!(matches!(read(whoever, root), Err(Error::Forbidden)));
+    assert!(matches!(
+        f.store
+            .read(|c| views::repo_members(c, whoever, acme, repo, None, 100)),
+        Err(Error::Forbidden)
+    ));
+    // Somebody who is no member any more has nothing to read, about themselves either.
+    f.store
+        .writer()
+        .write(move |tx| auth::remove_membership(tx, admin, acme, dev, at(2_000)))
+        .unwrap();
+    assert!(matches!(read(whoever, dev), Err(Error::NotFound)));
+}
+
+#[test]
+fn an_administrator_sees_when_a_member_was_last_here_and_who_has_a_second_factor() {
+    let f = fixture();
+    let admin = Principal::new(f.root, P::ALL, None, None);
+    let (acme, dev, bot) = (f.acme, f.dev, f.bot);
+    let of = |user| {
+        let members = f
+            .store
+            .read(|c| views::members(c, admin, acme, None, 100))
+            .unwrap();
+        let member = members.into_iter().find(|m| m.user == user).unwrap();
+        (member.last_here, member.second_factor)
+    };
+    assert_eq!(of(dev), (None, Some(false)));
+    assert_eq!(of(bot), (None, None), "a service account never signs in");
+    let seed = |confirmed: Option<i64>| {
+        f.store
+            .writer()
+            .write(move |tx| {
+                tx.execute(
+                    "UPDATE users SET last_here_day = 20814 WHERE id = ?1",
+                    [dev.as_bytes()],
+                )?;
+                tx.execute(
+                    "INSERT INTO mfa_totp(user_id, sealed_seed, created_ms, confirmed_ms)
+                     VALUES(?1, zeroblob(32), 1, ?2)
+                     ON CONFLICT(user_id) DO UPDATE SET confirmed_ms = excluded.confirmed_ms",
+                    rusqlite::params![dev.as_bytes(), confirmed],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+    };
+    seed(None);
+    assert_eq!(
+        of(dev),
+        (Some("2026-12-27".into()), Some(false)),
+        "a factor that was never confirmed protects nothing"
+    );
+    seed(Some(2));
+    assert_eq!(of(dev).1, Some(true));
 }

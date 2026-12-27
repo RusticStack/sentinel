@@ -1,3 +1,5 @@
+use std::assert_matches;
+
 use sentinel_auth::secret::Secret;
 use sentinel_core::{
     Event, JobId, JobState, Outcome, PoolId, RepoId, RunId, TenantId, UnixMillis, UserId, WorkerId,
@@ -8,7 +10,7 @@ use sentinel_protocol::negotiate::{Arch, Capabilities, Negotiated, ProtocolVersi
 use sentinel_store::{
     Durability, Error, Store,
     auth::{self, Authority, NamespaceKind, provisioning},
-    dispatch::{self, Capacity, WaitReason},
+    dispatch::{self, Capacity, Machine, Machines, WaitReason},
     jobs,
     provenance::{self, Provenance},
     runs,
@@ -341,6 +343,14 @@ fn reason(f: &Fixture, job: JobId, connected: &[WorkerId]) -> WaitReason {
         .unwrap()
 }
 
+/// Every worker of these tests is named `w`.
+fn machine(id: WorkerId) -> Machine {
+    Machine {
+        id,
+        name: "w".into(),
+    }
+}
+
 fn state(f: &Fixture, job: JobId) -> JobState {
     let tenant = f.tenant;
     f.store
@@ -446,19 +456,33 @@ jobs:
     let (arm, gpu) = (named(&f, run_id, "arm"), named(&f, run_id, "gpu"));
     let (huge, scratch) = (named(&f, run_id, "huge"), named(&f, run_id, "scratch"));
     let fits = named(&f, run_id, "fits");
-    assert_eq!(reason(&f, arm, &[w]), WaitReason::ArchMismatch);
-    assert_eq!(reason(&f, gpu, &[w]), WaitReason::LabelMissing);
+    let no_arm = WaitReason::ArchMismatch {
+        arch: Arch::Aarch64.as_str().into(),
+        have: vec![Arch::X86_64.as_str().into()],
+    };
+    assert_eq!(reason(&f, arm, &[w]), no_arm);
+    assert_eq!(
+        reason(&f, gpu, &[w]),
+        WaitReason::LabelMissing {
+            arch: None,
+            labels: vec!["gpu".into()],
+            nowhere: vec!["gpu".into()],
+            closest: None,
+        }
+    );
     assert_eq!(
         reason(&f, huge, &[w]),
         WaitReason::NoMatchingWorker {
-            cpu_short: 24_000,
-            memory_short: 48 << 30,
+            cpu_millis: 32_000,
+            memory_bytes: 64 << 30,
+            closest: Some((machine(w), 8_000, 16 << 30)),
         }
     );
     assert_eq!(
         reason(&f, scratch, &[w]),
         WaitReason::DiskShort {
-            disk_short: 20 << 30,
+            disk_bytes: 40 << 30,
+            closest: Some((machine(w), 20 << 30)),
         }
     );
     let page = f
@@ -477,7 +501,7 @@ jobs:
     let queue = page.jobs;
     assert_eq!(queue.len(), 5);
     assert_eq!(queue[0].job, arm);
-    assert_eq!(queue[0].reason, WaitReason::ArchMismatch);
+    assert_eq!(queue[0].reason, no_arm);
     assert_eq!(queue[1].job, fits);
     assert_eq!(queue[1].reason, WaitReason::Ready);
     assert_eq!(queue[3].job, huge);
@@ -955,7 +979,13 @@ fn drain_stops_new_offers_until_undrained() {
         .write(move |tx| workers::drain(tx, Authority::HostLocal, w, at(2_200)))
         .unwrap();
     assert_eq!(place(&f, w, pool, at(2_300)), None);
-    assert_eq!(reason(&f, ids[0], &[w]), WaitReason::Drain);
+    assert_eq!(
+        reason(&f, ids[0], &[w]),
+        WaitReason::Drain(Machines {
+            named: vec![machine(w)],
+            more: 0,
+        })
+    );
     f.store
         .writer()
         .write(move |tx| workers::undrain(tx, Authority::HostLocal, w))
@@ -1418,24 +1448,26 @@ jobs:
     let windows_microvm = Capabilities::OS_WINDOWS
         .union(Capabilities::ISOLATION_MICROVM)
         .0 as i64;
+    let has = |worker: Capabilities| worker.0 as i64;
+    let native = has(Capabilities::OS_WINDOWS.union(Capabilities::ISOLATION_NATIVE));
+    let container = has(Capabilities::OS_LINUX.union(Capabilities::ISOLATION_CONTAINER));
+    let missing = |runtime: i64, have: &[i64]| {
+        let mut have = have.to_vec();
+        have.sort_unstable();
+        WaitReason::RuntimeMissing { runtime, have }
+    };
     // A Windows-only pool runs no Linux job, stated or not.
-    assert_eq!(
-        reason(&f, job("plain"), &[windows]),
-        WaitReason::RuntimeMissing { runtime: 0 }
-    );
+    assert_eq!(reason(&f, job("plain"), &[windows]), missing(0, &[native]));
     assert_eq!(
         reason(&f, job("linux"), &[windows]),
-        WaitReason::RuntimeMissing { runtime: linux }
+        missing(linux, &[native])
     );
     // A worker that names no system is offered nothing.
     let silent = runtime_worker(&f, Capabilities::NONE);
-    assert_eq!(
-        reason(&f, job("plain"), &[silent]),
-        WaitReason::RuntimeMissing { runtime: 0 }
-    );
+    assert_eq!(reason(&f, job("plain"), &[silent]), missing(0, &[native]));
     assert_eq!(
         reason(&f, job("linux"), &[silent]),
-        WaitReason::RuntimeMissing { runtime: linux }
+        missing(linux, &[native])
     );
     let podman = runtime_worker(
         &f,
@@ -1445,7 +1477,7 @@ jobs:
     assert_eq!(reason(&f, job("linux"), &[podman]), WaitReason::Ready);
     assert_eq!(
         reason(&f, job("vm"), &[silent, podman, windows]),
-        WaitReason::RuntimeMissing { runtime: microvm }
+        missing(microvm, &[native, container])
     );
     // Placement agrees: none of these takes the microVM or the Windows job.
     for w in [silent, podman, windows] {
@@ -1465,9 +1497,14 @@ jobs:
     assert_eq!(reason(&f, job("vm"), &[kvm]), WaitReason::Ready);
     assert_eq!(
         reason(&f, job("win"), &[kvm, windows]),
-        WaitReason::RuntimeMissing {
-            runtime: windows_microvm
-        }
+        missing(
+            windows_microvm,
+            &[
+                native,
+                container,
+                container | Capabilities::ISOLATION_MICROVM.0 as i64
+            ]
+        )
     );
     let offer =
         place(&f, kvm, f.pool, at(3_100)).expect("the microVM job places on the KVM worker");
@@ -1940,4 +1977,150 @@ fn prefetch_hints_follow_placement_eligibility_and_stay_bounded() {
     assert_eq!(got[0], (tiny, vec![]), "a full worker");
     assert_eq!(got[1], (big, vec![]), "a draining worker");
     assert!(!got[2].1.is_empty());
+}
+
+/// One job with this under `runs_on` and `resources`.
+fn asking(f: &Fixture, tenant: TenantId, repo: RepoId, runs_on: &str, resources: &str) -> JobId {
+    run(
+        f,
+        tenant,
+        repo,
+        &format!(
+            "schema: 1\non: [push]\njobs:\n  only:\n    image: alpine:3\n    runs_on: {runs_on}\n    resources: {resources}\n    steps: [{{ id: s, run: 'true' }}]\n"
+        ),
+        at(2_000),
+    )
+    .1[0]
+}
+
+const SMALL: &str = "{ cpu: 1, memory: 1GiB, disk: 1GiB }";
+
+fn labelled(f: &Fixture, labels: &[&str]) -> WorkerId {
+    worker(f, f.pool, 8_000, 16 << 30, 20 << 30, labels, None, &[])
+}
+
+#[test]
+fn an_organization_without_workers_is_told_so() {
+    let f = fixture();
+    let job = asking(&f, f.tenant, f.repo, "{ labels: [gpu] }", SMALL);
+    let WaitReason::NoWorker { pools } = reason(&f, job, &[]) else {
+        panic!("there is no worker");
+    };
+    assert_eq!(pools, 1);
+}
+
+#[test]
+fn labels_that_exist_only_apart_name_the_worker_that_lacks_the_fewest() {
+    let f = fixture();
+    let far = labelled(&f, &["gpu"]);
+    let near = labelled(&f, &["gpu", "ssd"]);
+    labelled(&f, &["fast"]);
+    let job = asking(&f, f.tenant, f.repo, "{ labels: [gpu, ssd, fast] }", SMALL);
+    let words = |labels: &[&str]| labels.iter().map(|l| (*l).to_owned()).collect::<Vec<_>>();
+    assert_eq!(
+        reason(&f, job, &[far]),
+        WaitReason::LabelMissing {
+            arch: None,
+            labels: words(&["fast", "gpu", "ssd"]),
+            nowhere: vec![],
+            closest: Some((machine(near), words(&["fast"]))),
+        }
+    );
+}
+
+#[test]
+fn a_label_no_worker_has_is_told_from_one_that_is_only_elsewhere() {
+    let f = fixture();
+    let w = labelled(&f, &["gpu"]);
+    let job = asking(&f, f.tenant, f.repo, "{ labels: [gpu, egress] }", SMALL);
+    let why = reason(&f, job, &[w]);
+    assert_eq!(
+        why,
+        WaitReason::LabelMissing {
+            arch: None,
+            labels: vec!["egress".into(), "gpu".into()],
+            nowhere: vec!["egress".into()],
+            closest: Some((machine(w), vec!["egress".into()])),
+        }
+    );
+    assert_eq!(
+        why.text(),
+        "no worker has the label egress (egress gives jobs the network)"
+    );
+}
+
+#[test]
+fn among_workers_equally_close_a_connected_one_is_named() {
+    let f = fixture();
+    let (one, two) = (labelled(&f, &["gpu"]), labelled(&f, &["gpu"]));
+    let job = asking(&f, f.tenant, f.repo, "{ labels: [gpu, ssd] }", SMALL);
+    for there in [one, two] {
+        let WaitReason::LabelMissing { closest, .. } = reason(&f, job, &[there]) else {
+            panic!("no worker has both labels");
+        };
+        assert_eq!(closest.unwrap().0, machine(there));
+    }
+}
+
+#[test]
+fn the_closest_in_size_is_one_worker_and_not_the_best_of_several() {
+    let f = fixture();
+    let cores = worker(&f, f.pool, 32_000, 4 << 30, 20 << 30, &[], None, &[]);
+    let memory = worker(&f, f.pool, 24_000, 64 << 30, 20 << 30, &[], None, &[]);
+    let job = asking(
+        &f,
+        f.tenant,
+        f.repo,
+        "{ os: linux }",
+        "{ cpu: 32, memory: 64GiB, disk: 1GiB }",
+    );
+    assert_eq!(
+        reason(&f, job, &[cores, memory]),
+        WaitReason::NoMatchingWorker {
+            cpu_millis: 32_000,
+            memory_bytes: 64 << 30,
+            closest: Some((machine(memory), 24_000, 64 << 30)),
+        }
+    );
+}
+
+#[test]
+fn offline_workers_that_fit_are_named_and_the_rest_counted() {
+    let f = fixture();
+    let job = asking(&f, f.tenant, f.repo, "{ labels: [gpu] }", SMALL);
+    let unfit = labelled(&f, &[]);
+    let mut fit: Vec<WorkerId> = (0..10).map(|_| labelled(&f, &["gpu"])).collect();
+    fit.sort_unstable();
+    assert_eq!(
+        reason(&f, job, &[unfit]),
+        WaitReason::WorkerOffline(Machines {
+            named: fit[..8].iter().copied().map(machine).collect(),
+            more: 2,
+        })
+    );
+}
+
+#[test]
+fn a_reason_says_nothing_of_workers_in_pools_the_organization_may_not_use() {
+    let f = fixture();
+    let (tenant, repo, pool) = isolated_tenant(&f, "elsewhere");
+    let theirs = worker(&f, pool, 64_000, 256 << 30, 99 << 30, &["gpu"], None, &[]);
+    let job = asking(&f, f.tenant, f.repo, "{ labels: [gpu] }", SMALL);
+    assert_matches!(reason(&f, job, &[theirs]), WaitReason::NoWorker { .. });
+    let w = labelled(&f, &["ssd"]);
+    assert_eq!(
+        reason(&f, job, &[w, theirs]),
+        WaitReason::LabelMissing {
+            arch: None,
+            labels: vec!["gpu".into()],
+            nowhere: vec!["gpu".into()],
+            closest: None,
+        }
+    );
+    let own = asking(&f, tenant, repo, "{ labels: [ssd] }", SMALL);
+    let why = f
+        .store
+        .read(|c| dispatch::wait_reason(c, tenant, own, &[w, theirs]))
+        .unwrap();
+    assert_eq!(why.text(), "no worker has the label ssd");
 }

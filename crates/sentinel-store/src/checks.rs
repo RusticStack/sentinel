@@ -269,6 +269,22 @@ fn job_content(
     }
 }
 
+/// Lets the check of a waiting job say what no worker has, when that is why it waits. Read when the check is sent: the
+/// row stays as it is, and the next state of the job replaces the words. The check may be public, so it names no worker.
+pub fn say_why(conn: &Connection, publication: &mut Publication) -> Result<()> {
+    if publication.status != Status::Queued {
+        return Ok(());
+    }
+    let Ok(job) = publication.scope.parse::<JobId>() else {
+        return Ok(());
+    };
+    if let Some((name, reason)) = crate::dispatch::never_fits(conn, publication.tenant, job)? {
+        publication.title = "No worker fits".into();
+        publication.summary = format!("{name} is waiting: {}", reason.public_text());
+    }
+    Ok(())
+}
+
 fn aggregate_content(
     states: impl Iterator<Item = sentinel_core::JobState>,
 ) -> Result<(Status, Option<Conclusion>, &'static str, String)> {
