@@ -1,6 +1,6 @@
 //! What a repository's GitHub Actions workflows use and where their jobs can run, and the one pull
 //! request that moves chosen jobs to Sentinel runners by editing their `runs-on` labels
-//! ([workflow analysis](../../../docs/workflow-analysis.md)).
+//! ([runner mode](../../../docs/runner-mode.md#move-the-jobs)).
 //!
 //! Every answer is made from the files GitHub holds at a commit, never from what the caller sends, so
 //! the change a person previewed is the change that is written.

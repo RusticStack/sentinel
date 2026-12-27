@@ -6,7 +6,7 @@ For whoever runs a controller or a worker. Settings live in three places, by who
 |---|---|---|
 | `/etc/sentinel/server.toml`, `/etc/sentinel-worker/worker.toml` | What a program must know before it has a database: addresses, paths, keys, and what a worker's owner allows jobs to do | At the next start |
 | [Settings](#settings) in the controller's database | What an administrator decides about the deployment | At once |
-| Organizations, repositories and workers | Policies of one of them: quotas and retention ([retention](retention.md)), limits and priority of a machine ([workers](workers.md#limits-and-priority)) | At once |
+| Organizations, repositories and workers | Policies of one of them: quotas and retention ([retention](operate.md#storage)), limits and priority of a machine ([workers](workers.md#limits-and-priority)) | At once |
 
 The installers write both files: `sentinel server install` ([deployment](deployment.md)) and the command of the Workers page ([workers](workers.md)). Neither holds a credential.
 
@@ -22,11 +22,11 @@ The installers write both files: `sentinel server install` ([deployment](deploym
 | `api_listen` | `127.0.0.1:7080` | The API, for the web interface and the reverse proxy |
 | `trusted_proxies` | loopback | Addresses or networks whose `X-Forwarded-For` is believed ([deployment](deployment.md#trusted_proxies)) |
 | `log_format`, `log_level` | `text`, `info` | `json`; `error`, `warn`, `debug`, `trace`. Also as options of the command |
-| `[backup] dir` | no backups | A directory on another disk, outside `data_dir` ([backup](backup.md)). The unit may write to `/var/backups/sentinel`; another place needs `ReadWritePaths=` in a `systemctl edit sentinel-server` |
+| `[backup] dir` | no backups | A directory on another disk, outside `data_dir` ([backup](operate.md#back-up)). The unit may write to `/var/backups/sentinel`; another place needs `ReadWritePaths=` in a `systemctl edit sentinel-server` |
 | `[mail] api_key_file`, `from` | no mail | [Email delivery](#email-delivery) |
 | `[workers] address`, `releases`, `mirror` | derived | Where workers dial if that is not `public_url`'s host, and where their packages come from ([workers](workers.md#prepare-the-controller)) |
 
-Beside the database, the data directory holds what the controller makes itself: `master.key`, which seals every stored secret and has to be backed up apart from the database ([sealed storage](sealed-storage.md)), and `controller.crt` and `controller.key`, which workers pin. A first start makes all three. If the database holds sealed values and the key is missing or another one, the controller does not start.
+Beside the database, the data directory holds what the controller makes itself: `master.key`, which seals every stored secret and has to be backed up apart from the database ([sealed storage](operate.md#the-key)), and `controller.crt` and `controller.key`, which workers pin. A first start makes all three. If the database holds sealed values and the key is missing or another one, the controller does not start.
 
 A GitHub App is normally made with one click and kept in the database ([GitHub App](github-app.md)). For GitHub Enterprise Server, or to manage the credentials as files, three files in the data directory take its place and win over it:
 
@@ -53,10 +53,10 @@ Enrolling writes the first three. The rest is for the owner of the machine: how 
 | `isolation` | `auto` | `container` or `microvm` instead of the strongest one the machine has; `microvm` refuses to start without it |
 | `[microvm] firecracker`, `kernel`, `agent` | no microVMs | The files a microVM needs; the installer sets them on a machine with `/dev/kvm` |
 | `[runner] image`, `sandbox` | no runners | [Runner image](#runner-image) |
-| `metrics_listen` | off | A loopback address for `GET /metrics` ([monitoring](monitoring.md)) |
+| `metrics_listen` | off | A loopback address for `GET /metrics` ([monitoring](operate.md#metrics)) |
 | `log_format`, `log_level` | `text`, `info` | As above |
 
-A worker offers all its cores, its memory less an eighth (512 MiB to 2 GiB), and the free space of its data directory less an eighth. In a container the container's memory limit counts. Several workers on one machine share it: what one of them runs counts against all. A CPU or memory [limit](workers.md#limits-and-priority) on such a worker therefore states what the **whole machine** may be used for, not this worker's share: two workers limited to 8 cores on one machine run 8 cores of jobs together. Caches take at most a fifth of the disk (1 to 50 GiB), Git mirrors a tenth and images a fifth ([retention](retention.md)).
+A worker offers all its cores, its memory less an eighth (512 MiB to 2 GiB), and the free space of its data directory less an eighth. In a container the container's memory limit counts. Several workers on one machine share it: what one of them runs counts against all. A CPU or memory [limit](workers.md#limits-and-priority) on such a worker therefore states what the **whole machine** may be used for, not this worker's share: two workers limited to 8 cores on one machine run 8 cores of jobs together. Caches take at most a fifth of the disk (1 to 50 GiB), Git mirrors a tenth and images a fifth ([retention](operate.md#storage)).
 
 ## Settings
 
@@ -88,7 +88,7 @@ What follows from the disk is not a setting: the space held back for metadata, t
 
 ### Domain auto-join
 
-`auto_join` says which mail domains belong to which organization: `["example.com=acme", "example.org"]`. A person whose **verified** address is in a listed domain joins that organization as a reader at the next sign-in ([admission](admission.md#domain-auto-join)). It is trusted because an administrator set it; there is no DNS proof.
+`auto_join` says which mail domains belong to which organization: `["example.com=acme", "example.org"]`. A person whose **verified** address is in a listed domain joins that organization as a reader at the next sign-in ([admission](accounts.md#let-a-mail-domain-in)). It is trusted because an administrator set it; there is no DNS proof.
 
 - A bare domain names the organization after itself, with hyphens for dots (`example-org`). The organization is made when its first member joins.
 - Domains are compared exactly, in lower case and punycode. A subdomain is another domain.
@@ -97,7 +97,7 @@ What follows from the disk is not a setting: the space held back for metadata, t
 
 ### Runner classes
 
-`runners.classes` names the GitHub Actions runner classes this deployment serves, exactly as a workflow's `runs-on:` does: `sentinel-<n>vcpu-ubuntu-2404` or `sentinel-<n>vcpu-ubuntu-2404-arm`, with `n` from 1 to 128, at most 32 of them. Without a class, runner mode serves nothing, and a job that names one is refused visibly ([intake](intake.md#runner-mode-jobs)). `runners.group_id` is the runner group an organization's runners register in; one that admits public repositories gets no runner ([runner mode](runner-mode.md#private-repositories-only)).
+`runners.classes` names the GitHub Actions runner classes this deployment serves, exactly as a workflow's `runs-on:` does: `sentinel-<n>vcpu-ubuntu-2404` or `sentinel-<n>vcpu-ubuntu-2404-arm`, with `n` from 1 to 128, at most 32 of them. Without a class, runner mode serves nothing, and a job that names one is refused visibly ([intake](intake.md#runner-mode-jobs)). `runners.group_id` is the runner group an organization's runners register in; one that admits public repositories gets no runner ([runner mode](runner-mode.md#only-private-repositories)).
 
 A worker serves a class by having its name among its `labels`. Each class reserves 1 core and 2 GiB per vCPU on the worker.
 
@@ -131,7 +131,7 @@ Without the section nothing is sent. An administrator passes on links made with 
 
 ### First-run setup without a shell
 
-A controller without an administrator is in **setup mode**. It writes a one-time token to `setup-token` in its data directory, readable to its account alone, and to its log in the line `setup_required`; `sentinel server install` prints it. The page `/setup` asks for it and then for the administrator, the registration policy and the name of the deployment. The token works for an hour; a restart makes a new one. `sentinel admin bootstrap` does the same from a shell, and whichever comes first closes setup ([admission](admission.md#first-run-setup)).
+A controller without an administrator is in **setup mode**. It writes a one-time token to `setup-token` in its data directory, readable to its account alone, and to its log in the line `setup_required`; `sentinel server install` prints it. The page `/setup` asks for it and then for the administrator, the registration policy and the name of the deployment. The token works for an hour; a restart makes a new one. `sentinel admin bootstrap` does the same from a shell, and whichever comes first closes setup ([admission](accounts.md#the-first-administrator)).
 
 ## Run the processes
 

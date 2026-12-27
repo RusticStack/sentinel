@@ -80,7 +80,7 @@ binding's credential, so holding `RUN` on a bound repository is effectively
 read access to any commit that credential can fetch by hash, whether or not a
 ref is named (a caller who holds `RUN` could already submit a pipeline that
 reads the checkout). Manual runs never receive secrets
-([secrets](secrets.md#who-may-cause-a-delivery)). An ancestry check against
+([secrets](secrets.md#which-runs-get-secrets)). An ancestry check against
 the ref tip would be bypassed by omitting the ref and would refuse reruns of
 older commits, so none is made; enforcing it would be a separate,
 compatibility-reviewed change that also requires a ref on bound dispatch.
@@ -88,8 +88,8 @@ compatibility-reviewed change that also requires a ref on bound dispatch.
 ## Credentials are sealed, delivered per attempt, and never persisted
 
 The credential reference is **not** a run-spec field. It is sealed with the
-key-outside-database mechanism ([sealed storage](sealed-storage.md), the same
-`master.key` as [second-factor seeds](local-authentication.md)) and its associated data binds the ciphertext to
+key-outside-database mechanism ([sealed storage](operate.md#the-key), the same
+`master.key` as [second-factor seeds](accounts.md#sign-in)) and its associated data binds the ciphertext to
 *(tenant, repository, version)*: a row copied to another repository or tenant
 fails to open. The **version** advances on every bind, rotate and revoke, and
 mutations are compare-and-set, so two administrators cannot silently overwrite
@@ -311,7 +311,7 @@ what makes its jobs attributable, and workers with
 
 ## The one write to a repository
 
-The [runner label pull request](workflow-analysis.md#the-pull-request) is the one thing Sentinel
+The [runner label pull request](runner-mode.md#move-the-jobs) is the one thing Sentinel
 writes to a tenant's repository. The binding authorizes it as it authorizes reading: the repository
 must be bound through a live installation, and what that installation grants is read from its last
 snapshot in the transaction that records the write
@@ -362,7 +362,7 @@ sentinel admin source github-backing \
 A tenant whose installation is a GitHub **organization** can be made
 GitHub-backed: its members and their per-repository access then come from
 GitHub rather than from invitations
-([GitHub sign-in](github-sign-in.md#github-backed-organizations)). That needs
+([GitHub sign-in](accounts.md#take-the-members-from-github)). That needs
 the organization permission **Members: read** on the App and the
 `organization`, `membership`, `member` and `team` webhook events.
 

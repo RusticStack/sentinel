@@ -22,9 +22,7 @@ pub const DEFAULT_HARD_PERCENT: u8 = 100;
 /// The per-tenant default a deployment that states no `tenant_quota_bytes` gives every organization, and
 /// the personal namespace's own default: a twentieth of the data file system for a tenant, a fifth of that
 /// for one person's namespace, each clamped so a small disk still gets a workable limit and a large one
-/// still bounds a single tenant. On the reference host's measured 1,080,795,422,720-byte file system a
-/// twentieth is 50.3 GiB and a hundredth 10.1 GiB, so both land on these ceilings there
-/// ([retention](../../../docs/retention.md#the-default-limit)).
+/// still bounds a single tenant.
 pub const DEFAULT_TENANT_QUOTA_BYTES: u64 = 50 << 30;
 pub const MIN_TENANT_QUOTA_BYTES: u64 = 8 << 30;
 pub const DEFAULT_PERSONAL_QUOTA_BYTES: u64 = 10 << 30;

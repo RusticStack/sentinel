@@ -126,8 +126,8 @@ Workers trust exactly the certificates they are told to, so the new one has to r
 2. Put the new files in the controller's data directory and restart it. Workers find it within a few attempts.
 3. Make the new fingerprint `controller_fingerprint` and remove the old one.
 
-The fingerprint is in the server's log line `link_listening`. Losing the old key before step 1 means enrolling every worker again; it is part of the [backup](backup.md).
+The fingerprint is in the server's log line `link_listening`. Losing the old key before step 1 means enrolling every worker again; it is part of the [backup](operate.md#back-up).
 
 ## Bounds
 
-At most 1,024 sessions, fewer when the open-files limit is lower (the server logs `session_cap_lowered`). 256 connections may be in their handshake, each for at most 10 seconds; an unknown address holds at most 8 of them, and a quarter is kept for addresses that workers came from in the last day. A connection that says nothing for 15 seconds is dead: the worker dials again, and its jobs survive as long as their lease of 30 seconds does. Refused enrollments write at most 20 audit rows an hour. The counters are in [monitoring](monitoring.md); the protocol's messages and versions are in [protocol](protocol.md), and how each part works is documented in the crate `sentinel-link`.
+At most 1,024 sessions, fewer when the open-files limit is lower (the server logs `session_cap_lowered`). 256 connections may be in their handshake, each for at most 10 seconds; an unknown address holds at most 8 of them, and a quarter is kept for addresses that workers came from in the last day. A connection that says nothing for 15 seconds is dead: the worker dials again, and its jobs survive as long as their lease of 30 seconds does. Refused enrollments write at most 20 audit rows an hour. The counters are in [monitoring](operate.md#metrics); the messages are documented in the crate `sentinel-protocol`, and how each part works in the crate `sentinel-link`.

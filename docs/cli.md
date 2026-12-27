@@ -119,14 +119,14 @@ A job gets a secret only if the secret exists **and** is bound to it ([secrets](
 
 ## Service accounts
 
-A service account belongs to an organization and is for a machine or an agent. Its administrators create it and issue its grants in the interface, under Service accounts, because that needs a [fresh proof](step-up.md#issuing-credentials) that a command-line sign-in cannot give. With the scope `tenant:admin` the command line lists and revokes them:
+A service account belongs to an organization and is for a machine or an agent. Its administrators create it and issue its grants in the interface, under Service accounts, because that needs a [fresh proof](accounts.md#service-accounts-and-tokens) that a command-line sign-in cannot give. With the scope `tenant:admin` the command line lists and revokes them:
 
 ```sh
 sentinel service-account grants usr_…
 sentinel service-account revoke grt_…
 ```
 
-On the machine, `sentinel auth login --server URL --grant-file agent.token` uses the grant up and keeps its successor, so delete the file afterwards ([OAuth](oauth.md#service-account-grants)).
+On the machine, `sentinel auth login --server URL --grant-file agent.token` uses the grant up and keeps its successor, so delete the file afterwards ([OAuth](accounts.md#service-accounts-and-tokens)).
 
 ## Output
 
@@ -167,10 +167,10 @@ What is safe to repeat is tried three times before status 6, with the pause the 
 | `bootstrap`, `tenant create`, `pool create`, `token issue\|list\|revoke`, `worker enroll` | From nothing to the first run without a browser ([onboarding](onboarding.md)) |
 | `source …`, `schedule set\|disable\|show`, `intake list` | Repositories that are not on GitHub ([sources](sources.md#commands)), their [schedules](#host-local-schedules), and what became of a push ([intake](intake.md)) |
 | `settings show\|set\|reset` | The deployment's [settings](configuration.md#settings) |
-| `status`, `recover`, `mfa disable`, `session …`, `identity …`, `account …`, `worker revoke` | Getting back in, and shutting somebody out ([local authentication](local-authentication.md), [step-up](step-up.md)) |
-| `invite …`, `policy …`, `oauth-client …` | Who may come in, and with which client ([admission](admission.md), [OAuth](oauth.md)) |
-| `backup create\|list\|verify`, `objects verify`, `upgrade check`, `diagnostics` | Looking after the data ([backup](backup.md), [upgrades](upgrades.md), [monitoring](monitoring.md)) |
-| `restore`, `key rotate\|reseal` | Only while the controller is stopped ([backup](backup.md), [sealed storage](sealed-storage.md)) |
+| `status`, `recover`, `mfa disable`, `session …`, `identity …`, `account …`, `worker revoke` | Getting back in, and shutting somebody out ([local authentication](accounts.md#sign-in), [step-up](accounts.md#confirm-it-is-you)) |
+| `invite …`, `policy …`, `oauth-client …` | Who may come in, and with which client ([admission](accounts.md#who-may-come-in), [OAuth](api.md#oauth)) |
+| `backup create\|list\|verify`, `objects verify`, `upgrade check`, `diagnostics` | Looking after the data ([backup](operate.md#back-up), [upgrades](upgrades.md), [monitoring](operate.md#metrics)) |
+| `restore`, `key rotate\|reseal` | Only while the controller is stopped ([backup](operate.md#back-up), [sealed storage](operate.md#the-key)) |
 
 A refused command exits 2 and says why; `backup create` and the checks also exit 2 when they found something wrong.
 
@@ -180,4 +180,4 @@ A refused command exits 2 and says why; `backup create` and the checks also exit
 
 ## `sentinel api`
 
-`sentinel api me|run|status|runs|cancel|rerun|logs|workers|queue|drain|undrain` are the plainest forms of these commands, for a fixed credential in `--token-file` or `SENTINEL_TOKEN` ([API](api.md#the-cli)).
+`sentinel api me|run|status|runs|cancel|rerun|logs|workers|queue|drain|undrain` are the plainest forms of these commands, for a fixed credential in `--token-file` or `SENTINEL_TOKEN` ([API](api.md#basics)).

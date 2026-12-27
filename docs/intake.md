@@ -37,7 +37,7 @@ Each row also records how it was authenticated (`webhook_deliveries.authenticati
 was presented, `0` for a transition the controller observed itself by polling.
 The adapter that checked the credential names the level; nothing later can change
 it. It decides one thing downstream: only a run from a delivery at level 1 or 2
-may receive secrets ([secrets](secrets.md#who-may-cause-a-delivery)).
+may receive secrets ([secrets](secrets.md#which-runs-get-secrets)).
 
 `POST /api/v1/intake/{repo}` body:
 
@@ -67,7 +67,7 @@ Further signed events — `check_run`/`check_suite` rerequests,
 `installation`, `installation_repositories` and `repository` lifecycle changes,
 and the membership events `organization` (`member_added`, `member_removed`),
 `membership`, `member` and `team` that keep a GitHub-backed organization's
-members in sync ([GitHub sign-in](github-sign-in.md#github-backed-organizations))
+members in sync ([GitHub sign-in](accounts.md#take-the-members-from-github))
 — are **control**, not intake: they keep only bounded identifiers, are
 receipted in `github_events` by delivery ID and content digest (a replay
 replays the recorded outcome; a changed body is a `conflict`), and answer
@@ -184,7 +184,7 @@ job is judged by the tenant's switch and permissions: `in_progress` and
 
 A queued job of a repository GitHub does not state as private is refused as it arrives, `failed:runner_public_repository`
 with an audit row, and the repository's other waiting demand goes with it
-([runner mode](runner-mode.md#private-repositories-only)).
+([runner mode](runner-mode.md#only-private-repositories)).
 
 A delivery that produced a job settles **`ignored:runner_job`**: GitHub runs
 that job itself, so the delivery dispatches no run of Sentinel's own —
@@ -198,7 +198,7 @@ they are what provisioning works from ([sources](sources.md#workflow-jobs),
 ### Demand, provisioning and reconciliation
 
 What a queued job becomes, how a runner is registered and ends, and how missed deliveries are repaired is
-[runner mode](runner-mode.md#a-runners-life). Deliveries and reconciliation write a job through one function
+[runner mode](runner-mode.md#what-a-job-gets). Deliveries and reconciliation write a job through one function
 (`runner::observe`), so a fact that arrives twice, late or out of order changes nothing.
 
 The setting `runners.classes` names the classes the deployment serves, and a job of any other class is refused before it
@@ -228,7 +228,7 @@ ref and revisions are stored as sent, and intake does not check that the new
 revision is the remote's advertised tip of that ref (only
 [ref polling](#ref-polling) reads the real tip). The secret therefore carries
 the authority to start a run, with the protected cache scope and bound
-[secrets](secrets.md#who-may-cause-a-delivery), for any commit that exists on
+[secrets](secrets.md#which-runs-get-secrets), for any commit that exists on
 the remote, under any ref the binding allows. Keep it in a server-side hook,
 not in a client. A per-delivery tip check would add a `git ls-remote` round
 trip to every delivery and turn a push that races its follow-up into an

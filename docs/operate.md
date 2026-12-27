@@ -1,0 +1,185 @@
+# Operate a controller
+
+For whoever keeps Sentinel running: is it healthy, what to watch, how much it stores, how to back it up and get it back, and what to do when something is wrong. Installing and upgrading are in [deployment](deployment.md); machines that run jobs in [workers](workers.md).
+
+## Is it healthy
+
+| Ask | Answer |
+|---|---|
+| `systemctl status sentinel-server` | Whether it runs, and what it is doing |
+| `GET /api/v1/health`, no sign-in | `200`, or `503` while it stops or has lost a part it needs. It then ends by itself and systemd starts it again |
+| `GET /api/v1/ready`, no sign-in | `200` when it can read and write its database, `503` otherwise. Use this one for a load balancer or an uptime check |
+
+```json
+{ "ready": true,
+  "checks": { "stopping": false, "store_reads": true, "store_commits": true, "ended_thread": null },
+  "degraded": ["no_workers_connected"] }
+```
+
+`degraded` lists what works but needs attention:
+
+| Code | Meaning | Do |
+|---|---|---|
+| `disk_below_watermark` | Too little free space: no new jobs, uploads or artifacts until it recovers | [Free space](#storage) |
+| `backup_failing` | The last scheduled backup failed | Read the backups page, or the log |
+| `backup_incomplete` | The last backup is usable, but some stored files were missing or damaged and are not in it | `sudo sentinel admin objects verify` names them |
+| `no_workers_connected` | No machine is connected | [Workers](workers.md) |
+
+## Logs
+
+Both services write to the journal: `journalctl -u sentinel-server`, `journalctl -u sentinel-worker`. Every line has an `event` that does not change with the wording. `log_format = "json"` and `log_level` are in the [configuration](configuration.md). The log names no secret, no address of a person and no output of a job; job output is on the run's page.
+
+| Event | Meaning | Do |
+|---|---|---|
+| `service_initialized`, `api_listening`, `link_listening` | The controller is up | |
+| `setup_required` | There is no administrator yet; the line has the setup token | [Set up](accounts.md#the-first-administrator) |
+| `thread_ended` | A part ended unexpectedly; the service stops and starts again | Report it, with a [diagnostic bundle](#ask-for-help) |
+| `maintenance_rows_skipped` | A damaged row or file was passed over; the rest goes on | `sentinel admin diagnostics --integrity`, then consider a restore |
+| `mail_degraded` | The mail service refuses the key or the sender | Correct `[mail]` |
+| `checks_paused`, `checks_failed` | Results do not reach GitHub at the moment; they are kept and sent later | [Checks](checks.md) |
+| `diagnostic_loss` | The log itself was too slow and lines were dropped | |
+| `executor_unavailable` | A worker cannot run jobs; the reason follows. It tries again by itself | Usually Podman or cgroup v2 ([workers](workers.md)) |
+| `offer_refused_low_disk` | A worker has too little free space for a job | Free space on that machine |
+| `attempt_cleanup_failed` | A worker could not remove what a job left; it tries again every 30 seconds | If it repeats, look at that machine's Podman |
+
+## Metrics
+
+`GET /api/v1/metrics` answers in the Prometheus text format. It needs a token of a platform administrator:
+
+```sh
+sudo sentinel admin token issue --user root --name prometheus --scope platform-admin --expires-in 90d > sentinel-token
+```
+
+```yaml
+scrape_configs:
+  - job_name: sentinel
+    scheme: https
+    metrics_path: /api/v1/metrics
+    authorization: { credentials_file: /etc/prometheus/sentinel-token }
+    static_configs: [{ targets: ["ci.example.com"] }]
+```
+
+A token lasts at most 90 days, so plan to replace it. No metric names an organization, repository, person or machine.
+
+| Metric | What |
+|---|---|
+| `sentinel_jobs_waiting{state}`, `sentinel_jobs_oldest_queued_seconds` | Jobs that wait (`queued`, `blocked`) and how long the oldest ready one has |
+| `sentinel_attempts_held` | Jobs on workers now |
+| `sentinel_workers{state}` | `enrolled`, `connected`, `draining`, `no_disk` |
+| `sentinel_link_events_total{event}` | What happened on the connections to workers |
+| `sentinel_storage_free_bytes`, `_reserve_bytes`, `_metadata_bytes`, `_stored_bytes`, `_inflight_bytes`, `_admission_open` | The disk; `_admission_open` is 0 when new work waits for space |
+| `sentinel_storage_class_bytes{class}` | `artifacts`, `uploads`, `logs`, `remote_cache`, `worker_cache` |
+| `sentinel_storage_tenants{state}` | Organizations that are `ok`, `soft` or `hard` against their quota |
+| `sentinel_backup_last_success_seconds`, `_last_failed`, `_last_objects_lost` | Backups, when configured |
+| `sentinel_github_check_publications{state}`, `sentinel_github_oldest_pending_seconds` | Results on their way to GitHub |
+| `sentinel_mail_outbox{state}`, `sentinel_mail_oldest_pending_seconds` | Mail, when configured |
+| `sentinel_http_requests_total{class}`, `_request_duration_seconds`, `_rate_limited_total`, `_streams`, `_parked_polls` | The API |
+| `sentinel_auth_refusals_total{reason}` | Refused requests. A rise is a probe, or a withdrawn token still in use |
+| `sentinel_maintenance_rows_skipped_total` | Damaged rows and files |
+| `sentinel_process_*`, `sentinel_remote_cache_bytes`, `sentinel_log_writers_open`, `sentinel_build_info` | The process |
+
+Worth an alert:
+
+```text
+sentinel_storage_admission_open == 0
+sentinel_workers{state="connected"} == 0
+sentinel_jobs_oldest_queued_seconds > 900
+time() - sentinel_backup_last_success_seconds > 7200
+sentinel_backup_last_objects_lost > 0
+increase(sentinel_maintenance_rows_skipped_total[1h]) > 0
+sentinel_storage_tenants{state="hard"} > 0
+sentinel_github_oldest_pending_seconds > 600
+sentinel_mail_oldest_pending_seconds > 1800
+increase(sentinel_http_requests_total{class="5xx"}[10m]) > 0
+```
+
+A worker has its own metrics, without a sign-in and only on a loopback address: set `metrics_listen` in its [configuration](configuration.md#the-workers-file) and read `GET /metrics`. `sentinel_worker_ready` and `sentinel_worker_connected` say whether it takes work, `sentinel_worker_disk_free_bytes` its space, `sentinel_worker_spool_bytes` and `_reports_pending` what it has not delivered yet, and `sentinel_worker_cache_*` what its caches do.
+
+## Storage
+
+Everything has a limit in size, and everything but the database one in age. Set the limits of the deployment in the [settings](configuration.md#settings), those of one organization on the organizations page, those of a repository on its organization's storage page.
+
+| What | Kept for | Limited by |
+|---|---|---|
+| Artifacts | What the pipeline asks (`retain`), at most what its class and the settings allow | Quota of the organization and repository, 16 GiB in one run |
+| Uploads | At most a day until they are finished | The same quota |
+| Job logs | 14 days | 256 MiB for one job. They count towards the quota and are never refused for it |
+| Shared cache on the controller | Until the space is needed | A tenth of the disk, 1 to 50 GiB |
+| Caches, images and Git mirrors on a worker | 14 days without use (images until the space is needed) | Shares of its disk ([configuration](configuration.md#the-workers-file)) |
+| Runs, jobs, audit | For good | Nothing removes them |
+
+Artifact classes: `debug` is kept at most 7 days, `standard` 30, `evidence` and `release` 90. A byte of a `release` artifact counts twice towards its repository's quota. An organization administrator can **pin** an artifact; it is then kept, and counted, until unpinned.
+
+**Quotas.** An organization may store a twentieth of the disk (8 to 50 GiB) and a personal namespace a hundredth (2 to 10 GiB), unless you set something else; 0 is unlimited. A repository's own quota and retention can only be lower than its organization's.
+
+| Use of the quota | What happens |
+|---|---|
+| 80 % | Its administrators are told once, by mail or on the storage page, and again only after use fell below 75 % |
+| 100 % | Its shared cache is dropped, then new artifacts and uploads are refused, with the numbers in the message. Jobs and logs go on |
+
+**The disk.** The controller holds back a reserve for its database: a 64th of the disk (1 to 16 GiB), or twice the size of the database if that is more. When free space falls to a 32nd of the disk (2 to 32 GiB) above the reserve, new jobs, uploads and artifacts wait until there is twice that. To make room, lower a retention or a quota, or use a larger disk. Do not delete files in the data directory yourself: they count as damage.
+
+A changed retention also applies to what is stored: logs follow it in both directions, artifacts only get shorter. Expired content goes within minutes. The storage page shows what was removed.
+
+The database grows with every run and never shrinks. Watch `sentinel_storage_metadata_bytes`: each backup copies it whole, and the reserve grows with it.
+
+## Back up
+
+A backup is a consistent copy of the database, artifacts, logs and the controller's certificate, made while it runs. Name a directory on another disk in `server.toml` and restart:
+
+```toml
+[backup]
+dir = "/mnt/backup/sentinel"
+```
+
+The unit may write only to `/var/backups/sentinel` besides its data; for another place add `ReadWritePaths=` with `systemctl edit sentinel-server`. From then on there is a backup every 50 minutes and the newest 24 are kept (`backup.interval_secs`, `backup.keep`). Only new files are copied, but every file is read and checked, so a backup keeps no damage. In the worst case you lose the interval plus the time one backup takes.
+
+**The key is not in it.** `/var/lib/sentinel/master.key` opens every stored secret, so a backup with it would be worth stealing. Copy it once to another safe place, such as a password manager, and again after every [change of the key](#the-key). Without it everything else comes back, but secrets, second factors, repository credentials and the GitHub App have to be set up again.
+
+```sh
+sudo sentinel admin backup create --to /mnt/backup/sentinel     # now; the storage page has a button too
+sudo sentinel admin backup list --dir /mnt/backup/sentinel
+sudo sentinel admin backup verify --dir /mnt/backup/sentinel    # reads everything; exit status 2 when something is wrong
+```
+
+Run `verify` every week and after every problem with a disk. Copy the directory off the machine with a tool of your choice.
+
+## Restore
+
+On the same machine after a loss, or on a new one, into a data directory without a database:
+
+```sh
+sudo systemctl stop sentinel-server
+sudo mv /var/lib/sentinel /var/lib/sentinel.broken              # these two only on the same machine
+sudo install -d -m 700 -o sentinel -g sentinel /var/lib/sentinel
+sudo sentinel admin restore --from /mnt/backup/sentinel --key /secure/master.key
+```
+
+`--id` picks a backup other than the newest. Then start the controller, or on a new machine run `sentinel server install`, which takes the restored directory over ([deployment](deployment.md)).
+
+Every file is checked while it is copied, and the database comes last, so an interrupted restore can simply be run again. A file that was already lost when the backup was made is named and left out.
+
+Workers, tokens and sessions keep working, because the certificate and the database are the old ones. What happened after the backup is gone. If the machine has a new address, point the name in `public_url` at it. Try a restore on a spare machine once before you need it; how long it takes depends on the amount of data and the disks ([performance](performance.md)).
+
+## The key
+
+`master.key` in the data directory encrypts secrets, second factors, repository credentials, the GitHub App's credentials and queued mail. The controller makes it at its first start and refuses to start, with status 2, when the key is missing or does not fit the database. It belongs to the service account and nobody else may read it.
+
+To replace it, for example because a copy may have been seen:
+
+```sh
+sudo systemctl stop sentinel-server
+sudo sentinel admin key rotate --backup /secure/master.key.old
+sudo sentinel admin key reseal --retire --backup /secure/master.key.both
+sudo systemctl start sentinel-server
+```
+
+`rotate` adds a new key and keeps the old one for what it encrypted. `reseal` encrypts everything again, and `--retire` then drops the old key. It can be interrupted and run again. Keep the old key file as long as you keep backups from before; those can still be opened with it, so after a real leak also replace the secrets themselves. Every download link that is out stops working.
+
+## Ask for help
+
+```sh
+sudo sentinel admin diagnostics > bundle.json                   # --integrity also checks the database file
+```
+
+The bundle has versions, counts, readiness, storage and backup state, and the workers with the names you gave them. It has no names of people, organizations or repositories, no addresses, paths, secrets or log text. Read it before you send it. `GET /api/v1/admin/diagnostics` answers the same.

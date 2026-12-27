@@ -69,7 +69,7 @@ jobs:
 
 ## 6. Before you rely on it
 
-- **Back up** to another disk or machine, keep `master.key` somewhere else, and restore once to see that it works ([backup](backup.md)).
-- **Watch** `/api/v1/ready` and the metrics ([monitoring](monitoring.md)).
+- **Back up** to another disk or machine, keep `master.key` somewhere else, and restore once to see that it works ([backup](operate.md#back-up)).
+- **Watch** `/api/v1/ready` and the metrics ([monitoring](operate.md#metrics)).
 - **Sign in from the command line** with `sentinel auth login --server https://ci.example.com` ([CLI](cli.md#authentication-and-profiles)), and from an MCP client ([MCP](mcp.md)).
 - **Know the limits**: [support limits](../README.md#what-it-does).

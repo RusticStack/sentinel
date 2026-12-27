@@ -50,7 +50,7 @@ It asks the new release whether it can work with the configuration and the datab
 sudo sentinel server uninstall --keep-data     # or --delete-data
 ```
 
-This removes the services, the accounts, the files and what `--caddy` added. With `--keep-data` the data directory stays, readable to root, and a later installation takes it over. That is also how a controller moves: restore a [backup](backup.md) into an empty `/var/lib/sentinel` on the new machine, then install.
+This removes the services, the accounts, the files and what `--caddy` added. With `--keep-data` the data directory stays, readable to root, and a later installation takes it over. That is also how a controller moves: restore a [backup](operate.md#back-up) into an empty `/var/lib/sentinel` on the new machine, then install.
 
 ### By hand
 
@@ -83,11 +83,11 @@ The addresses the proxy connects from: at most 64 addresses or networks, such as
 
 ### Without the web interface
 
-Forward only the controller's paths from the table. OAuth clients under a path prefix also need the locations at the root of the host that [OAuth](oauth.md) lists.
+Forward only the controller's paths from the table. OAuth clients under a path prefix also need the locations at the root of the host that [OAuth](api.md#oauth) lists.
 
 ## GitHub ingress
 
-GitHub calls two addresses, so both have to be reachable from the internet over HTTPS: `{public_url}/api/v1/hooks/github` for webhooks and `{public_url}/auth/github/callback` for [sign-in](github-sign-in.md). The [GitHub App](github-app.md) made with one click has both already.
+GitHub calls two addresses, so both have to be reachable from the internet over HTTPS: `{public_url}/api/v1/hooks/github` for webhooks and `{public_url}/auth/github/callback` for [sign-in](accounts.md#sign-in). The [GitHub App](github-app.md) made with one click has both already.
 
 To see that webhooks arrive, redeliver the `ping` under *Advanced* in the App's settings: `200 {"pong":true}` means that path, secret and signature are right. An unsigned or wrongly signed request is answered 401, so GitHub's addresses need no allowlist.
 
@@ -150,7 +150,7 @@ podman compose -f compose.server.yaml up -d
 podman compose -f compose.server.yaml exec server sentinel admin status
 ```
 
-`--format docker` keeps the health check. The volume at `/var/lib/sentinel` holds the database and `master.key`; [back both up](backup.md), apart from each other. Set `public_url` in `server-container.toml`: without it no link the controller makes can be opened.
+`--format docker` keeps the health check. The volume at `/var/lib/sentinel` holds the database and `master.key`; [back both up](operate.md#back-up), apart from each other. Set `public_url` in `server-container.toml`: without it no link the controller makes can be opened.
 
 - **Ports.** 7080 and 7443 are published on the host's loopback. Change the address of 7443 when workers on other machines have to reach it, and never publish 7080 or 3000 beyond the reverse proxy.
 - **Secrets.** Files such as the mail key must belong to uid 10001 with mode 0600. A bind mount from a rootless host cannot give that, so write them into the volume, from a container of the same image, and name them by their path in it.
