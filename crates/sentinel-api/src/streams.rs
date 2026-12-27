@@ -588,6 +588,10 @@ impl Streams {
         self.shared.seats.held()
     }
 
+    pub(crate) fn refused(&self, limit: SeatRefusal) -> u64 {
+        self.shared.seats.refused(limit)
+    }
+
     pub(crate) fn admit(
         &self,
         user: UserId,

@@ -1664,6 +1664,16 @@ fn what_another_organization_does_is_heard_by_nobody_else() {
     for (who, lines) in quiet(&open) {
         assert!(!lines.is_empty(), "{who} did not hear its own job end");
     }
+
+    // Whose limit is reached is not said: "for this organization" would tell of others.
+    let (one, path) = (&world.callers[0], &paths[0]);
+    let held: Vec<Listener> = (paths.len()..sentinel_api::STREAMS_PER_USER)
+        .map(|_| Listener::open(&world, one, path))
+        .collect();
+    let refused = world.ask(one, "GET", path, &Body::None);
+    assert_eq!(refused.status, 429, "{} open", held.len());
+    let body: Value = serde_json::from_str(&refused.body).unwrap();
+    assert_eq!(body["message"], "too many open streams; retry");
 }
 
 impl World {

@@ -1710,20 +1710,13 @@ fn subscriber(state: &State, user: UserId, tenant: TenantId) -> Result<crate::Se
     state
         .subscribers
         .take(user, Some(tenant))
-        .map_err(|refusal| no_seat("parked subscribers", refusal))
+        .map_err(|_| no_seat("parked subscribers"))
 }
 
-fn no_seat(what: &str, refusal: crate::SeatRefusal) -> ApiError {
-    let whose = match refusal {
-        crate::SeatRefusal::Full => "",
-        crate::SeatRefusal::UserFull => " for this user",
-        crate::SeatRefusal::TenantFull => " for this organization",
-    };
-    err(
-        ErrorCode::RateLimited,
-        format!("too many {what}{whose}; retry"),
-    )
-    .with_detail("retry_after_ms", SUBSCRIBER_RETRY_MS)
+/// The same answer whoever holds the seats: which limit it was would tell of others. The metrics tell the operator.
+fn no_seat(what: &str) -> ApiError {
+    err(ErrorCode::RateLimited, format!("too many {what}; retry"))
+        .with_detail("retry_after_ms", SUBSCRIBER_RETRY_MS)
 }
 
 fn attempt_log(
@@ -2062,7 +2055,7 @@ fn events(
             who.principal.user,
             subject.tenant().or(who.principal.tenant),
         )
-        .map_err(|refusal| no_seat("open streams", refusal))?;
+        .map_err(|_| no_seat("open streams"))?;
     Ok(Reply::Events(Box::new(Opening {
         _seat: seat,
         who: presented,

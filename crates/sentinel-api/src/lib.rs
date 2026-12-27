@@ -34,7 +34,7 @@ use std::{
     net::SocketAddr,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, AtomicUsize},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -235,6 +235,8 @@ pub(crate) struct Seats {
     total: usize,
     per_user: usize,
     held: Mutex<Vec<(UserId, Option<TenantId>)>>,
+    /// By [`SeatRefusal`].
+    refused: [AtomicU64; 3],
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -244,12 +246,21 @@ pub(crate) enum SeatRefusal {
     TenantFull,
 }
 
+impl SeatRefusal {
+    pub(crate) const LIMITS: [(Self, &str); 3] = [
+        (Self::Full, "all"),
+        (Self::UserFull, "user"),
+        (Self::TenantFull, "organization"),
+    ];
+}
+
 impl Seats {
     pub(crate) fn new(total: usize, per_user: usize) -> Arc<Self> {
         Arc::new(Self {
             total,
             per_user,
             held: Mutex::default(),
+            refused: Default::default(),
         })
     }
 
@@ -261,12 +272,21 @@ impl Seats {
         self.lock().len()
     }
 
+    pub(crate) fn refused(&self, limit: SeatRefusal) -> u64 {
+        self.refused[limit as usize].load(Ordering::Relaxed)
+    }
+
     /// `tenant` is whose data is waited for, or whose the credential is; `None` for a person who waits for all of theirs.
     pub(crate) fn take(
         self: &Arc<Self>,
         user: UserId,
         tenant: Option<TenantId>,
     ) -> Result<Seat, SeatRefusal> {
+        self.seat(user, tenant)
+            .inspect_err(|limit| _ = self.refused[*limit as usize].fetch_add(1, Ordering::Relaxed))
+    }
+
+    fn seat(self: &Arc<Self>, user: UserId, tenant: Option<TenantId>) -> Result<Seat, SeatRefusal> {
         let mut held = self.lock();
         if held.len() >= self.total {
             return Err(SeatRefusal::Full);
