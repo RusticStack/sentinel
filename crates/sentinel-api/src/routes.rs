@@ -41,7 +41,7 @@ use crate::{
 };
 
 pub(crate) mod account;
-mod admin;
+pub(crate) mod admin;
 mod email;
 mod evidence;
 mod failure;
@@ -1694,16 +1694,24 @@ impl Standing {
     }
 }
 
-fn subscriber(state: &State, user: UserId) -> Result<crate::Subscriber<'_>, ApiError> {
-    state.subscribers.take(user).map_err(|refusal| {
-        let message = match refusal {
-            crate::SubscriberRefusal::Full => "too many parked subscribers; retry",
-            crate::SubscriberRefusal::UserFull => {
-                "too many parked subscribers for this user; retry"
-            }
-        };
-        err(ErrorCode::RateLimited, message).with_detail("retry_after_ms", SUBSCRIBER_RETRY_MS)
-    })
+fn subscriber(state: &State, user: UserId, tenant: TenantId) -> Result<crate::Seat, ApiError> {
+    state
+        .subscribers
+        .take(user, Some(tenant))
+        .map_err(|refusal| no_seat("parked subscribers", refusal))
+}
+
+fn no_seat(what: &str, refusal: crate::SeatRefusal) -> ApiError {
+    let whose = match refusal {
+        crate::SeatRefusal::Full => "",
+        crate::SeatRefusal::UserFull => " for this user",
+        crate::SeatRefusal::TenantFull => " for this organization",
+    };
+    err(
+        ErrorCode::RateLimited,
+        format!("too many {what}{whose}; retry"),
+    )
+    .with_detail("retry_after_ms", SUBSCRIBER_RETRY_MS)
 }
 
 fn attempt_log(
@@ -1874,7 +1882,7 @@ fn attempt_logs(state: &State, request: &mut Request, attempt: &str, query: &str
     let mut frontier = state.logs.frontier(attempt);
     let mut tail = read()?;
     let deadline = std::time::Instant::now() + LOG_WAIT;
-    let mut parked: Option<crate::Subscriber<'_>> = None;
+    let mut parked: Option<crate::Seat> = None;
     let mut standing: Option<Standing> = None;
     while wait
         && tail.frames.is_empty()
@@ -1883,7 +1891,7 @@ fn attempt_logs(state: &State, request: &mut Request, attempt: &str, query: &str
         && tail.next_after.is_none()
     {
         if parked.is_none() {
-            parked = Some(subscriber(state, who.principal.user)?);
+            parked = Some(subscriber(state, who.principal.user, tenant)?);
             standing = Some(Standing::new(state, tenant)?);
             request.yield_handler();
         }
@@ -2025,15 +2033,15 @@ fn events(
             "a stream needs its own credential",
         )
     })?;
-    let slot = state.streams.admit(who.principal.user).map_err(|refusal| {
-        let message = match refusal {
-            crate::SubscriberRefusal::Full => "too many open streams; retry",
-            crate::SubscriberRefusal::UserFull => "too many open streams for this user; retry",
-        };
-        err(ErrorCode::RateLimited, message).with_detail("retry_after_ms", SUBSCRIBER_RETRY_MS)
-    })?;
+    let seat = state
+        .streams
+        .admit(
+            who.principal.user,
+            subject.tenant().or(who.principal.tenant),
+        )
+        .map_err(|refusal| no_seat("open streams", refusal))?;
     Ok(Reply::Events(Box::new(Opening {
-        _slot: slot,
+        _seat: seat,
         who: presented,
         scope,
         subject,
@@ -2165,11 +2173,11 @@ fn run_wait(state: &State, request: &mut Request, run: &str, query: &str) -> Rou
     let mut seen = changes.generation();
     let mut current = version()?;
     let mut checked = std::time::Instant::now();
-    let mut parked: Option<crate::Subscriber<'_>> = None;
+    let mut parked: Option<crate::Seat> = None;
     let mut standing: Option<Standing> = None;
     while since == Some(current.version) && !current.finished {
         if parked.is_none() {
-            parked = Some(subscriber(state, who.principal.user)?);
+            parked = Some(subscriber(state, who.principal.user, tenant)?);
             standing = Some(Standing::new(state, tenant)?);
             request.yield_handler();
         }
