@@ -21,6 +21,7 @@ use std::{
 
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use sentinel_core::{TenantId, UnixMillis, UploadId};
+use sentinel_protocol::binary;
 
 use crate::{Error, Result, space::Admission};
 
@@ -555,33 +556,33 @@ impl Objects {
         if bytes > i64::MAX as u64 {
             return Err(Error::InvalidInput("quota"));
         }
-        tx.execute(
+        tx.prepare_cached(
             "INSERT INTO storage_policies(tenant_id, repo_id, quota_bytes, updated_ms)
              VALUES (?1, X'', ?2, ?3)
              ON CONFLICT(tenant_id, repo_id) DO UPDATE SET
                  quota_bytes = excluded.quota_bytes, updated_ms = excluded.updated_ms",
-            params![
-                tenant.as_bytes().as_slice(),
-                bytes as i64,
-                UnixMillis::now().0
-            ],
-        )?;
+        )?
+        .execute(params![
+            tenant.as_bytes().as_slice(),
+            bytes as i64,
+            UnixMillis::now().0
+        ])?;
         Ok(())
     }
 
     pub fn clear_quota(&self, tx: &Transaction<'_>, tenant: TenantId) -> Result<()> {
         let t = tenant.as_bytes().as_slice();
-        tx.execute(
+        tx.prepare_cached(
             "UPDATE storage_policies SET quota_bytes = NULL, updated_ms = ?2
              WHERE tenant_id = ?1 AND repo_id = X''",
-            params![t, UnixMillis::now().0],
-        )?;
-        tx.execute(
+        )?
+        .execute(params![t, UnixMillis::now().0])?;
+        tx.prepare_cached(
             "DELETE FROM storage_policies WHERE tenant_id = ?1 AND repo_id = X''
              AND quota_bytes IS NULL AND log_retention_ms IS NULL
              AND artifact_retention_ms IS NULL",
-            params![t],
-        )?;
+        )?
+        .execute(params![t])?;
         Ok(())
     }
 
@@ -600,19 +601,19 @@ impl Objects {
         if ttl_ms <= 0 || ttl_ms > MAX_LEASE_TTL_MS {
             return Err(Error::InvalidInput("lease ttl"));
         }
-        tx.execute(
+        tx.prepare_cached(
             "INSERT INTO object_leases(tenant_id, digest, holder, until_ms, created_ms)
              VALUES (?1, ?2, ?3, ?4, ?5)
              ON CONFLICT(tenant_id, digest, holder)
              DO UPDATE SET until_ms = excluded.until_ms",
-            params![
-                tenant.as_bytes().as_slice(),
-                digest.as_bytes().as_slice(),
-                holder,
-                now.0 + ttl_ms,
-                now.0,
-            ],
-        )?;
+        )?
+        .execute(params![
+            tenant.as_bytes().as_slice(),
+            digest.as_bytes().as_slice(),
+            holder,
+            now.0 + ttl_ms,
+            now.0,
+        ])?;
         Ok(())
     }
 
@@ -623,15 +624,15 @@ impl Objects {
         digest: Digest,
         holder: &str,
     ) -> Result<()> {
-        tx.execute(
+        tx.prepare_cached(
             "DELETE FROM object_leases
              WHERE tenant_id = ?1 AND digest = ?2 AND holder = ?3",
-            params![
-                tenant.as_bytes().as_slice(),
-                digest.as_bytes().as_slice(),
-                holder
-            ],
-        )?;
+        )?
+        .execute(params![
+            tenant.as_bytes().as_slice(),
+            digest.as_bytes().as_slice(),
+            holder
+        ])?;
         Ok(())
     }
 
@@ -648,11 +649,12 @@ impl Objects {
         drop(stmt);
         let mut swept = 0u32;
         for (tenant, digest, holder) in expired {
-            swept += tx.execute(
-                "DELETE FROM object_leases
+            swept += tx
+                .prepare_cached(
+                    "DELETE FROM object_leases
                  WHERE tenant_id = ?1 AND digest = ?2 AND holder = ?3",
-                params![tenant, digest, holder],
-            )? as u32;
+                )?
+                .execute(params![tenant, digest, holder])? as u32;
         }
         Ok(swept)
     }
@@ -862,16 +864,17 @@ impl Objects {
 
     /// An error leaves the transaction uncommitted; the caller must not swallow it.
     pub fn commit(&self, tx: &Transaction<'_>, staged: &Staged) -> Result<bool> {
-        let changed = tx.execute(
-            "INSERT OR IGNORE INTO objects(tenant_id, digest, len, created_ms)
+        let changed = tx
+            .prepare_cached(
+                "INSERT OR IGNORE INTO objects(tenant_id, digest, len, created_ms)
              VALUES (?1, ?2, ?3, ?4)",
-            (
+            )?
+            .execute((
                 staged.tenant.as_bytes().as_slice(),
                 staged.digest.as_bytes().as_slice(),
                 staged.len as i64,
                 UnixMillis::now().0,
-            ),
-        )?;
+            ))?;
         // A sealed upload swaps its reservation for the object: a check would count the bytes twice.
         if changed == 1 && staged.charge.is_some() {
             let owned = self.owed(tx, staged.tenant)?.saturating_sub(staged.len);
@@ -993,8 +996,10 @@ impl Objects {
     }
 
     pub fn meta(&self, conn: &Connection, tenant: TenantId, digest: Digest) -> Result<Meta> {
-        conn.query_row(
+        conn.prepare_cached(
             "SELECT len, created_ms FROM objects WHERE tenant_id = ?1 AND digest = ?2",
+        )?
+        .query_row(
             (tenant.as_bytes().as_slice(), digest.as_bytes().as_slice()),
             |row| {
                 Ok(Meta {
@@ -1169,21 +1174,23 @@ impl Objects {
             }
             payload_len = payload_len.saturating_add(*len);
         }
-        let newest = tx.query_row(
-            "SELECT COALESCE(MAX(version), 0) FROM manifests
+        let newest = tx
+            .prepare_cached(
+                "SELECT COALESCE(MAX(version), 0) FROM manifests
              WHERE tenant_id = ?1 AND kind = ?2 AND name = ?3",
-            (tenant.as_bytes().as_slice(), kind, staged.name.as_bytes()),
-            |row| row.get::<_, i64>(0),
-        )? as u64;
+            )?
+            .query_row(
+                (tenant.as_bytes().as_slice(), kind, staged.name.as_bytes()),
+                |row| row.get::<_, i64>(0),
+            )? as u64;
         if staged.version <= newest {
             staged.renumber(newest + 1)?;
         } else if !staged.path.try_exists()? {
             return Err(Error::Corrupt("manifest missing"));
         }
         let version = staged.version as i64;
-        tx.execute(
-            "INSERT INTO manifests(tenant_id, kind, name, version, digest, entries, payload_len, created_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        tx.prepare_cached("INSERT INTO manifests(tenant_id, kind, name, version, digest, entries, payload_len, created_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)")?.execute(
             (
                 tenant.as_bytes().as_slice(),
                 kind,
@@ -1222,9 +1229,11 @@ impl Objects {
     ) -> Result<Manifest> {
         let (version, digest, payload_len, created_ms) = match version {
             Some(version) => conn
-                .query_row(
+                .prepare_cached(
                     "SELECT version, digest, payload_len, created_ms FROM manifests
                      WHERE tenant_id = ?1 AND kind = ?2 AND name = ?3 AND version = ?4",
+                )?
+                .query_row(
                     (
                         tenant.as_bytes().as_slice(),
                         kind.code() as i64,
@@ -1235,10 +1244,12 @@ impl Objects {
                 )
                 .optional()?,
             None => conn
-                .query_row(
+                .prepare_cached(
                     "SELECT version, digest, payload_len, created_ms FROM manifests
                      WHERE tenant_id = ?1 AND kind = ?2 AND name = ?3
                      ORDER BY version DESC LIMIT 1",
+                )?
+                .query_row(
                     (
                         tenant.as_bytes().as_slice(),
                         kind.code() as i64,
@@ -1523,9 +1534,8 @@ impl Objects {
         if let Some(a) = self.admission.get() {
             a.check(declared_len)?;
         }
-        tx.execute(
-            "INSERT INTO uploads(id, tenant_id, declared_len, digest, ranges, expires_ms, created_ms)
-             VALUES (?1, ?2, ?3, ?4, X'', ?5, ?6)",
+        tx.prepare_cached("INSERT INTO uploads(id, tenant_id, declared_len, digest, ranges, expires_ms, created_ms)
+             VALUES (?1, ?2, ?3, ?4, X'', ?5, ?6)")?.execute(
             params![
                 id.as_bytes().as_slice(),
                 tenant.as_bytes().as_slice(),
@@ -1540,15 +1550,14 @@ impl Objects {
     }
 
     pub fn upload_owner(&self, conn: &Connection, id: UploadId) -> Result<TenantId> {
-        conn.query_row(
-            "SELECT tenant_id FROM uploads WHERE id = ?1",
-            params![id.as_bytes().as_slice()],
-            |row| row.get::<_, Vec<u8>>(0),
-        )
-        .optional()?
-        .map(tenant_from)
-        .transpose()?
-        .ok_or(Error::NotFound)
+        conn.prepare_cached("SELECT tenant_id FROM uploads WHERE id = ?1")?
+            .query_row(params![id.as_bytes().as_slice()], |row| {
+                row.get::<_, Vec<u8>>(0)
+            })
+            .optional()?
+            .map(tenant_from)
+            .transpose()?
+            .ok_or(Error::NotFound)
     }
 
     pub fn upload(
@@ -1632,14 +1641,14 @@ impl Objects {
         let mut ranges = row.ranges;
         ranges_insert(&mut ranges, chunk.start, chunk.end)?;
         let received: u64 = ranges.iter().map(|(s, e)| e - s).sum();
-        tx.execute(
+        tx.prepare_cached(
             "UPDATE uploads SET ranges = ?2, received = ?3 WHERE id = ?1 AND state_code = 0",
-            params![
-                chunk.id.as_bytes().as_slice(),
-                encode_ranges(&ranges),
-                received as i64
-            ],
-        )?;
+        )?
+        .execute(params![
+            chunk.id.as_bytes().as_slice(),
+            encode_ranges(&ranges),
+            received as i64
+        ])?;
         let delta = received - row.received;
         if let Some(a) = chunk.admission.take() {
             let excess = chunk.admitted.saturating_sub(delta);
@@ -1674,15 +1683,17 @@ impl Objects {
         id: UploadId,
         now: UnixMillis,
     ) -> Result<bool> {
-        Ok(tx.execute(
-            "UPDATE uploads SET state_code = 2
+        Ok(tx
+            .prepare_cached(
+                "UPDATE uploads SET state_code = 2
              WHERE id = ?1 AND tenant_id = ?2 AND state_code = 0 AND expires_ms <= ?3",
-            params![
+            )?
+            .execute(params![
                 id.as_bytes().as_slice(),
                 tenant.as_bytes().as_slice(),
                 now.0
-            ],
-        )? == 1)
+            ])?
+            == 1)
     }
 
     pub fn drop_upload(&self, id: UploadId) {
@@ -1793,13 +1804,11 @@ impl Objects {
             UploadState::Open => {}
         }
         // Close the upload first: its reservation leaves usage as the object row's length enters it.
-        tx.execute(
-            "UPDATE uploads SET state_code = 1, object_digest = ?2 WHERE id = ?1",
-            params![
+        tx.prepare_cached("UPDATE uploads SET state_code = 1, object_digest = ?2 WHERE id = ?1")?
+            .execute(params![
                 plan.id.as_bytes().as_slice(),
                 plan.digest.as_bytes().as_slice()
-            ],
-        )?;
+            ])?;
         let staged = plan.staged.as_ref().ok_or(Error::Corrupt("upload seal"))?;
         debug_assert_eq!(staged.len, plan.len);
         if !self.commit(tx, staged)? {
@@ -1842,10 +1851,8 @@ impl Objects {
         if row.state != UploadState::Open {
             return Err(Error::Conflict);
         }
-        tx.execute(
-            "UPDATE uploads SET state_code = 2 WHERE id = ?1",
-            params![id.as_bytes().as_slice()],
-        )?;
+        tx.prepare_cached("UPDATE uploads SET state_code = 2 WHERE id = ?1")?
+            .execute(params![id.as_bytes().as_slice()])?;
         if let Some(a) = self.admission.get() {
             a.release_upload(id);
         }
@@ -1869,10 +1876,8 @@ impl Objects {
         drop(stmt);
         let mut swept = 0u32;
         for id in expired {
-            tx.execute(
-                "UPDATE uploads SET state_code = 2 WHERE id = ?1",
-                params![id.as_bytes().as_slice()],
-            )?;
+            tx.prepare_cached("UPDATE uploads SET state_code = 2 WHERE id = ?1")?
+                .execute(params![id.as_bytes().as_slice()])?;
             if let Some(a) = self.admission.get() {
                 a.release_upload(id);
             }
@@ -1890,16 +1895,17 @@ impl Objects {
         name: &str,
         version: u64,
     ) -> Result<Option<Doomed>> {
-        let deleted = tx.execute(
-            "DELETE FROM manifests
+        let deleted = tx
+            .prepare_cached(
+                "DELETE FROM manifests
              WHERE tenant_id = ?1 AND kind = ?2 AND name = ?3 AND version = ?4",
-            params![
+            )?
+            .execute(params![
                 tenant.as_bytes().as_slice(),
                 kind.code() as i64,
                 name.as_bytes(),
                 version as i64
-            ],
-        )?;
+            ])?;
         Ok((deleted == 1).then(|| Doomed {
             path: self.manifest_path(tenant, kind, name.as_bytes(), version),
             owner: Owner::Manifest {
@@ -1930,10 +1936,11 @@ impl Objects {
             if self.reader_active(tenant, digest) {
                 continue;
             }
-            tx.execute(
-                "DELETE FROM objects WHERE tenant_id = ?1 AND digest = ?2",
-                params![tenant.as_bytes().as_slice(), digest.as_bytes().as_slice()],
-            )?;
+            tx.prepare_cached("DELETE FROM objects WHERE tenant_id = ?1 AND digest = ?2")?
+                .execute(params![
+                    tenant.as_bytes().as_slice(),
+                    digest.as_bytes().as_slice()
+                ])?;
             reclaimed.objects += 1;
             reclaimed.bytes += len as u64;
             reclaimed.doomed.push(Doomed {
@@ -2471,9 +2478,11 @@ pub struct UploadStatus {
 }
 
 fn upload_row(conn: &Connection, tenant: TenantId, id: UploadId) -> Result<Option<UploadRow>> {
-    conn.query_row(
+    conn.prepare_cached(
         "SELECT state_code, declared_len, digest, received, ranges, expires_ms, object_digest
          FROM uploads WHERE id = ?1 AND tenant_id = ?2",
+    )?
+    .query_row(
         params![id.as_bytes().as_slice(), tenant.as_bytes().as_slice()],
         |row| {
             let blob = |index: usize| -> std::result::Result<Option<Digest>, rusqlite::Error> {
@@ -2507,10 +2516,7 @@ fn upload_row(conn: &Connection, tenant: TenantId, id: UploadId) -> Result<Optio
 
 fn encode_ranges(ranges: &[(u64, u64)]) -> Vec<u8> {
     let mut out = Vec::with_capacity(ranges.len() * 16);
-    for (start, end) in ranges {
-        out.extend_from_slice(&start.to_le_bytes());
-        out.extend_from_slice(&end.to_le_bytes());
-    }
+    binary::put_ranges(&mut out, ranges);
     out
 }
 
@@ -2518,17 +2524,7 @@ fn decode_ranges(bytes: &[u8]) -> Result<Vec<(u64, u64)>> {
     if !bytes.len().is_multiple_of(16) || bytes.len() / 16 > MAX_UPLOAD_RANGES {
         return Err(Error::Corrupt("upload ranges"));
     }
-    Ok(bytes
-        .as_chunks::<16>()
-        .0
-        .iter()
-        .map(|pair| {
-            (
-                u64::from_le_bytes(pair[..8].try_into().unwrap()),
-                u64::from_le_bytes(pair[8..].try_into().unwrap()),
-            )
-        })
-        .collect())
+    Ok(binary::ranges(bytes).collect())
 }
 
 fn ranges_insert(ranges: &mut Vec<(u64, u64)>, start: u64, end: u64) -> Result<()> {
@@ -2630,49 +2626,44 @@ fn encode_manifest(kind: Kind, name: &str, entries: &[Entry]) -> Vec<u8> {
     out
 }
 
-fn take<'a>(bytes: &mut &'a [u8], n: usize) -> Result<&'a [u8]> {
-    if bytes.len() < n {
-        return Err(Error::Corrupt("manifest record"));
-    }
-    let (head, tail) = bytes.split_at(n);
-    *bytes = tail;
-    Ok(head)
-}
-
 fn decode_manifest(bytes: &[u8]) -> Result<(Kind, Vec<u8>, Vec<Entry>)> {
+    fn next<const N: usize>(rest: &mut &[u8]) -> Result<[u8; N]> {
+        binary::take(rest).ok_or(Error::Corrupt("manifest record"))
+    }
+    // A text behind its length.
+    fn text(rest: &mut &[u8]) -> Result<Vec<u8>> {
+        let len = usize::from(u16::from_le_bytes(next(rest)?));
+        let text = rest.split_off(..len);
+        text.map(<[u8]>::to_vec)
+            .ok_or(Error::Corrupt("manifest record"))
+    }
+
     let mut rest = bytes;
-    if take(&mut rest, 4)? != MANIFEST_MAGIC {
+    if next(&mut rest)? != *MANIFEST_MAGIC {
         return Err(Error::Corrupt("manifest magic"));
     }
-    if u16::from_le_bytes(take(&mut rest, 2)?.try_into().unwrap()) != MANIFEST_FORMAT {
+    if u16::from_le_bytes(next(&mut rest)?) != MANIFEST_FORMAT {
         return Err(Error::Corrupt("manifest format"));
     }
-    let kind = Kind::from_code(take(&mut rest, 1)?[0])?;
-    let name_len = u16::from_le_bytes(take(&mut rest, 2)?.try_into().unwrap()) as usize;
-    let name = take(&mut rest, name_len)?.to_vec();
-    let count = u32::from_le_bytes(take(&mut rest, 4)?.try_into().unwrap()) as usize;
+    let [kind] = next(&mut rest)?;
+    let kind = Kind::from_code(kind)?;
+    let name = text(&mut rest)?;
+    let count = u32::from_le_bytes(next(&mut rest)?) as usize;
     if count > MAX_MANIFEST_ENTRIES {
         return Err(Error::Corrupt("manifest entries"));
     }
     let mut entries = Vec::with_capacity(count.min(1024));
     for _ in 0..count {
-        let path_len = u16::from_le_bytes(take(&mut rest, 2)?.try_into().unwrap()) as usize;
-        let path = String::from_utf8(take(&mut rest, path_len)?.to_vec())
-            .map_err(|_| Error::Corrupt("manifest path"))?;
-        let digest = Digest::from_bytes(
-            <[u8; 32]>::try_from(take(&mut rest, 32)?)
-                .map_err(|_| Error::Corrupt("manifest digest"))?,
-        );
-        let len = u64::from_le_bytes(take(&mut rest, 8)?.try_into().unwrap());
-        let mode = u32::from_le_bytes(take(&mut rest, 4)?.try_into().unwrap());
+        let path =
+            String::from_utf8(text(&mut rest)?).map_err(|_| Error::Corrupt("manifest path"))?;
         if !valid_entry_path(&path) {
             return Err(Error::Corrupt("manifest path"));
         }
         entries.push(Entry {
             path,
-            digest,
-            len,
-            mode,
+            digest: Digest::from_bytes(next(&mut rest)?),
+            len: u64::from_le_bytes(next(&mut rest)?),
+            mode: u32::from_le_bytes(next(&mut rest)?),
         });
     }
     if !rest.is_empty() {

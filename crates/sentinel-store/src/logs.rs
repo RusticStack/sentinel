@@ -17,8 +17,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-use sentinel_core::{AttemptId, JobId, RunId, UnixMillis};
-use sentinel_protocol::logs::{FRAME_HEADER_BYTES, Frame, Record, RecordError};
+use sentinel_core::{AttemptId, JobId, RunId, UnixMillis, hex};
+use sentinel_protocol::{
+    binary::{self, take},
+    logs::{FRAME_HEADER_BYTES, Frame, Record, RecordError},
+};
 
 use crate::{Changes, Error, Result, objects::sync_dir, space::Admission};
 
@@ -53,7 +56,6 @@ pub const MAX_HOLES: usize = 4096;
 /// other trace, and a line number from stored order is only exact below it.
 const JUMP_MAGIC: &[u8; 4] = b"SNLJ";
 const JUMP_FORMAT: u16 = 1;
-const JUMP_BYTES: usize = 14;
 
 /// Two descriptors each. An attempt whose end never comes (a lost worker, a lapsed lease) would hold its writer for
 /// the life of the process; one that was closed is reopened from disk by the next frame.
@@ -85,24 +87,29 @@ impl Entry {
         out
     }
 
-    fn decode(bytes: &[u8]) -> Option<Entry> {
-        if bytes.len() < INDEX_ENTRY_BYTES {
-            return None;
-        }
-        let kind = bytes[0];
+    fn decode(bytes: &[u8; INDEX_ENTRY_BYTES]) -> Option<Entry> {
+        let mut rest = &bytes[..];
+        let [kind] = take(&mut rest)?;
         if kind != KIND_CHECKPOINT && kind != KIND_SEAL {
             return None;
         }
         Some(Entry {
             kind,
-            seq: u64::from_le_bytes(bytes[1..9].try_into().ok()?),
-            seg: u32::from_le_bytes(bytes[9..13].try_into().ok()?),
-            step: u32::from_le_bytes(bytes[13..17].try_into().ok()?),
-            line: u64::from_le_bytes(bytes[17..25].try_into().ok()?),
-            bytes: u64::from_le_bytes(bytes[25..33].try_into().ok()?),
-            ms: i64::from_le_bytes(bytes[33..41].try_into().ok()?),
+            seq: u64::from_le_bytes(take(&mut rest)?),
+            seg: u32::from_le_bytes(take(&mut rest)?),
+            step: u32::from_le_bytes(take(&mut rest)?),
+            line: u64::from_le_bytes(take(&mut rest)?),
+            bytes: u64::from_le_bytes(take(&mut rest)?),
+            ms: i64::from_le_bytes(take(&mut rest)?),
         })
     }
+}
+
+/// What follows the header of a sidecar file, `None` when it is not of that kind and format.
+fn body<'a>(bytes: &'a [u8], magic: &[u8; 4], format: u16) -> Option<&'a [u8]> {
+    bytes
+        .strip_prefix(magic)?
+        .strip_prefix(&format.to_le_bytes())
 }
 
 struct Open {
@@ -540,9 +547,7 @@ impl LogStore {
             (None, None) => None,
         };
         let index_bytes = fs::read(&index_path).unwrap_or_default();
-        let valid = index_bytes.len() >= 6
-            && index_bytes[..4] == *INDEX_MAGIC
-            && u16::from_le_bytes(index_bytes[4..6].try_into().expect("2")) == INDEX_FORMAT;
+        let valid = body(&index_bytes, INDEX_MAGIC, INDEX_FORMAT).is_some();
         let entries = if valid {
             read_index(&index_bytes)?
         } else {
@@ -1026,11 +1031,7 @@ impl LogStore {
         let mut header = [0u8; 6];
         file.seek(SeekFrom::Start(0))?;
         file.read_exact(&mut header)?;
-        if header[..4] != *INDEX_MAGIC
-            || u16::from_le_bytes(header[4..6].try_into().expect("2")) != INDEX_FORMAT
-        {
-            return Err(Error::Corrupt("log index"));
-        }
+        body(&header, INDEX_MAGIC, INDEX_FORMAT).ok_or(Error::Corrupt("log index"))?;
         let valid_len = len - 6;
         if valid_len < INDEX_ENTRY_BYTES as u64 {
             return Ok(None);
@@ -1330,24 +1331,13 @@ impl<'n> Scanner<'n> {
             raw[at..at + carry.len].copy_from_slice(&carry.buf[..carry.len]);
             at += carry.len;
         }
-        const HEX: &[u8; 16] = b"0123456789abcdef";
-        let mut text = String::with_capacity(2 * at);
-        for byte in &raw[..at] {
-            text.push(char::from(HEX[usize::from(byte >> 4)]));
-            text.push(char::from(HEX[usize::from(byte & 15)]));
-        }
-        text
+        hex::encode(&raw[..at])
     }
 
     fn seed(&mut self, text: &[u8]) -> Option<()> {
-        if !text.len().is_multiple_of(2) || text.len() > MAX_CARRY_TEXT {
-            return None;
-        }
         let mut raw = [0u8; CARRY_MAX_BYTES];
-        let raw = &mut raw[..text.len() / 2];
-        for (byte, pair) in raw.iter_mut().zip(text.as_chunks::<2>().0) {
-            *byte = (hex_digit(pair[0])? << 4) | hex_digit(pair[1])?;
-        }
+        let raw = raw.get_mut(..text.len() / 2)?;
+        hex::decode(text, raw)?;
         let (&format, rest) = raw.split_first()?;
         let (after, rest) = rest.split_first_chunk::<8>()?;
         let (needle, mut rest) = rest.split_first_chunk::<2>()?;
@@ -1378,14 +1368,6 @@ impl<'n> Scanner<'n> {
             rest = &r[len..];
         }
         rest.is_empty().then_some(())
-    }
-}
-
-const fn hex_digit(c: u8) -> Option<u8> {
-    match c {
-        b'0'..=b'9' => Some(c - b'0'),
-        b'a'..=b'f' => Some(c - b'a' + 10),
-        _ => None,
     }
 }
 
@@ -1542,27 +1524,22 @@ fn sweep_tmp(dir: &Path) {
 
 fn end_marker(dir: &Path) -> Option<(u64, Vec<(u64, u64)>)> {
     let bytes = fs::read(dir.join("end")).ok()?;
-    if bytes.len() < 18
-        || bytes[..4] != *END_MAGIC
-        || u16::from_le_bytes(bytes[4..6].try_into().ok()?) != END_FORMAT
-    {
-        return None;
-    }
-    let last_seq = u64::from_le_bytes(bytes[6..14].try_into().ok()?);
-    let count = u32::from_le_bytes(bytes[14..18].try_into().ok()?) as usize;
-    if bytes.len() < 18 + count * 16 {
-        return None;
-    }
-    let gaps = (0..count)
-        .map(|i| {
-            let at = 18 + i * 16;
-            (
-                u64::from_le_bytes(bytes[at..at + 8].try_into().expect("8")),
-                u64::from_le_bytes(bytes[at + 8..at + 16].try_into().expect("8")),
-            )
-        })
-        .collect();
+    let mut rest = body(&bytes, END_MAGIC, END_FORMAT)?;
+    let last_seq = u64::from_le_bytes(take(&mut rest)?);
+    let count = u32::from_le_bytes(take(&mut rest)?) as usize;
+    let gaps = binary::ranges(rest.get(..count.checked_mul(16)?)?).collect();
     Some((last_seq, gaps))
+}
+
+/// Writes a sidecar file so that a crash leaves the old one or the new one.
+fn put_sidecar(dir: &Path, name: &str, bytes: &[u8]) -> Result<()> {
+    let tmp = dir.join(format!("{name}.tmp"));
+    let mut file = File::create(&tmp)?;
+    file.write_all(bytes)?;
+    file.sync_data()?;
+    drop(file);
+    fs::rename(&tmp, dir.join(name))?;
+    sync_dir(dir)
 }
 
 /// What makes a log complete for `has_end`, a follower and a reopen. An end record without it is a finish that was cut
@@ -1573,18 +1550,8 @@ fn write_end_marker(dir: &Path, last_seq: u64, gaps: &[(u64, u64)]) -> Result<()
     bytes.extend_from_slice(&END_FORMAT.to_le_bytes());
     bytes.extend_from_slice(&last_seq.to_le_bytes());
     bytes.extend_from_slice(&(gaps.len() as u32).to_le_bytes());
-    for (from, to) in gaps {
-        bytes.extend_from_slice(&from.to_le_bytes());
-        bytes.extend_from_slice(&to.to_le_bytes());
-    }
-    let tmp = dir.join("end.tmp");
-    {
-        let mut file = File::create(&tmp)?;
-        file.write_all(&bytes)?;
-        file.sync_data()?;
-    }
-    fs::rename(&tmp, dir.join("end"))?;
-    sync_dir(dir)
+    binary::put_ranges(&mut bytes, gaps);
+    put_sidecar(dir, "end", &bytes)
 }
 
 fn sync_dirty(w: &mut Open) -> Result<()> {
@@ -1608,58 +1575,33 @@ fn persist_holes(w: &mut Open) -> Result<()> {
     bytes.extend_from_slice(HOLES_MAGIC);
     bytes.extend_from_slice(&HOLES_FORMAT.to_le_bytes());
     bytes.extend_from_slice(&(w.holes.len() as u32).to_le_bytes());
-    for (from, to) in &w.holes {
-        bytes.extend_from_slice(&from.to_le_bytes());
-        bytes.extend_from_slice(&to.to_le_bytes());
-    }
-    let tmp = w.dir.join("holes.tmp");
-    {
-        let mut file = File::create(&tmp)?;
-        file.write_all(&bytes)?;
-        file.sync_data()?;
-    }
-    fs::rename(&tmp, w.dir.join("holes"))?;
-    sync_dir(&w.dir)?;
+    binary::put_ranges(&mut bytes, &w.holes);
+    put_sidecar(&w.dir, "holes", &bytes)?;
     w.holes_dirty = false;
     Ok(())
 }
 
 fn read_holes(dir: &Path) -> Vec<(u64, u64)> {
-    let Ok(bytes) = fs::read(dir.join("holes")) else {
-        return Vec::new();
+    let bytes = fs::read(dir.join("holes")).unwrap_or_default();
+    let count_and_holes = |mut rest: &[u8]| {
+        let count = u32::from_le_bytes(take(&mut rest)?) as usize;
+        (count <= MAX_HOLES && rest.len() == count * 16).then(|| binary::ranges(rest).collect())
     };
-    if bytes.len() < 10
-        || bytes[..4] != *HOLES_MAGIC
-        || u16::from_le_bytes([bytes[4], bytes[5]]) != HOLES_FORMAT
-    {
-        return Vec::new();
-    }
-    let count = u32::from_le_bytes(bytes[6..10].try_into().expect("4")) as usize;
-    if count > MAX_HOLES || bytes.len() != 10 + count * 16 {
-        return Vec::new();
-    }
-    let mut holes = Vec::with_capacity(count);
-    for pair in bytes[10..].as_chunks::<16>().0 {
-        let from = u64::from_le_bytes(pair[..8].try_into().expect("8"));
-        let to = u64::from_le_bytes(pair[8..].try_into().expect("8"));
+    let read: Vec<_> = body(&bytes, HOLES_MAGIC, HOLES_FORMAT)
+        .and_then(count_and_holes)
+        .unwrap_or_default();
+    let mut holes = Vec::with_capacity(read.len());
+    for (from, to) in read {
         add_hole(&mut holes, from, to);
     }
     holes
 }
 
 fn write_first_hole(dir: &Path, seq: u64) -> Result<()> {
-    let mut bytes = [0u8; JUMP_BYTES];
-    bytes[..4].copy_from_slice(JUMP_MAGIC);
-    bytes[4..6].copy_from_slice(&JUMP_FORMAT.to_le_bytes());
-    bytes[6..].copy_from_slice(&seq.to_le_bytes());
-    let tmp = dir.join("jump.tmp");
-    {
-        let mut file = File::create(&tmp)?;
-        file.write_all(&bytes)?;
-        file.sync_data()?;
-    }
-    fs::rename(&tmp, dir.join("jump"))?;
-    sync_dir(dir)
+    let mut bytes = JUMP_MAGIC.to_vec();
+    bytes.extend_from_slice(&JUMP_FORMAT.to_le_bytes());
+    bytes.extend_from_slice(&seq.to_le_bytes());
+    put_sidecar(dir, "jump", &bytes)
 }
 
 /// The lowest sequence the log ever lacked, `None` when it never did. A sidecar that exists but cannot be read
@@ -1670,34 +1612,17 @@ fn read_first_hole(dir: &Path) -> Option<u64> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
         Err(_) => return Some(0),
     };
-    if bytes.len() == JUMP_BYTES
-        && bytes[..4] == *JUMP_MAGIC
-        && u16::from_le_bytes([bytes[4], bytes[5]]) == JUMP_FORMAT
-        && let Ok(seq) = <[u8; 8]>::try_from(&bytes[6..])
-    {
-        Some(u64::from_le_bytes(seq))
-    } else {
-        Some(0)
-    }
+    let seq = body(&bytes, JUMP_MAGIC, JUMP_FORMAT).and_then(|rest| rest.try_into().ok());
+    Some(seq.map_or(0, u64::from_le_bytes))
 }
 
 fn read_index(bytes: &[u8]) -> Result<Vec<Entry>> {
     if bytes.is_empty() {
         return Ok(Vec::new());
     }
-    if bytes.len() < 6
-        || bytes[..4] != *INDEX_MAGIC
-        || u16::from_le_bytes(bytes[4..6].try_into().expect("2")) != INDEX_FORMAT
-    {
-        return Err(Error::Corrupt("log index"));
-    }
-    let mut out = Vec::new();
-    let mut at = 6;
-    while let Some(entry) = Entry::decode(&bytes[at..]) {
-        out.push(entry);
-        at += INDEX_ENTRY_BYTES;
-    }
-    Ok(out)
+    let entries = body(bytes, INDEX_MAGIC, INDEX_FORMAT).ok_or(Error::Corrupt("log index"))?;
+    let (entries, _) = entries.as_chunks();
+    Ok(entries.iter().map_while(Entry::decode).collect())
 }
 
 fn index_write(w: &mut Open, bytes: &[u8]) -> Result<()> {
@@ -1958,10 +1883,7 @@ fn seg_decoder(dir: &Path, seg: u32, compressed: bool) -> Result<Decoder> {
         std::io::ErrorKind::UnexpectedEof => Error::Corrupt("compressed log segment"),
         _ => Error::Io(e),
     })?;
-    if header[..4] != *COMPRESSED_MAGIC
-        || u16::from_le_bytes(header[4..6].try_into().expect("2")) != COMPRESSED_FORMAT
-        || header[6] != CODEC_ZSTD
-    {
+    if body(&header, COMPRESSED_MAGIC, COMPRESSED_FORMAT) != Some(&[CODEC_ZSTD]) {
         return Err(Error::Corrupt("compressed log segment"));
     }
     Ok(Decoder {

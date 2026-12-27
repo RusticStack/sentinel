@@ -135,14 +135,7 @@ fn tag_matches(expected: &[u8; TAG_LEN], presented: &[u8]) -> bool {
 /// What the access log keeps of a token: 64 bits of its digest, enough to correlate a redemption with the requester
 /// that minted it and useless for spending it.
 pub(crate) fn digest(token: &str) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let hash = blake3::hash(token.as_bytes());
-    let mut out = String::with_capacity(16);
-    for byte in &hash.as_bytes()[..8] {
-        out.push(HEX[usize::from(byte >> 4)] as char);
-        out.push(HEX[usize::from(byte & 0x0f)] as char);
-    }
-    out
+    blake3::hash(token.as_bytes()).to_hex()[..16].to_owned()
 }
 
 #[cfg(test)]

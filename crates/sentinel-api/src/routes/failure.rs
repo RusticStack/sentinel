@@ -697,10 +697,7 @@ fn unreadable(format: ReportFormat) -> ParseResult {
 
 fn fit_diagnostic_text(diagnostic: &mut Diagnostic, remaining: &mut usize) -> bool {
     if diagnostic.message.len() > *remaining {
-        let mut end = *remaining;
-        while !diagnostic.message.is_char_boundary(end) {
-            end -= 1;
-        }
+        let end = diagnostic.message.floor_char_boundary(*remaining);
         diagnostic.message.truncate(end);
         *remaining = 0;
         diagnostic.code = None;
@@ -861,10 +858,7 @@ fn cap_failure_json(body: &mut Value, cap: usize) {
                     .filter(|text| text.len() > excess)
                     .map(str::to_owned);
                 if let Some(text) = text {
-                    let mut start = excess;
-                    while !text.is_char_boundary(start) {
-                        start += 1;
-                    }
+                    let start = text.ceil_char_boundary(excess);
                     frames[cut]["text"] = Value::String(text[start..].to_owned());
                     frames[cut]["cut"] = Value::Bool(true);
                     excess = excess.saturating_sub(start);
@@ -903,10 +897,8 @@ fn cap_failure_json(body: &mut Value, cap: usize) {
                     else {
                         continue;
                     };
-                    let mut keep = text.len().saturating_sub(excess).max(KEPT_MESSAGE_BYTES);
-                    while !text.is_char_boundary(keep) {
-                        keep -= 1;
-                    }
+                    let keep = text.len().saturating_sub(excess).max(KEPT_MESSAGE_BYTES);
+                    let keep = text.floor_char_boundary(keep);
                     excess = excess.saturating_sub(text.len() - keep);
                     item["message"] = Value::String(text[..keep].to_owned());
                     item["message_cut"] = Value::Bool(true);

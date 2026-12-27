@@ -89,32 +89,11 @@ const _: () = assert!(
 );
 
 #[derive(Default)]
-pub(crate) struct Outbound(AtomicUsize);
-
-pub(crate) struct OutboundSlot<'a>(&'a AtomicUsize);
-
-impl Drop for OutboundSlot<'_> {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
-    }
-}
+pub(crate) struct Outbound(Arc<AtomicUsize>);
 
 impl Outbound {
-    pub(crate) fn take(&self) -> Option<OutboundSlot<'_>> {
-        use std::sync::atomic::Ordering;
-        let mut held = self.0.load(Ordering::Acquire);
-        loop {
-            if held >= OUTBOUND {
-                return None;
-            }
-            match self
-                .0
-                .compare_exchange_weak(held, held + 1, Ordering::AcqRel, Ordering::Acquire)
-            {
-                Ok(_) => return Some(OutboundSlot(&self.0)),
-                Err(next) => held = next,
-            }
-        }
+    pub(crate) fn take(&self) -> Option<routes::Slot> {
+        routes::take_slot(&self.0, OUTBOUND)
     }
 }
 

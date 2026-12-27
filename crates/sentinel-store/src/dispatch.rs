@@ -197,14 +197,8 @@ pub fn labels_subset(job: &[u8], worker: &[u8]) -> bool {
 
 fn image_key(digest: &str) -> Option<[u8; IMAGE_KEY_BYTES]> {
     let hex = digest.strip_prefix("sha256:")?.as_bytes();
-    if hex.len() < IMAGE_KEY_BYTES * 2 {
-        return None;
-    }
     let mut key = [0u8; IMAGE_KEY_BYTES];
-    for (i, slot) in key.iter_mut().enumerate() {
-        let pair = std::str::from_utf8(&hex[i * 2..i * 2 + 2]).ok()?;
-        *slot = u8::from_str_radix(pair, 16).ok()?;
-    }
+    sentinel_core::hex::decode(hex.get(..IMAGE_KEY_BYTES * 2)?, &mut key)?;
     Some(key)
 }
 

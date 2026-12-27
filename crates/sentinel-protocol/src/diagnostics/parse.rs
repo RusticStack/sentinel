@@ -890,11 +890,8 @@ fn strip_leading_csi(mut line: &str) -> &str {
 }
 
 fn bounded_message(message: &str) -> String {
-    let mut start = message.len().saturating_sub(MAX_DIAGNOSTIC_MESSAGE_BYTES);
-    while !message.is_char_boundary(start) {
-        start += 1;
-    }
-    message[start..].to_owned()
+    let start = message.len().saturating_sub(MAX_DIAGNOSTIC_MESSAGE_BYTES);
+    message[message.ceil_char_boundary(start)..].to_owned()
 }
 
 fn append_bounded(target: &mut String, value: &str) -> bool {
@@ -903,11 +900,7 @@ fn append_bounded(target: &mut String, value: &str) -> bool {
         target.push_str(value);
         return false;
     }
-    let mut end = room;
-    while !value.is_char_boundary(end) {
-        end -= 1;
-    }
-    target.push_str(&value[..end]);
+    target.push_str(&value[..value.floor_char_boundary(room)]);
     true
 }
 

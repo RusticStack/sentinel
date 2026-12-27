@@ -1774,17 +1774,13 @@ impl Drop for Slot {
     }
 }
 
-fn take_slot(counter: &Arc<AtomicUsize>, cap: usize) -> Option<Slot> {
-    let mut held = counter.load(Ordering::Acquire);
-    loop {
-        if held >= cap {
-            return None;
-        }
-        match counter.compare_exchange_weak(held, held + 1, Ordering::AcqRel, Ordering::Acquire) {
-            Ok(_) => return Some(Slot(Arc::clone(counter))),
-            Err(next) => held = next,
-        }
-    }
+pub(crate) fn take_slot(counter: &Arc<AtomicUsize>, cap: usize) -> Option<Slot> {
+    counter
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |held| {
+            (held < cap).then_some(held + 1)
+        })
+        .ok()?;
+    Some(Slot(Arc::clone(counter)))
 }
 
 pub(crate) fn slot(state: &State) -> Result<Slot, ApiError> {
@@ -2095,7 +2091,10 @@ fn ready(state: &State) -> Route {
     let stopping = state.stop.load(Ordering::Acquire);
     let reads = state
         .store
-        .read(|c| Ok(c.query_row("SELECT 1", [], |r| r.get::<_, i64>(0))?))
+        .read(|c| {
+            Ok(c.prepare_cached("SELECT 1")?
+                .query_row([], |r| r.get::<_, i64>(0))?)
+        })
         .is_ok();
     let commits = !stopping && state.store.writer().write(|_| Ok(())).is_ok();
     let mut degraded: Vec<&str> = Vec::new();

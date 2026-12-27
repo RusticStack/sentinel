@@ -4,12 +4,9 @@
 //! it would put the same row at the head of the next pass's query and stop every later row for good; the batch skips it instead,
 //! counts it here and names it by table and primary key. Only the key is recorded, never another column of the row.
 
-use std::{
-    fmt::Write as _,
-    sync::{
-        Mutex,
-        atomic::{AtomicU64, Ordering},
-    },
+use std::sync::{
+    Mutex,
+    atomic::{AtomicU64, Ordering},
 };
 
 /// The most recent row passed over: the table and its primary key, in hexadecimal.
@@ -23,12 +20,9 @@ static TOTAL: AtomicU64 = AtomicU64::new(0);
 static LAST: Mutex<Option<Skipped>> = Mutex::new(None);
 
 pub(crate) fn note_blob(table: &'static str, key: &[u8]) {
-    let mut hex = String::with_capacity(key.len() * 2);
-    for byte in key {
-        let _ = write!(hex, "{byte:02x}");
-    }
+    let key = sentinel_core::hex::encode(key);
     TOTAL.fetch_add(1, Ordering::Relaxed);
-    *LAST.lock().unwrap_or_else(|p| p.into_inner()) = Some(Skipped { table, key: hex });
+    *LAST.lock().unwrap_or_else(|p| p.into_inner()) = Some(Skipped { table, key });
 }
 
 /// Rows passed over since the process started, process-wide across threads; a row that stays damaged is counted again every time a

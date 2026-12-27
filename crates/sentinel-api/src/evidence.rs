@@ -310,13 +310,7 @@ fn first_position(chunks: &[Chunk], offset: usize) -> Option<FramePosition> {
 
 pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, bytes);
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut output = String::with_capacity(64);
-    for byte in digest.as_ref() {
-        output.push(char::from(HEX[usize::from(byte >> 4)]));
-        output.push(char::from(HEX[usize::from(byte & 15)]));
-    }
-    output
+    sentinel_core::hex::encode(digest.as_ref())
 }
 
 pub(crate) fn looks_binary(bytes: &[u8]) -> bool {
@@ -351,10 +345,7 @@ pub(crate) fn bounded_log_suffix(bytes: &[u8], budget: usize) -> (String, bool) 
     }
     let decoded = String::from_utf8_lossy(bytes);
     let shown = diag::display_text(&decoded);
-    let mut start = shown.len().saturating_sub(budget);
-    while !shown.is_char_boundary(start) {
-        start += 1;
-    }
+    let start = shown.ceil_char_boundary(shown.len().saturating_sub(budget));
     (shown[start..].to_owned(), start > 0)
 }
 

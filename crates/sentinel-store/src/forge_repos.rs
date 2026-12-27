@@ -537,10 +537,9 @@ pub fn set_follow(
 ) -> Result<()> {
     let principal = authority.principal().ok_or(Error::Forbidden)?;
     crate::auth::require_tenant_admin(tx, principal, tenant)?;
-    let changed = tx.execute(
-        "UPDATE installations SET follow = ?3 WHERE id = ?1 AND tenant_id = ?2",
-        params![installation.as_bytes(), tenant.as_bytes(), follow],
-    )?;
+    let changed = tx
+        .prepare_cached("UPDATE installations SET follow = ?3 WHERE id = ?1 AND tenant_id = ?2")?
+        .execute(params![installation.as_bytes(), tenant.as_bytes(), follow])?;
     if changed != 1 {
         return Err(Error::NotFound);
     }
@@ -562,11 +561,13 @@ pub fn release(
     let principal = authority.principal().ok_or(Error::Forbidden)?;
     crate::auth::require_tenant_admin(tx, principal, tenant)?;
     authority.require_fresh(tx)?;
-    let bound: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM installations WHERE id = ?1 AND tenant_id = ?2)",
-        params![installation.as_bytes(), tenant.as_bytes()],
-        |r| r.get(0),
-    )?;
+    let bound: bool = tx
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM installations WHERE id = ?1 AND tenant_id = ?2)",
+        )?
+        .query_row(params![installation.as_bytes(), tenant.as_bytes()], |r| {
+            r.get(0)
+        })?;
     if !bound {
         return Err(Error::NotFound);
     }
