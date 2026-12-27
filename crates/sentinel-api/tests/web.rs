@@ -579,6 +579,38 @@ fn platform_administration_needs_the_platform_and_privileged_changes_a_step_up()
         (200, Some("closed"))
     );
 
+    let settings = "/api/v1/admin/settings";
+    let (status, before) = get(&f, settings, &f.auth);
+    assert_eq!(status, 200, "{before}");
+    assert_eq!(before["settings"], before["defaults"]);
+    let change = json!({
+        "placement_order": "priority",
+        "storage": { "tenant_quota_bytes": 4096 },
+    });
+    assert_eq!(send(&f, "PATCH", settings, change.clone(), &f.auth).0, 403);
+    let (status, body) = with_session(&f, "PATCH", settings, Some(change), &root);
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["settings"]["placement_order"], "priority");
+    assert_eq!(body["settings"]["storage"]["tenant_quota_bytes"], 4096);
+    assert_eq!(
+        body["sized"], before["sized"],
+        "what an empty field means does not follow what is stated"
+    );
+    // In force without a restart.
+    let (_, storage) = get(&f, "/api/v1/admin/storage", &f.auth);
+    assert_eq!(storage["tenant_quota_bytes"], 4096);
+    let (_, placement) = get(&f, "/api/v1/admin/placement", &f.auth);
+    assert_eq!(placement["order"], "priority", "{placement}");
+    let wrong = json!({ "backup": { "keep": 0 } });
+    let (status, body) = with_session(&f, "PATCH", settings, Some(wrong), &root);
+    assert_eq!(status, 400);
+    assert!(
+        body["message"].as_str().unwrap().contains("backup.keep"),
+        "{body}"
+    );
+    let (_, after) = get(&f, settings, &f.auth);
+    assert_eq!(after["settings"]["backup"], before["settings"]["backup"]);
+
     let (_, body) = get(&f, "/api/v1/admin/registrations", &f.auth);
     assert_eq!(body["pending"][0]["user"], f.pat.to_string());
     let (status, _) = send(
@@ -1446,6 +1478,22 @@ impl sentinel_store::backup::Control for LostObjects {
     fn target(&self) -> &std::path::Path {
         std::path::Path::new("backups")
     }
+}
+
+/// The process ends when it loses a thread it needs. Until it has, nobody may take it for healthy.
+#[test]
+fn a_controller_that_lost_a_thread_is_neither_healthy_nor_ready() {
+    let f = Fixture::new(1);
+    assert!(sentinel_core::vital::watch(|_| ()));
+    let (status, _, body) = call(&f.base, "GET", "/api/v1/health", None, &[]);
+    assert_eq!((status, &body["ok"]), (200, &json!(true)));
+    let lost = sentinel_core::vital::spawn("sentinel-dispatch", || panic!("a defect")).unwrap();
+    assert!(lost.join().is_err());
+    let (status, _, body) = call(&f.base, "GET", "/api/v1/health", None, &[]);
+    assert_eq!((status, &body["ok"]), (503, &json!(false)));
+    let (status, _, body) = call(&f.base, "GET", "/api/v1/ready", None, &[]);
+    assert_eq!(status, 503, "{body}");
+    assert_eq!(body["checks"]["ended_thread"], "sentinel-dispatch");
 }
 
 /// A backup that finished but recorded objects it could not copy is still a recovery point with a hole in it.

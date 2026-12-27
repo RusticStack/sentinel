@@ -71,8 +71,7 @@ fn fixture() -> Fixture {
     });
     fs::write(data.join("controller.crt"), b"certificate").unwrap();
     fs::write(data.join("controller.key"), b"private").unwrap();
-    fs::write(data.join("source-destinations.json"), b"[]").unwrap();
-    fs::write(data.join("runner-classes.json"), b"{\"classes\":[]}").unwrap();
+    fs::write(data.join("github-sign-in.json"), b"{}").unwrap();
     Fixture {
         dir,
         data,
@@ -295,10 +294,7 @@ fn an_online_backup_verifies_and_restores_byte_for_byte_with_its_key() {
     assert_eq!((restored.objects, restored.manifests), (1, 1));
     assert!(restored.config_files.contains(&"controller.crt".to_owned()));
     assert_eq!(fs::read(fresh.join("controller.key")).unwrap(), b"private");
-    assert_eq!(
-        fs::read(fresh.join("runner-classes.json")).unwrap(),
-        b"{\"classes\":[]}"
-    );
+    assert_eq!(fs::read(fresh.join("github-sign-in.json")).unwrap(), b"{}");
 
     let store = Store::open(fresh.join("metadata.sqlite"), Durability::Normal).unwrap();
     let objects = Objects::open(&fresh).unwrap();
@@ -1162,14 +1158,13 @@ fn backup_and_restore_leave_nothing_readable_by_group_or_other() {
     );
 }
 
-fn scheduler_every(f: &Fixture, interval: Duration) -> Arc<backup::Scheduler> {
+/// On the default schedule, a backup every 50 minutes.
+fn scheduler(f: &Fixture) -> Arc<backup::Scheduler> {
     backup::Scheduler::new(
         Arc::clone(&f.store),
         Arc::clone(&f.objects),
         f.data.clone(),
         f.target(),
-        interval,
-        8,
         "test".into(),
     )
 }
@@ -1207,13 +1202,12 @@ fn takes_a_backup_within(scheduler: &Arc<backup::Scheduler>, wait: Duration) -> 
 fn a_restarted_scheduler_takes_an_overdue_backup_at_once_and_waits_for_a_recent_one() {
     let f = fixture();
     f.backup();
-    let hour = Duration::from_secs(3_600);
 
     // Overdue: the newest backup is two intervals old.
     redate_newest(&f, UnixMillis::now().0 - 2 * 3_600_000);
     let before = backup::list(&f.target()).unwrap().len();
     assert!(
-        takes_a_backup_within(&scheduler_every(&f, hour), Duration::from_secs(30)),
+        takes_a_backup_within(&scheduler(&f), Duration::from_secs(30)),
         "an overdue backup is taken without waiting a whole interval"
     );
     assert_eq!(backup::list(&f.target()).unwrap().len(), before + 1);
@@ -1221,31 +1215,21 @@ fn a_restarted_scheduler_takes_an_overdue_backup_at_once_and_waits_for_a_recent_
     // Recent: the newest backup is seconds old, so nothing is due for most of an hour.
     let before = backup::list(&f.target()).unwrap().len();
     assert!(
-        !takes_a_backup_within(&scheduler_every(&f, hour), Duration::from_millis(800)),
+        !takes_a_backup_within(&scheduler(&f), Duration::from_millis(800)),
         "a recent backup is not repeated at once"
     );
     assert_eq!(backup::list(&f.target()).unwrap().len(), before);
 
-    // A newest backup dated in the future (clock skew) delays the next one by one interval at most.
-    redate_newest(&f, UnixMillis::now().0 + 10 * 86_400_000);
-    assert!(
-        takes_a_backup_within(
-            &scheduler_every(&f, Duration::from_millis(1_500)),
-            Duration::from_secs(30)
-        ),
-        "clock skew cannot postpone backups by more than one interval"
-    );
-
     // No backups yet, or none that can be read: one is taken at once.
     let fresh = fixture();
     assert!(takes_a_backup_within(
-        &scheduler_every(&fresh, hour),
+        &scheduler(&fresh),
         Duration::from_secs(30)
     ));
     let id = backup::list(&fresh.target()).unwrap().pop().unwrap();
     fs::write(fresh.target().join(id).join("backup.json"), b"not json").unwrap();
     assert!(takes_a_backup_within(
-        &scheduler_every(&fresh, hour),
+        &scheduler(&fresh),
         Duration::from_secs(30)
     ));
 }

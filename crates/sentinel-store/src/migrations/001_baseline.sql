@@ -2283,6 +2283,15 @@ CREATE TABLE repo_usage(
     PRIMARY KEY(tenant_id, repo_id)
 ) WITHOUT ROWID;
 
+-- What an administrator decided about the deployment: one JSON document that holds only what differs from the defaults
+-- (`settings::Settings`). `storage_defaults`, `artifact_classes` and `auto_join_domains` are derived from it, for the statements and
+-- triggers that need them in SQL.
+CREATE TABLE settings(
+    id INTEGER PRIMARY KEY CHECK(id = 1),
+    body TEXT NOT NULL CHECK(json_valid(body)),
+    updated_ms INTEGER NOT NULL
+);
+
 CREATE TABLE storage_defaults(
     id INTEGER PRIMARY KEY CHECK(id = 1),
     quota_bytes INTEGER NOT NULL CHECK(quota_bytes >= 0),

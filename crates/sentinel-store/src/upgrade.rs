@@ -267,7 +267,9 @@ mod tests {
     use super::*;
     use std::assert_matches;
 
-    const FIRST: &str = "CREATE TABLE kept(id INTEGER PRIMARY KEY) STRICT;";
+    /// Opening a store reads its settings, so every invented schema has that table.
+    const FIRST: &str = "CREATE TABLE kept(id INTEGER PRIMARY KEY) STRICT;
+        CREATE TABLE settings(id INTEGER PRIMARY KEY, body TEXT NOT NULL) STRICT;";
     const SECOND: &str = "ALTER TABLE kept ADD COLUMN note TEXT;";
 
     /// A data directory a release with `migrations` ran on, holding one row.

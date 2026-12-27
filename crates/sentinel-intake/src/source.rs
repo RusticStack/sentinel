@@ -90,9 +90,11 @@ pub fn lookup_conn(
 }
 
 /// Bind time checks the policy too, but it can be narrowed later, so every fetch rechecks it.
-pub fn destination_allowed(destinations: &[String], remote: &str) -> bool {
-    sentinel_protocol::source::remote(remote)
-        .is_some_and(|authority| destinations.iter().any(|d| d == authority))
+pub fn destination_allowed(store: &Store, remote: &str) -> bool {
+    sentinel_protocol::source::remote(remote).is_some_and(|authority| {
+        let settings = store.settings();
+        settings.source_destinations.iter().any(|d| d == authority)
+    })
 }
 
 /// NotFound/Forbidden here means the binding changed after the lookup, so it is transient.

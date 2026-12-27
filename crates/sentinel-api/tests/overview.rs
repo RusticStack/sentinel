@@ -112,13 +112,18 @@ impl World {
                 )
             })
             .unwrap();
+        sentinel_store::settings::change(
+            &f.store,
+            Authority::HostLocal,
+            serde_json::json!({ "source_destinations": [ORIGIN] }),
+            UnixMillis::now(),
+        )
+        .unwrap();
         let forge = Arc::new(Forge::default());
         let resolver = Resolver::new(
             Arc::clone(&f.store),
             Some(Arc::clone(&key)),
             None,
-            Arc::from([ORIGIN.to_owned()]),
-            Arc::from([]),
             Arc::clone(&forge) as Arc<dyn Fetch>,
             Arc::new(sentinel_intake::GitLister),
             f.dir.path().join("files"),

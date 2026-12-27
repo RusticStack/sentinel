@@ -76,7 +76,6 @@ fn a_host_local_operator_binds_a_source_and_sees_no_credential() {
         .and_then(|rest| rest.split_whitespace().next())
         .expect("bootstrap audit names the account")
         .to_owned();
-    ok(&["admin", "key", "create", "--data-dir", data]);
     let tenant = ok(&[
         "admin",
         "tenant",
@@ -87,11 +86,15 @@ fn a_host_local_operator_binds_a_source_and_sees_no_credential() {
         "acme",
     ]);
     let tenant = tenant.trim().to_owned();
-    fs::write(
-        data_path.join("source-destinations.json"),
+    ok(&[
+        "admin",
+        "settings",
+        "set",
+        "source_destinations",
         "[\"https://git.example:8443\"]",
-    )
-    .unwrap();
+        "--data-dir",
+        data,
+    ]);
     let created = ok(&[
         "admin",
         "source",
@@ -229,7 +232,6 @@ fn a_bound_repository_opts_into_polling_and_back_out() {
         .and_then(|rest| rest.split_whitespace().next())
         .expect("bootstrap audit names the account")
         .to_owned();
-    ok(&["admin", "key", "create", "--data-dir", data]);
     let tenant = ok(&[
         "admin",
         "tenant",
@@ -240,11 +242,15 @@ fn a_bound_repository_opts_into_polling_and_back_out() {
         "acme",
     ]);
     let tenant = tenant.trim().to_owned();
-    fs::write(
-        data_path.join("source-destinations.json"),
+    ok(&[
+        "admin",
+        "settings",
+        "set",
+        "source_destinations",
         "[\"https://git.example:8443\"]",
-    )
-    .unwrap();
+        "--data-dir",
+        data,
+    ]);
     let created = ok(&[
         "admin",
         "source",

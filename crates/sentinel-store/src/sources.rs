@@ -233,6 +233,17 @@ pub fn permit_any_manual_source_for_tests() {
     LOCAL_MANUAL_SOURCES.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Whether the remote is on an https host the administrators approved, public or not.
+fn approved(conn: &Connection, remote: &str) -> Result<bool> {
+    let Some(host) =
+        sentinel_protocol::source::remote(remote).filter(|h| h.starts_with("https://"))
+    else {
+        return Ok(false);
+    };
+    let settings = crate::settings::load(conn)?;
+    Ok(settings.source_destinations.iter().any(|d| d == host))
+}
+
 pub fn validate_manual(
     conn: &Connection,
     repo: RepoId,
@@ -240,7 +251,11 @@ pub fn validate_manual(
 ) -> Result<()> {
     match load_metadata(conn, repo) {
         Ok(_) => validate_source(conn, repo, source),
-        Err(Error::NotFound) if manual_remote_allowed(&source.repo) => Ok(()),
+        Err(Error::NotFound)
+            if manual_remote_allowed(&source.repo) || approved(conn, &source.repo)? =>
+        {
+            Ok(())
+        }
         Err(Error::NotFound) => Err(Error::InvalidInput("manual source remote")),
         Err(e) => Err(e),
     }

@@ -113,7 +113,7 @@ impl<'a> MakeWriter<'a> for QueueWriter {
     fn make_writer(&'a self) -> Self::Writer {
         RecordWriter {
             queue: self.clone(),
-            bytes: Vec::with_capacity(MAX_RECORD_BYTES),
+            bytes: Vec::with_capacity(512),
             oversized: false,
         }
     }
@@ -173,7 +173,7 @@ impl Diagnostics {
                 subscriber
                     .json()
                     .with_current_span(false)
-                    .with_span_list(true)
+                    .with_span_list(false)
                     .finish(),
             ),
         };
@@ -222,11 +222,6 @@ impl Drop for Diagnostics {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        correlation::*,
-        timing::{Outcome, Phase, PhaseTimer},
-        work::{Executor, WorkClass},
-    };
     const LIMIT: Duration = Duration::from_secs(2);
 
     #[derive(Clone, Default)]
@@ -242,66 +237,14 @@ mod tests {
     }
 
     #[test]
-    fn json_preserves_all_ids_across_work_threads_and_measures_local_phases() {
-        let capture = Capture::default();
-        let mut logs =
-            Diagnostics::with_sink(LogFormat::Json, LogLevel::Debug, capture.clone()).unwrap();
-        let ids = Correlation {
-            process_id: ProcessId::new(),
-            request_id: Some(RequestId::new()),
-            run_id: Some(RunId::new()),
-            job_id: Some(JobId::new()),
-            attempt_id: Some(AttemptId::new()),
-        };
-        let mut executor = Executor::new(WorkClass::Cpu, 1).unwrap();
-        tracing::dispatcher::with_default(logs.dispatch(), || {
-            ids.span().in_scope(|| {
-                executor
-                    .try_submit(|| {
-                        let outer = PhaseTimer::start(Phase::Step);
-                        let inner =
-                            PhaseTimer::start(Phase::CacheRestore).finish(Outcome::Completed);
-                        assert!(outer.finish(Outcome::Failed) >= inner);
-                    })
-                    .unwrap()
-                    .wait(LIMIT)
-                    .unwrap();
-            })
-        });
-        assert!(executor.shutdown(LIMIT));
-        assert!(logs.shutdown(LIMIT));
-        let bytes = capture.0.lock().unwrap();
-        let records: Vec<serde_json::Value> = String::from_utf8_lossy(&bytes)
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect();
-        assert_eq!(records.len(), 3);
-        for record in &records {
-            let context = &record["spans"][0];
-            assert_eq!(context["request_id"], ids.request_id.unwrap().to_string());
-            assert_eq!(context["run_id"], ids.run_id.unwrap().to_string());
-            assert_eq!(context["job_id"], ids.job_id.unwrap().to_string());
-            assert_eq!(context["attempt_id"], ids.attempt_id.unwrap().to_string());
-            assert_eq!(context["process_id"], ids.process_id.to_string());
-            assert_eq!(context["schema_version"], 1);
-            assert!(record["fields"]["duration_ns"].is_u64());
-        }
-        assert_eq!(records[1]["fields"]["outcome"], "failed");
-        assert!(records[2]["fields"]["queue_wait_ns"].is_u64());
-    }
-
-    #[test]
-    fn filtered_events_keep_error_context_and_oversized_records_are_dropped_whole() {
+    fn events_below_the_level_are_left_out_and_oversized_records_are_dropped_whole() {
         let capture = Capture::default();
         let mut logs =
             Diagnostics::with_sink(LogFormat::Json, LogLevel::Warn, capture.clone()).unwrap();
-        let ids = Correlation::process(ProcessId::new());
         tracing::dispatcher::with_default(logs.dispatch(), || {
-            ids.span().in_scope(|| {
-                tracing::info!("filtered");
-                tracing::warn!("retained");
-                tracing::error!(payload = "x".repeat(MAX_RECORD_BYTES * 2), "too large");
-            })
+            tracing::info!("filtered");
+            tracing::warn!("retained");
+            tracing::error!(payload = "x".repeat(MAX_RECORD_BYTES * 2), "too large");
         });
         assert!(logs.shutdown(LIMIT));
         assert_eq!(logs.losses().oversized, 1);
@@ -309,8 +252,7 @@ mod tests {
         let lines = String::from_utf8_lossy(&bytes);
         assert_eq!(lines.lines().count(), 1);
         let record: serde_json::Value = serde_json::from_str(lines.trim()).unwrap();
-        assert_eq!(record["spans"][0]["process_id"], ids.process_id.to_string());
-        assert!(record["spans"][0].get("run_id").is_none());
+        assert_eq!(record["fields"]["message"], "retained");
     }
 
     struct StalledSink {

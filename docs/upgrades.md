@@ -2,17 +2,19 @@
 
 For whoever runs a controller. The data directory in the examples is `/var/lib/sentinel`.
 
+An installed deployment is upgraded with `sentinel server upgrade` and taken back with `sentinel server rollback` ([deployment](deployment.md#upgrade)). They follow the steps below, which are also the ones for a deployment made by hand.
+
 ## How an upgrade works
 
 1. Take a [backup](backup.md), and keep `master.key` somewhere the backup is not.
-2. Stop the controller and ask the **new** binary what it would do. It writes nothing:
+2. Ask the **new** binary what it would do. It writes nothing, and the old controller may keep running:
 
    ```sh
    sentinel admin upgrade check --data-dir /var/lib/sentinel
    ```
 
    It reports the schema of the database and of the binary, SQLite's own integrity check, the free space needed (twice the database), whether `master.key` is there for the sealed values, where the copy will be kept, and which enrolled workers the new release would refuse. It exits 2 when something is in the way.
-3. Replace the binary, and the web interface with it, and start the controller. The first command of the new release that opens the database upgrades it, a host-local `sentinel admin` command included.
+3. Stop the controller, replace the binary, and the web interface with it, and start the controller. The first command of the new release that opens the database upgrades it, a host-local `sentinel admin` command included.
 4. Upgrade the workers at your own pace. A worker and a controller that share no protocol version part at the hello, and the worker's log says which side has to move. `GET /api/v1/workers` shows the version and software of each.
 
 A database is refused, and left as it was, when a newer release has already upgraded it, or when no release of Sentinel made it. The second includes the databases of development builds from before the first release: start those over with an empty data directory.
