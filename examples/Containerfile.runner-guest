@@ -3,9 +3,9 @@
 # (`[runner] sandbox = "microvm"`). The worker turns it into the guest's root filesystem as it does a
 # job's microVM image.
 #
-#   podman build -f examples/Containerfile.runner -t sentinel-runner:2.338.2 .
+#   podman build -f examples/Containerfile.runner -t sentinel-runner:2.339.1 .
 #   podman build -f examples/Containerfile.runner-guest \
-#     --build-arg RUNNER=localhost/sentinel-runner:2.338.2 -t sentinel-runner-guest:2.338.2 .
+#     --build-arg RUNNER=localhost/sentinel-runner:2.339.1 -t sentinel-runner-guest:2.339.1 .
 #
 # RUNNER has no default, as in Containerfile.runner-ubuntu-2404: any runner image (with or without the
 # toolset) is the base, so the runner version and its checksum stay stated in one place.

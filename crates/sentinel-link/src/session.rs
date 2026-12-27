@@ -2955,7 +2955,7 @@ fn serve_connection(
                     continue;
                 }
                 let plan = handler.handoff_need(worker, attempt, &from, &artifact);
-                handoffs.start(attempt, plan);
+                handoffs.start(attempt, plan)?;
             }
             ClientMessage::HandoffCredit { attempt, frames } => {
                 if let Some(attempt) = well_formed_attempt(&attempt) {
@@ -3136,7 +3136,7 @@ impl Handoffs {
         }
     }
 
-    fn start(&mut self, attempt: AttemptId, plan: PlannedHandoff) {
+    fn start(&mut self, attempt: AttemptId, plan: PlannedHandoff) -> Result<()> {
         let flow = Arc::new(Flow {
             credit: Mutex::new(Credit {
                 frames: HANDOFF_WINDOW,
@@ -3150,13 +3150,19 @@ impl Handoffs {
             last.grant(0);
         }
         let mut queue = self.queue.lock().unwrap_or_else(|p| p.into_inner());
+        queue.waiting.retain(|work| work.attempt != attempt);
+        if queue.waiting.len() == sentinel_protocol::limits::MAX_LIST_ITEMS {
+            return Err(Error::Protocol(
+                "handoffs for more attempts than a worker holds",
+            ));
+        }
         queue.waiting.push_back(HandoffWork {
             attempt,
             flow,
             plan,
         });
         if queue.running == MAX_HANDOFF_STREAMS {
-            return;
+            return Ok(());
         }
         let (sender, work) = (self.sender.clone(), Arc::clone(&self.queue));
         let spawned = thread::Builder::new()
@@ -3174,6 +3180,7 @@ impl Handoffs {
                 sentinel_protocol::handoff::Refusal::Unavailable,
             );
         }
+        Ok(())
     }
 
     fn credit(&self, attempt: AttemptId, frames: u32) {
@@ -4697,6 +4704,45 @@ mod tests {
         let socket = TcpStream::connect(addr).unwrap();
         let conn = dial_tls(&socket, &here(), &client).unwrap();
         (split(conn, socket).unwrap(), accept.join().unwrap())
+    }
+
+    #[test]
+    fn a_worker_that_keeps_asking_for_a_handoff_leaves_one_request_waiting() {
+        let (_client, (server, _)) = tls_ends();
+        let mut handoffs = Handoffs::new(server);
+        // More entries than a window has room for, so every stream waits for a worker that never answers.
+        let plan = || {
+            Ok(HandoffPlan {
+                entries: (0..2 * HANDOFF_WINDOW)
+                    .map(|n| sentinel_protocol::handoff::Entry {
+                        path: format!("f{n}"),
+                        len: 0,
+                        digest: [0; 32],
+                        mode: 0o644,
+                    })
+                    .collect(),
+                bytes: 0,
+                open: Box::new(|_| Ok(Box::new(std::io::empty()))),
+            })
+        };
+        for _ in 0..MAX_HANDOFF_STREAMS {
+            handoffs.start(AttemptId::new(), plan()).unwrap();
+        }
+        let waiting = |handoffs: &Handoffs| handoffs.queue.lock().unwrap().waiting.len();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while waiting(&handoffs) > 0 {
+            assert!(Instant::now() < deadline, "every stream has its work");
+            thread::sleep(Duration::from_millis(5));
+        }
+        let again = AttemptId::new();
+        for _ in 0..100 {
+            handoffs.start(again, plan()).unwrap();
+        }
+        assert_eq!(waiting(&handoffs), 1);
+        for _ in 1..sentinel_protocol::limits::MAX_LIST_ITEMS {
+            handoffs.start(AttemptId::new(), plan()).unwrap();
+        }
+        assert!(handoffs.start(AttemptId::new(), plan()).is_err());
     }
 
     #[test]

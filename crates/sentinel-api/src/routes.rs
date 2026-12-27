@@ -7,11 +7,11 @@ use std::{
 };
 
 use crate::http::{BodyErr, Header, Request, Response, StatusCode};
-use crate::streams::{LogTail, Opening, Subject};
+use crate::streams::{Lists, LogTail, Opening, Subject};
 use sentinel_auth::cookie;
 use sentinel_core::{
-    ArtifactId, AttemptId, JobId, JobState, RepoId, RunId, RunState, UnixMillis, UploadId, UserId,
-    WorkerId,
+    ArtifactId, AttemptId, JobId, JobState, RepoId, RunId, RunState, TenantId, UnixMillis,
+    UploadId, UserId, WorkerId,
     auth::{Permissions, Principal, Scopes},
 };
 use sentinel_intake::ingest;
@@ -34,7 +34,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::{
-    LOG_WAIT, MAX_UPLOAD_CHUNK, State, TRANSFERS,
+    LOG_WAIT, MAX_UPLOAD_CHUNK, Share, State,
     archive::{Archive, Format},
     auth::{self, Identity, Refusal, Via},
     download_link,
@@ -508,6 +508,11 @@ pub(crate) fn route(
                 "stepped_up": who.stepped_up,
                 "mfa": admin::mfa_enrolled(state, who.user)?,
             });
+            if who.scopes.contains(Scopes::RUNS_READ) {
+                reply["changes"] = crate::streams::position(&state.store, who.principal)
+                    .map_err(store_error)?
+                    .into();
+            }
             if let Some(csrf) = session_csrf(request, &who) {
                 reply["csrf"] = csrf.into();
             }
@@ -626,6 +631,7 @@ pub(crate) fn route(
             ],
         ) => crate::workflows::pull_request(state, request, slug, name),
         ("GET", ["api", "v1", "runs"]) => views::feed(state, request, query),
+        ("GET", ["api", "v1", "events"]) => list_events(state, request, query),
         ("GET", ["api", "v1", "runs", "histogram"]) => overview::histogram(state, request, query),
         ("GET", ["api", "v1", "repositories", "summary"]) => {
             overview::repositories(state, request, query)
@@ -1056,7 +1062,7 @@ fn authorize_run(
     principal: Principal,
     run: RunId,
     required: Permissions,
-) -> Result<sentinel_core::TenantId, ApiError> {
+) -> Result<TenantId, ApiError> {
     state
         .store
         .read(|c| {
@@ -1071,7 +1077,7 @@ fn authorize_job(
     principal: Principal,
     job: JobId,
     required: Permissions,
-) -> Result<sentinel_core::TenantId, ApiError> {
+) -> Result<TenantId, ApiError> {
     state
         .store
         .read(|c| {
@@ -1572,7 +1578,7 @@ fn resolve_tags(
         return Ok(());
     }
     // Judged again with the run: this one only decides whether to ask a registry for the caller.
-    state
+    let tenant = state
         .store
         .read(|c| {
             let tenant = lookup::tenant_by_slug(c, slug)?;
@@ -1580,7 +1586,7 @@ fn resolve_tags(
             authz::require_repo(c, who.principal, repo, Permissions::RUN)
         })
         .map_err(store_error)?;
-    let slot = crate::repositories::lookup(state)?;
+    let slot = crate::repositories::lookup(state, tenant)?;
     request.yield_handler();
     let answers = state.images.digests(&wanted);
     drop(slot);
@@ -1789,8 +1795,10 @@ fn take_slot(counter: &Arc<AtomicUsize>, cap: usize) -> Option<Slot> {
     }
 }
 
-pub(crate) fn slot(state: &State) -> Result<Slot, ApiError> {
-    take_slot(&state.transfers, TRANSFERS)
+pub(crate) fn slot(state: &State, tenant: TenantId) -> Result<Share, ApiError> {
+    state
+        .transfers
+        .take(tenant)
         .ok_or_else(|| err(ErrorCode::RateLimited, "transfer slots exhausted; retry"))
 }
 
@@ -1800,13 +1808,13 @@ const RECHECK: std::time::Duration = std::time::Duration::from_millis(10);
 const STOP_SLICE: std::time::Duration = std::time::Duration::from_millis(250);
 
 struct Standing {
-    tenant: sentinel_core::TenantId,
+    tenant: TenantId,
     epoch: i64,
     checked: std::time::Instant,
 }
 
 impl Standing {
-    fn new(state: &State, tenant: sentinel_core::TenantId) -> Result<Standing, ApiError> {
+    fn new(state: &State, tenant: TenantId) -> Result<Standing, ApiError> {
         let epoch = state
             .store
             .read(|c| sentinel_store::tenancy::epoch(c, tenant))
@@ -1860,7 +1868,7 @@ fn attempt_log(
     state: &State,
     principal: Principal,
     attempt: AttemptId,
-) -> Result<(sentinel_core::TenantId, RunId, JobId), ApiError> {
+) -> Result<(TenantId, RunId, JobId), ApiError> {
     state
         .store
         .read(|c| {
@@ -2160,7 +2168,6 @@ fn events(
     request: &Request,
     who: &Identity,
     scope: Scopes,
-    (tenant, repo): (sentinel_core::TenantId, RepoId),
     subject: Subject,
 ) -> Route {
     let presented = auth::Presented::of(
@@ -2184,10 +2191,33 @@ fn events(
         _slot: slot,
         who: presented,
         scope,
-        tenant,
-        repo,
         subject,
     })))
+}
+
+/// What changed in the lists, counts and overviews of everything the caller may read.
+fn list_events(state: &State, request: &Request, query: &str) -> Route {
+    let who = identify(state, request, false)?;
+    auth::require_scope(&who, Scopes::RUNS_READ)?;
+    // A filter that is not understood must not be answered as if there were none.
+    if form_urlencoded::parse(query.as_bytes()).any(|(name, _)| name != "tenant") {
+        return Err(err(
+            ErrorCode::InvalidRequest,
+            "the only parameter is tenant",
+        ));
+    }
+    let tenant = decoded(query, "tenant")?;
+    let resume = header_value(request, "last-event-id")
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned);
+    let lists = Lists::open(&state.store, who.principal, tenant, resume).map_err(store_error)?;
+    events(
+        state,
+        request,
+        &who,
+        Scopes::RUNS_READ,
+        Subject::Lists(lists),
+    )
 }
 
 fn run_events(state: &State, request: &Request, run: &str, query: &str) -> Route {
@@ -2206,11 +2236,12 @@ fn run_events(state: &State, request: &Request, run: &str, query: &str) -> Route
         })
         .map_err(store_error)?;
     let subject = Subject::Run {
+        place,
         run,
         version,
         logs: who.scopes.contains(Scopes::LOGS_READ),
     };
-    events(state, request, &who, Scopes::RUNS_READ, place, subject)
+    events(state, request, &who, Scopes::RUNS_READ, subject)
 }
 
 fn log_stream(state: &State, request: &Request, attempt: &str, query: &str) -> Route {
@@ -2244,10 +2275,10 @@ fn log_stream(state: &State, request: &Request, attempt: &str, query: &str) -> R
                 Err(StoreError::NotFound) => return Err(no_log()),
                 Err(e) => return Err(store_error(e)),
             };
-            Subject::Log(LogTail::new((run, job, attempt), after, at))
+            Subject::Log(LogTail::new(place, (run, job, attempt), after, at))
         }
     };
-    events(state, request, &who, Scopes::LOGS_READ, place, subject)
+    events(state, request, &who, Scopes::LOGS_READ, subject)
 }
 
 /// A run's version as its answers write it.
@@ -2459,7 +2490,7 @@ fn upload_tenant(
     principal: Principal,
     upload: UploadId,
     write: bool,
-) -> Result<sentinel_core::TenantId, ApiError> {
+) -> Result<TenantId, ApiError> {
     state
         .store
         .read(|c| {
@@ -2512,6 +2543,12 @@ fn artifact_pin(state: &State, request: &mut Request, run: &str, art: &str, pin:
         .writer()
         .write(move |tx| {
             let tenant = lookup::run_tenant(tx, run)?;
+            if authz::require_tenant_admin(tx, who.principal, tenant).is_err() {
+                // Only somebody who can read the run learns that it is there.
+                let repo = lookup::run_repo(tx, run)?;
+                authz::require_repo(tx, who.principal, repo, Permissions::READ)?;
+                return Err(StoreError::Forbidden);
+            }
             if pin {
                 Ok(Some(sentinel_store::retention::pin(
                     tx,
@@ -2614,7 +2651,7 @@ fn upload_chunk(state: &State, request: &mut Request, upload: &str, query: &str)
     let offset: u64 = query_param(query, "offset")
         .and_then(|v| v.parse().ok())
         .ok_or_else(|| err(ErrorCode::InvalidRequest, "offset query parameter required"))?;
-    let _slot = slot(state)?;
+    let _slot = slot(state, tenant)?;
     let bytes = body_limit(request, MAX_UPLOAD_CHUNK)?;
     if bytes.is_empty() {
         return Err(err(ErrorCode::InvalidRequest, "empty chunk"));
@@ -2642,7 +2679,7 @@ fn upload_chunk(state: &State, request: &mut Request, upload: &str, query: &str)
 }
 
 /// Retire in its own transaction: inside the refused request's, it would roll back.
-fn retire_expired(state: &State, tenant: sentinel_core::TenantId, upload: UploadId) -> ApiError {
+fn retire_expired(state: &State, tenant: TenantId, upload: UploadId) -> ApiError {
     let objects = Arc::clone(&state.objects);
     if let Ok(true) = state
         .store
@@ -2659,7 +2696,7 @@ fn upload_commit(state: &State, request: &mut Request, upload: &str) -> Route {
     auth::require_scope(&who, Scopes::RUNS_WRITE)?;
     let upload: UploadId = id(upload, "upload")?;
     let tenant = upload_tenant(state, who.principal, upload, true)?;
-    let _slot = slot(state)?;
+    let _slot = slot(state, tenant)?;
     let prepared = state
         .store
         .read(|c| state.objects.upload_session(c, tenant, upload))
@@ -2754,7 +2791,7 @@ fn attach_scope(
     principal: Principal,
     run: RunId,
     name: &str,
-) -> sentinel_store::Result<(sentinel_core::TenantId, RepoId)> {
+) -> sentinel_store::Result<(TenantId, RepoId)> {
     let repo = lookup::run_repo(c, run)?;
     let tenant = authz::require_repo(c, principal, repo, Permissions::RUN)?;
     if artifacts::run_upload_exists(c, run, name)? {
@@ -2947,7 +2984,7 @@ fn artifact_archive(
 /// Streams one artifact's archive, from the manifest alone.
 fn archive_reply(
     state: &State,
-    tenant: sentinel_core::TenantId,
+    tenant: TenantId,
     row: &artifacts::Row,
     manifest: sentinel_store::objects::Manifest,
     format: Format,
@@ -2969,7 +3006,7 @@ fn archive_reply(
         .prime()
         .map_err(|_| err(ErrorCode::Internal, "controller fault"))?;
     let len = archive.len();
-    let slot = slot(state)?;
+    let slot = slot(state, tenant)?;
     let headers = vec![
         header("content-type", format.content_type()),
         header(
@@ -3163,16 +3200,12 @@ fn redeem_link(state: &State, token: &str) -> Route {
 }
 
 /// One entry's bytes, verified while they stream exactly as a whole-object download is.
-fn entry_reply(
-    state: &State,
-    tenant: sentinel_core::TenantId,
-    entry: &sentinel_store::objects::Entry,
-) -> Route {
+fn entry_reply(state: &State, tenant: TenantId, entry: &sentinel_store::objects::Entry) -> Route {
     let reader = state
         .objects
         .open_entry(tenant, entry.digest)
         .map_err(|_| err(ErrorCode::Internal, "controller fault"))?;
-    let slot = slot(state)?;
+    let slot = slot(state, tenant)?;
     let headers = vec![
         header(
             "content-disposition",
@@ -3233,15 +3266,15 @@ fn object_download(state: &State, request: &mut Request, slug: &str, digest: &st
     let digest =
         Digest::parse(digest).map_err(|_| err(ErrorCode::InvalidRequest, "malformed digest"))?;
     let (slug, principal) = (slug.to_owned(), who.principal);
-    let (mut reader, len) = state
+    let (tenant, (mut reader, len)) = state
         .store
         .read(|c| {
             let tenant = lookup::tenant_by_slug(c, &slug)?;
             authz::require_object_read(c, principal, tenant, digest.as_bytes())?;
-            state.objects.open_read(c, tenant, digest)
+            Ok((tenant, state.objects.open_read(c, tenant, digest)?))
         })
         .map_err(store_error)?;
-    let slot = slot(state)?;
+    let slot = slot(state, tenant)?;
     let tag = digest.to_string();
     let mut headers = vec![
         header("accept-ranges", "bytes"),
@@ -3282,12 +3315,12 @@ fn object_download(state: &State, request: &mut Request, slug: &str, digest: &st
     }
 }
 
-pub(crate) struct Held<R> {
+pub(crate) struct Held<R, S> {
     pub(crate) inner: R,
-    pub(crate) _slot: Slot,
+    pub(crate) _slot: S,
 }
 
-impl<R: Read> Read for Held<R> {
+impl<R: Read, S> Read for Held<R, S> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         self.inner.read(buf)
     }
@@ -3298,7 +3331,7 @@ struct Verified<R> {
     left: u64,
     hasher: blake3::Hasher,
     digest: Digest,
-    _slot: Slot,
+    _slot: Share,
 }
 
 impl<R: Read> Read for Verified<R> {

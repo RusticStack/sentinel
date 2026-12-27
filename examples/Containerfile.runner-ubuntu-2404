@@ -1,9 +1,9 @@
 # The Ubuntu 24.04 runner image with toolchains: the runner image (Containerfile.runner) plus the
 # published subset of GitHub's hosted `ubuntu-24.04` toolset (docs/runner-images.md).
 #
-#   podman build -f examples/Containerfile.runner -t sentinel-runner:2.338.2 .
+#   podman build -f examples/Containerfile.runner -t sentinel-runner:2.339.1 .
 #   podman build -f examples/Containerfile.runner-ubuntu-2404 \
-#     --build-arg RUNNER=localhost/sentinel-runner:2.338.2 -t sentinel-runner-ubuntu-2404:2.338.2 .
+#     --build-arg RUNNER=localhost/sentinel-runner:2.339.1 -t sentinel-runner-ubuntu-2404:2.339.1 .
 #
 # RUNNER has no default: the image is built on a runner image the builder names, so the runner version
 # and its checksum stay stated in one place. scripts/release/publish-runner-image.sh builds both.

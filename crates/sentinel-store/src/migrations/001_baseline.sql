@@ -517,7 +517,7 @@ CREATE TABLE oauth_clients(
     CHECK(loopback = 0 OR redirect_path IS NOT NULL)
 ) WITHOUT ROWID;
 INSERT INTO oauth_clients(client_id, name, first_party, loopback, redirect_path, device, max_scopes, created_ms)
-    VALUES ('sentinel-cli', 'Sentinel CLI', 1, 1, '/callback', 1, 2047, 0);
+    VALUES ('sentinel-cli', 'Sentinel CLI', 1, 1, '/callback', 1, 1023, 0);
 CREATE UNIQUE INDEX oauth_client_metadata_url ON oauth_clients(metadata_url) WHERE metadata_url IS NOT NULL;
 CREATE INDEX oauth_clients_by_registration ON oauth_clients(registration_kind, created_ms)
     WHERE registration_kind != 0;

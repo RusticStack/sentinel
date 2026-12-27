@@ -34,6 +34,7 @@ while [ "$#" -gt 0 ]; do
 done
 case "$1" in
   info)
+    env >"$dir/environment"
     if [ -e "$dir/info-error" ]; then echo "Error: cannot connect to the Podman socket" >&2; exit 125; fi
     cat "$dir/info" 2>/dev/null
     exit 0 ;;
@@ -93,6 +94,14 @@ fn shim() -> &'static PathBuf {
         // (every test calls `shim()` first, and `OnceLock` serializes it).
         unsafe {
             std::env::set_var("PATH", joined);
+            for name in [
+                "HTTPS_PROXY",
+                "NOTIFY_SOCKET",
+                "DOCKER_HOST",
+                "OPERATOR_TOKEN",
+            ] {
+                std::env::set_var(name, "kept-from-jobs");
+            }
         }
         dir
     })
@@ -104,6 +113,16 @@ fn removed() -> Vec<String> {
         .lines()
         .map(str::to_owned)
         .collect()
+}
+
+/// Podman passes parts of its own environment on to containers, some of them because an image asks.
+#[test]
+fn podman_is_given_none_of_the_workers_environment_but_what_it_runs_on() {
+    let dir = shim();
+    let _ = podman::graph_root();
+    let given = fs::read_to_string(dir.join("environment")).unwrap();
+    assert!(given.contains("PATH="), "{given}");
+    assert!(!given.contains("kept-from-jobs"), "{given}");
 }
 
 #[test]

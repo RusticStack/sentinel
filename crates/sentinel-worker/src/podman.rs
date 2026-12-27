@@ -117,14 +117,36 @@ fn private_dirs(dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// What Podman finds its programs, storage and service manager by. It gets nothing else of the worker's environment:
+/// Podman hands proxy settings, a service's notify socket and, before 5.8.4, any variable an image names to the
+/// container.
+const PODMAN_ENV: [&str; 12] = [
+    "PATH",
+    "HOME",
+    "USER",
+    "TMPDIR",
+    "XDG_RUNTIME_DIR",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "DBUS_SESSION_BUS_ADDRESS",
+    "CONTAINERS_CONF",
+    "CONTAINERS_CONF_OVERRIDE",
+    "CONTAINERS_STORAGE_CONF",
+    "CONTAINERS_REGISTRIES_CONF",
+];
+
 /// The runtime's own warnings would otherwise land in the job's stderr frames, where they read as the job's output
 /// (a host without a systemd user session makes podman warn about its cgroup manager on every invocation). Errors
 /// still print, and the worker's own diagnostics are read from the command it ran, never from the job's stream.
 fn podman() -> Command {
     let mut cmd = Command::new("podman");
     cmd.arg("--log-level=error");
-    cmd.env_remove("DOCKER_HOST");
-    cmd.env_remove("REGISTRY_AUTH_FILE");
+    cmd.env_clear();
+    cmd.envs(
+        PODMAN_ENV
+            .iter()
+            .filter_map(|name| Some((name, std::env::var_os(name)?))),
+    );
     cmd
 }
 
@@ -1366,27 +1388,6 @@ mod tests {
             args,
             vec!["--log-level=error".to_owned()],
             "the global flag precedes every subcommand, so no invocation warns into the step's stream"
-        );
-    }
-
-    #[test]
-    fn ordinary_podman_commands_remove_daemon_override() {
-        let cmd = podman();
-        let overrides: Vec<(String, Option<String>)> = cmd
-            .get_envs()
-            .map(|(name, value)| {
-                (
-                    name.to_string_lossy().into_owned(),
-                    value.map(|v| v.to_string_lossy().into_owned()),
-                )
-            })
-            .collect();
-        assert_eq!(
-            overrides,
-            vec![
-                ("DOCKER_HOST".to_owned(), None),
-                ("REGISTRY_AUTH_FILE".to_owned(), None),
-            ]
         );
     }
 

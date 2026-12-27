@@ -224,40 +224,21 @@ fn refresh(d: &Deployment, token: &str) -> (u16, Value) {
     (status, serde_json::from_str(&body).unwrap())
 }
 
+/// Creating an account, allowing it a repository and issuing its grant need a browser session's fresh proof, which no
+/// credential of this program can give.
 #[test]
-fn the_cli_cannot_mint_service_credentials_without_a_step_up() {
+fn the_cli_offers_only_what_its_credentials_may_do() {
     let d = deployment();
-    let created = cli(
-        &d,
-        &d.root,
-        &["create", "--tenant", "acme", "--name", "deployer", "--json"],
-    );
-    assert_eq!(created.code, 3, "{}", created.stderr);
-    assert!(created.stdout.is_empty());
-    let document: Value = serde_json::from_str(created.stderr.trim()).unwrap();
-    assert_eq!(document["code"], "forbidden");
-    assert_eq!(document["details"]["step_up"], true);
-
-    let account = d.service_account(d.admin).to_string();
-    for args in [
-        &[
-            "allow", &account, "--tenant", "acme", "--repo", "app", "--access", "read",
-        ][..],
-        &[
-            "grant",
-            &account,
-            "--tenant",
-            "acme",
-            "--name",
-            "ci",
-            "--scope",
-            "runs:read",
-        ],
-    ] {
-        let run = cli(&d, &d.root, args);
-        assert_eq!(run.code, 3, "{args:?}: {}", run.stderr);
-        assert!(run.stdout.is_empty(), "{}", run.stdout);
+    for command in ["create", "allow", "grant"] {
+        let run = cli(&d, &d.root, &[command]);
+        assert_eq!(run.code, 2, "{command}: {}", run.stderr);
+        assert!(
+            run.stderr.contains("unrecognized subcommand"),
+            "{command}: {}",
+            run.stderr
+        );
     }
+    let account = d.service_account(d.admin).to_string();
     let listed = cli(&d, &d.root, &["grants", &account, "--tenant", "acme"]);
     assert_eq!(listed.code, 0, "{}", listed.stderr);
     assert!(listed.stdout.trim().is_empty(), "{}", listed.stdout);
@@ -311,56 +292,25 @@ fn an_administrator_lists_and_revokes_an_agent_grant_from_the_cli() {
 #[test]
 fn usage_and_authorization_failures_have_their_exit_codes() {
     let d = deployment();
-    let no_tenant = cli(&d, &d.root, &["create", "--name", "x"]);
+    let account = d.service_account(d.admin).to_string();
+    let no_tenant = cli(&d, &d.root, &["grants", &account]);
     assert_eq!(no_tenant.code, 2, "{}", no_tenant.stderr);
     assert!(no_tenant.stderr.contains("--tenant"));
     for args in [
-        &[
-            "create", "--tenant", "acme", "--name", "x", "--role", "admin",
-        ][..],
-        &[
-            "grant",
-            "usr_x",
-            "--tenant",
-            "acme",
-            "--name",
-            "n",
-            "--scope",
-            "runs:read",
-            "--expires-in",
-            "30",
-        ],
-        &["allow", "usr_x", "--tenant", "acme", "--repo", "../x"],
-        &[
-            "allow", "usr_x", "--tenant", "acme", "--repo", "app", "--access", "write",
-        ],
+        &["grants", "usr/../x", "--tenant", "acme"][..],
         &["revoke", "grt/../x"],
     ] {
         let run = cli(&d, &d.root, args);
         assert_eq!(run.code, 2, "{args:?}: {}", run.stderr);
     }
-    let refused = cli(&d, &d.dev, &["create", "--tenant", "acme", "--name", "x"]);
-    assert_eq!(refused.code, 3, "{}", refused.stderr);
-    // Step-up is checked before validation, so the scope is refused for want of it.
-    let account = d.service_account(d.admin).to_string();
-    let admin = cli(
+    let refused = cli(
         &d,
-        &d.root,
-        &[
-            "grant",
-            &account,
-            "--tenant",
-            "acme",
-            "--name",
-            "n",
-            "--scope",
-            "tenant:admin",
-            "--json",
-        ],
+        &d.dev,
+        &["grants", &account, "--tenant", "acme", "--json"],
     );
-    assert_eq!(admin.code, 3, "{}", admin.stderr);
-    assert!(admin.stdout.is_empty());
-    let document: Value = serde_json::from_str(admin.stderr.trim()).unwrap();
+    assert_eq!(refused.code, 3, "{}", refused.stderr);
+    assert!(refused.stdout.is_empty());
+    let document: Value = serde_json::from_str(refused.stderr.trim()).unwrap();
     assert_eq!(document["code"], "forbidden");
     let missing = sentinel_core::GrantId::new().to_string();
     let unknown = cli(&d, &d.root, &["revoke", &missing]);

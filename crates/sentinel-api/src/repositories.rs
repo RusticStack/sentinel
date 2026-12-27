@@ -2,10 +2,7 @@
 //! server the deployment approves, changed, removed, and what became of the events of each. A credential goes in and never
 //! comes out ([sources](../../../docs/sources.md)).
 
-use std::{
-    mem::DropGuard,
-    sync::{Arc, atomic::Ordering},
-};
+use std::sync::Arc;
 
 use sentinel_core::{
     InstallationId, RepoId, TenantId, UnixMillis,
@@ -30,7 +27,7 @@ use crate::http::Request;
 use crate::routes::{
     Reply, Route, body_limit, err, id, identify, ok, parse, query_param, store_error,
 };
-use crate::{LOOKUPS, State};
+use crate::{Share, State};
 
 const MAX_BODY_BYTES: usize = 64 << 10;
 /// Repositories one request adds.
@@ -249,21 +246,14 @@ fn github_app(state: &State) -> Result<&Arc<App>, ApiError> {
 }
 
 /// A place among the few requests that may wait for someone else's server at once, given back when it is dropped.
-pub(crate) fn lookup(state: &State) -> Result<impl Sized + use<>, ApiError> {
-    let held = Arc::clone(&state.lookups);
-    held.try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
-        (n < LOOKUPS).then_some(n + 1)
-    })
-    .map_err(|_| {
+pub(crate) fn lookup(state: &State, tenant: TenantId) -> Result<Share, ApiError> {
+    state.lookups.take(tenant).ok_or_else(|| {
         err(
             ErrorCode::RateLimited,
             "too many repositories are being read; retry",
         )
         .with_detail("retry_after_ms", 2_000)
-    })?;
-    Ok(DropGuard::new(held, |held| {
-        held.fetch_sub(1, Ordering::AcqRel);
-    }))
+    })
 }
 
 /// What GitHub lists for an installation, asked now and without a handler permit.
@@ -273,7 +263,7 @@ fn listed(
     live: &forge_repos::Live,
 ) -> Result<InstallationRepos, ApiError> {
     let app = github_app(state)?;
-    let _slot = lookup(state)?;
+    let _slot = lookup(state, live.tenant)?;
     request.yield_handler();
     let now = UnixMillis::now().0;
     let found = app

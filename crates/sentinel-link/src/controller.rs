@@ -969,6 +969,7 @@ impl Inner {
         if let Some(old) = old {
             old.sender.close();
         }
+        self.store.touched().worker(worker);
     }
 
     fn unregister(&self, worker: WorkerId, generation: u64) {
@@ -978,6 +979,8 @@ impl Inner {
             .is_some_and(|p| p.generation == generation)
         {
             fleet.remove(&worker);
+            drop(fleet);
+            self.store.touched().worker(worker);
         }
     }
 

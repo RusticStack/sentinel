@@ -2343,7 +2343,7 @@ mod tests {
         let root = temp.path().join("worker");
         fs::create_dir_all(&root).unwrap();
         let directory = SecretDirectory::create(&root, AttemptId::new()).unwrap();
-        let tricky = "it's $HOME `id` \"q\" \\n x  é";
+        let tricky = "it's $HOME `id` \"q\" \\n x  é\nexport INJECTED='1'\r\n\n";
         let big = "b".repeat(sentinel_protocol::secrets::MAX_SECRET_BYTES);
         let bundle = DeliveryBundle {
             values: vec![
@@ -2371,7 +2371,7 @@ mod tests {
             vec![
                 "/bin/sh".into(),
                 "-c".into(),
-                "printf '%s' \"$TRICKY\" > \"$0\"; printf '%s' \"${#BIG}\" > \"$0.len\"".into(),
+                "printf '%s' \"$TRICKY\" > \"$0\"; printf '%s' \"${#BIG}${INJECTED-}\" > \"$0.len\"".into(),
                 temp.path().join("seen").display().to_string(),
             ],
             Some(3),

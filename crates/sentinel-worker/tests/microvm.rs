@@ -448,7 +448,7 @@ fn a_steps_secrets_live_in_guest_memory_and_are_gone_after_it() {
     let (files, env) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     fs::create_dir(files.path().join("deep")).unwrap();
     fs::write(files.path().join("deep/token"), "file-secret").unwrap();
-    fs::write(env.path().join("step-0.sh"), "export TOKEN='env-secret'\n").unwrap();
+    fs::write(env.path().join("step-0.sh"), "export TOKEN='env\nsecret'\n").unwrap();
     vm.deliver_secrets(&[
         (files.path(), "/run/sentinel-secrets"),
         (env.path(), "/run/sentinel-env"),
@@ -466,7 +466,7 @@ fn a_steps_secrets_live_in_guest_memory_and_are_gone_after_it() {
         .unwrap();
     assert_eq!(
         text(&seen.stdout),
-        "env-secret file-secret\n2",
+        "env\nsecret file-secret\n2",
         "{}",
         text(&seen.stderr)
     );

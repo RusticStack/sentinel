@@ -116,7 +116,7 @@ scripts/release/check-inventory.sh --write  # write the list again after a chang
 cargo advisories                            # known vulnerabilities
 ```
 
-These need `cargo-deny` and `cargo-about` in the versions that [CI](../.github/workflows/ci.yml) names, since the list is compared byte for byte. `deny.toml` allows permissive licences, crates.io only and no wildcard versions. Another licence is a person's decision and is added, with the reason, to `deny.toml` and `about.toml`. An advisory that cannot be fixed yet is listed in `deny.toml` with the reason and with what will remove it.
+These need `cargo-deny` and `cargo-about` in the versions that [CI](../.github/workflows/ci.yml) names, since the list is compared byte for byte. `deny.toml` allows permissive licences, crates.io only, one version of each crate and no wildcard versions. Another licence is a person's decision and is added, with the reason, to `deny.toml` and `about.toml`. An advisory that cannot be fixed yet is listed in `deny.toml` with the reason and with what will remove it, and fails the check again 90 days after it was published.
 
 ### Bundled binaries
 

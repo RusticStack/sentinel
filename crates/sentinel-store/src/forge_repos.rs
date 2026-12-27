@@ -500,6 +500,7 @@ pub fn add(
 
 /// The installation as the tenant holds it, while it gives access.
 pub struct Live {
+    pub tenant: TenantId,
     pub external: u64,
     pub account: u64,
 }
@@ -517,6 +518,7 @@ pub fn live(conn: &Connection, tenant: TenantId, installation: InstallationId) -
     match row {
         None => Err(Error::NotFound),
         Some((external, Some(account), false, true)) => Ok(Live {
+            tenant,
             external: external
                 .parse()
                 .map_err(|_| Error::Corrupt("installation id"))?,

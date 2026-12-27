@@ -590,6 +590,70 @@ mod tests {
     }
 
     #[test]
+    fn a_page_of_one_tenant_reads_its_repositories_and_no_other_run() {
+        let mut w = world(20);
+        fill(&mut w);
+        let other: [u8; 16] = w
+            .conn
+            .query_row("SELECT id FROM tenants WHERE slug = 'other'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        let other = TenantId::from_bytes(other).unwrap();
+        let repo = RepoId::new();
+        let tx = w.conn.transaction().unwrap();
+        auth::set_membership(&tx, w.admin, other, w.admin.user, Role::TenantAdmin).unwrap();
+        jobs::insert_repo(&tx, other, repo, "site", UnixMillis(1)).unwrap();
+        for i in 0..3 {
+            tx.execute(
+                "INSERT INTO runs(id, tenant_id, repo_id, source_sha, created_ms) VALUES (?1, ?2, ?3, 'a', ?4)",
+                params![RunId::new().as_bytes(), other.as_bytes(), repo.as_bytes(), i],
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+        let of = |tenant| Principal::new(w.admin.user, Permissions::ALL, Some(tenant), None);
+        let listed = page(&w.conn, of(other), &Filter::default(), None, 50).unwrap();
+        assert_eq!(listed.runs.len(), 3);
+        assert!(listed.runs.iter().all(|run| run.tenant_id == other));
+        let listed = page(&w.conn, of(w.tenant), &Filter::default(), None, 50).unwrap();
+        assert!(listed.runs.iter().all(|run| run.tenant_id == w.tenant));
+
+        let none = None::<i64>;
+        let read = |tenant: TenantId, explain: &str| {
+            let mut stmt = w.conn.prepare(&format!("{explain}{NEWEST}")).unwrap();
+            let params: [&dyn ToSql; 8] = [
+                w.admin.user.as_bytes(),
+                &1,
+                tenant.as_bytes(),
+                &none,
+                &none,
+                &i64::MAX,
+                &[0xffu8; 16],
+                &51,
+            ];
+            let mut rows = stmt.query(&params[..]).unwrap();
+            let mut text = String::new();
+            while let Some(row) = rows.next().unwrap() {
+                if !explain.is_empty() {
+                    text.push_str(&row.get::<_, String>(3).unwrap());
+                    text.push('\n');
+                }
+            }
+            drop(rows);
+            (text, stmt.get_status(StatementStatus::VmStep))
+        };
+        let (plan, _) = read(other, "EXPLAIN QUERY PLAN ");
+        assert!(
+            plan.contains("INDEX runs_by_repo (tenant_id=? AND repo_id=?"),
+            "{plan}"
+        );
+        // The three runs and a look at the twenty repositories that are left out, whatever they hold.
+        assert!(read(other, "").1 < 3_000, "{} steps", read(other, "").1);
+        assert!(read(w.tenant, "").1 < 60_000);
+    }
+
+    #[test]
     fn the_stored_state_is_the_one_the_jobs_add_up_to() {
         let w = world(1);
         let states = [
