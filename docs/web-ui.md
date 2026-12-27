@@ -38,6 +38,8 @@ No upload, stream or change passes through Next.js, so its limits on bodies and 
 | `/verify-email`, `/invitations/accept` | The pages the mailed links open |
 | `/setup` | [First-run setup](#first-run-setup) |
 
+Somebody in several organizations chooses at the top of the sidebar whether Overview, Runs, Queue, Workers and History are about one of them or about all. The browser remembers it. Without a choice it is one organization, their personal one first, and the names of the others stand only in the open menu.
+
 A read that failed is shown as a failure with a way to try again, never as an empty list (`Loaded<T>` in `src/api/loaded.ts`; `Load` in `src/ui/load.tsx` cannot render a value without its failure).
 
 ### Accounts and links
