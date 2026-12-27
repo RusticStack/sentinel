@@ -1,4 +1,4 @@
-//! S07's gate: one canary value through the real delivery path, end to end.
+//! One canary value through the real delivery path, end to end.
 //!
 //! The store binds it, the preparation transaction resolves it and audits its use, the worker stages it as the
 //! env file and file mount, a real `/bin/sh` wrapper sources it, the attempt's log pipe redacts every form of it
