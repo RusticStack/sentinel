@@ -56,7 +56,7 @@ pub fn bind(
         {
             return Err(Error::InvalidInput("forge association"));
         }
-        let allowed: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM installations WHERE id=?1 AND tenant_id=?2 AND suspended=0 AND permissions_valid=1 AND account_id IS NOT NULL)",params![installation.as_bytes(),tenant.as_bytes()], |r|r.get(0))?;
+        let allowed: bool = tx.prepare_cached("SELECT EXISTS(SELECT 1 FROM installations WHERE id=?1 AND tenant_id=?2 AND suspended=0 AND permissions_valid=1 AND account_id IS NOT NULL)")?.query_row(params![installation.as_bytes(),tenant.as_bytes()], |r|r.get(0))?;
         if !allowed {
             return Err(Error::NotFound);
         }
@@ -79,27 +79,23 @@ pub fn bind(
         return Err(Error::InvalidInput("source size"));
     }
     let changed = if update.expected == 0 {
-        tx.execute("INSERT INTO source_bindings(repo_id,tenant_id,version,binding,credential,installation_id,forge_repo_id,updated_ms)
-            VALUES(?1,?2,?3,?4,?5,?6,?7,?8) ON CONFLICT(repo_id) DO NOTHING",
+        tx.prepare_cached("INSERT INTO source_bindings(repo_id,tenant_id,version,binding,credential,installation_id,forge_repo_id,updated_ms)
+            VALUES(?1,?2,?3,?4,?5,?6,?7,?8) ON CONFLICT(repo_id) DO NOTHING")?.execute(
             params![update.repo.as_bytes(),tenant.as_bytes(),version as i64,binding,sealed,update.forge.as_ref().map(|f|f.0.as_bytes()),update.forge.map(|f|f.1 as i64),now.0])?
     } else {
-        tx.execute("UPDATE source_bindings SET version=?3,binding=?4,credential=?5,installation_id=?6,forge_repo_id=?7,updated_ms=?8,revoked=0,lost=0,former='[]' WHERE repo_id=?1 AND tenant_id=?2 AND version=?9",
+        tx.prepare_cached("UPDATE source_bindings SET version=?3,binding=?4,credential=?5,installation_id=?6,forge_repo_id=?7,updated_ms=?8,revoked=0,lost=0,former='[]' WHERE repo_id=?1 AND tenant_id=?2 AND version=?9")?.execute(
             params![update.repo.as_bytes(),tenant.as_bytes(),version as i64,binding,sealed,update.forge.as_ref().map(|f|f.0.as_bytes()),update.forge.map(|f|f.1 as i64),now.0,update.expected as i64])?
     };
     if changed != 1 {
         return Err(Error::Conflict);
     }
-    tx.execute(
-        "UPDATE poll_configs SET baseline_ms=NULL,updated_ms=?2 WHERE repo_id=?1",
-        params![update.repo.as_bytes(), now.0],
-    )?;
-    tx.execute(
-        "DELETE FROM poll_observations WHERE repo_id=?1",
-        [update.repo.as_bytes()],
-    )?;
+    tx.prepare_cached("UPDATE poll_configs SET baseline_ms=NULL,updated_ms=?2 WHERE repo_id=?1")?
+        .execute(params![update.repo.as_bytes(), now.0])?;
+    tx.prepare_cached("DELETE FROM poll_observations WHERE repo_id=?1")?
+        .execute([update.repo.as_bytes()])?;
     let recorded = actor.or_else(|| authority.actor());
     let recorded = recorded.map(|a| *a.as_bytes());
-    tx.execute("INSERT INTO source_audit(tenant_id,repo_id,version,actor,action,at_ms) VALUES(?1,?2,?3,?4,'bind',?5)",params![tenant.as_bytes(),update.repo.as_bytes(),version as i64,recorded,now.0])?;
+    tx.prepare_cached("INSERT INTO source_audit(tenant_id,repo_id,version,actor,action,at_ms) VALUES(?1,?2,?3,?4,'bind',?5)")?.execute(params![tenant.as_bytes(),update.repo.as_bytes(),version as i64,recorded,now.0])?;
     Ok(version)
 }
 
@@ -146,12 +142,11 @@ pub fn edit(
         }
         let bytes =
             serde_json::to_vec(&binding).map_err(|_| Error::InvalidInput("source binding"))?;
-        tx.execute(
-            "UPDATE source_bindings SET binding = ?2, version = version + 1, updated_ms = ?3 WHERE repo_id = ?1",
+        tx.prepare_cached("UPDATE source_bindings SET binding = ?2, version = version + 1, updated_ms = ?3 WHERE repo_id = ?1")?.execute(
             params![repo.as_bytes(), bytes, now.0],
         )?;
         let version = edit.expected + 1;
-        tx.execute("INSERT INTO source_audit(tenant_id,repo_id,version,actor,action,at_ms) VALUES(?1,?2,?3,?4,'bind',?5)",params![tenant.as_bytes(),repo.as_bytes(),version as i64,authority.actor().map(|user| *user.as_bytes()),now.0])?;
+        tx.prepare_cached("INSERT INTO source_audit(tenant_id,repo_id,version,actor,action,at_ms) VALUES(?1,?2,?3,?4,'bind',?5)")?.execute(params![tenant.as_bytes(),repo.as_bytes(),version as i64,authority.actor().map(|user| *user.as_bytes()),now.0])?;
         return Ok(version);
     }
     let key = key.ok_or(Error::InvalidInput("source credential"))?;
@@ -191,11 +186,9 @@ fn stored_credential(
     version: u64,
     key: &Key,
 ) -> Result<Credential> {
-    let sealed: Vec<u8> = conn.query_row(
-        "SELECT credential FROM source_bindings WHERE repo_id = ?1",
-        [repo.as_bytes()],
-        |r| r.get(0),
-    )?;
+    let sealed: Vec<u8> = conn
+        .prepare_cached("SELECT credential FROM source_bindings WHERE repo_id = ?1")?
+        .query_row([repo.as_bytes()], |r| r.get(0))?;
     if sealed.is_empty() {
         return Err(Error::InvalidInput("source credential"));
     }
@@ -239,23 +232,17 @@ pub fn revoke(
     if expected >= i64::MAX as u64 {
         return Err(Error::InvalidInput("source version"));
     }
-    if tx.execute("UPDATE source_bindings SET revoked=1,lost=0,version=version+1,credential=x'',updated_ms=?3 WHERE repo_id=?1 AND version=?2 AND (revoked=0 OR lost=1)",params![repo.as_bytes(),expected as i64,now.0])? != 1 { return Err(Error::Conflict); }
+    if tx.prepare_cached("UPDATE source_bindings SET revoked=1,lost=0,version=version+1,credential=x'',updated_ms=?3 WHERE repo_id=?1 AND version=?2 AND (revoked=0 OR lost=1)")?.execute(params![repo.as_bytes(),expected as i64,now.0])? != 1 { return Err(Error::Conflict); }
     // A revoked binding's hook secret must not keep accepting events.
-    tx.execute(
-        "DELETE FROM source_intake_tokens WHERE repo_id = ?1",
-        [repo.as_bytes()],
-    )?;
-    tx.execute(
-        "DELETE FROM poll_configs WHERE repo_id = ?1",
-        [repo.as_bytes()],
-    )?;
-    tx.execute(
-        "DELETE FROM poll_observations WHERE repo_id = ?1",
-        [repo.as_bytes()],
-    )?;
+    tx.prepare_cached("DELETE FROM source_intake_tokens WHERE repo_id = ?1")?
+        .execute([repo.as_bytes()])?;
+    tx.prepare_cached("DELETE FROM poll_configs WHERE repo_id = ?1")?
+        .execute([repo.as_bytes()])?;
+    tx.prepare_cached("DELETE FROM poll_observations WHERE repo_id = ?1")?
+        .execute([repo.as_bytes()])?;
     let recorded = actor.or_else(|| authority.actor());
     let recorded = recorded.map(|a| *a.as_bytes());
-    tx.execute("INSERT INTO source_audit(tenant_id,repo_id,version,actor,action,at_ms) VALUES(?1,?2,?3,?4,'revoke',?5)",params![tenant.as_bytes(),repo.as_bytes(),(expected+1) as i64,recorded,now.0])?;
+    tx.prepare_cached("INSERT INTO source_audit(tenant_id,repo_id,version,actor,action,at_ms) VALUES(?1,?2,?3,?4,'revoke',?5)")?.execute(params![tenant.as_bytes(),repo.as_bytes(),(expected+1) as i64,recorded,now.0])?;
     Ok(())
 }
 
@@ -411,7 +398,7 @@ pub fn attempt_repo(
     attempt: AttemptId,
     now: UnixMillis,
 ) -> Result<(TenantId, RepoId)> {
-    let (tenant,repo): ([u8;16],[u8;16]) = conn.query_row("SELECT r.tenant_id,r.id FROM attempts a JOIN jobs j ON j.id=a.job_id JOIN runs x ON x.id=j.run_id JOIN repos r ON r.id=x.repo_id JOIN tenants t ON t.id=r.tenant_id AND t.active=1 JOIN workers w ON w.id=a.worker_id AND w.revoked_ms IS NULL JOIN pools p ON p.id=w.pool_id LEFT JOIN pool_grants g ON g.pool_id=p.id AND g.tenant_id=t.id WHERE a.id=?1 AND a.worker_id=?2 AND a.released_ms IS NULL AND a.acked_ms IS NOT NULL AND a.lease_until_ms>?3 AND j.fence=a.fence AND j.cancel_requested=0 AND x.cancel_requested=0 AND j.state_code IN (2,3) AND (p.owner_tenant_id=t.id OR g.tenant_id IS NOT NULL)",params![attempt.as_bytes(),worker.as_bytes(),now.0],|r|Ok((r.get(0)?,r.get(1)?))).optional()?.ok_or(Error::NotFound)?;
+    let (tenant,repo): ([u8;16],[u8;16]) = conn.prepare_cached("SELECT r.tenant_id,r.id FROM attempts a JOIN jobs j ON j.id=a.job_id JOIN runs x ON x.id=j.run_id JOIN repos r ON r.id=x.repo_id JOIN tenants t ON t.id=r.tenant_id AND t.active=1 JOIN workers w ON w.id=a.worker_id AND w.revoked_ms IS NULL JOIN pools p ON p.id=w.pool_id LEFT JOIN pool_grants g ON g.pool_id=p.id AND g.tenant_id=t.id WHERE a.id=?1 AND a.worker_id=?2 AND a.released_ms IS NULL AND a.acked_ms IS NOT NULL AND a.lease_until_ms>?3 AND j.fence=a.fence AND j.cancel_requested=0 AND x.cancel_requested=0 AND j.state_code IN (2,3) AND (p.owner_tenant_id=t.id OR g.tenant_id IS NOT NULL)")?.query_row(params![attempt.as_bytes(),worker.as_bytes(),now.0],|r|Ok((r.get(0)?,r.get(1)?))).optional()?.ok_or(Error::NotFound)?;
     Ok((
         TenantId::from_bytes(tenant).map_err(|_| Error::Corrupt("tenant"))?,
         RepoId::from_bytes(repo).map_err(|_| Error::Corrupt("repo"))?,
@@ -517,10 +504,9 @@ pub fn record_resolution(
     if source.job_index > i64::MAX as u32 || source.checkout_index > i64::MAX as u32 {
         return Err(Error::InvalidInput("source manifest"));
     }
-    let changed = tx.execute(
-        "INSERT OR IGNORE INTO run_sources(tenant_id, run_id, job_index, checkout_index, repo_id,
+    let changed = tx.prepare_cached("INSERT OR IGNORE INTO run_sources(tenant_id, run_id, job_index, checkout_index, repo_id,
             name, path, ref_name, revision, history, resolved_ms)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)")?.execute(
         params![
             tenant.as_bytes(),
             run.as_bytes(),

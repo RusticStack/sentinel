@@ -344,7 +344,11 @@ fn the_app_identity_is_immutable_and_reseal_moves_it_to_the_active_key() {
         .writer()
         .write(move |tx| github_app::store(tx, id, None, &public(7), &sealed, Some(root), at(10)))
         .unwrap();
-    Key::rotate(&key_path, &f.dir.path().join("old.key")).unwrap();
+    Key::rotate(
+        &key_path,
+        sentinel_auth::sealed::KeyBackup::create(&f.dir.path().join("old.key")).unwrap(),
+    )
+    .unwrap();
     let rotated = Arc::new(Key::load(&key_path).unwrap());
     assert_eq!(
         f.store

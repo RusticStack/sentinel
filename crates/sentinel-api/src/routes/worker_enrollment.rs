@@ -585,18 +585,8 @@ struct RedeemBody {
 }
 
 fn digest_of(text: &str) -> Option<Digest> {
-    if text.len() != 64 {
-        return None;
-    }
-    let nibble = |c: u8| match c {
-        b'0'..=b'9' => Some(c - b'0'),
-        b'a'..=b'f' => Some(c - b'a' + 10),
-        _ => None,
-    };
     let mut out = [0u8; 32];
-    for (byte, pair) in out.iter_mut().zip(text.as_bytes().as_chunks::<2>().0) {
-        *byte = (nibble(pair[0])? << 4) | nibble(pair[1])?;
-    }
+    sentinel_core::hex::decode(text.as_bytes(), &mut out)?;
     Some(Digest(out))
 }
 

@@ -1,6 +1,6 @@
 //! Report files need `artifacts:read` because artifact bytes are not redacted.
 
-use std::io::Read;
+use std::{io::Read, sync::Arc};
 
 use sentinel_core::{
     AttemptId, JobId, RunId, TenantId,
@@ -18,18 +18,22 @@ use sentinel_protocol::{
 };
 use sentinel_store::{
     Connection, Error as StoreError, artifacts, auth as authz, dispatch, logs, lookup,
-    objects::{Kind, Reader},
-    status,
+    objects::{Digest, Kind, Reader},
+    status::{self, AttemptJobStatus},
 };
 use serde_json::{Value, json};
 
-use crate::evidence::{
-    LogScope, Reports, bounded_log_suffix, json_len, log_reports, looks_binary, sha256_hex,
-    step_outcome_name,
+use crate::no_network;
+use crate::{
+    evidence::{
+        LogScope, Reports, bounded_log_suffix, json_len, log_reports, looks_binary, sha256_hex,
+        step_outcome_name,
+    },
+    recent::Recent,
 };
 
 use super::{
-    ApiError, Request, Route, State, auth, err, id, identify, ok, query_param, store_error,
+    ApiError, Reply, Request, Route, State, auth, err, id, identify, query_param, store_error,
     stream_name,
 };
 
@@ -48,6 +52,25 @@ const NEWEST_SCAN_BYTES: u64 = 16 << 20;
 const MAX_REPORT_ARTIFACTS: usize = 8;
 const MAX_REPORT_FILES: usize = 4;
 const JUNIT_READ_BYTES: u64 = 4 << 20;
+const MAX_KEPT_BYTES: usize = 2 << 20;
+
+/// Answers for attempts whose log is complete, which cost megabytes of log to work out. Whoever asks is judged first,
+/// and an answer stands only while everything it was made from does.
+pub(crate) type Failures = Recent<Inputs, Arc<str>, MAX_KEPT_BYTES>;
+
+type ReportSource = (String, String, Digest);
+
+#[derive(PartialEq)]
+pub(crate) struct Inputs {
+    attempt: AttemptId,
+    budget: Option<usize>,
+    limit: usize,
+    after: Option<u64>,
+    status: AttemptJobStatus,
+    summary: Option<Vec<u8>>,
+    /// Artifact, path and content of each report file, and how many were left out; `None` without `artifacts:read`.
+    files: Option<(Vec<ReportSource>, u64)>,
+}
 
 pub(super) fn attempt_failure(
     state: &State,
@@ -58,20 +81,21 @@ pub(super) fn attempt_failure(
     let who = identify(state, request, false)?;
     auth::require_scope(&who, Scopes::LOGS_READ)?;
     let attempt: AttemptId = id(attempt, "attempt")?;
-    let explicit = query_param(query, "budget").is_some();
-    let budget = match query_param(query, "budget") {
-        None => DEFAULT_BUDGET,
-        Some(value) => value
-            .parse::<usize>()
-            .ok()
-            .filter(|size| (1..=MAX_BUDGET).contains(size))
-            .ok_or_else(|| {
-                err(
-                    ErrorCode::InvalidRequest,
-                    format!("budget must be 1..{MAX_BUDGET} bytes"),
-                )
-            })?,
-    };
+    let explicit = query_param(query, "budget")
+        .map(|value| {
+            value
+                .parse::<usize>()
+                .ok()
+                .filter(|size| (1..=MAX_BUDGET).contains(size))
+                .ok_or_else(|| {
+                    err(
+                        ErrorCode::InvalidRequest,
+                        format!("budget must be 1..{MAX_BUDGET} bytes"),
+                    )
+                })
+        })
+        .transpose()?;
+    let budget = explicit.unwrap_or(DEFAULT_BUDGET);
     let diagnostic_limit = match query_param(query, "limit") {
         None => MAX_DIAGNOSTICS,
         Some(value) => value
@@ -150,6 +174,28 @@ pub(super) fn attempt_failure(
         ),
         (None, None) => None,
     };
+    let inputs = Inputs {
+        attempt,
+        budget: explicit,
+        limit: diagnostic_limit,
+        after,
+        status: attempt_status,
+        summary: summary_bytes,
+        files: collect_files.then(|| {
+            let kept = files.files.iter();
+            (
+                kept.map(|f| (f.artifact.clone(), f.path.clone(), f.digest))
+                    .collect(),
+                files.skipped,
+            )
+        }),
+    };
+    // Retention may have removed the log since.
+    if let Some(body) = state.failures.held(&inputs)
+        && state.logs.has_end(run, job, attempt)
+    {
+        return Ok(Reply::JsonText(200, body.to_string(), Vec::new()));
+    }
     let page_after = after.unwrap_or(0);
     let failure_step = step.map(|record| record.index);
     let scan = failure_log_page(
@@ -371,6 +417,7 @@ pub(super) fn attempt_failure(
                 _ => None,
             },
         })),
+        "no_network": no_network::of(&summary, &log_view.frames),
         "timings_ns": {
             "checkout": summary.checkout_ns,
             "image_pull": summary.image_pull_ns,
@@ -400,14 +447,20 @@ pub(super) fn attempt_failure(
     });
     cap_failure_json(
         &mut body,
-        if explicit {
+        if explicit.is_some() {
             MAX_BUDGET
         } else {
             DEFAULT_BODY_BYTES
         },
     );
     recount_failure_text(&mut body);
-    ok(body)
+    let body = body.to_string();
+    if scan.complete && newest.as_ref().is_none_or(|page| page.complete) {
+        state
+            .failures
+            .keep(inputs, body.as_str().into(), body.len());
+    }
+    Ok(Reply::JsonText(200, body, Vec::new()))
 }
 
 fn failure_log_page(
@@ -469,6 +522,7 @@ struct ReportFiles {
 struct ReportFile {
     artifact: String,
     path: String,
+    digest: Digest,
     format: ReportFormat,
     reader: Reader,
     len: u64,
@@ -512,6 +566,7 @@ fn report_files(
                 Ok((reader, len)) => out.files.push(ReportFile {
                     artifact: name.clone(),
                     path: entry.path.clone(),
+                    digest: entry.digest,
                     format,
                     reader,
                     len,
@@ -644,10 +699,7 @@ fn unreadable(format: ReportFormat) -> ParseResult {
 
 fn fit_diagnostic_text(diagnostic: &mut Diagnostic, remaining: &mut usize) -> bool {
     if diagnostic.message.len() > *remaining {
-        let mut end = *remaining;
-        while !diagnostic.message.is_char_boundary(end) {
-            end -= 1;
-        }
+        let end = diagnostic.message.floor_char_boundary(*remaining);
         diagnostic.message.truncate(end);
         *remaining = 0;
         diagnostic.code = None;
@@ -808,10 +860,7 @@ fn cap_failure_json(body: &mut Value, cap: usize) {
                     .filter(|text| text.len() > excess)
                     .map(str::to_owned);
                 if let Some(text) = text {
-                    let mut start = excess;
-                    while !text.is_char_boundary(start) {
-                        start += 1;
-                    }
+                    let start = text.ceil_char_boundary(excess);
                     frames[cut]["text"] = Value::String(text[start..].to_owned());
                     frames[cut]["cut"] = Value::Bool(true);
                     excess = excess.saturating_sub(start);
@@ -850,10 +899,8 @@ fn cap_failure_json(body: &mut Value, cap: usize) {
                     else {
                         continue;
                     };
-                    let mut keep = text.len().saturating_sub(excess).max(KEPT_MESSAGE_BYTES);
-                    while !text.is_char_boundary(keep) {
-                        keep -= 1;
-                    }
+                    let keep = text.len().saturating_sub(excess).max(KEPT_MESSAGE_BYTES);
+                    let keep = text.floor_char_boundary(keep);
                     excess = excess.saturating_sub(text.len() - keep);
                     item["message"] = Value::String(text[..keep].to_owned());
                     item["message_cut"] = Value::Bool(true);

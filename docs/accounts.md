@@ -181,7 +181,11 @@ Commands on the machine need no confirmation: whoever can run them already has t
 
 ## Service accounts and tokens
 
-For automation, create a **service account** in the organization, grant it repositories, and issue a token with the scopes it needs. It belongs to that organization, is never an administrator, and its token ends after 30 days unless you choose otherwise (1 hour to 90 days). The refresh token is shown once. On the machine that uses it:
+For automation, create a **service account** in the organization, grant it repositories, and issue a token with the scopes it needs. It belongs to that organization, is never an administrator, and its token ends after 30 days unless you choose otherwise (1 hour to 90 days). The refresh token is shown once.
+
+A token that replaces credentials on a schedule needs the scope `secrets:write`, an account that is an operator, and `secrets` access to the repository. It can set and bind that repository's secrets; those of the whole organization stay with its administrators.
+
+On the machine that uses the token:
 
 ```sh
 sentinel auth login --server https://ci.example.com --grant-file agent.token

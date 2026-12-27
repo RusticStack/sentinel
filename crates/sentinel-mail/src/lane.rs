@@ -1,11 +1,7 @@
 //! Drains the outbox. A transient failure pauses the pass, so a dead service costs one connection attempt per pause, not one per message.
 
 use std::{
-    sync::{
-        Arc, Condvar, Mutex,
-        atomic::{AtomicBool, Ordering},
-    },
-    thread,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -14,6 +10,7 @@ use sentinel_core::{MailId, UnixMillis};
 use sentinel_store::{
     Error as StoreError, Store,
     email::{self, Retry},
+    lane::{self, Stop, backoff},
 };
 
 use crate::{Failure, Mail, Transport};
@@ -58,13 +55,8 @@ pub struct Batch {
 
 const COMMIT_GAP: Duration = Duration::from_millis(50);
 
-type Settled = (Mutex<bool>, Condvar);
-
 pub struct Lane {
-    store: Arc<Store>,
-    stop: Arc<AtomicBool>,
-    settled: Arc<Settled>,
-    thread: Option<thread::JoinHandle<()>>,
+    _lane: lane::Lane,
 }
 
 impl Lane {
@@ -75,35 +67,10 @@ impl Lane {
         config: Config,
         notice: impl Fn(&Batch) + Send + Sync + 'static,
     ) -> Lane {
-        let stop = Arc::new(AtomicBool::new(false));
-        let settled: Arc<Settled> = Arc::new((Mutex::new(false), Condvar::new()));
-        let thread = {
-            let (stop, settled) = (Arc::clone(&stop), Arc::clone(&settled));
-            let store = Arc::clone(&store);
-            sentinel_core::vital::spawn("sentinel-mail", move || {
-                run(&store, &key, transport, &config, &stop, &settled, &notice)
-            })
-            .expect("spawn mail lane")
-        };
-        Lane {
-            store,
-            stop,
-            settled,
-            thread: Some(thread),
-        }
-    }
-}
-
-impl Drop for Lane {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
-        let (lock, cv) = &*self.settled;
-        *lock.lock().unwrap_or_else(|p| p.into_inner()) = true;
-        cv.notify_all();
-        self.store.changes().nudge();
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
+        let lane = lane::Lane::start("sentinel-mail", store, move |store, stop| {
+            run(store, &key, transport, &config, stop, &notice)
+        });
+        Lane { _lane: lane }
     }
 }
 
@@ -169,8 +136,7 @@ fn run(
     key: &Key,
     mut transport: Box<dyn Transport>,
     config: &Config,
-    stop: &AtomicBool,
-    settled: &Settled,
+    stop: &Stop,
     notice: &(dyn Fn(&Batch) + Send + Sync),
 ) {
     let mut failures: u32 = 0;
@@ -178,7 +144,7 @@ fn run(
     let mut maintenance_failed = false;
     let mut degraded: Option<Cause> = None;
     loop {
-        if stop.load(Ordering::Acquire) {
+        if stop.requested() {
             break;
         }
         if maintained.is_none_or(|at| at.elapsed() >= config.maintenance) {
@@ -188,7 +154,7 @@ fn run(
         // Read before the stop flag and the outbox: a commit or a shutdown
         // after this point moves it, so the sleep below returns at once.
         let seen = store.changes().generation();
-        if stop.load(Ordering::Acquire) {
+        if stop.requested() {
             break;
         }
         let polled = Instant::now();
@@ -197,7 +163,7 @@ fn run(
             Err(_) => {
                 failures = failures.saturating_add(1);
                 report(notice, &mut degraded, Some(Cause::StoreRead), None);
-                wait(settled, backoff(config, failures));
+                stop.wait(backoff(config.min_backoff, config.max_backoff, failures));
                 continue;
             }
         };
@@ -209,11 +175,12 @@ fn run(
                 maintenance_failed.then_some(Cause::Maintenance),
                 None,
             );
-            let deadline = wake_at(store, config, polled, maintained);
-            store.changes().wait_past(seen, deadline);
-            if let Some(rest) = COMMIT_GAP.min(config.idle).checked_sub(polled.elapsed()) {
-                wait(settled, rest);
+            let mut ceiling = polled + config.idle;
+            if let Some(at) = maintained {
+                ceiling = ceiling.min(at + config.maintenance);
             }
+            let gap = COMMIT_GAP.min(config.idle);
+            stop.idle(store, seen, polled, ceiling, gap, email::next_due_ms);
             continue;
         }
         let mut batch = Batch::default();
@@ -221,7 +188,7 @@ fn run(
         let mut store_failed = false;
         let mut refused_by_service = false;
         for pending in due {
-            if stop.load(Ordering::Acquire) {
+            if stop.requested() {
                 break;
             }
             let (id, kind) = (pending.id, pending.kind.name());
@@ -319,7 +286,7 @@ fn run(
             notice(&batch);
         }
         if store_failed || pause {
-            wait(settled, backoff(config, failures));
+            stop.wait(backoff(config.min_backoff, config.max_backoff, failures));
         }
     }
 }
@@ -345,37 +312,4 @@ fn settle_refused(
         Err(StoreError::Conflict) => Ok(Written::Moved),
         Err(error) => Err(error),
     }
-}
-
-fn wake_at(store: &Store, config: &Config, from: Instant, maintained: Option<Instant>) -> Instant {
-    let mut ceiling = from + config.idle;
-    if let Some(at) = maintained {
-        ceiling = ceiling.min(at + config.maintenance);
-    }
-    match store.read(email::next_due_ms) {
-        Ok(Some(due_ms)) => {
-            let wait_ms = due_ms.saturating_sub(UnixMillis::now().0).max(0) as u64;
-            (from + Duration::from_millis(wait_ms)).min(ceiling)
-        }
-        _ => ceiling,
-    }
-}
-
-fn backoff(config: &Config, failures: u32) -> Duration {
-    config
-        .min_backoff
-        .saturating_mul(1u32 << failures.min(6))
-        .min(config.max_backoff)
-}
-
-fn wait(settled: &Settled, timeout: Duration) {
-    let (lock, cv) = settled;
-    let settled = lock.lock().unwrap_or_else(|p| p.into_inner());
-    if *settled {
-        return;
-    }
-    let (mut settled, _) = cv
-        .wait_timeout(settled, timeout)
-        .unwrap_or_else(|p| p.into_inner());
-    *settled = false;
 }

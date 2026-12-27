@@ -616,7 +616,14 @@ fn a_token_from_a_previous_key_epoch_is_refused() {
     let old_token = old_url.rsplit('/').next().unwrap().to_owned();
 
     let backup = d.dir.path().join("pre-rotation.key");
-    assert_eq!(Key::rotate(&d.key_path, &backup).unwrap(), 2);
+    assert_eq!(
+        Key::rotate(
+            &d.key_path,
+            sentinel_auth::sealed::KeyBackup::create(&backup).unwrap()
+        )
+        .unwrap(),
+        2
+    );
     d.restart();
 
     let forged = refusal(&format!("{}/dl/forged-token", d.base));

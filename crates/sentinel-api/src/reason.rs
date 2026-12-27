@@ -1,5 +1,7 @@
 //! Why an attempt failed, in what a list has room for. Made once, from the log alone, when the attempt has ended.
 
+use std::ops::Range;
+
 use sentinel_protocol::{
     diagnostics::{self as diag, Diagnostic, LabeledValue, Severity, StepReference, display_text},
     logs::Frame,
@@ -14,6 +16,7 @@ use serde::Serialize;
 
 use crate::error_line;
 use crate::evidence::{LogScope, Reports, log_reports, sha256_hex, step_outcome_name};
+use crate::no_network;
 
 const MAX_MESSAGE_BYTES: usize = 512;
 const MAX_TEXT_BYTES: usize = 1024;
@@ -38,6 +41,7 @@ struct Failure<'a> {
     log_seq: Option<u64>,
     log_line: Option<u64>,
     end_line: Option<u64>,
+    no_network: Option<&'static str>,
     group: String,
 }
 
@@ -86,6 +90,7 @@ pub(crate) fn of(
         log_seq: None,
         log_line: None,
         end_line: None,
+        no_network: None,
         group: String::new(),
     };
     match failed {
@@ -112,6 +117,7 @@ pub(crate) fn of(
                 Err(error) => return Err(error),
             };
             if let Some(page) = &page {
+                out.no_network = no_network::of(summary, &page.frames);
                 // A step that was killed or ran out of time did not end because of what it printed.
                 let stated = matches!(record.outcome, StepOutcome::Failed { .. })
                     .then(|| {
@@ -236,50 +242,73 @@ struct Ending {
     last: Option<(u64, usize)>,
 }
 
-fn ending(frames: &[Frame]) -> Ending {
-    let mut first = frames.len();
-    let mut held = 0;
-    while first > 0 && held < LAST_BYTES {
-        first -= 1;
-        held += frames[first].bytes.len();
-    }
-    let mut bytes = Vec::with_capacity(held);
-    let mut starts = Vec::with_capacity(frames.len() - first);
-    for frame in &frames[first..] {
-        starts.push((bytes.len(), frame.seq));
-        bytes.extend_from_slice(&frame.bytes);
-    }
-    let mut end = bytes.len();
-    let (mut last, mut cause, mut consequence) = (None, None, None);
-    let mut seen = 0;
-    while end > 0 && seen < LAST_LINES {
-        let start = bytes[..end - 1]
-            .iter()
-            .rposition(|b| *b == b'\n')
-            .map_or(0, |at| at + 1);
-        let line = &bytes[start..end];
-        end = start;
-        if line.trim_ascii().is_empty() {
-            continue;
+/// The last lines of a log that are not blank, the newest first.
+pub(crate) struct Last {
+    pub(crate) bytes: Vec<u8>,
+    /// Where each frame begins in `bytes`, and its sequence.
+    starts: Vec<(usize, u64)>,
+    pub(crate) lines: Vec<Range<usize>>,
+}
+
+impl Last {
+    pub(crate) fn of(frames: &[Frame]) -> Last {
+        let mut first = frames.len();
+        let mut held = 0;
+        while first > 0 && held < LAST_BYTES {
+            first -= 1;
+            held += frames[first].bytes.len();
         }
-        seen += 1;
-        last = last.or(Some(start));
-        match error_line::of(line) {
+        let mut bytes = Vec::with_capacity(held);
+        let mut starts = Vec::with_capacity(frames.len() - first);
+        for frame in &frames[first..] {
+            starts.push((bytes.len(), frame.seq));
+            bytes.extend_from_slice(&frame.bytes);
+        }
+        let mut end = bytes.len();
+        let mut lines = Vec::with_capacity(LAST_LINES);
+        while end > 0 && lines.len() < LAST_LINES {
+            let start = bytes[..end - 1]
+                .iter()
+                .rposition(|b| *b == b'\n')
+                .map_or(0, |at| at + 1);
+            if !bytes[start..end].trim_ascii().is_empty() {
+                lines.push(start..end);
+            }
+            end = start;
+        }
+        Last {
+            bytes,
+            starts,
+            lines,
+        }
+    }
+
+    /// The frame a byte is of, and its offset there.
+    fn place(&self, at: usize) -> (u64, usize) {
+        let starts = &self.starts;
+        let (start, seq) = starts[starts.partition_point(|(start, _)| *start <= at) - 1];
+        (seq, at - start)
+    }
+}
+
+fn ending(frames: &[Frame]) -> Ending {
+    let last = Last::of(frames);
+    let (mut cause, mut consequence) = (None, None);
+    for line in &last.lines {
+        match error_line::of(&last.bytes[line.clone()]) {
             Some(error_line::States::Cause) => {
-                cause = Some(start);
+                cause = Some(line.start);
                 break;
             }
-            Some(error_line::States::Consequence) => consequence = consequence.or(Some(start)),
+            Some(error_line::States::Consequence) => {
+                consequence = consequence.or(Some(line.start));
+            }
             None => {}
         }
     }
-    let place = |at: usize| {
-        let (start, seq) = starts[starts.partition_point(|(start, _)| *start <= at) - 1];
-        (seq, at - start)
-    };
     Ending {
-        error: cause.or(consequence).map(place),
-        last: last.map(place),
+        error: cause.or(consequence).map(|at| last.place(at)),
+        last: last.lines.first().map(|line| last.place(line.start)),
     }
 }
 

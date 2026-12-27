@@ -54,6 +54,8 @@ pub struct Host {
     apps: Option<(sentinel_github::apps::Apps, sentinel_api::OnActivate)>,
     /// What came on standard input, for a command that takes something there.
     input: Vec<u8>,
+    /// Where the key file goes before it changes, for the commands that change it.
+    key_backup: std::sync::Mutex<Option<sentinel_auth::sealed::KeyBackup>>,
     say: Say,
 }
 
@@ -91,24 +93,40 @@ pub fn run(args: AdminArgs) -> Result<(), Error> {
     if !data_dir.is_absolute() {
         return Err(fail("--data-dir must be an absolute path"));
     }
-    match &args.command {
-        AdminCommand::Backup(backup) => match &backup.command {
+    if let AdminCommand::Backup(backup) = &args.command {
+        match &backup.command {
             BackupCommand::List { dir } => return data::backup_list(dir),
             BackupCommand::Verify { dir, id } => return data::backup_verify(dir, id.as_deref()),
             BackupCommand::Create { .. } => {}
-        },
-        AdminCommand::Restore { from, id, key } => {
-            return data::restore(from, id.as_deref(), key.as_deref(), data_dir);
+        }
+    }
+    let owner = Owner::of(data_dir)?;
+    // What the owner may not be able to open is opened here, and nothing in the data directory is.
+    let restoring = match &args.command {
+        AdminCommand::Restore { from, id, key } => Some(data::restoring(
+            from,
+            id.as_deref(),
+            key.as_deref(),
+            owner.as_ref(),
+        )?),
+        _ => None,
+    };
+    let key_backup = match &args.command {
+        AdminCommand::Key(args) => data::key_backup(data_dir, args)?,
+        _ => None,
+    };
+    if let Some(owner) = owner {
+        owner.become_for_good(data_dir)?;
+    }
+    match &args.command {
+        AdminCommand::Restore { .. } => {
+            return restoring.map_or(Ok(()), |restoring| data::restore(&restoring, data_dir));
         }
         // Both only read files, so they can judge a data directory whose controller is another release.
         AdminCommand::Upgrade {
             command: UpgradeCommand::Check,
-        } => {
-            act_as_owner(data_dir)?;
-            return data::upgrade_check(data_dir);
-        }
+        } => return data::upgrade_check(data_dir),
         AdminCommand::Diagnostics { integrity } => {
-            act_as_owner(data_dir)?;
             return data::diagnostics(data_dir, *integrity);
         }
         _ => {}
@@ -118,7 +136,6 @@ pub fn run(args: AdminArgs) -> Result<(), Error> {
     if !offline && let Some(answer) = socket::ask(data_dir, &input) {
         return answer;
     }
-    act_as_owner(data_dir)?;
     let store = open(
         data_dir,
         matches!(&args.command, AdminCommand::Bootstrap { .. }),
@@ -136,6 +153,7 @@ pub fn run(args: AdminArgs) -> Result<(), Error> {
             objects: Arc::new(objects),
             apps: None,
             input,
+            key_backup: key_backup.into(),
             say: Box::new(|stream, text| match stream {
                 Stream::Out => sentinel::client::stdout_fmt(format_args!("{text}")),
                 Stream::Err => eprint!("{text}"),
@@ -260,33 +278,64 @@ fn read_password() -> Result<Vec<u8>, Error> {
     Ok(password)
 }
 
-/// Root acts as the account that owns the data directory: a file root made there would lock the controller out.
-fn act_as_owner(data_dir: &Path) -> Result<(), Error> {
-    // SAFETY: `geteuid` has no preconditions and cannot fail.
-    if unsafe { libc::geteuid() } != 0 {
-        return Ok(());
+/// The account that owns the data directory, when root runs the command.
+///
+/// Root does not write there: a file it made would lock the controller out, and the account could put a link in its way.
+/// So the process becomes the owner before it touches anything in the directory.
+#[derive(Clone, Copy, Debug)]
+struct Owner {
+    uid: u32,
+    gid: u32,
+}
+
+impl Owner {
+    fn of(data_dir: &Path) -> Result<Option<Owner>, Error> {
+        // SAFETY: `geteuid` has no preconditions and cannot fail.
+        if unsafe { libc::geteuid() } != 0 {
+            return Ok(None);
+        }
+        let shown = data_dir.display();
+        let unread = |error| fail(format!("cannot look at {shown}: {error}"));
+        let real = std::fs::canonicalize(data_dir).map_err(unread)?;
+        // Whoever can write above it could put another directory there, and so choose whom root becomes.
+        for above in real.ancestors().skip(1) {
+            let meta = std::fs::metadata(above).map_err(unread)?;
+            if meta.uid() != 0 || meta.mode() & 0o022 != 0 {
+                return Err(fail(format!(
+                    "{} can be changed by others than root, so {shown} could be exchanged; run the command as the account the controller runs as",
+                    above.display()
+                )));
+            }
+        }
+        let meta = std::fs::metadata(&real).map_err(unread)?;
+        if meta.uid() == 0 {
+            return Err(fail(format!(
+                "{shown} belongs to root, but the controller does not run as root; give it to the controller's account first, with `chown -R sentinel: {shown}` on an installed controller"
+            )));
+        }
+        Ok(Some(Owner {
+            uid: meta.uid(),
+            gid: meta.gid(),
+        }))
     }
-    let Ok(owner) = std::fs::metadata(data_dir) else {
-        return Ok(());
-    };
-    if owner.uid() == 0 {
-        return Ok(());
+
+    fn become_for_good(self, data_dir: &Path) -> Result<(), Error> {
+        // SAFETY: plain system calls on this process, which has one thread; a null list of zero groups is valid. The
+        // user goes last, because it takes away the right to change the rest; from root it sets the saved one too.
+        let done = unsafe {
+            libc::setgroups(0, std::ptr::null()) == 0
+                && libc::setgid(self.gid) == 0
+                && libc::setuid(self.uid) == 0
+        };
+        if done {
+            return Ok(());
+        }
+        Err(fail(format!(
+            "cannot act as the owner of {}: {}",
+            data_dir.display(),
+            std::io::Error::last_os_error()
+        )))
     }
-    // SAFETY: plain system calls on this process, which has one thread; a null list of zero groups is valid. The user goes
-    // last, because it takes away the right to change the rest.
-    let done = unsafe {
-        libc::setgroups(0, std::ptr::null()) == 0
-            && libc::setgid(owner.gid()) == 0
-            && libc::setuid(owner.uid()) == 0
-    };
-    if done {
-        return Ok(());
-    }
-    Err(fail(format!(
-        "cannot act as the owner of {}: {}",
-        data_dir.display(),
-        std::io::Error::last_os_error()
-    )))
 }
 
 fn open(data_dir: &Path, create: bool) -> Result<Store, Error> {

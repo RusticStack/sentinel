@@ -9,11 +9,13 @@ use std::{
     assert_matches,
     collections::HashMap,
     path::Path,
-    sync::{Arc, Mutex},
+    sync::{Arc, Condvar, Mutex},
+    thread,
+    time::Duration,
 };
 
 use sentinel_core::{
-    DeliveryId, RunnerPermissions, TenantId, UnixMillis, WritePermissions,
+    DeliveryId, RunnerPermissions, TenantId, UnixMillis, UserId, WritePermissions,
     auth::{Namespace, Permissions, Principal, Role},
 };
 use sentinel_git::{Error as GitError, FetchedFile, Overview, RefTip};
@@ -57,7 +59,40 @@ impl Shown {
     }
 }
 
-struct Remotes(Arc<Shown>);
+/// A Git server that takes a request and answers when it is told to.
+const STALLED: &str = "https://configured.example/stalled.git";
+
+#[derive(Default)]
+struct Stall {
+    /// How many wait, and whether they are let go.
+    state: Mutex<(usize, bool)>,
+    changed: Condvar,
+}
+
+impl Stall {
+    fn wait(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.0 += 1;
+        self.changed.notify_all();
+        drop(self.changed.wait_while(state, |state| !state.1).unwrap());
+    }
+
+    fn until_held(&self, count: usize) {
+        let held = self.changed.wait_timeout_while(
+            self.state.lock().unwrap(),
+            Duration::from_secs(20),
+            |state| state.0 < count,
+        );
+        assert!(!held.unwrap().1.timed_out(), "{count} lookups never waited");
+    }
+
+    fn release(&self) {
+        self.state.lock().unwrap().1 = true;
+        self.changed.notify_all();
+    }
+}
+
+struct Remotes(Arc<Shown>, Arc<Stall>);
 
 impl Fetch for Remotes {
     fn file_at(&self, request: FileRequest<'_>) -> Result<FetchedFile, GitError> {
@@ -83,6 +118,9 @@ impl Fetch for Remotes {
 
     fn overview(&self, request: FileRequest<'_>) -> Result<Option<Overview>, GitError> {
         assert!(request.access.is_some());
+        if request.remote == STALLED {
+            self.1.wait();
+        }
         Ok(self.0.0.lock().unwrap().get(request.remote).cloned())
     }
 }
@@ -102,11 +140,13 @@ impl Lister for NoRefs {
 struct Deployment {
     dir: tempfile::TempDir,
     store: Arc<Store>,
+    root: UserId,
     _controller: Controller,
     server: Option<sentinel_api::Server>,
     github: FakeGithub,
     registry: registry::Registry,
     shown: Arc<Shown>,
+    stall: Arc<Stall>,
     resolver: Arc<Resolver>,
     base: String,
 }
@@ -209,6 +249,7 @@ fn deployment_with(writes: WritePermissions) -> Deployment {
             .unwrap(),
     );
     let shown = Arc::new(Shown::default());
+    let stall = Arc::new(Stall::default());
     let registry = registry::Registry::start();
     let resolver = Arc::new(
         Resolver::new(
@@ -218,7 +259,7 @@ fn deployment_with(writes: WritePermissions) -> Deployment {
                 sentinel_store::github_app::stand_in_id(),
                 Arc::clone(&app),
             ),
-            Arc::new(Remotes(Arc::clone(&shown))),
+            Arc::new(Remotes(Arc::clone(&shown), Arc::clone(&stall))),
             Arc::new(NoRefs),
             dir.path().join("work"),
             sentinel_intake::resolve::Config::default(),
@@ -260,11 +301,13 @@ fn deployment_with(writes: WritePermissions) -> Deployment {
     let deployment = Deployment {
         dir,
         store,
+        root,
         _controller: controller,
         server: Some(server),
         github,
         registry,
         shown,
+        stall,
         resolver,
         base,
     };
@@ -778,4 +821,52 @@ fn a_run_started_by_hand_may_name_an_image_by_tag() {
         .tag("library/busybox:1", &format!("sha256:{}", "b".repeat(64)));
     let (status, created) = d.call(&who, "POST", &runs, body);
     assert_eq!(status, 201, "{created}");
+}
+
+/// Whoever names a Git server decides how long a lookup takes.
+#[test]
+fn an_organization_whose_git_server_stalls_leaves_a_lookup_to_the_others() {
+    let d = deployment();
+    let who = d.sign_in();
+    let now = UnixMillis::now();
+    let root = d.root;
+    d.store
+        .writer()
+        .write(move |tx| {
+            let owner = Principal::new(root, Permissions::ALL, None, None);
+            let (tenant, slug) = (TenantId::new(), Namespace::parse("beta").unwrap());
+            auth::create_namespace(tx, owner, tenant, slug, NamespaceKind::Organization, now)?;
+            auth::set_membership(tx, owner, tenant, root, Role::TenantAdmin)
+        })
+        .unwrap();
+    d.step_up(&who);
+    let healthy = "https://configured.example/healthy.git";
+    d.shown.put(healthy, None, &["go.mod"]);
+    for (tenant, remote) in [("acme", STALLED), ("beta", healthy)] {
+        let body = json!({"name": "tool", "source": {
+            "remote": remote,
+            "credential": {"kind": "https", "username": "deploy", "secret": SECRET},
+        }});
+        let path = format!("/api/v1/tenants/{tenant}/repos");
+        let (status, created) = d.call(&who, "POST", &path, body);
+        assert_eq!(status, 201, "{created}");
+    }
+    let page = |tenant: &str| format!("/api/v1/tenants/{tenant}/repos/tool/pipeline");
+    thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| d.get(&who, &page("acme")));
+        }
+        d.stall.until_held(4);
+        // Off this thread, so that a fifth lookup that is let in fails the test instead of stalling it.
+        let fifth = scope.spawn(|| d.get(&who, &page("acme")));
+        thread::sleep(Duration::from_millis(500));
+        let refused = fifth.is_finished();
+        let theirs = d.get(&who, &page("beta"));
+        d.stall.release();
+        let (status, body) = fifth.join().unwrap();
+        assert!(refused, "one organization took every lookup");
+        assert_eq!((status, &body["code"]), (429, &json!("rate_limited")));
+        assert_eq!(theirs.0, 200, "{}", theirs.1);
+        assert_eq!(theirs.1["starters"][0]["id"], "go");
+    });
 }

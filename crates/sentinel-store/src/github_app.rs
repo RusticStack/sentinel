@@ -338,13 +338,11 @@ pub fn store(
     if server(tx)?.is_some_and(|(web, _)| web != app.web_url) {
         return Err(Error::InvalidInput("a second GitHub server"));
     }
-    let inserted = tx.execute(
-        "INSERT INTO github_apps(id, tenant_id, web_url, api_url, app_id, slug, name, owner, owner_id, html_url,
+    let inserted = tx.prepare_cached("INSERT INTO github_apps(id, tenant_id, web_url, api_url, app_id, slug, name, owner, owner_id, html_url,
              client_id, sealed_key, sealed_client_secret, sealed_webhook_secret, created_by, created_ms)
          SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16
          WHERE NOT EXISTS(SELECT 1 FROM github_apps WHERE removed_ms IS NULL
-             AND (tenant_id IS ?2 OR (app_id = ?5 AND api_url = ?4)))",
-        params![
+             AND (tenant_id IS ?2 OR (app_id = ?5 AND api_url = ?4)))")?.execute(params![
             id.as_bytes(),
             tenant.as_ref().map(TenantId::as_bytes),
             app.web_url,
@@ -377,11 +375,9 @@ pub fn replace(
     sealed: &SealedValues,
     actor: Option<UserId>,
 ) -> Result<()> {
-    let changed = tx.execute(
-        "UPDATE github_apps SET slug = ?4, name = ?5, owner = ?6, owner_id = ?7, html_url = ?8, client_id = ?9,
+    let changed = tx.prepare_cached("UPDATE github_apps SET slug = ?4, name = ?5, owner = ?6, owner_id = ?7, html_url = ?8, client_id = ?9,
              sealed_key = ?10, sealed_client_secret = ?11, sealed_webhook_secret = ?12, credentials = credentials + 1
-         WHERE id = ?1 AND app_id = ?2 AND api_url = ?3 AND removed_ms IS NULL",
-        params![
+         WHERE id = ?1 AND app_id = ?2 AND api_url = ?3 AND removed_ms IS NULL")?.execute(params![
             id.as_bytes(),
             app.app_id as i64,
             app.api_url,
@@ -420,15 +416,15 @@ pub fn remove(
             .map_err(|_| Error::Corrupt("installation id"))?;
         crate::registration::release_installation(tx, installation, actor, now)?;
     }
-    tx.execute(
+    tx.prepare_cached(
         "DELETE FROM github_refresh WHERE id IN (SELECT id FROM installations WHERE app_id = ?1)",
-        [id.as_bytes()],
-    )?;
-    tx.execute(
+    )?
+    .execute([id.as_bytes()])?;
+    tx.prepare_cached(
         "UPDATE github_apps SET removed_ms = ?2, sealed_key = NULL, sealed_client_secret = NULL,
              sealed_webhook_secret = NULL WHERE id = ?1",
-        params![id.as_bytes(), now.0],
-    )?;
+    )?
+    .execute(params![id.as_bytes(), now.0])?;
     record(
         tx,
         Event::GithubAppRemoved,
@@ -729,13 +725,11 @@ pub fn bind(
 #[doc(hidden)]
 pub fn stand_in(conn: &Connection) -> Result<GithubAppId> {
     let id = stand_in_id();
-    conn.execute(
-        "INSERT INTO github_apps(id, web_url, api_url, app_id, slug, name, owner, owner_id, html_url, sealed_key,
+    conn.prepare_cached("INSERT INTO github_apps(id, web_url, api_url, app_id, slug, name, owner, owner_id, html_url, sealed_key,
              created_ms)
          SELECT ?1, 'https://github.com', 'https://api.github.com', 1, 'shared', 'Shared', 'platform', 1,
              'https://github.com/apps/shared', x'00', 0
-         WHERE NOT EXISTS(SELECT 1 FROM github_apps WHERE id = ?1)",
-        [id.as_bytes()],
+         WHERE NOT EXISTS(SELECT 1 FROM github_apps WHERE id = ?1)")?.execute([id.as_bytes()],
     )?;
     Ok(id)
 }

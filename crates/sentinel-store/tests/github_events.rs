@@ -962,7 +962,7 @@ fn the_rerequest_lookups_are_index_ranges() {
     );
     let stale = plan_of(github_events::RERUN_STALE_SQL, &[&id.as_slice()]);
     assert!(
-        stale.contains("provenance_by_repo"),
+        stale.contains("runs_by_repo"),
         "the newer-run check is a range of the repository's runs: {stale}"
     );
     assert!(!stale.contains("SCAN newer"), "{stale}");

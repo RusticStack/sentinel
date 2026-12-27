@@ -400,8 +400,7 @@ fn docker_hosts(state: &State) -> Result<DockerHosts, ApiError> {
     let microvm = state
         .store
         .read(|c| {
-            Ok(c.query_row(
-                "SELECT EXISTS(SELECT 1 FROM workers WHERE revoked_ms IS NULL AND (capabilities & ?1) != 0)",
+            Ok(c.prepare_cached("SELECT EXISTS(SELECT 1 FROM workers WHERE revoked_ms IS NULL AND (capabilities & ?1) != 0)")?.query_row(
                 [Capabilities::ISOLATION_MICROVM.0 as i64],
                 |row| row.get::<_, bool>(0),
             )?)

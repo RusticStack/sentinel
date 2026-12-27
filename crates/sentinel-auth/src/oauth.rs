@@ -137,9 +137,7 @@ pub mod pkce {
 
     #[must_use]
     pub fn challenge(verifier: &str) -> String {
-        let mut out = [0u8; CHALLENGE_LEN];
-        encode_challenge(verifier, &mut out);
-        String::from_utf8_lossy(&out).into_owned()
+        URL_SAFE_NO_PAD.encode(digest::digest(&digest::SHA256, verifier.as_bytes()))
     }
 
     #[must_use]

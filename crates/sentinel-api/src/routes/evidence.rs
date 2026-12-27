@@ -20,6 +20,7 @@ use sentinel_store::{Error as StoreError, auth as authz, dispatch, logs, lookup,
 use serde_json::{Value, json};
 
 use crate::evidence::{LogScope, Reports, json_len, log_reports, looks_binary, step_outcome_name};
+use crate::no_network;
 
 use super::{
     Request, Route, State, auth, err, id, identify, ok, query_param, store_error, stream_name,
@@ -120,6 +121,7 @@ pub(super) fn attempt_evidence(
         seeded = seeded.saturating_add(frames[first].bytes.len());
     }
     let page = &evidence.page;
+    let no_network = no_network::of(&summary, frames);
     let mut body = json!({
         "schema": "sentinel.evidence/1",
         "attempt": attempt.to_string(),
@@ -131,6 +133,7 @@ pub(super) fn attempt_evidence(
             "failure_class": status.failure_class.map(|class| class.as_str()),
         },
         "failed_step": step.map(|record| step_json(record, &mut scrub)),
+        "no_network": no_network,
         "steps": steps,
         "omitted_steps": omitted_steps,
         "diagnostics": diagnostics,
@@ -143,7 +146,8 @@ pub(super) fn attempt_evidence(
         },
         "bounds": {
             "budget_bytes": budget,
-            "bytes": 0,
+            // As long as the figure that replaces it can be, so writing that never passes the budget.
+            "bytes": budget,
             "truncated": first > 0,
             "omitted_diagnostics": omitted_diagnostics,
             "omitted_log_frames": first,
@@ -427,24 +431,13 @@ fn cut_start(text: &mut String, keep: usize) -> bool {
     if text.len() <= keep {
         return false;
     }
-    let mut start = text.len() - keep;
-    while !text.is_char_boundary(start) {
-        start += 1;
-    }
-    text.replace_range(..start, "");
+    text.replace_range(..text.ceil_char_boundary(text.len() - keep), "");
     true
 }
 
 /// The first bytes of one value survive a cut, where an assertion is.
 fn cut_end(mut text: String, keep: usize) -> String {
-    if text.len() <= keep {
-        return text;
-    }
-    let mut end = keep;
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    text.truncate(end);
+    text.truncate(text.floor_char_boundary(keep));
     text
 }
 

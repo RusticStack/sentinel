@@ -46,8 +46,7 @@ pub fn idempotency_replay(
         return Ok(None);
     };
     if created < now.0.saturating_sub(IDEMPOTENCY_TTL_MS) {
-        tx.execute(
-            "DELETE FROM secret_idempotency WHERE tenant_id=?1 AND principal=?2 AND route=?3 AND key=?4",
+        tx.prepare_cached("DELETE FROM secret_idempotency WHERE tenant_id=?1 AND principal=?2 AND route=?3 AND key=?4")?.execute(
             params![
                 idempotency.tenant.as_bytes(),
                 idempotency.principal,
@@ -101,9 +100,11 @@ pub(crate) const PURGE_IDEMPOTENCY_SQL: &str = "WITH due AS MATERIALIZED (
 
 pub fn purge_idempotency(store: &crate::Store, now: UnixMillis, limit: u32) -> Result<usize> {
     let cutoff = now.0 - IDEMPOTENCY_TTL_MS;
-    store
-        .writer()
-        .write(move |tx| Ok(tx.execute(PURGE_IDEMPOTENCY_SQL, params![cutoff, limit])?))
+    store.writer().write(move |tx| {
+        Ok(tx
+            .prepare_cached(PURGE_IDEMPOTENCY_SQL)?
+            .execute(params![cutoff, limit])?)
+    })
 }
 
 type MetadataRow = (
@@ -477,6 +478,35 @@ pub fn describe(
     lookup(conn, tenant, repo, name)
 }
 
+/// What the audit says of a secret, for a list of them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Recorded {
+    /// The display name of who set the current version.
+    pub updated_by: Option<String>,
+    /// When a job was last given any version of it.
+    pub last_used_ms: Option<i64>,
+}
+
+const SET_BY_SQL: &str = "SELECT u.display_name FROM secret_audit a JOIN users u ON u.id = a.actor
+     WHERE a.secret_id = ?1 AND a.version = ?2 AND a.action IN ('create', 'rotate')";
+const LAST_USED_SQL: &str = "SELECT MAX(at_ms) FROM secret_audit
+     WHERE secret_id = ?1 AND action = 'use' AND result = 'ok'";
+
+/// Whoever holds the metadata was allowed to read it, and learns only a time about jobs of other repositories.
+pub fn recorded(conn: &Connection, meta: &Metadata) -> Result<Recorded> {
+    Ok(Recorded {
+        updated_by: conn
+            .prepare_cached(SET_BY_SQL)?
+            .query_row(params![meta.id.as_bytes(), meta.version as i64], |r| {
+                r.get(0)
+            })
+            .optional()?,
+        last_used_ms: conn
+            .prepare_cached(LAST_USED_SQL)?
+            .query_row([meta.id.as_bytes()], |r| r.get(0))?,
+    })
+}
+
 fn lookup(
     conn: &Connection,
     tenant: TenantId,
@@ -642,10 +672,10 @@ pub fn delete(
     if !meta.active || meta.version != expected {
         return Err(Error::Conflict);
     }
-    tx.execute(
+    tx.prepare_cached(
         "UPDATE secrets SET active=0,updated_ms=?2 WHERE id=?1 AND current_version=?3 AND active=1",
-        params![meta.id.as_bytes(), now.0, expected as i64],
-    )?;
+    )?
+    .execute(params![meta.id.as_bytes(), now.0, expected as i64])?;
     destroy(tx, meta.id, None)?;
     audit(
         tx,
@@ -1431,12 +1461,15 @@ pub fn refuse_delivery(
     else {
         return Ok(None);
     };
-    let (repo, job_name): ([u8; 16], String) = tx.query_row(
-        "SELECT r.repo_id,j.name FROM jobs j JOIN runs r ON r.id=j.run_id
+    let (repo, job_name): ([u8; 16], String) = tx
+        .prepare_cached(
+            "SELECT r.repo_id,j.name FROM jobs j JOIN runs r ON r.id=j.run_id
          WHERE j.id=?1 AND j.tenant_id=?2 AND r.tenant_id=?2 AND r.id=?3",
-        params![job.as_bytes(), tenant.as_bytes(), run.as_bytes()],
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    )?;
+        )?
+        .query_row(
+            params![job.as_bytes(), tenant.as_bytes(), run.as_bytes()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
     let repo = RepoId::from_bytes(repo).map_err(|_| Error::Corrupt("attempt repo"))?;
     let bytes = dispatch::spec_bytes(tx, worker, attempt)?;
     let spec =
@@ -1467,7 +1500,7 @@ pub fn refuse_delivery(
             Err(e) => return Err(e),
         };
         let bound: Option<(bool, bool)> = tx
-            .query_row(
+            .prepare_cached(
                 "SELECT s.active,
                         EXISTS(SELECT 1 FROM secret_versions v WHERE v.secret_id=s.id
                                AND v.version=s.current_version AND v.revoked=0)
@@ -1475,9 +1508,10 @@ pub fn refuse_delivery(
                  WHERE b.repo_id=?1 AND b.name=?2 AND (b.job=?3 OR b.job='')
                    AND (b.step=?4 OR b.step='')
                  ORDER BY (b.job=?3) DESC,(b.step=?4 AND b.step!='') DESC LIMIT 1",
-                params![repo.as_bytes(), name, job_name, step],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
+            )?
+            .query_row(params![repo.as_bytes(), name, job_name, step], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
             .optional()?;
         let reason = match (reason, bound) {
             (Some(reason), _) => reason,
@@ -1637,4 +1671,33 @@ fn open_value(conn: &Connection, key: &Key, resolved: &Resolved) -> Result<Vec<u
         return Err(Error::Corrupt("secret value length"));
     }
     Ok(plaintext)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_of_growing_tables_use_their_index() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        crate::migrate(&mut conn).unwrap();
+        for (sql, index) in [
+            (SET_BY_SQL, "secret_audit_set"),
+            (LAST_USED_SQL, "secret_audit_used"),
+        ] {
+            let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            let values = vec![rusqlite::types::Value::Null; stmt.parameter_count()];
+            let plan: Vec<String> = stmt
+                .query_map(rusqlite::params_from_iter(values), |r| r.get(3))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect();
+            assert!(plan.iter().any(|p| p.contains(index)), "{plan:?}");
+            assert!(
+                plan.iter()
+                    .all(|p| !p.starts_with("SCAN ") && !p.contains("TEMP B-TREE")),
+                "{plan:?}"
+            );
+        }
+    }
 }

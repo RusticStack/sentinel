@@ -210,7 +210,7 @@ fn deployment_with(sessions: local_auth::Policy) -> Deployment {
             permissions: P::ALL,
             tenant: None,
             repo: None,
-            lifetime_ms: 60_000,
+            lifetime_ms: 3_600_000,
         },
         UnixMillis::now(),
     )
@@ -495,6 +495,13 @@ fn secret_http_writes_are_versioned_idempotent_and_metadata_only() {
     );
     assert_eq!(status, 200);
     assert_eq!(listed["secrets"][0]["name"], "ACCESS_TOKEN");
+    assert_eq!(listed["secrets"][0]["updated_by"], "Root");
+    assert_eq!(
+        listed["secrets"][0]["last_used_ms"],
+        serde_json::Value::Null
+    );
+    let (_, one) = call(&d, "GET", path, None, Some(&auth), &[]);
+    assert_eq!(one["secret"], listed["secrets"][0]);
     assert!(
         !serde_json::to_string(&listed)
             .unwrap()

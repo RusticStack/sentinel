@@ -46,9 +46,7 @@ pub fn refresh(tx: &Transaction<'_>, s: Snapshot<'_>, now: UnixMillis) -> Result
         s.login,
         now,
     )?;
-    let old = tx
-        .query_row(
-            "SELECT account_id,account_personal,account_login,suspended,permissions_valid,runner_permissions,write_permissions FROM installations WHERE id=?1",
+    let old = tx.prepare_cached("SELECT account_id,account_personal,account_login,suspended,permissions_valid,runner_permissions,write_permissions FROM installations WHERE id=?1")?.query_row(
             [id.as_bytes()],
             |r| {
                 Ok(Row {
@@ -66,7 +64,7 @@ pub fn refresh(tx: &Transaction<'_>, s: Snapshot<'_>, now: UnixMillis) -> Result
     let old_account = old.as_ref().and_then(|row| row.account);
     if old_account.is_some_and(|old| old != s.account_id as i64) {
         // A transfer never silently reauthorizes old source bindings.
-        tx.execute("UPDATE source_bindings SET revoked=1,lost=0,version=version+1 WHERE installation_id=?1 AND (revoked=0 OR lost=1)",[id.as_bytes()])?;
+        tx.prepare_cached("UPDATE source_bindings SET revoked=1,lost=0,version=version+1 WHERE installation_id=?1 AND (revoked=0 OR lost=1)")?.execute([id.as_bytes()])?;
     }
     // A no-op refresh must not bump the version, or every in-flight grant re-check would fail.
     if old.is_some_and(|row| {
@@ -80,13 +78,13 @@ pub fn refresh(tx: &Transaction<'_>, s: Snapshot<'_>, now: UnixMillis) -> Result
     }) {
         return Ok(id);
     }
-    if tx.execute("UPDATE installations SET account_id=?2,account_personal=?3,account_login=?4,suspended=?5,permissions_valid=?6,runner_permissions=?8,write_permissions=?9,lifecycle_version=lifecycle_version+1 WHERE id=?1 AND lifecycle_version=?7",params![id.as_bytes(),s.account_id as i64,s.personal,s.login,s.suspended,s.permissions_valid,s.expected as i64,i64::from(s.runner.bits()),i64::from(s.write.bits())])? != 1 { return Err(Error::Conflict); }
+    if tx.prepare_cached("UPDATE installations SET account_id=?2,account_personal=?3,account_login=?4,suspended=?5,permissions_valid=?6,runner_permissions=?8,write_permissions=?9,lifecycle_version=lifecycle_version+1 WHERE id=?1 AND lifecycle_version=?7")?.execute(params![id.as_bytes(),s.account_id as i64,s.personal,s.login,s.suspended,s.permissions_valid,s.expected as i64,i64::from(s.runner.bits()),i64::from(s.write.bits())])? != 1 { return Err(Error::Conflict); }
     Ok(id)
 }
 
 // Removal disables issuance at once; only a fresh API snapshot may re-enable it.
 pub fn remove(tx: &Transaction<'_>, id: InstallationId) -> Result<()> {
-    if tx.execute("UPDATE installations SET suspended=1,permissions_valid=0,runner_permissions=0,write_permissions=0,lifecycle_version=lifecycle_version+1 WHERE id=?1",[id.as_bytes()])? != 1 { return Err(Error::NotFound); }
+    if tx.prepare_cached("UPDATE installations SET suspended=1,permissions_valid=0,runner_permissions=0,write_permissions=0,lifecycle_version=lifecycle_version+1 WHERE id=?1")?.execute([id.as_bytes()])? != 1 { return Err(Error::NotFound); }
     Ok(())
 }
 

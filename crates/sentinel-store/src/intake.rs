@@ -285,63 +285,63 @@ pub fn accept_with_terms(
         return Err(Error::Overloaded);
     }
     let id = DeliveryId::new();
-    tx.execute(
+    tx.prepare_cached(
         "INSERT INTO webhook_deliveries(id, tenant_id, repo_id, provider, external_id,
             event, ref_name, old_sha, new_sha, state, received_ms, authentication)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, ?10, ?11)",
-        params![
-            id.as_bytes(),
-            tenant.as_bytes(),
-            repo.as_bytes(),
-            delivery.provider,
-            delivery.external_id,
-            delivery.event,
-            delivery.ref_name,
-            delivery.old_sha,
-            delivery.new_sha,
-            now.0,
-            delivery.authentication as i64
-        ],
-    )?;
+    )?
+    .execute(params![
+        id.as_bytes(),
+        tenant.as_bytes(),
+        repo.as_bytes(),
+        delivery.provider,
+        delivery.external_id,
+        delivery.event,
+        delivery.ref_name,
+        delivery.old_sha,
+        delivery.new_sha,
+        now.0,
+        delivery.authentication as i64
+    ])?;
     if let Some(pr) = pr {
-        tx.execute(
+        tx.prepare_cached(
             "INSERT INTO pr_deliveries(delivery_id, tenant_id, repo_id, number, action, draft,
                 head_ref, head_sha, head_repo_id, base_ref, base_sha, merge_sha)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
-            params![
-                id.as_bytes(),
-                tenant.as_bytes(),
-                repo.as_bytes(),
-                pr.number as i64,
-                pr.action,
-                pr.draft,
-                pr.head_ref,
-                pr.head_sha,
-                pr.head_repo as i64,
-                pr.base_ref,
-                pr.base_sha,
-                pr.merge_sha
-            ],
-        )?;
+        )?
+        .execute(params![
+            id.as_bytes(),
+            tenant.as_bytes(),
+            repo.as_bytes(),
+            pr.number as i64,
+            pr.action,
+            pr.draft,
+            pr.head_ref,
+            pr.head_sha,
+            pr.head_repo as i64,
+            pr.base_ref,
+            pr.base_sha,
+            pr.merge_sha
+        ])?;
     }
     if let Some(merge) = merge {
-        tx.execute(
+        tx.prepare_cached(
             "INSERT INTO merge_deliveries(delivery_id, tenant_id, repo_id, action, head_ref,
                 head_sha, base_ref, base_sha, head_repo_id, reason)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-            params![
-                id.as_bytes(),
-                tenant.as_bytes(),
-                repo.as_bytes(),
-                merge.action,
-                merge.head_ref,
-                merge.head_sha,
-                merge.base_ref,
-                merge.base_sha,
-                merge.head_repo as i64,
-                merge.reason
-            ],
-        )?;
+        )?
+        .execute(params![
+            id.as_bytes(),
+            tenant.as_bytes(),
+            repo.as_bytes(),
+            merge.action,
+            merge.head_ref,
+            merge.head_sha,
+            merge.base_ref,
+            merge.base_sha,
+            merge.head_repo as i64,
+            merge.reason
+        ])?;
     }
     Ok(Accepted::Fresh(id))
 }
@@ -690,15 +690,18 @@ pub fn issue_token(
         return Err(Error::NotFound);
     }
     let secret = Secret::generate();
-    tx.execute(
-        "DELETE FROM source_intake_tokens WHERE repo_id = ?1",
-        [repo.as_bytes()],
-    )?;
-    tx.execute(
+    tx.prepare_cached("DELETE FROM source_intake_tokens WHERE repo_id = ?1")?
+        .execute([repo.as_bytes()])?;
+    tx.prepare_cached(
         "INSERT INTO source_intake_tokens(token_digest, repo_id, tenant_id, created_ms)
          VALUES (?1, ?2, ?3, ?4)",
-        params![secret.digest().0, repo.as_bytes(), tenant.as_bytes(), now.0],
-    )?;
+    )?
+    .execute(params![
+        secret.digest().0,
+        repo.as_bytes(),
+        tenant.as_bytes(),
+        now.0
+    ])?;
     audit(tx, tenant, repo, authority.actor(), "hook-token", now)?;
     Ok(secret)
 }
@@ -710,10 +713,9 @@ pub fn revoke_token(
     now: UnixMillis,
 ) -> Result<()> {
     let tenant = tenant_admin_of(tx, authority, repo)?;
-    let removed = tx.execute(
-        "DELETE FROM source_intake_tokens WHERE repo_id = ?1",
-        [repo.as_bytes()],
-    )?;
+    let removed = tx
+        .prepare_cached("DELETE FROM source_intake_tokens WHERE repo_id = ?1")?
+        .execute([repo.as_bytes()])?;
     if removed == 0 {
         return Err(Error::NotFound);
     }
@@ -1166,10 +1168,14 @@ pub fn refuse_pipelines(
         return Ok(());
     };
     let detail = describe_refusals(refused);
-    tx.execute(
+    tx.prepare_cached(
         "UPDATE webhook_deliveries SET reason = ?2, detail = ?3 WHERE id = ?1 AND state = 4",
-        params![id.as_bytes(), PIPELINES_REFUSED, bounded_detail(&detail)],
-    )?;
+    )?
+    .execute(params![
+        id.as_bytes(),
+        PIPELINES_REFUSED,
+        bounded_detail(&detail)
+    ])?;
     let name = crate::checks::aggregate_name(first.pipeline.as_deref());
     crate::checks::record_delivery(tx, id, Some(&name), first.reason, Some(&detail), now)
 }
@@ -1196,11 +1202,12 @@ pub fn settle_dispatched(
     run: sentinel_core::RunId,
     now: UnixMillis,
 ) -> Result<()> {
-    let changed = tx.execute(
-        "UPDATE webhook_deliveries SET state = 4, reason = NULL, settled_ms = ?2, run_id = ?3
+    let changed = tx
+        .prepare_cached(
+            "UPDATE webhook_deliveries SET state = 4, reason = NULL, settled_ms = ?2, run_id = ?3
          WHERE id = ?1 AND state = 1",
-        params![id.as_bytes(), now.0, run.as_bytes()],
-    )?;
+        )?
+        .execute(params![id.as_bytes(), now.0, run.as_bytes()])?;
     if changed != 1 {
         return Err(Error::Conflict);
     }
@@ -1289,11 +1296,12 @@ fn schedule_attempt(
     now: UnixMillis,
 ) -> Result<Retry> {
     let next_attempt_ms = now.0.saturating_add(backoff_ms(attempt));
-    let changed = tx.execute(
-        "UPDATE webhook_deliveries SET attempts = ?2, next_attempt_ms = ?3
+    let changed = tx
+        .prepare_cached(
+            "UPDATE webhook_deliveries SET attempts = ?2, next_attempt_ms = ?3
          WHERE id = ?1 AND state IN (0, 1)",
-        params![id.as_bytes(), attempt, next_attempt_ms],
-    )?;
+        )?
+        .execute(params![id.as_bytes(), attempt, next_attempt_ms])?;
     if changed != 1 {
         return Err(Error::Conflict);
     }
@@ -1410,15 +1418,16 @@ pub fn dispatch(
 }
 
 pub fn purge_settled(tx: &Transaction<'_>, before: UnixMillis, limit: u32) -> Result<usize> {
-    Ok(tx.execute(
-        "DELETE FROM webhook_deliveries WHERE id IN (
+    Ok(tx
+        .prepare_cached(
+            "DELETE FROM webhook_deliveries WHERE id IN (
             SELECT id FROM webhook_deliveries
              WHERE state NOT IN (0, 1) AND run_id IS NULL AND settled_ms <= ?1
                AND NOT EXISTS (SELECT 1 FROM check_publications p
                                WHERE p.delivery_id = webhook_deliveries.id)
             ORDER BY settled_ms LIMIT ?2)",
-        params![before.0, limit],
-    )?)
+        )?
+        .execute(params![before.0, limit])?)
 }
 
 pub(crate) fn audit(
@@ -1432,17 +1441,17 @@ pub(crate) fn audit(
     let version = sources::load_metadata(tx, repo)
         .map(|m| m.version)
         .unwrap_or(1) as i64;
-    tx.execute(
+    tx.prepare_cached(
         "INSERT INTO source_audit(tenant_id, repo_id, version, actor, action, at_ms)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        params![
-            tenant.as_bytes(),
-            repo.as_bytes(),
-            version,
-            actor.map(|a| *a.as_bytes()),
-            action,
-            now.0
-        ],
-    )?;
+    )?
+    .execute(params![
+        tenant.as_bytes(),
+        repo.as_bytes(),
+        version,
+        actor.map(|a| *a.as_bytes()),
+        action,
+        now.0
+    ])?;
     Ok(())
 }
