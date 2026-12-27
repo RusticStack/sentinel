@@ -1,3 +1,6 @@
+//! An attempt's directories, never reused. The job owns what is inside and may have sealed it, nested it past any path
+//! length or filled it with links by the time it is removed.
+
 use std::{
     fs,
     os::{
@@ -213,9 +216,6 @@ impl Reroot {
     }
 }
 
-/// The job controls the tree, so nothing may follow a link it plants: each step is relative to a held descriptor.
-/// What the worker account cannot remove itself, because another in-namespace user of the job owns it, is removed
-/// once from inside the user namespace ([`crate::podman::remove_in_namespace`]).
 /// Creates the directory chain an additional checkout lands in, one descriptor at a time, and refuses the
 /// path when any component is not a real directory: the run's own checkout has already written its tree, so
 /// a symlink or a file where a component belongs would otherwise place the repository outside the workspace.
@@ -260,6 +260,9 @@ pub fn checkout_dir(workspace: &Path, relative: &str) -> Result<PathBuf> {
     Ok(workspace.join(relative))
 }
 
+/// The job controls the tree, so nothing may follow a link it plants: each step is relative to a held descriptor.
+/// What the worker account cannot remove itself, because another in-namespace user of the job owns it, is removed
+/// once from inside the user namespace ([`crate::podman::remove_in_namespace`]).
 pub fn remove_tree(path: &Path) -> Result<()> {
     remove_tree_with(path, crate::podman::remove_in_namespace)
 }

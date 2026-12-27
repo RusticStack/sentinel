@@ -1,3 +1,6 @@
+//! A report made without a session waits in memory for the next one. An attempt the worker gives up itself (lost lease,
+//! shutdown) is not reported: the controller settles it by expiry, as it would after a crash.
+
 use std::{
     collections::{HashMap, HashSet},
     path::PathBuf,
@@ -129,6 +132,8 @@ pub enum Notice {
     },
 }
 
+/// Free space below which every offer is refused. An offer does not state the job's disk, so this protects the file
+/// system and does not fit the job: that is the controller's part.
 pub fn admission_floor(total: u64) -> u64 {
     (total / 8).clamp(512 << 20, 2 << 30)
 }
@@ -202,6 +207,7 @@ pub struct Availability {
 }
 
 pub const DEFAULT_CANCEL_GRACE: Duration = Duration::from_secs(30);
+/// How long before the controller could expire the lease this worker gives up its attempts.
 pub const LEASE_GUARD: Duration = Duration::from_secs(5);
 const LEASE: Duration = Duration::from_millis(sentinel_protocol::limits::LEASE_MS as u64);
 const WATCHDOG_INTERVAL: Duration = Duration::from_secs(1);
@@ -885,6 +891,8 @@ impl Executor {
             .store(measured, std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// Ends every attempt without reporting it: a report would record a cancel that nobody asked for. Needs the session
+    /// still up, because offers that wait for their run spec are handed back over it.
     pub fn shutdown(&self, grace: Duration) {
         for held in self.state().runners.values() {
             if let Some(cancel) = &held.running {
@@ -1011,7 +1019,7 @@ impl Executor {
         }
     }
 
-    /// The default executor and, where microVMs can run, their setup (plan 16.8 runtime selection).
+    /// The default executor and, where microVMs can run, their setup.
     pub fn set_runtime(&self, runtime: attempt::Runtime) {
         self.state().runtime = runtime;
     }
@@ -1730,6 +1738,8 @@ impl Inner {
         }
     }
 
+    /// Ends every attempt once no renewal came in time, before the controller can expire them, so a job never runs in
+    /// two places. The controller settles them by expiry; a report from here would be stale.
     fn watch_lease(&self) {
         let lost: Vec<(AttemptId, Cancel, podman::Store)> = {
             let mut state = self.state();
@@ -2427,6 +2437,7 @@ impl LinkExecutor for Executor {
         if confirmed_only {
             return;
         }
+        // Removed on a thread of its own: this one also renews the leases of every other attempt.
         if let Some((cancel, store)) = live {
             cancel.store(true, Ordering::Release);
             let spawned = thread::Builder::new()
@@ -2478,6 +2489,8 @@ impl LinkExecutor for Executor {
                         let forced = matches!(outcome, Ok(podman::Terminated::Forced));
                         (executor.notify)(Notice::Canceled { attempt, forced });
                     }
+                    // Nothing was signalled, for one because a step was still starting: the next heartbeat names the
+                    // attempt again, and that cancel has to try again.
                     Ok(podman::Terminated::Gone) | Err(_) => {
                         if let Some(live) = executor.state().live.get_mut(&attempt) {
                             live.canceling = false;

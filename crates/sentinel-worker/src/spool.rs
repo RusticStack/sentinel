@@ -1,4 +1,7 @@
 //! Frames reach disk before they reach the link, so a worker restart resumes from the cursor.
+//!
+//! The cursor is not synced: an older one only sends frames again that the controller answers as duplicates. Output that
+//! cannot be stored is a declared gap; the step goes on and the job keeps its verdict.
 
 use std::{
     collections::VecDeque,
@@ -22,8 +25,10 @@ use crate::{Error, Result, sync_dir};
 
 pub const SPOOL_DIR: &str = "spool";
 pub const MAX_SPOOL_BYTES: u64 = 256 << 20;
+/// Left free for workspaces, caches, attempt markers and the spool's own `declared` and end records.
 pub const DEFAULT_SPOOL_RESERVE: u64 = 1 << 30;
 pub const DEFAULT_SPOOL_QUOTA: u64 = 16 * MAX_SPOOL_BYTES;
+/// Admitted per look at the free space, so an append in between costs two atomic updates.
 const GRANT_BYTES: u64 = 16 << 20;
 const PROBE_BACKOFF: Duration = Duration::from_secs(1);
 const SCAN_CHUNK: usize = 64 << 10;
@@ -305,6 +310,7 @@ pub struct Spool {
     acked: u64,
     send_offset: u64,
     gaps: Vec<(u64, u64)>,
+    /// The gap list is as long as the end message can carry less one: its last range takes the rest of the output.
     sealed: bool,
     refusal: Option<Refusal>,
     marks: VecDeque<(u64, u64)>,
@@ -365,6 +371,8 @@ impl Spool {
         let declared = read_seq("declared");
         let _ = fs::remove_file(dir.join("declared.tmp"));
         let delivered = last.max(acked);
+        // Never below what the controller acknowledged, even when a power cut took that frame here, nor below what was
+        // declared missing: a sequence used twice reads as a duplicate there and its frame is dropped.
         let next_seq = match &end {
             Some((last_seq, declared_gaps)) => {
                 gaps.clone_from(declared_gaps);
@@ -473,6 +481,8 @@ impl Spool {
         Ok(out)
     }
 
+    /// `None` when the frame was refused. Its sequence is spent either way, and after a failed write too: using it
+    /// again would hide the loss.
     pub fn append(&mut self, step: u32, stream: Stream, bytes: &[u8]) -> Result<Option<u64>> {
         debug_assert!(bytes.len() <= MAX_LOG_FRAME_BYTES);
         let seq = self.next_seq;
@@ -496,6 +506,7 @@ impl Spool {
         self.frames.seek(SeekFrom::End(0))?;
         if let Err(e) = self.frames.write_all(&self.scratch) {
             self.space.release(encoded);
+            // A torn record would make every later frame undecodable.
             let _ = self.frames.set_len(self.len);
             self.refusal = Some(Refusal::WriteFailed);
             let _ = self.declared_gap(seq);
@@ -525,6 +536,8 @@ impl Spool {
         Ok(())
     }
 
+    /// For a spool a crash left without its end record. What was printed after its last durable frame is unknown, so
+    /// one more sequence is declared missing and the log cannot close as whole.
     pub fn declare_cut(&mut self) -> Result<()> {
         let seq = self.next_seq;
         self.next_seq += 1;
@@ -583,6 +596,8 @@ impl Spool {
         Ok(())
     }
 
+    /// Syncing a file does not make its directory entry durable, so what a sync promises could vanish with
+    /// the directory.
     fn sync_parents(&mut self) -> Result<()> {
         if !self.dirs_synced {
             if let Some(parent) = self.dir.parent() {
@@ -618,6 +633,7 @@ impl Spool {
         }
         self.acked_offset = end;
         self.acked = seq;
+        // The controller holds frames that a power cut took from this spool.
         if seq >= self.next_seq && self.end.is_none() {
             self.next_seq = seq + 1;
         }

@@ -32,7 +32,7 @@ pub const LABEL_PREFIX: &str = "sentinel-";
 /// what it serves; this only bounds the number a label can claim.
 pub const MAX_VCPUS: u16 = 128;
 
-/// A resource class a job asks for: `sentinel-<n>vcpu-<os>` (plan 16.10). `n` CPUs
+/// A resource class a job asks for: `sentinel-<n>vcpu-<os>`. `n` CPUs
 /// with the memory and disk the deployment gives that class.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct RunnerClass {

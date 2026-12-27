@@ -138,7 +138,7 @@ deliver the event until an owner approves it.
 
 ## Runner mode permissions
 
-Runner mode needs two permissions the base App does not ([plan 16.10](../plan.md#1610-github-actions-runner-mode)):
+Runner mode needs two permissions the base App does not ([runner mode](runner-mode.md)):
 
 | Need | Organization namespace | Personal namespace |
 |---|---|---|

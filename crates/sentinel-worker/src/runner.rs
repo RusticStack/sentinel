@@ -82,7 +82,7 @@ pub const RUNNER_UID: u32 = 1001;
 pub const RUNNER_GID: u32 = 1001;
 
 /// The image's entry point: read one line of the encoded configuration from standard input and exec
-/// the runner with it. It is the image's contract (AR05); what it does with the value is described
+/// the runner with it. It is the image's contract; what it does with the value is described
 /// in [runner mode](../../../docs/runner-mode.md#the-configuration-is-a-credential).
 pub const START: &str = "/usr/local/bin/sentinel-runner";
 

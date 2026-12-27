@@ -1128,7 +1128,7 @@ fn an_unreadable_first_hole_makes_lines_inexact_and_an_in_order_log_writes_none(
 }
 
 /// A log written before the sidecar existed cannot say it healed a hole; it answers from what is stored. This pins
-/// the documented limit (docs/logs.md), so a change to it is deliberate.
+/// that limit, so a change to it is deliberate.
 #[test]
 fn a_log_without_a_first_hole_record_answers_from_what_is_stored() {
     let temp = tempfile::tempdir().unwrap();

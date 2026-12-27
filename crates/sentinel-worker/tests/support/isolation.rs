@@ -1,4 +1,4 @@
-//! Which isolation a worker test runs its jobs under (TODO M04).
+//! Which isolation a worker test runs its jobs under.
 //!
 //! The same test runs under rootless Podman by default and under Firecracker microVMs when
 //! `SENTINEL_MICROVM_TESTS` is set, with the setup in `SENTINEL_FIRECRACKER`, `SENTINEL_GUEST_KERNEL` and
