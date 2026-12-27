@@ -22,10 +22,9 @@ const ALL = "";
 /** Sets what Overview, Runs, Queue, Workers and History are about. */
 export function ScopeMenu({ all, one }: { all: { slug: string; role: string }[]; one: string | null }) {
   const router = useRouter();
-  const name = one ?? "All organizations";
   return (
     <MenuButton
-      aria-label={`${name}, choose an organization`}
+      menuLabel="Organization"
       align="start"
       className="ml-auto flex h-7 min-w-0 items-center gap-1 rounded-md px-1.5 text-xs text-muted-foreground transition-colors hover:bg-accent hover:text-foreground aria-expanded:bg-accent pointer-coarse:h-10"
       items={[
@@ -42,6 +41,7 @@ export function ScopeMenu({ all, one }: { all: { slug: string; role: string }[];
       ]}
     >
       <span className="truncate">{one ?? "All"}</span>
+      <span className="sr-only">{one ? "choose an organization" : "organizations, choose one"}</span>
       <ChevronsUpDownIcon className="size-3" />
     </MenuButton>
   );
@@ -59,7 +59,7 @@ export function AccountMenu({ name, email, github }: { name: string; email: stri
 
   return (
     <MenuButton
-      aria-label={`${name}, account menu`}
+      menuLabel="Account"
       data-tip={name}
       side="top"
       align="start"
@@ -102,7 +102,10 @@ export function AccountMenu({ name, email, github }: { name: string; email: stri
       <span aria-hidden="true" className="-mx-0.5 flex size-5 shrink-0 items-center justify-center rounded-md bg-secondary text-2xs font-semibold text-foreground uppercase">
         {name.charAt(0)}
       </span>
-      <span className={WORDS}>{name}</span>
+      <span className={WORDS}>
+        {name}
+        <span className="sr-only">account menu</span>
+      </span>
     </MenuButton>
   );
 }

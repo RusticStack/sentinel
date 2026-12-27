@@ -9,8 +9,8 @@ test.beforeEach(({ page }) => page.goto("/account"));
 
 test("the menu leads to the account", async ({ page }) => {
   await page.goto("/");
-  await page.getByRole("button", { name: "dana" }).click();
-  await page.getByRole("link", { name: "Account" }).click();
+  await page.getByRole("button", { name: "dana account menu" }).click();
+  await page.getByRole("menuitem", { name: "Account" }).click();
   await expect(page.getByRole("heading", { level: 1, name: "Account" })).toBeVisible();
   await expect(page.getByText("usr_1")).toBeVisible();
 });

@@ -31,15 +31,18 @@ export function MenuButton({
   items,
   align = "end",
   side = "bottom",
+  menuLabel,
   menuClassName,
   children,
   ...props
-}: Omit<ComponentProps<"button">, "type" | "onClick"> & { items: MenuEntry[] | (() => MenuEntry[]); align?: "start" | "center" | "end"; side?: "top" | "bottom"; menuClassName?: string; children: ReactNode }) {
+}: Omit<ComponentProps<"button">, "type" | "onClick"> & { items: MenuEntry[] | (() => MenuEntry[]); align?: "start" | "center" | "end"; side?: "top" | "bottom"; /** Names the menu where the button's own name does not. */ menuLabel?: string; menuClassName?: string; children: ReactNode }) {
   const button = useRef<HTMLButtonElement>(null);
   const [open, setOpen] = useState(false);
   /** Stays once it was opened, so that it can fade out. */
   const [used, setUsed] = useState(false);
-  const show = () => {
+  const [focus, setFocus] = useState<"first" | "last" | "popup">("popup");
+  const show = (on: typeof focus) => {
+    setFocus(on);
     setUsed(true);
     setOpen(true);
   };
@@ -52,11 +55,11 @@ export function MenuButton({
         aria-expanded={open}
         onPointerEnter={fetchMenu}
         onFocus={fetchMenu}
-        onClick={show}
+        onClick={(event) => show(event.detail ? "popup" : "first")}
         onKeyDown={(event) => {
           if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
           event.preventDefault();
-          show();
+          show(event.key === "ArrowUp" ? "last" : "first");
         }}
         {...props}
       >
@@ -64,7 +67,7 @@ export function MenuButton({
       </button>
       {used ? (
         <Suspense fallback={null}>
-          <Popup open={open} onOpenChange={setOpen} button={button} items={typeof items === "function" ? items() : items} align={align} side={side} className={menuClassName} />
+          <Popup open={open} focus={focus} label={menuLabel ?? props["aria-label"]} onOpenChange={setOpen} button={button} items={typeof items === "function" ? items() : items} align={align} side={side} className={menuClassName} />
         </Suspense>
       ) : null}
     </>

@@ -21,10 +21,13 @@ export function BreadcrumbLink({ className, ...props }: ComponentProps<typeof Li
   );
 }
 
-export function BreadcrumbPage({ children }: { children: string }) {
+export function BreadcrumbPage({ heading, children }: { /** It is the page's `h1` as well. */ heading?: boolean; children: string }) {
+  const Name = heading ? "h1" : "span";
   return (
-    <li className="min-w-0 truncate font-medium" aria-current="page" title={children}>
-      {children}
+    <li className="min-w-0" aria-current="page">
+      <Name className="block truncate text-sm font-medium" title={children}>
+        {children}
+      </Name>
     </li>
   );
 }

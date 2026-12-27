@@ -1,5 +1,5 @@
 "use client";
-import { useRouter } from "next/navigation";
+import { useRouter, useSearchParams } from "next/navigation";
 import { type MouseEvent, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState, useTransition } from "react";
 import { get } from "@/api/browser";
 import type { RunSummary } from "@/api/types";
@@ -56,7 +56,9 @@ export function RunList({ initial, at: serverAt, filter, narrow }: { initial: Fe
   const [fresh, setFresh] = useState<ReadonlySet<string>>(new Set());
   const [since, setSince] = useState<number | null>(null);
   const [ended, setEnded] = useState(false);
-  const [chosen, setChosen] = useState(filter.run ?? null);
+  // The address and not `filter`: what Back brings again is the page as the server made it, before the choice.
+  const params = useSearchParams();
+  const [chosen, setChosen] = useState(() => params.get("run"));
   const [typed, setTyped] = useState("");
   const [older, startOlder] = useTransition();
   const list = useRef<HTMLDivElement>(null);
@@ -66,7 +68,12 @@ export function RunList({ initial, at: serverAt, filter, narrow }: { initial: Fe
   const words = useDeferredValue(typed.trim());
   const rows = useMemo(() => (words && words !== filter.q ? feed.runs.filter((run) => isMatch(run, words)) : feed.runs), [feed.runs, words, filter.q]);
   const run = rows.find(({ id }) => id === chosen) ?? rows[0];
-  const axis = useMemo(() => axisFor(rows.map((row) => Math.max(tookOf(row) ?? 0, row.usual_ms ?? 0, row.state === "active" ? at - row.queued_ms : 0)), { cover: 0.85, ticks: 4 }), [rows, at]);
+  const axis = useMemo(() => {
+    const lengths = rows.map((row) => Math.max(tookOf(row) ?? 0, row.usual_ms ?? 0, row.state === "active" ? at - row.queued_ms : 0)).filter((length) => length > 0);
+    // The longest tenth runs past the end, and in a short list at least the longest one.
+    lengths.sort((a, b) => a - b);
+    return axisFor(lengths.length < 5 ? lengths : lengths.slice(0, -Math.ceil(lengths.length / 10)), { ticks: 4 });
+  }, [rows, at]);
   const single = Boolean(filter.repository);
   const live = feed.runs.some(isUnderWay);
 
@@ -135,8 +142,8 @@ export function RunList({ initial, at: serverAt, filter, narrow }: { initial: Fe
     next.scrollIntoView({ block: "nearest" });
     if (wide()) choose(next.dataset.run!);
   }
-  useShortcut("j", "Next run", () => move(1));
-  useShortcut("k", "Previous run", () => move(-1));
+  useShortcut("j", "Next run", () => move(1), { action: false });
+  useShortcut("k", "Previous run", () => move(-1), { action: false });
   useShortcut("ArrowDown", null, () => move(1));
   useShortcut("ArrowUp", null, () => move(-1));
   const error = run && errorHref(run);
@@ -144,7 +151,7 @@ export function RunList({ initial, at: serverAt, filter, narrow }: { initial: Fe
     if (!error) return;
     going();
     router.push(error);
-  }, Boolean(error));
+  }, { on: Boolean(error) });
 
   function press(event: MouseEvent) {
     const row = (event.target as Element).closest<HTMLElement>("[data-run]");
