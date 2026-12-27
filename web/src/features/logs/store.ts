@@ -111,6 +111,8 @@ export class LogStore {
   /** Where the port has to be scrolled to once this state is drawn. */
   goal: number | null = null;
   top = 0;
+  /** Where the browser has the port now. It tells of scrolling only a moment after it did it. */
+  placed: (() => number) | null = null;
   viewport = 900;
   /** Text in the port is marked. */
   marking = false;
@@ -204,6 +206,9 @@ export class LogStore {
 
   /** Changes what there is without moving what is on the screen. `to` moves it all the same. */
   change(work: () => void, to?: () => number) {
+    // Lines that arrive in that moment must not take the reader back to where they were.
+    const now = this.goal === null && !this.following ? this.placed?.() : undefined;
+    if (now !== undefined && now < this.top - 1) this.top = now;
     const anchor: Anchor | null = this.doc.anchor(this.top, this.viewport);
     work();
     this.doc.layout();

@@ -108,13 +108,14 @@ export const RepositoriesSoon = () => (
   </Group>
 );
 
-export function Cores() {
+/** `every`: a platform administrator reads what all organizations use, everybody else what their own do. */
+export function Cores({ every }: { every: boolean }) {
   const { cores } = useStanding();
   if (!cores) return null;
   return (
-    <Link href="/workers" data-tip={`${cores.busy} of ${cores.all} cores busy`} className="flex flex-col gap-2 rounded-md px-2 py-2 text-xs text-muted-foreground transition-colors hover:bg-accent focus-visible:outline-offset-[-2px] rail:hidden">
+    <Link href="/workers" title={every ? "Every organization counts here" : undefined} className="flex flex-col gap-2 rounded-md px-2 py-2 text-xs text-muted-foreground transition-colors hover:bg-accent focus-visible:outline-offset-[-2px] rail:hidden">
       <span className="flex justify-between">
-        <span>Cores busy</span>
+        <span>{every ? "Cores busy" : "Cores you use"}</span>
         <span className="text-foreground">
           {cores.busy.toLocaleString("en")} <span className="text-faint">of {cores.all.toLocaleString("en")}</span>
         </span>

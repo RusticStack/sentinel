@@ -135,6 +135,7 @@ function Detail({ run, group, pipeline, excerpt }: { run: Run; group: FailureGro
       {test ? <p className="mt-0.5 font-mono text-xs text-muted-foreground [font-size-adjust:ch-width_0.6] [overflow-wrap:anywhere]">{test}</p> : null}
       {jobs.length > 1 ? <Cells run={run} jobs={jobs} /> : null}
       {pending || (reason && excerpt !== null) ? <Well job={job!.name} reason={reason} excerpt={excerpt} /> : null}
+      {reason?.no_network ? <p className="mt-3 max-w-[80ch] text-pretty [overflow-wrap:anywhere]">{reason.no_network}</p> : null}
       <div className="mt-3 flex flex-wrap gap-2">
         {job!.attempt ? (
           <Link href={logHref(run.id, job!.attempt, job!.logSeq === null ? undefined : { seq: job!.logSeq })} className={buttonVariants({ variant: "primary", size: "sm", className: "max-md:flex-1" })}>

@@ -3,15 +3,19 @@
 //! Rootless Podman has no quota on a bind mount: project quotas and size-bound mounts need privileges the
 //! worker does not have. A job's workspace is therefore bounded by measurement. A
 //! [`Guard`] walks the workspace while the steps run, charges the blocks every file and directory occupies
-//! (hard links once, symbolic links never followed, nothing across a mount boundary), and the moment the total
+//! (hard links once, symbolic links never followed, nothing across a mount boundary; at least [`ENTRY_BYTES`] each,
+//! because the file system runs out of inodes too), and the moment the total
 //! passes the job's declared `resources.disk` it stops the container. The overshoot is what a job writes
 //! between two samples: the interval follows the cost of a walk (an eighth of a core at most, 0.5 to 5 s), so a
 //! fast writer can pass the limit by its rate times that interval before the stop lands. It is a bounded
 //! overshoot, not a kernel byte quota; microVMs have a size-bound scratch disk instead and need no guard.
 //!
 //! A directory the worker account is refused (a rootless user namespace leaves trees that another in-namespace
-//! user owns) is not skipped: the walk sets it aside by path and, once per sample, one `podman unshare du`
-//! counts them all from inside the namespace, under its own time budget.
+//! user owns) is not skipped: the walk sets it aside by path and, once per sample, `podman unshare du` counts them
+//! all from inside the namespace, under a time budget of its own. With too many of them it counts the whole tree.
+//!
+//! A sample that ran out of time gets twice as much the next time. A tree that never fits does not exist: how many
+//! entries it can have before it passes the limit follows from what each is charged.
 
 use std::{
     collections::HashSet,
@@ -35,7 +39,7 @@ pub const MIN_INTERVAL: Duration = Duration::from_millis(500);
 pub const MAX_INTERVAL: Duration = Duration::from_secs(5);
 /// The wait before a stop that failed is tried again.
 const STOP_RETRY: Duration = Duration::from_secs(1);
-/// A walk that takes longer than this stops where it is and is reported incomplete.
+/// The first walk that takes longer than this stops where it is and is reported incomplete.
 pub const WALK_BUDGET: Duration = Duration::from_secs(3);
 /// Directory levels followed (the walk holds one descriptor per level). No real checkout nests this deep, so a
 /// tree that does is refused as over the limit instead of being measured short: a job must not be able to hide
@@ -44,8 +48,10 @@ pub(crate) const MAX_DEPTH: usize = 128;
 /// Hard-linked files remembered so each is charged once; beyond this each further link is charged again.
 const MAX_LINKS_TRACKED: usize = 1 << 20;
 const CHECK_TIME_EVERY: u64 = 512;
-/// Directories the walk could not enter that one in-namespace count takes at a time, and the path bytes it may
-/// carry (the command line's limit). Beyond either the rest is reported unreadable: a lower bound, never a hang.
+/// The least a file, directory or link is charged. Empty ones occupy no blocks on most file systems, but an inode.
+const ENTRY_BYTES: u64 = 4096;
+/// Directories the walk could not enter that the in-namespace count takes one by one, and the path bytes they may
+/// have together (the command line's limit). Beyond either it counts the root they are in.
 const MAX_FOREIGN: usize = 1024;
 const MAX_FOREIGN_PATH_BYTES: usize = 1 << 20;
 
@@ -66,6 +72,8 @@ pub struct Usage {
     pub too_deep: bool,
     /// A directory could not be entered, so what is inside it is not counted.
     pub unreadable: bool,
+    /// More directories were refused than are set aside one by one.
+    crowded: bool,
 }
 
 /// A directory the worker account was refused (another in-namespace user of the job owns it): its own blocks are
@@ -89,6 +97,7 @@ struct Walk<'a> {
     timed_out: bool,
     too_deep: bool,
     unreadable: bool,
+    crowded: bool,
     links: HashSet<(u64, u64)>,
 }
 
@@ -145,6 +154,10 @@ fn open_dir(parent: libc::c_int, name: &CStr) -> std::io::Result<OwnedFd> {
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
+fn cost(stat: &libc::stat) -> u64 {
+    (stat.st_blocks as u64).saturating_mul(512).max(ENTRY_BYTES)
+}
+
 /// A reflinked file is charged whole although it shares its extents, so a restored cache counts against the job's
 /// declared disk.
 fn charge(walk: &mut Walk, stat: &libc::stat) {
@@ -155,23 +168,21 @@ fn charge(walk: &mut Walk, stat: &libc::stat) {
             return;
         }
     }
-    walk.bytes = walk
-        .bytes
-        .saturating_add((stat.st_blocks as u64).saturating_mul(512));
+    walk.bytes = walk.bytes.saturating_add(cost(stat));
 }
 
 fn is_denied(error: &std::io::Error) -> bool {
     matches!(error.raw_os_error(), Some(libc::EACCES | libc::EPERM))
 }
 
-fn blocks_of(dir: &OwnedFd) -> u64 {
+fn cost_of(dir: &OwnedFd) -> u64 {
     let mut stat = std::mem::MaybeUninit::<libc::stat>::zeroed();
     // SAFETY: `dir` is open and `stat` is a writable `stat`.
     if unsafe { libc::fstat(dir.as_raw_fd(), stat.as_mut_ptr()) } != 0 {
         return 0;
     }
     // SAFETY: `fstat` returned 0, so it filled the structure.
-    (unsafe { stat.assume_init() }.st_blocks as u64).saturating_mul(512)
+    cost(&unsafe { stat.assume_init() })
 }
 
 /// Sets aside the directory `name` of `parent` (`parent` itself without a name) for the in-namespace count. Its
@@ -190,8 +201,7 @@ fn refuse(walk: &mut Walk, parent: &OwnedFd, name: Option<&CStr>, charged: u64) 
         .foreign_path_bytes
         .saturating_add(path.as_os_str().len());
     if walk.foreign.len() >= MAX_FOREIGN || walk.foreign_path_bytes > MAX_FOREIGN_PATH_BYTES {
-        walk.complete = false;
-        walk.unreadable = true;
+        walk.crowded = true;
         return;
     }
     walk.foreign.push(Foreign { path, charged });
@@ -220,7 +230,7 @@ fn descend(dir: &OwnedFd, depth: usize, walk: &mut Walk) {
             Ok(stat) => stat,
             // A directory that lists but cannot be searched: no entry of it can be stat'ed from here.
             Err(error) if is_denied(&error) => {
-                let charged = blocks_of(dir);
+                let charged = cost_of(dir);
                 refuse(walk, dir, None, charged);
                 return;
             }
@@ -243,8 +253,7 @@ fn descend(dir: &OwnedFd, depth: usize, walk: &mut Walk) {
             match open_dir(dir.as_raw_fd(), &name) {
                 Ok(child) => descend(&child, depth + 1, walk),
                 Err(error) if is_denied(&error) => {
-                    let charged = (stat.st_blocks as u64).saturating_mul(512);
-                    refuse(walk, dir, Some(&name), charged);
+                    refuse(walk, dir, Some(&name), cost(&stat));
                 }
                 Err(_) => {
                     walk.complete = false;
@@ -311,6 +320,7 @@ fn measure_into(
         timed_out: false,
         too_deep: false,
         unreadable: false,
+        crowded: false,
         links: HashSet::new(),
     };
     charge(&mut walk, &stat);
@@ -324,12 +334,16 @@ fn measure_into(
         timed_out: walk.timed_out,
         too_deep: walk.too_deep,
         unreadable: walk.unreadable,
+        crowded: walk.crowded,
     })
 }
 
-/// The wait between two samples after a walk that took `walked`: an eighth of a core at most.
+/// The wait between two samples after a walk that took `walked`: an eighth of a core, and half of one for a tree so
+/// large that the wait would leave the job alone for too long.
 pub fn next_interval(walked: Duration) -> Duration {
-    walked.saturating_mul(8).clamp(MIN_INTERVAL, MAX_INTERVAL)
+    walked
+        .saturating_mul(8)
+        .clamp(MIN_INTERVAL, MAX_INTERVAL.max(walked))
 }
 
 struct Shared {
@@ -361,6 +375,15 @@ impl Guard {
         limit: u64,
         stop: impl FnMut() -> bool + Send + 'static,
     ) -> Guard {
+        Self::start_with(roots, limit, WALK_BUDGET, stop)
+    }
+
+    fn start_with(
+        roots: Vec<PathBuf>,
+        limit: u64,
+        budget: Duration,
+        stop: impl FnMut() -> bool + Send + 'static,
+    ) -> Guard {
         let shared = Arc::new(Shared {
             abort: AtomicBool::new(false),
             exceeded: AtomicBool::new(false),
@@ -381,7 +404,7 @@ impl Guard {
         let watcher = Arc::clone(&shared);
         let thread = thread::Builder::new()
             .name("sentinel-disk-guard".into())
-            .spawn(move || watch(&watcher, &roots, limit, stop))
+            .spawn(move || watch(&watcher, &roots, limit, budget, stop))
             .ok();
         Guard {
             shared,
@@ -462,54 +485,61 @@ struct Counted {
     complete: bool,
 }
 
-/// `du` prints one line per argument, the bytes it occupies first. A line that does not begin with a number
+/// `du` prints one line per argument, its count first. A line that does not begin with a number
 /// makes the whole answer unusable rather than short.
 fn parse_du(stdout: &[u8]) -> Option<u64> {
     let mut total = 0u64;
     let mut lines = 0;
     for line in stdout.split(|&b| b == b'\n').filter(|l| !l.is_empty()) {
         let digits = line.iter().take_while(|b| b.is_ascii_digit()).count();
-        let bytes = std::str::from_utf8(&line[..digits])
+        let count = std::str::from_utf8(&line[..digits])
             .ok()?
             .parse::<u64>()
             .ok()?;
-        total = total.saturating_add(bytes);
+        total = total.saturating_add(count);
         lines += 1;
     }
     (lines > 0).then_some(total)
 }
 
 /// Counts the directories `refused` from inside the rootless user namespace (`podman unshare`), where the
-/// worker owns what other in-namespace users of the job made. `du` charges allocated blocks, once per hard link
-/// within the call, and crosses neither a mount nor a symbolic link, as the walk does. One process for all of
-/// them, bounded by `deadline` and `abort`.
+/// worker owns what other in-namespace users of the job made. `du` counts blocks, and in a second call entries, once
+/// per hard link, and crosses neither a mount nor a symbolic link, as the walk does. Bounded by `deadline` and
+/// `abort`.
 fn namespace_usage(
     refused: &[Foreign],
     deadline: Instant,
     abort: &AtomicBool,
 ) -> crate::Result<Counted> {
-    let mut command = crate::podman::unshare_command();
-    command.args(["du", "-s", "-B1", "-x", "--"]);
-    command.args(refused.iter().map(|f| f.path.as_os_str()));
-    let answer = crate::process::run_canceled(
-        command,
-        deadline,
-        "storage guard namespace count",
-        None,
-        Some(abort),
-    )?;
-    let counted = parse_du(&answer.stdout).ok_or_else(|| {
-        crate::Error::Runtime(format!(
-            "storage guard namespace count: {}",
-            answer.stderr_excerpt()
-        ))
-    })?;
+    let mut complete = true;
+    let mut du = |unit: &str| {
+        let mut command = crate::podman::unshare_command();
+        command.args(["du", "-s", unit, "-x", "--"]);
+        command.args(refused.iter().map(|f| f.path.as_os_str()));
+        let answer = crate::process::run_canceled(
+            command,
+            deadline,
+            "storage guard namespace count",
+            None,
+            Some(abort),
+        )?;
+        complete &= answer.success();
+        parse_du(&answer.stdout).ok_or_else(|| {
+            crate::Error::Runtime(format!(
+                "storage guard namespace count: {}",
+                answer.stderr_excerpt()
+            ))
+        })
+    };
+    let bytes = du("-B1")?;
+    let entries = du("--inodes")?;
+    let counted = bytes.max(entries.saturating_mul(ENTRY_BYTES));
     let charged = refused
         .iter()
         .fold(0u64, |sum, f| sum.saturating_add(f.charged));
     Ok(Counted {
         bytes: counted.saturating_sub(charged),
-        complete: answer.success(),
+        complete,
     })
 }
 
@@ -521,6 +551,7 @@ fn namespace_usage(
 fn measure_all(
     roots: &[PathBuf],
     limit: u64,
+    budget: Duration,
     abort: &AtomicBool,
     count_refused: impl FnOnce(&[Foreign], Instant, &AtomicBool) -> crate::Result<Counted>,
 ) -> Sample {
@@ -532,10 +563,11 @@ fn measure_all(
         timed_out: false,
     };
     for root in roots {
+        let before = refused.len();
         match measure_into(
             root,
             limit.saturating_sub(sample.bytes),
-            WALK_BUDGET,
+            budget,
             abort,
             &mut refused,
         ) {
@@ -544,6 +576,13 @@ fn measure_all(
                 sample.too_deep |= usage.too_deep;
                 sample.unreadable |= usage.unreadable;
                 sample.timed_out |= usage.timed_out;
+                if usage.crowded {
+                    refused.truncate(before);
+                    refused.push(Foreign {
+                        path: root.clone(),
+                        charged: usage.bytes,
+                    });
+                }
             }
             // A container's writable layer lies in a directory of a subordinate id.
             Err(error) if is_denied(&error) => refused.push(Foreign {
@@ -559,7 +598,7 @@ fn measure_all(
     if refused.is_empty() {
         return sample;
     }
-    match count_refused(&refused, Instant::now() + WALK_BUDGET, abort) {
+    match count_refused(&refused, Instant::now() + budget, abort) {
         Ok(counted) => {
             sample.bytes = sample.bytes.saturating_add(counted.bytes);
             sample.unreadable |= !counted.complete;
@@ -572,14 +611,20 @@ fn measure_all(
     sample
 }
 
-fn watch(shared: &Shared, roots: &[PathBuf], limit: u64, mut stop: impl FnMut() -> bool) {
+fn watch(
+    shared: &Shared,
+    roots: &[PathBuf],
+    limit: u64,
+    mut budget: Duration,
+    mut stop: impl FnMut() -> bool,
+) {
     let mut wait = FIRST_SAMPLE;
     loop {
         if wait_stopped(shared, wait) {
             return;
         }
         let started = Instant::now();
-        let sample = measure_all(roots, limit, &shared.abort, namespace_usage);
+        let sample = measure_all(roots, limit, budget, &shared.abort, namespace_usage);
         if shared.abort.load(Ordering::Relaxed) {
             return;
         }
@@ -587,6 +632,7 @@ fn watch(shared: &Shared, roots: &[PathBuf], limit: u64, mut stop: impl FnMut() 
             shared.unreadable.store(true, Ordering::Release);
         }
         if sample.timed_out {
+            budget = budget.saturating_mul(2);
             shared.timed_out.store(true, Ordering::Release);
         }
         if sample.bytes > limit || sample.too_deep {
@@ -641,6 +687,36 @@ mod tests {
         file.set_len(1 << 40).unwrap();
         let usage = measure(dir.path(), u64::MAX, BUDGET, &NO_ABORT).unwrap();
         assert!(usage.bytes < 1 << 20, "{usage:?}");
+    }
+
+    #[test]
+    fn an_entry_without_blocks_is_charged_for_its_inode() {
+        let dir = tempfile::tempdir().unwrap();
+        for i in 0..100 {
+            fs::File::create(dir.path().join(format!("empty{i}"))).unwrap();
+            symlink("nowhere", dir.path().join(format!("link{i}"))).unwrap();
+        }
+        let usage = measure(dir.path(), u64::MAX, BUDGET, &NO_ABORT).unwrap();
+        assert!(usage.bytes >= 200 * ENTRY_BYTES, "{usage:?}");
+    }
+
+    #[test]
+    fn a_tree_too_large_for_the_first_samples_is_measured_in_the_end() {
+        let dir = tempfile::tempdir().unwrap();
+        for i in 0..20_000 {
+            fs::File::create(dir.path().join(format!("f{i}"))).unwrap();
+        }
+        let guard = Guard::start_with(
+            vec![dir.path().to_path_buf()],
+            19_000 * ENTRY_BYTES,
+            Duration::from_micros(50),
+            || true,
+        );
+        let started = Instant::now();
+        while guard.exceeded().is_none() && started.elapsed() < Duration::from_secs(20) {
+            thread::sleep(Duration::from_millis(50));
+        }
+        assert!(guard.exceeded().is_some() && guard.timed_out());
     }
 
     #[test]
@@ -783,6 +859,7 @@ mod tests {
         fill(&dir.path().join("a/visible"), 1 << 20);
         seal(&sealed, 0o000);
         let own = std::os::unix::fs::MetadataExt::blocks(&fs::metadata(&sealed).unwrap()) * 512;
+        let own = own.max(ENTRY_BYTES);
         let mut refused = Vec::new();
         let usage = measure_into(dir.path(), u64::MAX, BUDGET, &NO_ABORT, &mut refused).unwrap();
         seal(&sealed, 0o700);
@@ -818,7 +895,7 @@ mod tests {
     }
 
     #[test]
-    fn a_job_that_hides_trees_behind_too_many_refused_directories_gets_a_lower_bound() {
+    fn with_too_many_refused_directories_their_root_is_counted_instead() {
         if running_as_root() {
             return;
         }
@@ -830,11 +907,24 @@ mod tests {
         }
         let mut refused = Vec::new();
         let usage = measure_into(dir.path(), u64::MAX, BUDGET, &NO_ABORT, &mut refused).unwrap();
+        let sample = measure_all(
+            &[dir.path().to_path_buf()],
+            64 << 20,
+            BUDGET,
+            &NO_ABORT,
+            |refused, _, _| {
+                assert_eq!(refused.len(), 1);
+                assert_eq!(refused[0].path, dir.path());
+                assert_eq!(refused[0].charged, usage.bytes);
+                counted(100 << 20, true)
+            },
+        );
         for i in 0..MAX_FOREIGN + 5 {
             seal(&dir.path().join(format!("d{i}")), 0o700);
         }
         assert_eq!(refused.len(), MAX_FOREIGN);
-        assert!(usage.unreadable && !usage.complete, "{usage:?}");
+        assert!(usage.crowded, "{usage:?}");
+        assert!(sample.bytes > 100 << 20 && !sample.unreadable);
     }
 
     #[test]
@@ -865,6 +955,7 @@ mod tests {
         let sample = measure_all(
             std::slice::from_ref(&root),
             4 << 20,
+            BUDGET,
             &NO_ABORT,
             |refused, _, _| {
                 assert_eq!(refused.len(), 1);
@@ -889,6 +980,7 @@ mod tests {
         let failed = measure_all(
             std::slice::from_ref(&root),
             u64::MAX,
+            BUDGET,
             &NO_ABORT,
             |_, _, _| Err(crate::Error::Runtime("no podman".into())),
         );
@@ -897,6 +989,7 @@ mod tests {
         let slow = measure_all(
             std::slice::from_ref(&root),
             u64::MAX,
+            BUDGET,
             &NO_ABORT,
             |_, _, _| Err(crate::Error::Timeout("count")),
         );
@@ -904,6 +997,7 @@ mod tests {
         let partial = measure_all(
             std::slice::from_ref(&root),
             u64::MAX,
+            BUDGET,
             &NO_ABORT,
             |_, _, _| counted(1 << 20, false),
         );
@@ -919,6 +1013,7 @@ mod tests {
         let sample = measure_all(
             &[dir.path().to_path_buf()],
             u64::MAX,
+            BUDGET,
             &NO_ABORT,
             |_, _, _| panic!("nothing was refused"),
         );
@@ -930,6 +1025,7 @@ mod tests {
         let over = measure_all(
             std::slice::from_ref(&root),
             512 << 10,
+            BUDGET,
             &NO_ABORT,
             |_, _, _| panic!("the readable part is already over the limit"),
         );
@@ -945,6 +1041,10 @@ mod tests {
             Duration::from_millis(800)
         );
         assert_eq!(next_interval(Duration::from_secs(2)), MAX_INTERVAL);
+        assert_eq!(
+            next_interval(Duration::from_secs(9)),
+            Duration::from_secs(9)
+        );
     }
 
     #[test]

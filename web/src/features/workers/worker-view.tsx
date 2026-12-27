@@ -1,5 +1,5 @@
 "use client";
-import type { ReactNode } from "react";
+import { lazy, type ReactNode, Suspense } from "react";
 import type { Host } from "@/api/administration";
 import type { WorkerJob, WorkerJobs } from "@/api/work";
 import { WithRail } from "@/components/page/layouts";
@@ -23,11 +23,12 @@ import { Command } from "./command";
 import { useWorkerActions } from "./controls";
 import { troubleOf } from "./fleet";
 import { CoreLanes, LaneScale } from "./lanes";
-import { Limits } from "./limits";
 import { hasNetwork, loadOf, type Machine, shareOf, standingOf, versionOf } from "./machines";
-import { Doing } from "./standing";
+import { Doing, EverythingShown } from "./standing";
 import { type FleetProps, useFleet } from "./use-fleet";
 
+/** Below everything else, and for administrators: its script comes after the page's. */
+const Operating = lazy(() => import("./operating"));
 const ISOLATION: Record<string, string> = { container: "containers", microvm: "microVMs", native: "none, on the machine itself" };
 const TRAIL = [{ label: "Workers", href: workersHref() }];
 const MOST_JOBS = 50;
@@ -76,10 +77,17 @@ export function WorkerView({ id, ...props }: FleetProps & { id: string }) {
             </span>
           ) : following.since ? (
             <span className="text-warn"><NotLive since={following.since} busy={false} /></span>
-          ) : standing === "ready" && work ? (
-            `${Math.round(work.held.cpu_millis / 100) / 10} of ${cores(work.capacity?.cpu_millis ?? 0)} busy with ${work.held_attempts ? count(work.held_attempts, "job") : "no jobs"}`
           ) : (
-            <Doing of={machine} past={ran.past[id]} />
+            <>
+              {standing !== "ready" || !work ? (
+                <Doing of={machine} past={ran.past[id]} />
+              ) : host ? (
+                `${Math.round(work.held.cpu_millis / 100) / 10} of ${cores(work.capacity?.cpu_millis ?? 0)} busy with ${work.held_attempts ? count(work.held_attempts, "job") : "no jobs"}`
+              ) : (
+                `Your jobs use ${Math.round(work.held.cpu_millis / 100) / 10} of ${cores(work.capacity?.cpu_millis ?? 0)}`
+              )}
+              {host ? <EverythingShown /> : null}
+            </>
           )
         }
       />
@@ -91,7 +99,7 @@ export function WorkerView({ id, ...props }: FleetProps & { id: string }) {
       <Notes host={host} upgrade={fleet.upgrade} trouble={trouble} offline={standing === "offline"} />
       <WithRail rail={<Rail of={machine} />}>
         {jobs ? (
-          <Section title="Last 30 minutes" aside={jobs.others.jobs ? `${count(jobs.others.jobs, "job")} of others ${jobs.others.jobs === 1 ? "is" : "are"} not shown` : null}>
+          <Section title="Last 30 minutes" aside={host && jobs.others.jobs ? `${count(jobs.others.jobs, "job")} of other organizations ${jobs.others.jobs === 1 ? "is" : "are"} not shown` : null}>
             <div className="px-(--gutter) pb-4">
               <CoreLanes ran={jobs} cores={all} at={read} tall />
               <LaneScale />
@@ -101,28 +109,15 @@ export function WorkerView({ id, ...props }: FleetProps & { id: string }) {
         ) : (
           <p className="px-(--gutter) py-4 text-muted-foreground">{work ? "What it ran of late could not be read." : "Its jobs can be seen by members of an organization that may use it."}</p>
         )}
-        {host ? <Network of={machine} /> : null}
-        {host ? <Limits id={id} name={name} host={host.host} onSaved={reread} /> : null}
+        {host ? (
+          // As high as it will be, since the rail stands under it on a phone.
+          <Suspense fallback={<div className="h-[593px] max-md:h-[879px]" />}>
+            <Operating of={machine} host={host} onSaved={reread} />
+          </Suspense>
+        ) : null}
       </WithRail>
       {dialog}
     </div>
-  );
-}
-
-/** Set on the machine and nowhere else: its operator decides what the code of others may reach from there. */
-function Network({ of }: { of: Machine }) {
-  const has = hasNetwork(of);
-  if (has === null) return null;
-  return (
-    <Section title="Network for jobs" aside={has ? "Allowed" : "Not allowed"}>
-      <div className="px-(--gutter) pb-4 text-muted-foreground">
-        <p className="max-w-[72ch]">{has ? "Its jobs may use the network, and it takes jobs that ask for the label egress. That is for code you trust." : "Its jobs only see what is in the repository and the image. Jobs that ask for the label egress wait for another worker."}</p>
-        <div className="mt-2">
-          To {has ? "take it away" : "allow it"}, run this on the machine:
-          <Command text={has ? "sudo sentinel-worker job-network none" : "sudo sentinel-worker job-network egress --with-packages"} />
-        </div>
-      </div>
-    </Section>
   );
 }
 
@@ -213,13 +208,13 @@ function Rail({ of }: { of: Machine }) {
   const share = (pair: [number, number] | null) => (pair ? shareOf(pair) : "Not known");
   return (
     <>
-      <Section title="In use by jobs">
+      <Section title={host ? "In use by jobs" : "In use by your jobs"}>
         <Facts>
           {cpu ? <CoreTicks cores={Math.round(cpu[1] / 1000)} busy={of.connected ? cpu[0] / 1000 : 0} state={!of.connected ? "offline" : work?.draining ? "draining" : "online"} className="mb-1" /> : null}
           <Fact label="Cores">{cpu ? `${Math.round(cpu[0] / 100) / 10} of ${Math.round(cpu[1] / 100) / 10}` : "Not known"}</Fact>
           <Fact label="Memory">{share(memory)}</Fact>
           <Fact label="Scratch disk">{share(disk)}</Fact>
-          {work ? <Fact label="Caches it holds">{bytes(work.cache_bytes)}</Fact> : null}
+          {host && work ? <Fact label="Caches it holds">{bytes(work.cache_bytes)}</Fact> : null}
         </Facts>
       </Section>
       <Section title="Machine">
@@ -227,7 +222,7 @@ function Rail({ of }: { of: Machine }) {
           <Fact label="Processor">{arch}</Fact>
           <Fact label="Pool">
             {pool}
-            {poolKind ? <span className="text-faint">, {poolKind === "dedicated" ? "one organization" : "shared"}</span> : null}
+            {host && poolKind ? <span className="text-faint">, {poolKind === "dedicated" ? "one organization" : "shared"}</span> : null}
           </Fact>
           <Fact label="Labels">{work?.labels.length ? work.labels.join(", ") : "None"}</Fact>
           {host ? <Fact label="Sandboxes">{host.isolation.length ? host.isolation.map((kind) => ISOLATION[kind] ?? kind).join(", ") : "None work"}</Fact> : null}

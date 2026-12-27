@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { WaitReason } from "../../src/api/work.ts";
 import type { Work } from "../../src/api/aggregate.ts";
-import { fitOf, fitsOf, kindOf, sentenceOf, waitingOf } from "../../src/features/queue/waiting.ts";
+import { fitOf, fitsOf, kindOf } from "../../src/features/queue/fits.ts";
+import { sentenceOf, waitingOf } from "../../src/features/queue/waiting.ts";
 
 const waits = (run: string, age_ms: number, reason: Omit<WaitReason, "text">) => ({ job: "job_1", name: "test", run, repo: "repo_1", age_ms, reason: { ...reason, text: reason.code } });
 const queue = (...jobs: ReturnType<typeof waits>[]): Work => ({ queue: [{ organization: "acme", ok: true, value: { jobs, total: jobs.length, placement_paused: null } }] }) as unknown as Work;
@@ -34,6 +35,8 @@ test("a worker fits, is busy, is too small, or cannot take work", () => {
   assert.deepEqual(fitOf(worker(size(8, 16, 10)), size(1, 1, 30)), { is: "small", text: "20 GiB of disk short" });
   assert.equal(fitOf(worker(size(8, 16), undefined, { draining: true }), size(1, 1)).text, "Draining");
   assert.equal(fitOf(worker(size(8, 16), undefined, { connected: false }), size(1, 1)).text, "Offline");
+  // How much others use of it is not said to everybody.
+  assert.deepEqual(fitOf({ ...worker(size(8, 16)), free: undefined }, size(4, 4)), { is: "fits", text: "Large enough" });
   // A size that was not reported is not a size of nothing.
   assert.equal(fitOf(worker(undefined), size(1, 1)).text, "Its size is not known yet");
 });

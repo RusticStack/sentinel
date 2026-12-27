@@ -43,7 +43,15 @@ interface DataTableProps<T> {
   below?: (row: T) => ReactNode;
 }
 
-const LEAVES = { 1: "", 2: "md:max-lg:hidden", 3: "md:max-xl:hidden" };
+/**
+ * A column that leaves keeps its place without a width. Taken out of the table, a row over all columns would ask for one
+ * more than there are, and the browser would give the missing one a share of the table.
+ */
+const LEAVES = {
+  1: "",
+  2: "md:max-lg:invisible md:max-lg:w-0! md:max-lg:p-0! md:max-lg:overflow-hidden! md:max-lg:text-[0px]! md:max-lg:leading-[0]! md:max-lg:*:hidden!",
+  3: "md:max-xl:invisible md:max-xl:w-0! md:max-xl:p-0! md:max-xl:overflow-hidden! md:max-xl:text-[0px]! md:max-xl:leading-[0]! md:max-xl:*:hidden!",
+};
 
 /**
  * The one table. On a phone a row is two lines: the first column with what stands beside it, then the rest. The roles are
@@ -52,7 +60,6 @@ const LEAVES = { 1: "", 2: "md:max-lg:hidden", 3: "md:max-xl:hidden" };
 export function DataTable<T>({ label, columns, groups, rowKey, mark, selected, below }: DataTableProps<T>) {
   const [first, ...others] = columns;
   if (!first) return null;
-  const always = columns.filter(({ priority = 1 }) => priority === 1).length;
   const line = "max-md:h-auto! max-md:border-0 max-md:p-0!";
   return (
     <Table role="table" aria-label={label} className="table-fixed border-t max-md:block">
@@ -69,13 +76,11 @@ export function DataTable<T>({ label, columns, groups, rowKey, mark, selected, b
       <TableBody key={group.key} role="rowgroup" className="max-md:block">
         {group.head ? (
           <tr role="row" className="max-md:block">
-            <th role="rowheader" scope="rowgroup" colSpan={always} className="h-8 border-b px-(--gutter) text-left text-xs font-normal text-muted-foreground max-md:block max-md:h-auto max-md:py-1.5">
+            <th role="rowheader" scope="rowgroup" colSpan={columns.length} className="h-8 border-b px-(--gutter) text-left text-xs font-normal text-muted-foreground max-md:block max-md:h-auto max-md:py-1.5">
               <span className="font-medium">{group.head}</span>
               {group.count === undefined ? null : <span className="ml-2 text-faint">{group.count}</span>}
               {group.note ? <span className="ml-4 text-faint max-md:ml-0 max-md:block">{group.note}</span> : null}
             </th>
-            {/* A span over a column that left would bring it back, empty. */}
-            {columns.map(({ head, priority = 1 }) => (priority === 1 ? null : <td key={head} aria-hidden className={cn("border-b max-md:hidden", LEAVES[priority])} />))}
           </tr>
         ) : null}
         {group.rows.map((row) => {

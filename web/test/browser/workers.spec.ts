@@ -4,11 +4,11 @@ import { expect, test } from "./base.ts";
 test("workers are listed once with their state and load, and what no worker can run stands above them", async ({ page }) => {
   await page.goto("/workers");
   // acme and dana share the pool, so both organizations' answers have build-1.
-  await expect(page.getByRole("heading", { level: 1 })).toHaveText("16 of 32 cores are busy, one worker is offline and one job has nowhere to run");
+  await expect(page.getByRole("heading", { level: 1 })).toHaveText("Your jobs use 16 of 32 cores, one worker is offline and one job has nowhere to run");
   await expect(page.getByRole("row", { name: /build-1/ })).toHaveCount(1);
   await expect(page.getByRole("row", { name: /build-1/ })).toContainText("12 of 16");
   await expect(page.getByRole("row", { name: /arm-1/ })).toContainText("Offline");
-  await expect(page.getByRole("list", { name: "Jobs that no worker can run" })).toContainText("No worker is large enough, the closest is 16 cores short");
+  await expect(page.getByRole("list", { name: "Jobs that no worker can run" })).toContainText("No worker is large enough for 32 cores and 16 GiB of memory; the closest, build-1, has 16 cores and 64 GiB");
   await expect(page.getByRole("link", { name: "Add a worker" })).toHaveCount(0);
   await page.getByRole("link", { name: "build-2" }).click();
   await expect(page.locator("#main").getByText("Draining, 1 job left")).toBeVisible();
@@ -37,8 +37,23 @@ test("the list follows its workers without a reload", async ({ page, fake }) => 
   await page.goto("/workers");
   await expect(page.getByRole("row", { name: /build-1/ })).toContainText("0.2.0");
   await fake("calm", {});
-  await expect(page.getByRole("heading", { level: 1 })).toHaveText("16 of 32 cores are busy");
+  await expect(page.getByRole("heading", { level: 1 })).toHaveText("Your jobs use 16 of 32 cores");
   await expect(page.getByRole("row", { name: /arm-1/ })).toHaveCount(0);
+});
+
+test("only a platform administrator learns that anybody else uses a worker", async ({ page, fake }) => {
+  const telling = /other org|of others|shared|every organization|one organization|administrator's view|could start now|caches it holds/i;
+  for (const address of ["/workers", `/workers/${REMOTE_WORKER}`]) {
+    await page.goto(address);
+    await expect(page.locator("#main").getByText("test", { exact: true }).first()).toBeVisible();
+    await expect(page.locator("#main")).not.toContainText(telling);
+  }
+  await fake("office", { platform: true });
+  await page.reload();
+  await expect(page.locator("#main")).toContainText("Administrator's view: every organization counts here.");
+  await expect(page.locator("#main")).toContainText("1 job of other organizations is not shown");
+  await page.goto("/workers");
+  await expect(page.locator("#main")).toContainText("Administrator's view: every organization counts here.");
 });
 
 test.describe("as a platform administrator", () => {
@@ -134,6 +149,7 @@ test.describe("as a platform administrator", () => {
     await expect(page.locator("#main").getByText("systemctl status sentinel-worker")).toBeVisible();
     await fake("office", { enroll: "connected" });
     await expect(title).toHaveText("build-9 is ready for jobs");
+    await expect(page.getByText("It takes the next job that fits")).toBeVisible();
     await fake("office", { first: "running" });
     await expect(page.getByText("build of acme/app is running")).toBeVisible();
     await page.getByRole("link", { name: "Open worker" }).click();

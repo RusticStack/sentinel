@@ -22,10 +22,14 @@ export function MachineMark({ of }: { of: Machine }) {
   );
 }
 
+/** Nobody else sees more than their own organizations here, so whoever does is told. */
+export const EverythingShown = () => <span className="block text-xs">Administrator's view: every organization counts here.</span>;
+
 /** What a machine does now, in a few words. */
 export function Doing({ of, past }: { of: Machine; past?: Past }): ReactNode {
   const { work, last_seen_ms } = of;
-  const jobs = work?.held_attempts ?? 0;
+  // What anybody else runs is for platform administrators alone, and not even counted for the reader otherwise.
+  const jobs = of.host || !past ? (work?.held_attempts ?? 0) : past.now.length;
   const left = `, ${jobs ? count(jobs, "job") : "no job"} left`;
   switch (standingOf(of)) {
     case "offline":
@@ -39,9 +43,9 @@ export function Doing({ of, past }: { of: Machine; past?: Past }): ReactNode {
     case "ready": {
       if (!work) return <span className="text-faint">Jobs not shown to you</span>;
       const known = past?.now ?? [];
-      if (!known.length) return jobs ? count(jobs, "job") : <span className="text-faint">Idle</span>;
+      if (!known.length) return jobs ? count(jobs, "job") : <span className="text-faint">{of.host ? "Idle" : "No job"}</span>;
       const more = Math.max(0, known.length - 2);
-      const others = past?.others ?? 0;
+      const others = of.host ? (past?.others ?? 0) : 0;
       return (
         <>
           {known.slice(0, 2).map(({ name, repository, run }, i) => (
@@ -53,7 +57,7 @@ export function Doing({ of, past }: { of: Machine; past?: Past }): ReactNode {
             </span>
           ))}
           {more ? ` and ${more} more` : ""}
-          {others ? `, ${count(others, "job")} of others` : ""}
+          {others ? `, ${count(others, "job")} of other organizations` : ""}
         </>
       );
     }

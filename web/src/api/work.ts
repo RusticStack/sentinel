@@ -75,7 +75,8 @@ export interface Worker {
   labels: string[];
   held_attempts: number;
   held: Capacity;
-  free: Capacity;
+  /** Left out for a reader who is not to know how much others use. */
+  free?: Capacity;
   /** Missing until the worker has reported it. */
   capacity?: Capacity;
   cache_bytes?: number;

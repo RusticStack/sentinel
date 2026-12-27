@@ -11,14 +11,14 @@ import { serving } from "../test/serving.ts";
 const LIMIT = 178_823;
 /** The pages that stay open all day, in a world of ordinary size: script and document in bytes on the wire, and elements. */
 /** @type {Record<string, number>} */
-const LIMITS = { overview: 175 * 1024, queue: 175 * 1024, runs: 200 * 1024, "run page": 200 * 1024, "log page": 200 * 1024 };
+const LIMITS = { overview: 175 * 1024, queue: 175 * 1024, workers: 175 * 1024, worker: 175 * 1024, runs: 200 * 1024, "run page": 200 * 1024, "log page": 200 * 1024 };
 const DOCUMENT = { bytes: 60 * 1024, elements: 1_500 };
 const web = path.join(import.meta.dirname, "..");
 const { origin, stop } = await serving(4390, { SENTINEL_API: "" });
 /** @param {RequestInit} [init] */
 const ask = (/** @type {string} */ address, init) => fetch(origin + address, { signal: AbortSignal.timeout(30_000), ...init });
 try {
-  const cookie = "__Host-sentinel_session=fake";
+  const cookie = "__Host-sentinel_session=fake; sentinel-scope=*";
   const run = "run_019b4c7e-0002-7000-8000-000000015838";
   const attempt = "att_019b4c7e-0022-7000-8000-000000174218";
   // Everything that a platform administrator who also administers the organization is sent.

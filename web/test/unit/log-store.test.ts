@@ -171,6 +171,23 @@ test("lines that come fast are drawn together, and none is lost", async () => {
   store.stop();
 });
 
+test("lines that arrive between a scroll and its event do not undo it", async () => {
+  const log = new GrowingLog();
+  for (let i = 1; i <= 200; i++) log.add(0, `line ${i}\n`);
+  const { store } = over(log.finish(), { open: [0], steps: [{ index: 0, id: "0" }] });
+  store.sized(400, 80);
+  store.start();
+  await settle();
+  store.scrolled(2000);
+  store.goal = null;
+  // The browser is there already, and the store has not been told.
+  store.placed = () => 1000;
+  store.change(() => {});
+  assert.equal(store.top, 1000);
+  assert.equal(store.goal, null);
+  store.stop();
+});
+
 test("a line is brought to the screen in whatever step it is, and a range is read as text", async () => {
   const { store } = over(threeSteps().finish());
   store.start();

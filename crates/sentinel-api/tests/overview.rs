@@ -281,6 +281,10 @@ impl World {
     }
 
     fn end(&self, a: &Attempt, frames: u64, outcome: StepOutcome) {
+        self.end_with(a, frames, outcome, None);
+    }
+
+    fn end_with(&self, a: &Attempt, frames: u64, outcome: StepOutcome, network: Option<bool>) {
         let event = match outcome {
             StepOutcome::Passed => Event::Passed,
             StepOutcome::TimedOut => Event::Failed(FailureClass::ExecutionTimeout),
@@ -293,6 +297,7 @@ impl World {
                 outcome,
                 duration_ns: Some(1),
             }],
+            network,
             ..AttemptSummary::default()
         }
         .encode()
@@ -410,6 +415,7 @@ fn a_failed_test_is_told_in_the_run_and_in_the_list() {
             "log_seq": 2,
             "log_line": line,
             "end_line": 2 + CARGO.matches('\n').count(),
+            "no_network": null,
         })
     );
     // The same line by the log's own count.
@@ -453,6 +459,46 @@ fn a_failed_test_is_told_in_the_run_and_in_the_list() {
     );
     let bundle = w.read(&format!("/attempts/{}/evidence", test.id));
     assert_eq!(bundle["diagnostics"][0]["values"][0]["value"], "2");
+}
+
+#[test]
+fn a_job_that_failed_for_want_of_the_network_is_told_how_to_get_it() {
+    let w = World::new();
+    let of = |network| {
+        let (run, ids) = w.run(w.f.app, &["test"]);
+        let attempt = w.lease(run, ids[0]);
+        let line = b"curl: (6) Could not resolve host: example.com\n";
+        let written = w.write(&attempt, &[(Stream::Stderr, line)]);
+        w.end_with(&attempt, written, StepOutcome::Failed { code: 6 }, network);
+        let job = w.explained(run)["jobs"][0].clone();
+        assert_eq!(job["state"], "failed");
+        assert_eq!(job["failure_class"], "command_failed");
+        (
+            job["failure"]["no_network"].clone(),
+            w.read(&format!("/attempts/{}/failure", attempt.id))["no_network"].clone(),
+            w.read(&format!("/attempts/{}/evidence", attempt.id))["no_network"].clone(),
+            job["failure"]["group"].clone(),
+        )
+    };
+    let (told, read, bundle, group) = of(Some(false));
+    assert!(
+        told.as_str()
+            .unwrap()
+            .contains("runs_on: { labels: [egress] }"),
+        "{told}"
+    );
+    assert_eq!(
+        (&read, &bundle),
+        (&told, &told),
+        "the same words everywhere"
+    );
+    for network in [Some(true), None] {
+        let none = Value::Null;
+        assert_eq!(
+            of(network),
+            (none.clone(), none.clone(), none, group.clone())
+        );
+    }
 }
 
 #[test]
