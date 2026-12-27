@@ -26,6 +26,24 @@ test("the frame stands although the sidebar's reads fail", async ({ page, fake }
   await expect(page.getByRole("list", { name: "Repositories" })).toHaveCount(0);
 });
 
+test("the browser takes over what the server sent instead of drawing it again", async ({ page }) => {
+  test.setTimeout(60_000);
+  await page.addInitScript(() => {
+    // Drawn again, a list stands in the page while its streamed copy still waits, hidden, to be put there.
+    new MutationObserver(() => {
+      const drawn = document.querySelector("main ul")?.textContent;
+      if (drawn && [...document.querySelectorAll('div[hidden][id^="S:"] ul')].some((sent) => sent.textContent === drawn)) document.documentElement.dataset.twice = "";
+    }).observe(document, { childList: true, subtree: true });
+  });
+  for (const address of ["/", "/queue", "/runs"]) {
+    for (let i = 0; i < 8; i++) {
+      await page.goto(address);
+      await page.waitForTimeout(400);
+      expect(await page.evaluate(() => "twice" in document.documentElement.dataset), address).toBe(false);
+    }
+  }
+});
+
 test("on a phone the bar begins with a name and shows the page's own whole", async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 800 });
   await page.goto(`/runs/${FAILED}`);

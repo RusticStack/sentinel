@@ -21,7 +21,10 @@ export function LiveStanding({ first, chosen, at, position, children }: { first:
     return Object.values(answer.value).find((part) => !part.ok)?.error ?? null;
   });
   // What the server said last is newer than what was asked before it.
-  return <Now value={{ first, newer: newer?.of === first ? newer.parts : null }}>{children}</Now>;
+  const parts = newer?.of === first ? newer.parts : null;
+  // The same object for the same words: a new one makes React draw again what the server still sends.
+  const value = useMemo(() => ({ first, newer: parts }), [first, parts]);
+  return <Now value={value}>{children}</Now>;
 }
 
 /** Waits for the first answer: stands in a `Suspense`. */
