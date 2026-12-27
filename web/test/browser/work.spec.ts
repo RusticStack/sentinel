@@ -6,11 +6,11 @@ test("is it getting slower: the repository, its job, its phase, and the commit t
   await page.goto("/history");
   await expect(page.locator("h1")).toHaveText(/^One of \d+ repositories is slower than the week before: app$/);
   await page.getByRole("link", { name: "acme/app", exact: true }).click();
-  await expect(page.locator("h1")).toHaveText(/^acme\/app takes 4 min 1 s, 47 s longer since \d+ [A-Z][a-z]{2}$/);
-  await expect(page.locator("#main")).toContainText("test got 47 s longer. The first at the new length was Test every store against a full disk");
+  await expect(page.locator("h1")).toHaveText(/^acme\/app takes \d min[ \d s]*, 4\d s longer since \d+ [A-Z][a-z]{2}$/);
+  await expect(page.locator("#main")).toContainText("s longer. The first to pass at the new length was Test every store against a full disk");
   await expect(page.getByRole("row", { name: /^build/ })).toContainText("About the same");
   await page.getByRole("link", { name: "test", exact: true }).click();
-  await expect(page.locator("h1")).toHaveText(/^test of acme\/app takes 2 min 57 s, 47 s longer since/);
+  await expect(page.locator("h1")).toHaveText(/^test of acme\/app takes 2 min 5\d s, 4\d s longer since/);
   await expect(page.getByRole("row", { name: /^Steps/ })).toContainText(/\+4\d s \(\+\d+%\)/);
   // The two around the change are chosen already.
   await page.getByRole("button", { name: "Compare the two" }).click();

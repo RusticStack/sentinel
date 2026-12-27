@@ -21,7 +21,7 @@ import { runsOf, type Where } from "@/server/history";
 import { repositoryPath } from "@/server/organizations";
 import { LengthBar, RunBars, TwoBars } from "./charts";
 import { Filters, WindowSelect } from "./frame";
-import { causeOf, type JobSpeed, medianOf, passedOf, pipelinesOf, speedOf, type Turn, turnOf, withinOf } from "./measure";
+import { causeOf, type JobSpeed, medianOf, passedOf, pipelinesOf, type Point, speedOf, type Turn, turnOf, withinOf } from "./measure";
 import { changeOf, nanos, PHASES } from "./phases";
 import { dateOf, speedSentence, turnedWords } from "./words";
 
@@ -82,7 +82,7 @@ export async function Speed({ where, runs, job, pipeline }: Asked) {
         facts={
           <>
             {!turn && !job && turnedWords(jobs) ? <span className="mb-1 block text-foreground">{turnedWords(jobs)}, which the whole run does not show.</span> : null}
-            {turn ? <Change turn={turn}>{job ? null : turnedWords(jobs)}</Change> : null}
+            {turn ? <Change turn={turn} points={points}>{job ? null : turnedWords(jobs)}</Change> : null}
             {points.length ? `The median of ${count(points.length, "run")} that passed${job ? ", from the worker until the job ended" : ", from when they were queued until their last job ended"}.` : "Only runs that passed are measured: one that failed ended early."}
           </>
         }
@@ -102,16 +102,18 @@ export async function Speed({ where, runs, job, pipeline }: Asked) {
 }
 
 /** The run that brought the new length: where to look for the reason. */
-function Change({ turn, children }: { turn: Turn; children: ReactNode }) {
+function Change({ turn, points, children }: { turn: Turn; points: Point[]; children: ReactNode }) {
+  // Runs that failed can lie between the two: what made the difference came after this one.
+  const last = points[points.findIndex(({ run }) => run === turn.at.run) - 1]?.run;
   const { run } = turn.at;
   return (
     <span className="mb-1 block text-foreground">
-      {children ? <>{children}. </> : null}The first at the new length was{" "}
+      {children ? <>{children}. </> : null}The first to pass at the new length was{" "}
       <Link href={runHref(run.id)} className="underline decoration-line-strong hover:decoration-current">
         {titleOf(run)}
       </Link>{" "}
       (<span className="font-mono text-xs">{shortSha(run.sha)}</span>
-      {run.author ? `, ${run.author}` : null}).
+      {run.author ? `, ${run.author}` : null}){last ? <>, after <Link href={runHref(last.id)} title={titleOf(last)} className="font-mono text-xs underline decoration-line-strong hover:decoration-current">{shortSha(last.sha)}</Link></> : null}.
     </span>
   );
 }
@@ -151,7 +153,7 @@ async function Attempts({ where, runs, job, turn, passed }: { where: Where; runs
           <>
             <Phases of={found} turn={turn} passed={passed} />
             <Section title="Attempts" aside={samples.length > MOST_ATTEMPTS ? `The newest ${MOST_ATTEMPTS} of ${samples.length}` : null}>
-              <Pick repo={where.repo} samples={samples} turn={turn} />
+              <Pick repo={where.repo} samples={samples} turn={turn} passed={passed} />
               {unreadable ? <p className="px-(--gutter) py-3 text-xs text-warn">{count(unreadable, "attempt")} could not be read and {unreadable === 1 ? "is" : "are"} left out.</p> : null}
             </Section>
           </>
@@ -200,13 +202,16 @@ function Phases({ of, turn, passed }: { of: JobDurations; turn: Turn | null; pas
 }
 
 /** The two that are compared unless others are chosen: around the turn, or the newest two. */
-function pairOf(samples: Sample[], turn: Turn | null): [base: string | undefined, head: string | undefined] {
+function pairOf(all: Sample[], turn: Turn | null, passed: Set<string>): [base: string | undefined, head: string | undefined] {
+  const ended = all.filter(({ run }) => passed.has(run));
+  // One that failed ended early, and is no measure for the other.
+  const samples = ended.length > 1 ? ended : all;
   const at = turn ? samples.findIndex(({ run }) => run === turn.at.run.id) : -1;
   return at >= 0 && samples[at + 1] ? [samples[at + 1]!.attempt, samples[at]!.attempt] : [samples[1]?.attempt, samples[0]?.attempt];
 }
 
-function Pick({ repo, samples, turn }: { repo: string; samples: Sample[]; turn: Turn | null }) {
-  const [base, head] = pairOf(samples, turn);
+function Pick({ repo, samples, turn, passed }: { repo: string; samples: Sample[]; turn: Turn | null; passed: Set<string> }) {
+  const [base, head] = pairOf(samples, turn, passed);
   const near = samples.filter(({ attempt }, i) => i < MOST_ATTEMPTS || attempt === base || attempt === head);
   const several = samples.length > 1;
   const nameOf = ({ run, fence }: Sample) => `the attempt ${dateOf(samples.find((each) => each.run === run)!.created_ms)}${fence > 1 ? `, number ${fence}` : ""}`;

@@ -47,7 +47,7 @@ export function RunBars({ points, turn, label, warnOver }: { points: Point[]; tu
       </div>
       <figcaption aria-hidden="true" className="mt-1 flex flex-wrap justify-between border-t pt-1 pr-12 text-2xs text-faint">
         <span>{dateOf(points[0]!.run.created_ms)}</span>
-        {turn ? <span className="text-muted-foreground max-sm:order-last max-sm:w-full">{`${duration(turn.before)} until ${dateOf(turn.at.run.created_ms)}, then ${duration(turn.after)}`}</span> : <span>{cut ? "One bar is one run, the longest are cut" : "One bar is one run"}</span>}
+        {turn ? <span className="text-muted-foreground max-sm:order-last max-sm:w-full">{`${duration(turn.before)} until ${dateOf(turn.at.run.created_ms)}, then ${duration(turn.after)}${cut ? "; the longest bars are cut" : ""}`}</span> : <span>{cut ? "One bar is one run, the longest are cut" : "One bar is one run"}</span>}
         <span>{dateOf(points.at(-1)!.run.created_ms)}</span>
       </figcaption>
     </figure>

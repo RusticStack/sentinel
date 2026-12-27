@@ -34,7 +34,7 @@ export function addPast(state: World, { runs = 100, cells = 0 }: Past = {}) {
     const wait = (k: number) => (crowded ? 70 + 25 * k + 20 * noise(k) : 1.2 + 0.8 * noise(k));
     const change = i % 3 === 1;
     const broken = !change && i >= runs - 5;
-    const flaky = i % 17 === 9;
+    const flaky = i % 17 === 8;
     const fails = (name: string) => (name === "build" ? broken : name === "test" ? flaky : name === "lint" ? change && i % 25 === 4 : false);
     const jobs: HeldJob[] = [];
     let ended = 0;
