@@ -97,7 +97,8 @@ export function Timeline({ run, pipeline, steps, filter, length, live, open: fir
     >
       <div role="row" className={cn(COLUMNS, "@container sticky top-(--sticky-top) z-10 h-7 border-b bg-well text-2xs text-faint")}>
         <div role="columnheader" className="pl-(--gutter) max-md:sr-only">Job</div>
-        <div role="columnheader" aria-label="Timeline" className="h-full max-md:col-span-2 max-md:mx-(--gutter)">
+        <div role="columnheader" className="h-full max-md:col-span-2 max-md:mx-(--gutter)">
+          <span className="sr-only">Timeline</span>
           <Ruler {...axis} />
         </div>
         <div role="columnheader" className="pr-(--gutter) text-right max-md:sr-only">Time</div>
