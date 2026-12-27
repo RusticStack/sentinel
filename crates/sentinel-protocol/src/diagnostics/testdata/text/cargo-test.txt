@@ -1,0 +1,70 @@
+
+running 7 tests
+test tests::names_differ ... FAILED
+test tests::claims_once ... FAILED
+test tests::never_panics - should panic ... FAILED
+test tests::retry_after_failed_claim_works ... ok
+test tests::panics_as_it_should - should panic ... ok
+test tests::returns_an_error ... FAILED
+test tests::unwraps ... FAILED
+
+failures:
+
+---- tests::names_differ stdout ----
+
+thread 'tests::names_differ' (3154425) panicked at src/lib.rs:21:9:
+assertion `left == right` failed
+  left: "alpha\nbeta"
+ right: "alpha\ngamma"
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- tests::claims_once stdout ----
+
+thread 'tests::claims_once' (3154424) panicked at src/lib.rs:16:9:
+assertion `left == right` failed: claimed twice
+  left: 2
+ right: 1
+
+---- tests::never_panics stdout ----
+note: test did not panic as expected at src/lib.rs:38:8
+---- tests::returns_an_error stdout ----
+Error: "the lease is gone"
+
+---- tests::unwraps stdout ----
+
+thread 'tests::unwraps' (3154430) panicked at src/lib.rs:27:11:
+called `Result::unwrap()` on an `Err` value: "no lease"
+
+
+failures:
+    tests::claims_once
+    tests::names_differ
+    tests::never_panics
+    tests::returns_an_error
+    tests::unwraps
+
+test result: FAILED. 2 passed; 5 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+running 1 test
+test a_condition_holds ... FAILED
+
+failures:
+
+---- a_condition_holds stdout ----
+
+thread 'a_condition_holds' (3154432) panicked at tests/flow.rs:4:5:
+assertion failed: left < 2
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    a_condition_holds
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+

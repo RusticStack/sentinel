@@ -1,0 +1,85 @@
+[1m============================= test session starts ==============================[0m
+platform linux -- Python 3.12.3, pytest-9.2.0, pluggy-1.7.0
+rootdir: /workspace
+collected 7 items
+
+tests/test_claims.py [32m.[0m[31mF[0m[31mF[0m[31mF[0m[32m.[0m[31mF[0m[31mE[0m[31m                                             [100%][0m
+
+==================================== ERRORS ====================================
+[31m[1m________________________ ERROR at setup of test_fixture ________________________[0m
+
+    [0m[37m@pytest[39;49;00m.fixture[90m[39;49;00m
+    [94mdef[39;49;00m[90m [39;49;00m[92mbroken[39;49;00m():[90m[39;49;00m
+>       [94mraise[39;49;00m [96mValueError[39;49;00m([33m"[39;49;00m[33mfixture broke[39;49;00m[33m"[39;49;00m)[90m[39;49;00m
+[1m[31mE       ValueError: fixture broke[0m
+
+[1m[31mtests/test_claims.py[0m:31: ValueError
+=================================== FAILURES ===================================
+[31m[1m_______________________________ test_claims_once _______________________________[0m
+
+    [0m[94mdef[39;49;00m[90m [39;49;00m[92mtest_claims_once[39;49;00m():[90m[39;49;00m
+>       [94massert[39;49;00m claim([94m1[39;49;00m) == [94m1[39;49;00m, [33m"[39;49;00m[33mclaimed twice[39;49;00m[33m"[39;49;00m[90m[39;49;00m
+[1m[31mE       AssertionError: claimed twice[0m
+[1m[31mE       assert 2 == 1[0m
+[1m[31mE        +  where 2 = claim(1)[0m
+
+[1m[31mtests/test_claims.py[0m:13: AssertionError
+[31m[1m__________________________________ test_dicts __________________________________[0m
+
+    [0m[94mdef[39;49;00m[90m [39;49;00m[92mtest_dicts[39;49;00m():[90m[39;49;00m
+>       [94massert[39;49;00m {[33m"[39;49;00m[33mstate[39;49;00m[33m"[39;49;00m: [33m"[39;49;00m[33mqueued[39;49;00m[33m"[39;49;00m, [33m"[39;49;00m[33mattempt[39;49;00m[33m"[39;49;00m: [94m1[39;49;00m} == {[33m"[39;49;00m[33mstate[39;49;00m[33m"[39;49;00m: [33m"[39;49;00m[33mleased[39;49;00m[33m"[39;49;00m, [33m"[39;49;00m[33mattempt[39;49;00m[33m"[39;49;00m: [94m1[39;49;00m}[90m[39;49;00m
+[1m[31mE       AssertionError: assert {'state': 'qu... 'attempt': 1} == {'state': 'le... 'attempt': 1}[0m
+[1m[31mE         [0m
+[1m[31mE         Omitting 1 identical items, use -vv to show[0m
+[1m[31mE         Differing items:[0m
+[1m[31mE         [0m{[33m'[39;49;00m[33mstate[39;49;00m[33m'[39;49;00m: [33m'[39;49;00m[33mqueued[39;49;00m[33m'[39;49;00m}[90m[39;49;00m != [0m{[33m'[39;49;00m[33mstate[39;49;00m[33m'[39;49;00m: [33m'[39;49;00m[33mleased[39;49;00m[33m'[39;49;00m}[90m[39;49;00m[0m
+[1m[31mE         [0m
+[1m[31mE         Full diff: (-: missing in left side, +: extra in left side)[0m
+[1m[31mE         [0m[90m [39;49;00m {[90m[39;49;00m[0m
+[1m[31mE         [0m[91m-     'state': 'leased',[39;49;00m[90m[39;49;00m[0m
+[1m[31mE         [0m?               ^ ^^[90m[39;49;00m[0m
+[1m[31mE         [0m[92m+     'state': 'queued',[39;49;00m[90m[39;49;00m[0m
+[1m[31mE         [0m?               ^^ ^[90m[39;49;00m[0m
+[1m[31mE         [0m[90m [39;49;00m     'attempt': 1,[90m[39;49;00m[0m
+[1m[31mE         [0m[90m [39;49;00m }[90m[39;49;00m[0m
+
+[1m[31mtests/test_claims.py[0m:17: AssertionError
+[31m[1m_________________________________ test_raises __________________________________[0m
+
+    [0m[94mdef[39;49;00m[90m [39;49;00m[92mtest_raises[39;49;00m():[90m[39;49;00m
+>       [94mraise[39;49;00m [96mRuntimeError[39;49;00m([33m"[39;49;00m[33mno lease[39;49;00m[33m"[39;49;00m)[90m[39;49;00m
+[1m[31mE       RuntimeError: no lease[0m
+
+[1m[31mtests/test_claims.py[0m:21: RuntimeError
+[31m[1m________________________________ test_param[2] _________________________________[0m
+
+n = 2
+
+    [0m[37m@pytest[39;49;00m.mark.parametrize([33m"[39;49;00m[33mn[39;49;00m[33m"[39;49;00m, [[94m1[39;49;00m, [94m2[39;49;00m])[90m[39;49;00m
+    [94mdef[39;49;00m[90m [39;49;00m[92mtest_param[39;49;00m(n):[90m[39;49;00m
+>       [94massert[39;49;00m n == [94m1[39;49;00m[90m[39;49;00m
+[1m[31mE       assert 2 == 1[0m
+
+[1m[31mtests/test_claims.py[0m:26: AssertionError
+[36m[1m=========================== short test summary info ============================[0m
+[31mFAILED[0m tests/test_claims.py::[1mtest_claims_once[0m - AssertionError: claimed twice
+assert 2 == 1
+ +  where 2 = claim(1)
+[31mFAILED[0m tests/test_claims.py::[1mtest_dicts[0m - AssertionError: assert {'state': 'qu... 'attempt': 1} == {'state': 'le... 'attempt': 1}
+  
+  Omitting 1 identical items, use -vv to show
+  Differing items:
+  [0m{[33m'[39;49;00m[33mstate[39;49;00m[33m'[39;49;00m: [33m'[39;49;00m[33mqueued[39;49;00m[33m'[39;49;00m}[90m[39;49;00m != [0m{[33m'[39;49;00m[33mstate[39;49;00m[33m'[39;49;00m: [33m'[39;49;00m[33mleased[39;49;00m[33m'[39;49;00m}[90m[39;49;00m
+  
+  Full diff: (-: missing in left side, +: extra in left side)
+  [0m[90m [39;49;00m {[90m[39;49;00m
+  [0m[91m-     'state': 'leased',[39;49;00m[90m[39;49;00m
+  [0m?               ^ ^^[90m[39;49;00m
+  [0m[92m+     'state': 'queued',[39;49;00m[90m[39;49;00m
+  [0m?               ^^ ^[90m[39;49;00m
+  [0m[90m [39;49;00m     'attempt': 1,[90m[39;49;00m
+  [0m[90m [39;49;00m }[90m[39;49;00m
+[31mFAILED[0m tests/test_claims.py::[1mtest_raises[0m - RuntimeError: no lease
+[31mFAILED[0m tests/test_claims.py::[1mtest_param[2][0m - assert 2 == 1
+[31mERROR[0m tests/test_claims.py::[1mtest_fixture[0m - ValueError: fixture broke
+[31m===================== [31m[1m4 failed[0m, [32m2 passed[0m, [31m[1m1 error[0m[31m in 0.03s[0m[31m =====================[0m
