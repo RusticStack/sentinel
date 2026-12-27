@@ -7,5 +7,5 @@
     "typecheck": "pnpm -r typecheck",
     "test:unit": "pnpm -r test:unit"
   },
-  "packageManager": "pnpm@12.15.0"
+  "packageManager": "pnpm@12.30.1"
 }
