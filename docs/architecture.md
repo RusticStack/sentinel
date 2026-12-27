@@ -98,7 +98,7 @@ Secret values are sealed with the master key, each bound to the row that owns it
 | Worker and controller | TLS 1.3 with both certificates pinned by fingerprint. A worker reaches only the attempts it holds |
 | Secrets and jobs | Only a run whose event was authenticated when it came in receives them, over the link, after the acknowledgement. They are redacted from output before it touches a disk |
 
-A container shares the host's kernel, so it holds back mistakes, not an attacker. That is why pull requests from forks do not run. [Security](../SECURITY.md) lists what is protected and what is not.
+A container shares the host's kernel, so it holds back mistakes, not an attacker. That is why pull requests from forks do not run. The same goes for a container's disk limit: the worker measures what a job has written and stops it, and a job that means to can still fill the machine's disk. The disk of a microVM has a fixed size. [Security](../SECURITY.md) lists what is protected and what is not.
 ## Caches
 
 The speed of a warm run comes from here: toolchain images, Git mirrors, dependency and compiler caches stay on the worker's own disk, and a job waits a bounded time for a worker that already has its image.
