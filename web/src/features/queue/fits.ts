@@ -45,6 +45,8 @@ export function fitOf({ connected, draining, capacity, free }: Pick<Worker, "con
   const small = short(capacity);
   if (small.length) return { is: "small", text: `${small.join(" and ")} short` };
   if (draining) return { is: "away", text: "Draining" };
+  // Left out where the rest of the machine is in use by somebody the reader is not to know of.
+  if (!free) return { is: "fits", text: "Large enough" };
   const taken = short(free);
   return taken.length ? { is: "busy", text: `Busy, ${taken.join(" and ")} short now` } : { is: "fits", text: "Has room" };
 }

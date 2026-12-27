@@ -18,7 +18,7 @@ const { origin, stop } = await serving(4390, { SENTINEL_API: "" });
 /** @param {RequestInit} [init] */
 const ask = (/** @type {string} */ address, init) => fetch(origin + address, { signal: AbortSignal.timeout(30_000), ...init });
 try {
-  const cookie = "__Host-sentinel_session=fake";
+  const cookie = "__Host-sentinel_session=fake; sentinel-scope=*";
   const run = "run_019b4c7e-0002-7000-8000-000000015838";
   const attempt = "att_019b4c7e-0022-7000-8000-000000174218";
   // Everything that a platform administrator who also administers the organization is sent.

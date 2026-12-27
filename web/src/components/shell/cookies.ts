@@ -3,8 +3,10 @@ export type Theme = "system" | "light" | "dark";
 export const THEME_COOKIE = "sentinel-theme";
 export const themeOf = (value: string | undefined): Theme => (value === "light" || value === "dark" ? value : "system");
 
-/** The organization that Overview, Runs, Queue, Workers and History are about; without it, all of the reader's. */
+/** The organization that Overview, Runs, Queue, Workers and History are about, or `EVERY`. */
 export const SCOPE_COOKIE = "sentinel-scope";
+/** No organization can have this name. */
+export const EVERY = "*";
 /** "collapsed", or nothing. */
 export const SIDEBAR_COOKIE = "sentinel-sidebar";
 

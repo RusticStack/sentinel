@@ -78,7 +78,7 @@ try {
         await fake("reset");
         await shot.before?.();
         const context = await browser.newContext({ viewport: { width, height: width === 360 ? 740 : 900 }, colorScheme: theme });
-        if (!shot.signedOut) await context.addCookies([{ name: "__Host-sentinel_session", value: "fake", url: "https://127.0.0.1", secure: true }]);
+        if (!shot.signedOut) await context.addCookies([{ name: "sentinel-scope", value: "*", url: "http://127.0.0.1" }, { name: "__Host-sentinel_session", value: "fake", url: "https://127.0.0.1", secure: true }]);
         for (const [name, value] of Object.entries(shot.cookies ?? {})) await context.addCookies([{ name, value: encodeURIComponent(value), url: origin }]);
         const page = await context.newPage();
         page.on("console", (message) => message.type() === "error" && console.log(name, theme, width, message.text()));

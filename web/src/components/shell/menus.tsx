@@ -6,7 +6,7 @@ import { explain, post } from "@/api/browser";
 import { Building2Icon, ChevronsUpDownIcon, KeyboardIcon, LinkIcon, LogOutIcon, MonitorIcon, MoonIcon, SunIcon, UserIcon } from "@/components/ui/icons";
 import { MenuButton } from "@/components/ui/menu-button";
 import { toast } from "@/components/form/messages";
-import { remember, SCOPE_COOKIE, type Theme, THEME_COOKIE } from "./cookies";
+import { EVERY, remember, SCOPE_COOKIE, type Theme, THEME_COOKIE } from "./cookies";
 import { show } from "./open";
 import { ROW, WORDS } from "./sidebar-live";
 
@@ -16,8 +16,6 @@ export function chooseTheme(theme: Theme) {
   remember(THEME_COOKIE, theme);
 }
 export const chosenTheme = (): Theme => (document.documentElement.classList.contains("dark") ? "dark" : document.documentElement.classList.contains("light") ? "light" : "system");
-
-const ALL = "";
 
 /** Sets what Overview, Runs, Queue, Workers and History are about. */
 export function ScopeMenu({ all, one }: { all: { slug: string; role: string }[]; one: string | null }) {
@@ -30,9 +28,9 @@ export function ScopeMenu({ all, one }: { all: { slug: string; role: string }[];
       items={[
         {
           choice: "Show the work of",
-          value: one ?? ALL,
+          value: one ?? EVERY,
           closes: true,
-          options: [{ value: ALL, label: "All organizations" }, ...all.map(({ slug, role }) => ({ value: slug, label: slug, hint: role }))],
+          options: [{ value: EVERY, label: "All organizations" }, ...all.map(({ slug, role }) => ({ value: slug, label: slug, hint: role }))],
           onChange: (slug) => {
             remember(SCOPE_COOKIE, slug);
             router.refresh();

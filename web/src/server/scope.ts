@@ -2,7 +2,7 @@ import "server-only";
 import { cookies } from "next/headers";
 import { cache } from "react";
 import type { Tenant } from "@/api/types";
-import { SCOPE_COOKIE } from "@/components/shell/cookies";
+import { EVERY, SCOPE_COOKIE } from "@/components/shell/cookies";
 import { session } from "./controller";
 
 export interface Scope {
@@ -16,11 +16,15 @@ export interface Scope {
   chosen: string[];
 }
 
-/** What the reader chose in the sidebar. A choice that is no longer theirs counts as none. */
+/**
+ * What the reader chose in the sidebar of this browser. Without a choice, or with one that is no longer theirs, it is one
+ * organization and never all: who looks over their shoulder must not learn of the others.
+ */
 export const scope = cache(async (): Promise<Scope> => {
   const [current, jar] = await Promise.all([session(), cookies()]);
   const all = current.ok ? current.value.tenants : [];
   const wanted = jar.get(SCOPE_COOKIE)?.value;
-  const one = all.length === 1 ? all[0]!.slug : (all.find(({ slug }) => slug === wanted)?.slug ?? null);
+  const first = all.find(({ slug }) => slug === wanted) ?? all.find(({ kind }) => kind === "personal") ?? all[0];
+  const one = all.length > 1 && wanted === EVERY ? null : (first?.slug ?? null);
   return { all, one, narrow: all.length > 1 ? one : null, chosen: one ? [one] : all.map(({ slug }) => slug) };
 });

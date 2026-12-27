@@ -35,6 +35,8 @@ test("a worker fits, is busy, is too small, or cannot take work", () => {
   assert.deepEqual(fitOf(worker(size(8, 16, 10)), size(1, 1, 30)), { is: "small", text: "20 GiB of disk short" });
   assert.equal(fitOf(worker(size(8, 16), undefined, { draining: true }), size(1, 1)).text, "Draining");
   assert.equal(fitOf(worker(size(8, 16), undefined, { connected: false }), size(1, 1)).text, "Offline");
+  // How much others use of it is not said to everybody.
+  assert.deepEqual(fitOf({ ...worker(size(8, 16)), free: undefined }, size(4, 4)), { is: "fits", text: "Large enough" });
   // A size that was not reported is not a size of nothing.
   assert.equal(fitOf(worker(undefined), size(1, 1)).text, "Its size is not known yet");
 });

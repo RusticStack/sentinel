@@ -22,7 +22,7 @@ export const test = base.extend<Fixtures>({
       const fake: Fake = async (what, body = {}) => (await request.post(`/__fake/${what}`, { data: body })).json();
       await fake("reset");
       if (signedIn) {
-        await context.addCookies([{ name: "__Host-sentinel_session", value: "fake", url: baseURL!.replace("http:", "https:"), secure: true, httpOnly: true, sameSite: "Strict" }]);
+        await context.addCookies([{ name: "sentinel-scope", value: "*", url: baseURL! }, { name: "__Host-sentinel_session", value: "fake", url: baseURL!.replace("http:", "https:"), secure: true, httpOnly: true, sameSite: "Strict" }]);
       }
       await use(fake);
     },

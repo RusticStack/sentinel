@@ -22,7 +22,7 @@ test("the frame stands although the sidebar's reads fail", async ({ page, fake }
   await fake("break", { match: "/api/v1/workers", times: 99 });
   await page.goto("/runs");
   await expect(page.locator("main li[data-run]").first()).toBeVisible();
-  await expect(page.getByText("Cores busy")).toHaveCount(0);
+  await expect(page.getByText("Cores you use")).toHaveCount(0);
   await expect(page.getByRole("list", { name: "Repositories" })).toHaveCount(0);
 });
 
@@ -79,6 +79,39 @@ test("one organization can be chosen, and the pages follow", async ({ page }) =>
   await expect(scope).toHaveText(/^acme/);
   await expect(page.locator("main li[data-run]").filter({ hasText: "dotfiles" })).toHaveCount(0);
   await expect(page.getByRole("complementary", { name: "Sidebar" }).getByRole("link", { name: "Settings" })).toHaveAttribute("href", "/organizations/acme");
+});
+
+test("a browser starts with one organization, and names the others only in the open menu", async ({ page, context }) => {
+  await context.clearCookies({ name: "sentinel-scope" });
+  await page.goto("/");
+  const bar = page.getByRole("complementary", { name: "Sidebar" });
+  const scope = bar.getByRole("button", { name: "dana choose an organization" });
+  await expect(scope).toBeVisible();
+  await expect(bar.getByRole("link", { name: /dotfiles/ })).toBeVisible();
+  await expect(page.locator("body")).not.toHaveText(/acme|storefront/, { useInnerText: true });
+  await expect(page).not.toHaveTitle(/acme/);
+  await listening(page);
+  await scope.click();
+  await page.getByRole("menuitemradio", { name: "acme" }).click();
+  await expect(bar.getByRole("link", { name: /storefront-web/ })).toBeVisible();
+  // It is remembered, and so is the choice of all.
+  await page.goto("/runs");
+  await bar.getByRole("button", { name: "acme choose an organization" }).click();
+  await page.getByRole("menuitemradio", { name: "All organizations" }).click();
+  await expect(bar.getByRole("button", { name: "All organizations, choose one" })).toBeVisible();
+  await page.reload();
+  await expect(bar.getByRole("button", { name: "All organizations, choose one" })).toBeVisible();
+});
+
+test("the cores in use are the reader's own, except for a platform administrator", async ({ page, fake }) => {
+  await page.goto("/");
+  const bar = page.getByRole("complementary", { name: "Sidebar" });
+  await expect(bar.getByText("Cores you use")).toBeVisible();
+  await expect(page.getByRole("region", { name: "Workers" })).toContainText(/Your jobs use \d+ of \d+ cores/);
+  await fake("office", { admin: true, platform: true });
+  await page.reload();
+  await expect(bar.getByText("Cores busy")).toBeVisible();
+  await expect(page.getByRole("region", { name: "Workers" })).toContainText(/\d+ of \d+ cores busy/);
 });
 
 test("Ctrl K jumps to runs, places and what the controller finds", async ({ page, fake }) => {

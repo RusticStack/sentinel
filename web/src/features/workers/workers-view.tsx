@@ -242,8 +242,8 @@ function Cores({ of, largest }: { of: Machine; largest: number }) {
 
 /** Whether there is room: the largest job that could start this moment. */
 function Capacity({ machines }: { machines: Machine[] }) {
-  const open = machines.filter((machine) => isWorking(machine) && standingOf(machine) === "ready" && machine.work);
-  const best = open.toSorted((a, b) => b.work!.free.cpu_millis - a.work!.free.cpu_millis)[0]?.work;
+  const open = machines.flatMap((machine) => (isWorking(machine) && standingOf(machine) === "ready" && machine.work?.free ? [{ name: machine.name, free: machine.work.free }] : []));
+  const best = open.toSorted((a, b) => b.free.cpu_millis - a.free.cpu_millis)[0];
   if (!best) return "No worker takes new jobs at the moment.";
   const cores = Math.floor(best.free.cpu_millis / 1000);
   return cores ? `The largest job that could start now has ${count(cores, "core")} and ${bytes(best.free.memory_bytes)} of memory, on ${best.name}.` : "Every core is taken: the next job waits for one to end.";
