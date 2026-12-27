@@ -3,11 +3,16 @@ import { notFound } from "next/navigation";
 import { cache } from "react";
 import { type RunDetails, runDetailsPath } from "@/api/aggregate";
 import type { RunSnapshot } from "@/api/types";
-import { RunView } from "@/features/runs/run-view";
+import { type Late, RunView } from "@/components/run/run-view";
+import { TopBar } from "@/components/shell/top-bar";
+import { readExcerpt } from "@/features/runs/excerpt";
+import { failureGroups } from "@/features/runs/failures";
+import { titleOf } from "@/features/runs/names";
+import { shortId } from "@/lib/format";
+import { runsHref } from "@/lib/routes";
+import { stateLabel } from "@/lib/states";
 import { read, readAggregate, required } from "@/server/controller";
 import { Problem } from "@/ui/load";
-import { stateLabel } from "@/lib/states";
-import { shortId } from "@/lib/format";
 
 /** Without `since` the controller answers at once, and with the version the browser goes on from. */
 const readRun = cache((id: string) => {
@@ -16,22 +21,39 @@ const readRun = cache((id: string) => {
 });
 
 export async function generateMetadata({ params }: PageProps<"/runs/[id]">): Promise<Metadata> {
-  const { id } = await params;
-  const run = await readRun(id);
-  return { title: run.ok ? `${stateLabel(run.value.run.state)}: run ${shortId(id).slice(4)}` : "Run" };
+  const run = await readRun((await params).id);
+  return { title: run.ok ? `${stateLabel(run.value.run.state)}: ${titleOf(run.value.run)}` : "Run" };
+}
+
+/**
+ * How long the page waits for what stands beside the run. These reads mostly take a few milliseconds, and a page that is
+ * whole when it comes does not move. What takes longer is sent after it, into a place that is kept for it.
+ */
+const PATIENCE_MS = 250;
+
+async function late<T>(reading: Promise<T>): Promise<Late<T>> {
+  let timer: ReturnType<typeof setTimeout>;
+  const patience = new Promise<null>((resolve) => (timer = setTimeout(resolve, PATIENCE_MS, null)));
+  const now = await Promise.race([reading, patience]).finally(() => clearTimeout(timer));
+  return now === null ? { now, later: reading } : { now, later: null };
 }
 
 export default async function RunPage({ params }: PageProps<"/runs/[id]">) {
   const { id } = await params;
+  const details = late(readAggregate<RunDetails>(runDetailsPath(id)));
   const run = await readRun(id);
   if (!run.ok) {
     return (
-      <main id="main" className="mx-auto max-w-page px-4 lg:px-6 py-6">
-        <h1 className="mb-4 text-title">Run {shortId(id).slice(4)}</h1>
-        <Problem fault={run.error} what="this run" />
-      </main>
+      <>
+        <TopBar trail={[{ label: "Runs", href: runsHref() }]} page={shortId(id)} />
+        <div className="px-(--gutter) py-5">
+          <h1 className="mb-4 text-xl">Run {shortId(id).slice(4)}</h1>
+          <Problem fault={run.error} what="this run" />
+        </div>
+      </>
     );
   }
-  // Not awaited: the run itself shows at once and its details stream in behind it.
-  return <RunView key={id} initial={run.value} details={readAggregate<RunDetails>(runDetailsPath(id))} />;
+  const reason = run.value.finished ? failureGroups(run.value.run.jobs)[0]?.reason : null;
+  const excerpt = reason ? late(readExcerpt(read, reason).then((lines) => ({ lines }))) : null;
+  return <RunView key={id} initial={run.value} details={await details} excerpt={excerpt && reason ? { ...(await excerpt), of: reason.attempt } : null} />;
 }

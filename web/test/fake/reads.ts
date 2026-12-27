@@ -212,13 +212,12 @@ export function read(state: World, books: Office, { method, parts, query, body, 
     return ok(outline(log, a, jobOf(a)?.job, Math.min(2000, Math.max(16, Number(query.get("points") ?? 512)))));
   }
   if (area === "attempts" && b === "source") {
-    const [path, line, around] = [query.get("path") ?? "", Number(query.get("line")), Math.min(20, Number(query.get("around") ?? 5))];
-    const lines = state.files.get(path);
     const found = jobOf(a);
-    const named = found && reasonOf(state, found.job);
-    if (!found || !lines || named?.path !== path || named.line !== line || line > lines.length) return no(404, "not_found", "not found");
-    const first_line = Math.max(1, line - around);
-    return ok({ attempt: a, sha: found.run.sha, path, line, first_line, lines: lines.slice(first_line - 1, line + around).map((text) => text.slice(0, 512)), total_lines: lines.length });
+    const { path, line } = (found && reasonOf(state, found.job)) ?? {};
+    const lines = path && state.files.get(path);
+    if (!found || !path || !line || !lines || line > lines.length) return no(404, "not_found", "the attempt's failure names no file and line of its commit");
+    const first_line = Math.max(1, line - 5);
+    return ok({ attempt: a, sha: found.run.sha, path, line, first_line, lines: lines.slice(first_line - 1, line + 5).map((text) => text.slice(0, 512)), total_lines: lines.length });
   }
   return false;
 }

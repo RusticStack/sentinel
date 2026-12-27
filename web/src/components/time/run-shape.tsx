@@ -1,15 +1,14 @@
 import { now } from "@/lib/now";
-import type { Look } from "@/lib/states";
 import { cn } from "@/lib/utils";
 import { place } from "./axis";
 import { busyAtOnce, type Lane, outline, WAIT_MS } from "./lanes";
+import { isBad } from "./rows";
 import { RunningBar } from "./running-bar";
 
 const MOST_LANES = 8;
 const BINS = 96;
 const SIZES = { sm: { bar: 2, gap: 1, tall: 16 }, md: { bar: 3, gap: 2, tall: 24 } };
 
-const isBad = (look: Look) => look === "failed" || look === "timed-out" || look === "infra";
 const isOpen = (lane: Lane) => lane.start !== null && lane.end === null && (lane.look === "running" || lane.look === "preparing");
 
 /**
@@ -27,7 +26,7 @@ export function RunShape({ lanes, axis, usual, since, size = "md", className }: 
   return (
     <span aria-hidden="true" className={cn("relative block w-full", className)} style={{ height }} suppressHydrationWarning>
       {usual !== null && usual <= axis ? <span className="absolute -inset-y-1 w-px bg-line-strong" style={{ left: place(usual, axis) }} /> : null}
-      {drawn.length === 0 ? <span className="dotted-line absolute inset-0" /> : many ? <Silhouette lanes={drawn} axis={axis} until={elapsed} /> : <Lanes lanes={drawn} axis={axis} bar={bar} gap={gap} height={height} least={axis / (size === "sm" ? 64 : 180)} />}
+      {drawn.length === 0 ? <span className="dotted-line absolute inset-0" /> : many ? <Silhouette lanes={drawn} axis={axis} since={since} /> : <Lanes lanes={drawn} axis={axis} bar={bar} gap={gap} height={height} least={axis / (size === "sm" ? 64 : 180)} />}
       {since && !many
         ? drawn.map((lane, i) =>
             isOpen(lane) && lane.start! < axis ? (
@@ -68,7 +67,9 @@ function Lanes({ lanes, axis, bar, gap, height, least }: { lanes: Lane[]; axis: 
   );
 }
 
-function Silhouette({ lanes, axis, until }: { lanes: Lane[]; axis: number; until: number }) {
+/** How many lanes were busy at once, over the whole of its box. */
+export function Silhouette({ lanes, axis, since }: { lanes: Lane[]; axis: number; /** While some of them go on. */ since?: number | null }) {
+  const until = since ? now() - since : 0;
   const counts = busyAtOnce(lanes, axis, BINS, until, (lane) => isBad(lane.look));
   const highest = Math.max(1, ...counts.rest.map((n, i) => n + counts.apart[i]!));
   return (

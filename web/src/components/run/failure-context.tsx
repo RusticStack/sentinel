@@ -1,0 +1,85 @@
+import type { ReactNode } from "react";
+import type { RunDetails } from "@/api/aggregate";
+import type { Run, RunSummary } from "@/api/types";
+import { Ago } from "@/components/time";
+import { Link } from "@/components/ui/link";
+import { Skeleton } from "@/components/ui/skeleton";
+import { count, refName, shortSha } from "@/lib/format";
+import { runHref } from "@/lib/routes";
+import { isFailure } from "@/lib/states";
+
+/** What other runs say about a failure: whether the test is known to flake, and since when it fails. */
+export function FailureContext({ run, test, details }: { run: Run; test: string | null; details: RunDetails | null }) {
+  const flaky = details && test ? flakiness(details, test) : null;
+  const since = details ? sinceWhen(run, details) : null;
+  return (
+    <>
+      {details ? null : test ? <Waiting title="Is it flaky?" /> : null}
+      {flaky ? <Item title="Is it flaky?">{flaky}</Item> : null}
+      {details ? null : <Waiting title="Since when" />}
+      {since?.length ? (
+        <Item title="Since when">
+          {since.map((said, i) => (
+            <span key={i} className="block">
+              {said}
+            </span>
+          ))}
+        </Item>
+      ) : null}
+    </>
+  );
+}
+
+const Item = ({ title, children }: { title: string; children: ReactNode }) => (
+  <div>
+    <h3 className="font-medium">{title}</h3>
+    <p className="mt-1 text-muted-foreground">{children}</p>
+  </div>
+);
+
+const Waiting = ({ title }: { title: string }) => (
+  <div>
+    <h3 className="font-medium">{title}</h3>
+    <div className="mt-1 flex h-9 flex-col justify-around py-1">
+      <Skeleton className="h-2 w-4/5 bg-fail-line" />
+      <Skeleton className="h-2 w-3/5 bg-fail-line" />
+    </div>
+  </div>
+);
+
+function flakiness({ flaky }: RunDetails, test: string): ReactNode {
+  if (!flaky) return null;
+  if (!flaky.ok) return "The flaky tests could not be read.";
+  const { window, tests, truncated } = flaky.value;
+  const known = tests.find(({ name }) => name === test);
+  if (known) return `Sometimes. On ${known.flakes} of ${count(known.commits, "commit")} in the last ${window.days} days it failed and then passed.`;
+  return window.rows && !truncated ? `Not that we know. It is none of the flaky tests of the last ${window.days} days.` : null;
+}
+
+const To = ({ run, children }: { run: RunSummary; children: ReactNode }) => (
+  <Link href={runHref(run.id)} className="text-foreground underline decoration-muted-foreground/50 underline-offset-3 hover:decoration-foreground">
+    {children}
+  </Link>
+);
+
+function sinceWhen(run: Run, { recent, passed }: RunDetails): ReactNode[] {
+  const said: ReactNode[] = [];
+  const of = run.pr === null ? "branch" : "pull request";
+  if (recent.ok && (run.pr !== null || run.ref !== null)) {
+    const own = recent.value.runs.filter(({ id, state, pr }) => id !== run.id && (pr === run.pr) && (state === "passed" || isFailure(state)));
+    const newer = own.find(({ created_ms, state }) => created_ms > run.created_ms && state === "passed");
+    const older = own.filter(({ created_ms }) => created_ms < run.created_ms);
+    const first = older.findIndex(({ state }) => state === "passed");
+    const before = first < 0 ? older.length : first;
+    if (newer) said.push(<>A newer run <To run={newer}>passed</To> <Ago ms={newer.created_ms} />.</>);
+    if (before) said.push(before === 1 ? `The run before it failed too.` : `The ${before} runs before it failed too.`);
+    if (first >= 0) said.push(before ? <>The last to pass <To run={older[first]!}>ran</To> <Ago ms={older[first]!.created_ms} />.</> : <>The run before it <To run={older[first]!}>passed</To> <Ago ms={older[first]!.created_ms} />.</>);
+    else if (!before && recent.value.next === null) said.push(`This is the first run of this ${of}.`);
+  }
+  if (run.pr !== null && run.ref !== null && passed?.ok) {
+    // Runs of pull requests into the branch are listed under it too, and say nothing about it.
+    const main = passed.value.runs.find(({ pr }) => pr === null);
+    if (main) said.push(<><span className="font-mono">{refName(run.ref)}</span> last <To run={main}>passed</To> at <span className="font-mono">{shortSha(main.sha)}</span>, <Ago ms={main.created_ms} />.</>);
+  }
+  return said;
+}
