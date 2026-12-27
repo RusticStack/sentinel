@@ -239,11 +239,13 @@ fn a_running_controller_is_set_up_and_changed_without_a_stop() {
     server.ok(&["upgrade", "check"], "");
     server.ok(&["diagnostics"], "");
 
+    let copy = server.root.path().join("old.key");
     let key = admin(
         &server.data(),
-        &["key", "rotate", "--backup", "/nowhere"],
+        &["key", "rotate", "--backup", copy.to_str().unwrap()],
         "",
     );
+    assert!(!copy.exists());
     assert_eq!(key.status.code(), Some(2));
     assert!(
         said(&key.stderr).contains("stop sentinel-server first"),

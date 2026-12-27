@@ -295,6 +295,64 @@ fn an_upgrade_keeps_the_data_and_goes_back_when_it_does_not_work_and_data_outliv
     assert!(admins());
 }
 
+#[test]
+#[ignore = "needs rootless Podman: SENTINEL_PODMAN_TESTS=1"]
+fn root_restores_and_changes_the_key_as_the_owner_of_the_data() {
+    let machine = machine();
+    let installed = machine.sh(INSTALL);
+    assert_eq!(installed.code, Some(0), "{}", installed.text);
+    machine.ok("printf 'correct horse battery staple' | sentinel admin bootstrap --username root");
+    machine.ok("install -d -m 700 -o sentinel -g sentinel /srv/backup \
+         && sentinel admin backup create --to /srv/backup \
+         && systemctl stop sentinel-server.service");
+    let foreign = || machine.ok("find /var/lib/sentinel ! -user sentinel");
+
+    // The key goes where only root can write.
+    machine.ok("install -d -m 700 /root/keys && cp /var/lib/sentinel/master.key /root/keys/now");
+    machine.ok("sentinel admin key rotate --backup /root/keys/old");
+    machine.ok("cmp /root/keys/old /root/keys/now");
+    machine.ok("sentinel admin key reseal --retire --backup /root/keys/both");
+    assert_eq!(
+        machine.ok("stat -c '%U %a' /root/keys/old /root/keys/both"),
+        "root 600\nroot 600\n"
+    );
+    let inside = machine.sh("sentinel admin key rotate --backup /var/lib/sentinel/old");
+    assert_eq!(inside.code, Some(2), "{}", inside.text);
+    assert_eq!(foreign(), "");
+
+    // A backup only root can read.
+    machine.ok("mkdir /root/backup && mv /srv/backup /root/backup/taken \
+         && chown -R root:root /root/backup && chmod -R go= /root/backup");
+    let restore = "sentinel admin restore --from /root/backup/taken --key /root/keys/now 2>&1";
+    machine.ok("mv /var/lib/sentinel /var/lib/broken && install -d -m 700 /var/lib/sentinel");
+    let of_root = machine.sh(restore);
+    assert_eq!(of_root.code, Some(2), "{}", of_root.text);
+    assert!(of_root.text.contains("belongs to root"), "{}", of_root.text);
+    machine.ok("chown sentinel:sentinel /var/lib/sentinel && chmod o+w /var/lib");
+    let exchangeable = machine.sh(restore);
+    assert_eq!(exchangeable.code, Some(2), "{}", exchangeable.text);
+    assert!(
+        exchangeable.text.contains("could be exchanged"),
+        "{}",
+        exchangeable.text
+    );
+    machine.ok("chmod o-w /var/lib");
+    assert_eq!(machine.ok("ls -A /var/lib/sentinel"), "");
+
+    // The owner cannot have its place taken: what it is not allowed to do, root does not do for it.
+    machine.ok("touch /root/target && ln -s /root/target /var/lib/sentinel/master.key");
+    machine.ok(restore);
+    assert_eq!(machine.ok("cat /root/target"), "");
+    assert_eq!(foreign(), "");
+    machine.ok("cmp /var/lib/sentinel/master.key /root/keys/now");
+    machine.ok("systemctl start sentinel-server.service");
+    assert!(
+        machine
+            .ok("sentinel admin status")
+            .contains("active super admins: 1")
+    );
+}
+
 /// The checks nobody asked a machine about.
 #[test]
 fn the_units_run_what_the_installer_puts_in_place() {

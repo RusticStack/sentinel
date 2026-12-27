@@ -120,6 +120,73 @@ impl Drop for KeyBytes {
     }
 }
 
+/// The file a key file is copied to before it changes. It is open before the caller gives up the rights it takes to
+/// write there.
+pub struct KeyBackup {
+    file: std::fs::File,
+    path: std::path::PathBuf,
+    #[cfg(unix)]
+    dir: std::fs::File,
+    written: bool,
+}
+
+impl KeyBackup {
+    /// An empty file is taken over: an attempt that failed may have left it.
+    pub fn create(path: &Path) -> Result<KeyBackup, SealError> {
+        const REFUSED: SealError = SealError::Key("cannot create key backup");
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            let flags = rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK;
+            options.mode(0o600).custom_flags(flags.bits() as i32);
+        }
+        let file = options.open(path).map_err(|_| REFUSED)?;
+        let meta = file.metadata().map_err(|_| REFUSED)?;
+        if !meta.is_file() || meta.len() != 0 {
+            return Err(SealError::Key("the key backup exists already"));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if meta.mode() & 0o077 != 0 || meta.uid() != rustix::process::geteuid().as_raw() {
+                return Err(SealError::Key("the key backup exists already"));
+            }
+        }
+        Ok(KeyBackup {
+            file,
+            path: path.to_owned(),
+            #[cfg(unix)]
+            dir: std::fs::File::open(path.parent().unwrap_or(Path::new(".")))
+                .map_err(|_| REFUSED)?,
+            written: false,
+        })
+    }
+
+    fn write(mut self, bytes: &KeyBytes) -> Result<(), SealError> {
+        self.file
+            .write_all(&bytes.0)
+            .and_then(|()| self.file.sync_all())
+            .map_err(|_| SealError::Key("cannot write key backup"))?;
+        self.written = true;
+        #[cfg(unix)]
+        self.dir
+            .sync_all()
+            .map_err(|_| SealError::Key("cannot sync key backup directory"))?;
+        Ok(())
+    }
+}
+
+impl Drop for KeyBackup {
+    fn drop(&mut self) {
+        // Without the right to remove it, an empty file stays, which the next attempt takes over.
+        if !self.written {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
 impl Key {
     pub fn load(path: &Path) -> Result<Key, SealError> {
         let bytes = read_key_file(path)?;
@@ -203,12 +270,16 @@ impl Key {
         Ok(())
     }
 
+    /// Writes the same key file elsewhere, in place of one that is there.
+    pub fn save(&self, path: &Path) -> Result<(), SealError> {
+        let staged = pending_path(path, self.active);
+        clear_pending(&staged)?;
+        replace(path, &staged, &self.encode())
+    }
+
     /// Keeps every earlier key, so what they sealed still opens: an exposed key is out of use only after a reseal and
     /// `retire`. The controller must be stopped, or it goes on sealing under the key it has in memory.
-    pub fn rotate(path: &Path, backup: &Path) -> Result<u32, SealError> {
-        if backup == path {
-            return Err(SealError::Key("the backup must be a different file"));
-        }
+    pub fn rotate(path: &Path, backup: KeyBackup) -> Result<u32, SealError> {
         let old = read_key_file(path)?;
         let mut key = Self::decode(&old.0)?;
         if key.keys.len() == MAX_KEYS {
@@ -222,8 +293,7 @@ impl Key {
         let new_id = key.active + 1;
         let staged = pending_path(path, new_id);
         clear_pending(&staged)?;
-        write_private(backup, &old.0).map_err(|_| SealError::Key("cannot create key backup"))?;
-        sync_parent(backup).map_err(|_| SealError::Key("cannot sync key backup directory"))?;
+        backup.write(&old)?;
         let mut fresh = [0u8; KEY_LEN];
         getrandom::fill(&mut fresh).expect("operating system entropy");
         let mut keys = std::mem::take(&mut key.keys);
@@ -236,10 +306,7 @@ impl Key {
 
     /// Drops every key but the active one. The caller has made sure that no stored value needs them; older database
     /// snapshots then open only with `backup`.
-    pub fn retire(path: &Path, backup: &Path) -> Result<usize, SealError> {
-        if backup == path {
-            return Err(SealError::Key("the backup must be a different file"));
-        }
+    pub fn retire(path: &Path, backup: KeyBackup) -> Result<usize, SealError> {
         let old = read_key_file(path)?;
         let mut key = Self::decode(&old.0)?;
         let retired = key.keys.len() - 1;
@@ -248,8 +315,7 @@ impl Key {
         }
         let staged = pending_path(path, key.active);
         clear_pending(&staged)?;
-        write_private(backup, &old.0).map_err(|_| SealError::Key("cannot create key backup"))?;
-        sync_parent(backup).map_err(|_| SealError::Key("cannot sync key backup directory"))?;
+        backup.write(&old)?;
         let mut keys = std::mem::take(&mut key.keys);
         let active = keys.pop().expect("an active key");
         for (_, retired) in &mut keys {
@@ -433,6 +499,10 @@ mod tests {
     use super::*;
     use std::assert_matches;
 
+    fn backup_to(path: &Path) -> KeyBackup {
+        KeyBackup::create(path).unwrap()
+    }
+
     fn scratch() -> tempfile::TempDir {
         tempfile::tempdir().unwrap()
     }
@@ -476,7 +546,7 @@ mod tests {
         assert_ne!(first, *Key::load(&other_path).unwrap().link_key());
         let epoch = key.active_id();
         assert_eq!(
-            Key::rotate(&path, &dir.path().join("backup")).unwrap(),
+            Key::rotate(&path, backup_to(&dir.path().join("backup"))).unwrap(),
             epoch + 1
         );
         let rotated = Key::load(&path).unwrap();
@@ -541,7 +611,7 @@ mod tests {
         Key::create(&path).unwrap();
         let old = Key::load(&path).unwrap();
         let before = old.seal(b"tenant/repo/name/version", b"before");
-        assert_eq!(Key::rotate(&path, &backup).unwrap(), 2);
+        assert_eq!(Key::rotate(&path, backup_to(&backup)).unwrap(), 2);
         let current = Key::load(&path).unwrap();
         assert_eq!(
             current.open(b"tenant/repo/name/version", &before).unwrap(),
@@ -564,8 +634,8 @@ mod tests {
             Err(SealError::Unsealable)
         );
         assert_eq!(
-            Key::rotate(&path, &backup),
-            Err(SealError::Key("cannot create key backup"))
+            KeyBackup::create(&backup).err(),
+            Some(SealError::Key("the key backup exists already"))
         );
         let mut swapped = after.clone();
         swapped[4] = 1;
@@ -635,7 +705,10 @@ mod tests {
         Key::create(&path).unwrap();
         let stale = dir.path().join("master.key-2-pending");
         std::fs::write(&stale, b"left behind by a crash").unwrap();
-        assert_eq!(Key::rotate(&path, &dir.path().join("backup")).unwrap(), 2);
+        assert_eq!(
+            Key::rotate(&path, backup_to(&dir.path().join("backup"))).unwrap(),
+            2
+        );
         assert!(!stale.exists());
         assert_eq!(Key::load(&path).unwrap().active_id(), 2);
     }
@@ -648,10 +721,10 @@ mod tests {
         let original = Key::load(&path).unwrap();
         let old = original.seal(b"row", b"value");
         for n in 0..(MAX_KEYS - 1) {
-            Key::rotate(&path, &dir.path().join(format!("rotate-{n}"))).unwrap();
+            Key::rotate(&path, backup_to(&dir.path().join(format!("rotate-{n}")))).unwrap();
         }
         assert_eq!(
-            Key::rotate(&path, &dir.path().join("full")),
+            Key::rotate(&path, backup_to(&dir.path().join("full"))),
             Err(SealError::Key(
                 "the key file holds 32 keys; reseal and retire old keys first"
             ))
@@ -664,7 +737,10 @@ mod tests {
         assert_eq!(full.reseal(b"other", &old), Err(SealError::Unsealable));
 
         let backup = dir.path().join("retire-backup");
-        assert_eq!(Key::retire(&path, &backup).unwrap(), MAX_KEYS - 1);
+        assert_eq!(
+            Key::retire(&path, backup_to(&backup)).unwrap(),
+            MAX_KEYS - 1
+        );
         let kept = Key::load(&path).unwrap();
         assert_eq!(kept.len(), 1);
         assert_eq!(kept.active_id(), full.active_id());
@@ -675,9 +751,9 @@ mod tests {
             b"value"
         );
         let again = dir.path().join("again");
-        assert_eq!(Key::retire(&path, &again).unwrap(), 0);
+        assert_eq!(Key::retire(&path, backup_to(&again)).unwrap(), 0);
         assert!(!again.exists());
-        assert!(Key::rotate(&path, &dir.path().join("after-retire")).is_ok());
+        assert!(Key::rotate(&path, backup_to(&dir.path().join("after-retire"))).is_ok());
     }
 
     #[test]

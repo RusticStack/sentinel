@@ -292,7 +292,17 @@ fn manifest_entry_paths_cannot_escape() {
     let mut fx = fixture();
     let a = fx.put(fx.tenant, b"x");
     for bad in [
-        "../up", "/abs", "a//b", "a/./b", "a/../b", "a\\b", "c:x", "",
+        "../up",
+        "/abs",
+        "a//b",
+        "a/./b",
+        "a/../b",
+        "a\\b",
+        "c:x",
+        "",
+        "a\nb",
+        "a\u{1b}[2J",
+        "a\u{9b}2J",
     ] {
         let tx = fx.conn.transaction().unwrap();
         assert!(
