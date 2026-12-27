@@ -17,18 +17,25 @@ export const SETTINGS = "/api/v1/admin/settings";
 export function AmountsForm({ label, action, rows, of }: { label: string; action: string; rows: AmountRow[]; of: Settings }) {
   const { busy, send } = useChange();
   const start: AllTyped = Object.fromEntries(rows.map((row) => [row.key, typedOf(row, of)]));
-  const [typed, setTyped] = useState(start);
+  const [edits, setEdits] = useState<AllTyped>({});
+  const [sent, setSent] = useState<{ start: string; edits: AllTyped } | null>(null);
+  // The new values arrive a moment after they are saved. What was typed since then stays.
+  if (sent && sent.start !== JSON.stringify(start)) {
+    setSent(null);
+    setEdits(Object.fromEntries(Object.entries(edits).filter(([key, edit]) => edit !== sent.edits[key])));
+  }
+  const typed: AllTyped = { ...start, ...edits };
   const { patch, problems: wrong, deletes } = readRows(rows, typed, of);
   const { form, problems, setProblems } = useForm(async (): Promise<Problems | void> => {
     if (Object.keys(wrong).length) return wrong;
     if (!patch) return;
     const result = await send("save", SETTINGS, { method: "PATCH", body: patch }, "Saved. It holds from now on.");
-    if (result.ok) return;
+    if (result.ok) return setSent({ start: JSON.stringify(start), edits });
     const field = refusedField(result.error.message);
     return { [field && start[field] ? field : "form"]: why(result.error) };
   });
   const changed = patch !== null || Object.keys(wrong).length > 0;
-  const set = (key: string, part: Partial<Typed>) => setTyped((was) => ({ ...was, [key]: { ...was[key]!, ...part } }));
+  const set = (key: string, part: Partial<Typed>) => setEdits((was) => ({ ...was, [key]: { ...(was[key] ?? start[key]!), ...part } }));
 
   return (
     <form {...form} aria-label={label}>
@@ -68,7 +75,7 @@ export function AmountsForm({ label, action, rows, of }: { label: string; action
         effect={deletes.length ? `${deletes.map(({ what, ms }, i) => `${i ? what.toLowerCase() : what} older than ${days(ms)}`).join(" and ")} are deleted for good within minutes, wherever no other limit is set.` : undefined}
         problem={problems.form}
         onDiscard={() => {
-          setTyped(start);
+          setEdits({});
           setProblems({});
         }}
       />

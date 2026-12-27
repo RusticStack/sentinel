@@ -137,7 +137,7 @@ The parts in `web/src/components/ui` come from shadcn/ui and are ours since: a b
 | `pnpm -C web typecheck`, `test:unit` | Types; formats, timeline, log window, event streams, colour contrast, path split |
 | `go -C web test ./internal/...` | The aggregate against a fake controller |
 | `pnpm -C web build && pnpm -C web test:browser` | Flows in Chromium against the fake controller in `web/test/fake` |
-| `pnpm -C web budget` | Client script of every page; the limit for each is 178,823 bytes gzip |
+| `pnpm -C web budget` | Client script of every page, compressed, against the limits in `web/scripts/budget.mjs` |
 | `cargo test -p sentinel-api --test web_browser -- --ignored` | The built interface against a real controller, and every response it reads against the types in `src/api` |
 | `node web/test/deployment.ts BINARY` | A whole deployment with real jobs, from its setup on; [before a release](development.md#tests-that-need-more-than-a-toolchain) |
 

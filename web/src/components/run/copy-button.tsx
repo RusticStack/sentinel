@@ -26,19 +26,23 @@ export function CopyButton({ text, children, ...look }: { text: string | (() => 
   }
 
   return (
-    <Button onClick={copy} {...look}>
-      {/* Both words are there, so that the button keeps its width. */}
-      <span className="grid place-items-center">
-        <span className={`col-start-1 row-start-1 ${copied ? "invisible" : ""}`}>{children}</span>
-        <span role="status" className="col-start-1 row-start-1 inline-flex items-center gap-1.5">
+    <>
+      <Button onClick={copy} {...look}>
+        {/* Both words are there, so that the button keeps its width. */}
+        <span className="grid place-items-center">
+          <span className={`col-start-1 row-start-1 ${copied ? "invisible" : ""}`}>{children}</span>
           {copied ? (
-            <>
+            <span className="col-start-1 row-start-1 inline-flex items-center gap-1.5">
               <CheckIcon className="size-3.5" />
               <span className="max-[20rem]:sr-only">Copied</span>
-            </>
+            </span>
           ) : null}
         </span>
+      </Button>
+      {/* Beside the button: an open dialog leaves what is announced reachable, and with it the button around it, without its name. */}
+      <span role="status" className="sr-only">
+        {copied ? "Copied" : null}
       </span>
-    </Button>
+    </>
   );
 }

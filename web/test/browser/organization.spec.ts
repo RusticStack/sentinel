@@ -460,7 +460,7 @@ test.describe("as an administrator", () => {
     storage.notice = { threshold_percent: 80, used_bytes: 81 * 2 ** 30, limit_bytes: 100 * 2 ** 30, delivery: "in_app", notified_ms: Date.now() - 60_000 };
     await fake("office", { set: { storage } });
     await page.goto(org());
-    await expect(main(page).getByText("Storage is running out.")).toBeVisible();
+    await expect(main(page).getByText("Storage is running out", { exact: true })).toBeVisible();
     await expect(main(page).getByText("81 GiB of 100 GiB were used")).toBeVisible();
   });
 

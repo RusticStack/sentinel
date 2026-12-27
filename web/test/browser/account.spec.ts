@@ -178,7 +178,7 @@ test("an app is signed out after a word on what that ends", async ({ page }) => 
   await expect(apps.getByRole("row")).toHaveCount(2);
 });
 
-test("a browser is signed out, and this one leads to signing in", async ({ page, fake }) => {
+test("a browser is signed out, and this one leads to signing in", async ({ page }) => {
   const browsers = page.getByRole("table", { name: "Browsers" });
   await expect(browsers.getByRole("row", { name: /Firefox on Linux/ })).toContainText("this one");
   await browsers.getByRole("button", { name: "Sign out Safari on iPhone" }).click();
@@ -188,7 +188,9 @@ test("a browser is signed out, and this one leads to signing in", async ({ page,
   await page.getByRole("alertdialog", { name: "Sign out here?" }).getByRole("button", { name: "Sign out", exact: true }).click();
   await expect(page).toHaveURL(/\/login/);
 
-  await fake("reset");
+});
+
+test("a controller that lists no browsers is not taken for one that failed", async ({ page, fake }) => {
   await fake("break", { match: "/me/sessions", status: 404, times: 9, body: { code: "not_found", message: "not found" } });
   await page.goto("/account");
   await expect(page.getByText("Sentinel cannot show yet in which browsers you are signed in.")).toBeVisible();
