@@ -102,9 +102,14 @@ export default async function LogRoute({ params, searchParams }: Props) {
   // The line that is looked for, or else the newest, says which step the page opens in.
   const frames = page?.page.frames ?? [];
   const frame = goal ? (frames.findLast((each) => each.seq <= goal.seq) ?? frames[0]) : frames.at(-1);
-  const given: Given | null = page && frame ? { ...page, step: frame.step } : null;
-  const error = failedAt === null ? null : { seq: failedAt, row: rowOf(given?.page, failedAt, reason!.log_line) };
   const open = frame ? [frame.step] : steps.length === 1 ? [steps[0]!.index] : steps.filter(({ outcome }) => outcome && outcome !== "passed" && outcome !== "not_run" && outcome !== "skipped").map(({ index }) => index);
+  let given: Given | null = page && frame ? { ...page, step: frame.step } : null;
+  if (!given && !live && open.length) {
+    // Otherwise what is below it moves down when its lines come.
+    const begin = await read<Page>(`${logs}?step=${open[0]}&after=0&limit=${FIRST}`);
+    if (begin.ok && begin.value.frames.length) given = { page: begin.value, after: 0, step: open[0]! };
+  }
+  const error = failedAt === null ? null : { seq: failedAt, row: rowOf(given?.page, failedAt, reason!.log_line) };
   const last = typeof to === "string" && /^\d{1,15}\.\d{1,9}$/.test(to) ? to.split(".").map(Number) : null;
   const [jar, sent] = await Promise.all([cookies(), headers()]);
   const wrap = jar.get(LOG_WRAP_COOKIE)?.value;
@@ -122,6 +127,7 @@ export default async function LogRoute({ params, searchParams }: Props) {
       complete={(outline.ok && outline.value.complete) || (page?.page.complete ?? false)}
       expired={outline.ok ? (outline.value.expired_ms ?? null) : null}
       given={given}
+      nonce={sent.get("x-nonce") ?? undefined}
       open={open}
       start={asked ?? error ?? (live ? "end" : "start")}
       selection={asked && !(asked.seq === failedAt && row === undefined) ? { from: asked, to: last ? { seq: last[0]!, row: last[1]! } : asked } : null}

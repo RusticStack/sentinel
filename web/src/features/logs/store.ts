@@ -124,7 +124,17 @@ export class LogStore {
     if (given) this.#adopt([given.page], given.after, given.step);
     if (start === "end" && options.live) this.following = true;
     this.doc.layout();
+    if (given) this.goal = this.top = this.#home();
   }
+
+  /** Where the port stands at first. `OPENS` in the view finds the same place before this runs. */
+  #home(): number {
+    const { start } = this.#o;
+    if (this.following) return this.#bottom();
+    const found = typeof start === "object" ? this.#find(start) : null;
+    return found ? Math.min(this.#bottom(), this.#third(found.section, found.index)) : 0;
+  }
+  #third = (section: Section, index: number) => Math.max(0, Math.round(this.doc.topOf(section, index) - Math.max(HEAD + ROW, this.viewport / 3)));
 
   subscribe = (listener: () => void) => {
     this.#listeners.add(listener);
@@ -264,7 +274,7 @@ export class LogStore {
         this.viewport = viewport;
         this.doc.columns = columns;
       },
-      held ? () => this.doc.topOf(found.section, found.index) - Math.min(y, viewport - 2 * ROW) : undefined,
+      !this.#started ? () => this.#home() : held ? () => this.doc.topOf(found.section, found.index) - Math.min(y, viewport - 2 * ROW) : undefined,
     );
   }
 
@@ -403,7 +413,7 @@ export class LogStore {
         if (find) this.current = { seq: line.seq, row: line.row };
       },
       // A line that is on the screen already does not make it move.
-      () => (inside ? this.top : y - Math.max(HEAD + ROW, this.viewport / 3)),
+      () => (inside ? this.top : this.#third(section!, index)),
     );
     this.#o.say(`Line ${line.number}: ${textOf(line).slice(0, 300)}`);
   }

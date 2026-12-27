@@ -39,6 +39,7 @@ export interface LogPageProps {
   complete: boolean;
   expired: number | null;
   given: Given | null;
+  nonce: string | undefined;
   open: number[];
   start: "start" | "end" | Spot;
   selection: Selection | null;
@@ -50,7 +51,7 @@ export interface LogPageProps {
   look: { wrap: boolean | null; times: boolean; phone: boolean };
 }
 
-export function LogPage({ initial, attempt, job: name, earlier, steps, points, complete, expired, given, open, start, selection, search: text, reason, error, findings, look }: LogPageProps) {
+export function LogPage({ initial, attempt, job: name, earlier, steps, points, complete, expired, given, nonce, open, start, selection, search: text, reason, error, findings, look }: LogPageProps) {
   const router = useRouter();
   const { snapshot } = useRun(initial);
   const { run } = snapshot;
@@ -177,6 +178,8 @@ export function LogPage({ initial, attempt, job: name, earlier, steps, points, c
               <LogView
                 ref={port}
                 store={store}
+                opens={given && typeof start === "object" ? start : null}
+                nonce={nonce}
                 label={`Log of ${name}`}
                 steps={steps}
                 running={running}

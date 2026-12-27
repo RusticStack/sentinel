@@ -294,6 +294,20 @@ test("a folded step keeps its place, and wrapping keeps the line that is read", 
   await expect(page.getByRole("button", { name: "Wrap long lines" })).toHaveAttribute("aria-pressed", "true");
 });
 
+test("the line is on the screen before the page listens", async ({ page }) => {
+  await page.route("**/*.js", (route) => route.abort());
+  await page.goto(`/runs/${FAILED}/logs/${FAILED_ATTEMPT}`);
+  await expect(log(page).getByText("a retried delivery must not start a second run")).toBeInViewport();
+  await page.goto(`/runs/${PASSED}/logs/${BULK_ATTEMPT}?seq=1200`);
+  await expect(log(page).getByText(bulkLine(1199 * 200 + 1))).toBeInViewport();
+});
+
+test("an earlier attempt comes with the lines of the step that failed", async ({ page }) => {
+  await page.route("**/*.js", (route) => route.abort());
+  await page.goto(`/runs/${FAILED}/logs/${EARLIER_ATTEMPT}`);
+  await expect(log(page).getByText("a retried delivery must not start a second run")).toBeVisible();
+});
+
 test("steps are reached from their list", async ({ page }) => {
   await page.goto(`/runs/${PASSED}/logs/${BULK_ATTEMPT}`);
   await page.getByRole("region", { name: "Steps" }).getByRole("button", { name: /unit tests/ }).click();

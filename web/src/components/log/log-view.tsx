@@ -26,18 +26,29 @@ export interface LogViewProps {
   needle: string;
   hrefOf: (spot: Spot) => string;
   foot: ReactNode;
+  /** The line it opens at. */
+  opens: Spot | null;
+  nonce: string | undefined;
   ref?: Ref<HTMLDivElement>;
 }
+
+/**
+ * Puts the port of a page that comes from the server where the store will put it, before anything is painted. Otherwise
+ * other lines are seen until the page listens.
+ */
+const OPENS = `(s=>{const p=s.previousElementSibling,l=p.querySelector('[data-spot="'+s.dataset.at+'"]');p.scrollTop=l?p.scrollTop+l.getBoundingClientRect().top-p.getBoundingClientRect().top-Math.max(${HEAD + ROW},p.clientHeight/3):p.scrollHeight})(document.currentScript)`;
+const never = () => () => {};
 
 const useLayout = typeof window === "undefined" ? useEffect : useLayoutEffect;
 /** Space beside the text of a line. */
 const PADDING = 24;
 
 /** The lines. Only those near the screen exist, in the order they are read in, so that marking text works as anywhere. */
-export function LogView({ store, label, steps, running, error, wrap, times, since, needle, hrefOf, foot, ref }: LogViewProps) {
+export function LogView({ opens, nonce, store, label, steps, running, error, wrap, times, since, needle, hrefOf, foot, ref }: LogViewProps) {
   const port = useRef<HTMLDivElement | null>(null);
   const probe = useRef<HTMLSpanElement>(null);
   const version = useSyncExternalStore(store.subscribe, store.version, store.version);
+  const served = useSyncExternalStore(never, () => false, () => true);
   const { doc } = store;
   const parts = store.visible();
   const { selection } = store;
@@ -49,6 +60,8 @@ export function LogView({ store, label, steps, running, error, wrap, times, sinc
   // biome-ignore lint/correctness/useExhaustiveDependencies: after every drawing of the store
   useLayout(() => {
     const at = port.current!;
+    // A page from the server stands where it has to; its rows are still counted without knowing the width.
+    if (served) return;
     if (store.goal !== null) {
       at.scrollTop = store.goal;
       store.goal = null;
@@ -60,7 +73,7 @@ export function LogView({ store, label, steps, running, error, wrap, times, sinc
       if (found) sizes.push([found, Math.max(1, Math.round(row.offsetHeight / ROW))]);
     }
     store.measured(sizes);
-  }, [store, version]);
+  }, [store, version, served]);
 
   useLayout(() => {
     const at = port.current!;
@@ -72,6 +85,8 @@ export function LogView({ store, label, steps, running, error, wrap, times, sinc
     fit();
     const watch = new ResizeObserver(fit);
     watch.observe(at);
+    // Its width is the font's.
+    watch.observe(probe.current!);
     return () => watch.disconnect();
   }, [store, wrap, times, digits]);
 
@@ -113,7 +128,8 @@ export function LogView({ store, label, steps, running, error, wrap, times, sinc
   }
 
   return (
-    // biome-ignore lint/a11y/useKeyWithClickEvents: the arrow keys select
+    <>
+    {/* biome-ignore lint/a11y/useKeyWithClickEvents: the arrow keys select */}
     <div
       ref={(node) => {
         port.current = node;
@@ -142,7 +158,7 @@ export function LogView({ store, label, steps, running, error, wrap, times, sinc
       </div>
       <div className={wrap ? "w-full" : "w-max min-w-full"}>
         {parts.map(({ section, from: first, to: last }) => (
-          <div key={section.step} style={{ height: section.height }}>
+          <div key={section.step} style={served ? { minHeight: section.height } : { height: section.height }}>
             <Head section={section} step={steps.find(({ index }) => index === section.step)} running={section.step === running} store={store} />
             {section.open ? (
               <div className="log-lines" style={{ paddingTop: doc.topOf(section, first) - section.top - HEAD }}>
@@ -157,6 +173,8 @@ export function LogView({ store, label, steps, running, error, wrap, times, sinc
         </div>
       </div>
     </div>
+    {served && (opens || store.following) ? <script nonce={nonce} data-at={opens ? `${opens.seq}.${opens.row}` : ""} suppressHydrationWarning dangerouslySetInnerHTML={{ __html: OPENS }} /> : null}
+    </>
   );
 
   function rows(section: Section, first: number, last: number) {
