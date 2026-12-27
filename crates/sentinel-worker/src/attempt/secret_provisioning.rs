@@ -340,7 +340,7 @@ fn a_canary_binds_runs_redacts_and_is_cleaned_up_without_a_sandbox() {
     assert_eq!(bundle.values[0].expose(), CANARY.as_bytes());
     assert_eq!(bundle.targets.len(), 2);
     // The worker's own gate accepts what the store delivered for this run spec.
-    assert!(crate::executor::valid_delivery(spec, 0, bundle));
+    assert_eq!(crate::executor::refused_delivery(spec, 0, bundle), None);
     let audit: Vec<(String, String, Option<String>)> = store
         .read(|conn| {
             let mut statement =
