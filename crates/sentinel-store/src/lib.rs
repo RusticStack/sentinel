@@ -22,6 +22,7 @@ pub mod idempotency;
 pub mod intake;
 pub mod jobs;
 pub mod known_sources;
+pub mod lane;
 pub mod local_auth;
 pub mod locks;
 pub mod logs;

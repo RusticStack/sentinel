@@ -272,7 +272,9 @@ pub fn store(
     if app.app_id == 0 || app.app_id > i64::MAX as u64 || app.owner_id > i64::MAX as u64 {
         return Err(Error::InvalidInput("app id"));
     }
-    let exists: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM github_app)", [], |r| r.get(0))?;
+    let exists: bool = tx
+        .prepare_cached("SELECT EXISTS(SELECT 1 FROM github_app)")?
+        .query_row([], |r| r.get(0))?;
     if exists {
         return Err(Error::Conflict);
     }
@@ -378,8 +380,7 @@ pub fn load(conn: &Connection, key: &Key) -> Result<Option<Credentials>> {
     let Some(facts) = facts(conn)? else {
         return Ok(None);
     };
-    let (sealed_key, sealed_client, sealed_hook): SealedRow = conn.query_row(
-        "SELECT sealed_key, sealed_client_secret, sealed_webhook_secret FROM github_app WHERE id = 1",
+    let (sealed_key, sealed_client, sealed_hook): SealedRow = conn.prepare_cached("SELECT sealed_key, sealed_client_secret, sealed_webhook_secret FROM github_app WHERE id = 1")?.query_row(
         [],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )?;

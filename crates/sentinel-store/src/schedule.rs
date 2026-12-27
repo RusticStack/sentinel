@@ -193,11 +193,10 @@ pub fn configure(
     let next = cron
         .next_after(now.0)
         .ok_or(Error::InvalidInput("schedule cron"))?;
-    tx.execute(
-        "INSERT INTO schedules(repo_id, tenant_id, cron, ref_name, overlap, enabled, next_at_ms, updated_ms)
+    tx.prepare_cached("INSERT INTO schedules(repo_id, tenant_id, cron, ref_name, overlap, enabled, next_at_ms, updated_ms)
          VALUES(?1, ?2, ?3, ?4, ?5, 1, ?6, ?7)
          ON CONFLICT(repo_id) DO UPDATE SET cron = ?3, ref_name = ?4, overlap = ?5, enabled = 1,
-             next_at_ms = ?6, updated_ms = ?7",
+             next_at_ms = ?6, updated_ms = ?7")?.execute(
         params![
             repo.as_bytes(),
             tenant.as_bytes(),
@@ -221,10 +220,9 @@ pub fn disable(
     now: UnixMillis,
 ) -> Result<()> {
     let tenant = tenant_admin_of(tx, authority, repo)?;
-    let changed = tx.execute(
-        "UPDATE schedules SET enabled = 0, updated_ms = ?2 WHERE repo_id = ?1",
-        params![repo.as_bytes(), now.0],
-    )?;
+    let changed = tx
+        .prepare_cached("UPDATE schedules SET enabled = 0, updated_ms = ?2 WHERE repo_id = ?1")?
+        .execute(params![repo.as_bytes(), now.0])?;
     if changed != 1 {
         return Err(Error::NotFound);
     }
@@ -484,10 +482,8 @@ fn advance(tx: &Transaction<'_>, schedule: Schedule, now: UnixMillis) -> Result<
     let Some(latest) = cron.prev_at_or_before(now.0) else {
         // An expression with no occurrence at all cannot be stored (`configure` refuses it), so the
         // row was written by something else: stop firing it rather than spin on it every pass.
-        tx.execute(
-            "UPDATE schedules SET enabled = 0, updated_ms = ?2 WHERE repo_id = ?1",
-            params![schedule.repo.as_bytes(), now.0],
-        )?;
+        tx.prepare_cached("UPDATE schedules SET enabled = 0, updated_ms = ?2 WHERE repo_id = ?1")?
+            .execute(params![schedule.repo.as_bytes(), now.0])?;
         return Ok(None);
     };
     if latest < schedule.next_at_ms {
@@ -727,7 +723,9 @@ pub(crate) const PURGE_SETTLED_SQL: &str = "WITH due AS MATERIALIZED (
     DELETE FROM schedule_occurrences WHERE (schedule_id, at_ms) IN (SELECT * FROM due)";
 
 pub fn purge_settled(tx: &Transaction<'_>, before: UnixMillis, limit: u32) -> Result<usize> {
-    Ok(tx.execute(PURGE_SETTLED_SQL, params![before.0, i64::from(limit)])?)
+    Ok(tx
+        .prepare_cached(PURGE_SETTLED_SQL)?
+        .execute(params![before.0, i64::from(limit)])?)
 }
 
 #[cfg(test)]

@@ -1048,11 +1048,18 @@ pub fn retry(
     };
     let wait = base.max(delay_ms.clamp(0, ceiling));
     let next_attempt_ms = now.0.saturating_add(wait);
-    let changed = tx.execute(
-        "UPDATE check_publications SET attempts = ?3, next_attempt_ms = ?4, updated_ms = ?5
+    let changed = tx
+        .prepare_cached(
+            "UPDATE check_publications SET attempts = ?3, next_attempt_ms = ?4, updated_ms = ?5
          WHERE id = ?1 AND seq = ?2",
-        params![id.as_bytes(), seq, next as i64, next_attempt_ms, now.0],
-    )?;
+        )?
+        .execute(params![
+            id.as_bytes(),
+            seq,
+            next as i64,
+            next_attempt_ms,
+            now.0
+        ])?;
     if changed != 1 {
         return Err(Error::Conflict);
     }
@@ -1070,11 +1077,12 @@ pub fn defer(
     until_ms: i64,
 ) -> Result<bool> {
     let until = until_ms.min(now.0.saturating_add(MAX_DEFER_MS));
-    let changed = tx.execute(
-        "UPDATE check_publications SET next_attempt_ms = ?3, updated_ms = ?4
+    let changed = tx
+        .prepare_cached(
+            "UPDATE check_publications SET next_attempt_ms = ?3, updated_ms = ?4
          WHERE id = ?1 AND seq = ?2 AND state = 0",
-        params![id.as_bytes(), seq, until, now.0],
-    )?;
+        )?
+        .execute(params![id.as_bytes(), seq, until, now.0])?;
     Ok(changed == 1)
 }
 
@@ -1087,11 +1095,12 @@ pub fn defer_raw(
     until_ms: i64,
 ) -> Result<bool> {
     let until = until_ms.min(now.0.saturating_add(MAX_DEFER_MS));
-    let changed = tx.execute(
-        "UPDATE check_publications SET next_attempt_ms = ?2, updated_ms = ?3
+    let changed = tx
+        .prepare_cached(
+            "UPDATE check_publications SET next_attempt_ms = ?2, updated_ms = ?3
          WHERE id = ?1 AND state = 0 AND published_seq < seq",
-        params![id, until, now.0],
-    )?;
+        )?
+        .execute(params![id, until, now.0])?;
     Ok(changed == 1)
 }
 
@@ -1134,12 +1143,13 @@ pub fn refused(
     if reason.is_empty() {
         reason.push_str("refused");
     }
-    let changed = tx.execute(
-        "UPDATE check_publications SET state = 2, reason = ?3, next_attempt_ms = NULL,
+    let changed = tx
+        .prepare_cached(
+            "UPDATE check_publications SET state = 2, reason = ?3, next_attempt_ms = NULL,
             settled_ms = ?4, updated_ms = ?4
          WHERE id = ?1 AND seq = ?2",
-        params![id.as_bytes(), seq, reason, now.0],
-    )?;
+        )?
+        .execute(params![id.as_bytes(), seq, reason, now.0])?;
     if changed != 1 {
         return Err(Error::Conflict);
     }

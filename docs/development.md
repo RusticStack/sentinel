@@ -101,6 +101,14 @@ scripts/verify/on-host.sh NAME '
 
 There is no Chromium for Linux on arm64 that they could use.
 
+`web/test/fixtures/answers.json` has an example of what the controller answers to each read of the interface. A Rust test keeps it current. After a change to an answer, on a Linux machine:
+
+```sh
+SENTINEL_WRITE_ANSWERS=1 cargo nextest run --locked --all-features -p sentinel-api --test overview web_interface_is
+```
+
+Only examples whose fields changed are written anew. A new read needs a line in `crates/sentinel-api/tests/support/web_answers.rs`.
+
 ## What CI proves
 
 [`ci.yml`](../.github/workflows/ci.yml) runs on pull requests and again on `main`:
