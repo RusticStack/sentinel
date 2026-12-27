@@ -1,7 +1,7 @@
 use sentinel_auth::oauth::{self as forms, Kind};
 use sentinel_core::{
     GrantId, UnixMillis, UserId,
-    auth::{Permissions, Role, Scopes},
+    auth::{Role, Scopes},
 };
 use sentinel_protocol::error::ErrorCode;
 use sentinel_store::{
@@ -17,7 +17,11 @@ use crate::{
     State,
     auth::{Identity, Via, require_scope},
     http::Request,
-    routes::{Reply, Route, body, err, id, identify, ok, parse, store_error},
+    routes::{
+        Reply, Route,
+        admin::{access_names, access_of},
+        body, err, id, identify, ok, parse, store_error,
+    },
 };
 
 pub(crate) fn grants(state: &State, request: &mut Request, method: &str, rest: &[&str]) -> Route {
@@ -162,19 +166,7 @@ fn allow(state: &State, request: &mut Request, slug: &str, account: &str, repo: 
     require_scope(&who, Scopes::TENANT_ADMIN)?;
     let account: UserId = id(account, "user")?;
     let spec: RepoAccess = parse(&body(request)?)?;
-    let mut permissions = Permissions::NONE;
-    for access in &spec.access {
-        permissions = permissions.union(match access.as_str() {
-            "read" => Permissions::READ,
-            "run" => Permissions::RUN,
-            _ => {
-                return Err(err(
-                    ErrorCode::InvalidRequest,
-                    "access entries are read or run",
-                ));
-            }
-        });
-    }
+    let permissions = access_of(&spec.access)?;
     let (slug, name, principal) = (slug.to_owned(), repo.to_owned(), who.principal);
     let (authority, reason) = (who.authority(), spec.reason);
     state
@@ -194,12 +186,11 @@ fn allow(state: &State, request: &mut Request, slug: &str, account: &str, repo: 
             )
         })
         .map_err(store_error)?;
-    let access: Vec<&str> = [(Permissions::READ, "read"), (Permissions::RUN, "run")]
-        .into_iter()
-        .filter(|(bit, _)| permissions.contains(*bit))
-        .map(|(_, name)| name)
-        .collect();
-    ok(json!({ "user": account.to_string(), "repo": repo, "access": access }))
+    ok(json!({
+        "user": account.to_string(),
+        "repo": repo,
+        "access": access_names(permissions),
+    }))
 }
 
 fn issue(state: &State, request: &mut Request, slug: &str, account: &str) -> Route {
