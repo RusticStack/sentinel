@@ -77,9 +77,10 @@ export function page(log: FakeLog, attempt: string, query: URLSearchParams): Log
   const limit = Math.min(500, Number(query.get("limit") ?? 100));
   const step = query.has("step") ? Number(query.get("step")) : null;
   const line = query.get("line");
+  const total = log.lineAt(log.last() + 1) - (log.frame(log.last())?.text.endsWith("\n") === false ? 0 : 1);
   let after = line ? log.last() : Number(query.get("after") ?? 0);
-  // A page starts with the frame that has the line.
-  if (line) while (after > 0 && log.lineAt(after + 1) > Number(line)) after--;
+  // A page starts with the frame that has the line, and one past the end is empty.
+  if (line && Number(line) <= total) do after--; while (after > 0 && log.lineAt(after + 1) > Number(line));
   const frames: LogFrame[] = [];
   let size = 0;
   let next_after: number | null = null;

@@ -41,7 +41,15 @@ interface DataTableProps<T> {
   below?: (row: T) => ReactNode;
 }
 
-const LEAVES = { 1: "", 2: "md:max-lg:hidden", 3: "md:max-xl:hidden" };
+/**
+ * A column that leaves keeps its place without a width. Taken out of the table, a row over all columns would ask for one
+ * more than there are, and the browser would give the missing one a share of the table.
+ */
+const LEAVES = {
+  1: "",
+  2: "md:max-lg:invisible md:max-lg:w-0! md:max-lg:p-0! md:max-lg:overflow-hidden! md:max-lg:text-[0px]! md:max-lg:leading-[0]! md:max-lg:*:hidden!",
+  3: "md:max-xl:invisible md:max-xl:w-0! md:max-xl:p-0! md:max-xl:overflow-hidden! md:max-xl:text-[0px]! md:max-xl:leading-[0]! md:max-xl:*:hidden!",
+};
 
 /**
  * The one table. On a phone a row is two lines: the first column with what stands beside it, then the rest. The roles are
