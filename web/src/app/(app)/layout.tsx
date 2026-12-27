@@ -11,6 +11,7 @@ import { organizationHref } from "@/lib/places";
 import { read, required, session } from "@/server/controller";
 import { scope } from "@/server/scope";
 import { Problem } from "@/ui/load";
+import { Zone, ZONE_COOKIE, zoneOf } from "@/lib/zone";
 import { StepUp } from "@/ui/step-up";
 import { Toaster } from "@/ui/toast";
 
@@ -56,7 +57,7 @@ export default async function AppLayout({ children }: { children: ReactNode }) {
             {children}
           </main>
         </div>
-        <Host serverMs={Date.now()} places={placesFor({ settings, platform: me.super_admin })} mac={reader.mac} tenant={chosen.narrow}>
+        <Host serverMs={Date.now()} places={placesFor({ settings, platform: me.super_admin })} mac={reader.mac} tenant={chosen.narrow} slugs={chosen.chosen}>
           {sidebar}
         </Host>
       </LiveStanding>

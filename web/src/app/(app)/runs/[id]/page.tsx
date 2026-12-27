@@ -12,7 +12,7 @@ import { shortId } from "@/lib/format";
 import { runsHref } from "@/lib/routes";
 import { stateLabel } from "@/lib/states";
 import { read, readAggregate, required } from "@/server/controller";
-import { Problem } from "@/ui/load";
+import { Problem } from "@/components/page/load";
 
 /** Without `since` the controller answers at once, and with the version the browser goes on from. */
 const readRun = cache((id: string) => {
@@ -46,10 +46,8 @@ export default async function RunPage({ params }: PageProps<"/runs/[id]">) {
     return (
       <>
         <TopBar trail={[{ label: "Runs", href: runsHref() }]} page={shortId(id)} />
-        <div className="px-(--gutter) py-5">
-          <h1 className="mb-4 text-xl">Run {shortId(id).slice(4)}</h1>
-          <Problem fault={run.error} what="this run" />
-        </div>
+        <h1 className="px-(--gutter) pt-5 pb-4 text-xl">Run {shortId(id).slice(4)}</h1>
+        <Problem fault={run.error} what="this run" />
       </>
     );
   }

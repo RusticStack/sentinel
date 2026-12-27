@@ -93,7 +93,7 @@ export function LogPage({ run, attempt, job, state, unfinished, steps, start, se
   useShortcut("f", "Go to the newest line and follow it", () => void view?.toEnd());
 
   return (
-    <main id="main" className="mx-auto flex min-h-[calc(100dvh-3rem)] max-w-page flex-col gap-3 px-4 lg:px-6 py-4 md:h-[calc(100dvh-3rem)]">
+    <div className="mx-auto flex min-h-[calc(100dvh-3rem)] max-w-page flex-col gap-3 px-4 lg:px-6 py-4 md:h-[calc(100dvh-3rem)]">
       <header className="flex flex-wrap items-center gap-x-6 gap-y-2">
         <div className="min-w-0">
           <nav aria-label="Breadcrumb" className="text-small text-quiet">
@@ -138,7 +138,7 @@ export function LogPage({ run, attempt, job, state, unfinished, steps, start, se
           {selected ? <Selected line={selected} href={logHref(run, attempt, selected)} step={stepName(selected.step)} onClose={() => view?.clearSelection()} /> : null}
         </div>
       </div>
-    </main>
+    </div>
   );
 }
 

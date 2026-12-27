@@ -23,3 +23,6 @@ export function triggerOf({ trigger, pr }: Pick<Run, "trigger" | "pr">): string 
   const name = TRIGGERS[trigger] ?? said.charAt(0).toUpperCase() + said.slice(1);
   return pr === null ? name : `${name} #${pr}`;
 }
+
+/** How long the last round of a run took. Null while it goes on, and when nothing of it was measured. */
+export const tookOf = ({ finished_ms, queued_ms }: Pick<Run, "finished_ms" | "queued_ms">) => (finished_ms === null ? null : Math.max(0, finished_ms - queued_ms));

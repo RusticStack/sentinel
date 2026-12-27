@@ -9,12 +9,11 @@ import { ChevronRightIcon } from "@/components/ui/icons";
 import { Link } from "@/components/ui/link";
 import { Skeleton } from "@/components/ui/skeleton";
 import { cacheLines } from "@/features/runs/cache-lines";
-import { branchOf, titleOf, triggerOf } from "@/features/runs/names";
+import { branchOf, titleOf, tookOf, triggerOf } from "@/features/runs/names";
 import { bytes, clock, count, shortId, shortSha, words } from "@/lib/format";
 import { runHref } from "@/lib/routes";
 import { stateLabel } from "@/lib/states";
 import { CopyButton } from "./copy-button";
-import { tookOf } from "./run-header";
 import { Fact, Section } from "./section";
 
 const LIST = "px-(--gutter) pb-3";

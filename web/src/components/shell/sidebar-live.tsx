@@ -116,7 +116,7 @@ export function Cores() {
       <span className="flex justify-between">
         <span>Cores busy</span>
         <span className="text-foreground">
-          {cores.busy} <span className="text-faint">of {cores.all}</span>
+          {cores.busy.toLocaleString("en")} <span className="text-faint">of {cores.all.toLocaleString("en")}</span>
         </span>
       </span>
       <CoreTicks cores={cores.all} busy={cores.busy} className="h-2" />

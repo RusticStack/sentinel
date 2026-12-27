@@ -140,9 +140,12 @@ export function fakeController({ ugly }: { ugly?: Ugly } = {}): Fake {
     }
     if (wanted && !RUN_STATES.includes(wanted)) return refuse(400, "invalid_request", "unknown state");
     const own = query.get("mine") === "1";
+    const one = query.get("tenant");
+    if (one && !mine[one]) return refuse(404, "not_found", "not found");
     if (own && branch) return refuse(400, "invalid_request", "mine does not combine with branch");
     runs(query, send, refuse, (each) =>
       may(each.repository.tenant, each.repository.name) &&
+      (!one || each.repository.tenant === one) &&
       (!repository || `${each.repository.tenant}/${each.repository.name}` === repository) &&
       (!wanted || each.state === wanted) &&
       (!own || each.author === "Dana Okafor" || each.actor?.user_id === state.me.user) &&

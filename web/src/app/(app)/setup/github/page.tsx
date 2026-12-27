@@ -17,7 +17,7 @@ export default async function GithubAppPage() {
   if (!current.ok) return null;
   const { me, tenants } = current.value;
   return (
-    <main id="main" className="mx-auto max-w-page px-4 pt-6 pb-10 lg:px-6">
+    <div className="mx-auto max-w-page px-4 pt-6 pb-10 lg:px-6">
       <h1 className="text-title">GitHub App</h1>
       <p className="mt-2 mb-7 max-w-prose text-quiet">
         Through its own GitHub App this deployment hears of pushes and pull requests, reads repositories and reports results on commits.
@@ -55,7 +55,7 @@ export default async function GithubAppPage() {
           </>
         )}
       </Load>
-    </main>
+    </div>
   );
 }
 

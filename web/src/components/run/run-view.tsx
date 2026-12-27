@@ -17,7 +17,7 @@ import { Kbd } from "@/components/ui/kbd";
 import { overUsual } from "@/features/runs/compare";
 import type { Excerpt } from "@/features/runs/excerpt";
 import { cellOf, failureGroups } from "@/features/runs/failures";
-import { titleOf, whereOf } from "@/features/runs/names";
+import { titleOf, tookOf, whereOf } from "@/features/runs/names";
 import { type RunLink, useFreshDetails, useRun, useSteps } from "@/features/runs/use-run";
 import { useOverTime } from "@/lib/clock";
 import { duration } from "@/lib/format";
@@ -29,7 +29,7 @@ import { FailureContext } from "./failure-context";
 import { FailurePanel } from "./failure-panel";
 import { InfraNote } from "./infra-note";
 import { Rail } from "./rail";
-import { RunHeader, tookOf } from "./run-header";
+import { RunHeader } from "./run-header";
 import { Section } from "./section";
 
 const Confirm = lazy(() => import("@/ui/confirm"));

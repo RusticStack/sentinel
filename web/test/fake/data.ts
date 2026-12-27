@@ -115,7 +115,7 @@ export function run(n: number, repo: string, state: RunState, created: number, o
     cancel_requested: false,
     state,
     ...origin,
-    pipeline: origin.trigger === "schedule" ? "nightly" : null,
+    pipeline: null,
     jobs,
     ...extra,
   };

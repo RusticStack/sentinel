@@ -6,7 +6,7 @@ import { byRun, reasonOf } from "../../src/features/queue/reasons.ts";
 const waits = (run: string, age_ms: number, reason: WaitReason) => ({ job: "job_1", name: "test", run, repo: "repo_1", age_ms, reason });
 
 test("a reason says what is short, and whether waiting will help", () => {
-  assert.deepEqual(reasonOf({ code: "no_matching_worker", cpu_short: 2000, memory_short: 2 ** 30 }), { text: "no worker is large enough: the closest is short of 2 cores and 1.0 GiB of memory", stuck: true });
+  assert.deepEqual(reasonOf({ code: "no_matching_worker", cpu_short: 2000, memory_short: 2 ** 30 }), { text: "no worker is large enough, the closest is 2 cores and 1.0 GiB of memory short", stuck: true });
   assert.deepEqual(reasonOf({ code: "no_matching_worker", cpu_short: 0, memory_short: 0 }).text, "no worker is large enough");
   assert.deepEqual(reasonOf({ code: "runtime_missing", os: "linux", isolation: "microvm" }).text, "no worker offers Linux in a microVM");
   assert.deepEqual(reasonOf({ code: "runtime_missing", os: "windows", isolation: null }).text, "no worker offers Windows");

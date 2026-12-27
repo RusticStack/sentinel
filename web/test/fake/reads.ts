@@ -161,7 +161,7 @@ export function read(state: World, books: Office, { method, parts, query, body, 
   const jobOf = (attempt: string) => [...state.runs.values()].flatMap(({ run }) => run.jobs.map((job) => ({ run, job }))).find(({ job }) => job.attempt === attempt);
 
   if (area === "repositories" && a === "summary") {
-    const all = summaries(state);
+    const all = summaries(state).filter(({ repository }) => !query.has("tenant") || repository.tenant === query.get("tenant"));
     return ok({ repositories: all.slice(0, Math.min(100, Number(query.get("limit") ?? 12))), total: all.length });
   }
   if (area === "runs" && a === "histogram") {

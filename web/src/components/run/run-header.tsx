@@ -4,14 +4,11 @@ import type { Job, Run } from "@/api/types";
 import { Ago, Elapsed, NowLine, RunningBar } from "@/components/time";
 import { LiveGlyph, StateGlyph, StateWord } from "@/components/state";
 import { compared, overUsual } from "@/features/runs/compare";
-import { branchOf, titleOf, triggerOf } from "@/features/runs/names";
+import { branchOf, titleOf, tookOf, triggerOf } from "@/features/runs/names";
 import { useOverTime } from "@/lib/clock";
 import { clock, duration, shortSha } from "@/lib/format";
 import { isLive, lookOf } from "@/lib/states";
 import { cn } from "@/lib/utils";
-
-/** How long the last round of a run took. Null while it goes on, and when nothing of it was measured. */
-export const tookOf = ({ finished_ms, queued_ms }: Pick<Run, "finished_ms" | "queued_ms">) => (finished_ms === null ? null : Math.max(0, finished_ms - queued_ms));
 
 /** The head of a run: what it is, how it stands and how long it took. */
 export function RunHeader({ run, finished }: { run: Run; finished: boolean }) {
