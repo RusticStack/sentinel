@@ -1,152 +1,279 @@
 "use client";
-import { lazy, Suspense, useState } from "react";
+import { lazy, Suspense, useDeferredValue, useEffect, useRef, useState } from "react";
 import type { Member, Role } from "@/api/administration";
-import { shortId } from "@/lib/format";
-import { Button } from "@/ui/button";
-import { Field } from "@/ui/field";
-import { type Problems, useForm } from "@/ui/form";
-import { Choices, Form } from "@/ui/form-parts";
-import { Actions, Cell, Name, Row, Table } from "@/ui/table";
-import { why } from "@/ui/use-change";
+import { why } from "@/components/form/use-change";
+import { toast } from "@/components/form/messages";
+import { type Column, DataTable } from "@/components/table/data-table";
+import { type MenuEntry, RowMenu, useRowMenu } from "@/components/table/row-menu";
+import { Button } from "@/components/ui/button";
+import { Empty } from "@/components/ui/empty";
+import { ChevronDownIcon, CopyIcon, EllipsisIcon, KeyRoundIcon, LogOutIcon, SearchIcon, SquareTerminalIcon, Trash2Icon, UserIcon } from "@/components/ui/icons";
+import { InputGroup, InputGroupInput } from "@/components/ui/input-group";
+import { Link } from "@/components/ui/link";
+import { serviceAccountHref } from "@/lib/places";
+import { Ago } from "@/ui/time";
 import { useAccessChange } from "./reason";
-import { ROLES, roleName } from "./words";
+import { memberName, memberPath, ROLES, roleName } from "./words";
 
-const Confirm = lazy(() => import("@/ui/confirm"));
+const Confirm = lazy(() => import("@/components/form/confirm"));
+const AddMemberDialog = lazy(() => import("./add-member"));
 
-export const memberName = (member: Member) => member.username || member.display_name;
-const memberPath = (slug: string, user: string) => `/api/v1/tenants/${encodeURIComponent(slug)}/members/${user}`;
+const NOW: Record<Role, string> = { reader: "a reader", operator: "an operator", admin: "an administrator" };
+const RANK: Record<Role, number> = { admin: 0, operator: 1, reader: 2 };
 
-export function MemberTable({ slug, members, me }: { slug: string; members: Member[]; me: string | null }) {
+/** Fewer people than this are found by looking. */
+const FILTERED_FROM = 12;
+/** Rows drawn at once. */
+const PAGE = 100;
+
+interface MemberTableProps {
+  slug: string;
+  members: Member[];
+  me: string | null;
+  q: string;
+}
+
+export function MemberTable({ slug, members, me, q }: MemberTableProps) {
   const { busy, send, press } = useAccessChange();
-  const [removing, setRemoving] = useState<Member | null>(null);
-  const [demoting, setDemoting] = useState<{ member: Member; role: Role } | null>(null);
+  const roleMenu = useRowMenu();
+  const moreMenu = useRowMenu();
+  const [asking, setAsking] = useState<{ member: Member; role: Role | null } | null>(null);
+  const [text, setText] = useState(q);
+  const [drawn, setDrawn] = useState(PAGE);
+  const wanted = useDeferredValue(text.trim().toLowerCase());
 
-  const setRole = (member: Member, role: Role) =>
-    [memberPath(slug, member.user), { method: "PUT" as const, body: { role } }, `${memberName(member)} is now ${role === "admin" ? "an administrator" : role === "operator" ? "an operator" : "a reader"}.`] as const;
+  // A new role moves the row to another group, which takes the button that had the focus out of the page.
+  const moved = useRef<string | null>(null);
+  useEffect(() => {
+    if (moved.current && document.activeElement === document.body) document.getElementById(`role-${moved.current}`)?.focus();
+    moved.current = null;
+  }, [members]);
+
+  const setRole = (member: Member, next: Role) => [memberPath(slug, member.user), { method: "PUT" as const, body: { role: next } }, `${memberName(member)} is now ${NOW[next]}.`] as const;
+  function choose(member: Member, next: Role) {
+    if (next === member.role) return;
+    if (member.user === me && member.role === "admin") return setAsking({ member, role: next });
+    moved.current = member.user;
+    void press(member.user, ...setRole(member, next), `The role of ${memberName(member)} did not change.`);
+  }
+
+  const synced = members.some(({ source }) => source === "github");
+  const columns: Column<Member>[] = [
+    {
+      head: "Name",
+      width: synced ? "md:w-[32%]" : "md:w-[38%]",
+      cell: (member) => {
+        const name = memberName(member);
+        return (
+          <span className="flex min-w-0 items-center gap-2">
+            {member.kind === "service" ? (
+              <Link href={serviceAccountHref(slug, member.user)} title={name} className="truncate decoration-line-strong hover:underline">
+                {name}
+              </Link>
+            ) : (
+              <span title={name} className={`truncate ${member.active ? "" : "text-muted-foreground"}`}>
+                {name}
+              </span>
+            )}
+            {member.user === me ? <span className="shrink-0 font-normal text-faint">you</span> : null}
+            {member.active ? null : <span className="shrink-0 font-normal text-warn max-md:hidden">suspended</span>}
+          </span>
+        );
+      },
+    },
+    {
+      head: "Sign-in",
+      width: synced ? "md:w-[26%]" : "md:w-[30%]",
+      cell: ({ username, kind, active }) => (
+        <span className="flex min-w-0">
+          {username ? (
+            <span title={username} className="truncate font-mono text-xs">
+              {username}
+            </span>
+          ) : (
+            <span className="text-faint">{kind === "service" ? "Service account" : "No user name"}</span>
+          )}
+          {active ? null : <span className="ml-2 text-warn md:hidden">suspended</span>}
+        </span>
+      ),
+    },
+    {
+      head: "Role",
+      width: synced ? "xl:w-40" : undefined,
+      phone: "side",
+      cell: (member) =>
+        member.source === "github" ? (
+          <span className="text-muted-foreground">{roleName(member.role)}</span>
+        ) : (
+          <Button id={`role-${member.user}`} variant="ghost" size="sm" className="-my-1 -ml-2.5 align-middle font-normal! text-foreground! max-md:-my-2.5 max-md:-mr-2.5 max-md:ml-0 max-md:pointer-coarse:-mr-3" aria-label={`${roleName(member.role)}, role of ${memberName(member)}`} aria-disabled={busy === member.user || undefined} {...roleMenu.trigger(member.user)}>
+            {roleName(member.role)}
+            <ChevronDownIcon className="size-3.5 text-faint" />
+          </Button>
+        ),
+    },
+    // A column that says the same in every row says nothing.
+    ...(synced
+      ? [
+          {
+            head: "Comes from",
+            priority: 3,
+            cell: ({ source, synced_ms }: Member) =>
+              source === "app" ? (
+                "Added here"
+              ) : synced_ms ? (
+                <>
+                  GitHub, confirmed <Ago ms={synced_ms} />
+                </>
+              ) : (
+                "GitHub, not confirmed yet"
+              ),
+          } satisfies Column<Member>,
+        ]
+      : []),
+    {
+      head: "Actions",
+      silent: true,
+      width: "w-14",
+      align: "end",
+      phone: "menu",
+      cell: (member) => (
+        <Button variant="ghost" size="icon-sm" className="-my-1 -mr-1.5 align-middle" aria-label={`More about ${memberName(member)}`} {...moreMenu.trigger(member.user)}>
+          <EllipsisIcon />
+        </Button>
+      ),
+    },
+  ];
+
+  const matching = members
+    .filter((member) => !wanted || memberName(member).toLowerCase().includes(wanted) || member.username?.toLowerCase().includes(wanted))
+    .sort((a, b) => RANK[a.role] - RANK[b.role] || memberName(a).localeCompare(memberName(b), "en", { numeric: true }));
+  const rows = matching.slice(0, drawn);
+  const groups = ROLES.toReversed().map(({ value, many, may }) => ({
+    key: value,
+    head: many,
+    note: may,
+    count: matching.filter(({ role }) => role === value).length,
+    rows: rows.filter(({ role }) => role === value),
+  }));
+  const ofRole = members.find(({ user }) => user === roleMenu.at?.key);
+  const ofMore = members.find(({ user }) => user === moreMenu.at?.key);
 
   return (
     <>
-      <Table caption={`Members of ${slug}`} columns={["Member", "Kind", "Role", { label: "Actions", silent: true }]}>
-        {members.map((member) => {
-          const name = memberName(member);
-          return (
-            <Row key={member.user}>
-              <Name>
-                {name}
-                {member.user === me ? <span className="font-normal text-quiet"> (you)</span> : null}
-                <span className="block font-mono text-small font-normal text-quiet">{shortId(member.user)}</span>
-              </Name>
-              <Cell label="Kind">
-                {member.kind === "service" ? "Service account" : "Person"}
-                {member.source === "github" ? ", from GitHub" : ""}
-                {member.active ? null : <span className="block text-warn">Suspended</span>}
-              </Cell>
-              <Cell label="Role">
-                {member.source === "github" ? (
-                  roleName(member.role)
-                ) : (
-                  <RoleChoice
-                    key={member.role}
-                    member={member}
-                    busy={busy === member.user}
-                    onSave={(role) => {
-                      if (member.user === me && member.role === "admin") setDemoting({ member, role });
-                      else void press(member.user, ...setRole(member, role), `The role of ${name} did not change.`);
-                    }}
-                  />
-                )}
-              </Cell>
-              <Actions>
-                {member.source === "github" ? null : (
-                  <Button onClick={() => setRemoving(member)}>
-                    Remove<span className="sr-only"> {name}</span>
-                  </Button>
-                )}
-              </Actions>
-            </Row>
-          );
-        })}
-      </Table>
+      {members.length >= FILTERED_FROM ? (
+        <div className="px-(--gutter) pb-4">
+          <InputGroup className="sm:max-w-72">
+            <SearchIcon className="size-4 shrink-0" />
+            <InputGroupInput type="search" aria-label="Find a member" placeholder="Name or sign-in" value={text} onChange={(event) => setText(event.currentTarget.value)} autoComplete="off" spellCheck={false} />
+          </InputGroup>
+        </div>
+      ) : null}
+      {rows.length ? (
+        <DataTable label={`Members of ${slug}`} columns={columns} groups={groups.filter((group) => group.rows.length)} rowKey={({ user }) => user} mark={({ kind }) => (kind === "service" ? <SquareTerminalIcon className="text-faint" /> : <UserIcon className="text-faint" />)} />
+      ) : (
+        <Empty
+          title="Nobody matches"
+          className="border-t"
+          action={
+            <Button size="sm" onClick={() => setText("")}>
+              Show all members
+            </Button>
+          }
+        >
+          No member has “{text.trim()}” in their name or sign-in.
+        </Empty>
+      )}
+      {matching.length > rows.length ? (
+        <div className="flex items-center gap-3 px-(--gutter) py-3 text-muted-foreground">
+          <Button size="sm" onClick={() => setDrawn(drawn + PAGE)}>
+            Show more
+          </Button>
+          {rows.length} of {matching.length}
+        </div>
+      ) : null}
+      {ofRole ? (
+        <RowMenu
+          menu={roleMenu}
+          label={`Role of ${memberName(ofRole)}`}
+          entries={ROLES.filter(({ value }) => ofRole.kind === "person" || value !== "admin").map(({ value, label, hint }) => ({ kind: "choice", label, hint, chosen: value === ofRole.role, onSelect: () => choose(ofRole, value) }))}
+        />
+      ) : null}
+      {ofMore ? <RowMenu menu={moreMenu} align="end" label={`More about ${memberName(ofMore)}`} entries={moreAbout(ofMore)} /> : null}
       <Suspense fallback={null}>
-        {removing ? (
-          <Confirm
-            title={removing.user === me ? `Leave ${slug}?` : `Remove ${memberName(removing)} from ${slug}?`}
-            action={removing.user === me ? "Leave" : "Remove"}
-            onConfirm={async () => {
-              const result = await send("remove", memberPath(slug, removing.user), { method: "DELETE" }, `${memberName(removing)} is no longer a member.`);
-              return result.ok ? null : why(result.error);
-            }}
-            onClose={() => setRemoving(null)}
-          >
-            <p>
-              {removing.user === me ? "You lose" : removing.kind === "service" ? "It loses" : "They lose"} access to every repository of {slug} at once, together with every token that was issued for it. Their runs and what they changed stay.
-            </p>
-          </Confirm>
-        ) : null}
-        {demoting ? (
-          <Confirm
-            title="Give up administering this organization?"
-            action="Give it up"
-            keep="Stay administrator"
-            onConfirm={async () => {
-              const [path, options, done] = setRole(demoting.member, demoting.role);
-              const result = await send("demote", path, options, done);
-              return result.ok ? null : why(result.error);
-            }}
-            onClose={() => setDemoting(null)}
-          >
-            <p>You can no longer manage {slug}, and only another administrator can undo this.</p>
-          </Confirm>
+        {asking ? (
+          asking.role ? (
+            <Confirm
+              title={`Give up administering ${slug}?`}
+              action="Give it up"
+              keep="Stay administrator"
+              onConfirm={async () => {
+                const result = await send("demote", ...setRole(asking.member, asking.role!));
+                return result.ok ? null : why(result.error);
+              }}
+              onClose={() => setAsking(null)}
+            >
+              <p>You become {NOW[asking.role]} and can no longer manage people, secrets and storage of {slug}. Only another administrator can undo this.</p>
+            </Confirm>
+          ) : (
+            <Removal slug={slug} member={asking.member} own={asking.member.user === me} onClose={() => setAsking(null)} send={send} />
+          )
         ) : null}
       </Suspense>
     </>
   );
+
+  function moreAbout(member: Member): MenuEntry[] {
+    const own = member.user === me;
+    return [
+      ...(member.kind === "service" ? [{ kind: "link", label: "Access and grants", icon: <KeyRoundIcon className="size-4 text-muted-foreground" />, href: serviceAccountHref(slug, member.user) } as const] : []),
+      {
+        kind: "action",
+        label: "Copy user ID",
+        icon: <CopyIcon className="size-4 text-muted-foreground" />,
+        onSelect: () =>
+          void navigator.clipboard.writeText(member.user).then(
+            () => toast("done", `The user ID of ${memberName(member)} is copied.`),
+            () => toast("failed", "The browser did not allow copying."),
+          ),
+      },
+      ...(member.source === "github"
+        ? []
+        : ([{ kind: "line" }, { kind: "action", danger: true, label: own ? `Leave ${slug}` : `Remove from ${slug}`, icon: own ? <LogOutIcon className="size-4" /> : <Trash2Icon className="size-4" />, onSelect: () => setAsking({ member, role: null }) }] as const)),
+    ];
+  }
 }
 
-/** A choice alone changes nothing: a select reports every option the arrow keys pass over. */
-function RoleChoice({ member, busy, onSave }: { member: Member; busy: boolean; onSave: (role: Role) => void }) {
-  const [role, setRole] = useState(member.role);
+function Removal({ slug, member, own, onClose, send }: { slug: string; member: Member; own: boolean; onClose: () => void; send: ReturnType<typeof useAccessChange>["send"] }) {
+  const name = memberName(member);
   return (
-    <div className="-my-1 flex flex-wrap items-center gap-2">
-      <select value={role} onChange={(event) => setRole(event.target.value as Role)} aria-label={`Role of ${memberName(member)}`} className="field w-36!">
-        {ROLES.filter(({ value }) => member.kind === "person" || value !== "admin").map(({ value, label }) => (
-          <option key={value} value={value}>
-            {label}
-          </option>
-        ))}
-      </select>
-      {role === member.role ? null : (
-        <Button busy={busy} onClick={() => onSave(role)}>
-          Save<span className="sr-only"> the role of {memberName(member)}</span>
-        </Button>
-      )}
-    </div>
+    <Confirm
+      title={own ? `Leave ${slug}?` : `Remove ${name} from ${slug}?`}
+      action={own ? "Leave" : "Remove"}
+      keep="Cancel"
+      onConfirm={async () => {
+        const result = await send("remove", memberPath(slug, member.user), { method: "DELETE" }, own ? `You have left ${slug}.` : `${name} is no longer a member.`);
+        return result.ok ? null : why(result.error);
+      }}
+      onClose={onClose}
+      leaves
+    >
+      <p>
+        {own ? "You lose" : `${name} loses`} access to every repository of {slug} at once. Every token issued for {own ? "you" : "this account"} here stops working.
+      </p>
+      <p>Runs that were started and changes that were made stay.</p>
+    </Confirm>
   );
 }
 
-const USER = /^usr_[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
-
-export function AddMember({ slug }: { slug: string }) {
-  const { busy, send } = useAccessChange();
-  const { form, problems } = useForm(submit);
-
-  async function submit(values: Record<string, string>, target: HTMLFormElement): Promise<Problems | void> {
-    const user = (values.user ?? "").trim();
-    if (!USER.test(user)) return { user: user ? "This is not a user ID. It starts with usr_ and is on the person's account page." : "Enter the person's user ID." };
-    const result = await send("add", memberPath(slug, user), { method: "PUT", body: { role: values.role } }, "Added. They see the repositories you give them next.");
-    if (result.ok) return target.reset();
-    return result.error.status === 404 ? { user: "No active account has this ID." } : { form: why(result.error) };
-  }
-
+/** Leads to the question who and as what. */
+export function AddMember({ slug, invites }: { slug: string; /** Where somebody without an account is asked to join. */ invites: string | null }) {
+  const [open, setOpen] = useState(false);
   return (
-    <Form {...form} label="Add a member" error={problems.form}>
-      <Field label="User ID" hint="The person finds it on their account page. It starts with usr_." error={problems.user} className="max-w-md">
-        {(wiring) => <input {...wiring} name="user" autoComplete="off" autoCapitalize="none" spellCheck={false} className="field font-mono" />}
-      </Field>
-      <Choices legend="Role" name="role" options={ROLES} chosen="reader" />
-      <Button type="submit" busy={busy === "add"}>
-        {busy === "add" ? "Adding…" : "Add member"}
+    <>
+      <Button variant="primary" size="sm" aria-haspopup="dialog" onPointerEnter={() => void import("./add-member")} onClick={() => setOpen(true)}>
+        Add member
       </Button>
-    </Form>
+      <Suspense fallback={null}>{open ? <AddMemberDialog slug={slug} invites={invites} onClose={() => setOpen(false)} /> : null}</Suspense>
+    </>
   );
 }

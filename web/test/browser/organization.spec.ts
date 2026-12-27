@@ -11,7 +11,9 @@ test("a member sees the pages that are for members", async ({ page }) => {
   await expect(pages.getByRole("link", { name: "Repositories" })).toBeVisible();
   await expect(pages.getByRole("link", { name: "Members" })).toHaveCount(0);
   await page.goto(org("/members"));
-  await expect(page.getByText("Could not read the members of acme.")).toBeVisible();
+  await expect(page.getByText("You may not see this.")).toBeVisible();
+  await expect(page.getByText("It takes the role administrator in acme.")).toBeVisible();
+  await expect(page.getByRole("main").getByRole("button", { name: "Try again" })).toHaveCount(0);
 });
 
 test("an organization is created, and a refused name is told at the field", async ({ page, fake }) => {
@@ -63,18 +65,23 @@ test.describe("as an administrator", () => {
     }
   });
 
-  test("a role changes only when it is saved, and the last administrator stays", async ({ page, fake }) => {
+  test("a role is chosen in the row, and the last administrator stays", async ({ page, fake }) => {
     await page.goto(org("/members"));
-    const role = page.getByLabel("Role of rui");
+    const role = page.getByRole("button", { name: /role of Rui Tavares$/ });
     await role.focus();
-    await page.keyboard.press("ArrowUp");
+    await page.keyboard.press("ArrowDown");
+    await expect(page.getByRole("menuitemradio", { name: /^Reader/ })).toBeFocused();
+    await expect(page.getByRole("menuitemradio", { name: /^Operator/ })).toBeChecked();
     expect(await fake("changes")).toEqual([]);
-    await page.getByRole("button", { name: "Save the role of rui" }).click();
-    await expect(page.getByText("rui is now a reader.")).toBeVisible();
+    await page.keyboard.press("Enter");
+    await expect(page.getByText("Rui Tavares is now a reader.")).toBeVisible();
+    // The row has moved to the readers, and the focus with it.
+    await expect(role).toHaveText("Reader");
+    await expect(role).toBeFocused();
 
-    await page.getByLabel("Role of dana").selectOption("Operator");
-    await page.getByRole("button", { name: "Save the role of dana" }).click();
-    const dialog = page.getByRole("dialog", { name: "Give up administering this organization?" });
+    await page.getByRole("button", { name: /role of Dana Okafor$/ }).click();
+    await page.getByRole("menuitemradio", { name: /^Operator/ }).click();
+    const dialog = page.getByRole("alertdialog", { name: "Give up administering acme?" });
     await dialog.getByRole("button", { name: "Give it up" }).click();
     await expect(dialog.getByRole("alert")).toHaveText("The tenant's last administrator keeps the admin role.");
   });
@@ -82,19 +89,22 @@ test.describe("as an administrator", () => {
   test("making an administrator asks for a proof, and declining changes nothing", async ({ page, fake }) => {
     await fake("office", { proven: false });
     await page.goto(org("/members"));
-    await page.getByLabel("Role of rui").selectOption("Administrator");
-    await page.getByRole("button", { name: "Save the role of rui" }).click();
+    const promote = async () => {
+      await page.getByRole("button", { name: /role of Rui Tavares$/ }).click();
+      await page.getByRole("menuitemradio", { name: /^Administrator/ }).click();
+    };
+    await promote();
     const proof = page.getByRole("dialog", { name: "Confirm that it is you" });
     await expect(proof.getByLabel("Your password")).toBeFocused();
     await proof.getByLabel("Your password").fill("wrong");
     await page.keyboard.press("Enter");
     await expect(proof.getByLabel("Your password")).toHaveAccessibleDescription(/That password was not accepted/);
     await page.keyboard.press("Escape");
-    await expect(page.getByText("The role of rui did not change. Nothing was changed, because you did not confirm that it is you.")).toBeVisible();
-    await page.getByRole("button", { name: "Save the role of rui" }).click();
+    await expect(page.getByText("The role of Rui Tavares did not change. Nothing was changed, because you did not confirm that it is you.")).toBeVisible();
+    await promote();
     await proof.getByLabel("Your password").fill("correct horse");
     await page.keyboard.press("Enter");
-    await expect(page.getByText("rui is now an administrator.")).toBeVisible();
+    await expect(page.getByText("Rui Tavares is now an administrator.")).toBeVisible();
   });
 
   test("a second factor can be proved with a recovery code or an app", async ({ page, fake }) => {
@@ -105,7 +115,7 @@ test.describe("as an administrator", () => {
     const proof = page.getByRole("dialog", { name: "Confirm that it is you" });
     await proof.getByRole("button", { name: /recovery code/ }).click();
     await expect(proof.getByLabel("Recovery code")).toBeFocused();
-    await proof.getByRole("button", { name: /authenticator app/ }).click();
+    await proof.getByRole("button", { name: "Use the app" }).click();
     await proof.getByLabel("Code from your authenticator app").fill("123 456");
     await proof.getByRole("button", { name: "Confirm" }).click();
     await expect(page.getByRole("heading", { name: "deploy-bot" })).toBeVisible();
@@ -113,23 +123,60 @@ test.describe("as an administrator", () => {
 
   test("a member is added by ID and removed after a warning", async ({ page }) => {
     await page.goto(org("/members"));
-    const field = page.getByLabel("User ID");
-    await field.fill("rui");
     await page.getByRole("button", { name: "Add member" }).click();
+    const adding = page.getByRole("dialog", { name: "Add a member to acme" });
+    const field = adding.getByLabel("User ID");
+    const add = adding.getByRole("button", { name: "Add member" });
+    await field.fill("rui");
+    await add.click();
     await expect(field).toHaveAccessibleDescription(/This is not a user ID/);
     await field.fill("usr_00000000-0000-4000-8000-000000000000");
-    await page.getByRole("button", { name: "Add member" }).click();
+    await add.click();
     await expect(field).toHaveAccessibleDescription(/No active account has this ID/);
     await field.fill(NEWCOMER);
-    await page.getByRole("button", { name: "Add member" }).click();
+    await add.click();
     await expect(page.getByRole("row", { name: /New Person/ })).toBeVisible();
-    await expect(field).toHaveValue("");
+    await expect(adding).toBeHidden();
 
-    await page.getByRole("button", { name: "Remove New Person" }).click();
-    const dialog = page.getByRole("dialog");
-    await expect(dialog).toContainText("They lose access to every repository of acme at once, together with every token");
+    const more = page.getByRole("button", { name: "More about New Person" });
+    await more.click();
+    await page.getByRole("menuitem", { name: "Remove from acme" }).click();
+    const dialog = page.getByRole("alertdialog", { name: "Remove New Person from acme?" });
+    await expect(dialog).toContainText("New Person loses access to every repository of acme at once.");
+    await page.keyboard.press("Escape");
+    await expect(more).toBeFocused();
+    await more.click();
+    await page.getByRole("menuitem", { name: "Remove from acme" }).click();
     await dialog.getByRole("button", { name: "Remove" }).click();
     await expect(page.getByRole("row", { name: /New Person/ })).toHaveCount(0);
+    await expect(page.getByRole("heading", { name: "Members", level: 1 })).toBeFocused();
+  });
+
+  test("members from GitHub say when they were confirmed and are not changed here", async ({ page, fake }) => {
+    const member = (n: number, display_name: string, synced_ms: number | null) => ({ user: `usr_${n}`, display_name, username: null, kind: "person", role: "reader", active: true, source: "github", synced_ms });
+    await fake("office", { admin: true, set: { members: { acme: [member(1, "Priya Raman", Date.now() - 240_000), member(2, "Tomás Rivera", null)] } } });
+    await page.goto(org("/members"));
+    await expect(page.getByRole("row", { name: /Priya Raman/ })).toContainText("GitHub, confirmed 4 min ago");
+    await expect(page.getByRole("row", { name: /Tomás Rivera/ })).toContainText("GitHub, not confirmed yet");
+    await expect(page.getByRole("button", { name: /role of/ })).toHaveCount(0);
+    await page.getByRole("button", { name: "More about Priya Raman" }).click();
+    await expect(page.getByRole("menuitem")).toHaveText(["Copy user ID"]);
+  });
+
+  test("many members are found by typing, and drawn a hundred at a time", async ({ page, fake }) => {
+    const members = Array.from({ length: 140 }, (_, i) => ({ user: `usr_${i}`, display_name: `Person ${i}`, username: `person.${i}`, kind: "person", role: i ? "reader" : "admin", active: true, source: "app", synced_ms: null }));
+    await fake("office", { admin: true, set: { members: { acme: members } } });
+    await page.goto(org("/members"));
+    const rows = page.getByRole("button", { name: /^More about/ });
+    await expect(rows).toHaveCount(100);
+    await page.getByRole("button", { name: "Show more" }).click();
+    await expect(rows).toHaveCount(140);
+    await page.getByLabel("Find a member").fill("person.77");
+    await expect(rows).toHaveCount(1);
+    await page.getByLabel("Find a member").fill("nobody at all");
+    await expect(page.getByText("Nobody matches")).toBeVisible();
+    await page.getByRole("button", { name: "Show all members" }).click();
+    await expect(rows).toHaveCount(140);
   });
 
   test("an invitation gives its link once when the controller sends no email", async ({ page, fake }) => {
@@ -320,18 +367,22 @@ test.describe("as an administrator", () => {
 test("a platform administrator from outside gives a reason first", async ({ page, fake }) => {
   await fake("office", { platform: true, outside: true, proven: false });
   await page.goto(org("/members"));
-  await page.getByRole("button", { name: "Remove rui" }).click();
-  const dialog = page.getByRole("dialog", { name: "Remove rui from acme?" });
+  const remove = async () => {
+    await page.getByRole("button", { name: "More about Rui Tavares" }).click();
+    await page.getByRole("menuitem", { name: "Remove from acme" }).click();
+  };
+  await remove();
+  const dialog = page.getByRole("alertdialog", { name: "Remove Rui Tavares from acme?" });
   await dialog.getByRole("button", { name: "Remove" }).click();
   await expect(dialog.getByRole("alert")).toHaveText("Give your reason at the top of the page first.");
   expect(await fake("changes")).toEqual([]);
   await page.keyboard.press("Escape");
   await page.getByLabel("Your reason").fill("their account was taken over");
-  await page.getByRole("button", { name: "Remove rui" }).click();
+  await remove();
   await dialog.getByRole("button", { name: "Remove" }).click();
   const proof = page.getByRole("dialog", { name: "Confirm that it is you" });
   await proof.getByLabel("Your password").fill("correct horse");
   await proof.getByRole("button", { name: "Confirm" }).click();
-  await expect(page.getByRole("row", { name: /rui/ })).toHaveCount(0);
+  await expect(page.getByRole("row", { name: /Rui Tavares/ })).toHaveCount(0);
   expect((await fake("changes")).at(-1).body).toEqual({ reason: "their account was taken over" });
 });
