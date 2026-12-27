@@ -242,7 +242,11 @@ fn end(stream: &mut UnixStream, outcome: Result<(), &str>) -> io::Result<()> {
 
 /// Gives the caller's place back before the caller learns that it is done, so that its next command finds one free: a
 /// parameter is dropped before the ones in front of it.
-fn answer(mut stream: UnixStream, live: Live, place: impl Drop) {
+fn answer<R: FnOnce(Arc<AtomicUsize>)>(
+    mut stream: UnixStream,
+    live: Live,
+    place: DropGuard<Arc<AtomicUsize>, R>,
+) {
     let asked = (|| -> io::Result<_> {
         stream.set_read_timeout(Some(PATIENCE))?;
         let args = receive(&mut stream)?;
