@@ -97,7 +97,8 @@ test.describe("as a platform administrator", () => {
     await page.goto(`/workers/${HIDDEN_WORKER}`);
     await expect(page.locator("#main").getByText("sudo sentinel-worker upgrade")).toBeVisible();
     await expect(page.locator("#main").getByText("can be seen by members of an organization that may use it")).toBeVisible();
-    await expect(page.getByRole("region", { name: "Network for jobs" })).toContainText("sudo sentinel-worker network egress");
+    await page.goto(`/workers/${REMOTE_WORKER}`);
+    await expect(page.getByRole("region", { name: "Network for jobs" })).toContainText("sudo sentinel-worker job-network egress --with-packages");
   });
 
   test("a machine is added with one command and followed to its first job", async ({ page, fake }) => {
@@ -116,7 +117,7 @@ test.describe("as a platform administrator", () => {
     const title = page.getByRole("heading", { level: 1 });
     await expect(title).toHaveText("Run this command on the machine");
     await expect(title).toBeFocused();
-    await expect(page.getByRole("region", { name: "Command that adds the worker" })).toContainText("install --name build-9 --job-network egress <<'EOF'");
+    await expect(page.getByRole("region", { name: "Command that adds the worker" })).toContainText("install --name build-9 --job-network egress --with-packages <<'EOF'");
     await expect(page.getByText("Waiting for the machine.")).toBeVisible();
     // The secret is on the page only: not in its address, not kept, and gone once it is of no use.
     expect(page.url()).not.toContain("sntl_");
@@ -131,11 +132,11 @@ test.describe("as a platform administrator", () => {
     await expect(page.locator("#main").getByText("systemctl status sentinel-worker")).toBeVisible();
     await fake("office", { enroll: "connected" });
     await expect(title).toHaveText("build-9 is ready for jobs");
-    await expect(page.getByText("jobs may use the network")).toBeVisible();
     await fake("office", { first: "running" });
     await expect(page.getByText("build of acme/app is running")).toBeVisible();
     await page.getByRole("link", { name: "Open worker" }).click();
     await expect(title).toHaveText("build-9");
+    await expect(page.getByRole("region", { name: "Network for jobs" })).toContainText("Allowed");
   });
 
   test("a machine that does not come within a minute gets help", async ({ page }) => {
@@ -165,9 +166,8 @@ test.describe("as a platform administrator", () => {
     await expect(page.getByRole("heading", { level: 1 })).toHaveText("The command expired unused");
   });
 
-  test("a pipeline that asks for the network answers the question", async ({ page, fake }) => {
-    const setup = { ready: true, problems: [], address: "ci.example.test:7443", private: false, archs: ["x86_64"], listen: "0.0.0.0:7443", egress_wanted: true };
-    await fake("office", { set: { setup } });
+  test("a job that waits for the network answers the question", async ({ page, fake }) => {
+    await fake("office", { everything: true });
     await page.goto("/workers/add");
     await expect(page.getByRole("radio", { name: /^Yes/ })).toBeChecked();
     await expect(page.getByRole("button", { name: "Create command" })).toBeEnabled();

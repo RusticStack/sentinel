@@ -28,12 +28,10 @@ export interface Fleet {
   empty: string[];
   /** What brings an outdated machine up to date, run on it. */
   upgrade: string | null;
-  /** What changes whether the jobs of a machine may use the network, run on it. */
-  networks: Hosts["job_network_commands"] | null;
 }
 
 export const FLEET_PARTS = ["workers", "queue", "pending", "active"] as const;
-const NOWHERE = ["no_matching_worker", "disk_short", "worker_offline", "arch_mismatch", "label_missing", "runtime_missing"];
+const NOWHERE = ["no_worker", "no_matching_worker", "disk_short", "worker_offline", "arch_mismatch", "label_missing", "runtime_missing"];
 
 /** `hosts` and `pools` are read for platform administrators only. */
 export function fleetOf(work: Work, hosts: Loaded<Hosts> | null, pools: Loaded<Pools> | null, at: number): Fleet {
@@ -48,7 +46,6 @@ export function fleetOf(work: Work, hosts: Loaded<Hosts> | null, pools: Loaded<P
     machines,
     failed,
     upgrade: hosts?.ok ? hosts.value.upgrade_command : null,
-    networks: (hosts?.ok && hosts.value.job_network_commands) || null,
     empty: [...new Set(named)].filter((name) => !used.has(name)).sort(),
     stuck: waitingOf(work).flatMap(({ run, known, jobs }) =>
       jobs
@@ -62,7 +59,7 @@ export function fleetOf(work: Work, hosts: Loaded<Hosts> | null, pools: Loaded<P
 export function newerFleet(old: Fleet, next: Fleet): Fleet {
   if (!next.failed.length) return next;
   const seen = new Set(next.machines.map(({ id }) => id));
-  return { ...next, machines: [...next.machines, ...old.machines.filter(({ id }) => !seen.has(id))].sort(byNeed), upgrade: next.upgrade ?? old.upgrade, networks: next.networks ?? old.networks };
+  return { ...next, machines: [...next.machines, ...old.machines.filter(({ id }) => !seen.has(id))].sort(byNeed), upgrade: next.upgrade ?? old.upgrade };
 }
 
 /** What workers ran, by their ids. */

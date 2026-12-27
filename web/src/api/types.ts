@@ -110,9 +110,11 @@ export interface FailureReason {
   line: number | null;
   /** With the labels the tool printed. */
   values: { label: string; value: string }[];
+  /** The frame and the line, from 1 in the whole log, that state the error. Null when no line does. */
   log_seq: number | null;
-  /** From 1, in the whole log. */
   log_line: number | null;
+  /** Where the output of the step stopped. */
+  end_line: number | null;
   /** Equal for equal failures within one answer. */
   group: string;
 }

@@ -3,7 +3,7 @@ import { test } from "node:test";
 import type { FailureReason, LogFrame } from "../../src/api/types.ts";
 import { aroundLog, aroundSource, linesOf, readExcerpt, saying } from "../../src/features/runs/excerpt.ts";
 
-const reason: FailureReason = { attempt: "att", kind: "output", step: { index: 1, id: "unit", outcome: "failed", exit_code: 1, signal: null }, message: null, test: null, path: null, line: null, values: [], log_seq: 20, log_line: 20, group: "g" };
+const reason: FailureReason = { attempt: "att", kind: "output", step: { index: 1, id: "unit", outcome: "failed", exit_code: 1, signal: null }, message: null, test: null, path: null, line: null, values: [], log_seq: 20, log_line: 20, end_line: 20, group: "g" };
 const page = (frames: LogFrame[], first_line: number, next_after: number | null = null) => ({ attempt: "att", first_line, frames, complete: true, gaps: [], next_after, step_done: true });
 const frames = (from: number, to: number, step = 1): LogFrame[] => Array.from({ length: to - from + 1 }, (_, i) => ({ seq: from + i, step, stream: "stdout", text: `line ${from + i}\n` }));
 
@@ -25,14 +25,21 @@ test("an error further up stands among its own lines", () => {
   assert.equal(cut.last, false);
 });
 
-test("a line is marked only when it says something, and then it is what the step said", () => {
-  const says = (text: string, seq = 20) => aroundLog(page([{ seq, step: 1, stream: "stderr", text }], 20), reason, 8)!;
-  assert.equal(says("Waiting for the bank\n").marked, null);
-  assert.equal(saying(says("Waiting for the bank\n")), null);
-  assert.equal(says("Error: no such bucket\n").marked, 20);
+test("a line is marked only when the controller says that it states the error", () => {
+  const says = (text: string, over: Partial<FailureReason> = {}) => aroundLog(page([{ seq: 20, step: 1, stream: "stderr", text }], 20), { ...reason, ...over }, 8)!;
+  assert.equal(says("sh: 1: pnpm: not found\n").marked, 20);
   assert.equal(saying(says("  error: operation error S3: StatusCode: 403\n")), "operation error S3: StatusCode: 403");
-  // What a report names is marked whatever it says.
-  assert.equal(aroundLog(page([{ seq: 20, step: 1, stream: "stdout", text: "left: 2\n" }], 20), { ...reason, kind: "message" }, 8)!.marked, 20);
+  const silent = says("0 errors\n", { log_seq: null, log_line: null });
+  assert.equal(silent.marked, null);
+  assert.equal(saying(silent), null);
+});
+
+test("without such a line the end of the output is shown", async () => {
+  const asked: string[] = [];
+  const read = async (path: string) => (asked.push(path), { ok: true, value: page(frames(13, 24), 13) });
+  const cut = await readExcerpt(read as never, { ...reason, log_seq: null, log_line: null });
+  assert.deepEqual(asked, ["/api/v1/attempts/att/logs?line=13&limit=18"]);
+  assert.ok(cut?.marked === null && cut.lines.includes("line 20"));
 });
 
 test("colours and overwritten lines are not shown", () => {

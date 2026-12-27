@@ -148,7 +148,6 @@ export function office(now = Date.now()): Office {
       ready: from.connected,
       source: from.connected ? "203.0.113.24" : null,
       isolation: ["container", "microvm"],
-      job_network: "none",
       software: from.software,
       outdated: false,
       uninstall_requested_ms: null,
@@ -676,7 +675,7 @@ export function handle(state: World, it: Office, { method, parts, query, body, h
       return ok({ pool: b, granted: method === "PUT" });
     }
     if (a === "workers") {
-      if (!b) return ok({ workers: it.hosts, upgrade_command: "sudo sentinel-worker upgrade", job_network_commands: { egress: "sudo sentinel-worker network egress", none: "sudo sentinel-worker network none" } });
+      if (!b) return ok({ workers: it.hosts, upgrade_command: "sudo sentinel-worker upgrade" });
       const host = it.hosts.find((each) => each.id === b);
       if (!host) return missing();
       if (c === "uninstall") {
@@ -696,7 +695,7 @@ export function handle(state: World, it: Office, { method, parts, query, body, h
         it.enrollments.unshift(issued);
         const secret = `sntl_${"9d".repeat(32)}`;
         const script = { url: "https://ci.example.test/api/v1/worker/install.sh", sha256: "4f".repeat(32) };
-        const command = `f=$(mktemp) && curl -fsSL ${script.url} -o "$f" \\\n  && echo "${script.sha256}  $f" | sha256sum -c --quiet - \\\n  && $(command -v sudo) sh "$f" install${body.name ? ` --name ${body.name}` : ""} --job-network ${body.job_network} <<'EOF'\n${secret}\nEOF\n`;
+        const command = `f=$(mktemp) && curl -fsSL ${script.url} -o "$f" \\\n  && echo "${script.sha256}  $f" | sha256sum -c --quiet - \\\n  && $(command -v sudo) sh "$f" install${body.name ? ` --name ${body.name}` : ""} --job-network ${body.job_network} --with-packages <<'EOF'\n${secret}\nEOF\n`;
         return ok({ id: issued.id, pool: issued.pool, expires_ms: issued.expires_ms, host: issued.host, command, secret, script }, 201);
       }
       const enrollment = it.enrollments.find((each) => each.id === b);
@@ -772,11 +771,10 @@ export function arrange(state: World, it: Office, input: Arrangement) {
       const host = it.hosts.at(-1)!;
       host.connected = input.enroll !== "enrolled";
       host.ready = input.enroll === "connected";
-      host.job_network = it.network;
       Object.assign(host.host, { reserved: { cpu_millis: 0, memory_bytes: 0, disk_bytes: 0 } });
       it.ran[host.id] ??= [];
       const nothing = { cpu_millis: 0, memory_bytes: 0, disk_bytes: 0 };
-      if (host.connected && !it.workers.some((worker) => worker.id === host.id)) it.workers.push({ ...structuredClone(it.workers[0]!), id: host.id, name: host.name, pool: host.pool, held_attempts: 0, held: nothing, free: it.workers[0]!.capacity! });
+      if (host.connected && !it.workers.some((worker) => worker.id === host.id)) it.workers.push({ ...structuredClone(it.workers[0]!), id: host.id, name: host.name, pool: host.pool, labels: it.network === "egress" ? ["egress"] : [], held_attempts: 0, held: nothing, free: it.workers[0]!.capacity! });
     }
   }
 }
@@ -787,7 +785,7 @@ function everything(it: Office, now = Date.now()) {
     { code: "disk_short", disk_short: 80 * GIB },
     { code: "worker_offline" },
     { code: "arch_mismatch" },
-    { code: "label_missing" },
+    { code: "label_missing", labels: ["egress"] },
     { code: "runtime_missing", os: "linux", isolation: "microvm" },
     { code: "policy", detail: "unapproved image" },
     { code: "resource_lock", resource: "staging-database" },

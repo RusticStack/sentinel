@@ -77,8 +77,9 @@ export function page(log: FakeLog, attempt: string, query: URLSearchParams): Log
   const limit = Math.min(500, Number(query.get("limit") ?? 100));
   const step = query.has("step") ? Number(query.get("step")) : null;
   const line = query.get("line");
-  // The fake looks up only the one line the interface asks for: one past the end.
-  const after = line ? log.last() : Number(query.get("after") ?? 0);
+  let after = line ? log.last() : Number(query.get("after") ?? 0);
+  // A page starts with the frame that has the line.
+  if (line) while (after > 0 && log.lineAt(after + 1) > Number(line)) after--;
   const frames: LogFrame[] = [];
   let size = 0;
   let next_after: number | null = null;

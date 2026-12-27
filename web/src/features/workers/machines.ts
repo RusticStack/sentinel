@@ -35,8 +35,8 @@ export const byNeed = (a: Machine, b: Machine) => STANDINGS.indexOf(standingOf(a
 /** The number alone: "0.2.0" of "sentinel 0.2.0". */
 export const versionOf = ({ software }: Machine) => software?.replace(/^sentinel\s+/, "") ?? null;
 
-/** Whether its jobs may use the network. The label is what a pipeline asks for, and all that a reader without the platform's record sees. */
-export const hasNetwork = ({ host, work }: Machine): boolean | null => (host?.job_network ? host.job_network === "egress" : work ? work.labels.includes("egress") : null);
+/** Whether its jobs may use the network. The label is what pipelines ask for. Null where only the platform's record is there, which has no labels. */
+export const hasNetwork = ({ work }: Machine): boolean | null => (work ? work.labels.includes("egress") : null);
 
 export const isWorking = (machine: Machine) => machine.connected && standingOf(machine) !== "unfit";
 

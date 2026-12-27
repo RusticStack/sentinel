@@ -16,7 +16,7 @@ import { PageHead } from "@/components/page/page-head";
 import { CopyButton } from "@/components/run/copy-button";
 import { useChanges } from "@/components/shell/changes";
 import { StateGlyph } from "@/components/state";
-import { Ago, Elapsed } from "@/components/time";
+import { Ago, Elapsed } from "@/components/time/elapsed";
 import { Button, buttonVariants } from "@/components/ui/button";
 import { DownloadIcon } from "@/components/ui/icons";
 import { Input } from "@/components/ui/input";
@@ -52,22 +52,24 @@ interface AddProps {
   organizations: string[];
   /** Commands that were given out before. */
   unused: ReactNode;
+  /** A job waits for a worker that gives it the network. */
+  wanted: boolean;
   /** What else there is to say before a command is made. */
   children: ReactNode;
 }
 
 export function AddWorker(props: AddProps) {
-  const [issued, setIssued] = useState<{ of: IssuedEnrollment; at: number } | null>(null);
-  return issued ? <Issued key={issued.of.id} issued={issued.of} at={issued.at} address={props.setup.address ?? null} onAgain={() => setIssued(null)} /> : <Terms {...props} onIssued={(of) => setIssued({ of, at: now() })} />;
+  const [issued, setIssued] = useState<{ of: IssuedEnrollment; network: JobNetwork; at: number } | null>(null);
+  return issued ? <Issued key={issued.of.id} issued={issued.of} network={issued.network} at={issued.at} address={props.setup.address ?? null} onAgain={() => setIssued(null)} /> : <Terms {...props} onIssued={(of, network) => setIssued({ of, network, at: now() })} />;
 }
 
-function Terms({ setup, pools, organizations, unused, children, onIssued }: AddProps & { onIssued: (issued: IssuedEnrollment) => void }) {
+function Terms({ setup, wanted, pools, organizations, unused, children, onIssued }: AddProps & { onIssued: (issued: IssuedEnrollment, network: JobNetwork) => void }) {
   const { send } = useChange();
   const { form, problems, busy } = useForm(submit);
   const [options, setOptions] = useState(false);
   // Neither answer is harmless, so nobody gets one without having seen it: without the network builds wait for ever,
   // with it any code that runs can talk to the outside.
-  const [network, setNetwork] = useState<JobNetwork | "">(setup.egress_wanted ? "egress" : "");
+  const [network, setNetwork] = useState<JobNetwork | "">(wanted ? "egress" : "");
   /** Made by an earlier try whose command was then refused. */
   const made = useRef<string | null>(null);
   // The page is read again once the pool is there, and the form must not change under the person.
@@ -97,7 +99,7 @@ function Terms({ setup, pools, organizations, unused, children, onIssued }: AddP
     const pool = first ? await makePool() : { id: values.pool ?? pools[0]!.id };
     if ("problem" in pool) return { form: pool.problem };
     const result = await send<IssuedEnrollment>("issue", "/api/v1/admin/worker-enrollments", { body: { pool: pool.id, ...(name ? { name } : null), lifetime_ms: Number(values.hours) * HOUR, job_network: network, ...policy } });
-    if (result.ok) return onIssued(result.value);
+    if (result.ok) return onIssued(result.value, network);
     const { problems: unready } = result.error.details ?? {};
     return { form: Array.isArray(unready) ? unready.map(({ message }) => sentence(String(message))).join(" ") : why(result.error) };
   }
@@ -147,7 +149,7 @@ function Terms({ setup, pools, organizations, unused, children, onIssued }: AddP
               { value: "none", label: "No", hint: "Jobs only see what is in the repository and the image." },
             ]}
           />
-          {setup.egress_wanted ? <p className="-mt-3 text-xs text-muted-foreground">A pipeline here asks for the network, so yes is chosen. With no, its jobs wait for another worker.</p> : null}
+          {wanted ? <p className="-mt-3 text-xs text-muted-foreground">A job that waits now asks for the network, so yes is chosen. With no, it waits for another worker.</p> : null}
           <details open={options} onToggle={(event) => setOptions(event.currentTarget.open)}>
             <summary className="w-fit text-muted-foreground hover:text-foreground">Limits, priority and expiry</summary>
             <div className="mt-4 grid gap-x-4 gap-y-5 sm:grid-cols-2">
@@ -201,7 +203,7 @@ const Address = ({ children }: { children: ReactNode }) => <code className="font
 
 const ORDER: EnrollmentState[] = ["waiting", "installing", "enrolled", "connected"];
 
-function Issued({ issued, at, address, onAgain }: { issued: IssuedEnrollment; at: number; address: string | null; onAgain: () => void }) {
+function Issued({ issued, network, at, address, onAgain }: { issued: IssuedEnrollment; network: JobNetwork; at: number; address: string | null; onAgain: () => void }) {
   const { state, since, machine, removed, lost, reread } = useEnrollment(issued.id, at);
   const { remove, dialog } = useWorkerActions(reread);
   const { busy, press } = useChange();
@@ -294,7 +296,7 @@ function Issued({ issued, at, address, onAgain }: { issued: IssuedEnrollment; at
               ) : null
             }
           />
-          {ready && machine ? <FirstJob id={machine.id} at={since} offline={machine.job_network === "none"} /> : <Step at={4} reached={reached} name="First job" since={since} />}
+          {ready && machine ? <FirstJob id={machine.id} at={since} offline={network === "none"} /> : <Step at={4} reached={reached} name="First job" since={since} />}
         </ol>
       )}
       {lost ? (
@@ -307,8 +309,8 @@ function Issued({ issued, at, address, onAgain }: { issued: IssuedEnrollment; at
   );
 }
 
-const sizeOf = ({ arch, isolation, job_network, host: { reported } }: Host) =>
-  [cores(reported.cpu_millis), `${bytes(reported.memory_bytes)} of memory`, arch, job_network && (job_network === "egress" ? "jobs may use the network" : "jobs have no network"), isolation.length ? `runs ${isolation.map((kind) => (kind === "microvm" ? "microVMs" : kind === "container" ? "containers" : "jobs on the machine itself")).join(" and ")}` : null].filter(Boolean).join(", ");
+const sizeOf = ({ arch, isolation, host: { reported } }: Host) =>
+  [cores(reported.cpu_millis), `${bytes(reported.memory_bytes)} of memory`, arch, isolation.length ? `runs ${isolation.map((kind) => (kind === "microvm" ? "microVMs" : kind === "container" ? "containers" : "jobs on the machine itself")).join(" and ")}` : null].filter(Boolean).join(", ");
 
 /** One thing the machine has to do. Only the one it is at says more than its name. */
 function Step({ at, reached, name, doing, done, help, since, failed }: { at: number; reached: number; name: string; doing?: ReactNode; done?: ReactNode; help?: ReactNode; since: number; failed?: boolean }) {

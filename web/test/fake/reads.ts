@@ -40,19 +40,19 @@ function reasonOf(state: World, job: HeldJob): FailureReason | null {
   const said = state.reasons.get(job.attempt);
   const log = state.logs.get(job.attempt);
   if (said || !log || log.expired_ms) return said ?? null;
-  // Nothing in the output is recognised: the last frame that speaks of an error, or else the last one.
-  let seq = log.last();
-  for (let at = seq; at > Math.max(0, seq - 200); at--) {
+  // Nothing in the output is recognised: the last frame that speaks of an error, or none.
+  const end = log.last();
+  let seq: number | null = null;
+  for (let at = end; at > Math.max(0, end - 200); at--) {
     if (/error/i.test(log.frame(at)?.text ?? "")) {
       seq = at;
       break;
     }
   }
-  const lines = log.frame(seq)?.text.trimEnd().split("\n") ?? [];
-  const spoken = lines.findLastIndex((text) => /error/i.test(text));
-  const inside = spoken < 0 ? Math.max(0, lines.length - 1) : spoken;
+  const linesOf = (at: number) => log.frame(at)?.text.trimEnd().split("\n") ?? [];
+  const log_line = seq === null ? null : log.lineAt(seq) + linesOf(seq).findLastIndex((text) => /error/i.test(text));
   const step = state.failures.get(job.attempt)?.failed_step ?? null;
-  return { attempt: job.attempt, kind: "output", step, message: null, test: null, path: null, line: null, values: [], log_seq: seq, log_line: log.lineAt(seq) + inside, group: `output-${step?.id}-${step?.exit_code}` };
+  return { attempt: job.attempt, kind: "output", step, message: null, test: null, path: null, line: null, values: [], log_seq: seq, log_line, end_line: log.lineAt(end) + Math.max(0, linesOf(end).length - 1), group: `output-${step?.id}-${step?.exit_code}` };
 }
 
 function times(state: World, run: HeldRun): RunTimes {

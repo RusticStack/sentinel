@@ -9,7 +9,8 @@ import { Fact, Facts, Section } from "@/components/page/section";
 import { BusyButton } from "@/components/form/busy-button";
 import { TopBar } from "@/components/shell/top-bar";
 import { StateGlyph } from "@/components/state";
-import { Ago, CoreTicks, Elapsed, NotLive } from "@/components/time";
+import { CoreTicks } from "@/components/time/core-ticks";
+import { Ago, Elapsed, NotLive } from "@/components/time/elapsed";
 import { buttonVariants } from "@/components/ui/button";
 import { EllipsisIcon, TriangleAlertIcon } from "@/components/ui/icons";
 import { Link } from "@/components/ui/link";
@@ -20,7 +21,7 @@ import { workersHref } from "@/lib/places";
 import { runHref } from "@/lib/routes";
 import { Command } from "./command";
 import { useWorkerActions } from "./controls";
-import { type Fleet, troubleOf } from "./fleet";
+import { troubleOf } from "./fleet";
 import { CoreLanes, LaneScale } from "./lanes";
 import { hasNetwork, loadOf, type Machine, shareOf, standingOf, versionOf } from "./machines";
 import { Doing } from "./standing";
@@ -101,7 +102,7 @@ export function WorkerView({ id, ...props }: FleetProps & { id: string }) {
         ) : (
           <p className="px-(--gutter) py-4 text-muted-foreground">{work ? "What it ran of late could not be read." : "Its jobs can be seen by members of an organization that may use it."}</p>
         )}
-        {host ? <Network of={machine} commands={fleet.networks} /> : null}
+        {host ? <Network of={machine} /> : null}
         {host ? (
           <Suspense fallback={null}>
             <Limits id={id} name={name} host={host.host} onSaved={reread} />
@@ -114,23 +115,17 @@ export function WorkerView({ id, ...props }: FleetProps & { id: string }) {
 }
 
 /** Set on the machine and nowhere else: its operator decides what the code of others may reach from there. */
-function Network({ of, commands }: { of: Machine; commands: Fleet["networks"] }) {
+function Network({ of }: { of: Machine }) {
   const has = hasNetwork(of);
   if (has === null) return null;
   return (
     <Section title="Network for jobs" aside={has ? "Allowed" : "Not allowed"}>
       <div className="px-(--gutter) pb-4 text-muted-foreground">
         <p className="max-w-[72ch]">{has ? "Its jobs may use the network, and it takes jobs that ask for the label egress. That is for code you trust." : "Its jobs only see what is in the repository and the image. Jobs that ask for the label egress wait for another worker."}</p>
-        {commands ? (
-          <div className="mt-2">
-            To {has ? "take it away" : "allow it"}, run this on the machine:
-            <Command text={commands[has ? "none" : "egress"]} />
-          </div>
-        ) : (
-          <p className="mt-1">
-            To change it, set job_network to {has ? "none" : "egress"} in the worker's configuration on the machine and restart sentinel-worker.
-          </p>
-        )}
+        <div className="mt-2">
+          To {has ? "take it away" : "allow it"}, run this on the machine:
+          <Command text={has ? "sudo sentinel-worker job-network none" : "sudo sentinel-worker job-network egress --with-packages"} />
+        </div>
       </div>
     </Section>
   );

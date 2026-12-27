@@ -1,5 +1,5 @@
 import type { ReactNode } from "react";
-import { Ago } from "@/components/time";
+import { Ago } from "@/components/time/elapsed";
 import { Link } from "@/components/ui/link";
 import { count } from "@/lib/format";
 import { runHref } from "@/lib/routes";

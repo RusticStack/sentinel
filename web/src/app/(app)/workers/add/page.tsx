@@ -1,5 +1,6 @@
 import type { Metadata } from "next";
 import type { Enrollments, Pools, WorkerSetup } from "@/api/administration";
+import type { Queue } from "@/api/work";
 import { Load, Problem, sentence } from "@/components/page/load";
 import { PageHead } from "@/components/page/page-head";
 import { Section } from "@/components/page/section";
@@ -13,12 +14,14 @@ export const metadata: Metadata = { title: "Add a worker" };
 
 export default async function AddWorkerPage() {
   await platformOnly();
-  const [current, setup, pools, enrollments] = await Promise.all([
+  const [current, setup, pools, enrollments, queue] = await Promise.all([
     session(),
     read<WorkerSetup>("/api/v1/admin/worker-setup").then(required),
     read<Pools>("/api/v1/admin/pools"),
     read<Enrollments>("/api/v1/admin/worker-enrollments?limit=100"),
+    read<Queue>("/api/v1/queue"),
   ]);
+  const wanted = queue.ok && queue.value.jobs.some(({ reason }) => reason.labels?.includes("egress"));
   const organizations = current.ok ? current.value.tenants.map(({ slug }) => slug) : [];
   const unused = enrollments.ok ? enrollments.value.enrollments.filter(({ state }) => state === "waiting" || state === "installing") : [];
   const known = pools.ok ? pools.value.pools : [];
@@ -39,7 +42,7 @@ export default async function AddWorkerPage() {
           value.ready ? (
             <Load of={pools} what="the pools">
               {({ pools: all }) => (
-                <AddWorker setup={value} pools={all.filter(({ active }) => active)} organizations={organizations} unused={given}>
+                <AddWorker setup={value} wanted={wanted} pools={all.filter(({ active }) => active)} organizations={organizations} unused={given}>
                   {value.private ? null : <PrivateNetwork {...value} />}
                 </AddWorker>
               )}

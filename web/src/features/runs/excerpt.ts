@@ -29,8 +29,10 @@ export async function readExcerpt(read: Read, reason: FailureReason): Promise<Ex
     const source = await read<SourceExcerpt>(`/api/v1/attempts/${reason.attempt}/source`);
     if (source.ok) return aroundSource(source.value);
   }
-  if (reason.log_seq === null) return null;
-  const page = await read<LogPage>(`/api/v1/attempts/${reason.attempt}/logs?after=${Math.max(0, reason.log_seq - FRAMES)}&limit=${2 * FRAMES}`);
+  const { log_seq, end_line } = reason;
+  if (log_seq === null && end_line === null) return null;
+  const from = log_seq === null ? `line=${Math.max(1, end_line! - LOG_LINES + 1)}` : `after=${Math.max(0, log_seq - FRAMES)}`;
+  const page = await read<LogPage>(`/api/v1/attempts/${reason.attempt}/logs?${from}&limit=${2 * FRAMES}`);
   return page.ok ? aroundLog(page.value, reason, linesOf(reason)) : null;
 }
 
@@ -42,15 +44,12 @@ export function aroundSource({ first_line, line, lines }: SourceExcerpt): Excerp
   return { of: "source", first: from, marked: line, lines: cut.map((text) => text.slice(depth)), last: false };
 }
 
-/** Whether a line is the error, and not only where the output ends. */
-export const isTold = (kind: FailureReason["kind"], line: string) => kind !== "output" || /error/i.test(line);
-
 /** What the marked line says, for a heading: "error: " is what the page says already. */
 export function saying({ first, marked, lines }: Excerpt): string | null {
   return (marked !== null && lines[marked - first]?.trim().replace(/^error:\s*/i, "")) || null;
 }
 
-export function aroundLog({ frames, first_line, next_after }: LogPage, { kind, step, log_line }: FailureReason, count: number): Excerpt | null {
+export function aroundLog({ frames, first_line, next_after }: LogPage, { step, log_line, end_line }: FailureReason, count: number): Excerpt | null {
   if (first_line === null) return null;
   const lines = frames.map(({ text }) => text).join("").split("\n");
   if (lines.at(-1) === "") lines.pop();
@@ -68,16 +67,15 @@ export function aroundLog({ frames, first_line, next_after }: LogPage, { kind, s
     while (to > from && steps[to - 1] !== step.index) to--;
     if (from === to) [from, to] = [0, lines.length];
   }
-  const marked = log_line === null ? to - 1 : Math.min(to - 1, Math.max(from, log_line - first_line));
-  // Without a report the controller names the last line that has an error in it, or else the last line, which says nothing.
-  const says = log_line !== null && isTold(kind, lines[marked]!);
+  const line = log_line ?? end_line;
+  const middle = line === null ? to - 1 : Math.min(to - 1, Math.max(from, line - first_line));
   // Most of what follows an error is what it led to; what came before it says where it was.
-  const end = Math.min(to, Math.max(from + count, marked + 1 + Math.floor(count / 2)));
+  const end = Math.min(to, Math.max(from + count, middle + 1 + Math.floor(count / 2)));
   const start = Math.max(from, end - count);
   return {
     of: "log",
     first: first_line + start,
-    marked: says ? log_line : null,
+    marked: log_line,
     lines: lines.slice(start, end).map((text) => plain(settled(text))),
     last: end === to && (to < lines.length || next_after === null),
   };

@@ -14,6 +14,8 @@ export interface WaitReason {
   cpu_short?: number;
   memory_short?: number;
   disk_short?: number;
+  /** What it asks for, where a label is what is missing. */
+  labels?: string[];
 }
 
 export interface QueuedJob {
