@@ -1,4 +1,5 @@
 //! Every pull runs `podman pull` even for a resident digest, to recheck the attempt's registry authority.
+//! An anonymous pull into the shared store is the exception ([`podman::registry_check_needed`]).
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -12,6 +13,8 @@ use std::{
 
 use crate::{Error, Result, attempt::Cancel, microvm::GuestEntry, podman};
 
+/// Digests remembered from pulls. A reclaimed image stays in the list: it ranks this worker for placement and never
+/// proves that an image is there.
 pub const MAX_HELD: usize = 1024;
 
 /// Recently pulled digests are never reclaimed: an attempt may be about to create its container.

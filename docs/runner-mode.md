@@ -100,7 +100,7 @@ logs, artifacts and `actions/cache` stay on GitHub.
 
 ## A runner in a microVM
 
-`[runner] sandbox = "microvm"` runs each lease in a Firecracker guest, the job VM of the [executor](executor.md) with the
+`[runner] sandbox = "microvm"` runs each lease in a Firecracker guest, the job VM of the [executor](architecture.md#how-a-job-travels) with the
 same egress policy, snapshots and startup reconciliation:
 
 - the configuration goes into the guest's in-memory secret directory, and the entry point removes the file once read;

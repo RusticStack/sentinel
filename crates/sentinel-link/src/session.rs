@@ -522,6 +522,8 @@ pub enum LogVerdict {
     Acked(u64),
     /// Not yet durable: the session calls log_sync before acknowledging, so one fsync covers a burst of frames.
     Stored(u64),
+    /// For what no resend can repair: the worker stops sending this log. A fault that may pass is `Retry`, which
+    /// closes the connection and has the worker send again from its last acknowledgement.
     Refused,
     Retry,
 }
@@ -2602,6 +2604,8 @@ impl WorkerSession {
     }
 }
 
+/// Well below the worker's window (`MAX_UNACKED_LOG_FRAMES`), so a full window never waits for an acknowledgement that
+/// is held back here.
 const LOG_SYNC_FRAMES: usize = 64;
 
 fn flush_log_acks(
@@ -4894,7 +4898,8 @@ pub fn host_id() -> [u8; 16] {
     )
 }
 
-/// `host_id` over already-read machine and boot ids.
+/// The boot id tells a cloned image, which kept its `machine-id`, from the original. Without either file the worker
+/// states no host and is accounted for alone.
 pub fn host_id_from(machine: Option<&str>, boot: Option<&str>) -> [u8; 16] {
     let mut out = [0u8; 16];
     let digest = match (machine, boot) {

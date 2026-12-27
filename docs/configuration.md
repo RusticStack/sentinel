@@ -48,7 +48,7 @@ Enrolling writes the first three. The rest is for the owner of the machine: how 
 | `data_dir` | `/var/lib/sentinel-worker` | Identity, caches, images, workspaces |
 | `controller_fingerprint_also` | none | At most 3 more certificates, while one is [replaced](workers.md#replace-the-controllers-certificate) |
 | `labels` | none | At most 16 names a pipeline can select this machine by |
-| `job_network` | `none` | `egress` gives jobs outbound network and adds the label `egress`; for code you trust ([executor](executor.md#job-network)) |
+| `job_network` | `none` | `egress` gives jobs outbound network and adds the label `egress`; for code you trust ([executor](architecture.md#isolation)) |
 | `manual_destinations` | none | Internal `https://host[:port]` that a run without a bound repository may be fetched from ([sources](sources.md)) |
 | `isolation` | `auto` | `container` or `microvm` instead of the strongest one the machine has; `microvm` refuses to start without it |
 | `[microvm] firecracker`, `kernel`, `agent` | no microVMs | The files a microVM needs; the installer sets them on a machine with `/dev/kvm` |
@@ -56,7 +56,7 @@ Enrolling writes the first three. The rest is for the owner of the machine: how 
 | `metrics_listen` | off | A loopback address for `GET /metrics` ([monitoring](monitoring.md)) |
 | `log_format`, `log_level` | `text`, `info` | As above |
 
-A worker offers all its cores, its memory less an eighth (512 MiB to 2 GiB), and the free space of its data directory less an eighth. In a container the container's memory limit counts. Caches take at most a fifth of the disk (1 to 50 GiB), Git mirrors a tenth and images a fifth ([retention](retention.md)).
+A worker offers all its cores, its memory less an eighth (512 MiB to 2 GiB), and the free space of its data directory less an eighth. In a container the container's memory limit counts. Several workers on one machine share it: what one of them runs counts against all. A CPU or memory [limit](workers.md#limits-and-priority) on such a worker therefore states what the **whole machine** may be used for, not this worker's share: two workers limited to 8 cores on one machine run 8 cores of jobs together. Caches take at most a fifth of the disk (1 to 50 GiB), Git mirrors a tenth and images a fifth ([retention](retention.md)).
 
 ## Settings
 
@@ -84,7 +84,7 @@ A change is checked as a whole, recorded in the audit log and in force when the 
 | `storage.log_retention_secs`, `storage.artifact_retention_secs` | 14 and 90 days | The longest logs and artifacts are kept; 1 hour to 366 days |
 | `storage.run_artifact_bytes` | 16 GiB | Artifacts one run may store; 1 MiB to 1 TiB |
 
-What follows from the disk is not a setting: the space held back for metadata, the size of the shared cache, and how often either is looked after ([storage](storage.md#disk-admission-quotas-and-reclamation)).
+What follows from the disk is not a setting: the space held back for metadata, the size of the shared cache, and how often either is looked after ([storage](architecture.md#data)).
 
 ### Domain auto-join
 
@@ -143,7 +143,7 @@ target/debug/sentinel worker enroll --controller-url http://127.0.0.1:7080 --con
 target/debug/sentinel worker --config worker.toml
 ```
 
-`service_initialized` in the log says that every part runs, `api_listening` and `link_listening` where. A worker runs jobs only with rootless Podman on cgroup v2 ([development](development.md#linux-executor-work)); it says `executor_unavailable` with the reason until it can.
+`service_initialized` in the log says that every part runs, `api_listening` and `link_listening` where. A worker runs jobs only with rootless Podman on cgroup v2 ([development](development.md#set-up)); it says `executor_unavailable` with the reason until it can.
 
 ## Starting, stopping and exit status
 

@@ -415,6 +415,8 @@ struct Recorder {
     stopped: Mutex<Vec<AttemptId>>,
     renewed: AtomicI64,
     reporter: Mutex<Option<session::Reporter>>,
+    /// Run once, just before the next heartbeat leaves.
+    before_beat: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl Recorder {
@@ -425,6 +427,7 @@ impl Recorder {
             stopped: Mutex::new(Vec::new()),
             renewed: AtomicI64::new(0),
             reporter: Mutex::new(None),
+            before_beat: Mutex::new(None),
         })
     }
 
@@ -449,6 +452,9 @@ impl Executor for Recorder {
     }
     fn cancel(&self, _: AttemptId) {}
     fn held(&self) -> Vec<AttemptId> {
+        if let Some(run) = self.before_beat.lock().unwrap().take() {
+            run();
+        }
         self.held.lock().unwrap().clone()
     }
     fn renewed(&self, until: UnixMillis) {
@@ -1047,6 +1053,36 @@ fn revoking_a_connected_worker_ends_its_session_and_fences_its_work() {
             .unwrap()
             .shutdown(Duration::from_secs(5))
     );
+}
+
+/// The first heartbeat of a session renews its leases, which a revoked worker is refused. It ends the session before
+/// the dispatcher looks, and the session counts as revoked all the same.
+#[test]
+fn a_revocation_the_heartbeat_meets_first_is_counted() {
+    let d = deployment();
+    let (id, recorder) = (WorkerId::new(), Recorder::new());
+    let store = Arc::clone(&d.store);
+    *recorder.before_beat.lock().unwrap() = Some(Box::new(move || {
+        store
+            .writer()
+            .write(move |tx| workers::revoke(tx, Authority::HostLocal, id, UnixMillis::now()))
+            .unwrap();
+    }));
+    let process = WorkerProcess::start(
+        &d,
+        Identity::generate("beaten").unwrap(),
+        id,
+        d.enrollment(),
+        STANDARD,
+        profile(71, 128 << 30),
+        recorder,
+    );
+    let stats = d.controller().stats();
+    eventually("the redial refused as revoked", || {
+        stats.revoked_refused.load(Ordering::SeqCst) == 1
+    });
+    assert_eq!(stats.revoked_sessions.load(Ordering::SeqCst), 1);
+    let _ = process.stop();
 }
 
 fn noise_of(n: usize) -> String {

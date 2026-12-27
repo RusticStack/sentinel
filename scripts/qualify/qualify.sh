@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Release qualification (V05): one command that runs every qualification stage against a checkout
+# Release qualification: one command that runs every qualification stage against a checkout
 # (and, for the install stages, the release packages built from it) and writes a single pass/fail
 # record. The stages are the existing verification binaries and scripts grouped by the question a
-# release must answer; nothing here weakens or replaces them. See docs/qualification.md.
+# release must answer; nothing here weakens or replaces them. See docs/releasing.md#qualify-a-release.
 #
 #   scripts/qualify/qualify.sh --src <checkout> --out <record-dir> [options]
 #

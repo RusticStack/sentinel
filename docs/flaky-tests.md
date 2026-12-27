@@ -25,7 +25,7 @@ A skipped test is neither a pass nor a failure: it cannot complete a flake.
 
 The controller reads a finished attempt's own reports once, off the request path, and writes one
 row per test. Two formats are read, both by the parsers that already read reports for the failure
-view ([diagnostics](diagnostics.md#parser-behavior)):
+view ([diagnostics](diagnostics.md#without-doing-anything)):
 
 | Report | Where it is read from |
 |---|---|

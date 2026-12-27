@@ -986,7 +986,7 @@ fn the_exposure_counts_the_interval_and_the_backup_duration() {
     ));
 }
 
-// R07: a controller killed at any instant of a backup (power cut, OOM kill) must leave only complete backups behind.
+// A controller killed at any instant of a backup (power cut, OOM kill) must leave only complete backups behind.
 #[test]
 fn backups_killed_at_staggered_points_leave_only_complete_ones() {
     const CHILD: &str = "SENTINEL_R07_BACKUP_CHILD";
@@ -1234,7 +1234,7 @@ fn a_restarted_scheduler_takes_an_overdue_backup_at_once_and_waits_for_a_recent_
     ));
 }
 
-// R07: the database lands last, so a restore killed at any instant leaves a directory without one, never half of a controller.
+// The database lands last, so a restore killed at any instant leaves a directory without one, never half of a controller.
 #[test]
 fn restores_killed_at_staggered_points_never_leave_a_database_and_a_rerun_succeeds() {
     const CHILD: &str = "SENTINEL_R07_RESTORE_CHILD";

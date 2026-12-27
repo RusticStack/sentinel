@@ -1,4 +1,4 @@
-//! MicroVM jobs (plan 16.8, TODO M03–M06): one Firecracker VM per attempt, steps run by the guest agent.
+//! MicroVM jobs: one Firecracker VM per attempt, steps run by the guest agent.
 //!
 //! Rootless, like the container executor. Firecracker's jailer needs root, so its sandbox is built from
 //! what the worker account has: a user namespace from `podman unshare` (Podman's setuid id-map helpers),
@@ -84,7 +84,7 @@ const VMM_OVERHEAD: u64 = 256 << 20;
 /// is, instead of the whole guest running out of memory with it.
 const GUEST_OVERHEAD_MIB: u64 = 64;
 /// How long a cancel waits for the guest agent to confirm a signal before it kills the VM instead. A healthy
-/// agent answers in milliseconds; the bound keeps cancel to VM gone under 2 s (TODO M04) when it cannot.
+/// agent answers in milliseconds; the bound keeps cancel to VM gone under 2 s when it cannot.
 const CANCEL_REPLY_TIMEOUT: Duration = Duration::from_secs(1);
 /// How long a cancel waits to reach the agent at all.
 const CANCEL_CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
@@ -108,9 +108,9 @@ pub struct Setup {
     pub firecracker: PathBuf,
     pub kernel: PathBuf,
     pub agent: PathBuf,
-    /// Whether VMs start from snapshots of a booted guest (M06). Off, every VM boots cold.
+    /// Whether VMs start from snapshots of a booted guest. Off, every VM boots cold.
     pub snapshots: bool,
-    /// Endpoints of the worker itself that a guest granted egress must not reach (M05).
+    /// Endpoints of the worker itself that a guest granted egress must not reach.
     pub guard: net::Guard,
 }
 
@@ -465,6 +465,8 @@ fn acquire_build<'a>(lock: &'a Mutex<()>, cancel: &AtomicBool) -> Result<MutexGu
 
 /// A complete cached image for `digest`: its marker parses, names that digest and the root file system has
 /// the recorded size. A hit stamps the marker when its stamp is old, which is what keeps GC off it.
+/// Changed content of the same size is not noticed: the file is written by one build and never opened for writing
+/// again.
 fn cached_image(
     rootfs: &Path,
     meta_path: &Path,
@@ -1288,7 +1290,7 @@ impl Start {
     }
 }
 
-/// What the start of a VM decided and measured, for diagnostics and for the warm-start evidence (M06, M08).
+/// What the start of a VM decided and measured, for diagnostics and for the warm-start measurements.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StartReport {
     pub mode: Start,

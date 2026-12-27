@@ -170,6 +170,7 @@ pub struct Stats {
     pub bytes_reclaimed: AtomicU64,
     pub prefetch_hints: AtomicU64,
     pub cancels_pushed: AtomicU64,
+    /// Sessions that ended with their worker revoked or uninstalled.
     pub revoked_sessions: AtomicU64,
     /// Hellos refused because the certificate belongs to a revoked or uninstalled worker.
     pub revoked_refused: AtomicU64,
@@ -341,6 +342,7 @@ fn retry_with(
     }
 }
 
+/// An attempt whose report waits for the database must not be expired before that report is applied.
 fn shield(due: &mut Vec<(AttemptId, RunId, JobId)>, waiting: &HashSet<AttemptId>) {
     if !waiting.is_empty() {
         due.retain(|(attempt, _, _)| !waiting.contains(attempt));
@@ -1036,6 +1038,15 @@ impl Inner {
         self.register(worker, Arc::clone(&peer));
         self.wake();
         let _ = session.serve(&**self);
+        // Counted here because a revocation ends a session in two ways: the dispatcher closes it, or its next heartbeat
+        // is refused first.
+        if self
+            .store
+            .read(move |c| workers::revoked(c, worker))
+            .unwrap_or(false)
+        {
+            self.stats.revoked_sessions.fetch_add(1, Ordering::Relaxed);
+        }
         self.unregister(worker, generation);
         peer.sender.close();
         if let Some(bulk) = peer.bulk.lock().unwrap_or_else(|p| p.into_inner()).take() {
@@ -1308,7 +1319,6 @@ impl Inner {
                 for worker in revoked {
                     if let Some(peer) = self.peer(worker) {
                         peer.sender.close();
-                        self.stats.revoked_sessions.fetch_add(1, Ordering::Relaxed);
                     }
                 }
             }
@@ -1388,6 +1398,7 @@ impl Inner {
     }
 
     fn placement_pass(&self) {
+        // A job whose output cannot be stored would only use capacity to find that out.
         if !self.objects.admission().is_none_or(|a| a.is_open()) {
             return;
         }
@@ -1978,6 +1989,7 @@ impl Inner {
             Deferred::Report { event, summary } => {
                 let event = *event;
                 let summary = summary.clone();
+                // The marker on disk decides, not the worker. Read here, so the writer touches no file.
                 let ended = matches!(event, Event::Passed | Event::Failed(_))
                     && self.log_has_end(worker, attempt);
                 let state = self.write_store(move |tx| {
@@ -2833,6 +2845,7 @@ impl SessionHandler for Inner {
         };
         match self.logs.finish(run, job, attempt, last_seq, gaps) {
             Ok(()) => {
+                // Answered only once this committed: the worker drops its copy of the log on the acknowledgement.
                 if self
                     .write(move |tx| dispatch::log_ended(tx, attempt))
                     .is_err()

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Measures G08's committed generic-Git fixtures through a real controller and worker.
+# Runs the Git fixtures through a real controller and worker, and times each stage.
 #
 #   scripts/git-fixtures/controller-run.sh <server-package-dir> <worker-package-dir> <work-dir> [fixture ...]
 #

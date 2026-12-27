@@ -715,7 +715,8 @@ mod linux {
                         }
                     }
                 });
-                let deadline = Instant::now() + Duration::from_secs(10);
+                // Only against a hang: what is measured is the stop below.
+                let deadline = Instant::now() + Duration::from_secs(60);
                 let mut lines = Vec::new();
                 loop {
                     let line = receiver
