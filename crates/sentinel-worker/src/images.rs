@@ -108,30 +108,18 @@ fn restrict_file(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// A leader's hold on its slot. Dropping it answers the slot if the download never did (a panic: followers then pull
-/// for themselves instead of waiting out their timeout on a result that cannot come) and releases the slot, but only
-/// if it is still this leader's: a follower whose deadline passed has already dropped it, and a newer leader may have
-/// registered its own under the same key since.
+/// A leader's hold on its slot. Dropping it releases the slot and then answers it, in that order: a follower told that the
+/// download was abandoned looks for the next leader at once, and must not find this one again. Until the download has said
+/// otherwise the answer is that it was abandoned, so a panic does not leave followers waiting out their timeout.
 struct Leading<'a> {
     images: &'a Images,
     key: &'a PullKey,
     slot: &'a Arc<Pull>,
-    answered: bool,
-}
-
-impl Leading<'_> {
-    fn answer(&mut self, shared: std::result::Result<bool, Shared>) {
-        *self.slot.result.lock().unwrap_or_else(|p| p.into_inner()) = Some(shared);
-        self.slot.done.notify_all();
-        self.answered = true;
-    }
+    answer: std::result::Result<bool, Shared>,
 }
 
 impl Drop for Leading<'_> {
     fn drop(&mut self) {
-        if !self.answered {
-            self.answer(Err(Shared::Abandoned));
-        }
         let mut state = self.images.state();
         match state.pulling.get(self.key) {
             Some(current) if Arc::ptr_eq(current, self.slot) => {
@@ -142,9 +130,13 @@ impl Drop for Leading<'_> {
             None => {
                 state.prefetching.remove(self.key);
             }
-            // A newer leader owns the key and its marker.
+            // A follower whose deadline passed dropped this slot, and a newer leader owns the key and its marker.
             Some(_) => {}
         }
+        drop(state);
+        let answer = std::mem::replace(&mut self.answer, Err(Shared::Abandoned));
+        *self.slot.result.lock().unwrap_or_else(|p| p.into_inner()) = Some(answer);
+        self.slot.done.notify_all();
     }
 }
 
@@ -377,18 +369,17 @@ impl Images {
             images: self,
             key,
             slot,
-            answered: false,
+            answer: Err(Shared::Abandoned),
         };
         let outcome = (self.inner.download)(image, authfile, &key.store, timeout, cancel);
         if outcome.is_ok() && key.store == podman::Store::Shared {
             self.record(image);
         }
         // A pull killed by its leader's cancel says nothing about the image: followers pull for themselves.
-        let shared = match &outcome {
+        leading.answer = match &outcome {
             Err(_) if cancel.load(Ordering::Acquire) => Err(Shared::Abandoned),
             other => other.as_ref().copied().map_err(Shared::of),
         };
-        leading.answer(shared);
         outcome
     }
 
@@ -859,6 +850,32 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(4));
         assert_eq!(calls.load(Ordering::SeqCst), 2);
         assert_eq!(images.in_flight(), 0, "no slot left behind");
+    }
+
+    #[test]
+    fn an_abandoned_slot_is_released_before_its_followers_hear_of_it() {
+        let images = Images::with_download(|_, _, _, _, _| Ok(true));
+        let key = PullKey::anonymous(IMAGE);
+        let slot = Arc::new(Pull::default());
+        let mut state = images.state();
+        state.pulling.insert(key.clone(), Arc::clone(&slot));
+        thread::scope(|scope| {
+            let leader = scope.spawn(|| {
+                drop(Leading {
+                    images: &images,
+                    key: &key,
+                    slot: &slot,
+                    answer: Err(Shared::Abandoned),
+                });
+            });
+            // The slot cannot be released while the state is held, so it must not be answered either.
+            thread::sleep(Duration::from_millis(50));
+            assert!(slot.result.lock().unwrap().is_none());
+            drop(state);
+            leader.join().unwrap();
+        });
+        assert!(slot.result.lock().unwrap().is_some());
+        assert_eq!(images.in_flight(), 0);
     }
 
     #[test]
