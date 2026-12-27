@@ -35,7 +35,7 @@ use std::{
     time::Duration,
 };
 
-use sentinel_core::UserId;
+use sentinel_core::{TenantId, UserId};
 use sentinel_link::controller::Handle;
 use sentinel_store::{Store, logs::LogStore, objects::Objects};
 
@@ -46,7 +46,7 @@ pub use worker_setup::{
     Problem as WorkerSetupProblem, Settings as WorkerSetupSettings, WorkerSetup, archive_name,
 };
 
-pub const WORKERS: usize = 8;
+pub const WORKERS: usize = 9;
 pub const CONNECTIONS: usize = 64;
 /// Connections one peer address (an IPv6 /64 counts as one) may hold; a configured reverse proxy is exempt.
 pub const CONNECTIONS_PER_PEER: usize = 16;
@@ -60,7 +60,8 @@ const _: () = assert!(
     "forwarded clients must leave a public body slot for direct ones"
 );
 pub const LOG_WAIT: Duration = Duration::from_secs(25);
-pub const TRANSFERS: usize = 3;
+/// Uploads and downloads at once. One organization never holds the last ([`Shares`]).
+pub const TRANSFERS: usize = 4;
 pub const SUBSCRIBERS: usize = 32;
 pub const SUBSCRIBERS_PER_USER: usize = 8;
 const _: () = assert!(
@@ -160,7 +161,50 @@ impl std::fmt::Debug for Sources {
 }
 
 /// Requests that wait for a Git server, GitHub or a registry at once. They hold no handler permit while they wait.
-pub(crate) const LOOKUPS: usize = 4;
+/// One organization never holds the last ([`Shares`]).
+pub(crate) const LOOKUPS: usize = 5;
+
+/// Slots that the organizations share. How long one is held is up to a client or to a server an organization named, so
+/// no organization takes the last: there is always one that only another can have.
+pub(crate) struct Shares {
+    slots: usize,
+    held: Mutex<Vec<TenantId>>,
+}
+
+impl Shares {
+    pub(crate) fn new(slots: usize) -> Arc<Self> {
+        Arc::new(Self {
+            slots,
+            held: Mutex::new(Vec::with_capacity(slots)),
+        })
+    }
+
+    fn held(&self) -> std::sync::MutexGuard<'_, Vec<TenantId>> {
+        self.held.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    pub(crate) fn take(self: &Arc<Self>, tenant: TenantId) -> Option<Share> {
+        let mut held = self.held();
+        let own = held.iter().filter(|holder| **holder == tenant).count();
+        if held.len() == self.slots || own + 1 == self.slots {
+            return None;
+        }
+        held.push(tenant);
+        Some(Share(Arc::clone(self), tenant))
+    }
+}
+
+/// Given back when dropped.
+pub(crate) struct Share(Arc<Shares>, TenantId);
+
+impl Drop for Share {
+    fn drop(&mut self) {
+        let mut held = self.0.held();
+        if let Some(at) = held.iter().position(|holder| *holder == self.1) {
+            held.swap_remove(at);
+        }
+    }
+}
 
 pub(crate) struct State {
     pub mail: Option<Arc<sentinel_mail::Resend>>,
@@ -179,7 +223,7 @@ pub(crate) struct State {
     /// Set at most once: at start, or when a manifest conversion puts a new App in force.
     pub github_webhook_secret: std::sync::OnceLock<Arc<[u8]>>,
     pub intake: Option<sentinel_intake::Waker>,
-    pub transfers: Arc<AtomicUsize>,
+    pub transfers: Arc<Shares>,
     pub subscribers: Subscribers,
     pub streams: Arc<streams::Streams>,
     pub stop: Arc<AtomicBool>,
@@ -194,7 +238,7 @@ pub(crate) struct State {
     pub requests: metrics::Requests,
     pub refresh: refresh::Refresh,
     pub excerpts: excerpt::Excerpts,
-    pub lookups: Arc<AtomicUsize>,
+    pub lookups: Arc<Shares>,
     pub sources: Option<Sources>,
     /// Shared with the intake, so a tag means one image to both.
     pub images: Arc<sentinel_intake::Images>,
@@ -365,7 +409,7 @@ impl Server {
             sessions: config.sessions,
             github_webhook_secret,
             intake: config.intake,
-            transfers: Arc::new(AtomicUsize::new(0)),
+            transfers: Shares::new(TRANSFERS),
             subscribers: Subscribers::default(),
             streams,
             stop: Arc::clone(&stop),
@@ -379,7 +423,7 @@ impl Server {
             exchanges: Outbound::default(),
             requests: metrics::Requests::default(),
             refresh,
-            lookups: Arc::default(),
+            lookups: Shares::new(LOOKUPS),
             images,
             excerpts: excerpt::Excerpts::new(options.sources.clone()),
             sources: options.sources,
@@ -416,6 +460,19 @@ impl Server {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_organization_never_takes_the_last_slot() {
+        let shares = Shares::new(3);
+        let (one, other) = (TenantId::new(), TenantId::new());
+        let first = shares.take(one).unwrap();
+        let _second = shares.take(one).unwrap();
+        assert!(shares.take(one).is_none());
+        let _third = shares.take(other).unwrap();
+        assert!(shares.take(other).is_none(), "all are taken");
+        drop(first);
+        assert!(shares.take(one).is_some());
+    }
 
     #[test]
     fn outbound_calls_are_capped_without_queueing() {

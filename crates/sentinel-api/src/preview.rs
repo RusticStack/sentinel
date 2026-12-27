@@ -255,7 +255,7 @@ pub(crate) fn entry(state: &State, request: &Request, run: &str, art: &str, quer
             },
         ));
     }
-    let slot = slot(state)?;
+    let slot = slot(state, tenant)?;
     // The first byte is read here, so an unreadable entry is a response rather than a truncated body.
     let mut first = [0u8; 1];
     if body_len > 0 {

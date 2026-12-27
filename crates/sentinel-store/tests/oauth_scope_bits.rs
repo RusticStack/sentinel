@@ -1,4 +1,4 @@
-//! `artifacts:write` (bit 1024) crosses every stored scope column: a client
+//! `artifacts:write` crosses every stored scope column: a client
 //! cap, an authorization code, the grant it is exchanged for, the refresh chain that renews it, a
 //! device authorization requested and approved at that width, and the access token that carries it.
 

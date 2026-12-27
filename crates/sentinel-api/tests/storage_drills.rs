@@ -270,7 +270,7 @@ impl Api {
         )
         .unwrap();
         let worker = WorkerId::new();
-        let attempt = self
+        let (job, attempt) = self
             .store
             .writer()
             .write(move |tx| {
@@ -309,31 +309,16 @@ impl Api {
                         disk_bytes: 64 << 30,
                     },
                 )?;
-                let offer = dispatch::place(
+                // By name: an earlier job whose offer lapsed is back in the queue, ahead of this one.
+                let (attempt, _) = jobs::lease(
                     tx,
+                    tenant,
+                    ids[0],
                     worker,
-                    pool,
-                    dispatch::DEFAULT_LEASE_MS,
+                    UnixMillis(UnixMillis::now().0 + dispatch::DEFAULT_LEASE_MS),
                     UnixMillis::now(),
-                )?
-                .expect("the queued job was placed");
-                Ok(offer.attempt)
-            })
-            .unwrap();
-        let (run, job) = self
-            .store
-            .read(move |c| {
-                Ok(c.query_row(
-                    "SELECT j.run_id, a.job_id FROM attempts a JOIN jobs j ON j.id = a.job_id WHERE a.id = ?1",
-                    [attempt.as_bytes().as_slice()],
-                    |r| Ok((r.get::<_, [u8; 16]>(0)?, r.get::<_, [u8; 16]>(1)?)),
-                )?)
-            })
-            .map(|(run, job)| {
-                (
-                    RunId::from_bytes(run).unwrap(),
-                    JobId::from_bytes(job).unwrap(),
-                )
+                )?;
+                Ok((ids[0], attempt))
             })
             .unwrap();
         (run, job, attempt)
