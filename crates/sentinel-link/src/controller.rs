@@ -1048,8 +1048,16 @@ impl Inner {
             prefetch_sent: Mutex::new(None),
         });
         self.register(worker, Arc::clone(&peer));
-        self.wake();
-        let _ = session.serve(&**self);
+        // A revocation committed after the welcome may have been swept before this session was in the fleet, and no
+        // later pass would look for it.
+        if self
+            .store
+            .read(|c| dispatch::revoked_among(c, &[worker]))
+            .is_ok_and(|revoked| revoked.is_empty())
+        {
+            self.wake();
+            let _ = session.serve(&**self);
+        }
         self.unregister(worker, generation);
         peer.sender.close();
         if let Some(bulk) = peer.bulk.lock().unwrap_or_else(|p| p.into_inner()).take() {
@@ -4420,6 +4428,80 @@ impl std::fmt::Debug for Controller {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The sweep that saw the revocation ran before the session was in the fleet, and it looks for it no more.
+    #[test]
+    fn a_worker_revoked_between_its_welcome_and_its_registration_keeps_no_session() {
+        use sentinel_protocol::negotiate::{Arch, Capabilities, SUPPORTED_MAX, SUPPORTED_MIN};
+        use sentinel_store::{
+            Durability,
+            auth::Authority,
+            tenancy::{self, PoolKind},
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let store =
+            Arc::new(Store::open(dir.path().join("metadata.sqlite"), Durability::Normal).unwrap());
+        let pool = PoolId::new();
+        let secret = store
+            .writer()
+            .write(move |tx| {
+                let now = UnixMillis::now();
+                tenancy::create_pool(
+                    tx,
+                    Authority::HostLocal,
+                    pool,
+                    "builders",
+                    PoolKind::Shared,
+                    now,
+                )?;
+                workers::issue_enrollment(tx, Authority::HostLocal, pool, 60_000, now)
+            })
+            .unwrap()
+            .secret;
+        let (worker, identity) = (WorkerId::new(), Identity::generate("w").unwrap());
+        crate::testing::enroll(&store, &secret, worker, &identity).unwrap();
+        let controller = Controller::start(
+            Arc::clone(&store),
+            Arc::new(LogStore::open(dir.path().join("logs")).unwrap()),
+            Arc::new(Objects::open(dir.path().join("objects")).unwrap()),
+            Identity::generate("controller").unwrap(),
+            "127.0.0.1:0".parse().unwrap(),
+        )
+        .unwrap();
+
+        // Registration needs the fleet, so the session stops between its welcome and there.
+        let fleet = controller.inner.fleet.lock().unwrap();
+        let link = session::connect(
+            &controller.local_addr().into(),
+            &Default::default(),
+            &crate::tls::client(identity, controller.fingerprint()).unwrap(),
+            worker,
+            Hello {
+                protocol_min: SUPPORTED_MIN,
+                protocol_max: SUPPORTED_MAX,
+                capabilities: Capabilities::REQUIRED.union(Capabilities::OS_LINUX),
+                arch: Arch::X86_64,
+                software: "test".into(),
+            },
+            Capacity::default(),
+        )
+        .unwrap();
+        store
+            .writer()
+            .write(move |tx| workers::revoke(tx, Authority::HostLocal, worker, UnixMillis::now()))
+            .unwrap();
+        *controller.inner.revocations.lock().unwrap() = store.read(dispatch::revocations).unwrap();
+        drop(fleet);
+
+        let ended = || controller.stats().sessions_ended.load(Ordering::SeqCst) == 1;
+        let deadline = Instant::now() + session::HEARTBEAT_DEADLINE / 3;
+        while !ended() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(ended(), "the revoked worker still holds its session");
+        drop(link);
+    }
 
     #[test]
     fn only_an_unreachable_remote_is_asked_again_for_a_checkout() {
