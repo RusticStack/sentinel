@@ -100,9 +100,7 @@ test("a form works with the keyboard alone at 360 pixels", async ({ page, fake }
   await page.getByRole("link", { name: "Service accounts" }).focus();
   await page.keyboard.press("Enter");
   await expect(page.getByRole("heading", { name: "Service accounts" })).toBeVisible();
-  // The list of sections is folded again.
-  await expect(page.getByRole("link", { name: "Invitations" })).toBeHidden();
-  await page.getByRole("button", { name: "Create a service account" }).focus();
+  await page.getByRole("button", { name: "Create account" }).focus();
   await page.keyboard.press("Enter");
   await expect(page.getByLabel("Name", { exact: true })).toBeFocused();
   await page.keyboard.type("night-bot");

@@ -24,7 +24,7 @@ export default async function ServiceAccountsPage({ params }: PageProps<"/organi
       section="service-accounts"
       title="Service accounts"
       facts="For machines and agents, so that nobody has to share an account of their own."
-      actions={admin ? <AskService of="create" slug={slug} label="Create a service account" primary size="sm" /> : null}
+      actions={admin ? <AskService of="create" slug={slug} label="Create account" primary size="sm" /> : null}
       skeleton={<TableSkeleton label="Reading the service accounts" rows={4} columns={5} />}
     >
       <ReasonField />

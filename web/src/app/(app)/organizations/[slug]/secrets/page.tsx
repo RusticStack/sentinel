@@ -82,7 +82,7 @@ export default async function SecretsPage({ params, searchParams }: PageProps<"/
             <SecretScope slug={slug} repo={repo} repositories={repositories.map(({ name }) => name)} whole={admin} />
           </div>
           <WithRail rail={<Rules slug={slug} repo={repo} />}>
-            <div className="-mt-px">
+            <div className="-mt-px max-xl:-mb-px">
               <List slug={slug} repo={repo} />
             </div>
           </WithRail>
