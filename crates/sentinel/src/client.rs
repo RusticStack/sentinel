@@ -200,6 +200,24 @@ pub fn emit_item(output: Output, value: &Value, text: impl FnOnce() -> String) {
     }
 }
 
+/// A job of the queue and why it waits.
+pub fn waiting_line(job: &Value) -> String {
+    let str_of = |key: &str| job[key].as_str().unwrap_or("");
+    let secs = job["age_ms"].as_u64().unwrap_or(0) / 1000;
+    let age = match secs {
+        0..=59 => format!("{secs}s"),
+        60..=3599 => format!("{}m{}s", secs / 60, secs % 60),
+        _ => format!("{}h{}m", secs / 3600, (secs % 3600) / 60),
+    };
+    format!(
+        "{} {:<12} {age:>7} {} is waiting: {}\n",
+        str_of("job"),
+        str_of("repo"),
+        str_of("name"),
+        job["reason"]["text"].as_str().unwrap_or(""),
+    )
+}
+
 pub fn push_worker_line(out: &mut String, worker: &Value) {
     use fmt::Write as _;
     let str_of = |key: &str| worker[key].as_str().unwrap_or("");
@@ -966,6 +984,18 @@ impl fmt::Debug for Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_waiting_job_says_in_words_what_it_waits_for() {
+        let job = json!({
+            "job": "job_1", "repo": "repo_1", "name": "test", "age_ms": 192_000,
+            "reason": { "code": "label_missing", "text": "no worker has the label arm64-large" },
+        });
+        assert_eq!(
+            waiting_line(&job),
+            "job_1 repo_1         3m12s test is waiting: no worker has the label arm64-large\n"
+        );
+    }
 
     #[test]
     fn server_urls_normalize_to_one_spelling() {

@@ -810,10 +810,11 @@ fn a_drained_worker_takes_no_new_offers_and_keeps_its_held_attempt() {
     eventually("the drain reason", || {
         let tenant = d.tenant_a;
         let connected = d.controller().connected();
-        d.store
+        let reason = d
+            .store
             .read(|c| dispatch::wait_reason(c, tenant, second, &connected))
-            .unwrap()
-            == dispatch::WaitReason::Drain
+            .unwrap();
+        matches!(reason, dispatch::WaitReason::Drain(machines) if machines.named[0].id == id)
     });
     assert_eq!(
         recorder.offers.lock().unwrap().len(),
@@ -1889,13 +1890,12 @@ fn priority_cannot_lend_a_host_the_kvm_architecture_or_os_it_lacks() {
         .store
         .read(|c| dispatch::wait_reason(c, a, nobody, &connected))
         .unwrap();
-    assert_eq!(
-        reason,
-        dispatch::WaitReason::RuntimeMissing {
-            runtime: Capabilities::OS_WINDOWS
-                .union(Capabilities::ISOLATION_MICROVM)
-                .0 as i64
-        }
+    let asked = Capabilities::OS_WINDOWS
+        .union(Capabilities::ISOLATION_MICROVM)
+        .0 as i64;
+    assert!(
+        matches!(reason, dispatch::WaitReason::RuntimeMissing { runtime, .. } if runtime == asked),
+        "{reason:?}"
     );
     finish(d, processes);
 }
