@@ -7,8 +7,8 @@ import { isStuck } from "../queue/stuck.ts";
 import { differs } from "../runs/compare.ts";
 import { branchOf, placeOf } from "../runs/names.ts";
 import { type Machine, merge, standingOf } from "../workers/machines.ts";
+import { capital, inWords } from "../../lib/in-words.ts";
 import { isFailure } from "../../lib/states.ts";
-import { capital, inWords } from "../../lib/words.ts";
 
 /** What the page reads again when something of a topic changed. */
 export const PARTS: Record<Cause, (keyof Work)[]> = {

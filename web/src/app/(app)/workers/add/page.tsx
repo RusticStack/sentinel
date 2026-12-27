@@ -12,17 +12,20 @@ import { platformOnly } from "@/server/organizations";
 
 export const metadata: Metadata = { title: "Add a worker" };
 
+/** They only help to answer a question, so somebody in many organizations does not wait for all of them. */
+const MOST_QUEUES = 8;
+
 export default async function AddWorkerPage() {
   await platformOnly();
-  const [current, setup, pools, enrollments, queues] = await Promise.all([
-    session(),
+  const current = await session();
+  const organizations = current.ok ? current.value.tenants.map(({ slug }) => slug) : [];
+  const [setup, pools, enrollments, ...queues] = await Promise.all([
     read<WorkerSetup>("/api/v1/admin/worker-setup").then(required),
     read<Pools>("/api/v1/admin/pools"),
     read<Enrollments>("/api/v1/admin/worker-enrollments?limit=100"),
-    session().then((found) => Promise.all((found.ok ? found.value.tenants : []).map(({ slug }) => read<Queue>(`/api/v1/queue?tenant=${encodeURIComponent(slug)}`)))),
+    ...organizations.slice(0, MOST_QUEUES).map((slug) => read<Queue>(`/api/v1/queue?tenant=${encodeURIComponent(slug)}`)),
   ]);
   const wanted = queues.some((queue) => queue.ok && queue.value.jobs.some(({ reason }) => reason.labels?.includes("egress")));
-  const organizations = current.ok ? current.value.tenants.map(({ slug }) => slug) : [];
   const unused = enrollments.ok ? enrollments.value.enrollments.filter(({ state }) => state === "waiting" || state === "installing") : [];
   const known = pools.ok ? pools.value.pools : [];
   const given = enrollments.ok ? (
@@ -87,7 +90,7 @@ function NotReady(setup: WorkerSetup) {
       <PageHead title="The controller is not ready for workers" facts="Somebody with access to its machine has to change its configuration and restart it. Until then no machine can be added." />
       <ul aria-label="What to change" className="border-t">
         {setup.problems.map(({ code, message }) => (
-          <li key={code} className="border-b px-(--gutter) py-3">
+          <li key={code} className="not-first:border-t px-(--gutter) py-3">
             {sentence(message)}
           </li>
         ))}

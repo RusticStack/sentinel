@@ -20,8 +20,8 @@ import { organizationHref, workerHref, workersHref } from "@/lib/places";
 import { runHref, runsHref } from "@/lib/routes";
 import { stateLabel } from "@/lib/states";
 import { cn } from "@/lib/utils";
-import { capital, inWords } from "@/lib/words";
 import type { Need } from "./needs";
+import { capital, inWords } from "@/lib/in-words";
 
 /** One grid for what needs somebody and what runs, so that their shapes stand on one axis. */
 export const COLUMNS = "grid-cols-[14px_minmax(0,1fr)] md:grid-cols-[14px_minmax(0,1fr)_minmax(140px,28%)_76px] gap-x-3 px-(--gutter)";

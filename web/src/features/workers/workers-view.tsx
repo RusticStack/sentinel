@@ -9,7 +9,7 @@ import { buttonVariants } from "@/components/ui/button";
 import { EllipsisIcon, PlusIcon, TriangleAlertIcon } from "@/components/ui/icons";
 import { Link } from "@/components/ui/link";
 import { MenuButton } from "@/components/ui/menu-button";
-import { capital } from "@/lib/words";
+import { capital } from "@/lib/in-words";
 import { bytes, count } from "@/lib/format";
 import { groupBy } from "@/lib/group";
 import { queueHref, workerHref } from "@/lib/places";
@@ -19,7 +19,7 @@ import { FEW, troubleOf } from "./fleet";
 import { Bars, CoreLanes, LaneScale } from "./lanes";
 import { isWorking, loadOf, type Machine, shareOf, standingOf, versionOf } from "./machines";
 import { sentenceOf } from "./sentence";
-import { Doing, MachineMark } from "./standing";
+import { Doing, EverythingShown, MachineMark } from "./standing";
 import { type FleetProps, useFleet } from "./use-fleet";
 
 const TAIL = 4;
@@ -133,7 +133,7 @@ export function WorkersView(props: FleetProps & { /** The reader administers the
     <div data-stale={following.since || following.ended ? "" : undefined}>
       <WorkersBar add={props.platform && !none} />
       <PageHead
-        title={failed.length && !machines.length ? "The workers could not be read" : capital(sentenceOf(machines, stuck.length))}
+        title={failed.length && !machines.length ? "The workers could not be read" : capital(sentenceOf(machines, stuck.length, props.all))}
         facts={
           following.ended ? (
             <span className="text-warn">
@@ -142,7 +142,13 @@ export function WorkersView(props: FleetProps & { /** The reader administers the
           ) : following.since ? (
             <span className="text-warn"><NotLive since={following.since} busy={false} /></span>
           ) : machines.length ? (
-            <Capacity machines={machines} />
+            // How much is free would tell a member that somebody else is there.
+            props.all ? (
+              <>
+                <Capacity machines={machines} />
+                <EverythingShown />
+              </>
+            ) : null
           ) : failed.length ? null : (
             "A worker is a Linux machine of yours that runs the jobs. It connects to the controller by itself and needs no open port."
           )
@@ -194,7 +200,7 @@ export function WorkersView(props: FleetProps & { /** The reader administers the
           groups={
             few || pools.size < 2
               ? [{ key: "all", rows: machines }]
-              : [...pools].map(([pool, rows]) => ({ key: pool, rows, head: `Pool ${pool}`, count: rows.length, note: rows[0]!.poolKind === "dedicated" ? "One organization only" : undefined }))
+              : [...pools].map(([pool, rows]) => ({ key: pool, rows, head: `Pool ${pool}`, count: rows.length, note: props.all && rows[0]!.poolKind === "dedicated" ? "One organization only" : undefined }))
           }
           below={
             few

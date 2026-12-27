@@ -1,7 +1,7 @@
 import type { Work } from "@/api/aggregate.ts";
 import type { RunSummary } from "@/api/types.ts";
 import type { QueuedJob } from "@/api/work.ts";
-import { capital, inWords } from "../../lib/words.ts";
+import { capital, inWords } from "../../lib/in-words.ts";
 import { isStuck } from "./stuck.ts";
 
 export interface Waiting {
