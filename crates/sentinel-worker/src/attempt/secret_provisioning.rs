@@ -174,10 +174,8 @@ fn deploy() -> Deployment {
                         fingerprint: Secret::generate().digest(),
                         name: "canary-worker",
                         negotiated: Negotiated {
-                            protocol: ProtocolVersion(10),
-                            capabilities: Capabilities(
-                                Capabilities::REQUIRED.0 | Capabilities::SECRET_DELIVERY.0,
-                            ),
+                            protocol: ProtocolVersion(1),
+                            capabilities: Capabilities::REQUIRED.union(Capabilities::OS_LINUX),
                             arch: Arch::X86_64,
                         },
                     },
@@ -307,7 +305,7 @@ fn deploy() -> Deployment {
     // The controller's own entry point: the writer transaction that resolves the binding and audits the use.
     let prepared = secrets::deliver(&store, key, worker, attempt, NOW).unwrap();
     assert_eq!(prepared.fence, Fence(offer.fence.0));
-    let bundle: DeliveryBundle = postcard::from_bytes(prepared.encoded.as_slice()).unwrap();
+    let bundle: DeliveryBundle = DeliveryBundle::decode(prepared.encoded.as_slice()).unwrap();
 
     Deployment {
         dir,

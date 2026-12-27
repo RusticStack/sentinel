@@ -109,13 +109,13 @@ pub enum Error {
         snapshot: Option<String>,
         cause: String,
     },
-    /// The database was migrated by a newer release and every migration this binary does not know
-    /// declares it cannot read the result.
+    /// A newer release migrated the database, and an older one cannot run on the result.
     SchemaNewer {
         database: u32,
         binary: u32,
-        needs: u32,
     },
+    /// The file is not a database a release of Sentinel made.
+    SchemaForeign,
 }
 
 impl fmt::Display for Error {
@@ -151,7 +151,7 @@ impl fmt::Display for Error {
             } => {
                 write!(
                     f,
-                    "upgrading the database from schema {from} failed at migration {}: {cause};                      it is at schema {reached}",
+                    "upgrading the database from schema {from} failed at migration {}: {cause}; it is at schema {reached}",
                     reached + 1
                 )?;
                 match snapshot {
@@ -162,13 +162,12 @@ impl fmt::Display for Error {
                     None => f.write_str("; restore the last backup to roll back"),
                 }
             }
-            Self::SchemaNewer {
-                database,
-                binary,
-                needs,
-            } => write!(
+            Self::SchemaNewer { database, binary } => write!(
                 f,
-                "the database is at schema {database} and this build reads {binary}: it needs schema {needs} to run; start that release, or restore the copy taken before its upgrade (metadata.sqlite.vNNN) or a backup"
+                "the database is at schema {database} and this build reads up to {binary}; start the release that upgraded it, or restore the copy taken before that upgrade (metadata.sqlite.vNNN) or a backup"
+            ),
+            Self::SchemaForeign => f.write_str(
+                "the database was not made by a release of Sentinel (development builds from before the first release format cannot be upgraded); start with an empty data directory",
             ),
         }
     }
@@ -227,6 +226,7 @@ impl Error {
             Self::Io(_) => "io",
             Self::MigrationFailed { .. } => "migration_failed",
             Self::SchemaNewer { .. } => "schema_newer",
+            Self::SchemaForeign => "schema_foreign",
         }
     }
 }
@@ -294,59 +294,27 @@ pub fn register_functions(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-pub fn migrate(conn: &mut Connection) -> Result<u32> {
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS schema_migrations(
-            version INTEGER PRIMARY KEY, applied_ms INTEGER NOT NULL)",
-    )?;
-    let mut current: u32 = conn.query_row(
-        "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
-        [],
-        |r| r.get(0),
-    )?;
-    if current > schema::LATEST {
-        let needs: Option<u32> = conn
-            .query_row(
-                "SELECT MAX(COALESCE(readable_by, version)) FROM schema_migrations
-                 WHERE version > ?1",
-                [schema::LATEST],
-                |r| r.get(0),
-            )
-            .ok()
-            .flatten();
-        return match needs {
-            Some(needs) if needs <= schema::LATEST => Ok(current),
-            _ => Err(Error::SchemaNewer {
-                database: current,
-                binary: schema::LATEST,
-                needs: needs.unwrap_or(current),
-            }),
-        };
+/// Brings an open database to the newest schema.
+pub fn migrate(conn: &mut Connection) -> Result<()> {
+    apply(conn, schema::MIGRATIONS)
+}
+
+fn apply(conn: &mut Connection, migrations: &[&str]) -> Result<()> {
+    let binary = migrations.len() as u32;
+    let database = schema::version(conn)?;
+    if database > binary {
+        return Err(Error::SchemaNewer { database, binary });
     }
-    for &(version, sql) in schema::MIGRATIONS {
-        if version <= current {
-            continue;
-        }
-        if version != current + 1 {
-            return Err(Error::Corrupt("migration order"));
-        }
+    for (version, sql) in (1u32..).zip(migrations).skip(database as usize) {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute_batch(sql)?;
-        if version >= schema::READABLE_BY_SINCE {
-            tx.execute(
-                "INSERT INTO schema_migrations(version, applied_ms, readable_by) VALUES (?1, ?2, ?3)",
-                (version, sentinel_core::UnixMillis::now().0, schema::readable_by(version)),
-            )?;
-        } else {
-            tx.execute(
-                "INSERT INTO schema_migrations(version, applied_ms) VALUES (?1, ?2)",
-                (version, sentinel_core::UnixMillis::now().0),
-            )?;
-        }
+        tx.execute_batch(&format!(
+            "PRAGMA application_id = {}; PRAGMA user_version = {version};",
+            schema::APPLICATION_ID
+        ))?;
         tx.commit()?;
-        current = version;
     }
-    Ok(current)
+    Ok(())
 }
 
 type Job = Box<dyn FnOnce(&mut Connection, &Changes) + Send>;
@@ -650,7 +618,7 @@ impl Store {
     }
 
     fn open_through(path: &Path, durability: Durability, vfs: Option<&str>) -> Result<Store> {
-        Self::open_owned(path, durability, vfs, Self::own(path)?)
+        Self::open_owned(path, durability, vfs, Self::own(path)?, schema::MIGRATIONS)
     }
 
     /// Takes the lock that makes this process the database's only owner. Whatever changes the database or the files beside
@@ -680,6 +648,7 @@ impl Store {
         durability: Durability,
         vfs: Option<&str>,
         owner: std::fs::File,
+        migrations: &[&str],
     ) -> Result<Store> {
         let path = path.to_path_buf();
         let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
@@ -690,7 +659,7 @@ impl Store {
             None => Connection::open_with_flags(&path, flags)?,
         };
         configure(&conn, durability)?;
-        migrate(&mut conn)?;
+        apply(&mut conn, migrations)?;
         Ok(Store {
             path,
             durability,

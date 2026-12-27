@@ -71,7 +71,6 @@ pub enum Trust {
     Protected = 0,
     #[default]
     PullRequest = 1,
-    /// Protocol 8; an older worker is sent `PullRequest`.
     Unprotected = 2,
 }
 
@@ -85,13 +84,6 @@ impl Trust {
             "pull_request" | "merge_group" => Trust::PullRequest,
             "push" | "tag" if verified_intake && protected_ref => Trust::Protected,
             _ => Trust::Unprotected,
-        }
-    }
-
-    pub const fn for_protocol(self, protocol: u16) -> Trust {
-        match self {
-            Self::Unprotected if protocol < 8 => Self::PullRequest,
-            other => other,
         }
     }
 
@@ -194,10 +186,7 @@ mod tests {
     }
 
     #[test]
-    fn older_peers_get_the_pull_request_scope_for_unprotected_jobs() {
-        assert_eq!(Trust::Unprotected.for_protocol(7), Trust::PullRequest);
-        assert_eq!(Trust::Unprotected.for_protocol(8), Trust::Unprotected);
-        assert_eq!(Trust::Protected.for_protocol(6), Trust::Protected);
+    fn a_scope_reads_its_own_and_an_unprotected_job_the_pull_request_one() {
         assert!(Trust::Unprotected.admits(Trust::PullRequest));
         assert!(!Trust::Unprotected.admits(Trust::Protected));
         assert!(!Trust::PullRequest.admits(Trust::Unprotected));

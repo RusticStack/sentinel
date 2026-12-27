@@ -207,13 +207,8 @@ jobs:
     assert_eq!(matrix.jobs[0].spec, plain.jobs[0].spec);
     assert_eq!(matrix.jobs[0].needs, plain.jobs[0].needs);
     let expanded = RunSpec::new(source(), matrix).unwrap();
-    assert_eq!(expanded.format(), 6, "the format a plain pipeline has");
     let bytes = expanded.encode().unwrap();
     assert_eq!(RunSpec::decode(&bytes).unwrap(), expanded);
-    assert_eq!(
-        expanded.format(),
-        RunSpec::new(source(), plain).unwrap().format()
-    );
 }
 
 /// A job that needs a matrix waits for every cell, and a cell's place in the order is an ordinary

@@ -58,6 +58,12 @@ impl Sink for Published {
         self.open.lock().unwrap().clear();
         None
     }
+    fn offer(&self, _: AttemptId, _: &str, _: &[sentinel_link::session::Offered], _: bool) -> bool {
+        true
+    }
+    fn held(&self, _: AttemptId, _: &str) -> Result<Vec<u32>, ArtifactCode> {
+        Ok(Vec::new())
+    }
     fn file(&self, _: AttemptId, path: &str, _: u64, _: u32) -> bool {
         self.open
             .lock()
@@ -167,7 +173,7 @@ fn run(temp: &Path, yaml: &str, digest: &str, images: Option<Images>) -> Ran {
             },
             cancelled: false,
             needs: Vec::new(),
-            tenant: None,
+            tenant: sentinel_core::TenantId::new(),
             trust: Trust::Protected,
             reuse_fresh: false,
         },

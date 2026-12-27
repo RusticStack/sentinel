@@ -36,7 +36,6 @@ pub const OFFER_BUDGET: Duration = Duration::from_secs(30);
 const RATE_SAMPLE: Duration = Duration::from_millis(250);
 const STAGE_NAME: &str = "remote.stage";
 const PREFIX_NAME: &str = "prefix.part";
-const LEGACY_PART: &str = "remote.part";
 pub const MAX_RESUME_HASH: u64 = 1 << 30;
 pub const STORE_BUDGET_BYTES: u64 = crate::gc::MAX_BUDGET_BYTES;
 pub const STALE_UPLOAD: Duration = Duration::from_secs(60 * 60);
@@ -135,11 +134,10 @@ pub struct Upload {
     pub name: String,
     pub key: String,
     pub total: u64,
-    pub digest: [u8; 32],
 }
 
 impl Upload {
-    pub fn of(attempt: [u8; 16], scope: &Scope, key: &str, total: u64, digest: [u8; 32]) -> Upload {
+    pub fn of(attempt: [u8; 16], scope: &Scope, key: &str, total: u64) -> Upload {
         let (os, arch) = platform_code(scope.platform);
         Upload {
             attempt,
@@ -153,7 +151,6 @@ impl Upload {
             name: scope.name.clone(),
             key: key.to_owned(),
             total,
-            digest,
         }
     }
 }
@@ -246,19 +243,14 @@ impl fmt::Display for Refusal {
 pub trait Remote: Send + Sync {
     fn fetch(&self, need: &Need, deadline: Instant, sink: &mut dyn Sink) -> Result<(), Refusal>;
 
+    /// Sends a bundle and returns the digest it was sealed under, computed while it streams.
     fn offer(
         &self,
         upload: &Upload,
         deadline: Instant,
         source: &mut dyn Read,
     ) -> Result<[u8; 32], Refusal>;
-
-    fn digest_at_end(&self) -> bool {
-        false
-    }
 }
-
-pub const DIGEST_AT_END: [u8; 32] = [0; 32];
 
 pub trait Sink {
     fn plan(&mut self, grant: &Grant) -> Result<(), Refusal>;
@@ -319,7 +311,6 @@ pub(crate) fn hydrate(
         return Hydro::Nothing;
     };
     let writing = entry.join(scope::WRITING_NAME);
-    let _ = fs::remove_file(writing.join(LEGACY_PART));
     let stage = writing.join(STAGE_NAME);
     let request = Req {
         scope: attached.scope.clone(),
@@ -1023,22 +1014,11 @@ pub fn offer_generation(
     let generation_dir = entry.join(generation);
     let bundle = bundle_of(&generation_dir).map_err(|_| Refusal::Store)?;
     let total = bundle.total().ok_or(Refusal::Store)?;
-    let digest = if source.digest_at_end() {
-        DIGEST_AT_END
-    } else {
-        stream_digest(&bundle, &generation_dir, deadline, cancel).map_err(|miss| {
-            if miss == Miss::Unavailable {
-                Refusal::Aborted
-            } else {
-                Refusal::Store
-            }
-        })?
-    };
     if cancel() {
         return Err(Refusal::Aborted);
     }
     let key = attach::entry_key(attached.scope.class, &attached.key);
-    let upload = Upload::of(attempt, &attached.scope, key, total, digest);
+    let upload = Upload::of(attempt, &attached.scope, key, total);
     let mut reader = BundleReader {
         bundle,
         dir: generation_dir,
@@ -1047,40 +1027,6 @@ pub fn offer_generation(
         cancel,
     };
     source.offer(&upload, deadline, &mut reader)
-}
-
-fn stream_digest(
-    bundle: &Bundle,
-    generation_dir: &Path,
-    deadline: Instant,
-    cancel: &dyn Fn() -> bool,
-) -> Result<[u8; 32], Miss> {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(&bundle.head);
-    hasher.update(&bundle.manifest);
-    hasher.update(&bundle.files);
-    let mut buf = vec![0u8; BLOCK_BYTES];
-    for entry in &bundle.entries {
-        if cancel() || Instant::now() >= deadline {
-            return Err(Miss::Unavailable);
-        }
-        let mut file =
-            fs::File::open(generation_dir.join(&entry.path)).map_err(|_| Miss::Corrupt)?;
-        let mut left = entry.size;
-        while left > 0 {
-            if cancel() || Instant::now() >= deadline {
-                return Err(Miss::Unavailable);
-            }
-            let want = left.min(buf.len() as u64) as usize;
-            let read = file.read(&mut buf[..want]).map_err(|_| Miss::Corrupt)?;
-            if read == 0 {
-                return Err(Miss::Corrupt);
-            }
-            hasher.update(&buf[..read]);
-            left -= read as u64;
-        }
-    }
-    Ok(*hasher.finalize().as_bytes())
 }
 
 struct Bundle {
@@ -1411,7 +1357,6 @@ pub struct Receiving {
     file: fs::File,
     part: PathBuf,
     entry: PathBuf,
-    id: [u8; 32],
     total: u64,
     offset: u64,
     hasher: blake3::Hasher,
@@ -1433,14 +1378,10 @@ impl Receiving {
         store_root: &Path,
         upload: &Upload,
         budget_bytes: u64,
-    ) -> Result<Option<Receiving>, Refusal> {
+    ) -> Result<Receiving, Refusal> {
         let entry = Entry::of_upload(upload).dir(store_root)?;
         if upload.total > max_bundle_bytes(budget_bytes) {
             return Err(Refusal::TooLarge);
-        }
-        let at_end = upload.digest == DIGEST_AT_END;
-        if !at_end && bundle_path(&entry, &upload.digest).is_file() {
-            return Ok(None);
         }
         if publish::short_of_space(publish::free_bytes(store_root), upload.total) {
             return Err(Refusal::TooLarge);
@@ -1450,13 +1391,7 @@ impl Receiving {
         else {
             return Err(Refusal::Busy);
         };
-        let name = if at_end {
-            let mut attempt = [0u8; 32];
-            attempt[..16].copy_from_slice(&upload.attempt);
-            format!("offer-{}.part", hex32(&attempt))
-        } else {
-            format!("{}.part", hex32(&upload.digest))
-        };
+        let name = format!("offer-{:032x}.part", u128::from_be_bytes(upload.attempt));
         let part = entry.join(scope::WRITING_NAME).join(name);
         let file = fs::OpenOptions::new()
             .read(true)
@@ -1465,17 +1400,16 @@ impl Receiving {
             .truncate(true)
             .open(&part)
             .map_err(|_| Refusal::Store)?;
-        Ok(Some(Receiving {
+        Ok(Receiving {
             _lock: lock,
             file,
             part,
             entry,
-            id: upload.digest,
             total: upload.total,
             offset: 0,
             hasher: blake3::Hasher::new(),
             done: false,
-        }))
+        })
     }
 
     pub fn grant(&self, upload: &Upload) -> Grant {
@@ -1484,7 +1418,7 @@ impl Receiving {
             total: self.total,
             offset: self.offset,
             prefix: empty_digest(),
-            digest: self.id,
+            digest: [0; 32],
         }
     }
 
@@ -1506,25 +1440,16 @@ impl Receiving {
     }
 
     pub fn end(&mut self, digest: [u8; 32]) -> Result<(), Refusal> {
-        if self.id == DIGEST_AT_END {
-            if digest == DIGEST_AT_END {
-                return Err(Refusal::Store);
-            }
-            self.id = digest;
-        }
-        if digest != self.id
-            || self.offset != self.total
-            || self.hasher.finalize().as_bytes() != &self.id
-        {
+        if self.offset != self.total || self.hasher.finalize().as_bytes() != &digest {
             return Err(Refusal::Store);
         }
         self.file.sync_all().map_err(|_| Refusal::Store)?;
-        let previous = read_current(&self.entry).filter(|id| *id != self.id);
-        fs::rename(&self.part, bundle_path(&self.entry, &self.id)).map_err(|_| Refusal::Store)?;
+        let previous = read_current(&self.entry).filter(|id| *id != digest);
+        fs::rename(&self.part, bundle_path(&self.entry, &digest)).map_err(|_| Refusal::Store)?;
         self.done = true;
         publish::sync_dir(&self.entry).map_err(|_| Refusal::Store)?;
         let tmp = self.entry.join(publish::CURRENT_TMP);
-        publish::write_synced(&tmp, hex32(&self.id).as_bytes()).map_err(|_| Refusal::Store)?;
+        publish::write_synced(&tmp, hex32(&digest).as_bytes()).map_err(|_| Refusal::Store)?;
         fs::rename(&tmp, self.entry.join(scope::CURRENT_NAME)).map_err(|_| Refusal::Store)?;
         publish::sync_dir(&self.entry).map_err(|_| Refusal::Store)?;
         if let Some(previous) = previous {

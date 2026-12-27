@@ -490,8 +490,7 @@ fn sessions_are_listed_and_revoked_by_name_without_exposing_a_secret() {
         .store
         .read(|c| local_auth::authenticate(c, &second.session, now))
         .unwrap()
-        .id
-        .unwrap();
+        .id;
 
     let records = f
         .store
@@ -668,7 +667,7 @@ fn repeated_failed_step_ups_revoke_the_session_and_a_success_forgives_them() {
         .read(|c| {
             c.query_row(
                 "SELECT step_up_failures, revoked_ms FROM sessions WHERE id = ?1",
-                [session.id.unwrap().as_bytes()],
+                [session.id.as_bytes()],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .map_err(Error::from)

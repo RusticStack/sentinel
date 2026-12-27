@@ -679,8 +679,8 @@ pub(crate) fn insert_grant(
     let id = GrantId::new();
     tx.prepare_cached(
         "INSERT INTO oauth_grants(id, user_id, client_id, kind, scopes, tenant_id, repo_id,
-            audience, name, created_by, created_session, created_ms, expires_ms, resource)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, ?8, ?9, ?10, ?11, ?12, ?13)",
+            name, created_by, created_session, created_ms, expires_ms, resource)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
     )?
     .execute(params![
         id.as_bytes(),
@@ -865,7 +865,7 @@ const AUTHENTICATE_ACCESS: &str = "SELECT g.id, g.user_id, a.scopes & g.scopes, 
      JOIN oauth_grants g ON g.id = a.grant_id
      JOIN users u ON u.id = g.user_id
      WHERE a.token_digest = ?1 AND a.expires_ms > ?2
-     AND g.revoked_ms IS NULL AND g.expires_ms > ?2 AND g.audience = 1 AND g.resource = ?3
+     AND g.revoked_ms IS NULL AND g.expires_ms > ?2 AND g.resource = ?3
      AND u.active = 1 AND (u.kind = 0 OR u.service_tenant_id = g.tenant_id)";
 
 pub(crate) fn resource_matches(granted: Audience, requested: Option<Audience>) -> bool {
@@ -1383,10 +1383,10 @@ pub const REVOKE_MINTED_BY_USER: &str =
              WHERE revoked_ms IS NULL AND kind = 3
              AND created_by = ?1 AND created_session IS NOT NULL";
 
-/// Revokes the service grants a user minted without a session (`created_session IS NULL`: grants
-/// from before migration 55, and grants minted by a non-session credential) inside a time window.
+/// Revokes the service grants a user minted without a session (`created_session IS NULL`: by an
+/// API credential) inside a time window: nothing says which session's proof stood behind them.
 #[doc(hidden)]
-pub const REVOKE_MINTED_LEGACY: &str =
+pub const REVOKE_MINTED_UNATTRIBUTED: &str =
     "UPDATE oauth_grants SET revoked_ms = ?3, revoked_reason = ?4
              WHERE expires_ms > ?3 AND revoked_ms IS NULL AND kind = 3
              AND created_by = ?1 AND created_session IS NULL
@@ -1396,7 +1396,7 @@ pub(crate) fn revoke_minted_for_session(
     tx: &Transaction<'_>,
     minter: UserId,
     session: SessionId,
-    legacy_since: UnixMillis,
+    unattributed_since: UnixMillis,
     now: UnixMillis,
 ) -> Result<usize> {
     let mut revoked = tx
@@ -1407,7 +1407,7 @@ pub(crate) fn revoke_minted_for_session(
             now.0,
             reason::ACCOUNT
         ])?;
-    revoked += revoke_legacy_minted_since(tx, minter, legacy_since, now)?;
+    revoked += revoke_unattributed_since(tx, minter, unattributed_since, now)?;
     audit_minted_revocation(tx, minter, revoked)?;
     Ok(revoked)
 }
@@ -1415,7 +1415,7 @@ pub(crate) fn revoke_minted_for_session(
 pub(crate) fn revoke_all_minted(
     tx: &Transaction<'_>,
     minter: UserId,
-    legacy_since: Option<UnixMillis>,
+    unattributed_since: Option<UnixMillis>,
     now: UnixMillis,
 ) -> Result<usize> {
     let mut revoked = tx.prepare_cached(REVOKE_MINTED_BY_USER)?.execute(params![
@@ -1423,25 +1423,22 @@ pub(crate) fn revoke_all_minted(
         now.0,
         reason::ACCOUNT
     ])?;
-    if let Some(since) = legacy_since {
-        revoked += revoke_legacy_minted_since(tx, minter, since, now)?;
+    if let Some(since) = unattributed_since {
+        revoked += revoke_unattributed_since(tx, minter, since, now)?;
     }
     audit_minted_revocation(tx, minter, revoked)?;
     Ok(revoked)
 }
 
-fn revoke_legacy_minted_since(
+fn revoke_unattributed_since(
     tx: &Transaction<'_>,
     minter: UserId,
     since: UnixMillis,
     now: UnixMillis,
 ) -> Result<usize> {
-    Ok(tx.prepare_cached(REVOKE_MINTED_LEGACY)?.execute(params![
-        minter.as_bytes(),
-        since.0,
-        now.0,
-        reason::ACCOUNT
-    ])?)
+    Ok(tx
+        .prepare_cached(REVOKE_MINTED_UNATTRIBUTED)?
+        .execute(params![minter.as_bytes(), since.0, now.0, reason::ACCOUNT])?)
 }
 
 fn audit_minted_revocation(tx: &Transaction<'_>, minter: UserId, revoked: usize) -> Result<()> {

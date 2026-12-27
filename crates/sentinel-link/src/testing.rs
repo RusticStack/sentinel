@@ -53,7 +53,7 @@ pub fn enroll_as(
                     name: "builder",
                     negotiated: Negotiated {
                         protocol: ProtocolVersion(1),
-                        capabilities: Capabilities::REQUIRED,
+                        capabilities: Capabilities::REQUIRED.union(Capabilities::OS_LINUX),
                         arch,
                     },
                 },

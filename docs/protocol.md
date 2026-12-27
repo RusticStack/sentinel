@@ -31,7 +31,6 @@ A route that creates something accepts an `Idempotency-Key` header of 1 to 64 pr
 | You send the key again with | You get |
 |---|---|
 | the same body | the first answer, and nothing happens twice |
-| the same body, while the first request still runs | `outcome_unknown`; ask again with the same key |
 | another body | `idempotency_mismatch` |
 
 ## Cursors

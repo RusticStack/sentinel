@@ -128,6 +128,26 @@ impl DeliveryBundle {
         self.targets.is_empty()
     }
 
+    /// The bytes that travel, in one allocation of their exact size: growing a buffer would leave copies of the values
+    /// nothing wipes.
+    pub fn encode(&self) -> Option<SecretBytes> {
+        let size = postcard::experimental::serialized_size(self).ok()?;
+        if size > MAX_DELIVERY_BYTES {
+            return None;
+        }
+        let mut out = SecretBytes(vec![0; size]);
+        let written = postcard::to_slice(self, &mut out.0).ok()?.len();
+        (written == size).then_some(out)
+    }
+
+    /// `None` for bytes that are not a whole bundle within its bounds.
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        match postcard::take_from_bytes::<Self>(bytes) {
+            Ok((bundle, [])) if bundle.valid() => Some(bundle),
+            _ => None,
+        }
+    }
+
     pub fn within_wire_limit(&self) -> bool {
         if self.values.len() > MAX_DELIVERY_VALUES || self.targets.len() > MAX_DELIVERY_TARGETS {
             return false;

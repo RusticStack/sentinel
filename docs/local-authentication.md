@@ -1,6 +1,6 @@
 # Local authentication
 
-Implemented in `sentinel-auth` (password hashing, opaque secrets, cookie/CSRF policy), `sentinel-store::local_auth` (bootstrap, credentials, sessions, audit) and the host-local `sentinel admin` command, with append-only metadata migration **5**.
+Implemented in `sentinel-auth` (password hashing, opaque secrets, cookie/CSRF policy), `sentinel-store::local_auth` (bootstrap, credentials, sessions, audit) and the host-local `sentinel admin` command.
 
 This is authentication only. Admission is the [authorization layer](authorization.md): a validated session produces a `Principal`, and every repository, tenant and platform decision is still a live membership/grant check. [API credentials](api-credentials.md) and [GitHub sign-in](github-sign-in.md) are the other sources of that `Principal`. Registration and invitations are in [admission](admission.md); second factors, step-up and session administration are in [step-up](step-up.md).
 
@@ -27,7 +27,7 @@ Argon2id through the maintained RustCrypto `argon2` crate at OWASP's 19 MiB / t=
 
 ## Signing in with an email address
 
-The login identifier is a **username or a verified email address** (migration 50; the full model is in [admission](admission.md#email-identity-and-email-invitations)). An identifier containing `@` is an address — no username can hold one — and is canonicalized (ASCII local part lower-cased, IDN domain in punycode) before it is looked up, so every spelling of a verified address is one account.
+The login identifier is a **username or a verified email address** (the full model is in [admission](admission.md#email-identity-and-email-invitations)). An identifier containing `@` is an address — no username can hold one — and is canonicalized (ASCII local part lower-cased, IDN domain in punycode) before it is looked up, so every spelling of a verified address is one account.
 
 - Only a **verified** address signs in. A claimed-but-unproved address identifies nobody, so someone who registers a victim's address cannot sign in as, or lock out, the owner; verifying proves control of the mailbox with a single-use, expiring (24 h), digest-stored token delivered to it.
 - An unknown, unverified or malformed address pays the same placeholder verification as an unknown username, takes the same single `unauthenticated` answer, and records a rejected-login row **without the address** (a username attempt records its name; an address is personal data and spraying must not fill the audit log with them).

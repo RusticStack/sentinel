@@ -58,10 +58,7 @@ jobs:
         plain.pipeline.digest, declared.pipeline.digest,
         "a resource a job needs is part of what the pipeline is"
     );
-    // The format is the one a release that knows no resource writes for the same document: the store
-    // writes the resources as rows when it creates the run, so no worker has to understand a lock.
-    assert_eq!(declared.format(), plain.format());
-    assert_eq!(declared.format(), 6);
+    // The store writes the resources as rows when it creates the run, so no worker has to understand a lock.
     let decoded = RunSpec::decode(&declared.encode().unwrap()).unwrap();
     assert!(
         decoded.pipeline.jobs[0].spec.locks.is_empty(),

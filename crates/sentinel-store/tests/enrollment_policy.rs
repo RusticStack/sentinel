@@ -27,7 +27,7 @@ fn at(ms: i64) -> UnixMillis {
 fn negotiated() -> Negotiated {
     Negotiated {
         protocol: ProtocolVersion(1),
-        capabilities: Capabilities::REQUIRED,
+        capabilities: Capabilities::REQUIRED.union(Capabilities::OS_LINUX),
         arch: Arch::X86_64,
     }
 }

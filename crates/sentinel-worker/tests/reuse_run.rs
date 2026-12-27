@@ -105,6 +105,12 @@ jobs:
     )
 }
 
+/// Every attempt of one test is the same tenant's: a cache entry is never served across tenants.
+fn tenant() -> sentinel_core::TenantId {
+    static TENANT: std::sync::OnceLock<sentinel_core::TenantId> = std::sync::OnceLock::new();
+    *TENANT.get_or_init(sentinel_core::TenantId::new)
+}
+
 fn make_job(worker_dir: &Path, repo_dir: &Path, sha: &str, repo: RepoId, yaml: &str) -> Job {
     fs::create_dir_all(worker_dir).unwrap();
     let compiled = compile_str(yaml).unwrap();
@@ -134,7 +140,7 @@ fn make_job(worker_dir: &Path, repo_dir: &Path, sha: &str, repo: RepoId, yaml: &
             },
             cancelled: false,
             needs: Vec::new(),
-            tenant: None,
+            tenant: tenant(),
             trust: Trust::Protected,
             outputs: Vec::new(),
             checkouts: Vec::new(),

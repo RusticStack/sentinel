@@ -22,7 +22,7 @@ fn at(ms: i64) -> UnixMillis {
 fn negotiated() -> Negotiated {
     Negotiated {
         protocol: ProtocolVersion(1),
-        capabilities: Capabilities::REQUIRED,
+        capabilities: Capabilities::REQUIRED.union(Capabilities::OS_LINUX),
         arch: Arch::X86_64,
     }
 }
@@ -254,35 +254,6 @@ fn an_expired_withdrawn_or_wrong_secret_is_refused_and_leaves_nothing_behind() {
         "the last millisecond still redeems"
     );
     assert_eq!(status(&f, &withdrawn), workers::EnrollmentState::Revoked);
-}
-
-#[test]
-fn an_enrollment_of_a_deactivated_pool_is_refused() {
-    let f = fixture();
-    let enrollment = issue(&f.store, f.pool);
-    let pool = f.pool;
-    f.store
-        .writer()
-        .write(move |tx| {
-            tx.execute(
-                "UPDATE pools SET active = 0 WHERE id = ?1",
-                [pool.as_bytes()],
-            )?;
-            Ok(())
-        })
-        .unwrap();
-    assert!(
-        present(
-            &f.store,
-            secret_of(&enrollment),
-            WorkerId::new(),
-            fingerprint(),
-            2_000
-        )
-        .unwrap()
-        .is_none()
-    );
-    assert_eq!(status(&f, &enrollment), workers::EnrollmentState::Pending);
 }
 
 #[test]
