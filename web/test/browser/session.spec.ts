@@ -11,7 +11,7 @@ test.describe("signed out", () => {
     await page.getByLabel("User name").fill("dana");
     await page.getByLabel("Password").fill("correct horse");
     await page.getByRole("button", { name: "Sign in", exact: true }).click();
-    await expect(page.getByRole("heading", { level: 1 })).toContainText("Failed after");
+    await expect(page.getByRole("heading", { level: 1 })).toContainText("Retry deliveries");
     await expect(page).toHaveURL(new RegExp(`/runs/${FAILED}\\?from=mail$`));
   });
 

@@ -26,7 +26,7 @@ import { count, refName } from "@/lib/format";
 import type { Place } from "@/lib/nav";
 import { organizationHref, platformHref, workerHref } from "@/lib/places";
 import { runHref, runsHref } from "@/lib/routes";
-import { toast } from "@/ui/toast";
+import { toast } from "@/components/form/messages";
 
 const NEWEST = 7;
 const LOADED = 50;

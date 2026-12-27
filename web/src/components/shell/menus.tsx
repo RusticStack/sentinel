@@ -5,7 +5,7 @@ import { useState } from "react";
 import { explain, post } from "@/api/browser";
 import { Building2Icon, ChevronsUpDownIcon, KeyboardIcon, LinkIcon, LogOutIcon, MonitorIcon, MoonIcon, SunIcon, UserIcon } from "@/components/ui/icons";
 import { MenuButton } from "@/components/ui/menu-button";
-import { toast } from "@/ui/toast";
+import { toast } from "@/components/form/messages";
 import { remember, SCOPE_COOKIE, type Theme, THEME_COOKIE } from "./cookies";
 import { show } from "./open";
 import { ROW, WORDS } from "./sidebar-live";

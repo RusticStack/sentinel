@@ -14,7 +14,7 @@ import { now } from "@/lib/now";
 import { runHref, type RunsFilter, runsHref } from "@/lib/routes";
 import { cn } from "@/lib/utils";
 import { useZone } from "@/lib/zone";
-import { toast } from "@/ui/toast";
+import { toast } from "@/components/form/messages";
 import { byDay, errorHref, isUnderWay, tookOf } from "./describe";
 import { RunPanel } from "./panel";
 import { isMatch } from "./query";
