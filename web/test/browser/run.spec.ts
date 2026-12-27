@@ -33,7 +33,7 @@ test("a failure can be handed on", async ({ page, context, fake }) => {
   await page.goto(`/runs/${FAILED}`);
   await page.getByRole("button", { name: "Copy", exact: true }).click();
   await expect(page.getByText("Copied")).toBeVisible();
-  expect(await page.evaluate(() => navigator.clipboard.readText())).toMatch(/^crates\/intake\/src\/delivery\.rs:214\nassertion .*\nleft: 2\nright: 1$/);
+  expect(await page.evaluate(() => navigator.clipboard.readText().then((text) => text.replaceAll("\r\n", "\n")))).toMatch(/^crates\/intake\/src\/delivery\.rs:214\nassertion .*\nleft: 2\nright: 1$/);
   await fake("break", { match: "/evidence", status: 503, times: 1 });
   await page.getByRole("button", { name: "Copy for an agent" }).click();
   await expect(page.getByText("Nothing was copied.")).toBeVisible();
@@ -63,7 +63,7 @@ test("one job runs again by itself", async ({ page }) => {
 test("R asks first on a branch, because what runs there may deploy", async ({ page, fake }) => {
   await fake("ugly", { workers: 1 });
   await page.goto(`/runs/${UGLY.exitCode}`);
-  const dialog = page.getByRole("dialog", { name: "Run the failed jobs again?" });
+  const dialog = page.getByRole("alertdialog", { name: "Run the failed jobs again?" });
   await expect(async () => {
     await page.keyboard.press("r");
     await expect(dialog).toBeVisible({ timeout: 500 });
@@ -248,7 +248,7 @@ test("an artifact's files can be found, read and downloaded", async ({ page }) =
 test("canceling asks first, reports a refusal in place and gives focus back", async ({ page, fake }) => {
   await page.goto(`/runs/${LIVE}`);
   const cancel = page.getByRole("button", { name: "Cancel test" });
-  const dialog = page.getByRole("dialog", { name: "Cancel test?" });
+  const dialog = page.getByRole("alertdialog", { name: "Cancel test?" });
   // The first press may come before the page listens.
   await expect(async () => {
     await cancel.click({ timeout: 500 });
@@ -262,7 +262,7 @@ test("canceling asks first, reports a refusal in place and gives focus back", as
   await expect(cancel).toBeFocused();
 
   await page.getByRole("button", { name: "Cancel run" }).click();
-  await page.getByRole("dialog").getByRole("button", { name: "Cancel run" }).click();
+  await page.getByRole("alertdialog").getByRole("button", { name: "Cancel run" }).click();
   await expect(page.getByRole("button", { name: "Canceling…" })).toBeDisabled();
 });
 

@@ -13,7 +13,8 @@ import { addRepositoriesHref, repositoryHref, workerHref, workersHref } from "@/
 import { cn } from "@/lib/utils";
 import { read } from "@/server/controller";
 import { repositoryPath } from "@/server/organizations";
-import { capital, inWords, machinesOf } from "./needs";
+import { capital, inWords } from "@/lib/words";
+import { machinesOf } from "./needs";
 
 type Place = { say: string; href: Route };
 interface Step {

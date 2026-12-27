@@ -1,5 +1,5 @@
 "use client";
-import type { ReactNode } from "react";
+import { lazy, type ReactNode, Suspense } from "react";
 import type { Host } from "@/api/administration";
 import type { WorkerJob, WorkerJobs } from "@/api/work";
 import { WithRail } from "@/components/page/layouts";
@@ -23,10 +23,12 @@ import { Command } from "./command";
 import { useWorkerActions } from "./controls";
 import { troubleOf } from "./fleet";
 import { CoreLanes, LaneScale } from "./lanes";
-import { Limits } from "./limits";
 import { hasNetwork, loadOf, type Machine, shareOf, standingOf, versionOf } from "./machines";
 import { Doing } from "./standing";
 import { type FleetProps, useFleet } from "./use-fleet";
+
+/** The form stands in the page as sent; its script comes after the rest. */
+const Limits = lazy(() => import("./limits").then(({ Limits }) => ({ default: Limits })));
 
 const ISOLATION: Record<string, string> = { container: "containers", microvm: "microVMs", native: "none, on the machine itself" };
 const TRAIL = [{ label: "Workers", href: workersHref() }];
@@ -102,7 +104,11 @@ export function WorkerView({ id, ...props }: FleetProps & { id: string }) {
           <p className="px-(--gutter) py-4 text-muted-foreground">{work ? "What it ran of late could not be read." : "Its jobs can be seen by members of an organization that may use it."}</p>
         )}
         {host ? <Network of={machine} /> : null}
-        {host ? <Limits id={id} name={name} host={host.host} onSaved={reread} /> : null}
+        {host ? (
+          <Suspense>
+            <Limits id={id} name={name} host={host.host} onSaved={reread} />
+          </Suspense>
+        ) : null}
       </WithRail>
       {dialog}
     </div>

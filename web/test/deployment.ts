@@ -305,9 +305,9 @@ public_url = "${origin}"
     await expect(rounds.getByText("round 8", { exact: true })).toBeVisible({ timeout: 30_000 });
     await expect(async () => {
       await page.getByRole("button", { name: "Cancel run" }).click({ timeout: 500 });
-      await expect(page.getByRole("dialog")).toBeVisible({ timeout: 500 });
+      await expect(page.getByRole("alertdialog")).toBeVisible({ timeout: 500 });
     }).toPass({ timeout: 20_000 });
-    await page.getByRole("dialog").getByRole("button", { name: "Cancel run" }).click();
+    await page.getByRole("alertdialog").getByRole("button", { name: "Cancel run" }).click();
     await expect(page).toHaveTitle(/^Canceled: Push to soak/, { timeout: 60_000 });
     await expect(log.getByRole("button", { name: "Following" })).toHaveCount(0, { timeout: 30_000 });
     await other.close();

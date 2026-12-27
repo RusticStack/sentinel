@@ -71,10 +71,10 @@ test("a sign-in in another tab does not break the changes of this one", async ({
   const cancel = async (opener: string, action: string) => {
     await expect(async () => {
       await page.getByRole("button", { name: opener }).click({ timeout: 500 });
-      await expect(page.getByRole("dialog")).toBeVisible({ timeout: 500 });
+      await expect(page.getByRole("alertdialog")).toBeVisible({ timeout: 500 });
     }).toPass();
-    await page.getByRole("dialog").getByRole("button", { name: action }).click();
-    await expect(page.getByRole("dialog")).toBeHidden();
+    await page.getByRole("alertdialog").getByRole("button", { name: action }).click();
+    await expect(page.getByRole("alertdialog")).toBeHidden();
   };
   await cancel("Cancel test", "Cancel job");
   await fake("session", { csrf: "another-secret" });

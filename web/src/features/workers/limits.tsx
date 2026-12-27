@@ -1,5 +1,5 @@
 "use client";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import type { HostPolicy, HostView } from "@/api/administration";
 import { FormRow } from "@/components/form/form-row";
 import { SaveBar } from "@/components/form/save-bar";
@@ -41,6 +41,9 @@ export function Limits({ id, name, host, onSaved }: { id: string; name: string; 
     const now = textsOf(Object.fromEntries(new FormData(target)) as Record<string, string>);
     setChanged(FIELDS.some((field) => now[field.name].trim() !== texts[field.name]));
   };
+  // The page shows the form before this script has come, and something may be typed by then.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: once, on arrival
+  useEffect(() => differs(form.ref.current!), []);
 
   return (
     <Section title="Limits">

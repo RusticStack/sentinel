@@ -16,7 +16,7 @@ import { Link } from "@/components/ui/link";
 import { originWidth } from "@/features/feed/columns";
 import { Origin } from "@/features/feed/origin";
 import { useRows } from "@/features/feed/use-rows";
-import { capital } from "@/features/overview/needs";
+import { capital } from "@/lib/words";
 import { listed, titleOf } from "@/features/runs/names";
 import { now } from "@/lib/now";
 import { queueHref } from "@/lib/places";

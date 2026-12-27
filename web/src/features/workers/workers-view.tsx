@@ -9,7 +9,7 @@ import { buttonVariants } from "@/components/ui/button";
 import { EllipsisIcon, PlusIcon, TriangleAlertIcon } from "@/components/ui/icons";
 import { Link } from "@/components/ui/link";
 import { MenuButton } from "@/components/ui/menu-button";
-import { capital } from "@/features/overview/needs";
+import { capital } from "@/lib/words";
 import { bytes, count } from "@/lib/format";
 import { groupBy } from "@/lib/group";
 import { queueHref, workerHref } from "@/lib/places";
@@ -17,7 +17,8 @@ import { cn } from "@/lib/utils";
 import { useWorkerActions } from "./controls";
 import { FEW, troubleOf } from "./fleet";
 import { Bars, CoreLanes, LaneScale } from "./lanes";
-import { isWorking, loadOf, type Machine, sentenceOf, shareOf, standingOf, versionOf } from "./machines";
+import { isWorking, loadOf, type Machine, shareOf, standingOf, versionOf } from "./machines";
+import { sentenceOf } from "./sentence";
 import { Doing, MachineMark } from "./standing";
 import { type FleetProps, useFleet } from "./use-fleet";
 
