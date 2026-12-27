@@ -316,7 +316,7 @@ impl Runners {
             }
         }
         for (worker, leases) in fresh {
-            if let Some(peer) = inner.peer(worker) {
+            if let Some(peer) = inner.peer(worker).filter(|peer| peer.ranked()) {
                 let _ = stop(&peer, &leases);
             }
         }
