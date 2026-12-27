@@ -11,9 +11,9 @@ A design that is **written, not built** ([open designs](designs.md)). It covers 
 | Manual and polled runs never receive a secret | [secrets](secrets.md#who-may-cause-a-delivery) |
 | Cache trust has three scopes, `protected`, `pull_request`, `unprotected`; each reads and writes only its own | [cache](cache.md#trust-derivation), `crates/sentinel-protocol/src/cache.rs` |
 | Runner mode serves private repositories only, because GitHub does not say which jobs run a fork's code | [runner mode](runner-mode.md#private-repositories-only) |
-| A microVM has no network interface unless the worker sets `job_network = "egress"`; its scratch disk is an image of exactly the declared size; `/dev/kvm` is not exposed | [executor](executor.md#job-network), [plan 16.8](../plan.md#168-microvm-execution-on-kvm-hosts) |
+| A microVM has no network interface unless the worker sets `job_network = "egress"`; its scratch disk is an image of exactly the declared size; `/dev/kvm` is not exposed | [executor](executor.md#job-network), [plan 16.8](architecture.md#isolation) |
 
-Rootless containers share the host kernel and are not a boundary for hostile code ([plan](../plan.md)).
+Rootless containers share the host kernel and are not a boundary for hostile code ([plan](architecture.md)).
 
 ## The owner decision (X5)
 

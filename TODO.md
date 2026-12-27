@@ -28,6 +28,6 @@ The four gates and their latest results are in [performance](docs/performance.md
 
 ## Before the release
 
-- [ ] Documentation: one page per kind of reader, and a short architecture page in place of [plan.md](plan.md).
+- [ ] Documentation: one page per kind of reader.
 - [ ] Split the largest modules of the worker link and the store.
 - [ ] Release qualification on a disposable machine ([qualification](docs/qualification.md)).
