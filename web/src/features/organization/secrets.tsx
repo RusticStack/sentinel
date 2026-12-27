@@ -80,12 +80,13 @@ export function SecretTable({ given: allowed, ...view }: SecretsView & { /** For
   const [ask, dialog] = useQuestions(view);
   const [deleting, setDeleting] = useState<Secret | null>(null);
   const live = secrets.filter(({ active }) => active);
-  const own = new Set(live.map(({ id }) => id));
+  // A deleted one is still its own: who was given it stays on record.
+  const own = new Set(secrets.map(({ id }) => id));
   const foreign = bindings.filter(({ secret }) => !own.has(secret));
   const of = (name: string, from: SecretBinding[]) => from.filter((each) => each.name === name);
   const lines: Line[] = live.map((secret) => ({ key: secret.id, name: secret.name, secret, given: of(secret.name, bindings) }));
   const used: Line[] = [...new Set(foreign.map(({ name }) => name))].map((name) => ({ key: `shared ${name}`, name, secret: shared.find((each) => each.name === name) ?? null, given: of(name, foreign) }));
-  const gone: Line[] = secrets.filter(({ active }) => !active).map((secret) => ({ key: secret.id, name: secret.name, secret, given: [] }));
+  const gone: Line[] = secrets.filter(({ active }) => !active).map((secret) => ({ key: secret.id, name: secret.name, secret, given: bindings.filter((each) => each.secret === secret.id) }));
   const chosen = [...lines, ...used].find(({ key }) => key === menu.at?.key);
   const tells = secrets.some(({ last_used_ms }) => last_used_ms !== undefined);
 
@@ -103,7 +104,7 @@ export function SecretTable({ given: allowed, ...view }: SecretsView & { /** For
       head: repo ? "Goes to" : "May be used in",
       flows: true,
       cell: ({ name, secret, given }) => {
-        if (secret && !secret.active) return null;
+        if (secret && !secret.active) return given.length ? <span className="text-warn">{given.map(receiver).join(", ")} still {given.length === 1 ? "expects" : "expect"} it</span> : null;
         if (!repo) {
           const of = allowed[name];
           return !of ? null : of.names.length ? <Lines of={of.names} more={of.more} /> : <span className="text-warn">No repository yet</span>;

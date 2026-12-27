@@ -210,6 +210,9 @@ try {
     await expect(page).toHaveURL(/\/login/);
   });
   expect(errors.filter((message) => !message.startsWith("Failed to load resource"))).toEqual([]);
+} catch (error) {
+  console.error(`The page was ${page.url()} and said:\n${(await page.locator("body").innerText().catch(() => "")).slice(0, 3000)}`);
+  throw error;
 } finally {
   await browser.close();
 }

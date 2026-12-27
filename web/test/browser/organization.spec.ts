@@ -304,6 +304,21 @@ test.describe("as an administrator", () => {
     await expect(page.getByRole("row", { name: /SENTRY_DSN/ })).toContainText("deploy, step push");
   });
 
+  test("a deleted secret says which job still expects it, and is not taken for one of the organization", async ({ page }) => {
+    await page.goto(org("/secrets?repo=app"));
+    await page.getByRole("button", { name: "Add a secret" }).click();
+    const dialog = page.getByRole("dialog", { name: "Add a secret to app" });
+    await dialog.getByLabel("Name", { exact: true }).fill("SENTRY_DSN");
+    await dialog.getByLabel("Value", { exact: true }).fill("a value");
+    await dialog.getByLabel("Job", { exact: true }).fill("deploy");
+    await dialog.getByRole("button", { name: "Add secret" }).click();
+    await page.getByRole("button", { name: "More about SENTRY_DSN" }).click();
+    await page.getByRole("menuitem", { name: "Delete" }).click();
+    await page.getByRole("alertdialog").getByRole("button", { name: "Delete secret" }).click();
+    await expect(page.getByRole("row", { name: /SENTRY_DSN/ })).toHaveCount(1);
+    await expect(page.getByRole("row", { name: /SENTRY_DSN/ })).toContainText("deploy still expects it");
+  });
+
   test("a secret that somebody else changed is not overwritten", async ({ page, fake }) => {
     await page.goto(org("/secrets?repo=app"));
     await fake("break", { match: "/secrets/DEPLOY_KEY", status: 409, body: { code: "conflict", message: "not allowed from the current state" } });
