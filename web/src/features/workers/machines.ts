@@ -19,14 +19,15 @@ export interface Machine {
 }
 
 /** In the order in which they need somebody. */
-const STANDINGS = ["offline", "unfit", "removing", "draining", "ready"] as const;
+const STANDINGS = ["offline", "unfit", "held-off", "removing", "draining", "ready"] as const;
 export type Standing = (typeof STANDINGS)[number];
 
 export function standingOf({ connected, work, host }: Machine): Standing {
   if (host?.uninstall_requested_ms) return "removing";
   if (!connected) return "offline";
   if (host && !host.ready) return "unfit";
-  return work?.draining ? "draining" : "ready";
+  if (work?.draining) return "draining";
+  return work?.held_off_until_ms ? "held-off" : "ready";
 }
 
 export const byNeed = (a: Machine, b: Machine) => STANDINGS.indexOf(standingOf(a)) - STANDINGS.indexOf(standingOf(b)) || Number(b.host?.outdated ?? false) - Number(a.host?.outdated ?? false) || a.name.localeCompare(b.name, "en", { numeric: true });
@@ -36,8 +37,6 @@ export const versionOf = ({ software }: Machine) => software?.replace(/^sentinel
 
 /** Whether its jobs may use the network. The label is what pipelines ask for. Null where only the platform's record is there, which has no labels. */
 export const hasNetwork = ({ work }: Machine): boolean | null => (work ? work.labels.includes("egress") : null);
-
-export const isWorking = (machine: Machine) => machine.connected && standingOf(machine) !== "unfit";
 
 /** Reserved and whole amounts, or null for what the worker has not reported. */
 export function loadOf({ work, host }: Machine): { cpu: [number, number] | null; memory: [number, number] | null; disk: [number, number] | null } {

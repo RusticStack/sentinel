@@ -18,6 +18,39 @@ test("workers are listed once with their state and load, and what no worker can 
   await expect(page.getByRole("heading", { name: "Limits" })).toHaveCount(0);
 });
 
+test("the sidebar and the page say the same number of cores", async ({ page, fake }) => {
+  const numbers = async () => {
+    const said = async (text: Promise<string | null>) => /([\d,]+) of ([\d,]+)/.exec((await text)!)!.slice(1).join(" of ");
+    const bar = page.getByRole("complementary", { name: "Sidebar" }).getByRole("link", { name: /^Cores (you use|busy)/ });
+    await page.goto("/workers");
+    const [side, title] = [await said(bar.textContent()), await said(page.getByRole("heading", { level: 1 }).textContent())];
+    await page.goto("/");
+    const crew = await said(page.getByRole("region", { name: "Workers" }).textContent());
+    expect([title, crew, await said(bar.textContent())]).toEqual([side, side, side]);
+    return side;
+  };
+  expect(await numbers()).toBe("16 of 32");
+  // With one that cannot run jobs, one that holds more than its limit, one that drains and one that is away.
+  await fake("office", { platform: true, everything: true });
+  expect(await numbers()).toBe("48 of 136");
+  await fake("ugly");
+  await fake("office", { platform: true });
+  await numbers();
+});
+
+test("a worker that lost several jobs says so, and an administrator lets it try again", async ({ page, fake }) => {
+  await fake("office", { platform: true, everything: true });
+  await page.goto("/workers");
+  await expect(page.getByRole("heading", { level: 1 })).toContainText("one is held off");
+  await expect(page.getByRole("row", { name: /flaky-machine-1/ })).toContainText("Held off, lost several jobs");
+  await page.getByRole("link", { name: "flaky-machine-1" }).click();
+  await expect(page.locator("#main").getByText("It lost several jobs in a row")).toBeVisible();
+  await expect(page.locator("#main")).toContainText(/It gets no job for another \d+ s, and then one job at a time until the steps of one start/);
+  await page.getByRole("button", { name: "Take jobs again" }).click();
+  await expect(page.locator("#main").getByText("It lost several jobs in a row")).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Drain" })).toBeVisible();
+});
+
 test("workers that could not be read are not missing workers", async ({ page, fake }) => {
   await fake("break", { match: "/workers", times: 99 });
   await page.goto("/workers");
@@ -122,7 +155,7 @@ test.describe("as a platform administrator", () => {
     await page.getByRole("button", { name: "Actions for build-1" }).click();
     await page.getByRole("menuitem", { name: "Remove" }).click();
     const dialog = page.getByRole("alertdialog");
-    await expect(dialog).toContainText("The 3 jobs it has are finished first. Then its identity is revoked for good");
+    await expect(dialog).toContainText("The 2 jobs it has are finished first. Then its identity is revoked for good");
     await dialog.getByRole("button", { name: "Remove worker" }).click();
     await expect(page.getByText("This worker is being removed")).toBeVisible();
     await expect(page.getByRole("button", { name: "Drain" })).toHaveCount(0);

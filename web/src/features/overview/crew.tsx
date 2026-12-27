@@ -6,6 +6,7 @@ import { CoreTicks } from "@/components/time/core-ticks";
 import { buttonVariants } from "@/components/ui/button";
 import { Link } from "@/components/ui/link";
 import { loadOf, standingOf } from "@/features/workers/machines";
+import { coresOf } from "@/features/workers/sentence";
 import { count } from "@/lib/format";
 import { capital } from "@/lib/in-words";
 import { queueHref, workerHref, workersHref } from "@/lib/places";
@@ -15,8 +16,8 @@ const MOST = 6;
 /** With more cores than this on the scale a tick has no room of its own. */
 const TICKS = 40;
 /** The one to look at first: nobody can use it, soon nobody can, nothing of it is free. */
-const RANK = { offline: 0, unfit: 1, removing: 2, draining: 3, ready: 4 };
-const WORDS = { offline: "Offline", unfit: "Not usable", removing: "Removing", draining: "Draining", ready: "Idle" };
+const RANK = { offline: 0, unfit: 1, "held-off": 2, removing: 3, draining: 4, ready: 5 };
+const WORDS = { offline: "Offline", unfit: "Not usable", "held-off": "Held off", removing: "Removing", draining: "Draining", ready: "Idle" };
 
 /** Whether there are machines enough. */
 export function Crew({ work, workers }: { work: Work; workers: NonNullable<Work["workers"]> }) {
@@ -28,17 +29,12 @@ export function Crew({ work, workers }: { work: Work; workers: NonNullable<Work[
     .sort((a, b) => RANK[a.standing] - RANK[b.standing] || b.busy / (b.cores || 1) - a.busy / (a.cores || 1) || b.cores - a.cores);
   const shown = machines.slice(0, MOST);
   const rest = machines.slice(MOST);
-  const up = machines.filter(({ machine }) => machine.connected);
-  const sum = (list: typeof machines, of: "busy" | "cores") => Math.round(list.reduce((total, each) => total + each[of], 0));
   const largest = Math.max(1, ...shown.map(({ cores }) => cores));
   const crowded = queueOf(work).filter(({ reason }) => ["capacity", "free_worker", "own_jobs"].includes(reason.code)).length;
-  const inUse = (list: typeof machines) => {
-    const of = `${sum(list, "busy").toLocaleString("en")} of ${sum(list, "cores").toLocaleString("en")} cores`;
-    return work.hosts ? `${of} busy` : `your jobs use ${of}`;
-  };
+  const sum = work.capacity?.ok && work.capacity.value.all_millis ? work.capacity.value : null;
   const broken = workers.find((answer) => !answer.ok);
   return (
-    <Section title="Workers" aside={up.length ? capital(inUse(up)) : null}>
+    <Section title="Workers" aside={sum ? capital(coresOf(sum, Boolean(work.hosts))) : null}>
       {broken && !broken.ok ? <Problem fault={broken.error} what={`the workers of ${broken.organization}`} /> : null}
       {crowded && !broken ? (
         <p className="px-(--gutter) pb-2 text-xs text-muted-foreground">
@@ -75,7 +71,6 @@ export function Crew({ work, workers }: { work: Work; workers: NonNullable<Work[
           <Link href={workersHref()} className="hover:text-foreground hover:underline">
             {count(rest.length, "more worker")}
           </Link>
-          , {inUse(rest)}
         </p>
       ) : null}
     </Section>

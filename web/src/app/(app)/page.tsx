@@ -34,7 +34,7 @@ async function Now() {
   const platform = current.ok && current.value.me.super_admin;
   const at = Date.now();
   const mine = all.filter(({ slug }) => chosen.includes(slug));
-  const about = { one: narrow, slugs: chosen, admin: mine.filter(({ role }) => role === "admin").map(({ slug }) => slug) };
+  const about = { one: narrow, slugs: chosen, platform, admin: mine.filter(({ role }) => role === "admin").map(({ slug }) => slug) };
   const answer = await required(await readAggregate<Work>(workPath(["active", "pending", "failed", "mine", "day", "repositories", "queue", "workers", "care", ...(platform ? (["hosts"] as const) : [])], about)));
   if (!answer.ok) {
     return (
