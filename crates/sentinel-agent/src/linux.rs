@@ -247,12 +247,17 @@ fn boot() -> io::Result<()> {
         )?;
     }
     std::fs::create_dir_all("/job/workspace")?;
+    // SAFETY: the pointer and the length are those of one live string.
+    if unsafe { libc::sethostname(agent::HOST_NAME.as_ptr().cast(), agent::HOST_NAME.len()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    std::fs::create_dir_all("/job/etc")?;
+    std::fs::write("/job/etc/hosts", agent::HOSTS)?;
     loopback_up()?;
     if let Some(net) = parse_net(&std::fs::read_to_string("/proc/cmdline").unwrap_or_default()) {
         configure_net(&net)?;
     }
     if let Some(dns) = cmdline_value("sentinel.dns") {
-        std::fs::create_dir_all("/job/etc")?;
         std::fs::write("/job/etc/resolv.conf", format!("nameserver {dns}\n"))?;
     }
     Ok(())
