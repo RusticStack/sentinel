@@ -3,7 +3,7 @@ import { type ReactNode, Suspense } from "react";
 import type { Fault } from "@/api/loaded";
 import type { RepositoryGrants } from "@/api/administration";
 import type { BoundSource, Deliveries, Installations, PipelineState, Source } from "@/api/sources";
-import { Problem } from "@/components/page/load";
+import { Problem, sentence } from "@/components/page/load";
 import { WithRail } from "@/components/page/layouts";
 import { PageHead } from "@/components/page/page-head";
 import { Fact, Facts, Section } from "@/components/page/section";
@@ -27,9 +27,10 @@ import { SourceActions } from "@/features/organization/source-actions";
 import { every, place, refsSentence } from "@/features/organization/source-words";
 import { addRepositoriesHref, organizationHref } from "@/lib/places";
 import { count } from "@/lib/format";
-import { feedHref } from "@/lib/routes";
+import { feedHref, runHref } from "@/lib/routes";
 import { read, required } from "@/server/controller";
 import { syncOf } from "@/server/exchange";
+import { readAll } from "@/server/pages";
 import { membersOf, organization, repositoryPath, standing, tenantPath } from "@/server/organizations";
 
 export async function generateMetadata({ params }: PageProps<"/organizations/[slug]/repositories/[name]">): Promise<Metadata> {
@@ -176,35 +177,67 @@ function Trouble({ source, slug, admin }: { source: BoundSource; slug: string; a
 
 /** What GitHub did not take of late, and what its installation lacks where that is why. */
 async function Refused({ slug, name, admin }: { slug: string; name: string; admin: boolean }) {
-  const of = (await syncOf(slug))?.of.get(name);
-  if (!of?.refused) return null;
+  const sync = await syncOf(slug);
+  const of = sync?.of.get(name);
+  if (!sync || !of?.refused) return null;
+  const refusals = sync.refusals.filter(({ repository }) => repository.id === of.id);
   const found = admin ? await read<Installations>(`${tenantPath(slug)}/github/installations`) : null;
   const lacking = found?.ok ? found.value.installations.filter(({ missing }) => missing.length) : [];
+  const strong = "font-medium text-foreground";
+  const link = "text-foreground underline decoration-line-strong hover:decoration-current";
+  const named = ({ run, check }: (typeof refusals)[number]) =>
+    run ? (
+      <Link href={runHref(run)} className={link}>
+        {check}
+      </Link>
+    ) : (
+      <span className="text-foreground">{check}</span>
+    );
+  const [only] = of.refused === 1 ? refusals : [];
   return (
     <div id="refused" className="flex items-start gap-2.5 border-t bg-warn-tint px-(--gutter) py-3 text-muted-foreground">
       <TriangleAlertIcon className="mt-0.5 size-4 shrink-0 text-warn" />
-      <p className="max-w-[96ch] min-w-0">
-        <strong className="font-medium text-foreground">
-          GitHub refused {count(of.refused, "result")} in the last 24 hours{of.last_refused_ms ? <>, the last one <Ago ms={of.last_refused_ms} /></> : null}.
-        </strong>{" "}
-        The commit there may lack its check or show an older one; the run here is right.{" "}
-        {lacking.length ? (
-          <>
-            The App lacks {lacking.flatMap(({ missing }) => missing).filter((each, i, all) => all.indexOf(each) === i).join(", ")}:{" "}
-            <a href={lacking[0]!.settings_url} className="text-foreground underline decoration-line-strong hover:decoration-current">
-              accept it on GitHub
-            </a>
-            , and results are sent again within the hour.
-          </>
-        ) : (
-          <>
-            <Link href={feedHref({ repo: `${slug}/${name}` })} className="text-foreground underline decoration-line-strong hover:decoration-current">
-              Compare its runs
-            </Link>{" "}
-            with the commits on GitHub.
-          </>
-        )}
-      </p>
+      <div className="max-w-[96ch] min-w-0">
+        <p className="break-words">
+          {only ? (
+            <>
+              <strong className={strong}>GitHub refused a result</strong> <Ago ms={only.at_ms} />, {named(only)}: {sentence(only.reason)}{" "}
+            </>
+          ) : (
+            <>
+              <strong className={strong}>
+                GitHub refused {count(of.refused, "result")} in the last 24 hours{of.last_refused_ms ? <>, the last one <Ago ms={of.last_refused_ms} /></> : null}.
+              </strong>{" "}
+            </>
+          )}
+          The commit there may lack its check or show an older one; the run here is right.{" "}
+          {lacking.length ? (
+            <>
+              The App lacks {lacking.flatMap(({ missing }) => missing).filter((each, i, all) => all.indexOf(each) === i).join(", ")}:{" "}
+              <a href={lacking[0]!.settings_url} className={link}>
+                accept it on GitHub
+              </a>
+              , and results are sent again within the hour.
+            </>
+          ) : refusals.length ? null : (
+            <>
+              <Link href={feedHref({ repo: `${slug}/${name}` })} className={link}>
+                Compare its runs
+              </Link>{" "}
+              with the commits on GitHub.
+            </>
+          )}
+        </p>
+        {!only && refusals.length ? (
+          <ul aria-label="Refused results" className="mt-2 flex flex-col gap-1">
+            {refusals.map((each) => (
+              <li key={`${each.at_ms} ${each.run} ${each.job} ${each.check}`} className="break-words">
+                {named(each)}, <Ago ms={each.at_ms} />: {sentence(each.reason)}
+              </li>
+            ))}
+          </ul>
+        ) : null}
+      </div>
     </div>
   );
 }
@@ -310,11 +343,11 @@ async function Arrived({ slug, name }: { slug: string; name: string }) {
 }
 
 async function Access({ slug, name }: { slug: string; name: string }) {
-  const [members, found, given] = await Promise.all([membersOf(slug), organization(slug), read<RepositoryGrants>(`${repositoryPath(slug, name)}/grants`)]);
+  const [members, found, given] = await Promise.all([membersOf(slug), organization(slug), readAll(`${repositoryPath(slug, name)}/grants`, ({ grants }: RepositoryGrants) => grants)]);
   const open = members.ok ? members.value.members.filter(({ role, source }) => role !== "admin" && source === "app") : [];
   const github = found.ok && found.value.membership === "github";
   // A controller that cannot tell answers 404. Then nothing is claimed about who has access.
-  const grants = given.ok ? given.value.grants : null;
+  const grants = given.ok ? given.value : null;
   return (
     <Section title="Who may use it" aside={members.ok && open.length ? <GiveAccess slug={slug} repository={name} members={open} complete={members.value.complete} grants={grants} /> : null}>
       <ReasonField />

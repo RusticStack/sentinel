@@ -69,13 +69,16 @@ export interface Worker {
   software: string | null;
   connected: boolean;
   last_seen_ms: number | null;
-  transport: { reconnects: number; bytes_in: number; bytes_out: number; rtt_ns?: number } | null;
+  /** Platform administrators alone are told, as of the next ones that may be missing. */
+  transport?: { reconnects: number; bytes_in: number; bytes_out: number; rtt_ns?: number } | null;
   draining: boolean;
   draining_since_ms?: number;
   labels: string[];
+  /** Of the asked organization alone, unless a platform administrator asks. */
   held_attempts: number;
   held: Capacity;
-  free: Capacity;
+  /** Left out for a reader who is not to know how much others use. */
+  free?: Capacity;
   /** Missing until the worker has reported it. */
   capacity?: Capacity;
   cache_bytes?: number;
@@ -83,7 +86,8 @@ export interface Worker {
 }
 
 export interface Workers {
-  pools: { id: string; name: string; kind: "shared" | "dedicated"; workers: Worker[] }[];
+  /** `kind` is there for platform administrators only. */
+  pools: { id: string; name: string; kind?: "shared" | "dedicated"; workers: Worker[] }[];
 }
 
 /** An attempt that held a part of a worker. */
@@ -130,6 +134,8 @@ export interface Sync {
   now_ms: number;
   since_ms: number;
   repos: RepositorySync[];
+  /** The newest results GitHub did not take, among these repositories. `reason` is GitHub's own text. */
+  refusals?: { repository: { id: string; name: string }; run: string | null; job: string | null; check: string; reason: string; at_ms: number }[];
   next: string | null;
 }
 

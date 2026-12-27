@@ -114,7 +114,8 @@ try {
     const dialog = page.getByRole("dialog", { name: "Add a secret to app" });
     await dialog.getByLabel("Name", { exact: true }).fill("WEB_TEST");
     await dialog.getByLabel("Value", { exact: true }).fill("not a real secret");
-    await dialog.getByLabel("Job", { exact: true }).fill("beta");
+    await dialog.getByLabel("Job", { exact: true }).selectOption("Another job…");
+    await dialog.getByLabel("Another job", { exact: true }).fill("beta");
     await dialog.getByRole("button", { name: "Add secret" }).click();
     await expect(page.getByRole("row", { name: /WEB_TEST/ })).toContainText("beta");
     await page.getByRole("button", { name: "More about WEB_TEST" }).click();

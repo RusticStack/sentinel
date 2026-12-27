@@ -7,6 +7,7 @@ import { buttonVariants } from "@/components/ui/button";
 import { Link } from "@/components/ui/link";
 import { loadOf, standingOf } from "@/features/workers/machines";
 import { count } from "@/lib/format";
+import { capital } from "@/lib/in-words";
 import { queueHref, workerHref, workersHref } from "@/lib/places";
 import { machinesOf, queueOf } from "./needs";
 
@@ -31,9 +32,13 @@ export function Crew({ work, workers }: { work: Work; workers: NonNullable<Work[
   const sum = (list: typeof machines, of: "busy" | "cores") => Math.round(list.reduce((total, each) => total + each[of], 0));
   const largest = Math.max(1, ...shown.map(({ cores }) => cores));
   const crowded = queueOf(work).filter(({ reason }) => reason.code === "capacity").length;
+  const inUse = (list: typeof machines) => {
+    const of = `${sum(list, "busy").toLocaleString("en")} of ${sum(list, "cores").toLocaleString("en")} cores`;
+    return work.hosts ? `${of} busy` : `your jobs use ${of}`;
+  };
   const broken = workers.find((answer) => !answer.ok);
   return (
-    <Section title="Workers" aside={up.length ? `${sum(up, "busy").toLocaleString("en")} of ${sum(up, "cores").toLocaleString("en")} cores busy` : null}>
+    <Section title="Workers" aside={up.length ? capital(inUse(up)) : null}>
       {broken && !broken.ok ? <Problem fault={broken.error} what={`the workers of ${broken.organization}`} /> : null}
       {crowded && !broken ? (
         <p className="px-(--gutter) pb-2 text-xs text-muted-foreground">
@@ -70,7 +75,7 @@ export function Crew({ work, workers }: { work: Work; workers: NonNullable<Work[
           <Link href={workersHref()} className="hover:text-foreground hover:underline">
             {count(rest.length, "more worker")}
           </Link>
-          , {sum(rest, "busy").toLocaleString("en")} of {sum(rest, "cores").toLocaleString("en")} cores busy
+          , {inUse(rest)}
         </p>
       ) : null}
     </Section>

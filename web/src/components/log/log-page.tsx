@@ -22,7 +22,7 @@ import { clock, count } from "@/lib/format";
 import { logDownloadHref, logHref, runHref, runsHref } from "@/lib/routes";
 import { isLive } from "@/lib/states";
 import { cn } from "@/lib/utils";
-import { say } from "@/ui/toast";
+import { say } from "@/components/form/messages";
 import { LogMap } from "./log-map";
 import { type Finding, LogRail, StepMark } from "./log-rail";
 import { LogToolbar } from "./log-toolbar";

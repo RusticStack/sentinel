@@ -172,6 +172,22 @@ fn metadata(value: &secrets::Metadata) -> Value {
     })
 }
 
+fn listed(value: &(secrets::Metadata, secrets::Recorded)) -> Value {
+    let (meta, recorded) = value;
+    let mut out = metadata(meta);
+    out["updated_by"] = json!(recorded.updated_by);
+    out["last_used_ms"] = json!(recorded.last_used_ms);
+    out
+}
+
+fn with_record(
+    conn: &sentinel_store::Connection,
+    meta: secrets::Metadata,
+) -> sentinel_store::Result<(secrets::Metadata, secrets::Recorded)> {
+    let recorded = secrets::recorded(conn, &meta)?;
+    Ok((meta, recorded))
+}
+
 fn scope_repo(scope: secrets::Scope) -> Option<RepoId> {
     match scope {
         secrets::Scope::Tenant(_) => None,
@@ -203,17 +219,20 @@ fn list(state: &State, request: &Request, slug: &str, query: &str) -> Route {
         .store
         .read(|conn| {
             let (tenant, scope) = resolve(conn, &who, slug, params.repo.as_deref())?;
-            let rows = secrets::list(conn, who.principal, scope, &after, limit)?;
+            let rows = secrets::list(conn, who.principal, scope, &after, limit)?
+                .into_iter()
+                .map(|meta| with_record(conn, meta))
+                .collect::<sentinel_store::Result<Vec<_>>>()?;
             Ok((tenant, scope, rows))
         })
         .map_err(store_error)?;
     let next = (rows.len() == limit as usize)
-        .then(|| rows.last().map(|row| row.name.clone()))
+        .then(|| rows.last().map(|(meta, _)| meta.name.clone()))
         .flatten();
     ok(json!({
         "tenant": tenant.to_string(),
         "repo": scope_repo(scope).map(|id| id.to_string()),
-        "secrets": rows.iter().map(metadata).collect::<Vec<_>>(),
+        "secrets": rows.iter().map(listed).collect::<Vec<_>>(),
         "next": next,
     }))
 }
@@ -226,10 +245,11 @@ fn describe(state: &State, request: &Request, slug: &str, name: &str, query: &st
         .store
         .read(|conn| {
             let (tenant, scope) = resolve(conn, &who, slug, params.repo.as_deref())?;
-            Ok((tenant, secrets::describe(conn, who.principal, scope, name)?))
+            let found = secrets::describe(conn, who.principal, scope, name)?;
+            Ok((tenant, with_record(conn, found)?))
         })
         .map_err(store_error)?;
-    ok(json!({"tenant": tenant.to_string(), "secret": metadata(&found)}))
+    ok(json!({"tenant": tenant.to_string(), "secret": listed(&found)}))
 }
 
 fn write_key(state: &State) -> Result<Arc<Key>, ApiError> {

@@ -64,7 +64,7 @@ export function Sidebar({ reader: { name, email, github, platform, tenants, scop
       </nav>
       <div className="flex flex-col gap-1 px-2 pt-2 pb-2">
         <Suspense fallback={<div className="h-[50px] rail:hidden" />}>
-          <Cores />
+          <Cores every={platform} />
         </Suspense>
         <ul className="flex flex-col">
           <Place href={settings} covers="/organizations" label="Settings" icon={<SettingsIcon />} />

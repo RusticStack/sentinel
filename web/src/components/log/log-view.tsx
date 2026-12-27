@@ -82,12 +82,16 @@ export function LogView({ opens, nonce, store, label, steps, running, error, wra
       const width = probe.current!.getBoundingClientRect().width / 100;
       store.sized(at.clientHeight, wrap ? Math.max(10, Math.floor((at.clientWidth - text.offsetLeft - PADDING) / width + 0.001)) : Number.POSITIVE_INFINITY);
     };
+    store.placed = () => at.scrollTop;
     fit();
     const watch = new ResizeObserver(fit);
     watch.observe(at);
     // Its width is the font's.
     watch.observe(probe.current!);
-    return () => watch.disconnect();
+    return () => {
+      store.placed = null;
+      watch.disconnect();
+    };
   }, [store, wrap, times, digits]);
 
   useEffect(() => {

@@ -1,6 +1,6 @@
 import type { Metadata } from "next";
 import { notFound } from "next/navigation";
-import type { ServiceRepositories } from "@/api/administration";
+import type { MemberAccess } from "@/api/administration";
 import type { Grants } from "@/api/types";
 import { WithRail } from "@/components/page/layouts";
 import { Problem } from "@/components/page/load";
@@ -11,9 +11,10 @@ import { Link } from "@/components/ui/link";
 import { ReasonField } from "@/features/organization/reason";
 import { AskService, ServiceRepositoryTable, Tokens } from "@/features/organization/service-accounts";
 import { SERVICE_ROLES, servicePath } from "@/features/organization/service-words";
-import { memberName, roleName } from "@/features/organization/words";
+import { memberName, memberPath, roleName } from "@/features/organization/words";
 import { organizationHref } from "@/lib/places";
 import { read, required } from "@/server/controller";
+import { readAll } from "@/server/pages";
 import { membersOf, repositoriesOf } from "@/server/organizations";
 
 export const metadata: Metadata = { title: "Service account" };
@@ -24,17 +25,17 @@ export default async function ServiceAccountPage({ params }: PageProps<"/organiz
   const at = Date.now();
   const [grants, repos, members, { repositories }] = await Promise.all([
     read<Grants>(servicePath(slug, user, "grants")).then(required),
-    read<ServiceRepositories>(servicePath(slug, user, "repos")),
+    readAll(`${memberPath(slug, user)}/access`, ({ repositories }: MemberAccess) => repositories.filter(({ access }) => access.length)),
     membersOf(slug),
     repositoriesOf(slug),
   ]);
   const member = members.ok ? members.value.members.find((each) => each.user === user) : undefined;
   const name = member ? memberName(member) : "Service account";
   const about = { slug, user, account: name, role: member?.role ?? "operator", repositories: repositories.map((each) => each.name) };
-  const given = repos.ok ? repos.value.repos : null;
+  const given = repos.ok ? repos.value : null;
   // A controller without this read answers 404; anything else is a failure.
   const silent = !repos.ok && repos.error.status === 404;
-  const setRepository = (primary: boolean) => <AskService of="access" {...about} given={given} label="Set a repository" size="sm" primary={primary} />;
+  const setRepository = (primary: boolean) => <AskService of="access" {...about} given={given} label="Give it a repository" size="sm" primary={primary} />;
   return (
     <>
       <TopBar
@@ -59,7 +60,7 @@ export default async function ServiceAccountPage({ params }: PageProps<"/organiz
                 </Fact>
               </Facts>
               <p className="px-(--gutter) pb-4 text-muted-foreground">
-                Its role is changed, and it is removed, under{" "}
+                Change its role or remove it under{" "}
                 <Link href={organizationHref(slug, "members", { q: name })} className="underline decoration-line-strong hover:text-foreground">
                   Members
                 </Link>

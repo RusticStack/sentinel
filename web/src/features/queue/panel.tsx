@@ -18,7 +18,8 @@ import { bytes, count } from "@/lib/format";
 import { workerHref, workersHref } from "@/lib/places";
 import { runHref } from "@/lib/routes";
 import { cn } from "@/lib/utils";
-import { fitsOf, kindOf, type Size, type Waiting } from "./waiting";
+import { fitsOf, kindOf, type Size } from "./fits";
+import type { Waiting } from "./waiting";
 
 const MOST_JOBS = 12;
 const MOST_WORKERS = 10;

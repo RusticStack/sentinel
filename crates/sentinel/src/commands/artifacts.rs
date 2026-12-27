@@ -447,7 +447,8 @@ fn walk(dir: &Path, prefix: &str, files: &mut Vec<(PathBuf, String)>) -> Result<
 /// could name a path the store would refuse after the bytes were already sent.
 fn entry_path(path: &str) -> Result<(), Error> {
     let plain = path.split('/').all(|part| {
-        !part.is_empty() && part != "." && part != ".." && !part.contains(['\\', ':', '\0'])
+        let unsafe_char = |c: char| c.is_control() || matches!(c, '\\' | ':');
+        !part.is_empty() && part != "." && part != ".." && !part.contains(unsafe_char)
     });
     if !plain || path.len() > MAX_ARTIFACT_PATH_BYTES {
         return Err(Error::usage(format!(

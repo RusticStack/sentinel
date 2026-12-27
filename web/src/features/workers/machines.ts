@@ -1,7 +1,6 @@
 import type { Host, Hosts, Pools } from "@/api/administration.ts";
-import type { Worker, Workers } from "@/api/work.ts";
+import type { Capacity, Worker, Workers } from "@/api/work.ts";
 import { bytes } from "../../lib/format.ts";
-import { inWords } from "../../lib/in-words.ts";
 
 /** A worker as the pages show it, from what its users and, for a platform administrator, its operators may read. */
 export interface Machine {
@@ -40,25 +39,6 @@ export const hasNetwork = ({ work }: Machine): boolean | null => (work ? work.la
 
 export const isWorking = (machine: Machine) => machine.connected && standingOf(machine) !== "unfit";
 
-/**
- * The page in one sentence: what is missing, how much is in use, and what finds no place. `stuck`: jobs that no worker
- * can run. `all`: every organization's jobs are in it; otherwise the rest of a machine may be in use, which nobody says.
- */
-export function sentenceOf(machines: Machine[], stuck: number, all: boolean): string {
-  const connected = machines.filter(({ connected }) => connected);
-  if (!connected.length) return machines.length ? `${machines.length === 1 ? "The only worker is" : `All ${machines.length} workers are`} offline, so nothing can run` : "No worker is connected, so nothing can run";
-  const working = connected.filter(isWorking);
-  const sums = working.map((machine) => loadOf(machine).cpu ?? [0, 0]);
-  const [busy, whole] = [0, 1].map((i) => Math.round(sums.reduce((sum, pair) => sum + pair[i]!, 0) / 1000));
-  const parts = [all ? `${busy!.toLocaleString("en")} of ${whole!.toLocaleString("en")} cores are busy` : `your jobs use ${busy!.toLocaleString("en")} of ${whole!.toLocaleString("en")} cores`];
-  const offline = machines.length - connected.length;
-  const unfit = connected.length - working.length;
-  if (offline) parts.push(`${inWords(offline)} ${offline === 1 ? "worker is" : "workers are"} offline`);
-  if (unfit) parts.push(`${inWords(unfit)} cannot run jobs`);
-  if (stuck) parts.push(`${inWords(stuck)} ${stuck === 1 ? "job has" : "jobs have"} nowhere to run`);
-  return parts.length > 2 ? `${parts.slice(0, -1).join(", ")} and ${parts.at(-1)}` : parts.join(", ");
-}
-
 /** Reserved and whole amounts, or null for what the worker has not reported. */
 export function loadOf({ work, host }: Machine): { cpu: [number, number] | null; memory: [number, number] | null; disk: [number, number] | null } {
   const whole = host?.host.effective ?? work?.capacity;
@@ -77,14 +57,31 @@ export function shareOf([part, all]: [number, number]): string {
   return `${some.endsWith(unit) ? some.slice(0, -unit.length) : some} of ${whole}`;
 }
 
-/** One machine per worker, although a shared pool's worker is in the answer of every organization that may use it. */
+const both = (a: Capacity, b: Capacity, of: (x: number, y: number) => number): Capacity => ({
+  cpu_millis: of(a.cpu_millis, b.cpu_millis),
+  memory_bytes: of(a.memory_bytes, b.memory_bytes),
+  ...(a.disk_bytes === undefined && b.disk_bytes === undefined ? {} : { disk_bytes: of(a.disk_bytes ?? 0, b.disk_bytes ?? 0) }),
+});
+
+/** A worker as two of the reader's organizations see it: each answer has that organization's jobs alone. */
+function together(a: Worker, b: Worker): Worker {
+  const held = both(a.held, b.held, (x, y) => x + y);
+  const capacity = a.capacity && b.capacity ? both(a.capacity, b.capacity, Math.max) : (a.capacity ?? b.capacity);
+  // Each may have a share of the machine: together they can hold more than the larger one.
+  return { ...b, held_attempts: a.held_attempts + b.held_attempts, held, capacity: capacity && both(capacity, held, Math.max) };
+}
+
+/** One machine per worker, although one is in the answer of every organization that may use it. */
 export function merge(seen: Workers[], hosts: Hosts | null, pools: Pools | null): Machine[] {
   const machines = new Map<string, Machine>();
   for (const { pools: list } of seen) {
     for (const pool of list) {
       for (const worker of pool.workers) {
         const { id, name, arch, connected, last_seen_ms, software } = worker;
-        machines.set(id, { id, name, arch, connected, last_seen_ms, software, pool: pool.name, poolKind: pool.kind, work: worker, host: null });
+        const known = machines.get(id)?.work;
+        // Whoever is told the pool's kind administers the platform, and has the whole worker in every answer.
+        const work = known && !pool.kind ? together(known, worker) : worker;
+        machines.set(id, { id, name, arch, connected, last_seen_ms, software, pool: pool.name, poolKind: pool.kind ?? null, work, host: null });
       }
     }
   }

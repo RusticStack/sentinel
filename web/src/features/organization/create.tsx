@@ -21,7 +21,7 @@ export function CreateOrganization({ platform = false }: { platform?: boolean })
     const result = await send("create", platform ? "/api/v1/admin/tenants" : "/api/v1/orgs", { body: { slug } }, `${slug} is created.`);
     if (result.ok) return router.push(organizationHref(slug, platform ? "members" : ""));
     const { error } = result;
-    if (error.status === 409) return { slug: "This name is taken." };
+    if (error.status === 409) return { slug: platform ? "This name is taken." : "This name cannot be used. Choose another one." };
     if (error.status === 400) return { slug: "This name is reserved or not allowed." };
     if (error.status === 403 && error.code !== "declined") return { form: "You may not create organizations here. Ask a platform administrator to create one for you." };
     if (error.code === "quota_exceeded") return { form: "You have created as many organizations as you may for now: 3 in an hour, 10 in all." };

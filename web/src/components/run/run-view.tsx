@@ -28,7 +28,7 @@ import { duration } from "@/lib/format";
 import { logHref, runsHref } from "@/lib/routes";
 import { isFailure, lookOf, stateLabel } from "@/lib/states";
 import { cn } from "@/lib/utils";
-import { say, toast } from "@/ui/toast";
+import { say, toast } from "@/components/form/messages";
 import { FailureContext } from "./failure-context";
 import { FailurePanel, Failures } from "./failure-panel";
 import { InfraNote } from "./infra-note";
@@ -37,7 +37,7 @@ import { Rail } from "./rail";
 import { RunHeader } from "./run-header";
 import { Section } from "./section";
 
-const Confirm = lazy(() => import("@/ui/confirm"));
+const Confirm = lazy(() => import("@/components/form/confirm"));
 const ArtifactDialog = lazy(() => import("./artifact-dialog"));
 
 function useLate<T>({ now, later }: Late<T>): T | null {

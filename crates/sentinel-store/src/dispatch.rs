@@ -642,6 +642,9 @@ const LARGE_WAITING_SQL: &str = concat!(
        AND ",
     group_free_sql!(),
     "
+       AND ",
+    locks_free_sql!(),
+    "
      ORDER BY j.cpu_millis DESC LIMIT 1"
 );
 
@@ -660,11 +663,20 @@ const PR_WAITING_SQL: &str = concat!(
        AND (p.owner_tenant_id = j.tenant_id OR g.tenant_id IS NOT NULL)
        AND ",
     group_free_sql!(),
+    "
+       AND ",
+    locks_free_sql!(),
     ")"
 );
 
-/// Judged against the worker's size, not its free room: a path is reserved for a job that does not fit yet.
-fn waiting_fairness(conn: &Connection, pool: PoolId, facts: &WorkerFacts) -> Result<Fairness> {
+/// Judged against the worker's size, not its free room: a path is reserved for a job that does not fit yet. One that
+/// could not start in that room either, because its group or a resource it needs is taken, reserves nothing.
+fn waiting_fairness(
+    conn: &Connection,
+    pool: PoolId,
+    facts: &WorkerFacts,
+    now: UnixMillis,
+) -> Result<Fairness> {
     let bounds = named_params! {
         ":pool": pool.as_bytes(),
         ":arch": facts.arch,
@@ -673,6 +685,7 @@ fn waiting_fairness(conn: &Connection, pool: PoolId, facts: &WorkerFacts) -> Res
         ":disk": facts.disk_bytes,
         ":labels": facts.labels,
         ":worker_runtime": facts.runtime,
+        ":now": now.0,
     };
     let large: Option<(i64, i64)> = conn
         .prepare_cached(LARGE_WAITING_SQL)?
@@ -1023,7 +1036,7 @@ pub fn place_in_fleet(
     if tenants.is_empty() {
         return Ok(None);
     }
-    let fairness = waiting_fairness(tx, pool, &facts)?;
+    let fairness = waiting_fairness(tx, pool, &facts, now)?;
     let streams = streams(tx, &tenants)?;
     let exclusive = elsewhere.filter(|far| {
         free.cpu_millis > far.cpu_millis
@@ -2971,7 +2984,7 @@ impl<'c> Explainer<'c> {
             let fairness = match self.fairness.get(id) {
                 Some(fairness) => *fairness,
                 None => {
-                    let fairness = waiting_fairness(self.conn, facts.pool, facts)?;
+                    let fairness = waiting_fairness(self.conn, facts.pool, facts, self.now)?;
                     self.fairness.insert(*id, fairness);
                     fairness
                 }

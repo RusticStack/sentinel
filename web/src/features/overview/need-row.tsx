@@ -20,7 +20,7 @@ import { organizationHref, workerHref, workersHref } from "@/lib/places";
 import { runHref, runsHref } from "@/lib/routes";
 import { stateLabel } from "@/lib/states";
 import { cn } from "@/lib/utils";
-import { type Need } from "./needs";
+import type { Need } from "./needs";
 import { capital, inWords } from "@/lib/in-words";
 
 /** One grid for what needs somebody and what runs, so that their shapes stand on one axis. */

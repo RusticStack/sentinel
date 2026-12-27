@@ -3,7 +3,7 @@ import { lazy, type ReactNode, Suspense, useState } from "react";
 import { useChange } from "@/components/form/use-change";
 import { CopyIcon, PlayIcon, SquareIcon, Trash2Icon } from "@/components/ui/icons";
 import type { MenuEntry } from "@/components/ui/menu-button";
-import { toast } from "@/ui/toast";
+import { toast } from "@/components/form/messages";
 import { type Machine, standingOf } from "./machines";
 
 const Removal = lazy(() => import("./removal"));

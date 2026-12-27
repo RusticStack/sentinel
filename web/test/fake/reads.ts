@@ -3,7 +3,7 @@
  * repositories do, what a worker ran, the outline of a log, lines of a file. Worked out from the world where it can be.
  */
 import type { FailureReason, JobShape, LogOutline, Outcome, RepositorySummary, Run, RunHistogram, RunSummary, RunTimes } from "../../src/api/types.ts";
-import type { WorkerJob } from "../../src/api/work.ts";
+import type { Worker, WorkerJob } from "../../src/api/work.ts";
 import type { HeldJob, HeldRun, World } from "./data.ts";
 import type { FakeLog } from "./log.ts";
 import type { Asked, Office } from "./office.ts";
@@ -49,7 +49,7 @@ function reasonOf(state: World, job: HeldJob): FailureReason | null {
   }
   // As the controller looks for it: among the last lines, one with a form that tools give an error. None after a timeout.
   const told = step && step.outcome !== "failed" ? undefined : all.slice(-20).findLast(({ text }) => /(^|\s)(error|fatal)(\[\w+\])?:|: (command )?not found$/i.test(text));
-  return { attempt: job.attempt, kind: "output", step, message: null, test: null, path: null, line: null, values: [], log_seq: told?.seq ?? null, log_line: told?.line ?? null, end_line: all.at(-1)?.line ?? null, group: `output-${step?.id}-${step?.exit_code}` };
+  return { attempt: job.attempt, kind: "output", step, message: null, test: null, path: null, line: null, values: [], log_seq: told?.seq ?? null, log_line: told?.line ?? null, end_line: all.at(-1)?.line ?? null, no_network: null, group: `output-${step?.id}-${step?.exit_code}` };
 }
 
 function times(state: World, run: HeldRun): RunTimes {
@@ -82,6 +82,31 @@ const workerOf = (books: Office, attempt: string) => {
   const connected = books.workers.filter((worker) => worker.connected);
   return connected[Number(attempt.slice(-6)) % connected.length] ?? null;
 };
+
+/** What a worker ran since then, oldest first. */
+function ranOn(state: World, books: Office, worker: Office["workers"][number], since_ms: number, now: number): WorkerJob[] {
+  const jobs = books.ran[worker.id] ?? [...state.runs.values()].flatMap(({ run }) => {
+    const plan = state.pipelines.get(run.id)?.jobs ?? [];
+    return run.jobs.flatMap((job): WorkerJob[] => {
+      const { leased_ms, terminal_ms } = job.timestamps;
+      if (!job.attempt || !leased_ms || (terminal_ms ?? now) < since_ms || workerOf(books, job.attempt) !== worker) return [];
+      const { cpu_millis = 2000, memory_bytes = 2 ** 31 } = plan.find(({ name }) => name === job.name) ?? {};
+      return [{ attempt: job.attempt, job: job.id, name: job.name, run: run.id, repository: run.repository, state: job.state, cpu_millis, memory_bytes, from_ms: leased_ms, to_ms: terminal_ms }];
+    });
+  });
+  return jobs.sort((x, y) => x.from_ms - y.from_ms);
+}
+
+/** A worker as an organization's member reads it: that organization's own jobs, and nothing that others' work moves. */
+export function ownPart(state: World, books: Office, worker: Office["workers"][number], slug: string): Worker {
+  const { pool: _, transport: _t, cache_bytes: _c, host_workers: _h, free: _f, capacity, ...rest } = worker;
+  const own = ranOn(state, books, worker, Date.now(), Date.now()).filter(({ to_ms, repository }) => to_ms === null && repository.tenant === slug);
+  const held = { cpu_millis: own.reduce((sum, job) => sum + job.cpu_millis, 0), memory_bytes: own.reduce((sum, job) => sum + job.memory_bytes, 0) };
+  if (!capacity) return { ...rest, held_attempts: own.length, held };
+  const { cpu_millis, memory_bytes } = capacity;
+  const free = { cpu_millis: Math.max(0, cpu_millis - held.cpu_millis), memory_bytes: Math.max(0, memory_bytes - held.memory_bytes) };
+  return { ...rest, held_attempts: own.length, held, free, capacity: { cpu_millis, memory_bytes } };
+}
 
 /** A run as its own page reads it. */
 export function whole(state: World, books: Office, run: HeldRun): Run {
@@ -192,19 +217,10 @@ export function read(state: World, books: Office, { method, parts, query, body, 
     const worker = books.workers.find(({ id }) => id === a);
     if (!worker) return no(404, "not_found", "not found");
     const since_ms = Number(query.get("since_ms") ?? now - 30 * MINUTE);
-    const jobs = books.ran[worker.id] ?? [...state.runs.values()].flatMap(({ run }) => {
-      const plan = state.pipelines.get(run.id)?.jobs ?? [];
-      return run.jobs.flatMap((job): WorkerJob[] => {
-        const { leased_ms, terminal_ms } = job.timestamps;
-        if (!job.attempt || !leased_ms || (terminal_ms ?? now) < since_ms || workerOf(books, job.attempt) !== worker) return [];
-        const { cpu_millis = 2000, memory_bytes = 2 ** 31 } = plan.find(({ name }) => name === job.name) ?? {};
-        return [{ attempt: job.attempt, job: job.id, name: job.name, run: run.id, repository: run.repository, state: job.state, cpu_millis, memory_bytes, from_ms: leased_ms, to_ms: terminal_ms }];
-      });
-    });
-    jobs.sort((x, y) => x.from_ms - y.from_ms);
+    const jobs = ranOn(state, books, worker, since_ms, now);
     const mine = jobs.reduce((sum, { to_ms, cpu_millis }) => sum + (to_ms === null ? cpu_millis : 0), 0);
     const others = Math.max(0, worker.held.cpu_millis - mine);
-    return ok({ worker: { id: worker.id, name: worker.name }, since_ms, now_ms: now, jobs: jobs.slice(-500), truncated: jobs.length > 500, others: { jobs: Math.ceil(others / 4000), cpu_millis: others } });
+    return ok({ worker: { id: worker.id, name: worker.name }, since_ms, now_ms: now, jobs: jobs.slice(-500), truncated: jobs.length > 500, others: state.me.super_admin ? { jobs: Math.ceil(others / 4000), cpu_millis: others } : { jobs: 0, cpu_millis: 0 } });
   }
   if (area === "attempts" && b === "logs" && c === "outline") {
     const log = state.logs.get(a);

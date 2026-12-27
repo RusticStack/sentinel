@@ -560,6 +560,7 @@ jobs:
             ("after", StepOutcome::NotRun)
         ]
     );
+    assert_eq!(broken_summary.network, Some(false));
     assert!(broken_summary.steps[0].duration_ns.is_some());
     assert!(broken_summary.steps[1].duration_ns.is_none());
     assert!(broken_summary.detail.contains("step 0 exited with 1"));

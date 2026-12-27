@@ -13,7 +13,7 @@ use sentinel_checks::{
     lane::{Batch, Config, Publish, Publisher},
 };
 use sentinel_core::{
-    CheckId, RepoId, RunId, TenantId, UnixMillis, UserId,
+    CheckId, PoolId, RepoId, RunId, TenantId, UnixMillis, UserId, WorkerId,
     auth::{Namespace, Permissions, Principal},
 };
 use sentinel_pipeline::{PinnedSource, RunSpec, compile_str};
@@ -115,12 +115,16 @@ fn fixture() -> Fixture {
 }
 
 fn event_run(f: &Fixture) -> RunId {
+    event_run_on(f, "")
+}
+
+fn event_run_on(f: &Fixture, runs_on: &str) -> RunId {
     let (tenant, repo) = (f.tenant, f.repo);
     let run = RunId::new();
     let spec = RunSpec::new(
         PinnedSource::new("https://github.com/account/app.git", SHA_B, Some(REF)).unwrap(),
         compile_str(&format!(
-            "schema: 1\non: [push]\njobs:\n  build:\n    image: {IMAGE}\n    steps: [{{ id: s, run: 'true' }}]\n"
+            "schema: 1\non: [push]\njobs:\n  build:\n    image: {IMAGE}\n{runs_on}    steps: [{{ id: s, run: 'true' }}]\n"
         ))
         .unwrap(),
     )
@@ -772,6 +776,120 @@ fn the_check_of_a_job_no_worker_can_run_says_what_is_missing() {
         job.summary,
         "build is waiting: its organization has no worker"
     );
+    drop(lane);
+}
+
+/// A worker in the organization's own pool, with what it reports of itself.
+fn add_worker(store: &Store, tenant: TenantId, n: u8, labels: &'static str) {
+    let worker = WorkerId::new();
+    store
+        .writer()
+        .write(move |tx| {
+            tx.execute(
+                "INSERT OR IGNORE INTO pools(id, name, kind, owner_tenant_id, created_ms)
+                 VALUES (?1, 'own', 0, ?2, 0)",
+                (PoolId::new().as_bytes(), tenant.as_bytes()),
+            )?;
+            tx.execute(
+                "INSERT INTO workers(id, pool_id, fingerprint, name, arch, capabilities, protocol, enrolled_ms)
+                 VALUES (?1, (SELECT id FROM pools WHERE name = 'own'), ?2, 'w' || ?3, 'x86_64', 1023, 1, 0)",
+                (worker.as_bytes(), [n; 32], n),
+            )?;
+            tx.execute(
+                "UPDATE workers SET labels = CAST(?2 AS BLOB), cpu_millis = 64000,
+                    memory_bytes = 1 << 40, disk_bytes = 1 << 50 WHERE id = ?1",
+                (worker.as_bytes(), labels),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+}
+
+fn next_of_job(sent: &mpsc::Receiver<checks::Publication>) -> checks::Publication {
+    loop {
+        let publication = sent.recv_timeout(Duration::from_secs(10)).unwrap();
+        if publication.scope.parse::<sentinel_core::JobId>().is_ok() {
+            break publication;
+        }
+    }
+}
+
+#[test]
+fn words_a_new_worker_made_untrue_are_taken_back_with_one_request() {
+    let f = fixture();
+    let run = event_run(&f);
+    let (tx, sent) = mpsc::channel();
+    let lane = start_with(&f, Keep(tx));
+    assert_eq!(next_of_job(&sent).title, checks::NO_WORKER_FITS);
+    wait_for(&f, run, "the words are recorded", all_published);
+    while sent.try_recv().is_ok() {}
+
+    add_worker(&f.store, f.tenant, 2, "");
+    let corrected = next_of_job(&sent);
+    assert_ne!(corrected.title, checks::NO_WORKER_FITS);
+    assert!(!corrected.summary.contains("no worker"), "{corrected:?}");
+    wait_for(&f, run, "the correction is recorded", all_published);
+
+    add_worker(&f.store, f.tenant, 3, "");
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(sent.try_recv().is_err(), "one request a job at most");
+    drop(lane);
+}
+
+#[test]
+fn words_that_stay_true_when_the_workers_change_are_not_sent_again() {
+    let f = fixture();
+    add_worker(&f.store, f.tenant, 2, "");
+    let run = event_run_on(&f, "    runs_on: { labels: [gpu] }\n");
+    let (tx, sent) = mpsc::channel();
+    let lane = start_with(&f, Keep(tx));
+    assert_eq!(
+        next_of_job(&sent).summary,
+        "build is waiting: no worker has the label gpu"
+    );
+    wait_for(&f, run, "the words are recorded", all_published);
+    while sent.try_recv().is_ok() {}
+    let before = f.store.read(|c| checks::of_run(c, f.tenant, run)).unwrap();
+
+    add_worker(&f.store, f.tenant, 3, "fast");
+    wait_for(&f, run, "the check is looked at again", |rows| {
+        all_published(rows)
+            && rows
+                .iter()
+                .zip(&before)
+                .any(|(now, then)| now.seq > then.seq)
+    });
+    assert!(sent.try_recv().is_err(), "nothing new to say");
+
+    add_worker(&f.store, f.tenant, 4, "gpu");
+    assert_ne!(next_of_job(&sent).title, checks::NO_WORKER_FITS);
+    drop(lane);
+}
+
+/// GitHub answers for the check of the job only after a worker was added.
+struct Overtaken(Arc<Store>, TenantId, mpsc::Sender<checks::Publication>);
+
+impl Publisher for Overtaken {
+    fn publish(&mut self, publication: &checks::Publication) -> Publish {
+        if publication.title == checks::NO_WORKER_FITS {
+            add_worker(&self.0, self.1, 2, "");
+        }
+        let _ = self.2.send(publication.clone());
+        Publish::Published {
+            check_run_id: 9,
+            check_suite_id: None,
+        }
+    }
+}
+
+#[test]
+fn a_worker_added_while_the_words_are_being_sent_is_noticed() {
+    let f = fixture();
+    event_run(&f);
+    let (tx, sent) = mpsc::channel();
+    let lane = start_with(&f, Overtaken(Arc::clone(&f.store), f.tenant, tx));
+    assert_eq!(next_of_job(&sent).title, checks::NO_WORKER_FITS);
+    assert_ne!(next_of_job(&sent).title, checks::NO_WORKER_FITS);
     drop(lane);
 }
 

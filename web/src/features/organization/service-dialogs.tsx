@@ -1,7 +1,7 @@
 "use client";
 import { useRouter } from "next/navigation";
 import { useState } from "react";
-import type { Role, ServiceRepositories } from "@/api/administration";
+import type { Role, MemberAccess } from "@/api/administration";
 import { BusyButton } from "@/components/form/busy-button";
 import { Choices } from "@/components/form/choices";
 import { Field } from "@/components/form/field";
@@ -32,7 +32,7 @@ interface About {
 export type ServiceQuestion =
   | { of: "create"; slug: string }
   | ({ of: "token" } & About)
-  | ({ of: "access"; /** Null where the controller does not tell. */ given: ServiceRepositories["repos"] | null } & About);
+  | ({ of: "access"; /** Null where the controller does not tell. */ given: MemberAccess["repositories"] | null } & About);
 
 type Closing = { onClose: () => void };
 
@@ -176,7 +176,7 @@ const LEVELS = [
   { value: "run", label: "Read and run", hint: "Can also start, cancel and repeat runs.", access: ["read", "run"] },
 ];
 
-function GiveRepository({ slug, user, account, role, repositories, given, onClose }: About & Closing & { given: ServiceRepositories["repos"] | null }) {
+function GiveRepository({ slug, user, account, role, repositories, given, onClose }: About & Closing & { given: MemberAccess["repositories"] | null }) {
   const { busy, send } = useAccessChange();
   const [level, setLevel] = useState("");
   const { form, problems } = useForm(async ({ repo }): Promise<Problems | void> => {

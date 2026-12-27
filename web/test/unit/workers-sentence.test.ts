@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { Host } from "../../src/api/administration.ts";
 import type { Worker } from "../../src/api/work.ts";
-import { type Machine, sentenceOf } from "../../src/features/workers/machines.ts";
+import type { Machine } from "../../src/features/workers/machines.ts";
+import { sentenceOf } from "../../src/features/workers/sentence.ts";
 
 const machine = (connected: boolean, busy: number, cores: number, host: Partial<Host> | null = null): Machine => ({
   id: `${connected}${busy}${cores}`,
