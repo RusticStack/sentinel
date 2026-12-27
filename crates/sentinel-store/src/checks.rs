@@ -1145,3 +1145,26 @@ pub fn refused(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_change_of_a_worker_finds_the_checks_it_concerns_by_index() {
+        // The search of the triggers check_waits_*.
+        const SQL: &str = "SELECT id FROM check_publications WHERE tenant_id = ?1
+              AND state = 1 AND status = 'queued' AND waits != '' LIMIT 500";
+        let mut conn = Connection::open_in_memory().unwrap();
+        crate::migrate(&mut conn).unwrap();
+        let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {SQL}")).unwrap();
+        let values = vec![rusqlite::types::Value::Null; stmt.parameter_count()];
+        let plan: Vec<String> = stmt
+            .query_map(rusqlite::params_from_iter(values), |r| r.get(3))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(plan.len(), 1, "{plan:?}");
+        assert!(plan[0].contains("check_publications_waits"), "{plan:?}");
+    }
+}

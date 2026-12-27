@@ -758,23 +758,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn reads_of_growing_tables_use_their_index() {
+    fn the_newest_refusals_are_read_from_their_index_in_order() {
         let mut conn = Connection::open_in_memory().unwrap();
         crate::migrate(&mut conn).unwrap();
-        for (sql, index) in [(REFUSALS_SQL, "check_publications_refused")] {
-            let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
-            let values = vec![rusqlite::types::Value::Null; stmt.parameter_count()];
-            let plan: Vec<String> = stmt
-                .query_map(rusqlite::params_from_iter(values), |r| r.get(3))
-                .unwrap()
-                .map(|r| r.unwrap())
-                .collect();
-            assert!(plan.iter().any(|p| p.contains(index)), "{plan:?}");
-            assert!(
-                plan.iter()
-                    .all(|p| !p.starts_with("SCAN ") && !p.contains("TEMP B-TREE")),
-                "{plan:?}"
-            );
-        }
+        let mut stmt = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {REFUSALS_SQL}"))
+            .unwrap();
+        let values = vec![rusqlite::types::Value::Null; stmt.parameter_count()];
+        let plan: Vec<String> = stmt
+            .query_map(rusqlite::params_from_iter(values), |r| r.get(3))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(plan.len(), 1, "{plan:?}");
+        assert!(plan[0].contains("check_publications_refused"), "{plan:?}");
     }
 }
