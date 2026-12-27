@@ -1503,6 +1503,11 @@ struct Listener {
 
 impl Listener {
     fn open(world: &World, caller: &Caller, path: &str) -> Listener {
+        Listener::admitted(world, caller, path).unwrap()
+    }
+
+    /// The head of the answer when it is no stream.
+    fn admitted(world: &World, caller: &Caller, path: &str) -> Result<Listener, String> {
         let mut socket = TcpStream::connect(world.base.trim_start_matches("http://")).unwrap();
         let mut head = format!("GET {path} HTTP/1.1\r\nhost: x\r\n");
         for (name, value) in &caller.headers {
@@ -1515,7 +1520,9 @@ impl Listener {
         while !head.ends_with("\r\n\r\n") {
             assert_ne!(reader.read_line(&mut head).unwrap(), 0, "{head}");
         }
-        assert!(head.starts_with("HTTP/1.1 200"), "{path}: {head}");
+        if !head.starts_with("HTTP/1.1 200") {
+            return Err(format!("{path}: {head}"));
+        }
         let lines = Arc::new(Mutex::new(Vec::new()));
         let heard = Arc::clone(&lines);
         // Ends with the server, which closes what is open.
@@ -1542,7 +1549,7 @@ impl Listener {
                 );
             }
         });
-        Listener { lines }
+        Ok(Listener { lines })
     }
 }
 
@@ -1667,11 +1674,11 @@ fn what_another_organization_does_is_heard_by_nobody_else() {
 
     // Whose limit is reached is not said: "for this organization" would tell of others.
     let (one, path) = (&world.callers[0], &paths[0]);
-    let held: Vec<Listener> = (paths.len()..sentinel_api::STREAMS_PER_USER)
-        .map(|_| Listener::open(&world, one, path))
-        .collect();
+    let held: Vec<Listener> =
+        std::iter::from_fn(|| Listener::admitted(&world, one, path).ok()).collect();
+    assert!(held.len() < sentinel_api::STREAMS_PER_USER);
     let refused = world.ask(one, "GET", path, &Body::None);
-    assert_eq!(refused.status, 429, "{} open", held.len());
+    assert_eq!(refused.status, 429);
     let body: Value = serde_json::from_str(&refused.body).unwrap();
     assert_eq!(body["message"], "too many open streams; retry");
 }

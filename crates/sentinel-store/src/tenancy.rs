@@ -354,7 +354,7 @@ pub fn require_pool_access(conn: &Connection, tenant: TenantId, pool: PoolId) ->
 /// say that a machine is shared, because only then does its reader know.
 pub fn has_another_share(
     conn: &Connection,
-    principal: Principal,
+    principal: sentinel_core::auth::Principal,
     pool: PoolId,
     tenant: TenantId,
 ) -> Result<bool> {
