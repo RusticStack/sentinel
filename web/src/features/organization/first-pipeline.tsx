@@ -7,14 +7,16 @@ import { useChange, why } from "@/components/form/use-change";
 import { CopyButton } from "@/components/run/copy-button";
 import { buttonVariants } from "@/components/ui/button";
 import { ExternalLinkIcon, TriangleAlertIcon } from "@/components/ui/icons";
+import { Link } from "@/components/ui/link";
 import { NativeSelect } from "@/components/ui/native-select";
 import { Textarea } from "@/components/ui/textarea";
+import { workersHref } from "@/lib/places";
 
 /** GitHub refuses an address longer than this. The file is then pasted by hand. */
 const LONGEST_LINK = 7000;
 
 /** Offers a pipeline that fits the repository. What is sent is what the person sees, changed or not. */
-export function FirstPipeline({ slug, name, of: { starters, path, branch, network, new_file_url, pull_request } }: { slug: string; name: string; of: PipelineState }) {
+export function FirstPipeline({ slug, name, platform, of: { starters, path, branch, network, new_file_url, pull_request } }: { slug: string; name: string; /** The reader may add workers. */ platform: boolean; of: PipelineState }) {
   const { busy, send } = useChange();
   const [id, setId] = useState(starters[0]?.id);
   const starter = starters.find((each) => each.id === id);
@@ -71,11 +73,31 @@ export function FirstPipeline({ slug, name, of: { starters, path, branch, networ
         </CopyButton>
       </div>
       <Textarea aria-label={`Contents of ${path}`} value={text} onChange={(event) => setText(event.target.value)} autoCapitalize="none" autoCorrect="off" spellCheck={false} className="max-h-120 bg-well! px-3! py-2.5! font-mono text-xs! leading-5 whitespace-pre" />
-      {starter.needs_network && !network ? (
+      {starter.needs_network && !network && /\begress\b/.test(text) ? (
         <p className="flex items-start gap-2.5 text-muted-foreground">
           <TriangleAlertIcon className="mt-0.5 size-4 shrink-0 text-warn" />
           <span>
-            It downloads dependencies, and no worker gives jobs the network yet. The job would wait. Set <code className="font-mono text-xs text-foreground">job_network = &quot;egress&quot;</code> on a worker first.
+            <span className="font-medium text-foreground">No worker allows its jobs the network yet, so this would wait.</span> It downloads dependencies.{" "}
+            {platform ? (
+              <>
+                <Link href="/workers/add" className="text-foreground underline decoration-line-strong hover:decoration-current">
+                  Add a worker
+                </Link>{" "}
+                that allows it, or set <code className="font-mono text-xs text-foreground">job_network = &quot;egress&quot;</code> on{" "}
+                <Link href={workersHref(slug)} className="text-foreground underline decoration-line-strong hover:decoration-current">
+                  one you have
+                </Link>
+                .
+              </>
+            ) : (
+              <>
+                A platform administrator can allow it on{" "}
+                <Link href={workersHref(slug)} className="text-foreground underline decoration-line-strong hover:decoration-current">
+                  a worker
+                </Link>
+                .
+              </>
+            )}
           </span>
         </p>
       ) : null}

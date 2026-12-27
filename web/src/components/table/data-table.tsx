@@ -16,6 +16,8 @@ export interface Column<T> {
   width?: string;
   /** On a phone: beside the first column, at the end of the row over both lines, or not there. The others share the second line. */
   phone?: "side" | "menu" | "off";
+  /** Text that wraps on a phone rather than being cut. It must be inline there, or the comma after it stands alone. */
+  flows?: boolean;
 }
 
 /** Rows under a line that says what they have in common. A list without groups is one group without a `head`. */
@@ -50,6 +52,7 @@ const LEAVES = { 1: "", 2: "md:max-lg:hidden", 3: "md:max-xl:hidden" };
 export function DataTable<T>({ label, columns, groups, rowKey, mark, selected, below }: DataTableProps<T>) {
   const [first, ...others] = columns;
   if (!first) return null;
+  const always = columns.filter(({ priority = 1 }) => priority === 1).length;
   const line = "max-md:h-auto! max-md:border-0 max-md:p-0!";
   return (
     <Table role="table" aria-label={label} className="table-fixed border-t max-md:block">
@@ -66,11 +69,13 @@ export function DataTable<T>({ label, columns, groups, rowKey, mark, selected, b
       <TableBody key={group.key} role="rowgroup" className="max-md:block">
         {group.head ? (
           <tr role="row" className="max-md:block">
-            <th role="rowheader" scope="rowgroup" colSpan={columns.length} className="h-8 border-b px-(--gutter) text-left text-xs font-normal text-muted-foreground max-md:block max-md:h-auto max-md:py-1.5">
+            <th role="rowheader" scope="rowgroup" colSpan={always} className="h-8 border-b px-(--gutter) text-left text-xs font-normal text-muted-foreground max-md:block max-md:h-auto max-md:py-1.5">
               <span className="font-medium">{group.head}</span>
               {group.count === undefined ? null : <span className="ml-2 text-faint">{group.count}</span>}
               {group.note ? <span className="ml-4 text-faint max-md:ml-0 max-md:block">{group.note}</span> : null}
             </th>
+            {/* A span over a column that left would bring it back, empty. */}
+            {columns.map(({ head, priority = 1 }) => (priority === 1 ? null : <td key={head} aria-hidden className={cn("border-b max-md:hidden", LEAVES[priority])} />))}
           </tr>
         ) : null}
         {group.rows.map((row) => {
@@ -94,7 +99,7 @@ export function DataTable<T>({ label, columns, groups, rowKey, mark, selected, b
                   first.cell(row)
                 )}
               </TableCell>
-              {cells.map(({ column: { head, align, priority = 1, phone }, content }) => (
+              {cells.map(({ column: { head, align, priority = 1, phone, flows }, content }) => (
                 <TableCell
                   key={head}
                   role="cell"
@@ -108,11 +113,12 @@ export function DataTable<T>({ label, columns, groups, rowKey, mark, selected, b
                     phone === "side" && "max-md:ml-2 max-md:flex max-md:items-center",
                     phone === "menu" && "max-md:absolute max-md:inset-y-0 max-md:right-2 max-md:flex max-md:items-center",
                     phone === "off" && "text-muted-foreground",
-                    !phone && "text-muted-foreground max-md:order-2 max-md:flex max-md:max-w-full max-md:min-w-0 max-md:text-xs",
+                    !phone && "text-muted-foreground max-md:order-2 max-md:max-w-full max-md:min-w-0 max-md:text-xs",
+                    !phone && !flows && "max-md:flex",
                     !phone && last?.column.head !== head && "max-md:after:content-[',']",
                   )}
                 >
-                  {phone ? content : <div className="min-w-0">{content}</div>}
+                  {phone ? content : <div className={flows ? "min-w-0 max-md:inline" : "min-w-0"}>{content}</div>}
                 </TableCell>
               ))}
             </TableRow>

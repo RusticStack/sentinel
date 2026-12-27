@@ -36,6 +36,18 @@ export interface Members {
   next: string | null;
 }
 
+export type Access = "read" | "run" | "secrets";
+
+/** What was given to each account in one repository, apart from what its role gives. */
+/** What a service account was given, by repository. */
+export interface ServiceRepositories {
+  repos: { name: string; access: Access[] }[];
+}
+
+export interface RepositoryGrants {
+  grants: { user: string; access: Access[] }[];
+}
+
 export interface Invitation {
   id: string;
   email: string | null;
@@ -58,6 +70,10 @@ export interface Secret {
   active: boolean;
   created_ms: number;
   updated_ms: number;
+  /** Who set the version that is there now. Missing, like the next one, from a controller that does not tell. */
+  updated_by?: string | null;
+  /** When a job last got it; null for never. */
+  last_used_ms?: number | null;
 }
 
 export interface Secrets {

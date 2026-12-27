@@ -1,90 +1,115 @@
 "use client";
-import { useState } from "react";
+import { type ReactNode, useRef, useState } from "react";
 import type { StorageLimits, StoragePolicy } from "@/api/administration";
+import { FormRow } from "@/components/form/form-row";
+import { SaveBar } from "@/components/form/save-bar";
+import { useChange, why } from "@/components/form/use-change";
+import { type Problems, useForm } from "@/components/form/use-form";
+import { InputGroup, InputGroupInput } from "@/components/ui/input-group";
+import { NativeSelect } from "@/components/ui/native-select";
 import { days } from "@/lib/amounts";
 import { bytes } from "@/lib/format";
-import { Button } from "@/ui/button";
-import { Field } from "@/ui/field";
-import { type Problems, useForm } from "@/ui/form";
-import { Choices, Form } from "@/ui/form-parts";
-import { useChange, why } from "@/ui/use-change";
-import { limitTexts, type QuotaChoice, readLimits } from "./policy";
+import { type LimitTexts, limitTexts, type QuotaChoice, readLimits } from "./policy";
 
-/** `above` are the limits that hold where this says nothing: the platform's, or for a repository its organization's. */
-export function LimitsForm({ path, subject, policy, above, repository = false }: { path: string; subject: string; policy: StoragePolicy; above: StorageLimits; repository?: boolean }) {
+interface LimitsFormProps {
+  path: string;
+  subject: string;
+  policy: StoragePolicy;
+  /** The limits that hold where this says nothing: the platform's, or for a repository its organization's. */
+  above: StorageLimits;
+  /** What is kept now, to say what a shorter time deletes. */
+  effective: StorageLimits;
+  repository?: boolean;
+}
+
+export function LimitsForm({ path, subject, policy, above, effective, repository = false }: LimitsFormProps) {
   const { busy, send } = useChange();
-  const { form, problems } = useForm(submit);
   const texts = limitTexts(policy);
-  const [choice, setChoice] = useState<QuotaChoice>(texts.choice);
-  const whose = repository ? "the organization's" : "the platform's";
-  const total = above.tenant_quota_bytes ? bytes(above.tenant_quota_bytes) : "no limit";
-
-  async function submit({ quota = "", logs = "", artifacts = "", soft = "", hard = "" }: Record<string, string>): Promise<Problems | void> {
-    const { body, problems } = readLimits({ choice, quota, logs, artifacts, soft, hard }, policy, above, repository);
+  const [now, setNow] = useState<LimitTexts>(texts);
+  const amountInput = useRef<HTMLInputElement>(null);
+  const { form, problems, setProblems } = useForm(async (): Promise<Problems | void> => {
+    const { body, problems } = readLimits(now, policy, above, repository);
     if (Object.keys(problems).length) return problems;
     const result = await send("limits", path, { method: "PUT", body }, `The limits of ${subject} are saved.`);
     if (!result.ok) return { form: why(result.error) };
-  }
+  });
+  const whose = repository ? "the organization's" : "the platform's";
+  const changed = (Object.keys(texts) as (keyof LimitTexts)[]).some((key) => now[key] !== texts[key] && (key !== "quota" || now.choice === "own"));
+  const set = (part: Partial<LimitTexts>) => setNow((was) => ({ ...was, ...part }));
 
-  const own = (
-    <span className="flex items-center gap-2">
-      <input
-        name="quota"
-        inputMode="decimal"
-        autoComplete="off"
-        aria-label="Quota in GiB"
-        aria-invalid={problems.quota ? true : undefined}
-        aria-describedby={problems.quota ? "quota-error" : undefined}
-        defaultValue={texts.quota}
-        onFocus={() => setChoice("own")}
-        className="field w-28!"
-      />
-      GiB
-    </span>
+  /** Read as it would be saved, so that the warning is about what will happen. */
+  const { body } = readLimits(now, policy, above, repository);
+  const kept = [
+    { what: "Logs", now: effective.log_retention_ms, next: body.log_retention_secs === null ? above.log_retention_ms : body.log_retention_secs * 1000, valid: !now.logs.trim() || body.log_retention_secs !== null },
+    { what: "Artifacts", now: effective.artifact_retention_ms, next: body.artifact_retention_secs === null ? above.artifact_retention_ms : body.artifact_retention_secs * 1000, valid: !now.artifacts.trim() || body.artifact_retention_secs !== null },
+  ].filter(({ now, next, valid }) => valid && next < now);
+  const effect = kept.length ? `${kept.map(({ what, next }, i) => `${i ? what.toLowerCase() : what} older than ${days(next)}`).join(" and ")} are deleted for good within minutes.` : undefined;
+
+  const unit = (field: "logs" | "artifacts" | "soft" | "hard", label: string, hint: string, applies: ReactNode, shows: number | string, after: string) => (
+    <FormRow label={label} hint={hint} applies={applies} error={problems[field]}>
+      {(wiring) => (
+        <InputGroup className="w-36!">
+          <InputGroupInput {...wiring} name={field} inputMode={after === "%" ? "numeric" : "decimal"} autoComplete="off" placeholder={String(shows)} value={now[field]} onChange={(event) => set({ [field]: event.target.value })} />
+          {after}
+        </InputGroup>
+      )}
+    </FormRow>
   );
+  const inDays = (ms: number) => Math.round((ms / 86_400_000) * 1000) / 1000;
 
   return (
-    <Form {...form} label={`Storage limits of ${subject}`} error={problems.form}>
-      <div>
-        <Choices
-          legend="It may store"
-          name="choice"
-          chosen={choice}
-          onChoose={(value) => setChoice(value as QuotaChoice)}
-          options={[
-            { value: "inherit", label: repository ? `As much as the organization has left (${total} in all)` : `What the platform gives everybody (${total})` },
-            ...(repository ? [] : [{ value: "none", label: "As much as the disk holds, whatever the platform gives everybody" }]),
-            { value: "own", label: "At most", more: own },
-          ]}
-        />
-        {problems.quota ? (
-          <p id="quota-error" className="mt-1 text-small text-fail">
-            {problems.quota}
-          </p>
-        ) : null}
-      </div>
-      <div className="grid grid-cols-[repeat(auto-fill,minmax(13rem,1fr))] gap-4">
-        <Field label="Keep logs, days" hint={`Empty: ${days(above.log_retention_ms)}, ${whose} value.`} error={problems.logs}>
-          {(wiring) => <input {...wiring} name="logs" inputMode="decimal" autoComplete="off" defaultValue={texts.logs} className="field" />}
-        </Field>
-        <Field label="Keep artifacts at most, days" hint={`Empty: ${days(above.artifact_retention_ms)}, ${whose} value.`} error={problems.artifacts}>
-          {(wiring) => <input {...wiring} name="artifacts" inputMode="decimal" autoComplete="off" defaultValue={texts.artifacts} className="field" />}
-        </Field>
-        {repository ? null : (
+    <form {...form} aria-label={`Storage limits of ${subject}`}>
+      <FormRow
+        label="Most it may store"
+        hint="Over it, new artifacts are refused. Nothing is deleted."
+        applies={now.choice === "inherit" ? (repository ? `The organization's ${above.tenant_quota_bytes ? `${bytes(above.tenant_quota_bytes)} hold for all its repositories together.` : "has no limit either."}` : `Follows the platform when that changes.`) : now.choice === "none" ? "Whatever the platform gives everybody. The controller's disk is the limit." : null}
+        error={problems.quota}
+      >
+        {(wiring) => (
           <>
-            <Field label="Warn at, % of the quota" hint={`Empty: ${above.soft_percent}%, which is also the most.`} error={problems.soft}>
-              {(wiring) => <input {...wiring} name="soft" inputMode="numeric" autoComplete="off" defaultValue={texts.soft} className="field" />}
-            </Field>
-            <Field label="Refuse at, % of the quota" hint={`Empty: ${above.hard_percent}%, which is also the most.`} error={problems.hard}>
-              {(wiring) => <input {...wiring} name="hard" inputMode="numeric" autoComplete="off" defaultValue={texts.hard} className="field" />}
-            </Field>
+            <NativeSelect
+              {...wiring}
+              name="choice"
+              value={now.choice}
+              onChange={(event) => {
+                const choice = event.target.value as QuotaChoice;
+                set({ choice });
+                if (choice === "own") requestAnimationFrame(() => amountInput.current?.focus());
+              }}
+              className="w-56 max-sm:w-full"
+            >
+              <option value="inherit">{repository ? "No limit of its own" : `The platform's: ${above.tenant_quota_bytes ? bytes(above.tenant_quota_bytes) : "no limit"}`}</option>
+              {repository ? null : <option value="none">No limit</option>}
+              <option value="own">At most</option>
+            </NativeSelect>
+            {now.choice === "own" ? (
+              <InputGroup className="w-36!">
+                <InputGroupInput ref={amountInput} name="quota" inputMode="decimal" autoComplete="off" aria-label="Quota in GiB" aria-describedby={wiring["aria-describedby"]} aria-invalid={problems.quota ? true : undefined} value={now.quota} onChange={(event) => set({ quota: event.target.value })} />
+                GiB
+              </InputGroup>
+            ) : null}
           </>
         )}
-      </div>
-      <p className="max-w-prose text-small text-quiet">Keeping things for a shorter time also counts for what is stored already: older logs and artifacts are deleted for good within minutes.</p>
-      <Button type="submit" look="primary" busy={busy === "limits"}>
-        {busy === "limits" ? "Saving…" : "Save limits"}
-      </Button>
-    </Form>
+      </FormRow>
+      {unit("logs", "Keep logs", "What jobs printed.", `Empty: ${days(above.log_retention_ms)}, ${whose} value.`, inDays(above.log_retention_ms), "days")}
+      {unit("artifacts", "Keep artifacts at most", "A pipeline may ask for less. Pinned ones stay.", `Empty: ${days(above.artifact_retention_ms)}, ${whose} value.`, inDays(above.artifact_retention_ms), "days")}
+      {repository ? null : (
+        <>
+          {unit("soft", "Warn at", "Administrators get a message.", `Empty: ${above.soft_percent}%, which is also the most.`, above.soft_percent, "%")}
+          {unit("hard", "Refuse artifacts at", "", `Empty: ${above.hard_percent}%, which is also the most.`, above.hard_percent, "%")}
+        </>
+      )}
+      <SaveBar
+        action="Save limits"
+        changed={changed}
+        busy={busy === "limits"}
+        effect={effect}
+        problem={problems.form}
+        onDiscard={() => {
+          setNow(texts);
+          setProblems({});
+        }}
+      />
+    </form>
   );
 }
