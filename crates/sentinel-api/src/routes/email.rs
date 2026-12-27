@@ -12,8 +12,9 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::{
-    JSON, Reply, Route, account::browser_session, account_policy, err, header_value, id, identify,
-    ok, parse, public_body_limit, store_error,
+    JSON, Reply, Route,
+    account::{browser_session, whole_session},
+    account_policy, err, header_value, id, identify, ok, parse, public_body_limit, store_error,
 };
 use crate::{State, auth, http::Request, oauth::Budget};
 
@@ -189,7 +190,7 @@ fn verify(state: &State, request: &mut Request) -> Route {
     };
     let secret = Secret::parse(body.token.trim()).ok_or_else(refused)?;
     let claimant = email::Claimant {
-        signed_in: browser_session(state, request, true)
+        signed_in: whole_session(state, request)
             .ok()
             .map(|(_, session, _)| session.user),
         password: body.password.as_deref().map(str::as_bytes),
@@ -247,7 +248,7 @@ fn resend_public(state: &State, request: &mut Request) -> Route {
 
 /// Replacing a verified address needs a recent sign-in or step-up, since it changes who can sign in.
 fn set_email(state: &State, request: &mut Request) -> Route {
-    let (_, session, now) = browser_session(state, request, true)?;
+    let (_, session, now) = whole_session(state, request)?;
     if !crate::oauth::admitted(state, request, Budget::Mail) {
         return Err(rate_limited());
     }
@@ -276,7 +277,7 @@ fn set_email(state: &State, request: &mut Request) -> Route {
 }
 
 fn resend_own(state: &State, request: &mut Request) -> Route {
-    let (_, session, now) = browser_session(state, request, true)?;
+    let (_, session, now) = whole_session(state, request)?;
     if !crate::oauth::admitted(state, request, Budget::Mail) {
         return Err(rate_limited());
     }
@@ -306,9 +307,15 @@ fn accept(state: &State, request: &mut Request) -> Route {
     let unusable = || err(ErrorCode::NotFound, "invitation not found");
     let secret = token::parse(body.token.trim()).ok_or_else(unusable)?;
     let user = session.user;
-    let outcome =
-        registration::accept_invitation(&state.store, user, &secret, state.secret_key.clone(), now)
-            .map_err(store_error)?;
+    let outcome = registration::accept_invitation(
+        &state.store,
+        user,
+        session.tenant,
+        &secret,
+        state.secret_key.clone(),
+        now,
+    )
+    .map_err(store_error)?;
     match outcome {
         Accepted::Joined(tenant) => {
             let slug = state

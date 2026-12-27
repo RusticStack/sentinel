@@ -36,7 +36,7 @@ pub(super) fn page_status(
     let looked_up = state.store.read(|c| {
         Ok((
             local_auth::username_of(c, who.user)?,
-            codes::consent_choices(c, who.user)?,
+            codes::consent_choices(c, who.principal)?,
         ))
     });
     let (username, choices) = match looked_up {

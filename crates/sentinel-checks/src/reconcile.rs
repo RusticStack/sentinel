@@ -12,7 +12,10 @@ use std::{
 };
 
 use sentinel_core::UnixMillis;
-use sentinel_github::app::{App, Installation, InstallationRepos};
+use sentinel_github::{
+    app::{App, Installation, InstallationRepos},
+    apps::Apps,
+};
 use sentinel_store::{
     Error as StoreError, Store,
     forge_repos::{self, Change, MAX_CHANGES, Seen},
@@ -57,7 +60,7 @@ pub struct Reconcile {
 impl Reconcile {
     pub fn start(
         store: Arc<Store>,
-        app: Arc<App>,
+        apps: Apps,
         config: Config,
         notice: impl Fn(&Notice) + Send + Sync + 'static,
     ) -> Reconcile {
@@ -67,7 +70,7 @@ impl Reconcile {
         let thread = {
             let (stop, settled) = (Arc::clone(&stop), Arc::clone(&settled));
             sentinel_core::vital::spawn("sentinel-github-reconcile", move || {
-                let worker = Worker { store, app };
+                let worker = Worker { store, apps };
                 run(&worker, &config, &stop, &settled, &notice)
             })
             .expect("spawn github reconcile lane")
@@ -96,7 +99,7 @@ impl Drop for Reconcile {
 
 struct Worker {
     store: Arc<Store>,
-    app: Arc<App>,
+    apps: Apps,
 }
 
 fn run(
@@ -205,10 +208,10 @@ impl Worker {
             Ok(None) => return self.finish(work).into(),
             Err(error) => return self.unreadable(work, &error),
         };
-        let mut installed = match self
-            .app
-            .installation_status(target.external, UnixMillis::now().0)
-        {
+        let Some(app) = self.apps.app(target.app) else {
+            return self.settle(work, true).into();
+        };
+        let mut installed = match app.installation_status(target.external, UnixMillis::now().0) {
             Ok(Some(installed)) => installed,
             Ok(None) => {
                 let work = *work;
@@ -228,12 +231,13 @@ impl Worker {
         let (changes, more) = if installed.suspended || !installed.permissions_valid {
             (Vec::new(), false)
         } else {
-            match self.repositories(&installed, &work.id) {
+            match self.repositories(&app, &installed, &work.id) {
                 Ok(changes) => changes,
                 Err(()) => return self.settle(work, true).into(),
             }
         };
         let snapshot = sources_forge::Snapshot {
+            app: target.app,
             external_id: installed.id,
             account_id: installed.account_id,
             login: "",
@@ -275,14 +279,14 @@ impl Worker {
     /// What brings the tenant's repositories in step with GitHub's list, and whether some was left for the next pass.
     fn repositories(
         &self,
+        app: &App,
         installed: &Installation,
         row: &[u8; 16],
     ) -> Result<(Vec<Change>, bool), ()> {
-        let token = self
-            .app
+        let token = app
             .reconciliation_token(installed, UnixMillis::now().0)
             .map_err(|_| ())?;
-        let list = self.app.installation_repositories(&token).map_err(|_| ())?;
+        let list = app.installation_repositories(&token).map_err(|_| ())?;
         let seen = seen(&list, installed.account_id);
         let mut changes = self
             .store

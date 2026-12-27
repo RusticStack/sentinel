@@ -120,6 +120,8 @@ pub struct Live {
     pub data_dir: PathBuf,
     pub store: Arc<Store>,
     pub objects: Arc<Objects>,
+    pub apps: sentinel_github::apps::Apps,
+    pub on_activate: sentinel_api::OnActivate,
 }
 
 /// The controller's end.
@@ -255,6 +257,7 @@ fn answer(mut stream: UnixStream, live: Live) {
         data_dir: live.data_dir,
         store: live.store,
         objects: live.objects,
+        apps: Some((live.apps, live.on_activate)),
         input,
         say: Box::new(move |to, text| {
             let mut frame = Vec::with_capacity(text.len() + 5);

@@ -91,6 +91,7 @@ identifier!(SessionId, "ses");
 identifier!(InvitationId, "inv");
 identifier!(MailId, "mal");
 identifier!(InstallationId, "ins");
+identifier!(GithubAppId, "gha");
 identifier!(DeliveryId, "dlv");
 identifier!(CheckId, "chk");
 identifier!(UploadId, "upl");

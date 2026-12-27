@@ -67,9 +67,11 @@ fn fixture() -> Fixture {
                 now,
             )?;
             auth::create_repo(tx, alice, tenant, repo, "app", now)?;
+            sentinel_store::github_app::stand_in(tx)?;
             let installation = sources_forge::refresh(
                 tx,
                 Snapshot {
+                    app: sentinel_store::github_app::stand_in_id(),
                     external_id: INSTALLATION,
                     account_id: 73,
                     login: "account",
@@ -327,8 +329,8 @@ impl Publisher for Scoped {
         }
     }
 
-    fn scope(&self, publication: &checks::Publication) -> u64 {
-        u64::from(is_aggregate(publication))
+    fn scope(&self, publication: &checks::Publication) -> u128 {
+        u128::from(is_aggregate(publication))
     }
 }
 

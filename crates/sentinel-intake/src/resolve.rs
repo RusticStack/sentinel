@@ -5,7 +5,7 @@ use std::{fs, path::PathBuf, sync::Arc, time::Duration};
 
 use sentinel_auth::sealed::Key;
 use sentinel_core::{Labelled, RunId, UnixMillis};
-use sentinel_github::app::Current;
+use sentinel_github::apps::Apps;
 use sentinel_pipeline::{CompiledPipeline, Event, EventKind, PinnedSource, RunSpec};
 use sentinel_store::{
     Error as StoreError, Store,
@@ -204,7 +204,7 @@ type Part = (RunSpec, Vec<(String, String)>, Provenance);
 pub struct Resolver {
     store: Arc<Store>,
     key: Option<Arc<Key>>,
-    app: Current,
+    apps: Apps,
     fetch: Arc<dyn Fetch>,
     lister: Arc<dyn Lister>,
     images: Arc<Images>,
@@ -221,7 +221,7 @@ impl Resolver {
     pub fn new(
         store: Arc<Store>,
         key: Option<Arc<Key>>,
-        app: impl Into<Current>,
+        apps: Apps,
         fetch: Arc<dyn Fetch>,
         lister: Arc<dyn Lister>,
         work_root: PathBuf,
@@ -235,7 +235,7 @@ impl Resolver {
         }
         Ok(Resolver {
             key,
-            app: app.into(),
+            apps,
             fetch,
             lister,
             images: Arc::new(Images::of_store(Arc::clone(&store))),
@@ -314,7 +314,7 @@ impl Resolver {
         let access = source::issue(
             &self.store,
             self.key.as_deref(),
-            self.app.get(),
+            &self.apps,
             binding,
             UnixMillis::now(),
         )
@@ -439,34 +439,29 @@ impl Resolver {
             Err(e) => return Err(e),
         }
 
-        let access = match source::issue(
-            &self.store,
-            self.key.as_deref(),
-            self.app.get(),
-            &binding,
-            now,
-        ) {
-            Ok(access) => access,
-            Err(source::Error::Refused(why)) => {
-                return self.settle(
-                    delivery,
-                    Outcome::Failed {
-                        reason: why,
-                        detail: None,
-                    },
-                    now,
-                );
-            }
-            Err(source::Error::Unavailable(why)) => {
-                return self.retry(
-                    delivery,
-                    why,
-                    None,
-                    intake::Resolution::Failed("resolution_attempts"),
-                    now,
-                );
-            }
-        };
+        let access =
+            match source::issue(&self.store, self.key.as_deref(), &self.apps, &binding, now) {
+                Ok(access) => access,
+                Err(source::Error::Refused(why)) => {
+                    return self.settle(
+                        delivery,
+                        Outcome::Failed {
+                            reason: why,
+                            detail: None,
+                        },
+                        now,
+                    );
+                }
+                Err(source::Error::Unavailable(why)) => {
+                    return self.retry(
+                        delivery,
+                        why,
+                        None,
+                        intake::Resolution::Failed("resolution_attempts"),
+                        now,
+                    );
+                }
+            };
 
         // A run for a commit behind the newest dispatched tip would cancel that tip's run under cancel_in_progress.
         if let (Some(tip), Some(new_sha)) = (prove_stale, delivery.new_sha.as_deref()) {
@@ -843,19 +838,14 @@ impl Resolver {
         if !source::destination_allowed(&self.store, &binding) {
             return self.settle_scheduled(claim, "destination_refused", now);
         }
-        let access = match source::issue(
-            &self.store,
-            self.key.as_deref(),
-            self.app.get(),
-            &binding,
-            now,
-        ) {
-            Ok(access) => access,
-            Err(source::Error::Refused(why)) => return self.settle_scheduled(claim, why, now),
-            Err(source::Error::Unavailable(why)) => {
-                return self.retry_scheduled(claim, why, None, now);
-            }
-        };
+        let access =
+            match source::issue(&self.store, self.key.as_deref(), &self.apps, &binding, now) {
+                Ok(access) => access,
+                Err(source::Error::Refused(why)) => return self.settle_scheduled(claim, why, now),
+                Err(source::Error::Unavailable(why)) => {
+                    return self.retry_scheduled(claim, why, None, now);
+                }
+            };
         // A ref the binding narrowed itself out of since the schedule was configured is refused
         // before the fetch, as every other read of the binding is.
         if !binding

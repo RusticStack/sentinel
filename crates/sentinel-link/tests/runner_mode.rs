@@ -559,9 +559,11 @@ fn deployment() -> Deployment {
                     at(1),
                 )?;
                 tenancy::grant_pool(tx, Authority::HostLocal, pool, tenant, at(1))?;
+                sentinel_store::github_app::stand_in(tx)?;
                 let installation = sources_forge::refresh(
                     tx,
                     sources_forge::Snapshot {
+                        app: sentinel_store::github_app::stand_in_id(),
                         external_id: 7,
                         account_id: 73,
                         login: "acme",
@@ -622,7 +624,10 @@ fn deployment() -> Deployment {
         .unwrap()
         .with_endpoint(&format!("http://{}", github.addr))
         .unwrap();
-    controller.set_source_app(Arc::new(app));
+    controller.set_source_apps(sentinel_github::apps::Apps::only(
+        sentinel_store::github_app::stand_in_id(),
+        Arc::new(app),
+    ));
     controller.set_source_key(key);
     Deployment {
         _dir: dir,

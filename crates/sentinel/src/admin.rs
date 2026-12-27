@@ -7,6 +7,7 @@
 mod accounts;
 mod data;
 mod deployment;
+mod github;
 pub mod socket;
 mod sources;
 
@@ -21,7 +22,8 @@ use sentinel_core::{RepoId, TenantId, UnixMillis, UserId, auth::Role};
 use sentinel_store::{Durability, METADATA_FILE, Store, email, lookup, objects::Objects, settings};
 
 use crate::cli::{
-    AdminArgs, AdminCommand, BackupCommand, SourceArgs, SourceCommand, UpgradeCommand,
+    AdminArgs, AdminCommand, BackupCommand, GithubArgs, GithubCommand, SourceArgs, SourceCommand,
+    UpgradeCommand,
 };
 
 pub struct Error {
@@ -48,6 +50,8 @@ pub struct Host {
     data_dir: PathBuf,
     store: Arc<Store>,
     objects: Arc<Objects>,
+    /// The GitHub Apps a running controller has in force, and what to tell when there is another.
+    apps: Option<(sentinel_github::apps::Apps, sentinel_api::OnActivate)>,
     /// What came on standard input, for a command that takes something there.
     input: Vec<u8>,
     say: Say,
@@ -130,6 +134,7 @@ pub fn run(args: AdminArgs) -> Result<(), Error> {
             data_dir: data_dir.clone(),
             store: Arc::new(store),
             objects: Arc::new(objects),
+            apps: None,
             input,
             say: Box::new(|stream, text| match stream {
                 Stream::Out => sentinel::client::stdout_fmt(format_args!("{text}")),
@@ -172,6 +177,7 @@ fn carry_out(command: &AdminCommand, host: &Host) -> Result<(), Error> {
         AdminCommand::Pool(args) => deployment::pool(host, args, now),
         AdminCommand::Worker(args) => deployment::worker(host, args, now),
         AdminCommand::Source(args) => sources::source(host, args, now),
+        AdminCommand::Github(args) => github::github(host, args, now),
         AdminCommand::Schedule(args) => sources::schedule(host, args, now),
         AdminCommand::Intake(args) => sources::intake(host, args),
         AdminCommand::Objects(args) => data::objects(host, args),
@@ -206,6 +212,15 @@ fn input(command: &AdminCommand) -> Result<Vec<u8>, Error> {
                 "cannot read the binding from standard input: {error}"
             ))
         }),
+        AdminCommand::Github(GithubArgs {
+            command: GithubCommand::Add { .. },
+        }) => sentinel::bounded::read(std::io::stdin().lock(), github::MAX_INPUT_BYTES).map_err(
+            |error| {
+                fail(format!(
+                    "cannot read the GitHub App from standard input: {error}"
+                ))
+            },
+        ),
         _ => Ok(Vec::new()),
     }
 }

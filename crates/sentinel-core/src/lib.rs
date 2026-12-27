@@ -8,9 +8,9 @@ pub mod vital;
 mod write_permissions;
 
 pub use id::{
-    ArtifactId, AttemptId, CheckId, DeliveryId, Fence, GrantId, InstallationId, InvalidId,
-    InvitationId, JobId, MailId, PoolId, RepoId, RunId, RunnerLeaseId, SecretId, SessionId,
-    StepIndex, TenantId, TokenId, UploadId, UserId, WorkerId,
+    ArtifactId, AttemptId, CheckId, DeliveryId, Fence, GithubAppId, GrantId, InstallationId,
+    InvalidId, InvitationId, JobId, MailId, PoolId, RepoId, RunId, RunnerLeaseId, SecretId,
+    SessionId, StepIndex, TenantId, TokenId, UploadId, UserId, WorkerId,
 };
 pub use runner::{Labelled, RunnerClass, RunnerOs, RunnerPermissions};
 pub use state::{

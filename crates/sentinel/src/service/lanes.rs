@@ -4,7 +4,7 @@
 use std::sync::{Arc, Mutex};
 
 use sentinel_auth::sealed::Key;
-use sentinel_github::app::{App, Current};
+use sentinel_github::apps::Apps;
 use sentinel_intake::Resolver;
 use sentinel_link::controller::Handle;
 use sentinel_store::Store;
@@ -45,13 +45,13 @@ pub fn intake(store: &Arc<Store>, resolver: &Arc<Resolver>, link: Handle) -> sen
 pub fn poll(
     store: &Arc<Store>,
     key: &Arc<Key>,
-    app: Current,
+    apps: Apps,
     work: std::path::PathBuf,
 ) -> std::io::Result<sentinel_intake::Poll> {
     sentinel_intake::Poll::start(
         Arc::clone(store),
         Some(Arc::clone(key)),
-        app,
+        apps,
         Arc::new(sentinel_intake::GitLister),
         work,
         sentinel_intake::poll::Config::default(),
@@ -140,47 +140,57 @@ pub fn mail(
     )
 }
 
-/// The lanes that act as the GitHub App: started at boot when an App is configured, or when a one-click setup puts one
-/// in force. They stop in the order of the fields.
+/// The lanes that act as the GitHub Apps: started at boot when there is one, or when the first is put in force. They stop in the order of the fields.
 pub struct Github {
     _members: sentinel_checks::Members,
     _reconcile: sentinel_checks::Reconcile,
     _checks: sentinel_checks::Lane,
 }
 
-/// Where the lanes of the App in force are, once there is one.
+/// Where the lanes are, once there is an App.
 pub type GithubSlot = Arc<Mutex<Option<Github>>>;
 
-/// What runs when one-click setup puts a GitHub App in force: source resolution takes the App, the check lanes start
-/// if no App had started them, and one line says so. It names the App's id and slug and nothing it was handed.
+/// What runs when an App is put in force: the lanes that act for Apps start if no App had started them, and one line says
+/// so. It names the App and nothing it was handed.
 pub fn on_activate(
     store: &Arc<Store>,
     slot: &GithubSlot,
-    link: Handle,
+    apps: &Apps,
     details_url: Option<String>,
 ) -> sentinel_api::OnActivate {
-    let (store, slot) = (Arc::clone(store), Arc::clone(slot));
-    Arc::new(move |activation: &sentinel_api::Activation| {
-        link.set_source_app(Arc::clone(&activation.app));
+    let (store, slot, apps) = (Arc::clone(store), Arc::clone(slot), apps.clone());
+    Arc::new(move |app| {
         slot.lock()
             .unwrap_or_else(|p| p.into_inner())
-            .get_or_insert_with(|| {
-                Github::start(&store, Arc::clone(&activation.app), details_url.clone())
-            });
+            .get_or_insert_with(|| Github::start(&store, &apps, details_url.clone()));
         tracing::info!(
             event = "github_app_activated",
-            app_id = activation.app_id,
-            slug = %activation.slug,
-            "the GitHub App made with one-click setup is in force; no restart needed"
+            app = %app.id,
+            app_id = app.app_id,
+            slug = %app.slug,
+            "a GitHub App is in force; no restart needed"
         );
     })
 }
 
+/// The Apps the database holds, each opened by itself: one that does not open is logged and stops nothing.
+pub fn apps(store: &Store, key: &Key) -> Result<Apps, String> {
+    let apps = Apps::default();
+    let stored = store
+        .read(sentinel_store::github_app::all)
+        .map_err(|error| format!("cannot read the GitHub Apps: {error}"))?;
+    for facts in stored {
+        sentinel_api::put_in_force(store, key, &apps, facts)
+            .map_err(|error| format!("cannot read a GitHub App: {error}"))?;
+    }
+    Ok(apps)
+}
+
 impl Github {
-    pub fn start(store: &Arc<Store>, app: Arc<App>, details_url: Option<String>) -> Github {
+    pub fn start(store: &Arc<Store>, apps: &Apps, details_url: Option<String>) -> Github {
         let reconcile = sentinel_checks::Reconcile::start(
             Arc::clone(store),
-            Arc::clone(&app),
+            apps.clone(),
             sentinel_checks::reconcile::Config::default(),
             move |notice| {
                 tracing::info!(
@@ -191,7 +201,7 @@ impl Github {
         );
         let members = sentinel_checks::Members::start(
             Arc::clone(store),
-            Arc::clone(&app),
+            apps.clone(),
             sentinel_checks::members::Config::default(),
             move |notice| {
                 if notice.outcome.starts_with("parked") {
@@ -205,8 +215,11 @@ impl Github {
                 }
             },
         );
-        let publisher =
-            sentinel_checks::github::GithubChecks::new(Arc::clone(store), app, details_url);
+        let publisher = sentinel_checks::github::GithubChecks::new(
+            Arc::clone(store),
+            apps.clone(),
+            details_url,
+        );
         let checks = sentinel_checks::Lane::start(
             Arc::clone(store),
             Box::new(publisher),
@@ -292,8 +305,7 @@ mod tests {
         }
     }
 
-    /// The activation line is written when one-click setup puts an App in force, which the real binary cannot be made
-    /// to do against a test double (GitHub's origins are fixed), so the hook the controller installs is run here against
+    /// GitHub's origins are fixed for one-click setup, so the real binary cannot be made to do it against a test double: the hook the controller installs is run here against
     /// a real conversion over HTTP, with the log it writes captured: one line, naming the App, and no secret it was handed.
     #[test]
     fn the_activation_hook_logs_one_line_and_no_secret() {
@@ -390,18 +402,13 @@ mod tests {
         );
         tracing::dispatcher::set_global_default(dispatch).unwrap();
         let lanes = GithubSlot::default();
-        let hook = on_activate(
-            &store,
-            &lanes,
-            controller.handle(),
-            Some("https://ci.example.com".into()),
-        );
+        let apps = Apps::default();
+        let hook = on_activate(&store, &lanes, &apps, Some("https://ci.example.com".into()));
         let setup = sentinel_api::GithubAppSetup {
             web_url: fake.base(),
             api_url: fake.base(),
-            sign_in_endpoints: fake.endpoints(),
+            apps,
             on_activate: Some(hook),
-            ..sentinel_api::GithubAppSetup::default()
         };
         let server = sentinel_api::Server::start_with(
             sentinel_api::Config {
@@ -412,10 +419,8 @@ mod tests {
                 controller: controller.handle(),
                 secret_key: Some(key),
                 sessions: local_auth::Policy::default(),
-                github_webhook_secret: None,
                 intake: None,
                 public_url: Some("https://ci.example.com".into()),
-                github_sign_in: None,
                 trusted_proxies: sentinel_api::TrustedProxy::loopback(),
             },
             sentinel_api::Options {
@@ -515,7 +520,7 @@ mod tests {
         assert_eq!(fields["slug"], "acme-ci");
         let mut names: Vec<&str> = fields.keys().map(String::as_str).collect();
         names.sort_unstable();
-        assert_eq!(names, ["app_id", "event", "message", "slug"]);
+        assert_eq!(names, ["app", "app_id", "event", "message", "slug"]);
         for canary in [
             key_canary.as_str(),
             CLIENT_SECRET,

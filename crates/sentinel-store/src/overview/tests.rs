@@ -531,9 +531,16 @@ fn my_runs_are_those_i_started_or_pushed_and_nobody_elses() {
     let again = sent(&mut w, 14, 4242);
     assert_eq!(mine(&w, w.admin, None), [by_hand], "no account is linked");
     let tx = w.conn.transaction().unwrap();
-    provisioning::link_verified_identity(&tx, me, "github", "4242", UnixMillis(2)).unwrap();
-    provisioning::link_verified_identity(&tx, w.stranger.user, "github", "4243", UnixMillis(2))
-        .unwrap();
+    provisioning::link_verified_identity(&tx, me, "github", "4242", None, UnixMillis(2)).unwrap();
+    provisioning::link_verified_identity(
+        &tx,
+        w.stranger.user,
+        "github",
+        "4243",
+        None,
+        UnixMillis(2),
+    )
+    .unwrap();
     tx.commit().unwrap();
     assert_eq!(mine(&w, w.admin, None), [again, pushed, by_hand]);
     let all = feed::page(&w.conn, w.admin, &feed::Filter::default(), None, 50).unwrap();

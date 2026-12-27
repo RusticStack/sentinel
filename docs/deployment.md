@@ -66,6 +66,8 @@ A reverse proxy ends TLS for the public address, and `public_url` in the [config
 | Everything else | The web interface, `127.0.0.1:3000` |
 | Workers | Port 7443, **not through the proxy**: the link has its own TLS with a pinned certificate ([workers](workers.md)) |
 
+Everybody who uses the deployment sees this name: in links, mails, GitHub checks, and on its certificate. If several organizations use it that are not to know of each other, choose a name that belongs to none of them, and do not let its certificate or DNS record list names of theirs.
+
 For a proxy you configure yourself:
 
 - **One address for both.** The browser reads logs and makes changes at the controller directly, so a proxy that sends everything to the web interface leaves it unable to sign anyone in.
@@ -87,7 +89,7 @@ Forward only the controller's paths from the table. OAuth clients under a path p
 
 ## GitHub ingress
 
-GitHub calls two addresses, so both have to be reachable from the internet over HTTPS: `{public_url}/api/v1/hooks/github` for webhooks and `{public_url}/auth/github/callback` for [sign-in](accounts.md#sign-in). The [GitHub App](github-app.md) made with one click has both already.
+GitHub calls two addresses, so both have to be reachable from the internet over HTTPS: `{public_url}/api/v1/hooks/github/gha_…`, one for each App, for webhooks and `{public_url}/auth/github/callback` for [sign-in](accounts.md#sign-in). A [GitHub App](github-app.md) made with one click has both already.
 
 To see that webhooks arrive, redeliver the `ping` under *Advanced* in the App's settings: `200 {"pong":true}` means that path, secret and signature are right. An unsigned or wrongly signed request is answered 401, so GitHub's addresses need no allowlist.
 

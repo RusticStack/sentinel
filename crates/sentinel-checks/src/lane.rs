@@ -31,13 +31,13 @@ pub enum Publish {
     /// Permanent for this generation: recorded with a reason and not retried.
     Refused { reason: String },
     /// The publication's scope is rate-limited until `until_ms`; other scopes continue.
-    Throttled { until_ms: i64, scope: u64 },
+    Throttled { until_ms: i64, scope: u128 },
 }
 
 pub trait Publisher: Send {
     fn publish(&mut self, publication: &checks::Publication) -> Publish;
 
-    fn scope(&self, _publication: &checks::Publication) -> u64 {
+    fn scope(&self, _publication: &checks::Publication) -> u128 {
         0
     }
 }
@@ -242,7 +242,7 @@ fn run(
     rearm(store);
     let mut next_rearm = Instant::now() + config.rearm_interval;
     let mut failures: u32 = 0;
-    let mut parked: HashMap<u64, i64> = HashMap::new();
+    let mut parked: HashMap<u128, i64> = HashMap::new();
     let mut poison = Poison::default();
     loop {
         let seen = store.changes().generation();

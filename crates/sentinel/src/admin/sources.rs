@@ -199,12 +199,11 @@ pub fn source(host: &Host, args: &SourceArgs, now: UnixMillis) -> Result<(), Err
             }
         }
         SourceCommand::RefreshInstallation {
+            app,
             external_id,
             expected,
         } => {
-            let app = crate::github_files::load_app(&host.data_dir)
-                .map_err(fail)?
-                .ok_or_else(|| fail("GitHub App is not configured"))?;
+            let (app_id, app) = super::github::open(host, app)?;
             let snapshot = app
                 .installation(*external_id, now.0)
                 .map_err(|_| fail("GitHub installation refresh failed"))?;
@@ -215,6 +214,7 @@ pub fn source(host: &Host, args: &SourceArgs, now: UnixMillis) -> Result<(), Err
                     sources_forge::refresh(
                         tx,
                         sources_forge::Snapshot {
+                            app: app_id,
                             external_id: snapshot.id,
                             account_id: snapshot.account_id,
                             login: &snapshot.login,

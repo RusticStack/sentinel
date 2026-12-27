@@ -257,13 +257,19 @@ pub fn revoke(
     token: TokenId,
     now: UnixMillis,
 ) -> Result<()> {
-    let owner: [u8; 16] = tx
-        .prepare_cached("SELECT user_id FROM api_tokens WHERE id = ?1")?
-        .query_row([token.as_bytes()], |r| r.get(0))
+    let within = authority.principal().and_then(|p| p.tenant);
+    let (owner, visible): ([u8; 16], bool) = tx
+        .prepare_cached(
+            "SELECT user_id, ?2 IS NULL OR tenant_id IS ?2 FROM api_tokens WHERE id = ?1",
+        )?
+        .query_row(
+            params![token.as_bytes(), within.as_ref().map(TenantId::as_bytes)],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
         .optional()?
         .ok_or(Error::NotFound)?;
     let owner = UserId::from_bytes(owner).map_err(|_| Error::Corrupt("user_id"))?;
-    if authority.actor() != Some(owner) {
+    if authority.actor() != Some(owner) || !visible {
         authority
             .require_platform(tx)
             .map_err(|_| Error::NotFound)?;
@@ -339,9 +345,12 @@ pub fn list(
     let mut stmt = conn.prepare_cached(
         "SELECT id, user_id, name, permissions, tenant_id, repo_id, created_ms,
                 expires_ms, last_used_ms, revoked_ms
-         FROM api_tokens WHERE user_id = ?1 ORDER BY created_ms DESC, id LIMIT ?2",
+         FROM api_tokens WHERE user_id = ?1 AND (?3 IS NULL OR tenant_id = ?3)
+         ORDER BY created_ms DESC, id LIMIT ?2",
     )?;
-    let rows = stmt.query_map(params![user.as_bytes(), limit], |r| {
+    let within = authority.principal().and_then(|p| p.tenant);
+    let within = within.as_ref().map(TenantId::as_bytes);
+    let rows = stmt.query_map(params![user.as_bytes(), limit, within], |r| {
         Ok((
             r.get::<_, [u8; 16]>(0)?,
             r.get::<_, [u8; 16]>(1)?,

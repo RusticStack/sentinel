@@ -1,4 +1,4 @@
-use sentinel_core::{DeliveryId, Labelled, RepoId, RunnerClass, UnixMillis};
+use sentinel_core::{DeliveryId, GithubAppId, Labelled, RepoId, RunnerClass, UnixMillis};
 use sentinel_github::webhook::About;
 use sentinel_protocol::intake::{RefUpdate, valid_delivery_id, valid_ref, valid_sha};
 use sentinel_store::{Store, intake, runner};
@@ -86,9 +86,11 @@ pub fn generic(
     )
 }
 
+/// A delivery to the address of `app`, signed with its secret. What it names is looked up among that App's
+/// installations alone.
 pub fn github(
     store: &Store,
-    secret: &[u8],
+    (app, secret): (GithubAppId, &[u8]),
     event: &str,
     delivery_id: Option<&str>,
     signature: Option<&str>,
@@ -115,11 +117,11 @@ pub fn github(
         | "organization"
         | "membership"
         | "member"
-        | "team" => return control(store, event, delivery_id, body, now),
+        | "team" => return control(store, app, event, delivery_id, body, now),
         "push" => {}
-        "pull_request" => return pull_request(store, delivery_id, body, now),
-        "merge_group" => return merge_group(store, delivery_id, body, now),
-        "workflow_job" => return workflow_job(store, delivery_id, body, now),
+        "pull_request" => return pull_request(store, app, delivery_id, body, now),
+        "merge_group" => return merge_group(store, app, delivery_id, body, now),
+        "workflow_job" => return workflow_job(store, app, delivery_id, body, now),
         _ => return Ok(Github::Ignored("unsupported_event")),
     }
     let push =
@@ -133,7 +135,7 @@ pub fn github(
     let repository =
         i64::try_from(push.repository).map_err(|_| Error::InvalidRequest("payload"))?;
     let installation = push.installation.to_string();
-    let target = match store.read(|c| intake::github_target(c, &installation, repository)) {
+    let target = match store.read(|c| intake::github_target(c, app, &installation, repository)) {
         Ok(target) => target,
         Err(sentinel_store::Error::NotFound) => {
             return Ok(Github::Ignored("unbound_repository"));
@@ -162,6 +164,7 @@ pub fn github(
 
 fn control(
     store: &Store,
+    app: GithubAppId,
     event: &str,
     delivery: &str,
     body: &[u8],
@@ -232,11 +235,12 @@ fn control(
     let delivery = delivery.to_owned();
     let (outcome, duplicate) = store
         .writer()
-        .write(move |tx| github_events::accept(tx, &delivery, &digest, &control, now))?;
+        .write(move |tx| github_events::accept(tx, app, &delivery, &digest, &control, now))?;
     Ok(Github::Controlled { outcome, duplicate })
 }
 fn pull_request(
     store: &Store,
+    app: GithubAppId,
     delivery_id: &str,
     body: &[u8],
     now: UnixMillis,
@@ -254,7 +258,7 @@ fn pull_request(
     }
     let repository = i64::try_from(pr.repository).map_err(|_| Error::InvalidRequest("payload"))?;
     let installation = pr.installation.to_string();
-    let target = match store.read(|c| intake::github_target(c, &installation, repository)) {
+    let target = match store.read(|c| intake::github_target(c, app, &installation, repository)) {
         Ok(target) => target,
         Err(sentinel_store::Error::NotFound) => {
             return Ok(Github::Ignored("unbound_repository"));
@@ -299,6 +303,7 @@ fn pull_request(
 /// `destroyed` is accepted too, because that action is what cancels the run.
 fn merge_group(
     store: &Store,
+    app: GithubAppId,
     delivery_id: &str,
     body: &[u8],
     now: UnixMillis,
@@ -327,7 +332,7 @@ fn merge_group(
     let repository =
         i64::try_from(group.repository).map_err(|_| Error::InvalidRequest("payload"))?;
     let installation = group.installation.to_string();
-    let target = match store.read(|c| intake::github_target(c, &installation, repository)) {
+    let target = match store.read(|c| intake::github_target(c, app, &installation, repository)) {
         Ok(target) => target,
         Err(sentinel_store::Error::NotFound) => {
             return Ok(Github::Ignored("unbound_repository"));
@@ -369,6 +374,7 @@ fn merge_group(
 /// installation's permissions decide whether Sentinel provisions it.
 fn workflow_job(
     store: &Store,
+    app: GithubAppId,
     delivery_id: &str,
     body: &[u8],
     now: UnixMillis,
@@ -386,7 +392,7 @@ fn workflow_job(
     }
     let repository = i64::try_from(job.repository).map_err(|_| Error::InvalidRequest("payload"))?;
     let installation = job.installation.to_string();
-    let target = match store.read(|c| intake::github_target(c, &installation, repository)) {
+    let target = match store.read(|c| intake::github_target(c, app, &installation, repository)) {
         Ok(target) => target,
         Err(sentinel_store::Error::NotFound) => {
             return Ok(Github::Ignored("unbound_repository"));

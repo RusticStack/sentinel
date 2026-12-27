@@ -1,8 +1,24 @@
 # GitHub App
 
-Sentinel talks to GitHub through one GitHub App per deployment. A platform administrator creates it from the web interface; nothing is copied by hand. Each organization's administrator then installs it on a GitHub account and chooses [repositories](sources.md#repositories-of-a-github-installation).
+Sentinel talks to GitHub through a GitHub App. An organization's administrator makes one for the organization from the web interface; nothing is copied by hand. Then they install it on a GitHub account and choose [repositories](sources.md#repositories-of-a-github-installation).
 
 The App reads source code, receives events, publishes [checks](checks.md), confirms who belongs to a GitHub organization and, if you use [runner mode](runner-mode.md), registers runners. People can sign in with it too ([GitHub sign-in](accounts.md#sign-in)).
+
+## Whose App
+
+GitHub shows an App's name and owner to everybody who installs it, signs in through it or looks at a check. So there are two kinds:
+
+| | An organization's own App | A shared App |
+|---|---|---|
+| Made by | An administrator of the organization | A platform administrator |
+| Serves | That organization | Every organization that has none of its own |
+| Its name and owner are seen by | That organization | **All organizations that share it** |
+| Installed on | The GitHub account that owns it; on others only if it was made public | Any account |
+| Sign-in | At the organization's own address | At the general address |
+
+Share one only among organizations that may know of each other. An organization with an App of its own is told nothing about other Apps, or that there are any; a platform administrator sees all of them. Every App has its own keys, webhook address and GitHub rate limits, so one that is broken or throttled does not slow the others down.
+
+An organization that shares an App can make one of its own at any time. What is connected through the shared App stays that way until it is [released](sources.md#repositories-of-a-github-installation) and connected through the new one.
 
 ## Before you start
 
@@ -10,16 +26,15 @@ The App reads source code, receives events, publishes [checks](checks.md), confi
 |---|---|
 | `public_url` in `server.toml`: the address of the web interface, without a path | GitHub sends the browser and its webhooks there |
 | `<data_dir>/master.key` (made at the first start) | The App's private key and secrets are [sealed](operate.md#the-key) with it |
-| None of `github-app.json`, `github-webhook.json` and `github-sign-in.json` in the data directory | Files take precedence over an App created here |
-| Platform administrator, signed in, with a recent [step-up](accounts.md#confirm-it-is-you) | It is the deployment's identity on GitHub |
+| Administrator of the organization, or of the platform for a shared App, with a recent [step-up](accounts.md#confirm-it-is-you) | It speaks for the organization on GitHub |
 
-Only github.com is supported this way. For GitHub Enterprise Server, make the App by hand and [configure it with files](deployment.md#github-ingress).
+The first App made this way is on github.com. For GitHub Enterprise Server, make the App by hand and [add it from the machine](#from-the-machine); later ones are then made there too. A deployment works with one GitHub server.
 
 ## The flow
 
-1. **Create.** Choose the GitHub account that will own the App, your own or an organization's, and confirm on GitHub's page. A private App can be installed only on the account that owns it: choose *public* when the deployment serves several GitHub accounts.
+1. **Create.** Name the GitHub organization that will own the App and confirm on GitHub's page. The App is private: it can be installed only on the account that owns it. Choose *public* if the organization's repositories are spread over several GitHub accounts. A personal namespace can use a personal GitHub account; for an organization a private App of a personal account would be of no use.
 2. GitHub sends you back. The controller fetches the App's key and secrets, seals them and puts the App in force. No restart is needed.
-3. **Install.** An administrator of the organization in Sentinel follows the installation link and picks the account and its repositories on GitHub.
+3. **Install.** An administrator of the organization in Sentinel follows the installation link and picks the repositories on GitHub.
 4. GitHub sends the browser back, and Sentinel binds the installation to that organization.
 
 Each trip to GitHub must be finished within 10 minutes, in the session that started it, and works once.
@@ -28,14 +43,15 @@ GitHub's redirect names an installation, but anyone could type that address, so 
 
 | The installation is on | Who may bind it |
 |---|---|
-| A personal account | The person whose linked GitHub identity is that account |
-| An organization | An active owner of that GitHub organization, and only to an organization in Sentinel, not to a personal namespace |
+| The account that owns the organization's own App | Any administrator of the organization: who registered the App there controls the account |
+| Another personal account | The person whose linked GitHub identity is that account |
+| Another organization | An active owner of that GitHub organization, and only to an organization in Sentinel, not to a personal namespace |
 
-A platform administrator is exempt from this proof, but gives a reason and a recent step-up for an organization they do not belong to. An installation belongs to one organization at a time: [release it](sources.md#repositories-of-a-github-installation) before another binds it.
+A platform administrator is exempt from this proof, but gives a reason and a recent step-up for an organization they do not belong to. An installation belongs to one organization at a time. Whoever tries to connect one that is taken learns only that it cannot be connected here and to ask the administrator; the platform administrator finds the reason in the audit log.
 
 ## Webhooks
 
-GitHub delivers events from the internet to `https://YOUR-HOST/api/v1/hooks/github`. When `public_url` cannot be reached from there, the setup page says so, with the reason:
+Each App has its own address, `https://YOUR-HOST/api/v1/hooks/github/gha_…`, and what arrives there is checked against that App's secret only. An address of no App answers like a wrong signature. When GitHub cannot reach `public_url`, the setup page says so, with the reason:
 
 | Reason | Meaning |
 |---|---|
@@ -93,7 +109,24 @@ A token made for a pull request is good for that one repository. All other token
 
 The App's private key, client secret and webhook secret are in the database, sealed with `master.key`. They are part of a [backup](operate.md#back-up) only together with that key. No answer, log line, audit entry or diagnostic bundle contains them.
 
-An App made here cannot be replaced or deleted through the interface. To rotate its private key or webhook secret, change it on GitHub and configure the App with files. To go from files to an App made here, stop the controller, remove the three files and start it again.
+Removing an App forgets its credentials and disconnects what was installed through it: those repositories stop building until another App shows them again. The App stays on GitHub until its owner deletes it there.
+
+## From the machine
+
+For an App made by hand, for GitHub Enterprise Server, and to give an App a new private key or secret:
+
+```sh
+sudo sentinel admin github add --tenant acme < app.json     # without --tenant: shared by all that have none
+sudo sentinel admin github list
+sudo sentinel admin github remove --app gha_...
+```
+
+```json
+{"app_id": 1234, "private_key": "-----BEGIN RSA PRIVATE KEY-----\n…", "webhook_secret": "16 to 256 printable ASCII characters",
+ "client_id": "Iv23…", "client_secret": "…", "web_url": "https://github.example", "api_url": "https://github.example/api/v3"}
+```
+
+`webhook_secret`, the client pair (sign-in) and the two addresses (github.com) can be left out. The controller asks GitHub who the App is, so it has to be reachable. The answer names the `webhook_path` to enter on GitHub; the callback address for sign-in is `{public_url}/auth/github/callback`, the setup address `{public_url}/setup/github/installed`. Adding an App that is there already replaces all its credentials. Delete `app.json` afterwards.
 
 ## Failure modes and recovery
 
@@ -102,9 +135,10 @@ An App made here cannot be replaced or deleted through the interface. To rotate 
 | `404` after returning from GitHub | The attempt is older than 10 minutes, was used, or belongs to another session: start again |
 | `502 upstream_failed` while creating | GitHub may have made the App already. Delete it in its settings on GitHub, then start again |
 | `409`, reason `configured` | Someone else was faster. Delete the second App on GitHub |
-| `409`, reason `files` | A file in the data directory configures the App |
+| `409`, reason `not_connectable` | The account cannot be connected here. The audit log of the platform says why |
 | `403`, reason `link_github` | Link your GitHub account to your Sentinel account first |
 | `400` after asking to install | An owner of the GitHub organization has to approve the request; then bind it from the organization's settings |
+| An App is shown as not usable | `master.key` does not open its private key: [give it a new one](#from-the-machine). Only what comes through this App waits |
 | The controller does not start: `master.key` is missing or does not match | Restore the key, or a backup made before the App was created |
 
 ## HTTP contract
@@ -113,10 +147,13 @@ Paths are under `/api/v1`. All need a browser session, not an API credential; a 
 
 | Route | Body | Answer |
 |---|---|---|
-| `GET /github/app` | | `{configured, source, app: {id, slug, name, html_url, owner}, public_url, webhook_url, webhook_reachable, reason, can_create, create_refusal, install_url}`. `source` is `files`, `manifest` or `null`. Only a platform administrator sees the two addresses and `create_refusal` (`files`, `configured`, `no_public_url`, `public_url_has_path`, `no_master_key`, `forbidden`) |
-| `POST /github/app/manifest` | `{"owner": {"kind": "user"}}` or `{"owner": {"kind": "organization", "login"}}`, optional `public` | `{action_url, manifest, state, expires_ms}`. The page posts a form with the field `manifest` to `action_url` |
-| `POST /github/app/conversion` | `{code, state}`, optional `tenant`, `reason` | `{app, install_url}` |
+| `GET /tenants/{slug}/github/app` | | Member: `{app: {id, github_id, slug, name, html_url, owner, shared, usable}, public_url, webhook_url, webhook_reachable, reason, can_create, create_refusal, install_url}`, `app` null when there is none. Only an administrator sees the two addresses and `create_refusal` (`configured`, `no_public_url`, `public_url_has_path`, `no_master_key`, `forbidden`). `shared` means that every organization that shares the App sees its name and owner |
+| `POST /tenants/{slug}/github/app/manifest` | `{"owner": {"kind": "organization", "login"}}` or `{"owner": {"kind": "user"}}`, optional `public` (default no), `reason` | `{action_url, manifest, state, expires_ms}`. The page posts a form with the field `manifest` to `action_url` |
+| `DELETE /tenants/{slug}/github/app` | optional `{reason}` | `{removed, html_url}`: the organization's own App only |
+| `GET\|DELETE /github/app`, `POST /github/app/manifest` | as above, `public` by default | The same for the shared App. Platform administrators |
+| `GET /github/apps` | | `{apps}`: every App with its `organization`. Platform administrators |
+| `POST /github/app/conversion` | `{code, state}` | `{app, install_url}`. The state says whose App it is |
 | `POST /tenants/{slug}/github/installation-url` | `{}` or `{reason}` | `{install_url, expires_ms}` |
-| `POST /github/app/installation` | `{installation_id, state, setup_action}` | `{tenant, account}`; `403` with `foreign_installation`, `cross_account`, `not_org_owner`, `link_github` or `tenant_mismatch`; `409` with `bound_elsewhere` or `not_configured` |
+| `POST /github/app/installation` | `{installation_id, state, setup_action}` | `{tenant, account}`; `403` with `foreign_installation`, `cross_account`, `not_org_owner`, `link_github` or `tenant_mismatch`; `409` with `not_connectable` or `not_configured` |
 
-GitHub returns the browser to `/setup/github/created` and `/setup/github/installed` in the web interface, which make the last two kinds of call.
+GitHub returns the browser to `/setup/github/created` and `/setup/github/installed` in the web interface, which call the conversion and the installation route.

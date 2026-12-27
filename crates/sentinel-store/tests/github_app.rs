@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use sentinel_auth::{sealed::Key, secret::Secret};
 use sentinel_core::{
-    SessionId, TenantId, UnixMillis, UserId,
+    GithubAppId, SessionId, TenantId, UnixMillis, UserId,
     auth::{Namespace, Permissions as P, Principal, Role},
 };
 use sentinel_store::{
@@ -57,7 +57,17 @@ fn mint_at(f: &Fixture, purpose: Purpose, user: UserId, session: SessionId, ms: 
     });
     f.store
         .writer()
-        .write(move |tx| github_app::mint(tx, purpose, user, session, tenant, at(ms)))
+        .write(move |tx| {
+            github_app::mint(
+                tx,
+                purpose,
+                github_app::stand_in_id(),
+                user,
+                session,
+                tenant,
+                at(ms),
+            )
+        })
         .unwrap()
         .0
 }
@@ -233,13 +243,15 @@ const WEBHOOK_SECRET: &str = "webhook-secret-canary-0123456789";
 
 fn public(app_id: u64) -> github_app::Public {
     github_app::Public {
+        web_url: "https://github.com".into(),
+        api_url: "https://api.github.com".into(),
         app_id,
         slug: "acme-ci".into(),
         name: "Acme CI".into(),
         owner: "acme".into(),
         owner_id: 99,
         html_url: "https://github.com/apps/acme-ci".into(),
-        client_id: "Iv1.acme".into(),
+        client_id: Some("Iv1.acme".into()),
     }
 }
 
@@ -248,22 +260,25 @@ fn the_app_is_stored_once_sealed_and_opens_only_under_its_own_context() {
     let f = fixture();
     let key = Arc::new(key(f.dir.path()));
     let root = f.root;
+    let id = GithubAppId::new();
     let store_app = |key: &Key| {
-        let sealed = github_app::seal(key, 7, PEM, CLIENT_SECRET, Some(WEBHOOK_SECRET));
-        f.store
-            .writer()
-            .write(move |tx| github_app::store(tx, &public(7), &sealed, root, at(10)))
+        let sealed = github_app::seal(key, id, 7, PEM, Some(CLIENT_SECRET), Some(WEBHOOK_SECRET));
+        f.store.writer().write(move |tx| {
+            github_app::store(tx, id, None, &public(7), &sealed, Some(root), at(10))
+        })
     };
     store_app(&key).unwrap();
     assert!(matches!(store_app(&key), Err(Error::Conflict)));
-    let loaded = f
-        .store
-        .read(|c| github_app::load(c, &key))
-        .unwrap()
-        .unwrap();
+    let load = |store: &Store, key: &Key| {
+        store
+            .read(|c| github_app::load(c, key, github_app::facts(c, id)?.unwrap()))
+            .unwrap()
+    };
+    let loaded = load(&f.store, &key);
+    assert_eq!(loaded.unopened, 0);
     assert_eq!(
-        (loaded.pem.as_str(), loaded.client_secret.as_str()),
-        (PEM, CLIENT_SECRET)
+        (loaded.pem.as_deref(), loaded.client_secret.as_deref()),
+        (Some(PEM), Some(CLIENT_SECRET))
     );
     assert_eq!(loaded.webhook_secret.as_deref(), Some(WEBHOOK_SECRET));
     assert!(!format!("{loaded:?}").contains("canary"));
@@ -296,16 +311,24 @@ fn the_app_is_stored_once_sealed_and_opens_only_under_its_own_context() {
     conn.execute_batch("DROP TRIGGER github_app_update")
         .unwrap();
     conn.execute(
-        "UPDATE github_app SET sealed_client_secret = sealed_key",
+        "UPDATE github_apps SET sealed_client_secret = sealed_key",
         [],
     )
     .unwrap();
     let store = Store::open(&path, Durability::Normal).unwrap();
-    assert!(store.read(|c| github_app::load(c, &key)).is_err());
+    let loaded = load(&store, &key);
+    assert_eq!(loaded.client_secret, None);
+    assert_eq!(loaded.pem.as_deref(), Some(PEM), "the rest still opens");
+    assert_eq!(loaded.unopened, 1);
+    let other = f.dir.path().join("other.key");
+    Key::create(&other).unwrap();
+    let other = Key::load(&other).unwrap();
+    assert_eq!(load(&store, &other).unopened, 3);
     assert!(
         store
-            .read(|c| sentinel_store::reseal::verify_key(c, &key))
-            .is_err()
+            .read(|c| sentinel_store::reseal::verify_key(c, &other))
+            .is_err(),
+        "a key that opens nothing at all is the wrong one"
     );
 }
 
@@ -314,11 +337,12 @@ fn the_app_identity_is_immutable_and_reseal_moves_it_to_the_active_key() {
     let f = fixture();
     let key_path = f.dir.path().join("master.key");
     let first = key(f.dir.path());
-    let sealed = github_app::seal(&first, 7, PEM, CLIENT_SECRET, None);
+    let id = GithubAppId::new();
+    let sealed = github_app::seal(&first, id, 7, PEM, Some(CLIENT_SECRET), None);
     let root = f.root;
     f.store
         .writer()
-        .write(move |tx| github_app::store(tx, &public(7), &sealed, root, at(10)))
+        .write(move |tx| github_app::store(tx, id, None, &public(7), &sealed, Some(root), at(10)))
         .unwrap();
     Key::rotate(&key_path, &f.dir.path().join("old.key")).unwrap();
     let rotated = Arc::new(Key::load(&key_path).unwrap());
@@ -338,10 +362,9 @@ fn the_app_identity_is_immutable_and_reseal_moves_it_to_the_active_key() {
     );
     let loaded = f
         .store
-        .read(|c| github_app::load(c, &rotated))
-        .unwrap()
+        .read(|c| github_app::load(c, &rotated, github_app::facts(c, id)?.unwrap()))
         .unwrap();
-    assert_eq!(loaded.client_secret, CLIENT_SECRET);
+    assert_eq!(loaded.client_secret.as_deref(), Some(CLIENT_SECRET));
     assert!(loaded.webhook_secret.is_none());
     let ids = f.store.read(sentinel_store::reseal::key_ids).unwrap();
     assert_eq!(
@@ -349,9 +372,9 @@ fn the_app_identity_is_immutable_and_reseal_moves_it_to_the_active_key() {
         vec![rotated.active_id()]
     );
     for statement in [
-        "UPDATE github_app SET slug = 'other'",
-        "UPDATE github_app SET app_id = 8",
-        "UPDATE github_app SET sealed_key = x'0100'",
+        "UPDATE github_apps SET owner_id = 1, app_id = 9",
+        "UPDATE github_apps SET app_id = 8",
+        "UPDATE github_apps SET sealed_key = x'0100'",
     ] {
         assert!(
             f.store
@@ -400,9 +423,10 @@ fn an_installation_binds_once_to_a_matching_tenant() {
     let mine = tenant(&f, "root-home", NamespaceKind::Personal(f.root));
     let admin = Principal::new(f.root, P::ALL, None, None);
     let bind = |tenant: TenantId, installation: Observed<'static>| {
-        f.store
-            .writer()
-            .write(move |tx| github_app::bind(tx, admin, tenant, &installation, at(50)))
+        f.store.writer().write(move |tx| {
+            let app = github_app::stand_in(tx)?;
+            github_app::bind(tx, admin, app, tenant, &installation, at(50))
+        })
     };
     assert!(
         matches!(bind(mine, observed(1, false)), Err(Error::Forbidden)),
@@ -452,6 +476,7 @@ fn an_installation_binds_once_to_a_matching_tenant() {
         f.store.writer().write(move |tx| github_app::bind(
             tx,
             stranger,
+            github_app::stand_in_id(),
             other,
             &observed(3, false),
             at(60)

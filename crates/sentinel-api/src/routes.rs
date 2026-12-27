@@ -468,7 +468,7 @@ pub(crate) fn route(
                 !state.stop.load(Ordering::Acquire) && sentinel_core::vital::ended().is_none();
             Ok(Reply::Json(
                 if whole { 200 } else { 503 },
-                json!({ "ok": whole, "github_sign_in": state.github.get().is_some() }),
+                json!({ "ok": whole, "github_sign_in": state.github.shared_start().is_some() }),
                 Vec::new(),
             ))
         }
@@ -476,7 +476,7 @@ pub(crate) fn route(
         ("POST", ["mcp"]) => crate::mcp::post(state, request),
         ("GET", ["mcp"]) => crate::mcp::get(state, request),
         ("DELETE", ["mcp"]) => crate::mcp::delete(state, request),
-        ("POST", ["api", "v1", "hooks", "github"]) => github_hook(state, request),
+        ("POST", ["api", "v1", "hooks", "github", app]) => github_hook(state, request, app),
         ("POST", ["api", "v1", "intake", repo]) => generic_intake(state, request, repo),
         ("POST", ["api", "v1", "login"]) => login(state, request),
         ("POST", ["api", "v1", "logout"]) => logout(state, request),
@@ -1003,18 +1003,27 @@ fn wake_intake(state: &State, duplicate: bool) {
     }
 }
 
-fn github_hook(state: &State, request: &mut Request) -> Route {
-    let Some(secret) = state.github_webhook_secret.get().map(|s| &**s) else {
-        return Err(err(ErrorCode::NotFound, "no such route"));
-    };
+/// A delivery to one App's own address: only that App's secret is tried. An address of no App answers like a wrong
+/// signature, so nobody learns which Apps there are.
+fn github_hook(state: &State, request: &mut Request, app: &str) -> Route {
     let event =
         bounded_header(request, sentinel_github::webhook::EVENT_HEADER, 64).unwrap_or_default();
     let delivery = bounded_header(request, sentinel_github::webhook::DELIVERY_HEADER, 128);
     let signature = bounded_header(request, sentinel_github::webhook::SIGNATURE_HEADER, 128);
     let body = public_body_limit(request, MAX_WEBHOOK_BODY_BYTES)?;
+    let app = app
+        .parse()
+        .ok()
+        .and_then(|app| state.github_app.apps().get(app));
+    let Some((app, secret)) = app
+        .as_ref()
+        .and_then(|app| Some((app.id, app.webhook_secret.as_deref()?)))
+    else {
+        return Err(intake_error(ingest::Error::Unauthenticated));
+    };
     let outcome = ingest::github(
         &state.store,
-        secret,
+        (app, secret),
         &event,
         delivery.as_deref(),
         signature.as_deref(),

@@ -305,9 +305,11 @@ fn fixture() -> Fixture {
                 "app",
                 now,
             )?;
+            sentinel_store::github_app::stand_in(tx)?;
             let installation = sources_forge::refresh(
                 tx,
                 Snapshot {
+                    app: sentinel_store::github_app::stand_in_id(),
                     external_id: INSTALLATION,
                     account_id: ACCOUNT,
                     login: "account",
@@ -356,7 +358,10 @@ fn fixture() -> Fixture {
 fn start(f: &Fixture, notices: Arc<Mutex<Vec<String>>>) -> Reconcile {
     Reconcile::start(
         Arc::clone(&f.store),
-        Arc::clone(&f.app),
+        sentinel_github::apps::Apps::only(
+            sentinel_store::github_app::stand_in_id(),
+            Arc::clone(&f.app),
+        ),
         Config {
             idle: Duration::from_millis(20),
             ..Config::default()
@@ -560,9 +565,9 @@ fn an_installation_that_cannot_be_read_is_retried_later_and_starves_nobody() {
         .write(|tx| {
             // Its number is not one, so its pass fails on the row's content, not on the database.
             tx.execute(
-                "INSERT INTO installations(id, provider, external_id, account_login, first_seen_ms)
-                 VALUES (randomblob(16), 'github', 'not a number', 'broken', 1)",
-                [],
+                "INSERT INTO installations(id, app_id, external_id, account_login, first_seen_ms)
+                 VALUES (randomblob(16), ?1, 'not a number', 'broken', 1)",
+                [sentinel_store::github_app::stand_in_id().as_bytes()],
             )?;
             tx.execute(
                 "INSERT INTO github_refresh(id, next_ms)
@@ -592,7 +597,10 @@ fn a_lane_with_nothing_due_wakes_for_a_commit_without_polling() {
         let notices = Arc::clone(&notices);
         Reconcile::start(
             Arc::clone(&f.store),
-            Arc::clone(&f.app),
+            sentinel_github::apps::Apps::only(
+                sentinel_store::github_app::stand_in_id(),
+                Arc::clone(&f.app),
+            ),
             Config {
                 idle: Duration::from_secs(120),
                 ..Config::default()

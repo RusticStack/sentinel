@@ -12,9 +12,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use sentinel_core::UnixMillis;
+use sentinel_core::{InstallationId, UnixMillis};
 use sentinel_github::{
     app::{Answer, App, OrgRole, Token},
+    apps::Apps,
     checks::repository_path,
 };
 use sentinel_store::{
@@ -71,7 +72,7 @@ pub struct Members {
 impl Members {
     pub fn start(
         store: Arc<Store>,
-        app: Arc<App>,
+        apps: Apps,
         config: Config,
         notice: impl Fn(&Notice) + Send + Sync + 'static,
     ) -> Members {
@@ -83,7 +84,7 @@ impl Members {
             sentinel_core::vital::spawn("sentinel-github-members", move || {
                 let mut worker = Worker {
                     store,
-                    app,
+                    apps,
                     sessions: HashMap::new(),
                     paused: HashMap::new(),
                 };
@@ -121,9 +122,9 @@ struct Session {
 
 struct Worker {
     store: Arc<Store>,
-    app: Arc<App>,
-    sessions: HashMap<u64, Session>,
-    paused: HashMap<u64, i64>,
+    apps: Apps,
+    sessions: HashMap<InstallationId, Session>,
+    paused: HashMap<InstallationId, i64>,
 }
 
 const STORE: &str = "store";
@@ -271,19 +272,17 @@ impl Worker {
         if target.unusable {
             return Err(None);
         }
-        if let Some(until) = self.paused.get(&target.installation).copied() {
+        if let Some(until) = self.paused.get(&target.id).copied() {
             if until > now.0 {
                 return Err(Some(until - now.0));
             }
-            self.paused.remove(&target.installation);
+            self.paused.remove(&target.id);
         }
-        let app = Arc::clone(&self.app);
+        let app = self.apps.app(target.app).ok_or(None)?;
         let outcome = self.ask(&app, target, github_id, now);
         if let Err(Some(wait_ms)) = outcome {
-            self.paused.insert(
-                target.installation,
-                now.0.saturating_add(wait_ms.min(MAX_PAUSE_MS)),
-            );
+            self.paused
+                .insert(target.id, now.0.saturating_add(wait_ms.min(MAX_PAUSE_MS)));
         }
         outcome
     }
@@ -403,7 +402,7 @@ impl Worker {
         let fresh = match app.installation_status(target.installation, now.0) {
             Ok(Some(installed)) => installed,
             other => {
-                self.sessions.remove(&target.installation);
+                self.sessions.remove(&target.id);
                 return Err(other.err().as_ref().and_then(pause));
             }
         };
@@ -411,10 +410,10 @@ impl Worker {
             && fresh.account_id == target.org_id
             && self
                 .sessions
-                .get(&target.installation)
+                .get(&target.id)
                 .is_some_and(|s| s.org_login == fresh.login);
         if !same {
-            self.sessions.remove(&target.installation);
+            self.sessions.remove(&target.id);
             return Err(None);
         }
         Ok(())
@@ -428,7 +427,7 @@ impl Worker {
     ) -> Result<&Session, Option<i64>> {
         let fresh_enough = self
             .sessions
-            .get(&target.installation)
+            .get(&target.id)
             .is_some_and(|s| s.token.expires_ms > now.0 + TOKEN_MARGIN_MS);
         if !fresh_enough {
             let installed = match app.installation_status(target.installation, now.0) {
@@ -437,7 +436,7 @@ impl Worker {
                 Err(error) => return Err(pause(&error)),
             };
             if installed.personal || installed.account_id != target.org_id {
-                self.sessions.remove(&target.installation);
+                self.sessions.remove(&target.id);
                 return Err(None);
             }
             let token = match app.membership_token(&installed, now.0) {
@@ -446,7 +445,7 @@ impl Worker {
             };
             self.sessions.retain(|_, s| s.token.expires_ms > now.0);
             if self.sessions.len() >= MAX_CACHED
-                && !self.sessions.contains_key(&target.installation)
+                && !self.sessions.contains_key(&target.id)
                 && let Some(oldest) = self
                     .sessions
                     .iter()
@@ -456,7 +455,7 @@ impl Worker {
                 self.sessions.remove(&oldest);
             }
             self.sessions.insert(
-                target.installation,
+                target.id,
                 Session {
                     token,
                     org_login: installed.login,
@@ -464,7 +463,7 @@ impl Worker {
                 },
             );
         }
-        self.sessions.get(&target.installation).ok_or(None)
+        self.sessions.get(&target.id).ok_or(None)
     }
 }
 

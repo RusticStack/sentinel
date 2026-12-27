@@ -154,9 +154,11 @@ fn deployment_with(writes: WritePermissions) -> Deployment {
             let slug = Namespace::parse("acme").unwrap();
             auth::create_namespace(tx, owner, tenant, slug, NamespaceKind::Organization, now)?;
             auth::set_membership(tx, owner, tenant, root, Role::TenantAdmin)?;
+            sentinel_store::github_app::stand_in(tx)?;
             let installation = sources_forge::refresh(
                 tx,
                 sources_forge::Snapshot {
+                    app: sentinel_store::github_app::stand_in_id(),
                     external_id: INSTALLATION,
                     account_id: ACCOUNT,
                     login: "account",
@@ -212,7 +214,10 @@ fn deployment_with(writes: WritePermissions) -> Deployment {
         Resolver::new(
             Arc::clone(&store),
             Some(Arc::new(key(dir.path()))),
-            Some(Arc::clone(&app)),
+            sentinel_github::apps::Apps::only(
+                sentinel_store::github_app::stand_in_id(),
+                Arc::clone(&app),
+            ),
             Arc::new(Remotes(Arc::clone(&shown))),
             Arc::new(NoRefs),
             dir.path().join("work"),
@@ -232,19 +237,18 @@ fn deployment_with(writes: WritePermissions) -> Deployment {
             controller: controller.handle(),
             secret_key: Some(Arc::new(key(dir.path()))),
             sessions: local_auth::Policy::default(),
-            github_webhook_secret: None,
             intake: None,
             public_url: None,
-            github_sign_in: None,
             trusted_proxies: sentinel_api::TrustedProxy::loopback(),
         },
         sentinel_api::Options {
             github_app: sentinel_api::GithubAppSetup {
                 web_url: github.base(),
                 api_url: github.base(),
-                sign_in_endpoints: github.endpoints(),
-                current: Some(app).into(),
-                source: Some(sentinel_api::AppSource::Files),
+                apps: sentinel_github::apps::Apps::only(
+                    sentinel_store::github_app::stand_in_id(),
+                    app,
+                ),
                 on_activate: None,
             },
             sources: Some(sentinel_api::Sources(Arc::clone(&resolver))),
@@ -398,7 +402,7 @@ impl Deployment {
         let hex: String = tag.as_ref().iter().map(|b| format!("{b:02x}")).collect();
         let accepted = sentinel_intake::ingest::github(
             store,
-            secret,
+            (sentinel_store::github_app::stand_in_id(), secret),
             "push",
             Some(&format!("push-{commit}-{id}")),
             Some(&format!("sha256={hex}")),

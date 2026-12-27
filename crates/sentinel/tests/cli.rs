@@ -290,18 +290,11 @@ mod linux {
             None,
             "[workers] address",
         );
-        for (name, expected) in [
-            ("master.key", "master.key"),
-            ("github-app.json", "github-app.json"),
-            ("github-webhook.json", "github-webhook.json"),
-        ] {
-            let path = data.join(name);
-            fs::write(&path, "not valid").unwrap();
-            fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600))
-                .unwrap();
-            refused("", None, expected);
-            fs::remove_file(&path).unwrap();
-        }
+        let path = data.join("master.key");
+        fs::write(&path, "not valid").unwrap();
+        fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+        refused("", None, "master.key");
+        fs::remove_file(&path).unwrap();
     }
 
     #[cfg(feature = "server")]
@@ -1725,10 +1718,8 @@ mod artifact_upload {
             objects: Arc::clone(&objects),
             controller: controller.handle(),
             sessions: local_auth::Policy::default(),
-            github_webhook_secret: None,
             intake: None,
             public_url: None,
-            github_sign_in: None,
             trusted_proxies: sentinel_api::TrustedProxy::loopback(),
             secret_key: None,
         })

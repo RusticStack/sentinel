@@ -30,13 +30,7 @@ pub const FORMAT: &str = "sentinel.backup/1";
 const METADATA: &str = "metadata.sqlite";
 const MANIFEST: &str = "backup.json";
 const CONFIG_DIR: &str = "config";
-pub const CONFIG_FILES: &[&str] = &[
-    "controller.crt",
-    "controller.key",
-    "github-app.json",
-    "github-webhook.json",
-    "github-sign-in.json",
-];
+pub const CONFIG_FILES: &[&str] = &["controller.crt", "controller.key"];
 const CHUNK: usize = 1 << 20;
 /// Object rows read from the snapshot before their files are copied, so a large tenant's rows are never all in memory.
 const OBJECT_BATCH: usize = 4_096;

@@ -10,7 +10,9 @@ use std::{
     time::Duration,
 };
 
-use sentinel_core::{Labelled, RepoId, RunnerClass, RunnerLeaseId, TenantId, UnixMillis, WorkerId};
+use sentinel_core::{
+    InstallationId, Labelled, RepoId, RunnerClass, RunnerLeaseId, TenantId, UnixMillis, WorkerId,
+};
 use sentinel_github::{
     app::{App, Token},
     runner::{Job, Scope, Standing, Status, Unregistered},
@@ -236,7 +238,7 @@ struct Access {
 /// Why there is none.
 #[derive(PartialEq, Eq)]
 enum Denied {
-    /// The App is not set up yet, the repository is backing off, or GitHub gave no token.
+    /// The App's key does not open, the repository is backing off, or GitHub gave no token.
     Wait,
     /// Nothing can act for the repository any more.
     Unbound,
@@ -261,7 +263,8 @@ struct Runners {
     /// The classes and the runner group in force since this round began.
     classes: Vec<RunnerClass>,
     group: u64,
-    tokens: HashMap<RepoId, Arc<Token>>,
+    /// A token is of one installation: a repository that moved to another needs a new one.
+    tokens: HashMap<RepoId, (InstallationId, Arc<Token>)>,
     /// Repositories whose GitHub calls fail: until when they are left alone, and the pause that was.
     failing: HashMap<RepoId, (i64, i64)>,
     /// Leases that are over and whose worker has been told so. A worker's own list repeats a lost stop.
@@ -337,10 +340,6 @@ impl Runners {
         {
             return Err(Denied::Wait);
         }
-        let Some(app) = inner.source_app() else {
-            self.warn("runner_app_missing");
-            return Err(Denied::Wait);
-        };
         let binding = match inner.store.read(move |c| leases::binding(c, tenant, repo)) {
             Ok(Some(binding)) => binding,
             Ok(None) => {
@@ -352,10 +351,17 @@ impl Runners {
                 return Err(Denied::Wait);
             }
         };
+        // This repository alone waits: those of another App go on.
+        let Some(app) = inner.source_apps().app(binding.app) else {
+            self.unavailable(repo, None, now);
+            return Err(Denied::Wait);
+        };
         let wall = UnixMillis::now().0;
         self.tokens
-            .retain(|_, token| token.expires_ms > wall + TOKEN_MARGIN_MS);
-        if let Some(token) = self.tokens.get(&repo) {
+            .retain(|_, (_, token)| token.expires_ms > wall + TOKEN_MARGIN_MS);
+        if let Some((installation, token)) = self.tokens.get(&repo)
+            && *installation == binding.id
+        {
             let token = Arc::clone(token);
             return Ok(Access {
                 app,
@@ -376,7 +382,7 @@ impl Runners {
         ) {
             Ok(token) => {
                 let token = Arc::new(token);
-                self.tokens.insert(repo, Arc::clone(&token));
+                self.tokens.insert(repo, (binding.id, Arc::clone(&token)));
                 Ok(Access {
                     app,
                     binding,

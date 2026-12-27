@@ -40,12 +40,11 @@ pub(super) fn my_tenants(state: &State, request: &crate::http::Request) -> Route
     auth::require_scope(&who, Scopes::RUNS_READ)?;
     let choices = state
         .store
-        .read(|c| consent_choices(c, who.user))
+        .read(|c| consent_choices(c, who.principal))
         .map_err(store_error)?;
     ok(json!({
         "tenants": choices
             .iter()
-            .filter(|c| who.principal.tenant.is_none_or(|t| t == c.tenant))
             .map(|c| json!({
                 "slug": c.slug,
                 "role": match c.role {
