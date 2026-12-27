@@ -23,7 +23,7 @@ macro_rules! columns {
     () => {
         "id, tenant_id, repo_id, run_id, delivery_id, scope, name, head_sha,
     external_id, status, conclusion, title, summary, check_run_id, seq, published_seq, state, reason,
-    check_suite_id, create_seq"
+    check_suite_id, create_seq, waits"
     };
 }
 const COLUMNS: &str = columns!();
@@ -165,6 +165,9 @@ pub struct Publication {
     pub published_seq: i64,
     pub state: State,
     pub reason: Option<String>,
+    /// Why no worker can run the job, as the check now says it on GitHub: `None` when that was never sent for this state
+    /// of the job, empty once it was taken back.
+    pub waits: Option<String>,
 }
 
 #[derive(Debug, Default)]
@@ -269,18 +272,52 @@ fn job_content(
     }
 }
 
-/// Lets the check of a waiting job say what no worker has, when that is why it waits. Read when the check is sent: the
-/// row stays as it is, and the next state of the job replaces the words. The check may be public, so it names no worker.
-pub fn say_why(conn: &Connection, publication: &mut Publication) -> Result<()> {
+pub const NO_WORKER_FITS: &str = "No worker fits";
+
+/// What the check of a waiting job says when no worker can run it. The check may be public, so it names no worker.
+pub fn why(conn: &Connection, publication: &Publication) -> Result<Option<String>> {
     if publication.status != Status::Queued {
-        return Ok(());
+        return Ok(None);
     }
     let Ok(job) = publication.scope.parse::<JobId>() else {
+        return Ok(None);
+    };
+    Ok(
+        crate::dispatch::never_fits(conn, publication.tenant, job)?.map(|(name, reason)| {
+            format!("{name} is waiting: {}", reason.public_text())
+                .chars()
+                .take(MAX_SUMMARY_CHARS)
+                .collect()
+        }),
+    )
+}
+
+/// Records, with [`published`], what the check of a waiting job now says of the workers. While that is not empty, a change
+/// of the workers makes the row due again (the triggers `check_waits_*`). One that came while the check was being sent is
+/// seen here.
+pub fn waits_said(
+    tx: &Transaction<'_>,
+    id: CheckId,
+    seq: i64,
+    waits: &str,
+    now: UnixMillis,
+) -> Result<()> {
+    let said = tx
+        .prepare_cached("UPDATE check_publications SET waits = ?3 WHERE id = ?1 AND seq = ?2")?
+        .execute(params![id.as_bytes(), seq, waits])?;
+    if said == 0 || waits.is_empty() {
+        return Ok(());
+    }
+    let Some(publication) = get(tx, id)? else {
         return Ok(());
     };
-    if let Some((name, reason)) = crate::dispatch::never_fits(conn, publication.tenant, job)? {
-        publication.title = "No worker fits".into();
-        publication.summary = format!("{name} is waiting: {}", reason.public_text());
+    if why(tx, &publication)?.as_deref() != Some(waits) {
+        tx.prepare_cached(
+            "UPDATE check_publications SET seq = seq + 1, state = 0, attempts = 0,
+                next_attempt_ms = NULL, settled_ms = NULL, updated_ms = ?2
+             WHERE id = ?1",
+        )?
+        .execute(params![id.as_bytes(), now.0])?;
     }
     Ok(())
 }
@@ -409,7 +446,7 @@ fn upsert(tx: &Transaction<'_>, draft: Draft<'_>, now: UnixMillis) -> Result<()>
                 AND check_publications.seq IN (check_publications.published_seq, check_publications.create_seq)
                 THEN NULL ELSE check_publications.create_seq END,
             seq = check_publications.seq + 1, state = 0, reason = NULL, attempts = 0,
-            next_attempt_ms = NULL, settled_ms = NULL, updated_ms = excluded.updated_ms
+            next_attempt_ms = NULL, settled_ms = NULL, waits = NULL, updated_ms = excluded.updated_ms
          WHERE check_publications.state = 2
             OR check_publications.status IS NOT excluded.status
             OR check_publications.conclusion IS NOT excluded.conclusion
@@ -823,6 +860,7 @@ type Fields = (
     Option<String>,
     Option<i64>,
     Option<i64>,
+    Option<String>,
 );
 
 fn decode_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Fields> {
@@ -847,6 +885,7 @@ fn decode_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Fields> {
         r.get(17)?,
         r.get(18)?,
         r.get(19)?,
+        r.get(20)?,
     ))
 }
 
@@ -872,6 +911,7 @@ fn decode(row: Fields) -> Result<Publication> {
         reason,
         check_suite_id,
         create_seq,
+        waits,
     ) = row;
     Ok(Publication {
         id: CheckId::from_bytes(id).map_err(|_| Error::Corrupt("check id"))?,
@@ -901,6 +941,7 @@ fn decode(row: Fields) -> Result<Publication> {
         published_seq,
         state: State::decode(state).ok_or(Error::Corrupt("check state"))?,
         reason,
+        waits,
     })
 }
 
@@ -1103,4 +1144,27 @@ pub fn refused(
         return Err(Error::Conflict);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_change_of_a_worker_finds_the_checks_it_concerns_by_index() {
+        // The search of the triggers check_waits_*.
+        const SQL: &str = "SELECT id FROM check_publications WHERE tenant_id = ?1
+              AND state = 1 AND status = 'queued' AND waits != '' LIMIT 500";
+        let mut conn = Connection::open_in_memory().unwrap();
+        crate::migrate(&mut conn).unwrap();
+        let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {SQL}")).unwrap();
+        let values = vec![rusqlite::types::Value::Null; stmt.parameter_count()];
+        let plan: Vec<String> = stmt
+            .query_map(rusqlite::params_from_iter(values), |r| r.get(3))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(plan.len(), 1, "{plan:?}");
+        assert!(plan[0].contains("check_publications_waits"), "{plan:?}");
+    }
 }
