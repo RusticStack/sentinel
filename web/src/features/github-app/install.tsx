@@ -1,14 +1,25 @@
 "use client";
 import { useState } from "react";
 import { explain, post } from "@/api/browser";
+import type { Installation } from "@/api/sources";
 import type { Tenant } from "@/api/types";
-import { tooMany } from "@/lib/format";
+import { BusyButton } from "@/components/form/busy-button";
+import { FormProblem } from "@/components/form/form-problem";
+import { withStepUp } from "@/components/form/step-up";
+import { buttonVariants } from "@/components/ui/button";
+import { Link } from "@/components/ui/link";
+import { count, tooMany } from "@/lib/format";
 import { INSTALL_REFUSAL, isGithubUrl } from "@/lib/github-app";
-import { Button } from "@/ui/button";
-import { FormProblem } from "@/ui/form";
-import { withStepUp } from "@/ui/step-up";
+import { addRepositoriesHref } from "@/lib/places";
 
-export function Install({ organizations }: { organizations: Tenant[] }) {
+export interface Connectable {
+  slug: string;
+  kind: Tenant["kind"];
+  /** Null when this could not be read. */
+  installations: Installation[] | null;
+}
+
+export function Install({ organizations }: { organizations: Connectable[] }) {
   const [going, setGoing] = useState<string | null>(null);
   const [problem, setProblem] = useState<string | null>(null);
 
@@ -24,23 +35,56 @@ export function Install({ organizations }: { organizations: Tenant[] }) {
   }
 
   if (!organizations.length) return <p>You administer no organization. Ask an administrator of yours to connect it.</p>;
+  const none = organizations.every(({ installations }) => !installations?.length);
   return (
     <>
-      <ul className="border-t border-edge">
-        {organizations.map(({ slug, kind }) => (
-          <li key={slug} className="flex flex-wrap items-center gap-x-6 gap-y-2 border-b border-line py-2.5">
-            <p className="min-w-0 flex-1 basis-40">
-              <span className="font-semibold break-words">{slug}</span>
-              {kind === "personal" ? <span className="block text-small text-quiet">Your personal namespace, for your own GitHub account</span> : null}
-            </p>
-            <Button busy={going !== null} onClick={() => install(slug)}>
-              {going === slug ? "Going to GitHub…" : "Install on GitHub"}
-              <span className="sr-only"> for {slug}</span>
-            </Button>
-          </li>
-        ))}
+      <ul className="border-t">
+        {organizations.map(({ slug, kind, installations }, i) => {
+          const connected = installations?.length;
+          return (
+            <li key={slug} className="flex flex-wrap items-center gap-x-6 gap-y-2 border-b py-2.5">
+              <div className="min-w-0 flex-1 basis-56">
+                <p className="font-medium wrap-anywhere">{slug}</p>
+                {connected ? (
+                  installations.map((each) => <State key={each.id} of={each} />)
+                ) : (
+                  <p className="text-muted-foreground">{installations ? (kind === "personal" ? "Your own namespace, for your GitHub account" : "Not connected") : "Its connections could not be read"}</p>
+                )}
+              </div>
+              <div className="flex gap-2 max-sm:flex-row-reverse">
+              {connected ? (
+                <Link href={addRepositoriesHref(slug)} className={buttonVariants()}>
+                  Add repositories<span className="sr-only"> to {slug}</span>
+                </Link>
+              ) : null}
+              <BusyButton variant={connected ? "ghost" : none && i === 0 ? "primary" : "secondary"} busy={going !== null} onClick={() => install(slug)}>
+                {going === slug ? "Going to GitHub…" : connected ? "Another account" : "Install on GitHub"}
+                <span className="sr-only"> for {slug}</span>
+              </BusyButton>
+              </div>
+            </li>
+          );
+        })}
       </ul>
       <FormProblem>{problem}</FormProblem>
     </>
+  );
+}
+
+function State({ of: { account, state, repositories, settings_url } }: { of: Installation }) {
+  if (state === "active") {
+    return (
+      <p className="text-muted-foreground">
+        {account} on GitHub, {repositories ? `${count(repositories, "repository", "repositories")} added` : "no repository added yet"}
+      </p>
+    );
+  }
+  return (
+    <p className="text-warn">
+      {account} on GitHub {state === "suspended" ? "has suspended the App" : "has not accepted its new permissions"}.{" "}
+      <a href={settings_url} className="underline">
+        Open it on GitHub
+      </a>
+    </p>
   );
 }

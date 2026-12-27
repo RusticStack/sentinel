@@ -38,7 +38,6 @@ const FRESH_MS = 10_000;
 const ORGANIZATION = [
   ["", "Overview"],
   ["repositories", "Repositories"],
-  ["sync", "Sync"],
   ["members", "Members"],
   ["invitations", "Invitations"],
   ["service-accounts", "Service accounts"],
