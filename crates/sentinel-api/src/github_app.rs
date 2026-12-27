@@ -680,6 +680,14 @@ fn mint_install(
     reason: Option<&str>,
 ) -> Result<(String, UnixMillis), ApiError> {
     let runtime = &state.github_app;
+    // Before GitHub is asked for the caller; judged again where the state is written.
+    state
+        .store
+        .read(|c| {
+            let tenant = authz::member_tenant_by_slug(c, who.principal, slug)?;
+            authz::require_tenant_admin(c, who.principal, tenant)
+        })
+        .map_err(store_error)?;
     if runtime.setup.current.get().is_none() {
         return Err(err(ErrorCode::Conflict, "no GitHub App is configured")
             .with_detail("reason", "not_configured"));

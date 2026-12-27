@@ -45,8 +45,9 @@ pub enum Error {
 
 pub struct Images {
     agent: ureq::Agent,
-    /// Its settings say which registries inside the network may be asked.
-    approving: Option<Arc<Store>>,
+    /// The settings that approve registries inside the network, and what those are asked with. No other registry is: it
+    /// names the servers of its redirects and its sign-in itself.
+    inside: Option<(Arc<Store>, ureq::Agent)>,
     /// Stands for every registry, in tests.
     origin: Option<String>,
     known: Mutex<HashMap<Key, (String, Instant)>>,
@@ -75,10 +76,10 @@ impl Drop for Wanted {
 
 impl Images {
     pub fn of_store(store: Arc<Store>) -> Self {
-        let resolver = PublicResolver::approving(Arc::clone(&store));
+        let inside = Self::with(PublicResolver::approving(Arc::clone(&store)), None).agent;
         Self {
-            approving: Some(store),
-            ..Self::with(resolver, None)
+            inside: Some((store, inside)),
+            ..Self::with(PublicResolver::default(), None)
         }
     }
 
@@ -97,7 +98,7 @@ impl Images {
             .build();
         Self {
             agent: ureq::Agent::with_parts(config, DefaultConnector::default(), resolver),
-            approving: None,
+            inside: None,
             origin,
             known: Mutex::default(),
         }
@@ -168,11 +169,13 @@ impl Images {
     }
 
     fn reachable(&self, host: &str) -> bool {
-        public_dns_name(host.split(':').next().unwrap_or_default())
-            || self
-                .approving
-                .as_ref()
-                .is_some_and(|store| outbound::approved(store, host))
+        public_dns_name(host.split(':').next().unwrap_or_default()) || self.inside(host).is_some()
+    }
+
+    /// What an approved registry is asked with.
+    fn inside(&self, host: &str) -> Option<&ureq::Agent> {
+        let (store, agent) = self.inside.as_ref()?;
+        outbound::approved(store, host).then_some(agent)
     }
 
     fn known(&self) -> std::sync::MutexGuard<'_, HashMap<Key, (String, Instant)>> {
@@ -203,10 +206,10 @@ impl Images {
         };
         let url = format!("{origin}/v2/{}/manifests/{}", place.repository, place.tag);
         let mut authorization = None;
-        let mut answer = self.send("HEAD", &url, None)?;
+        let mut answer = self.send(place, "HEAD", &url, None)?;
         if answer.status() == 401 {
             authorization = Some(self.authorize(&answer, place, credential)?);
-            answer = self.send("HEAD", &url, authorization.as_deref())?;
+            answer = self.send(place, "HEAD", &url, authorization.as_deref())?;
         }
         if answer.status() == 200
             && let Some(digest) = header(&answer, "docker-content-digest")
@@ -215,7 +218,7 @@ impl Images {
         }
         if matches!(answer.status().as_u16(), 200 | 405) {
             // The digest is that of the manifest's bytes, whether the registry states it or not.
-            let mut answer = self.send("GET", &url, authorization.as_deref())?;
+            let mut answer = self.send(place, "GET", &url, authorization.as_deref())?;
             if answer.status() != 200 {
                 return Err(place.failure(answer.status().as_u16(), credential.is_some()));
             }
@@ -272,7 +275,7 @@ impl Images {
             url.push_str("&service=");
             url.push_str(&escape(service));
         }
-        let mut answer = self.send("GET", &url, basic.as_deref())?;
+        let mut answer = self.send(place, "GET", &url, basic.as_deref())?;
         if answer.status() != 200 {
             return Err(place.failure(answer.status().as_u16(), credential.is_some()));
         }
@@ -291,6 +294,7 @@ impl Images {
 
     fn send(
         &self,
+        place: &Place,
         method: &str,
         url: &str,
         authorization: Option<&str>,
@@ -309,7 +313,8 @@ impl Images {
         let request = request
             .body(())
             .map_err(|_| Error::Refused(format!("{host} is not a registry")))?;
-        self.agent
+        self.inside(&place.host)
+            .unwrap_or(&self.agent)
             .run(request)
             .map_err(|error| unreachable_host(host, &error))
     }
@@ -559,6 +564,41 @@ mod tests {
             auth: None,
         };
         let answer = images.digest(&wanted);
+        assert!(matches!(answer, Err(Error::Unavailable(_))), "{answer:?}");
+    }
+
+    #[test]
+    fn a_public_registry_cannot_send_the_controller_to_an_approved_internal_server() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(
+            dir.path().join("metadata.sqlite"),
+            sentinel_store::Durability::Normal,
+        );
+        let store = Arc::new(store.unwrap());
+        sentinel_store::settings::change(
+            &store,
+            sentinel_store::registration::Authority::HostLocal,
+            serde_json::json!({ "source_destinations": ["https://localhost:1"] }),
+            sentinel_core::UnixMillis::now(),
+        )
+        .unwrap();
+        let images = Images::of_store(store);
+        let sent_to_localhost = |registry: &str| {
+            let answer = Response::builder()
+                .status(401)
+                .header(
+                    "www-authenticate",
+                    r#"Bearer realm="https://localhost:1/token""#,
+                )
+                .body(ureq::Body::builder().data(""))
+                .unwrap();
+            let place = Place::of(&image(registry)).unwrap();
+            images.authorize(&answer, &place, None)
+        };
+        let answer = sent_to_localhost("registry.example.com/x");
+        assert!(matches!(answer, Err(Error::Refused(_))), "{answer:?}");
+        // Port 1 answers nobody: the approved registry's own sign-in is asked.
+        let answer = sent_to_localhost("localhost:1/x");
         assert!(matches!(answer, Err(Error::Unavailable(_))), "{answer:?}");
     }
 
