@@ -145,7 +145,7 @@ test("the queue says why each run waits, what will not start by itself, and whic
   await expect(page.locator(heading).first()).toHaveText("Six jobs wait, one needs somebody");
   const stuck = page.getByRole("region", { name: "Need somebody" }).getByRole("listitem");
   await expect(stuck).toHaveCount(1);
-  await expect(stuck).toContainText("lint: no worker is large enough, the closest is 16 cores short");
+  await expect(stuck).toContainText("lint: no worker is large enough for 32 cores and 16 GiB of memory; the closest, build-1, has 16 cores and 64 GiB");
   const panel = page.getByRole("complementary", { name: "Selected run" });
   await expect(panel).toContainText("It needs 32 cores, 16 GiB.");
   await expect(panel.getByRole("link", { name: /build-1/ })).toContainText("16 cores short");
@@ -156,6 +156,14 @@ test("the queue says why each run waits, what will not start by itself, and whic
   await expect(page).toHaveURL(new RegExp(`run=${LIVE}`));
   await panel.getByRole("link", { name: "Open run" }).click();
   await expect(page).toHaveURL(new RegExp(`/runs/${LIVE}`));
+});
+
+test("a job that asks for labels compares the workers by what they lack", async ({ page, fake }) => {
+  await fake("ugly");
+  await page.goto("/queue");
+  const panel = page.getByRole("complementary", { name: "Selected run" });
+  await expect(panel).toContainText("It needs 16 cores, 16 GiB, arm64, and the labels machine-room-2-with-the-signing-hardware and release.");
+  await expect(panel.getByRole("link", { name: /^arm-/ }).first()).toContainText("Lacks machine-room-2-with-the-signing-hardware and release");
 });
 
 test("below the width of the panel a press opens the run", async ({ page }) => {

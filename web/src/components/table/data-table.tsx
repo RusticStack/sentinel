@@ -16,6 +16,8 @@ export interface Column<T> {
   width?: string;
   /** On a phone: beside the first column, at the end of the row over both lines, or not there. The others share the second line. */
   phone?: "side" | "menu" | "off";
+  /** Text that wraps on a phone rather than being cut. It must be inline there, or the comma after it stands alone. */
+  flows?: boolean;
 }
 
 /** Rows under a line that says what they have in common. A list without groups is one group without a `head`. */
@@ -79,6 +81,7 @@ export function DataTable<T>({ label, columns, groups, rowKey, mark, selected, b
               {group.count === undefined ? null : <span className="ml-2 text-faint">{group.count}</span>}
               {group.note ? <span className="ml-4 text-faint max-md:ml-0 max-md:block">{group.note}</span> : null}
             </th>
+            {/* A span over a column that left would bring it back, empty. */}
           </tr>
         ) : null}
         {group.rows.map((row) => {
@@ -102,7 +105,7 @@ export function DataTable<T>({ label, columns, groups, rowKey, mark, selected, b
                   first.cell(row)
                 )}
               </TableCell>
-              {cells.map(({ column: { head, align, priority = 1, phone }, content }) => (
+              {cells.map(({ column: { head, align, priority = 1, phone, flows }, content }) => (
                 <TableCell
                   key={head}
                   role="cell"
@@ -116,11 +119,12 @@ export function DataTable<T>({ label, columns, groups, rowKey, mark, selected, b
                     phone === "side" && "max-md:ml-2 max-md:flex max-md:items-center",
                     phone === "menu" && "max-md:absolute max-md:inset-y-0 max-md:right-2 max-md:flex max-md:items-center",
                     phone === "off" && "text-muted-foreground",
-                    !phone && "text-muted-foreground max-md:order-2 max-md:flex max-md:max-w-full max-md:min-w-0 max-md:text-xs",
+                    !phone && "text-muted-foreground max-md:order-2 max-md:max-w-full max-md:min-w-0 max-md:text-xs",
+                    !phone && !flows && "max-md:flex",
                     !phone && last?.column.head !== head && "max-md:after:content-[',']",
                   )}
                 >
-                  {phone ? content : <div className="min-w-0">{content}</div>}
+                  {phone ? content : <div className={flows ? "min-w-0 max-md:inline" : "min-w-0"}>{content}</div>}
                 </TableCell>
               ))}
             </TableRow>

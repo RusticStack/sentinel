@@ -58,7 +58,7 @@ test.describe("as an administrator", () => {
       ["/invitations", "/invitations", "the invitations of acme"],
       ["/repositories", "/repos", "the repositories"],
       ["/service-accounts", "/members", "the service accounts"],
-      ["/secrets", "/secrets", "the secrets"],
+      ["/secrets", "/secrets", "the secrets of acme"],
       ["/storage", "/storage", "the storage of acme"],
       ["/runner", "/runner-mode", "whether it is on"],
       ["/activity", "/audit", "the activity of acme"],
@@ -115,8 +115,9 @@ test.describe("as an administrator", () => {
   test("a second factor can be proved with a recovery code or an app", async ({ page, fake }) => {
     await fake("office", { proven: false, mfa: true });
     await page.goto(org("/service-accounts"));
-    await page.getByLabel("Name").fill("deploy-bot");
-    await page.getByRole("button", { name: "Create service account" }).click();
+    await page.getByRole("button", { name: "Create account" }).click();
+    await page.getByLabel("Name", { exact: true }).fill("deploy-bot");
+    await page.getByRole("dialog").getByRole("button", { name: "Create account" }).click();
     const proof = page.getByRole("dialog", { name: "Confirm that it is you" });
     await proof.getByRole("button", { name: /recovery code/ }).click();
     await expect(proof.getByLabel("Recovery code")).toBeFocused();
@@ -270,96 +271,158 @@ test.describe("as an administrator", () => {
 
   test("a secret goes in and never comes out", async ({ page, fake }) => {
     await page.goto(org("/secrets?repo=app"));
-    await page.getByLabel("Name", { exact: true }).fill("deploy_key");
-    await expect(page.getByText("DEPLOY_KEY exists. This replaces its value")).toBeVisible();
-    await page.getByLabel("Value", { exact: true }).fill("abc");
-    await page.getByRole("button", { name: "Replace value" }).click();
-    await expect(page.getByLabel("Value", { exact: true })).toHaveAccessibleDescription(/Use at least 4 characters/);
-    await page.getByLabel("Value", { exact: true }).fill("line one\nline two\n");
-    await page.getByRole("button", { name: "Replace value" }).click();
-    await expect(page.getByText("DEPLOY_KEY is replaced.")).toBeVisible();
+    await page.getByRole("button", { name: "Add a secret" }).click();
+    const dialog = page.getByRole("dialog", { name: "Add a secret to app" });
+    const value = dialog.getByLabel("Value", { exact: true });
+    await dialog.getByLabel("Name", { exact: true }).fill("deploy_key");
+    await expect(dialog.getByText("DEPLOY_KEY exists. This replaces its value")).toBeVisible();
+    await value.fill("abc");
+    await dialog.getByRole("button", { name: "Replace value" }).click();
+    await expect(value).toHaveAccessibleDescription(/Use at least 4 characters/);
+    await value.fill("line one\nline two\n");
+    await dialog.getByRole("button", { name: "Replace value" }).click();
+    await expect(page.getByText("DEPLOY_KEY has the new value.")).toBeVisible();
+    await expect(dialog).toHaveCount(0);
     const [change] = await fake("changes");
     expect(change.body).toEqual({ raw: "line one\nline two\n" });
     expect(change.headers["if-match"]).toBe("2");
-    await expect(page.getByLabel("Value", { exact: true })).toHaveValue("");
-    await expect(page.getByRole("row", { name: /DEPLOY_KEY/ }).first()).toContainText("3");
     expect(await page.content()).not.toContain("line one");
+  });
+
+  test("a new secret is given to its job in the same step", async ({ page, fake }) => {
+    await page.goto(org("/secrets?repo=app"));
+    await page.getByRole("button", { name: "Add a secret" }).click();
+    const dialog = page.getByRole("dialog", { name: "Add a secret to app" });
+    await dialog.getByLabel("Name", { exact: true }).fill("SENTRY_DSN");
+    await dialog.getByLabel("Value", { exact: true }).fill("a value");
+    await dialog.getByLabel("Step", { exact: true }).fill("push");
+    await dialog.getByRole("button", { name: "Add secret" }).click();
+    await expect(dialog.getByRole("combobox", { name: "Job" }).or(dialog.getByRole("textbox", { name: "Job" }))).toHaveAccessibleDescription(/Name the job this step belongs to/);
+    expect(await fake("changes")).toEqual([]);
+    await dialog.getByLabel("Job", { exact: true }).fill("deploy");
+    await dialog.getByRole("button", { name: "Add secret" }).click();
+    await expect(page.getByRole("row", { name: /SENTRY_DSN/ })).toContainText("deploy, step push");
+  });
+
+  test("a deleted secret says which job still expects it, and is not taken for one of the organization", async ({ page }) => {
+    await page.goto(org("/secrets?repo=app"));
+    await page.getByRole("button", { name: "Add a secret" }).click();
+    const dialog = page.getByRole("dialog", { name: "Add a secret to app" });
+    await dialog.getByLabel("Name", { exact: true }).fill("SENTRY_DSN");
+    await dialog.getByLabel("Value", { exact: true }).fill("a value");
+    await dialog.getByLabel("Job", { exact: true }).fill("deploy");
+    await dialog.getByRole("button", { name: "Add secret" }).click();
+    await page.getByRole("button", { name: "More about SENTRY_DSN" }).click();
+    await page.getByRole("menuitem", { name: "Delete" }).click();
+    await page.getByRole("alertdialog").getByRole("button", { name: "Delete secret" }).click();
+    await expect(page.getByRole("row", { name: /SENTRY_DSN/ })).toHaveCount(1);
+    await expect(page.getByRole("row", { name: /SENTRY_DSN/ })).toContainText("deploy still expects it");
   });
 
   test("a secret that somebody else changed is not overwritten", async ({ page, fake }) => {
     await page.goto(org("/secrets?repo=app"));
     await fake("break", { match: "/secrets/DEPLOY_KEY", status: 409, body: { code: "conflict", message: "not allowed from the current state" } });
-    await page.getByLabel("Name", { exact: true }).fill("DEPLOY_KEY");
-    await page.getByLabel("Value", { exact: true }).fill("another value");
-    await page.getByRole("button", { name: "Replace value" }).click();
-    await expect(page.getByLabel("Name", { exact: true })).toHaveAccessibleDescription(/Somebody else changed this secret/);
-    await expect(page.getByLabel("Value", { exact: true })).toHaveValue("another value");
+    await page.getByRole("button", { name: "More about DEPLOY_KEY" }).click();
+    await page.getByRole("menuitem", { name: "Replace the value" }).click();
+    const dialog = page.getByRole("dialog", { name: "Replace the value of DEPLOY_KEY" });
+    await dialog.getByLabel("Value", { exact: true }).fill("another value");
+    await dialog.getByRole("button", { name: "Replace value" }).click();
+    await expect(dialog.getByText(/Somebody else changed this secret/)).toBeVisible();
+    await expect(dialog.getByLabel("Value", { exact: true })).toHaveValue("another value");
   });
 
   test("deleting a secret says that its value is destroyed", async ({ page }) => {
     await page.goto(org("/secrets"));
-    await page.getByRole("button", { name: "Delete NPM_TOKEN" }).click();
-    const dialog = page.getByRole("dialog");
+    await page.getByRole("button", { name: "More about NPM_TOKEN" }).click();
+    await page.getByRole("menuitem", { name: "Delete" }).click();
+    const dialog = page.getByRole("alertdialog");
     await expect(dialog).toContainText("Every version of its value is destroyed and cannot be brought back.");
     await dialog.getByRole("button", { name: "Delete secret" }).click();
-    await expect(page.getByRole("row", { name: /NPM_TOKEN/ })).toContainText("Deleted. Its value is destroyed.");
+    await expect(page.getByRole("row", { name: /^Deleted/ })).toContainText("The values are destroyed.");
+    await expect(page.getByRole("button", { name: "More about NPM_TOKEN" })).toHaveCount(0);
   });
 
-  test("a secret of the organization is allowed first and then connected", async ({ page }) => {
+  test("a secret of the organization is allowed and given in one step, and taken away again", async ({ page, fake }) => {
     await page.goto(org("/secrets?repo=app"));
-    await page.getByLabel("Secret", { exact: true }).selectOption("REGISTRY_LOGIN");
-    await page.getByRole("button", { name: "Connect", exact: true }).click();
-    await expect(page.getByLabel("Secret", { exact: true })).toHaveAccessibleDescription(/may not use this secret yet/);
-    await page.getByRole("link", { name: "allow app to use it" }).click();
-    await page.getByRole("button", { name: "Repositories that may use REGISTRY_LOGIN" }).click();
-    const dialog = page.getByRole("dialog", { name: "Repositories that may use REGISTRY_LOGIN" });
-    await dialog.getByRole("button", { name: "Allow app" }).click();
-    await expect(dialog.getByRole("button", { name: "Take off app" })).toBeVisible();
-    await dialog.getByRole("button", { name: "Close" }).click();
-    await page.goto(org("/secrets?repo=app"));
-    await page.getByLabel("Secret", { exact: true }).selectOption("REGISTRY_LOGIN");
-    await page.getByLabel("Step").fill("push");
-    await page.getByRole("button", { name: "Connect", exact: true }).click();
-    await expect(page.getByRole("textbox", { name: "Job" })).toHaveAccessibleDescription(/Name the job this step belongs to/);
-    await page.getByRole("textbox", { name: "Job" }).fill("build");
-    await page.getByRole("button", { name: "Connect", exact: true }).click();
+    await page.getByRole("button", { name: "Use a secret of acme" }).click();
+    const use = page.getByRole("dialog", { name: "Use a secret of acme in app" });
+    await use.getByLabel("Secret", { exact: true }).selectOption("REGISTRY_LOGIN");
+    await use.getByLabel("Job", { exact: true }).fill("build");
+    await use.getByRole("button", { name: "Allow and give" }).click();
     const row = page.getByRole("row", { name: /REGISTRY_LOGIN/ });
-    await expect(row).toContainText("the whole organization");
-    await row.getByRole("button", { name: /^Disconnect/ }).click();
-    await expect(row).toHaveCount(0);
+    await expect(row).toContainText("build");
+    expect((await fake("changes")).map(({ path }: { path: string }) => path.replace(/\?.*/, ""))).toEqual(["/tenants/acme/secrets/REGISTRY_LOGIN/allow", "/tenants/acme/secret-bindings/REGISTRY_LOGIN"]);
+    await page.getByRole("button", { name: "More about REGISTRY_LOGIN" }).click();
+    await page.getByRole("menuitem", { name: "Jobs that get it" }).click();
+    await page.getByRole("dialog").getByRole("button", { name: "Take away from build" }).click();
+    await expect(page.getByRole("dialog")).toContainText("No job gets it yet.");
+  });
+
+  test("the repositories that may use a secret are switched one by one", async ({ page }) => {
+    await page.goto(org("/secrets"));
+    await page.getByRole("button", { name: "More about REGISTRY_LOGIN" }).click();
+    await page.getByRole("menuitem", { name: "Repositories that may use it" }).click();
+    const dialog = page.getByRole("dialog", { name: "Repositories that may use REGISTRY_LOGIN" });
+    const app = dialog.getByRole("switch", { name: "app may use REGISTRY_LOGIN" });
+    await expect(app).not.toBeChecked();
+    await app.click();
+    await expect(app).toBeChecked();
+    await dialog.getByRole("button", { name: "Close" }).last().click();
+    await expect(page.getByRole("row", { name: /REGISTRY_LOGIN/ })).toContainText("app");
   });
 
   test("a service account gets a token that is shown once, and loses it", async ({ page }) => {
     await page.goto(org("/service-accounts"));
     await page.getByRole("link", { name: "release-bot" }).click();
-    await page.getByRole("button", { name: "Issue token" }).click();
-    await expect(page.getByLabel("Name", { exact: true })).toHaveAccessibleDescription(/Enter a name/);
-    await page.getByLabel("Name", { exact: true }).fill("nightly");
-    await page.getByLabel("For", { exact: true }).selectOption("app");
-    await page.getByRole("button", { name: "Issue token" }).click();
-    const token = page.getByRole("dialog", { name: "Token for release-bot" });
-    await expect(token).toContainText("sntl_rt_");
-    await token.getByRole("checkbox").check();
-    await token.getByRole("button", { name: "Done" }).click();
+    await page.getByRole("button", { name: "Issue a token" }).click();
+    const dialog = page.getByRole("dialog");
+    await dialog.getByRole("button", { name: "Issue token" }).click();
+    await expect(dialog.getByLabel("Name", { exact: true })).toHaveAccessibleDescription(/Enter a name/);
+    await dialog.getByLabel("Name", { exact: true }).fill("nightly");
+    await dialog.getByLabel("In", { exact: true }).selectOption("app");
+    await dialog.getByRole("button", { name: "Issue token" }).click();
+    await expect(page.getByRole("dialog", { name: "Store the token nightly" })).toContainText("sntl_rt_");
+    // It is told only once, so a stray key does not take it away.
+    await page.keyboard.press("Escape");
+    await expect(dialog).toContainText("sntl_rt_");
+    await dialog.getByRole("button", { name: "I have stored it" }).click();
     await expect(page.getByText("sntl_rt_")).toHaveCount(0);
     await page.getByRole("button", { name: "Revoke nightly" }).click();
-    await page.getByRole("dialog").getByRole("button", { name: "Revoke token" }).click();
-    await expect(page.getByRole("row", { name: /nightly/ })).toContainText("(revoked)");
+    await page.getByRole("alertdialog").getByRole("button", { name: "Revoke token" }).click();
+    await expect(page.getByRole("row", { name: /nightly/ })).toContainText("Revoked");
     expect(page.url()).toContain(BOT);
   });
 
-  test("a repository's limits: a typed 0 is refused, an empty field inherits", async ({ page, fake }) => {
+  test("a service account shows its repositories where the controller tells them", async ({ page, fake }) => {
+    await page.goto(org(`/service-accounts/${BOT}`));
+    await expect(page.getByText("Sentinel cannot show yet which those are")).toBeVisible();
+    await fake("office", { set: { given: { app: [{ user: BOT, access: ["read", "run"] }] } } });
+    await page.reload();
+    await expect(page.getByRole("table", { name: "Repositories of release-bot" }).getByRole("row", { name: /app/ })).toContainText("Read and run");
+    await page.getByRole("button", { name: "Set a repository" }).click();
+    const dialog = page.getByRole("dialog");
+    await dialog.getByLabel("Repository", { exact: true }).selectOption("app");
+    await expect(dialog.getByRole("radio", { name: /^Read and run/ })).toBeChecked();
+    await dialog.getByRole("radio", { name: /^None/ }).check();
+    await dialog.getByRole("button", { name: "Replace access" }).click();
+    await expect(dialog).toHaveCount(0);
+    expect((await fake("changes"))[0].body).toEqual({ access: [] });
+  });
+
+  test("a repository's limits: a typed 0 is refused, an empty field inherits, a shorter time says what it deletes", async ({ page, fake }) => {
     await page.goto(org("/storage"));
-    await page.getByRole("link", { name: "Change limits of app" }).click();
+    await page.getByRole("link", { name: "Limits of app" }).click();
     const quota = page.getByLabel("Quota in GiB");
     await expect(quota).toHaveValue("50");
+    await expect(page.getByRole("button", { name: "Save limits" })).toBeDisabled();
     await quota.fill("0");
     await page.getByRole("button", { name: "Save limits" }).click();
     await expect(quota).toHaveAccessibleDescription(/The least is 0.001/);
     await expect(quota).toHaveValue("0");
     expect(await fake("changes")).toEqual([]);
     await quota.fill("25");
-    await page.getByLabel("Keep logs, days").fill("7");
+    await page.getByLabel("Keep logs", { exact: true }).fill("7");
+    await expect(page.getByText("Logs older than 7 days are deleted for good within minutes.")).toBeVisible();
     await page.getByRole("button", { name: "Save limits" }).click();
     await expect(page.getByText("The limits of app are saved.")).toBeVisible();
     expect((await fake("changes"))[0].body).toEqual({ quota_bytes: 25 * 2 ** 30, log_retention_secs: 7 * 86_400, artifact_retention_secs: null });

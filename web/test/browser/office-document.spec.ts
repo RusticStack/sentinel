@@ -60,7 +60,9 @@ test("so do their dialogs", async ({ page, fake }) => {
     ["/organizations/acme/repositories/app", "Set access"],
     ["/organizations/acme/repositories/storefront-web", "Change"],
     ["/organizations/acme/members", "More about Rui Tavares", "Remove from acme"],
-    ["/organizations/acme/secrets", "Repositories that may use NPM_TOKEN"],
+    ["/organizations/acme/secrets", "More about NPM_TOKEN", "Repositories that may use it"],
+    ["/organizations/acme/secrets?repo=app", "Add a secret"],
+    [`/organizations/acme/service-accounts/${BOT}`, "Issue a token"],
     ["/platform/registration", "Save policy"],
   ] as [string, string, string?][]) {
     await page.setViewportSize({ width: 360, height: 740 });
@@ -99,10 +101,10 @@ test("a form works with the keyboard alone at 360 pixels", async ({ page, fake }
   await page.goto("/organizations/acme/members");
   await page.getByRole("link", { name: "Service accounts" }).focus();
   await page.keyboard.press("Enter");
-  await expect(page.getByRole("heading", { name: "Create a service account" })).toBeVisible();
-  // The list of sections is folded again.
-  await expect(page.getByRole("link", { name: "Invitations" })).toBeHidden();
-  await page.getByLabel("Name").focus();
+  await expect(page.getByRole("heading", { name: "Service accounts" })).toBeVisible();
+  await page.getByRole("button", { name: "Create account" }).focus();
+  await page.keyboard.press("Enter");
+  await expect(page.getByLabel("Name", { exact: true })).toBeFocused();
   await page.keyboard.type("night-bot");
   await page.keyboard.press("Tab");
   await page.keyboard.press("ArrowUp");

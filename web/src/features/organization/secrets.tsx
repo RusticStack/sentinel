@@ -1,63 +1,209 @@
 "use client";
-import { lazy, Suspense, useEffect, useRef, useState } from "react";
-import type { AllowedRepositories, Secret, SecretBinding } from "@/api/administration";
-import { get } from "@/api/browser";
-import type { Loaded } from "@/api/loaded";
-import { Button } from "@/ui/button";
-import { Field } from "@/ui/field";
-import { type Problems, useForm } from "@/ui/form";
-import { Form } from "@/ui/form-parts";
-import { Load, Skeleton } from "@/ui/load";
-import { Actions, Cell, Name, Row, Table } from "@/ui/table";
-import { Ago } from "@/ui/time";
-import { useChange, why } from "@/ui/use-change";
-import { expectedVersion, nameProblem, valueProblem } from "./secret-rules";
+import { useRouter } from "next/navigation";
+import { lazy, type ReactNode, Suspense, useState } from "react";
+import type { Secret, SecretBinding } from "@/api/administration";
+import { useChange, why } from "@/components/form/use-change";
+import { type Column, DataTable } from "@/components/table/data-table";
+import { type MenuEntry, RowMenu, useRowMenu } from "@/components/table/row-menu";
+import { Ago } from "@/components/time/elapsed";
+import { Button } from "@/components/ui/button";
+import { Empty } from "@/components/ui/empty";
+import { EllipsisIcon, KeyRoundIcon, ListEndIcon, PencilIcon, Trash2Icon } from "@/components/ui/icons";
+import { NativeSelect } from "@/components/ui/native-select";
+import { organizationHref } from "@/lib/places";
+import type { SecretQuestion } from "./secret-dialogs";
+import { MOVED, once, receiver, secretPath } from "./secret-paths";
 
-const Confirm = lazy(() => import("@/ui/confirm"));
+const load = () => import("./secret-dialogs");
+const Dialogs = lazy(load);
+const Confirm = lazy(() => import("@/components/form/confirm"));
 
-const secretPath = (slug: string, name: string, repo: string | null, rest = "") =>
-  `/api/v1/tenants/${encodeURIComponent(slug)}/secrets/${name}${rest}${repo ? `?repo=${encodeURIComponent(repo)}` : ""}`;
+export interface SecretsView {
+  slug: string;
+  /** Null for the secrets of the whole organization. */
+  repo: string | null;
+  secrets: Secret[];
+  bindings: SecretBinding[];
+  /** The organization's own, for a repository whose reader may see them. */
+  shared: Secret[];
+  repositories: string[];
+}
 
-/** Names the change, so that a request sent twice is done once. */
-const once = (version: number) => ({ "if-match": String(version), "idempotency-key": `web-${crypto.randomUUID()}` });
+/** One dialog about secrets at a time, and the way to open it. */
+function useQuestions(view: SecretsView): [ask: (question: SecretQuestion) => void, dialog: ReactNode] {
+  const [asked, ask] = useState<SecretQuestion | null>(null);
+  return [ask, <Suspense key="dialog" fallback={null}>{asked ? <Dialogs {...view} asked={asked} onAsk={ask} onClose={() => ask(null)} /> : null}</Suspense>];
+}
 
-/** The words for a change that lost to somebody else's; the list behind it is read again by then. */
-const MOVED = "Somebody else changed this secret in the meantime. Look at the list again, then repeat this.";
-
-export function SecretTable({ slug, repo, secrets, repositories }: { slug: string; repo: string | null; secrets: Secret[]; repositories: string[] }) {
-  const { send } = useChange();
-  const [deleting, setDeleting] = useState<Secret | null>(null);
-  const [allowing, setAllowing] = useState<string | null>(null);
+export function AddSecret({ size, ...view }: SecretsView & { size?: "sm" }) {
+  const [ask, dialog] = useQuestions(view);
   return (
     <>
-      <Table caption={repo ? `Secrets of ${repo}` : `Secrets of ${slug}`} columns={["Name", "Version", "Changed", { label: "Actions", silent: true }]}>
-        {secrets.map((secret) => (
-          <Row key={secret.id}>
-            <Name>
-              <code className="font-mono text-small break-all">{secret.name}</code>
-              {secret.active ? null : <span className="block text-small font-normal text-quiet">Deleted. Its value is destroyed.</span>}
-            </Name>
-            <Cell label="Version">{secret.version}</Cell>
-            <Cell label="Changed">
-              <Ago ms={secret.updated_ms} />
-            </Cell>
-            <Actions>
-              {secret.active ? (
-                <>
-                  {repo ? null : (
-                    <Button aria-haspopup="dialog" onClick={() => setAllowing(secret.name)}>
-                      Repositories<span className="sr-only"> that may use {secret.name}</span>
-                    </Button>
-                  )}
-                  <Button onClick={() => setDeleting(secret)}>
-                    Delete<span className="sr-only"> {secret.name}</span>
-                  </Button>
-                </>
-              ) : null}
-            </Actions>
-          </Row>
+      <Button variant="primary" size={size} aria-haspopup="dialog" onPointerEnter={load} onFocus={load} onClick={() => ask({ of: "set" })}>
+        Add a secret
+      </Button>
+      {dialog}
+    </>
+  );
+}
+
+/** Whose secrets are shown. A page has one owner's: the names of two may be equal. */
+export function SecretScope({ slug, repo, repositories, whole }: { slug: string; repo: string | null; repositories: string[]; /** The reader may see the organization's own. */ whole: boolean }) {
+  const router = useRouter();
+  return (
+    <label className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
+    <span className="text-muted-foreground">Secrets of</span>
+    <NativeSelect value={repo ?? ""} onChange={(event) => router.push(organizationHref(slug, "secrets", { repo: event.target.value }))} className="w-full sm:w-72">
+      {whole ? <option value="">{slug}, the whole organization</option> : null}
+      <optgroup label="One repository">
+        {repositories.map((name) => (
+          <option key={name}>{name}</option>
         ))}
-      </Table>
+      </optgroup>
+    </NativeSelect>
+    </label>
+  );
+}
+
+interface Line {
+  key: string;
+  name: string;
+  /** Null for the organization's, seen from a repository. */
+  secret: Secret | null;
+  given: SecretBinding[];
+}
+
+export function SecretTable({ given: allowed, ...view }: SecretsView & { /** For the organization's own: the repositories that may use each, by name; missing where it was not read. */ given: Record<string, { names: string[]; more: boolean }> }) {
+  const { slug, repo, secrets, bindings, shared } = view;
+  const menu = useRowMenu();
+  const { send } = useChange();
+  const [ask, dialog] = useQuestions(view);
+  const [deleting, setDeleting] = useState<Secret | null>(null);
+  const live = secrets.filter(({ active }) => active);
+  // A deleted one is still its own: who was given it stays on record.
+  const own = new Set(secrets.map(({ id }) => id));
+  const foreign = bindings.filter(({ secret }) => !own.has(secret));
+  const of = (name: string, from: SecretBinding[]) => from.filter((each) => each.name === name);
+  const lines: Line[] = live.map((secret) => ({ key: secret.id, name: secret.name, secret, given: of(secret.name, bindings) }));
+  const used: Line[] = [...new Set(foreign.map(({ name }) => name))].map((name) => ({ key: `shared ${name}`, name, secret: shared.find((each) => each.name === name) ?? null, given: of(name, foreign) }));
+  const gone: Line[] = secrets.filter(({ active }) => !active).map((secret) => ({ key: secret.id, name: secret.name, secret, given: bindings.filter((each) => each.secret === secret.id) }));
+  const chosen = [...lines, ...used].find(({ key }) => key === menu.at?.key);
+  const tells = secrets.some(({ last_used_ms }) => last_used_ms !== undefined);
+
+  const columns: Column<Line>[] = [
+    {
+      head: "Name",
+      width: "md:w-[32%]",
+      cell: ({ name, secret }) => (
+        <span title={name} className={`truncate font-mono text-xs ${secret && !secret.active ? "text-faint line-through" : ""}`}>
+          {name}
+        </span>
+      ),
+    },
+    {
+      head: repo ? "Goes to" : "May be used in",
+      flows: true,
+      cell: ({ name, secret, given }) => {
+        if (secret && !secret.active) return given.length ? <span className="text-warn">{given.map(receiver).join(", ")} still {given.length === 1 ? "expects" : "expect"} it</span> : null;
+        if (!repo) {
+          const of = allowed[name];
+          return !of ? null : of.names.length ? <Lines of={of.names} more={of.more} /> : <span className="text-warn">No repository yet</span>;
+        }
+        return given.length ? <Lines of={given.map(receiver)} /> : <span className="text-warn">No job yet</span>;
+      },
+    },
+    {
+      head: "Changed",
+      flows: true,
+      width: "md:w-36",
+      priority: 2,
+      cell: ({ secret }) =>
+        secret ? (
+          <>
+            <span className="md:hidden">{secret.active ? "changed " : "deleted "}</span>
+            <Ago ms={secret.updated_ms} />
+            {secret.updated_by ? <span title={secret.updated_by} className="md:block md:truncate"> by {secret.updated_by}</span> : null}
+          </>
+        ) : null,
+    },
+    ...(tells
+      ? [
+          {
+            head: "Last used",
+            flows: true,
+            width: "md:w-28",
+            cell: ({ secret }: Line) =>
+              !secret?.active || secret.last_used_ms === undefined ? null : secret.last_used_ms === null ? (
+                <span className="text-faint">Never<span className="md:hidden"> used</span></span>
+              ) : (
+                <>
+                  <span className="md:hidden">used </span>
+                  <Ago ms={secret.last_used_ms} />
+                </>
+              ),
+          } satisfies Column<Line>,
+        ]
+      : []),
+    {
+      head: "Actions",
+      silent: true,
+      width: "w-14",
+      align: "end",
+      phone: "menu",
+      cell: ({ key, name, secret }) =>
+        secret && !secret.active ? null : (
+          <Button variant="ghost" size="icon-sm" className="-my-1 -mr-1.5 align-middle" aria-label={`More about ${name}`} {...menu.trigger(key)}>
+            <EllipsisIcon />
+          </Button>
+        ),
+    },
+  ];
+
+  const any = lines.length + used.length + gone.length > 0;
+  const useShared =
+    repo && shared.length ? (
+      <Button aria-haspopup="dialog" onPointerEnter={load} onFocus={load} onClick={() => ask({ of: "shared" })}>
+        Use a secret of {slug}
+      </Button>
+    ) : null;
+
+  const entries = ({ name, secret }: Line): MenuEntry[] => {
+    const mine = secret !== null && own.has(secret.id);
+    const icon = "size-4 text-muted-foreground";
+    return [
+      ...(repo ? [{ kind: "action", label: "Jobs that get it", icon: <ListEndIcon className={icon} />, onSelect: () => ask({ of: "jobs", name, shared: !mine }) } as const] : [{ kind: "action", label: "Repositories that may use it", icon: <ListEndIcon className={icon} />, onSelect: () => ask({ of: "repositories", name }) } as const]),
+      ...(mine
+        ? ([
+            { kind: "action", label: "Replace the value", icon: <PencilIcon className={icon} />, onSelect: () => ask({ of: "set", name }) },
+            { kind: "line" },
+            { kind: "action", danger: true, label: "Delete", icon: <Trash2Icon className="size-4" />, onSelect: () => setDeleting(secret) },
+          ] as const)
+        : []),
+    ];
+  };
+
+  return (
+    <>
+      {any ? (
+        <DataTable
+          label={`Secrets of ${repo ?? slug}`}
+          columns={columns}
+          groups={[
+            { key: "own", head: used.length || gone.length ? `Of ${repo ?? slug}` : undefined, count: lines.length, rows: lines },
+            { key: "shared", head: `Of ${slug}, used here`, count: used.length, rows: used },
+            { key: "gone", head: "Deleted", count: gone.length, note: "The values are destroyed. A name can be used again.", rows: gone },
+          ].filter(({ rows }) => rows.length)}
+          rowKey={({ key }) => key}
+          mark={() => <KeyRoundIcon className="text-faint" />}
+        />
+      ) : (
+        <Empty title={`${repo ?? slug} has no secret yet`} className="border-t" action={<div className="flex flex-wrap gap-2"><AddSecret {...view} />{useShared}</div>}>
+          A secret is written once and never shown again. {repo ? "You name the jobs that get it." : "You choose the repositories that may use it."}
+        </Empty>
+      )}
+      {useShared && any ? <div className="px-(--gutter) py-3">{useShared}</div> : null}
+      {chosen ? <RowMenu menu={menu} align="end" label={`More about ${chosen.name}`} entries={entries(chosen)} /> : null}
+      {dialog}
       <Suspense fallback={null}>
         {deleting ? (
           <Confirm
@@ -69,246 +215,45 @@ export function SecretTable({ slug, repo, secrets, repositories }: { slug: strin
             }}
             onClose={() => setDeleting(null)}
           >
-            <p>
-              Every version of its value is destroyed and cannot be brought back. Jobs that ask for it fail from now on.
-              {repo ? "" : " So do the jobs of every repository that may use it."}
-            </p>
+            <p>Every version of its value is destroyed and cannot be brought back.</p>
+            <p>{lost(deleting.name)}</p>
           </Confirm>
         ) : null}
       </Suspense>
-      {allowing ? <Allowed slug={slug} name={allowing} repositories={repositories} onClose={() => setAllowing(null)} /> : null}
     </>
   );
+
+  /** Whom the deletion of one hits. */
+  function lost(name: string): string {
+    if (repo) {
+      const given = of(name, bindings);
+      return given.length ? `It goes to ${listed(given.map(receiver), false)}. From now on a job that names it fails.` : "No job gets it now, so nothing that works stops.";
+    }
+    const at = allowed[name];
+    return at && !at.names.length ? "No repository may use it, so nothing that works stops." : `Jobs that name it fail from now on${at ? `, in ${listed(at.names, at.more)}` : ""}.`;
+  }
 }
 
-/** Which repositories may use a secret of the whole organization. */
-function Allowed({ slug, name, repositories, onClose }: { slug: string; name: string; repositories: string[]; onClose: () => void }) {
-  const dialog = useRef<HTMLDialogElement>(null);
-  const { busy, press } = useChange();
-  const [allowed, setAllowed] = useState<Loaded<AllowedRepositories> | null>(null);
-  const [asked, setAsked] = useState(0);
-  useEffect(() => dialog.current?.showModal(), []);
-  useEffect(() => {
-    const stop = new AbortController();
-    get<AllowedRepositories>(secretPath(slug, name, null, "/allow"), stop.signal).then(setAllowed, () => {});
-    return () => stop.abort();
-  }, [slug, name, asked]);
-
-  async function change(repo: string, allow: boolean) {
-    await press(
-      repo,
-      secretPath(slug, name, repo, "/allow"),
-      { method: allow ? "PUT" : "DELETE" },
-      allow ? `${repo} may use ${name}. Connect it to a job there.` : `${repo} may no longer use ${name}.`,
-      allow ? `${repo} may still not use ${name}.` : `${repo} may still use ${name}.`,
-    );
-    setAsked((n) => n + 1);
-  }
-
-  return (
-    <dialog
-      ref={dialog}
-      onClose={onClose}
-      aria-labelledby="allowed-title"
-      className="m-auto w-[min(32rem,calc(100%-2rem))] rounded-panel border border-edge bg-ground p-5 text-ink"
-    >
-      <h2 id="allowed-title" className="text-lead break-words">
-        Repositories that may use {name}
-      </h2>
-      <p className="mt-2 text-quiet">Whoever can change a pipeline there can use the secret. Taking a repository off the list also removes its connections to jobs.</p>
-      <div className="mt-4">
-        {allowed ? (
-          <Load of={allowed} what="which repositories may use it" onRetry={() => setAsked((n) => n + 1)}>
-            {({ repos, next }) => {
-              const has = new Set(repos.map((repo) => repo.name));
-              const all = [...new Set([...repos.map((repo) => repo.name), ...repositories])].sort();
-              return (
-                <>
-                  <ul className="max-h-80 overflow-auto border-y border-line">
-                    {all.map((repo) => (
-                      <li key={repo} className="flex items-center justify-between gap-4 border-line py-1.5 not-first:border-t">
-                        <span className="min-w-0 break-all">
-                          {repo} <span className="text-quiet">{has.has(repo) ? "may use it" : ""}</span>
-                        </span>
-                        <Button busy={busy === repo} onClick={() => change(repo, !has.has(repo))}>
-                          {has.has(repo) ? "Take off" : "Allow"}
-                          <span className="sr-only"> {repo}</span>
-                        </Button>
-                      </li>
-                    ))}
-                  </ul>
-                  {next ? <p className="mt-2 text-quiet">More than 100 repositories may use it. The command line lists all: sentinel secret allowed.</p> : null}
-                </>
-              );
-            }}
-          </Load>
-        ) : (
-          <Skeleton className="h-32" label="Reading which repositories may use it" />
-        )}
-      </div>
-      <div className="mt-5 flex justify-end">
-        <Button onClick={() => dialog.current?.close()}>Close</Button>
-      </div>
-    </dialog>
-  );
-}
-
-export function SetSecret({ slug, repo, existing }: { slug: string; repo: string | null; existing: Secret[] }) {
-  const { busy, send } = useChange();
-  const { form, problems } = useForm(submit);
-  const [name, setName] = useState("");
-  const version = expectedVersion(name, existing);
-
-  async function submit(_: unknown, target: HTMLFormElement): Promise<Problems | void> {
-    // From the control and not from the form's data, which writes line breaks its own way.
-    const field = target.elements.namedItem("value") as HTMLTextAreaElement;
-    const [wrongName, wrongValue] = [nameProblem(name), valueProblem(field.value)];
-    if (wrongName || wrongValue) return { name: wrongName, value: wrongValue };
-    const result = await send("set", secretPath(slug, name, repo), { method: "PUT", raw: field.value, headers: once(version) }, `${name} is ${version ? "replaced" : "set"}.`);
-    if (!result.ok) return result.error.status === 409 ? { name: MOVED } : { form: why(result.error) };
-    field.value = "";
-    setName("");
-  }
-
-  return (
-    <Form {...form} label="Set a secret" error={problems.form}>
-      <Field label="Name" hint="What the pipeline calls it, such as DEPLOY_TOKEN." error={problems.name} className="max-w-md">
-        {(wiring) => (
-          <input
-            {...wiring}
-            name="name"
-            value={name}
-            onChange={(event) => setName(event.target.value.toUpperCase())}
-            autoComplete="off"
-            autoCapitalize="characters"
-            spellCheck={false}
-            maxLength={64}
-            className="field font-mono"
-          />
-        )}
-      </Field>
-      <Field label="Value" hint="Stored exactly as it is here, line breaks included." error={problems.value} className="max-w-2xl">
-        {(wiring) => <textarea {...wiring} name="value" rows={4} autoComplete="off" autoCapitalize="none" spellCheck={false} className="field font-mono" />}
-      </Field>
-      {version ? (
-        <p className="text-warn">
-          {name} exists. This replaces its value for every job that starts from now on.
-        </p>
-      ) : null}
-      <Button type="submit" look="primary" busy={busy === "set"}>
-        {busy === "set" ? "Storing…" : version ? "Replace value" : "Set secret"}
-      </Button>
-    </Form>
-  );
-}
-
-const ID = /^[a-z0-9][a-z0-9_-]{0,63}$/;
-
-export function Bindings({ slug, repo, bindings, own, shared }: { slug: string; repo: string; bindings: SecretBinding[]; own: Secret[]; /** Null when the reader may not list them. */ shared: Secret[] | null }) {
-  const { busy, send, press } = useChange();
-  const { form, problems } = useForm(submit);
-  const pathOf = (name: string, job: string, step: string) =>
-    `/api/v1/tenants/${encodeURIComponent(slug)}/secret-bindings/${name}?${new URLSearchParams({ repo, ...(job ? { job } : null), ...(step ? { step } : null) })}`;
-  const from = (binding: SecretBinding) => (own.some(({ id }) => id === binding.secret) ? repo : "the whole organization");
-
-  async function submit(values: Record<string, string>, target: HTMLFormElement): Promise<Problems | void> {
-    const [scope, name = ""] = (values.secret ?? "").split(" ");
-    const [job, step] = [(values.job ?? "").trim(), (values.step ?? "").trim()];
-    const wrong: Problems = {
-      ...(name ? null : { secret: "Choose a secret." }),
-      ...(job && !ID.test(job) ? { job: "This is not a job's name." } : !job && step ? { job: "Name the job this step belongs to." } : null),
-      ...(step && !ID.test(step) ? { step: "This is not a step's ID." } : null),
-    };
-    if (Object.keys(wrong).length) return wrong;
-    const tenant = scope === "shared";
-    // A repository's own secret is meant even where the organization has one of the same name.
-    const body = tenant ? { from_tenant: true } : { override_tenant: true };
-    const result = await send("bind", pathOf(name, job, step), { method: "PUT", body }, `${name} is connected.`);
-    if (result.ok) return target.reset();
-    if (tenant && result.error.status === 404) return { secret: `${repo} may not use this secret yet. Allow it first.` };
-    if (tenant && result.error.status === 409) return { secret: `${repo} has a secret of its own with this name. Choose that one, or delete it first.` };
-    return { form: why(result.error) };
-  }
-
+/** A line each, so that a long name is cut and does not push the others around. */
+function Lines({ of, more }: { of: string[]; more?: boolean }) {
+  const shown = of.length > 3 ? of.slice(0, 2) : of;
+  const rest = of.length - shown.length;
   return (
     <>
-      {bindings.length ? (
-        <Table caption={`Connections of secrets to jobs of ${repo}`} columns={["Secret", "Job", "Step", "Value from", { label: "Actions", silent: true }]}>
-          {bindings.map((binding) => {
-            const { name, job, step } = binding;
-            const key = `${name} ${job} ${step}`;
-            return (
-              <Row key={key}>
-                <Name>
-                  <code className="font-mono text-small break-all">{name}</code>
-                </Name>
-                <Cell label="Job">{job || <span className="text-quiet">every job</span>}</Cell>
-                <Cell label="Step">{step || <span className="text-quiet">every step</span>}</Cell>
-                <Cell label="Value from">{from(binding)}</Cell>
-                <Actions>
-                  <Button
-                    busy={busy === key}
-                    onClick={() => press(key, pathOf(name, job, step), { method: "DELETE" }, `${name} is disconnected. The secret itself stays.`, `${name} is still connected.`)}
-                  >
-                    Disconnect
-                    <span className="sr-only">
-                      {" "}
-                      {name} from {job || "every job"}
-                    </span>
-                  </Button>
-                </Actions>
-              </Row>
-            );
-          })}
-        </Table>
-      ) : (
-        <p className="text-quiet">No secret is connected to a job here.</p>
-      )}
-      {own.length || shared?.length ? (
-        <div className="mt-6 max-w-2xl">
-          <h3 className="mb-3 font-semibold">Connect a secret</h3>
-          <Form {...form} label="Connect a secret to jobs" error={problems.form}>
-            <div className="grid gap-4 sm:grid-cols-3">
-              <Field label="Secret" error={problems.secret}>
-                {(wiring) => (
-                  <select {...wiring} name="secret" defaultValue="" className="field">
-                    <option value="" disabled>
-                      Choose one
-                    </option>
-                    {own.length ? (
-                      <optgroup label={`Of ${repo}`}>
-                        {own.map(({ id, name }) => (
-                          <option key={id} value={`own ${name}`}>
-                            {name}
-                          </option>
-                        ))}
-                      </optgroup>
-                    ) : null}
-                    {shared?.length ? (
-                      <optgroup label="Of the whole organization">
-                        {shared.map(({ id, name }) => (
-                          <option key={id} value={`shared ${name}`}>
-                            {name}
-                          </option>
-                        ))}
-                      </optgroup>
-                    ) : null}
-                  </select>
-                )}
-              </Field>
-              <Field label="Job" hint="Empty: every job that asks for it." error={problems.job}>
-                {(wiring) => <input {...wiring} name="job" autoComplete="off" autoCapitalize="none" spellCheck={false} className="field" />}
-              </Field>
-              <Field label="Step" hint="Empty: every step of the job." error={problems.step}>
-                {(wiring) => <input {...wiring} name="step" autoComplete="off" autoCapitalize="none" spellCheck={false} className="field" />}
-              </Field>
-            </div>
-            <Button type="submit" busy={busy === "bind"}>
-              {busy === "bind" ? "Connecting…" : "Connect"}
-            </Button>
-          </Form>
-        </div>
-      ) : null}
+      {shown.map((each, i) => (
+        <span key={each} title={each} className="md:block md:truncate">
+          {each}
+          {i + 1 < shown.length ? <span className="md:sr-only">, </span> : null}
+        </span>
+      ))}
+      {rest ? <span className="md:block"> and {rest}{more ? " or" : ""} more</span> : null}
     </>
   );
+}
+
+/** "app, docs and 3 more". */
+function listed(names: string[], more: boolean): string {
+  const shown = names.slice(0, names.length > 3 ? 2 : 3);
+  const rest = names.length - shown.length;
+  return rest ? `${shown.join(", ")} and ${rest}${more ? " or" : ""} more` : shown.join(", ").replace(/, (?!step )([^,]*(?:, step [^,]*)?)$/, " and $1");
 }

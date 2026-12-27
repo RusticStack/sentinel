@@ -1,0 +1,268 @@
+"use client";
+import { useEffect, useState } from "react";
+import type { AllowedRepositories, Secret, SecretBinding } from "@/api/administration";
+import { get } from "@/api/browser";
+import type { Loaded } from "@/api/loaded";
+import { BusyButton } from "@/components/form/busy-button";
+import { Field } from "@/components/form/field";
+import { FormProblem } from "@/components/form/form-problem";
+import { toast } from "@/components/form/messages";
+import { useChange, why } from "@/components/form/use-change";
+import { type Problems, useForm } from "@/components/form/use-form";
+import { Command } from "@/components/page/disclosure";
+import { Load } from "@/components/page/load";
+import { Button } from "@/components/ui/button";
+import { Switch } from "@/components/ui/checkbox";
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { Input } from "@/components/ui/input";
+import { NativeSelect } from "@/components/ui/native-select";
+import { Skeleton } from "@/components/ui/skeleton";
+import { Textarea } from "@/components/ui/textarea";
+import { JobFields, readJob } from "./secret-job-fields";
+import { bindingPath, MOVED, once, receiver, secretPath } from "./secret-paths";
+import { expectedVersion, nameProblem, valueProblem } from "./secret-rules";
+
+export type SecretQuestion =
+  | { of: "set"; /** The one whose value is replaced; without it, a new one. */ name?: string }
+  | { of: "jobs"; name: string; shared: boolean }
+  | { of: "shared" }
+  | { of: "repositories"; name: string };
+
+interface SecretDialogProps {
+  slug: string;
+  /** Null for the secrets of the whole organization. */
+  repo: string | null;
+  secrets: Secret[];
+  bindings: SecretBinding[];
+  /** The organization's own, for a repository that may use one of them. */
+  shared: Secret[];
+  repositories: string[];
+  onClose: () => void;
+  onAsk: (next: SecretQuestion) => void;
+}
+
+/** The questions about secrets, in one script that comes with the first of them. */
+export default function SecretDialogs({ asked, ...props }: SecretDialogProps & { asked: SecretQuestion }) {
+  const { onClose, repo } = props;
+  return (
+    <Dialog open onOpenChange={(open) => open || onClose()}>
+      <DialogContent>
+        {asked.of === "set" ? <SetSecret {...props} replaces={asked.name} /> : asked.of === "repositories" ? <Repositories {...props} name={asked.name} /> : repo === null ? null : asked.of === "jobs" ? <Jobs key={asked.name} {...props} repo={repo} name={asked.name} from={asked.shared} /> : <UseShared {...props} repo={repo} />}
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+function SetSecret({ slug, repo, secrets, replaces, onClose, onAsk }: SecretDialogProps & { replaces?: string }) {
+  const { busy, send } = useChange();
+  const [name, setName] = useState(replaces ?? "");
+  const version = expectedVersion(name, secrets);
+  const { form, problems } = useForm(async (values, target): Promise<Problems | void> => {
+    // From the control and not from the form's data, which writes line breaks its own way.
+    const { value } = target.elements.namedItem("value") as HTMLTextAreaElement;
+    const { job, step, wrong } = readJob(values);
+    const [wrongName, wrongValue] = [nameProblem(name), valueProblem(value)];
+    if (wrongName || wrongValue || Object.keys(wrong).length) return { name: wrongName, value: wrongValue, ...wrong };
+    const result = await send("set", secretPath(slug, name, repo), { method: "PUT", raw: value, headers: once(version) }, version ? `${name} has the new value.` : `${name} is stored.`);
+    if (!result.ok) return result.error.status === 409 ? { [version && replaces ? "form" : "name"]: MOVED } : { form: why(result.error) };
+    if (version) return onClose();
+    // Without the next step no job gets it.
+    if (!repo) return onAsk({ of: "repositories", name });
+    const given = await send("bind", bindingPath(slug, repo, { name, job, step }), { method: "PUT", body: { override_tenant: true } });
+    if (!given.ok) toast("failed", `${name} is stored, but no job gets it yet. ${why(given.error)}`);
+    onClose();
+  });
+  return (
+    <form {...form} className="flex flex-col gap-4">
+      <DialogHeader>
+        <DialogTitle>{replaces ? `Replace the value of ${replaces}` : `Add a secret to ${repo ?? slug}`}</DialogTitle>
+        <DialogDescription>{replaces ? "Every job that starts from now on gets the new value." : "It is written once. Nobody can read it back, only replace it."}</DialogDescription>
+      </DialogHeader>
+      {replaces ? null : (
+        <Field label="Name" hint={version ? <span className="text-warn">{name} exists. This replaces its value.</span> : "What the pipeline calls it, such as DEPLOY_TOKEN."} error={problems.name}>
+          {(wiring) => <Input {...wiring} name="name" value={name} onChange={(event) => setName(event.target.value.toUpperCase())} autoComplete="off" autoCapitalize="characters" spellCheck={false} maxLength={64} className="font-mono" />}
+        </Field>
+      )}
+      <Field label="Value" hint="Stored exactly as it is here, line breaks included." error={problems.value}>
+        {(wiring) => <Textarea {...wiring} name="value" rows={4} autoComplete="off" autoCapitalize="none" spellCheck={false} className="font-mono text-xs!" />}
+      </Field>
+      {repo && !version ? <JobFields slug={slug} repo={repo} problems={problems} /> : null}
+      <FormProblem>{problems.form}</FormProblem>
+      <DialogFooter>
+        <Button onClick={onClose}>Cancel</Button>
+        <BusyButton type="submit" variant="primary" busy={busy !== null}>
+          {busy !== null ? "Storing…" : version ? "Replace value" : "Add secret"}
+        </BusyButton>
+      </DialogFooter>
+    </form>
+  );
+}
+
+/** Which jobs of a repository get a secret. */
+function Jobs({ slug, repo, bindings, name, from, onClose }: SecretDialogProps & { repo: string; name: string; from: boolean }) {
+  const { busy, send, press } = useChange();
+  const given = bindings.filter((each) => each.name === name);
+  const { form, problems } = useForm(async (values, target): Promise<Problems | void> => {
+    const { job, step, wrong } = readJob(values);
+    if (Object.keys(wrong).length) return wrong;
+    // A repository's own secret is meant even where the organization has one of the same name.
+    const result = await send("bind", bindingPath(slug, repo, { name, job, step }), { method: "PUT", body: from ? { from_tenant: true } : { override_tenant: true } }, `${receiver({ job, step }).replace(/^e/, "E")} gets ${name}.`);
+    if (!result.ok) return { form: why(result.error) };
+    target.reset();
+  });
+  return (
+    <>
+      <DialogHeader>
+        <DialogTitle>Jobs that get {name}</DialogTitle>
+        <DialogDescription>Two things have to agree: this list, and the job, which names the secret in the pipeline.</DialogDescription>
+      </DialogHeader>
+      {given.length ? (
+        <ul className="divide-y rounded-md border">
+          {given.map(({ job, step }) => {
+            const key = `${job} ${step}`;
+            return (
+              <li key={key} className="flex min-h-10 items-center justify-between gap-4 py-1 pr-1.5 pl-3">
+                <span className="min-w-0 break-words">{receiver({ job, step }).replace(/^e/, "E")}</span>
+                <BusyButton variant="ghost" size="sm" busy={busy === key} onClick={() => press(key, bindingPath(slug, repo, { name, job, step }), { method: "DELETE" }, `${name} no longer goes to ${receiver({ job, step })}. The secret stays.`, `${name} still goes there.`)}>
+                  Take away<span className="sr-only"> from {receiver({ job, step })}</span>
+                </BusyButton>
+              </li>
+            );
+          })}
+        </ul>
+      ) : (
+        <p className="text-warn">No job gets it yet. One that names it fails before its first step.</p>
+      )}
+      <form {...form} aria-label="Give it to a job" className="flex flex-col gap-4">
+        <JobFields slug={slug} repo={repo} problems={problems} />
+        <FormProblem>{problems.form}</FormProblem>
+        <BusyButton type="submit" busy={busy === "bind"} className="self-start">
+          {busy === "bind" ? "Giving…" : "Give it to this job"}
+        </BusyButton>
+      </form>
+      <div>
+        <p className="mb-1.5 text-xs text-muted-foreground">In the job, and in the step that needs it as an environment variable:</p>
+        <Command>{`secrets: [${name}]`}</Command>
+      </div>
+      <DialogFooter>
+        <Button onClick={onClose}>Close</Button>
+      </DialogFooter>
+    </>
+  );
+}
+
+/** Lets a repository use a secret of its organization: the permission and the job in one step. */
+function UseShared({ slug, repo, secrets, shared, onClose }: SecretDialogProps & { repo: string }) {
+  const { busy, send } = useChange();
+  const own = new Set(secrets.filter(({ active }) => active).map(({ name }) => name));
+  const { form, problems } = useForm(async (values): Promise<Problems | void> => {
+    const { job, step, wrong } = readJob(values);
+    const name = values.secret;
+    if (!name || Object.keys(wrong).length) return { ...(name ? null : { secret: "Choose a secret." }), ...wrong };
+    const allowed = await send("allow", secretPath(slug, name, repo, "/allow"), { method: "PUT" });
+    if (!allowed.ok) return { form: why(allowed.error) };
+    const result = await send("bind", bindingPath(slug, repo, { name, job, step }), { method: "PUT", body: { from_tenant: true } }, `${repo} may use ${name}, and ${receiver({ job, step })} gets it.`);
+    if (!result.ok) return { form: `${repo} may use it now, but no job gets it yet. ${why(result.error)}` };
+    onClose();
+  });
+  return (
+    <form {...form} className="flex flex-col gap-4">
+      <DialogHeader>
+        <DialogTitle>Use a secret of {slug} in {repo}</DialogTitle>
+        <DialogDescription>Whoever can change a pipeline of {repo} can then use it.</DialogDescription>
+      </DialogHeader>
+      <Field label="Secret" error={problems.secret}>
+        {(wiring) => (
+          <NativeSelect {...wiring} name="secret" defaultValue="" className="w-full">
+            <option value="" disabled>
+              Choose one
+            </option>
+            {shared.map(({ id, name }) => (
+              <option key={id} value={name} disabled={own.has(name)}>
+                {name}
+                {own.has(name) ? ` (${repo} has its own)` : ""}
+              </option>
+            ))}
+          </NativeSelect>
+        )}
+      </Field>
+      <JobFields slug={slug} repo={repo} problems={problems} />
+      <FormProblem>{problems.form}</FormProblem>
+      <DialogFooter>
+        <Button onClick={onClose}>Cancel</Button>
+        <BusyButton type="submit" variant="primary" busy={busy !== null}>
+          {busy !== null ? "Allowing…" : "Allow and give"}
+        </BusyButton>
+      </DialogFooter>
+    </form>
+  );
+}
+
+/** Which repositories may use a secret of the whole organization. Each switch takes effect at once. */
+function Repositories({ slug, name, repositories, onClose }: SecretDialogProps & { name: string }) {
+  const { busy, press } = useChange();
+  const [allowed, setAllowed] = useState<Loaded<AllowedRepositories> | null>(null);
+  const [asked, setAsked] = useState(0);
+  const [text, setText] = useState("");
+  useEffect(() => {
+    const stop = new AbortController();
+    get<AllowedRepositories>(secretPath(slug, name, null, "/allow"), stop.signal).then(setAllowed, () => {});
+    return () => stop.abort();
+  }, [slug, name, asked]);
+
+  async function change(repo: string, allow: boolean) {
+    await press(
+      repo,
+      secretPath(slug, name, repo, "/allow"),
+      { method: allow ? "PUT" : "DELETE" },
+      allow ? `${repo} may use ${name}. Say there which of its jobs gets it.` : `${repo} may no longer use ${name}.`,
+      allow ? `${repo} may still not use ${name}.` : `${repo} may still use ${name}.`,
+    );
+    setAsked((n) => n + 1);
+  }
+
+  return (
+    <>
+      <DialogHeader>
+        <DialogTitle>Repositories that may use {name}</DialogTitle>
+        <DialogDescription>Whoever can change a pipeline there can use the secret. Taking a repository off also takes the secret from its jobs.</DialogDescription>
+      </DialogHeader>
+      {allowed ? (
+        <Load of={allowed} what="which repositories may use it" inside onRetry={() => setAsked((n) => n + 1)}>
+          {({ repos, next }) => {
+            const has = new Set(repos.map((repo) => repo.name));
+            const all = [...new Set([...repos.map((repo) => repo.name), ...repositories])].sort((a, b) => a.localeCompare(b, "en", { numeric: true }));
+            const shown = all.filter((repo) => repo.toLowerCase().includes(text.trim().toLowerCase()));
+            return (
+              <>
+                {all.length >= 12 ? <Input type="search" aria-label="Find a repository" placeholder="Find a repository" value={text} onChange={(event) => setText(event.target.value)} autoComplete="off" spellCheck={false} /> : null}
+                <ul className="max-h-80 divide-y overflow-auto rounded-md border">
+                  {shown.map((repo) => (
+                    <li key={repo}>
+                      <label className="flex min-h-10 cursor-pointer items-center justify-between gap-4 px-3 py-1.5 hover:bg-muted">
+                        <span className="min-w-0 break-all">{repo}</span>
+                        <Switch aria-label={`${repo} may use ${name}`} checked={has.has(repo)} disabled={busy === repo} onChange={() => change(repo, !has.has(repo))} />
+                      </label>
+                    </li>
+                  ))}
+                  {shown.length ? null : <li className="px-3 py-2.5 text-muted-foreground">{all.length ? "No repository matches." : `${slug} has no repository yet.`}</li>}
+                </ul>
+                <p className="text-xs text-muted-foreground">
+                  {has.size ? `${has.size}${next ? " or more" : ""} of ${all.length} may use it.` : "None may use it yet, so no job gets it."}
+                </p>
+              </>
+            );
+          }}
+        </Load>
+      ) : (
+        <div role="status">
+          <span className="sr-only">Reading which repositories may use it</span>
+          <Skeleton className="h-32" />
+        </div>
+      )}
+      <DialogFooter>
+        <Button onClick={onClose}>Close</Button>
+      </DialogFooter>
+    </>
+  );
+}

@@ -45,7 +45,7 @@ export default async function AddWorkerPage() {
           value.ready ? (
             <Load of={pools} what="the pools">
               {({ pools: all }) => (
-                <AddWorker setup={value} wanted={wanted} pools={all.filter(({ active }) => active)} organizations={organizations} unused={given}>
+                <AddWorker setup={value} wanted={wanted} pools={all} organizations={organizations} unused={given}>
                   {value.private ? null : <PrivateNetwork {...value} />}
                 </AddWorker>
               )}

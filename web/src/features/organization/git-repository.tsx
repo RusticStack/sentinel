@@ -1,6 +1,6 @@
 "use client";
 import { useRouter } from "next/navigation";
-import { useState } from "react";
+import { lazy, Suspense, useState } from "react";
 import { get } from "@/api/browser";
 import type { Credential } from "@/api/sources";
 import { BusyButton } from "@/components/form/busy-button";
@@ -15,8 +15,10 @@ import { Input } from "@/components/ui/input";
 import { NativeSelect } from "@/components/ui/native-select";
 import { Textarea } from "@/components/ui/textarea";
 import { repositoryHref } from "@/lib/places";
-import { HookToken, type IssuedToken } from "./hook-token";
+import type { IssuedToken } from "./hook-token";
 import { everyRefOr, INTERVALS, pathProblem, REFS_PROBLEM, refsOf, remoteOf } from "./source-words";
+
+const HookToken = lazy(() => import("./hook-token").then((module) => ({ default: module.HookToken })));
 
 type Values = Record<string, string>;
 
@@ -95,7 +97,12 @@ export function GitRepository({ slug, platform }: { slug: string; platform: bool
     setProblems(found ?? {});
   }
 
-  if (issued) return <HookToken of={issued.token} name={issued.name} onDone={() => router.push(repositoryHref(slug, issued.name))} />;
+  if (issued)
+    return (
+      <Suspense>
+        <HookToken of={issued.token} name={issued.name} onDone={() => router.push(repositoryHref(slug, issued.name))} />
+      </Suspense>
+    );
   const text = { autoComplete: "off", autoCapitalize: "none", spellCheck: false } as const;
   return (
     <form {...form} aria-label="Add a repository from a Git server">

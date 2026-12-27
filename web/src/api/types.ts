@@ -99,7 +99,7 @@ export type JobShape = [name: string, state: JobState, ready: number | null, sta
 /** The reason an attempt failed, as far as its output says. */
 export interface FailureReason {
   attempt: AttemptId;
-  /** `output`: nothing in it was recognised, and only the step and the place in the log are known. */
+  /** `output`: no report was recognised, and only the step and its place in the log are known. */
   kind: "values" | "message" | "output";
   /** Null when the worker or the setup failed instead of a step. */
   step: { index: number; id: string; outcome: StepOutcome; exit_code: number | null; signal: number | null } | null;

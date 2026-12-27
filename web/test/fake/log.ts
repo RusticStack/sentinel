@@ -77,10 +77,16 @@ export function page(log: FakeLog, attempt: string, query: URLSearchParams): Log
   const limit = Math.min(500, Number(query.get("limit") ?? 100));
   const step = query.has("step") ? Number(query.get("step")) : null;
   const line = query.get("line");
-  const total = log.lineAt(log.last() + 1) - (log.frame(log.last())?.text.endsWith("\n") === false ? 0 : 1);
-  let after = line ? log.last() : Number(query.get("after") ?? 0);
-  // A page starts with the frame that has the line, and one past the end is empty.
-  if (line && Number(line) <= total) do after--; while (after > 0 && log.lineAt(after + 1) > Number(line));
+  let after = Number(query.get("after") ?? 0);
+  let found = false;
+  if (line) {
+    after = log.last();
+    const end = log.frame(after);
+    const lines = end ? log.lineAt(after) + end.text.replace(/\n$/, "").split("\n").length - 1 : 0;
+    found = Number(line) <= lines;
+    if (found) while (after > 0 && log.lineAt(after) > Number(line)) after--;
+    if (found) after--;
+  }
   const frames: LogFrame[] = [];
   let size = 0;
   let next_after: number | null = null;
@@ -104,7 +110,7 @@ export function page(log: FakeLog, attempt: string, query: URLSearchParams): Log
     next: "cursor",
     // As the controller says it: the log has moved past the step.
     step_done: step !== null && (log.frame(log.last())?.step ?? 0) > step,
-    seek: line ? { line: Number(line), after, found: false, exact: true, complete: log.complete } : null,
+    seek: line ? { line: Number(line), after, found, exact: true, complete: log.complete } : null,
   };
 }
 

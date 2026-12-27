@@ -2,23 +2,10 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { WaitReason } from "../../src/api/work.ts";
 import type { Work } from "../../src/api/aggregate.ts";
-import { reasonOf } from "../../src/features/queue/reasons.ts";
-import { fitOf, fitsOf, sentenceOf, waitingOf } from "../../src/features/queue/waiting.ts";
+import { fitOf, fitsOf, kindOf, sentenceOf, waitingOf } from "../../src/features/queue/waiting.ts";
 
-const waits = (run: string, age_ms: number, reason: WaitReason) => ({ job: "job_1", name: "test", run, repo: "repo_1", age_ms, reason });
+const waits = (run: string, age_ms: number, reason: Omit<WaitReason, "text">) => ({ job: "job_1", name: "test", run, repo: "repo_1", age_ms, reason: { ...reason, text: reason.code } });
 const queue = (...jobs: ReturnType<typeof waits>[]): Work => ({ queue: [{ organization: "acme", ok: true, value: { jobs, total: jobs.length, placement_paused: null } }] }) as unknown as Work;
-
-test("a reason says what is short, and whether waiting will help", () => {
-  assert.deepEqual(reasonOf({ code: "no_matching_worker", cpu_short: 2000, memory_short: 2 ** 30 }), { text: "no worker is large enough, the closest is 2 cores and 1.0 GiB of memory short", stuck: true });
-  assert.deepEqual(reasonOf({ code: "no_matching_worker", cpu_short: 0, memory_short: 0 }).text, "no worker is large enough");
-  assert.deepEqual(reasonOf({ code: "runtime_missing", os: "linux", isolation: "microvm" }).text, "no worker offers Linux in a microVM");
-  assert.deepEqual(reasonOf({ code: "runtime_missing", os: "windows", isolation: null }).text, "no worker offers Windows");
-  assert.equal(reasonOf({ code: "capacity" }).stuck, false);
-});
-
-test("a reason this version does not know is shown by its name", () => {
-  assert.deepEqual(reasonOf({ code: "moon_phase" }), { text: "moon phase", stuck: false });
-});
 
 test("runs that waiting will not start come first, then the oldest, each with its most telling job on top", () => {
   const waiting = waitingOf(
@@ -53,5 +40,16 @@ test("a worker fits, is busy, is too small, or cannot take work", () => {
 
 test("the workers that would do come first, and of the small ones the closest", () => {
   const [near, far, busy, free] = [worker(size(30, 64)), worker(size(4, 8)), worker(size(64, 64), size(0, 0)), worker(size(64, 64))];
-  assert.deepEqual(fitsOf([far, near, busy, free], size(32, 32)).map((each) => each.worker), [free, busy, near, far]);
+  assert.deepEqual(fitsOf([far, near, busy, free], size(32, 32), { code: "capacity", text: "" }).map((each) => each.worker), [free, busy, near, far]);
+});
+
+test("workers are compared by what they lack, the nearest first", () => {
+  const reason: WaitReason = { code: "label_missing", text: "", arch: "aarch64", labels: ["gpu", "ssd"], nowhere: ["gpu"] };
+  const named = (name: string, arch: string, labels: string[], extra = {}) => worker(size(8, 16), undefined, { name, arch, labels, ...extra });
+  const found = fitsOf([named("far", "x86_64", []), named("away", "aarch64", ["ssd"], { connected: false }), named("near", "aarch64", ["ssd"]), named("half", "x86_64", ["ssd"])], size(4, 4), reason);
+  assert.deepEqual(found.map(({ worker: { name }, fit }) => [name, fit.text]), [["near", "Lacks gpu"], ["half", "Lacks arm64 and gpu"], ["far", "Lacks arm64, gpu and ssd"], ["away", "Offline"]]);
+  assert.deepEqual(kindOf(reason), ["arm64", "the labels gpu and ssd"]);
+  assert.equal(fitsOf([named("small", "aarch64", ["ssd"])], size(12, 4), reason)[0]!.fit.text, "Lacks gpu, 4 cores short");
+  const runtime: WaitReason = { code: "runtime_missing", text: "", os: "linux", isolation: "microvm", have: [] };
+  assert.equal(fitsOf([named("any", "x86_64", [])], size(1, 1), runtime)[0]!.fit.text, "Lacks Linux in a microVM");
 });

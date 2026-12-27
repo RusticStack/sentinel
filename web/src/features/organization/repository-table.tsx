@@ -9,8 +9,8 @@ import { Empty } from "@/components/ui/empty";
 import { EllipsisIcon, SearchIcon } from "@/components/ui/icons";
 import { InputGroup, InputGroupInput } from "@/components/ui/input-group";
 import { Link } from "@/components/ui/link";
-import { duration } from "@/lib/format";
-import { repositoryHref } from "@/lib/places";
+import { count, duration } from "@/lib/format";
+import { refusedHref, repositoryHref } from "@/lib/places";
 import { linksOf } from "./repository-links";
 
 export interface RepositoryRow {
@@ -26,7 +26,10 @@ export interface RepositoryRow {
 /** What waits between Sentinel and GitHub, with the age of the oldest. */
 export interface Reported {
   late: boolean;
-  text: string;
+  /** Empty when nothing waits. */
+  waiting: string;
+  /** Results GitHub did not take in the last 24 hours. */
+  refused: number;
   /** The last result GitHub took. */
   published_ms: number | null;
 }
@@ -82,7 +85,24 @@ export function RepositoryTable({ slug, admin, repositories }: { slug: string; a
       ? [
           {
             head: "Reported to GitHub",
-            cell: ({ github }: RepositoryRow) => (!github ? null : github.text ? <span className={github.late ? "text-warn" : ""}>{github.text}</span> : github.published_ms ? <><span className="md:hidden">told GitHub </span><Ago ms={github.published_ms} /></> : <span className="text-faint max-md:hidden">Nothing yet</span>),
+            cell: ({ name, github }: RepositoryRow) =>
+              !github ? null : github.waiting || github.refused ? (
+                <>
+                  {github.waiting ? <span className={github.late ? "block text-warn" : "block"}>{github.waiting}</span> : null}
+                  {github.refused ? (
+                    <Link href={refusedHref(slug, name)} className="-my-0.5 inline-block py-0.5 text-warn underline decoration-current/40 hover:decoration-current">
+                      {count(github.refused, "result")} refused in 24 hours
+                    </Link>
+                  ) : null}
+                </>
+              ) : github.published_ms ? (
+                <>
+                  <span className="md:hidden">told GitHub </span>
+                  <Ago ms={github.published_ms} />
+                </>
+              ) : (
+                <span className="text-faint max-md:hidden">Nothing yet</span>
+              ),
           } satisfies Column<RepositoryRow>,
         ]
       : []),
@@ -106,7 +126,7 @@ export function RepositoryTable({ slug, admin, repositories }: { slug: string; a
         <div className="border-t px-(--gutter) py-3">
           <InputGroup className="sm:max-w-72">
             <SearchIcon className="size-4 shrink-0" />
-            <InputGroupInput type="search" aria-label="Find a repository" placeholder="Name" value={text} onChange={(event) => setText(event.currentTarget.value)} autoComplete="off" spellCheck={false} />
+            <InputGroupInput type="search" aria-label="Find a repository" placeholder="Find a repository" value={text} onChange={(event) => setText(event.currentTarget.value)} autoComplete="off" spellCheck={false} />
           </InputGroup>
         </div>
       ) : null}

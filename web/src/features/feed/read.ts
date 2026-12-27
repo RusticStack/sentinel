@@ -2,7 +2,7 @@ import type { Loaded } from "@/api/loaded.ts";
 import type { RunPage, RunSummary } from "@/api/types.ts";
 import type { Queue } from "@/api/work.ts";
 import type { RunsFilter } from "@/lib/routes.ts";
-import { reasonOf } from "../queue/reasons.ts";
+import { isStuck } from "../queue/stuck.ts";
 import { isMatch, searchOf, statesOf } from "./query.ts";
 
 type Read = <T>(path: string) => Promise<Loaded<T>>;
@@ -84,9 +84,8 @@ async function waitsOf(read: Read, runs: RunSummary[]): Promise<Record<string, s
   const known = new Set(waiting.map(({ id }) => id));
   for (const queue of queues) {
     for (const { run, name, reason } of queue.ok ? queue.value.jobs : []) {
-      const { text, stuck } = reasonOf(reason);
       // One that waiting will not end counts more than one that waits its turn.
-      if (known.has(run) && (stuck || !waits[run])) waits[run] = `${name}: ${text}`;
+      if (known.has(run) && (isStuck(reason.code) || !waits[run])) waits[run] = `${name}: ${reason.text}`;
     }
   }
   return waits;

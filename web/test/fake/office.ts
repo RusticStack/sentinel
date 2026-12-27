@@ -17,6 +17,7 @@ import type {
   PlatformStorage,
   PlatformTenant,
   Pool,
+  RepositoryGrants,
   RunnerMode,
   Secret,
   SecretBinding,
@@ -61,6 +62,8 @@ export interface Office {
   allowed: Record<string, string[]>;
   bindings: SecretBinding[];
   grants: Record<string, Grant[]>;
+  /** What was given in each repository, or null for a controller that cannot tell. */
+  given: Record<string, RepositoryGrants["grants"]> | null;
   storage: Storage;
   runner: RunnerMode;
   sync: RepositorySync[];
@@ -103,6 +106,8 @@ export function office(now = Date.now()): Office {
     active: true,
     source: "app",
     synced_ms: null,
+    last_here: extra.kind === "service" ? null : new Date(now - n * DAY).toISOString().slice(0, 10),
+    second_factor: extra.kind === "service" ? null : n < 3,
     ...extra,
   });
   const secret = (n: number, name: string, repo: string | null, version = 1, active = true): Secret => ({
@@ -218,12 +223,12 @@ export function office(now = Date.now()): Office {
     queue: {
       acme: {
         jobs: [
-          waits(1, "lint", runId(4), "repo_web", 50, { code: "no_matching_worker", cpu_short: 16_000, memory_short: 0 }),
-          waits(2, "test", runId(4), "repo_web", 50, { code: "dependency" }),
-          waits(3, "end-to-end", runId(4), "repo_web", 50, { code: "dependency" }),
-          waits(4, "build", LIVE, "repo_app", 95, { code: "capacity" }),
-          waits(5, "deploy-to-staging-environment", LIVE, "repo_app", 95, { code: "dependency" }),
-          waits(6, "apply", runId(12), "repo_infra", 41, { code: "resource_lock", resource: "staging-database" }),
+          waits(1, "lint", runId(4), "repo_web", 50, { code: "no_matching_worker", cpu_millis: 32_000, memory_bytes: 16 * GIB, cpu_short: 16_000, memory_short: 0, closest: { id: id("wrk", 1), name: "build-1", cpu_millis: 16_000, memory_bytes: 64 * GIB }, text: "no worker is large enough for 32 cores and 16 GiB of memory; the closest, build-1, has 16 cores and 64 GiB" }),
+          waits(2, "test", runId(4), "repo_web", 50, { code: "dependency", text: "other jobs of the run have to end first" }),
+          waits(3, "end-to-end", runId(4), "repo_web", 50, { code: "dependency", text: "other jobs of the run have to end first" }),
+          waits(4, "build", LIVE, "repo_app", 95, { code: "capacity", text: "the workers that could run it are busy" }),
+          waits(5, "deploy-to-staging-environment", LIVE, "repo_app", 95, { code: "dependency", text: "other jobs of the run have to end first" }),
+          waits(6, "apply", runId(12), "repo_infra", 41, { code: "resource_lock", resource: "staging-database", text: "another job is using staging-database" }),
         ],
         total: 6,
         paused: null,
@@ -231,9 +236,9 @@ export function office(now = Date.now()): Office {
       dana: { jobs: [], total: 0, paused: null },
     },
     pools: [
-      { id: "pool_shared", name: "default", kind: "shared", owner: null, active: true, grants: ["acme", "dana"], workers: 2 },
-      { id: "pool_acme", name: "acme-arm", kind: "dedicated", owner: "acme", active: true, grants: [], workers: 1 },
-      { id: "pool_spare", name: "spare", kind: "shared", owner: null, active: true, grants: [], workers: 1 },
+      { id: "pool_shared", name: "default", kind: "shared", owner: null, grants: ["acme", "dana"], workers: 2 },
+      { id: "pool_acme", name: "acme-arm", kind: "dedicated", owner: "acme", grants: [], workers: 1 },
+      { id: "pool_spare", name: "spare", kind: "shared", owner: null, grants: [], workers: 1 },
     ],
     workers,
     hosts: [
@@ -276,6 +281,7 @@ export function office(now = Date.now()): Office {
         { id: id("grt", 2), user: BOT, client_id: "service", kind: "service", scope: "runs:read", tenant: "ten_1", repo: null, name: "old laptop", created_ms: now - 80 * DAY, expires_ms: now + 3 * DAY, last_used_ms: null, revoked: true },
       ],
     },
+    given: null,
     storage: {
       usage: { object_bytes: 61.4 * GIB, log_bytes: 9.2 * GIB },
       classes,
@@ -431,7 +437,7 @@ export function handle(state: World, it: Office, { method, parts, query, body, h
       return ok({ jobs, total, truncated: total > jobs.length, placement_paused: paused });
     }
     const pools = it.pools.filter((pool) => pool.owner === slug || pool.grants.includes(slug));
-    return ok({ pools: pools.map(({ id, name, active, kind }) => ({ id, name, active, kind, workers: it.workers.filter(({ pool }) => pool === id).map(({ pool: _, ...worker }) => worker) })) });
+    return ok({ pools: pools.map(({ id, name, kind }) => ({ id, name, kind, workers: it.workers.filter(({ pool }) => pool === id).map(({ pool: _, ...worker }) => worker) })) });
   }
   if (area === "workers" && (b === "drain" || b === "undrain")) {
     if (!state.me.super_admin) return denied();
@@ -508,11 +514,15 @@ export function handle(state: World, it: Office, { method, parts, query, body, h
     if (b === "service-accounts") {
       if (!c) {
         const user = id("usr", 70 + it.members[a]!.length);
-        it.members[a]!.push({ user, display_name: body.name, username: null, kind: "service", role: body.role, active: true, source: "app", synced_ms: null });
+        it.members[a]!.push({ user, display_name: body.name, username: null, kind: "service", role: body.role, active: true, source: "app", synced_ms: null, last_here: null, second_factor: null });
         return ok({ user, name: body.name, role: body.role }, 201);
       }
       if (!it.members[a]!.some(({ user, kind }) => user === c && kind === "service")) return missing();
-      if (d === "repos") return ok({ user: c, repo: e, access: body.access });
+      if (d === "repos") {
+        if (method !== "GET") return ok({ user: c, repo: e, access: body.access });
+        if (!it.given) return missing();
+        return ok({ repos: Object.entries(it.given).flatMap(([name, grants]) => grants.filter(({ user }) => user === c).map(({ access }) => ({ name, access }))) });
+      }
       const grants = (it.grants[c] ??= []);
       if (method === "GET") return ok({ grants });
       const grant: Grant = { id: id("grt", 50 + grants.length), user: c, client_id: "service", kind: "service", scope: body.scope, tenant: "ten_1", repo: body.repo ? `repo_${body.repo}` : null, name: body.name, created_ms: now, expires_ms: now + body.expires_in_ms, last_used_ms: null, revoked: false };
@@ -534,7 +544,7 @@ export function handle(state: World, it: Office, { method, parts, query, body, h
     const admins = list.filter(({ role }) => role === "admin");
     if (found && admins.length === 1 && admins[0] === found && body.role !== "admin") return refuse(409, "conflict", "the tenant's last administrator keeps the admin role"), true;
     if (found) found.role = body.role;
-    else if (c === NEWCOMER) list.push({ user: c, display_name: "New Person", username: null, kind: "person", role: body.role, active: true, source: "app", synced_ms: null });
+    else if (c === NEWCOMER) list.push({ user: c, display_name: "New Person", username: null, kind: "person", role: body.role, active: true, source: "app", synced_ms: null, last_here: null, second_factor: false });
     else return missing();
     return ok({ user: c, role: body.role });
   }
@@ -552,6 +562,7 @@ export function handle(state: World, it: Office, { method, parts, query, body, h
     if (!repos.some(({ name }) => name === c)) return missing();
     const reply = sourceRoute(it.sources, c, method, d, e, body, admin);
     if (reply) return answer(reply);
+    if (d === "grants" && method === "GET") return it.given && admin ? ok({ grants: it.given[c] ?? [] } satisfies RepositoryGrants) : missing();
     if (d === "grants") return admin ? ok({ user: e, access: body.access }) : missing();
     if (d === "storage") {
       const repo = it.storage.repos.find(({ name }) => name === c)!;
@@ -666,7 +677,7 @@ export function handle(state: World, it: Office, { method, parts, query, body, h
       if (!b && !change) return ok({ pools: it.pools });
       if (!b) {
         if (it.pools.some(({ name }) => name === body.name)) return refuse(409, "conflict", "pool name already taken"), true;
-        it.pools.push({ id: `pool_${body.name}`, name: body.name, kind: body.kind, owner: body.tenant ?? null, active: true, grants: [], workers: 0 });
+        it.pools.push({ id: `pool_${body.name}`, name: body.name, kind: body.kind, owner: body.tenant ?? null, grants: [], workers: 0 });
         return ok({ id: `pool_${body.name}`, name: body.name }, 201);
       }
       const pool = it.pools.find((each) => each.id === b)!;
@@ -781,24 +792,25 @@ export function arrange(state: World, it: Office, input: Arrangement) {
 
 function everything(it: Office, now = Date.now()) {
   const reasons: QueuedJob["reason"][] = [
-    { code: "no_matching_worker", cpu_short: 16_000, memory_short: 32 * GIB },
-    { code: "disk_short", disk_short: 80 * GIB },
-    { code: "worker_offline" },
-    { code: "arch_mismatch" },
-    { code: "label_missing", labels: ["egress"] },
-    { code: "runtime_missing", os: "linux", isolation: "microvm" },
-    { code: "policy", detail: "unapproved image" },
-    { code: "resource_lock", resource: "staging-database" },
-    { code: "storage", detail: "disk_below_watermark" },
-    { code: "dependency" },
-    { code: "capacity" },
-    { code: "drain" },
-    { code: "concurrency_limit" },
-    { code: "fairness_hold" },
-    { code: "locality_wait" },
-    { code: "ready" },
+    { code: "no_matching_worker", cpu_millis: 32_000, memory_bytes: 96 * GIB, cpu_short: 16_000, memory_short: 32 * GIB, closest: { id: id("wrk", 1), name: "build-1", cpu_millis: 16_000, memory_bytes: 64 * GIB }, text: "no worker is large enough for 32 cores and 96 GiB of memory; the closest, build-1, has 16 cores and 64 GiB" },
+    { code: "disk_short", disk_bytes: 200 * GIB, disk_short: 80 * GIB, closest: { id: id("wrk", 1), name: "build-1", disk_bytes: 120 * GIB }, text: "no worker has 200 GiB of scratch disk; the closest, build-1, has 120 GiB" },
+    { code: "worker_offline", workers: [{ id: id("wrk", 3), name: "arm-1" }], more: 0, text: "the workers that could run it are offline: arm-1" },
+    { code: "arch_mismatch", arch: "riscv64", have: ["aarch64", "x86_64"], text: "no worker is riscv64; the workers are amd64 and arm64" },
+    { code: "label_missing", arch: null, labels: ["egress", "gpu"], nowhere: ["gpu"], closest: { id: id("wrk", 1), name: "build-1", lacks: ["egress", "gpu"] }, text: "no worker has the label gpu" },
+    { code: "runtime_missing", os: "linux", isolation: "microvm", have: [{ os: "linux", isolation: ["container"] }], text: "no worker runs Linux in a microVM; there is Linux in a container" },
+    { code: "no_worker", pools: 1, text: "its organization has no worker" },
+    { code: "policy", detail: "image unresolved", text: "its image is being looked up" },
+    { code: "resource_lock", resource: "staging-database", text: "another job is using staging-database" },
+    { code: "storage", detail: "disk_below_watermark", text: "the controller is short of disk space" },
+    { code: "dependency", text: "other jobs of the run have to end first" },
+    { code: "capacity", text: "the workers that could run it are busy" },
+    { code: "drain", workers: [{ id: id("wrk", 1), name: "build-1" }], more: 0, text: "the workers that could run it are draining: build-1" },
+    { code: "concurrency_limit", text: "its concurrency group is full" },
+    { code: "fairness_hold", text: "other work goes first, so that everybody gets a share" },
+    { code: "locality_wait", text: "a worker that holds its caches is about to be free" },
+    { code: "ready", text: "it starts next" },
   ];
-  const jobs = reasons.map((reason, i): QueuedJob => ({ job: id("job", 100 + i), name: `job-${i + 1}`, run: runId(i < 9 ? 4 : 1), repo: i < 9 ? "repo_web" : "repo_app", age_ms: (reasons.length - i) * 61_000, reason }));
+  const jobs = reasons.map((reason, i): QueuedJob => ({ job: id("job", 100 + i), name: `job-${i + 1}`, run: runId(i < 10 ? 4 : 1), repo: i < 10 ? "repo_web" : "repo_app", age_ms: (reasons.length - i) * 61_000, reason }));
   it.queue.acme = { jobs, total: 340, paused: "disk_below_watermark" };
 
   const [worker, host] = [it.workers[0]!, it.hosts[0]!];

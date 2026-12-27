@@ -25,11 +25,27 @@ export interface Member {
   active: boolean;
   source: "app" | "github";
   synced_ms: number | null;
+  /** The last day (UTC) with a browser session of the account. */
+  last_here: string | null;
+  /** Null for a service account. */
+  second_factor: boolean | null;
 }
 
 export interface Members {
   members: Member[];
   next: string | null;
+}
+
+export type Access = "read" | "run" | "secrets";
+
+/** What was given to each account in one repository, apart from what its role gives. */
+/** What a service account was given, by repository. */
+export interface ServiceRepositories {
+  repos: { name: string; access: Access[] }[];
+}
+
+export interface RepositoryGrants {
+  grants: { user: string; access: Access[] }[];
 }
 
 export interface Invitation {
@@ -54,6 +70,10 @@ export interface Secret {
   active: boolean;
   created_ms: number;
   updated_ms: number;
+  /** Who set the version that is there now. Missing, like the next one, from a controller that does not tell. */
+  updated_by?: string | null;
+  /** When a job last got it; null for never. */
+  last_used_ms?: number | null;
 }
 
 export interface Secrets {
@@ -207,7 +227,6 @@ export interface Pool {
   name: string;
   kind: "shared" | "dedicated";
   owner: string | null;
-  active: boolean;
   grants: string[];
   workers: number;
 }

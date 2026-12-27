@@ -4,7 +4,7 @@ import type { Work } from "@/api/aggregate";
 import { get } from "@/api/browser";
 import type { Loaded } from "@/api/loaded";
 import type { Pipeline } from "@/api/types";
-import type { Worker } from "@/api/work";
+import type { WaitReason, Worker } from "@/api/work";
 import { Problem } from "@/components/page/load";
 import { StateGlyph, StateWord } from "@/components/state";
 import { CoreTicks } from "@/components/time/core-ticks";
@@ -18,15 +18,15 @@ import { bytes, count } from "@/lib/format";
 import { workerHref, workersHref } from "@/lib/places";
 import { runHref } from "@/lib/routes";
 import { cn } from "@/lib/utils";
-import { fitsOf, type Size, type Waiting } from "./waiting";
+import { fitsOf, kindOf, type Size, type Waiting } from "./waiting";
 
 const MOST_JOBS = 12;
 const MOST_WORKERS = 10;
-/** What a worker is asked for beyond its size. The controller says what is missing and not what was asked, so each worker's own is shown. */
-const KIND = ["arch_mismatch", "label_missing", "runtime_missing"];
-const ABOUT_WORKERS = [...KIND, "no_matching_worker", "disk_short", "worker_offline", "capacity", "drain", "fairness_hold", "locality_wait", "ready"];
+const ABOUT_WORKERS = ["no_worker", "arch_mismatch", "label_missing", "runtime_missing", "no_matching_worker", "disk_short", "worker_offline", "capacity", "drain", "fairness_hold", "locality_wait", "ready"];
 
 const sizeOf = ({ cpu_millis, memory_bytes }: Size) => `${cores(cpu_millis)}, ${bytes(memory_bytes)}`;
+
+const needsOf = (parts: string[]) => (parts.length > 1 ? `${parts.slice(0, -1).join(", ")}, and ${parts.at(-1)}` : parts[0]);
 
 /** Compiled once for a commit, so it is read once. */
 function usePipeline(run: string, given: Loaded<Pipeline> | null) {
@@ -87,7 +87,7 @@ export function WaitPanel({ of: { run, known, jobs, age_ms, stuck }, at, workers
       </header>
       <section aria-label="Waiting jobs" className="border-b px-(--gutter) py-2">
         <ul>
-          {shown.map(({ job, name, text, stuck: is }) => {
+          {shown.map(({ job, name, reason: { text }, stuck: is }) => {
             const size = needs.get(name);
             return (
               <li key={job} className="grid grid-cols-[14px_minmax(0,1fr)] gap-x-2.5 py-1.5 text-xs">
@@ -115,7 +115,7 @@ export function WaitPanel({ of: { run, known, jobs, age_ms, stuck }, at, workers
             <Skeleton className="h-3 w-full" />
           </div>
         ) : pipeline.ok ? (
-          <Workers of={workers} name={about.name} needs={needs.get(about.name) ?? null} kind={KIND.includes(about.reason.code)} />
+          <Workers of={workers} name={about.name} needs={needs.get(about.name) ?? null} reason={about.reason} />
         ) : (
           <div className="px-(--gutter) py-4">
             <Problem fault={pipeline.error} what={`what ${about.name} needs`} inside onRetry={again} />
@@ -126,7 +126,7 @@ export function WaitPanel({ of: { run, known, jobs, age_ms, stuck }, at, workers
   );
 }
 
-function Workers({ of, name, needs, kind }: { of: NonNullable<Work["workers"]>; name: string; needs: Size | null; kind: boolean }) {
+function Workers({ of, name, needs, reason }: { of: NonNullable<Work["workers"]>; name: string; needs: Size | null; reason: WaitReason }) {
   const broken = of.find((answer) => !answer.ok);
   if (broken && !broken.ok) {
     return (
@@ -138,7 +138,7 @@ function Workers({ of, name, needs, kind }: { of: NonNullable<Work["workers"]>; 
   // A worker of a shared pool is in the answer of every organization that may use it.
   const all = [...new Map(of.flatMap((answer) => (answer.ok ? answer.value.pools.flatMap(({ workers }) => workers) : [])).map((worker) => [worker.id, worker])).values()];
   if (!needs) return null;
-  const fits = fitsOf(all, needs);
+  const fits = fitsOf(all, needs, reason);
   const shown = fits.slice(0, MOST_WORKERS);
   const largest = Math.max(needs.cpu_millis, ...shown.map(({ worker }) => worker.capacity?.cpu_millis ?? 0));
   return (
@@ -147,8 +147,7 @@ function Workers({ of, name, needs, kind }: { of: NonNullable<Work["workers"]>; 
         Workers for {name}
       </h3>
       <p className="px-(--gutter) pt-0.5 pb-2 text-muted-foreground">
-        It needs {sizeOf(needs)}
-        {kind ? ", and a worker of another kind than these." : "."}
+        It needs {needsOf([sizeOf(needs), ...kindOf(reason)])}.
       </p>
       {all.length ? (
         <ul>
@@ -156,8 +155,16 @@ function Workers({ of, name, needs, kind }: { of: NonNullable<Work["workers"]>; 
             <li key={worker.id}>
               <Link href={workerHref(worker.id)} title={worker.name} className="grid grid-cols-[minmax(0,1fr)_7rem] items-center gap-x-3 gap-y-0.5 px-(--gutter) py-1.5 hover:bg-muted focus-visible:outline-offset-[-2px]">
                 <span className="col-span-2 truncate">{worker.name}</span>
-                <span className={cn("min-w-0 truncate", fit.is === "fits" && !kind ? "text-pass" : fit.is === "small" ? "text-warn" : "text-faint")}>{kind && fit.is !== "away" ? [worker.arch, ...worker.labels].join(", ") : fit.text}</span>
-                <Room worker={worker} largest={largest} needs={needs} />
+                {fit.is === "other" ? (
+                  <span className="col-span-2 break-words text-warn">{fit.text}</span>
+                ) : (
+                  <>
+                    <span className={cn("min-w-0 truncate", fit.is === "fits" ? "text-pass" : fit.is === "small" ? "text-warn" : "text-faint")} title={fit.text}>
+                      {fit.text}
+                    </span>
+                    <Room worker={worker} largest={largest} needs={needs} />
+                  </>
+                )}
               </Link>
             </li>
           ))}

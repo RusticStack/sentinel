@@ -40,19 +40,16 @@ function reasonOf(state: World, job: HeldJob): FailureReason | null {
   const said = state.reasons.get(job.attempt);
   const log = state.logs.get(job.attempt);
   if (said || !log || log.expired_ms) return said ?? null;
-  // Nothing in the output is recognised: the last frame that speaks of an error, or none.
-  const end = log.last();
-  let seq: number | null = null;
-  for (let at = end; at > Math.max(0, end - 200); at--) {
-    if (/error/i.test(log.frame(at)?.text ?? "")) {
-      seq = at;
-      break;
-    }
-  }
-  const linesOf = (at: number) => log.frame(at)?.text.trimEnd().split("\n") ?? [];
-  const log_line = seq === null ? null : log.lineAt(seq) + linesOf(seq).findLastIndex((text) => /error/i.test(text));
   const step = state.failures.get(job.attempt)?.failed_step ?? null;
-  return { attempt: job.attempt, kind: "output", step, message: null, test: null, path: null, line: null, values: [], log_seq: seq, log_line, end_line: log.lineAt(end) + Math.max(0, linesOf(end).length - 1), group: `output-${step?.id}-${step?.exit_code}` };
+  const all: { text: string; seq: number; line: number }[] = [];
+  for (let seq = Math.max(1, log.last() - 200); seq <= log.last(); seq++) {
+    const frame = log.frame(seq);
+    if (!frame || (step && frame.step !== step.index)) continue;
+    frame.text.replace(/\n$/, "").split("\n").forEach((text, i) => text.trim() && all.push({ text, seq, line: log.lineAt(seq) + i }));
+  }
+  // As the controller looks for it: among the last lines, one with a form that tools give an error. None after a timeout.
+  const told = step && step.outcome !== "failed" ? undefined : all.slice(-20).findLast(({ text }) => /(^|\s)(error|fatal)(\[\w+\])?:|: (command )?not found$/i.test(text));
+  return { attempt: job.attempt, kind: "output", step, message: null, test: null, path: null, line: null, values: [], log_seq: told?.seq ?? null, log_line: told?.line ?? null, end_line: all.at(-1)?.line ?? null, group: `output-${step?.id}-${step?.exit_code}` };
 }
 
 function times(state: World, run: HeldRun): RunTimes {

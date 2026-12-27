@@ -255,8 +255,8 @@ export function uglify(state: World, books: Office, { workers = 40, repositories
   });
   const waiting = state.runs.get(UGLY.waiting)!.run;
   books.queue.acme!.jobs.unshift(
-    { job: waiting.jobs[0]!.id, name: "image", run: waiting.id, repo: "repo_infra", age_ms: 6 * MINUTE, reason: { code: "label_missing" } },
-    { job: waiting.jobs[1]!.id, name: "publish", run: waiting.id, repo: "repo_infra", age_ms: 6 * MINUTE, reason: { code: "dependency" } },
+    { job: waiting.jobs[0]!.id, name: "image", run: waiting.id, repo: "repo_infra", age_ms: 6 * MINUTE, reason: { code: "label_missing", arch: "aarch64", labels: ["machine-room-2-with-the-signing-hardware", "release"], nowhere: ["machine-room-2-with-the-signing-hardware", "release"], closest: { id: id(1), name: "arm-2", lacks: ["machine-room-2-with-the-signing-hardware", "release"] }, text: "no worker has the labels machine-room-2-with-the-signing-hardware or release" } },
+    { job: waiting.jobs[1]!.id, name: "publish", run: waiting.id, repo: "repo_infra", age_ms: 6 * MINUTE, reason: { code: "dependency", text: "other jobs of the run have to end first" } },
   );
   books.queue.acme!.total += 2;
   // The machines are larger here, and the largest are taken.

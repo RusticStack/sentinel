@@ -68,7 +68,7 @@ test("history that could not be read is a failure, not an empty history", async 
 test("every reason to wait and every state of a worker has words", async ({ page, fake }) => {
   await fake("office", { platform: true, everything: true });
   await page.goto("/queue");
-  for (const words of ["is large enough", "enough scratch disk", "are offline", "processor architecture", "labels it asks for", "Linux in a microVM", "held back by policy", "staging-database", "short of disk space"]) {
+  for (const words of ["is large enough", "200 GiB of scratch disk", "are offline: arm-1", "no worker is riscv64", "has the label gpu", "Linux in a microVM", "its organization has no worker", "its image is being looked up", "staging-database", "short of disk space"]) {
     await expect(page.getByRole("main").getByText(words).first()).toBeVisible();
   }
   await page.getByRole("region", { name: "Start by themselves" }).getByRole("listitem").click({ position: { x: 300, y: 4 } });

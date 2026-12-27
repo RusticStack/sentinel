@@ -3,7 +3,7 @@ import type { Loaded } from "@/api/loaded.ts";
 import type { Cause } from "@/components/shell/changes";
 import type { Place, RepositorySummary, RunSummary } from "@/api/types.ts";
 import type { QueuedJob } from "@/api/work.ts";
-import { reasonOf } from "../queue/reasons.ts";
+import { isStuck } from "../queue/stuck.ts";
 import { differs } from "../runs/compare.ts";
 import { branchOf, placeOf } from "../runs/names.ts";
 import { type Machine, merge, standingOf } from "../workers/machines.ts";
@@ -23,7 +23,7 @@ export const CAUSES = Object.keys(PARTS) as Cause[];
 
 export type Need =
   | { kind: "failed"; key: string; /** Null when only the state of its branch is known. */ run: RunSummary | null; repository: Place; branch: string | null; state: string; own: boolean }
-  | { kind: "stuck"; key: string; run: string; /** Null when the run is not among those in hand. */ known: RunSummary | null; jobs: { name: string; text: string }[]; /** A rule keeps it, and not the want of a worker. */ held: boolean; age_ms: number }
+  | { kind: "stuck"; key: string; run: string; /** Null when the run is not among those in hand. */ known: RunSummary | null; jobs: { name: string; text: string }[]; age_ms: number }
   | { kind: "offline"; key: string; machines: Machine[] }
   | { kind: "outdated"; key: string; count: number }
   | { kind: "storage"; key: string; organization: string; care: Care }
@@ -61,11 +61,9 @@ export function needsOf(work: Work): Need[] {
 
   const stuck = new Map<string, Extract<Need, { kind: "stuck" }>>();
   for (const { run, name, age_ms, reason } of queueOf(work)) {
-    const { text, stuck: is } = reasonOf(reason);
-    if (!is) continue;
-    const need = stuck.get(run) ?? { kind: "stuck", key: `stuck ${run}`, run, known: under.find(({ id }) => id === run) ?? null, jobs: [], held: false, age_ms };
-    need.held ||= reason.code === "policy";
-    need.jobs.push({ name, text });
+    if (!isStuck(reason.code)) continue;
+    const need = stuck.get(run) ?? { kind: "stuck", key: `stuck ${run}`, run, known: under.find(({ id }) => id === run) ?? null, jobs: [], age_ms };
+    need.jobs.push({ name, text: reason.text });
     need.age_ms = Math.max(need.age_ms, age_ms);
     stuck.set(run, need);
   }
@@ -107,7 +105,7 @@ export function sentenceOf(needs: Need[], running: { count: number; more: boolea
   const others = needs.length - failed - stuck.length;
   const said = [
     failed && `${inWords(failed)} ${failed === 1 ? "run" : "runs"} failed`,
-    waiting && `${inWords(waiting)} ${stuck.some(({ held }) => held) ? (waiting === 1 ? "job cannot start" : "jobs cannot start") : `${waiting === 1 ? "job has" : "jobs have"} nowhere to run`}`,
+    waiting && `${inWords(waiting)} ${waiting === 1 ? "job has" : "jobs have"} nowhere to run`,
     !failed && !waiting && others && `${inWords(others)} ${others === 1 ? "thing needs" : "things need"} a look`,
   ].filter((part) => typeof part === "string");
   if (unread) said.push("not everything could be read");
