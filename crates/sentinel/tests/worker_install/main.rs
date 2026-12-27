@@ -234,7 +234,7 @@ fn a_machine_or_path_that_cannot_work_is_refused_untouched() {
             "old Podman",
             "cp /usr/local/bin/podman /stub/x; printf '#!/bin/sh\\necho podman version 3.4.4\\n' >/usr/local/bin/podman",
             "cp /stub/x /usr/local/bin/podman",
-            "Podman 4 or newer",
+            "Podman 4.9 or newer",
         ),
         (
             "a foreign account",
