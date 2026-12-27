@@ -1,5 +1,5 @@
 "use client";
-import { useMemo, useState } from "react";
+import { lazy, Suspense, useMemo, useState } from "react";
 import { type About, faultIn, newerWork, type Work, workPath } from "@/api/aggregate";
 import { get } from "@/api/browser";
 import { WithRail } from "@/components/page/layouts";
@@ -16,9 +16,11 @@ import { runsHref } from "@/lib/routes";
 import { tookOf } from "@/features/runs/names";
 import { MORE, NeedRow } from "./need-row";
 import { CAUSES, firstOf, needsOf, PARTS, sentenceOf } from "./needs";
-import { Repositories } from "./repositories";
 import { RunningRow } from "./running-row";
 import { Crew } from "./crew";
+
+/** Below everything that needs somebody: it stands in the page as sent, and its script comes after the rest. */
+const Repositories = lazy(() => import("./repositories").then(({ Repositories }) => ({ default: Repositories })));
 
 const ALL = new Intl.ListFormat("en-GB");
 const MOST_NEEDS = 5;
@@ -126,7 +128,11 @@ export function Overview({ initial, about, at: first, mayRun }: { initial: Work;
         ) : null}
       </WithRail>
       {/* About one repository the page above has said it all. */}
-      {repositories?.ok && total! > 1 ? <Repositories of={repositories.value} /> : null}
+      {repositories?.ok && total! > 1 ? (
+        <Suspense>
+          <Repositories of={repositories.value} />
+        </Suspense>
+      ) : null}
     </div>
   );
 }

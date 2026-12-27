@@ -8,7 +8,6 @@ import { withStepUp } from "@/components/form/step-up";
 import { why } from "@/components/form/use-change";
 import { Button } from "@/components/ui/button";
 import { count } from "@/lib/format";
-import { Enroll, RecoveryCodes } from "./enroll";
 import { FORM, Standing } from "./setting";
 import { useUnfold } from "./use-unfold";
 
@@ -28,18 +27,26 @@ export function SecondFactor({ account, password, enrolled, pending, recovery_co
   const { open, place, turn } = useUnfold();
   const [busy, setBusy] = useState(false);
   const [codes, setCodes] = useState<string[] | null>(null);
+  // Fetched when it is needed, and before anything is changed: new codes that cannot be shown would be lost.
+  const [parts, setParts] = useState<typeof import("./enroll") | null>(null);
+  const load = () =>
+    import("./enroll").then(
+      (loaded) => (setParts(loaded), true),
+      () => (toast("failed", "The page could not load the rest of itself. Reload it and try again."), false),
+    );
 
   async function replace() {
     setBusy(true);
+    if (!(await load())) return setBusy(false);
     const result = await withStepUp(() => post<{ recovery_codes: string[] }>("/api/v1/mfa/recovery-codes"));
     setBusy(false);
     if (result.ok) setCodes(result.value.recovery_codes);
     else toast("failed", `The recovery codes are the same as before. ${why(result.error)}`);
   }
 
-  if (codes) {
+  if (codes && parts) {
     return (
-      <RecoveryCodes
+      <parts.RecoveryCodes
         codes={codes}
         onDone={() => {
           setCodes(null);
@@ -51,9 +58,9 @@ export function SecondFactor({ account, password, enrolled, pending, recovery_co
   if (!enrolled) {
     return (
       <div ref={place}>
-        {open ? (
+        {open && parts ? (
       <div className={FORM}>
-        <Enroll
+        <parts.Enroll
           account={account}
           password={password}
           pending={pending}
@@ -71,7 +78,7 @@ export function SecondFactor({ account, password, enrolled, pending, recovery_co
     ) : (
       <Standing
         action={
-          <Button size="sm" onClick={() => turn(true)}>
+          <Button size="sm" onClick={async () => (await load()) && turn(true)}>
             Set up an app
           </Button>
         }

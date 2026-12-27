@@ -33,8 +33,8 @@ func TestTheSidebarIsCountedAndAsksOnlyForWhatChanged(t *testing.T) {
 	if got := value(t, all["waiting"]); got["capacity"] != 4.0 || got["label_missing"] != 2.0 {
 		t.Errorf("waiting: %v", got)
 	}
-	// Both organizations use the same two workers.
-	if got := value(t, all["capacity"]); got["workers"] != 2.0 || got["offline"] != 1.0 || got["busy_millis"] != 4000.0 || got["all_millis"] != 8000.0 {
+	// Both organizations use the same two workers, and each is told its own jobs on them.
+	if got := value(t, all["capacity"]); got["workers"] != 2.0 || got["offline"] != 1.0 || got["busy_millis"] != 8000.0 || got["all_millis"] != 8000.0 {
 		t.Errorf("capacity: %v", got)
 	}
 	if got := value(t, all["repositories"]); got["total"] != 31.0 || got["repositories"].([]any)[0].(map[string]any)["results"] != nil {
@@ -45,6 +45,17 @@ func TestTheSidebarIsCountedAndAsksOnlyForWhatChanged(t *testing.T) {
 	_, some, _ := ask(t, front.URL+"/shell?of=runs&org=acme", nil)
 	if len(upstream.requests) != 1 || len(some) != 1 {
 		t.Errorf("asked %d times for %v", len(upstream.requests), some)
+	}
+}
+
+func TestAPlatformAdministratorIsToldTheWholeWorkerByEveryOrganization(t *testing.T) {
+	upstream := office()
+	upstream.answers["/api/v1/workers"] = strings.Replace(upstream.answers["/api/v1/workers"], "{", `{"kind":"shared",`, 2)
+	upstream.answers["/api/v1/workers"] = strings.Replace(upstream.answers["/api/v1/workers"], `{"kind":"shared",`, "{", 1)
+	front := serve(t, upstream, "")
+	_, all, _ := ask(t, front.URL+"/shell?of=workers&org=acme&org=dana", nil)
+	if got := value(t, all["capacity"]); got["workers"] != 2.0 || got["busy_millis"] != 4000.0 || got["all_millis"] != 8000.0 {
+		t.Errorf("capacity: %v", got)
 	}
 }
 

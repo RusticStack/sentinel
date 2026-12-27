@@ -26,33 +26,34 @@ test("the queue in one sentence counts what is not listed too", () => {
 
 const GIB = 2 ** 30;
 const size = (cpu: number, memory: number, disk = 100) => ({ cpu_millis: cpu * 1000, memory_bytes: memory * GIB, disk_bytes: disk * GIB });
-const worker = (whole: ReturnType<typeof size> | undefined, free = whole ?? size(0, 0), extra = {}) => ({ id: "wrk_1", connected: true, draining: false, capacity: whole, free, ...extra }) as unknown as Parameters<typeof fitsOf>[0][number];
+const worker = (whole: ReturnType<typeof size> | undefined, free = whole ?? size(0, 0), extra = {}) => ({ id: "wrk_1", connected: true, draining: false, capacity: whole, free, held: whole && { cpu_millis: whole.cpu_millis - free.cpu_millis, memory_bytes: whole.memory_bytes - free.memory_bytes }, ...extra }) as unknown as Parameters<typeof fitsOf>[0][number];
 
 test("a worker fits, is busy, is too small, or cannot take work", () => {
-  assert.deepEqual(fitOf(worker(size(8, 16)), size(8, 16)), { is: "fits", text: "Has room" });
-  assert.deepEqual(fitOf(worker(size(8, 16), size(2, 16)), size(4, 4)), { is: "busy", text: "Busy, 2 cores short now" });
-  assert.deepEqual(fitOf(worker(size(8, 16)), size(12, 24)), { is: "small", text: "4 cores and 8.0 GiB of memory short" });
-  assert.deepEqual(fitOf(worker(size(8, 16, 10)), size(1, 1, 30)), { is: "small", text: "20 GiB of disk short" });
-  assert.equal(fitOf(worker(size(8, 16), undefined, { draining: true }), size(1, 1)).text, "Draining");
-  assert.equal(fitOf(worker(size(8, 16), undefined, { connected: false }), size(1, 1)).text, "Offline");
+  assert.deepEqual(fitOf(worker(size(8, 16)), size(8, 16), true), { is: "fits", text: "Has room" });
+  assert.deepEqual(fitOf(worker(size(8, 16), size(2, 16)), size(4, 4), true), { is: "busy", text: "Busy, 2 cores short now" });
+  assert.deepEqual(fitOf(worker(size(8, 16)), size(12, 24), true), { is: "small", text: "4 cores and 8.0 GiB of memory short" });
+  assert.deepEqual(fitOf(worker(size(8, 16, 10)), size(1, 1, 30), true), { is: "small", text: "20 GiB of disk short" });
+  assert.equal(fitOf(worker(size(8, 16), undefined, { draining: true }), size(1, 1), true).text, "Draining");
+  assert.equal(fitOf(worker(size(8, 16), undefined, { connected: false }), size(1, 1), true).text, "Offline");
   // How much others use of it is not said to everybody.
-  assert.deepEqual(fitOf({ ...worker(size(8, 16)), free: undefined }, size(4, 4)), { is: "fits", text: "Large enough" });
+  assert.deepEqual(fitOf(worker(size(8, 16)), size(4, 4), false), { is: "fits", text: "Large enough" });
+  assert.deepEqual(fitOf(worker(size(8, 16), size(2, 16)), size(4, 4), false), { is: "busy", text: "Your jobs use it, 2 cores short now" });
   // A size that was not reported is not a size of nothing.
-  assert.equal(fitOf(worker(undefined), size(1, 1)).text, "Its size is not known yet");
+  assert.equal(fitOf(worker(undefined), size(1, 1), true).text, "Its size is not known yet");
 });
 
 test("the workers that would do come first, and of the small ones the closest", () => {
   const [near, far, busy, free] = [worker(size(30, 64)), worker(size(4, 8)), worker(size(64, 64), size(0, 0)), worker(size(64, 64))];
-  assert.deepEqual(fitsOf([far, near, busy, free], size(32, 32), { code: "capacity", text: "" }).map((each) => each.worker), [free, busy, near, far]);
+  assert.deepEqual(fitsOf([far, near, busy, free], size(32, 32), { code: "capacity", text: "" }, true).map((each) => each.worker), [free, busy, near, far]);
 });
 
 test("workers are compared by what they lack, the nearest first", () => {
   const reason: WaitReason = { code: "label_missing", text: "", arch: "aarch64", labels: ["gpu", "ssd"], nowhere: ["gpu"] };
   const named = (name: string, arch: string, labels: string[], extra = {}) => worker(size(8, 16), undefined, { name, arch, labels, ...extra });
-  const found = fitsOf([named("far", "x86_64", []), named("away", "aarch64", ["ssd"], { connected: false }), named("near", "aarch64", ["ssd"]), named("half", "x86_64", ["ssd"])], size(4, 4), reason);
+  const found = fitsOf([named("far", "x86_64", []), named("away", "aarch64", ["ssd"], { connected: false }), named("near", "aarch64", ["ssd"]), named("half", "x86_64", ["ssd"])], size(4, 4), reason, true);
   assert.deepEqual(found.map(({ worker: { name }, fit }) => [name, fit.text]), [["near", "Lacks gpu"], ["half", "Lacks arm64 and gpu"], ["far", "Lacks arm64, gpu and ssd"], ["away", "Offline"]]);
   assert.deepEqual(kindOf(reason), ["arm64", "the labels gpu and ssd"]);
-  assert.equal(fitsOf([named("small", "aarch64", ["ssd"])], size(12, 4), reason)[0]!.fit.text, "Lacks gpu, 4 cores short");
+  assert.equal(fitsOf([named("small", "aarch64", ["ssd"])], size(12, 4), reason, true)[0]!.fit.text, "Lacks gpu, 4 cores short");
   const runtime: WaitReason = { code: "runtime_missing", text: "", os: "linux", isolation: "microvm", have: [] };
-  assert.equal(fitsOf([named("any", "x86_64", [])], size(1, 1), runtime)[0]!.fit.text, "Lacks Linux in a microVM");
+  assert.equal(fitsOf([named("any", "x86_64", [])], size(1, 1), runtime, true)[0]!.fit.text, "Lacks Linux in a microVM");
 });
