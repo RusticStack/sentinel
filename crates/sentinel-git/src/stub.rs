@@ -107,6 +107,17 @@ pub fn file_at(
     Err(Error::UnsupportedPlatform)
 }
 
+pub fn overview(
+    _: &Path,
+    _: &str,
+    _: Option<&Access>,
+    _: &str,
+    _: usize,
+    _: Duration,
+) -> Result<Option<crate::Overview>> {
+    Err(Error::UnsupportedPlatform)
+}
+
 pub fn file_at_merge(
     _: &Path,
     _: &str,

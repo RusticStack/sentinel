@@ -74,7 +74,7 @@ A change is checked as a whole, recorded in the audit log and in force when the 
 | Setting | Default | Meaning |
 |---|---|---|
 | `placement_order` | `fastest` | `priority` offers work to the machine with the highest priority first ([workers](workers.md#limits-and-priority)) |
-| `source_destinations` | none | The hosts repositories may be fetched from, exactly: `https://host[:port]` or `ssh://user@host[:port]`, at most 128 ([sources](sources.md)) |
+| `source_destinations` | none | The servers repositories may be fetched from, exactly: `https://host[:port]` or `ssh://user@host[:port]`, at most 128. A repository of the GitHub App needs no entry ([sources](sources.md#git-servers)). An `https` entry also lets the controller look up [image tags](pipeline-schema.md#images) at a registry inside your network |
 | `auto_join` | none | [Domain auto-join](#domain-auto-join) |
 | `runners.classes`, `runners.group_id` | none, 1 | [Runner classes](#runner-classes) |
 | `backup.interval_secs`, `backup.keep` | 3000, 24 | When the controller backs up to `[backup] dir`: every 300 to 604,800 seconds, the newest 1 to 1,000 kept |

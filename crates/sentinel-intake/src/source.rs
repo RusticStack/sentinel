@@ -37,7 +37,7 @@ pub struct Binding {
 pub enum Lookup {
     Unbound,
     Unusable(&'static str),
-    Bound(Binding),
+    Bound(Box<Binding>),
 }
 
 pub fn classify(store: &Store, repo: RepoId) -> Result<Lookup, StoreError> {
@@ -59,7 +59,11 @@ pub fn classify_conn(
         Err(e) => return Err(e),
     };
     if metadata.revoked {
-        return Ok(Lookup::Unusable("binding_revoked"));
+        return Ok(Lookup::Unusable(if metadata.lost {
+            "access_removed"
+        } else {
+            "binding_revoked"
+        }));
     }
     let forge = if metadata.forge.is_some() {
         match sources_forge::grant(conn, tenant, repo) {
@@ -70,12 +74,12 @@ pub fn classify_conn(
     } else {
         None
     };
-    Ok(Lookup::Bound(Binding {
+    Ok(Lookup::Bound(Box::new(Binding {
         tenant,
         repo,
         metadata,
         forge,
-    }))
+    })))
 }
 
 pub fn lookup_conn(
@@ -85,16 +89,15 @@ pub fn lookup_conn(
     match classify_conn(conn, repo)? {
         Lookup::Unbound => Ok(None),
         Lookup::Unusable(_) => Err(StoreError::Forbidden),
-        Lookup::Bound(binding) => Ok(Some(binding)),
+        Lookup::Bound(binding) => Ok(Some(*binding)),
     }
 }
 
 /// Bind time checks the policy too, but it can be narrowed later, so every fetch rechecks it.
-pub fn destination_allowed(store: &Store, remote: &str) -> bool {
-    sentinel_protocol::source::remote(remote).is_some_and(|authority| {
-        let settings = store.settings();
-        settings.source_destinations.iter().any(|d| d == authority)
-    })
+pub fn destination_allowed(store: &Store, binding: &Binding) -> bool {
+    let approved = &store.settings().source_destinations;
+    let remote = &binding.metadata.binding.remote;
+    sources::destination_approved(approved, remote, binding.forge.is_some())
 }
 
 /// NotFound/Forbidden here means the binding changed after the lookup, so it is transient.

@@ -587,7 +587,7 @@ mod tests {
             schema["contents"][0]["text"]
                 .as_str()
                 .unwrap()
-                .contains("schema 1")
+                .contains("schema: 1")
         );
         let request = json!({ "uri":"sentinel://unknown" });
         assert_eq!(

@@ -6,7 +6,7 @@ use std::{fs, path::PathBuf, sync::Arc, time::Duration};
 use sentinel_auth::sealed::Key;
 use sentinel_core::{Labelled, RunId, UnixMillis};
 use sentinel_github::app::Current;
-use sentinel_pipeline::{CompiledPipeline, Event, EventKind, ImageRef, PinnedSource, RunSpec};
+use sentinel_pipeline::{CompiledPipeline, Event, EventKind, PinnedSource, RunSpec};
 use sentinel_store::{
     Error as StoreError, Store,
     intake::{self, Delivery, MergeDelivery, PrDelivery},
@@ -15,6 +15,7 @@ use sentinel_store::{
 };
 
 use crate::{
+    images::{self, Images, Wanted},
     poll::{Lister, TipRequest},
     source,
 };
@@ -117,6 +118,14 @@ pub trait Fetch: Send + Sync {
         request: MergeRequest<'_>,
     ) -> Result<sentinel_git::FetchedFile, sentinel_git::Error>;
     fn is_ancestor(&self, request: AncestryRequest<'_>) -> Result<bool, sentinel_git::Error>;
+    /// The default branch as it is now; `sha` of the request is not read.
+    fn overview(
+        &self,
+        request: FileRequest<'_>,
+    ) -> Result<Option<sentinel_git::Overview>, sentinel_git::Error> {
+        let _ = request;
+        Err(sentinel_git::Error::UnsupportedPlatform)
+    }
 }
 
 pub struct GitFetch;
@@ -166,6 +175,20 @@ impl Fetch for GitFetch {
             request.budget,
         )
     }
+
+    fn overview(
+        &self,
+        request: FileRequest<'_>,
+    ) -> Result<Option<sentinel_git::Overview>, sentinel_git::Error> {
+        sentinel_git::overview(
+            request.work,
+            request.remote,
+            request.access,
+            request.path,
+            request.max_bytes,
+            request.budget,
+        )
+    }
 }
 
 /// The pipelines of one document the event matched: those pinned at one revision with their images,
@@ -184,9 +207,14 @@ pub struct Resolver {
     app: Current,
     fetch: Arc<dyn Fetch>,
     lister: Arc<dyn Lister>,
+    images: Arc<Images>,
     work_root: PathBuf,
     config: Config,
 }
+
+/// Attempts at a delivery whose registry gives no answer, about a minute in all. After them the pipelines that need it are
+/// refused by name, and the others run.
+const REGISTRY_ATTEMPTS: u32 = 6;
 
 impl Resolver {
     #[allow(clippy::too_many_arguments)]
@@ -206,11 +234,12 @@ impl Resolver {
             }
         }
         Ok(Resolver {
-            store,
             key,
             app: app.into(),
             fetch,
             lister,
+            images: Arc::new(Images::of_store(Arc::clone(&store))),
+            store,
             work_root,
             config,
         })
@@ -223,9 +252,9 @@ impl Resolver {
     ) -> Result<Option<source::Binding>, StoreError> {
         Ok(match source::classify(&self.store, repo)? {
             source::Lookup::Bound(binding)
-                if source::destination_allowed(&self.store, &binding.metadata.binding.remote) =>
+                if source::destination_allowed(&self.store, &binding) =>
             {
-                Some(binding)
+                Some(*binding)
             }
             _ => None,
         })
@@ -240,6 +269,48 @@ impl Resolver {
         max_bytes: usize,
         budget: Duration,
     ) -> Result<Vec<u8>, sentinel_git::Error> {
+        self.reading(binding, |work, access| {
+            let request = FileRequest {
+                work,
+                remote: &binding.metadata.binding.remote,
+                access: Some(access),
+                sha,
+                path,
+                max_bytes,
+                budget,
+            };
+            Ok(self.fetch.file_at(request)?.bytes)
+        })
+    }
+
+    /// The default branch as it is now, with its pipeline file: over the network, in `budget` at most.
+    pub fn overview(
+        &self,
+        binding: &source::Binding,
+        budget: Duration,
+    ) -> Result<Option<sentinel_git::Overview>, sentinel_git::Error> {
+        self.reading(binding, |work, access| {
+            self.fetch.overview(FileRequest {
+                work,
+                remote: &binding.metadata.binding.remote,
+                access: Some(access),
+                sha: "",
+                path: &binding.metadata.binding.pipeline_path,
+                max_bytes: self.config.max_pipeline_bytes,
+                budget,
+            })
+        })
+    }
+
+    /// Reads a source with its own credential, in a directory that goes afterwards.
+    fn reading<T>(
+        &self,
+        binding: &source::Binding,
+        read: impl FnOnce(
+            &std::path::Path,
+            &sentinel_protocol::source::Access,
+        ) -> Result<T, sentinel_git::Error>,
+    ) -> Result<T, sentinel_git::Error> {
         let access = source::issue(
             &self.store,
             self.key.as_deref(),
@@ -251,22 +322,21 @@ impl Resolver {
             cause: sentinel_git::Cause::Auth,
             what: e.to_string(),
         })?;
-        let work = self
-            .work_root
-            .join(format!("file-{}", sentinel_core::RunId::new()));
+        let work = self.work_root.join(format!("read-{}", RunId::new()));
         let _scratch = Scratch(work.clone());
         fs::create_dir(&work).map_err(sentinel_git::Error::Io)?;
-        self.fetch
-            .file_at(FileRequest {
-                work: &work,
-                remote: &binding.metadata.binding.remote,
-                access: Some(&access),
-                sha,
-                path,
-                max_bytes,
-                budget,
-            })
-            .map(|fetched| fetched.bytes)
+        read(&work, &access)
+    }
+
+    pub fn images(&self) -> &Arc<Images> {
+        &self.images
+    }
+
+    /// Shares what is known of images with whoever else creates runs.
+    #[must_use]
+    pub fn with_images(mut self, images: Arc<Images>) -> Resolver {
+        self.images = images;
+        self
     }
 
     pub fn resolve(&self, delivery: &Delivery, now: UnixMillis) -> Result<Outcome, StoreError> {
@@ -296,7 +366,7 @@ impl Resolver {
                 );
             }
         };
-        if !source::destination_allowed(&self.store, &binding.metadata.binding.remote) {
+        if !source::destination_allowed(&self.store, &binding) {
             return self.settle(
                 delivery,
                 Outcome::Failed {
@@ -473,15 +543,9 @@ impl Resolver {
         };
         let fetched = match fetched {
             Ok(fetched) => fetched,
+            // Every repository of an account may be here, most of them without a pipeline.
             Err(sentinel_git::Error::Missing) => {
-                return self.settle(
-                    delivery,
-                    Outcome::Failed {
-                        reason: "no_pipeline",
-                        detail: None,
-                    },
-                    now,
-                );
+                return self.settle(delivery, Outcome::Ignored("no_pipeline"), now);
             }
             Err(sentinel_git::Error::TooLarge(_)) => {
                 return self.settle(
@@ -530,8 +594,18 @@ impl Resolver {
             &fetched.commit,
             &plan.checkout_ref,
             &plan.event(),
+            Some(delivery),
         )? {
             Ok(pinned) => pinned,
+            Err(Outcome::Retried { reason, detail }) => {
+                return self.retry(
+                    delivery,
+                    reason,
+                    detail,
+                    intake::Resolution::Failed("resolution_attempts"),
+                    now,
+                );
+            }
             Err(outcome) => return self.settle(delivery, outcome, now),
         };
         let refusals = pinned.refused;
@@ -572,8 +646,8 @@ impl Resolver {
     ///
     /// Each pipeline is independent: its own triggers decide whether it runs, its own jobs are
     /// pinned, and its own checks are published. One that names an artifact class this deployment
-    /// does not define, or an image without a digest, is refused alone; only when none is left does
-    /// the delivery fail.
+    /// does not define, or an image its registry does not have, is refused alone; only when none is
+    /// left does the delivery fail.
     fn pinned_runs(
         &self,
         binding: &source::Binding,
@@ -581,6 +655,7 @@ impl Resolver {
         commit: &str,
         checkout_ref: &str,
         event: &Event<'_>,
+        delivery: Option<&Delivery>,
     ) -> Result<Result<Pinned, Outcome>, StoreError> {
         let compiled = match sentinel_pipeline::compile_document(text) {
             Ok(compiled) => compiled,
@@ -613,16 +688,25 @@ impl Resolver {
             ready: Vec::with_capacity(admitted.len()),
             refused: Vec::new(),
         };
+        let mut specs = Vec::with_capacity(admitted.len());
         for pipeline in admitted {
             let name = pipeline.name.clone();
-            match pin(&classes, &source, pipeline) {
-                Ok(ready) => pinned.ready.push(ready),
+            match specify(&classes, &source, pipeline) {
+                Ok(spec) => specs.push(spec),
                 Err((reason, detail)) => pinned.refused.push(intake::Refusal {
                     pipeline: name,
                     reason,
                     detail,
                 }),
             }
+        }
+        let patient = delivery.is_none_or(|d| d.attempts + 1 < REGISTRY_ATTEMPTS);
+        match self.pin(binding.repo, specs, delivery, patient)? {
+            Ok(mut resolved) => {
+                pinned.ready.append(&mut resolved.ready);
+                pinned.refused.append(&mut resolved.refused);
+            }
+            Err(outcome) => return Ok(Err(outcome)),
         }
         if pinned.ready.is_empty() {
             return Ok(Err(Outcome::Failed {
@@ -631,6 +715,110 @@ impl Resolver {
             }));
         }
         Ok(Ok(pinned))
+    }
+
+    /// Gives every image named by tag the digest its registry has for it now: one digest for one name, whichever jobs and
+    /// pipelines use it. A registry that gives no answer is asked again later while `patient`.
+    fn pin(
+        &self,
+        repo: sentinel_core::RepoId,
+        mut specs: Vec<RunSpec>,
+        delivery: Option<&Delivery>,
+        patient: bool,
+    ) -> Result<Result<Pinned, Outcome>, StoreError> {
+        let mut wanted: Vec<Wanted> = Vec::new();
+        // For each pipeline, the jobs whose image is asked for, by position in `wanted`.
+        let mut asked: Vec<Vec<(usize, usize)>> = Vec::with_capacity(specs.len());
+        for spec in &specs {
+            let mut jobs = Vec::new();
+            for (index, (job, image)) in spec.pipeline.jobs.iter().zip(&spec.images).enumerate() {
+                if image.is_pinned() {
+                    continue;
+                }
+                let auth = match &job.spec.registry_auth {
+                    Some(name) => self.registry_auth(repo, &job.name, name, delivery)?,
+                    None => None,
+                };
+                let same = wanted
+                    .iter()
+                    .position(|known| known.image == *image && known.auth == auth);
+                jobs.push((
+                    index,
+                    same.unwrap_or_else(|| {
+                        wanted.push(Wanted {
+                            image: image.clone(),
+                            auth,
+                        });
+                        wanted.len() - 1
+                    }),
+                ));
+            }
+            asked.push(jobs);
+        }
+        let answers = self.images.digests(&wanted);
+        if patient
+            && let Some(why) = answers.iter().find_map(|answer| match answer {
+                Err(images::Error::Unavailable(why)) => Some(why),
+                _ => None,
+            })
+        {
+            return Ok(Err(Outcome::Retried {
+                reason: "registry_unreachable",
+                detail: Some(why.clone()),
+            }));
+        }
+        let mut pinned = Pinned {
+            ready: Vec::with_capacity(specs.len()),
+            refused: Vec::new(),
+        };
+        for (mut spec, jobs) in specs.drain(..).zip(asked) {
+            let mut refusal = None;
+            for (job, answer) in jobs {
+                match &answers[answer] {
+                    Ok(digest) => spec.images[job]
+                        .pin(digest)
+                        .map_err(|_| StoreError::InvalidInput("image digest"))?,
+                    Err(images::Error::Refused(why) | images::Error::Unavailable(why)) => {
+                        let job = &spec.pipeline.jobs[job];
+                        refusal = Some(format!("jobs.{}.image: {why}", job.name));
+                        break;
+                    }
+                }
+            }
+            match refusal {
+                Some(detail) => pinned.refused.push(intake::Refusal {
+                    pipeline: spec.pipeline.name.clone(),
+                    reason: "image_unresolved",
+                    detail,
+                }),
+                None => {
+                    let images = runs::pinned_images(&spec)?;
+                    pinned.ready.push((spec, images));
+                }
+            }
+        }
+        Ok(Ok(pinned))
+    }
+
+    /// The credential a job names for its registry, for an event that may use secrets at all.
+    fn registry_auth(
+        &self,
+        repo: sentinel_core::RepoId,
+        job: &str,
+        name: &str,
+        delivery: Option<&Delivery>,
+    ) -> Result<Option<Vec<u8>>, StoreError> {
+        let (Some(delivery), Some(key)) = (delivery, &self.key) else {
+            return Ok(None);
+        };
+        let (id, key) = (delivery.id, Arc::clone(key));
+        let (job, name) = (job.to_owned(), name.to_owned());
+        self.store.writer().write(move |tx| {
+            if !intake::authenticated(tx, id)? {
+                return Ok(None);
+            }
+            sentinel_store::secrets::registry_auth(tx, &key, repo, &job, &name, UnixMillis::now())
+        })
     }
 
     /// One occurrence of a stored schedule: read the ref the schedule names, pin the commit it holds
@@ -652,7 +840,7 @@ impl Resolver {
             source::Lookup::Unbound => return self.settle_scheduled(claim, "binding_revoked", now),
             source::Lookup::Unusable(reason) => return self.settle_scheduled(claim, reason, now),
         };
-        if !source::destination_allowed(&self.store, &binding.metadata.binding.remote) {
+        if !source::destination_allowed(&self.store, &binding) {
             return self.settle_scheduled(claim, "destination_refused", now);
         }
         let access = match source::issue(
@@ -736,8 +924,12 @@ impl Resolver {
             &fetched.commit,
             &claim.schedule.ref_name,
             &event,
+            None,
         )? {
             Ok(pinned) => pinned,
+            Err(Outcome::Retried { reason, detail }) => {
+                return self.retry_scheduled(claim, reason, detail, now);
+            }
             Err(Outcome::Ignored(reason)) => return self.settle_scheduled(claim, reason, now),
             Err(Outcome::Failed { reason, detail }) => {
                 self.settle_scheduled(claim, reason, now)?;
@@ -1076,18 +1268,17 @@ impl Resolver {
         now: UnixMillis,
     ) -> Result<Outcome, StoreError> {
         let deferred = delivery.clone();
-        match self
-            .store
-            .writer()
-            .write(move |tx| intake::defer(tx, &deferred, now, exhausted))
-        {
+        let met = detail.clone();
+        match self.store.writer().write(move |tx| {
+            if let Some(met) = &met {
+                intake::note(tx, deferred.id, met)?;
+            }
+            intake::defer(tx, &deferred, now, exhausted)
+        }) {
             Ok(intake::Retry::Scheduled { .. }) => Ok(Outcome::Retried { reason, detail }),
             Ok(intake::Retry::Exhausted) => Ok(match exhausted {
                 intake::Resolution::Ignored(reason) => Outcome::Ignored(reason),
-                intake::Resolution::Failed(reason) => Outcome::Failed {
-                    reason,
-                    detail: None,
-                },
+                intake::Resolution::Failed(reason) => Outcome::Failed { reason, detail },
                 intake::Resolution::Ready => Outcome::Failed {
                     reason: "resolution_attempts",
                     detail,
@@ -1111,13 +1302,12 @@ fn detail_of(refused: &[intake::Refusal]) -> Option<String> {
     })
 }
 
-/// One pipeline as a run that can be created, or the reason and the job that keep it from one.
-#[allow(clippy::type_complexity)]
-fn pin(
+/// One pipeline as the spec of a run, or the reason and the job that keep it from one.
+fn specify(
     classes: &[String],
     source: &PinnedSource,
     pipeline: CompiledPipeline,
-) -> Result<(RunSpec, Vec<(String, String)>), (&'static str, String)> {
+) -> Result<RunSpec, (&'static str, String)> {
     for job in &pipeline.jobs {
         let declared = job.spec.artifacts.iter().filter_map(|a| a.class.as_deref());
         if let Some(class) = sentinel_store::retention::unknown_class(classes, declared) {
@@ -1127,32 +1317,16 @@ fn pin(
             ));
         }
     }
-    for job in &pipeline.jobs {
-        match ImageRef::parse(&job.spec.image) {
-            Ok(image) if image.digest.is_some() => {}
-            Ok(_) => {
-                return Err((
-                    "image_unpinned",
-                    format!("jobs.{}.image: not pinned by digest", job.name),
-                ));
+    let names: Vec<String> = pipeline.jobs.iter().map(|job| job.name.clone()).collect();
+    RunSpec::new(source.clone(), pipeline).map_err(|error| {
+        let detail = match error {
+            sentinel_pipeline::run::SpecError::Image { job, .. } => {
+                format!("jobs.{}.image: not an image reference", names[job])
             }
-            Err(_) => {
-                return Err((
-                    "pipeline_invalid",
-                    format!("jobs.{}.image: not an image reference", job.name),
-                ));
-            }
-        }
-    }
-    let invalid = |_| ("pipeline_invalid", "an image reference".to_owned());
-    let spec = RunSpec::new(source.clone(), pipeline).map_err(invalid)?;
-    let images = runs::pinned_images(&spec).map_err(|_| {
-        (
-            "image_unpinned",
-            "a job image is not pinned by digest".to_owned(),
-        )
-    })?;
-    Ok((spec, images))
+            _ => "an image reference".to_owned(),
+        };
+        ("pipeline_invalid", detail)
+    })
 }
 
 #[derive(Debug, PartialEq, Eq)]

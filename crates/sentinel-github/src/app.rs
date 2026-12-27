@@ -138,8 +138,17 @@ pub struct Token {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InstallationRepo {
     pub id: u64,
+    /// The account that owns it, by GitHub's id.
+    pub owner: u64,
+    pub name: String,
     pub full_name: String,
+    pub clone_url: String,
+    /// Absent for a repository without a commit on some GitHub versions.
+    pub default_branch: Option<String>,
+    pub private: bool,
+    pub fork: bool,
     pub archived: bool,
+    pub pushed_ms: Option<i64>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -199,13 +208,6 @@ pub(crate) fn valid_path_part(part: &str) -> bool {
         && part
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RepoState {
-    Verified,
-    Changed,
-    Gone,
 }
 
 impl core::fmt::Debug for Token {
@@ -360,7 +362,7 @@ impl App {
     /// `truncated` proves membership, never absence: a caller must not revoke what it did not see.
     pub fn installation_repositories(&self, token: &Token) -> Result<InstallationRepos> {
         const PER_PAGE: u32 = 100;
-        const MAX_PAGES: u32 = 10;
+        const MAX_PAGES: u32 = 50;
         let mut repos = Vec::new();
         for page in 1..=MAX_PAGES {
             let reply = self.http.send_json_bounded(
@@ -371,27 +373,16 @@ impl App {
                 ),
                 &token.secret,
                 None,
-                1024 * 1024,
+                2 * 1024 * 1024,
             )?;
             if reply.status != 200 {
-                return Err(Error::Transport(format!("status {}", reply.status)));
+                return Err(reply.failure());
             }
             let list = reply.body["repositories"]
                 .as_array()
                 .ok_or(Error::Response("repository list"))?;
             for repo in list {
-                repos.push(InstallationRepo {
-                    id: repo["id"]
-                        .as_u64()
-                        .filter(|id| *id > 0)
-                        .ok_or(Error::Response("repository id"))?,
-                    full_name: repo["full_name"]
-                        .as_str()
-                        .filter(|name| !name.is_empty() && name.len() <= 255)
-                        .ok_or(Error::Response("repository name"))?
-                        .to_owned(),
-                    archived: repo["archived"].as_bool().unwrap_or(false),
-                });
+                repos.push(parse_listed(repo)?);
             }
             if (list.len() as u32) < PER_PAGE {
                 return Ok(InstallationRepos {
@@ -537,36 +528,6 @@ impl App {
         Answer::Known(narrowed)
     }
 
-    pub fn repository_state(
-        &self,
-        token: &Token,
-        repo: u64,
-        remote: &str,
-        account: u64,
-    ) -> Result<RepoState> {
-        let reply = self.http.send_json(
-            "GET",
-            &format!("{}/repositories/{repo}", self.endpoint),
-            &token.secret,
-            None,
-        )?;
-        match reply.status {
-            200 => {
-                let v = &reply.body;
-                let same = v["id"].as_u64() == Some(repo)
-                    && v["owner"]["id"].as_u64() == Some(account)
-                    && v["clone_url"].as_str() == Some(remote);
-                if !same || v["archived"].as_bool().unwrap_or(false) {
-                    return Ok(RepoState::Changed);
-                }
-                Ok(RepoState::Verified)
-            }
-            404 => Ok(RepoState::Gone),
-            401 => Err(Error::Response("token refused")),
-            _ => Err(Error::Transport(format!("status {}", reply.status))),
-        }
-    }
-
     pub fn source_token(
         &self,
         installation: u64,
@@ -677,6 +638,38 @@ impl App {
         )?;
         parse_token(&value, now_ms, permissions)
     }
+}
+
+fn parse_listed(repo: &Value) -> Result<InstallationRepo> {
+    let text = |value: &Value, what: &'static str| -> Result<String> {
+        value
+            .as_str()
+            .filter(|text| valid_text(text, 512))
+            .map(str::to_owned)
+            .ok_or(Error::Response(what))
+    };
+    let id = |value: &Value, what: &'static str| -> Result<u64> {
+        value
+            .as_u64()
+            .filter(|id| *id > 0 && *id <= i64::MAX as u64)
+            .ok_or(Error::Response(what))
+    };
+    Ok(InstallationRepo {
+        id: id(&repo["id"], "repository id")?,
+        owner: id(&repo["owner"]["id"], "repository owner")?,
+        name: text(&repo["name"], "repository name")?,
+        full_name: text(&repo["full_name"], "repository name")?,
+        clone_url: text(&repo["clone_url"], "repository remote")?,
+        default_branch: text(&repo["default_branch"], "repository default branch").ok(),
+        private: repo["private"].as_bool().unwrap_or(true),
+        fork: repo["fork"].as_bool().unwrap_or(false),
+        archived: repo["archived"].as_bool().unwrap_or(false),
+        pushed_ms: repo["pushed_at"].as_str().and_then(|at| {
+            let at =
+                time::OffsetDateTime::parse(at, &time::format_description::well_known::Rfc3339);
+            at.ok().map(|at| at.unix_timestamp() * 1000)
+        }),
+    })
 }
 
 fn parse_installation(v: &Value, app: u64, id: u64) -> Result<Installation> {

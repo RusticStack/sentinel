@@ -1319,6 +1319,7 @@ name = "sentinel-intake"
 version = "0.1.0-dev"
 dependencies = [
  "aws-lc-rs",
+ "base64",
  "rusqlite",
  "sentinel-auth",
  "sentinel-core",
@@ -1330,6 +1331,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "time",
+ "ureq",
 ]
 
 [[package]]

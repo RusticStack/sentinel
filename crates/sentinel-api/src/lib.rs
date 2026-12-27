@@ -5,6 +5,7 @@ pub mod auth;
 mod download_link;
 mod evidence;
 mod excerpt;
+mod first_pipeline;
 mod github;
 mod github_app;
 mod http;
@@ -18,6 +19,7 @@ mod outcomes;
 mod preview;
 mod reason;
 mod refresh;
+mod repositories;
 mod routes;
 mod secret_routes;
 mod streams;
@@ -143,7 +145,7 @@ pub struct Options {
     pub notices_every: Option<std::time::Duration>,
     /// How often the test-outcome pass reads finished attempts' reports (default 60 s); a test shortens it.
     pub outcomes_every: Option<std::time::Duration>,
-    /// Reads a source file for an excerpt; without it there are none.
+    /// Reads repositories; without it there are no excerpts and nothing to say of a repository's files.
     pub sources: Option<Sources>,
 }
 
@@ -156,6 +158,9 @@ impl std::fmt::Debug for Sources {
         f.write_str("Sources")
     }
 }
+
+/// Requests that wait for a Git server, GitHub or a registry at once. They hold no handler permit while they wait.
+pub(crate) const LOOKUPS: usize = 4;
 
 pub(crate) struct State {
     pub mail: Option<Arc<sentinel_mail::Resend>>,
@@ -189,6 +194,10 @@ pub(crate) struct State {
     pub requests: metrics::Requests,
     pub refresh: refresh::Refresh,
     pub excerpts: excerpt::Excerpts,
+    pub lookups: Arc<AtomicUsize>,
+    pub sources: Option<Sources>,
+    /// Shared with the intake, so a tag means one image to both.
+    pub images: Arc<sentinel_intake::Images>,
 }
 
 #[derive(Default)]
@@ -337,6 +346,10 @@ impl Server {
             streams::Tune::DEFAULT,
         )?);
         let goodbye = Goodbye(Arc::clone(&streams));
+        let images = options.sources.as_ref().map_or_else(
+            || Arc::new(sentinel_intake::Images::of_store(Arc::clone(&config.store))),
+            |sources| Arc::clone(sources.0.images()),
+        );
         let state = Arc::new(State {
             mail: options.mail,
             worker_setup: options.worker_setup,
@@ -366,7 +379,10 @@ impl Server {
             exchanges: Outbound::default(),
             requests: metrics::Requests::default(),
             refresh,
-            excerpts: excerpt::Excerpts::new(options.sources),
+            lookups: Arc::default(),
+            images,
+            excerpts: excerpt::Excerpts::new(options.sources.clone()),
+            sources: options.sources,
         });
         let conns = http::listen(
             listener,

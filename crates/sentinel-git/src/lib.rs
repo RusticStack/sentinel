@@ -14,7 +14,8 @@ pub mod mirror;
 pub use unix::{
     CHECKOUT_TIMEOUT, Checkout, Credential, ExitWatch, FetchedFile, MAX_PATH_BYTES, Output,
     SHALLOW, cancel_scope, checkout, checkout_at, checkout_authorized, checkout_authorized_at,
-    die_with_parent, file_at, file_at_merge, is_ancestor, ls_remote, ls_remote_ref, run, wait_step,
+    die_with_parent, file_at, file_at_merge, is_ancestor, ls_remote, ls_remote_ref, overview, run,
+    wait_step,
 };
 
 #[cfg(not(unix))]
@@ -24,7 +25,7 @@ mod stub;
 pub use stub::{
     CHECKOUT_TIMEOUT, Checkout, Credential, FetchedFile, Output, SHALLOW, cancel_scope, checkout,
     checkout_at, checkout_authorized, checkout_authorized_at, file_at, file_at_merge, is_ancestor,
-    ls_remote, ls_remote_ref, run,
+    ls_remote, ls_remote_ref, overview, run,
 };
 
 use std::fmt;
@@ -40,6 +41,16 @@ pub struct RefTip {
     pub name: String,
     pub oid: String,
     pub peeled: Option<String>,
+}
+
+/// What a repository's default branch holds: one file, and the names in its root directory.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Overview {
+    /// Without `refs/heads/`; `None` when the remote's HEAD is no branch.
+    pub branch: Option<String>,
+    pub commit: String,
+    pub file: Option<Vec<u8>>,
+    pub root: Vec<String>,
 }
 
 /// Why a remote did not give Git what was asked of it, read once from what Git printed when it failed.

@@ -7,7 +7,7 @@ use std::{
     time::Duration,
 };
 
-use sentinel_git::{Error, Merge, file_at, file_at_merge};
+use sentinel_git::{Error, Merge, file_at, file_at_merge, overview};
 use sentinel_protocol::source::{Access, Binding, Credential};
 
 struct Repo {
@@ -413,6 +413,40 @@ fn a_filtering_server_sends_only_the_pipeline_blob_of_a_merge_ref() {
         .status()
         .unwrap();
     assert!(!absent.success(), "the 2 MiB blob was never fetched");
+}
+
+#[test]
+fn the_default_branch_is_shown_with_its_pipeline_and_the_names_beside_it() {
+    let repo = repository();
+    let look = |name: &str, path: &str, limit: usize| {
+        let dir = work(&repo, name);
+        let remote = repo.path.to_str().unwrap();
+        overview(&dir, remote, None, path, limit, Duration::from_secs(30))
+    };
+    let found = look("there", ".sentinel.yml", 1024).unwrap().unwrap();
+    assert_eq!(found.branch.as_deref(), Some("main"));
+    assert_eq!(found.commit, repo.big);
+    assert_eq!(found.file.as_deref(), Some(&b"schema: 1 # second\n"[..]));
+    assert_eq!(found.root, [".sentinel.yml", "big.yml"]);
+
+    let found = look("absent", "ci/pipeline.yml", 1024).unwrap().unwrap();
+    assert_eq!((found.file, found.root.len()), (None, 2));
+    assert!(matches!(
+        look("large", "big.yml", 1024),
+        Err(Error::TooLarge(_))
+    ));
+
+    git(&repo.path, &["checkout", "-qb", "trunk/next"]);
+    let found = look("other", ".sentinel.yml", 1024).unwrap().unwrap();
+    assert_eq!(found.branch.as_deref(), Some("trunk/next"));
+
+    let empty = repo.dir.path().join("empty");
+    fs::create_dir(&empty).unwrap();
+    git(&empty, &["init", "-q", "--initial-branch=main"]);
+    let dir = work(&repo, "none");
+    let remote = empty.to_str().unwrap();
+    let found = overview(&dir, remote, None, "x", 1, Duration::from_secs(30));
+    assert!(matches!(found, Ok(None)), "{found:?}");
 }
 
 #[test]
