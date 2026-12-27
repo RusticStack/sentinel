@@ -15,7 +15,7 @@ import { Ago, useSeconds } from "@/ui/time";
 import { say, toast } from "@/ui/toast";
 import { Artifacts } from "./artifacts";
 import { Caches } from "./caches";
-import { Failures } from "./failures";
+import { Failures } from "./failures.tsx";
 import { JobList } from "./job-list";
 import { span } from "./timeline";
 import { type RunLink, useFreshDetails, useRun } from "./use-run";
