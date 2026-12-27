@@ -39,7 +39,7 @@ function Place({ href, label, covers, icon, count }: { href: string; label: stri
 /** All of the sidebar, for the side of the window and for the sheet on a narrow one. */
 export function Sidebar({ reader: { name, email, github, platform, tenants, scope, settings, mac } }: { reader: Reader }) {
   return (
-    <div className="flex h-full flex-col text-sm">
+    <div data-tips="rail" className="flex h-full flex-col text-sm">
       <div className="flex flex-col gap-1.5 px-2 pt-2 pb-1.5">
         <div className="flex h-8 min-w-0 items-center gap-1 pointer-coarse:h-10">
           <Link href="/" data-tip="Sentinel" className="flex h-7.5 shrink-0 items-center gap-2.5 rounded-md px-2 font-semibold focus-visible:outline-offset-[-2px]">
@@ -62,7 +62,7 @@ export function Sidebar({ reader: { name, email, github, platform, tenants, scop
           <Repositories />
         </Suspense>
       </nav>
-      <div className="flex flex-col gap-1 px-2 pt-1 pb-2">
+      <div className="flex flex-col gap-1 px-2 pt-2 pb-2">
         <Suspense fallback={<div className="h-[50px] rail:hidden" />}>
           <Cores />
         </Suspense>

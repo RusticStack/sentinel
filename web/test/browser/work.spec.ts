@@ -5,7 +5,7 @@ import { expect, test } from "./base.ts";
 test("the queue says for every run why it waits, and what will not start by itself", async ({ page }) => {
   await page.goto("/queue");
   const row = page.getByRole("row", { name: /acme\/storefront-web/ });
-  await expect(row).toContainText("no worker is large enough: the closest is short of 16 cores");
+  await expect(row).toContainText("no worker is large enough, the closest is 16 cores short");
   await expect(row).toContainText("2 jobs: waiting for other jobs of the run");
   await expect(page.getByText("6 jobs waiting in 3 runs.")).toBeVisible();
   await page.getByLabel("Organization").selectOption("dana");

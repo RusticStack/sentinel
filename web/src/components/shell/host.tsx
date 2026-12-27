@@ -21,7 +21,7 @@ const PhoneMenu = lazy(load.menu);
 const Tips = lazy(load.tips);
 
 /** Everything of the shell that is not there until somebody asks for it, and the keys that ask. */
-export function Host({ serverMs, places, mac, tenant, children }: { serverMs: number; places: Place[]; mac: boolean; /** The one organization of several that the pages are about. */ tenant: string | null; /** The sidebar, for the sheet. */ children: ReactNode }) {
+export function Host({ serverMs, places, mac, tenant, slugs, children }: { serverMs: number; places: Place[]; mac: boolean; /** The one organization of several that the pages are about. */ tenant: string | null; /** The organizations they are about. */ slugs: string[]; /** The sidebar, for the sheet. */ children: ReactNode }) {
   // Before anything reads the clock.
   useState(() => correct(serverMs));
   const router = useRouter();
@@ -66,7 +66,7 @@ export function Host({ serverMs, places, mac, tenant, children }: { serverMs: nu
     <>
       <Going />
       <Hints />
-      <Suspense fallback={null}>{used.palette ? <Palette open={shown === "palette"} onClose={close} places={places} tenant={tenant} /> : null}</Suspense>
+      <Suspense fallback={null}>{used.palette ? <Palette open={shown === "palette"} onClose={close} places={places} tenant={tenant} slugs={slugs} /> : null}</Suspense>
       <Suspense fallback={null}>{used.help ? <Help open={shown === "help"} onClose={close} places={places} mac={mac} /> : null}</Suspense>
       <Suspense fallback={null}>
         {used.menu ? (
@@ -93,7 +93,8 @@ function Hints() {
       over = control;
       clearTimeout(timer.current);
       setAt(null);
-      const sidebar = control?.closest<HTMLElement>(".sidebar");
+      // The sidebar's own, and the same ones in the sheet, only where their words are away.
+      const sidebar = control?.closest<HTMLElement>("[data-tips=rail]");
       if (!control || (sidebar && sidebar.offsetWidth > 64)) return;
       timer.current = setTimeout(setAt, delay, control);
     };

@@ -62,7 +62,7 @@ export function RunView({ initial, details }: { initial: RunEvent; details: Prom
   );
 
   return (
-    <main id="main" className="mx-auto max-w-page space-y-8 px-4 lg:px-6 py-6">
+    <div className="mx-auto max-w-page space-y-8 px-4 lg:px-6 py-6">
       <header>
         <nav aria-label="Breadcrumb" className="min-h-6 text-small text-quiet">
           <Link href="/" className="underline">
@@ -143,7 +143,7 @@ export function RunView({ initial, details }: { initial: RunEvent; details: Prom
           </Confirm>
         ) : null}
       </Suspense>
-    </main>
+    </div>
   );
 }
 

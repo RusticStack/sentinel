@@ -11,7 +11,7 @@ export default function Help({ open, onClose, places, mac }: { open: boolean; on
   const page = [...pageKeys].filter(([, { label }]) => label).map(([key, { label }]): [string[], string] => [[key.length === 1 ? key.toUpperCase() : key], label]);
   return (
     <Dialog open={open} onOpenChange={(next) => next || onClose()}>
-      <DialogContent className="max-w-xl!">
+      <DialogContent initialFocus="content" className="max-w-xl!">
         <DialogTitle>Keyboard shortcuts</DialogTitle>
         <div className="grid gap-x-10 gap-y-5 sm:grid-cols-2">
           <div className="flex flex-col gap-5">

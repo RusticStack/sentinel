@@ -29,10 +29,10 @@ export function reasonOf(reason: WaitReason): Reason {
   switch (reason.code) {
     case "no_matching_worker": {
       const short = listed([reason.cpu_short && cores(reason.cpu_short), reason.memory_short && `${bytes(reason.memory_short)} of memory`]);
-      return stuck(`no worker is large enough${short ? `: the closest is short of ${short}` : ""}`);
+      return stuck(`no worker is large enough${short ? `, the closest is ${short} short` : ""}`);
     }
     case "disk_short":
-      return stuck(`no worker has enough scratch disk${reason.disk_short ? `: the closest is short of ${bytes(reason.disk_short)}` : ""}`);
+      return stuck(`no worker has enough scratch disk${reason.disk_short ? `, the closest is ${bytes(reason.disk_short)} short` : ""}`);
     case "worker_offline":
       return stuck("the workers that could run it are offline");
     case "arch_mismatch":
