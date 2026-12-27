@@ -274,6 +274,7 @@ impl WorkersFile {
 }
 
 /// The recovery point is the interval plus how long a backup takes, so the default leaves ten minutes of the one-hour objective for the backup itself.
+#[cfg(feature = "server")]
 const DEFAULT_BACKUP_INTERVAL_SECS: u64 = 3_000;
 
 #[derive(Clone, Deserialize)]
