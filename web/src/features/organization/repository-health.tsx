@@ -1,7 +1,7 @@
 import type { RepositoriesSummary, RepositorySummary, RunPage, RunSummary } from "@/api/types";
 import { Problem } from "@/components/page/load";
 import { StateGlyph, StateWord } from "@/components/state";
-import { Stems, StepLine } from "@/components/time";
+import { Stems, StepLine } from "@/components/time/stems";
 import { Ago } from "@/components/time/elapsed";
 import { Link } from "@/components/ui/link";
 import { Skeleton } from "@/components/ui/skeleton";
