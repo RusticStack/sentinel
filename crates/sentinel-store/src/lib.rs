@@ -107,8 +107,7 @@ pub enum Error {
     Io(std::io::Error),
     MigrationFailed {
         from: u32,
-        reached: u32,
-        snapshot: Option<String>,
+        migration: u32,
         cause: String,
     },
     /// A newer release migrated the database, and an older one cannot run on the result.
@@ -147,23 +146,12 @@ impl fmt::Display for Error {
             Self::Io(e) => write!(f, "io: {e}"),
             Self::MigrationFailed {
                 from,
-                reached,
-                snapshot,
+                migration,
                 cause,
-            } => {
-                write!(
-                    f,
-                    "upgrading the database from schema {from} failed at migration {}: {cause}; it is at schema {reached}",
-                    reached + 1
-                )?;
-                match snapshot {
-                    Some(path) => write!(
-                        f,
-                        "; to roll back, stop, replace metadata.sqlite with {path} and start the previous release"
-                    ),
-                    None => f.write_str("; restore the last backup to roll back"),
-                }
-            }
+            } => write!(
+                f,
+                "upgrading the database from schema {from} failed at migration {migration}: {cause}; it is still at schema {from}, so the previous release can start again"
+            ),
             Self::SchemaNewer { database, binary } => write!(
                 f,
                 "the database is at schema {database} and this build reads up to {binary}; start the release that upgraded it, or restore the copy taken before that upgrade (metadata.sqlite.vNNN) or a backup"
@@ -296,7 +284,7 @@ pub fn register_functions(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// Brings an open database to the newest schema.
+/// Brings an open database to the newest schema, or leaves it as it is.
 pub fn migrate(conn: &mut Connection) -> Result<()> {
     apply(conn, schema::MIGRATIONS)
 }
@@ -307,15 +295,24 @@ fn apply(conn: &mut Connection, migrations: &[&str]) -> Result<()> {
     if database > binary {
         return Err(Error::SchemaNewer { database, binary });
     }
-    for (version, sql) in (1u32..).zip(migrations).skip(database as usize) {
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute_batch(sql)?;
-        tx.execute_batch(&format!(
-            "PRAGMA application_id = {}; PRAGMA user_version = {version};",
-            schema::APPLICATION_ID
-        ))?;
-        tx.commit()?;
+    if database == binary {
+        return Ok(());
     }
+    // All of them or none: the previous release cannot read a schema between its own and the new one.
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    for (migration, sql) in (1u32..).zip(migrations).skip(database as usize) {
+        tx.execute_batch(sql)
+            .map_err(|cause| Error::MigrationFailed {
+                from: database,
+                migration,
+                cause: cause.to_string(),
+            })?;
+    }
+    tx.execute_batch(&format!(
+        "PRAGMA application_id = {}; PRAGMA user_version = {binary};",
+        schema::APPLICATION_ID
+    ))?;
+    tx.commit()?;
     Ok(())
 }
 

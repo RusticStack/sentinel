@@ -1,4 +1,4 @@
-//! Each migration runs in its own transaction, so a failure leaves the last committed version, never half of one.
+//! All migrations of an upgrade run in one transaction, so a failure leaves the database as it was.
 
 use std::path::{Path, PathBuf};
 
@@ -143,21 +143,8 @@ fn open_with(
         }
         snapshot = Some(dest);
     }
-    match Store::open_owned(path, durability, None, owner, migrations) {
-        Ok(store) => Ok((store, snapshot)),
-        Err(Error::Sqlite(e)) if !inspection.pending().is_empty() => {
-            let reached = inspect(path)
-                .map(|i| i.database)
-                .unwrap_or(inspection.database);
-            Err(Error::MigrationFailed {
-                from: inspection.database,
-                reached,
-                snapshot: snapshot.map(|p| p.display().to_string()),
-                cause: e.to_string(),
-            })
-        }
-        Err(e) => Err(e),
-    }
+    let store = Store::open_owned(path, durability, None, owner, migrations)?;
+    Ok((store, snapshot))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -353,35 +340,26 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_migration_stays_at_its_last_good_version_and_names_the_way_back() {
+    fn an_upgrade_that_fails_at_a_later_migration_leaves_the_database_to_the_previous_release() {
         let dir = tempfile::tempdir().unwrap();
         let path = ran(dir.path(), &[FIRST]);
         let broken = "CREATE TABLE half(id INTEGER) STRICT; INSERT INTO missing VALUES (1);";
-        let Err(failed) = open_with(&path, Durability::Normal, &[FIRST, SECOND, broken]) else {
-            panic!("the migration must fail");
-        };
-        let Error::MigrationFailed {
-            from,
-            reached,
-            snapshot,
-            ..
-        } = &failed
-        else {
-            panic!("{failed}");
-        };
-        let copy = snapshot_path(&path, 1);
-        assert_eq!((*from, *reached), (1, 2));
-        assert_eq!(snapshot.as_deref(), copy.to_str());
-        assert!(failed.to_string().contains(copy.to_str().unwrap()));
-        let half: bool = Connection::open(&path)
-            .unwrap()
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name = 'half')",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert!(!half, "a migration applies whole or not at all");
+        // systemd starts a service that failed again.
+        for _ in 0..2 {
+            let failed = open_with(&path, Durability::Normal, &[FIRST, SECOND, broken]).err();
+            assert_matches!(
+                failed,
+                Some(Error::MigrationFailed {
+                    from: 1,
+                    migration: 3,
+                    ..
+                })
+            );
+            let kept: Vec<u32> = snapshots(&path).into_iter().map(|(v, _)| v).collect();
+            assert_eq!(kept, [1]);
+        }
+        open_with(&path, Durability::Normal, &[FIRST]).unwrap();
+        assert_eq!(rows(&path), 1);
         // The fixed release carries on from there.
         open_with(&path, Durability::Normal, &[FIRST, SECOND, SECOND_FIXED]).unwrap();
         assert_eq!(inspect_as(&path, 3).unwrap().database, 3);
