@@ -11,7 +11,7 @@ import { serving } from "../test/serving.ts";
 const LIMIT = 178_823;
 /** The pages that stay open all day, in a world of ordinary size: script and document in bytes on the wire, and elements. */
 /** @type {Record<string, number>} */
-const LIMITS = { overview: 175 * 1024, queue: 175 * 1024, runs: 200 * 1024 };
+const LIMITS = { overview: 175 * 1024, queue: 175 * 1024, runs: 200 * 1024, "run page": 200 * 1024, "log page": 200 * 1024 };
 const DOCUMENT = { bytes: 60 * 1024, elements: 1_500 };
 const web = path.join(import.meta.dirname, "..");
 const { origin, stop } = await serving(4390, { SENTINEL_API: "" });

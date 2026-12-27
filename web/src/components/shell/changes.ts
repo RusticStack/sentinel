@@ -1,7 +1,7 @@
 "use client";
 import { useRouter } from "next/navigation";
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
-import { type Topic, changes, Refused } from "@/api/live";
+import type { Topic } from "@/api/live";
 import type { Fault } from "@/api/loaded";
 import { now } from "@/lib/now";
 
@@ -87,15 +87,19 @@ export function listen(tenant: string | null, position: string | null): () => vo
   say(START);
   document.addEventListener("visibilitychange", seen);
   void (async () => {
+    // After the page has come: what changed meanwhile, the first answer says.
+    const live = await import("@/api/live").catch(() => null);
+    if (over.signal.aborted) return;
+    if (!live) return say({ since: now() });
     try {
       const options = { signal: over.signal, onLink: (link: string) => say({ since: link === "live" ? null : (stream.since ?? now()) }) };
-      for await (const topics of changes(tenant, position, options)) {
+      for await (const topics of live.changes(tenant, position, options)) {
         for (const topic of topics) newest.set(topic, now());
         for (const each of readers) want(each, topics);
       }
     } catch (error) {
       if (over.signal.aborted) return;
-      if (!(error instanceof Refused)) throw error;
+      if (!(error instanceof live.Refused)) throw error;
       say(error.fault.status === 401 ? { ended: true } : { since: stream.since ?? now() });
     }
   })();

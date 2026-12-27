@@ -1,6 +1,6 @@
 import type { Loaded } from "@/api/loaded";
 import type { Topic } from "@/api/live";
-import { reasonOf } from "@/features/queue/reasons";
+import { isStuck } from "@/features/queue/stuck";
 
 /** What the sidebar says about the reader's work. Null: it could not be read, or is not known, and is left out. */
 export interface Standing {
@@ -52,7 +52,7 @@ export function standingOf({ running, waiting, capacity, repositories }: ShellPa
   const machines = capacity?.ok ? capacity.value : null;
   return {
     running: running?.ok ? running.value : null,
-    stuck: waiting?.ok ? Object.entries(waiting.value).reduce((sum, [code, jobs]) => sum + (reasonOf({ code }).stuck ? jobs : 0), 0) : null,
+    stuck: waiting?.ok ? Object.entries(waiting.value).reduce((sum, [code, jobs]) => sum + (isStuck(code) ? jobs : 0), 0) : null,
     offline: machines && machines.offline,
     cores: machines?.all_millis ? { busy: Math.round(machines.busy_millis / 1000), all: Math.round(machines.all_millis / 1000) } : null,
     repositories: all.map(({ repository: { tenant, name }, branch, state, usual_ms }) => ({
