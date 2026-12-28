@@ -4,10 +4,10 @@ import type { Member, MemberAccess } from "@/api/administration";
 import type { Grant } from "@/api/types";
 import { useChange, why } from "@/components/form/use-change";
 import { type Column, DataTable } from "@/components/table/data-table";
+import { RowLink } from "@/components/table/opens";
 import { Ago } from "@/components/time/elapsed";
 import { Button } from "@/components/ui/button";
 import { FolderGit2Icon, KeyRoundIcon, SquareTerminalIcon } from "@/components/ui/icons";
-import { Link } from "@/components/ui/link";
 import { DAY, days } from "@/lib/amounts";
 import { useOverTime } from "@/lib/clock";
 import { count, shortId, utc } from "@/lib/format";
@@ -61,9 +61,9 @@ export function ServiceAccountTable({ slug, accounts, at }: { slug: string; acco
       width: "md:w-[34%]",
       cell: ({ member }) => (
         <span className="flex min-w-0 items-center gap-2">
-          <Link href={serviceAccountHref(slug, member.user)} title={memberName(member)} className="-my-1 truncate py-1 decoration-line-strong hover:underline">
+          <RowLink href={serviceAccountHref(slug, member.user)} title={memberName(member)} className="-my-1 truncate py-1">
             {memberName(member)}
-          </Link>
+          </RowLink>
           {member.active ? null : <span className="shrink-0 font-normal text-warn">suspended</span>}
         </span>
       ),
@@ -105,7 +105,7 @@ export function ServiceAccountTable({ slug, accounts, at }: { slug: string; acco
       },
     },
   ];
-  return <DataTable label={`Service accounts of ${slug}`} columns={columns} groups={[{ key: "all", rows: accounts }]} rowKey={({ member }) => member.user} mark={() => <SquareTerminalIcon className="text-faint" />} />;
+  return <DataTable label={`Service accounts of ${slug}`} columns={columns} groups={[{ key: "all", rows: accounts }]} rowKey={({ member }) => member.user} opens={({ member }) => serviceAccountHref(slug, member.user)} mark={() => <SquareTerminalIcon className="text-faint" />} />;
 }
 
 export function Tokens({ account, grants, repositories, at }: { account: string; grants: Grant[]; /** Names by ID. */ repositories: Record<string, string>; at: number }) {
@@ -216,12 +216,12 @@ export function ServiceRepositoryTable({ slug, account, repos }: { slug: string;
       head: "Repository",
       width: "md:w-[50%]",
       cell: ({ name }) => (
-        <Link href={repositoryHref(slug, name)} title={name} className="-my-1 truncate py-1 decoration-line-strong hover:underline">
+        <RowLink href={repositoryHref(slug, name)} title={name} className="-my-1 truncate py-1">
           {name}
-        </Link>
+        </RowLink>
       ),
     },
     { head: "May", cell: ({ access }) => accessWords(access) },
   ];
-  return <DataTable label={`Repositories of ${account}`} columns={columns} groups={[{ key: "all", rows: repos }]} rowKey={({ name }) => name} mark={() => <FolderGit2Icon className="text-faint" />} />;
+  return <DataTable label={`Repositories of ${account}`} columns={columns} groups={[{ key: "all", rows: repos }]} rowKey={({ name }) => name} opens={({ name }) => repositoryHref(slug, name)} mark={() => <FolderGit2Icon className="text-faint" />} />;
 }

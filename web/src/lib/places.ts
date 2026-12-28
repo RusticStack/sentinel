@@ -11,8 +11,7 @@ export const workersHref = (org?: string) => address("/workers", { org });
 export const workerHref = (id: string) => address(`/workers/${id}`);
 
 type Query = Record<string, string | null | undefined>;
-/** `run`: the one that the panel shows. */
-export const queueHref = (query: { run?: string } = {}) => address("/queue", query);
+export const queueHref = () => address("/queue");
 export const durationsHref = (query: Query = {}) => address("/history", query);
 export const flakyHref = (query: Query = {}) => address("/history/flaky", query);
 export const searchLogsHref = (query: Query = {}) => address("/history/search", query);

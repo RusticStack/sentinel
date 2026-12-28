@@ -43,11 +43,11 @@ export function Install({ organizations }: { organizations: Connectable[] }) {
         {organizations.map(({ slug, kind, installations }, i) => {
           const connected = installations?.length;
           return (
-            <li key={slug} className="flex flex-wrap items-center gap-x-6 gap-y-2 border-b py-2.5">
-              <div className="min-w-0 flex-1 basis-56">
+            <li key={slug} className="flex flex-wrap items-center gap-x-6 gap-y-2 py-2.5 not-first:border-t">
+              <div className="min-w-0 flex-1 basis-48">
                 <p className="font-medium wrap-anywhere">{slug}</p>
                 {connected ? (
-                  installations.map((each) => <State key={each.id} of={each} />)
+                  installations.map((each) => <State key={each.id} of={each} slug={slug} />)
                 ) : (
                   <p className="text-muted-foreground">{installations ? (kind === "personal" ? "Your own namespace, for your GitHub account" : "Not connected") : "Its connections could not be read"}</p>
                 )}
@@ -72,11 +72,11 @@ export function Install({ organizations }: { organizations: Connectable[] }) {
   );
 }
 
-function State({ of: { account, state, repositories, settings_url } }: { of: Installation }) {
+function State({ of: { account, state, repositories, settings_url }, slug }: { of: Installation; /** Whose name stands above it. */ slug: string }) {
   if (state === "active") {
     return (
       <p className="text-muted-foreground">
-        {account} on GitHub, {repositories ? `${count(repositories, "repository", "repositories")} added` : "no repository added yet"}
+        {account === slug ? "Connected" : `${account} on GitHub`}, {repositories ? `${count(repositories, "repository", "repositories")} added` : "no repository added yet"}
       </p>
     );
   }

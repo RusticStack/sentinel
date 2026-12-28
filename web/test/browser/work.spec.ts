@@ -71,8 +71,6 @@ test("every reason to wait and every state of a worker has words", async ({ page
   for (const words of ["is large enough", "200 GiB of scratch disk", "are offline: arm-1", "no worker is riscv64", "has the label gpu", "Linux in a microVM", "its organization has no worker", "its image is being looked up", "staging-database", "short of disk space"]) {
     await expect(page.getByRole("main").getByText(words).first()).toBeVisible();
   }
-  await page.getByRole("region", { name: "Start by themselves" }).getByRole("listitem").click({ position: { x: 300, y: 4 } });
-  for (const words of ["its concurrency group is full", "it starts next"]) await expect(page.getByRole("main").getByText(words)).toBeVisible();
   await page.goto("/workers");
   for (const name of ["unfit-1", "leaving-1", "capped-1", "older-1", "silent-1"]) {
     await page.getByRole("link", { name, exact: true }).click();
