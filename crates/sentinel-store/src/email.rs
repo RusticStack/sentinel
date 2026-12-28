@@ -212,52 +212,58 @@ pub(crate) struct Outgoing<'a> {
     pub ttl_ms: i64,
 }
 
-/// The mailbox's allowance, shared by every requester: the outbox bound, the per-hour cap, and a
-/// cooldown between two messages of one kind (an invitation does not delay a verification).
-pub(crate) fn recipient_allows(
+/// When the mailbox may get its next message of a kind, whoever asked for the ones before it: `RECIPIENT_PER_WINDOW` in a
+/// window, and a cooldown between two of one kind (an invitation does not delay a verification). `None` when the outbox
+/// is full. A time that is not `now` is nothing to tell a requester: it says that somebody else wrote there.
+fn next_for_recipient(
     conn: &Connection,
     recipient: &str,
     kind: Kind,
     now: UnixMillis,
-) -> Result<bool> {
+) -> Result<Option<UnixMillis>> {
     let pending: i64 = conn
         .prepare_cached("SELECT COUNT(*) FROM mail_outbox WHERE state = 0")?
         .query_row([], |r| r.get(0))?;
     if pending >= MAX_PENDING {
-        return Ok(false);
+        return Ok(None);
     }
-    let (recent, last_of_kind): (i64, Option<i64>) = conn
+    let (last_of_kind, full_until): (Option<i64>, Option<i64>) = conn
         .prepare_cached(
-            "SELECT COUNT(*), MAX(CASE WHEN kind = ?3 THEN created_ms END) FROM mail_outbox
-             WHERE recipient = ?1 AND created_ms > ?2",
+            "SELECT (SELECT MAX(next_attempt_ms) FROM mail_outbox WHERE recipient = ?1 AND kind = ?2),
+                    (SELECT next_attempt_ms FROM mail_outbox WHERE recipient = ?1
+                     ORDER BY next_attempt_ms DESC LIMIT 1 OFFSET ?3)",
         )?
-        .query_row(
-            params![recipient, now.0 - RESEND_WINDOW_MS, kind as u8],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )?;
-    Ok(recent < RECIPIENT_PER_WINDOW
-        && last_of_kind.is_none_or(|last| last <= now.0.saturating_sub(RECIPIENT_COOLDOWN_MS)))
+        .query_row(params![recipient, kind as u8, RECIPIENT_PER_WINDOW - 1], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })?;
+    let next = [
+        last_of_kind.map(|at| at.saturating_add(RECIPIENT_COOLDOWN_MS)),
+        full_until.map(|at| at.saturating_add(RESEND_WINDOW_MS)),
+    ];
+    Ok(Some(UnixMillis(
+        next.into_iter().flatten().fold(now.0, i64::max),
+    )))
 }
 
+/// Queues the message for when the mailbox may get it, or answers that the outbox is full.
 pub(crate) fn enqueue(
     tx: &Transaction<'_>,
     key: &Key,
     message: &Outgoing<'_>,
     now: UnixMillis,
 ) -> Result<bool> {
-    if !recipient_allows(tx, message.recipient, message.kind, now)? {
+    let Some(at) = next_for_recipient(tx, message.recipient, message.kind, now)? else {
         return Ok(false);
-    }
-    enqueue_judged(tx, key, message, now)?;
+    };
+    enqueue_at(tx, key, message, at, now)?;
     Ok(true)
 }
 
-/// Inserts the message. The caller has already had `recipient_allows` answer yes in this transaction and has written no
-/// `mail_outbox` row since, so asking again would repeat three reads on the single writer for the same answer.
-pub(crate) fn enqueue_judged(
+fn enqueue_at(
     tx: &Transaction<'_>,
     key: &Key,
     message: &Outgoing<'_>,
+    at: UnixMillis,
     now: UnixMillis,
 ) -> Result<()> {
     let Outgoing {
@@ -276,12 +282,13 @@ pub(crate) fn enqueue_judged(
     wipe_string(&mut plain);
     tx.execute(
         "INSERT INTO mail_outbox(id, kind, recipient, body, state, attempts, next_attempt_ms,
-            created_ms, expires_ms) VALUES (?1, ?2, ?3, ?4, 0, 0, ?5, ?5, ?6)",
+            created_ms, expires_ms) VALUES (?1, ?2, ?3, ?4, 0, 0, ?5, ?6, ?7)",
         params![
             id.as_bytes(),
             kind as u8,
             recipient,
             sealed,
+            at.0,
             now.0,
             now.0.saturating_add(ttl_ms)
         ],
@@ -330,7 +337,10 @@ pub(crate) fn invitation_message(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Requested {
     Queued,
+    /// A link was made and no message will bring it: there is no delivery, or somebody else has proven the address. The
+    /// requester is not told which.
     Undelivered,
+    /// This account asked too often, or the outbox is full.
     Throttled,
     Suppressed,
 }
@@ -413,7 +423,7 @@ fn request_canonical(
     invitation: Option<InvitationId>,
     now: UnixMillis,
 ) -> Result<Requested> {
-    if !live_user(tx, user)? || verified_elsewhere(tx, email, user)? {
+    if !live_user(tx, user)? {
         return Ok(Requested::Suppressed);
     }
     let already: bool = tx
@@ -425,13 +435,15 @@ fn request_canonical(
     if already && invitation.is_none() {
         return Ok(Requested::Suppressed);
     }
-    let minted: i64 = tx
+    let (minted, last): (i64, Option<i64>) = tx
         .prepare_cached(
-            "SELECT COUNT(*) FROM email_verifications WHERE user_id = ?1 AND created_ms > ?2",
+            "SELECT COUNT(*), MAX(CASE WHEN email = ?3 THEN created_ms END)
+             FROM email_verifications WHERE user_id = ?1 AND created_ms > ?2",
         )?
-        .query_row(params![user.as_bytes(), now.0 - RESEND_WINDOW_MS], |r| {
-            r.get(0)
-        })?;
+        .query_row(
+            params![user.as_bytes(), now.0 - RESEND_WINDOW_MS, email],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
     if minted >= RESENDS_PER_WINDOW {
         return Ok(Requested::Throttled);
     }
@@ -440,16 +452,26 @@ fn request_canonical(
         _ => None,
     };
     // Judged before the token is minted: a refused request must not void the link already mailed.
-    if delivery.is_some() && !recipient_allows(tx, email, Kind::Verification, now)? {
-        return Ok(Requested::Throttled);
+    let mut at = now;
+    if delivery.is_some() {
+        if last.is_some_and(|last| last > now.0.saturating_sub(RECIPIENT_COOLDOWN_MS)) {
+            return Ok(Requested::Throttled);
+        }
+        let Some(next) = next_for_recipient(tx, email, Kind::Verification, now)? else {
+            return Ok(Requested::Throttled);
+        };
+        at = next;
     }
+    // An address somebody else has proven is claimed like any other: the account shows it and asks again as often.
     let secret = mint(tx, user, email, invitation, now, false)?;
     let Some((key, url)) = delivery else {
         return Ok(Requested::Undelivered);
     };
+    if verified_elsewhere(tx, email, user)? {
+        return Ok(Requested::Undelivered);
+    }
     let (subject, mut body) = verification_message(&url, &secret);
-    // `delivery` is Some only after `recipient_allows` said yes above, and minting wrote no outbox row since.
-    let queued = enqueue_judged(
+    let queued = enqueue_at(
         tx,
         key,
         &Outgoing {
@@ -459,6 +481,7 @@ fn request_canonical(
             body: &body,
             ttl_ms: VERIFICATION_TTL_MS,
         },
+        at,
         now,
     );
     wipe_string(&mut body);

@@ -229,9 +229,9 @@ export function office(now = Date.now()): Office {
       dana: { jobs: [], total: 0, paused: null },
     },
     pools: [
-      { id: "pool_shared", name: "default", kind: "shared", owner: null, grants: ["acme", "dana"], workers: 2 },
-      { id: "pool_acme", name: "acme-arm", kind: "dedicated", owner: "acme", grants: [], workers: 1 },
-      { id: "pool_spare", name: "spare", kind: "shared", owner: null, grants: [], workers: 1 },
+      { id: "pool_shared", name: "default", kind: "shared", owner: null, grants: ["acme", "dana"], shares: {}, workers: 2 },
+      { id: "pool_acme", name: "acme-arm", kind: "dedicated", owner: "acme", grants: [], shares: {}, workers: 1 },
+      { id: "pool_spare", name: "spare", kind: "shared", owner: null, grants: [], shares: {}, workers: 1 },
     ],
     workers,
     hosts: [
@@ -307,7 +307,7 @@ export function office(now = Date.now()): Office {
       at_ms: now - i * 7 * HOUR,
       action: i % 3 ? "rerun_job" : "cancel_run",
       target: i % 3 ? id("job", 22) : FAILED,
-      actor: i % 4 === 3 ? null : i % 2 ? id("usr", 2) : "usr_1",
+      actor: i % 4 === 3 ? null : i % 8 === 5 ? id("usr", 99) : i % 2 ? id("usr", 2) : "usr_1",
       via: i % 4 === 3 ? "host_local" : "session",
       client: null,
     })),
@@ -322,7 +322,7 @@ export function office(now = Date.now()): Office {
       { user: id("usr", 51), display_name: "Ines Carvalho", email: "ines@example.test", email_verified: true, applied_ms: now - 2 * DAY },
       { user: id("usr", 52), display_name: "Somebody Unknown", email: "ceo@example.test", email_verified: false, applied_ms: now - 3 * HOUR },
     ],
-    policy: { registration: "invite_only", tenant_creation: "super_admin_only", installation_binding: "super_admin_only" },
+    policy: { registration: "invite_only", installation_binding: "super_admin_only" },
     deployment: {
       ...DEFAULTS,
       auto_join: ["example.test=acme", "partner.example"],
@@ -358,7 +358,9 @@ export function office(now = Date.now()): Office {
       at_ms: now - i * 3 * HOUR,
       event: ["session-created", "membership-set", "platform-override", "step-up-failed", "worker-enrollment-issued"][i % 5]!,
       actor: i % 6 === 5 ? null : "usr_1",
-      subject: i % 5 === 1 ? id("usr", 2) : null,
+      actor_name: i % 6 === 5 ? null : "Dana Okafor",
+      subject: [null, id("usr", 2), "ten_1", null, i % 2 ? "pool_shared" : "pool_gone"][i % 5]!,
+      subject_name: [null, "Mina Park", "acme", null, i % 2 ? "default" : null][i % 5]!,
       host_local: i % 6 === 5,
       detail: i % 5 === 2 ? "covering for the administrator on leave" : null,
     })),
@@ -460,16 +462,6 @@ export function handle(state: World, it: Office, { method, parts, query, body, h
     worker.draining = b === "drain";
     if (!worker.draining) delete worker.held_off_until_ms;
     return ok({ worker: a, draining: worker.draining });
-  }
-  if (area === "orgs" && change) {
-    if (it.policy.tenant_creation === "super_admin_only" && !state.me.super_admin) return denied();
-    if (state.tenants.some(({ slug }) => slug === body.slug)) return refuse(409, "conflict", "slug already taken"), true;
-    state.tenants.push({ slug: body.slug, role: "admin", kind: "organization", membership: "app" });
-    state.repositories[body.slug] = [];
-    it.members[body.slug] = [];
-    it.settings[body.slug] = { ...it.settings.acme!, slug: body.slug, created_ms: now };
-    it.queue[body.slug] = { jobs: [], total: 0, paused: null };
-    return ok({ slug: body.slug, role: "admin" }, 201);
   }
   if (area === "grants" && method === "DELETE") {
     const grant = Object.values(it.grants).flat().find((each) => each.id === a);
@@ -699,12 +691,13 @@ export function handle(state: World, it: Office, { method, parts, query, body, h
       if (!b && !change) return ok({ pools: it.pools });
       if (!b) {
         if (it.pools.some(({ name }) => name === body.name)) return refuse(409, "conflict", "pool name already taken"), true;
-        it.pools.push({ id: `pool_${body.name}`, name: body.name, kind: body.kind, owner: body.tenant ?? null, grants: [], workers: 0 });
+        it.pools.push({ id: `pool_${body.name}`, name: body.name, kind: body.kind, owner: body.tenant ?? null, grants: [], shares: {}, workers: 0 });
         return ok({ id: `pool_${body.name}`, name: body.name }, 201);
       }
       const pool = it.pools.find((each) => each.id === b)!;
       if (!it.tenants.some(({ slug, active }) => slug === d && active)) return missing();
-      pool.grants = method === "PUT" ? [...pool.grants, d] : pool.grants.filter((slug) => slug !== d);
+      const others = pool.grants.filter((slug) => slug !== d);
+      pool.grants = method === "PUT" ? [...others, d] : others;
       return ok({ pool: b, granted: method === "PUT" });
     }
     if (a === "workers") {

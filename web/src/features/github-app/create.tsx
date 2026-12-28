@@ -1,27 +1,33 @@
 "use client";
 import { useEffect, useRef, useState } from "react";
 import { explain, post } from "@/api/browser";
-import type { GithubApp, GithubManifest } from "@/api/types";
+import type { GithubApp, GithubManifest, Tenant } from "@/api/types";
 import { BusyButton } from "@/components/form/busy-button";
 import { Choices } from "@/components/form/choices";
 import { Field } from "@/components/form/field";
 import { FormProblem } from "@/components/form/form-problem";
 import { withStepUp } from "@/components/form/step-up";
 import { useForm } from "@/components/form/use-form";
+import { useAccessChange } from "@/features/organization/reason";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { tooMany } from "@/lib/format";
 import { CREATE_REFUSAL, isGithubLogin } from "@/lib/github-app";
 
-export function CreateApp() {
-  const [owner, setOwner] = useState("organization");
+/** For one organization, or without one for the App that organizations share. */
+export function CreateApp({ organization }: { organization?: { slug: string; kind: Tenant["kind"] } }) {
+  // Nobody else could install the private App of a person, so an organization's belongs to an organization.
+  const personal = organization?.kind !== "organization";
+  const [owner, setOwner] = useState(organization?.kind === "personal" ? "user" : "organization");
+  const { send } = useAccessChange();
   const [manifest, setManifest] = useState<GithubManifest | null>(null);
   const handover = useRef<HTMLFormElement>(null);
   const { form, busy, problems } = useForm(async ({ login = "", shared }) => {
     if (owner === "organization" && !isGithubLogin(login.trim())) return { login: "Enter the organization's name as it is in its GitHub address, such as my-org." };
-    const result = await withStepUp(() =>
-      post<GithubManifest>("/api/v1/github/app/manifest", { owner: owner === "user" ? { kind: "user" } : { kind: "organization", login: login.trim() }, public: Boolean(shared) }),
-    );
+    const by = owner === "user" ? { kind: "user" } : { kind: "organization", login: login.trim() };
+    const result = organization
+      ? await send<GithubManifest>("create", `/api/v1/tenants/${encodeURIComponent(organization.slug)}/github/app/manifest`, { method: "POST", body: { owner: by, public: Boolean(shared) } })
+      : await withStepUp(() => post<GithubManifest>("/api/v1/github/app/manifest", { owner: by }));
     if (result.ok) return setManifest(result.value);
     const { error } = result;
     const why = CREATE_REFUSAL[error.details?.reason as NonNullable<GithubApp["create_refusal"]>];
@@ -34,28 +40,32 @@ export function CreateApp() {
   return (
     <>
       <form {...form} className="flex flex-col gap-5">
-        <Choices
-          name="owner"
-          legend="Who owns the App on GitHub?"
-          chosen={owner}
-          onChoose={setOwner}
-          options={[
-            { value: "organization", label: "A GitHub organization", hint: "You need to be one of its owners." },
-            { value: "user", label: "Your own GitHub account", hint: "The one you are signed in to on github.com." },
-          ]}
-        />
+        {personal ? (
+          <Choices
+            name="owner"
+            legend="Who owns the App on GitHub?"
+            chosen={owner}
+            onChoose={setOwner}
+            options={[
+              { value: "organization", label: "A GitHub organization", hint: "You need to be one of its owners." },
+              { value: "user", label: "Your own GitHub account", hint: "The one you are signed in to on github.com." },
+            ]}
+          />
+        ) : null}
         {owner === "organization" ? (
           <Field label="Organization on GitHub" error={problems.login}>
             {(wiring) => <Input large {...wiring} name="login" autoComplete="off" autoCapitalize="none" spellCheck={false} className="max-w-80" />}
           </Field>
         ) : null}
-        <label className="flex cursor-pointer items-start gap-2.5">
-          <Checkbox name="shared" className="mt-0.5" />
-          <span className="min-w-0">
-            <span className="block font-medium">Others may install it</span>
-            <span className="block text-xs text-muted-foreground">Needed when more than one GitHub organization or account uses this deployment. Without it, only the owner can install the App.</span>
-          </span>
-        </label>
+        {organization ? (
+          <label className="flex cursor-pointer items-start gap-2.5">
+            <Checkbox name="shared" className="mt-0.5" />
+            <span className="min-w-0">
+              <span className="block font-medium">Other GitHub accounts may install it</span>
+              <span className="block text-xs text-muted-foreground">Needed when the repositories of {organization.slug} are spread over several accounts. Without it, only the owner can install the App.</span>
+            </span>
+          </label>
+        ) : null}
         <FormProblem>{problems.form}</FormProblem>
         <BusyButton type="submit" variant="primary" size="lg" busy={busy || manifest !== null} className="self-start">
           {busy || manifest ? "Going to GitHub…" : "Create on GitHub"}

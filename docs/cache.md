@@ -34,7 +34,7 @@ So with `downloads` and `compiler`, a changed lock file still finds the last con
 
 ## What happens in a job
 
-Before the first step the worker puts the cached files in place; after the last it stores what is new. The job works on its own version, so jobs that run at the same time do not disturb each other.
+Before the first step the worker puts the cached files in place. Once the job has its result, it stores what is new; the result does not wait for that. The job works on its own version, so jobs that run at the same time do not disturb each other.
 
 | The job | Stores |
 |---|---|
@@ -62,7 +62,7 @@ Name the default branch exactly in the repository's [allowed refs](sources.md), 
 
 ## On another worker
 
-A worker that lacks a cache asks the controller, which keeps a copy of what workers stored. That may take at most 5 seconds of a job, or a quarter of its timeout if that is less; past it the job starts without. Nothing needs to be set up. The copies count towards nobody's quota but are the first thing to go when an organization reaches its own.
+A worker that lacks a cache asks the controller, which keeps a copy of what workers stored. A cache in which only the times of files changed is not sent again for a day. That may take at most 5 seconds of a job, or a quarter of its timeout if that is less; past it the job starts without. Nothing needs to be set up. The copies count towards nobody's quota but are the first thing to go when an organization reaches its own.
 
 ## Reuse the result of a whole job
 
@@ -91,6 +91,8 @@ The run's page and `sentinel cache show` list each cache of a job: whether it wa
 | `wrong_trust` | It belongs to another of the three groups |
 | `corrupt`, `unsealed` | It was damaged or incomplete, and is replaced |
 | `unavailable` | It could not be read or fetched in time |
+
+A cache is stored after the job has its verdict. A job that finds none while another one on the same worker is still storing the first waits for it, for at most 30 seconds.
 
 A cache marked **costly** took longer to restore than it saved. That happens with many small files that install quickly: a `node_modules` beside an npm cache is often not worth it. Keep only the download cache then.
 

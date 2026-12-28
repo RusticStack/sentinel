@@ -3,7 +3,6 @@ export interface Answers {
   email: string;
   display_name: string;
   registration: "closed" | "invite-only" | "approval-required";
-  tenant_creation: "super-admin-only" | "approved-users";
   instance_name: string;
   base_url: string;
   organization: string;
@@ -14,7 +13,6 @@ export const EMPTY: Answers = {
   email: "",
   display_name: "",
   registration: "invite-only",
-  tenant_creation: "super-admin-only",
   instance_name: "Sentinel",
   base_url: "",
   organization: "",
@@ -23,7 +21,6 @@ export const EMPTY: Answers = {
 
 const CHOICES: Partial<Record<keyof Answers, string[]>> = {
   registration: ["closed", "invite-only", "approval-required"],
-  tenant_creation: ["super-admin-only", "approved-users"],
 };
 
 /** Only the named answers, whatever else is in the object: nothing secret may get into storage through here. */

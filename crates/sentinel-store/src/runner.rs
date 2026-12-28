@@ -11,7 +11,7 @@ use crate::{
     Error, Result,
     auth::Authority,
     intake::{self, Accepted, Delivery},
-    local_auth::{Event, audit},
+    local_auth::{About, Event, audit_about},
     runner_lease,
     switch::Switch,
 };
@@ -503,11 +503,11 @@ pub fn set_mode(
     if !enabled {
         runner_lease::withdraw(tx, tenant, None, runner_lease::DISABLED)?;
     }
-    audit(
+    audit_about(
         tx,
         Event::RunnerModeChanged,
         authority.actor(),
-        None,
+        About::Tenant(tenant),
         authority.host_local(),
         Some(if enabled { "enabled" } else { "disabled" }),
     )?;

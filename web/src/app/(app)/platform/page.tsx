@@ -19,7 +19,7 @@ export default async function TenantsPage({ searchParams }: PageProps<"/platform
       section=""
       title="Organizations"
       facts="Everybody's, personal spaces included. Being here gives you no access to their runs, logs or code."
-      actions={<CreateOrganization platform size="sm" />}
+      actions={<CreateOrganization size="sm" />}
       skeleton={<TableSkeleton label="Reading the organizations" rows={8} columns={3} />}
     >
       <Tenants from={typeof after === "string" && /^[a-z0-9-]{1,63}$/.test(after) ? after : null} />

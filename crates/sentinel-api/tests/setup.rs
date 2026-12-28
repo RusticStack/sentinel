@@ -12,8 +12,8 @@ use sentinel_store::{
     local_auth::{self, Policy},
     logs::LogStore,
     objects::Objects,
-    registration::{self, Authority, DeploymentPolicy, TenantCreation},
-    setup,
+    registration::Authority,
+    setup, tenancy,
 };
 use serde_json::{Value, json};
 
@@ -92,7 +92,6 @@ fn body(token: &str) -> Value {
         "email": "ada@example.com",
         "password": PASSWORD,
         "registration": "approval-required",
-        "tenant_creation": "approved-users",
         "instance_name": "Acme CI",
         "organization": "acme",
     })
@@ -462,23 +461,6 @@ fn the_mail_test_sends_through_the_configured_sender_and_reports_failures_briefl
     assert!(f.store.read(setup::is_open).unwrap());
 }
 
-fn allow_creation(f: &Fixture, creation: TenantCreation) {
-    f.store
-        .writer()
-        .write(move |tx| {
-            registration::set_policy(
-                tx,
-                Authority::HostLocal,
-                DeploymentPolicy {
-                    tenant_creation: creation,
-                    ..registration::policy(tx)?
-                },
-                UnixMillis::now(),
-            )
-        })
-        .unwrap();
-}
-
 fn session(f: &Fixture, username: &str) -> (String, String) {
     let (status, headers, answer) = call(
         &f.base,
@@ -514,95 +496,29 @@ fn send(
 }
 
 #[test]
-fn an_approved_user_creates_an_organization_when_policy_allows() {
+fn settings_report_github_sync_only_on_a_github_backed_organization() {
     let f = Fixture::new(1);
     let dana = session(&f, "dana");
-    let (status, _) = send(
-        &f,
-        "POST",
-        "/api/v1/orgs",
-        Some(json!({ "slug": "dana-co" })),
-        &dana,
-    );
-    assert_eq!(status, 403);
-    allow_creation(&f, TenantCreation::ApprovedUsers);
-    let (status, answer) = send(
-        &f,
-        "POST",
-        "/api/v1/orgs",
-        Some(json!({ "slug": "dana-co" })),
-        &dana,
-    );
-    assert_eq!(
-        (status, &answer["role"]),
-        (201, &json!("admin")),
-        "{answer}"
-    );
-    let (status, settings) = send(&f, "GET", "/api/v1/tenants/dana-co/settings", None, &dana);
-    assert_eq!(status, 200, "{settings}");
-    assert_eq!(settings["kind"], "organization");
-    assert_eq!(settings["membership"], "app");
-    assert_eq!(settings["role"], "admin");
-    assert_eq!(settings["auto_join"]["applies"], false);
-    assert!(settings.get("github_sync").is_none(), "{settings}");
-    let (status, _) = send(
-        &f,
-        "POST",
-        "/api/v1/orgs",
-        Some(json!({ "slug": "acme" })),
-        &dana,
-    );
-    assert_eq!(status, 409);
-    // The name of a GitHub account the App is installed on is held: the same 409 as a taken name.
     f.store
         .writer()
         .write(|tx| {
-            sentinel_store::github_app::stand_in(tx)?;
-            registration::record_installation(
+            let tenant = sentinel_core::TenantId::new();
+            let name = sentinel_store::organizations::slug("dana-gh")?;
+            tenancy::create_organization(
                 tx,
-                sentinel_store::github_app::stand_in_id(),
-                "9001",
-                "Initech",
+                Authority::HostLocal,
+                tenant,
+                name,
                 UnixMillis::now(),
-            )
-            .map(|_| ())
+            )?;
+            tx.execute(
+                "INSERT INTO memberships(tenant_id, user_id, role)
+                 SELECT ?1, user_id, 3 FROM local_credentials WHERE username = 'dana'",
+                [tenant.as_bytes()],
+            )?;
+            Ok(())
         })
         .unwrap();
-    let (status, answer) = send(
-        &f,
-        "POST",
-        "/api/v1/orgs",
-        Some(json!({ "slug": "initech" })),
-        &dana,
-    );
-    assert_eq!(
-        (status, &answer["code"]),
-        (409, &json!("conflict")),
-        "{answer}"
-    );
-    let (status, _) = send(
-        &f,
-        "POST",
-        "/api/v1/orgs",
-        Some(json!({ "slug": "api" })),
-        &dana,
-    );
-    assert_eq!(status, 400);
-}
-
-#[test]
-fn settings_report_github_sync_only_on_a_github_backed_organization() {
-    let f = Fixture::new(1);
-    allow_creation(&f, TenantCreation::ApprovedUsers);
-    let dana = session(&f, "dana");
-    let (status, _) = send(
-        &f,
-        "POST",
-        "/api/v1/orgs",
-        Some(json!({ "slug": "dana-gh" })),
-        &dana,
-    );
-    assert_eq!(status, 201);
     let settings = |f: &Fixture| {
         let (status, value) = send(f, "GET", "/api/v1/tenants/dana-gh/settings", None, &dana);
         assert_eq!(status, 200, "{value}");
@@ -658,43 +574,6 @@ fn settings_report_github_sync_only_on_a_github_backed_organization() {
     let value = settings(&f);
     assert_eq!(value["github_sync"]["check_due"], false, "{value}");
     assert_eq!(value["github_sync"]["unanswered"], 0, "{value}");
-}
-
-#[test]
-fn organization_creation_needs_a_browser_session_and_a_budget() {
-    let f = Fixture::new(1);
-    allow_creation(&f, TenantCreation::ApprovedUsers);
-    let (status, _, _) = call(
-        &f.base,
-        "POST",
-        "/api/v1/orgs",
-        Some(&json!({ "slug": "via-bearer" })),
-        &[("authorization", &f.auth)],
-    );
-    assert!(status == 400 || status == 401 || status == 403, "{status}");
-    let dana = session(&f, "dana");
-    let mut statuses = Vec::new();
-    for n in 0..12 {
-        let slug = format!("probe-{n}");
-        statuses.push(
-            send(
-                &f,
-                "POST",
-                "/api/v1/orgs",
-                Some(json!({ "slug": slug })),
-                &dana,
-            )
-            .0,
-        );
-    }
-    assert!(
-        statuses.contains(&429) || statuses.contains(&403),
-        "{statuses:?}"
-    );
-    assert!(
-        statuses.iter().filter(|s| **s == 201).count() <= 3,
-        "{statuses:?}"
-    );
 }
 
 #[test]

@@ -51,7 +51,7 @@ async function Events({ from }: { from: string | null }) {
 }
 
 /** The end of an ID tells two of them apart; the start is a time, which they often share. */
-const Account = ({ id, name }: { id: string; name?: string | null }) =>
+const Account = ({ id, name }: { id: string; name: string | null }) =>
   name ? (
     <span title={id} className="block truncate text-foreground">
       {name}

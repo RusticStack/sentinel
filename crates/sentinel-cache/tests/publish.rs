@@ -48,6 +48,7 @@ fn target(dir: PathBuf) -> Target {
         dir,
         container: "/workspace/cache".to_owned(),
         mount: false,
+        overlay: None,
     }
 }
 
@@ -548,6 +549,18 @@ fn restored(root: &Path, ws: &Path, paths: &[&str], key: &str) -> Attached {
 
 #[cfg(unix)]
 fn restored_in(scope: Scope, root: &Path, ws: &Path, paths: &[&str], key: &str) -> Attached {
+    restored_over(None, scope, root, ws, paths, key)
+}
+
+#[cfg(unix)]
+fn restored_over(
+    overlay: Option<&Path>,
+    scope: Scope,
+    root: &Path,
+    ws: &Path,
+    paths: &[&str],
+    key: &str,
+) -> Attached {
     let decl = sentinel_pipeline::schema::Cache {
         name: "deps".into(),
         class: Class::Dependencies,
@@ -561,6 +574,7 @@ fn restored_in(scope: Scope, root: &Path, ws: &Path, paths: &[&str], key: &str) 
         backend: sentinel_cache::clone::Backend::Copy,
         checkout_began: std::time::SystemTime::now(),
         compiled: &[],
+        overlay,
     };
     sentinel_cache::restore::restore(&env, &decl, Some(key.to_owned()), scope, "attempt-1")
 }
@@ -908,7 +922,8 @@ fn a_new_time_reseals_compiler_output_and_nothing_else() {
         a.generation = Some(generation);
         touch(&view.join("app.o"), 1_600_000_000);
         match commit(&root, &a, 2_000).unwrap() {
-            Published::Sealed { reused_bytes, .. } => assert!(resealed && reused_bytes == 6),
+            // The time is the file's own, so the generation before cannot lend its file.
+            Published::Sealed { reused_bytes, .. } => assert!(resealed && reused_bytes == 0),
             other => assert_eq!(
                 (resealed, other),
                 (false, Published::Skipped(SkipReason::Unchanged))
@@ -994,4 +1009,219 @@ fn a_generation_that_cannot_be_read_is_replaced_by_the_next_publication() {
     assert!(matches!(out, Published::Sealed { .. }), "{out:?}");
     let healed = restored_in(scope.clone(), &root, &ws, &["deps"], "deps-heal");
     assert!(healed.outcome.is_hit(), "{:?}", healed.outcome);
+}
+
+/// A restored entry as an overlay leaves it: nothing in `view` but what the job changed.
+#[cfg(target_os = "linux")]
+struct Layered {
+    tmp: tempfile::TempDir,
+    root: PathBuf,
+    first: String,
+    at: Attached,
+}
+
+#[cfg(target_os = "linux")]
+impl Layered {
+    fn new(files: &[&str]) -> Self {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("cache");
+        let seed = tmp.path().join("seed");
+        fs::create_dir(&seed).unwrap();
+        let at = restored(&root, &seed, &["/deps"], "k");
+        for rel in files {
+            put(&at.targets[0].dir, rel, rel.as_bytes());
+            touch(&at.targets[0].dir.join(rel), 1_000);
+        }
+        fs::create_dir(at.targets[0].dir.join("empty")).unwrap();
+        let Published::Sealed { generation, .. } = commit(&root, &at, 1).unwrap() else {
+            panic!("not sealed");
+        };
+        let (scope, ws) = (at.scope.clone(), tmp.path().join("ws"));
+        fs::create_dir(&ws).unwrap();
+        let scratch = tmp.path().join("scratch");
+        let at = restored_over(Some(&scratch), scope, &root, &ws, &["/deps"], "k");
+        assert!(at.outcome.is_hit() && at.targets[0].overlay.is_some());
+        assert_eq!(
+            (at.stats.copied_bytes, at.stats.files),
+            (0, files.len() as u64)
+        );
+        Self {
+            root,
+            first: generation,
+            at,
+            tmp,
+        }
+    }
+
+    fn upper(&self) -> &Path {
+        &self.at.targets[0].dir
+    }
+
+    fn remove(&self, rel: &str) {
+        use std::os::unix::ffi::OsStrExt;
+        let path = self.upper().join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `path` is NUL-terminated; device 0:0 is a whiteout, which needs no capability.
+        assert_eq!(unsafe { libc::mknod(path.as_ptr(), libc::S_IFCHR, 0) }, 0);
+    }
+
+    fn hide(&self, rel: &str) {
+        use std::os::unix::ffi::OsStrExt;
+        let path = self.upper().join(rel);
+        fs::create_dir_all(&path).unwrap();
+        let path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        let (name, value) = (c"user.overlay.opaque", b"y");
+        // SAFETY: both strings are NUL-terminated and `value` is one readable byte.
+        let set =
+            unsafe { libc::setxattr(path.as_ptr(), name.as_ptr(), value.as_ptr().cast(), 1, 0) };
+        assert_eq!(set, 0, "{}", std::io::Error::last_os_error());
+    }
+
+    fn sealed_files(&self) -> Vec<String> {
+        match commit(&self.root, &self.at, 2).unwrap() {
+            Published::Sealed { generation, .. } => {
+                assert_ne!(generation, self.first);
+                listed(&self.root, &self.at, &generation)
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn an_overlay_the_job_did_not_change_is_not_sealed_again() {
+    let l = Layered::new(&["a", "d/b"]);
+    assert_eq!(
+        commit(&l.root, &l.at, 2).unwrap(),
+        Published::Skipped(SkipReason::Unchanged)
+    );
+    // Copied up and left as it was, which is what a tool that only opens a file for writing does.
+    put(l.upper(), "d/b", b"d/b");
+    assert_eq!(
+        commit(&l.root, &l.at, 3).unwrap(),
+        Published::Skipped(SkipReason::Unchanged)
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_generation_sealed_from_an_overlay_is_what_the_job_saw() {
+    let l = Layered::new(&[
+        "a", "gone", "d/b", "d/c", "dir/x", "dir/y", "new/old", "file",
+    ]);
+    put(l.upper(), "a", b"changed");
+    l.remove("gone");
+    l.remove("d/b");
+    l.remove("dir");
+    l.hide("new");
+    put(l.upper(), "new/fresh", b"fresh");
+    // A directory where a file was: the kernel marks it as hiding what it replaces.
+    l.hide("file");
+    put(l.upper(), "file/inner", b"inner");
+    assert_eq!(
+        l.sealed_files(),
+        ["a", "d/c", "file/inner", "new/fresh"].map(|rel| format!("payload/0/{rel}"))
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn an_overlay_with_a_directory_nobody_can_read_is_not_sealed() {
+    use std::os::unix::fs::PermissionsExt;
+    let l = Layered::new(&["a", "shut/gone", "shut/kept"]);
+    l.remove("shut/gone");
+    let shut = l.upper().join("shut");
+    let mode = |mode| fs::set_permissions(&shut, fs::Permissions::from_mode(mode)).unwrap();
+    mode(0);
+    if fs::read_dir(&shut).is_ok() {
+        return; // Root reads it all the same.
+    }
+    // What it removed is unknown, and a generation that brought it back would not be what the job saw.
+    assert!(commit(&l.root, &l.at, 2).is_err());
+    mode(0o755);
+    let current = fs::read_to_string(entry_of(&l.root, &l.at).join("current"));
+    assert_eq!(current.unwrap().trim(), l.first);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_generation_sealed_from_an_overlay_shares_the_files_it_did_not_change() {
+    use std::os::unix::fs::MetadataExt;
+    let l = Layered::new(&["same", "changed", "d/same"]);
+    put(l.upper(), "changed", b"new bytes");
+    let Published::Sealed {
+        generation,
+        bytes,
+        reused_bytes,
+        ..
+    } = commit(&l.root, &l.at, 2).unwrap()
+    else {
+        panic!("not sealed");
+    };
+    assert_eq!((bytes, reused_bytes), (4 + 9 + 6, 4 + 6));
+    let entry = entry_of(&l.root, &l.at);
+    let inode = |generation: &str, rel: &str| {
+        let path = entry.join(generation).join("payload/0").join(rel);
+        let meta = fs::metadata(path).unwrap();
+        (meta.ino(), meta.mtime())
+    };
+    for rel in ["same", "d/same"] {
+        assert_eq!(inode(&generation, rel), inode(&l.first, rel), "{rel}");
+        assert_eq!(inode(&generation, rel).1, 1_000, "{rel}");
+    }
+    assert_eq!(
+        fs::read(entry.join(&l.first).join("payload/0/changed")).unwrap(),
+        b"changed"
+    );
+    assert!(entry.join(&generation).join("payload/0/empty").is_dir());
+    drop(l.tmp);
+}
+
+/// Files that only happen to be equal stay apart: a job that copies one over the other would be told they are one.
+#[cfg(target_os = "linux")]
+#[test]
+fn names_of_one_file_are_sealed_as_one_file_and_equal_files_are_not() {
+    use std::os::unix::fs::MetadataExt;
+    let l = Layered::new(&["same"]);
+    for rel in ["deps/rg-1", "equal"] {
+        put(l.upper(), rel, b"binary");
+        touch(&l.upper().join(rel), 2_000);
+    }
+    fs::hard_link(l.upper().join("deps/rg-1"), l.upper().join("rg")).unwrap();
+    let Published::Sealed {
+        generation, bytes, ..
+    } = commit(&l.root, &l.at, 2).unwrap()
+    else {
+        panic!("not sealed");
+    };
+    assert_eq!(bytes, 4 + 3 * 6, "every name counts");
+    let sealed = entry_of(&l.root, &l.at).join(generation).join("payload/0");
+    let inode = |rel: &str| fs::metadata(sealed.join(rel)).unwrap().ino();
+    assert_eq!(inode("rg"), inode("deps/rg-1"));
+    assert_ne!(inode("equal"), inode("rg"));
+    assert_eq!(fs::read(sealed.join("rg")).unwrap(), b"binary");
+    assert_eq!(fs::metadata(sealed.join("rg")).unwrap().mtime(), 2_000);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_target_in_the_workspace_is_copied_for_the_host_to_read() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("cache");
+    let (seed, ws) = (tmp.path().join("seed"), tmp.path().join("ws"));
+    fs::create_dir(&seed).unwrap();
+    fs::create_dir(&ws).unwrap();
+    let at = restored(&root, &seed, &["/deps", "relative"], "k");
+    for target in &at.targets {
+        put(&target.dir, "f", b"bytes");
+    }
+    commit(&root, &at, 1).unwrap();
+    let scratch = tmp.path().join("scratch");
+    let paths = ["/deps", "relative"];
+    let at = restored_over(Some(&scratch), at.scope.clone(), &root, &ws, &paths, "k");
+    assert!(at.targets[0].overlay.is_some());
+    assert!(at.targets[1].overlay.is_none());
+    assert_eq!(fs::read(at.targets[1].dir.join("f")).unwrap(), b"bytes");
 }

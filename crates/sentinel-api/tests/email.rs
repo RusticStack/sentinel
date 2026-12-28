@@ -413,8 +413,11 @@ fn an_account_cannot_quietly_take_an_address_another_account_verified() {
     );
     assert_eq!((own, &own_body), (taken, &taken_body));
     let (_, me) = send(&f, "GET", "/api/v1/me", None, &rui);
-    assert_eq!(me["email"], "rui@example.com");
-    assert_eq!(accounts_claiming(&f, "dana@example.com"), 1);
+    // Claimed like an address nobody has, until the link that never comes proves it.
+    assert_eq!(
+        (&me["email"], &me["email_verified"]),
+        (&json!("dana@example.com"), &json!(false))
+    );
 
     let mut throttled = false;
     for _ in 0..(email::RESENDS_PER_WINDOW + 2) {

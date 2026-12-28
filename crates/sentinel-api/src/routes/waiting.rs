@@ -35,7 +35,7 @@ pub(super) fn wait_reason_json(reason: &WaitReason) -> Value {
         } => json!({
             "code": "disk_short",
             "disk_bytes": disk_bytes,
-            "disk_short": disk_bytes - closest.as_ref().map_or(0, |c| c.1),
+            "disk_short": closest.as_ref().map(|c| disk_bytes - c.1),
             "closest": closest.as_ref().map(|(worker, disk)| {
                 let mut out = machine(worker);
                 out["disk_bytes"] = json!(disk);
@@ -76,10 +76,14 @@ pub(super) fn wait_reason_json(reason: &WaitReason) -> Value {
         R::ConcurrencyLimit => json!({ "code": "concurrency_limit" }),
         R::ResourceLock { resource } => json!({ "code": "resource_lock", "resource": resource }),
         R::WorkerOffline(machines) => of_machines("worker_offline", machines),
+        R::OwnJobs => json!({ "code": "own_jobs" }),
+        R::FreeWorker => json!({ "code": "free_worker" }),
         R::Capacity => json!({ "code": "capacity" }),
         R::Drain(machines) => of_machines("drain", machines),
         R::FairnessHold => json!({ "code": "fairness_hold" }),
         R::LocalityWait => json!({ "code": "locality_wait" }),
+        R::RunsAgain => json!({ "code": "runs_again" }),
+        R::HeldOff(machines) => of_machines("held_off", machines),
         R::Ready => json!({ "code": "ready" }),
     };
     out["text"] = json!(reason.text());
@@ -277,9 +281,12 @@ mod tests {
         for (reason, code) in [
             (R::Dependency, "dependency"),
             (R::ConcurrencyLimit, "concurrency_limit"),
+            (R::OwnJobs, "own_jobs"),
+            (R::FreeWorker, "free_worker"),
             (R::Capacity, "capacity"),
             (R::FairnessHold, "fairness_hold"),
             (R::LocalityWait, "locality_wait"),
+            (R::RunsAgain, "runs_again"),
             (R::Ready, "ready"),
         ] {
             let out = wait_reason_json(&reason);

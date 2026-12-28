@@ -39,6 +39,8 @@ const SELDOM = [
   "Comparison.head",
   "Comparison.delta_ns",
   "Backups.scheduler",
+  "Durations.jobs[].phases.checkout_fetch",
+  "Durations.jobs[].phases.checkout_materialize",
 ];
 
 const { server } = fakeController();
