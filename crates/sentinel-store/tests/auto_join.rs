@@ -647,23 +647,16 @@ fn every_account_keeps_its_own_namespace_independent_of_the_domain_rule() {
     let f = fixture();
     assert!(f.rules("example.com").is_empty());
     let user = f.verified("ana@example.com");
+    let admin = f.admin;
     f.store
         .writer()
         .write(move |tx| {
-            registration::set_policy(
+            auth::create_namespace(
                 tx,
-                Authority::HostLocal,
-                DeploymentPolicy {
-                    tenant_creation: registration::TenantCreation::ApprovedUsers,
-                    ..registration::policy(tx)?
-                },
-                at(3),
-            )?;
-            registration::create_personal_namespace(
-                tx,
-                Principal::new(user, P::NONE, None, None),
+                admin,
                 TenantId::new(),
                 Namespace::parse("ana").unwrap(),
+                auth::NamespaceKind::Personal(user),
                 at(30),
             )
         })

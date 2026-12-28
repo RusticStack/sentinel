@@ -32,7 +32,7 @@ export default async function AppLayout({ children }: { children: ReactNode }) {
   const reader: Reader = {
     name: me.display_name,
     email: me.email,
-    github: me.super_admin || tenants.some(({ role }) => role === "admin"),
+    github: me.super_admin,
     platform: me.super_admin,
     tenants,
     scope: chosen.one,

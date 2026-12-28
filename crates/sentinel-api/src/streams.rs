@@ -588,6 +588,10 @@ impl Streams {
         self.shared.seats.held()
     }
 
+    pub(crate) fn refused(&self, limit: SeatRefusal) -> u64 {
+        self.shared.seats.refused(limit)
+    }
+
     pub(crate) fn admit(
         &self,
         user: UserId,
@@ -1395,7 +1399,8 @@ mod tests {
         client
             .set_read_timeout(Some(Duration::from_secs(10)))
             .unwrap();
-        let (mut text, mut chunk) = (String::new(), [0; 4096]);
+        // Large, because the whole text is searched after each: a slow reader is what one test is about.
+        let (mut text, mut chunk) = (String::new(), [0; 64 << 10]);
         while !wanted.iter().all(|w| text.contains(w)) {
             let n = client.read(&mut chunk).unwrap();
             assert_ne!(n, 0, "ended without {wanted:?}: {text}");

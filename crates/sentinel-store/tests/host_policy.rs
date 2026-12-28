@@ -369,7 +369,8 @@ fn priority_is_the_controllers_alone_and_every_change_is_audited() {
     assert_eq!(changes.len(), 1);
     assert!(changes[0].host_local);
     let detail = changes[0].detail.as_deref().unwrap();
-    assert!(detail.contains("priority=-40") && detail.contains(&worker.to_string()));
+    assert!(detail.contains("priority=-40"));
+    assert_eq!(changes[0].about, Some(local_auth::About::Worker(worker)));
 
     // A revoked worker has no policy to read or change.
     f.store

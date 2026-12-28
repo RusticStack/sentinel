@@ -10,8 +10,8 @@ use sentinel_core::{TenantId, UnixMillis, UserId};
 use crate::{
     Error, Result, Store,
     auth::Authority,
-    local_auth::{self, Event, Issued, Policy, audit},
-    registration::{self, DeploymentPolicy, Registration, TenantCreation},
+    local_auth::{self, About, Event, Issued, Policy, audit, audit_about},
+    registration::{self, DeploymentPolicy, Registration},
 };
 
 pub const TOKEN_TTL_MS: i64 = 60 * 60 * 1000;
@@ -45,7 +45,6 @@ pub struct Setup<'a> {
     pub display_name: &'a str,
     pub password: &'a [u8],
     pub registration: Registration,
-    pub tenant_creation: TenantCreation,
     pub instance_name: &'a str,
     pub base_url: Option<&'a str>,
     pub personal_namespace: Option<&'a str>,
@@ -179,7 +178,7 @@ pub fn complete(
     let personal = setup.personal_namespace.map(str::to_owned);
     let organization = setup.organization.map(str::to_owned);
     let client = setup.client.clone();
-    let (registration, tenant_creation) = (setup.registration, setup.tenant_creation);
+    let registration = setup.registration;
     store.writer().write(move |tx| {
         if judge(tx, &presented, now)? != Verdict::Good {
             return Err(Error::Forbidden);
@@ -214,7 +213,6 @@ pub fn complete(
             Authority::HostLocal,
             DeploymentPolicy {
                 registration,
-                tenant_creation,
                 ..current
             },
             now,
@@ -243,11 +241,11 @@ pub fn complete(
                     crate::auth::NamespaceKind::Personal(user),
                     now,
                 ))?;
-                audit(
+                audit_about(
                     tx,
                     Event::NamespaceCreated,
                     Some(user),
-                    None,
+                    About::Tenant(tenant),
                     true,
                     Some(slug.as_str()),
                 )?;

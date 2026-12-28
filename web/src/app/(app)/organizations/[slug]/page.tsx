@@ -59,7 +59,7 @@ export default async function OverviewPage({ params }: PageProps<"/organizations
 }
 
 const Standing = ({ it }: { it: Organization }) =>
-  it.kind === "personal" ? "Your own space. To work with others, create an organization." : it.role ? `You are ${{ admin: "an administrator", operator: "an operator", reader: "a reader" }[it.role]} here.` : "You see it as a platform administrator, and are not a member.";
+  it.kind === "personal" ? "Your own space. To work with others, ask a platform administrator for an organization." : it.role ? `You are ${{ admin: "an administrator", operator: "an operator", reader: "a reader" }[it.role]} here.` : "You see it as a platform administrator, and are not a member.";
 
 async function Places({ slug }: { slug: string }) {
   const [offered, off] = await Promise.all([offeredSections(slug), uninvited(slug)]);

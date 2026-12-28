@@ -3,21 +3,21 @@ use sentinel_auth::{
     password::MAX_LEN as MAX_PASSWORD_BYTES,
     secret::{Secret, wipe_string},
 };
-use sentinel_core::{TenantId, UnixMillis, auth::Role, auth::Scopes};
+use sentinel_core::{UnixMillis, auth::Role, auth::Scopes};
 use sentinel_mail::{Failure, Mail};
 use sentinel_protocol::error::{ApiError, ErrorCode};
 use sentinel_store::{
     Error as StoreError, email,
     local_auth::Client,
-    registration::{Registration, TenantCreation},
+    registration::Registration,
     setup::{self, Setup},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::{
-    JSON, Reply, Route, account::browser_session, err, header, header_value, identify, ok, parse,
-    public_body_limit, store_error,
+    JSON, Reply, Route, err, header, header_value, identify, ok, parse, public_body_limit,
+    store_error,
 };
 use crate::{State, auth, http::Request, oauth::Budget};
 
@@ -38,7 +38,6 @@ pub(super) fn route(
         ("GET", ["api", "v1", "setup"]) => status(state, request),
         ("POST", ["api", "v1", "setup"]) => complete(state, request),
         ("POST", ["api", "v1", "setup", "mail-test"]) => mail_test(state, request),
-        ("POST", ["api", "v1", "orgs"]) => create_organization(state, request),
         ("GET", ["api", "v1", "tenants", slug, "settings"]) => settings(state, request, slug),
         _ => return None,
     })
@@ -148,8 +147,6 @@ struct SetupBody {
     #[serde(default)]
     display_name: Option<String>,
     registration: String,
-    #[serde(default)]
-    tenant_creation: Option<String>,
     instance_name: String,
     #[serde(default)]
     base_url: Option<String>,
@@ -168,14 +165,6 @@ fn registration_of(text: &str) -> Result<Registration, ApiError> {
     }
 }
 
-fn tenant_creation_of(text: Option<&str>) -> Result<TenantCreation, ApiError> {
-    match text {
-        None | Some("super-admin-only") => Ok(TenantCreation::SuperAdminOnly),
-        Some("approved-users") => Ok(TenantCreation::ApprovedUsers),
-        Some(_) => Err(err(ErrorCode::InvalidRequest, "invalid tenant_creation")),
-    }
-}
-
 fn complete(state: &State, request: &mut Request) -> Route {
     let bytes = public_json(state, request, Budget::Setup)?;
     let mut body: SetupBody = parse(&bytes)?;
@@ -190,7 +179,6 @@ fn complete_with(state: &State, body: &SetupBody, client: Client) -> Route {
     }
     let token = token_of(&body.token)?;
     let registration = registration_of(&body.registration)?;
-    let tenant_creation = tenant_creation_of(body.tenant_creation.as_deref())?;
     let address = email::normalize(&body.email).map_err(store_error)?;
     let display_name = match body.display_name.as_deref().map(str::trim) {
         Some(name) if !name.is_empty() => name.to_owned(),
@@ -204,7 +192,6 @@ fn complete_with(state: &State, body: &SetupBody, client: Client) -> Route {
             display_name: &display_name,
             password: body.password.as_bytes(),
             registration,
-            tenant_creation,
             instance_name: &body.instance_name,
             base_url: body.base_url.as_deref(),
             personal_namespace: body.personal_namespace.as_deref(),
@@ -292,50 +279,6 @@ fn brief(reason: &str) -> String {
         .filter(|c| !c.is_control())
         .take(MAX_REASON_CHARS)
         .collect()
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct OrgBody {
-    slug: String,
-}
-
-fn create_organization(state: &State, request: &mut Request) -> Route {
-    if !crate::oauth::admitted(state, request, Budget::Organization) {
-        return Err(
-            err(ErrorCode::RateLimited, "too many requests; retry later")
-                .with_detail("retry_after_ms", 10_000),
-        );
-    }
-    let (_, session, now) = browser_session(state, request, true)?;
-    let bytes = super::body_limit(request, 1 << 10)?;
-    let body: OrgBody = parse(&bytes)?;
-    let principal = session.principal();
-    let tenant = TenantId::new();
-    let slug = body.slug.clone();
-    state
-        .store
-        .writer()
-        .write(move |tx| {
-            sentinel_store::organizations::create_self_service(tx, principal, tenant, &slug, now)
-        })
-        .map_err(|error| match error {
-            StoreError::QuotaExceeded => err(
-                ErrorCode::QuotaExceeded,
-                "organization limit reached; retry later or ask an administrator",
-            ),
-            StoreError::Conflict => err(ErrorCode::Conflict, "that name is taken"),
-            StoreError::Forbidden => err(
-                ErrorCode::Forbidden,
-                "creating organizations is not enabled for this account",
-            ),
-            other => store_error(other),
-        })?;
-    Ok(Reply::Json(
-        201,
-        json!({ "slug": body.slug, "role": "admin" }),
-        Vec::new(),
-    ))
 }
 
 fn settings(state: &State, request: &mut Request, slug: &str) -> Route {

@@ -220,7 +220,7 @@ fn run_inner(
     }
     let watch = sentinel_git::ExitWatch::of(&child);
     let status = loop {
-        match sentinel_git::wait_step(&mut child, &watch, deadline) {
+        match sentinel_git::wait_step(&mut child, &watch, deadline, cancel.is_some()) {
             Ok(Some(status)) => break status,
             Ok(None) => {}
             Err(error) => {
@@ -309,6 +309,24 @@ mod tests {
         setter.join().unwrap();
         assert!(matches!(outcome, Err(Error::Preparation(_))));
         assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_command_nobody_can_cancel_is_waited_for_in_one_sleep() {
+        let sleeps = || -> u64 {
+            let status = std::fs::read_to_string("/proc/thread-self/status").unwrap();
+            let line = status
+                .lines()
+                .find_map(|l| l.strip_prefix("voluntary_ctxt_switches:"));
+            line.unwrap().trim().parse().unwrap()
+        };
+        let mut command = Command::new("sleep");
+        command.arg("2");
+        let before = sleeps();
+        run(command, Instant::now() + Duration::from_secs(30), "sleep").unwrap();
+        let slept = sleeps() - before;
+        assert!(slept < 20, "woken {slept} times in 2 s");
     }
 
     #[test]

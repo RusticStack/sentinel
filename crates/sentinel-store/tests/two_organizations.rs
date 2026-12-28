@@ -12,10 +12,8 @@ use sentinel_store::{
     github_events::{self, Event as Control},
     intake,
     local_auth::{self, Policy, Session},
-    oauth, organizations,
-    registration::{
-        self, Accepted, DeploymentPolicy, InstallationBinding, Registration, TenantCreation, Terms,
-    },
+    oauth,
+    registration::{self, Accepted, Terms},
     reseal, runner_lease,
     sign_in::{self, Outcome},
 };
@@ -549,35 +547,4 @@ fn removing_an_app_gives_back_its_installations_and_leaves_the_other_app_alone()
     );
     register(&w.store, &w.key, GithubAppId::new(), Some(w.a.tenant), 11)
         .expect("the organization can start over with the same App");
-}
-
-#[test]
-fn an_installation_of_an_organizations_app_keeps_no_name_from_anybody() {
-    let w = world();
-    let app = w.a.app;
-    w.store
-        .writer()
-        .write(move |tx| {
-            registration::set_policy(
-                tx,
-                Authority::HostLocal,
-                DeploymentPolicy {
-                    registration: Registration::InviteOnly,
-                    tenant_creation: TenantCreation::ApprovedUsers,
-                    installation_binding: InstallationBinding::SuperAdminOnly,
-                },
-                at(5),
-            )?;
-            registration::record_installation(tx, app, "77", "wanted", at(5)).map(|_| ())
-        })
-        .unwrap();
-    w.invite(w.b.tenant, BOTH);
-    let user = w.enter(w.b.tenant, BOTH, 30).unwrap();
-    let person = Principal::new(user, P::REPOSITORY.union(P::TENANT_ADMIN), None, None);
-    w.store
-        .writer()
-        .write(move |tx| {
-            organizations::create_self_service(tx, person, TenantId::new(), "wanted", at(31))
-        })
-        .expect("the refusal would say that the name exists elsewhere");
 }

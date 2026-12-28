@@ -333,11 +333,11 @@ impl Authority {
         if !member_admin {
             let reason = reason.ok_or(Error::InvalidInput("reason"))?;
             bounded_text(reason, 100, "reason")?;
-            crate::local_auth::audit(
+            crate::local_auth::audit_about(
                 tx,
                 crate::local_auth::Event::PlatformOverride,
                 Some(principal.user),
-                None,
+                crate::local_auth::About::Tenant(tenant),
                 false,
                 Some(reason),
             )?;
@@ -383,6 +383,15 @@ pub fn require_platform_admin(conn: &Connection, principal: Principal) -> Result
         Ok(())
     } else {
         Err(Error::Forbidden)
+    }
+}
+
+/// Whether the reader may know of every organization.
+pub fn is_platform_admin(conn: &Connection, principal: Principal) -> Result<bool> {
+    match require_platform_admin(conn, principal) {
+        Ok(()) => Ok(true),
+        Err(Error::Forbidden) => Ok(false),
+        Err(e) => Err(e),
     }
 }
 

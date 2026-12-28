@@ -24,7 +24,7 @@ import type { Waiting } from "./waiting";
 
 const MOST_JOBS = 12;
 const MOST_WORKERS = 10;
-const ABOUT_WORKERS = ["no_worker", "arch_mismatch", "label_missing", "runtime_missing", "no_matching_worker", "disk_short", "worker_offline", "capacity", "free_worker", "own_jobs", "drain", "fairness_hold", "locality_wait", "ready"];
+const ABOUT_WORKERS = ["no_worker", "arch_mismatch", "label_missing", "runtime_missing", "no_matching_worker", "disk_short", "worker_offline", "capacity", "free_worker", "own_jobs", "drain", "held_off", "fairness_hold", "locality_wait", "ready"];
 
 const sizeOf = ({ cpu_millis, memory_bytes }: Size) => `${cores(cpu_millis)}, ${bytes(memory_bytes)}`;
 

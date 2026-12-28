@@ -7,7 +7,7 @@ use std::{
 };
 
 use sentinel_core::{DeliveryId, RepoId, TenantId, UnixMillis};
-use sentinel_store::{Error as StoreError, Store, intake};
+use sentinel_store::{Changes, Error as StoreError, Store, intake};
 
 use crate::{
     pool::{Busy, Next, Pace, Pool, Share, Waker, Work},
@@ -97,7 +97,19 @@ impl<N: Fn(&Batch) + Send + Sync + 'static> Work for Intake<N> {
         (delivery.tenant, delivery.repo)
     }
 
+    fn changes(&self) -> &Changes {
+        self.store.changes()
+    }
+
     fn next(&self, mut busy: Busy) -> Result<Next<intake::Delivery>, StoreError> {
+        let due = self.store.read(intake::next_due)?;
+        if due.is_none_or(|due| due > UnixMillis::now()) {
+            return Ok(Next {
+                items: Vec::new(),
+                again: false,
+                due,
+            });
+        }
         let again = self.validate()?;
         let free = busy.free();
         let items = if self.resolver.is_none() || free == 0 {
@@ -110,7 +122,7 @@ impl<N: Fn(&Batch) + Send + Sync + 'static> Work for Intake<N> {
                 })
             })?
         };
-        Ok(Next { items, again })
+        Ok(Next { items, again, due })
     }
 
     fn run(&self, delivery: intake::Delivery, _: &AtomicBool) -> Result<(), StoreError> {

@@ -1,13 +1,10 @@
-use rusqlite::{Connection, Transaction, params};
+use rusqlite::{Connection, params};
 use sentinel_core::{
-    TenantId, UnixMillis,
+    TenantId,
     auth::{Namespace, Principal, Role},
 };
 
-use crate::{
-    Error, Result,
-    local_auth::{Event, audit},
-};
+use crate::{Error, Result};
 
 pub const RESERVED_SLUGS: &[&str] = &[
     "about",
@@ -67,114 +64,12 @@ pub const RESERVED_SLUGS: &[&str] = &[
     "www",
 ];
 
-pub const MAX_SELF_SERVICE_ORGS: i64 = 10;
-pub const SELF_SERVICE_PER_HOUR: i64 = 3;
-
-const HOUR_MS: i64 = 60 * 60 * 1000;
-
 pub fn slug(value: &str) -> Result<Namespace<'_>> {
     let parsed = Namespace::parse(value).ok_or(Error::InvalidInput("organization name"))?;
     if value.len() < 2 || RESERVED_SLUGS.binary_search(&value).is_ok() {
         return Err(Error::InvalidInput("organization name"));
     }
     Ok(parsed)
-}
-
-/// Conflict reveals whether a name exists, so callers must rate-limit it.
-pub fn create_self_service(
-    tx: &Transaction<'_>,
-    principal: Principal,
-    tenant: TenantId,
-    name: &str,
-    now: UnixMillis,
-) -> Result<()> {
-    let name = slug(name)?;
-    let platform = crate::auth::require_platform_admin(tx, principal).is_ok();
-    if !platform {
-        // Policy is read here, in the deciding transaction.
-        if crate::registration::policy(tx)?.tenant_creation
-            != crate::registration::TenantCreation::ApprovedUsers
-        {
-            return Err(Error::Forbidden);
-        }
-        if principal.tenant.is_some() || principal.repo.is_some() {
-            return Err(Error::Forbidden);
-        }
-        let eligible: bool = tx
-            .prepare_cached(
-                "SELECT EXISTS(SELECT 1 FROM users
-                 WHERE id = ?1 AND kind = 0 AND active = 1 AND status = 1)",
-            )?
-            .query_row([principal.user.as_bytes()], |r| r.get(0))?;
-        if !eligible {
-            return Err(Error::Forbidden);
-        }
-        let (total, recent): (i64, i64) = tx
-            .prepare_cached(
-                "SELECT COUNT(*), COALESCE(SUM(created_ms > ?2), 0) FROM tenants
-                 WHERE created_by = ?1",
-            )?
-            .query_row(params![principal.user.as_bytes(), now.0 - HOUR_MS], |r| {
-                Ok((r.get(0)?, r.get(1)?))
-            })?;
-        if total >= MAX_SELF_SERVICE_ORGS || recent >= SELF_SERVICE_PER_HOUR {
-            return Err(Error::QuotaExceeded);
-        }
-    }
-    let taken: bool = tx
-        .prepare_cached("SELECT EXISTS(SELECT 1 FROM tenants WHERE slug = ?1)")?
-        .query_row([name.as_str()], |r| r.get(0))?;
-    if taken {
-        return Err(Error::Conflict);
-    }
-    // A platform administrator is trusted to name an organization before binding its installation;
-    // anyone else may not take the name of a GitHub account the App is installed on.
-    if !platform && github_login_reserved(tx, name.as_str())? {
-        return Err(Error::Conflict);
-    }
-    crate::auth::insert_namespace(
-        tx,
-        tenant,
-        name,
-        crate::auth::NamespaceKind::Organization,
-        now,
-    )?;
-    tx.execute(
-        "UPDATE tenants SET created_by = ?2 WHERE id = ?1",
-        params![tenant.as_bytes(), principal.user.as_bytes()],
-    )?;
-    tx.execute(
-        "INSERT INTO memberships(tenant_id, user_id, role) VALUES (?1, ?2, 3)",
-        params![tenant.as_bytes(), principal.user.as_bytes()],
-    )?;
-    audit(
-        tx,
-        Event::NamespaceCreated,
-        Some(principal.user),
-        None,
-        false,
-        Some(name.as_str()),
-    )?;
-    audit(
-        tx,
-        Event::MembershipSet,
-        Some(principal.user),
-        Some(principal.user),
-        false,
-        Some("admin"),
-    )
-}
-
-/// Whether `slug` equals the login of an account the shared GitHub App is installed on, bound or not, so
-/// a self-service organization cannot squat the name of a GitHub organization before its owner
-/// installs the App. Logins compare lowercase; `installations_by_github_login` answers it.
-fn github_login_reserved(tx: &Transaction<'_>, slug: &str) -> Result<bool> {
-    Ok(tx
-        .prepare_cached(
-            "SELECT EXISTS(SELECT 1 FROM installations i JOIN github_apps a ON a.id = i.app_id
-             WHERE lower(i.account_login) = ?1 AND a.tenant_id IS NULL AND a.removed_ms IS NULL)",
-        )?
-        .query_row([slug], |r| r.get(0))?)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
