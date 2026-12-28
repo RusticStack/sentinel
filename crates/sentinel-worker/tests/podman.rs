@@ -712,6 +712,7 @@ fn a_mounted_cache_is_seen_where_declared_and_never_under_the_workspace() {
             host: cache.clone(),
             container: "/cache/gomod".into(),
             read_only: false,
+            overlay: None,
         }],
         &podman::Store::Shared,
         podman::Network::None,
@@ -786,6 +787,7 @@ fn start_with_tmp(
         host: ws.create_tmp().unwrap(),
         container: podman::TMP_MOUNT.into(),
         read_only: false,
+        overlay: None,
     };
     let container = Container::start(
         root,
@@ -1095,14 +1097,13 @@ fn found_below(needle: &str, dirs: &[&std::path::Path]) -> String {
 }
 
 fn process_arguments_with(needle: &str) -> Vec<String> {
-    let found = fs::read_dir("/proc")
+    fs::read_dir("/proc")
         .unwrap()
         .flatten()
         .filter_map(|entry| fs::read(entry.path().join("cmdline")).ok())
         .map(String::from_utf8_lossy_owned)
         .filter(|line| line.contains(needle))
-        .collect();
-    found
+        .collect()
 }
 
 #[test]

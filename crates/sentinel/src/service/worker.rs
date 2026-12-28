@@ -188,6 +188,7 @@ fn start(config: &WorkerConfig) -> Result<Running, Error> {
     let runtime = sentinel_worker::attempt::Runtime {
         default: Some(selection.default),
         microvm: setup.filter(|_| selection.microvm).map(Arc::new),
+        overlays: false,
     };
     let settings = sentinel_link::worker::Config {
         controller: config.controller.clone(),

@@ -62,6 +62,7 @@ pub fn runtime() -> Option<Runtime> {
     Some(Runtime {
         default: Some(Isolation::Microvm),
         microvm: Some(setup()?),
+        overlays: false,
     })
 }
 

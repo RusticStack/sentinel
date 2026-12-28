@@ -118,7 +118,8 @@ location = "docker.io"
 [[registry.mirror]]
 location = "mirror.gcr.io"
 CONF
-export TMPDIR=$root/tmp CARGO_TERM_COLOR=never
+# SENTINEL_TEST_DISK is for a test that writes more than memory should hold.
+export TMPDIR=$root/tmp SENTINEL_TEST_DISK=$root/tmp CARGO_TERM_COLOR=never
 shims=$HOME/.local/share/mbx/bin
 if [ "$plain" = 0 ] && [ -x "$shims/cargo" ]; then
   # One cache and one budget of processors and memory for the compilers of all runs together. It places the target
@@ -175,10 +176,17 @@ timeout -k 5 "$limit" bash -lc '
   for go in "$HOME"/.local/go-*/bin; do [ ! -d "$go" ] || PATH=$go:$PATH; done
   export XDG_RUNTIME_DIR=$1
   [ -S "/run/user/$(id -u)/bus" ] || unset DBUS_SESSION_BUS_ADDRESS
-  # mbx runs an alias that holds a -- without the cache.
+  cache=$3
   cargo() {
+    # mbx runs an alias that holds a -- without the cache.
     case ${1:-} in lint | lint-linux) set -- $(sed -n "s/^$1 = \"\(.*\)\"$/\1/p" .cargo/config.toml) "${@:2}" ;; esac
-    command cargo "$@"
+    # Test data in memory: most of the time of the suite goes into waiting for the disk to confirm writes. Not for
+    # the ignored tests, which bring container images and virtual machines, and not with -p.
+    case "$cache:$* " in
+      :* | *"--run-ignored "* | *"--ignored "*) command cargo "$@" ;;
+      *:nextest\ * | *:test*) mkdir -p /dev/shm/tmp && TMPDIR=/dev/shm/tmp command cargo "$@" ;;
+      *) command cargo "$@" ;;
+    esac
   }
   eval "$2"
 ' command "$root/run" "$command" "$shims" </dev/null >"$root/log" 2>&1 9<&- 7<&- &

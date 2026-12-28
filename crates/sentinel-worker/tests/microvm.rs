@@ -189,6 +189,7 @@ fn a_guest_runs_steps_with_the_workspace_and_brings_back_what_the_host_reads() {
         host: cache.path().to_path_buf(),
         container: "/cache/c".into(),
         read_only: false,
+        overlay: None,
     }];
     let started = Instant::now();
     let (attempt, vm) = start(root.path(), &setup, workspace.path(), &mounts);
@@ -679,16 +680,25 @@ fn scope_active(root: &std::path::Path, attempt: AttemptId) -> bool {
     text(&status.stdout) == "active"
 }
 
-/// The pids of the VM's network namespace holder and `pasta`, as the launch script recorded them.
+/// The pids of the VM's network namespace holder, as the launch script recorded it, and of the `pasta` whose last
+/// argument is that pid.
 fn network_pids(root: &std::path::Path, attempt: AttemptId) -> Vec<u32> {
     let dir = root
         .join(microvm::DIR)
         .join("vms")
         .join(attempt.to_string());
-    ["netns.pid", "pasta.pid"]
-        .iter()
-        .filter_map(|name| fs::read_to_string(dir.join(name)).ok()?.trim().parse().ok())
-        .collect()
+    let Ok(holder) = fs::read_to_string(dir.join("netns.pid")) else {
+        return Vec::new();
+    };
+    let holder = holder.trim();
+    let pasta = fs::read_dir("/proc").unwrap().filter_map(|entry| {
+        let pid = entry.ok()?.file_name().to_str()?.parse::<u32>().ok()?;
+        let line = fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+        let mut words = line.trim_suffix(b"\0").split(|byte| *byte == 0);
+        let named = words.next()?.starts_with(b"pasta");
+        (named && words.next_back()? == holder.as_bytes()).then_some(pid)
+    });
+    holder.parse().into_iter().chain(pasta).collect()
 }
 
 fn pid_alive(pid: u32) -> bool {

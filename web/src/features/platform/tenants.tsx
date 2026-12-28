@@ -5,11 +5,11 @@ import type { PlatformTenant } from "@/api/administration";
 import { toast } from "@/components/form/messages";
 import { useChange, why } from "@/components/form/use-change";
 import { type Column, DataTable } from "@/components/table/data-table";
-import { RowMenu, useRowMenu } from "@/components/table/row-menu";
 import { Ago } from "@/components/time/elapsed";
-import { Button } from "@/components/ui/button";
+import { buttonVariants } from "@/components/ui/button";
 import { EllipsisIcon, LockIcon, PlayIcon, RulerIcon } from "@/components/ui/icons";
 import { Link } from "@/components/ui/link";
+import { MenuButton, type MenuEntry } from "@/components/ui/menu-button";
 import { bytes, count } from "@/lib/format";
 import { organizationHref } from "@/lib/places";
 
@@ -18,11 +18,24 @@ const Confirm = lazy(() => import("@/components/form/confirm"));
 const FILL = { ok: "bg-trace", soft: "bg-warn", hard: "bg-fail" };
 
 export function TenantTable({ tenants }: { tenants: PlatformTenant[] }) {
-  const menu = useRowMenu();
   const { send, press } = useChange();
   const [suspending, setSuspending] = useState<string | null>(null);
   const pathOf = (slug: string) => `/api/v1/admin/tenants/${encodeURIComponent(slug)}`;
-  const chosen = tenants.find(({ id }) => id === menu.at?.key);
+
+  const entries = (tenant: PlatformTenant): MenuEntry[] =>
+    tenant.active
+      ? [
+          { label: "Limits of its storage", icon: <RulerIcon className="size-4 text-muted-foreground" />, href: `${organizationHref(tenant.slug, "storage")}#limits-of-${tenant.slug}` as Route },
+          "separator",
+          { danger: true, label: "Suspend", icon: <LockIcon />, onSelect: () => setSuspending(tenant.slug) },
+        ]
+      : [
+          {
+            label: "Reactivate",
+            icon: <PlayIcon className="size-4 text-muted-foreground" />,
+            onSelect: () => void press("resume", `${pathOf(tenant.slug)}/reactivate`, { body: {} }, `${tenant.slug} is active again. Its tokens and invitations have to be issued anew.`, `${tenant.slug} is still suspended.`),
+          },
+        ];
 
   const columns: Column<PlatformTenant>[] = [
     {
@@ -78,10 +91,10 @@ export function TenantTable({ tenants }: { tenants: PlatformTenant[] }) {
       width: "w-14",
       align: "end",
       phone: "menu",
-      cell: ({ id, slug }) => (
-        <Button variant="ghost" size="icon-sm" className="-my-1 -mr-1.5 align-middle" aria-label={`More about ${slug}`} {...menu.trigger(id)}>
+      cell: (tenant) => (
+        <MenuButton items={() => entries(tenant)} aria-label={`More about ${tenant.slug}`} className={buttonVariants({ variant: "ghost", size: "icon-sm", className: "-my-1 -mr-1.5 align-middle" })}>
           <EllipsisIcon />
-        </Button>
+        </MenuButton>
       ),
     },
   ];
@@ -95,29 +108,6 @@ export function TenantTable({ tenants }: { tenants: PlatformTenant[] }) {
   return (
     <>
       <DataTable label="Organizations by name" columns={columns} groups={groups.map((group) => ({ ...group, count: group.rows.length }))} rowKey={({ id }) => id} />
-      <RowMenu
-        menu={menu}
-        align="end"
-        label={`More about ${chosen?.slug}`}
-        entries={
-          !chosen
-            ? []
-            : chosen.active
-              ? [
-                  { kind: "link", label: "Limits of its storage", icon: <RulerIcon className="size-4 text-muted-foreground" />, href: `${organizationHref(chosen.slug, "storage")}#limits-of-${chosen.slug}` as Route },
-                  { kind: "line" },
-                  { kind: "action", danger: true, label: "Suspend", icon: <LockIcon />, onSelect: () => setSuspending(chosen.slug) },
-                ]
-              : [
-                  {
-                    kind: "action",
-                    label: "Reactivate",
-                    icon: <PlayIcon className="size-4 text-muted-foreground" />,
-                    onSelect: () => void press("resume", `${pathOf(chosen.slug)}/reactivate`, { body: {} }, `${chosen.slug} is active again. Its tokens and invitations have to be issued anew.`, `${chosen.slug} is still suspended.`),
-                  },
-                ]
-        }
-      />
       <Suspense fallback={null}>
         {suspending ? (
           <Confirm

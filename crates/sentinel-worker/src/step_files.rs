@@ -71,6 +71,7 @@ impl StepFiles {
             host: self.mounted.clone(),
             container: MOUNT.into(),
             read_only: true,
+            overlay: None,
         }
     }
 
@@ -79,10 +80,7 @@ impl StepFiles {
         &self,
         step: &StepCommand,
         extra: &[(String, String)],
-    ) -> Result<(
-        String,
-        DropGuard<[PathBuf; 2], impl FnOnce([PathBuf; 2]) + use<>>,
-    )> {
+    ) -> Result<(String, impl Drop + use<>)> {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let launcher = format!("{id}.start");
         let script = format!("{id}.sh");
@@ -221,7 +219,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let files = StepFiles::create(temp.path(), AttemptId::new()).unwrap();
         let (_, staged) = files.stage(&step(&["sh", "-c", "make"], &[]), &[]).unwrap();
-        assert_eq!(fs::read(&staged[1]).unwrap(), b"make");
+        assert_eq!(fs::read(files.mounted.join("0.sh")).unwrap(), b"make");
         drop(staged);
         assert_eq!(fs::read_dir(&files.mounted).unwrap().count(), 0);
         let private = files.private.clone();

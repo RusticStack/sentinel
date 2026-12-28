@@ -41,6 +41,8 @@ pub mod runner;
 #[cfg(target_os = "linux")]
 pub mod sandbox;
 #[cfg(target_os = "linux")]
+pub mod seals;
+#[cfg(target_os = "linux")]
 mod sources;
 pub mod spool;
 #[cfg(target_os = "linux")]

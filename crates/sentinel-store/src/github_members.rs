@@ -9,7 +9,7 @@ use sentinel_core::{
 use crate::{
     Error, Result,
     auth::Authority,
-    local_auth::{Event, audit},
+    local_auth::{About, Event, audit, audit_about},
 };
 
 pub const PROVIDER: &str = "github";
@@ -230,11 +230,11 @@ fn apply_backing(
         )?;
     }
     crate::tenancy::bump_epoch(tx, tenant)?;
-    audit(
+    audit_about(
         tx,
         Event::TenantBackingChanged,
         actor,
-        None,
+        About::Tenant(tenant),
         host_local,
         Some(if github { "github" } else { "app" }),
     )
