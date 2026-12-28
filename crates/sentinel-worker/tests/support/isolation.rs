@@ -119,6 +119,7 @@ pub fn start_sandbox(
         )),
         None => Sandbox::Container(
             podman::Container::start(
+                worker_dir,
                 worker,
                 attempt,
                 image,

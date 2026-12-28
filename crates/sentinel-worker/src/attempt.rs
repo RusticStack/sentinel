@@ -237,7 +237,7 @@ fn declares_outputs(compiled: &CompiledJob, reads_dependencies: bool) -> bool {
             .any(|step| !step.outputs.is_empty())
 }
 
-fn create_private_dir(path: &Path, allow_existing: bool) -> Result<()> {
+pub(crate) fn create_private_dir(path: &Path, allow_existing: bool) -> Result<()> {
     // Created owner-only in one step, so a secret directory never shows the umask's mode.
     let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
@@ -263,7 +263,7 @@ fn create_private_dir(path: &Path, allow_existing: bool) -> Result<()> {
     Ok(())
 }
 
-fn create_mounted_dir(path: &Path) -> Result<()> {
+pub(crate) fn create_mounted_dir(path: &Path) -> Result<()> {
     fs::create_dir(path)?;
     #[cfg(unix)]
     {
@@ -279,7 +279,7 @@ fn create_secret_file(path: &Path) -> Result<std::fs::File> {
 
 /// Readable by everyone, because a step may run as the image's own user. The attempt's directory above it is the
 /// worker's alone, so no other account of the host gets this far.
-fn create_mounted_file(path: &Path) -> Result<std::fs::File> {
+pub(crate) fn create_mounted_file(path: &Path) -> Result<std::fs::File> {
     create_file_mode(path, 0o644)
 }
 
@@ -302,26 +302,23 @@ fn create_file_mode(path: &Path, mode: u32) -> Result<std::fs::File> {
     Ok(file)
 }
 
+pub(crate) fn push_export(out: &mut Vec<u8>, name: &str, value: &[u8]) {
+    out.extend_from_slice(b"export ");
+    out.extend_from_slice(name.as_bytes());
+    out.push(b'=');
+    crate::step_files::push_quoted(out, value);
+    out.push(b'\n');
+}
+
 fn write_export(file: &mut std::fs::File, name: &str, value: &[u8]) -> Result<()> {
     let mut line = Vec::with_capacity(name.len() + value.len() + 12);
-    line.extend_from_slice(b"export ");
-    line.extend_from_slice(name.as_bytes());
-    line.extend_from_slice(b"='");
-    for &byte in value {
-        if byte == b'\'' {
-            line.extend_from_slice(b"'\\''");
-        } else {
-            line.push(byte);
-        }
-    }
-    line.extend_from_slice(b"'\n");
+    push_export(&mut line, name, value);
     let written = file.write_all(&line);
     line.fill(0);
     written?;
     Ok(())
 }
 
-/// Values reach the step by sourced file, never through Podman or argv, which would persist them.
 /// The step's command with the exports it must see sourced first: its secrets' environment file and the outputs
 /// its earlier steps wrote. Both are written by the worker, so neither can be spoofed by the pipeline.
 fn wrap_with_env(argv: Vec<String>, step: Option<usize>, values: bool) -> Vec<String> {
@@ -350,7 +347,7 @@ fn wrap_with_env(argv: Vec<String>, step: Option<usize>, values: bool) -> Vec<St
     wrapped
 }
 
-fn wipe_file(path: &Path) {
+pub(crate) fn wipe_file(path: &Path) {
     use std::io::{Seek, SeekFrom};
     let Ok(mut file) = OpenOptions::new().write(true).open(path) else {
         return;
@@ -1047,6 +1044,7 @@ fn prepare(
         };
         let sandbox = match isolation {
             Isolation::Container => Sandbox::Container(Container::start_canceled(
+                root,
                 job.worker,
                 job.attempt,
                 &image,

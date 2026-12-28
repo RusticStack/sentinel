@@ -132,6 +132,7 @@ fn a_canceled_attempt_never_invokes_container_create() {
     let name = format!("sentinel-{attempt}");
     let workspace = tempfile::tempdir().unwrap();
     let outcome = Container::start_canceled(
+        workspace.path(),
         WorkerId::new(),
         attempt,
         "example.org/image@sha256:0000000000000000000000000000000000000000000000000000000000000000",
@@ -167,6 +168,7 @@ fn canceling_container_start_removes_the_created_container() {
     let canceled = Arc::clone(&cancel);
     let starting = std::thread::spawn(move || {
         Container::start_canceled(
+            workspace.path(),
             WorkerId::new(),
             attempt,
             "example.org/image@sha256:0000000000000000000000000000000000000000000000000000000000000000",
@@ -207,6 +209,7 @@ fn teardown_removes_the_container_even_when_its_stop_fails() {
     fs::write(dir.join(format!("fail-stop-{name}")), "").unwrap();
     let workspace = tempfile::tempdir().unwrap();
     let container = Container::start(
+        workspace.path(),
         worker,
         attempt,
         "example.org/image@sha256:0000000000000000000000000000000000000000000000000000000000000000",
@@ -234,6 +237,7 @@ fn teardown_of_a_container_already_removed_is_not_a_failure() {
     let name = format!("sentinel-{attempt}");
     let workspace = tempfile::tempdir().unwrap();
     let container = Container::start(
+        workspace.path(),
         worker,
         attempt,
         "example.org/image@sha256:0000000000000000000000000000000000000000000000000000000000000000",
