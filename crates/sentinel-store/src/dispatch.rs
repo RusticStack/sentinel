@@ -24,7 +24,7 @@ use crate::{
     codec::{READY, TERMINAL_BASE, decode_state},
     jobs,
     logs::LogStore,
-    runs::{self, ResolvedImage},
+    runs::{self, ResolvedImage, SkipReason},
     sweep::{self, Swept},
 };
 
@@ -2475,6 +2475,12 @@ fn release_dependents_with(
     }
     let spec = cached.as_ref().ok_or(Error::Corrupt("run_specs.spec"))?;
     let mut by_failure = failure_skips(&states, spec)?;
+    // Asked only of a pipeline that filters: every other release goes without the query.
+    let left_out = if spec.pipeline.filters_paths() {
+        runs::left_out(tx, tenant, run)?
+    } else {
+        Vec::new()
+    };
     let mut facts: Option<RunFacts> = None;
     let mut released = 0;
     for index in 0..states.len() {
@@ -2493,7 +2499,20 @@ fn release_dependents_with(
         {
             return Err(Error::Corrupt("run_specs.spec"));
         }
+        let mut why = SkipReason::Condition;
         let event = match &compiled.spec.condition {
+            // It waits for its turn like any other, or what needs it would start before what it needs.
+            _ if left_out.contains(&job) => {
+                if compiled
+                    .needs
+                    .iter()
+                    .any(|need| !matches!(effective(*need), JobState::Terminal(_)))
+                {
+                    continue;
+                }
+                why = SkipReason::Paths;
+                Event::Skip
+            }
             None => {
                 let mut decision = Some(true);
                 for need in &compiled.needs {
@@ -2511,7 +2530,10 @@ fn release_dependents_with(
                 }
                 match decision {
                     Some(true) => Event::DependenciesSatisfied,
-                    Some(false) => Event::Skip,
+                    Some(false) => {
+                        why = SkipReason::Dependency;
+                        Event::Skip
+                    }
                     None => continue,
                 }
             }
@@ -2546,6 +2568,11 @@ fn release_dependents_with(
                 };
                 if !condition.uses_status_function() && (!summary.all_succeeded || facts.cancelled)
                 {
+                    why = if summary.all_succeeded {
+                        SkipReason::Canceled
+                    } else {
+                        SkipReason::Dependency
+                    };
                     Event::Skip
                 } else {
                     let context = ScheduleContext {
@@ -2566,6 +2593,9 @@ fn release_dependents_with(
                 }
             }
         };
+        if event == Event::Skip {
+            runs::set_skip(tx, tenant, job, why)?;
+        }
         let next = jobs::transition(tx, tenant, job, Actor::Controller, event, now)?;
         let ended_by_failure = next == JobState::Terminal(Outcome::Skipped)
             && compiled.needs.iter().any(|need| {

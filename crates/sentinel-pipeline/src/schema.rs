@@ -10,6 +10,7 @@ use crate::{
         InputKind, InputSpec, InputValue, Inputs, MAX_CHOICE_BYTES, MAX_CHOICE_VALUES,
         MAX_INPUT_STRING_BYTES, MAX_INPUTS, valid_input_name,
     },
+    paths::{MAX_PATH_PATTERN_BYTES, MAX_PATH_PATTERNS},
     policy::{MAX_REF_PATTERN_BYTES, MAX_REF_PATTERNS, RefFilter, Triggers, valid_pattern},
     yaml::Node,
 };
@@ -76,6 +77,8 @@ pub struct Pipeline {
     pub on: Triggers,
     pub concurrency: Option<Concurrency>,
     pub inputs: Inputs,
+    /// The files whose change this pipeline is about; empty means any.
+    pub paths: Vec<String>,
     pub jobs: Vec<(String, DeclaredJob)>,
 }
 
@@ -134,6 +137,8 @@ pub struct Job {
     pub image: String,
     pub needs: Vec<String>,
     pub condition: Option<Expr>,
+    /// The files whose change this job is about; empty means any.
+    pub paths: Vec<String>,
     pub runs_on: RunsOn,
     pub resources: Resources,
     pub timeout_secs: u64,
@@ -1819,6 +1824,7 @@ fn job(path: &str, node: &Node, policy: &ResourcePolicy, inputs: &Inputs) -> Res
         Some(n) => Some(condition(&map.child("if"), n, inputs, &matrix)?),
         None => None,
     };
+    let paths = paths(&mut map)?;
     let runs_on = match map.take("runs_on") {
         None => RunsOn::default(),
         Some(n) => runs_on(&map.child("runs_on"), n)?,
@@ -2020,6 +2026,7 @@ fn job(path: &str, node: &Node, policy: &ResourcePolicy, inputs: &Inputs) -> Res
             image: image.to_owned(),
             needs,
             condition,
+            paths,
             runs_on,
             resources,
             timeout_secs,
@@ -2460,7 +2467,20 @@ fn expect_literal_int(path: &str, node: &Node) -> Result<i64> {
     }
 }
 
-/// The `on`, `concurrency`, `inputs` and `jobs` of one pipeline, at the document's root or under
+/// The patterns themselves are judged by the compiler, once matrix values are in them.
+fn paths(map: &mut Map<'_>) -> Result<Vec<String>> {
+    let Some(node) = map.take("paths") else {
+        return Ok(Vec::new());
+    };
+    let path = map.child("paths");
+    let patterns = string_list(&path, node, MAX_PATH_PATTERNS, MAX_PATH_PATTERN_BYTES)?;
+    if patterns.is_empty() {
+        return Err(err(&path, SchemaErrorKind::Empty));
+    }
+    Ok(patterns)
+}
+
+/// The `on`, `concurrency`, `inputs`, `paths` and `jobs` of one pipeline, at the document's root or under
 /// `pipelines.<name>`.
 fn pipeline(map: &mut Map<'_>, policy: &ResourcePolicy) -> Result<Pipeline> {
     let on = match map.take("on") {
@@ -2500,6 +2520,7 @@ fn pipeline(map: &mut Map<'_>, policy: &ResourcePolicy) -> Result<Pipeline> {
         None => Inputs::default(),
         Some(n) => inputs(&map.child("inputs"), n)?,
     };
+    let paths = paths(map)?;
     let jobs = match map.take("jobs") {
         None => return Err(err(&map.child("jobs"), SchemaErrorKind::Missing)),
         Some(n) => {
@@ -2535,6 +2556,7 @@ fn pipeline(map: &mut Map<'_>, policy: &ResourcePolicy) -> Result<Pipeline> {
         on,
         concurrency,
         inputs,
+        paths,
         jobs,
     })
 }
@@ -2594,10 +2616,12 @@ pub fn decode(root: &Node, policy: &ResourcePolicy) -> Result<Document> {
     };
     // The unnamed pipeline of schema 1: absent only when the document declares named ones. Any of
     // its keys means the root is that pipeline, and `pipeline` reports whichever one is missing.
-    let has_default = map
-        .entries
-        .iter()
-        .any(|(key, _)| matches!(key.as_str(), "on" | "concurrency" | "inputs" | "jobs"));
+    let has_default = map.entries.iter().any(|(key, _)| {
+        matches!(
+            key.as_str(),
+            "on" | "concurrency" | "inputs" | "paths" | "jobs"
+        )
+    });
     let default = if has_default {
         Some(pipeline(&mut map, policy)?)
     } else {

@@ -37,6 +37,8 @@ The check of a job that no worker can run says what is missing, such as "test is
 
 The check of the run takes the worst result of its jobs: infrastructure failure, then failed, timed out, cancelled, passed. It is skipped only if every job was.
 
+GitHub accepts `skipped` for a required check. A run in which no job had anything to do, for example because of its [path filters](pipeline-schema.md#path-filters), therefore does not block a pull request, and does not claim that something passed. The summary of the check says why a job did not run.
+
 ## Details link contract
 
 A check links to its run in the web interface: `<public_url>/runs/<run>`, and for a job `<public_url>/runs/<run>?job=<job>`. GitHub keeps these links for good, so the interface has to keep serving both. A check for an event that did not run has no link.

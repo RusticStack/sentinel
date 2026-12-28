@@ -26,11 +26,13 @@ concurrency:
   group: "${{ repo.id }}:${{ event.key }}"
   cancel_in_progress: true
 inputs: {}                      # values for a manual run
+paths: ["!docs"]                # the files this pipeline is about; at most 32
 jobs:                           # 1 to 64; names [a-z0-9][a-z0-9_-]*, at most 64 characters
   test:
     image: rust:1-bookworm      # required
     needs: [other]              # at most 32 jobs that must finish first
     if: event.name == 'push'
+    paths: [src, "*.toml"]      # the files this job is about; at most 32
     matrix: {jdk: ["17", "21"]} # one job per combination
     runs_on:
       arch: amd64               # or arm64
@@ -154,7 +156,7 @@ In a step, `success()` and `failure()` also speak of the jobs in `needs`, not of
 
 | Condition | The job runs when |
 |---|---|
-| None | Every job in `needs` passed, or was skipped by its own `if` |
+| None | Every job in `needs` passed, or was skipped by its own `if` or by [`paths`](#path-filters) |
 | Without a status function | The same, and the condition is true |
 | With `success()`, `failure()` or `always()` | The condition is true, however `needs` ended |
 
@@ -165,6 +167,34 @@ cleanup: {needs: [test], if: always()}
 ```
 
 Otherwise it is skipped. Nothing new starts in a cancelled run, `always()` included.
+
+## Path filters
+
+`paths` says which files a pipeline or a job is about. When a change touches none of them, the job is skipped:
+
+```yaml
+paths: ["!docs", "!**/*.md"]        # the whole pipeline: everything but the documentation
+jobs:
+  server: {paths: [server, shared, Cargo.lock]}   # with image and steps
+  web: {paths: [web, shared]}
+```
+
+- The name of a directory covers everything in it. `*` matches within one part of a path, `**` across parts: `*.md` is a file at the top, `**/*.md` one anywhere. `!` takes files out again, wherever it stands in the list; with nothing but `!` patterns, all other files count.
+- A job runs when one changed file counts for the pipeline and one for the job. A moved file counts under both names.
+- [Matrix](#matrices) values may be used: `paths: ["apps/${{ matrix.app }}"]`.
+
+| Event | Compared with |
+|---|---|
+| Pull request | The base branch: every file that merging would change |
+| Merge group | The commit the group is built on |
+| Push to a branch | The commit of the last run of this pipeline for a push to the branch in which nothing failed |
+| Tag, manual run, schedule | Nothing: every job runs |
+
+A push is not compared with the commit before it. That one may have failed, been cancelled or never run, and what it broke would then be left out of every later run.
+
+**In doubt, everything runs**: when there is no such commit, when the repository no longer has it, when more than 3,000 files changed or a name is not UTF-8, and when the pipeline file itself changed.
+
+A job that is left out waits for its `needs`, then ends as skipped. The jobs behind it run as if it had passed, so one that needs its outputs or artifacts should have the same `paths`. A rerun of a job before it does not change the decision; a rerun of the skipped job itself runs it. On GitHub its check is `skipped`, which [satisfies a required check](checks.md#conclusions).
 
 ## Variables
 
@@ -316,11 +346,11 @@ build:
 
 Every combination is a job of its own with its own check, such as `build (17, x86_64)`. They count towards the 64 jobs of a pipeline.
 
-`matrix.NAME` works in `image`, `env`, `run`, `if` and a cache `key`, and is an error anywhere else. `needs: [build]` waits for all combinations. `needs.build.result` and `handoff` from `build` are errors, because they would mean several jobs.
+`matrix.NAME` works in `image`, `env`, `paths`, `run`, `if` and a cache `key`, and is an error anywhere else. `needs: [build]` waits for all combinations. `needs.build.result` and `handoff` from `build` are errors, because they would mean several jobs.
 
 ## Named pipelines
 
-One file may hold up to 16 more pipelines, each with its own `on`, `concurrency`, `inputs` and `jobs`:
+One file may hold up to 16 more pipelines, each with its own `on`, `concurrency`, `inputs`, `paths` and `jobs`:
 
 ```yaml
 schema: 1

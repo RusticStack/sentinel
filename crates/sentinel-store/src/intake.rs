@@ -1360,6 +1360,8 @@ pub struct Part<'a> {
     pub spec: &'a sentinel_pipeline::RunSpec,
     pub images: &'a [(String, String)],
     pub provenance: &'a crate::provenance::Provenance,
+    /// The jobs the change does not concern, by their place in the pipeline; empty when all of them run.
+    pub left_out: &'a [bool],
 }
 
 /// Run every pipeline a delivery matched: one run each, in the document's order, and the delivery
@@ -1397,7 +1399,8 @@ fn create(
     now: UnixMillis,
 ) -> Result<sentinel_core::RunId> {
     let run = sentinel_core::RunId::new();
-    let jobs = crate::runs::create_run(tx, tenant, repo, run, part.spec, now)?;
+    let jobs =
+        crate::runs::create_run_without(tx, tenant, repo, run, part.spec, part.left_out, now)?;
     for (job, (digest, platform)) in jobs.iter().zip(part.images) {
         crate::runs::resolve_image(tx, tenant, *job, digest, platform)?;
     }
@@ -1423,6 +1426,7 @@ pub fn dispatch(
             spec,
             images,
             provenance,
+            left_out: &[],
         }],
         now,
     )

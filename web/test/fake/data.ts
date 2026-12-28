@@ -80,6 +80,7 @@ export function job(n: number, name: string, state: JobState, start: number, mar
     state,
     terminal,
     failure_class: null,
+    skip_reason: state === "skipped" ? "dependency" : null,
     cancel_requested: false,
     attempt: marks.length > 1 ? attemptId(n) : null,
     log_state: marks.length > 1 ? (terminal ? "complete" : "pending") : null,

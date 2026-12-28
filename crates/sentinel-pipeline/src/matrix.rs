@@ -204,6 +204,9 @@ fn substitute(name: &str, mut job: Job, cell: &Cell) -> Result<Job, CompileError
             .substitute_matrix(&lookup)
             .map_err(|axis| undeclared(&path, &axis))
     };
+    for (i, pattern) in job.paths.iter_mut().enumerate() {
+        *pattern = render_text(&at(&format!("paths[{i}]")), pattern, cell)?;
+    }
     for (key, value) in &mut job.env {
         *value = substituted(at(&format!("env.{key}")), value)?;
     }
@@ -256,7 +259,7 @@ fn replace(
     Ok(())
 }
 
-/// A matrix value renders in `image`, `env`, `run`, `if` and cache keys and nowhere else: a field that
+/// A matrix value renders in `image`, `env`, `paths`, `run`, `if` and cache keys and nowhere else: a field that
 /// would take one silently as text is refused instead.
 fn refuse_elsewhere(name: &str, job: &Job) -> Result<(), CompileError> {
     let at = |field: &str| format!("jobs.{name}.{field}");
@@ -266,7 +269,7 @@ fn refuse_elsewhere(name: &str, job: &Job) -> Result<(), CompileError> {
             Some(axis) => Err(CompileError::Matrix {
                 path,
                 message: format!(
-                    "`matrix.{axis}` reaches a job's image, env, run, if and cache keys; it cannot be used here"
+                    "`matrix.{axis}` reaches a job's image, env, paths, run, if and cache keys; it cannot be used here"
                 ),
             }),
         }

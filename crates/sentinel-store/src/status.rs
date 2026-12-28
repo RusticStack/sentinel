@@ -9,6 +9,7 @@ use crate::{
     codec::{decode_failure, decode_state},
     dispatch::LogState,
     provenance::RunActor,
+    runs::SkipReason,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -17,6 +18,8 @@ pub struct JobStatus {
     pub name: String,
     pub state: JobState,
     pub failure_class: Option<FailureClass>,
+    /// Of a job that was skipped.
+    pub skip_reason: Option<SkipReason>,
     pub cancel_requested: bool,
     pub timestamps: AttemptTimestamps,
     pub attempt: Option<AttemptId>,
@@ -161,7 +164,8 @@ pub fn run(conn: &Connection, tenant: TenantId, run: RunId) -> Result<RunStatus>
                 CASE WHEN j.state_code IN (19, 20, 21) THEN
                     (SELECT f.body FROM attempt_failures f WHERE f.run_id = j.run_id AND f.attempt_id = a.id) END,
                 j.state_code IN (19, 20, 21)
-                    AND EXISTS(SELECT 1 FROM test_outcome_queue q WHERE q.attempt_id = a.id)
+                    AND EXISTS(SELECT 1 FROM test_outcome_queue q WHERE q.attempt_id = a.id),
+                CASE j.state_code WHEN 17 THEN j.skip END
          FROM jobs j
          LEFT JOIN attempts a ON a.id = (
             SELECT a2.id FROM attempts a2 WHERE a2.job_id = j.id ORDER BY a2.fence DESC LIMIT 1)
@@ -197,6 +201,7 @@ pub fn run(conn: &Connection, tenant: TenantId, run: RunId) -> Result<RunStatus>
                 r.get::<_, Option<i64>>(18)?,
                 r.get::<_, Option<String>>(19)?,
                 r.get::<_, bool>(20)?,
+                r.get::<_, Option<i64>>(21)?,
             ),
         ))
     })?;
@@ -214,7 +219,7 @@ pub fn run(conn: &Connection, tenant: TenantId, run: RunId) -> Result<RunStatus>
             log_state,
             outputs,
             lock_wait,
-            (worker, worker_name, usual_ms, failure, failure_pending),
+            (worker, worker_name, usual_ms, failure, failure_pending, skip),
         ) = row?;
         jobs.push(JobStatus {
             id: JobId::from_bytes(id).map_err(|_| Error::Corrupt("job_id"))?,
@@ -224,6 +229,7 @@ pub fn run(conn: &Connection, tenant: TenantId, run: RunId) -> Result<RunStatus>
                 None => None,
                 Some(c) => Some(decode_failure(c).ok_or(Error::Corrupt("failure_class"))?),
             },
+            skip_reason: SkipReason::decode(skip)?,
             cancel_requested: cancel != 0,
             timestamps,
             attempt: attempt

@@ -144,6 +144,7 @@ mod tests {
             image: "rust:1-bookworm".into(),
             needs: Vec::new(),
             condition: None,
+            paths: Vec::new(),
             runs_on: Default::default(),
             resources: crate::schema::Resources {
                 cpu_millis: 2_000,

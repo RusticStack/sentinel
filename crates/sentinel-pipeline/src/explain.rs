@@ -19,6 +19,7 @@ pub struct Explanation {
     pub inputs: Vec<InputExplanation>,
     pub triggers: Vec<&'static str>,
     pub trigger_filters: Vec<TriggerFilterExplanation>,
+    pub paths: Vec<String>,
     pub concurrency: Option<ConcurrencyExplanation>,
     pub jobs: Vec<JobExplanation>,
     pub requires: Requirements,
@@ -55,6 +56,7 @@ pub struct JobExplanation {
     pub image: String,
     pub image_pinned: bool,
     pub condition: Option<String>,
+    pub paths: Vec<String>,
     pub cpu_millis: u32,
     pub memory_bytes: u64,
     pub disk_bytes: u64,
@@ -322,6 +324,7 @@ impl Explanation {
                 image: s.image.clone(),
                 image_pinned: pinned,
                 condition: s.condition.as_ref().map(ToString::to_string),
+                paths: s.paths.clone(),
                 cpu_millis: s.resources.cpu_millis,
                 memory_bytes: s.resources.memory_bytes,
                 disk_bytes: s.resources.disk_bytes,
@@ -394,6 +397,7 @@ impl Explanation {
             aggregate_check: p.aggregate_check(),
             inputs,
             triggers: trigger_kinds(&p.on),
+            paths: p.paths.clone(),
             trigger_filters: trigger_filters(&p.on),
             concurrency,
             jobs,
@@ -421,6 +425,9 @@ impl Explanation {
                 .map(String::as_str)
                 .collect();
             let _ = writeln!(s, "  {} on {}", filter.kind, patterns.join(", "));
+        }
+        if !self.paths.is_empty() {
+            let _ = writeln!(s, "paths: {}", self.paths.join(", "));
         }
         if let Some(c) = &self.concurrency {
             let _ = writeln!(
@@ -460,6 +467,9 @@ impl Explanation {
             );
             if let Some(c) = &j.condition {
                 let _ = writeln!(s, "  if: {c}");
+            }
+            if !j.paths.is_empty() {
+                let _ = writeln!(s, "  paths: {}", j.paths.join(", "));
             }
             let _ = writeln!(
                 s,

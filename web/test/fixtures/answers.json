@@ -404,6 +404,7 @@
           "log_state": "complete",
           "name": "alpha",
           "outputs": {},
+          "skip_reason": null,
           "state": "passed",
           "terminal": true,
           "timestamps": {
@@ -452,6 +453,7 @@
           "log_state": "complete",
           "name": "beta",
           "outputs": {},
+          "skip_reason": null,
           "state": "failed",
           "terminal": true,
           "timestamps": {
@@ -480,6 +482,7 @@
           "log_state": "pending",
           "name": "gamma",
           "outputs": {},
+          "skip_reason": null,
           "state": "running",
           "terminal": false,
           "timestamps": {
@@ -508,6 +511,7 @@
           "log_state": null,
           "name": "zeta",
           "outputs": {},
+          "skip_reason": null,
           "state": "skipped",
           "terminal": true,
           "timestamps": {
@@ -589,6 +593,7 @@
           "log_state": "incomplete",
           "name": "test",
           "outputs": {},
+          "skip_reason": null,
           "state": "failed",
           "terminal": true,
           "timestamps": {
@@ -651,6 +656,7 @@
             "log_state": "complete",
             "name": "alpha",
             "outputs": {},
+            "skip_reason": null,
             "state": "passed",
             "terminal": true,
             "timestamps": {
@@ -699,6 +705,7 @@
             "log_state": "complete",
             "name": "beta",
             "outputs": {},
+            "skip_reason": null,
             "state": "failed",
             "terminal": true,
             "timestamps": {
@@ -727,6 +734,7 @@
             "log_state": "pending",
             "name": "gamma",
             "outputs": {},
+            "skip_reason": null,
             "state": "running",
             "terminal": false,
             "timestamps": {
@@ -755,6 +763,7 @@
             "log_state": null,
             "name": "zeta",
             "outputs": {},
+            "skip_reason": null,
             "state": "skipped",
             "terminal": true,
             "timestamps": {

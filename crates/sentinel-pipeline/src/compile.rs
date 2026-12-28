@@ -18,6 +18,7 @@ pub struct CompiledPipeline {
     pub on: Triggers,
     pub concurrency: Option<crate::schema::Concurrency>,
     pub inputs: Inputs,
+    pub paths: Vec<String>,
     pub jobs: Vec<CompiledJob>,
     pub digest: u128,
 }
@@ -297,7 +298,18 @@ fn check_env(
     Ok(())
 }
 
+fn check_paths(path: &str, patterns: &[String]) -> Result<(), CompileError> {
+    for (i, pattern) in patterns.iter().enumerate() {
+        crate::paths::valid_pattern(pattern).map_err(|why| CompileError::Expression {
+            path: format!("{path}[{i}]"),
+            message: why.to_owned(),
+        })?;
+    }
+    Ok(())
+}
+
 fn check_job(name: &str, job: &Job, inputs: &Inputs) -> Result<(), CompileError> {
+    check_paths(&format!("jobs.{name}.paths"), &job.paths)?;
     check_env(&format!("jobs.{name}"), &job.env, &job.needs, inputs)?;
     if let Some(finalize) = &job.finalize {
         let path = format!("jobs.{name}.finalize");
@@ -434,8 +446,10 @@ pub fn compile_pipeline(
         on,
         concurrency,
         inputs,
+        paths,
         jobs,
     } = pipeline;
+    check_paths("paths", &paths)?;
     // One job per matrix cell, before any bound or reference is judged: a check identity, a dependency
     // and a step budget are all per cell, and nothing below this line knows a matrix existed.
     let jobs = crate::matrix::expand(jobs)?;
@@ -571,12 +585,20 @@ pub fn compile_pipeline(
         });
     }
     let jobs: Vec<CompiledJob> = compiled.into_iter().map(|j| j.expect("placed")).collect();
-    let digest = digest_of(name.as_deref(), &on, concurrency.as_ref(), &inputs, &jobs)?;
+    let digest = digest_of(
+        name.as_deref(),
+        &on,
+        concurrency.as_ref(),
+        &inputs,
+        &paths,
+        &jobs,
+    )?;
     Ok(CompiledPipeline {
         name,
         on,
         concurrency,
         inputs,
+        paths,
         jobs,
         digest,
     })
@@ -663,10 +685,11 @@ fn digest_of(
     on: &Triggers,
     concurrency: Option<&crate::schema::Concurrency>,
     inputs: &Inputs,
+    paths: &[String],
     jobs: &[CompiledJob],
 ) -> Result<u128, CompileError> {
     let mut d = Digest::new();
-    d.str("sentinel.pipeline/6");
+    d.str("sentinel.pipeline/7");
     // Only when stated, so the digests a pipeline had before named pipelines stay the same.
     if let Some(name) = name {
         d.str("pipeline");
@@ -713,6 +736,7 @@ fn digest_of(
             d.u64(c.cancel_in_progress as u64);
         }
     }
+    d.encoded(&paths)?;
     d.u64(jobs.len() as u64);
     for j in jobs {
         d.str(&j.name);
@@ -723,6 +747,7 @@ fn digest_of(
         let s = &j.spec;
         d.str(&s.image);
         d.encoded(&s.condition)?;
+        d.encoded(&s.paths)?;
         d.u64(s.runs_on.arch.map_or(u64::MAX, |a| a as u64));
         d.u64(s.runs_on.labels.len() as u64);
         for l in &s.runs_on.labels {

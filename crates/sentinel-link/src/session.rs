@@ -387,7 +387,7 @@ pub enum ServerMessage {
     NoSpec {
         attempt: [u8; 16],
     },
-    Context(WireContext),
+    Context(Box<WireContext>),
     /// Some of the outputs that belong to the context sent just before, by producing job and name: all of them need
     /// not fit one frame. They are plain text and public within the tenant, so nothing redacts them.
     ContextOutputs {
@@ -828,7 +828,7 @@ fn decode_needs(wire: Vec<(String, u8)>) -> Result<Vec<(String, Outcome)>> {
 /// Sends a job's context, its outputs in as many frames as they need: a job that depends on many others can be owed
 /// more of them than one frame holds.
 pub fn send_context(sender: &Sender, context: &mut JobContext, attempt: AttemptId) -> Result<()> {
-    sender.send(&ServerMessage::Context(context.to_wire(attempt)))?;
+    sender.send(&ServerMessage::Context(Box::new(context.to_wire(attempt))))?;
     let mut outputs = std::mem::take(&mut context.outputs).into_iter().peekable();
     while outputs.peek().is_some() {
         let mut batch = Vec::new();
@@ -3937,7 +3937,7 @@ impl Link {
                 Ok(true)
             }
             ServerMessage::Offer(wire) => {
-                let offer = Offer::from_wire(wire)?;
+                let offer = Offer::from_wire(*wire)?;
                 self.remote.set_fence(offer.attempt, offer.fence);
                 let seen = &mut state.seen;
                 let take = if seen.insert(offer.attempt) {
@@ -4189,7 +4189,7 @@ fn handle_bulk_message(
             }
         }
         ServerMessage::Context(wire) => {
-            let (attempt, context) = JobContext::from_wire(wire)?;
+            let (attempt, context) = JobContext::from_wire(*wire)?;
             state.contexts.insert(attempt, context);
         }
         ServerMessage::ContextOutputs { attempt, outputs } => {
@@ -4937,7 +4937,7 @@ mod tests {
         let ServerMessage::Offer(wire) = rx.recv(Duration::from_secs(1)).unwrap() else {
             panic!("the delivered frame must be the offer");
         };
-        assert_eq!(Offer::from_wire(wire).unwrap(), expected);
+        assert_eq!(Offer::from_wire(*wire).unwrap(), expected);
     }
 
     fn context(trust: Trust) -> JobContext {
@@ -4981,11 +4981,11 @@ mod tests {
                 outputs: vec![("build".into(), "version".into(), "1.2.3".into())],
                 ..expected.clone()
             };
-            let bytes = encoded(&ServerMessage::Context(sent.to_wire(attempt))).unwrap();
+            let bytes = encoded(&ServerMessage::Context(Box::new(sent.to_wire(attempt)))).unwrap();
             let ServerMessage::Context(wire) = codec::decode(&bytes).unwrap() else {
                 panic!("a context decodes as one");
             };
-            assert_eq!(JobContext::from_wire(wire).unwrap(), (attempt, expected));
+            assert_eq!(JobContext::from_wire(*wire).unwrap(), (attempt, expected));
         }
     }
 
@@ -4995,11 +4995,11 @@ mod tests {
         for bad in [3u8, 9, 255] {
             let mut wire = context(Trust::Protected).to_wire(attempt);
             wire.trust = bad;
-            assert!(JobContext::from_wire(wire).is_err(), "trust {bad}");
+            assert!(JobContext::from_wire(*wire).is_err(), "trust {bad}");
         }
         let mut wire = context(Trust::Protected).to_wire(attempt);
         wire.needs = vec![("x".to_string(), 0); MAX_LIST_ITEMS + 1];
-        assert!(JobContext::from_wire(wire).is_err());
+        assert!(JobContext::from_wire(*wire).is_err());
     }
 
     #[test]
@@ -5072,7 +5072,7 @@ mod tests {
         };
         let payload = bundle.encode().unwrap();
         vec![
-            ServerMessage::Context(context(Trust::Protected).to_wire(attempt)),
+            ServerMessage::Context(Box::new(context(Trust::Protected).to_wire(attempt))),
             ServerMessage::SecretBegin {
                 attempt: *attempt.as_bytes(),
                 fence,
