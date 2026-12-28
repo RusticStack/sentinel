@@ -66,7 +66,7 @@ test("so do their dialogs", async ({ page, fake }) => {
     ["/organizations/acme/secrets", "More about NPM_TOKEN", "Repositories that may use it"],
     ["/organizations/acme/secrets?repo=app", "Add a secret"],
     [`/organizations/acme/service-accounts/${BOT}`, "Issue a token"],
-    ["/organizations", "Create an organization"],
+    ["/platform", "Create an organization"],
     ["/platform", "More about northwind", "Suspend"],
     ["/platform/pools", "Create a pool"],
     ["/platform/pools", "Change who may use default"],

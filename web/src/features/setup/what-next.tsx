@@ -16,7 +16,7 @@ export function WhatNext({ organization }: { organization: string | null }) {
     { title: "Add a worker", text: "A machine that does the jobs. Until there is one, runs wait in the queue.", href: "/workers/add", action: "Add a worker" },
     organization
       ? { title: "Add a repository", text: "From GitHub or any other Git server. Its pipeline is the file .sentinel.yml.", href: addRepositoriesHref(organization), action: "Add a repository" }
-      : { title: "Create an organization", text: "Repositories and their runs belong to one.", href: "/organizations", action: "See organizations" },
+      : { title: "Create an organization", text: "Repositories and their runs belong to one.", href: "/platform", action: "See organizations" },
   ];
   return (
     <Phase title="Sentinel is ready" lead="Three things are left before the first run.">

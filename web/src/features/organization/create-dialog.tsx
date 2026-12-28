@@ -11,7 +11,7 @@ import { Input } from "@/components/ui/input";
 import { slugProblem } from "@/lib/fields";
 import { organizationHref } from "@/lib/places";
 
-export default function CreateDialog({ platform, onClose }: { platform: boolean; onClose: () => void }) {
+export default function CreateDialog({ onClose }: { onClose: () => void }) {
   const router = useRouter();
   const { busy, send } = useChange();
   const { form, problems } = useForm(submit);
@@ -20,13 +20,11 @@ export default function CreateDialog({ platform, onClose }: { platform: boolean;
     const slug = (values.slug ?? "").trim();
     const wrong = slugProblem(slug);
     if (wrong) return { slug: wrong };
-    const result = await send("create", platform ? "/api/v1/admin/tenants" : "/api/v1/orgs", { body: { slug } }, `${slug} is created.`);
-    if (result.ok) return router.push(organizationHref(slug, platform ? "members" : ""));
+    const result = await send("create", "/api/v1/admin/tenants", { body: { slug } }, `${slug} is created.`);
+    if (result.ok) return router.push(organizationHref(slug, "members"));
     const { error } = result;
-    if (error.status === 409) return { slug: platform ? "This name is taken." : "This name cannot be used. Choose another one." };
+    if (error.status === 409) return { slug: "This name is taken." };
     if (error.status === 400) return { slug: "This name is reserved or not allowed." };
-    if (error.status === 403 && error.code !== "declined") return { form: "You may not create organizations here. Ask a platform administrator to create one for you." };
-    if (error.code === "quota_exceeded") return { form: "You have created as many organizations as you may for now: 3 in an hour, 10 in all." };
     return { form: why(error) };
   }
 
@@ -36,7 +34,7 @@ export default function CreateDialog({ platform, onClose }: { platform: boolean;
         <form {...form} className="flex flex-col gap-4">
           <DialogHeader>
             <DialogTitle>Create an organization</DialogTitle>
-            <DialogDescription>{platform ? "It starts without members. You add its first administrator next." : "For people who work on the same repositories. You become its administrator."}</DialogDescription>
+            <DialogDescription>It starts without members. You add its first administrator next.</DialogDescription>
           </DialogHeader>
           <Field label="Name" hint="2 to 63 lowercase letters, digits and hyphens. It is part of addresses and cannot be changed." error={problems.slug}>
             {(wiring) => <Input {...wiring} name="slug" autoComplete="off" autoCapitalize="none" spellCheck={false} maxLength={63} />}

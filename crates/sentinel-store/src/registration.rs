@@ -4,7 +4,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use sentinel_auth::{password, secret::Secret};
 use sentinel_core::{
     GithubAppId, InstallationId, InvitationId, TenantId, UnixMillis, UserId,
-    auth::{Namespace, Principal, Role},
+    auth::{Principal, Role},
 };
 
 use crate::{
@@ -27,13 +27,6 @@ pub enum Registration {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
-pub enum TenantCreation {
-    SuperAdminOnly = 0,
-    ApprovedUsers = 1,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
 pub enum InstallationBinding {
     SuperAdminOnly = 0,
     TenantAdmins = 1,
@@ -42,7 +35,6 @@ pub enum InstallationBinding {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DeploymentPolicy {
     pub registration: Registration,
-    pub tenant_creation: TenantCreation,
     pub installation_binding: InstallationBinding,
 }
 
@@ -50,16 +42,8 @@ pub use crate::auth::Authority;
 
 pub fn policy(conn: &Connection) -> Result<DeploymentPolicy> {
     let row = conn
-        .prepare_cached(
-            "SELECT registration, tenant_creation, installation_binding FROM deployment_policy",
-        )?
-        .query_row([], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, i64>(1)?,
-                r.get::<_, i64>(2)?,
-            ))
-        })?;
+        .prepare_cached("SELECT registration, installation_binding FROM deployment_policy")?
+        .query_row([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))?;
     Ok(DeploymentPolicy {
         registration: match row.0 {
             0 => Registration::Closed,
@@ -67,12 +51,7 @@ pub fn policy(conn: &Connection) -> Result<DeploymentPolicy> {
             2 => Registration::ApprovalRequired,
             _ => return Err(Error::Corrupt("deployment_policy.registration")),
         },
-        tenant_creation: match row.1 {
-            0 => TenantCreation::SuperAdminOnly,
-            1 => TenantCreation::ApprovedUsers,
-            _ => return Err(Error::Corrupt("deployment_policy.tenant_creation")),
-        },
-        installation_binding: match row.2 {
+        installation_binding: match row.1 {
             0 => InstallationBinding::SuperAdminOnly,
             1 => InstallationBinding::TenantAdmins,
             _ => return Err(Error::Corrupt("deployment_policy.installation_binding")),
@@ -88,19 +67,18 @@ pub fn set_policy(
 ) -> Result<()> {
     authority.require_privileged(tx)?;
     tx.execute(
-        "UPDATE deployment_policy SET registration = ?1, tenant_creation = ?2,
-         installation_binding = ?3, updated_ms = ?4, updated_by = ?5 WHERE id = 1",
+        "UPDATE deployment_policy SET registration = ?1, installation_binding = ?2,
+         updated_ms = ?3, updated_by = ?4 WHERE id = 1",
         params![
             policy.registration as u8,
-            policy.tenant_creation as u8,
             policy.installation_binding as u8,
             now.0,
             authority.actor().as_ref().map(UserId::as_bytes)
         ],
     )?;
     let detail = format!(
-        "registration={:?} tenants={:?} installations={:?}",
-        policy.registration, policy.tenant_creation, policy.installation_binding
+        "registration={:?} installations={:?}",
+        policy.registration, policy.installation_binding
     );
     audit(
         tx,
@@ -184,6 +162,29 @@ pub fn invite_by_email(
         .prepare_cached("SELECT slug FROM tenants WHERE id = ?1")?
         .query_row([tenant.as_bytes()], |r| r.get(0))?;
     let (subject, body) = crate::email::invitation_message(&url, &invitation.secret, &slug);
+    // The organization's own messages to the mailbox are the only ones it is told about.
+    let (own, last): (i64, Option<i64>) = tx
+        .prepare_cached(
+            "SELECT COUNT(*), MAX(created_ms) FROM invitations
+             WHERE tenant_id = ?1 AND email = ?2 AND created_ms > ?3 AND id != ?4",
+        )?
+        .query_row(
+            params![
+                tenant.as_bytes(),
+                email,
+                now.0 - crate::email::RESEND_WINDOW_MS,
+                invitation.id.as_bytes()
+            ],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+    if own >= crate::email::RECIPIENT_PER_WINDOW
+        || last.is_some_and(|last| last > now.0 - crate::email::RECIPIENT_COOLDOWN_MS)
+    {
+        return Ok(Invited {
+            invitation,
+            queued: false,
+        });
+    }
     let queued = crate::email::enqueue(
         tx,
         key,
@@ -1176,40 +1177,6 @@ pub fn pending(conn: &Connection, authority: Authority, limit: u16) -> Result<Ve
         })
     })
     .collect()
-}
-
-pub fn create_personal_namespace(
-    tx: &Transaction<'_>,
-    principal: Principal,
-    tenant: TenantId,
-    slug: Namespace<'_>,
-    now: UnixMillis,
-) -> Result<()> {
-    let platform = crate::auth::require_platform_admin(tx, principal).is_ok();
-    if !platform {
-        if policy(tx)?.tenant_creation != TenantCreation::ApprovedUsers {
-            return Err(Error::Forbidden);
-        }
-        if principal.tenant.is_some() || principal.repo.is_some() {
-            return Err(Error::Forbidden);
-        }
-        let eligible: bool = tx
-            .prepare_cached(
-                "SELECT EXISTS(SELECT 1 FROM users
-                 WHERE id = ?1 AND kind = 0 AND active = 1 AND status = 1)",
-            )?
-            .query_row([principal.user.as_bytes()], |r| r.get(0))?;
-        if !eligible {
-            return Err(Error::Forbidden);
-        }
-    }
-    crate::auth::insert_namespace(
-        tx,
-        tenant,
-        slug,
-        crate::auth::NamespaceKind::Personal(principal.user),
-        now,
-    )
 }
 
 pub fn record_installation(

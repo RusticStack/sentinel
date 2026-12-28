@@ -349,7 +349,7 @@ fn reader_cycle(
     black_box(provenance::of_run(conn, run)?);
     black_box(schedule::of_repo(conn, repo)?);
     black_box(poll::of_repo(conn, repo)?);
-    black_box(views::worker_load(conn, worker)?);
+    black_box(views::worker_load(conn, worker, None)?);
     Ok(started.elapsed().as_nanos() as u64)
 }
 

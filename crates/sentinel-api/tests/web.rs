@@ -638,7 +638,7 @@ fn platform_administration_needs_the_platform_and_privileged_changes_a_step_up()
         (status, policy["registration"].as_str()),
         (200, Some("approval_required"))
     );
-    let closed = json!({ "registration": "closed", "tenant_creation": "super_admin_only", "installation_binding": "super_admin_only" });
+    let closed = json!({ "registration": "closed", "installation_binding": "super_admin_only" });
     assert_eq!(
         send(&f, "PUT", "/api/v1/admin/policy", closed.clone(), &f.auth).0,
         403
@@ -753,6 +753,17 @@ fn platform_administration_needs_the_platform_and_privileged_changes_a_step_up()
     );
     let shared = listed.iter().find(|p| p["name"] == "shared-arm").unwrap();
     assert_eq!(shared["grants"], json!(["beta"]));
+    assert_eq!(shared["shares"], json!({}));
+    let share =
+        json!({ "cpu_millis": 4000, "memory_bytes": 8i64 << 30, "disk_bytes": 20i64 << 30 });
+    let path = format!("/api/v1/admin/pools/{pool}/grants/beta");
+    assert_eq!(send(&f, "PUT", &path, share.clone(), &f.auth).0, 200);
+    let half = json!({ "cpu_millis": 4000 });
+    assert_eq!(send(&f, "PUT", &path, half, &f.auth).0, 400);
+    let (_, pools) = get(&f, "/api/v1/admin/pools", &f.auth);
+    let listed = pools["pools"].as_array().unwrap();
+    let shared = listed.iter().find(|p| p["name"] == "shared-arm").unwrap();
+    assert_eq!(shared["shares"], json!({ "beta": share }));
     assert_eq!(
         send(
             &f,
@@ -1336,6 +1347,15 @@ fn a_disk_below_its_watermark_is_what_the_queue_and_the_storage_report_say() {
         || Ok(1 << 20),
     )
     .unwrap();
+    let dana = f.member(f.dana);
+    let seen_by_dana = || {
+        let (_, mut queue) = get(&f, "/api/v1/queue?tenant=acme", &dana);
+        for job in queue["jobs"].as_array_mut().unwrap() {
+            job["age_ms"].take();
+        }
+        queue
+    };
+    let members = seen_by_dana();
     f.objects.set_admission(std::sync::Arc::new(full));
     let during = reasons();
     for (b, d) in before.iter().zip(&during) {
@@ -1348,6 +1368,8 @@ fn a_disk_below_its_watermark_is_what_the_queue_and_the_storage_report_say() {
     }
     let (_, queue) = get(&f, "/api/v1/queue?tenant=acme", &f.auth);
     assert_eq!(queue["placement_paused"], "disk_below_watermark");
+    // The disk is everybody's, so a member is not told of it.
+    assert_eq!(seen_by_dana(), members);
     let (_, body) = get(&f, "/api/v1/admin/storage", &f.auth);
     assert_eq!(body["admission_open"], false);
 }
@@ -1360,7 +1382,13 @@ fn metrics_readiness_and_the_diagnostic_bundle() {
     assert_eq!(get(&f, "/metrics", &dana).0, 403);
     assert_eq!(get(&f, "/api/v1/admin/diagnostics", &dana).0, 403);
 
-    let (status, _, body) = call(&f.base, "GET", "/api/v1/ready", None, &[]);
+    for headers in [&[][..], &[("authorization", &*dana)]] {
+        let (status, _, body) = call(&f.base, "GET", "/api/v1/ready", None, headers);
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body.get("degraded"), None, "tells of every organization");
+    }
+    let platform = [("authorization", &*f.auth)];
+    let (status, _, body) = call(&f.base, "GET", "/api/v1/ready", None, &platform);
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["ready"], true);
     assert_eq!(body["checks"]["store_commits"], true);
@@ -1597,7 +1625,8 @@ fn a_controller_that_lost_a_thread_is_neither_healthy_nor_ready() {
 #[test]
 fn a_backup_that_recorded_lost_objects_is_reported_as_incomplete() {
     let readiness = |f: &Fixture| -> Vec<String> {
-        let (status, _, body) = call(&f.base, "GET", "/api/v1/ready", None, &[]);
+        let platform = [("authorization", &*f.auth)];
+        let (status, _, body) = call(&f.base, "GET", "/api/v1/ready", None, &platform);
         assert_eq!(status, 200, "{body}");
         body["degraded"]
             .as_array()

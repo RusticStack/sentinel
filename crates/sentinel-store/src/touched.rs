@@ -17,8 +17,8 @@ use sentinel_core::{
 };
 
 use crate::{
-    Changes, Error, Result,
-    auth::{repo_query, repo_scope, require_platform_admin},
+    Changes, Result,
+    auth::{is_platform_admin, repo_query, repo_scope},
 };
 
 /// Kinds of change, as bits.
@@ -35,9 +35,8 @@ pub enum Scope {
     Repo([u8; 16]),
     /// Those whose jobs this worker could run.
     Worker([u8; 16]),
-    /// Platform administrators: a worker holds another amount, whoever's job it is.
+    /// Platform administrators: a worker holds another amount, whoever's job it is, or placement stopped for everybody.
     Load,
-    Everyone,
     /// Nobody: what somebody may read, or whether a credential stands, has to be asked again.
     Access,
 }
@@ -59,6 +58,7 @@ struct Rule {
 const REPO: i64 = 0;
 const WORKER: i64 = 1;
 const ACCESS: i64 = 2;
+const LOAD: i64 = 3;
 
 const RUN: &str = "0, 9, {row}.repo_id";
 const JOB: &str = "0, CASE WHEN {row}.state_code < 2 THEN 3 ELSE 1 END,
@@ -76,6 +76,10 @@ const FAILURE: &str = "0, 1, (SELECT repo_id FROM runs WHERE id = {row}.run_id)"
 const REPOSITORY: &str = "0, 8, {row}.id";
 const DAY: &str = "0, 8, {row}.repo_id";
 const MACHINE: &str = "1, 6, {row}.id";
+/// On a machine others use too, their jobs may have brought it about: then it is the platform administrators' to know.
+const HELD_OFF: &str = "(SELECT CASE WHEN p.owner_tenant_id IS NOT NULL AND NOT EXISTS(
+        SELECT 1 FROM pool_grants g WHERE g.pool_id = p.id AND g.tenant_id <> p.owner_tenant_id)
+      THEN 1 ELSE 3 END FROM pools p WHERE p.id = {row}.pool_id), 6, {row}.id";
 /// Its one kind is nobody's to see: it only makes the scope one that changed.
 const ASK_AGAIN: &str = "2, 128, NULL";
 
@@ -158,7 +162,6 @@ const RULES: &[Rule] = &[
             "labels",
             "host_id",
             "drain_ms",
-            "held_off_until_ms",
             "uninstall_ms",
             "priority",
             "cpu_ceiling_millis",
@@ -167,6 +170,7 @@ const RULES: &[Rule] = &[
         ]),
         MACHINE,
     ),
+    rule("workers", On::Update(&["held_off_until_ms"]), HELD_OFF),
     // A repository, pool or worker that came or went is seen by comparing what a reader may read before and after.
     rule("repos", On::Insert, ASK_AGAIN),
     rule("repos", On::Delete, ASK_AGAIN),
@@ -248,6 +252,7 @@ impl Noted {
                     REPO => id()?.map(Scope::Repo),
                     WORKER => id()?.map(Scope::Worker),
                     ACCESS => Some(Scope::Access),
+                    LOAD => Some(Scope::Load),
                     _ => None,
                 };
                 if let Some(scope) = scope {
@@ -334,7 +339,7 @@ impl Touched {
 
     /// Placement stopped for want of room, or goes on.
     pub fn placement(&self) {
-        self.record([(Scope::Everyone, QUEUE)].into_iter());
+        self.record([(Scope::Load, QUEUE)].into_iter());
     }
 
     /// Whether anybody's access changed after that place.
@@ -407,11 +412,7 @@ impl Touched {
         let repos = reach.repos.iter().map(|id| of(&Scope::Repo(*id)));
         let fleet = reach.fleet.iter().map(|id| of(&Scope::Worker(*id)));
         let load = if reach.operator { of(&Scope::Load) } else { 0 };
-        repos
-            .chain(fleet)
-            .chain([load, of(&Scope::Everyone)])
-            .max()
-            .unwrap_or(0)
+        repos.chain(fleet).chain([load]).max().unwrap_or(0)
     }
 }
 
@@ -452,11 +453,7 @@ const FLEET_SQL: &str = "WITH home(id) AS MATERIALIZED (
 
 impl Reach {
     pub fn of(conn: &Connection, principal: Principal) -> Result<Reach> {
-        let operator = match require_platform_admin(conn, principal) {
-            Ok(()) => true,
-            Err(Error::Forbidden) => false,
-            Err(e) => return Err(e),
-        };
+        let operator = is_platform_admin(conn, principal)?;
         let within = principal.tenant.as_ref().map(TenantId::as_bytes);
         let only = principal.repo.as_ref().map(RepoId::as_bytes);
         let user = principal.user.as_bytes();
@@ -484,7 +481,6 @@ impl Reach {
             Scope::Repo(id) => self.repos.binary_search(id).is_ok(),
             Scope::Worker(id) => self.fleet.binary_search(id).is_ok(),
             Scope::Load => self.operator,
-            Scope::Everyone => true,
             Scope::Access => false,
         }
     }

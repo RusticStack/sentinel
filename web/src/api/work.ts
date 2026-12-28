@@ -88,8 +88,8 @@ export interface Worker {
 }
 
 export interface Workers {
-  /** `kind` is there for platform administrators only. */
-  pools: { id: string; name: string; kind?: "shared" | "dedicated"; workers: Worker[] }[];
+  /** `kind` is there for platform administrators only, `share` for who has another organization's share of the pool too. */
+  pools: { id: string; name: string; kind?: "shared" | "dedicated"; share?: true; workers: Worker[] }[];
 }
 
 /** An attempt that held a part of a worker. */

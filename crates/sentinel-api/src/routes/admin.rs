@@ -8,7 +8,7 @@ use sentinel_protocol::{
 };
 use sentinel_store::{
     auth as authz, classes, local_auth, lookup, mfa, notices, operations,
-    registration::{self, DeploymentPolicy, InstallationBinding, Registration, TenantCreation},
+    registration::{self, DeploymentPolicy, InstallationBinding, Registration},
     retention, settings, tenancy, views,
 };
 use serde::Deserialize;
@@ -763,7 +763,7 @@ fn diagnostics(state: &State, request: &Request, query: &str) -> Route {
         .map_err(store_error)?;
     let process = sentinel_core::process::figures();
     let s = state.controller.stats();
-    let ready = match super::ready(state) {
+    let ready = match super::ready(state, request) {
         Ok(Reply::Json(_, v, _)) => v,
         _ => Value::Null,
     };
@@ -873,10 +873,6 @@ fn policy_json(p: DeploymentPolicy) -> Value {
             Registration::InviteOnly => "invite_only",
             Registration::ApprovalRequired => "approval_required",
         },
-        "tenant_creation": match p.tenant_creation {
-            TenantCreation::SuperAdminOnly => "super_admin_only",
-            TenantCreation::ApprovedUsers => "approved_users",
-        },
         "installation_binding": match p.installation_binding {
             InstallationBinding::SuperAdminOnly => "super_admin_only",
             InstallationBinding::TenantAdmins => "tenant_admins",
@@ -896,7 +892,6 @@ fn get_policy(state: &State, request: &Request) -> Route {
 #[derive(Deserialize)]
 struct PolicyBody {
     registration: String,
-    tenant_creation: String,
     installation_binding: String,
 }
 
@@ -910,11 +905,6 @@ fn set_policy(state: &State, request: &mut Request) -> Route {
             "invite_only" => Registration::InviteOnly,
             "approval_required" => Registration::ApprovalRequired,
             _ => return Err(invalid("registration")),
-        },
-        tenant_creation: match body.tenant_creation.as_str() {
-            "super_admin_only" => TenantCreation::SuperAdminOnly,
-            "approved_users" => TenantCreation::ApprovedUsers,
-            _ => return Err(invalid("tenant_creation")),
         },
         installation_binding: match body.installation_binding.as_str() {
             "super_admin_only" => InstallationBinding::SuperAdminOnly,
@@ -970,7 +960,12 @@ fn list_pools(state: &State, request: &Request) -> Route {
             "name": p.name,
             "kind": match p.kind { tenancy::PoolKind::Shared => "shared", tenancy::PoolKind::Dedicated(_) => "dedicated" },
             "owner": p.owner,
-            "grants": p.grants,
+            "grants": p.grants.iter().map(|g| &g.tenant).collect::<Vec<_>>(),
+            "shares": p.grants.iter().filter_map(|g| Some((g.tenant.clone(), json!({
+                "cpu_millis": g.share?.cpu_millis,
+                "memory_bytes": g.share?.memory_bytes,
+                "disk_bytes": g.share?.disk_bytes,
+            })))).collect::<serde_json::Map<_, _>>(),
             "workers": p.workers,
         })).collect::<Vec<_>>(),
     }))
@@ -1026,9 +1021,44 @@ fn create_pool(state: &State, request: &mut Request) -> Route {
     ))
 }
 
+/// All of them or none: without a share the organization competes for the whole pool.
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ShareBody {
+    cpu_millis: Option<i64>,
+    memory_bytes: Option<i64>,
+    disk_bytes: Option<i64>,
+}
+
 fn pool_grant(state: &State, request: &mut Request, pool: &str, slug: &str, grant: bool) -> Route {
     let who = platform(state, request, true)?;
     let pool: PoolId = id(pool, "pool")?;
+    let stated = match &*body(request)? {
+        [] => ShareBody::default(),
+        bytes => parse(bytes)?,
+    };
+    let share = match stated {
+        ShareBody {
+            cpu_millis: None,
+            memory_bytes: None,
+            disk_bytes: None,
+        } => None,
+        ShareBody {
+            cpu_millis: Some(cpu_millis),
+            memory_bytes: Some(memory_bytes),
+            disk_bytes: Some(disk_bytes),
+        } if grant => Some(sentinel_store::dispatch::Capacity {
+            cpu_millis,
+            memory_bytes,
+            disk_bytes,
+        }),
+        _ => {
+            return Err(err(
+                ErrorCode::InvalidRequest,
+                "a share is cpu_millis, memory_bytes and disk_bytes together",
+            ));
+        }
+    };
     let authority = who.authority();
     let slug = slug.to_owned();
     state
@@ -1038,7 +1068,7 @@ fn pool_grant(state: &State, request: &mut Request, pool: &str, slug: &str, gran
             let tenant = views::tenant_for_platform(tx, authority, &slug)?;
             let now = UnixMillis::now();
             if grant {
-                tenancy::grant_pool(tx, authority, pool, tenant, now)
+                tenancy::grant_pool_share(tx, authority, pool, tenant, share, now)
             } else {
                 tenancy::revoke_pool_grant(tx, authority, pool, tenant, now)
             }

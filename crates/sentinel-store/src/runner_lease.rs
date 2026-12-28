@@ -11,7 +11,10 @@ use sentinel_core::{
     GithubAppId, InstallationId, RepoId, RunnerClass, RunnerLeaseId, TenantId, UnixMillis, WorkerId,
 };
 
-use crate::{Error, Result, dispatch};
+use crate::{
+    Error, Result,
+    dispatch::{self, Capacity},
+};
 
 /// How long one runner may live from its offer: GitHub's default job timeout of six hours, and the time to boot,
 /// register and be handed the job.
@@ -53,14 +56,13 @@ pub struct Placed {
 
 /// Queued jobs no live lease is waiting for, the tenant with the fewest runners first and then the oldest job.
 /// A runner that already took a job waits for no other, so it does not count against the queue.
-const DEMAND_SQL: &str = "SELECT q.tenant_id, q.repo_id, q.class
+const DEMAND_SQL: &str = "SELECT q.tenant_id, q.repo_id, q.class, g.share_cpu_millis,
+            g.share_memory_bytes, g.share_disk_bytes
      FROM runner_jobs q
      JOIN tenants t ON t.id = q.tenant_id AND t.active = 1 AND t.runner_mode = 1
      JOIN pools p ON p.id = ?1
-       AND (p.owner_tenant_id = q.tenant_id
-            OR EXISTS(SELECT 1 FROM pool_grants g
-                      WHERE g.pool_id = p.id AND g.tenant_id = q.tenant_id))
-     WHERE q.state_code = 0
+     LEFT JOIN pool_grants g ON g.pool_id = p.id AND g.tenant_id = q.tenant_id
+     WHERE q.state_code = 0 AND (p.owner_tenant_id = q.tenant_id OR g.tenant_id IS NOT NULL)
      GROUP BY q.tenant_id, q.repo_id, q.class
      HAVING COUNT(*) > (SELECT COUNT(*) FROM runner_leases l
                         WHERE l.tenant_id = q.tenant_id AND l.repo_id = q.repo_id
@@ -86,17 +88,22 @@ pub fn place(
     skip: &[RepoId],
     now: UnixMillis,
 ) -> Result<Option<Placed>> {
-    let facts: Option<([u8; 16], Vec<u8>)> = tx
+    let facts: Option<([u8; 16], Vec<u8>, Capacity)> = tx
         .prepare_cached(
-            "SELECT pool_id, labels FROM workers
+            "SELECT pool_id, labels, cpu_millis, memory_bytes, disk_bytes FROM workers
              WHERE id = ?1 AND revoked_ms IS NULL AND drain_ms IS NULL
                AND (held_off_until_ms IS NULL OR held_off_until_ms <= ?2)",
         )?
         .query_row(params![worker.as_bytes(), now.0], |r| {
-            Ok((r.get(0)?, r.get(1)?))
+            let size = Capacity {
+                cpu_millis: r.get(2)?,
+                memory_bytes: r.get(3)?,
+                disk_bytes: r.get(4)?,
+            };
+            Ok((r.get(0)?, r.get(1)?, size))
         })
         .optional()?;
-    let Some((pool, labels)) = facts else {
+    let Some((pool, labels, size)) = facts else {
         return Ok(None);
     };
     let free = dispatch::free_capacity(tx, worker)?;
@@ -113,6 +120,14 @@ pub fn place(
             if cpu > free.cpu_millis || memory > free.memory_bytes {
                 continue;
             }
+            let tenant =
+                TenantId::from_bytes(row.get(0)?).map_err(|_| Error::Corrupt("tenant_id"))?;
+            if let Some(share) = dispatch::share_of(row.get(3)?, row.get(4)?, row.get(5)?) {
+                let room = dispatch::room_in_share(tx, worker, tenant, size, free, share)?;
+                if cpu > room.cpu_millis || memory > room.memory_bytes {
+                    continue;
+                }
+            }
             // What a machine can run is the machine's statement, never the controller's guess.
             let wanted = dispatch::encode_labels(std::slice::from_ref(&label))?;
             if !dispatch::labels_subset(&wanted, &labels) {
@@ -124,8 +139,7 @@ pub fn place(
             }
             found = Some(Placed {
                 id: RunnerLeaseId::new(),
-                tenant: TenantId::from_bytes(row.get(0)?)
-                    .map_err(|_| Error::Corrupt("tenant_id"))?,
+                tenant,
                 repo,
                 class,
                 cpu_millis: cpu,

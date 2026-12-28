@@ -891,7 +891,6 @@ pub(crate) fn issue_session_in(
             tenant.as_ref().map(TenantId::as_bytes)
         ],
     )?;
-    here(tx, user, now)?;
     crate::github_members::enqueue_user(tx, user, now)?;
     crate::auto_join::apply_if_due(tx, user, now)?;
     Ok(Issued {
@@ -961,39 +960,45 @@ pub fn refresh(
 ) -> Result<()> {
     let digest = presented.digest();
     store.writer().write(move |tx| {
-        let user: Option<[u8; 16]> = tx
-            .prepare_cached(
-                "UPDATE sessions SET idle_deadline_ms = MIN(?2 + ?3, absolute_deadline_ms),
-                     seen_ms = MAX(seen_ms, ?2), address = COALESCE(?4, address)
-                 WHERE token_digest = ?1 AND revoked_ms IS NULL AND idle_deadline_ms > ?2
-                 RETURNING user_id",
-            )?
-            .query_row(
-                params![
-                    digest.0,
-                    now.0,
-                    policy.idle_ms,
-                    address.map(|address| address.to_string())
-                ],
-                |r| r.get(0),
-            )
-            .optional()?;
-        if let Some(user) = user {
-            let user = UserId::from_bytes(user).map_err(|_| Error::Corrupt("user_id"))?;
-            here(tx, user, now)?;
-        }
+        tx.prepare_cached(
+            "UPDATE sessions SET idle_deadline_ms = MIN(?2 + ?3, absolute_deadline_ms),
+                 seen_ms = MAX(seen_ms, ?2), address = COALESCE(?4, address)
+             WHERE token_digest = ?1 AND revoked_ms IS NULL AND idle_deadline_ms > ?2",
+        )?
+        .execute(params![
+            digest.0,
+            now.0,
+            policy.idle_ms,
+            address.map(|address| address.to_string())
+        ])?;
         Ok(())
     })
 }
 
-/// Notes the day in a write the session needs anyway, and changes the row at most once a day.
-fn here(tx: &Transaction<'_>, user: UserId, now: UnixMillis) -> Result<()> {
-    tx.prepare_cached(
-        "UPDATE users SET last_here_day = ?2
-         WHERE id = ?1 AND (last_here_day IS NULL OR last_here_day < ?2)",
-    )?
-    .execute(params![user.as_bytes(), now.0.div_euclid(86_400_000)])?;
-    Ok(())
+/// Notes that a person looked at the organization that day. It writes once a day for each of an organization's members, and
+/// never for anybody else, whatever name they ask for.
+pub fn here(store: &Store, user: UserId, slug: &str, day: i64) -> Result<()> {
+    let new: bool = store.read(|c| {
+        Ok(c.prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM tenants t JOIN memberships m ON m.tenant_id = t.id
+             WHERE t.slug = ?1 AND m.user_id = ?2
+               AND (m.last_here_day IS NULL OR m.last_here_day < ?3))",
+        )?
+        .query_row(params![slug, user.as_bytes(), day], |r| r.get(0))?)
+    })?;
+    if !new {
+        return Ok(());
+    }
+    let slug = slug.to_owned();
+    store.writer().write(move |tx| {
+        tx.prepare_cached(
+            "UPDATE memberships SET last_here_day = ?3
+             WHERE user_id = ?2 AND tenant_id = (SELECT id FROM tenants WHERE slug = ?1)
+               AND (last_here_day IS NULL OR last_here_day < ?3)",
+        )?
+        .execute(params![slug, user.as_bytes(), day])?;
+        Ok(())
+    })
 }
 
 pub fn logout(store: &Store, presented: &Secret, now: UnixMillis) -> Result<()> {

@@ -2198,8 +2198,7 @@
   {
     "answer": {
       "installation_binding": "tenant_admins",
-      "registration": "approval_required",
-      "tenant_creation": "super_admin_only"
+      "registration": "approval_required"
     },
     "module": "administration",
     "request": "/admin/policy",
@@ -2210,10 +2209,11 @@
       "pools": [
         {
           "grants": [],
-          "id": "pol_ad23464c-ddc3-49f4-aa89-e6ce4231ebd9",
+          "id": "pol_badab21f-c643-4e5d-867d-0051717ccd5e",
           "kind": "dedicated",
           "name": "builders",
           "owner": "acme",
+          "shares": {},
           "workers": 1
         }
       ]

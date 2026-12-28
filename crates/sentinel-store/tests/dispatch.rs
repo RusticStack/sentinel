@@ -2625,7 +2625,7 @@ fn pass(f: &Fixture, w: WorkerId, offer: &dispatch::Offer, now: UnixMillis) {
 
 fn held_off(f: &Fixture, w: WorkerId) -> Option<i64> {
     f.store
-        .read(|c| views::worker_load(c, w))
+        .read(|c| views::worker_load(c, w, None))
         .unwrap()
         .held_off_until
 }

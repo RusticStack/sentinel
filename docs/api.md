@@ -295,7 +295,6 @@ For browser sessions, unless marked. Changes need the `x-sentinel-csrf` header.
 | `POST /me/email` | `{email}`: add or change the address. Always `202` |
 | `POST /me/email/resend` | |
 | `POST /invitations/accept` | `{token}` → joined, or `202` while the address has to be proven |
-| `POST /orgs` | `{slug}`: create an organization, where everybody may |
 | `GET /grants` | Clients and tokens you authorized. A token without `tenant:admin` sees only itself |
 | `DELETE /grants/{grt}` | Withdraw one. Also its organization's admin for a service account's, and any token for itself |
 
@@ -308,7 +307,7 @@ Without a sign-in, JSON only, and from a browser only from this deployment's own
 | `POST /email/resend` | `{email, password}`; always `202` |
 | `GET /sign-in?organization` | `{github}`: where signing in with GitHub starts at this address, or null. An organization that does not exist is answered like one without an App |
 | `GET /setup` | `{open, mail_configured}` |
-| `POST /setup` | [First administrator](accounts.md#the-first-administrator): `{token, email, password, registration, instance_name, display_name?, tenant_creation?, base_url?, personal_namespace?, organization?}` |
+| `POST /setup` | [First administrator](accounts.md#the-first-administrator): `{token, email, password, registration, instance_name, display_name?, base_url?, personal_namespace?, organization?}` |
 | `POST /setup/mail-test` | `{token, to}` → `{sent, failure?, reason?}` |
 
 ### Members and organization
@@ -318,7 +317,7 @@ Org admin, unless marked.
 | Route | |
 |---|---|
 | `GET /tenants/{slug}/settings` | Member: kind, where members come from, your role, and when GitHub last confirmed you |
-| `GET /tenants/{slug}/members?after&limit` | `last_here` is the last day (UTC) on which the account had a browser session, whatever organization it looked at; use through the CLI or a token is not counted. `second_factor` says whether Sentinel asks for one; null for a service account |
+| `GET /tenants/{slug}/members?after&limit` | `last_here` is the last day (UTC) on which they looked at this organization in a browser; use of another organization, the CLI or a token is not counted. `second_factor` says whether Sentinel asks for one; null for a service account |
 | `GET /tenants/{slug}/members/{user}/access?after&limit` | Also the member, about themselves (`me`): the repositories they may use → `{user, role, repositories: [{name, access, may, source}], next}` |
 | `PUT\|DELETE /tenants/{slug}/members/{user}` | `{role}`: `reader`, `operator` or `admin` (step-up). `{user}` is a `usr_` id, or the name of somebody who is a member already |
 | `PUT /tenants/{slug}/membership-source` | `{source: "github"}` or `"app"`: [follow GitHub](accounts.md#take-the-members-from-github). Step-up |
@@ -342,13 +341,15 @@ Org admin, unless marked.
 
 | Route | Who | |
 |---|---|---|
-| `GET /workers?tenant` | member | The organization's pools and their machines: connected or not, size, free capacity, labels. `held_off_until_ms` is there while a machine [has to prove itself](workers.md#a-worker-that-loses-jobs) |
-| `GET /workers/{wrk}/jobs?since_ms` | member | What a machine ran in the last 30 minutes (at most 24 hours), as far as you may read it, and a total for the rest |
+| `GET /workers?tenant` | member | The organization's pools and their machines: connected or not, size, labels, and what its own jobs hold and leave. With a [share](tenancy.md#give-each-a-share) the size is the share, and a pool says `share: true` to somebody who has another organization's share of it too, so that both can be added up. `held_off_until_ms` is there while a machine [has to prove itself](workers.md#a-worker-that-loses-jobs), if nobody else uses its pool. Platform admins get the whole machine: every job, its disk, `kind` of the pool, `transport`, `cache_bytes`, `host_workers` |
+| `GET /workers/{wrk}/jobs?since_ms` | member | What a machine ran in the last 30 minutes (at most 24 hours), as far as you may read it, and a total for the rest of your organizations |
 | `GET /queue?tenant&limit` | member | Waiting jobs, oldest first, each with a `reason` |
 | `POST /workers/{wrk}/drain` | platform admin | Give it no new jobs |
 | `POST /workers/{wrk}/undrain` | platform admin | Give it jobs again, also when it was held off |
 
-Reasons a job waits: `dependency`, `policy`, `concurrency_limit`, `resource_lock` (held by another job), `fairness_hold` (others are first), `locality_wait` (a machine with its caches is about to be free), `runs_again` (a fault ended its last attempt and it rests for a moment), `capacity`, `drain`, `held_off` (the machines [lost several jobs in a row](workers.md#a-worker-that-loses-jobs)), `worker_offline`, `storage` (the controller's disk is too full). `ready` means that it starts next. Every reason has `text`, the same in words.
+Reasons a job waits: `dependency`, `policy`, `concurrency_limit`, `resource_lock` (held by another job), `drain`, `worker_offline`, `runs_again` (a fault ended its last attempt and it rests for a moment), `held_off` (the machines [lost several jobs in a row](workers.md#a-worker-that-loses-jobs)), `own_jobs` (its organization's own jobs use the machines that could run it), `free_worker` (it waits for a free one). Every reason has `text`, the same in words.
+
+Platform admins get the exact reason instead of the last two: `capacity`, `fairness_hold` (others are first), `locality_wait` (a machine with its caches is about to be free), `storage` (the controller's disk is too full; also as `placement_paused`), and `ready` when it starts next. They get `held_off` for every machine; others only for machines nobody else uses, and `free_worker` otherwise. To anybody else these would tell of [other organizations](tenancy.md).
 
 When no machine fits, waiting does not help, and the reason says what was asked and what there is. It speaks only of machines in pools the organization may use:
 
@@ -359,7 +360,7 @@ When no machine fits, waiting does not help, and the reason says what was asked 
 | `label_missing` | `labels` asked, `nowhere`: those no machine has, and `closest`: `{id, name, lacks}`, the machine that lacks the fewest. The label `egress` stands for the network |
 | `runtime_missing` | `os` and `isolation` asked, and `have` |
 | `no_matching_worker` | `cpu_millis` and `memory_bytes` asked, `closest` with its own, and `cpu_short` and `memory_short` between the two |
-| `disk_short` | `disk_bytes`, `disk_short` and `closest` in the same way |
+| `disk_short` | `disk_bytes` asked. Platform admins also get `disk_short` and `closest` in the same way |
 
 `closest` is null when no machine comes near or none has stated its size. `worker_offline`, `drain` and `held_off` name the `workers` that could run the job, at most eight, and count the rest in `more`.
 
@@ -376,7 +377,7 @@ Platform admin.
 | `PUT /admin/tenants/{slug}/storage` | `{quota_bytes?, soft_percent?, hard_percent?, log_retention_secs?, artifact_retention_secs?}` replaces all of it; what is left out follows the deployment |
 | `GET /admin/registrations?limit` | Accounts that wait for approval |
 | `POST /admin/registrations/{usr}/approve\|reject` | Rejecting an approved account needs step-up |
-| `GET\|PUT /admin/policy` | `{registration, tenant_creation, installation_binding}`. `PUT`: step-up |
+| `GET\|PUT /admin/policy` | `{registration, installation_binding}`. `PUT`: step-up |
 | `GET\|PATCH /admin/settings` | The [settings](configuration.md#settings), their defaults, and what follows from the disk. `PATCH` takes what to change; `null` returns one to its default. Step-up |
 | `GET /admin/audit?before&limit` | `subject` is the account, organization, pool or worker an event is about. `actor_name` and `subject_name` are what these are called now, null once they are gone |
 | `GET /admin/storage` | The disk, what is stored, the limits, and what was removed since the start |
@@ -384,9 +385,9 @@ Platform admin.
 | `POST /admin/backups` | Back up now → `202`; `conflict` while one runs or when none is configured |
 | `GET /admin/diagnostics?integrity` | A [bundle](operate.md#ask-for-help) for a report |
 | `GET /metrics` (also `/metrics` outside `/api/v1`) | [Prometheus](operate.md#metrics) |
-| `GET /admin/pools` | |
+| `GET /admin/pools` | `shares` has the share of each organization that has one |
 | `POST /admin/pools` | `{name, kind: "shared"}` or `{name, kind: "dedicated", tenant}` |
-| `PUT\|DELETE /admin/pools/{pool}/grants/{slug}` | Open a shared pool to an organization, or close it |
+| `PUT\|DELETE /admin/pools/{pool}/grants/{slug}` | Open a shared pool to an organization, or close it. `PUT` takes `{cpu_millis, memory_bytes, disk_bytes}` for a [share](tenancy.md#give-each-a-share), or `{}` |
 | `GET /admin/workers?pool` | Every machine with its limits, size and version |
 | `GET /admin/workers/{wrk}/policy` | Limits you set, what it reports, what it is offered |
 | `PUT /admin/workers/{wrk}/policy` | `{cpu_millis?, memory_bytes?, disk_bytes?, priority?}` replaces all of it. Step-up |

@@ -69,7 +69,7 @@ function repositoryStep({ github, own, platform, repositories, tenants }: { /** 
     return { title: "Add a repository", done: true, says: `${nameOf(first)}${others ? ` and ${others} more` : ""}`, act: own ? { say: "Add another", href: addRepositoriesHref(own) } : null };
   }
   const title = "Add a repository";
-  if (!tenants.length) return platform ? { title: "Create an organization", done: false, says: "Repositories and their runs belong to one.", act: { say: "Create an organization", href: "/organizations" } } : { title, done: false, says: "You are not in an organization yet. Somebody who administers one has to add you.", act: null };
+  if (!tenants.length) return platform ? { title: "Create an organization", done: false, says: "Repositories and their runs belong to one.", act: { say: "Create an organization", href: "/platform" } } : { title, done: false, says: "You are not in an organization yet. Somebody who administers one has to add you.", act: null };
   if (!own) return { title, done: false, says: `Somebody who administers ${tenants.map(({ slug }) => slug).join(" or ")} does this.`, act: null };
   const git = { say: "Use another Git server", href: addRepositoriesHref(own, "git") };
   if (github?.app) return { title, done: false, says: "From GitHub, or from any other Git server.", act: { say: "Add a repository", href: addRepositoriesHref(own) }, or: git };

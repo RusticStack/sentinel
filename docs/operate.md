@@ -16,7 +16,7 @@ For whoever keeps Sentinel running: is it healthy, what to watch, how much it st
   "degraded": ["no_workers_connected"] }
 ```
 
-`degraded` lists what works but needs attention:
+`degraded` lists what works but needs attention. It is there only for a platform administrator, with a session or a token, because it depends on every organization:
 
 | Code | Meaning | Do |
 |---|---|---|
@@ -74,6 +74,7 @@ A token lasts at most 90 days, so plan to replace it. No metric names an organiz
 | `sentinel_github_check_publications{state}`, `sentinel_github_oldest_pending_seconds` | Results on their way to GitHub |
 | `sentinel_mail_outbox{state}`, `sentinel_mail_oldest_pending_seconds` | Mail, when configured |
 | `sentinel_http_requests_total{class}`, `_request_duration_seconds`, `_rate_limited_total`, `_streams`, `_parked_polls` | The API |
+| `sentinel_http_waiting_refused_total{limit}` | Event streams and long polls refused at the limit of a `user`, an `organization` or `all` together. The answer itself does not say which |
 | `sentinel_auth_refusals_total{reason}` | Refused requests. A rise is a probe, or a withdrawn token still in use |
 | `sentinel_maintenance_rows_skipped_total` | Damaged rows and files |
 | `sentinel_process_*`, `sentinel_remote_cache_bytes`, `sentinel_log_writers_open`, `sentinel_build_info` | The process |
