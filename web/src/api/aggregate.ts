@@ -38,6 +38,16 @@ export interface Care {
   refused: number;
 }
 
+/** The workers that the reader's jobs may use, or for a platform administrator all of them. Cores are those of the ones that can run jobs. */
+export interface WorkersCount {
+  workers: number;
+  offline: number;
+  /** Connected, and unable to run a job. Zero for whoever is not told. */
+  unfit: number;
+  busy_millis: number;
+  all_millis: number;
+}
+
 /** The parts of a page about work. Only those that were asked for are there. */
 export interface Work {
   active?: Loaded<RunPage>;
@@ -49,6 +59,8 @@ export interface Work {
   repositories?: Loaded<RepositoriesSummary>;
   queue?: OfOrganization<Queue>[];
   workers?: OfOrganization<Workers>[];
+  /** Comes with the workers. */
+  capacity?: Loaded<WorkersCount>;
   care?: OfOrganization<Care>[];
   hosts?: Loaded<{ outdated: number }>;
 }
@@ -58,11 +70,14 @@ export interface About {
   one: string | null;
   slugs: string[];
   admin?: string[];
+  /** The reader administers the platform: what the workers do is counted over all of them. */
+  platform?: boolean;
 }
 
-export function workPath(of: readonly (keyof Work)[], { one, slugs, admin = [] }: About): string {
+export function workPath(of: readonly (keyof Work)[], { one, slugs, admin = [], platform }: About): string {
   const query = new URLSearchParams({ of: of.join(",") });
   if (one) query.set("tenant", one);
+  if (platform) query.set("platform", "1");
   for (const slug of slugs) query.append("org", slug);
   for (const slug of admin) query.append("admin", slug);
   return `/aggregate/work?${query}`;

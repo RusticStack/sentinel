@@ -9,6 +9,7 @@ import { FAILED, type HeldRun, type World, world } from "./data.ts";
 import { GrowingLog, page, search, stretch } from "./log.ts";
 import { arrange, handle, office } from "./office.ts";
 import { read, row, whole } from "./reads.ts";
+import { addPast } from "./history.ts";
 import { type Ugly, uglify } from "./ugly.ts";
 
 const SESSION = "__Host-sentinel_session";
@@ -196,7 +197,8 @@ export function fakeController({ ugly }: { ugly?: Ugly } = {}): Fake {
       .filter((each) => wanted(each) && (!after || each.created_ms < Number(after[1]) || (each.created_ms === Number(after[1]) && each.id < after[2]!)))
       .sort((a, b) => b.created_ms - a.created_ms || (a.id < b.id ? 1 : -1));
     // Fewer to a page than asked for, so that paging is seen.
-    const shown = found.slice(0, Math.min(Number(query.get("limit") ?? 100), 20));
+    const limit = Number(query.get("limit") ?? 100);
+    const shown = found.slice(0, query.has("repository") && limit >= 100 ? limit : Math.min(limit, 20));
     const last = shown.at(-1);
     send(200, {
       runs: shown.map((run) => row(state, run, include)),
@@ -368,6 +370,9 @@ export function fakeController({ ugly }: { ugly?: Ugly } = {}): Fake {
       cut();
     } else if (what === "ugly") {
       uglify(state, books, input);
+      touch();
+    } else if (what === "history") {
+      addPast(state, input);
       touch();
     } else if (what === "usual") {
       // Its usual time, and the tenth on top that is still no news, end so many milliseconds from now.

@@ -41,13 +41,14 @@ const amount = (part: (typeof PARTS)[number], n: number) => (part === "cpu_milli
  * Whether a worker has room for a job, as far as sizes say. Why the job waits is the controller's to say. `every`: the
  * numbers are of everybody's jobs. Otherwise they are of the reader's alone, which says nothing of what is free.
  */
-export function fitOf({ connected, draining, capacity, held, free }: Pick<Worker, "connected" | "draining" | "capacity" | "held" | "free">, needs: Size, every: boolean): Fit {
+export function fitOf({ connected, draining, held_off_until_ms, capacity, held, free }: Pick<Worker, "connected" | "draining" | "held_off_until_ms" | "capacity" | "held" | "free">, needs: Size, every: boolean): Fit {
   if (!connected) return { is: "away", text: "Offline" };
   if (!capacity) return { is: "away", text: "Its size is not known yet" };
   const short = (of: Size) => PARTS.flatMap((part) => (needs[part] && of[part] !== undefined && of[part] < needs[part] ? [amount(part, needs[part] - of[part])] : []));
   const small = short(capacity);
   if (small.length) return { is: "small", text: `${small.join(" and ")} short` };
   if (draining) return { is: "away", text: "Draining" };
+  if (held_off_until_ms) return { is: "away", text: "Held off, lost jobs" };
   if (!every) {
     const own = short({ cpu_millis: capacity.cpu_millis - held.cpu_millis, memory_bytes: capacity.memory_bytes - held.memory_bytes });
     return own.length ? { is: "busy", text: `Your jobs use it, ${own.join(" and ")} short now` } : { is: "fits", text: "Large enough" };

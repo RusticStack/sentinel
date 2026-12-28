@@ -55,22 +55,3 @@ export const isFailure = (state: string) => ["failed", "timed-out", "infra"].inc
 export const isLive = (state: string) => ["preparing", "running"].includes(lookOf(state));
 /** Nothing will happen to it any more. */
 export const isOver = (state: string) => ["passed", "failed", "timed_out", "infra_failed", "canceled", "skipped"].includes(state);
-
-/** For the pages that are not rebuilt yet; goes with `src/ui/state.tsx`. */
-export type Tone = "pass" | "fail" | "busy" | "warn" | "idle";
-export type Shape = "check" | "cross" | "clock" | "triangle" | "running" | "waiting" | "slash" | "skip";
-const OLD: Record<Look, [Tone, Shape]> = {
-  waiting: ["idle", "waiting"],
-  queued: ["idle", "waiting"],
-  preparing: ["busy", "running"],
-  running: ["busy", "running"],
-  passed: ["pass", "check"],
-  failed: ["fail", "cross"],
-  "timed-out": ["fail", "clock"],
-  infra: ["warn", "triangle"],
-  canceled: ["idle", "slash"],
-  skipped: ["idle", "skip"],
-  warning: ["warn", "triangle"],
-};
-export const toneOf = (state: string): Tone => OLD[lookOf(state)][0];
-export const shapeOf = (state: string): Shape => OLD[lookOf(state)][1];
