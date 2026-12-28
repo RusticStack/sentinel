@@ -13,7 +13,7 @@ use std::{
 };
 
 use sentinel_core::{RepoId, TenantId, UnixMillis};
-use sentinel_store::{Error as StoreError, Store, schedule};
+use sentinel_store::{Changes, Error as StoreError, Store, schedule};
 
 use crate::{
     pool::{Busy, Next, Pace, Pool, Share, Work},
@@ -114,12 +114,17 @@ impl<N: Fn(&Notice) + Send + Sync + 'static> Work for Schedules<N> {
         (claim.schedule.tenant, claim.schedule.repo)
     }
 
+    fn changes(&self) -> &Changes {
+        self.store.changes()
+    }
+
     fn next(&self, busy: Busy) -> Result<Next<schedule::Claim>, StoreError> {
         // A schedule is wall-clock work: its occurrences are UTC instants, not offsets from a process
         // that started at an arbitrary moment.
         let now = UnixMillis::now();
         let free = busy.free();
-        let items = if free == 0 || !self.store.read(move |c| schedule::any_due(c, now))? {
+        let due = self.store.read(schedule::next_due)?;
+        let items = if free == 0 || due.is_none_or(|due| due > now) {
             Vec::new()
         } else {
             let (claims, swept) = self.store.writer().write(move |tx| {
@@ -141,6 +146,7 @@ impl<N: Fn(&Notice) + Send + Sync + 'static> Work for Schedules<N> {
         Ok(Next {
             items,
             again: false,
+            due,
         })
     }
 

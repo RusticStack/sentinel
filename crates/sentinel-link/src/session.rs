@@ -4452,7 +4452,8 @@ fn handle_bulk_message(
     Ok(())
 }
 
-const BULK_POLL: Duration = Duration::from_millis(500);
+/// How long a bulk link rests before it asks `until` unprompted. [`BulkDialer::close`] ends the rest.
+const BULK_REST: Duration = Duration::from_secs(30);
 
 #[derive(Clone)]
 pub struct BulkDialer {
@@ -4478,6 +4479,17 @@ impl BulkDialer {
             worker: self.worker,
             remote: Arc::clone(&self.remote),
         })
+    }
+}
+
+impl BulkDialer {
+    /// Closes the link that is open now. One whose `until` was true before this call does not outlive it: a link
+    /// that is attached only later asks before it reads.
+    pub fn close(&self) {
+        let slot = self.remote.bulk.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(bulk) = &slot.sender {
+            bulk.close();
+        }
     }
 }
 
@@ -4507,7 +4519,7 @@ impl BulkLink {
             if until() {
                 break Ok(());
             }
-            match self.rx.recv_timeout::<ServerMessage>(BULK_POLL) {
+            match self.rx.recv_timeout::<ServerMessage>(BULK_REST) {
                 Ok(None) => continue,
                 Ok(Some(message)) => {
                     if let Err(error) =

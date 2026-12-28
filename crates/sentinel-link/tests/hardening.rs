@@ -303,6 +303,7 @@ fn with_session(handler: Arc<Scripted>, body: impl FnOnce(&Reporter, &Quiet, &se
         let _stop = StopOnDrop(&stop);
         scope.spawn(|| link.run(&executor, || stop.load(Ordering::SeqCst)));
         scope.spawn(|| bulk.run(&executor, || stop.load(Ordering::SeqCst)));
+        let carrier = std::mem::DropGuard::new(carrier, |bulk| bulk.close());
         eventually("the session's reporter", Duration::from_secs(5), || {
             executor.reporter.lock().unwrap().is_some()
         });
