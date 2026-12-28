@@ -44,6 +44,7 @@ impl Bench {
             backend: self.backend,
             checkout_began: SystemTime::now(),
             compiled: &[],
+            overlay: None,
         };
         restore::restore(
             &env,

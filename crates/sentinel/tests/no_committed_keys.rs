@@ -19,7 +19,10 @@ fn has_pem_body(text: &str) -> bool {
         }
         let tail = &line[at..];
         let marker_end = tail[11..].find("-----").map_or(tail.len(), |i| i + 16);
-        if tail[marker_end..].trim().len() >= 40 {
+        if tail[marker_end..]
+            .split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '=')))
+            .any(|run| run.len() >= 40)
+        {
             return true;
         }
         if let Some(next) = lines.clone().next() {
@@ -97,5 +100,11 @@ fn detector_recognises_a_pem_body() {
     )));
     assert!(!has_pem_body(
         "let m = \"-----BEGIN PRIVATE KEY-----\";\nlet x = 1;"
+    ));
+    assert!(has_pem_body(&format!(
+        "key = '-----BEGIN PRIVATE KEY-----\\n{body}\\n'"
+    )));
+    assert!(!has_pem_body(
+        "<textarea placeholder=\"-----BEGIN PRIVATE KEY-----\" class=\"wide mono\" rows=\"4\" spellcheck=\"false\">"
     ));
 }

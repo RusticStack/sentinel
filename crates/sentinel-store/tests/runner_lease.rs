@@ -255,6 +255,31 @@ fn a_worker_is_offered_only_what_it_names_and_has_room_for() {
 }
 
 #[test]
+fn runners_are_placed_within_the_share_of_the_organization() {
+    let f = fixture();
+    let w = worker(&f, 16_000, 64 << 30, &[CLASS]);
+    let share = |cpu_millis| Capacity {
+        cpu_millis,
+        memory_bytes: 24 << 30,
+        disk_bytes: 50 << 30,
+    };
+    queued(&f, 1);
+    queued(&f, 2);
+    let grant = |cpu_millis| {
+        let (pool, tenant) = (f.pool, f.tenant);
+        write(&f, |tx| {
+            let host = Authority::HostLocal;
+            tenancy::grant_pool_share(tx, host, pool, tenant, Some(share(cpu_millis)), NOW)
+        });
+    };
+    grant(6_000);
+    assert!(place(&f, w).is_some());
+    assert!(place(&f, w).is_none(), "the second runner needs 4 cores");
+    grant(8_000);
+    assert!(place(&f, w).is_some());
+}
+
+#[test]
 fn capacity_returns_when_the_worker_says_the_sandbox_is_gone_and_not_before() {
     let f = fixture();
     let w = worker(&f, 4_000, 8 << 30, &[CLASS]);

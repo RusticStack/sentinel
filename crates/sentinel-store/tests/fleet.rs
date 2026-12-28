@@ -15,6 +15,7 @@ use sentinel_store::{
     provenance::{self, Provenance},
     runs,
     tenancy::{self, PoolKind},
+    views,
     workers::{self, Presentation},
 };
 
@@ -787,6 +788,291 @@ jobs:
     assert_eq!(free1.memory_bytes, 4 << 30);
     assert_eq!(place(&f, w2, pool, at(2_200)), None);
     assert_eq!(reason(&f, job_b, &[w2]), WaitReason::Capacity);
+}
+
+const GIB: i64 = 1 << 30;
+
+fn share(cores: i64, memory: i64, disk: i64) -> Capacity {
+    Capacity {
+        cpu_millis: cores * 1_000,
+        memory_bytes: memory * GIB,
+        disk_bytes: disk * GIB,
+    }
+}
+
+fn grant_share(f: &Fixture, tenant: TenantId, share: Option<Capacity>) -> Result<(), Error> {
+    let pool = f.pool;
+    f.store.writer().write(move |tx| {
+        tenancy::grant_pool_share(tx, Authority::HostLocal, pool, tenant, share, NOW)
+    })
+}
+
+/// What a member who does not administer the platform is told, in the order of the queue.
+fn told(f: &Fixture, connected: &[WorkerId]) -> Vec<WaitReason> {
+    let (root, tenant, member) = (f.root, f.tenant, UserId::new());
+    f.store
+        .writer()
+        .write(move |tx| {
+            provisioning::insert_human(tx, member, "Member", false, NOW)?;
+            let admin = Principal::new(root, P::ALL, None, None);
+            auth::set_membership(tx, admin, tenant, member, Role::TenantAdmin)
+        })
+        .unwrap();
+    let page = f
+        .store
+        .read(|c| {
+            let member = Principal::new(member, P::ALL, None, None);
+            dispatch::list_queue(c, member, tenant, connected, 100)
+        })
+        .unwrap();
+    page.jobs.into_iter().map(|job| job.reason).collect()
+}
+
+#[test]
+fn a_member_is_told_the_same_of_a_wait_whatever_another_organization_does() {
+    let told_beside = |theirs: &[(u32, &str)]| {
+        let f = fixture();
+        let (other, other_repo) = other_tenant(&f, "beta");
+        let w = worker(&f, f.pool, 8_000, 16 << 30, 20 << 30, &[], None, &[]);
+        for (cpu, memory) in theirs {
+            let job = single_job(*cpu, memory, "1GiB");
+            run(&f, other, other_repo, &job, at(1_500));
+            place(&f, w, f.pool, at(1_600));
+        }
+        for cpu in [2, 7, 9] {
+            let job = single_job(cpu, "1GiB", "1GiB");
+            run(&f, f.tenant, f.repo, &job, at(2_000 + i64::from(cpu)));
+        }
+        // The workers of two fixtures have other identifiers.
+        let words = |reasons: Vec<WaitReason>| -> Vec<String> {
+            reasons.iter().map(WaitReason::text).collect()
+        };
+        (words(told(&f, &[w])), words(told(&f, &[])))
+    };
+    let alone = told_beside(&[]);
+    assert_eq!(alone.0[..2], ["waiting for a free worker"; 2]);
+    assert!(alone.0[2].contains("no worker is large enough"));
+    // The machine is full; a large job of theirs goes first; both.
+    for theirs in [
+        &[(8, "8GiB")][..],
+        &[(1, "1GiB"), (8, "8GiB")],
+        &[(8, "8GiB"), (8, "8GiB")],
+    ] {
+        assert_eq!(told_beside(theirs), alone, "{theirs:?}");
+    }
+}
+
+#[test]
+fn a_member_is_told_that_a_worker_is_held_off_only_if_nobody_else_uses_it() {
+    let f = fixture();
+    let (pool, tenant) = (PoolId::new(), f.tenant);
+    f.store
+        .writer()
+        .write(move |tx| {
+            let kind = PoolKind::Dedicated(tenant);
+            tenancy::create_pool(tx, Authority::HostLocal, pool, "own", kind, NOW)
+        })
+        .unwrap();
+    let of = |pool| worker(&f, pool, 8_000, 16 << 30, 20 << 30, &[], None, &[]);
+    let (shared, own) = (of(f.pool), of(pool));
+    run(
+        &f,
+        f.tenant,
+        f.repo,
+        &single_job(1, "1GiB", "1GiB"),
+        at(2_000),
+    );
+    let until = UnixMillis::steady().0 + 60_000;
+    f.store
+        .writer()
+        .write(move |tx| Ok(tx.execute("UPDATE workers SET held_off_until_ms = ?1", [until])?))
+        .unwrap();
+    assert_eq!(told(&f, &[shared]), [WaitReason::FreeWorker]);
+    assert_matches!(&told(&f, &[own])[..], [WaitReason::HeldOff(on)] if on.named[0].id == own && on.named.len() == 1);
+    let seen = |worker, member| {
+        f.store
+            .read(|c| views::worker_load(c, worker, member))
+            .unwrap()
+            .held_off_until
+    };
+    let member = Some((tenant, None));
+    assert_eq!(
+        (seen(shared, member), seen(own, member)),
+        (None, Some(until))
+    );
+    assert_eq!(seen(shared, None), Some(until));
+}
+
+#[test]
+fn a_member_is_told_when_its_own_jobs_use_the_workers() {
+    let f = fixture();
+    let w = worker(&f, f.pool, 8_000, 16 << 30, 20 << 30, &[], None, &[]);
+    for ms in [2_000, 2_100] {
+        run(&f, f.tenant, f.repo, &single_job(6, "1GiB", "1GiB"), at(ms));
+    }
+    place(&f, w, f.pool, at(2_200)).unwrap();
+    assert_eq!(told(&f, &[w]), [WaitReason::OwnJobs]);
+}
+
+#[test]
+fn a_share_is_there_whatever_the_others_run_and_is_never_exceeded() {
+    let f = fixture();
+    let w = worker(&f, f.pool, 8_000, 16 << 30, 20 << 30, &[], None, &[]);
+    let (other, other_repo) = other_tenant(&f, "beta");
+    assert_matches!(
+        grant_share(&f, f.tenant, Some(share(3, 6, 8))),
+        Err(Error::InvalidInput(tenancy::SHARE_FOR_ALL))
+    );
+    let (pool, tenant) = (f.pool, f.tenant);
+    f.store
+        .writer()
+        .write(move |tx| tenancy::revoke_pool_grant(tx, Authority::HostLocal, pool, tenant, NOW))
+        .unwrap();
+    grant_share(&f, other, Some(share(5, 10, 12))).unwrap();
+    assert_matches!(
+        grant_share(&f, f.tenant, None),
+        Err(Error::InvalidInput(tenancy::SHARE_FOR_ALL))
+    );
+    assert_matches!(
+        grant_share(&f, f.tenant, Some(share(4, 6, 8))),
+        Err(Error::InvalidInput(tenancy::SHARES_TOO_LARGE))
+    );
+    grant_share(&f, f.tenant, Some(share(3, 6, 8))).unwrap();
+
+    let one = single_job(1, "1GiB", "1GiB");
+    for ms in 0..8 {
+        run(&f, other, other_repo, &one, at(2_000 + ms));
+        run(&f, f.tenant, f.repo, &one, at(3_000 + ms));
+    }
+    let mut placed = (0, 0);
+    while let Some(offer) = place(&f, w, f.pool, at(4_000)) {
+        if offer.tenant == f.tenant {
+            placed.0 += 1;
+        } else {
+            assert_eq!(offer.tenant, other);
+            placed.1 += 1;
+        }
+    }
+    assert_eq!(placed, (3, 5));
+    assert_eq!(told(&f, &[w]), vec![WaitReason::OwnJobs; 5]);
+
+    // The worker is as large as the share, to the pipeline and to the reader.
+    run(
+        &f,
+        f.tenant,
+        f.repo,
+        &single_job(4, "1GiB", "1GiB"),
+        at(5_000),
+    );
+    assert_matches!(
+        told(&f, &[w]).last(),
+        Some(WaitReason::NoMatchingWorker { closest: Some((_, 3_000, memory)), .. }) if *memory == 6 * GIB
+    );
+    let seen = f
+        .store
+        .read(|c| sentinel_store::views::worker_load(c, w, Some((f.tenant, Some(share(3, 6, 8))))))
+        .unwrap();
+    assert_eq!(seen.capacity, share(3, 6, 8));
+    assert_eq!(seen.free, share(0, 3, 5));
+    assert_eq!((seen.held_attempts, seen.held.cpu_millis), (3, 3_000));
+}
+
+#[test]
+fn a_share_is_one_of_the_machine_however_many_workers_run_on_it() {
+    let f = fixture();
+    let on_host = || worker(&f, f.pool, 8_000, 16 << 30, 20 << 30, &[], Some(HOST), &[]);
+    let (w1, w2) = (on_host(), on_host());
+    let (other, other_repo) = other_tenant(&f, "beta");
+    let (pool, tenant) = (f.pool, f.tenant);
+    f.store
+        .writer()
+        .write(move |tx| tenancy::revoke_pool_grant(tx, Authority::HostLocal, pool, tenant, NOW))
+        .unwrap();
+    for tenant in [other, tenant] {
+        grant_share(&f, tenant, Some(share(4, 8, 10))).unwrap();
+    }
+    let one = single_job(1, "1GiB", "1GiB");
+    for ms in 0..8 {
+        run(&f, other, other_repo, &one, at(2_000 + ms));
+    }
+    let fill = || {
+        [w1, w2]
+            .iter()
+            .flat_map(|w| std::iter::from_fn(|| place(&f, *w, f.pool, at(4_000))))
+            .count()
+    };
+    assert_eq!(fill(), 4, "one share, not one for each worker");
+    for ms in 0..8 {
+        run(&f, f.tenant, f.repo, &one, at(3_000 + ms));
+    }
+    assert_eq!(fill(), 4, "the other half is still there");
+}
+
+#[test]
+fn that_a_machine_is_shared_is_said_only_to_who_has_two_shares_of_it() {
+    let f = fixture();
+    let (other, _) = other_tenant(&f, "beta");
+    let (pool, tenant, root) = (f.pool, f.tenant, f.root);
+    let (one, both) = (UserId::new(), UserId::new());
+    f.store
+        .writer()
+        .write(move |tx| {
+            tenancy::revoke_pool_grant(tx, Authority::HostLocal, pool, tenant, NOW)?;
+            let admin = Principal::new(root, P::ALL, None, None);
+            for (user, name) in [(one, "One"), (both, "Both")] {
+                provisioning::insert_human(tx, user, name, false, NOW)?;
+                auth::set_membership(tx, admin, tenant, user, Role::Reader)?;
+            }
+            auth::set_membership(tx, admin, other, both, Role::Reader)
+        })
+        .unwrap();
+    for tenant in [other, tenant] {
+        grant_share(&f, tenant, Some(share(4, 8, 10))).unwrap();
+    }
+    let knows = |user, only| {
+        let reader = Principal::new(user, P::ALL, only, None);
+        f.store
+            .read(|c| tenancy::has_another_share(c, reader, pool, tenant))
+            .unwrap()
+    };
+    assert!(knows(both, None));
+    assert!(!knows(one, None));
+    assert!(
+        !knows(both, Some(tenant)),
+        "a credential of one organization"
+    );
+}
+
+/// A large job of one organization reserves a path in its own share only.
+#[test]
+fn a_large_job_holds_back_nobody_with_a_share_of_their_own() {
+    let f = fixture();
+    grant_share(&f, f.tenant, Some(share(2, 4, 8))).unwrap();
+    let w = worker(&f, f.pool, 12_000, 32 << 30, 40 << 30, &[], None, &[]);
+    let pool = f.pool;
+    let (root, other, repo) = (f.root, TenantId::new(), RepoId::new());
+    f.store
+        .writer()
+        .write(move |tx| {
+            let admin = Principal::new(root, P::ALL, None, None);
+            let slug = Namespace::parse("beta").unwrap();
+            auth::create_namespace(tx, admin, other, slug, NamespaceKind::Organization, NOW)?;
+            jobs::insert_repo(tx, other, repo, "app", NOW)?;
+            let share = Some(share(10, 28, 32));
+            tenancy::grant_pool_share(tx, Authority::HostLocal, pool, other, share, NOW)
+        })
+        .unwrap();
+    run(&f, other, repo, &single_job(4, "1GiB", "1GiB"), at(2_000));
+    assert_eq!(place(&f, w, pool, at(2_100)).unwrap().tenant, other);
+    run(&f, other, repo, &single_job(10, "1GiB", "1GiB"), at(2_200));
+    let (_, small) = run(
+        &f,
+        f.tenant,
+        f.repo,
+        &single_job(1, "1GiB", "1GiB"),
+        at(2_300),
+    );
+    assert_eq!(place(&f, w, pool, at(2_400)).unwrap().job, small[0]);
 }
 
 fn free(f: &Fixture, w: WorkerId) -> Capacity {

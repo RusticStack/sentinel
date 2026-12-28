@@ -16,7 +16,7 @@ export type MenuEntry =
       danger?: boolean;
       disabled?: boolean;
     }
-  | { choice: string; value: string; options: { value: string; label: string; icon?: ReactNode; hint?: ReactNode }[]; onChange: (value: string) => void; /** The menu goes once one is taken. */ closes?: boolean };
+  | { choice: string; value: string; options: { value: string; label: string; icon?: ReactNode; hint?: ReactNode; /** A sentence under the label. */ about?: string }[]; onChange: (value: string) => void; /** The menu goes once one is taken. */ closes?: boolean };
 
 const load = () => import("./menu-button-popup");
 const Popup = lazy(load);

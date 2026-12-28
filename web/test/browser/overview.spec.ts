@@ -41,7 +41,7 @@ test.describe("before the first run", () => {
     await fake("empty", { repositories: [], workers: 0 });
     await page.goto("/");
     await expect(page.locator(heading).first()).toHaveText("Three steps to the first run");
-    await expect(next(page).getByRole("link", { name: "Connect GitHub" })).toHaveAttribute("href", "/setup/github");
+    await expect(next(page).getByRole("link", { name: "Connect GitHub" })).toHaveAttribute("href", "/organizations/acme/github");
     await expect(next(page).getByRole("link", { name: "Use another Git server" })).toHaveAttribute("href", "/organizations/acme/add-repositories/git");
 
     await fake("account", { app: (await import("../fake/account.ts")).APP });

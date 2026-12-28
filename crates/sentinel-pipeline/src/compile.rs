@@ -735,6 +735,9 @@ fn digest_of(
                 d.u64(lock.wait_secs);
             }
         }
+        if s.repeatable {
+            d.str("repeatable");
+        }
         // Only when stated, so the digests of pipelines written before these fields stay the same.
         if s.history != crate::schema::History::Shallow || !s.checkouts.is_empty() {
             d.str("checkout");

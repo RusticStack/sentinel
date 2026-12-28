@@ -301,6 +301,51 @@ pub fn probe() -> Result<Runtime> {
     })
 }
 
+/// Whether a container here can be shown a directory below `dir` through an overlay that the kernel mounts and whose
+/// upper layer this account can read: tried once in the user namespace Podman gives containers. A store that mounts
+/// with a program of its own would do the same for these mounts, and such a program may mark removals its own way.
+pub fn mounts_overlays(dir: &Path) -> bool {
+    // These separate the options of a mount, and the layers of one.
+    if dir
+        .as_os_str()
+        .as_encoded_bytes()
+        .iter()
+        .any(|b| b",:\\".contains(b))
+    {
+        return false;
+    }
+    let mut info = podman();
+    info.args(["info", "--format", "{{json .Store.GraphOptions}}"]);
+    let native =
+        process::run(info, deadline(Duration::from_secs(30)), "podman info").is_ok_and(|out| {
+            out.success() && !String::from_utf8_lossy(&out.stdout).contains("mount_program")
+        });
+    native && try_overlay(&dir.join(".overlay-probe")).unwrap_or(false)
+}
+
+fn try_overlay(probe: &Path) -> Result<bool> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    crate::workspace::remove_tree(probe)?;
+    for layer in ["lower", "upper", "work", "shown"] {
+        std::fs::create_dir_all(probe.join(layer))?;
+    }
+    std::fs::write(probe.join("lower/removed"), "")?;
+    let mut cmd = unshare_command();
+    cmd.args([
+        "sh",
+        "-c",
+        "cd \"$1\" && mount -t overlay overlay -o userxattr,volatile,lowerdir=lower,upperdir=upper,workdir=work shown && rm shown/removed && : > shown/made",
+        "overlay-probe",
+    ])
+    .arg(probe);
+    let ran = process::run(cmd, deadline(Duration::from_secs(30)), "overlay probe")?;
+    let whiteout = std::fs::symlink_metadata(probe.join("upper/removed"))
+        .is_ok_and(|meta| meta.file_type().is_char_device() && meta.rdev() == 0);
+    let works = ran.success() && whiteout && probe.join("upper/made").is_file();
+    crate::workspace::remove_tree(probe)?;
+    Ok(works)
+}
+
 pub fn graph_root() -> Result<std::path::PathBuf> {
     let mut cmd = podman();
     cmd.args(["info", "--format", "{{.Store.GraphRoot}}"]);
@@ -556,6 +601,7 @@ pub(crate) fn hosts_mount(root: &Path) -> Result<Mount> {
         host: path,
         container: "/etc/hosts".into(),
         read_only: true,
+        overlay: None,
     })
 }
 
@@ -564,6 +610,68 @@ pub struct Mount {
     pub host: std::path::PathBuf,
     pub container: String,
     pub read_only: bool,
+    /// Shows a sealed tree with `host` as the layer that takes the job's changes.
+    pub overlay: Option<sentinel_cache::attach::Overlay>,
+}
+
+impl Mount {
+    fn volume(&self) -> String {
+        let (host, container) = (self.host.display(), &self.container);
+        if let Some(overlay) = &self.overlay {
+            return format!("{}:{container}:rw", shown(overlay).display());
+        }
+        let options = match (self.read_only, self.container == TMP_MOUNT) {
+            (true, _) => "ro",
+            (false, true) => "rw,nosuid,nodev",
+            (false, false) => "rw",
+        };
+        format!("{host}:{container}:{options}")
+    }
+}
+
+/// Where an overlay is mounted while its container starts.
+fn shown(overlay: &sentinel_cache::attach::Overlay) -> std::path::PathBuf {
+    overlay.work.with_extension("shown")
+}
+
+/// Takes pairs of mount options and a directory up to a `--`, and runs the command after it with those overlays
+/// mounted. It calls itself for the rest after each mount, so every one that was made is taken away again.
+const WITH_OVERLAYS: &str = r#"if [ "$1" = -- ]; then shift; exec "$@"; fi
+mount -t overlay -o "$1" overlay "$2" || exit
+shown=$2; shift 2
+sh -c "$0" "$0" "$@"; code=$?
+umount -l "$shown"; exit $code"#;
+
+/// `podman start`, with the overlays among `mounts` in place. The worker mounts them itself because Podman has no way
+/// to ask for `volatile`, without which the kernel syncs every file to the disk before the job's first change to it.
+/// Nothing here needs that: after a power loss the attempt is over, and a sealed generation is read again before use.
+/// The container keeps its own reference, so the mounts need not outlast the start. One that a killed worker leaves
+/// goes with its directory, which can be removed from outside the namespace the mount is in.
+fn start_command(name: &str, mounts: &[Mount], store: &Store) -> Command {
+    let mut start = podman_in(store);
+    start.args(["start", "--", name]);
+    let mut overlays = mounts
+        .iter()
+        .filter_map(|mount| Some((&mount.host, mount.overlay.as_ref()?)))
+        .peekable();
+    if overlays.peek().is_none() {
+        return start;
+    }
+    let mut cmd = unshare_command();
+    cmd.args(["sh", "-c", WITH_OVERLAYS, WITH_OVERLAYS]);
+    for (upper, overlay) in overlays {
+        cmd.arg(format!(
+            "userxattr,volatile,lowerdir={},upperdir={},workdir={}",
+            overlay.lower.display(),
+            upper.display(),
+            overlay.work.display()
+        ))
+        .arg(shown(overlay));
+    }
+    cmd.arg("--")
+        .arg(start.get_program())
+        .args(start.get_args());
+    cmd
 }
 
 #[derive(Debug)]
@@ -684,6 +792,9 @@ fn exited(pid: i32) -> bool {
 }
 
 pub const CLEAR_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long killed processes may take to be gone. A machine short of CPU needs many seconds for it, and giving up fails a
+/// job that passed.
+const HALT_TIMEOUT: Duration = Duration::from_secs(60);
 
 impl Container {
     /// A handle that force-removes this container from another thread, and says whether it is gone: the storage
@@ -861,16 +972,10 @@ impl Container {
                 .arg(format!("fsize={0}:{0}", limits.disk_bytes));
         }
         for mount in mounts {
-            let options = match (mount.read_only, mount.container == TMP_MOUNT) {
-                (true, _) => "ro",
-                (false, true) => "rw,nosuid,nodev",
-                (false, false) => "rw",
-            };
-            cmd.arg("--volume").arg(format!(
-                "{}:{}:{options}",
-                mount.host.display(),
-                mount.container
-            ));
+            if let Some(overlay) = &mount.overlay {
+                std::fs::create_dir_all(shown(overlay))?;
+            }
+            cmd.arg("--volume").arg(mount.volume());
         }
         cmd.arg("--")
             .arg(image)
@@ -908,10 +1013,8 @@ impl Container {
             let _ = container.remove();
             return Err(Error::Preparation("container create canceled".into()));
         }
-        let mut start = podman_in(store);
-        start.args(["start", "--", &container.name]);
         let started = match process::run_canceled(
-            start,
+            start_command(&container.name, mounts, store),
             deadline(CONTAINER_START_TIMEOUT),
             "podman start",
             None,
@@ -1081,13 +1184,26 @@ impl Container {
     /// storage guard's stop removes it by name before the attempt's own teardown) is a clean outcome, not a leak:
     /// a failure is reported only while the runtime still knows the container.
     pub fn destroy(self) -> Result<()> {
-        let stopped = self.stop(Duration::from_secs(2));
+        self.remove_known()
+    }
+
+    fn remove_known(&self) -> Result<()> {
         let removed = self.remove();
-        let failed = removed.and(stopped);
-        if failed.is_err() && self.is_gone() {
+        if removed.is_err() && self.is_gone() {
             return Ok(());
         }
-        failed
+        removed
+    }
+
+    /// Kills every process of the container and returns once none is left. The kernel does it for the whole cgroup
+    /// at once; without a cgroup to write to, removing the container is what ends them.
+    pub fn halt(&self) -> Result<()> {
+        if let Some(cgroup) = &self.cgroup
+            && end_all(cgroup, HALT_TIMEOUT)
+        {
+            return Ok(());
+        }
+        self.remove_known()
     }
 
     /// Whether the runtime reports that no such container exists (`podman container exists` exits 1). Any other
@@ -1153,7 +1269,20 @@ fn freeze(cgroup: &Path, on: bool, until: Instant) -> bool {
     if std::fs::write(cgroup.join("cgroup.freeze"), if on { "1" } else { "0" }).is_err() {
         return false;
     }
-    let want = if on { "frozen 1" } else { "frozen 0" };
+    settled(cgroup, if on { "frozen 1" } else { "frozen 0" }, until)
+}
+
+/// Kills everything in a container's cgroup and answers whether nothing is left within `limit`.
+fn end_all(cgroup: &Path, limit: Duration) -> bool {
+    let killed = std::fs::write(cgroup.join("cgroup.kill"), "1").is_ok();
+    // Podman removes the cgroup of a container that ended, and the kernel lets it only once no process is in it.
+    (killed && settled(cgroup, "populated 0", Instant::now() + limit))
+        || matches!(cgroup.try_exists(), Ok(false))
+}
+
+/// Waits until the cgroup's events hold the line `want`.
+fn settled(cgroup: &Path, want: &str, until: Instant) -> bool {
+    let mut pause = Duration::from_micros(200);
     loop {
         match std::fs::read_to_string(cgroup.join("cgroup.events")) {
             Ok(events) if events.lines().any(|l| l.trim() == want) => return true,
@@ -1163,7 +1292,8 @@ fn freeze(cgroup: &Path, on: bool, until: Instant) -> bool {
         if Instant::now() >= until {
             return false;
         }
-        std::thread::sleep(Duration::from_micros(200));
+        std::thread::sleep(pause);
+        pause = (pause * 2).min(Duration::from_millis(10));
     }
 }
 
@@ -1222,6 +1352,26 @@ pub fn remove_named(name: &str, store: &Store) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn killed_processes_get_time_to_end_and_a_cgroup_that_is_gone_holds_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let cgroup = dir.path().join("container");
+        std::fs::create_dir(&cgroup).unwrap();
+        let events = cgroup.join("cgroup.events");
+        std::fs::write(&events, "populated 1\nfrozen 0\n").unwrap();
+        assert!(!end_all(&cgroup, Duration::from_millis(50)));
+        assert_eq!(std::fs::read(cgroup.join("cgroup.kill")).unwrap(), b"1");
+
+        std::thread::scope(|threads| {
+            threads.spawn(|| {
+                std::thread::sleep(Duration::from_millis(100));
+                std::fs::remove_dir_all(&cgroup).unwrap();
+            });
+            assert!(end_all(&cgroup, Duration::from_secs(30)));
+        });
+        assert!(end_all(&cgroup, Duration::ZERO));
+    }
 
     #[test]
     fn only_an_anonymous_shared_pull_skips_the_registry_for_a_resident_image() {
