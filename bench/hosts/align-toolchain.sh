@@ -2,11 +2,12 @@
 # Align a verification host's Sentinel toolchain with the reference host (reference-host) without touching the OS:
 # Podman 5.8.11 and conmon 2.1.13 from the signed podman-static bundle under /opt, the host's runc (Docker CE's 1.5.1 where present),
 # passt 2026_01_20.386b5f5 built from source under /opt, all wired through the account's containers.conf;
-# Rust 1.101.0 and one cargo-nextest version in the account; Node 26.15.1 and pnpm 12.30.1 under the account.
+# Rust 1.101.0, one cargo-nextest version and mbx, the build cache on-host.sh uses, in the account; Node 26.15.1 and
+# pnpm 12.30.1 under the account.
 #   sudo bash align-toolchain.sh ACCOUNT        (run as root; idempotent)
 set -euo pipefail
 ACCOUNT=$1
-PODMAN=v5.8.11 RUNC=v1.5.1 PASST=2026_01_20.386b5f5 RUST=1.101.0 NEXTEST=0.9.154 NODE=26.15.1 PNPM=12.30.1
+PODMAN=v5.8.11 RUNC=v1.5.1 PASST=2026_01_20.386b5f5 RUST=1.101.0 NEXTEST=0.9.154 MBX=2.5.1 NODE=26.15.1 PNPM=12.30.1
 SIGNER=0CCF102C4F95D89E583FF1D4F8B5AF50344BB503
 ARCH=$(dpkg --print-architecture)
 OPT=/opt/sentinel/toolchain
@@ -100,6 +101,19 @@ case \$(uname -m) in x86_64) t=linux ;; aarch64) t=linux-arm ;; esac
 cargo nextest --version 2>/dev/null | grep -q ' $NEXTEST ' || curl -fsSL https://get.nexte.st/$NEXTEST/\$t | tar zxf - -C ~/.cargo/bin
 [ -x ~/node22/node_modules/.bin/node ] || npm --version >/dev/null 2>&1 || true
 "
+case $ARCH in
+  amd64) m=x86_64 sum=c5251eafab3ca19d00d87649a7948b38365a346b7531930b1b47ed9abf416f4b ;;
+  arm64) m=aarch64 sum=3c8bf0ceebbc380778d527afbb5cb2b98d99edad244767577ab191df7e960473 ;;
+esac
+su - "$ACCOUNT" -c "
+set -e
+! ~/.local/bin/mbx --version 2>/dev/null | grep -qx 'mbx $MBX' || exit 0
+work=\$(mktemp -d)
+curl -fsSL -o \$work/mbx.tar.gz https://github.com/jdx/mr-boxington/releases/download/v$MBX/mbx-$m-unknown-linux-gnu.tar.gz
+echo '$sum  '\$work/mbx.tar.gz | sha256sum -c --quiet
+tar -xzf \$work/mbx.tar.gz -C ~/.local/bin mbx
+rm -rf \$work
+PATH=~/.cargo/bin:~/.local/bin:\$PATH mbx setup --yes"
 if ! su - "$ACCOUNT" -c "test -x ~/.local/node-$NODE/bin/node"; then
   case $ARCH in amd64) n=linux-x64 ;; arm64) n=linux-arm64 ;; esac
   su - "$ACCOUNT" -c "mkdir -p ~/.local && curl -fsSL https://nodejs.org/dist/v$NODE/node-v$NODE-$n.tar.xz | tar xJf - -C ~/.local && mv ~/.local/node-v$NODE-$n ~/.local/node-$NODE"
