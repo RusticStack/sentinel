@@ -8,7 +8,7 @@ use sentinel_core::{
     InstallationId, RepoId, TenantId, UnixMillis,
     auth::{Permissions, Scopes},
 };
-use sentinel_github::app::{App, InstallationRepo, InstallationRepos};
+use sentinel_github::app::{InstallationRepo, InstallationRepos};
 use sentinel_protocol::{
     error::{ApiError, ErrorCode},
     source::{Binding, Credential, MAX_SOURCE_BYTES},
@@ -236,21 +236,15 @@ fn release(state: &State, request: &mut Request, slug: &str, installation: &str)
     ok(json!({ "released": true }))
 }
 
-fn github_app(state: &State) -> Result<&Arc<App>, ApiError> {
-    state.github_app.app().ok_or_else(|| {
-        conflict(
-            "not_configured",
-            "the controller has no GitHub App in force",
-        )
-    })
-}
-
 /// A place among the few requests that may wait for someone else's server at once, given back when it is dropped.
-pub(crate) fn lookup(state: &State, tenant: TenantId) -> Result<Share, ApiError> {
+pub(crate) fn lookup(
+    state: &State,
+    tenant: impl Into<Option<TenantId>>,
+) -> Result<Share, ApiError> {
     state.lookups.take(tenant).ok_or_else(|| {
         err(
             ErrorCode::RateLimited,
-            "too many repositories are being read; retry",
+            "GitHub is being asked too many things at once; retry",
         )
         .with_detail("retry_after_ms", 2_000)
     })
@@ -262,15 +256,15 @@ fn listed(
     request: &Request,
     live: &forge_repos::Live,
 ) -> Result<InstallationRepos, ApiError> {
-    let app = github_app(state)?;
+    let app = state.github_app.app(live.app)?;
     let _slot = lookup(state, live.tenant)?;
-    request.yield_handler();
+    let away = request.away();
     let now = UnixMillis::now().0;
     let found = app
         .installation(live.external, now)
         .and_then(|installed| app.reconciliation_token(&installed, now))
         .and_then(|token| app.installation_repositories(&token));
-    request.resume_handler();
+    drop(away);
     let mut found = found.map_err(crate::workflows::upstream)?;
     found.repos.retain(|repo| repo.owner == live.account);
     Ok(found)

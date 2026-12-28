@@ -56,7 +56,7 @@ sentinel-api = { path = "../sentinel-api" }
 sentinel-core = { path = "../sentinel-core" }
 sentinel-github = { path = "../sentinel-github", features = ["fake"] }
 sentinel-link = { path = "../sentinel-link", features = ["testing"] }
-sentinel-store = { path = "../sentinel-store" }
+sentinel-store = { path = "../sentinel-store", features = ["test-support"] }
 tempfile.workspace = true
 serde_json.workspace = true
 time = { workspace = true, features = ["formatting"] }

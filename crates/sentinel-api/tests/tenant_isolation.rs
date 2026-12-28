@@ -374,14 +374,8 @@ fn deployment() -> Deployment {
         controller: controller.handle(),
         secret_key: Some(key),
         sessions: local_auth::Policy::default(),
-        github_webhook_secret: None,
         intake: None,
         public_url: None,
-        github_sign_in: Some(sentinel_api::GithubSignIn {
-            client_id: "Iv1.0123456789abcdef".into(),
-            client_secret: "not-a-real-secret".into(),
-            endpoints: sentinel_github::oauth::Endpoints::github(),
-        }),
         trusted_proxies: sentinel_api::TrustedProxy::loopback(),
     })
     .unwrap();
@@ -1466,7 +1460,8 @@ const ACCESS: &[(Who, &[&str])] = &[
             "GET /dl/{}",
             "GET /api/v1/health",
             "GET /api/v1/ready",
-            "POST /api/v1/hooks/github",
+            "POST /api/v1/hooks/github/{}",
+            "GET /api/v1/sign-in",
             "POST /api/v1/intake/{}",
             "GET /api/v1/worker/install.sh",
             "GET /api/v1/worker/release",
@@ -1509,7 +1504,7 @@ const ACCESS: &[(Who, &[&str])] = &[
             "GET /api/v1/events",
             "GET /api/v1/runs/histogram",
             "GET /api/v1/repositories/summary",
-            "GET /api/v1/github/app",
+            "POST /api/v1/github/app/conversion",
             "POST /api/v1/github/app/installation",
         ],
     ),
@@ -1521,6 +1516,7 @@ const ACCESS: &[(Who, &[&str])] = &[
             "GET /api/v1/queue",
             "GET /api/v1/tenants/{}/settings",
             "GET /api/v1/tenants/{}/sync",
+            "GET /api/v1/tenants/{}/github/app",
             "GET /api/v1/tenants/{}/runner-mode",
             "GET /api/v1/tenants/{}/repos",
             "GET /api/v1/tenants/{}/repos/{}/source",
@@ -1620,6 +1616,8 @@ const ACCESS: &[(Who, &[&str])] = &[
             "POST /api/v1/tenants/{}/repos/{}/pipeline/pull-request",
             "POST /api/v1/tenants/{}/repos/{}/workflows/pull-request",
             "DELETE /api/v1/tenants/{}/github/installations/{}",
+            "POST /api/v1/tenants/{}/github/app/manifest",
+            "DELETE /api/v1/tenants/{}/github/app",
             "PUT /api/v1/tenants/{}/membership-source",
             "POST /api/v1/tenants/{}/service-accounts",
             "PUT /api/v1/tenants/{}/service-accounts/{}/repos/{}",
@@ -1659,7 +1657,8 @@ const ACCESS: &[(Who, &[&str])] = &[
             "GET /api/v1/admin/worker-enrollments",
             "GET /api/v1/admin/worker-enrollments/{}",
             "DELETE /api/v1/admin/worker-enrollments/{}",
-            "POST /api/v1/github/app/conversion",
+            "GET /api/v1/github/apps",
+            "GET /api/v1/github/app",
         ],
     ),
     (
@@ -1673,6 +1672,7 @@ const ACCESS: &[(Who, &[&str])] = &[
             "POST /api/v1/admin/workers/{}/uninstall",
             "POST /api/v1/admin/worker-enrollments",
             "POST /api/v1/github/app/manifest",
+            "DELETE /api/v1/github/app",
         ],
     ),
 ];
@@ -1681,6 +1681,7 @@ const ACCESS: &[(Who, &[&str])] = &[
 const NOT_CONFIGURED: &[&str] = &[
     "POST /api/v1/admin/worker-enrollments",
     "POST /api/v1/github/app/manifest",
+    "POST /api/v1/tenants/{}/github/app/manifest",
     "POST /api/v1/tenants/{}/repos/{}/workflows/pull-request",
 ];
 
@@ -1785,7 +1786,9 @@ fn accepted_body(route: &str) -> Body {
         "/admin/worker-enrollments" => {
             json!({ "pool": PoolId::new().to_string() })
         }
-        "/github/app/manifest" => json!({ "owner": { "kind": "user" } }),
+        "/github/app/manifest" | "/tenants/{}/github/app/manifest" => {
+            json!({ "owner": { "kind": "user" } })
+        }
         _ => json!({}),
     };
     Body::Json(body)

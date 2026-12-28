@@ -5,7 +5,7 @@ use sentinel_auth::{
 };
 use sentinel_core::{
     GrantId, RepoId, TenantId, UnixMillis, UserId,
-    auth::{Audience, Role, Scopes},
+    auth::{Audience, Principal, Role, Scopes},
 };
 
 use super::{
@@ -32,12 +32,15 @@ pub struct ConsentChoice {
 const CONSENT_CHOICES: &str = "SELECT m.tenant_id, t.slug, m.role, t.kind, t.membership_source
      FROM memberships m
      JOIN tenants t ON t.id = m.tenant_id
-     WHERE m.user_id = ?1 AND t.active = 1
+     WHERE m.user_id = ?1 AND t.active = 1 AND (?3 IS NULL OR t.id = ?3)
      ORDER BY t.slug LIMIT ?2";
 
-pub fn consent_choices(conn: &Connection, user: UserId) -> Result<Vec<ConsentChoice>> {
+/// The organizations a person may give an application access to: of a confined session, its own.
+pub fn consent_choices(conn: &Connection, principal: Principal) -> Result<Vec<ConsentChoice>> {
     let mut stmt = conn.prepare_cached(CONSENT_CHOICES)?;
-    let rows = stmt.query_map(params![user.as_bytes(), MAX_CONSENT_CHOICES], |r| {
+    let within = principal.tenant.as_ref().map(TenantId::as_bytes);
+    let terms = params![principal.user.as_bytes(), MAX_CONSENT_CHOICES, within];
+    let rows = stmt.query_map(terms, |r| {
         Ok((
             r.get::<_, [u8; 16]>(0)?,
             r.get::<_, String>(1)?,
@@ -68,16 +71,24 @@ pub fn consent_choices(conn: &Connection, user: UserId) -> Result<Vec<ConsentCho
 const REPO_NAMED: &str = "SELECT r.id FROM repos r
      JOIN tenants t ON t.id = r.tenant_id AND t.active = 1
      JOIN memberships m ON m.tenant_id = r.tenant_id AND m.user_id = ?3
-     WHERE r.tenant_id = ?1 AND r.name = ?2
+     WHERE r.tenant_id = ?1 AND r.name = ?2 AND (?4 IS NULL OR r.tenant_id = ?4)
      AND (m.role = 3 OR EXISTS(SELECT 1 FROM repo_grants g
          WHERE g.tenant_id = r.tenant_id AND g.user_id = m.user_id AND g.repo_id = r.id))";
 
-pub fn repo_named(conn: &Connection, user: UserId, tenant: TenantId, name: &str) -> Result<RepoId> {
+pub fn repo_named(
+    conn: &Connection,
+    principal: Principal,
+    tenant: TenantId,
+    name: &str,
+) -> Result<RepoId> {
+    let within = principal.tenant.as_ref().map(TenantId::as_bytes);
+    let user = principal.user;
     let bytes = conn
         .prepare_cached(REPO_NAMED)?
-        .query_row(params![tenant.as_bytes(), name, user.as_bytes()], |r| {
-            r.get::<_, [u8; 16]>(0)
-        })
+        .query_row(
+            params![tenant.as_bytes(), name, user.as_bytes(), within],
+            |r| r.get::<_, [u8; 16]>(0),
+        )
         .optional()?
         .ok_or(Error::NotFound)?;
     RepoId::from_bytes(bytes).map_err(|_| Error::Corrupt("repo_id"))
@@ -173,6 +184,7 @@ pub fn approve(store: &Store, a: &Approval<'_>, now: UnixMillis) -> Result<Secre
         if !redirect {
             return Err(Error::InvalidInput("redirect_uri"));
         }
+        let tenant = super::consent_tenant(authority, tenant, scopes)?;
         super::require_consent_proof(tx, authority, scopes)?;
         tx.prepare_cached(
             "INSERT INTO oauth_codes(code_digest, client_id, redirect_uri, code_challenge,

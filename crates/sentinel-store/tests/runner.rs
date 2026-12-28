@@ -85,9 +85,11 @@ fn installation(f: &mut Fixture, runner_permissions: RunnerPermissions, personal
             |r| r.get(0),
         )
         .unwrap();
+    sentinel_store::github_app::stand_in(&tx).unwrap();
     let id = sources_forge::refresh(
         &tx,
         sources_forge::Snapshot {
+            app: sentinel_store::github_app::stand_in_id(),
             external_id: EXTERNAL,
             account_id: ACCOUNT,
             login: "account",

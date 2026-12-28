@@ -16,33 +16,6 @@ pub struct App {
     pub(crate) endpoint: String,
 }
 
-/// The App in force, shared by every component that acts as it. It is set at most once — at
-/// start from the files or the store, or by a completed manifest conversion — and read with one
-/// atomic load, so the hot paths never take a lock or ask the database.
-#[derive(Clone, Default)]
-pub struct Current(std::sync::Arc<std::sync::OnceLock<std::sync::Arc<App>>>);
-
-impl Current {
-    pub fn get(&self) -> Option<&std::sync::Arc<App>> {
-        self.0.get()
-    }
-
-    /// `false` when an App is already in force: the first one stays.
-    pub fn set(&self, app: std::sync::Arc<App>) -> bool {
-        self.0.set(app).is_ok()
-    }
-}
-
-impl From<Option<std::sync::Arc<App>>> for Current {
-    fn from(app: Option<std::sync::Arc<App>>) -> Current {
-        let current = Current::default();
-        if let Some(app) = app {
-            current.set(app);
-        }
-        current
-    }
-}
-
 /// The public facts GitHub reports about the App itself.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Described {
@@ -51,6 +24,7 @@ pub struct Described {
     pub name: String,
     pub html_url: String,
     pub owner: String,
+    pub owner_id: u64,
 }
 
 pub(crate) fn valid_slug(slug: &str) -> bool {
@@ -105,6 +79,10 @@ pub(crate) fn parse_described(v: &Value) -> Result<Described> {
             .filter(|s| valid_login(s))
             .ok_or(Error::Response("app owner"))?
             .to_owned(),
+        owner_id: v["owner"]["id"]
+            .as_u64()
+            .filter(|id| *id > 0)
+            .ok_or(Error::Response("app owner"))?,
     })
 }
 

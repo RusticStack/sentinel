@@ -120,6 +120,8 @@ pub struct Live {
     pub data_dir: PathBuf,
     pub store: Arc<Store>,
     pub objects: Arc<Objects>,
+    pub apps: sentinel_github::apps::Apps,
+    pub on_activate: sentinel_api::OnActivate,
 }
 
 /// The controller's end.
@@ -260,6 +262,7 @@ fn answer(
         data_dir: live.data_dir,
         store: live.store,
         objects: live.objects,
+        apps: Some((live.apps, live.on_activate)),
         input,
         key_backup: None.into(),
         say: Box::new(move |to, text| {

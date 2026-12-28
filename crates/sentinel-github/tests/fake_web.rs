@@ -308,7 +308,7 @@ fn the_install_page_registers_the_installation_and_returns_to_the_setup_url() {
     let lookup = answer(
         agent()
             .get(format!("{}/app/installations/9001", fake.base()))
-            .header("authorization", "Bearer eyJ.fake.jwt")
+            .header("authorization", "Bearer eyJ.eyJpc3MiOiI0MjQyIn0.jwt")
             .call()
             .unwrap(),
     );
