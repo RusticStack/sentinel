@@ -2,13 +2,13 @@
 import { useDeferredValue, useState } from "react";
 import { StateGlyph } from "@/components/state";
 import { type Column, DataTable } from "@/components/table/data-table";
-import { type MenuEntry, RowMenu, useRowMenu } from "@/components/table/row-menu";
 import { Ago } from "@/components/time/elapsed";
-import { Button } from "@/components/ui/button";
+import { Button, buttonVariants } from "@/components/ui/button";
 import { Empty } from "@/components/ui/empty";
 import { EllipsisIcon, SearchIcon } from "@/components/ui/icons";
 import { InputGroup, InputGroupInput } from "@/components/ui/input-group";
 import { Link } from "@/components/ui/link";
+import { MenuButton } from "@/components/ui/menu-button";
 import { count, duration } from "@/lib/format";
 import { refusedHref, repositoryHref } from "@/lib/places";
 import { linksOf } from "./repository-links";
@@ -40,14 +40,12 @@ const FILTERED_FROM = 12;
 const PAGE = 100;
 
 export function RepositoryTable({ slug, admin, repositories }: { slug: string; admin: boolean; repositories: RepositoryRow[] }) {
-  const menu = useRowMenu();
   const [text, setText] = useState("");
   const [drawn, setDrawn] = useState(PAGE);
   const wanted = useDeferredValue(text.trim().toLowerCase());
   const matching = repositories.filter(({ name }) => name.toLowerCase().includes(wanted));
   const late = matching.filter(({ github }) => github?.late);
   const rest = matching.filter(({ github }) => !github?.late);
-  const chosen = repositories.find(({ id }) => id === menu.at?.key);
 
   const columns: Column<RepositoryRow>[] = [
     {
@@ -112,10 +110,10 @@ export function RepositoryTable({ slug, admin, repositories }: { slug: string; a
       width: "w-14",
       align: "end",
       phone: "menu",
-      cell: ({ id, name }) => (
-        <Button variant="ghost" size="icon-sm" className="-my-1 -mr-1.5 align-middle" aria-label={`More about ${name}`} {...menu.trigger(id)}>
+      cell: ({ name }) => (
+        <MenuButton items={() => linksOf(slug, name, admin)} aria-label={`More about ${name}`} className={buttonVariants({ variant: "ghost", size: "icon-sm", className: "-my-1 -mr-1.5 align-middle" })}>
           <EllipsisIcon />
-        </Button>
+        </MenuButton>
       ),
     },
   ];
@@ -162,7 +160,6 @@ export function RepositoryTable({ slug, admin, repositories }: { slug: string; a
           {drawn} of {matching.length}
         </div>
       ) : null}
-      {chosen ? <RowMenu menu={menu} align="end" label={`More about ${chosen.name}`} entries={linksOf(slug, chosen.name, admin).map((each): MenuEntry => ({ kind: "link", ...each }))} /> : null}
     </>
   );
 }
