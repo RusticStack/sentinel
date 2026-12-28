@@ -217,7 +217,8 @@ fn podman_executable() -> Result<std::path::PathBuf> {
     ))
 }
 
-/// How a pull reaches a registry through a proxy or an authority of the owner's.
+/// How a pull reaches a registry through a proxy or an authority of the owner's. Together with [`PODMAN_ENV`] this is all
+/// it gets: Podman 4.9 crashes in a quiet pull when it is given a service's notify socket.
 const PULL_ENV: [&str; 8] = [
     "HTTPS_PROXY",
     "https_proxy",
@@ -1453,6 +1454,7 @@ mod tests {
                 "{name}"
             );
         }
+        assert!(!PODMAN_ENV.contains(&"NOTIFY_SOCKET") && !PULL_ENV.contains(&"NOTIFY_SOCKET"));
         // Cleared: nothing is taken over that is not named.
         assert!(format!("{cmd:?}").contains("env -i"));
         let args: Vec<_> = cmd.get_args().map(|arg| arg.to_string_lossy()).collect();
