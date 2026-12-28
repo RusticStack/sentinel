@@ -48,6 +48,8 @@ test("an organization gets an App of its own, installs it, and removes it knowin
   await page.getByRole("dialog").getByLabel("Your password").fill(PASSWORD);
   await page.keyboard.press("Enter");
   await expect.poll(() => posted).toBe(`https://github.com/organizations/acme-inc/settings/apps/new?state=${GITHUB_STATE} {"name":"Acme CI 7f3a","public":false}`);
+  // The next navigation would otherwise race the one the form started.
+  await expect(page.getByRole("heading", { name: "GitHub", exact: true })).toBeVisible();
 
   await page.goto(`/setup/github/created?code=abc&state=${GITHUB_STATE}`);
   await expect(page.getByRole("link", { name: "Install it on GitHub" })).toHaveAttribute("href", `${OWN.install_url}?state=${GITHUB_STATE}`);
