@@ -72,7 +72,7 @@ Only repeat a request by itself when `retryable` is true.
 - **Unchanged.** `GET /runs/{id}` has an `ETag`; with `If-None-Match` it answers `304`.
 - **Bodies.** At most 1 MiB, a pipeline 256 KiB. Upload chunks 8 MiB, webhooks 4 MiB, a secret 64 KiB, forms without a sign-in 2 to 16 KiB.
 - **Artifacts.** One holds at most 4 GiB in 4,096 files, all of a run together 16 GiB. A name has at most 64 bytes, a path in it 1,024.
-- **At once.** 16 connections from one address that is not a trusted proxy, 8 waiting polls and 32 event streams per user, and 4 uploads and downloads in all, of which one organization gets 3. Past a limit the answer is `rate_limited`.
+- **At once.** 16 connections from one address that is not a trusted proxy, 8 waiting polls and 32 event streams per user, 24 and 480 per organization, and 4 uploads and downloads in all, of which one organization gets 3. Past a limit the answer is `rate_limited`.
 - **Without a sign-in** there are limits per client address, for example 10 sign-ins and then one every 3 seconds. A reverse proxy has to pass that address on ([deployment](deployment.md)).
 
 ## Follow a run
@@ -278,7 +278,7 @@ For browser sessions, unless marked. Changes need the `x-sentinel-csrf` header.
 |---|---|
 | `GET /me` | Who this credential is: account, scopes, expiry, `changes` for the [event stream](#follow-a-run), and `csrf` for a session. Any credential |
 | `GET /tenants` | Your organizations and your role in each. Any credential with `runs:read` |
-| `GET /me/security` | Password, second factor and linked accounts, as yes or no |
+| `GET /me/security` | Password, second factor and linked accounts, as yes or no; `github_links`, through whose [App](github-app.md#whose-app) GitHub can be linked (`organization` null for the shared one); and `organization`, if this session [opens only one](accounts.md#sign-in). In such a session the changes below are refused with the reason `organization_session` |
 | `POST /login` | `{username, password}`, or a proven address as `username` → the cookie and `{user, csrf}` |
 | `POST /logout` | |
 | `POST /step-up` | `{method, code}`, method `totp`, `recovery` or `password` → `{stepped_up, until_ms}` |
@@ -286,7 +286,7 @@ For browser sessions, unless marked. Changes need the `x-sentinel-csrf` header.
 | `POST /mfa/enroll` | `{password?}` → `{provisioning_uri}` for an authenticator app, shown once |
 | `POST /mfa/enroll/confirm` | `{code}` → `{recovery_codes}`, shown once |
 | `POST /mfa/recovery-codes` | New recovery codes. Step-up |
-| `POST /identities/github/link` | → `{authorize_url}` to open. Step-up |
+| `POST /identities/github/link` | `{organization?}` → `{authorize_url}` to open. Step-up |
 | `POST /me/email` | `{email}`: add or change the address. Always `202` |
 | `POST /me/email/resend` | |
 | `POST /invitations/accept` | `{token}` → joined, or `202` while the address has to be proven |
@@ -301,6 +301,7 @@ Without a sign-in, JSON only, and from a browser only from this deployment's own
 | `POST /register` | `{email, password, display_name?, invitation?}` → `202`, the same for a known address. Reasons: `registration_closed`, `invitation_required`, `invitation_unusable` |
 | `POST /email/verify` | `{token, password?}`; needs the account's password or session (`not_owner`) |
 | `POST /email/resend` | `{email, password}`; always `202` |
+| `GET /sign-in?organization` | `{github}`: where signing in with GitHub starts at this address, or null. An organization that does not exist is answered like one without an App |
 | `GET /setup` | `{open, mail_configured}` |
 | `POST /setup` | [First administrator](accounts.md#the-first-administrator): `{token, email, password, registration, instance_name, display_name?, tenant_creation?, base_url?, personal_namespace?, organization?}` |
 | `POST /setup/mail-test` | `{token, to}` → `{sent, failure?, reason?}` |
@@ -327,6 +328,9 @@ Org admin, unless marked.
 | `GET /tenants/{slug}/audit?before&limit` | Who canceled and reran what |
 | `GET /tenants/{slug}/runner-mode` | Member: `{enabled, classes, missing}` |
 | `POST /tenants/{slug}/runner-mode` | `{enabled}` → `{enabled, refused}`: repositories that are not private. `409` with `missing` permissions, `not_configured` or `no_private_repository` |
+| `GET /tenants/{slug}/github/app` | Member: the [GitHub App](github-app.md#http-contract) the organization speaks through |
+| `POST /tenants/{slug}/github/app/manifest` | `{owner, public?}` → what to send to GitHub for an App of its own. Step-up |
+| `DELETE /tenants/{slug}/github/app` | Forget its own App. Step-up |
 | `POST /tenants/{slug}/github/installation-url` | → `{install_url, expires_ms}`, for a browser session |
 
 ### Workers and queue
@@ -389,13 +393,14 @@ Platform admin.
 | `POST /admin/worker-enrollments` | `{pool, name?, lifetime_ms?, cpu_millis?, memory_bytes?, disk_bytes?, priority?}` → the `command` to paste, with a `secret` shown once. Step-up |
 | `DELETE /admin/worker-enrollments/{tok}` | Withdraw an unused one |
 
-The [GitHub App](github-app.md) is made in a browser:
+[GitHub Apps](github-app.md#http-contract) are made in a browser:
 
 | Route | |
 |---|---|
-| `GET /github/app` | Signed in: whether there is one, and its public facts |
-| `POST /github/app/manifest` | `{owner, public?}` → what to send to GitHub. Step-up |
-| `POST /github/app/conversion` | `{code, state, tenant?}` on the way back |
+| `GET /github/apps` | Every App and its organization |
+| `GET\|DELETE /github/app` | The shared one. `DELETE`: step-up |
+| `POST /github/app/manifest` | `{owner, public?}` → what to send to GitHub for a shared App. Step-up |
+| `POST /github/app/conversion` | `{code, state}` on the way back. Any session that started it |
 | `POST /github/app/installation` | `{installation_id, state, setup_action}`: connect an installation to an organization. Any session that started it |
 
 ### Health, versions and machines
@@ -404,10 +409,10 @@ Anybody.
 
 | Route | |
 |---|---|
-| `GET /health` | `{ok, github_sign_in}` |
+| `GET /health` | `{ok, github_sign_in}`; the second is about a shared App only |
 | `GET /ready` | [Ready or not](operate.md#is-it-healthy) |
 | `GET /version` | Signed in: version of the controller, its database and the worker protocol |
-| `POST /hooks/github` | GitHub's webhooks, checked by their signature |
+| `POST /hooks/github/{gha}` | The webhooks of one GitHub App, checked by their signature |
 | `POST /intake/{repo}` | A push to any other repository, with its [hook secret](intake.md#hook-secrets) |
 | `GET /worker/install.sh` | The [installer](workers.md#add-a-machine) |
 | `GET /worker/release` | The worker packages this controller hands out |
@@ -431,7 +436,7 @@ At the root of the deployment, not under `/api/v1`. Bodies are forms, and errors
 | `POST /oauth/revoke` | End an authorization by one of its tokens. Always `200` |
 | `POST /oauth/register` | Registration of MCP clients, [if allowed](mcp.md#which-clients-may-connect) |
 | `POST\|GET\|DELETE /mcp` | The [MCP server](mcp.md) |
-| `GET /auth/github/start?return_to` | Sign in with GitHub, for browsers |
+| `GET /auth/github/start?organization&return_to` | Sign in with GitHub, for browsers |
 | `GET /auth/github/callback?code&state` | |
 | `GET /auth/github/finish` | |
 

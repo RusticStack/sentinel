@@ -13,7 +13,9 @@ const config: NextConfig = {
   // Every page is personal and carries a nonce, so nothing may be prerendered or kept in a shared cache.
   cacheComponents: false,
   images: { unoptimized: true },
-  experimental: { goRoutes: true },
+  // It would write an AGENTS.md into the checkout.
+  agentRules: false,
+  experimental: { goRoutes: true, agentUpgrade: false },
   // In a deployment the reverse proxy makes this split; `next dev` stands alone.
   async rewrites() {
     if (process.env.NODE_ENV !== "development") return [];

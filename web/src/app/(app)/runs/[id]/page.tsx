@@ -3,11 +3,19 @@ import { notFound } from "next/navigation";
 import { cache } from "react";
 import { type RunDetails, runDetailsPath } from "@/api/aggregate";
 import type { RunSnapshot } from "@/api/types";
-import { RunView } from "@/features/runs/run-view";
-import { read, readAggregate, required } from "@/server/controller";
-import { Problem } from "@/ui/load";
-import { stateLabel } from "@/lib/states";
+import { RunView } from "@/components/run/run-view";
+import { TopBar } from "@/components/shell/top-bar";
+import { readExcerpt } from "@/features/runs/excerpt";
+import { failureGroups } from "@/features/runs/failures";
+import { titleOf } from "@/features/runs/names";
+import { slotsOf } from "@/features/runs/slots";
+import { readTail } from "@/features/runs/tail";
 import { shortId } from "@/lib/format";
+import { runsHref } from "@/lib/routes";
+import { stateLabel } from "@/lib/states";
+import { read, readAggregate, required } from "@/server/controller";
+import { late } from "@/server/late";
+import { Problem } from "@/components/page/load";
 
 /** Without `since` the controller answers at once, and with the version the browser goes on from. */
 const readRun = cache((id: string) => {
@@ -16,22 +24,27 @@ const readRun = cache((id: string) => {
 });
 
 export async function generateMetadata({ params }: PageProps<"/runs/[id]">): Promise<Metadata> {
-  const { id } = await params;
-  const run = await readRun(id);
-  return { title: run.ok ? `${stateLabel(run.value.run.state)}: run ${shortId(id).slice(4)}` : "Run" };
+  const run = await readRun((await params).id);
+  return { title: run.ok ? `${stateLabel(run.value.run.state)}: ${titleOf(run.value.run)}` : "Run" };
 }
 
 export default async function RunPage({ params }: PageProps<"/runs/[id]">) {
   const { id } = await params;
+  const details = late(readAggregate<RunDetails>(runDetailsPath(id)));
   const run = await readRun(id);
   if (!run.ok) {
     return (
-      <main id="main" className="mx-auto max-w-page px-4 lg:px-6 py-6">
-        <h1 className="mb-4 text-title">Run {shortId(id).slice(4)}</h1>
+      <>
+        <TopBar trail={[{ label: "Runs", href: runsHref() }]} page={shortId(id)} />
+        <h1 className="px-(--gutter) pt-5 pb-4 text-xl">Run {shortId(id).slice(4)}</h1>
         <Problem fault={run.error} what="this run" />
-      </main>
+      </>
     );
   }
-  // Not awaited: the run itself shows at once and its details stream in behind it.
-  return <RunView key={id} initial={run.value} details={readAggregate<RunDetails>(runDetailsPath(id))} />;
+  const reason = run.value.finished ? failureGroups(run.value.run.jobs)[0]?.reason : null;
+  const excerpt = reason ? late(readExcerpt(read, reason).then((lines) => ({ lines }))) : null;
+  const running = run.value.finished ? [] : slotsOf(run.value.run.jobs, []).flatMap((slot) => run.value.run.jobs.find((job) => job.id === slot)?.attempt ?? []);
+  // What is late here the browser reads for itself: it has a place, and is out of date when it comes.
+  const tails = running.length ? (await late(Promise.all(running.map(async (attempt) => [attempt, await readTail(read, attempt)] as const)))).now : null;
+  return <RunView key={id} initial={run.value} tails={Object.fromEntries(tails ?? [])} details={await details} excerpt={excerpt && reason ? { ...(await excerpt), of: reason.attempt } : null} />;
 }

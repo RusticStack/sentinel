@@ -135,7 +135,7 @@ pub fn run_context(args: ContextArgs) -> Result<(), client::Error> {
 
 fn quick_agent() -> ureq::Agent {
     ureq::Agent::new_with_config(
-        ureq::Agent::config_builder()
+        crate::client::agent_config()
             .http_status_as_error(false)
             .max_redirects(0)
             .timeout_global(Some(QUICK))

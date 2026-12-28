@@ -1,69 +1,77 @@
-@import "tailwindcss";
+/* UI SDK's own few rules come first, so that every class wins over them. */
+@import "@ui-sdk/core/layer.css";
+@import "tailwindcss" source("..");
+@import "./legacy.css";
 
 /*
- * One set of tokens for both themes: every colour names its job and carries its light and its dark value. Chrome is
- * without hue, so that the only colours on a page are the ones that say how a run is doing.
- * `test/unit/contrast.test.ts` measures the pairs below.
+ * The tokens. A colour carries its light and its dark value in one place, and `color-scheme` chooses: the reader's
+ * system does, until the theme cookie puts `light` or `dark` on the document. `test/unit/contrast.test.ts` measures
+ * the pairs that are put on each other.
  */
-@theme {
-  --color-*: initial;
-  --color-transparent: transparent;
-  --color-current: currentColor;
-
-  --color-ground: light-dark(#ffffff, #161616);
-  --color-surface: light-dark(#f4f4f4, #1f1f1f);
-  --color-raised: light-dark(#e8e8e8, #2c2c2c);
-  /* Between things: decoration, never the only sign of a control. */
-  --color-line: light-dark(#d9d9d9, #363636);
-  /* Around controls. */
-  --color-edge: light-dark(#858585, #7c7c7c);
-  --color-ink: light-dark(#191919, #ededed);
-  --color-quiet: light-dark(#565656, #adadad);
-  /* Text on an ink fill. */
-  --color-on-ink: light-dark(#ffffff, #161616);
-
-  --color-pass: light-dark(#0f7038, #56c78a);
-  --color-fail: light-dark(#bb241a, #ff8a7c);
-  --color-busy: light-dark(#1c5bc4, #82b1ff);
-  --color-warn: light-dark(#845300, #e3b04f);
-  --color-idle: light-dark(#5e5e5e, #a6a6a6);
-
-  --color-pass-wash: light-dark(#e3f3e9, #15301f);
-  --color-fail-wash: light-dark(#fce9e7, #3d1b17);
-  --color-busy-wash: light-dark(#e5eefc, #18294a);
-  --color-warn-wash: light-dark(#f8edd7, #352710);
-
-  --font-sans: var(--font-atkinson), "Segoe UI", system-ui, sans-serif;
-  --font-mono: ui-monospace, "Cascadia Mono", "SF Mono", Menlo, Consolas, "DejaVu Sans Mono", monospace;
-
-  --text-*: initial;
-  --text-small: 0.8125rem;
-  --text-small--line-height: 1.5;
-  --text-body: 0.9375rem;
-  --text-body--line-height: 1.5;
-  --text-lead: 1.125rem;
-  --text-lead--line-height: 1.35;
-  --text-lead--font-weight: 650;
-  --text-title: 1.5rem;
-  --text-title--line-height: 1.2;
-  --text-title--font-weight: 700;
-  --text-title--letter-spacing: -0.01em;
-
-  --radius-*: initial;
-  --radius-control: 0.25rem;
-  --radius-panel: 0.375rem;
-
-  --container-page: 90rem;
-
-  --breakpoint-*: initial;
-  --breakpoint-sm: 36rem;
-  --breakpoint-md: 48rem;
-  --breakpoint-lg: 64rem;
-}
-
 :root {
   color-scheme: light dark;
-  scroll-padding-block-start: 4rem;
+  --radius: 0.375rem;
+  /* The page's inner edge, and where something sticks under the top bar. */
+  --gutter: 1rem;
+  --sticky-top: 3rem;
+
+  --frame: light-dark(oklch(0.956 0.003 255), oklch(0.142 0.004 255));
+  --background: light-dark(oklch(0.994 0.0008 255), oklch(0.178 0.005 255));
+  --well: light-dark(oklch(0.968 0.002 255), oklch(0.152 0.004 255));
+  --card: light-dark(oklch(1 0 0), oklch(0.208 0.006 255));
+  --popover: light-dark(oklch(1 0 0), oklch(0.226 0.007 255));
+  --muted: light-dark(oklch(0.962 0.002 255), oklch(0.215 0.006 255));
+  --accent: light-dark(oklch(0.932 0.004 255), oklch(0.255 0.008 255));
+  --secondary: light-dark(oklch(0.925 0.004 255), oklch(0.272 0.008 255));
+
+  --border: light-dark(oklch(0.9 0.004 255), oklch(0.27 0.007 255));
+  --line-strong: light-dark(oklch(0.78 0.006 255), oklch(0.4 0.009 255));
+  --input: light-dark(oklch(0.62 0.01 255), oklch(0.51 0.01 255));
+  --ring: light-dark(oklch(0.55 0.112 235), oklch(0.72 0.125 228));
+
+  --foreground: light-dark(oklch(0.21 0.006 255), oklch(0.955 0.002 255));
+  --muted-foreground: light-dark(oklch(0.42 0.009 255), oklch(0.765 0.007 255));
+  --faint-foreground: light-dark(oklch(0.505 0.01 255), oklch(0.665 0.009 255));
+  --primary: light-dark(oklch(0.23 0.006 255), oklch(0.945 0.002 255));
+  --primary-foreground: light-dark(oklch(0.99 0 0), oklch(0.19 0.005 255));
+
+  --trace: light-dark(oklch(0.62 0.01 255), oklch(0.53 0.01 255));
+  --trace-dim: light-dark(oklch(0.82 0.007 255), oklch(0.36 0.008 255));
+  --live: light-dark(oklch(0.51 0.11 237), oklch(0.79 0.128 226));
+  --live-tint: light-dark(oklch(0.952 0.024 230), oklch(0.245 0.036 232));
+  --pass: light-dark(oklch(0.49 0.108 156), oklch(0.76 0.12 158));
+  --pass-tint: light-dark(oklch(0.955 0.028 158), oklch(0.235 0.03 160));
+  --fail: light-dark(oklch(0.478 0.196 25), oklch(0.705 0.185 23));
+  --fail-tint: light-dark(oklch(0.955 0.022 18), oklch(0.232 0.042 20));
+  --fail-line: light-dark(oklch(0.885 0.05 22), oklch(0.35 0.075 22));
+  --on-fail: light-dark(oklch(0.99 0.005 20), oklch(0.17 0.03 20));
+  --warn: light-dark(oklch(0.52 0.108 72), oklch(0.82 0.13 82));
+  --warn-tint: light-dark(oklch(0.955 0.036 85), oklch(0.245 0.035 80));
+
+  --log: light-dark(oklch(0.32 0.007 255), oklch(0.85 0.004 255));
+  --ansi-red: light-dark(oklch(0.52 0.2 25), oklch(0.71 0.18 23));
+  --ansi-green: light-dark(oklch(0.48 0.11 155), oklch(0.77 0.12 155));
+  --ansi-yellow: light-dark(oklch(0.51 0.11 72), oklch(0.83 0.12 85));
+  --ansi-blue: light-dark(oklch(0.49 0.14 262), oklch(0.73 0.12 258));
+  --ansi-magenta: light-dark(oklch(0.49 0.17 325), oklch(0.75 0.14 322));
+  --ansi-cyan: light-dark(oklch(0.49 0.082 210), oklch(0.79 0.09 205));
+
+  /* Behind a dialog. */
+  --scrim: light-dark(oklch(0.2 0.01 255 / 30%), oklch(0 0 0 / 55%));
+  --shadow-overlay: 0 0 0 1px oklch(0.2 0.01 255 / 9%), 0 12px 32px -8px oklch(0.2 0.01 255 / 22%), 0 2px 6px oklch(0.2 0.01 255 / 7%);
+
+  /* The names shadcn/ui parts expect. */
+  --card-foreground: var(--foreground);
+  --popover-foreground: var(--foreground);
+  --secondary-foreground: var(--foreground);
+  --accent-foreground: var(--foreground);
+  --destructive: var(--fail);
+  --sidebar: var(--frame);
+  --sidebar-foreground: var(--muted-foreground);
+  --sidebar-accent: var(--accent);
+  --sidebar-accent-foreground: var(--foreground);
+  --sidebar-border: var(--border);
+  --sidebar-ring: var(--ring);
 }
 :root.light {
   color-scheme: light;
@@ -71,14 +79,166 @@
 :root.dark {
   color-scheme: dark;
 }
+@media (width >= 48rem) {
+  :root {
+    --gutter: 1.25rem;
+    --sticky-top: 3.5rem;
+  }
+}
+@media (prefers-contrast: more) {
+  :root {
+    --border: var(--line-strong);
+    --faint-foreground: var(--muted-foreground);
+  }
+}
+
+/* For what `light-dark()` cannot say. A colour never needs it. */
+@custom-variant dark {
+  &:where(.dark, .dark *) {
+    @slot;
+  }
+  @media (prefers-color-scheme: dark) {
+    &:where(:root:not(.light, .dark), :root:not(.light, .dark) *) {
+      @slot;
+    }
+  }
+}
+:root {
+  @variant dark {
+    --shadow-overlay: 0 0 0 1px oklch(1 0 0 / 9%), 0 16px 40px -8px oklch(0 0 0 / 60%), 0 2px 8px oklch(0 0 0 / 35%);
+  }
+}
+
+/* Tailwind's own palette, sizes and corners are gone: a class that is not made of a token does not exist. */
+@theme inline {
+  --color-*: initial;
+  --color-transparent: transparent;
+  --color-current: currentColor;
+  --color-frame: var(--frame);
+  --color-background: var(--background);
+  --color-well: var(--well);
+  --color-card: var(--card);
+  --color-popover: var(--popover);
+  --color-muted: var(--muted);
+  --color-accent: var(--accent);
+  --color-secondary: var(--secondary);
+  --color-border: var(--border);
+  --color-line-strong: var(--line-strong);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
+  --color-foreground: var(--foreground);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-faint: var(--faint-foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-trace: var(--trace);
+  --color-trace-dim: var(--trace-dim);
+  --color-live: var(--live);
+  --color-live-tint: var(--live-tint);
+  --color-pass: var(--pass);
+  --color-pass-tint: var(--pass-tint);
+  --color-fail: var(--fail);
+  --color-fail-tint: var(--fail-tint);
+  --color-fail-line: var(--fail-line);
+  --color-on-fail: var(--on-fail);
+  --color-warn: var(--warn);
+  --color-warn-tint: var(--warn-tint);
+  --color-log: var(--log);
+  --color-ansi-red: var(--ansi-red);
+  --color-ansi-green: var(--ansi-green);
+  --color-ansi-yellow: var(--ansi-yellow);
+  --color-ansi-blue: var(--ansi-blue);
+  --color-ansi-magenta: var(--ansi-magenta);
+  --color-ansi-cyan: var(--ansi-cyan);
+  --color-scrim: var(--scrim);
+  --color-card-foreground: var(--card-foreground);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-destructive: var(--destructive);
+  --color-sidebar: var(--sidebar);
+  --color-sidebar-foreground: var(--sidebar-foreground);
+  --color-sidebar-accent: var(--sidebar-accent);
+  --color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
+  --color-sidebar-border: var(--sidebar-border);
+  --color-sidebar-ring: var(--sidebar-ring);
+
+  /* The extended ranges stand first: their files are only fetched for a character in them, and a family's own
+     fallback would otherwise answer for it. */
+  --font-sans: var(--font-inter-ext), var(--font-inter), ui-sans-serif, system-ui, sans-serif;
+  --font-mono: var(--font-geist-mono-ext), var(--font-geist-mono), ui-monospace, "Cascadia Mono", Menlo, monospace;
+
+  --shadow-*: initial;
+  --shadow-overlay: var(--shadow-overlay);
+
+  /* Marks and bars; controls, code and chips; the page panel, dialogs and menus. */
+  --radius-*: initial;
+  --radius-sm: 0.125rem;
+  --radius-md: var(--radius);
+  --radius-lg: 0.625rem;
+}
+
+@theme {
+  --text-*: initial;
+  --text-2xs: 0.75rem;
+  --text-2xs--line-height: 1rem;
+  --text-xs: 0.8125rem;
+  --text-xs--line-height: 1.125rem;
+  --text-sm: 0.875rem;
+  --text-sm--line-height: 1.25rem;
+  --text-base: 1rem;
+  --text-base--line-height: 1.5rem;
+  --text-base--font-weight: 500;
+  --text-base--letter-spacing: -0.006em;
+  --text-lg: 1.125rem;
+  --text-lg--line-height: 1.625rem;
+  --text-lg--font-weight: 500;
+  --text-lg--letter-spacing: -0.012em;
+  --text-xl: 1.375rem;
+  --text-xl--line-height: 1.75rem;
+  --text-xl--font-weight: 500;
+  --text-xl--letter-spacing: -0.017em;
+
+  --default-transition-duration: 100ms;
+  --default-transition-timing-function: linear;
+  --ease-*: initial;
+  --ease-out: cubic-bezier(0.2, 0, 0, 1);
+}
+
+/* What stands in the sidebar while it shows icons only: collapsed, or in a window too narrow for its words. */
+@custom-variant rail {
+  @media (48rem <= width < 64rem) {
+    .sidebar & {
+      @slot;
+    }
+  }
+  @media (width >= 64rem) {
+    [data-sidebar="collapsed"] .sidebar & {
+      @slot;
+    }
+  }
+}
 
 @layer base {
-  body {
-    @apply bg-ground font-sans text-body text-ink antialiased;
+  * {
+    border-color: var(--border);
+  }
+  html {
+    scroll-padding-block: 7rem 5rem;
+    font-feature-settings: "cv05", "ss03";
     font-variant-numeric: tabular-nums;
   }
+  body {
+    @apply bg-background font-sans text-sm text-foreground antialiased;
+  }
+  code,
+  kbd,
+  pre,
+  samp {
+    font-feature-settings: normal;
+  }
   :focus-visible {
-    outline: 2px solid var(--color-ink);
+    outline: 2px solid var(--ring);
     outline-offset: 2px;
   }
   a {
@@ -93,8 +253,7 @@
     text-wrap: pretty;
   }
   ::selection {
-    background: var(--color-ink);
-    color: var(--color-on-ink);
+    background: color-mix(in oklab, var(--live) 30%, transparent);
   }
   button,
   summary {
@@ -104,255 +263,162 @@
   [aria-disabled="true"] {
     cursor: not-allowed;
   }
-  dialog::backdrop {
-    background: rgb(0 0 0 / 0.5);
+}
+
+/*
+ * Time. A running thing is one linear animation of `transform`, which costs the main thread nothing: it lasts as long
+ * as the axis (`--span`) and has a negative delay for the time already gone (`--spent`).
+ */
+@keyframes time-grow {
+  from {
+    transform: scaleX(0);
+  }
+}
+@keyframes time-travel {
+  to {
+    transform: translateX(100%);
+  }
+}
+@keyframes prepare {
+  to {
+    transform: rotate(360deg);
+  }
+}
+@keyframes arrive {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+}
+@utility time-grow {
+  transform-origin: 0 50%;
+  animation: time-grow var(--span) linear var(--spent) both;
+}
+@utility time-travel {
+  animation: time-travel var(--span) linear var(--spent) both;
+}
+@utility prepare {
+  transform-origin: 50% 50%;
+  animation: prepare 2.4s linear infinite;
+}
+/* A new row, log line or panel content. */
+@utility arrive {
+  animation: arrive 180ms var(--ease-out) both;
+}
+/* Stopped before its end. */
+@utility hatch {
+  background-image: repeating-linear-gradient(135deg, var(--trace) 0 1px, transparent 1px 3px);
+}
+/* Waited for a worker. */
+@utility dotted-line {
+  background: linear-gradient(90deg, var(--trace) 0 2px, transparent 2px) 0 50% / 4px 1px repeat-x;
+}
+/* Around everything that has lost its connection: time that nobody reports does not pass. */
+[data-stale] :is(.time-grow, .time-travel, .prepare) {
+  animation-play-state: paused;
+}
+@media (prefers-reduced-motion: reduce) {
+  .time-grow,
+  .time-travel {
+    animation-timing-function: steps(120, jump-none);
+  }
+  .prepare,
+  .arrive {
+    animation: none;
+  }
+  *,
+  ::before,
+  ::after {
+    transition-duration: 1ms !important;
   }
 }
 
-/* A control: 32 px high with a pointer, 40 px under a finger, and its text never under 16 px where iOS would zoom. */
-@utility control {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 0.375rem;
-  min-height: 2rem;
-  padding-inline: 0.75rem;
-  border: 1px solid var(--color-edge);
-  border-radius: var(--radius-control);
-  background: var(--color-ground);
-  white-space: nowrap;
-  @media (pointer: coarse) {
-    min-height: 2.5rem;
-  }
+/*
+ * The frame. The page scrolls as a document, so that finding in it, going back to a place and phones work as anywhere,
+ * under a fixed hole with round corners that paints everything around itself.
+ */
+.shell {
+  --sidebar-width: 0px;
 }
-@utility field {
-  width: 100%;
-  min-height: 2rem;
-  padding: 0.25rem 0.5rem;
-  border: 1px solid var(--color-edge);
-  border-radius: var(--radius-control);
-  background: var(--color-ground);
-  font-size: 1rem;
-  &::placeholder {
-    color: var(--color-quiet);
-  }
-  &[aria-invalid="true"] {
-    border-color: var(--color-fail);
-  }
-  @media (pointer: coarse) {
-    min-height: 2.5rem;
-  }
-  @media (min-width: 48rem) and (pointer: fine) {
-    font-size: var(--text-body);
-  }
-}
-
-/* The log. Row height comes from `line-height`, which the view reads, so it follows the reader's font size. */
-.log-port {
-  --ansi-dim: var(--color-quiet);
-  position: relative;
-  overflow: auto;
-  overflow-anchor: none;
-  overscroll-behavior: contain;
-  font-family: var(--font-mono);
-  font-size: 0.75rem;
-  line-height: 1.125rem;
-  contain: strict;
-}
-.log-space {
-  position: relative;
-  min-width: 100%;
-  width: max-content;
-}
-.log-row {
-  position: absolute;
-  inset-block-start: 0;
-  inset-inline-start: 0;
-  display: flex;
-  min-width: 100%;
-  height: 1.125rem;
-  white-space: pre;
-  tab-size: 8;
-}
-.log-row:hover {
-  background: var(--color-surface);
-}
-.log-number {
-  position: sticky;
-  inset-inline-start: 0;
-  flex: none;
-  width: 4.25rem;
-  padding-inline-end: 0.75rem;
-  text-align: end;
-  color: var(--color-quiet);
-  background: var(--color-ground);
-  user-select: none;
-}
-.log-number[href]:hover {
-  color: var(--color-ink);
-  text-decoration: underline;
-}
-.log-text {
-  flex: none;
-  padding-inline-end: 1rem;
-}
-.log-stderr .log-number {
-  box-shadow: inset -3px 0 var(--color-edge);
-}
-.log-step {
-  font-family: var(--font-sans);
-  font-weight: 650;
-  background: var(--color-surface);
-  .log-number {
-    background: var(--color-surface);
-  }
-  .log-text {
-    position: sticky;
-    inset-inline-start: 4.25rem;
-  }
-}
-.log-gap .log-text,
-.log-more {
-  color: var(--color-warn);
-}
-.log-selected,
-.log-selected:hover,
-.log-selected .log-number {
-  background: var(--color-raised);
-}
-.log-selected .log-number {
-  color: var(--color-ink);
-  font-weight: 700;
-}
-.log-row mark {
-  background: var(--color-ink);
-  color: var(--color-on-ink);
-}
-.ansi-red {
-  color: var(--color-fail);
-}
-.ansi-green {
-  color: var(--color-pass);
-}
-.ansi-yellow {
-  color: var(--color-warn);
-}
-.ansi-blue,
-.ansi-cyan {
-  color: var(--color-busy);
-}
-.ansi-magenta {
-  color: light-dark(#8b2f9b, #dc97e8);
-}
-.ansi-black,
-.ansi-dim {
-  color: var(--color-quiet);
-}
-.ansi-bold {
-  font-weight: 700;
-}
-
-/* A table that turns into one labelled list per row where its own space, not the window, is too narrow for columns. */
-.rows-box {
-  container-type: inline-size;
-}
-.rows {
-  width: 100%;
-  border-collapse: collapse;
-  text-align: start;
-  thead {
-    font-size: var(--text-small);
-    line-height: 1.5;
-    color: var(--color-quiet);
-  }
-  tr {
-    border-block-end: 1px solid var(--color-line);
-  }
-  thead tr {
-    border-color: var(--color-edge);
-  }
-  th,
-  td {
-    padding-block: 0.4375rem;
-    padding-inline: 0 1rem;
-    vertical-align: top;
-    text-align: start;
-    font-weight: 400;
-    overflow-wrap: break-word;
-  }
-  thead th {
-    font-weight: 600;
-    white-space: nowrap;
-  }
-  tr > :last-child {
-    padding-inline-end: 0;
-  }
-  .rows-number {
-    text-align: end;
-    white-space: nowrap;
-  }
-  .rows-number + :not(.rows-number) {
-    padding-inline-start: 1rem;
-  }
-  /* Buttons are taller than a line of text; they may not make the row taller than its text needs. */
-  .rows-actions {
-    width: 1px;
-    text-align: end;
-    white-space: nowrap;
-    .control {
-      margin-block: -0.25rem;
-    }
-  }
-}
-.rows-label {
+.shell-frame {
   display: none;
 }
-/* Long names give way before the columns beside them do. */
-.rows:not(.rows-tight) tbody th {
-  overflow-wrap: anywhere;
-}
-@container (width < 42rem) {
-  .rows:not(.rows-tight) {
-    &,
-    tbody,
-    tr,
-    td,
-    th {
-      display: block;
-    }
-    thead {
-      position: absolute;
-      width: 1px;
-      height: 1px;
-      overflow: hidden;
-      clip-path: inset(50%);
-    }
-    tbody tr {
-      padding-block: 0.625rem;
-    }
-    tbody :is(td, th) {
-      width: auto;
-      padding: 0.125rem 0;
-      text-align: start;
-      white-space: normal;
-      &:empty {
-        display: none;
-      }
-      &:has(> .rows-label) {
-        display: grid;
-        grid-template-columns: 7rem minmax(0, 1fr);
-        gap: 0.75rem;
-      }
-    }
-    .rows-label {
-      display: block;
-      color: var(--color-quiet);
-    }
-    .rows-actions {
-      padding-block-start: 0.5rem;
-      .control {
-        margin-block: 0;
-      }
-    }
+@media (width >= 48rem) {
+  .shell {
+    --sidebar-width: 3rem;
   }
+  .shell-frame {
+    position: fixed;
+    inset: 0.5rem 0.5rem 0.5rem var(--sidebar-width);
+    z-index: 30;
+    display: block;
+    border-radius: var(--radius-lg);
+    box-shadow:
+      0 0 0 100vmax var(--frame),
+      inset 0 0 0 1px var(--border);
+    pointer-events: none;
+  }
+}
+@media (width >= 64rem) {
+  .shell:not([data-sidebar="collapsed"]) {
+    --sidebar-width: 14.5rem;
+  }
+}
+/* A page that takes longer than a moment to come. */
+@keyframes going {
+  from {
+    transform: scaleX(0);
+  }
+  30% {
+    transform: scaleX(0.55);
+  }
+  to {
+    transform: scaleX(0.94);
+  }
+}
+@utility going {
+  transform-origin: 0 50%;
+  animation: going 8s var(--ease-out) 300ms both;
+}
+
+::highlight(log-hit) {
+  background-color: color-mix(in oklab, var(--warn) 32%, transparent);
+}
+::highlight(log-current) {
+  background-color: var(--warn);
+  color: var(--background);
+}
+
+/* The names of the pages that are not rebuilt yet, on the new tokens. Goes with `legacy.css` and `src/ui`; it cannot
+   stand there, because the resets above would empty it. */
+@theme inline {
+  --color-ground: var(--background);
+  --color-surface: var(--well);
+  --color-raised: var(--accent);
+  --color-line: var(--border);
+  --color-edge: var(--input);
+  --color-ink: var(--foreground);
+  --color-quiet: var(--muted-foreground);
+  --color-on-ink: var(--primary-foreground);
+  --color-busy: var(--live);
+  --color-idle: var(--muted-foreground);
+  --color-pass-wash: var(--pass-tint);
+  --color-fail-wash: var(--fail-tint);
+  --color-busy-wash: var(--live-tint);
+  --color-warn-wash: var(--warn-tint);
+
+  --text-small: 0.8125rem;
+  --text-small--line-height: 1.5;
+  --text-body: 0.875rem;
+  --text-body--line-height: 1.45;
+  --text-lead: 1rem;
+  --text-lead--line-height: 1.5;
+  --text-lead--font-weight: 500;
+  --text-title: 1.375rem;
+  --text-title--line-height: 1.75rem;
+  --text-title--font-weight: 500;
+
+  --radius-control: 0.375rem;
+  --radius-panel: 0.375rem;
+  --container-page: 90rem;
 }

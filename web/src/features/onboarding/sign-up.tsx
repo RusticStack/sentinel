@@ -1,12 +1,15 @@
 "use client";
 import { explain, postPublic } from "@/api/browser";
 import type { Accepted, Delivery } from "@/api/types";
+import { BusyButton } from "@/components/form/busy-button";
+import { Field } from "@/components/form/field";
+import { FormProblem } from "@/components/form/form-problem";
+import { NewPassword } from "@/components/form/password";
+import { useForm } from "@/components/form/use-form";
+import { Input } from "@/components/ui/input";
 import { emailProblem } from "@/lib/fields";
 import { tooMany } from "@/lib/format";
 import { passwordProblem } from "@/lib/password";
-import { Button } from "@/ui/button";
-import { Field } from "@/ui/field";
-import { FormProblem, NewPassword, useForm } from "@/ui/form";
 
 export interface SignedUp {
   email: string;
@@ -16,7 +19,8 @@ export interface SignedUp {
 const REFUSED: Record<string, string> = {
   registration_closed: "This deployment takes no new accounts. If you already have one, sign in.",
   invitation_required: "You need an invitation to create an account here. Ask an administrator to invite your address, then open the link in the invitation.",
-  invitation_unusable: "This invitation cannot be used any more, or it was sent to another address. Ask whoever invited you for a new one.",};
+  invitation_unusable: "This invitation cannot be used any more, or it was sent to another address. Ask whoever invited you for a new one.",
+};
 
 export function SignUp({ invitation, onDone }: { invitation?: string; onDone: (result: SignedUp) => void }) {
   const { form, busy, problems } = useForm(async ({ email = "", display_name = "", password = "" }) => {
@@ -35,18 +39,18 @@ export function SignUp({ invitation, onDone }: { invitation?: string; onDone: (r
     return { form: REFUSED[error.details?.reason ?? ""] ?? explain(error) };
   });
   return (
-    <form {...form} className="space-y-4">
+    <form {...form} className="flex flex-col gap-4">
       <Field label="Email address" error={problems.email}>
-        {(wiring) => <input {...wiring} name="email" type="email" autoComplete="email" autoCapitalize="none" spellCheck={false} className="field" />}
+        {(wiring) => <Input large {...wiring} name="email" type="email" autoComplete="email" autoCapitalize="none" spellCheck={false} />}
       </Field>
       <Field label="Your name" hint="Optional. Others in your organizations see it.">
-        {(wiring) => <input {...wiring} name="display_name" autoComplete="name" maxLength={128} className="field" />}
+        {(wiring) => <Input large {...wiring} name="display_name" autoComplete="name" maxLength={128} />}
       </Field>
       <NewPassword label="Password" name="password" error={problems.password} />
       <FormProblem>{problems.form}</FormProblem>
-      <Button type="submit" look="primary" busy={busy} className="w-full">
+      <BusyButton type="submit" variant="primary" size="lg" busy={busy} className="mt-1 w-full">
         {busy ? "Creating the account…" : "Create account"}
-      </Button>
+      </BusyButton>
     </form>
   );
 }

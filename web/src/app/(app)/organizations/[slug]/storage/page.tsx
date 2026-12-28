@@ -1,79 +1,141 @@
 import type { Metadata } from "next";
+import { cache } from "react";
 import type { PlatformStorage, Storage, StorageClasses, StorageItem, StorageLimits } from "@/api/administration";
+import { WithRail } from "@/components/page/layouts";
+import { Load, Problem } from "@/components/page/load";
+import { Fact, Facts, Section } from "@/components/page/section";
+import { TableSkeleton } from "@/components/table/skeleton";
+import { buttonVariants } from "@/components/ui/button";
+import { TriangleAlertIcon } from "@/components/ui/icons";
+import { Link } from "@/components/ui/link";
+import { OrganizationPage } from "@/features/organization/page";
 import { LimitsForm } from "@/features/storage/limits-form";
+import { Parts, StorageByRepository } from "@/features/storage/repositories";
 import { Trend } from "@/features/storage/trend";
 import { days } from "@/lib/amounts";
 import { bytes, count, utc } from "@/lib/format";
 import { organizationHref } from "@/lib/places";
 import { read, required } from "@/server/controller";
 import { organization, repositoryPath, standing, tenantPath } from "@/server/organizations";
-import { Link } from "@/ui/link";
-import { Load } from "@/ui/load";
-import { Meter } from "@/ui/meter";
-import { Fact, Facts, Nothing, Part } from "@/ui/page";
-import { StateMark } from "@/ui/state";
-import { Actions, Cell, Name, Row, Table } from "@/ui/table";
 
 export const metadata: Metadata = { title: "Storage" };
 
+/** Artifacts named in the rail. */
+const NAMED = 5;
+
 const CLASSES: Record<Exclude<keyof StorageClasses, "counted">, { label: string; hint: string }> = {
   artifacts: { label: "Artifacts", hint: "Files that runs stored." },
-  uploads: { label: "Uploads", hint: "Files that belong to no artifact yet." },
   logs: { label: "Logs", hint: "What jobs printed." },
-  remote_cache: { label: "Shared caches", hint: "Copies of caches that workers fetch from each other." },
-  worker_cache: { label: "Caches on workers", hint: "On the machines of this organization's own pools." },
+  uploads: { label: "Unfinished uploads", hint: "Files that belong to no artifact yet." },
+  remote_cache: { label: "Shared caches", hint: "Copies that workers fetch from each other." },
+  worker_cache: { label: "Caches on workers", hint: "On the machines of its own pools." },
 };
+
+/** The bar and the heading ask for the same. */
+const storageOf = cache((slug: string) => read<Storage>(`${tenantPath(slug)}/storage`));
+const stored = ({ classes }: Storage) => classes.artifacts + classes.uploads + classes.logs;
 
 export default async function StoragePage({ params, searchParams }: PageProps<"/organizations/[slug]/storage">) {
   const [{ slug }, { edit }] = await Promise.all([params, searchParams]);
+  const one = typeof edit === "string" && edit ? edit : null;
+  return (
+    <OrganizationPage
+      slug={slug}
+      section="storage"
+      title={one ? `Limits of ${one}` : "Storage"}
+      facts={one ? "They can only be lower than the organization's." : <Kept slug={slug} />}
+      actions={
+        one ? (
+          <Link href={organizationHref(slug, "storage")} className={buttonVariants({ size: "sm" })}>
+            All storage
+          </Link>
+        ) : null
+      }
+      skeleton={<TableSkeleton label="Reading the storage" rows={8} columns={4} />}
+    >
+      {one ? <OfRepository slug={slug} name={one} /> : <OfAll slug={slug} />}
+    </OrganizationPage>
+  );
+}
+
+async function Kept({ slug }: { slug: string }) {
+  const found = await storageOf(slug);
+  if (!found.ok) return null;
+  const { log_retention_ms, artifact_retention_ms } = found.value.effective;
+  return `Logs are kept ${days(log_retention_ms)}, artifacts at most ${days(artifact_retention_ms)}.`;
+}
+
+async function OfRepository({ slug, name }: { slug: string; name: string }) {
+  const storage = await required(await storageOf(slug));
+  return (
+    <Load of={storage} what={`the storage of ${name}`} needs={`It takes the role administrator in ${slug}.`}>
+      {({ repos, effective }) => {
+        const repo = repos.find((each) => each.name === name);
+        if (!repo) return <Problem fault={{ status: 404, code: "not_found", message: `${slug} has no repository called ${name}.` }} what="its limits" />;
+        const { artifact_bytes, log_bytes } = repo.usage;
+        return (
+          <WithRail
+            rail={
+              <Section title="Stored now">
+                <Facts>
+                  <Fact label="Artifacts">{bytes(artifact_bytes)}</Fact>
+                  <Fact label="Logs">{bytes(log_bytes)}</Fact>
+                  <Fact label="Together">{bytes(artifact_bytes + log_bytes)}</Fact>
+                </Facts>
+              </Section>
+            }
+          >
+            <div className="-mt-px">
+              <LimitsForm key={JSON.stringify(repo.policy)} path={`${repositoryPath(slug, name)}/storage`} subject={name} policy={repo.policy} above={effective} effective={repo.effective} repository />
+            </div>
+          </WithRail>
+        );
+      }}
+    </Load>
+  );
+}
+
+async function OfAll({ slug }: { slug: string }) {
   const { platform } = await standing(slug);
   const [storage, defaults, found] = await Promise.all([
-    read<Storage>(`${tenantPath(slug)}/storage`).then(required),
+    storageOf(slug).then(required),
     // Only the platform sets an organization's own limits, and only it can read what they fall back to.
     platform ? read<PlatformStorage>("/api/v1/admin/storage") : null,
     organization(slug),
   ]);
   const personal = found.ok && found.value.kind === "personal";
   return (
-    <Load of={storage} what={`the storage of ${slug}`}>
-      {(value) => {
-        const edited = value.repos.find(({ name }) => name === edit);
-        return (
-          <>
-            {edited ? (
-              <Part
-                title={`Limits of ${edited.name}`}
-                lead="They can only be lower than the organization's."
-                action={
-                  <Link href={organizationHref(slug, "storage")} className="underline">
-                    Back to all of {slug}
-                  </Link>
-                }
-              >
-                <LimitsForm key={JSON.stringify(edited.policy)} path={`${repositoryPath(slug, edited.name)}/storage`} subject={edited.name} policy={edited.policy} above={value.effective} repository />
-              </Part>
-            ) : (
+    <Load of={storage} what={`the storage of ${slug}`} needs={`It takes the role administrator in ${slug}.`}>
+      {(value) => (
+        <>
+          <Used storage={value} />
+          <WithRail
+            rail={
               <>
-                <Used storage={value} />
-                <Part title="By day">
+                <Section title={value.trend.length > 1 ? `The last ${value.trend.length} days` : "By day"}>
                   <Trend days={value.trend} />
-                </Part>
-                <Leaving storage={value} />
+                </Section>
+                <Kinds storage={value} />
+                <Leaving expiring={value.expiring} />
+                <Largest items={value.largest} />
               </>
-            )}
-            <Repositories slug={slug} storage={value} />
-            {defaults && !edited ? (
-              <Part title={`Limits of ${slug}`} lead="Only administrators of the platform can change these.">
+            }
+          >
+            <Section title="Repositories" aside={value.repos.length ? <Parts /> : null}>
+              {value.repos.length ? <StorageByRepository slug={slug} repos={value.repos} /> : <p className="px-(--gutter) pb-5 text-muted-foreground">There is no repository yet.</p>}
+            </Section>
+            <Section title={`Limits of ${slug}`} className="border-t-0!">
+              {defaults ? (
                 <Load of={defaults} what="the platform's own limits">
-                  {(all) => (
-                    <LimitsForm key={JSON.stringify(value.policy)} path={`/api/v1/admin/tenants/${encodeURIComponent(slug)}/storage`} subject={slug} policy={value.policy} above={limitsOf(all, personal)} />
-                  )}
+                  {(all) => <LimitsForm key={JSON.stringify(value.policy)} path={`/api/v1/admin/tenants/${encodeURIComponent(slug)}/storage`} subject={slug} policy={value.policy} above={limitsOf(all, personal)} effective={value.effective} />}
                 </Load>
-              </Part>
-            ) : null}
-          </>
-        );
-      }}
+              ) : (
+                <OwnLimits limits={value.effective} />
+              )}
+            </Section>
+          </WithRail>
+        </>
+      )}
     </Load>
   );
 }
@@ -87,127 +149,106 @@ const limitsOf = (all: PlatformStorage, personal: boolean): StorageLimits => ({
   hard_percent: all.hard_percent,
 });
 
+/** For an administrator of the organization, who cannot change them. */
+const OwnLimits = ({ limits }: { limits: StorageLimits }) => (
+  <div className="max-w-120">
+    <Facts>
+      <Fact label="Most it may store">{limits.tenant_quota_bytes ? bytes(limits.tenant_quota_bytes) : "No limit"}</Fact>
+      <Fact label="Logs are kept">{days(limits.log_retention_ms)}</Fact>
+      <Fact label="Artifacts are kept">at most {days(limits.artifact_retention_ms)}</Fact>
+      <Fact label="Administrators are warned at">{limits.soft_percent}%</Fact>
+      <Fact label="Artifacts are refused at">{limits.hard_percent}%</Fact>
+    </Facts>
+    <p className="px-(--gutter) pb-5 text-muted-foreground">An administrator of the platform changes these. Lower ones for a single repository are yours to set.</p>
+  </div>
+);
+
+/** How full it is, and what happens next. */
 function Used({ storage }: { storage: Storage }) {
   const { classes, effective, thresholds } = storage;
-  const total = classes.artifacts + classes.uploads + classes.logs;
+  const total = stored(storage);
   const quota = effective.tenant_quota_bytes;
   const { state } = thresholds;
+  const share = (n: number) => `${Math.min(100, (100 * n) / quota)}%`;
+  // Rounded down below the limit: 99.6 % is not full.
+  const part = quota ? Math.floor((100 * total) / quota) : 0;
   return (
-    <Part title="Storage">
-      <div className="space-y-5">
-        <div className="space-y-2">
-          <p className="text-title">{quota ? `${bytes(total)} of ${bytes(quota)}` : bytes(total)}</p>
-          {quota ? (
-            <>
-              <Meter value={total} of={quota} label={`${total < quota ? Math.min(99, Math.round((100 * total) / quota)) : Math.floor((100 * total) / quota)}% of the quota`} tone={state === "hard" ? "text-fail" : state === "soft" ? "text-warn" : "text-ink"} />
-              <p className="flex items-start gap-2">
-                {state === "ok" ? null : <StateMark state={state === "hard" ? "failed" : "infra_failed"} className="mt-1 size-4" />}
-                {state === "hard"
-                  ? "Full: new artifacts are refused until something is removed or the quota is raised."
-                  : state === "soft"
-                    ? `Nearly full: from ${bytes(thresholds.hard_limit_bytes)} on, new artifacts are refused.`
-                    : `Administrators are warned at ${bytes(thresholds.soft_limit_bytes)}. New artifacts are refused from ${bytes(thresholds.hard_limit_bytes)} on.`}
-              </p>
-            </>
-          ) : (
-            <p>There is no quota. The controller's disk is the limit.</p>
-          )}
-        </div>
-        <Facts>
-          <Fact label="Logs are kept">{days(effective.log_retention_ms)}</Fact>
-          <Fact label="Artifacts are kept">at most {days(effective.artifact_retention_ms)}</Fact>
-        </Facts>
-        <Table caption="Stored by kind" columns={["Kind", "What it is", { label: "Stored", number: true }]}>
-          {(Object.keys(CLASSES) as (keyof typeof CLASSES)[]).map((key) => (
-            <Row key={key}>
-              <Name>{CLASSES[key].label}</Name>
-              <Cell label="What it is">
-                {CLASSES[key].hint}
-                {(classes.counted as string[]).includes(key) ? null : <span className="text-quiet"> Not counted against the quota.</span>}
-              </Cell>
-              <Cell label="Stored" number>
-                {bytes(classes[key])}
-              </Cell>
-            </Row>
-          ))}
-        </Table>
-      </div>
-    </Part>
-  );
-}
-
-function Leaving({ storage: { expiring, largest } }: { storage: Storage }) {
-  return (
-    <>
-      <Part title="Deleted in the next 7 days">
-        <p>
-          {expiring.artifacts || expiring.logs
-            ? `${count(expiring.artifacts, "artifact")} (${bytes(expiring.artifact_bytes)}) and ${count(expiring.logs, "log")} (${bytes(expiring.log_bytes)}) reach their age. Pinned artifacts stay.`
-            : "Nothing reaches its age."}
-        </p>
-        {expiring.soonest.length ? (
-          <div className="mt-3">
-            <Items caption="Artifacts that are deleted next" items={expiring.soonest} />
+    <div className="border-t px-(--gutter) pt-4 pb-5">
+      <p className="flex flex-wrap items-baseline gap-x-2">
+        <span className="text-xl">{bytes(total)}</span>
+        <span className="text-muted-foreground">{quota ? `of ${bytes(quota)}, ${part}%` : "stored. There is no limit but the controller's disk."}</span>
+      </p>
+      {quota ? (
+        <>
+          <div role="meter" aria-label="Storage used" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.min(100, part)} aria-valuetext={`${bytes(total)} of ${bytes(quota)}`} className="relative mt-3 flex h-2.5 gap-px bg-well outline outline-border">
+            <span className={state === "hard" ? "bg-fail" : state === "soft" ? "bg-warn" : "bg-trace"} style={{ width: share(classes.artifacts + classes.uploads) }} />
+            <span className={state === "hard" ? "bg-fail/60" : state === "soft" ? "bg-warn/60" : "bg-trace-dim"} style={{ width: share(classes.logs) }} />
+            {[thresholds.soft_limit_bytes, thresholds.hard_limit_bytes].map((at, i) => (at < quota ? <span key={i} className="absolute -inset-y-1 w-px bg-foreground" style={{ left: share(at) }} /> : null))}
           </div>
-        ) : null}
-      </Part>
-      <Part title="Largest artifacts">{largest.length ? <Items caption="Largest artifacts" items={largest} /> : <Nothing>No artifact is stored yet.</Nothing>}</Part>
-    </>
+          <div className="mt-2.5 flex flex-wrap gap-x-6 gap-y-1 text-muted-foreground">
+            <p className={`flex items-start gap-2 ${state === "ok" ? "" : "text-foreground"}`}>
+              {state === "ok" ? null : <TriangleAlertIcon className={`mt-0.5 size-4 shrink-0 ${state === "hard" ? "text-fail" : "text-warn"}`} />}
+              {state === "hard"
+                ? "Full: new artifacts are refused until something is removed or the limit is raised."
+                : state === "soft"
+                  ? `Nearly full: from ${bytes(thresholds.hard_limit_bytes)} on, new artifacts are refused.`
+                  : `Administrators are warned at ${bytes(thresholds.soft_limit_bytes)}. From ${bytes(thresholds.hard_limit_bytes)} on, new artifacts are refused.`}
+            </p>
+          </div>
+        </>
+      ) : null}
+    </div>
   );
 }
 
-function Items({ caption, items }: { caption: string; items: StorageItem[] }) {
+function Kinds({ storage: { classes } }: { storage: Storage }) {
   return (
-    <Table caption={caption} columns={["Artifact", "Repository", { label: "Size", number: true }, { label: "Deleted", number: true }]}>
-      {items.map(({ id, name, repo, bytes: size, expires_ms, pinned }) => (
-        <Row key={id}>
-          <Name>
-            <span className="break-all">{name}</span>
-          </Name>
-          <Cell label="Repository">{repo ?? "None"}</Cell>
-          <Cell label="Size" number>
-            {bytes(size)}
-          </Cell>
-          <Cell label="Deleted" number>
-            {pinned ? "Never: it is pinned" : <time dateTime={new Date(expires_ms).toISOString()}>{utc(expires_ms)}</time>}
-          </Cell>
-        </Row>
-      ))}
-    </Table>
+    <Section title="By kind">
+      <dl className="flex flex-col gap-2.5 px-(--gutter) pb-4">
+        {(Object.keys(CLASSES) as (keyof typeof CLASSES)[]).map((key) => (
+          <div key={key} className="flex items-start justify-between gap-6">
+            <dt className="min-w-0">
+              {CLASSES[key].label}
+              <span className="block text-xs text-muted-foreground">
+                {CLASSES[key].hint}
+                {(classes.counted as string[]).includes(key) ? "" : " Does not count."}
+              </span>
+            </dt>
+            <dd className="shrink-0">{bytes(classes[key])}</dd>
+          </div>
+        ))}
+      </dl>
+    </Section>
   );
 }
 
-function Repositories({ slug, storage }: { slug: string; storage: Storage }) {
+function Leaving({ expiring }: { expiring: Storage["expiring"] }) {
+  const some = expiring.artifacts || expiring.logs;
   return (
-    <Part title="Repositories">
-      {storage.repos.length ? (
-        <Table caption={`Storage of the repositories of ${slug}`} columns={["Repository", { label: "Artifacts", number: true }, { label: "Logs", number: true }, "Quota", "Kept", { label: "Actions", silent: true }]}>
-          {storage.repos.map(({ id, name, usage, effective }) => (
-            <Row key={id}>
-              <Name>
-                <span className="break-all">{name}</span>
-              </Name>
-              <Cell label="Artifacts" number>
-                {bytes(usage.artifact_bytes)}
-              </Cell>
-              <Cell label="Logs" number>
-                {bytes(usage.log_bytes)}
-              </Cell>
-              <Cell label="Quota">{effective.repo_quota_bytes ? bytes(effective.repo_quota_bytes) : <span className="text-quiet">the organization's</span>}</Cell>
-              <Cell label="Kept">
-                Logs {days(effective.log_retention_ms)}, artifacts {days(effective.artifact_retention_ms)}
-              </Cell>
-              <Actions>
-                <Link href={organizationHref(slug, "storage", { edit: name })} className="underline">
-                  Change limits<span className="sr-only"> of {name}</span>
-                </Link>
-              </Actions>
-            </Row>
-          ))}
-        </Table>
-      ) : (
-        <Nothing>There is no repository yet.</Nothing>
-      )}
-    </Part>
+    <Section title={`Deleted in the next ${days(expiring.window_ms)}`}>
+      <p className="px-(--gutter) pb-4 text-muted-foreground">{some ? `${count(expiring.artifacts, "artifact")} (${bytes(expiring.artifact_bytes)}) and ${count(expiring.logs, "log")} (${bytes(expiring.log_bytes)}) reach their age. Pinned artifacts stay.` : "Nothing reaches its age."}</p>
+      {expiring.soonest.length ? <Items label="Artifacts deleted next" items={expiring.soonest} /> : null}
+    </Section>
   );
 }
+
+const Largest = ({ items }: { items: StorageItem[] }) => <Section title="Largest artifacts">{items.length ? <Items label="Largest artifacts" items={items} /> : <p className="px-(--gutter) pb-4 text-muted-foreground">No artifact is stored yet.</p>}</Section>;
+
+const Items = ({ label, items }: { label: string; items: StorageItem[] }) => (
+  <ul aria-label={label} className="flex flex-col gap-2.5 px-(--gutter) pb-4">
+    {items.slice(0, NAMED).map(({ id, name, repo, bytes: size, expires_ms, pinned }) => (
+      <li key={id} className="flex items-start justify-between gap-6">
+        <span className="min-w-0">
+          <span title={name} className="block truncate">
+            {name}
+          </span>
+          <span className="block truncate text-xs text-muted-foreground">
+            {repo ? `${repo}, ` : ""}
+            {pinned ? "pinned, never deleted" : `deleted ${utc(expires_ms)}`}
+          </span>
+        </span>
+        <span className="shrink-0">{bytes(size)}</span>
+      </li>
+    ))}
+  </ul>
+);

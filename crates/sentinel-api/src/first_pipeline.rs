@@ -331,12 +331,7 @@ fn propose(state: &State, request: &mut Request, slug: &str, name: &str) -> Rout
         .with_detail("missing", missing.clone()));
     };
     let binding = source(state, place.repo)?.metadata.binding;
-    let app = state.github_app.app().ok_or_else(|| {
-        conflict(
-            "not_configured",
-            "the controller has no GitHub App in force",
-        )
-    })?;
+    let app = state.github_app.app(grant.app)?;
     let slot = crate::repositories::lookup(state, place.tenant)?;
     request.yield_handler();
     let written = app

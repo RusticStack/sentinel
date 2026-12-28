@@ -195,9 +195,11 @@ fn fixture() -> Fixture {
             let one = tenant_with_repo(tx, &sealing, "one", "app")?;
             let two = tenant_with_repo(tx, &sealing, "two", "app")?;
             let now = UnixMillis::now();
+            sentinel_store::github_app::stand_in(tx)?;
             let installation = sources_forge::refresh(
                 tx,
                 sources_forge::Snapshot {
+                    app: sentinel_store::github_app::stand_in_id(),
                     external_id: 42,
                     account_id: 73,
                     login: "account",
@@ -279,7 +281,7 @@ impl Fixture {
         Resolver::new(
             Arc::clone(&self.store),
             Some(Arc::clone(&self.key)),
-            None,
+            sentinel_github::apps::Apps::default(),
             fetch,
             Arc::new(sentinel_intake::GitLister),
             self.dir.path().join(format!("work-{}", DeliveryId::new())),
@@ -531,13 +533,27 @@ fn a_rotation_racing_issuance_is_transient() {
         })
         .unwrap();
     assert_eq!(
-        source::issue(&f.store, Some(&f.key), None, &stale, UnixMillis::now()).err(),
+        source::issue(
+            &f.store,
+            Some(&f.key),
+            &sentinel_github::apps::Apps::default(),
+            &stale,
+            UnixMillis::now()
+        )
+        .err(),
         Some(source::Error::Unavailable("source_changed"))
     );
     let source::Lookup::Bound(fresh) = source::classify(&f.store, f.one.id).unwrap() else {
         panic!("a live binding");
     };
-    let access = source::issue(&f.store, Some(&f.key), None, &fresh, UnixMillis::now()).unwrap();
+    let access = source::issue(
+        &f.store,
+        Some(&f.key),
+        &sentinel_github::apps::Apps::default(),
+        &fresh,
+        UnixMillis::now(),
+    )
+    .unwrap();
     assert_eq!(access.version, 2);
     assert_eq!(
         access.credential,
@@ -615,7 +631,7 @@ fn start_poll_with(
     sentinel_intake::Poll::start(
         Arc::clone(&f.store),
         Some(Arc::clone(&f.key)),
-        None,
+        sentinel_github::apps::Apps::default(),
         lister,
         f.dir.path().join(format!("poll-{}", DeliveryId::new())),
         poll::Config {

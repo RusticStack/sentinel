@@ -91,10 +91,8 @@ fn deployment() -> Deployment {
         controller: controller.handle(),
         secret_key: None,
         sessions: local_auth::Policy::default(),
-        github_webhook_secret: None,
         intake: None,
         public_url: None,
-        github_sign_in: None,
         trusted_proxies: sentinel_api::TrustedProxy::loopback(),
     })
     .unwrap();
@@ -440,9 +438,11 @@ fn a_parked_subscriber_past_the_cap_is_rate_limited_and_log_follows_share_it() {
         "holder-0", "holder-1", "holder-2", "holder-3", "holder-4", "holder-5", "holder-6",
         "holder-7",
     ];
-    let users = sentinel_api::SUBSCRIBERS.div_ceil(sentinel_api::SUBSCRIBERS_PER_USER);
+    // One organization's share.
+    let share = sentinel_api::SUBSCRIBERS - sentinel_api::SUBSCRIBERS_PER_USER;
+    let users = share.div_ceil(sentinel_api::SUBSCRIBERS_PER_USER);
     let holders: Vec<String> = NAMES[..users].iter().map(|n| second_user(&d, n)).collect();
-    let parked: Vec<_> = (0..sentinel_api::SUBSCRIBERS)
+    let parked: Vec<_> = (0..share)
         .map(|i| {
             park(
                 &d,

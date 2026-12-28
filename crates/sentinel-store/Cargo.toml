@@ -34,6 +34,7 @@ test-support = []
 
 [dev-dependencies]
 rusqlite = { workspace = true, features = ["hooks", "trace"] }
+sentinel-store = { path = ".", features = ["test-support"] }
 tempfile.workspace = true
 
 [lints]

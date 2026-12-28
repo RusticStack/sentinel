@@ -6,17 +6,22 @@ use super::{Failure, Host, Layout, Result, say, tail};
 
 /// A package manager and what it calls the packages an installer may ask for.
 pub struct Packager {
+    /// Brings the list of packages up to date, where installing does not: a new cloud image comes without one.
+    refresh: Option<&'static [&'static str]>,
     command: &'static [&'static str],
     pub podman: &'static [&'static str],
     pub uidmap: &'static str,
     pub user_bus: &'static str,
     pub ssh: &'static str,
+    pub ip: &'static str,
 }
 
 impl Packager {
     /// Packages that have the name of their program everywhere.
     pub const GIT: &str = "git";
     pub const CADDY: &str = "caddy";
+    pub const NFTABLES: &str = "nftables";
+    pub const PASST: &str = "passt";
 }
 
 /// Something the machine lacks: its name for people, and the packages that bring it.
@@ -38,22 +43,27 @@ fn packager(os_release: &str) -> Option<Packager> {
     let is = |names: &[&str]| ids.split_whitespace().any(|id| names.contains(&id));
     if is(&["debian", "ubuntu"]) {
         Some(Packager {
+            refresh: Some(&["apt-get", "update"]),
             command: &["apt-get", "install", "--yes", "--no-remove"],
             podman: &["podman"],
             uidmap: "uidmap",
             user_bus: "dbus-user-session",
             ssh: "openssh-client",
+            ip: "iproute2",
         })
     } else if is(&["fedora", "rhel", "centos"]) {
         Some(Packager {
+            refresh: None,
             command: &["dnf", "install", "--assumeyes"],
             podman: &["podman"],
             uidmap: "shadow-utils",
             user_bus: "dbus-broker",
             ssh: "openssh-clients",
+            ip: "iproute",
         })
     } else if is(&["suse", "opensuse"]) {
         Some(Packager {
+            refresh: None,
             command: &[
                 "zypper",
                 "--non-interactive",
@@ -64,14 +74,17 @@ fn packager(os_release: &str) -> Option<Packager> {
             uidmap: "shadow",
             user_bus: "dbus-1",
             ssh: "openssh-clients",
+            ip: "iproute2",
         })
     } else if is(&["arch"]) {
         Some(Packager {
+            refresh: None,
             command: &["pacman", "-S", "--needed", "--noconfirm"],
             podman: &["podman", "crun"],
             uidmap: "shadow",
             user_bus: "dbus",
             ssh: "openssh",
+            ip: "iproute2",
         })
     } else {
         None
@@ -130,12 +143,19 @@ pub fn provide(
     };
     let command: Vec<&str> = packager.command.iter().chain(&packages).copied().collect();
     if !with_packages {
+        let refresh = packager
+            .refresh
+            .map_or_default(|refresh| format!("{} && ", refresh.join(" ")));
         return Err(Failure::refused(format!(
-            "this machine lacks {names}. Install it and run the same command again:\n  {}\nor add --with-packages to have it done",
+            "this machine lacks {names}. Install it and run the same command again:\n  {refresh}{}\nor add --with-packages to have it done",
             command.join(" ")
         )));
     }
     say("packages", packages.join(" "));
+    if let Some(refresh) = packager.refresh {
+        // One source that does not answer fails this, and the package may well be in another.
+        host.run(refresh);
+    }
     let ran = host.run(&command);
     if !ran.ok {
         return Err(Failure::refused(format!(

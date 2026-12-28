@@ -1,38 +1,35 @@
 import type { Metadata } from "next";
 import type { SetupStatus } from "@/api/types";
-import { Wizard } from "@/features/setup/wizard";
+import { Problem } from "@/components/page/load";
+import { SignedOut } from "@/components/page/signed-out";
+import { buttonVariants } from "@/components/ui/button";
+import { Link } from "@/components/ui/link";
+import { SetupWizard } from "@/features/setup/wizard";
 import { read } from "@/server/controller";
-import { AuthPage } from "@/ui/auth-page";
-import { buttonLook } from "@/ui/button";
-import { Link } from "@/ui/link";
-import { Problem } from "@/ui/load";
 
 export const metadata: Metadata = { title: "Set up Sentinel" };
 
 export default async function SetupPage() {
   const setup = await read<SetupStatus>("/api/v1/setup");
-  if (setup.ok && setup.value.open) {
+  if (!setup.ok) {
     return (
-      <AuthPage wide>
-        <Wizard mail={setup.value.mail_configured} />
-      </AuthPage>
+      <SignedOut title="Set up Sentinel">
+        <Problem fault={setup.error} what="whether setup is open" inside />
+      </SignedOut>
+    );
+  }
+  if (setup.value.open) {
+    return (
+      <SignedOut wide>
+        <SetupWizard mail={setup.value.mail_configured} />
+      </SignedOut>
     );
   }
   return (
-    <AuthPage>
-      <h1 className="mt-6 text-title">{setup.ok ? "Sentinel is set up" : "Set up Sentinel"}</h1>
-      <div className="mt-3 space-y-5">
-        {setup.ok ? (
-          <>
-            <p>This deployment has its administrator, so there is nothing to do here.</p>
-            <Link href="/login" className={buttonLook("primary", "w-full")}>
-              Sign in
-            </Link>
-          </>
-        ) : (
-          <Problem fault={setup.error} what="whether setup is open" />
-        )}
-      </div>
-    </AuthPage>
+    <SignedOut title="Sentinel is set up" lead="This deployment has its administrator, so there is nothing to do here.">
+      <Link href="/login" className={buttonVariants({ variant: "primary", size: "lg", className: "w-full" })}>
+        Sign in
+      </Link>
+    </SignedOut>
   );
 }

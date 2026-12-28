@@ -29,6 +29,21 @@ export interface Grants {
   grants: Grant[];
 }
 
+/** One browser in which the account is signed in. */
+export interface Session {
+  id: string;
+  created_ms: number;
+  last_seen_ms: number;
+  address: string | null;
+  /** The browser's own name for itself, cut to something short. */
+  agent: string | null;
+  current: boolean;
+}
+
+export interface Sessions {
+  sessions: Session[];
+}
+
 /** How a confirmation link travels: by email, or handed over by the operator where no mail is sent. */
 export type Delivery = "email" | "operator";
 

@@ -92,6 +92,7 @@ fn test_key() -> &'static str {
 
 fn snapshot(write: WritePermissions, expected: u64) -> sources_forge::Snapshot<'static> {
     sources_forge::Snapshot {
+        app: sentinel_store::github_app::stand_in_id(),
         external_id: INSTALLATION,
         account_id: ACCOUNT,
         login: "account",
@@ -138,6 +139,7 @@ fn deployment() -> Deployment {
             )?;
             auth::set_membership(tx, owner, tenant, root, Role::TenantAdmin)?;
             auth::create_repo(tx, owner, tenant, repo, "widget", now)?;
+            sentinel_store::github_app::stand_in(tx)?;
             let installation = sources_forge::refresh(tx, snapshot(WritePermissions::ALL, 0), now)?;
             registration::bind_installation_trusted(tx, installation, tenant, now)?;
             let binding = Binding {
@@ -214,19 +216,18 @@ fn deployment() -> Deployment {
                 sentinel_auth::sealed::Key::load(&key_path).unwrap(),
             )),
             sessions: local_auth::Policy::default(),
-            github_webhook_secret: None,
             intake: None,
             public_url: None,
-            github_sign_in: None,
             trusted_proxies: sentinel_api::TrustedProxy::loopback(),
         },
         sentinel_api::Options {
             github_app: sentinel_api::GithubAppSetup {
                 web_url: github.base(),
                 api_url: github.base(),
-                sign_in_endpoints: github.endpoints(),
-                current: Some(Arc::new(app)).into(),
-                source: Some(sentinel_api::AppSource::Files),
+                apps: sentinel_github::apps::Apps::only(
+                    sentinel_store::github_app::stand_in_id(),
+                    Arc::new(app),
+                ),
                 on_activate: None,
             },
             ..sentinel_api::Options::default()
@@ -609,6 +610,7 @@ fn a_repository_whose_moved_jobs_would_never_run_gets_no_pull_request() {
                     [],
                     |r| r.get(0),
                 )?;
+                sentinel_store::github_app::stand_in(tx)?;
                 sources_forge::refresh(tx, snapshot(write, expected as u64), UnixMillis::now())
             })
             .unwrap();

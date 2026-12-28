@@ -34,14 +34,14 @@ Jobs with `container:`, `services:` or Docker actions need a Docker daemon, whic
 
 Change `runs-on: ubuntu-24.04` to `runs-on: sentinel-4vcpu-ubuntu-2404`. The job's name stays the same, so required checks stay valid. To go back, change the label back.
 
-With a token that has `tenant:admin`, Sentinel reads the workflows and says which jobs can move, and what the change would be:
+The organization's runner page does this for you: choose a repository under "Move jobs here", and Sentinel reads its workflows, says which jobs can move, shows the change and opens the pull request. A token that has `tenant:admin` can read the same:
 
 ```sh
 curl -H "authorization: Bearer $TOKEN" https://ci.example.com/api/v1/tenants/acme/repos/app/workflows
 curl -H "authorization: Bearer $TOKEN" -d '{}' https://ci.example.com/api/v1/tenants/acme/repos/app/workflows/preview
 ```
 
-It can also open the pull request ([`POST …/workflows/pull-request`](api.md)). That needs a signed-in browser with a fresh [confirmation](accounts.md#confirm-it-is-you) and [more permissions for the App](github-app.md#the-runner-label-pull-request); the web interface has no page for it yet. The change is one commit on the branch `sentinel/runner-labels` and never touches the default branch. Asking again replaces it: the jobs named then are the whole change. A branch that somebody else committed to is left alone; merge or delete it first.
+The pull request ([`POST …/workflows/pull-request`](api.md)) needs a signed-in browser with a fresh [confirmation](accounts.md#confirm-it-is-you) and [more permissions for the App](github-app.md#the-runner-label-pull-request). The change is one commit on the branch `sentinel/runner-labels` and never touches the default branch. Asking again replaces it: the jobs named then are the whole change. A branch that somebody else committed to is left alone; merge or delete it first.
 
 | A job stays because | |
 |---|---|

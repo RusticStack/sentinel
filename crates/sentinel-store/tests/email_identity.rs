@@ -1178,12 +1178,12 @@ fn an_existing_account_accepts_an_invitation_by_proving_the_mailbox() {
 
     let own = f.email_invitation("member@example.com");
     let accepted =
-        registration::accept_invitation(&f.store, user, &own.invitation.secret, None, at(30))
+        registration::accept_invitation(&f.store, user, None, &own.invitation.secret, None, at(30))
             .unwrap();
     assert_eq!(accepted, Accepted::Joined(f.tenant));
     assert_eq!(f.role_in(f.tenant, user), Role::Reader as i64);
     let again =
-        registration::accept_invitation(&f.store, user, &own.invitation.secret, None, at(31))
+        registration::accept_invitation(&f.store, user, None, &own.invitation.secret, None, at(31))
             .unwrap();
     assert!(matches!(
         again,
@@ -1209,9 +1209,15 @@ fn an_existing_account_accepts_an_invitation_by_proving_the_mailbox() {
         },
     );
     let addressed = f.email_invitation("oldhand@example.com");
-    let outcome =
-        registration::accept_invitation(&f.store, old, &addressed.invitation.secret, None, at(50))
-            .unwrap();
+    let outcome = registration::accept_invitation(
+        &f.store,
+        old,
+        None,
+        &addressed.invitation.secret,
+        None,
+        at(50),
+    )
+    .unwrap();
     assert_eq!(outcome, Accepted::VerificationSent);
     assert_eq!(f.role_in(f.tenant, old), 0, "not a member before the proof");
     let proof = f.link(old, None, 51);
@@ -1229,9 +1235,15 @@ fn an_account_with_another_verified_address_cannot_accept_an_invitation_to_a_thi
     let link = f.link(user, None, 20);
     f.confirm(&link, 21);
     let invited = f.email_invitation("elsewhere@example.com");
-    let outcome =
-        registration::accept_invitation(&f.store, user, &invited.invitation.secret, None, at(30))
-            .unwrap();
+    let outcome = registration::accept_invitation(
+        &f.store,
+        user,
+        None,
+        &invited.invitation.secret,
+        None,
+        at(30),
+    )
+    .unwrap();
     assert_eq!(outcome, Accepted::Unusable);
     assert_eq!(f.role_in(f.tenant, user), 0);
 }
@@ -1258,11 +1270,13 @@ fn a_link_form_invitation_still_joins_an_existing_account_at_once() {
         })
         .unwrap();
     let outcome =
-        registration::accept_invitation(&f.store, user, &invitation.secret, None, at(6)).unwrap();
+        registration::accept_invitation(&f.store, user, None, &invitation.secret, None, at(6))
+            .unwrap();
     assert_eq!(outcome, Accepted::Joined(f.tenant));
     assert_eq!(f.role_in(f.tenant, user), Role::Operator as i64);
     let nothing =
-        registration::accept_invitation(&f.store, user, &Secret::generate(), None, at(7)).unwrap();
+        registration::accept_invitation(&f.store, user, None, &Secret::generate(), None, at(7))
+            .unwrap();
     assert_eq!(nothing, Accepted::Unusable);
 }
 
@@ -1273,8 +1287,14 @@ fn a_github_backed_organization_refuses_email_invitations() {
     f.store
         .writer()
         .write(move |tx| {
-            let installation: InstallationId =
-                registration::record_installation(tx, "github", "424242", "acme", at(4))?;
+            sentinel_store::github_app::stand_in(tx)?;
+            let installation: InstallationId = registration::record_installation(
+                tx,
+                sentinel_store::github_app::stand_in_id(),
+                "424242",
+                "acme",
+                at(4),
+            )?;
             registration::bind_installation_trusted(tx, installation, tenant, at(5))
         })
         .unwrap();

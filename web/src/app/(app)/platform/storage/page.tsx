@@ -1,142 +1,190 @@
 import type { Metadata } from "next";
-import { Suspense } from "react";
+import { type ReactNode, Suspense } from "react";
 import type { Backups, PlatformStorage } from "@/api/administration";
+import { WithRail } from "@/components/page/layouts";
+import { Load, sentence } from "@/components/page/load";
+import { Fact, Facts, Section } from "@/components/page/section";
+import { type Column, DataTable } from "@/components/table/data-table";
+import { TableSkeleton } from "@/components/table/skeleton";
+import { Ago } from "@/components/time/elapsed";
+import { TriangleAlertIcon } from "@/components/ui/icons";
+import { AmountsForm } from "@/features/platform/amounts-form";
 import { BackUpNow } from "@/features/platform/backups";
-import { days } from "@/lib/amounts";
-import { bytes, count, duration, NONE, utc } from "@/lib/format";
-import { platformHref } from "@/lib/places";
+import { PlatformPage } from "@/features/platform/page";
+import { BACKUP_ROWS, STORAGE_ROWS } from "@/features/platform/settings";
+import { bytes, count, duration } from "@/lib/format";
 import { read, required } from "@/server/controller";
-import { Callout } from "@/ui/callout";
-import { Link } from "@/ui/link";
-import { Load, sentence, Skeleton } from "@/ui/load";
-import { Meter } from "@/ui/meter";
-import { Fact, Facts, Nothing, Part } from "@/ui/page";
-import { Cell, Name, Row, Table } from "@/ui/table";
-import { Ago } from "@/ui/time";
+import { settingsOf } from "@/server/settings";
 
 export const metadata: Metadata = { title: "Storage and backups" };
 
-export default async function PlatformStoragePage() {
-  const storage = await required(await read<PlatformStorage>("/api/v1/admin/storage"));
+export default function PlatformStoragePage() {
+  return (
+    <PlatformPage section="storage" title="Storage and backups" skeleton={<TableSkeleton label="Reading the disk and the backups" rows={8} columns={2} />}>
+      <Everything />
+    </PlatformPage>
+  );
+}
+
+async function Everything() {
+  const [storage, settings] = await Promise.all([read<PlatformStorage>("/api/v1/admin/storage").then(required), settingsOf()]);
   return (
     <>
-      <Part title="Disk of the controller">
-        <Load of={storage} what="the controller's disk">
-          {(value) => <Disk {...value} />}
-        </Load>
-      </Part>
-      <Part title="Backups">
-        <Suspense fallback={<Skeleton className="h-40" label="Reading the backups" />}>
+      <Load of={storage} what="the controller's disk">
+        {(value) => <Disk {...value} />}
+      </Load>
+      <WithRail
+        rail={
+          storage.ok ? (
+            <Section title="On the disk">
+              <Facts>
+                <Fact label="Stored by organizations">{bytes(storage.value.stored_bytes)}</Fact>
+                <Fact label="Database">{bytes(storage.value.metadata_bytes)}</Fact>
+                {storage.value.watermarks ? <Fact label="Logs are refused below">{bytes(storage.value.watermarks.log_floor_bytes)} free</Fact> : null}
+                <Fact label="Deleted since the start">
+                  {count(storage.value.removed.artifacts, "artifact")}, {count(storage.value.removed.logs, "log")}, {bytes(storage.value.removed.bytes)}
+                </Fact>
+              </Facts>
+            </Section>
+          ) : null
+        }
+      >
+        <Suspense fallback={<TableSkeleton label="Reading the backups" rows={4} columns={4} />}>
           <BackupList />
         </Suspense>
-      </Part>
+        <Section title="Limits for everybody" className="border-t">
+          <Load of={settings} what="the limits">
+            {(of) => <AmountsForm label="Limits for everybody" action="Save limits" rows={STORAGE_ROWS} of={of} />}
+          </Load>
+        </Section>
+      </WithRail>
     </>
   );
 }
 
-function Disk({ filesystem_bytes, free_bytes, metadata_bytes, admission_open, watermarks, stored_bytes, removed, quota_bytes, tenant_quota_bytes, personal_quota_bytes, soft_percent, hard_percent, log_retention_ms, artifact_retention_ms, run_artifact_bytes }: PlatformStorage) {
-  const limit = (size: number) => (size ? bytes(size) : "No limit");
+function Disk({ filesystem_bytes, free_bytes, metadata_bytes, admission_open, watermarks, stored_bytes }: PlatformStorage) {
+  if (filesystem_bytes === null || free_bytes === null) {
+    return (
+      <Warning>
+        <p>How much of the disk is free could not be measured.</p>
+      </Warning>
+    );
+  }
+  const closed = admission_open === false;
+  const share = (n: number) => `${Math.min(100, Math.max(0, (100 * n) / filesystem_bytes))}%`;
+  const used = filesystem_bytes - free_bytes;
+  const mine = Math.min(used, stored_bytes + metadata_bytes);
+  const used_percent = Math.floor((100 * used) / filesystem_bytes);
   return (
-    <div className="space-y-6">
-      {admission_open === false ? (
-        <Callout tone="warn" title="The disk is nearly full, so nothing new starts.">
-          {`New artifacts, uploads and jobs wait until ${watermarks ? `more than ${bytes(watermarks.high_watermark_bytes)} are free` : "there is room"}. Free some space, or make retention shorter.`}
-        </Callout>
-      ) : null}
-      {filesystem_bytes !== null && free_bytes !== null ? (
-        <Meter value={filesystem_bytes - free_bytes} of={filesystem_bytes} label={`${bytes(free_bytes)} free of ${bytes(filesystem_bytes)}`} tone={admission_open === false ? "text-fail" : "text-ink"} />
-      ) : (
-        <p className="text-warn">How much is free could not be measured.</p>
-      )}
-      <Facts>
-        <Fact label="Stored by organizations">{bytes(stored_bytes)}</Fact>
-        <Fact label="Database">{bytes(metadata_bytes)}</Fact>
-        {watermarks ? (
-          <>
-            <Fact label="New work stops below">{bytes(watermarks.low_watermark_bytes)} free</Fact>
-            <Fact label="Logs are refused below">{bytes(watermarks.log_floor_bytes)} free</Fact>
-          </>
-        ) : null}
-        <Fact label="Deleted since the controller started">
-          {count(removed.artifacts, "artifact")}, {count(removed.logs, "log")}, {bytes(removed.bytes)}
-        </Fact>
-      </Facts>
-      <div>
-        <h3 className="font-semibold">What everybody gets</h3>
-        <p className="mt-1 mb-3 max-w-prose text-quiet">
-          Set in the controller's configuration. One{" "}
-          <Link href={platformHref()} className="underline">
-            organization
-          </Link>{" "}
-          can be given other limits.
-        </p>
-        <Facts>
-          <Fact label="All organizations together">{limit(quota_bytes)}</Fact>
-          <Fact label="An organization">{limit(tenant_quota_bytes)}</Fact>
-          <Fact label="A personal space">{limit(personal_quota_bytes)}</Fact>
-          <Fact label="Artifacts of one run">{limit(run_artifact_bytes)}</Fact>
-          <Fact label="Warned and refused at">
-            {soft_percent}% and {hard_percent}%
-          </Fact>
-          <Fact label="Logs are kept">{days(log_retention_ms)}</Fact>
-          <Fact label="Artifacts are kept">at most {days(artifact_retention_ms)}</Fact>
-        </Facts>
+    <div className="border-t px-(--gutter) pt-4 pb-5">
+      <p className="flex flex-wrap items-baseline gap-x-2">
+        <span className="text-xl">{bytes(free_bytes)} free</span>
+        <span className="text-muted-foreground">of {bytes(filesystem_bytes)}</span>
+      </p>
+      <div role="meter" aria-label="Disk of the controller" aria-valuemin={0} aria-valuemax={100} aria-valuenow={used_percent} aria-valuetext={`${bytes(used)} of ${bytes(filesystem_bytes)} used`} className="relative mt-3 flex h-2.5 gap-px bg-well outline outline-border">
+        <span className={closed ? "bg-fail" : "bg-trace"} style={{ width: share(mine) }} />
+        <span className={closed ? "bg-fail/60" : "bg-trace-dim"} style={{ width: share(used - mine) }} />
+        {watermarks ? <span className="absolute -inset-y-1 w-px bg-foreground" style={{ left: share(filesystem_bytes - watermarks.low_watermark_bytes) }} /> : null}
+      </div>
+      <div className="mt-2.5 text-muted-foreground">
+        {closed ? (
+          <p className="flex items-start gap-2 text-foreground">
+            <TriangleAlertIcon className="mt-0.5 size-4 shrink-0 text-fail" />
+            <span>
+              Nearly full, so nothing new starts: artifacts, uploads and jobs wait until {watermarks ? `more than ${bytes(watermarks.high_watermark_bytes)} are free` : "there is room"}. Free some space, or keep things for a shorter time.
+            </span>
+          </p>
+        ) : (
+          <p>
+            {bytes(mine)} by Sentinel, {bytes(used - mine)} by anything else on that disk.{watermarks ? ` Below ${bytes(watermarks.low_watermark_bytes)} free, nothing new starts.` : ""}
+          </p>
+        )}
       </div>
     </div>
   );
 }
 
+const Warning = ({ children }: { children: ReactNode }) => (
+  <div className="flex items-start gap-2.5 border-t bg-warn-tint px-(--gutter) py-3">
+    <TriangleAlertIcon className="mt-0.5 size-4 shrink-0 text-warn" />
+    <div className="max-w-[72ch]">{children}</div>
+  </div>
+);
+
+type Backup = Backups["backups"][number];
+const columns: Column<Backup>[] = [
+  { head: "Made", width: "md:w-[28%]", cell: ({ id, started_ms }) => <span title={id}><Ago ms={started_ms} /></span> },
+  { head: "Database", cell: ({ metadata_bytes }) => <>{bytes(metadata_bytes)}<span className="md:sr-only"> database</span></> },
+  { head: "Objects", cell: ({ objects }) => <>{objects.toLocaleString("en")}<span className="md:sr-only"> objects</span></> },
+  { head: "Took", cell: ({ took_ms }) => <><span className="md:sr-only">took </span>{duration(took_ms)}</> },
+  { head: "Version", priority: 2, phone: "off", cell: ({ version }) => version },
+];
+
 async function BackupList() {
-  const backups = await required(await read<Backups>("/api/v1/admin/backups"));
+  const [backups, settings] = await Promise.all([read<Backups>("/api/v1/admin/backups").then(required), settingsOf()]);
+  if (!backups.ok || !backups.value.configured || !backups.value.scheduler) {
+    return (
+      <Section title="Backups">
+        <Load of={backups} what="the backups">
+          {() => (
+            <Warning>
+              <p className="font-medium">The controller makes no backups</p>
+              <p className="text-muted-foreground">
+                Set a directory on another disk as <code className="font-mono text-xs text-foreground">dir</code> under <code className="font-mono text-xs text-foreground">[backup]</code> in /etc/sentinel/server.toml, and restart sentinel-server. That line cannot be set here.
+              </p>
+            </Warning>
+          )}
+        </Load>
+      </Section>
+    );
+  }
+  const { scheduler, backups: list } = backups.value;
+  const { last_backup: last } = scheduler;
+  const keys = [...new Set(list.filter(({ key_required }) => key_required).flatMap(({ key_ids }) => key_ids))];
+  const damaged = last ? last.objects_corrupt + last.objects_missing : 0;
   return (
-    <Load of={backups} what="the backups">
-      {({ configured, scheduler, backups: list }) =>
-        !configured || !scheduler ? (
-          <Nothing>The controller makes no backups. Set a directory on another disk as dir under [backup] in its configuration, and restart it.</Nothing>
-        ) : (
-          <div className="space-y-4">
-            {scheduler.last_failure ? (
-              <Callout tone="warn" title="The last backup failed.">
-                <p>
-                  {sentence(scheduler.last_failure)} {scheduler.last_failure_ms ? <Ago ms={scheduler.last_failure_ms} /> : null}
-                </p>
-              </Callout>
-            ) : null}
-            <Facts>
-              <Fact label="Every">{duration(scheduler.interval_secs * 1000)}</Fact>
-              <Fact label="Kept">the newest {scheduler.keep}</Fact>
-              <Fact label="In">
-                <code className="font-mono text-small break-all">{scheduler.target}</code>
-              </Fact>
-              <Fact label="Last one that worked">{scheduler.last_success_ms ? <Ago ms={scheduler.last_success_ms} /> : "None yet"}</Fact>
-            </Facts>
-            <BackUpNow running={scheduler.running} />
-            {list.length ? (
-              <Table caption="Backups, newest first" columns={["Made", "Version", { label: "Database", number: true }, { label: "Objects", number: true }, { label: "Took", number: true }]}>
-                {list.map(({ id, started_ms, version, metadata_bytes, objects, took_ms }) => (
-                  <Row key={id}>
-                    <Name>
-                      <time dateTime={new Date(started_ms).toISOString()}>{utc(started_ms)}</time>
-                      <span className="block font-mono text-small font-normal break-all text-quiet">{id}</span>
-                    </Name>
-                    <Cell label="Version">{version ?? NONE}</Cell>
-                    <Cell label="Database" number>
-                      {bytes(metadata_bytes)}
-                    </Cell>
-                    <Cell label="Objects" number>
-                      {objects.toLocaleString("en")}
-                    </Cell>
-                    <Cell label="Took" number>
-                      {duration(took_ms)}
-                    </Cell>
-                  </Row>
-                ))}
-              </Table>
-            ) : null}
-            <p className="max-w-prose text-quiet">The controller's master key is never in a backup. Without it, secrets in a restored one cannot be read: keep master.key somewhere else.</p>
+    <Section title="Backups" aside={<BackUpNow running={scheduler.running} />}>
+      <div className="flex max-w-[72ch] flex-col gap-2 px-(--gutter) pb-4 text-muted-foreground">
+        <p>
+          {scheduler.last_success_ms ? (
+            <>
+              The last one that worked: <span className="text-foreground"><Ago ms={scheduler.last_success_ms} /></span>.
+            </>
+          ) : (
+            "None has worked yet."
+          )}{" "}
+          They go to <code className="font-mono text-xs break-all text-foreground">{scheduler.target}</code>.
+        </p>
+        {keys.length ? <p>To restore one you need the master key{keys.length > 1 ? `s ${keys.join(", ")}` : ` ${keys[0]}`} as well, which is not in the backup. Keep a copy somewhere else.</p> : null}
+      </div>
+      {scheduler.last_failure ? (
+        <Warning>
+          <p className="font-medium">The last backup failed</p>
+          <p className="text-muted-foreground">
+            {sentence(scheduler.last_failure)} {scheduler.last_failure_ms ? <Ago ms={scheduler.last_failure_ms} /> : null}
+          </p>
+        </Warning>
+      ) : null}
+      {damaged ? (
+        <Warning>
+          <p className="font-medium">The last backup lacks {count(damaged, "object")}</p>
+          <p className="text-muted-foreground">They were damaged or gone on the controller itself: artifacts that can no longer be downloaded.</p>
+        </Warning>
+      ) : null}
+      {last?.target_open_to_others ? (
+        <Warning>
+          <p className="font-medium">Other accounts of that machine can read the backups</p>
+          <p className="text-muted-foreground">Take away their access to the directory.</p>
+        </Warning>
+      ) : null}
+      {list.length ? <DataTable label="Backups, newest first" columns={columns} groups={[{ key: "all", rows: list }]} rowKey={({ id }) => id} /> : null}
+      <Load of={settings} what="how often backups are made">
+        {(of) => (
+          <div className="-mt-px">
+            <AmountsForm label="Backups" action="Save schedule" rows={BACKUP_ROWS} of={of} />
           </div>
-        )
-      }
-    </Load>
+        )}
+      </Load>
+    </Section>
   );
 }

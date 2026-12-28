@@ -1,0 +1,437 @@
+/**
+ * The interface of a whole deployment, with real jobs: a controller with a data directory of its own, one worker with
+ * rootless Podman and a Git server over SSH, all on this machine and all gone afterwards.
+ *
+ *     node test/deployment.ts <path of the sentinel binary>      # KEEP=1 leaves it running at the end
+ *
+ * It needs the built interface, Playwright's Chromium, rootless Podman, git, ssh-keygen, curl and /usr/sbin/sshd, and
+ * the registry of BUSYBOX. It is no part of the suite: docs/development.md says when it is run.
+ */
+import { type ChildProcess, execFileSync, spawn } from "node:child_process";
+import { chmodSync, copyFileSync, createWriteStream, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:net";
+import { tmpdir, userInfo } from "node:os";
+import path from "node:path";
+import { chromium, expect, type Page } from "@playwright/test";
+import { type Answer, events, json, judge } from "./contract.ts";
+import { serving } from "./serving.ts";
+
+const binary = path.resolve(process.argv[2] ?? "");
+if (!process.argv[2] || !existsSync(binary)) throw new Error("usage: node test/deployment.ts <path of the sentinel binary>");
+const BUSYBOX = "docker.io/library/busybox@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662";
+const PASSWORD = "correct horse battery staple";
+const ROOT = "root@example.invalid";
+
+const freePort = () =>
+  new Promise<number>((resolve) => {
+    const probe = createServer().listen(0, "127.0.0.1", () => {
+      const { port } = probe.address() as { port: number };
+      probe.close(() => resolve(port));
+    });
+  });
+
+const dir = mkdtempSync(path.join(tmpdir(), "sentinel-web-"));
+const at = (...parts: string[]) => path.join(dir, ...parts);
+const [apiPort, linkPort, sshPort, webPort] = [await freePort(), await freePort(), await freePort(), await freePort()];
+const origin = `http://127.0.0.1:${webPort}`;
+const api = `http://127.0.0.1:${apiPort}`;
+const children: { name: string; process: ChildProcess }[] = [];
+let over = false;
+
+/** Runs until the end, and its log goes to a file that a failure shows the end of. */
+function start(name: string, command: string, args: string[]) {
+  const child = spawn(command, args, { cwd: dir, stdio: ["ignore", "pipe", "pipe"] });
+  const log = createWriteStream(at(`${name}.log`));
+  child.stdout.pipe(log);
+  child.stderr.pipe(log);
+  child.on("exit", (code) => over || console.error(`${name} ended early with ${code}`));
+  children.push({ name, process: child });
+}
+
+/** Ends once the process has written `text` to its log. */
+async function says(name: string, text: string) {
+  await expect.poll(() => (existsSync(at(`${name}.log`)) ? readFileSync(at(`${name}.log`), "utf8") : ""), { timeout: 60_000, message: `${name} never said ${text}` }).toContain(text);
+}
+
+const run = (command: string, args: string[], input?: string, env: Record<string, string> = {}) =>
+  execFileSync(command, args, { cwd: dir, encoding: "utf8", input, env: { ...process.env, ...env }, stdio: ["pipe", "pipe", "inherit"], timeout: 120_000 }).trim();
+const admin = (...args: string[]) => run(binary, ["admin", ...args, "--data-dir", at("controller")]);
+
+const AUTHOR = { GIT_AUTHOR_NAME: "Rui Tanaka", GIT_AUTHOR_EMAIL: "rui@example.invalid", GIT_COMMITTER_NAME: "Rui Tanaka", GIT_COMMITTER_EMAIL: "rui@example.invalid", GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" };
+const git = (...args: string[]) => run("git", ["-C", at("work"), ...args], undefined, AUTHOR);
+
+/** Commits `files` to a branch made from main and pushes it. */
+function push(branch: string, subject: string, files: Record<string, string>) {
+  git("checkout", "-q", "-B", branch, ...(branch === "main" ? [] : ["main"]));
+  for (const [name, text] of Object.entries(files)) {
+    mkdirSync(path.dirname(at("work", name)), { recursive: true });
+    writeFileSync(at("work", name), text);
+  }
+  git("add", "-A");
+  git("commit", "-q", "-m", subject);
+  git("push", "-q", at("origin.git"), branch);
+}
+
+const pipeline = (jobs: string) => `schema: 1
+on: [push]
+jobs:
+${jobs.replaceAll("IMAGE", BUSYBOX)}`;
+const SMALL = "    resources: {cpu: \"0.5\", memory: 256MiB, disk: 1GiB}\n";
+const PASSES = pipeline(`  build:
+    image: IMAGE
+${SMALL}    steps:
+      - id: compile
+        run: echo compiling && sleep 6 && mkdir -p out && echo built > out/app
+    artifacts:
+      - {name: app, paths: ["out/**"]}
+`);
+const FAILS = pipeline(`  build:
+    image: IMAGE
+${SMALL}    steps:
+      - {id: compile, run: echo compiling}
+  test:
+    needs: [build]
+    image: IMAGE
+${SMALL}    steps:
+      - id: unit
+        run: cat test-output.txt; exit 101
+`);
+const ENDLESS = pipeline(`  soak:
+    image: IMAGE
+${SMALL}    steps:
+      - id: loop
+        run: i=0; while true; do i=$((i+1)); echo "round $i"; sleep 1; done
+`);
+const NOWHERE = pipeline(`  render:
+    image: IMAGE
+    runs_on: {labels: [gpu]}
+${SMALL}    steps:
+      - {id: render, run: "true"}
+`);
+/** What `cargo test` prints. */
+const TEST_OUTPUT = `
+running 2 tests
+test total::tests::adds ... ok
+test total::tests::rounds_up ... FAILED
+
+failures:
+
+---- total::tests::rounds_up stdout ----
+
+thread 'total::tests::rounds_up' (17) panicked at src/total.rs:9:9:
+assertion \`left == right\` failed: a half cent is the customer's
+  left: 1999
+ right: 2000
+note: run with \`RUST_BACKTRACE=1\` environment variable to display a backtrace
+
+
+failures:
+    total::tests::rounds_up
+
+test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+error: test failed, to rerun pass \`--lib\`
+`;
+const SOURCE = "pub fn total(cents: f64) -> i64 {\n    cents as i64\n}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn rounds_up() {\n        assert_eq!(super::total(1999.5), 2000, \"a half cent is the customer's\");\n    }\n}\n";
+
+const browser = await chromium.launch();
+const context = await browser.newContext({ baseURL: origin, viewport: { width: 1440, height: 900 } });
+const errors: string[] = [];
+context.on("weberror", (error) => errors.push(error.error().message));
+context.on("console", (message) => message.type() === "error" && !message.text().startsWith("Failed to load resource") && errors.push(message.text()));
+const page = await context.newPage();
+const heading = (of: Page) => of.locator("main h1, main h2").first();
+const picture = async (name: string) => {
+  if (process.env.PICTURES) await page.screenshot({ path: path.join(process.env.PICTURES, `${name}.png`) });
+};
+
+async function step(name: string, work: () => Promise<unknown>) {
+  await work();
+  console.log(`ok: ${name}`);
+}
+
+// A run is called "Push to main" here: the controller knows a commit's subject only from GitHub.
+
+/** The newest run of a branch, once there is one. */
+async function newest(branch: string): Promise<{ id: string; state: string }> {
+  let found: { id: string; state: string }[] = [];
+  await expect
+    .poll(async () => (found = ((await json(context, `/api/v1/runs?repository=acme/ledger&branch=${branch}&limit=1`)) as { runs: typeof found }).runs).length, { timeout: 30_000, message: `the push to ${branch} started no run` })
+    .toBe(1);
+  return found[0]!;
+}
+const settled = (branch: string, state: string) => expect.poll(async () => (await newest(branch)).state, { timeout: 120_000, message: `the run of ${branch}` }).toBe(state);
+
+let web: Awaited<ReturnType<typeof serving>> | null = null;
+let failed = false;
+const asked: string[] = [];
+const watcher = await context.newPage();
+try {
+  mkdirSync(at("ssh"), { mode: 0o700 });
+  for (const name of ["host", "deploy"]) run("ssh-keygen", ["-q", "-t", "ed25519", "-N", "", "-C", "", "-f", at("ssh", name)]);
+  copyFileSync(at("ssh/deploy.pub"), at("ssh/authorized_keys"));
+  writeFileSync(
+    at("ssh/sshd_config"),
+    ["Port " + sshPort, "ListenAddress 127.0.0.1", "HostKey " + at("ssh/host"), "AuthorizedKeysFile " + at("ssh/authorized_keys"), "PidFile none", "PasswordAuthentication no", "KbdInteractiveAuthentication no", "UsePAM no", "StrictModes no", ""].join("\n"),
+  );
+  start("sshd", "/usr/sbin/sshd", ["-D", "-e", "-f", at("ssh/sshd_config")]);
+  run("git", ["init", "-q", "--bare", "--initial-branch=main", at("origin.git")]);
+  run("git", ["init", "-q", "--initial-branch=main", at("work")]);
+
+  mkdirSync(at("controller"), { mode: 0o700 });
+  writeFileSync(at("server.toml"), `data_dir = "${at("controller")}"
+log_format = "json"
+listen = "127.0.0.1:${linkPort}"
+api_listen = "127.0.0.1:${apiPort}"
+public_url = "${origin}"
+`);
+  start("controller", binary, ["server", "--config", at("server.toml")]);
+  await says("controller", "api_listening");
+  web = await serving(webPort, { SENTINEL_API: api });
+
+  const next = () => page.getByRole("button", { name: "Next" }).click();
+  await step("a new deployment is set up in the browser", async () => {
+    await page.goto("/");
+    await expect(page).toHaveURL(/\/setup$/);
+    await page.getByLabel("Setup token").fill(readFileSync(at("controller/setup-token"), "utf8").trim());
+    await next();
+    await page.getByLabel("Email address").fill(ROOT);
+    await page.getByLabel("Password", { exact: true }).fill(PASSWORD);
+    await next();
+    await next();
+    await page.getByLabel("First organization").fill("acme");
+    await next();
+    await next();
+    await page.getByRole("button", { name: "Create all of this" }).click();
+    await expect(page.getByRole("heading", { level: 1 })).toHaveText("Protect your account");
+    await page.getByRole("button", { name: "Not now" }).click();
+    await expect(page.getByRole("heading", { level: 1 })).toHaveText("Sentinel is ready");
+    await page.getByRole("link", { name: "Go to the overview" }).click();
+    await expect(heading(page)).toHaveText("Three steps to the first run");
+    await picture("first-steps");
+  });
+
+  // Stays open and is never loaded again: what it shows, it was told.
+  watcher.on("requestfinished", (request) => asked.push(`${((Date.now() - begun) / 1000).toFixed(1)} ${request.method()} ${request.url().replace(origin, "")} ${Math.round(request.timing().responseEnd)}`));
+  const begun = Date.now();
+  await watcher.goto("/");
+
+  await step("a repository on another Git server is added in the browser", async () => {
+    await page.getByRole("link", { name: "Use another Git server" }).click();
+    await page.getByLabel("Address").fill(`ssh://${userInfo().username}@127.0.0.1:${sshPort}${at("origin.git")}`);
+    await page.getByLabel("Name here").fill("ledger");
+    await page.getByLabel("Deploy key").fill(readFileSync(at("ssh/deploy"), "utf8"));
+    await page.getByLabel("Host key").fill(`[127.0.0.1]:${sshPort} ${readFileSync(at("ssh/host.pub"), "utf8").trim()}`);
+    await page.getByLabel("Runs start").selectOption({ label: "When the Git server reports a push" });
+    await page.getByRole("button", { name: "Add repository" }).click();
+    const proof = page.getByRole("dialog", { name: "Confirm that it is you" });
+    await proof.getByLabel("Your password").fill(PASSWORD);
+    await proof.getByRole("button", { name: "Confirm" }).click();
+    await page.getByRole("button", { name: "Allow it and add the repository" }).click();
+    await expect(page.getByText(/^SENTINEL_HOOK_SECRET=/)).toBeVisible({ timeout: 30_000 });
+    const hook = await page.getByText(/^SENTINEL_(INTAKE_URL|HOOK_SECRET)=/).allTextContents();
+    copyFileSync(path.join(import.meta.dirname, "../../examples/hooks/post-receive"), at("origin.git/hooks/post-receive"));
+    chmodSync(at("origin.git/hooks/post-receive"), 0o755);
+    writeFileSync(at("origin.git/hooks/sentinel-hook.env"), hook.join("\n") + "\n", { mode: 0o600 });
+    await page.getByRole("button", { name: "I have stored it" }).click();
+    await expect(page.getByRole("heading", { name: "ledger", level: 1 })).toBeVisible();
+    await expect(page.getByText("The repository has no commit yet.")).toBeVisible();
+    await picture("repository-empty");
+    await expect(heading(watcher)).toHaveText("Two steps to the first run", { timeout: 30_000 });
+  });
+
+  await step("a worker that is added shows by itself", async () => {
+    admin("pool", "create", "--name", "local", "--tenant", "acme");
+    mkdirSync(at("worker"), { mode: 0o700 });
+    const enrollment = admin("worker", "enroll", "--pool", "local");
+    run(binary, ["worker", "enroll", "--controller-url", api, "--name", "local-1", "--config", at("worker.toml"), "--data-dir", at("worker")], enrollment);
+    start("worker", binary, ["worker", "--config", at("worker.toml"), "--log-format", "json"]);
+    await says("worker", "executor_ready");
+    await expect(heading(watcher)).toHaveText("One step to the first run", { timeout: 30_000 });
+    await expect(watcher.getByText("local-1 is ready")).toBeVisible();
+    await expect(watcher.getByText(/has no commit yet/)).toBeVisible({ timeout: 15_000 });
+  });
+
+  await step("the first push turns the page into the overview", async () => {
+    push("main", "Add the pipeline", { ".sentinel.yml": PASSES, "src/total.rs": SOURCE, "test-output.txt": TEST_OUTPUT });
+    await expect(watcher.getByRole("link", { name: "Push to main" })).toBeVisible({ timeout: 60_000 });
+    await expect(watcher.getByText("Running now")).toBeVisible();
+    await settled("main", "passed");
+    await expect(heading(watcher)).toHaveText("Nothing needs you", { timeout: 30_000 });
+    // It says that the next push shows up, and was not loaded again since.
+    await expect(page.getByRole("row", { name: /main/ })).toBeVisible();
+    await expect(page.getByText(/compiles: 1 job/)).toBeVisible();
+    await page.goto("/");
+    await expect(heading(page)).toHaveText("Nothing needs you");
+    await picture("overview-calm");
+  });
+
+  await step("the list of runs follows a push from its start to its failure", async () => {
+    await page.goto("/runs");
+    await expect(page.getByRole("link", { name: "Push to main" }).first()).toBeVisible();
+    push("round-totals", "Round totals down", { ".sentinel.yml": FAILS });
+    await expect(page.getByRole("link", { name: "Push to round-totals" }).first()).toBeVisible({ timeout: 30_000 });
+    await settled("round-totals", "failed");
+    await expect(page.locator("main").getByText(/a half cent is the customer's/).first()).toBeVisible({ timeout: 30_000 });
+    await picture("runs");
+  });
+
+  await step("the failed run says why, and its log opens at the line", async () => {
+    const { id } = await newest("round-totals");
+    await page.goto(`/runs/${id}`);
+    await expect(page.getByRole("heading", { level: 1 })).toHaveText("Push to round-totals");
+    const why = page.getByRole("region", { name: "Why it failed" });
+    await expect(why.getByRole("heading", { name: /a half cent is the customer's/ })).toBeVisible();
+    await expect(why.getByText("src/total.rs:9").first()).toBeVisible();
+    await expect(why.getByRole("region", { name: "Source around the failure" }).locator("[aria-current]")).toContainText("assert_eq!(super::total(1999.5)");
+    await picture("run-failed");
+    await why.getByRole("link", { name: /^Open log at line/ }).click();
+    await expect(page.getByRole("region", { name: /^Log of/ }).getByText(/panicked at src\/total\.rs:9:9/)).toBeInViewport();
+    await picture("log-failed");
+  });
+
+  await step("a live log is followed, and its run is canceled from its page", async () => {
+    push("soak", "Run until somebody stops it", { ".sentinel.yml": ENDLESS });
+    const { id } = await newest("soak");
+    await page.goto(`/runs/${id}`);
+    await expect(page.getByRole("treegrid").getByRole("row", { name: /^Running soak/ })).toBeVisible({ timeout: 60_000 });
+    const attempt = ((await json(context, `/api/v1/runs/${id}`)) as { jobs: { attempt: string }[] }).jobs[0]!.attempt;
+    // A browser of its own: one opens six connections to a server without HTTP/2, and each tab in view holds up to four.
+    const other = await browser.newContext({ baseURL: origin, storageState: await context.storageState() });
+    const log = await other.newPage();
+    await log.goto(`/runs/${id}/logs/${attempt}`);
+    const rounds = log.getByRole("region", { name: /^Log of/ });
+    await expect(rounds.getByText("round 3", { exact: true })).toBeVisible({ timeout: 30_000 });
+    await expect(rounds.getByText("round 8", { exact: true })).toBeVisible({ timeout: 30_000 });
+    await expect(async () => {
+      await page.getByRole("button", { name: "Cancel run" }).click({ timeout: 500 });
+      await expect(page.getByRole("alertdialog")).toBeVisible({ timeout: 500 });
+    }).toPass({ timeout: 20_000 });
+    await page.getByRole("alertdialog").getByRole("button", { name: "Cancel run" }).click();
+    await expect(page).toHaveTitle(/^Canceled: Push to soak/, { timeout: 60_000 });
+    await expect(log.getByRole("button", { name: "Following" })).toHaveCount(0, { timeout: 30_000 });
+    await other.close();
+    await picture("run-canceled");
+  });
+
+  await step("the queue names what nobody has", async () => {
+    await page.goto("/queue");
+    push("render", "Render the brochure", { ".sentinel.yml": NOWHERE });
+    await expect(page.locator("main").getByText("Push to render").first()).toBeVisible({ timeout: 30_000 });
+    await expect(page.locator("main").getByText(/no worker has the label/).first()).toBeVisible();
+    await picture("queue");
+    await page.goto("/");
+    await expect(heading(page)).toHaveText(/failed, one job has nowhere to run/);
+    await expect(heading(watcher)).toHaveText(/failed, one job has nowhere to run/, { timeout: 30_000 });
+    await picture("overview");
+  });
+
+  await step("the pages of the organization, the worker and the platform open", async () => {
+    await page.goto("/organizations/acme/members");
+    await expect(page.locator("main").getByText(/admin/i).first()).toBeVisible();
+    await picture("members");
+    await page.goto("/organizations/acme/repositories/ledger");
+    await expect(page.getByRole("row", { name: /render/ })).toBeVisible();
+    await picture("repository");
+    for (const address of ["/workers", "/history?repo=acme/ledger", "/history/flaky?repo=acme/ledger", "/history/search?repo=acme/ledger&q=round", ...["", "/invitations", "/repositories", "/secrets", "/service-accounts", "/storage", "/runner", "/activity"].map((each) => "/organizations/acme" + each), ...["", "/applications", "/registration", "/pools", "/storage", "/audit"].map((each) => "/platform" + each), "/account", "/setup/github"]) {
+      const answer = await page.goto(address);
+      expect(answer?.status(), address).toBe(200);
+      await expect(page.getByRole("heading", { level: 1 }), address).toBeVisible();
+      await expect(page.locator("main").getByText(/could not (be )?read/i), address).toHaveCount(0);
+    }
+  });
+
+  await step("every response has the shape its type says", contract);
+  expect(errors).toEqual([]);
+} catch (error) {
+  failed = true;
+  console.error(error instanceof Error ? error.stack!.slice(0, 2000) : error);
+  console.error(asked.slice(-60).join("\n"), "\n", (await watcher.locator("main").innerText()).slice(0, 1500));
+  console.error(JSON.stringify(await json(context, "/api/v1/runs?limit=2").catch(String)).slice(0, 1500));
+  console.error(`The page was ${page.url()} and said:
+${(await page.locator("body").innerText().catch(() => "")).slice(0, 3000)}`);
+  if (errors.length) console.error("Errors of the pages:", errors);
+  for (const { name } of children) console.error(`--- the end of ${name}.log
+${readFileSync(at(`${name}.log`), "utf8").split("\n").slice(-12).map((line) => line.slice(0, 300)).join("\n")}`);
+  await page.screenshot({ path: path.join(process.env.PICTURES ?? dir, "failed.png") }).catch(() => {});
+}
+if (process.env.KEEP && !failed) {
+  console.log(`${origin}  (${ROOT}, ${PASSWORD}), until this is interrupted`);
+  await new Promise((resolve) => process.once("SIGINT", resolve));
+}
+over = true;
+await browser.close();
+web?.stop();
+// The worker first: it ends its jobs and says so.
+for (const { process: child } of children.reverse()) {
+  if (child.exitCode !== null || child.signalCode !== null) continue;
+  const ended = new Promise((resolve) => child.once("exit", resolve));
+  child.kill("SIGTERM");
+  await Promise.race([ended, new Promise((resolve) => setTimeout(resolve, 30_000).unref())]);
+  child.kill("SIGKILL");
+}
+// Files that a job wrote belong to its own user ids, so only Podman can remove them.
+if (existsSync(dir)) {
+  try {
+    rmSync(dir, { recursive: true, force: true });
+  } catch {
+    run("podman", ["unshare", "rm", "-rf", dir]);
+  }
+}
+process.exit(failed ? 1 : 0);
+
+async function contract() {
+  const of = async (branch: string) => {
+    const { id } = await newest(branch);
+    const { jobs } = (await json(context, `/api/v1/runs/${id}`)) as { jobs: { name: string; attempt: string | null }[] };
+    return { id, attempt: jobs.findLast(({ attempt }) => attempt)?.attempt, build: jobs.find(({ name }) => name === "build")?.attempt };
+  };
+  const [good, bad, stopped, waiting] = [await of("main"), await of("round-totals"), await of("soak"), await of("render")];
+  const { artifacts } = (await json(context, `/api/v1/runs/${good.id}/artifacts`)) as { artifacts: { id: string }[] };
+  const repo = "/tenants/acme/repos/ledger";
+  const reads: [module: string, type: string, path: string][] = [
+    ["types", "Me", "/me"],
+    ["types", "Tenants", "/tenants"],
+    ["types", "Repositories", "/tenants/acme/repos"],
+    ["types", "RunPage", "/runs?limit=10"],
+    ["types", "RunPage", "/runs?tenant=acme&limit=2"],
+    ["types", "RunHistogram", "/runs/histogram"],
+    ["types", "RepositoriesSummary", "/repositories/summary"],
+    ...[good, bad, stopped, waiting].flatMap(({ id }): [string, string, string][] => [
+      ["types", "Run", `/runs/${id}`],
+      ["types", "RunSnapshot", `/runs/${id}/wait`],
+      ["types", "Pipeline", `/runs/${id}/pipeline`],
+      ["types", "Artifacts", `/runs/${id}/artifacts`],
+    ]),
+    ["types", "ArtifactDetail", `/runs/${good.id}/artifacts/${artifacts[0]!.id}`],
+    ...[good, bad, stopped].flatMap(({ attempt }): [string, string, string][] => [
+      ["types", "AttemptSteps", `/attempts/${attempt}/steps`],
+      ["types", "AttemptCaches", `/attempts/${attempt}/summary`],
+      ["types", "LogPage", `/attempts/${attempt}/logs?limit=3`],
+      ["types", "LogOutline", `/attempts/${attempt}/logs/outline`],
+    ]),
+    ["types", "Failure", `/attempts/${bad.attempt}/failure?budget=6144&limit=10`],
+    ["types", "LogMatches", `/attempts/${bad.attempt}/logs/search?q=total&limit=2`],
+    ["types", "SourceExcerpt", `/attempts/${bad.attempt}/source?path=src/total.rs&line=9`],
+    ["work", "Queue", "/queue?tenant=acme"],
+    ["work", "Workers", "/workers?tenant=acme"],
+    ["work", "Durations", `${repo}/durations?runs=25`],
+    ["work", "Comparison", `${repo}/compare?base=${good.build}&head=${bad.build}`],
+    ["work", "FlakyTests", `${repo}/flakes?days=14`],
+    ["work", "RepositoryMatches", `${repo}/logs/search?q=round&limit=2`],
+    ["sources", "Source", `${repo}/source`],
+    ["sources", "Deliveries", `${repo}/deliveries?limit=5`],
+    ["sources", "PipelineState", `${repo}/pipeline`],
+    ["administration", "Members", "/tenants/acme/members"],
+    ["administration", "Hosts", "/admin/workers"],
+    ["administration", "Pools", "/admin/pools"],
+  ];
+  const parts = "active,pending,failed,mine,day,repositories,queue,workers,care,hosts";
+  await judge([
+    ...(await Promise.all(reads.map(async ([module, type, where]): Promise<Answer> => [module, type, await json(context, `/api/v1${where}`)]))),
+    ["aggregate", "Work", await json(context, `/aggregate/work?of=${parts}&org=acme&admin=acme`)],
+    ["aggregate", "RunDetails", await json(context, `/aggregate/run/${good.id}`)],
+    ["aggregate", "RunDetails", await json(context, `/aggregate/run/${bad.id}`)],
+    ...(await events(context, origin, `/runs/${bad.id}/events`, "finished")).map(([name, data]): Answer => ["types", { status: "StatusEvent", run: "RunEvent", finished: "RunEvent" }[name]!, JSON.parse(data)]),
+  ]);
+}

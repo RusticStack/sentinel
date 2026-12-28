@@ -104,6 +104,7 @@ fn callback(
         &f.store,
         PROVIDER,
         &identity.subject,
+        None,
         Policy::default(),
         now,
     )
@@ -136,11 +137,20 @@ fn a_linked_github_account_signs_in_end_to_end() {
         },
         PROVIDER,
         "4242",
+        None,
         at(3),
     )
     .unwrap();
 
-    let state = sign_in::begin(&f.store, PROVIDER, Some("/runs"), at(10), 60_000).unwrap();
+    let state = sign_in::begin(
+        &f.store,
+        PROVIDER,
+        sentinel_store::github_app::stand_in_id(),
+        Some("/runs"),
+        at(10),
+        60_000,
+    )
+    .unwrap();
     let mut state_text = String::new();
     state.expose(&mut state_text);
     let set_cookie = cookie::issue_sign_in(&state, 600);
@@ -173,7 +183,15 @@ fn a_linked_github_account_signs_in_end_to_end() {
 #[test]
 fn a_callback_without_the_browsers_own_state_is_refused() {
     let f = fixture(4242);
-    let state = sign_in::begin(&f.store, PROVIDER, None, at(10), 60_000).unwrap();
+    let state = sign_in::begin(
+        &f.store,
+        PROVIDER,
+        sentinel_store::github_app::stand_in_id(),
+        None,
+        at(10),
+        60_000,
+    )
+    .unwrap();
     let mut state_text = String::new();
     state.expose(&mut state_text);
 
@@ -205,7 +223,15 @@ fn a_callback_without_the_browsers_own_state_is_refused() {
 fn an_unlinked_github_account_is_verified_but_admitted_to_nothing() {
     let f = fixture(9999);
     local_auth::bootstrap(&f.store, "root", "Root", b"an operator password", at(0)).unwrap();
-    let state = sign_in::begin(&f.store, PROVIDER, None, at(10), 60_000).unwrap();
+    let state = sign_in::begin(
+        &f.store,
+        PROVIDER,
+        sentinel_store::github_app::stand_in_id(),
+        None,
+        at(10),
+        60_000,
+    )
+    .unwrap();
     let mut state_text = String::new();
     state.expose(&mut state_text);
 

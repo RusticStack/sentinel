@@ -78,7 +78,9 @@ ProtectSystem=strict
 ReadWritePaths=/run/user/@UID@
 # `read-only`, not `yes`: `yes` hides /run/user, where Podman keeps its runtime.
 ProtectHome=read-only
-PrivateTmp=yes
+# Not PrivateTmp: systemd deletes that directory when the service stops, while the process that holds
+# Podman's namespaces lives on with it, and pasta then finds no /tmp for the next job with a network.
+TemporaryFileSystem=/tmp:mode=1777,nosuid,nodev /var/tmp:mode=1777,nosuid,nodev
 PrivateMounts=yes
 RemoveIPC=yes
 # /dev/fuse for fuse-overlayfs, /dev/net/tun for pasta (job_network = "egress"),
