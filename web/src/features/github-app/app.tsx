@@ -23,7 +23,7 @@ export function AppFacts({ app: { app, webhook_url }, signIn }: { app: GithubApp
   if (!app) return null;
   return (
     <Section title="The App" id="app">
-      <Facts>
+      <Facts className="max-w-160">
         <Fact label="Name">
           <a href={app.html_url} className="underline decoration-line-strong hover:decoration-current">
             {app.name}

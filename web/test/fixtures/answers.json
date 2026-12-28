@@ -75,6 +75,44 @@
   },
   {
     "answer": {
+      "github": null
+    },
+    "module": "types",
+    "request": "/sign-in",
+    "type": "SignInWays"
+  },
+  {
+    "answer": {
+      "app": null,
+      "can_create": false,
+      "create_refusal": "no_public_url",
+      "install_url": null,
+      "public_url": null,
+      "reason": "no_public_url",
+      "webhook_reachable": false,
+      "webhook_url": null
+    },
+    "module": "types",
+    "request": "/github/app",
+    "type": "GithubApp"
+  },
+  {
+    "answer": {
+      "app": null,
+      "can_create": false,
+      "create_refusal": "no_public_url",
+      "install_url": null,
+      "public_url": null,
+      "reason": "no_public_url",
+      "webhook_reachable": false,
+      "webhook_url": null
+    },
+    "module": "types",
+    "request": "/tenants/acme/github/app",
+    "type": "GithubApp"
+  },
+  {
+    "answer": {
       "next": null,
       "repos": [
         {
@@ -2301,49 +2339,59 @@
     "answer": {
       "events": [
         {
-          "actor": "usr_9f052901-2b59-430b-aaa6-0fb11e28b648",
-          "at_ms": 1798394168466,
+          "actor": "usr_0498d3a3-906c-4e37-bb3f-893636d0d27f",
+          "actor_name": "Root Admin",
+          "at_ms": 1798497707589,
           "detail": "email",
           "event": "invitation-created",
           "host_local": false,
           "seq": 20,
-          "subject": null
+          "subject": null,
+          "subject_name": null
         },
         {
-          "actor": "usr_9f052901-2b59-430b-aaa6-0fb11e28b648",
-          "at_ms": 1798394168447,
+          "actor": "usr_0498d3a3-906c-4e37-bb3f-893636d0d27f",
+          "actor_name": "Root Admin",
+          "at_ms": 1798497707575,
           "detail": null,
           "event": "grant-changed",
           "host_local": false,
           "seq": 19,
-          "subject": "usr_d0bfe6ff-3f03-4f0b-927e-63f9fb60229d"
+          "subject": "usr_d66f6410-f92a-48aa-b291-17b44b30f239",
+          "subject_name": "Dana"
         },
         {
           "actor": null,
-          "at_ms": 1798394168393,
+          "actor_name": null,
+          "at_ms": 1798497707470,
           "detail": "settings source_destinations",
           "event": "policy-changed",
           "host_local": true,
           "seq": 18,
-          "subject": null
+          "subject": null,
+          "subject_name": null
         },
         {
           "actor": null,
-          "at_ms": 1798394168248,
+          "actor_name": null,
+          "at_ms": 1798497707157,
           "detail": "fixture",
           "event": "token-issued",
           "host_local": true,
           "seq": 17,
-          "subject": "usr_9f052901-2b59-430b-aaa6-0fb11e28b648"
+          "subject": "usr_0498d3a3-906c-4e37-bb3f-893636d0d27f",
+          "subject_name": "Root Admin"
         },
         {
           "actor": null,
-          "at_ms": 1798394168248,
+          "actor_name": null,
+          "at_ms": 1798497707155,
           "detail": null,
           "event": "registration-pending",
           "host_local": false,
           "seq": 16,
-          "subject": "usr_f8143d42-114c-4fc3-9e28-b68e1a4b7964"
+          "subject": "usr_16e197bc-e1d7-4772-9a54-92d977170944",
+          "subject_name": "Pat"
         }
       ],
       "next": 16
