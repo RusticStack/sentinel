@@ -31,6 +31,8 @@ use sentinel_store::{
 };
 use serde_json::{Value, json};
 
+#[path = "support/cold.rs"]
+mod cold;
 #[path = "support/served.rs"]
 mod served;
 
@@ -1487,6 +1489,8 @@ const ACCESS: &[(Who, &[&str])] = &[
             "POST /api/v1/logout",
             "GET /api/v1/me",
             "GET /api/v1/me/security",
+            "GET /api/v1/me/sessions",
+            "DELETE /api/v1/me/sessions/{}",
             "POST /api/v1/me/email",
             "POST /api/v1/me/email/resend",
             "POST /api/v1/step-up",
@@ -1709,6 +1713,7 @@ fn filled(route: &str, t: &Target) -> String {
             ("{}", Some("grants" | "members" | "service-accounts" | "registrations")) => {
                 t.user.clone()
             }
+            ("{}", Some("sessions")) => sentinel_core::SessionId::new().to_string(),
             ("{}", Some("secrets" | "secret-bindings")) => "TOKEN".into(),
             ("{}", Some("versions")) => "1".into(),
             ("{}", Some("invitations")) => sentinel_core::InvitationId::new().to_string(),
@@ -1831,6 +1836,9 @@ fn every_route_has_an_access_rule_and_keeps_it() {
     let member = session(&d, "reader");
     let owner = session(&d, d.owner.username);
     let root = session_with(&d, "root", "an operator password, long enough");
+    for (cookie, _) in [&outsider, &member, &owner, &root] {
+        cold::forget_proof(&d.store, cookie);
+    }
     let ask = |route: &str, t: &Target, who: Option<&(String, String)>| {
         let (method, _) = route.split_once(' ').unwrap();
         let expected = if route.ends_with("/import") {

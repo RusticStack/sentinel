@@ -2,6 +2,9 @@
 //! opened as a pull request, and a compile error read where the person looks. GitHub is the double whose answers have the
 //! shape of its recorded ones; the Git server is a table of what each remote holds.
 
+#[path = "support/cold.rs"]
+mod cold;
+
 #[path = "../../sentinel-intake/tests/registry/mod.rs"]
 mod registry;
 
@@ -402,10 +405,9 @@ impl Deployment {
         let none = [("cookie", ""), ("x-sentinel-csrf", "")];
         let (status, cookie, body) = self.exchange(none, "POST", "/api/v1/login", &login);
         assert_eq!(status, 200, "{body}");
-        Session(
-            cookie.unwrap().split(';').next().unwrap().to_owned(),
-            body["csrf"].as_str().unwrap().to_owned(),
-        )
+        let cookie = cookie.unwrap().split(';').next().unwrap().to_owned();
+        cold::forget_proof(&self.store, &cookie);
+        Session(cookie, body["csrf"].as_str().unwrap().to_owned())
     }
 
     fn step_up(&self, who: &Session) {

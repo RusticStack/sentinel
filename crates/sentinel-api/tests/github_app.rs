@@ -4,6 +4,9 @@
 
 use std::sync::{Arc, Mutex};
 
+#[path = "support/cold.rs"]
+mod cold;
+
 #[path = "support/github_app.rs"]
 mod support;
 use support::{CLIENT_SECRET, WEBHOOK_SECRET, test_key};
@@ -287,6 +290,7 @@ impl Deployment {
             .find(|(n, _)| n == "set-cookie")
             .map(|(_, v)| v.split(';').next().unwrap().to_owned())
             .unwrap();
+        cold::forget_proof(&self.store, &cookie);
         Session {
             cookie,
             csrf: body["csrf"].as_str().unwrap().to_owned(),

@@ -472,7 +472,7 @@ fn an_account_sees_where_it_is_signed_in_and_ends_any_of_it() {
     let f = Fixture::new(1);
     let here = session_from(&f, "root", FIREFOX, "203.0.113.7");
     let there = session_from(&f, "root", "curl/8.14.1", "2001:db8::7");
-    let stranger = session(&f, "dev");
+    let stranger = session(&f, "dana");
 
     let seen = signed_in(&f, &here);
     let brief = |each: &Value| {
@@ -539,7 +539,7 @@ fn a_password_just_given_confirms_unless_the_account_has_a_second_factor() {
     let confirmed = |s: &(String, String)| {
         let (status, _, me) = send(&f, "GET", "/api/v1/me", None, s);
         assert_eq!(status, 200, "{me}");
-        assert_eq!(me["display_name"], "Root");
+        assert_eq!(me["display_name"], "Root Admin");
         me["stepped_up"].as_bool().unwrap()
     };
     let first = session(&f, "root");

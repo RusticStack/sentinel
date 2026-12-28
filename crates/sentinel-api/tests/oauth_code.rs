@@ -19,6 +19,9 @@ use sentinel_store::{
 };
 use serde_json::{Value, json};
 
+#[path = "support/cold.rs"]
+mod cold;
+
 pub const PASSWORD: &str = "correct horse battery staple";
 const REDIRECT: &str = "http://127.0.0.1:49152/callback";
 const MCP_TEST_REDIRECT: &str = "http://127.0.0.1:33419/callback";
@@ -1496,6 +1499,7 @@ fn approval_returns_a_code_that_exchanges_exactly_once() {
 fn administrative_scopes_are_approved_only_with_a_fresh_proof() {
     let d = deployment();
     let cookie = sign_in(&d, "root");
+    cold::forget_proof(&d.store, &cookie);
     let verifier = pkce::verifier();
     let pairs = with(
         request_pairs(&pkce::challenge(&verifier)),

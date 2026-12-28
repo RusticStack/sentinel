@@ -1,7 +1,8 @@
 [
   {
     "answer": {
-      "changes": "a7bd1fa81d873a4ae359d487fc5935de",
+      "changes": "92e447e6e475e6508807b1d3ab8dbe68",
+      "display_name": "Root Admin",
       "email": null,
       "email_verified": false,
       "expires_ms": null,
@@ -23,7 +24,7 @@
       "stepped_up": false,
       "super_admin": true,
       "tenant": null,
-      "user": "usr_7585b664-0286-495f-9d4a-5782edb2c5e3",
+      "user": "usr_be77c7c5-233c-4587-8984-7012b39868c8",
       "username": "root",
       "via": "bearer"
     },

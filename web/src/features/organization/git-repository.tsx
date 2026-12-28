@@ -115,7 +115,7 @@ export function GitRepository({ slug, platform }: { slug: string; platform: bool
       {ssh ? (
         <>
           <FormRow label="Deploy key" hint="The private half, without a passphrase. Reading is all it has to allow. It is sealed, and nobody can read it back." error={problems.private_key}>
-            {(wiring) => <Textarea {...wiring} {...text} name="private_key" rows={4} placeholder="-----BEGIN OPENSSH PRIVATE KEY-----" className="max-w-120 font-mono text-xs!" />}
+            {(wiring) => <Textarea {...wiring} {...text} name="private_key" rows={4} className="max-w-120 font-mono text-xs!" placeholder="-----BEGIN OPENSSH PRIVATE KEY-----" />}
           </FormRow>
           <FormRow label="Host key" hint="Sentinel talks only to the server that has it. Compare it with what the server's operator says." error={problems.trust}>
             {(wiring) => (
