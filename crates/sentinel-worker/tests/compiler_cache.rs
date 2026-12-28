@@ -77,6 +77,7 @@ fn env<'a>(root: &'a Path, ws: &'a Path) -> Context<'a> {
         backend: clone::detect(root),
         checkout_began: std::time::SystemTime::now(),
         compiled: &[],
+        overlay: None,
     }
 }
 
@@ -88,6 +89,7 @@ fn mounts_of(a: &sentinel_cache::attach::Attached) -> Vec<Mount> {
             host: t.dir.clone(),
             container: t.container.clone(),
             read_only: false,
+            overlay: None,
         })
         .collect()
 }

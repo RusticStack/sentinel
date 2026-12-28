@@ -4,12 +4,12 @@ import type { Member, Role } from "@/api/administration";
 import { why } from "@/components/form/use-change";
 import { toast } from "@/components/form/messages";
 import { type Column, DataTable } from "@/components/table/data-table";
-import { type MenuEntry, RowMenu, useRowMenu } from "@/components/table/row-menu";
-import { Button } from "@/components/ui/button";
+import { Button, buttonVariants } from "@/components/ui/button";
 import { Empty } from "@/components/ui/empty";
 import { ChevronDownIcon, CopyIcon, EllipsisIcon, KeyRoundIcon, LogOutIcon, SearchIcon, SquareTerminalIcon, Trash2Icon, UserIcon } from "@/components/ui/icons";
 import { InputGroup, InputGroupInput } from "@/components/ui/input-group";
 import { Link } from "@/components/ui/link";
+import { MenuButton, type MenuEntry } from "@/components/ui/menu-button";
 import { Ago } from "@/components/time/elapsed";
 import { day } from "@/lib/format";
 import { serviceAccountHref } from "@/lib/places";
@@ -36,8 +36,6 @@ interface MemberTableProps {
 
 export function MemberTable({ slug, members, me, q }: MemberTableProps) {
   const { busy, send, press } = useAccessChange();
-  const roleMenu = useRowMenu();
-  const moreMenu = useRowMenu();
   const [asking, setAsking] = useState<{ member: Member; role: Role | null } | null>(null);
   const [text, setText] = useState(q);
   const [drawn, setDrawn] = useState(PAGE);
@@ -111,10 +109,18 @@ export function MemberTable({ slug, members, me, q }: MemberTableProps) {
         member.source === "github" ? (
           <span className="text-muted-foreground">{roleName(member.role)}</span>
         ) : (
-          <Button id={`role-${member.user}`} variant="ghost" size="sm" className="-my-1 -ml-2.5 align-middle font-normal! text-foreground! max-md:-my-2.5 max-md:-mr-2.5 max-md:ml-0 max-md:pointer-coarse:-mr-3" aria-label={`${roleName(member.role)}, role of ${memberName(member)}`} aria-disabled={busy === member.user || undefined} {...roleMenu.trigger(member.user)}>
+          <MenuButton
+            id={`role-${member.user}`}
+            align="start"
+            menuLabel={`Role of ${memberName(member)}`}
+            items={() => [{ choice: "Role", value: member.role, closes: true, onChange: (value) => choose(member, value as Role), options: ROLES.filter(({ value }) => member.kind === "person" || value !== "admin").map(({ value, label, hint }) => ({ value, label, about: hint })) }]}
+            className={buttonVariants({ variant: "ghost", size: "sm", className: "-my-1 -ml-2.5 align-middle font-normal! text-foreground! max-md:-my-2.5 max-md:-mr-2.5 max-md:ml-0 max-md:pointer-coarse:-mr-3" })}
+            aria-label={`${roleName(member.role)}, role of ${memberName(member)}`}
+            aria-disabled={busy === member.user || undefined}
+          >
             {roleName(member.role)}
             <ChevronDownIcon className="size-3.5 text-faint" />
-          </Button>
+          </MenuButton>
         ),
     },
     {
@@ -156,9 +162,9 @@ export function MemberTable({ slug, members, me, q }: MemberTableProps) {
       align: "end",
       phone: "menu",
       cell: (member) => (
-        <Button variant="ghost" size="icon-sm" className="-my-1 -mr-1.5 align-middle" aria-label={`More about ${memberName(member)}`} {...moreMenu.trigger(member.user)}>
+        <MenuButton items={() => moreAbout(member)} aria-label={`More about ${memberName(member)}`} className={buttonVariants({ variant: "ghost", size: "icon-sm", className: "-my-1 -mr-1.5 align-middle" })}>
           <EllipsisIcon />
-        </Button>
+        </MenuButton>
       ),
     },
   ];
@@ -174,8 +180,6 @@ export function MemberTable({ slug, members, me, q }: MemberTableProps) {
     count: matching.filter(({ role }) => role === value).length,
     rows: rows.filter(({ role }) => role === value),
   }));
-  const ofRole = members.find(({ user }) => user === roleMenu.at?.key);
-  const ofMore = members.find(({ user }) => user === moreMenu.at?.key);
 
   return (
     <>
@@ -210,14 +214,6 @@ export function MemberTable({ slug, members, me, q }: MemberTableProps) {
           {rows.length} of {matching.length}
         </div>
       ) : null}
-      {ofRole ? (
-        <RowMenu
-          menu={roleMenu}
-          label={`Role of ${memberName(ofRole)}`}
-          entries={ROLES.filter(({ value }) => ofRole.kind === "person" || value !== "admin").map(({ value, label, hint }) => ({ kind: "choice", label, hint, chosen: value === ofRole.role, onSelect: () => choose(ofRole, value) }))}
-        />
-      ) : null}
-      {ofMore ? <RowMenu menu={moreMenu} align="end" label={`More about ${memberName(ofMore)}`} entries={moreAbout(ofMore)} /> : null}
       <Suspense fallback={null}>
         {asking ? (
           asking.role ? (
@@ -245,9 +241,8 @@ export function MemberTable({ slug, members, me, q }: MemberTableProps) {
   function moreAbout(member: Member): MenuEntry[] {
     const own = member.user === me;
     return [
-      ...(member.kind === "service" ? [{ kind: "link", label: "Access and grants", icon: <KeyRoundIcon className="size-4 text-muted-foreground" />, href: serviceAccountHref(slug, member.user) } as const] : []),
+      ...(member.kind === "service" ? [{ label: "Access and grants", icon: <KeyRoundIcon className="size-4 text-muted-foreground" />, href: serviceAccountHref(slug, member.user) } as const] : []),
       {
-        kind: "action",
         label: "Copy user ID",
         icon: <CopyIcon className="size-4 text-muted-foreground" />,
         onSelect: () =>
@@ -258,7 +253,7 @@ export function MemberTable({ slug, members, me, q }: MemberTableProps) {
       },
       ...(member.source === "github"
         ? []
-        : ([{ kind: "line" }, { kind: "action", danger: true, label: own ? `Leave ${slug}` : `Remove from ${slug}`, icon: own ? <LogOutIcon className="size-4" /> : <Trash2Icon className="size-4" />, onSelect: () => setAsking({ member, role: null }) }] as const)),
+        : (["separator", { danger: true, label: own ? `Leave ${slug}` : `Remove from ${slug}`, icon: own ? <LogOutIcon className="size-4" /> : <Trash2Icon className="size-4" />, onSelect: () => setAsking({ member, role: null }) }] as const)),
     ];
   }
 }

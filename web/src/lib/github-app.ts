@@ -33,8 +33,8 @@ export function isGithubUrl(text: string): boolean {
 export const isGithubLogin = (text: string) => /^[a-z0-9](?:[a-z0-9-]{0,37}[a-z0-9])?$/i.test(text);
 
 export const CREATE_REFUSAL: Record<NonNullable<GithubApp["create_refusal"]>, string> = {
-  files: "Files on the controller's host configure its GitHub App, and they come first. Remove them to create the App here.",
-  configured: "This deployment already has its GitHub App.",
+  configured: "There is a GitHub App already.",
+  forbidden: "An administrator creates it.",
   no_public_url: "The controller has no public address to give GitHub. Set public_url in server.toml and restart it.",
   public_url_has_path: "The controller's public address has a path, and GitHub needs to return to a bare one. Set public_url to the address without the path and restart the controller.",
   no_master_key: "The controller has no master key to seal the App's credentials with. It makes one when it starts for the first time, so look in its log for why it could not, then restart it.",
@@ -54,6 +54,9 @@ export const INSTALL_REFUSAL: Record<string, string> = {
   not_org_owner: "Only an owner of the GitHub organization can connect it.",
   link_github: "Link your GitHub account first, so that Sentinel can see the installation is yours.",
   tenant_mismatch: "A GitHub organization can only be connected to an organization you administer, not to a personal namespace.",
-  bound_elsewhere: "It cannot be connected here. Ask the platform administrator.",
-  not_configured: "This deployment has no GitHub App.",
+  not_connectable: "This GitHub account cannot be connected here. Ask the administrator of this Sentinel.",
+  not_configured: "There is no GitHub App that works. Create one first, or ask the administrator of this Sentinel.",
 };
+
+/** Only the controller's own way to GitHub; anything else is no sign-in. */
+export const signInStart = (address: string | null | undefined) => (address && /^\/auth\/github\/start(\?[\w=&%.-]*)?$/.test(address) ? address : null);

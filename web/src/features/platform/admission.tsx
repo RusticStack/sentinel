@@ -29,16 +29,6 @@ export function PolicyForm({ policy }: { policy: AdmissionPolicy }) {
         ]}
       />
       <ChoiceRow
-        label="Who can create organizations"
-        name="tenant_creation"
-        chosen={now.tenant_creation}
-        onChoose={set("tenant_creation")}
-        options={[
-          { value: "super_admin_only", label: "Administrators of the platform" },
-          { value: "approved_users", label: "Every approved account", hint: "They can also have a personal space." },
-        ]}
-      />
-      <ChoiceRow
         label="Who can connect an organization to GitHub"
         name="installation_binding"
         chosen={now.installation_binding}

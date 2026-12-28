@@ -64,6 +64,7 @@ fn env<'a>(root: &'a Path, ws: &'a Path) -> Context<'a> {
         backend: Backend::Copy,
         checkout_began: std::time::SystemTime::now(),
         compiled: &[],
+        overlay: None,
     }
 }
 
@@ -304,7 +305,18 @@ impl Remote for NeverCalled {
 }
 
 fn offer(fake: &Fake, root: &Path, scope: &Scope, generation: &str) -> [u8; 32] {
-    let attached = attached_for(scope);
+    offer_after(fake, root, scope, None, generation).expect("a first generation is sent")
+}
+
+fn offer_after(
+    fake: &Fake,
+    root: &Path,
+    scope: &Scope,
+    restored: Option<&str>,
+    generation: &str,
+) -> Option<[u8; 32]> {
+    let mut attached = attached_for(scope);
+    attached.generation = restored.map(str::to_owned);
     remote::offer_generation(
         root,
         &attached,
@@ -423,6 +435,48 @@ fn cold_hydration_serves_the_job_and_installs_a_local_copy() {
         + fs::read(dir.join(scope::FILES_NAME)).unwrap().len() as u64
         + 21;
     assert_eq!(stream.len() as u64, expected);
+}
+
+#[test]
+fn a_generation_is_sent_only_when_more_than_its_times_changed() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("a");
+    let scope = test_scope(Trust::Protected);
+    let fake = Fake::default();
+    let entry = entry_of(&root, &scope);
+    let names = ["gen-1-00000001", "gen-2-00000002", "gen-3-00000003"];
+    let same: &[(&str, &[u8])] = &[("lib", b"one"), ("rg.d", b"deps")];
+    for name in names {
+        seal_generation(&root, &scope, same, name);
+    }
+    for (later, name) in names[1..].iter().enumerate() {
+        let mut blob = sentinel_cache::manifest::read_files(&entry.join(name)).unwrap();
+        blob.entries[1].mtime = later as i64 + 7;
+        fs::write(entry.join(name).join(scope::FILES_NAME), blob.encode()).unwrap();
+    }
+    let after = |restored, name| offer_after(&fake, &root, &scope, Some(restored), name);
+    // Nobody was sent the first one, so the second is.
+    assert!(after(names[0], names[1]).is_some());
+    assert!(after(names[1], names[2]).is_none());
+    assert_eq!(fake.offers.load(Ordering::SeqCst), 1);
+
+    // What is known of a generation passes to the one that followed it, until it is too old to rely on.
+    seal_generation(&root, &scope, same, "gen-4-00000004");
+    assert!(after(names[2], "gen-4-00000004").is_none());
+    let sent = entry.join("gen-4-00000004/sent");
+    let mut old = fs::read(&sent).unwrap();
+    let day_before = UnixMillis::now().0 - 24 * 60 * 60 * 1000;
+    old[32..].copy_from_slice(&day_before.to_be_bytes());
+    fs::write(&sent, old).unwrap();
+    seal_generation(&root, &scope, same, "gen-5-00000005");
+    assert!(after("gen-4-00000004", "gen-5-00000005").is_some());
+
+    let changed: &[(&str, &[u8])] = &[("lib", b"two"), ("rg.d", b"deps")];
+    seal_generation(&root, &scope, changed, "gen-6-00000006");
+    assert!(after("gen-5-00000005", "gen-6-00000006").is_some());
+    let fewer: &[(&str, &[u8])] = &[("lib", b"two")];
+    seal_generation(&root, &scope, fewer, "gen-7-00000007");
+    assert!(after("gen-6-00000006", "gen-7-00000007").is_some());
 }
 
 #[test]

@@ -47,7 +47,7 @@ pub struct Member {
     pub role: Role,
     pub active: bool,
     pub synced: Option<UnixMillis>,
-    /// The last day (UTC, `2026-12-27`) with a browser session; `None` when there was none.
+    /// The last day (UTC, `2026-12-27`) they looked at this organization in a browser; `None` when they never did.
     pub last_here: Option<String>,
     /// Whether signing in asks for a second factor of Sentinel's own; `None` for a service account, which never signs in.
     pub second_factor: Option<bool>,
@@ -64,7 +64,7 @@ pub fn members(
     let limit = page(limit)?;
     let mut stmt = conn.prepare_cached(
         "SELECT m.user_id, u.display_name, c.username, u.kind, m.role, u.active, m.synced_ms,
-                date(u.last_here_day * 86400, 'unixepoch'),
+                date(m.last_here_day * 86400, 'unixepoch'),
                 EXISTS(SELECT 1 FROM mfa_totp f WHERE f.user_id = u.id AND f.confirmed_ms IS NOT NULL)
          FROM memberships m JOIN users u ON u.id = m.user_id
          LEFT JOIN local_credentials c ON c.user_id = m.user_id
@@ -319,12 +319,18 @@ pub fn tenant_for_platform(
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PoolGrant {
+    pub tenant: String,
+    pub share: Option<Capacity>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PoolRow {
     pub id: PoolId,
     pub name: String,
     pub kind: PoolKind,
     pub owner: Option<String>,
-    pub grants: Vec<String>,
+    pub grants: Vec<PoolGrant>,
     pub workers: u64,
 }
 
@@ -346,7 +352,8 @@ pub fn pools(conn: &Connection, authority: Authority) -> Result<Vec<PoolRow>> {
         ))
     })?;
     let mut grants = conn.prepare_cached(
-        "SELECT t.slug FROM pool_grants g JOIN tenants t ON t.id = g.tenant_id
+        "SELECT t.slug, g.share_cpu_millis, g.share_memory_bytes, g.share_disk_bytes
+         FROM pool_grants g JOIN tenants t ON t.id = g.tenant_id
          WHERE g.pool_id = ?1 ORDER BY t.slug",
     )?;
     let mut out = Vec::new();
@@ -366,7 +373,12 @@ pub fn pools(conn: &Connection, authority: Authority) -> Result<Vec<PoolRow>> {
             _ => return Err(Error::Corrupt("pools.kind")),
         };
         let granted = grants
-            .query_map([id.as_bytes()], |r| r.get::<_, String>(0))?
+            .query_map([id.as_bytes()], |r| {
+                Ok(PoolGrant {
+                    tenant: r.get(0)?,
+                    share: dispatch::share_of(r.get(1)?, r.get(2)?, r.get(3)?),
+                })
+            })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         out.push(PoolRow {
             id,
@@ -575,7 +587,7 @@ macro_rules! worker_jobs {
 }
 pub(crate) const WORKER_HOLDS_SQL: &str = worker_jobs!(
     "attempts_held_by_worker",
-    "a.released_ms IS NULL AND ?6 IS NOT NULL"
+    "a.freed_ms IS NULL AND a.released_ms IS NULL AND ?6 IS NOT NULL"
 );
 pub(crate) const WORKER_RAN_SQL: &str = worker_jobs!(
     "attempts_released_by_worker",
@@ -586,7 +598,10 @@ pub(crate) const WORKER_OTHERS_SQL: &str = concat!(
     repo_query!("r.id", ""),
     ")
      SELECT COUNT(*), COALESCE(SUM(a.cpu_millis), 0) FROM attempts a INDEXED BY attempts_held_by_worker
-     WHERE a.worker_id = ?5 AND a.released_ms IS NULL AND a.repo_id NOT IN (SELECT repo_id FROM visible)"
+     WHERE a.worker_id = ?5 AND a.freed_ms IS NULL AND a.released_ms IS NULL AND a.repo_id NOT IN (SELECT repo_id FROM visible)
+       AND (?6 OR EXISTS(SELECT 1 FROM memberships m JOIN users u ON u.id = m.user_id AND u.active = 1
+                         WHERE m.tenant_id = a.tenant_id AND m.user_id = ?1
+                           AND (?3 IS NULL OR m.tenant_id = ?3)))"
 );
 
 /// What a worker ran since `since`. The worker is one of a pool some organization of the reader may use, or the reader
@@ -601,6 +616,7 @@ pub fn worker_jobs(
     crate::auth::repo_scope(principal, Permissions::READ)?;
     let tenant = principal.tenant.as_ref().map(TenantId::as_bytes);
     let repo = principal.repo.as_ref().map(RepoId::as_bytes);
+    let platform = auth::is_platform_admin(conn, principal)?;
     let name = conn
         .prepare_cached(
             "SELECT w.name FROM workers w JOIN pools p ON p.id = w.pool_id
@@ -619,7 +635,7 @@ pub fn worker_jobs(
                 worker.as_bytes(),
                 tenant,
                 repo,
-                auth::require_platform_admin(conn, principal).is_ok()
+                platform
             ],
             |r| r.get(0),
         )
@@ -670,7 +686,8 @@ pub fn worker_jobs(
             reader.1,
             tenant,
             repo,
-            worker.as_bytes()
+            worker.as_bytes(),
+            platform
         ],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
@@ -682,7 +699,6 @@ pub fn worker_jobs(
     })
 }
 
-// Reservations are totals so one tenant's attempts on a shared worker stay hidden from other tenants.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WorkerLoad {
     pub capacity: Capacity,
@@ -691,54 +707,94 @@ pub struct WorkerLoad {
     pub held: Capacity,
     pub labels: Vec<String>,
     pub draining_since: Option<i64>,
+    /// Until when it gets no job because it lost several in a row; past it, it gets one at a time until one starts.
+    pub held_off_until: Option<i64>,
     pub cache_bytes: Option<u64>,
     pub host_workers: Option<u64>,
 }
 
-pub fn worker_load(conn: &Connection, worker: WorkerId) -> Result<WorkerLoad> {
+/// With `member`, what the organization may know of the worker: its own share of it, its own jobs and nothing that moves
+/// with anybody else's. Without, the whole machine, for platform administrators.
+pub fn worker_load(
+    conn: &Connection,
+    worker: WorkerId,
+    member: Option<(TenantId, Option<Capacity>)>,
+) -> Result<WorkerLoad> {
     let row = conn
         .prepare_cached(
             "SELECT cpu_millis, memory_bytes, disk_bytes, labels, drain_ms, cache_bytes,
                 CASE WHEN host_id IS NULL THEN NULL
                      ELSE (SELECT COUNT(*) FROM workers h
-                           WHERE h.host_id = w.host_id AND h.revoked_ms IS NULL) END
+                           WHERE h.host_id = w.host_id AND h.revoked_ms IS NULL) END,
+                CASE WHEN ?2 IS NULL OR EXISTS(
+                         SELECT 1 FROM pools p WHERE p.id = w.pool_id AND p.owner_tenant_id = ?2
+                            AND NOT EXISTS(SELECT 1 FROM pool_grants o
+                                           WHERE o.pool_id = p.id AND o.tenant_id <> ?2))
+                     THEN held_off_until_ms END
              FROM workers w WHERE id = ?1 AND revoked_ms IS NULL",
         )?
-        .query_row([worker.as_bytes()], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, i64>(1)?,
-                r.get::<_, i64>(2)?,
-                r.get::<_, Vec<u8>>(3)?,
-                r.get::<_, Option<i64>>(4)?,
-                r.get::<_, i64>(5)?,
-                r.get::<_, Option<i64>>(6)?,
-            ))
-        })
+        .query_row(
+            params![
+                worker.as_bytes(),
+                member.as_ref().map(|(t, _)| t.as_bytes())
+            ],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, Vec<u8>>(3)?,
+                    r.get::<_, Option<i64>>(4)?,
+                    r.get::<_, i64>(5)?,
+                    r.get::<_, Option<i64>>(6)?,
+                    r.get::<_, Option<i64>>(7)?,
+                ))
+            },
+        )
         .optional()?
         .ok_or(Error::NotFound)?;
     let (count, cpu, memory, disk): (i64, i64, i64, i64) = conn
         .prepare_cached(
             "SELECT COUNT(*), COALESCE(SUM(cpu_millis), 0), COALESCE(SUM(memory_bytes), 0),
                 COALESCE(SUM(disk_bytes), 0)
-             FROM attempts WHERE worker_id = ?1 AND released_ms IS NULL",
+             FROM attempts WHERE worker_id = ?1 AND freed_ms IS NULL
+               AND (?2 IS NULL OR tenant_id = ?2)",
         )?
-        .query_row([worker.as_bytes()], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-        })?;
+        .query_row(
+            params![
+                worker.as_bytes(),
+                member.as_ref().map(|(t, _)| t.as_bytes())
+            ],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )?;
     let labels = row
         .3
         .split(|b| *b == b'\n')
         .filter(|l| !l.is_empty())
         .map(|l| String::from_utf8_lossy(l).into_owned())
         .collect();
+    let size = Capacity {
+        cpu_millis: row.0,
+        memory_bytes: row.1,
+        disk_bytes: row.2,
+    };
+    let (capacity, free) = match member {
+        None => (size, dispatch::free_capacity(conn, worker)?),
+        Some((tenant, share)) => {
+            let mut own = size.within(share);
+            if share.is_none() {
+                // Measured, so it moves with what others keep there.
+                own.disk_bytes = 0;
+            }
+            let held = dispatch::held_by_tenant(conn, worker, tenant)?;
+            let mut free = own.without(held);
+            free.disk_bytes = free.disk_bytes.max(0);
+            (own, free)
+        }
+    };
     Ok(WorkerLoad {
-        capacity: Capacity {
-            cpu_millis: row.0,
-            memory_bytes: row.1,
-            disk_bytes: row.2,
-        },
-        free: dispatch::free_capacity(conn, worker)?,
+        capacity,
+        free,
         held_attempts: u64::try_from(count).unwrap_or(0),
         held: Capacity {
             cpu_millis: cpu,
@@ -747,9 +803,15 @@ pub fn worker_load(conn: &Connection, worker: WorkerId) -> Result<WorkerLoad> {
         },
         labels,
         draining_since: row.4,
+        held_off_until: row.7,
         // 0 is the column's "never reported", not an empty cache.
-        cache_bytes: u64::try_from(row.5).ok().filter(|b| *b > 0),
-        host_workers: row.6.and_then(|n| u64::try_from(n).ok()),
+        cache_bytes: u64::try_from(row.5)
+            .ok()
+            .filter(|b| *b > 0 && member.is_none()),
+        host_workers: row
+            .6
+            .and_then(|n| u64::try_from(n).ok())
+            .filter(|_| member.is_none()),
     })
 }
 

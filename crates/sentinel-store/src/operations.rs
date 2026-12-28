@@ -47,9 +47,10 @@ pub fn record(
         Actor::OAuth(user, grant) => (Some(user), 3, Some(grant)),
     };
     tx.prepare_cached(
-        "INSERT INTO operation_audit(at_ms, tenant_id, action, target, actor_user_id, via,
+        "INSERT INTO operation_audit(seq, at_ms, tenant_id, action, target, actor_user_id, via,
             grant_id, client_id)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7,
+         VALUES ((SELECT COALESCE(MAX(seq), 0) + 1 FROM operation_audit WHERE tenant_id = ?2),
+            ?1, ?2, ?3, ?4, ?5, ?6, ?7,
             (SELECT client_id FROM oauth_grants WHERE id = ?7))",
     )?
     .execute(params![

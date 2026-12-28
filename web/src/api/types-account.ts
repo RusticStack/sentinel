@@ -4,9 +4,12 @@ export interface Security {
   /** The account has a password; one that only signs in with GitHub has none. */
   password: boolean;
   mfa: { enrolled: boolean; pending: boolean; recovery_codes_remaining: number };
-  identities: { provider: string; linked_ms: number }[];
-  /** This deployment offers linking a GitHub account. */
-  github_link: boolean;
+  /** `organization`: through whose GitHub App; null is the one that organizations share. */
+  identities: { provider: string; organization: string | null; linked_ms: number }[];
+  /** Through whose Apps a GitHub account can be linked. */
+  github_links: { organization: string | null }[];
+  /** The one organization this session reaches, when it was opened through that organization's App. */
+  organization: string | null;
 }
 
 /** An app that signed in as the account: the CLI, an MCP client or another OAuth client. */
@@ -77,26 +80,33 @@ export type MailTest =
   | { sent: false; failure: "not_configured" | "invalid_settings" | "transient" | "permanent"; reason: string };
 
 export interface GithubAppFacts {
-  id: number;
-  /** The names are null while GitHub has not described an App that files configure. */
-  slug: string | null;
-  name: string | null;
-  html_url: string | null;
-  owner: string | null;
+  id: string;
+  github_id: number;
+  slug: string;
+  name: string;
+  html_url: string;
+  owner: string;
+  /** Every organization without an App of its own uses it, and sees its name and owner. */
+  shared: boolean;
+  /** The controller can open its key. */
+  usable: boolean;
 }
 
 export interface GithubApp {
-  configured: boolean;
-  source: "files" | "manifest" | null;
   app: GithubAppFacts | null;
-  /** This and `webhook_url` and `create_refusal` are for platform administrators, and null for others. */
+  /** For administrators. The address of a shared App is told only to those of the platform. */
   public_url: string | null;
   webhook_url: string | null;
   webhook_reachable: boolean;
   reason: "no_public_url" | "not_https" | "private_address" | "tailnet_only" | "single_label_host" | null;
   can_create: boolean;
-  create_refusal: "files" | "configured" | "no_public_url" | "public_url_has_path" | "no_master_key" | null;
+  create_refusal: "configured" | "no_public_url" | "public_url_has_path" | "no_master_key" | "forbidden" | null;
   install_url: string | null;
+}
+
+/** Where GitHub sign-in starts, for one organization or for all that share an App. Null: not offered. */
+export interface SignInWays {
+  github: string | null;
 }
 
 export interface GithubManifest {

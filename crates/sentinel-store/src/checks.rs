@@ -217,18 +217,33 @@ fn terminal_backoff_ms(attempts: u32) -> i64 {
         .min(TERMINAL_MAX_BACKOFF_MS)
 }
 
+/// `lost`: a fault ended an attempt of the job, and it runs again by itself. The check stays in progress until then: on
+/// GitHub a check that goes back to queued looks like a new one.
 fn job_content(
     state: sentinel_core::JobState,
     class: Option<sentinel_core::FailureClass>,
+    lost: bool,
     job: &str,
 ) -> (Status, Option<Conclusion>, &'static str, String) {
     use sentinel_core::JobState as S;
     match state {
+        S::Queued if lost => (
+            Status::InProgress,
+            None,
+            RUNNING_AGAIN,
+            format!("job {job}: an infrastructure fault ended it, and it runs again by itself"),
+        ),
         S::Blocked | S::Queued => (
             Status::Queued,
             None,
             "Queued",
             format!("job {job}: waiting for a worker"),
+        ),
+        S::Leased | S::Preparing | S::Running | S::Finalizing if lost => (
+            Status::InProgress,
+            None,
+            RUNNING_AGAIN,
+            format!("job {job}: running again after an infrastructure fault"),
         ),
         S::Leased | S::Preparing | S::Running | S::Finalizing => (
             Status::InProgress,
@@ -271,6 +286,9 @@ fn job_content(
         }
     }
 }
+
+/// The title while a job runs again after a fault, or is about to.
+pub const RUNNING_AGAIN: &str = "Running again";
 
 pub const NO_WORKER_FITS: &str = "No worker fits";
 
@@ -323,12 +341,14 @@ pub fn waits_said(
 }
 
 fn aggregate_content(
-    states: impl Iterator<Item = sentinel_core::JobState>,
+    states: impl Iterator<Item = (sentinel_core::JobState, bool)>,
 ) -> Result<(Status, Option<Conclusion>, &'static str, String)> {
     use sentinel_core::{JobState, Outcome as O};
     let (mut total, mut passed, mut failed, mut skipped, mut cancelled) = (0usize, 0, 0, 0, 0);
-    let state = sentinel_core::aggregate(states.inspect(|state| {
+    let mut again = false;
+    let state = sentinel_core::aggregate(states.map(|(state, lost)| {
         total += 1;
+        again |= lost && !state.is_terminal();
         if let JobState::Terminal(outcome) = state {
             match outcome {
                 O::Passed => passed += 1,
@@ -338,6 +358,7 @@ fn aggregate_content(
                 O::TimedOut => {}
             }
         }
+        state
     }));
     if total == 0 {
         return Err(Error::Corrupt("run has no jobs"));
@@ -346,6 +367,9 @@ fn aggregate_content(
         "{passed}/{total} jobs passed · {failed} failed · {skipped} skipped · {cancelled} cancelled",
     );
     Ok(match state {
+        sentinel_core::RunState::Pending if again => {
+            (Status::InProgress, None, RUNNING_AGAIN, summary)
+        }
         sentinel_core::RunState::Pending => (
             Status::Queued,
             None,
@@ -498,7 +522,7 @@ pub fn record_run(
     for (job, job_name) in &rows {
         let job = JobId::from_bytes(*job).map_err(|_| Error::Corrupt("job_id"))?;
         let (status, conclusion, title, summary) =
-            job_content(sentinel_core::JobState::Queued, None, job_name);
+            job_content(sentinel_core::JobState::Queued, None, false, job_name);
         let scope = job.to_string();
         upsert(
             tx,
@@ -542,6 +566,11 @@ pub fn aggregate_name(pipeline: Option<&str>) -> String {
     sentinel_pipeline::compile::aggregate_check_name(pipeline)
 }
 
+fn state_and_lost(row: &rusqlite::Row<'_>) -> Result<(sentinel_core::JobState, bool)> {
+    let state = crate::codec::decode_state(row.get(0)?).ok_or(Error::Corrupt("state_code"))?;
+    Ok((state, row.get(1)?))
+}
+
 fn record_aggregate(
     tx: &Transaction<'_>,
     tenant: TenantId,
@@ -549,27 +578,25 @@ fn record_aggregate(
     facts: &RunFacts,
     now: UnixMillis,
 ) -> Result<usize> {
-    let mut stmt =
-        tx.prepare_cached("SELECT state_code FROM jobs WHERE run_id = ?1 AND tenant_id = ?2")?;
+    let mut stmt = tx.prepare_cached(
+        "SELECT state_code, lost_reruns > 0 FROM jobs WHERE run_id = ?1 AND tenant_id = ?2",
+    )?;
     let mut rows = stmt.query(params![run.as_bytes(), tenant.as_bytes()])?;
     let mut fault = None;
-    let content =
-        aggregate_content(std::iter::from_fn(|| match rows.next() {
-            Ok(Some(row)) => match row.get::<_, i64>(0).map_err(Error::from).and_then(|code| {
-                crate::codec::decode_state(code).ok_or(Error::Corrupt("state_code"))
-            }) {
-                Ok(state) => Some(state),
-                Err(e) => {
-                    fault = Some(e);
-                    None
-                }
-            },
-            Ok(None) => None,
+    let content = aggregate_content(std::iter::from_fn(|| match rows.next() {
+        Ok(Some(row)) => match state_and_lost(row) {
+            Ok(job) => Some(job),
             Err(e) => {
-                fault = Some(Error::from(e));
+                fault = Some(e);
                 None
             }
-        }));
+        },
+        Ok(None) => None,
+        Err(e) => {
+            fault = Some(Error::from(e));
+            None
+        }
+    }));
     if let Some(e) = fault {
         return Err(e);
     }
@@ -602,16 +629,17 @@ pub fn record_job(
     job: JobId,
     now: UnixMillis,
 ) -> Result<()> {
-    let row: Option<([u8; 16], String, i64, Option<i64>)> = tx
+    type Row = ([u8; 16], String, i64, Option<i64>, bool);
+    let row: Option<Row> = tx
         .prepare_cached(
-            "SELECT run_id, name, state_code, failure_class FROM jobs
+            "SELECT run_id, name, state_code, failure_class, lost_reruns > 0 FROM jobs
              WHERE id = ?1 AND tenant_id = ?2",
         )?
         .query_row(params![job.as_bytes(), tenant.as_bytes()], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
         })
         .optional()?;
-    let Some((run, name, code, class)) = row else {
+    let Some((run, name, code, class, lost)) = row else {
         return Err(Error::Corrupt("job"));
     };
     let run = RunId::from_bytes(run).map_err(|_| Error::Corrupt("run_id"))?;
@@ -625,7 +653,7 @@ pub fn record_job(
             Some(crate::codec::decode_failure(code).ok_or(Error::Corrupt("failure_class"))?)
         }
     };
-    let (status, conclusion, title, summary) = job_content(state, class, &name);
+    let (status, conclusion, title, summary) = job_content(state, class, lost, &name);
     let scope = job.to_string();
     upsert(
         tx,

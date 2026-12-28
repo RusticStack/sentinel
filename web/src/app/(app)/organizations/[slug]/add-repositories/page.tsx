@@ -8,6 +8,7 @@ import { Empty } from "@/components/ui/empty";
 import { Link } from "@/components/ui/link";
 import { AddFrame } from "@/features/organization/add-frame";
 import { GithubRepositories } from "@/features/organization/github-repositories";
+import { organizationHref } from "@/lib/places";
 import { read, required } from "@/server/controller";
 import { tenantPath } from "@/server/organizations";
 
@@ -35,12 +36,12 @@ async function FromGithub({ slug }: { slug: string }) {
         className="border-t"
         title={`${slug} is not connected to GitHub`}
         action={
-          <Link href="/setup/github" className={buttonVariants({ variant: "primary" })}>
+          <Link href={organizationHref(slug, "github")} className={buttonVariants({ variant: "primary" })}>
             Connect GitHub
           </Link>
         }
       >
-        An owner of the organization on GitHub installs this deployment&apos;s App there. Then its repositories are listed here.
+        An owner of the organization on GitHub installs its App there. Then its repositories are listed here.
       </Empty>
     );
   }

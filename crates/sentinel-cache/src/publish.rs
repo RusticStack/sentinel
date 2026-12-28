@@ -1,7 +1,7 @@
 //! Job views are reopened beneath the workspace anchor with `O_NOFOLLOW`, so a job cannot redirect publication at host files.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs,
     io::{ErrorKind, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
@@ -20,7 +20,7 @@ use crate::{
         Basis, DirEntry, FileEntry, FilesBlob, MAX_FILE_ENTRIES, MAX_FILES_BLOB_BYTES, Manifest,
         read_files,
     },
-    scope, settled,
+    scope, settled, times,
 };
 
 pub const CACHE_PUBLISH_TIMEOUT: Duration = Duration::from_secs(3 * 60);
@@ -275,13 +275,21 @@ pub fn commit_profiled_with_budget(
     out
 }
 
+/// Where the content of a planned file is.
+enum Content {
+    /// In the job's tree, below `bases[base]`.
+    Job { base: usize, rel: String },
+    /// In the restored generation, which showed it to the job through an overlay and still holds it as listed.
+    Sealed,
+}
+
 struct Planned {
-    base: usize,
-    rel: String,
+    content: Content,
     entry: String,
     size: u64,
     mode: u32,
     mtime: i64,
+    shared: Option<(u64, u64)>,
     sparse: bool,
     digest: Option<[u8; 32]>,
 }
@@ -299,7 +307,16 @@ struct Plan<'a> {
     /// again, and the next job is spared the same work only if the new time is what it restores.
     timed: bool,
     unchanged: bool,
+    /// While an upper layer is walked: the paths below which it shows nothing of the layer under it.
+    hidden: Option<HashSet<String>>,
     buf: Vec<u8>,
+}
+
+/// Whether the restored generation's own file can stand for this one: its inode carries the mode and the time too.
+fn reusable(planned: &Planned, listed: &FileEntry) -> bool {
+    planned.digest == Some(listed.digest)
+        && planned.mode == listed.mode
+        && planned.mtime == listed.mtime
 }
 
 impl Plan<'_> {
@@ -333,10 +350,8 @@ impl Plan<'_> {
         self.planned
             .iter()
             .filter(|p| {
-                !matches!(
-                    (p.digest, self.listed.get(p.entry.as_str())),
-                    (Some(d), Some(l)) if l.digest == d && l.mode == p.mode
-                )
+                let listed = self.listed.get(p.entry.as_str());
+                !listed.is_some_and(|listed| reusable(p, listed))
             })
             .map(|p| p.size)
             .sum()
@@ -381,10 +396,16 @@ fn stage(
         since_check: 0,
         timed: attached.scope.class == Class::Compiler,
         unchanged: true,
+        hidden: None,
         buf: Vec::new(),
     };
     for (index, target) in attached.targets.iter().enumerate() {
-        plan_target(&mut plan, index, target, deadline, cancel)?;
+        let below = match (&target.overlay, &source) {
+            (None, _) => None,
+            (Some(_), Some((_, blob))) => Some(blob),
+            (Some(_), None) => return Err(std::io::Error::from(ErrorKind::NotFound).into()),
+        };
+        plan_target(&mut plan, index, target, below, deadline, cancel)?;
     }
     let whole = attached.scope.class == Class::Results;
     if whole && plan.skipped > 0 {
@@ -486,10 +507,13 @@ fn slash_path(rel: &Path) -> Option<String> {
     (!out.is_empty()).then_some(out)
 }
 
+/// Plans one target. With `below`, the target's directory is the upper layer of an overlay over that listing, so only
+/// what the job changed is walked and read.
 fn plan_target(
     plan: &mut Plan<'_>,
     index: usize,
     target: &Target,
+    below: Option<&FilesBlob>,
     deadline: Instant,
     cancel: &dyn Fn() -> bool,
 ) -> Result<(), Stop> {
@@ -513,9 +537,14 @@ fn plan_target(
         Node::Dir(dir) => {
             let base = plan.bases.len();
             let mut walked = String::new();
-            let out = plan.walk(&dir, base, &prefix, &mut walked, 0, deadline, cancel);
+            let shown = plan.dirs.len();
+            plan.hidden = below.map(|_| HashSet::new());
+            plan.walk(&dir, base, &prefix, &mut walked, 0, deadline, cancel)?;
             plan.bases.push(dir);
-            out
+            if let (Some(blob), Some(hidden)) = (below, plan.hidden.take()) {
+                plan.show_through(blob, &prefix, &hidden, shown)?;
+            }
+            Ok(())
         }
         Node::Other => {
             plan.skipped += 1;
@@ -524,7 +553,70 @@ fn plan_target(
     }
 }
 
+fn beneath(hidden: &HashSet<String>, path: &str) -> bool {
+    !hidden.is_empty()
+        && (hidden.contains(path)
+            || path
+                .match_indices('/')
+                .any(|(end, _)| hidden.contains(&path[..end])))
+}
+
 impl Plan<'_> {
+    fn hide(&mut self, path: impl FnOnce() -> String) {
+        if let Some(hidden) = &mut self.hidden {
+            hidden.insert(path());
+        }
+    }
+
+    /// Adds what the job saw of the layer under the walked one. `shown` is where the walked directories begin: a
+    /// directory both layers have is the upper one's.
+    fn show_through(
+        &mut self,
+        blob: &FilesBlob,
+        prefix: &str,
+        hidden: &HashSet<String>,
+        shown: usize,
+    ) -> Result<(), Stop> {
+        let ours = |path: &str| {
+            path.strip_prefix(prefix)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+        };
+        let upper: HashSet<String> = self.dirs[shown..].iter().map(|d| d.path.clone()).collect();
+        for dir in blob.dirs.iter().filter(|d| ours(&d.path)) {
+            if !upper.contains(&dir.path) && !beneath(hidden, &dir.path) {
+                self.dirs.push(dir.clone());
+            }
+        }
+        for entry in blob.entries.iter().filter(|e| ours(&e.path)) {
+            if beneath(hidden, &entry.path) {
+                continue;
+            }
+            self.count(entry.size)?;
+            self.planned.push(Planned {
+                content: Content::Sealed,
+                entry: entry.path.clone(),
+                size: entry.size,
+                mode: entry.mode,
+                mtime: entry.mtime,
+                shared: None,
+                sparse: false,
+                digest: Some(entry.digest),
+            });
+        }
+        Ok(())
+    }
+
+    fn count(&mut self, size: u64) -> Result<(), Stop> {
+        if self.planned.len() + self.dirs.len() >= MAX_FILE_ENTRIES as usize {
+            return Err(PublishError::TooManyFiles.into());
+        }
+        self.bytes = self.bytes.saturating_add(size);
+        if self.bytes > self.max_bytes {
+            return Err(PublishError::TooLarge.into());
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn walk(
         &mut self,
@@ -549,6 +641,9 @@ impl Plan<'_> {
             self.skipped += 1;
             return Ok(());
         }
+        if self.hidden.is_some() && depth > 0 && dir.opaque()? {
+            self.hide(|| path.clone());
+        }
         self.dirs.push(DirEntry {
             path,
             mtime: dir.mtime()?,
@@ -565,12 +660,17 @@ impl Plan<'_> {
                 rel.push('/');
             }
             rel.push_str(text);
+            if kind != Kind::Dir {
+                self.hide(|| format!("{prefix}/{rel}"));
+            }
             let out = match kind {
                 Kind::Dir => match dir.dir(&name)? {
                     Some(child) => {
                         self.walk(&child, base, prefix, rel, depth + 1, deadline, cancel)
                     }
                     None => {
+                        // What it holds, removals included, is unknown, so nothing of the layer under it may show.
+                        self.hide(|| format!("{prefix}/{rel}"));
                         self.skipped += 1;
                         Ok(())
                     }
@@ -593,7 +693,8 @@ impl Plan<'_> {
                         Ok(())
                     }
                 },
-                Kind::Other => {
+                Kind::Whiteout if self.hidden.is_some() => Ok(()),
+                Kind::Whiteout | Kind::Other => {
                     self.skipped += 1;
                     Ok(())
                 }
@@ -615,18 +716,12 @@ impl Plan<'_> {
         deadline: Instant,
         cancel: &dyn Fn() -> bool,
     ) -> Result<(), Stop> {
-        if self.planned.len() + self.dirs.len() >= MAX_FILE_ENTRIES as usize {
-            return Err(PublishError::TooManyFiles.into());
-        }
         if !valid_relative_path(&entry) {
             self.skipped += 1;
             return Ok(());
         }
         let size = meta.size;
-        self.bytes = self.bytes.saturating_add(size);
-        if self.bytes > self.max_bytes {
-            return Err(PublishError::TooLarge.into());
-        }
+        self.count(size)?;
         let mode = meta.mode;
         let listed_size = self.listed.get(entry.as_str()).map(|l| l.size);
         let digest = match listed_size {
@@ -653,18 +748,21 @@ impl Plan<'_> {
             self.unchanged = false;
         }
         self.planned.push(Planned {
-            base,
-            rel,
+            content: Content::Job { base, rel },
             entry,
             size,
             mode,
             mtime: meta.mtime,
+            shared: meta.shared,
             sparse: meta.sparse(),
             digest,
         });
         self.tick(deadline, cancel)
     }
 }
+
+/// Digest, size, mode and modification time of a file that is in place.
+type Staged = ([u8; 32], u64, u32, i64);
 
 fn materialize(
     plan: &mut Plan<'_>,
@@ -680,6 +778,9 @@ fn materialize(
     let mut bytes = 0u64;
     let mut reused = 0u64;
     let mut made: Option<PathBuf> = None;
+    // Names the job gave one file stay names of one file. A build tool that finds them so has nothing to link again,
+    // and behind an overlay every link it makes first copies the whole file up.
+    let mut shared: HashMap<(u64, u64), (PathBuf, Staged)> = HashMap::new();
     for planned in planned {
         plan.tick(deadline, cancel)?;
         let dst = staging.join(&planned.entry);
@@ -690,15 +791,27 @@ fn materialize(
             made = Some(parent.to_path_buf());
         }
         let listed = plan.listed.get(planned.entry.as_str()).copied();
-        let mut staged: Option<([u8; 32], u64, u32, i64)> = None;
-        if let (Some(source_dir), Some(proof), Some(listed)) = (source_dir, planned.digest, listed)
-            && proof == listed.digest
-            && listed.mode == planned.mode
+        let mut staged: Option<Staged> = None;
+        if let Some((first, sealed)) = planned.shared.and_then(|file| shared.get(&file))
+            && fs::hard_link(first, &dst).is_ok()
+        {
+            staged = Some(*sealed);
+            reused += sealed.1;
+        }
+        if staged.is_none()
+            && let (Some(source_dir), Some(proof), Some(listed)) =
+                (source_dir, planned.digest, listed)
+            && reusable(&planned, listed)
             && fs::hard_link(source_dir.join(&listed.path), &dst).is_ok()
         {
-            // A drifted link is removed, never copied into: writing through it would truncate the source's inode.
-            let verified = fs::File::open(&dst)
-                .and_then(|mut f| hash_reader(&mut f, planned.size, plan.buf()));
+            // What an overlay showed the job is the sealed file itself. Of a copy only the copy was read, so the file
+            // it came from is read too; a drifted link is removed, never copied into: writing through it would
+            // truncate the source's inode.
+            let verified = match planned.content {
+                Content::Sealed => Ok(proof),
+                Content::Job { .. } => fs::File::open(&dst)
+                    .and_then(|mut f| hash_reader(&mut f, planned.size, plan.buf())),
+            };
             match verified {
                 Ok(digest) if digest == proof => {
                     staged = Some((proof, planned.size, planned.mode, planned.mtime));
@@ -711,20 +824,43 @@ fn materialize(
         }
         let (digest, size, mode, mtime) = match staged {
             Some(staged) => staged,
-            None => match plan.bases[planned.base].open(&planned.rel)? {
-                Some((file, opened)) => {
-                    let sparse = planned.sparse || opened.sparse();
-                    let (digest, written, out) =
-                        copy_hashed(file, &dst, planned.size, sparse, plan.buf())?;
-                    stamp_file_mode(&out, opened.mode)?;
-                    (digest, written, opened.mode, opened.mtime)
-                }
-                None => {
+            None => {
+                let opened = match (&planned.content, source_dir) {
+                    (Content::Job { base, rel }, _) => plan.bases[*base].open(rel)?,
+                    // No link: the file system allows only so many to one file.
+                    (Content::Sealed, Some(source_dir)) => {
+                        let file = fs::File::open(source_dir.join(&planned.entry))?;
+                        let meta = Meta {
+                            size: planned.size,
+                            mode: planned.mode,
+                            mtime: planned.mtime,
+                            allocated: None,
+                            shared: None,
+                        };
+                        Some((file, meta))
+                    }
+                    (Content::Sealed, None) => None,
+                };
+                let Some((file, opened)) = opened else {
                     plan.skipped += 1;
                     continue;
+                };
+                let sparse = planned.sparse || opened.sparse();
+                let (digest, written, out) =
+                    copy_hashed(file, &dst, planned.size, sparse, plan.buf())?;
+                if matches!(planned.content, Content::Sealed) && planned.digest != Some(digest) {
+                    return Err(std::io::Error::from(ErrorKind::InvalidData).into());
                 }
-            },
+                stamp_file_mode(&out, opened.mode)?;
+                out.set_modified(times::from_ns(opened.mtime))?;
+                (digest, written, opened.mode, opened.mtime)
+            }
         };
+        if let Some(file) = planned.shared {
+            shared
+                .entry(file)
+                .or_insert_with(|| (dst, (digest, size, mode, mtime)));
+        }
         bytes += size;
         entries.push(FileEntry {
             path: planned.entry,
@@ -734,6 +870,7 @@ fn materialize(
             mtime,
         });
     }
+    settled::date_dirs(staging, &plan.dirs)?;
     phases.materialize_ns = ns_since(started);
     Ok((entries, bytes, reused))
 }

@@ -1,4 +1,5 @@
 import { test as base } from "@playwright/test";
+import { freePort, serving } from "../serving.ts";
 
 export { expect } from "@playwright/test";
 
@@ -15,7 +16,17 @@ interface Fixtures {
   pageErrors: string[];
 }
 
-export const test = base.extend<Fixtures>({
+export const test = base.extend<Fixtures, { origin: string }>({
+  // A test changes what the controller answers, so no two may share one.
+  origin: [
+    async ({}, use) => {
+      const { origin, stop } = await serving(await freePort(), { NODE_OPTIONS: "--max-old-space-size=80" });
+      await use(origin);
+      stop();
+    },
+    { scope: "worker" },
+  ],
+  baseURL: ({ origin }, use) => use(origin),
   signedIn: [true, { option: true }],
   fake: [
     async ({ request, context, signedIn, baseURL }, use) => {

@@ -36,7 +36,7 @@ if [ "$which" != podman ]; then
   done
   cargo build --release --locked -p sentinel-agent --target x86_64-unknown-linux-musl || exit 1
   SENTINEL_MICROVM_TESTS=1 SENTINEL_FIRECRACKER=$assets/firecracker SENTINEL_GUEST_KERNEL=${kernels[-1]} \
-    SENTINEL_GUEST_AGENT=${CARGO_TARGET_DIR:-target}/x86_64-unknown-linux-musl/release/sentinel-agent \
+    SENTINEL_GUEST_AGENT=${CARGO_TARGET_DIR:-$PWD/target}/x86_64-unknown-linux-musl/release/sentinel-agent \
     "${suite[@]}" -E "($only_guests or binary(end_to_end) or binary(step_results) or binary(slice) or binary(reuse_run) or binary(warm_build) or binary(secret_isolation)) and not ($left_out)" "$@" || failed=1
 fi
 exit $failed

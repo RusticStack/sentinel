@@ -23,6 +23,7 @@ export type OrganizationSection =
   | "members"
   | "invitations"
   | "repositories"
+  | "github"
   | "secrets"
   | "service-accounts"
   | "storage"

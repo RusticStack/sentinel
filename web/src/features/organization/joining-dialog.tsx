@@ -9,7 +9,7 @@ import { useForm } from "@/components/form/use-form";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Link } from "@/components/ui/link";
-import { platformHref } from "@/lib/places";
+import { organizationHref, platformHref } from "@/lib/places";
 import { ReasonQuestion, useAccessChange } from "./reason";
 
 const SOURCES = [
@@ -40,7 +40,7 @@ export default function JoiningDialog({ slug, membership, connected, platform, o
             ) : (
               <p className="text-muted-foreground">
                 This needs a connection to the organization on GitHub.{" "}
-                <Link href="/setup/github" className="text-foreground underline decoration-line-strong hover:decoration-current">
+                <Link href={organizationHref(slug, "github")} className="text-foreground underline decoration-line-strong hover:decoration-current">
                   Connect it
                 </Link>
               </p>

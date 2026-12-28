@@ -5,8 +5,7 @@ import { Button } from "@/components/ui/button";
 const load = () => import("./create-dialog");
 const CreateDialog = lazy(load);
 
-/** `platform`: created by an administrator of the platform for somebody else, so it starts without members. */
-export function CreateOrganization({ platform = false, size }: { platform?: boolean } & Pick<ComponentProps<typeof Button>, "size">) {
+export function CreateOrganization({ size }: Pick<ComponentProps<typeof Button>, "size">) {
   const [open, setOpen] = useState(false);
   return (
     <>
@@ -15,7 +14,7 @@ export function CreateOrganization({ platform = false, size }: { platform?: bool
           Create<span className={size === "sm" ? "max-sm:sr-only" : ""}> an organization</span>
         </span>
       </Button>
-      <Suspense fallback={null}>{open ? <CreateDialog platform={platform} onClose={() => setOpen(false)} /> : null}</Suspense>
+      <Suspense fallback={null}>{open ? <CreateDialog onClose={() => setOpen(false)} /> : null}</Suspense>
     </>
   );
 }
